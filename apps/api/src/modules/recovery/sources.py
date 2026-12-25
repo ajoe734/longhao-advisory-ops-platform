@@ -28,21 +28,25 @@ READ_ROLES = {
     "signature": frozenset({SIGNING_ROLE, "analyst_reviewer", "compliance_reviewer"}),
     "delivery": frozenset({"delivery_operator", "delivery_supervisor"}),
     "refund": frozenset({"finance_operator", "finance_checker"}),
+    "payment": frozenset({"finance_operator", "finance_checker"}),
 }
 WRITE_ROLES = {
     "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_operator",),
     "refund": ("finance_operator", "finance_checker"),
+    "payment": ("finance_operator", "finance_checker"),
 }
-HANDOFF_ROLES = {"signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker"}
+HANDOFF_ROLES = {"signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker",
+                 "payment": "finance_checker"}
 # Who may approve a recovery plan or close a case. Always a different person. Pending rights-matrix approval.
 REVIEW_ROLES = {
     "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_supervisor", "delivery_operator"),
     "refund": ("finance_checker", "finance_operator"),
+    "payment": ("finance_checker", "finance_operator"),
 }
-MODULES = {"signature": "M07", "delivery": "M09", "refund": "M14"}
-STATE_TABLE = {"delivery": "deliveries", "refund": "refunds"}
+MODULES = {"signature": "M07", "delivery": "M09", "refund": "M14", "payment": "M14"}
+STATE_TABLE = {"delivery": "deliveries", "refund": "refunds", "payment": "payments"}
 SAFE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}")
 
 
@@ -154,6 +158,10 @@ class RecoverySources:
                 if kind == "delivery":
                     if original_id is not None or row.status not in {"queued", "suppressed"}:
                         output.append(self._delivery(state, row))
+                elif kind == "payment":
+                    # A customer still inside an open checkout is not an exception.
+                    if original_id is not None or row.status != "pending" or row.expires_at <= now:
+                        output.append(self._payment(state, row, now))
                 elif row.provider_idempotency_key is not None:
                     output.append(self._refund(state, row))
             return output
@@ -236,6 +244,25 @@ class RecoverySources:
             2 * results + (status == "unknown"),
         )
 
+    @staticmethod
+    def _payment(state: Any, row: Any, now: datetime) -> Original:
+        origin = next((item for item in state.audit_events if item.tenant_id == row.tenant_id
+                       and item.aggregate_id == row.id), None)
+        events = {
+            lookup.split(":", 1)[1] for (tenant, lookup), item in state.webhook_receipts.items()
+            if tenant == row.tenant_id and lookup.startswith("payment:") and item.get("payment_id") == row.id
+        }
+        status = {"paid": "succeeded", "failed": "failed"}.get(row.status)
+        if status is None:
+            # An expired checkout does not show whether the customer paid. Never infer a failure.
+            status = "waiting" if row.status in ("pending", "authorized") and row.expires_at > now else "unknown"
+        return Original(
+            "payment", row.id, row.version, row.invoice_id or row.application_id or row.id, safe_ref(row.provider),
+            safe_ref(row.provider_transaction_id), _fingerprint(row.provider_transaction_id),
+            origin.correlation_id if origin else None, row.status, status, row.created_at, row.updated_at,
+            _latest_callback(state, row.tenant_id, "receive_payment_webhook", events), row.version,
+        )
+
     def effects(self, principal: Principal, original: Original) -> int:
         """How many times the original took effect, counted in the owning module's own records."""
         tenant = str(principal.tenant_id)
@@ -246,12 +273,22 @@ class RecoverySources:
         if original.kind == "signature":
             return self._repository("signature").read(lambda state: sum(
                 row.tenant_id == tenant and row.request_id == original.id for row in state.signatures.values()))
+        if original.kind == "payment":
+            def paid(state: Any) -> int:
+                row = state.payments[tenant, original.id]
+                return sum(item.tenant_id == tenant and item.status == "paid" and (
+                    item.id == row.id or row.invoice_id is not None and item.invoice_id == row.invoice_id)
+                    for item in state.payments.values())
+            return self._repository("payment").read(paid)
         return self._repository("refund").read(lambda state: sum(
             row.tenant_id == tenant and row.source_type == "refund" and row.source_id == original.id
             and row.reverses_id is None for row in state.journals.values()))
 
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
+        if original.kind == "payment":
+            # M14 has no payment status port yet. The result stays unknown until a verified callback arrives.
+            return Observation("unknown", unavailable=True)
         service = self._service(original.kind)
         try:
             if original.kind == "delivery":

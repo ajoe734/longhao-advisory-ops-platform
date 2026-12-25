@@ -27,6 +27,7 @@ const readRoles: Record<Kind, string[]> = {
   signature: ["analyst_signer", "analyst_reviewer", "compliance_reviewer"],
   delivery: ["delivery_operator", "delivery_supervisor"],
   refund: ["finance_operator", "finance_checker"],
+  payment: ["finance_operator", "finance_checker"],
 };
 
 /** Link only users that may read the corresponding original transaction. */
@@ -202,7 +203,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
   return <div className="provider-recovery">
     <header>
       <h2 ref={title} tabIndex={-1}>系統異常與安全恢復中心</h2>
-      <p>依原筆簽章、投遞及退款追蹤供應商結果與待辦。</p>
+      <p>依原筆簽章、投遞、付款及退款追蹤供應商結果與待辦。</p>
       <div role="group" aria-label="切換工作頁"
         style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", marginTop: "var(--space-3)" }}>
         {screens.map(([screen, keys]) => <span key={screen} role="group" aria-label={screen}
@@ -444,6 +445,8 @@ function Facts({ value }: { value: CaseDetail }) {
     </dl>
     {last_lookup && last_lookup.state === "succeeded" && value.state !== "succeeded" &&
       <p role="status">供應商已回報成功，待原業務模組驗證正式回執。</p>}
+    {last_lookup?.unavailable && <p className="unknown-result">依賴服務 {value.provider ?? missing} 目前無法查詢，影響業務物件 {value.related_id}。
+      結果維持未知並持續阻擋重送，請交接業務負責人或等候原始回執。</p>}
     {value.timeline.length > 0 && <details>
       <summary>查詢與交接紀錄（{value.timeline.length} 筆）</summary>
       <ol>{value.timeline.map((item) => <li key={item.id}>

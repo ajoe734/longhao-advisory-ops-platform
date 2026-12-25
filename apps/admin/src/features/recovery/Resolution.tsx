@@ -68,8 +68,12 @@ export function Resolution({ api, current, done }: { api: RecoveryApi; current: 
 
   return <section aria-labelledby="recovery-resolution">
     <h4 id="recovery-resolution">恢復方案與結案</h4>
-    {closure ? <p role="status">已於 {time(closure.at)} 由{roleLabel[closure.actor_role]}結案。根因 {rootCauses[closure.root_cause]}，
-      原業務成立 {closure.effects} 次，狀態 {closure.domain_state}。</p> : <>
+    {closure ? <>
+      {value.state === "succeeded" && <StatePanel kind="recovered" restored={kindLabel[value.kind] + " " + value.id}
+        stopped="原筆以外的重送" failedAt={time(value.started_at)} recoveredAt={time(closure.at)} />}
+      <p role="status">已由{roleLabel[closure.actor_role]} {closure.actor_id} 結案。根因 {rootCauses[closure.root_cause]}，
+        原業務成立 {closure.effects} 次，狀態 {closure.domain_state}。</p>
+    </> : <>
       {plan ? <dl className="recovery-facts">
         <dt>方案</dt><dd>{planLabel[plan.plan]}{!plan.current && "（原筆已更新，須重新提案）"}</dd>
         <dt>提案</dt><dd>{roleLabel[plan.proposed_role]} {plan.proposed_by} · {time(plan.proposed_at)}</dd>

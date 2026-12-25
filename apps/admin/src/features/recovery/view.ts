@@ -3,7 +3,7 @@ import { idempotencyKey } from "../../shell/runtime";
 import { RecoveryApi, RecoveryProblem } from "./api";
 import type { CaseDetail, Command, Input, Kind, Plan, Reason, RootCause, State, Summary, Versioned } from "./api";
 
-export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款" };
+export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款", payment: "付款" };
 export const stateLabel: Record<State, string> = {
   waiting: "等待回執", unknown: "結果未知", failed: "已失敗", succeeded: "已成功", closed: "已關閉",
 };
@@ -11,7 +11,7 @@ export const roleLabel: Record<string, string> = {
   analyst_signer: "指定簽章分析師", compliance_reviewer: "法遵審查員",
   delivery_operator: "交付作業員", delivery_supervisor: "交付主管", finance_checker: "財務覆核員", finance_operator: "財務作業員",
 };
-export const nextRole: Record<Kind, string> = { signature: "compliance_reviewer", delivery: "delivery_operator", refund: "finance_checker" };
+export const nextRole: Record<Kind, string> = { signature: "compliance_reviewer", delivery: "delivery_operator", refund: "finance_checker", payment: "finance_checker" };
 export const reasons: Record<Reason, string> = {
   callback_evidence_required: "待核對原始回執", provider_confirmation_required: "待供應商確認", domain_follow_up: "交業務負責人續查",
 };
@@ -42,6 +42,7 @@ export function duration(seconds: number): string {
 export function sourceLink(row: Summary): string {
   if (row.kind === "signature") return `#/report-versions/${row.related_id}/sign`;
   if (row.kind === "refund") return `#/finance/refunds/${row.id}`;
+  if (row.kind === "payment") return "#/finance/reconciliation";
   return "#/deliveries";
 }
 

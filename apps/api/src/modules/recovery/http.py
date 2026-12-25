@@ -41,7 +41,7 @@ class ActionInput(BaseModel):
 
 def _kind(value: str | None, *, required: bool = True) -> str | None:
     if value not in READ_ROLES and (required or value is not None):
-        raise PlatformError(422, "RECOVERY_KIND_INVALID", "請選擇簽章、投遞或退款。")
+        raise PlatformError(422, "RECOVERY_KIND_INVALID", "請選擇簽章、投遞、付款或退款。")
     return value
 
 

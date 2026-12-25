@@ -3862,7 +3862,7 @@
     "operation_id": "list_provider_recovery_cases",
     "request": null,
     "response": "RecoveryInboxPage",
-    "summary": "分域查詢原簽章、投遞及退款的外部狀態",
+    "summary": "分域查詢原簽章、投遞、付款及退款的外部狀態",
     "roles": [
       "analyst_signer",
       "analyst_reviewer",

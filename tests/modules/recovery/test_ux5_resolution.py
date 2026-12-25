@@ -3,15 +3,20 @@
 Synthetic data and providers only. A plan records a decision. The original transaction still
 changes only in its own module, so every case also counts provider submissions and results.
 """
-from uuid import UUID
+from datetime import timedelta
+from uuid import UUID, uuid4
 
 import pytest
 
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID as TENANT
+from longhao_platform.synthetic_seed import Seeder, iso
 from longhao_platform.types import utc_now
 from modules.finance_control.ports import RefundProviderResult
 from modules.recovery.service import RECOVERY_AGGREGATE
-from test_ux5_remaining_gap_fix import HANDOFF, OUTSIDER, SUPERSEDED, delivery, platform, refund, signature
+from qa.test_ux_v4_recovery import QUEUE, auth
+from test_ux5_remaining_gap_fix import (
+    Case, HANDOFF, OUTSIDER, SUPERSEDED, delivery, platform, refund, signature,
+)
 
 UNAVAILABLE, NO_PLAN = "RECOVERY_ACTION_UNAVAILABLE", "RECOVERY_PLAN_UNAVAILABLE"
 ATTACH = {"action": "propose_plan", "plan": "attach_receipt"}
@@ -171,3 +176,54 @@ def test_signature_and_delivery_also_need_a_second_role(platform, monkeypatch):
         assert row.state["closure"]["actor_id"] != row.state["plan"]["proposed_by"]
     # The supervisor reviews. Only the operator may look the delivery up.
     assert case.send(case.read(second), second).status_code == 403
+
+
+@pytest.fixture
+def payment(platform):
+    client, world = platform
+    seed = Seeder(client, world)
+    intent = seed.call("finance-operator", "POST", "/finance/payment-intents", {
+        "application_id": str(uuid4()), "amount": {"amount": "1200.00", "currency": "TWD"}, "method": "card",
+        "return_route": "application_progress",
+    }, expect=(201,)).body
+    lookups = []
+
+    def callback(status, amount="1200.00"):
+        seed.call("payment-adapter", "POST", "/webhooks/payments", {
+            "event_id": str(uuid4()), "provider_transaction_ref": str(uuid4()), "payment_intent_id": intent["id"],
+            "status": status, "amount": {"amount": amount, "currency": "TWD"}, "provider_occurred_at": iso(utc_now()),
+            "evidence_asset_id": seed.asset("synthetic payment callback").asset_id,
+        }, headers=seed.webhook_headers("payment-provider-01"), expect=(202,))
+
+    def paid():
+        return sum(row.id == intent["id"] and row.status == "paid"
+                   for row in world.modules["M14"].repository.snapshot().payments.values())
+
+    case = Case("payment", client, world, intent["id"], "finance-operator", lookups, paid, lambda: callback("failed"))
+    case.confirm = lambda: callback("paid")
+    return case
+
+
+def test_an_expired_checkout_is_unknown_and_an_unavailable_provider_is_not_a_failure(payment, monkeypatch):
+    workbench = payment.client.app.state.runtime._recovery_workbench
+    queue = {"params": {"kind": "payment"}, "headers": auth("finance-operator")}
+    # An open checkout is not an exception yet.
+    assert payment.client.get(QUEUE, **queue).json()["items"] == []
+    monkeypatch.setattr(workbench, "_clock", lambda: utc_now() + timedelta(minutes=31))
+    row, = payment.client.get(QUEUE, **queue).json()["items"]
+    assert (row["id"], row["state"], row["domain_state"]) == (payment.uid, "unknown", "pending")
+
+    response = payment.send(payment.read())
+    assert response.status_code == 200 and response.json()["last_lookup"]["unavailable"] is True
+    assert (response.json()["state"], resolution(response)["plans"]) == ("unknown", [])
+    payment.refuse(payment.read(), 409, UNAVAILABLE, action="propose_plan", plan="replay_event")
+    handed = payment.act(payment.read(), **HANDOFF)
+    assert handed.json()["responsible_role"] == "finance_checker"
+    payment.act(payment.read(), **MANUAL)
+    payment.act(payment.read(CHECKER), CHECKER, **APPROVE)
+
+    payment.confirm()  # The verified callback decides, once.
+    payment.submitted = payment.effects()
+    closed = payment.act(payment.read(CHECKER), CHECKER, **CLOSE)
+    assert (closed.json()["state"], resolution(closed)["closure"]["effects"]) == ("succeeded", 1)
+    payment.refuse(payment.read(), 403, "RECOVERY_ACCESS_DENIED", who="delivery-operator")

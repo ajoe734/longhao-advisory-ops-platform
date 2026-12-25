@@ -978,7 +978,7 @@ for row in OPS:
 add('Problem',{'type':{'type':'string','format':'uri'},'title':string(maxlen=200),'status':{'type':'integer','minimum':400,'maximum':599},'detail':string(maxlen=2000),'instance':string(maxlen=500),'code':string(maxlen=100),'correlation_id':U,'retryable':B,'field_errors':arr(ref('FieldError'),0,100),'current_version':nullable(POS)},['type','title','status','code','correlation_id','retryable'])
 add('FieldError',{'field':string(maxlen=200),'code':string(maxlen=100),'message':string(maxlen=300)})
 # UX4-OPS cross-domain operations view, catalogued under M14 controls.
-RECOVERY_KIND = enum('signature','delivery','refund')
+RECOVERY_KIND = enum('signature','delivery','refund','payment')
 RECOVERY_STATE = enum('waiting','unknown','failed','succeeded','closed')
 RECOVERY_ACTION = enum('query_original','handoff')
 RECOVERY_STEP = enum('query_original','handoff','propose_plan','approve_plan','close')
@@ -1014,7 +1014,7 @@ add('RecoveryAction',{'action':RECOVERY_STEP,'reason':nullable(RECOVERY_REASON),
 RECOVERY_READ_ROLES = 'analyst_signer,analyst_reviewer,compliance_reviewer,delivery_operator,delivery_supervisor,finance_operator,finance_checker'
 RECOVERY_WRITE_ROLES = 'analyst_signer,compliance_reviewer,delivery_operator,delivery_supervisor,finance_operator,finance_checker'
 RECOVERY_KIND_PARAM = {'name':'kind','in':'query','required':True,'schema':RECOVERY_KIND}
-op('M14','get','/operations/recovery','list_provider_recovery_cases',None,'RecoveryInboxPage','分域查詢原簽章、投遞及退款的外部狀態',
+op('M14','get','/operations/recovery','list_provider_recovery_cases',None,'RecoveryInboxPage','分域查詢原簽章、投遞、付款及退款的外部狀態',
     RECOVERY_READ_ROLES,etag=False,skip_auto_page=True,extra_params=[
         {**RECOVERY_KIND_PARAM,'required':False},{'name':'state','in':'query','schema':RECOVERY_STATE},
         {'name':'q','in':'query','schema':string(maxlen=160)},{'name':'after','in':'query','schema':string(maxlen=70)},
@@ -1480,7 +1480,7 @@ evt('finance.payment_failed','M14','M10','payment',{'payment_id':U,'application_
 evt('contract.service_ended','M02','M11,M10,M14','contract_service',{'contract_service_id':U,'contract_id':U,'customer_id':U,'ended_at':T},'customer_confidential','單一服務終止；M11需重新查全部付費服務，不能據此直接判定全部中斷。')
 evt(audit_event,'M14','','audit_plan',{'audit_plan_id':U,'focus_id':nullable(U),'action':enum('create','approve','sample','seal','workpaper','finding','remediate','return','close','report')},purpose='UC-20 計畫稽核索引；事件只含識別碼與動作。')
 evt('operations.recovery_recorded','M14','','provider_recovery',{
- 'original_id':U,'kind':enum('signature','delivery','refund'),'action':enum('query_original','handoff','propose_plan','approve_plan','close'),
+ 'original_id':U,'kind':enum('signature','delivery','refund','payment'),'action':enum('query_original','handoff','propose_plan','approve_plan','close'),
  'state':enum('waiting','unknown','failed','succeeded','closed'),
  'responsible_role':nullable(enum('compliance_reviewer','delivery_operator','finance_checker')),'observed_at':T,
 },'internal','UC-21 安全恢復查原與責任交接的最小必要索引；不含 provider key、憑證或原始 payload。')

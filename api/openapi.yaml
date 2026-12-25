@@ -13889,7 +13889,7 @@ paths:
   /operations/recovery:
     get:
       operationId: list_provider_recovery_cases
-      summary: 分域查詢原簽章、投遞及退款的外部狀態
+      summary: 分域查詢原簽章、投遞、付款及退款的外部狀態
       tags:
       - M14
       security:
@@ -13905,6 +13905,7 @@ paths:
           - signature
           - delivery
           - refund
+          - payment
       - name: state
         in: query
         schema: &id105
