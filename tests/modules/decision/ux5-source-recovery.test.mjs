@@ -152,12 +152,20 @@ function baseCase(overrides = {}) {
     ...overrides,
   };
 }
+const sourceStatus = () => ({
+  decision_case_id: uid(4), case_version: 1, checked_at: "2026-12-12T10:30:00.000000Z",
+  source: { state: "current", reason_code: null, source_time: null, source_version: null },
+  evidence: [], receipt_count: 0, receipts: [],
+  impact: { state: "none", unsigned_reports: 0, signed_reports: 0, publications: [] }, excluded_research: [],
+});
 const withEtag = (value, headers = {}) =>
   Response.json(value, { headers: { ETag: `"${value.version}"`, ...headers } });
 
 function source() {
   const reads = [];
   const fetcher = (_url, _options = {}) => {
+    // The read-only source status has its own cases in ux5-source-repair-screen.test.mjs.
+    if (_url.endsWith("/source-status")) return Promise.resolve(Response.json(sourceStatus()));
     const { promise, resolve, reject } = Promise.withResolvers();
     reads.push({
       url: _url, options: _options,

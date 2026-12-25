@@ -109,7 +109,7 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 
 ## 驗證
 
-測試版本是 `ac4a5e36b58498b29d0dcb1878c4ce29a19d1d0d`，已含 `origin/dev` 的 `d273b389`；其後只改本文件。環境為 Python 3.12.3、Node v22.23.5，合成資料，本機未啟動伺服器或瀏覽器。
+測試版本是 `ac4a5e36b58498b29d0dcb1878c4ce29a19d1d0d`，已含 `origin/dev` 的 `d273b389`。其後改了本文件，並合併 `origin/dev` 的 `63f89eae`（含 UX5-DECISION）；衝突只在 `openapi.yaml`、`schema-index.json` 與 `test-catalog.json`，前兩者以產生器重建，後者保留兩邊案例，本卡產品碼不變。合併後的候選須重跑，結果記在 [PR 558](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/558)，下表不代表該版。環境為 Python 3.12.3、Node v22.23.5，合成資料，本機未啟動伺服器或瀏覽器。
 
 Hosted 結果取自 [run 51716002601](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51716002601)，六項檢查全部通過。`ux5-uat` 直接執行 `ac4a5e36`；契約與資料庫兩項執行 PR 合併提交 `beb409e1`，即 `ac4a5e36` 併入 `d273b389`。
 

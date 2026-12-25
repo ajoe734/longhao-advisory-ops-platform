@@ -6529,7 +6529,39 @@
       "conflict_pending": false,
       "timeline": [],
       "source_block": null,
-      "source_history": []
+      "source_history": [],
+      "next_step": null,
+      "deadline": null,
+      "event_received_at": "2026-11-22T00:00:00Z",
+      "evidence_requests": [],
+      "superseded_versions": [],
+      "anomalies": []
+    }
+  },
+  "get_decision_source_status": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "decision_case_id": "2a4dbf05-0333-5b45-8c31-5c3e49bcb5c1",
+      "case_version": 1,
+      "checked_at": "2026-11-22T00:00:00Z",
+      "source": {
+        "state": "current",
+        "reason_code": null,
+        "source_time": null,
+        "source_version": null
+      },
+      "evidence": [],
+      "receipt_count": 0,
+      "receipts": [],
+      "impact": {
+        "state": "none",
+        "unsigned_reports": null,
+        "signed_reports": null,
+        "publications": []
+      },
+      "excluded_research": []
     }
   },
   "act_on_decision_case": {
@@ -6602,7 +6634,13 @@
       "conflict_pending": false,
       "timeline": [],
       "source_block": null,
-      "source_history": []
+      "source_history": [],
+      "next_step": null,
+      "deadline": null,
+      "event_received_at": "2026-11-22T00:00:00Z",
+      "evidence_requests": [],
+      "superseded_versions": [],
+      "anomalies": []
     }
   },
   "get_research_case_workbench": {
