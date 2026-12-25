@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 210,
+  "module_case_count": 215,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -5798,6 +5798,149 @@
       "tables": [
         "support.interaction",
         "support.response_dispatch"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-016",
+      "requirement_id": "REQ-M13-016",
+      "module": "M13",
+      "title": "到期契約義務安排、改期與客戶回覆不改原到期日",
+      "given": "M02 年度回顧義務到期且已指派合資格顧問",
+      "when": "客服查日程、約定可用時段、改期或記錄未回覆",
+      "expected": "同一義務只有一件工作；原到期日不變；容量不足、資格失效或來源不完整時明確顯示且不報零工作；未回覆不算已服務",
+      "operation_ids": [
+        "list_service_schedule",
+        "get_annual_review",
+        "update_annual_review"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-017",
+      "requirement_id": "REQ-M13-017",
+      "module": "M13",
+      "title": "同一問題保留一件原案並記錄查明事實與下一步",
+      "given": "同一客戶跨通路回報同一問題",
+      "when": "客服儲存處理、確認後關聯原案，主管指出缺漏退回",
+      "expected": "系統只提示可能同案；併入後保留各自原話與收件時間；儲存不結案；退回未補正前不得結案",
+      "operation_ids": [
+        "save_case_progress",
+        "return_service_case",
+        "link_original_case"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-018",
+      "requirement_id": "REQ-M13-018",
+      "module": "M13",
+      "title": "新個別建議須待正式研究發布才可回覆與結案",
+      "given": "指派顧問判斷客戶需要新的個別建議",
+      "when": "顧問送研究確認，再以發布版本說明",
+      "expected": "發布前擋下結案與舊研究說明；答覆版本須晚於提問；原收到版本仍可查",
+      "operation_ids": [
+        "request_case_research"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-019",
+      "requirement_id": "REQ-M13-019",
+      "module": "M13",
+      "title": "實際工時校正保留原值且成本分預算、暫估與實際",
+      "given": "案件已有履約或行政客服工時",
+      "when": "原執行人附理由校正，主管查成本",
+      "expected": "原值與理由保留且不重複計入；費用未結只顯示暫估；沒有成本權限者不得讀取",
+      "operation_ids": [
+        "correct_fulfillment_time",
+        "get_service_costs"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-020",
+      "requirement_id": "REQ-M13-020",
+      "module": "M13",
+      "title": "會員活動出席、缺席與後續聯絡意願分開記錄",
+      "given": "核定研究與已簽約會員名單",
+      "when": "客服建立活動、登錄簽到與意願、停止不適當安排",
+      "expected": "邀請名單不當作出席；無同意不建立後續聯絡；修正保留歷次紀錄；已有人出席不得取消",
+      "operation_ids": [
+        "create_service_activity",
+        "list_service_activities",
+        "record_activity_attendance",
+        "cancel_service_activity"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.sla_event"
       ],
       "level": "module_integration",
       "status": "NOT_RUN",

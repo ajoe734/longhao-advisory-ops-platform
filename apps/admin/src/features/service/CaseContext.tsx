@@ -57,6 +57,7 @@ export function CaseContext({ item, edits, run }: { item: ServiceWorkspaceCase; 
   const can = (action: CaseAction) => item.allowed_actions.includes(action);
   return <>
     <CaseFacts context={context} />
+    {item.work_queue === "advisory" && !context.contract && <p role="status">本案未連結有效契約服務。請先明確回覆可處理與超出的範圍；客戶另有新增需求時才交業務，不以升級作為處理原問題的條件。</p>}
     <OriginalProblem item={item} context={context} />
     <CaseHistory context={context} />
     {context.related_cases.length > 0 && <RelatedCases context={context} link={can("link_original_case")
