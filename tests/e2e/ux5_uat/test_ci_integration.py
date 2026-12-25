@@ -86,8 +86,21 @@ def test_admin_dependencies_precede_module_pytest():
     steps = CI["jobs"]["contracts-and-documentation"]["steps"]
     install, = [i for i, s in enumerate(steps) if "npm install --prefix apps/admin" in s.get("run", "")]
     guard, = [i for i, s in enumerate(steps) if "test -d apps/admin/node_modules/jsdom" in s.get("run", "")]
-    modules, = [i for i, s in enumerate(steps) if "tests/modules/*/" in s.get("run", "")]
-    assert install < guard < modules
+    modules, = [i for i, s in enumerate(steps) if "scripts/run_module_tests.py" in s.get("run", "")]
+    # qa checks more when apps/admin/dist exists. A module suite builds it, so qa stays ahead of them.
+    qa, = [i for i, s in enumerate(steps) if s.get("run") == "python -m pytest -q qa"]
+    assert qa < install < guard < modules
+
+
+def test_only_a_newer_push_to_the_same_pull_request_cancels_a_run():
+    assert set(CI["on"]) == {"push", "pull_request", "workflow_dispatch"}
+    is_pr = "github.event_name == 'pull_request'"
+    assert CI["concurrency"] == {
+        "group": f"ci-${{{{ {is_pr} && format('pr-{{0}}', github.event.pull_request.number)"
+                 " || format('run-{0}', github.run_id) }}",
+        "cancel-in-progress": f"${{{{ {is_pr} }}}}",
+    }
+    assert not any("concurrency" in job for job in CI["jobs"].values())
 
 
 def shell(step, root, temp, **env):
@@ -429,7 +442,8 @@ def db_shell(step, root, temp, **env):
 def test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage_tests():
     assert {"contracts-and-documentation", "ux5-uat", "database-runtime-and-isolation"} <= set(CI["jobs"])
     contracts_commands = "\n".join(s.get("run", "") for s in CI["jobs"]["contracts-and-documentation"]["steps"])
-    assert "for suite in tests/modules/*/; do" in contracts_commands
+    assert "python scripts/run_module_tests.py\n" in contracts_commands
+    assert "pytest -q tests/test_run_module_tests.py" in contracts_commands
 
     # Ubuntu 24.04 is the newest runner whose own archive carries postgresql-16.
     assert DB_JOB["runs-on"] == "ubuntu-24.04"
@@ -462,6 +476,13 @@ def test_database_job_pins_pg16_preserves_existing_checks_and_covers_all_storage
     storage_run = DB_STEPS["pg16-module-storage"]["run"]
     for token in ("xml.etree.ElementTree", "executed", "skipped", "failures", "errors", "by_module"):
         assert token in storage_run, f"pg16-module-storage missing {token!r}"
+    # Suites on the shared service container create the same cluster-wide roles, so they take turns.
+    shared = {path.parts[-2] for path in (receipt.ROOT / "tests/modules").glob("*/test_*.py")
+              if path.relative_to(receipt.ROOT).as_posix() in parse_pg16_targets()
+              and "LONGHAO_TEST_DATABASE_URL" in path.read_text(encoding="utf-8")}
+    assert shared == {"ownership_pool", "pantheon_intake"}
+    assert 'after = {"pantheon_intake": "ownership_pool"}' in storage_run
+    assert "run_groups(groups, out_dir, after=after, env=py_env)" in storage_run
 
     targets = parse_pg16_targets()
     assert len(targets) == len(set(targets)), "duplicate paths in TARGETS"
@@ -519,12 +540,14 @@ def test_unregistered_postgres_storage_test_file_is_detected(tmp_path):
     assert discovered - known == {new_direct_initdb, new_direct_dsn, new_transitive}
 
 
-@pytest.mark.parametrize("outcome", ["pass", "skip", "fail", "empty", "missing"])
+@pytest.mark.parametrize("outcome", ["pass", "skip", "fail", "crash", "no result", "empty", "missing"])
 def test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips(tmp_path, outcome):
     targets = parse_pg16_targets()
     root = tmp_path / "project"
     temp = tmp_path / "runner_temp"
     temp.mkdir()
+    (root / "scripts").mkdir(parents=True)
+    shutil.copy(receipt.ROOT / "scripts/run_module_tests.py", root / "scripts")
 
     skip_fail_target = "tests/modules/pricing/test_ux5_quote_persistence.py"
     empty_target = "tests/modules/decision/test_ux5_host_registration.py"
@@ -537,6 +560,10 @@ def test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips(tmp_path,
             dest.write_text('import pytest\ndef test_stub(): pytest.skip("fixture")\n', encoding="utf-8")
         elif outcome == "fail" and rel == skip_fail_target:
             dest.write_text('import pytest\ndef test_stub(): pytest.fail("fixture")\n', encoding="utf-8")
+        elif outcome == "crash" and rel == skip_fail_target:
+            dest.write_text("import os\ndef test_stub(): os.kill(os.getpid(), 9)\n", encoding="utf-8")
+        elif outcome == "no result" and rel == skip_fail_target:
+            dest.write_text("import os\ndef test_stub(): os._exit(0)\n", encoding="utf-8")
         elif outcome == "empty" and rel == empty_target:
             dest.write_text("# intentionally empty\n", encoding="utf-8")
         else:
@@ -555,6 +582,12 @@ def test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips(tmp_path,
     elif outcome == "fail":
         assert result.returncode != 0, output
         assert f"PG16-JUNIT file={skip_fail_target} tests=1 executed=1 skipped=0 failures=1 errors=0" in result.stdout
+    elif outcome in {"crash", "no result"}:
+        assert result.returncode != 0, output
+        assert "PG16-JUNIT module=pricing missing xml=" in result.stdout
+        assert "PG16-JUNIT module=service_cases" not in result.stdout  # the groups after it still report
+        assert "service_cases/test_ux5_persistence_recovery.py tests=1 executed=1" in result.stdout
+        assert f"PG16-TOTAL files={len(targets)} " in result.stdout
     elif outcome == "empty":
         assert result.returncode != 0, output
         assert f"PG16-JUNIT file={empty_target} tests=0 executed=0 skipped=0 failures=0 errors=0" in result.stdout
