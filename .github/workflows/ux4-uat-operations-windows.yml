@@ -11,7 +11,7 @@ on:
       scope:
         description: "Operations scope to execute"
         type: choice
-        default: uc01
+        default: uc01-uc07
         options:
           - uc01
           - uc01-uc07
@@ -33,7 +33,7 @@ jobs:
       CANDIDATE_SHA: 6d0f8743eeb086827dec7559f3f8f829a19edeec
       PRODUCT_SHA: 7253c90065bbc2c5591360c4e25bb14255fe3efa
       UAT_PR: "120"
-      SCOPE: ${{ inputs.scope || 'uc01' }}
+      SCOPE: ${{ inputs.scope || 'uc01-uc07' }}
       PYTHONUTF8: "1"
     steps:
       # inspect_receipt.tool_revision() compares raw working-tree bytes with Git blobs.

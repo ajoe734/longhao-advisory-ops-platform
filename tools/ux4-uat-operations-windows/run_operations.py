@@ -401,10 +401,13 @@ def verify_bundle(
     require(start.utcoffset() == timedelta(0) and end.utcoffset() == timedelta(0) and start < end,
             "invalid UTC timestamps")
     commands = receipt["commands"]
+    setup_only = tuple(k for k in SETUP_COMMANDS if k != "browser")
     require(
         isinstance(commands, dict)
         and set(commands) == set(SETUP_COMMANDS)
-        and all(type(commands[k]) is int and commands[k] == 0 for k in SETUP_COMMANDS),
+        and all(type(commands[k]) is int and commands[k] == 0 for k in setup_only)
+        and type(commands["browser"]) is int
+        and commands["browser"] in (0, 1),
         "setup commands incomplete or failed",
     )
 
@@ -431,7 +434,9 @@ def verify_bundle(
 
     summary = checked["summary"]
     require(isinstance(summary, dict), "internal summary error")
-    if not allow_item_failures and summary["failed"] > 0:
+    if commands["browser"] != 0 and summary["failed"] == 0:
+        raise ValueError("browser exited non-zero without recording a failed item")
+    if not allow_item_failures and (summary["failed"] > 0 or commands["browser"] != 0):
         raise ValueError(f"bundle contains {summary['failed']} failed item(s)")
 
     return {

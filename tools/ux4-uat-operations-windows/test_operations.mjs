@@ -342,6 +342,7 @@ test("failed item fails strict verify, passes integrity verify with --allow-item
       receipt.item_statuses[target.id] = "failed";
       receipt.summary.passed -= 1;
       receipt.summary.failed += 1;
+      receipt.commands.browser = 1;
     });
     const strict = runVerify(dir, receiptHash, "uc01");
     assert.notEqual(strict.status, 0);
@@ -349,6 +350,14 @@ test("failed item fails strict verify, passes integrity verify with --allow-item
     const integrity = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures"]);
     assert.equal(integrity.status, 0, integrity.stderr);
     assert.equal(JSON.parse(integrity.stdout).failed, 1);
+  });
+  withTemp(dir => {
+    const { receiptHash } = buildBundle(dir, "uc01", ({ receipt }) => {
+      receipt.commands.browser = 1;
+    });
+    const res = runVerify(dir, receiptHash, "uc01", ["--allow-item-failures"]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /without recording a failed item/);
   });
   withTemp(dir => {
     const { receiptHash } = buildBundle(dir, "uc01", ({ ops, receipt }) => {
