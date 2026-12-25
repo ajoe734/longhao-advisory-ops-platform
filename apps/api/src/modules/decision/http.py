@@ -121,6 +121,10 @@ def create_router(
     async def get_decision_case(request: Request, decision_case_id: str):
         return _versioned(inbox.get_case(staff(request), _uuid(decision_case_id)))
 
+    @router.get("/decision-cases/{decision_case_id}/source-status", operation_id="get_decision_source_status")
+    async def get_decision_source_status(request: Request, decision_case_id: str):
+        return inbox.source_status(staff(request), _uuid(decision_case_id))
+
     @router.post("/decision-cases/{decision_case_id}/actions", operation_id="act_on_decision_case")
     async def act_on_decision_case(request: Request, decision_case_id: str):
         principal = staff(request)
