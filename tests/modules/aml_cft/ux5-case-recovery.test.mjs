@@ -1365,7 +1365,7 @@ const outcomes = {
   request_information: ["pending", "approved", "退回補正"],
 };
 // Only the fields that belong to the chosen action or decision are sent.
-const details = {
+const sentFields = {
   escalate: { recommendation: "maintain" },
   request_edd: { requested_items: ["identity_document"] },
   deny: { restriction_scope: ["new_relationship"], release_conditions: ["合成解除條件"] },
@@ -1413,7 +1413,7 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
       assert.equal(url, path("case-1") + (label ? "/decision" : "/actions"));
       assert.ok(key);
       assert.equal(match, `"${version}"`);
-      assert.deepEqual(JSON.parse(body), { ...details[kind], ...(label
+      assert.deepEqual(JSON.parse(body), { ...sentFields[kind], ...(label
         ? { decision: kind, risk_level: kind === "deny" ? "high" : "standard", reason_code: "synthetic_probe", restricted_evidence_ids: ["evidence-1"] }
         : { action: kind, reason_code: "synthetic_probe", restricted_note_asset_id: "evidence-1" }) });
       ui.button("重送原請求").click();
