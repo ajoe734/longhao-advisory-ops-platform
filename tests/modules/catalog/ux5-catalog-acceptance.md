@@ -75,6 +75,14 @@
 
 G04、G14 只有一套規則：收件時缺漏即隔離，完整性代碼為 `missing_display_rights`、`missing_performance_fee_basis`、`missing_performance_trade_evidence_ref`。往前審查的三個動作會再核對一次，處理規則之前存入的資料。沒有可關閉的參數。
 
+### 接手後補的缺口
+
+| 編號 | 修正前（`815bdddd`） | 修正後（`e76ebb86`） | SF 測試 |
+| --- | --- | --- | --- |
+| G15 | 以未來時間核定新版並結束暫停時，`portfolio.catalog_resumed` 立刻發出且沒有生效時間，下游會提早恢復服務；新增測試得到 `KeyError: 'effective_at'` | 事件必填 `effective_at`，與 `portfolio.catalog_approved` 一致。排程中的版本先暫停再恢復，也保留原定生效時間 | `c_n01_scheduled_reopening_...`、`c_n01_resuming_before_...` |
+
+`portfolio.catalog_resumed` 是本卡新增的事件，`dev` 上還沒有消費者，所以必填欄位沒有相容性問題。
+
 ## 本機執行結果
 
 環境為 Python 3.12.3 與合成資料，PG 案例用本機 `pgserver` 16.2。候選 SHA 以 handoff 的 `CANDIDATE_SHA` 為準。DOM 測試須先建置，且 `python3` 要能載入 `requirements-dev.txt` 的套件。
@@ -96,6 +104,10 @@ node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflo
 | `catalog-subflows.test.mjs` 原 13 項與模組 `ux5-*.test.mjs` 111 項 | `2620a21f` | 124 | 0 | 0 | 正式 App 接真實服務與路由 |
 | `catalog-subflows.test.mjs` 新增 2 項 | `bce3e920` | 2 | 0 | 0 | 資料暫不可得、可核定 |
 | `tests/e2e/ux5_uat/test_catalog.py` | `69dfa236` 加畫面修改 | 38 | 37 | 0 | 未解，原因見下節 `receipt.py` |
+| 接手後：`tests/modules/catalog` 全部，含 G15 兩項 | `e76ebb86` | 362 | 0 | 0 | 含本機 PG 案例 |
+| 接手後：QA5、QA4、子流程、恢復命令與恢復 HTTP 五檔 | `e76ebb86` 的同內容工作樹 | 218 | 0 | 0 | 與上列部分重疊 |
+| 接手後：上列兩個 DOM 檔與模組 `ux5-*.test.mjs` | `e76ebb86` | 234 | 0 | 1 | 略過項需 hosted Chrome |
+| 接手後：跨模組、事件順序、平台執行期與 V4 分析四檔 | `e76ebb86` | 46 | 0 | 0 | 契約 parity 與公開庫檢查另行通過 |
 | 文件、契約、SQL、公開庫檢查 | `2620a21f` | 4 | 0 | 0 | 四個 `scripts/` 檢查 |
 
 ## Hosted CI 結果
@@ -109,6 +121,8 @@ node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflo
 | `ux5-browser-evidence` 三項 | 通過 | 診斷與退款，不含目錄 |
 | `ux5-uat` | 失敗 | DOM 測試 3433 項全過；離線收據 1144 通過、38 失敗（`test_catalog.py` 37 項、`test_runner.py` 1 項） |
 
+`720e50ad` 只比 `56fcfab3` 多一份文件更新，[執行紀錄 51700799474](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700799474) 的各 job 結果相同：只有 `ux5-uat` 失敗，其餘都通過。
+
 `ux5-uat` 的 S02.1 Chrome 情境在 1280、1440、1600×900 三種寬度各 17 步，互動都通過並留有截圖。收據核對因 `different catalog intake` 回 `BLOCKED`，所以這份瀏覽器結果還不能當驗收證據。38 項離線失敗是同一原因，見下節 `receipt.py`。
 
 ## 需要其他卡配合
@@ -116,8 +130,28 @@ node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflo
 | 對象 | 內容 |
 | --- | --- |
 | UX5-DECISION：`apps/api/src/modules/pantheon_intake/plugin.py` | 供應 `catalog:service_impact:read` 給 staff 的 `product_operator`、`research_supervisor`、`compliance_reviewer`、`compliance_supervisor`。合成模式目前要求 `runtime.catalog_service_links` 為空，需改接 `ServiceLinkPort.read(ServiceImpactRequest) -> ServiceLinkSnapshot \| None`。`CatalogSyncPort.read(CatalogSyncRequest)` 也尚未注入 |
-| Supervisor：`tests/e2e/ux5_uat/receipt.py` | `catalog_originals()` 嚴格比對整份回應，須補 fixture 新增的三個欄位。此檔不在本卡 scope，本卡未改 |
+| Supervisor：`tests/e2e/ux5_uat/receipt.py` | `catalog_originals()` 嚴格比對整份回應，須補 fixture 新增的三個欄位。此檔不在本卡 scope，本卡未改；修正與驗證見下節 |
 | UX5-PROFILE、UX5-SUBSCRIPTION、UX5-MATCH、UX5-DECISION | 試合併時只有產生檔 `api/schema-index.json` 衝突。後合併者先同步 `origin/dev` 再重跑 `api/build_contracts.py` |
+
+### `receipt.py` 的修正與驗證
+
+在拋棄式 clone 對 `815bdddd` 套用下列差異，未提交到本分支。仍是整份嚴格比對，三個欄位的預期值取自原始收件內容。
+
+```diff
+@@ def catalog_originals(world):
+                         risk_disclosure_version=description["risk_disclosure_version"],
++                        display_rights=source["display_rights"],
+                         **{"performance_" + k: source["performance_snapshot"][k] for k in
+-                           ("as_of", "period_start", "period_end", "return_bps", "verified")})
++                           ("as_of", "period_start", "period_end", "return_bps", "verified",
++                            "fee_basis", "trade_evidence_ref")})
+```
+
+| 範圍 | 未修正 | 套用後 |
+| --- | --- | --- |
+| `test_catalog.py` | 38 通過、37 失敗 | 75 通過 |
+| `test_runner.py` | hosted CI 1 項失敗 | 36 通過 |
+| 臨時負例：三個欄位各自刪除、改值，另加一項正向 | 未執行 | 7 通過，6 個負例都以 `different catalog intake` 拒絕 |
 
 ## 未驗與 TBD
 
