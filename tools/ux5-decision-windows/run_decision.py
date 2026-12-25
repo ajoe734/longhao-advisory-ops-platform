@@ -479,10 +479,13 @@ def verify_git_checkout(repo_dir: Path, expected_sha: str, label: str, *, requir
     ).strip()
     require(head == expected_sha, f"{label} checkout SHA mismatch: expected {expected_sha}, got {head}")
     if require_clean:
+        # Ignore untracked build artifacts (e.g. dist/, node_modules/, *.egg-info/)
+        # created by pip/npm prior to execution; tracked files must remain untouched.
         status = subprocess.check_output(
-            ["git", "-C", str(repo_dir), "status", "--porcelain"], text=True
+            ["git", "-C", str(repo_dir), "status", "--porcelain", "--untracked-files=no"],
+            text=True,
         ).strip()
-        require(status == "", f"{label} checkout is dirty")
+        require(status == "", f"{label} checkout has modified tracked files: {status}")
     return head
 
 
