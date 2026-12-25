@@ -65,7 +65,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 }
 .m04-filing :is(button, summary) { cursor: pointer; }
 .m04-filing button[aria-pressed="true"], .m04-buttons button[aria-pressed="true"] { color: var(--primary); background: var(--primary-bg); border-color: var(--primary); }
-.m04-filing button.primary { color: var(--on-primary); background: var(--primary); border-color: var(--primary); }
+.m04-stack button.primary { color: var(--on-primary); background: var(--primary); border-color: var(--primary); }
 .m04-filing button:disabled { cursor: not-allowed; color: var(--text-secondary); background: var(--neutral-bg); border-color: var(--border); }
 .m04-filing textarea { width: 100%; display: block; margin-top: var(--space-1); }
 .m04-filing summary { color: var(--primary); padding-block: var(--space-2); }

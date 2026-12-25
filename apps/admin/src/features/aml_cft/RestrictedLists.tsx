@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ActionError, describe } from "../../screens/common";
+import { useDraft } from "../../shell/drafts";
 import { StatePanel } from "../../shell/states";
 import { idempotencyKey, navigate, taipeiTime, useViewState, type DevIdentity } from "../../shell/runtime";
 import { AmlCaseList } from "./AmlWorkbench";
@@ -199,6 +200,7 @@ function CheckList({ api, memory, toHeading }: ListProps) {
     if (live.current) setRestart(next);
   };
 
+  // Resolves to true only when a first request was refused and nothing changed.
   async function send(request: Restart, first: boolean) {
     if (busy || (first ? memory.restart : memory.restart !== request)) return;
     // Reserve before dispatch. Leaving the page or losing the reply must not free the key.
@@ -216,8 +218,10 @@ function CheckList({ api, memory, toHeading }: ListProps) {
     } catch (failure) {
       const problem = failure instanceof M04ApiError ? failure.problem : null;
       // A refused first request changed nothing. A refused lookup proves nothing about the original.
-      if (first && problem && problem.status < 500 && !problem.retryable) keep();
+      const refused = first && !!problem && problem.status < 500 && !problem.retryable;
+      if (refused) keep();
       if (live.current && problem && problem.status < 500) setError(describe(failure));
+      return refused;
     } finally {
       if (live.current) setBusy(false);
     }
@@ -257,7 +261,7 @@ function CheckList({ api, memory, toHeading }: ListProps) {
         </tr>)}</tbody>
       </table></div>
       {query.application_id && items.filter(row => isAllowed(row.allowed_actions, "start_aml_screening") && row.restricted_identity_asset_id)
-        .map(row => <RecheckForm key={row.id} row={row} disabled={busy || !!restart} onSend={(body) => void send({
+        .map(row => <RecheckForm key={row.id} row={row} disabled={busy || !!restart} onSend={(body) => send({
           key: idempotencyKey("aml_screening"), body, application: row.application_id, sent: new Date().toISOString(),
         }, true)} />)}
       <button onClick={reload}>重新整理</button>
@@ -266,23 +270,25 @@ function CheckList({ api, memory, toHeading }: ListProps) {
   </>;
 }
 
-function RecheckForm({ row, disabled, onSend }: { row: ScreeningEntry; disabled: boolean; onSend: (body: Record<string, unknown>) => void }) {
-  const [policy, setPolicy] = useState("");
-  const [reason, setReason] = useState("");
+function RecheckForm({ row, disabled, onSend }: { row: ScreeningEntry; disabled: boolean; onSend: (body: Record<string, unknown>) => Promise<boolean | void> }) {
+  const [saved, save] = useDraft(`aml-recheck:${row.id}`);
+  const { policy = "", reason = "" } = (saved ? JSON.parse(saved) : {}) as { policy?: string; reason?: string };
+  const change = (next: { policy: string; reason: string }) => save(next.policy || next.reason ? JSON.stringify(next) : "");
   const missing = !policy.trim() || !reason.trim();
   return <form className="m04-stack" aria-label="重新檢核" onSubmit={(event) => {
     event.preventDefault();
     if (disabled || missing) return;
-    onSend({
+    save("");
+    void onSend({
       application_id: row.application_id, customer_id: row.customer_id, kyc_submission_id: row.kyc_submission_id,
       scope: row.scope, restricted_identity_asset_id: row.restricted_identity_asset_id,
       screening_policy_version: policy.trim(), reason_code: reason.trim(),
-    });
+    }).then(refused => { if (refused) save(saved); });
   }}>
     <div className="m04-decision-grid">
       <label>目前有效的政策版本（原檢核 {row.policy_version}）
-        <input maxLength={80} disabled={disabled} value={policy} onChange={(event) => setPolicy(event.target.value)} required /></label>
-      <label>重新檢核理由<input maxLength={80} disabled={disabled} value={reason} onChange={(event) => setReason(event.target.value)} required /></label>
+        <input maxLength={80} disabled={disabled} value={policy} onChange={(event) => change({ policy: event.target.value, reason })} required /></label>
+      <label>重新檢核理由<input maxLength={80} disabled={disabled} value={reason} onChange={(event) => change({ policy, reason: event.target.value })} required /></label>
     </div>
     <p>沿用原送件與身分資料。資料不足時，請先由客戶在網站補正。</p>
     <div className="m04-buttons"><button type="submit" disabled={disabled || missing}>重新檢核</button></div>

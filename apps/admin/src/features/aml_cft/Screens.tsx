@@ -4,6 +4,7 @@ import { idempotencyKey, navigate, routeParam, useViewState } from "../../shell/
 import { AmlCaseDetail } from "./AmlWorkbench";
 import { OfficerActionForm } from "./CaseForms";
 import { CheckStatusPanel } from "./CheckStatusPanel";
+import { useCaseDraft } from "./caseDraft";
 import { canCite } from "./EvidenceSelection";
 import { FilingWorkbench, filingReader, type FilingMemory } from "./FilingWorkbench";
 import { RestrictedLists, listMemory } from "./RestrictedLists";
@@ -146,6 +147,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   const lists = listMemory(session);
   const [filing, setFiling] = useState(lists.opened?.id === id && !!lists.opened?.filing);
   const [recovery, setRecovery] = useState(memory.recovery);
+  const draft = useCaseDraft(`aml:${id}`);
   const active = useRef(false);
   useLayoutEffect(() => {
     active.current = true;
@@ -185,6 +187,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       // Keep the pending command and version floor. Only a complete, current
       // read can grant replay authority again after access was denied.
       delete memory.authority;
+      draft.discard();
       return;
     }
     if (state.kind === "ready" || state.kind === "stale" || state.kind === "waiting" || state.kind === "incomplete") {
@@ -259,6 +262,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     if (retry ? command !== retry || !replayAllowed
       : state.kind !== "ready" || !offered(state.value, command)) return;
     // A route change while POST is in flight also leaves its result unknown.
+    if (!retry) draft.send(command.operation === "decide_aml_case" ? "review" : "investigation");
     remember({ kind: "unknown", command });
     setReadError("");
     setPending(true);
@@ -286,6 +290,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       if (reason.kind === "conflict") {
         const known = Math.max(reason.currentVersion ?? 0, memory.floor);
         reason.currentVersion = known > command.original.version ? known : null;
+        if (!retry) draft.refused();
         remember(reason);
         setState(reason);
       } else if (reason.kind === "denied") {
@@ -294,13 +299,17 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       } else if (reason.problem.status === 422 && reason.problem.code === "evidence_not_found") {
         // Evidence validation precedes receipt lookup. A rejected replay
         // cannot establish that the original request failed.
-        if (!retry) remember();
+        if (!retry) {
+          draft.refused();
+          remember();
+        }
         delete memory.authority;
         setState({ kind: "missingEvidence" });
       } else if (retry || !(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
         setNeedsLookup(!retry);
         setMessage("原請求待查，結果尚未確認。請查原案件核對處理紀錄。");
       } else {
+        draft.refused();
         remember();
         setError(REFUSAL_TEXT[failure.problem.code] ?? describe(failure));
       }
@@ -354,10 +363,10 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     return <div className="m04-stack">
       {message && <p role="status">{message}</p>}
       <ActionError error={error} />
-      <FilingWorkbench item={state.value} api={api} identity={reader} memory={memory.filing}
+      <FilingWorkbench item={state.value} api={api} identity={reader} memory={memory.filing} draft={draft}
         noteVersion={noteVersion} refresh={refresh} leave={leave}
         settle={RESOLVED.includes(state.value.state) && !!state.value.available_case_actions?.length
-          && <OfficerActionForm key={state.value.version} state={{ kind: "ready", value: state.value }} busy={pending}
+          && <OfficerActionForm key={state.value.version} state={{ kind: "ready", value: state.value }} busy={pending} draft={draft}
             onSubmit={(kind, reason, note, detail) => act("investigation", kind, reason, note, detail)} />} />
     </div>;
   }
@@ -401,7 +410,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         <p>原送出版本 {state.value.version}，{state.message}（目前版本：{state.currentVersion ?? "待重讀"}）</p>
         <button disabled={pending} onClick={() => void reread()}>重載並檢視差異</button>
       </div>
-    </section> : <AmlCaseDetail key={recovery?.kind === "unknown" ? "unknown" : state.kind} state={state} busy={pending || !!recovery || missingSubject}
+    </section> : <AmlCaseDetail key={recovery?.kind === "unknown" ? "unknown" : state.kind} state={state} draft={draft}
+      busy={pending || !!recovery || missingSubject}
       onFiling={reader && !missingSubject && state.kind === "ready" && !recovery ? () => setFiling(true) : undefined}
       onInvestigate={(kind, reason, note, detail) => act("investigation", kind, reason, note, detail)}
       onReview={(kind, reason, ids, detail) => act("review", kind, reason, ids, detail)} onReload={reread} />}

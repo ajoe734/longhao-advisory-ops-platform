@@ -1,6 +1,8 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { idempotencyKey, taipeiTime, type DevIdentity } from "../../shell/runtime";
 import { confirmImpact, StatePanel } from "../../shell/states";
+import { RestoredDraft } from "./CaseForms";
+import { useDraftFields, type CaseDraft } from "./caseDraft";
 import { EvidenceSelection, canCite, evidenceCandidates } from "./EvidenceSelection";
 import { FILING_STATE_LABEL } from "./labels";
 import { filingId, M04ApiError, validSummary, type FetchM04Api, type Versioned } from "./api";
@@ -30,6 +32,7 @@ type Props = {
   api: FetchM04Api;
   identity: DevIdentity;
   memory: FilingMemory;
+  draft: CaseDraft;
   noteVersion: (version: number) => void;
   refresh: () => void;
   leave: () => void;
@@ -110,7 +113,7 @@ function matches(props: Props, history: FilingHistory, request: Request, respons
 }
 
 export function FilingWorkbench(props: Props) {
-  const { item, identity, api, memory, refresh, leave, noteVersion, settle } = props;
+  const { item, identity, api, memory, draft, refresh, leave, noteVersion, settle } = props;
   const [read, setRead] = useState<Read>({ kind: "loading" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -159,6 +162,9 @@ export function FilingWorkbench(props: Props) {
       body, revision, document: current?.document_sha256, sent: new Date().toISOString(),
     };
     // Reserve before dispatch: unmount or a lost response must not free a key.
+    if (!original && body.action !== "submit") {
+      draft.send(body.action === "approve" || body.action === "return" ? reviewSection(revision) : "filing");
+    }
     request.confirmedPending = false;
     memory.pending = request;
     sending.current = true;
@@ -184,13 +190,16 @@ export function FilingWorkbench(props: Props) {
         setRead({ kind: "denied" });
       } else if (status === 412 && !original) {
         delete memory.pending;
+        // The original text stays available for comparison only, never prefilled over a newer revision.
         memory.conflict = request;
         setRead({ kind: "changed" });
       } else if (!original && status && [400, 422, 428].includes(status)) {
         delete memory.pending;
+        draft.refused();
         setError("申報未受理，請核對全文、理由及引用證據。");
       } else if (!original && status === 409 && body.action !== "submit") {
         delete memory.pending;
+        draft.refused();
         setError("申報版本或證據不符，請重新讀取並核對補正內容。");
       } else {
         setRead({ kind: "unknown" });
@@ -224,6 +233,9 @@ export function FilingWorkbench(props: Props) {
   </section>;
 }
 
+// A reason belongs to the exact revision it was written for.
+const reviewSection = (revision: number) => `filing-review-${revision}`;
+
 type DetailProps = Props & {
   history: FilingHistory;
   busy: boolean;
@@ -231,14 +243,14 @@ type DetailProps = Props & {
 };
 
 function FilingDetail(props: DetailProps) {
-  const { item, history, memory, busy, send } = props;
+  const { item, history, memory, draft: unsent, busy, send } = props;
   const rows = history.revisions;
   const latest = rows.at(-1);
   const [selected, select] = useState(rows.length);
   const row = rows[selected - 1];
-  const [content, setContent] = useState("");
+  const [{ content }, write, restoredContent] = useDraftFields(unsent, "filing", { content: "" });
   const [ids, setIds] = useState<string[]>([]);
-  const [reason, setReason] = useState("");
+  const [{ reason }, explain, restoredReason] = useDraftFields(unsent, reviewSection(rows.length), { reason: "" });
   const [compared, setCompared] = useState(false);
   const { officer, reviewer } = authority(props, history);
   const { pending, conflict } = memory;
@@ -292,9 +304,10 @@ function FilingDetail(props: DetailProps) {
         {available && stale && <p role="alert">案件已異動，須重建稿件並重新核決。</p>}
         {available && !officer && !reviewer && <p>目前無可確認的申報操作權限，僅供調閱。</p>}
         {available && reviewer && !stale && row?.state === "draft" && decision && <>
+          <RestoredDraft shown={restoredReason} />
           <label>核決理由或退回缺項
             <textarea required autoComplete="off" spellCheck={false} value={reason} disabled={busy}
-              onChange={event => setReason(event.target.value)} />
+              onChange={event => explain({ reason: event.target.value })} />
           </label>
           <div className="m04-buttons">
             <button disabled={busy || !reason.trim()} onClick={() => void send({ action: "return", ...decision })}>退回申報稿</button>
@@ -305,19 +318,20 @@ function FilingDetail(props: DetailProps) {
           <button className="primary" disabled={busy} onClick={() => void send(submit)}>提交核准版本</button>
         </div>}
         {available && row?.state === "pending" && <p>請由持有原請求的提交人查詢。此處只能重讀已存紀錄。</p>}
-        {editable && <details open={!latest || latest.state === "returned" || latest.state === "correction_required" || stale}>
+        {editable && <details open={restoredContent || !latest || latest.state === "returned" || latest.state === "correction_required" || stale}>
           <summary>{latest?.receipt ? "製作補正版本" : "建立新稿"}</summary>
           <div className="m04-stack">
+            <RestoredDraft shown={restoredContent} />
             <label>申報全文（依據、類別與事實時間線）
               <textarea rows={5} required autoComplete="off" spellCheck={false} value={content} disabled={busy}
-                onChange={event => setContent(event.target.value)} />
+                onChange={event => write({ content: event.target.value })} />
             </label>
             <EvidenceSelection mode="multiple" legend="本稿引用受限附件" disabled={busy}
               candidates={evidenceCandidates(item).filter(({ asset_id, source }) => filingId(asset_id) && source !== "submission")}
               selected={ids} onChange={setIds} />
             <p>請填妥全文並依序選取附件。新稿須重新核決，原稿與回執保留。</p>
             <div className="m04-buttons">
-              <button disabled={busy} onClick={() => { setContent(""); setIds([]); }}>取消建稿</button>
+              <button disabled={busy} onClick={() => { write({ content: "" }); setIds([]); }}>取消建稿</button>
               <button className={latest?.state === "approved" && !stale ? "" : "primary"}
                 disabled={busy || !allowed(props, history, draft)} onClick={() => void send(draft)}>送申報核決</button>
             </div>

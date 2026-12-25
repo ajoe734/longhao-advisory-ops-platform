@@ -2,6 +2,7 @@ import { useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { taipeiTime } from "../../shell/runtime";
 import { DecisionForm, OfficerActionForm } from "./CaseForms";
+import type { CaseDraft } from "./caseDraft";
 import { ContextPanel, EddPanel, MatchPanel, RequestPanel } from "./CasePanels";
 import { ACTION_LABEL } from "./EvidenceSelection";
 import { CASE_STATE_LABEL, RISK_LABEL, TRIGGER_LABEL, list } from "./labels";
@@ -51,6 +52,7 @@ export function AmlCaseList({ state, scope, onSelect, onReload, onClear }: {
 export function AmlCaseDetail({
   state,
   busy,
+  draft,
   onInvestigate,
   onReview,
   onReload,
@@ -58,6 +60,7 @@ export function AmlCaseDetail({
 }: {
   state: ViewState<AmlCaseInvestigation>;
   busy: boolean;
+  draft: CaseDraft;
   onInvestigate: (kind: InvestigationAction, reasonCode: string, noteAssetId: string, detail: ActionDetail) => void;
   onReview: (kind: ReviewAction, reasonCode: string, evidenceIds: string[], detail: DecisionDetail) => void;
   onReload: () => void;
@@ -120,8 +123,8 @@ export function AmlCaseDetail({
             })}</ul>
           </details>}
           {(canAct || canDecide) && <p className="m04-restricted-banner">不可同一人完成受限例外製作與核定。</p>}
-          {canAct && <OfficerActionForm state={state} busy={busy} onSubmit={onInvestigate} />}
-          {canDecide && <DecisionForm state={state} busy={busy} onSubmit={onReview} />}
+          {canAct && <OfficerActionForm state={state} busy={busy} draft={draft} onSubmit={onInvestigate} />}
+          {canDecide && <DecisionForm state={state} busy={busy} draft={draft} onSubmit={onReview} />}
         </div>
         <ContextPanel item={item} />
       </div>

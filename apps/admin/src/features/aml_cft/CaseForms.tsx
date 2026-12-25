@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { confirmImpact } from "../../shell/states";
 import { taipeiTime } from "../../shell/runtime";
 import { EvidenceSelection, evidenceCandidates } from "./EvidenceSelection";
+import { useDraftFields, type CaseDraft } from "./caseDraft";
 import { INVESTIGATION_LABEL, ITEM_LABEL, RECOMMENDATION_LABEL, SCOPE_LABEL, codes, list } from "./labels";
 import type { ActionDetail, AmlCaseInvestigation, DecisionDetail, InvestigationAction, Recommendation, RequestedItem,
   RestrictionScope, ReviewAction, ViewState } from "./types";
@@ -15,6 +16,10 @@ function useEvidenceSelection(state: ViewState<AmlCaseInvestigation>) {
     snapshot && selection?.snapshot === snapshot ? selection.ids : [],
     (ids: string[]) => select(snapshot ? { snapshot, ids } : undefined),
   ] as const;
+}
+
+export function RestoredDraft({ shown }: { shown: boolean }) {
+  return shown ? <p role="status">已還原未送出的內容，證據須重新選取。</p> : null;
 }
 
 // The end of the chosen Taipei day. No statutory or company deadline is assumed.
@@ -47,20 +52,23 @@ const nextStep: Record<InvestigationAction, string> = {
   close_case: "關係處置、申報回執與下次覆核都交代後才能結案。結案不解除限制，紀錄繼續受限保存。",
 };
 
-export function OfficerActionForm({ state, busy, onSubmit }: {
+type OfficerFields = {
+  kind?: InvestigationAction; reason: string; items: RequestedItem[]; due: string;
+  recommendation: Recommendation | ""; scope: RestrictionScope[];
+};
+const NO_ACTION: OfficerFields = { reason: "", items: [], due: "", recommendation: "", scope: [] };
+
+export function OfficerActionForm({ state, busy, draft, onSubmit }: {
   state: ViewState<AmlCaseInvestigation> & { kind: "ready" | "stale" };
   busy: boolean;
+  draft: CaseDraft;
   onSubmit: (kind: InvestigationAction, reasonCode: string, noteAssetId: string, detail: ActionDetail) => void;
 }) {
   const item = state.value;
   const actions = item.available_case_actions ?? [];
-  const [chosen, setKind] = useState<InvestigationAction>();
-  const kind = chosen && actions.includes(chosen) ? chosen : actions[0];
-  const [reason, setReason] = useState("");
-  const [items, setItems] = useState<RequestedItem[]>([]);
-  const [due, setDue] = useState("");
-  const [recommendation, setRecommendation] = useState<Recommendation | "">("");
-  const [scope, setScope] = useState<RestrictionScope[]>([]);
+  const [fields, change, restored] = useDraftFields(draft, "investigation", NO_ACTION);
+  const { reason, items, due, recommendation, scope } = fields;
+  const kind = fields.kind && actions.includes(fields.kind) ? fields.kind : actions[0];
   const [noteIds, setNoteIds] = useEvidenceSelection(state);
   if (!kind) return null;
 
@@ -89,22 +97,23 @@ export function OfficerActionForm({ state, busy, onSubmit }: {
   };
 
   return <form className="m04-stack" onSubmit={submit}>
+    <RestoredDraft shown={restored} />
     <div className="m04-decision-grid">
       <label>調查動作
         <select disabled={busy} value={kind} onChange={(event) => {
-          setKind(event.target.value as InvestigationAction);
+          change({ kind: event.target.value as InvestigationAction });
           setNoteIds([]);
         }}>
           {actions.map(action => <option key={action} value={action}>{INVESTIGATION_LABEL[action]}</option>)}
         </select>
       </label>
-      <label>調查或處置理由<input disabled={busy} maxLength={80} value={reason} onChange={(event) => setReason(event.target.value)} required /></label>
+      <label>調查或處置理由<input disabled={busy} maxLength={80} value={reason} onChange={(event) => change({ reason: event.target.value })} required /></label>
       {(requesting || closing) && <label>{closing ? "下次覆核日（必填，週期待法遵核定）" : "補件期限（法定或核定時限待法遵設定）"}
-        <input type="date" disabled={busy} value={due} onChange={(event) => setDue(event.target.value)} required={closing} />
+        <input type="date" disabled={busy} value={due} onChange={(event) => change({ due: event.target.value })} required={closing} />
       </label>}
       {kind === "escalate" && <label>建議處置
         <select disabled={busy} value={recommendation} required
-          onChange={(event) => setRecommendation(event.target.value as Recommendation | "")}>
+          onChange={(event) => change({ recommendation: event.target.value as Recommendation | "" })}>
           <option value="">請選擇</option>
           {codes(RECOMMENDATION_LABEL).map(code => <option key={code} value={code}>{RECOMMENDATION_LABEL[code]}</option>)}
         </select>
@@ -113,13 +122,13 @@ export function OfficerActionForm({ state, busy, onSubmit }: {
     <p>{nextStep[kind]}</p>
     {requesting && <>
       <Choices legend={kind === "request_information" ? "要求補充的項目（必選）" : "要求補充的項目（未勾選時不通知客戶）"}
-        labels={ITEM_LABEL} selected={items} onChange={setItems} disabled={busy} />
+        labels={ITEM_LABEL} selected={items} onChange={items => change({ items })} disabled={busy} />
       {items.length > 0 && <CustomerNotice text={customerNotice(items, due && endOfDay(due))} />}
     </>}
-    {restricting && <Choices legend="擬限制範圍（必選）" labels={SCOPE_LABEL} selected={scope} onChange={setScope} disabled={busy} />}
+    {restricting && <Choices legend="擬限制範圍（必選）" labels={SCOPE_LABEL} selected={scope} onChange={scope => change({ scope })} disabled={busy} />}
     <EvidenceSelection legend={kind === "open_related_review" ? "本次複核的新證據" : "本次調查引用的受限筆記"} mode="single" disabled={busy}
       candidates={evidenceCandidates(item)} selected={noteIds} onChange={setNoteIds} />
-    <div className="m04-buttons"><button type="submit" disabled={busy || missing}>送出調查作業</button></div>
+    <div className="m04-buttons"><button type="submit" className={["cleared", "rejected", "closed"].includes(item.state) ? undefined : "primary"} disabled={busy || missing}>送出調查作業</button></div>
   </form>;
 }
 
@@ -137,16 +146,17 @@ const decisionImpact: Record<ReviewAction, string> = {
   deny: "限制所列範圍。業務端只收到中性狀態，解除須有新證據並重新核決。",
 };
 
-export function DecisionForm({ state, busy, onSubmit }: {
+type DecisionFields = { reason: string; items: RequestedItem[]; scope: RestrictionScope[]; conditionText: string };
+const NO_DECISION: DecisionFields = { reason: "", items: [], scope: [], conditionText: "" };
+
+export function DecisionForm({ state, busy, draft, onSubmit }: {
   state: ViewState<AmlCaseInvestigation> & { kind: "ready" | "stale" };
   busy: boolean;
+  draft: CaseDraft;
   onSubmit: (kind: ReviewAction, reasonCode: string, evidenceIds: string[], detail: DecisionDetail) => void;
 }) {
   const item = state.value;
-  const [reason, setReason] = useState("");
-  const [items, setItems] = useState<RequestedItem[]>([]);
-  const [scope, setScope] = useState<RestrictionScope[]>([]);
-  const [conditionText, setConditionText] = useState("");
+  const [{ reason, items, scope, conditionText }, change, restored] = useDraftFields(draft, "review", NO_DECISION);
   const [evidenceIds, setEvidenceIds] = useEvidenceSelection(state);
   const conditions = conditionText.split("\n").map(line => line.trim()).filter(Boolean);
   const conditionsValid = conditions.length > 0 && conditions.length <= 10 && conditions.every(line => line.length <= 200);
@@ -165,14 +175,15 @@ export function DecisionForm({ state, busy, onSubmit }: {
   };
 
   return <div className="m04-stack">
-    <label className="m04-field">核定或退回理由<input disabled={busy} maxLength={80} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
+    <RestoredDraft shown={restored} />
+    <label className="m04-field">核定或退回理由<input disabled={busy} maxLength={80} value={reason} onChange={(event) => change({ reason: event.target.value })} /></label>
     <EvidenceSelection legend="本次核決引用的受限證據" mode="multiple" disabled={busy}
       candidates={evidenceCandidates(item)} selected={evidenceIds} onChange={setEvidenceIds} />
-    <Choices legend="退回項目（退回補正時必選）" labels={ITEM_LABEL} selected={items} onChange={setItems} disabled={busy} />
-    <Choices legend="限制範圍（核定限制時必選）" labels={SCOPE_LABEL} selected={scope} onChange={setScope} disabled={busy} />
+    <Choices legend="退回項目（退回補正時必選）" labels={ITEM_LABEL} selected={items} onChange={items => change({ items })} disabled={busy} />
+    <Choices legend="限制範圍（核定限制時必選）" labels={SCOPE_LABEL} selected={scope} onChange={scope => change({ scope })} disabled={busy} />
     <label className="m04-field">解除條件（核定限制時必填，每行一項，最多 10 項）
       <textarea rows={3} disabled={busy} autoComplete="off" spellCheck={false} value={conditionText}
-        onChange={(event) => setConditionText(event.target.value)} />
+        onChange={(event) => change({ conditionText: event.target.value })} />
     </label>
     <p>風險分級、限制政策與核決權限待法遵核定。未勾選的服務不列入本次限制範圍。</p>
     <div className="m04-buttons">
