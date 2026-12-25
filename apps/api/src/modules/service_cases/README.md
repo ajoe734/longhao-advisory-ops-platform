@@ -1,7 +1,8 @@
 # M13 客服客訴模組
 
-此目錄實作 OpenAPI 1.0.0 的 14 個 M13 operationId。`domain.py` 與 `service.py`
-保存業務不變量，`http.py` 提供 framework-neutral controller 及可由 shared app
+此目錄實作 OpenAPI 1.0.0 的 31 個 M13 operationId。`domain.py` 與 `service.py`
+保存業務不變量，`case_context.py`（同案脈絡、進度、退回、併入原案、研究需求、工時校正）、
+`schedule.py`（履約日程）與 `activity_commands.py`（會員活動）為 `ServiceCaseService` 的 mixin；`http.py` 提供 framework-neutral controller 及可由 shared app
 掛載的 FastAPI router；`ports.py`／`automation.py` 的 fake 只接受合成 fixture，
 production composition（`ServiceCaseService(..., environment="production")`）
 會拒絕任何 `is_fake=True` adapter。
@@ -33,6 +34,12 @@ production composition（`ServiceCaseService(..., environment="production")`）
   只由 `ownership.assignment_changed` consumer 投影，不受
   `assign_service_case`（服務承辦人）或 `resolve_service_case` 影響，兩者分離
   對應 REQ-M13-012。
+- 權責模組保留權威：案件脈絡只讀 M02 契約、M07／M08 研究、M09 交付與 M14 款項退款的
+  目前狀態。讀不到時顯示 `unavailable`，不當成沒有；不屬於本案客戶的紀錄不描述。
+- 客戶收到的版本不改寫：研究更正只記 `replacement_publication_id`，`publication_id` 保留原版。
+  撤回、更正或過期的研究不能核准或送出回覆，尚未交給通路的回覆會取消。
+- 到期工作不可誤報為零：`list_service_schedule` 的 `source_state` 不是 `complete` 時，清單不完整。
+- 工時以通話或會議紀錄為來源；不同於來源時需理由，校正另存一筆並保留原值。
 - 結案需要證據：`resolve_service_case` 缺 `customer_notice_evidence_id` 等必填
   欄位時回 422；成功結案會寫入一筆不可變 `CaseResolution` 記錄
   （對應 `support.case_resolved` 事件的 `resolution_record_id`），reopen 不會

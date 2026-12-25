@@ -1237,6 +1237,8 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
         now = self._clock()
 
         def authorize(state: StoreState) -> None:
+            if text is None and self._is_service_agent(context):
+                return  # Any agent can ask for a standard reply. The sources are checked before the case is looked up.
             case = self._case_visible_to_staff(state, context, case_id)
             if case is None or not self._can_draft(context, case, written=text is not None):
                 raise ForbiddenError("this reply needs its assigned handler", code="case_draft_not_authorized")

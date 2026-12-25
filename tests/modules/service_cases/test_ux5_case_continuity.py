@@ -451,6 +451,23 @@ def test_reclassifying_into_a_complaint_needs_an_independent_handler_again(scena
             403, "case_resolution_not_authorized")
 
 
+def test_changing_the_category_or_joining_cannot_drop_an_unconfirmed_result(scenario):  # noqa: F811
+    s, profile = scenario
+    customer, contract = profile["customer_id"], {"contract_id": profile["contract_id"]}
+    first = open_case(s, customer, "billing", persona=MEMBER, **contract).body
+    for category, code in (("refund", "refund_outcome_pending"), ("technical", "technical_result_pending")):
+        case_id = open_case(s, customer, category, **contract).body["id"]
+        denied(s, AGENT, "save_case_progress", 409, code, case_id=case_id, etag=detail(s, case_id).etag,
+               note="改列一般帳務", next_step="結案", category="billing")
+    refund = open_case(s, customer, "refund", **contract).body["id"]
+    denied(s, AGENT, "link_original_case", 409, "original_case_mismatch", case_id=refund, etag=detail(s, refund).etag,
+           original_case_id=first["id"], reason_code="same_problem")
+    complaint = open_case(s, customer, "complaint", **contract).body["id"]
+    denied(s, AGENT, "save_case_progress", 403, "case_reclassification_not_authorized", case_id=complaint,
+           etag=detail(s, complaint).etag, note="降為一般詢問", next_step="結案", category="other")
+    assert stored(s, complaint).category == "complaint"
+
+
 # ---- S14.1 ----------------------------------------------------------------------------
 
 

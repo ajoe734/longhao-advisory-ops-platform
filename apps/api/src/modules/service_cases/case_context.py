@@ -131,7 +131,7 @@ class CaseContinuityCommands:
             original = self._stored_case(state, context.tenant_id, original_id)
             if (not case.customer_id or original.customer_id != case.customer_id or original.joined_to_case_id
                     or (original.created_at, original.id) >= (case.created_at, case.id) or case.annual_review
-                    or (case.category == "complaint" and original.category != "complaint")):
+                    or (case.category in {"complaint", "refund"} and original.category != case.category)):
                 raise ConflictError("the earlier case must be the same customer's original problem", code="original_case_mismatch")
             if original.status in ENDED:
                 raise ConflictError("reopen the original case first", code="original_case_ended")
@@ -252,6 +252,11 @@ class CaseContinuityCommands:
             raise ConflictError("the contract obligation fixes this category", code="annual_obligation_required")
         if required and not self._is_assigned_specialist(context, case):
             raise ForbiddenError("only the assigned specialist can reclassify this case", code="case_reclassification_not_authorized")
+        # A refund or repair still has to be confirmed. Calling it something else does not answer it.
+        if case.category in {"refund", "technical"}:
+            pending = self._refund_block(state, case) or self._task_block(state, case)
+            if pending is not None:
+                raise pending
         case.category = category
         if self._required_qualification(case) == required:
             return
