@@ -26,6 +26,10 @@ SOURCE_CONDITIONS = {
 # Sources whose candidates must show a concrete question or request, usable customer
 # data and capacity. Reading counts and asset size never stand in for these.
 UPGRADE_SOURCES = frozenset({"S03", "S04"})
+# Only a member moves up to this service. The customer's own request needs usable data too.
+GUIDED_SERVICE = "GUIDED_ADVISORY"
+# A member's assessment for the offered service. It may follow the assignment, never the quote.
+TARGET_ASSESSMENT = "target_service_assessment"
 # The customer asked for this service in the event itself.
 REQUEST_SOURCES = frozenset({"S01", "S07"})
 DEMAND_KINDS = frozenset({"question", "request"})
@@ -46,6 +50,7 @@ SOURCE_FIELDS = {
 WAITING_REASONS = frozenset({
     "data_required", "contract_dates_conflict", "payment_result_unknown", "payment_obstacle",
     "capacity_insufficient", "capacity_unknown", "contact_cooldown",
+    "policy_parameters_pending", "data_use_not_approved",
 })
 
 # Who has to act before the candidate can move. Roles, not people.
@@ -60,6 +65,7 @@ REASON_HANDLERS = {
     "payment_result_unknown": "finance", "payment_obstacle": "finance",
     "capacity_insufficient": "service_supervisor", "capacity_unknown": "service_supervisor",
     "offer_unavailable": "sales_supervisor",
+    "policy_parameters_pending": "sales_supervisor", "data_use_not_approved": "sales_supervisor",
 }
 
 

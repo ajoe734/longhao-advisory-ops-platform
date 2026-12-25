@@ -10,8 +10,8 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 
 from .domain import ConflictError, DependencyUnavailableError, wire_time
 from .source_policy import (
-    AnnualObligation, Capacity, DataItem, DataUse, DemandEvidence, FixedOffer, RenewalFacts, RuleSettings,
-    SOURCE_CONDITIONS, SOURCE_FIELDS, SourceRule, SourceSignal,
+    GUIDED_SERVICE, AnnualObligation, Capacity, DataItem, DataUse, DemandEvidence, FixedOffer, RenewalFacts, RuleSettings,
+    SOURCE_CONDITIONS, SOURCE_FIELDS, TARGET_ASSESSMENT, SourceRule, SourceSignal,
 )
 
 
@@ -272,9 +272,9 @@ class SyntheticSourceInputs:
         covered = status == "valid" and offer.service_code in latest.service_codes
         items = [
             DataItem("suitability_assessment", "確認會員投資屬性仍有效", status, version=latest.rule_version if latest else None),
-            DataItem("target_service_assessment", "確認目標服務適合會員，由申辦流程完成", "valid" if covered else "missing", required=False),
+            DataItem(TARGET_ASSESSMENT, "確認目標服務適合會員，報價前完成", "valid" if covered else "missing", required=False),
         ]
-        if signal.source == "S04":
+        if offer.service_code == GUIDED_SERVICE:
             items.append(DataItem("portfolio_holdings", "親帶服務討論個別配置，未提供時不得假定持倉", "missing", required=False))
         return tuple(items)
 

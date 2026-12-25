@@ -46,7 +46,9 @@ class Feed(SyntheticSourceInputs):
         return self.held.get((customer_id, service_code))
 
     def data_items(self, tenant_id, signal, offer, at):
-        return self.items.get(signal.customer_id, (DataItem("suitability_assessment", "確認投資屬性", "valid"),))
+        return self.items.get(signal.customer_id, (
+            DataItem("suitability_assessment", "確認投資屬性", "valid"),
+            DataItem("target_service_assessment", "確認目標服務", "valid", required=False)))
 
     def capacity(self, tenant_id, offer, at):
         return self.readings.get(offer.service_code, Capacity("available"))
@@ -416,6 +418,50 @@ def test_c_e03_missing_data_is_not_a_failed_assessment(desk, status, reason):
     assert [item["reason"] for item in desk.generate("S04")] == (["assigned"] if reason == "data_required" else [])
 
 
+@pytest.mark.parametrize("offer, status, reason", [
+    ("guided", "missing", "data_required"), ("guided", "expired", "data_required"), ("guided", "unsuitable", "not_suitable"),
+    ("standard", "expired", "data_required"), ("standard", "unsuitable", "not_suitable"),
+])
+def test_e_step4_a_request_is_taken_up_and_quoted_only_with_a_usable_assessment(desk, offer, status, reason):
+    signal = desk.signal("S07", offer_code=offer)
+    desk.feed.items[signal.customer_id] = (DataItem("suitability_assessment", "確認投資屬性", status),)
+    row, = desk.generate("S07")
+    assert row["reason"] == "assigned"  # The customer asked, so someone answers.
+    case = desk.case(row["opportunity_id"])
+    assert case["offer_blockers"] == [reason, "target_assessment_required"] and case["data_items"][0]["status"] == status
+    assert "request_assessment" in case["allowed_actions"] and "recommend" not in case["allowed_actions"]
+    desk.refused(reason, row["opportunity_id"], "recommend")
+    desk.act(row["opportunity_id"], "request_assessment")
+    del desk.feed.items[signal.customer_id]  # The customer completed it and it is valid.
+    assert desk.act(row["opportunity_id"], "recommend").data["recommended_at"]
+
+
+@pytest.mark.parametrize("source, offer", [("S03", "standard"), ("S04", "guided"), ("S07", "standard"), ("S07", "guided")])
+def test_a_member_is_assessed_for_the_offered_service_before_its_quote(desk, source, offer):
+    signal = desk.signal(source, offer_code=offer)
+    items = (DataItem("suitability_assessment", "確認投資屬性", "valid"),
+             DataItem("target_service_assessment", "確認目標服務", "missing", required=False))
+    desk.feed.items[signal.customer_id] = items
+    row, = desk.generate(source)
+    assert row["reason"] == "assigned"  # The assessment follows a confirmed need. It does not hold the assignment.
+    desk.contact(row["opportunity_id"])
+    assert desk.case(row["opportunity_id"])["offer_blockers"] == ["target_assessment_required"]
+    desk.refused("target_assessment_required", row["opportunity_id"], "recommend")
+    desk.feed.items[signal.customer_id] = items[:1]  # A source that says nothing about it is not an answer.
+    desk.refused("target_assessment_required", row["opportunity_id"], "recommend")
+    desk.act(row["opportunity_id"], "request_assessment")
+    desk.feed.items[signal.customer_id] = (items[0], replace(items[1], status="valid"))
+    assert desk.act(row["opportunity_id"], "recommend").data["recommended_at"]
+
+
+def test_e_step4_a_first_subscription_is_assessed_in_its_own_application(desk):
+    signal = desk.signal("S07")
+    desk.feed.items[signal.customer_id] = (DataItem("suitability_assessment", "確認投資屬性", "missing"),)
+    row, = desk.generate("S07")
+    assert desk.case(row["opportunity_id"])["data_items"] == []
+    assert desk.act(row["opportunity_id"], "recommend").data["recommended_at"]
+
+
 # ---- UC-11-D -----------------------------------------------------------------
 
 
@@ -449,6 +495,26 @@ def test_d_e01_a_correction_stays_on_the_case_it_changes(desk):
     closed = desk.act(opportunity, "reclassify", actor=desk.actors.supervisor(), classification="source_corrected",
                       reason="契約到期日更正").data
     assert closed["reclassified"]["service_case_id"] is None and not desk.feed.opened
+
+
+@pytest.mark.parametrize("limit", ["no_consent", "complaint", "unreadable_contract"])
+def test_d_e01_a_date_the_contract_does_not_confirm_never_corrects_the_case(desk, limit):
+    signal, opportunity = desk.opened("S05")
+    before = desk.case(opportunity)
+    changes = {"consent_granted": False, "consent_evidence_id": None} if limit == "no_consent" else {}
+    if limit == "complaint":
+        desk.complaint(signal.customer_id)
+    if limit == "unreadable_contract":
+        desk.feed.renewals[signal.current_contract_id] = None
+    desk.signal("S05", signal.customer_id, current_contract_id=signal.current_contract_id,
+                current_entitlement_id=signal.current_entitlement_id, service_ends_at=NOW + timedelta(days=300), **changes)
+    row, = desk.generate("S05")
+    if limit != "unreadable_contract":
+        # Sales may not call, and contract operations still has to settle the date.
+        assert (row["reason"], row["handler"], row["waiting"]) == ("contract_dates_conflict", "contract_operations", True)
+    case = desk.case(opportunity)
+    assert case["date_corrections"] == [] and case["outreach_exclusion"] != "contract_dates_conflict"
+    assert case["opportunity"]["version"] == before["opportunity"]["version"]
 
 
 def contracted(desk, signal):
@@ -570,6 +636,27 @@ def test_f_only_a_renewal_that_needs_a_person_reaches_sales(desk, facts, demand,
         assert not desk.todos(signal.customer_id)
 
 
+@pytest.mark.parametrize("payment, reason", [("unknown", "payment_result_unknown"), ("failed", "payment_obstacle")])
+@pytest.mark.parametrize("limit", ["no_consent", "complaint"])
+def test_f_e01_finance_gets_the_payment_even_when_sales_may_not_call(desk, payment, reason, limit):
+    contract, ends = new_id(), NOW + timedelta(days=20)
+    changes = {"consent_granted": False, "consent_evidence_id": None} if limit == "no_consent" else {}
+    desk.feed.renewals[contract] = RenewalFacts(ends, "automatic", payment, new_id())
+    signal = desk.signal("S05", current_contract_id=contract, service_ends_at=ends, **changes)
+    if limit == "complaint":
+        desk.complaint(signal.customer_id)
+    row, = desk.generate("S05")
+    assert (row["reason"], row["handler"], row["waiting"]) == (reason, "finance", True)
+    assert row["renewal"]["payment_id"] and not desk.state.opportunities
+    # Every other failed condition stays readable, and it decides once the payment is settled.
+    blocked = "contact_consent_required" if limit == "no_consent" else "service_restricted"
+    assert blocked in [check["reason"] for check in row["checks"]]
+    desk.feed.renewals[contract] = replace(desk.feed.renewals[contract], payment="settled")
+    again, = desk.generate("S05")
+    assert (again["signal_id"], again["reason"], again["opportunity_id"]) == (signal.id, blocked, None)
+    assert [item["reason"] for item in again["history"]] == [reason]
+
+
 def test_f_e01_an_unknown_payment_pauses_the_open_case_and_returns_to_it(desk):
     signal, opportunity = desk.opened("S05")
     desk.contact(opportunity)
@@ -652,6 +739,30 @@ def test_undecided_parameters_can_be_tried_out_but_never_dispatch(desk, actors, 
     assert not desk.state.opportunities
 
 
+def test_an_event_of_an_undecided_version_still_waits_after_a_later_approval(desk, actors, monkeypatch):
+    initial = desk.feed.initial_rule
+    monkeypatch.setattr(desk.feed, "initial_rule", lambda tenant, source: replace(
+        initial(tenant, source), settings=replace(initial(tenant, source).settings, observation_window_days=None)))
+    early, unfit = desk.signal("S01"), desk.signal("S01", consent_granted=False, consent_evidence_id=None)
+    effective = NOW + timedelta(days=1)
+    desk.rule("S01", "draft", version=1, settings=SETTINGS, effective_from=wire_time(effective))
+    desk.rule("S01", "simulate", version=1)
+    desk.rule("S01", "submit", version=2, note="抽樣", sample=[{"signal_id": early.id, "finding": "valid"}])
+    desk.rule("S01", "approve", version=3, actor=replace(actors.supervisor(), actor_id=new_id()))
+    desk.now = effective + timedelta(days=1)
+    late = desk.signal("S01")
+    view = desk.service.list_source(actors.supervisor(), "S01", correlation_id=new_id()).data
+    expected = {early.id: (1, "policy_parameters_pending"), unfit.id: (1, "contact_consent_required")}
+    assert view["assignable"] is True
+    assert {row["signal_id"]: (row["rule_number"], row["reason"]) for row in view["preview"]} == {**expected, late.id: (2, "eligible")}
+    rows = {row["signal_id"]: row for row in desk.generate("S01", number=2, version=4)}
+    assert {key: (row["rule_number"], row["reason"]) for key, row in rows.items()} == {**expected, late.id: (2, "assigned")}
+    held = rows[early.id]
+    assert (held["waiting"], held["handler"], held["opportunity_id"]) == (True, "sales_supervisor", None)
+    assert [row.customer_id for row in desk.state.opportunities.values()] == [late.customer_id]
+    assert desk.generate("S01", number=2, version=4) == []
+
+
 def test_a_field_without_approved_use_stops_the_trial_until_it_is_removed(desk, actors):
     desk.signal("S03")
     fields = ["contact_basis", "service_entitlement", "service_demand"]
@@ -671,6 +782,22 @@ def test_a_field_without_approved_use_stops_the_trial_until_it_is_removed(desk, 
     with pytest.raises(ConflictError) as withdrawn:
         desk.generate("S03")
     assert withdrawn.value.code == "data_use_not_approved" and not desk.state.opportunities
+
+
+def test_a_value_of_the_wrong_type_is_refused_and_changes_nothing(desk):
+    signal, opportunity = desk.opened("S03")
+    for value in (["phone"], {"phone": 1}, 1):
+        desk.refused("validation_failed", opportunity, "record_outcome", error=ValidationError, outcome="contacted",
+                     next_step="再聯絡", contacted_at=wire_time(NOW), channel=value)
+        desk.refused("validation_failed", opportunity, "reclassify", error=ValidationError, actor=desk.actors.supervisor(),
+                     classification=value, reason="更正")
+    desk.rule("S03", "draft", version=1, settings=SETTINGS, effective_from=wire_time(NOW + timedelta(days=1)))
+    desk.rule("S03", "simulate", version=1)
+    before = desk.facts()
+    for value in ([signal.id], {"id": signal.id}, 1):
+        with pytest.raises(ValidationError):
+            desk.rule("S03", "submit", version=2, note="抽樣", sample=[{"signal_id": value, "finding": "valid"}])
+    assert desk.facts() == before
 
 
 def test_waiting_history_and_case_facts_survive_a_restart(desk, evidence, actors, tmp_path):

@@ -12,6 +12,7 @@ export const labels: Record<string, string> = {
   outside_renewal_window: "尚未進入續約窗口或已到期", offer_unavailable: "方案目前無法推薦",
   duplicate_open_opportunity: "已有未結商機，來源已接回原案",
   demand_confirmation_required: "需求待確認，沒有具體提問或要求", data_required: "等待客戶補充必要資料",
+  target_assessment_required: "尚未完成目標服務再評估，不能報價",
   need_reconfirmation_required: "原問題已處理，待客戶確認仍有需求", need_confirmation_required: "尚未確認客戶需求",
   contract_dates_conflict: "到期日與正式契約不一致", automatic_renewal: "正常自動續訂，不派業務",
   payment_result_unknown: "原付款結果待查，不可再次收款", payment_obstacle: "原付款未成立，先排除付款障礙",
@@ -49,6 +50,7 @@ export const checkLabels: Record<string, string> = {
   contract_dates: "到期日與契約一致", renewal_window: "在續約窗口內", renewal_payment: "沒有待查或未成立的付款",
   renewal_mode: "需要人工續約", offer: "固定方案已核准", existing_entitlement: "原方案未包含此服務",
   customer_data: "必要資料有效", capacity: "有服務容量", contact_cooldown: "不在聯絡冷卻期", duplicate: "沒有同目的未結機會",
+  rule_approval: "事件適用的規則版本可派案",
 };
 /** Conditions that stop a candidate even when every requirement is met. */
 export const EXCLUSIONS = new Set(["contact_limits", "existing_entitlement", "capacity", "contact_cooldown", "duplicate", "renewal_payment", "renewal_mode"]);

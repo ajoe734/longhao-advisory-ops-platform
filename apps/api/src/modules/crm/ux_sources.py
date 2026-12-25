@@ -14,7 +14,8 @@ from .domain import (
 from .repository import StoreState
 from .service import CrmService, ServiceResponse, _Outcome
 from .source_policy import (
-    DEMAND_KINDS, REASON_HANDLERS, REQUEST_SOURCES, RETENTION_KINDS, SOURCE_CONDITIONS, SOURCE_FIELDS, UPGRADE_SOURCES,
+    DEMAND_KINDS, GUIDED_SERVICE, REASON_HANDLERS, REQUEST_SOURCES, RETENTION_KINDS, SOURCE_CONDITIONS, SOURCE_FIELDS,
+    TARGET_ASSESSMENT, UPGRADE_SOURCES,
     ContactRecord, DateCorrection, Reclassification, RuleSettings, SourceAssignment, SourceDecision, SourceGeneration,
     SourceInputs, SourceRule, SourceSignal, cohort_key, cohort_month, same_day,
 )
@@ -82,6 +83,10 @@ class SourceCrmService(CrmService):
         if any(name not in uses or not uses[name].approved for name in rule.fields):
             blockers.append("data_use_not_approved")
         return blockers
+
+    def _rule_hold(self, tenant, rule, now) -> str | None:
+        """An event keeps the version of its own time. A later approved version does not clear an earlier one."""
+        return next(iter(self._rule_blockers(tenant, rule, now)), None)
 
     def _first_batch_at(self, state, tenant, rule):
         times = [row.evaluated_at for row in self._source_rows(state, tenant, rule.source) if row.rule_number == rule.number]
@@ -227,13 +232,15 @@ class SourceCrmService(CrmService):
         result = []
         for row in rows:
             self._body(row, {"signal_id", "finding", "reason"}, {"signal_id", "finding"})
+            if not isinstance(row["signal_id"], str):
+                raise ValidationError("signal_id must be text", field_name="sample")
             if not isinstance(row["finding"], str) or row["finding"] not in SAMPLE_FINDINGS:
                 raise ValidationError("unknown sample finding", field_name="sample")
             reason = self._text(row["reason"], "reason", 500).strip() if row.get("reason") is not None else None
             if row["finding"] != "valid" and not reason:
                 raise ValidationError("explain each misjudged or incomplete candidate", field_name="sample")
             result.append({"signal_id": row["signal_id"], "finding": row["finding"], "reason": reason})
-        if len({str(row["signal_id"]) for row in result}) != len(result):
+        if len({row["signal_id"] for row in result}) != len(result):
             raise ValidationError("sample candidates must be distinct", field_name="sample")
         return result
 
@@ -291,7 +298,7 @@ class SourceCrmService(CrmService):
                 applicable = self._active_rule(state, tenant, source, signal.occurred_at)
                 if applicable is None:
                     continue
-                decision = self._evaluate(state, tenant, signal, applicable, now)
+                decision = self._evaluate(state, tenant, signal, applicable, now, hold=self._rule_hold(tenant, applicable, now))
                 existing = state.source_decisions.get((tenant, signal.id))
                 if existing and source != "S06" and decision.reason == existing.reason:
                     continue  # Still waiting for the same fact. Keep the first result and its time.
@@ -416,7 +423,8 @@ class SourceCrmService(CrmService):
         if action == "record_outcome":
             if not isinstance(outcome, str) or outcome not in CONTACT_OUTCOMES:
                 raise ValidationError("a contact outcome and next step are required")
-            if command["channel"] is not None and command["channel"] not in CONTACT_CHANNELS:
+            if command["channel"] is not None and (
+                    not isinstance(command["channel"], str) or command["channel"] not in CONTACT_CHANNELS):
                 raise ValidationError("channel is not supported", field_name="channel")
             if (command["channel"] is None) != (command["contacted_at"] is None):
                 raise ValidationError("record the contact time together with its channel", field_name="contacted_at")
@@ -429,7 +437,8 @@ class SourceCrmService(CrmService):
                 raise ValidationError("a withdrawal carries the time the customer withdrew", field_name="withdrawn_at")
             if command["withdrawn_at"] and command["withdrawn_at"] > now:
                 raise ValidationError("a withdrawal cannot be in the future", field_name="withdrawn_at")
-        elif action == "reclassify" and command["classification"] not in CLASSIFICATIONS:
+        elif action == "reclassify" and (
+                not isinstance(command["classification"], str) or command["classification"] not in CLASSIFICATIONS):
             raise ValidationError("unknown classification", field_name="classification")
         return command
 
@@ -510,13 +519,26 @@ class SourceCrmService(CrmService):
             if signal.source != "S05":
                 blockers.append("already_entitled" if provider.held_entitlement(
                     tenant, signal.customer_id, offer.service_code, now) else None)
-                if signal.source in UPGRADE_SOURCES:
-                    blockers.append(self._data_reason(provider.data_items(tenant, signal, offer, now)))
+                items = self._data_items(tenant, signal, offer, now)
+                blockers.append(self._data_reason(items))
+                if items is not None and not any(row.item == TARGET_ASSESSMENT and row.status == "valid" for row in items):
+                    blockers.append("target_assessment_required")
                 blockers.append(self._capacity_reason(tenant, offer, now))
         return [reason for reason in blockers if reason]
 
+    def _data_items(self, tenant, signal, offer, now):
+        """Customer data this offer depends on. ``None`` for a first subscription, assessed in its own application."""
+        if signal.source == "S05":
+            return None
+        items = self._source_provider().data_items(tenant, signal, offer, now)
+        if signal.source in UPGRADE_SOURCES or offer.service_code == GUIDED_SERVICE:
+            return items
+        return items if any(row.required and row.status != "missing" for row in items) else None
+
     @staticmethod
     def _data_reason(items) -> str | None:
+        if items is None:
+            return None
         required = [row.status for row in items if row.required]
         if "unsuitable" in required:
             return "not_suitable"
@@ -710,8 +732,7 @@ class SourceCrmService(CrmService):
         provider = self._source_provider()
         renewal = provider.renewal(tenant, signal.current_contract_id, signal.current_entitlement_id, now) if signal.source == "S05" else None
         return {
-            "data_items": [row.wire() for row in provider.data_items(tenant, signal, offer, now)]
-            if offer and signal.source in UPGRADE_SOURCES else [],
+            "data_items": [row.wire() for row in self._data_items(tenant, signal, offer, now) or ()] if offer else [],
             "capacity": provider.capacity(tenant, offer, now).wire() if offer and signal.source != "S05" else None,
             "renewal": renewal.wire() if renewal else None,
             "existing_entitlement_id": provider.held_entitlement(tenant, signal.customer_id, offer.service_code, now)
@@ -849,12 +870,15 @@ class SourceCrmService(CrmService):
 
     def _preview(self, state, tenant, source, now):
         selected = set()
+        active = self._active_rule(state, tenant, source, now)
         for signal in self._pending(state, tenant, source, now):
             rule = self._active_rule(state, tenant, source, signal.occurred_at)
             if rule is not None:
-                yield self._evaluate(state, tenant, signal, rule, now, selected=selected)
+                # A blocked active version is shown as a trial list. Its own blockers stop the dispatch.
+                hold = self._rule_hold(tenant, rule, now) if rule.number != active.number else None
+                yield self._evaluate(state, tenant, signal, rule, now, selected=selected, hold=hold)
 
-    def _evaluate(self, state, tenant, signal, rule, now, *, selected=None, replay=False):
+    def _evaluate(self, state, tenant, signal, rule, now, *, selected=None, replay=False, hold=None):
         """Check every condition of the rule. The first one that fails is the reason shown."""
         source = signal.source
         if source == "S06":
@@ -869,6 +893,11 @@ class SourceCrmService(CrmService):
         check("source_condition", signal.condition != SOURCE_CONDITIONS[source][0], "source_condition_missing")
         if signal.annual_event_id is not None:
             check("annual_reference", not self._annual_reference(state, tenant, signal), "annual_reference_mismatch")
+        offer = provider.offer(tenant, signal.offer_code, now)
+        facts = self._live_facts(tenant, signal, offer, now)
+        if source == "S05":
+            # Contract operations and finance act on these whether or not sales may contact the customer.
+            self._renewal_fact_checks(check, signal, facts["renewal"])
         checks.append(("contact_basis", self._contact_basis_reason(state, tenant, signal)))
         checks.append(("contact_limits", self._contact_limit_reason(state, tenant, signal, now)))
         check("suitability", not signal.eligible or (source in UPGRADE_SOURCES and not self._upgrade_suitability(
@@ -880,8 +909,6 @@ class SourceCrmService(CrmService):
         if source in UPGRADE_SOURCES:
             check("demand", not self._demand_usable(signal, settings), "demand_confirmation_required")
         check("signal_count", signal.signals < settings.minimum_signals, "threshold_not_met")
-        offer = provider.offer(tenant, signal.offer_code, now)
-        facts = self._live_facts(tenant, signal, offer, now)
         if source == "S05":
             self._renewal_checks(check, signal, settings, facts["renewal"], now)
         check("offer", not offer or offer.status != "approved", "offer_unavailable")
@@ -890,13 +917,15 @@ class SourceCrmService(CrmService):
             if source != "S05":
                 check("existing_entitlement", facts["existing_entitlement_id"] is not None, "already_entitled")
             if source in UPGRADE_SOURCES:
-                checks.append(("customer_data", self._data_reason(provider.data_items(tenant, signal, offer, now))))
+                checks.append(("customer_data", self._data_reason(self._data_items(tenant, signal, offer, now))))
                 checks.append(("capacity", self._capacity_reason(tenant, offer, now)))
             if source in {"S01", "S02", "S03", "S04"} and settings.contact_cooldown_days is not None:
                 check("contact_cooldown", self._cooling_down(state, tenant, signal, settings, now), "contact_cooldown")
             linked = self._unclosed_target(state, tenant, signal.customer_id, offer.service_code, omit_source=source if replay else None)
             target = (signal.customer_id, offer.service_code)
             check("duplicate", linked is not None or (selected is not None and target in selected), "duplicate_open_opportunity")
+        if hold:
+            check("rule_approval", True, hold)
         reason = next((failed for _, failed in checks if failed), "eligible")
         if reason == "eligible" and selected is not None:
             selected.add((signal.customer_id, offer.service_code))
@@ -921,15 +950,18 @@ class SourceCrmService(CrmService):
         return window is None or demand.recorded_at >= signal.occurred_at - timedelta(days=window)
 
     @staticmethod
-    def _renewal_checks(check, signal, settings, facts, now):
+    def _renewal_fact_checks(check, signal, facts):
         ends_at = datetime.fromisoformat(facts["ends_at"].replace("Z", "+00:00")) if facts else None
         payment = facts["payment"] if facts else None
         check("contract_dates", facts is not None and not same_day(signal.service_ends_at, ends_at), "contract_dates_conflict")
-        check("renewal_window", not signal.service_ends_at or not
-              now < signal.service_ends_at <= now + timedelta(days=settings.renewal_window_days), "outside_renewal_window")
         # An unanswered payment is not a failed one. Finance looks up the original first.
         check("renewal_payment", payment in {"unknown", "failed"},
               "payment_result_unknown" if payment == "unknown" else "payment_obstacle")
+
+    @staticmethod
+    def _renewal_checks(check, signal, settings, facts, now):
+        check("renewal_window", not signal.service_ends_at or not
+              now < signal.service_ends_at <= now + timedelta(days=settings.renewal_window_days), "outside_renewal_window")
         leaving = signal.demand is not None and signal.demand.kind in RETENTION_KINDS
         check("renewal_mode", facts is not None and facts["mode"] == "automatic" and not leaving, "automatic_renewal")
 
@@ -961,7 +993,8 @@ class SourceCrmService(CrmService):
         signal = decision.signal
         identifier = decision.linked_opportunity_id
         # A different end date corrects the open S05 case, once the contract itself agrees with it.
-        if signal.source == "S05" and decision.reason != "contract_dates_conflict" and signal.service_ends_at:
+        agreed = bool((decision.facts or {}).get("renewal")) and ("contract_dates", None) in decision.checks
+        if signal.source == "S05" and agreed and signal.service_ends_at:
             for (owner, key), row in state.source_assignments.items():
                 if (owner == tenant and row.source == "S05" and row.signal.current_entitlement_id == signal.current_entitlement_id
                         and row.signal.customer_id == signal.customer_id and state.opportunities[(tenant, key)].status in OPPORTUNITY_OPEN_STATES

@@ -8,7 +8,7 @@ export function FactList({ facts }: { facts: Facts }) {
   return <>
     {facts.data_items.length > 0 && <><dt>必要資料與用途</dt><dd><ul>{facts.data_items.map((item) =>
       <li key={item.item}>{label(item.item)}：{item.status === "unsuitable" ? "評估不通過" : label(item.status)}
-        {item.required ? "" : "（非必要）"}・用途：{item.purpose}</li>)}</ul></dd></>}
+        {item.required ? "" : item.item === "target_service_assessment" ? "（報價前須完成）" : "（非必要）"}・用途：{item.purpose}</li>)}</ul></dd></>}
     {capacity && <><dt>服務容量</dt><dd>{{ available: "目前可承接", full: "已滿", unknown: "無法確認，不得承諾開始日" }[capacity.status]}
       {capacity.next_available_on && `・可候補日期 ${capacity.next_available_on}`}</dd></>}
     {renewal && <><dt>續約方式與障礙來源</dt><dd>{renewal.mode === "automatic" ? "自動續訂中" : "需人工續約"}・{paymentLabels[renewal.payment]}

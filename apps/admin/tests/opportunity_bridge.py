@@ -16,6 +16,7 @@ from longhao_platform.synthetic_world import existing_world
 from modules.crm.domain import DependencyUnavailableError
 from modules.crm.source_policy import Capacity
 from modules.crm.synthetic_sources import OFFERS
+from qa.test_ux_v4_crm import reassess
 from qa.test_ux_v4_service import handoff, open_case, verified_call
 
 runtime = PlatformRuntime.bootstrap()
@@ -33,7 +34,12 @@ class Controls:
         row = seed.onboard_customer(self.s, seed.seed_configuration(self.s), "member-a", "合成會員", "+886900000301",
                                     annual_fee=OFFERS[level].amount)
         assert row["stage"] == "effective"
+        self.enrolled = row
         return row["customer_id"]
+
+    def reassess(self, *levels):
+        """The suitability reviewer assesses that member for these services."""
+        return reassess(self.s, self.enrolled, *(OFFERS[level].service_code for level in levels)).body["id"]
 
     def feed(self, down):
         def unavailable(tenant, source):

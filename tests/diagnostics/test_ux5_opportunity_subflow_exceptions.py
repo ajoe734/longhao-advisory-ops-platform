@@ -32,7 +32,7 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_seed import Seeder, iso
 from longhao_platform.synthetic_world import existing_world
 from modules.crm.synthetic_sources import OFFERS
-from qa.test_ux_v4_crm import actor_for, call, case_path, confirm_need, generate
+from qa.test_ux_v4_crm import actor_for, call, case_path, confirm_need, generate, reassess
 from qa.test_ux_v4_service import handoff, open_case, verified_call
 from tests.modules.pricing.test_ux5_plan_versions import TERMS, bases, decide, draft, reading, submit
 
@@ -181,6 +181,7 @@ def test_ok_b_e02_a_solved_complaint_still_needs_a_confirmed_need(s, monkeypatch
     before = originals(s, member)
     row = next(r for r in generate(s, "S03").body["decisions"] if r["customer_id"] == member["customer_id"])
     seller, path, first = opened(s, row)
+    reassess(s, member, "RESEARCH_ACCESS", "STANDARD_ADVISORY")
     current = confirm_need(s, seller, path, first.etag)
     assert "recommend" in current.body["allowed_actions"]
     complaint = open_case(s, member["customer_id"], "complaint", contract_id=member["contract_id"])
@@ -266,6 +267,7 @@ def test_ok_c_e01_full_capacity_waits_and_comes_back_to_the_same_case(s, monkeyp
     assert again["signal_id"] == row["signal_id"] and [h["reason"] for h in again["history"]] == ["capacity_insufficient"]
 
     seller, path, current = opened(s, again)
+    reassess(s, member, "STANDARD_ADVISORY", "GUIDED_ADVISORY")
     ready = confirm_need(s, seller, path, current.etag)
     waitlist = {"action": "record_outcome", "outcome": "waitlisted", "next_step": "等候容量"}
     assert call(s, seller, "POST", path, waitlist, ready.etag, expect=(409,)).body["code"] == "capacity_available"

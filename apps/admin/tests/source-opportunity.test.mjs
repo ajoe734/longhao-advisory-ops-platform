@@ -307,11 +307,18 @@ async function upgradeCase(t) {
   const ui = await open(t, server, seller, `/crm/opportunities/${row.opportunity_id}`);
   const contact = () => ui.region("聯絡結果");
   await until(contact);
-  return { server, customer, seller, path, ui, contact, read: async () => (await server.api(seller, path)).body };
+  const reopen = async () => {
+    const hash = ui.window.location.hash;
+    ui.window.location.hash = "#/crm/worklists";
+    await until(() => ui.region("業務機會中心"));
+    ui.window.location.hash = hash;
+    await until(() => ui.region("機會詳情與聯絡結果"));
+  };
+  return { server, customer, seller, path, ui, contact, reopen, read: async () => (await server.api(seller, path)).body };
 }
 
 test("S11.2 records contacts, waits for the customer and offers only after a confirmed need", async t => {
-  const { ui, contact, read } = await upgradeCase(t);
+  const { server, ui, contact, reopen, read } = await upgradeCase(t);
   await ui.see(/待聯絡這次要確認：合成提問/);
   await ui.see(/需求與服務差距原方案未包含標準/);
   assert.ok(ui.button("送需求評估").disabled && ui.button("提出固定報價").disabled);
@@ -340,6 +347,13 @@ test("S11.2 records contacts, waits for the customer and offers only after a con
   await ui.see(/已確認需求客戶希望每月說明研究/);
   await ui.click("送需求評估");
   await ui.see(/已送需求評估・/);
+  // What can be introduced is not yet what can be quoted.
+  await ui.see(/目標服務再評估：尚未提供\s*（報價前須完成）/);
+  await ui.see(/提出報價前須排除：尚未完成目標服務再評估，不能報價/);
+  assert.ok(ui.button("提出固定報價").disabled);
+  await server.control("reassess", "online", "standard");
+  await reopen();
+  await ui.see(/目標服務再評估：有效/);
   await ui.click("提出固定報價");
   await ui.see(/已提出固定報價・.*由客戶在申辦流程確認/);
   assert.ok(ui.button("提出固定報價").disabled);
@@ -360,14 +374,8 @@ test("S11.2 records contacts, waits for the customer and offers only after a con
 });
 
 test("S11.2 pauses for an unsolved service problem and for missing capacity", async t => {
-  const { server, customer, ui, contact } = await upgradeCase(t);
-  const reopen = async () => {
-    const hash = ui.window.location.hash;
-    ui.window.location.hash = "#/crm/worklists";
-    await until(() => ui.region("業務機會中心"));
-    ui.window.location.hash = hash;
-    await until(() => ui.region("機會詳情與聯絡結果"));
-  };
+  const { server, customer, ui, contact, reopen } = await upgradeCase(t);
+  await server.control("reassess", "online", "standard");
   const complaint = await server.control("complaint", customer);
   await reopen();
   await ui.see(/原服務問題未解服務案 \w{8}・處理中先交客服完成原服務，不以此問題推銷加價方案/);

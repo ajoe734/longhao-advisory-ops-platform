@@ -20,7 +20,8 @@ import yaml
 from longhao_platform.synthetic_seed import iso
 from modules.crm.source_policy import DemandEvidence
 from modules.crm.synthetic_sources import OFFERS
-from qa.test_ux_v4_crm import call, confirm_need, generate
+from qa.test_ux_v4_crm import call, confirm_need, generate, reassess
+from qa.test_ux_v4_service import open_case
 from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import (  # noqa: F401 (s is a fixture)
     at, ends_at, enrol, feed, m10, native, opened, opportunities, originals, payment_intent, payment_result,
     renewal_invoice, request_for, s, work_items,
@@ -101,7 +102,8 @@ def test_b_n01_an_online_member_asks_and_the_original_service_continues(s, contr
             "duplicate"} <= {check["code"] for check in row["checks"]}
     assert row["demand"]["kind"] == "question" and row["demand"]["summary"]
     seller, path, current = opened(s, row)
-    assert current.body["offer_blockers"] == current.body["assessment_blockers"] == ["need_confirmation_required"]
+    assert current.body["assessment_blockers"] == ["need_confirmation_required"]
+    assert current.body["offer_blockers"] == ["need_confirmation_required", "target_assessment_required"]
 
     # Only the assignee works the case, on the version they read.
     interested = {"outcome": "interested", "need_summary": "合成客戶希望每月說明研究", "contacted_at": iso(datetime.now(timezone.utc)),
@@ -119,7 +121,13 @@ def test_b_n01_an_online_member_asks_and_the_original_service_continues(s, contr
                   **{**interested, "next_step": "別的內容"})
     assert changed.body["code"] == "idempotency_conflict"
 
-    offered = act(s, contract, seller, path, first.etag, "recommend")
+    # The member was assessed for the current service only. Reassessment comes first, and it changes no right.
+    assert first.body["offer_blockers"] == ["target_assessment_required"]
+    held = act(s, contract, seller, path, first.etag, "recommend", expect=(409,))
+    assert held.body["code"] == "target_assessment_required"
+    sent = act(s, contract, seller, path, first.etag, "request_assessment")
+    reassess(s, member, "RESEARCH_ACCESS", "STANDARD_ADVISORY")
+    offered = act(s, contract, seller, path, sent.etag, "recommend")
     assert offered.body["opportunity"]["state"] == "proposal" and offered.body["offer"]["code"] == "standard"
     assert originals(s, member) == before  # The new offer replaces nothing by itself.
     act(s, contract, seller, path, offered.etag, "close_failed", outcome="declined")
@@ -138,6 +146,9 @@ def test_c_n01_a_standard_member_is_offered_guided_service_that_can_start(s, con
     assert items["portfolio_holdings"]["status"] == "missing"  # Never presented as known.
     seller, path, current = opened(s, row)
     ready = confirm_need(s, seller, path, current.etag)
+    held = act(s, contract, seller, path, ready.etag, "recommend", expect=(409,))
+    assert held.body["code"] == "target_assessment_required"
+    reassess(s, member, "STANDARD_ADVISORY", "GUIDED_ADVISORY")
     assert act(s, contract, seller, path, ready.etag, "recommend").body["recommended_at"]
     originals(s, member)  # Still one effective contract and one active entitlement.
 
@@ -222,6 +233,51 @@ def test_f_n01_an_ordinary_automatic_renewal_never_reaches_sales(s, contract, mo
     assert contract_now == before[0] and [[row[name] for name in kept_fields] for row in rights] == [
         [row[name] for name in kept_fields] for row in before[1]]
     assert not m10(s).repository.snapshot().conversions
+
+
+def test_e_step4_a_guided_request_needs_a_usable_assessment_before_its_quote(s, contract, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    now = datetime.now(timezone.utc)
+    at(s, now + timedelta(days=200))  # The member's own assessment was valid for 180 days.
+    feed(s, monkeypatch, request_for(s, member, "guided"))
+    row = one(s, contract, "S07", member["customer_id"])
+    seller, path, current = opened(s, row)
+    contract("CrmSourceCase", current.body)
+    items = {item["item"]: item["status"] for item in current.body["data_items"]}
+    assert items["suitability_assessment"] == "expired" and items["portfolio_holdings"] == "missing"
+    assert current.body["offer_blockers"] == ["data_required"]
+    refused = act(s, contract, seller, path, current.etag, "recommend", expect=(409,))
+    assert refused.body["code"] == "data_required"
+    sent = act(s, contract, seller, path, current.etag, "request_assessment")
+    at(s, now + timedelta(minutes=5))  # The same case, read while the assessment is valid.
+    assert act(s, contract, seller, path, sent.etag, "recommend", expect=(409,)).body["code"] == "target_assessment_required"
+    reassess(s, member, "STANDARD_ADVISORY", "GUIDED_ADVISORY")
+    assert act(s, contract, seller, path, sent.etag, "recommend").body["recommended_at"]
+
+
+def test_f_e01_an_open_complaint_does_not_hide_the_payment_from_finance(s, contract, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    customer, before = member["customer_id"], originals(s, member)
+    at(s, ends_at(before[1]) - timedelta(days=20))
+    signal, = [row for row in native(s, "S05") if row.customer_id == customer]
+    feed(s, monkeypatch, signal)
+    intent = payment_intent(s, member, renewal_invoice(s, member, before[0]))
+    open_case(s, customer, "complaint", contract_id=member["contract_id"])
+    unknown = one(s, contract, "S05", customer)
+    assert (unknown["reason"], unknown["handler"], unknown["waiting"]) == ("payment_result_unknown", "finance", True)
+    assert unknown["renewal"]["payment_id"] == intent["id"]
+    payment_result(s, intent, "paid")
+    settled = one(s, contract, "S05", customer)
+    assert (settled["signal_id"], settled["reason"], settled["handler"]) == (signal.id, "service_restricted", "service")
+    assert not opportunities(s, customer)
+
+
+def test_a_contact_channel_of_the_wrong_type_is_refused(s, contract):
+    seller, path, current = opened(s, generate(s, "S01").body["decisions"][0])
+    refused = act(s, contract, seller, path, current.etag, "record_outcome", expect=(422,), outcome="contacted",
+                  next_step="再聯絡", contacted_at=iso(datetime.now(timezone.utc)), channel=["phone"])
+    assert refused.body["field_errors"][0]["field"] == "channel"
+    assert call(s, seller, "GET", path).etag == current.etag
 
 
 def test_s11_3_a_version_goes_through_trial_sample_and_a_second_supervisor(s, contract):
