@@ -2,15 +2,17 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
-**結果：退修 F1、F2、F3、F5 已修。F4（G16、G17）仍缺，修正位置不在本卡寫入範圍。F2、F5 的待辦另需同步兩個範圍外檔案，目前有一項平台測試失敗，見[第二輪實跑結果](#第二輪實跑結果)。兩者都需要 Supervisor 安排，因此本卡尚未交審。**
+**結果：退修 F1、F2、F3、F5 已修，範圍外的兩個檔案經 Supervisor 核定後已同步。F4 的 G16、G17 仍缺，已指定歸屬，見[F4 分工與接回](#f4-分工與接回)。**
 
-- 實作起點 `53c664e6`，其後以一般合併接入 `origin/dev@6ab5e3f1`，已含 DEV-21 的合併版（PR #553）。
-- 目前沒有鎖定的候選。交審時 SHA 記在 handoff 與 PR。
+**UC-03-C 步驟 5 與 UC-03-C-E01 未完成。兩項仍由 UX5-MATCH 驗收，在 G16、G17 交付並重跑通過前，不得登錄母卡正式驗收。**
+
+- 實作起點 `53c664e6`，目前已用一般合併接入 `origin/dev@15473b76`。
+- 候選 SHA 記在 handoff 與 PR。
 
 ## 需要先知道的事
 
-1. **G16 未修。** 原服務因適合度被暫停後，恢復適合也不會自動恢復。M02 `contracts_entitlements/service.py` 的 `_compute_target` 讓 `suspended` 永遠維持 `suspended`，須由 M02 區分人工暫停與適合度暫停。
-2. **G17 未修。** 資料逾期時沒有通知客戶。需要通知模組訂閱事件並核定範本。只新增沒有訂閱者的事件不會真的送達，所以本卡沒有加。
+1. **G16 未修。** 原服務因適合度被暫停後，恢復適合也不會自動恢復。M02 `contracts_entitlements/service.py` 的 `_compute_target` 讓 `suspended` 永遠維持 `suspended`，由 UX5-SUBSCRIPTION 單獨修改，本卡不碰。
+2. **G17 未修。** 資料逾期時沒有通知客戶。通知工程不在本候選內，合併後由 Supervisor 另派。只新增沒有訂閱者的事件不會真的送達，所以本卡沒有加。
 3. **「重新評估」仍可在沒有新資料時按下。** 設計只在有新資料、新規則或核定事件時啟用。`tests/e2e/ux5_uat/matching.mjs` 的第二個視窗會在沒有新資料時按這個按鈕，該檔不在本卡範圍。重按只留稽核，不會產生新評估。
 4. **瀏覽器畫面未實測。** 本機不得啟動瀏覽器。抽屜與表單的行為以 JSDOM 掛載正式 App 驗證，1440×900 的版面須由 hosted 或 Windows 驗收環境補跑。
 5. **政策值待核定。** 投資期限、流動需求與偏好的題目代碼沿用 DEV-19 測試的暫定名稱。M05 型錄目前沒有期限與流動需求欄位，只有合成型錄會提供。沒有提供時不比對，也不自訂門檻。
@@ -28,12 +30,35 @@
 | F1 缺客戶答案與模型要求 | `rules.py` 的 `Decision.profile` 隨評估保存完整 Profile。`service.py` 的 `_clarification_view` 回傳 `customer_profile` 與 `requirements`。畫面為 `CustomerProfileFacts.tsx` | P2 只有 `horizon_too_short` | 同一評估列出客戶 3 個月與要求 12 個月，歷史評估顯示當時值，會員與業務回應都沒有 | 行為 `the_reviewer_sees_the_answer_next_to`，畫面 `the page and the drawer put`、`a run saved without the answers` |
 | F2 等待客戶與更正案脫節 | `service.py` 的 `_progress`、`_standing_judgement`、`work_items`，`work_items.py`，`domain.py` 的 `ANSWER_FIELDS` | P1 沒有更正案仍為 `waiting_customer`，客戶回覆後不變。P4 無關更正也算等待 | P1 依序為 `correction_pending`、`waiting_customer`、`customer_replied`。P4 為 `clarifiable` | 行為 `a_requested_correction_reaches`、`only_a_related_open`、`survives_a_catalog_change`，畫面 `never reads as waiting` |
 | F3 合評否決停掉原服務 | M03 保存 `service_decisions`，`denied_services` 判斷範圍。`synthetic_projections.py` 與 `service_impact.py` 依此處理 | P3 合評後原服務為 `suspended` | P3 合評後與單獨重評後都是 `active`。契約影響改列依原契約條件判斷 | 行為 `a_denial_for_another_service`、`a_denial_that_no_rule_ties`，契約影響 `a_denied_upgrade_service` |
-| F4 G16、G17 | 不在 `write_scopes` | 缺 | **仍缺** | 兩個 strict xfail |
+| F4 G16、G17 | G16 由 UX5-SUBSCRIPTION 修改，G17 由 Supervisor 另派 | 缺 | **仍缺**，見[F4 分工與接回](#f4-分工與接回) | 兩個 strict xfail |
 | F5 建議沒有送到契約負責人 | `work_items.py` 接上共用「我的工作」，畫面文字改為實際去向 | 只有審查人能讀 | `contract_operator` 讀得到契約、建議與理由，其他角色讀不到 | 行為 `a_handling_can_be_proposed`，契約 `another_tenant_and_a_withdrawn_approval` |
 
 - **沿用 UC-01。** 匹配沒有建立更正案的命令。客戶作業員從待辦開啟本戶收件，再用既有的更正要求。該畫面只能選「問卷版本」等項目，所以要求 `answers_version` 也算相關更正。
 - **待辦不是另一份資料。** 清單每次由匹配工作區與 M01 更正案算出，沿用 FOUNDATION 的 `WorkItemSource`，與 M01 收件來源相同，不列入公開契約。
 - **既有評估回應沒有加欄位。** `tests/e2e/ux5_uat/receipt.py` 會逐欄比對該回應，所以新資料放在釐清端點，S03.1 載入評估後自動讀取。
+
+## F4 分工與接回
+
+依 Supervisor 2026-12-25 的核定。兩項的重現都在 [test_ux5_matching_subflow_behavior.py](test_ux5_matching_subflow_behavior.py)，以 `--runxfail` 執行時必須失敗在 `SpecGap`：
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
+  tests/modules/matching/test_ux5_matching_subflow_behavior.py \
+  -k "gap_a_service_resumes or gap_the_member_is_told"
+```
+
+| 項目 | G16 適合後服務不恢復 | G17 逾期沒有通知客戶 |
+|---|---|---|
+| 影響的驗收 | UC-03-C 步驟 5 | UC-03-C-E01 |
+| 測試（省去 `test_`） | `c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again` | `c_e01_gap_the_member_is_told_when_the_profile_is_overdue` |
+| 最小重現 | 1. 契約生效後，由核決人把 `RESEARCH_ACCESS` 判為不適合，服務變 `suspended`<br>2. 建立新的適合評估<br>3. 對原契約執行 `POST /contracts/{id}/entitlement-evaluations` | 1. 會員有有效匹配<br>2. 時鐘前進 200 天，超過 Profile 期限<br>3. 執行背景重評 |
+| 實際結果 | 服務仍是 `suspended` | 只有一筆內部事件 `portfolio_matching.action_recorded` |
+| 預期結果 | 契約仍有效、其他條件符合時恢復 `active`。人工暫停與已終止的契約不得因此恢復 | 客戶收到通知，內容說明新匹配已暫停，以及哪些服務仍有效 |
+| 原因 | M02 `contracts_entitlements/service.py` 的 `_compute_target` 對 `suspended` 一律回傳 `suspended`，也沒有記錄暫停原因 | 沒有通知模組接收逾期事件，也沒有核定的對客範本 |
+| 接手 | **UX5-SUBSCRIPTION** | 本候選合併後，由 **Supervisor 另派**並指定寫入範圍 |
+| 缺件 | M02 修改 | 事件訂閱、寄送與回執。對客範本文字 **TBD**，通知期限 **TBD** |
+
+接手卡交付後，由 UX5-MATCH 移除對應的 xfail 並重跑。strict 設定會在缺口修好時讓測試失敗，提醒同步更新。
 
 ## 子流程差異表
 
@@ -58,8 +83,8 @@
 | C-2 比較服務影響 | 缺（G13） | 已符合，限合成環境 | 接上契約來源，未使用模型的契約另列。升級不合適時原契約依自己的條件判斷。行為 `the_contract_source`、`an_open_upgrade`，契約影響 `a_denied_upgrade_service` |
 | C-3 提出處理建議 | 缺（G14） | **部分符合** | 只接受仍有效的本人契約，建議送到契約作業員，不改契約與權益。UC-04 沒有結案，見第 9 點。行為 `a_handling_can_be_proposed`、`a_terminated_contract` |
 | C-4 保存新版結論 | 已符合 | 已符合 | 未修改。行為 `c_n01_a_model_risk_change` |
-| C-5 恢復有效服務 | 缺（G16） | **缺** | 見上方第 1 點，保留 strict xfail |
-| C-E01 逾期未更新 | 缺（G17、G18） | **部分缺** | 統計已顯示到期、完成與逾期件數。通知仍缺，保留 strict xfail |
+| C-5 恢復有效服務 | 缺（G16） | **未完成** | 由 UX5-SUBSCRIPTION 修改 M02，UX5-MATCH 驗收。保留 strict xfail |
+| C-E01 逾期未更新 | 缺（G17、G18） | **未完成** | 統計已顯示到期、完成與逾期件數。通知待 Supervisor 另派，UX5-MATCH 驗收。保留 strict xfail |
 | C-E02 升級不符 | 已符合 | 已符合 | 未修改。行為 `c_e02` |
 
 ## 畫面狀態差異表
@@ -194,6 +219,7 @@ Python 3.12.3、Node 22.23.5。Python 命令都設 `PYTHONPATH=.:apps/api/src`�
 
 ## 未驗與接回
 
-- 1440×900 瀏覽器畫面、PostgreSQL 多連線案例，以及上述兩項 CI 整合測試，以同版 hosted CI 與 Windows 驗收環境為準。
-- G16 建議由 M02（UX5-SUBSCRIPTION）處理，G17 需要通知範圍的負責人。兩者都等 Supervisor 指定，目前沒有對應任務。「重新評估」的啟用條件須與 UX5-UAT 同步調整。
-- `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 須在合併後以 merge SHA 重跑再提交，目前沒有。
+- **缺件：1440×900 瀏覽器實跑。** 本機不得啟動瀏覽器，畫面行為只用 JSDOM 驗證過，須由 Windows 驗收環境補跑。
+- PostgreSQL 多連線案例與首輪兩項 CI 整合測試，以同版 hosted CI 為準。
+- G16、G17 的歸屬見[F4 分工與接回](#f4-分工與接回)。「重新評估」的啟用條件須與 UX5-UAT 同步調整。
+- `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 須在合併後以 merge SHA 重跑再提交，且等 G16、G17 通過，目前沒有。
