@@ -1,7 +1,8 @@
-import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { Drafts, useDraft } from "../../shell/drafts";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import type { Review } from "./api";
+import { codeLabel } from "./labels";
 import type { LegendFlowRegistration as Receipt, OpenCorrection, ViewState } from "./types";
 import { isAllowed, localTime, ReceiptContext, useReview } from "./viewState";
 
@@ -13,8 +14,10 @@ const stateLabel: Record<Receipt["state"], string> = {
   validated: "已自動檢核",
 };
 
-type RequestCorrection = (fields: string[], reason: string) => Promise<void>;
-type Correction = { fields: string[]; reason: string };
+type RequestCorrection = (fields: string[], reason: string, note?: string) => Promise<void>;
+type Correction = { fields: string[]; reason: string; note?: string };
+/** Items a reviewer marked in the original answers, handed over to the correction drawer. */
+export type Marked = { fields: string[]; reason: string };
 
 function draftKey(row: Receipt, version = row.version) {
   return JSON.stringify(["correction", row.tenant_id, row.customer_id, row.id, version]);
@@ -47,10 +50,15 @@ function confirmsCorrection(row: Receipt, sent: Submission) {
 }
 
 function sourceIssue(row: Receipt) {
+  // The same rule as the server: until an investigation confirms damage, a file that is
+  // missing or different here is a transfer problem. A file the website reports as broken is not.
+  const codes = row.inconsistency_codes;
+  if (codes.includes("source_damage_confirmed")) return null;
   if (row.state === "sync_failed") return "同步待查";
-  if (row.state === "attachment_unreadable" || row.attachments.some(item => item.state === "unreadable")) return "文件不可讀";
-  if (row.inconsistency_codes.some(code => code.endsWith("_sha256_mismatch"))) return "文件校驗不符";
-  return null;
+  if (codes.some(code => code === "attachment_unreadable" || code === "answer_snapshot_unreadable")) return "文件不可讀";
+  if (codes.some(code => code.endsWith("_mismatch"))) return "文件校驗不符";
+  if (codes.includes("attachment_source_damaged")) return null;
+  return row.state === "attachment_unreadable" || row.attachments.some(item => item.state === "unreadable") ? "文件不可讀" : null;
 }
 
 function evidence(row: Receipt) {
@@ -64,19 +72,19 @@ function evidence(row: Receipt) {
     {row.consents.map((item, index) => <li key={index}>
       {item.purpose}・{item.document_version}・{item.granted ? "同意" : "未同意"}
     </li>)}
-    <li>{stateLabel[row.state]} {row.inconsistency_codes.join("、")}</li>
+    <li>{stateLabel[row.state]} {row.inconsistency_codes.map(code => codeLabel[code] ?? code).join("、")}</li>
   </ul>;
 }
 
-function CorrectionForm({ receipt, send }: { receipt: Receipt; send: RequestCorrection }) {
+function CorrectionForm({ receipt, marked, send }: { receipt: Receipt; marked?: Marked; send: RequestCorrection }) {
   const key = draftKey(receipt);
   const drafts = useContext(Drafts);
   const [edit, setEdit] = useDraft(key + ":edit");
   const draft = edit || drafts?.get(key);
-  const { fields, reason } = correction(draft);
-  const setDraft = (next: string) => {
+  const { fields, reason, note } = correction(draft);
+  const setDraft = (next: Partial<Correction>) => {
     drafts?.delete(key);
-    setEdit(next);
+    setEdit(JSON.stringify({ reason, fields, ...(note ? { note } : {}), ...next }));
   };
   const submitting = useRef(false);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -88,6 +96,16 @@ function CorrectionForm({ receipt, send }: { receipt: Receipt; send: RequestCorr
     ...(receipt.attachments.length ? [["attachments", "附件"] as const] : []),
     ...(receipt.consents.length ? [["consents", "授權紀錄"] as const] : []),
   ];
+  const known = new Set<string>(options.map(([field]) => field));
+  const items = [...options, ...[...new Set([...marked?.fields ?? [], ...fields])].filter(field => !known.has(field))
+    .map(field => [field, receipt.attachments.some(row => row.asset_id === field) ? "附件 " + field : "題目 " + field] as const)];
+  const taken = useRef<Marked | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!marked || taken.current === marked) return;
+    taken.current = marked;
+    setDraft({ fields: [...new Set([...fields, ...marked.fields])], reason: reason || marked.reason });
+    if (!dialog.current?.open) dialog.current?.showModal();
+  });
   const issue = !fields.length ? { id: first, message: "請選擇至少一項已確認的內容問題。" }
     : !reason.trim() ? { id: reasonId, message: "請填寫原因與可接受的修正方式。" } : null;
   const submit = () => {
@@ -105,7 +123,7 @@ function CorrectionForm({ receipt, send }: { receipt: Receipt; send: RequestCorr
       setEdit("");
     }
     dialog.current?.close();
-    void send(fields, reason.trim());
+    void send(fields, reason.trim(), note?.trim() || undefined);
   };
   return <>
     <ActionBar primary={{ label: "提出更正要求", run: () => dialog.current?.showModal() }} condition="" />
@@ -115,23 +133,26 @@ function CorrectionForm({ receipt, send }: { receipt: Receipt; send: RequestCorr
       <p>收件 {receipt.id}・來源版本 {receipt.event_version}。只選已確認的內容問題，技術缺漏請查來源。</p>
       {attempted && issue && <StatePanel kind="invalid" issues={[issue]} />}
       <fieldset><legend>更正項目</legend>
-        {options.map(([field, label], index) => <label key={field}>
+        {items.map(([field, label], index) => <label key={field}>
           <input type="checkbox" id={index === 0 ? first : undefined} value={field} checked={fields.includes(field)}
             aria-describedby={attempted && issue?.id === first ? first + "-error" : undefined}
-            onChange={event => setDraft(JSON.stringify({ reason, fields: event.target.checked
-              ? [...fields, field] : fields.filter(item => item !== field) }))} />{label}
+            onChange={event => setDraft({ fields: event.target.checked
+              ? [...fields, field] : fields.filter(item => item !== field) })} />{label}
         </label>)}
         {attempted && issue?.id === first && <p id={first + "-error"}>{issue.message}</p>}
       </fieldset>
       <label>原因與可接受修正方式（對客，勿填內部註記）
         <input id={reasonId} name="reason_code" value={reason} maxLength={80}
           aria-describedby={attempted && issue?.id === reasonId ? reasonId + "-error" : undefined}
-          onChange={event => setDraft(JSON.stringify({ fields, reason: event.target.value }))} />
+          onChange={event => setDraft({ reason: event.target.value })} />
       </label>
       {attempted && issue?.id === reasonId && <p id={reasonId + "-error"}>{issue.message}</p>}
       <h4>送往網站的要求預覽</h4>
-      <p>{options.filter(([field]) => fields.includes(field)).map(([, label]) => label).join("、")}　{reason}</p>
+      <p>{items.filter(([field]) => fields.includes(field)).map(([, label]) => label).join("、")}　{reason}</p>
       <p>網站通知文案與連結尚無回傳，提出要求不代表已聯絡。</p>
+      <label>內部註記（不寄給客戶）
+        <input name="internal_note" value={note ?? ""} maxLength={4000} onChange={event => setDraft({ note: event.target.value })} />
+      </label>
       <ActionBar primary={{ label: "送出更正要求", run: submit }} condition="" />
     </dialog>
   </>;
@@ -167,10 +188,12 @@ function OriginalCorrection({ item, query }: { item: OpenCorrection; query: () =
   </section>;
 }
 
-export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrection, onOpenMerge }: {
+export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrection, onOpenMerge, renderReview }: {
   state: ViewState<Receipt>;
   onReload: () => void;
   onRequestCorrection: RequestCorrection;
+  /** Without a question handler this receipt has no correction drawer to open. */
+  renderReview?: (receipt: Receipt, question?: (fields: string[], reason: string) => void) => ReactNode;
   onOpenMerge: (mergeCaseId: string | null) => void;
 }) {
   const { review, outcome, previous, accept } = useReview(state);
@@ -181,6 +204,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
     (state.value.customer_id !== scope?.customerId || state.value.tenant_id !== scope.tenantId);
   const active = state.kind === "ready" && !outside && outcome?.kind !== "denied" ? state.value : null;
   const submittedHere = useRef<Review | null>(null);
+  const [marked, setMarked] = useState<Marked>();
   const sent = review && submissions.get(review);
   const confirmed = active && sent && drafts?.get(sent.key) === sent.draft && confirmsCorrection(active, sent) ? sent : null;
   useLayoutEffect(() => {
@@ -218,7 +242,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   const permitted = isAllowed(receipt.allowed_actions, "request_legendflow_correction");
   const open = receipt.open_corrections ?? [];
   const editable = !open.length && permitted && receipt.submission_state === "submitted" && !issue
-    && (receipt.state === "validated" || receipt.state === "data_inconsistent");
+    && receipt.state !== "unsubmitted";
   const draftReference = (row: Receipt, label: string) => {
     if ((!permitted && !open.length) || row.customer_id !== receipt.customer_id) return null;
     const key = draftKey(row);
@@ -227,7 +251,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
     const unsent = sent?.key !== key && outcome?.kind === "idle";
     return <p>{label}{unsent ? "未送出" : "更正"}草稿（僅供參考）　{draft.fields.join("、")}　{draft.reason}</p>;
   };
-  const send: RequestCorrection = async (fields, reason) => {
+  const send: RequestCorrection = async (fields, reason, note) => {
     if (!review || !editable || previous || review.snapshot().kind !== "idle") return;
     const key = draftKey(receipt);
     const draft = drafts?.get(key);
@@ -244,7 +268,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
       }
     });
     try {
-      await review.submit(receipt, () => onRequestCorrection(fields, reason));
+      await review.submit(receipt, () => onRequestCorrection(fields, reason, note));
     } finally {
       unsubscribe();
     }
@@ -289,8 +313,9 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
         {receipt.duplicate_review_case_ids.map(id => <button key={id} onClick={() => onOpenMerge(id)}>開啟合併覆核 {id}</button>)}
       </aside>}
     {!previous && !open.length && outcome?.kind === "idle" && <>
-      {editable ? <CorrectionForm key={draftKey(receipt)} receipt={receipt} send={send} /> :
+      {editable ? <CorrectionForm key={draftKey(receipt)} receipt={receipt} marked={marked} send={send} /> :
         !issue && <p>目前角色或收件狀態不能建立更正要求。</p>}
     </>}
+    {!previous && outcome?.kind === "idle" && renderReview?.(receipt, editable ? (fields, reason) => setMarked({ fields, reason }) : undefined)}
   </section>;
 }

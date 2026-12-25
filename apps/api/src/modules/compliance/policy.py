@@ -1,6 +1,7 @@
 """UC-18 governance sources and the production-safe gate for new services."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 SERVICES = {
@@ -50,11 +51,46 @@ def baseline() -> dict[str, Any]:
     }
 
 
+def distinct_evidence(*items: Mapping[str, Any] | None) -> bool:
+    present = [item for item in items if item is not None]
+    if any(
+        not isinstance(item, Mapping)
+        or not isinstance(item.get("asset_id"), str) or not item["asset_id"]
+        or not isinstance(item.get("sha256"), str) or not item["sha256"]
+        for item in present
+    ):
+        return False
+    return (
+        len({item["asset_id"] for item in present}) == len(present)
+        and len({item["sha256"] for item in present}) == len(present)
+    )
+
+
+def prerequisites_complete(row: dict[str, Any]) -> bool:
+    document = row.get("document_evidence")
+    training = row.get("training_evidence")
+    filing = row.get("filing_receipt")
+    return (
+        document is not None
+        and training is not None
+        and filing is not None
+        and distinct_evidence(document, training, filing)
+    )
+
+
+def is_effective(row: dict[str, Any]) -> bool:
+    return (
+        row.get("state") == "approved"
+        and row.get("effective_at") is not None
+        and prerequisites_complete(row)
+    )
+
+
 def effective_references(board: dict[str, Any], service: str) -> list[dict]:
     return [
         {"document": line["document"], "revision": row["revision"], "revision_sha256": row["revision_sha256"]}
         for line in board["lines"] if line["service_scope"] == service
-        for row in line["versions"] if row["state"] == "approved"
+        for row in line["versions"] if is_effective(row)
     ]
 
 

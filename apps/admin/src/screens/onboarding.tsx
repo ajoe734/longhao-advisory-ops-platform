@@ -1,12 +1,13 @@
 import { confirmImpact, StatePanel } from "../shell/states";
 // UI-01..UI-10: customers, applications, contracts, KYC/suitability, AML (M01-M04).
 import { useLayoutEffect, useMemo, useState } from "react";
-import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, RegistrationQueue, failedState as m01Failed } from "../features/customer_identity_application";
+import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, ReceiptContext, RegistrationQueue, RegistrationReviewPanel, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { AcceptanceWorkbench, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
 import type { CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import type { GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
+import { AvailableServices } from "../features/matching/AvailableServices";
 import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
 import { MemberPortfolioScreen } from "../features/member_portfolio/MemberPortfolioScreen";
 export { AmlQueueScreen, AmlCaseScreen } from "../features/aml_cft/Screens";
@@ -64,7 +65,7 @@ export function Customer360Screen({ path, template, fetcher, identity, search }:
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher, id]);
   const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M01View<Customer360>>(
+  const [state, reload, setState] = useViewState<M01View<Customer360>>(
     () => id ? api.getCustomer360(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m01Failed<Customer360>(failure)) : Promise.resolve({ kind: "empty", message: "請輸入客戶 ID。" }),
     { kind: "loading" }, [api, id],
@@ -80,14 +81,65 @@ export function Customer360Screen({ path, template, fetcher, identity, search }:
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
+  // Update the summary around a review without unmounting the review itself.
+  const refresh = () => api.getCustomer360(id).then(result => setState({ kind: "ready", value: result.value }),
+    (failure) => setState(m01Failed<Customer360>(failure)));
   // Customer360View mounts the panel only after the authorized customer GET.
   const registrationPanel = identity &&
-    <RegistrationPanel api={api} customerId={id.toLowerCase()} identity={identity} fetcher={fetcher} search={search} />;
-  return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel} /></>;
+    <RegistrationPanel api={api} customerId={id.toLowerCase()} identity={identity} fetcher={fetcher} search={search} onReviewed={refresh} />;
+  const cases = state.kind === "ready" ? state.value.identity_review?.case_ids ?? [] : [];
+  const identityPanel = state.kind === "ready" && identity && cases.length > 0 &&
+    <IdentityCases api={api} customer={state.value.customer} cases={cases} identity={identity} onReload={reload} />;
+  return <>
+    <ActionError error={error} />
+    <Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel}
+      identityPanel={identityPanel} roles={identity?.roles} />
+    {identity?.roles.includes("sales") && <AvailableServices key={`${identity.key}:${id}`} fetcher={fetcher} customerId={id.toLowerCase()} />}
+  </>;
 }
 
-function RegistrationPanel({ api, customerId, identity, fetcher, search }: ReceiptScope & {
-  customerId: string; search?: string;
+// A duplicate can be suspected before the website sends any registration, so the review also opens from the customer.
+function IdentityCases({ api, customer, cases, identity, onReload }: {
+  api: FetchM01Api; customer: Customer; cases: string[]; identity: ReceiptScope["identity"]; onReload: () => void;
+}) {
+  const [caseId, setCaseId] = useState<string | null>(null);
+  const subject = useMemo(() => ({ row: { id: customer.id, tenant_id: customer.tenant_id, customer_id: customer.id, duplicate_review_case_ids: cases },
+    close: () => setCaseId(null) }), [customer, cases]);
+  const { error, drawer } = useMergeCase(api, caseId, identity, onReload);
+  return <ReceiptContext.Provider value={{ customerId: customer.id, tenantId: customer.tenant_id, receipt: subject, select: () => undefined }}>
+    <div className="work-actions">{cases.map(id => <button key={id} type="button" onClick={() => setCaseId(id)}>核對身分案 {id}</button>)}</div>
+    <ActionError error={error} />
+    {drawer}
+  </ReceiptContext.Provider>;
+}
+
+// The drawer can be closed while a decision is on its way. Its state stays with the page that opened it.
+function useMergeCase(api: FetchM01Api, caseId: string | null, identity: ReceiptScope["identity"], onDecided: () => void) {
+  const [error, setError] = useState<string | null>(null);
+  const [merge, reloadMerge] = useViewState<M01View<MergeCase>>(
+    () => caseId ? api.getMerge(caseId).then((result) => ({ kind: "ready" as const, value: result.value }))
+      .catch((failure) => m01Failed<MergeCase>(failure)) : Promise.resolve({ kind: "empty" as const, message: "尚未選擇疑似重複覆核案件。" }),
+    { kind: "loading" }, [api, caseId],
+  );
+  const decide = async (decision: "approve" | "reject" | "request_changes", reasonCode: string) => {
+    if (!caseId) return;
+    try {
+      const current = await api.getMerge(caseId);
+      await api.decideMerge(caseId, current.etag, { decision, reason_code: reasonCode }, idempotencyKey("decide_customer_merge"));
+      setError(null);
+      reloadMerge();
+      onDecided();
+    } catch (failure) { setError(describe(failure)); }
+  };
+  const propose = identity.roles.includes("cms_operator") ? async (body: Record<string, unknown>, key: string) => {
+    await api.proposeMerge(body, key);
+    onDecided();
+  } : undefined;
+  return { error, drawer: caseId && <MergeReview state={merge} onReload={reloadMerge} onDecision={decide} onPropose={propose} /> };
+}
+
+function RegistrationPanel({ api, customerId, identity, fetcher, search, onReviewed }: ReceiptScope & {
+  customerId: string; search?: string; onReviewed: () => Promise<void>;
 }) {
   const [manual, setManual] = useState({ id: "", attempt: 0 });
   const path = "/customers/" + encodeURIComponent(customerId);
@@ -117,11 +169,15 @@ function RegistrationPanel({ api, customerId, identity, fetcher, search }: Recei
     {!pinned && <RegistrationLookup onOpen={id => setManual(last => ({ id, attempt: last.attempt + 1 }))} />}
     {invalid ? <StatePanel kind="failed" title="收件連結缺少有效的收件編號或版本" reference="M01"
       retry={() => navigate(path + "?registrations")} /> : registrationId &&
-      <ReceiptReview key={pinned ? search : manual.attempt} api={api} registrationId={registrationId} expected={pinned ? Number(version) : undefined} />}
+      <ReceiptReview key={pinned ? search : manual.attempt} api={api} identity={identity} registrationId={registrationId} expected={pinned ? Number(version) : undefined}
+        onReviewed={onReviewed} />}
   </>;
 }
 
-function ReceiptReview({ api, registrationId, expected }: { api: FetchM01Api; registrationId: string; expected?: number }) {
+function ReceiptReview({ api, identity, registrationId, expected, onReviewed }: {
+  api: FetchM01Api; identity: ReceiptScope["identity"]; registrationId: string; expected?: number; onReviewed: () => Promise<void>;
+}) {
+  const [reviewing, setReviewing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mergeCaseId, setMergeCaseId] = useState<string | null>(null);
   const [registration, reloadRegistration] = useViewState<M01View<LegendFlowRegistration>>(
@@ -133,29 +189,18 @@ function ReceiptReview({ api, registrationId, expected }: { api: FetchM01Api; re
   // keep the receipt mounted so its existing version diff can retain drafts.
   const [opened, setOpened] = useState(false);
   useLayoutEffect(() => {
-    if (registration.kind === "denied") setOpened(false);
+    if (registration.kind === "denied") {
+      setOpened(false);
+      setReviewing(false);
+    }
     if (registration.kind === "ready" && registration.value.version === expected) setOpened(true);
   }, [registration, expected]);
-  const [merge, reloadMerge] = useViewState<M01View<MergeCase>>(
-    () => mergeCaseId ? api.getMerge(mergeCaseId).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m01Failed<MergeCase>(failure)) : Promise.resolve({ kind: "empty" as const, message: "尚未選擇疑似重複覆核案件。" }),
-    { kind: "loading" }, [api, mergeCaseId],
-  );
-  const requestCorrection = async (requestedFields: string[], reasonCode: string) => {
+  const merge = useMergeCase(api, mergeCaseId, identity, reloadRegistration);
+  const requestCorrection = async (requestedFields: string[], reasonCode: string, note?: string) => {
     try {
       const current = await api.getLegendFlowRegistration(registrationId);
-      await api.requestLegendFlowCorrection(registrationId, current.etag, { requested_fields: requestedFields, reason_code: reasonCode }, idempotencyKey("request_legendflow_correction"));
+      await api.requestLegendFlowCorrection(registrationId, current.etag, { requested_fields: requestedFields, reason_code: reasonCode, ...(note ? { note } : {}) }, idempotencyKey("request_legendflow_correction"));
       setError(null);
-      reloadRegistration();
-    } catch (failure) { setError(describe(failure)); }
-  };
-  const decideMerge = async (decision: "approve" | "reject", reasonCode: string) => {
-    if (!mergeCaseId) return;
-    try {
-      const current = await api.getMerge(mergeCaseId);
-      await api.decideMerge(mergeCaseId, current.etag, { decision, reason_code: reasonCode }, idempotencyKey("decide_customer_merge"));
-      setError(null);
-      reloadMerge();
       reloadRegistration();
     } catch (failure) { setError(describe(failure)); }
   };
@@ -164,9 +209,12 @@ function ReceiptReview({ api, registrationId, expected }: { api: FetchM01Api; re
       differences={<p>收件版本已變更。請從本戶收件清單重新選取原件，舊版結論不會套用。</p>} />;
   }
   return <>
-    <ActionError error={error} />
-    <LegendFlowRegistrationReceipt state={registration} onReload={reloadRegistration} onRequestCorrection={requestCorrection} onOpenMerge={setMergeCaseId} />
-    {mergeCaseId && <MergeReview state={merge} onReload={reloadMerge} onDecision={decideMerge} />}
+    <ActionError error={error ?? merge.error} />
+    <LegendFlowRegistrationReceipt state={registration} onReload={reloadRegistration} onRequestCorrection={requestCorrection} onOpenMerge={setMergeCaseId}
+      renderReview={canReadRegistrations(identity) ? (receipt, question) => <RegistrationReviewPanel key={receipt.id} api={api} receipt={receipt}
+        started={reviewing} onStart={() => setReviewing(true)} onQuestion={question}
+        onChanged={() => { void onReviewed().then(reloadRegistration); }} /> : undefined} />
+    {merge.drawer}
   </>;
 }
 

@@ -243,6 +243,97 @@
     "emits": null
   },
   {
+    "module": "M01",
+    "method": "get",
+    "path": "/legendflow/registrations",
+    "operation_id": "list_legendflow_registrations",
+    "request": null,
+    "response": "LegendFlowRegistrationSummaryPage",
+    "summary": "依目前權限列出網站註冊收件最新版本",
+    "roles": [
+      "cms_operator",
+      "cms_supervisor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "internal_auditor",
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "get",
+    "path": "/legendflow/registrations/{registration_id}/review",
+    "operation_id": "get_registration_review",
+    "request": null,
+    "response": "RegistrationReviewWorkspace",
+    "summary": "取得單一收件的原答案、各版本、檢核、衝突與核對結論；每次讀取另留稽核",
+    "roles": [
+      "cms_operator",
+      "cms_supervisor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "internal_auditor",
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "post",
+    "path": "/legendflow/registrations/{registration_id}/reviews",
+    "operation_id": "complete_registration_review",
+    "request": "RegistrationReviewRequest",
+    "response": "RegistrationReview",
+    "summary": "對固定收件版本記錄人工核對結論，不代表簽約、收款或開通",
+    "roles": [
+      "cms_operator",
+      "kyc_reviewer"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "post",
+    "path": "/legendflow/registrations/{registration_id}/sync-investigations",
+    "operation_id": "request_registration_sync_investigation",
+    "request": "SyncInvestigationRequest",
+    "response": "SyncInvestigation",
+    "summary": "引用來源事件與檔案識別轉同步調查，不向客戶索件",
+    "roles": [
+      "cms_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "post",
+    "path": "/legendflow/sync-investigations/{investigation_id}/resolution",
+    "operation_id": "resolve_registration_sync_investigation",
+    "request": "SyncInvestigationResolution",
+    "response": "SyncInvestigation",
+    "summary": "原檔重新通過檢核，或確認源檔損壞後結束同步調查",
+    "roles": [
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
     "module": "M02",
     "method": "post",
     "path": "/contract-packages",
@@ -3576,6 +3667,70 @@
     "summary": "讀取同期間及規則版本的匹配與推薦接受率",
     "roles": [
       "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/portfolio-matching/clarification",
+    "operation_id": "get_portfolio_matching_clarification",
+    "request": null,
+    "response": "PortfolioMatchingClarification",
+    "summary": "讀取釐清抽屜的資料時點、網站更正案與專業判斷",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "post",
+    "path": "/customers/{customer_id}/portfolio-matching/clarification",
+    "operation_id": "record_portfolio_matching_judgement",
+    "request": "PortfolioMatchingJudgementRequest",
+    "response": "PortfolioMatchingClarification",
+    "summary": "保存附理由的專業判斷或處理建議，不改規則結果與契約",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "portfolio_matching.action_recorded"
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/portfolio-matching/contract-impact",
+    "operation_id": "get_portfolio_matching_contract_impact",
+    "request": null,
+    "response": "PortfolioMatchingContractImpact",
+    "summary": "比較兩次評估並列出受影響契約與升級申辦",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/available-services",
+    "operation_id": "get_customer_available_services",
+    "request": null,
+    "response": "CustomerAvailableServices",
+    "summary": "業務唯讀客戶可申辦的既有組合與中性狀態",
+    "roles": [
+      "sales"
     ],
     "auth": "staff",
     "status": 200,

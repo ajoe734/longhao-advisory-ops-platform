@@ -40,7 +40,7 @@ runtime.discover_modules()
 | --- | --- |
 | 案件與來源 | `research.decision_case` 對租戶與事件設唯一鍵，沿用 [repository.py](../../../../apps/api/src/modules/decision/repository.py) 的 `_case_to_json` 及 `_case_from_json`。JSON 內的租戶、案件、事件、摘要與版本需符合欄位。原事件、會員授權快照、持倉變化、交接、時間軸及 `linked_research` 保留。 |
 | 衝突與撤銷 | 同事件異內容進案件 `conflicts`，包含異版原文、`queried_at`、`query_state`、`query_reason`、`authority_sha256`、來源時間與處置。當前來源限制及前次限制存 `source_block`、`source_history`，保留 `source_expired`、`source_withdrawn`。 |
-| 收件前隔離 | 會員綁定缺漏或無效時，`research.decision_source_quarantine` 以租戶、事件、摘要識別。原因、來源時間、收件時間、關聯 ID 與解除時間一起保存。有效重送更新原列的 `resolved_at`。 |
+| 收件前隔離 | 尚未建案的事件因來源歸屬不符，或內容缺漏、矛盾而被拒時，`research.decision_source_quarantine` 以租戶、事件、摘要識別，每種內容一列。原因、須更正的欄位 `correction_fields`、來源時間、收件時間、關聯 ID 與解除時間一起保存，不保存事件原文。同一內容改因其他原因被拒時更新原列的原因，並新增一筆稽核。同一事件成功建案時，在同一交易更新該租戶該事件所有未解除列的 `resolved_at`，含摘要不同的列。舊列沒有 `correction_fields`，讀取時視為空。留列界線見[差異表](../../../../tests/modules/decision/ux5-decision.md#首次收件的隔離)。 |
 | 冪等與重播 | `core.idempotency_record` 以租戶、actor、OpenAPI operationId、呼叫鍵唯一。`ingest_decision_event` 記事件摘要及事件 ID，依現行服務重新檢查隔離與重送結果。`act_on_decision_case` 記命令指紋、200 和案件 ID／版本。完整操作回應存 M05 專屬、只准查詢及新增的 `research.decision_action_response`，以租戶、收據、actor、指紋聯查，核對案件與版號後才重播。 |
 | 稽核與 outbox | `core.audit_event` 對 M05 只開放 INSERT，未成案時以稽核 ID 作資源 ID，保留原事件引用。repository 的 `audit_events` 僅收當次待寫事件，歷史由授權稽核端查閱。`core.outbox` 沿用 M05 的 `decision.case_changed` 與序號，只載入此類決策事件。 |
 

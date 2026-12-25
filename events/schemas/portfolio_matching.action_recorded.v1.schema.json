@@ -92,7 +92,13 @@
             "select",
             "decline",
             "resume",
-            "refresh"
+            "refresh",
+            "explain",
+            "request_correction",
+            "confirm_no_match",
+            "report_source_failure",
+            "propose_rule_review",
+            "propose_service_handling"
           ]
         },
         "actor_id": {
