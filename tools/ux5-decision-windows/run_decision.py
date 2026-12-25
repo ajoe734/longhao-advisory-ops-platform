@@ -2,7 +2,7 @@
 """Hosted Windows Edge collector and offline receipt verifier for UX5-DECISION-DEV-12.
 
 Records a standalone evidence schema (`UX5-Decision-Windows/1`) bound separately to
-the pinned product commit (`5c92bb0dbfc2e2fd26f251af58ea3d458e212257`) and the tool
+the pinned product commit (`5af322fbb05a061fa95d67bbf01f0302f9c6b218`) and the tool
 commit (`--tool-sha`). Completing this evidence run does not mark UX5-DECISION accepted.
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ import time
 from uuid import uuid4
 
 SCHEMA = "UX5-Decision-Windows/1"
-EXPECTED_PRODUCT_SHA = "5c92bb0dbfc2e2fd26f251af58ea3d458e212257"
+EXPECTED_PRODUCT_SHA = "5af322fbb05a061fa95d67bbf01f0302f9c6b218"
 EXPECTED_TENANT_ID = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 VIEWPORT = {"width": 1440, "height": 900}
 
@@ -329,6 +329,23 @@ def validate_item_record(
             require(
                 has_409_action or accepted_event_posts >= 2,
                 f"{item_id}: passed requires formal closure HTTP evidence (POST /actions 409 or >=2 POST decision-events 202)",
+            )
+        elif item_id == "S05.2.awaiting_source":
+            has_200_action = any(
+                r["method"] == "POST" and "/actions" in r["path"] and r["status"] == 200
+                for r in http_responses
+            )
+            require(
+                has_200_action,
+                f"{item_id}: passed requires POST /actions 200 HTTP evidence",
+            )
+            has_utc_due_assertion = any(
+                a["source"] == "api" and UTC_ISO_RE.fullmatch(str(a["actual"]).strip()) is not None
+                for a in assertions
+            )
+            require(
+                has_utc_due_assertion,
+                f"{item_id}: passed requires API assertion proving UTC Z due_at",
             )
     elif status == "failed":
         require(_is_non_empty_str(item.get("first_failure_assertion")),

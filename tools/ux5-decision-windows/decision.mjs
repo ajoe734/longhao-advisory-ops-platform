@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 export const SCHEMA = "UX5-Decision-Windows/1";
-export const EXPECTED_PRODUCT_SHA = "5c92bb0dbfc2e2fd26f251af58ea3d458e212257";
+export const EXPECTED_PRODUCT_SHA = "5af322fbb05a061fa95d67bbf01f0302f9c6b218";
 export const EXPECTED_TENANT_ID = "3e624789-e990-5c6b-bf39-82de2afce2c8";
 export const VIEWPORT = { width: 1440, height: 900 };
 export const INBOX_HASH = "#/research/candidates/decision-inbox";
@@ -241,6 +241,19 @@ export function validateItemRecord(item, expectedIds, images) {
       if (!has409Action && acceptedEventPosts < 2) {
         errors.push(`${id}: passed requires formal closure HTTP evidence (POST /actions 409 or >=2 POST decision-events 202)`);
       }
+    } else if (id === "S05.2.awaiting_source") {
+      const has200Action = (item.http_responses || []).some(
+        r => r?.method === "POST" && String(r?.path).includes("/actions") && r?.status === 200,
+      );
+      if (!has200Action) {
+        errors.push(`${id}: passed requires POST /actions 200 HTTP evidence`);
+      }
+      const hasUtcDueAssertion = (item.assertions || []).some(
+        a => a?.source === "api" && UTC_ISO_RE.test(String(a.actual).trim()),
+      );
+      if (!hasUtcDueAssertion) {
+        errors.push(`${id}: passed requires API assertion proving UTC Z due_at`);
+      }
     }
   } else if (item.status === "failed") {
     if (!nonEmptyString(item.first_failure_assertion)) errors.push(`${id}: failed requires first_failure_assertion`);
@@ -312,6 +325,40 @@ function taipeiParts(hoursAhead) {
 
 export function utcIso(hoursAhead) {
   return new Date(Date.now() + hoursAhead * 3600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+export function expectedUtcFromTaipei(dueValue) {
+  if (typeof dueValue !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(dueValue)) {
+    return "";
+  }
+  const at = Date.parse(`${dueValue}:00+08:00`);
+  if (Number.isNaN(at)) return "";
+  return new Date(at).toISOString();
+}
+
+export function validateDueAtRequest(sentDue, dueValue) {
+  const expectedUtc = expectedUtcFromTaipei(dueValue);
+  if (!expectedUtc || typeof sentDue !== "string") return false;
+  if (!UTC_ISO_RE.test(sentDue) || sentDue.includes("+")) return false;
+  return Date.parse(sentDue) === Date.parse(expectedUtc);
+}
+
+export function matchesTaipeiDisplay(displayedText, dueValue) {
+  const match = typeof dueValue === "string"
+    ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(dueValue)
+    : null;
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour24 = Number(match[4]);
+  const minute = match[5];
+  if (hour24 > 23 || Number(minute) > 59) return false;
+  const h12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  const periods = hour24 < 12 ? ["凌晨", "清晨", "上午"] : ["中午", "下午", "晚上"];
+  const hourPattern = h12 < 10 ? `0?${h12}` : String(h12);
+  const re = new RegExp(`${year}年${month}月${day}日\\s*(?:${periods.join("|")})\\s*${hourPattern}:${minute}:00`);
+  return re.test(normalizeText(displayedText));
 }
 
 async function fetchJson(origin, path, { method = "GET", identity, headers = {}, body } = {}) {
@@ -1488,6 +1535,17 @@ async function s05_2_awaiting_source(ctx, item) {
     "If-Match=\"2\" -> 200/\"3\"/needs_evidence",
     `If-Match=${reqResp.if_match} -> ${reqResp.status}/${reqResp.etag}/${reqResp.body?.state}`,
     reqResp.if_match === '"2"' && reqResp.status === 200 && reqResp.etag === '"3"' && reqResp.body?.state === "needs_evidence");
+  const expectedDueUtc = expectedUtcFromTaipei(dueValue);
+  const sentDue = reqResp.requestBody?.due_at ?? null;
+  assertApi(item, "request_evidence sends UTC Z due_at matching Taipei input",
+    expectedDueUtc,
+    String(sentDue),
+    validateDueAtRequest(sentDue, dueValue));
+  const respDue = reqResp.body?.evidence_requests?.at(-1)?.due_at ?? null;
+  assertApi(item, "request_evidence response records matching UTC due_at",
+    expectedDueUtc,
+    String(respDue),
+    typeof respDue === "string" && UTC_ISO_RE.test(respDue) && Date.parse(respDue) === Date.parse(expectedDueUtc));
   const reqReloadResp = await reqReload;
   recordHttp(item, {
     method: reqReloadResp.request().method(),
@@ -1506,6 +1564,12 @@ async function s05_2_awaiting_source(ctx, item) {
   const reqDetailsText = normalizeText(await reqDetails.innerText());
   const optionsAfter = await ctx.page.getByRole("combobox", { name: "選擇操作" })
     .locator("option").evaluateAll(opts => opts.map(o => o.value));
+  const expectedTaipeiText = normalizeText(await ctx.page.evaluate(
+    iso => new Intl.DateTimeFormat("zh-TW", {
+      timeZone: "Asia/Taipei", dateStyle: "medium", timeStyle: "medium",
+    }).format(new Date(iso)),
+    expectedDueUtc,
+  ));
 
   assertDom(item, "brief shows 待補證據 and 等待來源補齊", "待補證據 / 等待來源補齊",
     JSON.stringify(briefMap), briefMap["狀態"] === "待補證據" && briefMap["下一步"] === "等待來源補齊");
@@ -1517,8 +1581,16 @@ async function s05_2_awaiting_source(ctx, item) {
       && returnedText.includes("由來源重新提供附件或送出新版，平台不代填原始內容")
       && returnedText.includes("要求回覆時間")
       && !returnedText.includes("要求回覆時間 未提供"));
+  assertDom(item, "returned panel shows exact Taipei due time",
+    `要求回覆時間 ${expectedTaipeiText}`,
+    returnedText,
+    matchesTaipeiDisplay(expectedTaipeiText, dueValue) && returnedText.includes(`要求回覆時間 ${expectedTaipeiText}`));
   assertDom(item, "open evidence request section shows recorded fields", "補充要求（1 次） / 2026-12 / EVD-SYN-S05-2",
     reqDetailsText, reqDetailsText.includes("補充要求（1 次）") && reqDetailsText.includes("2026-12") && reqDetailsText.includes("EVD-SYN-S05-2"));
+  assertDom(item, "evidence request details shows exact Taipei due time",
+    `要求回覆 ${expectedTaipeiText}`,
+    reqDetailsText,
+    matchesTaipeiDisplay(expectedTaipeiText, dueValue) && reqDetailsText.includes(`要求回覆 ${expectedTaipeiText}`));
   assertDom(item, "supplement and link_research unavailable while awaiting source", "no supplement/link_research",
     JSON.stringify(optionsAfter), !optionsAfter.includes("supplement") && !optionsAfter.includes("link_research"));
 

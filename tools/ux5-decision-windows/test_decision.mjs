@@ -13,9 +13,12 @@ import {
   SCOPES,
   WITHDRAWAL_TRIGGER_MECHANISM,
   canonicalHash,
+  expectedUtcFromTaipei,
   hasOriginalId,
   hasOriginalVersion,
+  matchesTaipeiDisplay,
   utcIso,
+  validateDueAtRequest,
   validateEvidenceBundle,
 } from "./decision.mjs";
 
@@ -41,8 +44,28 @@ function makePassedItem(id, images) {
   images[before] = PNG_SHA;
   images[after] = PNG_SHA;
   const isWithdrawn = id === "S05.2.source_withdrawn";
+  const isAwaiting = id === "S05.2.awaiting_source";
   const eventId = "00000000-0000-4000-8000-000000000001";
   const caseId = "00000000-0000-4000-8000-000000000002";
+  const assertions = [
+    { source: "api", description: isWithdrawn ? "POST 409 withdrawn" : "POST 200", expected: isWithdrawn ? "409" : "200", actual: isWithdrawn ? "409" : "200", passed: true },
+    {
+      source: "dom",
+      description: "status text",
+      expected: isWithdrawn ? "已撤回 / 來源已撤銷" : "待選研究",
+      actual: isWithdrawn ? "已撤回 / 來源已撤銷" : "待選研究",
+      passed: true,
+    },
+  ];
+  if (isAwaiting) {
+    assertions.push({
+      source: "api",
+      description: "request_evidence sends UTC Z due_at matching Taipei input",
+      expected: "2026-12-26T18:54:00.000Z",
+      actual: "2026-12-26T18:54:00.000Z",
+      passed: true,
+    });
+  }
   return {
     id,
     status: "passed",
@@ -53,16 +76,7 @@ function makePassedItem(id, images) {
           { type: "click", target: "button:確認送出" },
         ]
       : [{ type: "click", target: "button:確認送出" }],
-    assertions: [
-      { source: "api", description: isWithdrawn ? "POST 409 withdrawn" : "POST 200", expected: isWithdrawn ? "409" : "200", actual: isWithdrawn ? "409" : "200", passed: true },
-      {
-        source: "dom",
-        description: "status text",
-        expected: isWithdrawn ? "已撤回 / 來源已撤銷" : "待選研究",
-        actual: isWithdrawn ? "已撤回 / 來源已撤銷" : "待選研究",
-        passed: true,
-      },
-    ],
+    assertions,
     viewport_checks: [
       {
         label: "brief",
@@ -355,6 +369,63 @@ test("utcIso emits UTC Z timestamps and never +08:00", () => {
   const value = utcIso(48);
   assert.match(value, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   assert.ok(!value.includes("+08:00"));
+});
+
+test("EXPECTED_PRODUCT_SHA pins PR 587 merge SHA and rejects historical Phase 1 SHA", () => {
+  assert.equal(EXPECTED_PRODUCT_SHA, "5af322fbb05a061fa95d67bbf01f0302f9c6b218");
+  // Historical Phase 1 PRODUCT_SHA (pre-PR #587) must be rejected by both JS and Python verifiers.
+  const historicalSha = "5c92bb0dbfc2e2fd26f251af58ea3d458e212257";
+  const staleBundle = makeBundle("s05-1-reviewable");
+  staleBundle.product_sha = historicalSha;
+  assert.ok(validateEvidenceBundle(staleBundle, "s05-1-reviewable").some(e => e.includes("wrong product_sha")));
+  const { dir, receiptSha } = writeEvidenceDir(staleBundle);
+  try {
+    const res = runPyVerify(dir, receiptSha, "s05-1-reviewable", { productSha: historicalSha });
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /product_sha mismatch/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("due_at UTC Z validation and Taipei display matching enforce exact timezone semantics", () => {
+  assert.equal(expectedUtcFromTaipei("2026-12-27T02:54"), "2026-12-26T18:54:00.000Z");
+  assert.equal(expectedUtcFromTaipei("2026-12-27T14:05"), "2026-12-27T06:05:00.000Z");
+  assert.equal(expectedUtcFromTaipei("bad"), "");
+
+  assert.equal(validateDueAtRequest("2026-12-26T18:54:00.000Z", "2026-12-27T02:54"), true);
+  assert.equal(validateDueAtRequest("2026-12-26T18:54:00Z", "2026-12-27T02:54"), true);
+  assert.equal(validateDueAtRequest("2026-12-27T02:54:00+08:00", "2026-12-27T02:54"), false);
+  assert.equal(validateDueAtRequest("2026-12-26T18:55:00.000Z", "2026-12-27T02:54"), false);
+  assert.equal(validateDueAtRequest(null, "2026-12-27T02:54"), false);
+
+  assert.equal(matchesTaipeiDisplay("要求回覆時間 2026年12月27日 凌晨2:54:00", "2026-12-27T02:54"), true);
+  assert.equal(matchesTaipeiDisplay("要求回覆 2026年12月27日 下午2:05:00", "2026-12-27T14:05"), true);
+  assert.equal(matchesTaipeiDisplay("要求回覆 2026年12月27日 上午12:05:00", "2026-12-27T00:05"), true);
+  assert.equal(matchesTaipeiDisplay("要求回覆 2026年12月27日 中午12:05:00", "2026-12-27T12:05"), true);
+  assert.equal(matchesTaipeiDisplay("要求回覆 2026-12-26T18:54:00.000Z", "2026-12-27T02:54"), false);
+  assert.equal(matchesTaipeiDisplay("要求回覆 2026年12月27日 下午2:54:00", "2026-12-27T02:54"), false);
+  assert.equal(matchesTaipeiDisplay("要求回覆時間 未提供", "2026-12-27T02:54"), false);
+});
+
+test("S05.2.awaiting_source rejects passed record with +08:00 due_at instead of UTC Z", () => {
+  const offsetBundle = makeBundle("full", items => {
+    const awaiting = items.find(i => i.id === "S05.2.awaiting_source");
+    awaiting.assertions = awaiting.assertions.map(a =>
+      a.source === "api" && a.actual === "2026-12-26T18:54:00.000Z"
+        ? { ...a, actual: "2026-12-27T02:54:00+08:00" }
+        : a,
+    );
+  });
+  assert.ok(validateEvidenceBundle(offsetBundle, "full").some(e => e.includes("UTC Z due_at")));
+  const { dir, receiptSha } = writeEvidenceDir(offsetBundle);
+  try {
+    const res = runPyVerify(dir, receiptSha, "full");
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /UTC Z due_at/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("S05.2.source_withdrawn rejects missing/invalid synthetic trigger, manual decline, and missing closure HTTP", () => {

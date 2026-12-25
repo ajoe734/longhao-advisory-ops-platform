@@ -30,7 +30,7 @@ jobs:
       run:
         shell: bash
     env:
-      PRODUCT_SHA: 5c92bb0dbfc2e2fd26f251af58ea3d458e212257
+      PRODUCT_SHA: 5af322fbb05a061fa95d67bbf01f0302f9c6b218
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       SCOPE: ${{ inputs.scope || 'full' }}
       PYTHONUTF8: "1"
