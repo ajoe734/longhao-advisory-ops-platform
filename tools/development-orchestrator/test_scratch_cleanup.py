@@ -770,6 +770,115 @@ class SweepTests(ScratchCase):
         self.assertGreaterEqual(r5["error_count"], 1)
         assert_no_temp_dirs()
 
+    def test_late_write_or_commit_during_archive_keeps_original_and_discards_archive(self) -> None:
+        archive_root = self.report_dir / scratch.ARCHIVE_DIR_NAME
+        real_restore = scratch.restore_git_archive
+        real_inspect = scratch.Sweep.inspect
+
+        def assert_no_archive_leftovers() -> None:
+            if archive_root.exists():
+                self.assertEqual(list(archive_root.iterdir()), [])
+
+        for scenario in ("untracked_file", "local_commit", "late_mount"):
+            with self.subTest(scenario=scenario):
+                w = self.root / f"resumed-{scenario}"
+                git(self.repo, "clone", "-q", str(self.repo), str(w))
+                (w / "old.txt").write_text("old\n", encoding="utf-8")
+                archived_once = False
+
+                def restore_hook(archive_dir: Path, dest: Path):
+                    nonlocal archived_once
+                    archived_once = True
+                    if scenario == "untracked_file":
+                        time.sleep(0.02)
+                        (w / "late.txt").write_text("unsaved work\n", encoding="utf-8")
+                    elif scenario == "local_commit":
+                        time.sleep(0.02)
+                        git(w, "commit", "-q", "--allow-empty", "-m", "commit made during archive")
+                    return real_restore(archive_dir, dest)
+
+                def inspect_hook(sweep_self, path: Path, cutoff: float):
+                    newest, size, repos, mounted = real_inspect(sweep_self, path, cutoff)
+                    if scenario == "late_mount" and archived_once and path == w:
+                        return newest, size, repos, True
+                    return newest, size, repos, mounted
+
+                with mock.patch.object(
+                    scratch, "restore_git_archive", side_effect=restore_hook
+                ), mock.patch.object(scratch.Sweep, "inspect", inspect_hook):
+                    report = self.sweep(hours=80, apply=True)
+
+                self.assertTrue(w.exists(), f"expected source to be kept for {scenario}")
+                self.assertTrue((w / "old.txt").exists())
+                self.assertEqual(report["removed"], 0)
+                self.assertEqual(report["archived"], 0)
+                self.assertEqual(report["errors"], [])
+                if scenario == "late_mount":
+                    self.assertEqual(report["kept"], {"mount": 1})
+                else:
+                    self.assertEqual(report["kept"], {"recent": 1})
+                if scenario == "untracked_file":
+                    self.assertEqual((w / "late.txt").read_text(encoding="utf-8"), "unsaved work\n")
+                elif scenario == "local_commit":
+                    log_out = subprocess.run(
+                        ["git", "-C", str(w), "log", "--oneline", "-1"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env=GIT_ENV,
+                    ).stdout
+                    self.assertIn("commit made during archive", log_out)
+                assert_no_archive_leftovers()
+                scratch.Sweep._remove(w)
+
+    def test_more_than_ten_archive_failures_record_every_reason_in_daily_log(self) -> None:
+        expected_names = {f"alt-{i:02d}" for i in range(12)}
+        repos: list[Path] = []
+        for name in sorted(expected_names):
+            w = self.root / name
+            git(self.repo, "clone", "-q", "--shared", str(self.repo), str(w))
+            (w / "dirty.txt").write_text("d\n", encoding="utf-8")
+            repos.append(w)
+
+        report = self.sweep(hours=80, apply=True, expect_errors=True)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["archived"], 0)
+        self.assertEqual(report["kept"], {"archive_failed": 12})
+        self.assertEqual(report["error_count"], 12)
+        self.assertEqual(len(report["errors"]), 10)
+        for w in repos:
+            self.assertTrue((w / "dirty.txt").exists())
+
+        self.assertEqual(len(self._last_sweep.archive_failures), 12)
+        self.assertEqual(
+            {item["name"] for item in self._last_sweep.archive_failures},
+            expected_names,
+        )
+        for item in self._last_sweep.archive_failures:
+            self.assertIn("alternates", item["reason"])
+
+        logs = list(self.report_dir.glob("[0-9]*.jsonl"))
+        self.assertEqual(len(logs), 1, f"expected 1 daily jsonl log, got {logs}")
+        log_entries = [
+            json.loads(line)
+            for line in logs[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(log_entries), 12)
+        self.assertEqual({entry["name"] for entry in log_entries}, expected_names)
+        for entry in log_entries:
+            self.assertEqual(entry["event"], "archive_failed")
+            self.assertEqual(entry["kept"], "archive_failed")
+            self.assertIn("alternates", entry["reason"])
+
+        scratch.write_sweep_log(self.report_dir, self._last_sweep, 14.0)
+        lines_after = [
+            line
+            for line in logs[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(lines_after), 12)
+
     def test_busy_preserves_fullwidth_punctuation_and_unpaired_brackets_in_cmdline_and_environ(self) -> None:
         names = ("報告（終）", "x{a", "x(a", "x[a", "x<a")
         paths = {name: self.entry(name) for name in names}

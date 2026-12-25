@@ -617,6 +617,7 @@ class Sweep:
         self.log_dir = log_dir
         self.report_dir = report_dir if report_dir is not None else log_dir
         self._logged_count = 0
+        self._logged_failure_count = 0
         self._mounts: tuple[Path, ...] | None = None
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
@@ -648,6 +649,7 @@ class Sweep:
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
+        self.archive_failures: list[dict[str, Any]] = []
         self.removed = 0
         self.archived = 0
         self.bytes = 0
@@ -952,6 +954,24 @@ class Sweep:
     def keep(self, reason: str) -> None:
         self.kept[reason] = self.kept.get(reason, 0) + 1
 
+    def _record_archive_failure(self, name: str, reason: str) -> None:
+        self.errors.append(f"{name}: {reason}")
+        failure_entry: dict[str, Any] = {
+            "event": "archive_failed",
+            "name": name,
+            "kept": "archive_failed",
+            "reason": reason,
+        }
+        self.archive_failures.append(failure_entry)
+        log_target = self.log_dir if self.log_dir is not None else self.report_dir
+        if log_target is not None:
+            try:
+                log_target.mkdir(parents=True, exist_ok=True)
+                _append_sweep_entries(log_target, [failure_entry], applied=self.apply)
+                self._logged_failure_count = len(self.archive_failures)
+            except OSError:
+                pass
+
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""
         now = time.time()
@@ -981,14 +1001,30 @@ class Sweep:
         if unsaved_repos and self.apply:
             archived_to, error = self._archive_unsaved_git(path, name, unsaved_repos)
             if error is not None or archived_to is None:
-                self.errors.append(f"{name}: {error or 'archive failed'}")
+                self._record_archive_failure(name, error or "archive failed")
                 return self.keep("archive_failed")
-            if name in self.busy(refresh=True):
-                self._remove(archived_to)
-                return self.keep("in_use")
-            if self._holds_mount(path):
-                self._remove(archived_to)
-                return self.keep("mount")
+            try:
+                if name in self.busy(refresh=True):
+                    self._remove(archived_to)
+                    return self.keep("in_use")
+                if self._holds_mount(path):
+                    self._remove(archived_to)
+                    return self.keep("mount")
+                # Re-inspect as the last step before removal so any write or mount
+                # that occurred during archiving invalidates the archive snapshot.
+                # Comparing against both `newest` and `cutoff` catches late writes
+                # under both real wall clocks and simulated-clock tests.
+                recheck_newest, _, _, recheck_mounted = self.inspect(path, newest)
+                if recheck_mounted:
+                    self._remove(archived_to)
+                    return self.keep("mount")
+                if recheck_newest > newest or recheck_newest > cutoff:
+                    self._remove(archived_to)
+                    return self.keep("recent")
+            except BaseException:
+                if os.path.lexists(archived_to):
+                    self._remove(archived_to)
+                raise
             self.archived += 1
         if self.apply:
             self._remove(path)
@@ -1121,15 +1157,19 @@ def _append_sweep_entries(report_dir: Path, entries: Iterable[dict[str, Any]], *
     log = report_dir / f"{datetime.now(timezone.utc):%Y%m%d}.jsonl"
     with log.open("a", encoding="utf-8") as handle:
         for entry in entries:
-            handle.write(json.dumps({"ts": utc_now(), "applied": applied, **entry}) + "\n")
+            handle.write(json.dumps({"ts": utc_now(), "applied": applied, **entry}, ensure_ascii=False) + "\n")
 
 
 def write_sweep_log(report_dir: Path, sweep: Sweep, retention_days: float) -> None:
-    """One JSON line per removed entry, so a missing file can be explained later."""
+    """One JSON line per removed entry and archive failure for later audit."""
     pending = sweep.entries[sweep._logged_count:]
     if pending:
         _append_sweep_entries(report_dir, pending, applied=sweep.apply)
         sweep._logged_count = len(sweep.entries)
+    pending_failures = sweep.archive_failures[sweep._logged_failure_count:]
+    if pending_failures:
+        _append_sweep_entries(report_dir, pending_failures, applied=sweep.apply)
+        sweep._logged_failure_count = len(sweep.archive_failures)
     cutoff = time.time() - retention_days * 86400.0
     for old in report_dir.glob("[0-9]*.jsonl"):
         if old.stat().st_mtime < cutoff:
