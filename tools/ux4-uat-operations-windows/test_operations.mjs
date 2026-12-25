@@ -13,9 +13,13 @@ import {
   EXPECTED_UAT_PR,
   SCHEMA,
   SCOPES,
+  compareReceiptModelsWithSelection,
+  extractPortfolioRefFromDomItem,
   normalizeText,
+  parseAssessmentIdFromDom,
   sanitizeHttpPath,
   validateEvidenceBundle,
+  verifyDomAssessmentMatchesExpected,
 } from "./operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -682,4 +686,74 @@ test("check-skip enforces same-commit, event, scope, shallow history, and README
     assert.equal(inconsistentOut.skip, false);
     assert.match(inconsistentOut.reason, /exit code mismatch/i);
   });
+});
+
+test("G1: compareReceiptModelsWithSelection checks DOM selection against receipt models", () => {
+  assert.equal(
+    extractPortfolioRefFromDomItem("MODEL-SYN-01 · 上架 v1 · 方案 offer-v1"),
+    "MODEL-SYN-01",
+  );
+  assert.equal(extractPortfolioRefFromDomItem("   "), "");
+
+  const domTwo = [
+    "MODEL-SYN-01 · 上架 v1 · 方案 offer-v1",
+    "model-b · 上架 v1 · 方案 offer-v1",
+  ];
+  const valid = compareReceiptModelsWithSelection(domTwo, ["model-b", "MODEL-SYN-01"], 2);
+  assert.equal(valid.matches, true);
+  assert.equal(valid.domSelectionValid, true);
+  assert.equal(valid.domSelectionCount, 2);
+  assert.deepEqual(valid.domSelectionRefs, ["MODEL-SYN-01", "model-b"]);
+  assert.deepEqual(valid.receiptRefs, ["MODEL-SYN-01", "model-b"]);
+
+  // Exact minimal repro from review: different receipt model must fail.
+  const mismatch = compareReceiptModelsWithSelection(domTwo, ["MODEL-SYN-01", "model-x"], 2);
+  assert.equal(mismatch.matches, false);
+  assert.equal(mismatch.domSelectionValid, true);
+  assert.equal(mismatch.receiptValid, true);
+
+  // Count, duplicate, and empty-entry negative cases.
+  const oneDom = compareReceiptModelsWithSelection([domTwo[0]], ["MODEL-SYN-01"], 2);
+  assert.equal(oneDom.matches, false);
+  assert.equal(oneDom.domSelectionValid, false);
+
+  const threeDom = compareReceiptModelsWithSelection([...domTwo, "model-c · 上架 v1 · 方案 offer-v1"], ["MODEL-SYN-01", "model-b"], 2);
+  assert.equal(threeDom.matches, false);
+  assert.equal(threeDom.domSelectionValid, false);
+
+  const dupDom = compareReceiptModelsWithSelection([domTwo[0], domTwo[0]], ["MODEL-SYN-01", "MODEL-SYN-01"], 2);
+  assert.equal(dupDom.matches, false);
+  assert.equal(dupDom.domSelectionValid, false);
+
+  const missingReceipt = compareReceiptModelsWithSelection(domTwo, ["MODEL-SYN-01"], 2);
+  assert.equal(missingReceipt.matches, false);
+  assert.equal(missingReceipt.receiptValid, false);
+
+  const emptyReceipt = compareReceiptModelsWithSelection(domTwo, ["MODEL-SYN-01", "  "], 2);
+  assert.equal(emptyReceipt.matches, false);
+  assert.equal(emptyReceipt.receiptValid, false);
+});
+
+test("G2: verifyDomAssessmentMatchesExpected compares DOM assessment ID to expected start_ref", () => {
+  const expectedId = "aa5cf7eb-1111-2222-3333-444444444444";
+  const otherId = "bb6df8fc-0000-0000-0000-000000000000";
+  const lineOk = `適合度評估 ${expectedId} · Profile 版本 v1`;
+  const lineOther = `適合度評估 ${otherId} · Profile 版本 v1`;
+
+  assert.equal(parseAssessmentIdFromDom(lineOk), expectedId);
+  assert.equal(parseAssessmentIdFromDom("無效文字"), null);
+
+  const ok = verifyDomAssessmentMatchesExpected(lineOk, expectedId);
+  assert.equal(ok.matches, true);
+  assert.equal(ok.domAssessmentId, expectedId);
+
+  // Different assessment ID must fail.
+  const wrong = verifyDomAssessmentMatchesExpected(lineOther, expectedId);
+  assert.equal(wrong.matches, false);
+  assert.equal(wrong.domAssessmentId, otherId);
+
+  // Unparseable line, prefix-only mismatch, and empty expected ID must fail.
+  assert.equal(verifyDomAssessmentMatchesExpected("評估資訊遺失", expectedId).matches, false);
+  assert.equal(verifyDomAssessmentMatchesExpected(`適合度評估 ${expectedId.slice(0, 8)} · Profile 版本 v1`, expectedId).matches, false);
+  assert.equal(verifyDomAssessmentMatchesExpected(lineOk, "").matches, false);
 });

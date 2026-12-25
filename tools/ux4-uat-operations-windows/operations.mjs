@@ -72,6 +72,63 @@ export function hasOriginalVersion(originalIds) {
   });
 }
 
+export function extractPortfolioRefFromDomItem(text) {
+  const normalized = normalizeText(text);
+  if (!normalized) return "";
+  const [ref] = normalized.split(/\s*·\s*/);
+  return ref.trim();
+}
+
+export function compareReceiptModelsWithSelection(domSelectedItems, receiptPortfolioRefs, expectedCount = 2) {
+  const rawDom = Array.isArray(domSelectedItems) ? domSelectedItems : [];
+  const rawReceipt = Array.isArray(receiptPortfolioRefs) ? receiptPortfolioRefs : [];
+  const domRefs = rawDom.map(item => extractPortfolioRefFromDomItem(item));
+  const receiptRefs = rawReceipt.map(item => (typeof item === "string" ? item.trim() : ""));
+
+  const domNoEmpty = domRefs.every(ref => ref.length > 0);
+  const domUnique = new Set(domRefs);
+  const domSelectionValid =
+    domRefs.length === expectedCount && domNoEmpty && domUnique.size === domRefs.length;
+
+  const receiptNoEmpty = receiptRefs.every(ref => ref.length > 0);
+  const receiptUnique = new Set(receiptRefs);
+  const receiptValid =
+    receiptRefs.length === expectedCount && receiptNoEmpty && receiptUnique.size === receiptRefs.length;
+
+  const sortedDom = [...domRefs].sort();
+  const sortedReceipt = [...receiptRefs].sort();
+  const matches =
+    domSelectionValid &&
+    receiptValid &&
+    sortedDom.length === sortedReceipt.length &&
+    sortedDom.every((ref, idx) => ref === sortedReceipt[idx]);
+
+  return {
+    domSelectionRefs: sortedDom,
+    domSelectionCount: domRefs.length,
+    domSelectionValid,
+    receiptRefs: sortedReceipt,
+    receiptValid,
+    matches,
+  };
+}
+
+export function parseAssessmentIdFromDom(text) {
+  const normalized = normalizeText(text);
+  const match = normalized.match(/^適合度評估\s+([^\s·]+)\s*·/);
+  return match ? match[1] : null;
+}
+
+export function verifyDomAssessmentMatchesExpected(assessmentLineText, expectedAssessmentId) {
+  const expected = typeof expectedAssessmentId === "string" ? expectedAssessmentId.trim() : "";
+  const domAssessmentId = parseAssessmentIdFromDom(assessmentLineText);
+  return {
+    domAssessmentId,
+    expectedAssessmentId: expected,
+    matches: Boolean(expected) && domAssessmentId === expected,
+  };
+}
+
 export function validateItemRecord(item, expectedIds, images) {
   const errors = [];
   if (!item || typeof item !== "object") return ["item must be an object"];
@@ -880,28 +937,33 @@ export async function runBrowserOperations(args) {
       };
 
       await runItem("UC-03.entry", async ctx => {
+        const expectedAssessmentId = records.upgrade.assessment;
         await ctx.visit(f03Role, f03Path);
         await ctx.page.locator("#matching-title").waitFor();
         await ctx.before();
         const body = await queryMatching(ctx);
         const matchingPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
-        const matchingText = normalizeText(await matchingPanel.innerText());
         const headerText = normalizeText(await ctx.page.locator("header.m03-panel").innerText());
         ctx.check("suitability_suitable", headerText.includes("適合"), "適合", headerText);
-        ctx.check("assessment_matches_customer",
-          matchingText.includes(body.assessment_ref),
-          body.assessment_ref, matchingText);
+        const assessmentPara = matchingPanel.locator("p").filter({ hasText: /^適合度評估\s/ }).first();
+        await assessmentPara.waitFor();
+        const assessmentLineText = normalizeText(await assessmentPara.innerText());
+        const assessmentCheck = verifyDomAssessmentMatchesExpected(assessmentLineText, expectedAssessmentId);
+        ctx.check(
+          "assessment_matches_start_ref_in_dom",
+          assessmentCheck.matches,
+          expectedAssessmentId,
+          assessmentCheck.domAssessmentId ?? assessmentLineText,
+        );
         ctx.item.original_ids = {
           customer_id: stdCustomerId,
-          assessment_ref: body.assessment_ref,
+          expected_assessment_ref: expectedAssessmentId,
+          assessment_ref: assessmentCheck.domAssessmentId,
           evaluation_version: body.evaluation_version,
           rule_version: body.rule_version,
         };
         await ensureVisibleInViewport(matchingPanel, "UC-03.entry matching panel", "start");
-        await assertInViewport(
-          matchingPanel.locator("p").filter({ hasText: body.assessment_ref }),
-          "UC-03.entry assessment_ref",
-        );
+        await assertInViewport(assessmentPara, "UC-03.entry assessment_ref");
         await ctx.after();
       });
 
@@ -1100,17 +1162,40 @@ export async function runBrowserOperations(args) {
         ctx.interact("click", "重新查詢");
         ctx.check("progress_reload_200", progRes.status() === 200, 200, progRes.status());
         const prog = await progRes.json();
+        await progressSection.waitFor();
+        const selectedList = progressSection.locator('ul[aria-label="申辦的模型"]');
+        await selectedList.locator("li").first().waitFor();
         const dl = await readDefinitionList(progressSection.locator("dl"));
         ctx.check("legendflow_acknowledged",
           (dl["LegendFlow 同步"] || "").includes("已收到合成回執") &&
           (dl["LegendFlow 同步"] || "").includes(`synthetic-legendflow:${upgradeInfo.application_id}`),
           "已收到合成回執 + receipt_ref", dl["LegendFlow 同步"]);
-        const receiptRefs = [...(prog.legendflow?.receipt?.portfolio_refs || [])].sort();
-        const expectedRefs = [...upgradeInfo.models].sort();
-        ctx.check("receipt_models_match_selection",
-          JSON.stringify(receiptRefs) === JSON.stringify(expectedRefs),
-          expectedRefs, receiptRefs);
-        ctx.check("handoff_matches", prog.handoff_id === upgradeInfo.handoff, upgradeInfo.handoff, prog.handoff_id);
+        const domSelectedItems = await selectedList.locator("li").allInnerTexts();
+        const modelCheck = compareReceiptModelsWithSelection(
+          domSelectedItems,
+          prog.legendflow?.receipt?.portfolio_refs || [],
+          2,
+        );
+        ctx.check(
+          "selected_models_two_in_dom",
+          modelCheck.domSelectionValid && modelCheck.domSelectionCount === 2,
+          "exactly 2 unique models in ul[aria-label='申辦的模型']",
+          { count: modelCheck.domSelectionCount, refs: modelCheck.domSelectionRefs, raw: domSelectedItems },
+        );
+        // Explicit note: ProgressPanel.tsx renders receipt_ref and original selected models,
+        // but does not render legendflow.receipt.portfolio_refs or handoff_id in DOM.
+        ctx.check(
+          "api_only_receipt_models_match_dom_selection",
+          modelCheck.matches,
+          modelCheck.domSelectionRefs,
+          modelCheck.receiptRefs,
+        );
+        ctx.check(
+          "api_only_handoff_id_matches",
+          prog.handoff_id === upgradeInfo.handoff,
+          upgradeInfo.handoff,
+          prog.handoff_id,
+        );
         ctx.item.original_ids = {
           application_id: upgradeInfo.application_id,
           application_version: prog.application_version,
@@ -1118,9 +1203,12 @@ export async function runBrowserOperations(args) {
           package_version_id: prog.package_version_id,
           handoff_id: prog.handoff_id,
           receipt_ref: prog.legendflow?.receipt?.receipt_ref,
-          portfolio_refs: receiptRefs,
+          selected_models_in_dom: modelCheck.domSelectionRefs,
+          receipt_portfolio_refs: modelCheck.receiptRefs,
+          ui_unrendered_fields_checked_via_api: ["legendflow.receipt.portfolio_refs", "handoff_id"],
         };
         await ensureVisibleInViewport(progressSection, "UC-04.recovered progress section", "start");
+        await assertInViewport(selectedList, "UC-04.recovered selected models list");
         await ctx.after();
       });
 
@@ -1339,25 +1427,44 @@ export async function runBrowserOperations(args) {
         uploadedReportId = ws.report?.id;
         v1VersionId = v1Entry?.id;
         v1Digest = v1Entry?.report_content_sha256;
-        ctx.check("v1_digest_differs_from_source",
-          Boolean(v1Digest) && v1Digest !== ws.source_artifact?.sha256,
-          "different sha256", { source: ws.source_artifact?.sha256, v1: v1Digest });
+        const originPanel = ctx.page.locator("section.panel").filter({ hasText: "決策與研究依據" }).first();
+        await originPanel.waitFor();
+        const originDl = await readDefinitionList(originPanel.locator("dl.research-facts").first());
+        const domSourceSha = originDl["來源 SHA-256"] || "";
+        ctx.check(
+          "source_sha256_visible_in_dom",
+          /^[0-9a-f]{64}$/.test(domSourceSha),
+          "64-hex 來源 SHA-256 in DOM",
+          domSourceSha,
+        );
         const evidenceDetails = ctx.page.locator("details").filter({ hasText: "訊號、版次與覆核證據" });
         await evidenceDetails.locator("summary").click();
         ctx.interact("click", "訊號、版次與覆核證據");
-        const evidenceText = normalizeText(await evidenceDetails.innerText());
-        ctx.check("v1_digest_visible", evidenceText.includes(v1Digest), v1Digest, "checked in details");
+        const evidenceDl = await readDefinitionList(evidenceDetails.locator("dl.research-facts").first());
+        const domV1Sha = evidenceDl["文件 SHA-256"] || "";
+        ctx.check(
+          "v1_digest_visible_in_dom",
+          /^[0-9a-f]{64}$/.test(domV1Sha) && domV1Sha === v1Digest,
+          v1Digest,
+          domV1Sha,
+        );
+        ctx.check(
+          "v1_digest_differs_from_source_in_dom",
+          domV1Sha !== domSourceSha,
+          "DOM 文件 SHA-256 !== DOM 來源 SHA-256",
+          { dom_source_sha256: domSourceSha, dom_v1_sha256: domV1Sha },
+        );
         ctx.item.original_ids = {
           review_case_id: draftCaseId,
           report_id: uploadedReportId,
           report_version_id: v1VersionId,
           version: v1Entry?.version ?? 1,
           version_number: v1Entry?.version_number ?? 1,
-          report_content_sha256: v1Digest,
-          source_sha256: ws.source_artifact?.sha256,
+          report_content_sha256: domV1Sha,
+          source_sha256: domSourceSha,
         };
         await ensureVisibleInViewport(evidenceDetails, "UC-06.normal v1 evidence details", "center");
-        await assertInViewport(evidenceDetails.locator("code").filter({ hasText: v1Digest }), "UC-06.normal v1 digest");
+        await assertInViewport(evidenceDetails.locator("code").filter({ hasText: domV1Sha }), "UC-06.normal v1 digest");
         await ctx.after();
       });
 
@@ -1771,25 +1878,47 @@ export async function runBrowserOperations(args) {
         ctx.interact("click", "請求釐清");
         ctx.check("clarification_post_200", clarRes.status() === 200, 200, clarRes.status());
         const afterBody = await clarRes.json();
-        const text = normalizeText(await ctx.page.locator('section[aria-labelledby="matching-title"]').innerText());
+        const returnPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
+        const text = normalizeText(await returnPanel.innerText());
         ctx.check("clarification_message_visible",
           afterBody.clarification_requested === true && text.includes("已登記釐清，補齊來源後可重新評估。"),
           "已登記釐清，補齊來源後可重新評估。", text);
         const clarDisabled = await ctx.page.getByRole("button", { name: "請求釐清", exact: true }).isDisabled();
         ctx.check("clarification_button_disabled", clarDisabled, true, clarDisabled);
+        const needsReviewRow = returnPanel
+          .locator("tbody tr")
+          .filter({ has: ctx.page.locator("td:nth-child(3)", { hasText: /^需釐清\s*·/ }) })
+          .first();
+        await needsReviewRow.waitFor();
+        const needsReviewStatusCell = normalizeText(await needsReviewRow.locator("td").nth(2).innerText());
+        const needsReviewReason = needsReviewStatusCell.replace(/^需釐清\s*·\s*/, "").trim();
+        ctx.check(
+          "needs_review_row_reason_visible",
+          needsReviewStatusCell.startsWith("需釐清") && needsReviewReason.length > 0,
+          "需釐清 · <non-empty reason>",
+          needsReviewStatusCell,
+        );
         ctx.item.original_ids = {
           customer_id: stdCustomerId,
           evaluation_version: afterBody.evaluation_version,
           rule_version: afterBody.rule_version,
           clarification_requested: afterBody.clarification_requested,
+          needs_review_row_status: needsReviewStatusCell,
         };
-        const returnPanel = ctx.page.locator('section[aria-labelledby="matching-title"]');
         await ensureVisibleInViewport(returnPanel, "UC-03.return matching panel", "start");
         await assertInViewport(
           returnPanel.getByText("已登記釐清，補齊來源後可重新評估。"),
           "UC-03.return clarification text",
         );
         await ctx.after();
+        const rowFullyVisible = await needsReviewRow.evaluate(el => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight;
+        });
+        if (!rowFullyVisible) {
+          await ensureVisibleInViewport(needsReviewRow, "UC-03.return needs_review row", "center");
+          await ctx.extra("needs-review-row");
+        }
       });
 
       await runItem("UC-03.recovered", async ctx => {
