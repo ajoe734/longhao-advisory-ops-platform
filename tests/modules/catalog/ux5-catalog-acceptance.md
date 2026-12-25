@@ -116,7 +116,55 @@ node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflo
 | 合併 `dev` 後：兩個 DOM 檔與模組 `ux5-*.test.mjs` | `5f5c3231` | 234 | 0 | 1 | 略過項需 hosted Chrome |
 | 合併 `dev` 後：`test_catalog.py` 與 `test_runner.py` | `5f5c3231` | 111 | 0 | 0 | 原 38 項失敗全部轉為通過 |
 
+## 併入 UX5-MATCH（#561）的核對
+
+候選 `0aa9e2a0` 與 `dev` 的 `e50bd7db` 衝突，以一般合併產生 `2bc61e46`。合併基準是 `4a331bb4`。
+
+| 檔案 | 合併方式 |
+| --- | --- |
+| `api/schema-index.json` | 唯一衝突檔。先合併 `api/build_contracts.py`，再由它重建，沒有手改 |
+| `api/build_contracts.py`、`api/openapi.yaml`、`api/operation-catalog.json`、`api/adapter-ports.yaml`、`config/rbac-matrix.csv`、`mocks/fixtures.json`、`qa/test-catalog.json` | 雙方都有改，Git 自動合併，沒有衝突。重跑產生器後工作樹沒有差異 |
+
+以合併基準、`dev`、舊候選與合併結果逐鍵比對：
+
+| 項目 | 基準 | `dev` | 舊候選 | 合併後 | 遺漏 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| OpenAPI schema | 415 | 436 | 430 | 451 | 0 |
+| API 操作 | 241 | 245 | 247 | 251 | 0 |
+| 事件 | 64 | 64 | 68 | 68 | 0 |
+
+- 雙方沒有改到同一個 schema、操作、事件、fixture 或測試條目，只有 `schema_count` 總數重新計算。
+- 只有單方改動的檔案，合併後都與該方版本相同。
+- 合併結果相對 `dev` 的 67 個檔案都在本卡 `write_scopes` 內。
+
+以下在 `2bc61e46` 執行，環境同上節。Python 測試檔分組執行，避免同名檔衝突。
+
+| 範圍 | 通過 | 失敗 | 略過 | 說明 |
+| --- | ---: | ---: | ---: | --- |
+| `validate_contracts.py`、`check_contract_generator_parity.py`、`validate_docs.py`、`validate_sql.py` | 4 | 0 | 0 | 四個 `scripts/` 檢查 |
+| `test_catalog.py`、`test_runner.py`、`test_ux5_receipt_evidence_fields.py` | 118 | 0 | 0 | 含原 38 項失敗案例，斷言沒有改動 |
+| QA5、QA4、V5 matching、V5 foundation、V4 compliance、V5 decision 六檔 | 95 | 0 | 0 | |
+| `tests/modules/catalog` 全部 | 369 | 0 | 0 | 含本機 PG 案例，沒有逾時 |
+| `tests/modules/matching` 全部 | 315 | 0 | 12 | 略過項為多連線 PG，只在 hosted 執行。另有 2 項 strict xfail，是 #561 保留給其他卡的 G16、G17 |
+| `foundation.test.mjs`、`catalog-subflows.test.mjs` 與目錄模組 `ux5-*.test.mjs` | 234 | 0 | 1 | 略過項需 hosted Chrome |
+| 適合度模組 `ux5-*.test.mjs` | 180 | 0 | 0 | |
+| `mocks/test_server.py` | 8 | 0 | 0 | |
+
+```bash
+export PYTHONPATH=.:apps/api/src
+python3 api/build_contracts.py && git diff --exit-code
+python3 scripts/validate_contracts.py
+python3 -m pytest -q -rs -p no:cacheprovider tests/e2e/ux5_uat/test_catalog.py tests/e2e/ux5_uat/test_runner.py tests/modules/catalog/test_ux5_receipt_evidence_fields.py
+python3 -m pytest -q -rs -p no:cacheprovider qa/test_ux_v5_catalog.py qa/test_ux_v4_catalog.py qa/test_ux_v5_matching.py qa/test_ux_v5_foundation.py qa/test_ux_v4_compliance.py qa/test_ux_v5_decision.py
+python3 -m pytest -q -rs -p no:cacheprovider tests/modules/catalog
+python3 -m pytest -q -rs -p no:cacheprovider tests/modules/matching
+node --test apps/admin/tests/foundation.test.mjs apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+node --test tests/modules/matching/ux5-*.test.mjs
+```
+
 ## Hosted CI 結果
+
+本節是併入 UX5-MATCH 前的歷史紀錄。合併後候選的 CI 結果記在 PR 說明與 handoff。
 
 [PR #569](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/569) 的 `5f5c3231731278459160ce4db061766f1a41fd89`，[執行紀錄 51733749320](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51733749320)：
 
@@ -143,7 +191,7 @@ S02.1 的 Chrome 收據（SHA-256 `d7a8a1d94f2260c165dc75750efddbf4da5b1f5e56ff2
 | 對象 | 內容 |
 | --- | --- |
 | UX5-DECISION：`apps/api/src/modules/pantheon_intake/plugin.py` | 仍未接線。UX5-DECISION 的 #563 已合併，但沒有改此檔，需由 Supervisor 指定承接的卡。內容：供應 `catalog:service_impact:read` 給 staff 的 `product_operator`、`research_supervisor`、`compliance_reviewer`、`compliance_supervisor`。合成模式目前要求 `runtime.catalog_service_links` 為空，需改接 `ServiceLinkPort.read(ServiceImpactRequest) -> ServiceLinkSnapshot \| None`。`CatalogSyncPort.read(CatalogSyncRequest)` 也尚未注入 |
-| UX5-PROFILE、UX5-SUBSCRIPTION、UX5-MATCH | 試合併時只有產生檔 `api/schema-index.json` 衝突。後合併者先同步 `origin/dev` 再重跑 `api/build_contracts.py` |
+| UX5-PROFILE、UX5-SUBSCRIPTION | 試合併時只有產生檔 `api/schema-index.json` 衝突。後合併者先同步 `origin/dev` 再重跑 `api/build_contracts.py` |
 
 ### `receipt.py` 的修正與驗證
 
