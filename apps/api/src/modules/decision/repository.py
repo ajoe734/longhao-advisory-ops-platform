@@ -29,7 +29,8 @@ from .member_portfolio import MemberPortfolioBinding
 class DecisionStore:
     cases: dict[str, Any] = field(default_factory=dict)
     events: dict[tuple[str, str], Any] = field(default_factory=dict)
-    ingest_keys: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
+    # event ID, payload digest and the time this receipt was made
+    ingest_keys: dict[tuple[str, str, str], tuple[str, str, str]] = field(default_factory=dict)
     source_quarantine: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     receipts: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = field(default_factory=dict)
     audit_events: list[dict[str, Any]] = field(default_factory=list)
@@ -99,6 +100,7 @@ class SQLiteDecisionRepository:
                     idempotency_key TEXT NOT NULL,
                     event_id TEXT NOT NULL,
                     payload_sha256 TEXT NOT NULL,
+                    received_at TEXT,
                     PRIMARY KEY (tenant_id, integration_actor_id, idempotency_key)
                 );
                 CREATE TABLE IF NOT EXISTS m05_decision_source_quarantine (
@@ -131,6 +133,10 @@ class SQLiteDecisionRepository:
                 );
                 """
             )
+            # Databases written before receipts kept their own time.
+            columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(m05_decision_ingest_receipt)")}
+            if "received_at" not in columns:
+                self._connection.execute("ALTER TABLE m05_decision_ingest_receipt ADD COLUMN received_at TEXT")
 
     def atomic(self, callback: Callable[[DecisionStore], T]) -> T:
         with self._lock:
@@ -176,9 +182,11 @@ class SQLiteDecisionRepository:
             case = _case_from_json(json.loads(row["case_json"]), DecisionCase)
             store.cases[case.id] = case
             store.events[(row["tenant_id"], row["event_id"])] = case
-        for row in self._connection.execute("SELECT tenant_id, integration_actor_id, idempotency_key, event_id, payload_sha256 FROM m05_decision_ingest_receipt"):
+        for row in self._connection.execute("SELECT * FROM m05_decision_ingest_receipt"):
+            known = store.events.get((row["tenant_id"], row["event_id"]))
             store.ingest_keys[(row["tenant_id"], row["integration_actor_id"], row["idempotency_key"])] = (
                 row["event_id"], row["payload_sha256"],
+                row["received_at"] or (wire_time(known.received_at) if known else ""),
             )
         for row in self._connection.execute("SELECT tenant_id, event_id, payload_sha256, quarantine_json FROM m05_decision_source_quarantine"):
             store.source_quarantine[(row["tenant_id"], row["event_id"], row["payload_sha256"])] = json.loads(row["quarantine_json"])
@@ -213,8 +221,8 @@ class SQLiteDecisionRepository:
             ],
         )
         self._connection.executemany(
-            "INSERT INTO m05_decision_ingest_receipt (tenant_id, integration_actor_id, idempotency_key, event_id, payload_sha256) VALUES (?, ?, ?, ?, ?)",
-            [(tenant, actor, key, event_id, digest) for (tenant, actor, key), (event_id, digest) in store.ingest_keys.items()],
+            "INSERT INTO m05_decision_ingest_receipt (tenant_id, integration_actor_id, idempotency_key, event_id, payload_sha256, received_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [(tenant, actor, key, *receipt) for (tenant, actor, key), receipt in store.ingest_keys.items()],
         )
         self._connection.executemany(
             "INSERT INTO m05_decision_source_quarantine (tenant_id, event_id, payload_sha256, quarantine_json) VALUES (?, ?, ?, ?)",
@@ -272,6 +280,11 @@ def _case_to_json(case: Any) -> dict[str, Any]:
         "timeline": case.timeline,
         "source_block": case.source_block,
         "source_history": case.source_history,
+        "evidence_requests": case.evidence_requests,
+        "superseded_versions": case.superseded_versions,
+        "event_received_at": wire_time(case.event_received_at) if case.event_received_at else None,
+        "deadline": case.deadline,
+        "anomaly_notes": case.anomaly_notes,
     }
 
 
@@ -290,6 +303,9 @@ def _case_from_json(value: dict[str, Any], case_type: type[Any]) -> Any:
         assigned_analyst_id=value["assigned_analyst_id"], linked_research=value["linked_research"],
         conflicts=value["conflicts"], timeline=value["timeline"],
         source_block=value.get("source_block"), source_history=value.get("source_history", []),
+        evidence_requests=value.get("evidence_requests", []), superseded_versions=value.get("superseded_versions", []),
+        event_received_at=_parse_time(value["event_received_at"]) if value.get("event_received_at") else None,
+        deadline=value.get("deadline"), anomaly_notes=value.get("anomaly_notes", []),
     )
 
 
