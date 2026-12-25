@@ -279,6 +279,16 @@ test("negative bundle mutations fail both JS and Python verifiers", () => {
     ["passed missing http_responses", (items) => { items[0].http_responses = []; }, /http_responses/],
     ["UI write missing request_body", (items) => { delete items[0].http_responses[0].request_body; }, /request_body/],
     ["versioned write missing if_match", (items) => { delete items[0].http_responses[0].if_match; }, /If-Match/],
+    ["sync-investigations write missing if_match", (items) => {
+      const target = items.find(i => i.id === "S01.1.unreadable_document");
+      target.http_responses = [{
+        method: "POST",
+        path: "/api/v1/legendflow/registrations/20000000-0000-4000-8000-000000000002/sync-investigations",
+        status: 201,
+        actor: "cms-operator",
+        request_body: { reason_code: "local_original_unverified" },
+      }];
+    }, /If-Match/],
     ["unexpected 422 write marked passed", (items) => { items.find(i => i.id === "S01.2.pending_submit").http_responses[0].status = 422; }, /unexpected write failure|POST \/correction-requests/],
     ["viewport out of 1440x900", (items) => { items[0].viewport_checks[0].box = { x: 10, y: 850, width: 400, height: 120 }; }, /outside 1440x900/],
     ["viewport in_viewport false", (items) => { items[0].viewport_checks[0].in_viewport = false; }, /not in viewport/],

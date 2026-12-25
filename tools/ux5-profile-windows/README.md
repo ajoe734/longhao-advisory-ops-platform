@@ -7,8 +7,8 @@
 
 ## 兩段式推行
 
-- **Stage A（本輪）**：建立完整工具架構、收據驗證器、負例測試與 workflow，先行實作並於代管 Windows Edge 執行 `S01.1.reviewable`（預設 `scope=s01-1-reviewable`）。
-- **Stage B（接續）**：擴展至其餘 13 項狀態，預設 `scope=full`，完成 14 項同輪單一合成環境收證。
+- **Stage A（已完成）**：建立工具架構、收據驗證器、負例測試與 workflow；於代管 Windows Edge 執行 run `51838109325`（SHA `2997b1c8`，`scope=s01-1-reviewable`），確認雙 checkout、`Microsoft Edge 159.0.4402.55` 1440×900 收據與失敗仍上傳原件運作正常，並定位 `submitQuestionnaire` 上傳 `consentAsset` 時 `customer_id: null` 導致 `consent_evidence_unverified` 之夾具問題。
+- **Stage B（本輪）**：修正夾具先經正式 `POST /api/v1/customers` 建立客戶再上傳含 `customer_id` 之同意證據，並擴展至全部 14 項狀態，預設 `scope=full`，完成同輪單一合成環境收證。
 
 ## 14 項狀態與正式觸發入口
 
@@ -21,7 +21,7 @@
 | `S01.1.reviewable` | S01.1 可核對 | `cms-operator` | 正式 webhook 送入完整問卷、可讀附件與授權，從 `#/customers/{id}?registrations` 開啟收件 → 按「開始核對」→ 核對後按「完成本次核對」(`POST .../reviews` 201) |
 | `S01.1.no_pending` | S01.1 無待核對項目 | `cms-operator` | 前一項核對完成後於 `#/customers/{id}?registrations` 切換篩選 `awaiting_review` 與 `checked` |
 | `S01.1.unreadable_document` | S01.1 文件不可讀 | `cms-operator` | 正式 webhook 送入引用不存在附件 UUID 之收件，確認阻擋索件並按「轉同步調查」(`POST .../sync-investigations`) |
-| `S01.1.insufficient_permission` | S01.1 權限不足 | `finance-operator`, `platform-admin` | 無權角色手動查詢收件（403 拒讀）；技術角色開啟工作區只見中性技術資訊、看不到原始答案 |
+| `S01.1.insufficient_permission` | S01.1 權限不足 | `finance-operator`, `cms-supervisor` | 無權角色手動查詢收件（`GET` 回 `403` 拒讀且不洩漏原始答案）；唯讀覆核角色 `cms-supervisor` 開啟工作區時四項操作全停用且無意見輸入欄（註：內建 `platform-admin` 同時具備 `internal_auditor`，依 `_ANSWER_READERS` 可讀答案） |
 | `S01.1.version_updated` | S01.1 資料版本已更新 | `cms-operator` | 核對 v1 填寫意見草稿後，經正式 webhook 送入 v2，送出舊版結論取得預期 `412`，重載比較差異並確認草稿保留 |
 | `S01.2.pending_submit` | S01.2 待送出 | `cms-operator` | 勾選題目後按「帶入更正要求」開啟抽屜，分填對客原因與內部註記並確認預覽／確認視窗不含內部註記，再實際送出 (`POST .../correction-requests` 202) |
 | `S01.2.open_request_exists` | S01.2 已有未結要求 | `cms-operator` | 承接上一項未結要求，驗證「帶入更正要求」停用並實際送出「補充原更正要求」(`POST .../correction-requests` 202，含 `supplements_request_id`) |

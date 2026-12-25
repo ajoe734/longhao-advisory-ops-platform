@@ -11,7 +11,7 @@ on:
       scope:
         description: "Profile evidence scope"
         type: choice
-        default: s01-1-reviewable
+        default: full
         options:
           - s01-1-reviewable
           - full
@@ -32,7 +32,7 @@ jobs:
     env:
       PRODUCT_SHA: 8bc154624188388ec47adf48dc0da7a42c115e99
       TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      SCOPE: ${{ inputs.scope || 's01-1-reviewable' }}
+      SCOPE: ${{ inputs.scope || 'full' }}
       PYTHONUTF8: "1"
     steps:
       - name: Keep checked out bytes and long paths unchanged
