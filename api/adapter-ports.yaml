@@ -175,7 +175,7 @@ ports:
     staging_evidence: [exact_draft_hash, verified_channel_binding, approval_scope, accepted_not_delivered, timeout_query_first]
   portfolio_matching_inputs:
     owner: M03
-    operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics]
+    operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics, get_portfolio_matching_clarification, record_portfolio_matching_judgement, get_portfolio_matching_contract_impact, get_customer_available_services]
     authoritative_inputs: [tenant_customer_assessment_version, authorized_normalized_profile, effective_model_listing_version, fixed_approved_offer_version]
     authentication: tenant_customer_purpose_bound_reference
     display_gate: model_signal_subscription.customer_display
