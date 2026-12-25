@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -46,7 +47,8 @@ class ScratchCase(unittest.TestCase):
         self.root = base / "scratch"
         self.repo = base / "repo"
         self.proc = base / "proc"
-        for path in (self.root, self.repo, self.proc):
+        self.report_dir = base / "report"
+        for path in (self.root, self.repo, self.proc, self.report_dir):
             path.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "commit", "-q", "--allow-empty", "-m", "seed")
@@ -72,15 +74,33 @@ class ScratchCase(unittest.TestCase):
         (path / "file").write_text("x" * 128, encoding="utf-8")
         return path
 
-    def sweep(self, *, hours: float = 30.0, state=None, documents=(), apply=True, **settings):
+    def sweep(
+        self,
+        *,
+        hours: float = 30.0,
+        state=None,
+        documents=(),
+        open_documents=(),
+        apply=True,
+        expect_errors: bool = False,
+        **settings,
+    ):
         self.offset = hours * 3600.0
         self.config["supervisor"]["scratch_cleanup"].update(settings)
         sweep = scratch.Sweep(
             scratch.scratch_cleanup_settings(self.config),
-            repo_root=self.repo, state=state or {}, documents=documents, apply=apply, proc=self.proc,
+            repo_root=self.repo,
+            state=state or {},
+            documents=documents,
+            open_documents=open_documents,
+            apply=apply,
+            proc=self.proc,
+            report_dir=self.report_dir,
         )
         report = sweep.run()
-        self.assertEqual(report["errors"], [])
+        self._last_sweep = sweep
+        if not expect_errors:
+            self.assertEqual(report["errors"], [])
         return report
 
 
@@ -427,6 +447,387 @@ class SweepTests(ScratchCase):
         report = sweep.run()
         self.assertEqual(report["removed"], 0)
         self.assertTrue(foreign.exists())
+
+    def test_open_task_referenced_path_never_expires_while_closed_task_expires(self) -> None:
+        open_statuses = ("backlog", "todo", "in_progress", "review", "acceptance", "blocked")
+        open_paths = {s: self.entry(f"open-{s}") for s in open_statuses}
+        handoff_open = self.entry("open-handoff")
+        blocker_open = self.entry("open-blocker")
+        closed_task_path = self.entry("closed-task-only")
+        closed_handoff_path = self.entry("closed-handoff-only")
+        closed_blocker_path = self.entry("closed-blocker-only")
+        done_task_pending_handoff = self.entry("done-task-handoff")
+
+        status_payload = {
+            "tasks": [
+                *[{"id": f"T-{s}", "status": s, "next": f"see {p}"} for s, p in open_paths.items()],
+                {"id": "T-done", "status": "done", "next": f"old {closed_task_path}"},
+            ],
+            "handoffs": [
+                {"id": "H-open", "task_id": "T-in_progress", "status": "pending", "note": f"{handoff_open}"},
+                {"id": "H-done", "task_id": "T-in_progress", "status": "done", "note": f"{closed_handoff_path}"},
+                {"id": "H-done-task", "task_id": "T-done", "status": "pending", "note": f"{done_task_pending_handoff}"},
+            ],
+            "blockers": [
+                {"id": "B-open", "status": "open", "note": f"{blocker_open}"},
+                {"id": "B-res", "status": "resolved", "note": f"{closed_blocker_path}"},
+            ],
+        }
+        open_docs, other_docs = scratch.partition_status_documents(json.dumps(status_payload, ensure_ascii=False))
+
+        r30 = self.sweep(hours=30, documents=other_docs, open_documents=open_docs)
+        self.assertEqual(r30["removed"], 0)
+        self.assertEqual(r30["kept"], {"open_task": 8, "mentioned": 4})
+
+        r9999 = self.sweep(hours=9999, documents=other_docs, open_documents=open_docs)
+        self.assertEqual(r9999["removed"], 4)
+        self.assertEqual(r9999["kept"], {"open_task": 8})
+        for p in (*open_paths.values(), handoff_open, blocker_open):
+            self.assertTrue(p.exists(), f"expected open-task path to survive: {p}")
+        for p in (closed_task_path, closed_handoff_path, closed_blocker_path, done_task_pending_handoff):
+            self.assertFalse(p.exists(), f"expected closed-only path to expire: {p}")
+
+        # Clean up part-1 open-task directories before running the isolated CLI check.
+        for p in (*open_paths.values(), handoff_open, blocker_open):
+            scratch.Sweep._remove(p)
+
+        # End-to-end via bin/scratch-cleanup.py CLI
+        cli_open = self.entry("cli-open-ref")
+        cli_closed = self.entry("cli-closed-ref")
+        (self.repo / ".orchestrator").mkdir(exist_ok=True)
+        (self.repo / ".orchestrator/state.json").write_text("{}", encoding="utf-8")
+        (self.repo / "ai-status.json").write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "OPEN-CLI", "status": "in_progress", "next": f"keep {cli_open}"},
+                        {"id": "DONE-CLI", "status": "done", "next": f"old {cli_closed}"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cli_report_dir = self.repo / ".orchestrator/scratch-cleanup"
+        settings = dict(
+            scratch.scratch_cleanup_settings(self.config),
+            idle_hours=0,
+            protected_idle_hours=0,
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(scratch.LAUNCHER),
+                "--settings", json.dumps(settings),
+                "--repo-root", str(self.repo),
+                "--state-file", str(self.repo / ".orchestrator/state.json"),
+                "--status-file", str(self.repo / "ai-status.json"),
+                "--report-dir", str(cli_report_dir),
+                "--apply",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cli_report = json.loads((cli_report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(cli_report["kept"].get("open_task"), 1)
+        self.assertEqual(cli_report["removed"], 1)
+        self.assertTrue(cli_open.exists())
+        self.assertFalse(cli_closed.exists())
+
+    def test_expired_unsaved_git_is_archived_verified_and_restorable(self) -> None:
+        (self.repo / "tracked.txt").write_text("line1\nline2\n", encoding="utf-8")
+        (self.repo / "delete-me.txt").write_text("gone\n", encoding="utf-8")
+        (self.repo / "partial.txt").write_text("base\n", encoding="utf-8")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "base files")
+
+        work = self.root / "full-unsaved"
+        git(self.repo, "clone", "-q", str(self.repo), str(work))
+
+        # Local-only commit on main + local-only branch commit.
+        (work / "local-main.txt").write_text("main-local\n", encoding="utf-8")
+        git(work, "add", "local-main.txt")
+        git(work, "commit", "-q", "-m", "local main commit")
+        git(work, "checkout", "-q", "-b", "feature/local-only")
+        (work / "branch.txt").write_text("branch-local\n", encoding="utf-8")
+        git(work, "add", "branch.txt")
+        git(work, "commit", "-q", "-m", "local branch commit")
+        git(work, "checkout", "-q", "main")
+
+        # Two stashes including untracked file (-u).
+        (work / "tracked.txt").write_text("stash-one\n", encoding="utf-8")
+        git(work, "stash", "push", "-m", "stash-tracked")
+        (work / "tracked.txt").write_text("stash-two\n", encoding="utf-8")
+        (work / "stash-untracked.txt").write_text("stash-u-data\n", encoding="utf-8")
+        git(work, "stash", "push", "-u", "-m", "stash-with-untracked")
+
+        # Staged changes (new, modified, deleted) + unstaged changes + partially staged file.
+        (work / "staged-new.txt").write_text("new-staged\n", encoding="utf-8")
+        git(work, "add", "staged-new.txt")
+        (work / "partial.txt").write_text("staged-version\n", encoding="utf-8")
+        git(work, "add", "partial.txt")
+        (work / "partial.txt").write_text("unstaged-version\n", encoding="utf-8")
+        (work / "delete-me.txt").unlink()
+        git(work, "rm", "-q", "delete-me.txt")
+        (work / "tracked.txt").write_text("unstaged-edit\n", encoding="utf-8")
+
+        # Untracked files: text, binary, nested dir, symlink, Unicode filename.
+        (work / "untracked.txt").write_text("hello untracked\n", encoding="utf-8")
+        (work / "untracked.bin").write_bytes(b"\x00\x01\xffbinary\xfe")
+        (work / "sub" / "nested").mkdir(parents=True)
+        (work / "sub" / "nested" / "note.txt").write_text("deep\n", encoding="utf-8")
+        (work / "note-link").symlink_to("untracked.txt")
+        (work / "中文報告.txt").write_text("內容\n", encoding="utf-8")
+
+        def capture(repo: Path) -> dict[str, object]:
+            def out(*args: str) -> bytes:
+                return subprocess.run(
+                    ["git", "-c", "core.quotepath=false", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    env=GIT_ENV,
+                ).stdout
+
+            return {
+                "head": out("rev-parse", "HEAD"),
+                "refs": out("for-each-ref", "--format=%(refname) %(objectname)"),
+                "local_commits": out("log", "--oneline", "HEAD", "--branches", "--not", "--remotes"),
+                "stash_list": out("stash", "list", "--format=%gd:%H:%P"),
+                "stash0_patch": out("stash", "show", "-p", "--include-untracked", "stash@{0}"),
+                "stash1_patch": out("stash", "show", "-p", "stash@{1}"),
+                "staged": out("diff", "--cached", "--binary", "--full-index"),
+                "unstaged": out("diff", "--binary", "--full-index"),
+                "status": out("status", "--porcelain=v1", "-z", "-uall"),
+            }
+
+        before = capture(work)
+        report = self.sweep(hours=80, apply=True)
+        self.assertEqual(report["removed"], 1)
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["errors"], [])
+        self.assertFalse(work.exists())
+
+        entry = self._last_sweep.entries[0]
+        archive_dir = Path(entry["archived_to"])
+        self.assertTrue(archive_dir.is_dir())
+        self.assertTrue(str(archive_dir).startswith(str(self.report_dir)))
+
+        restore_dest = self.repo.parent / "restored-full"
+        restored_repos = scratch.restore_git_archive(archive_dir, restore_dest)
+        self.assertEqual(restored_repos, [restore_dest])
+        after = capture(restore_dest)
+        self.assertEqual(after, before)
+        self.assertEqual((restore_dest / "untracked.txt").read_text(encoding="utf-8"), "hello untracked\n")
+        self.assertEqual((restore_dest / "untracked.bin").read_bytes(), b"\x00\x01\xffbinary\xfe")
+        self.assertEqual((restore_dest / "sub" / "nested" / "note.txt").read_text(encoding="utf-8"), "deep\n")
+        self.assertEqual(os.readlink(restore_dest / "note-link"), "untracked.txt")
+        self.assertEqual((restore_dest / "中文報告.txt").read_text(encoding="utf-8"), "內容\n")
+
+    def test_expired_unborn_head_and_nested_unsaved_git_archive_and_restore(self) -> None:
+        unborn = self.root / "unborn-repo"
+        unborn.mkdir()
+        git(unborn, "init", "-q", "-b", "main")
+        (unborn / "staged.txt").write_text("first\n", encoding="utf-8")
+        git(unborn, "add", "staged.txt")
+        (unborn / "loose.txt").write_text("loose\n", encoding="utf-8")
+
+        deep = self.root / "deep-top" / "a" / "b" / "c" / "d"
+        deep.parent.mkdir(parents=True)
+        git(self.repo, "clone", "-q", str(self.repo), str(deep))
+        git(deep, "commit", "-q", "--allow-empty", "-m", "deep local commit")
+
+        report = self.sweep(hours=80, apply=True)
+        self.assertEqual(report["removed"], 2)
+        self.assertEqual(report["archived"], 2)
+        self.assertFalse(unborn.exists())
+        self.assertFalse((self.root / "deep-top").exists())
+
+        by_name = {item["name"]: Path(item["archived_to"]) for item in self._last_sweep.entries}
+        r_unborn = self.repo.parent / "restored-unborn"
+        scratch.restore_git_archive(by_name["unborn-repo"], r_unborn)
+        self.assertEqual((r_unborn / "staged.txt").read_text(encoding="utf-8"), "first\n")
+        self.assertEqual((r_unborn / "loose.txt").read_text(encoding="utf-8"), "loose\n")
+        staged_diff = subprocess.run(
+            ["git", "-C", str(r_unborn), "diff", "--cached", "--name-only"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=GIT_ENV,
+        ).stdout.strip()
+        self.assertEqual(staged_diff, "staged.txt")
+
+        r_deep = self.repo.parent / "restored-deep"
+        restored_paths = scratch.restore_git_archive(by_name["deep-top"], r_deep)
+        self.assertEqual(restored_paths, [r_deep / "a" / "b" / "c" / "d"])
+        log_out = subprocess.run(
+            ["git", "-C", str(restored_paths[0]), "log", "--oneline", "-1"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=GIT_ENV,
+        ).stdout
+        self.assertIn("deep local commit", log_out)
+
+    def test_dry_run_expired_unsaved_git_does_not_archive_or_delete(self) -> None:
+        ahead = self.root / "dry-ahead"
+        git(self.repo, "clone", "-q", str(self.repo), str(ahead))
+        git(ahead, "commit", "-q", "--allow-empty", "-m", "local only")
+        report = self.sweep(hours=80, apply=False)
+        self.assertEqual(report["removed"], 1)
+        self.assertEqual(report["archived"], 0)
+        self.assertTrue(ahead.exists())
+        self.assertTrue(self._last_sweep.entries[0].get("requires_git_archive"))
+        self.assertEqual(list(self.report_dir.iterdir()), [])
+
+    def test_archive_failure_keeps_original_and_reports_reason(self) -> None:
+        def make_unsaved(name: str) -> Path:
+            p = self.root / name
+            git(self.repo, "clone", "-q", str(self.repo), str(p))
+            (p / "keep.txt").write_text("precious\n", encoding="utf-8")
+            return p
+
+        def assert_no_temp_dirs() -> None:
+            archive_root = self.report_dir / scratch.ARCHIVE_DIR_NAME
+            if archive_root.exists():
+                leftovers = [
+                    item.name
+                    for item in archive_root.iterdir()
+                    if item.name.startswith((".staging-", ".verify-"))
+                ]
+                self.assertEqual(leftovers, [])
+
+        # 1. report_dir=None
+        p1 = make_unsaved("fail-no-report-dir")
+        self.offset = 80 * 3600.0
+        sw_no_dir = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo,
+            state={},
+            apply=True,
+            proc=self.proc,
+            report_dir=None,
+        )
+        r1 = sw_no_dir.run()
+        self.assertTrue((p1 / "keep.txt").exists())
+        self.assertEqual(r1["removed"], 0)
+        self.assertEqual(r1["kept"], {"archive_failed": 1})
+        self.assertGreaterEqual(r1["error_count"], 1)
+        self.assertTrue(any("report_dir" in e for e in r1["errors"]))
+        scratch.Sweep._remove(p1)
+
+        # 2. insufficient disk space
+        p2 = make_unsaved("fail-low-space")
+        usage = SimpleNamespace(total=1000, used=999, free=1)
+        with mock.patch.object(scratch.shutil, "disk_usage", return_value=usage):
+            r2 = self.sweep(hours=80, apply=True, expect_errors=True)
+        self.assertTrue((p2 / "keep.txt").exists())
+        self.assertEqual(r2["removed"], 0)
+        self.assertEqual(r2["kept"], {"archive_failed": 1})
+        self.assertTrue(any("insufficient disk space" in e for e in r2["errors"]))
+        assert_no_temp_dirs()
+        scratch.Sweep._remove(p2)
+
+        # 3. tarball write failure
+        p3 = make_unsaved("fail-tarball")
+        with mock.patch.object(scratch, "_write_repo_tarball", side_effect=OSError("disk full")):
+            r3 = self.sweep(hours=80, apply=True, expect_errors=True)
+        self.assertTrue((p3 / "keep.txt").exists())
+        self.assertEqual(r3["removed"], 0)
+        self.assertEqual(r3["kept"], {"archive_failed": 1})
+        self.assertTrue(any("disk full" in e for e in r3["errors"]))
+        assert_no_temp_dirs()
+        scratch.Sweep._remove(p3)
+
+        # 4. restoration verification mismatch
+        p4 = make_unsaved("fail-verify")
+        real_snapshot = scratch._git_snapshot
+
+        def tampered_snapshot(checkout: Path, *, expected_root: Path | None = None):
+            snap = real_snapshot(checkout, expected_root=expected_root)
+            if expected_root is not None:
+                snap["status_sha256"] = "0" * 64
+            return snap
+
+        with mock.patch.object(scratch, "_git_snapshot", side_effect=tampered_snapshot):
+            r4 = self.sweep(hours=80, apply=True, expect_errors=True)
+        self.assertTrue((p4 / "keep.txt").exists())
+        self.assertEqual(r4["removed"], 0)
+        self.assertEqual(r4["kept"], {"archive_failed": 1})
+        self.assertTrue(any("verification mismatch" in e for e in r4["errors"]))
+        assert_no_temp_dirs()
+        scratch.Sweep._remove(p4)
+
+        # 5. corrupt git HEAD
+        p5 = make_unsaved("fail-corrupt-git")
+        (p5 / ".git" / "HEAD").write_text("garbage\n", encoding="utf-8")
+        r5 = self.sweep(hours=80, apply=True, expect_errors=True)
+        self.assertTrue((p5 / "keep.txt").exists())
+        self.assertEqual(r5["removed"], 0)
+        self.assertEqual(r5["kept"], {"archive_failed": 1})
+        self.assertGreaterEqual(r5["error_count"], 1)
+        assert_no_temp_dirs()
+
+    def test_busy_preserves_fullwidth_punctuation_and_unpaired_brackets_in_cmdline_and_environ(self) -> None:
+        names = ("報告（終）", "x{a", "x(a", "x[a", "x<a")
+        paths = {name: self.entry(name) for name in names}
+        truncated_target = self.entry("m08mut.FYOQ")
+
+        proc_cmd = self.proc / "5001"
+        proc_cmd.mkdir()
+        (proc_cmd / "cmdline").write_bytes(
+            b"tool\0"
+            + str(paths["報告（終）"]).encode("utf-8")
+            + b"\0"
+            + str(paths["x{a"]).encode("utf-8")
+            + b"\0"
+            + str(paths["x(a"]).encode("utf-8")
+            + b"\0"
+            + f"{truncated_target}（295M）".encode("utf-8")
+            + b"\0"
+        )
+        proc_env = self.proc / "5002"
+        proc_env.mkdir()
+        (proc_env / "environ").write_bytes(
+            b"A="
+            + str(paths["x[a"]).encode("utf-8")
+            + b"\0B="
+            + str(paths["x<a"]).encode("utf-8")
+            + b"\0"
+        )
+
+        report = self.sweep(hours=999)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["kept"], {"in_use": 6})
+        for p in (*paths.values(), truncated_target):
+            self.assertTrue(p.exists())
+
+        # Also check "報告（終）" and "x{a" when they appear ONLY in environ.
+        (proc_cmd / "cmdline").unlink()
+        (proc_env / "environ").write_bytes(
+            b"FW="
+            + str(paths["報告（終）"]).encode("utf-8")
+            + b"\0BR="
+            + str(paths["x{a"]).encode("utf-8")
+            + b"\0"
+        )
+        report_env = self.sweep(hours=999)
+        self.assertEqual(report_env["kept"], {"in_use": 2})
+        self.assertTrue(paths["報告（終）"].exists())
+        self.assertTrue(paths["x{a"].exists())
+
+    def test_config_example_disables_scratch_cleanup_by_default(self) -> None:
+        example_path = Path(__file__).resolve().parent / "config" / "config.example.json"
+        example = json.loads(example_path.read_text(encoding="utf-8"))
+        self.assertIs(example["supervisor"]["scratch_cleanup"]["enabled"], False)
+        self.assertIs(scratch.scratch_cleanup_settings(example)["enabled"], False)
+        state: dict = {}
+        with mock.patch.object(scratch.subprocess, "Popen") as popen:
+            self.assertFalse(scratch.maintain_scratch_cleanup(example, state))
+        popen.assert_not_called()
+        self.assertEqual(state, {})
 
 
 class RunDirectoryTests(ScratchCase):
