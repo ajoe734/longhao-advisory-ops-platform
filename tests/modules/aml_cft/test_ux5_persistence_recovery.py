@@ -515,7 +515,7 @@ def either(request, tmp_path):
                          SELECT tenant_id,%s,%s,customer_id,1,'submitted',submitted_at
                          FROM kyc.submission WHERE id=%s""", (NEW_KYC, NEW_APP, KYC))
         return SimpleNamespace(
-            service=pg.service,
+            service=pg.service, provider=FakeScreeningProvider(),
             audits=lambda screening: pg.db.execute(
                 """SELECT action, redacted_changes->>'result', redacted_changes->>'reason_code'
                    FROM core.audit_event WHERE resource_id=%s AND action='m04.screening_provider_timeout'""",
@@ -523,7 +523,7 @@ def either(request, tmp_path):
         )
     store = InMemoryRepository()
     return SimpleNamespace(
-        service=lambda: _service(None, tmp_path, store=store),
+        service=lambda: _service(None, tmp_path, store=store), provider=FakeScreeningProvider(),
         audits=lambda screening: [
             (e.action, e.result, e.reason_code) for e in store.snapshot().audit_events
             if e.aggregate_id == screening and e.action == "m04.screening_provider_timeout"
@@ -547,9 +547,8 @@ def _report(either, screening, result):
 
 
 def _dispatch(either, failure_mode=None):
-    provider = FakeScreeningProvider()
-    provider.failure_mode = failure_mode
-    return ScreeningDispatchWorker(either.service().repository, provider).run_once("test-worker", tenant_id=T)
+    either.provider.failure_mode = failure_mode
+    return ScreeningDispatchWorker(either.service().repository, either.provider).run_once("test-worker", tenant_id=T)
 
 
 def _decide(either, decision):
