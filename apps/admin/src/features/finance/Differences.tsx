@@ -112,7 +112,7 @@ function Difference({ fetcher, id, changed }: { fetcher: typeof fetch; id: strin
       <li>配對付款：{row.payment_id ?? "無"} → {newer.value.item.payment_id ?? "無"}</li></ul>}
       reapplyValid={newer.value.item.allowed_actions.includes("resolve_reconciliation_item")
         ? () => { setAccepted(newer); setNewer(null); } : undefined} />}
-    {row.allowed_actions.includes("resolve_reconciliation_item") ? <FinanceCommandForm label="提交處理決定" draftKey={`resolution:${row.id}:${row.version}`} impact={form => ({
+    {row.allowed_actions.includes("resolve_reconciliation_item") ? <FinanceCommandForm label="提交處理決定" draftKey={`resolution:${id}:${record?.value.item.version}`} impact={form => ({
       subject: `${types[row.difference_type]}・原付款 ${value(form, "payment") || "未指定"}`, version: row.version,
       amount: `${money(row.actual_amount)}，差額 ${money(row.difference_amount)}`, effective: "儲存時",
       consequence: value(form, "decision") === "match" ? "配對後更新收款事實，由申辦流程重新判定權益，不直接開通。" : "保留原始差異與本次依據。",

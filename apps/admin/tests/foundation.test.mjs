@@ -463,6 +463,32 @@ test("the reconciliation queue, same-row refresh and switching rows preserve onl
   assert.equal(find(reason).value, "");
 });
 
+test("reapplying a decision after a competing change keeps it without asking about the draft", async t => {
+  const row = { id: "first", version: 1, state: "open", difference_type: "amount_mismatch", expected_amount: amount,
+    actual_amount: amount, difference_amount: amount, allowed_actions: ["resolve_reconciliation_item"] };
+  await mount(t, ["finance_checker"], "/finance/reconciliation?item=first", async (url, init) => {
+    if (init?.method === "POST") {
+      row.version = 2;
+      return Response.json({ code: "stale_version", status: 412 }, { status: 412 });
+    }
+    return Response.json(url.includes("?limit=30") ? { items: [row] } : { item: { ...row } }, { headers: { ETag: `"${row.version}"` } });
+  });
+  await until(() => find(reason));
+  change(reason, "mine");
+  change('[name="evidence"]', "proof");
+  const prompts = [];
+  window.confirm = text => { prompts.push(text); return true; };
+  button("提交處理決定").click();
+  await until(() => button("比較差異"));
+  button("比較差異").click();
+  await until(() => button("重新套入仍有效內容"));
+  button("重新套入仍有效內容").click();
+  await until(() => !find('[data-state="changed"]'));
+  assert.equal(find(reason).value, "mine");
+  assert.equal(find('[name="evidence"]').value, "proof");
+  assert.deepEqual(prompts.filter(text => text.includes("保留草稿")), []);
+});
+
 async function catalogConflict(t, action, allowed) {
   const before = { id: "model1", portfolio_ref: "p1", portfolio_name: "合成模型", version: 1,
     tenant_id: "00000000-0000-0000-0000-000000000010", snapshot_version: 3, source_snapshot_sha256: "a".repeat(64),
