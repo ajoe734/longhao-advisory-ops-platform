@@ -20,6 +20,7 @@ from .intake import DecisionIntake, PortfolioSource
 from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
 from .repository import SQLiteDecisionRepository
 from .research import SyntheticResearch
+from .research_port import DecisionResearchPort
 from .service import DecisionInbox
 from .source_authority import AuthorityEvent, EventKey, SourceAuthority, SourceCondition
 
@@ -140,11 +141,16 @@ def register(
     repository = repository or SQLiteDecisionRepository(decision_repository_path())
     inbox = DecisionInbox(
         intake, research.find_shared, research.handoff, research.eligible_analysts, research.assign, repository=repository,
+        explain_exclusions=research.explain_exclusions, find_impact=research.delivery_impact,
     )
     # Exposed only to the synthetic composition and restart-recovery tests; no
     # HTTP handler reads this attribute as an authority source.
     runtime.decision_inbox = inbox
     runtime.decision_repository = repository
+    from workers.tasks.decision.tasks import DecisionSourceNoticeWorker
+
+    world.modules["M05"].services["decision_research_read"] = DecisionResearchPort(inbox)
+    world.add_worker("M05.decision_source_notices", DecisionSourceNoticeWorker(inbox).run_once)
     _seed_inbox(inbox, world, model)
     if member_lookup is None:
         member = PortfolioSource(
