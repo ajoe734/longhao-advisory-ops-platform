@@ -2321,7 +2321,9 @@ def test_uc04_c_e02_period_ends_during_the_first_activation_lookup(harness, monk
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     app_id = active["application_id"]
     assert checked == [app_id]
+    assert not any(f["target"] == "worker:M02.legendflow_subscription" for f in harness.world.failures)
     assert harness.submissions_for(app_id) == []
+    assert (harness.world.tenant_id, app_id) not in harness.service("M02", "subscriptions").sync
     progress = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
     assert progress["entitlement"] == {"state": "expired", "active_ids": []}
     assert progress["legendflow"]["state"] == "stopped"

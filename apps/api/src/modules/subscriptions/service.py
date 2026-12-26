@@ -693,18 +693,22 @@ class Subscriptions:
                 else:
                     self.sync.pop(key, None)
                 portfolios = self._portfolio_refs(record)
-                now = utc_now()
                 try:
                     receipt = self.legendflow.lookup(*scope)
-                    checked_at = now
+                    checked_at = utc_now()
                 except Exception:
                     if not previous:
                         continue  # Without an answer, a first submission could repeat an earlier one.
                     receipt, checked_at = None, previous["last_checked_at"]
+                # The first lookup can span expiry, termination or a change of period.
+                # Re-read the live rights before reserving or sending this command.
+                if not previous and self._active_ids(record, *self._contract_status(record)) != active:
+                    continue
+                now = utc_now()
                 backfilled_at = now
                 if not previous:
                     previous = self.activations[scope] = self.sync[key] = {
-                        "state": "unknown", "last_checked_at": now, "next_check_at": now + RECHECK_INTERVAL,
+                        "state": "unknown", "last_checked_at": checked_at, "next_check_at": now + RECHECK_INTERVAL,
                         "command": (active, portfolios),
                     }
                     if receipt is None:
