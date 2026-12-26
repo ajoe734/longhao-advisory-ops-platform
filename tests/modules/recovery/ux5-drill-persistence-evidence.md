@@ -6,15 +6,66 @@
 
 | 代號 | 完整 SHA | 依據 |
 | --- | --- | --- |
-| B | `e72cfeef5146d271e76280a784ae54355ba84c32` | 本次 fetch 後的 origin/dev，差異從此計算 |
+| B | `e72cfeef5146d271e76280a784ae54355ba84c32` | F5 開工時 `origin/dev` 為 `11b71a98245df5eada29bdf0d4fb805ab79a22a2`，本卡差異從共同祖先 B 計算 |
 | R | `949231a49d3eaa873e62e4fa65b245ad36562bc7` | Codex2 於 2026-12-26 18:13 UTC 首審退回 F1–F4。原基準為 `cee8d164daae97ce22281425637b6d55ffc498a4` |
 | W | `d395fbccca9e39790f6ca7ac0a6d0fe290d0a782` | 原 owner 最後錨點，保留原報告、前次測試及未接線情況，舊結果不計入本次 |
 | A | `e6d638ffb6653c05bc6682d207ce81a59a65828b` | 以 W 為父的三檔接線草稿，與 626-isolated-drills.patch 的穩定 patch ID 同為 `5a55670c7cba88252ea3df369ed7ef0dd2f90063` |
-| N | `592000102fd040fff4e6ea7aaaad70410a9e89cb` | 本輪實作、SQL 與測試版本，見 [執行紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51998044235) |
+| N | `592000102fd040fff4e6ea7aaaad70410a9e89cb` | F1–F4 實作、SQL 與測試版本，見 [執行紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51998044235) |
+| C | `4f3ee1826437410b333bbaf7657c2489af84d016` | Codex2 於 2026-12-26 22:01 UTC 複審確認 F1–F4 原情境已修正，退回 F5。[當時的 PG16 測試](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52005297368/job/160794747311) 34 項全過，尚未涵蓋單表缺少政策子句 |
+| T | `2f60070a087ac07359c04a1a79bff2f3ebfae91a` | C 加入六項 F5 回歸，只改 `test_ux5_ops_subflow_behavior.py` |
+| V | `295467726dacaa4dd712f939da4e5be399d41551` | 相對 T 僅修正 `PostgresDrillRepository._connection`。兩次執行的測試檔 Git blob 均為 `8b72ab1d19d2f7465dbf3a139b5da1617ed39878` |
 
 原生租約紀錄 `antigravity2-20261226T181355Z-254b06bb` 的工作目錄為 `auto/antigravity2-ux5-ops-dev-28`。接手時該樹已回收，無原作者在途寫入，原分支、本機紀錄及 #626 同指 W。僅接續 W 和驗證過的 A，未套用 626-ci-targets。母卡 `UX5-OPS` 的 `bc5864775d31b2204734fa6bf515e1c309d45c33` 及附件 `c01f6fb4306442da74c1cdd2c47553148af5170f` 只做比對。附件 patch 和 bundle 差異的穩定 patch ID 均為 `e97fb160fdd9413bef8578e2b61d87e676634757`。
 
-## 逐項退修與驗收
+## F5 單表缺少租戶政策子句
+
+依[持久化提案](../../../database/proposals/ux-v5/ops/drill-persistence.md)，隔離失效時應在進入演練前回傳
+`503 GOVERNANCE_PERSISTENCE_UNAVAILABLE`。[HTTP 入口](../../../apps/api/src/modules/recovery/drill_http.py)
+經 `_StoredDrills.list/view/execute`、`PostgresRepository.scope` 進入
+[`PostgresDrillRepository._connection`](../../../apps/api/src/modules/recovery/drill_postgres_repository.py)。
+C 中單表的 `polqual` 或 `polwithcheck` 為 NULL 時，政策筆數與表數仍為 3，`bool_and` 會略過該列。
+V 先對每列的完整條件做 `IS TRUE` 再聚合，缺任一子句即拒絕。未改角色、資料表、SQL 提案或 HTTP 契約。
+
+[測試檔](test_ux5_ops_subflow_behavior.py) 的 `test_security_boundaries_plan_changes_and_fail_closed`
+與 `test_security_boundaries_incomplete_policy_blocks_reads_and_run_until_repaired` 共用
+`_approve_security_drill`。各例從編號 migration 至 0010 的獨立副本套用正式提案 up，先經 HTTP 申請、異人核定。
+每次僅重建一表的 `tenant_isolation`，保留 FORCE RLS、FOR ALL、`longhao_m14`、另一子句及其餘兩表。
+下表依序列出清單 GET、單案 GET、版本 2 的 run POST。結果限隔離合成庫，未觀察跨租戶資料外洩。
+
+| 單表與缺漏 | T 回應 | T 的認領／報告與修訂 | V 回應 | V 補回子句後 |
+| --- | --- | --- | --- | --- |
+| drill_batch 缺 USING | 503 / 503 / 503 | 0 / 0，修訂 2。舊版此例已拒絕 | 503 / 503 / 503 | 通過 |
+| drill_attempt 缺 USING | 200 / 200 / 503 | 0 / 0，修訂 2 | 503 / 503 / 503 | 通過 |
+| drill_report 缺 USING | 200 / 200 / 503 | **1 / 0**，修訂 2。命令報錯仍留下認領 | 503 / 503 / 503 | 通過 |
+| drill_batch 缺 WITH CHECK | 200 / 200 / 200 | 1 / 1，修訂 3 | 503 / 503 / 503 | 通過 |
+| drill_attempt 缺 WITH CHECK | 200 / 200 / 200 | 1 / 1，修訂 3 | 503 / 503 / 503 | 通過 |
+| drill_report 缺 WITH CHECK | 200 / 200 / 200 | 1 / 1，修訂 3 | 503 / 503 / 503 | 通過 |
+
+V 六例逐一比對 `_counts`，修訂、批次、認領、報告、回執、成功稽核與 outbox 由核定到拒絕後均為
+`(2, 2, 0, 0, 2, 2, 2)`。補回政策後同一服務查無認領，兩種 GET 均回 200，原案仍為 `approved` 版本 2。
+以原鍵 `sec-run-0001` 及原版號執行回 200、`verifying` 版本 3、`Idempotency-Replayed: false`，
+筆數為 `(3, 2, 1, 1, 3, 3, 3)`。
+
+### F5 執行原件
+
+在 T、V 各推送後執行 `gh workflow run ci.yml --ref codex/ux5-ops-dev-28`。以下為
+`database-runtime-and-isolation` 的 `pg16-module-storage` 步驟，均已核對 checkout、壓縮檔 SHA-256、
+`version.txt` 和逐例 `recovery.xml`。service 與 initdb 皆為 160016，兩版各執行 40 例，無略過或錯誤。
+
+| 版本及 job | 退出碼與 recovery 結果 | JUnit 原件與 SHA-256 |
+| --- | --- | --- |
+| [T · 160827641206](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52015550394/job/160827641206) | 1，35 過、5 敗，168.976 秒。五項皆在 HTTP 回應斷言失敗 | [17938483787](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52015550394/artifacts/17938483787) `cf9606450b063d1958dd0589e3e9f68427e0e406c291dc84ee096a995de45491` |
+| [V · 160830829136](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52016546771/job/160830829136) | 0，40 過、0 敗，186.085 秒。含下列原 34 例的跨程序防重、G17、身分、故障復原、升降級與歷史保護 | [17939747617](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52016546771/artifacts/17939747617) `a8d5e299c9fba0767c01bab08b3558ef1d73e838985156049a63b8a41f674ad0` |
+
+本機沿用下文的環境變數與 `t`，未啟動 PostgreSQL 或產品服務。V 兩條命令依序為 58 過、20 未選取
+（854.24 秒）及 2 過、47 未選取（72.97 秒），均退出 0、無失敗與略過。第一條的 20 項由上述 PG16 job 實跑。
+
+```bash
+python3 -m pytest -q --tb=short -p no:cacheprovider -rs "$t/test_ux5_synthetic_drill_attempt.py" qa/test_ux_v5_ops.py "$t/test_ux5_ops_subflow_behavior.py" -k 'not test_g_e02 and not prior_cases_and_receipts and not refuse_baseline_drift and not once_per_attempt and not drill_attempt_and_report_rls and not cross_process and not test_tx_failure and not test_authoritative_actor and not security_boundaries and not concurrent_competing and not claim_and_report_transaction'
+python3 -m pytest -p no:cacheprovider -q --tb=short tests/e2e/ux5_uat/test_ci_integration.py -k 'test_database_job_pins_pg16 or test_unregistered_postgres_storage_test_file_is_detected'
+```
+
+## F1–F4 逐項退修與驗收
 
 下表的 B、R、W、N 均指上表的完整提交。S 為 [合成演練測試](test_ux5_synthetic_drill_attempt.py)，P 為 [既有 PG16 登記檔](test_ux5_ops_subflow_behavior.py)。命令與退出碼在下節。
 
@@ -88,7 +139,9 @@ python3 -m pytest -q --tb=short -p no:cacheprovider -rs "$t/test_ux5_synthetic_d
 
 ## 交接與限制
 
-N 至交審版僅更新本文件和 SQL 提案說明，實作、測試和 SQL 以 `git diff --exit-code 59200010 HEAD -- apps/api/src/modules/recovery tests/modules/recovery/*.py database/proposals/ux-v5/ops/*.sql` 核對。交審版的完整 SHA 由 handoff 綁定，CI 及獨立審查分別以 [#626 檢查](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/626/checks) 和該版 review 為準。不能用 N 的結果替代其他提交的通過紀錄。
+N 至 C 僅更新本文件和 SQL 提案說明。C 至本次交審版只改本文件、上述測試與 PostgreSQL repository。
+V 至交審版僅補本文件，以 `git diff --exit-code 29546772 HEAD -- apps/api/src/modules/recovery 'tests/modules/recovery/*.py' database/proposals/ux-v5/ops` 核對。
+交審版的完整 SHA 由 handoff 綁定，CI 及獨立審查分別以 [#626 檢查](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/626/checks) 和該版 review 為準。
 
 相對 B 僅修改下列 13 檔，沿用既有 OpenAPI、事件、RBAC、工作流與編號 migration。
 
