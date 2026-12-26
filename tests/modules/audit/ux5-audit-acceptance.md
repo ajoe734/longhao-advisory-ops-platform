@@ -1,6 +1,44 @@
-# UX5-AUDIT｜UX4-AUDIT 差異、PR #603 退修與驗收證據
+# UX5-AUDIT｜UX4-AUDIT 差異、PR #617 與 #603 退修及驗收證據
 
 接回 [UX5-AUDIT 工作包](../../../project/ux-v5-workpackets/UX5-AUDIT.md)，設計基準 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/`（`UC_20.txt`、`S20_1.txt`、`S20_2.txt`、`S20_3.txt`）。對照基準為已合併的 `UX4-AUDIT`（`#62`）與 `UX5-AUDIT-DEV` 至 `DEV-21`（含 [ux5-subflow-behavior.md](ux5-subflow-behavior.md) 列出的 G1–G12 產品缺口）。
+
+## PR #617 第二次交審，Claude2 退修追蹤
+
+本輪以 `6b55f3cbb6f9c646316983dc982cdf6154f122c1` 為修前基準，dev 共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`，程式及測試版本 `6d0c1ae123b4505bfd4f923da7155753bddeeb6e`。最後一筆提交只更新本驗收文件，完整候選 SHA 見同卡 handoff 及 [PR #617](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/617)。用 `git diff --name-only 6b55f3cb..6d0c1ae1` 列出本輪修改。§1 的 A 步驟 3、4 和 C 步驟 3、E01 依退修改回「需修改」，保留至獨審及實機驗收。
+
+| 退修及驗收 | 來源與修正邊界 | 修前重現與修後證據 | 仍待確認 |
+| --- | --- | --- | --- |
+| P1-1 內建來源第二筆抽樣／封存 409 | `synthetic_projections.py` 的 `SyntheticM14AuditSource.audit_population_manifest` 以核定主體、期間及截止時間內可見清單的摘要作版本。保留 `_sample`、`lock_selection` 整份比對。 | 6b55f3cb 套入下列 builtin 測試，第二筆回 AUDIT_POPULATION_CHANGED，1 fail、1 pass。45ab2b03 同測試 2 pass，exit 0。只在合成帳本加失敗事件並配置 size=2。穿插 M14 讀取與無關控制命令，兩筆取樣、封存、完整底稿、報告成功。同範圍截止前新增事件仍回 409。 | 真實 M14 完整性聲明及正式抽樣政策待核定。 |
+| P1-2 失效原樣本可結案，封存後無法獨立複查 | `service.py` 的 `_review` 與 `evidence.py` 的 `recheck` 由指定複查員在結案命令內依最新提交讀取 M14，保留租戶、主體、分頁及受限授權檢查。控制日期按 UTC 含首尾日，起日不得早於缺失建立日，迄日不得晚於複查日。事件須晚於最新改善提交，符合該期間及原底稿主體。 | ea28dd22 後端與 6b55f3cb 相同，新增 original_cannot_close 最小測試得 200 closed，exit 1。9c5f40b1 窄測 6 pass。原樣本、提交前事件、過早期間、其他主體、受限事件均拒絕，檢查原版本、缺失、outbox 未變。新事件可結案，原樣本及封存包不變。6d0c1ae1 底稿套件 14 pass，另驗私有快照摘要、擷取者與責任單位不可見原件及識別碼。 | 控制有效性由獨立人員判斷。最短運作期、風險等級、期限、申報日程均 TBD。 |
+| P1-2 畫面及保存 | S20.3 `Plan.tsx` 以授權事件查詢或手填帶入，`api.ts` 比對重播回執。HTTP 欄位和事件形狀不變，結案的 `recheck_sample_ids` 改收新 M14 事件 UUID，舊版送封存樣本 UUID 會遭拒。快照、摘要、擷取者與時間隨 review 寫入既有 0007 document asset 及版本封存，不新增 migration。 | 89a36bc8 的 jsdom 1440×900 驗證選取及送出新事件，含回應遺失後重試。PG 案例 `test_postgres_restart_and_transactions` 已加跨程序讀回、repository 快照及原 sample_capture 數量斷言。 | hosted PG16、RLS、真實瀏覽器未在本 VM 執行。 |
+| P2-3 補足後仍顯示母體不全 | S20.1 `s201Badge` 比對最後缺口與最新取樣時間，保留缺口歷史及封存優先順序。 | 45ab2b03 加入恢復狀態斷言後誤顯母體不全，Node exit 1。ea28dd22 同檔 12 pass，exit 0。 | 待 hosted 視覺驗收。 |
+| operational_acceptance_sha | 由候選流程記錄 | 缺 | 待同候選獨審、CI、合併及營運驗收。 |
+| ux_v5_acceptance_report | 由候選流程記錄 | 缺 | 待 1440×900 繁中實機及權限、未知結果與恢復原件。舊 tests/e2e/ux4_audit/audit-browser.spec.mjs:115–123 漏填送核五欄，仍需 Supervisor 協調 scope。 |
+
+### 本輪命令與結果
+
+使用合成身分及 TestClient。測試內的 M14 fixture 只供合成資料，未啟動外部整合。下列指令在任務 worktree 使用專案 .venv。
+
+```bash
+export PATH="$PWD/../../../../.venv/bin:$PATH" PYTHONPATH=apps/api/src:.
+T=tests/modules/audit
+python -m pytest -q qa/test_ux_v5_audit.py -k builtin --tb=short
+python -m pytest -q --tb=short $T/test_ux5_workpaper_response.py -k 'original_cannot_close or operating_proof_bound'
+python -m pytest -q --tb=short $T/test_ux5_workpaper_response.py
+python -m pytest -q --tb=short $T/test_ux5_finding_extension.py
+for n in 0 1 2 3; do
+  files=$(ls tests/modules/audit/test*.py qa/test_ux_v{4,5}_audit.py | awk -v n=$n 'NR%4==n')
+  python -m pytest -q -rs --tb=short $files
+done
+python -m pytest -q -rs --tb=short $(ls tests/modules/audit/test*.py qa/test_ux_v{4,5}_audit.py | awk 'NR%4==2') tests/e2e/ux5_uat/{test_audit,test_runner}.py
+npm run build --prefix apps/admin
+node --test apps/admin/tests/audit-ux5.test.mjs
+node --test --test-concurrency=2 apps/admin/tests/{audit-ux5,foundation}.test.mjs tests/modules/audit/*.test.mjs tests/e2e/ux5_uat/audit-reload-races.test.mjs
+for c in validate_contracts check_contract_generator_parity validate_docs; do python scripts/$c.py; done
+```
+
+- 管理端建置 exit 0，Vite 提醒 chunk 大於 500 kB。89a36bc8 Node 388 pass、1 hosted Chrome skip，exit 0。契約、產生器 parity、文件各 exit 0，295 operations、555 schemas、74 events。
+- Python 四組在 9c5f40b1 啟動，0、1、3 組分別為 141 pass、48 pass / 1 skip、30 pass / 5 skip，exit 0。包含正式 migration 0007 離線檢查。2 組 120 pass / 1 skip / 3 fail，exit 1。展延測試來源的時間字串以 +00:00 結尾，違反 AuditEvent 的 Z 格式，觸發 AUDIT_POPULATION_INVALID_PAGE。518a699c 改用 wire_time，展延套件 42 pass / 1 skip，exit 0。6d0c1ae1 重跑第 2 組並加離線 UAT，195 pass / 1 skip，exit 0。各組最後結果共 342 模組及 QA pass、72 離線 UAT pass、7 hosted PG16／RLS skip。未在本機以最終文件提交重跑全部套件。
 
 ## 2026-12-26 接續交審
 
