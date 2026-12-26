@@ -72,7 +72,7 @@ function Eligibility({ api, snapshot, onChanged }: Panel) {
   return <section className="panel error" role="alert">
     <h3>資格或利益衝突阻擋</h3>
     {state.own_denial && <p>{denialLabels[state.own_denial] ?? "您目前不適任本案。"}
-      {state.own_denial === "RESEARCH_INSTRUMENT_CONFLICT" && " 請至利益衝突揭露辦理，或由研究主管改派。"}</p>}
+      {" "}<a href="#/admin/access">前往人員資格與利益衝突揭露</a>，或由研究主管改派。</p>}
     {!state.own_denial && blocked && <p>承辦分析師目前不適任本案，須由研究主管改派。已完成的來源與版本會保留在同一案。</p>}
     {state.awaiting_qualified_analyst && <p><strong>待合格人員。</strong>目前沒有可接手的分析師，本案不會簽署或交付。</p>}
     {reassign && state.available_analysts.length > 0 && <form onSubmit={(event) => {

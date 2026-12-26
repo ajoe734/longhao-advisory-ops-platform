@@ -108,7 +108,8 @@ export function SigningOutcome({ api, reportVersionId, onRetry, onChanged }: {
       {signature.can_query && <button type="button" disabled={querying} aria-busy={querying} onClick={() => void query()}>查詢原簽署</button>}
       {signature.can_retry && <button type="button" onClick={onRetry}>返回簽署重試</button>}
       {blocker && <a href={blocker.open === "decision" ? `#/research/candidates/decision-inbox?case=${blocker.target_id}`
-        : blocker.open === "publication" ? blocker.target_id ? `#/publications/${blocker.target_id}` : "#/publications" : "#/operations/jobs"}>檢視發布阻塞</a>}
+        // The shell opens the publication list on this placeholder.
+        : blocker.open === "publication" ? `#/publications/${blocker.target_id ?? "synthetic-id"}` : "#/operations/jobs"}>檢視發布阻塞</a>}
       {reading.publication_ids[0] && <a href={`#/deliveries?publication=${reading.publication_ids[0]}`}>前往交付</a>}
       <a href={`#/reviews/${value.review_case_id}`}>回原研究</a>
       <button type="button" onClick={() => { onChanged(); reload(); }}>重新載入結果</button>
