@@ -213,7 +213,7 @@ const problems: Record<string, string> = {
   AUDIT_EXTENSION_DECIDED: "此展延申請已完成核定，請重新查詢展延紀錄。",
   AUDIT_EXTENSION_NOT_FOUND: "找不到指定的展延申請，請重新查詢展延紀錄。",
   AUDIT_EXTENSION_DUE_DATE_INVALID: "申請新期限須晚於目前有效期限且不得早於今日（UTC）。",
-  AUDIT_OPERATING_PROOF_REQUIRED: "改善提交缺少根因、措施、控制期間或有效運作證明，獨立複查不得結案，請退回並列出未滿足條件。",
+  AUDIT_OPERATING_PROOF_REQUIRED: "改善提交缺少根因、措施、控制期間或有效的新控制運作證明，獨立複查不得結案，請退回並列出未滿足條件。",
   AUDIT_POPULATION_COMPLETE: "目前母體已完整且符合抽樣規則，無須登記缺口。",
   AUDIT_ACCESS_APPROVER_REQUIRED: "須由具法遵主管權限且非申請人與非計畫主查者核定限目的調閱。",
   AUDIT_ACCESS_REQUEST_PENDING: "此範圍已有待核定的調閱申請，請等候核定結果。",

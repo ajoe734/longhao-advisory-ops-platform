@@ -1,7 +1,7 @@
 """UC-20-B E02 (G7) in-plan limited-purpose restricted evidence access requests.
 
 An uncleared plan lead may request limited-purpose access to restricted AML
-evidence inside a fieldwork plan. Only a human with compliance_supervisor who
+evidence during fieldwork or after sample sealing. Only a human with compliance_supervisor who
 is neither the applicant nor a plan beneficiary may approve or reject it.
 Pending or rejected requests never disclose restricted evidence.
 """

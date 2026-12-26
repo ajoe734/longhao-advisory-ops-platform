@@ -399,11 +399,12 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
       : (plan.population_gaps?.length ?? 0) > 0
         ? { text: "母體不全", status: "warning" }
         : { text: planStates[plan.state], status: "normal" };
-  const s202Badge = plan.access_requests?.some((item) => item.state !== "approve") && !plan.access_requests.some((item) => item.state === "approve")
+  const documented = new Set(plan.workpapers.flatMap((paper) => paper.sample_ids));
+  const s202Badge = plan.access_requests?.length && !plan.access_requests.some((item) => item.state === "approve")
     ? { text: "調閱權限不足", status: "restricted" }
     : plan.workpapers.some((paper) => (paper.missing_evidence?.length ?? 0) > 0)
       ? { text: "原證據缺失", status: "warning" }
-      : plan.samples.length > 0
+      : plan.evidence_pack && plan.samples.length > 0 && plan.samples.every((sample) => documented.has(sample.id))
         ? { text: "證據齊備", status: "ready" }
         : { text: "尚待取證", status: "normal" };
   const s203Badge = plan.findings.some((item) => Boolean(item.related_finding_id))
