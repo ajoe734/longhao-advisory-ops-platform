@@ -89,11 +89,28 @@ class OverdueNotice:
 
 
 class OverdueNoticeProviderPort(Protocol):
+    """Notification delivery adapter contract for overdue suitability notices.
+
+    Providers MUST deduplicate deliveries by ``(tenant_id, notice.idempotency_key)``
+    so a retry after a crash between provider acceptance and local persistence
+    never sends a second message. Callers should also invoke ``lookup`` before
+    resending (or accepting recovery/supersession) so an already-accepted receipt
+    is adopted without re-dispatching.
+    """
+
     is_fake: bool
 
-    def send(self, tenant_id: str, customer_id: str, notice: OverdueNotice) -> str: ...
+    def send(self, tenant_id: str, customer_id: str, notice: OverdueNotice) -> str:
+        """Deliver ``notice`` idempotently by ``(tenant_id, notice.idempotency_key)``.
 
-    def lookup(self, tenant_id: str, idempotency_key: str) -> str | None: ...
+        If the provider already accepted that key, MUST return the existing receipt
+        reference without delivering a duplicate message.
+        """
+        ...
+
+    def lookup(self, tenant_id: str, idempotency_key: str) -> str | None:
+        """Return the receipt reference if ``(tenant_id, idempotency_key)`` was already accepted, else ``None``."""
+        ...
 
 
 class FakeOverdueNoticeProvider:
@@ -252,31 +269,29 @@ class OverdueNoticeWorker:
                     and live.reason != "profile_expired_or_incomplete"
                 )
 
-            if notice.state == "unknown":
-                try:
-                    existing = self.provider.lookup(owner, notice.idempotency_key)
-                except _DISPATCH_ERRORS:
-                    continue
-                if existing is not None:
-                    if self._update(
-                        subject, notice.notice_id, state="sent", provider_receipt_ref=existing,
-                        sent_at=now, last_error_code=None, now=now,
-                    ):
-                        processed += 1
-                    continue
-                if recovered:
-                    if self._update(subject, notice.notice_id, state="superseded", last_error_code=None, now=now):
-                        processed += 1
-                    continue
-                if notice.attempts >= MAX_DISPATCH_ATTEMPTS:
-                    if self._update(
-                        subject, notice.notice_id, state="failed",
-                        last_error_code="dispatch_attempts_exhausted", now=now,
-                    ):
-                        processed += 1
-                    continue
-            elif recovered:
+            # Always look up before sending or superseding so a crash after
+            # provider acceptance (when the local row is still queued) adopts
+            # the existing receipt instead of re-sending or mis-reporting superseded.
+            try:
+                existing = self.provider.lookup(owner, notice.idempotency_key)
+            except _DISPATCH_ERRORS:
+                continue
+            if existing is not None:
+                if self._update(
+                    subject, notice.notice_id, state="sent", attempts=max(notice.attempts, 1),
+                    provider_receipt_ref=existing, sent_at=now, last_error_code=None, now=now,
+                ):
+                    processed += 1
+                continue
+            if recovered:
                 if self._update(subject, notice.notice_id, state="superseded", last_error_code=None, now=now):
+                    processed += 1
+                continue
+            if notice.state == "unknown" and notice.attempts >= MAX_DISPATCH_ATTEMPTS:
+                if self._update(
+                    subject, notice.notice_id, state="failed",
+                    last_error_code="dispatch_attempts_exhausted", now=now,
+                ):
                     processed += 1
                 continue
 

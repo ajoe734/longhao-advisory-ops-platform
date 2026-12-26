@@ -290,6 +290,45 @@ class SuitabilityAssessment:
         }
 
 
+def mark_standing_assessments_reassessment_due(
+    assessments: list[SuitabilityAssessment],
+    now: datetime,
+) -> list[SuitabilityAssessment]:
+    """Mark every service's standing suitable/conditional assessment as reassessment_due.
+
+    Preserves denials as ``not_suitable``, leaves superseded historical rows untouched,
+    and maintains strictly increasing unique ``version`` values in original order.
+    """
+    ordered = sorted(assessments, key=lambda row: row.version)
+    if not ordered:
+        return []
+    standing: dict[str, SuitabilityAssessment] = {}
+    for row in ordered:
+        covered = row.service_codes if row.denied_services is None else row.denied_services
+        for code in covered:
+            standing[code.strip().lower()] = row
+    target_ids = {row.id for row in standing.values() if row.status in {"suitable", "conditional"}}
+    if not standing and ordered[-1].status in {"suitable", "conditional"}:
+        target_ids.add(ordered[-1].id)
+    if not target_ids:
+        return []
+
+    updated: list[SuitabilityAssessment] = []
+    prev_version = 0
+    shifting = False
+    for row in ordered:
+        if row.id in target_ids:
+            shifting = True
+            row.status = "reassessment_due"
+            row.version = max(row.version + 1, prev_version + 1)
+            row.updated_at = now
+            updated.append(row)
+        elif shifting and row.version <= prev_version:
+            row.version = prev_version + 1
+        prev_version = row.version
+    return updated
+
+
 @dataclass
 class RefreshCase:
     """Internal due-diligence tracking; not yet a published wire resource."""

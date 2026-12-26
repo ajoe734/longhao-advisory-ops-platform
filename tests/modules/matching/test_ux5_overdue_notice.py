@@ -285,3 +285,37 @@ def test_postgres_serialization_round_trip_and_pre_g17_backward_compatibility():
     _validate(tenant, "matching_workspaces", dec_key, dec_ws)
     assert dec_ws.overdue_notices == []
     assert _encode(dec_key, dec_ws) == legacy_raw
+
+
+def test_queued_notice_crash_after_provider_send_looks_up_and_adopts_without_resending(overdue_desk, monkeypatch):
+    desk = overdue_desk
+    _make_overdue(desk, dispatch=False)
+
+    real_update = desk.worker._update
+
+    def crash_after_send(*args, **kwargs):
+        raise RuntimeError("simulated crash before local persistence")
+
+    monkeypatch.setattr(desk.worker, "_update", crash_after_send)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        desk.worker.run_once(desk.world.tenant_id)
+
+    mid = desk.read(desk.path + "/overdue-notices")["notices"][0]
+    assert mid["state"] == "queued" and mid["attempts"] == 0
+    assert len(desk.notifier.sent) == 1
+    receipt = desk.notifier.sent[0]["receipt_ref"]
+
+    monkeypatch.setattr(desk.worker, "_update", real_update)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("send must not be called again when lookup finds an existing receipt")
+
+    monkeypatch.setattr(desk.notifier, "send", fail_if_called)
+    processed = desk.worker.run_once(desk.world.tenant_id)
+    assert processed == 1
+
+    done = desk.read(desk.path + "/overdue-notices")["notices"][0]
+    assert done["state"] == "sent"
+    assert done["provider_receipt_ref"] == receipt
+    assert done["attempts"] == 1
+    assert len(desk.notifier.sent) == 1

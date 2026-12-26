@@ -277,6 +277,147 @@ def test_n1_company_acceptance_refuses_while_a_service_is_due_for_reassessment(o
     accept_after(onboarding, monkeypatch, steps)
 
 
+@pytest.mark.parametrize("first, second", [(RESEARCH, HIGH_RISK), (HIGH_RISK, RESEARCH)])
+def test_n1_p1_separately_assessed_services_all_fall_due_after_kyc_refresh(onboarding, monkeypatch, first, second):
+    def steps(desk):
+        desk.assess([second])
+        receive(desk)
+        desk.refresh_kyc()
+        assert desk.suitability().reassessment_due_services == {first.lower(), second.lower()}
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "pending"
+        refusal = desk.refuse()
+        assert first in refusal["detail"] and second in refusal["detail"], refusal["detail"]
+
+        desk.assess([second])
+        assert desk.suitability().reassessment_due_services == {first.lower()}
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "pending"
+        refusal = desk.refuse()
+        assert first in refusal["detail"] and second not in refusal["detail"], refusal["detail"]
+
+        desk.assess([first])
+        assert desk.suitability().reassessment_due_services == frozenset()
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "suitable"
+
+    accept_after(onboarding, monkeypatch, steps, assessed=[first])
+
+
+def test_n1_p2_refresh_after_single_service_denial_keeps_denial_and_marks_other_due(onboarding, monkeypatch):
+    def steps(desk):
+        receive(desk)
+        desk.assess([HIGH_RISK], "not_suitable", "low")
+        customer = desk.read(f"/api/v1/customers/{desk.customer}", "cms-operator")
+        response = desk.send(f"/api/v1/customers/{desk.customer}/due-diligence-refreshes", {
+            "trigger": "scheduled", "reason_code": "periodic_refresh", "form_version": "m03-kyc-form-v1",
+            "due_at": iso(desk.now + timedelta(days=30))}, version=customer["version"], actor="kyc-reviewer")
+        assert response.status_code == 201, response.text
+        desk.world.tick()
+
+        rows = desk.world.modules["M03"].repository.read(lambda st: sorted(
+            (r.version, tuple(r.service_codes), r.status) for (_, _), r in st.assessments.items()
+            if r.application_id == desk.active["application_id"]
+        ))
+        assert len({v for v, _, _ in rows}) == len(rows), rows
+        joint = next(r for r in rows if set(r[1]) == set(BOTH))
+        denial = next(r for r in rows if r[1] == (HIGH_RISK,))
+        assert joint[2] == "reassessment_due" and denial[2] == "not_suitable"
+        assert denial[0] > joint[0], rows
+
+        assert desk.suitability().denied_services == {HIGH_RISK.lower()}
+        assert desk.suitability().reassessment_due_services == {RESEARCH.lower()}
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "not_suitable"
+        refusal = desk.refuse()
+        assert HIGH_RISK in refusal["detail"] and RESEARCH in refusal["detail"], refusal["detail"]
+
+        desk.assess([HIGH_RISK])
+        assert desk.suitability().denied_services == frozenset()
+        assert desk.suitability().reassessment_due_services == {RESEARCH.lower()}
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "pending"
+        refusal = desk.refuse()
+        assert RESEARCH in refusal["detail"] and HIGH_RISK not in refusal["detail"], refusal["detail"]
+
+        desk.assess([RESEARCH])
+        assert desk.suitability().reassessment_due_services == frozenset()
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "suitable"
+
+    accept_after(onboarding, monkeypatch, steps)
+
+
+def test_n1_p4_unsold_service_assessed_last_does_not_shield_sold_services_on_refresh(onboarding, monkeypatch):
+    def steps(desk):
+        receive(desk)
+        keep = desk.assessment
+        desk.assess(["another_service"])
+        desk.refresh_kyc()
+        desk.assessment = keep
+        assert desk.suitability().reassessment_due_services == {RESEARCH.lower(), HIGH_RISK.lower()}
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "pending"
+        refusal = desk.refuse()
+        assert RESEARCH in refusal["detail"] and HIGH_RISK in refusal["detail"], refusal["detail"]
+
+        desk.assess(BOTH)
+        assert desk.suitability().reassessment_due_services == frozenset()
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "suitable"
+
+    accept_after(onboarding, monkeypatch, steps)
+
+
+def test_n1_risk_change_event_marks_every_standing_service_due_and_blocks_acceptance(onboarding, monkeypatch):
+    from modules.kyc_suitability.domain import canonical_hash
+
+    def steps(desk):
+        desk.assess([HIGH_RISK])
+        receive(desk)
+        payload = {
+            "customer_id": desk.customer,
+            "changed_field_codes": ["beneficial_owner"],
+            "profile_evidence_ref": str(uuid4()),
+        }
+        envelope = {
+            "event_id": str(uuid4()),
+            "event_type": "customer.profile_updated",
+            "schema_version": "1.0.0",
+            "tenant_id": desk.world.tenant_id,
+            "producer": "M01",
+            "aggregate_type": "customer",
+            "aggregate_id": desk.customer,
+            "aggregate_version": 99,
+            "sequence_no": 99,
+            "occurred_at": iso(desk.now),
+            "emitted_at": iso(desk.now),
+            "correlation_id": str(uuid4()),
+            "causation_id": None,
+            "idempotency_key": f"customer.profile_updated:n1:{uuid4()}",
+            "classification": "customer_confidential",
+            "payload_sha256": canonical_hash(payload),
+            "payload": payload,
+        }
+        result = desk.world.modules["M03"].consumer.consume(envelope)
+        assert result.status == "applied" and result.result_code == "risk_change_refresh_created"
+        desk.world.tick()
+
+        rows = desk.world.modules["M03"].repository.read(lambda st: sorted(
+            (r.version, tuple(r.service_codes), r.status) for (_, _), r in st.assessments.items()
+            if r.application_id == desk.active["application_id"]
+        ))
+        assert [r[2] for r in rows] == ["reassessment_due", "reassessment_due"], rows
+        assert len({r[0] for r in rows}) == 2 and rows[0][0] < rows[1][0], rows
+        assert desk.suitability().reassessment_due_services == {RESEARCH.lower(), HIGH_RISK.lower()}
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "pending"
+        refusal = desk.refuse()
+        assert RESEARCH in refusal["detail"] and HIGH_RISK in refusal["detail"], refusal["detail"]
+
+        desk.assess([HIGH_RISK])
+        assert desk.suitability().reassessment_due_services == {RESEARCH.lower()}
+        refusal = desk.refuse()
+        assert RESEARCH in refusal["detail"] and HIGH_RISK not in refusal["detail"], refusal["detail"]
+
+        desk.assess([RESEARCH])
+        assert desk.suitability().reassessment_due_services == frozenset()
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "suitable"
+
+    accept_after(onboarding, monkeypatch, steps, assessed=[RESEARCH])
+
+
 def test_u1_the_refusal_names_the_service_that_was_never_assessed(onboarding, monkeypatch):
     def steps(desk):
         refusal = str(desk.refuse())
