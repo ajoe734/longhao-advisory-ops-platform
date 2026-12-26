@@ -2,6 +2,8 @@
 
 接回 [UX5-MEMBER](../../../project/ux-v5-workpackets/UX5-MEMBER.md) 的 UX5-MEMBER-W02、UC-09-B 步驟 1。缺口原文在 [UX5-MEMBER-DEV-10 的缺口表](ux5-member-subflow-behavior.md)。母卡、原候選與外部驗收都沒有變動。
 
+**後續更新：G4 已由 UX5-MEMBER-DEV-12 修正，見[文末](#ux5-member-dev-12修正-g4資料過期後負責顧問仍可查看受限的工作區)。該節以前是 DEV-11 交審時的紀錄，缺口數以文末為準。**
+
 ## 七項需修改的重跑結果
 
 版本：`origin/dev@e00cba932ce4ab94b0f447d6cc9e3358052622b9`，產品程式未修改。七項共 8 例，都停在 `SpecGap`，退出碼 1。
@@ -100,3 +102,119 @@ Python 3.12.3、pytest 9.2.0、Node 22.23.5，全部在前景執行。版本為 
 - 重跑期間 dev 前進到 `6ab5e3f1`，改了匹配與客服模組，沒有改本模組，因此不再併入。與該版合併後的結果沒有在本機驗證，以 PR 的 CI 為準。
 - 撤回後重新授權並綁定新來源時，主管看得到的 `source_history` 包含撤回前綁定的來源。`e00cba93` 在 `active` 狀態已是如此，修正後 `source_stale` 狀態也相同。是否只給目前授權下的歷史，請在母卡決定。
 - G2、G4、G7、G19、G22、G23 與其餘 16 項缺口接回 UX5-MEMBER。母卡的相依、畫面與正式驗收都保留。
+
+---
+
+# UX5-MEMBER-DEV-12｜修正 G4：資料過期後，負責顧問仍可查看受限的工作區
+
+接回 [UX5-MEMBER](../../../project/ux-v5-workpackets/UX5-MEMBER.md) 的 UX5-MEMBER-W02、UC-09-B 步驟 2。母卡、原候選與外部驗收都沒有變動。
+
+**結果：來源過期後，負責顧問讀取工作區得到 200 與 `source_stale`，看得到過期的來源與時點，但不能使用它。剩餘 21 項缺口（22 例 xfail）：G1 至 G3、G6 至 G23，其中 5 項需修改、16 項為缺。**
+
+## 修正前重現
+
+版本 `origin/dev@4ff8006f2b6338b5d23136e5a79cbf461cf155b0`，已含 `42e0dc439afe59b8617a134c085e24e0ec4a2a34`，產品程式未修改。
+
+```bash
+PYTHONPATH=.:apps/api/src python -m pytest -p no:cacheprovider -q --runxfail \
+  tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py -k advisor_still_sees
+```
+
+```text
+E           test_ux5_member_subflow_behavior.SpecGap: (404, 'MEMBER_WORKSPACE_NOT_FOUND')
+1 failed, 41 deselected, 2 warnings in 25.47s      （退出碼 1）
+```
+
+## 修正內容
+
+產品程式只改 `apps/api/src/modules/member_portfolio/service.py`。回應欄位與 `api/openapi.yaml` 不變。
+
+- `_visible_status` 取代 `_visible`：先核對讀者與工作區的關係，再讀一次 Profile 版本，由 `_status` 得出狀態。可見與否和回傳的狀態出自同一個結果。
+- 負責顧問在 `active` 與 `source_stale` 可讀，其他狀態仍是 404。會員與主管的可見條件不變。
+- `_summary` 不再自行讀取 Profile。清單與單筆讀取共用 `_visible_status`，因此結果一致。
+- `SOURCE_COVERED` 是「授權仍涵蓋該來源」的唯一定義，可見判斷、來源顯示與主管的更換操作都引用它。來源效期仍只有 `_status` 判斷。
+
+### 呼叫端核對
+
+| 入口 | 過期時的結果 | 依據 |
+|---|---|---|
+| `list_workspaces`、`detail` | 負責顧問可讀 | `_visible_status`，本卡唯一放寬處 |
+| `detail` 的決策與採納回報 | 空 | 需要 `active` 的綁定 |
+| `detail` 的授權歷史 | 空 | 只給會員，未變更 |
+| `execution_outcome` | 404 | `_record` 之後，`_binding` 仍要求 `active` |
+| `execute`（授權、綁定、回報） | 顧問 403 | 角色檢查在讀取工作區之前 |
+| `lookup_binding`、`_report_adoption` | 沒有綁定 | 不經過可見判斷，未變更 |
+
+執行結果沒有併入單次讀取。它會刻意重讀 Profile，用來發現讀取期間的撤回或停權，每次讀取都必須是 `active`。既有競態測試也固定了顧問的五次讀取，因此保留。
+
+## 修正前後
+
+新增 6 個測試、共 9 例，都在 [test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py)，經正式 HTTP 入口。替身範圍與 DEV-11 相同。服務期間與 Profile 中途變更兩種情形，以替換讀取結果製造時序。
+
+| 案例（省去 `test_`） | 舊版 `service.py`（`4ff8006f`） | 修正後 |
+|---|---|---|
+| `the_advisor_sees_the_expired_source_and_can_do_nothing_with_it` | 失敗：404 | 通過 |
+| `an_expired_source_stays_closed_to_other_advisors_and_members` | 失敗：負責顧問的清單為空 | 通過 |
+| `the_advisor_loses_the_expired_workspace_for_any_other_reason`（撤回、契約終止、Profile 變更、服務期滿，共 4 例） | 失敗：404，前置步驟就讀不到過期的工作區 | 通過 |
+| `the_advisor_is_admitted_and_answered_from_one_profile_version` | 失敗：404 | 通過 |
+| `a_source_that_expires_after_the_withdrawal_reopens_nothing` | 通過 | 通過 |
+| `a_new_source_restores_the_advisor_without_the_old_decision` | 通過 | 通過 |
+
+舊版共 7 失敗、2 通過，退出碼 1。後兩例原本就通過，用來防止放寬過度。
+
+另在暫存副本注入六種錯誤，每種都使案例失敗，沒有提交：
+
+| 注入的錯誤 | 失敗例數（共 9 例） |
+|---|---|
+| 顧問在任何狀態都可讀 | 5 |
+| 不核對是否為負責顧問 | 2 |
+| 過期時仍給決策與自述 | 1 |
+| 過期時仍有綁定，可取得執行結果 | 1 |
+| 清單只列 `active` | 3 |
+| 可見與狀態各讀一次 Profile | 1 |
+
+## 驗收條件的核對位置
+
+「顧問案例」指 `the_advisor_sees_the_expired_source_and_can_do_nothing_with_it`。
+
+| 條件 | 原始碼 | 證據 |
+|---|---|---|
+| 修正前重現 G4 | 舊 `_visible` | 上方命令與輸出 |
+| 200、`source_stale`、來源與時點 | `_visible_status`、`detail` | 顧問案例，並核對回應契約 |
+| 看不到決策與自述，不能取得執行結果或寫入 | `detail`、`_execution_context`、`execute` | 顧問案例：決策與回報編號不在回應內，執行結果 404，四種寫入 403，儲存內容不變 |
+| 撤回、終止、Profile 變更後仍讀不到 | `_status`、`SOURCE_COVERED` | `any_other_reason` 四例，以及先撤回後過期的案例。重新授權也不會重新開放 |
+| 未指派的顧問與其他會員遭拒 | `_visible_status` 的關係核對 | `stays_closed` 案例，含其他租戶。改派後原顧問也讀不到 |
+| 清單與單筆一致 | 兩者共用 `_visible_status` | 顧問案例逐欄比對。拒絕案例同時核對兩個入口 |
+| 同一個 Profile 版本 | `_visible_status` 只讀一次 | `one_profile_version` 案例：單筆與清單各讀一次 |
+| 來源判斷只有一處 | `_status` | 殘留搜尋：模組內沒有 `_visible(`，只有 `_status` 比對來源效期並回傳 `source_stale` |
+| 只移除 G4 的 xfail | [test_ux5_member_subflow_behavior.py](test_ux5_member_subflow_behavior.py) | 差異只有刪除 `@product_gap("G4", ...)` 一行 |
+| 更換來源後恢復，舊決策不補發 | `_decisions` | `a_new_source_restores` 案例：背景作業後沒有新增決策或發送 |
+
+## 實跑結果
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5。程式與測試版本為 `4adf926219eedf14ba417b53477db5a98db0c391`。之後只併入 `origin/dev@998b0ce5`（CI 設定與測試執行工具，沒有改本模組）並修改說明檔。Python 命令都先設 `PYTHONPATH=.:apps/api/src`，並加 `-p no:cacheprovider -q -rs`，逐檔執行，沒有逾時。
+
+| 對象 | 退出碼 | 結果 |
+|---|---|---|
+| `test_ux5_recorded_gap_fix.py` | 0 | 16 通過、0 略過（本卡新增 9 例） |
+| `test_ux5_member_subflow_behavior.py` | 0 | 20 通過、22 xfail、0 略過。G4 為一般通過 |
+| `test_ux5_authorization_recovery.py` | 0 | 11 通過、0 略過 |
+| `test_ux5_execution_outcome_http.py` | 0 | 17 通過、0 略過 |
+| `test_ux5_execution_outcomes.py` | 0 | 12 通過、0 略過 |
+| `test_ux5_execution_view.py` | 0 | 23 通過、0 略過 |
+| `test_ux5_http_preconditions.py` | 0 | 3 通過、0 略過 |
+| `test_ux5_member_postgres_store.py` | 0 | 26 通過、0 略過 |
+| **模組 Python 合計** | 0 | **128 通過、22 xfail、0 略過** |
+| `qa/test_ux_v4_member_portfolio.py`、`qa/test_ux_v4_member_research.py` | 0 | 10 通過、0 略過 |
+| `node --test tests/modules/member_portfolio/ux5-*.test.mjs` | 0 | 136 通過、0 略過 |
+| `git diff --check` | 0 | 通過 |
+| `python3 -B scripts/check_public_repository.py`（乾淨的 clone） | 0 | 通過 |
+
+最後一項若在派工的工作目錄執行會失敗，原因是環境預先放置、未追蹤的 `apps/admin/node_modules` 連結，不屬於本卡差異。
+
+## 未驗證與接回
+
+- 同版 CI 與獨立審查的結果記在 PR 與 handoff。本卡沒有瀏覽器驗證，也沒有修改 `apps/admin`。
+- 顧問在 `source_stale` 看得到的 `source_history` 與 `active` 時相同，可能包含撤回前綁定的來源。這是 DEV-11 已提出的問題，仍請在母卡決定。
+- 顧問目前只能從工作區得知來源過期。受影響的決策仍沒有標示（G7），也不能請客戶更新資料（G6）。
+- G2、G7、G19、G22、G23 與其餘 16 項缺口接回 UX5-MEMBER。本卡完成不代表母卡驗收通過。
