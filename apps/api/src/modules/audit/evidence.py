@@ -51,19 +51,29 @@ def _in_scope(row: dict, record: dict, actor: Principal, occurred_utc: datetime)
     )
 
 
+def _is_read(action: str) -> bool:
+    verb = action.rsplit(".", 1)[-1].split("_", 1)[0]
+    return verb in {"get", "list", "read", "view", "query", "search", "download"}
+
+
 @dataclass(frozen=True)
 class _Recheck:
+    reviewer_id: str
     submitted: datetime
     as_of: datetime
     sources: tuple[dict, ...]
 
     def matches(self, row: dict, occurred: datetime) -> bool:
-        # M14 emits get/list audit entries even for an ordinary page view.
-        verb = row["action"].rsplit(".", 1)[-1].split("_", 1)[0]
-        if occurred <= self.submitted or verb in {"get", "list", "read", "view", "query", "search", "download"}:
+        if occurred <= self.submitted:
+            return False
+        reading = _is_read(row["action"])
+        # Opening a page during review must never supply independent evidence.
+        if reading and (not row["actor_id"] or row["actor_id"].lower() == self.reviewer_id):
             return False
         for source in self.sources:
             if source["aggregate_type"] != row["aggregate_type"]:
+                continue
+            if reading != _is_read(source["action"]) or (reading and source["action"] != row["action"]):
                 continue
             if source["aggregate_id"] == row["aggregate_id"]:
                 return True
@@ -206,7 +216,7 @@ class M14AuditEvidence:
             raise PlatformError(409, "AUDIT_OPERATING_PROOF_REQUIRED", "請退回補正缺失建立後的實際控制運作期間。")
         paper = next(item for item in plan["workpapers"] if item["id"] == finding["workpaper_id"])
         sources = tuple(item["source"] for item in plan["samples"] if item["id"] in paper["sample_ids"])
-        scope = _Recheck(submitted, now, sources)
+        scope = _Recheck(str(actor.actor_id), submitted, now, sources)
         snapshots = {}
         for row in self._rows(actor, plan, None, correlation_id, recheck=scope):
             if row["id"] not in ids:
@@ -215,7 +225,7 @@ class M14AuditEvidence:
             snapshots[row["id"]] = {"snapshot": snapshot, "source_sha256": digest(snapshot),
                                     "captured_at": wire_time(now), "captured_by": str(actor.actor_id)}
         if set(ids) != snapshots.keys():
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點的非讀取事件，限底稿原主體或同類型、同動作的內部新案件。")
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點的事件，限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。")
         return [snapshots[key] for key in ids]
 
     def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str) -> dict:

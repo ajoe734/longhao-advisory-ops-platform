@@ -225,10 +225,11 @@ const problems: Record<string, string> = {
   IDEMPOTENCY_PAYLOAD_CONFLICT: "同一請求識別鍵已用於不同內容，請核對原始紀錄。",
   AUDIT_PERSISTENCE_UNAVAILABLE: "稽核儲存服務暫時無法完成寫入，請稍後核對紀錄。",
 };
+export const recheckHint = "請選取最新改善提交後至複查時點的事件，限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。";
 // Only these fixed S20.3 validation hints are safe to show for a generic 422.
 const remediationHints = new Set([
   "控制運作期間須依序填寫，限缺失建立日至提交當日（UTC）。",
-  "請選取最新改善提交後至複查時點的非讀取事件，限底稿原主體或同類型、同動作的內部新案件。",
+  recheckHint,
 ]);
 
 async function unpack<T>(response: Response): Promise<T> {

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   type AccessRequestEntry, type AccessRequestList, type AuditApi, type DirectoryActor, type Finding,
   type FindingExtensions, type Plan, type PopulationBasis, type Sample, type Snapshot,
-  accessRequestStates, findingStates, kinds, missingEvidenceStatuses, outcomes, planStates, severities, sources, units,
+  accessRequestStates, findingStates, kinds, missingEvidenceStatuses, outcomes, planStates, recheckHint, severities, sources, units,
 } from "./api";
 import type { AuditEventRow, Page } from "../finance_control/types";
 import { SourceSelection } from "./SourceSelection";
@@ -63,6 +63,16 @@ function compareEventTime(left: string, right: string): number {
   return delta === 0 ? remainder(left) - remainder(right) : delta;
 }
 
+function matchesControl(source: Sample["source"], row: AuditEventRow, reviewerId: string): boolean {
+  if (source.aggregate_type !== row.aggregate_type) return false;
+  const read = /(?:^|\.)(?:get|list|read|view|query|search|download)(?:_[^.]*)?$/;
+  if (read.test(row.action)) {
+    if (source.action !== row.action || !row.actor_id || row.actor_id.toLowerCase() === reviewerId.toLowerCase()) return false;
+  } else if (read.test(source.action)) return false;
+  return source.aggregate_id === row.aggregate_id
+    || (source.classification === "internal" && source.action === row.action);
+}
+
 function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
   recheck?: { plan: Plan; finding: Plan["findings"][number] } }) {
   const [page, setPage] = useState<Page<AuditEventRow>>();
@@ -93,12 +103,9 @@ function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
     && (!recheck || (latest && row.classification === "internal"
       && compareEventTime(row.occurred_at, latest.at) > 0
       && compareEventTime(row.occurred_at, page.as_of) <= 0
-      && !/(?:^|\.)(?:get|list|read|view|query|search|download)(?:_[^.]*)?$/.test(row.action)
       && !recheck.plan.samples.some(item => item.source.id === row.id || item.id === row.id)
       && recheck.plan.samples.some(item => paper?.sample_ids.includes(item.id)
-        && item.source.aggregate_type === row.aggregate_type
-        && (item.source.aggregate_id === row.aggregate_id
-          || (item.source.classification === "internal" && item.source.action === row.action)))))) ?? [];
+        && matchesControl(item.source, row, recheck.plan.reviewer_id))))) ?? [];
   return <div>
     <button type="button" disabled={loading} onClick={() => load()}>{recheck ? "查詢複查新事件" : "查詢授權來源"}</button>
     {loading && <span role="status">查詢中…</span>}
@@ -403,7 +410,7 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
         <Choice name="decision" label="複查結果" options={{ return: "退回補正", close: "確認結案" }} />
         <Note label="複查依據或補正要求" />
         <fieldset><legend>複查樣本（結案必選）</legend>
-          <p>請選取最新改善提交後至複查時點的非讀取事件，限底稿原主體或同類型、同動作的內部新案件。結案時另存快照，不變更原封存包。</p>
+          <p>{recheckHint}結案時另存快照，不變更原封存包。</p>
           <SubjectPicker api={api} recheck={{ plan, finding: row }} />
           <Note name="recheck_sample_ids" label="複查事件識別碼（每行一筆，可手填）" required={false} />
         </fieldset>

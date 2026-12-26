@@ -25,7 +25,7 @@ from modules.audit.repository import AuditConfig, AuditProviders, ObjectRef
 from tests.modules.audit.verify_population_schema import binaries
 from qa.test_ux_v4_audit import operating_proof
 from qa.test_ux_v4_audit import PREFIX, auth, ExtendedSyntheticAuth, OTHER_OWNER, OWNER, REVIEWER, denied, get, identity, post
-from tests.modules.audit.test_ux5_population_lock import ORIGINALS, PERIOD, POLICY, Source
+from tests.modules.audit.test_ux5_population_lock import MANIFEST, ORIGINALS, PERIOD, POLICY, Source
 from tests.modules.audit.test_ux5_workpaper_response import EXPLANATION, RESPOND, responses_of
 
 
@@ -159,6 +159,18 @@ def parallel(send, keys):
         return list(pool.map(call, keys))
 
 
+def restart_source():
+    """Seal one read and one write in the hosted restart scenario."""
+    from modules.audit.population import digest, select
+
+    source = Source()
+    source.rows[0]["action"] = "m14.get_evidence_export"
+    manifest = [dict(MANIFEST[0], source_sha256=digest(source.rows[0])), *MANIFEST[1:]]
+    source.proof["manifest_sha256"] = digest(manifest)
+    assert set(select(dict(source.proof, manifest=manifest), POLICY)) == {row["id"] for row in ORIGINALS[::2]}
+    return source
+
+
 def test_postgres_restart_and_transactions(cluster, monkeypatch):
     root, db = cluster
 
@@ -181,7 +193,7 @@ def test_postgres_restart_and_transactions(cluster, monkeypatch):
         """).fetchall()
 
     assert effects() == [(7, 7, 7, 7)]
-    source = Source()
+    source = restart_source()
     with platform(root, source) as client:
         assert get(client, path, "outside-tenant").status_code == 404
         assert success(get(client, "/workspace", "outside-tenant")) == {
@@ -229,7 +241,10 @@ def test_postgres_restart_and_transactions(cluster, monkeypatch):
         new_subject = str(uuid4())
         fresh_id = source.fresh_event()
         source.rows[-1].update(aggregate_id=new_subject, occurred_at=wire_time(base + timedelta(days=9, hours=12)))
-        review = {"decision": "close", "recheck_sample_ids": [fresh_id], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+        fresh_read = source.fresh_event()
+        source.rows[-1].update(action="m14.get_evidence_export", aggregate_id=new_subject,
+                               occurred_at=wire_time(base + timedelta(days=10)))
+        review = {"decision": "close", "recheck_sample_ids": [fresh_id, fresh_read], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
                   "note": "異人複查"}
 
         def close(key, actor=REVIEWER):
@@ -237,10 +252,13 @@ def test_postgres_restart_and_transactions(cluster, monkeypatch):
 
         before_review = success(get(client, path))
         early = source.fresh_event()
-        source.rows[-1].update(occurred_at=wire_time(base + timedelta(days=5)))
+        source.rows[-1].update(action="m14.get_evidence_export", occurred_at=wire_time(base + timedelta(days=5)))
+        own = source.fresh_event()
+        source.rows[-1].update(action="m14.get_evidence_export", actor_id=identity(client, REVIEWER),
+                               occurred_at=wire_time(base + timedelta(days=10)))
         read = source.fresh_event()
         source.rows[-1].update(action="m14.get_revenue_run", occurred_at=wire_time(base + timedelta(days=10)))
-        for invalid in (saved["samples"][0]["id"], early, read):
+        for invalid in (saved["samples"][0]["id"], early, read, own):
             denied(post(client, finding + "/review", {**review, "recheck_sample_ids": [invalid]}, REVIEWER,
                         version=8), 422, "AUDIT_INVALID_REQUEST")
             assert effects() == [(8, 8, 8, 8)] and success(get(client, path)) == before_review
@@ -257,7 +275,10 @@ def test_postgres_restart_and_transactions(cluster, monkeypatch):
         runtime = client.app.state.runtime
         repo = PostgresRepository(runtime.catalog, runtime.config.audit_providers)
         restored = repo.load(SYNTHETIC_TENANT_ID, UUID(saved["id"]))
-        captured, = restored["findings"][0]["reviews"][0]["recheck_originals"]
+        captured, observed = restored["findings"][0]["reviews"][0]["recheck_originals"]
+        assert observed["snapshot"]["id"] == fresh_read
+        assert observed["snapshot"]["action"] == "m14.get_evidence_export"
+        assert observed["snapshot"]["actor_id"] != identity(client, REVIEWER)
         assert captured["snapshot"]["aggregate_id"] == new_subject
         assert captured["snapshot"]["id"] == review["recheck_sample_ids"][0]
         assert db.execute("SELECT count(*) FROM internal_audit.sample_capture").fetchone() == (2,)
@@ -374,6 +395,6 @@ def test_postgres_http_workpaper_response(cluster, capsys):
 
 
 if __name__ == "__main__":
-    with platform(sys.argv[1], Source()) as client:
+    with platform(sys.argv[1], restart_source()) as client:
         result = write_plan(client) if sys.argv[2] == "write" else success(get(client, "/plans/" + sys.argv[3]))
         print(json.dumps(result))
