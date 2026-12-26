@@ -261,6 +261,10 @@ class Transaction:
         elif action == "workpaper":
             document = plan["workpapers"][-1]
         elif action == "report":
+            # 0007 has one immutable final report slot. Interim reports and
+            # subsequent editions remain in the transaction's version archive.
+            if not plan["report"] or any(not row.get("interim") for row in plan.get("report_history", ())):
+                return
             document = plan["report"]
         else:
             finding = next(f for f in plan["findings"] if f["id"] == focus)

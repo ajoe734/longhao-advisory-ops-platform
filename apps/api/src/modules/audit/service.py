@@ -282,7 +282,9 @@ class AuditService:
                 actions.append(FINDING)
             if reviewer and any(item["state"] == "submitted" for item in record["findings"]):
                 actions.append(REVIEW)
-        if status == "evidence_ready" and lead and self._report_ready(record):
+        if status == "reported" and lead and record["findings"]:
+            actions.append("create_audit_recurrence_finding")
+        if status == "evidence_ready" and lead and self._report_ready(record, interim=True):
             actions.append(REPORT)
         body = {
             **{key: value for key, value in record.items()
@@ -570,15 +572,25 @@ class AuditService:
         )
 
     def _finding(self, record, cmd: Command, actor: Principal) -> HandlerResult:
-        self._lead(record, actor, {"fieldwork", "evidence_ready"})
+        states = {"fieldwork", "evidence_ready"}
+        if "related_finding_id" in cmd.payload:
+            states.add("reported")
+        self._lead(record, actor, states)
         _validate_request(cmd, "AuditFindingRequest")
         if len(record["findings"]) >= 500:
             raise PlatformError(409, "AUDIT_REPORT_CAPACITY")
         body = dict(cmd.payload)
         _item(record["workpapers"], body["workpaper_id"], "AUDIT_WORKPAPER_NOT_FOUND")
+        if "related_plan_id" in body and "related_finding_id" not in body:
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         if "related_finding_id" in body:
             related_id = str(UUID(body["related_finding_id"]))
-            prior = _item(record["findings"], related_id, "AUDIT_FINDING_NOT_FOUND")
+            source_plan = record
+            if "related_plan_id" in body:
+                source_plan = self._record(actor, UUID(body["related_plan_id"]))
+                _plan_visibility(source_plan, actor)
+                body["related_plan_id"] = source_plan["id"]
+            prior = _item(source_plan["findings"], related_id, "AUDIT_FINDING_NOT_FOUND")
             if prior["state"] != "closed":
                 raise PlatformError(409, "AUDIT_FINDING_STATE_CONFLICT")
             body["related_finding_id"] = related_id
@@ -593,6 +605,9 @@ class AuditService:
             **body, "id": _new_id(cmd), "created_at": wire_time(), "created_by": str(actor.actor_id),
             "state": "open", "submissions": [], "reviews": [],
         }
+        if record["state"] == "reported":
+            record.setdefault("report_history", []).append(record["report"])
+            record.update(state="evidence_ready", report=None)
         record["findings"].append(row)
         return self._complete(record, cmd, actor, "finding", focus_id=row["id"])
 
@@ -712,12 +727,12 @@ class AuditService:
         return self._extended(record, cmd, actor, row, DECIDED)
 
     @staticmethod
-    def _report_ready(record: dict) -> bool:
+    def _report_ready(record: dict, *, interim=False) -> bool:
         documented = {sample for paper in record["workpapers"] for sample in paper["sample_ids"]}
         return (
             bool(record["evidence_pack"])
             and documented == set(record["evidence_pack"]["sample_ids"])
-            and all(finding["state"] == "closed" for finding in record["findings"])
+            and (interim or all(finding["state"] == "closed" for finding in record["findings"]))
         )
 
     @staticmethod
@@ -728,7 +743,9 @@ class AuditService:
 
     def _report(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"evidence_ready"})
-        if not self._report_ready(record):
+        _validate_request(cmd, "AuditReportRequest")
+        interim = cmd.payload.get("interim", False)
+        if not self._report_ready(record, interim=interim):
             raise PlatformError(409, "AUDIT_REPORT_NOT_READY")
         pack = record["evidence_pack"]
         findings = record["findings"]
@@ -736,9 +753,12 @@ class AuditService:
         total = len(findings)
         overdue_count = sum(1 for item in summaries if item["original_overdue"])
         extended_count = sum(1 for row, item in zip(findings, summaries) if item["effective_due_on"] != row["due_on"])
-        on_time_closed_count = sum(
-            1 for row, item in zip(findings, summaries) if row["state"] == "closed" and not item["original_overdue"]
-        )
+        start = cmd.payload.get("due_start", record["period_start"])
+        end = cmd.payload.get("due_end", record["period_end"])
+        if start >= end or ("due_start" in cmd.payload) != ("due_end" in cmd.payload):
+            raise PlatformError(422, "AUDIT_PERIOD_INVALID")
+        due = [(row, item) for row, item in zip(findings, summaries) if start <= row["due_on"] < end]
+        on_time_closed_count = sum(1 for row, item in due if row["state"] == "closed" and not item["original_overdue"])
         recurrence_count = sum(1 for row in findings if row.get("related_finding_id"))
         residual_high_risk_count = sum(
             1 for row in findings if row["state"] != "closed" and row["severity"] in {"high", "critical"}
@@ -752,15 +772,18 @@ class AuditService:
             "overdue_count": overdue_count,
             "extended_count": extended_count,
             "on_time_closed_count": on_time_closed_count,
-            "on_time_rate": self._rate(on_time_closed_count, total),
+            "due_start": start, "due_end": end, "due_count": len(due),
+            "on_time_rate": self._rate(on_time_closed_count, len(due)),
             "recurrence_count": recurrence_count,
             "recurrence_rate": self._rate(recurrence_count, total),
             "residual_high_risk_count": residual_high_risk_count,
             "policy_status": "TBD",
             **cmd.payload,
         }
-        record.update(state="reported", report={
-            **report, "report_sha256": digest({"report": report, "approval": record["approval"],
-                                              "workpapers": record["workpapers"], "findings": record["findings"]}),
-        })
+        report["report_sha256"] = digest({"report": report, "approval": record["approval"],
+                                           "workpapers": record["workpapers"], "findings": record["findings"]})
+        if interim:
+            record.setdefault("report_history", []).append(report)
+        else:
+            record.update(state="reported", report=report)
         return self._complete(record, cmd, actor, "report", focus_id=report["id"])

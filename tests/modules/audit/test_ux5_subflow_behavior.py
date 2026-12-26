@@ -1380,7 +1380,17 @@ def test_gap_g9_c_n01_recurrence_opens_linked_finding_preserving_prior_closure(p
         "responsible_unit": "finance",
         "owner_id": identity(client, OWNER),
     }
-    recurred = post(client, f"{finding_path}/recurrence", repeat, LEAD, version=8)
+    reported, _ = commit(client, runtime, f"{path}/reports", {"note": "原查核結案"}, LEAD,
+                         version=8, status=201, expected_version=9)
+    next_path, _, _, next_detail, _, _ = build_finding_plan(client, runtime, schemas)
+    linked_body = {**repeat, "workpaper_id": next_detail["workpapers"][0]["id"],
+                   "related_plan_id": reported["id"], "related_finding_id": finding_id}
+    cross = post(client, f"{next_path}/findings", linked_body, LEAD, version=6)
+    assert cross.status_code == 201, cross.text
+    assert cross.json()["findings"][-1]["related_plan_id"] == reported["id"]
+    recurred = post(client, f"{finding_path}/recurrence", repeat, LEAD, version=9)
+    assert recurred.json()["report_history"][-1] == reported["report"]
+    assert recurred.json()["state"] == "evidence_ready"
     prior, linked = met(recurred, 201, UNPUBLISHED)["findings"]
     assert linked["related_finding_id"] == finding_id and linked["state"] == "open"
     assert prior == closed["findings"][0]

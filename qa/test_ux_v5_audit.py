@@ -391,12 +391,13 @@ def test_ux5_uc20_c_remediation_proof_return_extension_recurrence_and_metrics(pl
         "note": "複查再發改善有效",
     }, REVIEWER, version=14), 200, schemas, "AuditPlanDetail")
 
-    reported = checked(post(client, f"{path}/reports", {"note": "UX5 董事會總結報告"}, LEAD, version=15), 201, schemas, "AuditPlanDetail")
+    reported = checked(post(client, f"{path}/reports", {"note": "UX5 董事會總結報告", "due_start": day(0), "due_end": day(26)}, LEAD, version=15), 201, schemas, "AuditPlanDetail")
     report = reported["report"]
     assert report["policy_status"] == "TBD"
     assert report["overdue_count"] == 1
     assert report["extended_count"] == 1
     assert report["on_time_closed_count"] == 1
+    assert report["due_count"] == 2
     assert report["on_time_rate"] == "0.5000"
     assert report["recurrence_count"] == 1
     assert report["recurrence_rate"] == "0.5000"

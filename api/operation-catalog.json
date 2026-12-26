@@ -3946,7 +3946,7 @@
     "method": "post",
     "path": "/audit/plans/{plan_id}/reports",
     "operation_id": "issue_audit_report",
-    "request": "AuditReason",
+    "request": "AuditReportRequest",
     "response": "AuditPlanDetail",
     "summary": "留存可回溯範圍、樣本、底稿、缺失、指標及工時的董事會報告",
     "roles": [

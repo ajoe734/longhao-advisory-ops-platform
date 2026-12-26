@@ -14394,7 +14394,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AuditReason'
+              $ref: '#/components/schemas/AuditReportRequest'
   /customers/{customer_id}/portfolio-matching:
     get:
       operationId: get_portfolio_matching
@@ -29700,6 +29700,19 @@ components:
         resource_impact: *id071
       required:
       - resource_impact
+    AuditReportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        interim: *id002
+        due_start: *id011
+        due_end: *id011
+      required:
+      - note
     AuditReason:
       type: object
       additionalProperties: false
@@ -30284,6 +30297,7 @@ components:
         workpaper_id: *id001
         responsible_unit: *id084
         owner_id: *id001
+        related_plan_id: *id001
         related_finding_id: *id001
       required:
       - title
@@ -30584,6 +30598,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AuditFindingDecision'
+        related_plan_id: *id001
         related_finding_id: *id001
         effective_due_on: *id011
         original_overdue: *id002
@@ -30634,6 +30649,7 @@ components:
         state: *id095
         submissions: *id098
         reviews: *id099
+        related_plan_id: *id001
         related_finding_id: *id001
         effective_due_on: *id011
         original_overdue: *id002
@@ -30736,6 +30752,10 @@ components:
           - type: 'null'
         recurrence_count: *id101
         recurrence_rate: *id102
+        interim: *id002
+        due_start: *id011
+        due_end: *id011
+        due_count: *id101
         residual_high_risk_count: *id101
         policy_status:
           type: string
@@ -30890,6 +30910,10 @@ components:
           anyOf:
           - $ref: '#/components/schemas/AuditBoardReport'
           - type: 'null'
+        report_history:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditBoardReport'
         policy_status:
           type: string
           enum:

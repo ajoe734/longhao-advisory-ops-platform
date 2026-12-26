@@ -361,6 +361,6 @@ def register(runtime) -> None:
 
     @router.post("/plans/{plan_id}/reports", status_code=201, operation_id=REPORT)
     async def report(request: Request, plan_id: UUID):
-        return await mutate(request, REPORT, "AuditReason", plan_id=plan_id, status=201)
+        return await mutate(request, REPORT, "AuditReportRequest", plan_id=plan_id, status=201)
 
     runtime.include_router(router)
