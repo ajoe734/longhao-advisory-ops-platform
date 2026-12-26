@@ -2584,6 +2584,60 @@ def test_uc04_d_n01_future_termination_keeps_the_service_until_its_effective_dat
     assert harness.m14_state().refunds == {}  # The end date did not wait for any refund
 
 
+def test_uc04_d_scheduled_cutoff_applies_before_the_worker_runs(harness, monkeypatch):
+    from modules.publication.audience import availability
+
+    h = harness
+    member = h.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    tenant, customer, contract = h.world.tenant_id, member["customer_id"], member["contract_id"]
+    path = f"/contracts/{contract}"
+    rights = f"/customers/{customer}/entitlements"
+    end = h.now + timedelta(days=2)
+    request = termination_request(
+        h, customer, contract, requested_at=wire_time(h.now), effective_at=wire_time(end),
+        reason_code="customer_request", refund_evaluation_required=False,
+    )
+    key = f"schedule-{uuid4()}"
+    original = h.m02_state()
+    for replayed in ("false", "true"):
+        receipt = h.call("contract-operator", "POST", path + "/termination", request, key=key, etag='"2"')
+        assert receipt.headers["Idempotency-Replayed"] == replayed
+        assert receipt.body["state"] == "effective"
+
+    _advance_clock(monkeypatch, h, end - timedelta(microseconds=1))
+    before = h.call("member-a", "GET", rights).body
+    right, = before["items"]
+    assert right["state"] == "active"
+    scheduled = h.m02_state()
+    row = scheduled.entitlements[tenant, right["id"]]
+    owner = scheduled.contracts[tenant, contract]
+    assert availability(row, owner, h.now) is None
+    assert scheduled.contract_services == original.contract_services
+
+    _advance_clock(monkeypatch, h, end)
+    progress = h.call("member-a", "GET", f"{SUB_APPS}/{member['application_id']}").body
+    detail = h.call("contract-operator", "GET", path).body
+    listed, = h.call("member-a", "GET", rights).body["items"]
+    assert (progress["contract_state"], progress["entitlement"]["state"], detail["state"],
+            detail["services"][0]["status"], listed["state"], availability(row, owner, h.now)) == (
+                "terminated", "revoked", "terminated", "revoked", "revoked", "entitlement_not_active")
+    assert detail["terminated_at"] == wire_time(end)
+    assert progress["refund"] is None and progress["legendflow"]["state"] == "stopped"
+    assert not h.call("contract-operator", "GET", rights + "?state=active&as_of=" + before["as_of"]).body["items"]
+    # Reading the deadline doesn't land the worker's durable termination or issue a grant.
+    assert h.m02_state().contracts[tenant, contract].status == "effective"
+    assert h.m02_state().outbox == scheduled.outbox
+    changes = [e for k, e in scheduled.outbox.items() if k not in original.outbox and e.event_type == "entitlement.changed"]
+    change, = changes
+    assert (change.payload["state"], change.payload["valid_until"]) == ("active", wire_time(end))
+    assert scheduled.entitlement_decisions[tenant, change.payload["decision_id"]].decision == "keep"
+    h.world.tick()
+    landed = h.m02_state()
+    assert landed.contracts[tenant, contract].terminated_at == end
+    assert landed.entitlements[tenant, row.id].status == "revoked"
+    assert not any(job.kind == "refund_review" for job in landed.jobs.values())
+
+
 def test_uc04_d_e01_customer_declines_upgrade_leaves_original_contract_intact(harness):
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     contract_a = active["contract_id"]
