@@ -6,11 +6,15 @@ apps/admin/tests/subscription-layout.test.mjs.
 from datetime import date, timedelta
 from uuid import uuid4
 
+import pytest
+
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso
 from qa.test_ux_v4_matching import auth
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
-from tests.modules.ux5_subscription.test_ux5_subflow_behavior import STD_SERVICE_CODE, _monthly_review, harness  # noqa: F401
+from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
+    STD_SERVICE_CODE, _advance_clock, _monthly_review, _unknown_activation, harness,
+)
 
 VIEWS = {"company", "external", "customer", "review", "technical", "upcoming", "settled"}
 
@@ -126,6 +130,43 @@ def test_first_payment_requires_the_invoiced_service_and_period_to_match(harness
     assert activated["contract_id"] == contract and activated["service_period"]["ends_at"] == period["service_period_end"]
     assert activated["entitlement"]["state"] == "active" and activated["waiting_on"] is None
     assert len(h.submissions_for(app)) == 1
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["worker", "operator"])
+def test_activation_expiring_during_receipt_lookup_cannot_confirm_the_old_period(harness, monkeypatch, manual):
+    h = harness
+    app, contract, right = _unknown_activation(h)
+    path = f"{APPLICATIONS}/{app}"
+    tenant = h.world.tenant_id
+    handoff = h.call("contract-operator", "GET", path).body["handoff_id"]
+    expiry = h.m02_state().entitlements[tenant, right].valid_until
+    provider = h.service("M02", "legendflow_subscriptions")
+    provider.acknowledge(tenant, app, (right,), ("model-a",))
+    lookup = provider.lookup
+    checked = []
+
+    def slow_lookup(*scope):
+        receipt = lookup(*scope)
+        if scope == (tenant, app, (right,)):
+            checked.append(scope)
+            _advance_clock(monkeypatch, h, expiry)
+        return receipt
+
+    monkeypatch.setattr(provider, "lookup", slow_lookup)
+    if manual:
+        response = h.call("contract-operator", "POST", path + "/activation-sync/retry",
+                          {"reason_code": "provider_confirmed_not_executed"}, expect=(202, 409))
+        assert (response.status, response.body.get("code")) == (409, "activation_not_recoverable")
+    else:
+        h.world.tick()
+    assert checked == [(tenant, app, (right,))]
+    assert not h.service("M03", "matching_inputs").subscribed_portfolios(tenant, handoff)
+    assert h.service("M02", "subscriptions").sync[tenant, app]["state"] == "unknown"
+    ended = h.call("member-a", "GET", path).body
+    assert ended["contract_id"] == contract and ended["entitlement"] == {"state": "expired", "active_ids": []}
+    assert ended["legendflow"] == {"state": "stopped", "receipt": None}
+    assert len(h.submissions_for(app)) == 1
+    assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
 
 
 def test_the_acceptor_reads_the_exact_case_and_returns_or_declines_it_traceably(platform):
