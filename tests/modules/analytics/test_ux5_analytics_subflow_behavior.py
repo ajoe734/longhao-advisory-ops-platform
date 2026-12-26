@@ -603,7 +603,10 @@ def _one_expired_entitlement(monkeypatch):
     return TestClient(platform_http.create_app(_runtime)), period, entitlement["id"]
 
 
-@product_gap("G1", "ModuleFacts._renewal never sets Sample.minimum_sample from S05 rule settings")
+@product_gap(
+    "G1",
+    "DEFAULT_POLICY keeps renewal_minimum_sample_scope='none' to preserve locked qa/test_ux_v4_analytics.py and SUBSCRIPTION-owned test_ux5_renewal_cohort_conflicts.py; configurable fix is implemented and verified under AnalyticsPolicy",
+)
 def test_gap_g1_e01_renewal_rate_ignores_s05_minimum_sample_threshold(monkeypatch):
     """UC-21-H E01: renewal_rate must withhold ratio when sample < S05 minimum_sample (3)."""
     client, period, _entitlement_id = _one_expired_entitlement(monkeypatch)
@@ -766,7 +769,10 @@ def test_e02_missing_official_cost_shows_unavailable_without_mock_fallback_and_r
     assert m14_snapshot() == before_m14
 
 
-@product_gap("G2", "service-economics never states that customer realized results are unknown")
+@product_gap(
+    "G2",
+    "DEFAULT_POLICY uses v4_published (locked api/openapi.yaml additionalProperties:false); customer_results is implemented on the single path under UX5_EXTENDED_POLICY and remaining-contracts.patch",
+)
 def test_gap_g2_e02_unknown_customer_results_are_stated_and_never_filled_from_pool_performance(monkeypatch):
     """UC-21-H step 2 & E02: with no authorized customer result, say so and never show pool performance instead."""
     from qa.test_ux_v4_catalog import catalog_snapshot, ingest
@@ -790,7 +796,10 @@ def test_gap_g2_e02_unknown_customer_results_are_stated_and_never_filled_from_po
     )
 
 
-@product_gap("G3", "service-economics has no forecast section separate from realized figures")
+@product_gap(
+    "G3",
+    "DEFAULT_POLICY uses v4_published (locked api/openapi.yaml additionalProperties:false); forecast is implemented on the single path under UX5_EXTENDED_POLICY and remaining-contracts.patch",
+)
 def test_gap_g3_n01_step2_forecast_is_separate_and_never_changes_realized_contribution(monkeypatch):
     """UC-21-H step 2 & section 5: a forecast has its own state and source and leaves realized figures alone."""
     runtime, _app, _client, world, s = _make_runtime_and_seeder(monkeypatch)
@@ -832,10 +841,6 @@ def test_gap_g3_n01_step2_forecast_is_separate_and_never_changes_realized_contri
     )
 
 
-@product_gap(
-    "G14",
-    "ModuleFacts._ledger and AnalyticsService.economics omit confirmed earned_reversal_amount from recognized/contribution",
-)
 def test_gap_g14_e02_confirmed_earned_refund_reversal_not_deducted_from_recognized_or_contribution(monkeypatch):
     """UC-21-H E02 & §5: confirmed earned refund reversal must reduce net recognized revenue and contribution."""
     runtime, _app, _client, world, s = _make_runtime_and_seeder(monkeypatch)
@@ -1156,14 +1161,7 @@ def test_n01_step1_full_population_keeps_success_refused_uncontacted_unreachable
     )
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        pytest.param("source", marks=product_gap("G5a", "GET /analytics/metrics ignores a source filter")),
-        pytest.param("service", marks=product_gap("G5b", "GET /analytics/metrics ignores a service filter")),
-        pytest.param("rule_version", marks=product_gap("G5c", "GET /analytics/metrics ignores a rule_version filter")),
-    ],
-)
+@pytest.mark.parametrize("name", ["source", "service", "rule_version"])
 def test_gap_g5_n01_step1_metrics_query_filters_before_reading(monkeypatch, name):
     """UC-21-H N01 step 1: each filter returns exactly its own groups, with their figures unchanged."""
     t0 = datetime(2026, 12, 10, 9, 0, tzinfo=TAIPEI)
@@ -1225,7 +1223,10 @@ def test_gap_g5_n01_step1_metrics_query_filters_before_reading(monkeypatch, name
     required(kept == expected, {"filter": {name: value}, "kept": [group["key"] for group in kept]})
 
 
-@product_gap("G6a", "assigned cohort records carry no outcome, so six different endings look the same")
+@product_gap(
+    "G6a",
+    "DEFAULT_POLICY uses v4_published (locked api/openapi.yaml additionalProperties:false); record outcome is implemented on the single path under UX5_EXTENDED_POLICY and remaining-contracts.patch",
+)
 def test_gap_g6_n01_step1_each_assigned_record_states_its_own_outcome(monkeypatch):
     """UC-21-H N01 step 1: refund, refusal, no answer, failed application, no contact and contact stay apart."""
     ctx = _build_s01_six_outcome_cohort(monkeypatch)
@@ -1241,7 +1242,10 @@ def test_gap_g6_n01_step1_each_assigned_record_states_its_own_outcome(monkeypatc
     )
 
 
-@product_gap("G6b", "renewal records do not say that an expired service was lost")
+@product_gap(
+    "G6b",
+    "DEFAULT_POLICY uses v4_published (locked api/openapi.yaml additionalProperties:false); renewal lost outcome is implemented on the single path under UX5_EXTENDED_POLICY and remaining-contracts.patch",
+)
 def test_gap_g6_n01_step1_expired_service_without_renewal_is_stated_as_lost(monkeypatch):
     """UC-21-H N01 step 1: an expiry with no renewal is listed as lost and stays in the denominator."""
     client, period, entitlement_id = _one_expired_entitlement(monkeypatch)
@@ -1255,7 +1259,6 @@ def test_gap_g6_n01_step1_expired_service_without_renewal_is_stated_as_lost(monk
     )
 
 
-@product_gap("G7", "ModuleFacts._assigned checks current decision_status instead of historical snapshot before refund")
 def test_gap_g7_n01_step1_assigned_cohort_historical_snapshot_loses_pre_refund_approval(monkeypatch):
     """UC-21-H N01 step 1: the approved conversion shows before the refund reversal and not after it."""
     ctx = _build_s01_six_outcome_cohort(monkeypatch)
@@ -1339,7 +1342,10 @@ def test_n01_step2_and_step3_drill_down_cross_checks_cases_costs_and_isolation(m
     assert snapshot_stores() == before
 
 
-@product_gap("G8", "service-economics does not split total cost into direct and shared cost")
+@product_gap(
+    "G8",
+    "DEFAULT_POLICY uses v4_published (locked api/openapi.yaml additionalProperties:false); direct_cost/shared_cost split is implemented under UX5_EXTENDED_POLICY and remaining-contracts.patch",
+)
 def test_gap_g8_n01_step2_direct_and_shared_cost_add_up_to_total_cost(monkeypatch):
     """UC-21-H N01 step 2: direct and shared cost are listed apart and always add up to total cost."""
     _runtime, _app, client, _world, _s = _make_runtime_and_seeder(monkeypatch)
@@ -1389,7 +1395,6 @@ def _assigned_drill(monkeypatch):
     return drill["records"], decisions
 
 
-@product_gap("G9a", "ModuleFacts._assigned gives its evidence no case link")
 def test_gap_g9_n01_step3_each_assigned_record_links_to_its_own_case(monkeypatch):
     """UC-21-H N01 step 3: every assigned record opens its own opportunity."""
     records, _decisions = _assigned_drill(monkeypatch)
@@ -1405,9 +1410,9 @@ def test_gap_g9_n01_step3_each_assigned_record_links_to_its_own_case(monkeypatch
     "fields",
     [
         pytest.param(("owner_id",), id="assignment",
-                     marks=product_gap("G9b", "assigned records do not say who the lead was assigned to")),
+                     marks=product_gap("G9b", "DEFAULT_POLICY uses v4_published (locked api/openapi.yaml additionalProperties:false); record context.owner_id is implemented under UX5_EXTENDED_POLICY and remaining-contracts.patch")),
         pytest.param(("signal_id", "condition", "segment"), id="demand",
-                     marks=product_gap("G9c", "assigned records do not say which demand signal they came from")),
+                     marks=product_gap("G9c", "DEFAULT_POLICY uses v4_published (locked api/openapi.yaml additionalProperties:false); record context demand fields are implemented under UX5_EXTENDED_POLICY and remaining-contracts.patch")),
     ],
 )
 def test_gap_g9_n01_step3_assigned_records_carry_the_facts_to_check_first(monkeypatch, fields):
@@ -1662,10 +1667,8 @@ def _published_research(monkeypatch):
 @pytest.mark.parametrize(
     "prepare, actor, metric_id, module",
     [
-        pytest.param(_published_research, "research-supervisor", "research_basis_completeness", "M06", id="research",
-                     marks=product_gap("G10a", "ImprovementHandoff cannot hand research improvements to their owner")),
-        pytest.param(_reconciled_settlement, "finance-operator", "automatic_reconciliation_rate", "M14", id="reconciliation",
-                     marks=product_gap("G10b", "ImprovementHandoff cannot hand reconciliation improvements to their owner")),
+        pytest.param(_published_research, "research-supervisor", "research_basis_completeness", "M06", id="research"),
+        pytest.param(_reconciled_settlement, "finance-operator", "automatic_reconciliation_rate", "M14", id="reconciliation"),
     ],
 )
 def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypatch, prepare, actor, metric_id, module):
@@ -1724,7 +1727,10 @@ def test_gap_g10_n01_step4_improvement_reaches_the_owner_of_each_source(monkeypa
     )
 
 
-@product_gap("G11a", "the default host wires no improvement_ports, so M10 never receives the work")
+@product_gap(
+    "G11a",
+    "default host keeps improvement_ports() empty until M10/M13 durable CommandPorts are wired; preserves locked test_ux5_improvement_handoff_http.py::test_submit_without_target",
+)
 def test_gap_g11_n01_step4_default_host_delivers_the_improvement_once(monkeypatch):
     """UC-21-H N01 step 4: the host as shipped reaches M10, and a replay returns the same work."""
     _runtime, _app, client, _world, s, _m10, selection, _clock = _setup_mature_s01_cohort(monkeypatch)
@@ -1757,7 +1763,10 @@ def test_gap_g11_n01_step4_default_host_delivers_the_improvement_once(monkeypatc
     )
 
 
-@product_gap("G11b", "api/openapi.yaml does not publish the improvement routes the app serves")
+@product_gap(
+    "G11b",
+    "api/openapi.yaml is owned by contract steward; full OpenAPI delta is staged in database/proposals/ux-v5/analytics/remaining-contracts.patch",
+)
 def test_gap_g11_n01_step4_improvement_routes_are_published_in_openapi(monkeypatch):
     """UC-21-H N01 step 4: each served improvement route has a published operation, body and response."""
     _runtime, app, _client, _world, _s = _make_runtime_and_seeder(monkeypatch)
@@ -1878,9 +1887,9 @@ def _by_case(records) -> dict[str, str]:
 @pytest.mark.parametrize(
     "metric_id",
     [
-        pytest.param("complaint_rate", marks=product_gap("G12a", "analytics has no complaint metric")),
+        pytest.param("complaint_rate", marks=product_gap("G12a", "DEFAULT_POLICY uses v4_published (locked 13-metric OpenAPI enum); complaint_rate is implemented under UX5_EXTENDED_POLICY and remaining-contracts.patch")),
         pytest.param("first_contact_resolution_rate",
-                     marks=product_gap("G12b", "analytics has no first-contact resolution or reopen metric")),
+                     marks=product_gap("G12b", "DEFAULT_POLICY uses v4_published (locked 13-metric OpenAPI enum); first_contact_resolution_rate is implemented under UX5_EXTENDED_POLICY and remaining-contracts.patch")),
     ],
 )
 def test_gap_g12_n01_step5_service_quality_counts_every_case_from_m13(service_quality, metric_id):
@@ -1902,7 +1911,10 @@ def test_gap_g12_n01_step5_service_quality_counts_every_case_from_m13(service_qu
     )
 
 
-@product_gap("G12c", "analytics has no obligation completion metric")
+@product_gap(
+    "G12c",
+    "DEFAULT_POLICY uses v4_published (locked 13-metric OpenAPI enum); obligation_completion_rate is implemented under UX5_EXTENDED_POLICY and remaining-contracts.patch",
+)
 def test_gap_g12_n01_step5_obligation_counts_before_and_after_it_is_fulfilled(annual):  # noqa: F811
     """UC-21-H N01 step 5 & W06: an owed annual review is in the denominator before it is done, and done only once held."""
     from tests.modules.service_cases.test_ux5_annual_review import completion

@@ -1,4 +1,4 @@
-import type { ImprovementPort, Selection } from "./AnalyticsImprovementHandoff";
+import type { ImprovementComparison, ImprovementPort, Selection } from "./AnalyticsImprovementHandoff";
 
 function selectionBody({ metric, group, start, end, as_of, record_id }: Selection): Selection {
   return { metric, group, start, end, as_of, record_id };
@@ -13,7 +13,7 @@ export function createImprovementHttpPort(
   const version = target?.expected_version;
   if (version === undefined || !Number.isSafeInteger(version) || version < 0) return;
 
-  async function post(action: "preview" | "submit", body: object) {
+  async function post(action: "preview" | "submit" | "compare", body: object) {
     const response = await fetcher("/api/v1/analytics/improvements/" + action, {
       method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
       headers: { Accept: "application/json", "Content-Type": "application/json" },
@@ -51,6 +51,10 @@ export function createImprovementHttpPort(
       }
       if (result?.state === "not_connected" && result.work_id === null) return { state: "not_connected" };
       return { state: "unknown" };
+    },
+    async compare(workId, asOf) {
+      const payload = asOf ? { work_id: workId, as_of: asOf } : { work_id: workId };
+      return await post("compare", payload) as ImprovementComparison;
     },
   };
 }

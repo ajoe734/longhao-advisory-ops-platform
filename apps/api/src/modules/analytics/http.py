@@ -7,7 +7,10 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from longhao_platform.types import PlatformError, Principal
 
-from .improvement_handoff import CommandPort, ImprovementHandoff, Result, Snapshot
+from .improvement_handoff import (
+    CommandPort, ComparisonResult, DataGapCommandPort, DataGapHandoff,
+    ImprovementHandoff, ImprovementWorkPort, Result, Snapshot,
+)
 from .service import AnalyticsService
 
 
@@ -16,21 +19,54 @@ def improvement_ports() -> dict[str, CommandPort]:
     return {}
 
 
+def data_gap_ports() -> dict[str, DataGapCommandPort]:
+    """Only server wiring may supply authorized data-gap remediation adapters."""
+    return {}
+
+
+def improvement_work_port() -> ImprovementWorkPort | None:
+    """Only server wiring may supply an authorized improvement work reader."""
+    return None
+
+
 def analytics_router(service: AnalyticsService, authenticate: Callable[..., Principal]) -> APIRouter:
     router = APIRouter(prefix="/analytics", tags=["M14"])
 
     @router.get("/metrics", operation_id="list_analytics_metrics")
-    def metrics(period_start: str | None = None, period_end: str | None = None, mode: str = "module_data", as_of: str | None = None,
-                principal: Principal = Depends(authenticate)):
-        return service.view(principal, period_start, period_end, mode, as_of)
+    def metrics(
+        period_start: str | None = None,
+        period_end: str | None = None,
+        mode: str = "module_data",
+        as_of: str | None = None,
+        source: str | None = Query(None, max_length=160),
+        service_filter: str | None = Query(None, alias="service", max_length=160),
+        rule_version: str | None = Query(None, max_length=160),
+        principal: Principal = Depends(authenticate),
+    ):
+        return service.view(
+            principal, period_start, period_end, mode, as_of,
+            source=source, service=service_filter, rule_version=rule_version,
+        )
 
     @router.get("/metrics/{metric_id}/records", operation_id="list_analytics_metric_records")
     def records(
-        metric_id: str, period_start: str | None = None, period_end: str | None = None, mode: str = "module_data", as_of: str | None = None,
-        group: str | None = Query(None, max_length=200), offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100),
+        metric_id: str,
+        period_start: str | None = None,
+        period_end: str | None = None,
+        mode: str = "module_data",
+        as_of: str | None = None,
+        group: str | None = Query(None, max_length=200),
+        source: str | None = Query(None, max_length=160),
+        service_filter: str | None = Query(None, alias="service", max_length=160),
+        rule_version: str | None = Query(None, max_length=160),
+        offset: int = Query(0, ge=0),
+        limit: int = Query(20, ge=1, le=100),
         principal: Principal = Depends(authenticate),
     ):
-        return service.records(principal, metric_id, period_start, period_end, mode, as_of, group, offset, limit)
+        return service.records(
+            principal, metric_id, period_start, period_end, mode, as_of, group, offset, limit,
+            source=source, service=service_filter, rule_version=rule_version,
+        )
 
     @router.get("/service-economics", operation_id="get_analytics_service_economics")
     def economics(period_start: str | None = None, period_end: str | None = None, mode: str = "module_data", as_of: str | None = None,
@@ -53,5 +89,21 @@ def analytics_router(service: AnalyticsService, authenticate: Callable[..., Prin
         ports: dict[str, CommandPort] = Depends(improvement_ports),
     ) -> Result:
         return ImprovementHandoff(service, ports).submit(principal, payload)
+
+    @router.post("/improvements/compare", operation_id="compare_analytics_improvement")
+    def compare(
+        payload: dict,
+        principal: Principal = Depends(improvement_principal),
+        work_port: ImprovementWorkPort | None = Depends(improvement_work_port),
+    ) -> ComparisonResult:
+        return ImprovementHandoff(service, work_port=work_port).compare(principal, payload)
+
+    @router.post("/data-gaps/dispatch", operation_id="dispatch_analytics_data_gap")
+    def dispatch_data_gap(
+        payload: dict,
+        principal: Principal = Depends(improvement_principal),
+        ports: dict[str, DataGapCommandPort] = Depends(data_gap_ports),
+    ) -> Result:
+        return DataGapHandoff(service, ports).dispatch(principal, payload)
 
     return router

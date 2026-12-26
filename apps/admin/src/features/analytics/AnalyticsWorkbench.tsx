@@ -6,12 +6,12 @@ import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohort
 import { restoreDrill, SourceNavigation, useEntry, useSourceReturn, type Side, type View } from "./AnalyticsViewContext";
 import { useContext, useEffect, useLayoutEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { AnalyticsComparison, MetricRows, amount, Gaps, isAmount, labels, trusted } from "./AnalyticsComparison";
-import { AnalyticsDataGaps, PeriodHeading } from "./AnalyticsDataGaps";
+import { AnalyticsDataGaps, PeriodHeading, type DataGapPort } from "./AnalyticsDataGaps";
 import "./analytics.css";
 
 type Mode = "module_data" | "mock_reconciliation";
 export type Amount = string | null;
-export type Filters = { period_start: string; period_end: string; mode: Mode };
+export type Filters = { period_start: string; period_end: string; mode: Mode; source?: string; service?: string; rule_version?: string };
 type Period = { start: string; end: string; timezone: string; as_of: string };
 type Envelope = { period: Period; mode: Mode; metric_version: string };
 export type Summary = { state: string; value: Amount; numerator: Amount; denominator: Amount; observations: number | null; pending: number | null; gaps: string[] };
@@ -25,14 +25,23 @@ type Source = { module: string; resource: string; id: string; at: string; versio
 export type Selection = { metric: Metric; group?: string; offset: number };
 export type RecordPage = Envelope & {
   metric: string; source_version: string;
-  records: { id: string; at: string; numerator: Amount; denominator: Amount; group: string | null; state: string; sources: Source[] }[];
+  records: {
+    id: string; at: string; numerator: Amount; denominator: Amount; group: string | null; state: string; sources: Source[];
+    outcome?: string | null; context?: Record<string, string | null> | null;
+  }[];
   gaps: string[]; total: number; next_offset: number | null;
 };
-type Chain = { id: string; flows: Record<string, Amount>; costs: Record<string, Amount>; total_cost: Amount; contribution: Amount };
+type Chain = {
+  id: string; flows: Record<string, Amount>; costs: Record<string, Amount>;
+  total_cost: Amount; contribution: Amount; direct_cost?: Amount; shared_cost?: Amount;
+};
 type Economics = Envelope & {
   currency: string | null; policy_state: string; close_state: string | null; state: string; gaps: string[];
   consolidated: Record<string, Amount>; chains: Chain[];
   cost_totals: Record<string, Amount>; total_cost: Amount; contribution: Amount;
+  direct_cost?: Amount; shared_cost?: Amount;
+  customer_results?: { state: string; value: Amount; gaps: string[]; sources: Source[] };
+  forecast?: { state: string; expected_contribution: Amount; gaps: string[]; sources: Source[] };
   entries: { currency: string; kind: string; chain: string | null; amount: string; source: Source }[];
   allocations: { currency: string; category: string; source_cost: string; shares: { chain: string; amount: string; weight: number }[]; source: Source }[];
 };
@@ -150,6 +159,32 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
   for (const chain of data.chains) {
     if (differs(chain.total_cost, chainTotals.get(chain.id) ?? 0n)) {
       return mismatch(`${chainLabels[chain.id]} · 總服務成本`);
+    }
+  }
+  if (data.state === "complete" && (data.direct_cost !== undefined || data.shared_cost !== undefined)) {
+    const topDirect = costCents(data.direct_cost ?? null);
+    const topShared = costCents(data.shared_cost ?? null);
+    const topTotal = costCents(data.total_cost);
+    if (topDirect === null || topShared === null || topTotal === null || topDirect + topShared !== topTotal) {
+      return mismatch("全體 · 直接與共用成本守恆");
+    }
+    let sumDirect = 0n;
+    let sumShared = 0n;
+    for (const chain of data.chains) {
+      if (chain.direct_cost !== undefined || chain.shared_cost !== undefined) {
+        const d = costCents(chain.direct_cost ?? null);
+        const s = costCents(chain.shared_cost ?? null);
+        const t = costCents(chain.total_cost);
+        if (d === null || s === null || t === null || d + s !== t) {
+          return mismatch(`${chainLabels[chain.id]} · 直接與共用成本守恆`);
+        }
+        sumDirect += d;
+        sumShared += s;
+      }
+    }
+    if (data.chains.some(c => c.direct_cost !== undefined || c.shared_cost !== undefined) &&
+        (sumDirect !== topDirect || sumShared !== topShared)) {
+      return mismatch("三鏈合計 · 直接與共用成本守恆");
     }
   }
   // An invalid aggregate blocks the cost summary but does not invalidate independent chain amounts.
@@ -345,8 +380,28 @@ function initialFilters(): Filters {
   };
 }
 
+const outcomeLabels: Record<string, string> = {
+  converted: "已轉換", refunded: "核准後退款", declined: "拒絕", unreachable: "未接通",
+  application_failed: "申辦失敗", uncontacted: "未接觸", contacted: "已聯絡",
+  lost: "到期未續約流失", renewed: "已續約", renewed_at_list_price: "原價續約", renewed_discounted: "折價續約",
+  complaint: "客訴案件", non_complaint: "非客訴案件",
+  first_contact_resolved: "一次解決", reopened: "已重開",
+  owed: "待履約", fulfilled: "已履約",
+  retained: "留存", churned: "流失",
+};
+const contextLabels: Record<string, string> = {
+  owner_id: "負責人", signal_id: "需求訊號", condition: "條件", segment: "客群",
+  offer_version: "報價版本", list_price_amount: "原價", price_basis: "價格基準",
+  category: "類別", case_state: "案件狀態", obligation_id: "義務識別碼", cycle_id: "週期",
+  window_days: "觀察天數", feature_code: "服務代碼",
+};
+
 function apiPath(path: string, filters: Filters, options: Record<string, string> = {}) {
-  return "/api/v1/analytics/" + path + "?" + new URLSearchParams({ ...filters, ...options });
+  const params = new URLSearchParams({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode, ...options });
+  if (filters.source?.trim()) params.set("source", filters.source.trim());
+  if (filters.service?.trim()) params.set("service", filters.service.trim());
+  if (filters.rule_version?.trim()) params.set("rule_version", filters.rule_version.trim());
+  return "/api/v1/analytics/" + path + "?" + params;
 }
 
 function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: number, validate: (value: T) => string | null, scope?: Metrics | Selection): Load<T> {
@@ -424,6 +479,7 @@ function useDrill(fetcher: typeof fetch, filters: Filters, envelope: Metrics | u
 function DrillRecords({ result, onRetry, selected, onSelect }: {
   result: Load<RecordPage>; onRetry: () => void; selected: Selection; onSelect: (selection: Selection | null) => void;
 }) {
+  const hasDetails = result.kind === "ready" && result.value.records.some(r => r.outcome != null || r.context != null);
   return <section className="analytics-drill" aria-label="指標來源紀錄">
     <h4>{selected.metric.title}來源紀錄{selected.group && " · " + selected.group}</h4>
     <button type="button" onClick={() => onSelect(null)}>收合來源紀錄</button>
@@ -432,10 +488,18 @@ function DrillRecords({ result, onRetry, selected, onSelect }: {
       <Gaps gaps={result.value.gaps} />
       {result.value.total === 0 ? <p>這個期間沒有可檢視的來源紀錄。</p> :
         <div className="analytics-table"><table>
-          <thead><tr><th scope="col">時間</th><th scope="col">狀態</th><th scope="col">分子 / 分母</th><th scope="col">來源識別、時間、版本</th></tr></thead>
+          <thead><tr><th scope="col">時間</th><th scope="col">狀態</th><th scope="col">分子 / 分母</th>
+            {hasDetails && <th scope="col">結果與上下文</th>}
+            <th scope="col">來源識別、時間、版本</th></tr></thead>
           <tbody>{result.value.records.map((record) => <tr key={record.id}>
             <td>{time.format(new Date(record.at))}</td><td>{labels[record.state] ?? record.state}</td>
             <td>{amount(record.numerator)} / {amount(record.denominator)}</td>
+            {hasDetails && <td>
+              {record.outcome && <strong>{outcomeLabels[record.outcome] ?? record.outcome}</strong>}
+              {record.context && <small>{Object.entries(record.context)
+                .filter(([, value]) => value != null && value !== "")
+                .map(([key, value]) => `${contextLabels[key] ?? key}: ${value}`).join(" · ")}</small>}
+            </td>}
             <td><ul>{record.sources.map((source) => <li key={sourceKey(source)}><SourceRef source={source} record={record.id} /></li>)}</ul></td>
           </tr>)}</tbody>
         </table></div>}
@@ -481,9 +545,10 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
   const data = result.value;
   const { state, contributions, status } = economics;
   const ledgerVerified = ledgerCurrencyMatches(data);
+  const hasSplit = data.direct_cost !== undefined || data.shared_cost !== undefined;
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
-    <p>幣別 {data.currency?.trim() || "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {status}</p>
+    <p>幣別 {data.currency?.trim() || "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state === "approved" ? "已核定" : data.policy_state} · {status}</p>
     <Gaps gaps={data.gaps} />
     <div className="analytics-table"><table>
       <thead><tr><th scope="col">項目</th><th scope="col">全體</th>
@@ -497,12 +562,30 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
           <th scope="row">{label}</th><td>{amount(trusted(state, data.cost_totals[key]))}</td>
           {data.chains.map((chain, index) => <td key={index}>{amount(trusted(state, chain.costs[key]))}</td>)}
         </tr>)}
+        {hasSplit && <>
+          <tr><th scope="row">直接成本</th><td>{amount(trusted(state, data.direct_cost ?? null))}</td>
+            {data.chains.map((chain, index) => <td key={index}>{amount(trusted(state, chain.direct_cost ?? null))}</td>)}</tr>
+          <tr><th scope="row">共同分攤成本</th><td>{amount(trusted(state, data.shared_cost ?? null))}</td>
+            {data.chains.map((chain, index) => <td key={index}>{amount(trusted(state, chain.shared_cost ?? null))}</td>)}</tr>
+        </>}
         <tr><th scope="row">總服務成本</th><td>{amount(trusted(state, data.total_cost))}</td>
           {data.chains.map((chain, index) => <td key={index}>{amount(trusted(state, chain.total_cost))}</td>)}</tr>
         <tr><th scope="row">服務貢獻</th>
           {contributions.map(({ value }, index) => <td key={index}>{value ?? labels.unavailable}</td>)}</tr>
       </tbody>
     </table></div>
+    {data.customer_results && <section className="analytics-subsection" aria-label="客戶授權實績">
+      <h4>客戶授權實績（不得以模型池績效代替）</h4>
+      <p>{data.customer_results.state === "complete" ? amount(data.customer_results.value, "TWD") : "不可計算（未知）"}</p>
+      <Gaps gaps={data.customer_results.gaps} />
+      {data.customer_results.sources.length > 0 && <ul>{data.customer_results.sources.map(src => <li key={sourceKey(src)}><SourceRef source={src} /></li>)}</ul>}
+    </section>}
+    {data.forecast && <section className="analytics-subsection" aria-label="獨立預測">
+      <h4>獨立預測（與已實現分開）</h4>
+      <p>{data.forecast.state === "complete" ? amount(data.forecast.expected_contribution, "TWD") : "不可計算（未知）"}</p>
+      <Gaps gaps={data.forecast.gaps} />
+      {data.forecast.sources.length > 0 && <ul>{data.forecast.sources.map(src => <li key={sourceKey(src)}><SourceRef source={src} /></li>)}</ul>}
+    </section>}
     <details><summary>財務紀錄與分攤依據</summary>
       {data.entries.length === 0 ? <p>沒有可用財務紀錄。</p> : <ul>{data.entries.map((entry) => <li key={entry.kind + entry.source.id}>
         {flowLabels[entry.kind]} {entry.chain ? chainLabels[entry.chain] : "待歸屬"} {amount(entry.amount)} {entry.currency.trim() || "幣別待確認"} · <SourceRef source={entry.source} />
@@ -583,9 +666,10 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
       };
     }),
   };
+  const policyState = economicsResult.kind === "ready" ? economicsResult.value.policy_state : undefined;
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
   return {
-    economics, result, column: display && { data: display, costs, onSelect: setSelection },
+    economics, result, column: display && { data: display, costs, policyState, onSelect: setSelection },
     selection: showDrill, setSelection, drill, conflict, costs, economicsResult,
     retryEconomics: () => setEconRetry(n => n + 1),
   };
@@ -616,7 +700,9 @@ function layoutSettled(period: PeriodResult) {
     (!period.column?.data.can_view_economics || period.economicsResult.kind !== "loading");
 }
 
-function Results({ fetcher, query, reload, saved, improvementPort }: { improvementPort?: ImprovementPort; saved: View; fetcher: typeof fetch; query: Query; reload: () => void }) {
+function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort }: {
+  improvementPort?: ImprovementPort; dataGapPort?: DataGapPort; saved: View; fetcher: typeof fetch; query: Query; reload: () => void;
+}) {
   const [filter, setFilter] = useState(saved.filter);
   const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
   const current = analysis.column;
@@ -652,7 +738,7 @@ function Results({ fetcher, query, reload, saved, improvementPort }: { improveme
       setFilter(allCohorts);
     }
   }, [analysis.result, baseline.result, current, filter, query, saved, view]);
-  const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} />;
+  const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} dataGapPort={dataGapPort} />;
   if (!current) return <>
     {gaps}
     {query.baseline && analysis.result.kind === "error" && <p>不可比 · 分析期間無法取得資料。</p>}
@@ -695,7 +781,9 @@ function validRange({ period_start, period_end }: Filters) {
 
 type QueryDraft = { analysis: Filters; baseStart: string; baseEnd: string };
 
-export function AnalyticsWorkbench({ fetcher, improvementPort }: { fetcher: typeof fetch; improvementPort?: ImprovementPort }) {
+export function AnalyticsWorkbench({ fetcher, improvementPort, dataGapPort }: {
+  fetcher: typeof fetch; improvementPort?: ImprovementPort; dataGapPort?: DataGapPort;
+}) {
   const { view: saved, draft: edits, saveDraft } = useEntry(fetcher, () => ({ analysis: initialFilters() }));
   // Empty fields are intentional edits. Only fall back to the applied query as a whole.
   const fields: QueryDraft = edits ? JSON.parse(edits) : {
@@ -747,12 +835,18 @@ export function AnalyticsWorkbench({ fetcher, improvementPort }: { fetcher: type
         onChange={event => edit({ baseStart: event.target.value })} /></label>
       <label>基準迄日（不含）<input type="date" value={baseEnd} required={comparing} aria-describedby="analytics-range"
         onChange={event => edit({ baseEnd: event.target.value })} /></label>
+      <label>來源代碼<input type="text" name="source_filter" placeholder="例如 S01" value={draft.source ?? ""}
+        onChange={event => edit({ analysis: { ...draft, source: event.target.value || undefined } })} /></label>
+      <label>服務鏈<input type="text" name="service_filter" placeholder="例如 standard_advisory" value={draft.service ?? ""}
+        onChange={event => edit({ analysis: { ...draft, service: event.target.value || undefined } })} /></label>
+      <label>規則版本<input type="text" name="rule_version_filter" placeholder="例如 S01@1.1" value={draft.rule_version ?? ""}
+        onChange={event => edit({ analysis: { ...draft, rule_version: event.target.value || undefined } })} /></label>
       <button type="submit">{comparing ? "比較同口徑群組" : "套用"}</button>
       {comparing && <button type="button" onClick={() => edit({ baseStart: "", baseEnd: "" })}>清除基準</button>}
     </form>
     <p id="analytics-range" role={error ? "alert" : undefined}>
       {error || "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。"}
     </p>
-    {!edits && <Results improvementPort={improvementPort} saved={saved} key={generation} query={saved.query} fetcher={fetcher} reload={reload} />}
+    {!edits && <Results improvementPort={improvementPort} dataGapPort={dataGapPort} saved={saved} key={generation} query={saved.query} fetcher={fetcher} reload={reload} />}
   </section>;
 }

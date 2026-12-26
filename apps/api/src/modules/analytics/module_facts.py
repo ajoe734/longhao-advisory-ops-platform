@@ -6,7 +6,7 @@ import math
 import threading
 from collections import OrderedDict, defaultdict
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Callable
 from uuid import UUID
@@ -15,7 +15,9 @@ from longhao_platform.types import Principal
 
 from .cost_statement_port import CostStatementPort, SyntheticWorldCostStatementPort, matches
 from .domain import (
-    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence,
+    CHAINS, DEFAULT_POLICY, DELIVERY, FINANCE, TAIPEI, ZERO,
+    AnalyticsPolicy, CostStatement, CustomerResultPort, CustomerResultSnapshot,
+    Dataset, EconomyInput, Evidence, ForecastPort, ForecastSnapshot,
     LedgerRow, Period, Sample, local_date_time,
 )
 
@@ -23,23 +25,36 @@ from .portfolio import decisions, matching
 
 SERVICE_CHAIN = {
     "model_signal_subscription": "online_model",
+    "online": "online_model",
     "STANDARD_ADVISORY": "standard_advisory",
+    "standard": "standard_advisory",
     "GUIDED_ADVISORY": "guided_member",
     "dedicated_member_portfolio": "guided_member",
+    "guided": "guided_member",
 }
 
+FORBIDDEN_CUSTOMER_RESULT_MODULES = frozenset({"PANTHEON", "CATALOG", "MODEL_POOL"})
+FORBIDDEN_CUSTOMER_RESULT_RESOURCES = frozenset({"model_pool", "pool_performance", "catalog_snapshot"})
 
-def invoice_chain(line):
+
+def _service_chain_for(service_code: str | None, total_amount: Decimal | None = None) -> str | None:
+    if not service_code:
+        return None
     # CRM's demo online offer and the standard UC04 plan share a service
     # code. Require the fixed quote to disambiguate those two synthetic terms.
-    if line.service_code == "RESEARCH_ACCESS":
+    if service_code == "RESEARCH_ACCESS":
+        if total_amount is None:
+            return None
         from modules.crm.synthetic_sources import OFFERS
         from modules.subscriptions.service import PLANS
 
-        total = line.untaxed_amount + line.tax_amount
         return {Decimal(OFFERS["online"].amount): "online_model",
-                Decimal(PLANS["standard_member"].amount): "standard_advisory"}.get(total)
-    return SERVICE_CHAIN.get(line.service_code)
+                Decimal(PLANS["standard_member"].amount): "standard_advisory"}.get(total_amount)
+    return SERVICE_CHAIN.get(service_code)
+
+
+def invoice_chain(line):
+    return _service_chain_for(line.service_code, line.untaxed_amount + line.tax_amount)
 
 
 MISSING = {
@@ -164,13 +179,14 @@ def _expiring_entitlements(state, tenant, period):
     return expiring, versions
 
 
-def _prior_renewal_version(state, tenant, win, events):
+def _prior_conversion_version(state, tenant, win, events, *, expected_kind: str | None = None):
     # M10 mutates the conversion in place. A refund increments the approved
     # version once, leaving decision_at and the converted opportunity intact.
     opportunity = state.opportunities.get((tenant, win.opportunity_id))
     if (win.version < 3 or state.conversions.get((tenant, win.id)) is not win
             or not opportunity or opportunity.tenant_id != tenant or opportunity.id != win.opportunity_id
-            or opportunity.customer_id != win.customer_id or opportunity.kind != "renewal"
+            or opportunity.customer_id != win.customer_id
+            or (expected_kind is not None and opportunity.kind != expected_kind)
             or opportunity.status != "converted" or opportunity.converted_at != win.decision_at
             or state.conversion_by_contract_service.get((tenant, win.contract_service_id)) != win.id):
         return None
@@ -275,9 +291,21 @@ class ModuleFacts:
     # still capping total memory.
     _FINGERPRINT_LIMIT = _SNAPSHOT_CACHE_LIMIT * 64
 
-    def __init__(self, world: Callable[[], Any], store=None, cost_statement_source: CostStatementPort | None = None):
+    def __init__(
+        self,
+        world: Callable[[], Any],
+        store=None,
+        cost_statement_source: CostStatementPort | None = None,
+        *,
+        policy: AnalyticsPolicy = DEFAULT_POLICY,
+        customer_result_source: CustomerResultPort | None = None,
+        forecast_source: ForecastPort | None = None,
+    ):
         self.store = store
         self.world = world
+        self.policy = policy
+        self.customer_result_source = customer_result_source
+        self.forecast_source = forecast_source
         # No production M14 cost-statement provider is wired in yet (see
         # README.md), and there is no implicit default. A caller that wants
         # the dev/test-only SyntheticWorldCostStatementPort must construct
@@ -409,7 +437,16 @@ class ModuleFacts:
             if entitlements is None:
                 return self._absent("M02")
             return self._read(tenant, "M10", lambda state: self._renewal(
-                state, tenant, period, entitlements)) or self._absent("M10")
+                state, tenant, period, entitlements, self.policy)) or self._absent("M10")
+        if identifier == "retention_rate":
+            return self._read(tenant, "M02", lambda state: self._retention(
+                state, tenant, period, self.policy)) or self._absent("M02")
+        if identifier == "complaint_rate":
+            return self._read(tenant, "M13", lambda state: self._complaints(state, tenant, period)) or self._absent("M13")
+        if identifier == "first_contact_resolution_rate":
+            return self._read(tenant, "M13", lambda state: self._first_contact_resolution(state, tenant, period)) or self._absent("M13")
+        if identifier == "obligation_completion_rate":
+            return self._read(tenant, "M13", lambda state: self._obligations(state, tenant, period)) or self._absent("M13")
         if identifier in {"same_source_upgrade_rate", "rule_conversion_rate"}:
             return self._read(tenant, "M10", lambda state: self._crm(state, tenant, identifier, period)) or self._absent("M10")
         if identifier == "service_cost_per_customer":
@@ -608,9 +645,25 @@ class ModuleFacts:
         # M10 assigns all valid candidates. Exclusions and raw leads are not
         # opportunities. S05 alone cannot establish the full expiry cohort.
         wins = defaultdict(list)
+        reversed_wins = defaultdict(list)
+        historical = set()
         for decision in scoped(state.conversions, tenant):
-            if decision.decision_status == "approved" and decision.decision_at:
+            if not decision.decision_at or decision.decision_at > period.as_of:
+                continue
+            if decision.decision_status == "approved":
                 wins[decision.opportunity_id].append(decision)
+            elif decision.decision_status == "reversed":
+                if period.as_of < decision.updated_at:
+                    historical.add(decision.id)
+                    wins[decision.opportunity_id].append(decision)
+                else:
+                    reversed_wins[decision.opportunity_id].append(decision)
+        events = defaultdict(list)
+        if historical:
+            for event in scoped(state.outbox, tenant):
+                if (event.event_type == "crm.conversion_decided" and event.aggregate_type == "conversion"
+                        and event.aggregate_id in historical):
+                    events[event.aggregate_id, event.aggregate_version].append(event)
         rows, gaps = [], set()
         for (owner, key), assignment in state.source_assignments.items():
             at = assignment.assigned_at
@@ -639,19 +692,61 @@ class ModuleFacts:
             if len(group) > 200:
                 gaps.add("來源分層超過可查詢長度。")
                 continue
-            refs = [Evidence("M10", "source_generation", run.id, at, f"{source}@{number}.{rule.revision}"),
-                    Evidence("M10", "source_assignment", key, at, assignment.offer.version)]
+            rule_version = f"{source}@{number}.{rule.revision}"
+            refs = [Evidence("M10", "source_generation", run.id, at, rule_version),
+                    Evidence("M10", "source_assignment", key, at, assignment.offer.version,
+                             link=f"/crm/opportunities/{key}", link_roles=frozenset({"sales_supervisor"}))]
             mature = assignment.mature_at <= period.as_of
-            approved = [row for row in wins[key] if row.customer_id == signal.customer_id
-                        and at <= row.decision_at <= min(period.as_of, assignment.mature_at)]
-            refs.extend(record("M10", "approved_conversion", row, row.decision_at) for row in approved)
-            rows.append(Sample(key, at, Decimal(int(mature and bool(approved))), Decimal(int(mature)),
-                               tuple(refs), group, "observed" if mature else "pending",
-                               minimum_sample=rule.settings.minimum_sample))
+            approved_refs = []
+            for row in wins[key]:
+                if not (row.customer_id == signal.customer_id
+                        and at <= row.decision_at <= min(period.as_of, assignment.mature_at)):
+                    continue
+                version = row.version
+                if row.decision_status == "reversed":
+                    version = _prior_conversion_version(state, tenant, row, events)
+                    if version is None:
+                        gaps.add("無法核對截止時的轉換核准與沖回證據，無法比較。")
+                        continue
+                approved_refs.append(Evidence("M10", "approved_conversion", row.id, row.decision_at, str(version)))
+            refs.extend(sorted(approved_refs, key=lambda ref: ref.id))
+            has_refund = any(
+                row.customer_id == signal.customer_id and at <= row.decision_at <= period.as_of
+                and row.updated_at <= period.as_of
+                for row in reversed_wins[key]
+            )
+            if approved_refs:
+                outcome = "converted"
+            elif has_refund:
+                outcome = "refunded"
+            elif (assignment.failure_reason in {"declined", "application_failed"}
+                  and (assignment.failed_at is None or assignment.failed_at <= period.as_of)):
+                outcome = assignment.failure_reason
+            elif (assignment.outcome in {"declined", "application_failed"}
+                  and (assignment.failed_at is None or assignment.failed_at <= period.as_of)):
+                outcome = assignment.outcome
+            elif assignment.outcome in {"unreachable", "contacted"}:
+                outcome = assignment.outcome
+            else:
+                outcome = "uncontacted"
+            chain = _service_chain_for(assignment.offer.service_code, Decimal(assignment.offer.amount))
+            context = {
+                "owner_id": assignment.owner_id,
+                "signal_id": signal.id,
+                "condition": signal.condition,
+                "segment": signal.segment,
+            }
+            rows.append(Sample(
+                key, at, Decimal(int(mature and bool(approved_refs))), Decimal(int(mature)),
+                tuple(refs), group, "observed" if mature else "pending",
+                minimum_sample=rule.settings.minimum_sample,
+                outcome=outcome, context=context,
+                source_code=source, service_chain=chain, rule_version=rule_version,
+            ))
         return Dataset("m10-source-generation-v1", tuple(rows), tuple(sorted(gaps)))
 
     @staticmethod
-    def _renewal(state, tenant, period, entitlements):
+    def _renewal(state, tenant, period, entitlements, policy: AnalyticsPolicy = DEFAULT_POLICY):
         # S05 is the eligibility decision, not the population. Count the
         # expiring M02 entitlement even when no salesperson received a lead.
         expiring, versions = entitlements
@@ -713,6 +808,7 @@ class ModuleFacts:
             assigned = [row for row in rows if row.reason == "assigned" and row.opportunity_id]
             original = assigned[0] if len(assigned) == 1 else None
             outcomes = set()
+            chosen_row = None
             for row in sorted(rows, key=lambda r: r.signal.id):
                 run = state.source_generations[tenant, row.generation_id]
                 refs.append(Evidence("M10", "source_generation", run.id, run.generated_at, str(run.rule_number)))
@@ -720,6 +816,7 @@ class ModuleFacts:
                 if original and _renewal_replay(state, tenant, original, row):
                     # Keep both references. Only the assignment owns the conversion window.
                     continue
+                chosen_row = row
                 wins = []
                 for win in conversions.get(row.opportunity_id, ()):
                     if (not row.opportunity_id or win.customer_id != item.customer_id
@@ -727,7 +824,7 @@ class ModuleFacts:
                         continue
                     version = win.version
                     if win.decision_status == "reversed":
-                        version = _prior_renewal_version(state, tenant, win, events)
+                        version = _prior_conversion_version(state, tenant, win, events, expected_kind="renewal")
                         if version is None:
                             gaps.add("無法核對截止時的續約核准與沖回證據，無法比較。")
                             continue
@@ -740,11 +837,150 @@ class ModuleFacts:
                 gaps.add("同一到期權益的 S05 可續約判定衝突，無法比較。")
                 samples.append(Sample(item.id, at, ZERO, ZERO, evidence, "S05 判定衝突", "diagnostic"))
                 continue
-            (number, eligible, restricted, _, renewed), = outcomes
+            (number, eligible, restricted, opp_id, renewed), = outcomes
             if eligible and not restricted:
                 group = f"{item.feature_code}／{at.astimezone(TAIPEI):%Y-%m}／S05@{number}"
-                samples.append(Sample(item.id, at, Decimal(int(renewed)), Decimal(1), evidence, group))
+                rule = state.source_rules.get((tenant, "S05", number))
+                min_sample = 0
+                if policy.renewal_minimum_sample_scope == "all_expiring":
+                    if rule and rule.status == "approved":
+                        min_sample = rule.settings.minimum_sample
+                    elif policy.renewal_missing_rule_behavior == "fail_closed":
+                        gaps.add("到期續約缺少已核准 S05 規則門檻設定，無法比較。")
+                elif policy.renewal_minimum_sample_scope == "assigned_only" and opp_id is not None:
+                    if rule and rule.status == "approved":
+                        min_sample = rule.settings.minimum_sample
+                    elif policy.renewal_missing_rule_behavior == "fail_closed":
+                        gaps.add("到期續約缺少已核准 S05 規則門檻設定，無法比較。")
+                assignment = state.source_assignments.get((tenant, opp_id)) if opp_id else None
+                offer = (chosen_row.offer if chosen_row else None) or (assignment.offer if assignment else None)
+                if not renewed:
+                    outcome = "lost"
+                elif policy.renewal_list_price_reference == "offer_amount" and offer is not None:
+                    outcome = "renewed_at_list_price"
+                else:
+                    outcome = "renewed"
+                context = {
+                    "owner_id": assignment.owner_id if assignment else None,
+                    "signal_id": chosen_row.signal.id if chosen_row else None,
+                    "condition": chosen_row.signal.condition if chosen_row else None,
+                    "segment": chosen_row.signal.segment if chosen_row else None,
+                    "offer_version": offer.version if offer else None,
+                    "list_price_amount": offer.amount if offer else None,
+                    "price_basis": policy.renewal_list_price_reference if offer else "unconfigured",
+                }
+                rule_version = f"S05@{number}.{rule.revision}" if rule else f"S05@{number}"
+                samples.append(Sample(
+                    item.id, at, Decimal(int(renewed)), Decimal(1), evidence, group,
+                    minimum_sample=min_sample, outcome=outcome, context=context,
+                    source_code="S05", service_chain=_service_chain_for(item.feature_code),
+                    rule_version=rule_version,
+                ))
         return Dataset("m02/m10-expiry-s05-v2", tuple(samples), tuple(sorted(gaps)))
+
+    @staticmethod
+    def _complaints(state, tenant, period):
+        rows = []
+        for item in scoped(state.cases, tenant):
+            if item.created_at > period.as_of or not period.contains(item.created_at):
+                continue
+            is_complaint = item.category == "complaint"
+            ref = record("M13", "service_case", item, link=f"/support/{item.id}", roles=frozenset({"service_supervisor"}))
+            rows.append(Sample(
+                item.id, item.created_at, Decimal(int(is_complaint)), Decimal(1), (ref,),
+                outcome="complaint" if is_complaint else "non_complaint",
+                context={"category": item.category, "case_state": item.status},
+            ))
+        return Dataset("m13-service-cases-v1", tuple(rows))
+
+    @staticmethod
+    def _first_contact_resolution(state, tenant, period):
+        reopens = defaultdict(list)
+        first_resolved = {}
+        for ev in scoped(state.sla_events, tenant):
+            if ev.occurred_at > period.as_of:
+                continue
+            if ev.action == "reopened":
+                reopens[ev.case_id].append(ev)
+            elif ev.action in {"met", "breached"}:
+                prior = first_resolved.get(ev.case_id)
+                if prior is None or ev.occurred_at < prior:
+                    first_resolved[ev.case_id] = ev.occurred_at
+        rows = []
+        for item in scoped(state.cases, tenant):
+            resolved_at = first_resolved.get(item.id) or item.resolved_at
+            if item.created_at > period.as_of or not resolved_at or not period.contains(resolved_at):
+                continue
+            case_reopens = sorted(reopens.get(item.id, ()), key=lambda ev: (ev.occurred_at, ev.id))
+            reopened = bool(case_reopens) or (item.status == "reopened" and item.updated_at <= period.as_of)
+            refs = [record("M13", "service_case", item, link=f"/support/{item.id}", roles=frozenset({"service_supervisor"}))]
+            if case_reopens:
+                ev = case_reopens[0]
+                refs.append(Evidence("M13", "service_case_reopen", ev.id, ev.occurred_at, str(ev.version)))
+            rows.append(Sample(
+                item.id, resolved_at, Decimal(int(not reopened)), Decimal(1), tuple(refs),
+                outcome="reopened" if reopened else "first_contact_resolved",
+                context={"category": item.category, "case_state": item.status},
+            ))
+        return Dataset("m13-fcr-reopen-v1", tuple(rows))
+
+    @staticmethod
+    def _obligations(state, tenant, period):
+        fulfillments = defaultdict(list)
+        for item in scoped(state.fulfillments, tenant):
+            if item.occurred_at <= period.as_of and item.recorded_at <= period.as_of:
+                fulfillments[item.case_id].append(item)
+        rows = []
+        for case in scoped(state.cases, tenant):
+            if case.created_at > period.as_of or case.annual_review is None:
+                continue
+            due = case.annual_review.current.due_at
+            if not period.contains(due):
+                continue
+            refs = [record("M13", "service_case", case, link=f"/support/{case.id}", roles=frozenset({"service_supervisor"}))]
+            matched = sorted(fulfillments.get(case.id, ()), key=lambda f: (f.occurred_at, f.id))
+            if matched:
+                done = matched[0]
+                refs.append(Evidence("M13", "service_fulfillment", done.id, done.recorded_at, str(done.version)))
+                rows.append(Sample(
+                    case.id, due, Decimal(1), Decimal(1), tuple(refs),
+                    outcome="fulfilled",
+                    context={"obligation_id": case.annual_review.current.obligation_id, "cycle_id": case.annual_review.current.cycle_id},
+                ))
+            else:
+                rows.append(Sample(
+                    case.id, due, ZERO, Decimal(1), tuple(refs),
+                    outcome="owed",
+                    context={"obligation_id": case.annual_review.current.obligation_id, "cycle_id": case.annual_review.current.cycle_id},
+                ))
+        return Dataset("m13-annual-obligations-v1", tuple(rows))
+
+    @staticmethod
+    def _retention(state, tenant, period, policy: AnalyticsPolicy = DEFAULT_POLICY):
+        window = timedelta(days=policy.retention_window_days)
+        rows = []
+        for item in scoped(state.entitlements, tenant):
+            if not item.payment_condition_ref or item.created_at > period.as_of:
+                continue
+            milestone = item.valid_from + window
+            if not period.contains(milestone):
+                continue
+            contract = state.contracts.get((tenant, item.contract_id))
+            term_at = (contract.terminated_at or contract.termination_effective_at) if contract else None
+            terminated = bool(term_at and term_at <= milestone and term_at <= period.as_of)
+            inactive = item.status in {"revoked", "suspended"} and item.updated_at <= milestone and item.updated_at <= period.as_of
+            expired = item.valid_until < milestone
+            retained = not (terminated or inactive or expired)
+            group = f"{item.feature_code}／{milestone.astimezone(TAIPEI):%Y-%m}／retention-{policy.retention_window_days}d"
+            ref = Evidence("M02", "entitlement", item.id, item.valid_from, str(item.version))
+            rows.append(Sample(
+                item.id, milestone, Decimal(int(retained)), Decimal(1), (ref,), group,
+                outcome="retained" if retained else "churned",
+                context={"window_days": str(policy.retention_window_days), "feature_code": item.feature_code},
+                service_chain=_service_chain_for(item.feature_code),
+            ))
+        gaps = () if policy.retention_policy_approved else ("留存母體與觀察期政策尚未核定，不可比較。",)
+        return Dataset(f"m02-retention-{policy.retention_window_days}d-v1", tuple(rows), gaps)
 
     @staticmethod
     def _service_cost(state, tenant, period):
@@ -984,13 +1220,72 @@ class ModuleFacts:
             refs = tuple(members[chain].values()) + tuple(c.evidence for c, split in splits if chain in split)
             amount = sum((split.get(chain, ZERO) for _, split in splits), ZERO)
             samples.append(Sample(chain, max(local_date_time(period.start), min(c.at for c in costs)),
-                                  amount, Decimal(len(members[chain])), refs, chain, detail_roles=FINANCE))
+                                  amount, Decimal(len(members[chain])), refs, chain, detail_roles=FINANCE,
+                                  service_chain=chain))
         return Dataset(version, tuple(samples))
+
+    def _read_customer_results(self, tenant: str, period: Period) -> CustomerResultSnapshot:
+        purpose = "internal_business_analysis"
+        default_gap = ("尚未接通獲授權的客戶實績來源，不得以模型池績效代替。",)
+        if self.customer_result_source is None:
+            return CustomerResultSnapshot(tenant, period.start, period.end, period.as_of, purpose, "unavailable", None, None, (), default_gap)
+        try:
+            snap = self.customer_result_source.read(tenant, period, purpose)
+        except Exception:
+            return CustomerResultSnapshot(tenant, period.start, period.end, period.as_of, purpose, "unavailable", None, None, (), ("客戶實績來源暫不可用。",))
+        if not isinstance(snap, CustomerResultSnapshot):
+            return CustomerResultSnapshot(tenant, period.start, period.end, period.as_of, purpose, "unavailable", None, None, (), default_gap)
+        try:
+            timely = snap.recorded_at <= period.as_of
+        except TypeError:
+            timely = False
+        if (snap.tenant != tenant or (snap.start, snap.end) != (period.start, period.end)
+                or not timely or snap.purpose != purpose):
+            return CustomerResultSnapshot(tenant, period.start, period.end, period.as_of, purpose, "unavailable", None, None, (), ("客戶實績來源租戶、期間或用途不符。",))
+        if snap.state != "complete":
+            return CustomerResultSnapshot(tenant, period.start, period.end, snap.recorded_at, purpose, "unavailable", None, None, (), snap.gaps or default_gap)
+        if any(
+            ref.module.upper() in FORBIDDEN_CUSTOMER_RESULT_MODULES
+            or ref.resource in FORBIDDEN_CUSTOMER_RESULT_RESOURCES
+            for ref in snap.sources
+        ):
+            return CustomerResultSnapshot(tenant, period.start, period.end, snap.recorded_at, purpose, "unavailable", None, None, (), ("不得以模型池績效充當客戶已實現實績。",))
+        if (snap.value is None or not snap.currency or not snap.sources
+                or any(not isinstance(ref.version, str) or not ref.version.strip() or ref.at.utcoffset() is None or ref.at > period.as_of for ref in snap.sources)):
+            return CustomerResultSnapshot(tenant, period.start, period.end, snap.recorded_at, purpose, "unavailable", None, None, (), ("客戶實績缺少數值、幣別或截止前有效證據。",))
+        return snap
+
+    def _read_forecast(self, tenant: str, period: Period) -> ForecastSnapshot:
+        default_gap = ("尚未接通獨立預測來源，已實現數字不受影響。",)
+        if self.forecast_source is None:
+            return ForecastSnapshot(tenant, period.start, period.end, period.as_of, "unavailable", None, None, (), default_gap)
+        try:
+            snap = self.forecast_source.read(tenant, period)
+        except Exception:
+            return ForecastSnapshot(tenant, period.start, period.end, period.as_of, "unavailable", None, None, (), ("預測來源暫不可用，已實現數字不受影響。",))
+        if not isinstance(snap, ForecastSnapshot):
+            return ForecastSnapshot(tenant, period.start, period.end, period.as_of, "unavailable", None, None, (), default_gap)
+        try:
+            timely = snap.recorded_at <= period.as_of
+        except TypeError:
+            timely = False
+        if snap.tenant != tenant or (snap.start, snap.end) != (period.start, period.end) or not timely:
+            return ForecastSnapshot(tenant, period.start, period.end, period.as_of, "unavailable", None, None, (), ("預測來源租戶、期間或快照時間不符。",))
+        if snap.state != "complete":
+            return ForecastSnapshot(tenant, period.start, period.end, snap.recorded_at, "unavailable", None, None, (), snap.gaps or default_gap)
+        if (snap.expected_contribution is None or not snap.currency or not snap.sources
+                or any(not isinstance(ref.version, str) or not ref.version.strip() or ref.at.utcoffset() is None or ref.at > period.as_of for ref in snap.sources)):
+            return ForecastSnapshot(tenant, period.start, period.end, snap.recorded_at, "unavailable", None, None, (), ("預測來源缺少數值、幣別或截止前有效證據。",))
+        return snap
 
     def economy(self, tenant: str, period: Period) -> EconomyInput:
         statement = self._statement(tenant, period)
+        customer_results = self._read_customer_results(tenant, period)
+        forecast = self._read_forecast(tenant, period)
         result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement, self.policy_approved))
-        return result if result is not None else EconomyInput((), (), ("M14 財務來源尚未提供。",), frozenset())
+        if result is None:
+            return EconomyInput((), (), ("M14 財務來源尚未提供。",), frozenset(), None, customer_results, forecast)
+        return replace(result, customer_results=customer_results, forecast=forecast)
 
     @staticmethod
     def _ledger(state, tenant, period, statement, policy_approved):
@@ -1000,6 +1295,7 @@ class ModuleFacts:
         # gate economics relies on -- no separate policy check here.
         gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement, policy_approved).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
         invoices = {}
+        invoice_lines = {}
         services = {}
         payments = {}
         # Provider timestamps may be backdated. Only the committed outbox
@@ -1016,6 +1312,7 @@ class ModuleFacts:
                 if services.setdefault(key, chain) != chain:
                     gaps.append("契約服務對應多條服務鏈。")
                     services[key] = None
+                invoice_lines[line.id] = chain
                 chains.add(chain)
             invoices[(invoice.id, invoice.customer_id)] = next(iter(chains)) if len(chains) == 1 else None
         for item in scoped(state.invoices, tenant):
@@ -1034,7 +1331,9 @@ class ModuleFacts:
                 ref = record("M14", "settlement", item, item.settled_at)
                 rows.append(LedgerRow("settled", item.id, item.settled_at, item.net_amount, item.currency, ref, payments.get(item.payment_id)))
                 rows.append(LedgerRow("psp_fee", item.id, item.settled_at, item.fee_amount, item.currency, ref, payments.get(item.payment_id)))
+        recognitions_by_id = {}
         for item in scoped(state.revenue_recognitions, tenant):
+            recognitions_by_id[item.id] = item
             if period.contains(item.recognized_at):
                 rows.append(LedgerRow("recognized", item.id, item.recognized_at, item.untaxed_amount, item.currency,
                                       Evidence("M14", "posted_revenue", item.id, item.recognized_at, item.policy_version,
@@ -1047,6 +1346,21 @@ class ModuleFacts:
                                       record("M14", "confirmed_refund", item, item.confirmed_at,
                                              link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"})),
                                       payments.get(item.original_payment_id)))
+                for idx, alloc in enumerate(item.allocations):
+                    if alloc.earned_reversal_amount > ZERO:
+                        rec = recognitions_by_id.get(alloc.recognition_id) if alloc.recognition_id else None
+                        rev_chain = (
+                            services.get((rec.contract_id, rec.contract_service_id)) if rec is not None
+                            else invoice_lines.get(alloc.invoice_line_ref)
+                        ) or payments.get(item.original_payment_id)
+                        rows.append(LedgerRow(
+                            "recognized", f"{item.id}:earned_reversal:{idx}", item.confirmed_at,
+                            -alloc.earned_reversal_amount, alloc.currency,
+                            Evidence("M14", "confirmed_refund_earned_reversal", f"{item.id}:{idx}",
+                                     item.confirmed_at, str(item.version),
+                                     link=f"/finance/refunds/{item.id}", link_roles=frozenset({"finance_operator"})),
+                            rev_chain,
+                        ))
         incomplete = any(batch.status in {"rejected", "exceptions"} and batch.created_at <= period.as_of
                          and period.contains(local_date_time(batch.settlement_date)) for batch in scoped(state.settlement_imports, tenant))
         complete = {"receivable", "collected", "recognized", "refunded"}

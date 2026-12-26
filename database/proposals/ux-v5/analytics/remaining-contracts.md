@@ -1,0 +1,74 @@
+# UX5-KPI-DEV-26 共享契約與組裝增量提案（Steward 交接）
+
+> [!NOTE]
+> 本提案屬 **local contract proposal**，不是已發布契約，也不得將提案副本驗證算成共享契約整合通過。
+> 原母卡：`UX5-KPI`。本卡（`UX5-KPI-DEV-26`）不直接修改 `api/`、`config/rbac-matrix.csv`、`apps/api/src/longhao_platform/http.py`、`qa/test_ux_v4_analytics.py`、`test_ux5_renewal_cohort_conflicts.py`（由 `SUBSCRIPTION` 持有）或其他模組檔案。
+
+## 1. 變更摘要與受影響檔案
+
+對應補丁：[remaining-contracts.patch](remaining-contracts.patch)。
+
+從倉庫根目錄執行：
+
+```bash
+git apply --check database/proposals/ux-v5/analytics/remaining-contracts.patch
+```
+
+補丁涵蓋四個共享檔案：
+
+| 檔案 | 變更內容 | 對應缺口 |
+| --- | --- | --- |
+| `api/build_contracts.py` | 擴充 `METRIC_ID` 至 17 項與 `AnalyticsOverview.metrics.maxItems: 17`；`GET /analytics/metrics` 與 `GET /analytics/metrics/{metric_id}/records` 新增選填查詢參數 `source`、`service`、`rule_version`；`AnalyticsRecord` 新增可空 `outcome`、`context`；`AnalyticsChainEconomics` 與 `AnalyticsEconomics` 新增可空 `direct_cost`、`shared_cost`；`AnalyticsEconomics` 新增 `customer_results`、`forecast` 並將 `policy_state` 列舉擴充為 `['TBD', 'approved']`；新增 4 個 POST 操作 `/analytics/improvements/{preview,submit,compare}` 與 `/analytics/data-gaps/dispatch` 及其封閉 schemas／fixtures | G5a–c、G6a–c、G8、G9b–c、G10a–b、G11b、G12a–d、G13a–b、G4 |
+| `config/rbac-matrix.csv` | 補齊 4 個 POST 操作的 RBAC 列（`M14`、`tenant_and_scope`、各操作對應授權範圍） | G4、G11b、G13a |
+| `apps/api/src/longhao_platform/http.py` | 將宿主組裝的 `AnalyticsService` / `ModuleFacts` 切換至 `UX5_EXTENDED_POLICY`，啟用單一正式路徑上的擴充欄位與指標 | G2、G3、G6、G8、G9b–c、G12、G13b |
+| `qa/test_ux_v4_analytics.py` | `test_all_thirteen_have_period_formula_source_version_and_authorized_reference` 的指標數量斷言自 `len(DEFINITIONS) == 13` 改為 `len(ALL_DEFINITIONS) == 17` | G12a–d |
+
+## 2. 暫定名稱與待治理核定項目
+
+本提案沿用 DEV-25 §4.1 暫定名稱，正式核定前均維持 `draft` / `TBD`，不得視為公司已核准政策：
+
+| 缺口 | 政策／契約項 | 目前模組預設行為（`DEFAULT_POLICY`） | 核定後調整方式 |
+| --- | --- | --- | --- |
+| **G1** | `S05` 的 `minimum_sample` 是否適用於全部到期權益 | `renewal_minimum_sample_scope="none"`（保留既有 `qa/test_ux_v4_analytics.py` 與 `test_ux5_renewal_cohort_conflicts.py` 斷言） | 裁定後切換為 `"all_expiring"` 或 `"assigned_only"`，並同步設定 `renewal_missing_rule_behavior`（`"fail_closed"`／`"unthresholded"`） |
+| **G6c** | 原價續約的比較價格基準 | `renewal_list_price_reference="offer_amount"` | 若有獨立核定價目表，改由正式報價來源提供 |
+| **G8** | AI、資料、人工三類成本歸屬（直接 vs 共用） | `CostClassificationPolicy(approved=False, direct={fulfilment, labor}, shared={shared_research, ai, data})` | 治理核定後更新分類並將 `approved=True` |
+| **G12d** | 留存母體與觀察期天數 | `retention_window_days=90, retention_policy_approved=False`（回 `unavailable` 與治理缺口） | 核定後設為正式天數並將 `retention_policy_approved=True` |
+| **G13b** | `AnalyticsEconomics.policy_state` 核定狀態 | 預設固定 `"TBD"`；`mock_reconciliation` 永遠 `"TBD"` | 僅當 `module_data`、`economics_policy_state="approved"`、`cost_classification.approved=True` 且正式 `CostStatementPort` 具備核定政策時回 `"approved"` |
+
+## 3. 正式接線與其他模組交接清單
+
+### 3.1 預設宿主 Ports 接線（`apps/api/src/longhao_platform/http.py`）
+
+本模組僅定義 Read/Command Ports，不自行建立其他模組寫入或預設 fallback：
+
+- `cost_statement_source`（DEV-24）：待 `UX5-LEDGER`／`UX5-BONUS` 提供正式 M14 成本清冊 provider。
+- `customer_result_source`（G2）：待 `UX5-MEMBER` 提供 `internal_business_analysis` 用途之授權客戶實績摘要（嚴禁回退模型池績效）。
+- `forecast_source`（G3）：待 `UX5-PRICING` 提供獨立預測來源（嚴禁引用已認列帳務紀錄）。
+- `improvement_ports`（G11a）：待 M10、M13、M06、M14 各模組提供授權持久化 `CommandPort`（`lookup` + `execute`）。
+- `improvement_work_port`（G13a）：待目標模組提供授權唯讀 `ImprovementWorkPort.read(principal, work_id)`。
+- `data_gap_ports`（G4）：待 M02、M06、M10、M13、M14 提供授權 `DataGapCommandPort`。
+
+### 3.2 跨卡片測試檔案交接
+
+- **`tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py`（由 `SUBSCRIPTION` 持有，本卡未改）**：若 Governance 裁定 G1 採 `renewal_minimum_sample_scope="all_expiring"`，需由 `SUBSCRIPTION` 與 KPI steward 協調更新該檔 42 例低於 `minimum_sample` 的到期測試與 `qa/test_ux_v4_analytics.py:571`。
+- **`tests/modules/analytics/test_ux5_improvement_handoff_http.py`（本卡未改）**：當宿主正式接線 `improvement_ports`（G11a）後，`test_submit_without_target` 需改為顯式注入 `app.dependency_overrides[improvement_ports] = lambda: {}`。
+- **上游正式來源卡**：`UX5-ATTRIBUTION`（歸屬與原價續約）、`UX5-SERVICE`（服務品質／履約工時費率）、`UX5-LEDGER`（正式成本清冊／認列沖回）、`UX5-BONUS`（佣金成本）。
+
+### 3.3 呼叫端同步範圍
+
+本卡已同步 `apps/admin/src/features/analytics/` 全部相關元件（`AnalyticsWorkbench.tsx`、`AnalyticsComparison.tsx`、`AnalyticsDataGaps.tsx`、`AnalyticsImprovementHandoff.tsx`、`AnalyticsImprovementHttpPort.ts`、`analytics.css`）。共享 `apps/admin/src/screens/` 呼叫端維持原有 `fetcher` 介面相容，後續宿主接線時可傳入 `improvementPort` 與 `dataGapPort`。
+
+## 4. 暫存副本驗證方式（非正式整合通過）
+
+```bash
+PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
+R=$(mktemp -d)
+trap 'rm -rf "$R"' EXIT
+cp -r api events mocks scripts "$R/"
+mkdir -p "$R/config" "$R/apps/api/src/longhao_platform" "$R/qa"
+cp config/rbac-matrix.csv "$R/config/"
+cp apps/api/src/longhao_platform/http.py "$R/apps/api/src/longhao_platform/"
+cp qa/test_ux_v4_analytics.py "$R/qa/"
+cp database/proposals/ux-v5/analytics/remaining-contracts.patch "$R/"
+(cd "$R" && git init -q && git apply remaining-contracts.patch && "$PY" api/build_contracts.py && "$PY" scripts/validate_contracts.py)
+```

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 from longhao_platform.types import PlatformError, Principal
@@ -67,6 +67,71 @@ DEFINITIONS = (
                "結果變成未知至一致性核對的總分鐘 ÷ 已查明案件", "查明且完成核對案件", "minutes", OPS, OPS),
 )
 BY_ID = {definition.id: definition for definition in DEFINITIONS}
+
+EXTENDED_DEFINITIONS = (
+    Definition("complaint_rate", "客訴率", "M13 服務案件", "客訴案件 ÷ 期間受理服務案件",
+               "期間受理服務案件", "ratio", SERVICE, frozenset({"service_supervisor"})),
+    Definition("first_contact_resolution_rate", "一次解決率", "M13 已結案服務案件與重開紀錄",
+               "未重開結案數 ÷ 期間已結案服務案件", "期間已結案服務案件", "ratio", SERVICE, frozenset({"service_supervisor"})),
+    Definition("obligation_completion_rate", "服務義務完成率", "M13 年度回顧義務與履約紀錄",
+               "已完成履約義務 ÷ 期間應履行義務", "期間應履行義務", "ratio", SERVICE, frozenset({"service_supervisor"})),
+    Definition("retention_rate", "期間留存率", "M02 付費有效權益與留存觀察窗",
+               "觀察期滿仍有效權益 ÷ 期初有效觀察母體", "觀察期滿可核對權益", "ratio",
+               SALES | SERVICE, frozenset({"sales_supervisor", "service_supervisor"}), True),
+)
+ALL_DEFINITIONS = DEFINITIONS + EXTENDED_DEFINITIONS
+ALL_BY_ID = {definition.id: definition for definition in ALL_DEFINITIONS}
+
+COST_CATEGORIES = frozenset({"shared_research", "ai", "data", "labor", "fulfilment"})
+
+
+@dataclass(frozen=True)
+class CostClassificationPolicy:
+    """Versioned direct vs shared cost classification (draft until approved)."""
+    version: str = "ux5-cost-classification-draft-v1"
+    approved: bool = False
+    direct_categories: frozenset[str] = field(default_factory=lambda: frozenset({"fulfilment", "labor"}))
+    shared_categories: frozenset[str] = field(default_factory=lambda: frozenset({"shared_research", "ai", "data"}))
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise ValueError("cost classification policy version must be non-blank")
+        if self.direct_categories | self.shared_categories != COST_CATEGORIES:
+            raise ValueError("cost classification must partition all five cost categories")
+        if self.direct_categories & self.shared_categories:
+            raise ValueError("cost classification categories must be disjoint")
+        if "fulfilment" not in self.direct_categories or "shared_research" not in self.shared_categories:
+            raise ValueError("fulfilment must be direct and shared_research must be shared")
+
+
+@dataclass(frozen=True)
+class AnalyticsPolicy:
+    """Immutable, versioned governance options for analytics reads.
+
+    Default ``v4_published`` preserves compatibility with locked OpenAPI v4
+    schemas and existing CI assertions. Flipping ``contract_profile`` to
+    ``"ux5_extended"`` activates schema-extending UX5 fields and metrics on the
+    exact same code path once shared contracts are promoted.
+    """
+    version: str = "ux5-analytics-policy-draft-v1"
+    contract_profile: Literal["v4_published", "ux5_extended"] = "v4_published"
+    renewal_minimum_sample_scope: Literal["none", "assigned_only", "all_expiring"] = "none"
+    renewal_missing_rule_behavior: Literal["fail_closed", "unthresholded"] = "fail_closed"
+    renewal_list_price_reference: Literal["offer_amount", "none"] = "offer_amount"
+    cost_classification: CostClassificationPolicy = field(default_factory=CostClassificationPolicy)
+    economics_policy_state: Literal["TBD", "approved"] = "TBD"
+    retention_window_days: int = 90
+    retention_policy_approved: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise ValueError("analytics policy version must be non-blank")
+        if self.retention_window_days <= 0:
+            raise ValueError("retention_window_days must be positive")
+
+
+DEFAULT_POLICY = AnalyticsPolicy()
+UX5_EXTENDED_POLICY = AnalyticsPolicy(contract_profile="ux5_extended")
 
 
 def utc_now() -> datetime:
@@ -145,6 +210,11 @@ class Sample:
     state: str = "observed"
     detail_roles: frozenset[str] | None = None
     minimum_sample: int = 0
+    outcome: str | None = None
+    context: dict[str, Any] | None = None
+    source_code: str | None = None
+    service_chain: str | None = None
+    rule_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -177,12 +247,51 @@ class CostInput:
 
 
 @dataclass(frozen=True)
+class CustomerResultSnapshot:
+    """Authorized customer realized performance input (never model pool data)."""
+    tenant: str
+    start: date
+    end: date
+    recorded_at: datetime
+    purpose: str
+    state: Literal["complete", "unavailable"]
+    value: Decimal | None = None
+    currency: str | None = None
+    sources: tuple[Evidence, ...] = ()
+    gaps: tuple[str, ...] = ()
+
+
+class CustomerResultPort(Protocol):
+    def read(self, tenant: str, period: Period, purpose: str) -> CustomerResultSnapshot | None: ...
+
+
+@dataclass(frozen=True)
+class ForecastSnapshot:
+    """Independent forecast contribution input, separate from realized ledger."""
+    tenant: str
+    start: date
+    end: date
+    recorded_at: datetime
+    state: Literal["complete", "unavailable"]
+    expected_contribution: Decimal | None = None
+    currency: str | None = None
+    sources: tuple[Evidence, ...] = ()
+    gaps: tuple[str, ...] = ()
+
+
+class ForecastPort(Protocol):
+    def read(self, tenant: str, period: Period) -> ForecastSnapshot | None: ...
+
+
+@dataclass(frozen=True)
 class EconomyInput:
     ledger: tuple[LedgerRow, ...]
     costs: tuple[CostInput, ...]
     gaps: tuple[str, ...]
     complete_ledger_kinds: frozenset[str]
     close_state: str | None = None
+    customer_results: CustomerResultSnapshot | None = None
+    forecast: ForecastSnapshot | None = None
 
 
 class Facts(Protocol):
