@@ -27222,6 +27222,11 @@ components:
         reason_code:
           type: string
           maxLength: 80
+        event_ref:
+          type: string
+          maxLength: 128
+          description: 申辦進度所示的原開通事件。若與目前權益不符，回傳 409 並要求重新查詢。
+          minLength: 1
       required:
       - reason_code
     SubscriptionPlan:

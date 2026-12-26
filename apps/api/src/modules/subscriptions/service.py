@@ -846,15 +846,18 @@ class Subscriptions:
             match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])
         return True
 
-    def retry_activation(self, context, application_id: str, *, reason: str, key: str, correlation: str) -> bool:
+    def retry_activation(self, context, application_id: str, *, reason: str, key: str, correlation: str,
+                         event_ref: str | None = None) -> bool:
         """Resend the original activation once the provider confirms it never ran and the service is still valid."""
         tenant = context.tenant_id
         request_key = (tenant, context.actor_id, key)
         with self._lock:
             replayed = self.sync_retries.get(request_key)
             if replayed is not None:
-                if replayed[1] != application_id:
-                    raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的申辦。")
+                if replayed[1] != application_id or (
+                    event_ref is not None and event_ref != activation_ref(application_id, replayed[2])
+                ):
+                    raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的開通事件。")
                 return True
             record = self.records.get((tenant, application_id))
             if record is None:
@@ -863,6 +866,8 @@ class Subscriptions:
             contract, active, portfolios = snapshot.contract, snapshot.active, self._portfolio_refs(record)
             if not active or not contract:
                 raise PlatformError(409, "activation_not_recoverable", "契約或權益已失效，不可恢復原開通。")
+            if event_ref is not None and event_ref != activation_ref(application_id, active):
+                raise PlatformError(409, "activation_event_changed", "本期開通事件已變更，請重新查詢並核對當期權益。")
             scope = (tenant, application_id, active)
             sync = self._period_sync(record, active)
             if not sync or sync["state"] == "pending":

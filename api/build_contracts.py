@@ -705,7 +705,8 @@ subscription_plan = enum('model_signal','standard_member','dedicated_member')
 subscription_check = enum('pending','passed','failed')
 add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U)},['plan_id'])
 add('SubscriptionRevision',{'plan_id':subscription_plan,'handoff_id':nullable(U)},['plan_id'])
-add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80)})
+add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80),
+    'event_ref':{**string('申辦進度所示的原開通事件。若與目前權益不符，回傳 409 並要求重新查詢。',128),'minLength':1}},['reason_code'])
 add('SubscriptionPlan',{'plan_id':subscription_plan,'title':nullable(string(maxlen=120)),'service_scope':nullable(string(maxlen=300)),
     'fixed_price':nullable(ref('Money')),'billing_interval':nullable(enum('month','year','one_time')),'capacity':nullable(POS),'package_version_id':nullable(U),
     'shared_model_ref':nullable(string(maxlen=160)),'policy_status':enum('TBD'),'pricing_mode':enum('fixed'),'simulation':B,

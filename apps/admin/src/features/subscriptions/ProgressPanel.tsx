@@ -240,6 +240,7 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
   const [revising, setRevising] = useState(false);
   // A lost response has to be retried as the same request.
   const [retryKey] = useState(() => idempotencyKey("retry_subscription_activation"));
+  const activationEvent = progress.legendflow.event_ref;
   const canLookUp = canRecover && progress.customer_signature.state !== "verified" && !["withdrawn", "rejected"].includes(progress.state);
   const path = "/applications/" + encodeURIComponent(id);
   const invoke = async (action: () => Promise<void>) => {
@@ -298,14 +299,15 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
       ? <>原簽署事件 {lookup.session.provider_session_ref} · {signatureLabels[lookup.state] ?? lookup.state} · 送出 {taipei(lookup.session.created_at)}</>
       : "尚無簽署事件"} · 最後查詢 {taipei(lookup.checked_at)}{lookup.state === "unknown" && "。結果查明前不可要求客戶重新簽署。"}</p>}
     <ActivationNotice progress={progress} member={member} />
-    {canRecover && progress.legendflow.state === "unknown" && progress.entitlement.state === "active" && <div>
+    {canRecover && progress.legendflow.state === "unknown" && progress.entitlement.state === "active" &&
+      (typeof activationEvent === "string" && activationEvent.trim() ? <div>
       <button type="button" disabled={busy} onClick={() => void invoke(async () => {
         await request<Progress>(fetcher, "/subscriptions/applications/" + encodeURIComponent(id) + "/activation-sync/retry",
-          { body: { reason_code: "provider_confirmed_not_executed" }, key: retryKey });
+          { body: { reason_code: "provider_confirmed_not_executed", event_ref: activationEvent }, key: retryKey });
         reload();
       })}>恢復原開通事件</button>
       <p>只有來源確認原事件未執行，且契約與權益仍有效時才會重送；不會另建訂閱、契約或付款。</p>
-    </div>}
+    </div> : <p role="status">缺少原開通事件識別，請重新查詢後再恢復。</p>)}
     {!!progress.portfolios.length && <ul aria-label="申辦的模型">
       {progress.portfolios.map(row => <li key={row.portfolio_ref}>{row.portfolio_ref} · 上架 v{row.listing_version} · 方案 {row.offer_version}</li>)}
     </ul>}

@@ -214,7 +214,7 @@ test("recovery is offered to contract operators and a refusal keeps the same req
 test("a missing original activation reference requires a fresh read before recovery", async t => {
   const ui = openCase(t, { value: { ...active, legendflow: { state: "unknown", receipt: null } } });
   await ui.waitFor("網站可用性待確認");
-  assert.equal(ui.button("恢復原開通事件"), undefined);
+  assert.equal(Boolean(ui.button("恢復原開通事件")), false);
   assert.ok(ui.button("重新查詢"));
   assert.deepEqual(ui.posts, []);
 });
