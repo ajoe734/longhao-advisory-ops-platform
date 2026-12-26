@@ -47,6 +47,8 @@ from .ports import (
     ChannelSendPort,
     CommonReportGrant,
     EntitlementPort,
+    HistoryAuthority,
+    HistoryGrant,
     IntegrationKeyPort,
     PublicationPort,
     PublicationRecipientPort,
@@ -159,11 +161,15 @@ class LegendflowDeliveryService:
         hmac_key: bytes,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
+        history_authority: HistoryAuthority | None = None,
     ) -> None:
         if len(hmac_key) < 32:
             raise ValueError("M09 HMAC key must contain at least 32 bytes")
         adapters = (repository, publications, publications.report_eligibility, recipients, entitlements,
                     report_access, channel_proof, channel_send, integration_keys)
+        self.history_authority = history_authority
+        if history_authority is not None:
+            adapters += (history_authority,)
         if environment not in {"test", "development"} and any(getattr(adapter, "is_fake", None) is not False for adapter in adapters):
             raise RuntimeError("fake M09 adapters are forbidden in production")
         self.repository = repository
@@ -520,10 +526,29 @@ class LegendflowDeliveryService:
         as_of: datetime | None = None,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
-        # Only the two roles published in api/openapi.yaml's x-allowed-roles for
-        # list_deliveries may call it; granting delivery_supervisor here without
-        # a merged contract change would let code and contract diverge silently.
-        self._authorize_staff(context, {"service_agent", "delivery_operator"})
+        # The published roles retain their existing access. Other readers
+        # require a scoped, server-issued grant on every page, never a URL alone.
+        grant = None
+        adoption = None
+        if not self._has_role(context, {"service_agent", "delivery_operator"}):
+            self._authorize_staff(context, {"sales", "delivery_supervisor"})
+            if self.history_authority is None:
+                raise ForbiddenError("delivery history grant required")
+            if customer_id is not None:
+                customer_id = require_uuid(customer_id, "customer_id")
+            grant = self.history_authority.resolve(context, customer_id)
+            if (not isinstance(grant, HistoryGrant) or grant.role not in context.roles
+                    or grant.role not in {"sales", "delivery_supervisor"}
+                    or (grant.tenant_id, grant.actor_id, grant.customer_id)
+                    != (context.tenant_id, context.actor_id, customer_id)):
+                raise ForbiddenError("delivery history grant mismatch")
+            if grant.role == "sales":
+                if not customer_id:
+                    raise ForbiddenError("assigned customer required")
+                adoption = {(pub, version): status for pub, version, status in grant.publications
+                            if status in {"unknown", "adopted", "not_adopted"}}
+                if len(adoption) != len(grant.publications):
+                    raise ForbiddenError("ambiguous adoption history")
         if publication_id is not None:
             publication_id = require_uuid(publication_id, "publication_id")
         if customer_id is not None:
@@ -536,6 +561,8 @@ class LegendflowDeliveryService:
         snapshot_at = as_of or self._clock()
 
         def query(state: StoreState) -> ServiceResponse:
+            if grant and grant.valid_until <= self._clock():
+                raise ForbiddenError("delivery history grant expired")
             # Notices precede advice. Cursor ordering must use the same pair.
             def order(item: Delivery):
                 return (not item.is_notice, item.id)
@@ -547,6 +574,8 @@ class LegendflowDeliveryService:
                     if tenant == context.tenant_id
                     and item.created_at <= snapshot_at
                     and (not state_filter or item.status == state_filter)
+                    and (adoption is None or (not item.is_notice
+                         and (item.publication_id, item.rendered_asset_id) in adoption))
                     and (publication_id is None or item.publication_id == publication_id)
                     and (customer_id is None or item.customer_id == customer_id)
                     and (not cursor or order(item) > (order(previous) if previous else (True, cursor)))
@@ -558,6 +587,11 @@ class LegendflowDeliveryService:
             for message in page:
                 actions = self._delivery_actions(state, message, context)
                 item = message.to_api(actions)
+                if adoption is not None:
+                    item.update(allowed_actions=[], provider_message_ref=None, last_entitlement_decision_id=None,
+                                last_error_code=None, adoption_status=adoption[message.publication_id, message.rendered_asset_id])
+                    items[message.id] = item
+                    continue
                 projection = state.publications.get((context.tenant_id, message.publication_id))
                 item.update(purpose=message.purpose, report_version_id=message.rendered_asset_id,
                             publication_state=projection.state if projection else None,
@@ -570,14 +604,15 @@ class LegendflowDeliveryService:
                     item["dead_letter"] = {"id": job.id, "version": job.version, "event_id": job.dead_letter_event_id}
                 items[message.id] = item
             for (tenant, _), receipt in state.receipts.items():
-                if tenant == context.tenant_id and receipt.message_id in items:
+                if adoption is None and tenant == context.tenant_id and receipt.message_id in items:
                     items[receipt.message_id]["receipts"].append({
                         "id": receipt.id, "event_id": receipt.provider_event_id, "state": receipt.receipt_type,
                         "occurred_at": wire_time(receipt.provider_occurred_at), "received_at": wire_time(receipt.received_at),
                         "asset_id": receipt.provider_receipt_asset_id, "sha256": receipt.payload_sha256,
                         "applied": receipt.applied,
                     })
-            self._audit(state, context, "list_deliveries", "delivery", None, None, correlation_id, "succeeded")
+            self._audit(state, context, "list_deliveries", "customer" if customer_id else "delivery",
+                        customer_id, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
                     "items": list(items.values()),
@@ -1593,10 +1628,6 @@ class LegendflowDeliveryService:
         actions: list[str] = []
         if self._has_role(context, {"delivery_operator"}) and message.status in {"unknown", "queued", "accepted", "failed"}:
             actions.append("reconcile_delivery")
-        # delivery_supervisor cannot call list_deliveries today (see
-        # database/proposals/M09/contract-changes.md); this stays forward
-        # compatible so the action appears correctly once a contract change
-        # grants that role read access, instead of defaulting to a silent [].
         if (self._has_role(context, {"delivery_supervisor"}) and message.status == "failed"
                 and message.expires_at > self._clock()):
             job_id = state.job_by_message.get((message.tenant_id, message.id))

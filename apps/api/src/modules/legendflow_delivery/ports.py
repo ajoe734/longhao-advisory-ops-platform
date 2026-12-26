@@ -44,6 +44,25 @@ class CommonReportGrant:
         return code == PLANS["standard_member"].service_code or capability_for_service_code(code) is not None
 
 
+@dataclass(frozen=True, kw_only=True)
+class HistoryGrant:
+    """One scoped staff read. A missing adoption report is not a negative answer."""
+
+    tenant_id: str
+    actor_id: str
+    role: str
+    customer_id: str | None
+    valid_until: datetime
+    # Exact publication and report version covered by the CRM assignment.
+    publications: tuple[tuple[str, str, str], ...] = ()
+
+
+class HistoryAuthority(Protocol):
+    is_fake: bool
+
+    def resolve(self, context: ActorContext, customer_id: str | None) -> HistoryGrant | None: ...
+
+
 class CommonReportAuthority(Protocol):
     """Trusted M07 projection. No attestation means no cross-service access."""
 

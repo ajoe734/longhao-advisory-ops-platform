@@ -114,3 +114,35 @@ def test_resume_rechecks_live_report_before_sending(m09):
     message, = service.repository.snapshot().deliveries.values()
     assert message.suppression_reason == "report_not_readable"
     assert message.attempt_count == 2
+
+
+def test_history_needs_current_authority_for_actor_member_and_version(m09, operator, supervisor):
+    from dataclasses import replace
+    from modules.legendflow_delivery.ports import HistoryGrant
+
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service = m09["service"]
+    sales = replace(operator, roles=frozenset({"sales"}))
+    with pytest.raises(ForbiddenError):
+        service.list_deliveries(sales, customer_id=MEMBER_A)
+    grant = HistoryGrant(tenant_id=TENANT, actor_id=sales.actor_id, role="sales", customer_id=MEMBER_A,
+                         valid_until=NOW + timedelta(minutes=5), publications=((PUBLICATION_X, REPORT_VERSION_X, "adopted"),))
+    service.history_authority = Mock(is_fake=True)
+    service.history_authority.resolve.return_value = grant
+    result, = service.list_deliveries(sales, customer_id=MEMBER_A).data["items"]
+    assert result["adoption_status"] == "adopted" and result["allowed_actions"] == []
+    assert not result["provider_message_ref"] and "receipts" not in result
+    for denied in (replace(grant, actor_id=str(uuid4())), replace(grant, tenant_id=str(uuid4())),
+                   replace(grant, customer_id=MEMBER_B), replace(grant, valid_until=NOW)):
+        service.history_authority.resolve.return_value = denied
+        with pytest.raises(ForbiddenError):
+            service.list_deliveries(sales, customer_id=MEMBER_A)
+    service.history_authority.resolve.return_value = replace(grant, publications=((PUBLICATION_X, str(uuid4()), "adopted"),))
+    assert not service.list_deliveries(sales, customer_id=MEMBER_A).data["items"]
+    service.history_authority.resolve.return_value = replace(grant, actor_id=supervisor.actor_id, role="delivery_supervisor",
+                                                             customer_id=None, publications=())
+    assert service.list_deliveries(supervisor).data["total_estimate"] == 1
+    with pytest.raises(ForbiddenError):
+        service.list_deliveries(sales)
