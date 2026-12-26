@@ -92,9 +92,21 @@ function isVersionKey(key) {
 
 function isPassedAssertionConsistent(a) {
   const { kind, expected, actual } = a;
+  if (expected === null || expected === undefined || actual === null || actual === undefined) return false;
+  if (typeof expected === "string" && !expected.trim()) return false;
+  if (typeof actual === "string" && !actual.trim()) return false;
+  if (typeof expected === "number" && !Number.isFinite(expected)) return false;
+  if (typeof actual === "number" && !Number.isFinite(actual)) return false;
+  if (Array.isArray(expected) && !expected.length) return false;
+  if (Array.isArray(actual) && !actual.length) return false;
+  if (typeof expected === "object" && expected && !Array.isArray(expected) && !Object.keys(expected).length) return false;
+  if (typeof actual === "object" && actual && !Array.isArray(actual) && !Object.keys(actual).length) return false;
   if (expected === actual) return true;
   if (kind === "http") {
-    return expected === "2xx" && typeof actual === "number" && Number.isInteger(actual) && actual >= 200 && actual < 300;
+    if (expected === "2xx") return typeof actual === "number" && Number.isInteger(actual) && actual >= 200 && actual < 300;
+    if (expected === "200 or 204") return actual === 200 || actual === 204;
+    if (expected === "403 or 404") return actual === 403 || actual === 404;
+    return false;
   }
   if (kind === "dom") {
     if (typeof expected === "string" && expected.startsWith("includes ") && expected.length > 9) {
@@ -115,6 +127,7 @@ function isPassedAssertionConsistent(a) {
     if (typeof expected === "string") {
       const m = expected.trim().match(/^(?:[a-z0-9_]+\s+)?>=\s*(\d+(?:\.\d+)?)(?:\s+\w+)?$/i);
       if (m && typeof actual === "number") return actual >= Number(m[1]);
+      if (expected.trim() === "< 0" && typeof actual === "number") return Number.isFinite(actual) && actual < 0;
       if (expected === "service_cost_per_customer present") return actual === "service_cost_per_customer";
       if (expected === "M13 fulfilment source") return Array.isArray(actual) && actual.length > 0;
       return expected.trim() !== "" && typeof actual === "string" && actual.includes(expected);
@@ -477,6 +490,7 @@ export function verifyX1MultiRecipientDeliveries(samePub, expectedPublicationId,
 
 export function verifyX7PostRevocation({
   revokeStatus,
+  revokePath = null,
   memberADetailStatus,
   memberAFeedItems,
   memberBDetailStatus,
@@ -488,19 +502,31 @@ export function verifyX7PostRevocation({
   if (![200, 204].includes(revokeStatus)) {
     return { ok: false, reason: `revocation write did not succeed: status=${String(revokeStatus)}` };
   }
-  if (![403, 404].includes(memberADetailStatus)) {
-    return { ok: false, reason: `member-a could still read revoked delivery: status=${String(memberADetailStatus)}` };
+  if (revokePath !== null) {
+    const m = /^\/api\/v1\/(entitlements|deliveries)\/([^/]+)\/(?:revoke|revocations)$/.exec(String(revokePath));
+    if (!m) {
+      return { ok: false, reason: `unexpected revocation action path: ${String(revokePath)}` };
+    }
+    if (m[1] === "deliveries" && memberADeliveryId && m[2] !== memberADeliveryId) {
+      return { ok: false, reason: `revocation targeted wrong delivery entity: ${m[2]} !== ${memberADeliveryId}` };
+    }
+  }
+  if (!memberBDeliveryId || (memberADeliveryId && memberBDeliveryId === memberADeliveryId)) {
+    return { ok: false, reason: `missing distinct member-b delivery id: ${String(memberBDeliveryId)}` };
+  }
+  if (memberADetailStatus === null || memberADetailStatus === undefined || ![403, 404].includes(memberADetailStatus)) {
+    return { ok: false, reason: `member-a could still read revoked delivery or response missing: status=${String(memberADetailStatus)}` };
   }
   const aItems = Array.isArray(memberAFeedItems) ? memberAFeedItems : [];
   if (aItems.some(r => r?.publication_id === publicationId || r?.id === memberADeliveryId)) {
     return { ok: false, reason: `member-a feed still contains revoked publication/delivery (${publicationId})` };
   }
   if (memberBDetailStatus !== 200) {
-    return { ok: false, reason: `member-b lost access after member-a revocation: status=${String(memberBDetailStatus)}` };
+    return { ok: false, reason: `member-b lost access or response missing after member-a revocation: status=${String(memberBDetailStatus)}` };
   }
   const bItems = Array.isArray(memberBFeedItems) ? memberBFeedItems : [];
-  if (!bItems.some(r => r?.publication_id === publicationId && (!memberBDeliveryId || r?.id === memberBDeliveryId))) {
-    return { ok: false, reason: `member-b feed missing active publication/delivery (${publicationId})` };
+  if (!bItems.some(r => r?.publication_id === publicationId && r?.id === memberBDeliveryId)) {
+    return { ok: false, reason: `member-b feed missing active publication/delivery (${publicationId}/${memberBDeliveryId})` };
   }
   return { ok: true };
 }
@@ -922,7 +948,7 @@ async function visitF21(ctx, role, path, denied = false) {
     ctx.page.waitForResponse(matchAuth(funnelPath)),
     observeJson(ctx, metricsPath, () => ctx.visit(role, path), null, denied ? 403 : 200),
   ]);
-  same(ctx, `CRM widget ${role}`, funnel.status(), funnelStatus);
+  same(ctx, `CRM widget ${role}`, funnel.status(), funnelStatus, "http");
   return overview;
 }
 
@@ -1115,7 +1141,7 @@ async function runKpiMetric(ctx) {
   await ctx.ensureVisibleInViewport(section.getByText("目前身分無權查看此資料。", { exact: true }), "denied");
   same(ctx, "no metrics or records after denial", await section.locator(".analytics-table, .analytics-drill").count(), 0);
   await ctx.after();
-  same(ctx, "unexpected HTTP rejection", findUnexpected4xx(ctx.item.http_responses).length, 0);
+  same(ctx, "unexpected HTTP rejection", findUnexpected4xx(ctx.item.http_responses).length, 0, "http");
   if (!target) {
     const reason = all.length ? "當輪明細只顯示來源識別碼，無可回跳連結" : "當輪無授權來源明細";
     ctx.setNotRun(reason, ["可核對並回跳的 module_data 來源"]);
@@ -1545,6 +1571,7 @@ async function runFlowSales(ctx) {
     await waitNotLoading(ctx.page);
   }
   await textIncludes(ctx, "funnel_screening_visible", ctx.page.locator("#main"), "篩選品質");
+  const supCohortsMainText = normalizeText(await ctx.page.locator("#main").innerText());
   ctx.check("sales_cohorts_source_s01", cohorts?.source === "S01", "S01", cohorts?.source ?? null, "data");
 
   ctx.expectHttpStatus("GET", funnelPath, 403);
@@ -1583,9 +1610,36 @@ async function runFlowSales(ctx) {
     ctx.setNotRun(salesCheck.reason, salesCheck.prerequisites);
     return;
   }
-  await textIncludes(ctx, "sales_mature_cohort_visible", ctx.page.locator("#main"), String(salesCheck.matureCohortDenominator));
-  await textIncludes(ctx, "sales_upgrade_renewal_denominators_visible", ctx.page.locator("#main"), String(salesCheck.upgradeDenominator));
-  await textIncludes(ctx, "sales_contribution_visible", ctx.page.locator("#main"), String(salesCheck.contribution));
+  const finMainText = normalizeText(await ctx.page.locator("#main").innerText());
+  ctx.check(
+    "sales_mature_cohort_visible",
+    supCohortsMainText.includes(String(salesCheck.matureCohortDenominator)),
+    `includes ${salesCheck.matureCohortDenominator}`,
+    supCohortsMainText,
+    "dom",
+  );
+  ctx.check(
+    "sales_upgrade_denominator_visible",
+    finMainText.includes(String(salesCheck.upgradeDenominator)),
+    `includes ${salesCheck.upgradeDenominator}`,
+    finMainText,
+    "dom",
+  );
+  ctx.check(
+    "sales_renewal_denominator_visible",
+    finMainText.includes(String(salesCheck.renewalDenominator)),
+    `includes ${salesCheck.renewalDenominator}`,
+    finMainText,
+    "dom",
+  );
+  const formattedContrib = Number(salesCheck.contribution).toLocaleString("zh-TW");
+  ctx.check(
+    "sales_contribution_visible",
+    finMainText.includes(String(salesCheck.contribution)) || finMainText.includes(formattedContrib),
+    `${salesCheck.contribution} or ${formattedContrib}`,
+    finMainText,
+    "dom",
+  );
   await ctx.after();
 }
 
@@ -2025,9 +2079,43 @@ async function runCross(ctx) {
         ctx.setNotRun(x1Res.reason, x1Res.prerequisites);
         break;
       }
-      same(ctx, "x1_multi_recipient_content_match", samePub.every(r => r.content_sha256 === model.content), true, "dom");
-      same(ctx, "x1_distinct_acceptance_ids", x1Res.acceptanceIds.length, x1Res.recipientCount, "dom");
-      same(ctx, "x1_delivery_not_presumed", true, true, "dom");
+      same(ctx, "x1_data_content_sha_match", samePub.every(r => r.content_sha256 === model.content), true, "data");
+      same(ctx, "x1_data_distinct_acceptance_ids", x1Res.acceptanceIds.length, x1Res.recipientCount, "data");
+      const x1MainText = normalizeText(await ctx.page.locator("#main").innerText());
+      const missingDeliveryDom = x1Res.deliveryIds.filter(id => !x1MainText.includes(id));
+      const secondDeliveryId = x1Res.deliveryIds.find(id => id !== model.delivery) ?? x1Res.deliveryIds[0];
+      ctx.check(
+        "x1_multi_recipient_deliveries_visible",
+        missingDeliveryDom.length === 0,
+        `includes ${secondDeliveryId}`,
+        x1MainText,
+        "dom",
+      );
+      const contentPrefix = model.content.slice(0, 12);
+      ctx.check(
+        "x1_multi_recipient_content_match",
+        x1MainText.includes(model.content) || x1MainText.includes(contentPrefix),
+        `includes ${contentPrefix}`,
+        x1MainText,
+        "dom",
+      );
+      const missingAccDom = x1Res.acceptanceIds.filter(id => !x1MainText.includes(id));
+      ctx.check(
+        "x1_distinct_acceptance_ids",
+        missingAccDom.length === 0,
+        `includes ${x1Res.acceptanceIds[0]}`,
+        x1MainText,
+        "dom",
+      );
+      const anyDelivered = samePub.some(r => (Array.isArray(r.receipts) && r.receipts.length > 0) || Boolean(r.delivered_at));
+      const presumedLeak = !anyDelivered && /(?:已送達|delivered)/i.test(x1MainText);
+      ctx.check(
+        "x1_delivery_not_presumed",
+        !presumedLeak && x1MainText.includes(model.delivery),
+        `includes ${model.delivery}`,
+        x1MainText,
+        "dom",
+      );
       await ctx.after();
       break;
     }
@@ -2256,16 +2344,22 @@ async function runCross(ctx) {
       await ctx.before();
       await textIncludes(ctx, "x7_delivery_visible", ctx.page.locator("#main"), model.delivery);
       const samePub = (delivData?.items || []).filter(r => r.publication_id === model.publication);
+      const memberARow = samePub.find(r => r.id === model.delivery) ?? null;
+      const memberBDelivery = samePub.find(r =>
+        r.id !== model.delivery && (!memberARow?.customer_id || r.customer_id !== memberARow.customer_id),
+      )?.id ?? samePub.find(r => r.id !== model.delivery)?.id ?? null;
       const distinctRecipients = new Set(samePub.map(r => r.customer_id));
       const revokeBtn = ctx.page.getByRole("button", { name: /撤除單戶權益|撤回單戶/ });
       ctx.item.original_ids = {
         model_delivery: model.delivery,
+        member_b_delivery: memberBDelivery,
+        revocation_target_id: model.delivery,
         private_delivery: priv.delivery,
         model_publication: model.publication,
         recipient_count: distinctRecipients.size,
         version: model.version,
       };
-      if (distinctRecipients.size < 2 || (await revokeBtn.count()) === 0) {
+      if (distinctRecipients.size < 2 || !memberBDelivery || (await revokeBtn.count()) === 0) {
         await ctx.after();
         ctx.setNotRun(
           `本輪 model.publication 僅 ${distinctRecipients.size} 戶且管理端無同版發布後撤除單戶權益之操作入口（另跑 delivery）`,
@@ -2282,24 +2376,54 @@ async function runCross(ctx) {
       ]);
       ctx.interact("click", "撤除單戶權益");
       await waitNotLoading(ctx.page);
+      const revokePath = new URL(revokeResp.url()).pathname;
+      const revokeMatch = /^\/api\/v1\/(entitlements|deliveries)\/([^/]+)\/(?:revoke|revocations)$/.exec(revokePath);
+      if (!revokeMatch) {
+        throw new Error(`X7 unexpected revocation action path: ${revokePath}`);
+      }
+      if (revokeMatch[1] === "deliveries" && revokeMatch[2] !== model.delivery) {
+        throw new Error(`X7 revocation targeted wrong delivery: ${revokeMatch[2]} !== ${model.delivery}`);
+      }
+      ctx.item.original_ids.revocation_target_id = revokeMatch[2];
+      ctx.check("x7_revoke_http", [200, 204].includes(revokeResp.status()), "200 or 204", revokeResp.status(), "http");
+      const revokeMainText = normalizeText(await ctx.page.locator("#main").innerText());
+      ctx.check("x7_revoke_effective", /已撤除|已撤回|撤銷|revoked/i.test(revokeMainText), "已撤除 or 已撤回 or revoked", revokeMainText, "dom");
 
-      const memberBDelivery = samePub.find(r => r.id !== model.delivery)?.id ?? null;
-      ctx.expectHttpStatus("GET", `/api/v1/deliveries/${model.delivery}`, 403);
-      ctx.expectHttpStatus("GET", `/api/v1/deliveries/${model.delivery}`, 404);
-      const aDetailRes = await ctx.page.waitForResponse(
-        res => new URL(res.url()).pathname === `/api/v1/deliveries/${model.delivery}`,
-        { timeout: 10000 },
-      ).catch(() => null);
       const aFeed = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("member-a", "/deliveries"));
       await waitNotLoading(ctx.page);
+      const aFeedText = normalizeText(await ctx.page.locator("#main").innerText());
+      ctx.expectHttpStatus("GET", `/api/v1/deliveries/${model.delivery}`, 403);
+      ctx.expectHttpStatus("GET", `/api/v1/deliveries/${model.delivery}`, 404);
+      const [aDetailRes] = await Promise.all([
+        ctx.page.waitForResponse(
+          res => res.request().method() === "GET" && new URL(res.url()).pathname === `/api/v1/deliveries/${model.delivery}`,
+          { timeout: 10000 },
+        ).catch(() => null),
+        ctx.visit("member-a", `/deliveries/${model.delivery}`),
+      ]);
+      await waitNotLoading(ctx.page);
+      const aDetailText = normalizeText(await ctx.page.locator("#main").innerText());
+
       const bFeed = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("member-b", "/deliveries"));
       await waitNotLoading(ctx.page);
+      const [bDetailRes] = await Promise.all([
+        ctx.page.waitForResponse(
+          res => res.request().method() === "GET" && new URL(res.url()).pathname === `/api/v1/deliveries/${memberBDelivery}`,
+          { timeout: 10000 },
+        ).catch(() => null),
+        ctx.visit("member-b", `/deliveries/${memberBDelivery}`),
+      ]);
+      await waitNotLoading(ctx.page);
+      const bDetailText = normalizeText(await ctx.page.locator("#main").innerText());
 
+      const aDetailStatus = aDetailRes?.status() ?? null;
+      const bDetailStatus = bDetailRes?.status() ?? null;
       const x7Res = verifyX7PostRevocation({
         revokeStatus: revokeResp.status(),
-        memberADetailStatus: aDetailRes?.status() ?? null,
+        revokePath,
+        memberADetailStatus: aDetailStatus,
         memberAFeedItems: aFeed?.items ?? [],
-        memberBDetailStatus: 200,
+        memberBDetailStatus: bDetailStatus,
         memberBFeedItems: bFeed?.items ?? [],
         publicationId: model.publication,
         memberADeliveryId: model.delivery,
@@ -2308,10 +2432,18 @@ async function runCross(ctx) {
       if (!x7Res.ok) {
         throw new Error(`X7 post-revocation check failed: ${x7Res.reason}`);
       }
-      same(ctx, "x7_revoke_effective", [200, 204].includes(revokeResp.status()), true, "dom");
-      same(ctx, "x7_member_a_denied", [403, 404].includes(aDetailRes?.status()), true, "dom");
-      same(ctx, "x7_member_a_feed_empty", (aFeed?.items || []).filter(r => r.publication_id === model.publication).length, 0, "dom");
-      same(ctx, "x7_member_b_still_readable", true, true, "dom");
+      ctx.check("x7_member_a_detail_http", [403, 404].includes(aDetailStatus), "403 or 404", aDetailStatus, "http");
+      same(ctx, "x7_member_b_detail_http", bDetailStatus, 200, "http");
+      same(ctx, "x7_member_a_feed_data_empty", (aFeed?.items || []).filter(r => r.publication_id === model.publication || r.id === model.delivery).length, 0, "data");
+      same(ctx, "x7_member_a_feed_empty", aFeedText.includes(model.delivery), false, "dom");
+      ctx.check(
+        "x7_member_a_denied",
+        /無權限|找不到|不存在|查無|denied|403|404/i.test(aDetailText) && !aDetailText.includes(model.content),
+        "無權限 or 找不到 or 查無",
+        aDetailText,
+        "dom",
+      );
+      ctx.check("x7_member_b_still_readable", bDetailText.includes(memberBDelivery), `includes ${memberBDelivery}`, bDetailText, "dom");
       await ctx.after();
       break;
     }
@@ -2394,8 +2526,10 @@ async function runCross(ctx) {
       if (!x8Res.ok) {
         throw new Error(`X8 replay verification failed: ${x8Res.reason}`);
       }
-      same(ctx, "x8_single_submission_after_replay", x8Res.submissionCount, 1, "dom");
-      same(ctx, "x8_single_posting_after_replay", x8Res.postingCount, 1, "dom");
+      same(ctx, "x8_data_single_submission_after_replay", x8Res.submissionCount, 1, "data");
+      same(ctx, "x8_data_single_posting_after_replay", x8Res.postingCount, 1, "data");
+      await textIncludes(ctx, "x8_single_submission_after_replay", ctx.page.locator("#main"), finance.receipt);
+      same(ctx, "x8_single_posting_after_replay", await ctx.page.locator("#main").getByText(finance.journal).count(), 1, "dom");
       await ctx.after();
       break;
     }
@@ -2428,14 +2562,18 @@ async function runCross(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x9_supervisor_sees_case", ctx.page.locator("#main"), caseId);
 
-      await ctx.visit("sales", `/aml/cases/${caseId}`);
       ctx.expectHttpStatus("GET", `/api/v1/aml/cases/${caseId}`, 403);
       ctx.expectHttpStatus("GET", `/api/v1/aml/cases/${caseId}`, 404);
-      const salesCaseRes = await ctx.page.waitForResponse(
-        res => new URL(res.url()).pathname === `/api/v1/aml/cases/${caseId}`,
-        { timeout: 10000 },
-      ).catch(() => null);
+      const [salesCaseRes] = await Promise.all([
+        ctx.page.waitForResponse(
+          res => res.request().method() === "GET" && new URL(res.url()).pathname === `/api/v1/aml/cases/${caseId}`,
+          { timeout: 10000 },
+        ).catch(() => null),
+        ctx.visit("sales", `/aml/cases/${caseId}`),
+      ]);
       await waitNotLoading(ctx.page);
+      const salesCaseStatus = salesCaseRes?.status() ?? null;
+      ctx.check("x9_sales_case_http_denied", [403, 404].includes(salesCaseStatus), "403 or 404", salesCaseStatus, "http");
       await textIncludes(ctx, "x9_sales_denied_aml_case", ctx.page.locator("#main"), "無權限檢視此資料");
       const salesAttCount = await ctx.page.locator("a[href*='/attachments'], button:has-text('附件')").count();
       same(ctx, "x9_sales_no_restricted_attachment", salesAttCount, 0, "dom");
@@ -2464,17 +2602,21 @@ async function runCross(ctx) {
       }
       ctx.expectHttpStatus("GET", `/api/v1/aml/cases/${caseId}`, 404);
       const [crossRes] = await Promise.all([
-        ctx.page.waitForResponse(res => new URL(res.url()).pathname === `/api/v1/aml/cases/${caseId}`),
+        ctx.page.waitForResponse(
+          res => res.request().method() === "GET" && new URL(res.url()).pathname === `/api/v1/aml/cases/${caseId}`,
+          { timeout: 10000 },
+        ).catch(() => null),
         ctx.visit(secondTenantOpt, `/aml/cases/${caseId}`),
       ]);
       await waitNotLoading(ctx.page);
-      const crossBody = await crossRes.text().catch(() => "");
+      const crossStatus = crossRes?.status() ?? null;
+      const crossBody = crossRes ? await crossRes.text().catch(() => "") : "";
       const crossVisible = normalizeText(await ctx.page.locator("#main").innerText());
       const x9Res = verifyX9CrossTenantIsolation({
-        salesCaseStatus: salesCaseRes?.status() ?? 403,
+        salesCaseStatus,
         salesVisibleText,
         restrictedMarkers: [caseId],
-        crossTenantCaseStatus: crossRes.status(),
+        crossTenantCaseStatus: crossStatus,
         crossTenantBody: crossBody,
         crossTenantVisibleText: crossVisible,
         caseId,
@@ -2482,7 +2624,14 @@ async function runCross(ctx) {
       if (!x9Res.ok) {
         throw new Error(`X9 cross-tenant isolation failed: ${x9Res.reason}`);
       }
-      ctx.check("x9_cross_tenant_not_found", true, 404, crossRes.status(), "dom");
+      same(ctx, "x9_cross_tenant_http_status", crossStatus, 404, "http");
+      ctx.check(
+        "x9_cross_tenant_not_found",
+        /找不到|不存在|查無|無權限|not found/i.test(crossVisible) && !crossVisible.includes(caseId),
+        "找不到 or 不存在 or 無權限",
+        crossVisible,
+        "dom",
+      );
       await ctx.after();
       break;
     }
@@ -2547,6 +2696,7 @@ async function runCross(ctx) {
       );
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x10_funnel_v1", ctx.page.locator("#main"), "v1");
+      const supFunnelText = normalizeText(await ctx.page.locator("#main").innerText());
 
       const mktCohorts = await observeJson(
         ctx,
@@ -2572,7 +2722,27 @@ async function runCross(ctx) {
         ctx.setNotRun(x10Res.reason, x10Res.prerequisites);
         break;
       }
-      ctx.check("x10_dual_mature_denominators_visible", true, `v1=${x10Res.v1MatureDenominator},v2=${x10Res.v2MatureDenominator}`, `v1=${x10Res.v1MatureDenominator},v2=${x10Res.v2MatureDenominator}`, "dom");
+      ctx.check(
+        "x10_data_dual_mature_denominators",
+        x10Res.v1MatureDenominator > 0 && x10Res.v2MatureDenominator > 0,
+        ">= 1",
+        Math.min(x10Res.v1MatureDenominator, x10Res.v2MatureDenominator),
+        "data",
+      );
+      ctx.check(
+        "x10_v1_mature_denominator_visible",
+        supFunnelText.includes(String(x10Res.v1MatureDenominator)),
+        `includes ${x10Res.v1MatureDenominator}`,
+        supFunnelText,
+        "dom",
+      );
+      ctx.check(
+        "x10_v2_mature_denominator_visible",
+        supFunnelText.includes(String(x10Res.v2MatureDenominator)),
+        `includes ${x10Res.v2MatureDenominator}`,
+        supFunnelText,
+        "dom",
+      );
       await ctx.after();
       break;
     }
@@ -3962,6 +4132,7 @@ async function runFlowControl(ctx) {
   ctx.interact("click", "查詢退款與原獎金批次");
   await waitNotLoading(ctx.page);
   await textIncludes(ctx, "flow_control_commission_trace", ctx.page.locator("#main"), "原獎金批次與退款調整");
+  const commMainText = normalizeText(await ctx.page.locator("#main").innerText());
 
   await ctx.visit("aml-officer", "/aml/cases");
   await waitNotLoading(ctx.page);
@@ -4031,14 +4202,29 @@ async function runFlowControl(ctx) {
     ctx.setNotRun(fcCheck.reason, fcCheck.prerequisites);
     return;
   }
-  ctx.check("flow_control_commission_reversal_visible", true, fcCheck.commissionEntryId, fcCheck.commissionEntryId, "dom");
+  ctx.check("flow_control_data_commission_reversal", Number(fcCheck.reversalAmount) < 0, "< 0", Number(fcCheck.reversalAmount), "data");
+  ctx.check(
+    "flow_control_commission_reversal_visible",
+    commMainText.includes(fcCheck.commissionEntryId),
+    `includes ${fcCheck.commissionEntryId}`,
+    commMainText,
+    "dom",
+  );
+  const formattedReversal = Number(fcCheck.reversalAmount).toLocaleString("zh-TW");
+  ctx.check(
+    "flow_control_commission_reversal_amount_visible",
+    commMainText.includes(String(fcCheck.reversalAmount)) || commMainText.includes(formattedReversal),
+    `${fcCheck.reversalAmount} or ${formattedReversal}`,
+    commMainText,
+    "dom",
+  );
   await ctx.after();
 }
 
 // ---------------------------------------------------------------------------
 // Dispatch + session runner
 // ---------------------------------------------------------------------------
-async function dispatchItem(ctx) {
+export async function dispatchItem(ctx) {
   const id = ctx.item.id;
   if (id.startsWith("KPI-")) return runKpiMetric(ctx);
   if (id === "midnight") return runMidnight(ctx);
@@ -4131,6 +4317,7 @@ export async function runRemainingSession(args) {
   let currentHttp = null;
   let currentExpectedHttp = null;
   let currentObservedVersions = null;
+  let currentRole = null;
   const expectedKey = (method, path, status) => `${String(method).toUpperCase()} ${path} ${status}`;
 
   try {
@@ -4188,6 +4375,7 @@ export async function runRemainingSession(args) {
           const path = sanitizeHttpPath(response.url());
           const statusCode = response.status();
           const entry = { method, path, status: statusCode };
+          if (currentRole) entry.role = currentRole;
           if (WRITE_METHODS.has(method)) {
             const postData = response.request().postData();
             if (postData) {
@@ -4300,6 +4488,7 @@ export async function runRemainingSession(args) {
           return resolved;
         },
         async visit(role, hashPath, targetPage = page) {
+          currentRole = role;
           if (!item.roles_used.includes(role)) item.roles_used.push(role);
           await visitOn(targetPage, role, hashPath);
         },
@@ -4392,6 +4581,7 @@ export async function runRemainingSession(args) {
         currentHttp = null;
         currentExpectedHttp = null;
         currentObservedVersions = null;
+        currentRole = null;
         if (!item.roles_used.length && item.status === "not_run") item.roles_used.push(task.role);
         evidence.items.push(item);
         save();

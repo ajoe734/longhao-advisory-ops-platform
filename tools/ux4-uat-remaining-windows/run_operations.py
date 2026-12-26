@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -334,48 +335,293 @@ def _exact_equal(expected: object, actual: object) -> bool:
     return expected == actual
 
 
-def _check_passed_assertion_consistency(item_id: str, check: dict[str, object]) -> None:
+COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
+    "no metrics or records after denial",
+    "unexpected HTTP rejection",
+    "maker_cannot_self_approve_refund",
+    "no_residual_recovery_rows_after_switch",
+    "uc21_absent_from_unknown_queue",
+    "uc16_maker_cannot_self_approve",
+    "uc16_no_resubmit_button",
+    "x8_no_resubmit_button",
+    "uc18_marketing_cannot_decide",
+    "uc20_owner_cannot_close_finding",
+    "uc19_self_cannot_approve_own_change",
+    "x9_sales_no_restricted_attachment",
+    "x10_marketing_no_drill_link",
+    "x6_no_residual_rows",
+    "x6_no_residual_facts",
+    "x6_no_residual_actions",
+    "x6_no_m07_panels",
+    "x6_kpi_no_drill",
+    "x7_member_a_feed_data_empty",
+))
+COUNT_ONE_CHECKS: frozenset[str] = frozenset((
+    "checker_sees_approval_control",
+    "uc16_single_journal_entry",
+    "x6_single_lookup_post",
+    "x8_single_posting_after_replay",
+    "x8_data_single_submission_after_replay",
+    "x8_data_single_posting_after_replay",
+))
+COUNT_POS_INT_CHECKS: frozenset[str] = frozenset((
+    "rendered rows",
+    "source count",
+    "private_single_recipient_delivery",
+    "x1_data_distinct_acceptance_ids",
+))
+COUNT_NONNEG_INT_CHECKS: frozenset[str] = frozenset((
+    "cohort count",
+    "page length",
+    "query size",
+))
+MIDNIGHT_COUNT_RE = re.compile(r"^midnight:(?:before|after|midnight):count$")
+REVENUE_JOURNALS_RE = re.compile(r"^revenue:(?:calculated|posted):\d+:journals$")
+POSITIVE_NUMERIC_RE = re.compile(
+    r"^(?:midnight:(?:before|after|midnight):total|cost:(?:shared_research|ai|data|labor|fulfilment|sum))$"
+)
+BOOL_TRUE_CHECKS: frozenset[str] = frozenset((
+    "keyboard_return_focus_visible",
+    "x5_draft_cannot_freeze",
+    "x6_sign_disabled",
+    "x6_return_same_row",
+    "x6_return_focus_visible",
+    "x6_return_collapsed",
+    "receipts_audit_pack_sha_valid",
+    "x1_data_content_sha_match",
+))
+BOOL_FALSE_CHECKS: frozenset[str] = frozenset((
+    "x5_zero_publication_for_draft",
+    "x5_zero_delivery_for_draft",
+    "uc17_no_restricted_note_leak",
+    "x7_member_a_feed_empty",
+))
+HTTP_STATUS_CHECK_RE = re.compile(r"^(?:(?:GET|POST|PUT|PATCH|DELETE)\s+/|.*_(?:http|http_status|http_404)$)")
+HASH_ROUTE_CHECKS: frozenset[str] = frozenset((
+    "return to F21",
+    "source route",
+    "destination",
+    "source href",
+))
+
+
+def _check_non_null_non_empty_value(item_id: str, name: str, label: str, val: object) -> None:
+    require(val is not None, f"{item_id}: passed assertion {name!r} has null {label}")
+    if isinstance(val, str):
+        require(val.strip() != "", f"{item_id}: passed assertion {name!r} has empty/whitespace {label}")
+    elif isinstance(val, (list, dict)):
+        require(len(val) > 0, f"{item_id}: passed assertion {name!r} has empty {label}")
+    elif isinstance(val, float):
+        require(math.isfinite(val), f"{item_id}: passed assertion {name!r} has non-finite {label}: {val!r}")
+
+
+def _check_passed_assertion_consistency(
+    item_id: str,
+    check: dict[str, object],
+    original_ids: dict[str, object] | None = None,
+) -> None:
     name = str(check["check"])
     kind = check["kind"]
     expected = check["expected"]
     actual = check["actual"]
+    oids = original_ids or {}
 
-    if _exact_equal(expected, actual):
+    _check_non_null_non_empty_value(item_id, name, "expected", expected)
+    _check_non_null_non_empty_value(item_id, name, "actual", actual)
+
+    # Type and semantic rules checked BEFORE equality
+    if name in COUNT_ZERO_CHECKS:
+        require(
+            type(expected) is int and type(actual) is int and expected == 0 and actual == 0,
+            f"{item_id}: passed assertion {name!r} must have integer expected=0 and actual=0, got expected={expected!r} actual={actual!r}",
+        )
+        return
+    if name in COUNT_ONE_CHECKS:
+        require(
+            type(expected) is int and type(actual) is int and expected == 1 and actual == 1,
+            f"{item_id}: passed assertion {name!r} must have integer expected=1 and actual=1, got expected={expected!r} actual={actual!r}",
+        )
+        return
+    if name in COUNT_POS_INT_CHECKS:
+        require(
+            type(expected) is int and type(actual) is int and expected >= 1 and expected == actual,
+            f"{item_id}: passed assertion {name!r} must have matching integer >= 1, got expected={expected!r} actual={actual!r}",
+        )
+        return
+    if name in COUNT_NONNEG_INT_CHECKS or MIDNIGHT_COUNT_RE.fullmatch(name) or REVENUE_JOURNALS_RE.fullmatch(name):
+        require(
+            type(expected) is int and type(actual) is int and expected >= 0 and expected == actual,
+            f"{item_id}: passed assertion {name!r} must have matching integer >= 0, got expected={expected!r} actual={actual!r}",
+        )
+        return
+    if POSITIVE_NUMERIC_RE.fullmatch(name):
+        require(
+            not isinstance(expected, bool)
+            and not isinstance(actual, bool)
+            and isinstance(expected, (int, float))
+            and isinstance(actual, (int, float))
+            and math.isfinite(expected)
+            and math.isfinite(actual)
+            and expected > 0
+            and actual == expected,
+            f"{item_id}: passed assertion {name!r} must have matching finite number > 0, got expected={expected!r} actual={actual!r}",
+        )
+        return
+    if name in BOOL_TRUE_CHECKS:
+        require(
+            expected is True and actual is True,
+            f"{item_id}: passed assertion {name!r} must have expected=True and actual=True, got expected={expected!r} actual={actual!r}",
+        )
+        return
+    if name in BOOL_FALSE_CHECKS:
+        require(
+            expected is False and actual is False,
+            f"{item_id}: passed assertion {name!r} must have expected=False and actual=False, got expected={expected!r} actual={actual!r}",
+        )
+        return
+    if name == "f05_source_download_sha256":
+        require(
+            expected == "64-hex sha256 and bytes > 0"
+            and isinstance(actual, dict)
+            and isinstance(actual.get("sha256"), str)
+            and HEX64.fullmatch(actual["sha256"]) is not None
+            and type(actual.get("bytes")) is int
+            and actual["bytes"] > 0,
+            f"{item_id}: passed dom assertion {name!r} has invalid sha256/bytes payload: expected={expected!r} actual={actual!r}",
+        )
+        expected_dl_sha = oids.get("source_download_sha256")
+        if expected_dl_sha is not None:
+            require(
+                actual["sha256"] == str(expected_dl_sha),
+                f"{item_id}: {name!r} sha256={actual['sha256']!r} disagrees with original_ids.source_download_sha256={expected_dl_sha!r}",
+            )
+        return
+    if name.startswith("CRM widget "):
+        require(
+            type(expected) is int and type(actual) is int and 100 <= expected <= 599 and actual == expected,
+            f"{item_id}: passed assertion {name!r} must have matching HTTP status int, got expected={expected!r} actual={actual!r}",
+        )
         return
 
     if kind == "http":
+        if HTTP_STATUS_CHECK_RE.match(name):
+            require(
+                type(actual) is int and 100 <= actual <= 599,
+                f"{item_id}: passed http assertion {name!r} actual must be HTTP status int, got {actual!r}",
+            )
+            if expected == "2xx" and 200 <= actual < 300:
+                return
+            if expected == "200 or 204" and actual in (200, 204):
+                return
+            if expected == "403 or 404" and actual in (403, 404):
+                return
+            if type(expected) is int and actual == expected:
+                return
+            raise ValueError(
+                f"{item_id}: passed http assertion {name!r} has inconsistent expected={expected!r} vs actual={actual!r}"
+            )
+        if name.startswith("query:"):
+            require(
+                isinstance(expected, str) and isinstance(actual, str) and expected == actual,
+                f"{item_id}: passed http assertion {name!r} must have matching non-empty strings, got expected={expected!r} actual={actual!r}",
+            )
+            return
+        if _exact_equal(expected, actual):
+            return
         if expected == "2xx" and type(actual) is int and 200 <= actual < 300:
+            return
+        if expected == "200 or 204" and type(actual) is int and actual in (200, 204):
+            return
+        if expected == "403 or 404" and type(actual) is int and actual in (403, 404):
             return
         raise ValueError(
             f"{item_id}: passed http assertion {name!r} has inconsistent expected={expected!r} vs actual={actual!r}"
         )
 
     if kind == "dom":
-        if isinstance(expected, str) and expected.startswith("includes ") and len(expected) > 9:
+        require(
+            isinstance(expected, str) and isinstance(actual, str) and expected.strip() != "" and actual.strip() != "",
+            f"{item_id}: passed dom assertion {name!r} must have non-empty string expected/actual, got expected={expected!r} actual={actual!r}",
+        )
+        if name in HASH_ROUTE_CHECKS:
+            require(
+                actual.startswith("#/"),
+                f"{item_id}: passed dom assertion {name!r} actual must start with '#/', got {actual!r}",
+            )
+        if name == "flow_control_audit_pack_sha":
+            pack_sha = str(oids.get("evidence_pack_sha256", ""))
+            require(
+                HEX64.fullmatch(pack_sha) is not None and pack_sha in expected and pack_sha in actual,
+                f"{item_id}: flow_control_audit_pack_sha must verify exact 64-hex evidence_pack_sha256 (not 'SHA-256' fallback)",
+            )
+        elif name == "flow_control_commission_reversal_visible":
+            cid = str(oids.get("commission_entry_id", ""))
+            require(
+                cid != "" and cid in expected and cid in actual and (expected.startswith("includes ") or expected != actual),
+                f"{item_id}: {name!r} must verify commission_entry_id {cid!r} in DOM (not self-comparison)",
+            )
+        elif name == "x10_v1_mature_denominator_visible":
+            dv = str(oids.get("v1_mature_denominator", ""))
+            require(
+                dv != "" and dv in expected and dv in actual,
+                f"{item_id}: {name!r} must verify v1_mature_denominator {dv!r} in DOM",
+            )
+        elif name == "x10_v2_mature_denominator_visible":
+            dv = str(oids.get("v2_mature_denominator", ""))
+            require(
+                dv != "" and dv in expected and dv in actual,
+                f"{item_id}: {name!r} must verify v2_mature_denominator {dv!r} in DOM",
+            )
+        elif name == "sales_mature_cohort_visible":
+            dv = str(oids.get("mature_cohort_denominator", ""))
+            require(
+                dv != "" and dv in expected and dv in actual,
+                f"{item_id}: {name!r} must verify mature_cohort_denominator {dv!r} in DOM",
+            )
+        elif name == "sales_upgrade_denominator_visible":
+            dv = str(oids.get("upgrade_denominator", ""))
+            require(
+                dv != "" and dv in expected and dv in actual,
+                f"{item_id}: {name!r} must verify upgrade_denominator {dv!r} in DOM",
+            )
+        elif name == "sales_renewal_denominator_visible":
+            dv = str(oids.get("renewal_denominator", ""))
+            require(
+                dv != "" and dv in expected and dv in actual,
+                f"{item_id}: {name!r} must verify renewal_denominator {dv!r} in DOM",
+            )
+        elif name == "x7_member_b_still_readable":
+            bid = str(oids.get("member_b_delivery", ""))
+            require(
+                bid != "" and bid in expected and bid in actual,
+                f"{item_id}: {name!r} must verify member_b_delivery {bid!r} in DOM",
+            )
+        elif name == "x9_cross_tenant_not_found":
+            cid = str(oids.get("aml_case_id", ""))
+            require(
+                cid == "" or cid not in actual,
+                f"{item_id}: {name!r} actual DOM leaked restricted aml_case_id {cid!r}",
+            )
+
+        if _exact_equal(expected, actual):
+            return
+        if expected.startswith("includes ") and len(expected) > 9:
             needle = expected[9:]
-            if isinstance(actual, str) and needle in actual:
+            if needle in actual:
                 return
-        elif isinstance(expected, str) and " or " in expected:
+        elif " or " in expected:
             parts = [p.strip() for p in expected.split(" or ") if p.strip()]
-            if isinstance(actual, str) and any(p in actual for p in parts):
+            if any(p in actual for p in parts):
                 return
-        elif expected == "64-hex sha256 and bytes > 0":
-            if (
-                isinstance(actual, dict)
-                and isinstance(actual.get("sha256"), str)
-                and HEX64.fullmatch(actual["sha256"]) is not None
-                and type(actual.get("bytes")) is int
-                and actual["bytes"] > 0
-            ):
-                return
-        elif isinstance(expected, str) and isinstance(actual, str) and expected.strip() != "":
-            if expected in actual:
-                return
+        elif expected in actual:
+            return
         raise ValueError(
             f"{item_id}: passed dom assertion {name!r} has inconsistent expected={expected!r} vs actual={actual!r}"
         )
 
     if kind == "data":
+        if _exact_equal(expected, actual):
+            return
         if isinstance(expected, str) and expected.startswith("includes ") and len(expected) > 9:
             if isinstance(actual, str) and expected[9:] in actual:
                 return
@@ -383,6 +629,9 @@ def _check_passed_assertion_consistency(item_id: str, check: dict[str, object]) 
             m = GE_CHECK_RE.match(expected.strip())
             if m and m.group(1) == ">=" and isinstance(actual, (int, float)) and not isinstance(actual, bool):
                 if actual >= float(m.group(2)):
+                    return
+            if expected.strip() == "< 0" and isinstance(actual, (int, float)) and not isinstance(actual, bool):
+                if math.isfinite(actual) and actual < 0:
                     return
             if expected == "service_cost_per_customer present" and actual == "service_cost_per_customer":
                 return
@@ -403,6 +652,8 @@ def _rule(
     if_match: bool = False,
     expected: bool = False,
     bind_id_key: str | None = None,
+    role: str | None = None,
+    role_from_id_key: str | None = None,
 ) -> dict[str, object]:
     return {
         "method": method,
@@ -412,7 +663,73 @@ def _rule(
         "if_match": if_match,
         "expected": expected,
         "bind_id_key": bind_id_key,
+        "role": role,
+        "role_from_id_key": role_from_id_key,
     }
+
+
+def _rule_matches_http(
+    rule: dict[str, object],
+    resp: dict[str, object],
+    original_ids: dict[str, object],
+    *,
+    strict_missing: bool = True,
+) -> bool:
+    if resp["method"] != rule["method"]:
+        return False
+    m = rule["path_re"].fullmatch(resp["path"])  # type: ignore[union-attr]
+    if m is None:
+        return False
+    if resp["status"] not in rule["statuses"]:  # type: ignore[operator]
+        return False
+    if rule["expected"] and resp.get("expected") is not True:
+        return False
+    if rule["if_match"]:
+        if_match_val = resp.get("if_match")
+        if not isinstance(if_match_val, str) or VALID_IF_MATCH_RE.fullmatch(if_match_val) is None:
+            return False
+    bind_id_key = rule.get("bind_id_key")
+    if bind_id_key is not None and m.lastindex and m.lastindex >= 1:
+        expected_entity = original_ids.get(str(bind_id_key))
+        if expected_entity is None or str(expected_entity).strip() == "":
+            if strict_missing:
+                return False
+        elif m.group(1) != str(expected_entity):
+            return False
+    req_role = rule.get("role")
+    if req_role is not None:
+        resp_role = resp.get("role")
+        if resp_role is None:
+            if strict_missing:
+                return False
+        elif resp_role != req_role:
+            return False
+    role_from_key = rule.get("role_from_id_key")
+    if role_from_key is not None:
+        expected_role = original_ids.get(str(role_from_key))
+        resp_role = resp.get("role")
+        if expected_role is None or str(expected_role).strip() == "" or resp_role is None:
+            if strict_missing:
+                return False
+        elif resp_role != str(expected_role):
+            return False
+    return True
+
+
+def _is_approved_expected_4xx(
+    resp: dict[str, object],
+    contract: dict[str, object],
+    original_ids: dict[str, object],
+    status: str,
+) -> bool:
+    if resp.get("expected") is not True:
+        return False
+    allowed = contract.get("allowed_expected_http", ())
+    strict = status == "passed"
+    for rule in allowed:  # type: ignore[union-attr]
+        if _rule_matches_http(rule, resp, original_ids, strict_missing=strict):
+            return True
+    return False
 
 
 def _build_item_contracts(
@@ -574,8 +891,8 @@ def _build_item_contracts(
     contracts["flow-sales"]["required_dom_checks"] = (
         "worklist_s01_visible", "sales_opportunity_visible", "sales_opportunity_converted",
         "funnel_screening_visible", "sales_economics_visible",
-        "sales_mature_cohort_visible", "sales_upgrade_renewal_denominators_visible",
-        "sales_contribution_visible",
+        "sales_mature_cohort_visible", "sales_upgrade_denominator_visible",
+        "sales_renewal_denominator_visible", "sales_contribution_visible",
     )
     contracts["flow-sales"]["required_original_id_keys"] = (
         "opportunity_id", "application_id", "rule_version",
@@ -597,6 +914,7 @@ def _build_item_contracts(
     contracts["flow-control"]["required_dom_checks"] = (
         "flow_control_payment", "flow_control_economics", "flow_control_refund",
         "flow_control_commission_trace", "flow_control_commission_reversal_visible",
+        "flow_control_commission_reversal_amount_visible",
         "flow_control_aml_case", "flow_control_sales_neutral_aml",
         "flow_control_material_visible", "flow_control_audit_pack_sha",
         "flow_control_people_visible", "flow_control_recovery_visible",
@@ -703,8 +1021,9 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/deliveries$", (200,)),
     ]
     contracts["X1"]["required_dom_checks"] = (
-        "x1_model_delivery_visible", "x1_multi_recipient_content_match",
-        "x1_distinct_acceptance_ids", "x1_delivery_not_presumed",
+        "x1_model_delivery_visible", "x1_multi_recipient_deliveries_visible",
+        "x1_multi_recipient_content_match", "x1_distinct_acceptance_ids",
+        "x1_delivery_not_presumed",
     )
     contracts["X1"]["required_original_id_keys"] = ("decision_id", "publication_id", "delivery_id", "content_sha256", "recipient_count", "version")
     contracts["X2"]["required_roles"] = {"member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"}
@@ -745,15 +1064,40 @@ def _build_item_contracts(
     contracts["X6"]["required_original_id_keys"] = ("signature_id", "report_version_id", "observed_version")
     contracts["X7"]["required_roles"] = {"delivery-operator", "member-a", "member-b"}
     contracts["X7"]["required_http"] = [
-        _rule("POST", r"^/api/v1/(?:entitlements|deliveries)/[^/]+/.+$", (200, 204), if_match=True),
-        _rule("GET", r"^/api/v1/deliveries/[^/]+$", (403, 404), expected=True),
-        _rule("GET", r"^/api/v1/deliveries$", (200,)),
+        _rule(
+            "POST",
+            r"^/api/v1/(?:entitlements|deliveries)/([^/]+)/(?:revoke|revocations)$",
+            (200, 204),
+            if_match=True,
+            bind_id_key="revocation_target_id",
+            role="delivery-operator",
+        ),
+        _rule(
+            "GET",
+            r"^/api/v1/deliveries/([^/]+)$",
+            (403, 404),
+            expected=True,
+            bind_id_key="model_delivery",
+            role="member-a",
+        ),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="member-a"),
+        _rule(
+            "GET",
+            r"^/api/v1/deliveries/([^/]+)$",
+            (200,),
+            bind_id_key="member_b_delivery",
+            role="member-b",
+        ),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="member-b"),
     ]
     contracts["X7"]["required_dom_checks"] = (
         "x7_delivery_visible", "x7_revoke_effective", "x7_member_a_denied",
         "x7_member_a_feed_empty", "x7_member_b_still_readable",
     )
-    contracts["X7"]["required_original_id_keys"] = ("model_delivery", "model_publication", "version")
+    contracts["X7"]["required_original_id_keys"] = (
+        "model_delivery", "member_b_delivery", "revocation_target_id",
+        "model_publication", "version",
+    )
     contracts["X8"]["required_roles"] = {"finance-operator"}
     contracts["X8"]["required_http"] = [
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="pending_refund_id"),
@@ -768,10 +1112,11 @@ def _build_item_contracts(
     contracts["X8"]["required_original_id_keys"] = ("pending_refund_id", "confirmed_refund_id", "journal_id", "lookup_key_sha256", "refund_version")
     contracts["X9"]["required_roles"] = {"aml-officer", "aml-supervisor", "sales"}
     contracts["X9"]["required_http"] = [
-        _rule("GET", r"^/api/v1/aml/cases$", (200,)),
-        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), bind_id_key="aml_case_id"),
-        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (403,), expected=True, bind_id_key="aml_case_id"),
-        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (404,), expected=True, bind_id_key="aml_case_id"),
+        _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
+        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), bind_id_key="aml_case_id", role="aml-officer"),
+        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), bind_id_key="aml_case_id", role="aml-supervisor"),
+        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (403, 404), expected=True, bind_id_key="aml_case_id", role="sales"),
+        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (404,), expected=True, bind_id_key="aml_case_id", role_from_id_key="cross_tenant_identity"),
     ]
     contracts["X9"]["required_dom_checks"] = (
         "x9_officer_sees_case", "x9_supervisor_sees_case", "x9_sales_denied_aml_case",
@@ -786,7 +1131,8 @@ def _build_item_contracts(
     ]
     contracts["X10"]["required_dom_checks"] = (
         "x10_v2_approved_visible", "x10_funnel_v1",
-        "x10_dual_mature_denominators_visible", "x10_marketing_no_drill_link",
+        "x10_v1_mature_denominator_visible", "x10_v2_mature_denominator_visible",
+        "x10_marketing_no_drill_link",
     )
     contracts["X10"]["required_original_id_keys"] = (
         "sales_s01", "rule_version", "baseline_rule_version",
@@ -974,6 +1320,34 @@ def _build_item_contracts(
         "uc21_recoverable_original_id_after", "uc21_absent_from_unknown_queue",
     )
     contracts["UC-21.recovered"]["required_original_id_keys"] = ("recoverable_delivery", "recovery_version")
+
+    # Build scenario-based approved expected-4xx allowlist (never trust resp.expected alone)
+    funnel_403 = _rule("GET", r"^/api/v1/crm/funnel-metrics$", (403,), expected=True)
+    extra_expected_4xx: dict[str, list[dict[str, object]]] = {
+        "midnight": [funnel_403],
+        "flow-standard": [funnel_403],
+        "flow-control": [funnel_403],
+        "flow-sales": [
+            _rule("GET", r"^/api/v1/crm/opportunities/([^/]+)/source-case$", (404,), expected=True, bind_id_key="opportunity_id"),
+            funnel_403,
+        ],
+        "F21": [funnel_403],
+        "X6": [funnel_403],
+        "UC-15.recovered": [funnel_403],
+        "X9": [
+            _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (403, 404), expected=True, bind_id_key="aml_case_id"),
+        ],
+    }
+    for item_id, contract in contracts.items():
+        allowed: list[dict[str, object]] = [
+            rule for rule in contract["required_http"]  # type: ignore[union-attr]
+            if rule.get("expected") is True
+        ]
+        if item_id.startswith("KPI-"):
+            allowed.append(funnel_403)
+        if item_id in extra_expected_4xx:
+            allowed.extend(extra_expected_4xx[item_id])
+        contract["allowed_expected_http"] = allowed
 
     return contracts
 
@@ -1195,6 +1569,11 @@ def _validate_item(
                 isinstance(resp["if_match"], str) and VALID_IF_MATCH_RE.fullmatch(resp["if_match"]) is not None,
                 f"{item_id}.http_responses[{idx}].if_match invalid: {resp['if_match']!r}",
             )
+        if "role" in resp and resp["role"] is not None:
+            require(
+                isinstance(resp["role"], str) and ROLE_RE.fullmatch(resp["role"]) is not None,
+                f"{item_id}.http_responses[{idx}].role invalid: {resp['role']!r}",
+            )
 
     original_ids = item.get("original_ids")
     require(isinstance(original_ids, dict), f"{item_id}.original_ids must be an object")
@@ -1224,7 +1603,7 @@ def _validate_item(
         require(len(assertions) >= 1, f"{item_id}: passed item requires at least one assertion")
         require(all(a["passed"] is True for a in assertions), f"{item_id}: passed item has failing assertion")
         for check in assertions:
-            _check_passed_assertion_consistency(item_id, check)
+            _check_passed_assertion_consistency(item_id, check, original_ids)
         require(
             _has_visible_assertion(assertions),
             f"{item_id}: passed item requires at least one visible DOM assertion (api_only_*/http_status/response_json alone cannot pass)",
@@ -1248,11 +1627,11 @@ def _validate_item(
         )
         unexpected_4xx = [
             r for r in http_responses
-            if 400 <= r["status"] < 500 and r.get("expected") is not True
+            if 400 <= r["status"] < 500 and not _is_approved_expected_4xx(r, contract, original_ids, status)
         ]
         require(
             not unexpected_4xx,
-            f"{item_id}: passed item has unexpected 4xx HTTP response: "
+            f"{item_id}: passed item has unexpected/unapproved 4xx HTTP response: "
             f"{unexpected_4xx[0]['method']} {unexpected_4xx[0]['path']} -> {unexpected_4xx[0]['status']}"
             if unexpected_4xx else "",
         )
@@ -1260,6 +1639,11 @@ def _validate_item(
         if item_id == "X1":
             rc = original_ids.get("recipient_count")
             require(type(rc) is int and rc >= 2, f"X1: passed item requires recipient_count >= 2, got {rc!r}")
+        if item_id == "X7":
+            require(
+                str(original_ids.get("member_b_delivery")) != str(original_ids.get("model_delivery")),
+                "X7: member_b_delivery must differ from model_delivery",
+            )
         if item_id == "X10":
             for dk in ("v1_mature_denominator", "v2_mature_denominator"):
                 dv = original_ids.get(dk)
@@ -1268,42 +1652,16 @@ def _validate_item(
             for dk in ("mature_cohort_denominator", "upgrade_denominator", "renewal_denominator"):
                 dv = original_ids.get(dk)
                 require(type(dv) is int and dv > 0, f"flow-sales: passed item requires positive {dk}, got {dv!r}")
-        if item_id == "flow-control":
-            pack_sha = str(original_ids.get("evidence_pack_sha256", ""))
-            pack_chk = next((a for a in assertions if a["check"] == "flow_control_audit_pack_sha"), None)
-            require(
-                pack_chk is not None
-                and HEX64.fullmatch(pack_sha) is not None
-                and pack_sha in str(pack_chk["expected"]),
-                "flow-control: flow_control_audit_pack_sha must verify exact 64-hex evidence_pack_sha256 (not 'SHA-256' fallback)",
-            )
         for rule in contract["required_http"]:  # type: ignore[union-attr]
-            matched = False
-            for resp in http_responses:
-                if resp["method"] != rule["method"]:
-                    continue
-                m = rule["path_re"].fullmatch(resp["path"])
-                if m is None:
-                    continue
-                if resp["status"] not in rule["statuses"]:
-                    continue
-                if rule["expected"] and resp.get("expected") is not True:
-                    continue
-                if rule["if_match"]:
-                    if_match_val = resp.get("if_match")
-                    if not isinstance(if_match_val, str) or VALID_IF_MATCH_RE.fullmatch(if_match_val) is None:
-                        continue
-                bind_id_key = rule.get("bind_id_key")
-                if bind_id_key is not None and m.lastindex and m.lastindex >= 1:
-                    expected_entity = original_ids.get(str(bind_id_key))
-                    if expected_entity is None or m.group(1) != str(expected_entity):
-                        continue
-                matched = True
-                break
+            matched = any(
+                _rule_matches_http(rule, resp, original_ids, strict_missing=True)
+                for resp in http_responses
+            )
             require(
                 matched,
                 f"{item_id}: missing required HTTP contract {rule['method']} {rule['path_desc']} "
-                f"statuses={rule['statuses']} if_match={rule['if_match']} expected={rule['expected']} bind_id_key={rule.get('bind_id_key')}",
+                f"statuses={rule['statuses']} if_match={rule['if_match']} expected={rule['expected']} "
+                f"bind_id_key={rule.get('bind_id_key')} role={rule.get('role') or rule.get('role_from_id_key')}",
             )
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
         invalid_roles = [r for r in roles_used if r not in VALID_SYNTHETIC_ROLES]
@@ -1339,11 +1697,11 @@ def _validate_item(
         )
         unexpected_4xx = [
             r for r in http_responses
-            if 400 <= r["status"] < 500 and r.get("expected") is not True
+            if 400 <= r["status"] < 500 and not _is_approved_expected_4xx(r, contract, original_ids, status)
         ]
         require(
             not unexpected_4xx,
-            f"{item_id}: not_run item masked observed unexpected 4xx HTTP error: "
+            f"{item_id}: not_run item masked observed unexpected/unapproved 4xx HTTP error: "
             f"{unexpected_4xx[0]['method']} {unexpected_4xx[0]['path']} -> {unexpected_4xx[0]['status']}"
             if unexpected_4xx else "",
         )

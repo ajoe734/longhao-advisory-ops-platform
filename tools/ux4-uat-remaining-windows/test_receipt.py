@@ -65,7 +65,58 @@ def _sample_value_for_id_key(key: str) -> object:
         return 10
     if key == "service_contribution":
         return 1000.0
+    if key == "member_b_delivery":
+        return "00000000-0000-4000-8000-000000000002"
+    if key == "commission_entry_id":
+        return "00000000-0000-4000-8000-000000000003"
+    if key == "cross_tenant_identity":
+        return "tenant-2"
     return sample_uuid
+
+
+def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
+    if chk in ro.COUNT_ZERO_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 0, "actual": 0}
+    if chk in ro.COUNT_ONE_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 1, "actual": 1}
+    if chk in ro.BOOL_TRUE_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": True, "actual": True}
+    if chk in ro.BOOL_FALSE_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": False, "actual": False}
+    if ro.POSITIVE_NUMERIC_RE.fullmatch(chk):
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 1200, "actual": 1200}
+    if ro.MIDNIGHT_COUNT_RE.fullmatch(chk) or ro.REVENUE_JOURNALS_RE.fullmatch(chk):
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 1, "actual": 1}
+    if chk == "f05_source_download_sha256":
+        dl_sha = str(original_ids["source_download_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "64-hex sha256 and bytes > 0", "actual": {"sha256": dl_sha, "bytes": 64}}
+    if chk in ro.HASH_ROUTE_CHECKS:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "#/crm/funnel", "actual": "#/crm/funnel"}
+    if item_id == "flow-control" and chk == "flow_control_audit_pack_sha":
+        pack_sha = str(original_ids["evidence_pack_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"pack {pack_sha}"}
+    if item_id == "flow-control" and chk == "flow_control_commission_reversal_visible":
+        cid = str(original_ids["commission_entry_id"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {cid}", "actual": f"entry {cid}"}
+    if item_id == "flow-control" and chk == "flow_control_commission_reversal_amount_visible":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "-100 or -100", "actual": "reversal -100"}
+    if item_id == "X10" and chk in ("x10_v1_mature_denominator_visible", "x10_v2_mature_denominator_visible"):
+        key = "v1_mature_denominator" if "v1" in chk else "v2_mature_denominator"
+        dv = str(original_ids[key])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {dv}", "actual": f"cohort {dv}"}
+    if item_id == "flow-sales" and chk in ("sales_mature_cohort_visible", "sales_upgrade_denominator_visible", "sales_renewal_denominator_visible"):
+        key = (
+            "mature_cohort_denominator" if "mature" in chk
+            else ("upgrade_denominator" if "upgrade" in chk else "renewal_denominator")
+        )
+        dv = str(original_ids[key])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {dv}", "actual": f"denom {dv}"}
+    if item_id == "X7" and chk == "x7_member_b_still_readable":
+        bid = str(original_ids["member_b_delivery"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {bid}", "actual": f"detail {bid}"}
+    if item_id == "X9" and chk == "x9_cross_tenant_not_found":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "找不到 or 不存在 or 無權限", "actual": "找不到案件"}
+    return {"check": chk, "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"}
 
 
 def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, status: str = "passed") -> dict[str, object]:
@@ -80,30 +131,33 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         (folder / b_name).write_bytes(b_png)
         (folder / a_name).write_bytes(a_png)
 
+    dom_checks = list(contract.get("required_dom_checks", ())) or ["dom_snapshot_visible"]  # type: ignore[arg-type]
+    original_ids: dict[str, object] = {"id": "00000000-0000-4000-8000-000000000001", "version": 1}
+    for req_key in contract.get("required_original_id_keys", ()):  # type: ignore[union-attr]
+        original_ids[str(req_key)] = _sample_value_for_id_key(str(req_key))
+
     http_responses: list[dict[str, object]] = []
     for rule in contract["required_http"]:  # type: ignore[union-attr]
+        sample_path = _sample_path_for_regex(str(rule["path_desc"])).replace("(", "").replace(")", "")
+        bind_key = rule.get("bind_id_key")
+        if bind_key and bind_key in original_ids:
+            sample_path = sample_path.replace("00000000-0000-4000-8000-000000000001", str(original_ids[str(bind_key)]))
         entry: dict[str, object] = {
             "method": rule["method"],
-            "path": _sample_path_for_regex(str(rule["path_desc"])).replace("(", "").replace(")", ""),
+            "path": sample_path,
             "status": rule["statuses"][0],
         }
         if rule["expected"]:
             entry["expected"] = True
         if rule["if_match"]:
             entry["if_match"] = '"1"'
+        if rule.get("role"):
+            entry["role"] = rule["role"]
+        elif rule.get("role_from_id_key"):
+            entry["role"] = str(original_ids[str(rule["role_from_id_key"])])
         http_responses.append(entry)
 
-    dom_checks = list(contract.get("required_dom_checks", ())) or ["dom_snapshot_visible"]  # type: ignore[arg-type]
-    original_ids: dict[str, object] = {"id": "00000000-0000-4000-8000-000000000001", "version": 1}
-    for req_key in contract.get("required_original_id_keys", ()):  # type: ignore[union-attr]
-        original_ids[str(req_key)] = _sample_value_for_id_key(str(req_key))
-    assertions = []
-    for chk in dom_checks:
-        if item_id == "flow-control" and chk == "flow_control_audit_pack_sha":
-            pack_sha = str(original_ids["evidence_pack_sha256"])
-            assertions.append({"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"pack {pack_sha}"})
-        else:
-            assertions.append({"check": chk, "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"})
+    assertions = [_sample_assertion(item_id, chk, original_ids) for chk in dom_checks]
 
     item: dict[str, object] = {
         "id": item_id,
@@ -365,6 +419,102 @@ class RemainingReceiptTests(unittest.TestCase):
         self.assertFalse(res["integrity_only"])
         self.assertEqual(res["acceptance"], "pending")
 
+    def test_r3_null_whitespace_types_4xx_allowlist_and_x7_binding(self) -> None:
+        # 1. Exact R3 Probe 1A (synthetic 89-item): all DOM except flow_control_audit_pack_sha set to null
+        f_null = self.tmp / "r3_null_dom"
+        f_null.mkdir()
+
+        def mut_null_dom(o, _r, _f):
+            for it in o["items"]:
+                for a in it["assertions"]:
+                    if a["kind"] == "dom" and a["check"] != "flow_control_audit_pack_sha":
+                        a["expected"] = None
+                        a["actual"] = None
+
+        _, _, d_null = _build_bundle(f_null, "remaining-all", mut_null_dom)
+        with self.assertRaisesRegex(ValueError, "has null expected"):
+            ro.verify_bundle(f_null, d_null, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+
+        # 2. Whitespace / empty string / type mismatch rejected; legitimate 0 and False preserved
+        type_cases = [
+            ("empty_dom_str", "screens", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "F01")["assertions"][0].update(expected="", actual=""), "empty/whitespace"),
+            ("whitespace_dom_str", "screens", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "F01")["assertions"][0].update(expected="   ", actual="   "), "empty/whitespace"),
+            ("int_on_string_dom_check", "screens", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "F01")["assertions"][0].update(expected=0, actual=0), "non-empty string"),
+            ("str_on_zero_count_check", "kpi", lambda o, _r, _f: next(a for a in o["items"][0]["assertions"] if a["check"] == "no metrics or records after denial").update(expected="0", actual="0"), "integer expected=0"),
+            ("true_on_false_bool_check", "cross", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "X5")["assertions"] if a["check"] == "x5_zero_publication_for_draft").update(expected=True, actual=True), "expected=False"),
+            ("duplicate_pack_sha_fallback", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["assertions"].append({"check": "flow_control_audit_pack_sha", "kind": "dom", "passed": True, "expected": "includes SHA-256", "actual": "SHA-256"}), "exact 64-hex evidence_pack_sha256"),
+            ("self_compare_commission_dom", "flows", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "flow-control")["assertions"] if a["check"] == "flow_control_commission_reversal_visible").update(expected="00000000-0000-4000-8000-000000000003", actual="00000000-0000-4000-8000-000000000003"), "not self-comparison"),
+            ("x9_dom_leaks_case_id", "cross", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "X9")["assertions"] if a["check"] == "x9_cross_tenant_not_found").update(expected="找不到", actual="找不到 00000000-0000-4000-8000-000000000001"), "leaked restricted aml_case_id"),
+            ("forged_403_on_keyboard_passed", "remaining-all", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "keyboard")["http_responses"].append({"method": "POST", "path": "/api/v1/finance/refunds", "status": 403, "expected": True}), "unapproved 4xx"),
+            (
+                "forged_403_on_keyboard_not_run",
+                "interactions",
+                lambda o, r, _f: (
+                    next(x for x in o["items"] if x["id"] == "keyboard").update(
+                        status="not_run",
+                        not_run_reason="missing fixture",
+                        missing_prerequisites=["fixture"],
+                        http_responses=[{"method": "POST", "path": "/api/v1/finance/refunds", "status": 403, "expected": True}],
+                    ),
+                    r["item_statuses"].__setitem__("keyboard", "not_run"),
+                    r["summary"].update(passed=4, not_run=1),
+                ),
+                "unapproved 4xx",
+            ),
+            (
+                "x7_wrong_action_and_missing_b_detail",
+                "remaining-all",
+                lambda o, _r, _f: (
+                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"][0].__setitem__("path", "/api/v1/deliveries/other/retry"),
+                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"][1].__setitem__("path", "/api/v1/deliveries/other"),
+                    next(x for x in o["items"] if x["id"] == "X7")["http_responses"].pop(3),
+                ),
+                "unapproved 4xx|missing required HTTP contract POST",
+            ),
+            (
+                "x7_wrong_role_on_b_detail",
+                "cross",
+                lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X7")["http_responses"][3].__setitem__("role", "member-a"),
+                "role=member-b",
+            ),
+            (
+                "x7_same_a_and_b_delivery",
+                "cross",
+                lambda o, _r, _f: (
+                    next(x for x in o["items"] if x["id"] == "X7")["original_ids"].__setitem__("member_b_delivery", "00000000-0000-4000-8000-000000000001"),
+                    next(a for a in next(x for x in o["items"] if x["id"] == "X7")["assertions"] if a["check"] == "x7_member_b_still_readable").update(
+                        expected="includes 00000000-0000-4000-8000-000000000001",
+                        actual="detail 00000000-0000-4000-8000-000000000001",
+                    ),
+                ),
+                "must differ from model_delivery",
+            ),
+        ]
+        for name, scope, mutate, pattern in type_cases:
+            with self.subTest(name=name):
+                folder = self.tmp / name
+                folder.mkdir()
+                _, _, digest = _build_bundle(folder, scope, mutate)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope=scope)
+
+        # 3. Legitimate 0 and False and scenario-approved expected 4xx MUST remain accepted
+        f_ok = self.tmp / "r3_legit_zero_false_4xx"
+        f_ok.mkdir()
+
+        def mut_legit(o, _r, _f):
+            next(x for x in o["items"] if x["id"] == "flow-sales")["http_responses"].append({
+                "method": "GET",
+                "path": "/api/v1/crm/opportunities/00000000-0000-4000-8000-000000000001/source-case",
+                "status": 404,
+                "expected": True,
+            })
+
+        _, _, d_ok = _build_bundle(f_ok, "remaining-all", mut_legit)
+        res_ok = ro.verify_bundle(f_ok, d_ok, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+        self.assertEqual(res_ok["passed"], 89)
+        self.assertTrue(res_ok["browser_pass"])
+
     def test_codex2_finding3_repro_and_contract_negatives_rejected(self) -> None:
         # Exact Codex2 repro: 500 + wrong-role + http_status + matrix_sha256="c"*64
         f_repro = self.tmp / "f3_repro"
@@ -392,7 +542,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("kind_http_only", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "dom_ok", "kind": "http", "passed": True, "expected": "ok", "actual": "ok"}]), "visible DOM assertion"),
             ("missing_kind", "interactions", lambda o, _r, _f: o["items"][0]["assertions"][0].pop("kind"), "kind missing or invalid"),
             ("response_json_as_dom", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "response_json", "kind": "dom", "passed": True, "expected": "OK", "actual": "OK"}]), "cannot claim kind='dom'"),
-            ("contradictory_expected_actual", "interactions", lambda o, _r, _f: o["items"][0]["assertions"][0].update(expected="OK", actual="ERROR"), "inconsistent expected='OK' vs actual='ERROR'"),
+            ("contradictory_expected_actual", "interactions", lambda o, _r, _f: o["items"][0]["assertions"][0].update(expected="OK", actual="ERROR"), "expected=True|inconsistent expected='OK' vs actual='ERROR'"),
             ("missing_required_dom_check", "interactions", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "midnight")["assertions"].pop(0), "missing required visible DOM assertion"),
             ("missing_required_oid_key", "interactions", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "midnight")["original_ids"].pop("approved_run_id"), "missing required original_ids key"),
             ("negative_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "-1"), "invalid original version"),
@@ -407,7 +557,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("missing_if_match", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"][0].pop("if_match"), "if_match=True"),
             ("missing_expected_403", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.entry")["http_responses"].pop(1), "missing required HTTP contract GET"),
             ("x7_single_get_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X7").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/deliveries", "status": 200}]), "missing required DOM|missing required visible DOM|missing required roles_used|missing required HTTP"),
-            ("x9_missing_404_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X9")["http_responses"].pop(3), "missing required HTTP contract GET"),
+            ("x9_missing_404_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X9")["http_responses"].pop(4), "missing required HTTP contract GET"),
             ("x8_missing_replay_post", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X8")["http_responses"].pop(1), "missing required HTTP contract POST"),
             ("x1_single_recipient", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X1")["original_ids"].__setitem__("recipient_count", 1), "recipient_count >= 2"),
             ("flow_control_sha_fallback", "flows", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "flow-control")["assertions"] if a["check"] == "flow_control_audit_pack_sha").update(expected="includes SHA-256", actual="SHA-256"), "exact 64-hex evidence_pack_sha256"),
@@ -474,7 +624,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("api_only_assertion", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "api_only_200", "kind": "http", "passed": True, "expected": 200, "actual": 200}]), "visible DOM assertion"),
             ("no_version", lambda o, _r, _f: o["items"][0].__setitem__("original_ids", {"id": "abc"}), "original version"),
             ("no_roles", lambda o, _r, _f: o["items"][0].__setitem__("roles_used", []), "roles_used"),
-            ("unexpected_4xx", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 403}), "unexpected 4xx"),
+            ("unexpected_4xx", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 403}), "unexpected/unapproved 4xx"),
             ("skipped_status", lambda o, r, _f: (o["items"][0].__setitem__("status", "skipped"), r["item_statuses"].__setitem__(o["items"][0]["id"], "skipped")), "invalid item status"),
             ("not_run_no_reason", lambda o, r, _f: (o["items"][0].update(status="not_run", not_run_reason="", missing_prerequisites=[]), r["item_statuses"].__setitem__(o["items"][0]["id"], "not_run"), r["summary"].update(passed=4, not_run=1)), "not_run_reason"),
         ]
@@ -564,7 +714,7 @@ class RemainingReceiptTests(unittest.TestCase):
                     set_nr(o, r, _f),
                     o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/deliveries", "status": 403}),
                 ),
-                "masked observed unexpected 4xx",
+                "masked observed unexpected/unapproved 4xx",
             ),
             (
                 "not_run_masked_assertion",

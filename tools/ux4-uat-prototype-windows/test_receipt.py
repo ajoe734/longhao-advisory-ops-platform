@@ -596,6 +596,12 @@ class PrototypeReceiptTests(unittest.TestCase):
             ), "duplicates nav-index..08"),
             ("http_only_assertion", lambda p, _r, _f: p["items"][0].__setitem__("assertions", [{"check": "http_status", "kind": "http", "passed": True, "expected": 200, "actual": 200}]), "visible DOM assertion"),
             ("missing_graph_assertions", lambda p, _r, _f: p["items"][0].__setitem__("assertions", [{"check": "generic_dom", "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"}]), "missing required passing DOM assertions"),
+            ("dup_contradictory_before", lambda p, _r, _f: p["items"][0]["assertions"].insert(0, dict(p["items"][0]["assertions"][4], actual="WRONG")), "duplicate assertion check name"),
+            ("dup_contradictory_after", lambda p, _r, _f: p["items"][0]["assertions"].append(dict(p["items"][0]["assertions"][4], actual="WRONG")), "duplicate assertion check name"),
+            ("dup_identical_required", lambda p, _r, _f: p["items"][0]["assertions"].append(dict(p["items"][0]["assertions"][4])), "duplicate assertion check name"),
+            ("null_custom_dom_assertion", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "custom_dom", "kind": "dom", "passed": True, "expected": None, "actual": None}), "must not be null"),
+            ("whitespace_custom_dom_assertion", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "custom_dom", "kind": "dom", "passed": True, "expected": "  ", "actual": "  "}), "must not be empty/whitespace"),
+            ("empty_list_custom_assertion", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "custom_dom", "kind": "dom", "passed": True, "expected": [], "actual": []}), "must not be empty"),
         ]
         for name, mutate, pattern in cases:
             with self.subTest(name=name):

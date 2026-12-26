@@ -348,6 +348,18 @@ def _validate_item(
             and a["kind"] == "dom"
         ]
         require(len(visible_dom) >= 1, f"{item_id}: passed item requires visible DOM assertion")
+        seen_check_names: set[str] = set()
+        for idx, check in enumerate(assertions):
+            cname = str(check["check"])
+            require(cname not in seen_check_names, f"{item_id}: duplicate assertion check name: {cname!r}")
+            seen_check_names.add(cname)
+            for val_field in ("expected", "actual"):
+                val = check[val_field]
+                require(val is not None, f"{item_id}.assertions[{idx}] ({cname!r}): {val_field} must not be null")
+                if isinstance(val, str):
+                    require(val.strip() != "", f"{item_id}.assertions[{idx}] ({cname!r}): {val_field} must not be empty/whitespace")
+                elif isinstance(val, (list, dict)):
+                    require(len(val) > 0, f"{item_id}.assertions[{idx}] ({cname!r}): {val_field} must not be empty")
         dom_by_name = {str(a["check"]): a for a in visible_dom}
         required_checks = {
             "file_key_matches",
@@ -437,7 +449,8 @@ def _validate_item(
             "frame_transition_occurred", "independent_transition_distinct",
             "node_id_valid", "source_frame_matches_map", "source_node_matches_map",
         }
-        for cname, chk in dom_by_name.items():
+        for chk in assertions:
+            cname = str(chk["check"])
             if cname in checked_special:
                 continue
             require(
@@ -448,6 +461,16 @@ def _validate_item(
             require(
                 dom_by_name["node_id_valid"]["actual"] == node_id,
                 f"{item_id}: node_id_valid actual disagrees with node_id {node_id!r}",
+            )
+        if "source_frame_matches_map" in dom_by_name:
+            require(
+                dom_by_name["source_frame_matches_map"]["actual"] == src_frame,
+                f"{item_id}: source_frame_matches_map actual disagrees with observed_source_frame {src_frame!r}",
+            )
+        if "source_node_matches_map" in dom_by_name:
+            require(
+                dom_by_name["source_node_matches_map"]["actual"] == src_node_id,
+                f"{item_id}: source_node_matches_map actual disagrees with observed_source_node_id {src_node_id!r}",
             )
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
