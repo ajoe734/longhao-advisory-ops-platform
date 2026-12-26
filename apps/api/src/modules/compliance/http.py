@@ -82,11 +82,15 @@ def register(runtime) -> None:
         evidence = SyntheticEvidencePort(world) if runtime.config.synthetic_providers else None
         # Only the host's composition supplies this source, never a request. The synthetic
         # channel knows nothing until it is told, so uses stay unverified by default.
-        if runtime.compliance_usage_source is None and world is not None:
+        if runtime.config.synthetic_providers and runtime.compliance_usage_source is None and world is not None:
             runtime.compliance_usage_source = SyntheticChannel(UUID(world.tenant_id))
         source = runtime.compliance_usage_source
-        service = ComplianceService(runtime, evidence, usage_source=source,
-                                    handoffs=source if isinstance(source, SyntheticChannel) else None)
+        # A publishing source has no authority over finance allocations or incident intake.
+        # Select the reader once. A missing result or outage must never fall back to test facts.
+        handoffs = runtime.compliance_handoffs
+        if handoffs is None and runtime.config.synthetic_providers and isinstance(source, SyntheticChannel):
+            handoffs = source
+        service = ComplianceService(runtime, evidence, usage_source=source, handoffs=handoffs)
 
     def principal(request: Request, roles=READERS, *, actor_type="human"):
         actor = runtime.authenticator.authenticate(

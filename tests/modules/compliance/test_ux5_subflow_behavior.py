@@ -924,10 +924,26 @@ def test_stop_receipt_belongs_to_one_request_even_when_materials_share_a_placeme
     assert second["new_use_blocked"]
 
 
-def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(platform, monkeypatch, schemas):
-    client, runtime = platform
-    channel = runtime.compliance_usage_source
-    desk = Site(client, channel)
+@pytest.fixture(params=["synthetic", "independent"])
+def handoff_site(request):
+    from fastapi.testclient import TestClient
+
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from modules.compliance.channel import SyntheticChannel
+    from qa.test_ux_v4_compliance import TestAuthenticator
+
+    reader = SyntheticChannel(TENANT) if request.param == "independent" else None
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TestAuthenticator(),
+                                        compliance_handoffs=reader)
+    with TestClient(create_app(runtime)) as client:
+        yield Site(client, runtime.compliance_usage_source), reader
+
+
+def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(handoff_site, monkeypatch, schemas):
+    desk, reader = handoff_site
+    client = desk.client
     view, row = submitted(desk, purpose="event", channel="event")
     approved = approve(desk, view, row)
     at = stamp(datetime.now(timezone.utc))
@@ -961,6 +977,15 @@ def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(plat
     assert declare(incident) == declare(allocation) == 201
     assert declare({**incident, "incident_id": str(uuid4())}) == 409
     assert declare({**allocation, "allocation_version": 1}) == 409
+    if reader is not None:
+        # Even the platform administrator's channel declarations cannot fill a missing projection.
+        assert desk.review(uid) == review
+        incident = {**incident, "incident_id": str(uuid4())}
+        allocation = {**allocation, "amount_twd_cents": 735}
+        reader.declare(TENANT, incident)
+        reader.declare(TENANT, allocation)
+    else:
+        reader = desk.source
     with effects(desk, 0):
         shown = facts(checked(read(client, path, AUDITOR), 200, schemas, "ComplianceUsageReview"))
         assert shown["version"] == review["version"] and shown["new_use_blocked"]
@@ -973,8 +998,8 @@ def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(plat
     original(desk, USE, uid, *sent)
     original(desk, ESCALATE, uid, *transfer)
     # A broken projection cannot turn a different tenant's spending into ours.
-    expense = channel.activity_expense(TENANT, UUID(uid), UUID(actual["id"]))
-    accepted = channel.accepted_incident(TENANT, UUID(uid), UUID(escalation["id"]))
+    expense = reader.activity_expense(TENANT, UUID(uid), UUID(actual["id"]))
+    accepted = reader.accepted_incident(TENANT, UUID(uid), UUID(escalation["id"]))
     for name, record in (
         ("activity_expense", replace(expense, tenant_id=uuid4())),
         ("activity_expense", replace(expense, source_ref="another-source")),
@@ -983,8 +1008,17 @@ def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(plat
         ("accepted_incident", replace(accepted, accepted_at=NOW - timedelta(days=1))),
     ):
         with monkeypatch.context() as scoped:
-            scoped.setattr(channel, name, lambda *args: record)
+            scoped.setattr(reader, name, lambda *args: record)
             problem(read(client, path), 503, "COMPLIANCE_HANDOFF_UNAVAILABLE")
+
+    def unavailable(*args):
+        raise OSError("projection unavailable")
+
+    for name in ("activity_expense", "accepted_incident"):
+        with monkeypatch.context() as scoped, effects(desk, 0):
+            scoped.setattr(reader, name, unavailable)
+            problem(read(client, path), 503, "COMPLIANCE_HANDOFF_UNAVAILABLE")
+            problem(read(client, path, "other-tenant"), 404, "COMPLIANCE_MATERIAL_NOT_FOUND")
     assert desk.review(uid) == shown
 
 
