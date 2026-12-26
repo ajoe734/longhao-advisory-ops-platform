@@ -124,7 +124,9 @@ function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
           && matchesControl(item.source, row))))));
   return <div>
     <button type="button" disabled={loading} onClick={() => load()}>{recheck ? "查詢複查新事件" : "查詢授權來源"}</button>
-    {granted && <button type="button" disabled={loading} onClick={() => load(false, true)}>查詢受限複查新事件</button>}
+    {granted && (latest?.control_period_start && latest.control_period_end
+      ? <button type="button" disabled={loading} onClick={() => load(false, true)}>查詢受限複查新事件</button>
+      : <p>缺少控制運作期間，請退回補正後再查詢受限事件。</p>)}
     {loading && <span role="status">查詢中…</span>}
     {failed && <span role="alert">無法取得來源，請確認權限後重試。</span>}
     {page && !loading && <>

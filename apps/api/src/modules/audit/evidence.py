@@ -216,8 +216,8 @@ class M14AuditEvidence:
         latest = finding["submissions"][-1]
         submitted = datetime.fromisoformat(latest["at"])
         now = utc_now()
-        start, end = latest["control_period_start"], latest["control_period_end"]
-        if not finding["created_at"][:10] <= start <= end <= latest["at"][:10]:
+        start, end = latest.get("control_period_start"), latest.get("control_period_end")
+        if not (start and end and finding["created_at"][:10] <= start <= end <= latest["at"][:10]):
             raise PlatformError(409, "AUDIT_OPERATING_PROOF_REQUIRED", "請退回補正缺失建立後的實際控制運作期間。")
         paper = next(item for item in plan["workpapers"] if item["id"] == finding["workpaper_id"])
         sources = tuple(item["source"] for item in plan["samples"] if item["id"] in paper["sample_ids"])
