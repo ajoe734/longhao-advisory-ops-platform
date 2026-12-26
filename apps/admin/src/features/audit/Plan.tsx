@@ -288,6 +288,7 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
     <summary>{row.title} · {severities[row.severity]} · {findingStates[row.state]}{row.related_finding_id ? " · 再發" : ""}</summary>
     <FindingHistory finding={row} extension={extension} /><p>責任人 {ownerLabel}</p>
     <p>關聯底稿 {paperLinks}</p>
+    {row.related_finding_id && <p>再發來源：{row.related_plan_id ?? plan.id} ／ {row.related_finding_id}</p>}
     {canReview && row.state === "submitted" &&
       <Action scope="target" label="提交獨立複查" version={plan.version} onSaved={onSavePlan} submit={(form, intent) => {
         const decision = field(form, "decision");
@@ -547,12 +548,16 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
         ownerLabel={names([row.owner_id])[row.owner_id] ?? row.owner_id}
         paperLinks={refLinks("paper", [row.workpaper_id], papers)}
         canReview={can("review_audit_finding")}
-        canCreateRecurrence={can("create_audit_finding")}
+        canCreateRecurrence={can("create_audit_finding") || can("create_audit_recurrence_finding")}
         reviewerId={independentReviewer && row.owner_id !== plan.reviewer_id ? plan.reviewer_id : undefined}
         onSavePlan={saveMatchingPlan} onExtensionSaved={onExtensionSaved} />)}
       {can("create_audit_finding") && owners.length > 0 && <Action scope="target" label="指派分級缺失" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => {
         const ownerId = field(form, "owner");
+        const priorPlan = field(form, "related_plan_id");
+        const priorFinding = field(form, "related_finding_id");
+        if (Boolean(priorPlan) !== Boolean(priorFinding)) throw new Error("請同時填寫原計畫及缺失編號。");
         return post("findings", {
+          ...(priorPlan ? { related_plan_id: priorPlan, related_finding_id: priorFinding } : {}),
           title: field(form, "title"), description: field(form, "description"), severity: field(form, "severity"),
           due_on: field(form, "due"), workpaper_id: field(form, "paper"), owner_id: ownerId,
           responsible_unit: owners.find((person) => person.id === ownerId)?.responsible_unit,
@@ -560,12 +565,20 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
       }}>
         <Input label="缺失名稱" name="title" /><Note label="缺失與改善要求" name="description" />
         <Choice label="缺失分級" name="severity" options={severities} /><Input label="改善期限（UTC）" name="due" type="date" />
+        <Input name="related_plan_id" label="跨計畫再發 · 原計畫 UUID（選填）" required={false} />
+        <Input name="related_finding_id" label="跨計畫再發 · 原結案缺失 UUID（選填）" required={false} />
         <Choice name="paper" label="關聯底稿" options={papers} />
         <Choice name="owner" label="責任單位／承辦" options={Object.fromEntries(owners.map((person) =>
           [person.id, `${person.responsible_unit ? units[person.responsible_unit] : ""}／${person.label}`]))} />
       </Action>}
 
       <h4>董事會查核報告</h4>
+      {plan.report_history?.map((report) => <details key={report.id}>
+        <summary>{report.interim ? "期中風險報告" : "歷次結案報告"} · {report.issued_at} · 殘餘高風險 {report.residual_high_risk_count}</summary>
+        <p>{report.note} · 當期到期 {report.due_count} · 按期改善率 {fmtRate(report.on_time_rate)}</p>
+        <p>缺失 {refLinks("finding", report.finding_ids, findings)}</p>
+        <code>{report.report_sha256}</code>
+      </details>)}
       {plan.report ? <section>
         <p>{plan.report.note} · {plan.report.issued_at} · {plan.report.issued_by}</p>
         <p>查核範圍 <code>{plan.report.scope_sha256}</code> · 證據包 <code>{plan.report.evidence_pack_sha256}</code></p>
@@ -573,7 +586,7 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
         <p>工時 {plan.report.collection_minutes} 分鐘 · 取證耗時 {plan.report.elapsed_seconds} 秒</p>
         {plan.report.policy_status && <p>
           治理指標（政策 {plan.report.policy_status}）：逾期數 {plan.report.overdue_count ?? 0} · 展延數 {plan.report.extended_count ?? 0} ·{" "}
-          按期結案 {plan.report.on_time_closed_count ?? 0}（按期改善率 {fmtRate(plan.report.on_time_rate)}） ·{" "}
+          當期到期 {plan.report.due_count ?? "未記錄"} · 按期結案 {plan.report.on_time_closed_count ?? 0}（按期改善率 {fmtRate(plan.report.on_time_rate)}） ·{" "}
           再發數 {plan.report.recurrence_count ?? 0}（再發率 {fmtRate(plan.report.recurrence_rate)}） ·{" "}
           殘餘高風險 {plan.report.residual_high_risk_count ?? 0}
         </p>}
@@ -581,8 +594,19 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
         <p>底稿 {refLinks("paper", plan.report.workpaper_ids, papers)}</p>
         <p>缺失 {plan.report.finding_ids.length ? refLinks("finding", plan.report.finding_ids, findings) : "無"}</p>
       </section> : can("issue_audit_report") ?
-        <Action scope="target" label="留存董事會報告" version={plan.version} onSaved={saveMatchingPlan}
-          submit={(form, intent) => post("reports", { note: field(form, "note") }, intent)}><Note label="查核摘要" /></Action> :
+        <Action scope="target" label={plan.findings.some((item) => item.state !== "closed") ? "留存期中風險報告" : "留存董事會報告"}
+          version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => {
+            const interim = plan.findings.some((item) => item.state !== "closed");
+            const start = field(form, "due_start"), end = field(form, "due_end");
+            if (Boolean(start) !== Boolean(end)) throw new Error("請填寫完整統計期間。");
+            return post("reports", { note: field(form, "note"), ...(interim ? { interim } : {}),
+              ...(start ? { due_start: start, due_end: end } : {}) }, intent);
+          }}>
+          <Note label="查核摘要" />
+          <p>到期統計預設使用核定計畫期間。期中報告保留未結風險，不變更改善狀態。</p>
+          <Input name="due_start" label="到期統計起日（含）" type="date" required={false} />
+          <Input name="due_end" label="到期統計迄日（不含）" type="date" required={false} />
+        </Action> :
         <p>證據封存、各樣本完成底稿且缺失皆經獨立結案後，由主辦留存報告。</p>}
     </section>}
   </section>;

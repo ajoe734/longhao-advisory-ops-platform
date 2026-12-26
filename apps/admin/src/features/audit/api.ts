@@ -41,7 +41,7 @@ export type Paper = {
 export type Finding = {
   id: string; title: string; description: string; severity: keyof typeof severities; due_on: string; responsible_unit: keyof typeof units;
   owner_id: string; state: keyof typeof findingStates;
-  related_finding_id?: string;
+  related_plan_id?: string; related_finding_id?: string;
   effective_due_on?: string; original_overdue?: boolean; effective_overdue?: boolean;
   extensions?: ExtensionEntry[];
   submissions: Array<{
@@ -147,7 +147,9 @@ export type Plan = PlanSummary & {
   access_requests?: AccessRequestEntry[];
   samples: Sample[]; workpapers: Paper[]; findings: Array<Finding & { workpaper_id: string }>;
   evidence_pack: (Effort & { sha256: string; sample_ids: string[]; ready_at: string; note: string }) | null;
+  report_history?: Array<NonNullable<Plan["report"]>>;
   report: (Effort & {
+    due_start?: string; due_end?: string; due_count?: number; interim?: boolean;
     id: string; issued_at: string; issued_by: string; sample_ids: string[]; workpaper_ids: string[]; finding_ids: string[];
     scope_sha256: string; evidence_pack_sha256: string; report_sha256: string; note: string;
     overdue_count?: number; extended_count?: number; on_time_closed_count?: number;
@@ -357,7 +359,12 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
   }
   if (segment === "population-gaps") return saved.population_gaps?.at(-1)?.note === data.note;
   if (segment === "access-requests") return saved.access_requests?.at(-1)?.reason === data.reason;
-  if (segment === "reports") return saved.state === "reported" && saved.report?.note === data.note;
+  if (segment === "reports") {
+    const report = data.interim ? saved.report_history?.at(-1) : saved.report;
+    return saved.state === (data.interim ? "evidence_ready" : "reported")
+      && report?.note === data.note && Boolean(report?.interim) === Boolean(data.interim)
+      && (!data.due_start || (report?.due_start === data.due_start && report?.due_end === data.due_end));
+  }
   if (segment === "workpapers") {
     const paper = saved.workpapers.at(-1);
     return paper?.title === data.title && paper?.procedure === data.procedure && paper?.conclusion === data.conclusion
