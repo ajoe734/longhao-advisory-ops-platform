@@ -1472,10 +1472,11 @@ class LegendflowDeliveryService:
         # database/proposals/M09/contract-changes.md); this stays forward
         # compatible so the action appears correctly once a contract change
         # grants that role read access, instead of defaulting to a silent [].
-        if self._has_role(context, {"delivery_supervisor"}):
+        if (self._has_role(context, {"delivery_supervisor"}) and message.status == "failed"
+                and message.expires_at > self._clock()):
             job_id = state.job_by_message.get((message.tenant_id, message.id))
             job = state.jobs.get((message.tenant_id, job_id)) if job_id else None
-            if job is not None and job.status == "dead_letter" and message.status == "failed":
+            if job is not None and job.status == "dead_letter":
                 actions.append("redrive_delivery_event")
         return sorted(set(actions))
 
