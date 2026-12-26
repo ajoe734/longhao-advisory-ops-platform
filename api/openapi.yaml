@@ -1937,6 +1937,24 @@ paths:
         name: contract_id
         required: true
         schema: *id001
+      - in: header
+        name: X-Contract-Change-Operation
+        required: false
+        schema:
+          type: string
+          enum:
+          - create_contract_amendment
+          - terminate_contract
+        description: 契約營運查詢本人原操作時，與 X-Contract-Change-Key 一併提供。
+      - in: header
+        name: X-Contract-Change-Key
+        required: false
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+          pattern: ^[A-Za-z0-9._:-]+$
+        description: 原操作的 Idempotency-Key，須同時指定操作。查無回執時仍須保留待查。
       x-module: M02
       x-allowed-roles:
       - contract_operator
@@ -20073,6 +20091,30 @@ components:
             $ref: '#/components/schemas/ContractServiceRead'
           minItems: 1
           maxItems: 200
+        change_receipt:
+          type: object
+          additionalProperties: false
+          properties:
+            operation:
+              type: string
+              enum:
+              - create_contract_amendment
+              - terminate_contract
+            key:
+              type: string
+              minLength: 8
+              maxLength: 128
+              pattern: ^[A-Za-z0-9._:-]+$
+            actor_id: *id001
+            contract_version: *id018
+            request_sha256: *id016
+          required:
+          - operation
+          - key
+          - actor_id
+          - contract_version
+          - request_sha256
+          description: 僅限 get_contract 查得本人於指定契約的成功回執。版本為原操作寫入後的契約版本，摘要涵蓋 contract_id 與原請求本文。
       required:
       - id
       - tenant_id
@@ -30472,6 +30514,11 @@ components:
         reason_code:
           type: string
           maxLength: 80
+        event_ref:
+          type: string
+          maxLength: 128
+          description: 申辦進度所示的原開通事件。若與目前權益不符，回傳 409 並要求重新查詢。
+          minLength: 1
       required:
       - reason_code
     SubscriptionPlan:

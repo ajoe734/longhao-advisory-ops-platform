@@ -182,6 +182,23 @@ async function progress(t, value, member = false) {
   return { ...view, text };
 }
 
+test("an unanswered first lookup has a plan but no submission or recovery action", async t => {
+  const staff = await progress(t, { legendflow: {
+    ...unknown, state: "pending", submitted_at: null, last_checked_at: null, escalation_required_at: unknown.next_check_at,
+  } });
+  const row = [...staff.document.querySelectorAll("tbody tr")].find(item => item.textContent.includes("LegendFlow 同步"));
+  assert.equal(row.dataset.blocking, "true");
+  assert.match(staff.text(), /首次查詢尚未取得回應.*尚未送出開通/);
+  assert.match(staff.text(), /legendflow-activation:.*下一次自動查詢.*請資訊維運向來源確認/);
+  assert.doesNotMatch(staff.text(), /已送出|恢復原開通事件/);
+});
+
+test("members awaiting a first lookup see no technical reference or request to pay again", async t => {
+  const member = await progress(t, { legendflow: { state: "pending", receipt: null } }, true);
+  assert.match(member.text(), /內部權益有效，網站可用性待確認。不需再次付款或簽署/);
+  assert.doesNotMatch(member.text(), /資訊維運|legendflow-activation|下一次自動查詢|恢復原開通事件/);
+});
+
 test("staff see the original activation event, the next check and when escalation is due", async t => {
   const { document, text } = await progress(t, { legendflow: unknown });
   const panel = document.querySelector('[data-state="unknown"]');

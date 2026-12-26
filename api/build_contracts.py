@@ -41,7 +41,12 @@ op('M02','get','/applications/{application_id}/customer-signature','get_customer
 op('M02','post','/webhooks/customer-signatures','receive_customer_signature','CustomerSignatureCallback','CallbackReceipt','驗證客戶簽署完成回呼','signature_adapter','integration',202)
 op('M02','get','/applications/{application_id}/company-acceptance','get_company_acceptance_review',None,'CompanyAcceptanceReview','讀取承接決定所依據的申辦版本、簽署、審查與收款引用','company_acceptor,contract_operator')
 op('M02','post','/applications/{application_id}/company-acceptance','decide_company_acceptance','CompanyAcceptanceRequest','CompanyAcceptance','KYC、適合度與 AML clearance 完成後記錄公司承諾','company_acceptor',cas=True)
-op('M02','get','/contracts/{contract_id}','get_contract',None,'Contract','查看契約成立、生效與服務期間','contract_operator','customer')
+contract_changes=('create_contract_amendment','terminate_contract')
+change_key={'type':'string','minLength':8,'maxLength':128,'pattern':'^[A-Za-z0-9._:-]+$'}
+op('M02','get','/contracts/{contract_id}','get_contract',None,'Contract','查看契約成立、生效與服務期間','contract_operator','customer',
+   extra_params=[
+    {'in':'header','name':'X-Contract-Change-Operation','required':False,'schema':{'type':'string','enum':list(contract_changes)},'description':'契約營運查詢本人原操作時，與 X-Contract-Change-Key 一併提供。'},
+    {'in':'header','name':'X-Contract-Change-Key','required':False,'schema':dict(change_key),'description':'原操作的 Idempotency-Key，須同時指定操作。查無回執時仍須保留待查。'}])
 op('M02','post','/contracts/{contract_id}/amendments','create_contract_amendment','AmendmentRequest','Application','升級或變更形成新申辦與明確差額','contract_operator','customer',201,True)
 op('M02','post','/contracts/{contract_id}/termination','terminate_contract','TerminationRequest','Contract','記錄契約終止及退款評估','contract_operator',cas=True)
 op('M02','get','/customers/{customer_id}/entitlements','list_customer_entitlements',None,'EntitlementPage','列示服務權限及有效區間','contract_operator','customer')
@@ -732,6 +737,9 @@ for name, discriminator, success in [('CustomerSignatureCallback','result','sign
 # GAP-M02-CONTRACT-SERVICES
 add('ContractServiceRead',{'contract_service_id':U,'service_code':string(maxlen=80),'service_period_start':T,'service_period_end':T,'untaxed_service_amount':ref('Money'),'status':enum('locked','eligible','active','suspended','expired','revoked')},d='M02 contract.contract_service 的可開立發票讀取投影；status 為相應 entitlement 的目前安全狀態。')
 S['Contract']['properties']['services']={'type':'array','description':'此契約下所有服務期；`contract_service_id` 可直接用於 M14 InvoiceLineCreate。','items':ref('ContractServiceRead'),'minItems':1,'maxItems':200}
+S['Contract']['properties']['change_receipt']=obj({
+    'operation':enum(*contract_changes),'key':change_key,'actor_id':U,'contract_version':POS,'request_sha256':SHA,
+},desc='僅限 get_contract 查得本人於指定契約的成功回執。版本為原操作寫入後的契約版本，摘要涵蓋 contract_id 與原請求本文。')
 # GAP-M03-SUITABILITY-READ
 add('SuitabilityAssessmentList',{'items':{'type':'array','items':ref('SuitabilityAssessment')}})
 op('M03','get','/applications/{application_id}/suitability-assessments','list_suitability_assessments',None,'SuitabilityAssessmentList','依申請列出適合度評估歷史','suitability_reviewer',
@@ -838,7 +846,8 @@ subscription_plan = enum('model_signal','standard_member','dedicated_member')
 subscription_check = enum('pending','passed','failed')
 add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U)},['plan_id'])
 add('SubscriptionRevision',{'plan_id':subscription_plan,'handoff_id':nullable(U)},['plan_id'])
-add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80)})
+add('SubscriptionActivationRetry',{'reason_code':string(maxlen=80),
+    'event_ref':{**string('申辦進度所示的原開通事件。若與目前權益不符，回傳 409 並要求重新查詢。',128),'minLength':1}},['reason_code'])
 add('SubscriptionPlan',{'plan_id':subscription_plan,'title':nullable(string(maxlen=120)),'service_scope':nullable(string(maxlen=300)),
     'fixed_price':nullable(ref('Money')),'billing_interval':nullable(enum('month','year','one_time')),'capacity':nullable(POS),'package_version_id':nullable(U),
     'shared_model_ref':nullable(string(maxlen=160)),'policy_status':enum('TBD'),'pricing_mode':enum('fixed'),'simulation':B,
