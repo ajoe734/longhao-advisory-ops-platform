@@ -45,17 +45,16 @@ export async function exercise(name, page, origin, delivery, capture) {
     case "delivery": {
       await open("delivery-operator");
       await row(delivery);
-      await root.locator(".recovery-detail").getByText("結果未知", { exact: false }).first().waitFor();
-      await see("結果未知");
+      await see("訊號投遞 · 結果未知");
       const result = await act("查詢原始結果", "query_original");
       assert.equal(result.id, delivery);
       assert.equal(result.state, "succeeded");
       assert.equal(result.provider_ref, "synthetic-ops-original");
-      await see("已成功");
+      await see("訊號投遞 · 已成功");
       await open("delivery-supervisor");
       await row(delivery);
-      await root.getByLabel("根因").selectOption("callback_lost");
-      await root.getByLabel("後續工作").selectOption("provider_improvement");
+      await root.getByLabel(/^根因/).selectOption("callback_lost");
+      await root.getByLabel(/^後續工作/).selectOption("provider_improvement");
       const closed = await act("驗證結果並結案", "close");
       assert.equal(closed.resolution.closure.current, true);
       await see("原業務成立 1 次");
@@ -113,7 +112,15 @@ export async function exercise(name, page, origin, delivery, capture) {
         await row(id);
         await act("執行核准演練", "run");
         await see(index ? "還原完成，待獨立驗證 · v6" : "演練未通過 · v3");
-        await see(index ? "目標未核定，不判定達標" : "備份批次完整性不符");
+        const effects = root.locator("article:visible dl div:visible").filter({ hasText: "新增外部動作" });
+        assert.equal(await effects.locator("dd").innerText(), "0 筆");
+        if (index) {
+          await see("目標未核定，不判定達標");
+        } else {
+          const integrity = root.getByRole("row", { name: /備份批次完整性/ });
+          assert.equal(await integrity.locator("td").first().innerText(), "不符");
+          await capture(integrity, "備份批次完整性不符");
+        }
       }
       assert.equal(await button("驗證通過").count(), 0);
       await open("finance-checker", drill);
