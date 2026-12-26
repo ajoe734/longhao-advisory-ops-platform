@@ -76,7 +76,8 @@ function mount(t, screen, path, template, routes, identity = staff, search) {
   };
   window.eval(code);
   t.after(() => { window.unmount(); window.close(); assert.deepEqual(unexpected, []); });
-  window.render(screen, { path, template, identity, fetcher, search });
+  const renderAs = actor => window.render(screen, { path, template, identity: actor, fetcher, search });
+  renderAs(identity);
   const text = () => document.body.textContent;
   const button = label => [...document.querySelectorAll("button")].find(row => row.textContent === label);
   const field = label => [...document.querySelectorAll("label")].find(row => row.textContent.trim().startsWith(label)).querySelector("input");
@@ -86,7 +87,7 @@ function mount(t, screen, path, template, routes, identity = staff, search) {
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   };
   const pick = label => [...document.querySelectorAll("label")].find(row => row.textContent.trim().startsWith(label)).querySelector("input").click();
-  return { window, document, text, button, field, type, pick, posts, confirms, waitFor: value => until(() => text().includes(value), value) };
+  return { window, document, text, button, field, type, pick, posts, confirms, renderAs, waitFor: value => until(() => text().includes(value), value) };
 }
 
 // ------------------------------------------------------------- S04.1 / S04.2
@@ -772,3 +773,68 @@ test("S04.3 reload drops stale refund data while loading, on 503 and on missing 
   await ui.waitFor("無退款案件");
   assert.deepEqual(ui.posts, []);
 });
+
+test("S04.3 original key survives another contract version and is hidden from another operator", async t => {
+  let version = 2;
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: () => Response.json({ ...contract, version }, { headers: { ETag: '"' + version + '"' } }),
+    ["POST " + contractUrl + "/termination"]: () => problem(503, "uncertain"),
+  } });
+  (await prepareChange(ui, "termination")).click();
+  await ui.waitFor("結果尚未確認");
+  const key = ui.posts[0].key;
+  assert.match(drawer(ui), new RegExp(uuid(503)));
+  const storage = JSON.stringify(ui.window.sessionStorage);
+  assert.ok(storage.includes(key));
+  for (const field of ["customer_request", uuid(61), "2026-12-20", staff.authorization]) assert.ok(!storage.includes(field));
+  version++;
+  ui.button("查詢原筆").click();
+  await ui.waitFor("版本 3");
+  assert.ok(drawer(ui).includes(key));
+  assert.ok(ui.button("接續目前期間").disabled);
+  ui.button("關閉").click();
+  ui.button("契約變更、續期與終止").click();
+  assert.ok(drawer(ui).includes(key));
+  ui.renderAs({ ...staff, key: "second", actor_id: uuid(100) });
+  await ui.waitFor("無法核對原操作");
+  assert.ok(!ui.text().includes(key));
+  assert.ok(ui.button("接續目前期間").disabled);
+  ui.renderAs(staff);
+  await ui.waitFor(key);
+  assert.ok(ui.button("接續目前期間").disabled);
+  assert.equal(ui.posts.length, 1);
+});
+
+test("S04.3 a refusal allows correction, an acknowledged renewal unlocks only after a new read", async t => {
+  let version = 2;
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: () => Response.json({ ...contract, version }, { headers: { ETag: '"' + version + '"' } }),
+    ["POST " + contractUrl + "/amendments"]: n => n === 1 ? problem(409, "service_period_gap")
+      : Response.json({ id: uuid(66), tenant_id: contract.tenant_id, customer_id: contract.customer_id, package_version_id: contract.package_version_id,
+          contract_id: contract.id }, { status: 201, headers: { ETag: '"3"' } }),
+  } });
+  const send = await prepareChange(ui, "amendments");
+  send.click();
+  await ui.waitFor("有空窗，未儲存");
+  assert.ok(!send.disabled);
+  send.click();
+  await ui.waitFor("已收到操作回執");
+  assert.ok(ui.button("接續目前期間").disabled);
+  version++;
+  ui.button("重新載入契約").click();
+  await ui.waitFor("版本 3");
+  assert.ok(!ui.button("接續目前期間").disabled);
+  assert.equal(ui.posts.length, 2);
+});
+
+for (const reply of [() => problem(409, "idempotency_conflict"), () => Response.json({}, { status: 202 }),
+  () => Response.json({ id: uuid(66), contract_id: uuid(77) }, { status: 201, headers: { ETag: '"3"' } })]) {
+  test("S04.3 ambiguous renewal acknowledgement remains locked " + reply().status, async t => {
+    const ui = openContract(t, { routes: { ["POST " + contractUrl + "/amendments"]: reply } });
+    (await prepareChange(ui, "amendments")).click();
+    await ui.waitFor("結果尚未確認");
+    assert.ok(ui.button("確認變更").disabled);
+    assert.equal(ui.posts.length, 1);
+    assert.ok(drawer(ui).includes(ui.posts[0].key));
+  });
+}

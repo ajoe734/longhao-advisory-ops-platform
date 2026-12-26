@@ -9,6 +9,7 @@ import { request as subscriptionRequest, type Progress } from "../features/subsc
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
 import type { AcceptanceReview, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
+import { reconcileChange, reserveChange, useChangeHold, type ChangeOperation } from "../features/contracts_entitlements/contractCommand";
 import type { DecisionDraft, GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
 import { AvailableServices } from "../features/matching/AvailableServices";
@@ -451,6 +452,8 @@ const changeErrors: Record<string, string> = {
   service_period_overlap: "新期間與目前期間重疊，會重複收費，未儲存。請修正起始日。",
   service_period_gap: "新期間與目前期間之間有空窗，未儲存。請修正起始日。",
   customer_consent_required: "條件已變更，需先取得客戶同意，未儲存。",
+  subscription_terms_unavailable: "請重新核對核定方案與固定費用，未儲存。",
+  contract_not_amendable: "契約目前不可變更，未儲存。",
   termination_already_registered: "此契約已登記終止，請重新載入。",
   contract_termination_registered: "此契約已登記終止，不能再續約。",
   stale_version: "契約已修改，請重新載入並比較後再決定。",
@@ -459,18 +462,32 @@ const changeErrors: Record<string, string> = {
 function changeFailure(failure: unknown) {
   const known = failure instanceof M02ApiError ? changeErrors[failure.problem.code] : undefined;
   if (known) return `${known}（${describe(failure)}）`;
-  return failure instanceof M02ApiError && failure.problem.status < 500
-    ? describe(failure) : `結果尚未確認，請重新載入契約核對後再決定，勿直接重送。（${describe(failure)}）`;
+  return describe(failure);
 }
 
-export function ContractScreen({ path, template, fetcher }: ScreenProps) {
-  const id = routeParam(path, template);
+export function ContractScreen(props: ScreenProps) {
+  const id = routeParam(props.path, props.template);
+  if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
+  return <ContractCase key={JSON.stringify([id, props.identity?.key, props.identity?.actor_id])}
+    id={id} fetcher={props.fetcher} actor={props.identity?.actor_id ?? ""} />;
+}
+
+function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetch; actor: string }) {
   const api = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const session = useMemo(() => ({ live: false }), [api, id, actor]);
+  useLayoutEffect(() => {
+    session.live = true;
+    return () => { session.live = false; };
+  }, [session]);
   const [contract, reload] = useViewState<M02View<Contract>>(
-    () => id ? api.getContract(id).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m02Failed<Contract>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
-    { kind: "loading" }, [api, id],
+    () => api.getContract(id).then(({ value, etag }) => {
+      if (value.id !== id || !value.tenant_id || !value.customer_id || !Number.isSafeInteger(value.version)
+        || value.version < 1 || etag !== '"' + value.version + '"') throw new Error("無法核對契約版本。");
+      if (session.live) reconcileChange(value, actor);
+      return { kind: "ready" as const, value };
+    }).catch((failure) => m02Failed<Contract>(failure)),
+    { kind: "loading" }, [session],
   );
   const customerId = contract.kind === "ready" ? (contract.value as unknown as { customer_id: string }).customer_id : null;
   const [entitlements, reloadEntitlements] = useViewState<M02View<Entitlement[]>>(
@@ -496,9 +513,9 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
     }, null, [fetcher, currentContract],
   );
   const freshRefund = refund?.source === currentContract ? refund : null;
-  const [changing, setChanging] = useState(false);
+  const hold = useChangeHold(currentContract, actor);
+  const changing = hold?.kind === "busy";
   const [changeError, setChangeError] = useState<string | null>(null);
-  if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
   const suspend = async (entitlementId: string, etag: string, reasonCode: string, evidenceRef: string) => {
     try {
       if (!confirmImpact({ subject: `契約 ${id} 的服務權限 ${entitlementId}`, version: etag,
@@ -509,47 +526,89 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
       reloadEntitlements();
     } catch (failure) { setError(describe(failure)); }
   };
-  // One contract command at a time, always against the version the operator is looking at.
-  const change = async (run: (current: Awaited<ReturnType<FetchM02Api["getContract"]>>) => Promise<boolean>) => {
-    if (changing) return;
-    setChanging(true);
+  const change = async (request: TerminationRequest | RenewalRequest) => {
+    const termination = "evidenceId" in request;
+    const operation: ChangeOperation = termination ? "terminate_contract" : "create_contract_amendment";
+    if (!session.live || !currentContract || !actor || hold) return;
+    const reservation = reserveChange(currentContract, operation);
+    if (!reservation) return;
+    const original = { actor, operation, version: currentContract.version, key: reservation.key, sent: new Date().toISOString() };
     setChangeError(null);
+    let sent = false;
     try {
-      const current = await api.getContract(id);
-      if (contract.kind !== "ready" || contract.value.version !== current.value.version) {
-        setChangeError("契約已修改，請重新載入並比較後再決定。");
-      } else if (await run(current)) {
-        reload();
+      const { value, etag } = await api.getContract(id);
+      if (!session.live) return;
+      if (value.id !== id || value.tenant_id !== currentContract.tenant_id || value.customer_id !== currentContract.customer_id
+        || value.application_id !== currentContract.application_id || !value.allowed_actions.includes(operation)) {
+        setChangeError("無法核對本契約或操作權限，未送出。請重新載入。");
+        return;
       }
-    } catch (failure) { setChangeError(changeFailure(failure)); } finally { setChanging(false); }
+      if (original.version !== value.version || etag !== '"' + original.version + '"') {
+        reservation.save({ ...original, kind: "changed" });
+        return;
+      }
+      const [terms] = value.service_selections;
+      if (!terms) throw new Error("契約條件尚未確認。");
+      if (!confirmImpact({ subject: `契約 ${id}`, version: value.version, effective: request.effectiveAt,
+        amount: termination ? "待財會評估" : `${request.amount} ${terms.quoted_price.currency}`,
+        consequence: termination ? "於生效時間終止此契約的服務並啟動退費評估，其他契約不受影響" : "新增接續期間；目前期間與其他契約不變" })) return;
+
+      original.sent = new Date().toISOString();
+      reservation.save({ ...original, kind: "unknown" });
+      sent = true;
+      if (termination) {
+        const result = await api.terminateContract(id, etag, {
+          requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode,
+          customer_request_evidence_id: request.evidenceId, refund_evaluation_required: true,
+        }, original.key);
+        const receipt = result.value;
+        if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
+          || receipt.application_id !== value.application_id || receipt.version !== value.version + 1
+          || result.etag !== '"' + receipt.version + '"'
+          || Date.parse(receipt.termination_requested_at ?? "") !== Date.parse(request.requestedAt)
+          || Date.parse(receipt.termination_effective_at ?? "") !== Date.parse(request.effectiveAt)) return;
+      } else {
+        const result = await api.createContractAmendment(id, etag, {
+          amendment_type: "renewal", new_package_version_id: value.package_version_id, effective_at: request.effectiveAt,
+          service_selections: [{ ...terms, quoted_price: { ...terms.quoted_price, amount: request.amount } }],
+          ...(request.consentId ? { customer_consent_evidence_id: request.consentId } : {}),
+        }, original.key);
+        const receipt = result.value;
+        if (!receipt?.id || receipt.contract_id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
+          || receipt.package_version_id !== value.package_version_id || result.etag !== '"' + (value.version + 1) + '"') return;
+      }
+      reservation.save({ ...original, kind: "confirmed" });
+      if (session.live) reload();
+    } catch (failure) {
+      const problem = failure instanceof M02ApiError ? failure.problem : null;
+      if (sent && problem?.status === 412) {
+        reservation.save({ ...original, kind: "changed" });
+      } else if (!sent || (problem && ([400, 401, 403, 404, 422, 428].includes(problem.status)
+          || (problem.status === 409 && Object.hasOwn(changeErrors, problem.code))))) {
+        if (sent) reservation.save(null);
+        if (session.live) setChangeError(sent ? changeFailure(failure) : "未送出，請核對原契約與操作儲存狀態。");
+      } else if (problem?.correlation_id) {
+        reservation.save({ ...original, kind: "unknown", reference: problem.correlation_id });
+      }
+    } finally {
+      reservation.finish();
+    }
   };
-  const terminate = (request: TerminationRequest) => change(async (current) => {
-    if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version, amount: "待財會評估",
-      effective: request.effectiveAt, consequence: "於生效時間終止此契約的服務並啟動退費評估，其他契約不受影響" })) return false;
-    await api.terminateContract(id, current.etag, { requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode, customer_request_evidence_id: request.evidenceId, refund_evaluation_required: true }, idempotencyKey("terminate_contract"));
-    return true;
-  });
-  const renew = (request: RenewalRequest) => change(async (current) => {
-    const [terms] = current.value.service_selections;
-    if (!terms) return false;
-    if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version, amount: `${request.amount} ${terms.quoted_price.currency}`,
-      effective: request.effectiveAt, consequence: "新增接續期間；目前期間與其他契約不變" })) return false;
-    await api.createContractAmendment(id, current.etag, {
-      amendment_type: "renewal", new_package_version_id: current.value.package_version_id, effective_at: request.effectiveAt,
-      service_selections: [{ ...terms, quoted_price: { ...terms.quoted_price, amount: request.amount } }],
-      ...(request.consentId ? { customer_consent_evidence_id: request.consentId } : {}),
-    }, idempotencyKey("create_contract_amendment"));
-    return true;
-  });
   return <><ActionError error={error} />
     {contract.kind === "ready" && contract.value.state === "terminated" &&
       <StatePanel kind="terminal" status="已終止" effective={contract.value.terminated_at ?? "未提供"}
         impact={`契約 ${id} 的對應服務`} />}
     <CaseDrawer available={contract.kind === "ready"} open="契約變更、續期與終止" title="契約變更、續期與終止影響">
+      {hold?.kind === "unknown" && <StatePanel kind="unknown" request={hold.key} sent={hold.sent}
+        owner="契約營運" last="尚無命令回執" query={reload}
+        guidance={`結果尚未確認，請以原操作鍵核對回執。原版本 ${hold.version}，重新載入契約不會解除鎖定。${hold.reference ? "參考識別 " + hold.reference : ""}`} />}
+      {hold?.kind === "blocked" && <p role="alert">無法核對原操作，請由原操作人查明，勿重送。</p>}
+      {hold?.kind === "changed" && <p role="alert">契約已修改，請重新載入並比較後再決定。</p>}
+      {hold?.kind === "confirmed" && <p role="status">已收到操作回執，請重新載入新版契約。</p>}
       {contract.kind === "ready" ? <ContractChangePanel key={contract.value.version} contract={contract.value}
         entitlements={entitlements.kind === "ready" ? entitlements.value : []}
         refund={freshRefund?.value} loadingRefund={!freshRefund && !!contract.value.application_id} onReloadRefund={reloadRefund}
-        busy={changing} error={changeError} onRenew={renew} onTerminate={terminate} />
+        busy={!actor || !!hold} error={changeError} onRenew={change} onTerminate={change} />
         : <p role="status">{contract.kind === "loading" ? "契約載入中…" : "契約目前無法確認。"}</p>}
       <button type="button" disabled={changing || contract.kind === "loading"} onClick={reload}>重新載入契約</button>
     </CaseDrawer>
