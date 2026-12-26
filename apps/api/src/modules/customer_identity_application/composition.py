@@ -57,7 +57,7 @@ class M01Host:
             raise RuntimeError("M01 requires PostgreSQL")
         require_trusted(self.repository, "atomic")
         require_trusted(self.repository.protection, "seal", "unseal")
-        require_trusted(self.identity_provider, "verify")
+        require_trusted(self.identity_provider, "verify", "is_account_proof")
         require_trusted(self.evidence, "exists", "customer_authored", "merge_allowed", "content_sha256",
                         "content_size", "answers")
         require_trusted(self.customer_sources, "snapshots")

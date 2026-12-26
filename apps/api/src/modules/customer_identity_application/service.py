@@ -28,6 +28,7 @@ from .domain import (
     Job,
     LegendFlowRegistration,
     MergeCase,
+    MergeEvidencePolicy,
     MergeStatement,
     NotFoundError,
     OutboxEvent,
@@ -305,24 +306,10 @@ class CustomerIdentityApplicationService:
                         error = ConflictError("revoked identity cannot be silently relinked", code="identity_revoked")
                         return _Outcome({}, error.status, "customer", customer_id, customer.version, error)
                     return _Outcome(existing.to_api([]), 201, "customer", customer_id, customer.version)
-                if not self._open_merge_exists(state, context.tenant_id, customer_id, existing.customer_id):
-                    merge_case = MergeCase(
-                        id=new_id(),
-                        tenant_id=context.tenant_id,
-                        source_customer_id=customer_id,
-                        target_customer_id=existing.customer_id,
-                        proposer_id=context.actor_id,
-                        evidence_asset_ids=[proof_ref],
-                        reason_code="external_subject_conflict",
-                        # A conflicting link proof (sign-up or re-verification) does not prove
-                        # two accounts belong to one person; leave statements empty so
-                        # identity_evidence_required stays true until submitted via propose_customer_merge.
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    state.merge_cases[(context.tenant_id, merge_case.id)] = merge_case
-                error = ConflictError("external subject is already linked; a restricted merge review was created", code="identity_link_conflict")
-                return _Outcome({}, error.status, "customer", customer_id, customer.version, error)
+            # A link authenticates one subject. Never create or supplement a merge from
+            # a rejected link, even if a previous review has already requested evidence.
+            if existing_id or proof_ref in state.sign_up_proofs(context.tenant_id):
+                raise ConflictError("external subject is already linked", code="identity_link_conflict")
             linked = ExternalIdentity(
                 id=new_id(),
                 tenant_id=context.tenant_id,
@@ -406,6 +393,12 @@ class CustomerIdentityApplicationService:
         request = {"customer_id": customer_id, "identity_id": identity_id, **body}
         return self._run_command(context, "revoke_external_identity", idempotency_key, request, correlation_id, mutate)
 
+    def _merge_evidence(self, state: StoreState, tenant_id: str) -> MergeEvidencePolicy:
+        return MergeEvidencePolicy(
+            state.sign_up_proofs(tenant_id),
+            lambda asset: self.identity_provider.is_account_proof(tenant_id, asset),
+        )
+
     def propose_customer_merge(
         self,
         context: ActorContext,
@@ -438,11 +431,7 @@ class CustomerIdentityApplicationService:
         def mutate(state: StoreState) -> _Outcome:
             self._stored_customer(state, context.tenant_id, source_id)
             self._stored_customer(state, context.tenant_id, target_id)
-            if state.sign_up_proofs(context.tenant_id, {source_id, target_id}).intersection(evidence_ids):
-                raise ValidationError(
-                    "帳號註冊時的驗證紀錄只能說明該帳號，不能作為本人驗證依據", code="sign_up_proof_not_evidence",
-                    field_name="evidence_asset_ids",
-                )
+            self._merge_evidence(state, context.tenant_id).validate(evidence_ids)
             if self._open_merge_exists(state, context.tenant_id, source_id, target_id):
                 existing = next(
                     case for (tenant, _), case in state.merge_cases.items()
@@ -513,7 +502,9 @@ class CustomerIdentityApplicationService:
                 raise ConflictError("merge case is already decided", code="merge_case_already_decided")
             if context.actor_id in case.makers:
                 raise ForbiddenError("maker cannot review the same merge case", code="maker_checker_violation")
-            if body["decision"] == "approve" and case.identity_evidence_required:
+            policy = self._merge_evidence(state, context.tenant_id)
+            policy.validate(reviewer_evidence)
+            if body["decision"] == "approve" and case.identity_evidence_required(policy):
                 # The reviewer's own attachment does not count, or one person would decide alone.
                 raise ValidationError(
                     "聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據", code="identity_evidence_required",
@@ -2173,13 +2164,17 @@ class CustomerIdentityApplicationService:
         def query(state: StoreState) -> ServiceResponse:
             case = self._stored_merge(state, context.tenant_id, merge_case_id)
             self._audit(state, context, "get_customer_merge", "merge_case", case.id, case.version, correlation_id, "succeeded")
+            policy = self._merge_evidence(state, context.tenant_id)
             data = {
                 **case.to_api(self._merge_actions(case, context)),
                 "reason_code": case.reason_code,
                 "evidence_asset_ids": list(case.evidence_asset_ids),
                 "reviewer_evidence_asset_ids": list(case.reviewer_evidence_asset_ids),
-                "identity_evidence_required": case.identity_evidence_required,
-                "statements": [row.to_api() for row in case.statements],
+                "identity_evidence_required": case.identity_evidence_required(policy),
+                # Keep historical authors and reasons without presenting their account
+                # assertions as evidence. The original append-only rows stay intact.
+                "statements": [row.to_api() if policy.accepts(row.evidence_asset_ids)
+                               else replace(row, evidence_asset_ids=[]).to_api() for row in case.statements],
             }
             sides = [(side, customer_id, state.linked_customers(context.tenant_id, customer_id)) for side, customer_id in (
                 ("source", case.source_customer_id), ("target", case.target_customer_id),
