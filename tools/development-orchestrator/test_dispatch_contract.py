@@ -54,10 +54,12 @@ class FailedEvidenceContractTests(FailedEvidenceBoard, unittest.TestCase):
         self.call("decline-acceptance-review", request_id, "self", actor="Codex", reject=True, **env)
         self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "MERGE_SHA": self.sha})
         self.assertEqual(self.task(), task)
+        queued_review = runtime.build_dispatch_event(task, "Codex2", self.decision().reason.value, {})
         self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
         self.call("decline-acceptance-review", request_id, "stale", actor="Codex2", reject=True, **env)
         self.assertNotIn("reviewed_sha", self.task())
         self.assertEqual(self.task()["status"], "review")
+        self.assertTrue(runtime.stale_dispatch_skip_message(self.config, queued_review, {"TOOL": self.task()}))
 
 
 class DispatchContractTests(unittest.TestCase):

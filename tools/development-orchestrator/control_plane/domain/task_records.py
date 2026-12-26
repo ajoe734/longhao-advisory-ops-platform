@@ -66,8 +66,11 @@ def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], ta
     if decision is None or decision.reason.value != reason or decision.target_agent != target_agent:
         return None
     request = task.get("acceptance_review_request")
-    if is_failed_evidence_request(request):
-        queued = (event.get("metadata") or {}).get("task") or event.get("task") or {}
+    queued = (event.get("metadata") or {}).get("task") or event.get("task") or {}
+    # CI recovery can keep the reviewer, reason and SHA while removing the
+    # assessment. Reject both directions of that change even before enqueue.
+    if is_failed_evidence_request(request) or (
+            isinstance(queued, dict) and is_failed_evidence_request(queued.get("acceptance_review_request"))):
         if not isinstance(queued, dict) or any(queued.get(k) != task.get(k) for k in (
                 "acceptance_review_request", "candidate_sha", "candidate_generation", "candidate_branch")):
             return None

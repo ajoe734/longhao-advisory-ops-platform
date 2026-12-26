@@ -72,6 +72,12 @@ class FailedEvidenceRecoveryTests(FailedEvidenceDispatchBoard, unittest.TestCase
         self.assertEqual(self.task()["status"], "integrating")
         self.assertEqual(self.task()["reviewed_sha"], self.sha)
         self.assertNotIn("r1", self.task()["worker_outcomes"])
+        self.call("reconcile-candidate", actor="Supervisor",
+                  **{**self.ci, "CANDIDATE_CI_STATUS": "success", "MERGE_SHA": self.sha})
+        self.assertEqual(self.task()["status"], "acceptance")
+        self.call("record-acceptance", "Old worker", actor="Codex2", reject=True,
+                  ACCEPTANCE_EVIDENCE_JSON='{"external": "stale"}', **old)
+        self.assertNotIn("acceptance_evidence", self.task())
 
 
 class FailedEvidenceDispatchTests(FailedEvidenceDispatchBoard, unittest.TestCase):
@@ -79,6 +85,23 @@ class FailedEvidenceDispatchTests(FailedEvidenceDispatchBoard, unittest.TestCase
         super().setUp()
         self.call("blocker", "Await assessment", "Codex2")
         self.request(actor="Supervisor")
+
+    def test_only_the_bound_worker_can_record_its_own_findings(self):
+        env = self.dispatch_env("r1")
+        task = self.task()
+        request_id = task["acceptance_review_request"]["request_id"]
+        args = ("decline-acceptance-review", request_id, "Findings")
+        env["ACCEPTANCE_REVIEW_SNAPSHOT_JSON"] = json.dumps(self.snapshot)
+        for change in ({"ORCH_DISPATCH_CANDIDATE_GENERATION": task["candidate_generation"]},
+                       {"ORCH_DISPATCH_AGENT": "Codex"}, {"ORCH_DISPATCH_ROLE": "owner"},
+                       {"ORCH_DISPATCH_CANDIDATE_SHA": self.product}, {"ORCH_DISPATCH_TASK_ID": "PRODUCT"},
+                       {"ORCH_RUN_ID": ""}):
+            with self.subTest(change=change):
+                self.call(*args, actor="Codex2", reject=True, **{**env, **change})
+        self.call(*args, actor="Codex", reject=True, **env)
+        self.call("note", "Do not overwrite blocker", actor="Codex2", reject=True, **env)
+        self.call(*args, actor="Codex2", **env)
+        self.assertEqual(self.task()["worker_outcomes"]["r1"]["candidate_generation"], task["candidate_generation"])
 
     def test_same_sha_success_cannot_let_the_evidence_worker_reopen_the_blocker(self):
         old = self.dispatch_env("r1")
