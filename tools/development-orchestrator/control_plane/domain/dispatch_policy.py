@@ -109,6 +109,16 @@ def is_failed_evidence_request(request: Any) -> bool:
     return isinstance(request, Mapping) and request.get("kind") == "failed_evidence"
 
 
+def _same_repository_ci(links: Mapping[str, Any]) -> bool:
+    pr_url, run_url = links.get("pr_url"), links.get("ci_run_url")
+    if not isinstance(pr_url, str) or not isinstance(run_url, str):
+        return False
+    pr = re.fullmatch(r"(https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/[1-9][0-9]*", pr_url)
+    return bool(pr and re.fullmatch(
+        re.escape(pr[1]) + r"/actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?", run_url
+    ))
+
+
 def _matches_product_pin(task: Mapping[str, Any], sha: str) -> bool:
     pins = [task[k] for k in ("product_sha", "pinned_product_sha") if k in task]
     if pins:
@@ -160,6 +170,7 @@ def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, 
     if (reviewer == snapshot["owner"].casefold() or not isinstance(previous_owners, list)
             or reviewer in {str(v).strip().casefold() for v in previous_owners}
             or snapshot["development_for"] == snapshot["task_id"]
+            or not _same_repository_ci(snapshot)
             or any(not re.fullmatch("[0-9a-f]{40}", snapshot[k]) for k in ("candidate_sha", "product_sha"))
             or snapshot["product_sha"] == snapshot["candidate_sha"]
             or not _matches_product_pin(task, snapshot["product_sha"])):
@@ -290,12 +301,7 @@ def development_receipt(task: Mapping[str, Any]) -> dict[str, str] | None:
     if current_approval_id(task) is None:
         return None
     links = {k: task.get(k) for k in ("pr_url", "ci_run_url")}
-    if not all(isinstance(v, str) and v.strip() for v in links.values()):
-        return None
-    pr = re.fullmatch(r"(https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/[1-9][0-9]*", links["pr_url"])
-    if not pr or not re.fullmatch(
-        re.escape(pr[1]) + r"/actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?", links["ci_run_url"]
-    ):
+    if not _same_repository_ci(links):
         return None
     return {**snapshot, **handoff, **links}
 

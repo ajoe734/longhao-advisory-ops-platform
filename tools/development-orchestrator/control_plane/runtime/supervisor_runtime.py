@@ -5557,12 +5557,15 @@ def _failed_review_receipt_matches(worker: dict[str, Any], task: dict[str, Any])
     receipt = (task.get("worker_outcomes") or {}).get(worker.get("run_id"))
     return bool(
         is_failed_evidence_request(request) and is_failed_evidence_request(resolved)
-        and resolved.get("request_id") == request.get("request_id")
+        and request.get("task_id") == task.get("id") == worker.get("task_id")
+        and request.get("request_id") and request.get("state") == "pending"
+        and all(resolved.get(key) == value for key, value in request.items() if key != "state")
         and resolved.get("state") == "declined" and resolved.get("resolved_run_id") == worker.get("run_id")
         and isinstance(receipt, dict) and receipt.get("command") == "decline-acceptance-review"
         and receipt.get("outcome") == "advanced" and receipt.get("role") == "reviewer"
-        and receipt.get("agent") == resolved.get("resolved_by") == request["reviewer"]
-        and all(receipt.get(k) == request[k] == resolved.get(k) for k in ("candidate_sha", "candidate_generation"))
+        and receipt.get("agent") == resolved.get("resolved_by") == request.get("reviewer")
+        and all(request.get(k) and receipt.get(k) == request[k] == task.get(k)
+                for k in ("candidate_sha", "candidate_generation"))
     )
 
 

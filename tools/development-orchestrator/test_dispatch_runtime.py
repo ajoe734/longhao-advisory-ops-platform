@@ -140,6 +140,9 @@ class FailedEvidenceDispatchTests(FailedEvidenceBoard, unittest.TestCase):
         self.call(*args, actor="Codex2", reject=True, **env)
         task = self.task()
         self.assertTrue(supervisor.worker_matches_current_assignment(self.config, worker, {"TOOL": task}))
+        for field in ("role", "agent", "command", "candidate_sha", "candidate_generation"):
+            with self.subTest(field=field), mock.patch.dict(task["worker_outcomes"]["r1"], {field: "stale"}):
+                self.assertFalse(supervisor.worker_matches_current_assignment(self.config, worker, {"TOOL": task}))
         expected = supervisor.worker_expected_completion_statuses(self.config, worker, task)
         self.assertIn("blocked", expected)
         self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))

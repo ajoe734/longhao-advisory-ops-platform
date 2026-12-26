@@ -365,6 +365,13 @@ class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
         for key in self.snapshot:
             with self.subTest(key=key), mock.patch.dict(self.snapshot, {key: "wrong"}):
                 self.request(reject=True)
+        original = self.board()
+        foreign = "https://github.com/example/other/actions/runs/7"
+        drift = {**original["tasks"][0], "ci_run_url": foreign}
+        self.path.write_text(json.dumps({**original, "tasks": [drift]}))
+        with mock.patch.dict(self.snapshot, ci_run_url=foreign):
+            self.request(reject=True)
+        self.path.write_text(json.dumps(original))
         self.config["agents"]["codex2"]["provider"] = "codex"
         self.request(reject=True)
 
