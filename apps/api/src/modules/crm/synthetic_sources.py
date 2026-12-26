@@ -255,9 +255,14 @@ class SyntheticSourceInputs:
             rows = []
             for (tenant, _), payment in state.payments.items():
                 invoice = state.invoices.get((tenant_id, payment.invoice_id))
-                # The payment that opened the current period is not a renewal payment.
+                # Before amendment, finance can bill the next term on the current
+                # service ID. After amendment it uses the direct successor ID.
                 if (tenant == tenant_id and invoice and invoice.contract_id == contract_id
-                        and payment.id != entitlement.payment_condition_ref):
+                        and invoice.customer_id == entitlement.customer_id
+                        and any(line.service_code == entitlement.feature_code
+                                and line.contract_service_id in (entitlement.contract_service_id, *extensions)
+                                and line.service_period_start == entitlement.valid_until.date()
+                                for line in invoice.lines)):
                     rows.append((payment.created_at, payment.id, payment.status))
             return sorted(rows)
 
