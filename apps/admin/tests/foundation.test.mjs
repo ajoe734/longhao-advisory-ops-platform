@@ -282,6 +282,23 @@ const change = (selector, value) => {
   field.dispatchEvent(new Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
 };
 
+test("compliance supervisor opens the limited audit inbox without requesting raw events", async t => {
+  const calls = [];
+  await mount(t, ["compliance_supervisor"], "/work", (path, init) => {
+    if (path === "/work-items") return Response.json({ items: [] });
+    calls.push([path, init.headers.get("Authorization")]);
+    return Response.json({ plans: [], reviewers: [], assignments: [], owners: [],
+      access_inbox: [{ plan_id: "plan", version: 3, access_requests: [
+        { id: "request", reason: "合成調閱", purpose: "internal_audit", scope: "restricted_aml" },
+      ] }] });
+  });
+  find('.workspace-nav a[href="#/audit/evidence"]').click();
+  await until(() => calls.length);
+  assert.deepEqual(calls, [["/audit/workspace", "compliance_supervisor"]]);
+  await until(() => button("核定調閱申請"));
+  assert.equal(button("新增稽核計畫"), undefined);
+});
+
 test("single role landing pages follow source permissions", async t => {
   const routes = {
     product_operator: "/catalog", hr_supervisor: "/admin/access", control_remediation_owner: "/audit/evidence",

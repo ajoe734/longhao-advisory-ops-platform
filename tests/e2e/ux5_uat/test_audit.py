@@ -375,6 +375,6 @@ def test_fieldwork_inboxes_lost_response_and_independent_return(tmp_path, monkey
             submit(finding + "/review", review, OWNER, 8, 403)
             assert get(client, path).json() == current
             returned = submit(finding + "/review", review, REVIEWER, 8, 200)
-            assert get(client, path).json() == returned
+            assert get(client, path, REVIEWER).json() == returned
             assert returned["findings"][0]["state"] == "returned"
             assert returned["findings"][0]["reviews"][0]["actor_id"] == identity(client, REVIEWER)
