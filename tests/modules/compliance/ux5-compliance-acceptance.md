@@ -2,7 +2,9 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-18、S18.1、S18.2 與 S18.3。對照基準是已合併的 UX4-COMPLIANCE 與 DEV-6 至 DEV-18。
 
-**結論：UC-18-A、B、C 都能從正式產品入口用合成案件走完，DEV-17 列出的 G1 至 G11 都已處理。本卡還不能算完成**：1440×900 真實瀏覽器與兩程序 PostgreSQL 案例尚未驗，另有四項限制需要他卡或公司決定（見「仍缺」）。
+**尚未交審。** 本輪從 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f` 接回，保留原分支和[失敗的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394)。目前基線為 `origin/dev@63967ad1e6b3ffa1c912bcd569de1517384bf50f`。產品改動截至 `codex/ux5-compliance@166456a386efcbc499dc8c4620accd9800d5bd3c`。合成案件、跨程序持久化、瀏覽器畫面和正式來源分開驗證。
+
+從 `#/compliance` 進入「廣告與活動素材」、「制度版本」或「實際使用與撤回」。素材與實際使用兩個視圖共用選取的素材、原請求及未送出表單。實際使用視圖先列止用案件，可篩活動場次及核對結果。篩選只影響使用明細，未結案件仍可見。所有通路、檔案、身分與跨模組回執均為合成資料。
 
 ## 差異表：子流程與例外
 
@@ -23,9 +25,9 @@
 | B 步驟 1 回存使用與活動 | 缺（G3） | 已符合 | 講者、資格、場次、出席與同意聯絡分開保存 | S `an_event_keeps…` |
 | B 步驟 2 核對內容與申報 | 需修改（G4、G11） | 已符合 | 比對通路實際內容，逐案記錄申報判斷與回執，由他人確認使用 | U 第 3、7 例，S `an_event_without…` |
 | B 步驟 3 逐通路撤回 | 缺（G5） | 已符合 | 撤回核准後列出每個仍在線的位置，分列待撤、未知、已停止 | S `withdrawing_lists…`、`each_channel_answers…`，U 第 1 例 |
-| B 步驟 4 歸集成本與同意 | 需修改（G3） | 部分 | 同意者去重後計算每人成本，出席不算商機。成本仍為人工登錄 | S `an_event_keeps…` |
+| B 步驟 4 歸集成本與同意 | 需修改（G3） | 已符合合成流程 | 同意者去重，出席不算商機。依使用編號和來源碼核對 UC-15 分攤，保留原登錄成本與轉換 | S `an_event_keeps…`、`activity_allocation…`，U 第 6 例 |
 | B-E01 通路擅改內容 | 需修改（G11） | 已符合 | 預設合成環境也能發現並保存偏離 | S `b_e01…`，U 第 2 例 |
-| B-E02 回執或申報缺失 | 缺（G4、G6） | 部分 | 未知時查原要求，再由未參與者人工核驗。缺申報回執不能結案。轉事故只留紀錄 | S `each_channel_answers…`，U 第 1 例 |
+| B-E02 回執或申報缺失 | 缺（G4、G6） | 已符合合成流程 | 未知時查原要求，再由未參與者人工核驗。缺申報回執不能結案。轉出後可查受理編號，受理本身不結案 | S `each_channel_answers…`、`stop_receipt_belongs…`、`activity_allocation…`，U 第 1 例 |
 | C 步驟 1 適用判斷與來源 | 缺（G7） | 已符合 | 記錄變更來源。不適用也留理由，且不影響現行版 | S `a_change_that_does_not_apply…` |
 | C 步驟 2 各責任人填影響 | 需修改（G8） | 已符合 | 六類影響逐項判斷。責任職務只能準備自己的文件 | S `named_impacts…`、`a_responsible_role…` |
 | C 步驟 3 核定版本與過渡 | 需修改（G9、G10） | 已符合 | 核定與生效分開，列出未齊前置與責任職務 | S `named_impacts…`，U 第 5 例 |
@@ -35,11 +37,19 @@
 
 ## 差異表：畫面
 
-| 畫面 | 專屬狀態 | 欄位與操作 |
+| 畫面與狀態 | UX4 與已合併增量 | 本輪畫面行為及證據 |
 | --- | --- | --- |
-| S18.1 | 四項已符合：待審／核准、退修、到期／撤回、預覽失敗。內容未載入時只能退回 | 已符合。清單可依六種狀態篩選，只篩選本頁 |
-| S18.2 | 四項已符合：相符、改文／錯標、撤回未知、零使用／讀取故障。讀取失敗不顯示為沒有使用 | 已符合。每個動作只在後端允許目前讀取者執行時出現 |
-| S18.3 | 三項已符合：設計中／待核定、前置未完成、生效後更正 | 已符合。更正一律另立新版 |
+| S18.1 待審／核准 | 需修改 | 依精確核准期間與權限提供使用，清單六種狀態只篩本頁。U 第 4、9 例 |
+| S18.1 退修 | 需修改 | 指明宣稱或頁次，比較版本差異。U 第 4 例 |
+| S18.1 已到期／撤回 | 需修改 | 封鎖新使用，保留重審與止用。S `an_expired_approval…`、U 第 1 例 |
+| S18.1 預覽失敗 | 缺 | 缺內文只允許退回，重新讀取原件後恢復核准。U 第 9 例 |
+| S18.2 使用相符 | 需修改 | 依通路內容、申報及獨立覆核判斷確認，活動與通路可篩選。U 第 3、6、7、8 例 |
+| S18.2 未核准改文／錯標績效 | 需修改 | 顯示改文與受眾差異，阻擋新使用。U 第 2 例，S `same_revision_cannot…` |
+| S18.2 撤回未知 | 缺 | 逐位置查原要求，已停止與未知不可混用。U 第 1 例，S `stop_receipt_belongs…` |
+| S18.2 零使用／讀取故障 | 需修改 | 區分查無使用、篩選無結果與讀取故障。U 第 2、8 例 |
+| S18.3 設計中／待核定 | 需修改 | 列出適用理由、影響與責任人。U 第 5 例，S `a_change_that_does_not_apply…` |
+| S18.3 前置未完成 | 需修改 | 核定後待生效，補證後再查核。U 第 5 例，S `named_impacts…` |
+| S18.3 生效後更正 | 已符合版本留存，需修改過渡檢查 | 另立新版，保留歷史適用版。S `c_n01…`、`c_e01…` |
 
 載入、空清單、失敗、權限、版本衝突、處理中、未知、退回、恢復與終態沿用 UX5-FOUNDATION 的 `StatePanel` 與既有命令恢復機制。
 
@@ -65,16 +75,29 @@
 
 這 6 項改由上表的正式案例驗證：G1、G2、G3、G7 看 `a_pool_result…` 等條件案例，G6 看 `each_channel_answers…`，G9 看 `c_e01…`，都在 S。
 
+## 本輪修復與驗證
+
+| 觸發情境或驗收鍵 | 依據與修改位置 | 重現與結果 | 仍待查核 |
+| --- | --- | --- | --- |
+| #604 原始回應夾帶私有狀態 | `usage_review.published_state`、`service.py`、`postgres_repository.py`、`test_ux5_postgres_recovery.py` | [PG 16](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394/job/160579742791) 與 [PG 18](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394/job/160579742824) 在 `bc065e36` 的 `test_postgres_cross_process_original_receipts:401` 把 `usage_deviations` 併回公開回應。`ed035ad3` 改核公開投影，另查私有撤回案件及待撤位置 | 新版跨程序須 hosted 重驗 |
+| #604 人工核驗時間截秒 | U `afterObservation`、`usage_review.verify_manually` | [舊版 U 第 1 例第 195 行](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394/job/160579742568) 早於最後曝光。`5ec12b16` 等到下一整秒，保留提早核驗被拒案例。U 在 `94e2db2d` 通過 | Chrome 待驗 |
+| 未載明期間仍能直接送審 | `service._submit`、`_decide`、`_use`、`usage_review.confirm_use`，S `undated_draft…`、`approval_includes…` | `bc065e36` 僅畫面擋送審。`93bf6aac` 起無日期只可存草稿，補正須新版。v4 正向測資問題見下 | 不替公司指定期限 |
+| 同一來源錯標實績、重查失去證據後仍可確認 | `service.claim_gaps`、`usage_review.content_status`，S `same_revision_cannot…`、`unverified_recheck…` | 前輪 `770eeef0` 至 `f99e947b` 的兩例由失敗轉為通過，當次結果見原卡進度。保留歷史相符快照 | 只驗合成來源 |
+| 兩件素材使用同一版位，無原要求編號的停止結果誤算已撤 | `channel.SyntheticChannel.declare/takedown_result`、U 第 1 例、S `stop_receipt_belongs…` | `53a4421a` 跑新案例誤回 stopped，退出 1。`0bd7f750` 拒絕未綁定回執，具名回執只停止指定要求，另案仍 unknown，1 過，退出 0 | 未接真通路 |
+| 活動分攤回應不符封閉 schema | `handoffs.enrich_review`、`api/build_contracts.py`、`api/openapi.yaml`、S `activity_allocation…` | `0bd7f750` 用新斷言驗 GET，額外欄位 expense 被拒，退出 1。套用 `b7723a33` 提案至本卡新增的 `ComplianceReviewedUse`，`94e2db2d` 1 過，退出 0。未帶支出的歷史回應仍有效，費用與事故讀回不改原命令收據 | UC-15、UC-21 均由合成通路提供 |
+| 缺獨立的實際使用入口 | `screens/compliance.tsx`、`Materials.Selected`、`Usage`、U 第 8 例 | `94e2db2d` 跑新案例找不到入口，退出 1。`a67b5614` 1 過，退出 0。切換後素材和未送出位置保留，零寫入 | 真實版面待驗 |
+| `operational_acceptance_sha` | 依原卡合併後重驗 | 未登錄 | 須以實際 merge SHA 重跑 |
+| `ux_v5_acceptance_report` | 本文提供測試映射 | 未登錄 | 待同版驗收報告及 PR 證據 |
+
 ## 仍缺
 
 | 項目 | 現況與需要的條件 |
 | --- | --- |
-| 1440×900 真實瀏覽器 | **未驗**。本 VM 不得啟動瀏覽器測試。U 只設定視窗大小，不能證明版面，由 Windows 驗收環境補跑 |
-| 兩程序 PostgreSQL 競爭 | **本機未通過**，超過 60 秒啟動上限，以同版 hosted CI 為準。詳見「本機結果」 |
-| 轉 UC-21 事故 | 本案留下轉出紀錄並維持未結，`incident_ref` 為空。UX5-OPS 尚無對應的受理入口，需兩卡協調 |
-| 活動成本來源 | 成本由行銷登錄，尚未連到 UC-15 支出 |
+| 1440×900 真實瀏覽器 | 本 VM 不啟動瀏覽器。U 最後一例使用建置後 App、Chrome、行程內 TestClient，核對內稽唯讀、止用回應遺失、原鍵恢復與制度權限。須在 hosted 或 Windows 驗收環境執行 |
+| 多連線 PostgreSQL | 本輪僅本機離線檢查，跨程序回執及交易競爭須由同版 hosted CI 驗證。舊版逾時與後來的 CI 斷言失敗分開記錄 |
+| 轉 UC-21 事故及 UC-15 活動支出 | 可由合成資料核對受理及分攤，尚無正式來源。使用編號、租戶或來源碼不符會回 503，不能視為沒有支出 |
 | 真實通路與申報 | 只有合成通路。接真實來源前，須先把讀取移出交易，見[持久化契約](../../../database/proposals/ux-v5/compliance/persistence-contract.md#接線前須處理) |
-| 後端仍接受未申報有效期 | 為相容 v4 契約保留，畫面不提供送審，舊資料標示「未申報有效期」。是否改為後端必填待契約負責人決定 |
+| v4 正向測資 | `qa/test_ux_v4_compliance.py` 的 `draft` 未帶起迄。原檔在本卡範圍外，已提[單行補丁](../../../database/proposals/ux-v5/compliance/positive-fixtures.patch)。不能放寬送審條件來遷就測資 |
 
 待法遵核定的事項見[使用比對契約](../../../database/proposals/ux-v5/compliance/usage-review-contract.md#6-待核定)。止用、核驗與制度準備的角色對應目前只用於合成環境。
 
@@ -90,7 +113,34 @@
 | 負向權限、結果未知與恢復 | U 第 1、2、5 例，S `stale_versions…` | 通過 |
 | `operational_acceptance_sha`、`ux_v5_acceptance_report` | 合併後填寫 | 未到 |
 
-## 重現命令
+## 本輪重現命令與證據
+
+| 範圍 | 版本與結果 | 邊界 |
+| --- | --- | --- |
+| API 生成與驗證 | `94e2db2d50c1f90cabb7f5e15ddfd724e3cb8435` 在暫存目錄重跑產生器，與工作樹比對一致。契約驗證 292 操作、570 schema、75 事件、535 正例及 556 反例通過。SQL 語法 14 檔、文件檢查均退出 0 | 沒有新增 migration。SQL 語法檢查不驗交易 |
+| v4 正向案例 | `53a4421acf00ac998f019d2047c5255ef4b1e777` 原檔 10 過、3 敗，退出 1。第 144、238、262 行均在送審收到 409 `COMPLIANCE_APPROVAL_UNDECLARED` | `94e2db2d` 的隔離副本只加測試日期，9 過、4 略。加上 `qa` 匯入路徑重跑略過的 Catalog 與 Member 案例，4 過。兩次均退出 0，未改工作樹 QA 原檔 |
+| S18.1 至 S18.3 管理端 | `a67b5614b8a7677ac3c3b5a0fc6ebef2e68d707d` 建置成功，Node 242 過，Chrome 1 略，退出 0 | App 案例使用真實組裝的 API 與行程內傳輸。JSDOM 不驗像素 |
+| S18.3 原有角色切換 | `a67b5614` 離線測試 41 過、1 敗，退出 1。`test_real_app_policy_disclosure_and_role_switch` 第二個導覽按鈕無法展開制度版本。`166456a3` 將實際使用入口接在既有按鈕之後，重跑 42 過，退出 0 | 採用既有 UAT 斷言，離線樣本不授予瀏覽器驗收 |
+
+以下在本 VM 不啟動服務。舊版重現時，將對應新增的測試套在舊版產品碼，保留舊版的契約、正式路由與儲存行為。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+python3 -m pytest -q -rs -p no:cacheprovider tests/modules/compliance/test_ux5_subflow_behavior.py -k 'stop_receipt_belongs or activity_allocation' --tb=short
+python3 -m pytest -q -rs -p no:cacheprovider tests/modules/compliance -k 'not postgres or test_ux5_postgres_recovery or test_ux5_compliance_migration' --tb=short
+python3 -m pytest -q -rs -p no:cacheprovider tests/e2e/ux5_uat/test_compliance.py --tb=short
+python3 -m pytest -q -rs -p no:cacheprovider qa/test_ux_v4_compliance.py --tb=short
+fixture=$(mktemp -d)
+mkdir "$fixture/qa"
+cp qa/test_ux_v4_compliance.py "$fixture/qa/"
+patch --quiet -d "$fixture" -p1 < database/proposals/ux-v5/compliance/positive-fixtures.patch
+PYTHONPATH="$PYTHONPATH:qa" python3 -m pytest -q -rs -p no:cacheprovider "$fixture/qa/test_ux_v4_compliance.py" --tb=short
+npm run build --prefix apps/admin
+node --test --test-name-pattern="直接進入實際使用" apps/admin/tests/compliance-usage.test.mjs
+node --test --test-concurrency=2 apps/admin/tests/compliance-usage.test.mjs tests/modules/compliance/ux5-*.test.mjs
+```
+
+## 授權環境完整重跑
 
 先啟用已安裝 `requirements-dev.txt` 的 Python 環境。Node 案例會讀 `apps/admin/dist`，**修改畫面後必須先建置**。
 
@@ -105,7 +155,7 @@ python3 -m pytest -q -rs -p no:cacheprovider tests/e2e/ux5_uat tests/e2e/ux4_uat
 node --test --test-concurrency=2 apps/admin/tests/*.test.mjs tests/modules/compliance/ux5-*.test.mjs
 ```
 
-## 本機結果
+## #604 交接前的歷史結果
 
 兩個實測版本都匯出到獨立目錄執行。`91f7a75b` 是 `8cf28a94` 併入 `origin/dev@2e94ae10`，法遵產品碼相同。最終候選再併入只改 people 的 `bbf3943e`，之後只改本文，沒有重跑下表。
 
