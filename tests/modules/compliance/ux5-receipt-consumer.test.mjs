@@ -469,6 +469,7 @@ for (const [scenario, name, advance] of [
   [submit, "approval with use granted by the authorized GET", view => {
     Object.assign(view.versions[0], { state: "approved", effective_at: at, decisions: [laterApproval] });
     view.effective_revision = 1;
+    view.approval_period = "in_period";
     view.allowed_actions = [use.operation];
   }],
   [use, "withdrawal retains historical use", view => {
