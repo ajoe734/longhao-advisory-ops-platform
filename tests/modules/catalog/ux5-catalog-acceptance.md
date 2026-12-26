@@ -401,6 +401,61 @@ git init -q "$copy"
 
 `58c5a1eb` 的 [51966172128](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51966172128) 於下一版推送時取消。上表只列已跑完的檢查，交審版本的完整 CI 見 #620。四項員工授權限合成身分，目錄核定不給予任何對客建議、簽章或發布權。
 
+### #620 全庫回歸的後續修正
+
+[51969069866](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51969069866) 的分支版為 `74fe9c86531c0eb5ea880ad02b2bad4596df9b2f`，只比 `7d894a23` 多此驗收文件。試合併版 `6db6b6834b71ff51c57d620ad7bff57e8601d8be` 的另一個父版為 `befc8d464a1eda1cfafe210d59e307f2f82b6884`。試合併差異只有 AGENTS.md 和 project/deliverables.json。以下授權作法取代上表 `ScopedPrincipal` 的做法。
+
+- [全庫工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51969069866/job/160679639966) 退出 1。目錄 373 過。復原 807 過、23 失敗，分布在 persistence 5、restore drill 9 和 trusted governance 9。QA 454 過、1 失敗。
+- [PG16 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51969069866/job/160679639510) 使用上述試合併版，56 檔 1525 項執行，目錄 253 過、0 跳過、0 失敗。
+- [UX5 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51969069866/job/160679639910) 直接檢出 `74fe9c86`，離線 1185 過，Node 3572 過，0 失敗、0 跳過。S02.1／S02.2 六態 1440×900 zh-TW 通過。核對 `ux5-uat-51969069866-1/catalog/receipt.json` 的產品版和工具版相同，雜湊 `a7fe3c00084056ff2c1c5de600a439e30398e717aa9f6ec2bd02aa727df22765`。1 PASS、354 NOT_RUN，限 S02.1，整體驗收 NOT_RUN。另人工檢視清單及拒絕畫面。
+
+| 發現 | 定位與修正邊界 | 驗證 | 未驗項 |
+| --- | --- | --- | --- |
+| 具目錄授權的人員在復原流程變成 401 | `modules/recovery/http.py` 和 `composition.py` 只接受原生 `Principal`。在 `e077bcb45d44e07f54cc654f2bc0caecb1fbbfa1` 移除子類別，`SyntheticPersona.principal` 保留原型別。授權由 `PlatformRuntime.catalog_scopes` 向可信簽發端查詢 People 核對後的完整身分。缺少查詢或傳回字串均無權。關聯埠另查現職及 scope | 下方第一組的復原案例在基準版過，`74fe9c86` 應回 500 但回 401。修正後復原與目錄撤權兩項均過。三個復原檔 45 過、8 項 hosted 未選、2 警告，退出 0。QA4 和 QA5 目錄 22 過、1 警告，退出 0 | 未變更復原端的型別與權限檢查。PG16 重啟及 hosted 復原重跑結果以新版本 CI 為準 |
+| 公司展示核准後、同步回執前應否顯示 | `qa/test_ux_v4_compliance.py::test_shared_gate_at_candidate_catalog_public_entry[True]` 只核准公司展示權，缺少目錄回執卻預期一筆。公司資格與同步證明必須分別成立 | 基準版過，`74fe9c86` 回 200 空清單，原斷言失敗。`e077bcb4` 另用同一組裝與測試來源執行下方獨立探針，退出 0。資格未核准 403、目錄核准後仍 403、公司展示權核准 200 空清單、目錄回執確認 200 版本 1、公司授權來源失效 403 | 需由 Supervisor 將該共用測試加入本卡範圍。保留原正例，先驗證無回執時為空，再補 `probes.acknowledge(client, approved.json())`。探針未取代原測試 |
+
+基準版 `63967ad1e6b3ffa1c912bcd569de1517384bf50f` 的 archive 執行第一組 2 過，退出 0。同一命令於 `74fe9c86` 為 2 失敗，退出 1。其餘命令在 `e077bcb4` 執行。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+python3 -m pytest -q --tb=short --disable-warnings -p no:cacheprovider tests/modules/recovery/test_ux5_trusted_governance.py::test_missing_events_roll_back 'qa/test_ux_v4_compliance.py::test_shared_gate_at_candidate_catalog_public_entry[True]'
+python3 -m pytest -q --tb=short -p no:cacheprovider tests/modules/recovery/test_ux5_trusted_governance.py tests/modules/recovery/test_ux5_governance_composition.py tests/modules/recovery/test_ux5_governance_restore_drill.py -k 'not hosted'
+python3 -m pytest -q --tb=short -p no:cacheprovider qa/test_ux_v4_catalog.py qa/test_ux_v5_catalog.py
+python3 - <<'PY'
+from uuid import uuid4
+from qa import test_ux_v4_catalog as probes
+from qa.test_ux_v4_compliance import (
+    CompanyAuthorityFixture, PlatformRuntime, PlatformConfig, TestClient,
+    create_app, MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY, problem,
+)
+authority = CompanyAuthorityFixture()
+runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), company_approvals=authority)
+with TestClient(create_app(runtime)) as client:
+    path = "/api/v1/member/catalog/portfolios"
+    def member():
+        return client.get(path, headers={"Authorization": "Bearer synthetic-member-a"})
+    def denied():
+        problem(member(), 403, "COMPANY_CAPABILITY_NOT_APPROVED")
+    denied()
+    created = probes.ingest(client, probes.catalog_snapshot(str(uuid4()), source_version=1), "gate-source")
+    assert created.status_code == 202
+    record = created.json()["id"]
+    for version, actor, action in ((1, "product-operator","product_verified"), (2,"research-supervisor","research_verified"), (3,"compliance-reviewer","compliance_approved")):
+        approved = probes.review(client, record, version, actor, action, f"gate-{version}")
+        assert approved.status_code == 200
+    denied()
+    authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+    pending = member()
+    assert pending.status_code == 200 and pending.json()["items"] == []
+    probes.acknowledge(client, approved.json())
+    visible = member()
+    assert visible.status_code == 200 and [r["listing_version"] for r in visible.json()["items"]] == [1]
+    authority.unavailable = True
+    denied()
+    print("403 -> 403 -> 200 [] -> 200 [1] -> 403")
+PY
+```
+
 ## 未驗與 TBD
 
 - 組裝後的合成流程已通過 QA4、QA5。透過既有 `PlatformRuntime` 和 `synthetic_projections` 接線，沿用 M05 的簽章驗證、M03 的匹配規則和 People 的職務檢查。未改 `pantheon_intake/plugin.py`、`types.py`、`synthetic_world.py` 或跨卡的 People、M03、M05 收件程式。
