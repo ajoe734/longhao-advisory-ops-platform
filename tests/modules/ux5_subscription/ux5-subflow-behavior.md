@@ -636,3 +636,44 @@ Python 測試均以 `PYTHONPATH=.:apps/api/src` 執行。產品與測試版本�
 | `python3 -m pytest -v --tb=short qa/test_ux_v4_subscriptions.py::test_model_signal_payment_and_receipt qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py` | 0 | 18 passed，含直接回執與延後補登的撤權案例、申辦工作與案件存取、測試清單計數。 |
 
 §8.7 及 §9.2 的依賴和兩個合併後驗收鍵仍保留。託管 PR 檢查、合併 SHA、實際瀏覽器及外部供應商驗證各依其原始結果判定。
+
+## 10. PR #598 合併後退修，UC-04-D 與 S04.3
+
+Antigravity2 於 2026-12-26 依複核申請 `24324b9bf95b43f6b5ec87f6b2dd75a0` 退回[原候選 `113584a440f1ef5d637b45c2dc6da927a90de709`](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/598)，合併版為 `93cdef4056ff2fac92eb9fb517bc2ecacca5194e`。沿用 §8 的 UX4 差異表、§9 的 R1–R3 與外部限制。此次補充 D 的步驟 2–5、D-E02 及抽屜的載入、拒絕、結果未知與重查。S04.1 和 S04.2 原流程沿用。
+
+分支 `codex/ux5-subscription` 已正常合併 `dev@bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`。重現版 `b6b839a2aa433c7417d7b16bfd3d1028f7ea70f5` 僅對兩份測試加入新案例，該範圍的產品程式與原候選相同。修正版檢查點 `ce2570953d8e5ac8c3ad4cc1f08d658e049c66d4` 已推送。以下 SHA 是工作分支檢查點，待跨模組測試修復及交審後另記新候選。
+
+### 10.1 §0.7 驗收對照
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1　本人 privacy、別人或別約的通知也能終止 | `apps/api/src/modules/contracts_entitlements/service.py` 的 `terminate_contract` 在 CAS 後以 `Contract` 的租戶、客戶與契約核對 `EvidencePort.confirms`，`domain.py` 保存通知 ID 及摘要。 | 8 種無效文件均獲 HTTP 200 → 各 422 `termination_notice_mismatch`。比對 M02 快照、M14 付款、開通外送、契約與退款讀回，除拒絕稽核外不變。跨租戶文件不可用。合法立即、未來到期、重播、他約保留、退款獨立通過。 | §10.2 A，舊 1 → 新 0。B–E 驗證正常路徑、前輪修復及 M01、退款入口。 | §10.3 尚需協調七份測試。未接正式原件庫或 PostgreSQL。 |
+| 2　終止後把舊退款讀值當成沒有案件 | `apps/admin/src/screens/onboarding.tsx` 的 `ContractCase` 依本次契約讀回重新查詢申辦，核對申辦及契約 ID。`features/subscriptions/CaseDrawer.tsx` 於重整保留抽屜，`ContractChangePanel` 可獨立查退款。 | 原進度只查一次，未顯示退款待查 → 終止後第 2 次查詢顯示待查，第 3 次確認退回。載入、503、缺欄、異約顯示目前無法確認。僅明確 null 代表沒有案件。 | §10.2 F，舊 1 → 新 0。另有不完整回執的 G。 | JSDOM 只模擬 HTTP 及 dialog，未送實際退款。 |
+| 3　回覆遺失後續約／終止可換鍵重送 | `features/contracts_entitlements/{commandReservation,acceptanceCommand,contractCommand,api}.ts` 與 `ContractCase.change`。兩類命令共用契約鎖，送出前保留操作鍵、身分、命令、版本與時間。 | 續約及終止各可送兩筆 → 各一筆。重查、換版本、關閉重開或換人都無法繞過。其他操作人看不到原鍵。明確拒絕可修正，可信回執配合新版讀回才能結束該次成功操作。 | §10.2 F，舊 1 → 新 0。測 409、503、202、錯誤 201、回應遺失及確認。 | 與 S04.2 同為單分頁 sessionStorage 保護，不存理由、文件、憑證或請求本文。GET 不提供逐鍵回執，未知需交契約營運查原紀錄，不能僅以版本前進解除。 |
+| 4　權益 503 顯示兩種空清單 | `ContractCase` 將完整 `ViewState<Entitlement[]>` 與重試傳至 `features/contracts_entitlements/ContractChangePanel.tsx` 的 `EntitlementImpact`。 | 503 誤稱兩處空白 → 載入、拒絕、失敗維持不可確認，重查恢復本契約與並行權益。分頁使用原 as_of，次頁失敗不推論其餘權益為空。 | §10.2 F，舊 1 → 新 0。 | 實際瀏覽器見 H。 |
+| `operational_acceptance_sha` | 新候選合併後，以該合併 SHA 重跑。 | 舊版已退修，待驗。 | 無新版合併 SHA，未執行。 | 跨模組回歸、獨審、同版 CI 與合併待辦。 |
+| `ux_v5_acceptance_report` | §8 差異表及本節逐項對照，合併後連結該版報告。 | 尚未產生新版正式報告。 | §10.2 H，Chrome 兩個尺寸略過。 | 待託管 Chrome 與 Windows 驗收，未沿用舊 PR 結論。 |
+
+### 10.2 可重現檢查
+
+在對應提交的乾淨副本根目錄執行，Python 使用 `PYTHONPATH=.:apps/api/src`。合成 TestClient 呼叫正式 API 與 worker。DOM 用 Vite 記憶體建置掛載正式元件，僅替換網路回覆、確認對話框及 JSDOM 缺少的 modal 行為。沒有真實客戶、供應商或金流。以下版本可用 `git rev-parse <短碼>` 取得完整 SHA。
+
+| 編號 | 命令 | 版本、退出碼及實際觀察 |
+| --- | --- | --- |
+| A | `PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/ux5_subscription -k termination_notice --tb=short` | `b6b839a2` 退出 1，8 failed。套用 `ac2624872688125e17ef6c0e81fbcf2619762e1e` 的服務及領域修正，退出 0，8 passed，75 deselected。D 另於提交後涵蓋這 8 項。 |
+| B | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/contracts_entitlements` | `ce257095` 退出 0，42 passed。UAT-M02-012 加驗跨租戶、拒絕稽核及同鍵修正後保存通知。 |
+| C | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/customer_identity_application/test_ux5_followup_gap_fix.py::test_the_same_case_is_merged_after_one_side_is_settled` | `ac262487` 退出 0，1 passed。 |
+| D | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'uc04_c_e02 or uc04_d or review_r'` | `ac262487` 退出 0，26 passed，57 deselected。含 A、C-E02 及 D 的立即／未來生效、R1–R3。 |
+| E | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/refund/test_ux5_refund_subflow_behavior.py -k 'test_a_ or test_gap_a_'` | `ac262487` 退出 0，7 passed，7 xfailed，22 deselected。原退款缺口仍按[原驗收](../refund/ux5-refund-subflow-behavior.md)分列。 |
+| F | `node --test --test-name-pattern='S04\.3 ' apps/admin/tests/subscription-change.test.mjs` | `b6b839a2` 退出 1，4 failed。分組修復後 `a835eff0` 退款 2、`18a732d6` 命令及日期拒絕 8、`f8f7d059` 權益及終止狀態 4，均退出 0。完整重跑見 H。 |
+| G | `node --test --test-name-pattern='incomplete termination receipt' apps/admin/tests/subscription-change.test.mjs` | 將 `c9f83e59` 新案例套至 `f8f7d059`，退出 1，缺少「退款待查」。`c9f83e59` 以 `incomplete termination receipt\|a termination sends\|S04.3 lost` 篩選，退出 0，4 passed。 |
+| H | `npm run build --prefix apps/admin` 及 `node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | `ce257095` 各退出 0。建置有 chunk 超過 500 kB 警告，71 passed，0 failed，2 skipped。VM 未啟動服務或 Chrome。託管 `subscription-layout.test.mjs` 增列 1440×900、1280×800 繁中抽屜終止回應遺失及整頁重載後禁止再送。 |
+| I | `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py` | `f8f7d059` 退出 0，30 passed。 |
+
+`git diff --quiet ac262487..ce257095 -- apps/api/src/ tests/modules/ux5_subscription/ tests/modules/refund/ tests/modules/customer_identity_application/` 退出 0。後續更新未改 C–E 所測服務與案例。未將選跑結果視為全模組通過。
+
+### 10.3 證據契約與呼叫端盤點
+
+`api/openapi.yaml` 的 `TerminationRequest` 五欄、M02 路由、權限、事件和 SQL 未變。M02 的 `plugin.py` 把合成來源的 `customer_id` 與內容 SHA-256 傳入 `FakeEvidenceStore`。本地的終止通知格式為 `purpose=contract_termination`、`contract_id`、`requested_at`、`effective_at`、`reason_code`、`refund_evaluation_required`。時間按 `wire_time` 正規化，摘要依 `canonical_hash`，用途與新購同意分開。來源必須屬於同租戶及契約上的客戶。受理時在 M02 記憶體保存證據 ID 及摘要，排程依已核對的條件生效。正式網站原件格式、儲存對應及供應商契約測試仍未確認，沒有新增正式 migration 或宣告 PG 通過。
+
+`git grep -n -E '/termination|terminate_contract\(' -- '*.py' '*.tsx' '*.ts' '*.mjs'` 盤點到 M02 controller 及管理端 `FetchM02Api`。已更新 `tests/modules/contracts_entitlements/{termination,test_uat}.py`、`tests/modules/ux5_subscription/test_ux5_subflow_behavior.py`、`tests/modules/refund/test_ux5_refund_subflow_behavior.py` 和 `tests/modules/customer_identity_application/test_ux5_followup_gap_fix.py`。獨立的 M14 退款申請用途未變。
