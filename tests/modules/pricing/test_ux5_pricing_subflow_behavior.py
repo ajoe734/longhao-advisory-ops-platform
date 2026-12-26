@@ -809,3 +809,53 @@ def test_gap_e_e03_a_refused_customer_is_not_quoted_again_by_someone_else(case):
     other.assign(OTHER_SALES, str(uuid4()))
     response = other.create(OTHER_SALES)
     assert not response.is_success, (response.status_code, response.json()["status"])
+
+
+def test_live_contact_denial_blocks_approved_send_and_previews(case):
+    case.approved()
+    case.originals.contact_allowed = False
+    with case.refuses(409, "QUOTE_PLAN_BLOCKED") as answer:
+        answer(case.write(OPS, "/send", {"digest": case.digest}))
+    assert case.preview().status_code == 409
+
+
+def test_refusal_reason_is_an_original_and_never_an_approval_reason(case):
+    ok(case.approved().receipt("rejected", customer_reason="不續約"))
+    read = case.read()
+    assert read["customer_reason"] == "不續約" and read["reason"] is None
+
+
+def test_returned_terms_diff_and_original_can_be_traced(case):
+    ok(case.create())
+    ok(case.review("return", "請調整金額"))
+    ok(case.revise())
+    assert case.read()["changes"] == ["amount"]
+    assert case.read(version=2)["reason"] == "請調整金額"
+
+
+def test_application_conditions_use_the_bound_progress_only(case):
+    ok(case.approved().receipt("accepted"))
+    case.originals.progress = {
+        "preceding_contract_id": case.contract, "package_version_id": QUOTE_TERMS.package_version_id,
+        "customer_signature": {"state": "verified"}, "company_acceptance": "accepted",
+        "checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "pending"},
+        "payment": {"state": "pending"}, "contract_state": "pending", "contract_id": str(uuid4()),
+    }
+    assert case.read()["application_conditions"] == ["business_clearance", "payment", "contract"]
+    ok(case.review("withdraw", "原件撤回"))
+    assert case.read()["contract_impact"] == "contract_review"
+    assert not case.accepted()
+
+
+def test_assessment_source_change_and_rollback(case):
+    grant(case)
+    case.host.authority.grant = replace(case.host.authority.grant, save_allowed=True)
+    url = f"/pricing/opportunities/{case.opportunity}/assessment"
+    key = str(uuid4())
+    data = {"choice": "trial", "version": "0"}
+    assert case.send(SALES, "POST", url, data, version="old", key=key).status_code == 412
+    assert ok(assessment(case))["saved_version"] == 0
+    ok(case.send(SALES, "POST", url, data, version="read-7", key=key))
+    case.host.authority.grant = replace(case.host.authority.grant, save_allowed=False)
+    assert case.send(SALES, "POST", url, data, version="read-7", key=key).status_code == 403
+    assert "saved_choice" not in ok(assessment(case))

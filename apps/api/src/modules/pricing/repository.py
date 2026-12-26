@@ -88,6 +88,10 @@ class SQLiteQuoteRepository:
                     fingerprint TEXT NOT NULL, document TEXT NOT NULL, recorded_at TEXT NOT NULL, outbox TEXT NOT NULL,
                     PRIMARY KEY (tenant_id,resource_id,kind,version), UNIQUE (tenant_id,command_key)
                 );
+                CREATE TRIGGER IF NOT EXISTS pricing_no_update BEFORE UPDATE ON pricing_journal
+                    BEGIN SELECT RAISE(ABORT, 'immutable pricing journal'); END;
+                CREATE TRIGGER IF NOT EXISTS pricing_no_delete BEFORE DELETE ON pricing_journal
+                    BEGIN SELECT RAISE(ABORT, 'immutable pricing journal'); END;
                 CREATE TABLE IF NOT EXISTS quote_head (
                     tenant TEXT NOT NULL, quote_id TEXT NOT NULL, version INTEGER NOT NULL,
                     PRIMARY KEY (tenant, quote_id)
@@ -254,12 +258,12 @@ class _Transaction:
 class PricingJournal:
     """Append-only assessments and consent exceptions. Each row is its own audit and outbox entry."""
 
-    def __init__(self, db, tenant, actor, resource, *, postgres=False):
+    def __init__(self, db, tenant, actor, resource, *, emit=None):
         self.db, self.tenant, self.actor, self.resource = db, str(tenant), str(actor), str(resource)
-        self.postgres = postgres
+        self.emit = emit
 
     def query(self, statement, params):
-        if self.postgres:
+        if self.emit:
             statement = statement.replace("pricing_journal", "contract.pricing_journal").replace("?", "%s")
         return self.db.execute(statement, params)
 
@@ -291,4 +295,6 @@ class PricingJournal:
         """, (self.tenant, self.resource, kind, version + 1, self.actor, key, fingerprint, data,
               now.isoformat(), event)).rowcount != 1:
             raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        if self.emit:
+            self.emit(kind, key, version + 1, now, correlation, json.loads(event))
         return version + 1, False

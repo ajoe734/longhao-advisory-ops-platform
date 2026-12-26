@@ -65,7 +65,7 @@ class PostgresQuoteRepository:
                 SELECT NOT has_table_privilege('core.audit_event', 'SELECT')
                     AND bool_and(row_security_active(oid) AND relforcerowsecurity)
                 FROM pg_class WHERE oid IN (
-                    'contract.quote'::regclass, 'contract.quote_history'::regclass,
+                    'contract.pricing_journal'::regclass, 'contract.quote'::regclass, 'contract.quote_history'::regclass,
                     'contract.quote_evidence_binding'::regclass, 'core.idempotency_record'::regclass,
                     'core.audit_event'::regclass, 'core.outbox'::regclass)
             """).fetchone()[0]:
@@ -103,7 +103,7 @@ class _Transaction:
         self.tenant = principal.tenant_id
         self.actor = principal.actor_id
         self.quote_id = quote_id
-        self.journal = PricingJournal(db, self.tenant, self.actor, quote_id, postgres=True)
+        self.journal = PricingJournal(db, self.tenant, self.actor, quote_id, emit=self._emit_journal)
         self.audit_chain = audit_chain
 
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None:
@@ -164,9 +164,9 @@ class _Transaction:
         event_ids = ()
         if quote.version != cmd.expected_version:
             self._advance(cmd, quote, maker)
-            self._audit(cmd, quote)
+            self._audit(cmd, quote.updated_at)
             event_id = uuid4()
-            self._outbox(cmd, quote, event_id, response)
+            self._outbox(cmd, quote.version, quote.updated_at, event_id, response, "pricing.quote_changed")
             event_ids = (event_id,)
         receipt = _json({
             "aggregate_id": str(self.quote_id), "version": quote.version,
@@ -241,17 +241,23 @@ class _Transaction:
         if history.rowcount != 1:
             raise _unavailable()
 
-    def _audit(self, cmd: Command, quote: Quote) -> None:
+    def _emit_journal(self, kind, key, version, now, correlation, event):
+        cmd = Command("record_" + kind, "pricing_" + kind, self.quote_id, version - 1, key, {},
+                      correlation_id=correlation)
+        self._audit(cmd, now)
+        self._outbox(cmd, version, now, UUID(event["id"]), event, event["type"])
+
+    def _audit(self, cmd: Command, now) -> None:
         prior = self.audit_chain.lock_prior_hash(self.db, self.tenant)
         if prior is not None and not re.fullmatch("[0-9a-f]{64}", prior):
             raise _unavailable()
         audit_id = uuid4()
-        changes = {"quote": "changed"}
+        changes = {"quote" if cmd.aggregate_type == "fixed_quote" else cmd.aggregate_type: "changed"}
         material = _json({
             "tenant_id": str(self.tenant), "event_id": str(audit_id), "actor_id": str(self.actor),
             "action": cmd.name, "resource_type": cmd.aggregate_type, "resource_id": str(self.quote_id),
             "correlation_id": str(cmd.correlation_id), "outcome": "success", "classification": "personal",
-            "redacted_changes": changes, "occurred_at": quote.updated_at, "prior_hash": prior,
+            "redacted_changes": changes, "occurred_at": now, "prior_hash": prior,
         })
         audit = self.db.execute("""
             INSERT INTO core.audit_event
@@ -259,21 +265,21 @@ class _Transaction:
                  classification,redacted_changes,occurred_at,prior_hash,event_hash)
             VALUES (%s,%s,%s,%s,%s,%s,%s,'success','personal',%s::jsonb,%s,%s,%s)
         """, (self.tenant, audit_id, self.actor, cmd.name, cmd.aggregate_type, self.quote_id, cmd.correlation_id,
-              _json(changes), quote.updated_at, prior, sha256(material.encode()).hexdigest()))
+              _json(changes), now, prior, sha256(material.encode()).hexdigest()))
         if audit.rowcount != 1:
             raise _unavailable()
 
-    def _outbox(self, cmd: Command, quote: Quote, event_id: UUID, response: dict) -> None:
+    def _outbox(self, cmd: Command, version, now, event_id: UUID, response: dict, event_type: str) -> None:
         payload = _json(response)
         event = self.db.execute("""
             INSERT INTO core.outbox
                 (tenant_id,event_id,event_type,schema_version,producer,aggregate_type,aggregate_id,
                  aggregate_version,sequence_no,idempotency_key,classification,payload_sha256,payload,
                  correlation_id,causation_id,occurred_at,emitted_at)
-            VALUES (%s,%s,'pricing.quote_changed','1.0.0','M02',%s,%s,%s,%s,%s,'personal',
+            VALUES (%s,%s,%s,'1.0.0','M02',%s,%s,%s,%s,%s,'personal',
                     %s,%s::jsonb,%s,%s,%s,clock_timestamp())
-        """, (self.tenant, event_id, cmd.aggregate_type, self.quote_id, quote.version, quote.version,
+        """, (self.tenant, event_id, event_type, cmd.aggregate_type, self.quote_id, version, version,
               f"pricing:{event_id}", sha256(payload.encode()).hexdigest(), payload,
-              cmd.correlation_id, cmd.causation_id, quote.updated_at))
+              cmd.correlation_id, cmd.causation_id, now))
         if event.rowcount != 1:
             raise _unavailable()

@@ -224,7 +224,7 @@ def create_plan_router(authenticator, repository, authority, clock):
             authorize(actor, uid, "read_service_plan", plan)
             if not plan:
                 raise PlatformError(404, "PLAN_NOT_FOUND")
-            availability = authority.availability(plan)
+            availability = authority.availability(plan) if plan.releases[-1].approved else None
             latest = plan.releases[-1].snapshot
             return _response(jsonable_encoder({
                 "plan_id": plan_id, "version": plan.version, "number": latest.number, "digest": latest.digest,
@@ -272,7 +272,9 @@ def create_plan_router(authenticator, repository, authority, clock):
                     else:
                         mutate = plan.edit if operation == "edit_service_plan" else plan.revise
                         updated = mutate(expected_version=version, **content)
-                status = updated.status(len(updated.releases), now=clock(), availability=authority.availability(updated))
+                availability = (authority.availability(updated) if updated.releases[-1].approved
+                                and operation != "suspend_service_plan" else None)
+                status = updated.status(len(updated.releases), now=clock(), availability=availability)
             except (ValueError, TypeError) as exc:
                 raise PlatformError(409, "PLAN_CHANGE_INVALID") from exc
             return tx.save(updated, status)

@@ -624,3 +624,25 @@ def test_serialization_retry_rechecks_permission_and_is_bounded(pg, service, sou
     denied(404, service.execute, CREATE_PG, SALES)
     assert len(pg.chain.connections) == 4 and pg.chain.connections[-1].closed
     assert counts(pg) == (0, 0, 0, 0, 0, 0)
+
+
+def test_journal_is_atomic_with_core_audit_and_outbox(pg):
+    repo = PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain)
+    key, correlation = str(uuid4()), uuid4()
+
+    def save(tx):
+        return tx.journal.append("assessment", key, 0, {"choice": "trial"}, START, correlation)
+
+    def abort(tx):
+        save(tx)
+        raise RuntimeError("abort after outbox")
+
+    with pytest.raises(RuntimeError):
+        repo.write(SALES, QUOTE, abort)
+    assert repo.write(SALES, QUOTE, save) == (1, False)
+    assert repo.write(SALES, QUOTE, save) == (1, True)
+    with repo.read(SALES, QUOTE) as tx:
+        assert tx.journal.entries("assessment") == [{"choice": "trial"}]
+    for table in ("audit_event", "outbox"):
+        assert pg.db.execute(f"SELECT count(*) FROM core.{table} WHERE correlation_id=%s",
+                             (correlation,)).fetchone() == (1,)

@@ -57,6 +57,11 @@ def compose_pricing(
     _require(assessment_authority, "ASSESSMENT_AUTHORITY_UNAVAILABLE", "current")
     _require(assessment_source, "ASSESSMENT_AUTHORITY_UNAVAILABLE", "load")
 
+    if delivery is not None:
+        _require(delivery, "QUOTE_DELIVERY_UNAVAILABLE", "send_once", "lookup")
+    if application_progress is not None and not _synchronous(application_progress):
+        raise PlatformError(503, "QUOTE_APPLICATION_UNAVAILABLE")
+
     services = PricingServices(
         QuoteCommands(quote_repository, quote_authority, clock=clock, application_progress=application_progress, delivery=delivery),
         AssessmentService(assessment_authority, assessment_source, repository=quote_repository, clock=clock),
@@ -88,3 +93,17 @@ def compose_pricing(
             del runtime._pricing_router
         raise
     return services
+
+
+def subscription_progress(resolve_application, subscriptions):
+    """Resolve only a server-bound UC-04 application, never a caller-supplied application ID."""
+    def load(snapshot):
+        application_id = resolve_application(snapshot.tenant_id, snapshot.customer_id, snapshot.opportunity_id,
+                                             snapshot.quote_id, snapshot.digest)
+        if application_id is None:
+            return None
+        reply = subscriptions.progress(snapshot.tenant_id, application_id, customer=snapshot.customer_id)
+        if not isinstance(reply, dict) or reply.get("application_id") != application_id:
+            raise PlatformError(409, "QUOTE_APPLICATION_MISMATCH")
+        return reply
+    return load
