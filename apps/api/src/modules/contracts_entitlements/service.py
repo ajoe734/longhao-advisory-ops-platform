@@ -793,6 +793,20 @@ class ContractsEntitlementsService:
 
     # ---- contracts and amendments ------------------------------------------
 
+    def _contract_view(self, state: StoreState, contract: Contract, context) -> dict[str, Any]:
+        tenant = contract.tenant_id
+        signature = state.signatures[tenant, contract.customer_signature_id]
+        acceptance = state.company_acceptances[tenant, contract.company_acceptance_id]
+        view = contract.to_api(self._contract_actions(contract, context), customer_signed_at=signature.customer_signed_at,
+                               company_accepted_at=acceptance.accepted_at)
+        # The signed snapshot remains the original agreement. Later periods extend
+        # the agreed end, while termination_effective_at is a separate cutoff.
+        latest = max((row.ends_at for (owner, _), row in state.contract_services.items()
+                      if owner == tenant and row.contract_id == contract.id), default=None)
+        if latest:
+            view["service_ends_at"] = wire_time(latest)
+        return view
+
     def get_contract(self, context, contract_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         contract_id = require_uuid(contract_id, "contract_id")
         correlation_id = self._correlation(correlation_id)
@@ -802,8 +816,6 @@ class ContractsEntitlementsService:
             self._authorize_customer_resource(context, contract.customer_id, {"contract_operator"})
             now = self._clock()
             contract = contract.for_read(now)
-            signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
-            acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
             services = sorted(
                 (
                     row for (tenant_id, _), row in state.contract_services.items()
@@ -819,11 +831,7 @@ class ContractsEntitlementsService:
             self._audit(state, context, "get_contract", "contract", contract.id, contract.version, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    **contract.to_api(
-                        self._contract_actions(contract, context),
-                        customer_signed_at=signature.customer_signed_at,
-                        company_accepted_at=acceptance.accepted_at,
-                    ),
+                    **self._contract_view(state, contract, context),
                     "services": [
                         service.to_api(
                             currency=contract.currency,
@@ -984,12 +992,7 @@ class ContractsEntitlementsService:
                 raise ValidationError("終止通知與本人、指定契約或受理內容不符，未儲存。請核對原通知。",
                                       code="termination_notice_mismatch", field_name="customer_request_evidence_id")
             if contract.status == "terminated":
-                signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
-                acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
-                return _Outcome(
-                    contract.to_api(self._contract_actions(contract, context), customer_signed_at=signature.customer_signed_at, company_accepted_at=acceptance.accepted_at),
-                    200, "contract", contract.id, contract.version,
-                )
+                return _Outcome(self._contract_view(state, contract, context), 200, "contract", contract.id, contract.version)
             if contract.termination_effective_at is not None:
                 raise ConflictError("a termination is already registered for this contract", code="termination_already_registered")
             contract.termination_evidence_id = evidence_id
@@ -1005,12 +1008,7 @@ class ContractsEntitlementsService:
                 contract.version += 1
                 contract.updated_at = now
                 self._limit_scheduled_rights(state, contract, effective_at, correlation_id, now)
-            signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
-            acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
-            return _Outcome(
-                contract.to_api(self._contract_actions(contract, context), customer_signed_at=signature.customer_signed_at, company_accepted_at=acceptance.accepted_at),
-                200, "contract", contract.id, contract.version,
-            )
+            return _Outcome(self._contract_view(state, contract, context), 200, "contract", contract.id, contract.version)
 
         return self._run_command(context, "terminate_contract", idempotency_key, {"contract_id": contract_id, **body}, correlation_id, mutate)
 
@@ -1060,9 +1058,12 @@ class ContractsEntitlementsService:
         for (tenant, _), service_row in state.contract_services.items():
             if tenant != tenant_id or service_row.contract_id != contract.id:
                 continue
+            already_ended = False
             for (etenant, _), entitlement in state.entitlements.items():
                 if etenant != tenant_id or entitlement.contract_service_id != service_row.id:
                     continue
+                if entitlement.status == "expired":
+                    already_ended = True
                 if entitlement.status == "revoked":
                     continue
                 entitlement.status = "revoked"
@@ -1078,11 +1079,13 @@ class ContractsEntitlementsService:
                              "state": "revoked", "decision_id": decision_id, "valid_until": wire_time(entitlement.valid_until)},
                     now=now,
                 )
+            if already_ended:
+                continue  # Preserve the revocation history without ending this period twice.
             self._emit(
                 state, event_type="contract.service_ended", tenant_id=tenant_id, aggregate_type="contract_service",
                 aggregate_id=service_row.id, aggregate_version=1, correlation_id=correlation_id,
                 idempotency_key=f"{key}:service-ended-{service_row.id}",
-                payload={"contract_service_id": service_row.id, "contract_id": contract.id, "customer_id": contract.customer_id, "ended_at": wire_time(contract.termination_effective_at)},
+                payload={"contract_service_id": service_row.id, "contract_id": contract.id, "customer_id": contract.customer_id, "ended_at": wire_time(min(service_row.ends_at, contract.termination_effective_at))},
                 now=now,
             )
         if revoked_entitlement_ids:
@@ -1247,7 +1250,7 @@ class ContractsEntitlementsService:
                             state, event_type="contract.service_ended", tenant_id=context.tenant_id, aggregate_type="contract_service",
                             aggregate_id=service_row.id, aggregate_version=1, correlation_id=correlation_id,
                             idempotency_key=f"{idempotency_key}:service-ended-{service_row.id}",
-                            payload={"contract_service_id": service_row.id, "contract_id": contract_id, "customer_id": contract.customer_id, "ended_at": wire_time(now)},
+                            payload={"contract_service_id": service_row.id, "contract_id": contract_id, "customer_id": contract.customer_id, "ended_at": wire_time(service_row.ends_at)},
                             now=now, causation_id=cause_event_id,
                         )
                 snapshot = {
@@ -1317,8 +1320,8 @@ class ContractsEntitlementsService:
         def mutate(state: StoreState) -> _Outcome:
             entitlement = self._stored_entitlement(state, context.tenant_id, entitlement_id)
             self._cas(entitlement.version, expected_version)
-            if (entitlement.status in {"expired", "revoked"}
-                    or self._stored_contract(state, context.tenant_id, entitlement.contract_id).termination_due(self._clock())):
+            contract = self._stored_contract(state, context.tenant_id, entitlement.contract_id)
+            if entitlement.for_read(contract, self._clock()).status in {"expired", "revoked"}:
                 raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             if entitlement.status == "suspended":
                 return _Outcome(entitlement.to_api(self._entitlement_actions(entitlement, context)), 200, "entitlement", entitlement.id, entitlement.version)
@@ -1521,8 +1524,8 @@ class ContractsEntitlementsService:
     def _compute_target(
         entitlement: Entitlement, service: ContractService, now: datetime, contract_status: str, payment_ref: str | None, gates_ok: bool,
     ) -> str:
-        if entitlement.status == "revoked":
-            return "revoked"
+        if entitlement.status in {"revoked", "expired"}:
+            return entitlement.status
         if entitlement.status == "suspended":
             return "suspended"
         if contract_status == "terminated":

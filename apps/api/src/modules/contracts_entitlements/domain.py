@@ -444,9 +444,11 @@ class Entitlement:
     updated_at: datetime = field(default_factory=utc_now)
 
     def for_read(self, contract: Contract, now: datetime) -> Entitlement:
-        """A renewal starting at or after the cutoff can never become available."""
+        """Use the actual service window even while a transition is waiting for its worker."""
         if contract.status == "terminated" or contract.termination_due(now):
             return replace(self, status="revoked")
+        if now >= self.valid_until and self.status != "revoked":
+            return replace(self, status="expired")
         if self.status in {"eligible", "active"} and contract.termination_due(self.valid_from):
             return replace(self, status="locked")
         return self
