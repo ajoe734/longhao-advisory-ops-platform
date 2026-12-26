@@ -3,9 +3,13 @@ import { confirmImpact, StatePanel } from "../shell/states";
 import { useLayoutEffect, useMemo, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, ReceiptContext, RegistrationQueue, RegistrationReviewPanel, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
-import { AcceptanceWorkbench, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
-import type { CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
-import type { GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
+import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
+import type { RefundTimeline, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
+import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
+import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
+import type { AcceptanceReview, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
+import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
+import type { DecisionDraft, GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
 import { AvailableServices } from "../features/matching/AvailableServices";
 import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
@@ -247,10 +251,10 @@ export function ApplicationScreen({ fetcher }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M02
-function gatesFrom(application: Application | null): GateSummary {
+function gatesFrom(application: AcceptanceReview | null): GateSummary {
   const item = application;
   return {
-    kyc: item?.kyc_status === "approved" || item?.kyc_status === "rejected" || item?.kyc_status === "refresh_required" ? item.kyc_status : "pending",
+    kyc: item?.kyc_status ?? "pending",
     suitability: item?.suitability_status ?? "pending",
     clearance: item?.business_clearance ?? "pending",
     payment: item?.payment_status ?? "pending",
@@ -263,24 +267,69 @@ function gatesFrom(application: Application | null): GateSummary {
   };
 }
 
-export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
+function checkedApplication(result: Awaited<ReturnType<FetchM02Api["getAcceptanceReview"]>>, id: string) {
+  const row = result.value;
+  if (!row?.tenant_id || row.id?.toLowerCase() !== id.toLowerCase() || !row.customer_id || !row.package_version_id
+      || !Number.isSafeInteger(row.version) || row.version < 1 || result.etag !== '"' + row.version + '"') {
+    throw new Error("無法核對原申辦與版本。");
+  }
+  return row;
+}
+
+function acceptanceDenied(error: unknown) {
+  return error instanceof M02ApiError && [401, 403, 404].includes(error.problem.status);
+}
+
+const returnErrors: Record<string, string> = {
+  registration_items_unknown: "可更正的項目未知，未送出退回。請重新讀取項目。",
+  item_not_in_original: "所選項目已不在客戶原件內，未送出退回。請重新讀取項目後再選。",
+};
+
+function decisionFailure(failure: unknown) {
+  const known = failure instanceof M02ApiError ? returnErrors[failure.problem.code] : undefined;
+  return known ? `${known}（${describe(failure)}）` : describe(failure);
+}
+
+export function AcceptanceScreen({ path, template, fetcher, identity, onDecided }: ScreenProps & { onDecided?: () => void }) {
   const id = routeParam(path, template);
-  const m01 = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
+  const actor = identity?.actor_type === "human" && identity.roles.includes("company_acceptor") ? identity.actor_id : "";
   const m02 = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
   const m03 = useMemo(() => new FetchM03Api("/api/v1", fetcher), [fetcher]);
-  const [application, setApplication] = useState<Application | null>(null);
+  const [loaded, setLoaded] = useState<{ source: FetchM02Api; row: AcceptanceReview }>();
+  const application = loaded?.source === m02 ? loaded.row : null;
   const [error, setError] = useState<string | null>(null);
-  const [state, reload, setState] = useViewState<M02View<CompanyAcceptance>>(
-    () => id ? m01.getApplication(id).then((result) => {
-      setApplication(result.value);
-      return { kind: "empty" as const, message: result.value.company_accepted_at
+  const [state, setState] = useState<M02View<CompanyAcceptance>>({ kind: "loading" });
+  const [revision, setRevision] = useState(0);
+  const reload = () => setRevision(n => n + 1);
+  const session = useMemo(() => ({ live: false }), [id, actor, identity?.key, m02, revision]);
+  const scope = application && actor ? scopeOf(application) : null;
+  const hold = useAcceptanceHold(scope, actor);
+
+  useLayoutEffect(() => {
+    if (!id) return;
+    session.live = true;
+    let cancelled = false;
+    setError(null);
+    setState({ kind: "loading" });
+    if (!actor) {
+      setState({ kind: "denied" });
+      return;
+    }
+    m02.getAcceptanceReview(id).then(result => {
+      if (cancelled) return;
+      const row = checkedApplication(result, id);
+      reconcile(row, actor);
+      setLoaded({ source: m02, row });
+      setState({ kind: "empty", message: result.value.company_accepted_at
         ? `申請已於 ${new Date(result.value.company_accepted_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })} 由公司承接。`
-        : `申請狀態：${result.value.state}。尚未作出公司承接決策。` };
-    }).catch((failure) => m02Failed<CompanyAcceptance>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
-    { kind: "loading" }, [m01, id],
-  );
+        : `申請狀態：${result.value.state}。尚未作出公司承接決策。` });
+    }).catch(failure => {
+      if (!cancelled) setState(m02Failed<CompanyAcceptance>(failure));
+    });
+    return () => { cancelled = true; session.live = false; };
+  }, [session, m02, id, actor]);
   const [assessments, reloadAssessments] = useViewState<M03View<SuitabilityAssessment[]>>(
-    () => id ? m03.listSuitabilityAssessments(id).then((result) => result.items.length
+    () => id && identity?.roles.includes("suitability_reviewer") ? m03.listSuitabilityAssessments(id).then((result) => result.items.length
       ? { kind: "ready" as const, value: result.items }
       : { kind: "empty" as const, message: "此申請尚無適合度評估紀錄。" })
       .catch((failure) => m03Failed<SuitabilityAssessment[]>(failure))
@@ -288,14 +337,32 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
     { kind: "loading" }, [m03, id],
   );
   if (!id) return <IdLookup label="申請 ID" base="/applications" />;
-  const decide = async (decision: "accept" | "reject" | "request_changes", reasonCode: string) => {
+  const decide = async (decision: CompanyAcceptance["decision"], draft: DecisionDraft) => {
+    if (!session.live || !actor || !application || !scope || state.kind !== "empty" || hold || !draft.reasonCode) return;
+    const reservation = acquire(scope);
+    if (!reservation) return;
+    const original = { actor, version: application.version, decision, key: reservation.key };
+    setError(null);
+    let sent = false;
     try {
-      const current = await m01.getApplication(id);
-      const value = current.value;
+      const current = await m02.getAcceptanceReview(id);
+      if (!session.live) return reservation.finish();
+      const value = checkedApplication(current, id);
+      if (scopeOf(value) !== scope || value.customer_id !== application.customer_id) {
+        setState({ kind: "denied" });
+        return reservation.finish();
+      }
+      if (value.version !== application.version || value.package_version_id !== application.package_version_id
+          || value.state !== application.state || value.company_accepted_at || value.contract_id
+          || JSON.stringify(gatesFrom(value)) !== JSON.stringify(gatesFrom(application))) {
+        reservation.save({ ...original, kind: "changed" });
+        return reservation.finish();
+      }
       if (!value.customer_signature_id) throw new Error("申請尚無客戶簽署紀錄，無法送出公司決策。");
       const body: Record<string, unknown> = {
-        decision, reason_code: reasonCode, package_version_id: value.package_version_id,
-        customer_signature_id: value.customer_signature_id,
+        decision, reason_code: draft.reasonCode, package_version_id: value.package_version_id,
+        customer_signature_id: value.customer_signature_id, ...(draft.items ? { correction_items: draft.items } : {}),
+        ...(draft.requestedFields ? { requested_fields: draft.requestedFields } : {}),
       };
       if (decision === "accept") {
         if (!value.kyc_submission_id || !value.suitability_assessment_id || !value.business_clearance_id) {
@@ -305,29 +372,63 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
           kyc_submission_id: value.kyc_submission_id,
           suitability_assessment_id: value.suitability_assessment_id,
           business_clearance_id: value.business_clearance_id,
-          intended_effective_at: new Date().toISOString(), payment_condition_version: "payment-terms-2026.11",
+          intended_effective_at: draft.startsAt ?? new Date().toISOString(), payment_condition_version: "payment-terms-2026.11",
+          service_capacity: draft.capacity, ...(draft.consentId ? { start_consent_evidence_id: draft.consentId } : {}),
         });
       }
-      const result = await m02.decideCompanyAcceptance(id, current.etag, body, idempotencyKey("decide_company_acceptance"));
-      setState({ kind: "ready", value: result.value });
-      setError(null);
-    } catch (failure) { setError(describe(failure)); }
+      // Install the recovery marker before the write. No retry or lookup
+      // may substitute a new key or a newer version for this decision.
+      reservation.save({ ...original, kind: "unknown" });
+      sent = true;
+      const result = await m02.decideCompanyAcceptance(id, current.etag, body, original.key);
+      const receipt = result.value;
+      if (typeof receipt?.id === "string" && receipt.id && receipt.application_id === value.id && receipt.tenant_id === value.tenant_id
+          && Number.isSafeInteger(receipt.version) && receipt.version > 0 && result.etag === '"' + receipt.version + '"'
+          && receipt.actor_id === actor && receipt.decision === decision && Array.isArray(receipt.allowed_actions)
+          && Array.isArray(receipt.decision_evidence_ids) && receipt.decision_evidence_ids.includes(value.customer_signature_id)
+          && Number.isFinite(Date.parse(receipt.decided_at))) {
+        reservation.save({ ...original, kind: "confirmed", reference: receipt.id });
+        if (session.live) {
+          setState({ kind: "ready", value: receipt });
+          setError(null);
+          onDecided?.();
+        }
+      }
+    } catch (failure) {
+      const denied = acceptanceDenied(failure);
+      const problem = sent && failure instanceof M02ApiError ? failure.problem : null;
+      const rejected = problem && [400, 422, 428].includes(problem.status);
+      if (problem) {
+        if (problem.status === 412) reservation.save({ ...original, kind: "changed" });
+        else if (denied || rejected) reservation.save(null);
+        else if (problem.correlation_id) reservation.save({ ...original, kind: "unknown", reference: problem.correlation_id });
+      }
+      if (session.live) {
+        if (denied) setState({ kind: "denied" });
+        else if (!sent) setState(m02Failed<CompanyAcceptance>(failure));
+        else if (rejected) setError(decisionFailure(failure));
+      }
+    }
+    reservation.finish();
   };
   return (
     <>
       <ActionError error={error} />
-      <AcceptanceWorkbench
+      {!application && state.kind === "loading" ? <p role="status">公司承接決定載入中…</p> : <AcceptanceWorkbench
+        key={JSON.stringify([id, identity?.key, actor])}
+        hold={hold}
         state={state}
         gates={gatesFrom(application)}
         applicationStatus={application ? {
           applicationState: application.state,
           companyAcceptedAt: application.company_accepted_at,
-          contractId: application.contract_id ?? null,
+          contractId: application.contract_id,
         } : null}
+        review={application}
         onDecide={decide}
         onReload={reload}
-      />
-      <SuitabilityHistory state={assessments} onReload={reloadAssessments} />
+      />}
+      {identity?.roles.includes("suitability_reviewer") && <SuitabilityHistory state={assessments} onReload={reloadAssessments} />}
     </>
   );
 }
@@ -346,6 +447,22 @@ function SuitabilityHistory({ state, onReload }: { state: M03View<SuitabilityAss
   </section>;
 }
 
+const changeErrors: Record<string, string> = {
+  service_period_overlap: "新期間與目前期間重疊，會重複收費，未儲存。請修正起始日。",
+  service_period_gap: "新期間與目前期間之間有空窗，未儲存。請修正起始日。",
+  customer_consent_required: "條件已變更，需先取得客戶同意，未儲存。",
+  termination_already_registered: "此契約已登記終止，請重新載入。",
+  contract_termination_registered: "此契約已登記終止，不能再續約。",
+  stale_version: "契約已修改，請重新載入並比較後再決定。",
+};
+
+function changeFailure(failure: unknown) {
+  const known = failure instanceof M02ApiError ? changeErrors[failure.problem.code] : undefined;
+  if (known) return `${known}（${describe(failure)}）`;
+  return failure instanceof M02ApiError && failure.problem.status < 500
+    ? describe(failure) : `結果尚未確認，請重新載入契約核對後再決定，勿直接重送。（${describe(failure)}）`;
+}
+
 export function ContractScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
@@ -358,11 +475,19 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
   const customerId = contract.kind === "ready" ? (contract.value as unknown as { customer_id: string }).customer_id : null;
   const [entitlements, reloadEntitlements] = useViewState<M02View<Entitlement[]>>(
     () => customerId ? api.listCustomerEntitlements(customerId).then((page) => page.items.length
-      ? { kind: "ready" as const, value: page.items.filter((row) => (row as unknown as { contract_id: string }).contract_id === id) }
+      ? { kind: "ready" as const, value: page.items }
       : { kind: "empty" as const, message: "此契約尚無服務權限。" }).catch((failure) => m02Failed<Entitlement[]>(failure))
       : Promise.resolve({ kind: "loading" }),
     { kind: "loading" }, [api, customerId],
   );
+  const applicationId = contract.kind === "ready" ? contract.value.application_id : null;
+  const [refund] = useViewState<RefundTimeline | null | undefined>(
+    () => applicationId ? subscriptionRequest<Progress>(fetcher, `/subscriptions/applications/${encodeURIComponent(applicationId)}`)
+      .then((result) => result.value.refund ?? null).catch(() => undefined) : Promise.resolve(undefined),
+    undefined, [fetcher, applicationId],
+  );
+  const [changing, setChanging] = useState(false);
+  const [changeError, setChangeError] = useState<string | null>(null);
   if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
   const suspend = async (entitlementId: string, etag: string, reasonCode: string, evidenceRef: string) => {
     try {
@@ -374,27 +499,51 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
       reloadEntitlements();
     } catch (failure) { setError(describe(failure)); }
   };
-  const terminate = async (reasonCode: string, evidenceId: string) => {
+  // One contract command at a time, always against the version the operator is looking at.
+  const change = async (run: (current: Awaited<ReturnType<FetchM02Api["getContract"]>>) => Promise<boolean>) => {
+    if (changing) return;
+    setChanging(true);
+    setChangeError(null);
     try {
       const current = await api.getContract(id);
       if (contract.kind !== "ready" || contract.value.version !== current.value.version) {
-        setError("契約已修改，請重新載入並比較後再決定。");
-        return;
+        setChangeError("契約已修改，請重新載入並比較後再決定。");
+      } else if (await run(current)) {
+        reload();
+        reloadEntitlements();
       }
-      const effective = addDays(30);
-      if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version,
-        amount: "待財會評估", effective, consequence: "申請終止服務並啟動退費評估" })) return;
-      const evidence = evidenceId || await attachSyntheticEvidence(fetcher, `termination request ${id}`, "customer_confidential");
-      await api.terminateContract(id, current.etag, { requested_at: new Date().toISOString(), effective_at: effective, reason_code: reasonCode, customer_request_evidence_id: evidence, refund_evaluation_required: true }, idempotencyKey("terminate_contract"));
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
+    } catch (failure) { setChangeError(changeFailure(failure)); } finally { setChanging(false); }
   };
+  const terminate = (request: TerminationRequest) => change(async (current) => {
+    if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version, amount: "待財會評估",
+      effective: request.effectiveAt, consequence: "於生效時間終止此契約的服務並啟動退費評估，其他契約不受影響" })) return false;
+    await api.terminateContract(id, current.etag, { requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode, customer_request_evidence_id: request.evidenceId, refund_evaluation_required: true }, idempotencyKey("terminate_contract"));
+    return true;
+  });
+  const renew = (request: RenewalRequest) => change(async (current) => {
+    const [terms] = current.value.service_selections;
+    if (!terms) return false;
+    if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version, amount: `${request.amount} ${terms.quoted_price.currency}`,
+      effective: request.effectiveAt, consequence: "新增接續期間；目前期間與其他契約不變" })) return false;
+    await api.createContractAmendment(id, current.etag, {
+      amendment_type: "renewal", new_package_version_id: current.value.package_version_id, effective_at: request.effectiveAt,
+      service_selections: [{ ...terms, quoted_price: { ...terms.quoted_price, amount: request.amount } }],
+      ...(request.consentId ? { customer_consent_evidence_id: request.consentId } : {}),
+    }, idempotencyKey("create_contract_amendment"));
+    return true;
+  });
   return <><ActionError error={error} />
     {contract.kind === "ready" && contract.value.state === "terminated" &&
       <StatePanel kind="terminal" status="已終止" effective={contract.value.terminated_at ?? "未提供"}
         impact={`契約 ${id} 的對應服務`} />}
-    <ContractEntitlementDetail contractState={contract} entitlementsState={entitlements} onSuspend={suspend} onTerminate={terminate} onReload={() => { reload(); reloadEntitlements(); }} /></>;
+    {contract.kind === "ready" && <CaseDrawer open="契約變更、續期與終止" title="契約變更、續期與終止影響">
+      {/* A new version starts from its own terms and dates. */}
+      <ContractChangePanel key={contract.value.version} contract={contract.value} entitlements={entitlements.kind === "ready" ? entitlements.value : []}
+        refund={refund} busy={changing} error={changeError} onRenew={renew} onTerminate={terminate} />
+    </CaseDrawer>}
+    <ContractEntitlementDetail contractState={contract} entitlementsState={entitlements.kind === "ready"
+      ? { ...entitlements, value: entitlements.value.filter((row) => row.contract_id === id) } : entitlements}
+      onSuspend={suspend} onReload={() => { reload(); reloadEntitlements(); }} /></>;
 }
 
 export function EntitlementsScreen(props: ScreenProps) {
@@ -422,7 +571,7 @@ function EntitlementDirectory({ fetcher }: Pick<ScreenProps, "fetcher">) {
     },
     { kind: "loading" }, [m01, m02],
   );
-  return <ContractEntitlementDetail contractState={{ kind: "empty", message: "全客戶服務權限一覽（選擇契約可看單一契約）。" }} entitlementsState={state} onSuspend={() => undefined} onTerminate={() => undefined} onReload={() => undefined} />;
+  return <ContractEntitlementDetail contractState={{ kind: "empty", message: "全客戶服務權限一覽（選擇契約可看單一契約）。" }} entitlementsState={state} onSuspend={() => undefined} onReload={() => undefined} />;
 }
 
 // ------------------------------------------------------------------- M03

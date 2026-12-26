@@ -1,4 +1,4 @@
-import type { ApiProblem, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, SignatureSession } from "./types";
+import type { AcceptanceReview, ApiProblem, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, SignatureSession } from "./types";
 
 export class M02ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -17,6 +17,7 @@ export interface M02Api {
   approveContractPackage(packageVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ContractPackage>>;
   getContractPackage(packageVersionId: string): Promise<Versioned<ContractPackage>>;
   createCustomerSignature(applicationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureSession>>;
+  getAcceptanceReview(applicationId: string): Promise<Versioned<AcceptanceReview>>;
   decideCompanyAcceptance(applicationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<CompanyAcceptance>>;
   getContract(contractId: string): Promise<Versioned<Contract>>;
   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
@@ -39,8 +40,23 @@ export class FetchM02Api implements M02Api {
   createCustomerSignature(applicationId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<SignatureSession>("POST", `/applications/${encodeURIComponent(applicationId)}/customer-signature`, body, key, etag);
   }
+  getAcceptanceReview(applicationId: string) {
+    return this.versioned<AcceptanceReview>(`/applications/${encodeURIComponent(applicationId)}/company-acceptance`);
+  }
   decideCompanyAcceptance(applicationId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return this.command<CompanyAcceptance>("POST", `/applications/${encodeURIComponent(applicationId)}/company-acceptance`, body, key, etag);
+    return this.command<CompanyAcceptance>("POST", `/applications/${encodeURIComponent(applicationId)}/company-acceptance`,
+      body, key, etag, async response => {
+        // Only a synchronous 200 can carry a completed decision. Authorization
+        // failures at the gateway may have no Problem body at all.
+        if (response.status === 200) return this.read<CompanyAcceptance>(response);
+        const problem = await response.json().catch(() => null);
+        throw new M02ApiError({
+          status: response.status, code: problem?.code ?? "acceptance_unconfirmed",
+          detail: problem?.detail ?? "無法確認公司決策結果。",
+          correlation_id: response.headers.get("X-Correlation-Id") ?? problem?.correlation_id ?? "",
+          retryable: false,
+        });
+      });
   }
   getContract(contractId: string) { return this.versioned<Contract>(`/contracts/${encodeURIComponent(contractId)}`); }
   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string) {
@@ -71,12 +87,13 @@ export class FetchM02Api implements M02Api {
     return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
   }
 
-  private async command<T>(method: string, path: string, body: Record<string, unknown>, key: string, etag?: string): Promise<Versioned<T>> {
+  private async command<T>(method: string, path: string, body: Record<string, unknown>, key: string, etag?: string,
+    read = (response: Response) => this.read<T>(response)): Promise<Versioned<T>> {
     const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": key };
     if (etag) headers["If-Match"] = etag;
     const response = await this.fetcher(`${this.baseUrl}${path}`, { method, headers, body: JSON.stringify(body), credentials: "same-origin" });
     return {
-      value: await this.read<T>(response),
+      value: await read(response),
       etag: response.headers.get("ETag") ?? "",
       replayed: response.headers.get("Idempotency-Replayed") === "true",
     };

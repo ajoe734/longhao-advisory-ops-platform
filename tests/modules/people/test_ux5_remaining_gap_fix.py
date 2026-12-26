@@ -324,3 +324,55 @@ def test_departure_and_qualification_expiry_immediately_block_without_waiting_fo
 
     # Assignment still points at SIGNER (handover not finished), yet access is already blocked.
     assert work(seed, SUPERVISOR, version)["assignee_id"] == seed.actor(SIGNER)
+
+
+def test_g5_refusals_keep_restriction_history_and_work_unchanged(people):
+    """Explicit G5 negative matrix: requested, returned, self-approval, stale ETag and idempotent replay."""
+    runtime, seed = people
+    version, content, etag = frozen_report(seed)
+    signing_ready(seed, content["credential_id"])
+    change_work(seed, SUPERVISOR, version, 1, "assign", SIGNER)
+
+    disclosure = propose(seed, "conflict_disclosure", {"instruments": ["TWSE:2330"]}, maker=SIGNER)
+    clearance = propose(seed, "clear_conflict", {"disclosure_id": disclosure.body["id"]}, maker=REVIEWER)
+    self_clearance = propose(seed, "clear_conflict", {"disclosure_id": disclosure.body["id"]}, maker=COMPLIANCE)
+
+    def state_bundle():
+        return (
+            work(seed, SIGNER, version),
+            work(seed, SUPERVISOR, version),
+            staff(seed).body["history"],
+            snapshot(runtime.people, seed),
+        )
+
+    baseline = state_bundle()
+    with no_business_change(runtime, seed, version):
+        assert decide(seed, clearance, reviewer=COMPLIANCE, expect=(409,)).body["code"] == NOT_RESOLVED
+        assert decide(seed, self_clearance, reviewer=COMPLIANCE, expect=(403,)).body["code"] == "PEOPLE_MAKER_CHECKER"
+        stale = _decide_raw(seed, clearance.body["id"], COMPLIANCE, "approve", '"999"')
+        assert stale.status_code == 412 and stale.json()["code"] == "PEOPLE_VERSION_STALE"
+    assert state_bundle() == baseline
+
+    decide(seed, disclosure, reviewer=COMPLIANCE, outcome="return")
+    after_return = state_bundle()
+    with no_business_change(runtime, seed, version):
+        assert decide(seed, clearance, reviewer=COMPLIANCE, expect=(409,)).body["code"] == NOT_RESOLVED
+        assert work(seed, SIGNER, version)["signing_block"] == CONFLICT
+        assert request_signature(seed, version, content, etag, expected=(403,)).body["code"] == CONFLICT
+    assert state_bundle() == after_return
+
+    # Same-key retry on a refused command must not alter state; replay after valid correction is idempotent.
+    at(runtime, seed, seed.now + timedelta(minutes=1))
+    correction = propose(seed, "conflict_disclosure", {"instruments": ["TWSE:2317"]}, maker=SIGNER)
+    decide(seed, correction, reviewer=COMPLIANCE)
+    key = str(uuid4())
+    pre_approve = snapshot(runtime.people, seed)
+    ok = _decide_raw(seed, clearance.body["id"], COMPLIANCE, "approve", clearance.etag, key=key)
+    assert ok.status_code == 200 and ok.headers["Idempotency-Replayed"] == "false"
+    replay = _decide_raw(seed, clearance.body["id"], COMPLIANCE, "approve", clearance.etag, key=key)
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == ok.json()
+    conflict = _decide_raw(seed, clearance.body["id"], COMPLIANCE, "approve", clearance.etag, key=key, reason="改內容重送")
+    assert conflict.status_code == 409 and conflict.json()["code"] == "PEOPLE_IDEMPOTENCY_CONFLICT"
+    assert len(snapshot(runtime.people, seed)[1]) == len(pre_approve[1]) + 1
+    assert work(seed, SIGNER, version)["signing_block"] is None

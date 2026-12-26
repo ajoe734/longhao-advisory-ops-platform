@@ -1,6 +1,6 @@
 # UX5-PEOPLE-DEV-12 人員資格與存取五條子流程的行為對照
 
-**開發證據**　本卡只補後端行為測試並列出缺口，沒有修改產品程式。接回母卡 [UX5-PEOPLE](../../../project/ux-v5-workpackets/UX5-PEOPLE.md) 第 4 節的 UC-19-A、UC-19-B、UC-19-C、UC-21-A、UC-21-B（W01 至 W04）。畫面驗收、外部撤權、整體 UAT 與母卡驗收仍留在 UX5-PEOPLE，母卡 ledger 的 `NOT_RUN_AT_ACCEPTANCE_SHA` 不因本卡改變。
+**開發證據**　本卡只補後端行為測試並列出缺口，沒有修改產品程式。接回母卡 [UX5-PEOPLE](../../../project/ux-v5-workpackets/UX5-PEOPLE.md) 第 4 節的 UC-19-A、UC-19-B、UC-19-C、UC-21-A、UC-21-B（W01 至 W04）。畫面驗收、外部撤權、整體 UAT 與母卡驗收仍留在 UX5-PEOPLE，母卡 ledger 的 `NOT_RUN_AT_ACCEPTANCE_SHA` 不因本卡改變。最新重跑、完整 UX4→UX5 差異表、S19.1–S19.3／S21.1 前端模式與 G6 三案例契約提案見 [ux5-people-acceptance.md](ux5-people-acceptance.md)。
 
 - 分支 `claude2/ux5-people-dev-12`，基準 `origin/dev` `15bf3d69`，已含 PEOPLE-DEV-11 合併版 `6449b1bd`。
 - 變更只有[新增測試](test_ux5_subflow_behavior.py)與本檔。
