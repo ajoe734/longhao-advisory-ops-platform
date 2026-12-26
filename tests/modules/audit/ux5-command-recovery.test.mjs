@@ -69,7 +69,7 @@ const finding = {
   due_on: assignment.due_on, owner_id: assignment.owner_id, responsible_unit: "finance", workpaper_id: paper.id,
   created_by: plan.lead_id, created_at: time, state: "submitted", submissions: [submission], reviews: [],
 };
-const review = { decision: "close", submission_sha256: hash, note: "已獨立查核" };
+const review = { decision: "close", submission_sha256: hash, note: "已獨立查核", recheck_sample_ids: [id(88)] };
 const reviewPlan = { ...plan, version: 8, findings: [finding], allowed_actions: ["review_audit_finding"] };
 const reviewed = {
   ...reviewPlan, version: 9, allowed_actions: [],
@@ -112,6 +112,7 @@ async function submit(command, fields = command.fields) {
   const details = form.closest("details");
   if (details && !details.open) await act(async () => details.querySelector("summary").click());
   for (const [name, value] of Object.entries(fields)) form.elements.namedItem(name).value = value;
+  if (command.body.recheck_sample_ids) form.elements.namedItem("recheck_sample_ids").value = command.body.recheck_sample_ids.join("\n");
   await click(command.label);
   return form;
 }
@@ -431,9 +432,10 @@ const draft = {
   ...plan, version: 1, state: "draft", approval: null, samples: [], workpapers: [], evidence_pack: null,
   allowed_actions: ["approve_audit_plan"],
 };
+const planning = { legal_entity: "合成法人", sampling_method: "核定抽樣", resources: "查核組", schedule: "分期查核", exclusion_reason: "無排除" };
 const createBody = {
   kind: draft.kind, title: draft.title, objective: draft.objective, period_start: draft.period_start,
-  period_end: draft.period_end, reviewer_id: draft.reviewer_id, scopes: draft.scopes,
+  period_end: draft.period_end, reviewer_id: draft.reviewer_id, scopes: draft.scopes, ...planning,
 };
 const paperBody = { title: paper.title, procedure: paper.procedure, conclusion: paper.conclusion, sample_ids: paper.sample_ids };
 const findingBody = {
@@ -445,7 +447,7 @@ for (const command of [
   { label: "建立計畫並送核定", row: {}, route: "/plans", body: createBody, status: 201,
     list: { ...workspace(), reviewers: [{ id: draft.reviewer_id, label: "合成複查員", responsible_unit: null }] },
     fields: { title: draft.title, objective: draft.objective, period_start: draft.period_start,
-      period_end: draft.period_end, "id-1": draft.scopes[0].aggregate_id },
+      period_end: draft.period_end, ...planning, "id-1": draft.scopes[0].aggregate_id },
     receipt: { ...draft, allowed_actions: [] } },
   { label: "核定期間與主體", row: draft, route: path(draft) + "/approval",
     fields: { note: "核定" }, body: { note: "核定" },
