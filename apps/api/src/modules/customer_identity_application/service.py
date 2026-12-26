@@ -303,13 +303,13 @@ class CustomerIdentityApplicationService:
                 existing = state.identities[(context.tenant_id, existing_id)]
                 if existing.customer_id == customer_id:
                     if existing.status != "verified":
-                        error = ConflictError("revoked identity cannot be silently relinked", code="identity_revoked")
-                        return _Outcome({}, error.status, "customer", customer_id, customer.version, error)
+                        raise ConflictError("revoked identity cannot be silently relinked", code="identity_revoked")
                     return _Outcome(existing.to_api([]), 201, "customer", customer_id, customer.version)
             # A link authenticates one subject. Never create or supplement a merge from
             # a rejected link, even if a previous review has already requested evidence.
-            if existing_id or proof_ref in state.sign_up_proofs(context.tenant_id):
-                raise ConflictError("external subject is already linked", code="identity_link_conflict")
+            self._merge_evidence(state, context.tenant_id).require_available_link(
+                proof_ref, subject_linked=existing_id is not None,
+            )
             linked = ExternalIdentity(
                 id=new_id(),
                 tenant_id=context.tenant_id,
@@ -2169,7 +2169,8 @@ class CustomerIdentityApplicationService:
                 **case.to_api(self._merge_actions(case, context)),
                 "reason_code": case.reason_code,
                 "evidence_asset_ids": list(case.evidence_asset_ids),
-                "reviewer_evidence_asset_ids": list(case.reviewer_evidence_asset_ids),
+                "reviewer_evidence_asset_ids": (list(case.reviewer_evidence_asset_ids)
+                                                if policy.accepts(case.reviewer_evidence_asset_ids) else []),
                 "identity_evidence_required": case.identity_evidence_required(policy),
                 # Keep historical authors and reasons without presenting their account
                 # assertions as evidence. The original append-only rows stay intact.

@@ -615,6 +615,12 @@ class MergeEvidencePolicy:
     linked_proofs: frozenset[str]
     issued_for_account: Callable[[str], bool]
 
+    def require_available_link(self, proof_ref: str, *, subject_linked: bool) -> None:
+        # A fresh account assertion may establish a new link, but cannot transfer
+        # an existing subject or reuse another account's recorded proof.
+        if subject_linked or proof_ref in self.linked_proofs:
+            raise ConflictError("external subject is already linked", code="identity_link_conflict")
+
     def accepts(self, assets: list[str]) -> bool:
         # Reject the entire submission, including mixed lists. A new assertion for an
         # existing subject may never have been saved as an external_identity.

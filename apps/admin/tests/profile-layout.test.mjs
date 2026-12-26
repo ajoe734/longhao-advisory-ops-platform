@@ -60,7 +60,8 @@ test("the reviewer sees every impact and reason by scrolling the drawer at 1440x
 
   const known = await website("submit", ["known"], { horizon: "三年" });
   const row = await website("submit", ["again"], { shares: "known", horizon: "三年" });
-  await website("merge", [row.customer, known.customer], { reason: "網站身分驗證完成，證件與登記姓名相符，仍請覆核人確認兩筆資料是否同一人" });
+  const reason = "網站身分驗證完成，證件與登記姓名相符，仍請覆核人確認兩筆資料是否同一人";
+  await website("merge", [row.customer, known.customer], { reason });
   const page = await open("cms-supervisor", "/customers/" + row.customer);
   await page.getByRole("button", { name: /^核對身分案/ }).first().click();
   const drawer = page.locator("dialog[open]");
@@ -76,11 +77,21 @@ test("the reviewer sees every impact and reason by scrolling the drawer at 1440x
   t.diagnostic(`drawer ${width}x${height} shown ${across}x${shown}`);
   assert.ok(height > shown && width <= across, "only the drawer scrolls, and only down");
   await image(page, "S01.2-top");
-  for (const name of ["客戶", "契約", "款項", "權益", "申辦", "授權"]) {
-    const item = drawer.getByRole("row", { name: new RegExp("^" + name + " ") });
+  const checkRow = async (item, name) => {
     await item.scrollIntoViewIfNeeded();
     const box = await item.boundingBox();
-    assert.ok(box.y >= 0 && box.y + box.height <= 900, name + " is fully visible");
+    assert.ok(box && box.width > 0 && box.height > 0 && box.y >= 0 && box.y + box.height <= 900
+      && box.x >= 0 && box.x + box.width <= 1440, name + " is fully visible");
+    assert.equal(await item.evaluate(row => [...row.cells].every(cell =>
+      cell.scrollWidth <= cell.clientWidth + 1 && cell.scrollHeight <= cell.clientHeight + 1)), true, name + " fits in its cells");
+    t.diagnostic(name + " " + JSON.stringify(box));
+  };
+  const statement = drawer.getByRole("row").filter({ hasText: reason });
+  await checkRow(statement, "判定理由");
+  assert.equal(await statement.getByRole("cell").nth(2).innerText(), reason);
+  await image(page, "S01.2-reason");
+  for (const name of ["客戶", "契約", "款項", "權益", "申辦", "授權"]) {
+    await checkRow(drawer.getByRole("row", { name: new RegExp("^" + name + " ") }), name);
   }
   await drawer.getByRole("button", { name: "送出身分判定" }).scrollIntoViewIfNeeded();
   await image(page, "S01.2-end");

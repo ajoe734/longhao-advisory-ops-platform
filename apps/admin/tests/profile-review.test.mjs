@@ -529,6 +529,7 @@ test("UC-01-D: a link conflict with a sign-up proof still hides it from identity
   await website("submit", ["link_a"], { horizon: "三年" });
   const row = await website("submit", ["link_b"], { shares: "link_a", horizon: "三年" });
   const hintA = await website("sign_up_proof", ["link_a"]);
+  const hintB = await website("sign_up_proof", ["link_b"]);
   const evidence = ui => [...ui.document.querySelectorAll("dt")].find(item => item.textContent === "本人驗證依據").nextElementSibling.textContent;
   const missing = "尚未提供，目前只有聯絡資料相同的提示";
 
@@ -543,18 +544,18 @@ test("UC-01-D: a link conflict with a sign-up proof still hides it from identity
   await supervisor.press("送出身分判定");
   await supervisor.until(() => supervisor.writes.length === 1 && supervisor.button("核對身分案 " + firstCaseId), "case waiting for evidence");
 
-  const linked = await website("link_account", ["link_b", "link_a"]);
-  assert.deepEqual(linked, { status: 409, code: "identity_link_conflict" });
+  for (const pair of [["link_b", "link_a"], ["link_a", "link_b"]]) {
+    assert.deepEqual(await website("link_account", pair), { status: 409, code: "identity_link_conflict" });
+  }
 
   const after = await login(t, "cms-supervisor", "/customers/" + row.customer);
-  const reopened = await after.until(() => [...after.document.querySelectorAll("button")]
-    .find(item => item.textContent.startsWith("核對身分案") && !item.textContent.includes(firstCaseId)), "link conflict case");
-  reopened.click();
-  await after.seen("影響清單");
+  await after.press("核對身分案 " + firstCaseId);
+  await after.seen("身分待釐清，等待本人驗證依據");
   assert.equal(evidence(after), missing);
-  assert.ok(!after.text().includes(hintA));
-  assert.match(after.text(), /聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據/);
-  assert.ok(after.find('input[value="approve"]').disabled);
+  for (const proof of [hintA, hintB]) assert.ok(!after.text().includes(proof));
+  assert.ok(!after.find('input[value="approve"]') && !after.button("送出身分判定"));
+  assert.ok(![...after.document.querySelectorAll("button")].some(item =>
+    item.textContent.startsWith("核對身分案") && !item.textContent.includes(firstCaseId)));
   assert.deepEqual(after.writes, []);
 });
 

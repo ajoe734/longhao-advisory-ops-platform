@@ -83,6 +83,7 @@ function mergeBlockers(merge: MergeCase): string[] {
 
 /** What people submitted as identity evidence. The proof M01 cited for a shared contact is not in a statement. */
 function identityEvidence(merge: MergeCase): string[] {
+  if (merge.identity_evidence_required) return [];
   return [...new Set((merge.statements ?? []).filter(row => row.role === "proposal").flatMap(row => row.evidence_asset_ids))];
 }
 
