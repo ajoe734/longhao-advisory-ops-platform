@@ -472,6 +472,17 @@ function sameInstant(actual: string | null | undefined, expected: string | null)
   return instant !== null && instant === instantMicros(expected);
 }
 
+function readableEntitlement(row: Entitlement, contract: Contract) {
+  const start = instantMicros(row.valid_from);
+  const end = instantMicros(row.valid_until);
+  return typeof row.id === "string" && !!row.id && typeof row.contract_id === "string" && !!row.contract_id
+    && typeof row.service_code === "string" && !!row.service_code && Number.isSafeInteger(row.version) && row.version > 0
+    && start !== null && end !== null && start < end
+    && Array.isArray(row.allowed_actions) && Array.isArray(row.restriction_codes)
+    && ["locked", "eligible", "active", "suspended", "expired", "revoked"].includes(row.state)
+    && (row.contract_id !== contract.id || contract.state !== "terminated" || ["revoked", "expired"].includes(row.state));
+}
+
 export function ContractScreen(props: ScreenProps) {
   const id = routeParam(props.path, props.template);
   if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
@@ -501,7 +512,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
     async () => {
       if (!currentContract) return { kind: "loading" };
       try {
-        const rows: Entitlement[] = [];
+        const rows = new Map<string, Entitlement>();
         const { customer_id, tenant_id } = currentContract;
         let page = await api.listCustomerEntitlements(customer_id);
         const asOf = page.as_of;
@@ -509,7 +520,10 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
         for (;;) {
           if (!sameInstant(page.as_of, asOf) || !Array.isArray(page.items)) throw new Error("無法核對權益資料時點。");
           if (page.items.some(row => row.customer_id !== customer_id || row.tenant_id !== tenant_id)) return { kind: "denied" };
-          rows.push(...page.items);
+          for (const row of page.items) {
+            if (rows.has(row.id) || !readableEntitlement(row, currentContract)) throw new Error("無法核對權益明細。");
+            rows.set(row.id, row);
+          }
           if (page.next_cursor === null) break;
           if (typeof page.next_cursor !== "string" || !page.next_cursor || cursors.has(page.next_cursor)) {
             throw new Error("無法確認完整權益。");
@@ -517,7 +531,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
           cursors.add(page.next_cursor);
           page = await api.listCustomerEntitlements(customer_id, { cursor: page.next_cursor, asOf });
         }
-        return rows.length ? { kind: "ready", value: rows } : { kind: "empty", message: "此契約尚無服務權限。" };
+        return rows.size ? { kind: "ready", value: [...rows.values()] } : { kind: "empty", message: "此契約尚無服務權限。" };
       } catch (failure) { return m02Failed<Entitlement[]>(failure); }
     }, { kind: "loading" }, [api, currentContract],
   );

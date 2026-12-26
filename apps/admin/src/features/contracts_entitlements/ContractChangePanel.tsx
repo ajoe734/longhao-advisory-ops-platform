@@ -54,6 +54,13 @@ function refundStatus(refund: RefundTimeline | null | undefined) {
   }
 }
 
+function beforeCutoff(time: string, cutoff: string | null | undefined) {
+  if (!cutoff) return true;
+  const start = instantMicros(time);
+  const end = instantMicros(cutoff);
+  return start !== null && end !== null && start < end;
+}
+
 /** Days between the current period and a requested start; negative means both periods would be charged. */
 export function periodDifference(currentEnd: string, requestedStart: string): number {
   return (Date.parse(requestedStart) - Date.parse(currentEnd)) / 86_400_000;
@@ -73,7 +80,9 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   onTerminate: (request: TerminationRequest) => void;
 }) {
   const [relation, setRelation] = useState<"renewal" | "termination" | "parallel">("renewal");
-  const services = [...(contract.services ?? [])].sort((a, b) => Date.parse(a.service_period_end) - Date.parse(b.service_period_end));
+  const cutoff = contract.terminated_at ?? contract.termination_effective_at;
+  const services = (contract.services ?? []).filter(row => beforeCutoff(row.service_period_start, cutoff))
+    .sort((a, b) => Date.parse(a.service_period_end) - Date.parse(b.service_period_end));
   const current = services.at(-1);
   const terms = contract.service_selections;
   // The latest period carries the price the customer last agreed to.
@@ -131,7 +140,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
       event.preventDefault();
       if (canRenew && !busy && start && !difference && (!priceChanged || consent.trim())) onRenew({ effectiveAt: start, amount: amount.trim(), consentId: consent.trim() });
     }}>
-      {current && <p>目前期間至 {taipeiTime(current.service_period_end)}；目前固定費用 {price ? `${price} ${current.untaxed_service_amount.currency}` : "多項服務，請分別由新申辦處理"}</p>}
+      {current && <p>{cutoff ? "原約定期間至" : "目前期間至"} {taipeiTime(current.service_period_end)}；固定費用 {price ? `${price} ${current.untaxed_service_amount.currency}` : "多項服務，請分別由新申辦處理"}</p>}
       <label>新期間起始（臺北時間）
         <input type="datetime-local" disabled={busy} required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
       <button type="button" disabled={!current || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>
@@ -191,13 +200,15 @@ function EntitlementImpact({ contract, state, onReload }: {
       <button type="button" onClick={onReload}>重新查詢權益</button></p>;
   }
   const entitlements = state.kind === "ready" ? state.value : [];
-  const cutoff = contract.state !== "terminated" && contract.termination_effective_at;
+  const cutoff = contract.terminated_at ?? contract.termination_effective_at;
   const own = entitlements.filter(row => row.contract_id === contract.id);
   const others = entitlements.filter(row => row.contract_id !== contract.id && ["active", "eligible"].includes(row.state));
   return <>
     <h3>本契約受影響的權益</h3>
-    {own.length ? <ul>{own.map(row => <li key={row.id}>{row.service_code}・{entitlementLabels[row.state]}・{taipeiTime(row.valid_from)} 至 {taipeiTime(
-      cutoff && Date.parse(cutoff) < Date.parse(row.valid_until) ? cutoff : row.valid_until)}</li>)}</ul>
+    {own.length ? <ul>{own.map(row => <li key={row.id}>{row.service_code}・{beforeCutoff(row.valid_from, cutoff)
+      ? <>{entitlementLabels[row.state]}・{taipeiTime(row.valid_from)} 至 {taipeiTime(
+        cutoff && beforeCutoff(cutoff, row.valid_until) ? cutoff : row.valid_until)}</>
+      : <>{contract.state === "terminated" ? "已失效・" : ""}終止後不啟用（原訂 {taipeiTime(row.valid_from)} 起）</>}</li>)}</ul>
       : <p>本契約目前沒有權益紀錄。</p>}
     <h3>變更後仍保留的其他契約權益</h3>
     {others.length ? <ul>{others.map(row => <li key={row.id}>{row.service_code}・契約 {row.contract_id}・
