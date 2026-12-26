@@ -117,10 +117,10 @@ test("authorized list supports a copy-only comparison and single snapshot eviden
 for (const status of [403, 503]) {
   test(`HTTP ${status} gives a traceable read-only recovery path`, async t => {
     const ui = await mount(t, n => n === 1 ? problem(status) : page(revision, base));
-    assert.match(ui.screen(), status === 403 ? /沒有此型錄工作區權限/ : /查詢結果未知/);
+    assert.match(ui.screen(), status === 403 ? /沒有此型錄工作區權限/ : /型錄讀取失敗/);
     assert.match(ui.screen(), new RegExp("query-" + status));
     assert.ok(!ui.comparison());
-    const retry = ui.action(status === 403 ? "權限恢復後重新查詢" : "重試");
+    const retry = ui.action(status === 403 ? "權限恢復後重新查詢" : "重新載入");
     assert.ok(retry, "讀取失敗後須提供查詢恢復路徑");
     retry.click();
     await until(() => ui.comparison());
@@ -149,7 +149,7 @@ for (const [label, patch, before, after] of [
     assert.deepEqual(values(table, "對客說明"), ["對客說明（已變更）", base.client_description, current.client_description]);
     assert.match(ui.comparison().textContent, /風險欄位變更.*不代表核定.*未建立會員重評/);
     assert.doesNotMatch(ui.comparison().textContent, /僅說明變更/);
-    assert.equal(ui.find(".catalog-actions button").textContent, "退回補正");
+    assert.equal(ui.find(".catalog-actions button").textContent, "退回修正");
     assert.equal(ui.find(".catalog-workbench").querySelectorAll(".catalog-actions button").length, 1);
     assert.deepEqual(ui.calls, [["GET", list, "synthetic-first"]]);
   });
@@ -273,7 +273,7 @@ test("failed and revoked reloads remove the old result, and a later empty respon
   await until(() => ui.screen().includes("query-503"));
   assert.doesNotMatch(ui.screen(), /尚無|合成模型甲|更正後的說明/);
   assert.ok(!ui.result());
-  ui.action("重試").click();
+  ui.action("重新載入").click();
   await until(() => ui.screen().includes("query-403"));
   assert.doesNotMatch(ui.screen(), /合成模型甲|更正後的說明|copy-2/);
   assert.ok(!ui.comparison());

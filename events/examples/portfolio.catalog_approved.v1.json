@@ -14,12 +14,14 @@
   "causation_id": null,
   "idempotency_key": "portfolio.catalog_approved:synthetic-1",
   "classification": "research_confidential",
-  "payload_sha256": "38875f4fd52418cbfec077abd248c85f8a34218c05c259eec7798526846de30b",
+  "payload_sha256": "fcce313411fb3d5f77c62fa1b55e5a0397088ca3d7cc8f60e5b7346324f463e7",
   "payload": {
     "portfolio_catalog_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
     "portfolio_ref": "synthetic_portfolio_ref",
     "snapshot_version": 1,
     "listing_state": "pending_research",
-    "reason_code": "synthetic_reason_code"
+    "reason_code": "synthetic_reason_code",
+    "review_id": "e8ceb051-1c37-5908-a343-e4a5eb0277cb",
+    "effective_at": "2026-11-22T00:00:00Z"
   }
 }

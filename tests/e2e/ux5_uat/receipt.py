@@ -825,8 +825,10 @@ def catalog_originals(world):
                             timespec="microseconds").replace("+00:00", "Z"),
                         description_version=description["version"], client_description=description["text"],
                         risk_disclosure_version=description["risk_disclosure_version"],
+                        display_rights=source["display_rights"],
                         **{"performance_" + k: source["performance_snapshot"][k] for k in
-                           ("as_of", "period_start", "period_end", "return_bps", "verified")})
+                           ("as_of", "period_start", "period_end", "return_bps", "verified",
+                            "fee_basis", "trade_evidence_ref")})
         require(same(original, dict(source=source, body=expected, status=202, etag='"1"')), "different catalog intake")
         rows.append(dict(body, allowed_actions=["product_verified", "request_changes", "pause"]))
     return rows[::-1]  # list_staff orders these two model identifiers descending.

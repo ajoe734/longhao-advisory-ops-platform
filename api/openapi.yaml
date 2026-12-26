@@ -4632,6 +4632,424 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/PortfolioCatalogReviewRequest'
+  /catalog/portfolios/{portfolio_id}/service-impact:
+    get:
+      operationId: preview_service_impact
+      summary: 核定或限制前查詢受影響的有效服務、待簽申辦、待交付與已終止服務
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      - in: query
+        name: expected_version
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+      - in: query
+        name: expected_portfolio_ref
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+      - in: query
+        name: expected_source_snapshot_sha256
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      - in: query
+        name: expected_preview_sha256
+        required: false
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      x-module: M05
+      x-allowed-roles:
+      - product_operator
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.preview_service_impact
+      x-idempotency-required: false
+      description: 唯讀。無法取得、過期或不完整的關聯一律回 unknown，不以零筆代替。另需 catalog:service_impact:read。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioServiceImpact'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /catalog/portfolios/{portfolio_id}/resume-readiness:
+    get:
+      operationId: check_resume_readiness
+      summary: 列出暫停模型尚未滿足的恢復條件
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      - in: query
+        name: expected_version
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+      - in: query
+        name: expected_portfolio_ref
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 256
+      - in: query
+        name: expected_source_snapshot_sha256
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      x-module: M05
+      x-allowed-roles:
+      - product_operator
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.check_resume_readiness
+      x-idempotency-required: false
+      description: 唯讀。來源連線恢復不等於業務條件合格，每項條件分別標示。另需 catalog:service_impact:read。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioResumeReadiness'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /catalog/portfolios/{portfolio_id}/resume-risk-confirmations:
+    post:
+      operationId: confirm_resume_risk
+      summary: 研究主管記錄暫停後的風險確認，模型仍維持暫停
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M05
+      x-allowed-roles:
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.confirm_resume_risk
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioCatalogRecord'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioResumeRiskConfirmation'
+  /catalog/portfolios/{portfolio_id}/resumes:
+    post:
+      operationId: resume_portfolio_catalog
+      summary: 條件齊備時依範圍恢復暫停模型，不補發過時訊號
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M05
+      x-allowed-roles:
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.resume_portfolio_catalog
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioResumeReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioResumeRequest'
+  /catalog/portfolios/{portfolio_id}/description-revisions:
+    post:
+      operationId: revise_portfolio_catalog_description
+      summary: 以同一來源快照另存對客說明新版，原版與退修理由保留
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M05
+      x-allowed-roles:
+      - product_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.revise_portfolio_catalog_description
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioCatalogRecord'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioDescriptionRevisionRequest'
+  /catalog/portfolios/{portfolio_id}/sync-checks:
+    post:
+      operationId: check_portfolio_catalog_sync
+      summary: 以原上架決定查詢對外目錄同步結果，不重送核定
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M05
+      x-allowed-roles:
+      - product_operator
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.check_portfolio_catalog_sync
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioSyncCheckResult'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioSyncCheckRequest'
   /member/catalog/portfolios:
     get:
       operationId: list_member_portfolio_catalog
@@ -22176,12 +22594,33 @@ components:
         verified: *id002
         source_ref:
           $ref: '#/components/schemas/ExternalRef'
+        fee_basis:
+          type: string
+          maxLength: 240
+          description: 績效的費用口徑；缺少時不得以實績宣稱
+        trade_evidence_ref:
+          type: string
+          maxLength: 500
+          description: 支持績效的交易證據引用；缺少時不得以實績宣稱
       required:
       - as_of
       - period_start
       - period_end
       - return_bps
       - verified
+      - source_ref
+    CatalogDisplayRights:
+      type: object
+      additionalProperties: false
+      properties:
+        evidence_ref:
+          type: string
+          maxLength: 500
+          description: 公司可對客展示此來源的授權依據
+        source_ref:
+          $ref: '#/components/schemas/ExternalRef'
+      required:
+      - evidence_ref
       - source_ref
     CatalogClientDescription:
       type: object
@@ -22221,6 +22660,8 @@ components:
           $ref: '#/components/schemas/CatalogPerformanceSnapshot'
         client_description:
           $ref: '#/components/schemas/CatalogClientDescription'
+        display_rights:
+          $ref: '#/components/schemas/CatalogDisplayRights'
       required:
       - external_event_id
       - external_version
@@ -22232,6 +22673,325 @@ components:
       - risk_snapshot
       - performance_snapshot
       - client_description
+    CatalogPauseScope:
+      type: object
+      additionalProperties: false
+      properties:
+        new_subscriptions:
+          type: string
+          enum:
+          - pause
+          - stop
+        existing_services:
+          type: string
+          enum:
+          - keep_active
+          - manual_review
+          - stop_new_advice
+        follow_up_owner:
+          type: string
+          maxLength: 120
+        contract_basis_ref:
+          type: string
+          maxLength: 500
+        notification_plan_ref:
+          type: string
+          maxLength: 500
+      required:
+      - new_subscriptions
+      - existing_services
+      description: 新訂閱與既有服務分開限制。停止特定新建議須附契約依據與通知方案。
+    CatalogTreatmentPlan:
+      type: object
+      additionalProperties: false
+      properties:
+        existing_services:
+          type: string
+          enum:
+          - keep_active
+          - manual_review
+          - stop_new_advice
+        pending_applications:
+          type: string
+          enum:
+          - reassess
+          - hold
+        contract_basis_ref:
+          type: string
+          maxLength: 500
+        notification_plan_ref:
+          type: string
+          maxLength: 500
+      required:
+      - existing_services
+      - pending_applications
+      - contract_basis_ref
+      - notification_plan_ref
+      description: 重大變更對受影響客戶的處理方式。沒有移轉到其他模型的選項。
+    CatalogResumeScope:
+      type: object
+      additionalProperties: false
+      properties:
+        new_subscriptions:
+          type: string
+          enum:
+          - resume
+          - keep_paused
+        existing_services:
+          type: string
+          enum:
+          - resume_verified
+          - keep_paused
+        replay_stale_signals:
+          type: boolean
+          const: false
+      required:
+      - new_subscriptions
+      - existing_services
+      - replay_stale_signals
+    CatalogServiceExclusion:
+      type: object
+      additionalProperties: false
+      properties:
+        service_ref:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          enum:
+          - contract_terminated
+          - member_unsubscribed
+          - pending_individual_review
+      required:
+      - service_ref
+      - reason
+    CatalogNonResumableService:
+      type: object
+      additionalProperties: false
+      properties:
+        service_ref:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          enum:
+          - contract_terminated
+          - member_unsubscribed
+          - pending_individual_review
+        resumable:
+          type: boolean
+          const: false
+        in_service_impact:
+          type: boolean
+      required:
+      - service_ref
+      - reason
+      - resumable
+      - in_service_impact
+    CatalogReviewDetails:
+      type: object
+      additionalProperties: false
+      properties:
+        effective_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        change_classification:
+          type: string
+          enum:
+          - description_correction
+          - material_change
+        treatment_plan:
+          $ref: '#/components/schemas/CatalogTreatmentPlan'
+        pause_scope:
+          $ref: '#/components/schemas/CatalogPauseScope'
+        follow_up_owner:
+          type: string
+          maxLength: 120
+        contract_basis_ref:
+          type: string
+          maxLength: 500
+        notification_plan_ref:
+          type: string
+          maxLength: 500
+        affected_service_refs:
+          anyOf:
+          - type: array
+            items:
+              type: string
+              format: uuid
+            minItems: 0
+            maxItems: 500
+          - type: 'null'
+        affected_application_refs:
+          anyOf:
+          - type: array
+            items:
+              type: string
+              format: uuid
+            minItems: 0
+            maxItems: 500
+          - type: 'null'
+        pending_delivery_refs:
+          anyOf:
+          - type: array
+            items:
+              type: string
+              format: uuid
+            minItems: 0
+            maxItems: 500
+          - type: 'null'
+        resume:
+          type: object
+          additionalProperties: false
+          properties:
+            pause_review_id:
+              type: string
+              format: uuid
+            research_review_id:
+              type: string
+              format: uuid
+            service_impact_sha256:
+              anyOf:
+              - type: string
+                pattern: ^[a-f0-9]{64}$
+              - type: 'null'
+            resume_scope:
+              $ref: '#/components/schemas/CatalogResumeScope'
+            resumed_service_refs:
+              type: array
+              items:
+                type: string
+                format: uuid
+              minItems: 0
+              maxItems: 500
+            non_resumable_services:
+              type: array
+              items:
+                $ref: '#/components/schemas/CatalogNonResumableService'
+              minItems: 0
+              maxItems: 500
+            deferred_application_refs:
+              type: array
+              items:
+                type: string
+                format: uuid
+              minItems: 0
+              maxItems: 500
+            withheld_delivery_refs:
+              type: array
+              items:
+                type: string
+                format: uuid
+              minItems: 0
+              maxItems: 500
+            replay_stale_signals:
+              type: boolean
+              const: false
+            retained_existing_services:
+              type: string
+              enum:
+              - keep_active
+              - manual_review
+              - stop_new_advice
+          required:
+          - pause_review_id
+          - research_review_id
+          - service_impact_sha256
+          - resume_scope
+          - resumed_service_refs
+          - non_resumable_services
+          - deferred_application_refs
+          - withheld_delivery_refs
+          - replay_stale_signals
+          - retained_existing_services
+        pause_review_id:
+          type: string
+          format: uuid
+        research_review_id:
+          type: string
+          format: uuid
+        service_impact_sha256:
+          anyOf:
+          - type: string
+            pattern: ^[a-f0-9]{64}$
+          - type: 'null'
+        resume_scope:
+          $ref: '#/components/schemas/CatalogResumeScope'
+        resumed_service_refs:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 500
+        non_resumable_services:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogNonResumableService'
+          minItems: 0
+          maxItems: 500
+        deferred_application_refs:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 500
+        withheld_delivery_refs:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 500
+        replay_stale_signals:
+          type: boolean
+          const: false
+        restored_state:
+          type: string
+          enum:
+          - pending_product
+          - pending_research
+          - pending_compliance
+          - approved
+        source_recovery_evidence_ref:
+          type: string
+          maxLength: 500
+        source_freshness_valid_until:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        policy_decision_refs:
+          type: object
+          additionalProperties: false
+          properties:
+            data_freshness:
+              type: string
+              maxLength: 500
+            display_rights:
+              type: string
+              maxLength: 500
+          required:
+          - data_freshness
+          - display_rights
+        sync_key:
+          type: string
+          format: uuid
+        target:
+          type: string
+          enum:
+          - published
+          - withdrawn
+        recorded_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required: []
+      description: 該決定除理由外所固定的內容；未記錄的項目不出現。
     CatalogReviewRecord:
       type: object
       additionalProperties: false
@@ -22253,6 +23013,9 @@ components:
           - compliance_approved
           - request_changes
           - pause
+          - resume
+          - external_sync_accepted
+          - external_sync_rejected
         reason_code:
           type: string
           maxLength: 80
@@ -22265,6 +23028,8 @@ components:
           - type: string
             maxLength: 4000
           - type: 'null'
+        details:
+          $ref: '#/components/schemas/CatalogReviewDetails'
       required:
       - id
       - actor_id
@@ -22323,6 +23088,7 @@ components:
           - changes_requested
           - paused
           - quarantined
+          - snapshot_retained
         integrity_codes:
           type: array
           items:
@@ -22402,6 +23168,135 @@ components:
             $ref: '#/components/schemas/CatalogReviewRecord'
           minItems: 0
           maxItems: 100
+        performance_fee_basis:
+          type: string
+          maxLength: 240
+        performance_trade_evidence_ref:
+          type: string
+          maxLength: 500
+        display_rights:
+          $ref: '#/components/schemas/CatalogDisplayRights'
+        description_revision:
+          type: integer
+          minimum: 2
+          description: 同一來源快照的說明版次；收件原文不帶此欄
+        effective_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        change_classification:
+          type: string
+          enum:
+          - routine_snapshot
+          - description_correction
+          - material_change
+        changed_fields:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+          minItems: 0
+          maxItems: 20
+        baseline:
+          type: object
+          additionalProperties: false
+          properties:
+            record_id:
+              type: string
+              format: uuid
+            snapshot_version:
+              type: integer
+              minimum: 1
+            description_revision:
+              type: integer
+              minimum: 1
+            risk_level:
+              type: string
+              enum:
+              - low
+              - moderate
+              - high
+              - very_high
+          required:
+          - record_id
+          - snapshot_version
+          - description_revision
+          - risk_level
+        source_change:
+          type: object
+          additionalProperties: false
+          properties:
+            record_id:
+              type: string
+              format: uuid
+            snapshot_version:
+              type: integer
+              minimum: 1
+            description_revision:
+              type: integer
+              minimum: 1
+            received_at:
+              type: string
+              format: date-time
+              pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+              description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          required:
+          - record_id
+          - snapshot_version
+          - description_revision
+          - received_at
+          description: 送審後出現、使本版決定失效的較新修訂
+        published_record_id:
+          type: string
+          format: uuid
+        service_restriction:
+          type: object
+          additionalProperties: false
+          properties:
+            new_subscriptions:
+              type: string
+              enum:
+              - open
+              - pause
+              - stop
+            existing_services:
+              type: string
+              enum:
+              - keep_active
+              - manual_review
+              - stop_new_advice
+            snapshot_version:
+              type: integer
+              minimum: 1
+            review_id:
+              anyOf:
+              - type: string
+                format: uuid
+              - type: 'null'
+            follow_up_owner:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+          required:
+          - new_subscriptions
+          - existing_services
+          - snapshot_version
+          - review_id
+          - follow_up_owner
+          description: 新訂閱與既有服務是兩個獨立狀態
+        external_sync_status:
+          type: string
+          enum:
+          - not_connected
+          - pending
+          - accepted
+          - rejected
+          description: 對外目錄同步與核定分開；只有 accepted 是已證實的結果
+        customer_visible:
+          type: boolean
+          description: 僅在具同步收據且為目前生效版時為 true
       required:
       - id
       - tenant_id
@@ -22459,6 +23354,1406 @@ components:
       - items
       - next_cursor
       - as_of
+    PortfolioServiceImpact:
+      type: object
+      additionalProperties: false
+      properties:
+        tenant_id:
+          type: string
+          format: uuid
+        record_id:
+          type: string
+          format: uuid
+        portfolio_ref:
+          type: string
+          maxLength: 256
+        version:
+          type: integer
+          minimum: 1
+        snapshot_version:
+          type: integer
+          minimum: 1
+        source_snapshot_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        published_listing_version:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        status:
+          type: string
+          enum:
+          - known
+          - unknown
+        reason:
+          anyOf:
+          - type: string
+            enum:
+            - unavailable
+            - expired
+            - incomplete
+            - unverified
+          - type: 'null'
+        pending_decisions:
+          type: array
+          items:
+            type: string
+            enum:
+            - change_classification
+            - new_subscription_handling
+            - existing_service_handling
+            - pending_application_handling
+            - pending_delivery_handling
+          minItems: 2
+          maxItems: 5
+        association_snapshot:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              source_version:
+                type: integer
+                minimum: 1
+              observed_at:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+                description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+              valid_until:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+                description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+              complete:
+                type: boolean
+                const: true
+            required:
+            - source_version
+            - observed_at
+            - valid_until
+            - complete
+          - type: 'null'
+        active_services:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              count:
+                type: integer
+                minimum: 0
+              items:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    version:
+                      type: integer
+                      minimum: 1
+                  required:
+                  - id
+                  - version
+                minItems: 0
+                maxItems: 500
+            required:
+            - count
+            - items
+          - type: 'null'
+        pending_applications:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              count:
+                type: integer
+                minimum: 0
+              items:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    version:
+                      type: integer
+                      minimum: 1
+                  required:
+                  - id
+                  - version
+                minItems: 0
+                maxItems: 500
+            required:
+            - count
+            - items
+          - type: 'null'
+        pending_deliveries:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              count:
+                type: integer
+                minimum: 0
+              items:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    version:
+                      type: integer
+                      minimum: 1
+                  required:
+                  - id
+                  - version
+                minItems: 0
+                maxItems: 500
+            required:
+            - count
+            - items
+          - type: 'null'
+        non_resumable_services:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              count:
+                type: integer
+                minimum: 0
+              items:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    version:
+                      type: integer
+                      minimum: 1
+                    reason:
+                      type: string
+                      enum:
+                      - contract_terminated
+                      - member_unsubscribed
+                  required:
+                  - id
+                  - version
+                  - reason
+                minItems: 0
+                maxItems: 500
+            required:
+            - count
+            - items
+          - type: 'null'
+        preview_sha256:
+          anyOf:
+          - type: string
+            pattern: ^[a-f0-9]{64}$
+          - type: 'null'
+      required:
+      - tenant_id
+      - record_id
+      - portfolio_ref
+      - version
+      - snapshot_version
+      - source_snapshot_sha256
+      - published_listing_version
+      - status
+      - reason
+      - pending_decisions
+      - association_snapshot
+      - active_services
+      - pending_applications
+      - pending_deliveries
+      - non_resumable_services
+      - preview_sha256
+    PortfolioResumeReadiness:
+      type: object
+      additionalProperties: false
+      properties:
+        tenant_id:
+          type: string
+          format: uuid
+        portfolio_ref:
+          type: string
+          maxLength: 256
+        paused_source:
+          type: object
+          additionalProperties: false
+          properties:
+            record_id:
+              type: string
+              format: uuid
+            version:
+              type: integer
+              minimum: 1
+            snapshot_version:
+              type: integer
+              minimum: 1
+            source_snapshot_sha256:
+              type: string
+              pattern: ^[a-f0-9]{64}$
+            listing_state:
+              type: string
+              enum:
+              - pending_product
+              - pending_research
+              - pending_compliance
+              - approved
+              - changes_requested
+              - paused
+              - quarantined
+              - snapshot_retained
+            received_at:
+              type: string
+              format: date-time
+              pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+              description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+            integrity_codes:
+              type: array
+              items:
+                type: string
+                maxLength: 100
+              minItems: 0
+              maxItems: 30
+          required:
+          - record_id
+          - version
+          - snapshot_version
+          - source_snapshot_sha256
+          - listing_state
+          - received_at
+          - integrity_codes
+        action_source:
+          anyOf:
+          - type: object
+            additionalProperties: false
+            properties:
+              record_id:
+                type: string
+                format: uuid
+              version:
+                type: integer
+                minimum: 1
+              snapshot_version:
+                type: integer
+                minimum: 1
+              source_snapshot_sha256:
+                type: string
+                pattern: ^[a-f0-9]{64}$
+              listing_state:
+                type: string
+                enum:
+                - pending_product
+                - pending_research
+                - pending_compliance
+                - approved
+                - changes_requested
+                - paused
+                - quarantined
+                - snapshot_retained
+              received_at:
+                type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+                description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+              integrity_codes:
+                type: array
+                items:
+                  type: string
+                  maxLength: 100
+                minItems: 0
+                maxItems: 30
+            required:
+            - record_id
+            - version
+            - snapshot_version
+            - source_snapshot_sha256
+            - listing_state
+            - received_at
+            - integrity_codes
+          - type: 'null'
+        restriction_retained:
+          type: boolean
+        open_conditions:
+          type: array
+          items:
+            type: string
+            enum:
+            - pause_release
+            - current_approval
+            - source_recovery
+            - risk_level
+            - product_review
+            - research_review
+            - compliance_review
+            - service_links
+            - data_freshness
+            - display_rights
+          minItems: 0
+          maxItems: 10
+        pending_roles:
+          type: array
+          items:
+            type: string
+            maxLength: 80
+          minItems: 0
+          maxItems: 4
+        conditions:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              condition:
+                type: string
+                enum:
+                - pause_release
+                - current_approval
+                - source_recovery
+                - risk_level
+                - product_review
+                - research_review
+                - compliance_review
+                - service_links
+                - data_freshness
+                - display_rights
+              status:
+                type: string
+                enum:
+                - satisfied
+                - unmet
+                - unknown
+              reason:
+                anyOf:
+                - type: string
+                  maxLength: 80
+                - type: 'null'
+              source:
+                type: object
+                additionalProperties: false
+                properties:
+                  record_id:
+                    type: string
+                    format: uuid
+                  version:
+                    type: integer
+                    minimum: 1
+                  snapshot_version:
+                    type: integer
+                    minimum: 1
+                  source_snapshot_sha256:
+                    type: string
+                    pattern: ^[a-f0-9]{64}$
+                  listing_state:
+                    type: string
+                    enum:
+                    - pending_product
+                    - pending_research
+                    - pending_compliance
+                    - approved
+                    - changes_requested
+                    - paused
+                    - quarantined
+                    - snapshot_retained
+                  received_at:
+                    type: string
+                    format: date-time
+                    pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+                    description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+                  integrity_codes:
+                    type: array
+                    items:
+                      type: string
+                      maxLength: 100
+                    minItems: 0
+                    maxItems: 30
+                required:
+                - record_id
+                - version
+                - snapshot_version
+                - source_snapshot_sha256
+                - listing_state
+                - received_at
+                - integrity_codes
+              review:
+                anyOf:
+                - $ref: '#/components/schemas/CatalogReviewRecord'
+                - type: 'null'
+              pending_role:
+                anyOf:
+                - type: string
+                  maxLength: 80
+                - type: 'null'
+              details:
+                type: object
+                description: 該條件的時點或版本
+            required:
+            - condition
+            - status
+            - reason
+            - source
+            - review
+            - pending_role
+            - details
+          minItems: 10
+          maxItems: 10
+        service_impact:
+          $ref: '#/components/schemas/PortfolioServiceImpact'
+        as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - tenant_id
+      - portfolio_ref
+      - paused_source
+      - action_source
+      - restriction_retained
+      - open_conditions
+      - pending_roles
+      - conditions
+      - service_impact
+      - as_of
+    PortfolioResumeRiskConfirmation:
+      type: object
+      additionalProperties: false
+      properties:
+        expected_portfolio_ref:
+          type: string
+          maxLength: 256
+        expected_source_snapshot_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        pause_review_id:
+          type: string
+          format: uuid
+        reason_code:
+          type: string
+          maxLength: 80
+        evidence_ref:
+          type: string
+          maxLength: 500
+        note:
+          anyOf:
+          - type: string
+            maxLength: 4000
+          - type: 'null'
+      required:
+      - expected_portfolio_ref
+      - expected_source_snapshot_sha256
+      - pause_review_id
+      - reason_code
+      - evidence_ref
+    PortfolioResumeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        expected_portfolio_ref:
+          type: string
+          maxLength: 256
+        expected_source_snapshot_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        reason_code:
+          type: string
+          maxLength: 80
+        evidence_ref:
+          type: string
+          maxLength: 500
+        pause_review_id:
+          type: string
+          format: uuid
+        research_review_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        source_recovery_evidence_ref:
+          anyOf:
+          - type: string
+            maxLength: 500
+          - type: 'null'
+        source_freshness_valid_until:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        policy_decision_refs:
+          type: object
+          additionalProperties: false
+          properties:
+            data_freshness:
+              anyOf:
+              - type: string
+                maxLength: 500
+              - type: 'null'
+            display_rights:
+              anyOf:
+              - type: string
+                maxLength: 500
+              - type: 'null'
+          required: []
+        service_impact_sha256:
+          anyOf:
+          - type: string
+            pattern: ^[a-f0-9]{64}$
+          - type: 'null'
+        resume_scope:
+          $ref: '#/components/schemas/CatalogResumeScope'
+        resumed_service_refs:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 500
+        excluded_service_refs:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogServiceExclusion'
+          minItems: 0
+          maxItems: 500
+        note:
+          anyOf:
+          - type: string
+            maxLength: 4000
+          - type: 'null'
+      required:
+      - expected_portfolio_ref
+      - expected_source_snapshot_sha256
+      - reason_code
+      - evidence_ref
+      - pause_review_id
+      - resume_scope
+    PortfolioResumeReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        updated_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
+          minItems: 0
+          maxItems: 40
+        portfolio_ref:
+          type: string
+          maxLength: 256
+        portfolio_name:
+          type: string
+          maxLength: 240
+        strategy_category:
+          type: string
+          maxLength: 120
+        market:
+          type: string
+          maxLength: 120
+        agent_ref:
+          type: string
+          maxLength: 256
+        pool_ref:
+          type: string
+          maxLength: 256
+        pool_legal_entity_name:
+          type: string
+          maxLength: 240
+        snapshot_version:
+          type: integer
+          minimum: 1
+        listing_state:
+          type: string
+          enum:
+          - pending_product
+          - pending_research
+          - pending_compliance
+          - approved
+          - changes_requested
+          - paused
+          - quarantined
+          - snapshot_retained
+        integrity_codes:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+          minItems: 0
+          maxItems: 30
+        source_occurred_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        risk_as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        risk_level:
+          type: string
+          enum:
+          - low
+          - moderate
+          - high
+          - very_high
+        performance_period_start:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        performance_period_end:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        performance_as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        performance_return_bps:
+          type: integer
+          minimum: -1000000
+          maximum: 1000000
+        performance_verified:
+          type: boolean
+        description_version:
+          type: string
+          maxLength: 80
+        risk_disclosure_version:
+          type: string
+          maxLength: 80
+        published_listing_version:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        source_snapshot_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        client_description:
+          type: string
+          maxLength: 12000
+        source_refs:
+          type: object
+          additionalProperties: false
+          properties:
+            legal_entity:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            pool:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            agent:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            portfolio:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            risk_snapshot:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            performance_snapshot:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+          required:
+          - legal_entity
+          - pool
+          - agent
+          - portfolio
+          - risk_snapshot
+          - performance_snapshot
+        reviews:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogReviewRecord'
+          minItems: 0
+          maxItems: 100
+        performance_fee_basis:
+          type: string
+          maxLength: 240
+        performance_trade_evidence_ref:
+          type: string
+          maxLength: 500
+        display_rights:
+          $ref: '#/components/schemas/CatalogDisplayRights'
+        description_revision:
+          type: integer
+          minimum: 2
+          description: 同一來源快照的說明版次；收件原文不帶此欄
+        effective_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        change_classification:
+          type: string
+          enum:
+          - routine_snapshot
+          - description_correction
+          - material_change
+        changed_fields:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+          minItems: 0
+          maxItems: 20
+        baseline:
+          type: object
+          additionalProperties: false
+          properties:
+            record_id:
+              type: string
+              format: uuid
+            snapshot_version:
+              type: integer
+              minimum: 1
+            description_revision:
+              type: integer
+              minimum: 1
+            risk_level:
+              type: string
+              enum:
+              - low
+              - moderate
+              - high
+              - very_high
+          required:
+          - record_id
+          - snapshot_version
+          - description_revision
+          - risk_level
+        source_change:
+          type: object
+          additionalProperties: false
+          properties:
+            record_id:
+              type: string
+              format: uuid
+            snapshot_version:
+              type: integer
+              minimum: 1
+            description_revision:
+              type: integer
+              minimum: 1
+            received_at:
+              type: string
+              format: date-time
+              pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+              description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          required:
+          - record_id
+          - snapshot_version
+          - description_revision
+          - received_at
+          description: 送審後出現、使本版決定失效的較新修訂
+        published_record_id:
+          type: string
+          format: uuid
+        service_restriction:
+          type: object
+          additionalProperties: false
+          properties:
+            new_subscriptions:
+              type: string
+              enum:
+              - open
+              - pause
+              - stop
+            existing_services:
+              type: string
+              enum:
+              - keep_active
+              - manual_review
+              - stop_new_advice
+            snapshot_version:
+              type: integer
+              minimum: 1
+            review_id:
+              anyOf:
+              - type: string
+                format: uuid
+              - type: 'null'
+            follow_up_owner:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+          required:
+          - new_subscriptions
+          - existing_services
+          - snapshot_version
+          - review_id
+          - follow_up_owner
+          description: 新訂閱與既有服務是兩個獨立狀態
+        external_sync_status:
+          type: string
+          enum:
+          - not_connected
+          - pending
+          - accepted
+          - rejected
+          description: 對外目錄同步與核定分開；只有 accepted 是已證實的結果
+        customer_visible:
+          type: boolean
+          description: 僅在具同步收據且為目前生效版時為 true
+        resume_summary:
+          type: object
+          additionalProperties: false
+          properties:
+            pause_review_id:
+              type: string
+              format: uuid
+            research_review_id:
+              type: string
+              format: uuid
+            service_impact_sha256:
+              anyOf:
+              - type: string
+                pattern: ^[a-f0-9]{64}$
+              - type: 'null'
+            resume_scope:
+              $ref: '#/components/schemas/CatalogResumeScope'
+            resumed_service_refs:
+              type: array
+              items:
+                type: string
+                format: uuid
+              minItems: 0
+              maxItems: 500
+            non_resumable_services:
+              type: array
+              items:
+                $ref: '#/components/schemas/CatalogNonResumableService'
+              minItems: 0
+              maxItems: 500
+            deferred_application_refs:
+              type: array
+              items:
+                type: string
+                format: uuid
+              minItems: 0
+              maxItems: 500
+            withheld_delivery_refs:
+              type: array
+              items:
+                type: string
+                format: uuid
+              minItems: 0
+              maxItems: 500
+            replay_stale_signals:
+              type: boolean
+              const: false
+            restored_state:
+              type: string
+              enum:
+              - pending_product
+              - pending_research
+              - pending_compliance
+              - approved
+            source_recovery_evidence_ref:
+              type: string
+              maxLength: 500
+            source_freshness_valid_until:
+              type: string
+              format: date-time
+              pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+              description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+            policy_decision_refs:
+              type: object
+              additionalProperties: false
+              properties:
+                data_freshness:
+                  type: string
+                  maxLength: 500
+                display_rights:
+                  type: string
+                  maxLength: 500
+              required:
+              - data_freshness
+              - display_rights
+            resume_review_id:
+              type: string
+              format: uuid
+          required:
+          - pause_review_id
+          - research_review_id
+          - service_impact_sha256
+          - resume_scope
+          - resumed_service_refs
+          - non_resumable_services
+          - deferred_application_refs
+          - withheld_delivery_refs
+          - replay_stale_signals
+          - restored_state
+          - source_recovery_evidence_ref
+          - source_freshness_valid_until
+          - policy_decision_refs
+          - resume_review_id
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - portfolio_ref
+      - portfolio_name
+      - strategy_category
+      - market
+      - agent_ref
+      - pool_ref
+      - pool_legal_entity_name
+      - snapshot_version
+      - listing_state
+      - integrity_codes
+      - source_occurred_at
+      - risk_as_of
+      - risk_level
+      - performance_period_start
+      - performance_period_end
+      - performance_as_of
+      - performance_return_bps
+      - performance_verified
+      - description_version
+      - risk_disclosure_version
+      - published_listing_version
+      - source_snapshot_sha256
+      - client_description
+      - source_refs
+      - reviews
+      - resume_summary
+    PortfolioDescriptionRevisionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        client_description:
+          type: object
+          additionalProperties: false
+          properties:
+            version:
+              type: string
+              maxLength: 80
+            risk_disclosure_version:
+              type: string
+              maxLength: 80
+            text:
+              type: string
+              maxLength: 12000
+          required:
+          - version
+          - risk_disclosure_version
+          - text
+        reason_code:
+          type: string
+          maxLength: 80
+        evidence_ref:
+          type: string
+          maxLength: 500
+      required:
+      - client_description
+      - reason_code
+      - evidence_ref
+    PortfolioSyncCheckRequest:
+      type: object
+      additionalProperties: false
+      properties: {}
+      required: []
+      description: 不接受欄位；查詢對象由路徑與 If-Match 決定。
+    PortfolioSyncCheckResult:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        updated_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
+          minItems: 0
+          maxItems: 40
+        portfolio_ref:
+          type: string
+          maxLength: 256
+        portfolio_name:
+          type: string
+          maxLength: 240
+        strategy_category:
+          type: string
+          maxLength: 120
+        market:
+          type: string
+          maxLength: 120
+        agent_ref:
+          type: string
+          maxLength: 256
+        pool_ref:
+          type: string
+          maxLength: 256
+        pool_legal_entity_name:
+          type: string
+          maxLength: 240
+        snapshot_version:
+          type: integer
+          minimum: 1
+        listing_state:
+          type: string
+          enum:
+          - pending_product
+          - pending_research
+          - pending_compliance
+          - approved
+          - changes_requested
+          - paused
+          - quarantined
+          - snapshot_retained
+        integrity_codes:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+          minItems: 0
+          maxItems: 30
+        source_occurred_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        risk_as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        risk_level:
+          type: string
+          enum:
+          - low
+          - moderate
+          - high
+          - very_high
+        performance_period_start:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        performance_period_end:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        performance_as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        performance_return_bps:
+          type: integer
+          minimum: -1000000
+          maximum: 1000000
+        performance_verified:
+          type: boolean
+        description_version:
+          type: string
+          maxLength: 80
+        risk_disclosure_version:
+          type: string
+          maxLength: 80
+        published_listing_version:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        source_snapshot_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        client_description:
+          type: string
+          maxLength: 12000
+        source_refs:
+          type: object
+          additionalProperties: false
+          properties:
+            legal_entity:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            pool:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            agent:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            portfolio:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            risk_snapshot:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            performance_snapshot:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+          required:
+          - legal_entity
+          - pool
+          - agent
+          - portfolio
+          - risk_snapshot
+          - performance_snapshot
+        reviews:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogReviewRecord'
+          minItems: 0
+          maxItems: 100
+        performance_fee_basis:
+          type: string
+          maxLength: 240
+        performance_trade_evidence_ref:
+          type: string
+          maxLength: 500
+        display_rights:
+          $ref: '#/components/schemas/CatalogDisplayRights'
+        description_revision:
+          type: integer
+          minimum: 2
+          description: 同一來源快照的說明版次；收件原文不帶此欄
+        effective_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        change_classification:
+          type: string
+          enum:
+          - routine_snapshot
+          - description_correction
+          - material_change
+        changed_fields:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+          minItems: 0
+          maxItems: 20
+        baseline:
+          type: object
+          additionalProperties: false
+          properties:
+            record_id:
+              type: string
+              format: uuid
+            snapshot_version:
+              type: integer
+              minimum: 1
+            description_revision:
+              type: integer
+              minimum: 1
+            risk_level:
+              type: string
+              enum:
+              - low
+              - moderate
+              - high
+              - very_high
+          required:
+          - record_id
+          - snapshot_version
+          - description_revision
+          - risk_level
+        source_change:
+          type: object
+          additionalProperties: false
+          properties:
+            record_id:
+              type: string
+              format: uuid
+            snapshot_version:
+              type: integer
+              minimum: 1
+            description_revision:
+              type: integer
+              minimum: 1
+            received_at:
+              type: string
+              format: date-time
+              pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+              description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          required:
+          - record_id
+          - snapshot_version
+          - description_revision
+          - received_at
+          description: 送審後出現、使本版決定失效的較新修訂
+        published_record_id:
+          type: string
+          format: uuid
+        service_restriction:
+          type: object
+          additionalProperties: false
+          properties:
+            new_subscriptions:
+              type: string
+              enum:
+              - open
+              - pause
+              - stop
+            existing_services:
+              type: string
+              enum:
+              - keep_active
+              - manual_review
+              - stop_new_advice
+            snapshot_version:
+              type: integer
+              minimum: 1
+            review_id:
+              anyOf:
+              - type: string
+                format: uuid
+              - type: 'null'
+            follow_up_owner:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+          required:
+          - new_subscriptions
+          - existing_services
+          - snapshot_version
+          - review_id
+          - follow_up_owner
+          description: 新訂閱與既有服務是兩個獨立狀態
+        external_sync_status:
+          type: string
+          enum:
+          - not_connected
+          - pending
+          - accepted
+          - rejected
+          description: 對外目錄同步與核定分開；只有 accepted 是已證實的結果
+        customer_visible:
+          type: boolean
+          description: 僅在具同步收據且為目前生效版時為 true
+        sync_check:
+          type: object
+          additionalProperties: false
+          properties:
+            result:
+              type: string
+              enum:
+              - accepted
+              - rejected
+              - unknown
+            reason:
+              anyOf:
+              - type: string
+                enum:
+                - no_receipt
+                - not_connected
+                - unavailable
+                - unverified
+              - type: 'null'
+          required:
+          - result
+          - reason
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - portfolio_ref
+      - portfolio_name
+      - strategy_category
+      - market
+      - agent_ref
+      - pool_ref
+      - pool_legal_entity_name
+      - snapshot_version
+      - listing_state
+      - integrity_codes
+      - source_occurred_at
+      - risk_as_of
+      - risk_level
+      - performance_period_start
+      - performance_period_end
+      - performance_as_of
+      - performance_return_bps
+      - performance_verified
+      - description_version
+      - risk_disclosure_version
+      - published_listing_version
+      - source_snapshot_sha256
+      - client_description
+      - source_refs
+      - reviews
+      - sync_check
     PortfolioCatalogReviewRequest:
       type: object
       additionalProperties: false
@@ -22482,6 +24777,40 @@ components:
           - type: string
             maxLength: 4000
           - type: 'null'
+        change_classification:
+          type: string
+          enum:
+          - description_correction
+          - material_change
+          description: 僅限 research_verified；可提高為重大變更，不可降低
+        effective_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: 僅限 compliance_approved；不得早於核定當下
+        treatment_plan:
+          $ref: '#/components/schemas/CatalogTreatmentPlan'
+        pause_scope:
+          $ref: '#/components/schemas/CatalogPauseScope'
+        service_impact_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+          description: 核定或限制當下所見的服務影響摘要
+        resume_scope:
+          $ref: '#/components/schemas/CatalogResumeScope'
+        resumed_service_refs:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 500
+        excluded_service_refs:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogServiceExclusion'
+          minItems: 0
+          maxItems: 500
       required:
       - action
       - reason_code
@@ -22514,6 +24843,8 @@ components:
           maxLength: 240
         snapshot_version: *id018
         listing_version: *id018
+        description_revision: *id018
+        effective_at: *id017
         source_occurred_at: *id017
         risk_as_of: *id017
         risk_level:
@@ -22527,12 +24858,14 @@ components:
         performance_period_end: *id017
         performance_as_of: *id017
         performance_return_bps:
-          type: integer
-          minimum: -1000000
-          maximum: 1000000
+          anyOf:
+          - type: integer
+            minimum: -1000000
+            maximum: 1000000
+          - type: 'null'
         performance_verified:
           type: boolean
-          const: true
+          description: 缺費用口徑或交易證據時為 false，且不提供報酬數值
         description_version:
           type: string
           maxLength: 80
@@ -22553,6 +24886,8 @@ components:
       - pool_legal_entity_name
       - snapshot_version
       - listing_version
+      - description_revision
+      - effective_at
       - source_occurred_at
       - risk_as_of
       - risk_level
