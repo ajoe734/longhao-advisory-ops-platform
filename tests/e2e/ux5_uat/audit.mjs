@@ -58,7 +58,9 @@ async function screenshot(page, check, state) {
 
 // A response event only means headers arrived. An earlier GET may reach that
 // point during the click, or be aborted while its body is still in flight.
-export async function observe(page, url, method, trigger, { check = {}, autoRead } = {}) {
+/** @param {{check?: {http?: number}, autoRead?: string}} [options] */
+export async function observe(page, url, method, trigger, options = {}) {
+  const { check = {}, autoRead } = options;
   const received = Promise.withResolvers();
   const automatic = Promise.withResolvers();
   const failure = Promise.withResolvers();
@@ -67,13 +69,13 @@ export async function observe(page, url, method, trigger, { check = {}, autoRead
     if (!request && req.url() === url && req.method() === method) request = req;
     // savedPlan starts a read of its own. See its start before arming reload,
     // without waiting for its body or consuming it as the manual read.
-    if (response && req.url() === autoRead && req.method() === "GET") automatic.resolve();
+    if (response && req.url() === autoRead && req.method() === "GET") automatic.resolve(undefined);
   }
   function receive(res) {
     if (!request || res.request() !== request) return;
     response = res;
     check.http = res.status();
-    received.resolve();
+    received.resolve(undefined);
   }
   function failed(req) {
     if (req === request) failure.reject(new Error("Audit request failed"));
@@ -177,7 +179,7 @@ async function audit(page, trace, check, actors, followUp = false) {
   const info = await page.evaluate(async brand => ({
     width: innerWidth, height: innerHeight, locale: navigator.language,
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, brand,
-    version: (await navigator.userAgentData.getHighEntropyValues(["fullVersionList"]))
+    version: (await Reflect.get(navigator, "userAgentData").getHighEntropyValues(["fullVersionList"]))
       .fullVersionList.find(item => item.brand === brand)?.version,
   }), brand);
   assert.equal(info.width, width);
@@ -326,9 +328,10 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
       if (await control.evaluate(el => el.tagName) === "SELECT") await control.selectOption(value);
       else await control.fill(value);
     }
+    return target;
   }
   async function send(label, path, status, prior, payload) {
-    await fill(label, payload);
+    const target = await fill(label, payload);
     return exchange(label, base + path, () => button(target, label).click(), status, prior);
   }
   const capture = async (name, target) => {
@@ -341,6 +344,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   const pending = grant.body.access_requests.at(-1);
   assert.equal(pending.state, "pending");
   await version(3);
+  await capture("limited", workspace.getByText("S20.2：調閱權限不足", { exact: true }));
   await enter(supervisor);
   await form(page, "核定調閱申請").waitFor();
   assert.equal(await workspace.getByRole("tab").count(), 0);
@@ -375,6 +379,10 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   const unknown = workspace.locator('[data-state="unknown"]');
   await unknown.waitFor();
   assert.equal(lost.status, 201);
+  assert.deepEqual(lost.data, { title: paper.title, procedure: paper.procedure, conclusion: paper.conclusion,
+    sample_ids: [], requested_owner_id: paper.requested_owner_id,
+    missing_evidence: [{ kind: paper.missing_kind, status: "not_found" }] });
+  check.steps.push({ action: "lost-response", actor: lead, status: lost.status, version: lost.body.version });
   await capture("unknown", unknown);
   const restored = await exchange("read-back", base, refresh, 200);
   assert.deepEqual(restored.body.workpapers, lost.body.workpapers);
@@ -430,9 +438,13 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   assert.equal(final.body.workpapers.length, 1);
   assert.equal(final.body.findings[0].state, "returned");
   assert.equal(final.body.findings[0].reviews[0].actor_id, actors[reviewer].actor_id);
+  assert.deepEqual(final.body.findings[0].reviews[0].unmet_conditions, ["補交新控制期間與附件"]);
   await tab("S20.3");
   await panel.locator("summary").click();
   await capture("returned", panel);
+  await enter(owner);
+  await workspace.locator("summary").filter({ hasText: title }).click();
+  await capture("resubmit", form(page, "重新提送補正"));
 }
 
 async function main() {
