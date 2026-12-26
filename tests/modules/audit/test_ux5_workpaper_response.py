@@ -454,6 +454,8 @@ def test_operating_proof_bound_to_tenant_and_plan(case):
     valid = {**body, "evidence_asset_ids": [internal_asset(client, OWNER)]}
     receipt = post(client, finding + "/remediation", valid, OWNER, version=6).json()
     review = {"decision": "close", "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"]}
+    refused(runtime, lambda: post(client, finding + "/review", {**review, "decision": "return"},
+                                 REVIEWER, version=7), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
     for samples in ([], [str(uuid4())]):
         refused(runtime, lambda: post(client, finding + "/review", {**review, "recheck_sample_ids": samples},
                                      REVIEWER, version=7), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
@@ -506,3 +508,16 @@ def test_request_original_before_finding_with_limited_owner_inbox(case):
                  OTHER_OWNER, version=7)
     assert saved.status_code == 201, saved.text
     assert get(client, response_path, LEAD).json()["responses"][0]["explanation"] == "原件未保存"
+
+def test_valid_asset_alone_does_not_replace_operating_details(case):
+    client, runtime = case["client"], case["runtime"]
+    path = case["plan_path"]
+    finding = f"{path}/findings/{case['finding_id']}"
+    submission = post(client, finding + "/remediation", {
+        "summary": "公告", "evidence_text": "僅附件", "evidence_asset_ids": [internal_asset(client, OWNER)],
+    }, OWNER, version=6).json()["finding"]["submissions"][0]
+    review = {"decision": "close", "note": "抽測", "submission_sha256": submission["sha256"],
+              "recheck_sample_ids": [case["sample_id"]]}
+    refused(runtime, lambda: post(client, finding + "/review", review, REVIEWER, version=7),
+            409, "AUDIT_OPERATING_PROOF_REQUIRED", plan_path=path)
+    assert get(client, path, LEAD).json()["findings"][0]["state"] == "submitted"
