@@ -236,3 +236,21 @@ Python 警告為 FastAPI／Starlette 相依棄用提醒。未啟動產品、預�
 
 - operational_acceptance_sha 由 UX5-DELIVERY 在正式合併版收證。交 OPS 依 G18 手冊在隔離環境驗證還原、外部副作用與原件。子卡不代填。
 - ux_v5_acceptance_report 由母卡整合 RESEARCH、SUBSCRIPTION、CRM、共用 host 與 SQL、歷史政策、通路契約、實機原件及 E2E-02／04／07，分列本次舊探針失敗及未驗條件。請 Claude 依同一候選一次列全問題與同類反例。獨審、必要 CI、合併與正式驗收均待原流程登錄。
+
+## DEV-18 首輪獨審退修核對
+
+Claude 退回 PR #635 的 26b6b90c2cc990013dfe13abf8217c5733cf8d38。基準 origin/dev 11b71a98245df5eada29bdf0d4fb805ab79a22a2。下列實作最末版為 d48e1b7dd9f25ca43ae9eb18459e6a3ad2bd5bff，之後補操作文件與結果。沿用上節 venv、環境及 pytest 前綴，均為隔離合成資料。結果按實際執行版本分列，組別重疊不加總。
+
+|項目|重現與修改|重跑命令與結果|
+|---|---|---|
+|F1 首次升級|26b6b90c 的舊卷無切換介面。以 SendJournal.reserve("legacy","old","key") 建一列後在拋棄卷移除 provider_guard，qa/test_ux_v4_delivery.py 1 敗 1 過，退出 1，正常卷 2 過。be0c6632 在 ports.py 加 restrictions、cutover 與記憶體日誌，service.py 僅合成組合使用記憶體。conftest.py 的復原 fixture 明定使用磁碟。|$L/test_ux5_journal_loss.py -k 'upgrade or offline_cutover' 4 過 26 未選，退出 0。舊表有、無紀錄、漏列、錯摘要、未啟用隔離、舊鍵原 ID 與換 ID、核准後新發布均驗。另按 [OPS 操作](ux5-journal-recovery.md) 實跑合成清冊，兩項限制轉只查，再轉空 tuple，舊鍵拒絕、新鍵可 claim，退出 0。|
+|F2 主管授權撤至零|be0c6632 在清單縮空後仍回下一頁一筆。672c7408 於 HistoryGrant 新增 all_publications，list_deliveries 僅承認明示全範圍且未混用逐版清單的主管授權。sales 不得使用。|$L/test_ux5_remaining_delivery_flows.py -k history 4 過 9 未選，退出 0。空清單游標頁及首頁均零，混用或撤權拒絕。正式 HistoryAuthority 仍待接線。|
+|F3 受理參照|be0c6632 的空白、整數、201 字元、缺值皆誤記 accepted。與 F2 合跑 -k 'authority_limits or invalid_send_reference' 共 6 敗 36 未選，退出 1，含 sales 尚無新欄位一案。d48e1b7d 的 process_job 與 _lookup 共用 _valid_outcome，先寫禁送，無效參照不綁定。|$L/test_ux5_restore_delivery.py -k 'invalid_send_reference or immediate_lookup' 6 過 23 未選，退出 0。無效回覆維持 unknown，還原後原鍵確認真參照，查 2 送 1。|
+|F4 原 OPS 探針|26b6b90c 同卷兩次，第一次通過，第二次 accepted 為零而失敗。相同合成鍵不能跨獨立測試共用日誌。|d48e1b7d 依 OPS 操作每輪獨立 XDG_STATE_HOME，tests/modules/recovery/probe_ux5_open_gaps.py -k test_g18 連兩輪各 1 過 3 未選，退出 0。|
+|F5 併發與重啟|舊附件斷言未處理 worker_lease_lost，Claude 於 26b6b90c 四輪三敗。新探針以原腳本副本對照每個程序的真實 fake 呼叫及原件。|d48e1b7d 初測四輪 Python 皆退出 0，三輪失去租約，重啟累計查 1 送 1，另一輪查 2 送 1。初次 jq 摘要欄位錯誤退出 5，改讀 observations 後原四份 JSON 均讀回，退出 0。下列另列修正版命令整組重跑。|
+
+以下在 d48e1b7d 執行，另註者除外。
+
+- 依 F5 修正版命令重跑四輪，退出 0。順序每輪 8 程序查 7 送 1，併發含重啟每輪 3 程序，第 1、4 輪失去租約查 1 送 1，第 2、3 輪查 2 送 1。每輪原鍵、唯一收據、受理參照、卷身分與重啟結果均通過。
+- $L/test_ux5_{journal_loss,restore_delivery,remaining_delivery_flows,partial_recovery,redrive_preflight}.py -rs 89 過零略過，退出 0。含事件入口、回滾、異鍵、跨租戶與通路、還原和重建。
+- 舊卷 qa/test_ux_v4_delivery.py 2 過，退出 0。remaining-contract.md 可拋棄 PG 測試 4 過，退出 0。git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch 通過。僅有 SQLite 受控切換，無現役 PG migration、UI 或 API 契約變更。
