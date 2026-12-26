@@ -3,13 +3,14 @@
 The step-by-step UC-04 cases are in tests/modules/ux5_subscription. The 1440x900 screens are in
 apps/admin/tests/subscription-layout.test.mjs.
 """
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso
+from modules.subscriptions.service import RECHECK_INTERVAL
 from qa.test_ux_v4_matching import auth
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
@@ -130,6 +131,53 @@ def test_first_payment_requires_the_invoiced_service_and_period_to_match(harness
     assert activated["contract_id"] == contract and activated["service_period"]["ends_at"] == period["service_period_end"]
     assert activated["entitlement"]["state"] == "active" and activated["waiting_on"] is None
     assert len(h.submissions_for(app)) == 1
+
+
+@pytest.mark.parametrize("already_completed", [False, True])
+def test_first_activation_lookup_outage_is_scheduled_without_a_premature_send(harness, monkeypatch, already_completed):
+    h = harness
+    provider = h.service("M02", "legendflow_subscriptions")
+    lookup = provider.lookup
+
+    def unavailable(*_):
+        raise ConnectionError("synthetic lookup unavailable")
+
+    monkeypatch.setattr(provider, "lookup", unavailable)
+    member = h.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    app = member["application_id"]
+    path = f"{APPLICATIONS}/{app}"
+    staff = h.call("contract-operator", "GET", path).body
+    first = staff["legendflow"]
+    assert staff["waiting_on"] == "website" and staff["entitlement"]["state"] == "active"
+    assert first["state"] == "pending" and first["event_ref"] and first["next_check_at"]
+    assert first["submitted_at"] is first["last_checked_at"] is first["escalation_required_at"] is None
+    assert h.call("member-a", "GET", path).body["legendflow"] == {"state": "pending", "receipt": None}
+    refused = h.call("contract-operator", "POST", path + "/activation-sync/retry",
+                     {"reason_code": "provider_confirmed_not_executed"}, expect=(409,))
+    assert refused.body["code"] == "activation_not_submitted"
+    planned = datetime.fromisoformat(first["next_check_at"])
+    _advance_clock(monkeypatch, h, planned - timedelta(microseconds=1))
+    h.world.tick()
+    assert h.call("contract-operator", "GET", path).body["legendflow"] == first
+    _advance_clock(monkeypatch, h, planned)
+    h.world.tick()
+    due = h.call("contract-operator", "GET", path).body["legendflow"]
+    assert due == {**first, "escalation_required_at": iso(planned), "next_check_at": iso(planned + RECHECK_INTERVAL)}
+    assert not h.submissions_for(app)
+
+    if already_completed:
+        provider.acknowledge(h.world.tenant_id, app, tuple(staff["entitlement"]["active_ids"]), ("synthetic-shared-model",))
+    monkeypatch.setattr(provider, "lookup", lookup)
+    h.world.tick()
+    h.world.tick()
+    recovered = h.call("contract-operator", "GET", path).body
+    result = recovered["legendflow"]
+    assert result["state"] == "acknowledged" and recovered["waiting_on"] is None
+    assert result["event_ref"] == first["event_ref"] and result["next_check_at"] is None
+    assert result["escalation_required_at"] == first["next_check_at"]
+    assert bool(result["backfilled_at"]) == already_completed
+    assert bool(result["submitted_at"]) != already_completed
+    assert len(h.submissions_for(app)) == (0 if already_completed else 1)
 
 
 @pytest.mark.parametrize("manual", [False, True], ids=["worker", "operator"])
