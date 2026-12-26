@@ -131,3 +131,39 @@ python3 -m pytest -q -p no:cacheprovider tests/modules/legendflow_delivery/test_
 ```
 
 M09 早輪 e9a1e277 起跑 365 過，末版 366 過，M08 108 過，均零略過。末版 build 通過，既有分塊警告，Node 59 過及提案 jsdom 1 過，git apply --check 通過。無新增 migration。共用宿主、PG 通知提案、舊 G 探針限制及母卡驗收如上。新 CI、Antigravity2 獨審與合併未計通過。
+
+## PR #608 Antigravity2 獨審退修 F1 到 F4
+
+基準 2e94ae10e62dfd48aa2bf3ff6a0bf4be040c53d3。沿用 codex2/ux5-delivery-dev-17 及 #608。
+退修 43cfea0a8688948dae2a1518f54689a451c4984a，先只加測試 0a4f199425353605b91f68c9ce4ac9507259771e。
+後端修正 9be09eb133acf750d20751ab3ce30bd045e4bcde，畫面 e4ebf21507c9de6c25f4ab53bab04f4d854fb895。
+全量首版 a2c27a86eca2de5e4ff43dbeacd995977ccf1d37，末版實作與測試 3aae0fe67b7b590c508188897dd46ddbf32d2865。其後僅追加本證據，完整候選 SHA 由 handoff 記錄。
+
+|獨審觸發|正式入口與修正邊界|相同案例前後|
+|---|---|---|
+|F1 還原 failed 再人工補查未知或異鍵|service.py 的 process_job 使用 _send_generation，只取同租戶原訊息最後一筆 rejected 的序號。一般件、通知、死信共用，補查次數只供稽核。ports.py 的 claim 仍在送前原子競爭。|test_failed_backup_lookup_does_not_authorize_new_send 四組原本 send=3，修後 send=2、lookup=2。追加 test_dead_letter_redrive_cannot_reuse_rejection_after_restore，五次拒絕後可重驅，逾時還原再重驅維持六送。|
+|F2 回執送達後還原，原鍵遭矛盾拒絕|receive_message_receipt 驗簽、通路及原參照後，accepted、sent、delivered、read 寫 confirm。process_job 送出與查詢、reconcile_delivery 也在業務提交前保存否決證據。外部日誌可在 DB 回滾後保留，只能阻止送出，不能自行確認送達。|test_confirmed_webhook_survives_restore 原為 failed，修後兩輪查詢維持 unknown，僅首送一次。|
+|F3 送前副本已過期、終止、撤回或更正|prepare 和 cancel_queued_deliveries 在抑制前呼叫 SendJournal.requires_lookup。PG consumer 一併載入 attempts。日誌不可讀時只查原鍵。|test_restore_resolves_before_suppression 四組原先逾期或抑制，修後均查一次、總送一次。撤回及更正待晚到 delivered 回執才建立一筆關聯通知。test_unavailable_journal_cannot_suppress_or_send 以不可開啟的 SQLite 路徑驗證不送、不取消。|
+|F4 服務回傳、逾時與恢復版本|process_job 正規化非法 send 結果，初次查詢與補查沿用相同本地逾時條件。resume_held 遞增 job.version。|test_immediate_lookup_validation 原為 KeyError 及未確認，修後非法值 unknown、原送出逾時可接舊介面接受回覆。test_resume_rechecks_live_report_before_sending 版本由不變改為加一，仍重驗可讀性。|
+|F4 清單與更正|舊宿主 GET 僅 limit，舊 DOM 假資料多給明細。remaining-contract.patch 改從指定 publication 進入套用提案的宿主，清單及查核皆斷言 publication_id。保留無篩選契約。CorrectionWorkspace 的 replacementMatchesInput 阻止沿用原簽章。|提案 ux5-correction-state.test.mjs 同簽章反例舊元件退出 1，11 過 1 敗。修後 12 過，按鈕與合成提交均拒絕。提案清單 DOM 1 過。舊測資有省略簽章的情形，正式簽章與授權由 M08 後端重驗。|
+
+沿用上文重跑方式及 remaining-contract.md 暫存提案指令。補充命令如下。
+
+```bash
+export XDG_RUNTIME_DIR=$(mktemp -d)
+python3 -m pytest -q -p no:cacheprovider --tb=short "$L"/test_ux5_{restore_delivery,remaining_delivery_flows}.py
+git diff --check 43cfea0..HEAD
+```
+
+- 兩檔先退出 1，12 敗 18 過。後端修正後退出 0，30 過。追加死信及日誌失效後單跑 restore 23 過。全程使用合成身分及 fake 通路。
+- 另以 git archive fd6ec34fca9cbdfd98ca35b4dddf50cd88ffdab2 暫存副本跑 G18 退出 1，lookup/send 為 0/2。修後 recovery 加 G18 共 2 過，31 未選，退出 0，G18 為 1/1。covers_all_storage 1 過 48 未選。DEV 至 DEV-16、十三案及 G1 至 G9 沿上表。舊探針在主線 9 敗 2 過，在 a2c27a86 為 6 敗 5 過，均退出 1，仍為 G1、G2、G3、G4a、G8、G9。暫存主線首次少 tests/e2e 收集失敗，補齊後重跑才計入。
+- git apply --check、建置與原宿主 Node 59 過，套提案後建置及兩組 DOM 均退出 0。建置仍提示分塊大於 500 kB。提案重產 513 schemas，fd6ec34f 補建暫存 mocks 目錄後為 514，均 252 paths、275 operations、70 events、275 fixtures。核對查詢三參數與七欄。無現役 migration 或外部改動。共用宿主、PG 通知索引、獨立持久化日誌、真實 provider、瀏覽器及跨模組驗收仍由原卡接回。
+- 首輪 PG 共用測試鎖等待，終止本任務兩個等待程序，退出 143，M09 僅 119 過，提案未跑。改用各自暫存 XDG_RUNTIME_DIR 重跑，PG 提案備份還原與通知 1 過，退出 0。
+- a2c27a86 的 M08 108 過、UAT 83 過，退出 0。該版起跑的 M09 全量 378 過 1 敗，退出 1。test_worker_crash_after_send_recovers_lease_by_lookup_only 單跑同樣失敗。出站交易回滾時，未提交的暫時參照誤擋原鍵查得的正式參照。3aae0fe6 的 process_job 在 send 受理後、交易前先寫無參照的重送否決，交易成功才補參照。SendJournal.confirm 只允許補空值。新增 test_acceptance_veto_precedes_outbox_commit 驗證回滾後拒絕不能解鎖、原鍵確認仍可收斂。
+- 3aae0fe6 重跑下列組合 25 過 71 未選，退出 0。另重跑提案 PG 1 過、G18 與 recovery 2 過、UAT 83 過，均退出 0。M08 程式、UI、提案與前次驗證相同。
+
+```bash
+python3 -m pytest -q -p no:cacheprovider --tb=short "$L"/test_ux5_{restore_delivery,persistent_composition}.py -k 'worker_crash_after_send or restore_delivery'
+```
+
+3aae0fe6 的 M09 全量按上文命令加獨立 XDG_RUNTIME_DIR 重跑，380 過、零略過、退出 0，耗時 436.30 秒。僅有 Starlette 測試客戶端棄用警告。git diff --check 及 git apply --check 通過。待同候選 CI、Antigravity2 獨審及合併，母卡外部驗收未動。
