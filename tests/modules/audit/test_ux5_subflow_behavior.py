@@ -42,7 +42,7 @@ from qa.test_ux_v4_audit import (
     schemas,  # noqa: F401
     source_event,
 )
-from tests.modules.audit.test_ux5_evidence_isolation import synthetic_event_population
+from tests.modules.audit.test_ux5_evidence_isolation import grant_sample_access, synthetic_event_population
 from tests.modules.audit.test_ux5_idempotency_headers import deltas, snapshot
 from tests.modules.audit.test_ux5_population_lock import (
     MANIFEST,
@@ -472,7 +472,7 @@ def test_uc20_b_n01_immutable_evidence_snapshot_workpaper_and_finding_handoff(pl
         assert snap[field] == source[field]
     assert snap["source_sha256"] == detail["samples"][0]["source_sha256"]
     assert detail["findings"][0]["id"] == finding_id and detail["findings"][0]["state"] == "open"
-    assert REPORT not in detail["allowed_actions"]
+    assert REPORT in detail["allowed_actions"]  # Interim risk reporting is available.
 
     # Open finding prevents issuing final report without independent verification.
     refuse(
@@ -660,7 +660,6 @@ def test_uc20_b_e02_restricted_evidence_blocked_without_clearance_and_logged_whe
         row for row in events
         if row["aggregate_type"] == internal_ev["aggregate_type"]
         and row["aggregate_id"] == internal_ev["aggregate_id"]
-        and row["classification"] == "internal"
     ]
     with synthetic_event_population(client, plan_body(client, internal_ev), internal_ev, scoped_rows) as chosen:
         commit(client, runtime, f"{path}/approval", {"note": "核定範圍"}, REVIEWER, version=1, expected_version=2)
@@ -673,10 +672,13 @@ def test_uc20_b_e02_restricted_evidence_blocked_without_clearance_and_logged_whe
             ),
             404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE",
         )
+        selection = {"source_event_id": chosen["id"], "selection_reason": "限內部核准證據", "collection_minutes": 5}
+        refuse(client, runtime, lambda: post(client, path + "/samples", selection, "dual-auditor", version=2),
+               409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
+        grant_sample_access(client, path, "dual-auditor", 2)
         sampled, _ = commit(
-            client, runtime, f"{path}/samples",
-            {"source_event_id": chosen["id"], "selection_reason": "限內部核准證據", "collection_minutes": 5},
-            "dual-auditor", version=2, status=201, expected_version=3,
+            client, runtime, f"{path}/samples", selection,
+            "dual-auditor", version=4, status=201, expected_version=5,
         )
         sample_id = sampled["samples"][0]["id"]
     evidence_url = f"{path}/samples/{sample_id}/evidence"

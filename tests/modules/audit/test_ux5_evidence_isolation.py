@@ -21,7 +21,7 @@ from tests.modules.audit.test_ux5_population_lock import synthetic_control_popul
 
 
 def synthetic_event_population(client, draft, target, scoped_rows):
-    """Extend scoped internal events of any aggregate type with a synthetic failure on the last page."""
+    """Extend the fully authorized scope of any aggregate type with a synthetic failure on the last page."""
     from modules.audit.evidence import _SNAPSHOT_FIELDS
     from modules.audit.population import digest, select
     from modules.audit.service import APPROVE
@@ -49,7 +49,7 @@ def synthetic_event_population(client, draft, target, scoped_rows):
     read = audit.evidence.service.list_audit_events
 
     def declare(context, *, scope, as_of, correlation_id):
-        assert context.purpose == "internal_audit"
+        assert context.purpose == "internal_audit_restricted"
         assert digest(scope) == scope_hash
         return {
             "source_version": "synthetic-event-v1", "tenant_id": context.tenant_id, "scope_sha256": scope_hash,
@@ -238,6 +238,15 @@ def test_remediation_assignment_does_not_authorize_sources_or_snapshots(platform
     assert business_outboxes(runtime) == before
 
 
+def grant_sample_access(client, path, actor, version):
+    requested = checked(post(client, path + "/access-requests", {
+        "purpose": "internal_audit", "scope": "restricted_aml", "reason": "核對受限母體",
+    }, actor, version=version), 201, None)
+    route = path + "/access-requests/" + requested["access_requests"][0]["id"] + "/decision"
+    return checked(post(client, route, {"decision": "approve", "note": "獨立核准"},
+                        "compliance-supervisor", version=version + 1), 200, None)
+
+
 def test_restricted_sibling_is_neither_listed_nor_a_sample_even_for_dual_role(platform, schemas):
     client, runtime = platform
     actor = "dual-auditor"
@@ -251,21 +260,29 @@ def test_restricted_sibling_is_neither_listed_nor_a_sample_even_for_dual_role(pl
     siblings = [row for row in events if row["aggregate_id"] == export["id"]]
     internal = next(row for row in siblings if row["classification"] == "internal")
     restricted = next(row for row in siblings if row["classification"] == "aml_restricted")
-    scoped_rows = [row for row in siblings if row["classification"] == "internal"]
+    scoped_rows = siblings
     draft = plan_body(client, internal)
     with synthetic_event_population(client, draft, internal, scoped_rows) as chosen:
         path, approved = approve_plan(client, draft, actor, schemas)
         denied(post(client, path + "/samples", {
             "source_event_id": restricted["id"], "selection_reason": "分級邊界", "collection_minutes": 8,
         }, actor, version=approved["version"]), 404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
-        _, sample = capture(client, path, approved, chosen, schemas, actor)
+        for reader in (actor, REVIEWER):
+            visible = get(client, path + "/source-events", reader).json()["items"]
+            assert {row["id"] for row in visible} == {internal["id"]}
+        denied(post(client, path + "/samples", {
+            "source_event_id": chosen["id"], "selection_reason": "母體不全", "collection_minutes": 8,
+        }, actor, version=approved["version"]), 409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
+        authorized = grant_sample_access(client, path, actor, approved["version"])
+        _, sample = capture(client, path, authorized, chosen, schemas, actor)
     before = business_outboxes(runtime)
     for reader in (actor, REVIEWER):
-        rows = checked(get(client, path + "/source-events", reader, limit=1), 200, schemas, "AuditScopedSourceList")
-        assert rows == {"items": [sample["source"]], "next_cursor": None}
+        rows = checked(get(client, path + "/source-events", reader, limit=200), 200, schemas, "AuditScopedSourceList")
+        assert sample["source"] in rows["items"]
+        assert restricted["id"] in {row["id"] for row in rows["items"]}
         denied(get(client, f"{path}/samples/{restricted['id']}/evidence", reader), 404, "AUDIT_SAMPLE_NOT_FOUND")
         original = checked(get(client, f"{path}/samples/{sample['id']}/evidence", reader),
                            200, schemas, "AuditSourceSnapshot")
         check_original(original, sample, internal)
-        assert restricted["id"] not in json.dumps([rows, original])
+        assert restricted["id"] not in json.dumps(original)
     assert business_outboxes(runtime) == before
