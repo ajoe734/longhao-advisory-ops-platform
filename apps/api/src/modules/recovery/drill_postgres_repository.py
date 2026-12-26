@@ -61,14 +61,16 @@ class PostgresDrillRepository(PostgresRepository):
     def _connection(self, tenant: UUID, *, write: bool):
         # The shared repository checks the login, role, tenant and the five
         # existing tables. Require exactly one tenant policy on each new table.
+        # bool_and skips NULL, so a missing USING or WITH CHECK must fail its own row.
         with super()._connection(tenant, write=write) as db:
             if not db.execute("""
-                SELECT count(*) = 3 AND count(DISTINCT c.oid) = 3 AND bool_and(
+                SELECT count(*) = 3 AND count(DISTINCT c.oid) = 3 AND bool_and((
                     c.relforcerowsecurity AND row_security_active(c.oid)
                     AND p.polname='tenant_isolation' AND p.polcmd='*' AND p.polpermissive
                     AND p.polroles=ARRAY['longhao_m14'::regrole]::oid[]
                     AND pg_get_expr(p.polqual, c.oid)='(tenant_id = core.current_tenant_id())'
-                    AND pg_get_expr(p.polwithcheck, c.oid)='(tenant_id = core.current_tenant_id())')
+                    AND pg_get_expr(p.polwithcheck, c.oid)='(tenant_id = core.current_tenant_id())'
+                ) IS TRUE)
                 FROM pg_class c JOIN pg_policy p ON p.polrelid=c.oid
                 WHERE c.oid IN ('recovery.drill_batch'::regclass,
                                 'recovery.drill_attempt'::regclass,
