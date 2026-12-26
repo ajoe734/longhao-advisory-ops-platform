@@ -1387,16 +1387,15 @@ def test_uc04_b_n01_a_suitability_return_is_reassessed_and_accepted_on_the_same_
 
 # leveraged_fx is one of the services the M03 rule denies to a low risk tolerance.
 TWO_SERVICES = (STD_SERVICE_CODE, "leveraged_fx")
-needs_match = pytest.mark.xfail(strict=True, raises=SpecGap, reason="UX5-MATCH PR 588：關卡只看最近一次評估，未逐服務計算")
 
 
 @pytest.mark.parametrize("assessed, later, acceptable", [
     pytest.param(TWO_SERVICES, [], True, id="both_suitable"),
     pytest.param(TWO_SERVICES, [(TWO_SERVICES, "not_suitable")], False, id="one_denied"),
     pytest.param(TWO_SERVICES, [(TWO_SERVICES, "not_suitable"), (TWO_SERVICES[:1], "suitable")], False,
-                 id="one_denied_then_the_other_reassessed", marks=needs_match),
-    pytest.param(TWO_SERVICES[:1], [], False, id="second_never_assessed", marks=needs_match),
-    pytest.param(TWO_SERVICES[1:], [], False, id="first_never_assessed", marks=needs_match),
+                 id="one_denied_then_the_other_reassessed"),
+    pytest.param(TWO_SERVICES[:1], [], False, id="second_never_assessed"),
+    pytest.param(TWO_SERVICES[1:], [], False, id="first_never_assessed"),
     pytest.param(TWO_SERVICES[:1], [(TWO_SERVICES[1:], "suitable")], True, id="assessed_one_after_the_other"),
 ])
 def test_uc04_b_the_decision_sheet_agrees_with_acceptance_for_two_services(harness, assessed, later, acceptable):
