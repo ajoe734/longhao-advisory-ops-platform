@@ -53,7 +53,7 @@ BEGIN
     IF NOT has_table_privilege('longhao_m02', tbl, 'SELECT')
        OR NOT has_table_privilege('longhao_m02', tbl, 'INSERT')
        OR NOT has_table_privilege('longhao_m02', tbl, 'UPDATE')
-       OR has_table_privilege('longhao_m02', tbl, 'DELETE')
+       OR has_table_privilege('longhao_m02', tbl, 'DELETE,TRUNCATE,REFERENCES,TRIGGER')
        OR NOT has_function_privilege('longhao_m02', 'contract.guard_entitlement_restriction_source()'::regprocedure, 'EXECUTE')
        OR NOT has_table_privilege('longhao_audit', tbl, 'SELECT')
        OR has_table_privilege('longhao_audit', tbl, 'INSERT,UPDATE,DELETE') THEN
@@ -106,7 +106,7 @@ BEGIN
       (d_other_ent, t1, ent2, 'active', 'suspended', actor1, 'condition_not_met', '{"policy_version":"recheck-v1"}'::jsonb, '2026-02-01T00:00:00Z'),
       (d_active, t1, ent1, 'suspended', 'active', actor1, 'condition_not_met', '{"policy_version":"recheck-v1"}'::jsonb, '2026-02-03T00:00:00Z'),
       (d_cond_bad_policy, t1, ent1, 'active', 'suspended', actor1, 'condition_not_met', '{"policy_version":"manual_supervisor_action"}'::jsonb, '2026-02-01T00:00:00Z'),
-      (d_man_bad_policy, t1, ent1, 'active', 'suspended', actor1, 'synthetic_manual_hold', '{"policy_version":"recheck-v1"}'::jsonb, '2026-02-01T00:00:00Z'),
+      (d_man_bad_policy, t1, ent2, 'active', 'suspended', actor1, 'synthetic_manual_hold', '{"policy_version":"recheck-v1"}'::jsonb, '2026-02-01T00:00:00Z'),
       (d_clear_cond, t1, ent1, 'suspended', 'active', actor1, 'suitability_restored', '{"policy_version":"recheck-v1"}'::jsonb, '2026-02-04T00:00:00Z');
 
     -- Positive: coexistence of condition and manual restrictions on the same entitlement.
@@ -167,7 +167,7 @@ BEGIN
     v_failed := false;
     BEGIN
         INSERT INTO contract.entitlement_restriction (tenant_id, entitlement_id, reason_code, source_kind, decision_id)
-          VALUES (t1, ent1, 'synthetic_manual_hold', 'manual', d_man_bad_policy);
+          VALUES (t1, ent2, 'synthetic_manual_hold', 'manual', d_man_bad_policy);
     EXCEPTION WHEN check_violation THEN v_failed := true; END;
     IF NOT v_failed THEN RAISE EXCEPTION 'manual with non-manual policy should fail'; END IF;
 
@@ -365,7 +365,7 @@ def test_forced_tenant_isolation_and_append_only_grants(pg):
 
 def test_offline_service_suspension_reasons_proposal(engine):
     scripts = [*[migration.read_text() for migration in numbered_migrations()],
-               PROPOSAL_SUSPENSION.read_text(), SUSPENSION_PROPOSAL_VERIFY_SQL, "ROLLBACK;"]
+               PROPOSAL_SUSPENSION.read_text(), "BEGIN;", SUSPENSION_PROPOSAL_VERIFY_SQL, "ROLLBACK;"]
     notices = offline_sql(engine, scripts)
     assert not any(word in notices for word in ("ERROR:", "FATAL:", "PANIC:")), notices
     assert "NOTICE:  entitlement_restriction proposal verified" in notices
@@ -378,7 +378,7 @@ def test_service_suspension_reasons_proposal_rls_and_grants(pg):
     t1 = "11111111-1111-1111-1111-111111111111"
     ent1 = "cccccccc-cccc-cccc-cccc-cccccccccccc"
     d_cond = "e0000000-0000-0000-0000-000000000001"
-    with psycopg.connect(pg.dsn, autocommit=True) as app:
+    with psycopg.connect(pg.dsn, user="postgres", autocommit=True) as app:
         app.execute("SET ROLE longhao_m02")
         assert app.execute("SELECT row_security_active('contract.entitlement_restriction')").fetchone() == (True,)
         assert app.execute("SELECT count(*) FROM contract.entitlement_restriction").fetchone() == (0,)
@@ -396,7 +396,7 @@ def test_service_suspension_reasons_proposal_rls_and_grants(pg):
             app.execute("DELETE FROM contract.entitlement_restriction WHERE tenant_id=%s", (t1,))
     with pytest.raises(psycopg.errors.CheckViolation, match="append-only evidence"):
         db.execute("DELETE FROM contract.entitlement_restriction WHERE tenant_id=%s", (t1,))
-    with psycopg.connect(pg.dsn, autocommit=True) as auditor:
+    with psycopg.connect(pg.dsn, user="postgres", autocommit=True) as auditor:
         auditor.execute("SET ROLE longhao_audit")
         auditor.execute("SELECT set_config('app.tenant_id',%s,false)", (t1,))
         assert auditor.execute("SELECT count(*) FROM contract.entitlement_restriction").fetchone() == (2,)

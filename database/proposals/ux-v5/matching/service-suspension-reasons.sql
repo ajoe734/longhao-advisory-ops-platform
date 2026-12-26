@@ -93,7 +93,7 @@ BEGIN
             END IF;
         END IF;
 
-        RETURN NEW;
+        RETURN NULL;
     END IF;
 
     -- TG_OP = 'UPDATE': immutable evidence columns and single clear transition only.
@@ -137,12 +137,12 @@ BEGIN
         END IF;
     END IF;
 
-    RETURN NEW;
+    RETURN NULL;
 END;
 $$;
 
 CREATE TRIGGER trg_guard_entitlement_restriction_source
-    BEFORE INSERT OR UPDATE ON contract.entitlement_restriction
+    AFTER INSERT OR UPDATE ON contract.entitlement_restriction
     FOR EACH ROW
     EXECUTE FUNCTION contract.guard_entitlement_restriction_source();
 

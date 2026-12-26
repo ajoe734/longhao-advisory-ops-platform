@@ -6,8 +6,9 @@
 
 **兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）仍不得提交**：待合併後以 merge SHA 重跑受影響驗收，並由 Windows 驗收環境補齊 1440×900 真實瀏覽器收證、hosted CI 補齊 PG16 多連線測試。
 
-- 實作起點 `53c664e6`；接回 `claude2/ux5-match@40c58b8b`（`67682f87`），並已用一般合併接入 `origin/dev@bf405c5f`（PR #598 `UX5-SUBSCRIPTION` 與 PR #600，`b414e465`）及 `origin/dev@4fe36440`（PR #597 `UX5-PEOPLE`，`85eb1764`）。
-- 本輪 anchor SHA 記在 `ai-status.sh progress` 與 git history（尚待範圍核定後推送與開 PR）。
+- 實作起點 `53c664e6`；接回 `claude2/ux5-match@40c58b8b`（`67682f87`），並已用一般合併接入 `origin/dev@bf405c5f`（PR #598 `UX5-SUBSCRIPTION` 與 PR #600，`b414e465`）、`origin/dev@4fe36440`（PR #597 `UX5-PEOPLE`，`85eb1764`）及 `origin/dev@bbf3943e`（PR #595 `UX5-AML`、#601、#605、#606 `UX5-PEOPLE`，`e1632e58`）。
+- 續作修正：`4cf154bb` 補改版前評估過濾（`synthetic_projections.py` 對齊 `M01EventConsumer._assessed_before_revision`）、抽出 `SuitabilityStatus.acceptance_status()`、移除舊測試 `required(...)` 包裝並重寫 `service-suspension-reasons.sql` 與 `test_ux5_matching_migration.py`；後續 commit 將 `trg_guard_entitlement_restriction_source` 改為 `AFTER INSERT OR UPDATE`（確保 RLS `WITH CHECK` 先於跨租戶 FK／觸發檢查）並修正測試之 `DELETE,TRUNCATE,REFERENCES,TRIGGER` 權限斷言、`BEGIN;`/`ROLLBACK;` 包裝、`user="postgres"` 切換角色與 `d_man_bad_policy` 改用 `ent2` 避開唯一索引碰撞。
+- 本輪以 Draft PR 推送 `antigravity/ux5-match` 供 hosted PG16／`ux5-uat` CI 驗證；在 `needs_match` 標記移除前不得 `handoff`。
 
 ## 需要先知道的事
 
@@ -304,28 +305,31 @@ Python 3.12.3、Node 22.23.5。Python 命令都設 `PYTHONPATH=.:apps/api/src`�
 | `operational_acceptance_sha` | 未提交 | 不適用（尚未合併） | 待合併後以 merge SHA 重跑並提交 | 缺 merge SHA 與 Windows 1440×900 瀏覽器收證 |
 | `ux_v5_acceptance_report` | 未提交 | 不適用（尚未合併） | 同上 | 同上 |
 
-### 本輪命令與退出碼
+### 本輪命令與退出碼（`e1632e58` 續作＋SQL 提案修正）
+
+2026-12-26 於 `antigravity/ux5-match`（已合併 `origin/dev@bbf3943e` 為 `e1632e58`，含 `4cf154bb` 與本次 `service-suspension-reasons.sql`／`test_ux5_matching_migration.py` 修正）執行：
 
 | 命令對象 | 退出碼 | 結果 |
 |---|---|---|
 | `tests/modules/contracts_entitlements/` | 0 | 49 passed（含 `test_uat_m02_011` 未改） |
-| `tests/modules/matching/test_ux5_service_scope.py`、`test_ux5_overdue_notice.py`、`test_ux5_matching_subflow_behavior.py` | 0 | 71 passed、0 xfail |
-| `tests/modules/matching/` 其餘 pytest（初次執行） | 1 | 279 passed、12 skipped（PG 多連線）、3 failed（`test_ux5_denial_validity.py`、`test_ux5_validity_snapshot.py`、`test_ux5_persistent_composition.py`） |
-| 上述 3 檔修正後＋`test_ux5_overdue_notice.py` 重跑 | 0 | 43 passed、0 failed、0 xfail |
+| `tests/modules/matching/`（初次全跑，修 `ent2` 前） | 1 | 354 passed、1 failed（`test_offline_service_suspension_reasons_proposal` 因 `AFTER INSERT` 唯一索引碰撞）、13 skipped（PG16 多連線僅 hosted 跑） |
+| `tests/modules/matching/test_ux5_matching_migration.py`（修 `ent2` 後，含單機 PG16 驗證提案） | 0 | 3 passed、5 skipped（PG16 多連線） |
 | `tests/modules/kyc_suitability/` | 0 | 34 passed |
-| `tests/modules/ux5_subscription/` | 1 | 72 passed、3 failed（皆為 `XPASS(strict)`：`UX5-MATCH PR 588：關卡只看最近一次評估，未逐服務計算`） |
+| `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k decision_sheet_agrees_with_acceptance_for_two_services`（一般） | 1 | 3 passed、3 failed（皆為 `XPASS(strict)`：`marks=needs_match`） |
+| 同上加 `--runxfail` | 0 | 6 passed |
 | `qa/`（`test_ux_v5_matching.py`、`test_ux_v4_matching.py`、`test_ux_v5_subscriptions.py`、`test_ux_v4_subscriptions.py`、`test_ux_v4_shell.py`、`test_ux_v5_workbench_assignment.py`） | 0 | 47 passed |
 | `tests/e2e/ux5_uat/test_matching.py` | 0 | 51 passed |
 | `node --test tests/modules/matching/*.test.mjs` | 0 | 180 passed、0 skipped |
-| `apps/admin`：`npx tsc -b --noEmit && npx vite build` | 0 | 通過（`dist` built in 5.39s） |
+| `apps/admin`：`npx tsc -b --noEmit && npx vite build` | 0 | 通過（`dist` built in 3.63s） |
 | `node --test apps/admin/tests/subscription-{change,layout,states}.test.mjs` | 0 | 45 passed、2 skipped（`# needs hosted Chrome`） |
-| `validate_contracts.py`、`check_contract_generator_parity.py`、`validate_docs.py`、`check_public_repository.py`、`git diff --check` | 各 0 | 273 操作、504 schema、70 事件、238 驗收案例、182 追蹤列、2445 公開庫檔案 |
+| `validate_sql.py`、`validate_contracts.py`、`check_contract_generator_parity.py`、`validate_docs.py`、`git diff --check origin/dev..HEAD` | 各 0 | 14 SQL 檔／2819 語句、277 操作、518 schema、71 事件、242 驗收案例、182 追蹤列 |
+| `check_public_repository.py`（排除未追蹤的本機 worktree 符號連結 `apps/admin/node_modules`） | 0 | 2460 公開庫檔案通過 |
 
 ## 未驗與接回
 
-- **交審卡點：** `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` L1390–1400 三項 `marks=needs_match` 已 `XPASS(strict)`，不在本卡 `write_scopes`，須由 Supervisor 核定範圍後移除標記、重跑該檔再推送／開 PR／交 Claude 獨審。
+- **交審卡點：** `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` L1390–1400 三項 `marks=needs_match` 已 `XPASS(strict)`（`--runxfail` 6/6 passed），不在本卡 `write_scopes`，且 `UX5-SUBSCRIPTION` 仍為 `in_progress`（owner `Codex`）。須由 Supervisor 核定範圍後協調移除標記，再交 Claude 獨審。
 - **缺件：1440×900 真實瀏覽器實跑。** 本機不得啟動瀏覽器，須由 Windows 驗收環境補跑。
-- PostgreSQL 多連線案例（12 項略過）待同版 hosted CI 驗證。
-- M02 正式 DB 需套用提案 `database/proposals/ux-v5/matching/service-suspension-reasons.sql`。
+- PostgreSQL 16 多連線案例（13 項略過，含 `test_service_suspension_reasons_proposal_rls_and_grants`）待 Draft PR hosted `database-runtime` CI 驗證。
+- M02 正式 DB 需套用提案 `database/proposals/ux-v5/matching/service-suspension-reasons.sql`（單機 PG16 離線驗證已過，尚未套用正式庫）。
 - G17 正式通知通道與對客範本文字／通知期限仍為 **TBD**。
 - `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 須在合併後以 merge SHA 重跑並補齊 Windows 瀏覽器證據後再提交，目前沒有。
