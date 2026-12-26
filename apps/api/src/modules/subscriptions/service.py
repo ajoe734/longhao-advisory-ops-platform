@@ -407,7 +407,15 @@ class Subscriptions:
                 if contract.termination_effective_at is not None:
                     end = min(end, contract.termination_effective_at)
                 service_period = {"starts_at": wire_time(min(row.valid_from for row in covered)), "ends_at": wire_time(end)}
-        payment = self._payment(record, contract, decision)
+        # All selections in this subscription renew together. A prepared period
+        # does not replace the current price or payment until its agreed start.
+        started = max((row.valid_from for row in covered if row.valid_from <= now), default=None)
+        renewal = ()
+        if started is not None and started > contract.intended_effective_at:
+            renewal = self._read("M02", lambda state: tuple(
+                state.contract_services[tenant, row.contract_service_id] for row in covered if row.valid_from == started))
+        terms = replace(record, selections=tuple(row.features_snapshot for row in renewal)) if renewal else record
+        payment = self._payment(record, contract, renewal)
         period, active = self._period_and_active_ids(record, contract, covered)
         entitlement_state = self._entitlement_state(app, contract, covered, active)
         # A termination before the first start stops activation immediately,
@@ -434,7 +442,8 @@ class Subscriptions:
             "application_id": app.id, "state": app.state, "application_version": app.version,
             "relation": "upgrade" if record.preceding_contract_id else
                         "parallel" if any(row["created_at"] < app.created_at for row in contracts) else "new",
-            "plan_title": plan.title if can_display else None, "billing_interval": plan.interval if can_display else None,
+            "plan_title": plan.title if can_display else None,
+            "billing_interval": terms.selections[0]["billing_interval"] if can_display else None,
             "service_period": service_period,
             "other_contracts": [{key: value for key, value in row.items() if key != "created_at"} for row in contracts],
             "company_decision": {
@@ -444,7 +453,7 @@ class Subscriptions:
             } if decision else None,
             "plan_id": plan.id, "policy_status": "TBD", "package_version_id": record.package_version_id,
             "package_sha256": package.package_sha256 if package else None,
-            "fixed_total": {"amount": format(record.total, "f"), "currency": "TWD"} if can_display else None,
+            "fixed_total": {"amount": format(terms.total, "f"), "currency": "TWD"} if can_display else None,
             "portfolios": list(record.portfolios) if can_display else [],
             "shared_model_ref": plan.shared_model_ref if can_display else None,
             "preceding_contract_id": record.preceding_contract_id, "handoff_id": record.handoff_id,
@@ -577,10 +586,17 @@ class Subscriptions:
             return "eligible"
         return "locked"
 
-    def _payment(self, record: Selection, contract, decision) -> dict:
-        """The original payment and where it is headed. Payment is a condition only if the contract says so."""
+    def _payment(self, record: Selection, contract, renewal) -> dict:
+        """Report a receipt only for the period it covers, including after termination."""
         tenant, app_id = record.tenant_id, record.application_id
         payments = self.world.service("M02", "payments")
+        if renewal:
+            refs = {payments.period_ref(tenant, row.id) for row in renewal}
+            if None not in refs:
+                # A single payment ID must never stand in for separate invoices.
+                return {"state": "confirmed", "id": next(iter(refs)) if len(refs) == 1 else None}
+            version = self._read("M02", lambda state: state.company_acceptances[tenant, contract.company_acceptance_id].payment_condition_version)
+            return {"state": "pending" if payments.required(tenant, version) else "not_required", "id": None}
         condition = payments.condition_ref(tenant, app_id)
         received = payments.received_refs(tenant, app_id)
         original = condition or (received[-1] if received else None)

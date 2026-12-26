@@ -2969,10 +2969,42 @@ def test_uc04_d_e03_unpaid_renewal_is_not_activated_by_the_original_payment(harn
     assert set(rows.values()).isdisjoint({"active"})
     progress = harness.call("contract-operator", "GET", f"{SUB_APPS}/{active['application_id']}").body
     assert progress["payment"] == {"state": "pending", "id": None}
-    assert progress["waiting_on"] == "payment"
+    # The annual term also outlives the 180-day clearance. Its suspension takes priority.
+    assert progress["checks"]["business_clearance"] == "failed"
+    assert progress["waiting_on"] == "entitlement"
     assert progress["legendflow"]["receipt"] is None
-    queue = harness.call("contract-operator", "GET", SUB_APPS + "?view=external").body
-    assert [(item["application_id"], item["waiting_on"]) for item in queue["items"]] == [(active["application_id"], "payment")]
+
+
+def test_uc04_d_e03_unpaid_monthly_renewal_goes_to_finance_and_recovers_once(harness, monkeypatch):
+    h = harness
+    customer, app, contract, body = _monthly_renewal(h)
+    path = f"{SUB_APPS}/{app}"
+    first = h.call("member-a", "GET", path).body
+    h.call("member-a", "POST", f"/contracts/{contract}/amendments", body, etag='"2"')
+    renewal = next(row for row in h.m02_state().contract_services.values()
+                   if row.contract_id == contract and row.predecessor_service_id)
+    _advance_clock(monkeypatch, h, renewal.starts_at - timedelta(microseconds=1))
+    before = h.call("member-a", "GET", path).body
+    for fact in ("entitlement", "payment", "legendflow"):
+        assert before[fact] == first[fact]
+
+    _advance_clock(monkeypatch, h, renewal.starts_at)
+    h.world.tick()
+    waiting = h.call("contract-operator", "GET", path).body
+    assert waiting["payment"] == {"state": "pending", "id": None}
+    assert waiting["waiting_on"] == "payment" and waiting["entitlement"]["active_ids"] == []
+    assert waiting["legendflow"]["receipt"] is None
+    queue = h.call("contract-operator", "GET", SUB_APPS + "?view=external").body
+    assert [(item["application_id"], item["waiting_on"]) for item in queue["items"]] == [(app, "payment")]
+
+    paid = h.pay_contract(customer, app, contract, total="1200.00", service_ids=(renewal.id,))
+    h.world.tick()
+    after = h.call("member-a", "GET", path).body
+    assert after["payment"] == {"state": "confirmed", "id": paid["payment_id"]}
+    assert after["waiting_on"] is None and after["entitlement"]["state"] == "active"
+    assert after["legendflow"]["receipt"]["entitlement_ids"] == after["entitlement"]["active_ids"]
+    assert len(h.submissions_for(app)) == 2
+    assert not h.call("contract-operator", "GET", SUB_APPS + "?view=external").body["items"]
 
 # PR 592 review of f8351572. All commands below go through the mounted HTTP handlers.
 def _monthly_review(h):
