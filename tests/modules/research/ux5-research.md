@@ -2,7 +2,7 @@
 
 對應 [工作包](../../../project/ux-v5-workpackets/UX5-RESEARCH.md) 全部 6 個工作單元、UC-06 與 UC-07 共 8 條子流程、S06.1、S06.2、S07.1、S07.2。設計原文為 `440793a2:docs/ux-v5/`。
 
-基準是 `origin/dev@a09d2b27`，其中已含 UX5-RESEARCH-DEV-1 至 DEV-17。本卡只補差異，沒有重寫上傳、覆核、凍結、簽章、資格查詢或 PostgreSQL 儲存。
+差異以 `origin/dev@a09d2b27` 為基準，其中已含 UX5-RESEARCH-DEV-1 至 DEV-17。分支已合併到 `origin/dev@2e94ae10`。本卡只補差異，沒有重寫上傳、覆核、凍結、簽章、資格查詢或 PostgreSQL 儲存。
 
 ## 審查時請先看的行為變更
 
@@ -112,3 +112,31 @@
 - 導覽上 `/reviews/:id` 的名稱仍是「Servant 修訂協作」。`registry.json` 是共用檔，待指定寫入者一併更新。
 - 工作頁與跨模組讀取只在合成環境組裝。正式環境需要資料管理者提供持久的證據目錄與命令回執。
 - `tests/diagnostics/ux5-sign-screen-preview.test.mjs` 不在 CI。它的假伺服器不認得整包預覽查詢，因此現在會失敗。原六項缺陷由 QUAL 持續驗證。
+
+## 驗證紀錄
+
+PG 案例使用本機 `pgserver` 與正式 schema。簽章供應商、Pantheon 與 LegendFlow 都是合成替身。
+
+| 範圍 | 版本 | 結果 |
+| --- | --- | --- |
+| `qa` 端點可達性案例 | `b5c77790` | **失敗**：`GET /signing-batches` 沒帶請求鍵時，任何身分都打不開 |
+| 同案例，改用 `/signing-batches/by-request/{request_key}` 後 | `8a47cef3` | 通過 |
+| `tests/modules/`：`research` 27、`report_signature` 129、`agora_review` 156、`publication` 107、`pantheon_intake` 110、`legendflow_delivery` 347 | `8a47cef3` | 全數通過 |
+| `qa` 選定 13 檔 | `8a47cef3` | 192 項通過 |
+| 研究與簽署的 Node／DOM 測試，加 1440 版面檔 | `b5c77790` | 267 項通過，2 項略過（1440×900 與 1280×800 需要 Chrome） |
+| 簽署結果 DOM 測試（請求鍵路徑） | `8a47cef3` | 13 項通過 |
+| 合併 `2e94ae10` 後重跑 `research` 27、`report_signature` 129、`agora_review` 156 | `a277d24c` | 全數通過 |
+| 合併後重跑 `qa` 選定 7 檔（含研究、端點可達性、AML、驗收目錄） | `a277d24c` | 115 項通過 |
+| 契約、文件、SQL 驗證，平台啟動檢查，TypeScript 檢查與前端建置 | `a277d24c` | 通過 |
+
+重現命令：
+
+```bash
+export PYTHONPATH=.:apps/api/src
+python3 -m pytest -q qa/test_ux_v5_research.py qa/test_synthetic_identities.py
+for m in research report_signature agora_review; do python3 -m pytest -q tests/modules/$m; done
+npm run build --prefix apps/admin   # 版面案例讀取建置後的 App
+node --test tests/modules/research/ux5-*.test.mjs tests/modules/report_signature/ux5-*.test.mjs apps/admin/tests/research-layout.test.mjs
+```
+
+**未在本機完成**：33 組完整回歸因主機負載過高而中止，只有上表範圍讀到結果。1440×900 Chrome 畫面與完整回歸須以 PR 的 hosted CI 為準。真實 Windows 瀏覽器驗收與合併後驗收尚未執行。
