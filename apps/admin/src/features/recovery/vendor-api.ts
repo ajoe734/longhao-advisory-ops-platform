@@ -28,17 +28,27 @@ export type VendorView = {
   scope: {
     tenant_id: string; engagement_id: string; vendor_id: string; service_id: string; contract_version_id: string;
     version: number; purpose: string; data_classes: string[]; access_scope: string[];
-    cost: string; currency: string; synthetic: true;
+    cost: string; currency: string; synthetic: true; valid_until: string | null;
   };
   assessment: ({ assessment_id: string; assessor_id: string } & Record<Control, boolean | null>) | null;
   missing: Control[]; obligations: Obligation[]; remaining: Obligation[];
+  expired: boolean; escalation: { incident_id: string; actor_id: string; at: string; operation_ids: string[] } | null;
+  proposals: {
+    target: Target; scope_version: number; contract_version_id: string; missing: Control[];
+    assessment: VendorView["assessment"]; approval: { actor_id: string; at: string } | null;
+  }[];
   // Optional server projection as in recovery. DEV-11 view alone grants no commands.
   allowed_actions?: Action[];
 };
 const receiptStates = {
   submit: ["pending", "review"], approve: ["approved"], begin_exit: ["exiting"], check_exit: ["exiting", "exited"],
+  escalate: ["exiting"],
 } satisfies Record<string, Status[]>;
 export type Action = keyof typeof receiptStates;
+export type VendorRow = {
+  engagement_id: string; vendor_id: string; service_id: string; purpose: string; valid_until: string | null;
+  version: number; status: Status; expired: boolean; allowed_actions: Action[]; remaining: number;
+};
 export type Command = Readonly<{
   id: string; action: Action; version: number; key: string; body: string; sent: string;
 }>;
@@ -127,6 +137,10 @@ export async function getVendor(fetcher: typeof fetch, id: string, signal: Abort
     || typeof scope.currency !== "string" || !/^[A-Z]{3}$/.test(scope.currency)
     || !digest(view.scope_digest) || typeof status !== "string" || !Object.hasOwn(stages, status)
     || !(status === "new" ? version === 0 : positive(version)) || response.headers.get("ETag") !== '"' + version + '"'
+    || !(scope.valid_until === null || timestamp(scope.valid_until)) || typeof view.expired !== "boolean"
+    || (view.expired && status === "approved") || !Array.isArray(view.proposals)
+    || !view.proposals.every((item, index) => validTarget(item?.target) && item.target.revision === index + 1)
+    || (view.escalation !== null && (!isEngagementId(view.escalation?.incident_id) || !["exiting", "exited"].includes(status)))
     || (allowed_actions !== undefined && !Array.isArray(allowed_actions)) || !validTerms(view)) {
     throw new Error("INVALID_VENDOR_VIEW");
   }

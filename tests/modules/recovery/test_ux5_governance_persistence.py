@@ -25,13 +25,24 @@ from modules.recovery.composition import configure_trusted_governance
 from modules.recovery.postgres_repository import PostgresConfig
 from modules.recovery.sources import CaseGrant
 from test_ux5_governance_composition import (
-    CHECKER, CONTRACT, OWNER, REVIEWER, auth, incident_catalog, local_state, post, privacy_catalog,
-    proposal_config, vendor_catalog,
+    CHECKER, CONTRACT, OWNER, REVIEWER, auth, local_state, official_config, post,
+    without_governance_events,
 )
+# scripts/recovery_governance_drill.py still builds its configuration from these names.
+from test_ux5_privacy_requests import catalog as privacy_catalog
+from test_ux5_security_incident import catalog as incident_catalog
 from test_ux5_trusted_governance import NativeSources, bootstrap, mounted
+from test_ux5_vendor_governance import catalog as vendor_catalog
 from tests.modules.audit.verify_population_schema import binaries
 
 SCHEMA = numbered_migrations()
+
+
+@pytest.fixture
+def proposal_config(tmp_path, incident_catalog, privacy_catalog, vendor_catalog):
+    """The drill script's name for the official configuration, now that the events are registered."""
+    return PlatformConfig(environment="test")
+
 OTHER = UUID(int=202621)
 APP = "recovery_test"
 
@@ -95,10 +106,10 @@ def process(operation, *args):
         return worker.submit(operation, *args).result(timeout=90)
 
 
-def test_memory_restart_loses_state_and_receipts(proposal_config):
+def test_memory_restart_loses_state_and_receipts(official_config):
     originals = Cases().originals
-    assert process(_memory, proposal_config, originals, 0) == [(200, "false", 1, 1)] * 3
-    assert process(_memory, proposal_config, originals, 1) == [(403, None, None, None)] * 3
+    assert process(_memory, official_config, originals, 0) == [(200, "false", 1, 1)] * 3
+    assert process(_memory, official_config, originals, 1) == [(403, None, None, None)] * 3
 
 
 class SyntheticChain:
@@ -149,9 +160,9 @@ def denied(response):
     assert "idempotency-replayed" not in response.headers
 
 
-def test_configured_store_unavailable_never_uses_memory(tmp_path, proposal_config):
+def test_configured_store_unavailable_never_uses_memory(tmp_path, official_config):
     cases = Cases()
-    with persistent(proposal_config, cases, tmp_path) as client:
+    with persistent(official_config, cases, tmp_path) as client:
         for root, uid, name, _, body in cases.cases:
             path = f"{root}/{uid}"
             assert post(client, path, {}, body).status_code == 401
@@ -161,7 +172,7 @@ def test_configured_store_unavailable_never_uses_memory(tmp_path, proposal_confi
                               (2, "/eligible?revision=1&digest=" + "a" * 64)]:
             root, uid, name, *_ = cases.cases[index]
             unavailable(client.get(f"{root}/{uid}{suffix}", headers=auth(name)))
-    runtime = bootstrap(proposal_config)
+    runtime = bootstrap(official_config)
     for invalid in (PostgresConfig("", SyntheticChain()), PostgresConfig(" ", None), False):
         with pytest.raises(PlatformError, match="GOVERNANCE_PERSISTENCE_INVALID"):
             configure_trusted_governance(runtime, cases.adapters(), persistence=invalid)
@@ -287,12 +298,12 @@ def evidence(db):
             for name in ("recovery.governance_revision", "core.idempotency_record", "core.audit_event", "core.outbox")}
 
 
-def test_postgres_restart_and_authority(cluster, proposal_config):
+def test_postgres_restart_and_authority(cluster, official_config):
     socket, db = cluster
     cases = Cases()
-    first = process(_postgres, proposal_config, cases.originals, 0, socket)
+    first = process(_postgres, official_config, cases.originals, 0, socket)
     assert counts(db) == (3,) * 4
-    replay = process(_postgres, proposal_config, cases.originals, 1, socket)
+    replay = process(_postgres, official_config, cases.originals, 1, socket)
     assert counts(db) == (3,) * 4
     for _, uid, name, module, body in cases.cases:
         assert replay[uid][:2] == first[uid][:2]
@@ -313,7 +324,7 @@ def test_postgres_restart_and_authority(cluster, proposal_config):
              "original-key", True)
         ]
 
-    with persistent(proposal_config, cases, socket) as client:
+    with persistent(official_config, cases, socket) as client:
         for root, uid, name, module, body in cases.cases:
             path = f"{root}/{uid}"
 
@@ -356,18 +367,18 @@ def test_postgres_restart_and_authority(cluster, proposal_config):
         assert counts(db) == (4,) * 4
 
     before = evidence(db)
-    assert process(_historical_privacy, proposal_config, cases.originals, socket) == first[uid][0]
+    assert process(_historical_privacy, official_config, cases.originals, socket) == first[uid][0]
     assert evidence(db) == before
 
 
-def test_tenant_isolation_and_database_role(cluster, proposal_config):
+def test_tenant_isolation_and_database_role(cluster, official_config):
     socket, db = cluster
     cases = Cases()
     root, uid, name, _, body = cases.cases[1]
     path = f"{root}/{uid}"
     for tenant in (SYNTHETIC_TENANT_ID, OTHER):
         sources = Cases(cases.originals)
-        with persistent(proposal_config, sources, socket, tenant=tenant) as client:
+        with persistent(official_config, sources, socket, tenant=tenant) as client:
             assert client.get(path, headers=auth(name)).status_code == 404
             response = post(client, path, auth(name), body)
             assert response.status_code == 200 and response.headers["idempotency-replayed"] == "false"
@@ -387,11 +398,11 @@ def test_tenant_isolation_and_database_role(cluster, proposal_config):
     assert counts(db) == (2,) * 4
     cases.versions[uid] = 1
     for role in ("postgres", "other_test"):
-        with persistent(proposal_config, cases, socket, user=role) as client:
+        with persistent(official_config, cases, socket, user=role) as client:
             unavailable(client.get(path, headers=auth(name)))
             unavailable(post(client, path, auth(name), body))
     db.execute("REVOKE SELECT (state) ON recovery.governance_revision FROM longhao_m14")
-    with persistent(proposal_config, cases, socket) as client:
+    with persistent(official_config, cases, socket) as client:
         unavailable(client.get(path, headers=auth(name)))
     assert counts(db) == (2,) * 4
 
@@ -402,11 +413,11 @@ def test_tenant_isolation_and_database_role(cluster, proposal_config):
     "ALTER POLICY tenant_isolation ON recovery.governance_revision TO longhao_m10",
     "ALTER POLICY tenant_isolation ON recovery.governance_revision WITH CHECK (true)",
 ])
-def test_force_rls_and_tenant_policy_required(cluster, proposal_config, drift):
+def test_force_rls_and_tenant_policy_required(cluster, official_config, drift):
     socket, db = cluster
     cases = Cases()
     root, uid, name, _, body = cases.cases[1]
-    with persistent(proposal_config, cases, socket) as client:
+    with persistent(official_config, cases, socket) as client:
         path = f"{root}/{uid}"
         assert post(client, path, auth(name), body).status_code == 200
         cases.versions[uid] = 1
@@ -417,7 +428,7 @@ def test_force_rls_and_tenant_policy_required(cluster, proposal_config, drift):
         assert evidence(db) == before
 
 
-def test_competing_connections(cluster, proposal_config):
+def test_competing_connections(cluster, official_config):
     socket, db = cluster
     cases = Cases()
     root, uid, name, module, body = cases.cases[1]
@@ -433,7 +444,7 @@ def test_competing_connections(cluster, proposal_config):
             """, (SYNTHETIC_TENANT_ID, case, module.COMMAND)).fetchone()[0]
 
     cases.versions = Journal()
-    with persistent(proposal_config, cases, socket) as left, persistent(proposal_config, cases, socket) as right, \
+    with persistent(official_config, cases, socket) as left, persistent(official_config, cases, socket) as right, \
             ThreadPoolExecutor(2) as pool:
 
         def compete(payload, version, keys):
@@ -464,10 +475,56 @@ def test_competing_connections(cluster, proposal_config):
         assert db.execute("SELECT sequence_no FROM core.outbox ORDER BY sequence_no").fetchall() == [(1,), (2,)]
 
 
-def test_failure_at_each_write_and_commit(cluster, proposal_config):
+def test_one_open_vendor_case_per_service_across_connections(cluster, official_config):
     socket, db = cluster
     cases = Cases()
-    with persistent(proposal_config, cases, socket) as client:
+    root, first, name, _, _ = cases.cases[2]
+    second, scope = uuid4(), cases.vendor.source
+    scopes = {first: scope, second: replace(scope, engagement_id=second)}
+    terms = {uid: replace(cases.vendor.terms, engagement_id=uid, scope_digest=row.digest, assessment_id=uuid4())
+             for uid, row in scopes.items()}
+    cases.vendor.scope = lambda tenant, uid: scopes[uid]
+    cases.vendor.assessment = lambda tenant, uid, digest: terms[uid]
+    cases.versions[second] = 0
+    cases.grant(name, second, "view", "submit")
+
+    def submit(client, uid):
+        return post(client, f"{root}/{uid}", auth(name), {"action": "submit", "scope_digest": scopes[uid].digest},
+                    key=f"submit:{uid}")
+
+    with persistent(official_config, cases, socket) as left, persistent(official_config, cases, socket) as right, \
+            ThreadPoolExecutor(2) as pool:
+        # Hold both writers at their first insert or at the service lock before either can commit.
+        with psycopg.connect(host=socket, user="postgres", dbname="postgres") as blocker:
+            blocker.execute("LOCK TABLE core.audit_event IN ACCESS EXCLUSIVE MODE")
+            writers = [pool.submit(submit, client, uid) for client, uid in ((left, first), (right, second))]
+            end = time.monotonic() + 7
+            while db.execute("""SELECT count(DISTINCT pid) FROM pg_stat_activity
+                                WHERE usename=%s AND wait_event_type='Lock'""", (APP,)).fetchone()[0] < 2:
+                assert time.monotonic() < end, "did not observe two concurrent writers"
+                time.sleep(.02)
+        seen = {uid: writer.result(timeout=20) for uid, writer in zip((first, second), writers, strict=True)}
+        kept, refused = sorted(seen, key=lambda uid: seen[uid].status_code)
+        assert seen[kept].status_code == 200, seen[kept].text
+        assert (seen[refused].status_code, seen[refused].json()["code"]) == (409, "VENDOR_SERVICE_ALREADY_ENGAGED")
+        assert counts(db) == (1,) * 4
+
+        cases.versions[kept] = 1
+        view = left.get(f"{root}/{refused}", headers=auth(name)).json()
+        assert (view["status"], view["version"], view["allowed_actions"]) == ("new", 0, [])
+        assert str(kept) in submit(left, refused).json()["detail"]
+        assert submit(right, kept).headers["idempotency-replayed"] == "true"
+
+        scopes[refused] = replace(scopes[refused], service_id=uuid4())
+        terms[refused] = replace(terms[refused], scope_digest=scopes[refused].digest)
+        assert submit(right, refused).status_code == 200
+        assert counts(db) == (2,) * 4
+
+
+def test_failure_at_each_write_and_commit(cluster, official_config):
+    socket, db = cluster
+    cases = Cases()
+    with persistent(official_config, cases, socket) as client:
         for table in ("core.audit_event", "core.outbox", "core.idempotency_record",
                       "recovery.governance_revision", "commit"):
             if table == "commit":
@@ -506,10 +563,10 @@ def test_failure_at_each_write_and_commit(cluster, proposal_config):
         assert counts(db) == (3,) * 4
 
 
-def test_unregistered_events_rollback(cluster):
+def test_unregistered_events_rollback(cluster, tmp_path):
     socket, db = cluster
     cases = Cases()
-    with persistent(PlatformConfig(environment="test"), cases, socket) as client:
+    with persistent(without_governance_events(tmp_path), cases, socket) as client:
         for root, uid, name, _, body in cases.cases:
             response = post(client, f"{root}/{uid}", auth(name), body)
             assert response.status_code == 500 and response.json()["code"] == "EVENT_CONTRACT_NOT_REGISTERED"

@@ -4099,12 +4099,13 @@
     "operation_id": "list_provider_recovery_cases",
     "request": null,
     "response": "RecoveryInboxPage",
-    "summary": "分域查詢原簽章、投遞及退款的外部狀態",
+    "summary": "分域查詢原簽章、投遞、付款及退款的外部狀態",
     "roles": [
       "analyst_signer",
       "analyst_reviewer",
       "compliance_reviewer",
       "delivery_operator",
+      "delivery_supervisor",
       "finance_operator",
       "finance_checker"
     ],
@@ -4126,6 +4127,7 @@
       "analyst_reviewer",
       "compliance_reviewer",
       "delivery_operator",
+      "delivery_supervisor",
       "finance_operator",
       "finance_checker"
     ],
@@ -4141,17 +4143,306 @@
     "operation_id": "act_on_provider_recovery_case",
     "request": "RecoveryAction",
     "response": "RecoveryCase",
-    "summary": "查詢原筆 provider 結果或交接人工核對",
+    "summary": "查詢原筆 provider 結果、交接、提出或核定恢復方案及結案",
     "roles": [
       "analyst_signer",
       "compliance_reviewer",
       "delivery_operator",
+      "delivery_supervisor",
       "finance_operator",
       "finance_checker"
     ],
     "auth": "staff",
     "status": 200,
     "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/security-incidents",
+    "operation_id": "list_security_incidents",
+    "request": null,
+    "response": "SecurityIncidentInbox",
+    "summary": "列出可查的資安事件",
+    "roles": [
+      "platform_admin",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/security-incidents/{incident_id}",
+    "operation_id": "get_security_incident",
+    "request": null,
+    "response": "SecurityIncident",
+    "summary": "查詢單一資安事件現況與可用操作",
+    "roles": [
+      "platform_admin",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/operations/security-incidents/{incident_id}/actions",
+    "operation_id": "act_on_security_incident",
+    "request": "SecurityIncidentAction",
+    "response": "SecurityIncidentReceipt",
+    "summary": "對資安事件記錄一項受控操作",
+    "roles": [
+      "platform_admin",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/security-incidents/{incident_id}/investigation",
+    "operation_id": "get_security_incident_investigation",
+    "request": null,
+    "response": "SecurityIncidentInvestigation",
+    "summary": "查閱受限的資安調查歷程",
+    "roles": [
+      "platform_admin",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/security-incidents/{incident_id}/notices/{operation_id}",
+    "operation_id": "get_security_incident_approved_notice",
+    "request": null,
+    "response": "SecurityIncidentApprovedNotice",
+    "summary": "查詢核定通知的內容摘要",
+    "roles": [
+      "compliance_supervisor",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/privacy-requests",
+    "operation_id": "list_privacy_requests",
+    "request": null,
+    "response": "PrivacyRequestInbox",
+    "summary": "列出可查的個資權利請求",
+    "roles": [
+      "cms_operator",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/privacy-requests/{request_id}",
+    "operation_id": "get_privacy_request",
+    "request": null,
+    "response": "PrivacyRequest",
+    "summary": "查詢單一個資權利請求現況與可用操作",
+    "roles": [
+      "cms_operator",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/operations/privacy-requests/{request_id}/actions",
+    "operation_id": "act_on_privacy_request",
+    "request": "PrivacyRequestAction",
+    "response": "PrivacyRequestReceipt",
+    "summary": "對個資權利請求記錄一項受控操作",
+    "roles": [
+      "cms_operator",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/privacy-requests/{request_id}/case",
+    "operation_id": "get_privacy_request_case_view",
+    "request": null,
+    "response": "PrivacyRequestCase",
+    "summary": "客服查閱可對客說明的處理結果與待補項目",
+    "roles": [
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/vendor-engagements",
+    "operation_id": "list_vendor_engagements",
+    "request": null,
+    "response": "VendorEngagementInbox",
+    "summary": "列出可查的供應商服務案",
+    "roles": [
+      "contract_operator",
+      "contract_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/vendor-engagements/{engagement_id}",
+    "operation_id": "get_vendor_engagement",
+    "request": null,
+    "response": "VendorEngagement",
+    "summary": "查詢單一供應商服務案現況與可用操作",
+    "roles": [
+      "contract_operator",
+      "contract_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/operations/vendor-engagements/{engagement_id}/actions",
+    "operation_id": "act_on_vendor_engagement",
+    "request": "VendorEngagementAction",
+    "response": "VendorEngagementReceipt",
+    "summary": "對供應商服務案記錄一項受控操作",
+    "roles": [
+      "contract_operator",
+      "contract_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/vendor-engagements/{engagement_id}/eligible",
+    "operation_id": "get_vendor_eligibility",
+    "request": null,
+    "response": "VendorEligibility",
+    "summary": "查核本版當下是否可取用資料",
+    "roles": [
+      "contract_operator",
+      "contract_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/recovery-drills",
+    "operation_id": "list_recovery_drills",
+    "request": null,
+    "response": "RecoveryDrillBoard",
+    "summary": "列出可查的隔離復原演練",
+    "roles": [
+      "platform_admin",
+      "compliance_supervisor",
+      "finance_checker",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/recovery-drills/{drill_id}",
+    "operation_id": "get_recovery_drill",
+    "request": null,
+    "response": "RecoveryDrill",
+    "summary": "查詢單一隔離復原演練現況與可用操作",
+    "roles": [
+      "platform_admin",
+      "compliance_supervisor",
+      "finance_checker",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/operations/recovery-drills/{drill_id}/actions",
+    "operation_id": "act_on_recovery_drill",
+    "request": "RecoveryDrillAction",
+    "response": "RecoveryDrillReceipt",
+    "summary": "對隔離復原演練記錄一項受控操作",
+    "roles": [
+      "platform_admin",
+      "compliance_supervisor",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
     "emits": null
   },
   {

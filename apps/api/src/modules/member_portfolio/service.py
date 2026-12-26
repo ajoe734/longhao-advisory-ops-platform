@@ -28,6 +28,8 @@ EVENT = "member_portfolio.changed"
 SET_AUTHORIZATION = "set_member_portfolio_authorization"
 BIND_SOURCE = "bind_member_portfolio_source"
 REPORT_ADOPTION = "report_member_portfolio_adoption"
+# The consent still covers the bound source. Staff may see which source it is; only `active` may use it.
+SOURCE_COVERED = frozenset({"source_stale", "active"})
 _NO_PROFILE_VERSION = object()
 
 
@@ -99,27 +101,30 @@ class MemberPortfolioService:
             and service.valid_until > datetime.now(timezone.utc)
         )
 
-    def _visible(self, principal: Principal, service: MemberService, state: Mapping[str, Any]) -> bool:
-        if self._member(principal):
-            return (
-                self.eligibility.customer_for(principal.tenant_id, principal.actor_id) == service.customer_id
-                and self._service_effective(service)
-            )
-        if self._staff(principal, SUPERVISOR):
-            return True
+    def _visible_status(self, principal: Principal, service: MemberService, state: Mapping[str, Any]) -> str | None:
+        """The status this reader may see, or None. Visibility and status answer from one Profile version.
+        Seeing the workspace is not using the source: decisions, reports and writes still need a binding."""
+        member, supervisor = self._member(principal), self._staff(principal, SUPERVISOR)
         portfolio = state["portfolio"]
-        return (
-            portfolio is not None and portfolio["advisor_id"] == str(principal.actor_id)
-            and self._binding(principal.tenant_id, service, state) is not None
-        )
+        if member:
+            related = self.eligibility.customer_for(principal.tenant_id, principal.actor_id) == service.customer_id
+        else:
+            related = supervisor or (portfolio is not None and portfolio["advisor_id"] == str(principal.actor_id))
+        if not related:
+            return None
+        status = self._status(service, state, self.eligibility.profile_version(principal.tenant_id, service.customer_id))
+        if member:
+            return status if status != "service_inactive" else None
+        return status if supervisor or status in SOURCE_COVERED else None
 
-    def _record(self, principal: Principal, contract_id: UUID) -> tuple[MemberService, int, dict]:
+    def _record(self, principal: Principal, contract_id: UUID) -> tuple[MemberService, int, dict, str]:
         self._authorize_reader(principal)
         service = self.eligibility.contract(principal.tenant_id, contract_id)
         version, state = self._read(principal.tenant_id, contract_id)
-        if service is None or not self._visible(principal, service, state):
+        status = self._visible_status(principal, service, state) if service is not None else None
+        if status is None:
             raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
-        return service, version, state
+        return service, version, state, status
 
     def _status(self, service: MemberService, state: Mapping[str, Any], profile_version: int | None) -> str:
         """The only judgement of whether the source may be used. `source_stale` means that
@@ -193,8 +198,9 @@ class MemberPortfolioService:
             if cursor is not None and service.contract_id <= cursor:
                 continue
             version, state = self._read(principal.tenant_id, service.contract_id)
-            if self._visible(principal, service, state):
-                rows.append(self._summary(principal.tenant_id, service, version, state))
+            status = self._visible_status(principal, service, state)
+            if status is not None:
+                rows.append(self._summary(principal.tenant_id, service, version, state, status))
                 if len(rows) > limit:
                     break
         return {"items": rows[:limit], "next_cursor": rows[limit - 1]["contract_id"] if len(rows) > limit else None}
@@ -227,9 +233,9 @@ class MemberPortfolioService:
             "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256,
         }
 
-    def _summary(self, tenant_id: UUID, service: MemberService, version: int, state: Mapping[str, Any]) -> dict:
+    @staticmethod
+    def _summary(tenant_id: UUID, service: MemberService, version: int, state: Mapping[str, Any], status: str) -> dict:
         portfolio = state["portfolio"]
-        status = self._status(service, state, self.eligibility.profile_version(tenant_id, service.customer_id))
         return {
             "contract_id": str(service.contract_id), "customer_id": str(service.customer_id),
             "member_portfolio_ref": str(portfolio_ref(tenant_id, service.contract_id)) if portfolio else None,
@@ -237,17 +243,17 @@ class MemberPortfolioService:
         }
 
     def detail(self, principal: Principal, contract_id: UUID) -> dict:
-        service, version, state = self._record(principal, contract_id)
-        summary = self._summary(principal.tenant_id, service, version, state)
+        service, version, state, status = self._record(principal, contract_id)
+        summary = self._summary(principal.tenant_id, service, version, state, status)
         authorization = self._authorization(state)
         member = self._member(principal)
-        binding = self._active_binding(principal.tenant_id, service, state) if summary["status"] == "active" else None
+        binding = self._active_binding(principal.tenant_id, service, state) if status == "active" else None
         # Staff also see which source expired and when. Every use of it still requires `binding`.
-        source_shown = member or summary["status"] in {"source_stale", "active"}
+        source_shown = member or status in SOURCE_COVERED
         allowed_actions = []
         if member and (service.entitlement_id is not None or authorization is not None):
             allowed_actions.append(SET_AUTHORIZATION)
-        if self._staff(principal, SUPERVISOR) and summary["status"] in {"source_required", "source_stale", "active"}:
+        if self._staff(principal, SUPERVISOR) and status in {"source_required", *SOURCE_COVERED}:
             allowed_actions.append(BIND_SOURCE)
         if member and binding and principal.actor_id == binding.member_id and REPORTING in authorization["scopes"]:
             allowed_actions.append(REPORT_ADOPTION)
@@ -397,7 +403,7 @@ class MemberPortfolioService:
     def _execution_context(
         self, principal: Principal, contract_id: UUID, decision_id: UUID, *, confirm_fresh: bool = False,
     ) -> tuple[ExecutionTarget, int, dict]:
-        service, version, state = self._record(principal, contract_id)
+        service, version, state, _ = self._record(principal, contract_id)
         binding = self._binding(principal.tenant_id, service, state)
         if (
             binding is None or binding.contract_id != contract_id
