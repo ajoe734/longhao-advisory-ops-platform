@@ -220,14 +220,6 @@ def cluster(request, capsys):
         pytest.skip("multi-connection PostgreSQL requires the authorized hosted workflow")
     assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert os.environ.get("GITHUB_JOB") == "contracts-and-documentation"
-    yield from hosted_recovery_cluster(request, capsys)
-
-
-def hosted_recovery_cluster(request, capsys):
-    """Shared disposable schema. Individual suites retain their own hosted job gates."""
-    assert os.environ.get("GITHUB_ACTIONS") == "true"
-    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    assert os.environ.get("GITHUB_JOB") in ("contracts-and-documentation", "database-runtime-and-isolation")
     pg, env, root, data = request.getfixturevalue("engine")
     ctl = [pg / "pg_ctl", "-D", data, "-w"]
     subprocess.run([*ctl, "start", "-l", Path(root) / "log", "-o", f"-h '' -k {root}"], env=env, check=True)
