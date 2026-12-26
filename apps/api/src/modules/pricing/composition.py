@@ -15,7 +15,7 @@ from longhao_platform.types import PlatformError, utc_now
 from .assessment_http import create_assessment_router
 from .assessment_service import AssessmentAuthority, AssessmentService, AssessmentSource
 from .commands import QuoteAuthority, QuoteCommands
-from .http import create_quote_router
+from .http import create_plan_router, create_quote_router
 from .repository import QuoteRepository
 
 
@@ -43,6 +43,7 @@ def _require(port: object, code: str, *methods: str) -> None:
 def compose_pricing(
     runtime: PlatformRuntime, *, quote_authority: QuoteAuthority, quote_repository: QuoteRepository,
     assessment_authority: AssessmentAuthority, assessment_source: AssessmentSource,
+    plan_repository=None, plan_authority=None,
     clock: Callable[[], datetime] = utc_now, application_progress=None, delivery=None,
 ) -> PricingServices:
     """Install both sets of routes once. Never probe sources or select storage at startup."""
@@ -65,6 +66,10 @@ def compose_pricing(
     router = APIRouter()
     router.include_router(quotes)
     router.include_router(assessments)
+    if plan_repository is not None or plan_authority is not None:
+        _require(plan_repository, "PLAN_PERSISTENCE_UNAVAILABLE", "read", "write")
+        _require(plan_authority, "PLAN_AUTHORITY_UNAVAILABLE", "allowed", "decision", "content", "availability")
+        router.include_router(create_plan_router(auth, plan_repository, plan_authority, clock))
 
     # PlatformRuntime only detects identical router objects. Reserve the runtime
     # before calling the host so concurrent or recursive installs cannot win twice.

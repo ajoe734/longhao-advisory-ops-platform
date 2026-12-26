@@ -90,7 +90,6 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
         except Exception:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE") from None
 
-    @router.post("/{opportunity_id}/assessment", operation_id="save_pricing_assessment")
     @router.get("/{opportunity_id}/assessment", operation_id="read_pricing_assessment")
     async def read(request: Request, opportunity_id: str):
         if len(request.headers.getlist("authorization")) > 1:
@@ -138,4 +137,6 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
 
         return await run_in_threadpool(resolve)
 
+    if service and service.writable:
+        router.add_api_route("/{opportunity_id}/assessment", read, methods=["POST"], operation_id="save_pricing_assessment")
     return router

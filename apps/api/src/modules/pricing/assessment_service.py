@@ -92,6 +92,10 @@ class AssessmentService:
         self._authority = authority
         self._source = source
 
+    @property
+    def writable(self):
+        return self._repository is not None
+
     def _current(self, actor: Principal, case_id: UUID) -> AssessmentGrant:
         if self._authority is None:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
