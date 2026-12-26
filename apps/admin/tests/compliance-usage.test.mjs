@@ -464,8 +464,33 @@ test("S18.2 an event use without its session and speakers cannot be confirmed", 
   assert.equal(checker.button("確認實際使用：活動現場／hall-b"), undefined);
 });
 
-// Same mounted HTTP application as the DOM suite, with the built HTML, CSS and JS.
-// The browser has no direct network access. Only hosted Chrome or an acceptance host runs this case.
+test("S18.2 直接進入實際使用、依場次篩選並帶同一份素材回到審查", async t => {
+  const item = await approved();
+  await used(item, "in-review", 125);
+  const maker = await login(t, "marketing");
+  await maker.until(() => maker.button("廣告與活動素材"));
+  assert.ok(maker.button("實際使用與撤回"), "法遵工作區缺少實際使用入口");
+  await maker.press("實際使用與撤回");
+  await maker.seen("選取素材以核對通路、活動及撤回結果");
+  await maker.open(item.title);
+  const reviewPane = maker.find(usage);
+  const record = maker.button("記錄 v1 合成使用").form;
+  assert.equal(reviewPane.compareDocumentPosition(record) & maker.window.Node.DOCUMENT_POSITION_FOLLOWING, 4);
+  record.elements.namedItem("placement").value = "保留未送出位置";
+  const filter = reviewPane.querySelector('select[aria-label="使用紀錄篩選"]');
+  assert.ok(filter);
+  filter.value = "activity";
+  filter.dispatchEvent(new maker.window.Event("change", { bubbles: true }));
+  await maker.seen("此篩選沒有符合的使用紀錄", usage);
+  assert.equal(reviewPane.querySelector("[data-use]").hidden, true);
+  await maker.press("廣告與活動素材");
+  await maker.until(() => !reviewPane.querySelector("[data-use]").hidden);
+  assert.equal(maker.button("記錄 v1 合成使用").form.elements.namedItem("placement").value, "保留未送出位置");
+  assert.equal(maker.button(new RegExp("^" + item.title + " ·")).getAttribute("aria-pressed"), "true");
+  assert.equal(maker.find(usage), reviewPane);
+  assert.deepEqual(maker.writes, []);
+});
+
 test("S18.1 missing preview blocks approval until reload and future approval grants no use", async t => {
   const item = await submitted({ valid_from: "2099-01-01T00:00:00Z" });
   const checker = await login(t, "compliance-reviewer");
@@ -489,6 +514,7 @@ test("S18.1 missing preview blocks approval until reload and future approval gra
   assert.deepEqual(maker.writes, []);
 });
 
+// Built HTML, CSS and JS with the same in-process HTTP application as the DOM suite.
 test("UC-18 · 1440×900 繁中 · 核准範圍、權限、撤回未知及原鍵恢復、制度核定", {
   skip: process.env.GITHUB_ACTIONS === "true" || process.env.COMPLIANCE_SCREENSHOTS
     ? false : "needs hosted Chrome or Windows acceptance",
@@ -555,6 +581,7 @@ test("UC-18 · 1440×900 繁中 · 核准範圍、權限、撤回未知及原鍵
   await send("compliance-supervisor", item.path + "/decisions", { ...exact(item.view.versions[0]), decision: "withdraw",
     reason: "合成撤回", evidence_asset_id: await upload("compliance-supervisor", fresh("合成證據")) }, item.view.version);
   await open("marketing");
+  await button("實際使用與撤回").click();
   const stop = button("發起止用：網站／screen-18");
   await stop.locator("xpath=ancestor::form").locator('[name="reason"]').fill("合成停止曝光");
   await stop.click();

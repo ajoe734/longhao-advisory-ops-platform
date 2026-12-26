@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import {
   audiences, channels, claimKinds, ComplianceApi, denied, documents, findingCategories, performanceBases, periods, purposes,
   retainsMaterialRevision, services, states, target,
@@ -404,20 +404,22 @@ function MaterialDetail({ commands, material, canCreate }: {
   </section>;
 }
 
-function Selected({ api, id, canCreate, refresh, restrict }: {
-  api: ComplianceApi; id: string; canCreate: boolean; refresh: () => void; restrict: () => void;
+function Selected({ api, id, canCreate, usageFirst, refresh, restrict }: {
+  api: ComplianceApi; id: string; canCreate: boolean; usageFirst: boolean; refresh: () => void; restrict: () => void;
 }) {
   const { commands, current, panel, reload } = useCommands<Material>(api, `/materials/${id}`, {
     onSaved: refresh, onDenied: restrict,
   });
-  return <>
+  // Keep both editors mounted when the operator changes views on the same material.
+  const detail = <Fragment key="material">
     {panel}{current && <MaterialDetail key={current.version} commands={commands} material={current} canCreate={canCreate} />}
-    <Usage api={api} material={{ id, version: current?.version }} restrict={restrict} changed={() => {
-      refresh();
-      // A material command still in flight settles against this new version by itself.
-      if (commands.attempt?.kind !== "pending") reload();
-    }} />
-  </>;
+  </Fragment>;
+  const usage = <Usage key="usage" api={api} focused={usageFirst} material={{ id, version: current?.version }} restrict={restrict} changed={() => {
+    refresh();
+    // A material command still in flight settles against this new version by itself.
+    if (commands.attempt?.kind !== "pending") reload();
+  }} />;
+  return usageFirst ? [usage, detail] : [detail, usage];
 }
 
 function CreateMaterial({ api, restrict, saved }: {
@@ -476,7 +478,7 @@ function queueApproval(row: QueueView["items"][number]) {
   return ` · 核准 v${row.effective_revision} · ${status}`;
 }
 
-export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: boolean }) {
+export function Materials({ api, canCreate, usageFirst }: { api: ComplianceApi; canCreate: boolean; usageFirst: boolean }) {
   const [queue, setQueue] = useState<QueueView>();
   const nextCursor = queue?.next_cursor;
   const [selected, setSelected] = useState<string>();
@@ -526,7 +528,8 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
   </>;
   return <>
     <section className="panel">
-      <h3>素材與使用證據</h3>
+      <h3>{usageFirst ? "通路與活動查詢" : "素材與使用證據"}</h3>
+      {usageFirst && !selected && <p>選取素材以核對通路、活動及撤回結果。</p>}
       <button type="button" onClick={reload}>重新載入</button>
       {canCreate && queue && <CreateMaterial api={api} restrict={restrict}
         saved={next => { if (select(next.id)) setReloadId(n => n + 1); refresh(); }} />}
@@ -548,6 +551,6 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
       {nextCursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(nextCursor); }}>下一頁</button>}
     </section>
     {selected && <Selected key={`${selected}:${reloadId}`} api={api} id={selected}
-      canCreate={canCreate} refresh={refresh} restrict={restrict} />}
+      canCreate={canCreate} usageFirst={usageFirst} refresh={refresh} restrict={restrict} />}
   </>;
 }

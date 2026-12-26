@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   audiences, channels, ComplianceApi, purposes,
   type Material, type Metrics, type Observation, type ReviewedUse, type UsageCase, type UsageOperation, type UsageReview, type UsageTarget,
@@ -195,11 +195,11 @@ function Case({ commands, view, item }: Command & { item: UsageCase }) {
   </details>;
 }
 
-function UseRow({ commands, view, use }: Command & { use: ReviewedUse }) {
+function UseRow({ commands, view, use, hidden }: Command & { use: ReviewedUse; hidden: boolean }) {
   const { api } = commands;
   const { activity } = use;
   const subject = `使用 ${use.placement_ref}`;
-  return <details data-use={use.content_status}>
+  return <details data-use={use.content_status} hidden={hidden}>
     <summary>v{use.revision} · {place(use)} · {contentStatus[use.content_status]} · {use.confirmation ? "已確認" : "未確認"} · {use.used_at}</summary>
     <p>登錄 {use.actor_id} · 使用證據 <Asset evidence={use.evidence} /> · 登錄成本 {money(use.cost_twd_cents)}</p>
     {activity && <>
@@ -239,9 +239,12 @@ function UseRow({ commands, view, use }: Command & { use: ReviewedUse }) {
   </details>;
 }
 
-export function Usage({ api, material, changed, restrict }: {
-  api: ComplianceApi; material: Pick<Material, "id"> & { version?: number }; changed: () => void; restrict: () => void;
+export function Usage({ api, material, focused, changed, restrict }: {
+  api: ComplianceApi; material: Pick<Material, "id"> & { version?: number }; focused: boolean; changed: () => void; restrict: () => void;
 }) {
+  const [filter, setFilter] = useState("all");
+  const visible = (use: ReviewedUse) => !focused || filter === "all"
+    || (filter === "activity" ? !!use.activity || use.channel === "event" : use.content_status === filter);
   const { commands, current: view, panel, reload, failed } = useCommands<UsageReview>(api, reviewPath(material.id), {
     onSaved: changed, onDenied: restrict,
   });
@@ -262,8 +265,16 @@ export function Usage({ api, material, changed, restrict }: {
       {view.new_use_blocked && <p role="alert">尚有未結的止用案件，暫停新增使用。內部撤回不等於通路已停止，請逐通路確認。</p>}
       {view.deviations.slice().reverse().map(item => <Case key={item.id} commands={commands} view={view} item={item} />)}
       <h4>通路實際使用</h4>
+      {focused && view.uses.length > 0 && <label>使用紀錄篩選{" "}
+        <select aria-label="使用紀錄篩選" value={filter} onChange={event => setFilter(event.target.value)}>
+          <option value="all">全部使用</option>
+          <option value="activity">活動場次</option>
+          {Object.entries(contentStatus).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+      </label>}
+      {view.uses.length > 0 && !view.uses.some(visible) && <p role="status">此篩選沒有符合的使用紀錄。</p>}
       {view.uses.length === 0 ? <p>已成功讀取，目前沒有使用紀錄。</p> : view.uses.slice().reverse().map(use =>
-        <UseRow key={use.id} commands={commands} view={view} use={use} />)}
+        <UseRow key={use.id} commands={commands} view={view} use={use} hidden={!visible(use)} />)}
       <h4>內容相符使用的來源與成本</h4>
       {view.uses.some(item => item.activity) && <p>以下統計依登錄成本計算，活動實支以各筆財會分攤憑證為準。</p>}
       {view.matched_metrics_by_source.length ? <SourceMetrics rows={view.matched_metrics_by_source} /> : <p>尚無內容相符的使用可計算。</p>}
