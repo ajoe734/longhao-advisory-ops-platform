@@ -244,10 +244,14 @@ test("without capacity nothing can be accepted, and a later start needs the cust
   assert.ok(submitButton(ui).disabled, "consent evidence is missing");
   ui.type("客戶同意新起始的證據 ID", uuid(62));
   await until(() => !submitButton(ui).disabled, "consented later start");
+  ui.type("約定服務起始", "2027-02-02T09:00");
+  await until(() => submitButton(ui).disabled && !ui.field("客戶同意新起始的證據 ID").value, "date change clears consent");
+  ui.type("客戶同意新起始的證據 ID", uuid(63));
+  await until(() => !submitButton(ui).disabled, "new date consent");
   submitButton(ui).click();
   await until(() => ui.posts.length === 1, "acceptance");
   assert.equal(ui.posts[0].body.service_capacity, "later_start");
-  assert.equal(ui.posts[0].body.start_consent_evidence_id, uuid(62));
+  assert.equal(ui.posts[0].body.start_consent_evidence_id, uuid(63));
 });
 
 test("a return names what to correct and by whom, and a refusal follows the original payment", async t => {
@@ -609,12 +613,16 @@ test("a renewal is blocked on overlap, gap or a new price without consent, and c
   await until(() => ui.button("確認變更").disabled, "consent again");
   ui.type("客戶同意證據 ID", uuid(60));
   await until(() => !ui.button("確認變更").disabled, "consented renewal");
+  ui.type("固定費用", "41000.00");
+  await until(() => ui.button("確認變更").disabled && !ui.field("客戶同意證據 ID").value, "price change clears consent");
+  ui.type("客戶同意證據 ID", uuid(61));
+  await until(() => !ui.button("確認變更").disabled, "new price consent");
   ui.button("確認變更").click();
   await until(() => ui.posts.length === 1, "amendment");
   assert.equal(ui.posts[0].etag, '"2"');
   assert.deepEqual(ui.posts[0].body, {
-    amendment_type: "renewal", new_package_version_id: uuid(6), effective_at: end, customer_consent_evidence_id: uuid(60),
-    service_selections: [{ ...contract.service_selections[0], quoted_price: { currency: "TWD", amount: "40000.00" } }],
+    amendment_type: "renewal", new_package_version_id: uuid(6), effective_at: end, customer_consent_evidence_id: uuid(61),
+    service_selections: [{ ...contract.service_selections[0], quoted_price: { currency: "TWD", amount: "41000.00" } }],
   });
 });
 

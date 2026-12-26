@@ -715,7 +715,7 @@ class ContractsEntitlementsService:
         if not self.evidence.exists(tenant_id, evidence_id):
             raise ValidationError("customer consent evidence does not exist", code="evidence_not_found", field_name=field)
         if not self.evidence.confirms(tenant_id, evidence_id, customer_id, digest):
-            raise ValidationError("customer consent does not match these terms", code="customer_consent_mismatch", field_name=field)
+            raise ValidationError("客戶同意證據與本次申辦或契約條件不符，未儲存。請核對本人同意的版本與日期。", code="customer_consent_mismatch", field_name=field)
         return digest
 
     def _decision_terms(self, tenant_id: str, application_id: str, body: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -902,7 +902,7 @@ class ContractsEntitlementsService:
             guard = self.subscription_renewal_guard
             if (new_package_version_id != contract.package_version_id or new_package.effective_from > now
                     or not (guard(contract, selections) if guard else selections == contract.service_selections)):
-                raise ConflictError("renewal must match the current approved terms", code="subscription_terms_unavailable")
+                raise ConflictError("續約條件與目前核定方案不符或無法確認，未儲存。請重新核對方案與固定費用。", code="subscription_terms_unavailable")
             for predecessor, selection in extensions:
                 starts_at = predecessor.ends_at
                 ends_at = self._billing_period_end(starts_at, selection["billing_interval"])

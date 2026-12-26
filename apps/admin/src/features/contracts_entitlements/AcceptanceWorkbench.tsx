@@ -195,7 +195,7 @@ export function AcceptanceWorkbench({ state, gates, applicationStatus, review, h
           {resign ? <p role="alert">原簽署已退回補正，客戶重新簽署前無法承接；仍可退回補正或不承接。</p>
             : !allGatesPass && <p role="alert">尚有必要審查未通過，無法承接；仍可退回補正或不承接。</p>}
           <label>約定服務起始（臺北時間{capacity === "later_start" ? "" : "，留空為承接時"}）
-            <input type="datetime-local" readOnly={locked} required={capacity === "later_start"} value={startsAt} onChange={event => setStartsAt(event.target.value)} /></label>
+            <input type="datetime-local" readOnly={locked} required={capacity === "later_start"} value={startsAt} onChange={event => { setStartsAt(event.target.value); setConsentId(""); }} /></label>
           {capacity === "later_start" && <label>客戶同意新起始的證據 ID
             <input readOnly={locked} required value={consentId} onChange={event => setConsentId(event.target.value)} /></label>}
         </>}

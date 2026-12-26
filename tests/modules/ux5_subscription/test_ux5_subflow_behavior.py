@@ -2182,6 +2182,8 @@ def test_uc04_c_n01_retry_whose_own_result_is_unknown_needs_new_evidence(harness
     assert harness.call("contract-operator", "POST", path, reason).body["legendflow"]["state"] == "unknown"
     refused = harness.call("contract-operator", "POST", path, reason, expect=(409,))
     assert refused.body["code"] == "activation_result_unknown"
+    provider.not_executed[harness.world.tenant_id, app_id, (ent_id,)] = "synthetic-legendflow:not-executed-01"
+    assert harness.call("contract-operator", "POST", path, reason, expect=(409,)).body["code"] == "activation_result_unknown"
 
 
 def test_uc04_c_e02_retry_is_refused_once_the_contract_has_ended(harness):
@@ -2950,8 +2952,12 @@ def test_review_r1_old_unknown_cannot_resend_or_acknowledge_the_next_period(harn
     key = f"new-period-{uuid4()}"
     assert h.call("contract-operator", "POST", retry, reason, key=key, expect=(409,)).body["code"] == "activation_result_unknown"
     provider.acknowledge(tenant, app, old, ("model-a",))
+    # Even a provider returning a genuine old receipt for the new lookup cannot clear the blocker.
+    provider.receipts[tenant, app, active] = provider.receipts[tenant, app, old]
     h.world.tick()
     assert h.call("member-a", "GET", path).body["legendflow"] == {"state": "unknown", "receipt": None}
+    assert h.call("contract-operator", "POST", retry, reason, key=key, expect=(409,)).body["code"] == "activation_result_unknown"
+    del provider.receipts[tenant, app, active]
     provider.not_executed[tenant, app, active] = "not-executed-new"
     provider.mode = "acknowledged"
     recovered = h.call("contract-operator", "POST", retry, reason, key=key)

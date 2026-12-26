@@ -37,6 +37,14 @@ export function ContractChangePanel({ contract, entitlements, refund, busy, erro
   const [start, setStart] = useState("");
   const [amount, setAmount] = useState(price);
   const [consent, setConsent] = useState("");
+  const changeStart = (value: string) => {
+    if (value !== start) setConsent("");
+    setStart(value);
+  };
+  const changeAmount = (value: string) => {
+    if (value !== amount) setConsent("");
+    setAmount(value);
+  };
   const [requested, setRequested] = useState("");
   const [end, setEnd] = useState("");
   const [reason, setReason] = useState("");
@@ -84,14 +92,15 @@ export function ContractChangePanel({ contract, entitlements, refund, busy, erro
     }}>
       {current && <p>目前期間至 {taipeiTime(current.service_period_end)}；目前固定費用 {price ? `${price} ${current.untaxed_service_amount.currency}` : "多項服務，請分別由新申辦處理"}</p>}
       <label>新期間起始（臺北時間）
-        <input type="datetime-local" required value={start && taipeiInput(start)} onChange={event => setStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
-      <button type="button" disabled={!current || busy} onClick={() => current && setStart(current.service_period_end)}>接續目前期間</button>
-      <label>固定費用<input required inputMode="decimal" value={amount} onChange={event => setAmount(event.target.value)} /></label>
+        <input type="datetime-local" required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
+      <button type="button" disabled={!current || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>
+      <label>固定費用<input required inputMode="decimal" value={amount} onChange={event => changeAmount(event.target.value)} /></label>
       <label>客戶同意證據 ID<input value={consent} required={priceChanged} onChange={event => setConsent(event.target.value)} /></label>
+      {priceChanged && <p>固定費用須符合公司核定方案。變更費用或起始時間後，請核對客戶同意的新版證據。</p>}
       {difference < 0 && <p role="alert">與目前期間重疊 {Math.abs(difference).toFixed(1)} 天，會重複收費。請修正起始日或接續目前期間。</p>}
       {difference > 0 && <p role="alert">與目前期間相隔 {difference.toFixed(1)} 天沒有服務。請修正起始日或接續目前期間。</p>}
       {priceChanged && !consent.trim() && <p role="status">等待客戶同意：新價尚未生效，原有效服務繼續。請客戶在網站確認新版後填入同意證據。
-        <button type="button" onClick={() => setAmount(price)}>取消新價，維持原條件</button></p>}
+        <button type="button" onClick={() => changeAmount(price)}>取消新價，維持原條件</button></p>}
       <button type="submit" disabled={!canRenew || busy || !start || difference !== 0 || !amount.trim() || (priceChanged && !consent.trim())}>確認變更</button>
     </form>}
 

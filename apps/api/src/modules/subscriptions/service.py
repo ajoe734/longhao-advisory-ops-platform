@@ -140,6 +140,7 @@ class Subscriptions:
         # Current row for publication/analytics readers, referencing the same period record.
         self.sync: dict[tuple[str, str], dict] = {}
         self.sync_retries: dict[tuple[str, str, str], ActivationKey] = {}
+        self.consumed_non_execution: set[tuple[str, str, str]] = set()
         self._lock = RLock()
 
     def _read(self, module: str, read):
@@ -758,8 +759,13 @@ class Subscriptions:
                 raise PlatformError(503, "activation_source_unavailable", "原開通事件暫時無法查詢，尚未重送。", retryable=True) from error
             sync["last_checked_at"] = now
             if receipt is None:
-                if not evidence or evidence == sync.get("not_executed_ref"):
+                if not evidence or not evidence.strip() or (tenant, application_id, evidence) in self.consumed_non_execution:
                     raise PlatformError(409, "activation_result_unknown", "來源尚未確認原開通未執行，請等待查明後再恢復。")
+                # The lookup can cross a period boundary or a termination. Never resend a stale command.
+                contract, entitlements = self._contract_status(record)
+                if self._active_ids(record, contract, entitlements) != active:
+                    raise PlatformError(409, "activation_not_recoverable", "查詢期間權益已變更，請重新載入本期開通結果。")
+                self.consumed_non_execution.add((tenant, application_id, evidence))
                 sync.update(retried_at=now, not_executed_ref=evidence, next_check_at=now + RECHECK_INTERVAL)
                 self._audit_retry(context, contract, correlation, "resent", reason)
                 try:
