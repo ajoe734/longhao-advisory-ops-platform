@@ -263,10 +263,15 @@ class PrototypeReceiptTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {}, clear=True),
-            patch.object(rp.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"v24.24.0\n", b"")),
-            patch.object(rp.subprocess, "Popen", return_value=FakeProc()),
+            # platform.system() on Windows may call subprocess.check_output("ver", text=True).
+            # Keep the binary Node response local to the collector.
+            patch.object(rp, "subprocess", spec=subprocess) as commands,
         ):
+            commands.run.return_value = subprocess.CompletedProcess(["node", "--version"], 0, b"v24.24.0\n", b"")
+            commands.Popen.return_value = FakeProc()
             rc = rp.collect(out_dir, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav", runner_sha=RUNNER_SHA)
+            self.assertEqual(commands.run.call_args.args[0], ["node", "--version"])
+            commands.Popen.assert_called_once()
         self.assertEqual(rc, 1)
         self.assertTrue((out_dir / "prototype-receipt.json").is_file())
         self.assertTrue((out_dir / "prototype.json").is_file())

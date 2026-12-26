@@ -378,8 +378,11 @@ class RemainingReceiptTests(unittest.TestCase):
         with (
             patch.object(ro, "_load_pinned_modules", return_value=(tool_root, FakeInspect, FakeBinding, FakeRunWindows)),
             patch.object(ro, "_run_capture_command", return_value="v24.24.0"),
-            patch.object(ro.subprocess, "Popen", side_effect=lambda cmd, **kw: FakeProc(cmd, **kw)),
+            # Only the collector should see FakeProc. Windows platform discovery
+            # uses the real subprocess module to read the system version.
+            patch.object(ro, "subprocess", spec=subprocess) as commands,
         ):
+            commands.Popen.side_effect = FakeProc
             rc = ro.collect(
                 out_dir,
                 tool_root,

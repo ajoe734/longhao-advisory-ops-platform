@@ -262,3 +262,10 @@ test("validateRemainingBundle rejects missing, duplicate, wrong target, api-only
 
   assert.equal(KNOWN_PRODUCT_FAILURES_AT_M.length, 5);
 });
+
+test("operations.mjs avoids ambiguous main selectors and legacy member-portfolios path", () => {
+  const source = readFileSync(new URL("./operations.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /locator\(["']main(?:\s|"|'|\[)/);
+  assert.doesNotMatch(source, /\/api\/v1\/member-portfolios\/contracts\//);
+  assert.match(source, /\/api\/v1\/member-portfolio-workspaces\/\$\{priv\.contract\}\/authorization/);
+});
