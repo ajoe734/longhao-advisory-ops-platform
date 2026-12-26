@@ -7,7 +7,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from adapters.base import DeliveryResult
+from common import apply_worker_unit_env
 from control_plane.runtime import supervisor_runtime as supervisor
+from control_plane.tests.test_task_board_commands import FailedEvidenceBoard
 from orchestrator_test_support import EvidenceOutputIsolation
 
 
@@ -17,6 +20,283 @@ def _ago_iso(**delta) -> str:
     moment = datetime.now(timezone.utc) - timedelta(**delta)
     return moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
+
+class FailedEvidenceDispatchBoard(FailedEvidenceBoard):
+    """Exercise the real queue, admission, worktree and receipts, without launching a provider."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = {"workers": {}}
+        adapter = mock.patch.object(supervisor, "build_adapter")
+        self.deliver = adapter.start().return_value.deliver
+        self.addCleanup(adapter.stop)
+        self.deliver.return_value = DeliveryResult(True, "codex", "codex", "codex", True, False, run_id="r1")
+
+    def dispatch(self):
+        return supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={})
+
+    def events(self):
+        return supervisor.load_event_queue(self.config)
+
+    def restart(self):
+        supervisor.save_runtime_state(self.config, self.state)
+        self.state = supervisor.load_runtime_state(self.config)
+
+    def process(self):
+        return supervisor.process_queue(self.config, self.state, {})
+
+    def dispatch_env(self, run_id, *, evidence=True):
+        self.deliver.return_value.run_id = run_id
+        self.assertTrue(self.dispatch())
+        self.assertTrue(self.process())
+        metadata = self.deliver.call_args.args[0].metadata
+        self.assertEqual(metadata.get("dispatch_access"), "evidence_only" if evidence else None)
+        env = {}
+        apply_worker_unit_env(env, self.config, run_id, metadata)
+        return env
+
+
+class FailedEvidenceRecoveryTests(FailedEvidenceDispatchBoard, unittest.TestCase):
+    def test_same_sha_success_requires_a_fresh_ordinary_approval_worker(self):
+        self.request(actor="Supervisor")
+        old = self.dispatch_env("r1")
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.assertEqual(self.task()["status"], "review")
+        self.assertNotIn("acceptance_review_request", self.task())
+        self.call("approve", "Stale approval", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
+        self.call("reopen", "Stale return", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
+        self.assertFalse(supervisor.apply_worker_reported_block(
+            self.config, self.state["workers"]["r1"], {"blocker": "Stale blocker"}))
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        fresh = self.dispatch_env("r2", evidence=False)
+        self.assertEqual(fresh["ORCH_DISPATCH_CANDIDATE_GENERATION"], self.task()["candidate_generation"])
+        self.call("approve", "Fresh approval", actor="Codex2", REVIEWED_SHA=self.sha, **fresh)
+        self.assertEqual(self.task()["status"], "integrating")
+        self.assertEqual(self.task()["reviewed_sha"], self.sha)
+        self.assertNotIn("r1", self.task()["worker_outcomes"])
+        self.call("reconcile-candidate", actor="Supervisor",
+                  **{**self.ci, "CANDIDATE_CI_STATUS": "success", "MERGE_SHA": self.sha})
+        self.assertEqual(self.task()["status"], "acceptance")
+        self.call("record-acceptance", "Old worker", actor="Codex2", reject=True,
+                  ACCEPTANCE_EVIDENCE_JSON='{"external": "stale"}', **old)
+        self.assertNotIn("acceptance_evidence", self.task())
+
+
+class FailedEvidenceDispatchTests(FailedEvidenceDispatchBoard, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.call("blocker", "Await assessment", "Codex2")
+        self.request(actor="Supervisor")
+
+    def test_only_the_bound_worker_can_record_its_own_findings(self):
+        env = self.dispatch_env("r1")
+        task = self.task()
+        request_id = task["acceptance_review_request"]["request_id"]
+        args = ("decline-acceptance-review", request_id, "Findings")
+        env["ACCEPTANCE_REVIEW_SNAPSHOT_JSON"] = json.dumps(self.snapshot)
+        for change in ({"ORCH_DISPATCH_CANDIDATE_GENERATION": task["candidate_generation"]},
+                       {"ORCH_DISPATCH_AGENT": "Codex"}, {"ORCH_DISPATCH_ROLE": "owner"},
+                       {"ORCH_DISPATCH_CANDIDATE_SHA": self.product}, {"ORCH_DISPATCH_TASK_ID": "PRODUCT"},
+                       {"ORCH_RUN_ID": ""}):
+            with self.subTest(change=change):
+                self.call(*args, actor="Codex2", reject=True, **{**env, **change})
+        self.call(*args, actor="Codex", reject=True, **env)
+        self.call("note", "Do not overwrite blocker", actor="Codex2", reject=True, **env)
+        self.call(*args, actor="Codex2", **env)
+        self.assertEqual(self.task()["worker_outcomes"]["r1"]["candidate_generation"], task["candidate_generation"])
+
+    def test_same_sha_success_cannot_let_the_evidence_worker_reopen_the_blocker(self):
+        old = self.dispatch_env("r1")
+        blockers = self.board()["blockers"]
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.assertNotIn("acceptance_review_request", self.task())
+        self.call("reopen", "Stale return", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
+        self.assertEqual(self.task()["status"], "blocked")
+        self.assertEqual(self.board()["blockers"], blockers)
+        self.assertIsNone(self.decision())
+
+    def test_worker_cannot_consume_a_replacement_request_with_its_new_snapshot_and_id(self):
+        old = self.dispatch_env("r1")
+        self.snapshot["ci_run_url"] = "https://github.com/example/project/actions/runs/10/job/11"
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CI_RUN_URL": self.snapshot["ci_run_url"]})
+        self.request(actor="Supervisor")
+        current = self.task()["acceptance_review_request"]
+        args = ("decline-acceptance-review", current["request_id"], "Assessment")
+        snapshot = json.dumps(self.snapshot)
+        self.call(*args, actor="Codex2", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot, reject=True, **old)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.restart()
+        fresh = self.dispatch_env("r2")
+        self.call(*args, actor="Codex2", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot, **fresh)
+        self.assertEqual(self.task()["acceptance_review_request"]["resolved_run_id"], "r2")
+
+    def test_changed_failed_job_rejects_queued_work_across_restart(self):
+        self.assertTrue(self.dispatch())
+        old, = self.events()
+        observation = {**self.ci, "CI_RUN_URL": self.ci["CI_RUN_URL"] + "9"}
+        self.call("reconcile-candidate", actor="Supervisor", **observation)
+        self.restart()
+        self.assertFalse(self.dispatch())
+        self.snapshot["ci_run_url"] = observation["CI_RUN_URL"]
+        self.request(actor="Supervisor")
+        current = self.task()["acceptance_review_request"]
+        self.assertTrue(supervisor.stale_dispatch_skip_message(self.config, old, {"TOOL": self.task()}))
+        self.process()
+        self.deliver.assert_not_called()
+        self.assertTrue(self.dispatch())
+        self.call("reconcile-candidate", actor="Supervisor", **observation)
+        self.restart()
+        self.assertFalse(self.dispatch())
+        self.assertTrue(self.process())
+        self.deliver.assert_called_once()
+        metadata = self.deliver.call_args.args[0].metadata
+        self.assertEqual(metadata["task"]["acceptance_review_request"], current)
+        self.assertEqual(metadata["failed_evidence_snapshot"], self.snapshot)
+
+    def test_no_dispatch_on_open_approval_or_hold_before_or_during_provisioning(self):
+        approvals = Path(self.config["paths"]["approval_queue"])
+        pending = json.dumps({"pending": [{"task_id": "TOOL", "status": "pending"}]})
+        approvals.write_text(pending)
+        self.assertFalse(self.dispatch())
+        approvals.write_text("{}")
+        self.state["dispatch_pauses"] = [{"task_id": "TOOL", "kind": "manual"}]
+        self.assertFalse(self.dispatch())
+        self.state["dispatch_pauses"] = []
+        self.config["agents"]["codex2"]["account"] = "codex"
+        self.assertFalse(self.dispatch())
+        self.config["agents"]["codex2"].pop("account")
+        self.assertTrue(self.dispatch())
+        original = supervisor.ensure_execution_workspace
+
+        def pause(*args):
+            workspace = original(*args)
+            approvals.write_text(pending)
+            return workspace
+
+        with mock.patch.object(supervisor, "ensure_execution_workspace", side_effect=pause):
+            self.process()
+        self.deliver.assert_not_called()
+        self.assertEqual(self.state["queue"]["events"][self.events()[0]["event_id"]]["status"], "waiting_capacity")
+
+    def test_never_preempts_and_does_not_overlap_a_worker_or_suspended_approval(self):
+        busy = {"run_id": "busy", "task_id": "OTHER", "agent_id": "codex2", "status": "running",
+                "request_snapshot": {"reason": "owned_in_progress_dispatch"}}
+        self.state["workers"]["busy"] = busy
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 1}
+        self.assertFalse(supervisor.higher_priority_ready_task_exists(
+            self.config, busy, {"TOOL": self.task()}, state=self.state))
+        self.assertFalse(self.dispatch())
+        busy.update(task_id="TOOL", agent_id="codex")
+        for status in ("running", "retry_backoff", "suspended_approval"):
+            busy.update(status=status)
+            self.assertFalse(self.dispatch())
+        self.assertEqual(self.events(), [])
+
+    def enable_blocked_watcher(self):
+        self.config.update(schema={"tasks_path": "tasks", "handoffs_path": "handoffs", "task_id_field": "id",
+                                   "status_field": "status", "assignee_field": "owner", "reviewer_field": "reviewer"},
+                           events={"enqueue_runtime_events": True, "status_targets": {"blocked": "owner"}})
+
+    def test_watcher_cannot_wake_owner_after_blocked_head_changes(self):
+        self.enable_blocked_watcher()
+        supervisor.run_scan(self.config, self.state, replay=True)
+        event, = self.events()
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_HEAD_SHA": self.product})
+        self.restart()
+        supervisor.run_scan(self.config, self.state, replay=True)
+        self.process()
+        self.deliver.assert_not_called()
+        self.assertFalse(self.dispatch())
+        self.assertFalse(supervisor.start_worker_for_request(
+            self.config, self.state, {}, supervisor.build_request(self.config, event),
+            queue_event_id="replay", attempt_count=2, event_id_for_log=None)[0])
+        self.call("resume-blocked", "in_progress", "Repair now authorized", actor="Supervisor")
+        self.assertTrue(supervisor.stale_dispatch_skip_message(self.config, event, {"TOOL": self.task()}))
+        self.assertTrue(self.dispatch())
+        self.process()
+        self.deliver.assert_called_once()
+        self.assertEqual(self.deliver.call_args.args[0].metadata["dispatch_role"], "owner")
+
+    def test_watcher_replay_cannot_bypass_capacity_dispatch(self):
+        self.enable_blocked_watcher()
+        supervisor.run_scan(self.config, self.state, replay=True)
+        replay, = self.events()
+        self.assertEqual(replay["reason"], "status:blocked")
+        self.process()
+        self.deliver.assert_not_called()
+        self.assertTrue(self.dispatch())
+        self.process()
+        self.restart()
+        supervisor.run_scan(self.config, self.state, replay=True)
+        self.process()
+        self.assertFalse(self.dispatch())
+        self.deliver.assert_called_once()
+        self.assertEqual(self.deliver.call_args.args[0].agent_id, "codex2")
+
+    def test_sync_restart_retry_and_replay_produce_one_assessment(self):
+        self.assertTrue(self.dispatch())
+        event, = self.events()
+        self.assertEqual((event["target_agent"], event["reason"]), ("codex2", "review_ready_dispatch"))
+        before = self.board()
+        for _ in range(3):
+            self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+            self.restart()
+            self.assertFalse(self.dispatch())
+            self.assertEqual(self.events(), [event])
+        self.assertTrue(self.process())
+        self.deliver.assert_called_once()
+        request = self.deliver.call_args.args[0]
+        self.assertIn(self.product, request.message)
+        self.assertIn("decline-acceptance-review", request.message)
+        self.assertNotIn(" approve", request.message)
+        self.assertEqual(request.metadata["dispatch_access"], "evidence_only")
+        self.assertNotIn("dispatch_merge_sha", request.metadata)
+        self.restart()
+        worker = self.state["workers"]["r1"]
+        workspace = Path(worker["workspace_root"])
+        self.assertNotEqual(workspace, self.root)
+        self.assertEqual(self.git("-C", str(workspace), "rev-parse", "HEAD"), self.sha)
+        self.assertEqual(self.git("-C", str(workspace), "branch", "--show-current"), "")
+        self.assertFalse(self.dispatch())
+        self.assertFalse(self.process())
+        env = {}
+        apply_worker_unit_env(env, self.config, "r1", request.metadata)
+        request_id = self.task()["acceptance_review_request"]["request_id"]
+        args = ("decline-acceptance-review", request_id, "Assertion failed. Keep the evidence and gate.")
+        env.update(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot))
+        self.call(*args, actor="Codex2", **env)
+        self.call(*args, actor="Codex2", reject=True, **env)
+        task = self.task()
+        self.assertTrue(supervisor.worker_matches_current_assignment(self.config, worker, {"TOOL": task}))
+        for field in ("role", "agent", "command", "candidate_sha", "candidate_generation"):
+            with self.subTest(field=field), mock.patch.dict(task["worker_outcomes"]["r1"], {field: "stale"}):
+                self.assertFalse(supervisor.worker_matches_current_assignment(self.config, worker, {"TOOL": task}))
+        expected = supervisor.worker_expected_completion_statuses(self.config, worker, task)
+        self.assertIn("blocked", expected)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.assertFalse(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.assertEqual(worker["status"], "completed")
+        self.assertEqual(worker["terminal_outcome"], "advanced")
+        self.assertEqual(self.state["queue"]["events"][event["event_id"]]["status"], "completed")
+        self.restart()
+        self.request(reject=True)
+        self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+        self.assertFalse(self.dispatch())
+        self.assertTrue(supervisor.stale_dispatch_skip_message(self.config, event, {"TOOL": self.task()}))
+        self.assertFalse(supervisor.start_worker_for_request(
+            self.config, self.state, {}, request, queue_event_id="replay",
+            attempt_count=2, event_id_for_log=None)[0])
+        self.deliver.assert_called_once()
+        self.assertEqual(before["blockers"], self.board()["blockers"])
+        self.assertEqual(self.board()["handoffs"], before["handoffs"])
+        after = self.task()
+        self.assertEqual(after.pop("worker_outcomes")["r1"]["command"], args[0])
+        self.assertEqual(after.pop("acceptance_review_request")["resolution"], args[-1])
+        before["tasks"][0].pop("acceptance_review_request")
+        self.assertEqual(after, before["tasks"][0])
+        self.call("resume-blocked", "in_progress", "Repair now authorized", actor="Supervisor")
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.request(reject=True)
 
 
 class ProcessQueueDispatchGuardTests(EvidenceOutputIsolation, unittest.TestCase):

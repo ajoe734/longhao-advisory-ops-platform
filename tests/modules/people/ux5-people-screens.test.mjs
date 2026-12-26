@@ -71,6 +71,9 @@ async function mount(t, {
   allowed_changes = ["qualification", "training", "delegate", "grant", "departure", "revoke"],
   can_review = false,
   effective_access = [],
+  disclosures_redacted = undefined,
+  active_conflict_count = undefined,
+  workItems = [],
   listStatus = 200,
   listError = null,
   staffStatus = 200,
@@ -131,10 +134,12 @@ async function mount(t, {
       }
       return Response.json({
         staff, policy: basePolicy, history, allowed_changes, can_review, effective_access,
+        ...(disclosures_redacted !== undefined ? { disclosures_redacted } : {}),
+        ...(active_conflict_count !== undefined ? { active_conflict_count } : {}),
       });
     }
     if (url === "/api/v1/people/work-items") {
-      return Response.json({ items: [], policy: basePolicy });
+      return Response.json({ items: workItems, policy: basePolicy });
     }
     throw new Error("Unexpected URL: " + url);
   };
@@ -717,4 +722,109 @@ test("F4 S21.1 mirrors _qualification_denial for missing review_due_at and missi
     history: [],
   });
   assert.equal(nonSigning.doc.querySelector('[data-ux5-screen="S21.1"]').getAttribute("data-specific-state"), "權限有效");
+});
+
+test("F1 server-redacted payload renders restricted conflict count without raw history rows", async (t) => {
+  const s191 = await mount(t, {
+    mode: "S19.1",
+    identity: hrMaker,
+    history: [makeChange({ id: id(190) })],
+    disclosures_redacted: true,
+    active_conflict_count: 2,
+  });
+  const s191Panel = s191.doc.querySelector('[data-ux5-screen="S19.1"]');
+  assert.equal(s191Panel.getAttribute("data-specific-state"), "有效");
+  assert.match(s191Panel.textContent, /有 2 筆未解除限制/);
+  assert.match(s191.doc.body.textContent, /已依權限隱藏個人交易明細/);
+
+  const s193 = await mount(t, {
+    mode: "S19.3",
+    identity: hrMaker,
+    history: [makeChange({ id: id(191) })],
+    disclosures_redacted: true,
+    active_conflict_count: 2,
+  });
+  const s193Panel = s193.doc.querySelector('[data-ux5-screen="S19.3"]');
+  assert.equal(s193Panel.getAttribute("data-specific-state"), "無權限");
+  assert.match(s193Panel.textContent, /此人員目前有 2 筆受限標的限制（明細已遮罩）/);
+  assert.match(s193.doc.body.textContent, /已依權限隱藏個人交易明細/);
+});
+
+test("G6 WorkRow shows assignee_signing_block to research supervisor without signing link or trade leaks", async (t) => {
+  const supervisor = {
+    key: "res-sup", actor_id: id(4), actor_type: "human", group: "合成", label: "研究主管",
+    roles: ["research_supervisor"], authorization: "synthetic-res-sup",
+  };
+  const baseWork = {
+    tenant_id: id(999),
+    title: "合成研究報告",
+    instruments: ["TWSE:2330"],
+    revision: 2,
+    assignee_id: signerStaff.staff_id,
+    state: "ready_to_sign",
+    expires_at: isoOffset(5),
+    signing_block: "PEOPLE_ROLE_OUT_OF_SCOPE",
+    allowed_actions: ["assign"],
+    eligible_assignees: [],
+    history: [],
+  };
+  const items = [
+    { ...baseWork, report_version_id: id(601), title: "衝突待辦", assignee_signing_block: "PEOPLE_INSTRUMENT_CONFLICT" },
+    { ...baseWork, report_version_id: id(602), title: "離職待辦", assignee_signing_block: "PEOPLE_EMPLOYMENT_INACTIVE" },
+    { ...baseWork, report_version_id: id(603), title: "過期待辦", assignee_signing_block: "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING" },
+    { ...baseWork, report_version_id: id(604), title: "正常待辦", assignee_signing_block: null },
+  ];
+  const view = await mount(t, {
+    mode: "S19.1",
+    identity: supervisor,
+    identities: [...roster, supervisor],
+    allowed_changes: [],
+    workItems: items,
+  });
+  await until(() => view.doc.querySelector("#people-research-work .people-work"));
+  const rows = [...view.doc.querySelectorAll("#people-research-work .people-work")];
+  assert.equal(rows.length, 4);
+  assert.match(rows[0].textContent, /本人簽署狀態：職務或核准資源範圍不符/);
+  assert.match(rows[0].textContent, /承辦人受阻：有未解除的標的利益衝突/);
+  assert.match(rows[1].textContent, /承辦人受阻：任職未生效或已離職/);
+  assert.match(rows[2].textContent, /承辦人受阻：資格缺少或已到期/);
+  assert.equal(rows[3].textContent.includes("承辦人受阻"), false);
+  assert.equal(view.doc.querySelector('#people-research-work a[href*="/sign"]'), null);
+});
+
+test("G8 S21.1 single-resource revoke leaves sibling grant active and tracks ended count", async (t) => {
+  const validQual = makeChange({ id: id(192), effective_at: isoOffset(-30), proposed_at: isoOffset(-31), decided_at: isoOffset(-30) });
+  const validTraining = makeChange({
+    id: id(193), kind: "training", effective_at: isoOffset(-30), proposed_at: isoOffset(-31), decided_at: isoOffset(-30),
+    details: { course_code: "analyst_report", valid_until: isoOffset(30) },
+  });
+  const grantA = makeChange({
+    id: id(194), kind: "grant", state: "approved",
+    effective_at: isoOffset(-10), proposed_at: isoOffset(-11), decided_at: isoOffset(-10),
+    details: {
+      role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
+      resource_id: id(701), valid_until: isoOffset(20),
+    },
+  });
+  const grantB = makeChange({
+    id: id(195), kind: "grant", state: "approved",
+    effective_at: isoOffset(-10), proposed_at: isoOffset(-11), decided_at: isoOffset(-10),
+    details: {
+      role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
+      resource_id: id(702), valid_until: isoOffset(20),
+    },
+  });
+  const revokeA = makeChange({
+    id: id(196), kind: "revoke", state: "approved",
+    effective_at: isoOffset(-2), proposed_at: isoOffset(-3), decided_at: isoOffset(-2),
+    details: { role: "analyst_signer", resource_id: id(701) },
+  });
+  const view = await mount(t, {
+    mode: "S21.1",
+    history: [validQual, validTraining, grantA, grantB, revokeA],
+    effective_access: [grantB.id],
+  });
+  const panel = view.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(panel.getAttribute("data-specific-state"), "權限有效");
+  assert.match(panel.textContent, /已核准未生效 0 筆／目前生效 1 筆／已到期或失效 1 筆/);
 });

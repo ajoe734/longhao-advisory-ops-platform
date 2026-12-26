@@ -220,7 +220,11 @@ def test_returning_premature_clear_conflict_is_allowed_and_keeps_restriction(peo
 
     returned = decide(seed, clearance, reviewer=COMPLIANCE, outcome="return")
     assert returned.body["state"] == "returned" and returned.body["revision"] == 2
-    assert next(row for row in staff(seed).body["history"] if row["id"] == disclosure.body["id"])["state"] == "requested"
+    assert next(row for row in staff(seed, COMPLIANCE).body["history"] if row["id"] == disclosure.body["id"])["state"] == "requested"
+    hr_view = staff(seed, HR).body
+    assert all(row["id"] not in {disclosure.body["id"], clearance.body["id"]} for row in hr_view["history"])
+    assert hr_view["disclosures_redacted"] is True
+    assert hr_view["active_conflict_count"] == 1
     with no_business_change(runtime, seed, version):
         assert work(seed, SIGNER, version)["signing_block"] == CONFLICT
         assert request_signature(seed, version, content, etag, expected=(403,)).body["code"] == CONFLICT
@@ -341,7 +345,8 @@ def test_g5_refusals_keep_restriction_history_and_work_unchanged(people):
         return (
             work(seed, SIGNER, version),
             work(seed, SUPERVISOR, version),
-            staff(seed).body["history"],
+            staff(seed, COMPLIANCE).body["history"],
+            staff(seed, HR).body,
             snapshot(runtime.people, seed),
         )
 

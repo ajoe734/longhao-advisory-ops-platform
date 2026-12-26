@@ -121,9 +121,13 @@ G14 customer True
 
 ---
 
-## 5. G6 三案例最小重現與共用契約提案（保留共用寫入順序）
+## 5. G6 三案例最小重現與共用契約（已於本輪實作與驗證）
 
-### 5.1 三案例重現命令與實際輸出
+- 原 `3bd10f83`／`4ffd0eda` 重現：主管端 `signing_block` 皆僅回 `PEOPLE_ROLE_OUT_OF_SCOPE`，缺少承辦人受阻原因。
+- 本輪已依提案實作（詳見第 8 節）：於 `api/build_contracts.py::PeopleWorkItem` 新增 `assignee_signing_block: nullable(string(maxlen=100))` 並重建契約（`api/openapi.yaml`、`api/schema-index.json`、`mocks/fixtures.json`，`events/` 無異動）；`apps/api/src/modules/people/service.py::_work_view` 僅對 `research_supervisor` 且 `work.assignee is not None and row.status in SIGNABLE` 計算（其餘為 `null`）；`signing_block` 維持代表呼叫端本人；前端 `WorkRow` 顯示「承辦人受阻」且不顯示「開啟簽署」連結或交易明細。
+- 三案例（`conflict`、`departure`、`credential_expiry`）與負向隔離皆由 `qa/test_ux_v5_people.py` 與 `tests/modules/people/ux5-people-screens.test.mjs` 驗證通過。
+
+### 5.1 既有三案例重現命令與實際輸出（修復前）
 
 在 `3bd10f83` 以 `PYTHONPATH=.:apps/api/src .venv/bin/python -W ignore -` 執行（退出碼 `0`）：
 
@@ -230,7 +234,81 @@ G6[credential_expiry] assignee_matches=True sup.signing_block=PEOPLE_ROLE_OUT_OF
 
 ## 7. 未驗項與具體限制
 
-- **後端交易／衝突明細暴露缺口（F1 後端項）**：`GET /api/v1/people/staff/{id}`（`apps/api/src/modules/people/service.py` L138）目前仍會對非 compliance 之 `STAFF_READERS`（如 `hr_operator`、`hr_supervisor`）回傳原始 `trade_declaration` 與 `conflict_disclosure` 紀錄。本局部 PR 已於前端所有檢視模式（`overview`、`S19.1`、`S19.2`、`S19.3`、`S21.1`）完全遮罩明細，但伺服器端欄位裁剪仍為未結後端缺口，須另於後端／契約 PR 修復。
-- **共用契約與跨模組缺口**：G6（已提 `assignee_signing_block` 提案，待共用寫入順序釋放）、G1–G4、G7–G8、G10–G16 仍待共用契約、跨模組或公司制度核定。
+- **政策待核定（`TBD`，UX 與程式不自行訂定正式數字）**：G1 訓練矩陣與課程排程、G2 訓練時數／完成日等結構化退回欄位、G3 申報逾期期限／來源比對／適用範圍確認、G4 利益衝突處置種類（揭露／限制／迴避／調查）、G7 公司正式職責互斥表（引擎已實作並預設空值維持 `TBD`）、G13a 個人交易比對時點規則、G15 簽署後新衝突複核政策。
+- **跨模組與共用邊界缺口**：G10 停職類型與跨系統撤權清單、G11 無回呼逾時仍留 `signature_pending`（跨 M07）、G12 異動主動通知其他模組（outbox consumers）、G13b 法遵查閱研究待辦／M07 報告版本 RBAC、G14 研究簽署以外工作交接（M13 服務案件、M11 客戶維護歸屬、M14 財會例外）。
+- **RBAC 文件漂移（未改動共用 `config/rbac-matrix.csv`）**：`api/build_contracts.py::PEOPLE_STAFF_ROLES` 與 `config/rbac-matrix.csv` 尚未列入 4 個合成人類角色（`product_operator`、`member_portfolio_advisor`、`member_portfolio_supervisor`、`control_remediation_owner`），而 `people/http.py` 依 `actor_type == "human"` 放行本人查詢／自報；已於 `qa/test_ux_v5_people.py` 如實註記並驗證非 human `403` 與跨人隔離（`GET` `404`、`POST` `403`）。
 - **外部整合**：正式 IdP、外部撤權確認與證據登錄仍為 `NOT_CONNECTED`。
-- **實機瀏覽器與驗收**：本 VM 禁止啟動 dev server、playwright 與 docker compose；1440×900 繁中實機 Edge 畫面驗收、同版 hosted CI 與母卡 `operational_acceptance_sha`／`ux_v5_acceptance_report` 均待後續補齊。局部 PR 不關閉 `UX5-PEOPLE`。
+- **實機瀏覽器與驗收**：本 VM 禁止啟動 dev server、playwright 與 docker compose；1440×900 繁中實機 Edge 畫面驗收、新候選 SHA 的 hosted CI 與母卡 `operational_acceptance_sha`／`ux_v5_acceptance_report` 均待後續補齊。本 PR 不宣稱關閉母卡尚未滿足之外部／瀏覽器／TBD 項。
+
+---
+
+## 8. 退修修復輪（`868cf8ef03e64b669dc148504268f1b1`｜基準 `4ffd0eda`）
+
+依 `Antigravity2` 驗收審查裁定 `reopen`（[PR #597 comment #8089401463](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/597#issuecomment-8089401463)），先合併 `origin/dev` 至 `antigravity/ux5-people`（merge commit `4ffd0eda`，無衝突且 `git diff origin/dev` 為空），再完成 P0 F1、P1 G6、G1（員工自助訓練證明）、G7（可配置職責分離引擎）、G8（單筆資源撤權）及 `qa/test_ux_v5_people.py`。
+
+### 8.1 BEFORE（`4ffd0eda`）→ AFTER 動態 Probe 實測輸出
+
+| Probe | BEFORE（`4ffd0eda`） | AFTER |
+| --- | --- | --- |
+| `F1` (`hr-operator`) | `status=200 trades=[{'period': '2026-11', 'instruments': ['TWSE:2330']}] conflicts=[{'instruments': ['TWSE:2317']}] redacted=None` | `status=200 trades=[] conflicts=[] redacted=True count=2` |
+| `F1` (`hr-supervisor`) | `status=200 trades=[{'period': '2026-11', 'instruments': ['TWSE:2330']}] conflicts=[{'instruments': ['TWSE:2317']}] redacted=None` | `status=200 trades=[] conflicts=[] redacted=True count=2` |
+| `F1` (`compliance-reviewer` / `compliance-supervisor` / `analyst-signer`) | `status=200` 含完整 `trades`／`conflicts` | `status=200` 仍含完整 `trades`／`conflicts`、`redacted=None`、`count=None` |
+| `G6[conflict]` | `sup.signing_block=PEOPLE_ROLE_OUT_OF_SCOPE has_assignee_signing_block=False` | `sup.signing_block=PEOPLE_ROLE_OUT_OF_SCOPE sup.assignee_signing_block=PEOPLE_INSTRUMENT_CONFLICT` |
+| `G6[departure]` | `sup.signing_block=PEOPLE_ROLE_OUT_OF_SCOPE has_assignee_signing_block=False` | `sup.signing_block=PEOPLE_ROLE_OUT_OF_SCOPE sup.assignee_signing_block=PEOPLE_EMPLOYMENT_INACTIVE` |
+| `G6[credential_expiry]` | `sup.signing_block=PEOPLE_ROLE_OUT_OF_SCOPE has_assignee_signing_block=False` | `sup.signing_block=PEOPLE_ROLE_OUT_OF_SCOPE sup.assignee_signing_block=PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING` |
+| `G1` (`self_training`) | `403:PEOPLE_CHANGE_DENIED` | `201:requested` |
+| `G7` (`configured_sod`) | 預設無互斥檢查 | 預設維持 `TBD`（空規則）；注入互斥規則後 `409:PEOPLE_SOD_CONFLICT` |
+| `G8` (`scoped_revoke`) | `422:PEOPLE_VALIDATION_FAILED` | 首次補碼後攔獲 `inputs.py::FIELDS["revoke"]` 漏列 `"resource_id"`（`422`）；修正後 `201:requested` |
+
+更新版 G1–G16 probe（`exit 0`）：
+
+```text
+G1_self_training (201, 'requested')
+G2 (422, 'PEOPLE_VALIDATION_FAILED')
+G3 (422, 'PEOPLE_VALIDATION_FAILED') (422, 'PEOPLE_VALIDATION_FAILED') (201, 'requested')
+G4 PEOPLE_VALIDATION_FAILED
+G8_scoped_revoke (201, 'requested')
+G10 (422, 'PEOPLE_VALIDATION_FAILED') (422, 'PEOPLE_VALIDATION_FAILED')
+G7_default_tbd ['analyst', 'analyst_reviewer', 'analyst_signer']
+G6 PEOPLE_INSTRUMENT_CONFLICT PEOPLE_ROLE_OUT_OF_SCOPE PEOPLE_INSTRUMENT_CONFLICT
+G5 requested 409 PEOPLE_DISCLOSURE_NOT_RESOLVED PEOPLE_INSTRUMENT_CONFLICT hr_redacted= True
+G12 0
+G11 signature_pending PEOPLE_WORK_CLOSED
+G9 False
+G16 200 approved ['checker_id', 'decided_at', 'decision_reason', 'details', 'effective_at', 'evidence_id', 'id', 'kind', 'maker_id', 'policy_version', 'proposed_at', 'reason', 'revision', 'staff_id', 'state']
+G13a None PEOPLE_INSTRUMENT_CONFLICT
+G13b compliance-supervisor PEOPLE_WORK_DENIED 403 {'period': '2016-01', 'instruments': ['TWSE:2330']}
+G13b compliance-reviewer PEOPLE_WORK_DENIED 200 {'period': '2016-01', 'instruments': ['TWSE:2330']}
+G15 signed True 0
+```
+
+### 8.2 §0.7 本輪修復與驗證總表
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **F1 (P0)** 後端申報明細外洩 | `apps/api/src/modules/people/service.py`（`SENSITIVE_DISCLOSURES`、`_active_conflicts`、`get_staff`）；`apps/admin/src/features/people/{api.ts,ux5State.ts,PeopleWorkbench.tsx}` | `hr-operator`/`hr-supervisor` 讀到 `TWSE:2330`、`2026-11`、`TWSE:2317` → 伺服器端裁剪並僅於 `redacted=True` 時輸出 `disclosures_redacted` 與 `active_conflict_count`；無申報時維持原 6 鍵相容 `receipt.py` | `qa/test_ux_v5_people.py::test_f1_...`（PASS）；`ux5-people-screens.test.mjs`（PASS）；`tests/e2e/ux5_uat/test_people.py`（68/68，0） | 實機瀏覽器 UAT 待補 |
+| **G6 (P1)** 主管缺 `assignee_signing_block` | `api/build_contracts.py::PeopleWorkItem`、`api/openapi.yaml`、`api/schema-index.json`、`mocks/fixtures.json`、`service.py::_work_view`、`api.ts`、`PeopleWorkbench.tsx::WorkRow` | 3 案例僅見 `PEOPLE_ROLE_OUT_OF_SCOPE` 且無欄位 → 主管端分別顯示衝突／離職／資格過期受阻原因且不露簽署入口或明細；非主管一律 `null` | `qa/test_ux_v5_people.py::test_g6_...`（4/4 PASS）；`ux5-people-screens.test.mjs`（PASS）；`validate_contracts.py`（0） | 實機瀏覽器 UAT 待補 |
+| **G1** 員工自助提交訓練證明 | `service.py::get_staff`、`request_change::authorize` | `403 PEOPLE_CHANGE_DENIED` → 本人可提交（`201 requested`），仍不可代他人提交（`403`）或自核（`403 PEOPLE_MAKER_CHECKER`） | `qa/test_ux_v5_people.py::test_g1_...`（PASS）；G1–G16 probe（0） | 訓練矩陣／排課仍為 `TBD` |
+| **G7** 可配置職責分離引擎 | `policy.py::AccessPolicy.mutually_exclusive_roles`、`sod_conflict`；`service.py::_enforce_sod` | 無互斥檢查 → 政策可配置互斥組並拒寫 `409 PEOPLE_SOD_CONFLICT`；預設政策維持 `TBD` 空規則 | `qa/test_ux_v5_people.py::test_g7_...`（PASS） | 正式互斥表待公司核定（`TBD`） |
+| **G8** 單筆資源撤權 | `api/build_contracts.py`、`inputs.py::{FIELDS,OPTIONAL_FIELDS,parse_details}`、`service.py::_role_state`、`ux5State.ts`、`PeopleWorkbench.tsx` | 帶 `resource_id` 回 `422` → 僅撤除目標 `(role, resource_id)`，留存同角色他筆授權；省略 `resource_id` 仍撤全部 | `qa/test_ux_v5_people.py::test_g8_...`（PASS）；`ux5-people-screens.test.mjs`（PASS） | 實機瀏覽器 UAT 待補 |
+| `qa/test_ux_v5_people.py` 契約與 RBAC 驗收 | `qa/test_ux_v5_people.py`（新增） | 原缺漏 → 10 例涵蓋 OpenAPI Schema、RBAC、F1、G6、G1、G7、G8、G5、G9、離職與跨租戶隔離 | `pytest -q qa/test_ux_v5_people.py`（9/10 `task-151`＋RBAC 1/1 `task-178`＝**10/10**，0） | 4 個合成人類角色未列於 `PEOPLE_STAFF_ROLES`（見 §7） |
+
+### 8.3 本輪完整驗證命令與結果
+
+| 命令 | 結果（pass／fail／skip） | 退出碼 | 備註 |
+| --- | --- | --- | --- |
+| `PYTHONPATH=.:apps/api/src .venv/bin/python api/build_contracts.py` | PASS（514 schemas / 252 paths / 275 ops / 70 events / 275 fixtures） | 0 | `events/` 無異動 |
+| `PYTHONPATH=.:apps/api/src .venv/bin/python scripts/validate_contracts.py` | PASS（14 modules / 275 ops / 514 schemas / 70 events / 499 pos / 514 neg） | 0 | — |
+| `PYTHONPATH=.:apps/api/src .venv/bin/python scripts/validate_docs.py` | PASS（14 modules / 275 ops / 241 cases / 182 trace rows） | 0 | — |
+| `npm run build --prefix apps/admin` | PASS（3.11s，`dist/assets/index-BkRwZFsX.js`） | 0 | 保留既有 chunk > 500 kB 警告 |
+| `node --test --test-concurrency=2 tests/modules/people/*.test.mjs` | **107／0／0**（99.2s） | 0 | 含新增 F1 server-redacted、G6 WorkRow、G8 S21.1 |
+| CI 同款 DOM 指令（`apps/admin/tests/...`＋`tests/modules/people/ux5-*.test.mjs`） | **356／0／7**（418.3s） | 0 | 7 筆略過皆為 `# needs hosted Chrome`（1 筆含 `and a loopback server`） |
+| `pytest -q qa/test_ux_v4_people.py tests/e2e/ux5_uat/test_people.py`（`task-112`） | **80／0／0**（v4 12/12＋UAT 68/68） | 0 | 同批次初版 `qa/test_ux_v5_people.py` 7/10（3 筆測試斷言修正見下兩列） |
+| `pytest -q qa/test_ux_v5_people.py tests/modules/people/test_ux5_subflow_behavior.py`（`task-151`） | **21／1／0**（subflow **12/12**、v5 9/10） | 1 | 唯一失敗為 RBAC 測試 `persona.actor_id` → `persona.principal().actor_id` |
+| `pytest -q qa/test_ux_v5_people.py -k test_people_rbac_matrix_matches_openapi_and_enforces_401_403`（`task-178`） | **1／0／0**（85.1s） | 0 | 合算 `qa/test_ux_v5_people.py` **10/10** |
+| 非 PG `tests/modules/people/` 全套 9 檔（`task-117`） | **123／1／0**（2338.3s） | 1 | 唯一失敗為修復前 `test_ux5_subflow_behavior.py:145`，已於 `task-151` 複驗 **12/12** 通過；其餘 8 檔 **112/0/0** |
+| `pytest -q tests/modules/people/test_ux5_postgres_recovery.py tests/modules/people/test_ux5_postgres_composition.py`（`task-148`） | **46／0／0**（1171.0s） | 0 | PostgreSQL（`pgserver`）實測通過 |
+| 本機 14 個變更／新增檔案機敏資訊與 symlink 檢查 | `issues=[]` | 0 | 未觸碰既有環境軟連結 `apps/admin/node_modules` |
+
+- **後端總計（最新狀態合算）**：`qa/test_ux_v5_people.py`（10）＋`qa/test_ux_v4_people.py`（12）＋`tests/e2e/ux5_uat/test_people.py`（68）＋`tests/modules/people/` 11 檔（12 + 112 + 46）＝ **260／0／0**。
+- **尚未執行／外部限制**：新候選 SHA 之 hosted CI（含 `ux5-uat` 實機 Chrome `people.mjs`）、Windows Edge 1440×900 實機瀏覽器 UAT（VM 限制）與外部 IdP（`NOT_CONNECTED`）。
