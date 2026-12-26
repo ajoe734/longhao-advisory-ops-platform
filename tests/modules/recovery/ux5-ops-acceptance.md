@@ -165,3 +165,37 @@ node --test apps/admin/tests/profile-review.test.mjs
 ```
 
 本 VM 略過的 19 例都是 hosted 限定的 PostgreSQL 案例，由 CI 的 `contracts-and-documentation` 執行。
+
+## 2026-12-26 退修追加驗證
+
+前文「仍缺」與差異表保留原輪判定。Claude 複審來源為候選
+`7b59c783a110a226755a855e3f3016e80cbd609f` 合併後的
+`a09d2b272a502c25292be47d94101ee0f60a0622`，原件在
+`.artifacts/ux5-ops-acceptance-a09d2b27-r2/acceptance-record.md`。
+本輪基準為 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`，含交付 #608。
+以下是工作分支驗證，未鎖定新候選。
+
+| 項目 | 依據與修正 | 舊版 → 本輪 | 驗證及限制 |
+| --- | --- | --- | --- |
+| G3 發布與同步 | recovery/sources.py 的 RecoverySources.read、lookup 讀 M08 outbox 與 M01 更正原案，service.py 重讀版本。RecoveryWorkbench 增加兩個篩選項 | 舊 GET 422。新 GET 可查，未套契約時 POST 仍為 500 EVENT_SCHEMA_VALIDATION_FAILED。套提案後兩類可查原、拒絕越權與舊版、同鍵不重發 | 下列隔離驗證。待 steward 同步 RECOVERY_KIND、api/openapi.yaml、events/schemas/operations.recovery_recorded.v1.schema.json。只擴增 enum，fixtures 不變。角色 TBD，發布查詢無綁定時顯示不可用 |
+| G9 | SyntheticGovernance._expired_contract 保留原回覆與版本，另案試算 | 原本期滿無後續案。注入合成期限後僅出現一案，原案不變 | 下列 expired_contract。OPS-02 保存期限未核定，預設不啟用，無正式刪除 |
+| G18 | M09 process_job 與送件日誌由交付模組修正 | 舊查 0 送 2，基準含 #608，合成還原查 1 送 1 | 下列 g18_。非正式環境還原或外部通路驗收 |
+| G17 與演練紀錄 | [持久化提案](../../../database/proposals/ux-v5/ops/drill-persistence.md) | 無新增 migration | 財務還原與不重複出款待驗，演練表待 steward 編號 |
+| S21.2、S21.3 | [操作案例](../../../apps/admin/tests/ux5/UX5-OPS/journeys.mjs)與 [Windows 說明](../../../tools/ux5-ops-windows/README.md) | 原本僅退款唯讀，現有七組操作腳本 | cf1a4e4fbfbc78941a4d1deaeaf2e1c4ea4652f8 的說明內兩條離線命令，Node 1、Python 7 通過，退出 0。尚無 Edge 截圖 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 交由合併後同 SHA 收證 | 兩項均未填 | 尚缺新候選獨審、CI、合併、PG 零略過及 Windows 操作收據。不採用 run 51817092808 |
+
+在隔離匯出副本執行下列命令。兩次生成結果一致，契約驗證 281 operations、529 schemas、74 events，pytest 7 通過、23 未選，退出 0。這份結果包含提案，不能視為工作分支直接通過。
+
+```bash
+set -euo pipefail
+copy=$(mktemp -d)
+git archive e8a914e2f86306a35c74bf1a70b72b3846784648 | tar -x -C "$copy"
+cd "$copy"
+git apply database/proposals/ux-v5/ops/recovery-kind.patch
+python3 api/build_contracts.py
+find api events mocks -type f -print0 | sort -z | xargs -0 sha256sum > generated.sha
+python3 api/build_contracts.py
+sha256sum -c --quiet generated.sha
+python3 scripts/validate_contracts.py
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/recovery/{test_unknown_originals,probe_ux5_open_gaps}.py qa/test_ux_v5_ops.py -k 'expired_contract or unknown_original or g3_ or g18_'
+```
