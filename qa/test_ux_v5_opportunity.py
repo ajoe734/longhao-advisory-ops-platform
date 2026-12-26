@@ -590,7 +590,8 @@ def test_g3_approve_same_contract_extension_after_intervention(s, monkeypatch):
         "sales_activity_ids": ids, "conversion_type": "renewal", "claimed_salesperson_id": s.actor(seller),
         "reason_code": "synthetic_converted",
     }, call(s, seller, "GET", path).etag)
-    call(s, SUPERVISOR, "POST", f"/crm/conversions/{claim.body['id']}/decision", {
+    decision = call(s, SUPERVISOR, "POST", f"/crm/conversions/{claim.body['id']}/decision", {
         "decision": "approve", "reason_code": "verified", "approved_salesperson_id": s.actor(seller),
         "qualifying_activity_ids": ids, "causality_evidence_asset_id": s.asset("合成因果").asset_id,
     }, claim.etag)
+    assert decision.body["state"] == "approved"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import copy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import NAMESPACE_URL, uuid5
@@ -47,6 +48,14 @@ OFFERS = {
 
 def synthetic_id(label: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"https://synthetic.invalid/ux4-crm/{label}"))
+
+
+# Legacy seed contracts can extend only their exact accepted terms (M02
+# guard_renewal). Keep their fixed offer distinct from new sales versions.
+SEED_RENEWALS = {
+    f"{level}-renewal": replace(OFFERS[level], code=f"{level}-renewal", version="offer-2026.11")
+    for level in ("standard", "guided")
+}
 
 
 class SyntheticSourceInputs:
@@ -114,6 +123,10 @@ class SyntheticSourceInputs:
                 condition, _, purpose = SOURCE_CONDITIONS[source]
                 received_at = max(self.start, entitlement.valid_from)
                 if source == "S05":
+                    period = state.contract_services.get((tenant, entitlement.contract_service_id))
+                    renewal = SEED_RENEWALS.get(f"{level}-renewal")
+                    if renewal and period and period.features_snapshot.get("offer_version") == renewal.version:
+                        target = renewal.code
                     received_at = max(received_at, entitlement.valid_until - timedelta(days=SETTINGS[source].renewal_window_days))
                 result.append(SourceSignal(
                     synthetic_id(f"{entitlement_id}/{source}"), source, entitlement.customer_id,
@@ -187,7 +200,7 @@ class SyntheticSourceInputs:
         return result.data
 
     def offer(self, tenant_id, code, at):
-        return OFFERS.get(code) if tenant_id == self.world.tenant_id else None
+        return (OFFERS.get(code) or SEED_RENEWALS.get(code)) if tenant_id == self.world.tenant_id else None
 
     def assignees(self, tenant_id, at):
         if tenant_id != self.world.tenant_id:
@@ -209,6 +222,12 @@ class SyntheticSourceInputs:
                         and entitlement.status == "active" and entitlement.valid_from <= at < entitlement.valid_until)
 
         return bool(self._read("M02", read))
+
+    @staticmethod
+    def _continues(period, previous):
+        return (period.contract_id == previous.contract_id
+                and period.predecessor_service_id == previous.contract_service_id
+                and period.service_code == previous.feature_code and period.starts_at == previous.valid_until)
 
     def renewal(self, tenant_id, contract_id, entitlement_id, at):
         if tenant_id != self.world.tenant_id:
@@ -235,9 +254,7 @@ class SyntheticSourceInputs:
                               and later.customer_id == row.customer_id and later.status in {"accepted", "effective"}
                               and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
             extensions = [period.id for (tenant, _), period in state.contract_services.items()
-                          if tenant == tenant_id and period.contract_id == contract_id
-                          and period.predecessor_service_id == row.contract_service_id
-                          and period.service_code == row.feature_code and period.starts_at == row.valid_until]
+                          if tenant == tenant_id and self._continues(period, row)]
             return row, bool(service and service.auto_renew), successor, extensions
 
         found = self._read("M02", read)
@@ -366,11 +383,23 @@ class SyntheticSourceInputs:
             entitlement = state.entitlements.get((tenant_id, entitlement_id))
             selection = service.features_snapshot if service else {}
             prior = assignment.signal.current_contract_id
+            if not contract:
+                return False, False
+            if assignment.source == "S05" and contract.id == prior:
+                # The original acceptance survives a renewal amendment. The new
+                # service records when it was agreed and when its term begins.
+                previous = state.entitlements.get((tenant_id, assignment.signal.current_entitlement_id))
+                if not previous or not self._continues(service, previous):
+                    return False, False
+                agreed_at, effective_at = service.created_at, service.starts_at
+            else:
+                if prior is not None and contract.preceding_contract_id != prior:
+                    return False, False
+                agreed_at, effective_at = contract.created_at, contract.effective_at
             accepted = bool(
-                contract and contract.status in {"accepted", "effective"} and contract.customer_id == assignment.signal.customer_id
+                contract.status in {"accepted", "effective"} and contract.customer_id == assignment.signal.customer_id
                 and contract.application_id == conversion.application_id
-                and contract.company_acceptance_id and contract.created_at >= assignment.recommended_at
-                and (prior is None or contract.preceding_contract_id == prior)
+                and contract.company_acceptance_id and assignment.recommended_at <= agreed_at <= at
                 and service.service_code == offer.service_code
                 and selection.get("offer_version") == offer.version and selection.get("quantity") == 1
                 and selection.get("billing_interval") == offer.billing_interval
@@ -378,8 +407,8 @@ class SyntheticSourceInputs:
                 and Decimal(selection.get("quoted_price", {}).get("amount", "0")) == Decimal(offer.amount)
             )
             active = bool(
-                accepted and contract.status == "effective" and contract.effective_at
-                and assignment.recommended_at <= contract.effective_at <= at
+                accepted and contract.status == "effective" and effective_at
+                and assignment.recommended_at <= effective_at <= at
                 and entitlement and entitlement.customer_id == contract.customer_id and entitlement.status == "active"
                 and progress["paid"] and entitlement.payment_condition_ref == payment.id
                 and entitlement.valid_from <= at < entitlement.valid_until
