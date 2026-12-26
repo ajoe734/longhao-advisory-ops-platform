@@ -1019,8 +1019,8 @@ async function runScreen(ctx) {
         downloadBtn.click(),
       ]);
       ctx.interact("click", "下載原研究文件");
-      const dlSha = await ctx.readStreamSha256(download);
-      ctx.check("f05_source_download_sha256", HEX64.test(dlSha), "64-hex sha256", dlSha);
+      const { sha256: dlSha, bytes: dlBytes } = await ctx.readStreamSha256(download);
+      ctx.check("f05_source_download_sha256", HEX64.test(dlSha) && dlBytes > 0, "64-hex sha256 and bytes > 0", { sha256: dlSha, bytes: dlBytes });
       await ctx.after();
       ctx.item.original_ids = { review_case_id: draft, model_version: model.version, source_download_sha256: dlSha, version: 1 };
       break;
