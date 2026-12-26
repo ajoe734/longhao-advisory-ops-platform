@@ -50,6 +50,7 @@ class Source:
     """The provider's declared ledger is independent of page failures/omissions."""
 
     def __init__(self):
+        self.purpose = "internal_audit"
         visible = deepcopy(ORIGINALS)
         self.rows = [
             visible[0], event(2, classification="aml_restricted", aggregate_id=str(UUID(int=503))), visible[1],
@@ -66,11 +67,11 @@ class Source:
         }
 
     def audit_population_manifest(self, context, *, scope, as_of, correlation_id):
-        assert scope == PERIOD and context.tenant_id == TENANT and context.purpose == "internal_audit"
+        assert scope == PERIOD and context.tenant_id == TENANT and context.purpose == self.purpose
         return {"as_of": as_of.isoformat().replace("+00:00", "Z"), **self.proof}
 
     def list_audit_events(self, context, *, cursor, limit, as_of, correlation_id):
-        assert context.tenant_id == TENANT and context.purpose == "internal_audit"
+        assert context.tenant_id == TENANT and context.purpose == self.purpose
         self.calls.append((cursor, limit, as_of, correlation_id))
         rows = [
             {"tenant_id": TENANT, "version": 1, "allowed_actions": [], "actor_type": "staff",
@@ -370,6 +371,8 @@ def test_inadequate_coverage_even_when_provider_confirms_the_manifest(gap):
     with pytest.raises(PlatformError, match=f"AUDIT_POPULATION_{gap.upper()}_GAP"):
         plan.sample(selected()[0])
     assert plan.effects() == before
+    plan.execute("record_audit_population_gap", 2, {"note": "來源核對"})
+    assert plan.state()["population_gaps"][0]["missing_scopes"] == ([OTHER] if gap == "scope" else [])
 
 
 def test_unattested_source_cannot_promote_an_original_to_a_lock():

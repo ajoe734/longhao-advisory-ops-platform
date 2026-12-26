@@ -1514,3 +1514,43 @@ def test_access_beneficiary_cannot_decide(platform):
     refuse(client, runtime, lambda: post(client, decision, body, "beneficiary", version=3),
            403, "AUDIT_ACCESS_APPROVER_REQUIRED", denied_audits=1)
     assert post(client, decision, body, "dual-auditor", version=3).status_code == 200
+
+
+def test_access_after_first_sample_recover_expanded_manifest_by_amendment(population_desk):
+    from modules.audit.population import digest, select
+
+    client, runtime, source = population_desk
+    plan, _ = commit(client, runtime, "/plans", population_plan_body(client), LEAD, status=201)
+    path = f"/plans/{plan['id']}"
+    sample = lambda identifier: {"source_event_id": identifier, "selection_reason": "重新核對", "collection_minutes": 3}
+    commit(client, runtime, path + "/approval", {"note": "核准"}, REVIEWER, version=1)
+    first, _ = commit(client, runtime, path + "/samples", sample(selected()[0]), LEAD, version=2, status=201)
+
+    def authorize(target, version):
+        requested, _ = commit(client, runtime, target + "/access-requests", {
+            "purpose": "internal_audit", "scope": "restricted_aml", "reason": "取用受限紀錄",
+        }, LEAD, version=version, status=201)
+        decision = target + "/access-requests/" + requested["access_requests"][0]["id"] + "/decision"
+        commit(client, runtime, decision, {"decision": "approve", "note": "限本計畫"},
+               "compliance-supervisor", version=version + 1)
+
+    authorize(path, 3)
+    source.purpose = "internal_audit_restricted"
+    restricted = event(2, classification="aml_restricted")
+    source.rows[1] = restricted
+    manifest = sorted([*MANIFEST, {"id": restricted["id"], "version": 1, "outcome": restricted["outcome"],
+                                   "source_sha256": digest(restricted)}], key=lambda row: row["id"])
+    source.proof.update(count=len(manifest), manifest_sha256=digest(manifest), source_version="expanded")
+    refuse(client, runtime, lambda: post(client, path + "/samples", sample(selected()[1]), LEAD, version=5),
+           409, "AUDIT_POPULATION_CHANGED")
+    revised, _ = commit(client, runtime, path + "/amendments", {"resource_impact": "受限主體擴大，重核"},
+                        LEAD, version=5, status=201)
+    target = f"/plans/{revised['id']}"
+    commit(client, runtime, target + "/approval", {"note": "核准"}, REVIEWER, version=1)
+    authorize(target, 2)
+    new_selection = select({"manifest": manifest, "manifest_sha256": digest(manifest)}, POLICY)
+    for version, identifier in enumerate(new_selection, 4):
+        commit(client, runtime, target + "/samples", sample(identifier), LEAD, version=version, status=201)
+    sealed, _ = commit(client, runtime, target + "/evidence-pack", {"note": "封存"}, LEAD, version=6)
+    assert sealed["state"] == "evidence_ready"
+    assert get(client, path, LEAD).json()["samples"] == first["samples"]

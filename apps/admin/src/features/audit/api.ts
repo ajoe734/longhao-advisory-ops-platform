@@ -180,7 +180,7 @@ const samplingProblems: Record<string, string> = {
   AUDIT_SAMPLING_POLICY_REQUIRED: "抽樣政策尚未設定或設定無效。請主辦確認適用的抽樣規則。",
   AUDIT_POPULATION_INSUFFICIENT: "母體筆數不足以按規則抽樣。請核對來源範圍與抽樣數量。",
   AUDIT_SOURCE_NOT_SELECTED: "此事件不在抽樣規則選出的名單內。請核對選樣依據。",
-  AUDIT_POPULATION_CHANGED: "母體來源或抽樣依據已變更。請比對來源版本與原選樣紀錄。",
+  AUDIT_POPULATION_CHANGED: "母體來源或抽樣依據已變更。請保留原選樣紀錄，在 S20.1 建立變更版本，重新核定、申請調閱並抽樣。",
   AUDIT_SELECTION_INCOMPLETE: "選樣未齊，無法鎖定樣本。請核對規則指定的事件及已保存的樣本。",
   AUDIT_SAMPLE_CHANGED: "樣本與原始證據不符，無法鎖定樣本。請核對原件與快照。",
   AUDIT_SAMPLE_REQUIRED: "尚無樣本，無法封存證據包。請先核對選樣紀錄。",

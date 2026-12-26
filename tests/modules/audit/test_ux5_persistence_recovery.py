@@ -78,11 +78,11 @@ class TestChain:
         return db.execute("SELECT core.synthetic_prior()").fetchone()[0]
 
 
-def proof_asset(client):
+def proof_asset(client, tenant=SYNTHETIC_TENANT_ID):
     from modules.audit.postgres_repository import PostgresRepository
     runtime = client.app.state.runtime
     repo = PostgresRepository(runtime.catalog, runtime.config.audit_providers)
-    with repo.transaction(SYNTHETIC_TENANT_ID, write=True) as tx:
+    with repo.transaction(tenant, write=True) as tx:
         return str(tx.asset({"synthetic": "control evidence"}))
 
 
@@ -137,6 +137,8 @@ def cluster():
                 admin.execute("INSERT INTO core.tenant(id,code) VALUES (%s,'audit'),(%s,'empty')", (tenant, UUID(int=93)))
                 admin.execute("""INSERT INTO core.retention_policy(tenant_id,id,policy_code,policy_version,trigger_event)
                                  VALUES (%s,%s,'synthetic',1,'synthetic')""", (tenant, UUID(int=804)))
+                admin.execute("""INSERT INTO core.retention_policy(tenant_id,id,policy_code,policy_version,trigger_event)
+                                 VALUES (%s,%s,'foreign',1,'synthetic')""", (UUID(int=93), UUID(int=804)))
                 for key in ("internal-auditor", REVIEWER, OWNER, "compliance-supervisor"):
                     admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
                                      VALUES (%s,%s,%s,'human','synthetic')""", (tenant, PERSONAS_BY_KEY[key].id, key))
@@ -194,6 +196,10 @@ def test_postgres_restart_and_transactions(cluster):
         assert success(get(client, path)) == saved
         finding = path + "/findings/" + saved["findings"][0]["id"]
         edit = {"summary": "合成改善說明", "evidence_text": "已補上文件", **operating_proof(), "evidence_asset_ids": [proof_asset(client)]}
+
+        foreign = {**edit, "evidence_asset_ids": [proof_asset(client, UUID(int=93))]}
+        denied(post(client, finding + "/remediation", foreign, OWNER, version=7), 422, "AUDIT_INVALID_REQUEST")
+        assert effects() == [(7, 7, 7, 7)] and success(get(client, path)) == saved
 
         def submit(key):
             return post(client, finding + "/remediation", edit, OWNER, version=7, key=key)
