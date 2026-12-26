@@ -53,7 +53,7 @@ def synthetic_id(label: str) -> str:
 # Legacy seed contracts can extend only their exact accepted terms (M02
 # guard_renewal). Keep their fixed offer distinct from new sales versions.
 SEED_RENEWALS = {
-    f"{level}-renewal": replace(OFFERS[level], code=f"{level}-renewal", version="offer-2026.11")
+    f"{level}@offer-2026.11": replace(OFFERS[level], version="offer-2026.11")
     for level in ("standard", "guided")
 }
 
@@ -124,9 +124,9 @@ class SyntheticSourceInputs:
                 received_at = max(self.start, entitlement.valid_from)
                 if source == "S05":
                     period = state.contract_services.get((tenant, entitlement.contract_service_id))
-                    renewal = SEED_RENEWALS.get(f"{level}-renewal")
-                    if renewal and period and period.features_snapshot.get("offer_version") == renewal.version:
-                        target = renewal.code
+                    version = period.features_snapshot.get("offer_version") if period else None
+                    if f"{level}@{version}" in SEED_RENEWALS:
+                        target = f"{level}@{version}"
                     received_at = max(received_at, entitlement.valid_until - timedelta(days=SETTINGS[source].renewal_window_days))
                 result.append(SourceSignal(
                     synthetic_id(f"{entitlement_id}/{source}"), source, entitlement.customer_id,

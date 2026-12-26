@@ -531,7 +531,7 @@ class SourceCrmService(CrmService):
             blockers.append("already_renewed" if facts and facts.successor_contract_id else None)
         blockers.append(None if self._need_confirmed(state, opportunity, assignment) else "need_confirmation_required")
         if action == "recommend":
-            blockers.append(None if provider.offer(tenant, offer.code, now) == offer else "offer_unavailable")
+            blockers.append(None if provider.offer(tenant, signal.offer_code, now) == offer else "offer_unavailable")
             if signal.source != "S05":
                 items = self._data_items(tenant, signal, offer, now)
                 blockers.append(self._data_reason(items))
