@@ -5,6 +5,14 @@ export const newSubscriptionLabels = { open: "開放", pause: "暫停", stop: "�
 export const existingServiceLabels: Record<ExistingServices, string> = {
   keep_active: "依核定範圍續行", manual_review: "待人工評估", stop_new_advice: "停止特定新建議",
 };
+
+export function serviceStatus(record: PortfolioCatalogRecord) {
+  const limit = record.service_restriction;
+  if (!limit) return record.published_listing_version === null ? "未曾上架，兩者都未開放" : "未提供";
+  const owner = limit.follow_up_owner ? `；後續責任人 ${limit.follow_up_owner}` : "";
+  return `新訂閱：${newSubscriptionLabels[limit.new_subscriptions]}；既有服務：${existingServiceLabels[limit.existing_services]}${owner}`;
+}
+
 export const changeLabels: Record<string, string> = {
   routine_snapshot: "僅更新指標", description_correction: "說明修正", material_change: "重大變更",
 };
