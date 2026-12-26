@@ -520,6 +520,12 @@ class SubscriptionHarness:
         tick: bool = True,
         service_ids: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
+        invoice = self.prepare_payment(customer_id, application_id, contract_id, total=total, service_ids=service_ids)
+        self.confirm_payment(invoice["payment_intent_id"], total, tick=tick)
+        event = latest_event(self.world, "finance.payment_confirmed", application_id=application_id)
+        return {**invoice, "payment_id": event["payload"]["payment_id"] if event else None}
+
+    def prepare_payment(self, customer_id, application_id, contract_id, *, total, service_ids=None, line_changes=None):
         contract = self.call("contract-operator", "GET", f"/contracts/{contract_id}").body
         services = [row for row in contract["services"] if service_ids is None or row["contract_service_id"] in service_ids]
         per_line_total = format((Decimal(total) / Decimal(len(services))).quantize(Decimal("0.01")), "f")
@@ -540,6 +546,7 @@ class SubscriptionHarness:
                 "tax_amount": {"amount": tax, "currency": "TWD"},
                 "tax_code": TAX_CODE,
                 "tax_mapping_version": TAX_MAPPING_VERSION,
+                **(line_changes or {}),
             } for row in services],
         }).body
         intent = self.call("finance-operator", "POST", "/finance/payment-intents", {
@@ -549,6 +556,17 @@ class SubscriptionHarness:
             "method": "card",
             "return_route": "application_progress",
         }).body["id"]
+        return {
+            "invoice_id": invoice["id"],
+            "invoice_line_id": invoice["lines"][0]["invoice_line_id"],
+            "payment_intent_id": intent,
+            "untaxed": untaxed,
+            "tax": tax,
+            "service_period_start": services[0]["service_period_start"][:10],
+            "service_period_end": services[0]["service_period_end"][:10],
+        }
+
+    def confirm_payment(self, intent, total, *, tick=True):
         receipt = self.asset(f"payment receipt {intent}", content=f"synthetic receipt {intent}")
         self.call("payment-adapter", "POST", "/webhooks/payments", {
             "event_id": str(uuid4()),
@@ -561,18 +579,6 @@ class SubscriptionHarness:
         }, headers=self.webhook_headers("payment-provider-01"))
         if tick:
             self.world.tick()
-        payment_ev = latest_event(self.world, "finance.payment_confirmed", application_id=application_id)
-        payment_id = payment_ev["payload"]["payment_id"] if payment_ev else None
-        return {
-            "invoice_id": invoice["id"],
-            "invoice_line_id": invoice["lines"][0]["invoice_line_id"],
-            "payment_intent_id": intent,
-            "payment_id": payment_id,
-            "untaxed": untaxed,
-            "tax": tax,
-            "service_period_start": services[0]["service_period_start"][:10],
-            "service_period_end": services[0]["service_period_end"][:10],
-        }
 
     def onboard_active_standard(self, member: str, display_name: str, phone: str) -> dict[str, Any]:
         customer_id = self.create_customer(member, display_name, phone)
@@ -2997,14 +3003,43 @@ def test_uc04_d_e03_unpaid_monthly_renewal_goes_to_finance_and_recovers_once(har
     queue = h.call("contract-operator", "GET", SUB_APPS + "?view=external").body
     assert [(item["application_id"], item["waiting_on"]) for item in queue["items"]] == [(app, "payment")]
 
-    paid = h.pay_contract(customer, app, contract, total="1200.00", service_ids=(renewal.id,))
+    intent = h.prepare_payment(customer, app, contract, total="1200.00", service_ids=(renewal.id,))["payment_intent_id"]
+    for _ in range(2):
+        h.world.tick()
+        unknown = h.call("contract-operator", "GET", path).body
+        assert unknown["payment"] == {"state": "pending", "id": intent}
+        assert unknown["waiting_on"] == "payment" and not unknown["entitlement"]["active_ids"]
+    trace = f"/finance/payments/{intent}/trace"
+    h.call("contract-operator", "GET", trace, expect=(403,))
+    assert h.call("finance-operator", "GET", trace).body["payment_state"] == "pending"
+    h.confirm_payment(intent, "1200.00")
     h.world.tick()
     after = h.call("member-a", "GET", path).body
-    assert after["payment"] == {"state": "confirmed", "id": paid["payment_id"]}
+    assert after["payment"] == {"state": "confirmed", "id": intent}
+    assert h.call("finance-operator", "GET", trace).body["payment_state"] == "paid"
+    assert {p.id for p in h.m14_state().payments.values() if p.application_id == app} == {first["payment"]["id"], intent}
     assert after["waiting_on"] is None and after["entitlement"]["state"] == "active"
     assert after["legendflow"]["receipt"]["entitlement_ids"] == after["entitlement"]["active_ids"]
     assert len(h.submissions_for(app)) == 2
     assert not h.call("contract-operator", "GET", SUB_APPS + "?view=external").body["items"]
+
+
+def test_uc04_d_e03_renewal_requires_the_invoiced_period_and_service_to_match(harness, monkeypatch):
+    h = harness
+    customer, app, contract, body = _monthly_renewal(h)
+    h.call("member-a", "POST", f"/contracts/{contract}/amendments", body, etag='"2"')
+    renewal = next(row for row in h.m02_state().contract_services.values()
+                   if row.contract_id == contract and row.predecessor_service_id)
+    _advance_clock(monkeypatch, h, renewal.starts_at)
+    for mismatch in ({"service_period_end": (renewal.ends_at + timedelta(days=1)).date().isoformat()},
+                     {"service_code": STD_SERVICE_CODE}):
+        intent = h.prepare_payment(customer, app, contract, total="1200.00", service_ids=(renewal.id,),
+                                   line_changes=mismatch)["payment_intent_id"]
+        h.confirm_payment(intent, "1200.00")
+        progress = h.call("contract-operator", "GET", f"{SUB_APPS}/{app}").body
+        assert not progress["entitlement"]["active_ids"]
+        assert progress["waiting_on"] == "payment" and progress["payment"] == {"state": "pending", "id": None}
+        assert len(h.submissions_for(app)) == 1
 
 # PR 592 review of f8351572. All commands below go through the mounted HTTP handlers.
 def _monthly_review(h):
