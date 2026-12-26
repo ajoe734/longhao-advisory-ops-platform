@@ -551,7 +551,10 @@ class LegendflowDeliveryService:
                 raise ForbiddenError("delivery history grant mismatch")
             if grant.role == "sales" and not customer_id:
                 raise ForbiddenError("assigned customer required")
-            if grant.role == "sales" or grant.publications:
+            if grant.all_publications is True:
+                if grant.role != "delivery_supervisor" or grant.publications:
+                    raise ForbiddenError("ambiguous history scope")
+            else:
                 covered = {(pub, version): status for pub, version, status in grant.publications
                            if status in {"unknown", "adopted", "not_adopted"}}
                 if len(covered) != len(grant.publications):

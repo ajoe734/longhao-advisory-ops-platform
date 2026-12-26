@@ -60,6 +60,7 @@ class HistoryGrant:
     valid_until: datetime
     # Exact publication and report version covered by the CRM assignment.
     publications: tuple[tuple[str, str, str], ...] = ()
+    all_publications: bool = False
 
 
 class HistoryAuthority(Protocol):

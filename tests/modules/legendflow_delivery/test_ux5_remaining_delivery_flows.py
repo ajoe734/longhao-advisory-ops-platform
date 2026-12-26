@@ -144,7 +144,7 @@ def test_history_needs_current_authority_for_actor_member_and_version(m09, opera
     service.history_authority.resolve.return_value = replace(grant, publications=((PUBLICATION_X, str(uuid4()), "adopted"),))
     assert not service.list_deliveries(sales, customer_id=MEMBER_A).data["items"]
     service.history_authority.resolve.return_value = replace(grant, actor_id=supervisor.actor_id, role="delivery_supervisor",
-                                                             customer_id=None, publications=())
+                                                             customer_id=None, publications=(), all_publications=True)
     assert service.list_deliveries(supervisor).data["total_estimate"] == 1
     with pytest.raises(ForbiddenError):
         service.list_deliveries(sales)
@@ -269,9 +269,21 @@ def test_history_authority_limits_each_page_and_exact_version(m09, operator, rol
         entry for entry in versions if entry[0] == first["publication_id"]))
     next_page = controller.handle("list_deliveries", actor, query=dict(query, cursor=page.body["next_cursor"]))
     assert next_page.status == 200 and not next_page.body["items"]
+    authority.resolve.return_value = replace(grant, publications=())
+    for params in (dict(query, cursor=page.body["next_cursor"]), query):
+        empty = controller.handle("list_deliveries", actor, query=params)
+        assert empty.status == 200 and empty.body["items"] == [] and empty.body["total_estimate"] == 0
+    authority.resolve.return_value = replace(grant, publications=(), all_publications=True)
+    wide = controller.handle("list_deliveries", actor, query=query)
+    if role == "sales":
+        assert wide.status == 403
+    else:
+        assert wide.status == 200 and wide.body["total_estimate"] == 2
+    authority.resolve.return_value = replace(grant, all_publications=True)
+    assert controller.handle("list_deliveries", actor, query=query).status == 403
     authority.resolve.return_value = None
     assert controller.handle("list_deliveries", actor, query=query).status == 403
-    assert authority.resolve.call_count == 3
+    assert authority.resolve.call_count == 7
 
 
 def test_link_check_does_not_probe_mismatched_scope(m09, operator):
