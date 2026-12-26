@@ -1540,3 +1540,369 @@ def test_g4_g5_data_gap_dispatch_group_and_filter_context():
             "idempotency_key": "f4-econ-bad-01",
         })
     assert econ_err.value.status == 422 and econ_err.value.code == "DATA_GAP_INVALID"
+
+
+# ---------------------------------------------------------------------------
+# PR #632 Third Review Regressions (G6c/G9, G10/G13a)
+# ---------------------------------------------------------------------------
+
+
+def test_g6c_g9_renewal_price_full_invoice_reconciliation_and_topup_snapshots(monkeypatch):
+    """PR #632 R3-1: Confirm full invoice settlement at as_of; never infer discount from partial/multi/overpayment."""
+    from modules.contracts_entitlements.domain import ContractService
+    from modules.crm.domain import ClaimRecord, Conversion
+    from modules.crm.synthetic_sources import OFFERS
+    from modules.finance_control.domain import Invoice, InvoiceLine, OutboxEvent as M14OutboxEvent, Payment
+
+    runtime, world, period, after_expiry, _ent_id = _one_expired_s05_world(monkeypatch)
+    sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
+    s05_dec = next(
+        d for (t, _), d in world.modules["M10"].repository.snapshot().source_decisions.items()
+        if t == world.tenant_id and d.signal.source == "S05"
+    )
+    list_amount = Decimal(OFFERS["standard"].amount)  # 24000
+    decided_at = s05_dec.evaluated_at + timedelta(days=1)
+    t1 = after_expiry + timedelta(hours=1)
+    t2 = t1 + timedelta(hours=2)
+    t3 = t2 + timedelta(hours=2)
+    query_clock = t3 + timedelta(hours=2)
+    svc = _extended_service(runtime, world, clock=lambda: query_clock)
+
+    cs_id, app_id, contract_id_new, win_id = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
+    inv_id, inv2_id = str(uuid4()), str(uuid4())
+    pay1_id, pay2_id, pay3_id = str(uuid4()), str(uuid4()), str(uuid4())
+    ev1_id, ev2_id, ev3_id = str(uuid4()), str(uuid4()), str(uuid4())
+
+    def seed_crm_and_m02(st_m10, st_m02):
+        opp_id = s05_dec.opportunity_id or str(uuid4())
+        if s05_dec.opportunity_id is None:
+            st_m10.source_decisions[(world.tenant_id, s05_dec.signal.id)] = replace(s05_dec, opportunity_id=opp_id)
+        st_m10.conversions[(world.tenant_id, win_id)] = Conversion(
+            id=win_id, tenant_id=world.tenant_id, version=2,
+            created_at=decided_at, updated_at=decided_at,
+            customer_id=s05_dec.signal.customer_id, opportunity_id=opp_id,
+            contract_service_id=cs_id, application_id=app_id,
+            conversion_kind="renewal", finance_transaction_ref=pay1_id,
+            claimed_salesperson_id=str(sales.actor_id),
+            claim_history=(ClaimRecord(str(sales.actor_id), ("act-1",), decided_at, "renewal"),),
+            evidence_activity_ids=("act-1",), decision_status="approved",
+            sales_actor_id=str(sales.actor_id), decided_by=str(sales.actor_id), decision_at=decided_at,
+        )
+        st_m02.contracts[(world.tenant_id, contract_id_new)] = Contract(
+            contract_id_new, world.tenant_id, app_id, s05_dec.signal.customer_id, "sig-r3", "acc-r3", "pkg-r3",
+            "C-REN-R3", "TWD", {}, decided_at, version=2, status="effective", effective_at=decided_at,
+            created_at=decided_at, updated_at=decided_at,
+        )
+        st_m02.contract_services[(world.tenant_id, cs_id)] = ContractService(
+            id=cs_id, tenant_id=world.tenant_id, contract_id=contract_id_new,
+            service_code="STANDARD_ADVISORY", service_chain_id="standard_advisory",
+            starts_at=decided_at, ends_at=decided_at + timedelta(days=365),
+            untaxed_contract_amount=str(int(list_amount)), tax_profile_ref="tax-2026",
+            features_snapshot={"quoted_price": {"amount": str(int(list_amount)), "currency": "TWD"}},
+            created_at=decided_at, updated_at=decided_at,
+        )
+
+    world.modules["M10"].repository.atomic(lambda st: world.modules["M02"].repository.atomic(lambda st2: seed_crm_and_m02(st, st2)))
+
+    def mk_invoice(iid, untaxed, paid_amount, status, *, tax=Decimal("0"), service_id=cs_id, num="INV-R3-1"):
+        return Invoice(
+            id=iid, tenant_id=world.tenant_id, customer_id=s05_dec.signal.customer_id,
+            contract_id=contract_id_new, invoice_number=num,
+            invoice_date=decided_at.date(), due_date=decided_at.date(),
+            invoice_type="service", currency="TWD",
+            lines=[InvoiceLine(
+                id=f"line-{iid}", line_no=1, contract_service_id=service_id,
+                service_code="STANDARD_ADVISORY", service_period_start=decided_at.date(),
+                service_period_end=(decided_at + timedelta(days=365)).date(), quantity=1,
+                untaxed_amount=untaxed, tax_amount=tax, tax_code="taxable", tax_mapping_version="tax-2026",
+            )],
+            status=status, paid_amount=paid_amount, version=1, created_at=decided_at, updated_at=decided_at,
+        )
+
+    def mk_payment(pid, iid, amount, paid_at, *, app=app_id):
+        return Payment(
+            id=pid, tenant_id=world.tenant_id, customer_id=s05_dec.signal.customer_id,
+            application_id=app, invoice_id=iid, amount=amount, currency="TWD",
+            method="card", return_route="/return", provider="mock_psp",
+            provider_transaction_id=f"tx-{pid}", checkout_url="https://example.invalid/pay",
+            expires_at=paid_at + timedelta(hours=1), status="paid", paid_at=paid_at,
+            version=2, created_at=paid_at, updated_at=paid_at,
+        )
+
+    def mk_ev(eid, pid, iid, occurred_at, *, app=app_id):
+        return M14OutboxEvent(
+            event_id=eid, event_type="finance.payment_confirmed", tenant_id=world.tenant_id,
+            aggregate_type="payment", aggregate_id=pid, aggregate_version=2, sequence_no=1,
+            correlation_id=str(uuid4()), causation_id=None, idempotency_key=eid,
+            classification="customer_confidential",
+            payload={"payment_id": pid, "application_id": app, "invoice_id": iid, "confirmed_at": iso(occurred_at)},
+            occurred_at=occurred_at, emitted_at=occurred_at,
+        )
+
+    def read_row(as_of: datetime | None = None):
+        row, = svc.records(
+            sales, "renewal_rate", period["period_start"], period["period_end"],
+            period["mode"], iso(as_of) if as_of else None, None, 0, 20,
+        )["records"]
+        return row
+
+    def reset_m14(invoices, payments, events):
+        def _apply(st):
+            st.invoices.clear()
+            st.payments.clear()
+            st.outbox.clear()
+            for inv in invoices:
+                st.invoices[(world.tenant_id, inv.id)] = inv
+            for p in payments:
+                st.payments[(world.tenant_id, p.id)] = p
+            for ev in events:
+                st.outbox[(world.tenant_id, ev.event_id)] = ev
+        world.modules["M14"].repository.atomic(_apply)
+
+    def assert_unverified(row):
+        assert row["outcome"] == "renewed"
+        assert row["context"]["actual_price_amount"] is None
+        assert row["context"]["actual_price_currency"] is None
+        assert row["context"]["price_basis"] == "actual_price_unverified"
+        assert not any(ref["module"] == "M14" for ref in row["sources"])
+
+    # 1. Partial payment (Codex2 exact probe): Invoice issued 24000, paid 23000 -> MUST stay renewed, no M14 sources
+    reset_m14(
+        [mk_invoice(inv_id, list_amount, Decimal("23000"), "issued")],
+        [mk_payment(pay1_id, inv_id, Decimal("23000"), t1)],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1)],
+    )
+    assert_unverified(read_row())
+
+    # 2. Subsequent top-up payment (23000 at t1 + 1000 at t2 = 24000): pre-top-up vs post-top-up snapshots
+    reset_m14(
+        [mk_invoice(inv_id, list_amount, list_amount, "paid")],
+        [mk_payment(pay1_id, inv_id, Decimal("23000"), t1), mk_payment(pay2_id, inv_id, Decimal("1000"), t2)],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1), mk_ev(ev2_id, pay2_id, inv_id, t2)],
+    )
+    pre_topup = read_row(t1 + timedelta(minutes=30))
+    assert_unverified(pre_topup)
+
+    post_topup = read_row(t2 + timedelta(minutes=30))
+    assert post_topup["outcome"] == "renewed_at_list_price"
+    assert post_topup["context"]["actual_price_amount"] == "24000"
+    assert post_topup["context"]["actual_price_currency"] == "TWD"
+    assert post_topup["context"]["price_basis"] == "offer_amount"
+    m14_refs = {(r["resource"], r["id"]) for r in post_topup["sources"] if r["module"] == "M14"}
+    assert {
+        ("invoice", inv_id),
+        ("confirmed_payment", pay1_id),
+        ("confirmed_payment", pay2_id),
+        ("finance.payment_confirmed", ev1_id),
+        ("finance.payment_confirmed", ev2_id),
+    } <= m14_refs
+
+    # Reversing payments and outbox order produces identical pre/post snapshots
+    world.modules["M14"].repository.atomic(lambda st: (
+        setattr(st, "payments", dict(reversed(list(st.payments.items())))),
+        setattr(st, "outbox", dict(reversed(list(st.outbox.items())))),
+    ))
+    assert read_row(t1 + timedelta(minutes=30)) == pre_topup
+    assert read_row(t2 + timedelta(minutes=30)) == post_topup
+
+    # 3a. Multi-payment overpayment (23000 + 1000 + 500 = 24500 > 24000)
+    reset_m14(
+        [mk_invoice(inv_id, list_amount, Decimal("24500"), "paid")],
+        [
+            mk_payment(pay1_id, inv_id, Decimal("23000"), t1),
+            mk_payment(pay2_id, inv_id, Decimal("1000"), t2),
+            mk_payment(pay3_id, inv_id, Decimal("500"), t3),
+        ],
+        [
+            mk_ev(ev1_id, pay1_id, inv_id, t1),
+            mk_ev(ev2_id, pay2_id, inv_id, t2),
+            mk_ev(ev3_id, pay3_id, inv_id, t3),
+        ],
+    )
+    assert read_row(t2 + timedelta(minutes=30))["outcome"] == "renewed_at_list_price"
+    assert_unverified(read_row(t3 + timedelta(minutes=30)))
+
+    # 3b. Single-payment overpayment (invoice 24000, payment 25000)
+    reset_m14(
+        [mk_invoice(inv_id, list_amount, Decimal("25000"), "paid")],
+        [mk_payment(pay1_id, inv_id, Decimal("25000"), t1)],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1)],
+    )
+    assert_unverified(read_row())
+
+    # 4a. Multi-payment still partial (12000 + 11000 = 23000 < 24000)
+    reset_m14(
+        [mk_invoice(inv_id, list_amount, Decimal("23000"), "issued")],
+        [mk_payment(pay1_id, inv_id, Decimal("12000"), t1), mk_payment(pay2_id, inv_id, Decimal("11000"), t2)],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1), mk_ev(ev2_id, pay2_id, inv_id, t2)],
+    )
+    assert_unverified(read_row())
+
+    # 4b. Multi-payment with mismatched application_id on second payment
+    reset_m14(
+        [mk_invoice(inv_id, list_amount, list_amount, "paid")],
+        [mk_payment(pay1_id, inv_id, Decimal("23000"), t1), mk_payment(pay2_id, inv_id, Decimal("1000"), t2, app="other-app")],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1), mk_ev(ev2_id, pay2_id, inv_id, t2, app="other-app")],
+    )
+    assert_unverified(read_row())
+
+    # 4c. Multi-payment where second payment lacks finance.payment_confirmed event
+    reset_m14(
+        [mk_invoice(inv_id, list_amount, list_amount, "paid")],
+        [mk_payment(pay1_id, inv_id, Decimal("23000"), t1), mk_payment(pay2_id, inv_id, Decimal("1000"), t2)],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1)],
+    )
+    assert_unverified(read_row())
+
+    # 4d. Payment with invoice_id=None
+    reset_m14(
+        [],
+        [mk_payment(pay1_id, None, list_amount, t1)],
+        [mk_ev(ev1_id, pay1_id, None, t1)],
+    )
+    assert_unverified(read_row())
+
+    # 4e. Two non-void invoices covering the same contract_service_id
+    reset_m14(
+        [
+            mk_invoice(inv_id, list_amount, list_amount, "paid", num="INV-R3-1"),
+            mk_invoice(inv2_id, Decimal("1000"), Decimal("0"), "issued", num="INV-R3-2"),
+        ],
+        [mk_payment(pay1_id, inv_id, list_amount, t1)],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1)],
+    )
+    assert_unverified(read_row())
+
+    # 4f. Non-zero tax invoice (untaxed=24000, tax=1200, total=25200, paid=25200)
+    reset_m14(
+        [mk_invoice(inv_id, list_amount, Decimal("25200"), "paid", tax=Decimal("1200"))],
+        [mk_payment(pay1_id, inv_id, Decimal("25200"), t1)],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1)],
+    )
+    assert_unverified(read_row())
+
+    # 5. Paid-in-full true discount preserved (untaxed=23000, tax=0, paid=23000)
+    reset_m14(
+        [mk_invoice(inv_id, Decimal("23000"), Decimal("23000"), "paid")],
+        [mk_payment(pay1_id, inv_id, Decimal("23000"), t1)],
+        [mk_ev(ev1_id, pay1_id, inv_id, t1)],
+    )
+    r_disc = read_row()
+    assert r_disc["outcome"] == "renewed_discounted"
+    assert r_disc["context"]["actual_price_amount"] == "23000"
+    assert r_disc["context"]["actual_price_currency"] == "TWD"
+    assert r_disc["context"]["price_basis"] == "offer_amount"
+    assert any(ref["module"] == "M14" and ref["resource"] == "invoice" and ref["id"] == inv_id for ref in r_disc["sources"])
+    assert any(ref["module"] == "M14" and ref["resource"] == "confirmed_payment" and ref["id"] == pay1_id for ref in r_disc["sources"])
+
+
+def test_g10_g13a_submit_observe_window_366_limit_and_recovery():
+    """PR #632 R3-3: Reject new proposals with observe window > 366 days before write, preserve original-key recovery."""
+    from longhao_platform.types import Principal
+    from modules.analytics.improvement_handoff import Request, _digest
+
+    tid, aid = uuid4(), uuid4()
+    sup = Principal(aid, tid, "sup", frozenset({"service_supervisor"}))
+    fin = Principal(aid, tid, "fin", frozenset({"finance_operator"}))
+    now = datetime(2027, 4, 5, 0, 0, tzinfo=UTC)
+
+    class _MutableFacts:
+        def __init__(self, metric_id: str, ver: str, module: str, resource: str, rec_id: str):
+            self.metric_id = metric_id
+            self.ver = ver
+            self.module = module
+            self.resource = resource
+            self.rec_id = rec_id
+
+        def metric(self, tenant, mid, period, principal):
+            if mid != self.metric_id:
+                return Dataset("empty")
+            return Dataset(self.ver, (Sample(
+                self.rec_id, datetime(2026, 1, 10, tzinfo=UTC), Decimal(0), Decimal(1),
+                (Evidence(self.module, self.resource, self.rec_id, datetime(2026, 1, 10, tzinfo=UTC), "1"),),
+            ),))
+
+        def economy(self, tenant, period):
+            raise NotImplementedError
+
+    cases = (
+        (UX5_EXTENDED_POLICY, sup, "complaint_rate", "M13", "service_case", "c1", "m13-service-cases-v1"),
+        (DEFAULT_POLICY, fin, "automatic_reconciliation_rate", "M14", "settlement_import", "si-1", "m14-settlement-import-v1"),
+    )
+
+    for policy, actor, metric_id, module, resource, rec_id, ver in cases:
+        sel = {
+            "metric": metric_id, "group": None,
+            "start": "2026-01-01", "end": "2026-02-01",
+            "as_of": "2026-02-01T00:00:00Z", "record_id": rec_id,
+        }
+        facts = _MutableFacts(metric_id, ver, module, resource, rec_id)
+        svc = AnalyticsService(facts, facts, clock=lambda: now, policy=policy)
+        snap = ImprovementHandoff(svc).preview(actor, sel)
+        calls: list[str] = []
+        writes: dict[str, Receipt] = {}
+
+        class _Port:
+            def lookup(self, _p, cmd):
+                calls.append("lookup")
+                return writes.get(cmd.request.idempotency_key)
+
+            def execute(self, _p, cmd):
+                calls.append("execute")
+                r = Receipt(digest=cmd.digest, work_id=f"{module}-366-ok")
+                writes[cmd.request.idempotency_key] = r
+                return r
+
+        def make_payload(observe_until: str, key: str):
+            return {
+                "selection": sel, "fingerprint": snap.fingerprint, "module": module, "owner_id": str(aid),
+                "problem": "客訴", "measure": "改善", "target": "0.1",
+                "observe_from": "2026-03-01", "observe_until": observe_until,
+                "expected_version": 0, "idempotency_key": key,
+            }
+
+        handoff = ImprovementHandoff(svc, {module: _Port()})
+
+        # Exact 366 days (2026-03-01 -> 2027-03-02): allowed and Period.parse accepts it
+        ok_366 = handoff.submit(actor, make_payload("2027-03-02", "obs-366-ok"))
+        assert ok_366.state == "confirmed" and ok_366.work_id == f"{module}-366-ok"
+        assert Period.parse("2026-03-01", "2027-03-02", "2027-03-05T00:00:00Z", now).start == date(2026, 3, 1)
+
+        # compare() does not raise 422 on 366-day window
+        work_366 = ImprovementWorkRecord(
+            work_id=f"{module}-366-ok", tenant_id=str(tid), module=module, owner_id=str(aid),
+            selection=Selection.model_validate(sel),
+            baseline_value="0", baseline_numerator="0", baseline_denominator="1",
+            unit="ratio", metric_version=policy.metric_version(), source_version=ver,
+            rule_versions=(policy.metric_version(),), target="0.1",
+            observe_from="2026-03-01", observe_until="2027-03-02",
+        )
+        cmp_res = ImprovementHandoff(svc, work_port=_FakeWorkPort(work_366)).compare(
+            actor, {"work_id": f"{module}-366-ok", "as_of": "2027-03-05T00:00:00Z"},
+        )
+        assert cmp_res.state in {"not_comparable", "comparable"}
+
+        # 367 days and 396 days (Codex2 probe 2027-04-01): rejected 422 with zero execute writes
+        for until_day, key in (("2027-03-03", "obs-367-bad"), ("2027-04-01", "obs-396-bad")):
+            calls.clear()
+            with pytest.raises(PlatformError) as err:
+                handoff.submit(actor, make_payload(until_day, key))
+            assert err.value.status == 422 and err.value.code == "IMPROVEMENT_INVALID"
+            assert "execute" not in calls
+            assert key not in writes
+
+            # Unconnected port also rejects 422 rather than returning not_connected
+            with pytest.raises(PlatformError) as unconn_err:
+                ImprovementHandoff(svc).submit(actor, make_payload(until_day, f"{key}-u"))
+            assert unconn_err.value.status == 422 and unconn_err.value.code == "IMPROVEMENT_INVALID"
+
+        # Original-key lookup recovery preserved for a pre-existing >366-day receipt
+        legacy_payload = make_payload("2027-04-01", "obs-legacy-396")
+        legacy_digest = _digest(Request.model_validate(legacy_payload).model_dump())
+        writes["obs-legacy-396"] = Receipt(digest=legacy_digest, work_id="legacy-w1")
+        if policy is UX5_EXTENDED_POLICY:
+            facts.ver = f"{ver}-mutated"
+        calls.clear()
+        recovered = handoff.submit(actor, legacy_payload)
+        assert recovered.state == "confirmed" and recovered.work_id == "legacy-w1"
+        assert calls == ["lookup"]

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Literal, Protocol
 from uuid import UUID
@@ -432,6 +432,7 @@ class ImprovementHandoff:
         if (not principal.enabled or principal.actor_type != "human"
                 or not (principal.roles & definition.detail_roles)):
             raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
+        observe_too_long = (end - start) > timedelta(days=366)
         port = self.ports.get(request.module)
         digest = _digest(request.model_dump())
         lookup_first = port is not None and (
@@ -439,7 +440,7 @@ class ImprovementHandoff:
         )
         if lookup_first:
             # Authorize first, then recover an already-accepted receipt by key/digest
-            # before checking current snapshot freshness so a changed preview never blocks recovery.
+            # before checking current snapshot freshness or the 366-day limit so recovery is never blocked.
             try:
                 if hasattr(port, "lookup_receipt"):
                     receipt = port.lookup_receipt(principal, request, digest)
@@ -451,6 +452,8 @@ class ImprovementHandoff:
                 if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
                     return Result(state="unknown")
                 return Result(state="confirmed", work_id=receipt.work_id)
+            if observe_too_long:
+                raise _invalid()
             source = self.preview(principal, request.selection.model_dump())
             if source.fingerprint != request.fingerprint:
                 raise _stale()
@@ -463,16 +466,29 @@ class ImprovementHandoff:
                 return Result(state="unknown")
             return Result(state="confirmed", work_id=receipt.work_id)
 
+        if port is None:
+            if observe_too_long:
+                raise _invalid()
+            source = self.preview(principal, request.selection.model_dump())
+            if source.fingerprint != request.fingerprint:
+                raise _stale()
+            return Result(state="not_connected")
         source = self.preview(principal, request.selection.model_dump())
         if source.fingerprint != request.fingerprint:
             raise _stale()
-        if port is None:
-            return Result(state="not_connected")
         command = Command(request=request, source=source, digest=digest)
         try:
             receipt = port.lookup(principal, command)
-            if receipt is None:
-                receipt = port.execute(principal, command)
+        except (TimeoutError, ConnectionError):
+            return Result(state="unknown")
+        if receipt is not None:
+            if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
+                return Result(state="unknown")
+            return Result(state="confirmed", work_id=receipt.work_id)
+        if observe_too_long:
+            raise _invalid()
+        try:
+            receipt = port.execute(principal, command)
         except (TimeoutError, ConnectionError):
             return Result(state="unknown")
         if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():

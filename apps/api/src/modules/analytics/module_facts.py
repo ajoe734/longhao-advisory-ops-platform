@@ -549,47 +549,102 @@ class ModuleFacts:
                             prev.occurred_at, prev.aggregate_version, prev.event_id
                         ):
                             confirmations[ev.aggregate_id] = ev
-                invoices = {
-                    inv.id: inv
-                    for inv in scoped(state.invoices, tenant)
-                    if inv.created_at <= period.as_of and inv.status != "void"
+                refunded_payment_ids = {
+                    r.original_payment_id
+                    for r in scoped(getattr(state, "refunds", {}), tenant)
+                    if (r.status in {"confirmed", "accounting_adjusted", "closed"}
+                        and r.confirmed_at is not None
+                        and r.confirmed_at <= period.as_of)
                 }
-                records: dict[str, dict[str, Any]] = {}
+                invoice_records: dict[str, dict[str, Any]] = {}
+                invoices_by_service: dict[str, set[str]] = defaultdict(set)
+                for inv in scoped(state.invoices, tenant):
+                    if inv.created_at > period.as_of or inv.status == "void":
+                        continue
+                    lines = list(inv.lines)
+                    lines_valid = bool(lines) and all(
+                        line.untaxed_amount >= ZERO and line.tax_amount >= ZERO for line in lines
+                    )
+                    service_ids = frozenset(line.contract_service_id for line in lines)
+                    invoice_records[inv.id] = {
+                        "id": inv.id,
+                        "customer_id": inv.customer_id,
+                        "contract_id": inv.contract_id,
+                        "currency": inv.currency,
+                        "status": inv.status,
+                        "paid_amount": inv.paid_amount,
+                        "untaxed_amount": inv.untaxed_amount,
+                        "tax_amount": inv.tax_amount,
+                        "total_amount": inv.total_amount,
+                        "service_ids": service_ids,
+                        "lines_valid": lines_valid,
+                        "created_at": inv.created_at,
+                        "version": inv.version,
+                    }
+                    for sid in service_ids:
+                        invoices_by_service[sid].add(inv.id)
+                confirmed_by_id: dict[str, dict[str, Any]] = {}
+                confirmed_by_inv: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                dirty_invoices: set[str] = set()
+                orphan_app_payments: set[tuple[str, str]] = set()
                 for p in scoped(state.payments, tenant):
-                    if (p.status != "paid" or p.paid_at is None or p.paid_at > period.as_of
-                            or p.created_at > period.as_of or not is_valid_currency(p.currency)
-                            or p.amount < ZERO):
+                    if p.created_at > period.as_of:
+                        continue
+                    if p.status == "disputed" and p.updated_at <= period.as_of:
+                        if p.invoice_id:
+                            dirty_invoices.add(p.invoice_id)
                         continue
                     ev = confirmations.get(p.id)
                     if ev is None:
+                        if (p.status in {"paid", "refund_pending", "refunded"}
+                                and p.paid_at is not None and p.paid_at <= period.as_of and p.invoice_id):
+                            dirty_invoices.add(p.invoice_id)
                         continue
                     ev_inv = ev.payload.get("invoice_id")
-                    if ev_inv is not None and ev_inv != p.invoice_id:
-                        continue
                     ev_app = ev.payload.get("application_id")
-                    if p.application_id and ev_app and ev_app != p.application_id:
+                    valid = (
+                        p.status in {"paid", "refund_pending", "refunded"}
+                        and p.paid_at is not None
+                        and p.paid_at <= period.as_of
+                        and is_valid_currency(p.currency)
+                        and p.amount > ZERO
+                        and p.id not in refunded_payment_ids
+                        and ((ev_inv == p.invoice_id) if p.invoice_id else (ev_inv is None))
+                        and not (p.application_id and ev_app and ev_app != p.application_id)
+                    )
+                    if not valid:
+                        if p.invoice_id:
+                            dirty_invoices.add(p.invoice_id)
                         continue
-                    inv = invoices.get(p.invoice_id) if p.invoice_id else None
-                    records[p.id] = {
+                    rec = {
+                        "id": p.id,
                         "amount": p.amount,
                         "currency": p.currency,
                         "customer_id": p.customer_id,
                         "application_id": p.application_id,
                         "invoice_id": p.invoice_id,
-                        "invoice_exists": inv is not None,
-                        "invoice_customer_id": inv.customer_id if inv is not None else None,
-                        "invoice_contract_id": inv.contract_id if inv is not None else None,
-                        "invoice_currency": inv.currency if inv is not None else None,
-                        "invoice_service_ids": (
-                            frozenset(line.contract_service_id for line in inv.lines) if inv is not None else frozenset()
-                        ),
                         "paid_at": p.paid_at,
                         "payment_version": ev.aggregate_version or p.version,
                         "event_id": ev.event_id,
                         "event_occurred_at": ev.occurred_at,
                         "event_version": ev.aggregate_version,
                     }
-                return records
+                    confirmed_by_id[p.id] = rec
+                    if p.invoice_id:
+                        confirmed_by_inv[p.invoice_id].append(rec)
+                    elif p.customer_id and p.application_id:
+                        orphan_app_payments.add((p.customer_id, p.application_id))
+                return {
+                    "payments": confirmed_by_id,
+                    "invoices": invoice_records,
+                    "invoice_payments": {
+                        iid: tuple(sorted(rows, key=lambda r: (r["paid_at"], r["id"])))
+                        for iid, rows in confirmed_by_inv.items()
+                    },
+                    "invoices_by_service": {sid: frozenset(iids) for sid, iids in invoices_by_service.items()},
+                    "dirty_invoices": frozenset(dirty_invoices),
+                    "orphan_app_payments": frozenset(orphan_app_payments),
+                }
 
             m02_data = self._read(tenant, "M02", _read_m02_renewal)
             if m02_data is None:
@@ -972,6 +1027,13 @@ class ModuleFacts:
         # S05 is the eligibility decision, not the population. Count the
         # expiring M02 entitlement even when no salesperson received a lead.
         service_prices, payment_prices = actual_prices if actual_prices is not None else ({}, {})
+        m14_evidence = payment_prices if isinstance(payment_prices, dict) and "payments" in payment_prices else {}
+        confirmed_by_id = m14_evidence.get("payments", {})
+        invoice_records = m14_evidence.get("invoices", {})
+        confirmed_by_inv = m14_evidence.get("invoice_payments", {})
+        invoices_by_service = m14_evidence.get("invoices_by_service", {})
+        dirty_invoices = m14_evidence.get("dirty_invoices", frozenset())
+        orphan_app_payments = m14_evidence.get("orphan_app_payments", frozenset())
         expiring, versions = entitlements
         candidates = defaultdict(list)
         gaps = set()
@@ -1102,44 +1164,68 @@ class ModuleFacts:
                         price_basis = "price_conflict"
                     else:
                         win = approved_wins[0]
-                        pay = payment_prices.get(win.finance_transaction_ref) if win.finance_transaction_ref else None
+                        pay = confirmed_by_id.get(win.finance_transaction_ref) if win.finance_transaction_ref else None
                         svc = service_prices.get(win.contract_service_id)
                         if pay is None:
                             price_basis = "actual_price_missing"
                         else:
-                            same_customer = (pay["customer_id"] == win.customer_id == item.customer_id)
-                            same_application = bool(win.application_id) and (pay["application_id"] == win.application_id)
-                            invoice_ok = True
-                            if pay["invoice_id"]:
-                                invoice_ok = (
-                                    pay["invoice_exists"]
-                                    and pay["invoice_customer_id"] == win.customer_id
-                                    and pay["invoice_currency"] == pay["currency"]
-                                    and pay["invoice_service_ids"] == frozenset({win.contract_service_id})
-                                )
+                            inv_id = pay["invoice_id"]
+                            inv = invoice_records.get(inv_id) if inv_id else None
+                            inv_payments = confirmed_by_inv.get(inv_id, ()) if inv_id else ()
+                            confirmed_total = sum((p["amount"] for p in inv_payments), ZERO)
                             service_ok = True
                             if svc is not None:
                                 svc_contract_id, svc_customer_id, svc_application_id = svc
                                 service_ok = (
                                     svc_customer_id == win.customer_id
                                     and svc_application_id == win.application_id
-                                    and (not pay["invoice_exists"] or pay["invoice_contract_id"] == svc_contract_id)
+                                    and inv is not None
+                                    and inv["contract_id"] == svc_contract_id
                                 )
-                            elif not pay["invoice_id"]:
-                                service_ok = False
-                            if not (same_customer and same_application and invoice_ok and service_ok):
+                            verified = (
+                                inv is not None
+                                and inv["lines_valid"]
+                                and inv["tax_amount"] == ZERO
+                                and inv["total_amount"] > ZERO
+                                and inv_id not in dirty_invoices
+                                and inv["customer_id"] == win.customer_id == item.customer_id
+                                and is_valid_currency(inv["currency"])
+                                and inv["currency"] == pay["currency"]
+                                and inv["service_ids"] == frozenset({win.contract_service_id})
+                                and invoices_by_service.get(win.contract_service_id) == frozenset({inv_id})
+                                and bool(win.application_id)
+                                and (win.customer_id, win.application_id) not in orphan_app_payments
+                                and bool(inv_payments)
+                                and any(p["id"] == win.finance_transaction_ref for p in inv_payments)
+                                and all(
+                                    p["customer_id"] == win.customer_id == item.customer_id
+                                    and p["application_id"] == win.application_id
+                                    and p["currency"] == inv["currency"]
+                                    for p in inv_payments
+                                )
+                                and confirmed_total == inv["total_amount"]
+                                and inv["status"] == "paid"
+                                and inv["paid_amount"] >= confirmed_total
+                                and service_ok
+                            )
+                            if not verified:
                                 price_basis = "actual_price_unverified"
                             else:
-                                actual_amount = pay["amount"]
-                                actual_currency = pay["currency"]
+                                actual_amount = confirmed_total
+                                actual_currency = inv["currency"]
                                 sample_refs.append(Evidence(
-                                    "M14", "confirmed_payment", win.finance_transaction_ref,
-                                    pay["paid_at"], str(pay["payment_version"]),
+                                    "M14", "invoice", inv["id"],
+                                    inv["created_at"], str(inv["version"]),
                                 ))
-                                sample_refs.append(Evidence(
-                                    "M14", "finance.payment_confirmed", pay["event_id"],
-                                    pay["event_occurred_at"], str(pay["event_version"]),
-                                ))
+                                for p in inv_payments:
+                                    sample_refs.append(Evidence(
+                                        "M14", "confirmed_payment", p["id"],
+                                        p["paid_at"], str(p["payment_version"]),
+                                    ))
+                                    sample_refs.append(Evidence(
+                                        "M14", "finance.payment_confirmed", p["event_id"],
+                                        p["event_occurred_at"], str(p["event_version"]),
+                                    ))
                     if (policy.renewal_list_price_reference == "offer_amount"
                             and offer is not None and offer.status == "approved"):
                         if actual_amount is not None and actual_currency is not None:

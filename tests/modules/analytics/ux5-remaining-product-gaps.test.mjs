@@ -735,3 +735,218 @@ test("S21.4 non-403 error retains server filters so user can clear invalid filte
   await waitFor(() => window.document.body.textContent.includes("規則整體成功率"), window.document, "recovered");
   assert.ok(seenUrls.slice(beforeClear).some(u => u.includes("/analytics/metrics?") && !u.includes("source=")));
 });
+
+test("S21.4 G13a comparison ignores stale success and error across work switch, re-click, and Proposal", async t => {
+  const fetcher = async url => {
+    if (String(url).includes("/records")) {
+      return Response.json({
+        period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2",
+        metric: "research_basis_completeness", source_version: "m05/m07/m08-decision-scope-v1",
+        gaps: [], total: 1, next_offset: null,
+        records: [{ id: "dec-1", at: "2026-12-10T00:00:00Z", numerator: "1", denominator: "2", group: null, state: "observed", sources: [{ module: "M05", resource: "decision_event", id: "dec-1", version: "1", at: "2026-12-10T00:00:00Z", link: null }] }],
+      });
+    }
+    return Response.json({
+      period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+      metrics: [{
+        id: "research_basis_completeness", title: "研究依據完整率", source: "M05", formula: "f", denominator_label: "d",
+        unit: "ratio", state: "complete", value: "0.5", numerator: "1", denominator: "2",
+        observations: 1, pending: 0, gaps: [], source_version: "m05/m07/m08-decision-scope-v1", can_drill: true, groups: [],
+      }],
+    });
+  };
+  const okResult = workId => ({
+    state: "comparable", comparable: true, work_id: workId, metric: "research_basis_completeness",
+    unit: "ratio", as_of: basePeriod.as_of, baseline_value: "0.5", followup_value: "0.9",
+    delta: "0.4", target: "0.8", target_met: true, policy_state: null, reasons: [],
+  });
+
+  // 1. Existing work switch: slow success for other-work must NOT render under m06-mature-99
+  const win1 = setupDom(t);
+  const compSection = w => w.document.querySelector('section[aria-label="既有改善觀察期比較"]');
+  const switchPort = {
+    expected_version: 3,
+    works: [
+      { work_id: "other-work", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-01" },
+      { work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-01" },
+    ],
+    async preview() { throw new Error("must not preview"); },
+    async submit() { throw new Error("must not submit"); },
+    async compare(workId) {
+      await new Promise(r => setTimeout(r, 120));
+      return okResult(workId);
+    },
+  };
+  win1.mount(fetcher, switchPort);
+  await waitFor(() => compSection(win1)?.querySelector('select[name="improvement_work_id"]'), win1.document, "switch select");
+  [...compSection(win1).querySelectorAll("button")].find(b => b.textContent === "比較觀察期結果").click();
+  setValue(win1, compSection(win1).querySelector('select[name="improvement_work_id"]'), "m06-mature-99");
+  await new Promise(r => setTimeout(r, 250));
+  assert.doesNotMatch(compSection(win1).textContent, /50%|90%|已達標|基期|差額/);
+
+  // 2. Existing work switch: slow 403 for other-work must NOT render under m06-mature-99
+  const win2 = setupDom(t);
+  const switchErrPort = {
+    ...switchPort,
+    async compare() {
+      await new Promise(r => setTimeout(r, 120));
+      throw { status: 403 };
+    },
+  };
+  win2.mount(fetcher, switchErrPort);
+  await waitFor(() => compSection(win2)?.querySelector('select[name="improvement_work_id"]'), win2.document, "switch err select");
+  [...compSection(win2).querySelectorAll("button")].find(b => b.textContent === "比較觀察期結果").click();
+  setValue(win2, compSection(win2).querySelector('select[name="improvement_work_id"]'), "m06-mature-99");
+  await new Promise(r => setTimeout(r, 250));
+  assert.doesNotMatch(compSection(win2).textContent, /權限不足/);
+
+  // 3. Same work re-click: slow success vs fast 403, then slow 403 vs fast success
+  const win3 = setupDom(t);
+  let callIdx = 0;
+  const reclickPort = {
+    expected_version: 3,
+    works: [{ work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-01" }],
+    async preview() { throw new Error("must not preview"); },
+    async submit() { throw new Error("must not submit"); },
+    async compare(workId) {
+      const n = ++callIdx;
+      if (n === 1) { await new Promise(r => setTimeout(r, 150)); return okResult(workId); }
+      if (n === 2) { await new Promise(r => setTimeout(r, 20)); throw { status: 403 }; }
+      if (n === 3) { await new Promise(r => setTimeout(r, 150)); throw { status: 403 }; }
+      await new Promise(r => setTimeout(r, 20));
+      return okResult(workId);
+    },
+  };
+  win3.mount(fetcher, reclickPort);
+  await waitFor(() => compSection(win3)?.querySelector('select[name="improvement_work_id"]'), win3.document, "reclick select");
+  const btn3 = () => [...compSection(win3).querySelectorAll("button")].find(b => b.textContent === "比較觀察期結果");
+  btn3().click();
+  btn3().click();
+  await waitFor(() => compSection(win3).textContent.includes("權限不足，無法比較此改善工作。"), win3.document, "fast 403");
+  await new Promise(r => setTimeout(r, 200));
+  assert.match(compSection(win3).textContent, /權限不足，無法比較此改善工作。/);
+  assert.doesNotMatch(compSection(win3).textContent, /已達標|基期|差額/);
+
+  btn3().click();
+  btn3().click();
+  await waitFor(() => compSection(win3).textContent.includes("已達標"), win3.document, "fast success");
+  await new Promise(r => setTimeout(r, 200));
+  assert.match(compSection(win3).textContent, /已達標/);
+  assert.doesNotMatch(compSection(win3).textContent, /權限不足/);
+
+  // 4. Proposal comparison entry point: same re-click race guard
+  const win4 = setupDom(t);
+  let propCall = 0;
+  const snapshot = {
+    selection: { metric: "research_basis_completeness", group: null, record_id: "dec-1", start: "2026-12-01", end: "2027-01-01", as_of: basePeriod.as_of },
+    metric_version: "ux4-kpi-v2", source_version: "m05/m07/m08-decision-scope-v1", rule_versions: ["ux4-kpi-v2"],
+    value: "0.5", numerator: "1", denominator: "2", unit: "ratio",
+    evidence: [{ module: "M05", resource: "decision_event", id: "dec-1", version: "1", at: "2026-12-10T00:00:00Z" }],
+    fingerprint: "a".repeat(64),
+  };
+  const propPort = {
+    expected_version: 2,
+    async preview() { return snapshot; },
+    async submit() { return { state: "confirmed", work_id: "m06-prop-race-1" }; },
+    async compare(workId) {
+      const n = ++propCall;
+      if (n === 1) { await new Promise(r => setTimeout(r, 150)); return okResult(workId); }
+      if (n === 2) { await new Promise(r => setTimeout(r, 20)); throw { status: 403 }; }
+      if (n === 3) { await new Promise(r => setTimeout(r, 150)); throw { status: 403 }; }
+      await new Promise(r => setTimeout(r, 20));
+      return okResult(workId);
+    },
+  };
+  win4.mount(fetcher, propPort);
+  await waitFor(() => win4.document.body.textContent.includes("查看研究依據完整率來源"), win4.document, "prop drill");
+  [...win4.document.querySelectorAll("button")].find(b => b.textContent === "查看研究依據完整率來源").click();
+  await waitFor(() => win4.document.body.textContent.includes("提出改善"), win4.document, "prop handoff");
+  [...win4.document.querySelectorAll("button")].find(b => b.textContent === "提出改善").click();
+  await waitFor(() => win4.document.querySelector('form[aria-label="改善提案"]'), win4.document, "prop form");
+  setValue(win4, win4.document.querySelector('input[name="owner_id"]'), "22222222-2222-2222-2222-222222222222");
+  setValue(win4, win4.document.querySelector('input[name="problem"]'), "研究缺證");
+  setValue(win4, win4.document.querySelector('input[name="measure"]'), "補強覆核");
+  setValue(win4, win4.document.querySelector('input[name="target"]'), "0.8");
+  setValue(win4, win4.document.querySelector('input[name="observe_from"]'), "2027-01-03");
+  setValue(win4, win4.document.querySelector('input[name="observe_until"]'), "2027-02-01");
+  await waitFor(() => [...win4.document.querySelectorAll("button")].some(b => b.textContent === "核對改善來源" && !b.disabled), win4.document, "prop check");
+  [...win4.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
+  await waitFor(() => win4.document.body.textContent.includes("送出改善提案"), win4.document, "prop ready");
+  [...win4.document.querySelectorAll("button")].find(b => b.textContent === "送出改善提案").click();
+  const propSection = () => win4.document.querySelector('section[aria-label="改善觀察期比較"]');
+  await waitFor(() => propSection(), win4.document, "prop compare section");
+  const propBtn = () => [...propSection().querySelectorAll("button")].find(b => b.textContent === "比較觀察期結果");
+  propBtn().click();
+  propBtn().click();
+  await waitFor(() => propSection().textContent.includes("權限不足，無法比較此改善工作。"), win4.document, "prop fast 403");
+  await new Promise(r => setTimeout(r, 200));
+  assert.match(propSection().textContent, /權限不足，無法比較此改善工作。/);
+  assert.doesNotMatch(propSection().textContent, /已達標|基期|差額/);
+
+  propBtn().click();
+  propBtn().click();
+  await waitFor(() => propSection().textContent.includes("已達標"), win4.document, "prop fast success");
+  await new Promise(r => setTimeout(r, 200));
+  assert.match(propSection().textContent, /已達標/);
+  assert.doesNotMatch(propSection().textContent, /權限不足/);
+});
+
+test("S21.4 G10/G13a Proposal validate enforces 366-day observe window without blocking unknown replay", async t => {
+  const window = setupDom(t);
+  let calls = 0;
+  const port = {
+    expected_version: 2,
+    async preview() { calls++; throw new Error("must not preview"); },
+    async submit() { calls++; throw new Error("must not submit"); },
+  };
+  const fetcher = async url => {
+    if (String(url).includes("/records")) {
+      return Response.json({
+        period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2",
+        metric: "research_basis_completeness", source_version: "m05/m07/m08-decision-scope-v1",
+        gaps: [], total: 1, next_offset: null,
+        records: [{ id: "dec-1", at: "2026-12-10T00:00:00Z", numerator: "1", denominator: "2", group: null, state: "observed", sources: [{ module: "M05", resource: "decision_event", id: "dec-1", version: "1", at: "2026-12-10T00:00:00Z", link: null }] }],
+      });
+    }
+    return Response.json({
+      period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+      metrics: [{
+        id: "research_basis_completeness", title: "研究依據完整率", source: "M05", formula: "f", denominator_label: "d",
+        unit: "ratio", state: "complete", value: "0.5", numerator: "1", denominator: "2",
+        observations: 1, pending: 0, gaps: [], source_version: "m05/m07/m08-decision-scope-v1", can_drill: true, groups: [],
+      }],
+    });
+  };
+  window.mount(fetcher, port);
+  await waitFor(() => window.document.body.textContent.includes("查看研究依據完整率來源"), window.document, "drill");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "查看研究依據完整率來源").click();
+  await waitFor(() => window.document.body.textContent.includes("提出改善"), window.document, "handoff");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "提出改善").click();
+  await waitFor(() => window.document.querySelector('form[aria-label="改善提案"]'), window.document, "form");
+  const checkBtn = () => [...window.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源");
+  const msg = () => window.document.querySelector("#improvement-validation").textContent;
+  setValue(window, window.document.querySelector('input[name="owner_id"]'), "22222222-2222-2222-2222-222222222222");
+  setValue(window, window.document.querySelector('input[name="problem"]'), "研究缺證");
+  setValue(window, window.document.querySelector('input[name="measure"]'), "補強覆核");
+  setValue(window, window.document.querySelector('input[name="target"]'), "0.8");
+
+  // Non-leap year: 2027-01-03 -> 2028-01-04 is exactly 366 days (enabled), 2028-01-05 is 367 days (disabled)
+  setValue(window, window.document.querySelector('input[name="observe_from"]'), "2027-01-03");
+  setValue(window, window.document.querySelector('input[name="observe_until"]'), "2028-01-04");
+  await waitFor(() => checkBtn() && !checkBtn().disabled, window.document, "366 enabled");
+  assert.equal(msg(), "");
+  setValue(window, window.document.querySelector('input[name="observe_until"]'), "2028-01-05");
+  await waitFor(() => checkBtn() && checkBtn().disabled, window.document, "367 disabled");
+  assert.match(msg(), /366 天/);
+  checkBtn().click();
+  assert.equal(calls, 0);
+
+  // Leap year: 2028-01-03 -> 2029-01-03 is exactly 366 days (enabled), 2029-01-04 is 367 days (disabled)
+  setValue(window, window.document.querySelector('input[name="observe_from"]'), "2028-01-03");
+  setValue(window, window.document.querySelector('input[name="observe_until"]'), "2029-01-03");
+  await waitFor(() => checkBtn() && !checkBtn().disabled, window.document, "leap 366 enabled");
+  setValue(window, window.document.querySelector('input[name="observe_until"]'), "2029-01-04");
+  await waitFor(() => checkBtn() && checkBtn().disabled, window.document, "leap 367 disabled");
+  assert.match(msg(), /366 天/);
+  assert.equal(calls, 0);
+});

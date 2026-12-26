@@ -140,8 +140,9 @@ function validate(d: Draft, source: Source) {
     return "請填寫非負目標，整數最多 18 位、小數最多 6 位，比例不得超過 1。";
   const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(new Date(source.selection.as_of));
   if (!validDay(d.observe_from) || !validDay(d.observe_until) || d.observe_from >= d.observe_until ||
-      d.observe_from < source.selection.end || d.observe_from <= day)
-    return "觀察起日須在台北快照日之後且不早於分析迄日，迄日須晚於起日。";
+      d.observe_from < source.selection.end || d.observe_from <= day ||
+      Date.parse(d.observe_until) - Date.parse(d.observe_from) > 366 * 86_400_000)
+    return "觀察起日須在台北快照日之後且不早於分析迄日，迄日須晚於起日，最長 366 天。";
 }
 
 const messages = {
@@ -169,6 +170,66 @@ function ComparisonSummary({ comparison }: { comparison: ImprovementComparison }
     : `不可比較 · ${comparison.reasons.join("；")}`}</p>;
 }
 
+function useGuardedComparison(
+  workId: string,
+  asOf: string | undefined,
+  port: ImprovementPort | undefined,
+  session: ImprovementSession,
+  passAsOf: boolean,
+) {
+  const [comparison, setComparison] = useState<ImprovementComparison | null>(null);
+  const [compareError, setCompareError] = useState("");
+  const seqRef = useRef(0);
+  const ctxRef = useRef({ workId, asOf, port, session, mounted: true });
+  ctxRef.current = { workId, asOf, port, session, mounted: true };
+
+  useEffect(() => () => {
+    ctxRef.current.mounted = false;
+    seqRef.current += 1;
+  }, []);
+
+  useEffect(() => {
+    seqRef.current += 1;
+    setComparison(null);
+    setCompareError("");
+  }, [workId, asOf, port, session]);
+
+  async function runCompare() {
+    if (!port?.compare || !workId) return;
+    const reqSeq = ++seqRef.current;
+    const reqWorkId = workId;
+    const reqAsOf = asOf;
+    const reqPort = port;
+    const reqSession = session;
+    const isCurrent = () =>
+      ctxRef.current.mounted &&
+      seqRef.current === reqSeq &&
+      ctxRef.current.workId === reqWorkId &&
+      ctxRef.current.asOf === reqAsOf &&
+      ctxRef.current.port === reqPort &&
+      ctxRef.current.session === reqSession;
+    setCompareError("");
+    try {
+      const result = passAsOf
+        ? await reqPort.compare!(reqWorkId, reqAsOf)
+        : await reqPort.compare!(reqWorkId);
+      if (!isCurrent()) return;
+      if (result.work_id !== reqWorkId) {
+        setComparison(null);
+        setCompareError("無法讀取改善觀察期比較，請稍後再試。");
+        return;
+      }
+      setComparison(result);
+    } catch (failure) {
+      if (!isCurrent()) return;
+      setComparison(null);
+      setCompareError(compareErrorMessage(failure));
+    }
+  }
+
+  return { comparison, compareError, runCompare };
+}
+
 type Connection = { port?: ImprovementPort; session: ImprovementSession };
 
 function Proposal({ source, port, session, close }: Connection & { source: Source; close: () => void }) {
@@ -190,9 +251,9 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
   const prepared = useRef<Request | undefined>(undefined);
   const { selection } = source;
   const module: ImprovementModule = MODULE_OWNERS[selection.metric] ?? (source.unit === "ratio" ? "M10" : "M13");
-  const error = validate(draft, source);
   const editable = state === "draft" || state === "rejected" || state === "failed" || state === "not_connected";
   const replay = state === "unknown" || state === "unknown_changed";
+  const error = replay ? undefined : validate(draft, source);
   const send = state === "ready" || replay;
   async function act() {
     if (!port || busy.current || error || (!editable && !send)) return;
@@ -225,18 +286,13 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
     return <label>{label}<input name={name} type={type} required value={draft[name]} readOnly={!editable}
       aria-describedby="improvement-validation" onChange={e => setDraft({ ...draft, [name]: e.target.value })} /></label>;
   }
-  const [comparison, setComparison] = useState<ImprovementComparison | null>(null);
-  const [compareError, setCompareError] = useState<string>("");
-  async function runCompare() {
-    if (!port?.compare || !submitted?.work) return;
-    setCompareError("");
-    try {
-      setComparison(await port.compare(submitted.work));
-    } catch (failure) {
-      setComparison(null);
-      setCompareError(compareErrorMessage(failure));
-    }
-  }
+  const { comparison, compareError, runCompare } = useGuardedComparison(
+    submitted?.work ?? "",
+    selection.as_of,
+    port,
+    session,
+    false,
+  );
   return <><form aria-label="改善提案" onSubmit={event => event.preventDefault()}>
     <h4>改善提案 · 責任模組 {module}</h4>
     <p>{selection.metric} · 群組 {selection.group ?? "整體"} · 紀錄 {selection.record_id}</p>
@@ -310,25 +366,15 @@ export function AnalyticsImprovementComparison({ view, port, session }: Connecti
   const [selectedWorkId, setSelectedWorkId] = useState("");
   const activeWorkId = works.some(w => w.work_id === selectedWorkId) ? selectedWorkId : (works[0]?.work_id ?? "");
   const asOf = view.column?.data.period.as_of;
-  const [comparison, setComparison] = useState<ImprovementComparison | null>(null);
-  const [compareError, setCompareError] = useState("");
-  useEffect(() => {
-    setComparison(null);
-    setCompareError("");
-  }, [activeWorkId, port, session, asOf]);
+  const { comparison, compareError, runCompare } = useGuardedComparison(
+    activeWorkId,
+    asOf,
+    port,
+    session,
+    true,
+  );
 
   if (!port?.compare || !view.column) return null;
-
-  async function runCompare() {
-    if (!port?.compare || !activeWorkId) return;
-    setCompareError("");
-    try {
-      setComparison(await port.compare(activeWorkId, asOf));
-    } catch (failure) {
-      setComparison(null);
-      setCompareError(compareErrorMessage(failure));
-    }
-  }
 
   return <section className="analytics-subsection" aria-label="既有改善觀察期比較">
     <h4>既有改善觀察期比較</h4>
