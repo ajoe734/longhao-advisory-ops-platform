@@ -599,11 +599,15 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         ):
             return False
         observation = candidate_pr_observation(repo, int(task_pr["number"]))
+        if not isinstance(observation.get("isDraft"), bool):
+            return False
+        if observation.get("headRefOid") != candidate_sha:
+            return invalidate_approved_candidate_on_head_change(
+                config, bus_state, task, int(task_pr["number"]), observation
+            )
         if (
             observation.get("state") != "OPEN"
-            or observation.get("headRefOid") != candidate_sha
             or observation.get("headRefName") != candidate_branch
-            or not isinstance(observation.get("isDraft"), bool)
         ):
             return False
         # Cache equality is not freshness: observe on every tick, including
@@ -1403,6 +1407,9 @@ def reconcile_candidate_lifecycle(
             "CANDIDATE_FULL_CHECK_URL": checks["full"]["url"],
             "MERGE_SHA": merge_sha,
         }
+        candidate_generation = str(task.get("candidate_generation") or "").strip()
+        if candidate_generation:
+            env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
         # Polling is intentionally frequent. Do not turn an unchanged GitHub
         # observation into a second state transaction or another worker wakeup.
         observed_fields = {
@@ -1451,38 +1458,90 @@ FULL_CHECK_DEFAULTS: dict[str, Any] = {
 }
 
 
-def full_check_requests(entry: dict[str, Any], task: dict[str, Any]) -> list[dict[str, Any]]:
-    """The recorded requests for this SHA, keeping open requests across re-handoffs."""
+def _normalize_full_check_sha_record(raw: Any) -> dict[str, Any]:
+    item = raw if isinstance(raw, dict) else {}
+    existing = item.get("requests")
+    requests = [row for row in existing if isinstance(row, dict)] if isinstance(existing, list) else []
+    prior_run_ids = sorted(set(item.get("prior_run_ids") or []))
+    normalized: dict[str, Any] = {
+        "candidate_generation": str(item.get("candidate_generation") or ""),
+        "requests": requests,
+    }
+    if prior_run_ids:
+        normalized["prior_run_ids"] = prior_run_ids
+    return normalized
+
+
+def _full_check_sha_record(
+    entry: dict[str, Any], task: dict[str, Any], *, create: bool = True
+) -> dict[str, Any] | None:
     candidate_sha = str(task.get("candidate_sha") or "")
     candidate_generation = str(task.get("candidate_generation") or "")
     record = entry.get("full_check")
-    if isinstance(record, dict) and record.get("candidate_sha") == candidate_sha:
-        if record.get("candidate_generation") == candidate_generation:
-            return record["requests"]
-        existing = record.get("requests") if isinstance(record.get("requests"), list) else []
-        pending = [row for row in existing if isinstance(row, dict) and not row.get("ended_at")]
-        prior_run_ids = sorted(
-            {row["run_id"] for row in existing if isinstance(row, dict) and row.get("run_id") and row.get("ended_at")}
-            | set(record.get("prior_run_ids") or [])
-        )
-        record = entry["full_check"] = {
+    by_sha: dict[str, dict[str, Any]] = {}
+    if isinstance(record, dict):
+        raw_by_sha = record.get("by_sha")
+        if isinstance(raw_by_sha, dict):
+            for sha, item in raw_by_sha.items():
+                if sha:
+                    by_sha[str(sha)] = _normalize_full_check_sha_record(item)
+        top_sha = str(record.get("candidate_sha") or "")
+        if top_sha and top_sha not in by_sha:
+            legacy = _normalize_full_check_sha_record(record)
+            if legacy["requests"] or legacy.get("prior_run_ids"):
+                by_sha[top_sha] = legacy
+    sha_record = by_sha.get(candidate_sha) if candidate_sha else None
+    if sha_record is not None:
+        if sha_record.get("candidate_generation") != candidate_generation:
+            existing = sha_record["requests"]
+            pending = [row for row in existing if not row.get("ended_at")]
+            prior_run_ids = sorted(
+                {row["run_id"] for row in existing if row.get("run_id") and row.get("ended_at")}
+                | set(sha_record.get("prior_run_ids") or [])
+            )
+            sha_record = {
+                "candidate_generation": candidate_generation,
+                "requests": pending,
+                **({"prior_run_ids": prior_run_ids} if prior_run_ids else {}),
+            }
+            by_sha[candidate_sha] = sha_record
+    elif create and candidate_sha:
+        sha_record = {
+            "candidate_generation": candidate_generation,
+            "requests": [],
+        }
+        by_sha[candidate_sha] = sha_record
+    for sha in list(by_sha):
+        if sha != candidate_sha:
+            item = by_sha[sha]
+            if not item["requests"] and not item.get("prior_run_ids"):
+                del by_sha[sha]
+    if sha_record is not None or by_sha or isinstance(record, dict):
+        view: dict[str, Any] = {
             "candidate_sha": candidate_sha,
             "candidate_generation": candidate_generation,
-            "requests": pending,
-            **({"prior_run_ids": prior_run_ids} if prior_run_ids else {}),
+            "requests": sha_record["requests"] if sha_record is not None else [],
         }
-        return record["requests"]
-    record = entry["full_check"] = {
-        "candidate_sha": candidate_sha,
-        "candidate_generation": candidate_generation,
-        "requests": [],
-    }
-    return record["requests"]
+        if sha_record is not None and sha_record.get("prior_run_ids"):
+            view["prior_run_ids"] = sha_record["prior_run_ids"]
+        if by_sha:
+            view["by_sha"] = by_sha
+        entry["full_check"] = view
+    return sha_record
+
+
+def full_check_requests(entry: dict[str, Any], task: dict[str, Any]) -> list[dict[str, Any]]:
+    """The recorded requests for this SHA, keeping open requests per SHA across switches and re-handoffs."""
+    sha_record = _full_check_sha_record(entry, task, create=True)
+    return sha_record["requests"] if sha_record is not None else []
 
 
 def open_full_check_request(entry: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
-    """The last request, unless it already ended without a usable result."""
-    requests = full_check_requests(entry, task) if entry.get("full_check") else []
+    """The last request for this SHA, unless it already ended without a usable result."""
+    if not entry.get("full_check"):
+        return None
+    sha_record = _full_check_sha_record(entry, task, create=False)
+    requests = sha_record["requests"] if sha_record is not None else []
     return requests[-1] if requests and not requests[-1].get("ended_at") else None
 
 
@@ -1495,8 +1554,10 @@ def record_full_check_run(
         return False
     if full.get("status") == "unknown" or "dispatched" not in full:
         return False
-    used = {row.get("run_id") for row in entry["full_check"]["requests"]} | set(
-        entry["full_check"].get("prior_run_ids") or []
+    used = (
+        {row.get("run_id") for row in entry["full_check"]["requests"] if row.get("run_id") is not None}
+        | set(entry["full_check"].get("prior_run_ids") or [])
+        | set(request.get("seen_run_ids") or [])
     )
     earliest = _parse_iso(request["requested_at"]) - timedelta(minutes=1)
     for run in full.get("dispatched") or []:  # newest first; each has this head SHA
@@ -1658,14 +1719,18 @@ def request_full_checks(
                     "then hand off again."
                 )
                 write_activity_log(config, {**log, "type": "candidate_full_check_exhausted", "message": message})
+                extra_env = {
+                    "CANDIDATE_HEAD_SHA": candidate_sha,
+                    "CANDIDATE_BRANCH": branch,
+                    "CANDIDATE_CI_STATUS": "failure",
+                    "CANDIDATE_FULL_CHECK_STATUS": full["status"],
+                }
+                candidate_generation = str(task.get("candidate_generation") or "").strip()
+                if candidate_generation:
+                    extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
                 run_ai_status(
                     config, "reconcile-candidate", str(task["id"]), trim_text(message, 1500), actor="Supervisor",
-                    extra_env={
-                        "CANDIDATE_HEAD_SHA": candidate_sha,
-                        "CANDIDATE_BRANCH": branch,
-                        "CANDIDATE_CI_STATUS": "failure",
-                        "CANDIDATE_FULL_CHECK_STATUS": full["status"],
-                    },
+                    extra_env=extra_env,
                 )
                 changed = True
                 continue
@@ -1673,10 +1738,40 @@ def request_full_checks(
             delay = backoff[min(len(requests), len(backoff)) - 1]
             if (now - _parse_iso(last["ended_at"])).total_seconds() < delay:
                 continue
-        request = {"requested_at": utc_now(), "reason": reason, "outcome": "unconfirmed"}
+        seen_run_ids = sorted(
+            {run["id"] for run in (full.get("dispatched") or []) if run.get("id") is not None}
+        )
+        request = {
+            "requested_at": utc_now(),
+            "reason": reason,
+            "outcome": "unconfirmed",
+            **({"seen_run_ids": seen_run_ids} if seen_run_ids else {}),
+        }
         requests.append(request)
         persist_bus_state(config, bus_state)
         workflow = load_ci_check_policy()["workflow"].rsplit("/", 1)[-1]
+        # Approval can be withdrawn while the dispatch intent is written.
+        # Nothing has been sent yet, so undo only this attempt on a stale read.
+        still_current, stale_reason = approved_candidate_still_current(
+            config,
+            task,
+            ci_statuses={"queued", "running"},
+            full_check_statuses={*RETRYABLE_FULL_CHECKS, "requested"},
+        )
+        if not still_current:
+            requests.pop()
+            if not requests and not entry["full_check"].get("prior_run_ids"):
+                by_sha = entry["full_check"].get("by_sha")
+                if isinstance(by_sha, dict):
+                    by_sha.pop(candidate_sha, None)
+                    if not by_sha:
+                        entry["full_check"].pop("by_sha", None)
+            persist_bus_state(config, bus_state)
+            write_activity_log(config, {
+                **log, "type": "candidate_full_check_deferred", "message": trim_text(stale_reason, 600),
+            })
+            changed = True
+            continue
         try:
             run_gh(["api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow}/dispatches",
                     "-f", f"ref={branch}"])

@@ -2458,6 +2458,206 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         finally:
             t.doCleanups()
 
+    def test_first_read_trusted_head_change_in_sync_outbound_invalidates_approved_candidate(self):
+        self.approved_after_quick()
+        self.sync()
+        self.hub.finish(self.hub.runs[-1])
+        self.premerge.return_value = (False, "hold")
+        self.sync()
+        self.premerge.return_value = (True, "ok")
+        start = self.hub.count("pr", "view")
+
+        def gh(args, **kw):
+            if args[:2] == ["pr", "view"]:
+                self.hub.pr["headRefOid"] = "b" * 40 if self.hub.count("pr", "view") == start else self.sha
+            return self.hub.gh(args, **kw)
+
+        github_bus.run_gh.side_effect = gh
+        task = self.sync()
+        self.assertEqual(task["status"], "in_progress")
+        for field in ("reviewed_sha", "candidate_sha", "full_check_status"):
+            self.assertNotIn(field, task)
+        self.assertEqual((self.hub.merges, self.hub.pr["state"]), (0, "OPEN"))
+
+        # Restoring the old SHA after invalidation must still not merge.
+        github_bus.run_gh.side_effect = self.hub.gh
+        self.hub.pr["headRefOid"] = self.sha
+        self.sync()
+        self.assertEqual(self.hub.merges, 0)
+
+        # Branch mismatch, closed PR, or untrustworthy isDraft on an approved candidate
+        # must not invalidate the board or mutate bus_state.
+        for override in (
+            {"headRefName": "other/branch", "headRefOid": "b" * 40},
+            {"state": "CLOSED", "headRefOid": "b" * 40},
+            {"isDraft": "true", "headRefOid": "b" * 40},
+            {"isDraft": None, "headRefOid": "b" * 40},
+            {"isDraft": 1, "headRefOid": "b" * 40},
+        ):
+            with self.subTest(override=override):
+                t = FullCheckAfterApprovalTests()
+                t.setUp()
+                try:
+                    t.approved_after_quick()
+                    t.sync()
+                    before_task = t.task()
+                    before_bus = copy.deepcopy(t.bus())
+                    obs = {
+                        "url": t.hub.pr["url"],
+                        "state": "OPEN",
+                        "isDraft": False,
+                        "headRefName": t.BRANCH,
+                        "headRefOid": t.sha,
+                        "statusCheckRollup": [],
+                        **override,
+                    }
+                    bus_state = {"tasks": {"CARD": copy.deepcopy(before_bus)}}
+                    with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs):
+                        changed = github_bus.upsert_review_pr(
+                            t.config, bus_state, {"tasks": [t.task()]}, FakeGitHub.REPO, t.task()
+                        )
+                    self.assertFalse(changed)
+                    self.assertEqual(t.task(), before_task)
+                    self.assertEqual(bus_state["tasks"]["CARD"], before_bus)
+                finally:
+                    t.doCleanups()
+
+    def test_stale_reconcile_and_exhaustion_do_not_clobber_newer_handoff(self):
+        # Part A: regular poll must carry EXPECTED_CANDIDATE_GENERATION.
+        self.approved_after_quick()
+        self.sync()
+        self.hub.finish(self.hub.runs[-1])
+        new = self.commit()
+        swapped = []
+
+        def gh(args, **kw):
+            r = self.hub.gh(args, **kw)
+            if not swapped and args[:1] == ["api"] and "/actions/runs/2/jobs?" in args[1]:
+                swapped.append(True)
+                self.call("reopen", "withdraw", actor="Codex", REVIEWED_SHA=self.sha)
+                self.sha = self.hub.pr["headRefOid"] = new
+                self.hub.quick_run()
+                self.handoff()
+                self.assertEqual((self.task()["status"], self.task()["candidate_sha"]), ("review", new))
+            return r
+
+        github_bus.run_gh.side_effect = gh
+        self.sync()
+        self.assertTrue(swapped)
+        self.assertEqual((self.task()["status"], self.task()["candidate_sha"]), ("review", new))
+
+        # Part B: retry exhaustion reconcile must also guard against a newer generation.
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.approved_after_quick()
+            t.hub.on_dispatch = "refuse"
+            for _ in range(github_bus.FULL_CHECK_DEFAULTS["max_attempts"] * 2):
+                if len(t.bus().get("full_check", {}).get("requests", [])) >= github_bus.FULL_CHECK_DEFAULTS["max_attempts"]:
+                    break
+                t.sync(1801)
+            self.assertEqual(len(t.bus()["full_check"]["requests"]), github_bus.FULL_CHECK_DEFAULTS["max_attempts"])
+            new2 = t.commit()
+            real_log = github_bus.write_activity_log
+            exhaust_swapped = []
+
+            def log_and_handoff(config, payload):
+                real_log(config, payload)
+                if not exhaust_swapped and payload.get("type") == "candidate_full_check_exhausted":
+                    exhaust_swapped.append(True)
+                    t.call("reopen", "withdraw", actor="Codex", REVIEWED_SHA=t.sha)
+                    t.sha = t.hub.pr["headRefOid"] = new2
+                    t.hub.quick_run()
+                    t.handoff()
+                    self.assertEqual((t.task()["status"], t.task()["candidate_sha"]), ("review", new2))
+
+            with mock.patch.object(github_bus, "write_activity_log", side_effect=log_and_handoff):
+                t.sync(1801)
+            self.assertTrue(exhaust_swapped)
+            self.assertEqual((t.task()["status"], t.task()["candidate_sha"]), ("review", new2))
+        finally:
+            t.doCleanups()
+
+    def test_unapproved_other_sha_preserves_pending_full_check_request_for_previous_sha(self):
+        self.approved_after_quick()
+        self.hub.on_dispatch = "accept but lose"
+        self.sync()
+        old = self.sha
+        self.call("reopen", "withdraw", actor="Codex", REVIEWED_SHA=old)
+        self.sha = self.hub.pr["headRefOid"] = self.commit()
+        self.hub.quick_run()
+        self.handoff()
+        self.sync()
+        self.assertEqual(self.bus()["full_check"]["requests"], [])
+        self.call("reopen", "withdraw", actor="Codex2", REVIEWED_SHA=self.sha)
+        self.sha = self.hub.pr["headRefOid"] = old
+        self.handoff()
+        self.sync()
+        self.assertNotIn("reviewed_sha", self.task())
+        self.approve()
+        self.sync()
+        self.assertEqual(self.hub.dispatches, 1)
+        # After appear timeout and backoff, retry attempt 2 fires.
+        self.sync(301)
+        self.assertEqual(self.hub.dispatches, 1)
+        self.sync(61)
+        self.assertEqual(self.hub.dispatches, 2)
+
+    def test_preexisting_cancelled_run_within_tolerance_is_not_bound_to_new_dispatch(self):
+        self.approved_after_quick()
+        self.hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "cancelled"), conclusion="cancelled")
+        self.hub.on_dispatch = "accept but lose"
+        self.sync()
+        self.sync()
+        self.sync(61)
+        self.assertEqual(self.hub.dispatches, 1)
+        req = self.bus()["full_check"]["requests"][0]
+        self.assertIsNone(req.get("run_id"))
+        self.assertIsNone(req.get("ended_at"))
+        self.sync(210)
+        self.assertEqual(self.hub.dispatches, 1)
+        self.sync(61)
+        self.assertEqual(self.hub.dispatches, 2)
+
+        # Positive control: when dispatch creates a new run, it binds run 3, not cancelled run 2.
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.approved_after_quick()
+            cancelled = t.hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "cancelled"), conclusion="cancelled")
+            t.sync()
+            t.sync()
+            self.assertEqual(t.hub.dispatches, 1)
+            bound_id = t.bus()["full_check"]["requests"][0]["run_id"]
+            self.assertEqual(bound_id, t.hub.runs[-1]["id"])
+            self.assertNotEqual(bound_id, cancelled["id"])
+        finally:
+            t.doCleanups()
+
+    def test_withdrawal_after_persist_before_dispatch(self):
+        self.approved_after_quick()
+        persist = github_bus.persist_bus_state
+        withdrawn = []
+
+        def save(config, state):
+            persist(config, state)
+            if not withdrawn and self.bus().get("full_check", {}).get("requests"):
+                withdrawn.append(True)
+                self.call("reopen", "withdraw", actor="Codex2", REVIEWED_SHA=self.sha)
+
+        with mock.patch.object(github_bus, "persist_bus_state", side_effect=save):
+            self.sync()
+        self.assertTrue(withdrawn)
+        self.assertEqual((self.task()["status"], self.hub.dispatches), ("in_progress", 0))
+        self.assertFalse(self.bus().get("full_check", {}).get("requests"))
+
+        self.handoff()
+        self.sync()
+        self.approve()
+        self.sync()
+        self.assertEqual(self.hub.dispatches, 1)
+        self.assertEqual(len(self.bus()["full_check"]["requests"]), 1)
+
     def test_the_switch_stops_requests_but_not_the_gate(self):
         self.config["github_bus"]["full_check"] = {"enabled": False}
         self.approved_after_quick()
