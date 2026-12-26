@@ -2,7 +2,21 @@
 
 接回 [UX5-AUDIT 工作包](../../../project/ux-v5-workpackets/UX5-AUDIT.md)，設計基準 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/`（`UC_20.txt`、`S20_1.txt`、`S20_2.txt`、`S20_3.txt`）。對照基準為已合併的 `UX4-AUDIT`（`#62`）與 `UX5-AUDIT-DEV` 至 `DEV-21`（含 [ux5-subflow-behavior.md](ux5-subflow-behavior.md) 列出的 G1–G12 產品缺口）。
 
-**版本資訊**
+## Codex2 接手 PR #603（2026-12-26）
+
+本輪實測 `5f8d355bb6dc6f8ab51d4852e4f4920791ac7de4`，父提交依序為 dev `2e94ae10e62dfd48aa2bf3ff6a0bf4be040c53d3` 與原候選 `7e00e76dfa7506de698007a0ff9729284c32ec64`。接手分支 `codex2/ux5-audit` 與原 PR 分支 `antigravity/ux5-audit` 同步同一候選。實測後僅補本文件。以下 §1、§2 的差異及修復清單延續適用，稽核模組、前端及模組測試與原候選相同。G5a 歸檔復原提交 `742c77fdb0cdc4c518d04253c1bcda75318d4c86` 仍在歷史中。原始歸檔本輪未找到，未發現另一份未提交稽核修改。
+
+| 項目 | 實測與重現方式 | 仍待驗證 |
+| --- | --- | --- |
+| PR #603 合併衝突 | 原版與 dev 執行 `git merge-tree --write-tree` 在 api/openapi.yaml、api/schema-index.json、qa/test-catalog.json 衝突。合併後執行 `python3 api/build_contracts.py`，按案例重新計數 230+14。逐鍵比對兩親聯集及內容，288 operations、535 schemas、70 events、288 fixtures、288 RBAC、244 cases，均無遺失或額外鍵。 | 僅本庫契約 |
+| UC-20-A/B/C、G1–G12 | 依 §3 的 pytest 命令重跑，子流程 27 pass、其餘模組 290 pass / 6 skip、UX5+UX4 QA 10 pass、離線 audit UAT 35 pass、PG16 登錄 8 pass / 41 deselected、mock 與 runner 22 pass，全部 exit 0。使用 `PYTHONPATH=apps/api/src:.` 與 `python3 -m pytest`。 | 六項 hosted 案例見下 |
+| S20.1–S20.3 | §3 Node 命令 272 pass，涵蓋權限撤回、未知結果、重新載入競態及復原。`npm run build --prefix apps/admin` 通過，Vite 有大檔警告。 | jsdom 不能驗收實機 |
+| 契約與遷移 | §3 文件、契約（521 正向、532 負向）、產生器一致性、SQL（2819 statements）、main --check、git diff --check 皆 exit 0。公開庫檢查因預置絕對路徑 node_modules 連結 exit 1，暫移連結後重跑 exit 0，再還原連結。 | 未更動 migration，需新候選 PG16 |
+| PostgreSQL 16 | 舊版 [run 51924033218 attempt 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51924033218/attempts/1) 六個 jobs 成功。下載 pg16-module-storage-51924033218-1 核對 version.txt 為 16.16，audit.xml 80 pass，含重裝拒絕、展延交易、展延 HTTP、重啟交易、底稿回覆 HTTP、強制 RLS。 | 新候選須另核對相同六案，見同 SHA handoff 與 CI artifact |
+| operational_acceptance_sha | 尚無實際 merge SHA | 合併後重跑並核對原件 |
+| ux_v5_acceptance_report | 尚無合併後實機報告 | 1440×900 繁中三畫面、負向權限、未知與復原均須瀏覽器原件。治理政策仍 TBD |
+
+**前輪版本資訊（歷史證據）**
 
 - 分支：`antigravity/ux5-audit`，基底已正常 merge 同步 `origin/dev@bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`（前次同步基準 `78ecd95b1d504d820845e678e7fc4b9d40a0febf`，前次候選 `68271aff4b0c505dfd740c358b52327ba9e5aed4` 保留於正常 merge 歷史）。
 - 實跑驗證程式版本（`TEST_SHA`）：`7599a59eb507a14116130a54194ceac97f361519`（merge commit）。其後僅更新本驗收文件。
