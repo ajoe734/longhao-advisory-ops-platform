@@ -10,10 +10,11 @@ import pytest
 
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso
-from modules.contracts_entitlements.domain import wire_time
+from modules.contracts_entitlements.domain import ActorContext, wire_time
 from modules.subscriptions.service import RECHECK_INTERVAL
 from qa.test_ux_v4_matching import auth
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
+from tests.modules.contracts_entitlements.termination import termination_request
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
     STD_SERVICE_CODE, _advance_clock, _monthly_review, _unknown_activation, harness,
 )
@@ -206,7 +207,7 @@ def test_invalid_activation_receipt_stays_unknown_until_the_original_is_verified
             response = h.call("contract-operator", "POST", retry, reason, key=key, expect=(409, 202))
             assert (response.status, response.body.get("code")) == (409, "activation_result_unknown")
         else:
-            h.world.tick()
+            h.service("M02", "subscriptions").sync_active()
         current = h.call("member-a", "GET", path).body
         assert current["legendflow"] == {"state": "unknown", "receipt": None}
         assert current["waiting_on"] == "website" and current["contract_id"] == contract
@@ -222,6 +223,62 @@ def test_invalid_activation_receipt_stays_unknown_until_the_original_is_verified
     assert recovered["state"] == "acknowledged" and recovered["receipt"] == valid
     assert recovered["backfilled_at"] and recovered["event_ref"] == before["legendflow"]["event_ref"]
     assert h.submissions_for(app) == [scope]
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["worker-backfill", "operator-resend"])
+def test_activation_lookup_rechecks_contract_version_even_when_right_ids_stay_active(harness, monkeypatch, manual):
+    h = harness
+    app, contract, right = _unknown_activation(h)
+    path = f"{APPLICATIONS}/{app}"
+    scope = h.world.tenant_id, app, (right,)
+    provider = h.service("M02", "legendflow_subscriptions")
+    if manual:
+        provider.not_executed[scope] = "synthetic:original-not-executed"
+        provider.mode = "acknowledged"
+    else:
+        provider.acknowledge(*scope, ("model-a",))
+    before = h.call("contract-operator", "GET", path).body
+    original = h.call("contract-operator", "GET", f"/contracts/{contract}")
+    notice = termination_request(
+        h, original.body["customer_id"], contract, requested_at=wire_time(h.now),
+        effective_at=wire_time(h.now + timedelta(days=2)), reason_code="customer_request",
+        refund_evaluation_required=True,
+    )
+    changes, sends = [], []
+    lookup, submit = provider.lookup, provider.submit
+
+    def concurrent_change(*args):
+        receipt = lookup(*args)
+        if args == scope and not changes:
+            # Use the command directly so a second TestClient thread need not acquire the relay lock.
+            operator = ActorContext(scope[0], h.actor_id("contract-operator"), frozenset({"contract_operator"}))
+            changes.append(h.service("M02", "service").terminate_contract(
+                operator, contract, notice, expected_version=original.body["version"], idempotency_key=str(uuid4()),
+            ).data)
+        return receipt
+
+    monkeypatch.setattr(provider, "lookup", concurrent_change)
+    monkeypatch.setattr(provider, "submit", lambda *args: (sends.append(args), submit(*args))[1])
+    retry = path + "/activation-sync/retry"
+    reason = {"reason_code": "provider_confirmed_not_executed"}
+    key = f"recheck-version-{uuid4()}"
+    if manual:
+        response = h.call("contract-operator", "POST", retry, reason, key=key, expect=(202, 409))
+    else:
+        h.service("M02", "subscriptions").sync_active()
+    assert len(changes) == 1 and changes[0]["version"] == original.body["version"] + 1
+    changed = h.call("contract-operator", "GET", path).body
+    assert changed["entitlement"] == before["entitlement"] == {"state": "active", "active_ids": [right]}
+    assert changed["termination_effective_at"] == notice["effective_at"]
+    assert sends == [] and changed["legendflow"] == before["legendflow"]
+    assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+    if manual:
+        assert (response.status, response.body["code"]) == (409, "activation_not_recoverable")
+        h.call("contract-operator", "POST", retry, reason, key=key, expect=(202,))
+    h.world.tick()
+    verified = h.call("contract-operator", "GET", path).body["legendflow"]
+    assert verified["state"] == "acknowledged" and verified["event_ref"] == before["legendflow"]["event_ref"]
+    assert sends == ([(*scope, ("model-a",))] if manual else [])
 
 
 @pytest.mark.parametrize("manual", [False, True], ids=["worker", "operator"])
