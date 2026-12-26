@@ -371,6 +371,11 @@ function retainsReview(current: RecordView, saved: UsageReview) {
 const same = (left: unknown, right: unknown) => canonicalJson(left) === canonicalJson(right);
 const prefix = (now: unknown[], before: unknown[]) => Array.isArray(now) && same(now.slice(0, before.length), before);
 
+// Compare every speaker and consent reference, including the original evidence ID.
+export function sameActivity(saved: Use, sent?: Activity) {
+  return same(saved.activity, sent);
+}
+
 // Material hashes bind the bytes but omit the attachment ID, label and creator.
 // New decisions may be appended without replacing evidence already seen.
 export function retainsMaterialRevision(row: Variant | undefined, original: Variant) {

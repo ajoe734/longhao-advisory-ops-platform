@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from "react";
 import {
   audiences, channels, claimKinds, ComplianceApi, denied, documents, findingCategories, performanceBases, periods, purposes,
-  retainsMaterialRevision, services, states, target,
+  retainsMaterialRevision, sameActivity, services, states, target,
   type Activity, type Claim, type Decision, type Material, type Queue, type Use, type Variant,
 } from "./api";
 import { StatePanel } from "../../shell/states";
@@ -383,9 +383,8 @@ function MaterialDetail({ commands, material, canCreate }: {
               && use.audience === body.audience && use.channel === body.channel && use.source_ref === effective.source_ref
               && use.placement_ref === placement && sameEvidence(use.evidence, evidence) && use.cost_twd_cents === body.cost_twd_cents
               && use.opportunities === body.opportunities && use.conversions === body.conversions
-              && use.activity?.held_at === activity?.held_at && use.activity?.ended_at === activity?.ended_at
-              && use.activity?.attendees === activity?.attendees && use.activity?.speakers.length === activity?.speakers.length
-              && use.activity?.consent_refs.length === activity?.consent_refs.length;
+              && sameActivity(use, activity)
+              && (consent ? !!use.consent_evidence && sameEvidence(use.consent_evidence, consent) : use.consent_evidence == null);
           } };
       }}>
         <p>{purposes[effective.purpose]}／{audiences[effective.audience]}／{channels[effective.channel]} · {effective.source_ref}</p>
