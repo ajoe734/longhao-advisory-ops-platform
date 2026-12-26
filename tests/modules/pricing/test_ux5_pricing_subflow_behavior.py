@@ -196,11 +196,19 @@ class Case:
         return [(row["action"], row["actor_id"], row["version"]) for row in rows]
 
     @contextmanager
-    def refuses(self, status, code):
+    def refuses(self, status, code, *, clarification=False):
         """No table of this quote may change, whichever layer refused."""
         before, answers = self.stored(), []
         yield answers.append
-        assert self.stored() == before
+        if clarification:
+            after = self.stored()
+            assert after[:3] == before[:3]
+            for prior, rows in zip(before[3:], after[3:]):
+                assert rows[:-1] == prior
+            assert self.audit()[-1][0] == "record_clarification"
+            assert after[-1][-1][4] == "pricing.clarification"
+        else:
+            assert self.stored() == before
         for response in answers:
             assert (response.status_code, response.json().get("code")) == (status, code), response.text
 
@@ -578,7 +586,7 @@ def test_c_e02_consent_to_an_old_or_expired_version_opens_nothing_until_a_new_co
         else:
             case.originals.now = END
         number = case.read()["number"]
-        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+        with case.refuses(409, "QUOTE_DECISION_INVALID", clarification=True) as answer:
             answer(case.receipt("accepted", **first))
         assert not case.accepted()
         old = case.read()
@@ -746,7 +754,7 @@ def test_e_n01_a_refused_or_expired_offer_closes_and_the_member_keeps_the_origin
             assert ok(case.receipt("rejected"))["status"] == "rejected"
         else:
             case.originals.now = END
-            with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+            with case.refuses(409, "QUOTE_DECISION_INVALID", clarification=True) as answer:
                 answer(case.receipt("accepted"))
         with case.refuses(409, "QUOTE_PREVIEW_UNAVAILABLE") as answer:
             answer(case.preview())
@@ -771,8 +779,10 @@ def test_e_e01_a_withdrawn_approval_stops_the_offer_and_new_terms_need_a_new_con
         assert old["withdrawn"] and old["receipts"] == (["delivered"] if sent else [])
         with case.refuses(409, "QUOTE_PREVIEW_UNAVAILABLE") as answer:
             answer(case.preview())
-        with case.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+        with case.refuses(409, "QUOTE_DECISION_INVALID", clarification=True) as answer:
             answer(case.receipt("accepted"))
+        assert case.read()["clarifications"][0]["version"] == 2
+        old = {**old, "clarifications": case.read()["clarifications"]}
         replacement = ok(case.revise())
         assert (replacement["number"], replacement["status"]) == (2, "pending_approval")
         ok(case.review())
