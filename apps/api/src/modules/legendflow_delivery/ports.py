@@ -433,10 +433,10 @@ class SendJournal:
                 db.execute("BEGIN IMMEDIATE")
                 # Pre-guard hashes cannot be inverted to recover the provider key.
                 # Persist quarantine across processes, including newly built IDs.
-                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_guard'").fetchone():
-                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('dispatch','accepted')").fetchone():
-                        db.execute("CREATE TABLE IF NOT EXISTS legacy_history (quarantined INTEGER)")
-                        db.execute("INSERT INTO legacy_history VALUES (1)")
+                tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                db.execute("CREATE TABLE IF NOT EXISTS journal_policy (reason TEXT PRIMARY KEY)")
+                if "provider_guard" not in tables and tables.intersection({"dispatch", "accepted"}):
+                    db.execute("INSERT OR IGNORE INTO journal_policy VALUES ('legacy_history')")
                 db.execute("CREATE TABLE IF NOT EXISTS dispatch (identity TEXT PRIMARY KEY, generation INTEGER NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS accepted (identity TEXT PRIMARY KEY, reference_hash TEXT)")
                 db.execute("CREATE TABLE IF NOT EXISTS provider_guard "
@@ -453,9 +453,7 @@ class SendJournal:
                    "ON CONFLICT(key_hash) DO UPDATE SET held=1", (provider, identity))
 
     def _restricted(self, db) -> bool:
-        return self.lookup_only or bool(db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_history'"
-        ).fetchone())
+        return self.lookup_only or bool(db.execute("SELECT 1 FROM journal_policy").fetchone())
 
     def _generation(self, db, identity: str, provider: str) -> int | None:
         row = db.execute("SELECT generation FROM dispatch WHERE identity=?", (identity,)).fetchone()
@@ -485,7 +483,8 @@ class SendJournal:
 
     def _eligible(self, db, identity: str, provider: str, generation: int) -> bool:
         previous = self._generation(db, identity, provider)
-        if previous is None or previous >= generation or db.execute("SELECT 1 FROM accepted WHERE identity=?", (identity,)).fetchone():
+        if (previous is None or previous >= generation
+                or db.execute("SELECT 1 FROM accepted WHERE identity=?", (identity,)).fetchone()):
             return False
         # A restored publication can acquire a different local message ID.
         # Only the ID that claimed this tenant/key may retry after rejection.

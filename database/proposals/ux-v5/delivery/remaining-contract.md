@@ -47,7 +47,7 @@ cp database/proposals/ux-v5/delivery/remaining-contract.patch "$R"
 F=database/proposals/ux-v5/delivery/remaining-contract.md
 R=$(mktemp -d)
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' "$F" > "$R/test_proposal.py"
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src:tests/modules/legendflow_delivery "$PY" -m pytest -q -p no:cacheprovider --rootdir=. --import-mode=importlib --tb=short "$R/test_proposal.py"
+PYTHONDONTWRITEBYTECODE=1 XDG_STATE_HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d) PYTHONPATH=.:apps/api/src:tests/modules/legendflow_delivery "$PY" -m pytest -q -p no:cacheprovider --rootdir=. --import-mode=importlib --tb=short "$R/test_proposal.py"
 ```
 
 ```python
@@ -59,7 +59,8 @@ from psycopg.conninfo import make_conninfo
 from psycopg import sql
 from test_ux5_persistent_composition import cluster, pg, _host, _created
 from test_ux5_remaining_delivery_flows import decision
-from conftest import TENANT, OPERATOR, NOW, send_receipt
+from conftest import TENANT, OPERATOR, NOW, send_receipt, operator, member_a, isolated_journal
+import pytest
 from modules.legendflow_delivery.domain import ActorContext, wire_time
 
 
@@ -101,4 +102,46 @@ def test_proposal(pg, cluster):
     rows = restored.service(environment="test").list_deliveries(actor).data["items"]
     assert {row["state"] for row in rows} == {"delivered"}
     assert len({row["receipts"][0]["id"] for row in rows}) == 2
+
+
+@pytest.mark.parametrize("restore", ["blank", "rebuild", "both"])
+def test_pg_consumer_restore_per_channel(pg, cluster, member_a, operator, monkeypatch, tmp_path, restore):
+    from types import SimpleNamespace
+    from test_ux5_postgres_repository import BIND, KEYS, _instance
+
+    host = _instance(pg)
+    host.service(environment="test").bind_member_channel(member_a, BIND, idempotency_key="bind-line-0001")
+    event = _created()
+
+    def enqueue(target):
+        consumer = target.consumer(tenant_id=TENANT, environment="test")
+        assert consumer.consume(event).status == "applied"
+        assert consumer.consume(event).status == "duplicate"
+
+    def ids(target):
+        return {item["id"] for item in target.service(environment="test").list_deliveries(operator).data["items"]}
+
+    if restore == "blank":
+        enqueue(host)
+    source = pg.db.info.dbname
+    pg.db.close()
+    backup = "backup_" + uuid4().hex
+    with psycopg.connect(cluster[0], dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(backup), sql.Identifier(source)))
+    if restore != "blank":
+        enqueue(host)
+    original = ids(host)
+    assert host.dispatch_worker(environment="test").run_once("initial", TENANT).accepted == 3
+    if restore != "rebuild":
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "replacement"))
+    if restore == "both":
+        monkeypatch.setenv("LONGHAO_DELIVERY_LOOKUP_ONLY", "1")
+    restored = _instance(SimpleNamespace(dsn=make_conninfo(pg.dsn, dbname=backup)), like=host)
+    if restore != "blank":
+        enqueue(restored)
+        assert ids(restored).isdisjoint(original)
+    else:
+        assert ids(restored) == original
+    assert restored.dispatch_worker(environment="test").run_once("restart", TENANT).accepted == 3
+    assert sorted(host.channel_send.sent) == sorted(host.channel_send.looked_up) == sorted(KEYS)
 ```
