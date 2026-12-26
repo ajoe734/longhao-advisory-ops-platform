@@ -4,7 +4,7 @@ import { useLayoutEffect, useMemo, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, ReceiptContext, RegistrationQueue, RegistrationReviewPanel, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
-import type { RefundTimeline, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
+import type { RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
 import { instantMicros } from "../features/analytics/AnalyticsTime";
@@ -537,7 +537,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
   );
   // Each successful contract read starts a fresh lookup, even for the same
   // application. Never show the previous snapshot's refund during that lookup.
-  const [refund, reloadRefund] = useViewState<{ source: Contract; value?: RefundTimeline | null } | null>(
+  const [refund, reloadRefund] = useViewState<{ source: Contract; value?: Progress["refund"] } | null>(
     async () => {
       if (!currentContract?.application_id) return null;
       const source = currentContract;

@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { taipeiTime } from "../../shell/runtime";
 import { instantMicros } from "../analytics/AnalyticsTime";
+import type { Progress } from "../subscriptions/api";
+import { refundDisplay } from "../subscriptions/refund";
 import type { Contract, Entitlement, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
-export interface RefundTimeline { state: string; id: string | null; confirmed_at: string | null }
 export interface RenewalRequest { effectiveAt: string; amount: string; consentId: string }
 export interface TerminationRequest {
   requestedAt: string;
@@ -37,23 +38,6 @@ function noticeTime(value: string, original: boolean) {
   return fromTaipei(value);
 }
 
-function refundStatus(refund: RefundTimeline | null | undefined) {
-  if (refund === null) return "無退款案件";
-  if (!refund) return;
-  const pendingReview = refund.state === "review_pending" && refund.id === null;
-  if (!pendingReview && (typeof refund.id !== "string" || !refund.id)) return;
-  if (refund.state === "confirmed" || refund.state === "accounting_adjusted") {
-    if (typeof refund.confirmed_at !== "string" || instantMicros(refund.confirmed_at) === null) return;
-    return "已確認退回 " + taipeiTime(refund.confirmed_at);
-  }
-  if (refund.confirmed_at !== null) return;
-  if (refund.state === "rejected") return "不予退款";
-  if (refund.state === "failed") return "退款失敗";
-  if (["review_pending", "approval_pending", "approved", "submitted", "reconciliation_required"].includes(refund.state)) {
-    return "退款待查，不影響終止日期";
-  }
-}
-
 function beforeCutoff(time: string, cutoff: string | null | undefined) {
   if (!cutoff) return true;
   const start = instantMicros(time);
@@ -73,7 +57,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   /** Every contract of the customer, so the services that stay are visible next to the one that changes. */
   entitlements: ViewState<Entitlement[]>;
   onReloadEntitlements: () => void;
-  refund: RefundTimeline | null | undefined;
+  refund: Progress["refund"];
   loadingRefund: boolean;
   onReloadRefund: () => void;
   busy: boolean;
@@ -117,14 +101,14 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
     && !busy && !!start && difference === 0 && !!amount.trim() && (!priceChanged || !!consent.trim());
   const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract");
   const scheduled = contract.termination_effective_at && contract.state !== "terminated";
-  const refundText = refundStatus(refund);
+  const timeline = refundDisplay(refund);
 
   return <section className="m02-panel" aria-label="契約變更、續期與終止影響">
     <p>作用對象：契約 {contract.id}（版本 {contract.version}）。只影響這一份契約。</p>
     {contract.state === "terminated" && <dl aria-label="終止與退款時間線">
       <dt>權益截止</dt><dd>{taipeiTime(contract.terminated_at)}・終止已生效</dd>
-      <dt>退款狀態</dt><dd>{refundText ?? "目前無法確認"}
-        {refundText && refund?.id && <>・原退款 <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a>（由財會處理，本頁不執行退款）</>}
+      <dt>退款狀態</dt><dd>{timeline.impact}
+        {timeline.id && <>・原退款 <a href={"#/finance/refunds/" + timeline.id}>{timeline.id}</a>（由財會處理，本頁不執行退款）</>}
         <button type="button" disabled={loadingRefund} onClick={onReloadRefund}>重新查詢退款</button></dd>
     </dl>}
     {scheduled && <p role="status">{current ? "已登記終止，服務至" : "已登記終止，預定生效時間為"} {taipeiTime(contract.termination_effective_at ?? null)}。

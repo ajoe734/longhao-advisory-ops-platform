@@ -4,6 +4,7 @@ import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { request, SubscriptionApiError, type Progress, type SignatureLookup } from "./api";
 import { Checkout } from "./Checkout";
+import { refundDisplay } from "./refund";
 import { corrections, customerNotice, relations, settled, waiting, type Correction } from "./work";
 import "./styles.css";
 
@@ -18,10 +19,6 @@ const labels: Record<string, string> = {
 };
 const signatureLabels: Record<string, string> = {
   not_started: "尚未簽署", pending: "等待客戶簽署", unknown: "簽署結果待查", failed: "原簽署未成立", expired: "原簽署已逾期", verified: "已驗證",
-};
-const refundLabels: Record<string, string> = {
-  review_pending: "待財會評估", approval_pending: "待核准", approved: "已核准，待執行", submitted: "已送出，待結果",
-  reconciliation_required: "結果待查", confirmed: "已確認退回", accounting_adjusted: "已確認退回並完成調整", failed: "退款失敗", rejected: "不予退款",
 };
 
 const intervals: Record<string, string> = { month: "月", year: "年", one_time: "一次" };
@@ -183,17 +180,17 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
 }
 
 function EndedNotice({ progress }: { progress: Progress }) {
-  const { refund, payment, termination_effective_at: end } = progress;
+  const { payment, termination_effective_at: end } = progress;
   if (progress.company_acceptance === "rejected") return <p role="status">{payment.state === "refund_review"
     ? "不承接／款項處理中。款項處理不會改變不承接結論，其他有效契約不受影響。"
     : payment.state === "refunded" ? "不承接，原款項已退回。其他有效契約不受影響。" : "本次申辦不承接。其他有效契約不受影響。"}</p>;
   if (!end) return null;
+  const refund = refundDisplay(progress.refund);
   return <dl aria-label="終止與退款時間線">
     <dt>權益截止</dt><dd>{taipei(end)}（{progress.contract_state === "terminated" ? "終止已生效"
       : progress.entitlement.state === "active" ? "尚未到期，服務繼續" : "終止尚未生效"}）</dd>
-    <dt>退款狀態</dt><dd>{refund ? refundLabels[refund.state] ?? refund.state : "不需退款評估"}
-      {refund?.id && <> · <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a></>}
-      {refund?.confirmed_at && <> · {taipei(refund.confirmed_at)}</>}</dd>
+    <dt>退款狀態</dt><dd>{refund.overview}
+      {refund.id && <> · <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a></>}</dd>
   </dl>;
 }
 
