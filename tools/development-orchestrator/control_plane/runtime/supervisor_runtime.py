@@ -4408,7 +4408,8 @@ def proactive_claim_plan_for_idle_agent(
 ) -> dict[str, str] | None:
     if not helper_settings.get("enabled", True):
         return None
-    if (task.get("status") == "acceptance" or is_failed_evidence_request(task.get("acceptance_review_request"))) and task.get("acceptance_review_request") is not None:
+    review_request = task.get("acceptance_review_request")
+    if review_request is not None and (task.get("status") == "acceptance" or is_failed_evidence_request(review_request)):
         return None
 
     allowed_statuses = {str(value).lower() for value in helper_settings.get("task_statuses", ["backlog", "todo", "in_progress", "review"])}
@@ -5540,6 +5541,23 @@ def handle_worker_failure_signal(
     return True, True
 
 
+def _failed_review_receipt_matches(worker: dict[str, Any], task: dict[str, Any]) -> bool:
+    """The assessment itself leaves the task blocked. Only its own receipt settles this run."""
+    metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
+    request = (metadata.get("task") or {}).get("acceptance_review_request")
+    resolved = task.get("acceptance_review_request")
+    receipt = (task.get("worker_outcomes") or {}).get(worker.get("run_id"))
+    return bool(
+        is_failed_evidence_request(request) and is_failed_evidence_request(resolved)
+        and resolved.get("request_id") == request.get("request_id")
+        and resolved.get("state") == "declined" and resolved.get("resolved_run_id") == worker.get("run_id")
+        and isinstance(receipt, dict) and receipt.get("command") == "decline-acceptance-review"
+        and receipt.get("outcome") == "advanced" and receipt.get("role") == "reviewer"
+        and receipt.get("agent") == resolved.get("resolved_by") == request["reviewer"]
+        and all(receipt.get(k) == request[k] == resolved.get(k) for k in ("candidate_sha", "candidate_generation"))
+    )
+
+
 def finalize_exited_worker(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -5556,8 +5574,12 @@ def finalize_exited_worker(
 
     fresh_tasks = task_index_from_status(config, load_status(config))
     fresh_task = fresh_tasks.get(worker.get("task_id")) or {}
-    requires_receipt = bool(((worker.get("request_snapshot") or {}).get("metadata") or {}).get("dispatch_role"))
+    metadata = (worker.get("request_snapshot") or {}).get("metadata") or {}
+    failed_review = is_failed_evidence_request((metadata.get("task") or {}).get("acceptance_review_request"))
+    requires_receipt = failed_review or bool(metadata.get("dispatch_role"))
     receipt = (fresh_task.get("worker_outcomes") or {}).get(worker.get("run_id"))
+    if failed_review and not _failed_review_receipt_matches(worker, fresh_task):
+        receipt = None
     if receipt and receipt.get("outcome") in {"advanced", "blocked", "progress"}:
         if receipt["outcome"] == "progress":
             consume_progress_outcome(
@@ -5619,7 +5641,7 @@ def finalize_exited_worker(
         finalize_queue_event_record(config, state, worker, "completed")
     else:
         outcome = worker_reported_outcome(worker)
-        if outcome and outcome.get("outcome") == "blocked" and apply_worker_reported_block(config, worker, outcome):
+        if not failed_review and outcome and outcome.get("outcome") == "blocked" and apply_worker_reported_block(config, worker, outcome):
             consume_worker_result(
                 worker, outcome, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
             )
@@ -5635,8 +5657,7 @@ def finalize_exited_worker(
                 },
             )
             return True
-        if (outcome and outcome.get("outcome") in {"advanced", "progress"}
-                and not (worker.get("request_snapshot", {}).get("metadata") or {}).get("dispatch_role")):
+        if outcome and outcome.get("outcome") in {"advanced", "progress"} and not requires_receipt:
             if not consume_progress_outcome(
                 config, worker, outcome, now=now, state=state, task=fresh_task, task_map=fresh_tasks
             ):
@@ -6600,6 +6621,19 @@ def worker_matches_current_assignment(
         normalize_agent_id(agent_name),
     }
     agent_ids.discard("")
+    request = task.get("acceptance_review_request")
+    queued = (((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}).get(
+        "acceptance_review_request"
+    )
+    if is_failed_evidence_request(queued):
+        if _failed_review_receipt_matches(worker, task):
+            return True
+        if request != queued:
+            return False
+    elif is_failed_evidence_request(request) and worker.get("status") == "running":
+        # Let the in-flight attempt exit and commit its own outcome. No new
+        # delivery may overlap it, including a retry of this old request.
+        return agent_name in (task.get("owner"), task.get("reviewer"))
     decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
     return decision is not None and normalize_agent_id(decision.target_agent) in agent_ids
 

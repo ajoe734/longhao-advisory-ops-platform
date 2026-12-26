@@ -4,10 +4,14 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from adapters.base import DeliveryResult
+from common import apply_worker_unit_env
 from control_plane.runtime import supervisor_runtime as supervisor
+from control_plane.tests.test_task_board_commands import FailedEvidenceBoard
 from orchestrator_test_support import EvidenceOutputIsolation
 
 
@@ -17,6 +21,133 @@ def _ago_iso(**delta) -> str:
     moment = datetime.now(timezone.utc) - timedelta(**delta)
     return moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
+
+
+class FailedEvidenceDispatchTests(FailedEvidenceBoard, unittest.TestCase):
+    """Exercise the real queue, admission, worktree and receipts, without launching a provider."""
+
+    def setUp(self):
+        super().setUp()
+        self.call("blocker", "Await assessment", "Codex2")
+        self.request(actor="Supervisor")
+        self.state = {"workers": {}}
+        adapter = mock.patch.object(supervisor, "build_adapter")
+        self.deliver = adapter.start().return_value.deliver
+        self.addCleanup(adapter.stop)
+        self.deliver.return_value = DeliveryResult(True, "codex", "codex", "codex", True, False, run_id="r1")
+
+    def dispatch(self):
+        return supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={})
+
+    def events(self):
+        return supervisor.load_event_queue(self.config)
+
+    def restart(self):
+        supervisor.save_runtime_state(self.config, self.state)
+        self.state = supervisor.load_runtime_state(self.config)
+
+    def process(self):
+        return supervisor.process_queue(self.config, self.state, {})
+
+    def test_no_dispatch_on_open_approval_or_hold_before_or_during_provisioning(self):
+        approvals = Path(self.config["paths"]["approval_queue"])
+        pending = json.dumps({"pending": [{"task_id": "TOOL", "status": "pending"}]})
+        approvals.write_text(pending)
+        self.assertFalse(self.dispatch())
+        approvals.write_text("{}")
+        self.state["dispatch_pauses"] = [{"task_id": "TOOL", "kind": "manual"}]
+        self.assertFalse(self.dispatch())
+        self.state["dispatch_pauses"] = []
+        self.config["agents"]["codex2"]["account"] = "codex"
+        self.assertFalse(self.dispatch())
+        self.config["agents"]["codex2"].pop("account")
+        self.assertTrue(self.dispatch())
+        original = supervisor.ensure_execution_workspace
+
+        def pause(*args):
+            workspace = original(*args)
+            approvals.write_text(pending)
+            return workspace
+
+        with mock.patch.object(supervisor, "ensure_execution_workspace", side_effect=pause):
+            self.process()
+        self.deliver.assert_not_called()
+        self.assertEqual(self.state["queue"]["events"][self.events()[0]["event_id"]]["status"], "waiting_capacity")
+
+    def test_never_preempts_and_does_not_overlap_a_worker_or_suspended_approval(self):
+        busy = {"run_id": "busy", "task_id": "OTHER", "agent_id": "codex2", "status": "running",
+                "request_snapshot": {"reason": "owned_in_progress_dispatch"}}
+        self.state["workers"]["busy"] = busy
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 1}
+        self.assertFalse(supervisor.higher_priority_ready_task_exists(
+            self.config, busy, {"TOOL": self.task()}, state=self.state))
+        self.assertFalse(self.dispatch())
+        busy.update(task_id="TOOL", agent_id="codex")
+        for status in ("running", "retry_backoff", "suspended_approval"):
+            busy.update(status=status)
+            self.assertFalse(self.dispatch())
+        self.assertEqual(self.events(), [])
+
+    def test_sync_restart_retry_and_replay_produce_one_assessment(self):
+        self.assertTrue(self.dispatch())
+        event, = self.events()
+        self.assertEqual((event["target_agent"], event["reason"]), ("codex2", "review_ready_dispatch"))
+        before = self.board()
+        for _ in range(3):
+            self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+            self.restart()
+            self.assertFalse(self.dispatch())
+            self.assertEqual(self.events(), [event])
+        self.assertTrue(self.process())
+        self.deliver.assert_called_once()
+        request = self.deliver.call_args.args[0]
+        self.assertIn(self.product, request.message)
+        self.assertIn("decline-acceptance-review", request.message)
+        self.assertNotIn(" approve", request.message)
+        self.assertEqual(request.metadata["dispatch_access"], "evidence_only")
+        self.assertNotIn("dispatch_merge_sha", request.metadata)
+        self.restart()
+        worker = self.state["workers"]["r1"]
+        workspace = Path(worker["workspace_root"])
+        self.assertNotEqual(workspace, self.root)
+        self.assertEqual(self.git("-C", str(workspace), "rev-parse", "HEAD"), self.sha)
+        self.assertEqual(self.git("-C", str(workspace), "branch", "--show-current"), "")
+        self.assertFalse(self.dispatch())
+        self.assertFalse(self.process())
+        env = {}
+        apply_worker_unit_env(env, self.config, "r1", request.metadata)
+        request_id = self.task()["acceptance_review_request"]["request_id"]
+        args = ("decline-acceptance-review", request_id, "Assertion failed. Keep the evidence and gate.")
+        env.update(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot))
+        self.call(*args, actor="Codex2", **env)
+        self.call(*args, actor="Codex2", reject=True, **env)
+        task = self.task()
+        self.assertTrue(supervisor.worker_matches_current_assignment(self.config, worker, {"TOOL": task}))
+        expected = supervisor.worker_expected_completion_statuses(self.config, worker, task)
+        self.assertIn("blocked", expected)
+        for first in (True, False):
+            self.assertEqual(supervisor.finalize_exited_worker(
+                self.config, self.state, worker, current_mode="execution", task_status="blocked",
+                expected_completion_statuses=expected, now=datetime.now(timezone.utc)), first)
+        self.assertEqual(worker["status"], "completed")
+        self.assertEqual(worker["terminal_outcome"], "advanced")
+        self.assertEqual(self.state["queue"]["events"][event["event_id"]]["status"], "completed")
+        self.restart()
+        self.request(reject=True)
+        self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+        self.assertFalse(self.dispatch())
+        self.assertTrue(supervisor.stale_dispatch_skip_message(self.config, event, {"TOOL": self.task()}))
+        self.assertFalse(supervisor.start_worker_for_request(
+            self.config, self.state, {}, request, queue_event_id="replay",
+            attempt_count=2, event_id_for_log=None)[0])
+        self.deliver.assert_called_once()
+        self.assertEqual(before["blockers"], self.board()["blockers"])
+        self.assertEqual(self.board()["handoffs"], before["handoffs"])
+        after = self.task()
+        self.assertEqual(after.pop("worker_outcomes")["r1"]["command"], args[0])
+        self.assertEqual(after.pop("acceptance_review_request")["resolution"], args[-1])
+        before["tasks"][0].pop("acceptance_review_request")
+        self.assertEqual(after, before["tasks"][0])
 
 
 class ProcessQueueDispatchGuardTests(EvidenceOutputIsolation, unittest.TestCase):

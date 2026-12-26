@@ -2405,6 +2405,8 @@ def _require_pending_acceptance_review(task: dict[str, Any], request_id: str) ->
 def _resolve_acceptance_review(task: dict[str, Any], request: dict[str, Any], state: str, message: str) -> None:
     resolved = {**request, "state": state, "resolved_by": current_actor(), "resolved_at": iso_now(),
                 "resolution": message}
+    if is_failed_evidence_request(request):
+        resolved["resolved_run_id"] = os.environ.get("ORCH_RUN_ID")
     task["acceptance_review_request"] = resolved
     append_log({"ts": resolved["resolved_at"], "agent": current_actor(), "type": "acceptance_review_resolved",
                 "task_id": task["id"], "message": message, "request": dict(resolved)})
@@ -2586,6 +2588,7 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
     task = get_task(state, task_id)
     if task is None:
         raise SystemExit(f"Unknown task: {task_id}")
+    _guard_failed_evidence_review(task)
     timestamp = iso_now()
     task["status"] = "blocked"
     task["next"] = message
