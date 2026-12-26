@@ -525,6 +525,7 @@ def test_new_process_recovers_one_problem_its_corrected_time_and_the_activity_li
 
     first = create_case(service, agent, "pg-continuity-001", customer_id=CUSTOMER_ID, category="billing").data
     second = create_case(service, agent, "pg-continuity-002", customer_id=CUSTOMER_ID, category="billing").data
+    third = create_case(service, agent, "pg-continuity-003", customer_id=CUSTOMER_ID, category="billing").data
     case_id = first["id"]
     saved = act(service.save_case_progress, case_id, version=1, note="已核對原帳單", next_step="等待財會",
                 next_step_due_at="2027-01-05T02:00:00Z", priority="high")
@@ -533,6 +534,7 @@ def test_new_process_recovers_one_problem_its_corrected_time_and_the_activity_li
     done = act(service.record_service_fulfillment, case_id, version=back["version"], occurred_at="2026-12-01T01:00:00Z",
                minutes_spent=18, outcome="request_addressed", outcome_summary="合成行政處理")
     fixed = act(service.correct_fulfillment_time, case_id, done["id"], version=back["version"] + 1, minutes_spent=15, reason="扣除等待")
+    act(service.link_original_case, third["id"], version=1, original_case_id=second["id"], reason_code="same_problem")
     act(service.link_original_case, second["id"], version=1, original_case_id=case_id, reason_code="same_problem")
 
     now, publication_id, activity_id = utc_now(), str(uuid4()), str(uuid4())
@@ -573,7 +575,7 @@ def test_new_process_recovers_one_problem_its_corrected_time_and_the_activity_li
     assert actual.activities[TENANT, activity_id].participants[0].attendance == "attended"
     context = restarted.get_service_case(agent, case_id).data["context"]
     assert (context["progress"]["next_step"], context["progress"]["next_step_due_at"]) == ("等待財會", "2027-01-05T02:00:00.000000Z")
-    assert [(row["id"], row["relation"]) for row in context["related_cases"]] == [(second["id"], "joined")]
+    assert {(row["id"], row["relation"]) for row in context["related_cases"]} == {(second["id"], "joined"), (third["id"], "joined")}
     assert context["research"]["request"]["question"] == "合成問題"
     rows = restarted.list_service_fulfillments(agent, case_id).data["items"]
     assert [(row["id"], row["minutes_spent"], row["superseded_by"]) for row in rows] == [(done["id"], 18, fixed["id"]), (fixed["id"], 15, None)]

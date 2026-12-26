@@ -521,7 +521,7 @@ FLOW_FAULTS = {
     "screen_missing": ("missing service flow screen", lambda t, w: t["flow"]["shots"].pop(10)),
     "screen_swapped": ("missing service flow screen", lambda t, w: t["flow"]["shots"].insert(0, t["flow"]["shots"].pop(1))),
     "actor": ("wrong case-unknown entry", lambda t, w: t["flow"]["shots"][9].update(actor="service-agent")),
-    "other_case": ("wrong closed entry", lambda t, w: t["flow"]["shots"][20].update(entry=t["flow"]["shots"][22]["entry"])),
+    "other_case": ("wrong closed entry", lambda t, w: t["flow"]["shots"][21].update(entry=t["flow"]["shots"][23]["entry"])),
     "too_wide": ("wider than the window", lambda t, w: t["flow"]["shots"][0].update(overflow=12)),
     "covered": ("close-time covers a neighbouring field", lambda t, w: t["flow"]["shots"][17].update(covered=["source"])),
     "reused_image": ("wrong schedule-outage screenshot",
@@ -537,7 +537,7 @@ FLOW_FAULTS = {
     "conflict_not_stale": ("wrong service flow conflict", lambda t, w: w["flow"]["http"][6].update(etag='"3"')),
     "stale_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][0].update(at=t["checks"][0]["started"])),
     "write_actor": ("wrong service flow write", lambda t, w: w["flow"]["http"][4].update(actor="service-agent")),
-    "wrong_target": ("wrong service flow write", lambda t, w: w["flow"]["http"][8].update(path=w["flow"]["http"][10]["path"])),
+    "wrong_target": ("wrong service flow write", lambda t, w: w["flow"]["http"][9].update(path=w["flow"]["http"][11]["path"])),
     "due_moved": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(due_kept=False)),
     "second_duty": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["review"].update(cases=2)),
     "counted_as_done": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(fulfillments=1)),
@@ -546,6 +546,8 @@ FLOW_FAULTS = {
     "refund_closed": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["refund"].update(refund="closed")),
     "closed_twice": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["done"]["resolutions"].append("resolved")),
     "time_overwritten": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["done"]["minutes"][0].__setitem__(1, 15)),
+    "correction_lost": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["done"]["minutes"].pop()),
+    "correction_refused": ("wrong service flow write", lambda t, w: w["flow"]["http"][8].update(status=403)),
 }
 
 

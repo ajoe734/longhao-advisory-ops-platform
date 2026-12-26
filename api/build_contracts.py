@@ -645,7 +645,8 @@ add('ServiceFulfillmentRequest',{'occurred_at':T,'minutes_spent':SERVICE_MINUTES
 add('ServiceFulfillment',{'id':U,'case_id':U,'contract_id':nullable(U),'contract_service_id':nullable(U),'entitlement_id':nullable(U),'performed_by':U,
     'occurred_at':T,'recorded_at':T,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME,'outcome_summary':string(maxlen=2000),
     'publication_id':nullable(U),'report_version_id':nullable(U),'work_source_id':nullable(string(maxlen=200)),
-    'source_minutes':nullable(SERVICE_MINUTES),'correction_reason':nullable(string(maxlen=400)),'corrects_id':nullable(U),'superseded_by':nullable(U)})
+    'source_minutes':nullable(SERVICE_MINUTES),'correction_reason':nullable(string(maxlen=400)),'corrects_id':nullable(U),'superseded_by':nullable(U),
+    'allowed_actions':arr(enum('correct_fulfillment_time'),0,1)},d='allowed_actions 逐筆計算；只有原執行人可校正自己尚未被取代的紀錄。')
 page('ServiceFulfillmentPage','ServiceFulfillment')
 # UX5-SERVICE. The case keeps its own words and references. Owning modules supply the current state.
 S['ServiceCaseCreate']['properties'].update({'delivery_id':nullable(U),'activity_id':nullable(U)})

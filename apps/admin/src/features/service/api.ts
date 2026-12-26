@@ -69,6 +69,8 @@ export interface FulfillmentRecord {
   correction_reason?: string | null;
   corrects_id?: string | null;
   superseded_by?: string | null;
+  /** Correcting time belongs to the performer of this one entry, never to the case. */
+  allowed_actions: string[];
 }
 export type ScheduleView = "open" | "unscheduled" | "waiting_customer" | "blocked" | "ended";
 export interface ScheduleItem {

@@ -823,7 +823,8 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
             replaced = {row.corrects_id: row.id for row in rows}
             self._audit(state, context, "list_service_fulfillments", "service_case", case.id, case.version, correlation_id, "succeeded")
             return ServiceResponse(self._page_value(
-                [row.to_api(replaced.get(row.id)) for row in rows[offset:offset + limit]], offset, limit, len(rows), as_of,
+                [row.to_api(self._fulfillment_actions(state, row, context), replaced.get(row.id)) for row in rows[offset:offset + limit]],
+                offset, limit, len(rows), as_of,
             ))
 
         return self.repository.atomic(query, scope=Scope(context.tenant_id))
@@ -922,7 +923,7 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
             case.version += 1
             case.updated_at = now
             if administrative:
-                return _Outcome(record.to_api(), 201, "service_fulfillment", record.id, record.version)
+                return _Outcome(record.to_api(self._fulfillment_actions(state, record, context)), 201, "service_fulfillment", record.id, record.version)
             self._emit(
                 state, event_type="support.service_fulfilled", tenant_id=context.tenant_id, aggregate_type="service_fulfillment",
                 aggregate_id=record.id, aggregate_version=record.version, correlation_id=correlation_id,
@@ -931,7 +932,7 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
                     "minutes_spent": minutes, "outcome": outcome,
                 },
             )
-            return _Outcome(record.to_api(), 201, "service_fulfillment", record.id, record.version)
+            return _Outcome(record.to_api(self._fulfillment_actions(state, record, context)), 201, "service_fulfillment", record.id, record.version)
 
         return self._run_command(context, "record_service_fulfillment", idempotency_key,
                                  {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize, aggregate_id=case_id)
@@ -2431,6 +2432,12 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
         if context.actor_id == draft.created_by and not self._authorized(context, _LOW_RISK_TEMPLATE_APPROVERS):
             return []
         return ["approve_service_response_draft"]
+
+    def _fulfillment_actions(self, state: StoreState, record: FulfillmentRecord, context: ActorContext) -> list[str]:
+        """Each entry belongs to its performer, so a permission on the case could not say whose may be corrected."""
+        if record.actor_id != context.actor_id or self._superseded(state, record):
+            return []
+        return ["correct_fulfillment_time"]
 
     def _dispatch_actions(self, dispatch: ResponseDispatch, context: ActorContext) -> list[str]:
         return []

@@ -363,6 +363,14 @@ export async function serviceFlow(ui) {
   await ui.fill(WORK + ' [name="summary"]', "已說明帳單期間");
   await ui.click(WORK, "記錄實際履約");
   await ui.see(".screen", "校正理由：扣除等待轉接三分鐘");
+  // The performer finds a mistake afterwards. The entry already stored is replaced, never edited.
+  const correction = 'form[data-draft^="correct:"]';
+  await ui.click(".ux-service-fieldset section ol details > summary");
+  await ui.fill(correction + ' [name="minutes"]', "14");
+  await ui.fill(correction + ' [name="reason"]', "再扣除誤計一分鐘");
+  await ui.click(correction, "送出校正，保留原值");
+  await ui.see(".screen", "校正理由：再扣除誤計一分鐘");
+  await ui.shot("time-corrected", ".ux-service-fieldset section ol details");
   await ui.shot("close-ready", DECIDE);
   const close = async code => {
     await ui.fill(DECIDE + ' [aria-label="結案類型"]', code);

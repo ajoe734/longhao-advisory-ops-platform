@@ -120,7 +120,7 @@ async function mount(t, readCost, { hasWork = true, linked = true, readCase } = 
       const items = resource === "fulfillments" && hasWork ? [{
         id: item.fulfillment_id, contract_id: item.contract_id, contract_service_id: item.contract_service_id,
         performed_by: item.performed_by, occurred_at: occurred, minutes_spent: 30, outcome: "request_addressed",
-        outcome_summary: "合成服務紀錄", publication_id: null, report_version_id: null,
+        outcome_summary: "合成服務紀錄", publication_id: null, report_version_id: null, allowed_actions: [],
       }] : [];
       return Response.json({ items, next_cursor: null, as_of: occurred });
     }

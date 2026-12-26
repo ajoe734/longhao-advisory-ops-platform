@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from modules.service_cases.costs import CostEvidence
 from modules.service_cases.domain import ConflictError, DependencyUnavailableError, ForbiddenError, NotFoundError, wire_time
 from modules.service_cases.fulfillment import ContractServiceReference
 from modules.service_cases.ports import ActivityCost, AllocationWeight, FinanceCosts, LaborRate
@@ -445,3 +446,43 @@ def test_two_performers_have_separate_time_sources_and_rates(service, agent, age
     assert {item["performed_by"]: item["labor"] for item in data["items"]} == {
         AGENT: "78.75", agent_two.actor_id: "35",
     }
+
+
+def test_administrative_work_may_predate_the_contract_but_never_name_another(service, agent, reader):
+    """Billing work is stored without a contract until staff link one, and the stored entry never changes."""
+    done = record(service, agent, at=NOW - timedelta(hours=1))
+    state = service.repository.snapshot()
+    case, row = state.cases[TENANT, done["case_id"]], state.fulfillments[TENANT, done["id"]]
+    case.contract_service_id = None
+    administrative = replace(row, contract_service_id=None, entitlement_id=None)
+
+    def costs(entry, contract_id):
+        case.contract_id = contract_id
+        return CostEvidence(state).query(case, [entry], service.finance_costs, None)
+
+    linked = row.contract_id
+    for entry, contract_id in (
+        (administrative, linked), (replace(administrative, contract_id=None), linked), (replace(administrative, contract_id=None), None),
+    ):
+        assert (costs(entry, contract_id)["status"], costs(entry, contract_id)["total"]) == ("actual", "78.75")
+    for entry, contract_id in (
+        (administrative, str(uuid4())), (administrative, None),  # Another contract, or one the case never had.
+        (replace(row, contract_id=None), linked), (replace(row, contract_id=None), None),  # Contract work without its contract.
+        (row, str(uuid4())), (replace(administrative, entitlement_id=row.entitlement_id), linked),
+    ):
+        with pytest.raises(ConflictError) as refused:
+            costs(entry, contract_id)
+        assert refused.value.code == "cost_source_conflict"
+
+
+def test_a_cost_revision_read_before_the_contract_was_linked_stays_readable(service, agent, reader):
+    case = create_case(service, agent, "case-late-contract", customer_id=CUSTOMER_ID, category="billing").data
+    service.record_service_fulfillment(agent, case["id"], {
+        "occurred_at": wire_time(NOW - timedelta(hours=1)), "minutes_spent": 35, "outcome": "request_addressed",
+        "outcome_summary": "private notes",
+    }, expected_version=case["version"], idempotency_key="work-late-contract")
+    first = service.get_service_costs(reader, case["id"]).data
+    assert (first["status"], first["total"]) == ("actual", "78.75")
+    service.repository.atomic(lambda state: setattr(state.cases[TENANT, case["id"]], "contract_id", str(uuid4())))
+    assert service.get_service_costs(reader, case["id"], revision=first["revision"]).data == first
+    assert service.get_service_costs(reader, case["id"]).data == first

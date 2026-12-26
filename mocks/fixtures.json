@@ -4361,7 +4361,8 @@
       "source_minutes": null,
       "correction_reason": null,
       "corrects_id": null,
-      "superseded_by": null
+      "superseded_by": null,
+      "allowed_actions": []
     }
   },
   "list_service_schedule": {
@@ -4566,7 +4567,8 @@
       "source_minutes": null,
       "correction_reason": null,
       "corrects_id": null,
-      "superseded_by": null
+      "superseded_by": null,
+      "allowed_actions": []
     }
   },
   "get_service_costs": {

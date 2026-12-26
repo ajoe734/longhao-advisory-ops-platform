@@ -46,14 +46,15 @@ function hasCostEvidence(costs: ServiceCosts, serviceCase: ServiceWorkspaceCase)
 
   if (![costs.budget, costs.estimate].every(value => value == null || money(value))) return false;
 
-  // One case can cover several service lines unless the original case pins one. Administrative work has none.
+  // One case can cover several service lines unless the original case pins one. Administrative work has none,
+  // and may be older than the case's contract link or its move to the advisory queue.
   return costs.items.every(item => {
     if (!record(item) || !text(item.fulfillment_id) || !positive(item.version)
-        || !text(serviceCase.customer_id) || (item.contract_id !== serviceCase.linked_contract_id)
+        || !text(serviceCase.customer_id) || (item.contract_id !== serviceCase.linked_contract_id && (item.contract_id !== null || item.contract_service_id !== null))
         || (item.contract_service_id === null) !== (item.entitlement_id === null)
         || (item.contract_service_id !== null && (!text(item.contract_id) || !text(item.contract_service_id) || !text(item.entitlement_id)
           || (serviceCase.contract_service_id && item.contract_service_id !== serviceCase.contract_service_id)))
-        || (item.contract_service_id === null && serviceCase.work_queue !== "support") || !text(item.performed_by)
+        || !text(item.performed_by)
         || !positive(item.minutes_spent) || item.minutes_spent > 1440
         || !timestamp(item.occurred_at) || !timestamp(item.recorded_at) || !money(item.labor)) return false;
 

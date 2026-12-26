@@ -353,6 +353,20 @@ def test_second_report_is_pointed_out_and_joined_by_staff(scenario):  # noqa: F8
     assert not [row for row in m13(s).outbox.values() if row.event_type == "support.case_resolved"]
 
 
+def test_joining_a_case_that_others_joined_keeps_every_report_on_the_first_one(scenario):  # noqa: F811
+    s, profile = scenario
+    contract = {"contract_id": profile["contract_id"]}
+    first, second, third = (open_case(s, profile["customer_id"], "contract", **contract).body["id"] for _ in range(3))
+    for case_id, original in ((third, second), (second, first)):
+        run(s, AGENT, "link_original_case", case_id=case_id, etag=detail(s, case_id).etag, original_case_id=original,
+            reason_code="same_problem")
+    assert {(row["id"], row["relation"]) for row in context(s, first)["related_cases"]} == {(second, "joined"), (third, "joined")}
+    for case_id in (second, third):
+        assert [(row["id"], row["relation"]) for row in context(s, case_id)["related_cases"]] == [(first, "original")]
+    assert [row["action"] for row in context(s, third)["events"]] == ["started", "joined", "joined"]
+    assert stored(s, third).status == "closed"
+
+
 def test_case_follows_the_original_delivery_and_when_it_broke(scenario):  # noqa: F811
     s, profile = scenario
     research = publish_research(s)
@@ -431,6 +445,58 @@ def test_time_comes_from_the_work_record_and_a_correction_keeps_the_original(sce
         (done["id"], 18, corrected["id"]), (corrected["id"], 15, None)]
     cost = run(s, SUPERVISOR, "get_service_costs", case_id=case_id).body
     assert [row["fulfillment_id"] for row in cost["items"]] == [corrected["id"]]
+
+
+def test_only_the_performer_is_offered_a_correction_and_only_on_the_current_entry(scenario):  # noqa: F811
+    s, profile = scenario
+    offer, other = ["correct_fulfillment_time"], "service-agent-2"
+    case_id = open_case(s, profile["customer_id"], "billing", contract_id=profile["contract_id"]).body["id"]
+    route = f"/service-cases/{case_id}/fulfillments"
+    work = {}
+    for persona, spent in ((AGENT, 12), (other, 20)):
+        assign(s, case_id, persona, "billing_queue")
+        done = s.call(persona, "POST", route, minutes(current_time(), spent), etag=detail(s, case_id).etag).body
+        assert done["allowed_actions"] == offer
+        work[persona] = done["id"]
+
+    def offered(persona, query=""):
+        return {row["id"]: row["allowed_actions"] for row in s.call(persona, "GET", route + query).body["items"]}
+
+    assert offered(AGENT) == {work[AGENT]: offer, work[other]: []}
+    assert offered(other) == {work[AGENT]: [], work[other]: offer}
+    assert offered(SUPERVISOR) == {work[AGENT]: [], work[other]: []}
+    # The permission belongs to one entry, so the case as a whole never carries it.
+    assert "correct_fulfillment_time" not in detail(s, case_id).body["allowed_actions"]
+    fix = {"minutes_spent": 10, "reason": "扣除等待"}
+    for persona, target in ((AGENT, work[other]), (other, work[AGENT]), (SUPERVISOR, work[AGENT])):
+        refused(s, persona, "POST", f"{route}/{target}/corrections", fix, detail(s, case_id).etag, 403, "case_fulfillment_not_authorized")
+
+    earlier = s.call(AGENT, "GET", route).body["as_of"]
+    fixed = s.call(AGENT, "POST", f"{route}/{work[AGENT]}/corrections", fix, etag=detail(s, case_id).etag).body
+    assert (fixed["corrects_id"], fixed["allowed_actions"]) == (work[AGENT], offer)
+    assert offered(AGENT) == {work[AGENT]: [], work[other]: [], fixed["id"]: offer}
+    # A page kept from before the correction must not offer the replaced entry again.
+    assert offered(AGENT, "?as_of=" + earlier) == {work[AGENT]: [], work[other]: []}
+
+
+@pytest.mark.parametrize("category", ["billing", "research_question"])
+def test_work_recorded_before_the_contract_was_linked_is_still_costed(scenario, category):  # noqa: F811
+    s, profile = scenario
+    case_id = open_case(s, profile["customer_id"], "billing", persona=MEMBER).body["id"]
+    route = f"/service-cases/{case_id}"
+    before = s.call(AGENT, "POST", route + "/fulfillments", minutes(current_time(), 12), etag=detail(s, case_id).etag).body
+    assert (before["contract_id"], before["contract_service_id"]) == (None, None)
+    assert [row["fulfillment_id"] for row in s.call(SUPERVISOR, "GET", route + "/costs").body["items"]] == [before["id"]]
+    s.call(AGENT, "POST", route + "/progress", {"note": "已核對原契約", "next_step": "回覆客戶", "category": category,
+                                                "contract_id": profile["contract_id"]}, etag=detail(s, case_id).etag)
+    expected = [(before["id"], None)]
+    if category == "billing":
+        after = s.call(AGENT, "POST", route + "/fulfillments", minutes(current_time(), 5), etag=detail(s, case_id).etag).body
+        expected.append((after["id"], profile["contract_id"]))
+    costs = s.call(SUPERVISOR, "GET", route + "/costs").body
+    assert sorted((row["fulfillment_id"], row["contract_id"]) for row in costs["items"]) == sorted(expected)
+    # The stored entry still says what was known when the work was done.
+    assert m13(s).fulfillments[s.world.tenant_id, before["id"]].contract_id is None
 
 
 def test_estimate_budget_and_actual_are_kept_apart(scenario):  # noqa: F811

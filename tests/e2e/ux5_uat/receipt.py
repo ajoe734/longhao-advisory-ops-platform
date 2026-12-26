@@ -1101,15 +1101,20 @@ SERVICE_FLOW = (
     ("close-refund", "desk", "compliance-reviewer", "refund", ["退款結果待查，財會查原筆", "仍待退款結果，請財會核對並連結原退款"],
      ["已確認退款"], ["結案"]),
     ("close-time", "desk", "service-agent", "done", ["（來源紀錄）", "與來源不同的理由", "尚無履約紀錄"], [], ["結案"]),
+    ("time-corrected", "desk", "service-agent", "done",
+     ["15分鐘", "已由校正後紀錄取代，不計入成本", "來源紀錄18分鐘・校正理由：扣除等待轉接三分鐘", "14分鐘",
+      "來源紀錄18分鐘・校正理由：再扣除誤計一分鐘", "校正工時"], ["尚無履約紀錄", "結果尚未確認"], ["結案"]),
     ("close-ready", "desk", "service-agent", "done",
-     ["15分鐘", "來源紀錄18分鐘・校正理由：扣除等待轉接三分鐘", "本輪通知・已送達", "（臺北）・滿意度未知"], ["本案已結案"], ["結案", "重開案件"]),
-    ("close-unknown", "desk", "service-agent", "done", ["結果未知", "→目前v4（已結案）", "新版已不提供原操作"], ["沿用原請求重試"], ["結案"]),
+     ["14分鐘", "來源紀錄18分鐘・校正理由：再扣除誤計一分鐘", "本輪通知・已送達", "（臺北）・滿意度未知"], ["本案已結案"], ["結案", "重開案件"]),
+    ("close-unknown", "desk", "service-agent", "done", ["結果未知", "→目前v5（已結案）", "新版已不提供原操作"], ["沿用原請求重試"], ["結案"]),
     ("closed", "desk", "service-agent", "done", ["本案已結案。", "各次處置結果", "已說明原問題與限制"], ["結果未知"], ["結案", "重開案件"]),
     ("reopened", "desk", "service-agent", "done",
      ["行政客服與申訴・已重開", "重開・理由same_problem_recurred", "帳單期間再次顯示錯誤", "已說明原問題與限制"], ["本案已結案。"], ["結案"]),
     ("close-silent", "desk", "service-agent", "silent", ["本案已結案。", "結案・理由customer_no_response", "滿意度未知"], [], ["結案"]),
     ("cost-estimated", "desk", "service-supervisor", "served",
-     ["暫估成本1160TWD（費用未結，非實際成本）", "預算900", "實際未結"], ["實際成本1160"], []),
+     ["暫估成本1160TWD（費用未結，非實際成本）", "預算900", "實際未結"],
+     # The analyst did this work. Someone else reading it is never offered a correction.
+     ["實際成本1160", "校正工時"], []),
     ("activity", "desk", "service-agent", None, ["已出席・不同意・依現場簽到", "僅保存履約成果，不派銷售案"], ["可受理活動後聯絡"], []),
 )
 # Every write the server received: stage, actor, operation, target, status, replay of the row before it.
@@ -1122,6 +1127,7 @@ SERVICE_WRITES = (
     ("desk", "service-agent", "save_case_progress", "handed", 200, False),
     ("desk", "service-agent", "save_case_progress", "handed", 412, False),
     ("desk", "service-agent", "record_service_fulfillment", "done", 201, False),
+    ("desk", "service-agent", "correct_fulfillment_time", "done", 201, False),
     ("desk", "service-agent", "resolve_service_case", "done", 200, False),
     ("desk", "service-agent", "reopen_service_case", "done", 200, False),
     ("desk", "service-agent", "resolve_service_case", "silent", 200, False),
@@ -1145,7 +1151,7 @@ def service_outcomes():
         cases=dict(question=case("assigned", ["回覆風險假設"]), handed=case("waiting_internal", ["等待修復證據"]),
                    restricted=case("waiting_internal"), withdrawn=case("new"),
                    refund=case("assigned", refund="reconciliation_required"),
-                   done=case("reopened", resolutions=["service_provided"], minutes=[[15, 18, "扣除等待轉接三分鐘"]]),
+                   done=case("reopened", resolutions=["service_provided"], minutes=[[15, 18, "扣除等待轉接三分鐘"], [14, 18, "再扣除誤計一分鐘"]]),
                    silent=case("resolved", resolutions=["customer_no_response"]),
                    activity=dict(attendance="attended", follow_up="declined", revisions=1, sales_unchanged=True)))
 

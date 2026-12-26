@@ -377,23 +377,100 @@ test("S14.3 time comes from the call record, and a difference needs a reason", a
   });
 });
 
+const CORRECT = ["correct_fulfillment_time"];
+const work = (n, extra = {}) => ({ id: id(n), contract_id: null, contract_service_id: null, performed_by: ADVISER, occurred_at: AT,
+  minutes_spent: 18, outcome: "request_addressed", outcome_summary: "合成行政處理", publication_id: null, report_version_id: null,
+  source_minutes: null, correction_reason: null, corrects_id: null, superseded_by: null, allowed_actions: [], ...extra });
+const corrections = host => [...host.querySelectorAll('[data-draft^="correct:"]')].map(form => form.dataset.draft);
+
 test("S14.3 a corrected entry keeps the first value and only the current one can be corrected", async t => {
-  const row = { id: id(20), contract_id: null, contract_service_id: null, performed_by: ADVISER, occurred_at: AT, minutes_spent: 18,
-    outcome: "request_addressed", outcome_summary: "合成行政處理", publication_id: null, report_version_id: null, source_minutes: null,
-    correction_reason: null, corrects_id: null, superseded_by: id(21) };
-  const next = { ...row, id: id(21), minutes_spent: 15, source_minutes: 18, correction_reason: "扣除等待", corrects_id: row.id, superseded_by: null };
-  const ui = caseScreen(serviceCase({ allowed_actions: ["correct_fulfillment_time"] }), {
-    get: { [`/service-cases/${CASE}/fulfillments`]: page([row, next]) } });
+  const rows = [work(20, { superseded_by: id(21) }),
+    work(21, { minutes_spent: 15, source_minutes: 18, correction_reason: "扣除等待", corrects_id: id(20), allowed_actions: CORRECT })];
+  // The case never lists this permission. The server gives it per entry.
+  const ui = caseScreen(serviceCase({ allowed_actions: [] }), { get: { [`/service-cases/${CASE}/fulfillments`]: () => page(rows) },
+    post: () => { rows[1] = { ...rows[1], superseded_by: id(22), allowed_actions: [] };
+      rows.push(work(22, { minutes_spent: 12, source_minutes: 18, correction_reason: "再次核對", corrects_id: id(21), allowed_actions: CORRECT })); } });
   const host = await mount(t, ui.element);
   assert.match(host.textContent, /已由校正後紀錄取代，不計入成本/);
   assert.match(host.textContent, /來源紀錄 18 分鐘・校正理由：扣除等待/);
-  const forms = host.querySelectorAll('[data-draft^="correct:"]');
-  assert.equal(forms.length, 1);
-  await put(forms[0], "minutes", "12");
-  await put(forms[0], "reason", "再次核對");
-  await click(forms[0], "送出校正");
+  assert.deepEqual(corrections(host), [`correct:${id(21)}`]);
+  const form = host.querySelector('[data-draft^="correct:"]');
+  await put(form, "minutes", "12");
+  await put(form, "reason", "再次核對");
+  await click(form, "送出校正");
   assert.deepEqual([ui.posts[0].path, ui.posts[0].body], [
     `/service-cases/${CASE}/fulfillments/${id(21)}/corrections`, { minutes_spent: 12, reason: "再次核對" }]);
+  assert.match(host.textContent, /作業已記錄/);
+  assert.deepEqual(corrections(host), [`correct:${id(22)}`]);
+});
+
+test("S14.3 work by two people offers a correction only on the reader's own entry", async t => {
+  const read = rows => mount(t, caseScreen(serviceCase({ allowed_actions: ["record_service_fulfillment", "correct_fulfillment_time"] }), {
+    get: { [`/service-cases/${CASE}/fulfillments`]: page(rows) } }).element);
+  const own = await read([work(20, { performed_by: OLDER }), work(21, { allowed_actions: CORRECT })]);
+  assert.deepEqual(corrections(own), [`correct:${id(21)}`]);
+  // A permission named on the case itself says nothing about whose entry it is.
+  const others = await read([work(20, { performed_by: OLDER }), work(21, { performed_by: OLDER })]);
+  assert.deepEqual(corrections(others), []);
+  assert.doesNotMatch(others.textContent, /校正工時/);
+  const unread = await read([work(20, { allowed_actions: undefined })]);
+  assert.match(unread.textContent, /無法確認操作權限/);
+});
+
+for (const [name, now, allowed] of [
+  ["the entry is still theirs to correct", [work(20, { performed_by: OLDER }), work(21, { allowed_actions: CORRECT })], true],
+  ["another entry is theirs but this one no longer is", [work(20, { allowed_actions: CORRECT }), work(21)], false],
+  ["the entry is no longer listed", [work(20, { allowed_actions: CORRECT })], false],
+]) {
+  test(`S14.3 a correction with an unknown result is repeated only while ${name}`, async t => {
+    let rows = [work(20, { performed_by: OLDER }), work(21, { allowed_actions: CORRECT })];
+    const ui = caseScreen(serviceCase({ allowed_actions: CORRECT }), {
+      get: { [`/service-cases/${CASE}/fulfillments`]: () => page(rows) },
+      post: (_, count) => { if (count === 1) throw new TypeError("Failed to fetch"); } });
+    const host = await mount(t, ui.element);
+    const form = host.querySelector('[data-draft^="correct:"]');
+    await put(form, "minutes", "12");
+    await put(form, "reason", "再次核對");
+    await click(form, "送出校正");
+    assert.match(host.textContent, /校正工時（原案 v3）結果尚未確認/);
+    rows = now;
+    await click(host, "重讀原案件");
+    if (allowed) {
+      await click(host, "重送原請求");
+      assert.deepEqual(ui.posts[1], ui.posts[0]);
+      assert.match(host.textContent, /作業已記錄/);
+      // What was sent is no longer an unsent draft.
+      assert.equal(host.querySelector('[data-draft^="correct:"] [name="reason"]').value, "");
+    } else {
+      assert.match(host.textContent, /無法確認原履約紀錄或校正權限/);
+      assert.equal(button(host, "重送原請求"), undefined);
+      assert.equal(ui.posts.length, 1);
+    }
+  });
+}
+
+test("S14.3 administrative time recorded before the contract was linked is shown, and another contract's is not", async t => {
+  const entry = extra => ({ fulfillment_id: id(20), version: 1, contract_id: null, contract_service_id: null, entitlement_id: null,
+    performed_by: ADVISER, occurred_at: AT, recorded_at: AT, minutes_spent: 30, rate: null, labor: null, allocations: [], ...extra });
+  const read = async (item, extra) => {
+    const host = await mount(t, caseScreen(serviceCase(item), { get: { [`/service-cases/${CASE}/costs`]: {
+      case_id: CASE, customer_id: CUSTOMER, method: "weighted_largest_remainder_v1", finance_version: 1, currency: "TWD", status: "unknown",
+      gaps: ["missing_approved_rate"], budget: null, estimate: null, total: null, revision: "ab".repeat(32), items: [entry(extra)] } } }).element);
+    await click(host, "查看成本明細");
+    return host.querySelector('[aria-label="原案成本"]').textContent;
+  };
+  const advisory = { category: "research_question", work_queue: "advisory" };
+  assert.match(await read({}, {}), /行政客服投入・契約 未連結・不使用契約服務次數/);
+  assert.match(await read({}, { contract_id: CONTRACT }), new RegExp(`行政客服投入・契約 ${CONTRACT}`));
+  assert.match(await read({ linked_contract_id: null }, {}), /契約 未連結/);
+  // The same work stays part of the case after it was reclassified as a professional question.
+  assert.match(await read(advisory, {}), /契約 未連結/);
+  const line = { contract_service_id: id(31), entitlement_id: id(32) };
+  for (const [item, extra] of [
+    [{}, { contract_id: id(30) }], [{ linked_contract_id: null }, { contract_id: CONTRACT }],
+    [advisory, line], [{ ...advisory, linked_contract_id: null }, line], [{}, { entitlement_id: id(32) }],
+    [advisory, { ...line, contract_id: id(30) }],
+  ]) assert.match(await read(item, extra), /無法核對原案成本證據/, JSON.stringify(extra));
 });
 
 test("S14.3 an unsettled activity is shown as an estimate, never as the actual cost", async t => {

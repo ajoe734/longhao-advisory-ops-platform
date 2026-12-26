@@ -83,7 +83,7 @@ class FulfillmentRecord:
     def cost_ref(self) -> FulfillmentRef:
         return FulfillmentRef(self.id, self.version, self.contract_service_id, self.actor_id, self.occurred_at)
 
-    def to_api(self, superseded_by: str | None = None) -> dict:
+    def to_api(self, allowed_actions: list[str], superseded_by: str | None = None) -> dict:
         return {
             "id": self.id, "case_id": self.case_id, "contract_id": self.contract_id,
             "contract_service_id": self.contract_service_id, "entitlement_id": self.entitlement_id,
@@ -92,4 +92,5 @@ class FulfillmentRecord:
             "publication_id": self.publication_id, "report_version_id": self.report_version_id,
             "work_source_id": self.work_source_id, "source_minutes": self.source_minutes,
             "correction_reason": self.correction_reason, "corrects_id": self.corrects_id, "superseded_by": superseded_by,
+            "allowed_actions": allowed_actions,
         }

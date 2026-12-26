@@ -93,6 +93,10 @@ function replayBlock(pending: Pending, snapshot: Snapshot) {
         || draft.version !== request.draftVersion || draft.text !== request.text
         || !draft.allowed_actions.includes(request.action))
       return "無法確認原草稿版本或覆核權限，請核對原草稿與覆核紀錄，勿重送。";
+  } else if (request.action === "correct_fulfillment_time") {
+    const row = snapshot.fulfillments.items.find(entry => entry.id === request.fulfillmentId);
+    if (!row?.allowed_actions.includes(request.action))
+      return "無法確認原履約紀錄或校正權限，請核對原筆紀錄與執行人，勿重送。";
   } else if (!item.allowed_actions.includes(request.action)) {
     return "目前沒有原操作權限，請洽主管核對權限及原筆紀錄，勿重送。";
   }
@@ -298,7 +302,8 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
         if (!active) return;
         // A malformed string also has .includes(), but cannot establish permission.
         if (!Array.isArray(caseRow.value.allowed_actions) || workflow.items.some(entry =>
-          "record_type" in entry && entry.record_type === "draft" && !Array.isArray(entry.draft?.allowed_actions))) {
+          "record_type" in entry && entry.record_type === "draft" && !Array.isArray(entry.draft?.allowed_actions))
+            || fulfillments.items.some(row => !Array.isArray(row.allowed_actions))) {
           setLoadError("無法確認操作權限，請重新整理。");
           return;
         }
@@ -345,7 +350,8 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
     // From here the original request belongs exclusively to session.pending.
     drafts.capture(command.action === "approve_service_response_draft"
       ? reviewKey(command.draftId, command.draftVersion)
-      : command.action === "send_service_response" ? dispatchKey(workflow) : command.action);
+      : command.action === "send_service_response" ? dispatchKey(workflow)
+      : command.action === "correct_fulfillment_time" ? correctionKey(command.fulfillmentId) : command.action);
     update({ phase: "sending" });
     if (command.action === "approve_service_response_draft") {
       try {
@@ -410,7 +416,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
           {row.superseded_by && "・已由校正後紀錄取代，不計入成本"}
           <p>{row.outcome_summary}</p>
           {row.source_minutes != null && <p>來源紀錄 {row.source_minutes} 分鐘{row.correction_reason && `・校正理由：${row.correction_reason}`}</p>}
-          {item.allowed_actions.includes("correct_fulfillment_time") && !row.superseded_by
+          {row.allowed_actions.includes("correct_fulfillment_time")
             && <CorrectionForm key={row.id} minutes={row.minutes_spent} id={row.id}
               submit={(body) => run({ action: "correct_fulfillment_time", fulfillmentId: row.id }, body)} />}
           <p>{row.contract_service_id ? `契約服務 ${row.contract_service_id}` : "行政客服工時，不使用契約服務次數"}{row.report_version_id && `・研究版本 ${row.report_version_id}`}</p>
@@ -551,7 +557,7 @@ function FulfillmentForm({ item, initial, submit }: { initial?: Record<string, s
 
 function CorrectionForm({ id, minutes, submit }: { id: string; minutes: number; submit: (body: Record<string, unknown>) => void }) {
   return <details><summary>校正工時</summary>
-    <form data-draft={`correct:${id}`} className="ux-service-form" onSubmit={(event) => {
+    <form data-draft={correctionKey(id)} className="ux-service-form" onSubmit={(event) => {
       const value = formReader(event);
       submit({ minutes_spent: Number(value("minutes")), reason: value("reason") });
     }}>
@@ -560,6 +566,10 @@ function CorrectionForm({ id, minutes, submit }: { id: string; minutes: number; 
       <button type="submit">送出校正，保留原值</button>
     </form>
   </details>;
+}
+
+function correctionKey(id: string) {
+  return `correct:${id}`;
 }
 
 function reviewKey(id: string, version: number) {

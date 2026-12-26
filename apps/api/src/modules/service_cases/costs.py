@@ -319,7 +319,11 @@ class CostEvidence:
             if tuple(row.cost_ref() for row in work) != facts.targets:
                 raise _conflict()
         for row in work:
-            if (row.tenant_id != case.tenant_id or row.case_id != case.id or row.contract_id != case.contract_id
+            # Administrative work can be recorded before staff link the contract, and the entry never changes.
+            # Naming another contract, or using a contract service without one, is still a conflict.
+            unlinked = row.contract_id is None and row.contract_service_id is None
+            if (row.tenant_id != case.tenant_id or row.case_id != case.id
+                    or not unlinked and (row.contract_id is None or row.contract_id != case.contract_id)
                     or not case.customer_id or (row.contract_service_id is None) != (row.entitlement_id is None)
                     or (row.contract_service_id and case.contract_service_id and row.contract_service_id != case.contract_service_id)
                     or not _positive(row.version) or not _positive(row.minutes_spent) or row.minutes_spent > 1440):

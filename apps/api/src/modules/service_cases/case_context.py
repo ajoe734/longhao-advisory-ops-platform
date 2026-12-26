@@ -143,6 +143,12 @@ class CaseContinuityCommands:
             case.status = "closed"
             self._record_event(state, case, context, "joined", reason, now)
             self._touch(case, now)
+            # Reports already joined to this one follow it, so the original case lists every one of them.
+            for row in state.cases.values():
+                if row.tenant_id == case.tenant_id and row.joined_to_case_id == case.id:
+                    row.joined_to_case_id = original.id
+                    self._record_event(state, row, context, "joined", reason, now)
+                    self._touch(row, now)
             return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "link_original_case", idempotency_key, {"case_id": case_id, **body},
@@ -202,7 +208,7 @@ class CaseContinuityCommands:
             case = self._stored_case(state, context.tenant_id, case_id)
             self._cas(case.version, expected_version)
             row = state.fulfillments[context.tenant_id, fulfillment_id]
-            if any(other.corrects_id == row.id for (tenant, _), other in state.fulfillments.items() if tenant == context.tenant_id):
+            if self._superseded(state, row):
                 raise ConflictError("this entry was already corrected", code="fulfillment_superseded")
             if minutes == row.minutes_spent:
                 raise ValidationError("the corrected time must differ", field_name="minutes_spent")
@@ -215,13 +221,18 @@ class CaseContinuityCommands:
             )
             state.fulfillments[context.tenant_id, record.id] = record
             self._touch(case, now)
-            return Outcome(record.to_api(), 201, "service_fulfillment", record.id, record.version)
+            return Outcome(record.to_api(self._fulfillment_actions(state, record, context)), 201, "service_fulfillment", record.id, record.version)
 
         request = {"case_id": case_id, "fulfillment_id": fulfillment_id, **body}
         return self._run_command(context, "correct_fulfillment_time", idempotency_key, request, correlation_id, mutate,
                                  authorize=authorize, aggregate_id=case_id)
 
     # ---- rules shared with the other commands -------------------------------
+
+    @staticmethod
+    def _superseded(state: StoreState, record: FulfillmentRecord) -> bool:
+        return any(tenant == record.tenant_id and other.corrects_id == record.id
+                   for (tenant, _), other in state.fulfillments.items())
 
     def _add_original(self, case: ServiceCase, kind: str, reference: str | None) -> None:
         """Add the contract or payment the customer did not name. One already on the case never changes."""
