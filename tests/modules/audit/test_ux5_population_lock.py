@@ -50,7 +50,7 @@ class Source:
     def __init__(self):
         visible = deepcopy(ORIGINALS)
         self.rows = [
-            visible[0], event(2, classification="aml_restricted"), visible[1],
+            visible[0], event(2, classification="aml_restricted", aggregate_id=str(UUID(int=503))), visible[1],
             event(4, occurred_at=PERIOD["period_end"] + "T00:00:00Z"),
             event(5, aggregate_type="invoice"), visible[2],
         ]
@@ -446,8 +446,13 @@ def test_hidden_original_is_neither_selectable_nor_counted(row):
     with pytest.raises(PlatformError, match="AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE"):
         plan.sample(row["id"])
     assert plan.effects() == before
-    plan.sample(selected()[0])
-    assert plan.state()["population"]["manifest"] == MANIFEST
+    if row["classification"] == "aml_restricted":
+        with pytest.raises(PlatformError, match="AUDIT_RESTRICTED_ACCESS_REQUIRED"):
+            plan.sample(selected()[0])
+        assert plan.effects() == before
+    else:
+        plan.sample(selected()[0])
+        assert plan.state()["population"]["manifest"] == MANIFEST
 
 
 @pytest.mark.parametrize("fault", [
@@ -725,3 +730,12 @@ def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch)
         reported = checked(post(client, path + "/reports", {"note": "合成報告"}, version=6), 201)
         assert reported["report"]["evidence_pack_sha256"] == sealed["evidence_pack"]["sha256"]
         assert reported["samples"] == sealed["samples"]
+
+
+def test_visible_manifest_cannot_certify_hidden_in_scope_aml_row():
+    plan = Plan()
+    plan.source.rows[1] = event(2, classification="aml_restricted")
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_RESTRICTED_ACCESS_REQUIRED"):
+        plan.sample(selected()[0])
+    assert plan.effects() == before

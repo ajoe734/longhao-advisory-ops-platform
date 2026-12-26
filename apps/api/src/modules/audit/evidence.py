@@ -41,18 +41,24 @@ def wire_time(value: datetime | None = None) -> str:
     return (value or utc_now()).isoformat().replace("+00:00", "Z")
 
 
+def _in_scope(row: dict, record: dict, actor: Principal, occurred_utc: datetime) -> bool:
+    return (
+        row["tenant_id"] == str(actor.tenant_id)
+        and any(row["aggregate_type"] == scoped["aggregate_type"] and row["aggregate_id"] == scoped["aggregate_id"]
+                for scoped in record["scopes"])
+        and record["period_start"] <= occurred_utc.date().isoformat() < record["period_end"]
+    )
+
+
 def _observable(row: dict, record: dict, actor: Principal, occurred_utc: datetime, *, allow_restricted: bool = False) -> bool:
     # Preserve the M14 classification boundary even when the principal has
     # several roles. Restricted AML evidence is only observable when an
     # approved in-plan limited-purpose access grant exists for this plan.
     allowed_classifications = {"internal", "aml_restricted"} if allow_restricted else {"internal"}
     return (
-        row["tenant_id"] == str(actor.tenant_id)
+        _in_scope(row, record, actor, occurred_utc)
         and row["classification"] in allowed_classifications
         and row["action"] != "restricted"
-        and any(row["aggregate_type"] == scoped["aggregate_type"] and row["aggregate_id"] == scoped["aggregate_id"]
-                for scoped in record["scopes"])
-        and record["period_start"] <= occurred_utc.date().isoformat() < record["period_end"]
     )
 
 
@@ -127,7 +133,8 @@ class M14AuditEvidence:
         except OSError as error:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True) from error
 
-    def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str) -> Iterator[dict]:
+    def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str,
+              *, limitations: set[str] | None = None) -> Iterator[dict]:
         approved_scope(plan)
         as_of = datetime.fromisoformat(plan["approval"]["at"])
         allow_restricted = _restricted_granted(plan, actor)
@@ -154,6 +161,9 @@ class M14AuditEvidence:
                 previous = identifier
                 if _observable(row, plan, actor, occurred_utc, allow_restricted=allow_restricted):
                     visible.append(row)
+                elif (limitations is not None and row["classification"] == "aml_restricted"
+                      and _in_scope(row, plan, actor, occurred_utc)):
+                    limitations.add("restricted_aml")
             if next_cursor is not None and (not rows or next_cursor != previous):
                 raise _invalid_page()
             for row in visible:
@@ -188,7 +198,8 @@ class M14AuditEvidence:
         manifest = []
         covered = set()
         original = None
-        for row in self._rows(actor, plan, None, correlation_id):
+        limitations = set()
+        for row in self._rows(actor, plan, None, correlation_id, limitations=limitations):
             snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
             manifest.append({
                 "id": row["id"], "version": row["version"], "outcome": row["outcome"],
@@ -199,6 +210,9 @@ class M14AuditEvidence:
                 original = deepcopy(snapshot)
         if source_id is not None and original is None:
             raise PlatformError(404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
+
+        if limitations:
+            raise PlatformError(409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
 
         # The v4 reader has no authoritative all-outcome declaration. Its originals
         # remain readable, but a page, total_estimate or local digest cannot attest them.
