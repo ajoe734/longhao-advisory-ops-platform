@@ -229,7 +229,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | B-E01 補正期間改服務 | 已符合：原案改版後須重評適合度並重簽；前版簽署、評估、版本與遲到結果都不能用於新版（8.4） | P `b_e01_*`；D `a member chooses other terms *` |
 | B-E02 已付款但不承接 | 已符合 M02 範圍：保留原款項並建立一筆退款評估。無契約款項的 M14 退款仍受 `payment_invoice_not_found` 阻擋，須由 `UX5-REFUND` 處理 | P `b_e02_*`；D |
 | C-E01 查原結果仍未知 | 已符合：查明前不重送。升級故障只標示，未接 `UX5-OPS` | P `c_e01_*`；S；L |
-| C-E02 恢復前契約已終止 | 已符合 | P `c_e02_*`；S |
+| C-E02 恢復前契約已終止 | 已補。首次查詢跨過有效期也不送出開通，見 §9.3 | P `c_e02_*`、S |
 | D-E01 客戶不同意新價 | 已符合：可取消新價，原約不變 | P `d_e01`；D |
 | D-E02 退費執行待查 | 已符合：查明只更新財務結果 | P `d_e02`；D |
 | D-E03 空窗或重疊 | 已符合：顯示相差天數並阻擋，不改日期 | P `d_e03_*`；D；L |
@@ -583,3 +583,31 @@ git show "c30ed861f9f7df80644092696adca1e2fcdcc2f0:$probe" > "$old/$probe"
 - `contract_amendment` 綁定契約、變更類別、契約包、起始時點與完整服務選擇。P 的調價正例在合成核定方案及 M03 報價都改為相同條件後才成功。
 
 HTTP 路徑、請求欄位、事件、RBAC 及正式 migration 均沿用 #592。S04.2 `AcceptanceWorkbench` 與 S04.3 `ContractChangePanel` 保留既有送件入口，編輯條件時清除失效的證據引用。驗證仍由服務執行。
+
+### 9.3 撤權後顯示回執與查詢途中到期
+
+在 `codex/ux5-subscription` 驗證。#592 的分支仍是 `claude/ux5-subscription`，保留該次退修的歷史。下列命令須在表列版本執行，舊版可按 §9.1 匯出該 SHA 再執行，毋須切換現用分支。兩項都使用正式 HTTP 入口及 M02 worker。網站、付款、公司核定與測試身分均為合成資料。
+
+| 情境 | 呼叫與修正 | 重現版本及結果 | 修正版本及結果 | 限制 |
+| --- | --- | --- | --- | --- |
+| S04.1 直接收到或事後補登回執，再撤回服務核定 | `subscriptions/http.py#get_progress` 呼叫 `Subscriptions.progress`。以 `_period_and_active_ids` 區分當期權益與允許啟用的範圍，僅以當期權益找回執，並依顯示權限移除組合引用。 | `582c9892139300d3b94add14c748b05732c5730d`，下方第一行 2 failed，退出碼 1。兩案都在既有 v4 測試第 319 行讀到空回執。 | `c93be9135ec37496aa6df93fe144f98ff9b53d4e`，兩案於八檔 QA 中通過。續期後的相同條件另由 P `review_r1_renewal_requires_*` 核對，要求可用狀態回到 `pending`、可用權益及組合清空、舊期與當期原始回執不變。 | 只有顯示經遮蔽的當期證據，不授予開通及重送資格。 |
+| UC-04-C 首次查詢期間權益到期 | M02 的 `legendflow_subscription` worker 呼叫 `Subscriptions.sync_active`。查詢返回後重新讀取契約與有效權益，兩次集合不一致時停止，不保留首次送出紀錄。 | `3c0bdc7c532b5744e9812f96793d80d0735bcccb`，第二行 1 failed，退出碼 1。合成網站回覆時把時鐘推至 `valid_until`，仍送出一筆。 | `bcb2f93e4604fb621f5425b2b67d528232dcf9fa`，第三行 2 passed，退出碼 0。到期後零送件、零可用權益、網站顯示 `stopped`。另一案查詢中斷後仍在有效期內，只送出一筆。 | 時鐘模擬查詢延遲，未連接真實網站。 |
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -v -p no:cacheprovider --tb=short qa/test_ux_v4_subscriptions.py::test_model_signal_payment_and_receipt
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k period_ends_during_the_first_activation_lookup
+PYTHONPATH=.:apps/api/src python3 -m pytest -v --tb=short tests/modules/ux5_subscription -k 'period_ends_during_the_first_activation_lookup or unanswered_lookup_blocks_the_first_submission'
+```
+
+到期測試與修正由 Codex 執行。`3c0bdc7c` 和 `bcb2f93e` 沿用了共用 Git 設定的作者名 Claude2，提交內的 `LLM-Agent: codex` 與任務板記錄標明實作者。Claude2 仍須獨立審查新候選。
+
+### 9.4 受影響回歸
+
+Python 測試均以 `PYTHONPATH=.:apps/api/src` 執行。產品與測試版本為 `bcb2f93e4604fb621f5425b2b67d528232dcf9fa`，其他版本另註明。
+
+| 檢查 | 退出碼 | 結果及限制 |
+| --- | ---: | --- |
+| `python3 -m pytest -q --tb=short tests/diagnostics/test_ux5_subscription_persistence.py` | 0 | PostgreSQL 16 暫存資料庫 24 passed，0 skipped。正式 schema 加儲存提案，範圍見[儲存診斷 §8](../../diagnostics/ux5-subscription-persistence.md#8-每期開通事件與恢復隔離)。 |
+| `python3 -m pytest -q --tb=short tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `npm run build --prefix apps/admin` | 0 | TypeScript 與 Vite 通過。Vite 提示部分輸出檔較大。 |
+| `node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 0 | 58 passed，2 skipped。1440×900、1280×800 的 Chrome 版面與鍵盤操作待託管驗證。 |
