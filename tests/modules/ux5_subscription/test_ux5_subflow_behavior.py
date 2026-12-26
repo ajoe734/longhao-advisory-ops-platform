@@ -2986,6 +2986,31 @@ def test_review_r1_old_unknown_cannot_resend_or_acknowledge_the_next_period(harn
     assert counts == (len(h.m02_state().contracts), len(h.m02_state().entitlements), len(h.m14_state().payments))
 
 
+@pytest.mark.parametrize("field", ["requested_at", "effective_at"])
+def test_uc04_d_termination_notice_cannot_truncate_a_different_instant(harness, field):
+    h = harness
+    member = h.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    contract = member["contract_id"]
+    path = f"/contracts/{contract}/termination"
+    request = termination_request(
+        h, member["customer_id"], contract, requested_at=wire_time(h.now), effective_at=wire_time(h.now),
+        reason_code="customer_request", refund_evaluation_required=True,
+    )
+    h.world.relay()
+    before = _business_state(h)
+    key = f"precision-{uuid4()}"
+    # The notice has six fractional digits. A different instant must not be
+    # rounded back to the authorized one by datetime.fromisoformat.
+    changed = {**request, field: request[field].replace("Z", "1Z")}
+    response = h.call("contract-operator", "POST", path, changed, key=key, etag='"2"', expect=ANY_STATUS)
+    assert response.status == 422
+    assert response.body["field_errors"][0]["field"] == field
+    assert _business_state(h) == before
+    corrected = h.call("contract-operator", "POST", path, request, key=key, etag='"2"')
+    assert corrected.body["state"] == "terminated"
+    assert corrected.body["terminated_at"] == request["effective_at"]
+
+
 @pytest.mark.parametrize("invalid", ["privacy", "owner", "unowned", "contract", "requested_at", "effective_at",
                                      "reason_code", "refund_evaluation_required"])
 def test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects(harness, invalid):

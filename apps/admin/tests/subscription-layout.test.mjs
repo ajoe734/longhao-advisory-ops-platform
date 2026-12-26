@@ -187,7 +187,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     assert.ok(await submit.isDisabled());
     assert.equal(change.posts[0].pathname, `/api/v1/contracts/${contractId}/termination`);
     assert.equal(change.posts[0].body.customer_request_evidence_id, uid(61));
-    assert.equal(change.posts[0].body.requested_at, exact ? "2026-12-12T10:20:17.123456+08:00" : "2026-12-12T02:20:00.000Z");
+    assert.equal(change.posts[0].body.requested_at, exact ? "2026-12-12T02:20:17.123456Z" : "2026-12-12T02:20:00.000Z");
     assert.equal(change.posts[0].body.refund_evaluation_required, !exact);
     await drawer.getByRole("button", { name: "查詢原筆" }).focus();
     await drawerFits(drawer);

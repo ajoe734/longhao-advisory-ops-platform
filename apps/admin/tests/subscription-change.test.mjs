@@ -991,7 +991,7 @@ test("S04.3 notice time accepts an exact offset timestamp and its equivalent UTC
   send.click();
   await ui.waitFor("已收到操作回執");
   assert.equal(ui.posts.length, 1);
-  assert.equal(ui.posts[0].body.requested_at, "2026-12-20T00:00:17.123456+08:00");
+  assert.equal(ui.posts[0].body.requested_at, "2026-12-19T16:00:17.123456Z");
   assert.equal(ui.posts[0].body.effective_at, "2026-12-21T06:00:00.000001Z");
 });
 
