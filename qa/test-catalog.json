@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 215,
+  "module_case_count": 227,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -1633,6 +1633,135 @@
       "required_evidence": [
         "合成付款及轉介 TestClient 場景、錯誤原交易和跨租戶負向回應",
         "原付款關聯、去重和事件權限查核"
+      ]
+    },
+    {
+      "id": "UAT-M04-015",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "供應商中斷後查原檢核並重檢",
+      "given": "已核准申請的週期檢核逾時或回報錯誤",
+      "when": "專責查未完成檢核與該申請歷程，再以當時有效政策版本重檢",
+      "expected": "未完成檢核不顯示通過，原失敗紀錄不變；正常檢核只在指定申請時可查；一般角色讀取遭拒",
+      "operation_ids": [
+        "list_aml_screenings",
+        "start_aml_screening",
+        "receive_aml_screening"
+      ],
+      "tables": [
+        "aml.screening",
+        "aml.business_clearance"
+      ],
+      "event_types": [
+        "business_clearance.changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "檢核歷程前後逐欄比對",
+        "一般角色及跨租戶拒絕回應"
+      ]
+    },
+    {
+      "id": "UAT-M04-016",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "補證、限制範圍、關聯複核與解除",
+      "given": "原付款轉介案待調查",
+      "when": "專責指定缺項及期限，主管核定限制範圍與解除條件，新證據到達後建立關聯複核並核決",
+      "expected": "對客事件只含中性項目代碼與期限；原案及限制歷史不變；補證期間維持原限制；只有新核決能解除",
+      "operation_ids": [
+        "add_aml_case_action",
+        "decide_aml_case",
+        "get_aml_case",
+        "list_aml_cases"
+      ],
+      "tables": [
+        "aml.case_file",
+        "aml.case_action",
+        "aml.business_clearance"
+      ],
+      "event_types": [
+        "application.information_requested",
+        "business_clearance.changed",
+        "aml.case_changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "原案與 clearance 序列前後比對",
+        "事件本文欄位"
+      ]
+    },
+    {
+      "id": "UAT-M04-017",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "受限申報工作清單、回執未明與受限結案",
+      "given": "案件已有核准申報版本",
+      "when": "專責提交後未取得回執，查原，取得回執後登錄下次複核日結案，複核日到期",
+      "expected": "未明回執不標成功且不重複提交；未取得收件回執不得結案；到期只就最新主管核決案開立一次關聯複核，不改變業務狀態",
+      "operation_ids": [
+        "command_aml_filing",
+        "get_aml_filing",
+        "list_aml_filings",
+        "add_aml_case_action"
+      ],
+      "tables": [
+        "aml.filing_revision",
+        "aml.filing_intent",
+        "aml.filing_receipt",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "aml.case_changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "提交次數及原回執識別",
+        "結案前後狀態與到期複核"
+      ]
+    },
+    {
+      "id": "UAT-M04-018",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "主管決定不申報後受限結案",
+      "given": "關係已核決，案內沒有申報判斷",
+      "when": "專責嘗試結案，未經手主管記錄不申報的理由與依據，之後專責新增申報稿",
+      "expected": "沒有申報判斷不得結案；經手人及承辦不得決定；新增稿件後須重新判斷；業務端及一般案件明細看不到此決定",
+      "operation_ids": [
+        "command_aml_filing",
+        "get_aml_filing",
+        "list_aml_filings",
+        "add_aml_case_action"
+      ],
+      "tables": [
+        "aml.case_action",
+        "aml.filing_revision",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "aml.case_changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "決定前後的結案回應",
+        "經手人、承辦及業務角色拒絕回應"
       ]
     },
     {
@@ -4637,6 +4766,134 @@
       ]
     },
     {
+      "id": "UAT-UX5-OPS-001",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "恢復方案經異人核定並驗證無重複後結案",
+      "given": "簽署、投遞或退款結果未知，已查原筆並交接",
+      "when": "依前置證據提案、另一人核定、原業務完成後由非提案人結案",
+      "expected": "證據不足不能提案，原筆更新後舊方案失效，成立次數不是一次的成功結果不能結案，後續送達、已讀或退款保留結案，結果改變時重開並保留原根因與結案人",
+      "operation_ids": [
+        "get_provider_recovery_case",
+        "act_on_provider_recovery_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-002",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "資安事件圍堵、保全、核定通報與分軸恢復",
+      "given": "監控、員工或供應商退出轉入的合成事件，影響範圍部分未明",
+      "when": "依職權評估、圍堵、保全、核定、驗證修復並查原通知",
+      "expected": "範圍未明不得核定，範圍擴大時保留原圍堵，圍堵者不得驗證，通知未達不算完成",
+      "operation_ids": [
+        "list_security_incidents",
+        "get_security_incident",
+        "act_on_security_incident",
+        "get_security_incident_investigation",
+        "get_security_incident_approved_notice"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-003",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "個資權利請求驗證、限縮處理與安全回覆",
+      "given": "查詢、更正、停止利用與刪除四類合成原案",
+      "when": "受理、補正、評估、異人核決、處置、查副本與查送達",
+      "expected": "未驗證本人不處置，客服只見待補項目代碼與可公開結果，保存義務逐類保留，回覆退回可修正重核",
+      "operation_ids": [
+        "list_privacy_requests",
+        "get_privacy_request",
+        "act_on_privacy_request",
+        "get_privacy_request_case_view"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-004",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "供應商接入、到期重評、退出查證與轉事故",
+      "given": "合成供應商服務案，含條款不足與退出證明不齊",
+      "when": "送審、異人核定、查核資格、退出查證並轉資安事件",
+      "expected": "條款不足不得接入，到期後失去資格，同服務不得另立新案，停付不算清除證明，證明不齊不結案",
+      "operation_ids": [
+        "list_vendor_engagements",
+        "get_vendor_engagement",
+        "act_on_vendor_engagement",
+        "get_vendor_eligibility"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-005",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "隔離復原演練申請、核定、執行與獨立驗證",
+      "given": "一份完整與一份損毀的合成備份批次",
+      "when": "申請、異人核定、隔離還原、改用其他復原點並獨立驗證",
+      "expected": "損毀批次與損失窗口保留，不對外送出或付款，未決外部動作列為封鎖，目標未核定時不標達標，核定後批次或目標變更可在原案退回或重新送核",
+      "operation_ids": [
+        "list_recovery_drills",
+        "get_recovery_drill",
+        "act_on_recovery_drill"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
       "id": "UAT-M13-014",
       "title": "顧問服務雙佇列、合資格轉派及獨立申訴",
       "given": "合成親帶或標準契約、行政請求及投資問題",
@@ -6367,6 +6624,90 @@
       "required_evidence": [
         "同一申辦的簽署、檢核、承接與付款引用",
         "原權益前後及 LegendFlow 合成回執"
+      ]
+    },
+    {
+      "id": "UAT-UX5-SUBSCRIPTION-01",
+      "requirement_id": "UX5-SUBSCRIPTION",
+      "module": "M02",
+      "title": "申辦依阻塞項分派並由授權承接人作成可追溯決定",
+      "given": "合成申辦分別待簽署、待審查、待公司決定與待補正，客戶另有有效契約",
+      "when": "契約營運依視圖開啟原案，授權承接人讀取依據後承接、退回補正或不承接",
+      "expected": "每件申辦都有目前阻塞項與負責人；決定綁定所讀版本；補正必須列項目；延後起始必須有客戶同意；無權角色被拒且零寫入；原有效契約不變",
+      "operation_ids": [
+        "list_subscription_applications",
+        "get_subscription_progress",
+        "get_company_acceptance_review",
+        "decide_company_acceptance"
+      ],
+      "tables": [
+        "contract.acceptance_decision",
+        "contract.company_acceptance"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_subscriptions.py 執行結果",
+        "S04.1 與 S04.2 真實瀏覽器驗收（1440×900）"
+      ]
+    },
+    {
+      "id": "UAT-UX5-SUBSCRIPTION-02",
+      "requirement_id": "UX5-SUBSCRIPTION",
+      "module": "M02",
+      "title": "簽署與網站開通結果未知時查原件並安全恢復",
+      "given": "原簽署或原開通事件已送出但沒有結果，契約與權益仍有效",
+      "when": "契約營運查詢原簽署，並在來源確認未執行後恢復原開通事件",
+      "expected": "查明前不可重簽或重送；恢復只重送同一開通事件；契約失效後拒絕恢復；契約、付款與權益不重複",
+      "operation_ids": [
+        "get_customer_signature",
+        "get_subscription_progress",
+        "retry_subscription_activation"
+      ],
+      "tables": [
+        "contract.customer_signature",
+        "contract.entitlement"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "tests/modules/ux5_subscription 執行結果",
+        "S04.1 真實瀏覽器驗收（1440×900）"
+      ]
+    },
+    {
+      "id": "UAT-UX5-SUBSCRIPTION-03",
+      "requirement_id": "UX5-SUBSCRIPTION",
+      "module": "M02",
+      "title": "公司退回後在同一申辦更正資料或改選條件並重新簽署",
+      "given": "合成申辦已簽署並完成審查，公司以客戶資料、契約條款或簽署退回，客戶另有有效契約",
+      "when": "客戶在網站更正資料，或在同一申辦改選模型、重新評估並重新簽署，再由承接人決定",
+      "expected": "申辦編號不變且只成立一份契約；更正要求只建立一筆，結果未知時先查原筆；未核對新版前不可承接；前版簽署、評估與版本不得使用；原有效契約不變",
+      "operation_ids": [
+        "revise_subscription_application",
+        "create_customer_signature",
+        "get_company_acceptance_review",
+        "decide_company_acceptance"
+      ],
+      "tables": [
+        "contract.acceptance_decision",
+        "contract.customer_signature",
+        "customer.application"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "tests/modules/ux5_subscription 執行結果",
+        "S04.1 與 S04.2 真實瀏覽器驗收（1440×900）"
       ]
     }
   ]

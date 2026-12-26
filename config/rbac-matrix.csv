@@ -24,7 +24,9 @@ M02,create_contract_package,POST,/contract-packages,contract_operator,tenant_and
 M02,approve_contract_package,POST,/contract-packages/{package_version_id}/approval,compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,get_contract_package,GET,/contract-packages/{package_version_id},contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M02,create_customer_signature,POST,/applications/{application_id}/customer-signature,contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
+M02,get_customer_signature,GET,/applications/{application_id}/customer-signature,contract_operator|company_acceptor,self_or_authorized_staff,tenant + member owner or authorized contract operations; read-only
 M02,receive_customer_signature,POST,/webhooks/customer-signatures,signature_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M02,get_company_acceptance_review,GET,/applications/{application_id}/company-acceptance,company_acceptor|contract_operator,tenant_and_scope,tenant + authorized contract operations; read-only
 M02,decide_company_acceptance,POST,/applications/{application_id}/company-acceptance,company_acceptor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,get_contract,GET,/contracts/{contract_id},contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M02,create_contract_amendment,POST,/contracts/{contract_id}/amendments,contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
@@ -46,12 +48,16 @@ M03,assess_suitability,POST,/applications/{application_id}/suitability-assessmen
 M03,request_due_diligence_refresh,POST,/customers/{customer_id}/due-diligence-refreshes,kyc_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,submit_aml_declaration,POST,/applications/{application_id}/aml-declarations,aml_officer,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M04,start_aml_screening,POST,/aml/screenings,aml_officer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M04,list_aml_screenings,GET,/aml/screenings,aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role
 M04,receive_aml_screening,POST,/webhooks/aml-screenings,aml_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,list_aml_check_statuses,GET,/aml/check-statuses,aml_officer|aml_supervisor|finance_operator|finance_checker|sales|sales_supervisor|cms_operator|cms_supervisor|service_agent|service_supervisor|analyst|analyst_reviewer|analyst_signer|research_supervisor|platform_admin|internal_auditor|contract_operator|contract_supervisor|company_acceptor|kyc_reviewer|suitability_reviewer|suitability_authorizer|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + effective_role + neutral_projection
 M04,refer_third_party_payment,POST,/aml/payment-referrals,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + confirmed_original_payment
 M04,list_aml_cases,GET,/aml/cases,aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,get_aml_case,GET,/aml/cases/{aml_case_id},aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,add_aml_case_action,POST,/aml/cases/{aml_case_id}/actions,aml_officer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M04,list_aml_filings,GET,/aml/filings,aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role
+M04,get_aml_filing,GET,/aml/cases/{aml_case_id}/filing,aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role
+M04,command_aml_filing,POST,/aml/cases/{aml_case_id}/filing,aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,decide_aml_case,POST,/aml/cases/{aml_case_id}/decision,aml_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,get_business_clearance,GET,/applications/{application_id}/business-clearance,company_acceptor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M05,ingest_research_candidate,POST,/research-candidates,pantheon_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
@@ -194,7 +200,10 @@ M14,list_analytics_metric_records,GET,/analytics/metrics/{metric_id}/records,fin
 M14,get_analytics_service_economics,GET,/analytics/service-economics,finance_operator|finance_checker,tenant_and_scope,verified tenant + finance role
 M02,list_subscription_plans,GET,/subscriptions/plans,contract_operator|company_acceptor|cms_operator|sales,self_or_authorized_staff,tenant + effective_role + member identity + company display authority
 M02,create_subscription_application,POST,/subscriptions/applications,member,self_or_authorized_staff,tenant + linked customer + fixed plan + company authority
+M02,revise_subscription_application,POST,/subscriptions/applications/{application_id}/revision,member,self,tenant + linked customer + own application returned for a new signature + If-Match
+M02,list_subscription_applications,GET,/subscriptions/applications,contract_operator|company_acceptor|cms_operator,tenant_and_scope,tenant + authorized contract operations; read-only
 M02,get_subscription_progress,GET,/subscriptions/applications/{application_id},contract_operator|company_acceptor|cms_operator,self_or_authorized_staff,tenant + member owner or authorized contract operations
+M02,retry_subscription_activation,POST,/subscriptions/applications/{application_id}/activation-sync/retry,contract_operator,tenant_and_scope,tenant + active contract and entitlement + provider confirms original request never ran
 M13,list_service_fulfillments,GET,/service-cases/{case_id}/fulfillments,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
 M13,record_service_fulfillment,POST,/service-cases/{case_id}/fulfillments,service_agent|analyst,tenant_and_scope,tenant + advisory scope + assigned role + contract evidence
 M02,list_member_portfolio_withdrawable_authorizations,GET,/member-portfolio-workspaces/withdrawable-authorizations,member,self,verified linked customer + original authorization identity + active scopes
@@ -211,9 +220,25 @@ M14,create_audit_finding,POST,/audit/plans/{plan_id}/findings,internal_auditor,t
 M14,submit_audit_remediation,POST,/audit/plans/{plan_id}/findings/{finding_id}/remediation,control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,review_audit_finding,POST,/audit/plans/{plan_id}/findings/{finding_id}/review,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,issue_audit_report,POST,/audit/plans/{plan_id}/reports,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
-M14,list_provider_recovery_cases,GET,/operations/recovery,analyst_signer|analyst_reviewer|compliance_reviewer|delivery_operator|finance_operator|finance_checker,tenant_and_scope,tenant + original business role + signature owner or reviewer
-M14,get_provider_recovery_case,GET,/operations/recovery/{original_id},analyst_signer|analyst_reviewer|compliance_reviewer|delivery_operator|finance_operator|finance_checker,tenant_and_scope,tenant + original business role + signature owner or reviewer
-M14,act_on_provider_recovery_case,POST,/operations/recovery/{original_id}/actions,analyst_signer|compliance_reviewer|delivery_operator|finance_operator|finance_checker,tenant_and_scope,tenant + business role + original scope + ETag + idempotency
+M14,list_provider_recovery_cases,GET,/operations/recovery,analyst_signer|analyst_reviewer|compliance_reviewer|delivery_operator|delivery_supervisor|finance_operator|finance_checker,tenant_and_scope,tenant + original business role + signature owner or reviewer
+M14,get_provider_recovery_case,GET,/operations/recovery/{original_id},analyst_signer|analyst_reviewer|compliance_reviewer|delivery_operator|delivery_supervisor|finance_operator|finance_checker,tenant_and_scope,tenant + original business role + signature owner or reviewer
+M14,act_on_provider_recovery_case,POST,/operations/recovery/{original_id}/actions,analyst_signer|compliance_reviewer|delivery_operator|delivery_supervisor|finance_operator|finance_checker,tenant_and_scope,tenant + business role + original scope + ETag + idempotency + different approver and closer
+M14,list_security_incidents,GET,/operations/security-incidents,platform_admin|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + independent approver and verifier
+M14,get_security_incident,GET,/operations/security-incidents/{incident_id},platform_admin|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + independent approver and verifier
+M14,act_on_security_incident,POST,/operations/security-incidents/{incident_id}/actions,platform_admin|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + independent approver and verifier + ETag + idempotency
+M14,get_security_incident_investigation,GET,/operations/security-incidents/{incident_id}/investigation,platform_admin|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + independent approver and verifier
+M14,get_security_incident_approved_notice,GET,/operations/security-incidents/{incident_id}/notices/{operation_id},compliance_supervisor|service_supervisor,tenant_and_scope,tenant + case duty (pending approval) + independent approver and verifier
+M14,list_privacy_requests,GET,/operations/privacy-requests,cms_operator|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + verified identity and scope + maker_checker
+M14,get_privacy_request,GET,/operations/privacy-requests/{request_id},cms_operator|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + verified identity and scope + maker_checker
+M14,act_on_privacy_request,POST,/operations/privacy-requests/{request_id}/actions,cms_operator|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + verified identity and scope + maker_checker + ETag + idempotency
+M14,get_privacy_request_case_view,GET,/operations/privacy-requests/{request_id}/case,service_agent|service_supervisor,tenant_and_scope,tenant + case duty (pending approval) + verified identity and scope + maker_checker
+M14,list_vendor_engagements,GET,/operations/vendor-engagements,contract_operator|contract_supervisor|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + maker_checker
+M14,get_vendor_engagement,GET,/operations/vendor-engagements/{engagement_id},contract_operator|contract_supervisor|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + case duty (pending approval) + maker_checker
+M14,act_on_vendor_engagement,POST,/operations/vendor-engagements/{engagement_id}/actions,contract_operator|contract_supervisor,tenant_and_scope,tenant + case duty (pending approval) + maker_checker + ETag + idempotency
+M14,get_vendor_eligibility,GET,/operations/vendor-engagements/{engagement_id}/eligible,contract_operator|contract_supervisor,tenant_and_scope,tenant + case duty (pending approval) + maker_checker
+M14,list_recovery_drills,GET,/operations/recovery-drills,platform_admin|compliance_supervisor|finance_checker|internal_auditor,tenant_and_scope,tenant + case duty (pending approval) + independent approver and verifier
+M14,get_recovery_drill,GET,/operations/recovery-drills/{drill_id},platform_admin|compliance_supervisor|finance_checker|internal_auditor,tenant_and_scope,tenant + case duty (pending approval) + independent approver and verifier
+M14,act_on_recovery_drill,POST,/operations/recovery-drills/{drill_id}/actions,platform_admin|compliance_supervisor|finance_checker,tenant_and_scope,tenant + case duty (pending approval) + independent approver and verifier + ETag + idempotency
 M14,get_payment_trace,GET,/finance/payments/{payment_id}/trace,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + original finance scope
 M14,get_reconciliation_source,GET,/finance/reconciliation-items/{item_id}/source,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + original finance scope
 M14,preview_refund,POST,/finance/refunds/preview,finance_operator|service_agent,tenant_and_scope,tenant + effective_role + original finance scope
