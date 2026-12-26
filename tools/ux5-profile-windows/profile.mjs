@@ -15,6 +15,8 @@ export const VIEWPORT = { width: 1440, height: 900 };
 export const CORRECTION_PROVIDER_MECHANISM = "tool_serve_correction_adapter_mode";
 export const CORRECTION_ADAPTER_NAME = "LocalLegendFlowCorrectionAdapter";
 
+export const FORBIDDEN_BROAD_TARGETS = new Set(["main", "body", "html", "document"]);
+
 export const SCOPES = {
   "s01-1-reviewable": ["S01.1.reviewable"],
   full: [
@@ -59,13 +61,38 @@ const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const SAFE_IMAGE_NAME = /^[A-Za-z0-9._-]+\.png$/;
 const IF_MATCH_RE = /^"[1-9][0-9]*"$/;
+const IDENTITY_EVIDENCE_EMPTY_TEXT = "尚未提供，目前只有聯絡資料相同的提示";
 
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function isBroadTarget(target) {
+  if (!nonEmptyString(target)) return true;
+  return FORBIDDEN_BROAD_TARGETS.has(target.trim().toLowerCase());
+}
+
 function sha256Hex(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
+}
+
+function nextAssertionId(item, source) {
+  const list = Array.isArray(item.assertions) ? item.assertions : [];
+  const used = new Set(list.map(a => a?.id).filter(nonEmptyString));
+  let idx = list.length + 1;
+  let candidate = `${item.id}:${source}-${idx}`;
+  while (used.has(candidate)) {
+    idx += 1;
+    candidate = `${item.id}:${source}-${idx}`;
+  }
+  return candidate;
+}
+
+export function extractStrictVersion(value) {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return value;
+  }
+  return null;
 }
 
 export function hasOriginalId(originalIds) {
@@ -87,44 +114,88 @@ export function isVersionedWritePath(path) {
   return VERSIONED_WRITE_SUFFIXES.some(suffix => clean.endsWith(suffix));
 }
 
+function isExpectedWriteFailure(itemId, method, path, status) {
+  return (
+    itemId === "S01.1.version_updated" &&
+    method === "POST" &&
+    String(path).split("?", 1)[0].endsWith("/reviews") &&
+    status === 412
+  );
+}
+
 function validateScreenshotRef(ref, label, images, referenced, errors) {
   if (!ref || typeof ref !== "object" || Array.isArray(ref)) {
     errors.push(`${label}: invalid screenshot ref`);
-    return;
+    return null;
   }
   const keys = Object.keys(ref).sort();
   if (keys.length !== 2 || keys[0] !== "file" || keys[1] !== "sha256") {
     errors.push(`${label}: screenshot ref must contain only file and sha256`);
-    return;
+    return null;
   }
   if (typeof ref.file !== "string" || !SAFE_IMAGE_NAME.test(ref.file)) {
     errors.push(`${label}: unsafe screenshot file name`);
-    return;
+    return null;
   }
   if (typeof ref.sha256 !== "string" || !HEX64.test(ref.sha256)) {
     errors.push(`${label}: invalid screenshot sha256`);
-    return;
+    return null;
   }
   if (!Object.hasOwn(images, ref.file)) {
     errors.push(`${label}: screenshot missing from images map (${ref.file})`);
-    return;
+    return null;
   }
   if (images[ref.file] !== ref.sha256) {
     errors.push(`${label}: screenshot digest mismatch in images map (${ref.file})`);
-    return;
+    return null;
   }
   referenced.add(ref.file);
+  return { file: ref.file, sha256: ref.sha256 };
 }
 
-function validateViewportCheck(check, itemId, images, errors) {
+function validateViewportCheck(check, itemId, images, domAssertionIds, itemShotFiles, strictOwnership, errors) {
   if (!check || typeof check !== "object" || Array.isArray(check)) {
     errors.push(`${itemId}: viewport check must be object`);
     return;
   }
+  if (!nonEmptyString(check.id)) errors.push(`${itemId}: viewport check missing id`);
   if (!nonEmptyString(check.label)) errors.push(`${itemId}: viewport check missing label`);
+  if (!nonEmptyString(check.target)) {
+    errors.push(`${itemId}: viewport check missing target`);
+  } else if (strictOwnership && isBroadTarget(check.target)) {
+    errors.push(`${itemId}: viewport check target too broad (${check.target})`);
+  }
   if (check.in_viewport !== true) errors.push(`${itemId}: element not in viewport (${check.label})`);
   if (typeof check.screenshot !== "string" || !SAFE_IMAGE_NAME.test(check.screenshot) || !Object.hasOwn(images, check.screenshot)) {
     errors.push(`${itemId}: viewport check screenshot invalid or missing (${check.screenshot})`);
+  } else {
+    if (typeof check.screenshot_sha256 !== "string" || !HEX64.test(check.screenshot_sha256)) {
+      errors.push(`${itemId}: viewport check missing valid screenshot_sha256 (${check.label})`);
+    } else if (images[check.screenshot] !== check.screenshot_sha256) {
+      errors.push(`${itemId}: viewport check screenshot digest mismatch (${check.screenshot})`);
+    }
+    if (strictOwnership && !itemShotFiles.has(check.screenshot)) {
+      errors.push(`${itemId}: viewport check screenshot ${check.screenshot} does not belong to this item`);
+    } else if (strictOwnership && itemShotFiles.get(check.screenshot) !== check.screenshot_sha256) {
+      errors.push(`${itemId}: viewport check screenshot_sha256 mismatch for ${check.screenshot}`);
+    }
+  }
+  if (!Array.isArray(check.assertion_ids) || check.assertion_ids.length === 0) {
+    errors.push(`${itemId}: viewport check ${check.id ?? check.label} missing assertion_ids`);
+  } else {
+    const seenIds = new Set();
+    for (const aid of check.assertion_ids) {
+      if (!nonEmptyString(aid)) {
+        errors.push(`${itemId}: viewport check ${check.id ?? check.label} contains invalid assertion id`);
+      } else if (seenIds.has(aid)) {
+        errors.push(`${itemId}: viewport check ${check.id ?? check.label} contains duplicate assertion id ${aid}`);
+      } else {
+        seenIds.add(aid);
+        if (strictOwnership && !domAssertionIds.has(aid)) {
+          errors.push(`${itemId}: viewport check ${check.id ?? check.label} references unknown DOM assertion ${aid}`);
+        }
+      }
+    }
   }
   if (!check.viewport || check.viewport.width !== VIEWPORT.width || check.viewport.height !== VIEWPORT.height) {
     errors.push(`${itemId}: viewport check must be 1440x900`);
@@ -164,6 +235,193 @@ function validateSyntheticProviderTrigger(trigger, itemId, errors) {
   if (!nonEmptyString(trigger.note)) {
     errors.push(`${itemId}: synthetic_provider_trigger.note missing`);
   }
+}
+
+function collectItemShotFiles(item, images, referenced, errors) {
+  const itemShotFiles = new Map();
+  const shots = item.screenshots;
+  if (!shots || typeof shots !== "object" || Array.isArray(shots)) {
+    errors.push(`${item.id}: screenshots must be object`);
+    return itemShotFiles;
+  }
+  for (const slot of ["before", "after", "failure"]) {
+    if (shots[slot] != null) {
+      const ref = validateScreenshotRef(shots[slot], `${item.id}.${slot}`, images, referenced, errors);
+      if (ref) itemShotFiles.set(ref.file, ref.sha256);
+    }
+  }
+  if (!Array.isArray(shots.extra)) {
+    errors.push(`${item.id}: screenshots.extra must be array`);
+  } else {
+    shots.extra.forEach((rawRef, idx) => {
+      const ref = validateScreenshotRef(rawRef, `${item.id}.extra[${idx}]`, images, referenced, errors);
+      if (ref) itemShotFiles.set(ref.file, ref.sha256);
+    });
+  }
+  return itemShotFiles;
+}
+
+function validateDomAssertionLinkage(item, a, vcById, itemShotFiles, images, errors) {
+  const id = item.id;
+  if (!nonEmptyString(a.target)) {
+    errors.push(`${id}: DOM assertion ${a.id} missing target`);
+  } else if (isBroadTarget(a.target)) {
+    errors.push(`${id}: DOM assertion ${a.id} target too broad (${a.target})`);
+  }
+  if (!nonEmptyString(a.viewport_check_id)) {
+    errors.push(`${id}: DOM assertion ${a.id} missing viewport_check_id`);
+    return;
+  }
+  const vc = vcById.get(a.viewport_check_id);
+  if (!vc) {
+    errors.push(`${id}: DOM assertion ${a.id} references missing viewport_check_id ${a.viewport_check_id}`);
+    return;
+  }
+  if (!Array.isArray(vc.assertion_ids) || !vc.assertion_ids.includes(a.id)) {
+    errors.push(`${id}: viewport check ${vc.id} does not list assertion ${a.id} in assertion_ids`);
+  }
+  const ref = a.screenshot;
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) {
+    errors.push(`${id}: DOM assertion ${a.id} missing screenshot ref`);
+    return;
+  }
+  if (typeof ref.file !== "string" || !SAFE_IMAGE_NAME.test(ref.file)) {
+    errors.push(`${id}: DOM assertion ${a.id} has unsafe screenshot file name`);
+    return;
+  }
+  if (typeof ref.sha256 !== "string" || !HEX64.test(ref.sha256)) {
+    errors.push(`${id}: DOM assertion ${a.id} has invalid screenshot sha256`);
+    return;
+  }
+  if (ref.file !== vc.screenshot) {
+    errors.push(`${id}: DOM assertion ${a.id} screenshot mismatch with viewport check ${vc.id} (${ref.file} != ${vc.screenshot})`);
+  }
+  if (ref.sha256 !== vc.screenshot_sha256) {
+    errors.push(`${id}: DOM assertion ${a.id} screenshot_sha256 mismatch with viewport check ${vc.id}`);
+  }
+  if (!itemShotFiles.has(ref.file)) {
+    errors.push(`${id}: DOM assertion ${a.id} screenshot ${ref.file} missing from item screenshots`);
+  } else if (itemShotFiles.get(ref.file) !== ref.sha256) {
+    errors.push(`${id}: DOM assertion ${a.id} screenshot digest mismatch with item screenshots (${ref.file})`);
+  }
+  if (Object.hasOwn(images, ref.file) && images[ref.file] !== ref.sha256) {
+    errors.push(`${id}: DOM assertion ${a.id} screenshot digest mismatch in images map (${ref.file})`);
+  }
+}
+
+export function validateItemForPassed(item, images) {
+  const errors = [];
+  const referenced = new Set();
+  const id = item.id;
+  const roles = item.roles_used;
+  const itemShotFiles = collectItemShotFiles(item, images, referenced, errors);
+
+  if (!Array.isArray(roles) || roles.length === 0 || roles.some(r => !nonEmptyString(r))) {
+    errors.push(`${id}: passed requires non-empty roles_used`);
+  }
+  if (!Array.isArray(item.assertions) || item.assertions.length === 0) {
+    errors.push(`${id}: passed requires at least one passing DOM assertion (API-only passed forbidden)`);
+  }
+  const domAssertions = Array.isArray(item.assertions) ? item.assertions.filter(a => a?.source === "dom") : [];
+  if (!domAssertions.some(a => a?.passed === true)) {
+    errors.push(`${id}: passed requires at least one passing DOM assertion (API-only passed forbidden)`);
+  }
+  if (Array.isArray(item.assertions) && item.assertions.some(a => a?.passed === false)) {
+    errors.push(`${id}: passed cannot contain failed assertions`);
+  }
+  const domAssertionIds = new Set(domAssertions.map(a => a?.id).filter(nonEmptyString));
+  const vcById = new Map();
+  if (!Array.isArray(item.viewport_checks) || item.viewport_checks.length === 0) {
+    errors.push(`${id}: passed requires viewport_checks`);
+  } else {
+    for (const vc of item.viewport_checks) {
+      if (nonEmptyString(vc?.id)) {
+        if (vcById.has(vc.id)) errors.push(`${id}: duplicate viewport check id ${vc.id}`);
+        vcById.set(vc.id, vc);
+      }
+      validateViewportCheck(vc, id, images, domAssertionIds, itemShotFiles, true, errors);
+    }
+  }
+  for (const a of domAssertions) {
+    if (!nonEmptyString(a?.id)) {
+      errors.push(`${id}: DOM assertion missing id`);
+      continue;
+    }
+    validateDomAssertionLinkage(item, a, vcById, itemShotFiles, images, errors);
+  }
+  if (!Array.isArray(item.http_responses) || item.http_responses.length === 0) {
+    errors.push(`${id}: passed requires http_responses`);
+  } else {
+    for (const r of item.http_responses) {
+      const method = String(r?.method || "").toUpperCase();
+      const path = String(r?.path || "");
+      if (WRITE_METHODS.has(method)) {
+        if (!r.request_body || typeof r.request_body !== "object" || Array.isArray(r.request_body)) {
+          errors.push(`${id}: UI write ${method} ${path} must record request_body object`);
+        }
+        if (isVersionedWritePath(path)) {
+          if (typeof r.if_match !== "string" || !IF_MATCH_RE.test(r.if_match)) {
+            errors.push(`${id}: versioned UI write ${method} ${path} must record strong If-Match ETag`);
+          }
+        }
+        if (Number.isInteger(r.status) && r.status >= 400 && !isExpectedWriteFailure(id, method, path, r.status)) {
+          errors.push(`${id}: passed cannot have unexpected write failure ${method} ${path} -> ${r.status}`);
+        }
+      }
+    }
+  }
+  if (!hasOriginalId(item.original_ids)) {
+    errors.push(`${id}: passed requires customer_id or registration_id in original_ids`);
+  }
+  if (!hasOriginalVersion(item.original_ids)) {
+    errors.push(`${id}: passed requires positive integer version in original_ids`);
+  }
+  if (!item.screenshots?.before || !item.screenshots?.after) {
+    errors.push(`${id}: passed requires before and after screenshots`);
+  }
+  if (CORRECTION_REQUEST_ITEMS.has(id) && Array.isArray(item.http_responses)) {
+    const hasCorr = item.http_responses.some(r =>
+      String(r?.method || "").toUpperCase() === "POST" &&
+      String(r?.path || "").split("?", 1)[0].endsWith("/correction-requests") &&
+      r?.status === 202 &&
+      r?.request_body && typeof r.request_body === "object" &&
+      Array.isArray(r.request_body.requested_fields) && r.request_body.requested_fields.length > 0 &&
+      nonEmptyString(r.request_body.reason_code)
+    );
+    if (!hasCorr) {
+      errors.push(`${id}: passed requires UI POST /correction-requests -> 202 with requested_fields and reason_code`);
+    }
+  }
+  if (id === "S01.2.identity_unresolved" && Array.isArray(item.http_responses)) {
+    const mergeWrites = item.http_responses.filter(r =>
+      String(r?.method || "").toUpperCase() === "POST" &&
+      String(r?.path || "").includes("/customer-merges/") &&
+      String(r?.path || "").split("?", 1)[0].endsWith("/decision")
+    );
+    if (mergeWrites.length === 0) {
+      errors.push(`${id}: passed requires UI POST /customer-merges/.../decision`);
+    }
+    for (const mw of mergeWrites) {
+      if (mw.request_body?.decision !== "request_changes") {
+        errors.push(`${id}: auto-merge forbidden; decision must be request_changes, got ${mw.request_body?.decision}`);
+      }
+      if (mw.status !== 200) {
+        errors.push(`${id}: expected 200 on request_changes decision, got ${mw.status}`);
+      }
+    }
+  }
+  if (id === "S01.2.notification_pending") {
+    if (!item.synthetic_provider_trigger) {
+      errors.push(`${id}: passed requires synthetic_provider_trigger`);
+    }
+    const hasPendingDom = domAssertions.some(a =>
+      a?.passed === true && String(a?.actual ?? "").includes("通知結果待查")
+    );
+    if (!hasPendingDom) {
+      errors.push(`${id}: passed requires DOM assertion showing 通知結果待查`);
+    }
+  }
+  return errors;
 }
 
 export function validateEvidenceBundle(bundle, expectedScope) {
@@ -237,40 +495,37 @@ export function validateEvidenceBundle(bundle, expectedScope) {
         }
       }
     }
+
+    const assertionIds = new Set();
+    const domAssertionIds = new Set();
     if (!Array.isArray(item.assertions)) {
       errors.push(`${id}: assertions must be array`);
     } else {
       for (const a of item.assertions) {
         if (!a || !["dom", "api", "dialog"].includes(a.source) || !nonEmptyString(a.description) || typeof a.passed !== "boolean") {
           errors.push(`${id}: invalid assertion`);
+          continue;
+        }
+        if (!nonEmptyString(a.id)) {
+          errors.push(`${id}: assertion missing id`);
+        } else if (assertionIds.has(a.id)) {
+          errors.push(`${id}: duplicate assertion id ${a.id}`);
+        } else {
+          assertionIds.add(a.id);
+          if (a.source === "dom") domAssertionIds.add(a.id);
+        }
+        if (a.screenshot != null) {
+          validateScreenshotRef(a.screenshot, `${id}.assertion[${a.id ?? "?"}].screenshot`, images, referenced, errors);
         }
       }
     }
-    if (!Array.isArray(item.viewport_checks)) {
-      errors.push(`${id}: viewport_checks must be array`);
-    } else {
-      for (const vc of item.viewport_checks) {
-        validateViewportCheck(vc, id, images, errors);
-      }
-    }
+
     if (!Array.isArray(item.http_responses)) {
       errors.push(`${id}: http_responses must be array`);
     } else {
       for (const r of item.http_responses) {
         if (!r || !nonEmptyString(r.method) || !nonEmptyString(r.path) || !Number.isInteger(r.status)) {
           errors.push(`${id}: invalid http_response`);
-          continue;
-        }
-        const method = String(r.method).toUpperCase();
-        if (WRITE_METHODS.has(method)) {
-          if (!r.request_body || typeof r.request_body !== "object" || Array.isArray(r.request_body)) {
-            errors.push(`${id}: UI write ${method} ${r.path} must record request_body object`);
-          }
-          if (isVersionedWritePath(r.path)) {
-            if (typeof r.if_match !== "string" || !IF_MATCH_RE.test(r.if_match)) {
-              errors.push(`${id}: versioned UI write ${method} ${r.path} must record strong If-Match ETag`);
-            }
-          }
         }
       }
     }
@@ -279,110 +534,41 @@ export function validateEvidenceBundle(bundle, expectedScope) {
     }
     validateSyntheticProviderTrigger(item.synthetic_provider_trigger, id, errors);
 
-    const shots = item.screenshots;
-    if (!shots || typeof shots !== "object" || Array.isArray(shots)) {
-      errors.push(`${id}: screenshots must be object`);
+    const itemShotFiles = collectItemShotFiles(item, images, referenced, errors);
+    const vcById = new Map();
+    const strictOwnership = item.status === "passed";
+    if (!Array.isArray(item.viewport_checks)) {
+      errors.push(`${id}: viewport_checks must be array`);
     } else {
-      for (const slot of ["before", "after", "failure"]) {
-        if (shots[slot] != null) validateScreenshotRef(shots[slot], `${id}.${slot}`, images, referenced, errors);
-      }
-      if (!Array.isArray(shots.extra)) {
-        errors.push(`${id}: screenshots.extra must be array`);
-      } else {
-        shots.extra.forEach((ref, idx) => validateScreenshotRef(ref, `${id}.extra[${idx}]`, images, referenced, errors));
+      for (const vc of item.viewport_checks) {
+        if (nonEmptyString(vc?.id)) {
+          if (vcById.has(vc.id)) errors.push(`${id}: duplicate viewport check id ${vc.id}`);
+          vcById.set(vc.id, vc);
+        }
+        validateViewportCheck(vc, id, images, domAssertionIds, itemShotFiles, strictOwnership, errors);
       }
     }
 
     if (item.status === "passed") {
-      if (!Array.isArray(roles) || roles.length === 0) errors.push(`${id}: passed requires non-empty roles_used`);
-      if (!Array.isArray(item.assertions) || !item.assertions.some(a => a?.source === "dom" && a?.passed === true)) {
-        errors.push(`${id}: passed requires at least one passing DOM assertion (API-only passed forbidden)`);
-      }
-      if (Array.isArray(item.assertions) && item.assertions.some(a => a?.passed === false)) {
-        errors.push(`${id}: passed cannot contain failed assertions`);
-      }
-      if (!Array.isArray(item.viewport_checks) || item.viewport_checks.length === 0) {
-        errors.push(`${id}: passed requires viewport_checks`);
-      }
-      if (!Array.isArray(item.http_responses) || item.http_responses.length === 0) {
-        errors.push(`${id}: passed requires http_responses`);
-      }
-      if (!hasOriginalId(item.original_ids)) {
-        errors.push(`${id}: passed requires customer_id or registration_id in original_ids`);
-      }
-      if (!hasOriginalVersion(item.original_ids)) {
-        errors.push(`${id}: passed requires positive integer version in original_ids`);
-      }
-      if (!shots?.before || !shots?.after) {
-        errors.push(`${id}: passed requires before and after screenshots`);
-      }
-      if (Array.isArray(item.http_responses)) {
-        for (const r of item.http_responses) {
-          const method = String(r?.method || "").toUpperCase();
-          const path = String(r?.path || "");
-          if (WRITE_METHODS.has(method) && r?.status >= 400) {
-            const isExpectedStale =
-              id === "S01.1.version_updated" &&
-              method === "POST" &&
-              path.split("?", 1)[0].endsWith("/reviews") &&
-              r.status === 412;
-            if (!isExpectedStale) {
-              errors.push(`${id}: passed cannot have unexpected write failure ${method} ${path} -> ${r.status}`);
-            }
-          }
-        }
-      }
-      if (CORRECTION_REQUEST_ITEMS.has(id) && Array.isArray(item.http_responses)) {
-        const hasCorr = item.http_responses.some(r =>
-          String(r?.method || "").toUpperCase() === "POST" &&
-          String(r?.path || "").split("?", 1)[0].endsWith("/correction-requests") &&
-          r?.status === 202 &&
-          r?.request_body && typeof r.request_body === "object" &&
-          Array.isArray(r.request_body.requested_fields) && r.request_body.requested_fields.length > 0 &&
-          nonEmptyString(r.request_body.reason_code)
-        );
-        if (!hasCorr) {
-          errors.push(`${id}: passed requires UI POST /correction-requests -> 202 with requested_fields and reason_code`);
-        }
-      }
-      if (id === "S01.2.identity_unresolved" && Array.isArray(item.http_responses)) {
-        const mergeWrites = item.http_responses.filter(r =>
-          String(r?.method || "").toUpperCase() === "POST" &&
-          String(r?.path || "").includes("/customer-merges/") &&
-          String(r?.path || "").split("?", 1)[0].endsWith("/decision")
-        );
-        if (mergeWrites.length === 0) {
-          errors.push(`${id}: passed requires UI POST /customer-merges/.../decision`);
-        }
-        for (const mw of mergeWrites) {
-          if (mw.request_body?.decision !== "request_changes") {
-            errors.push(`${id}: auto-merge forbidden; decision must be request_changes, got ${mw.request_body?.decision}`);
-          }
-          if (mw.status !== 200) {
-            errors.push(`${id}: expected 200 on request_changes decision, got ${mw.status}`);
-          }
-        }
-      }
-      if (id === "S01.2.notification_pending") {
-        if (!item.synthetic_provider_trigger) {
-          errors.push(`${id}: passed requires synthetic_provider_trigger`);
-        }
-        const hasPendingDom = Array.isArray(item.assertions) && item.assertions.some(a =>
-          a?.source === "dom" && a?.passed === true && String(a?.actual ?? "").includes("通知結果待查")
-        );
-        if (!hasPendingDom) {
-          errors.push(`${id}: passed requires DOM assertion showing 通知結果待查`);
-        }
-      }
+      errors.push(...validateItemForPassed(item, images));
     } else if (item.status === "failed") {
       if (!nonEmptyString(item.first_failure_assertion)) errors.push(`${id}: failed requires first_failure_assertion`);
       if (!VALID_DEFECT_CLASSES.has(item.defect_classification)) errors.push(`${id}: failed requires valid defect_classification`);
-      if (!shots?.before && !shots?.after && !shots?.failure) errors.push(`${id}: failed requires at least one screenshot`);
+      if (!item.screenshots?.before && !item.screenshots?.after && !item.screenshots?.failure) {
+        errors.push(`${id}: failed requires at least one screenshot`);
+      }
     } else if (item.status === "not_run") {
       if (!nonEmptyString(item.not_run_reason)) errors.push(`${id}: not_run requires not_run_reason`);
       if (!Array.isArray(item.missing_prerequisites) || item.missing_prerequisites.length === 0 ||
           item.missing_prerequisites.some(p => !nonEmptyString(p))) {
         errors.push(`${id}: not_run requires non-empty missing_prerequisites`);
+      }
+      if (Array.isArray(item.assertions)) {
+        for (const a of item.assertions) {
+          if (a?.source === "dom" && a?.passed === true && nonEmptyString(a?.id)) {
+            validateDomAssertionLinkage(item, a, vcById, itemShotFiles, images, errors);
+          }
+        }
       }
     }
   }
@@ -394,6 +580,85 @@ export function validateEvidenceBundle(bundle, expectedScope) {
     if (!referenced.has(name)) errors.push(`unreferenced image in images map: ${name}`);
   }
   return errors;
+}
+
+export function finalizeItemRecord(item, images = {}) {
+  if (!item || typeof item !== "object") return item;
+  if (!Array.isArray(item.assertions)) item.assertions = [];
+  if (!Array.isArray(item.http_responses)) item.http_responses = [];
+  if (!Array.isArray(item.viewport_checks)) item.viewport_checks = [];
+  if (!item.screenshots || typeof item.screenshots !== "object") {
+    item.screenshots = { before: null, after: null, failure: null, extra: [] };
+  }
+  if (!Array.isArray(item.screenshots.extra)) item.screenshots.extra = [];
+
+  const markFailed = (reason, { source = "api", expected = "valid", actual = reason, defectClass = "product" } = {}) => {
+    const alreadyRecorded = item.assertions.some(a => a?.passed === false && a?.actual === actual && a?.description === reason);
+    if (!alreadyRecorded) {
+      item.assertions.push({
+        id: nextAssertionId(item, source),
+        source,
+        description: reason,
+        expected: String(expected),
+        actual: String(actual),
+        passed: false,
+      });
+    }
+    item.status = "failed";
+    if (!nonEmptyString(item.first_failure_assertion)) {
+      item.first_failure_assertion = String(reason).slice(0, 500);
+    }
+    if (!VALID_DEFECT_CLASSES.has(item.defect_classification)) {
+      item.defect_classification = defectClass;
+    }
+  };
+
+  for (const r of item.http_responses) {
+    if (!r || !nonEmptyString(r.method) || !nonEmptyString(r.path) || !Number.isInteger(r.status)) continue;
+    const method = String(r.method).toUpperCase();
+    const path = String(r.path);
+    if (!WRITE_METHODS.has(method)) continue;
+    if (!r.request_body || typeof r.request_body !== "object" || Array.isArray(r.request_body)) {
+      markFailed(`${item.id}: UI write ${method} ${path} missing request_body object`, {
+        expected: "JSON request_body object",
+        actual: r.request_body === undefined ? "missing" : String(r.request_body),
+      });
+    }
+    if (isVersionedWritePath(path) && (typeof r.if_match !== "string" || !IF_MATCH_RE.test(r.if_match))) {
+      markFailed(`${item.id}: versioned UI write ${method} ${path} missing strong If-Match ETag`, {
+        expected: "strong If-Match ETag",
+        actual: r.if_match === undefined ? "missing" : String(r.if_match),
+      });
+    }
+    if (r.status >= 400 && !isExpectedWriteFailure(item.id, method, path, r.status)) {
+      markFailed(`${item.id}: unexpected write failure ${method} ${path} -> ${r.status}`, {
+        expected: "< 400",
+        actual: String(r.status),
+      });
+    }
+  }
+
+  if (item.status === "passed") {
+    const errs = validateItemForPassed(item, images);
+    if (errs.length > 0) {
+      markFailed(errs[0], { expected: "valid passed item", actual: errs.join("; ").slice(0, 500) });
+    }
+  }
+  return item;
+}
+
+export function finalizeAndWriteBundle(bundle, outputDir, expectedScope) {
+  if (bundle && Array.isArray(bundle.items)) {
+    for (const item of bundle.items) {
+      finalizeItemRecord(item, bundle.images ?? {});
+    }
+  }
+  const outPath = join(resolve(outputDir), "profile.json");
+  writeJsonAtomic(outPath, bundle);
+  const errors = validateEvidenceBundle(bundle, expectedScope);
+  const hasFailed = Array.isArray(bundle?.items) && bundle.items.some(i => i?.status === "failed");
+  const exitCode = errors.length > 0 ? 2 : hasFailed ? 1 : 0;
+  return { errors, exitCode };
 }
 
 function writeJsonAtomic(path, data) {
@@ -591,7 +856,16 @@ async function switchIdentity(page, origin, actorKey, hashPath) {
   );
 }
 
-async function scrollAndCheck(page, locator, label, screenshotName, viewportChecks) {
+async function takeShot(page, outputDir, filename, images) {
+  const path = join(outputDir, filename);
+  const buf = await page.screenshot({ path, fullPage: false });
+  const digest = sha256Hex(buf);
+  images[filename] = digest;
+  return { file: filename, sha256: digest };
+}
+
+async function captureRegion(ctx, item, { slot, filename, label, target, locator }) {
+  assert.ok(nonEmptyString(target) && !isBroadTarget(target), `invalid or broad capture target: ${target}`);
   await locator.waitFor({ state: "visible", timeout: 15000 });
   await locator.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   await delay(100);
@@ -603,9 +877,19 @@ async function scrollAndCheck(page, locator, label, screenshotName, viewportChec
     box.x + box.width <= VIEWPORT.width + 1 &&
     box.y + box.height <= VIEWPORT.height + 1;
   assert.ok(inViewport, `element outside 1440x900 viewport (${label}): ${JSON.stringify(box)}`);
-  viewportChecks.push({
+  const shotRef = await takeShot(ctx.page, ctx.output, filename, ctx.images);
+  if (slot === "extra") {
+    item.screenshots.extra.push(shotRef);
+  } else {
+    item.screenshots[slot] = shotRef;
+  }
+  const vc = {
+    id: `vc-${item.viewport_checks.length + 1}`,
     label,
-    screenshot: screenshotName,
+    target,
+    assertion_ids: [],
+    screenshot: shotRef.file,
+    screenshot_sha256: shotRef.sha256,
     in_viewport: inViewport,
     viewport: { ...VIEWPORT },
     box: {
@@ -614,54 +898,82 @@ async function scrollAndCheck(page, locator, label, screenshotName, viewportChec
       width: Math.round(box.width * 100) / 100,
       height: Math.round(box.height * 100) / 100,
     },
-  });
+  };
+  item.viewport_checks.push(vc);
+  return { vc, shotRef, locator };
 }
 
-async function takeShot(page, outputDir, filename, images) {
-  const path = join(outputDir, filename);
-  const buf = await page.screenshot({ path, fullPage: false });
-  const digest = sha256Hex(buf);
-  images[filename] = digest;
-  return { file: filename, sha256: digest };
-}
-
-function recordDom(item, description, expected, actual, ok) {
+function recordDom(item, { description, expected, actual, ok, target, region, throwOnFail = true }) {
+  assert.ok(region && region.vc && region.shotRef, `DOM assertion missing capture region: ${description}`);
+  const resolvedTarget = target ?? region.vc.target;
+  const id = nextAssertionId(item, "dom");
   item.assertions.push({
+    id,
     source: "dom",
     description,
+    target: resolvedTarget,
+    viewport_check_id: region.vc.id,
+    screenshot: { file: region.shotRef.file, sha256: region.shotRef.sha256 },
     expected: String(expected),
     actual: String(actual),
     passed: Boolean(ok),
   });
-  if (!ok) {
-    throw new Error(`DOM assertion failed: ${description} (expected=${expected}, actual=${actual})`);
+  region.vc.assertion_ids.push(id);
+  if (!ok && throwOnFail) {
+    throw Object.assign(
+      new Error(`DOM assertion failed: ${description} (expected=${expected}, actual=${actual})`),
+      { defectClass: "product" },
+    );
   }
 }
 
-function recordApi(item, description, expected, actual, ok) {
+function recordApi(item, description, expected, actual, ok, { throwOnFail = true } = {}) {
+  const id = nextAssertionId(item, "api");
   item.assertions.push({
+    id,
     source: "api",
     description,
     expected: String(expected),
     actual: String(actual),
     passed: Boolean(ok),
   });
-  if (!ok) {
-    throw new Error(`API assertion failed: ${description} (expected=${expected}, actual=${actual})`);
+  if (!ok && throwOnFail) {
+    throw Object.assign(
+      new Error(`API assertion failed: ${description} (expected=${expected}, actual=${actual})`),
+      { defectClass: "product" },
+    );
   }
 }
 
-function recordDialog(item, description, expected, actual, ok) {
+function recordDialog(item, description, expected, actual, ok, { throwOnFail = true } = {}) {
+  const id = nextAssertionId(item, "dialog");
   item.assertions.push({
+    id,
     source: "dialog",
     description,
     expected: String(expected),
     actual: String(actual),
     passed: Boolean(ok),
   });
-  if (!ok) {
-    throw new Error(`Dialog assertion failed: ${description} (expected=${expected}, actual=${actual})`);
+  if (!ok && throwOnFail) {
+    throw Object.assign(
+      new Error(`Dialog assertion failed: ${description} (expected=${expected}, actual=${actual})`),
+      { defectClass: "product" },
+    );
   }
+}
+
+export function assignOriginalIdsWithVersion(item, baseIds, rawVersion, sourceLabel = "response.version") {
+  const version = extractStrictVersion(rawVersion);
+  item.original_ids = version !== null ? { ...baseIds, version } : { ...baseIds };
+  recordApi(
+    item,
+    `${sourceLabel} 回傳有效正整數版本`,
+    "positive integer >= 1",
+    version !== null ? String(version) : `missing/invalid (${JSON.stringify(rawVersion)})`,
+    version !== null,
+  );
+  return version;
 }
 
 async function clickButton(page, item, label, { exact = true } = {}) {
@@ -689,6 +1001,15 @@ async function checkBox(locator, item, target) {
   item.ui_interactions.push({ type: "click", target });
 }
 
+function truncateBody(raw) {
+  if (raw == null) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.slice(0, 2000);
+    try { return JSON.parse(raw); } catch { return { _raw: trimmed }; }
+  }
+  return raw;
+}
+
 async function runItem(ctx, id, roles, fn) {
   const item = {
     id,
@@ -707,38 +1028,54 @@ async function runItem(ctx, id, roles, fn) {
     missing_prerequisites: [],
   };
   const confirmDialogs = [];
+  const pendingResponses = new Set();
   const onDialog = async dialog => {
     confirmDialogs.push(dialog.message());
     item.ui_interactions.push({ type: "dialog_accept", target: `confirm:${dialog.message().slice(0, 80)}` });
     await dialog.accept();
   };
-  const onResponse = async response => {
-    const url = new URL(response.url());
-    if (!url.pathname.startsWith("/api/v1/")) return;
-    const req = response.request();
-    const headers = req.headers();
-    const method = req.method().toUpperCase();
-    let requestBody = null;
-    if (WRITE_METHODS.has(method)) {
-      const raw = req.postData();
-      if (raw) {
-        try { requestBody = JSON.parse(raw); } catch { requestBody = { _raw: raw }; }
-      } else {
-        requestBody = {};
+  const onResponse = response => {
+    const task = (async () => {
+      const url = new URL(response.url());
+      if (!url.pathname.startsWith("/api/v1/")) return;
+      const req = response.request();
+      const headers = req.headers();
+      const method = req.method().toUpperCase();
+      const status = response.status();
+      let requestBody = null;
+      if (WRITE_METHODS.has(method)) {
+        const raw = req.postData();
+        if (raw) {
+          try { requestBody = JSON.parse(raw); } catch { requestBody = { _raw: raw.slice(0, 2000) }; }
+        } else {
+          requestBody = {};
+        }
       }
-    }
-    const actor = ctx.identities.byAuth[headers.authorization] ?? "unknown";
-    const entry = {
-      method,
-      path: url.pathname + url.search,
-      status: response.status(),
-      actor,
-      ...(headers["if-match"] ? { if_match: headers["if-match"] } : {}),
-      ...(headers["idempotency-key"] ? { idempotency_key: headers["idempotency-key"] } : {}),
-      ...(response.headers().etag ? { etag: response.headers().etag } : {}),
-      ...(requestBody !== null ? { request_body: requestBody } : {}),
-    };
-    item.http_responses.push(entry);
+      let responseBody = null;
+      if (WRITE_METHODS.has(method) || status >= 400) {
+        try {
+          const text = await response.text();
+          responseBody = truncateBody(text);
+        } catch {
+          responseBody = null;
+        }
+      }
+      const actor = ctx.identities.byAuth[headers.authorization] ?? "unknown";
+      const entry = {
+        method,
+        path: url.pathname + url.search,
+        status,
+        actor,
+        ...(headers["if-match"] ? { if_match: headers["if-match"] } : {}),
+        ...(headers["idempotency-key"] ? { idempotency_key: headers["idempotency-key"] } : {}),
+        ...(response.headers().etag ? { etag: response.headers().etag } : {}),
+        ...(requestBody !== null ? { request_body: requestBody } : {}),
+        ...(responseBody !== null ? { response_body: responseBody } : {}),
+      };
+      item.http_responses.push(entry);
+    })().catch(() => {});
+    pendingResponses.add(task);
+    task.finally(() => pendingResponses.delete(task));
   };
   ctx.page.on("dialog", onDialog);
   ctx.page.on("response", onResponse);
@@ -749,18 +1086,23 @@ async function runItem(ctx, id, roles, fn) {
     }
   } catch (error) {
     item.status = "failed";
-    item.first_failure_assertion = String(error?.message || error).slice(0, 500);
+    if (!nonEmptyString(item.first_failure_assertion)) {
+      item.first_failure_assertion = String(error?.message || error).slice(0, 500);
+    }
     item.defect_classification = error?.defectClass ?? "product";
     console.error(`[${id}] FAILED: ${item.first_failure_assertion}`);
-    const failFile = `${id}-failure.png`;
-    try {
-      item.screenshots.failure = await takeShot(ctx.page, ctx.output, failFile, ctx.images);
-    } catch {
-      // Keep original failure assertion even if screenshot fails.
-    }
   } finally {
+    await Promise.allSettled([...pendingResponses]);
     ctx.page.off("dialog", onDialog);
     ctx.page.off("response", onResponse);
+    finalizeItemRecord(item, ctx.images);
+    if (item.status === "failed" && !item.screenshots.failure) {
+      try {
+        item.screenshots.failure = await takeShot(ctx.page, ctx.output, `${id}-failure.png`, ctx.images);
+      } catch {
+        // Keep original failure assertion even if screenshot fails.
+      }
+    }
     ctx.items.push(item);
   }
 }
@@ -778,30 +1120,63 @@ async function s00_2_multi_contract(ctx, item) {
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${mc.customer_id}`);
   const get360Resp = await get360Promise;
   const body360 = await get360Resp.json();
-  const customerVersion = body360?.customer?.version ?? 1;
-  item.original_ids = { customer_id: mc.customer_id, contract_id: c1, second_contract_id: c2, version: customerVersion };
-
+  item.original_ids = { customer_id: mc.customer_id, contract_id: c1, second_contract_id: c2 };
   recordApi(item, "GET /customers/{id}/360 returns 200", "200", String(get360Resp.status()), get360Resp.status() === 200);
-  const statusBanner = ctx.page.locator("header.m01-panel p[role='status']").filter({ hasText: "多契約並行" });
-  await statusBanner.waitFor({ state: "visible", timeout: 15000 });
-  const bannerText = await statusBanner.innerText();
-  const expectedBanner = "多契約並行・有效契約 2 份，請分別核對期間及權益。";
-  recordDom(item, "顯示多契約並行與有效契約 2 份", expectedBanner, bannerText, bannerText.includes(expectedBanner));
+  assignOriginalIdsWithVersion(
+    item,
+    { customer_id: mc.customer_id, contract_id: c1, second_contract_id: c2 },
+    body360?.customer?.version,
+    "customer.version",
+  );
 
-  const beforeFile = "S00.2.multi_contract-before.png";
-  await scrollAndCheck(ctx.page, statusBanner, "multi-contract-banner", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  const statusBanner = ctx.page.locator("header.m01-panel p[role='status']").filter({ hasText: "多契約並行" });
+  const expectedBanner = "多契約並行・有效契約 2 份，請分別核對期間及權益。";
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S00.2.multi_contract-before.png",
+    label: "multi-contract-banner",
+    target: "header.m01-panel p[role='status']",
+    locator: statusBanner,
+  });
+  const bannerText = await statusBanner.innerText();
+  recordDom(item, {
+    description: "顯示多契約並行與有效契約 2 份",
+    expected: expectedBanner,
+    actual: bannerText,
+    ok: bannerText.includes(expectedBanner),
+    region: beforeRegion,
+  });
 
   const sourceTable = ctx.page.locator("section.m01-source-detail table");
-  await sourceTable.waitFor({ state: "visible", timeout: 15000 });
+  const contractsRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S00.2.multi_contract-extra-contracts.png",
+    label: "contracts-summary-table",
+    target: "section.m01-source-detail table",
+    locator: sourceTable,
+  });
   const tableText = await sourceTable.innerText();
-  recordDom(item, "契約分區顯示第一份契約 ID", c1, tableText.includes(c1) ? c1 : "missing", tableText.includes(c1));
-  recordDom(item, "契約分區顯示第二份契約 ID", c2, tableText.includes(c2) ? c2 : "missing", tableText.includes(c2));
-  recordDom(item, "cms-operator 顯示須由有權角色開啟", "須由有權角色開啟", tableText.includes("須由有權角色開啟") ? "須由有權角色開啟" : "missing", tableText.includes("須由有權角色開啟"));
-
-  const extraFile = "S00.2.multi_contract-extra-contracts.png";
-  await scrollAndCheck(ctx.page, sourceTable, "contracts-summary-table", extraFile, item.viewport_checks);
-  item.screenshots.extra.push(await takeShot(ctx.page, ctx.output, extraFile, ctx.images));
+  recordDom(item, {
+    description: "契約分區顯示第一份契約 ID",
+    expected: c1,
+    actual: tableText.includes(c1) ? c1 : "missing",
+    ok: tableText.includes(c1),
+    region: contractsRegion,
+  });
+  recordDom(item, {
+    description: "契約分區顯示第二份契約 ID",
+    expected: c2,
+    actual: tableText.includes(c2) ? c2 : "missing",
+    ok: tableText.includes(c2),
+    region: contractsRegion,
+  });
+  recordDom(item, {
+    description: "cms-operator 顯示須由有權角色開啟",
+    expected: "須由有權角色開啟",
+    actual: tableText.includes("須由有權角色開啟") ? "須由有權角色開啟" : "missing",
+    ok: tableText.includes("須由有權角色開啟"),
+    region: contractsRegion,
+  });
 
   await switchIdentity(ctx.page, ctx.origin, "contract-operator", `/customers/${mc.customer_id}`);
   const openContractBtn = ctx.page.getByRole("button", { name: "查看契約與權益" }).first();
@@ -816,16 +1191,29 @@ async function s00_2_multi_contract(ctx, item) {
   recordApi(item, "GET /contracts/{id} returns 200", "200", String(contractResp.status()), contractResp.status() === 200);
   await ctx.page.waitForFunction(cid => window.location.hash === `#/contracts/${cid}`, c1, { timeout: 15000 });
 
-  const contractMain = ctx.page.locator("main");
-  await contractMain.getByText(c1, { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
-  const contractText = await contractMain.innerText();
-  recordDom(item, "契約頁顯示第一份契約 ID 與 effective 狀態", `${c1} / effective`, contractText.includes(c1) && contractText.includes("effective") ? `${c1} / effective` : contractText.slice(0, 160), contractText.includes(c1) && contractText.includes("effective"));
-  recordApi(item, "多契約檢視無任何寫入請求", "0", String(item.http_responses.filter(r => WRITE_METHODS.has(r.method)).length), item.http_responses.every(r => !WRITE_METHODS.has(r.method)));
-
   const contractPanel = ctx.page.locator("section.m02-panel dl").first();
-  const afterFile = "S00.2.multi_contract-after.png";
-  await scrollAndCheck(ctx.page, contractPanel, "contract-detail-summary", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S00.2.multi_contract-after.png",
+    label: "contract-detail-summary",
+    target: "section.m02-panel dl",
+    locator: contractPanel,
+  });
+  const panelText = await contractPanel.innerText();
+  recordDom(item, {
+    description: "契約頁顯示第一份契約 ID 與 effective 狀態",
+    expected: `${c1} / effective`,
+    actual: panelText.includes(c1) && panelText.includes("effective") ? `${c1} / effective` : panelText.slice(0, 160),
+    ok: panelText.includes(c1) && panelText.includes("effective"),
+    region: afterRegion,
+  });
+  recordApi(
+    item,
+    "多契約檢視無任何寫入請求",
+    "0",
+    String(item.http_responses.filter(r => WRITE_METHODS.has(r.method)).length),
+    item.http_responses.every(r => !WRITE_METHODS.has(r.method)),
+  );
 }
 
 // ------------------------------------------------ S00.2.restricted_processing
@@ -841,17 +1229,26 @@ async function s00_2_restricted_processing(ctx, item) {
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${cid}`);
   const get360Resp = await get360Promise;
   const body360 = await get360Resp.json();
-  const customerVersion = body360?.customer?.version ?? 1;
-  item.original_ids = { customer_id: cid, version: customerVersion };
+  item.original_ids = { customer_id: cid };
+  recordApi(item, "GET /customers/{id}/360 returns 200", "200", String(get360Resp.status()), get360Resp.status() === 200);
+  assignOriginalIdsWithVersion(item, { customer_id: cid }, body360?.customer?.version, "customer.version");
 
   const header = ctx.page.locator("header.m01-panel");
-  await header.waitFor({ state: "visible", timeout: 15000 });
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S00.2.restricted_processing-before.png",
+    label: "restricted-probe-header",
+    target: "header.m01-panel",
+    locator: header,
+  });
   const headerText = await header.innerText();
-  recordDom(item, "未受限客戶實際顯示客戶狀態 prospect 且非限制處理中", "客戶狀態 prospect (無限制處理中)", headerText.includes("客戶狀態 prospect") && !headerText.includes("限制處理中") ? "客戶狀態 prospect" : headerText.slice(0, 160), headerText.includes("客戶狀態 prospect") && !headerText.includes("限制處理中"));
-
-  const beforeFile = "S00.2.restricted_processing-before.png";
-  await scrollAndCheck(ctx.page, header, "restricted-probe-header", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  recordDom(item, {
+    description: "未受限客戶實際顯示客戶狀態 prospect 且非限制處理中",
+    expected: "客戶狀態 prospect (無限制處理中)",
+    actual: headerText.includes("客戶狀態 prospect") && !headerText.includes("限制處理中") ? "客戶狀態 prospect" : headerText.slice(0, 160),
+    ok: headerText.includes("客戶狀態 prospect") && !headerText.includes("限制處理中"),
+    region: beforeRegion,
+  });
 
   item.status = "not_run";
   item.not_run_reason = "畫面實際顯示「客戶狀態 prospect」而非「限制處理中」，受測版本 8bc15462 無正式 HTTP API 或事件入口可將客戶狀態設為 restricted/blocked，工具依規範不直接改寫 StoreState";
@@ -869,15 +1266,23 @@ async function s00_2_stale_data(ctx, item) {
 
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${cid}`);
   const header = ctx.page.locator("header.m01-panel");
-  await header.waitFor({ state: "visible", timeout: 15000 });
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S00.2.stale_data-before.png",
+    label: "stale-header-before",
+    target: "header.m01-panel",
+    locator: header,
+  });
   const preText = await header.innerText();
-  recordDom(item, "新收件送入前畫面不含資料過期提示", "absent:資料過期", preText.includes("資料過期") ? "present" : "absent", !preText.includes("資料過期"));
+  recordDom(item, {
+    description: "新收件送入前畫面不含資料過期提示",
+    expected: "absent:資料過期",
+    actual: preText.includes("資料過期") ? "present" : "absent",
+    ok: !preText.includes("資料過期"),
+    region: beforeRegion,
+  });
 
-  const beforeFile = "S00.2.stale_data-before.png";
-  await scrollAndCheck(ctx.page, header, "stale-header-before", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
-
-  await submitQuestionnaire(ctx, {
+  const regResp = await submitQuestionnaire(ctx, {
     proofRef: stale.proof_ref,
     registrationId: rid,
     customerId: cid,
@@ -885,20 +1290,36 @@ async function s00_2_stale_data(ctx, item) {
     answers: { horizon: "三年" },
     includeConsent: true,
   });
-  item.original_ids = { customer_id: cid, registration_id: rid, version: 1 };
+  assignOriginalIdsWithVersion(item, { customer_id: cid, registration_id: rid }, regResp?.version, "registration.version");
 
   await ctx.page.reload();
   await ctx.page.waitForFunction(key => document.querySelector(".identity select")?.value === key, "cms-operator", { timeout: 15000 });
   const staleBanner = ctx.page.locator("header.m01-panel p[role='status']").filter({ hasText: "資料過期" });
   await staleBanner.waitFor({ state: "visible", timeout: 15000 });
+
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S00.2.stale_data-after.png",
+    label: "stale-header-after",
+    target: "header.m01-panel",
+    locator: header,
+  });
   const afterHeaderText = await header.innerText();
   const expectedStale = "2 項投資資料結論已逾覆核日，或網站最新資料尚未核對。完成前不可用於新承接，請由原流程更新，勿手填。";
-  recordDom(item, "顯示網站資料第 1 版・待人工核對", "網站資料第 1 版・待人工核對", afterHeaderText.includes("網站資料第 1 版・待人工核對") ? "matched" : "missing", afterHeaderText.includes("網站資料第 1 版・待人工核對"));
-  recordDom(item, "顯示資料過期橫幅與不可用於新承接說明", expectedStale, afterHeaderText.includes(expectedStale) ? expectedStale : afterHeaderText.slice(0, 200), afterHeaderText.includes("資料過期") && afterHeaderText.includes(expectedStale));
-
-  const afterFile = "S00.2.stale_data-after.png";
-  await scrollAndCheck(ctx.page, header, "stale-header-after", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  recordDom(item, {
+    description: "顯示網站資料第 1 版・待人工核對",
+    expected: "網站資料第 1 版・待人工核對",
+    actual: afterHeaderText.includes("網站資料第 1 版・待人工核對") ? "matched" : "missing",
+    ok: afterHeaderText.includes("網站資料第 1 版・待人工核對"),
+    region: afterRegion,
+  });
+  recordDom(item, {
+    description: "顯示資料過期橫幅與不可用於新承接說明",
+    expected: expectedStale,
+    actual: afterHeaderText.includes(expectedStale) ? expectedStale : afterHeaderText.slice(0, 200),
+    ok: afterHeaderText.includes("資料過期") && afterHeaderText.includes(expectedStale),
+    region: afterRegion,
+  });
 
   const profileBtn = ctx.page.locator('article[aria-label="投資 Profile"] button');
   await profileBtn.waitFor({ state: "visible", timeout: 15000 });
@@ -906,12 +1327,21 @@ async function s00_2_stale_data(ctx, item) {
   item.ui_interactions.push({ type: "click", target: "article:投資 Profile button" });
   const profileTable = ctx.page.locator("section.m01-source-detail table");
   await profileTable.getByText("網站最新資料尚未核對，不可用於新承接", { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
+  const profileRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S00.2.stale_data-extra-profile.png",
+    label: "stale-profile-table",
+    target: "section.m01-source-detail table",
+    locator: profileTable,
+  });
   const tableText = await profileTable.innerText();
-  recordDom(item, "投資 Profile 摘要標示網站最新資料尚未核對", "・網站最新資料尚未核對，不可用於新承接", tableText.includes("・網站最新資料尚未核對，不可用於新承接") ? "matched" : "missing", tableText.includes("・網站最新資料尚未核對，不可用於新承接"));
-
-  const extraFile = "S00.2.stale_data-extra-profile.png";
-  await scrollAndCheck(ctx.page, profileTable, "stale-profile-table", extraFile, item.viewport_checks);
-  item.screenshots.extra.push(await takeShot(ctx.page, ctx.output, extraFile, ctx.images));
+  recordDom(item, {
+    description: "投資 Profile 摘要標示網站最新資料尚未核對",
+    expected: "・網站最新資料尚未核對，不可用於新承接",
+    actual: tableText.includes("・網站最新資料尚未核對，不可用於新承接") ? "matched" : "missing",
+    ok: tableText.includes("・網站最新資料尚未核對，不可用於新承接"),
+    region: profileRegion,
+  });
 }
 
 // -------------------------------------------------- S00.2.suspected_duplicate
@@ -932,13 +1362,21 @@ async function s00_2_suspected_duplicate(ctx, item) {
 
   await switchIdentity(ctx.page, ctx.origin, "cms-supervisor", `/customers/${dupACustomerId}`);
   const header = ctx.page.locator("header.m01-panel");
-  await header.waitFor({ state: "visible", timeout: 15000 });
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S00.2.suspected_duplicate-before.png",
+    label: "dup-a-header-before",
+    target: "header.m01-panel",
+    locator: header,
+  });
   const preDupCount = await ctx.page.locator('section[aria-label="身分疑似重複"]').count();
-  recordDom(item, "第二筆同電話註冊送入前無疑似重複提示", "0", String(preDupCount), preDupCount === 0);
-
-  const beforeFile = "S00.2.suspected_duplicate-before.png";
-  await scrollAndCheck(ctx.page, header, "dup-a-header-before", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  recordDom(item, {
+    description: "第二筆同電話註冊送入前無疑似重複提示",
+    expected: "0",
+    actual: String(preDupCount),
+    ok: preDupCount === 0,
+    region: beforeRegion,
+  });
 
   // Intentionally omit customerId and consent so webhook triggers new customer + duplicate-phone MergeCase.
   const dupBRid = randomUUID();
@@ -950,15 +1388,33 @@ async function s00_2_suspected_duplicate(ctx, item) {
     answers: { horizon: "三年" },
     includeConsent: false,
   });
-  const dupBCustomerId = createdB.customer_id;
-  recordApi(item, "共用電話產生兩個獨立客戶主檔且不自動合併", "distinct customer IDs", dupACustomerId !== dupBCustomerId ? "distinct" : "merged", dupACustomerId !== dupBCustomerId);
+  const dupBCustomerId = createdB?.customer_id;
+  recordApi(item, "共用電話產生兩個獨立客戶主檔且不自動合併", "distinct customer IDs", dupACustomerId !== dupBCustomerId ? "distinct" : "merged", nonEmptyString(dupBCustomerId) && dupACustomerId !== dupBCustomerId);
 
   await switchIdentity(ctx.page, ctx.origin, "cms-supervisor", `/customers/${dupBCustomerId}`);
   const dupBanner = ctx.page.locator('section[aria-label="身分疑似重複"]');
-  await dupBanner.waitFor({ state: "visible", timeout: 15000 });
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S00.2.suspected_duplicate-after.png",
+    label: "suspected-duplicate-banner",
+    target: 'section[aria-label="身分疑似重複"]',
+    locator: dupBanner,
+  });
   const dupText = await dupBanner.innerText();
-  recordDom(item, "顯示身分疑似重複與身分待釐清停止新承接", "身分疑似重複・身分待釐清，已停止本次新承接", dupText.includes("身分疑似重複・身分待釐清，已停止本次新承接") ? "matched" : dupText.slice(0, 160), dupText.includes("身分疑似重複・身分待釐清，已停止本次新承接"));
-  recordDom(item, "顯示核定關聯前各自保留不會自動合併", "核定關聯前兩筆資料各自保留，不會自動合併。", dupText.includes("核定關聯前兩筆資料各自保留，不會自動合併。") ? "matched" : dupText.slice(0, 160), dupText.includes("核定關聯前兩筆資料各自保留，不會自動合併。"));
+  recordDom(item, {
+    description: "顯示身分疑似重複與身分待釐清停止新承接",
+    expected: "身分疑似重複・身分待釐清，已停止本次新承接",
+    actual: dupText.includes("身分疑似重複・身分待釐清，已停止本次新承接") ? "matched" : dupText.slice(0, 160),
+    ok: dupText.includes("身分疑似重複・身分待釐清，已停止本次新承接"),
+    region: afterRegion,
+  });
+  recordDom(item, {
+    description: "顯示核定關聯前各自保留不會自動合併",
+    expected: "核定關聯前兩筆資料各自保留，不會自動合併。",
+    actual: dupText.includes("核定關聯前兩筆資料各自保留，不會自動合併。") ? "matched" : dupText.slice(0, 160),
+    ok: dupText.includes("核定關聯前兩筆資料各自保留，不會自動合併。"),
+    region: afterRegion,
+  });
 
   const caseBtn = ctx.page.locator("button").filter({ hasText: /^核對身分案 / }).first();
   await caseBtn.waitFor({ state: "visible", timeout: 15000 });
@@ -966,15 +1422,16 @@ async function s00_2_suspected_duplicate(ctx, item) {
   const caseId = caseBtnLabel.replace("核對身分案 ", "").trim();
   assert.ok(nonEmptyString(caseId), `failed to parse merge case id from button: ${caseBtnLabel}`);
 
-  item.original_ids = { customer_id: dupBCustomerId, registration_id: dupBRid, merge_case_id: caseId, version: 1 };
+  assignOriginalIdsWithVersion(
+    item,
+    { customer_id: dupBCustomerId, registration_id: dupBRid, merge_case_id: caseId },
+    createdB?.version,
+    "registration.version",
+  );
   ctx.shared.dupACustomerId = dupACustomerId;
   ctx.shared.dupBCustomerId = dupBCustomerId;
   ctx.shared.dupBRid = dupBRid;
   ctx.shared.dupMergeCaseId = caseId;
-
-  const afterFile = "S00.2.suspected_duplicate-after.png";
-  await scrollAndCheck(ctx.page, dupBanner, "suspected-duplicate-banner", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
 }
 
 // ------------------------------------------------------------ S01.1.reviewable
@@ -985,7 +1442,7 @@ async function s01_1_reviewable(ctx, item, confirmDialogs) {
     displayName: "合成核對可核客戶",
   });
   const rid = randomUUID();
-  await submitQuestionnaire(ctx, {
+  const regResp = await submitQuestionnaire(ctx, {
     proofRef: ctx.manifest.proofs.reviewable,
     registrationId: rid,
     customerId,
@@ -993,9 +1450,10 @@ async function s01_1_reviewable(ctx, item, confirmDialogs) {
     answers: expectedAnswers,
     includeConsent: true,
   });
-  item.original_ids = { customer_id: customerId, registration_id: rid, version: 1 };
+  assignOriginalIdsWithVersion(item, { customer_id: customerId, registration_id: rid }, regResp?.version, "registration.version");
   ctx.shared.reviewedCustomerId = customerId;
   ctx.shared.reviewedRid = rid;
+  ctx.shared.reviewedVersion = extractStrictVersion(regResp?.version);
 
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${customerId}?registrations`);
   const openBtn = ctx.page.getByRole("button", { name: `開啟收件 ${rid}` });
@@ -1003,30 +1461,106 @@ async function s01_1_reviewable(ctx, item, confirmDialogs) {
   await openBtn.click();
   item.ui_interactions.push({ type: "click", target: `button:開啟收件 ${rid}` });
 
-  const receiptHeading = ctx.page.locator("#legendflow-receipt-title");
-  await receiptHeading.waitFor({ state: "visible", timeout: 15000 });
-  const preText = await ctx.page.locator("main").innerText();
-  recordDom(item, "原始答案在按下開始核對前不得顯示", "absent:三年", preText.includes("三年") ? "present" : "absent", !preText.includes("三年"));
+  const receiptSummaryList = ctx.page.locator('section[aria-labelledby="legendflow-receipt-title"] ul').first();
+  const prestartRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.reviewable-extra-prestart.png",
+    label: "receipt-summary-prestart",
+    target: 'section[aria-labelledby="legendflow-receipt-title"] ul',
+    locator: receiptSummaryList,
+  });
+  const preListText = await receiptSummaryList.innerText();
+  const preReviewCount = await ctx.page.locator("section.m01-review").count();
+  recordDom(item, {
+    description: "原始答案在按下開始核對前不得顯示",
+    expected: "absent:三年 & review_panel=0",
+    actual: `${preListText.includes("三年") ? "present" : "absent"} & review_panel=${preReviewCount}`,
+    ok: !preListText.includes("三年") && preReviewCount === 0,
+    region: prestartRegion,
+  });
 
   await clickButton(ctx.page, item, "開始核對");
   const reviewSection = ctx.page.locator("section.m01-review");
   await reviewSection.getByText("待人工核對", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
-  const beforeText = await reviewSection.innerText();
-  recordDom(item, "核對工作區狀態為待人工核對且固定第 1 版", "待人工核對・固定核對第 1 版", beforeText.slice(0, 120), beforeText.includes("待人工核對") && beforeText.includes("固定核對第 1 版"));
-  recordDom(item, "顯示獨立送入的問卷答案 horizon=三年", expectedAnswers.horizon, beforeText.includes(expectedAnswers.horizon) ? expectedAnswers.horizon : "missing", beforeText.includes(expectedAnswers.horizon));
-  recordDom(item, "顯示獨立送入的問卷答案 occupation=教師", expectedAnswers.occupation, beforeText.includes(expectedAnswers.occupation) ? expectedAnswers.occupation : "missing", beforeText.includes(expectedAnswers.occupation));
-  recordDom(item, "附件顯示 1 份可讀且授權顯示 1 項有證據", "可讀/有證據", beforeText.includes("可讀") && beforeText.includes("1 項有證據") ? "matched" : "missing", beforeText.includes("可讀") && beforeText.includes("1 項有證據"));
 
+  const statusPara = reviewSection.locator(':scope > p[role="status"]').first();
+  const statusRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.reviewable-extra-status.png",
+    label: "review-status-before",
+    target: 'section.m01-review > p[role="status"]',
+    locator: statusPara,
+  });
+  const statusText = await statusPara.innerText();
+  recordDom(item, {
+    description: "核對工作區狀態為待人工核對且固定第 1 版",
+    expected: "待人工核對・固定核對第 1 版",
+    actual: statusText.slice(0, 120),
+    ok: statusText.includes("待人工核對") && statusText.includes("固定核對第 1 版"),
+    region: statusRegion,
+  });
+
+  const checklistTable = reviewSection.locator("table", {
+    has: ctx.page.locator("caption", { hasText: "待核對項目（系統檢核）" }),
+  }).first();
+  const checklistRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.reviewable-extra-checklist.png",
+    label: "checklist-table-before",
+    target: 'section.m01-review table:has(caption:text("待核對項目（系統檢核）"))',
+    locator: checklistTable,
+  });
+  const checklistText = await checklistTable.innerText();
+  recordDom(item, {
+    description: "附件顯示 1 份可讀且授權顯示 1 項有證據",
+    expected: "可讀 / 1 項有證據",
+    actual: checklistText.includes("可讀") && checklistText.includes("1 項有證據") ? "matched" : checklistText.slice(0, 160),
+    ok: checklistText.includes("可讀") && checklistText.includes("1 項有證據"),
+    region: checklistRegion,
+  });
+
+  const answersTable = reviewSection.locator("table", {
+    has: ctx.page.locator("caption", { hasText: "原始答案（唯讀）" }),
+  }).first();
+  const answersRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.reviewable-extra-answers.png",
+    label: "answers-table-before",
+    target: 'section.m01-review table:has(caption:text("原始答案（唯讀）"))',
+    locator: answersTable,
+  });
+  const answersText = await answersTable.innerText();
+  recordDom(item, {
+    description: "顯示獨立送入的問卷答案 horizon=三年",
+    expected: expectedAnswers.horizon,
+    actual: answersText.includes(expectedAnswers.horizon) ? expectedAnswers.horizon : "missing",
+    ok: answersText.includes(expectedAnswers.horizon),
+    region: answersRegion,
+  });
+  recordDom(item, {
+    description: "顯示獨立送入的問卷答案 occupation=教師",
+    expected: expectedAnswers.occupation,
+    actual: answersText.includes(expectedAnswers.occupation) ? expectedAnswers.occupation : "missing",
+    ok: answersText.includes(expectedAnswers.occupation),
+    region: answersRegion,
+  });
+
+  const actionsTable = reviewSection.locator("table.m01-actions");
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.1.reviewable-before.png",
+    label: "actions-table-before",
+    target: "section.m01-review table.m01-actions",
+    locator: actionsTable,
+  });
   const completeBtn = ctx.page.getByRole("button", { name: "完成本次核對", exact: true });
-  recordDom(item, "完成本次核對按鈕啟用", "enabled", (await completeBtn.isDisabled()) ? "disabled" : "enabled", !(await completeBtn.isDisabled()));
-
-  const extraFile = "S01.1.reviewable-extra-checklist.png";
-  await scrollAndCheck(ctx.page, reviewSection.locator("table").first(), "checklist-table-before", extraFile, item.viewport_checks);
-  item.screenshots.extra.push(await takeShot(ctx.page, ctx.output, extraFile, ctx.images));
-
-  const beforeFile = "S01.1.reviewable-before.png";
-  await scrollAndCheck(ctx.page, reviewSection.locator("table.m01-actions"), "actions-table-before", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  recordDom(item, {
+    description: "完成本次核對按鈕啟用",
+    expected: "enabled",
+    actual: (await completeBtn.isDisabled()) ? "disabled" : "enabled",
+    ok: !(await completeBtn.isDisabled()),
+    region: beforeRegion,
+  });
 
   const reviewPostPromise = ctx.page.waitForResponse(
     r => r.url().endsWith(`/api/v1/legendflow/registrations/${rid}/reviews`) && r.request().method() === "POST",
@@ -1045,14 +1579,56 @@ async function s01_1_reviewable(ctx, item, confirmDialogs) {
 
   await reviewSection.getByText("已完成核對・固定核對第 1 版", { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
   await ctx.page.getByText("網站資料第 1 版・已完成核對", { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
-  const afterMain = await ctx.page.locator("main").innerText();
-  recordDom(item, "核對後顯示已完成核對・固定核對第 1 版", "已完成核對・固定核對第 1 版", afterMain.includes("已完成核對・固定核對第 1 版") ? "matched" : "missing", afterMain.includes("已完成核對・固定核對第 1 版"));
-  recordDom(item, "客戶 360 標頭更新為網站資料第 1 版・已完成核對", "網站資料第 1 版・已完成核對", afterMain.includes("網站資料第 1 版・已完成核對") ? "matched" : "missing", afterMain.includes("網站資料第 1 版・已完成核對"));
-  recordDom(item, "已完成核對後完成與不接受按鈕皆停用", "both disabled", (await completeBtn.isDisabled()) && (await ctx.page.getByRole("button", { name: "記錄本版不接受", exact: true }).isDisabled()) ? "both disabled" : "still enabled", (await completeBtn.isDisabled()) && (await ctx.page.getByRole("button", { name: "記錄本版不接受", exact: true }).isDisabled()));
 
-  const afterFile = "S01.1.reviewable-after.png";
-  await scrollAndCheck(ctx.page, reviewSection.locator("table.m01-actions"), "actions-table-after", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  const headerPanel = ctx.page.locator("header.m01-panel");
+  const afterHeaderRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.reviewable-extra-after-header.png",
+    label: "customer-header-after-review",
+    target: "header.m01-panel",
+    locator: headerPanel,
+  });
+  const headerAfterText = await headerPanel.innerText();
+  recordDom(item, {
+    description: "客戶 360 標頭更新為網站資料第 1 版・已完成核對",
+    expected: "網站資料第 1 版・已完成核對",
+    actual: headerAfterText.includes("網站資料第 1 版・已完成核對") ? "matched" : headerAfterText.slice(0, 160),
+    ok: headerAfterText.includes("網站資料第 1 版・已完成核對"),
+    region: afterHeaderRegion,
+  });
+
+  const afterStatusPara = reviewSection.locator(':scope > p[role="status"]').first();
+  const afterStatusRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.reviewable-extra-after-status.png",
+    label: "review-status-after",
+    target: 'section.m01-review > p[role="status"]',
+    locator: afterStatusPara,
+  });
+  const afterStatusText = await afterStatusPara.innerText();
+  recordDom(item, {
+    description: "核對後顯示已完成核對・固定核對第 1 版",
+    expected: "已完成核對・固定核對第 1 版",
+    actual: afterStatusText.includes("已完成核對・固定核對第 1 版") ? "matched" : afterStatusText.slice(0, 160),
+    ok: afterStatusText.includes("已完成核對・固定核對第 1 版"),
+    region: afterStatusRegion,
+  });
+
+  const afterActionsRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.1.reviewable-after.png",
+    label: "actions-table-after",
+    target: "section.m01-review table.m01-actions",
+    locator: actionsTable,
+  });
+  const bothDisabled = (await completeBtn.isDisabled()) && (await ctx.page.getByRole("button", { name: "記錄本版不接受", exact: true }).isDisabled());
+  recordDom(item, {
+    description: "已完成核對後完成與不接受按鈕皆停用",
+    expected: "both disabled",
+    actual: bothDisabled ? "both disabled" : "still enabled",
+    ok: bothDisabled,
+    region: afterActionsRegion,
+  });
 }
 
 // ------------------------------------------------------------ S01.1.no_pending
@@ -1060,32 +1636,69 @@ async function s01_1_no_pending(ctx, item) {
   const customerId = ctx.shared.reviewedCustomerId;
   const rid = ctx.shared.reviewedRid;
   assert.ok(nonEmptyString(customerId) && nonEmptyString(rid), "S01.1.no_pending requires reviewedCustomerId and reviewedRid from S01.1.reviewable");
-  item.original_ids = { customer_id: customerId, registration_id: rid, version: 1 };
 
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${customerId}?registrations`);
   const reviewSelect = ctx.page.locator('select[name="review_state"]');
+  const checkedRespPromise = ctx.page.waitForResponse(
+    r => {
+      const u = new URL(r.url());
+      return u.pathname === "/api/v1/legendflow/registrations" && u.searchParams.get("review_state") === "checked" && r.request().method() === "GET";
+    },
+    { timeout: 15000 },
+  );
   await selectOption(reviewSelect, item, "select:review_state=checked", "checked");
+  const checkedResp = await checkedRespPromise;
+  const checkedJson = await checkedResp.json();
+  const matchedRow = Array.isArray(checkedJson?.items) ? checkedJson.items.find(row => row.id === rid) : null;
+  assignOriginalIdsWithVersion(
+    item,
+    { customer_id: customerId, registration_id: rid },
+    matchedRow?.version,
+    "registrations.items[].version",
+  );
 
   const queueTable = ctx.page.locator('section[aria-label="網站註冊收件"] table');
-  await queueTable.waitFor({ state: "visible", timeout: 15000 });
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.1.no_pending-before.png",
+    label: "queue-checked-table",
+    target: 'section[aria-label="網站註冊收件"] table',
+    locator: queueTable,
+  });
   const checkedText = await queueTable.innerText();
-  recordDom(item, "篩選已完成核對顯示已結案收件", `${rid} / 已完成核對`, checkedText.includes(rid) && checkedText.includes("已完成核對") ? "matched" : checkedText.slice(0, 160), checkedText.includes(rid) && checkedText.includes("已完成核對"));
-
-  const beforeFile = "S01.1.no_pending-before.png";
-  await scrollAndCheck(ctx.page, queueTable, "queue-checked-table", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  recordDom(item, {
+    description: "篩選已完成核對顯示已結案收件",
+    expected: `${rid} / 已完成核對`,
+    actual: checkedText.includes(rid) && checkedText.includes("已完成核對") ? "matched" : checkedText.slice(0, 160),
+    ok: checkedText.includes(rid) && checkedText.includes("已完成核對"),
+    region: beforeRegion,
+  });
 
   await selectOption(reviewSelect, item, "select:review_state=awaiting_review", "awaiting_review");
   const emptyPanel = ctx.page.locator('section[data-state="empty"]');
-  await emptyPanel.waitFor({ state: "visible", timeout: 15000 });
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.1.no_pending-after.png",
+    label: "queue-empty-panel",
+    target: 'section[data-state="empty"]',
+    locator: emptyPanel,
+  });
   const emptyText = await emptyPanel.innerText();
   const failedCount = await ctx.page.locator('[data-state="failed"]').count();
-  recordDom(item, "篩選待人工核對顯示目前沒有待核對資料", "目前沒有符合條件的工作 / 目前沒有待核對資料", emptyText.slice(0, 160), emptyText.includes("目前沒有符合條件的工作") && emptyText.includes("目前沒有待核對資料"));
-  recordDom(item, "空狀態非載入失敗面板", "failed=0", `failed=${failedCount}`, failedCount === 0);
-
-  const afterFile = "S01.1.no_pending-after.png";
-  await scrollAndCheck(ctx.page, emptyPanel, "queue-empty-panel", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  recordDom(item, {
+    description: "篩選待人工核對顯示目前沒有待核對資料",
+    expected: "目前沒有符合條件的工作 / 目前沒有待核對資料",
+    actual: emptyText.slice(0, 160),
+    ok: emptyText.includes("目前沒有符合條件的工作") && emptyText.includes("目前沒有待核對資料"),
+    region: afterRegion,
+  });
+  recordDom(item, {
+    description: "空狀態非載入失敗面板",
+    expected: "failed=0",
+    actual: `failed=${failedCount}`,
+    ok: failedCount === 0,
+    region: afterRegion,
+  });
 }
 
 // ------------------------------------------------- S01.1.unreadable_document
@@ -1095,7 +1708,7 @@ async function s01_1_unreadable_document(ctx, item) {
     displayName: "合成文件不可讀客戶",
   });
   const rid = randomUUID();
-  await submitQuestionnaire(ctx, {
+  const regResp = await submitQuestionnaire(ctx, {
     proofRef: ctx.manifest.proofs.unreadable,
     registrationId: rid,
     customerId,
@@ -1104,7 +1717,7 @@ async function s01_1_unreadable_document(ctx, item) {
     includeConsent: true,
     missingAttachment: true,
   });
-  item.original_ids = { customer_id: customerId, registration_id: rid, version: 1 };
+  assignOriginalIdsWithVersion(item, { customer_id: customerId, registration_id: rid }, regResp?.version, "registration.version");
 
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${customerId}?registration=${rid}&version=1`);
   await clickButton(ctx.page, item, "開始核對");
@@ -1112,26 +1725,78 @@ async function s01_1_unreadable_document(ctx, item) {
   await reviewSection.waitFor({ state: "visible", timeout: 15000 });
 
   const returnedPanel = ctx.page.locator('[data-state="returned"]');
-  await returnedPanel.waitFor({ state: "visible", timeout: 15000 });
+  const returnedRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.unreadable_document-extra-returned.png",
+    label: "unreadable-returned-panel",
+    target: '[data-state="returned"]',
+    locator: returnedPanel,
+  });
   const returnedText = await returnedPanel.innerText();
-  recordDom(item, "顯示文件不可讀・來源待查且提示勿要求客戶重送", "文件不可讀・來源待查 / 請勿要求客戶重送", returnedText.slice(0, 180), returnedText.includes("文件不可讀・來源待查") && returnedText.includes("請勿要求客戶重送"));
+  recordDom(item, {
+    description: "顯示文件不可讀・來源待查且提示勿要求客戶重送",
+    expected: "文件不可讀・來源待查 / 請勿要求客戶重送",
+    actual: returnedText.slice(0, 180),
+    ok: returnedText.includes("文件不可讀・來源待查") && returnedText.includes("請勿要求客戶重送"),
+    region: returnedRegion,
+  });
 
-  const extraFile = "S01.1.unreadable_document-extra-returned.png";
-  await scrollAndCheck(ctx.page, returnedPanel, "unreadable-returned-panel", extraFile, item.viewport_checks);
-  item.screenshots.extra.push(await takeShot(ctx.page, ctx.output, extraFile, ctx.images));
+  const statusPara = reviewSection.locator(':scope > p[role="status"]').first();
+  const reviewStatusRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.unreadable_document-extra-review-status.png",
+    label: "unreadable-review-status",
+    target: 'section.m01-review > p[role="status"]',
+    locator: statusPara,
+  });
+  const statusText = await statusPara.innerText();
+  recordDom(item, {
+    description: "工作區顯示來源原件尚未查明，請先轉同步調查",
+    expected: "來源原件尚未查明，請先轉同步調查",
+    actual: statusText.includes("來源原件尚未查明，請先轉同步調查") ? "matched" : statusText.slice(0, 160),
+    ok: statusText.includes("來源原件尚未查明，請先轉同步調查"),
+    region: reviewStatusRegion,
+  });
 
-  const reviewText = await reviewSection.innerText();
-  recordDom(item, "工作區顯示來源原件尚未查明與不可讀", "來源原件尚未查明，請先轉同步調查 / 不可讀", reviewText.includes("來源原件尚未查明，請先轉同步調查") && reviewText.includes("不可讀") ? "matched" : "missing", reviewText.includes("來源原件尚未查明，請先轉同步調查") && reviewText.includes("不可讀"));
+  const attachmentsTable = reviewSection.locator("table", {
+    has: ctx.page.locator("caption", { hasText: "附件與可讀狀態（唯讀）" }),
+  }).first();
+  const attachmentsRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.unreadable_document-extra-attachments.png",
+    label: "unreadable-attachments-table",
+    target: 'section.m01-review table:has(caption:text("附件與可讀狀態（唯讀）"))',
+    locator: attachmentsTable,
+  });
+  const attachmentsText = await attachmentsTable.innerText();
+  recordDom(item, {
+    description: "附件狀態標示不可讀",
+    expected: "不可讀",
+    actual: attachmentsText.includes("不可讀") ? "不可讀" : attachmentsText.slice(0, 160),
+    ok: attachmentsText.includes("不可讀"),
+    region: attachmentsRegion,
+  });
+
+  const actionsTable = reviewSection.locator("table.m01-actions");
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.1.unreadable_document-before.png",
+    label: "unreadable-actions-before",
+    target: "section.m01-review table.m01-actions",
+    locator: actionsTable,
+  });
   const askCount = await ctx.page.getByRole("button", { name: "提出更正要求", exact: true }).count();
   const bringDisabled = await ctx.page.getByRole("button", { name: "帶入更正要求", exact: true }).isDisabled();
   const completeDisabled = await ctx.page.getByRole("button", { name: "完成本次核對", exact: true }).isDisabled();
   const investigateBtn = ctx.page.getByRole("button", { name: "轉同步調查", exact: true });
   const investigateEnabled = !(await investigateBtn.isDisabled());
-  recordDom(item, "阻擋索件與完成核對並啟用轉同步調查", "ask=0, bring=disabled, complete=disabled, investigate=enabled", `ask=${askCount}, bring=${bringDisabled}, complete=${completeDisabled}, investigate=${investigateEnabled}`, askCount === 0 && bringDisabled && completeDisabled && investigateEnabled);
-
-  const beforeFile = "S01.1.unreadable_document-before.png";
-  await scrollAndCheck(ctx.page, reviewSection.locator("table.m01-actions"), "unreadable-actions-before", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  recordDom(item, {
+    description: "阻擋索件與完成核對並啟用轉同步調查",
+    expected: "ask=0, bring=disabled, complete=disabled, investigate=enabled",
+    actual: `ask=${askCount}, bring=${bringDisabled}, complete=${completeDisabled}, investigate=${investigateEnabled}`,
+    ok: askCount === 0 && bringDisabled && completeDisabled && investigateEnabled,
+    region: beforeRegion,
+  });
 
   const invPostPromise = ctx.page.waitForResponse(
     r => r.url().endsWith(`/api/v1/legendflow/registrations/${rid}/sync-investigations`) && r.request().method() === "POST",
@@ -1146,13 +1811,37 @@ async function s01_1_unreadable_document(ctx, item) {
 
   const invSection = ctx.page.locator('section[aria-label="同步調查"]');
   await invSection.getByText("等待技術修復", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.1.unreadable_document-after.png",
+    label: "sync-investigation-section",
+    target: 'section[aria-label="同步調查"]',
+    locator: invSection,
+  });
   const invText = await invSection.innerText();
-  recordDom(item, "同步調查區顯示等待技術修復", "等待技術修復", invText.slice(0, 140), invText.includes("等待技術修復"));
-  recordDom(item, "轉同步調查後調查與帶入更正按鈕停用", "both disabled", (await investigateBtn.isDisabled()) && (await ctx.page.getByRole("button", { name: "帶入更正要求", exact: true }).isDisabled()) ? "both disabled" : "enabled", (await investigateBtn.isDisabled()) && (await ctx.page.getByRole("button", { name: "帶入更正要求", exact: true }).isDisabled()));
+  recordDom(item, {
+    description: "同步調查區顯示等待技術修復",
+    expected: "等待技術修復",
+    actual: invText.slice(0, 140),
+    ok: invText.includes("等待技術修復"),
+    region: afterRegion,
+  });
 
-  const afterFile = "S01.1.unreadable_document-after.png";
-  await scrollAndCheck(ctx.page, invSection, "sync-investigation-section", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  const afterActionsRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.unreadable_document-extra-after-actions.png",
+    label: "unreadable-actions-after",
+    target: "section.m01-review table.m01-actions",
+    locator: actionsTable,
+  });
+  const bothDisabled = (await investigateBtn.isDisabled()) && (await ctx.page.getByRole("button", { name: "帶入更正要求", exact: true }).isDisabled());
+  recordDom(item, {
+    description: "轉同步調查後調查與帶入更正按鈕停用",
+    expected: "both disabled",
+    actual: bothDisabled ? "both disabled" : "enabled",
+    ok: bothDisabled,
+    region: afterActionsRegion,
+  });
 }
 
 // --------------------------------------------- S01.1.insufficient_permission
@@ -1164,7 +1853,7 @@ async function s01_1_insufficient_permission(ctx, item) {
     displayName: "合成權限核對客戶",
   });
   const rid = randomUUID();
-  await submitQuestionnaire(ctx, {
+  const regResp = await submitQuestionnaire(ctx, {
     proofRef: ctx.manifest.proofs.perm,
     registrationId: rid,
     customerId,
@@ -1172,7 +1861,7 @@ async function s01_1_insufficient_permission(ctx, item) {
     answers: { horizon: secretHorizon, occupation: secretOccupation },
     includeConsent: true,
   });
-  item.original_ids = { customer_id: customerId, registration_id: rid, version: 1 };
+  assignOriginalIdsWithVersion(item, { customer_id: customerId, registration_id: rid }, regResp?.version, "registration.version");
 
   await switchIdentity(ctx.page, ctx.origin, "finance-operator", `/customers/${customerId}`);
   const lookupInput = ctx.page.getByLabel("LegendFlow 註冊收件 ID");
@@ -1186,21 +1875,44 @@ async function s01_1_insufficient_permission(ctx, item) {
   recordApi(item, "finance-operator GET registration returns 403", "403", String(deniedResp.status()), deniedResp.status() === 403);
 
   const deniedPanel = ctx.page.locator('[data-state="denied"]');
-  await deniedPanel.waitFor({ state: "visible", timeout: 15000 });
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.1.insufficient_permission-before.png",
+    label: "permission-denied-panel",
+    target: '[data-state="denied"]',
+    locator: deniedPanel,
+  });
   const deniedText = await deniedPanel.innerText();
-  const mainText = await ctx.page.locator("main").innerText();
-  recordDom(item, "無權角色顯示拒讀面板與轉授權提示", "無權限查看此收件，請洽契約營運 / 請洽授權人員接手", deniedText.slice(0, 160), deniedText.includes("無權限查看此收件，請洽契約營運") && deniedText.includes("請洽授權人員接手"));
-  recordDom(item, "無權角色畫面未洩漏原始答案或開始核對按鈕", "no secret answers or start btn", !mainText.includes(secretHorizon) && !mainText.includes(secretOccupation) && !mainText.includes("開始核對") ? "hidden" : "leaked", !mainText.includes(secretHorizon) && !mainText.includes(secretOccupation) && !mainText.includes("開始核對"));
-
-  const beforeFile = "S01.1.insufficient_permission-before.png";
-  await scrollAndCheck(ctx.page, deniedPanel, "permission-denied-panel", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  const startBtnCount = await ctx.page.getByRole("button", { name: "開始核對", exact: true }).count();
+  const reviewPanelCount = await ctx.page.locator("section.m01-review").count();
+  recordDom(item, {
+    description: "無權角色顯示拒讀面板與轉授權提示",
+    expected: "無權限查看此收件，請洽契約營運 / 請洽授權人員接手",
+    actual: deniedText.slice(0, 160),
+    ok: deniedText.includes("無權限查看此收件，請洽契約營運") && deniedText.includes("請洽授權人員接手"),
+    region: beforeRegion,
+  });
+  recordDom(item, {
+    description: "無權角色畫面未洩漏原始答案或開始核對按鈕",
+    expected: "no secret answers, start_btn=0, review_panel=0",
+    actual: `leaked=${deniedText.includes(secretHorizon) || deniedText.includes(secretOccupation)}, start_btn=${startBtnCount}, review_panel=${reviewPanelCount}`,
+    ok: !deniedText.includes(secretHorizon) && !deniedText.includes(secretOccupation) && startBtnCount === 0 && reviewPanelCount === 0,
+    region: beforeRegion,
+  });
 
   await switchIdentity(ctx.page, ctx.origin, "cms-supervisor", `/customers/${customerId}?registration=${rid}&version=1`);
   await clickButton(ctx.page, item, "開始核對");
   const reviewSection = ctx.page.locator("section.m01-review");
   await reviewSection.getByText("版本與核對紀錄", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
-  const supText = await reviewSection.innerText();
+  const actionsTable = reviewSection.locator("table.m01-actions");
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.1.insufficient_permission-after.png",
+    label: "supervisor-disabled-actions",
+    target: "section.m01-review table.m01-actions",
+    locator: actionsTable,
+  });
+  const actionsText = await actionsTable.innerText();
   const reasonInputCount = await ctx.page.locator('input[name="review_reason"]').count();
   const allDisabled = (
     (await ctx.page.getByRole("button", { name: "完成本次核對", exact: true }).isDisabled()) &&
@@ -1208,13 +1920,27 @@ async function s01_1_insufficient_permission(ctx, item) {
     (await ctx.page.getByRole("button", { name: "帶入更正要求", exact: true }).isDisabled()) &&
     (await ctx.page.getByRole("button", { name: "轉同步調查", exact: true }).isDisabled())
   );
-  recordDom(item, "唯讀角色 cms-supervisor 四項操作按鈕全數停用", "all 4 disabled", allDisabled ? "all 4 disabled" : "some enabled", allDisabled);
-  recordDom(item, "唯讀角色顯示目前角色不能作核對結論且無意見輸入欄", "目前角色不能作核對結論 / reason_input=0", `${supText.includes("目前角色不能作核對結論")} / ${reasonInputCount}`, supText.includes("目前角色不能作核對結論") && reasonInputCount === 0);
-  recordApi(item, "權限驗證流程無任何寫入請求", "0", String(item.http_responses.filter(r => WRITE_METHODS.has(r.method)).length), item.http_responses.every(r => !WRITE_METHODS.has(r.method)));
-
-  const afterFile = "S01.1.insufficient_permission-after.png";
-  await scrollAndCheck(ctx.page, reviewSection.locator("table.m01-actions"), "supervisor-disabled-actions", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  recordDom(item, {
+    description: "唯讀角色 cms-supervisor 四項操作按鈕全數停用",
+    expected: "all 4 disabled",
+    actual: allDisabled ? "all 4 disabled" : "some enabled",
+    ok: allDisabled,
+    region: afterRegion,
+  });
+  recordDom(item, {
+    description: "唯讀角色顯示目前角色不能作核對結論且無意見輸入欄",
+    expected: "目前角色不能作核對結論 / reason_input=0",
+    actual: `${actionsText.includes("目前角色不能作核對結論")} / ${reasonInputCount}`,
+    ok: actionsText.includes("目前角色不能作核對結論") && reasonInputCount === 0,
+    region: afterRegion,
+  });
+  recordApi(
+    item,
+    "權限驗證流程無任何寫入請求",
+    "0",
+    String(item.http_responses.filter(r => WRITE_METHODS.has(r.method)).length),
+    item.http_responses.every(r => !WRITE_METHODS.has(r.method)),
+  );
 }
 
 // ----------------------------------------------------- S01.1.version_updated
@@ -1224,7 +1950,7 @@ async function s01_1_version_updated(ctx, item) {
     displayName: "合成改版核對客戶",
   });
   const rid = randomUUID();
-  await submitQuestionnaire(ctx, {
+  const regV1 = await submitQuestionnaire(ctx, {
     proofRef: ctx.manifest.proofs.ver_upd,
     registrationId: rid,
     customerId,
@@ -1241,7 +1967,7 @@ async function s01_1_version_updated(ctx, item) {
   await checkBox(ctx.page.locator('input[aria-label="標記疑點 horizon"]'), item, "checkbox:標記疑點 horizon");
   await fillInput(ctx.page.locator('input[name="review_reason"]'), item, "input:review_reason", "期限與用途不一致");
 
-  await submitQuestionnaire(ctx, {
+  const regV2 = await submitQuestionnaire(ctx, {
     proofRef: ctx.manifest.proofs.ver_upd,
     registrationId: rid,
     customerId,
@@ -1249,7 +1975,13 @@ async function s01_1_version_updated(ctx, item) {
     answers: { horizon: "五年", income: "穩定" },
     includeConsent: true,
   });
-  item.original_ids = { customer_id: customerId, registration_id: rid, version: 2, stale_version: 1 };
+  const staleVer = extractStrictVersion(regV1?.version);
+  assignOriginalIdsWithVersion(
+    item,
+    { customer_id: customerId, registration_id: rid, ...(staleVer !== null ? { stale_version: staleVer } : {}) },
+    regV2?.version,
+    "registration_v2.version",
+  );
 
   const stalePostPromise = ctx.page.waitForResponse(
     r => r.url().endsWith(`/api/v1/legendflow/registrations/${rid}/reviews`) && r.request().method() === "POST",
@@ -1258,18 +1990,26 @@ async function s01_1_version_updated(ctx, item) {
   await clickButton(ctx.page, item, "記錄本版不接受");
   const staleResp = await stalePostPromise;
   recordApi(item, "舊版 POST /reviews 回傳預期 412", "412", String(staleResp.status()), staleResp.status() === 412);
-  recordApi(item, "舊版 POST /reviews 帶入 If-Match \"1\"", '"1"', staleResp.request().headers()["if-match"] ?? "missing", staleResp.request().headers()["if-match"] === '"1"');
+  recordApi(item, '舊版 POST /reviews 帶入 If-Match "1"', '"1"', staleResp.request().headers()["if-match"] ?? "missing", staleResp.request().headers()["if-match"] === '"1"');
   const staleBody = JSON.parse(staleResp.request().postData() || "{}");
   recordApi(item, "舊版 POST /reviews body 正確", "not_accepted + horizon + 期限與用途不一致", JSON.stringify(staleBody), staleBody.conclusion === "not_accepted" && Array.isArray(staleBody.item_codes) && staleBody.item_codes[0] === "horizon" && staleBody.reason_code === "期限與用途不一致");
 
   const stalePanel = reviewSection.locator('[data-state="failed"]');
-  await stalePanel.waitFor({ state: "visible", timeout: 15000 });
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.1.version_updated-before.png",
+    label: "version-updated-stale-panel",
+    target: 'section.m01-review [data-state="failed"]',
+    locator: stalePanel,
+  });
   const staleText = await stalePanel.innerText();
-  recordDom(item, "顯示網站已有新版且意見已保留為草稿", "網站已有新版，本次結果尚未送出。意見已保留為草稿", staleText.slice(0, 160), staleText.includes("網站已有新版，本次結果尚未送出。意見已保留為草稿"));
-
-  const beforeFile = "S01.1.version_updated-before.png";
-  await scrollAndCheck(ctx.page, stalePanel, "version-updated-stale-panel", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  recordDom(item, {
+    description: "顯示網站已有新版且意見已保留為草稿",
+    expected: "網站已有新版，本次結果尚未送出。意見已保留為草稿",
+    actual: staleText.slice(0, 160),
+    ok: staleText.includes("網站已有新版，本次結果尚未送出。意見已保留為草稿"),
+    region: beforeRegion,
+  });
 
   await clickButton(ctx.page, item, "重新載入");
   const changedPanel = ctx.page.locator('[data-state="changed"]');
@@ -1278,26 +2018,72 @@ async function s01_1_version_updated(ctx, item) {
   await clickButton(ctx.page, item, "核對新版");
 
   await reviewSection.getByText("固定核對第 2 版", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
-  const opinionBox = reviewSection.locator("fieldset.m01-opinion");
-  await opinionBox.waitFor({ state: "visible", timeout: 15000 });
-  const opinionText = await opinionBox.innerText();
-  recordDom(item, "新版工作區保留第 1 版未送出意見作為參考草稿", "第 1 版未送出的意見（僅供參考） / horizon / 期限與用途不一致", opinionText.slice(0, 180), opinionText.includes("第 1 版未送出的意見（僅供參考）") && opinionText.includes("horizon") && opinionText.includes("期限與用途不一致"));
-  const currentReasonVal = await ctx.page.locator('input[name="review_reason"]').inputValue();
-  const currentChecked = await ctx.page.locator('input[aria-label="標記疑點 horizon"]').isChecked();
-  recordDom(item, "新版表單未自動帶入舊版理由或勾選", 'reason="" checked=false', `reason="${currentReasonVal}" checked=${currentChecked}`, currentReasonVal === "" && currentChecked === false);
+  const v2StatusPara = reviewSection.locator(':scope > p[role="status"]').first();
+  const v2StatusRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.version_updated-extra-v2-status.png",
+    label: "version-updated-v2-status",
+    target: 'section.m01-review > p[role="status"]',
+    locator: v2StatusPara,
+  });
+  const v2StatusText = await v2StatusPara.innerText();
+  recordDom(item, {
+    description: "新版工作區固定核對第 2 版",
+    expected: "固定核對第 2 版",
+    actual: v2StatusText.slice(0, 120),
+    ok: v2StatusText.includes("固定核對第 2 版"),
+    region: v2StatusRegion,
+  });
 
-  const afterFile = "S01.1.version_updated-after.png";
-  await scrollAndCheck(ctx.page, opinionBox, "version-updated-draft-box", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  const opinionBox = reviewSection.locator("fieldset.m01-opinion");
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.1.version_updated-after.png",
+    label: "version-updated-draft-box",
+    target: "section.m01-review fieldset.m01-opinion",
+    locator: opinionBox,
+  });
+  const opinionText = await opinionBox.innerText();
+  const currentReasonVal = await ctx.page.locator('input[name="review_reason"]').inputValue();
+  recordDom(item, {
+    description: "新版工作區保留第 1 版未送出意見作為參考草稿",
+    expected: "第 1 版未送出的意見（僅供參考） / horizon / 期限與用途不一致",
+    actual: opinionText.slice(0, 180),
+    ok: opinionText.includes("第 1 版未送出的意見（僅供參考）") && opinionText.includes("horizon") && opinionText.includes("期限與用途不一致"),
+    region: afterRegion,
+  });
+  recordDom(item, {
+    description: "新版表單未自動帶入舊版理由",
+    expected: 'reason=""',
+    actual: `reason="${currentReasonVal}"`,
+    ok: currentReasonVal === "",
+    region: afterRegion,
+  });
 
   const diffTable = reviewSection.locator("table").filter({ hasText: "已變更" }).first();
-  await diffTable.waitFor({ state: "visible", timeout: 15000 });
+  const diffRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.1.version_updated-extra-diff.png",
+    label: "version-updated-diff-table",
+    target: 'section.m01-review table:has-text("已變更")',
+    locator: diffTable,
+  });
   const diffText = await diffTable.innerText();
-  recordDom(item, "差異表顯示 horizon 由三年改為五年且 income 維持穩定相同", "horizon 三年->五年 已變更 / income 穩定 相同", diffText.slice(0, 200), diffText.includes("horizon") && diffText.includes("三年") && diffText.includes("五年") && diffText.includes("已變更") && diffText.includes("income") && diffText.includes("穩定") && diffText.includes("相同"));
-
-  const extraFile = "S01.1.version_updated-extra-diff.png";
-  await scrollAndCheck(ctx.page, diffTable, "version-updated-diff-table", extraFile, item.viewport_checks);
-  item.screenshots.extra.push(await takeShot(ctx.page, ctx.output, extraFile, ctx.images));
+  const currentChecked = await ctx.page.locator('input[aria-label="標記疑點 horizon"]').isChecked();
+  recordDom(item, {
+    description: "差異表顯示 horizon 由三年改為五年且 income 維持穩定相同",
+    expected: "horizon 三年->五年 已變更 / income 穩定 相同",
+    actual: diffText.slice(0, 200),
+    ok: diffText.includes("horizon") && diffText.includes("三年") && diffText.includes("五年") && diffText.includes("已變更") && diffText.includes("income") && diffText.includes("穩定") && diffText.includes("相同"),
+    region: diffRegion,
+  });
+  recordDom(item, {
+    description: "新版差異表未自動帶入舊版勾選",
+    expected: "checked=false",
+    actual: `checked=${currentChecked}`,
+    ok: currentChecked === false,
+    region: diffRegion,
+  });
 }
 
 // ------------------------------------------------------ S01.2.pending_submit
@@ -1307,7 +2093,7 @@ async function s01_2_pending_submit(ctx, item, confirmDialogs) {
     displayName: "合成更正要求客戶",
   });
   const rid = randomUUID();
-  await submitQuestionnaire(ctx, {
+  const regResp = await submitQuestionnaire(ctx, {
     proofRef: ctx.manifest.proofs.corr,
     registrationId: rid,
     customerId,
@@ -1317,6 +2103,7 @@ async function s01_2_pending_submit(ctx, item, confirmDialogs) {
   });
   ctx.shared.corrCustomerId = customerId;
   ctx.shared.corrRid = rid;
+  ctx.shared.corrVersion = extractStrictVersion(regResp?.version);
 
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${customerId}?registration=${rid}&version=1`);
   await clickButton(ctx.page, item, "開始核對");
@@ -1328,24 +2115,79 @@ async function s01_2_pending_submit(ctx, item, confirmDialogs) {
 
   const dialog = ctx.page.locator("dialog[open]");
   await dialog.waitFor({ state: "visible", timeout: 15000 });
-  const horizonCb = dialog.locator('input[value="horizon"]');
-  recordDom(item, "更正抽屜自動勾選已標記題目 horizon", "checked", (await horizonCb.isChecked()) ? "checked" : "unchecked", await horizonCb.isChecked());
 
   const publicReason = "請確認預計使用資金的時間，回網站修改原答案";
   const internalNote = "內部：與申辦說明矛盾";
   await fillInput(dialog.locator('input[name="reason_code"]'), item, "input:reason_code", publicReason);
   await fillInput(dialog.locator('input[name="internal_note"]'), item, "input:internal_note", internalNote);
 
-  const dialogText = await dialog.innerText();
-  const previewParagraph = dialog.locator('h4:has-text("送往網站的要求預覽") + p');
-  const previewText = await previewParagraph.innerText();
-  recordDom(item, "抽屜標題為資料更正要求・待送出", "資料更正要求・待送出", dialogText.includes("資料更正要求・待送出") ? "matched" : "missing", dialogText.includes("資料更正要求・待送出"));
-  recordDom(item, "對客預覽含更正項目與對客理由且不含內部註記", `題目 horizon + ${publicReason} (無內部註記)`, previewText, previewText.includes("題目 horizon") && previewText.includes(publicReason) && !previewText.includes(internalNote));
-  recordDom(item, "抽屜顯示提出要求不代表已聯絡", "網站通知文案與連結尚無回傳，提出要求不代表已聯絡。", dialogText.includes("網站通知文案與連結尚無回傳，提出要求不代表已聯絡。") ? "matched" : "missing", dialogText.includes("網站通知文案與連結尚無回傳，提出要求不代表已聯絡。"));
+  const drawerTitle = dialog.locator("h3#correction-title");
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.2.pending_submit-before.png",
+    label: "correction-drawer-title",
+    target: "dialog[open] h3#correction-title",
+    locator: drawerTitle,
+  });
+  const drawerTitleText = await drawerTitle.innerText();
+  recordDom(item, {
+    description: "抽屜標題為資料更正要求・待送出",
+    expected: "資料更正要求・待送出",
+    actual: drawerTitleText,
+    ok: drawerTitleText.includes("資料更正要求・待送出"),
+    region: beforeRegion,
+  });
 
-  const beforeFile = "S01.2.pending_submit-before.png";
-  await scrollAndCheck(ctx.page, dialog.locator("h3#correction-title"), "correction-drawer-title", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  const fieldsSet = dialog.locator("fieldset");
+  const fieldsRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.pending_submit-extra-fields.png",
+    label: "correction-drawer-fields",
+    target: "dialog[open] fieldset",
+    locator: fieldsSet,
+  });
+  const horizonChecked = await dialog.locator('input[value="horizon"]').isChecked();
+  recordDom(item, {
+    description: "更正抽屜自動勾選已標記題目 horizon",
+    expected: "checked",
+    actual: horizonChecked ? "checked" : "unchecked",
+    ok: horizonChecked,
+    region: fieldsRegion,
+  });
+
+  const previewParagraph = dialog.locator('h4:has-text("送往網站的要求預覽") + p');
+  const previewRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.pending_submit-extra-preview.png",
+    label: "correction-drawer-preview",
+    target: 'dialog[open] h4:has-text("送往網站的要求預覽") + p',
+    locator: previewParagraph,
+  });
+  const previewText = await previewParagraph.innerText();
+  recordDom(item, {
+    description: "對客預覽含更正項目與對客理由且不含內部註記",
+    expected: `題目 horizon + ${publicReason} (無內部註記)`,
+    actual: previewText,
+    ok: previewText.includes("題目 horizon") && previewText.includes(publicReason) && !previewText.includes(internalNote),
+    region: previewRegion,
+  });
+
+  const noticePara = dialog.locator("p", { hasText: "網站通知文案與連結尚無回傳" }).first();
+  const noticeRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.pending_submit-extra-notice.png",
+    label: "correction-drawer-notice",
+    target: 'dialog[open] p:has-text("網站通知文案與連結尚無回傳")',
+    locator: noticePara,
+  });
+  const noticeText = await noticePara.innerText();
+  recordDom(item, {
+    description: "抽屜顯示提出要求不代表已聯絡",
+    expected: "網站通知文案與連結尚無回傳，提出要求不代表已聯絡。",
+    actual: noticeText,
+    ok: noticeText.includes("網站通知文案與連結尚無回傳，提出要求不代表已聯絡。"),
+    region: noticeRegion,
+  });
 
   const corrPostPromise = ctx.page.waitForResponse(
     r => r.url().endsWith(`/api/v1/legendflow/registrations/${rid}/correction-requests`) && r.request().method() === "POST",
@@ -1356,8 +2198,13 @@ async function s01_2_pending_submit(ctx, item, confirmDialogs) {
   const corrJson = await corrResp.json();
   const reqId = corrJson?.id;
   assert.ok(nonEmptyString(reqId), "correction-requests response missing id");
-  item.original_ids = { customer_id: customerId, registration_id: rid, correction_request_id: reqId, version: 1 };
   ctx.shared.corrRequestId = reqId;
+  assignOriginalIdsWithVersion(
+    item,
+    { customer_id: customerId, registration_id: rid, correction_request_id: reqId },
+    regResp?.version,
+    "registration.version",
+  );
 
   recordApi(item, "POST /correction-requests returns 202", "202", String(corrResp.status()), corrResp.status() === 202);
   recordApi(item, "POST /correction-requests sends strong If-Match", '"1"', corrResp.request().headers()["if-match"] ?? "missing", corrResp.request().headers()["if-match"] === '"1"');
@@ -1367,12 +2214,21 @@ async function s01_2_pending_submit(ctx, item, confirmDialogs) {
 
   const openSection = ctx.page.locator('section[aria-labelledby="legendflow-receipt-title"] > section').filter({ hasText: `已有未結要求・${reqId}` }).first();
   await openSection.getByText("網站通知已送出", { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.2.pending_submit-after.png",
+    label: "open-correction-section",
+    target: 'section[aria-labelledby="legendflow-receipt-title"] > section',
+    locator: openSection,
+  });
   const openText = await openSection.innerText();
-  recordDom(item, "送出後顯示已有未結要求與網站通知已送出", `已有未結要求・${reqId} / 網站通知已送出`, openText.slice(0, 180), openText.includes(`已有未結要求・${reqId}`) && openText.includes("網站通知已送出"));
-
-  const afterFile = "S01.2.pending_submit-after.png";
-  await scrollAndCheck(ctx.page, openSection, "open-correction-section", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  recordDom(item, {
+    description: "送出後顯示已有未結要求與網站通知已送出",
+    expected: `已有未結要求・${reqId} / 網站通知已送出`,
+    actual: openText.slice(0, 180),
+    ok: openText.includes(`已有未結要求・${reqId}`) && openText.includes("網站通知已送出"),
+    region: afterRegion,
+  });
 }
 
 // ------------------------------------------------- S01.2.open_request_exists
@@ -1381,26 +2237,96 @@ async function s01_2_open_request_exists(ctx, item) {
   const rid = ctx.shared.corrRid;
   const reqId = ctx.shared.corrRequestId;
   assert.ok(nonEmptyString(customerId) && nonEmptyString(rid) && nonEmptyString(reqId), "S01.2.open_request_exists requires state from S01.2.pending_submit");
-  item.original_ids = { customer_id: customerId, registration_id: rid, correction_request_id: reqId, version: 1 };
+  assignOriginalIdsWithVersion(
+    item,
+    { customer_id: customerId, registration_id: rid, correction_request_id: reqId },
+    ctx.shared.corrVersion,
+    "registration.version",
+  );
 
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${customerId}?registration=${rid}&version=1`);
   await clickButton(ctx.page, item, "開始核對");
   const reviewSection = ctx.page.locator("section.m01-review");
   await reviewSection.getByText("版本與核對紀錄", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
 
-  const mainText = await ctx.page.locator("main").innerText();
-  recordDom(item, "顯示既有未結要求與等待新版阻擋文字", `已有未結要求・${reqId} / 本版疑點未釐清，須等客戶在網站提交新版`, mainText.includes(`已有未結要求・${reqId}`) && mainText.includes("本版疑點未釐清，須等客戶在網站提交新版") ? "matched" : "missing", mainText.includes(`已有未結要求・${reqId}`) && mainText.includes("本版疑點未釐清，須等客戶在網站提交新版"));
+  const openSection = ctx.page.locator('section[aria-labelledby="legendflow-receipt-title"] > section').filter({ hasText: `已有未結要求・${reqId}` }).first();
+  const openBannerRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.open_request_exists-extra-open-banner.png",
+    label: "open-request-banner",
+    target: 'section[aria-labelledby="legendflow-receipt-title"] > section',
+    locator: openSection,
+  });
+  const openText = await openSection.innerText();
+  recordDom(item, {
+    description: "顯示既有未結要求識別碼",
+    expected: `已有未結要求・${reqId}`,
+    actual: openText.slice(0, 160),
+    ok: openText.includes(`已有未結要求・${reqId}`),
+    region: openBannerRegion,
+  });
+
+  const statusPara = reviewSection.locator(':scope > p[role="status"]').first();
+  const reviewStatusRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.open_request_exists-extra-review-status.png",
+    label: "open-request-review-status",
+    target: 'section.m01-review > p[role="status"]',
+    locator: statusPara,
+  });
+  const statusText = await statusPara.innerText();
+  recordDom(item, {
+    description: "顯示等待新版阻擋文字",
+    expected: "本版疑點未釐清，須等客戶在網站提交新版",
+    actual: statusText.slice(0, 160),
+    ok: statusText.includes("本版疑點未釐清，須等客戶在網站提交新版"),
+    region: reviewStatusRegion,
+  });
+
+  const actionsTable = reviewSection.locator("table.m01-actions");
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.2.open_request_exists-before.png",
+    label: "open-request-actions-before",
+    target: "section.m01-review table.m01-actions",
+    locator: actionsTable,
+  });
+  const actionsText = await actionsTable.innerText();
   const askCount = await ctx.page.getByRole("button", { name: "提出更正要求", exact: true }).count();
   const completeDisabled = await ctx.page.getByRole("button", { name: "完成本次核對", exact: true }).isDisabled();
   const bringDisabled = await ctx.page.getByRole("button", { name: "帶入更正要求", exact: true }).isDisabled();
-  const suppBtn = ctx.page.getByRole("button", { name: "補充原更正要求", exact: true });
-  const suppEnabled = !(await suppBtn.isDisabled());
-  recordDom(item, "停用帶入與完成核對並開放補充原更正要求", "ask=0, complete=disabled, bring=disabled, supp=enabled", `ask=${askCount}, complete=${completeDisabled}, bring=${bringDisabled}, supp=${suppEnabled}`, askCount === 0 && completeDisabled && bringDisabled && suppEnabled);
-  recordDom(item, "停用原因提示已有未結要求請在下方補充原要求", "已有未結要求，請在下方補充原要求", mainText.includes("已有未結要求，請在下方補充原要求") ? "matched" : "missing", mainText.includes("已有未結要求，請在下方補充原要求"));
+  recordDom(item, {
+    description: "停用帶入與完成核對並隱藏提出更正要求",
+    expected: "ask=0, complete=disabled, bring=disabled",
+    actual: `ask=${askCount}, complete=${completeDisabled}, bring=${bringDisabled}`,
+    ok: askCount === 0 && completeDisabled && bringDisabled,
+    region: beforeRegion,
+  });
+  recordDom(item, {
+    description: "停用原因提示已有未結要求請在下方補充原要求",
+    expected: "已有未結要求，請在下方補充原要求",
+    actual: actionsText.includes("已有未結要求，請在下方補充原要求") ? "matched" : actionsText.slice(0, 160),
+    ok: actionsText.includes("已有未結要求，請在下方補充原要求"),
+    region: beforeRegion,
+  });
 
-  const beforeFile = "S01.2.open_request_exists-before.png";
-  await scrollAndCheck(ctx.page, reviewSection.locator("table.m01-actions"), "open-request-actions-before", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  const corrSection = ctx.page.locator('section[aria-label="更正要求"]');
+  const suppBtnRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.open_request_exists-extra-supplement-btn.png",
+    label: "open-request-supplement-section",
+    target: 'section[aria-label="更正要求"]',
+    locator: corrSection,
+  });
+  const suppBtn = corrSection.getByRole("button", { name: "補充原更正要求", exact: true });
+  const suppEnabled = !(await suppBtn.isDisabled());
+  recordDom(item, {
+    description: "開放補充原更正要求按鈕",
+    expected: "enabled",
+    actual: suppEnabled ? "enabled" : "disabled",
+    ok: suppEnabled,
+    region: suppBtnRegion,
+  });
 
   await clickButton(ctx.page, item, "補充原更正要求");
   const dialog = ctx.page.locator("dialog[open]");
@@ -1421,12 +2347,21 @@ async function s01_2_open_request_exists(ctx, item) {
 
   const corrTable = ctx.page.locator('section[aria-label="更正要求"] table');
   await corrTable.getByText("補充原要求", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.2.open_request_exists-after.png",
+    label: "open-request-corr-table",
+    target: 'section[aria-label="更正要求"] table',
+    locator: corrTable,
+  });
   const corrTableText = await corrTable.innerText();
-  recordDom(item, "更正要求表顯示補充原要求與補充說明", `補充原要求 / ${suppReason}`, corrTableText.slice(0, 220), corrTableText.includes("補充原要求") && corrTableText.includes(suppReason));
-
-  const afterFile = "S01.2.open_request_exists-after.png";
-  await scrollAndCheck(ctx.page, corrTable, "open-request-corr-table", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  recordDom(item, {
+    description: "更正要求表顯示補充原要求與補充說明",
+    expected: `補充原要求 / ${suppReason}`,
+    actual: corrTableText.slice(0, 220),
+    ok: corrTableText.includes("補充原要求") && corrTableText.includes(suppReason),
+    region: afterRegion,
+  });
 }
 
 // --------------------------------------- S01.2.customer_returned_new_version
@@ -1435,7 +2370,7 @@ async function s01_2_customer_returned_new_version(ctx, item, confirmDialogs) {
   const rid = ctx.shared.corrRid;
   assert.ok(nonEmptyString(customerId) && nonEmptyString(rid), "S01.2.customer_returned_new_version requires corrCustomerId and corrRid");
 
-  await submitQuestionnaire(ctx, {
+  const regV2 = await submitQuestionnaire(ctx, {
     proofRef: ctx.manifest.proofs.corr,
     registrationId: rid,
     customerId,
@@ -1443,7 +2378,7 @@ async function s01_2_customer_returned_new_version(ctx, item, confirmDialogs) {
     answers: { horizon: "五年", purpose: "退休" },
     includeConsent: true,
   });
-  item.original_ids = { customer_id: customerId, registration_id: rid, version: 2 };
+  assignOriginalIdsWithVersion(item, { customer_id: customerId, registration_id: rid }, regV2?.version, "registration_v2.version");
 
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${customerId}?registration=${rid}&version=2`);
   await clickButton(ctx.page, item, "開始核對");
@@ -1451,15 +2386,38 @@ async function s01_2_customer_returned_new_version(ctx, item, confirmDialogs) {
   await reviewSection.getByText("版本與核對紀錄", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
 
   const diffTable = reviewSection.locator("table").filter({ hasText: "已變更" }).first();
-  await diffTable.waitFor({ state: "visible", timeout: 15000 });
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.2.customer_returned_new_version-before.png",
+    label: "returned-v2-diff-table",
+    target: 'section.m01-review table:has-text("已變更")',
+    locator: diffTable,
+  });
   const diffText = await diffTable.innerText();
-  recordDom(item, "新版差異表顯示 horizon 三年改五年已變更且 purpose 相同", "horizon 三年 五年 已變更 / purpose 退休 相同", diffText.slice(0, 220), diffText.includes("horizon") && diffText.includes("三年") && diffText.includes("五年") && diffText.includes("已變更") && diffText.includes("purpose") && diffText.includes("退休") && diffText.includes("相同"));
-  const completeBtn = ctx.page.getByRole("button", { name: "完成本次核對", exact: true });
-  recordDom(item, "新版完成本次核對按鈕啟用", "enabled", (await completeBtn.isDisabled()) ? "disabled" : "enabled", !(await completeBtn.isDisabled()));
+  recordDom(item, {
+    description: "新版差異表顯示 horizon 三年改五年已變更且 purpose 相同",
+    expected: "horizon 三年 五年 已變更 / purpose 退休 相同",
+    actual: diffText.slice(0, 220),
+    ok: diffText.includes("horizon") && diffText.includes("三年") && diffText.includes("五年") && diffText.includes("已變更") && diffText.includes("purpose") && diffText.includes("退休") && diffText.includes("相同"),
+    region: beforeRegion,
+  });
 
-  const beforeFile = "S01.2.customer_returned_new_version-before.png";
-  await scrollAndCheck(ctx.page, diffTable, "returned-v2-diff-table", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  const actionsTable = reviewSection.locator("table.m01-actions");
+  const beforeActionsRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.customer_returned_new_version-extra-before-actions.png",
+    label: "returned-v2-actions-before",
+    target: "section.m01-review table.m01-actions",
+    locator: actionsTable,
+  });
+  const completeBtn = ctx.page.getByRole("button", { name: "完成本次核對", exact: true });
+  recordDom(item, {
+    description: "新版完成本次核對按鈕啟用",
+    expected: "enabled",
+    actual: (await completeBtn.isDisabled()) ? "disabled" : "enabled",
+    ok: !(await completeBtn.isDisabled()),
+    region: beforeActionsRegion,
+  });
 
   const reviewPostPromise = ctx.page.waitForResponse(
     r => r.url().endsWith(`/api/v1/legendflow/registrations/${rid}/reviews`) && r.request().method() === "POST",
@@ -1468,21 +2426,63 @@ async function s01_2_customer_returned_new_version(ctx, item, confirmDialogs) {
   await clickButton(ctx.page, item, "完成本次核對");
   const reviewResp = await reviewPostPromise;
   recordApi(item, "v2 POST /reviews returns 201", "201", String(reviewResp.status()), reviewResp.status() === 201);
-  recordApi(item, "v2 POST /reviews sends strong If-Match \"2\"", '"2"', reviewResp.request().headers()["if-match"] ?? "missing", reviewResp.request().headers()["if-match"] === '"2"');
+  recordApi(item, 'v2 POST /reviews sends strong If-Match "2"', '"2"', reviewResp.request().headers()["if-match"] ?? "missing", reviewResp.request().headers()["if-match"] === '"2"');
   recordDialog(item, "確認視窗說明結束 2 筆更正要求", "結束 2 筆更正要求", confirmDialogs.at(-1) ?? "", (confirmDialogs.at(-1) ?? "").includes("結束 2 筆更正要求"));
 
   const corrTable = ctx.page.locator('section[aria-label="更正要求"] table');
   await reviewSection.getByText("已完成核對・固定核對第 2 版", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
   await corrTable.getByText("已由核對結論結案", { exact: false }).first().waitFor({ state: "visible", timeout: 15000 });
-  const afterMain = await ctx.page.locator("main").innerText();
+
+  const afterStatusPara = reviewSection.locator(':scope > p[role="status"]').first();
+  const afterStatusRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.customer_returned_new_version-extra-after-status.png",
+    label: "returned-v2-status-after",
+    target: 'section.m01-review > p[role="status"]',
+    locator: afterStatusPara,
+  });
+  const afterStatusText = await afterStatusPara.innerText();
+  recordDom(item, {
+    description: "結案後顯示已完成核對・固定核對第 2 版",
+    expected: "已完成核對・固定核對第 2 版",
+    actual: afterStatusText.slice(0, 160),
+    ok: afterStatusText.includes("已完成核對・固定核對第 2 版"),
+    region: afterStatusRegion,
+  });
+
+  const receiptHeading = ctx.page.locator("#legendflow-receipt-title");
+  const afterReceiptRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.customer_returned_new_version-extra-after-receipt.png",
+    label: "returned-v2-receipt-heading",
+    target: "#legendflow-receipt-title",
+    locator: receiptHeading,
+  });
+  const openSectionCount = await ctx.page.locator('section[aria-labelledby="legendflow-receipt-title"] > section').filter({ hasText: "已有未結要求" }).count();
+  recordDom(item, {
+    description: "結案後無未結要求標題區塊",
+    expected: "open_sections=0",
+    actual: `open_sections=${openSectionCount}`,
+    ok: openSectionCount === 0,
+    region: afterReceiptRegion,
+  });
+
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.2.customer_returned_new_version-after.png",
+    label: "returned-v2-corr-closed-table",
+    target: 'section[aria-label="更正要求"] table',
+    locator: corrTable,
+  });
   const corrRowsCount = await corrTable.locator("tbody tr").count();
   const closedText = await corrTable.innerText();
-  recordDom(item, "結案後顯示已完成核對第 2 版且無未結要求標題", "已完成核對・固定核對第 2 版 & absent:已有未結要求", afterMain.includes("已完成核對・固定核對第 2 版") && !afterMain.includes("已有未結要求") ? "matched" : "mismatch", afterMain.includes("已完成核對・固定核對第 2 版") && !afterMain.includes("已有未結要求"));
-  recordDom(item, "兩筆更正紀錄留存並標示已由核對結論結案", "2 rows closed", `rows=${corrRowsCount}, matches=${(closedText.match(/已由核對結論結案/g) || []).length}`, corrRowsCount === 2 && (closedText.match(/已由核對結論結案/g) || []).length === 2);
-
-  const afterFile = "S01.2.customer_returned_new_version-after.png";
-  await scrollAndCheck(ctx.page, corrTable, "returned-v2-corr-closed-table", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  recordDom(item, {
+    description: "兩筆更正紀錄留存並標示已由核對結論結案",
+    expected: "2 rows closed",
+    actual: `rows=${corrRowsCount}, matches=${(closedText.match(/已由核對結論結案/g) || []).length}`,
+    ok: corrRowsCount === 2 && (closedText.match(/已由核對結論結案/g) || []).length === 2,
+    region: afterRegion,
+  });
 }
 
 // ------------------------------------------------- S01.2.identity_unresolved
@@ -1499,13 +2499,58 @@ async function s01_2_identity_unresolved(ctx, item, confirmDialogs) {
   await dialog.waitFor({ state: "visible", timeout: 15000 });
   await dialog.getByText("影響清單", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
 
-  const approveRadio = dialog.locator('input[value="approve"]');
-  const dialogText = await dialog.innerText();
-  recordDom(item, "缺少異人本人驗證依據時停用核准合併", "approve disabled + 聯絡資料相同不足以認定本人", `${await approveRadio.isDisabled()}`, (await approveRadio.isDisabled()) && dialogText.includes("聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據") && dialogText.includes("相同電話或信箱僅是線索"));
+  const beforeDetails = dialog.locator("dl.m01-detail-list");
+  const beforeDetailsRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.identity_unresolved-extra-before-details.png",
+    label: "merge-before-details",
+    target: "dialog[open] dl.m01-detail-list",
+    locator: beforeDetails,
+  });
+  const beforeEvidenceText = (await beforeDetails.locator('dt:text-is("本人驗證依據") + dd').innerText()).trim();
+  recordDom(item, {
+    description: "判定前本人驗證依據顯示尚未提供",
+    expected: IDENTITY_EVIDENCE_EMPTY_TEXT,
+    actual: beforeEvidenceText,
+    ok: beforeEvidenceText === IDENTITY_EVIDENCE_EMPTY_TEXT,
+    target: 'dialog[open] dl.m01-detail-list dt:text-is("本人驗證依據") + dd',
+    region: beforeDetailsRegion,
+  });
 
-  const beforeFile = "S01.2.identity_unresolved-before.png";
-  await scrollAndCheck(ctx.page, dialog.locator("fieldset"), "merge-decision-fieldset", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  const decisionFieldset = dialog.locator("fieldset");
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.2.identity_unresolved-before.png",
+    label: "merge-decision-fieldset",
+    target: "dialog[open] fieldset",
+    locator: decisionFieldset,
+  });
+  const approveRadio = dialog.locator('input[value="approve"]');
+  const fieldsetText = await decisionFieldset.innerText();
+  recordDom(item, {
+    description: "缺少異人本人驗證依據時停用核准合併",
+    expected: "approve disabled + 聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據",
+    actual: `disabled=${await approveRadio.isDisabled()} | ${fieldsetText.slice(0, 160)}`,
+    ok: (await approveRadio.isDisabled()) && fieldsetText.includes("聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據"),
+    region: beforeRegion,
+  });
+
+  const hintPara = dialog.locator("p", { hasText: "相同電話或信箱僅是線索" }).first();
+  const hintRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.identity_unresolved-extra-before-hint.png",
+    label: "merge-contact-hint",
+    target: 'dialog[open] p:has-text("相同電話或信箱僅是線索")',
+    locator: hintPara,
+  });
+  const hintText = await hintPara.innerText();
+  recordDom(item, {
+    description: "合併抽屜提示相同電話或信箱僅是線索",
+    expected: "相同電話或信箱僅是線索",
+    actual: hintText,
+    ok: hintText.includes("相同電話或信箱僅是線索"),
+    region: hintRegion,
+  });
 
   await checkBox(dialog.locator('input[value="request_changes"]'), item, "radio:request_changes");
   await fillInput(dialog.locator('input[name="merge_reason"]'), item, "input:merge_reason", "仍無法確認本人");
@@ -1517,37 +2562,104 @@ async function s01_2_identity_unresolved(ctx, item, confirmDialogs) {
   await clickButton(ctx.page, item, "送出身分判定");
   const decideResp = await decidePostPromise;
   const decideJson = await decideResp.json();
-  const nextVersion = decideJson?.version ?? 2;
-  item.original_ids = { customer_id: dupB, registration_id: dupBRid, merge_case_id: caseId, version: nextVersion };
+  assignOriginalIdsWithVersion(
+    item,
+    { customer_id: dupB, registration_id: dupBRid, merge_case_id: caseId },
+    decideJson?.version,
+    "merge_decision.version",
+  );
 
   recordApi(item, "POST /customer-merges/{id}/decision returns 200", "200", String(decideResp.status()), decideResp.status() === 200);
-  recordApi(item, "POST /customer-merges/{id}/decision sends strong If-Match \"1\"", '"1"', decideResp.request().headers()["if-match"] ?? "missing", decideResp.request().headers()["if-match"] === '"1"');
+  recordApi(item, 'POST /customer-merges/{id}/decision sends strong If-Match "1"', '"1"', decideResp.request().headers()["if-match"] ?? "missing", decideResp.request().headers()["if-match"] === '"1"');
   const sentBody = JSON.parse(decideResp.request().postData() || "{}");
   recordApi(item, "decision=request_changes 未自動合併", "request_changes", String(sentBody.decision), sentBody.decision === "request_changes" && sentBody.reason_code === "仍無法確認本人");
   recordDialog(item, "確認視窗說明身分待釐清停止本次新承接", "身分待釐清，停止本次新承接", confirmDialogs.at(-1) ?? "", (confirmDialogs.at(-1) ?? "").includes("身分待釐清，停止本次新承接"));
 
   await switchIdentity(ctx.page, ctx.origin, "cms-operator", `/customers/${dupB}`);
   const dupBanner = ctx.page.locator('section[aria-label="身分疑似重複"]');
-  await dupBanner.waitFor({ state: "visible", timeout: 15000 });
+  const bannerRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.identity_unresolved-extra-after-banner.png",
+    label: "merge-unresolved-banner",
+    target: 'section[aria-label="身分疑似重複"]',
+    locator: dupBanner,
+  });
   const bannerText = await dupBanner.innerText();
-  recordDom(item, "判定後客戶 360 顯示身分待釐清，已停止本次新承接", "身分待釐清，已停止本次新承接", bannerText.slice(0, 140), bannerText.includes("身分待釐清，已停止本次新承接"));
+  recordDom(item, {
+    description: "判定後客戶 360 顯示身分待釐清，已停止本次新承接",
+    expected: "身分待釐清，已停止本次新承接",
+    actual: bannerText.slice(0, 140),
+    ok: bannerText.includes("身分待釐清，已停止本次新承接"),
+    region: bannerRegion,
+  });
+
+  const authSup = ctx.identities.byKey["cms-supervisor"].authorization;
+  const checkA = await fetchJson(ctx.origin, `/api/v1/customers/${dupA}/360`, { headers: { Authorization: authSup } });
+  const checkB = await fetchJson(ctx.origin, `/api/v1/customers/${dupB}/360`, { headers: { Authorization: authSup } });
+  recordApi(
+    item,
+    "兩筆客戶主檔皆未合併",
+    "status != merged",
+    `A=${checkA.body?.customer?.status}, B=${checkB.body?.customer?.status}`,
+    checkA.status === 200 && checkB.status === 200 && checkA.body?.customer?.status !== "merged" && checkB.body?.customer?.status !== "merged",
+  );
 
   await clickButton(ctx.page, item, `核對身分案 ${caseId}`);
   const opDialog = ctx.page.locator("dialog[open]");
   await opDialog.waitFor({ state: "visible", timeout: 15000 });
   await opDialog.getByText("身分待釐清，等待本人驗證依據", { exact: false }).waitFor({ state: "visible", timeout: 15000 });
-  const opDialogText = await opDialog.innerText();
+
+  const statementsTable = opDialog.locator("table", {
+    has: ctx.page.locator("caption", { hasText: "判定理由紀錄" }),
+  }).first();
+  const statementsRegion = await captureRegion(ctx, item, {
+    slot: "extra",
+    filename: "S01.2.identity_unresolved-extra-after-statements.png",
+    label: "merge-unresolved-statements",
+    target: 'dialog[open] table:has(caption:text("判定理由紀錄"))',
+    locator: statementsTable,
+  });
+  const statementsText = await statementsTable.innerText();
   const submitCount = await opDialog.getByRole("button", { name: "送出身分判定", exact: true }).count();
-  recordDom(item, "合併抽屜顯示身分待釐清與判定理由紀錄", "身分待釐清，等待本人驗證依據 / 仍無法確認本人", opDialogText.slice(0, 220), opDialogText.includes("身分待釐清，等待本人驗證依據") && opDialogText.includes("仍無法確認本人") && submitCount === 0);
+  recordDom(item, {
+    description: "判定理由紀錄顯示仍無法確認本人且不可再次送出身分判定",
+    expected: "仍無法確認本人 & submit=0",
+    actual: `${statementsText.slice(0, 160)} & submit=${submitCount}`,
+    ok: statementsText.includes("仍無法確認本人") && submitCount === 0,
+    region: statementsRegion,
+  });
 
-  const afterFile = "S01.2.identity_unresolved-after.png";
-  await scrollAndCheck(ctx.page, opDialog.locator("dl.m01-detail-list"), "merge-unresolved-details", afterFile, item.viewport_checks);
-  item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+  const opDetailList = opDialog.locator("dl.m01-detail-list");
+  const afterRegion = await captureRegion(ctx, item, {
+    slot: "after",
+    filename: "S01.2.identity_unresolved-after.png",
+    label: "merge-unresolved-details",
+    target: "dialog[open] dl.m01-detail-list",
+    locator: opDetailList,
+  });
+  const opStatusText = (await opDetailList.locator('dt:text-is("狀態") + dd').innerText()).trim();
+  recordDom(item, {
+    description: "合併抽屜狀態顯示身分待釐清，等待本人驗證依據",
+    expected: "身分待釐清，等待本人驗證依據",
+    actual: opStatusText,
+    ok: opStatusText.includes("身分待釐清，等待本人驗證依據"),
+    target: 'dialog[open] dl.m01-detail-list dt:text-is("狀態") + dd',
+    region: afterRegion,
+    throwOnFail: false,
+  });
 
-  const authSup = ctx.identities.byKey["cms-supervisor"].authorization;
-  const checkA = await fetchJson(ctx.origin, `/api/v1/customers/${dupA}/360`, { headers: { Authorization: authSup } });
-  const checkB = await fetchJson(ctx.origin, `/api/v1/customers/${dupB}/360`, { headers: { Authorization: authSup } });
-  recordApi(item, "兩筆客戶主檔皆未合併", "status != merged", `A=${checkA.body?.customer?.status}, B=${checkB.body?.customer?.status}`, checkA.status === 200 && checkB.status === 200 && checkA.body?.customer?.status !== "merged" && checkB.body?.customer?.status !== "merged");
+  // Strict assertion for the UX5-PROFILE product defect on pinned 8bc15462:
+  // after request_changes without added identity evidence, 本人驗證依據 must remain empty/hint-only.
+  const opEvidenceText = (await opDetailList.locator('dt:text-is("本人驗證依據") + dd').innerText()).trim();
+  recordDom(item, {
+    description: "判定為等待本人驗證依據且無人補件時，本人驗證依據欄不得顯示聯絡線索證據 ID",
+    expected: IDENTITY_EVIDENCE_EMPTY_TEXT,
+    actual: opEvidenceText,
+    ok: opEvidenceText === IDENTITY_EVIDENCE_EMPTY_TEXT,
+    target: 'dialog[open] dl.m01-detail-list dt:text-is("本人驗證依據") + dd',
+    region: afterRegion,
+    throwOnFail: true,
+  });
 }
 
 // ------------------------------------------------ S01.2.notification_pending
@@ -1557,7 +2669,7 @@ async function s01_2_notification_pending(ctx, item) {
     displayName: "合成通知待查客戶",
   });
   const rid = randomUUID();
-  await submitQuestionnaire(ctx, {
+  const regResp = await submitQuestionnaire(ctx, {
     proofRef: ctx.manifest.proofs.notif,
     registrationId: rid,
     customerId,
@@ -1578,9 +2690,22 @@ async function s01_2_notification_pending(ctx, item) {
   const reasonText = "請確認通知待查期限";
   await fillInput(dialog.locator('input[name="reason_code"]'), item, "input:reason_code", reasonText);
 
-  const beforeFile = "S01.2.notification_pending-before.png";
-  await scrollAndCheck(ctx.page, dialog.locator("h3#correction-title"), "notif-drawer-title", beforeFile, item.viewport_checks);
-  item.screenshots.before = await takeShot(ctx.page, ctx.output, beforeFile, ctx.images);
+  const drawerTitle = dialog.locator("h3#correction-title");
+  const beforeRegion = await captureRegion(ctx, item, {
+    slot: "before",
+    filename: "S01.2.notification_pending-before.png",
+    label: "notif-drawer-title",
+    target: "dialog[open] h3#correction-title",
+    locator: drawerTitle,
+  });
+  const drawerTitleText = await drawerTitle.innerText();
+  recordDom(item, {
+    description: "通知待查前抽屜標題為資料更正要求・待送出",
+    expected: "資料更正要求・待送出",
+    actual: drawerTitleText,
+    ok: drawerTitleText.includes("資料更正要求・待送出"),
+    region: beforeRegion,
+  });
 
   let notifReqId = null;
   await setCorrectionAdapterMode(ctx.providerControlDir, "timeout");
@@ -1600,7 +2725,12 @@ async function s01_2_notification_pending(ctx, item) {
     const corrJson = await corrResp.json();
     notifReqId = corrJson?.id;
     assert.ok(nonEmptyString(notifReqId), "notification_pending response missing id");
-    item.original_ids = { customer_id: customerId, registration_id: rid, correction_request_id: notifReqId, version: 1 };
+    assignOriginalIdsWithVersion(
+      item,
+      { customer_id: customerId, registration_id: rid, correction_request_id: notifReqId },
+      regResp?.version,
+      "registration.version",
+    );
 
     recordApi(item, "POST /correction-requests returns 202 (timeout mode)", "202", String(corrResp.status()), corrResp.status() === 202);
     recordApi(item, "POST /correction-requests sends strong If-Match", '"1"', corrResp.request().headers()["if-match"] ?? "missing", corrResp.request().headers()["if-match"] === '"1"');
@@ -1608,19 +2738,39 @@ async function s01_2_notification_pending(ctx, item) {
     recordApi(item, "POST /correction-requests payload valid", "horizon + 請確認通知待查期限", JSON.stringify(sentBody), Array.isArray(sentBody.requested_fields) && sentBody.requested_fields[0] === "horizon" && sentBody.reason_code === reasonText);
 
     const unknownPanel = ctx.page.locator('[data-state="unknown"]');
-    await unknownPanel.waitFor({ state: "visible", timeout: 15000 });
+    const afterRegion = await captureRegion(ctx, item, {
+      slot: "after",
+      filename: "S01.2.notification_pending-after.png",
+      label: "notification-pending-unknown-panel",
+      target: '[data-state="unknown"]',
+      locator: unknownPanel,
+    });
     const unknownText = await unknownPanel.innerText();
-    recordDom(item, "顯示通知結果待查面板與原請求 ID", `通知結果待查。請查詢原筆，核對網站回執。 / ${notifReqId}`, unknownText.slice(0, 220), unknownText.includes("通知結果待查。請查詢原筆，核對網站回執。") && unknownText.includes(notifReqId));
+    recordDom(item, {
+      description: "顯示通知結果待查面板與原請求 ID",
+      expected: `通知結果待查。請查詢原筆，核對網站回執。 / ${notifReqId}`,
+      actual: unknownText.slice(0, 220),
+      ok: unknownText.includes("通知結果待查。請查詢原筆，核對網站回執。") && unknownText.includes(notifReqId),
+      region: afterRegion,
+    });
 
     const corrSection = ctx.page.locator('section[aria-label="更正要求"]');
-    await corrSection.waitFor({ state: "visible", timeout: 15000 });
+    const corrSectionRegion = await captureRegion(ctx, item, {
+      slot: "extra",
+      filename: "S01.2.notification_pending-extra-corr-section.png",
+      label: "notification-pending-corr-section",
+      target: 'section[aria-label="更正要求"]',
+      locator: corrSection,
+    });
     const corrSectionText = await corrSection.innerText();
     const suppCount = await corrSection.getByRole("button", { name: "補充原更正要求", exact: true }).count();
-    recordDom(item, "通知待查期間禁止送出補充並顯示狀態", "通知結果待查 / 前一則通知確認送達前不能再送出補充。 / supp=0", `${corrSectionText.includes("通知結果待查")} / ${corrSectionText.includes("前一則通知確認送達前不能再送出補充。")} / supp=${suppCount}`, corrSectionText.includes("通知結果待查") && corrSectionText.includes("前一則通知確認送達前不能再送出補充。") && suppCount === 0);
-
-    const afterFile = "S01.2.notification_pending-after.png";
-    await scrollAndCheck(ctx.page, unknownPanel, "notification-pending-unknown-panel", afterFile, item.viewport_checks);
-    item.screenshots.after = await takeShot(ctx.page, ctx.output, afterFile, ctx.images);
+    recordDom(item, {
+      description: "通知待查期間禁止送出補充並顯示狀態",
+      expected: "通知結果待查 / 前一則通知確認送達前不能再送出補充。 / supp=0",
+      actual: `${corrSectionText.includes("通知結果待查")} / ${corrSectionText.includes("前一則通知確認送達前不能再送出補充。")} / supp=${suppCount}`,
+      ok: corrSectionText.includes("通知結果待查") && corrSectionText.includes("前一則通知確認送達前不能再送出補充。") && suppCount === 0,
+      region: corrSectionRegion,
+    });
   } finally {
     await setCorrectionAdapterMode(ctx.providerControlDir, null);
   }
@@ -1724,14 +2874,11 @@ async function runBrowser(config) {
       items,
       images,
     };
-    const errors = validateEvidenceBundle(bundle, config.scope);
-    if (errors.length) {
-      throw new Error(`self-validation failed: ${errors.join("; ")}`);
+    const { errors, exitCode } = finalizeAndWriteBundle(bundle, config.output, config.scope);
+    if (errors.length > 0) {
+      console.error(`self-validation failed: ${errors.join("; ")}`);
     }
-    writeJsonAtomic(join(resolve(config.output), "profile.json"), bundle);
-    if (items.some(i => i.status === "failed")) {
-      process.exitCode = 1;
-    }
+    process.exitCode = exitCode;
   } finally {
     await context.close();
     await browser.close();

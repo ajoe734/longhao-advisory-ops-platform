@@ -53,6 +53,7 @@ VALID_STATUSES = ("passed", "failed", "not_run")
 VALID_INTERACTION_TYPES = ("click", "fill", "select", "keyboard", "dialog_accept")
 VALID_DEFECT_CLASSES = ("product", "operation", "environment")
 WRITE_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
+FORBIDDEN_BROAD_TARGETS = frozenset({"main", "body", "html", "document"})
 CORRECTION_PROVIDER_MECHANISM = "tool_serve_correction_adapter_mode"
 CORRECTION_ADAPTER_NAME = "LocalLegendFlowCorrectionAdapter"
 ALLOWED_FAILURE_MODES = (None, "timeout", "unknown")
@@ -129,6 +130,12 @@ def _is_non_empty_str(value: object) -> bool:
     return isinstance(value, str) and value.strip() != ""
 
 
+def _is_broad_target(target: object) -> bool:
+    if not _is_non_empty_str(target):
+        return True
+    return str(target).strip().lower() in FORBIDDEN_BROAD_TARGETS
+
+
 def has_original_id(original_ids: dict[str, object]) -> bool:
     for key in ("customer_id", "registration_id"):
         if _is_non_empty_str(original_ids.get(key)):
@@ -159,7 +166,7 @@ def _validate_screenshot_ref(
     images: dict[str, str],
     referenced: set[str],
     folder: Path | None,
-) -> None:
+) -> tuple[str, str]:
     require(isinstance(ref, dict) and set(ref) == {"file", "sha256"}, f"invalid screenshot ref: {label}")
     name = ref["file"]
     digest = ref["sha256"]
@@ -173,17 +180,64 @@ def _validate_screenshot_ref(
         check_png_bytes(raw, name)
         actual = sha256_hex(raw)
         require(actual == digest, f"screenshot digest mismatch on disk for {name}: expected {digest}, got {actual}")
+    return name, digest
 
 
-def _validate_viewport_check(check: object, label: str, images: dict[str, str]) -> None:
+def _validate_viewport_check(
+    check: object,
+    label: str,
+    images: dict[str, str],
+    dom_assertion_ids: set[str],
+    item_shot_files: dict[str, str],
+    strict_ownership: bool,
+) -> None:
     require(isinstance(check, dict), f"{label}: viewport check must be object")
+    vc_id = check.get("id")
+    require(_is_non_empty_str(vc_id), f"{label}: viewport check missing id")
     require(_is_non_empty_str(check.get("label")), f"{label}: viewport check missing label")
+    target = check.get("target")
+    require(_is_non_empty_str(target), f"{label}: viewport check missing target")
+    if strict_ownership:
+        require(not _is_broad_target(target), f"{label}: viewport check target too broad ({target})")
     require(check.get("in_viewport") is True, f"{label}: element not in viewport ({check.get('label')})")
     shot = check.get("screenshot")
     require(
         isinstance(shot, str) and SAFE_IMAGE_NAME.fullmatch(shot) and shot in images,
         f"{label}: screenshot ref invalid or missing from images: {shot}",
     )
+    shot_sha = check.get("screenshot_sha256")
+    require(
+        isinstance(shot_sha, str) and HEX64.fullmatch(shot_sha),
+        f"{label}: viewport check missing valid screenshot_sha256 ({check.get('label')})",
+    )
+    require(
+        images[shot] == shot_sha,
+        f"{label}: viewport check screenshot digest mismatch ({shot})",
+    )
+    if strict_ownership:
+        require(
+            shot in item_shot_files,
+            f"{label}: viewport check screenshot {shot} does not belong to this item",
+        )
+        require(
+            item_shot_files[shot] == shot_sha,
+            f"{label}: viewport check screenshot_sha256 mismatch for {shot}",
+        )
+    assertion_ids = check.get("assertion_ids")
+    require(
+        isinstance(assertion_ids, list) and len(assertion_ids) > 0,
+        f"{label}: viewport check {vc_id} missing assertion_ids",
+    )
+    seen_ids: set[str] = set()
+    for aid in assertion_ids:
+        require(_is_non_empty_str(aid), f"{label}: viewport check {vc_id} contains invalid assertion id")
+        require(aid not in seen_ids, f"{label}: viewport check {vc_id} contains duplicate assertion id {aid}")
+        seen_ids.add(aid)
+        if strict_ownership:
+            require(
+                aid in dom_assertion_ids,
+                f"{label}: viewport check {vc_id} references unknown DOM assertion {aid}",
+            )
     vp = check.get("viewport")
     require(vp == VIEWPORT, f"{label}: viewport check must be 1440x900, got {vp}")
     box = check.get("box")
@@ -197,6 +251,52 @@ def _validate_viewport_check(check: object, label: str, images: dict[str, str]) 
         x >= -1 and y >= -1 and x + w <= VIEWPORT["width"] + 1 and y + h <= VIEWPORT["height"] + 1,
         f"{label}: bounding box outside 1440x900 viewport: {box}",
     )
+
+
+def _validate_dom_assertion_linkage(
+    item_id: str,
+    assertion: dict[str, object],
+    vc_by_id: dict[str, dict[str, object]],
+    item_shot_files: dict[str, str],
+    images: dict[str, str],
+) -> None:
+    aid = str(assertion["id"])
+    target = assertion.get("target")
+    require(_is_non_empty_str(target), f"{item_id}: DOM assertion {aid} missing target")
+    require(not _is_broad_target(target), f"{item_id}: DOM assertion {aid} target too broad ({target})")
+    vc_id = assertion.get("viewport_check_id")
+    require(_is_non_empty_str(vc_id), f"{item_id}: DOM assertion {aid} missing viewport_check_id")
+    vc = vc_by_id.get(str(vc_id))
+    require(vc is not None, f"{item_id}: DOM assertion {aid} references missing viewport_check_id {vc_id}")
+    vc_aids = vc.get("assertion_ids")
+    require(
+        isinstance(vc_aids, list) and aid in vc_aids,
+        f"{item_id}: viewport check {vc_id} does not list assertion {aid} in assertion_ids",
+    )
+    ref = assertion.get("screenshot")
+    require(isinstance(ref, dict) and set(ref) == {"file", "sha256"}, f"{item_id}: DOM assertion {aid} missing screenshot ref")
+    name = ref["file"]
+    digest = ref["sha256"]
+    require(isinstance(name, str) and SAFE_IMAGE_NAME.fullmatch(name), f"{item_id}: DOM assertion {aid} has unsafe screenshot file name")
+    require(isinstance(digest, str) and HEX64.fullmatch(digest), f"{item_id}: DOM assertion {aid} has invalid screenshot sha256")
+    require(
+        name == vc.get("screenshot"),
+        f"{item_id}: DOM assertion {aid} screenshot mismatch with viewport check {vc_id} ({name} != {vc.get('screenshot')})",
+    )
+    require(
+        digest == vc.get("screenshot_sha256"),
+        f"{item_id}: DOM assertion {aid} screenshot_sha256 mismatch with viewport check {vc_id}",
+    )
+    require(name in item_shot_files, f"{item_id}: DOM assertion {aid} screenshot {name} missing from item screenshots")
+    require(
+        item_shot_files[name] == digest,
+        f"{item_id}: DOM assertion {aid} screenshot digest mismatch with item screenshots ({name})",
+    )
+    if name in images:
+        require(
+            images[name] == digest,
+            f"{item_id}: DOM assertion {aid} screenshot digest mismatch in images map ({name})",
+        )
 
 
 def _validate_synthetic_provider_trigger(trigger: object, item_id: str) -> None:
@@ -249,16 +349,23 @@ def validate_item_record(
 
     assertions = item.get("assertions")
     require(isinstance(assertions, list), f"{item_id}: assertions must be list")
+    assertion_ids: set[str] = set()
+    dom_assertions: list[dict[str, object]] = []
+    dom_assertion_ids: set[str] = set()
     for a in assertions:
         require(isinstance(a, dict), f"{item_id}: assertion must be object")
         require(a.get("source") in ("dom", "api", "dialog"), f"{item_id}: invalid assertion source {a.get('source')}")
         require(_is_non_empty_str(a.get("description")), f"{item_id}: assertion missing description")
         require(isinstance(a.get("passed"), bool), f"{item_id}: assertion passed must be boolean")
-
-    viewport_checks = item.get("viewport_checks")
-    require(isinstance(viewport_checks, list), f"{item_id}: viewport_checks must be list")
-    for vc in viewport_checks:
-        _validate_viewport_check(vc, item_id, images)
+        aid = a.get("id")
+        require(_is_non_empty_str(aid), f"{item_id}: assertion missing id")
+        require(aid not in assertion_ids, f"{item_id}: duplicate assertion id {aid}")
+        assertion_ids.add(str(aid))
+        if a["source"] == "dom":
+            dom_assertions.append(a)
+            dom_assertion_ids.add(str(aid))
+        if a.get("screenshot") is not None:
+            _validate_screenshot_ref(a["screenshot"], f"{item_id}.assertion[{aid}].screenshot", images, referenced, folder)
 
     http_responses = item.get("http_responses")
     require(isinstance(http_responses, list), f"{item_id}: http_responses must be list")
@@ -267,19 +374,6 @@ def validate_item_record(
         require(_is_non_empty_str(resp.get("method")), f"{item_id}: http_response missing method")
         require(_is_non_empty_str(resp.get("path")), f"{item_id}: http_response missing path")
         require(type(resp.get("status")) is int, f"{item_id}: http_response status must be int")
-        method = str(resp["method"]).upper()
-        path = str(resp["path"])
-        if method in WRITE_METHODS:
-            require(
-                isinstance(resp.get("request_body"), dict),
-                f"{item_id}: UI write {method} {path} must record request_body object",
-            )
-            if is_versioned_write_path(path):
-                if_match = resp.get("if_match")
-                require(
-                    isinstance(if_match, str) and IF_MATCH_RE.fullmatch(if_match) is not None,
-                    f"{item_id}: versioned UI write {method} {path} must record strong If-Match ETag",
-                )
 
     original_ids = item.get("original_ids")
     require(isinstance(original_ids, dict), f"{item_id}: original_ids must be object")
@@ -289,19 +383,32 @@ def validate_item_record(
 
     shots = item.get("screenshots")
     require(isinstance(shots, dict), f"{item_id}: screenshots must be object")
+    item_shot_files: dict[str, str] = {}
     for slot in ("before", "after", "failure"):
         val = shots.get(slot)
         if val is not None:
-            _validate_screenshot_ref(val, f"{item_id}.{slot}", images, referenced, folder)
+            name, digest = _validate_screenshot_ref(val, f"{item_id}.{slot}", images, referenced, folder)
+            item_shot_files[name] = digest
     extras = shots.get("extra", [])
     require(isinstance(extras, list), f"{item_id}: screenshots.extra must be list")
     for idx, extra in enumerate(extras):
-        _validate_screenshot_ref(extra, f"{item_id}.extra[{idx}]", images, referenced, folder)
+        name, digest = _validate_screenshot_ref(extra, f"{item_id}.extra[{idx}]", images, referenced, folder)
+        item_shot_files[name] = digest
+
+    viewport_checks = item.get("viewport_checks")
+    require(isinstance(viewport_checks, list), f"{item_id}: viewport_checks must be list")
+    strict_ownership = status == "passed"
+    vc_by_id: dict[str, dict[str, object]] = {}
+    for vc in viewport_checks:
+        _validate_viewport_check(vc, item_id, images, dom_assertion_ids, item_shot_files, strict_ownership)
+        vc_id = str(vc["id"])
+        require(vc_id not in vc_by_id, f"{item_id}: duplicate viewport check id {vc_id}")
+        vc_by_id[vc_id] = vc
 
     if status == "passed":
         require(len(roles_used) > 0, f"{item_id}: passed requires non-empty roles_used")
         require(
-            any(a["source"] == "dom" and a["passed"] is True for a in assertions),
+            any(a["passed"] is True for a in dom_assertions),
             f"{item_id}: passed requires at least one passing DOM assertion (API-only passed forbidden)",
         )
         require(
@@ -309,6 +416,8 @@ def validate_item_record(
             f"{item_id}: passed cannot contain failed assertions",
         )
         require(len(viewport_checks) > 0, f"{item_id}: passed requires viewport_checks")
+        for a in dom_assertions:
+            _validate_dom_assertion_linkage(item_id, a, vc_by_id, item_shot_files, images)
         require(len(http_responses) > 0, f"{item_id}: passed requires http_responses")
         require(
             has_original_id(original_ids),
@@ -326,17 +435,28 @@ def validate_item_record(
             method = str(resp["method"]).upper()
             path = str(resp["path"])
             code = resp["status"]
-            if method in WRITE_METHODS and code >= 400:
-                is_expected_stale = (
-                    item_id == "S01.1.version_updated"
-                    and method == "POST"
-                    and path.split("?", 1)[0].endswith("/reviews")
-                    and code == 412
-                )
+            if method in WRITE_METHODS:
                 require(
-                    is_expected_stale,
-                    f"{item_id}: passed cannot have unexpected write failure {method} {path} -> {code}",
+                    isinstance(resp.get("request_body"), dict),
+                    f"{item_id}: UI write {method} {path} must record request_body object",
                 )
+                if is_versioned_write_path(path):
+                    if_match = resp.get("if_match")
+                    require(
+                        isinstance(if_match, str) and IF_MATCH_RE.fullmatch(if_match) is not None,
+                        f"{item_id}: versioned UI write {method} {path} must record strong If-Match ETag",
+                    )
+                if code >= 400:
+                    is_expected_stale = (
+                        item_id == "S01.1.version_updated"
+                        and method == "POST"
+                        and path.split("?", 1)[0].endswith("/reviews")
+                        and code == 412
+                    )
+                    require(
+                        is_expected_stale,
+                        f"{item_id}: passed cannot have unexpected write failure {method} {path} -> {code}",
+                    )
         if item_id in CORRECTION_REQUEST_ITEMS:
             corr_writes = [
                 r for r in http_responses
@@ -401,6 +521,9 @@ def validate_item_record(
             isinstance(prereqs, list) and len(prereqs) > 0 and all(_is_non_empty_str(p) for p in prereqs),
             f"{item_id}: not_run requires non-empty missing_prerequisites",
         )
+        for a in dom_assertions:
+            if a["passed"] is True:
+                _validate_dom_assertion_linkage(item_id, a, vc_by_id, item_shot_files, images)
 
 
 def verify_receipt(
@@ -985,6 +1108,96 @@ def verify_git_checkout(repo_dir: Path, expected_sha: str, label: str, *, requir
     return head
 
 
+def build_and_write_receipt(
+    output: Path,
+    *,
+    verified_product_sha: str,
+    verified_tool_sha: str,
+    scope: str,
+    run_id: str,
+    attempt: str,
+    fixture_session_id: str,
+    started_at: str,
+    commands: dict[str, int],
+) -> tuple[str, dict[str, object], dict[str, int]]:
+    profile_path = output / "profile.json"
+    require(profile_path.is_file(), f"profile.json missing (driver exit {commands.get('driver')})")
+    profile_raw = check_regular_file(profile_path, "profile.json")
+    profile_sha = sha256_hex(profile_raw)
+    profile = decode_json(profile_raw)
+    require(isinstance(profile, dict), "profile.json must be object")
+
+    images: dict[str, str] = {}
+    for entry in sorted(output.iterdir()):
+        if entry.suffix.lower() == ".png":
+            raw = check_regular_file(entry, entry.name)
+            check_png_bytes(raw, entry.name)
+            images[entry.name] = sha256_hex(raw)
+
+    counts = {"total": 0, "passed": 0, "failed": 0, "not_run": 0}
+    items_summary: list[dict[str, object]] = []
+    for item in profile.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status")
+        counts["total"] += 1
+        if status in counts and status != "total":
+            counts[str(status)] += 1
+        shots = item.get("screenshots") if isinstance(item.get("screenshots"), dict) else {}
+        summary_entry: dict[str, object] = {
+            "id": item.get("id"),
+            "status": status,
+            "roles_used": item.get("roles_used", []),
+            "http_statuses": [
+                f"{r.get('method')} {r.get('path')} -> {r.get('status')}"
+                for r in item.get("http_responses", [])
+                if isinstance(r, dict)
+            ],
+            "screenshots": [
+                ref["file"]
+                for slot in ("before", "after", "failure")
+                for ref in ([shots.get(slot)] if isinstance(shots.get(slot), dict) and "file" in shots.get(slot) else [])
+            ] + [
+                ref["file"]
+                for ref in (shots.get("extra") if isinstance(shots.get("extra"), list) else [])
+                if isinstance(ref, dict) and "file" in ref
+            ],
+        }
+        if item.get("synthetic_provider_trigger") is not None:
+            summary_entry["synthetic_provider_trigger"] = item["synthetic_provider_trigger"]
+        if item.get("first_failure_assertion") is not None:
+            summary_entry["first_failure_assertion"] = item["first_failure_assertion"]
+        if item.get("not_run_reason") is not None:
+            summary_entry["not_run_reason"] = item["not_run_reason"]
+        items_summary.append(summary_entry)
+
+    receipt: dict[str, object] = {
+        "schema": SCHEMA,
+        "product_sha": verified_product_sha,
+        "tool_sha": verified_tool_sha,
+        "scope": scope,
+        "run_id": run_id,
+        "attempt": str(attempt),
+        "fixture_session_id": fixture_session_id,
+        "tenant_id": EXPECTED_TENANT_ID,
+        "started_at": started_at,
+        "finished_at": now_utc(),
+        "platform": platform.platform(),
+        "browser": profile.get("browser"),
+        "commands": commands,
+        "profile_file": "profile.json",
+        "profile_sha256": profile_sha,
+        "images": images,
+        "counts": counts,
+        "items_summary": items_summary,
+        "visual_review_required": True,
+        "acceptance": "pending",
+    }
+    receipt_raw = write_json(output / "receipt.json", receipt)
+    receipt_sha = sha256_hex(receipt_raw)
+    return receipt_sha, receipt, counts
+
+
 def collect(args: argparse.Namespace) -> int:
     require(sys.platform == "win32", "hosted Windows Edge collection requires win32")
     require(args.scope in SCOPES, f"unknown scope: {args.scope}")
@@ -1056,81 +1269,36 @@ def collect(args: argparse.Namespace) -> int:
         )
         commands["driver"] = proc.returncode
 
-    profile_path = output / "profile.json"
-    require(profile_path.is_file(), f"profile.json missing (driver exit {commands.get('driver')})")
-    profile_raw = check_regular_file(profile_path, "profile.json")
-    profile_sha = sha256_hex(profile_raw)
-    profile = decode_json(profile_raw)
-    require(isinstance(profile, dict), "profile.json must be object")
-
-    images: dict[str, str] = {}
-    for entry in sorted(output.iterdir()):
-        if entry.suffix.lower() == ".png":
-            raw = check_regular_file(entry, entry.name)
-            check_png_bytes(raw, entry.name)
-            images[entry.name] = sha256_hex(raw)
-
-    counts = {"total": 0, "passed": 0, "failed": 0, "not_run": 0}
-    items_summary: list[dict[str, object]] = []
-    for item in profile.get("items", []):
-        counts["total"] += 1
-        counts[item["status"]] += 1
-        summary_entry: dict[str, object] = {
-            "id": item["id"],
-            "status": item["status"],
-            "roles_used": item.get("roles_used", []),
-            "http_statuses": [
-                f"{r['method']} {r['path']} -> {r['status']}" for r in item.get("http_responses", [])
-            ],
-            "screenshots": [
-                ref["file"]
-                for slot in ("before", "after", "failure")
-                for ref in ([item.get("screenshots", {}).get(slot)] if item.get("screenshots", {}).get(slot) else [])
-            ] + [ref["file"] for ref in item.get("screenshots", {}).get("extra", [])],
-        }
-        if item.get("synthetic_provider_trigger") is not None:
-            summary_entry["synthetic_provider_trigger"] = item["synthetic_provider_trigger"]
-        if item.get("first_failure_assertion") is not None:
-            summary_entry["first_failure_assertion"] = item["first_failure_assertion"]
-        if item.get("not_run_reason") is not None:
-            summary_entry["not_run_reason"] = item["not_run_reason"]
-        items_summary.append(summary_entry)
-
-    receipt = {
-        "schema": SCHEMA,
-        "product_sha": verified_product_sha,
-        "tool_sha": verified_tool_sha,
-        "scope": args.scope,
-        "run_id": args.run_id,
-        "attempt": str(args.attempt),
-        "fixture_session_id": fixture_session_id,
-        "tenant_id": EXPECTED_TENANT_ID,
-        "started_at": started_at,
-        "finished_at": now_utc(),
-        "platform": platform.platform(),
-        "browser": profile.get("browser"),
-        "commands": commands,
-        "profile_file": "profile.json",
-        "profile_sha256": profile_sha,
-        "images": images,
-        "counts": counts,
-        "items_summary": items_summary,
-        "visual_review_required": True,
-        "acceptance": "pending",
-    }
-    receipt_raw = write_json(output / "receipt.json", receipt)
-    receipt_sha = sha256_hex(receipt_raw)
-    print(f"Profile Receipt SHA-256 {receipt_sha}", flush=True)
-    summary = verify_receipt(
+    receipt_sha, _receipt, counts = build_and_write_receipt(
         output,
-        verified_product_sha,
-        verified_tool_sha,
-        args.scope,
-        receipt_sha,
-        allow_item_failures=True,
+        verified_product_sha=verified_product_sha,
+        verified_tool_sha=verified_tool_sha,
+        scope=args.scope,
+        run_id=args.run_id,
+        attempt=str(args.attempt),
+        fixture_session_id=fixture_session_id,
+        started_at=started_at,
+        commands=commands,
     )
-    print(json.dumps(summary, ensure_ascii=False), flush=True)
-    return 1 if counts["failed"] > 0 or commands.get("driver") not in (0, 1) else 0
+    print(f"Profile Receipt SHA-256 {receipt_sha}", flush=True)
+    try:
+        summary = verify_receipt(
+            output,
+            verified_product_sha,
+            verified_tool_sha,
+            args.scope,
+            receipt_sha,
+            allow_item_failures=True,
+        )
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 2
+    if counts["failed"] > 0 or commands.get("driver") == 1:
+        return 1
+    if commands.get("driver") not in (0, 1):
+        return 2
+    return 0
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
