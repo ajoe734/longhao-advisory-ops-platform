@@ -217,3 +217,20 @@ python3 -c "from pglast import parse_sql; print(len(parse_sql(open('database/pro
 
 - dc113f1645164ee181614930a4afaf605ca6a90a 的 CRM 非畫面 178 passed、1 deselected，立即終止 QA 1 passed、18 deselected。終止通知三項在 de0aca96 的測試內容上 3 passed、38 deselected。各退出 0。
 - 合併時只在 OpenAPI 與 schema-index 出現衝突。從合併後的 `api/build_contracts.py` 重新產生，兩父提交 schema 名稱與 operation ID 的聯集均無遺失。parity 與 validate 各退出 0，共 536 schemas、281 operations、74 events，正例 513、負例 533。pglast 解析 15 個敘述，退出 0。未套用 migration。
+
+### Codex2 交審前結果
+
+產品與測試最後修改於 `dc113f1645164ee181614930a4afaf605ca6a90a`。其後的 `af44819fddc07941eead4f36080ed0bc0698350d` 與交審提交只更新本文件。完整候選 SHA 見 PR 與任務交接。
+
+| 核對範圍 | 執行版本與結果 |
+|---|---|
+| S11.1–S11.3 正式 App 與行程內 API | 上列 Node 命令在 71f3011db5807cea3543d27cf1246e828076a420 啟動，12 passed，0 failed，0 skipped。後續 dc113f16 改動限於待辦掃描與其回歸。沒有瀏覽器版面證據。 |
+| v4 CRM、v5 機會及例外 | 上列 QA 合跑初次 44 passed、1 failed，F-E04 在排程前實際為 effective。依 SUBSCRIPTION 分開驗證登記、截止與排程後，af44819f 重跑 45 passed，0 failed，0 skipped。含五個 test_gap 案例，僅證明 D-E03、E-E03、F-E01、F-E02、F-E04 的跨模組缺口仍在，見[例外表](../../diagnostics/ux5-opportunity-subflow-exceptions.md)。 |
+| 歸屬與分析 | 三模組合跑自 0cd19abf 期間啟動，紀錄中止於 65%，沒有退出碼，不計通過。af44819f 另跑下列受影響兩檔，退出 0，28 passed、21 xfailed、0 failed、0 skipped。分析的嚴格預期失敗仍待處理。 |
+| 契約與 SQL | af44819f 重跑上述 parity、validate、pglast 均退出 0，數量與上列相同。git diff --check origin/dev...HEAD 退出 0。未執行提案 SQL。 |
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
+```
+
+本 VM 禁止啟動預覽與瀏覽器測試服務。1440×900 繁中畫面、正式資料庫行為、同版 CI 及合併後兩項驗收均未在本機認定通過。
