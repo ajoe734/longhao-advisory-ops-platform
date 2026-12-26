@@ -95,6 +95,11 @@ def due(row: Mapping[str, Any], now: datetime) -> bool:
     return row.get("effective_from") is None or datetime.fromisoformat(row["effective_from"]) <= now
 
 
+def missing_change_source(row: Mapping[str, Any]) -> bool:
+    """A structured assessment cannot opt out of the impact checks by dropping its source."""
+    return row.get("change_source") is None and any(name in row for name in ("applies", "impacts", "effective_from"))
+
+
 def transition_required(versions: list[dict], row: Mapping[str, Any]) -> bool:
     """A document that was ever in force has contracts or cases that must keep a stated version."""
     return row.get("applies") is not False and any(

@@ -159,7 +159,7 @@ const problems: Record<string, string> = {
   COMPLIANCE_ACTIVITY_EVIDENCE_MISSING: "活動現場的使用未登錄場次與講者，不能確認。",
   COMPLIANCE_CONVERSION_COUNT_INVALID: "轉換數不得超過有效機會數。",
   COMPLIANCE_FILING_RECEIPT_NOT_EXPECTED: "判斷為無須申報時，不應附申報回執。",
-  COMPLIANCE_CHANGE_SOURCE_REQUIRED: "判斷為不適用時，須指定變更來源。",
+  COMPLIANCE_CHANGE_SOURCE_REQUIRED: "適用結論、逐項影響或生效時間缺少變更來源，請補正後重新送審。",
   COMPLIANCE_POLICY_EVIDENCE_REQUIRED: "請至少補一項生效前置附件。",
   COMPLIANCE_POLICY_PREREQUISITE_ALREADY_PRESENT: "此項前置已有附件，原附件不會被取代。",
   COMPLIANCE_REVIEW_IN_PROGRESS: "目前版本仍在覆核，不能另立新版。",

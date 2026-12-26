@@ -814,6 +814,27 @@ def test_a_change_that_does_not_apply_keeps_its_reason_and_the_version_in_force(
     assert ruled["change_source"] == SOURCE and ruled["decision"]["reason"] == "合成確認不適用"
 
 
+def test_structured_assessment_cannot_drop_its_source_to_skip_impacts(desk, monkeypatch):
+    body = policy(desk, "contract")
+    for extra in ({"impacts": IMPACTS[:1]}, {"applies": True}, {"effective_from": stamp(NOW)}):
+        refuse(desk, "/policies/versions", {**body, **extra}, REVIEWER, 1, 422, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
+
+    # Seed a previously accepted incomplete submission. All decisions use the current checks.
+    old = {**body, "impacts": IMPACTS[:1]}
+    with monkeypatch.context() as before:
+        before.setattr(service.policy, "missing_change_source", lambda row: False)
+        submitted, key = propose(desk, board_of(desk), old)
+    row = versions(submitted)[0]
+    decision = ruling(desk, row, "approve", "合成核定", SUPERVISOR, service_scope=SCOPE, document="contract")
+    refuse(desk, "/policies/decisions", decision, SUPERVISOR, submitted["version"], 409, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
+    board = judged(desk, submitted, "contract", "return")[0]
+    board, _ = propose(desk, board, {**body, "change_source": SOURCE, "impacts": IMPACTS})
+    final = judged(desk, board, "contract", "approve")[0]
+    assert [item["state"] for item in versions(final)] == ["returned", "approved"]
+    assert final["open_items"] == []
+    original(desk, PROPOSE, TENANT, 0, old, REVIEWER, submitted, key)
+
+
 def test_named_impacts_and_the_effective_date_both_hold_a_version_back(desk, monkeypatch):
     start = NOW + timedelta(days=10)
     body = {**policy(desk, "contract"), "change_source": SOURCE, "effective_from": stamp(start)}

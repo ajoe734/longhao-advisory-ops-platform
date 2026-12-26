@@ -862,7 +862,8 @@ class ComplianceService:
             actions.append(SUPPLEMENT)
         now = utc_now()
         if REVIEW & actor.roles and any(
-            policy.prerequisites_complete(row) and policy.due(row, now) and str(actor.actor_id) not in _preparers(row)
+            not policy.missing_change_source(row) and policy.prerequisites_complete(row)
+            and policy.due(row, now) and str(actor.actor_id) not in _preparers(row)
             for _line, row in waiting
         ):
             actions.append(ACTIVATE)
@@ -1198,7 +1199,7 @@ class ComplianceService:
         versions = line["versions"]
         if versions and versions[-1]["state"] == "submitted":
             raise PlatformError(409, "COMPLIANCE_REVIEW_IN_PROGRESS")
-        if body.get("applies") is False and "change_source" not in body:
+        if policy.missing_change_source(body):
             raise PlatformError(422, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
         areas = [item["area"] for item in body.get("impacts", ())]
         if len(areas) != len(set(areas)):
@@ -1231,6 +1232,8 @@ class ComplianceService:
             raise PlatformError(409, "COMPLIANCE_SUBMITTED_VERSION_REQUIRED")
         decision = cmd.payload["decision"]
         if decision == "approve":
+            if policy.missing_change_source(row):
+                raise PlatformError(409, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
             # A missing transition is a fault of the assessment. It goes back to its author.
             gaps = policy.assessment_gaps(versions, row)
             if gaps:
@@ -1293,6 +1296,8 @@ class ComplianceService:
         versions, row = self._pending(state, cmd)
         if str(actor.actor_id) in _preparers(row):
             raise PlatformError(403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED")
+        if policy.missing_change_source(row):
+            raise PlatformError(409, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
         if not policy.prerequisites_complete(row):
             raise PlatformError(409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
         if not policy.due(row, utc_now()):

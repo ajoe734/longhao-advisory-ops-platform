@@ -482,6 +482,8 @@ test("a half-filled group is refused before anything is sent, and the rest of th
   await owner.seen("規則影響的判斷、文件與說明須一併填寫");
   await owner.submit(propose, { rule_reference: "UC-18", existing_contracts: "合成舊約", in_flight_cases: "" });
   await owner.seen("舊契約與在途案件的適用版本須一併填寫");
+  await owner.submit(propose, { source_type: "", source_ref: "", in_flight_cases: "合成在途案件" });
+  await owner.seen("請先指定變更來源與來源識別碼");
   assert.deepEqual(owner.writes, []);
 });
 

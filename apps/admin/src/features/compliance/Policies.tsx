@@ -2,7 +2,7 @@ import {
   areas, changeSources, ComplianceApi, documents, services, states, target, type Evidence, type PolicyBoard, type PolicyLine, type PolicyVersion,
 } from "./api";
 import {
-  ActionForm, Asset, Choices, DecisionRecord, Notes, Text, When, leaveEditors, moment, sameEvidence, together, useCommands, value, type Commands,
+  ActionForm, Asset, Choices, DecisionRecord, Incomplete, Notes, Text, When, leaveEditors, moment, sameEvidence, together, useCommands, value, type Commands,
 } from "./forms";
 
 const roleNames: Record<string, string> = {
@@ -15,6 +15,8 @@ const missing: Record<string, string> = {
 const owed = (code: string) => missing[code]
   ?? `${areas[code.replace("impact:", "") as keyof typeof areas] ?? code}影響尚未判斷`;
 const matches = (saved: Evidence | null, sent: Evidence | null) => sent ? !!saved && sameEvidence(saved, sent) : saved === null;
+const missingSource = (row: PolicyVersion) => !row.change_source
+  && (row.applies !== undefined || !!row.impacts || !!row.effective_from);
 
 function VersionSummary({ row }: { row: PolicyVersion }) {
   return <>
@@ -62,7 +64,7 @@ function DocumentLine({ commands, board, line, actorId }: {
     && owing(view).some(item => ["training_evidence", "filing_receipt"].includes(item.code));
   const canActivate = (view: PolicyBoard) => {
     const row = pending(view);
-    return !!row && view.allowed_actions.includes("activate_compliance_policy") && !!view.open_items && !owing(view).length
+    return !!row && !missingSource(row) && view.allowed_actions.includes("activate_compliance_policy") && !!view.open_items && !owing(view).length
       && ![row.created_by, ...(row.supplements ?? []).map(item => item.actor_id)].some(id => id === actorId);
   };
   const canDecide = (view: PolicyBoard) => {
@@ -85,6 +87,8 @@ function DocumentLine({ commands, board, line, actorId }: {
       <dt>責任職務</dt><dd>{roleNames[line.responsible_role] ?? line.responsible_role}</dd></dl>
     {latest?.state === "pending_effective" && <p role="status">v{latest.revision} 已核定但尚未生效。{
       current ? "現行版本繼續適用。" : "目前沒有適用版本。"}</p>}
+    {latest && missingSource(latest) && ["submitted", "pending_effective"].includes(latest.state) &&
+      <p role="alert">缺少變更來源，請{latest.state === "submitted" ? "退回補正" : "另立新版"}後重新送審。</p>}
     {open.length > 0 && <section aria-label="前置未完成"><h5>前置未完成</h5><ul>{open.map(item => <li key={item.code}>
       v{item.revision} 缺 {owed(item.code)} · 責任 {roleNames[item.responsible_role] ?? item.responsible_role}</li>)}</ul></section>}
     {line.versions.slice().reverse().map((row) => <details key={row.revision} open={row === latest || undefined}>
@@ -180,7 +184,8 @@ function DocumentLine({ commands, board, line, actorId }: {
               && record.reason === body.reason && sameEvidence(record.evidence, evidence);
           } };
       }}>
-        <Choices name="decision" label="覆核結果" options={{ return: "退回補正", approve: "合成核准" }} />
+        <Choices name="decision" label="覆核結果" options={missingSource(latest)
+          ? { return: "退回補正" } : { return: "退回補正", approve: "合成核准" }} />
         <Notes name="reason" label="決定依據或補正要求" />
         <Notes name="evidence" label="合成覆核證據" />
       </ActionForm>}
@@ -265,10 +270,13 @@ function assessment(data: FormData) {
     return together(`${areas[area]}影響的判斷、文件與說明須一併填寫`, affected, reference, detail) ? [{ area, affected: affected === "yes", reference, detail }] : [];
   });
   const existing_contracts = value(data, "existing_contracts"), in_flight_cases = value(data, "in_flight_cases");
+  const effective_from = moment(data, "effective_from");
+  if (!change_source && (!applies || impacts.length || effective_from)) {
+    throw new Incomplete("請先指定變更來源與來源識別碼");
+  }
   return {
-    change_source, impacts: impacts.length ? impacts : undefined, effective_from: moment(data, "effective_from"),
-    // The server refuses "does not apply" without a source, instead of dropping the answer here.
-    applies: change_source || !applies ? applies : undefined,
+    change_source, impacts: impacts.length ? impacts : undefined, effective_from,
+    applies: change_source ? applies : undefined,
     transition: together("舊契約與在途案件的適用版本須一併填寫", existing_contracts, in_flight_cases)
       ? { existing_contracts, in_flight_cases } : undefined,
   };
