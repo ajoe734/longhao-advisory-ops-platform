@@ -207,11 +207,16 @@ class M09EventConsumer:
             return "contract_termination_recorded"
 
         if event_type == "entitlement.changed":
+            previous = state.entitlements.get((tenant_id, payload["entitlement_id"]))
             state.entitlements[(tenant_id, payload["entitlement_id"])] = EntitlementProjection(
                 tenant_id=tenant_id, entitlement_id=payload["entitlement_id"], customer_id=payload["customer_id"],
                 contract_id=payload["contract_id"], state=payload["state"], decision_id=payload["decision_id"],
                 valid_until=self._time(payload["valid_until"]), updated_at=utc_now(),
             )
+            if (previous and previous.state == "suspended" and payload["state"] == "active"
+                    and previous.customer_id == payload["customer_id"] and previous.contract_id == payload["contract_id"]):
+                self.service.resume_held(state, tenant_id, payload["entitlement_id"],
+                                         envelope["correlation_id"], envelope["event_id"])
             return "entitlement_projection_updated"
 
         if event_type == "report.signature_revoked":

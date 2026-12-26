@@ -207,7 +207,7 @@ class _Unit:
     def load(self) -> StoreState:
         state = StoreState()
         area = self.scope.area
-        if area in ("feed", "staff_list", "webhook", "reconcile", "redrive", "dispatch", "process", "consumer"):
+        if area in ("feed", "report_access", "staff_list", "webhook", "reconcile", "redrive", "dispatch", "process", "consumer"):
             self.load_deliveries(state)
         if area in ("staff_list", "reconcile", "dispatch", "process"):
             self.load_attempts(state)
