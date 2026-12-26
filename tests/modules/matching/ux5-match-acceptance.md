@@ -2,7 +2,7 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
-**結果：這是合併版 `e50bd7db` 驗收退回後的第一段交付，退回事項沒有全部完成。已修 R2，以及有服務從未評估時的公司承接。G16、Q1、R1、U1 須改 M02，列為第二段。G17 另立任務。見[合併後驗收退回](#合併後驗收退回)。**
+**結果：這是合併版 `e50bd7db` 驗收退回後的第一段交付，退回事項沒有全部完成。已修 R2，以及有服務從未評估時的公司承接。G16、Q1、R1、U1 須改 M02，列為第二段。N1 未修。G17 另立任務。見[合併後驗收退回](#合併後驗收退回)與[獨審 868db241 退修](#獨審-868db241-退修)。**
 
 **UC-03-C 步驟 5 與 UC-03-C-E01 未完成。兩項仍由 UX5-MATCH 驗收，在 G16、G17 交付並重跑通過前，不得登錄母卡正式驗收。**
 
@@ -49,7 +49,7 @@
 
 **S04.2 目前仍可能顯示適合。** 現行公司承接畫面讀 M01 的 `suitability_status`，它只反映最近一次評估。只評估一項為適合時，畫面顯示 `suitable`，送出後才被 422 拒絕（`probe_m01_status.log`）。UX5-SUBSCRIPTION `bb5b18da` 的 `get_company_acceptance_review` 改讀 M02，合併後會一致，須在第二段重跑確認。M01 欄位與該畫面不在本次修改內。
 
-在 `88af9402`（已接入 `origin/dev@a52606bf`）實跑。Python 命令都設 `PYTHONPATH=.:apps/api/src`，各目錄分開執行。紀錄都在 `.orchestrator/evidence/ux5-match-stage1-unassessed/`，本分支為 `branch-regression.log`，隔離副本為 `patched-copy.log`：
+以下是 F6 修正前的紀錄，在 `88af9402`（已接入 `origin/dev@a52606bf`）實跑。Python 命令都設 `PYTHONPATH=.:apps/api/src`，各目錄分開執行。紀錄都在 `.orchestrator/evidence/ux5-match-stage1-unassessed/`，本分支為 `branch-regression.log`，隔離副本為 `patched-copy.log`：
 
 | 對象 | 本分支 | 隔離副本加第二段修補檔 |
 |---|---|---|
@@ -67,6 +67,29 @@
 - **`tests/e2e/ux5_uat` 本機沒有跑完。** 逾時前有 1 項失敗，依順序為 `test_checkout_and_pair_across_tool_product_and_mixed_commits`，與首輪記錄的本機限制相同（系統 `python3` 沒有 pytest）。以同版 hosted CI 為準。
 
 **正式儲存：** `contract.entitlement.restriction_code` 是單一文字欄，API 則是清單。同時有條件與人工原因時，正式儲存須能保存兩者。
+
+## 獨審 868db241 退修
+
+依據為 `.orchestrator/evidence/ux5-match-868db2413e9b/review.md`。產品碼只改 `synthetic_projections.py` 的 `project_suitability_gate`，在 `b04424f6`。沒有修改 M02。
+
+| 項目 | `868db241` 的實際結果 | 現況 | 回歸（省去 `test_`） |
+|---|---|---|---|
+| F6 KYC 更新後，評估別的服務會停掉原服務 | 只評升級（不合適或適合）、合評只否決升級，三種情況原服務都變 `suspended` | **已修。** 原服務維持 `active`，關卡的狀態與評估編號都不變。原服務自己的評估仍會更新關卡，否決仍會停用 | `c_n01_assessing_an_upgrade_after_a_kyc_refresh`（3 種）、`c_n01_a_kyc_refresh_before_the_assessment_is_delivered`、`a_contract_in_force_stays_active` |
+| N1 仍有服務待重評也能承接 | 承接成功，`dev` 相同 | **未修**，strict xfail（全部未重評、只重評一項） | `n1_company_acceptance_refuses_while_a_service_is_due` |
+| N2 合評是否解除舊否決 | 不解除，但與註解不一致 | **規則已寫明：不解除** | `a_joint_denial_of_one_service_never_lifts_an_earlier_denial` |
+
+- **F6 原因：** KYC 更新只把最近一次評估改為 `reassessment_due`，沒有發出適合度事件。之後任何評估都會讓投影重讀全部評估，並把這個狀態寫進關卡。
+- **F6 修正：** 本次評估沒有決定任何所售服務，或已被較新的評估取代時，不改變關卡。待重評的狀態也不再寫進關卡。
+- **N1 為何留到後面：** 每份申辦只有一個關卡狀態，承接與已生效契約共用。若待重評就擋承接，已生效的服務也會停用，而 G16 修好前無法恢復。規格「新服務再評估未完成不可報價承接」因此尚未滿足，須讓 M02 分開判斷。現有的第二段修補檔還沒有處理 N1。
+- **N2 規則：** 核決人的否決，只能由同一服務的非否決評估解除。合評總結論為不合適時，即使規則認為這項服務適合，也不解除。單獨重評該服務為適合後即解除，回歸已實跑這一步。
+
+同一組回歸分別接上三個版本的 `synthetic_projections.py`，紀錄在 `.orchestrator/evidence/ux5-match-f6/`：
+
+| 產品碼 | 結果 | 紀錄 |
+|---|---|---|
+| `868db241` | 5 失敗（F6）、2 通過、2 xfail（N1） | `narrow-cand.log` |
+| `dev` | 1 失敗（N2）、6 通過、2 xfail（N1） | `narrow-dev.log` |
+| `b04424f6` | 7 通過、2 xfail（N1） | `narrow-after.log` |
 
 ## 第二輪退修
 
@@ -266,5 +289,5 @@ Python 3.12.3、Node 22.23.5。Python 命令都設 `PYTHONPATH=.:apps/api/src`�
 
 - **缺件：1440×900 瀏覽器實跑。** 本機不得啟動瀏覽器，畫面行為只用 JSDOM 驗證過，須由 Windows 驗收環境補跑。
 - PostgreSQL 多連線案例與首輪兩項 CI 整合測試，以同版 hosted CI 為準。
-- G16、Q1、R1、U1 在第二段由本卡修正，G17 另立任務，見[合併後驗收退回](#合併後驗收退回)。「重新評估」的啟用條件須與 UX5-UAT 同步調整。
-- `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 須在合併後以 merge SHA 重跑再提交，且等 G16、Q1、R1、U1、G17 通過，目前沒有。
+- G16、Q1、R1、U1、N1 在第二段由本卡修正，G17 另立任務，見[合併後驗收退回](#合併後驗收退回)。「重新評估」的啟用條件須與 UX5-UAT 同步調整。
+- `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 須在合併後以 merge SHA 重跑再提交，且等 G16、Q1、R1、U1、N1、G17 通過，目前沒有。
