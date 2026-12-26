@@ -16,7 +16,7 @@ from modules.audit.postgres_repository import PostgresRepository, snapshot_id
 from modules.audit.repository import ObjectRef
 from qa.test_ux_v4_audit import OWNER, REVIEWER, get, post
 from tests.modules.audit import test_ux5_persistence_recovery as recovery
-from tests.modules.audit.test_ux5_population_lock import ORIGINALS, TENANT, Source
+from tests.modules.audit.test_ux5_population_lock import ORIGINALS, TENANT
 from tests.modules.audit.test_ux5_population_schema import ASSERTIONS, reject
 from tests.modules.audit.verify_population_schema import binaries
 
@@ -24,6 +24,8 @@ BASELINE = [path for path in numbered_migrations() if path.name[:4] <= "0006"]
 MIGRATION, = (path for path in numbered_migrations() if path.name.startswith("0007_"))
 TABLES = ("plan", "scope", "sample", "record", "population", "selection", "sample_capture", "sample_lock")
 cluster = recovery.cluster
+# write_plan captures the denied write first, then the successful read.
+CAPTURE_ORDER = (ORIGINALS[2], dict(ORIGINALS[0], action="m14.get_evidence_export"))
 
 
 @pytest.fixture
@@ -296,7 +298,7 @@ def test_reinstall_refused_with_committed_receipt_and_originals(cluster):
     assert receipt["plan_id"] == saved["id"]
     assert db.execute("SELECT object_version FROM core.object_asset WHERE tenant_id=%s AND id=%s",
                       (TENANT, snapshot_id(UUID(saved["id"]), 5))).fetchone() == ("1",)
-    source = Source()
+    source = recovery.restart_source()
     with recovery.platform(root, source) as restarted:
         assert recovery.success(get(restarted, path)) == saved
         replay = post(restarted, path + "/evidence-pack", {"note": "合成封包"}, version=4, key=key)
@@ -328,8 +330,6 @@ def test_reinstall_refused_with_committed_receipt_and_originals(cluster):
         assert recovery.success(replay) == result and replay.headers["Idempotency-Replayed"] == "true"
         assert history() == committed
 
-
-CAPTURE_ORDER = tuple(reversed(ORIGINALS[::2]))
 
 
 def test_restart_originals_after_provider_revision(monkeypatch):
