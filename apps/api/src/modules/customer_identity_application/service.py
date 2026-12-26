@@ -314,8 +314,9 @@ class CustomerIdentityApplicationService:
                         proposer_id=context.actor_id,
                         evidence_asset_ids=[proof_ref],
                         reason_code="external_subject_conflict",
-                        # The proof this person submitted verifies the other customer's account.
-                        statements=[MergeStatement("proposal", context.actor_id, "external_subject_conflict", None, [proof_ref], now)],
+                        # A conflicting link proof (sign-up or re-verification) does not prove
+                        # two accounts belong to one person; leave statements empty so
+                        # identity_evidence_required stays true until submitted via propose_customer_merge.
                         created_at=now,
                         updated_at=now,
                     )

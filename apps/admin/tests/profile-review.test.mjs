@@ -525,6 +525,39 @@ test("UC-01-D: a shared phone needs the person's own evidence and another review
   await reviewer.until(() => reviewer.writes.length === 1 && !reviewer.text().includes("身分疑似重複"), "merged");
 });
 
+test("UC-01-D: a link conflict with a sign-up proof still hides it from identity evidence and blocks approval", async t => {
+  await website("submit", ["link_a"], { horizon: "三年" });
+  const row = await website("submit", ["link_b"], { shares: "link_a", horizon: "三年" });
+  const hintA = await website("sign_up_proof", ["link_a"]);
+  const evidence = ui => [...ui.document.querySelectorAll("dt")].find(item => item.textContent === "本人驗證依據").nextElementSibling.textContent;
+  const missing = "尚未提供，目前只有聯絡資料相同的提示";
+
+  const supervisor = await login(t, "cms-supervisor", "/customers/" + row.customer);
+  const open = await supervisor.until(() => [...supervisor.document.querySelectorAll("button")]
+    .find(item => item.textContent.startsWith("核對身分案")), "first identity case");
+  const firstCaseId = open.textContent.replace("核對身分案 ", "");
+  open.click();
+  await supervisor.seen("影響清單");
+  await supervisor.check('input[value="request_changes"]');
+  await supervisor.change('input[name="merge_reason"]', "仍無法確認本人");
+  await supervisor.press("送出身分判定");
+  await supervisor.until(() => supervisor.writes.length === 1 && supervisor.button("核對身分案 " + firstCaseId), "case waiting for evidence");
+
+  const linked = await website("link_account", ["link_b", "link_a"]);
+  assert.deepEqual(linked, { status: 409, code: "identity_link_conflict" });
+
+  const after = await login(t, "cms-supervisor", "/customers/" + row.customer);
+  const reopened = await after.until(() => [...after.document.querySelectorAll("button")]
+    .find(item => item.textContent.startsWith("核對身分案") && !item.textContent.includes(firstCaseId)), "link conflict case");
+  reopened.click();
+  await after.seen("影響清單");
+  assert.equal(evidence(after), missing);
+  assert.ok(!after.text().includes(hintA));
+  assert.match(after.text(), /聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據/);
+  assert.ok(after.find('input[value="approve"]').disabled);
+  assert.deepEqual(after.writes, []);
+});
+
 test("S00.2: one person's contract, outdated conclusions and related cases by role", async t => {
   const member = await website("member");
   await website("submit", ["member"], { horizon: "三年" });

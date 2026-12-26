@@ -770,6 +770,57 @@ def test_a_stored_request_for_evidence_leaves_the_sign_up_proof_a_hint(pg, opera
     assert shown() == ("evidence_requested", True, ["review"])
 
 
+def test_a_stored_link_conflict_with_a_sign_up_proof_still_requires_identity_evidence(pg, operator, supervisor):
+    old = create_customer(pg.service(), operator, PROOF_A, "create-old").data["id"]
+    new = create_customer(pg.service(), operator, PROOF_B, "create-new").data["id"]
+    [c1] = pg.service().list_customer_merges(supervisor).data["items"]
+    pg.service().decide_customer_merge(supervisor, c1["id"], {"decision": "request_changes", "reason_code": "無法確認本人"},
+                                       expected_version=1, idempotency_key="ask-evidence-link")
+
+    with pytest.raises(ConflictError) as error:
+        pg.service().link_external_identity(
+            operator, new, {"provider": "legendflow", "verified_proof_ref": PROOF_A},
+            expected_version=1, idempotency_key="link-conflict-pg",
+        )
+    assert error.value.code == "identity_link_conflict"
+    [c2] = [row for row in pg.service().list_customer_merges(supervisor).data["items"] if row["id"] != c1["id"]]
+    view = pg.service().get_customer_merge(supervisor, c2["id"]).data
+    assert (view["status"], view["identity_evidence_required"], view["statements"]) == ("proposed", True, [])
+    assert pg.db.execute("SELECT count(*) FROM customer.merge_case_statement WHERE merge_case_id=%s", (c2["id"],)).fetchone() == (0,)
+
+    def deciding():
+        service = pg.service()
+        for customer in (old, new):
+            service.customer_sources.set(TENANT, customer, [
+                SourceSnapshot(name, "available", None, []) for name in ("contracts", "finance")])
+        return service
+
+    approve = {"decision": "approve", "reason_code": "本人驗證相符"}
+    with pytest.raises(ValidationError) as error:
+        deciding().decide_customer_merge(supervisor, c2["id"], approve, expected_version=1, idempotency_key="approve-conflict-pg")
+    assert error.value.code == "identity_evidence_required"
+    assert pg.db.execute("SELECT count(*) FROM customer.customer_alias").fetchone() == (0,)
+
+    other_op = _reviewer(CUSTOMER_ACTOR_A, "cms_operator", "cms_supervisor")
+    added = pg.service().propose_customer_merge(other_op, {
+        "source_customer_id": new, "target_customer_id": old,
+        "evidence_asset_ids": [MERGE_EVIDENCE], "reason_code": "網站身分驗證完成",
+    }, idempotency_key="add-evidence-link").data
+    assert (added["id"], added["version"]) == (c2["id"], 2)
+    updated = pg.service().get_customer_merge(supervisor, c2["id"]).data
+    assert updated["identity_evidence_required"] is False
+    assert [(row["role"], row["actor_id"], row["evidence_asset_ids"]) for row in updated["statements"]] == [
+        ("proposal", CUSTOMER_ACTOR_A, [MERGE_EVIDENCE])]
+
+    for actor, key in ((_reviewer(OPERATOR, "cms_operator", "cms_supervisor"), "self-op-check"), (other_op, "self-other-check")):
+        with pytest.raises(ForbiddenError) as error:
+            deciding().decide_customer_merge(actor, c2["id"], approve, expected_version=2, idempotency_key=key)
+        assert error.value.code == "maker_checker_violation"
+    done = deciding().decide_customer_merge(supervisor, c2["id"], approve, expected_version=2, idempotency_key="approve-conflict-final")
+    assert done.data["status"] == "applied"
+    assert pg.db.execute("SELECT count(*) FROM customer.customer_alias").fetchone() == (1,)
+
+
 def test_a_question_left_by_a_cancelled_application_is_persistent_until_it_is_answered(pg, operator):
     customer = create_customer(pg.service(), operator, PROOF_A, "doubt-create").data["id"]
 

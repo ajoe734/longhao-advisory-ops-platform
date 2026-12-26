@@ -661,10 +661,12 @@ class MergeCase:
 
     @property
     def identity_evidence_required(self) -> bool:
-        """Nobody has submitted identity evidence, so the case only holds what M01 cited for its own hint.
+        """Nobody has submitted identity evidence via a proposal yet.
 
-        Only a proposal statement counts. ``reason_code`` changes with the review and says
-        nothing about where the evidence came from.
+        Cases opened from a shared-contact hint or an account-link conflict only hold the proof
+        M01 cited, which does not prove two accounts belong to one person. Only a proposal
+        statement counts. ``reason_code`` changes with the review and says nothing about where
+        the evidence came from.
         """
         return not any(row.role == "proposal" for row in self.statements)
 

@@ -1916,21 +1916,99 @@ def test_d_e01_a_sign_up_proof_does_not_open_the_way_on_the_first_case(desk):
         refused(desk.decide(case, "approve"), 422, "identity_evidence_required")
 
 
-def test_d_n01_a_verified_account_of_another_customer_is_submitted_evidence(desk, dual_role):
-    """Linking an account that belongs to someone else is a person's own claim, not a shared contact."""
+def test_d_n01_a_link_conflict_still_needs_identity_evidence(desk, dual_role, monkeypatch):
+    """A conflicting account-link attempt never turns a sign-up proof into identity evidence."""
     old, new = desk.signup(), desk.signup()
     with effects(desk, merge_cases=1, idempotency=1):
         refused(desk.send(OPERATOR, f"/customers/{new.customer}/identity-links",
                           {"provider": "legendflow", "verified_proof_ref": old.proof}, version=1), 409, "identity_link_conflict")
     [case] = [row for row in desk.read(SUPERVISOR, "/customer-merges")["items"] if row["source_customer_id"] == new.customer]
-    view = desk.read(SUPERVISOR, f"/customer-merges/{case['id']}")
-    assert view["identity_evidence_required"] is False
-    assert [(row["role"], row["actor_id"], row["evidence_asset_ids"]) for row in view["statements"]] == [
-        ("proposal", view["proposer_id"], [old.proof])]
-    with effects(desk, rejected=1):
+    path = f"/customer-merges/{case['id']}"
+    view = desk.read(SUPERVISOR, path)
+    assert view["identity_evidence_required"] is True
+    assert view["statements"] == []
+    assert desk.read(OPERATOR, path)["allowed_actions"] == []
+    with effects(desk, rejected=3):
         refused(desk.decide(case["id"], "approve", actor=OPERATOR), 403, "maker_checker_violation")
+        refused(desk.decide(case["id"], "approve", evidence=False), 422, "identity_evidence_required")
+        refused(desk.decide(case["id"], "approve", evidence=True), 422, "identity_evidence_required")
+    assert desk.repo.snapshot().aliases == {}
+    assert desk.customer(new.customer)["status"] == "prospect"
+
+    for site in (old, new):
+        desk.world.register_asset("合成註冊驗證", asset_id=site.proof, content="合成註冊驗證")
+    with effects(desk, rejected=2):
+        for proof in (old.proof, new.proof):
+            refused(desk.send(OPERATOR, "/customer-merges", {
+                "source_customer_id": new.customer, "target_customer_id": old.customer,
+                "evidence_asset_ids": [proof], "reason_code": "同一帳號驗證紀錄",
+            }), 422, "sign_up_proof_not_evidence")
+
+    issuer, marker = desk.runtime.base_authenticator, auth(REVIEWER)["Authorization"]
+    monkeypatch.setattr(issuer, "_principals", {
+        **issuer._principals, marker: replace(issuer._principals[marker], roles=frozenset({"cms_operator", "cms_supervisor"})),
+    })
+    genuine = _asset(desk.client, new.customer, "合成本人驗證", f"合成證據 {uuid4()}")["asset_id"]
+    added = desk.merge(new.customer, old.customer, actor=REVIEWER, evidence=genuine, reason="網站身分驗證完成")
+    assert (added["id"], added["version"]) == (case["id"], 2)
+    updated = desk.read(SUPERVISOR, path)
+    assert updated["identity_evidence_required"] is False
+    assert [(row["role"], row["evidence_asset_ids"]) for row in updated["statements"]] == [("proposal", [genuine])]
+    assert old.proof not in str(updated["statements"])
+    assert desk.read(OPERATOR, path)["allowed_actions"] == []
+    assert desk.read(REVIEWER, path)["allowed_actions"] == []
+    with effects(desk, rejected=2):
+        refused(desk.decide(case["id"], "approve", actor=OPERATOR, version=2), 403, "maker_checker_violation")
+        refused(desk.decide(case["id"], "approve", actor=REVIEWER, version=2), 403, "maker_checker_violation")
     with effects(desk, aliases=1, **DONE):
-        assert desk.decide(case["id"], "approve").json()["status"] == "applied"
+        assert desk.decide(case["id"], "approve", version=2, evidence=False).json()["status"] == "applied"
+    assert desk.customer(new.customer)["id"] == old.customer
+
+
+@pytest.mark.parametrize("direction", ["new_links_old_proof", "old_links_new_proof"])
+def test_d_e01_linking_a_sign_up_proof_after_request_changes_cannot_bypass_evidence(desk, dual_role, monkeypatch, direction):
+    """After requesting evidence on a shared-phone case, linking either sign-up proof still blocks approval."""
+    phone = f"+{next(desk.phones)}"
+    old, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
+    first_case = suspected(desk, new)
+    with effects(desk, **DONE):
+        assert desk.decide(first_case, "request_changes").json()["status"] == "evidence_requested"
+
+    if direction == "new_links_old_proof":
+        target_customer, proof_ref, other_customer = new.customer, old.proof, old.customer
+    else:
+        target_customer, proof_ref, other_customer = old.customer, new.proof, new.customer
+
+    with effects(desk, merge_cases=1, idempotency=1):
+        refused(desk.send(OPERATOR, f"/customers/{target_customer}/identity-links",
+                          {"provider": "legendflow", "verified_proof_ref": proof_ref}, version=1), 409, "identity_link_conflict")
+    pair = {old.customer, new.customer}
+    [linked_case] = [
+        row for row in desk.read(SUPERVISOR, "/customer-merges")["items"]
+        if {row["source_customer_id"], row["target_customer_id"]} == pair and row["id"] != first_case
+    ]
+    path = f"/customer-merges/{linked_case['id']}"
+    view = desk.read(SUPERVISOR, path)
+    assert (view["status"], view["identity_evidence_required"], view["statements"]) == ("proposed", True, [])
+    with effects(desk, rejected=3):
+        refused(desk.decide(linked_case["id"], "approve", evidence=False), 422, "identity_evidence_required")
+        refused(desk.decide(linked_case["id"], "approve", evidence=True), 422, "identity_evidence_required")
+        refused(desk.decide(linked_case["id"], "approve", actor=OPERATOR), 403, "maker_checker_violation")
+    assert desk.customer(old.customer)["id"] == old.customer
+    assert desk.customer(new.customer)["id"] == new.customer
+
+    issuer, marker = desk.runtime.base_authenticator, auth(REVIEWER)["Authorization"]
+    monkeypatch.setattr(issuer, "_principals", {
+        **issuer._principals, marker: replace(issuer._principals[marker], roles=frozenset({"cms_operator"})),
+    })
+    genuine = _asset(desk.client, target_customer, "合成本人驗證", f"合成證據 {uuid4()}")["asset_id"]
+    added = desk.merge(target_customer, other_customer, actor=REVIEWER, evidence=genuine, reason="網站身分驗證完成")
+    assert (added["id"], added["version"]) == (linked_case["id"], 2)
+    assert desk.read(SUPERVISOR, path)["identity_evidence_required"] is False
+    with effects(desk, rejected=1):
+        refused(desk.decide(linked_case["id"], "approve", actor=OPERATOR, version=2), 403, "maker_checker_violation")
+    with effects(desk, aliases=1, **DONE):
+        assert desk.decide(linked_case["id"], "approve", version=2, evidence=False).json()["status"] == "applied"
 
 
 def test_d_n01_every_reason_stays_readable_with_its_author_and_evidence(desk):

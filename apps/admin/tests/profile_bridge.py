@@ -60,6 +60,11 @@ class Website(Desk):
         self.world.register_asset("合成註冊驗證", asset_id=self.sites[name].proof, content="合成註冊驗證")
         return self.sites[name].proof
 
+    def link_account(self, target, source, actor="cms-operator"):
+        response = self.send(actor, f"/customers/{self.sites[target].customer}/identity-links",
+                             {"provider": "legendflow", "verified_proof_ref": self.sites[source].proof}, version=1)
+        return {"status": response.status_code, "code": response.json().get("code")}
+
     def holds(self, actor, *roles):
         """One person with the given roles, for example both the proposing and the reviewing one."""
         issuer, marker = self.runtime.base_authenticator, auth(actor)["Authorization"]
