@@ -1033,3 +1033,39 @@ PY
 命令 E 於 `fdc928210dd3bef4a4112fd22a9006f87bbda129` 啟動，15 passed、75 deselected，退出 0。其後 `aa263b09` 只改 S04.1 前端，後端及 Python 測試相同。含未付款與待查恢復、錯期負例、跨期啟用、預定截止排除新期、指定終止、原審查回歸。合成 HTTP 回應與事件不代表外部供應商已驗收。
 
 `aa263b09` 依序執行 `python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_contract_generator_parity.py` 均退出 0。271 操作、500 schemas、69 事件、493 正例、510 反例，SQL 14 檔 2819 條語法通過。沿用既有 API、事件、RBAC 與資料表，無新增 migration。未在此 VM 啟動瀏覽器、服務或資料庫。兩項驗收仍待驗。
+
+### 11.8 期末無續期款的排程與跨模組原件
+
+S04.1 於首期到點後已不再顯示可用，但財會收到的已結束服務清單是空的。M02 `plugin.py` 註冊的 `DueStartWorker.run_once` 只挑可開通的新期，且 `_compute_target` 優先保留暫停狀態。未付款或暫停時，沒有其他事件觸發的契約可能永遠收不到原期截止事件。
+
+| 原件及程式定位 | 舊版重現 → 修正版 | 未驗範圍 |
+| --- | --- | --- |
+| `tests/modules/contracts_entitlements/test_uat.py` 的 `test_renewal_window_worker_ends_first_period_even_without_next_payment`、M02-011。正式 `workers/tasks/contracts_entitlements/tasks.py` 呼叫 M02 `service.py` 的 `evaluate_entitlements`。 | G 於 `4ff5b9be487dff4881994ed9f4c9c360718f9a69`，到點兩案 processed 都是 0，退出 1，2 failed、1 passed。於 `d6cc1dc9d4da43dc9163a5ba10c41a4f5ed4de51` 退出 0，3 passed、44 deselected。重跑不重複，第二期全程未付，遲一天執行仍依第二期末截止。H 退出 0，47 passed。 | 合成付款、准入及原件 port，固定時鐘。未接 production 排程。 |
+| `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 的 `test_uc04_d_e03_unpaid_monthly_renewal_goes_to_finance_and_recovers_once`。正式 HTTP、world.tick、跨模組消費者，查 M14 `ended_services`、M10 `contract_service_to_contract`、M11 `service_ends` 及 M02 outbox。 | 以 `git archive 4ff5b9be` 的暫存副本，只換入 `git show 1c75cc2e:tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 的該檔。I 退出 1，1 failed、89 deselected，M14 為空。相同案例在 `1c75cc2e197e7ea808cbcaf923fee7048e50184f` 退出 0，1 passed、89 deselected。未付時只截止原期。補款重查後仍只有原期一筆截止事件，新期有自己的權益及網站回執。 | 此處核對 M10 服務歸屬，§11.6 的銷售工作仍未解。網站與金流使用合成 provider。 |
+
+每個租戶、每份契約每輪最多一次評估。自然到期用獨立的 `worker-due-end` 冪等鍵，既有 `worker-due-start` 鍵維持相容。首期截止與下期起始相同時由同一命令重驗，所有啟用均保留逐期付款與准入檢查。已到登記終止日仍交 `DueTerminationWorker` 處理。操作說明見 `workers/tasks/contracts_entitlements/RUNBOOK.md`。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+# G
+python3 -m pytest -q --tb=short tests/modules/contracts_entitlements -k 'renewal_window_worker or m02_011'
+# H
+python3 -m pytest -q --tb=short tests/modules/contracts_entitlements
+# I
+python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'unpaid_monthly_renewal'
+# J
+python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'due_start or period_ends_during or uc04_d_e03 or uc04_d_scheduled_cutoff or future_termination'
+# K
+python3 -m pytest -q --tb=short tests/modules/ux5_subscription
+# L
+python3 -m pytest -q --tb=short qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py
+```
+
+J 在 `d6cc1dc9` 啟動，退出 0，11 passed、79 deselected。含到期前等候、准入撤回、查詢中到期、未付款續期與補款、已付續期、終止優先。其後只有測試與文件差異，新增的三方讀回另以 I 驗證。
+
+K、H、L 另一次從 `acfd3c4b` 起依序跑，三個程序皆退出 0。K 收集舊版 88 案，85 passed、3 xfailed（§11.1 雙服務），H 收集 45 案，45 passed，L 共 30 passed。執行期間工作樹有更新，不能當作單一新 SHA 的完整回歸。新版 K 共 90 案，最新整套結果待託管工作。Python 的 HTTP 案例有 Starlette TestClient 的 httpx 棄用警告。此輪 `8e89c41a` 執行 `python3 scripts/validate_docs.py`（237 項）和本地乾淨副本 `python3 scripts/check_public_repository.py`（2438 檔）均退出 0。
+
+| 驗收鍵 | 證據及限制 |
+| --- | --- |
+| `operational_acceptance_sha` | 待驗。尚無本輪獨審、同版完整 CI 或合併 SHA。§11.1 四檔及 §11.6 需跨線協作，PG16 尚無申辦持久化診斷結果。 |
+| `ux_v5_acceptance_report` | 待驗。§8 差異表、§11.4 上輪 Chrome、§11.5–11.8 本輪重現及回歸可供核對。尚需本輪兩種尺寸、跨模組及合併後正式驗收。§8–10 的其他未解項保留。 |
