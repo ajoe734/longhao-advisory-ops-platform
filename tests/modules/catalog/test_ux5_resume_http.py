@@ -20,7 +20,7 @@ from modules.pantheon_intake.domain import DependencyUnavailableError, Forbidden
 from qa.test_ux_v4_catalog import catalog_snapshot, client as client, ingest as signed_ingest
 from test_ux5_resume_command import (
     ACTIVE_A, FOREIGN_SERVICE, MEMBER, PENDING_APP_A, SCOPE, STAFF_COMPLIANCE, STAFF_COMPLIANCE_REVIEWER,
-    STAFF_PRODUCT, STAFF_RESEARCH, TERMINATED_A, UNSUBSCRIBED_A, _approve, _confirm_risk, _ingest, _paused_approved,
+    STAFF_PRODUCT, STAFF_RESEARCH, TERMINATED_A, UNSUBSCRIBED_A, _accept, _approve, _confirm_risk, _ingest, _paused_approved,
     _preview_sha, _resume_body, catalog as catalog,
 )
 
@@ -167,6 +167,7 @@ def test_resume_restores_only_the_selected_model_and_scope(catalog, http, ready)
     record, body = ready
     still_paused = _paused_approved(service, model="model-b")
     listed = _approve(service, _ingest(service, model="model-c"))
+    _accept(catalog, listed)
     before = service.repository.snapshot()
     assert [row["portfolio_ref"] for row in service.list_public(MEMBER).data["items"]] == ["model-c"]
 
@@ -197,6 +198,7 @@ def test_resume_restores_only_the_selected_model_and_scope(catalog, http, ready)
     }
     assert after.records[(record["tenant_id"], still_paused["id"])].state == "paused"
     assert after.records[(record["tenant_id"], listed["id"])].state == "approved"
+    _accept(catalog, data)
     assert {row["portfolio_ref"] for row in service.list_public(MEMBER).data["items"]} == {"model-a", "model-c"}
     event_key, = after.outbox.keys() - before.outbox.keys()
     event = after.outbox[event_key]
@@ -498,12 +500,16 @@ def test_compliance_reviewer_resumes_with_the_digest_they_read_themselves(http, 
     assert response.json()["reviews"][-1]["role"] == "compliance_reviewer"
 
 
-def test_composed_application_does_not_grant_the_scope_yet(client):
-    """The host resolver supplies no scope, so request headers cannot open either route."""
+def test_composed_revoked_grant_cannot_be_replaced_by_a_header(client, monkeypatch):
+    issuer = client.app.state.runtime.base_authenticator
+    marker = "Bearer synthetic-compliance-supervisor"
     result = signed_ingest(client, catalog_snapshot(str(uuid4()), source_version=1), "resume-source")
     assert result.status_code == 202
     record = result.json()
-    headers = {"Authorization": "Bearer synthetic-compliance-supervisor", "X-Scopes": SCOPE}
+    principal = issuer._principals[marker]
+    assert SCOPE in issuer.catalog_scopes(principal)
+    monkeypatch.delitem(issuer._catalog_grants, principal)
+    headers = {"Authorization": marker, "X-Scopes": SCOPE}
     read = client.get(url(record["id"], "resume-readiness"), params=query(record), headers=headers)
     assert (read.status_code, read.json().get("code")) == (403, "forbidden")
     body = {
