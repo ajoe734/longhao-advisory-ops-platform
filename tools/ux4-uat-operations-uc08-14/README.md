@@ -19,8 +19,23 @@
 依 Supervisor 補齊範圍，已將共用 session、CLI、可見性檢查、寫入請求／`If-Match` 記錄、非預期 4xx 阻擋與驗證邏輯收斂為單一可配置入口：
 
 - `tools/ux4-uat-operations-windows/operations.mjs`：匯出 `runOperationsSession(args, { scopes, executionOrder, run })`、`selectExecutionPlan`、`findUnexpected4xx`、`parseCliArgs`、`resolveRef`、`readDefinitionList`、`readStreamSha256`、`matchAuth`、`ensureVisibleInViewport`、`assertInViewport`，並讓 `validateEvidenceBundle(bundle, scope, scopes)` 支援多批次選案；移除舊 `runBrowserOperations`。
-- `tools/ux4-uat-operations-windows/run_operations.py`：新增 `BatchConfig` 與 `run_cli(config, argv)`，將 `verify_bundle`、`collect`、`parse_readme_evidence_record`、`evaluate_readme_only_skip`、`format_skip_summary` 全數參數化；新增非預期 4xx（未標 `expected: true`）於 `passed` 項目之強制拒絕。
+- `tools/ux4-uat-operations-windows/run_operations.py`：新增 `BatchConfig`（含 `sibling_readme_rel_paths` 雙批次 README-only skip 支援）與 `run_cli(config, argv)`，將 `verify_bundle`、`collect`、`parse_readme_evidence_record`、`evaluate_readme_only_skip`、`format_skip_summary` 全數參數化；新增非預期 4xx（未標 `expected: true`）於 `passed` 項目之強制拒絕。
 - `tools/ux4-uat-operations-uc08-14/operations.mjs` 與 `run_operations.py`：直接匯入並配置上述共用入口，移除重複的 `validateUc08To14Bundle`、`runBrowserOperations` 與重複 CLI 包裝；`UC-09.return` 與 `UC-09.recovered` 固定排在 `UC-10.*` 至 `UC-14.*` 之後執行。
+
+## 第 1 輪獨審退修（R1–R8）對照與驗證（§0.7）
+
+針對 `Claude2` 對候選 `c2b097ef08d63d32f7962e5f9f3bcc2e6c69b1b8` 之第 1 輪退修（R1–R8），已於 `d397fcad` 與 `b3dd6ad6` 逐項修復，並於 `b3dd6ad6` 完整重跑 35 項（未拼接舊收據）：
+
+| Finding | 原始碼依據與修改位置 | 舊版重現（`c2b097ef`） → 修正版結果（`b3dd6ad6`） | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| R1（`UC-14.return`） | `ServiceFulfillmentWorkbench.tsx:179`（`記錄結案`）、`CaseDetail.tsx:45`（`結案`）；`operations.mjs` `evaluateComplaintResolveGuard`、`evaluatePositiveResolveControl`、`runUc14Return` | 舊版只在「處理與履約」數 exact `結案`（必為 0）且未等載入；新版等案件載入完成後核對「處理與履約」無 `記錄結案`、再切「案件歷程」`案件詳情` header 驗 `結案` 停用且 `title="目前角色或狀態不允許結案"`，並以 `support.case_id` 正向對照確認 `service-agent` 可見 `記錄結案` 與啟用之 `結案`。 | `node --test` R1 回歸測試退出 `0`；Run `51960658096`/1（`b3dd6ad6`）`UC-14.return` `passed`；截圖 `UC-14.return-complaint-work-tab.png`、`UC-14.return-after.png` | `d397fcad` Run `51958178285` 曾因 `main.m13-stack header.m13-panel h1` strict mode 命中 2 個 header 失敗，已於 `b3dd6ad6` 限縮至 `案件詳情` header |
+| R2（`UC-14.exception`） | `operations.mjs` `runUc14Exception` | 舊版未等載入就數按鈕且 `after` 停在載入中畫面、403 分支硬寫 `case_version: 1`；新版等 `header`、`承辦人` 與 `實際履約` 區完整載入並捲入視窗截圖後才返回佇列，移除硬寫 `case_version: 1`，另加 `analyst-signer`（可見 `記錄實際履約`）與 `service-supervisor`（可見 `核對並指派`）正向對照。 | Run `51960658096`/1 `UC-14.exception` `passed`（`case_version: 4`）；截圖 `UC-14.exception-before.png`、`UC-14.exception-after.png`、`UC-14.exception-positive-control-analyst.png` | 無 |
+| R3（`UC-12.entry`） | `SourcePerformance.tsx`；`operations.mjs` `isActiveCrmSourceStatus`、`parseCrmCohortCard`、`compareCohortSnapshots`、`readDomCohorts`、`runUc12Entry` | 舊版掃描整個 `section`（含 `S02` 頁籤文字）並誤寫 S01/S02 同源；新版由 `p[role="status"]` 核對作用中來源名稱，自 `S01` 切到 `S02` 再切回 `S01`，逐欄比對 DOM `offer`/`ruleVersion`/`month`/`segment`/`campaign`/`maturityDays` 完全一致。 | `node --test` R3 回歸測試退出 `0`；Run `51960658096`/1 `UC-12.entry` 與 `UC-12.recovered` 皆 `passed`；截圖 `UC-12.entry-before.png`、`UC-12.entry-after.png`、`UC-12.recovered-after.png` | `d397fcad` Run `51958178285` 曾因 `readDomCohorts` 內 `perf.locator("h3")` 相對篩選逾時，已於 `b3dd6ad6` 改為 `page.locator("h3")` |
+| R4（`UC-08.recovered`、`UC-11.return`） | `operations.mjs` `runUc08Recovered`、`runUc11Return` | 舊版在未發生點擊處記入 `ctx.interact("click", ...)`；新版移除虛擬互動，兩項 `ui_interactions` 均僅記真實操作（`UC-08.recovered`: `[]`，`UC-11.return`: 僅記實際來源頁籤點擊）。 | Run `51960658096`/1 `operations.json` 查核通過 | 無 |
+| R5（`UC-08.recovered`） | `publication/service.py:327,393,927`、`synthetic_identities.py:101`；`operations.mjs` `runUc08Recovered` | 舊版以無權角色 `service-agent` 檢視 UI-17 並將結果僅歸為缺第二筆發布（`not_run`）；新版改以唯一具 `link_publication_correction` 權限的 `analyst-reviewer` 開啟 UI-17，實測 `get_publication` 遺漏 `analyst_reviewer` 回 HTTP `403`（`無權限`），改列 **`failed`（`defect_classification: "product"`、`product_card: "UX5-DELIVERY"`）**，並將缺第二筆已發布替代發布另列 `separate_data_gap`。 | `node --test` `UC-08.recovered` 產品缺陷驗證退出 `0`；Run `51960658096`/1 `UC-08.recovered` `failed`（`product`）；截圖 `UC-08.recovered-before.png`、`UC-08.recovered-after.png` | 截至 `origin/dev`，`publication/service.py` `get_publication` 仍未含 `analyst_reviewer`；另仍缺第二筆已發布替代發布（追 `#111`） |
+| R6（`UC-09.return`） | `member_portfolio/service.py:239`；`operations.mjs` `runUc09Return` | 舊版未揭露 `member-b` 本人仍見原 Portfolio／Agent 關聯，亦未加驗顧問與主管撤權後狀態；新版同時核對並截圖：本人保留顯示歷史關聯（`service.py:239`）、`member-portfolio-advisor` 已無該契約、`member-portfolio-supervisor` 狀態轉為 `待會員確認資料用途` 且 `目前沒有可使用的來源與 Agent 關聯。`（0 綁定欄位）。 | Run `51960658096`/1 `UC-09.return` `passed`；截圖 `UC-09.return-member-post-withdrawal.png`、`UC-09.return-advisor-hidden.png`、`UC-09.return-after.png` | 無 |
+| R7（`UC-09.entry`） | `operations.mjs` `runUc09Entry` | 舊版斷言 `actual` 硬寫 `"checked"` 與 `true`；新版改記畫面實值 `headingText` 與 `expiryTimeText`（`2027-12-26T14:32:05.856818Z`）。 | Run `51960658096`/1 `UC-09.entry` `passed`；截圖 `UC-09.entry-after.png` | 無 |
+| R8（`UC-13.recovered`） | `operations.mjs` `evaluateEntitlementRows`、`runUc13Recovered` | 舊版以 `some(active)` 驗證；新版改以 `every()` 且核對筆數等於 `upgrade.entitlements.length`（2 筆 `model_signal_subscription` 皆 `active`）。 | `node --test` R8 回歸測試退出 `0`；Run `51960658096`/1 `UC-13.recovered` `passed`；截圖 `UC-13.recovered-after.png` | 無 |
 
 ## 執行紀錄
 
@@ -31,25 +46,33 @@
 - 主控台 Operations Receipt SHA-256：`12104fc384ebcccf0f584163f5ce7a7d499ad30aafd58a77b17d4c7269fb5ef1`
 - 結果：`passed: 1`、`failed: 0`、`not_run: 0`、`images_verified: 3`（離線 `--verify` 退出 `0`；3 張截圖已逐張目視核對）
 
-> 註：初版 `ce1caa9e` 曾於 `UC-08.entry` 訪問未掛載之 `/publications`（`7253c900` 之 `registry.json` 僅註冊 `UI-17: /publications/:id`）並於 DEV-7 重跑缺 `manualTarget`/`guide` 參數，均已於 `1d040ca9` 修正並通過實測。
-
-### 第二階段（Commit A 正式 35 項收證）
+### 第二階段（第 2 輪 Commit A 正式 35 項完整重跑收證）
 
 > 本卡將「收證版本」與「結果紀錄」拆分為兩個提交：
-> - **Commit A（`8906383dde222fcf9f93c746b24cda42f3c3f599`）**：於代管 Windows Edge 依 `EXECUTION_ORDER` 完整實跑 `UC-08` 至 `UC-14` 共 35 項。嚴格 `--verify`（不加 `--allow-item-failures`）退出碼 `0`，`failed: 0`，無任何工具回歸或新增產品缺陷。
-> - **Commit B（本 README-only 紀錄提交）**：僅修改本檔 `tools/ux4-uat-operations-uc08-14/README.md`，記錄 Commit A 完整 SHA、run、attempt、收據摘要、35 項結果與 DEV-7 非回歸對照。workflow 先以 PR head 完整歷史核對「A 為 head 祖先」且「`A..head` 差異僅含本檔」，兩者都成立才略過重複收證；**略過不算通過**。
+> - **Commit A（`b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a`）**：於代管 Windows Edge 依 `EXECUTION_ORDER` 重新完整實跑 `UC-08` 至 `UC-14` 共 35 項（不拼接舊收據）。因發現受測版 `7253c900` 之真實產品缺陷 `UC-08.recovered`（`UX5-DELIVERY`：HTTP `403`），`collect` 退出碼維持 **`1`（紅燈失敗）** 並上傳完整原件（81 張 PNG）；`--verify --allow-item-failures` 退出 `0`、嚴格 `--verify` 退出 `1`。**`operation` 失敗為 `0` 項。**
+> - **Commit B（本雙批次 README-only 紀錄提交）**：僅修改 `tools/ux4-uat-operations-uc08-14/README.md` 與 `tools/ux4-uat-operations-windows/README.md`，記錄同一 Commit A（`b3dd6ad6`）於 DEV-8 與 DEV-7 的完整 SHA、run、attempt、收據摘要與結果。兩批次 workflow 各自以 PR head 完整歷史核對「A 為 head 祖先」且「`A..head` 差異僅含核准批次 README（必含各自 README）」，成立才略過重複收證並在執行摘要明示 Commit A 實際退出碼 `1` 與失敗項目；**略過不算通過**。
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `8906383dde222fcf9f93c746b24cda42f3c3f599` |
-| Run／attempt | [51885639498](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51885639498)／1 |
-| 主控台 Operations Receipt SHA-256 | `223c406600d6fa540dd195c76367fba82330bdf3528039feb106f0dd24625605` |
-| `records.json` SHA-256 | `f2977e89ea70839d13de286284d24ff8fa404a12a471923db144385de9b1bfb0` |
-| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`999b30ecb17804155f09fd19f6de986d37b0dd6fc47c957e2f07be86e64f39df` |
-| 產物 | `ux4-uat-operations-uc08-14-windows-51885639498-1`（ID `17888245871`，大小 `4962343` bytes，保留至 `2027-03-26T02:43:18Z`，ZIP SHA-256 `e991dcd61cf356b851da9be212c0c475472ffde0c107402b3f82fd4f8351f9d4`，共 `77` 張 PNG） |
-| 35 項結果統計 | **`passed: 31`、`failed: 0`、`not_run: 4`** |
-| 離線核驗（代管與本機） | 嚴格 `--verify` 退出 `0`；`images_verified: 77`、`visual_review_required: true`、`acceptance: "pending"` |
-| `collect` 退出碼 | `0`（無失敗項，全部 77 張 PNG 與收據摘要核驗通過） |
+| 收證提交（Commit A） | `b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a` |
+| Run／attempt | [51960658096](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51960658096)／1 |
+| 主控台 Operations Receipt SHA-256 | `f1cf4a81386c440c39518eb579b43e3c8fe8268889546113bac0b9bb51781065` |
+| `records.json` SHA-256 | `a126adf07cff202deb2e9efc62d0fd4155e0ce0571b5d8dd71f6110deed0d66d` |
+| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`a9c40509a911591d292ae736bb0951c17ca8d1d18fde1d864acf81a8d13fdc57` |
+| 產物 | `ux4-uat-operations-uc08-14-windows-51960658096-1`（ID `17917620979`，大小 `5067870` bytes，保留至 `2027-03-26T14:23:18Z`，ZIP SHA-256 `6e21f0db922987094f4b4679ad7b04623088921df3f18c4a98a9974820d03d93`，共 `81` 張 PNG） |
+| 35 項結果統計 | **`passed: 31`、`failed: 1`、`not_run: 3`** |
+| 離線核驗（代管與本機） | `--verify --allow-item-failures` 退出 `0`；嚴格 `--verify` 退出 `1`（`bundle contains 1 failed item(s)`）；`images_verified: 81`、`visual_review_required: true`、`acceptance: "pending"` |
+| `collect` 退出碼 | `1`（因 1 項產品缺陷 `failed`，依規工作失敗但仍上傳全部原件並續跑不受影響項目） |
+
+> 歷史基準：第 1 輪 Commit A（`8906383dde222fcf9f93c746b24cda42f3c3f599` / Run `51885639498`/1，收據 `223c406600d6fa540dd195c76367fba82330bdf3528039feb106f0dd24625605`，`31/0/4`）與 `c2b097ef`（Run `51950214856`/1，收據 `5186b05dacbbbc0fc235390b45e3a0c704046d570a2ced510f0bcf20a2c97375`，`31/0/4`）之舊證據已於第 1 輪獨審退修；`d397fcad`（Run `51958178285`/1，收據 `f69138dccf4ca7757edd08f300b98a4ba54362c8200af1cea7ac8a0892f30b0d`，`28/4/3`）修正了 3 處工具缺陷（`UC-12` selector、`UC-14.return` strict header、`UC-08.recovered` 分類）後由本輪 `b3dd6ad6` 取代。
+
+## 本批新發現之產品缺陷（`UC-08.recovered` → `UX5-DELIVERY`）
+
+- **ID／分類**：`UC-08.recovered` — **`failed`（`defect_classification: "product"`、`product_card: "UX5-DELIVERY"`）**
+- **受測產品檔**：`apps/api/src/modules/publication/service.py`（`327`, `393`, `927`）與 `apps/api/src/longhao_platform/synthetic_identities.py:101`
+- **觸發情境與預期／實際差異**：`link_publication_correction` 僅授權 `{"analyst_reviewer"}`，而合成身分 `analyst-reviewer` 僅具 `analyst_reviewer` 角色；但 `get_publication`（`service.py:393`）僅授權 `{"analyst", "service_agent", "compliance_reviewer"}`，遺漏 `analyst_reviewer`。因此 `analyst-reviewer` 開啟 UI-17 `/publications/:id` 回 HTTP `403`（「無權限：此發布不存在或不在你的授權範圍。」），無法查看或使用更正表單。
+- **`origin/dev` 現況**：截至本輪查核，`origin/dev` 的 `publication/service.py:472` 仍未包含 `analyst_reviewer`。本卡只收證不改產品，交 `UX5-DELIVERY` 承接。
+- **獨立資料缺件（另列）**：`MODEL-SYN-01` 於 `manual_scenarios.py` 僅預置單一已發布版本，另缺第二筆已發布替代發布與撤回情境（追 `#111`）。
 
 ## 35 項逐項結果（UC-08 至 UC-14）
 
@@ -61,36 +84,36 @@
 | `UC-08.normal` | `passed` | `delivery-operator` | `GET 200` | `UC-08.normal-before.png`, `UC-08.normal-model-detail.png`, `UC-08.normal-after.png` | `model.delivery` 為 `delivered`（`read_at` 未提供／不支援），`private.delivery` 為 `accepted`（`delivered_at` 未提供），兩交付與會員明確分離未混算 |
 | `UC-08.exception` | `passed` | `delivery-operator` | `GET 200` | `UC-08.exception-before.png`, `UC-08.exception-after.png` | `recovery.unknown.0` 顯示 `目前狀態：unknown`、`結果未明，僅查詢原交付，不重送。`，且 `送出重驅申請` 停用 |
 | `UC-08.return` | `passed` | `delivery-operator` | `GET 200, POST 202` | `UC-08.return-before.png`, `UC-08.return-after.png` | 送出 `POST /api/v1/deliveries/{id}/reconciliation`（`202`）後保持原交付 ID，狀態由 `unknown` 更新為 `accepted`、顯示 `synthetic-original-message` 且版本遞增 |
-| `UC-08.recovered` | `not_run` | `delivery-operator, service-agent` | `GET 200` | `UC-08.recovered-before.png`, `UC-08.recovered-after.png` | 已在畫面核對 `model.delivery`（`a6aecad7-...`）原始回執去重為 1 筆（`9dbd5549-...` / 事件 `ce804f4a-...`）；但 `manual_scenarios.py` 對 `MODEL-SYN-01` 僅預置單一已發布版本，缺第二筆已發布替代發布供 UI-17 驗證更正連結／撤回追溯（追 `#111`） |
-| `UC-09.entry` | `passed` | `member-portfolio-advisor` | `GET 200` | `UC-09.entry-before.png`, `UC-09.entry-after.png` | 親帶顧問開啟 `private.contract`，顯示 `專屬投組可使用` 與親帶權益效期 |
+| `UC-08.recovered` | `failed` | `delivery-operator, analyst-reviewer` | `GET 200, GET 403` | `UC-08.recovered-before.png`, `UC-08.recovered-after.png` | **產品缺陷（`UX5-DELIVERY`）**：已核對 `model.delivery` 原始回執去重為 1 筆（`5e95853e-...` / 事件 `12ac20a4-...`）；但唯一具 `link_publication_correction` 權限之 `analyst-reviewer` 開啟 UI-17 回 HTTP `403`（「無權限」），因 `publication/service.py:393` `get_publication` 遺漏 `analyst_reviewer`。另列資料缺件：`MODEL-SYN-01` 僅預置單一已發布版本，缺第二筆已發布替代發布與撤回情境（追 `#111`）。無虛擬點擊（`ui_interactions: []`） |
+| `UC-09.entry` | `passed` | `member-portfolio-advisor` | `GET 200` | `UC-09.entry-before.png`, `UC-09.entry-after.png` | 親帶顧問開啟 `private.contract`，畫面核對 `專屬投組可使用`、契約標題與 `親帶權益效期` 實值（`2027-12-26T14:32:05.856818Z`） |
 | `UC-09.normal` | `passed` | `member-portfolio-supervisor` | `GET 200` | `UC-09.normal-before.png`, `UC-09.normal-after.png` | 主管核對 `授權用途`（含 `專屬投組分析`）、`授權版本`、`Member Portfolio reference`（`private.portfolio`）與 `Pantheon Agent reference` |
 | `UC-09.exception` | `passed` | `member-a` | `GET 200` | `UC-09.exception-before.png`, `UC-09.exception-after.png` | `member-a` 在 F12 看不到 `private.contract`（顯示 `目前沒有可檢視的親帶契約。` 與 `目前沒有可撤回的資料授權。`），鍵盤跳轉主要內容後另核對本人申辦版本 |
-| `UC-09.return` | `passed` | `member-b` | `GET 200, POST 200` | `UC-09.return-before.png`, `UC-09.return-withdrawn.png`, `UC-09.return-after.png` | **排在 `UC-10.*`～`UC-14.*` 之後執行**：`member-b` 撤回授權（`POST /authorization` 回 `200`），可撤回清單清空，工作區轉為 `待會員確認資料用途` 與 `尚無有效用途授權` |
+| `UC-09.return` | `passed` | `member-b, member-portfolio-advisor, member-portfolio-supervisor` | `GET 200, POST 200` | `UC-09.return-before.png`, `UC-09.return-withdrawn.png`, `UC-09.return-member-post-withdrawal.png`, `UC-09.return-advisor-hidden.png`, `UC-09.return-after.png` | **排在 `UC-10.*`～`UC-14.*` 之後執行**：`member-b` 撤回授權（`POST /authorization` 回 `200`），可撤回清單清空，工作區轉為 `待會員確認資料用途` 與 `尚無有效用途授權`；已揭露 `member-b` 本人依 `member_portfolio/service.py:239` 仍可見原 Portfolio／Agent 關聯，同時核對顧問已看不到該契約、主管顯示 `目前沒有可使用的來源與 Agent 關聯。`（0 綁定欄位） |
 | `UC-09.recovered` | `passed` | `member-portfolio-supervisor, member-b` | `GET 200` | `UC-09.recovered-before.png`, `UC-09.recovered-after.png` | 主管畫面確認 `待會員確認資料用途` 且 `目前沒有可使用的來源與 Agent 關聯。`；`member-b` 展開 `授權履歷` 核對版本 2（`撤回`）與版本 1（`分析與回報`）之時點與歷史完整保留（依 `member_portfolio/service.py`，`authorization_history` 僅對本人回傳） |
 | `UC-10.entry` | `passed` | `analyst` | `GET 200` | `UC-10.entry-before.png`, `UC-10.entry-after.png` | F04 搜尋 `private.event` 開啟 `private.decision`，畫面顯示事件與乙之專屬投組 `private.portfolio` |
 | `UC-10.normal` | `passed` | `delivery-operator` | `GET 200` | `UC-10.normal-before.png`, `UC-10.normal-after.png` | `/deliveries?publication=<private.publication>` 僅 1 筆唯一收件人（`member-b`），不含 `member-a` |
 | `UC-10.exception` | `passed` | `member-a` | `GET 200` | `UC-10.exception-before.png`, `UC-10.exception-after.png` | `member-a` 在 F12 看不到 `private.contract`，無任何 `送出本人回報` 按鈕 |
 | `UC-10.return` | `passed` | `member-portfolio-supervisor` | `GET 200, POST 404` | `UC-10.return-before.png`, `UC-10.return-after.png` | 以不存在來源快照 UUID 送出重綁（預期 `POST /portfolio` 回 `404`），畫面顯示 `找不到屬於本會員的已驗證資料來源。`，原 `Member Portfolio reference` 保持不變 |
-| `UC-10.recovered` | `not_run` | `member-b` | `GET 200` | `UC-10.recovered-before.png`, `UC-10.recovered-after.png` | 已在畫面核對既有合成決策 `8e499776-...` 顯示 `未採納・執行狀態未知` 及展開 `回報歷史` 無成交證據；但補研決策 `private.decision`（`3635bcb1-...`）未出現在 F12 `decisions` 清單（依矩陣不得冒充） |
-| `UC-11.entry` | `passed` | `sales-supervisor` | `GET 200` | `UC-11.entry-before.png`, `UC-11.entry-s04.png`, `UC-11.entry-after.png` | 逐一點選 `S01`–`S07`，確認 7 來源皆為 `v1` `生效中` 且各自條件相異 |
+| `UC-10.recovered` | `not_run` | `member-b` | `GET 200` | `UC-10.recovered-before.png`, `UC-10.recovered-after.png` | 已在畫面核對既有合成決策 `cdc8c407-...` 顯示 `未採納・執行狀態未知` 及展開 `回報歷史` 無成交證據（並以正向對照確認 `member-b` 可見 `送出本人回報`）；但補研決策 `private.decision`（`139375c7-...`）未出現在 F12 `decisions` 清單（依矩陣不得冒充） |
+| `UC-11.entry` | `passed` | `sales-supervisor` | `GET 200` | `UC-11.entry-before.png`, `UC-11.entry-s04.png`, `UC-11.entry-after.png` | 逐一點選 `S01`–`S07`，確認 7 來源皆為 `v1` `生效中` 且各自條件相異（正向對照：`sales-supervisor` 可見 `產生名單並公平分派`） |
 | `UC-11.normal` | `passed` | `sales` | `GET 200` | `UC-11.normal-before.png`, `UC-11.normal-after.png` | `sales` 僅見本人獲派商機（無 `產生名單並公平分派` 按鈕），開啟後核對 `機會承辦`、`入選條件`、`聯絡同意` |
-| `UC-11.exception` | `passed` | `sales-supervisor` | `GET 200` | `UC-11.exception-before.png`, `UC-11.exception-after.png` | `S02` 顯示 `已有未結商機，抑制重複` 且未建立重複商機連結 |
-| `UC-11.return` | `not_run` | `sales` | `GET 200` | `UC-11.return-before.png`, `UC-11.return-after.png` | 合成環境未預置 `contact_consent_revoked` 候選，且 F06 無撤回聯絡同意操作入口（矩陣註記：撤銷與跨案件負例另跑 `crm`） |
+| `UC-11.exception` | `passed` | `sales-supervisor` | `GET 200` | `UC-11.exception-before.png`, `UC-11.exception-after.png` | `S02` 顯示 `已有未結商機，抑制重複` 且未建立重複商機連結（正向對照：已指派列含商機連結） |
+| `UC-11.return` | `not_run` | `sales` | `GET 200` | `UC-11.return-before.png`, `UC-11.return-after.png` | 合成環境未預置 `contact_consent_revoked` 候選，且 F06 無撤回聯絡同意操作入口（矩陣註記：撤銷與跨案件負例另跑 `crm`）；無虛擬點擊 |
 | `UC-11.recovered` | `passed` | `sales, sales-supervisor` | `GET 200, POST 200` | `UC-11.recovered-before.png`, `UC-11.recovered-after.png` | `sales` 對原商機記錄聯絡結果 `contacted`／`uc11_follow_up`，主管以原商機 ID 檢視顯示 `成功聯絡・下一步：uc11_follow_up` 且版本遞增 |
-| `UC-12.entry` | `passed` | `sales-supervisor` | `GET 200` | `UC-12.entry-before.png`, `UC-12.entry-after.png` | F07 `/crm/funnel` 核對 `S01` 與 `S02` 同源同方案 `v1` 觀察期與 `篩選品質` |
+| `UC-12.entry` | `passed` | `sales-supervisor` | `GET 200` | `UC-12.entry-before.png`, `UC-12.entry-after.png` | F07 `/crm/funnel` 核對 `S01` 狀態列（`新客留資・...`）與分群卡 `online@offer-2026.11・v1・2026-12`／`初次接觸／合成來源批次・7 天觀察期`，切至 `S02`（`活動後同意聯絡・...`）再切回同一來源 `S01`，逐欄核對方案、規則版、月份、客群、活動與觀察期前後完全一致 |
 | `UC-12.normal` | `not_run` | `sales-supervisor` | `GET 200` | `UC-12.normal-before.png`, `UC-12.normal-after.png` | F07 `S01` 群組為未成熟（`6 未成熟`、`denominator=0`，比較區顯示缺少成熟比較樣本），尚未滿觀察期不得補值（矩陣註記：成熟分群另跑 `crm`） |
 | `UC-12.exception` | `passed` | `sales-supervisor` | `GET 200` | `UC-12.exception-before.png`, `UC-12.exception-after.png` | `S01` 來源整體列顯示 `樣本不足` 與 `不可計算`，未顯示假 `0%` |
 | `UC-12.return` | `passed` | `sales-supervisor, sales-supervisor-2` | `GET 200, POST 200` | `UC-12.return-before.png`, `UC-12.return-after.png` | 建立並模擬 `v2` 後由獨立主管 `sales-supervisor-2` 退回；`v2` 顯示 `已退回`，`v1` 列維持 `生效中` |
-| `UC-12.recovered` | `passed` | `sales-supervisor, sales-supervisor-2` | `GET 200, POST 200` | `UC-12.recovered-before.png`, `UC-12.recovered-worklist-after.png`, `UC-12.recovered-after.png` | 建立並模擬 `v3` 後由 `sales-supervisor-2` 核准生效排程（`已核准`）；重查 F07 歷史分群仍保留 `v1` |
+| `UC-12.recovered` | `passed` | `sales-supervisor, sales-supervisor-2` | `GET 200, POST 200` | `UC-12.recovered-before.png`, `UC-12.recovered-worklist-after.png`, `UC-12.recovered-after.png` | 建立並模擬 `v3` 後由 `sales-supervisor-2` 核准生效排程（`已核准`）；重查 F07 逐張核對歷史分群卡仍保留 `v1` |
 | `UC-13.entry` | `passed` | `sales, contract-operator` | `GET 200, GET 403` | `UC-13.entry-before.png`, `UC-13.entry-after.png` | F09 `sales` 見固定價、期間、容量且無會員申辦按鈕（背景 `GET /api/v1/applications` 為預期 RBAC `403`）；另核對有效契約版本 |
 | `UC-13.normal` | `passed` | `member-a` | `GET 200` | `UC-13.normal-before.png`, `UC-13.normal-after.png` | 勾選 1 模型為 `1200.00 TWD`，勾選 2 模型為 `2400.00 TWD` |
 | `UC-13.exception` | `passed` | `member-a` | `GET 200` | `UC-13.exception-before.png`, `UC-13.exception-after.png` | 核對申辦表單所有輸入元件，可編輯價格／金額／折扣／幣別欄位數為 `0`（API 層改價負例依矩陣另跑 `subscriptions`） |
 | `UC-13.return` | `passed` | `member-a, contract-operator` | `GET 200` | `UC-13.return-before.png`, `UC-13.return-after.png` | 拒絕升級案顯示 `公司承接：拒絕`，原契約 `standard.contract_id` 維持 `effective` |
-| `UC-13.recovered` | `passed` | `sales, contract-operator` | `GET 200, GET 403` | `UC-13.recovered-before.png`, `UC-13.recovered-after.png` | 重查 F09 固定方案（背景 `GET /api/v1/applications` 為預期 RBAC `403`），再查 `upgrade.contract_id` 契約 `effective` 且兩筆 `model_signal_subscription` 權益皆 `active` |
+| `UC-13.recovered` | `passed` | `sales, contract-operator` | `GET 200, GET 403` | `UC-13.recovered-before.png`, `UC-13.recovered-after.png` | 重查 F09 固定方案（背景 `GET /api/v1/applications` 為預期 RBAC `403`），再查 `upgrade.contract_id` 契約 `effective` 且以 `every()`＋筆數核對 `2` 筆 `model_signal_subscription` 權益皆 `active` |
 | `UC-14.entry` | `passed` | `service-agent` | `GET 200, POST 201` | `UC-14.entry-before.png`, `UC-14.entry-after.png` | 於原案附加 `line` 通路來訊（`201`），切至 `案件歷程` 分頁核對 `跨通路時間軸` 顯示同案 `line`／`uc14_cross_channel_check` |
 | `UC-14.normal` | `passed` | `service-agent` | `GET 200` | `UC-14.normal-before.png`, `UC-14.normal-advisory.png`, `UC-14.normal-after.png` | 切換 `行政客服與申訴` 與 `顧問服務` 雙佇列（`aria-pressed="true"`），再開啟 `support.case_id` 核對預置草稿 `support.draft` |
-| `UC-14.exception` | `passed` | `service-agent` | `GET 200` | `UC-14.exception-before.png`, `UC-14.exception-after.png` | `service-agent` 檢視顧問案 `standard.case_id` 無 `記錄實際履約` 與 `核對並指派` 按鈕 |
-| `UC-14.return` | `passed` | `service-supervisor, service-agent` | `GET 200, POST 200` | `UC-14.return-before.png`, `UC-14.return-assigned.png`, `UC-14.return-after.png` | 主管指派獨立合資格承辦處理 `support.complaint`（`200`）；原 `service-agent` 重開該案無 `結案` 按鈕 |
+| `UC-14.exception` | `passed` | `service-agent, analyst-signer, service-supervisor` | `GET 200` | `UC-14.exception-before.png`, `UC-14.exception-after.png`, `UC-14.exception-positive-control-analyst.png` | 等 `實際履約` 區完整載入並截圖，確認 `service-agent` 檢視顧問案 `standard.case_id` 無 `記錄實際履約` 與 `核對並指派`；正向對照：`analyst-signer` 可見 `記錄實際履約`、`service-supervisor` 可見 `核對並指派` |
+| `UC-14.return` | `passed` | `service-supervisor, service-agent` | `GET 200, POST 200` | `UC-14.return-before.png`, `UC-14.return-assigned.png`, `UC-14.return-complaint-work-tab.png`, `UC-14.return-after.png` | 主管指派獨立合資格承辦處理 `support.complaint`（`200`）；原 `service-agent` 重開該案等載入完成後，於 `處理與履約` 分頁無 `記錄結案`、於 `案件歷程` 分頁 `案件詳情` 內 `結案` 按鈕停用且 `title="目前角色或狀態不允許結案"`；正向對照：`support.case_id` 兩分頁皆允許結案 |
 | `UC-14.recovered` | `passed` | `analyst-signer` | `GET 200` | `UC-14.recovered-before.png`, `UC-14.recovered-after.png` | 核對 `實際履約` 顯示 `35 分鐘`、`contract_service_id` 與 `report_version_id`，並切換分頁往復確認 |
 
 ## `UX4-UAT-DEV-7` 既有 4 項 `failed` 與 6 項 `not_run` 盤點（及共用重構非回歸驗證）
@@ -104,8 +127,10 @@
 | 提交 | Run／attempt | 統計 | 失敗分類（產品缺陷 vs 工具回歸） |
 | --- | --- | --- | --- |
 | `1d040ca9` | [`51881817790`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51881817790)／1 | `passed: 25`、`failed: 4`、`not_run: 6`（收據 `df6f2ea7...c5e`、`68` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
-| `c392956b` | [`51883205354`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51883205354)／1 | `passed: 25`、`failed: 4`、`not_run: 6` | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
 | `c3b0eca3` | [`51884760588`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51884760588)／1 | `passed: 25`、`failed: 4`、`not_run: 6` | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
+| `b9e3e118` | [`51887142393`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51887142393)／1 | `passed: 25`、`failed: 4`、`not_run: 6`（收據 `9337ce0b...d397`、`68` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
+| `d397fcad` | [`51958178273`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51958178273)／1 | `passed: 25`、`failed: 4`、`not_run: 6`（收據 `c5d70ddb...9987`、`68` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
+| **`b3dd6ad6`（最新）** | [`51960658094`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51960658094)／1 | `passed: 25`、`failed: 4`、`not_run: 6`（收據 `28788a2f...4551`、`68` PNGs） | 既有 `7253c900` 產品缺陷 **`4`** 項、工具回歸 **`0`** 項 |
 
 ### `UX4-UAT-DEV-7` 的 4 項 `failed` 與承接產品卡
 
@@ -148,25 +173,26 @@ git diff --check
 python3 -B scripts/check_public_repository.py
 ```
 
-獨立審查者 `Claude2` 核驗 Commit A（`8906383dde222fcf9f93c746b24cda42f3c3f599` / Run `51885639498`）下載原件：
+獨立審查者 `Claude2` 核驗第 2 輪 Commit A（`b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a` / Run `51960658096`，原件已放置於唯讀 `/tmp/ux4-dev8-round2-51960658096/evidence`）：
 
 ```sh
 python3 -B tools/ux4-uat-operations-uc08-14/run_operations.py \
-  --verify <下載目錄>/evidence \
-  --sha256 223c406600d6fa540dd195c76367fba82330bdf3528039feb106f0dd24625605 \
+  --verify /tmp/ux4-dev8-round2-51960658096/evidence \
+  --sha256 f1cf4a81386c440c39518eb579b43e3c8fe8268889546113bac0b9bb51781065 \
   --candidate-sha 6d0f8743eeb086827dec7559f3f8f829a19edeec \
   --product-sha 7253c90065bbc2c5591360c4e25bb14255fe3efa \
   --uat-pr 120 \
-  --scope uc08-uc14
+  --scope uc08-uc14 \
+  --allow-item-failures
 ```
 
-核對 `A..B` 差異僅含本檔：
+核對 `A..B` 差異僅含核准雙批次 README：
 
 ```sh
-git diff --name-only 8906383dde222fcf9f93c746b24cda42f3c3f599 HEAD
+git diff --name-only b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a HEAD
 ```
 
-測試 README-only skip：
+測試雙批次 README-only skip：
 
 ```sh
 python3 -B tools/ux4-uat-operations-uc08-14/run_operations.py \
