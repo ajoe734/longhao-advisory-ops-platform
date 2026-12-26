@@ -192,3 +192,28 @@ PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 \
 - 開通同步只接受目前版本的模型，送前一版遭拒。
 
 既有案例只更動資料表數量（5 改 6、並存 8 改 9）。同一申辦可有多份交接，因此移除交接表以申辦唯一的限制；同一交接仍只屬於一件申辦。
+
+## 8. 每期開通事件與恢復隔離
+
+Claude2 對 [PR #592](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/592) 的 R1 退修指出，一件申辦只有一列同步狀態，首期的不可變回執會阻止續期記錄新事件。上一版 `f8351572fbb2d40ab29b1da894830aae6611d1ee` 的 HTTP 重現及新版分欄行為見[原驗收文件 §9](../modules/ux5_subscription/ux5-subflow-behavior.md#9-pr-592-退修與新候選核對)。
+
+| 位置 | 修正及回歸 |
+| --- | --- |
+| `contract.subscription_activation_sync` | 申辦加外送鍵辨識同步列，同一申辦的完整權益集合仍唯一，拒絕重排、大小寫變體、重複或過期權益。回執及首次送出時間仍不可改。 |
+| `contract.subscription_activation_retry` | 外鍵與鎖定、補登、查詢排程的觸發器都指向同一期的外送鍵。舊期已確認不會阻塞新期，舊期重送也不能替代新期的證據。 |
+| `test_period_receipts_and_retries_are_isolated_across_reconnect` | 在正式表建立接續的兩期服務，執行 `Subscriptions.sync_active`、`retry_activation`。重新連線讀回兩列，核對新權益與重送證據只屬新一期，舊期回執逐欄不變。 |
+| `test_sql_syntax_rls_grants_and_pricing_proposal_compatibility` 與既有案例 | 保留先前的隔離、併發、回滾、版本與報價提案並存測試。 |
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/diagnostics/test_ux5_subscription_persistence.py --tb=short
+```
+
+首次 `cf2ba1e9b01ed40af0efd82f00ebf0947d3739de` 退出碼 1，23 passed、1 failed。診斷輔助函式 `_store` 讀取直接回執時假定必有 `backfilled_at`。改為依合約讀取可省略值，`d0142fe7` 的檔案內容重跑 24 passed。產品版 `e26a5a035237349b7d982ab6f3b91984a459cc59` 再跑退出碼 0，24 passed、0 skipped。
+
+| 檔案 | SHA-256 |
+| --- | --- |
+| `subscription-persistence.sql` | `77b02a41d2a10ec6c747b82927cec1935ada75e449617c8b002e8b635af932b6` |
+| `subscription-persistence-contract.md` | `f7c5a05423b453279839c49081f4bab1c776158f5895cb92306625abc35f6e88` |
+| `test_ux5_subscription_persistence.py` | `aeb011d35cbfcc973bd443dde33c298afc4f6b2b0afbc373516d2dc1f6ebd147` |
+
+此為一次性 Unix socket PostgreSQL 16 診斷，使用正式 migration 加本案 SQL 提案。合成來源與 M02 權益讀取的替身範圍同 §6.3。服務尚未接上 PostgreSQL repository，診斷不涵蓋正式服務重啟與外部網站驗收。這份診斷未納入既有 CI，請 reviewer 在候選 SHA 另跑上述命令。

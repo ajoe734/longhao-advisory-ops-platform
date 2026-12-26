@@ -203,7 +203,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | A-2 自動彙總承接條件，需人工才開 S04.2 | 需修改：唯一可承接的 `company_acceptor` 讀不到申辦（M01 回 404），抽屜無法使用 | 已補：M02 新增唯讀 `get_company_acceptance_review`，提供命令所需的版本與引用 | Q `test_the_acceptor_reads_*`；D 承接案例只用 `company_acceptor` |
 | A-3 收款條件依契約 | 需修改（G1） | 已補 | P `a_n01_payment_is_a_condition_only_*` |
 | A-4 每份契約獨立權益 | 已符合 | 沿用，另列同客戶其他有效契約 | P `a_n01`、`d_n01`；Q |
-| A-5 同步並取得可用回執 | 已符合 | 沿用 | P `a_n01`；Q `test_a_case_always_shows_*` |
+| A-5 同步並取得可用回執 | 需修改，續約沿用舊期回執（R1） | 已補當期權益與組合比對，缺回執列為網站待查 | P `a_n01`、`review_r1_*`、Q `test_a_case_always_shows_*` |
 | B-1 定位阻塞項，一般角色只見中性限制 | 需修改：只有分欄，沒有阻塞項與清單，須自行輸入申辦 ID | 已補：`waiting_on`、案件摘要與依下一處理人分類的清單。清單給契約營運與承接人，客戶作業員沿用 M01 申請佇列 | Q；D 案件摘要、清單 |
 | B-2 判斷補正或不承接，列明修正項 | 缺：只有理由代碼 | 已補：退回必須列補正項目，每項有負責人 | Q；D `a return names *` |
 | B-3 確認對客內容與已收款處理 | 缺 | 已補：對客說明預覽、原款項編號與處理原則 | D |
@@ -215,7 +215,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | C-4 確認未執行且仍有效才恢復同一命令 | 缺（G6b） | 已補 | P `c_n01_retry_*`；D |
 | C-5 核對可用並說明服務異常 | 已符合：分開顯示網站可用狀態 | 沿用。補償依 UC-14 原案處理 | P；S |
 | D-1 選定契約與關係 | 需修改：續約、終止沒有關係選擇 | 已補 | D |
-| D-2 核對新條件與客戶同意 | 需修改（G9） | 已補：新價無同意證據不得送出 | P `d_e03_*`；D |
+| D-2 核對新條件與客戶同意 | 需修改（G9、R2、R3） | 伺服器核對核定方案及會員本人同意文件，來源限制見 §9 | P `d_e03_*`、`review_r2_*`、`review_r3_*`、D |
 | D-3 確認生效日與權益影響 | 需修改（G10） | 已補：到約定生效日才截止 | P `d_n01_future_*`；D |
 | D-4 生效日調整並重新彙總權益 | 已符合 | 沿用 | P `d_n01` |
 | D-5 履約截止與退款分別追蹤 | 需修改：退款沒有出現在契約畫面 | 已補兩條時間線與原退款連結 | P `d_e02`；D |
@@ -241,13 +241,13 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | S04.1 正常自動推進 | 已符合：九列條件各有狀態、依據、責任與下一步，只有阻塞項標示 | D；L |
 | S04.1 款項待查 | 已符合：交財會查原交易，沒有自行勾選收款 | D |
 | S04.1 簽署結果未知 | 已符合：顯示原事件與最後查詢時間，不提供重簽 | D |
-| S04.1 前台未開通 | 已符合 | S；L |
+| S04.1 前台未開通 | 續期後未取得新回執仍待查，員工及會員都不顯示已可用 | P `review_r1_*`、S、L |
 | S04.1 資料載入錯誤 | 已符合：保留最後成功時點，不顯示為待簽或未付款。清單失敗也不顯示為無案件 | [ux5-progress-load-recovery.test.mjs](../contracts_entitlements/ux5-progress-load-recovery.test.mjs)；D |
 | S04.2 待決定 | 已符合：決定對象、待決原因、條件與依據紀錄 | D；L |
 | S04.2 客戶更新條件 | 已符合：版本衝突保留草稿，重看新版後再決定。客戶改版後，原簽署不再可選，待重簽 | P `b_e01_revised_*`；D |
-| S04.2 暫無合格容量 | 已補：沒有可行安排時不可承接。延後起始須附客戶同意證據，由伺服器核對。**容量來源與最早可承接日期未核定（TBD）**，由承接人判斷 | P `b_n01_without_capacity_*`；Q；D |
+| S04.2 暫無合格容量 | 已補：沒有可行安排時不可承接。延後起始須附客戶同意證據，伺服器核對歸屬及文件摘要（§9）。**容量來源與最早可承接日期未核定（TBD）**，由承接人判斷 | P `b_n01_without_capacity_*`；Q；D |
 | S04.2 無權限 | **部分符合**：顯示待授權承接人處理，財會收款不能替代。現有工作項目沒有承接的轉派命令，其他承接人可由「待公司決定」視圖接手 | Q；D |
-| S04.3 等待客戶同意 | 已符合 | D |
+| S04.3 等待客戶同意 | 改價或改日期時清除先前填入的同意證據，伺服器仍須核對公司條件 | P `d_e03_*`、D |
 | S04.3 終止已生效，退款待查 | 已符合：兩行並列 | D |
 | S04.3 續約尚未開始 | 已符合 | D |
 | S04.3 原契約仍並行 | 已符合：分列受影響與保留的權益。**待發內容未列**，須由 `UX5-DELIVERY` 提供讀取介面 | D；L |
@@ -548,3 +548,38 @@ M01 套件的兩項失敗：
 | `sync_retries`：重送命令的防重紀錄 | 沒有對應資料表 | 以 `core.idempotency_record` 的 `retry_subscription_activation` 收據綁定申辦 |
 
 實作與上表有一處不同：`retried_at`、`not_executed_ref` 沒有加在同步列，而是與防重紀錄一起放在只能新增的 `contract.subscription_activation_retry`，避免第二次重送覆蓋第一次的證據。`ci.yml` 不執行這份測試，須由 Claude2 在同一 SHA 重跑。G4 的分版保存已加入同一份提案，見[儲存驗證 §7](../../diagnostics/ux5-subscription-persistence.md#7-原案改版)。
+
+## 9. PR #592 退修與新候選核對
+
+Claude2 於 2026-12-26 01:36 UTC 退回 [#592](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/592) 的 `f8351572fbb2d40ab29b1da894830aae6611d1ee`，原 generation 為 `14dced1668f446d798eea68cc0e193a3`。本機、遠端與 PR 原本同版。指定分支 `codex/ux5-subscription` 從 `origin/dev@3bd10f83811dbc146a53e1306f5d64f53e6737c3` 出發，合併提交 `a881d442ad03e3ea35ccf8e8841cfbd7eb794b63` 保留原分支歷史。新候選完整 SHA 由本輪 PR head 及原生 handoff 記錄。§8.1–8.3 保留逐步對照，§8.4–8.7 保留前輪修正及未驗項。
+
+### 9.1 舊版重現
+
+以 `git archive` 匯出原提交，僅帶入新增 HTTP 探針。下列命令的 7 案皆在進入產品邏輯後失敗，退出碼 1，沒有前置資料或套件錯誤。測試錨點 `c30ed861f9f7df80644092696adca1e2fcdcc2f0` 另含一案跨期恢復，重現指令只挑原先跑的七案。
+
+```bash
+old=$(mktemp -d)
+git archive f8351572fbb2d40ab29b1da894830aae6611d1ee | tar -x -C "$old"
+probe=tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+git show "c30ed861f9f7df80644092696adca1e2fcdcc2f0:$probe" > "$old/$probe"
+(cd "$old" && PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider "$probe" -k 'review_r and not old_unknown' --tb=short)
+```
+
+### 9.2 修正與證據
+
+程式路徑相對於 `apps/api/src/modules/`，測試 P、Q、D、L 見 §8。HTTP 使用 FastAPI TestClient、合成會員和合成網站、金流與核定資料。拒絕案例比對 M02 完整狀態（包含版本、服務、權益、命令收據、工作和 outbox）、M14 付款及網站送件。既有 `_audit_failure` 仍記錄安全拒絕，沒有業務寫入。
+
+| 退修或驗收 | 原始碼與操作 | 舊版實際結果 → 修正後 | 版本、命令、退出碼 | 限制 |
+| --- | --- | --- | --- | --- |
+| R1 續期回執與恢復 | `subscriptions/service.py` 的 `_period_sync`、`_matches_receipt` 供 `progress`、`sync_active`、`retry_activation` 共用。合成來源以租戶、申辦和當期排序後權益查詢及送出，回執另核對組合。 | 舊版新期仍顯示已確認，回執屬舊權益，2 failed → P 的當期直接確認、待查補登、舊期未知轉新期恢復皆通過。每期只初送一次，保留舊期資料。 | `b7416328067241841a0e34b1f70fee8702fa0230`，P `-k review_r1`，3 passed，0。另見[儲存診斷 §8](../../diagnostics/ux5-subscription-persistence.md#8-每期開通事件與恢復隔離) | 尚無正式 LegendFlow provider 驗證。合成同步仍在記憶體。 |
+| R2 自訂續約條件 | `contracts_entitlements/service.py#create_contract_amendment` 先核對授權、版本、期間與前一服務。`subscriptions/http.py#install` 接入 `Subscriptions.guard_renewal`，固定方案比對 PLANS，模型另用 M03 現行清單及有效報價。 | 會員改價為 1 回 201 → 409。變更幣別、版本、數量、週期、稅務對應或契約包也拒絕。改送其他變更類別仍受限。相同條件可續約，調價須有核定來源。 | `0a8b092d54a5f3c3345a0d78f8765d47579b4c5e`，P `-k 'review_r2 or d_e03_overlap_gap'`，2 passed，0 | 無訂閱目錄綁定的既有契約只接受原承接條件。公司價格政策及正式報價交接 TBD。 |
+| R3 延後起始與續約同意 | `contracts_entitlements/plugin.py` 保留 `register_asset` 的客戶與文件摘要。`ports.py#FakeEvidenceStore.confirms` 和服務的 `_verify_consent` 共同核對。決定快照及 `domain.py#AmendmentRecord` 保存證據引用與摘要。 | 他人或本人隱私同意，承接回 200、變更回 201，共 4 failed → 422。缺歸屬、拒絕、錯日期、錯簽署、錯契約及錯價均拒絕。本人正確文件可承接或續約。 | `722a49f60619c2d94d4ee81323019dfb80456dfb`，P `-k 'review_r3 or d_e03_overlap_gap or b_n01_without_capacity'`，6 passed，0 | 僅合成文件驗證。正式來源限制見下文。 |
+| `operational_acceptance_sha` | 實際合併後，依合併 SHA 重跑訂閱、權限、付款、退款、MATCH 及恢復案例 | 待合併 | 尚無 merge SHA | 不採用退修候選的 CI。 |
+| `ux_v5_acceptance_report` | 合併版 PR 證據須含 UC-04-A 至 D、九項例外及 S04.1–S04.3，包含 1440×900 繁中瀏覽器收證 | 待驗 | 尚無合併後報告 | 本 VM 不啟動瀏覽器或產品服務。 |
+
+`SyntheticWorld.register_asset` 沒有獨立的同意用途、撤回狀態或本人簽驗欄位。M01 的一般同意投影只提供歸屬及通用內容，無法證明本人同意本次條件，兩個新欄位都拒用。合成正例由測試登錄確切文件，服務以 `canonical_hash` 核對完整文件，包含 `granted=true` 及下列用途。未提供相符摘要時不依標籤猜測。正式同意提供者、本人簽驗及撤回查詢仍待串接。
+
+- `later_start` 綁定申辦、契約包、本人簽署版本、起始時點與付款條件版本。
+- `contract_amendment` 綁定契約、變更類別、契約包、起始時點與完整服務選擇。P 的調價正例在合成核定方案及 M03 報價都改為相同條件後才成功。
+
+HTTP 路徑、請求欄位、事件、RBAC 及正式 migration 均沿用 #592。S04.2 `AcceptanceWorkbench` 與 S04.3 `ContractChangePanel` 保留既有送件入口，編輯條件時清除失效的證據引用。驗證仍由服務執行。
