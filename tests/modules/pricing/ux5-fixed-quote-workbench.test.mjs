@@ -12,6 +12,7 @@ const require = createRequire(new URL("package.json", admin));
 const { JSDOM } = require("jsdom");
 const { window } = new JSDOM("<main></main>");
 const { document } = window;
+Object.assign(window, { innerWidth: 1440, innerHeight: 900 });
 Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
 after(() => window.close());
 const { act, createElement } = require("react");
@@ -871,12 +872,12 @@ test("S13.3 keeps the decision, reason and old consent separate", async t => {
     customer_reason: "暫無需求", receipts: ["rejected"], changes: ["amount"],
     clarifications: [{ version: 2, evidence_id: "original-2" }] }));
   await ui.click("讀取最新報價");
+  if (process.env.PRICING_DOM) console.log("S13.3", ui.main.innerHTML);
   for (const label of ["暫無需求", "核定說明", "original-2", "不可移用", "amount"]) assert.ok(ui.text().includes(label));
   assert.equal(ui.posts().length, 0);
 });
 
 test("S13.1 synthetic 1440×900 DOM requires current version and stops after conflict", async t => {
-  Object.assign(window, { innerWidth: 1440, innerHeight: 900 });
   const main = document.querySelector("main");
   const root = createRoot(main);
   t.after(() => act(() => root.unmount()));
@@ -893,6 +894,7 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
   assert.equal(main.querySelectorAll("button").length, 1);
   await act(async () => main.querySelector("button").click());
   assert.match(main.textContent, /4 戶/);
+  if (process.env.PRICING_DOM) console.log("S13.1", main.innerHTML);
   await act(async () => main.querySelectorAll("button")[1].click());
   assert.match(main.textContent, /版本或條件已變更/);
   assert.equal(main.querySelectorAll("button").length, 1);

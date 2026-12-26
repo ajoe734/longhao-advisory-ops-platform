@@ -10,6 +10,7 @@ const require = createRequire(new URL("package.json", admin));
 const { JSDOM } = require("jsdom");
 const { window } = new JSDOM("<main></main>");
 const { document } = window;
+Object.assign(window, { innerWidth: 1440, innerHeight: 900 });
 Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
 after(() => window.close());
 const { act, createElement } = require("react");
@@ -321,6 +322,7 @@ test("S13.2 saves only the decision and version after an authorized read", async
     calls.push({url, init});
     return Response.json({ choice: "proposal", version: 1 });
   }, 0)});
+  if (process.env.PRICING_DOM) console.log("S13.2", ui.node.innerHTML);
   await act(async () => ui.node.querySelectorAll("input")[2].click());
   await act(async () => ui.button().click());
   assert.match(ui.text(), /已保存內部試算/);
