@@ -859,14 +859,17 @@ class CrmService:
                     continue
                 if contract.service_ends_at <= now + _RENEWAL_WINDOW:
                     cycle = self._renewal_cycle(contract.contract_id, contract.service_ends_at)
-                    existing = (tenant_id, f"{contract.customer_id}:renewal:{cycle}") in state.work_item_by_dedupe
+                    existing = state.work_item_by_dedupe.get((tenant_id, f"{contract.customer_id}:renewal:{cycle}"))
+                    if existing and state.work_items[tenant_id, existing].status not in WORK_ITEM_OPEN_DB_STATUSES:
+                        skipped += 1
+                        continue
                     if contract.service_ends_at < now and not existing:
                         continue
                     if self._renewal_needs_no_offer(state, contract, now):
                         if not existing:
                             skipped += 1
                             continue
-                        self._close_work_item(state, tenant_id, contract.customer_id, "renewal", cycle)
+                        self._complete_work_item(state.work_items[tenant_id, existing], now)
                         updated += 1
                         continue
                     if contract.service_ends_at < now:

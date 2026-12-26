@@ -1107,3 +1107,18 @@ def test_waiting_history_and_case_facts_survive_a_restart(desk, evidence, actors
     case = reopened.get_source_case(actors.sales(), row["opportunity_id"], correlation_id=new_id()).data
     assert case["need_confirmed"] is True and len(case["contacts"]) == 1
     assert OFFERS["guided"].service_code == case["offer"]["service_code"]
+
+
+def test_d_step1_late_payment_closes_the_reminder_only_once(desk):
+    signal = desk.signal("S05", service_ends_at=NOW + timedelta(days=5))
+    contracted(desk, signal)
+    tenant = desk.actors.tenant_id
+    assert desk.service.sweep_worklists(tenant).created == 1
+    desk.now = signal.service_ends_at + timedelta(hours=1)
+    desk.feed.renewals[signal.current_contract_id] = RenewalFacts(
+        signal.service_ends_at, "manual", "settled", new_id(), signal.current_contract_id)
+    assert desk.service.sweep_worklists(tenant).updated == 1
+    item, = desk.todos(signal.customer_id)
+    assert item["state"] == "completed"
+    assert desk.service.sweep_worklists(tenant).updated == 0
+    assert desk.todos(signal.customer_id) == [item]
