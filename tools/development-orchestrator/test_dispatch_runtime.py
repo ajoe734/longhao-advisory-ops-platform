@@ -48,6 +48,29 @@ class FailedEvidenceDispatchTests(FailedEvidenceBoard, unittest.TestCase):
     def process(self):
         return supervisor.process_queue(self.config, self.state, {})
 
+    def test_changed_failed_job_rejects_queued_work_across_restart(self):
+        self.assertTrue(self.dispatch())
+        old, = self.events()
+        observation = {**self.ci, "CI_RUN_URL": self.ci["CI_RUN_URL"] + "9"}
+        self.call("reconcile-candidate", actor="Supervisor", **observation)
+        self.restart()
+        self.assertFalse(self.dispatch())
+        self.snapshot["ci_run_url"] = observation["CI_RUN_URL"]
+        self.request(actor="Supervisor")
+        current = self.task()["acceptance_review_request"]
+        self.assertTrue(supervisor.stale_dispatch_skip_message(self.config, old, {"TOOL": self.task()}))
+        self.process()
+        self.deliver.assert_not_called()
+        self.assertTrue(self.dispatch())
+        self.call("reconcile-candidate", actor="Supervisor", **observation)
+        self.restart()
+        self.assertFalse(self.dispatch())
+        self.assertTrue(self.process())
+        self.deliver.assert_called_once()
+        metadata = self.deliver.call_args.args[0].metadata
+        self.assertEqual(metadata["task"]["acceptance_review_request"], current)
+        self.assertEqual(metadata["failed_evidence_snapshot"], self.snapshot)
+
     def test_no_dispatch_on_open_approval_or_hold_before_or_during_provisioning(self):
         approvals = Path(self.config["paths"]["approval_queue"])
         pending = json.dumps({"pending": [{"task_id": "TOOL", "status": "pending"}]})

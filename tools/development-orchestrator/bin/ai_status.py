@@ -2775,10 +2775,13 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha
 
-    # A new CI disposition supersedes a failure-only route. The original
-    # request and any decision are retained in the append-only activity log.
-    failed_review = is_failed_evidence_request(task.get("acceptance_review_request"))
-    if failed_review and ci_status and ci_status != "failure":
+    # A failure at another job, run or PR needs an explicit new request.
+    # Retire the old route in the same transaction as the observation. Do
+    # not treat a temporary dispatch hold as a change of evidence.
+    request = task.get("acceptance_review_request")
+    failed_review = is_failed_evidence_request(request)
+    if failed_review and any(request.get(key) != task.get(key) for key in (
+            "ci_status", "ci_sha", "ci_run_url", "pr_url")):
         task.pop("acceptance_review_request")
         failed_review = False
 
