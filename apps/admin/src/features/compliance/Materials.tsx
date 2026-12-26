@@ -223,7 +223,7 @@ function Review({ row, unready }: { row: Variant; unready: string }) {
 // Entered only for something that was held. Attendance alone authorizes no contact.
 function readActivity(data: FormData): Omit<Activity, "consent_evidence_asset_id"> | undefined {
   const held_at = moment(data, "held_at"), ended_at = moment(data, "ended_at"), attendees = value(data, "attendees");
-  const consent_refs = [...new Set(value(data, "consent_refs").split(/\s+/).filter(Boolean))];
+  const consent_refs = [...new Set(value(data, "consent_refs").split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
   const people = [0, 1, 2].map(index => ["name", "ref", "until"].map(key => value(data, `speaker_${index}_${key}`)));
   if (!together("活動開始與結束時間須一併填寫", held_at, ended_at)) {
     if (attendees || consent_refs.length || value(data, "consent_evidence") || people.flat().some(Boolean)) {

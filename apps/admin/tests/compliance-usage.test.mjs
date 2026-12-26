@@ -96,6 +96,11 @@ async function login(t, actor) {
     if (method !== "GET") writes.push({ url: String(url), headers, body: JSON.parse(init.body) });
     const reply = await ask({ method, path: String(url), headers, body: init.body });
     if (hooks.lose?.(String(url), method)) { hooks.lose = undefined; throw new TypeError("connection lost"); }
+    if (method === "POST" && String(url).endsWith("/uses") && hooks.changeUseReply) {
+      const material = JSON.parse(reply.body);
+      hooks.changeUseReply(material.uses.at(-1));
+      reply.body = JSON.stringify(material);
+    }
     if (method === "GET" && hooks.missingPreview === String(url)) {
       const material = JSON.parse(reply.body);
       material.versions.at(-1).content = "";
@@ -524,6 +529,43 @@ test("S18.1 missing preview blocks approval until reload and future approval gra
   assert.match(maker.button(new RegExp("^" + item.title + " ·")).textContent, /核准 v1 · 尚未開始/);
   assert.equal(maker.button("記錄 v1 合成使用"), undefined);
   assert.deepEqual(maker.writes, []);
+});
+
+test("S18.2 同意聯絡識別碼逐行去重，回執須保留原講者資格與每筆同意", async t => {
+  const item = await approved({ purpose: "event", channel: "event" });
+  const maker = await login(t, "marketing");
+  await maker.open(item.title);
+  const held = await afterObservation(item.view.versions[0].effective_at);
+  for (const [place, change] of [
+    ["hall-speaker", use => { use.activity.speakers[0].qualification_ref = "other-license"; }],
+    ["hall-contact", use => { use.activity.consent_refs[0] = "other-contact"; }],
+    ["hall-evidence", use => { use.consent_evidence = use.evidence; }],
+  ]) {
+    maker.hooks.changeUseReply = change;
+    await maker.submit("記錄 v1 合成使用", {
+      placement: place, evidence: fresh("合成活動紀錄"), cost: "600", opportunities: "0", conversions: "0",
+      held_at: held, ended_at: held, attendees: "10", speaker_0_name: "合成講者", speaker_0_ref: "synthetic-license",
+      consent_refs: "合成識別 A\n合成識別 A\n\n合成識別 B", consent_evidence: fresh("合成同意紀錄"),
+    });
+    await maker.until(() => maker.button("查詢原筆") || maker.text().includes("已保存使用回執"));
+    const sent = maker.posts("/uses").at(-1);
+    assert.deepEqual(sent.body.activity.consent_refs, ["合成識別 A", "合成識別 B"]);
+    assert.ok(maker.button("查詢原筆"), place);
+    assert.doesNotMatch(maker.text(), /已保存使用回執/);
+    await maker.press("查詢原筆");
+    await maker.seen("原命令已確認提交");
+    assert.equal(maker.posts("/command-receipts:lookup").at(-1).body.idempotency_key, sent.headers["idempotency-key"]);
+    await maker.seen(place, usage);
+    assert.match(maker.text(usage), /出席 10 人 · 同意聯絡 2 人/);
+  }
+  assert.equal(maker.posts("/uses").length, 3);
+  const saved = await review(item.view.id);
+  assert.equal(saved.uses.length, 3);
+  for (const use of saved.uses) {
+    assert.equal(use.activity.speakers[0].qualification_ref, "synthetic-license");
+    assert.deepEqual(use.activity.consent_refs, ["合成識別 A", "合成識別 B"]);
+    assert.equal(use.consent_evidence.asset_id, use.activity.consent_evidence_asset_id);
+  }
 });
 
 // Built HTML, CSS and JS with the same in-process HTTP application as the DOM suite.
