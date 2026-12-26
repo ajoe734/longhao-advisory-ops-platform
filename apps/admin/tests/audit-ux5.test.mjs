@@ -582,16 +582,17 @@ test("S20.1 selects an authorized subject without copying a UUID and excludes ma
   } finally { await view.unmount(); }
 });
 
-test("S20.3 selects a fresh matching operation on a new case after submission and sends only its M14 ID", async () => {
+for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other actor reads" : "writes"} and sends the M14 ID`, async () => {
+  const source = read ? { ...sample.source, action: "m07.get_report" } : sample.source;
   const latest = { id: id(81), actor_id: id(5), at: "2028-03-11T00:00:00.000001Z", sha256: hashB, summary: "完成改善", evidence_text: "新控制",
     control_period_start: "2028-03-04", control_period_end: "2028-03-10" };
   const finding = { id: id(82), workpaper_id: id(11), title: "缺失", description: "說明", severity: "high",
     due_on: "2028-04-01", responsible_unit: "finance", owner_id: id(5), state: "submitted", submissions: [latest],
     reviews: [], created_at: time, created_by: id(2) };
-  const plan = makePlan({ state: "evidence_ready", version: 7, samples: [sample], findings: [finding],
+  const plan = makePlan({ state: "evidence_ready", version: 7, samples: [{ ...sample, source }], findings: [finding],
     workpapers: [{ id: id(11), title: "底稿", sample_ids: [sample.id], procedure: "核對", conclusion: "失效" }],
     allowed_actions: ["review_audit_finding"] });
-  const fresh = { ...sample.source, id: id(90), aggregate_id: id(92), occurred_at: "2028-03-11T12:00:00Z" };
+  const fresh = { ...source, actor_id: id(2), id: id(90), aggregate_id: id(92), occurred_at: "2028-03-11T12:00:00Z" };
   let submitted;
   const api = new AuditApi(async (path, init) => {
     if (init.method === "POST") {
@@ -599,7 +600,10 @@ test("S20.3 selects a fresh matching operation on a new case after submission an
       return jsonResponse({ ...plan, version: 8, findings: [{ ...finding, state: "closed", reviews: [submitted] }] });
     }
     const same = { ...fresh, aggregate_id: sample.source.aggregate_id };
-    return jsonResponse({ items: [sample.source, { ...fresh, id: id(91), action: "m07.edit" },
+    return jsonResponse({ items: [source,
+      ...(read ? [{ ...fresh, id: id(101), actor_id: plan.reviewer_id },
+        { ...same, id: id(102), actor_id: plan.reviewer_id }, { ...same, id: id(103), actor_id: null },
+        { ...same, id: id(104), action: "m07.publish" }, { ...same, id: id(105), occurred_at: time }] : []), { ...fresh, id: id(91), action: "m07.edit" },
       { ...fresh, id: id(93), occurred_at: latest.at },
       { ...same, id: id(94), action: "m14.get_accounting_export" },
       { ...same, id: id(95), action: "m14.get_revenue_run" },

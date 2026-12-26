@@ -596,3 +596,69 @@ def test_recheck_window(case, scenario):
         assert closed["findings"][0]["reviews"][0]["recheck_sample_ids"] == [event_id]
         assert closed["evidence_pack"] == case["published"]["evidence_pack"]
         assert post(client, path + "/reports", {"note": "結案報告"}, LEAD, version=8).status_code == 201
+
+
+def test_read_sample(platform, schemas):
+    """Only the GET is linked to this paper, even though the entire population is sealed."""
+    from dataclasses import replace
+    from modules.audit.service import APPROVE
+    from tests.modules.audit.test_ux5_population_lock import POLICY
+
+    client, runtime = platform
+    audit = runtime.commands._handlers[f"m14.{APPROVE}"].handler.__self__
+    ledger = audit.evidence.service.finance.repository
+
+    def export():
+        response = post(client, "/evidence-exports", {
+            "scope": "customer", "subject_id": str(uuid4()), "purpose": "internal_audit",
+            "include_restricted_aml": False, "approval_record_id": internal_asset(client),
+            "expires_at": (utc_now() + timedelta(days=1)).isoformat(),
+        }, LEAD)
+        assert response.status_code == 202, response.text
+        return response.json()["id"]
+
+    def read(subject, actor):
+        assert get(client, f"/evidence-exports/{subject}", actor).status_code == 200
+        row = ledger.snapshot().audit_events[-1]
+        assert row.action.endswith("get_evidence_export") and row.actor_id == identity(client, actor)
+        return row
+
+    original = export()
+    create = ledger.snapshot().audit_events[-1]
+    sampled = read(original, LEAD)
+    failure = replace(create, id=str(uuid4()), outcome="failed")
+    ledger.atomic(lambda state: state.audit_events.append(failure))
+    audit.sampling_policy = dict(POLICY, size=3)
+    path, _ = approve_plan(client, plan_body(client, vars(sampled)), LEAD, schemas)
+    for version, row in enumerate((create, sampled, failure), 2):
+        checked(post(client, path + "/samples", {"source_event_id": row.id, "selection_reason": "全查",
+                                                 "collection_minutes": 3}, version=version), 201, schemas)
+    sealed = checked(post(client, path + "/evidence-pack", {"note": "封存"}, version=5), 200, schemas)
+    sample_id, = [s["id"] for s in sealed["samples"] if s["source"]["id"] == sampled.id]
+    paper = checked(post(client, path + "/workpapers", {"sample_ids": [sample_id], "title": "讀取控制",
+                    "procedure": "查核調閱", "conclusion": "需改善"}, version=6), 201, schemas)
+    found = checked(post(client, path + "/findings", {
+        "title": "調閱缺失", "description": "補強查核", "severity": "high", "due_on": day(10),
+        "workpaper_id": paper["workpapers"][0]["id"], "responsible_unit": "finance",
+        "owner_id": identity(client, OWNER)}, version=7), 201, schemas)
+    finding = path + "/findings/" + found["findings"][0]["id"]
+    early = read(original, LEAD)
+    receipt = post(client, finding + "/remediation", {"summary": "改善", "evidence_text": "運作紀錄",
+                   **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)]}, OWNER, version=8).json()
+
+    def close(*ids):
+        return post(client, finding + "/review", {"decision": "close", "note": "調閱複查",
+                    "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+                    "recheck_sample_ids": list(ids)}, REVIEWER, version=9)
+
+    other = export()
+    for invalid in (early.id, read(original, REVIEWER).id, read(other, REVIEWER).id,
+                    fresh_event(client, path, action="m14.list_evidence_exports"),
+                    fresh_event(client, path, action=sampled.action, actor_id=None)):
+        refused(runtime, lambda: close(invalid), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
+    valid = [read(subject, LEAD).id for subject in (original, other)]
+    closed = checked(close(*valid), 200, schemas)
+    assert closed["findings"][0]["state"] == "closed"
+    assert closed["findings"][0]["reviews"][0]["recheck_sample_ids"] == valid
+    assert closed["evidence_pack"] == sealed["evidence_pack"]
+    checked(post(client, path + "/reports", {"note": "結案報告"}, version=10), 201, schemas)
