@@ -219,6 +219,14 @@ class SyntheticSourceInputs:
                     if tenant == tenant_id and row.contract_id == contract_id and entitlement_id in (None, key)]
             if not rows:
                 return None
+            # The unscoped reminder comes from contract.effective (the initial term).
+            # An unpaid amendment already has its own, later entitlement.
+            if entitlement_id is None:
+                rows = [item for item in rows
+                        if (period := state.contract_services.get((tenant_id, item.contract_service_id)))
+                        and period.predecessor_service_id is None]
+                if not rows:
+                    return None
             row = max(rows, key=lambda item: item.valid_until)
             service = state.contract_services.get((tenant_id, row.contract_service_id))
             # An upgrade also names the contract before it. Only the same service continues this one.
@@ -226,12 +234,22 @@ class SyntheticSourceInputs:
                               if tenant == tenant_id and later.preceding_contract_id == contract_id
                               and later.customer_id == row.customer_id and later.status in {"accepted", "effective"}
                               and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
-            return row, bool(service and service.auto_renew), successor
+            extensions = [period.id for (tenant, _), period in state.contract_services.items()
+                          if tenant == tenant_id and period.contract_id == contract_id
+                          and period.predecessor_service_id == row.contract_service_id
+                          and period.service_code == row.feature_code and period.starts_at == row.valid_until]
+            return row, bool(service and service.auto_renew), successor, extensions
 
         found = self._read("M02", read)
         if not found:
             return None
-        entitlement, automatic, successor = found
+        entitlement, automatic, successor, extensions = found
+        # M02 binds the confirmed receipt to the specific renewed service period.
+        for period_id in extensions:
+            receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
+            if receipt:
+                return RenewalFacts(entitlement.valid_until, "automatic" if automatic else "manual",
+                                    "settled", receipt, contract_id)
 
         def payments(state):
             rows = []

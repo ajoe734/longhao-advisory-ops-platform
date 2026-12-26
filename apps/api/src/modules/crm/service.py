@@ -857,13 +857,20 @@ class CrmService:
             for (tenant, _), contract in list(state.contracts.items()):
                 if tenant != tenant_id or contract.terminated_at is not None or contract.service_ends_at is None:
                     continue
-                if now <= contract.service_ends_at <= now + _RENEWAL_WINDOW:
+                if contract.service_ends_at <= now + _RENEWAL_WINDOW:
                     cycle = self._renewal_cycle(contract.contract_id, contract.service_ends_at)
+                    existing = (tenant_id, f"{contract.customer_id}:renewal:{cycle}") in state.work_item_by_dedupe
+                    if contract.service_ends_at < now and not existing:
+                        continue
                     if self._renewal_needs_no_offer(state, contract, now):
-                        if (tenant_id, f"{contract.customer_id}:renewal:{cycle}") not in state.work_item_by_dedupe:
+                        if not existing:
                             skipped += 1
                             continue
                         self._close_work_item(state, tenant_id, contract.customer_id, "renewal", cycle)
+                        updated += 1
+                        continue
+                    if contract.service_ends_at < now:
+                        continue
                     before = len(state.work_items)
                     self._upsert_work_item(
                         state, tenant_id, customer_id=contract.customer_id, opportunity_id=None, worklist="renewal",
