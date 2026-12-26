@@ -249,6 +249,34 @@ python3 -m pytest -q -p no:cacheprovider "$testfile" tests/modules/catalog/test_
 
 首次同步由 `8bc15462` 比較 `601142f7` 與 `2e94ae10`，從合併後的 `api/build_contracts.py` 產生 `abcdc273`。#606 進入 dev 後再以 `2e94ae10` 比較 `d2e42cc4` 和 `bbf3943e`，僅 `api/schema-index.json` 衝突。兩輪都逐鍵比較 OpenAPI 操作、operation-catalog、schema、fixture 和事件的完整值。相對基準只有單方改動時保留該方，沒有雙方不一致或遺漏。第二輪操作 281、schema 529、fixture 281、事件 74。每輪確切候選 SHA、命令與各自的 CI 見 [PR #569](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/569)。
 
+### #569 最後一輪驗證與分支交接（2026-12-26）
+
+[PR #569](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/569) 的來源分支為 `claude2/ux5-catalog`。基準為 `bbf3943ec4b0f4f7c337aa195a81c73bf6b945a2`，受測版本為 `23c3eb112ed0900e7625ea48b68f9aae93559ae5`。接手的 `codex/ux5-catalog` 已保留該提交及前次合併歷史。下表記錄 [51937039136](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937039136) 的六項成功結果及同版 VM 驗證。新分支交審的 SHA、CI 與獨審結論另以對應 PR 和任務紀錄為準。
+
+| 驗證 | 版次、指令或證據 | 實際結果與範圍 |
+| --- | --- | --- |
+| UTC 格式、恢復回執、三條子流程與收據欄位 | 上節的隔離副本命令及下方第一條 pytest | `601142f7` 重現兩項失敗，退出 1。`23c3eb11` 38 過，退出 0，含六個證據缺漏／改值負例 |
+| 組裝權限與合成流程 | VM，Python 3.12.3，QA4、QA5 | 18 過，退出 0。組裝後四個員工角色的服務影響查詢均為 403，正例使用合成授權與關聯 |
+| VM 收據與畫面 | 下方收據、建置與 Node 22.23.5 命令 | 收據 118 過，含上述七個收據案例。建置成功，Node 234 過、2 略過，均退出 0。兩個瀏覽器案例在 hosted 執行 |
+| 契約與資料庫提案 | 產生器 parity、契約、文件、SQL 語法與乾淨副本公開庫檢查 | 均退出 0。281 項操作、529 個 schema、74 個事件。與兩個 parent 依共同基準逐鍵比對無遺漏 |
+| 模組與 QA | [contracts-and-documentation](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937039136/job/160578859027)，`python scripts/run_module_tests.py qa` | 目錄 371 過、QA 451 過，兩組均無略過。33 組合計 6280 過、153 預期失敗、0 略過、0 失敗 |
+| PostgreSQL 16 | [database-runtime-and-isolation](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937039136/job/160578858771)，`pg16-module-storage-51937039136-1` | 目錄五檔合計 252 過、0 略過。依序套用 migrations、M05/002、catalog-persistence.sql，未部署 |
+| S02.1、S02.2 及 A／B／C | [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937039136/job/160578859061)，`catalog-layout.test.mjs` | 直接 checkout `23c3eb11`。Chrome 1440×900 繁中六處核對來源、權限不足、同步未知、風險變更、限制與恢復。Node 3572 過、0 略過，離線 1185 過。另三個瀏覽器 job 只涵蓋診斷與退款 |
+
+資料庫和模組 job 的 checkout 為 GitHub 試合併 `4a10df30da7f3793191948d00914e68ebeb96450`。以 `git rev-parse <sha>^{tree}` 核對，與 `23c3eb11` 的樹均為 `c266e32bbcec9ec58de5b1182c75578edd1525d0`。試合併不作為實際合併證據。
+
+[ux5-uat-51937039136-1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937039136/artifacts/17907837754) 的 `catalog/receipt.json` SHA-256 為 `3529d352c11ec9fc0f64d1ee702245ae84a0c8a26117d6765e703d256429a4a0`。該收據僅選跑 S02.1，1 過、354 未執行，整體 `PARTIAL`，驗收 `NOT_RUN`。S02.2 互動見上述 Node job 的第 13 個測試。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/catalog/test_ux5_catalog_{contract,subflow_behavior}.py tests/modules/catalog/test_ux5_receipt_evidence_fields.py
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short qa/test_ux_v{5,4}_catalog.py
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/e2e/ux5_uat/test_catalog.py tests/e2e/ux5_uat/test_runner.py tests/modules/catalog/test_ux5_receipt_evidence_fields.py
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 --test-reporter=tap apps/admin/tests/{foundation,catalog-layout,catalog-subflows}.test.mjs tests/modules/catalog/ux5-*.test.mjs
+for check in validate_contracts check_contract_generator_parity validate_docs validate_sql check_public_repository; do python3 "scripts/$check.py" || exit 1; done
+```
+
 ## 未驗與 TBD
 
 - 組裝後的端到端結果未驗。組裝應用目前對服務影響一律回 403，見 QA5 `composed_host_still_refuses_the_unassigned_scope`，需等上節 `plugin.py` 接線。
