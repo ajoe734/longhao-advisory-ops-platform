@@ -893,3 +893,58 @@ def test_a_late_conflict_is_stored_with_the_version_it_contradicts(pg, operator)
         _ingest(pg.service(), dict(first, event_version=2))  # Version 2 with the content of version 1.
     assert pg.db.execute("SELECT max(kept_version) FROM customer.registration_conflict").fetchone() == (2,)
     assert pg.db.execute("SELECT event_version FROM customer.registration_event ORDER BY 1").fetchall() == [(1,), (1,), (2,)]
+
+
+def test_revised_terms_and_the_next_signature_are_persistent(pg, operator):
+    customer = create_customer(pg.service(), operator, PROOF_A, "revise-create").data["id"]
+    actor, body = customer_context(customer), application_body(customer)
+    application = pg.service().create_application(actor, body, idempotency_key="revise-draft").data["id"]
+
+    def consume(*event):
+        return M01EventConsumer(pg.service().repository, scope=WORKER).consume(incoming(*event)).result_code
+
+    def signed(sequence):
+        signature = str(uuid4())
+        pg.db.execute("""INSERT INTO contract.customer_signature
+                         (tenant_id,id,application_id,package_version_id,customer_id,content_sha256,signed_file_sha256,
+                          signed_asset_id,provider,provider_transaction_id,assurance_level,customer_signed_at,evidence_asset_id)
+                         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'fixture',%s,'aal2',%s,%s)""",
+                      (TENANT, signature, application, PACKAGE, customer, "a"*64, "a"*64, PROOF_A, signature, NOW, PROOF_A))
+        return signature, consume("application.customer_signed", "M02", "application", application, sequence, {
+            "application_id": application, "customer_signature_id": signature, "package_version_id": PACKAGE,
+            "document_sha256": "a"*64, "customer_signed_at": NOW.isoformat()})
+
+    def returned(sequence):
+        return consume("application.company_decided", "M02", "application", application, sequence, {
+            "application_id": application, "acceptance_id": str(uuid4()), "decision": "request_changes", "contract_id": None})
+
+    def stored():
+        return pg.db.execute("""SELECT status, version, customer_signature_id::text, suitability_status, kyc_status, service_selections
+                                FROM customer.application WHERE id=%s""", (application,)).fetchone()
+
+    first, code = signed(1)
+    assert code == "customer_signature_applied"
+    pg.db.execute("UPDATE customer.application SET kyc_status='approved', suitability_status='suitable' WHERE id=%s", (application,))
+    assert returned(2) == "company_decision_applied"
+    selections = [dict(body["service_selections"][0], offer_version="synthetic-v2")]
+    change = {"package_version_id": PACKAGE, "service_selections": selections}
+    version = stored()[1]
+    with pytest.raises(StaleVersionError):
+        pg.service().revise_application(actor, application, change, expected_version=version - 1, idempotency_key="revise-stale")
+    with pytest.raises(ForbiddenError):
+        pg.service().revise_application(operator, application, change, expected_version=version, idempotency_key="revise-staff")
+    with pytest.raises(NotFoundError):
+        pg.service().revise_application(customer_context(str(uuid4())), application, change, expected_version=version, idempotency_key="revise-other")
+    done = pg.service().revise_application(actor, application, change, expected_version=version, idempotency_key="revise-once")
+    # A restarted service answers the same request from its receipt.
+    again = pg.service().revise_application(actor, application, change, expected_version=version, idempotency_key="revise-once")
+    assert (again.data, again.idempotency_replayed) == (done.data, True)
+    assert stored() == ("draft", version + 1, None, "pending", "approved", selections)
+    assert pg.db.execute("SELECT count(*) FROM core.outbox WHERE event_type='application.revised'").fetchone() == (1,)
+
+    second, code = signed(3)
+    assert (code, second != first) == ("customer_signature_applied", True)
+    assert returned(4) == "company_decision_applied"
+    third, code = signed(5)  # The same terms again need no revision.
+    assert code == "customer_signature_replaced"
+    assert stored()[:1] + stored()[2:3] == ("customer_signed", third)

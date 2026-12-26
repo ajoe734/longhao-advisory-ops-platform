@@ -298,6 +298,7 @@ test("App: return via the applications workspace, reopen the same case and switc
       return late.promise;
     }
     if (actor === "staff" && path === "/api/v1/subscriptions/plans") return Response.json({ items: [] });
+    if (actor === "staff" && path === "/api/v1/subscriptions/applications?view=company") return problem(503);
     const application = "/api/v1/applications/" + id;
     if (actor !== "staff" || ![application, application + "/suitability-assessments"].includes(path)) unexpected.push(path);
     return problem(403);

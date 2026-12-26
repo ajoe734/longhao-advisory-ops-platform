@@ -668,6 +668,60 @@ class CustomerIdentityApplicationService:
 
         return self._run_command(context, "create_application", idempotency_key, body, correlation_id, mutate)
 
+    def revise_application(
+        self,
+        context: ActorContext,
+        application_id: str,
+        body: dict[str, Any],
+        *,
+        expected_version: int | None,
+        idempotency_key: str,
+        correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Internal entry for M02: the customer chose new terms after the company returned the signed ones.
+
+        The case, its customer, intent and preceding contract stay. The signature and the suitability
+        assessment belonged to the old terms and end here. KYC and AML are about the person, so they
+        stay. M02 checks first that the company asked for a new signature.
+        """
+        application_id = require_uuid(application_id, "application_id")
+        self._body(body, {"package_version_id", "service_selections"}, {"package_version_id", "service_selections"})
+        package_id = require_uuid(body["package_version_id"], "package_version_id")
+        self._validate_service_selections(body["service_selections"])
+        if context.principal_type != "customer":
+            raise ForbiddenError("only the customer can change what they apply for")
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+
+        def mutate(state: StoreState) -> _Outcome:
+            app = self._stored_application(state, context.tenant_id, application_id)
+            self._authorize_customer_resource(context, app.customer_id, set())
+            self._cas(app.version, expected_version)
+            if app.state != "review_in_progress":
+                raise ConflictError("the application was not returned to the customer", code="application_not_revisable")
+            if app.customer_id in state.unresolved_identities(context.tenant_id):
+                raise ConflictError("身分待釐清，完成覆核前停止新承接", code="identity_review_pending")
+            if any(row.state == "draft" and row.customer_id == app.customer_id and row.package_version_id == package_id
+                   and row.intent == app.intent for (tenant, _), row in state.applications.items() if tenant == context.tenant_id):
+                raise ConflictError("another draft for this package is still open", code="application_draft_in_progress")
+            app.package_version_id = package_id
+            app.service_selections = body["service_selections"]
+            app.state = "draft"
+            app.customer_signature_id = app.customer_signed_at = None
+            app.suitability_assessment_id, app.suitability_status = None, "pending"
+            app.version += 1
+            app.updated_at = now
+            self._emit(
+                state, event_type="application.revised", tenant_id=context.tenant_id, aggregate_type="application",
+                aggregate_id=app.id, aggregate_version=app.version, correlation_id=correlation_id,
+                idempotency_key=f"{idempotency_key}:application-revised",
+                payload={"application_id": app.id, "customer_id": app.customer_id, "package_version_id": app.package_version_id},
+                now=now,
+            )
+            return self._application_outcome(state, app, context, 200)
+
+        return self._run_command(context, "revise_application", idempotency_key, {"application_id": application_id, **body}, correlation_id, mutate)
+
     def withdraw_application(
         self,
         context: ActorContext,
@@ -1229,18 +1283,26 @@ class CustomerIdentityApplicationService:
         ]
         return [code for code, blocked in found if blocked]
 
+    def _item_names(self, registration: LegendFlowRegistration) -> tuple[dict[str, str], bool]:
+        """What the original contains, by code and never with an answer, and whether its questions are published."""
+        answers = self.evidence.answers(registration.tenant_id, str(registration.answer_snapshot_asset_id))
+        names = {"answers_version": "問卷版本", **{row["question_id"]: f"題目 {row['question_id']}" for row in answers or []}}
+        if registration.attachments:
+            names["attachments"] = "全部附件"
+        names.update({row.asset_id: f"附件 {number}（{row.media_type}）" for number, row in enumerate(registration.attachments, 1)})
+        if registration.consent_versions:
+            names["consents"] = "授權紀錄"
+        return names, answers is not None
+
     def _check_items(self, registration: LegendFlowRegistration, codes: list[str], field_name: str, *, strict: bool = False) -> None:
         """Only items of the original can be questioned. An original without published structure cannot be checked.
 
         ``strict`` then allows only its files and sections, for a sender whose codes no operator reads first.
         """
-        answers = self.evidence.answers(registration.tenant_id, str(registration.answer_snapshot_asset_id))
-        if answers is None and not strict:
+        names, structured = self._item_names(registration)
+        if not structured and not strict:
             return
-        items = {"answers_version", *(row["question_id"] for row in answers or []), *(row.asset_id for row in registration.attachments)}
-        items |= {"attachments"} if registration.attachments else set()
-        items |= {"consents"} if registration.consent_versions else set()
-        unknown = sorted(set(codes) - items)
+        unknown = sorted(set(codes) - names.keys())
         if unknown:
             raise ValidationError(f"not in the original answers: {', '.join(unknown)}", code="item_not_in_original", field_name=field_name)
 
@@ -1754,8 +1816,7 @@ class CustomerIdentityApplicationService:
         decision identifies the command, so sending it again never asks the customer twice. The
         question stays until a new version is accepted, even when the application is cancelled.
         """
-        if context.principal_type != "service" or "m01:company_return" not in context.scopes:
-            raise ForbiddenError("company returns are recorded by the contract service")
+        self._authorize_company_returns(context)
         application_id = require_uuid(application_id, "application_id")
         # Free text is refused: what the customer reads must not repeat why the company decided.
         self._body(body, {"decision_id", "decided_at", "correction_items", "requested_fields"},
@@ -1765,16 +1826,20 @@ class CustomerIdentityApplicationService:
             if body.get("requested_fields"):
                 raise ValidationError("requested_fields only apply to customer_data", field_name="requested_fields")
             return ServiceResponse({"state": "not_applicable", "decision_id": decision_id, "application_id": application_id})
-        items = self._codes(body.get("requested_fields"), "requested_fields", 1)
+        items = self._codes(body.get("requested_fields") or [], "requested_fields", 0)
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
         decided_at = min(self._parse_time(body["decided_at"], "decided_at"), now)
+        if not items and self.repository.atomic(
+            lambda state: self._received_before(state, context.tenant_id, application_id, decided_at), scope=Scope.of(context),
+        ):
+            # Only a person whose website had sent nothing by then has no item that could be named.
+            raise ValidationError("name the items the customer has to correct", field_name="requested_fields")
         key = f"company-return:{decision_id}"
 
         def outcome(row: CompanyReturn) -> _Outcome:
-            asked = row.correction_request_id is not None
-            return _Outcome({"state": "correction_requested" if asked else "held", **row.to_api()},
-                            202 if asked else 200, "company_return", decision_id, None)
+            return _Outcome(self._return_view(row), 202 if row.correction_request_id is not None else 200,
+                            "company_return", decision_id, None)
 
         def mutate(state: StoreState) -> _Outcome:
             app = self._stored_application(state, context.tenant_id, application_id)
@@ -1804,20 +1869,78 @@ class CustomerIdentityApplicationService:
         return self._run_command(context, "request_correction_for_company_return", key,
                                  {"application_id": application_id, "decision_id": decision_id, "requested_fields": items}, correlation_id, mutate)
 
+    @staticmethod
+    def _authorize_company_returns(context: ActorContext) -> None:
+        if context.principal_type != "service" or "m01:company_return" not in context.scopes:
+            raise ForbiddenError("company returns are recorded by the contract service")
+
+    @staticmethod
+    def _return_view(row: CompanyReturn) -> dict[str, Any]:
+        return {"state": "held" if row.correction_request_id is None else "correction_requested", **row.to_api()}
+
+    def get_company_return(self, context: ActorContext, decision_id: str) -> ServiceResponse:
+        """What M01 kept for one decision, for M02 to ask when it does not know whether its command arrived.
+
+        It repeats the answer to that command and nothing about the customer, so only the command is audited.
+        """
+        self._authorize_company_returns(context)
+        decision_id = require_uuid(decision_id, "decision_id")
+        row = self.repository.atomic(lambda state: state.company_returns.get((context.tenant_id, decision_id)), scope=Scope.of(context))
+        if row is None:
+            raise NotFoundError("the company return was not recorded")
+        return ServiceResponse(self._return_view(row))
+
+    def get_company_return_items(
+        self, context: ActorContext, application_id: str, *, as_of: datetime, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """The items a ``customer_data`` return decided at ``as_of`` can name. Codes and names only, never an answer.
+
+        ``no_registration`` says the website had sent nothing, which is not the same as an unreadable list.
+        """
+        self._authorize_company_returns(context)
+        application_id = require_uuid(application_id, "application_id")
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> tuple[LegendFlowRegistration | None, set[str]]:
+            app = self._stored_application(state, context.tenant_id, application_id)
+            owners = state.linked_customers(context.tenant_id, app.customer_id)
+            found = self._versions_at(state, context.tenant_id, owners, as_of)
+            self._audit(state, context, "get_company_return_items", "application", app.id, app.version, correlation_id, "succeeded")
+            return (found[0][0] if found else None), owners
+
+        registration, owners = self.repository.atomic(query, scope=Scope.of(context))
+        names = self._item_names(registration)[0] if registration else {}
+        return ServiceResponse({
+            "state": "available" if registration else "no_registration",
+            "items": [{"code": code, "name": name} for code, name in names.items()],
+            "customer_ids": sorted(owners),
+        })
+
+    def _received_before(self, state: StoreState, tenant_id: str, application_id: str, at: datetime) -> bool:
+        app = self._stored_application(state, tenant_id, application_id)
+        return bool(self._versions_at(state, tenant_id, state.linked_customers(tenant_id, app.customer_id), at))
+
+    @staticmethod
+    def _versions_at(
+        state: StoreState, tenant_id: str, customers: set[str], at: datetime,
+    ) -> list[tuple[LegendFlowRegistration, LegendFlowRegistration]]:
+        """Each website account that had submitted something by ``at``: its version then and now, newest first."""
+        found: list[tuple[LegendFlowRegistration, LegendFlowRegistration]] = []
+        for latest in state.latest_registrations(tenant_id, customers):
+            rows = [row for (tenant, registration_id, _), row in state.registrations.items()
+                    if tenant == tenant_id and registration_id == latest.id and row.created_at <= at]
+            if any(row.submission_state != "unsubmitted" for row in rows):
+                found.append((max(rows, key=lambda row: row.version), latest))
+        return sorted(found, key=lambda pair: (pair[0].created_at, pair[0].id), reverse=True)
+
     def _returned_version(
         self, state: StoreState, tenant_id: str, customers: set[str], items: list[str], decided_at: datetime,
     ) -> tuple[LegendFlowRegistration | None, str | None]:
         """The website version a company decision was made on, and why the customer is not asked about it now."""
-        found: list[tuple[LegendFlowRegistration, LegendFlowRegistration]] = []
-        for latest in state.latest_registrations(tenant_id, customers):
-            rows = [row for (tenant, registration_id, _), row in state.registrations.items()
-                    if tenant == tenant_id and registration_id == latest.id and row.created_at <= decided_at]
-            if any(row.submission_state != "unsubmitted" for row in rows):
-                found.append((max(rows, key=lambda row: row.version), latest))
+        found = self._versions_at(state, tenant_id, customers, decided_at)
         if not found:
             return None, "no_registration"
         # A merged person can have several accounts. An open request for the same items comes first.
-        found.sort(key=lambda pair: (pair[0].created_at, pair[0].id), reverse=True)
         found.sort(key=lambda pair: not set(items) <= self._asked_items(state, pair[0]))
         refused: ValidationError | None = None
         for seen, latest in found:

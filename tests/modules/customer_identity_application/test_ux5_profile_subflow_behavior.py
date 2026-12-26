@@ -25,6 +25,7 @@ from modules.customer_identity_application.domain import ActorContext, DomainErr
 from modules.customer_identity_application.ports import VerifiedIdentity
 from qa.test_ux_v4_aml import case_action, decision, post_callback
 from qa.test_ux_v4_profile import _asset, _create_linked_customer, _registration, auth
+from workers.tasks.customer_identity_application import tasks as correction_tasks
 
 
 ADAPTER, OPERATOR, SUPERVISOR, REVIEWER = "legendflow-adapter", "cms-operator", "cms-supervisor", "kyc-reviewer"
@@ -179,20 +180,34 @@ class Desk:
         return self.send(actor, f"/legendflow/registrations/{rid}/correction-requests",
                          {"requested_fields": list(fields), "reason_code": reason, **extra}, version=version, key=key)
 
-    def decided(self, application, decision="request_changes"):
+    @contextmanager
+    def undelivered(self):
+        """M02 keeps the returns decided here until the block ends."""
+        workers = list(self.world.workers)
+        self.world.workers[:] = [row for row in workers if row[0] != "M02.company_return"]
+        try:
+            yield
+        finally:
+            self.world.workers[:] = workers
+
+    def decided(self, application, decision="request_changes", fields=("horizon",)):
         """The acceptor's own M02 decision on an application whose conditions are all recorded."""
-        view = self.read(OPERATOR, f"/applications/{application}")
-        response = self.send("company-acceptor", f"/applications/{application}/company-acceptance", {
-            "decision": decision, "reason_code": "aml_internal_detail", "payment_condition_version": "payment-terms-2026.11",
-            "intended_effective_at": datetime.now(timezone.utc).isoformat(),
-            **{name: view[name] for name in ("package_version_id", "customer_signature_id", "kyc_submission_id",
-                                             "suitability_assessment_id", "business_clearance_id")},
-        }, version=view["version"])
+        response = self.decide_company(application, decision, **(
+            {"correction_items": ["customer_data"], "requested_fields": list(fields)} if decision == "request_changes" else {}))
         assert response.status_code == 200, response.text
         return response.json()
 
+    def decide_company(self, application, decision, **items):
+        view = self.read(OPERATOR, f"/applications/{application}")
+        return self.send("company-acceptor", f"/applications/{application}/company-acceptance", {
+            "decision": decision, "reason_code": "aml_internal_detail", "payment_condition_version": "payment-terms-2026.11",
+            "intended_effective_at": datetime.now(timezone.utc).isoformat(),
+            **{name: view[name] for name in ("package_version_id", "customer_signature_id", "kyc_submission_id",
+                                             "suitability_assessment_id", "business_clearance_id")}, **items,
+        }, version=view["version"])
+
     def returned(self, application, fields=("horizon",), *, scopes=("m01:company_return",), principal="service", **changes):
-        """What M02 hands to M01 after such a decision. UX5-SUBSCRIPTION connects this internal call."""
+        """What M02 hands to M01 after such a decision, through the same internal entry and identity."""
         body = {"decision_id": str(uuid4()), "decided_at": datetime.now(timezone.utc).isoformat(),
                 "correction_items": ["customer_data"], "requested_fields": list(fields), **changes}
         context = ActorContext(self.tenant, self.seeder.actor("entitlement-service"), frozenset(), frozenset(scopes), principal_type=principal)
@@ -1369,7 +1384,13 @@ def test_c_e02_a_company_return_holds_every_later_application_until_a_new_versio
     before, first = signed(), reach_acceptance()
     ready = desk.read(OPERATOR, f"/applications/{first}")
     assert (ready["state"], ready["kyc_status"]) == ("customer_signed", "approved")
-    decision = desk.decided(first)
+    # A return without the items the customer has to correct is refused before anything is recorded.
+    with effects(desk, "M03"):
+        for items in ({}, {"correction_items": ["customer_data"]}, {"correction_items": ["customer_data"], "requested_fields": []}):
+            refused(desk.decide_company(first, "request_changes", **items), 422, "validation_failed")
+    assert not desk.repo.snapshot().company_returns
+    with desk.undelivered():
+        decision = desk.decided(first)
     named = {"decision_id": decision["id"], "decided_at": decision["decided_at"]}
     with effects(desk, company_returns=1, correction_requests=1, jobs=1, notices=1, outbox=1, **DONE):
         done = desk.returned(first, **named)
@@ -1457,7 +1478,10 @@ def test_c_e02_a_company_return_joins_the_open_request(desk):
     assert (view["review_state"], {row["resolution"] for row in view["corrections"]}, view["doubts"]) == ("checked", {"resolved"}, [])
 
 
-def test_c_e02_a_supplement_waits_until_the_original_request_is_confirmed(desk):
+def test_c_e02_a_supplement_waits_until_the_original_request_is_confirmed(desk, monkeypatch):
+    # The retry waits two seconds. On a slow host the real clock made the first request due again before the end.
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(correction_tasks, "utc_now", lambda: now)
     site = desk.signup()
     desk.deliver(contradictory(desk, site))
     application = desk.apply(site.customer, "new").json()["id"]
@@ -1526,6 +1550,61 @@ def test_c_e02_a_company_return_is_refused_without_a_trace(desk):
         desk.returned(other, ["aml_watchlist"])
     with effects(desk, company_returns=1, correction_requests=1, jobs=1, notices=1, **DONE):
         desk.returned(other, ["answers_version", plain.file["asset_id"]])
+
+
+def test_c_e02_the_contract_service_reads_item_names_but_no_answers(desk):
+    site = desk.signup()
+    application = desk.apply(site.customer, "new").json()["id"]
+    service = desk.world.service("M01", "service")
+
+    def context(principal="service", scopes=("m01:company_return",)):
+        return ActorContext(desk.tenant, desk.seeder.actor("entitlement-service"), frozenset({"cms_operator"}), frozenset(scopes), principal_type=principal)
+
+    def items(at=None, **caller):
+        return service.get_company_return_items(context(**caller), application, as_of=at or datetime.now(timezone.utc)).data
+
+    assert items() == {"state": "no_registration", "items": [], "customer_ids": [site.customer]}
+    desk.deliver(desk.event(site, 1, "unsubmitted"))
+    assert items()["state"] == "no_registration"  # An account without a submission has nothing to correct.
+    before = datetime.now(timezone.utc)
+    desk.deliver(contradictory(desk, site, 2))
+    found = items()
+    assert found["state"] == "available" and {row["code"]: row["name"] for row in found["items"]} == {
+        "answers_version": "問卷版本", "horizon": "題目 horizon", "purpose": "題目 purpose", "attachments": "全部附件",
+        site.file["asset_id"]: "附件 1（application/pdf）"}
+    assert "十年後退休" not in json.dumps(found, ensure_ascii=False)
+    assert items(before)["state"] == "no_registration"  # The list belongs to the moment of the decision.
+
+    for caller in ({"principal": "staff"}, {"scopes": ()}, {"scopes": ("m01:create_customer",)}):
+        with stopped(403, "forbidden"):
+            items(**caller)
+        with stopped(403, "forbidden"):
+            service.get_company_return(context(**caller), str(uuid4()))
+    with stopped(404, "resource_not_found"):
+        service.get_company_return_items(context(), str(uuid4()), as_of=before)
+
+    # What was recorded can be looked up by its decision, without recording anything.
+    decision = str(uuid4())
+    with stopped(404, "resource_not_found"):
+        service.get_company_return(context(), decision)
+    recorded = desk.returned(application, decision_id=decision).data
+    with effects(desk):
+        assert service.get_company_return(context(), decision).data == recorded
+
+
+@pytest.mark.parametrize("given", [{"requested_fields": []}, {"requested_fields": None}])
+def test_c_e02_a_return_before_the_first_receipt_needs_no_item(desk, given):
+    site = desk.signup()
+    application = desk.apply(site.customer, "new").json()["id"]
+    done = desk.returned(application, **given)
+    assert (done.data["state"], done.data["held_reason"], done.data["item_codes"]) == ("held", "no_registration", [])
+    desk.deliver(corrected(desk, site, 1))
+    assert desk.repo.snapshot().returns_without_receipt(desk.tenant, {site.customer})
+    # From now on there is something to name.
+    with effects(desk), stopped(422, "validation_failed"):
+        desk.returned(application, **given)
+    assert desk.conclude(site.rid, 1).status_code == 201
+    assert not desk.repo.snapshot().returns_without_receipt(desk.tenant, {site.customer})
 
 
 def test_c_e02_a_company_return_is_kept_when_the_customer_cannot_be_asked(desk):

@@ -180,15 +180,17 @@ class M01EventConsumer:
                 raise NotFoundError("application referenced by event was not found")
             if app.package_version_id != payload["package_version_id"]:
                 raise ConflictError("signed package version does not match application", code="signed_package_mismatch")
-            if app.customer_signature_id and app.customer_signature_id != payload["customer_signature_id"]:
+            another = app.customer_signature_id and app.customer_signature_id != payload["customer_signature_id"]
+            if another and app.state != "review_in_progress":
                 raise ConflictError("application already has a different customer signature", code="customer_signature_conflict")
-            if app.state == "draft":
+            if app.state == "draft" or another:
+                # M02 only opens a second signature after the company returned the first one.
                 app.state = "customer_signed"
                 app.customer_signed_at = self._time(payload["customer_signed_at"])
                 app.customer_signature_id = payload["customer_signature_id"]
                 app.version += 1
                 app.updated_at = utc_now()
-                return "customer_signature_applied"
+                return "customer_signature_replaced" if another else "customer_signature_applied"
             if app.customer_signature_id is None:
                 app.customer_signature_id = payload["customer_signature_id"]
                 app.version += 1
@@ -246,6 +248,8 @@ class M01EventConsumer:
             app = self._application(state, tenant_id, payload["application_id"])
             if app.state == "withdrawn":
                 return "withdrawn_application_ignored"
+            if self._assessed_before_revision(state, app, self._time(envelope["occurred_at"])):
+                return "earlier_terms_ignored"
             app.suitability_assessment_id = payload["assessment_id"]
             app.suitability_status = payload["state"]
             app.version += 1
@@ -354,6 +358,19 @@ class M01EventConsumer:
         if not app:
             raise NotFoundError("application referenced by event was not found")
         return app
+
+    @staticmethod
+    def _assessed_before_revision(state: StoreState, app, assessed_at: datetime) -> bool:
+        """An assessment of the terms the customer has since replaced says nothing about the new ones.
+
+        Only a revision leads to a second signature on a draft, and nothing can be assessed before it is signed.
+        """
+        signed = [row.applied_at for row in state.inbox.values()
+                  if (row.tenant_id, row.event_type, row.aggregate_id) == (app.tenant_id, "application.customer_signed", app.id)
+                  and row.result_code == "customer_signature_applied"]
+        if app.state == "draft":
+            return bool(signed)
+        return len(signed) > 1 and assessed_at < max(signed)
 
     @staticmethod
     def _application_for_customer(state: StoreState, tenant_id: str, submission_id: str, customer_id: str):
