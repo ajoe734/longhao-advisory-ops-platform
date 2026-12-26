@@ -22,16 +22,17 @@
 
 DEV-15 的增量，實測見[驗證紀錄](../../../../tests/modules/compliance/ux5-usage-review-postgres.md)。領域規則見[使用比對契約](usage-review-contract.md)，保存方式與事件欄位以本節為準。
 
-比對依據 `usage_matches` 和案件 `usage_deviations` 都是素材狀態的一部分，隨素材命令存入同一筆 `command_revision.state`。兩欄不在公開素材契約內，所以不進 `projection` 與公開回應，回應若帶出這兩欄則拒絕寫入。使用命令的回應另含 `usage_review`，存入 `projection`，供原鍵重送取回原結果。
+比對依據 `usage_matches`、案件 `usage_deviations`、申報 `usage_filings`、重新核對 `usage_checks` 與確認 `usage_confirmations` 都是素材狀態的一部分，隨素材命令存入同一筆 `command_revision.state`。這些欄位不在公開素材契約內，所以不進 `projection` 與公開回應，回應若帶出這些欄位則拒絕寫入。使用命令的回應另含 `usage_review`，存入 `projection`，供原鍵重送取回原結果。
 
 | 命令結果 | PostgreSQL 模式 |
 | --- | --- |
 | 使用相符、內容未核對 | 已支援，事件為 `compliance.material_changed` 的 `use` |
-| 開立偏離案件、提出止用、查詢止用、複驗結案 | 事件契約公布前回 503 `COMPLIANCE_USAGE_REVIEW_PERSISTENCE_UNAVAILABLE`，零寫入 |
+| 開立偏離案件、止用、查原、人工核驗、轉事故、申報判斷、重新核對、確認、結案 | 已支援，事件為 `compliance.usage_review_changed` |
+| 撤回核准並為仍在線的位置開案 | 已支援，與撤回同一筆命令，事件為 `compliance.material_changed` 的 `withdraw` |
 
-### 待核定的事件契約
+### 事件契約
 
-`command_revision.event_id` 為 NOT NULL，並以外鍵指向 `core.outbox`，每個命令都要有一筆已登錄的事件。`compliance.material_changed` 的 `action` 沒有偏離或止用，用 `use` 代替會誤報為合格使用。因此需要新增以下事件：
+`command_revision.event_id` 為 NOT NULL，並以外鍵指向 `core.outbox`，每個命令都要有一筆已登錄的事件。`compliance.material_changed` 的 `action` 沒有偏離或止用，用 `use` 代替會誤報為合格使用。因此使用以下事件，定義以 `events/registry.json` 及其 schema 為準：
 
 | 項目 | 內容 |
 | --- | --- |
@@ -40,27 +41,25 @@ DEV-15 的增量，實測見[驗證紀錄](../../../../tests/modules/compliance/
 | classification、consumers | `internal`、無 |
 | ordering_key、delivery_semantics、dedup_key | 同 `compliance.material_changed` |
 
-payload 五欄皆必填，不允許其他欄位：
+payload 六欄皆必填，不允許其他欄位：
 
 | 欄位 | 型別 | 說明 |
 | --- | --- | --- |
 | `compliance_material_id` | uuid | 素材 |
-| `case_id` | uuid | 偏離案件 |
+| `case_id` | uuid 或 null | 案件。針對單筆使用的核對、申報與確認為 null |
+| `use_id` | uuid 或 null | 使用紀錄。案件層級的動作為 null |
 | `target_id` | uuid 或 null | 止用位置，開案與結案為 null |
 | `request_id` | uuid 或 null | 原止用請求，開案與結案為 null |
-| `action` | enum | `deviation_opened`、`takedown_requested`、`takedown_checked`、`deviation_closed` |
+| `action` | enum | `deviation_opened`、`takedown_requested`、`takedown_checked`、`takedown_verified`、`case_escalated`、`filing_recorded`、`use_checked`、`use_confirmed`、`deviation_closed` |
 
 事件不含內容原文、原因、附件、人員或通路位置。
 
 - **資料表、授權、RLS**：不需新增。0006 的 `command_revision` 已有 FORCE RLS、同租戶外鍵、禁止更新刪除，以及 longhao_m14 的 SELECT、INSERT。0004 已授權 longhao_m14 寫入 outbox。
-- **接手修改**：`events/registry.json`、對應的 schema 與 example、`api/build_contracts.py` 及其產物。服務依宿主的事件登錄判斷，登錄後即啟用，不必再改服務或 repository。欄位若與上表不同，須同步修改 `usage_review.changed_event`。
 - 事件只供內部索引，**不代表已通知通路**。
 
 ### 接線前須處理
 
 - 受信來源目前在交易內讀取，會持有原鍵、政策共用鎖及素材鎖。來源過慢時，其他命令等鎖逾 10 秒會回 503。注入真實來源前，應改為先讀取再開交易。
-- 已掛載的 HTTP 服務仍不可注入 `usage_source`。使用命令的回應含 `usage_review`，超出公開素材契約。
-- `command-receipts:lookup` 對四種偏離命令仍回 `unknown`，可用原鍵重送取得原結果。
 
 ## 遷移與接管
 

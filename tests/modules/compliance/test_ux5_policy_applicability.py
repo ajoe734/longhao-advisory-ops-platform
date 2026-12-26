@@ -23,6 +23,7 @@ def propose(client, schemas, board, document="contract", actor=REVIEWER):
         "document_asset_id": asset(client, summary, actor)["asset_id"],
         "training_asset_id": asset(client, summary + " 訓練", actor)["asset_id"],
         "filing_receipt_asset_id": asset(client, summary + " 回執", actor)["asset_id"],
+        "transition": {"existing_contracts": "合成過渡：舊約沿用原版。", "in_flight_cases": "合成過渡：依送件時版本。"},
     }
     result = checked(write(client, "/policies/versions", body, actor, version=board["version"]),
                      201, schemas, "CompliancePolicyBoard")

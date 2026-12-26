@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 227,
+  "module_case_count": 230,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6590,6 +6590,84 @@
       "required_evidence": [
         "真實產品 handler 的合成 TestClient 證據，含型錄／專屬投組候選整合測試",
         "核定回執 ID／SHA-256、權益拒絕與授權撤回"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-05",
+      "requirement_id": "UX5-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "宣稱來源、有效期間與逐項退修",
+      "given": "合成素材列有 pool 與客戶實績宣稱、研究來源及有效期間。",
+      "when": "法遵逐項退修缺來源宣稱，製作者另立新版；核准後有效期屆滿再登錄使用。",
+      "expected": "缺來源或把 pool 改稱客戶實績的版本不能核准；退修指出具體宣稱；屆期後新使用被拒，須另立版本重審。",
+      "operation_ids": [
+        "create_compliance_material",
+        "revise_compliance_material",
+        "decide_compliance_material",
+        "record_compliance_material_use"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-06",
+      "requirement_id": "UX5-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "實際使用審查、逐通路止用與轉事故",
+      "given": "合成通路顯示核准內容、擅改內容或查無回執；素材另有多個使用中的位置。",
+      "when": "行銷登錄與重新核對使用；主管撤回核准；權責人逐通路止用、查原要求、人工核驗、記錄申報，再由異人確認或結案。",
+      "expected": "撤回後逐通路列出待撤、已撤與未知；未知不算停止；缺申報或回執不能結案，可轉 UC-21；原使用紀錄不變。",
+      "operation_ids": [
+        "get_compliance_usage_review",
+        "request_compliance_usage_takedown",
+        "recheck_compliance_usage_takedown",
+        "verify_compliance_usage_takedown",
+        "escalate_compliance_usage_case",
+        "record_compliance_usage_filing",
+        "recheck_compliance_material_use",
+        "confirm_compliance_material_use",
+        "close_compliance_usage_deviation"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-07",
+      "requirement_id": "UX5-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "制度改版的過渡安排、待生效與正式生效",
+      "given": "合成契約已有使用中的版本，新版缺少過渡規則、訓練或申報回執。",
+      "when": "契約主管提出自己負責的文件；主管退回缺過渡的評估；核定後補前置，由未參與準備的法遵標示生效。",
+      "expected": "缺過渡規則不能核定；前置未齊只標待生效，舊版續用；齊備後才切換版本，歷史使用仍引用當時版本；不適用判斷保留來源與理由。",
+      "operation_ids": [
+        "get_compliance_policies",
+        "propose_compliance_policy",
+        "decide_compliance_policy",
+        "supplement_compliance_policy",
+        "activate_compliance_policy"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
       ]
     },
     {

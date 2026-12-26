@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache, partial
 from typing import Any, Mapping
 from uuid import UUID, uuid5
@@ -21,7 +21,7 @@ from longhao_platform.types import (
 )
 
 from . import policy, usage_review
-from .repository import SyntheticRepository, repository_for
+from .repository import repository_for
 
 MATERIAL = "compliance_material"
 POLICY = "compliance_policy"
@@ -30,8 +30,12 @@ REVIEWER = frozenset({"compliance_reviewer"})
 SUPERVISOR = frozenset({"compliance_supervisor"})
 REVIEW = REVIEWER | SUPERVISOR
 READERS = MARKETING | REVIEW | {"internal_auditor"}
+# Roles named as responsible on a policy line. Each may prepare only its own document.
+POLICY_OWNERS = frozenset(role for _source, _gap, role in policy.DOCUMENTS.values())
+POLICY_READERS = READERS | POLICY_OWNERS
 GATE_READER = frozenset({"entitlement_service"})
 SCOPE_FIELDS = ("purpose", "audience", "channel")
+TAIPEI = timedelta(hours=8)
 CREATE = "create_compliance_material"
 REVISE = "revise_compliance_material"
 SUBMIT = "submit_compliance_material"
@@ -39,16 +43,22 @@ DECIDE = "decide_compliance_material"
 USE = "record_compliance_material_use"
 PROPOSE = "propose_compliance_policy"
 POLICY_DECIDE = "decide_compliance_policy"
+SUPPLEMENT = "supplement_compliance_policy"
+ACTIVATE = "activate_compliance_policy"
 
 MATERIAL_COMMANDS = {CREATE: MARKETING, REVISE: MARKETING, SUBMIT: MARKETING, DECIDE: REVIEW, USE: MARKETING}
-POLICY_COMMANDS = {PROPOSE: REVIEWER, POLICY_DECIDE: SUPERVISOR}
-ALL_COMMANDS = {**MATERIAL_COMMANDS, **POLICY_COMMANDS}
-COMMAND_ACTORS = MARKETING | REVIEW
-# Domain commands without a published HTTP operation or event. Kept apart from
-# ALL_COMMANDS, which the mounted routes and receipt lookup accept.
-USAGE_COMMANDS = {
-    usage_review.TAKEDOWN: COMMAND_ACTORS, usage_review.RECHECK: COMMAND_ACTORS, usage_review.CLOSE: REVIEW,
+POLICY_COMMANDS = {
+    PROPOSE: REVIEWER | POLICY_OWNERS, POLICY_DECIDE: SUPERVISOR, SUPPLEMENT: REVIEWER | POLICY_OWNERS, ACTIVATE: REVIEW,
 }
+STOP_USE = MARKETING | REVIEW
+# These answer with the usage review instead of the material.
+USAGE_COMMANDS = {
+    usage_review.TAKEDOWN: STOP_USE, usage_review.RECHECK: STOP_USE, usage_review.CHECK: STOP_USE,
+    usage_review.VERIFY: REVIEW, usage_review.ESCALATE: REVIEW, usage_review.FILE: REVIEW,
+    usage_review.CONFIRM: REVIEW, usage_review.CLOSE: REVIEW,
+}
+ALL_COMMANDS = {**MATERIAL_COMMANDS, **USAGE_COMMANDS, **POLICY_COMMANDS}
+COMMAND_ACTORS = MARKETING | REVIEW | POLICY_OWNERS
 
 _COMMAND_SCHEMAS = {
     CREATE: "ComplianceMaterialDraft",
@@ -58,7 +68,21 @@ _COMMAND_SCHEMAS = {
     USE: "ComplianceMaterialUseRequest",
     PROPOSE: "CompliancePolicyProposal",
     POLICY_DECIDE: "CompliancePolicyDecision",
+    SUPPLEMENT: "CompliancePolicySupplement",
+    ACTIVATE: "CompliancePolicyActivation",
+    usage_review.TAKEDOWN: "ComplianceUsageTakedownRequest",
+    usage_review.RECHECK: "ComplianceUsageTakedownTarget",
+    usage_review.VERIFY: "ComplianceUsageTakedownVerification",
+    usage_review.ESCALATE: "ComplianceUsageEscalation",
+    usage_review.FILE: "ComplianceUsageFilingRequest",
+    usage_review.CHECK: "ComplianceUsageCheckRequest",
+    usage_review.CONFIRM: "ComplianceUsageConfirmationRequest",
+    usage_review.CLOSE: "ComplianceUsageClosure",
 }
+# Added after the first contract. A revision keeps exactly the ones it was sent with,
+# so the digest of every earlier revision stays reproducible.
+MATERIAL_OPTIONAL = ("claims", "disclosure", "valid_from", "valid_until")
+POLICY_OPTIONAL = ("change_source", "applies", "impacts", "transition", "effective_from")
 
 
 def response_status(command_name: str) -> int:
@@ -80,15 +104,54 @@ def _validator(schema_name: str) -> Draft202012Validator:
 
 def command_payload(name: str, value: object) -> dict:
     # The receipt fingerprint covers the command after validation and trimming.
-    validator = usage_review.VALIDATORS.get(name) or _validator(_COMMAND_SCHEMAS[name])
-    error = next(validator.iter_errors(value), None)
+    error = next(_validator(_COMMAND_SCHEMAS[name]).iter_errors(value), None)
     if error is not None:
         field = ".".join(map(str, error.absolute_path)) or "$"
         raise PlatformError(422, "COMPLIANCE_INVALID_REQUEST", f"欄位 {field} 未符合契約。")
-    fields = {key: item.strip() if isinstance(item, str) else item for key, item in value.items()}
-    if any(item == "" for item in fields.values()):
-        raise PlatformError(422, "COMPLIANCE_REQUIRED_TEXT")
-    return fields
+    return _trimmed(value)
+
+
+def _trimmed(value: Any) -> Any:
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise PlatformError(422, "COMPLIANCE_REQUIRED_TEXT")
+        return text
+    if isinstance(value, Mapping):
+        return {key: _trimmed(item) for key, item in value.items()}
+    return [_trimmed(item) for item in value] if isinstance(value, list) else value
+
+
+def _valid_period(fields: Mapping) -> None:
+    start, end = fields.get("valid_from"), fields.get("valid_until")
+    if (start is None) != (end is None) or (
+            start is not None and usage_review.instant(start) >= usage_review.instant(end)):
+        raise PlatformError(422, "COMPLIANCE_VALIDITY_PERIOD_INVALID")
+
+
+def _claims_complete(claims: list[dict]) -> None:
+    if any((claim["kind"] == "performance") != (claim["performance_basis"] is not None) for claim in claims):
+        raise PlatformError(422, "COMPLIANCE_CLAIM_BASIS_INVALID", "績效宣稱須註明 pool、模型或客戶實績，其他宣稱不得註明。")
+
+
+def claim_gaps(versions: list[dict], row: Mapping) -> list[dict]:
+    """Named claims that cannot be approved. Rewording a pool result does not make it a customer's."""
+    other = {claim["source_ref"] for item in versions if item["revision"] < row["revision"]
+             for claim in item.get("claims", ()) if claim["performance_basis"] in ("pool", "model")}
+    gaps = []
+    for index, claim in enumerate(row.get("claims", ())):
+        if claim["source_ref"] is None:
+            gaps.append({"claim_index": index, "code": "source_missing"})
+        elif claim["performance_basis"] == "customer_actual" and claim["source_ref"] in other:
+            gaps.append({"claim_index": index, "code": "performance_basis_changed"})
+    return gaps
+
+
+def approval_period(row: Mapping, now: datetime) -> str:
+    """Undeclared is reported as such. The company has not approved a default period."""
+    if row.get("valid_until") is None:
+        return "undeclared"
+    return usage_review.outside_period(row, now) or "in_period"
 
 
 def _at() -> str:
@@ -167,6 +230,11 @@ def _matches_frozen_revision(
         names = ("title", *SCOPE_FIELDS, "service_scope", "source_ref")
         assets = {"content_asset_id": "content_evidence"}
 
+    optional = POLICY_OPTIONAL if is_policy else MATERIAL_OPTIONAL
+    if any((name in original) != (name in present) for name in optional):
+        return False
+    names += tuple(name for name in optional if name in original)
+
     # Appending commands also bind the draft and asset IDs. Later commands
     # supply only the target revision and digest, checked by matches_object.
     try:
@@ -176,7 +244,7 @@ def _matches_frozen_revision(
         fields["revision"] = original["revision"]
         for key, name in assets.items():
             evidence = original[name]
-            if evidence is None and name == "filing_receipt":
+            if evidence is None and name in policy.PREREQUISITES:
                 if draft is not None and draft[key] is not None:
                     return False
             else:
@@ -211,8 +279,11 @@ def _matches_decision(
     op: str, body: dict, actor_id: str, response: Mapping, original: Mapping, present: Mapping,
 ) -> bool:
     decision = body.get("decision")
-    outcome = {"approve": "approved", "return": "returned", "withdraw": "withdrawn"}
-    if not isinstance(decision, str) or decision not in outcome or original.get("state") != outcome[decision]:
+    outcome = {"approve": ("approved",), "return": ("returned",), "withdraw": ("withdrawn",)}
+    if op == POLICY_DECIDE:
+        # An approval waiting for its prerequisites has no effective time yet.
+        outcome["approve"] = ("approved", "pending_effective", "not_applicable")
+    if not isinstance(decision, str) or original.get("state") not in outcome.get(decision, ()):
         return False
     if op == POLICY_DECIDE:
         if decision == "withdraw" or any(
@@ -242,6 +313,9 @@ def _matches_decision(
     if not isinstance(entry, Mapping) or entry != current:
         return False
     at = entry.get("at")
+    if any(entry.get(name) != body.get(name) for name in ("findings", "filing")):
+        return False
+    waiting = op == POLICY_DECIDE and original["state"] in ("pending_effective", "not_applicable")
     return (
         entry.get("decision") == decision
         and entry.get("actor_id") == actor_id
@@ -249,7 +323,8 @@ def _matches_decision(
         and _matches_asset(entry.get("evidence"), body.get("evidence_asset_id"))
         and _recorded_at(at)
         and (op == POLICY_DECIDE or at == response.get("updated_at"))
-        and (decision != "approve" or at == original.get("effective_at") == present.get("effective_at"))
+        and (original.get("effective_at") is None if waiting else
+             decision != "approve" or at == original.get("effective_at") == present.get("effective_at"))
     )
 
 
@@ -270,6 +345,52 @@ def _valid_policy_references(scope: Any, refs: Any) -> bool:
             return False
         remaining.remove(ref["document"])
     return not remaining
+
+
+def _matches_prerequisite(op: str, body: dict, actor_id: str, original: Mapping, present: Mapping) -> bool:
+    """The supplement or activation this command appended, still in place on the current board."""
+    if op == ACTIVATE:
+        entry = original.get("activation")
+        return (
+            isinstance(entry, Mapping) and entry == present.get("activation") and entry.get("actor_id") == actor_id
+            and entry.get("reason") == body.get("reason") and _recorded_at(entry.get("at"))
+            and entry["at"] == original.get("effective_at") == present.get("effective_at")
+            and _matches_asset(entry.get("evidence"), body.get("evidence_asset_id"))
+        )
+    history, now = original.get("supplements"), present.get("supplements")
+    if not isinstance(history, list) or not history or not isinstance(now, list) or now[:len(history)] != history:
+        return False
+    entry = history[-1]
+    return entry["actor_id"] == actor_id and entry["note"] == body.get("note") and _recorded_at(entry["at"]) and all(
+        entry[name] is None if body.get(field) is None else _matches_asset(entry[name], body[field])
+        for name, field in (("training_evidence", "training_asset_id"), ("filing_receipt", "filing_receipt_asset_id")))
+
+
+def _matches_deviated_use(cmd: Command, actor_id: str, response: Mapping, current: Mapping) -> bool:
+    """A recorded use that turned out to deviate is kept in its case and not among the qualified uses."""
+    review = response.get("usage_review")
+    if not isinstance(review, Mapping) or not review.get("deviations"):
+        return False
+    case = review["deviations"][-1]
+    use = case["use"]
+    kept = next((item for item in current.get(usage_review.DEVIATIONS, ()) if item["id"] == case["id"]), None)
+    return (
+        use is not None and kept is not None and kept["use"] == use and use["actor_id"] == actor_id
+        and use["used_at"] == case["opened_at"] == response.get("updated_at")
+        and _matches_asset(use["evidence"], cmd.payload.get("evidence_asset_id"))
+        and all(use.get(key) == value for key, value in cmd.payload.items() if key != "evidence_asset_id")
+    )
+
+
+def _matches_usage_command(op: str, payload: dict, actor_id: str, response: Mapping, current: Mapping) -> bool:
+    """The fact this command added must be its actor's own and still be in the current review."""
+    try:
+        history = usage_review.recorded_facts(op, payload, response["usage_review"])
+        now = usage_review.recorded_facts(op, payload, usage_review.view(current))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return bool(history) and now[:len(history)] == history and actor_id == next(
+        (history[-1][key] for key in ("requested_by", "verified_by", "actor_id") if key in history[-1]), None)
 
 
 def _matches_use(
@@ -341,14 +462,20 @@ def _independent(actor: Principal, maker_id: str) -> None:
         raise PlatformError(403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED")
 
 
+def _preparers(row: Mapping) -> set[str]:
+    return {row["created_by"], *(item["actor_id"] for item in row.get("supplements", ()))}
+
+
 def _metrics(uses: list[dict]) -> list[dict]:
     by_source: dict[str, dict] = {}
+    contacts: dict[str, set[str]] = {}
     for use in uses:
         source = use["source_ref"]
         summary = by_source.setdefault(source, {
             "source_ref": source, "uses": 0, "first_used_at": use["used_at"],
             "cost_twd_cents": 0, "opportunities": 0, "conversions": 0,
         })
+        contacts.setdefault(source, set()).update((use.get("activity") or {}).get("consent_refs", ()))
         summary["uses"] += 1
         summary["last_used_at"] = use["used_at"]
         for field in ("cost_twd_cents", "opportunities", "conversions"):
@@ -357,6 +484,10 @@ def _metrics(uses: list[dict]) -> list[dict]:
         opportunities, conversions = summary["opportunities"], summary["conversions"]
         summary["conversion_rate_bps"] = (10000 * conversions) // opportunities if opportunities else None
         summary["cost_per_conversion_twd_cents"] = summary["cost_twd_cents"] // conversions if conversions else None
+        # Attendance is not consent. The same person consenting at two events counts once.
+        consented = len(contacts[summary["source_ref"]])
+        summary["consented_contacts"] = consented
+        summary["cost_per_consented_contact_twd_cents"] = summary["cost_twd_cents"] // consented if consented else None
     return list(by_source.values())
 
 
@@ -370,21 +501,22 @@ class ComplianceService:
         self.store = self.repository.bus.store
         self.evidence_port = evidence_port
         self.usage_source = usage_source
-        # Every PostgreSQL revision references an outbox event. That mode refuses
-        # deviations until the event registry publishes one for them.
-        self._publishes_deviations = runtime.catalog.get(usage_review.EVENT) is not None
-        self._keeps_deviations = self._publishes_deviations or isinstance(self.repository, SyntheticRepository)
         if register_handlers and runtime.config.synthetic_providers:
             material_handlers = {
                 CREATE: partial(self._revise, new=True), REVISE: partial(self._revise, new=False),
                 SUBMIT: self._submit, DECIDE: self._decide, USE: self._use,
                 usage_review.TAKEDOWN: self._request_takedown, usage_review.RECHECK: self._recheck_takedown,
-                usage_review.CLOSE: self._close_deviation,
+                usage_review.CLOSE: self._close_deviation, usage_review.VERIFY: self._verify_takedown,
+                usage_review.ESCALATE: self._escalate_case, usage_review.FILE: self._record_filing,
+                usage_review.CHECK: self._recheck_use, usage_review.CONFIRM: self._confirm_use,
             }
             roles = {**MATERIAL_COMMANDS, **USAGE_COMMANDS}
             for name, handler in material_handlers.items():
                 self.repository.bus.register(HandlerSpec(f"m14.{name}", MATERIAL, "M14", roles[name], handler))
-            policy_handlers = {PROPOSE: self._propose, POLICY_DECIDE: self._policy_decide}
+            policy_handlers = {
+                PROPOSE: self._propose, POLICY_DECIDE: self._policy_decide,
+                SUPPLEMENT: self._supplement, ACTIVATE: self._activate,
+            }
             for name, handler in policy_handlers.items():
                 self.repository.bus.register(HandlerSpec(f"m14.{name}", POLICY, "M14", POLICY_COMMANDS[name], handler))
 
@@ -412,12 +544,10 @@ class ComplianceService:
         if not self.runtime.config.synthetic_providers:
             raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
         op = cmd.name.removeprefix("m14.")
-        roles = ALL_COMMANDS.get(op) or USAGE_COMMANDS.get(op)
+        roles = ALL_COMMANDS.get(op)
         if cmd.name != f"m14.{op}" or roles is None:
             raise PlatformError(404, "COMMAND_NOT_REGISTERED")
         self.runtime.require_roles(actor, roles)
-        if op in USAGE_COMMANDS:
-            self._require_deviation_storage()
         if op in POLICY_COMMANDS and cmd.aggregate_id != actor.tenant_id:
             raise PlatformError(403, "AUTHORIZATION_DENIED")
         if (type(cmd.expected_version) is not int or cmd.expected_version < 0
@@ -486,7 +616,7 @@ class ComplianceService:
             return unknown
         if op == PROPOSE and expected_version < 0:
             return unknown
-        if op in {REVISE, SUBMIT, DECIDE, USE, POLICY_DECIDE} and expected_version < 1:
+        if op not in {CREATE, PROPOSE} and expected_version < 1:
             return unknown
 
         if not isinstance(idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(idempotency_key):
@@ -507,9 +637,10 @@ class ComplianceService:
 
         current_versions: list = []
         current_uses = None
+        current_state: Mapping[str, Any] = {}
 
         def matches_object(state: Mapping[str, Any], version: int, *, historical: bool = False) -> bool:
-            nonlocal current_versions, current_uses
+            nonlocal current_versions, current_uses, current_state
             # The public policy board starts at 1 before the first command.
             if type(state.get("version")) is not int or state["version"] != version + int(is_policy):
                 return False
@@ -541,6 +672,11 @@ class ComplianceService:
                 # with the receipt, including the maker of an explicit target.
                 current_versions = versions
                 current_uses = state.get("uses")
+                current_state = state
+            if op in USAGE_COMMANDS:
+                # The case and its people are compared below. Reading needs only the object itself.
+                return not historical or _matches_usage_command(
+                    op, payload_dict, str(actor.actor_id), state, current_state)
             if op in {CREATE, REVISE, PROPOSE}:
                 if historical:
                     return _matches_appended_revision(op, payload_dict, str(actor.actor_id), current_versions, versions)
@@ -568,7 +704,7 @@ class ComplianceService:
                 maker = UUID(row["created_by"])
             except ValueError:
                 return False
-            if op in {DECIDE, POLICY_DECIDE} and maker == actor.actor_id:
+            if op in {DECIDE, POLICY_DECIDE, ACTIVATE} and maker == actor.actor_id:
                 return False
             if op == SUBMIT and maker != actor.actor_id:
                 return False
@@ -586,7 +722,11 @@ class ComplianceService:
                 )
             if op in {DECIDE, POLICY_DECIDE}:
                 return _matches_decision(op, payload_dict, str(actor.actor_id), state, row, present)
-            return op == USE and _matches_use(lookup_cmd, str(actor.actor_id), state, current_uses, row, present)
+            if op in {SUPPLEMENT, ACTIVATE}:
+                return _matches_prerequisite(op, payload_dict, str(actor.actor_id), row, present)
+            return op == USE and (
+                _matches_deviated_use(lookup_cmd, str(actor.actor_id), state, current_state)
+                or _matches_use(lookup_cmd, str(actor.actor_id), state, current_uses, row, present))
 
         def can_read_object(agg: AggregateRecord | None) -> bool:
             return (
@@ -612,6 +752,8 @@ class ComplianceService:
 
         # The store already detached the snapshot. It cannot grant current actions.
         sanitized = {**result.response, "allowed_actions": []}
+        if op in USAGE_COMMANDS:
+            sanitized = {**sanitized["usage_review"], "allowed_actions": []}
         return {
             "kind": "accepted",
             "command": {
@@ -646,7 +788,7 @@ class ComplianceService:
             if state["effective_revision"] is not None:
                 effective = state["versions"][state["effective_revision"] - 1]
                 scope = effective["service_scope"]
-                if not usage_review.blocked(state) and (
+                if not usage_review.blocked(state) and approval_period(effective, utc_now()) in ("undeclared", "in_period") and (
                     scope == "existing_services" or policy.simulated_ready(self._policy(actor), scope)
                 ):
                     actions.append(USE)
@@ -657,7 +799,13 @@ class ComplianceService:
             if effective["created_by"] != str(actor.actor_id):
                 actions.append("withdraw_compliance_material")
         published = {key: value for key, value in state.items() if key not in usage_review.STATE_FIELDS}
-        return {**published, "allowed_actions": actions, "metrics_by_source": _metrics(state["uses"])}
+        effective = state["effective_revision"] and state["versions"][state["effective_revision"] - 1]
+        return {
+            **published, "allowed_actions": actions,
+            "metrics_by_source": _metrics(usage_review.qualified_uses(state)),
+            "approval_period": approval_period(effective, utc_now()) if effective else None,
+            "claim_gaps": claim_gaps(state["versions"], current),
+        }
 
     def material(self, actor: Principal, material_id: UUID) -> dict:
         actor = self._current_principal(actor, READERS)
@@ -668,17 +816,21 @@ class ComplianceService:
             return self.material_view(row.state, actor)
 
     def material_usage(self, actor: Principal, material_id: UUID) -> dict:
-        """Internal S18.2 projection. The published material shape cannot carry these results yet."""
+        """The S18.2 projection. The published material shape carries only qualified uses."""
         actor = self._current_principal(actor, READERS)
         with self.repository.scope(actor):
             row = self.store.aggregate(actor.tenant_id, MATERIAL, material_id)
             if row is None:
                 raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
-            return self._usage_view(row.state)
+            return self._usage_view(row.state, actor)
 
     @staticmethod
-    def _usage_view(state: dict) -> dict:
-        return {**usage_review.view(state), "matched_metrics_by_source": _metrics(usage_review.matched_uses(state))}
+    def _usage_view(state: dict, actor: Principal) -> dict:
+        def may(name):
+            return not USAGE_COMMANDS[name].isdisjoint(actor.roles)
+
+        return {**usage_review.view(state, str(actor.actor_id), may),
+                "matched_metrics_by_source": _metrics(usage_review.matched_uses(state))}
 
     def queue(self, actor: Principal, cursor: UUID | None, limit: int) -> dict:
         actor = self._current_principal(actor, READERS)
@@ -687,9 +839,11 @@ class ComplianceService:
         items = []
         for state in rows[:limit]:
             latest = state["versions"][-1]
+            effective = state["effective_revision"] and state["versions"][state["effective_revision"] - 1]
             items.append({
                 "id": state["id"], "title": latest["title"], "latest_revision": latest["revision"],
                 "effective_revision": state["effective_revision"], "state": latest["state"],
+                "approval_period": approval_period(effective, utc_now()) if effective else None,
             })
         return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
 
@@ -699,17 +853,36 @@ class ComplianceService:
 
     def policy_view(self, state: dict, actor: Principal) -> dict:
         actions = []
-        if REVIEWER & actor.roles:
+        owned = [document for document in policy.DOCUMENTS if self._prepares(actor, document)]
+        if owned:
             actions.append(PROPOSE)
         if SUPERVISOR & actor.roles and any(
             line["versions"] and line["versions"][-1]["state"] == "submitted"
             and line["versions"][-1]["created_by"] != str(actor.actor_id) for line in state["lines"]
         ):
             actions.append(POLICY_DECIDE)
-        return {**state, "service_gates": self.runtime.service_capabilities.status(actor.tenant_id), "allowed_actions": actions}
+        waiting = [(line, line["versions"][-1]) for line in state["lines"]
+                   if line["versions"] and line["versions"][-1]["state"] == "pending_effective"]
+        if any(line["document"] in owned and policy.missing_prerequisites(row) for line, row in waiting):
+            actions.append(SUPPLEMENT)
+        now = utc_now()
+        if REVIEW & actor.roles and any(
+            policy.prerequisites_complete(row) and policy.due(row, now) and str(actor.actor_id) not in _preparers(row)
+            for _line, row in waiting
+        ):
+            actions.append(ACTIVATE)
+        return {
+            **state, "service_gates": self.runtime.service_capabilities.status(actor.tenant_id),
+            "allowed_actions": actions, "owned_documents": owned, "open_items": policy.open_items(state, now),
+        }
+
+    @staticmethod
+    def _prepares(actor: Principal, document: str) -> bool:
+        """The reviewer collates every document. Another responsible role prepares only its own."""
+        return bool(REVIEWER & actor.roles) or policy.DOCUMENTS[document][2] in actor.roles
 
     def policies(self, actor: Principal) -> dict:
-        actor = self._current_principal(actor, READERS)
+        actor = self._current_principal(actor, POLICY_READERS)
         with self.repository.scope(actor):
             return self.policy_view(self._policy(actor), actor)
 
@@ -735,6 +908,8 @@ class ComplianceService:
             if latest["state"] == "draft":
                 latest["state"] = "superseded"
         fields = dict(cmd.payload)
+        _valid_period(fields)
+        _claims_complete(fields.get("claims", ()))
         asset, content = self.evidence_port.get(actor, fields.pop("content_asset_id"))
         if not content.strip() or len(content) > 12000:
             raise PlatformError(422, "COMPLIANCE_MATERIAL_CONTENT_INVALID")
@@ -763,12 +938,18 @@ class ComplianceService:
     def _decision_evidence(self, cmd: Command, actor: Principal, at: str) -> dict:
         evidence, _ = self.evidence_port.get(actor, cmd.payload["evidence_asset_id"])
         return {"decision": cmd.payload["decision"], "actor_id": str(actor.actor_id), "at": at,
-                "reason": cmd.payload["reason"], "evidence": evidence}
+                "reason": cmd.payload["reason"], "evidence": evidence,
+                **{name: cmd.payload[name] for name in ("findings", "filing") if name in cmd.payload}}
 
     def _decide(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         row = _target(state["versions"], cmd.payload)
         _independent(actor, row["created_by"])
         decision = cmd.payload["decision"]
+        if ("findings" in cmd.payload and decision != "return") or ("filing" in cmd.payload and decision != "approve"):
+            raise PlatformError(422, "COMPLIANCE_DECISION_FIELD_INVALID")
+        if any(item["claim_index"] is not None and item["claim_index"] >= len(row.get("claims", ()))
+               for item in cmd.payload.get("findings", ())):
+            raise PlatformError(422, "COMPLIANCE_FINDING_CLAIM_NOT_FOUND")
         at = _at()
         if decision == "withdraw":
             self.runtime.require_roles(actor, SUPERVISOR)
@@ -781,18 +962,22 @@ class ComplianceService:
         elif decision == "return":
             row["state"] = "returned"
         else:
+            if gaps := claim_gaps(state["versions"], row):
+                raise PlatformError(409, "COMPLIANCE_CLAIM_UNSUPPORTED", "未有可信依據的宣稱：" + "、".join(
+                    f"第 {gap['claim_index'] + 1} 項「{row['claims'][gap['claim_index']]['text']}」" for gap in gaps))
+            if approval_period(row, utc_now()) == "expired":
+                raise PlatformError(409, "COMPLIANCE_APPROVAL_EXPIRED")
             current = state["effective_revision"]
             if current is not None:
                 state["versions"][current - 1]["state"] = "superseded"
             row.update(state="approved", effective_at=at)
             state["effective_revision"] = row["revision"]
         row["decisions"].append(self._decision_evidence(cmd, actor, at))
+        if decision == "withdraw":
+            # The withdrawal itself always succeeds. What it leaves live becomes tracked work.
+            usage_review.open_withdrawal(state, row, at)
         state.update(updated_at=at, version=cmd.expected_version + 1)
         return self._material_result(state, actor, row, decision)
-
-    def _require_deviation_storage(self) -> None:
-        if not self._keeps_deviations:
-            raise PlatformError(503, "COMPLIANCE_USAGE_REVIEW_PERSISTENCE_UNAVAILABLE")
 
     def _read_source(self, operation: str, *args):
         try:
@@ -801,22 +986,51 @@ class ComplianceService:
             # An outage is neither a missing publication nor an unknown takedown.
             raise PlatformError(503, "COMPLIANCE_USAGE_SOURCE_UNAVAILABLE", retryable=True) from None
 
+    def _activity(self, row: dict, activity: dict, actor: Principal) -> dict:
+        """What was held, by whom and with whose consent. Attendance alone authorizes no contact."""
+        held, ended = (usage_review.instant(activity[key]) for key in ("held_at", "ended_at"))
+        if ended < held or ended > utc_now():
+            raise PlatformError(422, "COMPLIANCE_ACTIVITY_TIME_INVALID")
+        if held < usage_review.instant(row["effective_at"]) or any(
+                usage_review.outside_period(row, at) for at in (held, ended)):
+            raise PlatformError(409, "COMPLIANCE_ACTIVITY_OUTSIDE_APPROVAL")
+        held_on = (ended + TAIPEI).date().isoformat()  # Qualifications expire on a local date.
+        if any(item["qualification_valid_until"] is not None and item["qualification_valid_until"] < held_on
+               for item in activity["speakers"]):
+            raise PlatformError(409, "COMPLIANCE_SPEAKER_NOT_QUALIFIED")
+        contacts, asset_id = activity["consent_refs"], activity["consent_evidence_asset_id"]
+        if len(contacts) > activity["attendees"]:
+            raise PlatformError(422, "COMPLIANCE_CONSENT_COUNT_INVALID")
+        if bool(contacts) != (asset_id is not None):
+            raise PlatformError(422, "COMPLIANCE_CONSENT_EVIDENCE_REQUIRED")
+        return {"consent_evidence": self.evidence_port.get(actor, asset_id)[0] if asset_id is not None else None}
+
     def _use(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         body = cmd.payload
         row = _target(state["versions"], body)
-        if usage_review.blocked(state):
-            raise PlatformError(409, "COMPLIANCE_USAGE_DEVIATION_OPEN")
         if row["revision"] != state["effective_revision"] or row["state"] != "approved":
             raise PlatformError(409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+        if usage_review.blocked(state):
+            raise PlatformError(409, "COMPLIANCE_USAGE_DEVIATION_OPEN")
         declared_in_scope = all(body[field] == row[field] for field in SCOPE_FIELDS)
-        if not declared_in_scope and self.usage_source is None:
-            raise PlatformError(422, "COMPLIANCE_USE_OUTSIDE_APPROVED_SCOPE")
+        period = usage_review.outside_period(row, utc_now())
+
+        def refuse_outside() -> None:
+            # Without the source's own evidence, neither fact can be kept as a deviation.
+            if not declared_in_scope:
+                raise PlatformError(422, "COMPLIANCE_USE_OUTSIDE_APPROVED_SCOPE")
+            if period is not None:
+                raise PlatformError(409, f"COMPLIANCE_APPROVAL_{period.upper()}")
+
+        if self.usage_source is None:
+            refuse_outside()
         scope = row["service_scope"]
         policy_versions = policy.effective_references(self._policy(actor), scope)
         if scope != "existing_services" and len(policy_versions) != len(policy.DOCUMENTS):
             raise PlatformError(409, "COMPLIANCE_POLICY_REVIEW_REQUIRED")
         if body["conversions"] > body["opportunities"]:
             raise PlatformError(422, "COMPLIANCE_CONVERSION_COUNT_INVALID")
+        activity = self._activity(row, body["activity"], actor) if "activity" in body else {}
         evidence, _ = self.evidence_port.get(actor, body["evidence_asset_id"])
         approval = row["decisions"][-1]["evidence"]
         if evidence["sha256"] in {row["content_evidence"]["sha256"], approval["sha256"]} or any(
@@ -826,69 +1040,131 @@ class ComplianceService:
             raise PlatformError(409, "COMPLIANCE_USE_EVIDENCE_REUSED")
         # The caller chose this attachment and typed the revision digest. Neither
         # shows what was published, so only the host's own source can settle it.
-        readback = None if self.usage_source is None else self._read_source(
-            "read_usage", actor.tenant_id, cmd.aggregate_id, body["placement_ref"], evidence)
-        comparison = usage_review.compare(row, body, readback, actor.tenant_id, cmd.aggregate_id)
-        if not declared_in_scope and comparison.status != usage_review.DEVIATED:
-            raise PlatformError(422, "COMPLIANCE_USE_OUTSIDE_APPROVED_SCOPE")
+        comparison = self._compare(row, body, evidence, cmd, actor)
+        if comparison.status != usage_review.DEVIATED:
+            refuse_outside()
         at = _at()
         use = {key: value for key, value in body.items() if key != "evidence_asset_id"}
         use.update(
             id=str(uuid5(cmd.aggregate_id, f"synthetic-use:{evidence['asset_id']}")),
             source_ref=row["source_ref"], evidence=evidence, approval_evidence=approval, policy_versions=policy_versions,
-            used_at=at, actor_id=str(actor.actor_id), mode="synthetic",
+            used_at=at, actor_id=str(actor.actor_id), mode="synthetic", **activity,
         )
         state.update(updated_at=at, version=cmd.expected_version + 1)
         if comparison.status == usage_review.UNVERIFIED:
             state["uses"].append(use)
             return self._material_result(state, actor, row, "use", use["id"])
         if comparison.status == usage_review.DEVIATED:
-            self._require_deviation_storage()
-            case = usage_review.open_case(state, row, use, comparison)
-            return self._usage_result(
-                state, actor, "usage_deviation", usage_review.changed_event(state, case, "deviation_opened"))
+            case = usage_review.open_case(state, row, use, comparison, at)
+            return self._usage_result(state, actor, "usage_deviation", "deviation_opened", case=case)
         state["uses"].append(use)
         usage_review.record_match(state, use, comparison)
         result = self._material_result(state, actor, row, "use", use["id"])
-        return replace(result, response={**result.response, "usage_review": self._usage_view(state)})
+        return replace(result, response={**result.response, "usage_review": self._usage_view(state, actor)})
 
-    def _usage_result(self, state: dict, actor: Principal, field: str, event: PendingEvent) -> HandlerResult:
-        # material_changed has no action for a deviation, and "use" would report
-        # a qualified use. The in-process store keeps only the audit row meanwhile.
-        response = {**self.material_view(state, actor), "usage_review": self._usage_view(state)}
-        return HandlerResult(state, (event,) if self._publishes_deviations else (), response, changed_fields=(field,))
+    def _compare(self, row: dict, use: dict, evidence: dict, cmd: Command, actor: Principal) -> usage_review.Comparison:
+        readback = None if self.usage_source is None else self._read_source(
+            "read_usage", actor.tenant_id, cmd.aggregate_id, use["placement_ref"], evidence)
+        return usage_review.compare(row, use, readback, actor.tenant_id, cmd.aggregate_id)
+
+    def _usage_result(self, state: dict, actor: Principal, field: str, action: str, **subject) -> HandlerResult:
+        # material_changed has no action for a review, and "use" would report a qualified use.
+        event = usage_review.changed_event(state, action, **subject)
+        response = {**self.material_view(state, actor), "usage_review": self._usage_view(state, actor)}
+        return HandlerResult(state, (event,), response, changed_fields=(field,))
+
+    @staticmethod
+    def _touch(state: dict, cmd: Command, at: str) -> None:
+        state.update(updated_at=at, version=cmd.expected_version + 1)
 
     def _request_takedown(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         case = usage_review.find_case(state, cmd.payload)
         target = usage_review.find_target(case, cmd.payload)
         at = _at()
         usage_review.request_takedown(target, actor_id=str(actor.actor_id), at=at, reason=cmd.payload["reason"])
-        state.update(updated_at=at, version=cmd.expected_version + 1)
+        self._touch(state, cmd, at)
         return self._usage_result(
-            state, actor, "usage_takedown_request",
-            usage_review.changed_event(state, case, "takedown_requested", target))
+            state, actor, "usage_takedown_request", "takedown_requested", case=case, target=target)
 
     def _recheck_takedown(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         case = usage_review.find_case(state, cmd.payload)
         target = usage_review.find_target(case, cmd.payload)
         request = usage_review.lookup_request(target)
-        receipt = self._read_source("takedown_result", actor.tenant_id, request)
+        # Without a source there is still an original request to ask about. It stays unknown.
+        receipt = None if self.usage_source is None else self._read_source("takedown_result", actor.tenant_id, request)
         at = _at()
         usage_review.record_lookup(target, receipt, tenant_id=actor.tenant_id, actor_id=str(actor.actor_id), at=at)
-        state.update(updated_at=at, version=cmd.expected_version + 1)
-        return self._usage_result(
-            state, actor, "usage_takedown_lookup", usage_review.changed_event(state, case, "takedown_checked", target))
+        self._touch(state, cmd, at)
+        return self._usage_result(state, actor, "usage_takedown_lookup", "takedown_checked", case=case, target=target)
+
+    def _verify_takedown(self, state, cmd: Command, actor: Principal) -> HandlerResult:
+        case = usage_review.find_case(state, cmd.payload)
+        target = usage_review.find_target(case, cmd.payload)
+        usage_review.require_independent_verifier(state, case, str(actor.actor_id))
+        evidence, _ = self.evidence_port.get(actor, cmd.payload["evidence_asset_id"])
+        usage_review.require_new_evidence(state, evidence)
+        at = _at()
+        usage_review.verify_manually(
+            target, actor_id=str(actor.actor_id), at=at, stopped_at=cmd.payload["stopped_at"],
+            reason=cmd.payload["reason"], evidence=evidence)
+        self._touch(state, cmd, at)
+        return self._usage_result(state, actor, "usage_takedown_verification", "takedown_verified", case=case, target=target)
+
+    def _escalate_case(self, state, cmd: Command, actor: Principal) -> HandlerResult:
+        case = usage_review.find_case(state, cmd.payload)
+        at = _at()
+        usage_review.escalate_case(state, case, actor_id=str(actor.actor_id), at=at, reason=cmd.payload["reason"])
+        self._touch(state, cmd, at)
+        return self._usage_result(state, actor, "usage_case_escalation", "case_escalated", case=case)
+
+    def _record_filing(self, state, cmd: Command, actor: Principal) -> HandlerResult:
+        asset_id = cmd.payload["receipt_asset_id"]
+        receipt = self.evidence_port.get(actor, asset_id)[0] if asset_id is not None else None
+        at = _at()
+        subject = usage_review.record_filing(state, cmd.payload, actor_id=str(actor.actor_id), at=at, receipt=receipt)
+        self._touch(state, cmd, at)
+        return self._usage_result(state, actor, "usage_filing", "filing_recorded", **subject)
+
+    def _recheck_use(self, state, cmd: Command, actor: Principal) -> HandlerResult:
+        """Read the channel again for one recorded use. The use itself is never rewritten."""
+        use = usage_review.find_use(state, cmd.payload)
+        if use["revision"] != state["effective_revision"]:
+            raise PlatformError(409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+        if usage_review.blocked(state):
+            raise PlatformError(409, "COMPLIANCE_USAGE_DEVIATION_OPEN")
+        row = state["versions"][use["revision"] - 1]
+        comparison = self._compare(row, use, use["evidence"], cmd, actor)
+        at = _at()
+        usage_review.record_check(state, use, comparison, actor_id=str(actor.actor_id), at=at)
+        self._touch(state, cmd, at)
+        if comparison.status == usage_review.DEVIATED:
+            case = usage_review.open_case(state, row, use, comparison, at)
+            return self._usage_result(state, actor, "usage_deviation", "deviation_opened", case=case, use_id=use["id"])
+        if comparison.status == usage_review.MATCHED:
+            usage_review.record_match(state, use, comparison)
+        return self._usage_result(state, actor, "usage_check", "use_checked", use_id=use["id"])
+
+    def _confirm_use(self, state, cmd: Command, actor: Principal) -> HandlerResult:
+        use = usage_review.find_use(state, cmd.payload)
+        usage_review.require_independent_of_use(state, use, str(actor.actor_id))
+        evidence, _ = self.evidence_port.get(actor, cmd.payload["evidence_asset_id"])
+        at = _at()
+        usage_review.confirm_use(
+            state, use, actor_id=str(actor.actor_id), at=at, reason=cmd.payload["reason"], evidence=evidence)
+        self._touch(state, cmd, at)
+        return self._usage_result(state, actor, "usage_confirmation", "use_confirmed", use_id=use["id"])
 
     def _close_deviation(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         case = usage_review.find_case(state, cmd.payload)
         usage_review.require_independent_reviewer(state, case, str(actor.actor_id))
         usage_review.require_all_stopped(case)
+        usage_review.require_filing(state, case["id"])
         evidence, _ = self.evidence_port.get(actor, cmd.payload["evidence_asset_id"])
         at = _at()
-        usage_review.close_case(case, actor_id=str(actor.actor_id), at=at, reason=cmd.payload["reason"], evidence=evidence)
-        state.update(updated_at=at, version=cmd.expected_version + 1)
-        return self._usage_result(
-            state, actor, "usage_deviation_close", usage_review.changed_event(state, case, "deviation_closed"))
+        usage_review.close_case(
+            state, case, actor_id=str(actor.actor_id), at=at, reason=cmd.payload["reason"], evidence=evidence)
+        self._touch(state, cmd, at)
+        return self._usage_result(state, actor, "usage_deviation_close", "deviation_closed", case=case)
 
     def _policy_result(self, state: dict, cmd: Command, actor: Principal, row: dict, action: str) -> HandlerResult:
         # Public CAS starts at 1 for the pre-existing, immutable TBD baseline.
@@ -904,17 +1180,29 @@ class ComplianceService:
         return next(line for line in state["lines"] if line["service_scope"] == body["service_scope"]
                     and line["document"] == body["document"])
 
+    def _require_preparer(self, actor: Principal, document: str) -> None:
+        if not self._prepares(actor, document):
+            raise PlatformError(403, "COMPLIANCE_POLICY_DOCUMENT_ROLE_REQUIRED")
+
+    def _optional_evidence(self, actor: Principal, asset_id: str | None) -> dict | None:
+        return self.evidence_port.get(actor, asset_id)[0] if asset_id is not None else None
+
     def _propose(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         state = state if state is not None else policy.baseline()
         body = dict(cmd.payload)
+        self._require_preparer(actor, body["document"])
         line = self._policy_line(state, body)
         versions = line["versions"]
         if versions and versions[-1]["state"] == "submitted":
             raise PlatformError(409, "COMPLIANCE_REVIEW_IN_PROGRESS")
+        if body.get("applies") is False and "change_source" not in body:
+            raise PlatformError(422, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
+        areas = [item["area"] for item in body.get("impacts", ())]
+        if len(areas) != len(set(areas)):
+            raise PlatformError(422, "COMPLIANCE_IMPACT_DUPLICATED")
         document, _ = self.evidence_port.get(actor, body.pop("document_asset_id"))
-        training, _ = self.evidence_port.get(actor, body.pop("training_asset_id"))
-        filing_id = body.pop("filing_receipt_asset_id")
-        filing = self.evidence_port.get(actor, filing_id)[0] if filing_id else None
+        training = self._optional_evidence(actor, body.pop("training_asset_id"))
+        filing = self._optional_evidence(actor, body.pop("filing_receipt_asset_id"))
         if not policy.distinct_evidence(document, training, filing):
             raise PlatformError(422, "COMPLIANCE_POLICY_EVIDENCE_REUSED")
         revision = len(versions) + 1
@@ -924,6 +1212,9 @@ class ComplianceService:
         }
         row = {**material, "revision_sha256": _digest(material), "state": "submitted", "decision": None,
                "created_at": _at(), "created_by": str(actor.actor_id), "effective_at": None}
+        if versions and versions[-1]["state"] == "pending_effective":
+            # It never took effect. The replacement goes through the whole decision again.
+            versions[-1]["state"] = "superseded"
         versions.append(row)
         return self._policy_result(state, cmd, actor, row, "propose")
 
@@ -936,20 +1227,77 @@ class ComplianceService:
         if row is not versions[-1] or row["state"] != "submitted":
             raise PlatformError(409, "COMPLIANCE_SUBMITTED_VERSION_REQUIRED")
         decision = cmd.payload["decision"]
-        if decision == "approve" and not policy.prerequisites_complete(row):
-            raise PlatformError(409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
+        if decision == "approve":
+            # A missing transition is a fault of the assessment. It goes back to its author.
+            gaps = policy.assessment_gaps(versions, row)
+            if gaps:
+                raise PlatformError(409, "COMPLIANCE_POLICY_TRANSITION_REQUIRED" if "transition" in gaps
+                                    else "COMPLIANCE_POLICY_IMPACT_INCOMPLETE")
+            if not policy.distinct_evidence(*policy.attachments(row)):
+                raise PlatformError(409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
         at = _at()
         decision_record = self._decision_evidence(cmd, actor, at)
         # A submission older than the attachment rule may reuse its own attachments; it must stay returnable.
-        attachments = (row["document_evidence"], row["training_evidence"], row["filing_receipt"])
-        if not all(policy.distinct_evidence(item, decision_record["evidence"]) for item in attachments):
+        if not all(policy.distinct_evidence(item, decision_record["evidence"]) for item in policy.attachments(row)):
             raise PlatformError(409, "COMPLIANCE_REVIEW_EVIDENCE_REUSED")
         row["decision"] = decision_record
-        if decision == "approve":
-            for previous in versions[:-1]:
-                if previous["state"] == "approved":
-                    previous["state"] = "superseded"
-            row.update(state="approved", effective_at=at)
-        else:
+        if decision == "return":
             row["state"] = "returned"
+        elif row.get("applies") is False:
+            row["state"] = "not_applicable"
+        elif policy.missing_prerequisites(row) or not policy.due(row, utc_now()):
+            row["state"] = "pending_effective"
+        else:
+            self._take_effect(versions, row, at)
         return self._policy_result(state, cmd, actor, row, decision)
+
+    @staticmethod
+    def _take_effect(versions: list[dict], row: dict, at: str) -> None:
+        for previous in versions:
+            if previous["state"] == "approved":
+                previous["state"] = "superseded"
+        row.update(state="approved", effective_at=at)
+
+    def _pending(self, state, cmd: Command) -> tuple[list[dict], dict]:
+        if state is None:
+            raise PlatformError(404, "COMPLIANCE_REVISION_NOT_FOUND")
+        versions = self._policy_line(state, cmd.payload)["versions"]
+        row = _target(versions, cmd.payload)
+        if row["state"] != "pending_effective":
+            raise PlatformError(409, "COMPLIANCE_POLICY_NOT_PENDING")
+        return versions, row
+
+    def _supplement(self, state, cmd: Command, actor: Principal) -> HandlerResult:
+        """Supply what the approval is waiting for. The approved revision itself stays as decided."""
+        body = cmd.payload
+        self._require_preparer(actor, body["document"])
+        _versions, row = self._pending(state, cmd)
+        supplied = {
+            "training_evidence": self._optional_evidence(actor, body["training_asset_id"]),
+            "filing_receipt": self._optional_evidence(actor, body["filing_receipt_asset_id"]),
+        }
+        if not any(supplied.values()):
+            raise PlatformError(422, "COMPLIANCE_POLICY_EVIDENCE_REQUIRED")
+        if any(item is not None and policy.prerequisite(row, name) is not None for name, item in supplied.items()):
+            raise PlatformError(409, "COMPLIANCE_POLICY_PREREQUISITE_ALREADY_PRESENT")
+        if not policy.distinct_evidence(*policy.attachments(row), row["decision"]["evidence"], *supplied.values()):
+            raise PlatformError(422, "COMPLIANCE_POLICY_EVIDENCE_REUSED")
+        row.setdefault("supplements", []).append({
+            **supplied, "note": body["note"], "actor_id": str(actor.actor_id), "at": _at()})
+        return self._policy_result(state, cmd, actor, row, "supplement")
+
+    def _activate(self, state, cmd: Command, actor: Principal) -> HandlerResult:
+        versions, row = self._pending(state, cmd)
+        if str(actor.actor_id) in _preparers(row):
+            raise PlatformError(403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED")
+        if not policy.prerequisites_complete(row):
+            raise PlatformError(409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
+        if not policy.due(row, utc_now()):
+            raise PlatformError(409, "COMPLIANCE_POLICY_NOT_YET_DUE")
+        evidence, _ = self.evidence_port.get(actor, cmd.payload["evidence_asset_id"])
+        if not policy.distinct_evidence(*policy.attachments(row), row["decision"]["evidence"], evidence):
+            raise PlatformError(409, "COMPLIANCE_REVIEW_EVIDENCE_REUSED")
+        at = _at()
+        row["activation"] = {"actor_id": str(actor.actor_id), "at": at, "reason": cmd.payload["reason"], "evidence": evidence}
+        self._take_effect(versions, row, at)
+        return self._policy_result(state, cmd, actor, row, "activate")
