@@ -119,9 +119,21 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 履約列現在依讀取者帶不同的 `allowed_actions`，因此「執行人的寫入回應等於他人讀到的清單」不再成立。這類斷言改為他人讀到的 `allowed_actions` 必須是空清單，其餘欄位仍須完全相同：`test_ux5_annual_review.py` 1 處、`test_ux5_service_subflow_behavior.py` 4 處、`qa/test_ux_v4_service.py` 1 處（第 207 行）。
 
+前兩檔已改，`qa/test_ux_v4_service.py` 不在本卡 `write_scopes`，尚未改。在取得範圍前，下列兩項會失敗，原因都是第 207 行：
+
+- `qa/test_ux_v4_service.py::test_qualified_analyst_and_published_standard_member_fulfillment`
+- `qa/test_ux_v4_analytics.py::test_fulfillment_is_evidence_without_inventing_labor_rate`，它直接呼叫上一項，本身不用改。
+
+需要的修改只有這一行：
+
+```diff
+-    assert page["items"] == [logged.body]
++    assert page["items"] == [{**logged.body, "allowed_actions": []}]
+```
+
 ### 年度測試檔的交接
 
-`test_ux5_crm_annual_lifecycle.py` 可單檔交接給 UX5-OPPORTUNITY。本分支沒有修改過它，內容與 dev `cee8d164` 相同，也沒有其他本卡工作樹在改它。其他測試只引用它的 `diagnostic` fixture，請保留該名稱：`test_ux5_case_continuity.py`、`test_ux5_service_subflow_behavior.py`、`qa/test_ux_v5_service.py`，以及分析模組的 `test_ux5_analytics_subflow_behavior.py`。
+`test_ux5_crm_annual_lifecycle.py` 可單檔交接給 UX5-OPPORTUNITY。本分支沒有修改過它，內容與 dev `e72cfeef` 相同，也沒有其他本卡工作樹在改它。其他測試只引用它的 `diagnostic` fixture，請保留該名稱：`test_ux5_case_continuity.py`、`test_ux5_service_subflow_behavior.py`、`qa/test_ux_v5_service.py`，以及分析模組的 `test_ux5_analytics_subflow_behavior.py`。
 
 ## Hosted 結果
 
@@ -129,7 +141,22 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 人工檢視截圖時發現上表的欄位遮蓋與時間顯示，因此修正後改用新的候選。新候選的 hosted 結果以 PR 該 SHA 的 run 為準。
 
+`dd8e855a` 的 run 51990480744：`ux5-uat`、資料庫與 browser evidence 工作通過。`contracts-and-documentation` 的 461 項 QA 有 2 項失敗，即上述第 207 行的兩項；此數字取自 Supervisor 的根因核驗，本輪未自行查詢 GitHub。
+
 ## 本機結果與未驗項
+
+`6e487974`（`dd8e855a` 合併 dev `e72cfeef`，無衝突，產品碼沒有其他修改）重跑：
+
+| 檢查 | 結果 |
+| --- | --- |
+| `tests/modules/service_cases` | 371 項通過，退出碼 0 |
+| `qa/test_ux_v5_service.py`、`qa/test_ux_v4_service.py`、`qa/test_ux_v5_catalog.py` | 27 項通過、1 項失敗，退出碼 1；失敗即第 207 行 |
+| `tests/e2e/ux5_uat` 的 `test_service.py`、`test_runner.py`、`test_catalog.py` | 283 項通過，退出碼 0 |
+| 服務畫面的 Node 與 DOM 測試 | 135 項通過，退出碼 0 |
+| 型別、文件、契約、SQL、產生器一致性檢查 | 通過；產生器重跑後無差異 |
+
+以下是較早版本的結果，合併後沒有重跑其餘套件。
+
 
 `a09c9185` 重跑受影響的部分：`test_service.py` 169 項，服務畫面的 Node 與 DOM 測試 130 項，`test_runner.py`、`test_catalog.py`、UI 契約與兩份 qa 131 項，全部通過；型別檢查通過。
 
