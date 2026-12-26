@@ -33,6 +33,8 @@ class StoreState:
     case_actions: dict[tuple[str, str], AmlCaseAction] = field(default_factory=dict)
     filings: dict[tuple[str, str], list[FilingRevision]] = field(default_factory=dict)
     filing_receipts: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    # Latest (revision, state) per case where the full history is not loaded.
+    filing_states: dict[tuple[str, str], tuple[int, str]] = field(default_factory=dict)
     declarations: dict[tuple[str, str], AmlDeclaration] = field(default_factory=dict)
     declaration_by_application: dict[tuple[str, str], str] = field(default_factory=dict)
     clearances: dict[tuple[str, str], BusinessClearance] = field(default_factory=dict)

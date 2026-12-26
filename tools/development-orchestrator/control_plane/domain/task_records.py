@@ -22,6 +22,7 @@ from control_plane.domain.dispatch_policy import (
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
     build_dispatch_event as build_domain_dispatch_event,
+    is_failed_evidence_request,
     pending_acceptance_review,
     ready_dispatch_signature as domain_ready_dispatch_signature,
     resolve_dispatch_target as resolve_domain_dispatch_target,
@@ -39,7 +40,8 @@ def _task_branch(agent_id: str, task_id: str) -> str:
 def _has_dispatchable_backlog(status: dict[str, Any]) -> bool:
     dispatchable = {"backlog", "todo", "in_progress", "review"}
     for task in (status.get("tasks") or []):
-        if isinstance(task, dict) and str(task.get("status") or "") in dispatchable:
+        if isinstance(task, dict) and (str(task.get("status") or "") in dispatchable
+                                      or pending_acceptance_review(task)):
             return True
     return False
 
@@ -63,6 +65,15 @@ def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], ta
     decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
     if decision is None or decision.reason.value != reason or decision.target_agent != target_agent:
         return None
+    request = task.get("acceptance_review_request")
+    queued = (event.get("metadata") or {}).get("task") or event.get("task") or {}
+    # CI recovery can keep the reviewer, reason and SHA while removing the
+    # assessment. Reject both directions of that change even before enqueue.
+    if is_failed_evidence_request(request) or (
+            isinstance(queued, dict) and is_failed_evidence_request(queued.get("acceptance_review_request"))):
+        if not isinstance(queued, dict) or any(queued.get(k) != task.get(k) for k in (
+                "acceptance_review_request", "candidate_sha", "candidate_generation", "candidate_branch")):
+            return None
     return str(build_domain_dispatch_event(task, decision, task_map).get("key") or "")
 
 
@@ -118,6 +129,9 @@ def task_is_dispatch_eligible_for_agent(
 ) -> bool:
     """Nonempty review lists yield only to verified, independent candidate reviewers."""
     role = role or ("reviewer" if task.get("status") == "review" or pending_acceptance_review(task) else "owner")
+    if is_failed_evidence_request(task.get("acceptance_review_request")):
+        if role != "reviewer" or agent_name != task.get("reviewer") or not pending_acceptance_review(task):
+            return False
     raw = task.get("eligible_agents")
     if raw is None:
         raw = task.get("eligibility")

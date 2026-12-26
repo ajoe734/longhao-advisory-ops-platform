@@ -25,7 +25,7 @@ from .domain import (
     AmlCaseAction, AmlCaseFile, AmlCaseReadGrant, AmlDeclaration, AmlScreening,
     AuditEvent, BusinessClearance, ConflictError, DependencyUnavailableError, FilingDecision,
     FilingDocument, FilingIntent, FilingReceipt, FilingRevision, IdempotencyReceipt,
-    InboxReceipt, Job, OutboxEvent, SYSTEM_ACTOR_ID, StaleVersionError,
+    InboxReceipt, Job, NO_FILING, OutboxEvent, SYSTEM_ACTOR_ID, StaleVersionError,
     ValidationError, canonical_hash, new_id, require_uuid, utc_now, wire_time,
 )
 from .repository import AssetLocation, RestrictedArchive, Scope, StoreState, T
@@ -185,7 +185,8 @@ class _Unit:
     def load(self):
         state = StoreState()
         area = self.scope.area
-        if area in ("domain", "dispatch", "inbox", "clearance"):
+        # The case list needs them to tell which decision, and so which review date, stands.
+        if area in ("domain", "dispatch", "inbox", "clearance") or area == "cases" and not self.scope.case_id:
             for row in self.rows("SELECT * FROM aml.business_clearance WHERE tenant_id=%s ORDER BY version,created_at,id"):
                 c = BusinessClearance(**row)
                 state.clearances[self.tenant, c.id] = c
@@ -205,10 +206,7 @@ class _Unit:
                 self.check_run(state, run)
                 state.automation_runs[self.tenant, run.id] = run
         if area == "declarations":
-            for row in self.rows("SELECT * FROM aml.declaration_receipt WHERE tenant_id=%s"):
-                d = AmlDeclaration(**row)
-                state.declarations[self.tenant, d.id] = d
-                state.declaration_by_application[self.tenant, d.application_id] = d.id
+            self.load_declarations(state, "SELECT * FROM aml.declaration_receipt WHERE tenant_id=%s")
         if area == "inbox":
             for row in self.rows("SELECT * FROM core.inbox WHERE tenant_id=%s AND consumer='M04'"):
                 i = InboxReceipt(**_values(InboxReceipt, row))
@@ -218,8 +216,12 @@ class _Unit:
                 event = OutboxEvent(**_values(OutboxEvent, row))
                 _require(event.payload_sha256 == row["payload_sha256"])
                 state.outbox[self.tenant, event.event_id] = event
-        if area == "filing" and (self.tenant, self.scope.case_id) in state.cases:
+        if area in ("domain", "filing") and (self.tenant, self.scope.case_id) in state.cases:
             self.load_filings(state)
+        elif area == "filing":
+            self.load_filing_states(state)
+        if area == "cases" and self.scope.case_id and not self.scope.auditor_id:
+            self.load_related(state)
         if self.scope.command:
             self.load_command(state)
         return state
@@ -307,6 +309,70 @@ class _Unit:
                     item = replace(item, receipt=receipt, received_at=r["received_at"], case_version=version)
                     state.filing_receipts[self.tenant, receipt.provider, receipt.receipt_id] = receipt.submission_id
                 history[i] = self.stages[version] = item
+        for action in state.case_actions.values():
+            if action.action_code == NO_FILING:
+                version = action.case_version
+                _require(version <= state.cases[scope].version and version not in self.stages
+                         and action.filing_revision <= len(history))
+                self.stages[version] = action
+
+    def load_filing_states(self, state):
+        # Progress only. No filing text, reason or attachment is decrypted for a work list.
+        for r in self.rows("""
+            SELECT DISTINCT ON (r.case_id) r.case_id, r.revision, CASE
+                WHEN c.outcome IS NOT NULL THEN c.outcome WHEN i.submission_id IS NOT NULL THEN 'pending'
+                WHEN d.decision='approve' THEN 'approved' WHEN d.decision IS NOT NULL THEN 'returned' ELSE 'draft' END AS state
+            FROM aml.filing_revision r
+            LEFT JOIN aml.filing_decision d USING (tenant_id,case_id,revision)
+            LEFT JOIN aml.filing_intent i USING (tenant_id,case_id,revision)
+            LEFT JOIN aml.filing_receipt c USING (tenant_id,case_id,revision)
+            WHERE r.tenant_id=%s ORDER BY r.case_id, r.revision DESC
+        """):
+            state.filing_states[self.tenant, r["case_id"]] = (r["revision"], r["state"])
+        for r in self.rows("SELECT * FROM aml.case_action WHERE tenant_id=%s AND action_code=%s", NO_FILING):
+            key = self.tenant, r["case_id"]
+            revision, current = state.filing_states.get(key, (0, None))
+            # A later draft reopens the question. A sent filing or a case without drafts needs no lookup.
+            if current is None or current in ("draft", "returned", "approved") and self.case_action(r).filing_revision == revision:
+                state.filing_states[key] = (revision, "no_filing")
+
+    def load_declarations(self, state, query, *params):
+        for row in self.rows(query, *params):
+            d = AmlDeclaration(**row)
+            state.declarations[self.tenant, d.id] = d
+            state.declaration_by_application[self.tenant, d.application_id] = d.id
+
+    def load_related(self, state):
+        """The application's decisions, their delivery and the customer's own latest filing."""
+        case = state.cases.get((self.tenant, self.scope.case_id))
+        if not case:
+            return
+        self.load_declarations(state, "SELECT * FROM aml.declaration_receipt WHERE tenant_id=%s AND application_id=%s",
+                               case.application_id)
+        for row in self.rows("""SELECT * FROM aml.business_clearance WHERE tenant_id=%s AND application_id=%s
+                                ORDER BY version,created_at,id""", case.application_id):
+            c = BusinessClearance(**row)
+            state.clearances[self.tenant, c.id] = c
+            state.clearance_by_application.setdefault((self.tenant, c.application_id), []).append(c.id)
+        for row in self.rows("""
+            SELECT a.* FROM aml.case_action a JOIN aml.case_file c ON (c.tenant_id,c.id)=(a.tenant_id,a.case_id)
+            WHERE a.tenant_id=%s AND c.application_id=%s AND c.id<>%s
+              AND a.action_code IN ('decision_approve','decision_deny')
+        """, case.application_id, case.id):
+            state.case_actions[self.tenant, row["id"]] = self.case_action(row)
+        for row in self.rows("""
+            SELECT *, available_at AS next_attempt_at FROM core.outbox WHERE tenant_id=%s AND producer='M04'
+              AND event_type='business_clearance.changed' AND aggregate_id=ANY(%s::uuid[])
+        """, state.clearance_by_application.get((self.tenant, case.application_id), [])[-1:]):
+            event = OutboxEvent(**_values(OutboxEvent, row))
+            state.outbox[self.tenant, event.event_id] = event
+
+    def case_action(self, row):
+        _require(row["restricted_detail_ciphertext"])
+        detail = json.loads(self.archive.unseal(self.tenant, row["id"], row["restricted_detail_ciphertext"]))
+        if detail["due_at"]:
+            detail["due_at"] = datetime.fromisoformat(detail["due_at"])
+        return AmlCaseAction(**_values(AmlCaseAction, row), **detail)
 
     def append_filing(self, item, previous, state):
         doc = item.document
@@ -380,13 +446,16 @@ class _Unit:
             stage = self.stages.get(ref["version"])
             _require(stage)
             if operation == "command_aml_filing":
-                _require(not stage.receipt and bool(stage.intent) == bool(intent))
-                if not stage.intent:
-                    owner = stage.decision.reviewer_id if stage.decision else stage.document.maker_id
-                    _require(actor == owner)
+                if isinstance(stage, AmlCaseAction):
+                    _require(not intent and stage.actor_id == actor)
+                else:
+                    _require(not stage.receipt and bool(stage.intent) == bool(intent))
+                    if not stage.intent:
+                        owner = stage.decision.reviewer_id if stage.decision else stage.document.maker_id
+                        _require(actor == owner)
             else:
-                _require(stage.receipt and stage.intent.submitted_by == actor)
-            response = filing.summary(stage)
+                _require(isinstance(stage, FilingRevision) and stage.receipt and stage.intent.submitted_by == actor)
+            response = filing.no_filing_summary(stage) if isinstance(stage, AmlCaseAction) else filing.summary(stage)
         else:
             stored = json.loads(self.get(ref["asset_id"]))
             _require(stored["binding"] == canonical_hash([self.tenant, actor, operation, key, row["request_sha256"]]))
@@ -612,12 +681,9 @@ class _Unit:
         for row in linked("case_action"):
             if not row["action_code"].startswith("decision_") and row["actor_id"] != SYSTEM_ACTOR_ID:
                 state.cases[self.tenant, row["case_id"]].maker_actor_ids.add(row["actor_id"])
-            if self.scope.area == "cases" and case_id:
-                _require(row["restricted_detail_ciphertext"])
-                detail = json.loads(self.archive.unseal(self.tenant, row["id"], row["restricted_detail_ciphertext"]))
-                if detail["due_at"]:
-                    detail["due_at"] = datetime.fromisoformat(detail["due_at"])
-                state.case_actions[self.tenant, row["id"]] = AmlCaseAction(**_values(AmlCaseAction, row), **detail)
+            if case_id and (self.scope.area == "cases"
+                            or self.scope.area in ("domain", "filing") and row["action_code"] == NO_FILING):
+                state.case_actions[self.tenant, row["id"]] = self.case_action(row)
         for row in self.rows("""
             SELECT h.target_id,h.reason_code FROM core.legal_hold h WHERE h.tenant_id=%s
               AND h.target_type IN ('aml.case_file','aml_case') AND h.action='hold' AND h.effective_at<=now()
@@ -656,6 +722,8 @@ class _Unit:
             _require(not old)
             data = asdict(action)
             detail = {k: data.pop(k) for k in ("reason_code", "restricted_note_asset_id", "restricted_evidence_ids",
-                                               "due_at", "independent_reviewer_id")}
+                                               "due_at", "independent_reviewer_id", "requested_items", "recommendation",
+                                               "restriction_scope", "release_conditions", "related_case_id",
+                                               "reason", "filing_revision", "case_version")}
             self.insert("aml.case_action", **data,
                         restricted_detail_ciphertext=self.archive.seal(self.tenant, action.id, _json(detail)))

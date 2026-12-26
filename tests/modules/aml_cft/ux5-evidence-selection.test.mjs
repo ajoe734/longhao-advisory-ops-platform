@@ -70,6 +70,7 @@ async function mount(t, respond, { caseId = "case-1", as = "officer" } = {}) {
     requests.push(request);
     return respond(request);
   };
+  window.confirm = () => true;
   window.eval(script);
   const main = () => window.document.getElementById("main");
   await until(() => main()?.querySelector('a[href="#/aml/cases"]'));
@@ -82,10 +83,22 @@ async function mount(t, respond, { caseId = "case-1", as = "officer" } = {}) {
     if (!target) throw new Error(`no evidence candidate available${assetId ? ` for ${assetId}` : ""}`);
     if (!target.checked) target.click();
   };
+  // A supervisor names the returned items, the restricted services and the release conditions.
+  // Each decision sends only its own fields.
+  const fillDecision = () => {
+    main().querySelectorAll(".m04-choices").forEach(group => {
+      if (!group.querySelector("input:checked")) group.querySelector("input").click();
+    });
+    const field = find("textarea");
+    if (!field) return;
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(field, "合成解除條件");
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  };
   const fillReason = (value) => {
     const field = find("input");
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, value);
     field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    fillDecision();
   };
   return {
     window, main, button, find, requests, fillReason, selectEvidence, evidenceInputs,
@@ -406,11 +419,11 @@ test("a new investigation purpose requires reselection and a rejected note requi
   assert.equal(ui.posts().length, 0);
   ui.selectEvidence("gone");
   ui.button("送出調查作業").click();
-  await until(() => ui.button("重試"));
+  await until(() => ui.button("重新載入"));
   assert.equal(ui.evidenceInputs().length, 0);
   assert.ok(!ui.button("重送原請求"));
   item = baseCase("case-1", { screenings: [screening("replacement")] });
-  ui.button("重試").click();
+  ui.button("重新載入").click();
   await until(() => ui.find("input"));
   assert.deepEqual(ui.evidenceInputs().map(node => [node.value, node.checked]), [["replacement", false]]);
   assert.equal(ui.posts().length, 1);
