@@ -2,7 +2,7 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-18、S18.1、S18.2 與 S18.3。對照基準是已合併的 UX4-COMPLIANCE 與 DEV-6 至 DEV-18。
 
-**[#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 尚未交審。** 本輪從 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f` 接回，保留原分支和[失敗的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394)。共同基線為 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪產品改動截至 `codex/ux5-compliance@10e1946beeabd1189cb17f8835e42f4f844fce89`。合成案件、跨程序持久化、瀏覽器畫面和正式來源分開驗證。
+**[#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 尚未交審。** 本輪從 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f` 接回，保留原分支和[失敗的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394)。共同基線為 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪產品改動截至 `codex/ux5-compliance@79d7af719cc63fdcdc83ea1f9daa879b852dd41e`。合成案件、跨程序持久化、瀏覽器畫面和正式來源分開驗證。
 
 從 `#/compliance` 進入「廣告與活動素材」、「制度版本」或「實際使用與撤回」。素材與實際使用兩個視圖共用選取的素材、原請求及未送出表單。實際使用視圖先列止用案件，可篩活動場次及核對結果。篩選只影響使用明細，未結案件仍可見。所有通路、檔案、身分與跨模組回執均為合成資料。
 
@@ -45,7 +45,7 @@
 | S18.1 預覽失敗 | 缺 | 缺內文只允許退回，重新讀取原件後恢復核准。U 第 9 例 |
 | S18.2 使用相符 | 需修改 | 依通路內容、申報及獨立覆核判斷確認，活動與通路可篩選。U 第 3、6、7、8 例 |
 | S18.2 未核准改文／錯標績效 | 需修改 | 顯示改文與受眾差異，阻擋新使用。清單保留核准版次，明細依伺服器操作權限標示可用性。U 第 2 例，S `same_revision_cannot…` |
-| S18.2 撤回未知 | 缺 | 逐位置查原要求，已停止與未知不可混用。U 第 1 例，S `stop_receipt_belongs…` |
+| S18.2 撤回未知 | 缺 | 逐位置查原要求。人工核驗的停止時間、原收據的通路或最新讀回的位置不符，均保留原鍵待查。U 第 1、11 例，S `stop_receipt_belongs…` |
 | S18.2 零使用／讀取故障 | 需修改 | 區分查無使用、篩選無結果與讀取故障。U 第 2、8 例 |
 | S18.3 設計中／待核定 | 需修改 | 列出適用理由、影響與責任人。U 第 5 例，S `a_change_that_does_not_apply…` |
 | S18.3 前置未完成 | 需修改 | 核定後待生效，補證後再查核。U 第 5 例，S `named_impacts…` |
@@ -130,6 +130,27 @@ git archive fffecd6f07359afbcadc19900c6e2c2f67e04c2e | tar -x -C "$fixture"
 export PYTHONPATH=.:apps/api/src:qa PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
 python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_subflow_behavior.py -k 'consent_refs_stay_unique and memory'
 python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_subflow_behavior.py -k 'not postgres and (consent_refs_stay_unique or an_event or activity_allocation or undated_draft or approval_includes or an_expired_approval)'
+```
+
+## S18.2 人工核驗與逐通路撤回
+
+U 第 11 例操作 1440×900 繁中 App，由行程內 TestClient 走正式 HTTP 路由。行銷提出止用，查不到停止回執，由未參與止用的法遵人員核驗。測試只替換送回畫面的資料。命令、收據及重新讀取均經過原服務。
+
+| 觸發情境 | `671ca2fc79531e6a8f537a130d9db52bfa2024a2` 重現 | `79d7af71` 修正與結果 |
+| --- | --- | --- |
+| 人工核驗成功回應的停止時間被換成最後曝光時間 | 畫面誤報已保存，缺少「查詢原筆」。單例失敗，退出 1 | `Usage.tsx` 的 `Target` 核對送出的 UTC 時間。接受 `usage_review.verify_manually` 將整秒的 `.000Z` 寫成 `Z`，不截去非零小數。錯置維持未知 |
+| 查原命令的收據通路改成電子郵件，或最新 GET 把版位改成另一處 | 讓原回應遺失後分別執行，兩次都誤認原命令已核對。兩個探測各 1 敗，各退出 1 | `api.ts` 的 `sameUsageTarget` 同時比對目標編號、通路、位置與最後曝光時間。`Usage.findTarget` 用於提出、查詢及人工核驗，`retainsReview` 核對最新讀回。U 第 11 例三種錯置都未顯示已停止，第三次查原鍵恢復正確時間和附件。人工核驗僅送一次，聚合版號只增一，單例通過，退出 0 |
+| UX4 草稿未帶有效起迄 | 原檔按上文第一個 Python 重現命令執行，13 過、3 敗、1 個初始化錯誤、41 未選，退出 1。三個 409 與 [CI 的 11 個初始化錯誤](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51980795961/job/160716548523) 同源 | 仍待 Supervisor 納入 `qa/test_ux_v4_compliance.py`。本卡及 `dev@cee8d164` 的該檔相同，[#620](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/620) 的 `098a9524` 仍僅改型錄展示案例。單行補丁在三者均可套用。隔離副本與同版 CI 分列於 #621 |
+
+本次只修改管理端、U 測試與本文。沿用 `ComplianceUsageTarget`、`ComplianceTakedownReceipt` 和現有原鍵查詢，無 API、事件、資料庫或正式政策變更。舊版重現時，匯出 `671ca2fc`，只換入 `79d7af71` 的 U 測試。單獨驗後兩個情境時，把首次替換停止時間的 hook 改為 `checker.hooks.lose = url => url.endsWith("/takedown-verifications")`，驗最新讀回時再略去迴圈中的第一個情境。
+
+下列命令在 `79d7af71` 均退出 0。管理端建置有既有的檔案大小警告。合規 Node 244 過、0 敗、1 略，S18.3 離線 42 過。Chrome 僅在代管或 Windows 驗收環境執行，JSDOM 不驗像素。
+
+```bash
+node --test --test-name-pattern="人工核驗的停止時間" apps/admin/tests/compliance-usage.test.mjs
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 apps/admin/tests/compliance-usage.test.mjs tests/modules/compliance/ux5-*.test.mjs
+PYTHONPATH=.:apps/api/src:qa PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/e2e/ux5_uat/test_compliance.py
 ```
 
 ## 仍缺
