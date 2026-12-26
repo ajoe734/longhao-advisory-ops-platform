@@ -164,6 +164,10 @@ test("S04.1 tracks the same unanswered renewal payment through confirmation with
   assert.equal(payment().querySelector("a"), null);
   assert.match(ui.text(), /1500\.00 TWD／月/);
   assert.doesNotMatch(ui.text(), /synthetic-current/);
+  const finance = openCase(t, { value: current, identity: { ...staff, roles: ["contract_operator", "finance_checker"] } });
+  await finance.waitFor("收款與對帳");
+  assert.equal(matrix(finance, "財會收款").querySelector("a").getAttribute("href"), "#/finance/reconciliation");
+  assert.deepEqual(finance.posts, []);
   current = paid;
   ui.button("重新查詢").click();
   await ui.waitFor("synthetic-current");
