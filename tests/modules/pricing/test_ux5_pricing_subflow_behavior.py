@@ -646,6 +646,13 @@ def test_gap_c_e02_consent_to_an_old_version_is_left_for_clarification(case):
     assert case.read()["clarifications"][0]["version"] == 2
     assert not case.accepted()
     assert (case.read(), case.audit()) != before, refused.json()["code"]
+    ref = case.read()["clarifications"][0]["evidence_id"]
+    assert case.receipt("accepted", evidence=ref).status_code == 409
+    assert len(case.read()["clarifications"]) == 1
+    case.originals.receipts[ref] = replace(case.originals.receipts[ref], quote_digest=case.digest,
+                                           approval_id=case.approval)
+    with case.refuses(409, "QUOTE_EVIDENCE_REUSED") as answer:
+        answer(case.receipt("accepted", evidence=ref))
 
 
 # UC-13-D
@@ -838,6 +845,7 @@ def test_returned_terms_diff_and_original_can_be_traced(case):
     ok(case.review("return", "請調整金額"))
     ok(case.revise())
     assert case.read()["changes"] == ["amount"]
+    assert case.read()["diff"] == [{"field": "amount", "before": QUOTE_TERMS.amount, "after": "1350.00"}]
     assert case.read(version=2)["reason"] == "請調整金額"
 
 

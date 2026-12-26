@@ -91,6 +91,7 @@ function History({ read, archived }: { read: QuoteRead; archived: boolean }) {
     {!archived && read.status && <p>{statusText[read.status]}</p>}
     {read.delivery_requested && !read.receipts.length && <p>送出結果待查，請勿重送。</p>}
     {!!read.changes?.length && <p>修訂欄位 · {read.changes.join("、")}</p>}
+    {read.diff?.map(item => <p key={item.field}>{item.field} · {item.before} → {item.after}</p>)}
     {read.period_conflict && <p>原約期間{read.period_conflict.status === "overlap" ? "重疊" :
       read.period_conflict.status === "break" ? "空窗" : "待查"} {Number.isInteger(read.period_conflict.affected_days)
         ? read.period_conflict.affected_days + " 天" : ""}，費用影響待核定。</p>}
@@ -347,7 +348,8 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
 
   const canCheck = human && pinned && approved && !attempt && !denied && !conflict && !mismatch && !unknown
     && !(view?.kind === "read" && view.archived);
-  const showWork = valid && approved && !denied && !submitted && (!attempt || retry) && !error && !mismatch && view?.kind !== "preview"
+  const closed = latest?.status && ["expired", "conflict", "rejected", "withdrawn", "returned"].includes(latest.status);
+  const showWork = valid && approved && (!closed || work.operation === "revise_quote") && !denied && !submitted && (!attempt || retry) && !error && !mismatch && view?.kind !== "preview"
     && !(view?.kind === "read" && view.archived);
   return <section className="workbench" aria-label="固定報價" aria-busy={busy}>
     <header>

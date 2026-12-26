@@ -1,4 +1,4 @@
-"""Isolated S13.2 read router. The trusted host supplies identity and the assessment service."""
+"""S13.2 authorized reads and optional trial persistence. The trusted host supplies identity and the assessment service."""
 from __future__ import annotations
 
 from datetime import UTC
@@ -11,12 +11,12 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from longhao_platform.app import Authenticator
+from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import PlatformError, Request as PlatformRequest
 
-from longhao_platform.store import IDEMPOTENCY_PATTERN
-from .http import _references, _required
 from .assessment import Forecast
 from .assessment_service import AssessmentRead, AssessmentService
+from .http import _references, _required
 
 
 def _revision(request: Request) -> str:

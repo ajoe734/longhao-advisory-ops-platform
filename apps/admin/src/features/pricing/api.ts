@@ -18,6 +18,7 @@ export interface QuoteRead extends QuoteHead {
   receipts: Outcome[];
   status?: QuoteStatus;
   changes?: string[];
+  diff?: {field: string; before: string; after: string}[];
   delivery_requested?: boolean;
   customer_reason?: string | null;
   clarifications?: {version: number; evidence_id: string}[];
@@ -90,6 +91,9 @@ export async function readQuote(fetcher: typeof fetch, id: string, version?: num
     && (value.customer_reason == null || typeof value.customer_reason === "string")
     && [value.changes, value.application_conditions].every(a => a === undefined ||
       (Array.isArray(a) && a.every(item => typeof item === "string")))
+    && (value.diff === undefined || (Array.isArray(value.diff) &&
+      value.diff.every((item: {field: string; before: string; after: string}) =>
+        [item?.field, item?.before, item?.after].every(v => typeof v === "string"))))
     && (value.clarifications === undefined || (Array.isArray(value.clarifications)
       && value.clarifications.every((c: {version: number; evidence_id: string}) =>
         validVersion(c?.version) && typeof c.evidence_id === "string"))));

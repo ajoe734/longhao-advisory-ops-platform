@@ -886,7 +886,10 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
     calls.push({path, init});
     if (init.method === "POST") return problem(412, "STALE_AGGREGATE_VERSION");
     return Response.json({ plan_id: id, number: 1, version: 2, status: "effective", history: [],
-      terms: { name: "合成服務", amount: "1200", currency: "TWD", capacity_limit: 4, capacity_unit: "戶" } },
+      terms: { name: "合成服務", amount: "1200", currency: "TWD", capacity_limit: 4, capacity_unit: "戶",
+        capacity_source_ref: "capacity-v1", service_scope: "研究說明", frequency: "每月",
+        effective_from: "2027-01-01", valid_until: "2028-01-01",
+        costs: [{source_ref:"cost-v1", amount:"100", currency:"TWD"}] } },
       { headers: { ETag: '"2"' } });
   };
   const source = { id, scope: "test", version: 2, operation: "suspend_service_plan", reference: "stop-1", summary: "超載" };

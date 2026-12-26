@@ -200,7 +200,7 @@ class QuoteCommands:
             current = row[0]
             self._scope(actor, cmd.name, cmd.aggregate_id, current.snapshot.opportunity_id, current.snapshot)
             ref = cmd.payload["evidence_id"]
-            for version in range(current.version - 1, 0, -1):
+            for version in range(current.version, 0, -1):
                 old = tx.load(version)[0]
                 if not old.review or old.review.action != "approve" or (old.snapshot.number == current.snapshot.number
                         and self._clock() < old.snapshot.terms.valid_until):
@@ -283,6 +283,16 @@ class QuoteCommands:
                        "delivery_requested": quote.delivery_requested,
                        "clarifications": [{"version": item["version"], "evidence_id": item["receipt"]["evidence_id"]}
                                           for item in tx.journal.entries("clarification") if item["head"] <= quote.version]}
+            if quote.changes:
+                for previous in range(quote.version - 1, 0, -1):
+                    older = tx.load(previous)[0].snapshot
+                    if older.number < quote.snapshot.number:
+                        details["diff"] = [
+                            {"field": name, "before": str(getattr(older.terms, name)),
+                             "after": str(getattr(quote.snapshot.terms, name))}
+                            for name in quote.changes
+                        ]
+                        break
             if any(r.outcome == "accepted" for r in quote.receipts):
                 details.update(self.application(quote.snapshot))
                 if not quote.withdrawal:

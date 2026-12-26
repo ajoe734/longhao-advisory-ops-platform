@@ -374,6 +374,9 @@ class Quote:
         _normalize_times(self, "updated_at")
         if type(self.period_conflict) is dict:
             object.__setattr__(self, "period_conflict", PeriodConflict.from_record(self.period_conflict))
+        if (type(self.delivery_requested) is not bool or type(self.changes) is not tuple
+                or any(name not in FixedTerms.__dataclass_fields__ for name in self.changes)):
+            raise ValueError("invalid delivery or revision history")
         created, updated = q.created_at, self.updated_at
         if updated < created or type(self.receipts) is not tuple or type(self.plan) not in (PlanEvidence, type(None)):
             raise ValueError("invalid quote history")
