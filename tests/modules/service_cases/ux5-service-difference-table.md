@@ -96,7 +96,7 @@
 
 | 項目 | 原因 | 需要 |
 | --- | --- | --- |
-| 1440×900 真實瀏覽器畫面 | 本 VM 不得啟動瀏覽器或伺服器。目前只有 jsdom 行為測試 | Windows 驗收環境 |
+| 1440×900 真實瀏覽器畫面 | 本 VM 不得啟動瀏覽器或伺服器，本機只有 jsdom 流程。Chrome 由 PR 的 `ux5-uat` 執行，見 [ux5-service-uat-evidence.md](ux5-service-uat-evidence.md) | Windows Edge 於合併後補跑 |
 | G18 重開率、準時履約率 | 指標定義在 `analytics/domain.py`，不在本卡範圍 | UX5-KPI |
 | D-6 重大缺失轉改善案 | 改善案由 M14 稽核擁有 | UX5-AUDIT |
 | 研究需求自動出現在研究佇列 | 目前記在服務案，由顧問在研究工作台處理；M07 沒有接收需求的契約 | UX5-RESEARCH |

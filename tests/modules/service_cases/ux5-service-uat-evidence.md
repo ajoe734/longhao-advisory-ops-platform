@@ -1,6 +1,6 @@
-# S14.2 結案阻擋依據與驗收探針差異
+# UX5-SERVICE 驗收探針依據
 
-對象是 S14.2 驗收探針使用的兩個種子案件。資料全部為合成，沒有連接外部系統。
+前半說明 S14.2 探針使用的兩個種子案件，後半說明 S14.1 至 S14.3 的 1440×900 流程。資料全部為合成，沒有連接外部系統。
 
 ## 逐案判定
 
@@ -35,108 +35,22 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 ## 合跑時的誤判（已修正）
 
-`b2dd1af3` 的 hosted `ux5-uat`（run 51734915963）有 14 項失敗。其中 13 項在 `test_service.py`，原因是下節的 `receipt.py` 差異尚未套用。另一項 `test_runner.py::test_all_selected_share_member_fixture` 有兩個原因：先遇到本節的 `run.py` 誤判，修正後仍會因同一份 `receipt.py` 差異而失敗。因此差異套用前，這 14 項在本分支上仍是紅的。
+`b2dd1af3` 的 hosted `ux5-uat`（run 51734915963）有 14 項失敗：13 項在 `test_service.py`，1 項是 `test_runner.py::test_all_selected_share_member_fixture`。前者起因於收據規則仍是舊的，見下節；後者另有本節的 `run.py` 誤判。
 
 - 原因：`--all` 合跑時，S16.2 會為同一客戶新增一筆退款，`case_id` 為空。S14.2 的前後比對納入全部退款，因此誤判服務資料有變動，回 `service business effects`。
 - 修正（`10904ed9`）：只比對有 `case_id` 的退款，以及本案的契約。
 - 回歸：`test_service.py::test_refund_changes_that_concern_the_cases`。無案件的退款不算變動；任一案多出退款，或原退款狀態改變，都必須判為變動。
 - 負向對照：同一組測試配上修正前的 `run.py`，無案件退款一例失敗，其餘三例通過。
-- 本分支實測（`10904ed9` 的程式）：合跑測試的錯誤由 `service business effects` 變成 `service detail differs from fixture`。
-- 暫存複本實測：同一版程式加上 PR 569（`0aa9e2a0`）的 `receipt.py` 與下列兩份差異，跑本文末的命令，223 項全過，退出碼 0。
 
-## `receipt.py` 需要的差異（尚未套用）
+## S14.2 收據規則（`4d19e9ca` 已套用）
 
-`receipt.py` 目前由 PR 569 修改，本卡不寫入。**套用前，S14.2 的收據驗證會失敗**，因為現行程式要求明細與佇列列完全相同，且兩案都是 `notice_required`。
+合併 dev `63967ad1`（含 PR 569 的後續 PR 611）後，`receipt.py` 改為：
 
 - `context` 逐欄由 `source.originals` 重建，並核對種子的原話與事件。沒有任何欄位取自明細回應。
-- 其餘欄位維持嚴格相等：明細必須等於佇列列加上重建的 `context`。
+- 明細必須等於佇列列加上重建的 `context`，其餘欄位維持嚴格相等。舊的「明細等於佇列列」判讀已移除。
 - 阻擋值依退款所屬案件決定，兩案不共用。
 
-```diff
---- a/tests/e2e/ux5_uat/receipt.py
-+++ b/tests/e2e/ux5_uat/receipt.py
-@@ -960,6 +960,49 @@
-     return initial, other
-
-
-+def service_context(row, held, source):
-+    """Rebuild what the detail adds to the queue row, and what holds the case open, from the owners' own records."""
-+    records = source["originals"]
-+    stamp = lambda at: at and at.replace("+00:00", "Z")
-+    case, = (r for r in records["cases"] if r["id"] == row["id"])
-+    waiting = row["id"] == held["id"]
-+    words, trail = (("請問年費的服務期間從哪一天開始計算？", [("started", "case_opened"), ("assigned", "billing_queue")])
-+                    if waiting else ("合成客服來源摘要", [("started", "case_opened")]))
-+    require(case["description"] == words and case["contract_id"] == row["linked_contract_id"]
-+            and all(case[k] == row[k] for k in ("customer_id", "subject", "category"))
-+            and not any(case[k] for k in ("payment_id", "publication_id", "delivery_id", "activity_id",
-+                                          "joined_to_case_id", "original_content_asset_id", "research")),
-+            "wrong original service case")
-+    events = sorted((r for r in records["events"] if r["case_id"] == row["id"]), key=lambda r: r["occurred_at"])
-+    require([(e["action"], e["reason_code"]) for e in events] == trail and not any(
-+        e[k] for e in events for k in ("target_queue", "restricted", "note", "next_step", "next_step_due_at")),
-+            "wrong original service events")
-+    contract, = (r for r in records["contracts"] if r["id"] == source["contract"])
-+    require(same(contract, dict(id=source["contract"], customer_id=source["customer"], status="effective",
-+                                terminated_at=None)), "wrong original contract")
-+    # M14 holds one refund. It was opened for the member's own case and nobody has approved it.
-+    # The other case has the same customer and contract, but that refund is not its business.
-+    refund, = records["refunds"]
-+    require(same(refund, dict(id=refund["id"], case_id=held["id"], customer_id=source["customer"],
-+                              contract_id=source["contract"], original_payment_id=source["payment"],
-+                              status="approval_pending")), "wrong original refund")
-+    related = sorted((r for r in records["cases"] if r["id"] != row["id"] and r["customer_id"] == row["customer_id"]
-+                      and r["category"] == row["category"]), key=lambda r: r["created_at"], reverse=True)
-+    require(len(related) == 13 and not any(r["joined_to_case_id"] for r in related), "wrong original related cases")
-+    context = dict(
-+        description=words, original_content_asset_id=None, resolutions=[], progress=None, payment=None, delivery=None,
-+        research=None, activity=None, work_sessions=[],
-+        events=[dict(action=e["action"], occurred_at=stamp(e["occurred_at"]), actor_id=e["actor_id"], target_queue=None,
-+                     restricted=False, reason_code=e["reason_code"], note=None, next_step=None, next_step_due_at=None)
-+                for e in events],
-+        contract=dict(id=contract["id"], state="effective", ended_at=None) if row["linked_contract_id"] else None,
-+        refund=dict(id=refund["id"], state="approval_pending") if waiting else None,
-+        related_cases=[dict(id=r["id"], case_number=r["case_number"], relation="possible_duplicate", subject=r["subject"],
-+                            state=r["status"], intake_channel=r["intake_channel"], created_at=stamp(r["created_at"]))
-+                       for r in related])
-+    return context, "refund_outcome_pending" if waiting else "notice_required"
-+
-+
- def service_fields(row, tab, http):
-     assignee = row["assignee_id"]
-     if tab == "queue":
-@@ -1022,6 +1065,7 @@
-     if failure:
-         return failure
-     initial, other = service_cases(world)
-+    contexts = {row["id"]: service_context(row, other, world["source"]) for row in (initial, other)}
-     # The outer HTTP middleware sets its own correlation header. M13's
-     # problem ID is independent. Match each App response to the server copy.
-     originals = iter(world["http"])
-@@ -1074,7 +1118,7 @@
-                 body = item["body"]
-                 expected = dict(actor=actor, actor_id=actor_id, method="GET", path=path, body=body,
-                                 status=403 if refusal else 200, correlation=cid,
--                                etag=f'"{row["version"]}"' if detail else None, block="notice_required" if detail else None)
-+                                etag=f'"{row["version"]}"' if detail else None, block=contexts[row["id"]][1] if detail else None)
-                 require(same(item, expected), "wrong service HTTP identity, route or ETag")
-                 if refusal:
-                     problem = body["correlation_id"]
-@@ -1090,7 +1134,8 @@
-                                    case=None if tab == "queue" else row["id"], result="succeeded",
-                                    version=None if tab == "queue" else row["version"]))
-                 if detail:
--                    require(same(body, row), "service detail differs from fixture")
-+                    require("context" not in row and same(body, dict(row, context=contexts[row["id"]][0])),
-+                            "service detail differs from the originals")
-                     continue
-                 items = body["items"]
-                 at = datetime.fromisoformat(body["as_of"])
-```
-
-## 負例（與上列差異一起套用）
-
-共 43 例。每例都重算雜湊，因此是由原始紀錄比對拒絕，不是由雜湊拒絕，並核對拒絕理由。
+負例 `test_reject_service_context` 共 43 例。每例都重算雜湊，因此是由原始紀錄比對拒絕，並核對拒絕理由。
 
 | 情境 | 例數 |
 | --- | --- |
@@ -147,88 +61,66 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 | 佇列列混入 `context` | 1 |
 | 原始紀錄的退款改屬另一案、改為已完成、原話不同、多出下一步 | 4 |
 
-```diff
---- a/tests/e2e/ux5_uat/test_service.py
-+++ b/tests/e2e/ux5_uat/test_service.py
-@@ -339,6 +339,74 @@
-         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+## S14.1 至 S14.3 的 1440×900 流程
 
+`service.mjs::serviceFlow` 在 S14.2 探針之後執行，只跑 1440×900。寫入由畫面操作送出，落在另外三個合成 App（`run.py::ServiceFlow`），不影響 S14.2 的唯讀核對。唯一例外是 `case-conflict` 的另一分頁儲存，由頁面內的請求送出。
 
-+CONTEXT = ("description", "original_content_asset_id", "events", "resolutions", "progress", "contract", "payment", "refund",
-+           "delivery", "research", "related_cases", "work_sessions", "activity")
-+ORIGINALS, HEADERS = "service detail differs from the originals", "wrong service HTTP identity"
-+# Steps that read each case's detail: the first case, then the second one before and after a reload.
-+DETAILS = ((1, 2), (4, 5, 6, 7))
-+
-+
-+@pytest.mark.parametrize("fault,reason", [
-+    *((f"{case}:{key}", ORIGINALS) for case in (0, 1) for key in ("missing", "extra", "detail", *CONTEXT)),
-+    ("swapped_contexts", ORIGINALS), ("0:block", HEADERS), ("1:block", HEADERS), ("0:no_block", HEADERS),
-+    ("1:no_block", HEADERS), ("swapped_blocks", HEADERS), ("queue_context", "service detail differs"),
-+    ("refund_moved", "wrong original refund"), ("refund_settled", "wrong original refund"),
-+    ("words", "wrong original service case"), ("next_step", "wrong original service events"),
-+])
-+def test_reject_service_context(tmp_path, observations, fault, reason):
-+    """Hashes are recomputed, so only the comparison with the owners' records can refuse these."""
-+    context, rows, original, source, _ = observations
-+    trace, world = deepcopy((original, source))
-+    steps, originals = trace["checks"][1]["steps"], world["source"]["originals"]
-+    details = [[steps[i]["http"]["detail"] for i in group] for group in DETAILS]
-+    case, _, key = fault.partition(":")
-+    if key:
-+        for item in details[int(case)]:
-+            body = item["body"]
-+            if key in ("block", "no_block"):
-+                item["block"] = None if key == "no_block" else BLOCKS[world["cases"][1 - int(case)]["subject"]]
-+            elif key == "missing":
-+                del body["context"]
-+            elif key == "extra":
-+                body["context"]["reviewed"] = True
-+            elif key == "detail":
-+                body["priority"] = "urgent"
-+            else:
-+                body["context"][key] = [] if body["context"][key] is None else None
-+    elif fault in ("swapped_contexts", "swapped_blocks"):
-+        first, second = (deepcopy(group[0]) for group in details)
-+        for group, other in zip(details, (second, first)):
-+            for item in group:
-+                if fault == "swapped_blocks":
-+                    item["block"] = other["block"]
-+                else:
-+                    item["body"]["context"] = other["body"]["context"]
-+    elif fault == "queue_context":
-+        world["cases"][0]["context"] = details[0][0]["body"]["context"]
-+        for check in trace["checks"]:
-+            for index in (0, 3):
-+                for row in check["steps"][index]["http"]["queue"]["body"]["items"]:
-+                    if row["id"] == world["cases"][0]["id"]:
-+                        row["context"] = world["cases"][0]["context"]
-+    elif fault == "refund_moved":
-+        originals["refunds"][0]["case_id"] = world["cases"][0]["id"]
-+    elif fault == "refund_settled":
-+        originals["refunds"][0]["status"] = "closed"
-+    elif fault == "words":
-+        next(r for r in originals["cases"] if r["id"] == world["cases"][1]["id"])["description"] = "其他問題"
-+    else:
-+        assert fault == "next_step"
-+        originals["events"][0]["next_step"] = "已約定"
-+    by_id = {o["correlation"]: o for o in world["http"]}
-+    for check in trace["checks"]:
-+        for step in check["steps"]:
-+            for item in step["http"].values():
-+                by_id[item["correlation"]]["sha256"] = receipt.service_digest(item)
-+    artifacts(tmp_path, trace, world)
-+    with pytest.raises(ValueError, match=reason):
-+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
-+
-+
- @pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])
- def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
-     """Keep real CLI selection, runner and verifier. Stand in only for build, listener and browser."""
-```
+收據規則 `receipt.py::service_flow` 逐張核對 25 張畫面的文字、不得出現的文字、停用的按鈕、入口、角色、版面溢出與截圖雜湊；再核對 12 筆寫入，以及模組儲存庫的最終結果。
 
-套用後須先提交再測，`receipt.py` 會拒絕未提交的工具檔。
+| 範圍 | 畫面 |
+| --- | --- |
+| S14.1 | `schedule-full`、`-outage`、`-denied`、`-empty`、`-due`、`-unknown`、`-booked`、`-unanswered`、`-moved` |
+| S14.2 | `case-unknown`、`-progress`、`-load-failed`、`-waiting`、`-conflict`、`-withdrawn`、`-restricted` |
+| S14.3 | `close-refund`、`-time`、`-ready`、`-unknown`、`closed`、`reopened`、`close-silent`、`cost-estimated` |
+| UC-14-E | `activity` |
+
+| 要求 | 證明方式 |
+| --- | --- |
+| 負向權限 | 業務人員開啟履約日程，只看到無權限說明，沒有義務內容 |
+| 結果未知 | 回應遺失後以同一金鑰重送，伺服器回 `Idempotency-Replayed`，義務仍只有一筆約定 |
+| 未送達 | 先重讀原案才可重送原請求，只留一筆處理紀錄 |
+| 版本衝突 | 另一分頁先儲存後，舊分頁得到 412，內容未寫入 |
+| 結案結果未知 | 查詢後顯示已結案，舊操作不再提供，處置只有一筆 |
+| 改期與未回覆 | 原到期日不變，完成次數仍為 0 |
+| 工時校正 | 保留來源 18 分鐘、校正 15 分鐘與理由 |
+| 活動與銷售分開 | 不同意聯絡者完成活動後，商機資料不變 |
+
+負例：`test_reject_flow_screen` 25 例，逐一移除每個必要文字、加入禁止文字、啟用應停用的按鈕；`test_reject_flow_evidence` 30 例，涵蓋缺件、角色、案件、截圖、重送、衝突與最終結果。
+
+這條流程找出並修正的缺陷：
+
+| 觸發情境 | 位置 | 修正前 → 修正後 | 測試 |
+| --- | --- | --- | --- |
+| 讀取原案時斷線 | `ServiceFulfillmentWorkbench.tsx::readable` | 直接顯示瀏覽器的英文 `Failed to fetch` → 說明原案未完整載入，未送出的內容保留 | `service-workspace.test.mjs`「S14.2 losing the connection…」；流程 `case-load-failed` |
+| 收據中重送使用新的金鑰 | `receipt.py::service_flow` | `KeyError` 中斷 → 以 `wrong service flow replay` 拒絕（`af5a8695`） | `test_reject_flow_evidence[new_key]` |
+
+## 本機結果與未驗項
+
+執行版本 `af5a8695`，之後只改本文件與差異表。
+
+| 檢查 | 結果 |
+| --- | --- |
+| `tests/e2e/ux5_uat` | 1288 項通過，退出碼 0 |
+| 服務模組與兩份 qa | 380 項通過，退出碼 0 |
+| 文件、契約、SQL 檢查，重跑契約產生器 | 通過；產生器重跑後無差異 |
+| 公開庫檢查 | 乾淨 clone 通過。工作樹因未追蹤的 `node_modules` 連結而失敗 |
+| 畫面建置 | 通過 |
+| Node 與 DOM 測試，第一次 | 2866 通過、163 失敗、8 略過（需要 hosted Chrome） |
+| 上列失敗檔，乾淨 clone 重跑 | 1142 通過、1 略過；`ux5-cost-conservation.test.mjs` 因 Node 記憶體上限中止 |
+| 該檔單獨以 `--max-old-space-size=6144` 重跑 | 570 項通過 |
+
+第一次的 163 項中，161 項是因為建置輸出放在別處，或上述記憶體中止。另兩項在 `ux5-improvement-handoff-ui.test.mjs`，重跑通過，當時主機負載偏高，未進一步定位；該檔與 dev 相同。
+
+- 本 VM 沒有啟動瀏覽器或伺服器。`apps/admin/tests/service-flow-dom.mjs` 以 jsdom 掛載正式畫面，接真正的組合 API，執行同一支 `serviceFlow`。它證明操作、文字、請求與儲存結果，不證明版面、焦點或截圖；測試中的圖片是空白替身。
+- 真實 Chrome 由 `ux5-uat` 執行，以 PR 該 SHA 的 run 為準。
+- Windows Edge 尚未執行。`ux5-uat-edge-windows.yml` 的 `TESTED_SHA` 是合併後才更新的 dev SHA。流程以 `*.localhost` 區分三個 App，其中兩處回應遺失的模擬會經 Node 解析該名稱；Windows 的解析結果未驗。
 
 ```bash
-PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat/test_service.py tests/e2e/ux5_uat/test_runner.py tests/e2e/ux5_uat/test_catalog.py
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/service_cases qa/test_ux_v5_service.py qa/test_ux_v4_service.py
+node --test --test-concurrency=2 apps/admin/tests/*.test.mjs tests/modules/*/ux5-*.test.mjs
+# 真實瀏覽器，由 CI 執行
+python3 tests/e2e/ux5_uat/run.py <輸出目錄> --case S14.2 --channel chrome --product-sha <SHA> --tool-sha <SHA> --run-id <ID>
 ```
+
+工具檔有未提交的修改時，`receipt.py` 會拒絕執行。
