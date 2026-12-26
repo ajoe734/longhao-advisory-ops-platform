@@ -211,7 +211,7 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | B-5 回覆結果與未受影響服務 | 缺 | 已補：會員進度頁顯示公司回覆與其他有效契約。**尚無主動通知** | Q；D |
 | C-1 內部權益與前台分欄 | 已符合 | 沿用 | P `c_n01`；S |
 | C-2 查原開通事件 | 需修改（G7） | 已補原事件識別與自動查詢計畫。人工只能經「恢復原開通事件」查來源：有回執就回補，未確認未執行就拒絕重送 | P `c_e01_*`；S |
-| C-3 回補證據，保留兩個時點 | 需修改（G6a） | 已補 | P `c_n01_recovered_*`；S |
+| C-3 回補證據，保留兩個時點 | 需修改（G6a） | 查回後再次核對當期權益，過期不回補 | P `c_n01_recovered_*`、S、Q、§11.13 |
 | C-4 確認未執行且仍有效才恢復同一命令 | 缺（G6b） | 已補 | P `c_n01_retry_*`；D |
 | C-5 核對可用並說明服務異常 | 已符合：分開顯示網站可用狀態 | 沿用。補償依 UC-14 原案處理 | P；S |
 | D-1 選定契約與關係 | 需修改：續約、終止沒有關係選擇 | 已補 | D |
@@ -228,8 +228,8 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | A-E02 起始日未到 | 已符合：到期自動重驗後啟用一次 | P `a_e02_*`；S |
 | B-E01 補正期間改服務 | 已符合：原案改版後須重評適合度並重簽；前版簽署、評估、版本與遲到結果都不能用於新版（8.4） | P `b_e01_*`；D `a member chooses other terms *` |
 | B-E02 已付款但不承接 | 已符合 M02 範圍：保留原款項並建立一筆退款評估。無契約款項的 M14 退款仍受 `payment_invoice_not_found` 阻擋，須由 `UX5-REFUND` 處理 | P `b_e02_*`；D |
-| C-E01 查原結果仍未知 | 已符合：查明前不重送。升級故障只標示，未接 `UX5-OPS` | P `c_e01_*`；S；L |
-| C-E02 恢復前契約已終止 | 已補。首次查詢跨過有效期也不送出開通，見 §9.3 | P `c_e02_*`、S |
+| C-E01 查原結果仍未知 | 查明前不重送。首次查詢斷線也排程。升級故障只標示，未接 `UX5-OPS` | P `c_e01_*`、S、L、Q、§11.13 |
+| C-E02 恢復前契約已終止 | 已補。首次查詢、人工和自動恢復跨過有效期均停止，保留原紀錄 | P `c_e02_*`、S、Q、§9.3、§11.13 |
 | D-E01 客戶不同意新價 | 已符合：可取消新價，原約不變 | P `d_e01`；D |
 | D-E02 退費執行待查 | 已符合：查明只更新財務結果 | P `d_e02`；D |
 | D-E03 空窗或重疊 | 已符合：顯示相差天數並阻擋，不改日期 | P `d_e03_*`；D；L |
@@ -239,9 +239,9 @@ G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 
 | 畫面／狀態 | 現況 | 測試 |
 | --- | --- | --- |
 | S04.1 正常自動推進 | 已符合：九列條件各有狀態、依據、責任與下一步，只有阻塞項標示 | D；L |
-| S04.1 款項待查 | 已補。續期交易待查與已收款但明細不符均指向原交易，提示勿再次付款 | D、Q、§11.5、§11.10 |
+| S04.1 款項待查 | 首期與續期顯示唯一相符的待查交易，提示勿再次付款。多筆相符不猜編號，已收款但明細不符保留原款 | D、Q、§11.5、§11.10、§11.13 |
 | S04.1 簽署結果未知 | 已符合：顯示原事件與最後查詢時間，不提供重簽 | D |
-| S04.1 前台未開通 | 續期後未取得新回執仍待查，員工及會員都不顯示已可用 | P `review_r1_*`、S、L |
+| S04.1 前台未開通 | 首查中斷顯示阻塞與查詢安排，會員不顯示內部編號。續期未取得新回執仍待查 | P `review_r1_*`、S、L、Q、§11.13 |
 | S04.1 資料載入錯誤 | 已符合：保留最後成功時點，不顯示為待簽或未付款。清單失敗也不顯示為無案件 | [ux5-progress-load-recovery.test.mjs](../contracts_entitlements/ux5-progress-load-recovery.test.mjs)；D |
 | S04.2 待決定 | 決定對象、原因、條件與依據已有。雙服務不能只依最後一次適合度承接，本分支仍需 MATCH 逐服務判斷 | D、L、P、§11.9 |
 | S04.2 客戶更新條件 | 已符合：版本衝突保留草稿，重看新版後再決定。客戶改版後，原簽署不再可選，待重簽 | P `b_e01_revised_*`；D |
@@ -1146,3 +1146,98 @@ node --test --test-name-pattern='unmatched receipt|same unanswered renewal payme
 | --- | --- |
 | `operational_acceptance_sha` | §11.9、§11.11 仍有失敗。跨卡正式整合後，須同版完整 CI、Antigravity2 獨審、合併及以實際合併版重驗。 |
 | `ux_v5_acceptance_report` | §8–11 全部未解項保留。最後候選須對應繁中 Chrome 1440×900、1280×800 的原件與實跑數，列出 PG16 未選案、網站與外部原件未接線、容量、時限及對客政策待核定。 |
+
+### 11.13 首期待查與跨期開通
+
+PR #607 的上一版是 `29ccd8f5ddc080d254588c38df1be3a9de3d0e82`。本輪仍在 `codex/ux5-subscription`，共同基準 `bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`。§10 四個退修項目與 §11.9、§11.11 的跨卡缺口繼續追蹤。以下重現版只新增測試，修正版均為檢查點。Q 使用合成身分、M14 合成付款及網站替身，透過 TestClient 呼叫正式路由。畫面用 JSDOM 掛載正式 ProgressPanel，只有 HTTP 資料為合成。
+
+| 觸發情境與依據 | 修正、原件與拒絕路徑 | 舊版 → 修正版 |
+| --- | --- | --- |
+| A-3、S04.1 首期付款待查。財會已建立唯一相符的付款意圖，進度卻缺原交易，畫面無法提示勿重付。 | `apps/api/src/modules/subscriptions/service.py` 的 `_payment`、`_pending_payment`、`_initial_periods` 共用原 `_invoice_periods` 核對本人、契約、期間、服務及價金。首期必須完整涵蓋全部首期服務。錯服務或多筆可能的交易不猜編號。契約營運只能看到編號，讀付款明細仍為 403。財會查回同筆 pending → paid，交易數不變、網站只送一次。 | A 在 `65039e27351fa7c09d7d48b584c0003c9eaacad9` 退出 1，1 failed，編號為 null。於 `bf675b78084409e383a97509135b22cd38c9c631` 退出 0，1 passed、4 deselected。 |
+| C-3、C-E02 查詢期間權益到期，舊回執仍寫入 M03。 | 同檔 `sync_active`、`retry_activation` 均在查詢後重查當期權益，`_confirm` 另保護直接送出後才返回的回執。測試只讓合成網站查詢跨過到期時點。核對 M03 尚未確認、原開通保留待查紀錄、會員端已到期且停止開通、無重送與成功回補稽核。 | B 在 `9ead7a4f0c08cbbd2abbbb1311fab16312b80cb3` 退出 1，2 failed。自動路徑記為已訂閱 model-a，人工路徑回 202。於 `e7f89d0f15941e7b698de9dad680fdfb4c5382db` 退出 0，2 passed、5 deselected，人工路徑回 409 `activation_not_recoverable`。 |
+| C-E01、S04.1 首次查詢即斷線，系統一直待處理，沒有原事件與下次查詢計畫。 | `sync_active` 保留原事件與排程。無回應不填送出或查回時間，不允許人工重送。到期仍無回應才標示需升級。來源恢復先查原件，已完成只回補，未找到才首次送出。員工從 `apps/admin/src/features/subscriptions/ProgressPanel.tsx` 看到阻塞、時點及維運提示，會員不收到內部追蹤資料。 | C、D 在 `06652b1fc283023d977aa749f85e48d5963e4ba0` 均退出 1，各 2 failed。API 無事件識別，畫面未標阻塞也無會員提醒。於 `cd7f1dc91a2832c86c9799a3625b4dcd8879c0dc` 均退出 0，C 2 passed、7 deselected，D 2 passed。C 的時間斷言改用正式 wire_time 格式，保留六位小數秒。 |
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+# A
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py -k first_payment_tracks
+# B
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py -k expiring_during
+# C
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py -k first_activation_lookup
+# D
+node --test --test-name-pattern='first lookup' apps/admin/tests/subscription-states.test.mjs
+```
+
+沿用 `SubscriptionProgress.legendflow` 的 pending、可空時間及內部查詢欄位。首次查詢排程只在合成服務記憶體中，未送出前不代表已有外送或回執。SQL 提案的 `contract.subscription_activation_sync` 只接受 unknown 與 acknowledged 且要求 last_checked_at。未回應的首次計畫尚不能靠此表跨重啟保存。未調整授權、契約產生器、事件、fixtures 或 migration。排程間隔與升級時限仍待核定，無正式外部通知或付款。
+
+### 11.14 MATCH #613 隔離整合探查
+
+`git merge-tree` 發現兩檔三處衝突。以 §11.13 的修正版及 MATCH `7742b6ff08ee517fc0ac4a1ddef0ab0f197b4729` 產生暫存副本，不更動任一分支。僅在該副本的 `apps/api/src/modules/contracts_entitlements/` 解決以下衝突。
+
+1. `domain.py` 的 Entitlement 同時保留本卡的 `for_read` 與 MATCH 的 `held`。
+2. `service.py` 的 `suspend_entitlement` 先依本卡實際時間判斷終態，再用 MATCH 既有的「同原因已暫停」判斷。不同原因仍能新增主管保留。
+3. 同檔 `_compute_target` 保留本卡的 revoked、expired、terminated 和到期優先順序。之後改用 `if entitlement.held or not gates_ok:` 判斷暫停。如此才能在條件恢復後解除條件暫停，又不會讓主管暫停阻擋到期。
+
+```bash
+S=cd7f1dc91a2832c86c9799a3625b4dcd8879c0dc
+M=7742b6ff08ee517fc0ac4a1ddef0ab0f197b4729
+D=$(mktemp -d)
+tree=$(git merge-tree --write-tree --name-only "$S" "$M" | head -1)
+git archive "$tree" | tar -x -C "$D"
+cd "$D"
+# 僅在暫存目錄依上列三項解決衝突
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+python3 -m pytest -q --tb=short tests/modules/contracts_entitlements
+python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'decision_sheet_agrees_with_acceptance_for_two_services or b_e01_assessing_another_service or b_e01_late'
+```
+
+兩組均退出 0，M02 54 passed，六種雙服務判斷與改版、遲到評估 8 passed、82 deselected。正式整合時須再驗證這三處，尤其不可留下 `entitlement.status == "suspended" or not gates_ok`，否則條件恢復仍無法解除暫停。這次沒有改 P，與本卡 `9b87d1d0` 的 P 同為 blob `55737aaea88b83d33263c21ade99c58cddc748d7`。此結果不抵兩張卡的 CI、四檔五案終止測試或任何 acceptance。
+
+### 11.15 本機回歸與上一版 hosted 原件
+
+§11.13 的 `cd7f1dc91a2832c86c9799a3625b4dcd8879c0dc` 使用 §11.12 同版工具。以下命令由儲存庫根目錄各自執行。
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/contracts_entitlements
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py
+npm run build --prefix apps/admin && node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'uc04_c_ or review_r1 or unpaid_monthly_renewal or renewal_requires_the_invoiced or uc04_a_n01_payment_is_a_condition or uc04_b_e02 or decision_sheet_agrees_with_acceptance_for_two_services'
+```
+
+| 範圍 | 本機結果 |
+| --- | --- |
+| M02、申辦 QA 與共用目錄 | 分別退出 0，47 passed、36 passed。TestClient 有 httpx 棄用警告。 |
+| 管理端 | 建置退出 0，有超過 500 kB 的 chunk。Node 退出 0，92 passed、2 skipped。1440×900 與 1280×800 交 hosted Chrome。 |
+| P 選跑 | 退出 1，25 passed、3 failed、62 deselected。仍是 §11.9 的 `one_denied_then_the_other_reassessed`、`second_never_assessed`、`first_never_assessed` 在第 1431 行讀到 suitable。 |
+| §10.6 七檔 | 退出 1，18 passed、5 failed、216 deselected。F-E04、C-N01、C-E03、F-E01、D-E03 仍在原通知核對時回 422 `termination_notice_mismatch`。 |
+| §11.12 靜態與相容性 | 文件 237 項，271 操作、500 schemas、69 事件、493 正例、510 反例。SQL 14 檔 2819 句，契約產生器一致性、乾淨副本 2438 檔公開檢查及 `git diff --check bf405c5f..HEAD` 均退出 0。 |
+
+上一版 `29ccd8f5ddc080d254588c38df1be3a9de3d0e82` 的 [run 51957690576](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51957690576) 僅供追溯，未含 §11.13。測試合併 `22869caead794459483a78e942ea18a5e8d559ac` 的 base 是 `b19df358093968a407275f5c086b87f4f0b10c24`。
+
+- [Chrome](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51957690576/job/160643760924) 直接檢出上一版 head，TAP 3562 passed、0 failed、0 skipped。第 223、224 項涵蓋條件矩陣、承接及變更抽屜兩種尺寸與鍵盤。見 [原件 17915389879](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51957690576/artifacts/17915389879)。
+- [PG16](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51957690576/job/160643761200) 使用測試合併，56 檔 1524 項通過。仍缺 §11.12 的申辦持久化 24 案。
+- [完整模組](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51957690576/job/160643761206) 使用測試合併，`python scripts/run_module_tests.py qa` 退出 1。M02 47 passed、qa 452 passed、P 87 passed 及 3 failed，另有 MATCH C-N01、歸屬 C-E03、F-E01、SERVICE D-E03 共 4 failed。F-E04 診斷需另跑。
+
+### 11.16 OPPORTUNITY 同約續期與到期讀回
+
+以下只在暫存副本檢查。OPPORTUNITY 工作中提交尚未整合到本卡。樹 `4e510f9d86bc9e0fa69633de795356ecd988008e` 沒有衝突。
+
+```bash
+set -e
+S=cd7f1dc91a2832c86c9799a3625b4dcd8879c0dc
+O=af44819fddc07941eead4f36080ed0bc0698350d
+D=$(mktemp -d)
+tree=$(git merge-tree --write-tree "$S" "$O")
+echo "$D" "$tree"
+git archive "$tree" | tar -x -C "$D"
+cd "$D"
+set +e
+# 在此目錄分別執行 §10.6、§11.6 和以下命令
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k test_gap_f_e04_
+```
+
+- §10.6 退出 1，20 passed、2 failed、218 deselected。歸屬 C-E03、F-E01 通過，MATCH C-N01 及 SERVICE D-E03 原通知仍被拒。§10.6 原篩選 `test_gap_f_e04_refusing` 不再命中改名的 F-E04。上列補跑退出 1，1 failed、18 deselected。通知已受理，期末前一微秒仍有效。到點但尚未執行排程時，第 610 行預期 active，本卡依 §10.9 讀到 revoked。正式整合請原卡依新行為保留前一微秒、到點與排程後終止三項斷言，後續選跑改用 `test_gap_f_e04_`。逐期自動授權仍缺。
+- §11.6 原命令退出 1。原探查要求清單為空，但清單也保留已完成歷史。續期前是單筆 open，第二期前一微秒及開始後均只剩單筆 completed。用原命令在 `print("before start", sales())` 後及原末行改驗 `assert sales() == [("renewal_offer", "completed")]`，兩次均通過，退出 0。新斷言保留付款、當期權益與開通核對，也會攔截重複派案、遺失歷史及仍在處理的銷售工作。本卡原分支仍未含該修正。
+
+以上未改其他工作線。完整新一輪 CI、實際測試合併、畫面和待驗項隨版本記在 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607)。未交審。兩項驗收仍依 §11.12 保留。
