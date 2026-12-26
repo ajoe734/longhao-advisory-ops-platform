@@ -367,6 +367,74 @@ def test_reject_service_evidence(tmp_path, observations, fault):
         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
 
 
+CONTEXT = ("description", "original_content_asset_id", "events", "resolutions", "progress", "contract", "payment", "refund",
+           "delivery", "research", "related_cases", "work_sessions", "activity")
+ORIGINALS, HEADERS = "service detail differs from the originals", "wrong service HTTP identity"
+# Steps that read each case's detail: the first case, then the second one before and after a reload.
+DETAILS = ((1, 2), (4, 5, 6, 7))
+
+
+@pytest.mark.parametrize("fault,reason", [
+    *((f"{case}:{key}", ORIGINALS) for case in (0, 1) for key in ("missing", "extra", "detail", *CONTEXT)),
+    ("swapped_contexts", ORIGINALS), ("0:block", HEADERS), ("1:block", HEADERS), ("0:no_block", HEADERS),
+    ("1:no_block", HEADERS), ("swapped_blocks", HEADERS), ("queue_context", "service detail differs"),
+    ("refund_moved", "wrong original refund"), ("refund_settled", "wrong original refund"),
+    ("words", "wrong original service case"), ("next_step", "wrong original service events"),
+])
+def test_reject_service_context(tmp_path, observations, fault, reason):
+    """Hashes are recomputed, so only the comparison with the owners' records can refuse these."""
+    context, rows, original, source, _ = observations
+    trace, world = deepcopy((original, source))
+    steps, originals = trace["checks"][1]["steps"], world["source"]["originals"]
+    details = [[steps[i]["http"]["detail"] for i in group] for group in DETAILS]
+    case, _, key = fault.partition(":")
+    if key:
+        for item in details[int(case)]:
+            body = item["body"]
+            if key in ("block", "no_block"):
+                item["block"] = None if key == "no_block" else BLOCKS[world["cases"][1 - int(case)]["subject"]]
+            elif key == "missing":
+                del body["context"]
+            elif key == "extra":
+                body["context"]["reviewed"] = True
+            elif key == "detail":
+                body["priority"] = "urgent"
+            else:
+                body["context"][key] = [] if body["context"][key] is None else None
+    elif fault in ("swapped_contexts", "swapped_blocks"):
+        first, second = (deepcopy(group[0]) for group in details)
+        for group, other in zip(details, (second, first)):
+            for item in group:
+                if fault == "swapped_blocks":
+                    item["block"] = other["block"]
+                else:
+                    item["body"]["context"] = other["body"]["context"]
+    elif fault == "queue_context":
+        world["cases"][0]["context"] = details[0][0]["body"]["context"]
+        for check in trace["checks"]:
+            for index in (0, 3):
+                for row in check["steps"][index]["http"]["queue"]["body"]["items"]:
+                    if row["id"] == world["cases"][0]["id"]:
+                        row["context"] = world["cases"][0]["context"]
+    elif fault == "refund_moved":
+        originals["refunds"][0]["case_id"] = world["cases"][0]["id"]
+    elif fault == "refund_settled":
+        originals["refunds"][0]["status"] = "closed"
+    elif fault == "words":
+        next(r for r in originals["cases"] if r["id"] == world["cases"][1]["id"])["description"] = "其他問題"
+    else:
+        assert fault == "next_step"
+        originals["events"][0]["next_step"] = "已約定"
+    by_id = {o["correlation"]: o for o in world["http"]}
+    for check in trace["checks"]:
+        for step in check["steps"]:
+            for item in step["http"].values():
+                by_id[item["correlation"]]["sha256"] = receipt.service_digest(item)
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError, match=reason):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
 @pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])
 def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
     """Keep real CLI selection, runner and verifier. Stand in only for build, listener and browser."""

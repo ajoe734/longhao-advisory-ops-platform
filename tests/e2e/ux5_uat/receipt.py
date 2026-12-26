@@ -962,6 +962,49 @@ def service_cases(world):
     return initial, other
 
 
+def service_context(row, held, source):
+    """Rebuild what the detail adds to the queue row, and what holds the case open, from the owners' own records."""
+    records = source["originals"]
+    stamp = lambda at: at and at.replace("+00:00", "Z")
+    case, = (r for r in records["cases"] if r["id"] == row["id"])
+    waiting = row["id"] == held["id"]
+    words, trail = (("請問年費的服務期間從哪一天開始計算？", [("started", "case_opened"), ("assigned", "billing_queue")])
+                    if waiting else ("合成客服來源摘要", [("started", "case_opened")]))
+    require(case["description"] == words and case["contract_id"] == row["linked_contract_id"]
+            and all(case[k] == row[k] for k in ("customer_id", "subject", "category"))
+            and not any(case[k] for k in ("payment_id", "publication_id", "delivery_id", "activity_id",
+                                          "joined_to_case_id", "original_content_asset_id", "research")),
+            "wrong original service case")
+    events = sorted((r for r in records["events"] if r["case_id"] == row["id"]), key=lambda r: r["occurred_at"])
+    require([(e["action"], e["reason_code"]) for e in events] == trail and not any(
+        e[k] for e in events for k in ("target_queue", "restricted", "note", "next_step", "next_step_due_at")),
+            "wrong original service events")
+    contract, = (r for r in records["contracts"] if r["id"] == source["contract"])
+    require(same(contract, dict(id=source["contract"], customer_id=source["customer"], status="effective",
+                                terminated_at=None)), "wrong original contract")
+    # M14 holds one refund. It was opened for the member's own case and nobody has approved it.
+    # The other case has the same customer and contract, but that refund is not its business.
+    refund, = records["refunds"]
+    require(same(refund, dict(id=refund["id"], case_id=held["id"], customer_id=source["customer"],
+                              contract_id=source["contract"], original_payment_id=source["payment"],
+                              status="approval_pending")), "wrong original refund")
+    related = sorted((r for r in records["cases"] if r["id"] != row["id"] and r["customer_id"] == row["customer_id"]
+                      and r["category"] == row["category"]), key=lambda r: r["created_at"], reverse=True)
+    require(len(related) == 13 and not any(r["joined_to_case_id"] for r in related), "wrong original related cases")
+    context = dict(
+        description=words, original_content_asset_id=None, resolutions=[], progress=None, payment=None, delivery=None,
+        research=None, activity=None, work_sessions=[],
+        events=[dict(action=e["action"], occurred_at=stamp(e["occurred_at"]), actor_id=e["actor_id"], target_queue=None,
+                     restricted=False, reason_code=e["reason_code"], note=None, next_step=None, next_step_due_at=None)
+                for e in events],
+        contract=dict(id=contract["id"], state="effective", ended_at=None) if row["linked_contract_id"] else None,
+        refund=dict(id=refund["id"], state="approval_pending") if waiting else None,
+        related_cases=[dict(id=r["id"], case_number=r["case_number"], relation="possible_duplicate", subject=r["subject"],
+                            state=r["status"], intake_channel=r["intake_channel"], created_at=stamp(r["created_at"]))
+                       for r in related])
+    return context, "refund_outcome_pending" if waiting else "notice_required"
+
+
 def service_fields(row, tab, http):
     assignee = row["assignee_id"]
     if tab == "queue":
@@ -1024,6 +1067,7 @@ def service_evidence(folder, context, trace, code, evidence):
     if failure:
         return failure
     initial, other = service_cases(world)
+    contexts = {row["id"]: service_context(row, other, world["source"]) for row in (initial, other)}
     # The outer HTTP middleware sets its own correlation header. M13's
     # problem ID is independent. Match each App response to the server copy.
     originals = iter(world["http"])
@@ -1076,7 +1120,7 @@ def service_evidence(folder, context, trace, code, evidence):
                 body = item["body"]
                 expected = dict(actor=actor, actor_id=actor_id, method="GET", path=path, body=body,
                                 status=403 if refusal else 200, correlation=cid,
-                                etag=f'"{row["version"]}"' if detail else None, block="notice_required" if detail else None)
+                                etag=f'"{row["version"]}"' if detail else None, block=contexts[row["id"]][1] if detail else None)
                 require(same(item, expected), "wrong service HTTP identity, route or ETag")
                 if refusal:
                     problem = body["correlation_id"]
@@ -1092,7 +1136,8 @@ def service_evidence(folder, context, trace, code, evidence):
                                    case=None if tab == "queue" else row["id"], result="succeeded",
                                    version=None if tab == "queue" else row["version"]))
                 if detail:
-                    require(same(body, row), "service detail differs from fixture")
+                    require("context" not in row and same(body, dict(row, context=contexts[row["id"]][0])),
+                            "service detail differs from the originals")
                     continue
                 items = body["items"]
                 at = datetime.fromisoformat(body["as_of"])
