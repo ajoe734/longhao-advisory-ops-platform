@@ -183,6 +183,23 @@ class _Transaction:
             raise _unavailable()
         return CommandResult(self.quote_id, quote.version, response, event_ids)
 
+    def bind_receipt(self, ref, digest):
+        self._bind("receive_quote_receipt", ref, digest)
+
+    def _bind(self, operation, evidence, digest):
+        key = (self.tenant, operation, evidence)
+        binding = self.db.execute("""
+            INSERT INTO contract.quote_evidence_binding (tenant_id,operation,evidence_id,digest)
+            VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,operation,evidence_id) DO NOTHING
+        """, (*key, digest))
+        # Bindings are append-only. The unique insert arbitrates concurrent
+        # first use, while contradictions on one snapshot must both survive.
+        if binding.rowcount == 0 and self.db.execute("""
+            SELECT digest FROM contract.quote_evidence_binding
+            WHERE tenant_id=%s AND operation=%s AND evidence_id=%s
+        """, key).fetchone() != (digest,):
+            raise PlatformError(409, "QUOTE_EVIDENCE_REUSED")
+
     def other_refusals(self, customer, service, maker):
         return {row[0] for row in self.db.execute("""
             SELECT DISTINCT r->>'evidence_id'
@@ -219,18 +236,7 @@ class _Transaction:
         evidence = cmd.payload.get("evidence_id")
         digest = snapshot.digest
         if evidence:
-            key = (self.tenant, cmd.name, evidence)
-            binding = self.db.execute("""
-                INSERT INTO contract.quote_evidence_binding (tenant_id,operation,evidence_id,digest)
-                VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,operation,evidence_id) DO NOTHING
-            """, (*key, digest))
-            # Bindings are append-only. The unique insert arbitrates concurrent
-            # first use, while contradictions on one snapshot must both survive.
-            if binding.rowcount == 0 and self.db.execute("""
-                SELECT digest FROM contract.quote_evidence_binding
-                WHERE tenant_id=%s AND operation=%s AND evidence_id=%s
-            """, key).fetchone() != (digest,):
-                raise PlatformError(409, "QUOTE_EVIDENCE_REUSED")
+            self._bind(cmd.name, evidence, digest)
 
         history = self.db.execute("""
             INSERT INTO contract.quote_history

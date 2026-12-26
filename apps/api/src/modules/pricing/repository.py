@@ -26,6 +26,8 @@ class QuoteReader(Protocol):
 class QuoteTransaction(QuoteReader, Protocol):
     """After live authorization, reserve the tenant key or return its completed result."""
 
+    def bind_receipt(self, ref: str, digest: str) -> None: ...
+
     def other_refusals(self, customer: str, service: str, maker: UUID) -> set[str]: ...
 
     def replay(self, cmd: Command, fingerprint: str) -> CommandResult | None: ...
@@ -92,6 +94,10 @@ class SQLiteQuoteRepository:
                     BEGIN SELECT RAISE(ABORT, 'immutable pricing journal'); END;
                 CREATE TRIGGER IF NOT EXISTS pricing_no_delete BEFORE DELETE ON pricing_journal
                     BEGIN SELECT RAISE(ABORT, 'immutable pricing journal'); END;
+                CREATE TABLE IF NOT EXISTS pricing_receipt (
+                    tenant TEXT NOT NULL, evidence_id TEXT NOT NULL, digest TEXT NOT NULL,
+                    PRIMARY KEY (tenant, evidence_id)
+                );
                 CREATE TABLE IF NOT EXISTS quote_head (
                     tenant TEXT NOT NULL, quote_id TEXT NOT NULL, version INTEGER NOT NULL,
                     PRIMARY KEY (tenant, quote_id)
@@ -192,6 +198,13 @@ class _Transaction:
         )
         return CommandResult(cmd.aggregate_id, quote.version, response, event_ids)
 
+    def bind_receipt(self, ref, digest):
+        self.db.execute("INSERT INTO pricing_receipt VALUES (?,?,?) ON CONFLICT DO NOTHING",
+                        (self.tenant, ref, digest))
+        if self.db.execute("SELECT digest FROM pricing_receipt WHERE tenant=? AND evidence_id=?",
+                           (self.tenant, ref)).fetchone() != (digest,):
+            raise PlatformError(409, "QUOTE_EVIDENCE_REUSED")
+
     def other_refusals(self, customer, service, maker):
         return {row[0] for row in self.db.execute("""
             SELECT DISTINCT json_extract(r.value,'$.evidence_id')
@@ -205,6 +218,8 @@ class _Transaction:
     def _advance(self, cmd: Command, quote: Quote, maker: UUID) -> None:
         evidence_id = cmd.payload.get("evidence_id")
         digest = quote.snapshot.digest
+        if cmd.name == "receive_quote_receipt":
+            self.bind_receipt(evidence_id, digest)
         # Same-snapshot contradictions must reach Quote.receive and be kept. Never rebind
         # an upstream original to a different version, recipient or aggregate.
         if evidence_id and self.db.execute(

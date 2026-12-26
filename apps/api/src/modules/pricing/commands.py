@@ -18,7 +18,7 @@ from .quotes import (
     AcceptedQuote, FixedTerms, PlanEvidence, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt,
     VerifiedReview, _service_date, assess_period_conflict,
 )
-from .repository import QuoteRepository, QuoteTransaction
+from .repository import QuoteReader, QuoteRepository, QuoteTransaction
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +211,7 @@ class QuoteCommands:
                         and receipt.quote_digest == old.snapshot.digest and receipt.approval_id == old.review.evidence_id):
                     if any(item["receipt"]["evidence_id"] == ref for item in tx.journal.entries("clarification")):
                         return
+                    tx.bind_receipt(ref, old.snapshot.digest)
                     tx.journal.append("clarification", cmd.idempotency_key, None,
                                       {"receipt": json.loads(json.dumps(asdict(receipt), default=str)),
                                        "version": version, "head": current.version}, self._clock(), cmd.correlation_id)
@@ -272,13 +273,11 @@ class QuoteCommands:
                       "contract": result["contract_state"] == "effective" and bool(result["contract_id"])}
             return {"application_conditions": [key for key, met in checks.items() if not met],
                     "contract_impact": "contract_review" if result["contract_id"] else "application_review"}
-        except (KeyError, TypeError, PlatformError, TimeoutError):
+        except (KeyError, TypeError, PlatformError, OSError):
             return unavailable
 
-    def details(self, principal, quote):
-        with self._repository.read(principal, UUID(quote.snapshot.quote_id)) as tx:
-            scope = self._scope(principal, "read_quote", UUID(quote.snapshot.quote_id),
-                                quote.snapshot.opportunity_id, quote.snapshot)
+    def details(self, principal: Principal, quote_id: UUID, version: int | None = None) -> tuple[Quote, dict]:
+        with self._read(principal, quote_id, "read_quote", version) as (quote, scope, tx):
             policy, now = self._policy_and_time(scope, quote.snapshot.terms)
             details = {"status": quote.status(now=now, policy=policy), "changes": list(quote.changes),
                        "delivery_requested": quote.delivery_requested,
@@ -291,7 +290,7 @@ class QuoteCommands:
             rejected = [r for r in quote.receipts if r.outcome == "rejected"]
             if rejected:
                 details["customer_reason"] = rejected[-1].customer_reason
-            return details
+            return quote, details
 
     def _policy_and_time(self, scope: QuoteScope, terms: FixedTerms) -> tuple[VerifiedPolicy | None, datetime]:
         # Sample the clock after resolving originals so a slow lookup cannot extend validity.
@@ -391,7 +390,7 @@ class QuoteCommands:
 
     @contextmanager
     def _read(self, principal: Principal, quote_id: UUID, operation: str,
-              version: int | None = None) -> Iterator[tuple[Quote, QuoteScope]]:
+              version: int | None = None) -> Iterator[tuple[Quote, QuoteScope, QuoteReader]]:
         _authorize(principal, operation)
         if not isinstance(quote_id, UUID) or (version is not None and (type(version) is not int or not 1 <= version < 2**31)):
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
@@ -401,20 +400,18 @@ class QuoteCommands:
                 raise PlatformError(404, "QUOTE_NOT_FOUND")
             quote = row[0]
             scope = self._scope(principal, operation, quote_id, quote.snapshot.opportunity_id, quote.snapshot)
-            yield quote, scope
+            if operation == "read_quote" and quote.period_conflict is None and quote.snapshot.terms.relationship != "parallel":
+                quote = replace(quote, period_conflict=assess_period_conflict(quote.snapshot.terms,
+                                                                             scope.preceding_service_end))
+            yield quote, scope, tx
 
     def get(self, principal: Principal, quote_id: UUID, *, version: int | None = None) -> Quote:
         """Internal history by aggregate version. Never use an archived result as consent."""
-        with self._read(principal, quote_id, "read_quote", version) as (quote, scope):
-            if quote.period_conflict is None and quote.snapshot.terms.relationship != "parallel":
-                return replace(
-                    quote,
-                    period_conflict=assess_period_conflict(quote.snapshot.terms, scope.preceding_service_end),
-                )
+        with self._read(principal, quote_id, "read_quote", version) as (quote, _, _tx):
             return quote
 
     def preview(self, principal: Principal, quote_id: UUID) -> dict:
-        with self._read(principal, quote_id, "preview_quote") as (quote, scope):
+        with self._read(principal, quote_id, "preview_quote") as (quote, scope, _tx):
             terms = quote.snapshot.terms
             plan = self._authority.plan(scope, terms)
             policy, now = self._policy_and_time(scope, terms)
@@ -433,7 +430,7 @@ class QuoteCommands:
 
         QUOTE_PLAN_BLOCKED means the customer accepted, but the plan cannot take the business now.
         """
-        with self._read(principal, quote_id, "check_accepted_quote") as (quote, scope):
+        with self._read(principal, quote_id, "check_accepted_quote") as (quote, scope, _tx):
             terms = quote.snapshot.terms
             plan = self._authority.plan(scope, terms)
             policy, now = self._policy_and_time(scope, terms)

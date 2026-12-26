@@ -143,14 +143,14 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
         if len(versions) > 1 or request.query_params.keys() - {"version"}:
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
         version = _version(versions[0]) if versions else None
-        quote = service.get(actor, _quote_id(quote_id), version=version)
+        quote, details = service.details(actor, _quote_id(quote_id), version)
         snapshot = quote.snapshot
         body = {
             "quote_id": snapshot.quote_id, "version": quote.version, "number": snapshot.number,
             "digest": snapshot.digest, "review": quote.review.action if quote.review else None,
             "reason": quote.review.reason if quote.review else None,
             "withdrawn": quote.withdrawal is not None,
-            **service.details(actor, quote),
+            **details,
             "receipts": [receipt.outcome for receipt in quote.receipts],
         }
         if quote.period_conflict is not None and quote.period_conflict.status != "aligned":
