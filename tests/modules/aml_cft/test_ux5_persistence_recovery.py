@@ -25,7 +25,7 @@ from modules.aml_cft.domain import (
 )
 from modules.aml_cft.ports import FakeApplicationAccess, FakeEvidenceStore, FakeScreeningProvider, OriginalPayment
 from modules.aml_cft.postgres_repository import PostgresRepository
-from modules.aml_cft.repository import AssetLocation, Scope
+from modules.aml_cft.repository import AssetLocation, InMemoryRepository, Scope
 from modules.aml_cft.service import AmlCftService
 from workers.tasks.aml_cft.consumer import AmlEventConsumer
 from workers.tasks.aml_cft.tasks import LocalEventBus, OutboxPublisher, RetentionSweeper, ScreeningDispatchWorker
@@ -38,6 +38,9 @@ APP = "407712d5-8af7-51bc-a226-b5f37c38887e"
 CUSTOMER = "37c81365-3290-5667-8091-8e32df231885"
 KYC = "e2e1a8b7-5dc5-5cdc-8664-aba3f4ebd99e"
 POLICY = "141426a2-b610-51ae-b9c0-7743d8ade4f6"
+# A second synthetic application that has never had a clearance (added by the ``either`` fixture).
+NEW_APP = "70000000-0000-0000-0000-000000000001"
+NEW_KYC = "70000000-0000-0000-0000-000000000002"
 PAYMENT = "2d7c5072-4306-58e5-86ab-78610ff98178"
 OFFICER = ActorContext(T, "20000000-0000-0000-0000-000000000001", frozenset({"aml_officer"}))
 REVIEWER = ActorContext(T, "20000000-0000-0000-0000-000000000002", frozenset({"aml_supervisor"}))
@@ -141,13 +144,14 @@ class Channel:
         return FilingReceipt(**json.loads(path.read_bytes())) if path.exists() else None
 
 
-def _service(dsn, folder, crash=None):
-    store = PostgresRepository(dsn, Archive(folder))
+def _service(dsn, folder, crash=None, store=None):
+    store = store or PostgresRepository(dsn, Archive(folder))
     evidence = FakeEvidenceStore()
     for asset in (HIT, NOTE):
         evidence.add(T, asset, restricted_preview=asset)
     applications = FakeApplicationAccess()
     applications.register(T, APP, CUSTOMER)
+    applications.register(T, NEW_APP, CUSTOMER)
     return AmlCftService(store, FakeScreeningProvider(), evidence, applications,
                          filing_provider=Channel(folder, crash), environment="test")
 
@@ -494,3 +498,371 @@ def test_declaration_has_its_own_cas_and_receipt(pg):
                                                idempotency_key="declare-1").data == first.data
     with pytest.raises(StaleVersionError):
         pg.service().submit_aml_declaration(OFFICER, APP, body, expected_version=1, idempotency_key="declare-3")
+
+    # UX5-AML: the open case shows that latest filing. An audit grant for the case does not include it.
+    either = SimpleNamespace(service=pg.service, provider=FakeScreeningProvider())
+    hit = _start(either)
+    _dispatch(either)
+    _report(either, hit, "possible_match")
+    case, = pg.service().list_aml_cases(OFFICER, view="new_match").data["items"]
+    shown = pg.service().get_aml_case(OFFICER, case["id"]).data["customer_submission"]
+    assert (shown["version"], shown["state"]) == (2, "received")
+    assert [row["asset_id"] for row in shown["documents"]] == [HIT, NOTE]
+    auditor = replace(OFFICER, roles=frozenset({"internal_auditor"}))
+    pg.service().grant_case_read(REVIEWER, case["id"], auditor.actor_id, reason_code="fixture",
+                                 expires_at=utc_now() + timedelta(hours=1))
+    assert "customer_submission" not in pg.service().get_aml_case(auditor, case["id"]).data
+
+
+# UC-17-D-E01 (G3): a provider timeout after a supervisor decision, on both stores.
+
+
+@pytest.fixture(params=["memory", "postgres"])
+def either(request, tmp_path):
+    if request.param == "postgres":
+        pg = request.getfixturevalue("pg")
+        pg.db.execute("""INSERT INTO customer.application(tenant_id,id,customer_id,service_code,status,package_version_id,
+                           service_selections,intent)
+                         SELECT tenant_id,%s,customer_id,service_code,'draft',package_version_id,service_selections,intent
+                         FROM customer.application WHERE id=%s""", (NEW_APP, APP))
+        pg.db.execute("""INSERT INTO kyc.submission(tenant_id,id,application_id,customer_id,submission_version,status,submitted_at)
+                         SELECT tenant_id,%s,%s,customer_id,1,'submitted',submitted_at
+                         FROM kyc.submission WHERE id=%s""", (NEW_KYC, NEW_APP, KYC))
+        return SimpleNamespace(
+            service=pg.service, provider=FakeScreeningProvider(),
+            audits=lambda screening: pg.db.execute(
+                """SELECT action, redacted_changes->>'result', redacted_changes->>'reason_code'
+                   FROM core.audit_event WHERE resource_id=%s AND action='m04.screening_provider_timeout'""",
+                (screening,)).fetchall(),
+        )
+    store = InMemoryRepository()
+    return SimpleNamespace(
+        service=lambda: _service(None, tmp_path, store=store), provider=FakeScreeningProvider(),
+        audits=lambda screening: [
+            (e.action, e.result, e.reason_code) for e in store.snapshot().audit_events
+            if e.aggregate_id == screening and e.action == "m04.screening_provider_timeout"
+        ],
+    )
+
+
+def _start(either, app=APP, kyc=KYC):
+    request = dict(application_id=app, customer_id=CUSTOMER, kyc_submission_id=kyc, screening_policy_version="test-v1",
+                   scope=["sanctions"], restricted_identity_asset_id=HIT, reason_code="test")
+    return either.service().start_aml_screening(OFFICER, request, idempotency_key=str(uuid4())).data["id"]
+
+
+def _report(either, screening, result):
+    now = utc_now()
+    either.service().receive_aml_screening(ADAPTER, dict(
+        screening_id=screening, event_id=str(uuid4()), provider_ref="test", list_version="list-1",
+        screened_at=(now - timedelta(minutes=1)).isoformat(), result=result, restricted_result_asset_id=HIT,
+        result_sha256=sha256(HIT.encode()).hexdigest()), webhook_timestamp=str(int(now.timestamp())),
+        webhook_nonce=uuid4().hex, integration_key_id="synthetic", idempotency_key=str(uuid4()))
+
+
+def _dispatch(either, failure_mode=None):
+    either.provider.failure_mode = failure_mode
+    return ScreeningDispatchWorker(either.service().repository, either.provider).run_once("test-worker", tenant_id=T)
+
+
+def _decide(either, decision):
+    case, = either.service().list_aml_cases(OFFICER, state_filter="open").data["items"]
+    either.service().decide_aml_case(REVIEWER, case["id"], dict(
+        decision=decision, risk_level="high", reason_code="test", restricted_evidence_ids=[NOTE]),
+        expected_version=case["version"], idempotency_key=str(uuid4()))
+
+
+def _clearances(either, app=APP):
+    """Every stored clearance in order, and the ids already announced to other modules."""
+    store = either.service().repository
+    rows = store.read(lambda state: [state.clearances[T, ref] for ref in state.clearance_by_application.get((T, app), [])],
+                      scope=Scope(T, "clearance"))
+    events = store.read(lambda state: sorted(e.aggregate_id for e in state.outbox.values()
+                                             if e.event_type == "business_clearance.changed"
+                                             and e.payload["application_id"] == app), scope=Scope(T, "outbox"))
+    return rows, events
+
+
+def _check(either, screening):
+    screening, job = either.service().repository.read(lambda state: (
+        state.screenings[T, screening], next(j for j in state.jobs.values() if j.payload["screening_id"] == screening),
+    ), scope=Scope(T, "dispatch"))
+    return (screening.state, screening.manual_required), (job.status, job.last_error_code)
+
+
+def _settle(either, case, key=None, version=None):
+    version = version or either.service().get_aml_case(REVIEWER, case).data["version"]
+    return either.service().command_aml_filing(REVIEWER, case, dict(
+        action="no_filing", reason=REASON, restricted_evidence_ids=[NOTE]),
+        expected_version=version, idempotency_key=key or str(uuid4()))
+
+
+def _act(either, case, action, **fields):
+    version = either.service().get_aml_case(OFFICER, case).data["version"]
+    return either.service().add_aml_case_action(OFFICER, case, dict(
+        action=action, reason_code=action, restricted_note_asset_id=NOTE, **fields),
+        expected_version=version, idempotency_key=str(uuid4())).data
+
+
+def _denied(either):
+    hit = _start(either)
+    _dispatch(either)
+    _report(either, hit, "possible_match")
+    case, = either.service().list_aml_cases(OFFICER, state_filter="open").data["items"]
+    _decide(either, "deny")
+    return case["id"]
+
+
+TIMED_OUT = ("error", True), ("dead_letter", "screening_provider_timeout")
+TIMEOUT_AUDIT = [("m04.screening_provider_timeout", "manual_required", "screening_provider_timeout")]
+
+
+def test_timeout_keeps_a_denial_until_a_new_decision(either):
+    hit = _start(either)
+    _dispatch(either)
+    _report(either, hit, "possible_match")
+    _decide(either, "deny")
+    denied = _clearances(either)
+    assert denied[0][-1].decision == "denied"
+
+    for _ in range(2):  # a second timeout does not wear the denial down either
+        checked = _start(either)
+        assert _dispatch(either, "timeout").manual_required == 1
+        assert _clearances(either)[0][-1].decision == "denied"
+        assert _clearances(either) == denied
+        assert _check(either, checked) == TIMED_OUT
+        assert either.audits(checked) == TIMEOUT_AUDIT
+
+    # Only a new review and decision releases it, and an approval is again open to timeouts.
+    review = _start(either)
+    _dispatch(either)
+    _report(either, review, "edd_required")
+    _decide(either, "approve")
+    rows, events = _clearances(either)
+    assert rows[:len(denied[0])] == denied[0] and rows[-1].decision == "approved"
+    _start(either)
+    _dispatch(either, "timeout")
+    after, announced = _clearances(either)
+    assert after[:-1] == rows and after[-1].decision == "pending" and len(announced) == len(events) + 1
+
+
+@pytest.mark.parametrize(("app", "kyc", "prior"), [(APP, KYC, "approved"), (NEW_APP, NEW_KYC, None)])
+def test_timeout_without_a_denial_still_asks_for_a_manual_check(either, app, kyc, prior):
+    if prior:
+        clear = _start(either)
+        _dispatch(either)
+        _report(either, clear, "clear")
+    before, announced = _clearances(either, app)
+    assert (before[-1].decision if before else None) == prior
+
+    checked = _start(either, app, kyc)
+    assert _dispatch(either, "timeout").manual_required == 1
+    rows, events = _clearances(either, app)
+    assert rows[:-1] == before
+    assert (rows[-1].decision, rows[-1].safe_reason_code, rows[-1].version) == ("pending", "manual_required", len(before) + 1)
+    assert events == sorted([*announced, rows[-1].id])
+    assert _check(either, checked) == TIMED_OUT and either.audits(checked) == TIMEOUT_AUDIT
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_timeout_never_rewrites_a_check_that_was_already_answered(either, decision):
+    # The callback overtakes the dispatch job, so the job times out on an answered check.
+    answered = _start(either)
+    _report(either, answered, "possible_match")
+    _decide(either, decision)
+    before = _clearances(either)
+    assert _dispatch(either, "timeout").manual_required == 1
+    assert _clearances(either) == before
+    assert _check(either, answered) == (("possible_match", False), ("dead_letter", "screening_provider_timeout"))
+    assert either.audits(answered) == []
+
+
+def test_restriction_review_filing_and_closing_survive_restart(pg, monkeypatch):
+    """UX5-AML: every step reads what the previous connection stored. No table was added for it."""
+    from workers.tasks.aml_cft import tasks
+
+    def act(case, action, **fields):
+        version = pg.service().get_aml_case(OFFICER, case).data["version"]
+        return pg.service().add_aml_case_action(OFFICER, case, dict(
+            action=action, reason_code=action, restricted_note_asset_id=NOTE, **fields),
+            expected_version=version, idempotency_key=str(uuid4())).data
+
+    def decide(case, decision, **fields):
+        version = pg.service().get_aml_case(REVIEWER, case).data["version"]
+        return pg.service().decide_aml_case(REVIEWER, case, dict(
+            decision=decision, risk_level="high", reason_code=decision, restricted_evidence_ids=[NOTE], **fields),
+            expected_version=version, idempotency_key=str(uuid4())).data
+
+    either = SimpleNamespace(service=pg.service, provider=FakeScreeningProvider())
+    failed = _start(either)
+    _dispatch(either, "timeout")
+    row, = pg.service().list_aml_screenings(OFFICER).data["items"]
+    assert (row["id"], row["state"], row["dispatch_state"]) == (failed, "error", "dead_letter")
+    assert (row["kyc_submission_id"], row["restricted_identity_asset_id"], row["scope"]) == (KYC, HIT, ["sanctions"])
+
+    hit = _start(either)
+    _dispatch(either)
+    _report(either, hit, "possible_match")
+    assert pg.service().list_aml_screenings(OFFICER).data["items"] == []
+    original, = [item["id"] for item in pg.service().list_aml_cases(OFFICER, view="new_match").data["items"]]
+    act(original, "request_edd", requested_items=["source_of_funds"])
+    act(original, "escalate", recommendation="restrict", restriction_scope=["payment_refund"])
+    decide(original, "deny", restriction_scope=["payment_refund"], release_conditions=["合成解除條件"])
+    denied, stored = pg.service().get_aml_case(OFFICER, original).data, _clearances(either)
+    assert denied["neutral_status"] == {
+        **{key: denied["neutral_status"][key] for key in ("version", "decided_at", "expires_at")},
+        "decision": "denied", "delivery": "pending"}
+
+    review = act(original, "open_related_review")["id"]
+    act(review, "request_information", requested_items=["source_of_funds"])
+    assert _clearances(either) == stored
+    detail = pg.service().get_aml_case(REVIEWER, review).data
+    assert (detail["triggers"], detail["original_decision"]["case_id"]) == (["related_review"], original)
+    assert detail["original_decision"]["restriction_scope"] == ["payment_refund"]
+    assert detail["original_decision"]["release_conditions"] == ["合成解除條件"]
+    assert detail["actions"][0]["related_case_id"] == original
+    assert detail["allowed_actions"] == ["decide_aml_case"]
+    assert pg.service().get_aml_case(OFFICER, original).data == denied
+    assert pg.db.execute("""SELECT count(*), max(sequence_no) FROM core.outbox
+                            WHERE event_type='application.information_requested'""").fetchone()[0] == 2
+
+    version = detail["version"]
+    draft = _command(pg.service(), review, dict(DRAFT, restricted_evidence_ids=[NOTE]), version, "draft-review").data
+
+    def filing_work(**view):
+        return {row["case_id"]: (row["revision"], row["state"]) for row in pg.service().list_aml_filings(OFFICER, **view).data["items"]}
+
+    waiting = filing_work(view="awaiting_decision")
+    assert (waiting[review], waiting[original]) == ((1, "draft"), (None, "undecided"))
+    ready = _command(pg.service(), review, dict(action="approve", revision=1, reason=REASON,
+                     document_sha256=draft["document_sha256"]), version + 1, "approve-review", REVIEWER).data
+    decide(review, "approve")
+    due = utc_now() + timedelta(days=30)
+    with pytest.raises(ConflictError, match="receipt"):
+        act(review, "close_case", due_at=due.isoformat())
+    assert ready["state"] == filing_work()[review][1] == "approved"
+
+    # The other decided case never had a filing. A supervisor has to say so before it closes.
+    with pytest.raises(ConflictError) as undecided:
+        act(original, "close_case", due_at=due.isoformat())
+    assert undecided.value.code == "filing_undecided"
+    _settle(either, original)
+    assert act(original, "close_case", due_at=due.isoformat())["state"] == "closed"
+    clear = _start(either)
+    _dispatch(either)
+    _report(either, clear, "clear")
+    assert _clearances(either)[0][-1].decision == "approved"
+
+    worker = tasks.ReviewDueWorker(pg.service().repository)
+    assert worker.run_once(tenant_id=T) == 0
+    monkeypatch.setattr(tasks, "utc_now", lambda: due + timedelta(hours=1))
+    assert worker.run_once(tenant_id=T) == 0  # The review decided after the original carries the date from now on.
+    _settle(either, review)
+    act(review, "close_case", due_at=due.isoformat())
+    assert [worker.run_once(tenant_id=T) for _ in range(2)] == [1, 0]
+    scheduled = pg.db.execute("""SELECT case_id FROM aml.case_action WHERE action_code='open_related_review'
+                                 AND actor_id=%s""", (SYSTEM_ACTOR_ID,)).fetchone()[0]
+    opened = pg.service().get_aml_case(REVIEWER, str(scheduled)).data
+    assert opened["original_decision"]["case_id"] == review and opened["actions"][0]["reason_code"] == "scheduled_review"
+    assert _clearances(either)[0][-1].decision == "approved"
+
+
+@pytest.mark.parametrize("later", ["none", "not_closed", "closed_with_a_later_date", "decided_after_the_date"])
+def test_review_date_follows_the_latest_supervisor_decision(either, monkeypatch, later):
+    from workers.tasks.aml_cft import tasks
+
+    first = _denied(either)
+    _settle(either, first)
+    due, next_due = (utc_now() + timedelta(days=days) for days in (30, 180))
+    _act(either, first, "close_case", due_at=due.isoformat())
+
+    def due_at(at):
+        listed = [row["id"] for row in either.service().list_aml_cases(OFFICER, view="review_due", as_of=at).data["items"]]
+        monkeypatch.setattr(tasks, "utc_now", lambda: at)
+        return listed, tasks.ReviewDueWorker(either.service().repository).run_once(tenant_id=T)
+
+    passed = due + timedelta(hours=1)
+    assert due_at(due - timedelta(days=1)) == ([], 0)
+    if later == "none":
+        assert due_at(passed) == ([first], 1)
+        assert due_at(passed)[1] == 0
+        return
+    second = _act(either, first, "open_related_review")["id"]
+    if later == "decided_after_the_date":
+        assert due_at(passed) == ([], 0)
+        # Advance the command clock too. Keep a fresh repository on every PG read.
+        original = either.service
+
+        def after_due():
+            service = original()
+            service._clock = lambda: passed
+            return service
+
+        monkeypatch.setattr(either, "service", after_due)
+    _decide(either, "approve")
+    assert (_clearances(either)[0][-1].decided_at > due) == (later == "decided_after_the_date")
+    if later == "closed_with_a_later_date":
+        _settle(either, second)
+        _act(either, second, "close_case", due_at=next_due.isoformat())
+    before = _clearances(either)
+    assert [due_at(passed) for _ in range(2)] == [([], 0)] * 2
+    assert _clearances(either) == before and before[0][-1].decision == "approved"
+    if later == "closed_with_a_later_date":
+        assert due_at(next_due + timedelta(hours=1)) == ([second], 1)
+
+
+def test_decision_not_to_file_is_read_back_and_binds_to_the_drafts_it_judged(either):
+    case, due = _denied(either), (utc_now() + timedelta(days=30)).isoformat()
+
+    def version():
+        return either.service().get_aml_case(OFFICER, case).data["version"]
+
+    def refused(code):
+        with pytest.raises(ConflictError) as error:
+            _act(either, case, "close_case", due_at=due)
+        assert error.value.code == code
+
+    def listed():
+        # The PostgreSQL seed also holds an older decided case.
+        return [(row["revision"], row["state"]) for row in either.service().list_aml_filings(OFFICER).data["items"]
+                if row["case_id"] == case]
+
+    refused("filing_undecided")
+    assert listed() == [(None, "undecided")]
+    with pytest.raises(ForbiddenError):
+        either.service().command_aml_filing(OFFICER, case, dict(action="no_filing", reason=REASON, restricted_evidence_ids=[NOTE]),
+                                            expected_version=version(), idempotency_key=str(uuid4()))
+    asked = version()
+    first = _settle(either, case, "no-filing-01", asked)
+    assert first.data == dict(version=asked + 1, revision=None, state="no_filing", reviewer_id=REVIEWER.actor_id, reason=REASON,
+                              decided_at=first.data["decided_at"], restricted_evidence_ids=[NOTE])
+    replay = _settle(either, case, "no-filing-01", asked)
+    assert replay.data == first.data and replay.idempotency_replayed and version() == asked + 1
+    with pytest.raises(ConflictError) as reused:
+        either.service().command_aml_filing(REVIEWER, case, dict(action="no_filing", reason="另一理由", restricted_evidence_ids=[NOTE]),
+                                            expected_version=asked, idempotency_key="no-filing-01")
+    assert reused.value.code == "idempotency_conflict"
+    assert listed() == [(None, "no_filing")]
+    assert "no_filing" not in str(either.service().get_aml_case(OFFICER, case).data)
+    assert "decide_aml_case" not in either.service().get_aml_case(REVIEWER, case).data["allowed_actions"]
+
+    # A new draft reopens the question. The earlier decision stays on record and still replays.
+    _command(either.service(), case, DRAFT, version(), "draft-after")
+    refused("filing_unresolved")
+    handler = replace(OFFICER, roles=OFFICER.roles | REVIEWER.roles)
+    with pytest.raises(ForbiddenError) as self_review:
+        _command(either.service(), case, dict(action="no_filing", reason=REASON, restricted_evidence_ids=[NOTE]),
+                 version(), str(uuid4()), handler)
+    assert self_review.value.code == "maker_checker_violation"
+    sales = replace(OFFICER, roles=frozenset({"sales"}))
+    with pytest.raises(ForbiddenError) as denied:
+        either.service().get_aml_filing(sales, case)
+    assert REASON not in str(denied.value) and "no_filing" not in str(denied.value)
+    assert listed() == [(1, "draft")]
+    assert _settle(either, case, "no-filing-01", asked).data == first.data
+    second = _settle(either, case)
+    assert second.data["revision"] == 1 and listed() == [(1, "no_filing")]
+    history = either.service().get_aml_filing(REVIEWER, case).data
+    assert history["no_filing_decisions"] == [first.data, second.data] and history["revisions"][0]["state"] == "draft"
+    assert _act(either, case, "close_case", due_at=due)["state"] == "closed"
+    assert either.service().get_aml_filing(OFFICER, case).data["no_filing_decisions"] == [first.data, second.data]

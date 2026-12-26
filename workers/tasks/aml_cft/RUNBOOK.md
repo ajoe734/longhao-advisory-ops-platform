@@ -7,6 +7,7 @@
 - `m04_screening_dispatch_manual_required`：`ScreeningDispatchWorker` 呼叫名單 provider 逾時／失敗；screening 已標記 `error`，`manual_required=true`，job 已 dead-letter。禁止直接把 screening 標成 `clear`；officer 必須另外發起新的 `start_aml_screening`。告警只含 provider 名稱，不含客戶個資。
 - `m04_outbox_oldest_age_seconds > 30`：先確認 DB 可用、lease 是否過期、worker clock offset，再看 `last_error_code`。`aml.case_changed` 與 `business_clearance.changed` 都只含安全摘要欄位，重送不會洩漏案情。
 - `m04_inbox_sequence_gap`：保留 retry receipt，等待前序事件或由權威來源（M01/M02/M03）重建；不可直接把 sequence 標成 applied。
+- 到期複核：`ReviewDueWorker` 只就同一關係最新主管核決案登錄的日期開案。已有進行中的複核，或舊案已由後續核決取代時，不開案。
 - legal hold：`RetentionSweeper` 對 `legal_hold=true` 的案件一律回報 `skipped_hold`，不嘗試刪除或解除限制；只有新的核定動作可以解除 hold。
 
 ## 合成故障恢復演練

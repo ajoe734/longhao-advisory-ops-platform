@@ -105,13 +105,105 @@ def acceptance_review_snapshot(task: Mapping[str, Any]) -> dict[str, str] | None
     return {"task_id": task["id"], **{key: task[key] for key in fields}}
 
 
+def is_failed_evidence_request(request: Any) -> bool:
+    return isinstance(request, Mapping) and request.get("kind") == "failed_evidence"
+
+
+FAILED_EVIDENCE_DISPATCH_PREFIX = "failed_evidence:"
+
+
+def failed_evidence_dispatch_generation(request: Mapping[str, Any]) -> str:
+    """Scope the worker generation to one assessment, leaving the handoff intact.
+
+    All launch, resume and result-recovery paths carry the dispatch generation.
+    A plain candidate generation must never match this narrower assignment.
+    """
+    return FAILED_EVIDENCE_DISPATCH_PREFIX + json.dumps([request["candidate_generation"], request["request_id"]])
+
+
+def _same_repository_ci(links: Mapping[str, Any]) -> bool:
+    pr_url, run_url = links.get("pr_url"), links.get("ci_run_url")
+    if not isinstance(pr_url, str) or not isinstance(run_url, str):
+        return False
+    pr = re.fullmatch(r"(https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/[1-9][0-9]*", pr_url)
+    return bool(pr and re.fullmatch(
+        re.escape(pr[1]) + r"/actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?", run_url
+    ))
+
+
+def _matches_product_pin(task: Mapping[str, Any], sha: str) -> bool:
+    pins = [task[k] for k in ("product_sha", "pinned_product_sha") if k in task]
+    if pins:
+        return all(pin == sha for pin in pins)
+    # Older evidence tasks record the exact pin only in their acceptance
+    # criteria. Verify the supplied SHA against an unambiguous existing pin.
+    # Never take a pin from a mutable status message or the CI tool's head.
+    criteria = task.get("acceptance")
+    return isinstance(criteria, list) and {
+        pin for item in criteria if isinstance(item, str)
+        for pin in re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", item)
+    } == {sha}
+
+
+FAILED_EVIDENCE_HOLD_FIELDS = (
+    "human_hold", "manual_hold", "operator_hold", "operator_pause", "external_gate",
+    "dispatch_hold_reason", "non_dispatchable", "human_required_roles", "approval_binding",
+    "review_binding", "pending_review_decision", "review_decision_intent", "pending_approval",
+)
+TASK_DISPATCH_HOLD_FIELDS = (
+    "non_dispatchable", "dispatch_hold_reason",
+    "human_hold", "manual_hold", "operator_hold", "operator_pause",
+)
+
+
+def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, str] | None:
+    """Bind an explicit failed collection request without relaxing merged acceptance.
+
+    A tool's development_for edge and separate product pin distinguish collection
+    from ordinary product CI. Never infer consent or reviewer authority from
+    prose or a completed queue entry.
+    """
+    if not is_failed_evidence_request(request):
+        return acceptance_review_snapshot(task)
+    if (task.get("status") not in ("in_progress", "blocked")
+            or task.get("task_class") != "implementation" or task.get("mutates_canonical") is not True
+            or task.get("ci_status") != "failure" or task.get("ci_sha") != task.get("candidate_sha")
+            or task.get("reviewed_sha") or task.get("merge_sha")
+            or task.get("waiting_for") != (task.get("reviewer") if task.get("status") == "blocked" else None)
+            or any(task.get(k) for k in FAILED_EVIDENCE_HOLD_FIELDS)):
+        return None
+    handoff = {k: task.get(k) for k in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
+    )}
+    if task.get("candidate_review_handoff") != handoff:
+        return None
+    snapshot = {
+        **handoff, "task_id": task.get("id"), "kind": "failed_evidence",
+        "product_sha": request.get("product_sha"),
+        **{k: task.get(k) for k in ("ci_status", "ci_sha", "ci_run_url", "pr_url", "development_for")},
+    }
+    if any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in snapshot.values()):
+        return None
+    reviewer = snapshot["reviewer"].casefold()
+    previous_owners = task.get("previous_owners", [])
+    if (reviewer == snapshot["owner"].casefold() or not isinstance(previous_owners, list)
+            or reviewer in {str(v).strip().casefold() for v in previous_owners}
+            or snapshot["development_for"] == snapshot["task_id"]
+            or not _same_repository_ci(snapshot)
+            or any(not re.fullmatch("[0-9a-f]{40}", snapshot[k]) for k in ("candidate_sha", "product_sha"))
+            or snapshot["product_sha"] == snapshot["candidate_sha"]
+            or not _matches_product_pin(task, snapshot["product_sha"])):
+        return None
+    return snapshot
+
+
 def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Fail closed on incomplete, foreign or drifted request metadata."""
     request = task.get("acceptance_review_request")
-    snapshot = acceptance_review_snapshot(task)
-    if not isinstance(request, Mapping) or request.get("state") != "pending" or snapshot is None:
+    if not isinstance(request, Mapping) or request.get("state") != "pending":
         return None
-    if any(request.get(key) != value for key, value in snapshot.items()):
+    snapshot = review_request_snapshot(task, request)
+    if snapshot is None or any(request.get(key) != value for key, value in snapshot.items()):
         return None
     if any(not isinstance(request.get(key), str) or not request[key].strip()
            for key in ("request_id", "requested_at", "reason", "evidence_ref")):
@@ -124,6 +216,282 @@ def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | No
     except ValueError:
         return None
     return request
+
+
+def declined_failed_evidence_snapshot(
+    task: Mapping[str, Any],
+    *,
+    allowed_statuses: tuple[str, ...] = ("in_progress",),
+) -> dict[str, str] | None:
+    """Bind an explicit Supervisor engineering continuation to a declined ruling."""
+    if task.get("status") not in allowed_statuses:
+        return None
+    request = task.get("acceptance_review_request")
+    if not is_failed_evidence_request(request) or request.get("state") != "declined":
+        return None
+    snapshot = review_request_snapshot(task, request)
+    if snapshot is None or any(request.get(key) != value for key, value in snapshot.items()):
+        return None
+    if any(
+        not isinstance(request.get(key), str) or not request[key].strip() or request[key] != request[key].strip()
+        for key in ("request_id", "requested_at", "resolved_at", "resolved_by")
+    ):
+        return None
+    if any(
+        not isinstance(request.get(key), str) or not request[key].strip()
+        for key in ("reason", "evidence_ref", "resolution")
+    ):
+        return None
+    requested_by = request.get("requested_by")
+    if not isinstance(requested_by, str) or requested_by not in {snapshot["owner"], snapshot["reviewer"], "Supervisor"}:
+        return None
+    if request["resolved_by"] != snapshot["reviewer"]:
+        return None
+    requested_at = _parse_aware_timestamp(request["requested_at"])
+    resolved_at = _parse_aware_timestamp(request["resolved_at"])
+    if requested_at is None or resolved_at is None or resolved_at < requested_at:
+        return None
+    return {
+        **snapshot,
+        "request_id": request["request_id"],
+        "state": "declined",
+        "resolved_by": request["resolved_by"],
+        "resolved_at": request["resolved_at"],
+    }
+
+
+FAILED_EVIDENCE_CI_STATUSES = frozenset({"queued", "running", "success", "failure", "merge_conflict", "closed"})
+FAILED_EVIDENCE_SYSTEM_BLOCK_SOURCES = frozenset({"worker_result_recovery", "reviewer_worker"})
+
+
+def _is_trimmed_non_empty(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
+def invalidated_failed_evidence_snapshot(
+    task: Mapping[str, Any],
+    *,
+    allowed_statuses: tuple[str, ...] = ("in_progress",),
+) -> dict[str, Any] | None:
+    """Bind an explicit Supervisor continuation to an invalidated failed_evidence route."""
+    if task.get("status") not in allowed_statuses:
+        return None
+    if (
+        task.get("task_class") != "implementation"
+        or task.get("mutates_canonical") is not True
+        or task.get("reviewed_sha")
+        or task.get("merge_sha")
+        or task.get("waiting_for") != (task.get("reviewer") if task.get("status") == "blocked" else None)
+        or any(task.get(k) for k in FAILED_EVIDENCE_HOLD_FIELDS)
+    ):
+        return None
+    request = task.get("acceptance_review_request")
+    if not is_failed_evidence_request(request) or request.get("state") != "invalidated":
+        return None
+    previous_state = request.get("previous_state")
+    invalidated_reason = request.get("invalidated_reason")
+    obs_seq = request.get("observation_seq")
+    if previous_state not in ("declined", "pending"):
+        return None
+    if invalidated_reason not in ("ci_observation_changed", "candidate_head_changed"):
+        return None
+    if not isinstance(obs_seq, int) or isinstance(obs_seq, bool) or obs_seq < 1:
+        return None
+    required_trimmed = (
+        "task_id", "owner", "reviewer", "candidate_sha", "candidate_branch",
+        "candidate_generation", "product_sha", "development_for",
+        "ci_status", "ci_sha", "ci_run_url", "pr_url",
+        "request_id", "requested_at", "invalidated_at", "invalidated_by",
+    )
+    if any(not _is_trimmed_non_empty(request.get(key)) for key in required_trimmed):
+        return None
+    if any(not isinstance(request.get(key), str) or not request[key].strip() for key in ("reason", "evidence_ref")):
+        return None
+    if (
+        request["task_id"] != task.get("id")
+        or request["owner"] != task.get("owner")
+        or request["reviewer"] != task.get("reviewer")
+        or request["candidate_generation"] != task.get("candidate_generation")
+        or request["development_for"] != task.get("development_for")
+        or request["development_for"] == request["task_id"]
+        or request["ci_status"] != "failure"
+        or request["ci_sha"] != request["candidate_sha"]
+        or request["invalidated_by"] != "Supervisor"
+        or not _same_repository_ci(request)
+        or any(not re.fullmatch("[0-9a-f]{40}", request[k]) for k in ("candidate_sha", "product_sha"))
+        or request["product_sha"] == request["candidate_sha"]
+        or not _matches_product_pin(task, request["product_sha"])
+    ):
+        return None
+    requested_by = request.get("requested_by")
+    if not isinstance(requested_by, str) or requested_by not in {
+        request["owner"], request["reviewer"], "Supervisor"
+    }:
+        return None
+    previous_owners = task.get("previous_owners", [])
+    reviewer_cf = request["reviewer"].casefold()
+    if (
+        reviewer_cf == request["owner"].casefold()
+        or not isinstance(previous_owners, list)
+        or reviewer_cf in {str(v).strip().casefold() for v in previous_owners}
+    ):
+        return None
+    requested_at = _parse_aware_timestamp(request["requested_at"])
+    invalidated_at = _parse_aware_timestamp(request["invalidated_at"])
+    if requested_at is None or invalidated_at is None or invalidated_at < requested_at:
+        return None
+    snapshot: dict[str, Any] = {
+        "task_id": request["task_id"],
+        "kind": "failed_evidence",
+        "state": "invalidated",
+        "previous_state": previous_state,
+        "request_id": request["request_id"],
+        "owner": request["owner"],
+        "reviewer": request["reviewer"],
+        "candidate_sha": request["candidate_sha"],
+        "candidate_branch": request["candidate_branch"],
+        "candidate_generation": request["candidate_generation"],
+        "product_sha": request["product_sha"],
+        "development_for": request["development_for"],
+        "ci_status": request["ci_status"],
+        "ci_sha": request["ci_sha"],
+        "ci_run_url": request["ci_run_url"],
+        "pr_url": request["pr_url"],
+        "invalidated_reason": invalidated_reason,
+        "invalidated_at": request["invalidated_at"],
+        "invalidated_by": request["invalidated_by"],
+        "observation_seq": obs_seq,
+    }
+    if previous_state == "declined":
+        if (
+            not _is_trimmed_non_empty(request.get("resolved_by"))
+            or request["resolved_by"] != request["reviewer"]
+            or not isinstance(request.get("resolution"), str)
+            or not request["resolution"].strip()
+        ):
+            return None
+        resolved_at = _parse_aware_timestamp(request.get("resolved_at"))
+        if resolved_at is None or resolved_at < requested_at or resolved_at > invalidated_at:
+            return None
+        snapshot["resolved_by"] = request["resolved_by"]
+        snapshot["resolved_at"] = request["resolved_at"]
+
+    if invalidated_reason == "ci_observation_changed":
+        if (
+            task.get("candidate_sha") != request["candidate_sha"]
+            or task.get("candidate_branch") != request["candidate_branch"]
+            or task.get("ci_sha") != request["candidate_sha"]
+        ):
+            return None
+        obs_ci_status = task.get("ci_status")
+        obs_ci_sha = task.get("ci_sha")
+        obs_ci_run_url = task.get("ci_run_url")
+        obs_pr_url = task.get("pr_url")
+        if obs_ci_status not in FAILED_EVIDENCE_CI_STATUSES or request.get("observed_ci_status") != obs_ci_status:
+            return None
+        if request.get("observed_ci_sha") != obs_ci_sha:
+            return None
+        if obs_ci_run_url is not None and not _is_trimmed_non_empty(obs_ci_run_url):
+            return None
+        if request.get("observed_ci_run_url") != obs_ci_run_url:
+            return None
+        if obs_pr_url is not None and not _is_trimmed_non_empty(obs_pr_url):
+            return None
+        if request.get("observed_pr_url") != obs_pr_url:
+            return None
+        handoff = {
+            k: task.get(k)
+            for k in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
+        }
+        live_handoff = task.get("candidate_review_handoff")
+        if live_handoff is not None and live_handoff != handoff:
+            return None
+        live_handoff_current = live_handoff == handoff
+        if obs_ci_status in {"closed", "merge_conflict"} and live_handoff_current:
+            return None
+        if task.get("status") != "blocked" and obs_ci_status in {"queued", "running", "success"} and live_handoff_current:
+            return None
+        if request.get("observed_handoff_current") is not live_handoff_current:
+            return None
+        snapshot.update({
+            "observed_ci_status": obs_ci_status,
+            "observed_ci_sha": obs_ci_sha,
+            "observed_ci_run_url": obs_ci_run_url,
+            "observed_pr_url": obs_pr_url,
+            "observed_handoff_current": live_handoff_current,
+        })
+    else:
+        for key in (
+            "candidate_sha", "candidate_branch", "candidate_review_handoff",
+            "ci_status", "ci_sha", "ci_run_url", "pr_url",
+        ):
+            if task.get(key) is not None:
+                return None
+        obs_head_sha = request.get("observed_head_sha")
+        if not _is_trimmed_non_empty(obs_head_sha) or obs_head_sha == request["candidate_sha"]:
+            return None
+        snapshot["observed_head_sha"] = obs_head_sha
+    if any(key in request for key in ("system_block_source", "system_block_run_id")):
+        block_source = request.get("system_block_source")
+        block_run_id = request.get("system_block_run_id")
+        if (
+            task.get("status") != "blocked"
+            or block_source not in FAILED_EVIDENCE_SYSTEM_BLOCK_SOURCES
+            or not _is_trimmed_non_empty(block_run_id)
+        ):
+            return None
+        receipts = task.get("worker_outcomes")
+        receipt = receipts.get(block_run_id) if isinstance(receipts, Mapping) else None
+        if (
+            not isinstance(receipt, Mapping)
+            or receipt.get("command") != "system-block"
+            or receipt.get("outcome") != "blocked"
+            or receipt.get("role") != "reviewer"
+            or receipt.get("agent") != request["reviewer"]
+            or receipt.get("candidate_sha") != request["candidate_sha"]
+            or receipt.get("candidate_generation") != request["candidate_generation"]
+        ):
+            return None
+        snapshot["system_block_source"] = block_source
+        snapshot["system_block_run_id"] = block_run_id
+    return snapshot
+
+
+def failed_evidence_continuation_snapshot(
+    task: Mapping[str, Any],
+    *,
+    allowed_statuses: tuple[str, ...] = ("in_progress",),
+) -> dict[str, Any] | None:
+    """Resolve the current declined or invalidated failed_evidence continuation snapshot."""
+    request = task.get("acceptance_review_request")
+    if not is_failed_evidence_request(request):
+        return None
+    req_state = request.get("state")
+    if req_state == "declined":
+        return declined_failed_evidence_snapshot(task, allowed_statuses=allowed_statuses)
+    if req_state == "invalidated":
+        return invalidated_failed_evidence_snapshot(task, allowed_statuses=allowed_statuses)
+    return None
+
+
+def unsettled_failed_evidence_history_entry(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Return the latest unsettled failed_evidence history entry bound to the current generation."""
+    history = task.get("acceptance_review_history")
+    if not isinstance(history, list) or not history:
+        return None
+    generation = task.get("candidate_generation")
+    if not _is_trimmed_non_empty(generation):
+        return None
+    for entry in reversed(history):
+        if not isinstance(entry, Mapping):
+            continue
+        if is_failed_evidence_request(entry) and entry.get("candidate_generation") == generation:
+            if entry.get("settled_at"):
+                return None
+            if entry.get("state") in ("declined", "pending"):
+                return entry
+            return None
+    return None
 
 
 def _candidate_review_authority(task: Mapping[str, Any]) -> str | None:
@@ -155,33 +523,109 @@ def _candidate_review_authority(task: Mapping[str, Any]) -> str | None:
     return handoff["reviewer"]
 
 
-def review_allows_current_merge(task: Mapping[str, Any]) -> bool:
+def _parse_aware_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        return None
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return result if result.tzinfo is not None else None
+
+
+def _verified_reviewer_seat_chain(
+    task: Mapping[str, Any],
+    from_reviewer: str,
+    to_reviewer: str,
+    *,
+    after: datetime | None = None,
+) -> bool:
+    """Require an unbroken Supervisor-recorded reviewer chain for the current candidate."""
+    records = task.get("seat_fallbacks")
+    candidate_sha = task.get("candidate_sha")
+    if (
+        not isinstance(records, list) or not records
+        or not isinstance(candidate_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)
+    ):
+        return False
+    expected = from_reviewer
+    last_at: datetime | None = None
+    reviewer_hops = 0
+    for entry in records:
+        if not isinstance(entry, Mapping):
+            return False
+        seat = entry.get("seat")
+        if not isinstance(seat, str) or not seat.strip() or seat != seat.strip():
+            return False
+        if seat in {"owner", "waiting_for"}:
+            continue
+        if seat != "reviewer":
+            return False
+        if entry.get("by") != "Supervisor" or entry.get("candidate_sha") != candidate_sha:
+            return False
+        prev_agent, curr_agent = entry.get("previous"), entry.get("current")
+        if (
+            not isinstance(prev_agent, str) or not prev_agent.strip() or prev_agent != prev_agent.strip()
+            or not isinstance(curr_agent, str) or not curr_agent.strip() or curr_agent != curr_agent.strip()
+            or prev_agent != expected or curr_agent == prev_agent
+        ):
+            return False
+        if "cause" in entry and (not isinstance(entry["cause"], str) or not entry["cause"].strip()):
+            return False
+        recorded_at = _parse_aware_timestamp(entry.get("at"))
+        if recorded_at is None:
+            return False
+        if after is not None and recorded_at <= after:
+            return False
+        if last_at is not None and recorded_at < last_at:
+            return False
+        expected = curr_agent
+        last_at = recorded_at
+        reviewer_hops += 1
+    return reviewer_hops > 0 and expected == to_reviewer
+
+
+def review_allows_current_merge(
+    task: Mapping[str, Any], *, allow_reviewer_seat_chain: bool = False
+) -> bool:
     """A reopened source stays rejected; only a later independent merge clears it.
 
     Shared by development receipts and merged-acceptance resume. Callers still
-    verify the current candidate's review, CI and merge themselves.
+    verify the current candidate's review, CI and merge themselves. When
+    ``allow_reviewer_seat_chain`` is enabled (merged-acceptance resume only), a
+    current reviewer that differs from the handoff reviewer must additionally be
+    linked by an unbroken Supervisor-recorded reviewer chain for this candidate.
     """
-    request = task.get("acceptance_review_request")
-    if request is None:
-        return True
-    if not isinstance(request, Mapping):
-        return False
-    if request.get("state") == "declined":
-        return True
     reviewer = _candidate_review_authority(task)
-    return (
-        reviewer is not None
-        and request.get("state") == "reopened"
-        and request.get("task_id") == task.get("id")
-        and request.get("reviewer") == request.get("resolved_by") == reviewer
-        and parse_timestamp(request.get("resolved_at")) is not None
-        and all(isinstance(request.get(k), str) and request[k].strip()
-                for k in ("request_id", "resolution", "candidate_generation"))
-        and all(isinstance(request.get(k), str) and re.fullmatch("[0-9a-f]{40}", request[k])
-                for k in ("candidate_sha", "merge_sha"))
-        and request["candidate_sha"] == request.get("reviewed_sha")
-        and all(request[k] != task.get(k) for k in ("candidate_sha", "candidate_generation", "merge_sha"))
-    )
+    if reviewer is None:
+        return False
+    request = task.get("acceptance_review_request")
+    reopened_at: datetime | None = None
+    if request is not None:
+        if not isinstance(request, Mapping):
+            return False
+        if request.get("state") != "declined":
+            reopened_at = parse_timestamp(request.get("resolved_at"))
+            if not (
+                request.get("state") == "reopened"
+                and request.get("task_id") == task.get("id")
+                and request.get("reviewer") == request.get("resolved_by") == reviewer
+                and reopened_at is not None
+                and all(isinstance(request.get(k), str) and request[k].strip()
+                        for k in ("request_id", "resolution", "candidate_generation"))
+                and all(isinstance(request.get(k), str) and re.fullmatch("[0-9a-f]{40}", request[k])
+                        for k in ("candidate_sha", "merge_sha"))
+                and request["candidate_sha"] == request.get("reviewed_sha")
+                and all(request[k] != task.get(k) for k in ("candidate_sha", "candidate_generation", "merge_sha"))
+            ):
+                return False
+    if reviewer != task.get("reviewer"):
+        if not allow_reviewer_seat_chain:
+            return False
+        return _verified_reviewer_seat_chain(
+            task, from_reviewer=reviewer, to_reviewer=task["reviewer"], after=reopened_at
+        )
+    return True
 
 
 def task_index(tasks: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...]) -> dict[str, TaskRecord]:
@@ -228,12 +672,7 @@ def development_receipt(task: Mapping[str, Any]) -> dict[str, str] | None:
     if current_approval_id(task) is None:
         return None
     links = {k: task.get(k) for k in ("pr_url", "ci_run_url")}
-    if not all(isinstance(v, str) and v.strip() for v in links.values()):
-        return None
-    pr = re.fullmatch(r"(https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/[1-9][0-9]*", links["pr_url"])
-    if not pr or not re.fullmatch(
-        re.escape(pr[1]) + r"/actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?", links["ci_run_url"]
-    ):
+    if not _same_repository_ci(links):
         return None
     return {**snapshot, **handoff, **links}
 
@@ -327,16 +766,22 @@ def resolve_dispatch_target(
     policy: ReadyDispatchPolicy,
 ) -> DispatchDecision | None:
     record = _task(task)
-    if record.raw.get("non_dispatchable") or record.raw.get("dispatch_hold_reason"):
+    if any(record.raw.get(k) for k in TASK_DISPATCH_HOLD_FIELDS):
         return None
-    if record.status == "acceptance":
-        request = record.raw.get("acceptance_review_request")
+    history = record.raw.get("acceptance_review_history")
+    if history is not None and not isinstance(history, list):
+        return None
+    request = record.raw.get("acceptance_review_request")
+    if record.status == "acceptance" or is_failed_evidence_request(request):
         if isinstance(request, Mapping) and request.get("state") == "pending":
             if (pending_acceptance_review(record.raw) is None
                     or record.raw.get("external_gate")
                     or not dependencies_satisfied(record, tasks_by_id, policy.dependency_done_statuses)):
                 return None
             return DispatchDecision(record.id, record.reviewer, DispatchReason.REVIEW_READY)
+        if is_failed_evidence_request(request):
+            # A completed assessment does not re-arm the author on every poll.
+            return None
         if request is not None and (not isinstance(request, Mapping)
                                     or request.get("state") not in ("declined", "reopened")):
             return None
@@ -352,6 +797,9 @@ def resolve_dispatch_target(
         if record.raw.get("external_gate"):
             return None
         return DispatchDecision(record.id, record.owner, DispatchReason.ACCEPTANCE_READY)
+    if record.status in policy.in_progress_statuses or record.status in policy.owned_statuses:
+        if unsettled_failed_evidence_history_entry(record.raw) is not None:
+            return None
     if record.status in policy.in_progress_statuses and record.owner:
         return DispatchDecision(record.id, record.owner, DispatchReason.OWNED_IN_PROGRESS)
     if record.status in policy.owned_statuses and record.owner:
@@ -375,10 +823,14 @@ def ready_dispatch_signature(
         "status": record.status,
         "task_id": record.id,
     }
+    if record.raw.get("candidate_generation") is not None:
+        payload["candidate_generation"] = record.raw.get("candidate_generation")
     if "acceptance_review_request" in record.raw:
         payload.update({key: record.raw.get(key) for key in (
             "acceptance_review_request", "candidate_generation", "reviewed_sha", "merge_sha"
         )})
+        if is_failed_evidence_request(record.raw["acceptance_review_request"]):
+            payload.pop("last_update")  # notes and repeated observations are not new work
     return json.dumps(payload, ensure_ascii=True, sort_keys=True)
 
 
@@ -423,6 +875,13 @@ def material_task_fingerprint(
     }
     if "acceptance_review_request" in raw:
         payload["acceptance_review_request"] = raw["acceptance_review_request"]
+        if is_failed_evidence_request(raw["acceptance_review_request"]):
+            payload.update({k: raw.get(k) for k in ("candidate_review_handoff", "ci_run_url", "pr_url")})
+    if "acceptance_review_history" in raw:
+        payload["acceptance_review_history"] = raw["acceptance_review_history"]
+    for hold_key in ("human_hold", "manual_hold", "operator_hold", "operator_pause"):
+        if raw.get(hold_key):
+            payload[hold_key] = raw.get(hold_key)
     encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 

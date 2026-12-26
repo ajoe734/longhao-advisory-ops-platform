@@ -120,8 +120,9 @@ def register(runtime: Any) -> None:
             applications=applications,
             filing_provider=filing_provider,
         )
-        from workers.tasks.aml_cft.tasks import ScreeningDispatchWorker
+        from workers.tasks.aml_cft.tasks import ReviewDueWorker, ScreeningDispatchWorker
 
         dispatch = ScreeningDispatchWorker(repository, screening)
         world.add_worker("M04.screening_dispatch", lambda: dispatch.run_once("dev-world"))
+        world.add_worker("M04.review_due", ReviewDueWorker(repository).run_once)
     runtime.include_router(router)

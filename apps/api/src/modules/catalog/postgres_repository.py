@@ -35,7 +35,11 @@ from .repository import CatalogStore
 T = TypeVar("T")
 
 _INGEST = "ingest_portfolio_catalog_snapshot"
-_REVIEW_PREFIX = "review_portfolio_catalog:"
+# Commands on one revision. Their receipts are stored as "<operation>:<record id>".
+_RECORD_COMMANDS = [
+    "review_portfolio_catalog", "confirm_resume_risk", "resume_portfolio_catalog",
+    "revise_portfolio_catalog_description", "check_portfolio_catalog_sync",
+]
 # Pantheon entity in the normalized snapshot -> column of catalog.portfolio_snapshot.
 _ENTITIES = {
     "legal_entity": "legal_entity_snapshot", "pool": "pool_snapshot", "agent": "agent_snapshot",
@@ -116,8 +120,10 @@ class PostgresCatalogRepository:
         try:
             with self._connection(write=False) as db:
                 # Columns added by the proposal, not only the M05/002 tables.
-                db.execute("SELECT received_no, source_snapshot_text FROM catalog.portfolio_snapshot LIMIT 0")
-                db.execute("SELECT review_no FROM catalog.portfolio_listing_review LIMIT 0")
+                db.execute(
+                    "SELECT received_no, source_snapshot_text, display_rights, description_revision "
+                    "FROM catalog.portfolio_snapshot LIMIT 0")
+                db.execute("SELECT review_no, details FROM catalog.portfolio_listing_review LIMIT 0")
         except DomainError:
             raise RuntimeError("UC-02 PostgreSQL role, schema or connection unavailable") from None
 
@@ -225,7 +231,7 @@ class PostgresCatalogRepository:
         for row in self._rows(
             db,
             "SELECT id, external_event_id, external_portfolio_id, snapshot_version, received_at, source_snapshot_text, "
-            "source_snapshot_sha256, integrity_codes, listing_state, version, created_at, updated_at "
+            "source_snapshot_sha256, integrity_codes, listing_state, version, created_at, updated_at, description_revision "
             "FROM catalog.portfolio_snapshot WHERE tenant_id=%s ORDER BY received_no",
         ):
             # Never rebuilt from the timestamptz column, which has lost the
@@ -238,15 +244,17 @@ class PostgresCatalogRepository:
                 source_occurred_at=snapshot["source_occurred_at"], received_at=row["received_at"], snapshot=snapshot,
                 source_snapshot_sha256=row["source_snapshot_sha256"], integrity_codes=tuple(row["integrity_codes"]),
                 state=row["listing_state"], version=row["version"], created_at=row["created_at"],
-                updated_at=row["updated_at"],
+                updated_at=row["updated_at"], description_revision=row["description_revision"],
             )
-            store.external_event_ids[tenant, row["external_event_id"]] = row["id"]
-            store.external_event_hashes[tenant, row["external_event_id"]] = row["source_snapshot_sha256"]
+            if row["description_revision"] == 1:
+                # A staff text revision reuses the source event but is not another receipt of it.
+                store.external_event_ids[tenant, row["external_event_id"]] = row["id"]
+                store.external_event_hashes[tenant, row["external_event_id"]] = row["source_snapshot_sha256"]
             store.lineage.setdefault((tenant, row["external_portfolio_id"]), []).append(row["id"])
         for row in self._rows(
             db,
             "SELECT portfolio_snapshot_id, id, actor_id, role_code AS role, action, reason_code, evidence_ref, "
-            "decided_at, note FROM catalog.portfolio_listing_review WHERE tenant_id=%s "
+            "decided_at, note, details FROM catalog.portfolio_listing_review WHERE tenant_id=%s "
             "ORDER BY portfolio_snapshot_id, review_no",
         ):
             store.records[tenant, row.pop("portfolio_snapshot_id")].reviews.append(CatalogReview(**row))
@@ -255,8 +263,8 @@ class PostgresCatalogRepository:
             "SELECT r.actor_id, r.operation, r.idempotency_key, r.request_sha256, r.response_status, c.response, c.etag "
             "FROM core.idempotency_record r LEFT JOIN catalog.command_response c "
             "ON (c.tenant_id, c.receipt_id) = (r.tenant_id, r.id) "
-            "WHERE r.tenant_id=%s AND (r.operation = %s OR starts_with(r.operation, %s)) ORDER BY r.created_at, r.id",
-            _INGEST, _REVIEW_PREFIX,
+            "WHERE r.tenant_id=%s AND (r.operation = %s OR split_part(r.operation, ':', 1) = ANY(%s)) ORDER BY r.created_at, r.id",
+            _INGEST, _RECORD_COMMANDS,
         ):
             _require(row["response"] is not None and row["response_status"] is not None)
             store.idempotency[tenant, row["actor_id"], row["operation"], row["idempotency_key"]] = (
@@ -337,6 +345,8 @@ class PostgresCatalogRepository:
                     **{column: Jsonb(record.snapshot[name]) for name, column in _ENTITIES.items()},
                     source_snapshot_text=_snapshot_text(record.snapshot),
                     source_snapshot_sha256=record.source_snapshot_sha256,
+                    display_rights=Jsonb(record.snapshot["display_rights"]) if "display_rights" in record.snapshot else None,
+                    description_revision=record.description_revision,
                     integrity_codes=Jsonb(list(record.integrity_codes)), listing_state=record.state,
                     version=record.version, created_at=record.created_at, updated_at=record.updated_at,
                 )
@@ -353,6 +363,7 @@ class PostgresCatalogRepository:
                     db, "catalog.portfolio_listing_review", portfolio_snapshot_id=record.id, review_no=review_no,
                     id=review.id, actor_id=review.actor_id, role_code=review.role, action=review.action,
                     reason_code=review.reason_code, evidence_ref=review.evidence_ref, note=review.note,
+                    details=None if review.details is None else Jsonb(review.details),
                     decided_at=review.decided_at,
                 )
 

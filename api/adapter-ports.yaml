@@ -95,7 +95,7 @@ ports:
     staging_evidence: [persona_autonomous, analyst_initiated, checksum_conflict, duplicate, stale_version, evidence_license]
   pantheon_portfolio_catalog:
     owner: M05
-    operations: [ingest_portfolio_catalog_snapshot, list_portfolio_catalog, get_portfolio_catalog_history]
+    operations: [ingest_portfolio_catalog_snapshot, list_portfolio_catalog, get_portfolio_catalog_history, check_portfolio_catalog_sync]
     input_schema: PortfolioCatalogIntake
     output_schema: PortfolioCatalogRecord
     upstream_native_endpoint: not_yet_verified
@@ -147,6 +147,12 @@ ports:
     data_classification: aml_restricted
     provider_selection: pending_due_diligence
     staging_evidence: [list_version, possible_match_case, provider_outage_not_clear, restricted_payload, no_llm_clearance]
+  aml_filing_provider:
+    owner: M04
+    operations: [command_aml_filing]
+    data_classification: aml_restricted
+    provider_selection: pending_policy_and_provider_approval
+    staging_evidence: [exact_approved_version, original_submission_lookup, unknown_not_success, correction_chain, no_generic_projection]
   messaging_provider:
     owner: M09
     operations: [receive_message_receipt, reconcile_delivery]

@@ -33,3 +33,23 @@ All fourteen modules, required end-to-end scenarios, authorization isolation, ac
 ## Explicit external-repository restriction
 
 The user expressly forbids modifying Pantheon or LegendFlow. Work only in this operations-platform repository: integration specifications, mocks and local adapters are permitted. Do not create commits, PRs, issues requesting implementation, deployments or configuration changes in those external projects. Read-only source inspection is permitted when needed to map contracts. Record unavailable external endpoints as adapter gaps; do not implement them inside the external repositories. The same separation applies to Agora/Servant.
+
+## Other project hosts
+
+User instruction (2026-12-26): the five project hosts can log in to each other (`ssh drts`, `ssh longhao`, `ssh travel`, `ssh oday`, `ssh pantheon`). Being able to log in is not permission to change another project.
+
+- On another project's host, only read, and only what the current task needs: code, cards, progress, logs and host status. Do not read or copy credentials, keys, tokens, `.env` files or personal data.
+- To get something changed there, first look for an existing card on that project's board. If there is none, open one with that project's own board command and state the problem, the evidence, and the requesting project and task. That project assigns, implements, reviews and accepts the work under its own rules.
+- Apart from opening that card, change nothing there: no files, branches, PRs, existing cards, configuration, services or data, and do not start or stop its workers.
+- This applies to the Supervisor and every worker, including commands run through a third host. Only an explicit user instruction that names the project and the action is an exception. Where two rules differ, the stricter one applies.
+- The external-repository restriction above still applies in full: for Pantheon and LegendFlow, reading is the only thing allowed and no card may be opened there. Report the need to the user instead.
+
+## Choosing owners and reviewers
+
+User instruction (2026-12-26): how to choose is a lasting rule and belongs here. Which account to use first changes often and does not.
+
+- Choose an owner by the current priority order. The Supervisor reads it every round from `temporary-rules.json` in its state directory on this host. Each entry there has an expiry time and stops applying by itself. When there is no current entry, no account is preferred.
+- Skip an account that has no free slot, is paused or out of quota, has no confirmed health, cannot push, may not hold the role, or already failed on the same defect. Take the next one. Do not hold work back to wait for a preferred account.
+- Do not reassign a card only to follow the order once it is queued for dispatch, running, in review, in acceptance or approved, and never interrupt a worker for it.
+- When choosing, take the owner and the reviewer from different model families whenever another family has capacity. Claude and Claude2 are one family, Codex and Codex2 are one family, Antigravity and Antigravity2 are one family. This project's own review-independence checks still apply. Existing valid assignments stay as they are.
+- Do not write account names, quota status or a priority order into this section.

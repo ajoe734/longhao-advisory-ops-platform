@@ -107,12 +107,22 @@ class M04Controller:
             )
         if operation_id == "list_aml_cases":
             return self.service.list_aml_cases(
-                context, state_filter=query.get("state"), reference=query.get("reference"), cursor=query.get("cursor"),
+                context, state_filter=query.get("state"), reference=query.get("reference"), view=query.get("view"), cursor=query.get("cursor"),
                 limit=self._limit(query.get("limit")), as_of=self._as_of(query.get("as_of")), correlation_id=correlation_id,
             )
         if operation_id == "list_aml_check_statuses":
             return self.service.list_aml_check_statuses(
                 context, application_id=query.get("application_id"), cursor=query.get("cursor"),
+                limit=self._limit(query.get("limit")), correlation_id=correlation_id,
+            )
+        if operation_id == "list_aml_screenings":
+            return self.service.list_aml_screenings(
+                context, application_id=query.get("application_id"), cursor=query.get("cursor"),
+                limit=self._limit(query.get("limit")), correlation_id=correlation_id,
+            )
+        if operation_id == "list_aml_filings":
+            return self.service.list_aml_filings(
+                context, view=query.get("view"), cursor=query.get("cursor"),
                 limit=self._limit(query.get("limit")), correlation_id=correlation_id,
             )
         if operation_id == "refer_third_party_payment":
@@ -168,6 +178,8 @@ class M04Controller:
 ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/applications/{application_id}/aml-declarations", "submit_aml_declaration"),
     ("POST", "/aml/screenings", "start_aml_screening"),
+    ("GET", "/aml/screenings", "list_aml_screenings"),
+    ("GET", "/aml/filings", "list_aml_filings"),
     ("POST", "/webhooks/aml-screenings", "receive_aml_screening"),
     ("GET", "/aml/check-statuses", "list_aml_check_statuses"),
     ("POST", "/aml/payment-referrals", "refer_third_party_payment"),

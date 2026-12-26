@@ -72,14 +72,25 @@ op('M03','post','/customers/{customer_id}/due-diligence-refreshes','request_due_
 # M04
 op('M04','post','/applications/{application_id}/aml-declarations','submit_aml_declaration','AmlDeclarationRequest','AmlDeclarationReceipt','客戶線上聲明與證明資料，並非 AML 放行','aml_officer','customer',201,True)
 op('M04','post','/aml/screenings','start_aml_screening','ScreeningRequest','AmlScreening','發起身分／名單篩檢','aml_officer',status=202)
+op('M04','get','/aml/screenings','list_aml_screenings',None,'AmlScreeningList','查詢未完成的檢核，或指定申請的完整檢核歷程','aml_officer,aml_supervisor',etag=False,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'application_id','required':False,'schema':{'type':'string','format':'uuid'},'description':'省略時只列各申請最近一次且尚無結果的檢核'}])
 op('M04','post','/webhooks/aml-screenings','receive_aml_screening','ScreeningCallback','CallbackReceipt','接收受限區名單比對結果','aml_adapter','integration',202)
 op('M04','get','/aml/check-statuses','list_aml_check_statuses',None,'AmlCheckStatusList','查詢或依申請 ID 篩選中性檢核狀態','aml_officer,aml_supervisor,finance_operator,finance_checker,sales,sales_supervisor,cms_operator,cms_supervisor,service_agent,service_supervisor,analyst,analyst_reviewer,analyst_signer,research_supervisor,platform_admin,internal_auditor,contract_operator,contract_supervisor,company_acceptor,kyc_reviewer,suitability_reviewer,suitability_authorizer,compliance_reviewer,compliance_supervisor',etag=False,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'application_id','required':False,'schema':{'type':'string','format':'uuid'}}])
 op('M04','post','/aml/payment-referrals','refer_third_party_payment','AmlPaymentReferralRequest','AmlPaymentReferralReceipt','財會以原交易引用提出受限轉介，僅回中性收件狀態','finance_operator,finance_checker',status=202,etag=False)
 op('M04','get','/aml/cases','list_aml_cases',None,'AmlCasePage','受限 AML 案件工作佇列','aml_officer,aml_supervisor',
-   extra_params=[{'in':'query','name':'reference','required':False,'schema':{'type':'string','format':'uuid'},'description':'受限案件、申請或原付款 ID'}])
+   extra_params=[{'in':'query','name':'reference','required':False,'schema':{'type':'string','format':'uuid'},'description':'受限案件、申請或原付款 ID'},
+                 {'in':'query','name':'view','required':False,'schema':{'type':'string','enum':['new_match','data_conflict','payment_exception','review_due','awaiting_supervisor']},'description':'受限佇列視圖'}])
 op('M04','get','/aml/cases/{aml_case_id}','get_aml_case',None,'AmlCase','檢視 AML 證據與審查紀錄','aml_officer,aml_supervisor')
-op('M04','post','/aml/cases/{aml_case_id}/actions','add_aml_case_action','AmlActionRequest','AmlCase','要求 EDD、補件或向主管升級','aml_officer',cas=True)
+op('M04','post','/aml/cases/{aml_case_id}/actions','add_aml_case_action','AmlActionRequest','AmlCase','要求 EDD、補件、向主管升級、建立關聯複核或受限結案','aml_officer',cas=True,
+   description='以案件版本進行 compare-and-set。open_related_review 只用於已核決案件，回傳新案，原案與其版本不變。close_case 須附下次複核日，且申報已有收件回執，或主管已決定不申報且其後沒有新稿。')
+op('M04','get','/aml/filings','list_aml_filings',None,'AmlFilingWorkList','受限申報跨案工作清單','aml_officer,aml_supervisor',etag=False,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'view','required':False,'schema':{'type':'string','enum':['awaiting_decision','awaiting_submission','awaiting_receipt','correction','monitoring']}}])
+op('M04','get','/aml/cases/{aml_case_id}/filing','get_aml_filing',None,'AmlFilingHistory','讀取受限申報版本、核決與原回執','aml_officer,aml_supervisor',
+   description='只讀已存歷史並留調閱稽核，不聯絡申報通路。案件調閱授權不含此查詢。')
+op('M04','post','/aml/cases/{aml_case_id}/filing','command_aml_filing','AmlFilingCommand','AmlFilingResult','受限申報建稿、核決、提交與補正，或決定不申報','aml_officer,aml_supervisor',cas=True,
+   description='以案件版本進行 compare-and-set。建稿、補正與提交限專責，核准、退回與不申報限未經手的主管。no_filing 是已核決案件的整案決定，須附理由與本案證據，原提交未取得收件回執時不得使用，其後建立新稿即須重新判斷。沒有原回執時回 202，只能以原鍵查原，不得換鍵重送。正式通路與申報資格待 BIZ-AML-01 核定。',
+   success_description='已記錄')
 op('M04','post','/aml/cases/{aml_case_id}/decision','decide_aml_case','AmlDecisionRequest','BusinessClearance','受權人裁決與公司建立關係之 clearance','aml_supervisor',cas=True)
 op('M04','get','/applications/{application_id}/business-clearance','get_business_clearance',None,'BusinessClearance','僅輸出通過／待處理／不通過及有效期限','company_acceptor')
 # M05
@@ -95,6 +106,18 @@ op('M05','get','/catalog/portfolios','list_portfolio_catalog',None,'PortfolioCat
 op('M05','get','/catalog/portfolios/{portfolio_id}','get_portfolio_catalog',None,'PortfolioCatalogRecord','取得單一型錄快照、來源與上架覆核紀錄','product_operator,research_supervisor,compliance_reviewer,compliance_supervisor')
 op('M05','get','/catalog/portfolios/{portfolio_id}/history','get_portfolio_catalog_history',None,'PortfolioCatalogPage','取得同一 Pantheon Portfolio 的歷史快照與上架版本','product_operator,research_supervisor,compliance_reviewer,compliance_supervisor')
 op('M05','post','/catalog/portfolios/{portfolio_id}/reviews','review_portfolio_catalog','PortfolioCatalogReviewRequest','PortfolioCatalogRecord','產品、研究與法遵依序核對、退修、核准或暫停上架','product_operator,research_supervisor,compliance_reviewer,compliance_supervisor',cas=True)
+catalog_binding=lambda:[{'in':'query','name':'expected_version','required':True,'schema':{'type':'integer','minimum':1,'maximum':2147483647}},
+ {'in':'query','name':'expected_portfolio_ref','required':True,'schema':{'type':'string','minLength':1,'maxLength':256}},
+ {'in':'query','name':'expected_source_snapshot_sha256','required':True,'schema':{'type':'string','pattern':'^[a-f0-9]{64}$'}}]
+op('M05','get','/catalog/portfolios/{portfolio_id}/service-impact','preview_service_impact',None,'PortfolioServiceImpact','核定或限制前查詢受影響的有效服務、待簽申辦、待交付與已終止服務','product_operator,research_supervisor,compliance_reviewer,compliance_supervisor',etag=False,
+   extra_params=[*catalog_binding(),{'in':'query','name':'expected_preview_sha256','required':False,'schema':{'type':'string','pattern':'^[a-f0-9]{64}$'}}],
+   description='唯讀。無法取得、過期或不完整的關聯一律回 unknown，不以零筆代替。另需 catalog:service_impact:read。')
+op('M05','get','/catalog/portfolios/{portfolio_id}/resume-readiness','check_resume_readiness',None,'PortfolioResumeReadiness','列出暫停模型尚未滿足的恢復條件','product_operator,research_supervisor,compliance_reviewer,compliance_supervisor',etag=False,extra_params=catalog_binding(),
+   description='唯讀。來源連線恢復不等於業務條件合格，每項條件分別標示。另需 catalog:service_impact:read。')
+op('M05','post','/catalog/portfolios/{portfolio_id}/resume-risk-confirmations','confirm_resume_risk','PortfolioResumeRiskConfirmation','PortfolioCatalogRecord','研究主管記錄暫停後的風險確認，模型仍維持暫停','research_supervisor',cas=True)
+op('M05','post','/catalog/portfolios/{portfolio_id}/resumes','resume_portfolio_catalog','PortfolioResumeRequest','PortfolioResumeReceipt','條件齊備時依範圍恢復暫停模型，不補發過時訊號','compliance_reviewer,compliance_supervisor',cas=True)
+op('M05','post','/catalog/portfolios/{portfolio_id}/description-revisions','revise_portfolio_catalog_description','PortfolioDescriptionRevisionRequest','PortfolioCatalogRecord','以同一來源快照另存對客說明新版，原版與退修理由保留','product_operator',status=201,cas=True)
+op('M05','post','/catalog/portfolios/{portfolio_id}/sync-checks','check_portfolio_catalog_sync','PortfolioSyncCheckRequest','PortfolioSyncCheckResult','以原上架決定查詢對外目錄同步結果，不重送核定','product_operator,research_supervisor,compliance_reviewer,compliance_supervisor',cas=True)
 op('M05','get','/member/catalog/portfolios','list_member_portfolio_catalog',None,'MemberPortfolioCatalogPage','會員端只讀取仍在上架的已核准模型 Portfolio 版本','member','customer')
 # M06
 op('M06','get','/review-cases','list_review_cases',None,'ReviewCasePage','研究覆核工作佇列','analyst,analyst_reviewer')
@@ -359,18 +382,55 @@ resource('AmlDeclarationReceipt',{'application_id':U,'received_at':T,'state':enu
 add('ScreeningRequest',{'application_id':U,'customer_id':U,'kyc_submission_id':U,'screening_policy_version':string(maxlen=80),'scope':arr(enum('sanctions','terrorist_financing','pep','adverse_media'),1,4),'restricted_identity_asset_id':U,'reason_code':string(maxlen=80)})
 resource('AmlScreening',{'application_id':U,'customer_id':U,'provider_ref':string(maxlen=160),'policy_version':string(maxlen=80),'list_version':nullable(string(maxlen=160)),'state':enum('pending','clear','possible_match','confirmed_match','error','identity_conflict','edd_required'),'result_asset_id':nullable(U),'screened_at':nullable(T),'expires_at':nullable(T),'case_id':nullable(U)})
 add('ScreeningCallback',{'event_id':U,'screening_id':U,'provider_ref':string(maxlen=160),'list_version':string(maxlen=160),'screened_at':T,'result':enum('clear','possible_match','confirmed_match','error','identity_conflict','edd_required'),'restricted_result_asset_id':U,'result_sha256':SHA})
+add('AmlScreeningEntry',{**S['AmlScreening']['properties'],'kyc_submission_id':U,'scope':arr(enum('sanctions','terrorist_financing','pep','adverse_media'),0,4),'reason_code':string(maxlen=80),'restricted_identity_asset_id':nullable(U),'manual_required':B,'dispatch_state':nullable(enum('pending','leased','retry','done','dead_letter')),'dispatch_error_code':nullable(string(maxlen=80))})
+add('AmlScreeningList',{'items':arr(ref('AmlScreeningEntry'),0,200),'next_cursor':nullable(U)})
+# Synthetic codes from the S17.2 design. The approved lists are pending (BIZ-AML-01).
+AML_ITEMS=arr(enum('identity_document','payer_relationship','source_of_funds','payment_account_ownership','business_relationship_purpose','other_document'),0,6)
+AML_SCOPES=arr(enum('new_relationship','payment_refund','service_delivery'),0,3)
+AML_CONDITIONS=arr({**string(maxlen=200),'minLength':1},0,10)
+AML_RECOMMENDATION=enum('exclude_match','enhanced_review','restrict','maintain','unable_to_complete')
 resource('AmlCase',{'customer_id':U,'application_id':U,'screening_ids':arr(U,0,50),'state':enum('open','under_review','escalated','cleared','rejected','closed'),'risk_level':enum('low','standard','high'),'assignee_id':nullable(U),'restricted_evidence_ids':arr(U,0,100),'opened_at':T,'next_review_due_at':nullable(T)})
-add('AmlCaseScreening',{'id':U,'provider':string(maxlen=160),'list_version':nullable(string(maxlen=160)),'result':enum('possible_match','confirmed_match','identity_conflict','edd_required'),'policy_version':string(maxlen=80),'screened_at':T,'result_asset_id':nullable(U)})
+add('AmlCaseScreening',{'id':U,'provider':string(maxlen=160),'list_version':nullable(string(maxlen=160)),'result':enum('possible_match','confirmed_match','identity_conflict','edd_required'),'policy_version':string(maxlen=80),'screened_at':T,'result_asset_id':nullable(U),'trigger':string(maxlen=80),'requested_at':T,'identity_asset_id':nullable(U),'identity_preview':nullable(string(maxlen=4000)),'result_preview':nullable(string(maxlen=4000))},['id','provider','list_version','result','policy_version','screened_at','result_asset_id'])
 add('AmlCaseEvidencePreview',{'asset_id':U,'text':string(maxlen=4000)})
-add('AmlCaseActionEntry',{'id':U,'actor_id':U,'action':string(maxlen=80),'reason_code':string(maxlen=80),'occurred_at':T,'note_asset_id':U})
+add('AmlCaseActionEntry',{'id':U,'actor_id':U,'action':string(maxlen=80),'reason_code':string(maxlen=80),'occurred_at':T,'note_asset_id':U,'due_at':nullable(T),'requested_items':AML_ITEMS,'recommendation':nullable(AML_RECOMMENDATION),'restriction_scope':AML_SCOPES,'release_conditions':AML_CONDITIONS,'related_case_id':nullable(U)},['id','actor_id','action','reason_code','occurred_at','note_asset_id'])
+add('AmlOriginalDecision',{'case_id':U,'decision':nullable(enum('approve','deny')),'reason_code':nullable(string(maxlen=80)),'decided_at':nullable(T),'restriction_scope':AML_SCOPES,'release_conditions':AML_CONDITIONS})
+add('AmlNeutralStatus',{'version':POS,'decision':enum('pending','approved','denied','expired'),'decided_at':nullable(T),'expires_at':nullable(T),'delivery':enum('pending','published','failed','not_recorded')})
+add('AmlCustomerSubmission',{'version':POS,'state':enum('received','requires_information'),'received_at':T,'documents':arr(obj({'asset_id':U,'text':nullable(string(maxlen=4000))}),1,31)})
 add('AmlThirdPartyPaymentReference',{'original_payment_id':U,'policy_version':string(maxlen=80)})
-S['AmlCase']['properties'].update({'policy_status':enum('TBD'),'evidence_previews':{'type':'array','items':ref('AmlCaseEvidencePreview')},'screenings':{'type':'array','items':ref('AmlCaseScreening')},'third_party_payments':{'type':'array','items':ref('AmlThirdPartyPaymentReference')},'actions':{'type':'array','items':ref('AmlCaseActionEntry')}})
+S['AmlCase']['properties'].update({'policy_status':enum('TBD'),'evidence_previews':{'type':'array','items':ref('AmlCaseEvidencePreview')},'screenings':{'type':'array','items':ref('AmlCaseScreening')},'third_party_payments':{'type':'array','items':ref('AmlThirdPartyPaymentReference')},'actions':{'type':'array','items':ref('AmlCaseActionEntry')},
+ 'triggers':arr(enum('new_match','data_conflict','enhanced_review','payment_exception','related_review'),0,5),
+ 'available_case_actions':arr(enum('record_investigation','request_edd','request_information','escalate','open_related_review','close_case'),0,6),
+ 'original_decision':nullable(ref('AmlOriginalDecision')),'neutral_status':nullable(ref('AmlNeutralStatus')),'customer_submission':nullable(ref('AmlCustomerSubmission'))})
 add('AmlCheckStatus',{'application_id':U,'status':enum('pending','approved','denied')})
 add('AmlCheckStatusList',{'items':arr(ref('AmlCheckStatus'),0,200),'next_cursor':nullable(U),'allowed_actions':arr(enum('refer_third_party_payment'),0,1)})
 add('AmlPaymentReferralRequest',{'original_payment_id':U})
 add('AmlPaymentReferralReceipt',{'status':enum('received')})
-add('AmlActionRequest',{'action':enum('request_edd','request_information','escalate','record_investigation','record_filing_reference'),'reason_code':string(maxlen=80),'restricted_note_asset_id':U,'restricted_evidence_ids':arr(U,0,30),'due_at':nullable(T)},['action','reason_code','restricted_note_asset_id'])
-add('AmlDecisionRequest',{'decision':enum('approve','deny','request_information'),'risk_level':enum('low','standard','high'),'reason_code':string(maxlen=80),'restricted_evidence_ids':arr(U,1,50),'independent_reviewer_id':nullable(U),'expires_at':nullable(T)},['decision','risk_level','reason_code','restricted_evidence_ids'])
+add('AmlActionRequest',{'action':enum('request_edd','request_information','escalate','record_investigation','record_filing_reference','open_related_review','close_case'),'reason_code':string(maxlen=80),'restricted_note_asset_id':U,'restricted_evidence_ids':arr(U,0,30),'due_at':nullable(T),'requested_items':AML_ITEMS,'recommendation':nullable(AML_RECOMMENDATION),'restriction_scope':AML_SCOPES},['action','reason_code','restricted_note_asset_id'])
+add('AmlDecisionRequest',{'decision':enum('approve','deny','request_information'),'risk_level':enum('low','standard','high'),'reason_code':string(maxlen=80),'restricted_evidence_ids':arr(U,1,50),'independent_reviewer_id':nullable(U),'expires_at':nullable(T),'requested_items':AML_ITEMS,'restriction_scope':AML_SCOPES,'release_conditions':AML_CONDITIONS},['decision','risk_level','reason_code','restricted_evidence_ids'])
+FILING_TEXT={'type':'string','minLength':1,'pattern':r'\S'}
+FILING_REFS={**arr(U,1,100),'uniqueItems':True}
+S['AmlFilingCommand']={'oneOf':[
+ obj({'action':{'type':'string','const':'draft'},'content':FILING_TEXT,'restricted_evidence_ids':FILING_REFS}),
+ obj({'action':{'type':'string','const':'correct'},'content':FILING_TEXT,'restricted_evidence_ids':FILING_REFS,'correction_of':POS}),
+ obj({'action':enum('approve','return'),'revision':POS,'document_sha256':SHA,'reason':FILING_TEXT}),
+ obj({'action':{'type':'string','const':'submit'},'revision':POS,'approval_sha256':SHA}),
+ obj({'action':{'type':'string','const':'no_filing'},'reason':FILING_TEXT,'restricted_evidence_ids':FILING_REFS}),
+]}
+filing_channel={'tenant_id':U,'submission_id':U,'provider':string(maxlen=160),'approval_sha256':SHA}
+filing_state=enum('draft','returned','approved','pending','accepted','correction_required')
+filing_summary={'version':POS,'revision':POS,'state':filing_state,'document_sha256':SHA,'approval_sha256':nullable(SHA),'submission_id':nullable(U),
+ 'receipt':nullable(obj({**filing_channel,'receipt_id':string(maxlen=500),'outcome':enum('accepted','correction_required')}))}
+add('AmlFilingSummary',filing_summary)
+add('AmlNoFilingDecision',{'version':POS,'revision':{**nullable(POS),'description':'決定當時的最新稿版，未曾建稿時為 null'},'state':{'type':'string','const':'no_filing'},'reviewer_id':U,'decided_at':T,'reason':FILING_TEXT,'restricted_evidence_ids':FILING_REFS})
+S['AmlFilingResult']={'oneOf':[ref('AmlFilingSummary'),ref('AmlNoFilingDecision')]}
+add('AmlFilingRevision',{**filing_summary,
+ 'document':obj({'tenant_id':U,'case_id':U,'revision':POS,'maker_id':U,'created_at':T,'content':FILING_TEXT,
+  'evidence':arr({**arr({'type':'string'},2,2),'description':'依序為資產 UUID 與全文 SHA-256'},1,100),'correction_of':nullable(POS),'original_receipt_id':nullable(string(maxlen=500))}),
+ 'decision':nullable(obj({'document_sha256':SHA,'reviewer_id':U,'decided_at':T,'case_version':POS,'decision':enum('approve','return'),'reason':FILING_TEXT})),
+ 'intent':nullable(obj({**filing_channel,'submitted_by':U,'submitted_at':T})),'received_at':nullable(T)})
+add('AmlFilingHistory',{'version':POS,'revisions':{'type':'array','items':ref('AmlFilingRevision')},'no_filing_decisions':{'type':'array','items':ref('AmlNoFilingDecision'),'description':'由舊到新。主管沒有作過不申報決定時省略'}},['version','revisions'])
+add('AmlFilingWorkItem',{'case_id':U,'application_id':U,'case_state':enum('open','under_review','escalated','cleared','rejected','closed'),'case_version':POS,'revision':nullable(POS),'state':enum('undecided','no_filing',*filing_state['enum']),'updated_at':T,'next_review_due_at':nullable(T)})
+add('AmlFilingWorkList',{'items':arr(ref('AmlFilingWorkItem'),0,200),'next_cursor':nullable(U)})
 resource('BusinessClearance',{'application_id':U,'customer_id':U,'decision':enum('pending','approved','denied','expired'),'decided_at':nullable(T),'expires_at':nullable(T),'policy_version':string(maxlen=80)})
 # M05-06
 add('CandidateCreate',{'external_event_id':U,'origin':enum('persona_autonomous','analyst_initiated'),'persona_ref':nullable(string(maxlen=160)),'pool_ref':nullable(string(maxlen=160)),'ticket_ref':ref('ExternalRef'),'plan_ref':nullable(ref('ExternalRef')),'artifact_ref':ref('ExternalRef'),'artifact_content_sha256':SHA,'evidence_bundle_refs':arr(ref('ExternalRef'),1,100),'source_created_at':T,'source_available_at':T,'source_committed_at':nullable(T),'data_scope':{'type':'string','const':'research_only'},'provenance_snapshot_asset_id':U,'license_scope_ref':string(maxlen=160)},['external_event_id','origin','ticket_ref','artifact_ref','artifact_content_sha256','evidence_bundle_refs','source_created_at','source_available_at','data_scope','provenance_snapshot_asset_id','license_scope_ref'])
@@ -383,14 +443,83 @@ add('CatalogPool',{'external_id':string(maxlen=256),'capital_owner':{'type':'str
 add('CatalogAgent',{'external_id':string(maxlen=256),'source_ref':ref('ExternalRef')})
 add('CatalogPortfolio',{'external_id':string(maxlen=256),'display_name':string(maxlen=240),'strategy_category':string(maxlen=120),'market':string(maxlen=120),'portfolio_kind':{'type':'string','const':'model'},'source_ref':ref('ExternalRef')})
 add('CatalogRiskSnapshot',{'as_of':T,'risk_level':enum('low','moderate','high','very_high'),'source_ref':ref('ExternalRef')})
-add('CatalogPerformanceSnapshot',{'as_of':T,'period_start':T,'period_end':T,'return_bps':{'type':'integer','minimum':-1000000,'maximum':1000000},'verified':B,'source_ref':ref('ExternalRef')})
+add('CatalogPerformanceSnapshot',{'as_of':T,'period_start':T,'period_end':T,'return_bps':{'type':'integer','minimum':-1000000,'maximum':1000000},'verified':B,'source_ref':ref('ExternalRef'),
+ 'fee_basis':string('績效的費用口徑；缺少時不得以實績宣稱',240),'trade_evidence_ref':string('支持績效的交易證據引用；缺少時不得以實績宣稱')},
+ ['as_of','period_start','period_end','return_bps','verified','source_ref'])
+add('CatalogDisplayRights',{'evidence_ref':string('公司可對客展示此來源的授權依據'),'source_ref':ref('ExternalRef')})
 add('CatalogClientDescription',{'version':string(maxlen=80),'risk_disclosure_version':string(maxlen=80),'text':string(maxlen=12000)})
-add('PortfolioCatalogIntake',{'external_event_id':U,'external_version':POS,'source_occurred_at':T,'legal_entity':ref('CatalogLegalEntity'),'pool':ref('CatalogPool'),'agent':ref('CatalogAgent'),'portfolio':ref('CatalogPortfolio'),'risk_snapshot':ref('CatalogRiskSnapshot'),'performance_snapshot':ref('CatalogPerformanceSnapshot'),'client_description':ref('CatalogClientDescription')})
-add('CatalogReviewRecord',{'id':U,'actor_id':U,'role':enum('product_operator','research_supervisor','compliance_reviewer','compliance_supervisor'),'action':enum('product_verified','research_verified','compliance_approved','request_changes','pause'),'reason_code':string(maxlen=80),'evidence_ref':string(maxlen=500),'decided_at':T,'note':nullable(string(maxlen=4000))})
-resource('PortfolioCatalogRecord',{'portfolio_ref':string(maxlen=256),'portfolio_name':string(maxlen=240),'strategy_category':string(maxlen=120),'market':string(maxlen=120),'agent_ref':string(maxlen=256),'pool_ref':string(maxlen=256),'pool_legal_entity_name':string(maxlen=240),'snapshot_version':POS,'listing_state':enum('pending_product','pending_research','pending_compliance','approved','changes_requested','paused','quarantined'),'integrity_codes':arr(string(maxlen=100),0,30),'source_occurred_at':T,'risk_as_of':T,'risk_level':enum('low','moderate','high','very_high'),'performance_period_start':T,'performance_period_end':T,'performance_as_of':T,'performance_return_bps':{'type':'integer','minimum':-1000000,'maximum':1000000},'performance_verified':B,'description_version':string(maxlen=80),'risk_disclosure_version':string(maxlen=80),'published_listing_version':nullable(POS),'source_snapshot_sha256':SHA,'client_description':string(maxlen=12000),'source_refs':obj({'legal_entity':nullable(ref('ExternalRef')),'pool':nullable(ref('ExternalRef')),'agent':nullable(ref('ExternalRef')),'portfolio':nullable(ref('ExternalRef')),'risk_snapshot':nullable(ref('ExternalRef')),'performance_snapshot':nullable(ref('ExternalRef'))}),'reviews':arr(ref('CatalogReviewRecord'),0,100)})
+catalog_intake={'external_event_id':U,'external_version':POS,'source_occurred_at':T,'legal_entity':ref('CatalogLegalEntity'),'pool':ref('CatalogPool'),'agent':ref('CatalogAgent'),'portfolio':ref('CatalogPortfolio'),'risk_snapshot':ref('CatalogRiskSnapshot'),'performance_snapshot':ref('CatalogPerformanceSnapshot'),'client_description':ref('CatalogClientDescription')}
+add('PortfolioCatalogIntake',{**catalog_intake,'display_rights':ref('CatalogDisplayRights')},list(catalog_intake))
+# Fresh copies keep this module's shared values from renumbering every YAML anchor below.
+def fresh(value): return json.loads(json.dumps(value))
+CATALOG_EXISTING=enum('keep_active','manual_review','stop_new_advice')
+CATALOG_REFS=arr(U,0,500)
+CATALOG_CHANGE=enum('description_correction','material_change')
+CATALOG_EXCLUSION=enum('contract_terminated','member_unsubscribed','pending_individual_review')
+add('CatalogPauseScope',{'new_subscriptions':enum('pause','stop'),'existing_services':CATALOG_EXISTING,'follow_up_owner':string(maxlen=120),
+ 'contract_basis_ref':string(),'notification_plan_ref':string()},['new_subscriptions','existing_services'],'新訂閱與既有服務分開限制。停止特定新建議須附契約依據與通知方案。')
+add('CatalogTreatmentPlan',{'existing_services':CATALOG_EXISTING,'pending_applications':enum('reassess','hold'),'contract_basis_ref':string(),'notification_plan_ref':string()},
+ d='重大變更對受影響客戶的處理方式。沒有移轉到其他模型的選項。')
+add('CatalogResumeScope',{'new_subscriptions':enum('resume','keep_paused'),'existing_services':enum('resume_verified','keep_paused'),'replay_stale_signals':{'type':'boolean','const':False}})
+add('CatalogServiceExclusion',{'service_ref':U,'reason':CATALOG_EXCLUSION})
+add('CatalogNonResumableService',{'service_ref':U,'reason':CATALOG_EXCLUSION,'resumable':{'type':'boolean','const':False},'in_service_impact':B})
+catalog_resume={'pause_review_id':U,'research_review_id':U,'service_impact_sha256':nullable(SHA),'resume_scope':ref('CatalogResumeScope'),
+ 'resumed_service_refs':CATALOG_REFS,'non_resumable_services':arr(ref('CatalogNonResumableService'),0,500),
+ 'deferred_application_refs':CATALOG_REFS,'withheld_delivery_refs':CATALOG_REFS,'replay_stale_signals':{'type':'boolean','const':False}}
+catalog_resume_evidence={'restored_state':enum('pending_product','pending_research','pending_compliance','approved'),'source_recovery_evidence_ref':string(),
+ 'source_freshness_valid_until':T,'policy_decision_refs':obj({'data_freshness':string(),'display_rights':string()})}
+add('CatalogReviewDetails',{'effective_at':T,'change_classification':CATALOG_CHANGE,'treatment_plan':ref('CatalogTreatmentPlan'),'pause_scope':ref('CatalogPauseScope'),
+ 'follow_up_owner':string(maxlen=120),'contract_basis_ref':string(),'notification_plan_ref':string(),'affected_service_refs':nullable(CATALOG_REFS),
+ 'affected_application_refs':nullable(CATALOG_REFS),'pending_delivery_refs':nullable(CATALOG_REFS),
+ 'resume':obj({**catalog_resume,'retained_existing_services':CATALOG_EXISTING}),**catalog_resume,**catalog_resume_evidence,
+ 'sync_key':U,'target':enum('published','withdrawn'),'recorded_at':T},[],'該決定除理由外所固定的內容；未記錄的項目不出現。')
+add('CatalogReviewRecord',{'id':U,'actor_id':U,'role':enum('product_operator','research_supervisor','compliance_reviewer','compliance_supervisor'),'action':enum('product_verified','research_verified','compliance_approved','request_changes','pause','resume','external_sync_accepted','external_sync_rejected'),'reason_code':string(maxlen=80),'evidence_ref':string(maxlen=500),'decided_at':T,'note':nullable(string(maxlen=4000)),'details':ref('CatalogReviewDetails')},
+ ['id','actor_id','role','action','reason_code','evidence_ref','decided_at','note'])
+catalog_record={'portfolio_ref':string(maxlen=256),'portfolio_name':string(maxlen=240),'strategy_category':string(maxlen=120),'market':string(maxlen=120),'agent_ref':string(maxlen=256),'pool_ref':string(maxlen=256),'pool_legal_entity_name':string(maxlen=240),'snapshot_version':POS,'listing_state':enum('pending_product','pending_research','pending_compliance','approved','changes_requested','paused','quarantined','snapshot_retained'),'integrity_codes':arr(string(maxlen=100),0,30),'source_occurred_at':T,'risk_as_of':T,'risk_level':enum('low','moderate','high','very_high'),'performance_period_start':T,'performance_period_end':T,'performance_as_of':T,'performance_return_bps':{'type':'integer','minimum':-1000000,'maximum':1000000},'performance_verified':B,'description_version':string(maxlen=80),'risk_disclosure_version':string(maxlen=80),'published_listing_version':nullable(POS),'source_snapshot_sha256':SHA,'client_description':string(maxlen=12000),'source_refs':obj({'legal_entity':nullable(ref('ExternalRef')),'pool':nullable(ref('ExternalRef')),'agent':nullable(ref('ExternalRef')),'portfolio':nullable(ref('ExternalRef')),'risk_snapshot':nullable(ref('ExternalRef')),'performance_snapshot':nullable(ref('ExternalRef'))}),'reviews':arr(ref('CatalogReviewRecord'),0,100)}
+catalog_facts={'performance_fee_basis':string(maxlen=240),'performance_trade_evidence_ref':string(),'display_rights':ref('CatalogDisplayRights'),
+ 'description_revision':{'type':'integer','minimum':2,'description':'同一來源快照的說明版次；收件原文不帶此欄'},'effective_at':T,
+ 'change_classification':enum('routine_snapshot','description_correction','material_change'),'changed_fields':arr(string(maxlen=100),0,20),
+ 'baseline':obj({'record_id':U,'snapshot_version':POS,'description_revision':POS,'risk_level':enum('low','moderate','high','very_high')}),
+ 'source_change':obj({'record_id':U,'snapshot_version':POS,'description_revision':POS,'received_at':T},desc='送審後出現、使本版決定失效的較新修訂'),
+ 'published_record_id':U,
+ 'service_restriction':obj({'new_subscriptions':enum('open','pause','stop'),'existing_services':CATALOG_EXISTING,'snapshot_version':POS,'review_id':nullable(U),'follow_up_owner':nullable(string(maxlen=120))},desc='新訂閱與既有服務是兩個獨立狀態'),
+ 'external_sync_status':{**enum('not_connected','pending','accepted','rejected'),'description':'對外目錄同步與核定分開；只有 accepted 是已證實的結果'},
+ 'customer_visible':{**B,'description':'僅在具同步收據且為目前生效版時為 true'}}
+resource('PortfolioCatalogRecord',{**catalog_record,**catalog_facts},list(catalog_record))
 page('PortfolioCatalogPage','PortfolioCatalogRecord')
-add('PortfolioCatalogReviewRequest',{'action':enum('product_verified','research_verified','compliance_approved','request_changes','pause'),'reason_code':string(maxlen=80),'evidence_ref':string(maxlen=500),'note':nullable(string(maxlen=4000))},['action','reason_code','evidence_ref'])
-add('MemberPortfolioCatalogEntry',{'id':U,'portfolio_ref':string(maxlen=256),'portfolio_name':string(maxlen=240),'strategy_category':string(maxlen=120),'market':string(maxlen=120),'agent_ref':string(maxlen=256),'pool_ref':string(maxlen=256),'pool_legal_entity_name':string(maxlen=240),'snapshot_version':POS,'listing_version':POS,'source_occurred_at':T,'risk_as_of':T,'risk_level':enum('low','moderate','high','very_high'),'performance_period_start':T,'performance_period_end':T,'performance_as_of':T,'performance_return_bps':{'type':'integer','minimum':-1000000,'maximum':1000000},'performance_verified':{'type':'boolean','const':True},'description_version':string(maxlen=80),'risk_disclosure_version':string(maxlen=80),'client_description':string(maxlen=12000)})
+catalog_impact_group=obj({'count':{'type':'integer','minimum':0},'items':arr(obj({'id':U,'version':POS}),0,500)})
+add('PortfolioServiceImpact',{'tenant_id':U,'record_id':U,'portfolio_ref':string(maxlen=256),'version':POS,'snapshot_version':POS,'source_snapshot_sha256':SHA,
+ 'published_listing_version':nullable(POS),'status':enum('known','unknown'),'reason':nullable(enum('unavailable','expired','incomplete','unverified')),
+ 'pending_decisions':arr(enum('change_classification','new_subscription_handling','existing_service_handling','pending_application_handling','pending_delivery_handling'),2,5),
+ 'association_snapshot':nullable(obj({'source_version':POS,'observed_at':T,'valid_until':T,'complete':{'type':'boolean','const':True}})),
+ 'active_services':nullable(catalog_impact_group),'pending_applications':nullable(catalog_impact_group),'pending_deliveries':nullable(catalog_impact_group),
+ 'non_resumable_services':nullable(obj({'count':{'type':'integer','minimum':0},'items':arr(obj({'id':U,'version':POS,'reason':enum('contract_terminated','member_unsubscribed')}),0,500)})),
+ 'preview_sha256':nullable(SHA)})
+catalog_resume_source=obj({'record_id':U,'version':POS,'snapshot_version':POS,'source_snapshot_sha256':SHA,'listing_state':catalog_record['listing_state'],'received_at':T,'integrity_codes':arr(string(maxlen=100),0,30)})
+CATALOG_CONDITION=enum('pause_release','current_approval','source_recovery','risk_level','product_review','research_review','compliance_review','service_links','data_freshness','display_rights')
+add('PortfolioResumeReadiness',{'tenant_id':U,'portfolio_ref':string(maxlen=256),'paused_source':catalog_resume_source,'action_source':nullable(catalog_resume_source),
+ 'restriction_retained':B,'open_conditions':arr(CATALOG_CONDITION,0,10),'pending_roles':arr(string(maxlen=80),0,4),
+ 'conditions':arr(obj({'condition':CATALOG_CONDITION,'status':enum('satisfied','unmet','unknown'),'reason':nullable(string(maxlen=80)),'source':catalog_resume_source,
+  'review':nullable(ref('CatalogReviewRecord')),'pending_role':nullable(string(maxlen=80)),'details':{'type':'object','description':'該條件的時點或版本'}}),10,10),
+ 'service_impact':ref('PortfolioServiceImpact'),'as_of':T})
+catalog_command_binding={'expected_portfolio_ref':string(maxlen=256),'expected_source_snapshot_sha256':SHA}
+add('PortfolioResumeRiskConfirmation',{**catalog_command_binding,'pause_review_id':U,'reason_code':string(maxlen=80),'evidence_ref':string(),'note':nullable(string(maxlen=4000))},
+ [*catalog_command_binding,'pause_review_id','reason_code','evidence_ref'])
+add('PortfolioResumeRequest',{**catalog_command_binding,'reason_code':string(maxlen=80),'evidence_ref':string(),'pause_review_id':U,'research_review_id':nullable(U),
+ 'source_recovery_evidence_ref':nullable(string()),'source_freshness_valid_until':nullable(T),
+ 'policy_decision_refs':obj({'data_freshness':nullable(string()),'display_rights':nullable(string())},[]),'service_impact_sha256':nullable(SHA),'resume_scope':ref('CatalogResumeScope'),
+ 'resumed_service_refs':CATALOG_REFS,'excluded_service_refs':arr(ref('CatalogServiceExclusion'),0,500),'note':nullable(string(maxlen=4000))},
+ [*catalog_command_binding,'reason_code','evidence_ref','pause_review_id','resume_scope'])
+resource('PortfolioResumeReceipt',{**catalog_record,**catalog_facts,'resume_summary':obj({**catalog_resume,**catalog_resume_evidence,'resume_review_id':U})},[*catalog_record,'resume_summary'])
+add('PortfolioDescriptionRevisionRequest',{'client_description':obj({'version':string(maxlen=80),'risk_disclosure_version':string(maxlen=80),'text':string(maxlen=12000)}),'reason_code':string(maxlen=80),'evidence_ref':string()})
+add('PortfolioSyncCheckRequest',{},d='不接受欄位；查詢對象由路徑與 If-Match 決定。')
+resource('PortfolioSyncCheckResult',{**catalog_record,**catalog_facts,'sync_check':obj({'result':enum('accepted','rejected','unknown'),'reason':nullable(enum('no_receipt','not_connected','unavailable','unverified'))})},[*catalog_record,'sync_check'])
+add('PortfolioCatalogReviewRequest',{'action':enum('product_verified','research_verified','compliance_approved','request_changes','pause'),'reason_code':string(maxlen=80),'evidence_ref':string(maxlen=500),'note':nullable(string(maxlen=4000)),
+ 'change_classification':{**CATALOG_CHANGE,'description':'僅限 research_verified；可提高為重大變更，不可降低'},
+ 'effective_at':{**T,'description':'僅限 compliance_approved；不得早於核定當下'},'treatment_plan':ref('CatalogTreatmentPlan'),
+ 'pause_scope':ref('CatalogPauseScope'),'service_impact_sha256':{**SHA,'description':'核定或限制當下所見的服務影響摘要'},
+ 'resume_scope':ref('CatalogResumeScope'),'resumed_service_refs':CATALOG_REFS,'excluded_service_refs':arr(ref('CatalogServiceExclusion'),0,500)},['action','reason_code','evidence_ref'])
+add('MemberPortfolioCatalogEntry',{'id':U,'portfolio_ref':string(maxlen=256),'portfolio_name':string(maxlen=240),'strategy_category':string(maxlen=120),'market':string(maxlen=120),'agent_ref':string(maxlen=256),'pool_ref':string(maxlen=256),'pool_legal_entity_name':string(maxlen=240),'snapshot_version':POS,'listing_version':POS,'description_revision':POS,'effective_at':T,'source_occurred_at':T,'risk_as_of':T,'risk_level':enum('low','moderate','high','very_high'),'performance_period_start':T,'performance_period_end':T,'performance_as_of':T,'performance_return_bps':nullable({'type':'integer','minimum':-1000000,'maximum':1000000}),'performance_verified':{**B,'description':'缺費用口徑或交易證據時為 false，且不提供報酬數值'},'description_version':string(maxlen=80),'risk_disclosure_version':string(maxlen=80),'client_description':string(maxlen=12000)})
 page('MemberPortfolioCatalogPage','MemberPortfolioCatalogEntry')
 resource('ReviewCase',{'candidate_id':U,'current_artifact_ref':ref('ExternalRef'),'current_report_version_id':nullable(U),'state':enum('queued','assigned','under_review','revision_requested','ready_to_sign','signed','rejected','stale'),'assignee_id':nullable(U),'professional_reviewer_id':nullable(U),'compliance_review_required':B,'pending_revision_ids':arr(U,0,30),'source_version_stale':B})
 add('ConversationRequest',{'candidate_id':U,'artifact_ref':ref('ExternalRef'),'existing_conversation_ref':nullable(ref('ExternalRef')),'allowed_evidence_refs':arr(ref('ExternalRef'),1,100),'purpose':enum('review','revision','counter_analysis','evidence_request')})
@@ -464,6 +593,10 @@ add('PoolEvaluationRequest',{'as_of':T,'policy_version':string(maxlen=80),'dry_r
 add('PoolEvaluationResult',{'evaluation_id':U,'policy_version':string(maxlen=80),'dry_run':B,'rule_status':enum('proposed','approved'),'evaluated_count':{'type':'integer','minimum':0},'eligible_count':{'type':'integer','minimum':0},'blocked_count':{'type':'integer','minimum':0},'evidence_export_asset_id':U})
 # M12
 add('CommissionPolicyCreate',{'policy_code':string(maxlen=80),'effective_from':T,'effective_until':nullable(T),'base_pool_rate':nullable({'type':'string','pattern':r'^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$'}),'marketing_year_1':{'type':'string','const':'1.0'},'marketing_year_2':{'type':'string','const':'0.5'},'marketing_year_3_auto':{'type':'string','const':'0.25'},'assisted_marketing_share':{'type':'string','const':'0.3'},'assisted_sales_share':{'type':'string','const':'0.7'},'allocation_interpretation':enum('unresolved','marketing_decay_only','whole_pool_decay'),'age_anchor':enum('unresolved','first_paid_effective_start'),'service_lineage_rule':enum('unresolved','sticky_assisted_share','transaction_only_share'),'year3_assisted_marketing_rule':enum('unresolved','zero_unless_continuous_auto','approved_custom_rule'),'pool_policy_version':string(maxlen=80),'recognition_policy_version':string(maxlen=80),'rounding_mode':enum('ROUND_HALF_UP','ROUND_HALF_EVEN'),'rounding_scale':{'type':'integer','minimum':0,'maximum':6},'notes':string(maxlen=4000)},['policy_code','effective_from','base_pool_rate','marketing_year_1','marketing_year_2','marketing_year_3_auto','assisted_marketing_share','assisted_sales_share','allocation_interpretation','age_anchor','service_lineage_rule','year3_assisted_marketing_rule','pool_policy_version','recognition_policy_version','rounding_mode','rounding_scale'])
+for name in ('CatalogDisplayRights','CatalogPauseScope','CatalogTreatmentPlan','CatalogServiceExclusion','CatalogNonResumableService','CatalogReviewDetails','PortfolioServiceImpact',
+ 'PortfolioResumeReadiness','PortfolioResumeRiskConfirmation','PortfolioResumeRequest','PortfolioResumeReceipt','PortfolioDescriptionRevisionRequest','PortfolioSyncCheckResult'):S[name]=fresh(S[name])
+for name in ('PortfolioCatalogRecord','PortfolioCatalogReviewRequest'):
+ S[name]['properties']={k:v if k in {**catalog_record,'id':0,'tenant_id':0,'version':0,'created_at':0,'updated_at':0,'allowed_actions':0} else fresh(v) for k,v in S[name]['properties'].items()}
 resource('CommissionPolicy',{'policy_code':string(maxlen=80),'state':enum('draft','proposed','approved','retired'),'effective_from':T,'effective_until':nullable(T),'base_pool_rate':nullable({'type':'string','pattern':r'^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$'}),'allocation_interpretation':enum('unresolved','marketing_decay_only','whole_pool_decay'),'age_anchor':enum('unresolved','first_paid_effective_start'),'service_lineage_rule':enum('unresolved','sticky_assisted_share','transaction_only_share'),'year3_assisted_marketing_rule':enum('unresolved','zero_unless_continuous_auto','approved_custom_rule'),'full_policy_asset_id':U,'policy_sha256':SHA,'approved_by':nullable(U),'approved_at':nullable(T),'unresolved_parameters':arr(string(maxlen=80),0,30)})
 add('PolicyApprovalRequest',{'decision':enum('approve','reject'),'policy_sha256':SHA,'approved_base_pool_rate':{'type':'string','pattern':r'^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$'},'parameter_decision_evidence_asset_id':U,'effective_from':T,'reason_code':string(maxlen=80)})
 add('CommissionRunRequest',{'policy_id':U,'period_start':D,'period_end':D,'revenue_cutoff_at':T,'recognition_ids':arr(U,0,10000),'assumption_overrides_asset_id':nullable(U)},['policy_id','period_start','period_end','revenue_cutoff_at'])
@@ -913,7 +1046,7 @@ PEOPLE_FIELDS = {
     'qualification':obj({'credential_id':U,'valid_until':T}),
     'training':obj({'course_code':string(maxlen=80),'valid_until':T}),
     'grant':obj(PEOPLE_SCOPE,['role','purpose','classification','valid_until']),
-    'revoke':obj({'role':PEOPLE_ROLE}),
+    'revoke':obj({'role':PEOPLE_ROLE,'resource_id':nullable(U)},['role']),
     'delegate':obj({**PEOPLE_SCOPE,'delegator_id':U},['role','delegator_id','purpose','classification','valid_until']),
     'review':obj({'review_due_at':T}),
     'trade_declaration':obj({'period':PEOPLE_MONTH,'instruments':arr(PEOPLE_SYMBOL,0,100)}),
@@ -923,7 +1056,13 @@ PEOPLE_FIELDS = {
 S['PeopleChangeRequest']={'oneOf':[obj({'kind':enum(kind),'details':details,'effective_at':T,'reason':PEOPLE_REASON,'evidence_id':U})
     for kind,details in PEOPLE_FIELDS.items()]}
 add('PeopleChangeDecision',{'decision':enum('approve','return'),'reason':PEOPLE_REASON})
-add('PeoplePolicy',{'status':enum('TBD'),'mode':enum('synthetic'),'version':string(maxlen=80),'pending_company_decisions':arr(string(maxlen=160),0,20)})
+add('PeopleAccessRule',{'role':PEOPLE_ROLE,'purpose':string(maxlen=80),
+    'classification':enum('internal','customer_confidential','research_confidential','aml_restricted'),
+    'resource':string(maxlen=80),'max_seconds':POS,'delegable':B})
+add('PeoplePolicy',{'status':enum('TBD'),'mode':enum('synthetic'),'version':string(maxlen=80),
+    'pending_company_decisions':arr(string(maxlen=160),0,20),
+    'access_rules':arr(ref('PeopleAccessRule'),0,200)},
+    ['status','mode','version','pending_company_decisions'])
 add('PeopleStaff',{'staff_id':U,'name':string(maxlen=160),'employment':enum('active','departed','unknown'),
     'roles':arr(string(maxlen=80),0,100),'revision':POS,'qualification_required':B,'review_due_at':nullable(T)})
 add('PeopleStaffList',{'items':arr(ref('PeopleStaff'),0,10000),'policy':ref('PeoplePolicy')})
@@ -932,7 +1071,9 @@ add('PeopleChange',{'id':U,'staff_id':U,'kind':enum(*PEOPLE_FIELDS),'revision':P
     'details':{'anyOf':list(PEOPLE_FIELDS.values())},'reason':PEOPLE_REASON,'evidence_id':U,
     'decision_reason':nullable(PEOPLE_REASON),'policy_version':string(maxlen=80)})
 add('PeopleStaffDetail',{'staff':ref('PeopleStaff'),'history':arr(ref('PeopleChange'),0,10000),'policy':ref('PeoplePolicy'),
-    'allowed_changes':arr(enum(*PEOPLE_FIELDS),0,12),'can_review':B})
+    'allowed_changes':arr(enum(*PEOPLE_FIELDS),0,12),'can_review':B,
+    'effective_access':arr(U,0,10000),'active_conflict_count':{'type':'integer','minimum':0},'disclosures_redacted':B},
+    ['staff','history','policy','allowed_changes','can_review'])
 S['PeopleWorkCommand']={'oneOf':[
     obj({'action':enum('recuse'),'reason':PEOPLE_REASON,'evidence_id':U}),
     obj({'action':enum('assign'),'assignee_id':U,'reason':PEOPLE_REASON,'evidence_id':U}),
@@ -941,7 +1082,8 @@ add('PeopleWorkAction',{'action':enum('recuse','assign'),'actor_id':U,'at':T,'re
     'previous_assignee_id':nullable(U),'assignee_id':nullable(U),'revision':POS})
 add('PeopleWorkItem',{'tenant_id':U,'report_version_id':U,'title':string(maxlen=300),'instruments':arr(string(maxlen=160),0,100),
     'revision':POS,'assignee_id':nullable(U),'state':enum('draft','in_review','changes_requested','ready_to_sign','signature_pending','signed','superseded','withdrawn','expired'),'expires_at':T,
-    'signing_block':nullable(string(maxlen=100)),'allowed_actions':arr(enum('recuse','assign'),0,2),
+    'signing_block':nullable(string(maxlen=100)),'assignee_signing_block':nullable(string(maxlen=100)),
+    'allowed_actions':arr(enum('recuse','assign'),0,2),
     'eligible_assignees':arr(obj({'staff_id':U,'name':string(maxlen=160)}),0,10000),'history':arr(ref('PeopleWorkAction'),0,10000)})
 add('PeopleWorkList',{'items':arr(ref('PeopleWorkItem'),0,10000),'policy':ref('PeoplePolicy')})
 # UX4-FINANCE uses the existing M14 command and M12 adjustment authority.
@@ -1606,6 +1748,8 @@ for row in OPS:
   d['requestBody']={'required':True,'content':{'application/json':{'schema':ref(row['request'])}}}
   d['responses'][str(row['status'])]['headers']['Idempotency-Replayed']={'schema':B}
  paths.setdefault(row['path'],{})[method]=d
+filing_responses=paths['/aml/cases/{aml_case_id}/filing']['post']['responses']
+filing_responses['202']={**filing_responses['200'],'description':'提交意圖已保存，尚無原回執。以原鍵查原，不得另送'}
 for row in OPS:
  for key in ['request','response']:
   if row[key] and row[key] not in S: raise ValueError((row['operation_id'],row[key]))
@@ -1638,13 +1782,24 @@ evt(matching_event,'M03','','portfolio_matching',{
 },'customer_confidential','UC-03 匹配操作與自動重評紀錄。不得據此取得交接資料或啟用訂閱。')
 evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。',optional_fields=('screening_id',))
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
+evt('application.information_requested','M04','','information_request',{'information_request_id':U,'clearance_id':U,'application_id':U,'requested_items':{**AML_ITEMS,'minItems':1},'due_at':T},'customer_confidential','對客中性補證要求，只含項目代碼與期限。申請端與 LegendFlow 尚未接線，因此沒有 consumer。')
 evt('research.candidate_received','M05','M05','research_candidate',{'candidate_id':U,'external_event_id':U,'artifact_content_sha256':SHA,'origin':enum('persona_autonomous','analyst_initiated')},'research_confidential')
 evt('research.candidate_validated','M05','M06','research_candidate',{'candidate_id':U,'review_case_id':U,'artifact_content_sha256':SHA,'validation_result':enum('accepted','quarantined','rejected')},'research_confidential')
 evt('decision.case_changed','M05','','decision_case',{'decision_case_id':U,'action':enum('receive','quarantine',*DECISION_ACTIONS),'state':DECISION_STATE,'actor_role':enum('pantheon_adapter','analyst','research_supervisor'),'conflict_pending':B},'research_confidential','M05 Decision Inbox 的原子案例、角色歷程與 outbox 事實；不含會員或持倉資料。')
 evt('portfolio.catalog_snapshot_received','M05','M05','portfolio_catalog',{'portfolio_catalog_id':U,'portfolio_ref':string(maxlen=256),'snapshot_version':POS,'integrity_codes':arr(string(maxlen=100),0,30)},'research_confidential','Pantheon模型組合來源快照已保存；不代表對客上架。')
 evt('portfolio.catalog_quarantined','M05','M05','portfolio_catalog',{'portfolio_catalog_id':U,'portfolio_ref':string(maxlen=256),'snapshot_version':POS,'integrity_codes':arr(string(maxlen=100),1,30)},'research_confidential','來源或績效驗證失敗的型錄快照隔離，禁止對客交付。')
-for event_name in ('portfolio.catalog_product_verified','portfolio.catalog_research_verified','portfolio.catalog_approved','portfolio.catalog_changes_requested','portfolio.catalog_paused'):
- evt(event_name,'M05','M05','portfolio_catalog',{'portfolio_catalog_id':U,'portfolio_ref':string(maxlen=256),'snapshot_version':POS,'listing_state':enum('pending_research','pending_compliance','approved','changes_requested','paused'),'reason_code':string(maxlen=80)},'research_confidential','型錄上架狀態的可稽核轉換；客戶讀取只接受 approved。')
+catalog_event={'portfolio_catalog_id':U,'portfolio_ref':string(maxlen=256),'snapshot_version':POS}
+catalog_listing_event={**catalog_event,'listing_state':enum('pending_research','pending_compliance','approved','changes_requested','paused'),'reason_code':string(maxlen=80)}
+for event_name in ('portfolio.catalog_product_verified','portfolio.catalog_research_verified','portfolio.catalog_changes_requested'):
+ evt(event_name,'M05','M05','portfolio_catalog',catalog_listing_event,'research_confidential','型錄上架狀態的可稽核轉換；客戶讀取只接受 approved。')
+evt('portfolio.catalog_approved','M05','M05','portfolio_catalog',{**catalog_listing_event,'review_id':U,'effective_at':T},'research_confidential','型錄版本核定與生效時間；不代表對外目錄已同步，也不取代每次建議的分析師確認。',optional_fields=('review_id','effective_at'))
+evt('portfolio.catalog_paused','M05','M05','portfolio_catalog',{**catalog_listing_event,'review_id':U,'pause_scope':obj({'new_subscriptions':enum('pause','stop'),'existing_services':CATALOG_EXISTING}),'affected_service_refs':nullable(CATALOG_REFS)},'research_confidential','模型限制生效，新訂閱與既有服務分開；受影響服務為 null 表示當下未查證。',optional_fields=('review_id','pause_scope','affected_service_refs'))
+evt('portfolio.catalog_resumed','M05','M05','portfolio_catalog',{**catalog_listing_event,'listing_state':enum('approved','pending_product','pending_research','pending_compliance'),'source_snapshot_sha256':SHA,'resume_review_id':U,'effective_at':T,**catalog_resume,
+ # Event schemas stand alone and cannot point into the OpenAPI document.
+ 'resume_scope':S['CatalogResumeScope'],'non_resumable_services':arr(S['CatalogNonResumableService'],0,500),'retained_existing_services':CATALOG_EXISTING},'research_confidential','暫停解除的範圍、排除名單與生效時間，未到 effective_at 不得提前恢復；不補發過時訊號，不重啟已終止服務。',optional_fields=('retained_existing_services',))
+evt('portfolio.catalog_description_revised','M05','M05','portfolio_catalog',{**catalog_event,'description_revision':{'type':'integer','minimum':2},'base_portfolio_catalog_id':U,'reason_code':string(maxlen=80),'evidence_ref':string()},'research_confidential','同一來源快照另存說明新版並重新送審；原版保留。')
+evt('portfolio.catalog_reassessment_required','M05','M03','portfolio_catalog',{**catalog_event,'review_id':U,'changed_fields':arr(string(maxlen=100),1,20),'previous_risk_level':enum('low','moderate','high','very_high'),'risk_level':enum('low','moderate','high','very_high'),'effective_at':T,'existing_services':CATALOG_EXISTING,'pending_applications':enum('reassess','hold'),'service_impact_sha256':SHA,'affected_service_refs':CATALOG_REFS,'affected_application_refs':CATALOG_REFS},'research_confidential','重大變更核定後交 UC-03 的受影響服務引用；只含已查證對象，純說明修正不發出。')
+evt('portfolio.catalog_sync_recorded','M05','M05','portfolio_catalog',{**catalog_event,'sync_key':U,'target':enum('published','withdrawn'),'result':enum('accepted','rejected'),'receipt_ref':string()},'research_confidential','對外目錄對同一筆上架決定的回執。')
 evt('review.revision_requested','M06','M06','review_case',{'review_case_id':U,'revision_id':U,'conversation_id':U,'base_content_sha256':SHA},'research_confidential')
 evt('review.revision_received','M06','M07','review_case',{'review_case_id':U,'revision_id':U,'candidate_id':U,'result_content_sha256':SHA,'stale':B},'research_confidential')
 evt('report.version_frozen','M07','M07','report_version',{'report_version_id':U,'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'review_decision_ids':arr(U,1,10)},'research_confidential')

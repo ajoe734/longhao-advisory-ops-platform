@@ -789,6 +789,23 @@
   },
   {
     "module": "M04",
+    "method": "get",
+    "path": "/aml/screenings",
+    "operation_id": "list_aml_screenings",
+    "request": null,
+    "response": "AmlScreeningList",
+    "summary": "查詢未完成的檢核，或指定申請的完整檢核歷程",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M04",
     "method": "post",
     "path": "/webhooks/aml-screenings",
     "operation_id": "receive_aml_screening",
@@ -900,9 +917,60 @@
     "operation_id": "add_aml_case_action",
     "request": "AmlActionRequest",
     "response": "AmlCase",
-    "summary": "要求 EDD、補件或向主管升級",
+    "summary": "要求 EDD、補件、向主管升級、建立關聯複核或受限結案",
     "roles": [
       "aml_officer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M04",
+    "method": "get",
+    "path": "/aml/filings",
+    "operation_id": "list_aml_filings",
+    "request": null,
+    "response": "AmlFilingWorkList",
+    "summary": "受限申報跨案工作清單",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M04",
+    "method": "get",
+    "path": "/aml/cases/{aml_case_id}/filing",
+    "operation_id": "get_aml_filing",
+    "request": null,
+    "response": "AmlFilingHistory",
+    "summary": "讀取受限申報版本、核決與原回執",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M04",
+    "method": "post",
+    "path": "/aml/cases/{aml_case_id}/filing",
+    "operation_id": "command_aml_filing",
+    "request": "AmlFilingCommand",
+    "response": "AmlFilingResult",
+    "summary": "受限申報建稿、核決、提交與補正，或決定不申報",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor"
     ],
     "auth": "staff",
     "status": 200,
@@ -1104,6 +1172,112 @@
     "request": "PortfolioCatalogReviewRequest",
     "response": "PortfolioCatalogRecord",
     "summary": "產品、研究與法遵依序核對、退修、核准或暫停上架",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios/{portfolio_id}/service-impact",
+    "operation_id": "preview_service_impact",
+    "request": null,
+    "response": "PortfolioServiceImpact",
+    "summary": "核定或限制前查詢受影響的有效服務、待簽申辦、待交付與已終止服務",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios/{portfolio_id}/resume-readiness",
+    "operation_id": "check_resume_readiness",
+    "request": null,
+    "response": "PortfolioResumeReadiness",
+    "summary": "列出暫停模型尚未滿足的恢復條件",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/resume-risk-confirmations",
+    "operation_id": "confirm_resume_risk",
+    "request": "PortfolioResumeRiskConfirmation",
+    "response": "PortfolioCatalogRecord",
+    "summary": "研究主管記錄暫停後的風險確認，模型仍維持暫停",
+    "roles": [
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/resumes",
+    "operation_id": "resume_portfolio_catalog",
+    "request": "PortfolioResumeRequest",
+    "response": "PortfolioResumeReceipt",
+    "summary": "條件齊備時依範圍恢復暫停模型，不補發過時訊號",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/description-revisions",
+    "operation_id": "revise_portfolio_catalog_description",
+    "request": "PortfolioDescriptionRevisionRequest",
+    "response": "PortfolioCatalogRecord",
+    "summary": "以同一來源快照另存對客說明新版，原版與退修理由保留",
+    "roles": [
+      "product_operator"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/sync-checks",
+    "operation_id": "check_portfolio_catalog_sync",
+    "request": "PortfolioSyncCheckRequest",
+    "response": "PortfolioSyncCheckResult",
+    "summary": "以原上架決定查詢對外目錄同步結果，不重送核定",
     "roles": [
       "product_operator",
       "research_supervisor",
