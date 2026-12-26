@@ -31,9 +31,10 @@ def test_assign_via_controller_sets_etag_and_replay_header(m11, supervisor):
     service = m11["service"]
     seed_policy(service, supervisor, supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER, CONTRACT, starts_at=NOW, ends_at=NOW + timedelta(days=365))
+    m11["clock"].advance(seconds=1)
     pool_version = current_version(m11, CUSTOMER)
     controller = M11Controller(service)
-    body = {"salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "assignment"}
+    body = {"salesperson_id": SALES_A, "effective_from": wire_time(m11["clock"]()), "reason_code": "assignment"}
     headers = {"Idempotency-Key": "controller-assign-001", "If-Match": f'"{pool_version}"'}
 
     response = controller.handle(
@@ -108,9 +109,10 @@ def test_idempotency_replay_keeps_the_original_etag(m11, supervisor):
     service = m11["service"]
     seed_policy(service, supervisor, supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER, CONTRACT, starts_at=NOW, ends_at=NOW + timedelta(days=365))
+    m11["clock"].advance(seconds=1)
     pool_version = current_version(m11, CUSTOMER)
     controller = M11Controller(service)
-    body = {"salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "assignment"}
+    body = {"salesperson_id": SALES_A, "effective_from": wire_time(m11["clock"]()), "reason_code": "assignment"}
     headers = {"Idempotency-Key": "replay-etag-001", "If-Match": f'"{pool_version}"'}
 
     first = controller.handle("assign_maintenance_owner", supervisor, body=body, path={"customer_id": CUSTOMER}, headers=headers)
