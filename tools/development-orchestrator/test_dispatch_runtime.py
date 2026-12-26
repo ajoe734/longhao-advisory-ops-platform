@@ -22,13 +22,11 @@ def _ago_iso(**delta) -> str:
 
 
 
-class FailedEvidenceDispatchTests(FailedEvidenceBoard, unittest.TestCase):
+class FailedEvidenceDispatchBoard(FailedEvidenceBoard):
     """Exercise the real queue, admission, worktree and receipts, without launching a provider."""
 
     def setUp(self):
         super().setUp()
-        self.call("blocker", "Await assessment", "Codex2")
-        self.request(actor="Supervisor")
         self.state = {"workers": {}}
         adapter = mock.patch.object(supervisor, "build_adapter")
         self.deliver = adapter.start().return_value.deliver
@@ -47,6 +45,65 @@ class FailedEvidenceDispatchTests(FailedEvidenceBoard, unittest.TestCase):
 
     def process(self):
         return supervisor.process_queue(self.config, self.state, {})
+
+    def dispatch_env(self, run_id, *, evidence=True):
+        self.deliver.return_value.run_id = run_id
+        self.assertTrue(self.dispatch())
+        self.assertTrue(self.process())
+        metadata = self.deliver.call_args.args[0].metadata
+        self.assertEqual(metadata.get("dispatch_access"), "evidence_only" if evidence else None)
+        env = {}
+        apply_worker_unit_env(env, self.config, run_id, metadata)
+        return env
+
+
+class FailedEvidenceRecoveryTests(FailedEvidenceDispatchBoard, unittest.TestCase):
+    def test_same_sha_success_requires_a_fresh_ordinary_approval_worker(self):
+        self.request(actor="Supervisor")
+        old = self.dispatch_env("r1")
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.assertEqual(self.task()["status"], "review")
+        self.assertNotIn("acceptance_review_request", self.task())
+        self.call("approve", "Stale approval", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
+        self.call("reopen", "Stale return", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        fresh = self.dispatch_env("r2", evidence=False)
+        self.call("approve", "Fresh approval", actor="Codex2", REVIEWED_SHA=self.sha, **fresh)
+        self.assertEqual(self.task()["status"], "integrating")
+        self.assertEqual(self.task()["reviewed_sha"], self.sha)
+        self.assertNotIn("r1", self.task()["worker_outcomes"])
+
+
+class FailedEvidenceDispatchTests(FailedEvidenceDispatchBoard, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.call("blocker", "Await assessment", "Codex2")
+        self.request(actor="Supervisor")
+
+    def test_same_sha_success_cannot_let_the_evidence_worker_reopen_the_blocker(self):
+        old = self.dispatch_env("r1")
+        blockers = self.board()["blockers"]
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.assertNotIn("acceptance_review_request", self.task())
+        self.call("reopen", "Stale return", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
+        self.assertEqual(self.task()["status"], "blocked")
+        self.assertEqual(self.board()["blockers"], blockers)
+        self.assertIsNone(self.decision())
+
+    def test_worker_cannot_consume_a_replacement_request_with_its_new_snapshot_and_id(self):
+        old = self.dispatch_env("r1")
+        self.snapshot["ci_run_url"] = "https://github.com/example/project/actions/runs/10/job/11"
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CI_RUN_URL": self.snapshot["ci_run_url"]})
+        self.request(actor="Supervisor")
+        current = self.task()["acceptance_review_request"]
+        args = ("decline-acceptance-review", current["request_id"], "Assessment")
+        snapshot = json.dumps(self.snapshot)
+        self.call(*args, actor="Codex2", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot, reject=True, **old)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.restart()
+        fresh = self.dispatch_env("r2")
+        self.call(*args, actor="Codex2", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=snapshot, **fresh)
+        self.assertEqual(self.task()["acceptance_review_request"]["resolved_run_id"], "r2")
 
     def test_changed_failed_job_rejects_queued_work_across_restart(self):
         self.assertTrue(self.dispatch())
