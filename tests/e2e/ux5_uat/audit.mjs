@@ -319,13 +319,16 @@ async function audit(page, trace, check, actors, followUp = false) {
 
 async function fieldwork(page, check, { enter, exchange, base, workspace, version, refresh, actors, scope }) {
   const tab = id => workspace.getByRole("tab", { name: id }).click();
-  async function send(label, path, status, prior, payload) {
+  async function fill(label, payload) {
     const target = form(page, label);
     for (const [name, value] of Object.entries(payload)) {
       const control = target.locator(`[name="${name}"]`);
       if (await control.evaluate(el => el.tagName) === "SELECT") await control.selectOption(value);
       else await control.fill(value);
     }
+  }
+  async function send(label, path, status, prior, payload) {
+    await fill(label, payload);
     return exchange(label, base + path, () => button(target, label).click(), status, prior);
   }
   const capture = async (name, target) => {
@@ -341,6 +344,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   await enter(supervisor);
   await form(page, "核定調閱申請").waitFor();
   assert.equal(await workspace.getByRole("tab").count(), 0);
+  assert.equal(await button(workspace, "新增稽核計畫").count(), 0);
   await capture("supervisor", form(page, "核定調閱申請"));
   const decision = await send("核定調閱申請", `/access-requests/${pending.id}/decision`, 200, 3,
     { decision: "approve", note: "限本次查核" });
@@ -353,14 +357,6 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   await tab("S20.2");
   const paper = { title: "查核原件", procedure: "比對原始簽署", conclusion: "缺原件，無法確認",
     missing_kind: "signature", requested_owner_id: actors[owner].actor_id };
-  const fillPaper = async () => {
-    const target = form(page, "新增底稿");
-    for (const [name, value] of Object.entries(paper)) {
-      const control = target.locator(`[name="${name}"]`);
-      if (name === "requested_owner_id") await control.selectOption(value);
-      else await control.fill(value);
-    }
-  };
   // Lose only the response after the real commit. Read back, then replay the
   // original version, key and bytes through the form and check for duplicates.
   check.stage = "unknown";
@@ -368,12 +364,13 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   let lost;
   await page.route(url, async route => {
     const req = route.request();
+    if (req.method() !== "POST") return route.abort();
     const result = await route.fetch({ maxRedirects: 0 });
     lost = { status: result.status(), body: await result.json(), key: req.headers()["idempotency-key"],
       data: req.postDataJSON() };
     await route.abort("failed");
   }, { times: 1 });
-  await fillPaper();
+  await fill("新增底稿", paper);
   await button(workspace, "新增底稿").click();
   const unknown = workspace.locator('[data-state="unknown"]');
   await unknown.waitFor();
@@ -384,7 +381,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   assert.equal(restored.body.workpapers.length, 1);
   await version(5);
   await tab("S20.2");
-  await fillPaper();
+  await fill("新增底稿", paper);
   const replay = await exchange("replay", base + "/workpapers", () => button(workspace, "新增底稿").click(), 201, 4);
   assert.equal(replay.headers["idempotency-key"], lost.key);
   assert.deepEqual(replay.request, lost.data);
@@ -392,7 +389,8 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   assert.deepEqual(replay.body.workpapers, restored.body.workpapers);
   const paperId = replay.body.workpapers[0].id;
   await unknown.waitFor({ state: "detached" });
-  await capture("recovered", workspace.getByText("已核對原請求回執", { exact: false }));
+  await workspace.getByText("已核對原請求回執", { exact: false }).waitFor();
+  await capture("recovered", workspace.getByText("S20.2：原證據缺失", { exact: true }));
 
   await enter(owner);
   await capture("reply", form(page, "回覆底稿"));
@@ -485,10 +483,16 @@ async function main() {
           const extra = { width, steps: [], screenshots: {} };
           try {
             await audit(page, trace, extra, actors, true);
+            assert.ok(!unhealthy);
             extra.result = "PASS";
           } finally {
-            if (!extra.result) check.stage = extra.stage ?? "fieldwork";
-            writeFileSync(join(output, "audit-fieldwork.json"), JSON.stringify({ binding, entry, ...extra }, null, 2));
+            if (!extra.result) {
+              check.stage = extra.stage ?? "fieldwork";
+              extra.result = "FAIL";
+            }
+            // Hosted CI retains audit.log and audit-*.png. Keep the closed S20.1
+            // receipt schema intact and emit only non-secret supplemental evidence.
+            console.log("UC-20-B/C", JSON.stringify({ sha: binding.product_sha, run: binding.run_id, ...extra }));
           }
         }
         assert.ok(!unhealthy);

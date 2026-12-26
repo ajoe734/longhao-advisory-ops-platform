@@ -294,6 +294,7 @@ test("single role landing pages follow source permissions", async t => {
     change(".identity select", role);
     await until(() => find(".identity select").value === role);
     assert.ok(visible(path), role);
+    assert.equal(visible("/audit/evidence"), ["control_remediation_owner", "compliance_supervisor"].includes(role), role);
     assert.equal(visible("/catalog"), ["product_operator", "compliance_supervisor"].includes(role), role);
     assert.equal(visible("/aml/cases"), false);
     assert.equal(visible("/research/candidates"), ["analyst", "analyst_reviewer"].includes(role));
