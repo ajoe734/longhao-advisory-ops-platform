@@ -15,6 +15,7 @@ from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
 from .composition import compose_recovery
+from .drill_http import create_drill_router
 from .privacy_http import create_privacy_router
 from .security_incident_http import create_security_incident_router
 from .service import RecoveryWorkbench
@@ -23,7 +24,7 @@ from .vendor_http import create_vendor_router
 
 
 # The platform middleware excludes this entire namespace from synthetic worker
-# ticks. All four workbenches must be safe even on a denied or replayed POST.
+# ticks. All five workbenches must be safe even on a denied or replayed POST.
 RECOVERY_PATH = "/operations"
 PROVIDER_RECOVERY_PATH = f"{RECOVERY_PATH}/recovery"
 STATUSES = frozenset({"waiting", "unknown", "failed", "succeeded", "closed"})
@@ -32,13 +33,16 @@ STATUSES = frozenset({"waiting", "unknown", "failed", "succeeded", "closed"})
 class ActionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["query_original", "handoff"]
+    action: Literal["query_original", "handoff", "propose_plan", "approve_plan", "close"]
     reason: Literal["callback_evidence_required", "provider_confirmation_required", "domain_follow_up"] | None = None
+    plan: Literal["attach_receipt", "replay_event", "repair_data", "manual_resolution"] | None = None
+    root_cause: Literal["provider_timeout", "callback_lost", "data_mismatch", "operator_error", "undetermined"] | None = None
+    follow_up: Literal["none", "provider_improvement", "control_fix", "data_repair", "investigation"] | None = None
 
 
 def _kind(value: str | None, *, required: bool = True) -> str | None:
     if value not in READ_ROLES and (required or value is not None):
-        raise PlatformError(422, "RECOVERY_KIND_INVALID", "請選擇簽章、投遞或退款。")
+        raise PlatformError(422, "RECOVERY_KIND_INVALID", "請選擇簽章、投遞、付款或退款。")
     return value
 
 
@@ -87,6 +91,7 @@ def create_router(runtime, world: SyntheticWorld | None) -> APIRouter:
     router.include_router(create_security_incident_router(issuer, services.incidents))
     router.include_router(create_privacy_router(issuer, services.privacy))
     router.include_router(create_vendor_router(issuer, services.vendors))
+    router.include_router(create_drill_router(issuer, services.drills))
     return router
 
 
@@ -129,6 +134,7 @@ def _provider_router(runtime, workbench: RecoveryWorkbench) -> APIRouter:
             raise PlatformError(422, "RECOVERY_REASON_INVALID", "交接操作需選擇原因。")
         value, replayed = workbench.act(
             actor, kind, _id(original_id), body.action, body.reason, version, key, request.state.correlation_id,
+            plan=body.plan, root_cause=body.root_cause, follow_up=body.follow_up,
         )
         return JSONResponse(value, headers={
             "ETag": f'"{value["version"]}"', "Idempotency-Replayed": str(replayed).lower(),

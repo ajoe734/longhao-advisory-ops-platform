@@ -50,6 +50,8 @@ async function mount(t, respond) {
   window.fetch = async (url, init = {}) => {
     if (url === "/health/ready") return Response.json({ status: "ready" });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
+    // The left queue has its own cases in ux5-governance-queues.test.mjs.
+    if (/^\/api\/v1\/operations\/[a-z-]+$/.test(url)) return Response.json({ items: [], unreadable: 0 });
     if (url.startsWith("/api/v1/operations/recovery?")) {
       return Response.json({ items: [], next_after: null, counts: { waiting: 0, unknown: 0, succeeded: 0, failed: 0 } });
     }
@@ -116,12 +118,12 @@ from test_ux5_vendor_http import Case, Http, catalog, BEGIN, CHECK
 
 config = PlatformConfig(environment="test")
 with TemporaryDirectory() as tmp:
-    proposed = catalog.__wrapped__(Path(tmp))
+    official = catalog.__wrapped__(Path(tmp))
     for line in sys.stdin:
         args = json.loads(line)
         if "start" in args:
             mode = args["start"]
-            case = Case(EventCatalog.load(config.event_registry_path) if mode == "official" else proposed)
+            case = Case(EventCatalog([]) if mode == "missing-event" else official)
             h = Http(case)
             client = TestClient(create_app(PlatformRuntime.bootstrap(config, discover_modules=False))) if mode == "shared" else h.client
             p = case.provider
@@ -659,8 +661,8 @@ for (const late of ["GET", "eligible", "POST"]) {
   });
 }
 
-test("official event catalog rolls back the command and never enters receipt recovery", async t => {
-  const ui = await scenario(t, "official");
+test("missing event contract rolls back the command and never enters receipt recovery", async t => {
+  const ui = await scenario(t, "missing-event");
   await ui.query();
   await ui.click("送審供應商方案");
   await ui.alert("事件契約尚未登錄");
