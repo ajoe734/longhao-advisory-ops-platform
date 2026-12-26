@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -75,6 +76,29 @@ HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 ROLE_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
+NON_DOM_CHECK_RE = re.compile(
+    r"^(?:api_only_|http_status$|status_code$|(?:GET|POST|PUT|PATCH|DELETE)\s+/|query:)",
+    re.IGNORECASE,
+)
+PLACEHOLDER_VALUES = frozenset({"seeded", "placeholder", "unknown", "n/a", "tbd", "todo"})
+VALID_SYNTHETIC_ROLES: frozenset[str] = frozenset((
+    "accounting-adapter", "aml-adapter", "aml-officer", "aml-officer-2", "aml-supervisor",
+    "analyst", "analyst-2", "analyst-reviewer", "analyst-signer",
+    "audit-finance-owner", "audit-reviewer", "audit-service-owner",
+    "cms-operator", "cms-supervisor", "commission-approver", "commission-operator",
+    "company-acceptor", "compliance-reviewer", "compliance-supervisor",
+    "contract-operator", "contract-supervisor", "delivery-operator", "delivery-supervisor",
+    "entitlement-service", "finance-checker", "finance-operator",
+    "hr-maker-checker", "hr-operator", "hr-supervisor", "internal-auditor", "kyc-reviewer",
+    "legendflow-adapter", "marketing", "member-a", "member-b",
+    "member-portfolio-advisor", "member-portfolio-advisor-2", "member-portfolio-supervisor",
+    "ownership-service", "pantheon-adapter", "payment-adapter", "payroll-adapter", "payroll-operator",
+    "platform-admin", "product-operator", "refund-service", "research-intake-service",
+    "research-supervisor", "sales", "sales-2", "sales-supervisor", "sales-supervisor-2",
+    "servant-adapter", "service-agent", "service-agent-2", "service-messaging-adapter",
+    "service-response-service", "service-supervisor", "signature-adapter",
+    "suitability-authorizer", "suitability-reviewer", "worker",
+))
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COVERAGE_PATH = REPO_ROOT / "tests/e2e/ux4_uat/windows/coverage.json"
@@ -196,14 +220,349 @@ def _has_original_version(original_ids: dict[str, object]) -> bool:
     return False
 
 
+def _contains_placeholder(value: object) -> str | None:
+    if isinstance(value, str):
+        if value.strip().lower() in PLACEHOLDER_VALUES:
+            return value
+        return None
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and (
+                k == "version" or k.endswith("_version") or k.endswith("_version_number")
+                or k.endswith("_id")
+            ):
+                hit = _contains_placeholder(v)
+                if hit is not None:
+                    return f"{k}={hit!r}"
+    elif isinstance(value, list):
+        for elem in value:
+            hit = _contains_placeholder(elem)
+            if hit is not None:
+                return hit
+    return None
+
+
 def _has_visible_assertion(assertions: list[dict[str, object]]) -> bool:
     return any(
         isinstance(a.get("check"), str)
         and a["check"].strip() != ""
-        and not a["check"].startswith("api_only_")
+        and not NON_DOM_CHECK_RE.match(a["check"].strip())
+        and a.get("kind", "dom") == "dom"
         and a.get("passed") is True
         for a in assertions
     )
+
+
+def _rule(
+    method: str,
+    path_pattern: str,
+    statuses: tuple[int, ...],
+    *,
+    if_match: bool = False,
+    expected: bool = False,
+) -> dict[str, object]:
+    return {
+        "method": method,
+        "path_re": re.compile(path_pattern),
+        "path_desc": path_pattern,
+        "statuses": statuses,
+        "if_match": if_match,
+        "expected": expected,
+    }
+
+
+def _build_item_contracts(
+    remaining_ids: tuple[str, ...],
+    manual_matrix: dict[str, dict[str, object]],
+) -> dict[str, dict[str, object]]:
+    # Base matrix binding for all 89 items
+    contracts: dict[str, dict[str, object]] = {}
+    for item_id in remaining_ids:
+        meta = manual_matrix[item_id]
+        contracts[item_id] = {
+            "frame": meta["frame"],
+            "role": meta["role"],
+            "start_ref": meta["start_ref"],
+            "required_roles": {meta["role"]},
+            "required_http": [],
+        }
+
+    # KPI (13 items)
+    for item_id in remaining_ids:
+        if item_id.startswith("KPI-"):
+            role = str(manual_matrix[item_id]["role"])
+            contracts[item_id]["required_roles"] = {role, "compliance-reviewer"}
+            contracts[item_id]["required_http"] = [
+                _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
+                _rule("GET", r"^/api/v1/analytics/metrics/[^/]+/records$", (200,)),
+                _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True),
+            ]
+
+    # Interactions (5 items)
+    contracts["midnight"]["required_http"] = [
+        _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
+        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,)),
+        _rule("GET", r"^/api/v1/finance/revenue-runs/[^/]+$", (200,)),
+    ]
+    contracts["keyboard"]["required_roles"] = {"service-agent", "delivery-operator"}
+    contracts["keyboard"]["required_http"] = [
+        _rule("GET", r"^/api/v1/work-items$", (200,)),
+        _rule("GET", r"^/api/v1/operations/recovery$", (200,)),
+    ]
+    contracts["forms"]["required_roles"] = {"suitability-reviewer", "finance-operator"}
+    contracts["forms"]["required_http"] = [
+        _rule("GET", r"^/api/v1/finance/payments/[^/]+/trace$", (200,)),
+    ]
+    contracts["handoff"]["required_roles"] = {"finance-operator", "finance-checker", "service-supervisor"}
+    contracts["handoff"]["required_http"] = [
+        _rule("GET", r"^/api/v1/finance/refunds/[^/]+/impact$", (200,)),
+        _rule("GET", r"^/api/v1/service-cases/[^/]+$", (200,)),
+    ]
+    contracts["receipts"]["required_roles"] = {"analyst", "service-agent", "delivery-operator", "internal-auditor"}
+    contracts["receipts"]["required_http"] = [
+        _rule("GET", r"^/api/v1/report-versions/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/publications$", (200,)),
+        _rule("GET", r"^/api/v1/deliveries$", (200,)),
+        _rule("GET", r"^/api/v1/audit/plans/[^/]+$", (200,)),
+    ]
+
+    # Flows (5 items)
+    contracts["flow-model"]["required_roles"] = {
+        "suitability-reviewer", "member-a", "research-supervisor",
+        "analyst", "service-agent", "delivery-operator", "cms-operator",
+    }
+    contracts["flow-model"]["required_http"] = [
+        _rule("GET", r"^/api/v1/subscriptions/applications/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/report-versions/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/publications$", (200,)),
+        _rule("GET", r"^/api/v1/deliveries$", (200,)),
+        _rule("GET", r"^/api/v1/customers/[^/]+$", (200,)),
+    ]
+    contracts["flow-standard"]["required_roles"] = {"cms-operator", "analyst-signer", "service-supervisor"}
+    contracts["flow-standard"]["required_http"] = [
+        _rule("GET", r"^/api/v1/customers/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/service-cases/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
+        _rule("GET", r"^/api/v1/analytics/metrics/service_cost_per_customer/records$", (200,)),
+    ]
+    contracts["flow-private"]["required_roles"] = {
+        "member-portfolio-advisor", "member-portfolio-supervisor",
+        "member-b", "member-a", "analyst", "delivery-operator",
+    }
+    contracts["flow-private"]["required_http"] = [
+        _rule("GET", r"^/api/v1/member-portfolio-workspaces/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/report-versions/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/deliveries$", (200,)),
+    ]
+    contracts["flow-sales"]["required_roles"] = {"sales-supervisor", "sales", "finance-operator"}
+    contracts["flow-sales"]["required_http"] = [
+        *(
+            _rule("GET", rf"^/api/v1/crm/sources/S0{i}$", (200,))
+            for i in range(1, 8)
+        ),
+        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,)),
+        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,)),
+    ]
+    contracts["flow-control"]["required_roles"] = {
+        "finance-operator", "finance-checker", "aml-officer",
+        "sales", "compliance-reviewer", "internal-auditor", "compliance-supervisor",
+    }
+    contracts["flow-control"]["required_http"] = [
+        _rule("GET", r"^/api/v1/finance/payments/[^/]+/trace$", (200,)),
+        _rule("GET", r"^/api/v1/finance/refunds/[^/]+/impact$", (200,)),
+        _rule("GET", r"^/api/v1/commissions/refunds/[^/]+/trace$", (200,)),
+        _rule("GET", r"^/api/v1/aml/cases$", (200,)),
+        _rule("GET", r"^/api/v1/audit/plans/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/operations/recovery$", (200,)),
+    ]
+
+    # Screens (21 items)
+    screen_http: dict[str, list[dict[str, object]]] = {
+        "F01": [_rule("GET", r"^/api/v1/work-items$", (200,))],
+        "F02": [_rule("GET", r"^/api/v1/.+$", (200,))],
+        "F03": [_rule("GET", r"^/api/v1/.+$", (200,))],
+        "F04": [_rule("GET", r"^/api/v1/.+$", (200,))],
+        "F05": [_rule("GET", r"^/api/v1/review-cases/[^/]+$", (200,))],
+        "F06": [_rule("GET", r"^/api/v1/crm/.+$", (200,))],
+        "F07": [_rule("GET", r"^/api/v1/crm/.+$", (200,))],
+        "F08": [_rule("GET", r"^/api/v1/finance/payments/[^/]+/trace$", (200,))],
+        "F09": [_rule("GET", r"^/api/v1/applications$", (403,), expected=True)],
+        "F10": [_rule("GET", r"^/api/v1/subscriptions/applications/[^/]+$", (200,))],
+        "F11": [_rule("GET", r"^/api/v1/deliveries$", (200,))],
+        "F12": [_rule("GET", r"^/api/v1/member-portfolio-workspaces/[^/]+$", (200,))],
+        "F13": [_rule("GET", r"^/api/v1/customers/[^/]+$", (200,))],
+        "F14": [_rule("GET", r"^/api/v1/service-cases(?:/.*)?$", (200,))],
+        "F15": [_rule("GET", r"^/api/v1/finance/payments/[^/]+/trace$", (200,))],
+        "F16": [_rule("GET", r"^/api/v1/aml/cases$", (200,))],
+        "F17": [_rule("GET", r"^/api/v1/compliance/policies$", (200,))],
+        "F18": [_rule("GET", r"^/api/v1/audit/plans/[^/]+$", (200,))],
+        "F19": [_rule("GET", r"^/api/v1/people/.+$", (200,))],
+        "F20": [
+            _rule("GET", r"^/api/v1/operations/recovery$", (200,)),
+            _rule("GET", r"^/api/v1/operations/recovery$", (403,), expected=True),
+        ],
+        "F21": [
+            _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
+            _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True),
+        ],
+    }
+    screen_roles: dict[str, set[str]] = {
+        "F09": {"sales", "member-a"},
+        "F16": {"aml-officer", "sales"},
+        "F20": {"delivery-operator", "member-a"},
+        "F21": {"finance-operator", "compliance-reviewer"},
+    }
+    for sid, rules in screen_http.items():
+        contracts[sid]["required_http"] = rules
+        if sid in screen_roles:
+            contracts[sid]["required_roles"] = screen_roles[sid]
+
+    # Cross (10 items)
+    contracts["X1"]["required_http"] = [_rule("GET", r"^/api/v1/deliveries$", (200,))]
+    contracts["X2"]["required_roles"] = {"member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"}
+    contracts["X2"]["required_http"] = [
+        _rule("POST", r"^/api/v1/member-portfolio-workspaces/[^/]+/authorization$", (200,), if_match=True),
+    ]
+    contracts["X3"]["required_http"] = [_rule("GET", r"^/api/v1/.+$", (200,))]
+    contracts["X4"]["required_roles"] = {"member-a", "contract-operator"}
+    contracts["X4"]["required_http"] = [
+        _rule("GET", r"^/api/v1/subscriptions/applications/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/contracts/[^/]+$", (200,)),
+    ]
+    contracts["X5"]["required_roles"] = {"analyst", "delivery-operator"}
+    contracts["X5"]["required_http"] = [_rule("GET", r"^/api/v1/deliveries$", (200,))]
+    contracts["X6"]["required_roles"] = {"compliance-reviewer", "analyst-reviewer"}
+    contracts["X6"]["required_http"] = [
+        _rule("POST", r"^/api/v1/operations/recovery/[^/]+/actions$", (404,), expected=True),
+        _rule("GET", r"^/api/v1/report-versions/[^/]+$", (404,), expected=True),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True),
+        _rule("GET", r"^/api/v1/analytics/metrics/unknown_resolution_time/records$", (200,)),
+    ]
+    contracts["X7"]["required_http"] = [_rule("GET", r"^/api/v1/deliveries$", (200,))]
+    contracts["X8"]["required_roles"] = {"finance-operator"}
+    contracts["X8"]["required_http"] = [
+        _rule("POST", r"^/api/v1/operations/recovery/[^/]+/actions$", (200,)),
+        _rule("GET", r"^/api/v1/finance/refunds/[^/]+/impact$", (200,)),
+    ]
+    contracts["X9"]["required_roles"] = {"aml-officer", "aml-supervisor", "sales"}
+    contracts["X9"]["required_http"] = [
+        _rule("GET", r"^/api/v1/aml/cases$", (200,)),
+        _rule("GET", r"^/api/v1/aml/cases/[^/]+$", (403, 404), expected=True),
+    ]
+    contracts["X10"]["required_roles"] = {"sales-supervisor", "sales-supervisor-2", "marketing"}
+    contracts["X10"]["required_http"] = [
+        _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match=True),
+        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,)),
+    ]
+
+    # UC-15..21 (35 items)
+    contracts["UC-15.entry"]["required_roles"] = {"finance-operator", "contract-operator"}
+    contracts["UC-15.entry"]["required_http"] = [
+        _rule("GET", r"^/api/v1/finance/payments/[^/]+/trace$", (200,)),
+        _rule("GET", r"^/api/v1/contracts/[^/]+$", (403,), expected=True),
+        _rule("GET", r"^/api/v1/contracts/[^/]+$", (200,)),
+    ]
+    contracts["UC-15.normal"]["required_http"] = [_rule("GET", r"^/api/v1/finance/payments/[^/]+/trace$", (200,))]
+    contracts["UC-15.exception"]["required_http"] = [_rule("GET", r"^/api/v1/finance/reconciliation-items(?:/.*)?$", (200,))]
+    contracts["UC-15.return"]["required_http"] = [_rule("POST", r"^/api/v1/finance/reconciliation-items/[^/]+/resolution$", (200,), if_match=True)]
+    contracts["UC-15.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/analytics/metrics$", (200,))]
+
+    contracts["UC-16.entry"]["required_http"] = [_rule("GET", r"^/api/v1/finance/payments/[^/]+/trace$", (200,))]
+    contracts["UC-16.normal"]["required_roles"] = {"finance-operator", "finance-checker"}
+    contracts["UC-16.normal"]["required_http"] = [
+        _rule("POST", r"^/api/v1/finance/refunds/[^/]+/approval$", (200,), if_match=True),
+    ]
+    contracts["UC-16.exception"]["required_roles"] = {"refund-service", "finance-operator"}
+    contracts["UC-16.exception"]["required_http"] = [
+        _rule("POST", r"^/api/v1/finance/refunds/[^/]+/execution$", (202,), if_match=True),
+    ]
+    contracts["UC-16.return"]["required_roles"] = {"finance-operator", "finance-checker"}
+    contracts["UC-16.return"]["required_http"] = [
+        _rule("POST", r"^/api/v1/operations/recovery/[^/]+/actions$", (200,)),
+    ]
+    contracts["UC-16.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/finance/refunds/[^/]+/impact$", (200,))]
+
+    contracts["UC-17.entry"]["required_roles"] = {"finance-operator", "aml-officer"}
+    contracts["UC-17.entry"]["required_http"] = [
+        _rule("POST", r"^/api/v1/aml/payment-referrals$", (202,)),
+        _rule("GET", r"^/api/v1/aml/cases$", (200,)),
+    ]
+    contracts["UC-17.normal"]["required_http"] = [
+        _rule("POST", r"^/api/v1/aml/cases/[^/]+/actions$", (200,), if_match=True),
+    ]
+    contracts["UC-17.exception"]["required_roles"] = {"aml-officer", "sales"}
+    contracts["UC-17.exception"]["required_http"] = [
+        _rule("GET", r"^/api/v1/aml/cases/[^/]+$", (403, 404), expected=True),
+    ]
+    contracts["UC-17.return"]["required_roles"] = {"aml-officer", "aml-supervisor"}
+    contracts["UC-17.return"]["required_http"] = [
+        _rule("POST", r"^/api/v1/aml/cases/[^/]+/actions$", (200,), if_match=True),
+        _rule("POST", r"^/api/v1/aml/cases/[^/]+/decision$", (200,), if_match=True),
+    ]
+    contracts["UC-17.recovered"]["required_roles"] = {"aml-officer", "aml-supervisor", "sales"}
+    contracts["UC-17.recovered"]["required_http"] = [
+        _rule("POST", r"^/api/v1/aml/cases/[^/]+/actions$", (200,), if_match=True),
+        _rule("POST", r"^/api/v1/aml/cases/[^/]+/decision$", (200,), if_match=True),
+    ]
+
+    contracts["UC-18.entry"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials(?:/.*)?$", (200,))]
+    contracts["UC-18.return"]["required_roles"] = {"compliance-reviewer", "marketing"}
+    contracts["UC-18.return"]["required_http"] = [
+        _rule("POST", r"^/api/v1/compliance/materials/[^/]+/decisions$", (200,), if_match=True),
+        _rule("POST", r"^/api/v1/compliance/materials/[^/]+/versions$", (201,), if_match=True),
+        _rule("POST", r"^/api/v1/compliance/materials/[^/]+/submissions$", (200,), if_match=True),
+    ]
+    contracts["UC-18.normal"]["required_roles"] = {"compliance-reviewer", "marketing"}
+    contracts["UC-18.normal"]["required_http"] = [
+        _rule("POST", r"^/api/v1/compliance/materials/[^/]+/decisions$", (200,), if_match=True),
+        _rule("POST", r"^/api/v1/compliance/materials/[^/]+/uses$", (201,)),
+    ]
+    contracts["UC-18.exception"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/policies$", (200,))]
+    contracts["UC-18.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials(?:/.*)?$", (200,))]
+
+    contracts["UC-19.entry"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,))]
+    contracts["UC-19.normal"]["required_http"] = [
+        _rule("POST", r"^/api/v1/people/staff/[^/]+/changes$", (201,), if_match=True),
+    ]
+    contracts["UC-19.exception"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,))]
+    contracts["UC-19.return"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,))]
+    contracts["UC-19.recovered"]["required_http"] = [
+        _rule("POST", r"^/api/v1/people/changes/[^/]+/decision$", (200,), if_match=True),
+    ]
+
+    contracts["UC-20.entry"]["required_http"] = [_rule("GET", r"^/api/v1/audit/plans/[^/]+$", (200,))]
+    contracts["UC-20.normal"]["required_http"] = [
+        _rule("POST", r"^/api/v1/audit/plans/[^/]+/workpapers$", (200, 201), if_match=True),
+        _rule("POST", r"^/api/v1/audit/plans/[^/]+/findings$", (200, 201), if_match=True),
+    ]
+    contracts["UC-20.exception"]["required_roles"] = {"audit-finance-owner"}
+    contracts["UC-20.exception"]["required_http"] = [
+        _rule("POST", r"^/api/v1/audit/plans/[^/]+/findings/[^/]+/remediation$", (200, 201), if_match=True),
+    ]
+    contracts["UC-20.return"]["required_roles"] = {"audit-reviewer"}
+    contracts["UC-20.return"]["required_http"] = [
+        _rule("POST", r"^/api/v1/audit/plans/[^/]+/findings/[^/]+/review$", (200,), if_match=True),
+    ]
+    contracts["UC-20.recovered"]["required_roles"] = {"audit-finance-owner", "audit-reviewer", "internal-auditor"}
+    contracts["UC-20.recovered"]["required_http"] = [
+        _rule("POST", r"^/api/v1/audit/plans/[^/]+/findings/[^/]+/remediation$", (200, 201), if_match=True),
+        _rule("POST", r"^/api/v1/audit/plans/[^/]+/findings/[^/]+/review$", (200,), if_match=True),
+        _rule("POST", r"^/api/v1/audit/plans/[^/]+/reports$", (200, 201), if_match=True),
+    ]
+
+    contracts["UC-21.entry"]["required_http"] = [_rule("GET", r"^/api/v1/work-items$", (200,))]
+    contracts["UC-21.normal"]["required_http"] = [_rule("GET", r"^/api/v1/operations/recovery$", (200,))]
+    contracts["UC-21.exception"]["required_http"] = [
+        _rule("POST", r"^/api/v1/operations/recovery/[^/]+/actions$", (200,)),
+    ]
+    contracts["UC-21.return"]["required_roles"] = {"finance-checker"}
+    contracts["UC-21.return"]["required_http"] = [_rule("GET", r"^/api/v1/operations/recovery$", (200,))]
+    contracts["UC-21.recovered"]["required_http"] = [
+        _rule("POST", r"^/api/v1/operations/recovery/[^/]+/actions$", (200,)),
+        _rule("GET", r"^/api/v1/operations/recovery$", (200,)),
+    ]
+
+    return contracts
 
 
 def load_authoritative_matrix(
@@ -297,6 +656,9 @@ def build_scopes() -> tuple[dict[str, tuple[str, ...]], dict[str, dict[str, obje
 
 
 SCOPES, AUTHORITATIVE_CASES, COVERAGE_SHA256 = build_scopes()
+_, _MANUAL_MATRIX_CACHE, _ = (None, decode_json(MANUAL_MATRIX_PATH.read_bytes()), None)
+assert isinstance(_MANUAL_MATRIX_CACHE, dict)
+ITEM_CONTRACTS = _build_item_contracts(SCOPES["remaining-all"], _MANUAL_MATRIX_CACHE)  # type: ignore[arg-type]
 FULL_SCOPE = "remaining-all"
 ITEM_ID_PATTERN = r"(?:UC-(?:1[5-9]|2[01])\.(?:entry|normal|exception|return|recovered)|F(?:0[1-9]|1[0-9]|2[01])|flow-(?:model|standard|private|sales|control)|X(?:[1-9]|10)|keyboard|forms|handoff|receipts|midnight|KPI-[a-z_]+)"
 
@@ -360,6 +722,21 @@ def _validate_item(
 
     for field in ("frame", "role", "action", "expected", "start_ref"):
         _check_non_empty_str(item.get(field), f"{item_id}.{field}")
+    contract = ITEM_CONTRACTS.get(item_id)
+    require(contract is not None, f"{item_id}: missing authoritative contract")
+    assert contract is not None
+    require(
+        item["frame"] == contract["frame"],
+        f"{item_id}.frame mismatch: expected {contract['frame']!r}, got {item['frame']!r}",
+    )
+    require(
+        item["role"] == contract["role"],
+        f"{item_id}.role mismatch: expected {contract['role']!r}, got {item['role']!r}",
+    )
+    require(
+        item["start_ref"] == contract["start_ref"],
+        f"{item_id}.start_ref mismatch: expected {contract['start_ref']!r}, got {item['start_ref']!r}",
+    )
 
     ui_interactions = item.get("ui_interactions")
     require(isinstance(ui_interactions, list), f"{item_id}.ui_interactions must be a list")
@@ -378,6 +755,11 @@ def _validate_item(
         _check_non_empty_str(check.get("check"), f"{item_id}.assertions[{idx}].check")
         require(isinstance(check.get("passed"), bool), f"{item_id}.assertions[{idx}].passed must be bool")
         require("expected" in check and "actual" in check, f"{item_id}.assertions[{idx}] missing expected/actual")
+        if "kind" in check:
+            require(
+                check["kind"] in ("dom", "http", "data"),
+                f"{item_id}.assertions[{idx}].kind invalid: {check['kind']!r}",
+            )
 
     http_responses = item.get("http_responses")
     require(isinstance(http_responses, list), f"{item_id}.http_responses must be a list")
@@ -427,9 +809,16 @@ def _validate_item(
         require(all(a["passed"] is True for a in assertions), f"{item_id}: passed item has failing assertion")
         require(
             _has_visible_assertion(assertions),
-            f"{item_id}: passed item requires at least one visible DOM assertion (api_only_* alone cannot pass)",
+            f"{item_id}: passed item requires at least one visible DOM assertion (api_only_*/http_status alone cannot pass)",
         )
         require(len(http_responses) >= 1, f"{item_id}: passed item requires observed HTTP status")
+        server_5xx = [r for r in http_responses if r["status"] >= 500]
+        require(
+            not server_5xx,
+            f"{item_id}: passed item has 5xx HTTP response: "
+            f"{server_5xx[0]['method']} {server_5xx[0]['path']} -> {server_5xx[0]['status']}"
+            if server_5xx else "",
+        )
         unexpected_4xx = [
             r for r in http_responses
             if 400 <= r["status"] < 500 and r.get("expected") is not True
@@ -440,12 +829,43 @@ def _validate_item(
             f"{unexpected_4xx[0]['method']} {unexpected_4xx[0]['path']} -> {unexpected_4xx[0]['status']}"
             if unexpected_4xx else "",
         )
+        for rule in contract["required_http"]:  # type: ignore[union-attr]
+            matched = False
+            for resp in http_responses:
+                if resp["method"] != rule["method"]:
+                    continue
+                if rule["path_re"].fullmatch(resp["path"]) is None:
+                    continue
+                if resp["status"] not in rule["statuses"]:
+                    continue
+                if rule["expected"] and resp.get("expected") is not True:
+                    continue
+                if rule["if_match"]:
+                    if_match_val = resp.get("if_match")
+                    if not isinstance(if_match_val, str) or if_match_val.strip() == "":
+                        continue
+                matched = True
+                break
+            require(
+                matched,
+                f"{item_id}: missing required HTTP contract {rule['method']} {rule['path_desc']} "
+                f"statuses={rule['statuses']} if_match={rule['if_match']} expected={rule['expected']}",
+            )
         require(len(original_ids) >= 1, f"{item_id}: passed item requires original_ids")
         require(
             _has_original_version(original_ids),
             f"{item_id}: passed item original_ids requires a non-empty original version (version / *_version / *_version_number)",
         )
+        placeholder = _contains_placeholder(original_ids)
+        require(
+            placeholder is None,
+            f"{item_id}: passed item original_ids contains forbidden placeholder value: {placeholder}",
+        )
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
+        invalid_roles = [r for r in roles_used if r not in VALID_SYNTHETIC_ROLES]
+        require(not invalid_roles, f"{item_id}: invalid synthetic role(s) in roles_used: {invalid_roles}")
+        missing_roles = sorted(set(contract["required_roles"]) - set(roles_used))  # type: ignore[arg-type]
+        require(not missing_roles, f"{item_id}: missing required roles_used for contract: {missing_roles}")
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
     elif status == "failed":
@@ -627,6 +1047,10 @@ def verify_bundle(
     require(receipt["expected_ids"] == list(expected_ids), "receipt expected_ids mismatch")
     require(isinstance(receipt["matrix_sha256"], str) and HEX64.fullmatch(receipt["matrix_sha256"]),
             "invalid matrix_sha256")
+    require(
+        receipt["matrix_sha256"] == COVERAGE_SHA256,
+        f"receipt matrix_sha256 mismatch: expected {COVERAGE_SHA256}, got {receipt['matrix_sha256']}",
+    )
     require(isinstance(receipt["coverage_sha256"], str) and HEX64.fullmatch(receipt["coverage_sha256"]),
             "invalid coverage_sha256")
     require(receipt["coverage_sha256"] == COVERAGE_SHA256, "receipt coverage_sha256 mismatch")
@@ -719,103 +1143,222 @@ def verify_bundle(
     }
 
 
-def _load_batch_receipt(path: Path) -> tuple[dict[str, object], str, str, list[dict[str, object]]]:
-    """Load one verified batch (either evidence dir or receipt JSON) for 390-item reconciliation."""
-    if path.is_dir():
-        if (path / "operations-receipt.json").is_file():
-            receipt_file = path / "operations-receipt.json"
-            items_file = path / "operations.json"
-        elif (path / "prototype-receipt.json").is_file():
-            receipt_file = path / "prototype-receipt.json"
-            items_file = path / "prototype.json"
-        else:
-            raise ValueError(f"batch directory has no recognized receipt JSON: {path}")
-        raw_receipt = check_regular_file(receipt_file, receipt_file.name)
-        receipt = decode_json(raw_receipt)
-        require(isinstance(receipt, dict), f"invalid receipt object: {receipt_file}")
-        receipt_digest = sha256_hex(raw_receipt)
-        raw_items = check_regular_file(items_file, items_file.name)
-        expected_items_digest = receipt.get("operations_sha256") or receipt.get("prototype_sha256")
-        require(sha256_hex(raw_items) == expected_items_digest, f"items JSON sha256 mismatch in {path}")
-        items_doc = decode_json(raw_items)
-        require(isinstance(items_doc, dict) and isinstance(items_doc.get("items"), list), f"invalid items doc in {path}")
-        item_details = items_doc["items"]
+def _load_sibling_module(name: str, rel_path: str):
+    path = REPO_ROOT / rel_path
+    require(path.is_file(), f"sibling verifier not found: {path}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    require(spec is not None and spec.loader is not None, f"cannot load module spec: {path}")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def parse_batch_spec(raw: str) -> tuple[Path, str]:
+    """Parse `--batch <DIR>=<64-hex-sha256>`."""
+    require("=" in raw, f"batch spec must be <DIR>=<receipt_sha256>, got {raw!r}")
+    path_str, digest = raw.rsplit("=", 1)
+    digest = digest.strip().lower()
+    require(HEX64.fullmatch(digest) is not None, f"invalid trusted receipt sha256 in batch spec: {digest!r}")
+    return Path(path_str), digest
+
+
+def _verify_batch_bundle(
+    folder: Path,
+    trusted_receipt_sha256: str,
+    *,
+    product_sha: str,
+    candidate_sha: str,
+    uat_pr: int,
+) -> tuple[dict[str, object], str, str, list[dict[str, object]], tuple[str, ...]]:
+    """Verify one complete evidence bundle directory against its schema verifier and trusted SHA-256."""
+    require(HEX64.fullmatch(trusted_receipt_sha256) is not None, f"invalid trusted receipt sha256: {trusted_receipt_sha256!r}")
+    require(folder.is_dir(), f"batch must be a complete evidence directory (bare receipt rejected): {folder}")
+    if (folder / "operations-receipt.json").is_file():
+        receipt_file = folder / "operations-receipt.json"
+        items_file = folder / "operations.json"
+    elif (folder / "prototype-receipt.json").is_file():
+        receipt_file = folder / "prototype-receipt.json"
+        items_file = folder / "prototype.json"
     else:
-        raw_receipt = check_regular_file(path, path.name)
-        receipt = decode_json(raw_receipt)
-        require(isinstance(receipt, dict), f"invalid receipt object: {path}")
-        receipt_digest = sha256_hex(raw_receipt)
-        item_details = []
-    return receipt, receipt_digest, str(path), item_details
+        raise ValueError(f"batch directory has no recognized receipt JSON: {folder}")
+
+    raw_receipt = check_regular_file(receipt_file, receipt_file.name)
+    actual_digest = sha256_hex(raw_receipt)
+    require(actual_digest == trusted_receipt_sha256, f"trusted receipt sha256 mismatch in {folder}")
+    receipt = decode_json(raw_receipt)
+    require(isinstance(receipt, dict), f"invalid receipt object: {receipt_file}")
+    schema = receipt.get("schema")
+    scope = receipt.get("scope")
+    require(isinstance(scope, str) and scope.strip() != "", f"missing batch scope in {folder}")
+    runner_sha = receipt.get("runner_sha")
+    require(
+        isinstance(runner_sha, str) and HEX40.fullmatch(runner_sha) is not None and runner_sha != MATRIX_BASE,
+        f"invalid runner_sha in {folder}: {runner_sha!r}",
+    )
+
+    if schema == SCHEMA:
+        verify_bundle(
+            folder,
+            trusted_receipt_sha256,
+            candidate_sha=candidate_sha,
+            product_sha=product_sha,
+            uat_pr=uat_pr,
+            scope=scope,
+            runner_sha=runner_sha,
+            allow_item_failures=True,
+        )
+        expected_ids = SCOPES[scope]
+    elif schema == PROTOTYPE_SCHEMA:
+        rp = _load_sibling_module("_ux4_reconcile_proto", "tools/ux4-uat-prototype-windows/run_prototype.py")
+        rp.verify_bundle(
+            folder,
+            trusted_receipt_sha256,
+            candidate_sha=candidate_sha,
+            product_sha=product_sha,
+            uat_pr=uat_pr,
+            scope=scope,
+            runner_sha=runner_sha,
+            allow_item_failures=True,
+        )
+        expected_ids = tuple(rp.SCOPES[scope])
+    elif schema == LEGACY_OPERATIONS_SCHEMA:
+        dev7 = _load_sibling_module("_ux4_reconcile_dev7", "tools/ux4-uat-operations-windows/run_operations.py")
+        dev8 = _load_sibling_module("_ux4_reconcile_dev8", "tools/ux4-uat-operations-uc08-14/run_operations.py")
+        if scope in dev7.SCOPES:
+            cfg = dev7.DEV7_CONFIG
+        elif scope in dev8.SCOPES:
+            cfg = dev8.DEV8_CONFIG
+        else:
+            raise ValueError(f"unknown legacy operations scope {scope!r} in {folder}")
+        dev7.verify_bundle(
+            folder,
+            trusted_receipt_sha256,
+            candidate_sha=candidate_sha,
+            product_sha=product_sha,
+            uat_pr=uat_pr,
+            scope=scope,
+            allow_item_failures=True,
+            config=cfg,
+        )
+        require(receipt.get("stage") == "closed", f"legacy batch stage incomplete in {folder}: {receipt.get('stage')!r}")
+        require(receipt.get("matrix_sha256") == COVERAGE_SHA256, f"legacy batch matrix_sha256 mismatch in {folder}")
+        expected_ids = tuple(cfg.scopes[scope])
+    else:
+        raise ValueError(f"unsupported batch schema {schema!r} in {folder}")
+
+    raw_items = check_regular_file(items_file, items_file.name)
+    items_doc = decode_json(raw_items)
+    require(isinstance(items_doc, dict) and isinstance(items_doc.get("items"), list), f"invalid items doc in {folder}")
+    item_details: list[dict[str, object]] = items_doc["items"]
+    return receipt, actual_digest, str(folder), item_details, expected_ids
 
 
 def reconcile_matrix(
-    batch_paths: list[Path],
+    batch_specs: list[tuple[Path, str]],
     *,
     product_sha: str = EXPECTED_PRODUCT_SHA,
     candidate_sha: str = EXPECTED_TOOL_SHA,
     uat_pr: int = EXPECTED_UAT_PR,
     require_complete_390: bool = False,
 ) -> dict[str, object]:
-    """Reconcile multiple verified batches against the authoritative 390-item coverage.json matrix."""
+    """Reconcile multiple fully verified evidence bundles against the authoritative 390-item matrix."""
     check_sha_binding(candidate_sha, product_sha, uat_pr)
-    require(len(batch_paths) >= 1, "at least one --batch is required")
-    allowed_schemas = {SCHEMA, LEGACY_OPERATIONS_SCHEMA, PROTOTYPE_SCHEMA}
+    require(len(batch_specs) >= 1, "at least one --batch is required")
     _, cases, _ = load_authoritative_matrix()
     universe = set(cases)
 
     batches_meta: list[dict[str, object]] = []
     entries: dict[str, dict[str, object]] = {}
+    seen_run_ids: set[str] = set()
+    seen_receipt_digests: set[str] = set()
+    seen_batch_keys: set[tuple[str, str]] = set()
 
-    for batch_path in batch_paths:
-        receipt, receipt_digest, label, item_details = _load_batch_receipt(batch_path.resolve())
-        schema = receipt.get("schema")
-        require(schema in allowed_schemas, f"unsupported batch schema {schema!r} in {label}")
-        require(receipt.get("product_sha") == product_sha, f"batch product_sha mismatch in {label}")
-        if "target" in receipt:
-            require(receipt.get("target") == product_sha, f"batch target mismatch in {label}")
-        require(receipt.get("tool_sha") == candidate_sha, f"batch tool_sha mismatch in {label}")
-        require(receipt.get("uat_pr") == uat_pr, f"batch uat_pr mismatch in {label}")
-        require(receipt.get("visual_review_required") is True, f"visual_review_required must be true in {label}")
-        require(receipt.get("acceptance") == "pending", f"acceptance must remain pending in {label}")
-        runner_sha = receipt.get("runner_sha")
-        if runner_sha is not None:
-            require(isinstance(runner_sha, str) and HEX40.fullmatch(runner_sha) is not None,
-                    f"invalid runner_sha in {label}")
+    for item in batch_specs:
+        require(
+            isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], Path) and isinstance(item[1], str),
+            f"batch entry must be (Path, trusted_receipt_sha256) (bare receipt rejected): {item!r}",
+        )
+        batch_path, trusted_sha = item
+        receipt, receipt_digest, label, item_details, expected_ids = _verify_batch_bundle(
+            batch_path.resolve(),
+            trusted_sha,
+            product_sha=product_sha,
+            candidate_sha=candidate_sha,
+            uat_pr=uat_pr,
+        )
+        schema = str(receipt["schema"])
+        scope = str(receipt["scope"])
+        runner_sha = str(receipt["runner_sha"])
+        run_id = receipt.get("run_id")
+
+        require(receipt_digest not in seen_receipt_digests, f"duplicate receipt digest across batches: {receipt_digest}")
+        seen_receipt_digests.add(receipt_digest)
+        batch_key = (schema, scope)
+        require(batch_key not in seen_batch_keys, f"duplicate (schema, scope) batch: {batch_key}")
+        seen_batch_keys.add(batch_key)
+        if run_id is not None:
+            run_id_str = check_uuid(run_id, f"batch.run_id ({label})")
+            require(run_id_str not in seen_run_ids, f"duplicate run_id across batches: {run_id_str}")
+            seen_run_ids.add(run_id_str)
+        else:
+            run_id_str = None
 
         item_statuses = receipt.get("item_statuses")
         require(isinstance(item_statuses, dict) and len(item_statuses) > 0, f"missing item_statuses in {label}")
-        detail_map = {d["id"]: d for d in item_details if isinstance(d, dict) and isinstance(d.get("id"), str)}
+        require(
+            set(item_statuses) == set(expected_ids),
+            f"batch item_statuses keys do not match exact {schema}/{scope} IDs in {label}",
+        )
+
+        # Enforce 1:1 unique detail items matching receipt statuses
+        detail_map: dict[str, dict[str, object]] = {}
+        for d in item_details:
+            require(isinstance(d, dict) and isinstance(d.get("id"), str), f"invalid detail item in {label}")
+            did = str(d["id"])
+            require(did not in detail_map, f"duplicate detail item ID {did} in {label}")
+            require(d.get("status") == item_statuses.get(did), f"detail status mismatch for {did} in {label}")
+            detail_map[did] = d
+        require(set(detail_map) == set(expected_ids), f"detail items do not match exact scope IDs in {label}")
 
         for item_id, status in item_statuses.items():
             require(item_id in universe, f"unknown matrix ID {item_id!r} in {label}")
             require(status in VALID_STATUSES, f"invalid status {status!r} for {item_id} in {label}")
             require(item_id not in entries, f"duplicate item ID across batches: {item_id}")
-            if status == "passed" and item_id in KNOWN_PRODUCT_FAILURES_AT_M:
-                raise ValueError(
-                    f"cannot overwrite known M={EXPECTED_PRODUCT_SHA[:8]} product failure {item_id} as passed"
+            detail = detail_map[item_id]
+            if item_id in KNOWN_PRODUCT_FAILURES_AT_M and product_sha == EXPECTED_PRODUCT_SHA:
+                require(
+                    schema == LEGACY_OPERATIONS_SCHEMA,
+                    f"known M={EXPECTED_PRODUCT_SHA[:8]} product failure {item_id} must come from historical {LEGACY_OPERATIONS_SCHEMA}",
                 )
-            detail = detail_map.get(item_id)
+                require(
+                    status == "failed",
+                    f"cannot overwrite known M={EXPECTED_PRODUCT_SHA[:8]} product failure {item_id} as {status!r}",
+                )
+                require(
+                    detail.get("defect_classification") == "product" and bool(detail.get("product_card")),
+                    f"known failure {item_id} missing product defect metadata",
+                )
+            shots = detail.get("screenshots") or {}
             record: dict[str, object] = {
                 "id": item_id,
                 "category": categorize_id(item_id),
                 "prototype": bool(cases[item_id].get("prototype")),
                 "status": status,
-                "batch_scope": receipt.get("scope"),
+                "batch_scope": scope,
                 "schema": schema,
+                "run_id": run_id_str,
                 "product_sha": receipt["product_sha"],
                 "tool_sha": receipt["tool_sha"],
                 "runner_sha": runner_sha,
                 "receipt_sha256": receipt_digest,
-            }
-            if detail is not None:
-                record["roles_used"] = detail.get("roles_used", [])
-                record["defect_classification"] = detail.get("defect_classification")
-                record["product_card"] = detail.get("product_card")
-                record["first_failure_assertion"] = detail.get("first_failure_assertion")
-                record["not_run_reason"] = detail.get("not_run_reason")
-                shots = detail.get("screenshots") or {}
-                record["screenshots"] = [
+                "roles_used": detail.get("roles_used", []),
+                "defect_classification": detail.get("defect_classification"),
+                "product_card": detail.get("product_card"),
+                "first_failure_assertion": detail.get("first_failure_assertion"),
+                "not_run_reason": detail.get("not_run_reason"),
+                "screenshots": [
                     shots[slot]["file"]
                     for slot in ("before", "after", "failure")
                     if isinstance(shots.get(slot), dict) and "file" in shots[slot]
@@ -823,16 +1366,20 @@ def reconcile_matrix(
                     extra["file"]
                     for extra in (shots.get("extra") or [])
                     if isinstance(extra, dict) and "file" in extra
-                ]
+                ],
+            }
             entries[item_id] = record
 
         batches_meta.append({
             "source": label,
             "schema": schema,
-            "scope": receipt.get("scope"),
+            "scope": scope,
+            "run_id": run_id_str,
             "product_sha": receipt["product_sha"],
             "tool_sha": receipt["tool_sha"],
             "runner_sha": runner_sha,
+            "windows": receipt.get("windows"),
+            "edge": receipt.get("edge"),
             "receipt_sha256": receipt_digest,
             "item_count": len(item_statuses),
         })
@@ -860,6 +1407,7 @@ def reconcile_matrix(
                 "status": "missing",
                 "batch_scope": None,
                 "schema": None,
+                "run_id": None,
                 "product_sha": product_sha,
                 "tool_sha": candidate_sha,
                 "runner_sha": None,
@@ -875,6 +1423,12 @@ def reconcile_matrix(
         fid: entries[fid]["status"] if fid in entries else "missing"
         for fid in KNOWN_PRODUCT_FAILURES_AT_M
     }
+    if require_complete_390 and product_sha == EXPECTED_PRODUCT_SHA:
+        for fid, st in known_failures_present.items():
+            require(
+                st == "failed",
+                f"known M={EXPECTED_PRODUCT_SHA[:8]} product failure {fid} must remain failed, got {st!r}",
+            )
     eligible = (
         len(missing_ids) == 0
         and totals["failed"] == 0
@@ -937,12 +1491,13 @@ def format_reconciliation_markdown(report: dict[str, object]) -> str:
         lines.append(
             f"| `{cat}` | {stats['total']} | {stats['passed']} | {stats['failed']} | {stats['not_run']} | {stats['missing']} |"
         )
-    lines.extend(["", "## 批次來源", "", "| Scope | Schema | Runner SHA | Receipt SHA-256 | 筆數 |", "| --- | --- | --- | --- | ---: |"])
+    lines.extend(["", "## 批次來源", "", "| Scope | Schema | Run ID | Runner SHA | Windows／Edge | Receipt SHA-256 | 筆數 |", "| --- | --- | --- | --- | --- | --- | ---: |"])
     batches = report["batches"]
     assert isinstance(batches, list)
     for b in batches:
+        win_edge = f"{b.get('windows') or 'n/a'} / {b.get('edge') or 'n/a'}"
         lines.append(
-            f"| `{b['scope']}` | `{b['schema']}` | `{b['runner_sha'] or 'n/a'}` | `{b['receipt_sha256']}` | {b['item_count']} |"
+            f"| `{b['scope']}` | `{b['schema']}` | `{b.get('run_id') or 'legacy'}` | `{b['runner_sha'] or 'n/a'}` | `{win_edge}` | `{b['receipt_sha256']}` | {b['item_count']} |"
         )
     lines.extend(["", "## 已知 `M=7253c900` 產品失敗保留狀態", ""])
     kf = report["known_product_failures_at_m"]
@@ -1562,7 +2117,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--event-name", default="pull_request")
     parser.add_argument("--evidence-sha")
     parser.add_argument("--summary-file", type=Path)
-    parser.add_argument("--batch", action="append", type=Path, default=[])
+    parser.add_argument("--batch", action="append", type=str, default=[], help="<DIR>=<trusted_receipt_sha256>")
     parser.add_argument("--require-complete-390", action="store_true")
     parser.add_argument("--report-json", type=Path)
     parser.add_argument("--report-md", type=Path)
@@ -1592,8 +2147,9 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.reconcile_matrix:
+            specs = [parse_batch_spec(raw) for raw in args.batch]
             report = reconcile_matrix(
-                args.batch,
+                specs,
                 product_sha=args.product_sha,
                 candidate_sha=args.candidate_sha,
                 uat_pr=args.uat_pr,

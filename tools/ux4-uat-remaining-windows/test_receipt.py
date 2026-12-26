@@ -1,10 +1,11 @@
-"""Offline negative and reconciliation tests for tools/ux4-uat-remaining-windows/run_operations.py."""
+"""Offline negative and strict 390-item reconciliation tests for tools/ux4-uat-remaining-windows/run_operations.py."""
 from __future__ import annotations
 
 import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import run_operations as ro  # noqa: E402
 
@@ -34,7 +36,16 @@ def _png_for(tag: str) -> bytes:
     return b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\xa0\0\0\x03\x84" + payload + b"\0\0\0\0IEND\xaeB\x60\x82"
 
 
+def _sample_path_for_regex(pattern: str) -> str:
+    s = pattern.lstrip("^").rstrip("$")
+    s = s.replace(r"[^/]+", "00000000-0000-4000-8000-000000000001")
+    s = s.replace(r"(?:/.*)?", "")
+    s = s.replace(r".+", "sample")
+    return s
+
+
 def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, status: str = "passed") -> dict[str, object]:
+    contract = ro.ITEM_CONTRACTS[item_id]
     b_name = f"{item_id}-before.png"
     a_name = f"{item_id}-after.png"
     b_png = _png_for(item_id + "-B")
@@ -44,18 +55,32 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     if folder is not None:
         (folder / b_name).write_bytes(b_png)
         (folder / a_name).write_bytes(a_png)
+
+    http_responses: list[dict[str, object]] = []
+    for rule in contract["required_http"]:  # type: ignore[union-attr]
+        entry: dict[str, object] = {
+            "method": rule["method"],
+            "path": _sample_path_for_regex(str(rule["path_desc"])),
+            "status": rule["statuses"][0],
+        }
+        if rule["expected"]:
+            entry["expected"] = True
+        if rule["if_match"]:
+            entry["if_match"] = '"1"'
+        http_responses.append(entry)
+
     item: dict[str, object] = {
         "id": item_id,
-        "frame": "F21",
-        "role": "finance-operator",
-        "roles_used": ["finance-operator"],
+        "frame": contract["frame"],
+        "role": contract["role"],
+        "roles_used": sorted(contract["required_roles"]),  # type: ignore[arg-type]
         "action": "synthetic action",
         "expected": "synthetic expected",
-        "start_ref": "finance.settlement_import_id",
+        "start_ref": contract["start_ref"],
         "status": status,
         "ui_interactions": [{"type": "click", "target": "套用"}],
-        "assertions": [{"check": "dom_snapshot_visible", "passed": True, "expected": "ok", "actual": "ok"}],
-        "http_responses": [{"method": "GET", "path": "/api/v1/analytics/metrics", "status": 200}],
+        "assertions": [{"check": "dom_snapshot_visible", "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"}],
+        "http_responses": http_responses,
         "original_ids": {"id": "00000000-0000-4000-8000-000000000001", "version": 1},
         "screenshots": {
             "before": {"file": b_name, "sha256": images[b_name]},
@@ -81,13 +106,20 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     return item
 
 
-def _build_bundle(folder: Path, scope: str = "interactions", mutator=None) -> tuple[dict[str, object], dict[str, object], str]:
+def _build_bundle(
+    folder: Path,
+    scope: str = "interactions",
+    mutator=None,
+    *,
+    run_id: str = RUN_ID,
+    runner_sha: str = RUNNER_SHA,
+) -> tuple[dict[str, object], dict[str, object], str]:
     images: dict[str, str] = {}
     ids = ro.SCOPES[scope]
     items = [_make_item(item_id, images, folder) for item_id in ids]
     ops: dict[str, object] = {
         "schema": ro.SCHEMA,
-        "run_id": RUN_ID,
+        "run_id": run_id,
         "origin": "http://127.0.0.1:45678",
         "platform": "win32",
         "channel": "msedge",
@@ -97,7 +129,7 @@ def _build_bundle(folder: Path, scope: str = "interactions", mutator=None) -> tu
         "product_sha": ro.EXPECTED_PRODUCT_SHA,
         "target": ro.EXPECTED_PRODUCT_SHA,
         "tool_sha": ro.EXPECTED_TOOL_SHA,
-        "runner_sha": RUNNER_SHA,
+        "runner_sha": runner_sha,
         "uat_pr": ro.EXPECTED_UAT_PR,
         "scope": scope,
         "records_sha256": "a" * 64,
@@ -107,15 +139,15 @@ def _build_bundle(folder: Path, scope: str = "interactions", mutator=None) -> tu
     }
     receipt: dict[str, object] = {
         "schema": ro.SCHEMA,
-        "run_id": RUN_ID,
+        "run_id": run_id,
         "uat_pr": ro.EXPECTED_UAT_PR,
         "product_sha": ro.EXPECTED_PRODUCT_SHA,
         "target": ro.EXPECTED_PRODUCT_SHA,
         "tool_sha": ro.EXPECTED_TOOL_SHA,
-        "runner_sha": RUNNER_SHA,
+        "runner_sha": runner_sha,
         "scope": scope,
         "expected_ids": list(ids),
-        "matrix_sha256": "c" * 64,
+        "matrix_sha256": ro.COVERAGE_SHA256,
         "coverage_sha256": ro.COVERAGE_SHA256,
         "records_sha256": "a" * 64,
         "operations_sha256": "",
@@ -151,6 +183,107 @@ def _build_bundle(folder: Path, scope: str = "interactions", mutator=None) -> tu
     receipt_raw = json.dumps(receipt, ensure_ascii=False, indent=2).encode("utf-8")
     (folder / "operations-receipt.json").write_bytes(receipt_raw)
     return ops, receipt, _sha(receipt_raw)
+
+
+def _build_legacy_bundle(folder: Path, scope: str, ids: tuple[str, ...], *, runner_sha: str) -> str:
+    images: dict[str, str] = {}
+    items: list[dict[str, object]] = []
+    statuses: dict[str, str] = {}
+    for item_id in ids:
+        is_fail = item_id in ro.KNOWN_PRODUCT_FAILURES_AT_M
+        st = "failed" if is_fail else "passed"
+        statuses[item_id] = st
+        b_name, a_name = f"{item_id}-before.png", f"{item_id}-after.png"
+        b_png, a_png = _png_for(f"leg-{item_id}-B"), _png_for(f"leg-{item_id}-A")
+        images[b_name], images[a_name] = _sha(b_png), _sha(a_png)
+        (folder / b_name).write_bytes(b_png)
+        (folder / a_name).write_bytes(a_png)
+        items.append({
+            "id": item_id,
+            "frame": "F03",
+            "role": "cms-operator",
+            "roles_used": ["cms-operator"],
+            "action": "legacy action",
+            "expected": "legacy expected",
+            "start_ref": "standard.customer_id",
+            "status": st,
+            "ui_interactions": [{"type": "click", "target": "ok"}],
+            "assertions": [{"check": "dom_ok", "passed": not is_fail, "expected": "ok", "actual": "ok" if not is_fail else "fail"}],
+            "http_responses": [{"method": "GET", "path": "/api/v1/customers", "status": 200}],
+            "original_ids": {"id": "00000000-0000-4000-8000-000000000001", "version": 1},
+            "screenshots": {
+                "before": {"file": b_name, "sha256": images[b_name]},
+                "after": {"file": a_name, "sha256": images[a_name]},
+                "failure": None,
+                "extra": [],
+            },
+            "not_run_reason": None,
+            "missing_prerequisites": [],
+            "first_failure_assertion": "known M failure" if is_fail else None,
+            "defect_classification": "product" if is_fail else None,
+            "product_card": "UX5-TEST" if is_fail else None,
+            "product_file": None,
+            "dev_fix_commit": None,
+        })
+    failed_count = sum(1 for s in statuses.values() if s == "failed")
+    ops = {
+        "schema": ro.LEGACY_OPERATIONS_SCHEMA,
+        "origin": "http://127.0.0.1:45679",
+        "platform": "win32",
+        "channel": "msedge",
+        "edge": "159.0.4402.55",
+        "viewport": [1440, 900],
+        "ready": {"environment": "test", "provider_mode": "synthetic", "loaded_modules": 14},
+        "product_sha": ro.EXPECTED_PRODUCT_SHA,
+        "tool_sha": ro.EXPECTED_TOOL_SHA,
+        "runner_sha": runner_sha,
+        "uat_pr": ro.EXPECTED_UAT_PR,
+        "scope": scope,
+        "records_sha256": "e" * 64,
+        "outcome": "finished",
+        "images": images,
+        "items": items,
+    }
+    ops_raw = json.dumps(ops, ensure_ascii=False, indent=2).encode("utf-8")
+    (folder / "operations.json").write_bytes(ops_raw)
+    commands = dict.fromkeys(ro.SETUP_COMMANDS, 0)
+    commands["browser"] = 1 if failed_count else 0
+    receipt = {
+        "schema": ro.LEGACY_OPERATIONS_SCHEMA,
+        "uat_pr": ro.EXPECTED_UAT_PR,
+        "product_sha": ro.EXPECTED_PRODUCT_SHA,
+        "tool_sha": ro.EXPECTED_TOOL_SHA,
+        "runner_sha": runner_sha,
+        "scope": scope,
+        "expected_ids": list(ids),
+        "matrix_sha256": ro.COVERAGE_SHA256,
+        "records_sha256": "e" * 64,
+        "operations_sha256": _sha(ops_raw),
+        "system": "Windows",
+        "windows": "10.0.26100",
+        "python": "3.12.10",
+        "node": "v24.24.0",
+        "edge": "159.0.4402.55",
+        "origin": "http://127.0.0.1:45679",
+        "started_utc": "2026-12-26T01:00:00+00:00",
+        "ended_utc": "2026-12-26T01:05:00+00:00",
+        "stage": "closed",
+        "commands": commands,
+        "summary": {
+            "total": len(ids),
+            "passed": len(ids) - failed_count,
+            "failed": failed_count,
+            "not_run": 0,
+            "remaining_manual_matrix_not_run": 159 - len(ids),
+            "remaining_prototype_nav_not_run": 231,
+        },
+        "item_statuses": statuses,
+        "visual_review_required": True,
+        "acceptance": "pending",
+    }
+    receipt_raw = json.dumps(receipt, ensure_ascii=False, indent=2).encode("utf-8")
+    (folder / "operations-receipt.json").write_bytes(receipt_raw)
+    return _sha(receipt_raw)
 
 
 def _write_simple_batch(path: Path, schema: str, scope: str, statuses: dict[str, str]) -> Path:
@@ -195,6 +328,47 @@ class RemainingReceiptTests(unittest.TestCase):
         self.assertTrue(res["browser_pass"])
         self.assertFalse(res["integrity_only"])
         self.assertEqual(res["acceptance"], "pending")
+
+    def test_codex2_finding3_repro_and_contract_negatives_rejected(self) -> None:
+        # Exact Codex2 repro: 500 + wrong-role + http_status + matrix_sha256="c"*64
+        f_repro = self.tmp / "f3_repro"
+        f_repro.mkdir()
+
+        def mut_repro(o, r, _f):
+            r["matrix_sha256"] = "c" * 64
+            for it in o["items"]:
+                it["http_responses"] = [{"method": "GET", "path": "/api/v1/x", "status": 500}]
+                it["roles_used"] = ["wrong-role"]
+                it["assertions"] = [{"check": "http_status", "passed": True, "expected": 200, "actual": 200}]
+
+        _, _, d_repro = _build_bundle(f_repro, "remaining-all", mut_repro)
+        with self.assertRaisesRegex(ValueError, "matrix_sha256 mismatch"):
+            ro.verify_bundle(f_repro, d_repro, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+
+        # Individual contract negative cases
+        cases = [
+            ("wrong_matrix_sha", "interactions", lambda _o, r, _f: r.__setitem__("matrix_sha256", "c" * 64), "matrix_sha256 mismatch"),
+            ("http_500", "interactions", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 500}), "5xx HTTP response"),
+            ("http_503_even_expected", "interactions", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 503, "expected": True}), "5xx HTTP response"),
+            ("unknown_role", "interactions", lambda o, _r, _f: o["items"][0]["roles_used"].append("wrong-role"), "invalid synthetic role"),
+            ("missing_checker_role", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("roles_used", ["finance-operator"]), "missing required roles_used"),
+            ("http_status_only", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "http_status", "passed": True, "expected": 200, "actual": 200}]), "visible DOM assertion"),
+            ("kind_http_only", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "dom_ok", "kind": "http", "passed": True, "expected": "ok", "actual": "ok"}]), "visible DOM assertion"),
+            ("missing_write_post", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/finance/refunds/1", "status": 200}]), "missing required HTTP contract POST"),
+            ("missing_if_match", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"][0].pop("if_match"), "if_match=True"),
+            ("missing_expected_403", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.entry")["http_responses"].pop(1), "missing required HTTP contract GET"),
+            ("seeded_placeholder", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("audit_plan_id", "seeded"), "placeholder value"),
+            ("wrong_frame", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("frame", "F99"), "frame mismatch"),
+            ("wrong_role_meta", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("role", "member-a"), "role mismatch"),
+            ("wrong_start_ref", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("start_ref", "bad.ref"), "start_ref mismatch"),
+        ]
+        for name, scope, mutate, pattern in cases:
+            with self.subTest(name=name):
+                folder = self.tmp / name
+                folder.mkdir()
+                _, _, digest = _build_bundle(folder, scope, mutate)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope=scope)
 
     def test_rejects_missing_and_duplicate_ids(self) -> None:
         f1 = self.tmp / "missing"
@@ -304,7 +478,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
             @staticmethod
             def matrix():
-                return "c" * 64, ro.AUTHORITATIVE_CASES
+                return ro.COVERAGE_SHA256, ro.AUTHORITATIVE_CASES
 
         class FakeBinding:
             class Binding:
@@ -378,8 +552,6 @@ class RemainingReceiptTests(unittest.TestCase):
         with (
             patch.object(ro, "_load_pinned_modules", return_value=(tool_root, FakeInspect, FakeBinding, FakeRunWindows)),
             patch.object(ro, "_run_capture_command", return_value="v24.24.0"),
-            # Only the collector should see FakeProc. Windows platform discovery
-            # uses the real subprocess module to read the system version.
             patch.object(ro, "subprocess", spec=subprocess) as commands,
         ):
             commands.Popen.side_effect = FakeProc
@@ -403,49 +575,98 @@ class RemainingReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ro.verify_bundle(out_dir, _sha(receipt_bytes), candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
 
-    def test_reconcile_matrix_390_and_known_failure_protection(self) -> None:
+    def test_reconcile_matrix_strict_bundles_and_rejects_bare_or_forged(self) -> None:
         states = ("entry", "normal", "exception", "return", "recovered")
-        dev7_ids = [f"UC-{u:02}.{s}" for u in range(1, 8) for s in states]
-        dev8_ids = [f"UC-{u:02}.{s}" for u in range(8, 15) for s in states]
-        rem_ids = list(ro.SCOPES["remaining-all"])
-        proto_ids = [f"UC-{u:02}.nav-{n}" for u in range(1, 22) for n in ("index", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10")]
+        dev7_ids = tuple(f"UC-{u:02}.{s}" for u in range(1, 8) for s in states)
+        dev8_ids = tuple(f"UC-{u:02}.{s}" for u in range(8, 15) for s in states)
 
-        b7 = _write_simple_batch(
-            self.tmp / "dev7.json",
-            ro.LEGACY_OPERATIONS_SCHEMA,
-            "uc01-uc07",
-            {i: ("failed" if i in ro.KNOWN_PRODUCT_FAILURES_AT_M else "passed") for i in dev7_ids},
-        )
-        b8 = _write_simple_batch(
-            self.tmp / "dev8.json",
-            ro.LEGACY_OPERATIONS_SCHEMA,
-            "uc08-uc14",
-            {i: ("failed" if i in ro.KNOWN_PRODUCT_FAILURES_AT_M else "passed") for i in dev8_ids},
-        )
-        brem = _write_simple_batch(self.tmp / "rem.json", ro.SCHEMA, "remaining-all", dict.fromkeys(rem_ids, "passed"))
-        bproto = _write_simple_batch(self.tmp / "proto.json", ro.PROTOTYPE_SCHEMA, "prototype-all", dict.fromkeys(proto_ids, "not_run"))
+        # Bare receipt JSON file (Codex2 Finding 4 repro) MUST be rejected!
+        _, all_cases, _ = ro.load_authoritative_matrix()
+        forged_statuses = {k: ("not_run" if k in ro.KNOWN_PRODUCT_FAILURES_AT_M else "passed") for k in all_cases}
+        bare = _write_simple_batch(self.tmp / "bare.json", ro.SCHEMA, "interactions", forged_statuses)
+        with self.assertRaisesRegex(ValueError, "bare receipt rejected"):
+            ro.reconcile_matrix([(bare, "0" * 64)], require_complete_390=True)
 
-        report = ro.reconcile_matrix([b7, b8, brem, bproto], require_complete_390=True)
+        # Build 4 real complete bundle directories
+        d7 = self.tmp / "dev7"
+        d7.mkdir()
+        sha7 = _build_legacy_bundle(d7, "uc01-uc07", dev7_ids, runner_sha="1" * 40)
+
+        d8 = self.tmp / "dev8"
+        d8.mkdir()
+        sha8 = _build_legacy_bundle(d8, "uc08-uc14", dev8_ids, runner_sha="2" * 40)
+
+        drem = self.tmp / "rem"
+        drem.mkdir()
+        _, _, sha_rem = _build_bundle(drem, "remaining-all", run_id="00000000-0000-4000-8000-000000000101", runner_sha="3" * 40)
+
+        proto_mod = ro._load_sibling_module("_test_proto_rec", "tools/ux4-uat-prototype-windows/run_prototype.py")
+        proto_test = ro._load_sibling_module("_test_proto_helper", "tools/ux4-uat-prototype-windows/test_receipt.py")
+        dproto = self.tmp / "proto"
+        dproto.mkdir()
+        _, _, sha_proto = proto_test._build_bundle(dproto, scope="prototype-all", session_mode="unauthenticated_probe", status="not_run")
+
+        report = ro.reconcile_matrix(
+            [(d7, sha7), (d8, sha8), (drem, sha_rem), (dproto, sha_proto)],
+            require_complete_390=True,
+        )
         self.assertEqual(report["total"], 390)
         self.assertEqual(report["failed"], 5)
         self.assertEqual(report["not_run"], 231)
         self.assertEqual(report["passed"], 154)
         self.assertEqual(report["missing"], 0)
         self.assertFalse(report["operational_acceptance_eligible"])
+        self.assertEqual(report["acceptance"], "pending")
+
+        # Wrong trusted receipt SHA-256 rejected
+        with self.assertRaisesRegex(ValueError, "trusted receipt sha256 mismatch"):
+            ro.reconcile_matrix([(drem, "f" * 64)])
 
         # Missing IDs rejected under require_complete_390
         with self.assertRaisesRegex(ValueError, "incomplete 390-item matrix"):
-            ro.reconcile_matrix([b7, b8, brem], require_complete_390=True)
+            ro.reconcile_matrix([(d7, sha7), (d8, sha8), (drem, sha_rem)], require_complete_390=True)
 
         # Duplicate ID across batches rejected
-        dup = _write_simple_batch(self.tmp / "dup.json", ro.SCHEMA, "interactions", {"keyboard": "passed"})
+        ddup = self.tmp / "dup"
+        ddup.mkdir()
+        _, _, sha_dup = _build_bundle(ddup, "interactions", run_id="00000000-0000-4000-8000-000000000102", runner_sha="4" * 40)
         with self.assertRaisesRegex(ValueError, "duplicate item ID across batches"):
-            ro.reconcile_matrix([brem, dup])
+            ro.reconcile_matrix([(drem, sha_rem), (ddup, sha_dup)])
 
-        # Overwriting known M failure as passed rejected
-        overwrite = _write_simple_batch(self.tmp / "overwrite.json", ro.LEGACY_OPERATIONS_SCHEMA, "uc01", {"UC-01.return": "passed"})
-        with self.assertRaisesRegex(ValueError, "cannot overwrite known"):
-            ro.reconcile_matrix([overwrite])
+        # Duplicate run_id across batches rejected
+        ddup_run = self.tmp / "dup_run"
+        ddup_run.mkdir()
+        _, _, sha_dup_run = _build_bundle(ddup_run, "interactions", run_id="00000000-0000-4000-8000-000000000101", runner_sha="5" * 40)
+        with self.assertRaisesRegex(ValueError, "duplicate run_id across batches"):
+            ro.reconcile_matrix([(drem, sha_rem), (ddup_run, sha_dup_run)])
+
+        # Changing a known M failure from failed -> not_run MUST be rejected
+        d_nr_fail = self.tmp / "nr_known_fail"
+        d_nr_fail.mkdir()
+        sha_nr_fail = _build_legacy_bundle(d_nr_fail, "uc01-uc07", dev7_ids, runner_sha="6" * 40)
+        ops_p = d_nr_fail / "operations.json"
+        rec_p = d_nr_fail / "operations-receipt.json"
+        ops_doc = json.loads(ops_p.read_text(encoding="utf-8"))
+        rec_doc = json.loads(rec_p.read_text(encoding="utf-8"))
+        for it in ops_doc["items"]:
+            if it["id"] == "UC-01.return":
+                it.update(status="not_run", not_run_reason="hid failure", missing_prerequisites=["fake"])
+        ops_raw = json.dumps(ops_doc, ensure_ascii=False, indent=2).encode("utf-8")
+        ops_p.write_bytes(ops_raw)
+        rec_doc["operations_sha256"] = _sha(ops_raw)
+        rec_doc["item_statuses"]["UC-01.return"] = "not_run"
+        rec_doc["summary"]["failed"] -= 1
+        rec_doc["summary"]["not_run"] += 1
+        rec_raw = json.dumps(rec_doc, ensure_ascii=False, indent=2).encode("utf-8")
+        rec_p.write_bytes(rec_raw)
+        with self.assertRaisesRegex(ValueError, "cannot overwrite known.*as 'not_run'"):
+            ro.reconcile_matrix([(d_nr_fail, _sha(rec_raw))])
+
+        # Forged parse_batch_spec without digest rejected
+        with self.assertRaisesRegex(ValueError, "batch spec must be"):
+            ro.parse_batch_spec(str(drem))
+
+        _ = proto_mod
 
     def test_check_skip_rejects_non_readme_diff_and_non_pr_event(self) -> None:
         repo = self.tmp / "gitrepo"

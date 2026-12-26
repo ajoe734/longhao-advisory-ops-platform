@@ -45,7 +45,90 @@ PNG_FOOTER = b"\0\0\0\0IEND\xaeB\x60\x82"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
+FIGMA_NODE_ID_RE = re.compile(r"^\d+:\d+$")
+NON_DOM_CHECK_RE = re.compile(
+    r"^(?:api_only_|http_status$|status_code$|(?:GET|POST|PUT|PATCH|DELETE)\s+/|query:)",
+    re.IGNORECASE,
+)
 ITEM_ID_PATTERN = r"UC-(?:0[1-9]|1[0-9]|2[01])\.nav-(?:index|0[1-9]|10)"
+
+_STATE_LABEL = {
+    "index": "索引",
+    "entry": "入口",
+    "normal": "正常",
+    "exception": "例外",
+    "return": "退回",
+    "recovered": "恢復",
+}
+
+
+def _is_index_frame(frame: str) -> bool:
+    return bool(re.search(r"\b00\b", frame)) and _STATE_LABEL["index"] in frame
+
+
+def _is_uc_state_frame(frame: str, uc: str, state_key: str) -> bool:
+    return uc in frame and _STATE_LABEL[state_key] in frame
+
+
+def _is_any_valid_proto_frame(frame: str) -> bool:
+    return _is_index_frame(frame) or bool(re.search(r"UC-(?:0[1-9]|1[0-9]|2[01])\b", frame))
+
+
+def validate_graph_transition(item_id: str, observed_source: str, observed_dest: str) -> None:
+    """Validate observed source/destination frames against coverage.json + 05-prototype-map."""
+    meta = PROTOTYPE_ENTRIES[item_id]
+    uc = str(meta["uc"])
+    nav_key = str(meta["nav_key"])
+    uc_num = int(uc[3:])
+    next_uc = f"UC-{uc_num + 1:02}" if uc_num < 21 else None
+    src = observed_source.strip()
+    dst = observed_dest.strip()
+
+    if nav_key == "index":
+        require(_is_index_frame(src), f"{item_id}: source frame must be 00 索引, got {src!r}")
+        require(_is_uc_state_frame(dst, uc, "entry"), f"{item_id}: destination frame must be {uc} 入口, got {dst!r}")
+    elif nav_key == "01":
+        require(_is_uc_state_frame(src, uc, "entry"), f"{item_id}: source frame must be {uc} 入口, got {src!r}")
+        require(_is_uc_state_frame(dst, uc, "normal"), f"{item_id}: destination frame must be {uc} 正常, got {dst!r}")
+    elif nav_key == "02":
+        require(_is_uc_state_frame(src, uc, "entry"), f"{item_id}: source frame must be {uc} 入口, got {src!r}")
+        require(_is_uc_state_frame(dst, uc, "exception"), f"{item_id}: destination frame must be {uc} 例外, got {dst!r}")
+    elif nav_key == "03":
+        require(_is_uc_state_frame(src, uc, "exception"), f"{item_id}: source frame must be {uc} 例外, got {src!r}")
+        require(_is_uc_state_frame(dst, uc, "return"), f"{item_id}: destination frame must be {uc} 退回, got {dst!r}")
+    elif nav_key == "04":
+        require(_is_uc_state_frame(src, uc, "return"), f"{item_id}: source frame must be {uc} 退回, got {src!r}")
+        require(_is_uc_state_frame(dst, uc, "recovered"), f"{item_id}: destination frame must be {uc} 恢復, got {dst!r}")
+    elif nav_key == "05":
+        require(_is_uc_state_frame(src, uc, "normal"), f"{item_id}: source frame must be {uc} 正常, got {src!r}")
+        require(_is_uc_state_frame(dst, uc, "entry"), f"{item_id}: destination frame must be {uc} 入口, got {dst!r}")
+    elif nav_key == "06":
+        require(_is_uc_state_frame(src, uc, "normal"), f"{item_id}: source frame must be {uc} 正常, got {src!r}")
+        if next_uc is not None:
+            require(_is_uc_state_frame(dst, next_uc, "entry"), f"{item_id}: destination frame must be {next_uc} 入口, got {dst!r}")
+        else:
+            require(
+                _is_any_valid_proto_frame(dst) and not _is_uc_state_frame(dst, "UC-21", "normal"),
+                f"{item_id}: UC-21.nav-06 destination must be valid index/UC frame other than UC-21 正常, got {dst!r}",
+            )
+    elif nav_key == "07":
+        require(_is_uc_state_frame(src, uc, "recovered"), f"{item_id}: source frame must be {uc} 恢復, got {src!r}")
+        require(_is_uc_state_frame(dst, uc, "entry"), f"{item_id}: destination frame must be {uc} 入口, got {dst!r}")
+    elif nav_key == "08":
+        require(_is_uc_state_frame(src, uc, "recovered"), f"{item_id}: source frame must be {uc} 恢復, got {src!r}")
+        if next_uc is not None:
+            require(_is_uc_state_frame(dst, next_uc, "entry"), f"{item_id}: destination frame must be {next_uc} 入口, got {dst!r}")
+        else:
+            require(
+                _is_any_valid_proto_frame(dst) and not _is_uc_state_frame(dst, "UC-21", "recovered"),
+                f"{item_id}: UC-21.nav-08 destination must be valid index/UC frame other than UC-21 恢復, got {dst!r}",
+            )
+    elif nav_key in ("09", "10"):
+        require(uc in src, f"{item_id}: source frame must belong to {uc}, got {src!r}")
+        require(_is_any_valid_proto_frame(dst), f"{item_id}: destination frame must be valid prototype frame, got {dst!r}")
+        require(dst != src, f"{item_id}: destination frame must differ from source frame {src!r}")
+    else:
+        raise ValueError(f"{item_id}: unknown nav_key {nav_key!r}")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COVERAGE_PATH = REPO_ROOT / "tests/e2e/ux4_uat/windows/coverage.json"
@@ -191,14 +274,21 @@ def _validate_item(
     folder: Path | None,
     seen_images: dict[str, str],
     session_mode: str,
+    run_prototype_version: str | None = None,
 ) -> tuple[str, str]:
     require(isinstance(item, dict), "item must be an object")
     item_id = _check_non_empty_str(item.get("id"), "item.id")
     require(item_id in expected_ids, f"unexpected item id: {item_id}")
     status = item.get("status")
     require(status in VALID_STATUSES, f"invalid item status for {item_id}: {status!r}")
+    expected_meta = PROTOTYPE_ENTRIES[item_id]
     for field in ("uc", "action"):
         _check_non_empty_str(item.get(field), f"{item_id}.{field}")
+    require(item["uc"] == expected_meta["uc"], f"{item_id}.uc mismatch: expected {expected_meta['uc']!r}, got {item['uc']!r}")
+    require(
+        item["action"] == expected_meta["action"],
+        f"{item_id}.action mismatch: expected {expected_meta['action']!r}, got {item['action']!r}",
+    )
 
     ui_interactions = item.get("ui_interactions")
     require(isinstance(ui_interactions, list), f"{item_id}.ui_interactions must be a list")
@@ -214,6 +304,8 @@ def _validate_item(
         _check_non_empty_str(check.get("check"), f"{item_id}.assertions[{idx}].check")
         require(isinstance(check.get("passed"), bool), f"{item_id}.assertions[{idx}].passed must be bool")
         require("expected" in check and "actual" in check, f"{item_id}.assertions[{idx}] missing expected/actual")
+        if "kind" in check:
+            require(check["kind"] in ("dom", "http", "data"), f"{item_id}.assertions[{idx}].kind invalid")
 
     screenshots = item.get("screenshots")
     require(isinstance(screenshots, dict), f"{item_id}.screenshots must be an object")
@@ -229,13 +321,29 @@ def _validate_item(
         require(len(ui_interactions) >= 1, f"{item_id}: passed item requires real UI interaction")
         require(len(assertions) >= 1 and all(a["passed"] is True for a in assertions),
                 f"{item_id}: passed item requires passing visible assertions")
-        require(any(not a["check"].startswith("api_only_") for a in assertions),
-                f"{item_id}: passed item requires visible DOM assertion")
+        visible_dom = [
+            a for a in assertions
+            if a["passed"] is True
+            and not NON_DOM_CHECK_RE.match(str(a["check"]))
+            and a.get("kind", "dom") == "dom"
+        ]
+        require(len(visible_dom) >= 1, f"{item_id}: passed item requires visible DOM assertion")
+        visible_names = {str(a["check"]) for a in visible_dom}
+        require(
+            "source_frame_matches_graph" in visible_names and "destination_frame_matches_graph" in visible_names,
+            f"{item_id}: passed item requires passing source_frame_matches_graph and destination_frame_matches_graph DOM assertions",
+        )
         _check_non_empty_str(item.get("operator_session"), f"{item_id}.operator_session")
-        _check_non_empty_str(item.get("prototype_version"), f"{item_id}.prototype_version")
-        _check_non_empty_str(item.get("node_id"), f"{item_id}.node_id")
-        _check_non_empty_str(item.get("observed_source_frame"), f"{item_id}.observed_source_frame")
-        _check_non_empty_str(item.get("observed_destination_frame"), f"{item_id}.observed_destination_frame")
+        proto_ver = _check_non_empty_str(item.get("prototype_version"), f"{item_id}.prototype_version")
+        require(
+            run_prototype_version is not None and proto_ver == run_prototype_version,
+            f"{item_id}.prototype_version mismatch: expected {run_prototype_version!r}, got {proto_ver!r}",
+        )
+        node_id = _check_non_empty_str(item.get("node_id"), f"{item_id}.node_id")
+        require(FIGMA_NODE_ID_RE.fullmatch(node_id) is not None, f"{item_id}: invalid Figma node_id {node_id!r}")
+        src_frame = _check_non_empty_str(item.get("observed_source_frame"), f"{item_id}.observed_source_frame")
+        dst_frame = _check_non_empty_str(item.get("observed_destination_frame"), f"{item_id}.observed_destination_frame")
+        validate_graph_transition(item_id, src_frame, dst_frame)
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
     elif status == "failed":
@@ -296,15 +404,52 @@ def validate_prototype_data(
             require(len(png) > 100 and png.startswith(PNG_HEADER) and png.endswith(PNG_FOOTER),
                     f"invalid 1440x900 PNG: {name}")
 
+    proto_version_top = proto.get("prototype_version")
+    if proto_version_top is not None:
+        _check_non_empty_str(proto_version_top, "prototype.prototype_version")
+
     items = proto.get("items")
     require(isinstance(items, list), "prototype.items must be a list")
     expected_set = set(expected_ids)
     seen: dict[str, str] = {}
     seen_images: dict[str, str] = {}
+    std_transitions: dict[str, set[tuple[str, str, str]]] = {}
+    ind_transitions: dict[str, set[tuple[str, str, str]]] = {}
+    parsed_passed: dict[str, dict[str, object]] = {}
     for entry in items:
-        item_id, status = _validate_item(entry, expected_set, images, folder, seen_images, session_mode)
+        item_id, status = _validate_item(
+            entry,
+            expected_set,
+            images,
+            folder,
+            seen_images,
+            session_mode,
+            run_prototype_version=proto_version_top if isinstance(proto_version_top, str) else None,
+        )
         require(item_id not in seen, f"duplicate item id: {item_id}")
         seen[item_id] = status
+        if status == "passed":
+            assert isinstance(entry, dict)
+            parsed_passed[item_id] = entry
+            meta = PROTOTYPE_ENTRIES[item_id]
+            uc = str(meta["uc"])
+            sig = (str(entry["node_id"]), str(entry["observed_source_frame"]).strip(), str(entry["observed_destination_frame"]).strip())
+            if meta["nav_key"] not in ("09", "10"):
+                std_transitions.setdefault(uc, set()).add(sig)
+    for item_id, entry in parsed_passed.items():
+        meta = PROTOTYPE_ENTRIES[item_id]
+        if meta["nav_key"] in ("09", "10"):
+            uc = str(meta["uc"])
+            sig = (str(entry["node_id"]), str(entry["observed_source_frame"]).strip(), str(entry["observed_destination_frame"]).strip())
+            require(
+                sig not in std_transitions.get(uc, set()),
+                f"{item_id}: independent transition duplicates nav-index..08 transition {sig!r}",
+            )
+            require(
+                sig not in ind_transitions.get(uc, set()),
+                f"{item_id}: independent transition duplicates sibling nav-09/10 transition {sig!r}",
+            )
+            ind_transitions.setdefault(uc, set()).add(sig)
     missing_ids = [item_id for item_id in expected_ids if item_id not in seen]
     require(not missing_ids, f"missing item ids: {missing_ids}")
 
@@ -481,6 +626,8 @@ def collect(
     scope: str,
     runner_sha: str,
     cdp_url: str | None = None,
+    node_map: Path | None = None,
+    prototype_version: str | None = None,
 ) -> int:
     check_no_forbidden_env()
     check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha, require_runner_sha=True)
@@ -568,6 +715,10 @@ def collect(
         ]
         if cdp_url:
             cmd.extend(["--cdp-url", cdp_url])
+        if node_map is not None:
+            cmd.extend(["--node-map", str(node_map.resolve())])
+        if prototype_version:
+            cmd.extend(["--prototype-version", prototype_version])
 
         report["stage"] = "browser"
         write_json(receipt_path, report)
@@ -725,6 +876,8 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--scope", choices=sorted(SCOPES), default=FULL_SCOPE)
     parser.add_argument("--runner-sha")
     parser.add_argument("--cdp-url")
+    parser.add_argument("--node-map", type=Path)
+    parser.add_argument("--prototype-version")
     parser.add_argument("--sha256")
     parser.add_argument("--allow-item-failures", action="store_true")
     parser.add_argument("--reject-not-run", action="store_true")
@@ -797,6 +950,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             scope=args.scope,
             runner_sha=args.runner_sha,
             cdp_url=args.cdp_url,
+            node_map=args.node_map,
+            prototype_version=args.prototype_version,
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
         print(f"Rejected: {exc}", file=sys.stderr)
