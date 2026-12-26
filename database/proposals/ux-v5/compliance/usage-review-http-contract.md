@@ -55,7 +55,9 @@ GET 通過原角色、租戶與素材可見性檢查，離開儲存交易後，�
 | UC-21 事故受理 | `accepted_incident` 依租戶、素材及轉出編號取得受理。時間須在轉出與查詢之間。顯示既有 `escalation.incident_ref`，不自動結案 | 保留空值與轉出紀錄 |
 | UC-15 活動分攤 | `activity_expense` 依租戶、素材、使用編號取得該活動分攤，再比對來源碼。`uses[].expense` 包含 `voucher_id`、正整數 `allocation_version` 與非負整數 `amount_twd_cents`。與登錄成本不同時提示財會核對 | 省略 `expense`，不把缺憑證算作實支零元 |
 
-錯置、時間不符、金額越界或讀取故障回 503 `COMPLIANCE_HANDOFF_UNAVAILABLE`。僅合成環境以 `SyntheticChannel` 提供資料，限平台管理者透過既有開發入口宣告。尚無 UC-15、UC-21 正式來源驗證。
+受信宿主可用 `PlatformRuntime.bootstrap(compliance_handoffs=reader)` 注入獨立的 `HandoffPort`。此入口只讀本地投影，不能建立支出、發送通知或代替 UC-21 受理。組裝時一次選定來源。無資料時保留未核對狀態，錯置、時間不符、金額越界或來源讀取故障（`OSError`）回 503 `COMPLIANCE_HANDOFF_UNAVAILABLE`，兩者都不改查通路宣告。
+
+只有合成環境且未指定獨立讀取來源時，才由合成通路提供測試資料。開發入口限平台管理者宣告。UC-15 的 `payables.ports.Voucher` 有憑證層級的總額及分攤版次，欠缺逐筆使用的來源碼與已確認分攤。UC-21 的 `recovery.security_incident_ports.Impact` 有事故編號及影響版本，欠缺依素材、轉出編號核對的受理時間與收據。兩個正式來源均未接通。
 
 本卡新增的 `ComplianceReviewedUse` 已納入選填的 `expense`。S18.2 讀取該欄位，舊回應仍合法。命令輸入、事件、資料表與權限不變。[回應驗證](../../../../tests/modules/compliance/test_ux5_subflow_behavior.py) 使用 `ComplianceUsageReview` 檢查含分攤的 GET，並比對使用與轉出命令的原收據。
 
