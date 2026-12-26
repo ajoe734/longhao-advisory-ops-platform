@@ -133,7 +133,7 @@ class FixtureVault:
         return (self.folder / ciphertext.hex()).read_bytes()
 
 
-def _service(dsn, folder):
+def _service(dsn, folder, *, allow_unmatched_staff_link=None):
     repository = PostgresRepository(dsn, FixtureVault(folder), receipt_retention=timedelta(days=1))
     provider = FakeIdentityProvider({"fixture"}, "ops")
     evidence = FakeEvidenceStore()
@@ -148,7 +148,7 @@ def _service(dsn, folder):
             evidence.add(tenant, REVIEW_EVIDENCE, sha256="a"*64)
     return CustomerIdentityApplicationService(
         repository, provider, evidence, FakeCustomerSources(), clock=lambda: NOW,
-        hmac_key=b"s" * 32, environment="test",
+        hmac_key=b"s" * 32, environment="test", allow_unmatched_staff_link=allow_unmatched_staff_link,
     )
 
 
@@ -480,7 +480,7 @@ def test_identity_conflict_error_replay_and_protected_data_failure(pg, operator,
     assert pg.db.execute("SELECT outcome,resource_id::text FROM core.audit_event WHERE action='m01.link_external_identity'").fetchall() == [
         ("denied", case["id"])] * 2
     assert pg.service().get_customer_merge(operator, case["id"]).data["identity_evidence_required"]
-    assert pg.service().get_customer_360(operator, first).data["identity_review"] == {"pending": True, "case_ids": [case["id"]]}
+    assert pg.service().get_customer_360(operator, first)["identity_review"] == {"pending": True, "case_ids": [case["id"]]}
     with pytest.raises(ConflictError) as error:
         pg.service().create_application(operator, application_body(first), idempotency_key="blocked-new")
     assert error.value.code == "identity_review_pending"
@@ -514,7 +514,7 @@ def test_staff_link_shared_contact_is_atomic_and_keeps_submission_separate(pg, o
         with pytest.raises(ConflictError) as error:
             link()
         assert error.value.code == "identity_link_conflict"
-    assert tuple(a-b for a, b in zip(_counts(pg.db), before)) == (1, 1, 1, 0, 0, 0, 1, 2, 1, 1)
+    assert tuple(a - b for a, b in zip(_counts(pg.db), before)) == (1, 1, 1, 0, 0, 0, 1, 2, 1, 1)
     received = _ingest(pg.service(), dict(_body(1), verified_identity_proof_ref=PROOF_B)).data
     source = received["customer_id"]
     assert source not in {target, first}
@@ -522,12 +522,31 @@ def test_staff_link_shared_contact_is_atomic_and_keeps_submission_separate(pg, o
     assert {(c["source_customer_id"], c["target_customer_id"]) for c in cases} == {(source, target), (source, first)}
     assert len(cases) == (2 if third_party else 1)
     assert pg.db.execute("SELECT count(*) FROM customer.merge_case_statement").fetchone() == (0,)
+    assert pg.db.execute("SELECT count(*) FROM customer.merge_link_hold").fetchone() == (1,)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        pg.db.execute("DELETE FROM customer.merge_link_hold")
+    with pytest.raises(NotFoundError):
+        pg.service().get_customer(customer_context(source), target)
     for customer in (target, source):
-        assert pg.service().get_customer_360(operator, customer).data["identity_review"]["pending"]
+        assert pg.service().get_customer_360(operator, customer)["identity_review"]["pending"]
     with pytest.raises(ConflictError) as error:
         pg.service().complete_registration_review(operator, RID, {"conclusion": "accepted"}, expected_version=1,
                                                   idempotency_key="review-held")
     assert error.value.code == "identity_review_pending"
+
+
+def test_staff_link_without_contact_match_can_require_independent_review(pg, operator, supervisor):
+    customer = create_customer(pg.service(), operator, PROOF_C, "customer-one").data["id"]
+    service = _service(pg.dsn, pg.folder, allow_unmatched_staff_link=False)
+    with pytest.raises(ConflictError) as error:
+        service.link_external_identity(operator, customer, dict(provider="legendflow", verified_proof_ref=PROOF_A),
+                                       expected_version=1, idempotency_key="review-all")
+    assert error.value.code == "identity_link_conflict"
+    source = _ingest(pg.service(), _body(1)).data["customer_id"]
+    assert source != customer
+    [case] = pg.service().list_customer_merges(supervisor).data["items"]
+    assert (case["source_customer_id"], case["target_customer_id"]) == (source, customer)
+    assert pg.service().get_customer_merge(operator, case["id"]).data["identity_evidence_required"]
 
 
 def test_successful_staff_link_persists_new_contact_for_later_accounts(pg, operator, supervisor):
@@ -833,7 +852,7 @@ def test_a_stored_request_for_evidence_leaves_the_sign_up_proof_a_hint(pg, opera
 def _no_merge_writes(pg):
     """Check inserts and updates across both tenants, excluding the required failure audit."""
     tables = ("customer.customer", "customer.external_identity", "customer.merge_case",
-              "customer.merge_case_statement", "customer.merge_case_evidence", "customer.customer_alias",
+              "customer.merge_case_statement", "customer.merge_case_evidence", "customer.merge_link_hold", "customer.customer_alias",
               "core.outbox", "core.inbox", "core.idempotency_record", "customer.command_response")
 
     def snapshot():
@@ -862,8 +881,8 @@ def test_a_stored_link_conflict_with_a_sign_up_proof_still_requires_identity_evi
                     expected_version=1, idempotency_key="conflict-" + proof,
                 )
             assert error.value.code == "identity_link_conflict"
-        assert tuple(a-b for a, b in zip(_counts(pg.db), before)) == (0, 0, 0, 0, 0, 0, 1, 0, 1, 1)
-        assert pg.service().get_customer_360(operator, customer).data["identity_review"] == {"pending": True, "case_ids": [case_id]}
+        assert tuple(a - b for a, b in zip(_counts(pg.db), before)) == (0, 0, 0, 0, 0, 0, 1, 0, 1, 1)
+        assert pg.service().get_customer_360(operator, customer)["identity_review"] == {"pending": True, "case_ids": [case_id]}
     assert pg.db.execute("SELECT status, version FROM customer.merge_case").fetchall() == [("rejected", 2)]
     view = pg.service().get_customer_merge(supervisor, case_id).data
     assert (view["status"], view["identity_evidence_required"]) == ("evidence_requested", True)

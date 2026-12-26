@@ -14,6 +14,7 @@ from .domain import (
     CLOSED_APPLICATIONS,
     CONTACT_MATCH,
     EVIDENCE_REQUESTED,
+    LINK_CONFLICT,
     ActorContext,
     Application,
     AuditEvent,
@@ -315,8 +316,9 @@ class CustomerIdentityApplicationService:
 
             # Preserve the direction of an existing contact hint. A new account
             # awaiting review with a third person must also stay separate here.
-            source, target = (owner, customer) if owner.id in state.unresolved_identities(context.tenant_id) else (customer, owner)
-            case = self._identity_hint(state, context, source.id, target.id, linked.proof_ref, "external_subject_conflict", now)
+            pending_source = any(case.source_customer_id == owner.id for case in state.unresolved_merges(context.tenant_id))
+            source, target = (owner, customer) if pending_source else (customer, owner)
+            case = self._identity_hint(state, context, source.id, target.id, linked.proof_ref, LINK_CONFLICT, now)
             if case.target_customer_id == customer_id:
                 state.link_holds.setdefault((context.tenant_id, case.id), context.actor_id)
             # Return the refusal after the hint, denial audit and replay receipt commit.
@@ -523,7 +525,10 @@ class CustomerIdentityApplicationService:
             else:
                 case.status = "rejected"
                 if body["decision"] == "request_changes":
-                    case.reason_code = f"{EVIDENCE_REQUESTED}{reason}"[:80]
+                    # Preserve the kind of hint for the drawer. The review statement
+                    # above keeps the complete reason even if the code is truncated.
+                    origin = f"{LINK_CONFLICT}:" if case.reason_code == LINK_CONFLICT else ""
+                    case.reason_code = f"{EVIDENCE_REQUESTED}{origin}{reason}"[:80]
             return self._merge_outcome(case, context, 200)
 
         return self._run_command(context, "decide_customer_merge", idempotency_key, {"merge_case_id": merge_case_id, **body}, correlation_id, mutate)
@@ -2653,6 +2658,8 @@ class CustomerIdentityApplicationService:
             state.customers[(tenant, customer.id)] = customer
             for match in sorted(matches):
                 self._identity_hint(state, context, customer.id, match, proof_ref, CONTACT_MATCH, now)
+            if link_to is not None and not matches:
+                self._identity_hint(state, context, customer.id, link_to.id, proof_ref, LINK_CONFLICT, now)
             self._emit(
                 state, event_type="customer.created", tenant_id=tenant, aggregate_type="customer",
                 aggregate_id=customer.id, aggregate_version=customer.version, correlation_id=correlation_id,

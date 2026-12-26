@@ -1926,8 +1926,16 @@ def no_merge_writes(desk, *, rejected=1):
     with effects(desk, **({"rejected": rejected} if rejected else {})):
         yield
     after = desk.repo.snapshot()
-    for name in ("customers", "identities", "merge_cases", "aliases", "outbox", "idempotency"):
+    for name in ("customers", "identities", "merge_cases", "link_holds", "aliases", "outbox", "contact_index"):
         assert getattr(after, name) == getattr(before, name), name
+    # A snapshot deep-copies exceptions, which otherwise compare by object identity.
+    assert after.idempotency.keys() == before.idempotency.keys()
+    for key, saved in before.idempotency.items():
+        current = after.idempotency[key]
+        assert replace(current, error=None) == replace(saved, error=None)
+        assert type(current.error) is type(saved.error)
+        if saved.error:
+            assert vars(current.error) == vars(saved.error)
 
 
 def link_conflict(desk, customer, proof, *, key=None):
@@ -2024,6 +2032,10 @@ def test_d_n01_staff_link_and_receipt_keep_shared_accounts_separate(desk, dual_r
     assert (added["id"], added["version"]) == (case, 2)
     refused(desk.decide(case, "approve", actor=OPERATOR, version=2), 403, "maker_checker_violation")
     assert desk.decide(case, "approve", version=2, evidence=False).json()["status"] == "applied"
+    with effects(desk, **DONE):
+        again = desk.send(OPERATOR, f"/customers/{target.customer}/identity-links",
+                          {"provider": "legendflow", "verified_proof_ref": account.proof}, version=1)
+    assert again.status_code == 201 and again.json()["customer_id"] == target.customer
     assert desk.deliver(desk.event(account, 2))["customer_id"] == target.customer
     assert desk.conclude(account.rid, 2).status_code == 201
 

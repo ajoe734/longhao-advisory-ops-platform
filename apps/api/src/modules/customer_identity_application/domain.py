@@ -604,6 +604,7 @@ class SyncInvestigation:
 CLOSED_APPLICATIONS = {"accepted", "rejected", "withdrawn"}
 # M01 opened this case itself because two accounts share a phone or an email.
 CONTACT_MATCH = "verified_contact_match_requires_review"
+LINK_CONFLICT = "external_subject_conflict"
 # Stored reason of a review that asked for more evidence. Proposers cannot use this prefix.
 EVIDENCE_REQUESTED = "request_changes:"
 
