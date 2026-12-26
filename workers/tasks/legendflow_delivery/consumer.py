@@ -286,6 +286,9 @@ class M09EventConsumer:
             raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
         if set(envelope["payload"]) != payload_fields:
             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
+        if (aggregate_type in {"publication", "entitlement"}
+                and envelope["aggregate_id"] != envelope["payload"][aggregate_type + "_id"]):
+            raise ValidationError("event aggregate does not match payload", code="event_scope_mismatch")
         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
 

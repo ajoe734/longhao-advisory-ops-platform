@@ -252,9 +252,10 @@ class _Unit:
 
     def load_deliveries(self, state: StoreState) -> None:
         query = "SELECT * FROM delivery.message WHERE tenant_id=%s"
-        if self.scope.area == "feed":
-            rows = self.rows(query + " AND customer_id=%s AND channel='legendflow'",
-                             require_uuid(self.scope.customer_id, "customer_id"))
+        if self.scope.area in {"report_access", "feed"}:
+            if self.scope.area == "feed":
+                query += " AND channel='legendflow'"
+            rows = self.rows(query + " AND customer_id=%s", require_uuid(self.scope.customer_id, "customer_id"))
         else:
             rows = self.rows(query)
         for row in rows:

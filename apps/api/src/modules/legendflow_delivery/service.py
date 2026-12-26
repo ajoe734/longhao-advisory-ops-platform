@@ -261,7 +261,7 @@ class LegendflowDeliveryService:
         correlation_id = self._correlation(correlation_id)
         action = "request_member_report_access"
 
-        scope = Scope(context.tenant_id, area="report_access")
+        scope = Scope(context.tenant_id, area="report_access", customer_id=context.customer_id)
         try:
             self._require_member(context)
             state = self.repository.read(lambda state: state, scope=scope)

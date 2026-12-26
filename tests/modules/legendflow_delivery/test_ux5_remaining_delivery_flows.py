@@ -180,3 +180,57 @@ def test_exact_link_check_distinguishes_repair_rights_and_withdrawal(m09, operat
     service.report_access.sign.assert_not_called()
     audit = service.repository.snapshot().audit_events[-1]
     assert (audit.aggregate_id, audit.reason_code) == (row["id"], "withdrawn")
+
+
+def test_only_failed_notice_redriven_for_former_recipient(m09, operator, supervisor):
+    from modules.legendflow_delivery.domain import StaleVersionError
+    from modules.legendflow_delivery.ports import RecipientSnapshot
+
+    service = m09["service"]
+    seed_publication(m09)
+    recipients = []
+    for member in [MEMBER_A, MEMBER_B]:
+        right = str(uuid4())
+        set_entitlement(m09, customer_id=member, entitlement_id=right)
+        recipients.append(RecipientSnapshot(str(uuid4()), member, right, 1, "active_entitlement"))
+    m09["recipients"].set(TENANT, PUBLICATION_X, recipients)
+    dispatch(m09)
+    worker = DispatchWorker(service)
+    assert worker.run_once("original", TENANT).accepted == 2
+    for message in service.repository.snapshot().deliveries.values():
+        confirm(m09, message)
+        set_entitlement(m09, customer_id=message.customer_id, entitlement_id=message.entitlement_id, state="terminated")
+    consumer = M09EventConsumer(service.repository, service)
+    event = decision("corrected")
+    with pytest.raises(ValidationError):
+        consumer.consume(dict(event, aggregate_id=str(uuid4())))
+    assert len(service.repository.snapshot().deliveries) == 2
+    consumer.consume(event)
+    notices = {m.customer_id: m for m in service.repository.snapshot().deliveries.values() if m.is_notice}
+    port = m09["channel_send"]
+    port.send = Mock(wraps=port.send)
+    failed_key = notices[MEMBER_A].provider_idempotency_key
+    port.queue(failed_key, *[SendOutcome("rejected", error_code="temporary")] * 5)
+    for _ in range(5):
+        worker.run_once("notices", TENANT)
+        m09["clock"].advance(60)
+    snapshot = service.repository.snapshot()
+    job = snapshot.jobs[TENANT, snapshot.job_by_message[TENANT, notices[MEMBER_A].id]]
+    assert job.status == "dead_letter"
+    body = {"approved_by": supervisor.actor_id, "expected_event_id": job.dead_letter_event_id,
+            "revalidate_entitlement": True, "revalidate_content_expiry": True, "reason_code": "confirmed_failure"}
+
+    def retry(actor, version):
+        return service.redrive_delivery_event(actor, job.id, body, expected_version=version, idempotency_key="retry-notice")
+
+    with pytest.raises(ForbiddenError):
+        retry(operator, job.version)
+    with pytest.raises(StaleVersionError):
+        retry(supervisor, job.version + 1)
+    assert retry(supervisor, job.version).status == 202
+    assert retry(supervisor, job.version).idempotency_replayed
+    assert worker.run_once("retry", TENANT).accepted == 1
+    keys = [call.args[2] for call in port.send.call_args_list]
+    assert keys.count(failed_key) == 6 and keys.count(notices[MEMBER_B].provider_idempotency_key) == 1
+    assert len(keys) == 7
+    assert all(m.status == "delivered" for m in service.repository.snapshot().deliveries.values() if not m.is_notice)
