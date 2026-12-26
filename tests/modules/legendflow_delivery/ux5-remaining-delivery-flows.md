@@ -50,3 +50,51 @@ UX4 #86 `1cf5a796` 已有自動發布、受眾快照及逐人回執。以下沿�
 - S08.1 已有列表、逐人回執、查詢與重驅。需修改的全部成功、部分未知、權益不符、報告連結不可讀由 DeliveryMonitor 和 RedriveReconciliation 顯示，摘要限可見資料。保留共用載入、空白、錯誤、過期、衝突、權限、確認與重讀流程。
 - S08.2 原有更正及撤回。補修訂待簽、撤回完成、通知部分失敗、舊連結權益不足及版本關聯。客服／營運查核不簽會員票券。共用 screens 掛接與 1440×900 繁中 DOM 測試交 steward。VM 禁止啟動瀏覽器服務，無實機截圖、焦點與排版驗收。
 - 見 database/proposals/ux-v5/delivery/remaining-contract.md 及同名 patch。GET /deliveries 選填過濾及查核、角色矩陣、host、產生器、共用畫面、測試與通知 SQL 僅提案。原 PG 唯一鍵及目的限制會擋第二筆通知，整合前禁止單獨部署 consumer。現役 migrations、共用契約與事件格式未改。通知沿用 inbox 交易與狀態 outbox，原版、原交付及回執保留。只有明確應通知且有收件證據才建通知，單純受理不推定送達。
+
+## G1 至 G9 正式探針與接回點
+
+原樣抽出 DEV-15 的 11 個反例。基準退出 1，9 敗 2 過。實作版 `abc69c2a62850b0a0194d909d8a7188adfa47e3f` 退出 1，6 敗 5 過。保留失敗，不把替代測試計入原探針。
+
+|探針|結果|正式入口與原因|
+|---|---|---|
+|G1|未過|M09 plugin._common_grant 需要 M07 common_report_authority。無正式分類證明時 403，測試權威可跨等級讀共同版本且無個人訊號。待 UX5-RESEARCH。|
+|G2|未過|sales 未注入授權時 GET /deliveries 為 403。HistoryAuthority 逐頁驗租戶、人員、會員、效期、發布與報告版，僅回該版自報採納，遮蔽通路憑據與回執。CRM、採納資料、S00.2 及共用契約待接。|
+|G3|未過|單獨 delivery_supervisor 未獲授權為 403。與 G2 同由 test_history_needs_current_authority_for_actor_member_and_version 驗證授權後查詢、過期與錯版。待 steward 核對角色及正式注入。|
+|G4a|未過|舊探針要求暫停中有可執行動作。M09 不開放逕行復權，接收 M02 suspended → active 後才重驗。M02 正式入口與終止測資由 UX5-SUBSCRIPTION 持有。|
+|G4b、G4c|已過|基準已擋過期死信及不可讀原報告，未重做。|
+|G5|已過|撤回後 queue_notices 另建通知，晚到受領證據亦去重，通知不進建議 feed。|
+|G6|已過|GET /deliveries 依 publication_id 於分頁前篩選，不混入其他發布件。|
+|G7|已過|曾收件的已終止本人仍可收必要撤回通知，不取得新建議。|
+|G8|未過|舊探針要求會員端三個不同 code。保留既有 403 report_access_not_entitled，區分安全 detail。內部 check_delivery_id 回原版可讀、不可讀、權益不足、撤回、更正、撤銷、變動或不可用，含查核稽核。|
+|G9|未過|舊探針要求終止後可讀或另碼。依既有 DEV-15 拒讀契約保留 403，同本人歷史另提示紀錄保留。核定保留政策及會員錯誤契約待母卡確認。|
+
+## G18 與退修重現
+
+- 基準同一 OPS 探針退出 1，lookup/send 為 0/2。修後 `8d9172beafe87b97286e5232cd288a68b6704fc8` 及本輪實作版退出 0，首送 0/1，還原後 1/1。DispatchWorker 只經 process_job。送前先以租戶、原訊息及供應者鍵的雜湊保留嘗試代次。相同代次、未知或未結意圖只能查原鍵。接受證據限制後續矛盾回覆，不代替權威查詢。
+- `1d2d28f8e51ef16cee13a78784f8b83b3a57842c` 加 test_ux5_restore_delivery.py -k contradictory 反例，原鍵但異筆拒絕誤列 failed，退出 1。修於 `1c3ad304a556007e1076f60c5eb23e76f8c81739`，worker 與人工查詢都維持 unknown。另覆蓋查詢斷線、逾時、無結果、異鍵、無法綁定的 reference。原發送總數保持一。
+- `0f9cb6a36bd823b65346cd0c43abab05b44cff83` 用新增 M08 測試重現倒接舊版未拒絕，退出 1。修於 `77e7937d073538562c1a8bdfbda6145f0f513196`，M08 全量 108 過，至實作版 M08 後端及測試無差異。
+- PG 提案試驗以原始派送前資料庫的複本重建宿主，兩次 worker 共用獨立派送紀錄與同一 fake 通路。驗證 1/1 及兩筆獨立回執，1 過。先前試稿誤用同一 event_id 觸發衝突，已改為獨立事件。正式部署須先確認所有程序共用鎖定且持久的 XDG_STATE_HOME/longhao/delivery.sqlite3，保留期涵蓋備份。此驗證限還原已有相同訊息 ID 的佇列，未涵蓋日誌一併遺失、導入前的舊件或從零重建新 ID。
+- 合併後 OPS 接回 G18，確認還原邊界、權威鍵回覆與維運設定。外部 LegendFlow 仍缺固定實作的 provider contract 與真實收據。未操作外部專案、真人通路、真實簽署或發布。母卡 operational_acceptance_sha 及 ux_v5_acceptance_report 均保留。
+
+## 重跑方式
+
+根目錄執行，PY 指向含專案相依與測試用 PG 的 Python。兩模組的同名 conftest 須分程序執行，一起選案曾有八個收集錯誤。暫存探針用 importlib，避免暫存目錄同名套件遮蔽 workers。開發中曾因參數順序語法錯誤中止收集，修正後重跑。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+export XDG_STATE_HOME=$(mktemp -d)
+L=tests/modules/legendflow_delivery
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules/recovery/probe_ux5_open_gaps.py -k test_g18 --tb=short
+"$PY" -m pytest -q -rs --tb=short -p no:cacheprovider tests/modules/publication
+"$PY" -m pytest -q -rs --tb=short --durations=8 -p no:cacheprovider "$L"
+python3 -m pytest -q -p no:cacheprovider --tb=short "$L"/{test_ux5_restore_delivery,test_ux5_remaining_delivery_flows,test_ux5_partial_recovery,test_contract_worker_http,test_uat,test_security_automation,test_ui_contract}.py
+"$PY" -m pytest -q -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage
+R=$(mktemp -d)
+awk '/^```python$/{p=1;next}/^```$/{p=0}p' "$L/ux5-delivery-subflow-behavior.md" > "$R/test_gaps.py"
+"$PY" -m pytest -q --import-mode=importlib --tb=short -p no:cacheprovider --rootdir=. "$R/test_gaps.py"
+git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch
+(cd "$R" && git apply --include=apps/admin/tests/ux5-delivery-history.mjs - < "$OLDPWD/database/proposals/ux-v5/delivery/remaining-contract.patch")
+(cd apps/admin && npm run build && node --test "$R/apps/admin/tests/ux5-delivery-history.mjs" ../../tests/modules/{legendflow_delivery,publication}/*.test.mjs)
+```
+
+提案 PG 及暫存重產命令另見 remaining-contract.md。暫存重產 513 schemas、252 paths、275 operations、70 events、275 fixtures，核對三參數、七欄位及兩角色。Node 22.23.5 建置通過，有大於 500 kB 的既有分塊警告。含提案 jsdom 一案共 60 過、零略過。快速組 95 過，儲存測試選案檢查 1 過 48 未選。G18 1 過 3 未選。新 Python 案位於兩模組 test_*.py。
