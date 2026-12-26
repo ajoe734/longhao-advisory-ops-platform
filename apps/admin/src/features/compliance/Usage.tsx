@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  audiences, channels, ComplianceApi, purposes,
+  audiences, channels, ComplianceApi, purposes, sameUsageTarget,
   type Material, type Metrics, type Observation, type ReviewedUse, type UsageCase, type UsageOperation, type UsageReview, type UsageTarget,
 } from "./api";
 import { StatePanel } from "../../shell/states";
@@ -22,7 +22,8 @@ const named = (names: Record<string, string>, key: string) => Object.hasOwn(name
 const place = (item: Pick<UsageTarget, "channel" | "placement_ref">) => `${named(channels, item.channel)}／${item.placement_ref}`;
 const list = (items: string[]) => items.map(item => named(differences, item)).join("、");
 const find = (view: UsageReview, id: string) => view.deviations.find(item => item.id === id);
-const findTarget = (view: UsageReview, id: string, target: string) => find(view, id)?.targets.find(item => item.id === target);
+const findTarget = (view: UsageReview, id: string, target: UsageTarget) =>
+  find(view, id)?.targets.find(item => sameUsageTarget(item, target));
 const progress = (item: UsageCase) => (["pending", "unknown", "stopped"] as const).map(status =>
   `${targetStatus[status]} ${item.targets.filter(target => target.status === status).length}`).join(" · ");
 
@@ -119,7 +120,7 @@ function Target({ commands, view, item, target }: Command & { item: UsageCase; t
       prepare={async data => {
         const reason = value(data, "reason");
         return { body: { ...ids, reason }, verifyResult: (next, actor) => {
-          const saved = findTarget(next, item.id, target.id);
+          const saved = findTarget(next, item.id, target);
           return saved?.status === "unknown" && saved.takedown?.reason === reason && !saved.takedown.lookups.length
             && (!actor || saved.takedown.requested_by === actor);
         } };
@@ -127,7 +128,7 @@ function Target({ commands, view, item, target }: Command & { item: UsageCase; t
     <UsageForm {...common} operation="recheck_compliance_usage_takedown" path="takedown-checks" label={`查原撤回結果：${place(target)}`}
       subject={`${subject} 查原`} complete="已查詢原要求。結果請見該通路狀態。"
       prepare={async () => ({ body: ids, verifyResult: (next, actor) => {
-        const saved = findTarget(next, item.id, target.id)?.takedown;
+        const saved = findTarget(next, item.id, target)?.takedown;
         return !!saved && !!takedown && saved.request_id === takedown.request_id && saved.lookups.length === takedown.lookups.length + 1
           && (!actor || saved.lookups.at(-1)?.actor_id === actor);
       } })} />
@@ -135,12 +136,15 @@ function Target({ commands, view, item, target }: Command & { item: UsageCase; t
       subject={`${subject} 人工核驗`} complete="已保存人工核驗證據。" fields={["reason"]}
       prepare={async data => {
         const reason = value(data, "reason");
+        const stoppedAt = moment(data, "stopped_at");
         const evidence = await api.evidence("合成通路人工核驗", value(data, "evidence"));
-        return { body: { ...ids, stopped_at: moment(data, "stopped_at"), reason, evidence_asset_id: evidence.asset_id },
+        return { body: { ...ids, stopped_at: stoppedAt, reason, evidence_asset_id: evidence.asset_id },
           verifyResult: (next, actor) => {
-            const saved = findTarget(next, item.id, target.id);
+            const saved = findTarget(next, item.id, target);
             const proof = saved?.takedown?.receipt;
             return saved?.status === "stopped" && !!proof?.evidence && sameEvidence(proof.evidence, evidence) && proof.reason === reason
+              // The server omits zero fractions on whole seconds. Do not round a different instant.
+              && (proof.stopped_at === stoppedAt || proof.stopped_at === stoppedAt?.replace(/\.000Z$/, "Z"))
               && saved.takedown?.request_id === takedown?.request_id && (!actor || proof.verified_by === actor);
           } };
       }}>

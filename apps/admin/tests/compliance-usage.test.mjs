@@ -101,6 +101,12 @@ async function login(t, actor) {
       hooks.changeUseReply(material.uses.at(-1));
       reply.body = JSON.stringify(material);
     }
+    if (hooks.changeReviewReply && reply.status === 200) {
+      const body = JSON.parse(reply.body);
+      const view = body.result ?? body;
+      if (view.deviations) hooks.changeReviewReply(String(url), view);
+      reply.body = JSON.stringify(body);
+    }
     if (method === "GET" && hooks.missingPreview === String(url)) {
       const material = JSON.parse(reply.body);
       material.versions.at(-1).content = "";
@@ -566,6 +572,61 @@ test("S18.2 同意聯絡識別碼逐行去重，回執須保留原講者資格�
     assert.deepEqual(use.activity.consent_refs, ["合成識別 A", "合成識別 B"]);
     assert.equal(use.consent_evidence.asset_id, use.activity.consent_evidence_asset_id);
   }
+});
+
+test("S18.2 人工核驗的停止時間、通路與位置須與原筆一致，錯置時只查原鍵", async t => {
+  const item = await approved();
+  await used(item, "manual-banner", 400);
+  await send("compliance-supervisor", item.path + "/decisions", { ...exact(item.view.versions[0]), decision: "withdraw",
+    reason: "合成撤回", evidence_asset_id: await upload("compliance-supervisor", fresh("合成證據")) }, item.view.version);
+  const state = await review(item.view.id);
+  const [opened] = state.deviations;
+  const [target] = opened.targets;
+  const ids = { case_id: opened.id, target_id: target.id };
+  const path = item.path + "/usage-review";
+  const pending = await send("marketing", path + "/takedowns", { ...ids, reason: "合成待核驗" }, state.version);
+  const unknown = await send("marketing", path + "/takedown-checks", ids, pending.version);
+  const checker = await login(t, "compliance-reviewer");
+  await checker.open(item.title);
+  // Only alter transport responses. The actual command, original receipt and read-back use the real API.
+  checker.hooks.changeReviewReply = (url, view) => {
+    if (url.endsWith("/takedown-verifications")) view.deviations[0].targets[0].takedown.receipt.stopped_at = target.last_observed_at;
+  };
+  await checker.submit("保存人工核驗：網站／manual-banner", {
+    stopped_at: await afterObservation(target.last_observed_at), reason: "合成核驗結論", evidence: fresh("合成核驗畫面"),
+  });
+  await checker.until(() => checker.button("查詢原筆") || checker.text(usage).includes("已保存人工核驗證據"));
+  assert.ok(checker.button("查詢原筆"), "錯誤停止時間不可作為核驗成功的依據");
+  assert.doesNotMatch(checker.text(usage), /已保存人工核驗證據|已確認停止 1/);
+  const [sent] = checker.posts("/takedown-verifications");
+  for (const [suffix, change] of [
+    ["/command-receipts:lookup", { channel: "email" }],
+    ["/usage-review", { placement_ref: "other-banner" }],
+  ]) {
+    let changed = false;
+    checker.hooks.changeReviewReply = (url, view) => {
+      if (url.endsWith(suffix)) {
+        Object.assign(view.deviations[0].targets[0], change);
+        changed = true;
+      }
+    };
+    await checker.press("查詢原筆");
+    await checker.until(() => changed && (checker.button("查詢原筆") || checker.text(usage).includes("原命令已確認提交")));
+    assert.ok(checker.button("查詢原筆"), suffix);
+    assert.doesNotMatch(checker.text(usage), /原命令已確認提交|已確認停止 1|other-banner/);
+  }
+  checker.hooks.changeReviewReply = undefined;
+  await checker.press("查詢原筆");
+  await checker.seen("原命令已確認提交", usage);
+  await checker.seen("待撤回 0 · 結果未知 0 · 已確認停止 1", usage);
+  const saved = await review(item.view.id);
+  assert.equal(saved.version, unknown.version + 1);
+  const proof = saved.deviations[0].targets[0].takedown.receipt;
+  assert.equal(new Date(proof.stopped_at).toISOString(), sent.body.stopped_at);
+  assert.equal(proof.evidence.asset_id, sent.body.evidence_asset_id);
+  assert.equal(checker.posts("/takedown-verifications").length, 1);
+  assert.deepEqual(checker.posts("/command-receipts:lookup").map(post => post.body.idempotency_key),
+    Array(3).fill(sent.headers["idempotency-key"]));
 });
 
 // Built HTML, CSS and JS with the same in-process HTTP application as the DOM suite.

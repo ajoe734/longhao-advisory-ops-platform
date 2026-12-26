@@ -344,6 +344,12 @@ async function retainsPolicy(current: RecordView, saved: PolicyVersion, version:
     && prefix(row.supplements ?? [], saved.supplements ?? []);
 }
 
+// Later lookups may add a receipt, but cannot move the stop to another exposure.
+export function sameUsageTarget(left: UsageTarget, right: UsageTarget) {
+  return left.id === right.id && left.channel === right.channel && left.placement_ref === right.placement_ref
+    && left.last_observed_at === right.last_observed_at;
+}
+
 // A usage review only gains facts. Everything the receipt showed must still be there.
 function retainsReview(current: RecordView, saved: UsageReview) {
   if (!("material_id" in current) || current.material_id !== saved.material_id) return false;
@@ -358,7 +364,7 @@ function retainsReview(current: RecordView, saved: UsageReview) {
       && (!item.closure || same(now.closure, item.closure))
       && (!item.escalation || (now.escalation?.id === item.escalation.id && now.escalation.at === item.escalation.at))
       && item.targets.every(target => {
-        const later = now.targets.find(row => row.id === target.id);
+        const later = now.targets.find(row => sameUsageTarget(row, target));
         if (!later) return false;
         const { takedown } = target;
         return !takedown || (!!later.takedown && later.takedown.request_id === takedown.request_id
