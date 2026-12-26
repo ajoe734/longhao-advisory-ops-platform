@@ -9,6 +9,45 @@ from control_plane.domain.dispatch_policy import (
     ReadyDispatchPolicy,
     resolve_dispatch_target,
 )
+from control_plane.tests.test_task_board_commands import FailedEvidenceBoard
+
+
+class FailedEvidencePolicyTests(FailedEvidenceBoard, unittest.TestCase):
+    def test_request_drift_holds_both_roles_and_keeps_merged_acceptance_separate(self):
+        self.request()
+        task = self.task()
+        self.assertIsNone(dispatch_policy.acceptance_review_snapshot(task))
+        self.assertIsNone(dispatch_policy.development_receipt(task))
+        request = task["acceptance_review_request"]
+        for change in [
+            *({k: "drifted"} for k in ("candidate_generation", "candidate_sha", "candidate_branch",
+                                        "reviewer", "owner", "ci_status", "ci_sha", "ci_run_url", "pr_url")),
+            *({k: True} for k in ("manual_hold", "operator_hold", "human_hold", "operator_pause",
+                                  "approval_binding", "pending_review_decision", "review_decision_intent",
+                                  "dispatch_hold_reason", "non_dispatchable", "external_gate")),
+            {"candidate_review_handoff": None}, {"waiting_for": "Supervisor"}, {"depends_on": ["DEP"]},
+            {"acceptance_review_request": {**request, "request_id": ""}},
+            {"acceptance_review_request": {**request, "product_sha": self.sha}},
+            {"acceptance_review_request": {**request, "state": "declined"}},
+        ]:
+            with self.subTest(change=change):
+                stale = {**task, **change}
+                self.assertIsNone(resolve_dispatch_target(
+                    stale, {"TOOL": stale, "DEP": {"id": "DEP", "status": "blocked"}}, ReadyDispatchPolicy()))
+
+    def test_only_the_explicit_request_owns_an_event_across_progress_updates(self):
+        task = self.task()
+        task["next"] = "failed_evidence review requested"
+        self.assertEqual(resolve_dispatch_target(task, {}, ReadyDispatchPolicy()).reason, DispatchReason.OWNED_IN_PROGRESS)
+        self.request()
+        task = self.task()
+        decision = self.decision()
+        first = dispatch_policy.build_dispatch_event(task, decision, {})
+        self.assertEqual(decision.reason, DispatchReason.REVIEW_READY)
+        task.update(last_update="tomorrow", next="updated notes")
+        self.assertEqual(dispatch_policy.build_dispatch_event(task, decision, {})["key"], first["key"])
+        task["acceptance_review_request"]["request_id"] = "another"
+        self.assertNotEqual(dispatch_policy.build_dispatch_event(task, decision, {})["key"], first["key"])
 
 
 class CandidateDispatchPolicyTest(unittest.TestCase):
