@@ -1068,7 +1068,6 @@ def test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again(desk):
     required(set(services.values()) == {"active"}, services)
 
 
-@product_gap("G17", "資料逾期沒有通知客戶仍有哪些服務")
 def test_c_e01_gap_the_member_is_told_when_the_profile_is_overdue(subscribable):
     desk = subscribable
     seen = {event["event_id"] for event in desk.world.events}
@@ -1077,7 +1076,25 @@ def test_c_e01_gap_the_member_is_told_when_the_profile_is_overdue(subscribable):
     assert desk.staff()["reason"] == "profile_expired_or_incomplete"
     kinds = Counter(event["event_type"] for event in desk.world.events if event["event_id"] not in seen)
     assert kinds[RECORDED] == 1
-    required(set(kinds) - {RECORDED}, dict(kinds))
+    assert kinds["portfolio_matching.overdue_notice_recorded"] >= 1
+
+    member_notices = desk.read(MEMBER + "/overdue-notices", "member-a")["notices"]
+    staff_notices = desk.read(desk.path + "/overdue-notices")["notices"]
+    assert len(member_notices) == 1 and len(staff_notices) == 1
+    notice = member_notices[0]
+    assert notice["state"] == "sent"
+    assert notice["suspended_scope"] == "new_matching_recommendations"
+    assert notice["continuing_services_known"] is True
+    assert notice["continuing_services"] == [RESEARCH]
+    assert notice["policy_status"] == "TBD"
+    assert staff_notices[0]["continuing_contract_ids"] == [desk.active["contract_id"]]
+
+    provider = desk.world.service("M03", "overdue_notice_provider")
+    assert len(provider.sent) == 1
+    # Repeating the tick for the same overdue deadline must not send a duplicate notice.
+    desk.world.tick()
+    assert len(desk.read(MEMBER + "/overdue-notices", "member-a")["notices"]) == 1
+    assert len(provider.sent) == 1
 
 
 def test_c_e01_the_statistics_show_an_overdue_reassessment(subscribable):

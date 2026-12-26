@@ -8,6 +8,7 @@ from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 from modules.matching.domain import MatchingInputs
 from modules.matching.http import router_for
+from modules.matching.overdue_notice import OverdueNoticeProviderPort
 from modules.matching.service import MatchingService
 from modules.matching.service_impact import ContractLinkPort
 from modules.matching.work_items import MATCHING_SOURCE
@@ -44,6 +45,7 @@ class M03Host:
     bindings: CustomerBindings
     # Without it, contract impact stays unknown and no handling can be proposed.
     contract_links: ContractLinkPort | None = None
+    overdue_notice_provider: OverdueNoticeProviderPort | None = None
 
     def validate(self, runtime):
         from longhao_platform.app import SyntheticAuthenticator
@@ -64,6 +66,8 @@ class M03Host:
             raise RuntimeError("M03 host requires configured matching inputs")
         if self.contract_links is not None:
             _trusted(self.contract_links, "read")
+        if self.overdue_notice_provider is not None:
+            _trusted(self.overdue_notice_provider, "send", "lookup")
 
 
 def _context_resolver(runtime: Any, customer_for):
@@ -91,6 +95,7 @@ def _context_resolver(runtime: Any, customer_for):
 
 
 def _synthetic(runtime):
+    from modules.matching.overdue_notice import FakeOverdueNoticeProvider, OverdueNoticeWorker
     from modules.matching.synthetic import SyntheticContractLinks, SyntheticMatchingInputs
     from workers.tasks.kyc_suitability.consumer import M03EventConsumer
     from workers.tasks.kyc_suitability.tasks import DocumentScanWorker, DueDiligenceWorker
@@ -110,9 +115,14 @@ def _synthetic(runtime):
         repository, inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
         contract_links=SyntheticContractLinks(world),
     )
+    overdue_provider = FakeOverdueNoticeProvider()
+    overdue_worker = OverdueNoticeWorker(
+        repository, matching, overdue_provider, catalog=runtime.catalog, clock=lambda: matching.clock(),
+    )
     world.bind(
         MODULE_ID, repository, consumer=M03EventConsumer(repository), service=service,
         applications=applications, customers=customers, matching_inputs=inputs, matching=matching,
+        overdue_notice_provider=overdue_provider, overdue_notice_worker=overdue_worker,
     )
     scan = DocumentScanWorker(repository, FakeDocumentScanner())
     due_diligence = DueDiligenceWorker(repository, FakeExternalVerification())
@@ -126,6 +136,7 @@ def _synthetic(runtime):
         matching.refresh_tracked(subjects)
 
     world.add_worker("M03.portfolio_matching", refresh_matching)
+    world.add_worker("M03.overdue_notice_delivery", lambda: overdue_worker.run_once())
     return service, matching, lambda principal: world.customer_for(str(principal.actor_id))
 
 
