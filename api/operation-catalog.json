@@ -3546,7 +3546,8 @@
     "summary": "檢視本人稽核計畫或被指派的缺失",
     "roles": [
       "internal_auditor",
-      "control_remediation_owner"
+      "control_remediation_owner",
+      "compliance_supervisor"
     ],
     "auth": "staff",
     "status": 200,

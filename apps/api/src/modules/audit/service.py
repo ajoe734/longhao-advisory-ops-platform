@@ -90,8 +90,12 @@ def _plan_visibility(record: dict, actor: Principal) -> None:
 
 
 def _owner_view(plan: dict, finding: dict) -> dict:
+    paper = _item(plan["workpapers"], finding["workpaper_id"], "AUDIT_WORKPAPER_NOT_FOUND")
     return {
         "plan_id": plan["id"], "version": plan["version"],
+        **({"response_workpaper_id": paper["id"],
+            "requested_evidence": [item["kind"] for item in paper["missing_evidence"]]}
+           if paper.get("missing_evidence") else {}),
         **{key: value for key, value in finding.items() if key not in _FINDING_PRIVATE},
         **finding_extension.summary(finding),
     }
@@ -217,17 +221,29 @@ class AuditService:
         return finding_extension.view(record, target)
 
     def workspace(self, actor: Principal, cursor: UUID | None, limit: int) -> dict:
+        def pending(plan):
+            if not (actor.enabled and actor.actor_type == "human" and APPROVER <= actor.roles
+                    and str(actor.tenant_id) == plan["tenant_id"]
+                    and str(actor.actor_id) not in (plan["lead_id"], plan["reviewer_id"])
+                    and plan["state"] in {"fieldwork", "evidence_ready"}):
+                return []
+            return [row for row in plan.get("access_requests", ())
+                    if row["state"] == "pending" and row["applicant_id"] != str(actor.actor_id)]
+
         visible: list[tuple[UUID, dict]] = []
         for plan_id, plan in self.repository.plans(actor.tenant_id):
-            if _assigned(plan, actor) or any(_owns(finding, actor) for finding in plan["findings"]):
+            if pending(plan) or _assigned(plan, actor) or any(_owns(finding, actor) for finding in plan["findings"]):
                 visible.append((plan_id, plan))
         visible_ids = [plan_id for plan_id, _ in visible]
         if cursor is not None and cursor not in visible_ids:
             raise PlatformError(422, "AUDIT_CURSOR_INVALID")
         start = visible_ids.index(cursor) + 1 if cursor is not None else 0
         page = visible[start:start + limit]
+        inbox = [{"plan_id": plan["id"], "version": plan["version"], "access_requests": entries}
+                 for _, plan in page if (entries := pending(plan))]
         auditing = AUDITOR <= actor.roles
         return {
+            **({"access_inbox": inbox} if inbox else {}),
             "plans": [{key: plan[key] for key in _SUMMARY} for _, plan in page if _assigned(plan, actor)],
             "assignments": [_owner_view(plan, finding) for _, plan in page for finding in plan["findings"] if _owns(finding, actor)],
             "reviewers": self.directory(actor, owners=False) if auditing else [],

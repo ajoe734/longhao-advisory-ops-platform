@@ -207,7 +207,7 @@ M02,retry_subscription_activation,POST,/subscriptions/applications/{application_
 M13,list_service_fulfillments,GET,/service-cases/{case_id}/fulfillments,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
 M13,record_service_fulfillment,POST,/service-cases/{case_id}/fulfillments,service_agent|analyst,tenant_and_scope,tenant + advisory scope + assigned role + contract evidence
 M02,list_member_portfolio_withdrawable_authorizations,GET,/member-portfolio-workspaces/withdrawable-authorizations,member,self,verified linked customer + original authorization identity + active scopes
-M14,get_audit_workspace,GET,/audit/workspace,internal_auditor|control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,get_audit_workspace,GET,/audit/workspace,internal_auditor|control_remediation_owner|compliance_supervisor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,create_audit_plan,POST,/audit/plans,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,get_audit_plan,GET,/audit/plans/{plan_id},internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,approve_audit_plan,POST,/audit/plans/{plan_id}/approval,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker

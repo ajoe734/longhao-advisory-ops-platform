@@ -129,7 +129,7 @@ export type WorkpaperResponses = {
   responses: WorkpaperResponseEntry[];
 };
 export type WorkpaperResponseReceipt = { workpaper_responses: WorkpaperResponses };
-export type Assignment = Finding & { plan_id: string; version: number };
+export type Assignment = Finding & { response_workpaper_id?: string; requested_evidence?: string[]; plan_id: string; version: number };
 export type PlanSummary = {
   id: string; version: number; title: string; kind: keyof typeof kinds;
   state: keyof typeof planStates; lead_id: string; reviewer_id: string;
@@ -156,6 +156,7 @@ export type Plan = PlanSummary & {
 };
 export type DirectoryActor = { id: string; label: string; responsible_unit: keyof typeof units | null };
 export type Workspace = {
+  access_inbox?: AccessRequestList[];
   plans: PlanSummary[]; assignments: Assignment[]; reviewers: DirectoryActor[]; owners: DirectoryActor[]; next_cursor: string | null;
 };
 

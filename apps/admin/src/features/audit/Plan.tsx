@@ -220,7 +220,7 @@ function AccessRequestsPanel({ api, plan, onSavePlan }: {
   };
   const entries: AccessRequestEntry[] = list?.access_requests ?? plan.access_requests ?? [];
   const hasPending = entries.some((item) => item.state === "pending");
-  const canRequest = plan.state === "fieldwork"
+  const canRequest = (plan.state === "evidence_ready" && plan.allowed_actions.includes("create_audit_workpaper")) || plan.state === "fieldwork"
     && (plan.allowed_actions.includes("sample_audit_evidence") || plan.allowed_actions.includes("seal_audit_evidence_pack"));
   return <section className="audit-section" aria-label="受限證據調閱申請">
     <h5>受限證據限目的調閱申請</h5>
@@ -233,17 +233,9 @@ function AccessRequestsPanel({ api, plan, onSavePlan }: {
       {entries.map((entry) => <li key={entry.id}>
         <p>{entry.at} · {accessRequestStates[entry.state] ?? entry.state} · {entry.purpose} / {entry.scope} · {entry.reason}</p>
         {entry.decision && <p>核定結果：{entry.decision.decision === "approve" ? "已核准" : "已駁回"} · {entry.decision.actor_id} · {entry.decision.note}</p>}
-        {entry.state === "pending" && <Action scope="target" label="核定調閱申請" version={list?.version ?? plan.version}
-          submit={(form, intent) => api.post<AccessRequestList>(`${path}/${entry.id}/decision`, {
-            decision: field(form, "decision"), note: field(form, "note"),
-          }, intent, list?.version ?? plan.version)}
-          onSaved={(saved) => setList(saved)}>
-          <Choice name="decision" label="調閱核定" options={{ approve: "核准限目的調閱", reject: "駁回申請" }} />
-          <Note name="note" label="核定依據" />
-        </Action>}
       </li>)}
     </ol>}
-    {canRequest && !hasPending && <Action scope="target" label="申請限目的調閱權限" version={plan.version}
+    {canRequest && !hasPending && !entries.some((entry) => entry.state === "approve") && <Action scope="target" label="申請限目的調閱權限" version={plan.version}
       submit={(form, intent) => api.post<Plan>(path, {
         purpose: "internal_audit", scope: "restricted_aml", reason: field(form, "reason"),
       }, intent, plan.version)}
@@ -347,7 +339,7 @@ export function PlanDetail({ api, plan, owners, onSave, onCreated, onExtensionSa
       : (plan.population_gaps?.length ?? 0) > 0
         ? { text: "母體不全", status: "warning" }
         : { text: planStates[plan.state], status: "normal" };
-  const s202Badge = plan.access_requests?.some((item) => item.state === "pending")
+  const s202Badge = plan.access_requests?.some((item) => item.state !== "approve") && !plan.access_requests.some((item) => item.state === "approve")
     ? { text: "調閱權限不足", status: "restricted" }
     : plan.workpapers.some((paper) => (paper.missing_evidence?.length ?? 0) > 0)
       ? { text: "原證據缺失", status: "warning" }

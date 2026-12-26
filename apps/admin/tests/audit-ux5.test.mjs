@@ -429,3 +429,49 @@ test("AuditWorkbench selects the newly created amendment plan and hides amendmen
     await view.unmount();
   }
 });
+
+test("rejected access cannot advertise complete evidence or offer applicant approval", async () => {
+  for (const state of ["reject", "pending"]) {
+    const plan = makePlan({ state: "evidence_ready", samples: [sample], allowed_actions: ["create_audit_workpaper"],
+      access_requests: [{ id: id(31), state, reason: "調閱" }] });
+    const view = await mount(createElement(PlanDetail, { api: new AuditApi(async () => jsonResponse({})), plan, owners, onSave() {} }));
+    try {
+      assert.match(view.text(), /S20\.2：調閱權限不足/);
+      await click(findButton(view.container, "S20.2 查核底稿與證據索引"));
+      assert.equal(findButton(view.container, "核定調閱申請"), undefined);
+      if (state === "reject") assert.ok(findButton(view.container, "申請限目的調閱權限"));
+    } finally { await view.unmount(); }
+  }
+});
+
+for (const supervisor of [true, false]) {
+  test(supervisor ? "supervisor decides from limited inbox" : "owner replies to requested original", async () => {
+    const workspace = { plans: [], owners: [], reviewers: [], next_cursor: null,
+      access_inbox: supervisor ? [{ plan_id: id(1), version: 6, access_requests: [
+        { id: id(31), state: "pending", purpose: "internal_audit", scope: "restricted_aml", reason: "查核" },
+      ] }] : [],
+      assignments: supervisor ? [] : [{ plan_id: id(1), version: 6, id: id(40), title: "原件缺失",
+        response_workpaper_id: id(11), requested_evidence: ["簽署紀錄"], state: "open", submissions: [], reviews: [] }],
+    };
+    const calls = [];
+    const api = new AuditApi(async (url, init) => {
+      if (init?.method === "POST") {
+        calls.push([url, JSON.parse(init.body)]);
+        return jsonResponse({ code: "STALE_AGGREGATE_VERSION" }, 412);
+      }
+      return jsonResponse(workspace);
+    });
+    const view = await mount(createElement(AuditWorkbench, { api }));
+    try {
+      await flush();
+      const button = findButton(view.container, supervisor ? "核定調閱申請" : "回覆底稿");
+      assert.ok(button);
+      button.form.querySelector("textarea").value = "已查證";
+      await click(button);
+      assert.equal(calls.length, 1);
+      assert.ok(calls[0][0].endsWith('/plans/' + id(1) + (supervisor ? '/access-requests/' + id(31) + '/decision' : '/workpapers/' + id(11) + '/responses')));
+      assert.deepEqual(calls[0][1], supervisor ? { decision: "approve", note: "已查證" }
+        : { explanation: "已查證", evidence_status: "supplemental_explanation" });
+    } finally { await view.unmount(); }
+  });
+}

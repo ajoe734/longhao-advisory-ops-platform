@@ -808,7 +808,7 @@ audit_roles = 'internal_auditor'
 audit_owner = 'control_remediation_owner'
 audit_event = 'audit.plan_changed'
 audit_cursor = [{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/Cursor'}]
-op('M14','get','/audit/workspace','get_audit_workspace',None,'AuditWorkspace','檢視本人稽核計畫或被指派的缺失',f'{audit_roles},{audit_owner}',etag=False,extra_params=audit_cursor)
+op('M14','get','/audit/workspace','get_audit_workspace',None,'AuditWorkspace','檢視本人稽核計畫或被指派的缺失',f'{audit_roles},{audit_owner},compliance_supervisor',etag=False,extra_params=audit_cursor)
 op('M14','post','/audit/plans','create_audit_plan','AuditPlanRequest','AuditPlanDetail','建立年度／專案計畫並提出精確資料範圍',audit_roles,status=201,event=audit_event)
 op('M14','get','/audit/plans/{plan_id}','get_audit_plan',None,'AuditPlanDetail','查詢授權計畫、樣本、底稿、缺失與董事會報告',audit_roles)
 op('M14','patch','/audit/plans/{plan_id}','revise_audit_plan','AuditPlanRequest','AuditPlanDetail','主查修正尚未核定的計畫草案並保留退回歷程',audit_roles,cas=True,event=audit_event)
@@ -938,7 +938,7 @@ finding_visibility = {'id':U,'title':audit_text(160),'description':audit_text(20
     'extensions':audit_entries('AuditFindingExtensionEntry')}
 add('AuditPlanFinding',{**finding_visibility,'workpaper_id':U,'created_at':T,'created_by':U},
     [*finding_vis_required,'workpaper_id','created_at','created_by'])
-add('AuditAssignedFinding',{'plan_id':U,'version':POS,**finding_visibility},
+add('AuditAssignedFinding',{'plan_id':U,'version':POS,'response_workpaper_id':U,'requested_evidence':arr(audit_text(160),1,30),**finding_visibility},
     ['plan_id','version',*finding_vis_required])
 add('AuditFindingReceipt',{'finding':ref('AuditAssignedFinding')})
 add('AuditEvidencePack',{'sha256':SHA,'scope_sha256':SHA,'sample_ids':arr(U,1,500),'ready_at':T,'prepared_by':U,
@@ -954,9 +954,9 @@ add('AuditBoardReport',{'id':U,'issued_at':T,'issued_by':U,'audience':enum('boar
     'residual_high_risk_count':audit_nonnegative,'policy_status':enum('TBD')},audit_report_required)
 add('AuditPlanSummary',{'id':U,'version':POS,'title':audit_text(160),'kind':audit_plan_kind,'state':audit_workflow,'lead_id':U,'reviewer_id':U})
 add('AuditDirectoryActor',{'id':U,'label':audit_text(100),'responsible_unit':nullable(audit_unit)})
-add('AuditWorkspace',{'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
+add('AuditWorkspace',{'access_inbox':arr(ref('AuditAccessRequestList'),0,200),'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
     'reviewers':arr(ref('AuditDirectoryActor'),0,50),'owners':arr(ref('AuditDirectoryActor'),0,50),
-    'next_cursor':nullable(string(maxlen=1024))})
+    'next_cursor':nullable(string(maxlen=1024))},['plans','assignments','reviewers','owners','next_cursor'])
 audit_detail_required = [*audit_plan_req_required,'state','lead_id','scope_sha256','approval','samples','workpapers','findings','evidence_pack','report','policy_status']
 resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_workflow,'lead_id':U,'scope_sha256':SHA,
     'approval':nullable(ref('AuditPlanApproval')),'samples':audit_entries('AuditSample'),'workpapers':audit_entries('AuditWorkpaper'),

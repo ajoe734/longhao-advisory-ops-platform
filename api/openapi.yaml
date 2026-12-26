@@ -12773,6 +12773,7 @@ paths:
       x-allowed-roles:
       - internal_auditor
       - control_remediation_owner
+      - compliance_supervisor
       x-resource-ownership: tenant_and_scope
       x-audit-action: m14.get_audit_workspace
       x-idempotency-required: false
@@ -30608,6 +30609,15 @@ components:
       properties:
         plan_id: *id001
         version: *id018
+        response_workpaper_id: *id001
+        requested_evidence:
+          type: array
+          items:
+            type: string
+            maxLength: 160
+            minLength: 1
+          minItems: 1
+          maxItems: 30
         id: *id001
         title: *id096
         description: *id097
@@ -30782,6 +30792,12 @@ components:
       type: object
       additionalProperties: false
       properties:
+        access_inbox:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditAccessRequestList'
+          minItems: 0
+          maxItems: 200
         plans:
           type: array
           items:
