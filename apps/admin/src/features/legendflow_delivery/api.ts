@@ -259,7 +259,7 @@ export class FetchM09Api {
     const response = await this.fetcher(`${this.baseUrl}/deliveries?${query}`, { credentials: "same-origin", cache: "no-store" });
     const page = await this.read<Page<Delivery>>(response);
     const result = page.items[0];
-    if (this.listed.get(key) !== row || page.items.length !== 1 || !sameDelivery(row, result)
+    if (this.listed.get(key) !== row || page.items.length !== 1 || !result || !sameDelivery(row, result)
         || row.version !== result.version || result.report_version_id !== row.report_version_id || !result.link_status) {
       return "changed" as const;
     }

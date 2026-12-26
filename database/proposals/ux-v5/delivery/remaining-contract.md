@@ -3,9 +3,9 @@
 原卡 UX5-DELIVERY 的 W02、W04。此處只提交 steward 提案。從根目錄執行
 `git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch`。
 共用維護者應在同次整合重產 OpenAPI、角色矩陣及型別，並核對
-`GET /deliveries` 的 `publication_id`、`customer_id` 選填 UUID 與四個查詢欄位。
-預設角色仍依已發布契約拒絕單獨的 delivery_supervisor。合併時同步變更
-M09 list_deliveries 的允許角色、授權負例及路由守門。sales 必須由 CRM 證明
+`GET /deliveries` 的 `publication_id`、`customer_id`、`check_delivery_id` 選填 UUID 與七個查詢欄位。
+預設角色仍依已發布契約拒絕單獨的 delivery_supervisor。合併時同步核對
+路由守門與 M09Host.history_authority。此埠未配置時不擴權。sales 必須由 CRM 證明
 當下負責該租戶及該會員，並由會員投組提供本人回報的採用事實。不能以可見的會員 ID、
 已讀或送達代替。未取得這兩項權威前不開放 sales 全租戶清單。
 
@@ -19,6 +19,20 @@ recipient/channel 的第二筆通知。兩個部分唯一索引保留原服務�
 派送程序必須共同使用可持久化、支援 SQLite 鎖的 XDG_STATE_HOME，與還原範圍隔離，
 保留 longhao/delivery.sqlite3 直到所有可能重播的備份退役。缺少舊紀錄的資料移轉、
 跨主機共用與真實通路契約均待 OPS／供應者驗證。
+
+## 契約與畫面重跑
+
+下列指令僅在暫存副本驗證提案。前端相依已裝，Node 22，工作目錄為 repo 根。
+DOM 案例將視窗設為 1440×900，查原版連結、拒讀、重驗、撤回、通知失敗與未知，
+並檢查所有請求只讀。實際瀏覽器排版及焦點仍待 Windows Edge。
+
+```bash
+R=$(mktemp -d)
+git archive HEAD api/build_contracts.py config/rbac-matrix.csv apps/admin/src/screens/research.tsx apps/api/src/modules/legendflow_delivery/composition.py | tar -x -C "$R"
+cp database/proposals/ux-v5/delivery/remaining-contract.patch "$R"
+(cd "$R" && git apply remaining-contract.patch && mkdir -p events/{schemas,examples} mocks && "$PY" api/build_contracts.py)
+(cd apps/admin && npm run build && node --test "$R/apps/admin/tests/ux5-delivery-history.mjs")
+```
 
 ## 可拋棄 PG 測試
 

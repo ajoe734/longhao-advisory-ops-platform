@@ -5,13 +5,15 @@ diff --git a/api/build_contracts.py b/api/build_contracts.py
  op('M09','post','/member/channel-bindings','bind_member_channel','ChannelBindingRequest','ChannelBinding','驗證官方渠道身分後設定接收渠道','member','customer',201)
  op('M09','post','/member/communication-preferences','set_communication_preference','CommunicationPreferenceRequest','CommunicationPreference','區分服務通知與行銷同意','member','customer')
 -op('M09','get','/deliveries','list_deliveries',None,'DeliveryPage','逐客戶、逐渠道投遞狀態查詢','service_agent,delivery_operator')
-+op('M09','get','/deliveries','list_deliveries',None,'DeliveryPage','逐客戶、逐渠道投遞狀態查詢','service_agent,delivery_operator,delivery_supervisor',
-+   extra_params=[{'in':'query','name':key,'required':False,'schema':{'type':'string','format':'uuid'}} for key in ('publication_id','customer_id')])
++op('M09','get','/deliveries','list_deliveries',None,'DeliveryPage','逐客戶、逐渠道投遞狀態查詢','service_agent,delivery_operator,delivery_supervisor,sales',
++   extra_params=[{'in':'query','name':key,'required':False,'schema':{'type':'string','format':'uuid'}} for key in ('publication_id','customer_id','check_delivery_id')])
  op('M09','post','/webhooks/message-receipts','receive_message_receipt','DeliveryReceiptRequest','CallbackReceipt','驗證供應商 accepted/sent/delivered/failed，未知讀取仍未知','messaging_adapter','integration',202)
  op('M09','post','/deliveries/{delivery_id}/reconciliation','reconcile_delivery','ReconciliationRequest','Delivery','查詢模糊投遞狀態後再判斷是否安全重送','delivery_operator',status=202,cas=True)
-@@ -475,4 +476,7 @@
+@@ -475,4 +476,9 @@
  resource('Delivery',{'publication_id':U,'customer_id':U,'channel':enum('legendflow','line','sms','email'),'content_sha256':SHA,'state':enum('queued','accepted','sent','delivered','failed','expired','suppressed','unknown'),'provider_message_ref':nullable(string(maxlen=200)),'attempt_count':{'type':'integer','minimum':0},'accepted_at':nullable(T),'sent_at':nullable(T),'delivered_at':nullable(T),'read_at':nullable(T),'read_capability':enum('unsupported','supported','unknown'),'last_entitlement_decision_id':nullable(U),'last_error_code':nullable(string(maxlen=100))})
  S['Delivery']['properties'].update({
++ 'link_status':enum('readable','unreadable','not_entitled','withdrawn','corrected','revoked','changed','unavailable'),
++ 'link_check_available':B,'adoption_status':enum('unknown','adopted','not_adopted'),
 + 'purpose':enum('service','marketing','corrected_notice','withdrawn_notice'),
 + 'report_version_id':U,'publication_state':nullable(enum('published','withdrawn','corrected')),
 + 'correction_publication_id':nullable(U),
@@ -24,7 +26,7 @@ diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
  M09,bind_member_channel,POST,/member/channel-bindings,member,self,tenant + effective_role + record_state + applicable maker_checker
  M09,set_communication_preference,POST,/member/communication-preferences,member,self,tenant + effective_role + record_state + applicable maker_checker
 -M09,list_deliveries,GET,/deliveries,service_agent|delivery_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
-+M09,list_deliveries,GET,/deliveries,service_agent|delivery_operator|delivery_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
++M09,list_deliveries,GET,/deliveries,service_agent|delivery_operator|delivery_supervisor|sales,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
  M09,receive_message_receipt,POST,/webhooks/message-receipts,messaging_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
  M09,reconcile_delivery,POST,/deliveries/{delivery_id}/reconciliation,delivery_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 diff --git a/apps/admin/src/screens/research.tsx b/apps/admin/src/screens/research.tsx
@@ -44,6 +46,109 @@ diff --git a/apps/admin/src/screens/research.tsx b/apps/admin/src/screens/resear
 +      delivery={selected} reportVersion={selected.report_version_id ?? reportVersion} attempt={attempts.get(recoveryKey(selected))}
        api={api} stale={updating || state.kind !== "ready"} onReload={reload} />}
    </>;
+diff --git a/apps/api/src/modules/legendflow_delivery/composition.py b/apps/api/src/modules/legendflow_delivery/composition.py
+--- a/apps/api/src/modules/legendflow_delivery/composition.py
++++ b/apps/api/src/modules/legendflow_delivery/composition.py
+@@ -19,4 +19,5 @@
+     ChannelSendPort,
+     EntitlementPort,
++    HistoryAuthority,
+     IntegrationKeyPort,
+     PublicationPort,
+@@ -101,4 +102,5 @@
+
+     clock: Callable[[], datetime] = utc_now
++    history_authority: HistoryAuthority | None = None
+
+     def _validate_repository(self, environment: str) -> None:
+@@ -122,4 +124,6 @@
+             require_trusted(self.channel_send, "send", "lookup")
+             require_trusted(self.integration_keys, "resolve")
++            if self.history_authority is not None:
++                require_trusted(self.history_authority, "resolve")
+         return LegendflowDeliveryService(
+             self.repository,
+@@ -132,5 +136,5 @@
+             integration_keys=self.integration_keys,
+             hmac_key=self.hmac_key,
+-            environment=environment, clock=self.clock,
++            environment=environment, clock=self.clock, history_authority=self.history_authority,
+         )
+
+diff --git a/apps/admin/tests/ux5-delivery-history.mjs b/apps/admin/tests/ux5-delivery-history.mjs
+new file mode 100644
+--- /dev/null
++++ b/apps/admin/tests/ux5-delivery-history.mjs
+@@ -0,0 +1,69 @@
++// Run after npm run build, from apps/admin. jsdom does not measure layout.
++import assert from "node:assert/strict";
++import { createRequire } from "node:module";
++import test from "node:test";
++import { readFileSync } from "node:fs";
++import { resolve } from "node:path";
++import { pathToFileURL } from "node:url";
++import { setTimeout as delay } from "node:timers/promises";
++
++test("S08.1 and S08.2 check the original version without granting a member ticket", async t => {
++  const { JSDOM } = createRequire(resolve("package.json"))("jsdom");
++  const dist = pathToFileURL(resolve("dist") + "/");
++  const url = "https://synthetic.invalid/admin/?as=delivery#/deliveries";
++  const { window } = new JSDOM(readFileSync(new URL("index.html", dist), "utf8"), { url, pretendToBeVisual: true });
++  t.after(() => window.close());
++  Object.defineProperties(window, { innerWidth: { value: 1440 }, innerHeight: { value: 900 } });
++  for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement", "Element"]) {
++    globalThis[key] = window[key];
++  }
++  const row = { id: crypto.randomUUID(), tenant_id: crypto.randomUUID(), customer_id: crypto.randomUUID(),
++    version: 1, content_sha256: "a".repeat(64), channel: "legendflow", state: "unknown", purpose: "service",
++    report_version_id: crypto.randomUUID(), publication_id: crypto.randomUUID(), link_check_available: true,
++    allowed_actions: ["reconcile_delivery"], attempt_count: 1 };
++  const notice = { ...row, id: crypto.randomUUID(), purpose: "withdrawn_notice", state: "failed",
++    replaces_delivery_id: row.id, link_check_available: false, publication_state: "withdrawn", allowed_actions: [] };
++  let status = "unreadable";
++  const requests = [];
++  globalThis.fetch = async (path, init = {}) => {
++    const u = new URL(path, url);
++    requests.push([u.pathname, init.method || "GET"]);
++    if (u.pathname === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M09", status: "loaded" }] });
++    if (u.pathname === "/internal/platform/dev-identities") return Response.json({ items: [{
++      key: "delivery", label: "delivery", actor_id: crypto.randomUUID(), actor_type: "human",
++      roles: ["delivery_operator"], group: "test", authorization: "synthetic-delivery",
++    }] });
++    assert.equal(u.pathname, "/api/v1/deliveries");
++    if (u.searchParams.has("check_delivery_id")) {
++      assert.equal(u.searchParams.get("check_delivery_id"), row.id);
++      assert.equal(u.searchParams.get("publication_id"), row.publication_id);
++      return Response.json({ items: [{ ...row, link_status: status }] });
++    }
++    return Response.json({ items: [row, notice], as_of: "2026-12-26T00:00:00Z" });
++  };
++  const until = async fn => {
++    for (let i = 0; i < 300; i++) {
++      if (fn()) return;
++      await delay(20);
++    }
++    assert.fail(document.body.textContent.slice(-800));
++  };
++  const src = document.querySelector('script[type="module"]').src;
++  await import(new URL(new URL(src).pathname.slice("/admin/".length), dist));
++  const button = () => [...document.querySelectorAll("button")].find(b => b.textContent === "查核原報告連結");
++  await until(() => document.querySelectorAll(".m09-panel tbody tr").length === 2);
++  assert.match(document.body.textContent, /通知失敗 1 筆/);
++  assert.match(document.body.textContent, /1 筆結果未知/);
++  const rows = document.querySelectorAll(".m09-panel tbody tr");
++  rows[0].querySelector("button").click();
++  await until(button);
++  for (const [value, label] of [["unreadable", "報告連結不可讀"], ["not_entitled", "舊連結權益不足"], ["readable", "原版本連結可讀"]]) {
++    status = value;
++    button().click();
++    await until(() => document.body.textContent.includes(label));
++  }
++  rows[1].querySelector("button").click();
++  await until(() => document.body.textContent.includes("撤回完成"));
++  assert.equal(button(), undefined);
++  assert.ok(requests.every(([path, method]) => method === "GET" && !path.includes("/member/")));
++});
 diff --git a/database/proposals/ux-v5/delivery/notice.sql b/database/proposals/ux-v5/delivery/notice.sql
 new file mode 100644
 --- /dev/null
