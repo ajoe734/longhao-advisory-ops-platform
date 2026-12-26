@@ -65,7 +65,7 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 `service.mjs::serviceFlow` 在 S14.2 探針之後執行，只跑 1440×900。寫入由畫面操作送出，落在另外三個合成 App（`run.py::ServiceFlow`），不影響 S14.2 的唯讀核對。唯一例外是 `case-conflict` 的另一分頁儲存，由頁面內的請求送出。
 
-收據規則 `receipt.py::service_flow` 逐張核對 25 張畫面的文字、不得出現的文字、停用的按鈕、入口、角色、版面溢出與截圖雜湊；再核對 12 筆寫入，以及模組儲存庫的最終結果。
+收據規則 `receipt.py::service_flow` 逐張核對 25 張畫面的文字、不得出現的文字、停用的按鈕、入口、角色、版面溢出、表單欄位重疊與截圖雜湊；再核對 12 筆寫入，以及模組儲存庫的最終結果。
 
 | 範圍 | 畫面 |
 | --- | --- |
@@ -85,18 +85,28 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 | 工時校正 | 保留來源 18 分鐘、校正 15 分鐘與理由 |
 | 活動與銷售分開 | 不同意聯絡者完成活動後，商機資料不變 |
 
-負例：`test_reject_flow_screen` 25 例，逐一移除每個必要文字、加入禁止文字、啟用應停用的按鈕；`test_reject_flow_evidence` 30 例，涵蓋缺件、角色、案件、截圖、重送、衝突與最終結果。
+負例：`test_reject_flow_screen` 25 例，逐一移除每個必要文字、加入禁止文字、啟用應停用的按鈕；`test_reject_flow_evidence` 31 例，涵蓋缺件、角色、案件、截圖、重送、衝突與最終結果。
 
 這條流程找出並修正的缺陷：
 
 | 觸發情境 | 位置 | 修正前 → 修正後 | 測試 |
 | --- | --- | --- | --- |
 | 讀取原案時斷線 | `ServiceFulfillmentWorkbench.tsx::readable` | 直接顯示瀏覽器的英文 `Failed to fetch` → 說明原案未完整載入，未送出的內容保留 | `service-workspace.test.mjs`「S14.2 losing the connection…」；流程 `case-load-failed` |
+| 帶入來源工時，或選擇核准紀錄 | `service/styles.css`；`service.mjs::observe` | 選單過寬，蓋住「實際時間」與「通路」，文字無法閱讀 → 欄位不超出自己的格子（`a09c9185`） | 舊版以 run 51971790886 的 `service-close-time-1440.png` 為證；新版由流程的 `covered` 檢查，須真實瀏覽器 |
+| 查看首次回應期限、履約、通知與回執時間 | `ServiceFulfillmentWorkbench.tsx`、`CaseDetail.tsx` | 顯示 UTC 原字串，易誤讀 8 小時 → 臺北時間（`a09c9185`） | S14.2 標頭由 `receipt.py::taipei_time` 獨立計算比對；流程 `close-ready` |
 | 收據中重送使用新的金鑰 | `receipt.py::service_flow` | `KeyError` 中斷 → 以 `wrong service flow replay` 拒絕（`af5a8695`） | `test_reject_flow_evidence[new_key]` |
+
+## Hosted 結果
+
+`26dcb5b2` 的 run 51971790886：`ux5-uat` 通過。S14.2 收據綁定該 SHA，25 張流程畫面、4 次中斷、12 筆寫入與最終結果都符合，瀏覽器為 Chrome。資料庫與 browser evidence 工作也通過。
+
+人工檢視截圖時發現上表的欄位遮蓋與時間顯示，因此修正後改用新的候選。新候選的 hosted 結果以 PR 該 SHA 的 run 為準。
 
 ## 本機結果與未驗項
 
-執行版本 `af5a8695`，之後只改本文件與差異表。
+`a09c9185` 重跑受影響的部分：`test_service.py` 169 項，服務畫面的 Node 與 DOM 測試 130 項，`test_runner.py`、`test_catalog.py`、UI 契約與兩份 qa 131 項，全部通過；型別檢查通過。
+
+下表是修正前 `af5a8695` 的完整結果：
 
 | 檢查 | 結果 |
 | --- | --- |
@@ -111,7 +121,8 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 第一次的 163 項中，161 項是因為建置輸出放在別處，或上述記憶體中止。另兩項在 `ux5-improvement-handoff-ui.test.mjs`，重跑通過，當時主機負載偏高，未進一步定位；該檔與 dev 相同。
 
-- 本 VM 沒有啟動瀏覽器或伺服器。`apps/admin/tests/service-flow-dom.mjs` 以 jsdom 掛載正式畫面，接真正的組合 API，執行同一支 `serviceFlow`。它證明操作、文字、請求與儲存結果，不證明版面、焦點或截圖；測試中的圖片是空白替身。
+- 本 VM 沒有啟動瀏覽器或伺服器。`apps/admin/tests/service-flow-dom.mjs` 以 jsdom 掛載正式畫面，接真正的組合 API，執行同一支 `serviceFlow`。它證明操作、文字、請求與儲存結果，不證明版面、欄位重疊、焦點或截圖；測試中的圖片是空白替身。
+- 案件歷程分頁與成本明細仍顯示原始 UTC 時間，本次未改。
 - 真實 Chrome 由 `ux5-uat` 執行，以 PR 該 SHA 的 run 為準。
 - Windows Edge 尚未執行。`ux5-uat-edge-windows.yml` 的 `TESTED_SHA` 是合併後才更新的 dev SHA。流程以 `*.localhost` 區分三個 App，其中兩處回應遺失的模擬會經 Node 解析該名稱；Windows 的解析結果未驗。
 
