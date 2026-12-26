@@ -481,6 +481,26 @@ PY
 `apps/admin/tests/catalog-host.mjs` 的正例已使用回執，或斷言待查時不可見。Foundation、分析、Decision、
 UX4 Windows 和 UX5 runner 的共用資料只用於收件、員工查詢或審查。未找到其他需提前交接的相同斷言。
 
+### 同版對照與兩個撤權測試
+
+在 `f3fb54627f0747f74093c2deac2488ad2a32492e` 的隔離副本，僅將
+`qa/test_ux_v4_compliance.py` 換回 `d99b597f`，共用測試 1 敗 1 過（退出 1，空清單被當成應有一筆）。
+原樣 checkout 的共用兩項、QA4 全程與 QA5 五項組裝合計 8 過、8 未選，退出 0。
+管理端建置通過，有 chunk 大小警告。DOM 126 過、零略過，退出 0。
+
+目錄組首次跑出 368 過、2 敗、3 未選，退出 1。兩個失敗亦在 `f3fb5462` 各自重現。
+`e077bcb4` 保留原生 Principal 後，以下兩個測試仍以 `replace(..., scopes=...)` 建立身分，
+在進入 HTTP 前就拋出 TypeError。這是測試準備失敗，不能證明撤權有效。
+全庫搜尋 `issuer._principals` 及 `scopes=` 確認只有這兩處。其他目錄測試使用有 scopes 欄位的 ActorContext。
+
+| 原測試 | `4d540e76b255ccb52ff7e3022ef3c3dad18cc68b` 的修正與實測 |
+| --- | --- |
+| `test_ux5_service_impact_http.py::test_composed_issuer_without_scope_rejects_header` | 同一研究主管查詢 200，從簽發端移除該 Principal 的授權後，加上 X-Scopes 仍為 403 forbidden |
+| `test_ux5_resume_http.py::test_composed_revoked_grant_cannot_be_replaced_by_a_header` | 先確認法遵主管有精確授權，再移除簽發端的授權。偽造 X-Scopes 的恢復條件 GET 及恢復 POST 均為 403 forbidden |
+
+這兩項合跑 2 過、退出 0。未改授權判斷或角色。其後 `b940d0515fcf1157460966110426f676f6cd40c0`
+一般合併 `cee8d164daae97ce22281425637b6d55ffc498a4`，只帶入調度工具差異。最新完整回歸見 PR #620。
+
 ### 可重跑命令
 
 沿用上節環境與兩個探針。以下在最終 checkout 執行。舊版以 `git archive` 隔離，不切換工作樹。
@@ -493,6 +513,7 @@ old=$(mktemp -d)
 git archive d99b597ff01c9885549181221a3a3ab3ef0809a8 | tar -x -C "$old"
 (cd "$old" && python3 -m pytest -q --tb=short -rs -p no:cacheprovider "$gate")
 python3 -m pytest -q --tb=short -rs -p no:cacheprovider "$gate"
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/catalog/test_ux5_resume_http.py::test_composed_revoked_grant_cannot_be_replaced_by_a_header tests/modules/catalog/test_ux5_service_impact_http.py::test_composed_issuer_without_scope_rejects_header
 python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v{4,5}_catalog.py qa/test_synthetic_world.py tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres'
 python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v4_compliance.py qa/test_ux_v4_recovery.py qa/test_ux_v5_ops.py tests/modules/recovery/test_ux5_{trusted_governance,governance_composition,governance_restore_drill}.py tests/modules/recovery/test_ux5_governance_persistence.py::test_memory_restart_loses_state_and_receipts tests/modules/recovery/test_ux5_governance_persistence.py::test_configured_store_unavailable_never_uses_memory -k 'not hosted'
 python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/e2e/ux5_uat/test_catalog.py tests/e2e/ux5_uat/test_runner.py
