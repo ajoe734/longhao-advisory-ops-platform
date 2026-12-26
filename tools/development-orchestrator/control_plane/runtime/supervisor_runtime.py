@@ -36,8 +36,10 @@ from control_plane.domain.dispatch_policy import (
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
     acceptance_review_snapshot,
+    is_failed_evidence_request,
     material_task_fingerprint,
     pending_acceptance_review,
+    review_request_snapshot,
     resolve_dispatch_target as resolve_domain_dispatch_target,
 )
 from control_plane.domain.worker_lifecycle import (
@@ -76,7 +78,7 @@ from control_plane.domain.chair_policy import (
     open_blocker_fingerprint,
 )
 from control_plane.infra.approval_repo import load_approval_state
-from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
+from control_plane.infra.review_source import _source_independent, task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import (
     _has_dispatchable_backlog,
     _task_branch,
@@ -1488,7 +1490,20 @@ def attach_workspace_metadata(
             f"Verify the exact merged SHA {request.metadata['dispatch_merge_sha']} "
             "and record only observed evidence via the task CLI. Request review for source defects.\n"
         )
-    if is_reviewer and isinstance(review_request, dict) and review_request.get("state") == "pending":
+    if is_reviewer and is_failed_evidence_request(review_request):
+        snapshot = request.metadata["failed_evidence_snapshot"]
+        # The generic candidate prompt tells reviewers to approve or reopen.
+        # Neither command is a disposition of failed evidence.
+        request.message = (
+            f"請先讀 AI_COLLABORATION_GUIDE.md §0.7 和 `{status_cli} show {request.task_id}` 的原卡。"
+            "本次只讀獨審失敗證據。核對工具候選與固定產品版本、原件及逐項結果，列清工具修正與證據缺件。"
+            "不得修改程式、重派、核准、退回候選、變更阻塞或登錄驗收。\n"
+            f"請求理由為 {review_request['reason']}，證據在 {review_request['evidence_ref']}。\n"
+            f"將 ACCEPTANCE_REVIEW_SNAPSHOT_JSON 設為 `{json.dumps(snapshot, sort_keys=True)}`，"
+            f"使用 `{status_cli} decline-acceptance-review {request.task_id} {review_request['request_id']} "
+            "'<逐項結論與證據位置>'` 記錄結論。只結清這次審查請求，保留失敗與原阻塞。"
+        )
+    elif is_reviewer and isinstance(review_request, dict) and review_request.get("state") == "pending":
         snapshot = {key: review_request[key] for key in (
             "task_id", "candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha", "reviewer"
         )}
@@ -2202,6 +2217,25 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
     )
 
 
+def _failed_review_available(
+    config: dict[str, Any], state: dict[str, Any], task: dict[str, Any], provider_report: dict[str, Any],
+) -> bool:
+    """Check live holds and authorship at admission and again after worktree I/O."""
+    if not is_failed_evidence_request(task.get("acceptance_review_request")):
+        return True
+    if not pending_acceptance_review(task):
+        return False
+    if any(pause.get("task_id") == task["id"] for pause in state.get("dispatch_pauses") or []):
+        return False
+    for item in pending_approval_items(safe_load_approval_state(config)):
+        worker = (state.get("workers") or {}).get(item.get("worker_run_id")) or {}
+        if task["id"] in (item.get("task_id"), worker.get("task_id")):
+            return False
+    if is_agent_dispatch_paused(config, state, task["reviewer"], provider_report=provider_report):
+        return False
+    return _source_independent(task, task["reviewer"], config_path(config, "status_file").parent) is True
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -2241,7 +2275,7 @@ def start_worker_for_request(
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
     # A retry can retain metadata from an earlier phase. Derive access anew.
-    for name in ("dispatch_access", "dispatch_merge_sha"):
+    for name in ("dispatch_access", "dispatch_merge_sha", "failed_evidence_snapshot"):
         request_metadata.pop(name, None)
     acceptance_review_dispatch = False
     acceptance_owner_dispatch = request.reason == "acceptance_ready_dispatch"
@@ -2295,7 +2329,9 @@ def start_worker_for_request(
                         or any(snapshot_task.get(k) != task.get(k) for k in
                                ("candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha"))):
                     return False, "dispatch_acceptance_review_changed", None
-            if role == "reviewer" and (task.get("status") == "acceptance" or (
+            if role == "reviewer" and (task.get("status") == "acceptance"
+                    or is_failed_evidence_request(task.get("acceptance_review_request"))
+                    or is_failed_evidence_request(review_request) or (
                     isinstance(review_request, dict) and review_request.get("state") == "pending")):
                 current_request = pending_acceptance_review(task)
                 decision = resolve_domain_dispatch_target(task, task_map,
@@ -2305,15 +2341,23 @@ def start_worker_for_request(
                     return False, "dispatch_acceptance_review_changed", None
                 if not original_task_available():
                     return False, "dispatch_original_task_active", None
+                if is_failed_evidence_request(current_request):
+                    if snapshot_task.get("candidate_branch") != task.get("candidate_branch"):
+                        return False, "dispatch_acceptance_review_changed", None
+                    if not _failed_review_available(config, state, task, provider_report):
+                        return False, "resource_admission:evidence_review_held", None
                 acceptance_review_dispatch = True
-            # As in candidate_required(), only explicit reports need no Git
-            # evidence. The event carries identity, but only the live board
-            # can confirm green CI on first delivery and every retry.
+            elif role == "reviewer" and task.get("ci_status") == "failure":
+                return False, "dispatch_acceptance_review_changed", None
             if acceptance_review_dispatch or (acceptance_owner_dispatch and task.get("mutates_canonical") is not False):
-                evidence_snapshot = acceptance_review_snapshot(task)
+                evidence_snapshot = review_request_snapshot(task, review_request)
                 if evidence_snapshot is None:
                     return False, "dispatch_acceptance_review_changed", None
-                request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=evidence_snapshot["merge_sha"])
+                request.metadata.update(dispatch_access="evidence_only")
+                if is_failed_evidence_request(evidence_snapshot):
+                    request.metadata["failed_evidence_snapshot"] = evidence_snapshot
+                else:
+                    request.metadata["dispatch_merge_sha"] = evidence_snapshot["merge_sha"]
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
@@ -2423,11 +2467,13 @@ def start_worker_for_request(
         current_decision = resolve_domain_dispatch_target(current_task, current_map, ReadyDispatchPolicy.from_config(config))
         if (current_task.get("acceptance_review_request") != task_payload.get("acceptance_review_request")
                 or (evidence_snapshot is None and current_task.get("mutates_canonical") is not False)
-                or acceptance_review_snapshot(current_task) != evidence_snapshot
+                or review_request_snapshot(current_task, current_task.get("acceptance_review_request")) != evidence_snapshot
                 or current_decision is None or current_decision.reason.value != request.reason
                 or current_decision.target_agent != request.metadata["dispatch_agent"]
                 or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, role)):
             return False, "dispatch_acceptance_review_changed", None
+        if not _failed_review_available(config, state, current_task, provider_report):
+            return False, "resource_admission:evidence_review_held", None
         if not original_task_available():
             return False, "dispatch_original_task_active", None
         # The evidence or deadline can change during worktree I/O. Compare the
@@ -4362,7 +4408,7 @@ def proactive_claim_plan_for_idle_agent(
 ) -> dict[str, str] | None:
     if not helper_settings.get("enabled", True):
         return None
-    if task.get("status") == "acceptance" and task.get("acceptance_review_request") is not None:
+    if (task.get("status") == "acceptance" or is_failed_evidence_request(task.get("acceptance_review_request"))) and task.get("acceptance_review_request") is not None:
         return None
 
     allowed_statuses = {str(value).lower() for value in helper_settings.get("task_statuses", ["backlog", "todo", "in_progress", "review"])}
@@ -5022,6 +5068,8 @@ def worker_expected_completion_statuses(
         return statuses
     if reason == "review_ready_dispatch":
         snapshot_task = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
+        if is_failed_evidence_request(snapshot_task.get("acceptance_review_request")):
+            return {"blocked", "in_progress"}
         if (snapshot_task.get("acceptance_review_request") or {}).get("state") == "pending":
             statuses.update({"acceptance", "in_progress"})
             return statuses
@@ -6462,7 +6510,8 @@ def _ready_dispatch_must_wait(
     """Share the timer across preemption, enqueue and delivery. At delivery
     original_task_available checks ownership without counting this event itself.
     """
-    if busy_task_ids and task_id in busy_task_ids and str(task.get("status") or "").lower() == "acceptance":
+    if busy_task_ids and task_id in busy_task_ids and (
+            task.get("status") == "acceptance" or is_failed_evidence_request(task.get("acceptance_review_request"))):
         return True
     # Only hash tasks with an unexpired wait. New evidence can end it early.
     return redispatch_is_deferred(
@@ -6510,6 +6559,9 @@ def higher_priority_ready_task_exists(
 
     for task_id, task in task_map.items():
         if task_id == current_task_id:
+            continue
+        if is_failed_evidence_request(task.get("acceptance_review_request")):
+            # Evidence waits for normal capacity. Never evict an active worker.
             continue
         if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
             continue
@@ -8034,7 +8086,7 @@ def blocked_task_triage_action(
     status: dict[str, Any],
     task: dict[str, Any],
 ) -> tuple[str, str | None]:
-    if task.get("external_gate") or blocked_task_holds_delivery(task):
+    if task.get("external_gate") or blocked_task_holds_delivery(task) or pending_acceptance_review(task):
         return "wait_for_parent_resolution", None
     task_id = str(task.get("id") or "").strip()
     if not task_id:
@@ -8164,7 +8216,7 @@ def create_chair_unblock_task(
     parent = task_map.get(parent_id)
     if parent is None or str(parent.get("status") or "").lower() != "blocked":
         return False
-    if parent.get("external_gate") or blocked_task_holds_delivery(parent):
+    if parent.get("external_gate") or blocked_task_holds_delivery(parent) or pending_acceptance_review(parent):
         return False
     # Recursion base case: a blocked unblock/repair task or auto-generated helper
     # must NOT spawn another governance
@@ -8725,6 +8777,8 @@ def apply_chair_task_action(
     if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
         return False
     if pending_acceptance_review(task) and any(tid == task_id for tid, _ in active_task_agents | pending_task_agents):
+        return False
+    if not _failed_review_available(config, state, task, provider_report):
         return False
     if not task_is_dispatch_eligible_for_agent(task, target_agent):
         return False
@@ -9327,6 +9381,8 @@ def dispatch_ready_tasks(
                             break
 
                 if reason is None or priority is None:
+                    continue
+                if not _failed_review_available(config, state, task, provider_report):
                     continue
 
                 event = build_dispatch_event(task, target_agent, reason, task_map)
