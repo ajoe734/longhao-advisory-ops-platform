@@ -197,6 +197,7 @@ const problems: Record<string, string> = {
   AUDIT_EVIDENCE_UNAVAILABLE: "暫時無法取得來源證據，請稍後重新載入。",
   AUDIT_LEAD_REQUIRED: "只有計畫主辦可執行此作業。請重新載入並核對權限。",
   AUDIT_STAFF_REQUIRED: "請使用有稽核權限的員工身分重新載入。",
+  AUDIT_LEGACY_SCOPE_CONFLICT: "舊版草案留有已移除主體，無法核定。請保留原稿並以新計畫重新送核。",
   AUDIT_PLAN_DETAILS_REQUIRED: "請退回主查補齊法人、抽樣方法、資源、排程與排除理由。",
   AUDIT_PLAN_NOT_FOUND: "找不到計畫或已無權檢視，請重新載入工作區。",
   AUDIT_STATE_CONFLICT: "計畫目前的狀態不允許此作業。請重新載入並核對最新狀態。",

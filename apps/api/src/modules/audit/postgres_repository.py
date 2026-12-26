@@ -250,9 +250,16 @@ class Transaction:
         if action == "approve":
             # Draft scopes live in immutable version snapshots. Only the approved
             # revision can establish foreign-key targets for sample capture.
-            for scope in plan["scopes"]:
-                insert(self.db, "internal_audit.scope", **parent, source_type=scope["aggregate_type"],
-                       subject_id=scope["aggregate_id"])
+            # Older drafts may already have immutable scope rows. Reuse matching
+            # rows and refuse approval if a retired subject could still satisfy a FK.
+            existing = set(self.db.execute("""
+                SELECT source_type,subject_id FROM internal_audit.scope WHERE tenant_id=%s AND plan_id=%s
+            """, (self.tenant, pid)).fetchall())
+            approved = {(row["aggregate_type"], UUID(row["aggregate_id"])) for row in plan["scopes"]}
+            if existing - approved:
+                raise PlatformError(409, "AUDIT_LEGACY_SCOPE_CONFLICT")
+            for source_type, subject_id in sorted(approved - existing):
+                insert(self.db, "internal_audit.scope", **parent, source_type=source_type, subject_id=subject_id)
             kind, document = "approval", plan["approval"]
             record_id, at = uuid5(pid, "approval"), document["at"]
         elif action == "seal":
