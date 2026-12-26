@@ -318,11 +318,15 @@ test("AuditWorkbench AssignmentPanel submits control_period_start and control_pe
     }
     if (url.endsWith(`/plans/${id(1)}/findings/${id(40)}/remediation`) && init?.method === "POST") {
       const payload = JSON.parse(init.body);
+      if (payload.control_period_end === "2028-04-02") {
+        return jsonResponse({ code: "AUDIT_INVALID_REQUEST",
+          detail: "控制運作期間須依序填寫，限缺失建立日至提交當日（UTC）。" }, 422);
+      }
       submitted.push(payload);
       return jsonResponse({
         finding: {
           ...finding, version: 4, state: "submitted",
-          submissions: [{ id: id(88), actor_id: id(5), at: time, sha256: hashA, ...payload }],
+          submissions: [{ id: id(88), actor_id: id(5), at: "2028-04-01T00:00:00Z", sha256: hashA, ...payload }],
         },
       }, 200, { ETag: '"4"', "Idempotency-Replayed": "false" });
     }
@@ -349,6 +353,13 @@ test("AuditWorkbench AssignmentPanel submits control_period_start and control_pe
     setVal("corrective_actions", "導入前置檢核\n每日複核例外");
     setVal("evidence_asset_ids", assetId);
     setVal("control_period_start", "2028-03-01");
+    setVal("control_period_end", "2028-04-02");
+    await act(async () => {
+      form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    assert.match(view.text(), /控制運作期間須依序填寫/);
+    assert.equal(submitted.length, 0);
     setVal("control_period_end", "2028-03-31");
     await act(async () => {
       form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));

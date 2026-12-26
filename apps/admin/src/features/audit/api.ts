@@ -225,12 +225,20 @@ const problems: Record<string, string> = {
   IDEMPOTENCY_PAYLOAD_CONFLICT: "同一請求識別鍵已用於不同內容，請核對原始紀錄。",
   AUDIT_PERSISTENCE_UNAVAILABLE: "稽核儲存服務暫時無法完成寫入，請稍後核對紀錄。",
 };
+// Only these fixed S20.3 validation hints are safe to show for a generic 422.
+const remediationHints = new Set([
+  "控制運作期間須依序填寫，限缺失建立日至提交當日（UTC）。",
+  "請選取最新改善提交後至複查時點的非讀取事件，限底稿原主體或同類型、同動作的內部新案件。",
+]);
+
 async function unpack<T>(response: Response): Promise<T> {
   if (response.ok) return response.json() as Promise<T>;
   const body = await response.json().catch(() => ({})) as { code?: string; detail?: string; correlation_id?: string };
   const code = body.code ?? String(response.status);
   let text = problems[code] ?? (typeof body.detail === "string" && body.detail ? body.detail : code);
-  if (response.status === 403 && code === "AUDIT_EVIDENCE_UNAVAILABLE") {
+  if (response.status === 422 && code === "AUDIT_INVALID_REQUEST" && body.detail && remediationHints.has(body.detail)) {
+    text = body.detail;
+  } else if (response.status === 403 && code === "AUDIT_EVIDENCE_UNAVAILABLE") {
     text = "目前沒有讀取來源證據的權限。請確認授權後再重新載入。";
   } else if (Object.hasOwn(samplingProblems, code)) {
     const detail = code === "AUDIT_POPULATION_OUTCOME_GAP" && typeof body.detail === "string"
