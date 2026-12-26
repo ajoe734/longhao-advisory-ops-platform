@@ -97,7 +97,7 @@ export async function until(check) {
   assert.fail(String(check));
 }
 
-async function backend(t) {
+export async function backend(t) {
   const child = spawn("python3", ["-u", "-W", "ignore", "-c", driver], { cwd: root, stdio: ["pipe", "pipe", "inherit"] });
   t.after(() => child.stdin.end());
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
