@@ -47,6 +47,7 @@ from modules.compliance.gate import (
 from modules.contracts_entitlements.domain import canonical_hash, wire_time
 from modules.matching.domain import Listing, Offer
 import modules.subscriptions.service as subscriptions_module
+from tests.modules.contracts_entitlements.termination import termination_request
 
 
 STD_SERVICE_CODE = "RESEARCH_ACCESS"
@@ -2191,13 +2192,11 @@ def test_uc04_c_e02_retry_is_refused_once_the_contract_has_ended(harness):
     provider = harness.service("M02", "legendflow_subscriptions")
     provider.not_executed[harness.world.tenant_id, app_id, (ent_id,)] = "synthetic-legendflow:not-executed-01"
     provider.mode = "acknowledged"
-    harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", {
-        "requested_at": _iso(harness.now),
-        "effective_at": _iso(harness.now),
-        "reason_code": "customer_request",
-        "customer_request_evidence_id": harness.asset(f"term notice {contract_id}").asset_id,
-        "refund_evaluation_required": True,
-    }, etag='"2"')
+    harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", termination_request(
+        harness, harness.m02_state().contracts[harness.world.tenant_id, contract_id].customer_id, contract_id,
+        requested_at=_iso(harness.now), effective_at=_iso(harness.now),
+        reason_code="customer_request", refund_evaluation_required=True,
+    ), etag='"2"')
     refused = harness.call("contract-operator", "POST", f"{SUB_APPS}/{app_id}/activation-sync/retry",
                            {"reason_code": "provider_confirmed_not_executed"}, expect=(409,))
     assert refused.body["code"] == "activation_not_recoverable"
@@ -2345,14 +2344,11 @@ def test_uc04_c_e02_terminated_contract_before_recovery_blocks_reactivation_and_
     assert len(harness.submissions_for(app_id)) == 1
 
     # Terminate the contract before recovery succeeds
-    ev_doc = harness.asset(f"term evidence {contract_id}")
-    term = harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", {
-        "requested_at": _iso(harness.now),
-        "effective_at": _iso(harness.now),
-        "reason_code": "customer_withdrawal",
-        "customer_request_evidence_id": ev_doc.asset_id,
-        "refund_evaluation_required": True,
-    }, etag='"2"')
+    term = harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", termination_request(
+        harness, harness.m02_state().contracts[harness.world.tenant_id, contract_id].customer_id, contract_id,
+        requested_at=_iso(harness.now), effective_at=_iso(harness.now),
+        reason_code="customer_withdrawal", refund_evaluation_required=True,
+    ), etag='"2"')
     assert term.body["state"] == "terminated" and term.body["version"] == 3
     harness.world.tick()
     assert harness.m02_state().entitlements[(harness.world.tenant_id, ent_id)].status == "revoked"
@@ -2401,14 +2397,11 @@ def test_uc04_c_e02_progress_stops_activation_after_contract_terminated(harness,
     app_id, contract_id, ent_id = _unknown_activation(harness)
     path = f"{SUB_APPS}/{app_id}"
     unknown = harness.call("contract-operator", "GET", path).body["legendflow"]
-    ev_doc = harness.asset(f"term evidence {contract_id}")
-    harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", {
-        "requested_at": _iso(harness.now),
-        "effective_at": _iso(harness.now),
-        "reason_code": "customer_withdrawal",
-        "customer_request_evidence_id": ev_doc.asset_id,
-        "refund_evaluation_required": True,
-    }, etag='"2"')
+    harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", termination_request(
+        harness, harness.m02_state().contracts[harness.world.tenant_id, contract_id].customer_id, contract_id,
+        requested_at=_iso(harness.now), effective_at=_iso(harness.now),
+        reason_code="customer_withdrawal", refund_evaluation_required=True,
+    ), etag='"2"')
     # A late receipt and a passed check time must neither revive nor escalate the stopped event.
     harness.service("M02", "legendflow_subscriptions").acknowledge(
         harness.world.tenant_id, app_id, (ent_id,), ("model-a",)
@@ -2479,14 +2472,11 @@ def test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_cont
     }
 
     # Unauthorized roles cannot terminate Contract B
-    ev_doc = harness.asset(f"term notice {contract_b}")
-    term_body = {
-        "requested_at": _iso(harness.now),
-        "effective_at": _iso(harness.now),
-        "reason_code": "customer_request",
-        "customer_request_evidence_id": ev_doc.asset_id,
-        "refund_evaluation_required": True,
-    }
+    term_body = termination_request(
+        harness, harness.m02_state().contracts[harness.world.tenant_id, contract_b].customer_id, contract_b,
+        requested_at=_iso(harness.now), effective_at=_iso(harness.now),
+        reason_code="customer_request", refund_evaluation_required=True,
+    )
     for unauthorized in ("sales", "member-a"):
         harness.call(unauthorized, "POST", f"/contracts/{contract_b}/termination", term_body, etag='"3"', expect=(403,))
 
@@ -2551,13 +2541,11 @@ def test_uc04_d_n01_future_termination_keeps_the_service_until_its_effective_dat
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     contract_id, app_id = active["contract_id"], active["application_id"]
     effective_at = harness.now + timedelta(days=30)
-    body = {
-        "requested_at": _iso(harness.now),
-        "effective_at": _iso(effective_at),
-        "reason_code": "customer_request",
-        "customer_request_evidence_id": harness.asset(f"future term notice {contract_id}").asset_id,
-        "refund_evaluation_required": True,
-    }
+    body = termination_request(
+        harness, harness.m02_state().contracts[harness.world.tenant_id, contract_id].customer_id, contract_id,
+        requested_at=_iso(harness.now), effective_at=_iso(effective_at),
+        reason_code="customer_request", refund_evaluation_required=True,
+    )
     registered = harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", body, etag='"2"').body
     assert (registered["state"], registered["terminated_at"]) == ("effective", None)
     assert datetime.fromisoformat(registered["termination_effective_at"]) == effective_at
@@ -2643,14 +2631,11 @@ def test_uc04_d_e02_unknown_refund_preserves_termination_date_and_confirmation_u
 
     # Terminate Contract B at an explicit timestamp
     term_time = harness.now
-    ev_doc = harness.asset(f"term evidence {contract_b}")
-    term = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/termination", {
-        "requested_at": _iso(term_time),
-        "effective_at": _iso(term_time),
-        "reason_code": "customer_withdrawal",
-        "customer_request_evidence_id": ev_doc.asset_id,
-        "refund_evaluation_required": True,
-    }, etag='"2"').body
+    term = harness.call("contract-operator", "POST", f"/contracts/{contract_b}/termination", termination_request(
+        harness, harness.m02_state().contracts[harness.world.tenant_id, contract_b].customer_id, contract_b,
+        requested_at=_iso(term_time), effective_at=_iso(term_time),
+        reason_code="customer_withdrawal", refund_evaluation_required=True,
+    ), etag='"2"').body
     recorded_terminated_at = term["terminated_at"]
     harness.world.tick()
 

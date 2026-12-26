@@ -16,6 +16,7 @@ from modules.customer_identity_application.http import M01Controller
 from modules.customer_identity_application.ports import FakeCustomerSources, SourceSnapshot
 from modules.customer_identity_application.postgres_repository import _Rows
 from modules.customer_identity_application.repository import StoreState
+from tests.modules.contracts_entitlements.termination import notice_content
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
 from test_ux5_profile_subflow_behavior import (
     DONE, OPERATOR, REVIEWER, SUPERVISOR, Desk, _asset, auth, effects,
@@ -79,10 +80,10 @@ def merged(desk, case, **options):
 def terminate(desk, member):
     path = f"/contracts/{member['contract_id']}"
     now = datetime.now(timezone.utc).isoformat()
-    done = desk.send("contract-operator", path + "/termination", {
-        "requested_at": now, "effective_at": now, "reason_code": "duplicate_customer", "refund_evaluation_required": True,
-        "customer_request_evidence_id": _asset(desk.client, member["customer_id"], "合成終止申請", f"合成申請 {uuid4()}")["asset_id"],
-    }, version=desk.read("contract-operator", path)["version"])
+    body = {"requested_at": now, "effective_at": now, "reason_code": "duplicate_customer", "refund_evaluation_required": True}
+    notice = notice_content(member["contract_id"], body)
+    body["customer_request_evidence_id"] = _asset(desk.client, member["customer_id"], f"合成終止申請 {uuid4()}", notice)["asset_id"]
+    done = desk.send("contract-operator", path + "/termination", body, version=desk.read("contract-operator", path)["version"])
     assert (done.status_code, done.json()["state"]) == (200, "terminated"), done.text
 
 

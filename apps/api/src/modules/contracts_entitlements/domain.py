@@ -353,6 +353,8 @@ class Contract:
     service_selections: list[dict[str, Any]] = field(default_factory=list)
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    termination_evidence_id: str | None = None
+    termination_document_sha256: str | None = None
 
     def termination_due(self, now: datetime) -> bool:
         return self.termination_effective_at is not None and self.termination_effective_at <= now

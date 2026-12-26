@@ -952,12 +952,10 @@ class ContractsEntitlementsService:
         self._authorize_staff(context, {"contract_operator"})
         self._body(body, {"requested_at", "effective_at", "reason_code", "customer_request_evidence_id", "refund_evaluation_required"},
                    {"requested_at", "effective_at", "reason_code", "customer_request_evidence_id", "refund_evaluation_required"})
-        reason_code = str(body["reason_code"])
-        if not 1 <= len(reason_code) <= 80:
+        reason_code = body["reason_code"]
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
         evidence_id = require_uuid(body["customer_request_evidence_id"], "customer_request_evidence_id")
-        if not self.evidence.exists(context.tenant_id, evidence_id):
-            raise ValidationError("termination evidence does not exist", code="evidence_not_found", field_name="customer_request_evidence_id")
         if not isinstance(body["refund_evaluation_required"], bool):
             raise ValidationError("refund_evaluation_required must be boolean", field_name="refund_evaluation_required")
         effective_at = self._parse_time(body["effective_at"], "effective_at")
@@ -968,6 +966,18 @@ class ContractsEntitlementsService:
         def mutate(state: StoreState) -> _Outcome:
             contract = self._stored_contract(state, context.tenant_id, contract_id)
             self._cas(contract.version, expected_version)
+            # A notice is distinct from consent to a new purchase. Bind the source
+            # owner and the exact accepted terms before scheduling or ending service.
+            digest = canonical_hash({
+                "purpose": "contract_termination", "contract_id": contract.id,
+                "requested_at": wire_time(requested_at), "effective_at": wire_time(effective_at),
+                "reason_code": reason_code, "refund_evaluation_required": body["refund_evaluation_required"],
+            })
+            if not self.evidence.exists(contract.tenant_id, evidence_id):
+                raise ValidationError("termination evidence does not exist", code="evidence_not_found", field_name="customer_request_evidence_id")
+            if not self.evidence.confirms(contract.tenant_id, evidence_id, contract.customer_id, digest):
+                raise ValidationError("終止通知與本人、指定契約或受理內容不符，未儲存。請核對原通知。",
+                                      code="termination_notice_mismatch", field_name="customer_request_evidence_id")
             if contract.status == "terminated":
                 signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
                 acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
@@ -977,6 +987,8 @@ class ContractsEntitlementsService:
                 )
             if contract.termination_effective_at is not None:
                 raise ConflictError("a termination is already registered for this contract", code="termination_already_registered")
+            contract.termination_evidence_id = evidence_id
+            contract.termination_document_sha256 = digest
             contract.termination_requested_at = requested_at
             contract.termination_effective_at = effective_at
             contract.termination_reason_code = reason_code
