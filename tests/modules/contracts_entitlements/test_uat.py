@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 
@@ -307,14 +307,30 @@ def test_uat_m02_012_termination_preserves_contract_and_signature_evidence(m02):
     m02["service"].evaluate_entitlements(entitlement_service_ctx(), contract_id, {"cause_event_id": new_id(), "policy_version": "v1"}, expected_version=1, idempotency_key="eval-before-terminate")
 
     evidence_id = "60000000-0000-0000-0000-000000000088"
-    m02["evidence"].add(TENANT, evidence_id)
+    terms = {"requested_at": wire_time(NOW), "effective_at": wire_time(NOW),
+             "reason_code": "customer_withdrawal", "refund_evaluation_required": True}
+    notice = {"purpose": "contract_termination", "contract_id": contract_id, **terms}
+    request = {**terms, "customer_request_evidence_id": evidence_id}
+    # Matching document and customer, but only registered in another tenant.
+    m02["evidence"].add(new_id(), evidence_id, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(notice))
+    before = m02["repository"].snapshot()
+    with pytest.raises(ValidationError) as failure:
+        m02["service"].terminate_contract(operator_ctx(), contract_id, request, expected_version=2, idempotency_key="terminate-0001")
+    assert failure.value.code == "evidence_not_found"
+    after = m02["repository"].snapshot()
+    assert after.audit_events[-1].reason_code == "evidence_not_found"
+    assert len(after.audit_events) == len(before.audit_events) + 1
+    after.audit_events.pop()
+    assert after == before
+
+    m02["evidence"].add(TENANT, evidence_id, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(notice))
     terminate_resp = m02["service"].terminate_contract(
-        operator_ctx(), contract_id,
-        {"requested_at": wire_time(NOW), "effective_at": wire_time(NOW), "reason_code": "customer_withdrawal",
-         "customer_request_evidence_id": evidence_id, "refund_evaluation_required": True},
+        operator_ctx(), contract_id, request,
         expected_version=2, idempotency_key="terminate-0001",
     )
     assert terminate_resp.data["state"] == "terminated"
+    stored = m02["repository"].snapshot().contracts[TENANT, contract_id]
+    assert (stored.termination_evidence_id, stored.termination_document_sha256) == (evidence_id, canonical_hash(notice))
 
     entitlement = next(row for row in m02["repository"].snapshot().entitlements.values() if row.contract_id == contract_id)
     assert entitlement.status == "revoked"
@@ -540,13 +556,24 @@ def test_regression_f4_terminate_contract_records_entitlement_decision(m02):
     )
 
     evidence_id = "60000000-0000-0000-0000-000000000091"
-    m02["evidence"].add(TENANT, evidence_id)
-    m02["service"].terminate_contract(
-        operator_ctx(), contract_id,
-        {"requested_at": wire_time(NOW), "effective_at": wire_time(NOW), "reason_code": "customer_withdrawal",
-         "customer_request_evidence_id": evidence_id, "refund_evaluation_required": False},
+    received = NOW.replace(microsecond=123456) - timedelta(seconds=1)
+    notice = {"purpose": "contract_termination", "contract_id": contract_id, "requested_at": wire_time(received),
+              "effective_at": wire_time(NOW), "reason_code": "customer_withdrawal", "refund_evaluation_required": False}
+    m02["evidence"].add(TENANT, evidence_id, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(notice))
+    request = {"requested_at": received.astimezone(timezone(timedelta(hours=8))).isoformat(), "effective_at": wire_time(NOW),
+               "reason_code": "customer_withdrawal", "customer_request_evidence_id": evidence_id, "refund_evaluation_required": False}
+    for mismatch in ({"requested_at": wire_time(received + timedelta(microseconds=1))}, {"refund_evaluation_required": True}):
+        with pytest.raises(ValidationError) as failure:
+            m02["service"].terminate_contract(
+                operator_ctx(), contract_id, {**request, **mismatch}, expected_version=2, idempotency_key="terminate-f4-term",
+            )
+        assert failure.value.code == "termination_notice_mismatch"
+    response = m02["service"].terminate_contract(
+        operator_ctx(), contract_id, request,
         expected_version=2, idempotency_key="terminate-f4-term",
     )
+    assert response.data["termination_requested_at"] == wire_time(received)
+    assert not any(job.kind == "refund_review" for job in m02["repository"].snapshot().jobs.values())
     entitlement = next(row for row in m02["repository"].snapshot().entitlements.values() if row.contract_id == contract_id)
     assert entitlement.status == "revoked"
     assert entitlement.last_decision_id is not None

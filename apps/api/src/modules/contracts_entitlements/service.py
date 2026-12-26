@@ -54,6 +54,9 @@ from .repository import InMemoryRepository, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+# Retain support for equivalent explicit offsets from existing callers, but
+# never silently truncate a timestamp when verifying a notice or consent.
+_TERMS_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:[0-5]\d)", re.ASCII)
 _PENDING_STATES = {"pending_company_acceptance"}
 _AMENDMENT_TYPES = {"upgrade", "renewal", "scope_change"}
 # Terms the customer must confirm again; staff cannot change them on their own.
@@ -584,7 +587,7 @@ class ContractsEntitlementsService:
             )
             if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
                 raise ConflictError("a contract already exists for this application", code="contract_already_exists")
-            intended_effective_at = self._parse_time(body["intended_effective_at"], "intended_effective_at")
+            intended_effective_at = self._terms_time(body["intended_effective_at"], "intended_effective_at")
             consent = [terms["start_consent_evidence_id"]] if "start_consent_evidence_id" in terms else []
             if consent:
                 if intended_effective_at <= now:
@@ -797,6 +800,8 @@ class ContractsEntitlementsService:
         def query(state: StoreState) -> ServiceResponse:
             contract = self._stored_contract(state, context.tenant_id, contract_id)
             self._authorize_customer_resource(context, contract.customer_id, {"contract_operator"})
+            now = self._clock()
+            contract = contract.for_read(now)
             signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
             acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
             services = sorted(
@@ -807,7 +812,7 @@ class ContractsEntitlementsService:
                 key=lambda row: (row.starts_at, row.ends_at, row.id),
             )
             service_statuses = {
-                row.contract_service_id: row.status
+                row.contract_service_id: row.for_read(contract, now).status
                 for (tenant_id, _), row in state.entitlements.items()
                 if tenant_id == context.tenant_id and row.contract_id == contract.id
             }
@@ -845,7 +850,7 @@ class ContractsEntitlementsService:
             raise ValidationError("amendment_type is not supported", field_name="amendment_type")
         new_package_version_id = require_uuid(body["new_package_version_id"], "new_package_version_id")
         self._validate_service_selections(body["service_selections"])
-        effective_at = self._parse_time(body["effective_at"], "effective_at")
+        effective_at = self._terms_time(body["effective_at"], "effective_at")
         consent_id = body.get("customer_consent_evidence_id")
         if consent_id is not None:
             consent_id = require_uuid(consent_id, "customer_consent_evidence_id")
@@ -952,22 +957,32 @@ class ContractsEntitlementsService:
         self._authorize_staff(context, {"contract_operator"})
         self._body(body, {"requested_at", "effective_at", "reason_code", "customer_request_evidence_id", "refund_evaluation_required"},
                    {"requested_at", "effective_at", "reason_code", "customer_request_evidence_id", "refund_evaluation_required"})
-        reason_code = str(body["reason_code"])
-        if not 1 <= len(reason_code) <= 80:
+        reason_code = body["reason_code"]
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
         evidence_id = require_uuid(body["customer_request_evidence_id"], "customer_request_evidence_id")
-        if not self.evidence.exists(context.tenant_id, evidence_id):
-            raise ValidationError("termination evidence does not exist", code="evidence_not_found", field_name="customer_request_evidence_id")
         if not isinstance(body["refund_evaluation_required"], bool):
             raise ValidationError("refund_evaluation_required must be boolean", field_name="refund_evaluation_required")
-        effective_at = self._parse_time(body["effective_at"], "effective_at")
-        requested_at = self._parse_time(body["requested_at"], "requested_at")
+        effective_at = self._terms_time(body["effective_at"], "effective_at")
+        requested_at = self._terms_time(body["requested_at"], "requested_at")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
             contract = self._stored_contract(state, context.tenant_id, contract_id)
             self._cas(contract.version, expected_version)
+            # A notice is distinct from consent to a new purchase. Bind the source
+            # owner and the exact accepted terms before scheduling or ending service.
+            digest = canonical_hash({
+                "purpose": "contract_termination", "contract_id": contract.id,
+                "requested_at": wire_time(requested_at), "effective_at": wire_time(effective_at),
+                "reason_code": reason_code, "refund_evaluation_required": body["refund_evaluation_required"],
+            })
+            if not self.evidence.exists(contract.tenant_id, evidence_id):
+                raise ValidationError("termination evidence does not exist", code="evidence_not_found", field_name="customer_request_evidence_id")
+            if not self.evidence.confirms(contract.tenant_id, evidence_id, contract.customer_id, digest):
+                raise ValidationError("終止通知與本人、指定契約或受理內容不符，未儲存。請核對原通知。",
+                                      code="termination_notice_mismatch", field_name="customer_request_evidence_id")
             if contract.status == "terminated":
                 signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
                 acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
@@ -977,6 +992,8 @@ class ContractsEntitlementsService:
                 )
             if contract.termination_effective_at is not None:
                 raise ConflictError("a termination is already registered for this contract", code="termination_already_registered")
+            contract.termination_evidence_id = evidence_id
+            contract.termination_document_sha256 = digest
             contract.termination_requested_at = requested_at
             contract.termination_effective_at = effective_at
             contract.termination_reason_code = reason_code
@@ -987,6 +1004,7 @@ class ContractsEntitlementsService:
                 # Service continues until the agreed date; DueTerminationWorker lands it then.
                 contract.version += 1
                 contract.updated_at = now
+                self._limit_scheduled_rights(state, contract, effective_at, correlation_id, now)
             signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
             acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
             return _Outcome(
@@ -995,6 +1013,40 @@ class ContractsEntitlementsService:
             )
 
         return self._run_command(context, "terminate_contract", idempotency_key, {"contract_id": contract_id, **body}, correlation_id, mutate)
+
+    def _limit_scheduled_rights(self, state: StoreState, contract: Contract, cutoff: datetime, correlation_id: str, now: datetime) -> None:
+        # Delivery and publication recheck the half-open entitlement interval directly.
+        # Keep the agreed service periods intact for billing. Periods starting at or
+        # after cutoff cannot activate (evaluate_entitlements checks termination_due).
+        tenant = contract.tenant_id
+        affected = [
+            row for (owner, _), row in state.entitlements.items()
+            if owner == tenant and row.contract_id == contract.id and row.status not in {"revoked", "expired"}
+            and row.valid_from < cutoff < row.valid_until
+        ]
+        if not affected:
+            return
+        decision = EntitlementDecision(
+            id=new_id(), tenant_id=tenant, contract_id=contract.id, decision="keep",
+            policy_version="manual_termination", condition_snapshots=[{
+                "gate": "service_period", "result": "pending", "record_id": contract.id,
+                "record_version": contract.version, "evaluated_at": wire_time(now),
+            }],
+            entitlement_ids=[row.id for row in affected], decided_at=now, created_at=now,
+        )
+        state.entitlement_decisions[tenant, decision.id] = decision
+        for row in affected:
+            row.valid_until = cutoff
+            row.version += 1
+            row.updated_at = now
+            row.last_decision_id = decision.id
+            self._emit(
+                state, event_type="entitlement.changed", tenant_id=tenant, aggregate_type="entitlement",
+                aggregate_id=row.id, aggregate_version=row.version, correlation_id=correlation_id,
+                idempotency_key=f"scheduled-cutoff:{row.id}:{row.version}",
+                payload={"entitlement_id": row.id, "customer_id": row.customer_id, "contract_id": contract.id,
+                         "state": row.status, "decision_id": decision.id, "valid_until": wire_time(cutoff)}, now=now,
+            )
 
     def _land_termination(self, state: StoreState, contract: Contract, key: str, correlation_id: str, now: datetime) -> None:
         tenant_id = contract.tenant_id
@@ -1086,9 +1138,10 @@ class ContractsEntitlementsService:
         if state_filter and state_filter not in {"locked", "eligible", "active", "suspended", "expired", "revoked"}:
             raise ValidationError("state filter is not supported", field_name="state")
         correlation_id = self._correlation(correlation_id)
-        snapshot_at = as_of or self._clock()
 
         def query(state: StoreState) -> ServiceResponse:
+            now = self._clock()
+            snapshot_at = as_of or now
             permissions: dict[tuple[str, Permission], bool] = {}
 
             def permitted(feature_code: str, permission: Permission) -> bool:
@@ -1103,6 +1156,8 @@ class ContractsEntitlementsService:
                     continue
                 if context.principal_type == "customer" and not permitted(row.feature_code, CUSTOMER_DISPLAY):
                     continue
+                # as_of bounds page membership, never the current authorization check.
+                row = row.for_read(self._stored_contract(state, tenant, row.contract_id), now)
                 if row.status in {"eligible", "active"} and not permitted(row.feature_code, SERVICE_ACTIVATION):
                     # Project the current company gate for reads. The evaluation
                     # command owns durable state transitions and outbox events.
@@ -1262,10 +1317,11 @@ class ContractsEntitlementsService:
         def mutate(state: StoreState) -> _Outcome:
             entitlement = self._stored_entitlement(state, context.tenant_id, entitlement_id)
             self._cas(entitlement.version, expected_version)
+            if (entitlement.status in {"expired", "revoked"}
+                    or self._stored_contract(state, context.tenant_id, entitlement.contract_id).termination_due(self._clock())):
+                raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             if entitlement.status == "suspended":
                 return _Outcome(entitlement.to_api(self._entitlement_actions(entitlement, context)), 200, "entitlement", entitlement.id, entitlement.version)
-            if entitlement.status in {"expired", "revoked"}:
-                raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             entitlement.status = "suspended"
             entitlement.restriction_codes = sorted(set(entitlement.restriction_codes) | {reason_code})
             entitlement.version += 1
@@ -1508,6 +1564,11 @@ class ContractsEntitlementsService:
         if current != expected:
             raise StaleVersionError("resource version has changed", current_version=current)
 
+    def _terms_time(self, value: str, field_name: str) -> datetime:
+        if not isinstance(value, str) or not _TERMS_TIME.fullmatch(value):
+            raise ValidationError("請核對原件日期、時間與時區，小數秒最多六位。", field_name=field_name)
+        return self._parse_time(value, field_name)
+
     @staticmethod
     def _parse_time(value: str, field_name: str) -> datetime:
         try:
@@ -1515,7 +1576,7 @@ class ContractsEntitlementsService:
             if parsed.tzinfo is None:
                 raise ValueError
             return parsed.astimezone(timezone.utc)
-        except (ValueError, AttributeError) as exc:
+        except (ValueError, AttributeError, OverflowError) as exc:
             raise ValidationError(f"{field_name} must be an RFC3339 timestamp", field_name=field_name) from exc
 
     @staticmethod

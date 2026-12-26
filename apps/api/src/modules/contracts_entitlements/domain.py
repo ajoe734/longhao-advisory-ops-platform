@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -353,9 +353,17 @@ class Contract:
     service_selections: list[dict[str, Any]] = field(default_factory=list)
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    termination_evidence_id: str | None = None
+    termination_document_sha256: str | None = None
 
     def termination_due(self, now: datetime) -> bool:
         return self.termination_effective_at is not None and self.termination_effective_at <= now
+
+    def for_read(self, now: datetime) -> Contract:
+        """A delayed worker cannot extend service. Only the worker commits the transition."""
+        if self.status != "terminated" and self.termination_due(now):
+            return replace(self, status="terminated", terminated_at=self.termination_effective_at)
+        return self
 
     def to_api(self, allowed_actions: list[str], *, customer_signed_at: datetime, company_accepted_at: datetime) -> dict[str, Any]:
         starts = min((row["starts_at"] for row in self.terms_snapshot.get("service_windows", [])), default=None)
@@ -434,6 +442,14 @@ class Entitlement:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+
+    def for_read(self, contract: Contract, now: datetime) -> Entitlement:
+        """A renewal starting at or after the cutoff can never become available."""
+        if contract.status == "terminated" or contract.termination_due(now):
+            return replace(self, status="revoked")
+        if self.status in {"eligible", "active"} and contract.termination_due(self.valid_from):
+            return replace(self, status="locked")
+        return self
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {

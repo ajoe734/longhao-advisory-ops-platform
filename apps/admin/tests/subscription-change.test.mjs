@@ -76,7 +76,8 @@ function mount(t, screen, path, template, routes, identity = staff, search) {
   };
   window.eval(code);
   t.after(() => { window.unmount(); window.close(); assert.deepEqual(unexpected, []); });
-  window.render(screen, { path, template, identity, fetcher, search });
+  const renderAs = actor => window.render(screen, { path, template, identity: actor, fetcher, search });
+  renderAs(identity);
   const text = () => document.body.textContent;
   const button = label => [...document.querySelectorAll("button")].find(row => row.textContent === label);
   const field = label => [...document.querySelectorAll("label")].find(row => row.textContent.trim().startsWith(label)).querySelector("input");
@@ -86,7 +87,7 @@ function mount(t, screen, path, template, routes, identity = staff, search) {
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   };
   const pick = label => [...document.querySelectorAll("label")].find(row => row.textContent.trim().startsWith(label)).querySelector("input").click();
-  return { window, document, text, button, field, type, pick, posts, confirms, waitFor: value => until(() => text().includes(value), value) };
+  return { window, document, text, button, field, type, pick, posts, confirms, renderAs, waitFor: value => until(() => text().includes(value), value) };
 }
 
 // ------------------------------------------------------------- S04.1 / S04.2
@@ -585,7 +586,8 @@ function openContract(t, { value = {}, routes = {}, refund = null } = {}) {
     ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => Response.json({ next_cursor: null, as_of: at, items: [
       entitlement(uuid(31), contractId, "RESEARCH_ACCESS", row.state === "terminated" ? "revoked" : "active"),
       entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")] }),
-    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, refund }),
+    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, contract_state: row.state,
+      termination_effective_at: row.termination_effective_at, refund }),
     ...routes,
   });
 }
@@ -626,6 +628,42 @@ test("a renewal is blocked on overlap, gap or a new price without consent, and c
   });
 });
 
+test("S04.3 a renewal one microsecond early must use the exact period boundary", async t => {
+  const boundary = "2099-01-20T01:02:00.000001Z";
+  const ui = openContract(t, {
+    value: { service_ends_at: boundary, services: [{ ...contract.services[0], service_period_end: boundary }] },
+    routes: { ["POST " + contractUrl + "/amendments"]: () => problem(409, "service_period_overlap") },
+  });
+  await ui.waitFor("接續目前期間");
+  ui.button("契約變更、續期與終止").click();
+  ui.type("新期間起始", "2099-01-20T09:02");
+  await until(() => !ui.button("確認變更").disabled || drawer(ui).includes("重疊"), "period comparison");
+  assert.ok(ui.button("確認變更").disabled, "minute selection overlaps by one microsecond");
+  assert.match(drawer(ui), /與目前期間重疊.*會重複收費/);
+  assert.doesNotMatch(drawer(ui), /重疊 0\.0 天/);
+  assert.deepEqual(ui.posts, []);
+  ui.button("接續目前期間").click();
+  await until(() => !ui.button("確認變更").disabled && !drawer(ui).includes("重疊"), "exact continuation");
+  ui.button("確認變更").click();
+  await until(() => ui.posts.length === 1, "one precise renewal");
+  assert.equal(ui.posts[0].body.effective_at, boundary);
+});
+
+test("S04.3 an unreadable renewal boundary cannot be selected or submitted", async t => {
+  const ui = openContract(t, { value: {
+    services: [{ ...contract.services[0], service_period_end: "2099-01-20T01:02:00.0000001Z" }],
+  } });
+  await ui.waitFor("無法核對目前期間的截止時間");
+  assert.ok(ui.button("接續目前期間").disabled);
+  ui.type("新期間起始", "2099-01-20T09:02");
+  const submit = ui.button("確認變更");
+  assert.ok(submit.disabled);
+  submit.form.requestSubmit();
+  await delay(20);
+  assert.deepEqual(ui.posts, []);
+  assert.deepEqual(ui.confirms, []);
+});
+
 test("the server's date refusal is shown as not saved", async t => {
   const ui = openContract(t, { routes: { ["POST " + contractUrl + "/amendments"]: () => problem(409, "service_period_overlap") } });
   await until(() => ui.button("接續目前期間"), "renewal form");
@@ -648,11 +686,37 @@ test("a termination sends the operator's own dates and names what is not affecte
   assert.ok(ui.button("登記終止生效").disabled);
   ui.type("終止通知證據 ID", uuid(61));
   await until(() => !ui.button("登記終止生效").disabled, "complete form");
+  ui.type("原因代碼", "new_reason");
+  await until(() => ui.button("登記終止生效").disabled && !ui.field("終止通知證據 ID").value, "old notice cleared");
+  ui.type("原因代碼", "customer_request");
+  ui.type("終止通知證據 ID", uuid(61));
+  await until(() => !ui.button("登記終止生效").disabled, "notice checked");
   ui.button("登記終止生效").click();
   await until(() => ui.posts.length === 1, "termination");
   assert.deepEqual(ui.posts[0].body, { requested_at: "2026-12-20T02:00:00.000Z", effective_at: "2027-01-30T16:00:00.000Z",
     reason_code: "customer_request", customer_request_evidence_id: uuid(61), refund_evaluation_required: true });
   assert.match(ui.confirms[0], /其他契約不受影響/);
+});
+
+test("S04.1 and S04.3 a cutoff before first service cannot promise continuing service", async t => {
+  const overview = openCase(t, { value: { ...active, effective_at: null, contract_state: "accepted",
+    service_period: null, termination_effective_at: at, waiting_on: "refund",
+    entitlement: { state: "locked", active_ids: [] }, legendflow: { state: "stopped", receipt: null },
+    refund: { state: "review_pending", id: null, confirmed_at: null } } });
+  const detail = openContract(t, { value: { state: "accepted", effective_at: null, allowed_actions: [],
+    service_starts_at: "2026-12-22T06:00:00Z", termination_effective_at: at,
+    services: [{ ...contract.services[0], status: "locked", service_period_start: "2026-12-22T06:00:00Z" }] },
+    routes: { ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => Response.json({
+      next_cursor: null, as_of: at, items: [{ ...entitlement(uuid(31), contractId, "RESEARCH_ACCESS", "locked"),
+        valid_from: "2026-12-22T06:00:00Z" }],
+    }) } });
+  await overview.waitFor("待財會評估");
+  await detail.waitFor("終止後不啟用");
+  for (const ui of [overview, detail]) {
+    assert.doesNotMatch(ui.text(), /服務至|服務繼續|等待服務起始|到期自動重驗/);
+    assert.match(ui.text(), /本契約不會啟用/);
+    assert.deepEqual(ui.posts, []);
+  }
 });
 
 test("registered, ended and not yet started contracts are told apart", async t => {
@@ -668,4 +732,447 @@ test("registered, ended and not yet started contracts are told apart", async t =
   const renewed = openContract(t, { value: { services: [...contract.services, { ...contract.services[0], contract_service_id: uuid(15),
     service_period_start: end, service_period_end: "2100-01-20T01:02:03.123456Z", status: "locked" }] } });
   await renewed.waitFor("續約尚未開始：RESEARCH_ACCESS");
+});
+
+async function prepareChange(ui, kind) {
+  await until(() => drawer(ui).includes("MODEL_SIGNAL"), "loaded rights");
+  if (!ui.document.querySelector("dialog").open) ui.button("契約變更、續期與終止").click();
+  if (kind === "termination") {
+    ui.pick("單約終止");
+    await ui.waitFor("登記終止生效");
+    ui.type("客戶請求收到時間", "2026-12-20T10:00");
+    ui.type("契約核定終止生效時間", "2026-12-21T14:00");
+    ui.type("原因代碼", "customer_request");
+    ui.type("終止通知證據 ID", uuid(61));
+  } else {
+    ui.button("接續目前期間").click();
+  }
+  const label = kind === "termination" ? "登記終止生效" : "確認變更";
+  await until(() => !ui.button(label).disabled, "valid change");
+  return ui.button(label);
+}
+
+test("S04.3 termination refreshes the refund separately and can recheck the original payment", async t => {
+  let ended = false, reads = 0;
+  const row = () => Response.json(ended ? { ...contract, version: 3, state: "terminated", terminated_at: at,
+    termination_requested_at: "2026-12-20T02:00:00Z", termination_effective_at: at, allowed_actions: [] } : contract,
+    { headers: { ETag: ended ? '"3"' : '"2"' } });
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: row,
+    ["POST " + contractUrl + "/termination"]: () => { ended = true; return row(); },
+    ["GET " + progressUrl]: () => {
+      reads++;
+      return Response.json({ ...progress, ...active, contract_state: ended ? "terminated" : "effective",
+        termination_effective_at: ended ? at : null,
+        refund: ended ? { state: reads === 2 ? "review_pending" : "confirmed", id: uuid(30), confirmed_at: reads === 2 ? null : at } : null });
+    },
+  } });
+  (await prepareChange(ui, "termination")).click();
+  await ui.waitFor("終止已生效");
+  await until(() => drawer(ui).includes("退款待查"), "pending refund, reads=" + reads);
+  assert.equal(reads, 2);
+  assert.ok(ui.document.querySelector("dialog").open);
+  ui.button("重新查詢退款").click();
+  await until(() => drawer(ui).includes("已確認退回"), "confirmed refund");
+  assert.equal(reads, 3);
+  assert.equal(ui.posts.length, 1);
+});
+
+for (const kind of ["amendments", "termination"]) {
+  test("S04.3 lost " + kind + " response keeps the original operation locked", async t => {
+    const ui = openContract(t, { routes: { ["POST " + contractUrl + "/" + kind]: () => { throw Error("lost"); } } });
+    const submit = await prepareChange(ui, kind);
+    submit.click();
+    await ui.waitFor("結果尚未確認");
+    submit.click();
+    await delay(60);
+    assert.equal(ui.posts.length, 1);
+    assert.ok(submit.disabled);
+    assert.ok(drawer(ui).includes(ui.posts[0].key));
+  });
+}
+
+test("S04.3 unavailable rights are not empty and both contracts recover on retry", async t => {
+  let available = false;
+  const ui = openContract(t, { routes: {
+    ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => available
+      ? Response.json({ items: [entitlement(uuid(31), contractId, "RESEARCH_ACCESS"), entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")],
+          next_cursor: null, as_of: at })
+      : problem(503, "rights_unavailable"),
+  } });
+  await ui.waitFor("rights_unavailable");
+  assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
+  assert.match(drawer(ui), /目前無法確認.*rights_unavailable/);
+  available = true;
+  ui.button("重新查詢權益").click();
+  await until(() => /RESEARCH_ACCESS.*MODEL_SIGNAL/.test(drawer(ui)), "both rights");
+  assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 reload drops stale refund data while loading, on 503 and on missing or mismatched data", async t => {
+  let finish, reads = 0;
+  const ui = openContract(t, { value: { state: "terminated", terminated_at: at, allowed_actions: [] }, routes: {
+    ["GET " + progressUrl]: () => {
+      reads++;
+      const row = { ...progress, ...active, contract_state: "terminated", termination_effective_at: at };
+      if (reads === 1) return Response.json({ ...row, refund: { state: "review_pending", id: null, confirmed_at: null } });
+      if (reads === 2) return new Promise(resolve => { finish = resolve; });
+      if (reads === 3) return Response.json({ ...row, contract_id: uuid(35) });
+      if (reads === 4) return Response.json({ ...row, refund: undefined });
+      return Response.json(row);
+    },
+  } });
+  await ui.waitFor("退款待查");
+  ui.button("契約變更、續期與終止").click();
+  ui.button("重新載入契約").click();
+  await until(() => !!finish && drawer(ui).includes("目前無法確認"), "loading refund");
+  assert.doesNotMatch(drawer(ui), /退款待查|無退款案件/);
+  finish(problem(503, "unavailable"));
+  for (const n of [2, 3, 4]) {
+    await until(() => reads === n && !ui.button("重新查詢退款").disabled, "unavailable " + n);
+    assert.match(drawer(ui), /退款狀態目前無法確認/);
+    assert.doesNotMatch(drawer(ui), /退款待查|無退款案件/);
+    ui.button("重新查詢退款").click();
+  }
+  await ui.waitFor("無退款案件");
+  assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 original key survives another contract version and is hidden from another operator", async t => {
+  let version = 2;
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: () => Response.json({ ...contract, version }, { headers: { ETag: '"' + version + '"' } }),
+    ["POST " + contractUrl + "/termination"]: () => problem(503, "uncertain"),
+  } });
+  (await prepareChange(ui, "termination")).click();
+  await ui.waitFor("結果尚未確認");
+  const key = ui.posts[0].key;
+  assert.match(drawer(ui), new RegExp(uuid(503)));
+  const storage = JSON.stringify(ui.window.sessionStorage);
+  assert.ok(storage.includes(key));
+  for (const field of ["customer_request", uuid(61), "2026-12-20", staff.authorization]) assert.ok(!storage.includes(field));
+  version++;
+  ui.button("查詢原筆").click();
+  await ui.waitFor("版本 3");
+  assert.ok(drawer(ui).includes(key));
+  assert.ok(ui.button("接續目前期間").disabled);
+  ui.button("關閉").click();
+  ui.button("契約變更、續期與終止").click();
+  assert.ok(drawer(ui).includes(key));
+  ui.renderAs({ ...staff, key: "second", actor_id: uuid(100) });
+  await ui.waitFor("無法核對原操作");
+  assert.ok(!ui.text().includes(key));
+  assert.ok(ui.button("接續目前期間").disabled);
+  ui.renderAs(staff);
+  await ui.waitFor(key);
+  assert.ok(ui.button("接續目前期間").disabled);
+  assert.equal(ui.posts.length, 1);
+});
+
+test("S04.3 a refusal allows correction, an acknowledged renewal unlocks only after a new read", async t => {
+  let version = 2;
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: () => Response.json({ ...contract, version }, { headers: { ETag: '"' + version + '"' } }),
+    ["POST " + contractUrl + "/amendments"]: n => n === 1 ? problem(409, "service_period_gap")
+      : Response.json({ id: uuid(66), tenant_id: contract.tenant_id, customer_id: contract.customer_id, package_version_id: contract.package_version_id,
+          contract_id: contract.id }, { status: 201, headers: { ETag: '"3"' } }),
+  } });
+  const send = await prepareChange(ui, "amendments");
+  send.click();
+  await ui.waitFor("有空窗，未儲存");
+  assert.ok(!send.disabled);
+  send.click();
+  await ui.waitFor("已收到操作回執");
+  assert.ok(ui.button("接續目前期間").disabled);
+  version++;
+  ui.button("重新載入契約").click();
+  await ui.waitFor("版本 3");
+  assert.ok(!ui.button("接續目前期間").disabled);
+  assert.equal(ui.posts.length, 2);
+});
+
+for (const reply of [() => problem(409, "idempotency_conflict"), () => Response.json({}, { status: 202 }),
+  () => Response.json({ id: uuid(66), contract_id: uuid(77) }, { status: 201, headers: { ETag: '"3"' } })]) {
+  test("S04.3 ambiguous renewal acknowledgement remains locked " + reply().status, async t => {
+    const ui = openContract(t, { routes: { ["POST " + contractUrl + "/amendments"]: reply } });
+    (await prepareChange(ui, "amendments")).click();
+    await ui.waitFor("結果尚未確認");
+    assert.ok(ui.button("確認變更").disabled);
+    assert.equal(ui.posts.length, 1);
+    assert.ok(drawer(ui).includes(ui.posts[0].key));
+  });
+}
+
+test("S04.3 the rights list only reports empty after an authorized empty response", async t => {
+  let finish, reads = 0;
+  const ui = openContract(t, { routes: {
+    ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => ++reads === 1
+      ? new Promise(resolve => { finish = resolve; }) : Response.json({ items: [], next_cursor: null, as_of: at }),
+  } });
+  await until(() => finish && drawer(ui).includes("權益載入中"), "loading");
+  assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
+  finish(problem(403, "forbidden"));
+  await ui.waitFor("無權限查看此客戶的權益");
+  assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
+  ui.button("重新查詢權益").click();
+  await until(() => /沒有權益紀錄.*沒有其他有效契約權益/.test(drawer(ui)), "confirmed empty");
+  assert.equal(reads, 2);
+});
+
+test("S04.3 a missing second rights page cannot erase the parallel contract", async t => {
+  let available = false;
+  const url = "GET /api/v1/customers/" + uuid(5) + "/entitlements";
+  const ui = openContract(t, { routes: {
+    [url]: () => Response.json({ items: [entitlement(uuid(31), contractId, "RESEARCH_ACCESS")], next_cursor: uuid(31), as_of: at }),
+    [url + "?cursor=" + uuid(31) + "&as_of=" + encodeURIComponent(at)]: () => available
+      ? Response.json({ items: [entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")], next_cursor: null, as_of: at })
+      : problem(503, "second_page_unavailable"),
+  } });
+  await ui.waitFor("second_page_unavailable");
+  assert.doesNotMatch(drawer(ui), /沒有其他有效契約權益/);
+  available = true;
+  ui.button("重新查詢權益").click();
+  await until(() => /RESEARCH_ACCESS.*MODEL_SIGNAL/.test(drawer(ui)), "complete list");
+  assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 incomplete rights metadata or a different snapshot cannot establish absence", async t => {
+  const url = "GET /api/v1/customers/" + uuid(5) + "/entitlements";
+  let reads = 0;
+  const ui = openContract(t, { routes: {
+    [url]: () => {
+      if (++reads === 1) return Response.json({ items: [], as_of: at });
+      if (reads === 2) return Response.json({ items: [], next_cursor: null });
+      return Response.json({ items: [entitlement(uuid(31), contractId, "RESEARCH_ACCESS")], next_cursor: uuid(31), as_of: at });
+    },
+    [url + "?cursor=" + uuid(31) + "&as_of=" + encodeURIComponent(at)]: () => Response.json({
+      items: reads === 3 ? [] : [entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")],
+      next_cursor: null, as_of: reads === 3 ? "2026-12-21T06:00:00.000001Z" : "2026-12-21T06:00:00.000000Z",
+    }),
+  } });
+  for (const attempt of [1, 2, 3]) {
+    await until(() => reads === attempt && /重新查詢權益|沒有其他有效契約權益/.test(drawer(ui)), "rights page " + attempt);
+    assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
+    ui.button("重新查詢權益").click();
+  }
+  await until(() => /RESEARCH_ACCESS.*MODEL_SIGNAL/.test(drawer(ui)), "complete snapshot");
+  assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 stale or incomplete entitlement rows after termination require a fresh read", async t => {
+  let reads = 0;
+  const ui = openContract(t, { value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] },
+    routes: {
+      ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => {
+        const own = entitlement(uuid(31), contractId, "RESEARCH_ACCESS", ++reads === 1 ? "active" : "revoked");
+        const other = entitlement(uuid(32), uuid(40), "MODEL_SIGNAL");
+        if (reads === 2) delete other.state;
+        if (reads === 3) delete other.contract_id;
+        if (reads === 4) other.id = own.id;
+        return Response.json({ items: [own, other], next_cursor: null, as_of: at });
+      },
+    } });
+  for (const attempt of [1, 2, 3, 4]) {
+    await until(() => reads === attempt && /重新查詢權益|本契約受影響的權益/.test(drawer(ui)), "rights " + attempt);
+    assert.doesNotMatch(drawer(ui), /RESEARCH_ACCESS・使用中|沒有其他有效契約權益|契約 undefined/);
+    assert.match(drawer(ui), /目前無法確認本契約與其他契約的權益/);
+    ui.button("重新查詢權益").click();
+  }
+  await until(() => /RESEARCH_ACCESS・已失效.*MODEL_SIGNAL/.test(drawer(ui)), "verified current rights");
+  assert.equal(reads, 5);
+  assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 renewal at the termination boundary cannot be presented as an upcoming service", async t => {
+  const next = { ...contract.services[0], contract_service_id: uuid(15), service_period_start: end,
+    service_period_end: "2100-01-20T01:02:03.123456Z", status: "eligible" };
+  const ui = openContract(t, { value: { termination_effective_at: end, allowed_actions: [], services: [...contract.services, next] },
+    routes: {
+      ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => Response.json({ as_of: at, next_cursor: null, items: [
+        entitlement(uuid(31), contractId, "RESEARCH_ACCESS"),
+        { ...entitlement(uuid(32), contractId, "RESEARCH_ACCESS", "eligible"), valid_from: end, valid_until: next.service_period_end },
+        entitlement(uuid(33), uuid(40), "MODEL_SIGNAL"),
+      ] }),
+    } });
+  await until(() => drawer(ui).includes("MODEL_SIGNAL"), "scheduled rights");
+  assert.doesNotMatch(drawer(ui), /續約尚未開始|等待起始/);
+  assert.match(drawer(ui), /RESEARCH_ACCESS・使用中.*RESEARCH_ACCESS・終止後不啟用.*MODEL_SIGNAL/);
+  assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 access withdrawn on preflight prevents both contract writes", async t => {
+  for (const kind of ["termination", "amendments"]) {
+    let reads = 0;
+    const ui = openContract(t, { routes: {
+      ["GET " + contractUrl]: () => Response.json(++reads === 1 ? contract : { ...contract, allowed_actions: [] },
+        { headers: { ETag: '"2"' } }),
+    } });
+    (await prepareChange(ui, kind)).click();
+    await ui.waitFor("無法核對本契約或操作權限，未送出");
+    assert.deepEqual(ui.confirms, []);
+    assert.deepEqual(ui.posts, []);
+  }
+});
+
+test("S04.3 incomplete termination receipt triggers a read without releasing the key", async t => {
+  let ended = false;
+  const row = () => Response.json(ended ? { ...contract, version: 3, state: "terminated", terminated_at: at, allowed_actions: [] } : contract,
+    { headers: { ETag: ended ? '"3"' : '"2"' } });
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: row,
+    ["POST " + contractUrl + "/termination"]: () => { ended = true; return row(); },
+    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, contract_state: ended ? "terminated" : "effective",
+      termination_effective_at: ended ? at : null, refund: ended
+      ? { state: "review_pending", id: null, confirmed_at: null } : null }),
+  } });
+  (await prepareChange(ui, "termination")).click();
+  await ui.waitFor("結果尚未確認");
+  await ui.waitFor("退款待查");
+  assert.match(drawer(ui), /終止已生效/);
+  assert.ok(drawer(ui).includes(ui.posts[0].key));
+  assert.equal(ui.posts.length, 1);
+});
+
+test("S04.3 notice time preserves seconds from Taipei across midnight", async t => {
+  const ui = openContract(t, { routes: { ["POST " + contractUrl + "/termination"]: () => problem(422, "termination_notice_mismatch") } });
+  const send = await prepareChange(ui, "termination");
+  ui.type("客戶請求收到時間", "2026-12-20T00:00:17");
+  ui.type("契約核定終止生效時間", "2026-12-21T14:00:59");
+  await until(() => !ui.field("終止通知證據 ID").value, "old notice cleared");
+  ui.type("終止通知證據 ID", uuid(62));
+  await until(() => !send.disabled, "notice ready");
+  assert.ok(ui.field("客戶請求收到時間").checkValidity(), "the received second must be selectable");
+  send.click();
+  await until(() => ui.posts.length === 1, "notice with seconds");
+  assert.equal(ui.posts[0].body.requested_at, "2026-12-19T16:00:17.000Z");
+  assert.equal(ui.posts[0].body.effective_at, "2026-12-21T06:00:59.000Z");
+  await until(() => !send.disabled, "correction after rejection");
+});
+
+test("S04.3 a notice without refund evaluation clears the prior evidence and submits false", async t => {
+  const ui = openContract(t, { routes: { ["POST " + contractUrl + "/termination"]: () => problem(422, "termination_notice_mismatch") } });
+  const send = await prepareChange(ui, "termination");
+  const evaluation = ui.document.querySelector('form input[name="refund_evaluation_required"]');
+  assert.ok(evaluation?.checked, "the operator must be able to match the notice's refund instruction");
+  evaluation.click();
+  await until(() => send.disabled && !ui.field("終止通知證據 ID").value, "changed terms clear evidence");
+  ui.type("終止通知證據 ID", uuid(62));
+  await until(() => !send.disabled, "updated original notice");
+  send.click();
+  await ui.waitFor("termination_notice_mismatch");
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.posts[0].body.refund_evaluation_required, false);
+  assert.equal(ui.posts[0].body.customer_request_evidence_id, uuid(62));
+  assert.match(ui.confirms[0], /不新增退款評估/);
+  assert.doesNotMatch(ui.confirms[0], /啟動退費評估/);
+  assert.ok(!send.disabled);
+});
+
+test("S04.3 notice time accepts an exact offset timestamp and its equivalent UTC receipt", async t => {
+  const ui = openContract(t, { routes: {
+    ["POST " + contractUrl + "/termination"]: () => Response.json({ ...contract, version: 3,
+      termination_requested_at: "2026-12-19T16:00:17.123456Z", termination_effective_at: "2026-12-21T06:00:00.000001Z" },
+      { headers: { ETag: '"3"' } }),
+  } });
+  const send = await prepareChange(ui, "termination");
+  ui.pick("貼上原通知時間");
+  await until(() => send.disabled && !ui.field("終止通知證據 ID").value, "new notice needed");
+  ui.type("客戶請求收到時間", "2026-12-20T00:00:17.123456+08:00");
+  ui.type("契約核定終止生效時間", "2026-12-21T06:00:00.0000001Z");
+  ui.type("終止通知證據 ID", uuid(62));
+  await ui.waitFor("小數秒最多六位");
+  assert.ok(send.disabled);
+  ui.type("契約核定終止生效時間", "2026-12-21T06:00:00.000001Z");
+  await until(() => !ui.field("終止通知證據 ID").value, "timestamp change clears notice");
+  ui.type("終止通知證據 ID", uuid(63));
+  await until(() => !send.disabled, "exact notice");
+  send.click();
+  await ui.waitFor("已收到操作回執");
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.posts[0].body.requested_at, "2026-12-19T16:00:17.123456Z");
+  assert.equal(ui.posts[0].body.effective_at, "2026-12-21T06:00:00.000001Z");
+});
+
+test("S04.3 notice time one microsecond off cannot release an unresolved operation", async t => {
+  const ui = openContract(t, { routes: {
+    ["POST " + contractUrl + "/termination"]: () => Response.json({ ...contract, version: 3,
+      termination_requested_at: "2026-12-20T02:00:00.000001Z", termination_effective_at: at }, { headers: { ETag: '"3"' } }),
+  } });
+  (await prepareChange(ui, "termination")).click();
+  await until(() => /結果尚未確認|已收到操作回執/.test(drawer(ui)), "receipt outcome");
+  assert.match(drawer(ui), /結果尚未確認/);
+  assert.ok(drawer(ui).includes(ui.posts[0].key));
+  assert.equal(ui.posts.length, 1);
+});
+
+test("S04.3 a stale progress response cannot clear the refund after termination", async t => {
+  let reads = 0;
+  const ui = openContract(t, { value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] },
+    routes: { ["GET " + progressUrl]: () => {
+      const current = { ...progress, ...active, contract_state: "terminated", termination_effective_at: at };
+      switch (++reads) {
+        case 1: return Response.json({ ...progress, ...active, refund: null });
+        case 2: return Response.json({ ...current, termination_effective_at: "2026-12-21T06:00:00.000001Z" });
+        case 3: return Response.json({ ...current, refund: { state: "confirmed", id: uuid(30), confirmed_at: null } });
+        default: return Response.json({ ...current, refund: { state: "review_pending", id: null, confirmed_at: null } });
+      }
+    } },
+  });
+  for (const n of [1, 2, 3]) {
+    await until(() => reads === n && ui.button("重新查詢退款")?.disabled === false, "refund lookup " + n);
+    assert.match(drawer(ui), /退款狀態目前無法確認/);
+    assert.doesNotMatch(drawer(ui), /無退款案件|已確認退回/);
+    ui.button("重新查詢退款").click();
+  }
+  await ui.waitFor("退款待查");
+  assert.deepEqual(ui.posts, []);
+});
+
+for (const [name, incomplete] of [
+  ["missing field", undefined],
+  ["confirmation without a time", { state: "confirmed", id: uuid(30), confirmed_at: null }],
+  ["invalid reference", { state: "submitted", id: "unknown", confirmed_at: null }],
+  ["conflicting evidence", { state: "failed", id: uuid(30), confirmed_at: at }],
+]) {
+  test("S04.1 and S04.3 recover the original refund after " + name, async t => {
+    let refund = incomplete;
+    const routes = { ["GET " + progressUrl]: () => Response.json({
+      ...progress, ...active, contract_state: "terminated", termination_effective_at: at, refund,
+      entitlement: { state: "revoked", active_ids: [] }, legendflow: { state: "stopped", receipt: null },
+    }) };
+    const overview = openCase(t, { routes });
+    const detail = openContract(t, { value: { state: "terminated", terminated_at: at, allowed_actions: [] }, routes });
+    for (const ui of [overview, detail]) {
+      await until(() => ui.document.querySelector('[aria-label="終止與退款時間線"]')
+        && (ui !== detail || ui.button("重新查詢退款")?.disabled === false), "termination timeline");
+      const timeline = ui.document.querySelector('[aria-label="終止與退款時間線"]');
+      assert.match(timeline.textContent, /終止已生效.*退款狀態目前無法確認/);
+      assert.equal(timeline.querySelector("a"), null);
+    }
+    refund = { state: "confirmed", id: uuid(30), confirmed_at: "2026-12-22T06:00:00Z" };
+    overview.button("重新查詢").click();
+    detail.button("重新查詢退款").click();
+    for (const ui of [overview, detail]) {
+      await ui.waitFor("已確認退回");
+      const timeline = ui.document.querySelector('[aria-label="終止與退款時間線"]');
+      assert.match(timeline.textContent, /12月21日.*終止已生效.*已確認退回.*12月22日/);
+      assert.equal(timeline.querySelector("a").getAttribute("href"), "#/finance/refunds/" + uuid(30));
+      assert.deepEqual(ui.posts, []);
+    }
+  });
+}
+
+test("S04.3 refund rejection and failure stay separate from pending and confirmed cash", async t => {
+  for (const [state, label] of [["rejected", "不予退款"], ["failed", "退款失敗"]]) {
+    const ui = openContract(t, {
+      value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] },
+      routes: { ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, contract_state: "terminated",
+        termination_effective_at: at, refund: { state, id: uuid(30), confirmed_at: null } }) },
+    });
+    await ui.waitFor("原退款");
+    assert.ok(drawer(ui).includes(label), drawer(ui));
+    assert.match(drawer(ui), /終止已生效/);
+    assert.doesNotMatch(drawer(ui), /退款待查|已確認退回/);
+    assert.deepEqual(ui.posts, []);
+  }
 });

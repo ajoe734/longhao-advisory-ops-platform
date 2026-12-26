@@ -77,7 +77,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     const browser = await chromium.launch({ headless: true, channel: "chrome" });
     t.after(() => browser.close());
     const failures = [];
-    const visit = async (as, route, current = progress) => {
+    const visit = async (as, route, current = progress, rightsAvailable = () => true) => {
       const page = await browser.newPage({ viewport: { width, height }, locale: "zh-TW", timezoneId: "Asia/Taipei" });
       const posts = [];
       page.on("pageerror", (error) => failures.push(String(error)));
@@ -89,6 +89,11 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
         if (request.method() === "POST") {
           posts.push({ pathname, body: request.postDataJSON() });
           return request_.abort("connectionreset");
+        }
+        if (pathname === `/api/v1/customers/${customerId}/entitlements` && !rightsAvailable()) {
+          return request_.fulfill({ status: 503, json: {
+            status: 503, code: "rights_unavailable", correlation_id: uid(81), retryable: true, detail: "權益來源暫時無法查詢",
+          } });
         }
         const body = answer(pathname, current);
         return request_.fulfill({ json: body, headers: body.version ? { ETag: `"${body.version}"` } : {} });
@@ -149,6 +154,18 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await dialog.waitFor({ state: "hidden" });
     assert.ok(await opener.evaluate((node) => node === document.activeElement), "focus returns to where the drawer was opened");
 
+    // The same pending case is read-only for an operator without company_acceptor.
+    const operator = await visit("contract-operator", "/applications/" + appId);
+    await operator.page.getByRole("button", { name: "處理公司承接決定" }).click();
+    const denied = operator.page.getByRole("dialog", { name: "公司承接／退回／不承接決定" });
+    await denied.getByRole("heading", { name: "待授權承接人處理" }).waitFor();
+    assert.equal(await denied.getByRole("radio").count(), 0);
+    assert.equal(await denied.getByRole("button", { name: /確認承接|退回補正|不承接/ }).count(), 0);
+    await drawerFits(denied);
+    await check(operator.page, "S04.2-denied");
+    assert.deepEqual(operator.posts, []);
+    await operator.page.close();
+
     // S04.1 with the entitlement active but the website unconfirmed.
     const waiting = await visit("contract-operator", "/applications/" + appId, unavailable);
     await waiting.page.getByText("內部權益有效，網站可用性待確認。").waitFor();
@@ -156,10 +173,18 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await check(waiting.page, "S04.1-website-unknown");
 
     // S04.3: dates in Taipei time, overlap is named and blocked, the other contract stays visible.
-    const change = await visit("contract-operator", "/contracts/" + contractId, unavailable);
+    let rightsAvailable = false;
+    const change = await visit("contract-operator", "/contracts/" + contractId, unavailable, () => rightsAvailable);
     await change.page.getByRole("button", { name: "契約變更、續期與終止", exact: true }).press("Enter");
     const drawer = change.page.getByRole("dialog", { name: "契約變更、續期與終止影響" });
-    await drawer.getByText("RESEARCH_ACCESS").first().waitFor();
+    await drawer.getByText(/目前無法確認本契約與其他契約的權益。rights_unavailable/).waitFor();
+    assert.doesNotMatch(await drawer.innerText(), /沒有權益紀錄|沒有其他有效契約權益/);
+    await check(change.page, "S04.3-rights-unavailable");
+    rightsAvailable = true;
+    await drawer.getByRole("button", { name: "重新查詢權益" }).click();
+    await drawer.getByRole("listitem").filter({ hasText: "MODEL_SIGNAL" }).waitFor();
+    await drawer.getByRole("listitem").filter({ hasText: otherId }).filter({ hasText: "RESEARCH_ACCESS" }).waitFor();
+    assert.deepEqual(change.posts, []);
     await drawer.getByLabel("新期間起始").fill("2099-01-10T09:02");
     await drawer.getByText("與目前期間重疊 10.0 天，會重複收費").waitFor();
     assert.ok(await drawer.getByRole("button", { name: "確認變更" }).isDisabled());
@@ -170,6 +195,33 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await drawerFits(drawer);
     await check(change.page, "S04.3-termination");
     assert.equal(change.posts.length, 0);
+    const exact = width === 1440;
+    if (exact) {
+      await drawer.getByLabel("貼上原通知時間").check();
+      await drawer.getByLabel("原通知要求財會評估退款").uncheck();
+    }
+    await drawer.getByLabel("客戶請求收到時間").fill(exact ? "2026-12-12T10:20:17.123456+08:00" : "2026-12-12T10:20");
+    await drawer.getByLabel("契約核定終止生效時間").fill(exact ? "2026-12-21T06:00:00Z" : "2026-12-21T14:00");
+    await drawer.getByLabel("原因代碼").fill("customer_request");
+    await drawer.getByLabel("終止通知證據 ID").fill(uid(61));
+    await drawerFits(drawer);
+    change.page.once("dialog", confirmation => confirmation.accept());
+    const submit = drawer.getByRole("button", { name: "登記終止生效" });
+    await submit.click();
+    await drawer.getByText("結果尚未確認", { exact: false }).waitFor();
+    assert.ok(await submit.isDisabled());
+    assert.equal(change.posts[0].pathname, `/api/v1/contracts/${contractId}/termination`);
+    assert.equal(change.posts[0].body.customer_request_evidence_id, uid(61));
+    assert.equal(change.posts[0].body.requested_at, exact ? "2026-12-12T02:20:17.123456Z" : "2026-12-12T02:20:00.000Z");
+    assert.equal(change.posts[0].body.refund_evaluation_required, !exact);
+    await drawer.getByRole("button", { name: "查詢原筆" }).focus();
+    await drawerFits(drawer);
+    await check(change.page, "S04.3-unknown");
+    await change.page.reload();
+    await change.page.getByRole("button", { name: "契約變更、續期與終止", exact: true }).click();
+    await drawer.getByText("結果尚未確認", { exact: false }).waitFor();
+    assert.ok(await drawer.getByRole("button", { name: "接續目前期間" }).isDisabled());
+    assert.equal(change.posts.length, 1);
     assert.deepEqual(failures, []);
   });
 }

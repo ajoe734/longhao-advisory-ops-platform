@@ -395,9 +395,24 @@ class Subscriptions:
         ))
         m02 = self.world.service("M02", "service")
         now = utc_now()
+        covered = entitlements
+        service_period = None
+        if contract is not None:
+            contract = contract.for_read(now)
+            # The case shows the service window. Keep the uncut renewal periods in
+            # the contract detail for accounting, including ones that never start.
+            covered = tuple(row for row in entitlements if not contract.termination_due(row.valid_from))
+            if covered:
+                end = max(row.valid_until for row in covered)
+                if contract.termination_effective_at is not None:
+                    end = min(end, contract.termination_effective_at)
+                service_period = {"starts_at": wire_time(min(row.valid_from for row in covered)), "ends_at": wire_time(end)}
         payment = self._payment(record, contract, decision)
-        period, active = self._period_and_active_ids(record, contract, entitlements)
-        entitlement_state = self._entitlement_state(app, contract, entitlements, active)
+        period, active = self._period_and_active_ids(record, contract, covered)
+        entitlement_state = self._entitlement_state(app, contract, covered, active)
+        # A termination before the first start stops activation immediately,
+        # while the contract and the refund still follow their own timelines.
+        stopped = bool(entitlements and not covered) or entitlement_state in {"revoked", "expired", "closed"}
         resign = contract is None and m02.signature_returned(tenant, application_id)
         signing = m02.signature_state(tenant, application_id, now=now)
         signed = app.customer_signature_id is not None and not (resign and signing in {"pending", "unknown"})
@@ -410,7 +425,7 @@ class Subscriptions:
             # The customer can still inspect this period's redacted proof. A withdrawn
             # activation permission must not show availability or offer recovery.
             sync = {}
-        if entitlement_state in {"revoked", "expired", "closed"}:
+        if stopped:
             # Keep the stopped event reference for staff, never its historical availability.
             sync = self.sync.get((tenant, application_id), {})
         if receipt and not can_display:
@@ -420,8 +435,7 @@ class Subscriptions:
             "relation": "upgrade" if record.preceding_contract_id else
                         "parallel" if any(row["created_at"] < app.created_at for row in contracts) else "new",
             "plan_title": plan.title if can_display else None, "billing_interval": plan.interval if can_display else None,
-            "service_period": {"starts_at": wire_time(min(row.valid_from for row in entitlements)),
-                               "ends_at": wire_time(max(row.valid_until for row in entitlements))} if entitlements else None,
+            "service_period": service_period,
             "other_contracts": [{key: value for key, value in row.items() if key != "created_at"} for row in contracts],
             "company_decision": {
                 "decision": decision.decision, "decided_at": wire_time(decision.decided_at),
@@ -453,22 +467,22 @@ class Subscriptions:
             "payment": payment,
             "refund": self._refund(tenant, contract),
             "entitlement": {"state": entitlement_state, "active_ids": list(active)},
-            "legendflow": self._activation(application_id, sync, receipt, entitlement_state, staff=customer is None),
+            "legendflow": self._activation(application_id, sync, receipt, entitlement_state, staff=customer is None, stopped=stopped),
             "can_revise": customer is not None and resign,
             "can_withdraw": customer is not None and app.state not in {"accepted", "withdrawn", "rejected"},
         }
         # M01 says when the website data of this person has been checked again.
         unchecked = m02.return_unrecorded(tenant, application_id) or self._read("M01", lambda state: state.registration_unchecked(
             tenant, state.linked_customers(tenant, app.customer_id)))
-        return {**result, "waiting_on": self._waiting_on(result, unchecked)}
+        return {**result, "waiting_on": self._waiting_on(result, unchecked, stopped=stopped)}
 
     @staticmethod
-    def _waiting_on(progress: dict, data_unchecked: bool) -> str | None:
+    def _waiting_on(progress: dict, data_unchecked: bool, *, stopped: bool) -> str | None:
         """The one condition that holds the case now, or None when nothing is left to do."""
         entitlement, payment = progress["entitlement"]["state"], progress["payment"]["state"]
         if entitlement == "closed":
             return "refund" if payment == "refund_review" else None
-        if entitlement in {"revoked", "expired"}:
+        if stopped:
             refund = progress["refund"]
             return "refund" if refund and refund["state"] not in {"confirmed", "accounting_adjusted", "rejected"} else None
         signature = progress["customer_signature"]["state"]
@@ -536,7 +550,7 @@ class Subscriptions:
                         or contract.application_id == record.application_id or contract.termination_due(now)):
                     continue
                 granted = [row for (tenant, _), row in state.entitlements.items() if tenant == owner and row.contract_id == contract.id
-                           and row.status in {"active", "eligible"} and now < row.valid_until]
+                           and row.for_read(contract, now).status in {"active", "eligible"} and now < row.valid_until]
                 if granted:
                     rows.append({"contract_id": contract.id, "state": contract.status, "created_at": contract.created_at,
                                  "service_codes": sorted({row.feature_code for row in granted}),
@@ -600,11 +614,8 @@ class Subscriptions:
         return {"state": refund.status, "id": refund.id, "confirmed_at": wire_time(refund.confirmed_at) if refund.confirmed_at else None}
 
     @staticmethod
-    def _activation(application_id: str, sync: dict, receipt: dict | None, entitlement_state: str, *, staff: bool) -> dict:
-        state = sync.get("state", "pending")
-        if entitlement_state in {"revoked", "expired", "closed"}:
-            # The original request stays on record, but nothing may resume it.
-            state = "stopped"
+    def _activation(application_id: str, sync: dict, receipt: dict | None, entitlement_state: str, *, staff: bool, stopped: bool) -> dict:
+        state = "stopped" if stopped else sync.get("state", "pending")
         result = {"state": state, "receipt": receipt}
         if staff:
             def at(field):

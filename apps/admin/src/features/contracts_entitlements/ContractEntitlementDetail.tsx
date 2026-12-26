@@ -31,7 +31,7 @@ export function ContractEntitlementDetail({
         <dt>契約編號</dt><dd>{contract.id}</dd>
         <dt>狀態</dt><dd>{contract.state}</dd>
         <dt>生效時間</dt><dd>{contract.effective_at ?? "尚未生效"}</dd>
-        <dt>終止時間</dt><dd>{contract.terminated_at ?? (contract.termination_effective_at ? `已登記，服務至 ${contract.termination_effective_at}` : "未終止")}</dd>
+        <dt>終止時間</dt><dd>{contract.terminated_at ?? (contract.termination_effective_at ? `已登記，預定於 ${contract.termination_effective_at} 生效` : "未終止")}</dd>
         <dt>服務期間</dt><dd>{contract.service_starts_at ?? "—"} ～ {contract.service_ends_at ?? "—"}</dd>
       </dl>
 

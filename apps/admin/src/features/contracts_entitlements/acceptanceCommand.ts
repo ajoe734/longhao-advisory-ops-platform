@@ -1,5 +1,4 @@
-import { useSyncExternalStore } from "react";
-import { idempotencyKey } from "../../shell/runtime";
+import { clearReservation, reserve, snapshot, useReservation } from "./commandReservation";
 import type { AcceptanceReview, CompanyAcceptance } from "./types";
 
 type Marker = {
@@ -12,24 +11,8 @@ type Marker = {
 };
 export type AcceptanceHold = Marker | { kind: "busy" | "blocked" };
 
-// One tab, one case, including a simultaneous second mount. Never persist
-// credentials, the reason, gate evidence or a body that could be resubmitted.
-const active = new Set<string>();
-const listeners = new Set<() => void>();
-function notify() { listeners.forEach(listener => listener()); }
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-}
-
 export function scopeOf(row: AcceptanceReview) {
   return "longhao.admin.acceptance.v1:" + JSON.stringify([row.tenant_id, row.id.toLowerCase()]);
-}
-
-function snapshot(scope: string) {
-  if (active.has(scope)) return "busy";
-  try { return sessionStorage.getItem(scope); }
-  catch { return "blocked"; }
 }
 
 function decode(raw: string | null, actor: string): AcceptanceHold | null {
@@ -48,8 +31,7 @@ function decode(raw: string | null, actor: string): AcceptanceHold | null {
 }
 
 export function useAcceptanceHold(scope: string | null, actor: string) {
-  const raw = useSyncExternalStore(subscribe, () => scope ? snapshot(scope) : null);
-  return decode(raw, actor);
+  return decode(useReservation(scope), actor);
 }
 
 // Only a fresh, authorized read can advance beyond a rejected version or
@@ -60,31 +42,10 @@ export function reconcile(row: AcceptanceReview, actor: string) {
   const marker = decode(snapshot(scope), actor);
   if (marker && "version" in marker && row.version > marker.version &&
       (marker.kind === "changed" || (marker.kind === "confirmed" && marker.decision === "request_changes"))) {
-    sessionStorage.removeItem(scope);
-    notify();
+    clearReservation(scope);
   }
 }
 
 export function acquire(scope: string) {
-  if (snapshot(scope) !== null) return null;
-  const key = idempotencyKey("decide_company_acceptance");
-  active.add(scope);
-  notify();
-  let saved: string | null = null;
-  function save(marker: Marker | null) {
-    if (sessionStorage.getItem(scope) !== saved) throw new Error("原操作已變更。");
-    saved = marker ? JSON.stringify(marker) : null;
-    if (saved) sessionStorage.setItem(scope, saved);
-    else sessionStorage.removeItem(scope);
-    if (sessionStorage.getItem(scope) !== saved) throw new Error("無法保存原操作。");
-  }
-  return {
-    key, save,
-    // Only release the transient GET/POST reservation. An unresolved
-    // write keeps the marker installed before the POST.
-    finish() {
-      active.delete(scope);
-      notify();
-    },
-  };
+  return reserve<Marker>(scope, "decide_company_acceptance");
 }
