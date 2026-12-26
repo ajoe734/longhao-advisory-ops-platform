@@ -60,7 +60,8 @@ class FailedEvidenceRecoveryTests(FailedEvidenceDispatchBoard, unittest.TestCase
     def test_same_sha_success_requires_a_fresh_ordinary_approval_worker(self):
         self.request(actor="Supervisor")
         old = self.dispatch_env("r1")
-        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.call("reconcile-candidate", actor="Supervisor",
+                  **{**self.ci, "CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"})
         self.assertEqual(self.task()["status"], "review")
         self.assertNotIn("acceptance_review_request", self.task())
         self.call("approve", "Stale approval", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
@@ -108,7 +109,8 @@ class FailedEvidenceDispatchTests(FailedEvidenceDispatchBoard, unittest.TestCase
     def test_same_sha_success_cannot_let_the_evidence_worker_reopen_the_blocker(self):
         old = self.dispatch_env("r1")
         blockers = self.board()["blockers"]
-        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.call("reconcile-candidate", actor="Supervisor",
+                  **{**self.ci, "CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"})
         self.assertNotIn("acceptance_review_request", self.task())
         self.call("reopen", "Stale return", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
         self.assertEqual(self.task()["status"], "blocked")
@@ -448,7 +450,8 @@ class FailedEvidenceContinuationRuntimeTests(FailedEvidenceDispatchBoard, unitte
         self.call("approve", "Fresh sha2 approved", actor="Codex2", REVIEWED_SHA=sha2, **reviewer_env)
         self.assertEqual(self.task()["status"], "integrating")
         self.call("reconcile-candidate", actor="Supervisor", **{
-            **self.ci, "CANDIDATE_HEAD_SHA": sha2, "CANDIDATE_CI_STATUS": "success", "MERGE_SHA": sha2,
+            **self.ci, "CANDIDATE_HEAD_SHA": sha2, "CANDIDATE_CI_STATUS": "success",
+            "CANDIDATE_FULL_CHECK_STATUS": "success", "MERGE_SHA": sha2,
         })
         self.assertEqual(self.task()["status"], "acceptance")
         self.assertEqual(self.task()["reviewed_sha"], sha2)
@@ -998,7 +1001,8 @@ class FailedEvidenceContinuationRuntimeTests(FailedEvidenceDispatchBoard, unitte
                 events_after_decline = list(self.events())
                 old_gen = self.task()["candidate_generation"]
 
-                self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+                self.call("reconcile-candidate", actor="Supervisor",
+                          **{**self.ci, "CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"})
                 self.assertEqual(self.task()["status"], "review")
                 self.assertNotIn("acceptance_review_request", self.task())
                 self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
@@ -1092,7 +1096,8 @@ class FailedEvidenceContinuationRuntimeTests(FailedEvidenceDispatchBoard, unitte
     def test_review_restoration_legitimate_success_approval_and_ordinary_ci_recovery(self):
         # 1. Legitimate review restoration after declined -> success -> approve -> merge -> acceptance
         self._decline_initial()
-        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.call("reconcile-candidate", actor="Supervisor",
+                  **{**self.ci, "CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"})
         self.assertEqual(self.task()["status"], "review")
         self.assertNotIn("acceptance_review_request", self.task())
         rev_env = self.dispatch_env("r2", evidence=False)
