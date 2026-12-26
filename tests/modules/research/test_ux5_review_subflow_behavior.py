@@ -1231,7 +1231,7 @@ def test_uc06_b_n01_gap_g2_download_records_audit_and_exposes_downloadable_scope
     )
 
 
-@product_gap("G3", "僅變更對客訊號方向或風險文字時差異比較仍顯示零變更")
+# Fixed in UX5-RESEARCH-DEV-18 (G3): comparison now surfaces channel_texts changes.
 def test_uc06_b_n01_gap_g3_comparison_surfaces_signal_and_direction_risk_changes(platform):
     client, world = platform
     path, _case_id, _cand_id, _ = make_case(client, world)
