@@ -125,6 +125,7 @@ class _JobPrep:
     idempotency_key: str | None = None
     content_sha256: str | None = None
     publication_id: str | None = None
+    known_reference: str | None = None
     lookup_only: bool = False
     generation: int = 0
     notice_decision: str | None = None
@@ -367,16 +368,13 @@ class LegendflowDeliveryService:
                 return None
             if not self._local_access_allowed(state, context, evidence):
                 return None
-            if self.report_access.content_sha256(tenant, report_version_id) != evidence.content_sha256:
-                raise ForbiddenError("原版本內容驗證失敗，請聯絡客服修復連結。", code="report_access_not_entitled")
-            return evidence
-        except ForbiddenError as exc:
-            if exc.code == "report_access_not_entitled":
-                raise
-            return None
+            actual = self.report_access.content_sha256(tenant, report_version_id)
         except (DomainError, LookupError, AttributeError, TypeError, ValueError, OSError, RuntimeError):
             # Missing, malformed and unavailable authority data must disclose nothing.
             return None
+        if actual != evidence.content_sha256:
+            raise ForbiddenError("原版本內容驗證失敗，請聯絡客服修復連結。", code="report_access_not_entitled")
+        return evidence
 
     def bind_member_channel(
         self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
@@ -703,10 +701,13 @@ class LegendflowDeliveryService:
             default_status=202, before_idempotency_check=check_and_burn_nonce, area="webhook",
         )
 
-    def _lookup(self, channel: str, key: str) -> SendOutcome:
+    def _lookup(self, channel: str, key: str, known_reference: str | None) -> SendOutcome:
         result = self.channel_send.lookup(channel, key)
         if (not isinstance(result, SendOutcome) or result.outcome not in {"accepted", "rejected", "timeout", "unknown"}
-                or result.idempotency_key not in (None, key)):
+                or result.idempotency_key not in (None, key)
+                or (result.provider_message_id and not known_reference and not result.idempotency_key)):
+            # A restored row may have lost its provider reference. Do not bind
+            # an unsolicited reference unless the provider echoes the request key.
             return SendOutcome("unknown", error_code="provider_lookup_mismatch")
         return result
 
@@ -752,7 +753,9 @@ class LegendflowDeliveryService:
         snapshot = self.repository.read(fetch, scope=Scope(context.tenant_id, "reconcile", command))
         started_at = self._clock()
         try:
-            outcome = None if snapshot is None else self._lookup(snapshot.channel, snapshot.provider_idempotency_key)
+            outcome = None if snapshot is None else self._lookup(
+                snapshot.channel, snapshot.provider_idempotency_key, snapshot.provider_message_ref,
+            )
         except TimeoutError:
             # No provider evidence was received. Leave the version and
             # command key available for a retry against the same message.
@@ -1090,7 +1093,7 @@ class LegendflowDeliveryService:
             if message.status == "unknown" or (tenant_id, job_id) in state.provider_pending:
                 return _JobPrep(None, message_id=message.id, channel=message.channel,
                                 idempotency_key=message.provider_idempotency_key,
-                                lease_until=job.lease_until, lookup_only=True)
+                                lease_until=job.lease_until, known_reference=message.provider_message_ref, lookup_only=True)
 
             if message.expires_at <= checked_at:
                 self._suppress(state, message, job, "content_expired", checked_at, final_job_status="cancelled")
@@ -1277,12 +1280,16 @@ class LegendflowDeliveryService:
 
         # Timestamp each provider call separately, after the authorization
         # commit and before waiting for the transaction that stores its result.
+        reference = prep.known_reference
         if not lookup_only:
             send_started = self._clock()
             try:
                 sent = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
-            except (DependencyUnavailableError, TimeoutError):
+            except (DependencyUnavailableError, TimeoutError, ConnectionError):
                 sent = SendOutcome("unknown", error_code="provider_send_unavailable")
+            if not isinstance(sent, SendOutcome) or sent.idempotency_key not in (None, prep.idempotency_key):
+                sent = SendOutcome("unknown", error_code="provider_send_mismatch")
+            reference = sent.provider_message_id
             send_finished = self._clock()
             awaiting_lookup = sent.outcome in {"timeout", "unknown"}
             # Keep the lease and intent. A crash during the next round trip
@@ -1296,8 +1303,8 @@ class LegendflowDeliveryService:
 
         lookup_started = self._clock()
         try:
-            lookup = self._lookup(prep.channel, prep.idempotency_key)
-        except (DependencyUnavailableError, TimeoutError):
+            lookup = self._lookup(prep.channel, prep.idempotency_key, reference)
+        except (DependencyUnavailableError, TimeoutError, ConnectionError):
             lookup = SendOutcome("unknown", error_code="provider_lookup_unavailable")
         lookup_finished = self._clock()
         return self.repository.atomic(lambda state: record(state, lookup, lookup_started, lookup_finished), scope=scope)

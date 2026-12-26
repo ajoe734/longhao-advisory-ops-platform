@@ -1,0 +1,68 @@
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -131,5 +131,6 @@
+ op('M09','post','/member/channel-bindings','bind_member_channel','ChannelBindingRequest','ChannelBinding','驗證官方渠道身分後設定接收渠道','member','customer',201)
+ op('M09','post','/member/communication-preferences','set_communication_preference','CommunicationPreferenceRequest','CommunicationPreference','區分服務通知與行銷同意','member','customer')
+-op('M09','get','/deliveries','list_deliveries',None,'DeliveryPage','逐客戶、逐渠道投遞狀態查詢','service_agent,delivery_operator')
++op('M09','get','/deliveries','list_deliveries',None,'DeliveryPage','逐客戶、逐渠道投遞狀態查詢','service_agent,delivery_operator,delivery_supervisor',
++   extra_params=[{'in':'query','name':key,'required':False,'schema':{'type':'string','format':'uuid'}} for key in ('publication_id','customer_id')])
+ op('M09','post','/webhooks/message-receipts','receive_message_receipt','DeliveryReceiptRequest','CallbackReceipt','驗證供應商 accepted/sent/delivered/failed，未知讀取仍未知','messaging_adapter','integration',202)
+ op('M09','post','/deliveries/{delivery_id}/reconciliation','reconcile_delivery','ReconciliationRequest','Delivery','查詢模糊投遞狀態後再判斷是否安全重送','delivery_operator',status=202,cas=True)
+@@ -475,4 +476,7 @@
+ resource('Delivery',{'publication_id':U,'customer_id':U,'channel':enum('legendflow','line','sms','email'),'content_sha256':SHA,'state':enum('queued','accepted','sent','delivered','failed','expired','suppressed','unknown'),'provider_message_ref':nullable(string(maxlen=200)),'attempt_count':{'type':'integer','minimum':0},'accepted_at':nullable(T),'sent_at':nullable(T),'delivered_at':nullable(T),'read_at':nullable(T),'read_capability':enum('unsupported','supported','unknown'),'last_entitlement_decision_id':nullable(U),'last_error_code':nullable(string(maxlen=100))})
+ S['Delivery']['properties'].update({
++ 'purpose':enum('service','marketing','corrected_notice','withdrawn_notice'),
++ 'report_version_id':U,'publication_state':nullable(enum('published','withdrawn','corrected')),
++ 'correction_publication_id':nullable(U),
+  'entitlement_id':U,'entitlement_version':nullable(POS),'replaces_delivery_id':nullable(U),
+  'dead_letter':obj({'id':U,'version':POS,'event_id':U}),
+diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
+--- a/config/rbac-matrix.csv
++++ b/config/rbac-matrix.csv
+@@ -96,5 +96,5 @@
+ M09,bind_member_channel,POST,/member/channel-bindings,member,self,tenant + effective_role + record_state + applicable maker_checker
+ M09,set_communication_preference,POST,/member/communication-preferences,member,self,tenant + effective_role + record_state + applicable maker_checker
+-M09,list_deliveries,GET,/deliveries,service_agent|delivery_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
++M09,list_deliveries,GET,/deliveries,service_agent|delivery_operator|delivery_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+ M09,receive_message_receipt,POST,/webhooks/message-receipts,messaging_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+ M09,reconcile_delivery,POST,/deliveries/{delivery_id}/reconciliation,delivery_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+diff --git a/apps/admin/src/screens/research.tsx b/apps/admin/src/screens/research.tsx
+--- a/apps/admin/src/screens/research.tsx
++++ b/apps/admin/src/screens/research.tsx
+@@ -510,5 +510,5 @@
+     return <><ActionError error={error} /><PublicationMonitor
+       state={list} onReload={reloadList} onWithdraw={withdraw}
+-      onDeliveries={identity?.roles.includes("service_agent") ? (publication) => navigate(`/deliveries?publication=${encodeURIComponent(publication)}`) : undefined}
++      onDeliveries={identity?.roles.some(role => ["service_agent", "delivery_operator", "delivery_supervisor"].includes(role)) ? (publication) => navigate(`/deliveries?publication=${encodeURIComponent(publication)}`) : undefined}
+       onOpenReportVersion={(versionId) => navigate(`/report-versions/${encodeURIComponent(versionId)}/sign`)}
+       onLinkCorrection={(publication) => navigate(`/publications/${publication.id}`)}
+@@ -606,5 +606,5 @@
+       onClear={() => { setMember(""); setFilter(""); setSelectedId(original); }} />
+     {selected && <RedriveReconciliation key={JSON.stringify([recoveryKey(selected), selected.version, selected.dead_letter?.event_id])}
+-      delivery={selected} reportVersion={reportVersion} attempt={attempts.get(recoveryKey(selected))}
++      delivery={selected} reportVersion={selected.report_version_id ?? reportVersion} attempt={attempts.get(recoveryKey(selected))}
+       api={api} stale={updating || state.kind !== "ready"} onReload={reload} />}
+   </>;
+diff --git a/database/proposals/ux-v5/delivery/notice.sql b/database/proposals/ux-v5/delivery/notice.sql
+new file mode 100644
+--- /dev/null
++++ b/database/proposals/ux-v5/delivery/notice.sql
+@@ -0,0 +1,17 @@
++-- Apply after persistence.sql, in the same release as the M09 consumer.
++BEGIN;
++ALTER TABLE delivery.message
++  DROP CONSTRAINT message_tenant_id_publication_id_recipient_id_channel_key,
++  DROP CONSTRAINT m09_message_purpose_ck,
++  ADD CONSTRAINT m09_message_purpose_ck CHECK (
++    purpose IN ('service','marketing') OR
++    (purpose IN ('withdrawn_notice','corrected_notice')
++      AND replaces_delivery_id IS NOT NULL AND channel='legendflow')
++  );
++CREATE UNIQUE INDEX m09_original_recipient_channel
++  ON delivery.message (tenant_id, publication_id, recipient_id, channel)
++  WHERE purpose IN ('service','marketing');
++CREATE UNIQUE INDEX m09_notice_recipient
++  ON delivery.message (tenant_id, publication_id, recipient_id, purpose)
++  WHERE purpose IN ('withdrawn_notice','corrected_notice');
++COMMIT;

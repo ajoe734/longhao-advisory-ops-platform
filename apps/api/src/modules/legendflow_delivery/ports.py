@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Callable, Protocol
 
@@ -350,7 +350,8 @@ class FakeChannelSendPort:
         return outcome
 
     def lookup(self, channel: str, idempotency_key: str) -> SendOutcome:
-        return self._results.get(idempotency_key, SendOutcome("unknown"))
+        result = self._results.get(idempotency_key, SendOutcome("unknown"))
+        return replace(result, idempotency_key=idempotency_key) if result.idempotency_key is None else result
 
 
 # ---- webhook integration key resolution (tenant comes from the key, never

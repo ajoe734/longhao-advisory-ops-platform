@@ -9,7 +9,8 @@ from workers.tasks.legendflow_delivery.tasks import DispatchWorker
 
 
 @pytest.mark.parametrize("reply", [
-    None, SendOutcome("unknown"), TimeoutError(), SendOutcome("rejected", idempotency_key="other"),
+    None, ConnectionError(), SendOutcome("rejected", "foreign-ref"), SendOutcome("accepted", "foreign-ref"),
+    SendOutcome("unknown"), TimeoutError(), SendOutcome("rejected", idempotency_key="other"),
     SendOutcome("accepted", "unrelated", idempotency_key="other"),
 ])
 def test_restore_before_first_attempt(m09, reply, monkeypatch, tmp_path):
