@@ -171,6 +171,25 @@ def review(client, record_id: str, version: int, identity: str, action: str, suf
     )
 
 
+def check_sync(client, row, key):
+    response = client.post(f"/api/v1/catalog/portfolios/{row['id']}/sync-checks", json={}, headers={
+        "Authorization": "Bearer synthetic-product-operator",
+        "If-Match": f'"{row["version"]}"', "Idempotency-Key": key,
+    })
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def acknowledge(client, row):
+    from longhao_platform.synthetic_world import existing_world
+
+    sync = existing_world(client.app.state.runtime).service("M05", "catalog_sync")
+    sync.acknowledge(row["id"], row["reviews"][-1]["id"])
+    result = check_sync(client, row, uuid4().hex)
+    assert result["customer_visible"] is True
+    return result
+
+
 def test_catalog_full_http_review_history_and_pause_flow(client):
     """UC-02: an approved version survives pending revision, but pause removes it from members."""
     first = ingest(client, catalog_snapshot("00000000-0000-0000-0000-000000000501", source_version=1), "catalog-v1")
@@ -196,6 +215,14 @@ def test_catalog_full_http_review_history_and_pause_flow(client):
     assert approved.status_code == 200
     assert approved.json()["listing_state"] == "approved"
 
+    assert approved.json()["customer_visible"] is False
+    key = uuid4().hex
+    waiting = check_sync(client, approved.json(), key)
+    assert waiting["sync_check"] == {"result": "unknown", "reason": "no_receipt"}
+    assert waiting["customer_visible"] is False
+    assert client.get("/api/v1/member/catalog/portfolios", headers={
+        "Authorization": "Bearer synthetic-member-a"}).json()["items"] == []
+    acknowledge(client, approved.json())
     public_v1 = client.get("/api/v1/member/catalog/portfolios", headers={"Authorization": "Bearer synthetic-member-a"})
     assert public_v1.status_code == 200
     assert [item["listing_version"] for item in public_v1.json()["items"]] == [1]
@@ -222,10 +249,11 @@ def test_catalog_full_http_review_history_and_pause_flow(client):
     assert review(client, record_v2["id"], 2, "research-supervisor", "research_verified", "research-v2").status_code == 200
     approved_v2 = review(client, record_v2["id"], 3, "compliance-reviewer", "compliance_approved", "compliance-v2")
     assert approved_v2.status_code == 200
+    visible = acknowledge(client, approved_v2.json())
     public_v2 = client.get("/api/v1/member/catalog/portfolios", headers={"Authorization": "Bearer synthetic-member-a"})
     assert [(item["listing_version"], item["portfolio_name"]) for item in public_v2.json()["items"]] == [(2, "平衡模型（更新）")]
 
-    paused = review(client, record_v2["id"], 4, "compliance-supervisor", "pause", "pause-v2")
+    paused = review(client, record_v2["id"], visible["version"], "compliance-supervisor", "pause", "pause-v2")
     assert paused.status_code == 200
     assert paused.json()["reviews"][-1]["role"] == "compliance_supervisor"
     paused_public = client.get("/api/v1/member/catalog/portfolios", headers={"Authorization": "Bearer synthetic-member-a"})
@@ -302,7 +330,7 @@ def test_active_listing_stop_never_restores_an_older_approval(client, stop_actio
     def approve(record):
         act(record, 1, "product-operator", "product_verified")
         act(record, 2, "research-supervisor", "research_verified")
-        return act(record, 3, "compliance-reviewer", "compliance_approved")
+        return acknowledge(client, act(record, 3, "compliance-reviewer", "compliance_approved"))
 
     from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 
@@ -315,14 +343,14 @@ def test_active_listing_stop_never_restores_an_older_approval(client, stop_actio
     first, second = snapshot(1), snapshot(2)
     approve(first)
     assert [row["listing_version"] for row in get(public, "member-a")] == [1]
-    approve(second)
+    visible = approve(second)
     assert [row["listing_version"] for row in get(public, "member-a")] == [2]
 
     draft = snapshot(3)
     act(draft, 1, "product-operator", "request_changes")
     assert [row["listing_version"] for row in get(public, "member-a")] == [2]
 
-    stopped = act(second, 4, "compliance-supervisor", stop_action)
+    stopped = act(second, visible["version"], "compliance-supervisor", stop_action)
     assert stopped["published_listing_version"] is None
     assert get(public, "member-a") == []
     history = get(f"/api/v1/catalog/portfolios/{second['id']}/history", "product-operator")

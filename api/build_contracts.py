@@ -1266,7 +1266,7 @@ for row in OPS:
 add('Problem',{'type':{'type':'string','format':'uri'},'title':string(maxlen=200),'status':{'type':'integer','minimum':400,'maximum':599},'detail':string(maxlen=2000),'instance':string(maxlen=500),'code':string(maxlen=100),'correlation_id':U,'retryable':B,'field_errors':arr(ref('FieldError'),0,100),'current_version':nullable(POS)},['type','title','status','code','correlation_id','retryable'])
 add('FieldError',{'field':string(maxlen=200),'code':string(maxlen=100),'message':string(maxlen=300)})
 # UX4-OPS cross-domain operations view, catalogued under M14 controls.
-RECOVERY_KIND = enum('signature','delivery','refund','payment')
+RECOVERY_KIND = enum('signature','delivery','refund','payment','publication','legendflow_sync')
 RECOVERY_STATE = enum('waiting','unknown','failed','succeeded','closed')
 RECOVERY_ACTION = enum('query_original','handoff')
 RECOVERY_STEP = enum('query_original','handoff','propose_plan','approve_plan','close')
@@ -1982,7 +1982,7 @@ evt('finance.payment_failed','M14','M10','payment',{'payment_id':U,'application_
 evt('contract.service_ended','M02','M11,M10,M14','contract_service',{'contract_service_id':U,'contract_id':U,'customer_id':U,'ended_at':T},'customer_confidential','單一服務終止；M11需重新查全部付費服務，不能據此直接判定全部中斷。')
 evt(audit_event,'M14','','audit_plan',{'audit_plan_id':U,'focus_id':nullable(U),'action':enum('create','approve','sample','seal','workpaper','finding','remediate','return','close','report')},purpose='UC-20 計畫稽核索引；事件只含識別碼與動作。')
 evt('operations.recovery_recorded','M14','','provider_recovery',{
- 'original_id':U,'kind':enum('signature','delivery','refund','payment'),'action':enum('query_original','handoff','propose_plan','approve_plan','close'),
+ 'original_id':U,'kind':RECOVERY_KIND,'action':enum('query_original','handoff','propose_plan','approve_plan','close'),
  'state':enum('waiting','unknown','failed','succeeded','closed'),
  'responsible_role':nullable(enum('compliance_reviewer','delivery_operator','finance_checker')),'observed_at':T,
 },'internal','UC-21 安全恢復查原與責任交接的最小必要索引；不含 provider key、憑證或原始 payload。')

@@ -376,15 +376,20 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                 status_file=Path(temp) / "ai-status.json", load_state=lambda: state,
                 save_state=lambda _: None, sync_all=lambda _: None, read_only_commands={},
                 mutation_commands={"handoff": ai_status.command_handoff, "approve": ai_status.command_approve,
+                                   "progress": ai_status.command_progress,
                                    "reconcile-candidate": ai_status.command_reconcile_candidate},
             ))
             owner_env = {"AI_NAME": "Claude", "ORCH_DISPATCH_AGENT": "Claude", "ORCH_DISPATCH_ROLE": "owner",
                          "ORCH_DISPATCH_TASK_ID": task["id"], "ORCH_RUN_ID": "new-owner-handoff",
+                         "ORCH_DISPATCH_CANDIDATE_GENERATION": task["candidate_generation"],
                          "CANDIDATE_SHA": task["candidate_sha"], "CANDIDATE_BRANCH": task["candidate_branch"]}
             with mock.patch.dict(os.environ, owner_env, clear=True), \
                     mock.patch.object(ai_status, "resolve_full_commit_sha", side_effect=lambda value: value):
                 executor.execute("handoff", [task["id"], "Claude2", "Owner exact handoff"])
             generation = task["candidate_generation"]
+            with mock.patch.dict(os.environ, owner_env, clear=True):
+                with self.assertRaisesRegex(SystemExit, "Engineering generation changed"):
+                    executor.execute("progress", [task["id"], "Stale owner generation rejected"])
             for ci in ("failure", "queued", "running", "success"):
                 with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": task["candidate_sha"],
                                                  "CANDIDATE_CI_STATUS": ci}, clear=True):
@@ -400,7 +405,7 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "Review candidate changed"):
                         executor.execute("approve", [task["id"], "Stale request rejected"])
                 self.assertEqual(state, before)
-            with mock.patch.dict(os.environ, owner_env, clear=True):
+            with mock.patch.dict(os.environ, {**owner_env, "ORCH_DISPATCH_CANDIDATE_GENERATION": generation}, clear=True):
                 with self.assertRaisesRegex(SystemExit, "Only the reviewer"):
                     executor.execute("approve", [task["id"], "Owner cannot approve"])
             with mock.patch.dict(os.environ, reviewer_env, clear=True), \
@@ -929,6 +934,560 @@ class CandidateLifecycleTest(unittest.TestCase):
         self.assertEqual(task["status"], "todo")
         self.assertNotIn("waiting_for", task)
         self.assertEqual(state["blockers"][0]["status"], "resolved")
+
+    def _declined_failed_evidence_task(self, status: str = "in_progress") -> tuple[dict, dict, dict]:
+        sha = "a" * 40
+        product_sha = "b" * 40
+        pr_url = "https://github.com/example/project/pull/5"
+        ci_run_url = "https://github.com/example/project/actions/runs/7/job/8"
+        request = {
+            "task_id": "TASK-001",
+            "kind": "failed_evidence",
+            "owner": "Codex",
+            "reviewer": "Claude",
+            "candidate_sha": sha,
+            "candidate_branch": "codex/task-001",
+            "candidate_generation": "gen-1",
+            "product_sha": product_sha,
+            "ci_status": "failure",
+            "ci_sha": sha,
+            "ci_run_url": ci_run_url,
+            "pr_url": pr_url,
+            "development_for": "PRODUCT",
+            "request_id": "req-1",
+            "state": "declined",
+            "requested_by": "Codex",
+            "requested_at": "2026-12-26T13:49:30Z",
+            "reason": "Review failed assertions",
+            "evidence_ref": "receipt-1",
+            "resolved_by": "Claude",
+            "resolved_at": "2026-12-26T14:04:12Z",
+            "resolution": "Product defect confirmed; keep failed evidence.",
+        }
+        state = self.state()
+        task = self.task(state)
+        task.update({
+            "status": status,
+            "task_class": "implementation",
+            "mutates_canonical": True,
+            "development_for": "PRODUCT",
+            "acceptance": [f"Keep product {product_sha} fixed"],
+            "candidate_sha": sha,
+            "candidate_branch": "codex/task-001",
+            "candidate_generation": "gen-1",
+            "candidate_review_handoff": {
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "candidate_sha": sha,
+                "candidate_branch": "codex/task-001",
+                "candidate_generation": "gen-1",
+            },
+            "ci_status": "failure",
+            "ci_sha": sha,
+            "ci_run_url": ci_run_url,
+            "pr_url": pr_url,
+            "acceptance_review_request": request,
+        })
+        snapshot = {
+            k: request[k]
+            for k in (
+                "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
+                "task_id", "kind", "product_sha", "ci_status", "ci_sha", "ci_run_url",
+                "pr_url", "development_for", "request_id", "state", "resolved_by", "resolved_at",
+            )
+        }
+        return state, task, snapshot
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_reassign_owner_change_archives_history_and_tracks_previous_owners(self, log: mock.Mock) -> None:
+        state, task, snapshot = self._declined_failed_evidence_task("in_progress")
+        base_env = {
+            "AI_NAME": "Supervisor",
+            "ORCH_STATE_FILE": "",
+            "ORCH_APPROVAL_QUEUE_FILE": "",
+            "TASK_EXPECTED_OWNER": "Codex",
+            "TASK_EXPECTED_REVIEWER": "Claude",
+            "TASK_HANDOFF_FROM": "Claude",
+            "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(snapshot),
+        }
+        # Cannot promote old owner into reviewer during owner handoff
+        with mock.patch.dict(os.environ, {**base_env, "TASK_HANDOFF_TO": "Gemini"}, clear=True):
+            with self.assertRaisesRegex(SystemExit, "previous implementation owner"):
+                ai_status.command_reassign(state, ["TASK-001", "Gemini", "Codex", "Swap seats"])
+        self.assertIn("acceptance_review_request", task)
+
+        with mock.patch.dict(os.environ, {**base_env, "TASK_HANDOFF_TO": "Gemini"}, clear=True):
+            ai_status.command_reassign(state, ["TASK-001", "Gemini", "Claude", "Hand off to Gemini"])
+        self.assertEqual(task["owner"], "Gemini")
+        self.assertEqual(task["previous_owners"], ["Codex"])
+        self.assertNotIn("acceptance_review_request", task)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+        self.assertNotEqual(task["candidate_generation"], "gen-1")
+        self.assertIsNone(task["candidate_review_handoff"])
+        self.assertEqual(task["candidate_sha"], "a" * 40)
+        self.assertEqual(log.call_args.args[0]["previous_candidate_generation"], "gen-1")
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_resume_blocked_archives_failed_evidence_and_rotates_generation(self, _log: mock.Mock) -> None:
+        state, task, snapshot = self._declined_failed_evidence_task("blocked")
+        task["waiting_for"] = "Claude"
+        state["blockers"] = [{"task_id": "TASK-001", "owner": "Codex", "waiting_for": "Claude", "status": "open"}]
+        before = copy.deepcopy(state)
+        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor"}, clear=True):
+            with self.assertRaisesRegex(SystemExit, "TASK_EXPECTED_OWNER"):
+                ai_status.command_resume_blocked(state, ["TASK-001", "in_progress", "Unbound resume"])
+        self.assertEqual(state, before)
+        valid_env = {
+            "AI_NAME": "Supervisor",
+            "ORCH_STATE_FILE": "",
+            "ORCH_APPROVAL_QUEUE_FILE": "",
+            "TASK_EXPECTED_OWNER": "Codex",
+            "TASK_EXPECTED_REVIEWER": "Claude",
+            "TASK_HANDOFF_FROM": "Claude",
+            "TASK_HANDOFF_TO": "Codex",
+            "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(snapshot),
+        }
+        with mock.patch.dict(os.environ, valid_env, clear=True):
+            ai_status.command_resume_blocked(state, ["TASK-001", "in_progress", "Resume repair"])
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("acceptance_review_request", task)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+        self.assertNotEqual(task["candidate_generation"], "gen-1")
+        self.assertIsNone(task["candidate_review_handoff"])
+        self.assertEqual(task["candidate_sha"], "a" * 40)
+        self.assertEqual(task["candidate_branch"], "codex/task-001")
+        self.assertEqual(state["blockers"][0]["status"], "resolved")
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_reconcile_changed_failure_invalidates_declined_and_success_resumes_review(self, log: mock.Mock) -> None:
+        state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+        old_url = task["ci_run_url"]
+        new_url = old_url + "9"
+        env = {
+            "AI_NAME": "Supervisor",
+            "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+            "PR_URL": task["pr_url"],
+            "CI_RUN_URL": new_url,
+            "CANDIDATE_CI_STATUS": "failure",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "New failure job"])
+        self.assertEqual(task["ci_run_url"], new_url)
+        self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+        self.assertEqual(task["acceptance_review_request"]["previous_state"], "declined")
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+        self.assertEqual(task["acceptance_review_history"][0]["ci_run_url"], old_url)
+        self.assertEqual(log.call_args.args[0]["invalidated_failed_evidence_request"]["ci_run_url"], old_url)
+
+        # Replay stays idempotent
+        with mock.patch.dict(os.environ, env, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Replay new failure job"])
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+        # Same-SHA success CI transitions back to review while keeping history
+        with mock.patch.dict(os.environ, {**env, "CANDIDATE_CI_STATUS": "success"}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "CI recovered"])
+        self.assertEqual(task["status"], "review")
+        self.assertNotIn("acceptance_review_request", task)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_reconcile_closed_and_merge_conflict_clear_handoff_before_observed_flag(self, _log: mock.Mock) -> None:
+        for ci_status in ("closed", "merge_conflict"):
+            with self.subTest(ci_status=ci_status):
+                state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+                env = {
+                    "AI_NAME": "Supervisor",
+                    "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+                    "CANDIDATE_BRANCH": task["candidate_branch"],
+                    "PR_URL": task["pr_url"],
+                    "CI_RUN_URL": "",
+                    "CANDIDATE_CI_STATUS": ci_status,
+                }
+                with mock.patch.dict(os.environ, env, clear=True):
+                    ai_status.command_reconcile_candidate(state, ["TASK-001", f"CI {ci_status}"])
+                req = task["acceptance_review_request"]
+                self.assertEqual(req["state"], "invalidated")
+                self.assertEqual(req["previous_state"], "declined")
+                self.assertEqual(req["observed_ci_status"], ci_status)
+                self.assertIs(req["observed_handoff_current"], False)
+                self.assertIsNone(task["candidate_review_handoff"])
+                self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_reconcile_round_trip_failure_ci_updates_observation_seq_without_duplicating_history(self, _log: mock.Mock) -> None:
+        state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+        url8 = task["ci_run_url"]
+        url9 = url8 + "9"
+        base_env = {
+            "AI_NAME": "Supervisor",
+            "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+            "PR_URL": task["pr_url"],
+            "CANDIDATE_CI_STATUS": "failure",
+        }
+        with mock.patch.dict(os.environ, {**base_env, "CI_RUN_URL": url9}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Job 9"])
+        self.assertEqual(task["acceptance_review_request"]["observation_seq"], 1)
+        self.assertEqual(task["acceptance_review_request"]["observed_ci_run_url"], url9)
+
+        with mock.patch.dict(os.environ, {**base_env, "CI_RUN_URL": url8}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Back to job 8"])
+        self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
+        self.assertEqual(task["acceptance_review_request"]["observed_ci_run_url"], url8)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+        with mock.patch.dict(os.environ, {**base_env, "CI_RUN_URL": url8}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Replay job 8"])
+        self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+        with mock.patch.dict(os.environ, {**base_env, "CI_RUN_URL": url9}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Bounce to job 9 again"])
+        self.assertEqual(task["acceptance_review_request"]["observation_seq"], 3)
+        self.assertEqual(task["acceptance_review_request"]["observed_ci_run_url"], url9)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_reconcile_head_changed_preserves_invalidated_marker_and_replays_noop(self, log: mock.Mock) -> None:
+        state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+        new_head = "b" * 40
+        env = {
+            "AI_NAME": "Supervisor",
+            "CANDIDATE_HEAD_SHA": new_head,
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+            "PR_URL": task["pr_url"],
+            "CI_RUN_URL": task["ci_run_url"],
+            "CANDIDATE_CI_STATUS": "failure",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Head changed"])
+        req = task["acceptance_review_request"]
+        self.assertEqual(req["state"], "invalidated")
+        self.assertEqual(req["previous_state"], "declined")
+        self.assertEqual(req["invalidated_reason"], "candidate_head_changed")
+        self.assertEqual(req["observed_head_sha"], new_head)
+        self.assertEqual(req["observation_seq"], 1)
+        self.assertNotIn("candidate_sha", task)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+        self.assertIn("invalidated_failed_evidence_request", log.call_args.args[0])
+
+        snapshot_after = copy.deepcopy(task)
+        with mock.patch.dict(os.environ, env, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Replay head change"])
+        self.assertEqual(task, snapshot_after)
+        self.assertEqual(log.call_count, 1)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_reconcile_pending_in_progress_drift_invalidates_with_previous_state_pending(self, _log: mock.Mock) -> None:
+        state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+        task["acceptance_review_request"]["state"] = "pending"
+        for k in ("resolved_by", "resolved_at", "resolution"):
+            task["acceptance_review_request"].pop(k, None)
+        new_url = task["ci_run_url"] + "9"
+        env = {
+            "AI_NAME": "Supervisor",
+            "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+            "PR_URL": task["pr_url"],
+            "CI_RUN_URL": new_url,
+            "CANDIDATE_CI_STATUS": "failure",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Pending drift"])
+        req = task["acceptance_review_request"]
+        self.assertEqual(req["state"], "invalidated")
+        self.assertEqual(req["previous_state"], "pending")
+        self.assertEqual(req["observation_seq"], 1)
+        self.assertEqual(req["observed_ci_run_url"], new_url)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_start_and_handoff_refuse_unsettled_declined_failed_evidence(self, _log: mock.Mock) -> None:
+        state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+        before = copy.deepcopy(state)
+        with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=True):
+            with self.assertRaisesRegex(SystemExit, "explicit Supervisor engineering handoff"):
+                ai_status.command_start(state, ["TASK-001", "Bypass start"])
+        with mock.patch.dict(
+            os.environ,
+            {"AI_NAME": "Codex", "CANDIDATE_SHA": "a" * 40, "CANDIDATE_BRANCH": "codex/task-001"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(SystemExit, "explicit Supervisor engineering handoff"):
+                ai_status.command_handoff(state, ["TASK-001", "Claude", "Bypass handoff"])
+        self.assertEqual(state, before)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_reconcile_same_failure_is_idempotent_after_continuation(self, log: mock.Mock) -> None:
+        state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+        task.pop("acceptance_review_request")
+        task["candidate_review_handoff"] = None
+        task["next"] = "Supervisor engineering continuation message"
+        task["last_update"] = "2026-12-26T15:00:00Z"
+        before = copy.deepcopy(task)
+        env = {
+            "AI_NAME": "Supervisor",
+            "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+            "PR_URL": task["pr_url"],
+            "CI_RUN_URL": task["ci_run_url"],
+            "CANDIDATE_CI_STATUS": "failure",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Replayed CI failure"])
+        self.assertEqual(task, before)
+        log.assert_not_called()
+        with mock.patch.dict(os.environ, {**env, "CI_RUN_URL": task["ci_run_url"] + "9"}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "New CI failure"])
+        self.assertEqual(task["ci_run_url"], before["ci_run_url"] + "9")
+        log.assert_called_once()
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_reconcile_restored_review_to_failure_head_change_and_closed_restores_invalidated(self, _log: mock.Mock) -> None:
+        # 1. declined -> running -> failure(/job/8) restores invalidated with seq=2 and 1 history entry
+        state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+        base_env = {
+            "AI_NAME": "Supervisor",
+            "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+            "PR_URL": task["pr_url"],
+            "CI_RUN_URL": task["ci_run_url"],
+        }
+        with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": "running"}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "CI running"])
+        self.assertEqual(task["status"], "review")
+        self.assertNotIn("acceptance_review_request", task)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+        with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": "failure"}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "CI failed again"])
+        self.assertEqual(task["status"], "in_progress")
+        self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+        self.assertEqual(task["acceptance_review_request"]["previous_state"], "declined")
+        self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+        # Replay stays idempotent
+        snapshot_after = copy.deepcopy(task)
+        with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": "failure"}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Replay failure"])
+        self.assertEqual(task, snapshot_after)
+
+        # 2. declined -> queued -> head_changed restores invalidated candidate_head_changed
+        state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+        base_env = {
+            "AI_NAME": "Supervisor",
+            "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+            "PR_URL": task["pr_url"],
+            "CI_RUN_URL": task["ci_run_url"],
+        }
+        with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": "queued"}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "CI queued"])
+        new_head = "b" * 40
+        with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_HEAD_SHA": new_head, "CANDIDATE_CI_STATUS": "failure"}, clear=True):
+            ai_status.command_reconcile_candidate(state, ["TASK-001", "Head changed"])
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("candidate_sha", task)
+        self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+        self.assertEqual(task["acceptance_review_request"]["invalidated_reason"], "candidate_head_changed")
+        self.assertEqual(task["acceptance_review_request"]["observed_head_sha"], new_head)
+        self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+        # 3. declined -> success -> closed/merge_conflict clears handoff and restores invalidated
+        for ci_status in ("closed", "merge_conflict"):
+            with self.subTest(ci_status=ci_status):
+                state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+                base_env = {
+                    "AI_NAME": "Supervisor",
+                    "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+                    "CANDIDATE_BRANCH": task["candidate_branch"],
+                    "PR_URL": task["pr_url"],
+                    "CI_RUN_URL": task["ci_run_url"],
+                }
+                with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": "success"}, clear=True):
+                    ai_status.command_reconcile_candidate(state, ["TASK-001", "CI success"])
+                with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": ci_status, "CI_RUN_URL": ""}, clear=True):
+                    ai_status.command_reconcile_candidate(state, ["TASK-001", f"CI {ci_status}"])
+                self.assertEqual(task["status"], "in_progress")
+                self.assertIsNone(task["candidate_review_handoff"])
+                self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+                self.assertEqual(task["acceptance_review_request"]["observed_ci_status"], ci_status)
+                self.assertIs(task["acceptance_review_request"]["observed_handoff_current"], False)
+                self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
+                self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+    @mock.patch.object(ai_status, "append_log")
+    @mock.patch.object(ai_status, "reviewer_eligible", return_value=True)
+    @mock.patch.object(ai_status, "candidate_is_locked", return_value=True)
+    def test_restored_review_blocks_owner_bypasses_and_settles_on_approve_or_reviewer_reopen(
+        self, _locked: mock.Mock, _elig: mock.Mock, _log: mock.Mock
+    ) -> None:
+        def restored_task():
+            state, task, _snapshot = self._declined_failed_evidence_task("in_progress")
+            env = {
+                "AI_NAME": "Supervisor",
+                "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+                "CANDIDATE_BRANCH": task["candidate_branch"],
+                "PR_URL": task["pr_url"],
+                "CI_RUN_URL": task["ci_run_url"],
+                "CANDIDATE_CI_STATUS": "success",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                ai_status.command_reconcile_candidate(state, ["TASK-001", "CI success"])
+            self.assertEqual(task["status"], "review")
+            self.assertNotIn("acceptance_review_request", task)
+            return state, task
+
+        state, task = restored_task()
+        before = copy.deepcopy(state)
+        with mock.patch.dict(os.environ, {"AI_NAME": "Codex"}, clear=True):
+            with self.assertRaisesRegex(SystemExit, "explicit Supervisor engineering handoff"):
+                ai_status.command_start(state, ["TASK-001", "Bypass"])
+            with self.assertRaisesRegex(SystemExit, "explicit Supervisor engineering handoff"):
+                ai_status.command_reopen(state, ["TASK-001", "Bypass"])
+            with self.assertRaisesRegex(SystemExit, "explicit Supervisor engineering handoff"):
+                ai_status.command_blocker(state, ["TASK-001", "Bypass", "Claude"])
+        with mock.patch.dict(
+            os.environ,
+            {"AI_NAME": "Codex", "CANDIDATE_SHA": "a" * 40, "CANDIDATE_BRANCH": "codex/task-001"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(SystemExit, "explicit Supervisor engineering handoff"):
+                ai_status.command_handoff(state, ["TASK-001", "Codex2", "Bypass"])
+        self.assertEqual(state, before)
+
+        # Reviewer approve settles history entry
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude", "REVIEWED_SHA": "a" * 40}, clear=True):
+            ai_status.command_approve(state, ["TASK-001", "Approved after CI recovery"])
+        self.assertEqual(task["status"], "integrating")
+        self.assertEqual(task["acceptance_review_history"][0]["settled_via"], "approve")
+        self.assertTrue(task["acceptance_review_history"][0]["settled_at"])
+
+        # Reviewer reopen settles history entry and rotates candidate_generation
+        state, task = restored_task()
+        old_gen = task["candidate_generation"]
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude"}, clear=True):
+            ai_status.command_reopen(state, ["TASK-001", "Reviewer reopen"])
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotEqual(task["candidate_generation"], old_gen)
+        self.assertEqual(task["acceptance_review_history"][0]["settled_via"], "reopen")
+        self.assertEqual(task["acceptance_review_history"][0]["next_candidate_generation"], task["candidate_generation"])
+
+        # Non-worker system-block restores invalidated marker WITHOUT waiting_for and cannot resume
+        state, task = restored_task()
+        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "ORCH_STATE_FILE": "", "ORCH_APPROVAL_QUEUE_FILE": ""}, clear=True):
+            ai_status.command_system_block(state, ["TASK-001", "System block"])
+        self.assertEqual(task["status"], "blocked")
+        self.assertIsNone(task.get("waiting_for"))
+        self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+        self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
+        self.assertNotIn("system_block_run_id", task["acceptance_review_request"])
+        self.assertIsNone(ai_status.failed_evidence_continuation_snapshot(task, allowed_statuses=("blocked",)))
+
+        # Reviewer worker-recovery system-block binds waiting_for + provenance and allows bound resume-blocked
+        state, task = restored_task()
+        old_gen = task["candidate_generation"]
+        rec_env = {
+            "AI_NAME": "Supervisor",
+            "AI_STATUS_PRODUCER": "worker_result_recovery",
+            "ORCH_STATE_FILE": "",
+            "ORCH_APPROVAL_QUEUE_FILE": "",
+            "ORCH_RUN_ID": "r-rec",
+            "ORCH_DISPATCH_ROLE": "reviewer",
+            "ORCH_DISPATCH_AGENT": "Claude",
+            "ORCH_DISPATCH_TASK_ID": "TASK-001",
+            "ORCH_DISPATCH_CANDIDATE_SHA": "a" * 40,
+            "ORCH_DISPATCH_CANDIDATE_GENERATION": old_gen,
+        }
+        with mock.patch.dict(os.environ, rec_env, clear=True):
+            ai_status.command_system_block(state, ["TASK-001", "Policy hold"])
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["waiting_for"], "Claude")
+        self.assertEqual(task["acceptance_review_request"]["system_block_source"], "worker_result_recovery")
+        self.assertEqual(task["acceptance_review_request"]["system_block_run_id"], "r-rec")
+        # Without matching worker_outcomes receipt, snapshot fails closed
+        self.assertIsNone(ai_status.failed_evidence_continuation_snapshot(task, allowed_statuses=("blocked",)))
+        task["worker_outcomes"] = {
+            "r-rec": {
+                "command": "system-block",
+                "outcome": "blocked",
+                "role": "reviewer",
+                "agent": "Claude",
+                "candidate_sha": "a" * 40,
+                "candidate_generation": old_gen,
+            }
+        }
+        inv_snap = ai_status.failed_evidence_continuation_snapshot(task, allowed_statuses=("blocked",))
+        self.assertIsNotNone(inv_snap)
+        cont_env = {
+            "AI_NAME": "Supervisor",
+            "ORCH_STATE_FILE": "",
+            "ORCH_APPROVAL_QUEUE_FILE": "",
+            "TASK_EXPECTED_OWNER": "Codex",
+            "TASK_EXPECTED_REVIEWER": "Claude",
+            "TASK_HANDOFF_FROM": "Claude",
+            "TASK_HANDOFF_TO": "Codex",
+            "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(inv_snap),
+        }
+        with mock.patch.dict(os.environ, cont_env, clear=True):
+            ai_status.command_resume_blocked(state, ["TASK-001", "in_progress", "Hold resolved"])
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertNotEqual(task["candidate_generation"], old_gen)
+        self.assertEqual(task["acceptance_review_history"][0]["settled_system_block_run_id"], "r-rec")
+
+        # Pre-existing waiting_for, hold, and unrelated open blocker are preserved and not stamped
+        for label, setup in (
+            ("waiting_for", lambda s, t: t.__setitem__("waiting_for", "Gemini")),
+            ("manual_hold", lambda s, t: t.__setitem__("manual_hold", True)),
+            ("unrelated_blocker", lambda s, t: s.__setitem__("blockers", [
+                {"task_id": "TASK-001", "owner": "Codex", "waiting_for": "Gemini", "status": "open"}
+            ])),
+        ):
+            with self.subTest(preserve=label):
+                state, task = restored_task()
+                setup(state, task)
+                with mock.patch.dict(os.environ, {**rec_env, "ORCH_DISPATCH_CANDIDATE_GENERATION": task["candidate_generation"]}, clear=True):
+                    ai_status.command_system_block(state, ["TASK-001", f"Hold {label}"])
+                self.assertEqual(task["status"], "blocked")
+                self.assertNotIn("system_block_run_id", task["acceptance_review_request"])
+                self.assertEqual(task.get("waiting_for"), "Gemini" if label == "waiting_for" else None)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_ordinary_ci_recovery_cycle_is_unaffected(self, _log: mock.Mock) -> None:
+        state = self.state()
+        task = self.task(state)
+        task.update(
+            status="review",
+            candidate_sha="a" * 40,
+            candidate_branch="codex/task-001",
+            candidate_generation="gen-1",
+            candidate_review_handoff={
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "candidate_sha": "a" * 40,
+                "candidate_branch": "codex/task-001",
+                "candidate_generation": "gen-1",
+            },
+            pr_url="https://github.com/example/project/pull/1",
+            ci_run_url="https://github.com/example/project/actions/runs/1/job/2",
+        )
+        base_env = {
+            "AI_NAME": "Supervisor",
+            "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+            "PR_URL": task["pr_url"],
+            "CI_RUN_URL": task["ci_run_url"],
+        }
+        for ci, expected_status in (("failure", "in_progress"), ("running", "review"), ("failure", "in_progress")):
+            with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": ci}, clear=True):
+                ai_status.command_reconcile_candidate(state, ["TASK-001", f"CI {ci}"])
+            self.assertEqual(task["status"], expected_status)
+            self.assertNotIn("acceptance_review_request", task)
 
     @mock.patch.object(ai_status, "append_log")
     def test_acceptance_progress_preserves_candidate_and_pending_gates(self, _log: mock.Mock) -> None:
