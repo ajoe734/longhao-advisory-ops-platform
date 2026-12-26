@@ -433,7 +433,7 @@ async function waitTextInMain(ctx, label, needle, timeout = 15000) {
 
 async function waitNotLoading(page, timeout = 12000) {
   await page.waitForFunction(
-    () => ![...document.querySelectorAll('[role="status"]')].some(el => /載入.*中|查詢.*中/.test(el.textContent || "")),
+    () => ![...document.querySelectorAll('[role="status"]')].some(el => /正在載入|載入.*中|查詢.*中|載入.*…/.test(el.textContent || "")),
     null,
     { timeout },
   ).catch(() => {});
@@ -2197,9 +2197,10 @@ async function runUc19(ctx) {
       await ctx.visit("hr-operator", "/admin/access");
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "uc19_people_visible", ctx.page.locator("#main"), "人員資格與權限");
-      await textIncludes(ctx, "uc19_review_due_visible", ctx.page.locator("#main"), "複核期限");
-      ctx.interact("click", "檢視人員資格");
+      await waitTextInMain(ctx, "uc19_people_visible", "人員資格與權限");
+      await waitTextInMain(ctx, "uc19_review_due_visible", "複核期限");
+      await ctx.page.locator("#main details summary").filter({ hasText: "待公司核定項目" }).first().click();
+      ctx.interact("click", "展開待公司核定項目");
       await ctx.after();
       ctx.item.original_ids = { model_version: model.version, version: 1 };
       break;
