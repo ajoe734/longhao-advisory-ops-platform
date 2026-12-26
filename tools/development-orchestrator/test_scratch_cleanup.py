@@ -9,6 +9,7 @@ commits that exist nowhere else.
 from __future__ import annotations
 
 import fcntl
+import errno
 import getpass
 import importlib.util
 import io
@@ -221,6 +222,23 @@ class SweepTests(ScratchCase):
         path.chmod(0o500)
         self.sweep()
         self.assertFalse(path.exists())
+
+    def test_an_entry_that_cannot_be_removed_does_not_stop_the_sweep(self) -> None:
+        """A container leaves files of another account: the entry's own rmdir then fails."""
+        stuck, later = self.entry("stuck"), self.entry("later")
+        os.utime(stuck, (1, 1))  # The sweep starts with the oldest.
+        real = os.rmdir
+
+        def rmdir(path, *args, **kwargs):
+            if os.fspath(path) == str(stuck):
+                raise OSError(errno.ENOTEMPTY, "Directory not empty", str(stuck))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(os, "rmdir", rmdir):
+            report = self.sweep(expect_errors=True)
+        self.assertEqual((report["removed"], report["kept"]), (1, {"failed": 1}))
+        self.assertIn("not fully removed", report["errors"][0])
+        self.assertEqual((stuck.exists(), later.exists()), (True, False))
 
     def test_newest_pytest_runs_are_kept(self) -> None:
         base = f"pytest-of-{getpass.getuser()}"

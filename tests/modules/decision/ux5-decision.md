@@ -1,6 +1,6 @@
 # UX5-DECISION　決策收件、來源衝突與修復：差異表與驗收證據
 
-設計依據為 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/` 的 UC_05、S05_1、S05_2 與 States。比較基準是 UX4-DECISION 與已合併的 UX5-DECISION-DEV 系列。本文的「修改前」指 `origin/dev@42e0dc43`。F1、F2 兩項是 PR #563 合併後由審查者裁定重開的缺口，「修改前」指合併版 `48759776`。
+設計依據為 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/` 的 UC_05、S05_1、S05_2 與 States。比較基準是 UX4-DECISION 與已合併的 UX5-DECISION-DEV 系列。本文的「修改前」指 `origin/dev@42e0dc43`。F1、F2 兩項是 PR #563 合併後由審查者裁定重開的缺口，「修改前」指合併版 `48759776`。F3 是 PR #580 合併後裁定重開的缺陷，見[期限格式的重現與修正](#f3-的重現與修正)。
 
 DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項缺口，DEV-11 修正了 [G6](ux5-recorded-gap-fix.md)。本卡處理其餘十項。沒有重寫已合格的收件、去重、簽章、冪等、儲存或命令防重。
 
@@ -22,7 +22,7 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 | B-4 採用經核驗版本 | 缺（G3） | 新增 `adopt_version`。只有來源確認、且不早於目前版本者可採用。被取代的版本完整保留 | V5 `a_confirmed_version_is_adopted`、`only_a_version_the_source_confirms`；PG `an_adopted_version`；SCR 第 6 例 |
 | B-E01 查詢結果未知 | 已符合；已對客影響缺（G2） | 維持阻擋，顯示查詢時間並可續查。已對客影響另列 | V5 同 B-3；SUB `b_e01`；SCR 第 8、10 例 |
 | C-1 顯示缺少哪份資料 | 已符合（DEV-11） | 另提供逐件附件狀態，缺件與查詢未完成分開 | V5 `the_status_view_tells_missing_from_unknown` |
-| C-2 要求補齊具體項目 | 缺（G7） | 要求可逐項列出欄位、資料期、引用與回覆時間。畫面強制填寫項目與時間 | V5 `missing_items_are_named`；SCR 第 5 例 |
+| C-2 要求補齊具體項目 | 缺（G7） | 要求可逐項列出欄位、資料期、引用與回覆時間。畫面強制填寫項目與時間。回覆時間原本每次都被契約拒絕（F3），已修正 | V5 `missing_items_are_named`；SCR 第 5、15、16、18 例 |
 | C-3 新資料新增版本，不回填時點 | 已符合 | 採版後，原時點仍留在被取代的版本 | V5 同上 |
 | C-4 重驗後回研究，或不採用 | 不採用缺 | 新增 `decline`，終態不可重開，只能由新事件再開始 | V5 `a_declined_case_has_a_clear_end` |
 | C-E01 撤銷且曾對客 | 需修改（G1）、缺（G2） | 來源通知由背景工作自動入案。撤銷後不能再寫稿、凍結、簽署或發布。列出發布件與受眾並連到發布詳情 | V5 `a_withdrawn_source_stops`、`a_withdrawal_after_publication`、`a_source_notice_closes`；SUB `c_e01`；SCR 第 11 例 |
@@ -176,6 +176,36 @@ npm run build --prefix apps/admin && node --test apps/admin/tests/decision-layou
 ```
 
 合併後須在新的 merge SHA 重跑驗收，S05.1、S05.2 的 Windows 真實瀏覽器驗收也以該 SHA 執行。
+
+## F3 的重現與修正
+
+審查者 Claude2 裁定重開：合併版 `5c92bb0d` 的畫面送不出「要求來源補齊」與「核定本案處理期限」。畫面送 `+08:00`，契約 `DecisionInboxAction.due_at` 只收 `Z`，每次都是 422。先前的 DOM 案例模擬 API，還把錯誤格式寫成預期值，所以沒有抓到。
+
+產品修改只在 `DecisionDetails.tsx`，契約與 API 都沒有改：
+
+- `dueTime` 以固定的 `+08:00` 把台北時間換成 UTC `Z`，不依瀏覽器時區。空值、無效日期與不存在的日子（例如 2 月 30 日）得到空字串，不拋錯，送出鈕停用。
+- `dueInput` 是反向換算。還原未完成操作時用它，期限欄仍顯示原本的台北時間。
+
+第 15 例的內容由畫面實際送出，再由 [ux5_screen_commands.py](ux5_screen_commands.py) 交給 `api/openapi.yaml` 的 `DecisionInboxAction` 與組裝後的正式路由，不是比對字串。該例另送一筆 `+08:00` 對照，確認契約仍會拒絕。
+
+| 必要回歸 | SCR 案例 | 舊版（`5c92bb0d` 的畫面，套用新案例） | 修正版 |
+| --- | --- | --- | --- |
+| 兩個操作送出的內容通過正式契約 | 第 15 例 | 失敗：契約指出 `due_at`，路由回 422 `DECISION_SCHEMA_INVALID` | 通過：兩個操作都是 200，存下的期限等於所填的台北時間 |
+| 預期值改為代表 `2099-01-01T01:00:00Z` 的 UTC 值 | 第 5 例 | 失敗：送出 `2099-01-01T09:00:00+08:00` | 通過 |
+| 結果未知後返回案件，顯示原台北時間，重送相同 | 第 16、17 例 | 通過（舊格式直接截取剛好正確） | 通過 |
+| 非台北時區結果不變 | 第 15 例（台北、UTC、紐約），第 16、17 例（紐約） | 第 15 例失敗，原因同上 | 通過。所填時間落在紐約日光節約跳過的時段 |
+| 空值與無效日期不拋錯，也不可送出 | 第 18 例 | 失敗：2 月 30 日可以送出 | 通過 |
+
+第 16、17 例在舊版就會通過，因此另以兩種不完整的修法確認新案例有鑑別力：只改送出、不改還原時，第 16、17 例失敗，期限欄顯示 `01:00`；改用瀏覽器時區換算時，第 15 至 17 例失敗。
+
+未驗：Windows Edge 的真實瀏覽器驗收與來源撤銷，由 UX5-DECISION-DEV-12 在新的合併版重跑。候選 SHA 的本機與 hosted 結果記在本次 PR。
+
+重現命令：
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1   # python3 須為已安裝專案套件的環境
+node --test tests/modules/decision/ux5-source-repair-screen.test.mjs
+```
 
 ## PR #563 的執行結果
 

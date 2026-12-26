@@ -48,6 +48,8 @@ async function mount(t, who, respond) {
   window.fetch = async (url, init = {}) => {
     if (url === "/health/ready") return Response.json({ status: "ready" });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
+    // The left queue has its own cases in ux5-governance-queues.test.mjs.
+    if (/^\/api\/v1\/operations\/[a-z-]+$/.test(url)) return Response.json({ items: [], unreadable: 0 });
     if (url.startsWith("/api/v1/operations/recovery?")) {
       return Response.json({ items: [], next_after: null, counts: { waiting: 0, unknown: 0, succeeded: 0, failed: 0 } });
     }
@@ -65,10 +67,10 @@ async function mount(t, who, respond) {
   return { window, find, button, text, requests };
 }
 
-test("UI-34 opens S21.3 and returns to the filtered three-domain queue without preloading privacy data", async t => {
+test("UI-34 opens S21.3 and returns to the filtered four-domain queue without preloading privacy data", async t => {
   const { window, find, button, requests } = await mount(t, "mixed");
   const select = find(".recovery-filters select");
-  assert.deepEqual([...select.options].map(o => o.value), ["", "signature", "delivery", "refund"]);
+  assert.deepEqual([...select.options].map(o => o.value), ["", "signature", "delivery", "refund", "payment"]);
   change(select, "delivery");
   assert.ok(button("個資請求"), "missing privacy mode at OperationsScreen");
   button("個資請求").click();
@@ -97,7 +99,7 @@ from test_ux5_privacy_http import Http, Scenario, catalog
 
 config = PlatformConfig(environment="test")
 with TemporaryDirectory() as tmp:
-    proposed = catalog.__wrapped__(Path(tmp))
+    official = catalog.__wrapped__(Path(tmp))
     for line in sys.stdin:
         args = json.loads(line)
         if "start" in args:
@@ -106,7 +108,7 @@ with TemporaryDirectory() as tmp:
                 client = TestClient(create_app(PlatformRuntime.bootstrap(config)))
                 uid = uuid4()
             else:
-                s = Scenario(EventCatalog.load(config.event_registry_path) if kind == "official" else proposed)
+                s = Scenario(EventCatalog([]) if kind == "missing-event" else official)
                 h = Http(s)
                 h.auth._principals["token-both"] = s.actor("compliance_reviewer", "compliance_supervisor")
                 client, uid = h.client, s.uid
@@ -231,8 +233,8 @@ test("shared App rejects an unknown identity before disclosing a privacy case", 
   assert.ok(!ui.button("受理原案") && !ui.find("#privacy-detail"));
 });
 
-test("DEV-5 + official registry rejects receive and rolls back with no success or retry", async t => {
-  const ui = await scenario(t, "official");
+test("DEV-5 + missing event contract rejects receive and rolls back with no success or retry", async t => {
+  const ui = await scenario(t, "missing-event");
   ui.type();
   await ui.click("受理原案");
   await ui.alert("事件契約尚未登錄");

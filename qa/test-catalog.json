@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 218,
+  "module_case_count": 223,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -4634,6 +4634,134 @@
         "FastAPI TestClient 原筆與負向權限",
         "各 provider 查詢、提交與回呼次數",
         "Windows 畫面及鍵盤驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-001",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "恢復方案經異人核定並驗證無重複後結案",
+      "given": "簽署、投遞或退款結果未知，已查原筆並交接",
+      "when": "依前置證據提案、另一人核定、原業務完成後由非提案人結案",
+      "expected": "證據不足不能提案，原筆更新後舊方案失效，成立次數不是一次的成功結果不能結案，後續送達、已讀或退款保留結案，結果改變時重開並保留原根因與結案人",
+      "operation_ids": [
+        "get_provider_recovery_case",
+        "act_on_provider_recovery_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-002",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "資安事件圍堵、保全、核定通報與分軸恢復",
+      "given": "監控、員工或供應商退出轉入的合成事件，影響範圍部分未明",
+      "when": "依職權評估、圍堵、保全、核定、驗證修復並查原通知",
+      "expected": "範圍未明不得核定，範圍擴大時保留原圍堵，圍堵者不得驗證，通知未達不算完成",
+      "operation_ids": [
+        "list_security_incidents",
+        "get_security_incident",
+        "act_on_security_incident",
+        "get_security_incident_investigation",
+        "get_security_incident_approved_notice"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-003",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "個資權利請求驗證、限縮處理與安全回覆",
+      "given": "查詢、更正、停止利用與刪除四類合成原案",
+      "when": "受理、補正、評估、異人核決、處置、查副本與查送達",
+      "expected": "未驗證本人不處置，客服只見待補項目代碼與可公開結果，保存義務逐類保留，回覆退回可修正重核",
+      "operation_ids": [
+        "list_privacy_requests",
+        "get_privacy_request",
+        "act_on_privacy_request",
+        "get_privacy_request_case_view"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-004",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "供應商接入、到期重評、退出查證與轉事故",
+      "given": "合成供應商服務案，含條款不足與退出證明不齊",
+      "when": "送審、異人核定、查核資格、退出查證並轉資安事件",
+      "expected": "條款不足不得接入，到期後失去資格，同服務不得另立新案，停付不算清除證明，證明不齊不結案",
+      "operation_ids": [
+        "list_vendor_engagements",
+        "get_vendor_engagement",
+        "act_on_vendor_engagement",
+        "get_vendor_eligibility"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-OPS-005",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "隔離復原演練申請、核定、執行與獨立驗證",
+      "given": "一份完整與一份損毀的合成備份批次",
+      "when": "申請、異人核定、隔離還原、改用其他復原點並獨立驗證",
+      "expected": "損毀批次與損失窗口保留，不對外送出或付款，未決外部動作列為封鎖，目標未核定時不標達標，核定後批次或目標變更可在原案退回或重新送核",
+      "operation_ids": [
+        "list_recovery_drills",
+        "get_recovery_drill",
+        "act_on_recovery_drill"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "每次操作的版本、稽核、事件與外部動作次數",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
       ]
     },
     {

@@ -6791,6 +6791,266 @@
       "timeline": []
     }
   },
+  "list_security_incidents": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "unreadable": 0
+    }
+  },
+  "get_security_incident": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 0,
+      "impact": "unknown",
+      "contained": false,
+      "containment": "none",
+      "preserved": false,
+      "approval": "pending",
+      "deadline": "pending_approval",
+      "repair": "unverified",
+      "notification": "pending_approval",
+      "complete": false,
+      "allowed_actions": []
+    }
+  },
+  "act_on_security_incident": {
+    "module": "M14",
+    "request": {
+      "action": "assess"
+    },
+    "response_status": 200,
+    "response": {
+      "incident_id": "9438c6fe-d378-5e32-a241-b9f8972e71c6",
+      "version": 1,
+      "action": "assess"
+    }
+  },
+  "get_security_incident_investigation": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 0,
+      "impact": "unknown",
+      "contained": false,
+      "containment": "none",
+      "preserved": false,
+      "approval": "pending",
+      "deadline": "pending_approval",
+      "repair": "unverified",
+      "notification": "pending_approval",
+      "complete": false,
+      "material": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "incident_id": "9438c6fe-d378-5e32-a241-b9f8972e71c6",
+        "revision": 1,
+        "origin": "monitor",
+        "detected_at": "2026-11-22T00:00:00Z",
+        "owner_id": "fff95a62-0757-5c23-b0c2-8f7448282439",
+        "severity": "synthetic_severity",
+        "investigation_id": "3b8af20e-ef14-59e8-8450-ba6b47c39f40",
+        "systems": [],
+        "data_classes": [],
+        "groups": [],
+        "unresolved": [],
+        "policy_version": null,
+        "repair_sha256": null,
+        "notices": null,
+        "synthetic": false
+      },
+      "digest": "a76b5d1651497710ef0ce4bc132b4363cc3fac6334e89449627c5195de414732",
+      "revisions": []
+    }
+  },
+  "get_security_incident_approved_notice": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "content_sha256": "140eb2203aff983f4b851abc376d7ad60ab6ce60683cf790f7adb701871df4c1"
+    }
+  },
+  "list_privacy_requests": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "unreadable": 0
+    }
+  },
+  "get_privacy_request": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "request_id": "cce1ce7a-79ad-5ea1-aa92-3a9f54a80781",
+      "version": 1,
+      "status": "needs_supplement",
+      "missing": [],
+      "received_at": "2026-11-22T00:00:00Z",
+      "kind": "access",
+      "target": null,
+      "allowed_actions": [],
+      "evidence": null,
+      "approval": null,
+      "decisions": [],
+      "operations": []
+    }
+  },
+  "act_on_privacy_request": {
+    "module": "M14",
+    "request": {
+      "action": "receive"
+    },
+    "response_status": 200,
+    "response": {
+      "request_id": "cce1ce7a-79ad-5ea1-aa92-3a9f54a80781",
+      "version": 1,
+      "action": "receive",
+      "status": "needs_supplement"
+    }
+  },
+  "get_privacy_request_case_view": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "status": "needs_supplement",
+      "received_at": "2026-11-22T00:00:00Z",
+      "missing": [],
+      "customer_result": null
+    }
+  },
+  "list_vendor_engagements": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "unreadable": 0
+    }
+  },
+  "get_vendor_engagement": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 0,
+      "status": "new",
+      "allowed_actions": [],
+      "scope": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "engagement_id": "514d7fd2-4abd-5cad-9739-9cc2fec52fdd",
+        "vendor_id": "83fb40d6-1a47-5c31-a469-2aeb338782af",
+        "service_id": "307854a5-ef8d-50bc-a82b-4136283706df",
+        "version": 1,
+        "contract_version_id": "05871838-5747-5174-a1b9-82b1de0b5302",
+        "purpose": "synthetic_purpose",
+        "data_classes": [],
+        "access_scope": [],
+        "cost": "synthetic_cost",
+        "currency": "TWD",
+        "synthetic": false,
+        "valid_until": null
+      },
+      "scope_digest": "1ba1d5c541d6cf53cdc3d721b32bfa1150f73169c68cb3d6d6b35a8557ddd245",
+      "target": null,
+      "assessment": null,
+      "missing": [],
+      "obligations": [],
+      "remaining": [],
+      "expired": false,
+      "escalation": null,
+      "proposals": []
+    }
+  },
+  "act_on_vendor_engagement": {
+    "module": "M14",
+    "request": {
+      "action": "submit"
+    },
+    "response_status": 200,
+    "response": {
+      "engagement_id": "514d7fd2-4abd-5cad-9739-9cc2fec52fdd",
+      "version": 1,
+      "action": "submit",
+      "status": "pending"
+    }
+  },
+  "get_vendor_eligibility": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "eligible": false
+    }
+  },
+  "list_recovery_drills": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "points": [],
+      "targets": null,
+      "allowed_actions": []
+    }
+  },
+  "get_recovery_drill": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "drill_id": "be63f06f-9fb8-5673-8f4c-3e1e66e58dad",
+      "version": 1,
+      "status": "review",
+      "attempts": [
+        {
+          "attempt": 1,
+          "point": {
+            "point_id": "48030768-aa13-55e8-a24b-febbb65d7c22",
+            "label": "synthetic_label",
+            "datasets": [
+              "synthetic_datasets"
+            ],
+            "batch_sha256": "f40494f8952d91223ba4168f87ddfca871b97166459165e2d8becc3e345bd9f7",
+            "taken_at": "2026-11-22T00:00:00Z"
+          },
+          "targets": null,
+          "digest": "a76b5d1651497710ef0ce4bc132b4363cc3fac6334e89449627c5195de414732",
+          "requested_by": "65d2e998-abc6-50fe-8e10-32978320812f",
+          "requested_at": "2026-11-22T00:00:00Z",
+          "returned": null,
+          "approval": null,
+          "run_by": null,
+          "report": null,
+          "verification": null,
+          "target_result": "target_not_approved"
+        }
+      ],
+      "plan_change": null,
+      "allowed_actions": []
+    }
+  },
+  "act_on_recovery_drill": {
+    "module": "M14",
+    "request": {
+      "action": "request"
+    },
+    "response_status": 200,
+    "response": {
+      "drill_id": "be63f06f-9fb8-5673-8f4c-3e1e66e58dad",
+      "version": 1,
+      "action": "request",
+      "status": "review"
+    }
+  },
   "ingest_decision_event": {
     "module": "M05",
     "request": {

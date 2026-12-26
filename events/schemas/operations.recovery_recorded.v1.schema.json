@@ -93,14 +93,18 @@
           "enum": [
             "signature",
             "delivery",
-            "refund"
+            "refund",
+            "payment"
           ]
         },
         "action": {
           "type": "string",
           "enum": [
             "query_original",
-            "handoff"
+            "handoff",
+            "propose_plan",
+            "approve_plan",
+            "close"
           ]
         },
         "state": {

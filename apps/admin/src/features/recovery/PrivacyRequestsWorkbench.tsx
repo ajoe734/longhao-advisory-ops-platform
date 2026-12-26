@@ -1,10 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { StatePanel, confirmImpact } from "../../shell/states";
 import { RecoveryProblem } from "./api";
+import { CaseQueue } from "./CaseQueue";
 import { accessLost, time } from "./view";
 import {
-  categories, command, getPrivacy, isRequestId, kinds, missingLabels, operations, purposes, reasons,
-  results, retention, sendPrivacy, stages, type Action, type Command, type Input, type PrivacyView,
+  categories, command, getPrivacy, isRequestId, kinds, missingLabels, operations, origins, purposes, reasons,
+  results, retention, sendPrivacy, stages, type Action, type Command, type Input, type PrivacyRow, type PrivacyView,
 } from "./privacyApi";
 
 const labels: Record<Action, string> = {
@@ -72,6 +73,7 @@ export function PrivacyRequestsWorkbench({ fetcher, roles, onBack }: {
   const [problem, setProblem] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState<"read" | "send">();
+  const [revision, setRevision] = useState(0);
   const active = useRef<AbortController | null>(null);
   const field = useRef<HTMLInputElement>(null);
   const back = useRef<HTMLButtonElement>(null);
@@ -108,6 +110,7 @@ export function PrivacyRequestsWorkbench({ fetcher, roles, onBack }: {
       if (receipt && (fresh.version < receipt.version ||
         (fresh.version === receipt.version && fresh.status !== receipt.status))) throw new Error("STALE_PRIVACY_READ");
       setView(fresh);
+      setRevision(value => value + 1);
       if (receipt) {
         outstanding.delete(uid);
         setNotice(receipt.replayed ? "已核對原命令回執，以下為目前原案。" : "已記錄操作，請核對原案與回執。");
@@ -211,7 +214,13 @@ export function PrivacyRequestsWorkbench({ fetcher, roles, onBack }: {
             <button type="button" onClick={() => void submit({ action: "receive" })}>受理原案</button>}
           {[...outstanding.keys()].filter(uid => uid !== id).map((uid, index) =>
             <button type="button" key={uid} disabled={!!busy} onClick={() => query(uid)}>查詢待核對原筆 {index + 1}</button>)}
-          <p>目前僅有單案介面提案。請使用來源提供的識別碼，勿輸入個資。期限依核定政策，尚未提供。</p>
+          <p>僅供合成資料查證，勿輸入個資。期限依核定政策，尚未提供。</p>
+          <CaseQueue<PrivacyRow> fetcher={fetcher} path="privacy-requests" title="個資請求清單" selected={id}
+            revision={revision} disabled={!!busy} id={row => row.request_id}
+            choose={row => { if (row.status === "new") reset(row.request_id); else query(row.request_id); }}
+            label={row => kinds[row.kind] + " · " + (row.status === "new" ? "待受理" : stages[row.status])}
+            detail={row => <>{origins[row.origin]} · 原受理 {time(row.received_at)}
+              {row.missing.length > 0 && " · 待補 " + row.missing.map(code => missingLabels[code]).join("、")}</>} />
         </form>
         <div className="work-items">
           {busy === "read" && <StatePanel kind="loading" title="查詢個資原案" />}
