@@ -503,11 +503,13 @@ def test_compliance_reviewer_resumes_with_the_digest_they_read_themselves(http, 
 def test_composed_revoked_grant_cannot_be_replaced_by_a_header(client, monkeypatch):
     issuer = client.app.state.runtime.base_authenticator
     marker = "Bearer synthetic-compliance-supervisor"
-    monkeypatch.setitem(issuer._principals, marker, replace(issuer._principals[marker], scopes=frozenset()))
     result = signed_ingest(client, catalog_snapshot(str(uuid4()), source_version=1), "resume-source")
     assert result.status_code == 202
     record = result.json()
-    headers = {"Authorization": "Bearer synthetic-compliance-supervisor", "X-Scopes": SCOPE}
+    principal = issuer._principals[marker]
+    assert SCOPE in issuer.catalog_scopes(principal)
+    monkeypatch.delitem(issuer._catalog_grants, principal)
+    headers = {"Authorization": marker, "X-Scopes": SCOPE}
     read = client.get(url(record["id"], "resume-readiness"), params=query(record), headers=headers)
     assert (read.status_code, read.json().get("code")) == (403, "forbidden")
     body = {

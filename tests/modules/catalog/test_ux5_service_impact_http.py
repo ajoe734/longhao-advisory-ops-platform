@@ -92,12 +92,13 @@ def test_http_rechecks_known_then_expired_and_distinguishes_empty(catalog, http)
 def test_composed_issuer_without_scope_rejects_header(client, monkeypatch):
     issuer = client.app.state.runtime.base_authenticator
     marker = "Bearer synthetic-research-supervisor"
-    monkeypatch.setitem(issuer._principals, marker, replace(issuer._principals[marker], scopes=frozenset()))
     result = signed_ingest(client, catalog_snapshot(str(uuid4()), source_version=1), "impact-source")
     assert result.status_code == 202
     record = result.json()
+    assert client.get(path(record), params=query(record), headers={"Authorization": marker}).status_code == 200
+    monkeypatch.delitem(issuer._catalog_grants, issuer._principals[marker])
     response = client.get(path(record), params=query(record), headers={
-        "Authorization": "Bearer synthetic-research-supervisor",
+        "Authorization": marker,
         "X-Scopes": "catalog:service_impact:read",
     })
     assert response.status_code == 403
