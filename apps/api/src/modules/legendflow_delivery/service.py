@@ -759,23 +759,53 @@ class LegendflowDeliveryService:
         if body["revalidate_entitlement"] is not True or body["revalidate_content_expiry"] is not True:
             raise ValidationError("redrive must request both revalidations", field_name="revalidate_entitlement")
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
-
-        def preflight(state: StoreState) -> Delivery | None:
-            if (context.tenant_id, *command) in state.idempotency:
-                return None
-            job = state.jobs.get((context.tenant_id, dead_letter_id))
-            if (job and job.version == expected_version and job.status == "dead_letter"
-                    and job.dead_letter_event_id == expected_event_id):
-                return state.deliveries.get((context.tenant_id, job.message_id))
-            return None
-
+        tenant = context.tenant_id
         command = (context.actor_id, "redrive_delivery_event", idempotency_key)
-        candidate = self.repository.read(preflight, scope=Scope(context.tenant_id, "redrive", command))
-        deadline = self._entitled_until(candidate, now) if candidate and candidate.expires_at > now else None
+
+        def preflight(state: StoreState) -> tuple[Delivery, PublicationSnapshot] | None:
+            if not _KEY_RE.fullmatch(idempotency_key) or (tenant, *command) in state.idempotency:
+                return None
+            job = state.jobs.get((tenant, dead_letter_id))
+            if (not job or job.version != expected_version or job.status != "dead_letter"
+                    or job.dead_letter_event_id != expected_event_id):
+                return None
+            message = state.deliveries[tenant, job.message_id]
+            projection = state.publications.get((tenant, message.publication_id))
+            now = self._clock()
+            if (message.status != "failed" or message.expires_at <= now
+                    or not projection or projection.state != "published" or self._report_revoked(state, tenant, projection)
+                    or self._entitlement_denial(state, tenant, message.customer_id, message.entitlement_id, now)):
+                return None
+            return message, self._publication_snapshot(projection)
+
+        # Keep live port calls outside the tenant write lock. A report lookup can
+        # outlast a grant or race a withdrawal, receipt or competing redrive.
+        original, snapshot = self.repository.read(preflight, scope=Scope(tenant, "redrive", command)) or (None, None)
+        deadline = None
+        readable = False
+        if original and snapshot:
+            try:
+                deadline = self._entitled_until(original, self._clock())
+                if deadline is not None:
+                    readable = (
+                        snapshot.publication_id == original.publication_id
+                        and snapshot.report_version_id == original.rendered_asset_id
+                        and snapshot.body_sha256 == original.rendered_sha256
+                        and snapshot.valid_until > self._clock()
+                        and self.publications.get(tenant, original.publication_id) == snapshot
+                        and self.publications.report_readable(
+                            tenant, original.publication_id, original.customer_id, original.entitlement_id, self._clock(),
+                        ) is True
+                    )
+                    if readable:
+                        current = self._entitled_until(original, self._clock())
+                        deadline = min(deadline, current) if current is not None else None
+                        readable = self.publications.get(tenant, original.publication_id) == snapshot
+            except (DomainError, LookupError, AttributeError, TypeError, ValueError, OSError, RuntimeError):
+                readable = False
 
         def mutate(state: StoreState) -> _Outcome:
-            job = state.jobs.get((context.tenant_id, dead_letter_id))
+            job = state.jobs.get((tenant, dead_letter_id))
             if job is None:
                 raise NotFoundError("dead letter job was not found")
             self._cas(job.version, expected_version)
@@ -785,30 +815,34 @@ class LegendflowDeliveryService:
             if job.dead_letter_event_id != expected_event_id:
                 error = ConflictError("expected_event_id does not match the dead-lettered event", code="expected_event_id_mismatch")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
-            message = state.deliveries[(context.tenant_id, job.message_id)]
+            message = state.deliveries[tenant, job.message_id]
             checked_at = self._clock()
             if message.expires_at <= checked_at:
                 error = ConflictError("message content has expired and cannot be redriven", code="content_expired_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
-            projection = state.publications.get((context.tenant_id, message.publication_id))
-            if (deadline is None or deadline <= checked_at or candidate != message
-                    or self._entitlement_denial(state, context.tenant_id, message.customer_id, message.entitlement_id, checked_at)
-                    or not projection or projection.state != "published"
-                    or self._report_revoked(state, context.tenant_id, projection)):
-                error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
-                return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
             if message.status != "failed":
                 raise ConflictError("only definitively failed messages may be retried", code="delivery_not_failed")
+            projection = state.publications.get((tenant, message.publication_id))
+            if (deadline is None or deadline <= checked_at or original != message
+                    or self._entitlement_denial(state, tenant, message.customer_id, message.entitlement_id, checked_at)
+                    or not projection or projection.state != "published"
+                    or self._report_revoked(state, tenant, projection)):
+                error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
+                return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
+            if (not readable or projection.valid_until <= checked_at
+                    or self._publication_snapshot(projection) != snapshot):
+                error = ConflictError("original report is not readable", code="report_not_readable")
+                return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
             job.status = "retry"
-            job.next_attempt_at = now
+            job.next_attempt_at = checked_at
             job.lease_owner = None
             job.lease_until = None
             job.redrive_reason = reason_code
             job.redriven_by = approved_by
             job.version += 1
-            job.updated_at = now
+            job.updated_at = checked_at
             return _Outcome(
-                {"receipt_id": new_id(), "event_id": expected_event_id, "status": "accepted", "received_at": wire_time(now), "correlation_id": correlation_id},
+                {"receipt_id": new_id(), "event_id": expected_event_id, "status": "accepted", "received_at": wire_time(checked_at), "correlation_id": correlation_id},
                 202, "dispatch_job", job.id, job.version,
             )
 

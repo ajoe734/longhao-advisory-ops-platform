@@ -72,7 +72,7 @@ def _work(service):
 def _assert_denied(seed, job, before, response, code):
     service = seed.service("M09", "service")
     assert response.status_code == 409 and response.json()["code"] == code
-    audit, = _m09_audits(seed, correlation_id=response.headers["X-Correlation-Id"])
+    audit, = _m09_audits(seed, correlation_id=response.json()["correlation_id"])
     assert (audit.action, audit.result, audit.reason_code) == ("redrive_delivery_event", "denied", code)
     assert (audit.aggregate_id, audit.aggregate_version) == (job.id, job.version)
     assert _work(service) == before
