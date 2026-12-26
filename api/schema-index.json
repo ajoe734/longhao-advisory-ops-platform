@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 513,
+  "schema_count": 514,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -315,6 +315,7 @@
     "PayoutAckRequest",
     "PayoutBatch",
     "PayoutBatchRequest",
+    "PeopleAccessRule",
     "PeopleChange",
     "PeopleChangeDecision",
     "PeopleChangeRequest",

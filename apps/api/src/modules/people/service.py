@@ -22,6 +22,7 @@ from .policy import (
 from .repository import Projection, Result
 
 SELF_REPORTS = {"trade_declaration", "conflict_disclosure"}
+SENSITIVE_DISCLOSURES = SELF_REPORTS | {"clear_conflict"}
 REVIEWER = "research_supervisor"
 SIGNABLE = {"ready_to_sign", "signature_pending"}
 IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -127,7 +128,14 @@ class PeopleService:
         policy = self._policy(tenant)
         state = self._role_state(projection, tenant, staff_id, now)
         result = self._staff_summary(projection, tenant, staff_id, now, state=state)
-        events = [row.project() for row in self._staff_changes(projection, staff_id)]
+        all_changes = self._staff_changes(projection, staff_id)
+        can_view_disclosures = staff_id == actor or bool(roles & COMPLIANCE)
+        if can_view_disclosures:
+            events = [row.project() for row in all_changes]
+            redacted = False
+        else:
+            events = [row.project() for row in all_changes if row.kind not in SENSITIVE_DISCLOSURES]
+            redacted = len(events) < len(all_changes)
         actions = []
         if roles & HR_MAKERS:
             actions.extend(kind for kind in FIELDS if kind not in SELF_REPORTS | ACCESS_KINDS | {"clear_conflict"})
@@ -139,10 +147,17 @@ class PeopleService:
             actions.append("clear_conflict")
         if staff_id == actor:
             actions.extend(sorted(SELF_REPORTS))
-        return Result({"staff": result, "history": events, "allowed_changes": sorted(actions),
-                       "policy": policy.project(include_rules=bool(roles & HR_MAKERS)),
-                       "effective_access": [change.id for change in state.effective_access],
-                       "can_review": bool(roles & CHECKERS)}, result["revision"])
+            actions.append("training")
+        body = {
+            "staff": result, "history": events, "allowed_changes": sorted(set(actions)),
+            "policy": policy.project(include_rules=bool(roles & HR_MAKERS)),
+            "effective_access": [change.id for change in state.effective_access],
+            "can_review": bool(roles & CHECKERS),
+        }
+        if redacted:
+            body["disclosures_redacted"] = True
+            body["active_conflict_count"] = len(self._active_conflicts(all_changes, tenant, now))
+        return Result(body, result["revision"])
 
     def request_change(self, principal: Principal, staff_id: str, body: dict, expected: int | None, key: str) -> Result:
         tenant, actor = self._staff_actor(principal)
@@ -155,8 +170,12 @@ class PeopleService:
 
         def authorize(projection: Projection, now: datetime):
             roles = self._staff_roles(principal, projection, now)
-            permitted = (staff_id == actor if kind in SELF_REPORTS else roles & COMPLIANCE if kind == "clear_conflict"
-                         else roles & HR_MAKERS)
+            permitted = (
+                staff_id == actor if kind in SELF_REPORTS
+                else (staff_id == actor or bool(roles & HR_MAKERS)) if kind == "training"
+                else bool(roles & COMPLIANCE) if kind == "clear_conflict"
+                else bool(roles & HR_MAKERS)
+            )
             if not permitted:
                 raise PlatformError(403, "PEOPLE_CHANGE_DENIED", "目前身分無權提出該異動。")
 
@@ -192,6 +211,7 @@ class PeopleService:
                 raise invalid("即時聲明不可指定為未來生效")
             if kind == "delegate" and details["delegator_id"] == staff_id:
                 raise invalid("代理人及被代理人須不同")
+            self._enforce_sod(projection, tenant, staff_id, kind, details, policy, now)
             next_revision = summary["revision"] + 1
             resource = Change(str(uuid4()), tenant, staff_id, actor, kind, effective, details, reason, evidence, now,
                               policy_version=policy.version, proposed_revision=next_revision)
@@ -440,6 +460,8 @@ class PeopleService:
         if change.kind in ACCESS_KINDS:
             if not self._current_scope(change, now) or (reports is not None and details["resource_id"] not in reports):
                 raise PlatformError(409, "PEOPLE_POLICY_CHANGED", "政策或資源範圍已變更，請退回重提。")
+        self._enforce_sod(projection, change.tenant, change.staff_id, change.kind, details,
+                          self._policy(change.tenant), now)
         if change.kind == "delegate" and not self._can_delegate(projection, change, now):
             raise PlatformError(409, "PEOPLE_DELEGATOR_UNAUTHORIZED", "被代理人的職權、定期複核或有效期限不足。")
         if change.kind == "clear_conflict":
@@ -524,9 +546,20 @@ class PeopleService:
                 state.delegations[change.id] = change
             elif change.kind == "revoke":
                 role = payload["role"]
-                state.roles.discard(role)
-                state.grants = {key: item for key, item in state.grants.items() if item.details["role"] != role}
-                state.delegations = {key: item for key, item in state.delegations.items() if item.details["role"] != role}
+                target_resource = payload.get("resource_id")
+                if target_resource is not None:
+                    state.grants = {
+                        key: item for key, item in state.grants.items()
+                        if not (item.details["role"] == role and item.details.get("resource_id") == target_resource)
+                    }
+                    state.delegations = {
+                        key: item for key, item in state.delegations.items()
+                        if not (item.details["role"] == role and item.details.get("resource_id") == target_resource)
+                    }
+                else:
+                    state.roles.discard(role)
+                    state.grants = {key: item for key, item in state.grants.items() if item.details["role"] != role}
+                    state.delegations = {key: item for key, item in state.delegations.items() if item.details["role"] != role}
             elif change.kind == "review":
                 state.reviewed_until = timestamp(payload["review_due_at"], "review_due_at")
 
@@ -573,6 +606,41 @@ class PeopleService:
             for candidate in events
         )
 
+    def _enforce_sod(
+        self, projection: Projection, tenant: str, staff_id: str, kind: str, details: dict,
+        policy: AccessPolicy, now: datetime,
+    ) -> None:
+        if not policy.mutually_exclusive_roles:
+            return
+        if kind in {"hire", "transfer"}:
+            candidate = set(details["roles"])
+        elif kind in ACCESS_KINDS:
+            state = self._role_state(projection, tenant, staff_id, now)
+            candidate = (
+                state.roles
+                | {item.details["role"] for item in (*state.grants.values(), *state.delegations.values())}
+                | {details["role"]}
+            )
+        else:
+            return
+        if policy.sod_conflict(candidate):
+            raise PlatformError(409, "PEOPLE_SOD_CONFLICT", "職務組合違反授權政策的職責分離規則。")
+
+    def _active_conflicts(self, events: list[Change], tenant: str, now: datetime) -> list[Change]:
+        by_id = {change.id: change for change in events if change.tenant == tenant and change.kind in SELF_REPORTS}
+        cleared = {
+            disclosure_id
+            for change in events
+            if change.tenant == tenant and change.kind == "clear_conflict"
+            and change.state == "approved" and self._effective_at(change) <= now
+            and (disclosure_id := change.details["disclosure_id"]) in by_id
+            and self._disclosure_resolved(events, by_id[disclosure_id], now)
+        }
+        return [
+            change for change in by_id.values()
+            if change.id not in cleared and change.effective_at <= now and change.details.get("instruments")
+        ]
+
     def _signing_denial(
         self, projection: Projection, tenant, actor, resource, instruments, credential_id, purpose, classification, now,
         *, check_assignment=True, authority: StaffState | None = None,
@@ -584,17 +652,8 @@ class PeopleService:
         if blocked:
             return blocked
         events = self._staff_changes(projection, actor)
-        by_id = {change.id: change for change in events if change.tenant == tenant and change.kind in SELF_REPORTS}
-        cleared = {
-            disclosure_id
-            for change in events
-            if change.tenant == tenant and change.kind == "clear_conflict"
-            and change.state == "approved" and self._effective_at(change) <= now
-            and (disclosure_id := change.details["disclosure_id"]) in by_id
-            and self._disclosure_resolved(events, by_id[disclosure_id], now)
-        }
-        if any(change.id not in cleared and change.effective_at <= now
-               and set(instruments) & set(change.details["instruments"]) for change in by_id.values()):
+        if any(set(instruments) & set(change.details["instruments"])
+               for change in self._active_conflicts(events, tenant, now)):
             return "PEOPLE_INSTRUMENT_CONFLICT"
         work = projection.work.get(resource)
         if work and actor in work.recusals:
@@ -646,9 +705,18 @@ class PeopleService:
                     now, check_assignment=False,
                 )
             ]
+        assignee_block = (
+            self._signing_denial(
+                projection, tenant, work.assignee, row.version_id, row.instruments,
+                None, PURPOSE, CLASSIFICATION, now, check_assignment=False,
+            )
+            if supervisor and work.assignee is not None and row.status in SIGNABLE
+            else None
+        )
         return {"tenant_id": tenant, "report_version_id": row.version_id, "title": row.title, "instruments": list(row.instruments),
                 "revision": work.revision, "assignee_id": work.assignee, "state": row.status,
-                "expires_at": wire(row.expires_at), "signing_block": blocked, "allowed_actions": actions, "eligible_assignees": eligible,
+                "expires_at": wire(row.expires_at), "signing_block": blocked, "assignee_signing_block": assignee_block,
+                "allowed_actions": actions, "eligible_assignees": eligible,
                 "history": work.history if supervisor else [event for event in work.history if self._in_event(event, actor)]}
 
     @staticmethod
