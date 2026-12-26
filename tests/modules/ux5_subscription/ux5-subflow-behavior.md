@@ -385,7 +385,7 @@ S04.1、S04.2 與承接命令讀同一個 M02 適合度關卡。S04.2 不會顯�
 | 只評估第一項，或只評估第二項 | 一致，**但會承接** | **不符合**，strict xfail 兩例 |
 
 - **不符合的三例**屬 `UX5-MATCH` 退回項 R2 與「從未評估仍可承接」，由 PR #588（`868db241`）修正，本卡不重複修改。修正前，兩項服務的申辦只要最近一次評估適合就能承接。本卡販售的方案都只含一項服務，不受影響。
-- **與 PR #588 合併時須處理**：兩邊都改 `synthetic_projections.py` 的 `project_suitability_gate`，會有衝突。單獨採用 #588 的版本時，原案改版後的舊評估會重新生效：改選新方案後，只要有人評估任一其他服務，S04.2 就顯示前版的「適合」。解法是逐服務計算時略過改版前的評估（M01 `_assessed_before_revision`）。以暫時探針載入 #588 的兩個函式實測：上表六例都符合，但改版案例失敗；加上述處理後，六例、改版與遲到評估案例共 12 項全部通過。探針未提交。後合併的一方應移除三個 `needs_match` 標記，並確認 `b_e01_assessing_another_service_*` 仍通過。
+- **與 PR #588 合併時須處理**：兩邊都改 `synthetic_projections.py` 的 `project_suitability_gate`，會有衝突。單獨採用 #588 的版本時，原案改版後的舊評估會重新生效：改選新方案後，只要有人評估任一其他服務，S04.2 就顯示前版的「適合」。解法是逐服務計算時略過改版前的評估（M01 `_assessed_before_revision`）。以暫時探針載入 #588 的兩個函式實測：上表六例都符合，但改版案例失敗；加上述處理後，六例、改版與遲到評估案例共 12 項全部通過。探針未提交。#588 尚未推送的後續修正 `b04424f6` 依讀碼已不會因評估其他服務而觸發這個問題，但仍會把改版前的評估算進去，所以合併時要保留本分支「M01 未採用的評估不改關卡」的判斷，並略過改版前的評估；這一版沒有實測。後合併的一方應移除三個 `needs_match` 標記，並確認 `b_e01_assessing_another_service_*` 仍通過。
 - **測試**：P `b_the_decision_sheet_agrees_with_acceptance_for_two_services`、`b_e01_assessing_another_service_does_not_bring_back_the_earlier_assessment`；D `a case whose suitability is *`。暫時讓 S04.2 忽略適合度時，D 的兩案都失敗。
 
 ### 8.5 契約變更
@@ -509,6 +509,20 @@ M01 套件的兩項失敗：
 | `pytest tests/modules/kyc_suitability` | 34 passed |
 | `pytest tests/modules/refund` | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
 | `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py qa/test_synthetic_world.py qa/test_event_ordering.py` | 123 passed |
+
+**送審前，本機**：`f21e23428fee73b9380eb09ccfaa6e2c09f5f819`，已合併 `origin/dev@998b0ce5`，其後只改本文件。以 `PYTHONPATH=.:apps/api/src` 執行。同版託管 CI 由送審後的 PR 觸發。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| `pytest tests/modules/ux5_subscription` | 0 | 63 passed、3 xfailed（屬 `UX5-MATCH`，8.4.4） |
+| `pytest tests/modules/customer_identity_application` | 0 | 291 passed |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest tests/modules/kyc_suitability` | 0 | 34 passed |
+| `pytest tests/modules/refund` | 0 | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
+| 上表 `qa` 八個檔案 | 0 | 123 passed |
+| `node --test apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 0 | 58 passed、2 skipped（1440×900 與 1280×800 需真實 Chrome，不算通過，由託管 CI 執行） |
+| `validate_contracts.py`、`validate_docs.py`、`validate_sql.py`、`check_contract_generator_parity.py`、`tsc -b` | 0 | 通過 |
+| `check_public_repository.py` | **1** | 只有一項：未追蹤的本機 `apps/admin/node_modules` 連結，不在提交內。以託管 CI 結果為準 |
 
 ### 8.7 尚未完成
 
