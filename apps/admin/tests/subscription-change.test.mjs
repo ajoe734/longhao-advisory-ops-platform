@@ -939,6 +939,7 @@ for (const [kind, operation, digest] of [
   receipt = original;
   await check();
   await ui.waitFor("已核對原操作回執");
+  assert.equal(ui.document.activeElement.getAttribute("role"), "status");
   assert.doesNotMatch(drawer(ui), /結果尚未確認/);
   assert.ok(!JSON.stringify(ui.window.sessionStorage).includes(key));
   assert.equal(ui.button("確認變更").disabled, true);

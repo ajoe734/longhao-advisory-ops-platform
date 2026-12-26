@@ -87,7 +87,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
         if (pathname === "/admin/") return request_.fulfill({ contentType: "text/html", body: readFileSync(new URL("index.html", dist), "utf8") });
         if (pathname.startsWith("/admin/")) return request_.fulfill({ path: fileURLToPath(new URL(pathname.slice("/admin/".length), dist)) });
         if (request.method() === "POST") {
-          posts.push({ pathname, body: request.postDataJSON() });
+          posts.push({ pathname, body: request.postDataJSON(), key: request.headers()["idempotency-key"] });
           return request_.abort("connectionreset");
         }
         if (pathname === `/api/v1/customers/${customerId}/entitlements` && !rightsAvailable()) {
@@ -225,6 +225,41 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await drawer.getByText("結果尚未確認", { exact: false }).waitFor();
     assert.ok(await drawer.getByRole("button", { name: "接續目前期間" }).isDisabled());
     assert.equal(change.posts.length, 1);
+
+    // The server has now located the lost write. Only an explicit lookup with
+    // the original key gets a receipt. Digests are M02 canonical_hash results.
+    const [original] = change.posts;
+    const when = original.body.effective_at;
+    const lookup = [];
+    await change.page.route("**/api/v1/contracts/" + contractId, route => {
+      const headers = route.request().headers();
+      lookup.push([route.request().method(), headers["x-contract-change-operation"], headers["x-contract-change-key"]]);
+      return route.fulfill({ headers: { ETag: '"3"' }, json: {
+        ...contract, version: 3, state: "terminated", terminated_at: when, termination_effective_at: when,
+        termination_requested_at: original.body.requested_at, allowed_actions: [],
+        services: contract.services.map(row => ({ ...row, status: "revoked" })),
+        change_receipt: { operation: "terminate_contract", key: original.key, actor_id: uid(91), contract_version: 3,
+          request_sha256: exact ? "90e201b015e65c6a033c76ae93fd04b02d82e0642cd69b19629f45d875c1e954"
+            : "481cbf56cc4b694bbbc1484e2457d697fc25cdb023fbec9635cd07b80a48186e" },
+      } });
+    });
+    await change.page.route("**/api/v1/subscriptions/applications/" + appId, route => route.fulfill({ json: {
+      ...unavailable, contract_state: "terminated", termination_effective_at: when,
+      refund: exact ? null : { state: "review_pending", id: null, confirmed_at: null },
+    } }));
+    await change.page.route("**/api/v1/customers/" + customerId + "/entitlements", route => route.fulfill({ json: {
+      next_cursor: null, as_of: when, items: [{ ...entitlement(31, contractId, "MODEL_SIGNAL"), state: "revoked" },
+        entitlement(32, otherId, "RESEARCH_ACCESS")],
+    } }));
+    await drawer.getByRole("button", { name: "查詢原筆" }).press("Enter");
+    await drawer.getByText(/已核對原操作回執，終止通知已登記/).waitFor();
+    assert.deepEqual(lookup, [["GET", "terminate_contract", original.key]]);
+    await drawer.getByText(exact ? /無退款案件/ : /退款待查，不影響終止日期/).waitFor();
+    await drawer.getByRole("listitem").filter({ hasText: /MODEL_SIGNAL・已失效/ }).waitFor();
+    await drawer.getByRole("listitem").filter({ hasText: otherId }).waitFor();
+    assert.equal(change.posts.length, 1);
+    await drawerFits(drawer);
+    await check(change.page, "S04.3-recovered");
     assert.deepEqual(failures, []);
   });
 }

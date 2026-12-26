@@ -1,6 +1,6 @@
 import { confirmImpact, StatePanel } from "../shell/states";
 // UI-01..UI-10: customers, applications, contracts, KYC/suitability, AML (M01-M04).
-import { useLayoutEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, ReceiptContext, RegistrationQueue, RegistrationReviewPanel, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
@@ -495,6 +495,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
   const [error, setError] = useState<string | null>(null);
   const session = useMemo<{ live: boolean; lookup?: ChangeLookup }>(() => ({ live: false }), [api, id, actor]);
   const [recovered, setRecovered] = useState<ChangeOperation>();
+  const recoveryStatus = useRef<HTMLParagraphElement>(null);
   useLayoutEffect(() => {
     session.live = true;
     return () => { session.live = false; };
@@ -514,6 +515,10 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
     { kind: "loading" }, [session],
   );
   const currentContract = contract.kind === "ready" ? contract.value : null;
+  useLayoutEffect(() => {
+    // The original query button disappears after verification.
+    if (recovered && currentContract) recoveryStatus.current?.focus();
+  }, [recovered, currentContract]);
   const [entitlements, reloadEntitlements] = useViewState<M02View<Entitlement[]>>(
     async () => {
       if (!currentContract) return { kind: "loading" };
@@ -666,7 +671,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       {hold?.kind === "blocked" && <p role="alert">無法核對原操作，請由原操作人查明，勿重送。</p>}
       {hold?.kind === "changed" && <p role="alert">契約已修改，請重新載入並比較後再決定。</p>}
       {hold?.kind === "confirmed" && <p role="status">已收到操作回執，請重新載入新版契約。</p>}
-      {recovered && !hold && currentContract && <p role="status">已核對原操作回執，{recovered === "terminate_contract"
+      {recovered && !hold && currentContract && <p ref={recoveryStatus} tabIndex={-1} role="status">已核對原操作回執，{recovered === "terminate_contract"
         ? "終止通知已登記，請核對生效時間與退款狀態。" : "續約已登記，請核對新期間。"}</p>}
       {contract.kind === "ready" ? <ContractChangePanel key={contract.value.version} contract={contract.value}
         entitlements={entitlements} onReloadEntitlements={reloadEntitlements}
