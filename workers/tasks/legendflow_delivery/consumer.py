@@ -207,11 +207,16 @@ class M09EventConsumer:
             return "contract_termination_recorded"
 
         if event_type == "entitlement.changed":
+            previous = state.entitlements.get((tenant_id, payload["entitlement_id"]))
             state.entitlements[(tenant_id, payload["entitlement_id"])] = EntitlementProjection(
                 tenant_id=tenant_id, entitlement_id=payload["entitlement_id"], customer_id=payload["customer_id"],
                 contract_id=payload["contract_id"], state=payload["state"], decision_id=payload["decision_id"],
                 valid_until=self._time(payload["valid_until"]), updated_at=utc_now(),
             )
+            if (previous and previous.state == "suspended" and payload["state"] == "active"
+                    and previous.customer_id == payload["customer_id"] and previous.contract_id == payload["contract_id"]):
+                self.service.resume_held(state, tenant_id, payload["entitlement_id"],
+                                         envelope["correlation_id"], envelope["event_id"])
             return "entitlement_projection_updated"
 
         if event_type == "report.signature_revoked":
@@ -233,6 +238,9 @@ class M09EventConsumer:
             # instead of leaving them visible as pending/queued until the
             # worker next leases them.
             cancelled = self.service.cancel_queued_deliveries(state, tenant_id, payload["publication_id"], "publication_withdrawn")
+            if payload["notify_recipients"] is True:
+                self.service.queue_notices(state, projection, envelope["correlation_id"], envelope["event_id"])
+                return f"publication_marked_withdrawn:cancelled={cancelled}:notify"
             return f"publication_marked_withdrawn:cancelled={cancelled}"
 
         if event_type == "publication.corrected":
@@ -247,6 +255,8 @@ class M09EventConsumer:
             # replacement was dispatched before or after this event arrives.
             state.correction_links[(tenant_id, payload["replacement_publication_id"])] = payload["publication_id"]
             linked = self.service.link_correction_deliveries(state, tenant_id, payload["publication_id"], payload["replacement_publication_id"])
+            self.service.cancel_queued_deliveries(state, tenant_id, payload["publication_id"], "publication_corrected")
+            self.service.queue_notices(state, projection, envelope["correlation_id"], envelope["event_id"])
             return f"publication_marked_corrected:linked={linked}"
 
         if event_type == "crm.suppression_changed":
@@ -276,6 +286,9 @@ class M09EventConsumer:
             raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
         if set(envelope["payload"]) != payload_fields:
             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
+        if (aggregate_type in {"publication", "entitlement"}
+                and envelope["aggregate_id"] != envelope["payload"][aggregate_type + "_id"]):
+            raise ValidationError("event aggregate does not match payload", code="event_scope_mismatch")
         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
 
