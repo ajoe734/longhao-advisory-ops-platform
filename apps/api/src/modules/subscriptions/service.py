@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+import re
 from threading import RLock
 from typing import Protocol
 
@@ -723,9 +724,23 @@ class Subscriptions:
 
     @staticmethod
     def _matches_receipt(record: Selection, receipt: dict | None, active: tuple[str, ...], portfolios: tuple[str, ...]) -> bool:
-        return bool(active and receipt and receipt.get("application_id") == record.application_id
-                    and receipt.get("entitlement_ids") == list(active) and receipt.get("portfolio_refs") == list(portfolios)
-                    and receipt.get("receipt_ref") and receipt.get("received_at") and receipt.get("adapter"))
+        # The receipt is returned verbatim to the member. Validate the closed
+        # SubscriptionLegendFlowReceipt shape before it can establish availability.
+        if not active or not isinstance(receipt, dict) or receipt.keys() != {
+            "application_id", "entitlement_ids", "portfolio_refs", "adapter", "receipt_ref", "received_at",
+        }:
+            return False
+        ref, at = receipt["receipt_ref"], receipt["received_at"]
+        if (receipt["application_id"] != record.application_id or receipt["entitlement_ids"] != list(active)
+                or receipt["portfolio_refs"] != list(portfolios) or receipt["adapter"] != "synthetic"
+                or not isinstance(ref, str) or not ref.strip() or len(ref) > 160
+                or not isinstance(at, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", at)):
+            return False
+        try:
+            datetime.fromisoformat(at)
+        except ValueError:
+            return False
+        return True
 
     def _period_sync(self, record: Selection, active: tuple[str, ...]) -> dict:
         """Progress, automatic polling and operator recovery resolve the exact same command."""
