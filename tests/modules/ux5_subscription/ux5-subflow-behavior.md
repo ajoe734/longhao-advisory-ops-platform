@@ -677,3 +677,26 @@ Antigravity2 於 2026-12-26 依複核申請 `24324b9bf95b43f6b5ec87f6b2dd75a0` �
 `api/openapi.yaml` 的 `TerminationRequest` 五欄、M02 路由、權限、事件和 SQL 未變。M02 的 `plugin.py` 把合成來源的 `customer_id` 與內容 SHA-256 傳入 `FakeEvidenceStore`。本地的終止通知格式為 `purpose=contract_termination`、`contract_id`、`requested_at`、`effective_at`、`reason_code`、`refund_evaluation_required`。時間按 `wire_time` 正規化，摘要依 `canonical_hash`，用途與新購同意分開。來源必須屬於同租戶及契約上的客戶。受理時在 M02 記憶體保存證據 ID 及摘要，排程依已核對的條件生效。正式網站原件格式、儲存對應及供應商契約測試仍未確認，沒有新增正式 migration 或宣告 PG 通過。
 
 `git grep -n -E '/termination|terminate_contract\(' -- '*.py' '*.tsx' '*.ts' '*.mjs'` 盤點到 M02 controller 及管理端 `FetchM02Api`。已更新 `tests/modules/contracts_entitlements/{termination,test_uat}.py`、`tests/modules/ux5_subscription/test_ux5_subflow_behavior.py`、`tests/modules/refund/test_ux5_refund_subflow_behavior.py` 和 `tests/modules/customer_identity_application/test_ux5_followup_gap_fix.py`。獨立的 M14 退款申請用途未變。
+
+### 10.4 需 Supervisor 協調的跨模組測試
+
+`ce257095` 上，以下七個指定案例退出 1，7 failed。分析模組的 `expiry_history.exercise` 直接將無客戶、無摘要的文件交給 M02，觸發 `ValidationError`。其餘六個透過 HTTP 送出只有一般內容或無歸屬的合成文件，無法作為指定契約的通知。七檔都尚未列入本卡 `write_scopes`，已依 §0.7 透過 `ai-status.sh progress` 逐檔提出。未更動這些檔案，也未加入舊格式例外。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short \
+  'tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py::test_gap_f_e04_refusing_renewal_can_only_be_filed_as_immediate_termination' \
+  'tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py::test_m02_expiry_history[False-False]' \
+  'tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py::test_uc08_d_e01_terminated_member_access_denied_while_staff_retains_evidence' \
+  'tests/modules/matching/test_ux5_matching_subflow_behavior.py::test_c_n01_a_terminated_contract_cannot_be_continued' \
+  'tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py::test_uc09_c_e02_consent_cannot_restart_a_terminated_service_but_a_new_contract_can' \
+  'tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py::test_c_e03_refund_and_termination_only_add_an_adjustment' \
+  'tests/modules/service_cases/test_ux5_service_subflow_behavior.py::test_d_e03_termination_takes_effect_while_the_refund_is_still_unknown'
+```
+
+對照 `git archive bf405c5f` 的隔離副本，上列前兩項退出 1（1 passed、1 failed）。分析原先通過。機會診斷在基線已因第 541 行期待立即終止而失敗，當時實際仍為 `effective`。它是[舊缺口 F-E04 的重現](../../diagnostics/ux5-opportunity-subflow-exceptions.md)，這次在第 537 行就因無效文件回 422。應將這一項轉成到期日前仍有效、到期後停止的回歸，保留取消自動續訂功能的原缺口，不得把未來日期改成立即生效。其餘五項在基線另行執行，退出 0，5 passed。合計六項由通過轉為失敗。
+
+範圍更新後，HTTP 案例可沿用 `tests/modules/contracts_entitlements/termination.py` 的 `termination_request`，傳入該客戶、契約以及同一組受理條件。分析案例按 `test_uat_m02_012_termination_preserves_contract_and_signature_evidence` 設定正確歸屬與摘要。需回歸上述入口的所有使用者，包括交付的三個案例、歸屬的兩個案例及分析的參數組。測試僅限此 operations-platform 內的合成資料。
+
+`ce257095` 的 `python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_contract_generator_parity.py` 均退出 0。271 個操作、500 個 schema、69 個事件契約，493 正例及 510 反例。SQL 僅檢查 14 檔 2819 條語法，未執行資料庫遷移或 RLS。
+
+在 `1c547fbb0b62feda5c7defea1096c61ed937af02` 的乾淨本地 clone 執行 `python3 scripts/validate_docs.py` 和 `python3 scripts/check_public_repository.py` 各退出 0，涵蓋 14 模組、237 個驗收案例與 2437 個檔案。隔離工作樹原有的 `apps/admin/node_modules` 外部依賴連結未納入提交。
