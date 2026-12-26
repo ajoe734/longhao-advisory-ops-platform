@@ -1,0 +1,72 @@
+"""UC-21-G local ports. A drill reads a pinned batch and never reaches a provider."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, Protocol
+from uuid import UUID
+
+from longhao_platform.types import Principal
+
+
+@dataclass(frozen=True)
+class RecoveryPoint:
+    """One backup batch. A successful backup job is not evidence that it restores."""
+    tenant_id: UUID
+    point_id: UUID
+    label: str
+    datasets: tuple[str, ...]
+    batch_sha256: str
+    taken_at: datetime
+    synthetic: bool
+
+
+@dataclass(frozen=True)
+class Check:
+    code: str
+    passed: bool
+    expected: str
+    actual: str
+
+
+@dataclass(frozen=True)
+class Report:
+    """The original result of one isolated attempt. It is read again, never run again."""
+    tenant_id: UUID
+    drill_id: UUID
+    attempt: int
+    point_id: UUID
+    batch_sha256: str
+    started_at: datetime
+    finished_at: datetime
+    checks: tuple[Check, ...]
+    # Work that the batch shows as unfinished. It stays blocked until its original result is known.
+    blocked_actions: int
+    external_effects: int
+    synthetic: bool
+
+
+@dataclass(frozen=True)
+class Targets:
+    """Approved recovery targets. None from the port means OPS-01 has not approved any."""
+    policy_version: str
+    recovery_time_seconds: int
+    recovery_point_seconds: int
+
+
+class DrillAccess(Protocol):
+    def allowed(self, actor: Principal, drill_id: UUID, action: str) -> bool:
+        """Current duty for this drill and action."""
+        ...
+
+
+class DrillSource(Protocol):
+    def points(self, tenant_id: UUID) -> tuple[RecoveryPoint, ...]: ...
+
+    def targets(self, tenant_id: UUID) -> Targets | None: ...
+
+    def run(self, tenant_id: UUID, drill_id: UUID, attempt: int, point: RecoveryPoint) -> None:
+        """Restore into isolation once for this attempt. A repeated call has no effect."""
+        ...
+
+    def report(self, tenant_id: UUID, drill_id: UUID, attempt: int) -> Report | None: ...
