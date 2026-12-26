@@ -26,6 +26,14 @@ PR #603，分支 `codex2/ux5-audit`。共同基底 `bbf3943ec4b0f4f7c337aa195a81
 | operational_acceptance_sha | 尚無 merge SHA | 缺 |
 | ux_v5_acceptance_report | 1440×900 繁中實機、權限與未知結果恢復原件 | 缺。VM 禁止起服務、瀏覽器及 Compose。 |
 
+### 033c0cef 的 hosted 結果與後續修正
+
+[Run 51949214801 attempt 1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51949214801/attempts/1) 已結束，SHA `033c0cef745964887ba3485aa10ca7f94a0d4202`。六個 jobs 四個成功、兩個失敗。此處更新上表的 PG16 待驗事項，後續提交尚無同版 hosted 結果。
+
+- 已下載 `pg16-module-storage-51949214801-1`，核對 version.txt 的 PostgreSQL 16.16 與 audit.xml 的 81 pass、0 skipped、0 failures、0 errors。含 #1 跨租戶資產、#6 報告後再發的 `test_postgres_restart_and_transactions`，以及 #13 `test_postgres_return_revise_scope_gap_access_and_amendment`。未對既有環境執行資料遷移。
+- [contracts-and-documentation](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51949214801/job/160617106019) 稽核模組 329 pass、3 fail。兩案假設未授權可鎖定部分母體，一案假設有未結缺失就不能使用期中報告操作。d3c08b01 補獨立核准和完整母體，保留越權、未授權、最終報告提前結案的拒絕斷言。首次重跑 2 pass、1 fail，原因是預期清單漏列合成失敗事件。於 `9a6908de5e80cf190b723ef0517e7ab43c3ca5ce` 執行 `PYTHONPATH=apps/api/src:. python3 -m pytest -q --tb=short tests/modules/audit/test_ux5_evidence_isolation.py tests/modules/audit/test_ux5_subflow_behavior.py -k 'restricted_sibling or uc20_b_n01 or uc20_b_e02'`，3 pass、29 deselected、exit 0。尚待完整重跑。
+- [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51949214801/job/160617105763) 的 `ux5-uat-51949214801-1/audit/audit.json` 三寬度都在 create timeout。S20.1 的 `tests/e2e/ux5_uat/audit.mjs:174–185` 未填寫或斷言新增送核欄位。離線 1149 pass、1 fail、35 errors，`tests/e2e/ux5_uat/test_audit.py:47–52` 建立舊資料後核准得到 409，連帶 `test_runner.py::test_all_selected_share_member_fixture` 失敗。待 Supervisor 協調兩個探針檔案與主管導覽權限。保留正式送核條件。
+
 ### 本輪可重跑命令與實際結果
 
 在根目錄執行，`T=tests/modules/audit`，`export PYTHONPATH=apps/api/src:.`。各批結果有重疊，不加總。抽樣參數、風險門檻、改善期限與申報日程仍為 TBD。
