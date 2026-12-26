@@ -7,8 +7,9 @@ ux5-subflow-behavior.md. Dates are examples of what an applicant might declare. 
 deadline or retention period of the company is assumed, and nothing contacts a real channel.
 """
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -20,14 +21,14 @@ from modules.compliance.service import (
 )
 from modules.compliance.usage_review import CLOSE, ESCALATE, FILE, RECHECK, TAKEDOWN, VERIFY
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, problem, read, schemas, target, use, write,
+    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, platform, problem, read, schemas, target, use, write,
 )
 from tests.modules.compliance.material_fixtures import draft
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_postgres_recovery import counts, lookup
 from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, facts, page, stopped
 from tests.modules.compliance.test_ux5_usage_review_http import (
-    BOTH, OUTSIDER, PLACEMENT, ROUTES, application, mounted, site,
+    BOTH, OUTSIDER, PLACEMENT, ROUTES, Site, application, mounted, site,
 )
 from tests.modules.compliance.test_ux5_usage_review_postgres import cluster
 
@@ -824,6 +825,70 @@ def step(site, name, review, body, actor):
 
 def places(case):
     return {item["placement_ref"]: item for item in case["targets"]}
+
+
+def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(platform, monkeypatch):
+    client, runtime = platform
+    channel = runtime.compliance_usage_source
+    desk = Site(client, channel)
+    view, row = submitted(desk, purpose="event", channel="event")
+    approved = approve(desk, view, row)
+    at = stamp(datetime.now(timezone.utc))
+    session = {"held_at": at, "ended_at": at, "attendees": 2, "consent_refs": [], "consent_evidence_asset_id": None,
+               "speakers": [{"name": "合成講者", "qualification_ref": "synthetic", "qualification_valid_until": None}]}
+    used_view, sent = usage(desk, approved, row, activity=session, cost_twd_cents=900, opportunities=0, conversions=0)
+    uid = view["id"]
+    path = f"/materials/{uid}/usage-review"
+    [actual] = used_view["uses"]
+    withdrawn, _ = withdraw(desk, used_view)
+    review = desk.review(uid)
+    [case] = review["deviations"]
+    review, _ = step(desk, FILE, review, {"subject_id": case["id"], "requirement": "required",
+                                         "basis": "合成逐案判斷", "receipt_asset_id": None}, REVIEWER)
+    review, transfer = step(desk, ESCALATE, review, {"case_id": case["id"], "reason": "合成缺回執"}, REVIEWER)
+    escalation = review["deviations"][0]["escalation"]
+    assert escalation["incident_ref"] is None and "expense" not in review["uses"][0]
+    assert review["version"] == withdrawn["version"] + 2
+
+    def declare(body, actor="platform-admin"):
+        return client.post("/internal/platform/world/compliance-channel", json=body,
+                           headers={"Authorization": f"Bearer synthetic-{actor}"}).status_code
+
+    incident = dict(kind="incident_accepted", material_id=uid, escalation_id=escalation["id"], incident_id=str(uuid4()))
+    allocation = dict(kind="activity_expense", material_id=uid, use_id=actual["id"], source_ref=actual["source_ref"],
+                      voucher_id=str(uuid4()), allocation_version=2, amount_twd_cents=750)
+    for body in (incident, allocation):
+        assert declare(body, MARKETING) == 403
+        assert declare({**body, "material_id": str(uuid4())}) == 201
+    assert desk.review(uid) == review
+    assert declare(incident) == declare(allocation) == 201
+    assert declare({**incident, "incident_id": str(uuid4())}) == 409
+    assert declare({**allocation, "allocation_version": 1}) == 409
+    with effects(desk, 0):
+        shown = desk.review(uid)
+        assert shown["version"] == review["version"] and shown["new_use_blocked"]
+        [opened] = shown["deviations"]
+        assert opened["state"] == "open" and opened["escalation"]["incident_ref"] == incident["incident_id"]
+        assert shown["uses"][0]["cost_twd_cents"] == 900
+        assert shown["uses"][0]["expense"] == {key: allocation[key] for key in (
+            "voucher_id", "allocation_version", "amount_twd_cents")}
+        assert read(client, path, "other-tenant").status_code == 404
+    original(desk, USE, uid, *sent)
+    original(desk, ESCALATE, uid, *transfer)
+    # A broken projection cannot turn a different tenant's spending into ours.
+    expense = channel.activity_expense(TENANT, UUID(uid), UUID(actual["id"]))
+    accepted = channel.accepted_incident(TENANT, UUID(uid), UUID(escalation["id"]))
+    for name, record in (
+        ("activity_expense", replace(expense, tenant_id=uuid4())),
+        ("activity_expense", replace(expense, source_ref="another-source")),
+        ("activity_expense", replace(expense, use_id=uuid4())),
+        ("accepted_incident", replace(accepted, escalation_id=uuid4())),
+        ("accepted_incident", replace(accepted, accepted_at=NOW - timedelta(days=1))),
+    ):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(channel, name, lambda *args: record)
+            problem(read(client, path), 503, "COMPLIANCE_HANDOFF_UNAVAILABLE")
+    assert desk.review(uid) == shown
 
 
 def statuses(case):
