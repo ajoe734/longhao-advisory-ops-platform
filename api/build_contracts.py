@@ -1039,7 +1039,7 @@ PEOPLE_FIELDS = {
     'qualification':obj({'credential_id':U,'valid_until':T}),
     'training':obj({'course_code':string(maxlen=80),'valid_until':T}),
     'grant':obj(PEOPLE_SCOPE,['role','purpose','classification','valid_until']),
-    'revoke':obj({'role':PEOPLE_ROLE}),
+    'revoke':obj({'role':PEOPLE_ROLE,'resource_id':nullable(U)},['role']),
     'delegate':obj({**PEOPLE_SCOPE,'delegator_id':U},['role','delegator_id','purpose','classification','valid_until']),
     'review':obj({'review_due_at':T}),
     'trade_declaration':obj({'period':PEOPLE_MONTH,'instruments':arr(PEOPLE_SYMBOL,0,100)}),
@@ -1049,7 +1049,13 @@ PEOPLE_FIELDS = {
 S['PeopleChangeRequest']={'oneOf':[obj({'kind':enum(kind),'details':details,'effective_at':T,'reason':PEOPLE_REASON,'evidence_id':U})
     for kind,details in PEOPLE_FIELDS.items()]}
 add('PeopleChangeDecision',{'decision':enum('approve','return'),'reason':PEOPLE_REASON})
-add('PeoplePolicy',{'status':enum('TBD'),'mode':enum('synthetic'),'version':string(maxlen=80),'pending_company_decisions':arr(string(maxlen=160),0,20)})
+add('PeopleAccessRule',{'role':PEOPLE_ROLE,'purpose':string(maxlen=80),
+    'classification':enum('internal','customer_confidential','research_confidential','aml_restricted'),
+    'resource':string(maxlen=80),'max_seconds':POS,'delegable':B})
+add('PeoplePolicy',{'status':enum('TBD'),'mode':enum('synthetic'),'version':string(maxlen=80),
+    'pending_company_decisions':arr(string(maxlen=160),0,20),
+    'access_rules':arr(ref('PeopleAccessRule'),0,200)},
+    ['status','mode','version','pending_company_decisions'])
 add('PeopleStaff',{'staff_id':U,'name':string(maxlen=160),'employment':enum('active','departed','unknown'),
     'roles':arr(string(maxlen=80),0,100),'revision':POS,'qualification_required':B,'review_due_at':nullable(T)})
 add('PeopleStaffList',{'items':arr(ref('PeopleStaff'),0,10000),'policy':ref('PeoplePolicy')})
@@ -1058,7 +1064,9 @@ add('PeopleChange',{'id':U,'staff_id':U,'kind':enum(*PEOPLE_FIELDS),'revision':P
     'details':{'anyOf':list(PEOPLE_FIELDS.values())},'reason':PEOPLE_REASON,'evidence_id':U,
     'decision_reason':nullable(PEOPLE_REASON),'policy_version':string(maxlen=80)})
 add('PeopleStaffDetail',{'staff':ref('PeopleStaff'),'history':arr(ref('PeopleChange'),0,10000),'policy':ref('PeoplePolicy'),
-    'allowed_changes':arr(enum(*PEOPLE_FIELDS),0,12),'can_review':B})
+    'allowed_changes':arr(enum(*PEOPLE_FIELDS),0,12),'can_review':B,
+    'effective_access':arr(U,0,10000),'active_conflict_count':{'type':'integer','minimum':0},'disclosures_redacted':B},
+    ['staff','history','policy','allowed_changes','can_review'])
 S['PeopleWorkCommand']={'oneOf':[
     obj({'action':enum('recuse'),'reason':PEOPLE_REASON,'evidence_id':U}),
     obj({'action':enum('assign'),'assignee_id':U,'reason':PEOPLE_REASON,'evidence_id':U}),
@@ -1067,7 +1075,8 @@ add('PeopleWorkAction',{'action':enum('recuse','assign'),'actor_id':U,'at':T,'re
     'previous_assignee_id':nullable(U),'assignee_id':nullable(U),'revision':POS})
 add('PeopleWorkItem',{'tenant_id':U,'report_version_id':U,'title':string(maxlen=300),'instruments':arr(string(maxlen=160),0,100),
     'revision':POS,'assignee_id':nullable(U),'state':enum('draft','in_review','changes_requested','ready_to_sign','signature_pending','signed','superseded','withdrawn','expired'),'expires_at':T,
-    'signing_block':nullable(string(maxlen=100)),'allowed_actions':arr(enum('recuse','assign'),0,2),
+    'signing_block':nullable(string(maxlen=100)),'assignee_signing_block':nullable(string(maxlen=100)),
+    'allowed_actions':arr(enum('recuse','assign'),0,2),
     'eligible_assignees':arr(obj({'staff_id':U,'name':string(maxlen=160)}),0,10000),'history':arr(ref('PeopleWorkAction'),0,10000)})
 add('PeopleWorkList',{'items':arr(ref('PeopleWorkItem'),0,10000),'policy':ref('PeoplePolicy')})
 # UX4-FINANCE uses the existing M14 command and M12 adjustment authority.

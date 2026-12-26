@@ -4,6 +4,12 @@
 
 ## Codex2 接手 PR #603（2026-12-26）
 
+### 再同步 PR #606 後的交審版本
+
+`c7779eefb8cb9dcdbdda4a3e22e0a6a7def58f40` 推送時，dev 已前進至 `bbf3943ec4b0f4f7c337aa195a81c73bf6b945a2`，PR #603 再次衝突。正常合併兩親後用 `python3 api/build_contracts.py` 重建 api/openapi.yaml、api/schema-index.json。索引逐鍵聯集 536 schemas，288 operations、70 events、288 fixtures。稽核模組未改。此版的 SHA、重跑結果及 PG16 JUnit 以 PR #603 同版 run 與任務 handoff 為準。下表保留同步前的實跑紀錄，兩項合併後驗收仍待補。
+
+### PR #606 合入前
+
 本輪實測 `5f8d355bb6dc6f8ab51d4852e4f4920791ac7de4`，父提交依序為 dev `2e94ae10e62dfd48aa2bf3ff6a0bf4be040c53d3` 與原候選 `7e00e76dfa7506de698007a0ff9729284c32ec64`。接手分支 `codex2/ux5-audit` 與原 PR 分支 `antigravity/ux5-audit` 同步同一候選。實測後僅補本文件。以下 §1、§2 的差異及修復清單延續適用，稽核模組、前端及模組測試與原候選相同。G5a 歸檔復原提交 `742c77fdb0cdc4c518d04253c1bcda75318d4c86` 仍在歷史中。原始歸檔本輪未找到，未發現另一份未提交稽核修改。
 
 | 項目 | 實測與重現方式 | 仍待驗證 |
