@@ -17,6 +17,7 @@ from modules.contracts_entitlements.domain import (
     new_id,
     wire_time,
 )
+from workers.tasks.contracts_entitlements.tasks import DueStartWorker
 
 from conftest import (
     APPLICATION_A,
@@ -269,6 +270,42 @@ def test_renewal_window_at_expiry_precedes_worker_and_cannot_be_suspended(m02, r
                                     expected_version=row["version"], idempotency_key="suspend-expired")
     stored = m02["repository"].snapshot().entitlements[TENANT, row["id"]]
     assert stored.status == "active" and stored.version == row["version"]
+
+
+@pytest.mark.parametrize("on_hold", [False, True])
+def test_renewal_window_worker_ends_first_period_even_without_next_payment(m02, renewed_monthly_contract, on_hold):
+    service = m02["service"]
+    repository = m02["repository"]
+    worker = DueStartWorker(repository, service)
+    first, renewal = service.get_contract(operator_ctx(), renewed_monthly_contract).data["services"]
+    active, = service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR, state_filter="active").data["items"]
+    if on_hold:
+        evidence = new_id()
+        m02["evidence"].add(TENANT, evidence)
+        service.suspend_entitlement(supervisor_ctx(), active["id"], {"reason_code": "hold", "evidence_ref": evidence},
+                                    expected_version=active["version"], idempotency_key="hold-before-end")
+    m02["clock"].advance(days=30, microseconds=-1)
+    assert worker.run_once().processed == 0
+    m02["clock"].advance(microseconds=1)
+    assert worker.run_once().processed == 1
+    assert worker.run_once().processed == 0
+    state = repository.snapshot()
+    assert state.entitlements[TENANT, active["id"]].status == "expired"
+    assert all(row.status != "active" for row in state.entitlements.values())
+    assert [(e.aggregate_id, e.payload["ended_at"]) for e in state.outbox.values()
+            if e.event_type == "contract.service_ended"] == [(first["contract_service_id"], first["service_period_end"])]
+
+    # The unpaid period must also close if the next run is late. Neither one may be sold as active.
+    m02["clock"].advance(days=31)
+    assert worker.run_once().processed == 1
+    assert worker.run_once().processed == 0
+    state = repository.snapshot()
+    assert {row.status for row in state.entitlements.values()} == {"expired"}
+    assert [(e.aggregate_id, e.payload["ended_at"]) for e in state.outbox.values()
+            if e.event_type == "contract.service_ended"] == [
+        (first["contract_service_id"], first["service_period_end"]),
+        (renewal["contract_service_id"], renewal["service_period_end"]),
+    ]
 
 
 def test_renewal_window_delayed_evaluation_and_termination_keep_one_end_per_service(m02, renewed_monthly_contract):
