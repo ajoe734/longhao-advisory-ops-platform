@@ -904,3 +904,32 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
   assert.equal(calls[1].init.headers["If-Match"], '"2"');
   assert.deepEqual(JSON.parse(calls[1].init.body), {evidence_id:"stop-1"});
 });
+
+test("S13.1 clears costs on fetcher change and locks unknown writes through remount", async t => {
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const source = { id, scope:"session", version:2, operation:"submit_service_plan", summary:"送審" };
+  let writes = 0;
+  const fetcher = async (_, init) => {
+    if (init.method === "POST") { writes++; throw Error("timeout"); }
+    return Response.json({plan_id:id, number:1, version:2, digest:head.digest, status:"draft", history:[],
+      terms:{name:"私有成本"}}, {headers:{ETag:'"2"'}});
+  };
+  const render = f => act(async () => root.render(f ? createElement(compiled.ServicePlanWorkbench,{source,fetcher:f}) : null));
+  const click = () => act(async () => main.querySelector("button").click());
+  window.confirm = () => true;
+  await render(fetcher);
+  await click();
+  assert.match(main.textContent,/私有成本/);
+  await render(async () => problem(403,"PLAN_ACCESS_DENIED"));
+  assert.doesNotMatch(main.textContent,/私有成本/);
+  await render(fetcher);
+  await click();
+  await act(async () => { const b = main.querySelectorAll("button")[1]; b.click(); b.click(); });
+  await render(null);
+  await render(fetcher);
+  await click();
+  assert.equal(writes,1);
+  assert.doesNotMatch(main.textContent,/送方案核准/);
+});

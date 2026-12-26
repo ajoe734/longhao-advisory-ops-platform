@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useEffectEvent, useState } from "react";
+import { Fragment, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { assessmentView } from "./assessmentView";
 
@@ -9,7 +9,7 @@ type Reply = { kind: "restricted" | "denied" | "failed" | "unknown" }
 // identityScope binds tenant, principal and session. Rotate revision on access or snapshot change.
 export type AssessmentHost = Scope & {
   allowed: boolean;
-  save?: (scope: Scope, choice: "trial" | "proposal" | "original", key: string) => Promise<number>;
+  save?: (scope: Scope, choice: "trial" | "proposal" | "original", key: string, version: number) => Promise<number>;
   read: (scope: Scope, signal: AbortSignal) => Promise<Reply>;
 };
 
@@ -57,6 +57,10 @@ const denied = <StatePanel kind="denied" reference="S13.2" />;
 function Request({ caseId, identityScope, revision, read, save }: AssessmentHost) {
   const [state, setState] = useState<State>("loading");
   const [attempt, retry] = useState(0);
+  const submitting = useRef(false);
+  const [receipt, report] = useState<{version: number; key: string; message: string}>();
+  const [choice, select] = useState<"trial" | "proposal" | "original">("trial");
+  const group = useId();
   const readCurrent = useEffectEvent(read);
   useEffect(() => {
     const controller = new AbortController();
@@ -81,33 +85,40 @@ function Request({ caseId, identityScope, revision, read, save }: AssessmentHost
   if (state === "unknown") return <p role="status">內部價值評估來源未知，無可用試算。</p>;
   if (state === "failed") return <StatePanel kind="failed" reference="S13.2"
     title="內部價值評估載入失敗" retry={() => retry(n => n + 1)} />;
-  return <><Details {...state} />
-    {state.savedChoice && <p>已保存版本 {state.savedVersion} · {state.savedChoice}</p>}
-    {save && <SaveTrial save={save} scope={{caseId, identityScope, revision}} />}
-    {save && <button type="button" onClick={() => retry(n => n + 1)}>重查評估原件</button>}
-  </>;
-}
-
-function SaveTrial({ save, scope }: { save: NonNullable<AssessmentHost["save"]>; scope: Scope }) {
-  const [choice, select] = useState<"trial" | "proposal" | "original">("trial");
-  const [message, report] = useState("");
-  const [key] = useState(() => crypto.randomUUID());
+  const version = state.savedVersion;
+  const locked = receipt && version !== undefined && version <= receipt.version;
   async function submit() {
-    report("保存中");
+    if (!save || version === undefined || locked || submitting.current) return;
+    submitting.current = true;
+    const key = crypto.randomUUID();
+    report({key, version, message: "保存中"});
     try {
-      const version = await save(scope, choice, key);
-      report("已保存內部試算 · 版本 " + version);
-    } catch {
-      report("無法確認保存結果，請查原件與版本。");
+      const result = await save({caseId, identityScope, revision}, choice, key, version);
+      report({key, version, message: "已保存內部試算 · 版本 " + result});
+    } catch (error) {
+      const status = (error as {status?: number} | null)?.status;
+      if (status === 401 || status === 403 || status === 404) setState("denied");
+      else report({key, version, message: status === 412 ? "版本已更新，請重查並比較原件。"
+        : status === 409 ? "保存條件衝突，請核對原件。"
+        : "無法確認保存結果，請查原件與版本，勿重送。"});
+    } finally {
+      submitting.current = false;
     }
   }
-  return <section className="panel"><fieldset disabled={!!message}>
-    <legend>保存本次假設與選擇</legend>
-    {(["trial", "original", "proposal"] as const).map(item =>
-      <label key={item}><input type="radio" checked={item === choice} onChange={() => select(item)} />
-        {{trial:"僅試算", original:"保留原方案", proposal:"提案"}[item]}</label>)}
-    <button type="button" onClick={submit}>保存試算</button>
-  </fieldset><p role="status">{message}</p></section>;
+  return <><Details {...state} />
+    {state.savedChoice && <p>已保存版本 {version} · {state.savedChoice}</p>}
+    {save && version !== undefined && <>
+      <section className="panel"><fieldset disabled={!!locked}>
+        <legend>保存本次假設與選擇</legend>
+        {(["trial", "original", "proposal"] as const).map(item =>
+          <label key={item}><input type="radio" name={group} checked={item === choice} onChange={() => select(item)} />
+            {{trial:"僅試算", original:"保留原方案", proposal:"提案"}[item]}</label>)}
+        <button type="button" onClick={submit}>保存試算</button>
+      </fieldset>{locked && <p role="status">{receipt.message}</p>}</section>
+      <button type="button" disabled={receipt?.message === "保存中"}
+        onClick={() => retry(n => n + 1)}>重查評估原件</button>
+    </>}
+  </>;
 }
 
 export function ValueAssessmentPanel(host: AssessmentHost) {

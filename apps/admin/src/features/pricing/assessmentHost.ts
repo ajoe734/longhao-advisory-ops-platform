@@ -71,17 +71,18 @@ export function createAssessmentHostRead(fetcher: typeof fetch): Read {
   };
 }
 
-export function createAssessmentSave(fetcher: typeof fetch, version: number): NonNullable<AssessmentHost["save"]> {
-  return async (scope, choice, key) => {
+export function createAssessmentSave(fetcher: typeof fetch): NonNullable<AssessmentHost["save"]> {
+  return async (scope, choice, key, version) => {
     if (!validId(scope.caseId) || !Number.isInteger(version) || version < 0) throw Error("invalid assessment");
     const response = await fetcher(`/api/v1/pricing/opportunities/${scope.caseId}/assessment`, {
       method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { "If-Match": `"${scope.revision}"`, "Idempotency-Key": key, "Content-Type": "application/json" },
       body: JSON.stringify({ choice, version: String(version) }),
     });
-    if (!response.ok) throw Error("assessment unavailable");
+    if (!response.ok) throw Object.assign(Error("assessment unavailable"), {status: response.status});
     const result = await response.json();
-    if (result.version !== version + 1 || result.choice !== choice) throw Error("invalid assessment receipt");
+    if (response.status !== 200 || !["true", "false"].includes(response.headers.get("Idempotency-Replayed") ?? "")
+      || result.version !== version + 1 || result.choice !== choice) throw Error("invalid assessment receipt");
     return result.version;
   };
 }

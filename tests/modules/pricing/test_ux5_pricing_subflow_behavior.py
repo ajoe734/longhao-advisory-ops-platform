@@ -944,3 +944,28 @@ def test_review_invalid_rights(case):
     assert case.create().status_code == 503
     with pytest.raises(ValueError):
         replace(case.originals.binding, cleared_refusals=set())
+
+
+def test_review_other_refusal_blocks_preview_and_application(case):
+    case.approved()
+    binding = case.originals.binding
+    other = Case(case.host, case.originals, case.customer, case.contract)
+    other.assign(OTHER_SALES, str(uuid4()))
+    ok(other.create(OTHER_SALES), 201)
+    ok(other.review())
+    evidence = str(uuid4())
+    ok(other.receipt("rejected", evidence=evidence))
+    case.originals.binding = binding
+    assert case.preview().status_code == 409
+    ok(case.receipt("accepted"))
+    assert not case.accepted()
+    case.originals.binding = replace(binding, cleared_refusals=frozenset({evidence}))
+    assert case.accepted()
+
+
+def test_review_plan_source_outage(case, monkeypatch):
+    def unavailable(*args):
+        raise ValueError("source failure")
+    monkeypatch.setattr(case.originals, "content", unavailable)
+    url = "/pricing/plans/" + str(uuid4()) + "/create_service_plan"
+    assert case.send(SALES, "POST", url, {"terms_ref": "draft"}, version=0).status_code == 503

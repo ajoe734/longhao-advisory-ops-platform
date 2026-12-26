@@ -255,3 +255,20 @@ def test_reads_leave_quote_contract_payment_and_commands_unchanged(
         assert records() == before
         command.assert_not_called()
         quote.assert_not_called()
+
+
+def test_restricted_policy_rechecks_issuer_and_hides_from_non_owner(client, issuer, authority, source):
+    from datetime import UTC, datetime
+    from modules.pricing.assessment_service import DisclosurePolicy
+
+    policy = DisclosurePolicy(version=1, approved=True, effective_from=datetime(2020, 1, 1, tzinfo=UTC),
+                              valid_until=datetime(2100, 1, 1, tzinfo=UTC))
+    source.snapshot = replace(SNAPSHOT, evidence=replace(EVIDENCE, purpose="other"))
+    authority.grant = replace(GRANT, disclosure_policy=policy)
+    source.on_load = lambda: issuer._principals.update({HEADERS["Authorization"]: replace(SALES, enabled=False)})
+    reject(client, 403, "ASSESSMENT_ACCESS_DENIED")
+    supervisor = replace(SALES, actor_id=uuid4(), roles=frozenset({"sales_supervisor"}))
+    issuer._principals[HEADERS["Authorization"]] = supervisor
+    authority.grant = replace(authority.grant, principal=supervisor)
+    source.on_load = lambda: setattr(authority, "grant", replace(authority.grant, revision="read-8"))
+    reject(client, 404, "ASSESSMENT_NOT_FOUND")

@@ -438,7 +438,8 @@ def test_cannot_rebind_used_evidence_to_revision(service, path, sources, approve
     denied(409, service.execute, cmd, ADAPTER)
     sources.receipts["accept"] = replace(sources.receipts["accept"], quote_digest=digest, approval_id="new")
     denied(409, service.execute, cmd, ADAPTER)
-    assert counts(path) == (1, 5, 5, 5, 5)
+    assert counts(path) == (1, 5, 5, 6, 6)
+    assert service.details(CHECKER, QUOTE)[1]["clarifications"] == [{"version": 2, "evidence_id": "accept"}]
     assert service.accepted_for_application(OPS, QUOTE, expected_version=5) is None
 
 
