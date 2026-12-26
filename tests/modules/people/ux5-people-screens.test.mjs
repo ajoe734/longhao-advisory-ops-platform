@@ -1,0 +1,385 @@
+// Build apps/admin first. Tests S19.1, S19.2, S19.3, S21.1 modes, G5 UI guard,
+// negative authorization and unsent-draft protection against the shipped bundle.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+const admin = new URL("../../../apps/admin/", import.meta.url);
+const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
+const html = readFileSync(new URL("dist/index.html", admin), "utf8");
+const script = readFileSync(new URL("dist/" + html.match(/src="\/admin\/([^"]+)"/)[1], admin), "utf8");
+
+const id = (n) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const isoOffset = (days) => new Date(Date.now() + days * 86400 * 1000).toISOString();
+
+const hrMaker = {
+  key: "hr-maker", actor_id: id(1), actor_type: "human", group: "合成", label: "人資承辦",
+  roles: ["hr_operator"], authorization: "synthetic-hr-maker",
+};
+const complianceSupervisor = {
+  key: "comp-sup", actor_id: id(2), actor_type: "human", group: "合成", label: "法遵主管",
+  roles: ["compliance_supervisor"], authorization: "synthetic-comp-sup",
+};
+const complianceReviewer = {
+  key: "comp-rev", actor_id: id(3), actor_type: "human", group: "合成", label: "法遵審查",
+  roles: ["compliance_reviewer"], authorization: "synthetic-comp-rev",
+};
+const signerStaff = {
+  staff_id: id(10), name: "合成簽署分析師", employment: "active", roles: ["analyst_signer"],
+  revision: 4, qualification_required: true, review_due_at: isoOffset(30),
+};
+const roster = [hrMaker, complianceSupervisor, complianceReviewer];
+const basePolicy = {
+  status: "TBD", mode: "synthetic", version: "ux4-people-synthetic-v1",
+  pending_company_decisions: ["職務資格對照、訓練時數與有效期", "職責互斥表"],
+  access_rules: [{
+    role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
+    resource: "report_version", max_seconds: 30 * 86400, delegable: true,
+  }],
+};
+
+async function until(predicate) {
+  for (let i = 0; i < 150; i++) {
+    if (predicate()) return;
+    await delay(10);
+  }
+  assert.fail("Timed out waiting for: " + String(predicate));
+}
+
+function makeChange(overrides) {
+  return {
+    id: id(100), staff_id: signerStaff.staff_id, kind: "qualification", revision: 1,
+    state: "approved", maker_id: hrMaker.actor_id, checker_id: complianceSupervisor.actor_id,
+    effective_at: isoOffset(-5), proposed_at: isoOffset(-6), decided_at: isoOffset(-5),
+    details: { credential_id: id(200), valid_until: isoOffset(30) },
+    reason: "合成紀錄", evidence_id: id(300), decision_reason: "合成核准",
+    policy_version: basePolicy.version, ...overrides,
+  };
+}
+
+async function mount(t, {
+  identity = hrMaker,
+  mode = "",
+  staff = signerStaff,
+  history = [],
+  allowed_changes = ["qualification", "training", "delegate", "grant", "departure", "revoke"],
+  can_review = false,
+  effective_access = [],
+  staffStatus = 200,
+  staffError = null,
+  confirmResult = true,
+} = {}) {
+  const requests = [];
+  const posts = [];
+  const confirms = [];
+  const hash = mode ? `#/admin/access?mode=${mode}` : "#/admin/access";
+  const window = new JSDOM(html, {
+    url: `https://example.invalid/admin/?as=${identity.key}${hash}`,
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  }).window;
+  t.after(() => window.close());
+  window.confirm = (message) => {
+    confirms.push(message);
+    return confirmResult;
+  };
+  window.fetch = async (url, init = {}) => {
+    requests.push({ url, method: init.method ?? "GET" });
+    if (url === "/health/ready") return Response.json({ modules: [] });
+    if (url === "/internal/platform/dev-identities") {
+      return Response.json({ tenant_id: id(999), items: roster });
+    }
+    if (init.method === "POST") {
+      posts.push({ url, body: JSON.parse(init.body), headers: new Headers(init.headers) });
+      const decision = JSON.parse(init.body).decision;
+      const match = url.match(/\/changes\/([^/]+)\/decision$/);
+      const target = history.find((item) => item.id === match?.[1]) ?? history[0];
+      return Response.json({
+        ...target,
+        revision: target.revision + 1,
+        state: decision === "approve" ? "approved" : "returned",
+        checker_id: identity.actor_id,
+        decided_at: new Date().toISOString(),
+        decision_reason: JSON.parse(init.body).reason,
+      }, { status: 200, headers: { "Idempotency-Replayed": "false" } });
+    }
+    if (url === "/api/v1/people/staff") {
+      return Response.json({ items: [staff], policy: basePolicy });
+    }
+    if (url === `/api/v1/people/staff/${staff.staff_id}`) {
+      if (staffStatus !== 200) {
+        return Response.json(staffError ?? { code: "PEOPLE_SIGNING_UNAVAILABLE", detail: "簽署資格暫時無法確認" }, { status: staffStatus });
+      }
+      return Response.json({
+        staff, policy: basePolicy, history, allowed_changes, can_review, effective_access,
+      });
+    }
+    if (url === "/api/v1/people/work-items") {
+      return Response.json({ items: [], policy: basePolicy });
+    }
+    throw new Error("Unexpected URL: " + url);
+  };
+  window.eval(script);
+  const doc = window.document;
+  await until(() => doc.querySelector(".people-tabs") && (
+    doc.querySelector("[data-ux5-screen]") || doc.querySelector("[data-ux5-summary]")
+  ));
+  return { window, doc, requests, posts, confirms };
+}
+
+test("S19.1 renders valid, pending/future, expired and 503 source-outage states without leaking trades", async (t) => {
+  // 1. 有效
+  const valid = await mount(t, {
+    mode: "S19.1",
+    history: [
+      makeChange({ id: id(101) }),
+      makeChange({
+        id: id(102), kind: "trade_declaration", state: "requested", checker_id: null, decided_at: null,
+        details: { period: "2026-11", instruments: ["TWSE:2330"] },
+      }),
+    ],
+  });
+  const validPanel = valid.doc.querySelector('[data-ux5-screen="S19.1"]');
+  assert.equal(validPanel.getAttribute("data-specific-state"), "有效");
+  assert.match(validPanel.textContent, /有 1 筆未解除限制/);
+  assert.equal(validPanel.textContent.includes("TWSE:2330"), false);
+
+  // Action bar opens proposal form pre-selected to delegate
+  const delegateBtn = [...validPanel.querySelectorAll("button")].find((b) => b.textContent === "指定合格代理");
+  assert.equal(delegateBtn.disabled, false);
+  delegateBtn.click();
+  await until(() => valid.doc.querySelector(".panel.people-stack details[open] form select")?.value === "delegate");
+
+  // 2. 待核驗／未生效 (approved but future effective_at)
+  const pending = await mount(t, {
+    mode: "S19.1",
+    history: [makeChange({ id: id(103), effective_at: isoOffset(5), details: { credential_id: id(201), valid_until: isoOffset(30) } })],
+  });
+  assert.equal(pending.doc.querySelector('[data-ux5-screen="S19.1"]').getAttribute("data-specific-state"), "待核驗／未生效");
+  assert.match(pending.doc.querySelector('[data-ux5-screen="S19.1"]').textContent, /專業操作目前停用/);
+
+  // 3. 資格過期
+  const expired = await mount(t, {
+    mode: "S19.1",
+    history: [makeChange({ id: id(104), effective_at: isoOffset(-30), details: { credential_id: id(202), valid_until: isoOffset(-1) } })],
+  });
+  assert.equal(expired.doc.querySelector('[data-ux5-screen="S19.1"]').getAttribute("data-specific-state"), "資格過期");
+  assert.match(expired.doc.querySelector('[data-ux5-screen="S19.1"]').textContent, /補足核驗後重新授權/);
+
+  // 4. 核驗來源故障 (503)
+  const outage = await mount(t, { mode: "S19.1", staffStatus: 503 });
+  const outageEl = outage.doc.querySelector('[data-ux5-screen="S19.1"][data-specific-state="核驗來源故障"]');
+  assert.ok(outageEl);
+  assert.match(outageEl.textContent, /保留原證明並查核，不默認合格/);
+});
+
+test("S19.2 renders pending, insufficient proof, expired and valid training states with TBD notice", async (t) => {
+  const pending = await mount(t, { mode: "S19.2", history: [] });
+  assert.equal(pending.doc.querySelector('[data-ux5-screen="S19.2"]').getAttribute("data-specific-state"), "待完成");
+  assert.match(pending.doc.querySelector('[data-ux5-screen="S19.2"]').textContent, /TBD/);
+
+  const returned = await mount(t, {
+    mode: "S19.2",
+    history: [makeChange({
+      id: id(110), kind: "training", state: "returned", decision_reason: "缺少核實來源",
+      details: { course_code: "analyst_report", valid_until: isoOffset(30) },
+    })],
+  });
+  assert.equal(returned.doc.querySelector('[data-ux5-screen="S19.2"]').getAttribute("data-specific-state"), "證明不足");
+  assert.match(returned.doc.querySelector('[data-ux5-screen="S19.2"]').textContent, /原提交與退回理由均保留/);
+
+  const expired = await mount(t, {
+    mode: "S19.2",
+    history: [makeChange({
+      id: id(111), kind: "training", effective_at: isoOffset(-30),
+      details: { course_code: "analyst_report", valid_until: isoOffset(-1) },
+    })],
+  });
+  assert.equal(expired.doc.querySelector('[data-ux5-screen="S19.2"]').getAttribute("data-specific-state"), "到期未完成");
+
+  const valid = await mount(t, {
+    mode: "S19.2",
+    history: [makeChange({
+      id: id(112), kind: "training", effective_at: isoOffset(-5),
+      details: { course_code: "analyst_report", valid_until: isoOffset(30) },
+    })],
+  });
+  assert.equal(valid.doc.querySelector('[data-ux5-screen="S19.2"]').getAttribute("data-specific-state"), "已完成（有效）");
+});
+
+test("S19.3 masks personal trades for non-compliance HR and renders specific conflict states", async (t) => {
+  const tradeRow = makeChange({
+    id: id(120), kind: "trade_declaration", state: "requested", checker_id: null, decided_at: null,
+    details: { period: "2026-11", instruments: ["TWSE:2330"] },
+  });
+
+  // Non-compliance HR gets 無權限 and no trade details in S19.3
+  const deniedView = await mount(t, { mode: "S19.3", identity: hrMaker, history: [tradeRow] });
+  const deniedPanel = deniedView.doc.querySelector('[data-ux5-screen="S19.3"]');
+  assert.equal(deniedPanel.getAttribute("data-specific-state"), "無權限");
+  assert.ok(deniedPanel.querySelector('[data-state="denied"]'));
+  assert.equal(deniedView.doc.body.textContent.includes("TWSE:2330"), false);
+  assert.equal(deniedView.doc.body.textContent.includes("2026-11"), false);
+  assert.match(deniedView.doc.body.textContent, /已依權限隱藏個人交易明細/);
+
+  // Compliance sees 需迴避 when active conflict exists
+  const conflicted = await mount(t, { mode: "S19.3", identity: complianceSupervisor, history: [tradeRow], can_review: true });
+  assert.equal(conflicted.doc.querySelector('[data-ux5-screen="S19.3"]').getAttribute("data-specific-state"), "需迴避");
+  assert.match(conflicted.doc.body.textContent, /TWSE:2330/);
+
+  // Empty instruments requested trade declaration -> 待審
+  const waiting = await mount(t, {
+    mode: "S19.3", identity: complianceSupervisor, can_review: true,
+    history: [makeChange({
+      id: id(121), kind: "trade_declaration", state: "requested", checker_id: null, decided_at: null,
+      details: { period: "2026-11", instruments: [] },
+    })],
+  });
+  assert.equal(waiting.doc.querySelector('[data-ux5-screen="S19.3"]').getAttribute("data-specific-state"), "待審");
+
+  // Returned declaration without correction -> 資料矛盾／逾期
+  const returned = await mount(t, {
+    mode: "S19.3", identity: complianceSupervisor, can_review: true,
+    history: [makeChange({
+      id: id(122), kind: "trade_declaration", state: "returned",
+      details: { period: "2026-11", instruments: ["TWSE:2330"] },
+    })],
+  });
+  assert.equal(returned.doc.querySelector('[data-ux5-screen="S19.3"]').getAttribute("data-specific-state"), "資料矛盾／逾期");
+});
+
+test("G5 UI guard disables clear_conflict approval until disclosure is approved or corrected and approved", async (t) => {
+  const fillReason = (doc, form, text) => {
+    const input = form.elements.namedItem("reason");
+    const setter = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLInputElement.prototype, "value").set;
+    setter.call(input, text);
+    input.dispatchEvent(new doc.defaultView.Event("input", { bubbles: true }));
+  };
+
+  // Case 1: Original disclosure still requested -> approve disabled, return enabled
+  const reqOrig = makeChange({
+    id: id(130), kind: "conflict_disclosure", state: "requested", maker_id: signerStaff.staff_id,
+    checker_id: null, decided_at: null, details: { instruments: ["TWSE:2330"] },
+  });
+  const reqClear = makeChange({
+    id: id(131), kind: "clear_conflict", state: "requested", maker_id: complianceReviewer.actor_id,
+    checker_id: null, decided_at: null, details: { disclosure_id: reqOrig.id },
+  });
+  const c1 = await mount(t, {
+    mode: "S19.3", identity: complianceSupervisor, can_review: true, allowed_changes: [],
+    history: [reqOrig, reqClear],
+  });
+  const reqClearDetails = c1.doc.querySelector(`[data-change-id="${reqClear.id}"]`);
+  assert.match(reqClearDetails.textContent, /原申報尚未核定/);
+  assert.equal(reqClearDetails.querySelector('button[value="approve"]').disabled, true);
+  assert.equal(reqClearDetails.querySelector('button[value="return"]').disabled, false);
+  reqClearDetails.open = true;
+  fillReason(c1.doc, reqClearDetails.querySelector("form"), "退回過早解除");
+  reqClearDetails.querySelector("form").requestSubmit(reqClearDetails.querySelector('button[value="return"]'));
+  await until(() => c1.posts.length === 1);
+  assert.equal(c1.posts[0].body.decision, "return");
+
+  // Case 2: Original disclosure returned with NO subsequent correction -> approve disabled
+  const retOrig = makeChange({
+    id: id(132), kind: "trade_declaration", state: "returned", maker_id: signerStaff.staff_id,
+    proposed_at: "2026-12-20T01:00:00Z", decided_at: "2026-12-20T01:00:00Z",
+    details: { period: "2026-11", instruments: ["TWSE:2330"] },
+  });
+  const retClear = makeChange({
+    id: id(133), kind: "clear_conflict", state: "requested", maker_id: complianceReviewer.actor_id,
+    checker_id: null, decided_at: null, details: { disclosure_id: retOrig.id },
+  });
+  const c2 = await mount(t, {
+    mode: "S19.3", identity: complianceSupervisor, can_review: true, allowed_changes: [],
+    history: [retOrig, retClear],
+  });
+  const retClearDetails = c2.doc.querySelector(`[data-change-id="${retClear.id}"]`);
+  assert.match(retClearDetails.textContent, /尚未完成後續補正核定/);
+  assert.equal(retClearDetails.querySelector('button[value="approve"]').disabled, true);
+  assert.equal(retClearDetails.querySelector('button[value="return"]').disabled, false);
+
+  // Case 3: Original disclosure returned, then same-tick same-period correction approved -> approve enabled
+  const sameTickCorrection = makeChange({
+    id: id(134), kind: "trade_declaration", state: "approved", maker_id: signerStaff.staff_id,
+    proposed_at: "2026-12-20T01:00:00Z", decided_at: "2026-12-20T01:00:00Z",
+    details: { period: "2026-11", instruments: [] },
+  });
+  const c3 = await mount(t, {
+    mode: "S19.3", identity: complianceSupervisor, can_review: true, allowed_changes: [],
+    history: [retOrig, sameTickCorrection, retClear],
+  });
+  const resolvedDetails = c3.doc.querySelector(`[data-change-id="${retClear.id}"]`);
+  assert.match(resolvedDetails.textContent, /可審查解除/);
+  assert.equal(resolvedDetails.querySelector('button[value="approve"]').disabled, false);
+  resolvedDetails.open = true;
+  fillReason(c3.doc, resolvedDetails.querySelector("form"), "核准解除限制");
+  resolvedDetails.querySelector("form").requestSubmit(resolvedDetails.querySelector('button[value="approve"]'));
+  await until(() => c3.posts.length === 1);
+  assert.equal(c3.posts[0].body.decision, "approve");
+});
+
+test("S21.1 separates requested/approved/effective access, shows conflict/expiry and departed external unknown", async (t) => {
+  // 1. 待核／待生效 (approved grant NOT in effective_access)
+  const grant = makeChange({
+    id: id(140), kind: "grant", state: "approved", effective_at: isoOffset(3),
+    details: {
+      role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
+      resource_id: id(500), valid_until: isoOffset(20),
+    },
+  });
+  const pending = await mount(t, {
+    mode: "S21.1",
+    history: [makeChange({ id: id(141) }), grant],
+    effective_access: [],
+  });
+  const pendingPanel = pending.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(pendingPanel.getAttribute("data-specific-state"), "待核／待生效");
+  assert.match(pendingPanel.textContent, /已核准未生效 1 筆／目前生效 0 筆/);
+
+  // 核對實際權限 triggers a fresh GET /staff/{id}
+  const beforeCount = pending.requests.filter((r) => r.url === `/api/v1/people/staff/${signerStaff.staff_id}`).length;
+  const checkBtn = [...pendingPanel.querySelectorAll("button")].find((b) => b.textContent === "核對實際權限");
+  checkBtn.click();
+  await until(() => pending.requests.filter((r) => r.url === `/api/v1/people/staff/${signerStaff.staff_id}`).length === beforeCount + 1);
+
+  // 2. 職責衝突／資格不足 (review expired)
+  const overdue = await mount(t, {
+    mode: "S21.1",
+    staff: { ...signerStaff, review_due_at: isoOffset(-1) },
+    history: [makeChange({ id: id(142) })],
+  });
+  const overduePanel = overdue.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(overduePanel.getAttribute("data-specific-state"), "職責衝突／資格不足");
+  assert.match(overduePanel.textContent, /職責互斥表待公司核定（TBD）/);
+
+  // 3. 離職已生效／交接未完 + 外部撤權未知
+  const departed = await mount(t, {
+    mode: "S21.1",
+    staff: { ...signerStaff, employment: "departed", roles: [] },
+    history: [],
+  });
+  const depPanel = departed.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(depPanel.getAttribute("data-specific-state"), "離職已生效／交接未完");
+  assert.match(depPanel.textContent, /外部撤權未知/);
+  assert.match(depPanel.textContent, /NOT_CONNECTED/);
+});
+
+test("switching S19/S21 mode tabs protects unsent proposal drafts", async (t) => {
+  const { doc, confirms } = await mount(t, { mode: "", confirmResult: false });
+  const form = doc.querySelector(".panel.people-stack form:has(select)");
+  form.closest("details").open = true;
+  const reason = form.elements.namedItem("reason");
+  const setter = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLInputElement.prototype, "value").set;
+  setter.call(reason, "尚未送出的草稿");
+  reason.dispatchEvent(new doc.defaultView.Event("input", { bubbles: true }));
+
+  const tab191 = [...doc.querySelectorAll('nav.people-tabs button[role="tab"]')]
+    .find((b) => b.textContent.includes("S19.1"));
+  tab191.click();
+  await delay(10);
+  assert.equal(confirms.length, 1);
+  assert.equal(tab191.getAttribute("aria-selected"), "false");
+  assert.equal(reason.value, "尚未送出的草稿");
+});
