@@ -1,5 +1,4 @@
 """UC-21-D synthetic projections on the real bus, store and schema validator."""
-import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
@@ -10,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 from longhao_platform.bus import CommandBus
-from longhao_platform.contracts import ROOT, EventCatalog, EventDefinition
+from longhao_platform.contracts import ROOT, EventCatalog, PlatformConfig
 from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import Command, PlatformError, Principal, utc_now
 from modules.recovery.security_incident import AGGREGATE, COMMAND, EVENT, SecurityIncidents
@@ -48,20 +47,9 @@ def test_scope_change_invalidates_approval(case):
 
 
 @pytest.fixture
-def catalog(tmp_path):
-    schema = json.loads((ROOT / "events/schemas/operations.recovery_recorded.v1.schema.json").read_text())
-    schema.pop("$id")
-    schema["title"] = EVENT
-    fields = schema["properties"]
-    fields["event_type"]["const"] = EVENT
-    fields["aggregate_type"]["const"] = AGGREGATE
-    fields["payload"] = {
-        "type": "object", "additionalProperties": False, "required": ["action"],
-        "properties": {"action": {"enum": ["assess", "contain", "preserve", "approve", "verify", "lookup"]}},
-    }
-    path = tmp_path / "incident-proposal.json"
-    path.write_text(json.dumps(schema))
-    return EventCatalog([EventDefinition(EVENT, "1.0.0", "M14", (), AGGREGATE, "internal", path)])
+def catalog(_tmp_path=None):
+    # The workbench bridge also calls this fixture with its temporary directory.
+    return EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
 
 
 class Synthetic:
@@ -532,8 +520,8 @@ def test_restricted_information_never_leaves_investigation(case):
         case.core.approved_notice(viewer, case.uid, uuid4())
     projected = case.core.view(viewer, case.uid)
     assert projected == {
-        "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
-        "repair": "unverified", "deadline": "specified", "notification": "delivered", "complete": False,
+        "version": 5, "impact": "known", "contained": True, "containment": "current", "preserved": True,
+        "approval": "approved", "repair": "unverified", "deadline": "specified", "notification": "delivered", "complete": False,
         "allowed_actions": ["notice"],
     }
     package = case.core.approved_notice(viewer, case.uid, notice.operation_id)
@@ -742,7 +730,7 @@ def test_event_contract_rollback_and_retry_same_key(case, catalog, missing):
     case.receipt()
     cmd = case.command("lookup")
     if missing:
-        case.store.catalog = EventCatalog.load(ROOT / "events/registry.json")
+        case.store.catalog = EventCatalog([])
         error = "EVENT_CONTRACT_NOT_REGISTERED"
     else:
         definition = catalog.get(EVENT)

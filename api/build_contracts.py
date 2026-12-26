@@ -1064,29 +1064,44 @@ for row in OPS:
 add('Problem',{'type':{'type':'string','format':'uri'},'title':string(maxlen=200),'status':{'type':'integer','minimum':400,'maximum':599},'detail':string(maxlen=2000),'instance':string(maxlen=500),'code':string(maxlen=100),'correlation_id':U,'retryable':B,'field_errors':arr(ref('FieldError'),0,100),'current_version':nullable(POS)},['type','title','status','code','correlation_id','retryable'])
 add('FieldError',{'field':string(maxlen=200),'code':string(maxlen=100),'message':string(maxlen=300)})
 # UX4-OPS cross-domain operations view, catalogued under M14 controls.
-RECOVERY_KIND = enum('signature','delivery','refund')
+RECOVERY_KIND = enum('signature','delivery','refund','payment')
 RECOVERY_STATE = enum('waiting','unknown','failed','succeeded','closed')
 RECOVERY_ACTION = enum('query_original','handoff')
+RECOVERY_STEP = enum('query_original','handoff','propose_plan','approve_plan','close')
+RECOVERY_PLAN = enum('attach_receipt','replay_event','repair_data','manual_resolution')
+RECOVERY_ROOT_CAUSE = enum('provider_timeout','callback_lost','data_mismatch','operator_error','undetermined')
+RECOVERY_FOLLOW_UP = enum('none','provider_improvement','control_fix','data_repair','investigation')
 RECOVERY_REASON = enum('callback_evidence_required','provider_confirmation_required','domain_follow_up')
-RECOVERY_ROLE = enum('analyst_signer','compliance_reviewer','delivery_operator','finance_operator','finance_checker')
+RECOVERY_ROLE = enum('analyst_signer','compliance_reviewer','delivery_operator','delivery_supervisor','finance_operator','finance_checker')
 add('RecoveryReceipt',{'kind':enum('callback','attempt'),'ref':string(maxlen=160),'state':string(maxlen=80),'at':T})
 add('RecoveryLookup',{'state':RECOVERY_STATE,'provider_ref':nullable(string(maxlen=160)),'unavailable':B,'at':T,'correlation_id':U})
-add('RecoveryTimelineEntry',{'id':U,'action':RECOVERY_ACTION,'actor_id':U,'actor_role':RECOVERY_ROLE,
-    'assigned_role':nullable(RECOVERY_ROLE),'reason':nullable(RECOVERY_REASON),'at':T,'correlation_id':U,'observation':nullable(RECOVERY_STATE)})
+add('RecoveryTimelineEntry',{'id':U,'action':RECOVERY_STEP,'actor_id':U,'actor_role':RECOVERY_ROLE,
+    'assigned_role':nullable(RECOVERY_ROLE),'reason':nullable(RECOVERY_REASON),'at':T,'correlation_id':U,'observation':nullable(RECOVERY_STATE),
+    'plan':RECOVERY_PLAN,'root_cause':RECOVERY_ROOT_CAUSE,'follow_up':RECOVERY_FOLLOW_UP},
+    ['id','action','actor_id','actor_role','assigned_role','reason','at','correlation_id','observation'])
+add('RecoveryPlan',{'plan':RECOVERY_PLAN,'proposed_by':U,'proposed_role':RECOVERY_ROLE,'proposed_at':T,'evidence':nullable(ref('RecoveryLookup')),
+    'approval':nullable(obj({'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T})),'current':B})
+add('RecoveryClosure',{'root_cause':RECOVERY_ROOT_CAUSE,'follow_up':RECOVERY_FOLLOW_UP,'actor_id':U,'actor_role':RECOVERY_ROLE,'at':T,
+    'effects':{'type':'integer','minimum':0},'domain_state':string(maxlen=80),'current':B})
+add('RecoveryResolution',{'plans':arr(RECOVERY_PLAN,0,4),'plan':nullable(ref('RecoveryPlan')),'closure':nullable(ref('RecoveryClosure')),
+    'allowed_actions':arr(enum('propose_plan','approve_plan','close'),0,3)})
 RECOVERY_SUMMARY = {'id':U,'kind':RECOVERY_KIND,'related_id':U,'state':RECOVERY_STATE,
     'domain_state':string(maxlen=80),'version':POS,'provider':nullable(string(maxlen=160)),
     'provider_ref':nullable(string(maxlen=160)),'lookup_key_sha256':nullable(SHA),'correlation_id':nullable(U),
     'started_at':T,'wait_seconds':{'type':'integer','minimum':0},'last_receipt':nullable(ref('RecoveryReceipt')),
-    'last_lookup':nullable(ref('RecoveryLookup')),'responsible_role':nullable(RECOVERY_ROLE),'allowed_actions':arr(RECOVERY_ACTION,0,2)}
-add('RecoverySummary',RECOVERY_SUMMARY)
-add('RecoveryCase',{**RECOVERY_SUMMARY,'timeline':{'type':'array','items':ref('RecoveryTimelineEntry')}})
+    'last_lookup':nullable(ref('RecoveryLookup')),'responsible_role':nullable(RECOVERY_ROLE),'allowed_actions':arr(RECOVERY_ACTION,0,2),
+    'resolution':ref('RecoveryResolution')}
+RECOVERY_REQUIRED = [name for name in RECOVERY_SUMMARY if name != 'resolution']  # Present once the original has been investigated.
+add('RecoverySummary',RECOVERY_SUMMARY,RECOVERY_REQUIRED)
+add('RecoveryCase',{**RECOVERY_SUMMARY,'timeline':{'type':'array','items':ref('RecoveryTimelineEntry')}},[*RECOVERY_REQUIRED,'timeline'])
 add('RecoveryInboxPage',{'items':arr(ref('RecoverySummary'),0,200),'next_after':nullable(string(maxlen=70)),
     'counts':obj({state:{'type':'integer','minimum':0} for state in ('waiting','unknown','failed','succeeded','closed')})})
-add('RecoveryAction',{'action':RECOVERY_ACTION,'reason':nullable(RECOVERY_REASON)},['action'])
-RECOVERY_READ_ROLES = 'analyst_signer,analyst_reviewer,compliance_reviewer,delivery_operator,finance_operator,finance_checker'
-RECOVERY_WRITE_ROLES = 'analyst_signer,compliance_reviewer,delivery_operator,finance_operator,finance_checker'
+add('RecoveryAction',{'action':RECOVERY_STEP,'reason':nullable(RECOVERY_REASON),'plan':nullable(RECOVERY_PLAN),
+    'root_cause':nullable(RECOVERY_ROOT_CAUSE),'follow_up':nullable(RECOVERY_FOLLOW_UP)},['action'])
+RECOVERY_READ_ROLES = 'analyst_signer,analyst_reviewer,compliance_reviewer,delivery_operator,delivery_supervisor,finance_operator,finance_checker'
+RECOVERY_WRITE_ROLES = 'analyst_signer,compliance_reviewer,delivery_operator,delivery_supervisor,finance_operator,finance_checker'
 RECOVERY_KIND_PARAM = {'name':'kind','in':'query','required':True,'schema':RECOVERY_KIND}
-op('M14','get','/operations/recovery','list_provider_recovery_cases',None,'RecoveryInboxPage','分域查詢原簽章、投遞及退款的外部狀態',
+op('M14','get','/operations/recovery','list_provider_recovery_cases',None,'RecoveryInboxPage','分域查詢原簽章、投遞、付款及退款的外部狀態',
     RECOVERY_READ_ROLES,etag=False,skip_auto_page=True,extra_params=[
         {**RECOVERY_KIND_PARAM,'required':False},{'name':'state','in':'query','schema':RECOVERY_STATE},
         {'name':'q','in':'query','schema':string(maxlen=160)},{'name':'after','in':'query','schema':string(maxlen=70)},
@@ -1095,8 +1110,137 @@ op('M14','get','/operations/recovery','list_provider_recovery_cases',None,'Recov
 op('M14','get','/operations/recovery/{original_id}','get_provider_recovery_case',None,'RecoveryCase','查詢原業務狀態、回執及異常處理紀錄',
     RECOVERY_READ_ROLES,extra_params=[RECOVERY_KIND_PARAM],description='只回傳原物件與最小必要證據，無連線憑證、目的地或原始 payload。')
 op('M14','post','/operations/recovery/{original_id}/actions','act_on_provider_recovery_case','RecoveryAction','RecoveryCase',
-    '查詢原筆 provider 結果或交接人工核對',RECOVERY_WRITE_ROLES,cas=True,extra_params=[RECOVERY_KIND_PARAM],
-    description='只以已保存的原物件與 provider 識別查原結果，或記錄業務角色交接。簽章及退款正式結果依原業務驗證回呼。')
+    '查詢原筆 provider 結果、交接、提出或核定恢復方案及結案',RECOVERY_WRITE_ROLES,cas=True,extra_params=[RECOVERY_KIND_PARAM],
+    description='只以已保存的原物件與 provider 識別查原結果，或記錄業務角色交接。簽章及退款正式結果依原業務驗證回呼。方案核定與結案須由另一人執行，且不代為執行原業務。')
+# UC-21-D/E/F/G governance. Roles are the synthetic duties; the rights matrix is still pending approval.
+GOV_VERSION = {'type':'integer','minimum':0}
+GOV_CASE_MATCH = {'name':'If-Match','in':'header','required':True,'schema':{'type':'string','pattern':'^"(0|[1-9][0-9]{0,17})"$'},
+    'description':'強 ETag。"0" 表示來源已知但尚無命令的案件。不足回428，過時回412。'}
+GOV_CODES = arr(string(maxlen=160),0,200)
+def gov_ops(noun,base,param,summary_schema,view_schema,action_schema,receipt_schema,roles,read_roles,label,note):
+ op('M14','get',base,f'list_{noun}s',None,summary_schema,f'列出可查的{label}',read_roles,etag=False,skip_auto_page=True,
+    description='逐案檢查現行職權。unreadable 是目前無法讀取的案件數，不可視為沒有案件。')
+ op('M14','get',f'{base}/{{{param}}}',f'get_{noun}',None,view_schema,f'查詢單一{label}現況與可用操作',read_roles,description='唯讀。不查外部供應商、不寫入。ETag 可為 "0"。')
+ op('M14','post',f'{base}/{{{param}}}/actions',f'act_on_{noun}',action_schema,receipt_schema,f'對{label}記錄一項受控操作',roles,
+    extra_params=[GOV_CASE_MATCH],description=note)
+INCIDENT_AXES = {'version':GOV_VERSION,'impact':enum('unknown','known'),'contained':B,'containment':enum('none','current','earlier_scope'),
+    'preserved':B,'approval':enum('pending','stale','approved'),'deadline':enum('pending_approval','specified','not_required'),
+    'repair':enum('unverified','passed','failed'),'notification':enum('pending_approval','not_required','unknown','pending','sent','failed','returned','delivered','partial'),
+    'complete':B}
+INCIDENT_ORIGIN = enum('monitor','staff','vendor')
+INCIDENT_COMMAND = enum('assess','contain','preserve','approve','verify','lookup')
+INCIDENT_VIEW = {**INCIDENT_AXES,'allowed_actions':arr(enum(*INCIDENT_COMMAND['enum'],'investigation','notice'),0,8)}
+add('SecurityIncident',INCIDENT_VIEW)
+add('SecurityIncidentRow',{'incident_id':U,'origin':INCIDENT_ORIGIN,'severity':string(maxlen=80),'detected_at':T,**INCIDENT_VIEW})
+add('SecurityIncidentInbox',{'items':arr(ref('SecurityIncidentRow'),0,1000),'unreadable':GOV_VERSION})
+add('SecurityIncidentNotice',{'operation_id':U,'audience_id':U,'content_sha256':SHA,'due_at':nullable(T)})
+add('SecurityIncidentMaterial',{'tenant_id':U,'incident_id':U,'revision':POS,'origin':INCIDENT_ORIGIN,'detected_at':T,'owner_id':U,
+    'severity':string(maxlen=80),'investigation_id':U,'systems':GOV_CODES,'data_classes':GOV_CODES,'groups':GOV_CODES,
+    'unresolved':arr(enum('systems','data_classes','groups'),0,3),'policy_version':nullable(string(maxlen=80)),'repair_sha256':nullable(SHA),
+    'notices':nullable(arr(ref('SecurityIncidentNotice'),0,200)),'synthetic':B})
+add('SecurityIncidentStep',{'action':INCIDENT_COMMAND,'actor_id':U,'at':T,'correlation_id':U,'version':POS,'evidence_id':U,
+    'outcome':string(maxlen=40),'observed_at':T,'operation_id':U},['action','actor_id','at','correlation_id','version'])
+add('SecurityIncidentRevision',{'material':ref('SecurityIncidentMaterial'),'digest':SHA,'maker':U,'history':arr(ref('SecurityIncidentStep'),0,10000)})
+add('SecurityIncidentInvestigation',{**INCIDENT_AXES,'material':ref('SecurityIncidentMaterial'),'digest':SHA,
+    'revisions':arr(ref('SecurityIncidentRevision'),0,10000)})
+add('SecurityIncidentApprovedNotice',{'content_sha256':SHA})
+add('SecurityIncidentAction',{'action':INCIDENT_COMMAND,'digest':SHA,'operation_id':U},['action'])
+add('SecurityIncidentReceipt',{'incident_id':U,'version':POS,'action':INCIDENT_COMMAND})
+gov_ops('security_incident','/operations/security-incidents','incident_id','SecurityIncidentInbox','SecurityIncident','SecurityIncidentAction','SecurityIncidentReceipt',
+    'platform_admin,compliance_reviewer,compliance_supervisor','platform_admin,compliance_reviewer,compliance_supervisor','資安事件',
+    '只記錄伺服器查驗過的評估、圍堵、保全、核定、修復驗證與原通知回執。assess、approve 需 digest，lookup 需 operation_id。圍堵者不得驗證修復。')
+op('M14','get','/operations/security-incidents/{incident_id}/investigation','get_security_incident_investigation',None,'SecurityIncidentInvestigation',
+    '查閱受限的資安調查歷程','platform_admin,compliance_reviewer,compliance_supervisor',description='限調查用途，另行授權。不得轉入客服或對客通知。')
+op('M14','get','/operations/security-incidents/{incident_id}/notices/{operation_id}','get_security_incident_approved_notice',None,
+    'SecurityIncidentApprovedNotice','查詢核定通知的內容摘要','compliance_supervisor,service_supervisor',etag=False,description='只回傳核定內容的雜湊，不含對象或調查內容。')
+PRIVACY_KIND = enum('access','correct','stop_use','delete')
+PRIVACY_STATUS = enum('needs_supplement','ready','review','approved','processing','reply_ready','reply_pending','returned','responded')
+PRIVACY_COMMAND = enum('receive','refresh','assess','approve','process','reply','lookup')
+PRIVACY_MISSING = arr(enum('identity','scope','secure_channel'),0,3)
+PRIVACY_CATEGORY = enum('contact','profile','consent','contract','advice','financial','restricted')
+PRIVACY_DECISION = enum('retain','prepare_access','append_version','stop_use','deletion_preview')
+PRIVACY_REASON = enum('limited','preservation_required','schedule_pending','permitted')
+add('GovernanceTarget',{'revision':POS,'digest':SHA})
+add('PrivacyRequestRow',{'request_id':U,'kind':PRIVACY_KIND,'origin':enum('legendflow','service_case'),'received_at':T,'version':GOV_VERSION,
+    'status':enum('new',*PRIVACY_STATUS['enum']),'missing':PRIVACY_MISSING,'allowed_actions':arr(PRIVACY_COMMAND,0,7)})
+add('PrivacyRequestInbox',{'items':arr(ref('PrivacyRequestRow'),0,1000),'unreadable':GOV_VERSION})
+add('PrivacyDecision',{'category':PRIVACY_CATEGORY,'purpose':enum('service','marketing','evidence'),'action':PRIVACY_DECISION,'reason':PRIVACY_REASON,
+    'retention':enum('clear','retain','hold'),'basis_id':U,'version_id':U,'copy_ids':arr(U,0,1000)})
+add('PrivacyObservation',{'checked_at':T,'observed_at':T,'evidence_id':nullable(U),'new_version_id':U,
+    'status':enum('unknown','pending','confirmed','failed','sent','delivered','returned')},['checked_at','status'])
+add('PrivacyOperation',{'operation_id':U,'target':ref('GovernanceTarget'),
+    'kind':enum('prepare_access','append_version','stop_use','deletion_preview','reassess_services','check_copy','secure_reply'),
+    'status':enum('unknown','pending','confirmed','failed','sent','delivered','returned'),'category':nullable(PRIVACY_CATEGORY),
+    'version_id':nullable(U),'copy_id':nullable(U),'observations':arr(ref('PrivacyObservation'),0,10000)})
+add('PrivacyRequest',{'request_id':U,'version':POS,'status':PRIVACY_STATUS,'missing':PRIVACY_MISSING,'received_at':T,'kind':PRIVACY_KIND,
+    'target':nullable(ref('GovernanceTarget')),'allowed_actions':arr(PRIVACY_COMMAND,0,7),
+    'evidence':nullable(obj({'identity_evidence':U,'scope_evidence':U,'channel_id':U,'reply_sha256':SHA,'correction_sha256':nullable(SHA)})),
+    'approval':nullable(obj({'revision':POS,'digest':SHA,'actor_id':U,'at':T})),
+    'decisions':arr(ref('PrivacyDecision'),0,7),'operations':arr(ref('PrivacyOperation'),0,10000)})
+add('PrivacyRequestCase',{'status':PRIVACY_STATUS,'received_at':T,'missing':PRIVACY_MISSING,
+    'customer_result':nullable(obj({'outcome':enum('processed','limited'),
+        'items':arr(obj({'category':PRIVACY_CATEGORY,'action':PRIVACY_DECISION,'reason':PRIVACY_REASON}),0,7)}))})
+add('PrivacyRequestAction',{'action':PRIVACY_COMMAND,'revision':POS,'digest':SHA,'operation_id':U},['action'])
+add('PrivacyRequestReceipt',{'request_id':U,'version':POS,'action':PRIVACY_COMMAND,'status':PRIVACY_STATUS})
+gov_ops('privacy_request','/operations/privacy-requests','request_id','PrivacyRequestInbox','PrivacyRequest','PrivacyRequestAction','PrivacyRequestReceipt',
+    'cms_operator,compliance_reviewer,compliance_supervisor','cms_operator,compliance_reviewer,compliance_supervisor','個資權利請求',
+    '受理、評估、異人核決、處置與安全回覆。approve 需 revision、digest，lookup 需 operation_id。刪除只做試算，保存政策核定前不銷毀。')
+op('M14','get','/operations/privacy-requests/{request_id}/case','get_privacy_request_case_view',None,'PrivacyRequestCase',
+    '客服查閱可對客說明的處理結果與待補項目','service_agent,service_supervisor',etag=False,description='只含代碼，不含證據、保全原因或受限類別。')
+VENDOR_STATUS = enum('pending','review','approved','exiting','exited')
+VENDOR_VIEW_STATUS = enum('new',*VENDOR_STATUS['enum'],'review_required')
+VENDOR_COMMAND = enum('submit','approve','begin_exit','check_exit','escalate')
+VENDOR_CONTROLS = ('responsibility','service_level','data_use','exit','incident')
+VENDOR_MISSING = arr(enum(*VENDOR_CONTROLS),0,5)
+add('VendorEngagementScope',{'tenant_id':U,'engagement_id':U,'vendor_id':U,'service_id':U,'version':POS,'contract_version_id':U,'purpose':string(maxlen=500),
+    'data_classes':GOV_CODES,'access_scope':GOV_CODES,'cost':string(maxlen=40),'currency':{'type':'string','pattern':'^[A-Z]{3}$'},'synthetic':B,'valid_until':nullable(T)})
+add('VendorAssessment',{'assessment_id':U,'assessor_id':U,**{name:nullable(B) for name in VENDOR_CONTROLS}})
+add('VendorApproval',{'revision':POS,'digest':SHA,'actor_id':U,'at':T})
+add('VendorProposal',{'target':ref('GovernanceTarget'),'scope_version':POS,'contract_version_id':U,'assessment':nullable(ref('VendorAssessment')),
+    'missing':VENDOR_MISSING,'approval':nullable(ref('VendorApproval'))})
+add('VendorObservation',{'checked_at':T,'observed_at':T,'evidence_id':nullable(U),
+    'outcome':enum('unknown','pending','failed','payment_stopped','returned','deleted','revoked')},['checked_at','outcome'])
+add('VendorObligation',{'revision':POS,'digest':SHA,'kind':enum('data','access'),'item':string(maxlen=160),'operation_id':U,'evidence_id':nullable(U),
+    'observations':arr(ref('VendorObservation'),0,10000)})
+add('VendorEngagement',{'version':GOV_VERSION,'status':VENDOR_VIEW_STATUS,'allowed_actions':arr(VENDOR_COMMAND,0,5),'scope':ref('VendorEngagementScope'),
+    'scope_digest':SHA,'target':nullable(ref('GovernanceTarget')),'assessment':nullable(ref('VendorAssessment')),'missing':VENDOR_MISSING,
+    'obligations':arr(ref('VendorObligation'),0,10000),'remaining':arr(ref('VendorObligation'),0,10000),'expired':B,
+    'escalation':nullable(obj({'incident_id':U,'actor_id':U,'at':T,'operation_ids':arr(U,1,10000)})),'proposals':arr(ref('VendorProposal'),0,10000)})
+add('VendorEngagementRow',{'engagement_id':U,'vendor_id':U,'service_id':U,'purpose':string(maxlen=500),'valid_until':nullable(T),
+    'version':GOV_VERSION,'status':VENDOR_VIEW_STATUS,'expired':B,'allowed_actions':arr(VENDOR_COMMAND,0,5),'remaining':GOV_VERSION})
+add('VendorEngagementInbox',{'items':arr(ref('VendorEngagementRow'),0,1000),'unreadable':GOV_VERSION})
+add('VendorEngagementAction',{'action':VENDOR_COMMAND,'scope_digest':SHA,'revision':POS,'digest':SHA},['action'])
+add('VendorEngagementReceipt',{'engagement_id':U,'version':POS,'action':VENDOR_COMMAND,'status':VENDOR_STATUS})
+add('VendorEligibility',{'eligible':B})
+VENDOR_READ = 'contract_operator,contract_supervisor,compliance_reviewer,compliance_supervisor'
+gov_ops('vendor_engagement','/operations/vendor-engagements','engagement_id','VendorEngagementInbox','VendorEngagement','VendorEngagementAction','VendorEngagementReceipt',
+    'contract_operator,contract_supervisor',VENDOR_READ,'供應商服務案',
+    '送審、異人核定、退出查證與轉資安事件。submit 需 scope_digest，approve 需 revision、digest。同一供應商服務已有未退出案件時回409。不開通帳號、不付款。')
+op('M14','get','/operations/vendor-engagements/{engagement_id}/eligible','get_vendor_eligibility',None,'VendorEligibility','查核本版當下是否可取用資料',
+    'contract_operator,contract_supervisor',etag=False,extra_params=[{'name':'revision','in':'query','required':True,'schema':POS},
+    {'name':'digest','in':'query','required':True,'schema':SHA}],description='只適用查詢當下的精確版本，不是可重用的許可。')
+DRILL_STATUS = enum('review','returned','approved','verifying','failed','verified')
+DRILL_COMMAND = enum('request','approve','return','run','verify')
+DRILL_REASON = enum('scope_unclear','isolation_unconfirmed','point_unsuitable','plan_changed')
+add('RecoveryPoint',{'point_id':U,'label':string(maxlen=160),'datasets':arr(string(maxlen=80),1,50),'batch_sha256':SHA,'taken_at':T})
+add('RecoveryTargets',{'policy_version':string(maxlen=80),'recovery_time_seconds':POS,'recovery_point_seconds':POS})
+add('DrillCheck',{'code':string(maxlen=80),'passed':B,'expected':string(maxlen=2000),'actual':string(maxlen=2000)})
+add('DrillReport',{'started_at':T,'finished_at':T,'recovery_ms':GOV_VERSION,'loss_window_seconds':GOV_VERSION,'batch_sha256':SHA,
+    'checks':arr(ref('DrillCheck'),1,200),'blocked_actions':GOV_VERSION,'external_effects':GOV_VERSION,'passed':B})
+DRILL_TARGET_RESULT = enum('target_not_approved','not_measured','met','missed')
+add('DrillAttempt',{'attempt':POS,'point':ref('RecoveryPoint'),'targets':nullable(ref('RecoveryTargets')),'digest':SHA,'requested_by':U,'requested_at':T,
+    'returned':nullable(obj({'actor_id':U,'at':T,'reason':DRILL_REASON})),'approval':nullable(obj({'actor_id':U,'at':T})),'run_by':nullable(U),
+    'report':nullable(ref('DrillReport')),'verification':nullable(obj({'actor_id':U,'at':T,'accepted':B,'target_result':DRILL_TARGET_RESULT})),
+    'target_result':DRILL_TARGET_RESULT})
+add('RecoveryDrill',{'drill_id':U,'version':POS,'status':DRILL_STATUS,'attempts':arr(ref('DrillAttempt'),1,1000),
+    'plan_change':nullable(enum('point','targets')),'allowed_actions':arr(DRILL_COMMAND,0,5)})
+add('RecoveryDrillBoard',{'items':arr(ref('RecoveryDrill'),0,1000),'points':arr(ref('RecoveryPoint'),0,1000),'targets':nullable(ref('RecoveryTargets')),
+    'allowed_actions':arr(DRILL_COMMAND,0,1)})
+add('RecoveryDrillAction',{'action':DRILL_COMMAND,'point_id':U,'attempt':POS,'digest':SHA,'reason':DRILL_REASON,'accepted':B},['action'])
+add('RecoveryDrillReceipt',{'drill_id':U,'version':POS,'action':DRILL_COMMAND,'status':DRILL_STATUS})
+gov_ops('recovery_drill','/operations/recovery-drills','drill_id','RecoveryDrillBoard','RecoveryDrill','RecoveryDrillAction','RecoveryDrillReceipt',
+    'platform_admin,compliance_supervisor,finance_checker','platform_admin,compliance_supervisor,finance_checker,internal_auditor','隔離復原演練',
+    '申請、異人核定、隔離還原與獨立驗證。request 需 point_id，approve 需 attempt、digest，return 另需 reason，verify 需 accepted。核定後批次或復原目標變更時不可執行，可在原案退回或重新送核。不對外送出、付款或通知。目標未核定時不標達標。')
 # UX4-DECISION local Pantheon bridge, separate from existing candidate input.
 DECISION_KIND = enum('model','member')
 DECISION_STATE = enum('received','opened','needs_evidence','returned','handed_off','declined','source_expired','source_withdrawn')
@@ -1483,10 +1627,25 @@ evt('finance.payment_failed','M14','M10','payment',{'payment_id':U,'application_
 evt('contract.service_ended','M02','M11,M10,M14','contract_service',{'contract_service_id':U,'contract_id':U,'customer_id':U,'ended_at':T},'customer_confidential','單一服務終止；M11需重新查全部付費服務，不能據此直接判定全部中斷。')
 evt(audit_event,'M14','','audit_plan',{'audit_plan_id':U,'focus_id':nullable(U),'action':enum('create','approve','sample','seal','workpaper','finding','remediate','return','close','report')},purpose='UC-20 計畫稽核索引；事件只含識別碼與動作。')
 evt('operations.recovery_recorded','M14','','provider_recovery',{
- 'original_id':U,'kind':enum('signature','delivery','refund'),'action':enum('query_original','handoff'),
+ 'original_id':U,'kind':enum('signature','delivery','refund','payment'),'action':enum('query_original','handoff','propose_plan','approve_plan','close'),
  'state':enum('waiting','unknown','failed','succeeded','closed'),
  'responsible_role':nullable(enum('compliance_reviewer','delivery_operator','finance_checker')),'observed_at':T,
 },'internal','UC-21 安全恢復查原與責任交接的最小必要索引；不含 provider key、憑證或原始 payload。')
+evt('operations.security_incident_changed','M14','','security_incident',{
+ 'action':enum('assess','contain','preserve','approve','verify','lookup'),
+},'internal','UC-21-D 資安事件動作索引，須經授權重查，不含調查證據或通知內容。')
+evt('operations.privacy_request_changed','M14','','privacy_request',{
+ 'action':enum('receive','refresh','assess','approve','process','reply','lookup'),
+ 'status':enum('needs_supplement','ready','review','approved','processing','reply_ready','reply_pending','returned','responded'),
+},'internal','UC-21-E 個資請求進度索引，不含原件、身分證據或回覆內容。')
+evt('operations.vendor_governance_changed','M14','','vendor_engagement',{
+ 'action':enum('submit','approve','begin_exit','check_exit','escalate'),
+ 'status':enum('pending','review','approved','exiting','exited'),
+},'internal','UC-21-F 供應商治理進度索引，不含條款、存取權限或退出證明。')
+evt('operations.recovery_drill_changed','M14','','recovery_drill',{
+ 'action':enum('request','approve','return','run','verify'),
+ 'status':enum('review','returned','approved','verifying','failed','verified'),
+},'internal','UC-21-G 隔離復原演練進度索引，不含備份內容或差異明細。')
 evt(compliance_material_event,'M14','','compliance_material',{'compliance_material_id':U,'revision':POS,'revision_sha256':SHA,'action':enum('create','revise','submit','approve','return','withdraw','use'),'use_id':nullable(U)},purpose='UC-18 素材變動與合成使用證據索引；無外部觸達。')
 evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
 envelope={

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 from typing import Any, Callable, Protocol, TypeVar
 from uuid import UUID
@@ -19,22 +20,35 @@ from modules.report_signature.domain import ActorContext as SignatureActor, Doma
 from modules.report_signature.service import RecoverySession
 
 from . import privacy_ports as personal, security_incident_ports as incident, vendor_ports as vendor
+from .cases import inventory
 
 # Internal command capability, never a directory or login role.
 ORIGINAL_SIGNER = "signature_recovery_owner"
 READ_ROLES = {
     "signature": frozenset({SIGNING_ROLE, "analyst_reviewer", "compliance_reviewer"}),
-    "delivery": frozenset({"delivery_operator"}),
+    "delivery": frozenset({"delivery_operator", "delivery_supervisor"}),
     "refund": frozenset({"finance_operator", "finance_checker"}),
+    "payment": frozenset({"finance_operator", "finance_checker"}),
 }
 WRITE_ROLES = {
     "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_operator",),
     "refund": ("finance_operator", "finance_checker"),
+    "payment": ("finance_operator", "finance_checker"),
 }
-HANDOFF_ROLES = {"signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker"}
-MODULES = {"signature": "M07", "delivery": "M09", "refund": "M14"}
-STATE_TABLE = {"delivery": "deliveries", "refund": "refunds"}
+HANDOFF_ROLES = {"signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker",
+                 "payment": "finance_checker"}
+# Who may approve a recovery plan or close a case. Always a different person. Pending rights-matrix approval.
+REVIEW_ROLES = {
+    "signature": (SIGNING_ROLE, "compliance_reviewer"),
+    "delivery": ("delivery_supervisor", "delivery_operator"),
+    "refund": ("finance_checker", "finance_operator"),
+    "payment": ("finance_checker", "finance_operator"),
+}
+MODULES = {"signature": "M07", "delivery": "M09", "refund": "M14", "payment": "M14"}
+STATE_TABLE = {"delivery": "deliveries", "refund": "refunds", "payment": "payments"}
+# The customer's payment was collected. A later refund or dispute is known too, and never undoes that fact.
+COLLECTED = frozenset({"paid", "refund_pending", "refunded", "disputed"})
 SAFE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}")
 
 
@@ -55,6 +69,8 @@ class Original:
     last_receipt: dict[str, str] | None
     # Only grows, and does so whenever a decision made on an earlier read is stale.
     revision: int
+    # Only grows when the business result itself changes. Progress such as delivered or read leaves it alone.
+    result_revision: int
     prior_anomaly: bool = False
     owner_actor_id: str | None = None
 
@@ -146,6 +162,10 @@ class RecoverySources:
                 if kind == "delivery":
                     if original_id is not None or row.status not in {"queued", "suppressed"}:
                         output.append(self._delivery(state, row))
+                elif kind == "payment":
+                    # A customer still inside an open checkout is not an exception.
+                    if original_id is not None or row.status != "pending" or row.expires_at <= now:
+                        output.append(self._payment(state, row, now))
                 elif row.provider_idempotency_key is not None:
                     output.append(self._refund(state, row))
             return output
@@ -162,15 +182,23 @@ class RecoverySources:
             "signature", row.id, row.version, row.report_version_id, safe_ref(row.provider),
             safe_ref(row.provider_transaction_id), _fingerprint(row.provider_transaction_id),
             row.correlation_id, row.status, status, row.requested_at, row.updated_at,
-            row.last_receipt, row.version, bool(row.manual_review_flagged_at), row.signer_id,
+            row.last_receipt, row.version, row.version, bool(row.manual_review_flagged_at), row.signer_id,
         )
 
     @staticmethod
-    def _delivery(state: Any, row: Any) -> Original:
-        event = min((
+    def _delivery_state(status: str) -> str:
+        if status in {"accepted", "sent", "delivered"}:
+            return "succeeded"
+        return status if status in {"failed", "unknown"} else "closed"
+
+    @classmethod
+    def _delivery(cls, state: Any, row: Any) -> Original:
+        events = sorted((
             event for event in state.outbox.values() if event.tenant_id == row.tenant_id
             and event.aggregate_id == row.id and event.event_type == "delivery.status_changed"
-        ), key=lambda item: item.aggregate_version, default=None)
+        ), key=lambda item: item.aggregate_version)
+        event = events[0] if events else None
+        states = [cls._delivery_state(item.payload["state"]) for item in events]
         attempts = [
             attempt for (tenant, _), attempt in state.attempts.items()
             if tenant == row.tenant_id and attempt.message_id == row.id
@@ -185,13 +213,13 @@ class RecoverySources:
             receipt = _receipt("callback", callback.id, callback.receipt_type, callback.received_at)
         else:
             receipt = _receipt("attempt", last.id, last.outcome, last.updated_at) if last else None
-        status = "succeeded" if row.status in {"accepted", "sent", "delivered"} else row.status
         return Original(
             "delivery", row.id, row.version, row.publication_id, CHANNEL_PROVIDER_NAME.get(row.channel, row.channel),
             safe_ref(row.provider_message_ref), _fingerprint(row.provider_idempotency_key), event.correlation_id if event else None,
-            row.status, status if status in {"succeeded", "failed", "unknown"} else "closed",
+            row.status, cls._delivery_state(row.status),
             min((attempt.started_at for attempt in unknown), default=last.started_at if last else row.created_at),
-            row.accepted_at or row.updated_at, receipt, row.version, bool(unknown),
+            row.accepted_at or row.updated_at, receipt, row.version,
+            sum(before != after for before, after in zip(states, states[1:])), bool(unknown),
         )
 
     @staticmethod
@@ -221,15 +249,67 @@ class RecoverySources:
             and item.response_value["id"] == row.id and item.response_value["state"] != "reconciliation_required"
             for item in state.idempotency.values()
         )
+        revision = 2 * results + (status == "unknown")
         return Original(
             "refund", row.id, row.version, row.original_payment_id, safe_ref(payment.provider) if payment else None,
             safe_ref(row.provider_refund_ref), _fingerprint(row.provider_idempotency_key), origin.correlation_id if origin else None,
             row.status, status, origin.occurred_at if executions else row.updated_at, row.confirmed_at or row.updated_at, receipt,
-            2 * results + (status == "unknown"),
+            revision, revision,
         )
+
+    @staticmethod
+    def _payment(state: Any, row: Any, now: datetime) -> Original:
+        origin = next((item for item in state.audit_events if item.tenant_id == row.tenant_id
+                       and item.aggregate_id == row.id), None)
+        events = {
+            lookup.split(":", 1)[1] for (tenant, lookup), item in state.webhook_receipts.items()
+            if tenant == row.tenant_id and lookup.startswith("payment:") and item.get("payment_id") == row.id
+        }
+        status = "succeeded" if row.status in COLLECTED else "failed" if row.status == "failed" else None
+        if status is None:
+            # An expired checkout does not show whether the customer paid. Never infer a failure.
+            status = "waiting" if row.status in ("pending", "authorized") and row.expires_at > now else "unknown"
+        return Original(
+            "payment", row.id, row.version, row.invoice_id or row.application_id or row.id, safe_ref(row.provider),
+            safe_ref(row.provider_transaction_id), _fingerprint(row.provider_transaction_id),
+            origin.correlation_id if origin else None, row.status, status, row.created_at, row.updated_at,
+            _latest_callback(state, row.tenant_id, "receive_payment_webhook", events), row.version,
+            int(status in ("succeeded", "failed")),
+        )
+
+    def effects(self, principal: Principal, original: Original) -> int:
+        """How many times the original took effect, counted in the owning module's own records."""
+        tenant = str(principal.tenant_id)
+        if original.kind == "delivery":
+            def delivered(state: Any) -> int:
+                accepted = [row.provider_message_id for row in state.attempts.values()
+                            if row.tenant_id == tenant and row.message_id == original.id and row.outcome == "accepted"]
+                confirmed = any(row.tenant_id == tenant and row.message_id == original.id and row.applied
+                                and row.receipt_type != "failed" for row in state.receipts.values())
+                # A verified callback proves it too, and looking the same message up again is not another delivery.
+                return max(len({ref for ref in accepted if ref}), int(bool(accepted) or confirmed))
+            return self._repository("delivery").read(delivered)
+        if original.kind == "signature":
+            return self._repository("signature").read(lambda state: sum(
+                row.tenant_id == tenant and row.request_id == original.id for row in state.signatures.values()))
+        if original.kind == "payment":
+            def collected(state: Any) -> int:
+                row = state.payments[tenant, original.id]
+                # A duplicate stops counting once it is refunded in full. This payment's own collection never does.
+                standing = sum(item.tenant_id == tenant and item.status in COLLECTED - {"refunded"} and (
+                    item.id == row.id or row.invoice_id is not None and item.invoice_id == row.invoice_id)
+                    for item in state.payments.values())
+                return max(standing, int(row.status in COLLECTED))
+            return self._repository("payment").read(collected)
+        return self._repository("refund").read(lambda state: sum(
+            row.tenant_id == tenant and row.source_type == "refund" and row.source_id == original.id
+            and row.reverses_id is None for row in state.journals.values()))
 
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
+        if original.kind == "payment":
+            # M14 has no payment status port yet. The result stays unknown until a verified callback arrives.
+            return Observation("unknown", unavailable=True)
         service = self._service(original.kind)
         try:
             if original.kind == "delivery":
@@ -360,6 +440,21 @@ class GovernanceProjections:
         if value is not None and value.synthetic is True and not self.test_fixture:
             raise PlatformError(403, "INCIDENT_ACCESS_DENIED")
         return value
+
+    def _cases(self, source: object, method: str, tenant_id: UUID) -> tuple[UUID, ...]:
+        rows = _read(tuple, partial(inventory, source, method), tenant_id)
+        if rows is None or not all(type(uid) is UUID for uid in rows):
+            raise PlatformError(503, "GOVERNANCE_SOURCE_INVALID")
+        return rows
+
+    def incidents(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        return self._cases(self.sources.incident_evidence, "incidents", tenant_id)
+
+    def requests(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        return self._cases(self.sources.privacy_originals, "requests", tenant_id)
+
+    def engagements(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        return self._cases(self.sources.vendor_scopes, "engagements", tenant_id)
 
     def evidence(self, tenant_id: UUID, uid: UUID, action: str, version: int) -> incident.Evidence | None:
         return _read(incident.Evidence, self.sources.incident_evidence.evidence, tenant_id, uid, action, version)

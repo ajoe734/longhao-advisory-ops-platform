@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import SyntheticAuthenticator
-from longhao_platform.contracts import EventCatalog, PlatformConfig
+from longhao_platform.contracts import EventCatalog
 from longhao_platform.types import PlatformError
 from modules.recovery.security_incident import AGGREGATE
 from modules.recovery.security_incident_http import create_security_incident_router
@@ -146,8 +146,8 @@ def test_workbench_get_projects_current_grants_without_prefetch(http):
     view = http.read()
     actions = ["assess", "contain", "investigation", "lookup", "preserve", "verify"]
     assert view == {
-        "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
-        "deadline": "specified", "repair": "passed", "notification": "unknown", "complete": False,
+        "version": 5, "impact": "known", "contained": True, "containment": "current", "preserved": True,
+        "approval": "approved", "deadline": "specified", "repair": "passed", "notification": "unknown", "complete": False,
         "allowed_actions": actions,
     }
     case.source.grants.clear()
@@ -320,7 +320,7 @@ def test_investigation_not_disclosed_to_viewer_or_notice_reader(http):
     before = case.snapshot()
     general = http.get("checker")
     assert general.status_code == 200
-    assert set(general.json()) == {"version", "impact", "contained", "preserved", "approval",
+    assert set(general.json()) == {"version", "impact", "contained", "containment", "preserved", "approval",
                                   "deadline", "repair", "notification", "complete", "allowed_actions"}
     assert general.json()["allowed_actions"] == ["approve"]
     denied = http.get("checker", "/investigation")
@@ -406,12 +406,11 @@ def test_http_journey_preserves_unknown_impact_and_separates_repair_from_deliver
 
 def test_absent_contract_rolls_back_state_history_audit_outbox_and_key(http, catalog):
     case = http.case
-    official = EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
     for action, body in (("assess", {"digest": case.source.facts.digest}), ("contain", {})):
         if action == "contain":
             case.stage(action, "contained")
         key = f"retry:{uuid4()}"
-        case.store.catalog = official
+        case.store.catalog = EventCatalog([])
         http.reject("owner", {"action": action, **body}, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key)
         case.store.catalog = catalog
         reply = http.post("owner", {"action": action, **body}, key=key)

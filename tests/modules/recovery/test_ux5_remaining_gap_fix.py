@@ -4,6 +4,7 @@ A held version is stale once the original transaction has a newer result. All da
 providers are synthetic. ux5-remaining-gap-fix.md records the choice of gap and the result
 before the fix.
 """
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -107,6 +108,13 @@ def delivery(client, world, monkeypatch):
     lookup = adapter.lookup
     monkeypatch.setattr(adapter, "lookup", lambda channel, key: lookups.append(key) or lookup(channel, key))
     seed = Seeder(client, world)
+
+    def hold_retry(state):
+        # The automatic retry is due two seconds after the timeout, and a rejection permits it to send again.
+        job, = (row for row in state.jobs.values() if row.message_id == message.id)
+        job.next_attempt_at = utc_now() + timedelta(hours=1)
+
+    world.modules["M09"].repository.atomic(hold_retry)
 
     def fail():
         # Another operator settles the same delivery on its own page.

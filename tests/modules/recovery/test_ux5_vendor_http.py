@@ -1,4 +1,4 @@
-"""UC-21-F via TestClient, with the DEV-8 core, synthetic ports and test catalog."""
+"""UC-21-F via TestClient, with the DEV-8 core, synthetic ports and the generated catalog."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
@@ -407,11 +407,11 @@ def test_unregistered_event_rolls_back_and_does_not_consume_key(http, initial):
         http.approve()
         http.act(BEGIN, "exiting")
         body, status = CHECK, "exiting"
-    proposal = case.store.catalog
-    case.store.catalog = EventCatalog.load(PlatformConfig().event_registry_path)
+    official = case.store.catalog
+    case.store.catalog = EventCatalog([])
     key = "x" * 128
     http.reject(body, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key)
-    case.store.catalog = proposal
+    case.store.catalog = official
     http.act(body, status, key=key)
 
 

@@ -84,14 +84,21 @@ def _response(value: dict, *, replayed: bool | None = None) -> JSONResponse:
 def create_security_incident_router(authenticator: Authenticator, incidents: SecurityIncidents) -> APIRouter:
     router = APIRouter(prefix=INCIDENT_PATH, tags=["M14"])
 
-    def context(request: Request, incident_id: str) -> tuple[Principal, UUID]:
+    def caller(request: Request) -> Principal:
         if len(request.headers.getlist("authorization")) > 1:
             raise PlatformError(401, "AUTHENTICATION_REQUIRED")
         actor = authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
         # No query grammar on these routes, even for fragments discarded by a query parser.
         if request.scope.get("query_string"):
             raise PlatformError(422, "INCIDENT_INPUT_INVALID", "此路徑不接受查詢參數。")
-        return actor, _id(incident_id)
+        return actor
+
+    def context(request: Request, incident_id: str) -> tuple[Principal, UUID]:
+        return caller(request), _id(incident_id)
+
+    @router.get("", operation_id="list_security_incidents")
+    def listing(request: Request):
+        return _response(incidents.list(caller(request)))
 
     @router.get("/{incident_id}", operation_id="get_security_incident")
     def view(request: Request, incident_id: str):
