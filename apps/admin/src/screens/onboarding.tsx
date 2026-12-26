@@ -8,9 +8,9 @@ import type { RenewalRequest, TerminationRequest } from "../features/contracts_e
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
 import { instantMicros } from "../features/analytics/AnalyticsTime";
-import type { AcceptanceReview, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
+import type { AcceptanceReview, ChangeLookup, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
-import { reconcileChange, reserveChange, useChangeHold, type ChangeOperation } from "../features/contracts_entitlements/contractCommand";
+import { changeDigest, reconcileChange, reserveChange, useChangeHold, type ChangeOperation } from "../features/contracts_entitlements/contractCommand";
 import type { DecisionDraft, GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
 import { AvailableServices } from "../features/matching/AvailableServices";
@@ -493,18 +493,24 @@ export function ContractScreen(props: ScreenProps) {
 function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetch; actor: string }) {
   const api = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
-  const session = useMemo(() => ({ live: false }), [api, id, actor]);
+  const session = useMemo<{ live: boolean; lookup?: ChangeLookup }>(() => ({ live: false }), [api, id, actor]);
+  const [recovered, setRecovered] = useState<ChangeOperation>();
   useLayoutEffect(() => {
     session.live = true;
     return () => { session.live = false; };
   }, [session]);
   const [contract, reload] = useViewState<M02View<Contract>>(
-    () => api.getContract(id).then(({ value, etag }) => {
-      if (value.id !== id || !value.tenant_id || !value.customer_id || !Number.isSafeInteger(value.version)
-        || value.version < 1 || etag !== '"' + value.version + '"') throw new Error("無法核對契約版本。");
-      if (session.live) reconcileChange(value, actor);
-      return { kind: "ready" as const, value };
-    }).catch((failure) => m02Failed<Contract>(failure)),
+    async () => {
+      const lookup = session.lookup;
+      session.lookup = undefined;
+      try {
+        const { value, etag } = await api.getContract(id, lookup);
+        if (value.id !== id || !value.tenant_id || !value.customer_id || !Number.isSafeInteger(value.version)
+          || value.version < 1 || etag !== '"' + value.version + '"') throw new Error("無法核對契約版本。");
+        if (session.live) setRecovered(reconcileChange(value, actor, lookup));
+        return { kind: "ready", value };
+      } catch (failure) { return m02Failed<Contract>(failure); }
+    },
     { kind: "loading" }, [session],
   );
   const currentContract = contract.kind === "ready" ? contract.value : null;
@@ -573,8 +579,9 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
     if (!session.live || !currentContract || !actor || hold) return;
     const reservation = reserveChange(currentContract, operation);
     if (!reservation) return;
-    const original = { actor, operation, version: currentContract.version, key: reservation.key, sent: new Date().toISOString() };
+    const original = { actor, operation, version: currentContract.version, key: reservation.key, sent: new Date().toISOString(), digest: "" };
     setChangeError(null);
+    setRecovered(undefined);
     let sent = false;
     try {
       const { value, etag } = await api.getContract(id);
@@ -595,14 +602,21 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
           : `${request.amount} ${terms.quoted_price.currency}`,
         consequence: termination ? "於生效時間終止此契約的服務，其他契約不受影響" : "新增接續期間；目前期間與其他契約不變" })) return;
 
+      const body = termination ? {
+        requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode,
+        customer_request_evidence_id: request.evidenceId, refund_evaluation_required: request.refundEvaluationRequired,
+      } : {
+        amendment_type: "renewal", new_package_version_id: value.package_version_id, effective_at: request.effectiveAt,
+        service_selections: [{ ...terms, quoted_price: { ...terms.quoted_price, amount: request.amount } }],
+        ...(request.consentId ? { customer_consent_evidence_id: request.consentId } : {}),
+      };
+      original.digest = await changeDigest(id, body);
+      if (!session.live) return;
       original.sent = new Date().toISOString();
       reservation.save({ ...original, kind: "unknown" });
       sent = true;
       if (termination) {
-        const result = await api.terminateContract(id, etag, {
-          requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode,
-          customer_request_evidence_id: request.evidenceId, refund_evaluation_required: request.refundEvaluationRequired,
-        }, original.key);
+        const result = await api.terminateContract(id, etag, body, original.key);
         const receipt = result.value;
         if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
           || receipt.application_id !== value.application_id || receipt.version !== value.version + 1
@@ -615,11 +629,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
           return;
         }
       } else {
-        const result = await api.createContractAmendment(id, etag, {
-          amendment_type: "renewal", new_package_version_id: value.package_version_id, effective_at: request.effectiveAt,
-          service_selections: [{ ...terms, quoted_price: { ...terms.quoted_price, amount: request.amount } }],
-          ...(request.consentId ? { customer_consent_evidence_id: request.consentId } : {}),
-        }, original.key);
+        const result = await api.createContractAmendment(id, etag, body, original.key);
         const receipt = result.value;
         if (!receipt?.id || receipt.contract_id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
           || receipt.package_version_id !== value.package_version_id || result.etag !== '"' + (value.version + 1) + '"') return;
@@ -648,11 +658,16 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
     {contract.kind === "error" && <button type="button" onClick={reload}>重試讀取契約</button>}
     <CaseDrawer available={contract.kind === "ready"} open="契約變更、續期與終止" title="契約變更、續期與終止影響">
       {hold?.kind === "unknown" && <StatePanel kind="unknown" request={hold.key} sent={hold.sent}
-        owner="契約營運" last="尚無命令回執" query={reload}
+        owner="契約營運" last="尚無命令回執" query={() => {
+          session.lookup = { operation: hold.operation, key: hold.key };
+          reload();
+        }}
         guidance={`結果尚未確認，請以原操作鍵核對回執。原版本 ${hold.version}，重新載入契約不會解除鎖定。${hold.reference ? "參考識別 " + hold.reference : ""}`} />}
       {hold?.kind === "blocked" && <p role="alert">無法核對原操作，請由原操作人查明，勿重送。</p>}
       {hold?.kind === "changed" && <p role="alert">契約已修改，請重新載入並比較後再決定。</p>}
       {hold?.kind === "confirmed" && <p role="status">已收到操作回執，請重新載入新版契約。</p>}
+      {recovered && !hold && currentContract && <p role="status">已核對原操作回執，{recovered === "terminate_contract"
+        ? "終止通知已登記，請核對生效時間與退款狀態。" : "續約已登記，請核對新期間。"}</p>}
       {contract.kind === "ready" ? <ContractChangePanel key={contract.value.version} contract={contract.value}
         entitlements={entitlements} onReloadEntitlements={reloadEntitlements}
         refund={freshRefund?.value} loadingRefund={!freshRefund && !!contract.value.application_id} onReloadRefund={reloadRefund}

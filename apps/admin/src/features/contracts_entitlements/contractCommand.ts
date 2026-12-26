@@ -1,12 +1,11 @@
 import { clearReservation, reserve, snapshot, useReservation } from "./commandReservation";
-import type { Contract } from "./types";
+import type { ChangeLookup, Contract } from "./types";
 
-export type ChangeOperation = "create_contract_amendment" | "terminate_contract";
-type Marker = {
+export type ChangeOperation = ChangeLookup["operation"];
+type Marker = ChangeLookup & {
   kind: "unknown" | "confirmed" | "changed";
-  operation: ChangeOperation;
   actor: string;
-  key: string;
+  digest?: string;
   version: number;
   sent: string;
   reference?: string;
@@ -42,12 +41,28 @@ export function reserveChange(row: Contract, operation: ChangeOperation) {
   return reserve<Marker>(scope(row), operation);
 }
 
-// GET reports the current version, not the outcome of a particular key.
-// A newer version only clears a definite acknowledgement or CAS rejection.
-export function reconcileChange(row: Contract, actor: string) {
+// M02 canonical_hash sorts even the nested service and price fields. Keep
+// only the fingerprint so a reload can verify the receipt without a POST body.
+export async function changeDigest(contractId: string, body: object) {
+  const json = JSON.stringify({ contract_id: contractId, ...body }, (_, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json));
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// A newer version alone only clears a definite acknowledgement or CAS rejection.
+export function reconcileChange(row: Contract, actor: string, lookup?: ChangeLookup) {
   const name = scope(row);
   const marker = decode(snapshot(name), actor);
-  if (marker && "version" in marker && marker.kind !== "unknown" && row.version > marker.version) {
-    clearReservation(name);
+  if (!marker || !("version" in marker) || row.version <= marker.version) return;
+  if (marker.kind === "unknown") {
+    const receipt = row.change_receipt;
+    if (lookup?.key !== marker.key || lookup.operation !== marker.operation
+      || receipt?.actor_id !== actor || receipt.operation !== marker.operation || receipt.key !== marker.key
+      || receipt.contract_version !== marker.version + 1 || typeof marker.digest !== "string"
+      || !/^[a-f0-9]{64}$/.test(marker.digest) || receipt.request_sha256 !== marker.digest) return;
   }
+  clearReservation(name);
+  return marker.kind === "unknown" ? marker.operation : undefined;
 }
