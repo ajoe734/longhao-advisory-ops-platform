@@ -133,7 +133,7 @@ const version = { ...selector, change_summary: "原制度", applicability: "適�
   created_at: at, created_by: maker, effective_at: null,
   state: "submitted", document_evidence: asset(6), training_evidence: asset(7), filing_receipt: null, decision: null };
 function board(v, row, actions = []) {
-  return { version: v, allowed_actions: actions,
+  return { version: v, allowed_actions: actions, owned_documents: ["contract"],
     lines: [{ ...selector, company_status: "TBD", responsible_role: "compliance_reviewer", baseline_source: "基準",
       gap: "待核", versions: row ? [row] : [] }],
     service_gates: { items: [{ service_scope: scope, company_status: "TBD",

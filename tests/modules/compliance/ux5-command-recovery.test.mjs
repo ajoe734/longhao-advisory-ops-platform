@@ -317,7 +317,7 @@ test("an appended withdrawal cannot resolve the original key when its form disap
 
 test("even the same policy, actor and all three attachments cannot confirm the proposal key", async t => {
   const empty = { ...line, versions: [] };
-  const view = { ...board, lines: [empty], version: 1, allowed_actions: ["propose_compliance_policy"] };
+  const view = { ...board, lines: [empty], version: 1, owned_documents: ["contract"], allowed_actions: ["propose_compliance_policy"] };
   const { model, submit, click, posts, uploads, text, button, reads } = await mount(t, {
     policy: true, roles: ["compliance_reviewer"], "/policies": view,
   });

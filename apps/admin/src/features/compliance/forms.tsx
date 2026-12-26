@@ -213,6 +213,10 @@ function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
   if (!view.allowed_actions.every(textField)) return false;
   if (path === "/policies") {
     return "lines" in view && Array.isArray(view.lines) && view.lines.every(validPolicyLine)
+      && (view.owned_documents === undefined || (Array.isArray(view.owned_documents) && view.owned_documents.every(labelKey)))
+      && (view.open_items === undefined || (Array.isArray(view.open_items) && view.open_items.every(item =>
+        objectRow(item) && [item.service_scope, item.document, item.code, item.responsible_role].every(labelKey)
+        && Number.isSafeInteger(item.revision) && item.revision > 0)))
       && objectRow(view.service_gates) && Array.isArray(view.service_gates.items)
       && view.service_gates.items.every(gate => objectRow(gate) && labelKey(gate.service_scope)
         && textField(gate.company_status) && [gate.customer_display_allowed, gate.service_activation_allowed]

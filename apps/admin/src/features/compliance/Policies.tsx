@@ -51,9 +51,9 @@ function DocumentLine({ commands, board, line, actorId }: {
     const rows = versions(view);
     return !!actorId && !!rows && rows.at(-1)?.state !== "submitted" && prepares(view, "propose_compliance_policy");
   };
-  // Each responsible role prepares only its own documents.
+  // Historical boards can omit the document grants. Never infer them from a board-wide action.
   const prepares = (view: PolicyBoard, action: string) => view.allowed_actions.includes(action)
-    && (view.owned_documents === undefined || view.owned_documents.includes(line.document));
+    && view.owned_documents?.includes(line.document) === true;
   const pending = (view: PolicyBoard) => {
     const row = versions(view)?.at(-1);
     return actorId && row?.state === "pending_effective" ? row : undefined;
@@ -62,7 +62,7 @@ function DocumentLine({ commands, board, line, actorId }: {
     && owing(view).some(item => ["training_evidence", "filing_receipt"].includes(item.code));
   const canActivate = (view: PolicyBoard) => {
     const row = pending(view);
-    return !!row && view.allowed_actions.includes("activate_compliance_policy") && !owing(view).length
+    return !!row && view.allowed_actions.includes("activate_compliance_policy") && !!view.open_items && !owing(view).length
       && ![row.created_by, ...(row.supplements ?? []).map(item => item.actor_id)].some(id => id === actorId);
   };
   const canDecide = (view: PolicyBoard) => {
@@ -281,6 +281,11 @@ export function Policies({ api, actorId }: { api: ComplianceApi; actorId?: strin
     <p>合成核准僅供演練。正式對客顯示與服務啟用須分別核對公司核定結果。</p>
     <button type="button" onClick={() => { if (leaveEditors([commands.slot], "制度改版表單")) reload(); }}>重新載入</button>
     {panel}
+    {board && !board.owned_documents && board.allowed_actions.some(action =>
+      action === "propose_compliance_policy" || action === "supplement_compliance_policy") &&
+      <p role="alert">缺少負責文件範圍，暫停送審與補件。請重新載入。</p>}
+    {board && !board.open_items && board.allowed_actions.includes("activate_compliance_policy") &&
+      <p role="alert">缺少生效前置清單，暫停生效查核。請重新載入。</p>}
     {board && board.service_gates.items.map(gate => <section key={`${gate.service_scope}:${board.version}`}>
         <h4>{services[gate.service_scope]}</h4>
         <p>公司核定 {gate.company_status === "approved" ? "已核定" : "TBD"} · 對客顯示 {gate.customer_display_allowed ? "已允許" : "關閉"} · 服務啟用 {gate.service_activation_allowed ? "已允許" : "關閉"}</p>

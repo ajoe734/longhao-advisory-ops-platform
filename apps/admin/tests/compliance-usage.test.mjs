@@ -107,6 +107,11 @@ async function login(t, actor) {
       if (view.deviations) hooks.changeReviewReply(String(url), view);
       reply.body = JSON.stringify(body);
     }
+    if (method === "GET" && hooks.omitPolicyField && String(url).endsWith("/policies")) {
+      const board = JSON.parse(reply.body);
+      delete board[hooks.omitPolicyField];
+      reply.body = JSON.stringify(board);
+    }
     if (method === "GET" && hooks.missingPreview === String(url)) {
       const material = JSON.parse(reply.body);
       material.versions.at(-1).content = "";
@@ -390,6 +395,13 @@ test("S18.3 an approval waits for its prerequisites and names who owes them", as
   await owner.submit("補生效前置", { training: fresh("合成訓練"), filing: fresh("合成回執"), note: "合成補件" });
   await owner.seen("已補件。須由未參與準備者查核後才生效。");
   assert.equal(owner.button("查核前置並標為合成生效"), undefined);
+  boss.hooks.omitPolicyField = "open_items";
+  await boss.press("重新載入");
+  await boss.seen("合成補件");
+  assert.equal(boss.button("查核前置並標為合成生效"), undefined);
+  assert.equal(boss.posts("/activations").length, 0);
+  assert.match(boss.text(), /缺少生效前置清單/);
+  boss.hooks.omitPolicyField = undefined;
   await boss.press("重新載入");
   boss.hooks.lose = url => url.endsWith("/activations");
   await boss.submit("查核前置並標為合成生效", { reason: "合成前置查核", evidence: fresh("合成查核依據") });
@@ -627,6 +639,21 @@ test("S18.2 人工核驗的停止時間、通路與位置須與原筆一致，�
   assert.equal(checker.posts("/takedown-verifications").length, 1);
   assert.deepEqual(checker.posts("/command-receipts:lookup").map(post => post.body.idempotency_key),
     Array(3).fill(sent.headers["idempotency-key"]));
+});
+
+test("S18.3 缺負責文件範圍時只讀，重取後只開放本人負責的文件", async t => {
+  const owner = await login(t, "contract-supervisor");
+  owner.hooks.omitPolicyField = "owned_documents";
+  await owner.press("制度版本");
+  await owner.seen("責任職務");
+  const editors = () => owner.buttons().filter(button => button.textContent === "建立制度版本並送審");
+  assert.equal(editors().length, 0);
+  assert.match(owner.text(), /缺少負責文件範圍/);
+  owner.hooks.omitPolicyField = undefined;
+  await owner.press("重新載入");
+  await owner.until(() => editors().length === 2);
+  for (const editor of editors()) assert.match(editor.closest("details").textContent, /^服務契約/);
+  assert.deepEqual(owner.writes, []);
 });
 
 // Built HTML, CSS and JS with the same in-process HTTP application as the DOM suite.
