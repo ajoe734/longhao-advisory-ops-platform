@@ -146,6 +146,7 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
   const contract = label(progress.contract_state ?? "pending");
   const finance = roles.some(role => ["finance_operator", "finance_checker"].includes(role));
   const awaitingReceipt = payment.state === "pending" && !!payment.id;
+  const unmatched = accepted && payment.state === "received" && progress.waiting_on === "payment";
   const period = progress.service_period;
   return [
     { name: "客簽", state: signatureLabels[signature.state] ?? label(signature.state), owner: "客戶",
@@ -165,10 +166,10 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
         {period && <>・服務 {taipei(period.starts_at)} 至 {taipei(period.ends_at)}</>}</>,
       next: progress.termination_effective_at && progress.contract_state !== "terminated"
         ? <>已登記終止，預定於 {taipei(progress.termination_effective_at)} 生效</> : undefined },
-    { name: "財會收款", state: awaitingReceipt ? "款項待查" : label(payment.state), owner: "財會",
+    { name: "財會收款", state: unmatched ? "已收款，待核對契約明細" : awaitingReceipt ? "款項待查" : label(payment.state), owner: "財會",
       basis: payment.id ? <>原款項 {payment.id}</> : "財會確認；付款頁成功不等於入帳",
-      blocking: !ended && accepted && payment.state === "pending",
-      next: awaitingReceipt ? <>由財會查核原交易，請勿再次付款。{finance && !member && <a href="#/finance/reconciliation">收款與對帳</a>}</>
+      blocking: !ended && accepted && (payment.state === "pending" || unmatched),
+      next: awaitingReceipt || unmatched ? <>由財會查核原交易，請勿再次付款。{finance && !member && <a href="#/finance/reconciliation">收款與對帳</a>}</>
         : payment.state === "pending" && !ended ? "等待財會確認原交易" : payment.state === "received" ? "已收款不代表公司必須承接"
         : payment.state === "refund_review" ? <>沿原筆款項處理退回，不另建應收{finance && <> · <a href="#/finance/refunds">開啟退款工作</a></>}</> : undefined },
     { name: "訊號權益", state: label(entitlement.state), owner: "系統", basis: entitlement.active_ids.length

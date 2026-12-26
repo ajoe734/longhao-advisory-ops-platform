@@ -604,7 +604,7 @@ class Subscriptions:
                 # Never guess which transaction to trace when several are outstanding.
                 candidates = [row.id for (owner, _), row in state.payments.items()
                               if owner == tenant and row.application_id == app_id and row.status in {"pending", "authorized"}
-                              and self._renewal_lines(contract, periods, row, state.invoices.get((tenant, row.invoice_id)))]
+                              and self._invoice_periods(contract, periods, row, state.invoices.get((tenant, row.invoice_id)))]
                 return candidates[0] if len(candidates) == 1 else None
             return {"state": "pending", "id": self._read("M14", unanswered)}
         condition = payments.condition_ref(tenant, app_id)
@@ -837,8 +837,8 @@ class Subscriptions:
             state, context, "retry_activation_sync", "contract", contract.id, contract.version, correlation, result, reason))
 
     @staticmethod
-    def _renewal_lines(contract: Contract, periods: dict[str, ContractService], payment, invoice) -> tuple[str, ...]:
-        """Use the same original invoice for a pending lookup and a confirmed renewal."""
+    def _invoice_periods(contract: Contract, periods: dict[str, ContractService], payment, invoice) -> tuple[str, ...]:
+        """Each invoice line must identify one agreed service, period and price."""
         if (invoice is None or payment.application_id != contract.application_id
                 or payment.customer_id != contract.customer_id or invoice.customer_id != contract.customer_id
                 or invoice.contract_id != contract.id or payment.amount != invoice.total_amount
@@ -869,7 +869,7 @@ class Subscriptions:
             payment = state.payments.get((tenant, payment_id))
             if payment is None or payment.status != "paid":
                 return ()
-            return self._renewal_lines(contract, periods, payment, state.invoices.get((tenant, payment.invoice_id)))
+            return self._invoice_periods(contract, periods, payment, state.invoices.get((tenant, payment.invoice_id)))
         return self._read("M14", query) or ()
 
     def matches_payment(self, tenant: str, app_id: str, payment_id: str) -> bool:
@@ -877,24 +877,23 @@ class Subscriptions:
         if record is None:
             return True
         contract, entitlements = self._contract_status(record)
-        if contract is not None:
-            # A renewed period has its own invoice and must not change what the first one needs.
-            first = self._read("M02", lambda state: {
-                row.id for (owner, _), row in state.contract_services.items()
-                if owner == tenant and row.contract_id == contract.id and row.predecessor_service_id is None})
-            entitlements = tuple(row for row in entitlements if row.contract_service_id in first)
-        if contract is None:
+        if contract is None or contract.customer_id != record.customer_id or contract.application_id != app_id:
             return False
+        # The original invoice must cover every initial selection, even if a renewal is already on file.
+        first = self._read("M02", lambda state: {
+            row.id: row for (owner, _), row in state.contract_services.items()
+            if owner == tenant and row.contract_id == contract.id and row.predecessor_service_id is None})
+        if len(first) != len(record.selections) or not first.keys() <= {row.contract_service_id for row in entitlements}:
+            return False
+
         def query(state):
             payment = state.payments.get((tenant, payment_id))
             if not payment or payment.status != "paid" or payment.currency != "TWD" or payment.amount != record.total:
                 return False
             invoice = state.invoices.get((tenant, payment.invoice_id))
-            return (payment.application_id == app_id and payment.customer_id == record.customer_id
-                    and invoice is not None and invoice.contract_id == contract.id and invoice.total_amount == record.total
-                    and invoice.currency == payment.currency and len(invoice.lines) == len(entitlements)
+            covered = self._invoice_periods(contract, first, payment, invoice)
+            return (bool(covered) and set(covered) == first.keys()
                     and all(row.quantity == 1 for row in invoice.lines)
-                    and {row.contract_service_id for row in invoice.lines} == {row.contract_service_id for row in entitlements}
                     and sorted(row.untaxed_amount + row.tax_amount for row in invoice.lines)
                     == sorted(Decimal(row["quoted_price"]["amount"]) for row in record.selections))
         return self._read("M14", query) is True
