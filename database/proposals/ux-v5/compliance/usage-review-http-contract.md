@@ -2,7 +2,7 @@
 
 UX5-COMPLIANCE-DEV-16 接回 [UX5-COMPLIANCE](../../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md) 的 S18.2。路由在 [http.py](../../../../apps/api/src/modules/compliance/http.py)，領域規則見[使用比對契約](usage-review-contract.md)，保存與事件見[持久化契約](persistence-contract.md)，實測見[驗收紀錄](../../../../tests/modules/compliance/ux5-usage-review-http.md)。
 
-**路由已掛載並列入 `api/openapi.yaml`，S18.2 畫面已接線。** 活動支出欄位尚待套用下方的契約提案。角色沿用現有名稱，待 RBAC 權責人核定。
+**路由已掛載並列入 `api/openapi.yaml`，S18.2 畫面已接線。** 活動支出僅在取得可信分攤時出現。角色沿用現有名稱，待 RBAC 權責人核定。
 
 ## 1. 路徑與角色
 
@@ -25,6 +25,7 @@ UX5-COMPLIANCE-DEV-16 接回 [UX5-COMPLIANCE](../../../../project/ux-v5-workpack
 - 偏離沒有獨立的登錄端點。登錄使用時，服務以受信來源的實際內容與核准版比對，不符即開案。請求不能自稱相符或偏離。
 - **`/uses` 判定為偏離時仍回 201**，本文是公開素材，`uses` 不含這一筆，`allowed_actions` 也不再有 `record_compliance_material_use`。呼叫端必須再讀 `/usage-review` 才知道開了案。
 - 止用只登記要求，**不會通知任何通路**。
+- 合成通路的 `takedown` 回執必須帶原 `request_id`、`channel` 及 `placement_ref`。同一版位的其他撤回要求仍待各自的回執。
 - 結案者不得是素材製作者、使用登錄人、止用提出人或回執所載執行人，即使同時具備覆核角色。
 
 ## 2. 審查投影
@@ -56,7 +57,7 @@ GET 通過原角色、租戶與素材可見性檢查，離開儲存交易後，�
 
 錯置、時間不符、金額越界或讀取故障回 503 `COMPLIANCE_HANDOFF_UNAVAILABLE`。僅合成環境以 `SyntheticChannel` 提供資料，限平台管理者透過既有開發入口宣告。尚無 UC-15、UC-21 正式來源驗證。
 
-[usage-expense.patch](usage-expense.patch) 只提議在本卡新增的 `ComplianceReviewedUse` 加入選填的 `expense` 及回應驗證案例。消費端是 S18.2。舊回應仍合法，但現行封閉 schema 會拒絕含此欄位的合成 GET。共用契約整合時須同步產生器與 OpenAPI，再做再生成比對。命令輸入、事件、資料表與權限不變。
+本卡新增的 `ComplianceReviewedUse` 已納入選填的 `expense`。S18.2 讀取該欄位，舊回應仍合法。命令輸入、事件、資料表與權限不變。[回應驗證](../../../../tests/modules/compliance/test_ux5_subflow_behavior.py) 使用 `ComplianceUsageReview` 檢查含分攤的 GET，並比對使用與轉出命令的原收據。
 
 ## 3. 標頭
 

@@ -1290,8 +1290,10 @@ add('ComplianceUsageCheck',{'use_id':U,'status':compliance_content_status,'readb
 add('ComplianceUsageConfirmation',{'use_id':U,'actor_id':U,'at':T,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence')})
 add('ComplianceReviewedUse',{**S['ComplianceMaterialUse']['properties'],'deviation_id':nullable(U),'content_status':compliance_content_status,
     'match':nullable(ref('ComplianceUsageMatch')),'filing':ref('ComplianceUsageFiling'),'checks':compliance_history('ComplianceUsageCheck'),
-    'confirmation':nullable(ref('ComplianceUsageConfirmation'))})
-compliance_optional('ComplianceReviewedUse',('activity','consent_evidence'))
+    'confirmation':nullable(ref('ComplianceUsageConfirmation')),
+    'expense':obj({'voucher_id':U,'allocation_version':{'type':'integer','minimum':1,'maximum':9007199254740991},
+                   'amount_twd_cents':{'type':'integer','minimum':0,'maximum':9007199254740991}})})
+compliance_optional('ComplianceReviewedUse',('activity','consent_evidence','expense'))
 add('ComplianceTakedownLookup',{'at':T,'actor_id':U,'outcome':enum('stopped','unknown'),'reference':nullable(compliance_text(500))})
 add('ComplianceTakedownReceipt',{'reference':compliance_text(500),'stopped_at':T,'executed_by':nullable(U),'confirmed_at':T,
     'verified_by':U,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence')},['reference','stopped_at','executed_by','confirmed_at'],

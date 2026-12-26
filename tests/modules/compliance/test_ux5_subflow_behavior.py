@@ -901,7 +901,7 @@ def test_stop_receipt_belongs_to_one_request_even_when_materials_share_a_placeme
     assert second["new_use_blocked"]
 
 
-def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(platform, monkeypatch):
+def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(platform, monkeypatch, schemas):
     client, runtime = platform
     channel = runtime.compliance_usage_source
     desk = Site(client, channel)
@@ -939,7 +939,7 @@ def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(plat
     assert declare({**incident, "incident_id": str(uuid4())}) == 409
     assert declare({**allocation, "allocation_version": 1}) == 409
     with effects(desk, 0):
-        shown = desk.review(uid)
+        shown = facts(checked(read(client, path, AUDITOR), 200, schemas, "ComplianceUsageReview"))
         assert shown["version"] == review["version"] and shown["new_use_blocked"]
         [opened] = shown["deviations"]
         assert opened["state"] == "open" and opened["escalation"]["incident_ref"] == incident["incident_id"]
