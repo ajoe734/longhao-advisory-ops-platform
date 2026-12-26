@@ -2,8 +2,8 @@
 
 UC-18-A and B use the DEV-16 composition, in memory and on a disposable PostgreSQL. UC-18-C
 starts from an empty policy board, so it uses a new in-memory application for every case.
-Product gaps found while writing these cases are not asserted as correct here. They are
-listed with a runnable reproduction in ux5-subflow-behavior.md.
+The gaps found while writing these cases, and where each was closed, are listed in
+ux5-subflow-behavior.md.
 """
 from contextlib import contextmanager
 from uuid import uuid4
@@ -12,18 +12,20 @@ import pytest
 
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID as TENANT
 from modules.compliance.policy import DOCUMENTS
-from modules.compliance.service import CREATE, DECIDE, POLICY_DECIDE, PROPOSE, REVISE, SUBMIT, USE
-from modules.compliance.usage_review import CLOSE, RECHECK, TAKEDOWN
+from modules.compliance.service import (
+    ACTIVATE, CREATE, DECIDE, POLICY_DECIDE, PROPOSE, REVISE, SUBMIT, SUPPLEMENT, USE,
+)
+from modules.compliance.usage_review import CLOSE, FILE, RECHECK, TAKEDOWN
 from qa.test_ux_v4_compliance import (
     AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, draft, problem, read, target, use, write,
 )
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_postgres_recovery import counts, lookup
-from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, page, stopped
+from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, facts, page, stopped
 from tests.modules.compliance.test_ux5_usage_review_http import (
     BOTH, PLACEMENT, ROUTES, application, mounted, site,
 )
-from tests.modules.compliance.test_ux5_usage_review_postgres import cluster, proposed
+from tests.modules.compliance.test_ux5_usage_review_postgres import cluster
 
 COLLEAGUE = "colleague"  # A second person with the marketing role only.
 UNSUPPORTED = "合成宣傳稿。pool 年化報酬 18%，即客戶實際績效。"
@@ -37,7 +39,7 @@ def desk():
 
 
 @contextmanager
-def effects(site, commands, *, events=None, denied=0):
+def effects(site, commands, *, denied=0):
     """Each command keeps one success audit and one receipt. A refusal keeps neither."""
     def seen():
         if site.db:
@@ -50,12 +52,12 @@ def effects(site, commands, *, events=None, denied=0):
     before = seen()
     yield
     added = tuple(now - then for now, then in zip(seen(), before))
-    assert added == (commands, commands, commands if events is None else events, denied)
+    assert added == (commands, commands, commands, denied)
 
 
-def commit(site, path, body, actor, version, *, status=200, events=None):
+def commit(site, path, body, actor, version, *, status=200):
     key = str(uuid4())
-    with effects(site, 1, events=events):
+    with effects(site, 1):
         response = write(site.client, path, body, actor, version=version, key=key)
     assert response.status_code == status, response.text
     assert response.headers["Idempotency-Replayed"] == "false"
@@ -98,18 +100,23 @@ def approve(site, view, row, reason="合成核准指定範圍"):
 
 
 def usage(site, view, row, actor=MARKETING, *, deviates=False, **overrides):
-    """A deviation has a published event only in the proposed registry used with PostgreSQL."""
     body = use(site.client, row, **overrides)
-    events = 0 if deviates and not site.db else 1
-    saved, key = commit(site, f"/materials/{view['id']}/uses", body, actor, view["version"], status=201, events=events)
+    saved, key = commit(site, f"/materials/{view['id']}/uses", body, actor, view["version"], status=201)
+    assert bool(saved["uses"] == view["uses"]) == deviates
     return saved, (view["version"], body, actor, saved, key)
 
 
 def reviewed(site, name, review, body, actor):
-    saved, _ = commit(site, f"/materials/{review['material_id']}{ROUTES[name]}", body, actor, review["version"],
-                      events=1 if site.db else 0)
-    assert saved == site.review(review["material_id"])
-    return saved
+    saved, _ = commit(site, f"/materials/{review['material_id']}{ROUTES[name]}", body, actor, review["version"])
+    assert facts(saved) == site.review(review["material_id"])
+    return facts(saved)
+
+
+def filed(site, review):
+    """The people's judgement, not a rule of the company. That rule is still to be approved."""
+    body = {"subject_id": review["deviations"][-1]["id"], "requirement": "not_required", "basis": "合成申報判斷",
+            "receipt_asset_id": None}
+    return reviewed(site, FILE, review, body, REVIEWER)
 
 
 # ---- UC-18-A ----------------------------------------------------------------
@@ -286,10 +293,11 @@ def test_b_e01_a_rewritten_page_is_stopped_and_only_a_new_approval_goes_live(sit
     closing = {"case_id": case["id"], "reason": "合成複驗已止用",
                "evidence_asset_id": asset(site.client, f"合成複驗 {uuid4()}", REVIEWER)["asset_id"]}
     refuse(site, path + ROUTES[CLOSE], closing, SUPERVISOR, 10, 403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED", denied=1)
-    reviewed(site, CLOSE, site.review(view["id"]), closing, REVIEWER)
-    refuse(site, path + "/uses", use(site.client, row), MARKETING, 11, 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+    refuse(site, path + ROUTES[CLOSE], closing, REVIEWER, 10, 409, "COMPLIANCE_FILING_INCOMPLETE")
+    reviewed(site, CLOSE, filed(site, site.review(view["id"])), closing, REVIEWER)
+    refuse(site, path + "/uses", use(site.client, row), MARKETING, 12, 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
     site.publish(view, page(placement=PLACEMENT, content="合成更正稿"))
-    view, _ = usage(site, {**view, "version": 11}, fixed)
+    view, _ = usage(site, {**view, "version": 12}, fixed)
 
     final = site.review(view["id"])
     assert [(item["revision"], item["content_status"]) for item in final["uses"]] == [
@@ -299,11 +307,7 @@ def test_b_e01_a_rewritten_page_is_stopped_and_only_a_new_approval_goes_live(sit
         assert final["deviations"][0][key] == case[key]
     assert view["versions"][0] == {**row, "state": "superseded"}
     original(site, USE, view["id"], *good)
-    # DEV-16 has no receipt rule for a deviation. The original key returns its original result.
-    version, body, actor, saved, key = bad
-    with effects(site, 0):
-        again = site.send(USE, view["id"], body, actor, version, key=key)
-    assert again.json() == saved and again.headers["Idempotency-Replayed"] == "true"
+    original(site, USE, view["id"], *bad)
 
 
 def test_b_e02_a_missing_takedown_receipt_keeps_the_review_unfinished(site):
@@ -344,18 +348,23 @@ def test_b_e02_a_missing_takedown_receipt_keeps_the_review_unfinished(site):
     assert [item["outcome"] for item in social_target["takedown"]["lookups"]] == ["unknown", "unknown", "stopped"]
     refuse(site, path + ROUTES[CLOSE], closing, SUPERVISOR, review["version"],
            403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED", denied=1)
-    review = reviewed(site, CLOSE, review, closing, REVIEWER)
+    review = reviewed(site, CLOSE, filed(site, review), closing, REVIEWER)
     assert review["deviations"][0]["state"] == "closed" and review["deviations"][0]["use"] == case["use"]
 
 
 # ---- UC-18-C ----------------------------------------------------------------
 
 
-def policy(site, document, impact="合成影響：舊契約沿用原版至期滿，在途案件依送件時版本。", actor=REVIEWER):
+TRANSITION = {"existing_contracts": "合成過渡：舊契約沿用原版至期滿。", "in_flight_cases": "合成過渡：在途案件依送件時版本。"}
+
+
+def policy(site, document, impact="合成影響：舊契約沿用原版至期滿，在途案件依送件時版本。", actor=REVIEWER, *,
+           transition=TRANSITION):
     files = {name: asset(site.client, f"{document} {name} {uuid4()}", actor)["asset_id"]
              for name in ("document_asset_id", "training_asset_id", "filing_receipt_asset_id")}
     return {"service_scope": SCOPE, "document": document, "change_summary": f"合成修訂 {document}",
-            "applicability": "合成新訂閱", "system_impact": impact, "filing_note": "合成送件紀錄", **files}
+            "applicability": "合成新訂閱", "system_impact": impact, "filing_note": "合成送件紀錄", **files,
+            **({"transition": transition} if transition else {})}
 
 
 def propose(site, board, body, actor=REVIEWER):
@@ -431,7 +440,12 @@ def test_c_e01_an_assessment_missing_old_contracts_is_returned_and_supplemented(
     view, row = new_service_material(desk)
     [first] = versions(board)
     omitted, complete = "合成影響：只列新訂閱。", "合成影響：舊契約沿用 v1 至期滿，在途案件依送件時版本。"
-    board, _ = propose(desk, board, policy(desk, "contract", omitted))
+    board, _ = propose(desk, board, policy(desk, "contract", omitted, transition=None))
+    gap = {"service_scope": SCOPE, "document": "contract", "revision": 2, "responsible_role": "contract_supervisor",
+           "code": "transition"}
+    assert board["open_items"] == [gap]
+    early = ruling(desk, versions(board)[1], "approve", "合成漏列仍核定", SUPERVISOR, service_scope=SCOPE, document="contract")
+    refuse(desk, "/policies/decisions", early, SUPERVISOR, board["version"], 409, "COMPLIANCE_POLICY_TRANSITION_REQUIRED")
     reason = "未列既有契約與在途案件的過渡規則。"
     returned_board, key, ruled = judged(desk, board, "contract", "return", reason)
     old, returned = versions(returned_board)
@@ -446,6 +460,7 @@ def test_c_e01_an_assessment_missing_old_contracts_is_returned_and_supplemented(
     # The supplement joins the same document line, so the omission and its correction stay comparable.
     board, _ = propose(desk, returned_board, policy(desk, "contract", complete, BOTH), BOTH)
     assert versions(board)[:2] == [old, returned] and versions(board)[2]["system_impact"] == complete
+    assert versions(board)[2]["transition"] == TRANSITION and board["open_items"] == []
     own = ruling(desk, versions(board)[2], "approve", "合成自核", BOTH, service_scope=SCOPE, document="contract")
     refuse(desk, "/policies/decisions", own, BOTH, board["version"],
            403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED", denied=1)
@@ -471,7 +486,6 @@ def test_c_e02_missing_training_or_approval_keeps_the_new_rules_unapplied(desk):
     body = policy(desk, last)
     incomplete = {key: value for key, value in body.items() if key != "training_asset_id"}
     for changed, code in ((incomplete, "COMPLIANCE_INVALID_REQUEST"),
-                          ({**body, "training_asset_id": None}, "COMPLIANCE_INVALID_REQUEST"),
                           ({**body, "training_asset_id": str(uuid4())}, "COMPLIANCE_EVIDENCE_UNAVAILABLE")):
         refuse(desk, "/policies/versions", changed, REVIEWER, board["version"], 422, code)
     assert board_of(desk)["lines"] == board["lines"]
@@ -487,7 +501,42 @@ def test_c_e02_missing_training_or_approval_keeps_the_new_rules_unapplied(desk):
     [entry] = [item for item in versions(board, last) if item["state"] == "submitted"]
     assert entry["training_evidence"]["asset_id"] == body["training_asset_id"] and entry["effective_at"] is None
     waiting()
-    judged(desk, board, last, "approve")
+    board = judged(desk, board, last, "return", "合成改為先核定後補訓練")[0]
+    board, _ = propose(desk, board, {**policy(desk, last), "training_asset_id": None})
+
+    # Approved but not in force: the board names what is missing and who owes it.
+    pending, decided, approval = judged(desk, board, last, "approve")
+    entry = versions(pending, last)[2]
+    assert (entry["state"], entry["effective_at"], entry["training_evidence"]) == ("pending_effective", None, None)
+    assert [(item["code"], item["responsible_role"]) for item in pending["open_items"]] == [
+        ("training_evidence", "compliance_reviewer")]
+    waiting()
+    selector = {"service_scope": SCOPE, "document": last, **target(entry)}
+
+    def activation(actor):
+        return {**selector, "reason": "合成生效查核",
+                "evidence_asset_id": asset(desk.client, f"合成生效查核 {uuid4()}", actor)["asset_id"]}
+
+    refuse(desk, "/policies/activations", activation(SUPERVISOR), SUPERVISOR, pending["version"],
+           409, "COMPLIANCE_POLICY_PREREQUISITE_MISSING")
+    supplement = {**selector, "training_asset_id": asset(desk.client, f"合成訓練 {uuid4()}", REVIEWER)["asset_id"],
+                  "filing_receipt_asset_id": None, "note": "合成訓練補件"}
+    refuse(desk, "/policies/supplements", supplement, MARKETING, pending["version"], 403, "AUTHORIZATION_DENIED")
+    supplied, added = commit(desk, "/policies/supplements", supplement, REVIEWER, pending["version"])
+    assert versions(supplied, last)[2]["training_evidence"] is None and supplied["open_items"] == []
+    waiting()  # Complete, but nobody independent has confirmed it yet.
+    refuse(desk, "/policies/activations", activation(REVIEWER), REVIEWER, supplied["version"],
+           403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED", denied=1)
+    confirmed = activation(SUPERVISOR)
+    active, activated = commit(desk, "/policies/activations", confirmed, SUPERVISOR, supplied["version"])
+    entry = versions(active, last)[2]
+    assert entry["state"] == "approved" and entry["effective_at"] == entry["activation"]["at"] > entry["decision"]["at"]
     view, _ = usage(desk, view, row)
-    assert cited(view) == {**dict.fromkeys(ready, 1), last: 2}
+    assert cited(view) == {**dict.fromkeys(ready, 1), last: 3}
     assert gates_closed(desk)
+    for operation, before, body, actor, saved, key in (
+        (POLICY_DECIDE, board, approval, SUPERVISOR, pending, decided),
+        (SUPPLEMENT, pending, supplement, REVIEWER, supplied, added),
+        (ACTIVATE, supplied, confirmed, SUPERVISOR, active, activated),
+    ):
+        original(desk, operation, TENANT, before["version"] - 1, body, actor, saved, key)

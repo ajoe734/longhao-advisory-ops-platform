@@ -526,6 +526,8 @@ def test_multiple_uses_keep_their_own_policy_references_after_replacement(platfo
     def revise_policy(document, decision):
         version = decisions[-1][-1]["version"]
         proposal = {**template, "document": document, "change_summary": f"合成修訂 {version}",
+                    "transition": {"existing_contracts": "合成過渡：舊約沿用原版。",
+                                   "in_flight_cases": "合成過渡：依送件時版本。"},
                     "filing_receipt_asset_id": (
                         asset(client, f"合成送件回執 {version}", REVIEWER)["asset_id"]
                         if decision == "approve"
