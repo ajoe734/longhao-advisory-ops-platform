@@ -11,6 +11,8 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+
+from qa.test_ux_v4_audit import PLAN_DETAILS
 from fastapi.testclient import TestClient
 
 from database.tools.verify_database import numbered_migrations
@@ -33,7 +35,7 @@ def success(response):
 
 def write_plan(client):
     draft = {**PERIOD, "title": "合成稽核", "kind": "project", "objective": "查核全部狀態",
-             "reviewer_id": identity(client, REVIEWER)}
+             **PLAN_DETAILS, "reviewer_id": identity(client, REVIEWER)}
     plan = success(post(client, "/plans", draft))
     path = "/plans/" + plan["id"]
     success(post(client, path + "/approval", {"note": "合成核定"}, REVIEWER, version=1))
@@ -96,7 +98,7 @@ def test_absent_database_is_not_a_memory_host(tmp_path):
     with platform(tmp_path, Source()) as client:
         assert get(client, "/workspace").status_code == 503
         assert post(client, "/plans", {**PERIOD, "title": "合成稽核", "kind": "project", "objective": "查核全部狀態",
-                                       "reviewer_id": identity(client, REVIEWER)}).status_code == 503
+                                       **PLAN_DETAILS, "reviewer_id": identity(client, REVIEWER)}).status_code == 503
         assert not client.app.state.runtime.store.outbox()
 
 
@@ -239,7 +241,7 @@ def test_postgres_return_revise_scope_gap_access_and_amendment(cluster):
     with platform(root, source) as client:
         removed = {"aggregate_type": "invoice", "aggregate_id": str(uuid4())}
         draft = {**PERIOD, "title": "新範圍", "kind": "annual", "objective": "範圍投影",
-                 "reviewer_id": identity(client, REVIEWER)}
+                 **PLAN_DETAILS, "reviewer_id": identity(client, REVIEWER)}
         plan = success(post(client, "/plans", {**draft, "scopes": [removed]}))
         path = "/plans/" + plan["id"]
         success(post(client, path + "/approval", {"decision": "return", "note": "修正範圍"}, REVIEWER, version=1))

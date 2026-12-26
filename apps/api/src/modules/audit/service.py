@@ -20,6 +20,7 @@ from .population import CAPACITY, digest, lock_selection, select, selection_comp
 from .workpaper_response import RESPOND_WORKPAPER, WORKPAPER_RESPONDED
 
 PLAN = "audit_plan"
+PLAN_DETAILS = ("legal_entity", "sampling_method", "resources", "schedule", "exclusion_reason")
 CREATE = "create_audit_plan"
 REVISE = "revise_audit_plan"
 APPROVE = "approve_audit_plan"
@@ -374,7 +375,7 @@ class AuditService:
         body = self._normalize_plan_body(cmd.payload, actor)
         scope = {key: body[key] for key in ("period_start", "period_end", "scopes")}
         for key in ("kind", "title", "objective", "period_start", "period_end", "scopes", "reviewer_id",
-                    "supersedes_plan_id", "resource_impact"):
+                    "supersedes_plan_id", "resource_impact", *PLAN_DETAILS):
             if key in body:
                 record[key] = body[key]
         record["scope_sha256"] = digest(scope)
@@ -393,6 +394,8 @@ class AuditService:
             }
             record.setdefault("approval_returns", []).append(entry)
             return self._complete(record, cmd, actor, "return", focus_id=entry["id"], change="plan_return")
+        if not all(record.get(key, "").strip() for key in PLAN_DETAILS):
+            raise PlatformError(409, "AUDIT_PLAN_DETAILS_REQUIRED")
         record.update(state="fieldwork", sampling_policy=deepcopy(self.sampling_policy), approval={
             "actor_id": str(actor.actor_id), "at": wire_time(), "scope_sha256": record["scope_sha256"],
             "note": cmd.payload["note"],

@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+
+from qa.test_ux_v4_audit import PLAN_DETAILS
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import PlatformRuntime
@@ -124,7 +126,7 @@ def population_plan_body(client, *, kind="annual", title="合成年度稽核計�
         "kind": kind,
         "title": title,
         "objective": "獨立抽樣含成功、失敗與拒絕之完整母體",
-        "reviewer_id": identity(client, REVIEWER),
+        **PLAN_DETAILS, "reviewer_id": identity(client, REVIEWER),
     }
 
 
@@ -1107,7 +1109,7 @@ def test_gap_g1_a_n01_plan_scope_supports_research_member_aml_and_permission_wor
             "period_start": "2025-01-01",
             "period_end": "2025-02-01",
             "scopes": [scope],
-            "reviewer_id": identity(client, REVIEWER),
+            **PLAN_DETAILS, "reviewer_id": identity(client, REVIEWER),
         },
         LEAD,
     )

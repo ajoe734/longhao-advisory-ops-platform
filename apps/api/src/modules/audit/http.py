@@ -24,6 +24,7 @@ from .service import (
     AuditService,
 )
 from .workpaper_response import RESPOND_WORKPAPER
+from .service import PLAN_DETAILS
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
 _ETAG = re.compile(rb'^"([1-9][0-9]{0,17})"$')
@@ -66,7 +67,7 @@ async def _request_body(request: Request, name: str) -> dict:
     if any(item == "" for item in cleaned.values()):
         raise PlatformError(422, "AUDIT_REQUIRED_TEXT")
     # UUID values are identifiers, including when the client writes them in uppercase.
-    for key in ("reviewer_id", "source_event_id", "owner_id", "workpaper_id", "supersedes_plan_id", "related_finding_id"):
+    for key in ("reviewer_id", "source_event_id", "owner_id", "workpaper_id", "supersedes_plan_id", "related_plan_id", "related_finding_id"):
         if key in cleaned:
             cleaned[key] = str(UUID(cleaned[key]))
     if "sample_ids" in cleaned:
@@ -255,6 +256,7 @@ def register(runtime) -> None:
         patch = await _request_body(request, "AuditPlanAmendmentRequest")
         merged = {
             **{k: prior[k] for k in ("kind", "title", "objective", "period_start", "period_end", "scopes", "reviewer_id")},
+            **{k: prior[k] for k in PLAN_DETAILS if k in prior},
             **patch,
             "supersedes_plan_id": str(plan_id), "_prior_version": prior_version,
         }

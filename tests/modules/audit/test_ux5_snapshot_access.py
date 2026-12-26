@@ -6,6 +6,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from qa.test_ux_v4_audit import PLAN_DETAILS
+
 from longhao_platform.types import PlatformError
 from modules.audit.service import APPROVE, PLAN
 from modules.finance_control.domain import ActorContext, ForbiddenError
@@ -43,7 +45,7 @@ def sampled(platform, schemas, monkeypatch):
     monkeypatch.setattr(audit, "sampling_policy", POLICY)
     path, _ = approve_plan(client, {
         **PERIOD, "title": "合成稽核", "kind": "project", "objective": "核對封存證據",
-        "reviewer_id": str(REVIEWER_USER.actor_id),
+        **PLAN_DETAILS, "reviewer_id": str(REVIEWER_USER.actor_id),
     }, LEAD, schemas)
     body = {"source_event_id": selected()[0], "selection_reason": "核對原件", "collection_minutes": 5}
     detail = checked(post(client, path + "/samples", body, version=2), 201, schemas, "AuditPlanDetail")

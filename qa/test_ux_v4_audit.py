@@ -110,13 +110,17 @@ def source_event(client):
     return source
 
 
+PLAN_DETAILS = {"legal_entity": "合成法人", "sampling_method": "依核定排序抽樣",
+                "resources": "合成查核組", "schedule": "按計畫分期執行", "exclusion_reason": "無排除項目"}
+
+
 def plan_body(client, source, *, kind="project", actor=REVIEWER):
     day = utc_now().date()
     return {
         "kind": kind, "title": "合成財務抽查", "objective": "抽查財務控制異常",
         "period_start": (day - timedelta(days=2)).isoformat(), "period_end": (day + timedelta(days=2)).isoformat(),
         "scopes": [{"aggregate_type": source["aggregate_type"], "aggregate_id": source["aggregate_id"]}],
-        "reviewer_id": identity(client, actor),
+        **PLAN_DETAILS, "reviewer_id": identity(client, actor),
     }
 
 

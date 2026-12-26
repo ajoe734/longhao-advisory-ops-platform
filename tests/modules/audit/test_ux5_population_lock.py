@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from qa.test_ux_v4_audit import PLAN_DETAILS
+
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
@@ -101,7 +103,7 @@ class Plan:
         self.service = AuditService(self.runtime, M14AuditEvidence(world), sampling_policy=deepcopy(policy))
         self.execute(CREATE, 0, {
             **PERIOD, "title": "合成稽核", "kind": "project", "objective": "檢查結果",
-            "reviewer_id": str(REVIEWER.actor_id),
+            **PLAN_DETAILS, "reviewer_id": str(REVIEWER.actor_id),
         })
         self.execute(APPROVE, 1, {"note": "合成核定"}, REVIEWER)
 
@@ -692,7 +694,7 @@ def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch)
     with TestClient(create_app(runtime)) as client:
         draft = checked(post(client, "/plans", {
             **PERIOD, "title": "合成稽核", "kind": "project", "objective": "查核全部狀態",
-            "reviewer_id": str(REVIEWER.actor_id),
+            **PLAN_DETAILS, "reviewer_id": str(REVIEWER.actor_id),
         }), 201)
         path = f"/plans/{draft['id']}"
         checked(post(client, path + "/approval", {"note": "核定合成範圍"}, reviewer, version=1), 200)
@@ -738,4 +740,16 @@ def test_visible_manifest_cannot_certify_hidden_in_scope_aml_row():
     before = plan.effects()
     with pytest.raises(PlatformError, match="AUDIT_RESTRICTED_ACCESS_REQUIRED"):
         plan.sample(selected()[0])
+    assert plan.effects() == before
+
+
+def test_plan_cannot_be_approved_without_method_resources_or_scope_rationale():
+    plan = Plan()
+    pid = uuid4()
+    body = {**PERIOD, "title": "待補", "kind": "annual", "objective": "查核",
+            "reviewer_id": str(REVIEWER.actor_id)}
+    plan.runtime.commands.execute(Command(f"m14.{CREATE}", PLAN, pid, 0, str(uuid4()), body), LEAD)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_PLAN_DETAILS_REQUIRED"):
+        plan.runtime.commands.execute(Command(f"m14.{APPROVE}", PLAN, pid, 1, str(uuid4()), {"note": "核定"}), REVIEWER)
     assert plan.effects() == before

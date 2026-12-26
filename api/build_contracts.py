@@ -856,6 +856,8 @@ add('AuditPlanScope',{'aggregate_type':audit_resource_type,'aggregate_id':U})
 audit_plan_req_required = ['kind','title','objective','period_start','period_end','scopes','reviewer_id']
 audit_plan_req_props = {'kind':audit_plan_kind,'title':audit_text(160),'objective':audit_text(2000),'period_start':D,'period_end':D,
     'scopes':{**arr(ref('AuditPlanScope'),1,30),'uniqueItems':True},'reviewer_id':U,
+    'legal_entity':audit_text(160),'sampling_method':audit_text(500),'resources':audit_text(2000),
+    'schedule':audit_text(2000),'exclusion_reason':audit_text(2000),
     'supersedes_plan_id':U,'resource_impact':audit_text(2000)}
 add('AuditPlanRequest',audit_plan_req_props,audit_plan_req_required)
 add('AuditPlanAmendmentRequest',{**{k:v for k,v in audit_plan_req_props.items() if k != 'supersedes_plan_id'}},['resource_impact'])
