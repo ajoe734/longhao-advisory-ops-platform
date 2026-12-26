@@ -2729,10 +2729,14 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     if ci_status and ci_status not in CANDIDATE_CI_STATUSES:
         raise SystemExit(f"CANDIDATE_CI_STATUS must be one of: {', '.join(sorted(CANDIDATE_CI_STATUSES))}")
     if head_sha and commit_sha_differs(candidate_sha, head_sha):
-        task["status"] = "in_progress"
+        # Invalidate the source, never a separate hold. The blocker message
+        # and waiting_for still describe what must happen before resumption.
+        message = "Candidate changed after review; previous review and CI evidence were invalidated."
+        if task.get("status") != "blocked":
+            task["status"] = "in_progress"
+            task["next"] = message
         clear_candidate_evidence(task)
         task["last_update"] = timestamp
-        task["next"] = "Candidate changed after review; previous review and CI evidence were invalidated."
         mark_handoffs_done(state, task_id)
         append_log(
             {
@@ -2742,7 +2746,7 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
                 "task_id": task_id,
                 "candidate_sha": candidate_sha,
                 "head_sha": head_sha,
-                "message": task["next"],
+                "message": message,
             }
         )
         return
