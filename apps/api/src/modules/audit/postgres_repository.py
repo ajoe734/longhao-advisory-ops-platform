@@ -92,6 +92,14 @@ class PostgresRepository:
         except (psycopg.Error, OSError, ValueError, KeyError):
             raise unavailable() from None
 
+    def has_assets(self, tenant, ids):
+        with self.transaction(tenant) as tx:
+            found = tx.db.execute("""
+                SELECT count(*) FROM core.object_asset
+                WHERE tenant_id=%s AND id=ANY(%s::uuid[]) AND classification='internal'
+            """, (tenant, [UUID(identifier) for identifier in ids])).fetchone()
+            return found[0] == len(ids)
+
     def load(self, tenant, plan_id):
         with self.transaction(tenant) as tx:
             return tx.load(plan_id)

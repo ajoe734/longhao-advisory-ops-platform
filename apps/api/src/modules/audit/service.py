@@ -619,6 +619,9 @@ class AuditService:
             submission["corrective_actions"] = _nonblank_strings(raw["corrective_actions"])
         if "evidence_asset_ids" in raw:
             submission["evidence_asset_ids"] = [str(UUID(asset_id)) for asset_id in raw["evidence_asset_ids"]]
+            ids = submission["evidence_asset_ids"]
+            if ids and (len(set(ids)) != len(ids) or not self.repository.has_assets(actor.tenant_id, ids)):
+                raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         if "control_period_start" in raw:
             submission["control_period_start"] = raw["control_period_start"]
         if "control_period_end" in raw:
@@ -648,11 +651,17 @@ class AuditService:
         if body["decision"] == "close":
             if body.get("unmet_conditions"):
                 raise PlatformError(422, "AUDIT_INVALID_REQUEST")
-            if not latest.get("evidence_asset_ids"):
+            if not all(latest.get(key) for key in (
+                "root_cause", "corrective_actions", "control_period_start", "control_period_end", "evidence_asset_ids"
+            )) or not self.repository.has_assets(actor.tenant_id, latest["evidence_asset_ids"]):
                 raise PlatformError(
                     409, "AUDIT_OPERATING_PROOF_REQUIRED",
-                    "改善提交缺少新控制運作證明（evidence_asset_ids），複查不得結案，請退回並列出未滿足條件。",
+                    "請核對根因、改善措施、控制期間及有效運作證明，複查不得結案，請退回並列出未滿足條件。",
                 )
+            if not body.get("recheck_sample_ids"):
+                raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        elif not body.get("unmet_conditions"):
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         review_entry = {
             "decision": body["decision"],
             "submission_sha256": body["submission_sha256"],
@@ -664,6 +673,9 @@ class AuditService:
             review_entry["unmet_conditions"] = _nonblank_strings(body["unmet_conditions"])
         if "recheck_sample_ids" in body:
             review_entry["recheck_sample_ids"] = [str(UUID(sid)) for sid in body["recheck_sample_ids"]]
+            ids = review_entry["recheck_sample_ids"]
+            if len(set(ids)) != len(ids) or not set(ids) <= {item["id"] for item in record["samples"]}:
+                raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         row["state"] = "closed" if body["decision"] == "close" else "returned"
         row["reviews"].append(review_entry)
         return self._complete(record, cmd, actor, body["decision"], focus_id=row["id"])

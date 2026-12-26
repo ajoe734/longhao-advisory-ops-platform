@@ -55,11 +55,11 @@ function AssignmentPanel({ api, row, onResponse, onSaved, onExtensionSaved }: {
           onSaved(finding.version <= row.version);
         }}>
         <Note name="summary" label="改善說明" /><Note name="evidence" label="合成改善證據" max={4000} />
-        <Note name="root_cause" label="根因分析（選填）" required={false} />
-        <Note name="corrective_actions" label="可檢驗改善措施（選填，每行一項）" required={false} />
+        <Note name="root_cause" label="根因分析（結案必備）" required={false} />
+        <Note name="corrective_actions" label="可檢驗改善措施（結案必備，每行一項）" required={false} />
         <Note name="evidence_asset_ids" label="運作證明附件 UUID（結案必備，逗號或換行分隔）" required={false} />
-        <Input name="control_period_start" label="新控制運作起日（選填，UTC）" type="date" required={false} />
-        <Input name="control_period_end" label="新控制運作迄日（選填，UTC）" type="date" required={false} />
+        <Input name="control_period_start" label="新控制運作起日（結案必備，UTC）" type="date" required={false} />
+        <Input name="control_period_end" label="新控制運作迄日（結案必備，UTC）" type="date" required={false} />
       </Action>}
     <FindingExtension api={api} planId={row.plan_id} finding={row} version={row.version} mode="request"
       extension={extension} onLoaded={setExtension} onSaved={onExtensionSaved} />

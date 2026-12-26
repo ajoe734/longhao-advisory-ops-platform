@@ -436,3 +436,25 @@ def test_headers_idempotency_json_and_bus_validation(case):
         lambda: post(client, path, {"explanation": "異內容衝突"}, OWNER, version=6, key="explain-once"),
         409, "IDEMPOTENCY_PAYLOAD_CONFLICT", plan_path=plan_path,
     )
+
+
+def test_operating_proof_bound_to_tenant_and_plan(case):
+    client, runtime = case["client"], case["runtime"]
+    path = case["plan_path"]
+    finding = f"{path}/findings/{case['finding_id']}"
+    assignment = get(client, "/workspace", OWNER).json()["assignments"][0]
+    assert assignment["requested_evidence"] == ["signature"]
+    assert assignment["response_workpaper_id"] == case["workpaper_id"]
+    body = {"summary": "修正", "evidence_text": "改善紀錄", "root_cause": "缺少檢核",
+            "corrective_actions": ["新增檢核"], "control_period_start": "2025-01-01", "control_period_end": "2025-01-02"}
+    bad = {**body, "evidence_asset_ids": [str(uuid4())]}
+    refused(runtime, lambda: post(client, finding + "/remediation", bad, OWNER, version=6),
+            422, "AUDIT_INVALID_REQUEST", plan_path=path)
+    valid = {**body, "evidence_asset_ids": [internal_asset(client, OWNER)]}
+    receipt = post(client, finding + "/remediation", valid, OWNER, version=6).json()
+    review = {"decision": "close", "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"]}
+    for samples in ([], [str(uuid4())]):
+        refused(runtime, lambda: post(client, finding + "/review", {**review, "recheck_sample_ids": samples},
+                                     REVIEWER, version=7), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
+    assert post(client, finding + "/review", {**review, "recheck_sample_ids": [case["sample_id"]]},
+                REVIEWER, version=7).json()["findings"][0]["state"] == "closed"

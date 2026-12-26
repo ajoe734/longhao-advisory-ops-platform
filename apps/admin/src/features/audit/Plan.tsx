@@ -270,12 +270,25 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
         const payload: Record<string, unknown> = {
           decision, submission_sha256: row.submissions.at(-1)?.sha256, note: field(form, "note"),
         };
-        if (decision === "return" && unmet.length) payload.unmet_conditions = unmet;
+        if (decision === "return") {
+          if (!unmet.length) throw new Error("退回須列出未滿足條件。");
+          payload.unmet_conditions = unmet;
+        } else {
+          const samples = form.getAll("recheck_sample_ids");
+          if (!samples.length) throw new Error("結案須選擇複查樣本。");
+          payload.recheck_sample_ids = samples;
+        }
         return api.post<Plan>(`/plans/${plan.id}/findings/${row.id}/review`, payload, intent, plan.version);
       }}>
         <Choice name="decision" label="複查結果" options={{ return: "退回補正", close: "確認結案" }} />
         <Note label="複查依據或補正要求" />
-        <Note name="unmet_conditions" label="未滿足條件（退回時選填，每行一項）" required={false} />
+        <fieldset><legend>複查樣本（結案必選）</legend>
+          {plan.samples.map((sample) => <label key={sample.id}>
+            <input type="checkbox" name="recheck_sample_ids" value={sample.id} />
+            {sample.source.action} · {sample.id}
+          </label>)}
+        </fieldset>
+        <Note name="unmet_conditions" label="未滿足條件（退回時必填，每行一項）" required={false} />
       </Action>}
     {canCreateRecurrence && row.state === "closed" && owners.length > 0 &&
       <Action scope="target" label="建立再發關聯缺失" version={plan.version} onSaved={onSavePlan} submit={(form, intent) => {
