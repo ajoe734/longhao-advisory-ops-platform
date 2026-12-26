@@ -628,6 +628,27 @@ test("a renewal is blocked on overlap, gap or a new price without consent, and c
   });
 });
 
+test("S04.3 a renewal one microsecond early must use the exact period boundary", async t => {
+  const boundary = "2099-01-20T01:02:00.000001Z";
+  const ui = openContract(t, {
+    value: { service_ends_at: boundary, services: [{ ...contract.services[0], service_period_end: boundary }] },
+    routes: { ["POST " + contractUrl + "/amendments"]: () => problem(409, "service_period_overlap") },
+  });
+  await ui.waitFor("接續目前期間");
+  ui.button("契約變更、續期與終止").click();
+  ui.type("新期間起始", "2099-01-20T09:02");
+  await until(() => !ui.button("確認變更").disabled || drawer(ui).includes("重疊"), "period comparison");
+  assert.ok(ui.button("確認變更").disabled, "minute selection overlaps by one microsecond");
+  assert.match(drawer(ui), /與目前期間重疊.*會重複收費/);
+  assert.doesNotMatch(drawer(ui), /重疊 0\.0 天/);
+  assert.deepEqual(ui.posts, []);
+  ui.button("接續目前期間").click();
+  await until(() => !ui.button("確認變更").disabled && !drawer(ui).includes("重疊"), "exact continuation");
+  ui.button("確認變更").click();
+  await until(() => ui.posts.length === 1, "one precise renewal");
+  assert.equal(ui.posts[0].body.effective_at, boundary);
+});
+
 test("the server's date refusal is shown as not saved", async t => {
   const ui = openContract(t, { routes: { ["POST " + contractUrl + "/amendments"]: () => problem(409, "service_period_overlap") } });
   await until(() => ui.button("接續目前期間"), "renewal form");
