@@ -269,7 +269,8 @@ def test_restricted_sibling_is_neither_listed_nor_a_sample_even_for_dual_role(pl
         }, actor, version=approved["version"]), 404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
         for reader in (actor, REVIEWER):
             visible = get(client, path + "/source-events", reader).json()["items"]
-            assert {row["id"] for row in visible} == {internal["id"]}
+            assert {row["id"] for row in visible} == {internal["id"], str(UUID(int=2**128 - 1))}
+            assert restricted["id"] not in json.dumps(visible)
         denied(post(client, path + "/samples", {
             "source_event_id": chosen["id"], "selection_reason": "母體不全", "collection_minutes": 8,
         }, actor, version=approved["version"]), 409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
