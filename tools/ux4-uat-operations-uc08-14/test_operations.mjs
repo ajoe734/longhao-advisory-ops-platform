@@ -15,7 +15,13 @@ import {
   HANDLERS,
   SCHEMA,
   SCOPES,
+  compareCohortSnapshots,
+  evaluateComplaintResolveGuard,
+  evaluateEntitlementRows,
+  evaluatePositiveResolveControl,
   findEditablePriceInputs,
+  isActiveCrmSourceStatus,
+  parseCrmCohortCard,
   parseDeliveryDetailHeader,
   parseMemberWorkspaceStatus,
   parsePublicationOriginalCard,
@@ -645,5 +651,167 @@ test("check-skip via shared BatchConfig handles DEV-8 README-only Commit B and r
     const bad = runCheckSkip(repoDir, shaC);
     assert.equal(bad.skip, false);
     assert.match(bad.reason, /non-README changes/i);
+  });
+});
+
+test("R1 regression: old exact-結案 work-tab check falsely passes authorized case; new guard blocks it", () => {
+  const authorizedWorkButtons = ["附加於原案件", "記錄結案"];
+  // Old buggy check only counted exact "結案" on the 處理與履約 tab, so it ALWAYS returned 0.
+  const oldBuggyCheckPasses = authorizedWorkButtons.filter(name => name === "結案").length === 0;
+  assert.equal(oldBuggyCheckPasses, true);
+
+  // New guard correctly rejects the authorized case on both work tab and history tab.
+  const blockedOnAuthorized = evaluateComplaintResolveGuard({
+    workResolveButtons: authorizedWorkButtons,
+    historyResolveButton: { present: true, disabled: false },
+  });
+  assert.equal(blockedOnAuthorized.workTabNoRecordResolve, false);
+  assert.equal(blockedOnAuthorized.historyTabResolveDisabled, false);
+  assert.equal(blockedOnAuthorized.blocked, false);
+
+  // Missing history button or enabled history button must also fail guard.
+  assert.equal(
+    evaluateComplaintResolveGuard({
+      workResolveButtons: ["附加於原案件"],
+      historyResolveButton: { present: false, disabled: true },
+    }).blocked,
+    false,
+  );
+  assert.equal(
+    evaluateComplaintResolveGuard({
+      workResolveButtons: ["附加於原案件"],
+      historyResolveButton: { present: true, disabled: false },
+    }).blocked,
+    false,
+  );
+
+  // Unauthorized complaint case: no "記錄結案" on work tab AND disabled "結案" on history tab.
+  const okBlocked = evaluateComplaintResolveGuard({
+    workResolveButtons: ["附加於原案件", "交接原案件"],
+    historyResolveButton: { present: true, disabled: true },
+  });
+  assert.equal(okBlocked.blocked, true);
+
+  // Positive control passes on authorized support case and fails on blocked complaint case.
+  assert.equal(
+    evaluatePositiveResolveControl({
+      workResolveButtons: authorizedWorkButtons,
+      historyResolveButton: { present: true, disabled: false },
+    }).allowed,
+    true,
+  );
+  assert.equal(
+    evaluatePositiveResolveControl({
+      workResolveButtons: ["附加於原案件"],
+      historyResolveButton: { present: true, disabled: true },
+    }).allowed,
+    false,
+  );
+});
+
+test("R3 regression: old full-section includes check falsely passes while on S01; new status and cohort checks catch drift", () => {
+  const s01FullSectionText = [
+    "業務績效與篩選品質",
+    "S01 新客留資",
+    "S02 活動後同意聯絡",
+    "S03 線上升標準",
+    "新客留資・2026/12/26 10:00 更新（台北）・合成資料",
+  ].join(" ");
+  // Old buggy check searched the entire section text including the S02 tab label.
+  assert.equal(s01FullSectionText.includes("活動後同意聯絡"), true);
+
+  // New active-status check accurately identifies S01 and rejects S02 while still on S01.
+  const s01Status = "新客留資・2026/12/26 10:00 更新（台北）・合成資料";
+  const s02Status = "活動後同意聯絡・2026/12/26 10:01 更新（台北）・合成資料";
+  assert.equal(isActiveCrmSourceStatus(s01Status, "S01"), true);
+  assert.equal(isActiveCrmSourceStatus(s01Status, "S02"), false);
+  assert.equal(isActiveCrmSourceStatus(s02Status, "S02"), true);
+  assert.equal(isActiveCrmSourceStatus(s02Status, "S01"), false);
+
+  const cardBefore = parseCrmCohortCard("standard・v1・2026-12", "新客／未標記・30 天觀察期");
+  assert.deepEqual(cardBefore, {
+    offer: "standard",
+    ruleVersion: "v1",
+    month: "2026-12",
+    segment: "新客",
+    campaign: "未標記",
+    maturityDays: 30,
+  });
+  assert.equal(compareCohortSnapshots([cardBefore], [{ ...cardBefore }]).matched, true);
+  assert.equal(parseCrmCohortCard("invalid heading", "bad meta"), null);
+
+  for (const [field, drifted] of [
+    ["offer", "upgrade"],
+    ["ruleVersion", "v2"],
+    ["month", "2027-01"],
+    ["segment", "既有客"],
+    ["campaign", "活動A"],
+    ["maturityDays", 60],
+  ]) {
+    const cmp = compareCohortSnapshots([cardBefore], [{ ...cardBefore, [field]: drifted }]);
+    assert.equal(cmp.matched, false, `drift on ${field} must fail`);
+    assert.ok(cmp.diffs.some(d => d.includes(field)));
+  }
+  assert.equal(compareCohortSnapshots([], []).matched, false);
+  assert.equal(compareCohortSnapshots([cardBefore], [cardBefore, cardBefore]).matched, false);
+});
+
+test("R8 regression: old some(active) check falsely passes mixed states; new every+count check enforces exact rows", () => {
+  const mixed = [
+    { service_code: "model_signal_subscription", state: "active" },
+    { service_code: "model_signal_subscription", state: "suspended" },
+  ];
+  assert.equal(mixed.some(r => r.state === "active"), true);
+  assert.equal(evaluateEntitlementRows(mixed, 2).passed, false);
+
+  const wrongService = [
+    { service_code: "model_signal_subscription", state: "active" },
+    { service_code: "standard_advisory", state: "active" },
+  ];
+  assert.equal(evaluateEntitlementRows(wrongService, 2).passed, false);
+
+  const wrongCount = [{ service_code: "model_signal_subscription", state: "active" }];
+  assert.equal(evaluateEntitlementRows(wrongCount, 2).passed, false);
+
+  const okRows = [
+    { service_code: "model_signal_subscription", state: "active" },
+    { service_code: "model_signal_subscription", state: "active" },
+  ];
+  assert.equal(evaluateEntitlementRows(okRows, 2).passed, true);
+});
+
+test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is included", () => {
+  const SIBLING_README_REL = "tools/ux4-uat-operations-windows/README.md";
+  withTemp(repoDir => {
+    git(repoDir, "init");
+    git(repoDir, "config", "user.name", "Test User");
+    git(repoDir, "config", "user.email", "test@example.invalid");
+    git(repoDir, "config", "core.autocrlf", "false");
+    writeRepoFile(repoDir, WORKFLOW_REL, "name: dev8\n");
+    writeRepoFile(repoDir, OPS_MJS_REL, "// ops v1\n");
+    writeRepoFile(repoDir, RUN_PY_REL, "# py v1\n");
+    writeRepoFile(repoDir, README_REL, "# initial\n");
+    writeRepoFile(repoDir, SIBLING_README_REL, "# dev7 initial\n");
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit A");
+    const shaA = git(repoDir, "rev-parse", "HEAD");
+
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA }));
+    writeRepoFile(repoDir, SIBLING_README_REL, "# dev7 updated\n");
+    git(repoDir, "add", README_REL, SIBLING_README_REL);
+    git(repoDir, "commit", "-m", "Commit B both READMEs");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+
+    const ok = runCheckSkip(repoDir, shaB, "uc08-uc14");
+    assert.equal(ok.skip, true, ok.reason);
+    assert.deepEqual([...ok.changed_files].sort(), [README_REL, SIBLING_README_REL].sort());
+
+    writeRepoFile(repoDir, SIBLING_README_REL, "# dev7 only\n");
+    git(repoDir, "add", SIBLING_README_REL);
+    git(repoDir, "commit", "-m", "Sibling only");
+    const shaSiblingOnly = git(repoDir, "rev-parse", "HEAD");
+    const bad = runCheckSkip(repoDir, shaSiblingOnly, "uc08-uc14", ["--evidence-sha", shaB]);
+    assert.equal(bad.skip, false);
+    assert.match(bad.reason, /does not include/i);
   });
 });

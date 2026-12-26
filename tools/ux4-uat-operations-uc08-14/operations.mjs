@@ -162,13 +162,9 @@ export function findEditablePriceInputs(controls) {
   });
 }
 
-// =====================================================================
-// Helpers shared across handlers in a single Stage 2 session
-// =====================================================================
-
 const WORKSPACE_BASE = "/api/v1/member-portfolio-workspaces";
 const SOURCES = ["S01", "S02", "S03", "S04", "S05", "S06", "S07"];
-const CRM_SOURCE_NAMES = {
+export const CRM_SOURCE_NAMES = {
   S01: "新客留資",
   S02: "活動後同意聯絡",
   S03: "線上升標準",
@@ -177,6 +173,117 @@ const CRM_SOURCE_NAMES = {
   S06: "年度回顧",
   S07: "客戶主動提出",
 };
+
+// Pure helpers for R1, R3, and R8 assertions (unit-tested in test_operations.mjs).
+export function evaluateComplaintResolveGuard({ workResolveButtons, historyResolveButton }) {
+  const workButtons = Array.isArray(workResolveButtons)
+    ? workResolveButtons.map(label => normalizeText(label))
+    : null;
+  const workTabNoRecordResolve = Boolean(workButtons) && !workButtons.includes("記錄結案");
+  const historyTabResolveDisabled = Boolean(
+    historyResolveButton &&
+    historyResolveButton.present === true &&
+    historyResolveButton.disabled === true,
+  );
+  return {
+    workTabNoRecordResolve,
+    historyTabResolveDisabled,
+    blocked: workTabNoRecordResolve && historyTabResolveDisabled,
+  };
+}
+
+export function evaluatePositiveResolveControl({ workResolveButtons, historyResolveButton }) {
+  const workButtons = Array.isArray(workResolveButtons)
+    ? workResolveButtons.map(label => normalizeText(label))
+    : null;
+  const workTabHasRecordResolve = Boolean(workButtons) && workButtons.includes("記錄結案");
+  const historyTabResolveEnabled = Boolean(
+    historyResolveButton &&
+    historyResolveButton.present === true &&
+    historyResolveButton.disabled === false,
+  );
+  return {
+    workTabHasRecordResolve,
+    historyTabResolveEnabled,
+    allowed: workTabHasRecordResolve && historyTabResolveEnabled,
+  };
+}
+
+export function isActiveCrmSourceStatus(statusText, sourceCode) {
+  const label = CRM_SOURCE_NAMES[sourceCode];
+  if (!label) return false;
+  return normalizeText(statusText).startsWith(`${label}・`);
+}
+
+export function parseCrmCohortCard(headingText, metaText) {
+  const heading = normalizeText(headingText);
+  const meta = normalizeText(metaText);
+  const hMatch = heading.match(/^(.+?)\s*・\s*(v\d+)\s*・\s*(\d{4}-\d{2})$/);
+  const mMatch = meta.match(/^(.+?)／(.+?)\s*・\s*(\d+)\s*天觀察期$/);
+  if (!hMatch || !mMatch) return null;
+  const offer = hMatch[1].trim();
+  const ruleVersion = hMatch[2].trim();
+  const month = hMatch[3].trim();
+  const segment = mMatch[1].trim();
+  const campaign = mMatch[2].trim();
+  const maturityDays = Number(mMatch[3]);
+  if (!offer || !ruleVersion || !month || !segment || !campaign || !Number.isInteger(maturityDays) || maturityDays <= 0) {
+    return null;
+  }
+  return { offer, ruleVersion, month, segment, campaign, maturityDays };
+}
+
+export function compareCohortSnapshots(beforeList, afterList) {
+  if (!Array.isArray(beforeList) || !Array.isArray(afterList) || beforeList.length === 0) {
+    return { matched: false, count: 0, diffs: ["empty cohort snapshot"] };
+  }
+  if (beforeList.length !== afterList.length) {
+    return {
+      matched: false,
+      count: beforeList.length,
+      diffs: [`length mismatch: ${beforeList.length} vs ${afterList.length}`],
+    };
+  }
+  const fields = ["offer", "ruleVersion", "month", "segment", "campaign", "maturityDays"];
+  const diffs = [];
+  for (let i = 0; i < beforeList.length; i += 1) {
+    const before = beforeList[i];
+    const after = afterList[i];
+    if (!before || !after) {
+      diffs.push(`cohort[${i}]: unparseable entry`);
+      continue;
+    }
+    for (const field of fields) {
+      if (before[field] !== after[field]) {
+        diffs.push(`cohort[${i}].${field}: ${String(before[field])} !== ${String(after[field])}`);
+      }
+    }
+  }
+  return { matched: diffs.length === 0, count: beforeList.length, diffs };
+}
+
+export function evaluateEntitlementRows(rows, expectedCount) {
+  const validRows = Array.isArray(rows) ? rows : [];
+  const countMatches =
+    Number.isInteger(expectedCount) && expectedCount >= 1 && validRows.length === expectedCount;
+  const allActiveModelSignal =
+    validRows.length > 0 &&
+    validRows.every(
+      row =>
+        row &&
+        normalizeText(row.service_code) === "model_signal_subscription" &&
+        normalizeText(row.state) === "active",
+    );
+  return {
+    countMatches,
+    allActiveModelSignal,
+    passed: countMatches && allActiveModelSignal,
+  };
+}
+
+// =====================================================================
+// Helpers shared across handlers in a single Stage 2 session
+// =====================================================================
 
 async function openMemberWorkspace(ctx, role, contractId) {
   const [listRes] = await Promise.all([
@@ -586,20 +693,62 @@ async function runUc08Recovered(ctx) {
   ctx.check("receipt_id_and_event_visible",
     sectionText.includes(model.receipt) && sectionText.includes(model.receipt_event),
     `${model.receipt} / ${model.receipt_event}`, sectionText);
-  ctx.interact("click", "核對原始回執去重", model.delivery);
   await ctx.ensureVisibleInViewport(receiptsSection, "UC-08.recovered single receipt", "center");
   await ctx.before();
 
-  // Check UI-17 CorrectionWorkspace: manual_scenarios.py seeds only 1 publication per portfolio.
-  const [audRole, audPath] = ctx.handoff("audience");
+  // R5: Check UI-17 CorrectionWorkspace as analyst-reviewer, the sole role with
+  // link_publication_correction (apps/api/src/modules/publication/service.py:327,928).
+  // Separate the role/read-permission check from the missing 2nd published replacement data gap.
+  const [, audPath] = ctx.handoff("audience");
   const [pubRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/publications/${model.publication}`, "GET")),
-    ctx.visit(audRole, audPath),
+    ctx.visit("analyst-reviewer", audPath),
   ]);
-  ctx.check("publication_get_200", pubRes.status() === 200, 200, pubRes.status());
+  const pubStatus = pubRes.status();
+  if (pubStatus === 403) {
+    const deniedHeading = ctx.page.getByRole("heading", { name: "無權限", exact: true });
+    await deniedHeading.waitFor();
+    const deniedMain = ctx.page.locator("main").first();
+    const deniedText = normalizeText(await deniedMain.innerText());
+    await ctx.ensureVisibleInViewport(deniedMain, "UC-08.recovered analyst-reviewer 403", "center");
+    await ctx.after();
+
+    ctx.item.original_ids = {
+      delivery_id: model.delivery,
+      delivery_version: delItem?.version ?? null,
+      receipt_id: model.receipt,
+      receipt_event: model.receipt_event,
+      receipt_count_in_dom: receiptCount,
+      publication_id: model.publication,
+      authorized_correction_role: "analyst-reviewer",
+      analyst_reviewer_get_status: pubStatus,
+      analyst_reviewer_dom_message: deniedText,
+      separate_data_gap: "MODEL-SYN-01 僅預置單一已發布版本，另缺第二筆已發布替代發布與撤回情境（追 #111）",
+    };
+    ctx.check(
+      "analyst_reviewer_can_open_correction_workspace",
+      false,
+      "HTTP 200 and enabled 建立更正關聯 form",
+      `HTTP ${pubStatus}: ${deniedText}`,
+    );
+    throw new ProductDefectError(
+      `analyst-reviewer 具 link_publication_correction 權限（publication/service.py:327,928），但 get_publication（publication/service.py:393）遺漏 analyst_reviewer 致開啟 UI-17 回 HTTP 403「無權限」無法查看更正表單；資料缺件另列：MODEL-SYN-01 僅預置單一已發布版本，缺第二筆已發布替代發布與撤回情境（追 #111）`,
+      {
+        productCard: "UX5-DELIVERY",
+        productFile: "apps/api/src/modules/publication/service.py",
+        expected: "HTTP 200 and enabled 建立更正關聯 form",
+        actual: `HTTP ${pubStatus}: ${deniedText}`,
+      },
+    );
+  }
+
+  ctx.check("publication_get_200", pubStatus === 200, 200, pubStatus);
   const pubBody = await pubRes.json();
   const corrForm = ctx.page.locator('form[aria-label="建立更正關聯"]');
   await corrForm.waitFor();
+  const replacementInput = corrForm.locator("#replacement-publication-id");
+  await replacementInput.waitFor();
+  const inputDisabled = await replacementInput.isDisabled();
   await ctx.ensureVisibleInViewport(corrForm, "UC-08.recovered correction form", "center");
   await ctx.after();
 
@@ -611,9 +760,25 @@ async function runUc08Recovered(ctx) {
     receipt_count_in_dom: receiptCount,
     publication_id: model.publication,
     publication_version: pubBody.version ?? null,
+    authorized_correction_role: "analyst-reviewer",
+    analyst_reviewer_get_status: pubStatus,
+    correction_input_disabled: inputDisabled,
   };
+  if (inputDisabled) {
+    const formText = normalizeText(await corrForm.innerText());
+    ctx.check("correction_form_enabled_for_analyst_reviewer", false, "enabled replacement input", formText);
+    throw new ProductDefectError(
+      `analyst-reviewer 讀取 published 發布回 HTTP 200，但建立更正關聯表單仍停用（${formText}）；資料缺件另列：MODEL-SYN-01 僅預置單一已發布版本`,
+      {
+        productCard: "UX5-DELIVERY",
+        productFile: "apps/api/src/modules/publication/service.py",
+        expected: "enabled replacement input for analyst-reviewer",
+        actual: formText,
+      },
+    );
+  }
   ctx.setNotRun(
-    `已在畫面核對 model.delivery (${model.delivery}) 之原始回執去重：僅 1 筆回執（${model.receipt}）與對應事件（${model.receipt_event}）。但手動合成環境（manual_scenarios.py）對 MODEL-SYN-01 僅預置單一已發布版本（${model.publication}），無第二份已發布的替代發布可供 UI-17 建立更正連結（link_publication_correction），亦無撤回後重查情境（manual_matrix.json 註記：更正撤回另驗，追 #111），故依規不放寬斷言而記 not_run。`,
+    `已在畫面核對 model.delivery (${model.delivery}) 之原始回執去重：僅 1 筆回執（${model.receipt}）與對應事件（${model.receipt_event}），且 analyst-reviewer 可開啟並使用 UI-17 更正表單。但手動合成環境（manual_scenarios.py）對 MODEL-SYN-01 僅預置單一已發布版本（${model.publication}），缺第二份已發布的替代發布可供驗證更正連結（link_publication_correction）與撤回後重查情境（追 #111），故記 not_run。`,
     [
       "同組合（MODEL-SYN-01）之第二筆已發布替代發布（replacement_publication_id），以於 UI-17 驗證更正連結與撤回追溯",
     ],
@@ -630,16 +795,20 @@ async function runUc09Entry(ctx) {
   const { detail, statusEl, parsedStatus } = await openMemberWorkspace(ctx, "member-portfolio-advisor", contractId);
   await ctx.before();
   ctx.check("advisor_workspace_active_in_dom", parsedStatus.statusLabel === "專屬投組可使用", "專屬投組可使用", parsedStatus.statusLabel);
-  ctx.check("advisor_contract_heading_in_dom",
-    normalizeText(await ctx.page.locator("h2").filter({ hasText: contractId }).innerText()).includes(contractId),
-    contractId, "checked");
-  ctx.check("advisor_entitlement_expiry_visible",
-    await ctx.page.getByText(/親帶權益效期/).isVisible(), true, true);
+  const headingText = normalizeText(await ctx.page.locator("h2").filter({ hasText: contractId }).first().innerText());
+  ctx.check("advisor_contract_heading_in_dom", headingText.includes(contractId), contractId, headingText);
+  const expiryEl = ctx.page.locator("p").filter({ hasText: "親帶權益效期" }).first();
+  await expiryEl.waitFor();
+  const expiryVisible = await expiryEl.isVisible();
+  const expiryText = normalizeText(await expiryEl.innerText());
+  const expiryTimeText = normalizeText(await expiryEl.locator("time").innerText());
+  ctx.check("advisor_entitlement_expiry_visible", expiryVisible && expiryTimeText.length > 0, "visible 親帶權益效期 with timestamp", expiryText);
   ctx.item.original_ids = {
     contract_id: contractId,
     workspace_version: detail.version,
     status: detail.status,
     entitlement_id: detail.entitlement_id ?? null,
+    entitlement_valid_until_in_dom: expiryTimeText,
   };
   await ctx.ensureVisibleInViewport(statusEl, "UC-09.entry advisor workspace status", "start");
   await ctx.after();
@@ -679,10 +848,12 @@ async function runUc09Exception(ctx) {
     ctx.visit("member-a", "/entitlements"),
   ]);
   ctx.check("member_a_workspaces_200", listRes.status() === 200, 200, listRes.status());
+  const emptyMsg = ctx.page.locator("#ux4-12").getByText("目前沒有可檢視的親帶契約。", { exact: true });
+  await emptyMsg.waitFor();
+  await ctx.page.locator("#ux4-12").getByText("目前沒有可撤回的資料授權。", { exact: true }).waitFor();
   await ctx.before();
-  ctx.check("private_contract_absent_for_member_a",
-    (await ctx.page.locator(`button[data-contract="${priv.contract}"]`).count()) === 0,
-    0, await ctx.page.locator(`button[data-contract="${priv.contract}"]`).count());
+  const privateContractCount = await ctx.page.locator(`button[data-contract="${priv.contract}"]`).count();
+  ctx.check("private_contract_absent_for_member_a", privateContractCount === 0, 0, privateContractCount);
   const bodyText = normalizeText(await ctx.page.locator("#ux4-12").innerText());
   ctx.check("member_a_empty_workspace_text",
     bodyText.includes("目前沒有可檢視的親帶契約。") && bodyText.includes("目前沒有可撤回的資料授權。"),
@@ -750,14 +921,62 @@ async function runUc09Return(ctx) {
   ctx.check("no_active_auth_scope_in_dom",
     (authDl["授權用途"] || "").includes("尚無有效用途授權"),
     "尚無有效用途授權", authDl["授權用途"]);
+  // Per member_portfolio/service.py:239, the member self-view intentionally retains historical portfolio display.
+  const memberSourceSection = ctx.page.locator("section.panel.member-workspace").filter({ hasText: "Agent 與資料來源" }).first();
+  await memberSourceSection.waitFor();
+  const memberSrcDl = await ctx.readDefinitionList(memberSourceSection.locator("dl.member-fields"));
+  ctx.check(
+    "member_self_view_retains_historical_portfolio",
+    memberSrcDl["Member Portfolio reference"] === priv.portfolio,
+    priv.portfolio,
+    memberSrcDl["Member Portfolio reference"] ?? null,
+  );
+  await ctx.ensureVisibleInViewport(statusEl, "UC-09.return member post-withdrawal status", "start");
+  await ctx.extra("member-post-withdrawal");
+
+  // Confirm member-portfolio-advisor loses access to the contract after revocation.
+  const [advListRes] = await Promise.all([
+    ctx.page.waitForResponse(ctx.matchAuth(WORKSPACE_BASE, "GET")),
+    ctx.visit("member-portfolio-advisor", "/entitlements"),
+  ]);
+  ctx.check("advisor_list_200_after_revocation", advListRes.status() === 200, 200, advListRes.status());
+  const advRoot = ctx.page.locator("#ux4-12");
+  await advRoot.getByText("目前沒有可檢視的親帶契約。", { exact: true }).waitFor();
+  const advContractCount = await ctx.page.locator(`button[data-contract="${priv.contract}"]`).count();
+  ctx.check("advisor_contract_hidden_after_revocation", advContractCount === 0, 0, advContractCount);
+  await ctx.ensureVisibleInViewport(advRoot, "UC-09.return advisor hidden after revocation", "start");
+  await ctx.extra("advisor-hidden");
+
+  // Confirm member-portfolio-supervisor sees revoked status and NO usable binding.
+  const { detail: supDetail, parsedStatus: supStatus } = await openMemberWorkspace(
+    ctx, "member-portfolio-supervisor", priv.contract,
+  );
+  ctx.check("supervisor_status_requires_reauth",
+    supStatus.statusLabel === "待會員確認資料用途",
+    "待會員確認資料用途", supStatus.statusLabel);
+  const supSourceSection = ctx.page.locator("section.panel.member-workspace").filter({ hasText: "Agent 與資料來源" }).first();
+  await supSourceSection.waitFor();
+  const supSourceText = normalizeText(await supSourceSection.innerText());
+  const supBindingFieldsCount = await supSourceSection.locator("dl.member-fields").count();
+  ctx.check(
+    "supervisor_binding_unavailable_in_dom",
+    supSourceText.includes("目前沒有可使用的來源與 Agent 關聯。") && supBindingFieldsCount === 0,
+    "目前沒有可使用的來源與 Agent 關聯。 (0 binding fields)",
+    { text: supSourceText, binding_fields_count: supBindingFieldsCount },
+  );
 
   ctx.item.original_ids = {
     contract_id: priv.contract,
     workspace_version: detail.version ?? wdBody.version ?? null,
+    supervisor_workspace_version: supDetail.version ?? null,
     authorization_version: detail.authorization?.version ?? null,
     status_after_withdrawal: detail.status,
+    member_self_view_retained_portfolio_ref: memberSrcDl["Member Portfolio reference"] ?? null,
+    member_self_view_note: "member_portfolio/service.py:239 對本人保留顯示原 Portfolio／Agent 關聯，主管與顧問已無可用關聯。",
+    advisor_contract_button_count: advContractCount,
+    supervisor_binding_fields_count: supBindingFieldsCount,
   };
-  await ctx.ensureVisibleInViewport(statusEl, "UC-09.return post-withdrawal status", "start");
+  await ctx.ensureVisibleInViewport(supSourceSection, "UC-09.return supervisor binding unavailable", "center");
   await ctx.after();
 }
 
@@ -842,9 +1061,13 @@ async function runUc10Normal(ctx) {
   const summaryText = normalizeText(await summaryPanel.innerText());
   ctx.check("single_exclusive_recipient_count", summaryText.includes("共 1 筆"), "共 1 筆", summaryText);
   const rows = ctx.page.locator(".m09-table-scroll tbody tr");
-  ctx.check("single_row_in_table", (await rows.count()) === 1, 1, await rows.count());
+  await rows.first().waitFor();
+  const rowCount = await rows.count();
+  ctx.check("single_row_in_table", rowCount === 1, 1, rowCount);
   const rowText = normalizeText(await rows.first().innerText());
-  ctx.check("member_a_not_recipient", !rowText.includes(standard.customer_id.slice(0, 8)), "no member-a", rowText);
+  ctx.check("member_b_present_and_member_a_excluded",
+    rowText.includes(priv.customer.slice(0, 8)) && !rowText.includes(standard.customer_id.slice(0, 8)),
+    `${priv.customer.slice(0, 8)} (no ${standard.customer_id.slice(0, 8)})`, rowText);
   await ctx.ensureVisibleInViewport(rows.first(), "UC-10.normal sole recipient row", "center");
   await ctx.before();
 
@@ -876,13 +1099,12 @@ async function runUc10Exception(ctx) {
   ctx.check("member_a_workspaces_200", listRes.status() === 200, 200, listRes.status());
   const root = ctx.page.locator("#ux4-12");
   await root.waitFor();
+  await root.getByText("目前沒有可檢視的親帶契約。", { exact: true }).waitFor();
   await ctx.before();
-  ctx.check("member_a_cannot_see_private_contract",
-    (await ctx.page.locator(`button[data-contract="${priv.contract}"]`).count()) === 0,
-    0, await ctx.page.locator(`button[data-contract="${priv.contract}"]`).count());
-  ctx.check("member_a_cannot_report_adoption",
-    (await ctx.page.getByRole("button", { name: "送出本人回報", exact: true }).count()) === 0,
-    0, await ctx.page.getByRole("button", { name: "送出本人回報", exact: true }).count());
+  const privContractCount = await ctx.page.locator(`button[data-contract="${priv.contract}"]`).count();
+  ctx.check("member_a_cannot_see_private_contract", privContractCount === 0, 0, privContractCount);
+  const reportBtnCount = await ctx.page.getByRole("button", { name: "送出本人回報", exact: true }).count();
+  ctx.check("member_a_cannot_report_adoption", reportBtnCount === 0, 0, reportBtnCount);
   const skipLink = ctx.page.getByRole("link", { name: "跳到主要內容", exact: true });
   await skipLink.focus();
   await ctx.page.keyboard.press("Enter");
@@ -953,6 +1175,8 @@ async function runUc10Recovered(ctx) {
   ctx.check("adoption_decision_not_adopted_no_exec",
     cardText.includes("未採納") && cardText.includes("執行狀態未知"),
     "未採納 / 執行狀態未知", cardText);
+  const positiveReportBtnCount = await decisionCard.getByRole("button", { name: "送出本人回報", exact: true }).count();
+  ctx.check("positive_control_member_b_sees_report_button", positiveReportBtnCount >= 1, ">= 1", positiveReportBtnCount);
   await ctx.ensureVisibleInViewport(decisionCard, "UC-10.recovered existing adoption decision", "center");
   await ctx.before();
 
@@ -1022,7 +1246,10 @@ async function runUc11Entry(ctx) {
       seenRules[src] = { active_rule: body.active_rule, revision: body.rules?.[0]?.revision ?? null, condition: body.rules?.[0]?.condition ?? null };
     } else {
       seenRules[src] = { active_rule: firstBody.active_rule, revision: firstBody.rules?.[0]?.revision ?? null, condition: firstBody.rules?.[0]?.condition ?? null };
+      const genBtnCount = await ctx.page.getByRole("button", { name: "產生名單並公平分派", exact: true }).count();
+      ctx.check("positive_control_supervisor_sees_generate_button", genBtnCount === 1, 1, genBtnCount);
     }
+    await ctx.page.locator(`button[aria-pressed="true"]`).filter({ hasText: new RegExp(`^${src}\\b`) }).first().waitFor();
     const tableText = normalizeText(await ctx.page.locator("section.m10-panel").filter({ hasText: "來源規則與版本" }).innerText());
     ctx.check(`${src}_rule_active_in_dom`, tableText.includes("v1") && tableText.includes("生效中"), "v1 / 生效中", tableText.slice(0, 180));
     if (src === "S04") {
@@ -1096,9 +1323,12 @@ async function runUc11Exception(ctx) {
   const dupRow = section.locator("tbody tr").filter({ hasText: "已有未結商機，抑制重複" }).first();
   await dupRow.waitFor();
   const dupText = normalizeText(await dupRow.innerText());
+  const dupLinksCount = await dupRow.locator("a").count();
   ctx.check("duplicate_suppressed_no_link",
-    dupText.includes("已有未結商機，抑制重複") && (await dupRow.locator("a").count()) === 0,
-    "suppressed without opportunity link", dupText);
+    dupText.includes("已有未結商機，抑制重複") && dupLinksCount === 0,
+    "suppressed without opportunity link", { dupText, dupLinksCount });
+  const assignedOppLinksCount = await section.locator('tbody tr a[href^="#/crm/opportunities/"]').count();
+  ctx.check("positive_control_assigned_rows_have_links", assignedOppLinksCount >= 1, ">= 1", assignedOppLinksCount);
   const dupCandidate = (s02Body.decisions || []).find(d => d.reason === "duplicate_open_opportunity");
   ctx.item.original_ids = {
     source: "S02",
@@ -1138,7 +1368,6 @@ async function runUc11Return(ctx) {
   }
   const row = ctx.page.locator("tbody tr").filter({ hasText: "聯絡同意已撤回" }).first();
   await row.waitFor();
-  ctx.interact("click", "檢視撤回同意停止聯絡", revokedRow.signal_id);
   await ctx.ensureVisibleInViewport(row, "UC-11.return revoked consent row", "center");
   await ctx.after();
 }
@@ -1198,32 +1427,89 @@ async function runUc11Recovered(ctx) {
 // UC-12 (F07 & F06): CRM Performance Cohorts & Rule Governance
 // =====================================================================
 
+async function readDomCohorts(perf, sourceCode) {
+  const statusEl = perf.locator('p[role="status"]').filter({ hasText: new RegExp(`^${CRM_SOURCE_NAMES[sourceCode]}・`) }).first();
+  await statusEl.waitFor();
+  const cohortCards = perf.locator("section.m10-panel").filter({ has: perf.locator("h3", { hasText: /・v\d+・\d{4}-\d{2}/ }) });
+  await cohortCards.first().waitFor();
+  const statusText = normalizeText(await statusEl.innerText());
+  const rawCards = await cohortCards.evaluateAll(nodes =>
+    nodes.map(node => ({
+      heading: node.querySelector("h3")?.textContent ?? "",
+      meta: node.querySelector("p")?.textContent ?? "",
+    })),
+  );
+  const cohorts = rawCards.map(card => parseCrmCohortCard(card.heading, card.meta));
+  return { statusText, rawCards, cohorts, firstCard: cohortCards.first() };
+}
+
 async function runUc12Entry(ctx) {
   const res = await openCrmSource(ctx, "sales-supervisor", "/crm/funnel", "S01", true);
   ctx.check("s01_cohorts_200", res.status() === 200, 200, res.status());
   const body = await res.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
   await perf.waitFor();
-  await ctx.ensureVisibleInViewport(perf, "UC-12.entry S01 cohorts", "start");
+
+  const beforeSnap = await readDomCohorts(perf, "S01");
+  ctx.check(
+    "s01_active_status_before",
+    isActiveCrmSourceStatus(beforeSnap.statusText, "S01"),
+    `${CRM_SOURCE_NAMES.S01}・...`,
+    beforeSnap.statusText,
+  );
+  ctx.check(
+    "s01_cohort_cards_parsed_before",
+    beforeSnap.cohorts.length >= 1 && beforeSnap.cohorts.every(Boolean),
+    ">= 1 parseable cohort cards",
+    beforeSnap.rawCards,
+  );
+  await ctx.ensureVisibleInViewport(beforeSnap.firstCard, "UC-12.entry S01 cohorts before", "start");
   await ctx.before();
 
-  const perfText = normalizeText(await perf.innerText());
-  ctx.check("s01_cohort_version_and_window_visible",
-    perfText.includes("v1") && perfText.includes("觀察期") && perfText.includes("篩選品質"),
-    "v1 / 觀察期 / 篩選品質", perfText.slice(0, 240));
+  // Switch away to S02 and verify the active status banner changes to S02 (not S01).
   const s02Res = await selectSourceTab(ctx, "S02", "/api/v1/crm/sources/S02/cohorts");
   ctx.check("s02_cohorts_200", s02Res.status() === 200, 200, s02Res.status());
-  const s02Text = normalizeText(await perf.innerText());
-  ctx.check("s02_source_label_visible", s02Text.includes(CRM_SOURCE_NAMES.S02), CRM_SOURCE_NAMES.S02, s02Text.slice(0, 120));
+  const s02StatusEl = perf.locator('p[role="status"]').filter({ hasText: new RegExp(`^${CRM_SOURCE_NAMES.S02}・`) }).first();
+  await s02StatusEl.waitFor();
+  const s02StatusText = normalizeText(await s02StatusEl.innerText());
+  ctx.check(
+    "s02_active_status_switched",
+    isActiveCrmSourceStatus(s02StatusText, "S02") && !isActiveCrmSourceStatus(s02StatusText, "S01"),
+    `${CRM_SOURCE_NAMES.S02}・...`,
+    s02StatusText,
+  );
 
+  // Switch back to the SAME source (S01) and verify offer, rule version, month,
+  // segment, campaign, and maturity days match field-by-field in the DOM.
+  const backRes = await selectSourceTab(ctx, "S01", "/api/v1/crm/sources/S01/cohorts");
+  ctx.check("s01_return_cohorts_200", backRes.status() === 200, 200, backRes.status());
+  const afterSnap = await readDomCohorts(perf, "S01");
+  ctx.check(
+    "s01_active_status_after",
+    isActiveCrmSourceStatus(afterSnap.statusText, "S01"),
+    `${CRM_SOURCE_NAMES.S01}・...`,
+    afterSnap.statusText,
+  );
+  const cmp = compareCohortSnapshots(beforeSnap.cohorts, afterSnap.cohorts);
+  ctx.check(
+    "s01_cohort_conditions_unchanged_after_roundtrip",
+    cmp.matched,
+    beforeSnap.cohorts,
+    { after: afterSnap.cohorts, diffs: cmp.diffs },
+  );
+
+  const first = afterSnap.cohorts[0];
   ctx.item.original_ids = {
-    source_initial: "S01",
+    source: "S01",
+    switched_via_source: "S02",
     rule_number: body.cohorts?.[0]?.rule_number ?? 1,
-    rule_version: body.cohorts?.[0]?.rule_number ?? 1,
-    s01_cohorts_count: body.cohorts?.length ?? 0,
+    rule_version: first?.ruleVersion ?? null,
+    cohorts_compared: cmp.count,
+    before_cohorts: beforeSnap.cohorts,
+    after_cohorts: afterSnap.cohorts,
     s01_screening_count: body.screening?.length ?? 0,
   };
-  await ctx.ensureVisibleInViewport(perf, "UC-12.entry S02 cohorts", "start");
+  await ctx.ensureVisibleInViewport(afterSnap.firstCard, "UC-12.entry S01 cohorts after roundtrip", "start");
   await ctx.after();
 }
 
@@ -1237,7 +1523,9 @@ async function runUc12Normal(ctx) {
   await ctx.before();
 
   await selectSourceTab(ctx, "S02", "/api/v1/crm/sources/S02/cohorts");
+  await perf.locator('p[role="status"]').filter({ hasText: /^活動後同意聯絡・/ }).waitFor();
   await selectSourceTab(ctx, "S01", "/api/v1/crm/sources/S01/cohorts");
+  await perf.locator('p[role="status"]').filter({ hasText: /^新客留資・/ }).waitFor();
   const hasMature = (body.cohorts || []).some(c => c.denominator > 0);
   await ctx.ensureVisibleInViewport(perf, "UC-12.normal comparisons panel", "end");
   await ctx.after();
@@ -1269,7 +1557,9 @@ async function runUc12Exception(ctx) {
   await ctx.before();
 
   await selectSourceTab(ctx, "S02", "/api/v1/crm/sources/S02/cohorts");
+  await perf.locator('p[role="status"]').filter({ hasText: /^活動後同意聯絡・/ }).waitFor();
   await selectSourceTab(ctx, "S01", "/api/v1/crm/sources/S01/cohorts");
+  await perf.locator('p[role="status"]').filter({ hasText: /^新客留資・/ }).waitFor();
   const overallRow = perf.locator("tbody tr").filter({ hasText: "來源整體" }).first();
   await overallRow.waitFor();
   const rowText = normalizeText(await overallRow.innerText());
@@ -1351,8 +1641,13 @@ async function runUc12Recovered(ctx) {
   const funnelBody = await funnelRes.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
   await perf.waitFor();
-  const perfText = normalizeText(await perf.innerText());
-  ctx.check("history_retains_v1_in_dom", perfText.includes("v1"), "v1", perfText.slice(0, 240));
+  const afterSnap = await readDomCohorts(perf, "S01");
+  ctx.check(
+    "history_retains_v1_in_dom",
+    afterSnap.cohorts.length >= 1 && afterSnap.cohorts.every(c => c && c.ruleVersion === "v1"),
+    "all historical cohort cards remain v1",
+    afterSnap.cohorts,
+  );
 
   ctx.item.original_ids = {
     source: "S01",
@@ -1362,8 +1657,9 @@ async function runUc12Recovered(ctx) {
     approved_rule_revision: appBody.revision,
     approved_rule_status: appBody.status,
     historical_cohort_rule_number: funnelBody.cohorts?.[0]?.rule_number ?? null,
+    historical_cohort_cards: afterSnap.cohorts,
   };
-  await ctx.ensureVisibleInViewport(perf, "UC-12.recovered historical cohort retains v1", "start");
+  await ctx.ensureVisibleInViewport(afterSnap.firstCard, "UC-12.recovered historical cohort retains v1", "start");
   await ctx.after();
 }
 
@@ -1382,6 +1678,7 @@ async function runUc13Entry(ctx) {
   const plansBody = await plansRes.json();
   const catalog = ctx.page.locator('section[aria-labelledby="subscription-catalog"]');
   await catalog.waitFor();
+  await catalog.locator(".data-grid section.panel").first().waitFor();
   await ctx.ensureVisibleInViewport(catalog, "UC-13.entry fixed plans catalog", "start");
   await ctx.before();
 
@@ -1560,15 +1857,28 @@ async function runUc13Recovered(ctx) {
   await conSection.waitFor();
   const conDl = await ctx.readDefinitionList(conSection.locator("dl"));
   ctx.check("upgrade_contract_effective_in_dom", conDl["狀態"] === "effective", "effective", conDl["狀態"]);
-  const entRows = await conSection.locator("tbody tr").allInnerTexts();
-  ctx.check("entitlements_still_active_in_dom",
-    entRows.length >= 1 && entRows.some(text => text.includes("active")),
-    "active entitlement rows", entRows);
+  await conSection.locator("tbody tr").first().waitFor();
+  const entRows = await conSection.locator("tbody tr").evaluateAll(nodes =>
+    nodes.map(tr => {
+      const cells = Array.from(tr.querySelectorAll("td")).map(td => (td.textContent ?? "").trim());
+      return { service_code: cells[0] ?? "", state: cells[1] ?? "" };
+    }),
+  );
+  const expectedEntCount = (ctx.records.upgrade.entitlements || []).length;
+  const entCheck = evaluateEntitlementRows(entRows, expectedEntCount);
+  ctx.check(
+    "entitlements_all_active_in_dom",
+    entCheck.passed,
+    `${expectedEntCount} model_signal_subscription rows all active`,
+    entRows,
+  );
 
   ctx.item.original_ids = {
     upgrade_contract_id: ctx.records.upgrade.contract_id,
     contract_version: conBody.version ?? null,
+    expected_entitlement_count: expectedEntCount,
     active_entitlement_rows: entRows.length,
+    entitlements_in_dom: entRows,
   };
   await ctx.ensureVisibleInViewport(conSection.locator("table"), "UC-13.recovered active entitlements", "center");
   await ctx.after();
@@ -1674,44 +1984,69 @@ async function runUc14Normal(ctx) {
 
 async function runUc14Exception(ctx) {
   const stdCaseId = ctx.records.standard.case_id;
-  ctx.expectHttpStatus("GET", `/api/v1/service-cases/${stdCaseId}`, 403);
   const [caseRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/service-cases/${stdCaseId}`, "GET")),
     ctx.visit("service-agent", `/support/${stdCaseId}`),
   ]);
-  await ctx.before();
-
   const status = caseRes.status();
-  if (status === 403) {
-    const alertEl = ctx.page.locator('p[role="alert"]').first();
-    await alertEl.waitFor();
-    ctx.check("unqualified_service_agent_denied_403", true, 403, status);
-    await ctx.page.getByRole("link", { name: "返回佇列", exact: true }).click();
-    ctx.interact("click", "返回佇列");
-    ctx.item.original_ids = {
-      advisory_case_id: stdCaseId,
-      http_status: status,
-      denied_in_ui: true,
-      case_version: 1,
-    };
-    await ctx.after();
-    return;
-  }
-
   ctx.check("service_case_200_read_only", status === 200, 200, status);
   const caseBody = await caseRes.json();
+
+  // Wait for the full ServiceFulfillmentWorkbench to finish loading before capturing/counting.
+  const header = ctx.page.locator(".ux-service-stack header").first();
+  await header.locator("h2").waitFor();
+  await header.filter({ hasText: "承辦人" }).waitFor();
+  const fulfillSection = ctx.page.locator("section.panel").filter({ has: ctx.page.locator("h3", { hasText: /^實際履約$/ }) }).first();
+  await fulfillSection.waitFor();
+  await ctx.page.locator("section.panel").filter({ hasText: "回覆草稿、覆核與回執" }).first().waitFor();
+
+  await ctx.ensureVisibleInViewport(header, "UC-14.exception advisory case loaded", "start");
+  await ctx.before();
+
   const fulfillBtn = await ctx.page.getByRole("button", { name: "記錄實際履約", exact: true }).count();
   const assignBtn = await ctx.page.getByRole("button", { name: "核對並指派", exact: true }).count();
   ctx.check("unqualified_cannot_fulfill_or_take_analysis", fulfillBtn === 0 && assignBtn === 0, "0 / 0", { fulfillBtn, assignBtn });
+
+  await ctx.ensureVisibleInViewport(fulfillSection, "UC-14.exception fulfillment guard", "center");
+  await ctx.after();
+
+  // Positive control 1: qualified analyst-signer on the SAME case sees 記錄實際履約.
+  const [analystRes] = await Promise.all([
+    ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/service-cases/${stdCaseId}`, "GET")),
+    ctx.visit("analyst-signer", `/support/${stdCaseId}`),
+  ]);
+  ctx.check("positive_control_analyst_get_200", analystRes.status() === 200, 200, analystRes.status());
+  await fulfillSection.waitFor();
+  const analystFulfillBtn = fulfillSection.getByRole("button", { name: "記錄實際履約", exact: true });
+  await analystFulfillBtn.waitFor();
+  const analystFulfillCount = await analystFulfillBtn.count();
+  ctx.check("positive_control_analyst_sees_fulfill_button", analystFulfillCount === 1, 1, analystFulfillCount);
+  await ctx.ensureVisibleInViewport(analystFulfillBtn, "UC-14.exception positive control analyst", "center");
+  await ctx.extra("positive-control-analyst");
+
+  // Positive control 2: service-supervisor on the SAME case sees 核對並指派.
+  const [supRes] = await Promise.all([
+    ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/service-cases/${stdCaseId}`, "GET")),
+    ctx.visit("service-supervisor", `/support/${stdCaseId}`),
+  ]);
+  ctx.check("positive_control_supervisor_get_200", supRes.status() === 200, 200, supRes.status());
+  const handoffSection = ctx.page.locator("section.panel").filter({ hasText: "原案件交接" }).first();
+  await handoffSection.waitFor();
+  const supAssignCount = await handoffSection.getByRole("button", { name: "核對並指派", exact: true }).count();
+  ctx.check("positive_control_supervisor_sees_assign_button", supAssignCount === 1, 1, supAssignCount);
+
   await ctx.page.getByRole("link", { name: "返回佇列", exact: true }).click();
   ctx.interact("click", "返回佇列");
+  await ctx.page.locator("#ux4-14").waitFor();
+
   ctx.item.original_ids = {
     advisory_case_id: stdCaseId,
     case_version: caseBody.version ?? null,
     fulfill_button_count: fulfillBtn,
     assign_button_count: assignBtn,
+    positive_control_analyst_fulfill_count: analystFulfillCount,
+    positive_control_supervisor_assign_count: supAssignCount,
   };
-  await ctx.after();
 }
 
 async function runUc14Return(ctx) {
@@ -1743,23 +2078,96 @@ async function runUc14Return(ctx) {
   ctx.check("assign_complaint_200", assignRes.status() === 200, 200, assignRes.status());
   const afterBody = await assignRes.json();
 
-  await ctx.page.locator(".ux-service-stack header").filter({ hasText: chosen.actor_id }).waitFor();
+  const assignedHeader = ctx.page.locator(".ux-service-stack header").filter({ hasText: chosen.actor_id }).first();
+  await assignedHeader.waitFor();
+  await ctx.ensureVisibleInViewport(assignedHeader, "UC-14.return assigned header", "start");
   await ctx.extra("assigned");
 
-  // Confirm original service-agent cannot resolve the independently assigned complaint.
-  ctx.expectHttpStatus("GET", `/api/v1/service-cases/${complaintId}`, 403);
+  // Positive control: service-agent on support.case_id (own assigned non-specialist case)
+  // sees 記錄結案 on 處理與履約 and an ENABLED 結案 button on 案件歷程.
+  const supportCaseId = ctx.records.support.case_id;
+  const [posRes] = await Promise.all([
+    ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/service-cases/${supportCaseId}`, "GET")),
+    ctx.visit("service-agent", `/support/${supportCaseId}`),
+  ]);
+  ctx.check("positive_control_support_get_200", posRes.status() === 200, 200, posRes.status());
+  const posHeader = ctx.page.locator(".ux-service-stack header").first();
+  await posHeader.locator("h2").waitFor();
+  await posHeader.filter({ hasText: "承辦人" }).waitFor();
+  await ctx.page.locator("section.panel").filter({ hasText: "回覆草稿、覆核與回執" }).first().waitFor();
+  const posWorkButtons = await ctx.page.locator(".ux-service-stack button").allInnerTexts();
+  await ctx.page.getByRole("button", { name: "案件歷程", exact: true }).click();
+  ctx.interact("click", "案件歷程", supportCaseId);
+  await ctx.page.locator('section[aria-labelledby="timeline"]').waitFor();
+  const posHistoryResolveBtn = ctx.page.getByRole("button", { name: "結案", exact: true });
+  await posHistoryResolveBtn.waitFor();
+  const posHistoryResolveState = {
+    present: (await posHistoryResolveBtn.count()) === 1,
+    disabled: await posHistoryResolveBtn.isDisabled(),
+  };
+  const posCheck = evaluatePositiveResolveControl({
+    workResolveButtons: posWorkButtons,
+    historyResolveButton: posHistoryResolveState,
+  });
+  ctx.check(
+    "positive_control_service_agent_can_resolve_support_case",
+    posCheck.allowed,
+    { workTabHasRecordResolve: true, historyTabResolveEnabled: true },
+    { posCheck, posHistoryResolveState },
+  );
+
+  // Confirm original service-agent cannot resolve the independently assigned complaint:
+  // wait for full load, verify 記錄結案 is absent on 處理與履約, then switch to 案件歷程
+  // and verify 結案 is disabled (with tooltip).
   const [agentRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/service-cases/${complaintId}`, "GET")),
     ctx.visit("service-agent", path),
   ]);
   const agentStatus = agentRes.status();
-  if (agentStatus === 200) {
-    ctx.check("service_agent_cannot_resolve_complaint",
-      (await ctx.page.getByRole("button", { name: "結案", exact: true }).count()) === 0,
-      0, await ctx.page.getByRole("button", { name: "結案", exact: true }).count());
-  } else {
-    ctx.check("service_agent_denied_403", agentStatus === 403, 403, agentStatus);
+  ctx.check("service_agent_complaint_get_200", agentStatus === 200, 200, agentStatus);
+  // Same-role hash navigation keeps ServiceWorkspaceCaseScreen mounted on the prior tab (案件歷程).
+  const workTabBtn = ctx.page.getByRole("button", { name: "處理與履約", exact: true });
+  await workTabBtn.waitFor();
+  if ((await workTabBtn.getAttribute("aria-pressed")) !== "true") {
+    await workTabBtn.click();
+    ctx.interact("click", "處理與履約", complaintId);
   }
+  const negHeader = ctx.page.locator(".ux-service-stack header").first();
+  await negHeader.locator("h2").waitFor();
+  await negHeader.filter({ hasText: `承辦人 ${chosen.actor_id}` }).waitFor();
+  const negRespSection = ctx.page.locator("section.panel").filter({ hasText: "回覆草稿、覆核與回執" }).first();
+  await negRespSection.waitFor();
+
+  const negWorkButtons = await ctx.page.locator(".ux-service-stack button").allInnerTexts();
+  const negRecordResolveCount = await ctx.page.getByRole("button", { name: "記錄結案", exact: true }).count();
+  await ctx.ensureVisibleInViewport(negRespSection, "UC-14.return complaint work tab without resolve form", "end");
+  await ctx.extra("complaint-work-tab");
+
+  await ctx.page.getByRole("button", { name: "案件歷程", exact: true }).click();
+  ctx.interact("click", "案件歷程", complaintId);
+  await ctx.page.locator('section[aria-labelledby="timeline"]').waitFor();
+  await ctx.page.locator("main.m13-stack header.m13-panel h1").waitFor();
+  const negHistoryResolveBtn = ctx.page.getByRole("button", { name: "結案", exact: true });
+  await negHistoryResolveBtn.waitFor();
+  const negHistoryResolveState = {
+    present: (await negHistoryResolveBtn.count()) === 1,
+    disabled: await negHistoryResolveBtn.isDisabled(),
+    title: await negHistoryResolveBtn.getAttribute("title"),
+  };
+  const guardCheck = evaluateComplaintResolveGuard({
+    workResolveButtons: negWorkButtons,
+    historyResolveButton: negHistoryResolveState,
+  });
+  ctx.check(
+    "service_agent_cannot_resolve_complaint",
+    guardCheck.blocked && negRecordResolveCount === 0 && negHistoryResolveState.title === "目前角色或狀態不允許結案",
+    {
+      workTabNoRecordResolve: true,
+      historyTabResolveDisabled: true,
+      title: "目前角色或狀態不允許結案",
+    },
+    { guardCheck, negRecordResolveCount, negHistoryResolveState },
+  );
 
   ctx.item.original_ids = {
     complaint_id: complaintId,
@@ -1769,7 +2177,13 @@ async function runUc14Return(ctx) {
     assigned_handler_id: chosen.actor_id,
     assigned_handler_label: chosen.label,
     original_agent_check_status: agentStatus,
+    work_tab_record_resolve_count: negRecordResolveCount,
+    history_tab_resolve_disabled: negHistoryResolveState.disabled,
+    history_tab_resolve_title: negHistoryResolveState.title,
+    positive_control_case_id: supportCaseId,
+    positive_control_allowed: posCheck.allowed,
   };
+  await ctx.ensureVisibleInViewport(negHistoryResolveBtn, "UC-14.return disabled resolve button", "center");
   await ctx.after();
 }
 

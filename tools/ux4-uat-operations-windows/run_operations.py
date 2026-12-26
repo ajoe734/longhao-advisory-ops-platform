@@ -75,6 +75,7 @@ class BatchConfig:
     operations_mjs: Path
     readme_rel_path: str
     item_id_pattern: str
+    sibling_readme_rel_paths: tuple[str, ...] = ()
 
 
 DEV7_CONFIG = BatchConfig(
@@ -85,6 +86,7 @@ DEV7_CONFIG = BatchConfig(
     operations_mjs=Path(__file__).resolve().with_name("operations.mjs"),
     readme_rel_path=README_REL_PATH,
     item_id_pattern=r"UC-0[1-7]\.(?:entry|normal|exception|return|recovered)",
+    sibling_readme_rel_paths=("tools/ux4-uat-operations-uc08-14/README.md",),
 )
 
 
@@ -1114,17 +1116,25 @@ def evaluate_readme_only_skip(
             record=record,
         )
     changed_files = [p for p in diff_proc.stdout.decode("utf-8").split("\x00") if p]
-    if changed_files != [readme_rel_path]:
-        if not changed_files:
-            return _no_skip(
-                "no changed files between evidence_sha and head_sha",
-                ev_sha=target_evidence_sha,
-                changed=changed_files,
-                record=record,
-            )
-        non_readme = [p for p in changed_files if p != readme_rel_path]
+    allowed_readmes = {readme_rel_path, *config.sibling_readme_rel_paths}
+    if not changed_files:
+        return _no_skip(
+            "no changed files between evidence_sha and head_sha",
+            ev_sha=target_evidence_sha,
+            changed=changed_files,
+            record=record,
+        )
+    non_readme = [p for p in changed_files if p not in allowed_readmes]
+    if non_readme:
         return _no_skip(
             f"non-README changes between evidence_sha and head_sha: {non_readme}",
+            ev_sha=target_evidence_sha,
+            changed=changed_files,
+            record=record,
+        )
+    if readme_rel_path not in changed_files:
+        return _no_skip(
+            f"diff between evidence_sha and head_sha does not include {readme_rel_path}",
             ev_sha=target_evidence_sha,
             changed=changed_files,
             record=record,
@@ -1132,7 +1142,7 @@ def evaluate_readme_only_skip(
 
     return {
         "skip": True,
-        "reason": f"evidence_sha {target_evidence_sha} is an ancestor of head_sha {head_sha} and diff contains only {readme_rel_path}",
+        "reason": f"evidence_sha {target_evidence_sha} is an ancestor of head_sha {head_sha} and diff contains only allowed batch README(s): {changed_files}",
         "head_sha": head_sha,
         "evidence_sha": target_evidence_sha,
         "changed_files": changed_files,
@@ -1158,6 +1168,8 @@ def format_skip_summary(
     collect_exit = record["collect_exit_code"]
     status_label = "失敗／紅燈" if collect_exit != 0 else "無失敗項"
 
+    changed_files = decision.get("changed_files") or [config.readme_rel_path]
+    changed_desc = "、".join(f"`{p}`" for p in changed_files)
     lines = [
         f"### {config.task_id} operations on hosted Windows Edge ({scope}) — 已略過重複收證",
         "",
@@ -1165,7 +1177,7 @@ def format_skip_summary(
         "",
         f"- PR head（Commit B）：`{decision['head_sha']}`",
         f"- 依據收證提交（Commit A）：`{decision['evidence_sha']}`",
-        f"- 完整歷史核對：Commit A 為 PR head 祖先，且 `A..head` 差異僅含 `{config.readme_rel_path}`",
+        f"- 完整歷史核對：Commit A 為 PR head 祖先，且 `A..head` 差異僅含核准批次 README（必含 `{config.readme_rel_path}`）：{changed_desc}",
         f"- Commit A Run／attempt：`{record['run_id']}`／`{record['attempt']}`",
         f"- Commit A Operations Receipt SHA-256：`{record['receipt_sha256']}`",
         f"- Tool / PR 120 candidate C：`{candidate_sha}`",

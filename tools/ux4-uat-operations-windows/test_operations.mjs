@@ -833,3 +833,50 @@ test("rejects unexpected 4xx HTTP response on passed item while permitting expec
     assert.equal(res.status, 0, res.stderr || res.stdout);
   });
 });
+
+test("check-skip allows dual-batch Commit B READMEs when own README is included, and rejects sibling-only or extra files", () => {
+  const SIBLING_README_REL = "tools/ux4-uat-operations-uc08-14/README.md";
+  withTemp(repoDir => {
+    const { shaA } = initSkipTestRepo(repoDir);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
+    writeRepoFile(repoDir, SIBLING_README_REL, "# DEV-8 updated\n");
+    git(repoDir, "add", README_REL, SIBLING_README_REL);
+    git(repoDir, "commit", "-m", "Commit B both batch READMEs");
+    const shaBoth = git(repoDir, "rev-parse", "HEAD");
+
+    const summaryPath = join(repoDir, "summary-both.md");
+    const ok = runCheckSkip(repoDir, shaBoth, ["--summary-file", summaryPath]);
+    assert.equal(ok.skip, true, ok.reason);
+    assert.deepEqual([...ok.changed_files].sort(), [README_REL, SIBLING_README_REL].sort());
+    const summary = readFileSync(summaryPath, "utf8");
+    assert.ok(summary.includes(README_REL));
+    assert.ok(summary.includes(SIBLING_README_REL));
+  });
+
+  withTemp(repoDir => {
+    const { shaA } = initSkipTestRepo(repoDir);
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Base with DEV-7 README");
+    const shaWithRecord = git(repoDir, "rev-parse", "HEAD");
+
+    writeRepoFile(repoDir, SIBLING_README_REL, "# only sibling touched\n");
+    git(repoDir, "add", SIBLING_README_REL);
+    git(repoDir, "commit", "-m", "Sibling only");
+    const shaSiblingOnly = git(repoDir, "rev-parse", "HEAD");
+
+    const siblingOnly = runCheckSkip(repoDir, shaSiblingOnly, ["--evidence-sha", shaWithRecord]);
+    assert.equal(siblingOnly.skip, false);
+    assert.match(siblingOnly.reason, /does not include/i);
+
+    writeRepoFile(repoDir, README_REL, makeReadmeFixture({ evidenceSha: shaA }) + "\n<!-- note -->\n");
+    writeRepoFile(repoDir, "docs/other.md", "extra\n");
+    git(repoDir, "add", README_REL, "docs/other.md");
+    git(repoDir, "commit", "-m", "Both plus extra doc");
+    const shaExtra = git(repoDir, "rev-parse", "HEAD");
+
+    const extra = runCheckSkip(repoDir, shaExtra, ["--evidence-sha", shaA]);
+    assert.equal(extra.skip, false);
+    assert.match(extra.reason, /non-README changes/i);
+  });
+});
