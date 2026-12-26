@@ -14,10 +14,22 @@ from longhao_platform.bus import CommandBus
 from longhao_platform.store import IDEMPOTENCY_PATTERN, command_fingerprint
 from longhao_platform.types import CommandResult, PlatformError
 
+from .access_request import ACCESS_DECIDED, ACCESS_REQUESTED
 from .evidence import wire_time
 from .finding_extension import DECIDED, REQUESTED
 from .population import digest
 from .repository import AuditProviders, ObjectRef
+from .service import POPULATION_GAP_RECORDED
+from .workpaper_response import WORKPAPER_RESPONDED
+
+_CREATED_ACTIONS = {
+    "create", "sample", "workpaper", "finding", "report", "report_delivery",
+    REQUESTED, WORKPAPER_RESPONDED, ACCESS_REQUESTED, POPULATION_GAP_RECORDED,
+}
+_SNAPSHOT_ONLY_ACTIONS = {
+    REQUESTED, DECIDED, WORKPAPER_RESPONDED,
+    "plan_return", "report_delivery", ACCESS_REQUESTED, ACCESS_DECIDED, POPULATION_GAP_RECORDED,
+}
 
 
 def unavailable():
@@ -80,6 +92,14 @@ class PostgresRepository:
         except (psycopg.Error, OSError, ValueError, KeyError):
             raise unavailable() from None
 
+    def has_assets(self, tenant, ids):
+        with self.transaction(tenant) as tx:
+            found = tx.db.execute("""
+                SELECT count(*) FROM core.object_asset
+                WHERE tenant_id=%s AND id=ANY(%s::uuid[]) AND classification='internal'
+            """, (tenant, [UUID(identifier) for identifier in ids])).fetchone()
+            return found[0] == len(ids)
+
     def load(self, tenant, plan_id):
         with self.transaction(tenant) as tx:
             return tx.load(plan_id)
@@ -122,6 +142,8 @@ class PostgresRepository:
                     raise unavailable()
                 return CommandResult(pid, version, saved["response"], (UUID(saved["event_id"]),), True)
 
+            if "_prior_version" in command.payload:
+                tx.lock("plan", principal.tenant_id, UUID(command.payload["supersedes_plan_id"]))
             tx.lock("plan", principal.tenant_id, pid)
             current = tx.load(pid)
             if (current["version"] if current else 0) != command.expected_version:
@@ -139,7 +161,7 @@ class PostgresRepository:
                      snapshot_id(pid, version))
             insert(tx.db, "core.idempotency_record", tenant_id=tx.tenant, actor_id=principal.actor_id,
                    operation=command.name, idempotency_key=command.idempotency_key, request_sha256=fingerprint,
-                   response_status=201 if action in {"create", "sample", "workpaper", "finding", "report", REQUESTED} else 200,
+                   response_status=201 if action in _CREATED_ACTIONS else 200,
                    redacted_response=Jsonb({"plan_id": str(pid), "version": version, "event_id": str(event_id)}),
                    completed_at=wire_time(), expires_at="infinity")
             return CommandResult(pid, version, outcome.response, (event_id,))
@@ -197,9 +219,16 @@ class Transaction:
                    status=plan["state"], lead_id=plan["lead_id"], reviewer_id=plan["reviewer_id"],
                    period_start=plan["period_start"], period_end=plan["period_end"],
                    scope_sha256=plan["scope_sha256"], created_at=plan["created_at"], updated_at=plan["updated_at"])
-            for scope in plan["scopes"]:
-                insert(self.db, "internal_audit.scope", **parent, source_type=scope["aggregate_type"],
-                       subject_id=scope["aggregate_id"])
+            return
+        if action == "plan_revise":
+            advanced = self.db.execute("""
+                UPDATE internal_audit.plan
+                SET status=%s, plan_kind=%s, reviewer_id=%s, period_start=%s, period_end=%s, scope_sha256=%s
+                WHERE tenant_id=%s AND id=%s AND version=%s RETURNING version
+            """, (plan["state"], plan["kind"], plan["reviewer_id"], plan["period_start"], plan["period_end"],
+                  plan["scope_sha256"], self.tenant, pid, version - 1)).fetchone()
+            if advanced != (version,):
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION")
             return
         advanced = self.db.execute("""
             UPDATE internal_audit.plan SET status=%s WHERE tenant_id=%s AND id=%s AND version=%s RETURNING version
@@ -209,9 +238,9 @@ class Transaction:
         if action == "sample":
             self.capture(plan, parent)
             return
-        if action in {REQUESTED, DECIDED}:
-            # 0007 admits no extension kind. The immutable version snapshot written
-            # by execute keeps the whole history, so nothing is stored as a review.
+        if action in _SNAPSHOT_ONLY_ACTIONS:
+            # 0007 admits only the original record kinds. The immutable version snapshot written
+            # by execute keeps the whole history, so nothing is stored as a review or workpaper.
             return
 
         parent_id = None
@@ -219,6 +248,18 @@ class Transaction:
         record_id = focus
         kind = action
         if action == "approve":
+            # Draft scopes live in immutable version snapshots. Only the approved
+            # revision can establish foreign-key targets for sample capture.
+            # Older drafts may already have immutable scope rows. Reuse matching
+            # rows and refuse approval if a retired subject could still satisfy a FK.
+            existing = set(self.db.execute("""
+                SELECT source_type,subject_id FROM internal_audit.scope WHERE tenant_id=%s AND plan_id=%s
+            """, (self.tenant, pid)).fetchall())
+            approved = {(row["aggregate_type"], UUID(row["aggregate_id"])) for row in plan["scopes"]}
+            if existing - approved:
+                raise PlatformError(409, "AUDIT_LEGACY_SCOPE_CONFLICT")
+            for source_type, subject_id in sorted(approved - existing):
+                insert(self.db, "internal_audit.scope", **parent, source_type=source_type, subject_id=subject_id)
             kind, document = "approval", plan["approval"]
             record_id, at = uuid5(pid, "approval"), document["at"]
         elif action == "seal":
@@ -229,6 +270,10 @@ class Transaction:
         elif action == "workpaper":
             document = plan["workpapers"][-1]
         elif action == "report":
+            # 0007 has one immutable final report slot. Interim reports and
+            # subsequent editions remain in the transaction's version archive.
+            if not plan["report"] or any(not row.get("interim") for row in plan.get("report_history", ())):
+                return
             document = plan["report"]
         else:
             finding = next(f for f in plan["findings"] if f["id"] == focus)
