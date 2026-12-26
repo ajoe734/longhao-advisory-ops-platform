@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
@@ -77,6 +78,7 @@ HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ROLE_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+SECOND_TENANT_IDENTITY_RE = re.compile(r"^tenant-(?:[2-9]|[1-9]\d+)(?:-[a-z][a-z0-9-]{0,40})?$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
 NON_DOM_CHECK_RE = re.compile(
     r"^(?:api_only_|http_status$|status_code$|response_json$|response_body$|api_|http_|json_|(?:GET|POST|PUT|PATCH|DELETE)\s+/|query:)",
@@ -560,36 +562,6 @@ def _check_passed_assertion_consistency(
                 cid != "" and cid in expected and cid in actual and (expected.startswith("includes ") or expected != actual),
                 f"{item_id}: {name!r} must verify commission_entry_id {cid!r} in DOM (not self-comparison)",
             )
-        elif name == "x10_v1_mature_denominator_visible":
-            dv = str(oids.get("v1_mature_denominator", ""))
-            require(
-                dv != "" and dv in expected and dv in actual,
-                f"{item_id}: {name!r} must verify v1_mature_denominator {dv!r} in DOM",
-            )
-        elif name == "x10_v2_mature_denominator_visible":
-            dv = str(oids.get("v2_mature_denominator", ""))
-            require(
-                dv != "" and dv in expected and dv in actual,
-                f"{item_id}: {name!r} must verify v2_mature_denominator {dv!r} in DOM",
-            )
-        elif name == "sales_mature_cohort_visible":
-            dv = str(oids.get("mature_cohort_denominator", ""))
-            require(
-                dv != "" and dv in expected and dv in actual,
-                f"{item_id}: {name!r} must verify mature_cohort_denominator {dv!r} in DOM",
-            )
-        elif name == "sales_upgrade_denominator_visible":
-            dv = str(oids.get("upgrade_denominator", ""))
-            require(
-                dv != "" and dv in expected and dv in actual,
-                f"{item_id}: {name!r} must verify upgrade_denominator {dv!r} in DOM",
-            )
-        elif name == "sales_renewal_denominator_visible":
-            dv = str(oids.get("renewal_denominator", ""))
-            require(
-                dv != "" and dv in expected and dv in actual,
-                f"{item_id}: {name!r} must verify renewal_denominator {dv!r} in DOM",
-            )
         elif name == "x7_member_b_still_readable":
             bid = str(oids.get("member_b_delivery", ""))
             require(
@@ -654,6 +626,7 @@ def _rule(
     bind_id_key: str | None = None,
     role: str | None = None,
     role_from_id_key: str | None = None,
+    body_fields: dict[str, object] | None = None,
 ) -> dict[str, object]:
     return {
         "method": method,
@@ -665,6 +638,7 @@ def _rule(
         "bind_id_key": bind_id_key,
         "role": role,
         "role_from_id_key": role_from_id_key,
+        "body_fields": dict(body_fields) if body_fields is not None else None,
     }
 
 
@@ -709,10 +683,17 @@ def _rule_matches_http(
         expected_role = original_ids.get(str(role_from_key))
         resp_role = resp.get("role")
         if expected_role is None or str(expected_role).strip() == "" or resp_role is None:
-            if strict_missing:
-                return False
-        elif resp_role != str(expected_role):
             return False
+        if resp_role != str(expected_role):
+            return False
+    body_fields = rule.get("body_fields")
+    if body_fields is not None:
+        req_body = resp.get("request_body")
+        if not isinstance(req_body, dict):
+            return False
+        for key, expected_val in body_fields.items():  # type: ignore[union-attr]
+            if req_body.get(key) != expected_val:
+                return False
     return True
 
 
@@ -756,9 +737,9 @@ def _build_item_contracts(
             role = str(manual_matrix[item_id]["role"])
             contracts[item_id]["required_roles"] = {role, "compliance-reviewer"}
             contracts[item_id]["required_http"] = [
-                _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
-                _rule("GET", r"^/api/v1/analytics/metrics/[^/]+/records$", (200,)),
-                _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True),
+                _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role=role),
+                _rule("GET", r"^/api/v1/analytics/metrics/[^/]+/records$", (200,), role=role),
+                _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"),
             ]
             contracts[item_id]["required_dom_checks"] = (
                 "metric", "denominator", "completeness", "source version",
@@ -771,9 +752,9 @@ def _build_item_contracts(
 
     # Interactions (5 items)
     contracts["midnight"]["required_http"] = [
-        _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
-        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,)),
-        _rule("GET", r"^/api/v1/finance/revenue-runs/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
+        _rule("GET", r"^/api/v1/finance/revenue-runs/[^/]+$", (200,), role="finance-operator"),
     ]
     contracts["midnight"]["required_dom_checks"] = (
         "midnight:before:total", "midnight:after:total", "midnight:midnight:total",
@@ -782,21 +763,23 @@ def _build_item_contracts(
     contracts["midnight"]["required_original_id_keys"] = ("dates", "approved_run_id", "payment_ids", "version")
     contracts["keyboard"]["required_roles"] = {"service-agent", "delivery-operator"}
     contracts["keyboard"]["required_http"] = [
-        _rule("GET", r"^/api/v1/work-items$", (200,)),
-        _rule("GET", r"^/api/v1/operations/recovery$", (200,)),
+        _rule("GET", r"^/api/v1/work-items$", (200,), role="service-agent"),
+        _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
     ]
     contracts["keyboard"]["required_dom_checks"] = ("keyboard_return_focus_visible",)
     contracts["keyboard"]["required_original_id_keys"] = ("case_id", "recovery_version")
     contracts["forms"]["required_roles"] = {"suitability-reviewer", "finance-operator"}
     contracts["forms"]["required_http"] = [
-        _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id"),
+        _rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role="suitability-reviewer"),
+        _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
     ]
     contracts["forms"]["required_dom_checks"] = ("forms_f15_visible",)
     contracts["forms"]["required_original_id_keys"] = ("payment_id", "assessment_id", "payment_version")
     contracts["handoff"]["required_roles"] = {"finance-operator", "finance-checker", "service-supervisor"}
     contracts["handoff"]["required_http"] = [
-        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="pending_refund_id"),
-        _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="complaint_id"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="pending_refund_id", role="finance-checker"),
+        _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="complaint_id", role="service-supervisor"),
     ]
     contracts["handoff"]["required_dom_checks"] = (
         "maker_cannot_self_approve_refund", "checker_sees_approval_control",
@@ -805,14 +788,14 @@ def _build_item_contracts(
     contracts["handoff"]["required_original_id_keys"] = ("pending_refund_id", "refund_version", "complaint_id", "complaint_version")
     contracts["receipts"]["required_roles"] = {"analyst", "service-agent", "delivery-operator", "internal-auditor"}
     contracts["receipts"]["required_http"] = [
-        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id"),
-        _rule("GET", r"^/api/v1/publications/[^/]+$", (200,)),
-        _rule("GET", r"^/api/v1/deliveries$", (200,)),
-        _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id"),
+        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id", role="analyst"),
+        _rule("GET", r"^/api/v1/publications/[^/]+$", (200,), role="service-agent"),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
+        _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor"),
     ]
     contracts["receipts"]["required_dom_checks"] = (
         "receipts_model_version", "receipts_bundle_sha", "receipts_publication_visible",
-        "receipts_model_delivery", "audit_plans_heading",
+        "receipts_model_delivery", "audit_plans_heading", "receipts_audit_pack_sha",
     )
     contracts["receipts"]["required_original_id_keys"] = (
         "signature_id", "report_version_id", "report_version_number",
@@ -826,11 +809,13 @@ def _build_item_contracts(
         "analyst", "service-agent", "delivery-operator", "cms-operator",
     }
     contracts["flow-model"]["required_http"] = [
-        _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="application_id"),
-        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id"),
-        _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), bind_id_key="publication_id"),
-        _rule("GET", r"^/api/v1/deliveries$", (200,)),
-        _rule("GET", r"^/api/v1/customers/([^/]+)/360$", (200,), bind_id_key="customer_id"),
+        _rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role="suitability-reviewer"),
+        _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="application_id", role="member-a"),
+        _rule("GET", r"^/api/v1/decision-cases$", (200,), role="research-supervisor"),
+        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id", role="analyst"),
+        _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), bind_id_key="publication_id", role="service-agent"),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
+        _rule("GET", r"^/api/v1/customers/([^/]+)/360$", (200,), bind_id_key="customer_id", role="cms-operator"),
     ]
     contracts["flow-model"]["required_dom_checks"] = (
         "f03_suitability_detail", "upgrade_effective", "legendflow_sync",
@@ -845,10 +830,10 @@ def _build_item_contracts(
     )
     contracts["flow-standard"]["required_roles"] = {"cms-operator", "analyst-signer", "service-supervisor"}
     contracts["flow-standard"]["required_http"] = [
-        _rule("GET", r"^/api/v1/customers/([^/]+)/360$", (200,), bind_id_key="customer_id"),
-        _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="case_id"),
-        _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
-        _rule("GET", r"^/api/v1/analytics/metrics/service_cost_per_customer/records$", (200,)),
+        _rule("GET", r"^/api/v1/customers/([^/]+)/360$", (200,), bind_id_key="customer_id", role="cms-operator"),
+        _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="case_id", role="analyst-signer"),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="service-supervisor"),
+        _rule("GET", r"^/api/v1/analytics/metrics/service_cost_per_customer/records$", (200,), role="service-supervisor"),
     ]
     contracts["flow-standard"]["required_dom_checks"] = (
         "standard_customer", "fulfillment_35_min", "fulfillment_contract_service",
@@ -863,9 +848,12 @@ def _build_item_contracts(
         "member-b", "member-a", "analyst", "delivery-operator",
     }
     contracts["flow-private"]["required_http"] = [
-        _rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id"),
-        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id"),
-        _rule("GET", r"^/api/v1/deliveries$", (200,)),
+        _rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id", role="member-portfolio-advisor"),
+        _rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id", role="member-portfolio-supervisor"),
+        _rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id", role="member-b"),
+        _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-a"),
+        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), bind_id_key="report_version_id", role="analyst"),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
     ]
     contracts["flow-private"]["required_dom_checks"] = (
         "advisor_sees_portfolio", "supervisor_sees_portfolio",
@@ -881,17 +869,18 @@ def _build_item_contracts(
     contracts["flow-sales"]["required_roles"] = {"sales-supervisor", "sales", "finance-operator"}
     contracts["flow-sales"]["required_http"] = [
         *(
-            _rule("GET", rf"^/api/v1/crm/sources/S0{i}$", (200,))
+            _rule("GET", rf"^/api/v1/crm/sources/S0{i}$", (200,), role="sales-supervisor")
             for i in range(1, 8)
         ),
-        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,)),
-        _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
-        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,)),
+        _rule("GET", r"^/api/v1/crm/opportunities/([^/]+)$", (200,), bind_id_key="opportunity_id", role="sales"),
+        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
     ]
     contracts["flow-sales"]["required_dom_checks"] = (
         "worklist_s01_visible", "sales_opportunity_visible", "sales_opportunity_converted",
         "funnel_screening_visible", "sales_economics_visible",
-        "sales_mature_cohort_visible", "sales_upgrade_denominator_visible",
+        "sales_cohort_version", "sales_mature_cohort_visible", "sales_upgrade_denominator_visible",
         "sales_renewal_denominator_visible", "sales_contribution_visible",
     )
     contracts["flow-sales"]["required_original_id_keys"] = (
@@ -904,16 +893,20 @@ def _build_item_contracts(
         "sales", "compliance-reviewer", "internal-auditor", "compliance-supervisor",
     }
     contracts["flow-control"]["required_http"] = [
-        _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id"),
-        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id"),
-        _rule("GET", r"^/api/v1/commissions/refunds/([^/]+)/trace$", (200,), bind_id_key="refund_id"),
-        _rule("GET", r"^/api/v1/aml/cases$", (200,)),
-        _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id"),
-        _rule("GET", r"^/api/v1/operations/recovery$", (200,)),
+        _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/commissions/refunds/([^/]+)/trace$", (200,), bind_id_key="refund_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
+        _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
+        _rule("GET", r"^/api/v1/compliance/materials$", (200,), role="compliance-reviewer"),
+        _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor"),
+        _rule("GET", r"^/api/v1/people/staff$", (200,), role="compliance-supervisor"),
+        _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="finance-checker"),
     ]
     contracts["flow-control"]["required_dom_checks"] = (
         "flow_control_payment", "flow_control_economics", "flow_control_refund",
         "flow_control_commission_trace", "flow_control_commission_reversal_visible",
+        "flow_control_commission_run_visible", "flow_control_commission_recipient_visible",
         "flow_control_commission_reversal_amount_visible",
         "flow_control_aml_case", "flow_control_sales_neutral_aml",
         "flow_control_material_visible", "flow_control_audit_pack_sha",
@@ -921,38 +914,46 @@ def _build_item_contracts(
     )
     contracts["flow-control"]["required_original_id_keys"] = (
         "payment_id", "refund_id", "refund_version", "journal_id",
-        "commission_entry_id", "referred_payment_id", "material_id",
+        "commission_entry_id", "commission_run_id", "commission_recipient_id",
+        "recognition_id", "adjustment_id", "reversal_amount", "reversal_currency",
+        "referred_payment_id", "material_id",
         "audit_plan_id", "audit_plan_version", "evidence_pack_sha256",
     )
 
     # Screens (21 items)
     screen_http: dict[str, list[dict[str, object]]] = {
-        "F01": [_rule("GET", r"^/api/v1/work-items$", (200,))],
-        "F02": [_rule("GET", r"^/api/v1/.+$", (200,))],
-        "F03": [_rule("GET", r"^/api/v1/.+$", (200,))],
-        "F04": [_rule("GET", r"^/api/v1/.+$", (200,))],
-        "F05": [_rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id")],
-        "F06": [_rule("GET", r"^/api/v1/crm/.+$", (200,))],
-        "F07": [_rule("GET", r"^/api/v1/crm/.+$", (200,))],
-        "F08": [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id")],
-        "F09": [_rule("GET", r"^/api/v1/applications$", (403,), expected=True)],
-        "F10": [_rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="application_id")],
-        "F11": [_rule("GET", r"^/api/v1/deliveries$", (200,))],
-        "F12": [_rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id")],
-        "F13": [_rule("GET", r"^/api/v1/customers/([^/]+)/360$", (200,), bind_id_key="customer_id")],
-        "F14": [_rule("GET", r"^/api/v1/service-cases(?:/.*)?$", (200,))],
-        "F15": [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id")],
-        "F16": [_rule("GET", r"^/api/v1/aml/cases$", (200,))],
-        "F17": [_rule("GET", r"^/api/v1/compliance/policies$", (200,))],
-        "F18": [_rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id")],
-        "F19": [_rule("GET", r"^/api/v1/people/.+$", (200,))],
+        "F01": [_rule("GET", r"^/api/v1/work-items$", (200,), role=str(manual_matrix["F01"]["role"]))],
+        "F02": [_rule("GET", r"^/api/v1/.+$", (200,), role=str(manual_matrix["F02"]["role"]))],
+        "F03": [_rule("GET", r"^/api/v1/.+$", (200,), role=str(manual_matrix["F03"]["role"]))],
+        "F04": [_rule("GET", r"^/api/v1/.+$", (200,), role=str(manual_matrix["F04"]["role"]))],
+        "F05": [_rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role=str(manual_matrix["F05"]["role"]))],
+        "F06": [_rule("GET", r"^/api/v1/crm/.+$", (200,), role=str(manual_matrix["F06"]["role"]))],
+        "F07": [_rule("GET", r"^/api/v1/crm/.+$", (200,), role=str(manual_matrix["F07"]["role"]))],
+        "F08": [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role=str(manual_matrix["F08"]["role"]))],
+        "F09": [
+            _rule("GET", r"^/api/v1/applications$", (403,), expected=True, role="sales"),
+            _rule("GET", r"^/api/v1/member/portfolio-matching$", (200,), role="member-a"),
+        ],
+        "F10": [_rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="application_id", role=str(manual_matrix["F10"]["role"]))],
+        "F11": [_rule("GET", r"^/api/v1/deliveries$", (200,), role=str(manual_matrix["F11"]["role"]))],
+        "F12": [_rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id", role=str(manual_matrix["F12"]["role"]))],
+        "F13": [_rule("GET", r"^/api/v1/customers/([^/]+)/360$", (200,), bind_id_key="customer_id", role=str(manual_matrix["F13"]["role"]))],
+        "F14": [_rule("GET", r"^/api/v1/service-cases(?:/.*)?$", (200,), role=str(manual_matrix["F14"]["role"]))],
+        "F15": [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role=str(manual_matrix["F15"]["role"]))],
+        "F16": [
+            _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
+            _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
+        ],
+        "F17": [_rule("GET", r"^/api/v1/compliance/policies$", (200,), role=str(manual_matrix["F17"]["role"]))],
+        "F18": [_rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role=str(manual_matrix["F18"]["role"]))],
+        "F19": [_rule("GET", r"^/api/v1/people/.+$", (200,), role=str(manual_matrix["F19"]["role"]))],
         "F20": [
-            _rule("GET", r"^/api/v1/operations/recovery$", (200,)),
-            _rule("GET", r"^/api/v1/operations/recovery$", (403,), expected=True),
+            _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
+            _rule("GET", r"^/api/v1/operations/recovery$", (403,), expected=True, role="member-a"),
         ],
         "F21": [
-            _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
-            _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True),
+            _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"),
         ],
     }
     screen_roles: dict[str, set[str]] = {
@@ -1017,8 +1018,8 @@ def _build_item_contracts(
     # Cross (10 items)
     contracts["X1"]["required_roles"] = {"service-agent", "delivery-operator"}
     contracts["X1"]["required_http"] = [
-        _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), bind_id_key="publication_id"),
-        _rule("GET", r"^/api/v1/deliveries$", (200,)),
+        _rule("GET", r"^/api/v1/publications/([^/]+)$", (200,), bind_id_key="publication_id", role="service-agent"),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
     ]
     contracts["X1"]["required_dom_checks"] = (
         "x1_model_delivery_visible", "x1_multi_recipient_deliveries_visible",
@@ -1028,33 +1029,39 @@ def _build_item_contracts(
     contracts["X1"]["required_original_id_keys"] = ("decision_id", "publication_id", "delivery_id", "content_sha256", "recipient_count", "version")
     contracts["X2"]["required_roles"] = {"member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"}
     contracts["X2"]["required_http"] = [
-        _rule("POST", r"^/api/v1/member-portfolio-workspaces/([^/]+)/authorization$", (200,), if_match=True, bind_id_key="contract_id"),
+        _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-a"),
+        _rule("POST", r"^/api/v1/member-portfolio-workspaces/([^/]+)/authorization$", (200,), if_match=True, bind_id_key="contract_id", role="member-b"),
+        _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-portfolio-advisor"),
+        _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-portfolio-supervisor"),
     ]
     contracts["X2"]["required_dom_checks"] = (
         "x2_member_a_empty", "x2_member_b_has_contract",
         "x2_withdrawal_confirmed", "x2_advisor_revoked", "x2_supervisor_revoked",
     )
     contracts["X2"]["required_original_id_keys"] = ("contract_id", "authorization_id", "authorization_version")
-    contracts["X3"]["required_http"] = [_rule("GET", r"^/api/v1/.+$", (200,))]
+    contracts["X3"]["required_http"] = [_rule("GET", r"^/api/v1/.+$", (200,), role="suitability-reviewer")]
     contracts["X3"]["required_dom_checks"] = ("x3_assessment_visible", "x3_no_match_empty_candidates")
     contracts["X3"]["required_original_id_keys"] = ("assessment_id", "version")
     contracts["X4"]["required_roles"] = {"member-a", "contract-operator"}
     contracts["X4"]["required_http"] = [
-        _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="rejected_application_id"),
-        _rule("GET", r"^/api/v1/contracts/([^/]+)$", (200,), bind_id_key="original_contract_id"),
+        _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="rejected_application_id", role="member-a"),
+        _rule("GET", r"^/api/v1/contracts/([^/]+)$", (200,), bind_id_key="original_contract_id", role="contract-operator"),
     ]
     contracts["X4"]["required_dom_checks"] = ("x4_rejected_status", "x4_original_effective")
     contracts["X4"]["required_original_id_keys"] = ("rejected_application_id", "original_contract_id", "application_version", "contract_version")
     contracts["X5"]["required_roles"] = {"analyst", "delivery-operator"}
-    contracts["X5"]["required_http"] = [_rule("GET", r"^/api/v1/deliveries$", (200,))]
+    contracts["X5"]["required_http"] = [
+        _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
+    ]
     contracts["X5"]["required_dom_checks"] = ("x5_draft_visible", "x5_draft_cannot_freeze", "x5_zero_publication_for_draft")
     contracts["X5"]["required_original_id_keys"] = ("review_case_id", "report_version")
     contracts["X6"]["required_roles"] = {"compliance-reviewer", "analyst-reviewer"}
     contracts["X6"]["required_http"] = [
-        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (404,), expected=True, bind_id_key="signature_id"),
-        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (404,), expected=True, bind_id_key="report_version_id"),
-        _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True),
-        _rule("GET", r"^/api/v1/analytics/metrics/unknown_resolution_time/records$", (200,)),
+        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (404,), expected=True, bind_id_key="signature_id", role="compliance-reviewer"),
+        _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (404,), expected=True, bind_id_key="report_version_id", role="compliance-reviewer"),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"),
+        _rule("GET", r"^/api/v1/analytics/metrics/unknown_resolution_time/records$", (200,), role="analyst-reviewer"),
     ]
     contracts["X6"]["required_dom_checks"] = (
         "x6_sign_disabled", "x6_return_same_row", "x6_revoked_alert",
@@ -1100,9 +1107,9 @@ def _build_item_contracts(
     )
     contracts["X8"]["required_roles"] = {"finance-operator"}
     contracts["X8"]["required_http"] = [
-        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="pending_refund_id"),
-        _rule("POST", r"^/api/v1/finance/refunds/([^/]+)/(?:callback|webhook|replay).*$", (200, 202), bind_id_key="confirmed_refund_id"),
-        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="confirmed_refund_id"),
+        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
+        _rule("POST", r"^/api/v1/finance/refunds/([^/]+)/(?:callback|webhook|replay).*$", (200, 202), bind_id_key="confirmed_refund_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="confirmed_refund_id", role="finance-operator"),
     ]
     contracts["X8"]["required_dom_checks"] = (
         "x8_same_lookup_key", "x8_pending_unknown", "x8_no_resubmit_button",
@@ -1126,8 +1133,11 @@ def _build_item_contracts(
     contracts["X9"]["required_original_id_keys"] = ("aml_case_id", "payment_id", "case_version", "cross_tenant_identity")
     contracts["X10"]["required_roles"] = {"sales-supervisor", "sales-supervisor-2", "marketing"}
     contracts["X10"]["required_http"] = [
-        _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match=True),
-        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,)),
+        _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match=True, role="sales-supervisor", body_fields={"action": "draft"}),
+        _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match=True, role="sales-supervisor", body_fields={"action": "simulate"}),
+        _rule("POST", r"^/api/v1/crm/sources/S01/rules$", (200, 201), if_match=True, role="sales-supervisor-2", body_fields={"action": "approve"}),
+        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="sales-supervisor"),
+        _rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role="marketing"),
     ]
     contracts["X10"]["required_dom_checks"] = (
         "x10_v2_approved_visible", "x10_funnel_v1",
@@ -1142,123 +1152,144 @@ def _build_item_contracts(
     # UC-15..21 (35 items)
     contracts["UC-15.entry"]["required_roles"] = {"finance-operator", "contract-operator"}
     contracts["UC-15.entry"]["required_http"] = [
-        _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id"),
-        _rule("GET", r"^/api/v1/contracts/([^/]+)$", (403,), expected=True, bind_id_key="contract_id"),
-        _rule("GET", r"^/api/v1/contracts/([^/]+)$", (200,), bind_id_key="contract_id"),
+        _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/contracts/([^/]+)$", (403,), expected=True, bind_id_key="contract_id", role="finance-operator"),
+        _rule("GET", r"^/api/v1/contracts/([^/]+)$", (200,), bind_id_key="contract_id", role="contract-operator"),
     ]
     contracts["UC-15.entry"]["required_dom_checks"] = ("uc15_contract_link_visible", "uc15_contract_operator_reads_effective")
     contracts["UC-15.entry"]["required_original_id_keys"] = ("payment_id", "contract_id", "contract_version")
-    contracts["UC-15.normal"]["required_http"] = [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id")]
+    contracts["UC-15.normal"]["required_http"] = [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator")]
     contracts["UC-15.normal"]["required_dom_checks"] = ("uc15_gross_36000", "uc15_fee_720", "uc15_net_35280")
     contracts["UC-15.normal"]["required_original_id_keys"] = ("payment_id", "trace_version")
-    contracts["UC-15.exception"]["required_http"] = [_rule("GET", r"^/api/v1/finance/reconciliation-items(?:/.*)?$", (200,))]
+    contracts["UC-15.exception"]["required_http"] = [_rule("GET", r"^/api/v1/finance/reconciliation-items(?:/.*)?$", (200,), role="finance-operator")]
     contracts["UC-15.exception"]["required_dom_checks"] = ("uc15_unmatched_discrepancy",)
     contracts["UC-15.exception"]["required_original_id_keys"] = ("reconciliation_version",)
-    contracts["UC-15.return"]["required_http"] = [_rule("POST", r"^/api/v1/finance/reconciliation-items/[^/]+/resolution$", (200,), if_match=True)]
-    contracts["UC-15.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/analytics/metrics$", (200,))]
+    contracts["UC-15.return"]["required_http"] = [
+        _rule("GET", r"^/api/v1/finance/reconciliation-items/([^/]+)/source$", (200,), bind_id_key="reconciliation_id", role="finance-checker"),
+        _rule("POST", r"^/api/v1/finance/reconciliation-items/([^/]+)/resolution$", (200,), if_match=True, bind_id_key="reconciliation_id", role="finance-checker"),
+    ]
+    contracts["UC-15.return"]["required_dom_checks"] = (
+        "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence",
+    )
+    contracts["UC-15.return"]["required_original_id_keys"] = (
+        "reconciliation_id", "before_version", "reconciliation_version", "review_evidence_id", "settlement_import_id",
+    )
+    contracts["UC-15.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator")]
     contracts["UC-15.recovered"]["required_dom_checks"] = ("uc15_f21_visible",)
     contracts["UC-15.recovered"]["required_original_id_keys"] = ("recognition_id", "analytics_version")
 
-    contracts["UC-16.entry"]["required_http"] = [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id")]
+    contracts["UC-16.entry"]["required_http"] = [_rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator")]
     contracts["UC-16.entry"]["required_dom_checks"] = ("uc16_payment_visible",)
     contracts["UC-16.entry"]["required_original_id_keys"] = ("payment_id", "trace_version")
     contracts["UC-16.normal"]["required_roles"] = {"finance-operator", "finance-checker"}
     contracts["UC-16.normal"]["required_http"] = [
-        _rule("POST", r"^/api/v1/finance/refunds/([^/]+)/approval$", (200,), if_match=True, bind_id_key="refund_id"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
+        _rule("POST", r"^/api/v1/finance/refunds/([^/]+)/approval$", (200,), if_match=True, bind_id_key="refund_id", role="finance-checker", body_fields={"decision": "approve"}),
     ]
     contracts["UC-16.normal"]["required_dom_checks"] = ("uc16_maker_cannot_self_approve", "uc16_approved_state")
     contracts["UC-16.normal"]["required_original_id_keys"] = ("refund_id", "refund_version")
     contracts["UC-16.exception"]["required_roles"] = {"refund-service", "finance-operator"}
     contracts["UC-16.exception"]["required_http"] = [
-        _rule("POST", r"^/api/v1/finance/refunds/([^/]+)/execution$", (202,), if_match=True, bind_id_key="refund_id"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)$", (200,), bind_id_key="refund_id", role="refund-service"),
+        _rule("POST", r"^/api/v1/finance/refunds/([^/]+)/execution$", (202,), if_match=True, bind_id_key="refund_id", role="refund-service"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
     ]
     contracts["UC-16.exception"]["required_dom_checks"] = ("uc16_timeout_unknown", "uc16_no_resubmit_button")
     contracts["UC-16.exception"]["required_original_id_keys"] = ("refund_id", "refund_version")
     contracts["UC-16.return"]["required_roles"] = {"finance-operator", "finance-checker"}
     contracts["UC-16.return"]["required_http"] = [
-        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="refund_id"),
+        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="refund_id", role="finance-operator", body_fields={"action": "query_original"}),
+        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="refund_id", role="finance-operator", body_fields={"action": "handoff"}),
+        _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="refund_id", role="finance-checker"),
     ]
     contracts["UC-16.return"]["required_dom_checks"] = ("uc16_same_lookup_key_after_handoff",)
     contracts["UC-16.return"]["required_original_id_keys"] = ("refund_id", "lookup_key_sha256", "recovery_version")
-    contracts["UC-16.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id")]
+    contracts["UC-16.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator")]
     contracts["UC-16.recovered"]["required_dom_checks"] = ("uc16_journal_visible", "uc16_receipt_visible", "uc16_single_journal_entry")
     contracts["UC-16.recovered"]["required_original_id_keys"] = ("refund_id", "journal_id", "refund_version")
 
     contracts["UC-17.entry"]["required_roles"] = {"finance-operator", "aml-officer"}
     contracts["UC-17.entry"]["required_http"] = [
-        _rule("POST", r"^/api/v1/aml/payment-referrals$", (202,)),
-        _rule("GET", r"^/api/v1/aml/cases$", (200,)),
+        _rule("POST", r"^/api/v1/aml/payment-referrals$", (202,), role="finance-operator"),
+        _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
     ]
     contracts["UC-17.entry"]["required_dom_checks"] = ("uc17_referral_received", "uc17_case_links_payment")
     contracts["UC-17.entry"]["required_original_id_keys"] = ("payment_id", "aml_version")
     contracts["UC-17.normal"]["required_http"] = [
-        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/actions$", (200,), if_match=True, bind_id_key="aml_case_id"),
+        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/actions$", (200,), if_match=True, bind_id_key="aml_case_id", role="aml-officer", body_fields={"action": "request_edd"}),
     ]
     contracts["UC-17.normal"]["required_dom_checks"] = ("uc17_edd_recorded",)
     contracts["UC-17.normal"]["required_original_id_keys"] = ("aml_case_id", "payment_id", "aml_version")
     contracts["UC-17.exception"]["required_roles"] = {"aml-officer", "sales"}
     contracts["UC-17.exception"]["required_http"] = [
-        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (403, 404), expected=True, bind_id_key="aml_case_id"),
+        _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
+        _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (403, 404), expected=True, bind_id_key="aml_case_id", role="sales"),
+        _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
     ]
     contracts["UC-17.exception"]["required_dom_checks"] = ("uc17_sales_denied_case",)
     contracts["UC-17.exception"]["required_original_id_keys"] = ("aml_case_id", "payment_id", "case_version")
     contracts["UC-17.return"]["required_roles"] = {"aml-officer", "aml-supervisor"}
     contracts["UC-17.return"]["required_http"] = [
-        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/actions$", (200,), if_match=True, bind_id_key="aml_case_id"),
-        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/decision$", (200,), if_match=True, bind_id_key="aml_case_id"),
+        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/actions$", (200,), if_match=True, bind_id_key="aml_case_id", role="aml-officer", body_fields={"action": "escalate"}),
+        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/decision$", (200,), if_match=True, bind_id_key="aml_case_id", role="aml-supervisor", body_fields={"decision": "request_information"}),
     ]
     contracts["UC-17.return"]["required_dom_checks"] = ("uc17_escalate_recorded", "uc17_return_reason_visible")
     contracts["UC-17.return"]["required_original_id_keys"] = ("aml_case_id", "payment_id", "case_version")
     contracts["UC-17.recovered"]["required_roles"] = {"aml-officer", "aml-supervisor", "sales"}
     contracts["UC-17.recovered"]["required_http"] = [
-        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/actions$", (200,), if_match=True, bind_id_key="aml_case_id"),
-        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/decision$", (200,), if_match=True, bind_id_key="aml_case_id"),
+        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/actions$", (200,), if_match=True, bind_id_key="aml_case_id", role="aml-officer", body_fields={"action": "escalate"}),
+        _rule("POST", r"^/api/v1/aml/cases/([^/]+)/decision$", (200,), if_match=True, bind_id_key="aml_case_id", role="aml-supervisor", body_fields={"decision": "approve"}),
+        _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
     ]
     contracts["UC-17.recovered"]["required_dom_checks"] = ("uc17_re_escalate_recorded", "uc17_neutral_status_only", "uc17_no_restricted_note_leak")
     contracts["UC-17.recovered"]["required_original_id_keys"] = ("aml_case_id", "payment_id", "case_version")
 
-    contracts["UC-18.entry"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials(?:/.*)?$", (200,))]
+    contracts["UC-18.entry"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials(?:/.*)?$", (200,), role="compliance-reviewer")]
     contracts["UC-18.entry"]["required_dom_checks"] = ("uc18_material_submitted", "uc18_sha_visible")
     contracts["UC-18.entry"]["required_original_id_keys"] = ("material_id", "version")
     contracts["UC-18.return"]["required_roles"] = {"compliance-reviewer", "marketing"}
     contracts["UC-18.return"]["required_http"] = [
-        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match=True, bind_id_key="material_id"),
-        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/versions$", (201,), if_match=True, bind_id_key="material_id"),
-        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/submissions$", (200,), if_match=True, bind_id_key="material_id"),
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match=True, bind_id_key="material_id", role="compliance-reviewer", body_fields={"decision": "return"}),
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/versions$", (201,), if_match=True, bind_id_key="material_id", role="marketing"),
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/submissions$", (200,), if_match=True, bind_id_key="material_id", role="marketing"),
     ]
     contracts["UC-18.return"]["required_dom_checks"] = ("uc18_returned_state", "uc18_v2_visible", "uc18_v2_submitted")
     contracts["UC-18.return"]["required_original_id_keys"] = ("material_id", "material_version")
     contracts["UC-18.normal"]["required_roles"] = {"compliance-reviewer", "marketing"}
     contracts["UC-18.normal"]["required_http"] = [
-        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match=True, bind_id_key="material_id"),
-        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/uses$", (201,), bind_id_key="material_id"),
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match=True, bind_id_key="material_id", role="compliance-reviewer", body_fields={"decision": "approve"}),
+        _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/uses$", (201,), bind_id_key="material_id", role="marketing"),
     ]
     contracts["UC-18.normal"]["required_dom_checks"] = ("uc18_approved_saved", "uc18_use_recorded")
     contracts["UC-18.normal"]["required_original_id_keys"] = ("material_id", "material_version")
-    contracts["UC-18.exception"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/policies$", (200,))]
+    contracts["UC-18.exception"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/policies$", (200,), role="marketing")]
     contracts["UC-18.exception"]["required_dom_checks"] = ("uc18_policy_gate_closed", "uc18_marketing_cannot_decide")
     contracts["UC-18.exception"]["required_original_id_keys"] = ("material_id", "material_version")
-    contracts["UC-18.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials(?:/.*)?$", (200,))]
+    contracts["UC-18.recovered"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials(?:/.*)?$", (200,), role="compliance-reviewer")]
     contracts["UC-18.recovered"]["required_dom_checks"] = ("uc18_recovered_history",)
     contracts["UC-18.recovered"]["required_original_id_keys"] = ("material_id", "version")
 
-    contracts["UC-19.entry"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,))]
+    contracts["UC-19.entry"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,), role="hr-operator")]
     contracts["UC-19.entry"]["required_dom_checks"] = ("uc19_people_visible", "uc19_review_due_visible")
     contracts["UC-19.entry"]["required_original_id_keys"] = ("people_version",)
     contracts["UC-19.normal"]["required_http"] = [
-        _rule("POST", r"^/api/v1/people/staff/([^/]+)/changes$", (201,), if_match=True, bind_id_key="staff_id"),
+        _rule("POST", r"^/api/v1/people/staff/([^/]+)/changes$", (201,), if_match=True, bind_id_key="staff_id", role="analyst-signer"),
     ]
     contracts["UC-19.normal"]["required_dom_checks"] = ("uc19_trade_submitted",)
     contracts["UC-19.normal"]["required_original_id_keys"] = ("staff_id", "change_version")
-    contracts["UC-19.exception"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,))]
+    contracts["UC-19.exception"]["required_http"] = [
+        _rule("GET", r"^/api/v1/people/staff$", (200,), role="hr-operator"),
+        _rule("GET", r"^/api/v1/people/work-items$", (200,), role="analyst-signer"),
+    ]
     contracts["UC-19.exception"]["required_dom_checks"] = ("uc19_hr_people_visible", "uc19_self_cannot_approve_own_change")
     contracts["UC-19.exception"]["required_original_id_keys"] = ("people_version",)
-    contracts["UC-19.return"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,))]
+    contracts["UC-19.return"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,), role="hr-supervisor")]
     contracts["UC-19.return"]["required_dom_checks"] = ("uc19_hr_supervisor_view",)
     contracts["UC-19.return"]["required_original_id_keys"] = ("model_version",)
     contracts["UC-19.recovered"]["required_roles"] = {"hr-supervisor", "compliance-supervisor"}
     contracts["UC-19.recovered"]["required_http"] = [
-        _rule("POST", r"^/api/v1/people/changes/([^/]+)/decision$", (200,), if_match=True, bind_id_key="change_id"),
+        _rule("POST", r"^/api/v1/people/changes/([^/]+)/decision$", (200,), if_match=True, bind_id_key="change_id", role="compliance-supervisor", body_fields={"decision": "approve"}),
+        _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role="hr-supervisor"),
     ]
     contracts["UC-19.recovered"]["required_dom_checks"] = (
         "uc19_compliance_supervisor_view", "uc19_independent_approved",
@@ -1266,54 +1297,54 @@ def _build_item_contracts(
     )
     contracts["UC-19.recovered"]["required_original_id_keys"] = ("staff_id", "change_id", "people_version")
 
-    contracts["UC-20.entry"]["required_http"] = [_rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id")]
+    contracts["UC-20.entry"]["required_http"] = [_rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor")]
     contracts["UC-20.entry"]["required_dom_checks"] = ("audit_plans_heading", "uc20_plan_selected")
     contracts["UC-20.entry"]["required_original_id_keys"] = ("audit_plan_id", "scope_sha256", "version")
     contracts["UC-20.normal"]["required_http"] = [
-        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/workpapers$", (200, 201), if_match=True, bind_id_key="audit_plan_id"),
-        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings$", (200, 201), if_match=True, bind_id_key="audit_plan_id"),
+        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/workpapers$", (200, 201), if_match=True, bind_id_key="audit_plan_id", role="internal-auditor"),
+        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings$", (200, 201), if_match=True, bind_id_key="audit_plan_id", role="internal-auditor"),
     ]
     contracts["UC-20.normal"]["required_dom_checks"] = ("audit_plans_heading", "uc20_evidence_pack_sha")
     contracts["UC-20.normal"]["required_original_id_keys"] = ("audit_plan_id", "finding_id", "evidence_pack_sha256", "version")
     contracts["UC-20.exception"]["required_roles"] = {"audit-finance-owner"}
     contracts["UC-20.exception"]["required_http"] = [
-        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings/[^/]+/remediation$", (200, 201), if_match=True, bind_id_key="audit_plan_id"),
+        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings/[^/]+/remediation$", (200, 201), if_match=True, bind_id_key="audit_plan_id", role="audit-finance-owner"),
     ]
     contracts["UC-20.exception"]["required_dom_checks"] = ("uc20_owner_cannot_close_finding", "uc20_remediation_submitted")
     contracts["UC-20.exception"]["required_original_id_keys"] = ("audit_plan_id", "finding_id", "version")
     contracts["UC-20.return"]["required_roles"] = {"audit-reviewer"}
     contracts["UC-20.return"]["required_http"] = [
-        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings/[^/]+/review$", (200,), if_match=True, bind_id_key="audit_plan_id"),
+        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings/[^/]+/review$", (200,), if_match=True, bind_id_key="audit_plan_id", role="audit-reviewer", body_fields={"decision": "return"}),
     ]
     contracts["UC-20.return"]["required_dom_checks"] = ("audit_plans_heading", "uc20_reviewer_workspace", "uc20_finding_returned")
     contracts["UC-20.return"]["required_original_id_keys"] = ("audit_plan_id", "finding_id", "version")
     contracts["UC-20.recovered"]["required_roles"] = {"audit-finance-owner", "audit-reviewer", "internal-auditor"}
     contracts["UC-20.recovered"]["required_http"] = [
-        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings/[^/]+/remediation$", (200, 201), if_match=True, bind_id_key="audit_plan_id"),
-        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings/[^/]+/review$", (200,), if_match=True, bind_id_key="audit_plan_id"),
-        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/reports$", (200, 201), if_match=True, bind_id_key="audit_plan_id"),
+        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings/[^/]+/remediation$", (200, 201), if_match=True, bind_id_key="audit_plan_id", role="audit-finance-owner"),
+        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/findings/[^/]+/review$", (200,), if_match=True, bind_id_key="audit_plan_id", role="audit-reviewer", body_fields={"decision": "close"}),
+        _rule("POST", r"^/api/v1/audit/plans/([^/]+)/reports$", (200, 201), if_match=True, bind_id_key="audit_plan_id", role="internal-auditor"),
     ]
     contracts["UC-20.recovered"]["required_dom_checks"] = ("audit_plans_heading", "uc20_board_report_sha")
     contracts["UC-20.recovered"]["required_original_id_keys"] = ("audit_plan_id", "report_sha256", "evidence_pack_sha256", "version")
 
-    contracts["UC-21.entry"]["required_http"] = [_rule("GET", r"^/api/v1/work-items$", (200,))]
+    contracts["UC-21.entry"]["required_http"] = [_rule("GET", r"^/api/v1/work-items$", (200,), role="delivery-operator")]
     contracts["UC-21.entry"]["required_dom_checks"] = ("uc21_unknown_todo_visible",)
     contracts["UC-21.entry"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version")
-    contracts["UC-21.normal"]["required_http"] = [_rule("GET", r"^/api/v1/operations/recovery$", (200,))]
+    contracts["UC-21.normal"]["required_http"] = [_rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator")]
     contracts["UC-21.normal"]["required_dom_checks"] = ("uc21_original_delivery_matches",)
     contracts["UC-21.normal"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version")
     contracts["UC-21.exception"]["required_http"] = [
-        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="unknown_delivery"),
+        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="unknown_delivery", role="delivery-operator", body_fields={"action": "query_original"}),
     ]
     contracts["UC-21.exception"]["required_dom_checks"] = ("uc21_still_unknown_not_failed",)
     contracts["UC-21.exception"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version")
     contracts["UC-21.return"]["required_roles"] = {"finance-checker"}
-    contracts["UC-21.return"]["required_http"] = [_rule("GET", r"^/api/v1/operations/recovery$", (200,))]
+    contracts["UC-21.return"]["required_http"] = [_rule("GET", r"^/api/v1/operations/recovery$", (200,), role="finance-checker")]
     contracts["UC-21.return"]["required_dom_checks"] = ("uc21_refund_id_preserved",)
     contracts["UC-21.return"]["required_original_id_keys"] = ("refund_id", "recovery_version")
     contracts["UC-21.recovered"]["required_http"] = [
-        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="recoverable_delivery"),
-        _rule("GET", r"^/api/v1/operations/recovery$", (200,)),
+        _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), bind_id_key="recoverable_delivery", role="delivery-operator", body_fields={"action": "query_original"}),
+        _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
     ]
     contracts["UC-21.recovered"]["required_dom_checks"] = (
         "uc21_recoverable_original_id", "uc21_recoverable_succeeded_state",
@@ -1334,9 +1365,6 @@ def _build_item_contracts(
         "F21": [funnel_403],
         "X6": [funnel_403],
         "UC-15.recovered": [funnel_403],
-        "X9": [
-            _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (403, 404), expected=True, bind_id_key="aml_case_id"),
-        ],
     }
     for item_id, contract in contracts.items():
         allowed: list[dict[str, object]] = [
@@ -1492,6 +1520,229 @@ def _check_screenshot_ref(
         png = check_regular_file(folder / name, name)
         require(sha256_hex(png) == digest, f"screenshot file sha256 mismatch: {name}")
     return name
+
+
+def _validate_visible_fields(item_id: str, ids: dict, assertions: list) -> None:
+    """Check the observed column and complete value independently of passed/expected."""
+    def field(check):
+        rows = [a for a in assertions if a["kind"] == "dom" and a["check"] == check]
+        require(len(rows) == 1, f"{item_id}: missing or ambiguous {check}")
+        return rows[0]["expected"], rows[0]["actual"]
+
+    def exact(check):
+        expected, actual = field(check)
+        require(expected == actual and isinstance(actual, str), f"{item_id}: expected exact {check}")
+        return actual
+
+    def counts(value, denominator):
+        match = re.fullmatch(r"([0-9]+)／([0-9]+)(?:・樣本不足（至少 ([0-9]+)）)?", value)
+        require(bool(match and match[2] == str(denominator) and int(match[1]) >= denominator
+                     and (match[3] is None or int(match[3]) > int(match[1]))),
+                f"{item_id}: wrong sample or denominator")
+
+    if item_id == "UC-15.normal":
+        names = ("uc15_gross_36000", "uc15_fee_720", "uc15_net_35280")
+        amounts = ("36000 TWD", "720 TWD", "35280 TWD")
+        values = [field(name) for name in names]
+        if values == [(amount, amount) for amount in amounts]:
+            return
+        # The original R3 runner recorded the same normalized page three times.
+        # Accept only a single complete, labelled settlement on that same page.
+        page = values[0][1]
+        label = "清算總額／費用／淨額 "
+        triple = label + " ／ ".join(amounts)
+        require(isinstance(page, str) and page.count(label) == 1
+                and re.search(r"(?:^| )" + re.escape(triple) + r" 清算附件及 SHA-256 ", page)
+                and values == [("includes " + amount.split()[0], page) for amount in amounts],
+                "UC-15.normal: expected one ordered TWD gross, fee and net settlement")
+    elif item_id == "X10":
+        pair = []
+        for version, key in (("v1", "baseline_rule_version"), ("v2", "rule_version")):
+            value = exact(f"x10_{version}_mature_denominator_visible")
+            rule = str(ids[key]).removeprefix("v")
+            match = re.fullmatch(r"(.+)・v([0-9]+)・(.+?) · (.+)", value)
+            require(match and match[2] == rule, f"X10: wrong {version} cohort heading")
+            counts(match[4], ids[version + "_mature_denominator"])
+            pair.append((match[1], match[3], rule))
+        require(pair[0][:2] == pair[1][:2] and pair[0][2] == "1" and pair[1][2] != "1",
+                "X10: mismatched comparison pair")
+    elif item_id == "flow-sales":
+        counts(exact("sales_mature_cohort_visible"), ids["mature_cohort_denominator"])
+        for key in ("upgrade", "renewal"):
+            value = exact(f"sales_{key}_denominator_visible")
+            denominator = format(ids[key + "_denominator"], ",")
+            group = ids.get(key + "_group")
+            if group:
+                pattern = re.escape(str(group)) + r" · [^·]+ · 分母 " + denominator
+            else:
+                label = _check_non_empty_str(ids.get(key + "_label"), key + "_label")
+                pattern = "分母：" + re.escape(label) + " " + denominator + r" · 觀測 [0-9]+ · 待結果 [0-9]+"
+            require(re.fullmatch(pattern, value), f"flow-sales: wrong {key} denominator field")
+        contribution = ids["service_contribution"]
+        require(type(contribution) in (int, float), "flow-sales: invalid contribution")
+        try:
+            rounded = Decimal(str(contribution)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+        except InvalidOperation as error:
+            raise ValueError("flow-sales: invalid contribution") from error
+        require(rounded.is_finite() and exact("sales_contribution_visible") == format(rounded, ",f").rstrip("0").rstrip("."),
+                "flow-sales: wrong contribution")
+    elif item_id == "flow-control":
+        run, entry = ids["commission_run_id"], ids["commission_entry_id"]
+        recipient, code = ids["commission_recipient_id"], ids["reversal_currency"]
+        require(all(isinstance(v, str) and re.fullmatch(r"\S+", v) for v in (run, entry, recipient, code))
+                and re.fullmatch("[A-Z]{3}", code), "flow-control: missing commission identity or currency")
+        row = run + " " + entry
+        require(field("flow_control_commission_reversal_visible") == ("includes " + entry, row)
+                and field("flow_control_commission_run_visible") == ("includes " + run, row)
+                and exact("flow_control_commission_recipient_visible") == recipient,
+                "flow-control: original commission identity mismatch")
+        value = str(ids["reversal_amount"])
+        require(re.fullmatch(r"-[0-9]+(?:[.][0-9]+)?", value) and Decimal(value) < 0,
+                "flow-control: expected negative reversal")
+        amount = exact("flow_control_commission_reversal_amount_visible")
+        prefix = re.escape(str(ids["adjustment_id"])) + r" · approved · "
+        match = re.fullmatch(prefix + r"(-[0-9]+(?:[.][0-9]+)?) " + code, amount)
+        require(match and Decimal(match[1]) == Decimal(value), "flow-control: missing matching approved adjustment")
+
+
+def _validate_x10_dual_control(
+    original_ids: dict[str, object],
+    http_responses: list[dict[str, object]],
+    assertions: list[dict[str, object]],
+) -> None:
+    baseline = str(original_ids.get("baseline_rule_version", ""))
+    rule_ver_raw = str(original_ids.get("rule_version", ""))
+    require(baseline == "v1", f"X10: baseline_rule_version must be 'v1', got {baseline!r}")
+    match = re.fullmatch(r"v([2-9]\d*)", rule_ver_raw)
+    require(match is not None, f"X10: rule_version must be v2+, got {rule_ver_raw!r}")
+    target_num = int(match.group(1))
+
+    posts: list[tuple[int, str, int, str]] = []
+    for idx, resp in enumerate(http_responses):
+        if resp["method"] != "POST" or resp["path"] != "/api/v1/crm/sources/S01/rules":
+            continue
+        if resp["status"] not in (200, 201):
+            continue
+        if_match_val = resp.get("if_match")
+        if not isinstance(if_match_val, str) or VALID_IF_MATCH_RE.fullmatch(if_match_val) is None:
+            continue
+        body = resp.get("request_body")
+        role = resp.get("role")
+        if not isinstance(body, dict) or not isinstance(role, str):
+            continue
+        action = body.get("action")
+        number = body.get("number")
+        if action in ("draft", "simulate", "approve") and type(number) is int:
+            posts.append((idx, str(action), number, role))
+
+    draft = next((p for p in posts if p[1] == "draft" and p[2] == target_num and p[3] == "sales-supervisor"), None)
+    require(draft is not None, f"X10: missing sales-supervisor draft POST for v{target_num}")
+    sim = next((p for p in posts if p[1] == "simulate" and p[2] == target_num and p[3] == "sales-supervisor" and p[0] > draft[0]), None)
+    require(sim is not None, f"X10: missing ordered sales-supervisor simulate POST for v{target_num}")
+    approve = next((p for p in posts if p[1] == "approve" and p[2] == target_num and p[3] == "sales-supervisor-2" and p[0] > sim[0]), None)
+    require(approve is not None, f"X10: missing ordered sales-supervisor-2 approve POST for v{target_num}")
+    require(draft[3] != approve[3], "X10: approver role must differ from maker role")
+
+    approved_dom = [a for a in assertions if a["kind"] == "dom" and a["check"] == "x10_v2_approved_visible"]
+    require(len(approved_dom) == 1, "X10: missing or ambiguous x10_v2_approved_visible DOM assertion")
+    expected_tok = f"v{target_num}"
+    actual_txt = str(approved_dom[0]["actual"])
+    require(
+        expected_tok in str(approved_dom[0]["expected"]) and expected_tok in actual_txt,
+        f"X10: x10_v2_approved_visible must verify {expected_tok!r}, got {approved_dom[0]!r}",
+    )
+
+
+def _validate_business_dom_values(
+    item_id: str,
+    original_ids: dict[str, object],
+    assertions: list[dict[str, object]],
+) -> None:
+    def get_dom(check_name: str) -> dict[str, object]:
+        rows = [a for a in assertions if a["kind"] == "dom" and a["check"] == check_name]
+        require(len(rows) == 1, f"{item_id}: missing or ambiguous DOM check {check_name!r}")
+        return rows[0]
+
+    def require_contains(check_name: str, needle: str) -> None:
+        require(needle != "", f"{item_id}: empty expected value for {check_name!r}")
+        row = get_dom(check_name)
+        require(
+            needle in str(row["expected"]) and needle in str(row["actual"]),
+            f"{item_id}: {check_name!r} must verify {needle!r}, got expected={row['expected']!r} actual={row['actual']!r}",
+        )
+
+    def require_exact_str(check_name: str, target: str) -> None:
+        require(target != "", f"{item_id}: empty expected value for {check_name!r}")
+        row = get_dom(check_name)
+        require(
+            row["expected"] == target and row["actual"] == target,
+            f"{item_id}: {check_name!r} must equal {target!r}, got expected={row['expected']!r} actual={row['actual']!r}",
+        )
+
+    if item_id == "UC-15.entry":
+        require_contains("uc15_contract_link_visible", str(original_ids["contract_id"]))
+        require_contains("uc15_contract_operator_reads_effective", "effective")
+    elif item_id == "UC-16.normal":
+        require_contains("uc16_approved_state", "已核准，待送出")
+    elif item_id == "UC-16.exception":
+        require_contains("uc16_timeout_unknown", "外部結果未知，待查原單")
+    elif item_id == "UC-16.return":
+        lk = str(original_ids["lookup_key_sha256"])
+        require(HEX64.fullmatch(lk) is not None, "UC-16.return: lookup_key_sha256 must be 64-hex")
+        require_exact_str("uc16_same_lookup_key_after_handoff", lk)
+    elif item_id == "UC-16.recovered":
+        require_contains("uc16_journal_visible", str(original_ids["journal_id"]))
+        if original_ids.get("receipt_id"):
+            require_contains("uc16_receipt_visible", str(original_ids["receipt_id"]))
+    elif item_id == "UC-17.entry":
+        require_contains("uc17_case_links_payment", str(original_ids["payment_id"]))
+    elif item_id == "UC-18.return":
+        require_contains("uc18_returned_state", "退回補正")
+        require_contains("uc18_v2_visible", "v2")
+        require_contains("uc18_v2_submitted", "待法遵覆核")
+    elif item_id == "UC-19.recovered":
+        require_contains("uc19_independent_approved", "已核准")
+        require_contains("uc19_hr_sees_approved", "已核准")
+    elif item_id == "UC-20.normal":
+        pack_sha = str(original_ids["evidence_pack_sha256"])
+        require(HEX64.fullmatch(pack_sha) is not None, "UC-20.normal: evidence_pack_sha256 must be 64-hex")
+        require_contains("uc20_evidence_pack_sha", pack_sha)
+    elif item_id == "UC-20.return":
+        require_contains("uc20_finding_returned", "退回補正")
+    elif item_id == "UC-20.recovered":
+        report_sha = str(original_ids["report_sha256"])
+        require(HEX64.fullmatch(report_sha) is not None, "UC-20.recovered: report_sha256 must be 64-hex")
+        require_contains("uc20_board_report_sha", report_sha)
+    elif item_id == "UC-21.normal":
+        require_exact_str("uc21_original_delivery_matches", str(original_ids["unknown_delivery"]))
+    elif item_id == "UC-21.return":
+        require_exact_str("uc21_refund_id_preserved", str(original_ids["refund_id"]))
+    elif item_id == "UC-21.recovered":
+        rec_id = str(original_ids["recoverable_delivery"])
+        require_exact_str("uc21_recoverable_original_id", rec_id)
+        require_exact_str("uc21_recoverable_original_id_after", rec_id)
+    elif item_id == "receipts":
+        require_contains("receipts_model_version", str(original_ids["report_version_id"]))
+        require_contains("receipts_bundle_sha", str(original_ids["bundle_manifest_sha256"]))
+        require_contains("receipts_model_delivery", str(original_ids["delivery_id"]))
+        require_contains("receipts_audit_pack_sha", str(original_ids["audit_pack_sha256"]))
+    elif item_id == "midnight":
+        before = get_dom("midnight:before:total")["actual"]
+        after = get_dom("midnight:after:total")["actual"]
+        total = get_dom("midnight:midnight:total")["actual"]
+        require(
+            isinstance(before, (int, float)) and isinstance(after, (int, float)) and isinstance(total, (int, float))
+            and not isinstance(before, bool) and not isinstance(after, bool) and not isinstance(total, bool)
+            and abs((float(before) + float(after)) - float(total)) <= 1e-6,
+            f"midnight: before ({before!r}) + after ({after!r}) must equal midnight total ({total!r})",
+        )
+        for zcheck in ("midnight:before:zone", "midnight:after:zone", "midnight:midnight:zone"):
+            zrows = [a for a in assertions if a["kind"] == "dom" and a["check"] == zcheck]
+            if zrows:
+                require(
+                    zrows[0]["expected"] == "Asia/Taipei" and zrows[0]["actual"] == "Asia/Taipei",
+                    f"midnight: {zcheck} must be 'Asia/Taipei', got {zrows[0]!r}",
+                )
 
 
 def _validate_item(
@@ -1652,6 +1903,67 @@ def _validate_item(
             for dk in ("mature_cohort_denominator", "upgrade_denominator", "renewal_denominator"):
                 dv = original_ids.get(dk)
                 require(type(dv) is int and dv > 0, f"flow-sales: passed item requires positive {dk}, got {dv!r}")
+        if item_id == "UC-15.return":
+            require(all(isinstance(original_ids[k], str) for k in ("reconciliation_id", "review_evidence_id")),
+                    "UC-15.return: invalid reference")
+            root = "/api/v1/finance/reconciliation-items/" + original_ids["reconciliation_id"]
+            evidence = "覆核證據 " + original_ids["review_evidence_id"]
+            source = ("GET", root + "/source")
+            resolution = ("POST", root + "/resolution")
+            trace = [(r["method"], r["path"]) for r in http_responses
+                     if r["status"] == 200 and r["path"] in {source[1], resolution[1]}]
+            require(trace == [source, resolution, source], "UC-15.return: expected source, resolution and same source reread")
+            post = next(r for r in http_responses if r["status"] == 200 and (r["method"], r["path"]) == resolution)
+            body = post.get("request_body")
+            before, after = original_ids["before_version"], original_ids["reconciliation_version"]
+            require(type(before) is int and type(after) is int and after == before + 1
+                    and post.get("if_match") == f'"{before}"', "UC-15.return: mismatched versions")
+            require(isinstance(body, dict) and body.get("decision") == "reject"
+                    and body.get("evidence_asset_id") == original_ids["review_evidence_id"],
+                    "UC-15.return: expected reject with matching review evidence")
+            require(any(a["check"] == "uc15_returned_evidence" and a["kind"] == "dom" and a["actual"] == evidence
+                        for a in assertions), "UC-15.return: missing matching review evidence")
+            require(any(a["check"] == "uc15_returned_recorded" and a["kind"] == "dom" and "狀態 investigating" in str(a["actual"])
+                        for a in assertions), "UC-15.return: incorrect return state")
+        if item_id in {"UC-15.normal", "X10", "flow-sales", "flow-control"}:
+            _validate_visible_fields(item_id, original_ids, assertions)
+        if item_id == "X10":
+            _validate_x10_dual_control(original_ids, http_responses, assertions)
+        _validate_business_dom_values(item_id, original_ids, assertions)
+
+        allowed_roles = set(VALID_SYNTHETIC_ROLES)
+        if item_id == "X9":
+            cross_id = original_ids.get("cross_tenant_identity")
+            require(
+                isinstance(cross_id, str)
+                and SECOND_TENANT_IDENTITY_RE.fullmatch(cross_id) is not None
+                and cross_id not in VALID_SYNTHETIC_ROLES,
+                f"X9: invalid cross_tenant_identity {cross_id!r} (must be distinct authorized synthetic second-tenant identity)",
+            )
+            assert isinstance(cross_id, str)
+            require(
+                cross_id in roles_used,
+                f"X9: cross_tenant_identity {cross_id!r} was not actually used in roles_used: {roles_used}",
+            )
+            allowed_roles.add(cross_id)
+            case_path = f"/api/v1/aml/cases/{original_ids['aml_case_id']}"
+            sales_indices = [
+                idx for idx, r in enumerate(http_responses)
+                if r["method"] == "GET" and r["path"] == case_path
+                and r["status"] in (403, 404) and r.get("expected") is True and r.get("role") == "sales"
+            ]
+            cross_indices = [
+                idx for idx, r in enumerate(http_responses)
+                if r["method"] == "GET" and r["path"] == case_path
+                and r["status"] == 404 and r.get("expected") is True and r.get("role") == cross_id
+            ]
+            require(len(sales_indices) >= 1, f"X9: missing sales 403/404 response for {case_path}")
+            require(len(cross_indices) >= 1, f"X9: missing second-tenant ({cross_id}) 404 response for {case_path}")
+            require(
+                any(si != ci for si in sales_indices for ci in cross_indices),
+                "X9: sales denial and second-tenant 404 must be two distinct HTTP responses",
+            )
+
         for rule in contract["required_http"]:  # type: ignore[union-attr]
             matched = any(
                 _rule_matches_http(rule, resp, original_ids, strict_missing=True)
@@ -1661,10 +1973,11 @@ def _validate_item(
                 matched,
                 f"{item_id}: missing required HTTP contract {rule['method']} {rule['path_desc']} "
                 f"statuses={rule['statuses']} if_match={rule['if_match']} expected={rule['expected']} "
-                f"bind_id_key={rule.get('bind_id_key')} role={rule.get('role') or rule.get('role_from_id_key')}",
+                f"bind_id_key={rule.get('bind_id_key')} role={rule.get('role') or rule.get('role_from_id_key')} "
+                f"body_fields={rule.get('body_fields')}",
             )
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
-        invalid_roles = [r for r in roles_used if r not in VALID_SYNTHETIC_ROLES]
+        invalid_roles = [r for r in roles_used if r not in allowed_roles]
         require(not invalid_roles, f"{item_id}: invalid synthetic role(s) in roles_used: {invalid_roles}")
         missing_roles = sorted(set(contract["required_roles"]) - set(roles_used))  # type: ignore[arg-type]
         require(not missing_roles, f"{item_id}: missing required roles_used for contract: {missing_roles}")
@@ -1711,6 +2024,14 @@ def _validate_item(
             f"{item_id}: not_run item masked failing assertion: {failing_assertions[0]['check']}"
             if failing_assertions else "",
         )
+        if item_id == "X9" and original_ids.get("cross_tenant_identity") is not None:
+            cross_id = original_ids.get("cross_tenant_identity")
+            require(
+                isinstance(cross_id, str)
+                and SECOND_TENANT_IDENTITY_RE.fullmatch(cross_id) is not None
+                and cross_id not in VALID_SYNTHETIC_ROLES,
+                f"X9: invalid cross_tenant_identity {cross_id!r} on not_run item",
+            )
 
     return item_id, status
 

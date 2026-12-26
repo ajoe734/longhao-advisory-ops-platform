@@ -602,6 +602,11 @@ class PrototypeReceiptTests(unittest.TestCase):
             ("null_custom_dom_assertion", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "custom_dom", "kind": "dom", "passed": True, "expected": None, "actual": None}), "must not be null"),
             ("whitespace_custom_dom_assertion", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "custom_dom", "kind": "dom", "passed": True, "expected": "  ", "actual": "  "}), "must not be empty/whitespace"),
             ("empty_list_custom_assertion", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "custom_dom", "kind": "dom", "passed": True, "expected": [], "actual": []}), "must not be empty"),
+            ("bogus_expected_transition", lambda p, _r, _f: next(a for a in p["items"][0]["assertions"] if a["check"] == "frame_transition_occurred").__setitem__("expected", "0"), "frame_transition_occurred expected mismatch"),
+            ("bogus_expected_independent", lambda p, _r, _f: next(a for a in p["items"][-1]["assertions"] if a["check"] == "independent_transition_distinct").__setitem__("expected", "0"), "independent_transition_distinct expected mismatch"),
+            ("bogus_expected_node_id_valid", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "node_id_valid", "kind": "dom", "passed": True, "expected": "0", "actual": p["items"][0]["node_id"]}), "node_id_valid disagrees"),
+            ("bogus_expected_src_frame_map", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "source_frame_matches_map", "kind": "dom", "passed": True, "expected": "0", "actual": p["items"][0]["observed_source_frame"]}), "source_frame_matches_map disagrees"),
+            ("bogus_expected_src_node_map", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "source_node_matches_map", "kind": "dom", "passed": True, "expected": "0", "actual": p["items"][0]["observed_source_node_id"]}), "source_node_matches_map disagrees"),
         ]
         for name, mutate, pattern in cases:
             with self.subTest(name=name):

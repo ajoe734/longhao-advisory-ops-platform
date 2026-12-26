@@ -1,7 +1,10 @@
 """Offline negative and strict 390-item reconciliation tests for tools/ux4-uat-remaining-windows/run_operations.py."""
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
+import os
+from zipfile import ZipFile
 import io
 import json
 from pathlib import Path
@@ -63,6 +66,8 @@ def _sample_value_for_id_key(key: str) -> object:
         return 2
     if key in ("v1_mature_denominator", "v2_mature_denominator", "mature_cohort_denominator", "upgrade_denominator", "renewal_denominator"):
         return 10
+    if key == "reversal_amount":
+        return -100
     if key == "service_contribution":
         return 1000.0
     if key == "member_b_delivery":
@@ -83,6 +88,9 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         return {"check": chk, "kind": "dom", "passed": True, "expected": True, "actual": True}
     if chk in ro.BOOL_FALSE_CHECKS:
         return {"check": chk, "kind": "dom", "passed": True, "expected": False, "actual": False}
+    if item_id == "midnight" and chk in ("midnight:before:total", "midnight:after:total", "midnight:midnight:total"):
+        val = {"midnight:before:total": 1200, "midnight:after:total": 108000, "midnight:midnight:total": 109200}[chk]
+        return {"check": chk, "kind": "dom", "passed": True, "expected": val, "actual": val}
     if ro.POSITIVE_NUMERIC_RE.fullmatch(chk):
         return {"check": chk, "kind": "dom", "passed": True, "expected": 1200, "actual": 1200}
     if ro.MIDNIGHT_COUNT_RE.fullmatch(chk) or ro.REVENUE_JOURNALS_RE.fullmatch(chk):
@@ -92,25 +100,87 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         return {"check": chk, "kind": "dom", "passed": True, "expected": "64-hex sha256 and bytes > 0", "actual": {"sha256": dl_sha, "bytes": 64}}
     if chk in ro.HASH_ROUTE_CHECKS:
         return {"check": chk, "kind": "dom", "passed": True, "expected": "#/crm/funnel", "actual": "#/crm/funnel"}
+    if item_id == "UC-15.normal":
+        value = chk.rsplit("_", 1)[1] + " TWD"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
+    if item_id == "UC-15.entry":
+        needle = str(original_ids["contract_id"]) if chk == "uc15_contract_link_visible" else "effective"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": f"ok {needle}"}
+    if item_id == "UC-16.normal" and chk == "uc16_approved_state":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 已核准，待送出", "actual": "目前進度 已核准，待送出"}
+    if item_id == "UC-16.exception" and chk == "uc16_timeout_unknown":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 外部結果未知，待查原單", "actual": "目前進度 外部結果未知，待查原單"}
+    if item_id == "UC-16.return" and chk == "uc16_same_lookup_key_after_handoff":
+        lk = str(original_ids["lookup_key_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": lk, "actual": lk}
+    if item_id == "UC-16.recovered" and chk in ("uc16_journal_visible", "uc16_receipt_visible"):
+        needle = str(original_ids["journal_id"] if chk == "uc16_journal_visible" else (original_ids.get("receipt_id") or original_ids["journal_id"]))
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": f"ok {needle}"}
+    if item_id == "UC-17.entry" and chk == "uc17_case_links_payment":
+        pid = str(original_ids["payment_id"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pid}", "actual": pid}
+    if item_id == "UC-18.return" and chk in ("uc18_returned_state", "uc18_v2_visible", "uc18_v2_submitted"):
+        needle = {"uc18_returned_state": "退回補正", "uc18_v2_visible": "v2", "uc18_v2_submitted": "待法遵覆核"}[chk]
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": needle}
+    if item_id == "UC-19.recovered" and chk in ("uc19_independent_approved", "uc19_hr_sees_approved"):
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 已核准", "actual": "已核准"}
+    if item_id == "UC-20.normal" and chk == "uc20_evidence_pack_sha":
+        pack_sha = str(original_ids["evidence_pack_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"證據包 {pack_sha}"}
+    if item_id == "UC-20.return" and chk == "uc20_finding_returned":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 退回補正", "actual": "退回補正"}
+    if item_id == "UC-20.recovered" and chk == "uc20_board_report_sha":
+        report_sha = str(original_ids["report_sha256"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {report_sha}", "actual": f"報告 SHA-256 {report_sha}"}
+    if item_id == "UC-21.normal" and chk == "uc21_original_delivery_matches":
+        did = str(original_ids["unknown_delivery"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": did, "actual": did}
+    if item_id == "UC-21.return" and chk == "uc21_refund_id_preserved":
+        rid = str(original_ids["refund_id"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": rid, "actual": rid}
+    if item_id == "UC-21.recovered" and chk in ("uc21_recoverable_original_id", "uc21_recoverable_original_id_after"):
+        rid = str(original_ids["recoverable_delivery"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": rid, "actual": rid}
+    if item_id == "receipts" and chk in ("receipts_model_version", "receipts_bundle_sha", "receipts_model_delivery", "receipts_audit_pack_sha"):
+        key_map = {
+            "receipts_model_version": "report_version_id",
+            "receipts_bundle_sha": "bundle_manifest_sha256",
+            "receipts_model_delivery": "delivery_id",
+            "receipts_audit_pack_sha": "audit_pack_sha256",
+        }
+        needle = str(original_ids[key_map[chk]])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": f"ok {needle}"}
     if item_id == "flow-control" and chk == "flow_control_audit_pack_sha":
         pack_sha = str(original_ids["evidence_pack_sha256"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pack_sha}", "actual": f"pack {pack_sha}"}
-    if item_id == "flow-control" and chk == "flow_control_commission_reversal_visible":
-        cid = str(original_ids["commission_entry_id"])
-        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {cid}", "actual": f"entry {cid}"}
+    if item_id == "flow-control" and chk in ("flow_control_commission_reversal_visible", "flow_control_commission_run_visible"):
+        run, entry = original_ids["commission_run_id"], original_ids["commission_entry_id"]
+        key = run if "run_visible" in chk else entry
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {key}", "actual": f"{run} {entry}"}
+    if item_id == "flow-control" and chk == "flow_control_commission_recipient_visible":
+        recipient = original_ids["commission_recipient_id"]
+        return {"check": chk, "kind": "dom", "passed": True, "expected": recipient, "actual": recipient}
     if item_id == "flow-control" and chk == "flow_control_commission_reversal_amount_visible":
-        return {"check": chk, "kind": "dom", "passed": True, "expected": "-100 or -100", "actual": "reversal -100"}
+        value = f"{original_ids['adjustment_id']} · approved · -100.00 TWD"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
+    if item_id == "UC-15.return" and chk in {"uc15_returned_evidence", "uc15_returned_recorded"}:
+        value = f"覆核證據 {original_ids['review_evidence_id']}" if chk == "uc15_returned_evidence" else "狀態 investigating"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
+    if item_id == "X10" and chk == "x10_v2_approved_visible":
+        rv = str(original_ids["rule_version"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {rv}", "actual": rv}
     if item_id == "X10" and chk in ("x10_v1_mature_denominator_visible", "x10_v2_mature_denominator_visible"):
-        key = "v1_mature_denominator" if "v1" in chk else "v2_mature_denominator"
-        dv = str(original_ids[key])
-        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {dv}", "actual": f"cohort {dv}"}
-    if item_id == "flow-sales" and chk in ("sales_mature_cohort_visible", "sales_upgrade_denominator_visible", "sales_renewal_denominator_visible"):
-        key = (
-            "mature_cohort_denominator" if "mature" in chk
-            else ("upgrade_denominator" if "upgrade" in chk else "renewal_denominator")
-        )
-        dv = str(original_ids[key])
-        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {dv}", "actual": f"denom {dv}"}
+        version = "v1" if "v1" in chk else "v2"
+        value = f"o・{version}・m · 100／10"
+        return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
+    sales = {
+        "sales_mature_cohort_visible": "100／10",
+        "sales_upgrade_denominator_visible": "分母：升級 10 · 觀測 11 · 待結果 2",
+        "sales_renewal_denominator_visible": "分母：續約 10 · 觀測 11 · 待結果 2",
+        "sales_contribution_visible": "1,000",
+    }
+    if item_id == "flow-sales" and chk in sales:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": sales[chk], "actual": sales[chk]}
     if item_id == "X7" and chk == "x7_member_b_still_readable":
         bid = str(original_ids["member_b_delivery"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {bid}", "actual": f"detail {bid}"}
@@ -155,15 +225,33 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             entry["role"] = rule["role"]
         elif rule.get("role_from_id_key"):
             entry["role"] = str(original_ids[str(rule["role_from_id_key"])])
+        if rule.get("body_fields"):
+            entry["request_body"] = dict(rule["body_fields"])  # type: ignore[arg-type]
+            if item_id == "X10":
+                entry["request_body"]["number"] = 2
         http_responses.append(entry)
 
+    if item_id == "UC-15.return":
+        original_ids["reconciliation_version"] = 2
+        http_responses[1]["request_body"] = {"decision": "reject", "evidence_asset_id": original_ids["review_evidence_id"]}
+        http_responses.append(dict(http_responses[0]))
+
+    if item_id == "flow-control":
+        original_ids.update(commission_recipient_id="person-1", reversal_currency="TWD")
+    if item_id == "flow-sales":
+        original_ids.update(upgrade_label="升級", renewal_label="續約")
+    if item_id == "X10":
+        original_ids.update(rule_version="v2", baseline_rule_version="v1")
     assertions = [_sample_assertion(item_id, chk, original_ids) for chk in dom_checks]
+    roles_used = sorted(contract["required_roles"])  # type: ignore[arg-type]
+    if item_id == "X9":
+        roles_used.append(str(original_ids["cross_tenant_identity"]))
 
     item: dict[str, object] = {
         "id": item_id,
         "frame": contract["frame"],
         "role": contract["role"],
-        "roles_used": sorted(contract["required_roles"]),  # type: ignore[arg-type]
+        "roles_used": roles_used,
         "action": "synthetic action",
         "expected": "synthetic expected",
         "start_ref": contract["start_ref"],
@@ -400,6 +488,234 @@ class RemainingReceiptTests(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_r4_js_fields_round_trip(self) -> None:
+        # Feed FULL dispatchItem collector outputs (roles_used, http_responses,
+        # ui_interactions, assertions, original_ids) straight into Python _validate_item.
+        # Only minimal synthetic PNG hash stubs are registered in images.
+        export_file = self.tmp / "r4-dispatch-items.jsonl"
+        proc = subprocess.run(
+            ["node", "--test", "--test-reporter=tap", "--test-name-pattern=R3 formal caller tests:", "test_operations.mjs"],
+            cwd=HERE, capture_output=True, encoding="utf-8",
+            env={**os.environ, "UX4_R4_FIELDS": "1", "UX4_R4_EXPORT_FILE": str(export_file)},
+        )
+        self.assertTrue(export_file.is_file(), proc.stdout + proc.stderr)
+        emitted = [json.loads(line) for line in export_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([f["id"] for f in emitted], ["X9", "UC-15.normal", "X10", "flow-sales", "flow-control"], proc.stderr)
+        for item in emitted:
+            item_id = item["id"]
+            images: dict[str, str] = {}
+            for slot in ("before", "after"):
+                ref = item["screenshots"][slot]
+                images[ref["file"]] = ref["sha256"]
+            with self.subTest(item=item_id):
+                self.assertEqual(ro._validate_item(item, {item_id}, images, None, {}), (item_id, "passed"))
+        self.assertEqual(proc.returncode, 0, "JS dispatcher counterexamples failed")
+
+    def test_r4_x9_x10_role_and_business_value_negatives(self) -> None:
+        # 1. X9 exact R4-1A & R4-1B repros + distinct response & not_run checks
+        def _run_x9(mutate, *, expect_error: str | None = None, status: str = "passed"):
+            images: dict[str, str] = {}
+            it = _make_item("X9", images, None, status=status)
+            mutate(it)
+            if expect_error is None:
+                self.assertEqual(ro._validate_item(it, {"X9"}, images, None, {}), ("X9", status))
+            else:
+                with self.assertRaisesRegex(ValueError, expect_error):
+                    ro._validate_item(it, {"X9"}, images, None, {})
+
+        _run_x9(lambda _it: None)
+        _run_x9(lambda it: it["roles_used"].remove("tenant-2"), expect_error="was not actually used in roles_used")
+        _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", "sales"), it["http_responses"].pop(), it["http_responses"][-1].__setitem__("status", 404)), expect_error="invalid cross_tenant_identity")
+        _run_x9(lambda it: (it["http_responses"].pop(), it["http_responses"][-1].__setitem__("status", 404)), expect_error="missing second-tenant")
+        _run_x9(lambda it: it["http_responses"][3].__setitem__("role", "marketing"), expect_error="unexpected/unapproved 4xx|missing sales 403/404")
+        _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", None), it["http_responses"].pop(), it["roles_used"].remove("tenant-2")), status="not_run")
+        _run_x9(lambda it: (it["original_ids"].__setitem__("cross_tenant_identity", "sales"), it["http_responses"].pop(), it["roles_used"].remove("tenant-2")), expect_error="invalid cross_tenant_identity", status="not_run")
+
+        # tenant-2 must NOT be smuggled into non-X9 items
+        f01_images: dict[str, str] = {}
+        f01 = _make_item("F01", f01_images, None)
+        f01["roles_used"].append("tenant-2")
+        with self.assertRaisesRegex(ValueError, "invalid synthetic role"):
+            ro._validate_item(f01, {"F01"}, f01_images, None, {})
+
+        # 2. UC-15.entry R4-2A & role swap / DOM value checks
+        for label, mut, err in [
+            ("all_marketing", lambda it: [r.__setitem__("role", "marketing") for r in it["http_responses"]], "unexpected/unapproved 4xx|role=finance-operator"),
+            ("swapped_roles", lambda it: (it["http_responses"][1].__setitem__("role", "contract-operator"), it["http_responses"][2].__setitem__("role", "finance-operator")), "unexpected/unapproved 4xx|role=finance-operator"),
+            ("missing_contract_id_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "uc15_contract_link_visible").update(expected="0", actual="0"), "must verify"),
+            ("missing_effective_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "uc15_contract_operator_reads_effective").update(expected="0", actual="0"), "must verify"),
+        ]:
+            with self.subTest(case=f"uc15_entry_{label}"):
+                imgs: dict[str, str] = {}
+                it = _make_item("UC-15.entry", imgs, None)
+                mut(it)
+                with self.assertRaisesRegex(ValueError, err):
+                    ro._validate_item(it, {"UC-15.entry"}, imgs, None, {})
+
+        # 3. X10 full dual-control (draft -> simulate -> approve by sales-supervisor-2)
+        x10_cases = [
+            ("missing_draft", lambda it: it["http_responses"].pop(0), "missing sales-supervisor draft POST"),
+            ("missing_simulate", lambda it: it["http_responses"].pop(1), "missing ordered sales-supervisor simulate POST"),
+            ("missing_approve", lambda it: it["http_responses"].pop(2), "missing ordered sales-supervisor-2 approve POST"),
+            ("same_person_approve", lambda it: it["http_responses"][2].__setitem__("role", "sales-supervisor"), "missing ordered sales-supervisor-2 approve POST"),
+            ("wrong_role_approve", lambda it: it["http_responses"][2].__setitem__("role", "marketing"), "missing ordered sales-supervisor-2 approve POST"),
+            ("mismatched_number", lambda it: it["http_responses"][2]["request_body"].__setitem__("number", 3), "missing ordered sales-supervisor-2 approve POST"),
+            ("out_of_order_approve_before_sim", lambda it: it["http_responses"].__setitem__(slice(1, 3), [it["http_responses"][2], it["http_responses"][1]]), "missing ordered sales-supervisor-2 approve POST"),
+            ("bogus_v2_approved_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(expected="0", actual="0"), "must verify 'v2'"),
+        ]
+        for label, mut, err in x10_cases:
+            with self.subTest(case=f"x10_{label}"):
+                imgs: dict[str, str] = {}
+                it = _make_item("X10", imgs, None)
+                mut(it)
+                with self.assertRaisesRegex(ValueError, err):
+                    ro._validate_item(it, {"X10"}, imgs, None, {})
+
+        # 4. Cross-UC role, action & business-value regressions
+        uc_cases = [
+            ("UC-16.normal", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").__setitem__("role", "finance-operator"), "role=finance-checker"),
+            ("UC-16.normal", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST")["request_body"].__setitem__("decision", "reject"), "body_fields"),
+            ("UC-16.exception", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").__setitem__("role", "finance-operator"), "role=refund-service"),
+            ("UC-16.return", lambda it: next(a for a in it["assertions"] if a["check"] == "uc16_same_lookup_key_after_handoff").update(expected="0", actual="0"), "must equal"),
+            ("UC-17.return", lambda it: next(r for r in it["http_responses"] if r["path"].endswith("/decision")).__setitem__("role", "aml-officer"), "role=aml-supervisor"),
+            ("UC-17.return", lambda it: next(r for r in it["http_responses"] if r["path"].endswith("/decision"))["request_body"].__setitem__("decision", "approve"), "body_fields"),
+            ("UC-18.return", lambda it: next(r for r in it["http_responses"] if r["path"].endswith("/decisions"))["request_body"].__setitem__("decision", "approve"), "body_fields"),
+            ("UC-19.recovered", lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").__setitem__("role", "hr-supervisor"), "role=compliance-supervisor"),
+            ("UC-20.normal", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_evidence_pack_sha").update(expected="includes SHA-256", actual="SHA-256"), "must verify"),
+            ("UC-20.recovered", lambda it: next(a for a in it["assertions"] if a["check"] == "uc20_board_report_sha").update(expected="includes 報告 SHA-256", actual="報告 SHA-256"), "must verify"),
+            ("midnight", lambda it: next(a for a in it["assertions"] if a["check"] == "midnight:midnight:total").update(expected=999, actual=999), "must equal midnight total"),
+        ]
+        for iid, mut, err in uc_cases:
+            with self.subTest(case=f"{iid}_{err}"):
+                imgs: dict[str, str] = {}
+                it = _make_item(iid, imgs, None)
+                mut(it)
+                with self.assertRaisesRegex(ValueError, err):
+                    ro._validate_item(it, {iid}, imgs, None, {})
+
+    def test_r4_field_mutations(self) -> None:
+        for item_id, check, wrong in [
+            ("X10", "x10_v1_mature_denominator_visible", "o・v2・m · 100／10"),
+            ("X10", "x10_v2_mature_denominator_visible", "o・v2・m · 100／100"),
+            ("flow-sales", "sales_mature_cohort_visible", "100／100"),
+            ("flow-sales", "sales_upgrade_denominator_visible", "分母：升級 100 · 觀測 11 · 待結果 2"),
+            ("flow-sales", "sales_renewal_denominator_visible", "分母：升級 10 · 觀測 11 · 待結果 2"),
+            ("flow-sales", "sales_contribution_visible", "10,000"),
+            ("flow-control", "flow_control_commission_run_visible", "wrong-run"),
+            ("flow-control", "flow_control_commission_recipient_visible", "wrong-person"),
+            ("flow-control", "flow_control_commission_reversal_visible", "entry 00000000-0000-4000-8000-0000000000030"),
+            ("flow-control", "flow_control_commission_reversal_amount_visible",
+             "00000000-0000-4000-8000-000000000001 · approved · -100.00 USD"),
+            ("flow-control", "flow_control_commission_reversal_amount_visible",
+             "00000000-0000-4000-8000-000000000001 · approved · -100.00000000000000001 TWD"),
+        ]:
+            with self.subTest(check=check, wrong=wrong):
+                images = {}
+                item = _make_item(item_id, images, None)
+                ro._validate_item(item, {item_id}, images, None, {})
+                assertion = next(a for a in item["assertions"] if a["check"] == check)
+                assertion.update(expected=wrong, actual=wrong)
+                if check == "flow_control_commission_reversal_visible":
+                    assertion["expected"] = "includes " + item["original_ids"]["commission_entry_id"]
+                with self.assertRaises(ValueError):
+                    ro._validate_item(item, {item_id}, images, None, {})
+
+    def test_r4_grouped_counts_and_display_formats(self) -> None:
+        images = {}
+        item = _make_item("flow-sales", images, None)
+        item["original_ids"].update(upgrade_group="S01", upgrade_denominator=1234, service_contribution=-1000.25)
+        values = {
+            "sales_mature_cohort_visible": "12／10・樣本不足（至少 15）",
+            "sales_upgrade_denominator_visible": "S01 · 10% · 分母 1,234",
+            "sales_contribution_visible": "-1,000.25",
+        }
+        for a in item["assertions"]:
+            if a["check"] in values:
+                a.update(expected=values[a["check"]], actual=values[a["check"]])
+        ro._validate_item(item, {"flow-sales"}, images, None, {})
+        item["original_ids"]["upgrade_group"] = "S02"
+        with self.assertRaisesRegex(ValueError, "wrong upgrade denominator"):
+            ro._validate_item(item, {"flow-sales"}, images, None, {})
+
+    def test_r4_uc15_in_memory_copies(self) -> None:
+        label = "清算總額／費用／淨額 "
+        correct = label + "36000 TWD ／ 720 TWD ／ 35280 TWD"
+        path = os.environ.get("UX4_R4_OPERATIONS_ZIP")
+        if path:
+            raw = Path(path).read_bytes()
+            self.assertEqual(_sha(raw), "da0528f4c90b57bc9be496febd78b044a6e15485ee6f244fb2b3204cdc3e3629")
+            with ZipFile(io.BytesIO(raw)) as archive:
+                self.assertEqual(_sha(archive.read("evidence/operations-receipt.json")),
+                                 "e8bed4906e7313283ac060cd809673602e40eea851c20d62a6cc8cbb05ad8a18")
+                original = json.loads(archive.read("evidence/operations.json"))
+            runner = "a6b3a8ebec74b0d95537b202e8866f13a80a713a"
+        else:
+            original, _, _ = _build_bundle(self.tmp, "remaining-all")
+            runner = RUNNER_SHA
+            item = next(x for x in original["items"] if x["id"] == "UC-15.normal")
+            for a in item["assertions"]:
+                a.update(expected="includes " + a["check"].rsplit("_", 1)[1], actual="原付款 " + correct + " 清算附件及 SHA-256 " + "a" * 64)
+
+        def validate(doc):
+            return ro.validate_operations_data(
+                doc, expected_ids=ro.SCOPES["remaining-all"], candidate_sha=ro.EXPECTED_TOOL_SHA,
+                product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=ro.EXPECTED_UAT_PR, runner_sha=runner,
+            )["summary"]
+
+        if path:
+            # Historical R3 artifact 17936393794 has the pre-fix UC-16.exception
+            # role race (finance-operator on POST /execution) and literal SHA-256
+            # checks on UC-20. The hardened full-bundle validator MUST catch it;
+            # validate UC-15.normal item-level mutations directly in memory.
+            with self.assertRaisesRegex(ValueError, "UC-16.exception|UC-20"):
+                validate(original)
+            item_ok = next(i for i in original["items"] if i["id"] == "UC-15.normal")
+            self.assertEqual(ro._validate_item(item_ok, {"UC-15.normal"}, original["images"], None, {}), ("UC-15.normal", "passed"))
+            for case, value in [
+                ("self", "0"), ("tenfold", label + "360000 TWD ／ 7200 TWD ／ 352800 TWD"),
+                ("swapped", label + "35280 TWD ／ 36000 TWD ／ 720 TWD"), ("unlabelled", "36000 720 35280"),
+                ("currency", correct.replace("720 TWD", "720 USD")), ("duplicates", correct + " " + correct),
+                ("extra", correct + " ／ 25 TWD"), ("split", correct),
+            ]:
+                with self.subTest(case=case):
+                    row = deepcopy(item_ok)
+                    for a in row["assertions"]:
+                        if a["kind"] != "dom":
+                            continue
+                        self.assertIn(correct, a["actual"])
+                        if case == "self":
+                            a.update(expected=value, actual=value)
+                        elif case == "split":
+                            a["actual"] += " " + a["check"]
+                        else:
+                            a["actual"] = a["actual"].replace(correct, value)
+                    with self.assertRaisesRegex(ValueError, "UC-15.normal"):
+                        ro._validate_item(row, {"UC-15.normal"}, original["images"], None, {})
+        else:
+            result = validate(original)
+            for case, value in [
+                ("self", "0"), ("tenfold", label + "360000 TWD ／ 7200 TWD ／ 352800 TWD"),
+                ("swapped", label + "35280 TWD ／ 36000 TWD ／ 720 TWD"), ("unlabelled", "36000 720 35280"),
+                ("currency", correct.replace("720 TWD", "720 USD")), ("duplicates", correct + " " + correct),
+                ("extra", correct + " ／ 25 TWD"), ("split", correct),
+            ]:
+                with self.subTest(case=case):
+                    doc = deepcopy(original)
+                    row = next(i for i in doc["items"] if i["id"] == "UC-15.normal")
+                    for a in row["assertions"]:
+                        if a["kind"] != "dom":
+                            continue
+                        self.assertIn(correct, a["actual"])
+                        if case == "self":
+                            a.update(expected=value, actual=value)
+                        elif case == "split":
+                            a["actual"] += " " + a["check"]
+                        else:
+                            a["actual"] = a["actual"].replace(correct, value)
+                    with self.assertRaisesRegex(ValueError, "UC-15.normal"):
+                        validate(doc)
+            self.assertEqual(validate(original), result)
+
     def test_valid_89_item_bundle_passes_strict_verify(self) -> None:
         folder = self.tmp / "all89"
         folder.mkdir()
@@ -549,18 +865,25 @@ class RemainingReceiptTests(unittest.TestCase):
             ("zero_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "0"), "invalid original version"),
             ("unrelated_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "unrelated"), "invalid original version"),
             ("null_version", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", None), "invalid original version"),
-            ("bad_if_match_unrelated", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"][0].__setitem__("if_match", "unrelated"), "if_match invalid"),
-            ("bad_if_match_neg", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"][0].__setitem__("if_match", '"-1"'), "if_match invalid"),
-            ("bad_if_match_star", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"][0].__setitem__("if_match", "*"), "if_match invalid"),
-            ("unrelated_write_entity_id", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"][0].__setitem__("path", "/api/v1/finance/refunds/99999999-9999-4999-8999-999999999999/approval"), "bind_id_key=refund_id"),
-            ("missing_write_post", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/finance/refunds/1", "status": 200}]), "missing required HTTP contract POST"),
-            ("missing_if_match", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"][0].pop("if_match"), "if_match=True"),
+            ("bad_if_match_unrelated", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").__setitem__("if_match", "unrelated"), "if_match invalid"),
+            ("bad_if_match_neg", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").__setitem__("if_match", '"-1"'), "if_match invalid"),
+            ("bad_if_match_star", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").__setitem__("if_match", "*"), "if_match invalid"),
+            ("unrelated_write_entity_id", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").__setitem__("path", "/api/v1/finance/refunds/99999999-9999-4999-8999-999999999999/approval"), "bind_id_key=refund_id"),
+            ("missing_write_post", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/finance/refunds/1", "status": 200}]), "missing required HTTP contract"),
+            ("missing_if_match", "uc15-uc21", lambda o, _r, _f: next(r for r in next(x for x in o["items"] if x["id"] == "UC-16.normal")["http_responses"] if r["method"] == "POST").pop("if_match"), "if_match=True"),
             ("missing_expected_403", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.entry")["http_responses"].pop(1), "missing required HTTP contract GET"),
             ("x7_single_get_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X7").__setitem__("http_responses", [{"method": "GET", "path": "/api/v1/deliveries", "status": 200}]), "missing required DOM|missing required visible DOM|missing required roles_used|missing required HTTP"),
-            ("x9_missing_404_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X9")["http_responses"].pop(4), "missing required HTTP contract GET"),
+            ("x9_missing_404_rejected", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X9")["http_responses"].pop(4), "missing second-tenant|missing required HTTP contract GET"),
             ("x8_missing_replay_post", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X8")["http_responses"].pop(1), "missing required HTTP contract POST"),
             ("x1_single_recipient", "cross", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "X1")["original_ids"].__setitem__("recipient_count", 1), "recipient_count >= 2"),
             ("flow_control_sha_fallback", "flows", lambda o, _r, _f: next(a for a in next(x for x in o["items"] if x["id"] == "flow-control")["assertions"] if a["check"] == "flow_control_audit_pack_sha").update(expected="includes SHA-256", actual="SHA-256"), "exact 64-hex evidence_pack_sha256"),
+            ("uc15_no_reread", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["http_responses"].pop(), "same source reread"),
+            ("uc15_wrong_decision", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["http_responses"][1]["request_body"].update(decision="accept_timing"), "expected reject"),
+            ("uc15_wrong_version", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["original_ids"].update(before_version=2), "mismatched versions"),
+            ("uc15_wrong_evidence", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-15.return")["original_ids"].update(review_evidence_id="other"), "matching review evidence"),
+            ("flow_control_unearned", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["original_ids"].update(reversal_amount=0), "negative reversal"),
+            ("flow_control_mixed", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-control")["original_ids"].update(adjustment_id="other"), "matching approved adjustment"),
+            ("finance_masked_sales", "flows", lambda o, _r, _f: next(h for x in o["items"] if x["id"] == "flow-sales" for h in x["http_responses"] if h["path"].endswith("/analytics/metrics")).update(role="finance-operator"), "role=sales-supervisor"),
             ("flow_sales_zero_denom", "flows", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "flow-sales")["original_ids"].__setitem__("upgrade_denominator", 0), "positive upgrade_denominator"),
             ("seeded_placeholder", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("audit_plan_id", "seeded"), "placeholder value"),
             ("wrong_frame", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("frame", "F99"), "frame mismatch"),

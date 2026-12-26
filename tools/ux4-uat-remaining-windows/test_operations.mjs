@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
   EXECUTION_ORDER,
@@ -24,6 +24,7 @@ import {
   validatePage,
   validateRemainingBundle,
   validateTotals,
+  returnReconciliation,
   verifyFlowControlCommissionAndAudit,
   verifyFlowSalesMetrics,
   verifyX10DualVersionMatureCohorts,
@@ -491,7 +492,7 @@ test("F2 business verifiers enforce X1, X7, X8, X9, X10, flow-sales and flow-con
     refundId: "r1",
     planData: { id: "p1", evidence_pack: { sha256: h } },
     planId: "p1",
-  }).outcome, "passed");
+  }).outcome, "not_run");
 });
 
 test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous main selectors, and conditional skips", () => {
@@ -511,7 +512,7 @@ test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous ma
 });
 
 // Formal caller tests invoking dispatchItem directly (in-memory fake Playwright page/ctx)
-function makeFakeCtx(itemId, { records, routeHandler, textByRoute = {}, hasRevokeBtn = true, hasSecondTenant = true, hasReplayBtn = true, hasDraftDetails = false }) {
+function makeFakeCtx(itemId, { records, routeHandler, cellText, textByRoute = {}, hasRevokeBtn = true, hasSecondTenant = true, hasReplayBtn = true, hasDraftDetails = false }) {
   let currentRole = null;
   let currentRoute = "/";
   let currentMainText = "";
@@ -520,14 +521,15 @@ function makeFakeCtx(itemId, { records, routeHandler, textByRoute = {}, hasRevok
   const expectedHttp = new Set();
   const expectedKey = (m, p, s) => `${String(m).toUpperCase()} ${p} ${s}`;
 
+  const matrixMeta = manualMatrix[itemId] || {};
   const item = {
     id: itemId,
-    frame: "F01",
-    role: "delivery-operator",
+    frame: matrixMeta.frame || "F01",
+    role: matrixMeta.role || "delivery-operator",
     roles_used: [],
     action: "test",
     expected: "test",
-    start_ref: "test",
+    start_ref: matrixMeta.start_ref || "test",
     status: "running",
     ui_interactions: [],
     assertions: [],
@@ -545,13 +547,16 @@ function makeFakeCtx(itemId, { records, routeHandler, textByRoute = {}, hasRevok
       path: new URL(url).pathname,
       status: r.status,
     };
-    if (currentRole) entry.role = currentRole;
+    if (r.if_match !== undefined) entry.if_match = r.if_match;
+    if (r.request_body !== undefined) entry.request_body = r.request_body;
+    const roleHeader = r.role || currentRole;
+    if (roleHeader) entry.role = roleHeader;
     if (expectedHttp.has(expectedKey(entry.method, entry.path, entry.status))) entry.expected = true;
     item.http_responses.push(entry);
     return {
       url: () => url,
       status: () => r.status,
-      request: () => ({ method: () => r.method || "GET", headers: () => ({ authorization: "Bearer synthetic" }) }),
+      request: () => ({ method: () => r.method || "GET", headers: () => ({ authorization: roleHeader ? `Bearer synthetic-${roleHeader}` : "Bearer synthetic" }) }),
       headers: () => ({ "content-type": "application/json" }),
       json: async () => r.body ?? {},
       text: async () => (typeof r.body === "string" ? r.body : JSON.stringify(r.body ?? "")),
@@ -567,8 +572,13 @@ function makeFakeCtx(itemId, { records, routeHandler, textByRoute = {}, hasRevok
     const loc = {
       first: () => loc,
       last: () => loc,
-      nth: () => loc,
-      filter: () => loc,
+      nth: i => cellText ? makeLocator(selectorOrText + ":nth(" + i + ")") : loc,
+      filter: ({ has, hasText } = {}) => {
+        if (has && cellText) return makeLocator(selectorOrText + ">>" + has.selector);
+        if (hasText !== undefined) return makeLocator(selectorOrText + ">>" + String(hasText));
+        return loc;
+      },
+      selector: selectorOrText,
       locator: (sub) => makeLocator(`${selectorOrText}>>${sub}`),
       getByRole: (role, opts = {}) => makeLocator(`role:${role}:${String(opts.name ?? "")}`),
       getByLabel: (lbl) => makeLocator(`label:${lbl}`),
@@ -576,7 +586,7 @@ function makeFakeCtx(itemId, { records, routeHandler, textByRoute = {}, hasRevok
       waitFor: async () => {},
       fill: async () => {},
       selectOption: async () => {},
-      innerText: async () => currentMainText,
+      innerText: async () => cellText?.(selectorOrText, currentMainText) ?? currentMainText,
       evaluateAll: async (fn) => {
         if (String(selectorOrText).includes(".identity select option")) {
           const opts = hasSecondTenant ? [{ value: "tenant-2", textContent: "第二租戶" }] : [{ value: "sales", textContent: "sales" }];
@@ -662,6 +672,7 @@ function makeFakeCtx(itemId, { records, routeHandler, textByRoute = {}, hasRevok
         if (expectedKey(resp.method, resp.path, resp.status) === key) resp.expected = true;
       }
     },
+    async ensureVisibleInViewport(loc) { await loc.waitFor({ state: "visible" }); },
     observedVersion() { return 1; },
     check(name, condition, expected, actual, kind = "dom") {
       const passed = Boolean(condition);
@@ -803,6 +814,14 @@ test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurr
   assert.equal(ok.isNotRun(), false);
   assert.ok(ok.item.assertions.some(a => a.check === "x9_sales_case_http_denied" && a.kind === "http" && a.actual === 403));
   assert.ok(ok.item.assertions.some(a => a.check === "x9_cross_tenant_not_found" && a.kind === "dom" && !a.actual.includes(caseId)));
+  if (process.env.UX4_R4_FIELDS === "1") {
+    ok.item.status = "passed";
+    if (process.env.UX4_R4_EXPORT_FILE) {
+      appendFileSync(process.env.UX4_R4_EXPORT_FILE, JSON.stringify(ok.item) + "\n");
+    } else {
+      console.log("UX4_R4_FIELDS " + JSON.stringify(ok.item));
+    }
+  }
 
   // Negatives (including missing sales response — no ?? 403 fallback!)
   for (const [label, opts, pattern] of [
@@ -823,7 +842,39 @@ test("R3 formal caller tests: X9 captures sales & cross-tenant responses concurr
   assert.equal(nr.isNotRun(), true);
 });
 
-test("R3 formal caller tests: business DOM visibility checks fail when API succeeds but DOM omits values", async () => {
+test("R3 formal caller tests: business DOM visibility checks fail when API succeeds but DOM omits values", async t => {
+  // Only synthetic field assertions are exported for the Python replay.
+  async function valid(probe) {
+    await dispatchItem(probe.ctx);
+    assert.equal(probe.isNotRun(), false);
+    if (process.env.UX4_R4_FIELDS === "1") {
+      probe.item.status = "passed";
+      if (process.env.UX4_R4_EXPORT_FILE) {
+        appendFileSync(process.env.UX4_R4_EXPORT_FILE, JSON.stringify(probe.item) + "\n");
+      } else {
+        console.log("UX4_R4_FIELDS " + JSON.stringify(probe.item));
+      }
+    }
+  }
+  const invalid = (title, probe, check) => t.test(title, () => assert.rejects(() => dispatchItem(probe.ctx), check));
+  const correct = "36000 TWD ／ 720 TWD ／ 35280 TWD";
+  const makeUc15 = value => makeFakeCtx("UC-15.normal", {
+    records: { standard: { payment_id: "pay-1" }, finance: { settlement_import_id: "batch" } },
+    cellText: selector => selector.endsWith("::dd[1]") ? value : undefined,
+    routeHandler: op => op === "click" ? {
+      text: "原付款 36000 TWD 清算總額／費用／淨額 " + value + " 清算附件",
+      responses: [{ url: "/api/v1/finance/payments/pay-1/trace", status: 200, body: { payment_id: "pay-1" } }],
+    } : { text: "對帳", responses: [] },
+  });
+  await valid(makeUc15(correct));
+  for (const [title, value] of [
+    ["UC-15 tenfold", "360000 TWD ／ 7200 TWD ／ 352800 TWD"],
+    ["UC-15 swapped", "35280 TWD ／ 36000 TWD ／ 720 TWD"],
+    ["UC-15 currency", correct.replace("720 TWD", "720 USD")],
+    ["UC-15 no fields", "36000 720 35280"],
+    ["UC-15 extra value", correct + " ／ 25 TWD"],
+  ]) await invalid(title, makeUc15(value), /uc15_(gross|fee|net)/);
+
   const sha = "a".repeat(64);
   const shaPrefix = sha.slice(0, 12);
 
@@ -851,15 +902,50 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   const x10Records = { sales: { S01: "s01-id" } };
   const supCohorts = {
     cohorts: [
-      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, denominator: 5, success_rate: 0.4 },
-      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 2, denominator: 6, success_rate: 0.5 },
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, sample: 8, denominator: 5, success_rate: 0.4 },
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 2, sample: 8, denominator: 6, success_rate: 0.5 },
     ],
     comparisons: [{ offer: "o", month: "m", segment: "s", campaign: "c", baseline_number: 1, current_number: 2 }],
   };
-  const makeX10 = (supText) => makeFakeCtx("X10", {
+  const makeX10 = (supText, { hasDraftDetails = true } = {}) => makeFakeCtx("X10", {
     records: x10Records,
-    hasDraftDetails: false,
+    cellText: (selector, text) => {
+      const panel = /m10-panel:nth\((\d+)\)/.exec(selector);
+      if (!panel) return;
+      const [version, , denominator] = (text.split(" / ")[Number(panel[1])] ?? "").split(" ");
+      if (selector.endsWith(">>h3")) return "o・" + version + "・m";
+      if (selector.endsWith(">>td:nth(1)")) return "8／" + denominator;
+    },
+    hasDraftDetails,
     routeHandler: (op, info) => {
+      const target = String(info.target ?? "");
+      if (op === "click" && target.includes("儲存草稿")) {
+        return {
+          text: "S01 v2 草稿",
+          responses: [{
+            method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
+            request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft" },
+          }],
+        };
+      }
+      if (op === "click" && target.includes("模擬")) {
+        return {
+          text: "S01 v2 已模擬",
+          responses: [{
+            method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
+            request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated" },
+          }],
+        };
+      }
+      if (op === "click" && target.includes("核准生效排程")) {
+        return {
+          text: "S01 v2 已核准",
+          responses: [{
+            method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"',
+            request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved" },
+          }],
+        };
+      }
       if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/funnel") {
         return { text: supText, responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: supCohorts }] };
       }
@@ -869,13 +955,29 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       return { text: "S01", responses: [] };
     },
   });
-  await dispatchItem(makeX10("v1 分母 5 / v2 分母 6").ctx);
+  await valid(makeX10("v1 分母 5 / v2 分母 6"));
+  const x10NoDraft = makeX10("v1 分母 5 / v2 分母 6", { hasDraftDetails: false });
+  await dispatchItem(x10NoDraft.ctx);
+  assert.equal(x10NoDraft.isNotRun(), true);
+  await invalid("X10 swapped", makeX10("v1 分母 6 / v2 分母 5"), /x10_v1_mature_denominator_visible/);
+  await invalid("X10 tenfold", makeX10("v1 分母 50 / v2 分母 60"), /x10_v1_mature_denominator_visible/);
+  await invalid("X10 wrong version", makeX10("v2 分母 5 / v1 分母 6"), /x10_v1_mature_denominator_visible/);
   await assert.rejects(() => dispatchItem(makeX10("v1 分母 5").ctx), /x10_v2_mature_denominator_visible/);
 
   // flow-sales: healthy API with upgrade=7, renewal=9, DOM omitting renewal=9 must fail
   const fsRecords = { standard: { opportunity_id: "opp-1" }, sales: { S01: "s01" }, upgrade: { application_id: "app-1" } };
   const makeFs = (supText, finText) => makeFakeCtx("flow-sales", {
     records: fsRecords,
+    cellText: (selector, text) => {
+      if (selector.endsWith(">>h3")) return "model・v1・2026-12";
+      if (selector.endsWith(">>small")) {
+        const label = selector.includes("text:同源升級") ? "升級" : "續約";
+        const value = text.match(new RegExp("分母：" + label + " [^ ]+"))?.[0];
+        return value ? value + " · 觀測 11 · 待結果 2" : "—";
+      }
+      if (selector.endsWith(">>td:nth(1)")) return text.includes("成熟 4") ? "4／4" : "—";
+      if (selector.includes(".analytics-economics")) return text.includes("貢獻 800") ? "800" : "—";
+    },
     routeHandler: (op, info) => {
       if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/worklists") {
         return { text: "S01", responses: [{ url: "/api/v1/crm/sources/S01", status: 200, body: { active_rule: 1 } }] };
@@ -889,34 +991,41 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
         return { text: "業務機會 已轉換", responses: [{ url: "/api/v1/crm/opportunities/opp-1", status: 200, body: { id: "opp-1" } }] };
       }
       if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/funnel") {
-        return { text: supText, responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { source: "S01", cohorts: [{ denominator: 4, success_rate: 0.5 }], screening: [] } }] };
+        return { text: supText, responses: [
+          { url: "/api/v1/crm/funnel-metrics", status: 200, body: {} },
+          { url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { source: "S01", screening: [],
+            cohorts: [{ offer: "model", rule_number: 1, month: "2026-12", sample: 4, denominator: 4, success_rate: 0.5 }] } },
+          { url: "/api/v1/analytics/metrics", status: 200, body: { mode: "module_data", metrics: [
+            { id: "same_source_upgrade_rate", title: "同源升級", denominator_label: "升級", observations: 11, pending: 2, state: "complete", numerator: "1", denominator: "7", value: String(1 / 7) },
+            { id: "renewal_rate", title: "續約率", denominator_label: "續約", observations: 11, pending: 2, state: "complete", numerator: "2", denominator: "9", value: String(2 / 9) },
+          ] } },
+        ] };
       }
       if (op === "visit" && info.role === "finance-operator") {
-        return {
-          text: finText,
-          responses: [{
-            url: "/api/v1/analytics/metrics",
-            status: 200,
-            body: {
-              metrics: [
-                { id: "same_source_upgrade_rate", state: "complete", numerator: 1, denominator: 7, value: 1 / 7 },
-                { id: "renewal_rate", state: "complete", numerator: 2, denominator: 9, value: 2 / 9 },
-              ],
-            },
-          }],
-        };
+        return { text: finText, responses: [
+          { url: "/api/v1/crm/funnel-metrics", status: 403, body: {} },
+          { url: "/api/v1/analytics/metrics", status: 200, body: { mode: "module_data", metrics: [
+            { id: "renewal_rate", state: "restricted", denominator: null },
+          ] } },
+        ] };
       }
       if (op === "click" && String(info.target).includes("套用")) {
         return {
           text: finText,
-          responses: [{ url: "/api/v1/analytics/service-economics", status: 200, body: { state: "complete", consolidated: { recognized_revenue: 1000 }, total_cost: 200, contribution: 800 } }],
+          responses: [{ url: "/api/v1/analytics/service-economics", status: 200, body: { mode: "module_data", state: "complete", consolidated: { recognized: "1000" }, total_cost: "200", contribution: "800" } }],
         };
       }
       return { text: "", responses: [] };
     },
   });
-  await dispatchItem(makeFs("篩選品質 成熟 4", "三條服務鏈的收入與成本 升級分母 7 續約分母 9 貢獻 800").ctx);
-  await assert.rejects(() => dispatchItem(makeFs("篩選品質 成熟 4", "三條服務鏈的收入與成本 升級分母 7 貢獻 800").ctx), /sales_renewal_denominator_visible/);
+  const salesText = "篩選品質 成熟 4 分母：升級 7 分母：續約 9";
+  const financeText = "三條服務鏈的收入與成本 貢獻 800";
+  await valid(makeFs(salesText, financeText));
+  await invalid("sales swapped", makeFs("篩選品質 成熟 4 分母：升級 9 分母：續約 7", financeText), /sales_upgrade_denominator_visible/);
+  await invalid("sales tenfold", makeFs("篩選品質 成熟 4 分母：升級 70 分母：續約 90", financeText), /sales_upgrade_denominator_visible/);
+  await invalid("sales renewal tenfold", makeFs(salesText + "0", financeText), /sales_renewal_denominator_visible/);
+  await assert.rejects(() => dispatchItem(makeFs("篩選品質 成熟 4 分母：升級 7", financeText + " 分母：續約 9").ctx), /sales_renewal_denominator_visible/);
+  await assert.rejects(() => dispatchItem(makeFs(salesText, "三條服務鏈的收入與成本").ctx), /sales_contribution_visible/);
 
   // flow-control: healthy API with commissionEntryId="comm-1" & -100, DOM omitting ID/amount must fail
   const planUuid = "00000000-0000-4000-8000-000000000099";
@@ -929,6 +1038,13 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   };
   const makeFc = (commText) => makeFakeCtx("flow-control", {
     records: fcRecords,
+    cellText: (selector, text) => {
+      if (!selector.includes("退款與原獎金明細")) return;
+      const [run, entry, recipient, amount] = text.split("\n")[0].split(" ").slice(1);
+      if (selector.endsWith(">>td")) return [run, entry].join("\n");
+      if (selector.endsWith(">>td:nth(1)")) return recipient ?? "—";
+      if (selector.endsWith(">>td:nth(3)")) return amount ? "adjustment-1 · approved · " + amount + " TWD" : "—";
+    },
     routeHandler: (op, info) => {
       if (op === "visit" && info.route === "/finance/reconciliation") return { text: "pay-1", responses: [] };
       if (op === "click" && info.route === "/finance/reconciliation") return { text: "pay-1", responses: [{ url: "/api/v1/finance/payments/pay-1/trace", status: 200, body: {} }] };
@@ -941,7 +1057,13 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
           ],
         };
       }
-      if (op === "visit" && info.route === "/finance/refunds/ref-1") return { text: "jrn-1", responses: [{ url: "/api/v1/finance/refunds/ref-1/impact", status: 200, body: { refund: { version: 1 } } }] };
+      if (op === "visit" && info.route === "/finance/refunds/ref-1") return { text: "jrn-1", responses: [{
+        url: "/api/v1/finance/refunds/ref-1/impact", status: 200, body: {
+          allocation_snapshot_id: "snapshot", journal: { source_id: "ref-1" }, provider_receipt_asset_id: "receipt",
+          refund: { version: 1, id: "ref-1", original_payment_id: "pay-1", confirmed_at: "2026-12-10T00:00:00Z",
+            allocations: [{ recognition_id: "earned", earned_reversal_amount: { amount: "500", currency: "TWD" } }] },
+        },
+      }] };
       if (op === "visit" && info.route === "/commissions") return { text: "原獎金批次與退款調整", responses: [] };
       if (op === "click" && info.route === "/commissions") {
         return {
@@ -949,24 +1071,172 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
           responses: [{
             url: "/api/v1/commissions/refunds/ref-1/trace",
             status: 200,
-            body: { refund_id: "ref-1", items: [{ original_entry_id: "comm-1", original_run_id: "run-1", proposed_adjustment: { amount: "-100" } }] },
+            body: { refund_id: "ref-1", allocation_snapshot_id: "snapshot", items: [{
+              original_entry_id: "comm-1", original_run_id: "run-1", recognition_id: "earned", original_recipient_id: "person-1",
+              proposed_adjustment: { amount: "-100", currency: "TWD" },
+              adjustment: { id: "adjustment-1", state: "approved", original_entry_id: "comm-1",
+                refund_id: "ref-1", original_recipient_id: "person-1", amount: { amount: "-100", currency: "TWD" } },
+            }] },
           }],
         };
       }
       if (op === "visit" && info.role === "aml-officer") return { text: "案件", responses: [] };
       if (op === "click" && info.role === "aml-officer") return { text: "案件", responses: [{ url: "/api/v1/aml/cases", status: 200, body: { items: [] } }] };
-      if (op === "visit" && info.role === "sales") return { text: "申請檢核狀態", responses: [] };
+      if (op === "visit" && info.role === "sales") return { text: "申請檢核狀態", responses: [{ url: "/api/v1/aml/check-statuses", status: 200, body: { items: [] } }] };
       if (op === "visit" && info.role === "compliance-reviewer") return { text: "v2", responses: [{ url: "/api/v1/compliance/materials", status: 200, body: { items: [{ id: "mat-1", version: 2 }] } }] };
       if (op === "visit" && info.role === "internal-auditor") return { text: sha, responses: [] };
       if (op === "click" && info.role === "internal-auditor") {
         return { text: sha, responses: [{ url: `/api/v1/audit/plans/${planUuid}`, status: 200, body: { id: planUuid, version: 1, evidence_pack: { sha256: sha } } }] };
       }
-      if (op === "visit" && info.role === "compliance-supervisor") return { text: "人員資格與權限", responses: [] };
+      if (op === "visit" && info.role === "compliance-supervisor") return { text: "人員資格與權限", responses: [{ url: "/api/v1/people/staff", status: 200, body: { items: [] } }] };
       if (op === "visit" && info.role === "finance-checker") return { text: "結果", responses: [{ url: "/api/v1/operations/recovery", status: 200, body: {} }] };
       return { text: "", responses: [] };
     },
   });
-  await dispatchItem(makeFc("原獎金批次與退款調整 comm-1 調整 -100").ctx);
+  const row = "原獎金批次與退款調整 run-1 comm-1 person-1 -100";
+  await valid(makeFc(row));
+  await invalid("control amount tenfold", makeFc(row + "0"), /reversal_amount_visible/);
+  await invalid("control entry prefix", makeFc(row.replace("comm-1", "comm-10")), /reversal_visible/);
+  await invalid("control run prefix", makeFc(row.replace("run-1", "run-10")), /commission_(run|reversal)_visible/);
+  await invalid("control recipient prefix", makeFc(row.replace("person-1", "person-10")), /commission_recipient_visible/);
+  await invalid("control other row", makeFc(row.replace("-100", "-25") + "\nrun-2 comm-2 person-2 -100"), /reversal_amount_visible/);
   await assert.rejects(() => dispatchItem(makeFc("原獎金批次與退款調整 -100").ctx), /flow_control_commission_reversal_visible/);
-  await assert.rejects(() => dispatchItem(makeFc("原獎金批次與退款調整 comm-1").ctx), /flow_control_commission_reversal_amount_visible/);
+  await assert.rejects(() => dispatchItem(makeFc("原獎金批次與退款調整 run-1 comm-1 person-1").ctx), /flow_control_commission_reversal_amount_visible/);
+});
+
+test("UC-15 return waits for the same source, authorized form, write and fresh evidence", async () => {
+  const root = "/api/v1/finance/reconciliation-items";
+  const row = {
+    id: "item", version: 1, difference_type: "unmatched_settlement",
+    actual_amount: { amount: "1200.00", currency: "TWD" }, allowed_actions: ["resolve_reconciliation_item"],
+  };
+  const source = { item: row, statement_line: { import_id: "batch" } };
+  const updated = { ...row, version: 2, state: "investigating" };
+  const reread = { ...source, item: updated, resolution_evidence_asset_id: "asset" };
+  const order = [];
+  let formReady = false;
+  const waiters = [];
+  function reply(path, body, method = "GET") {
+    const response = {
+      url: () => "https://example.invalid" + root + path, status: () => 200, json: async () => body,
+      request: () => ({ method: () => method, headers: () => ({ authorization: true }) }),
+    };
+    const index = waiters.findIndex(w => w.match(response));
+    assert.notEqual(index, -1);
+    waiters.splice(index, 1)[0].resolve(response);
+    order.push(method + " " + path);
+  }
+  const visible = text => ({ waitFor: async () => {}, innerText: async () => text });
+  const panel = {
+    ...visible("狀態 investigating · 覆核人 尚未覆核"),
+    getByText: () => visible("覆核證據 asset"),
+    locator: selector => selector === "h3" ? visible("差異 item") : {
+      selectOption: async value => assert.equal(value, "reject"),
+      fill: async value => assert.ok(value),
+    },
+    getByRole: () => ({
+      waitFor: async () => { await Promise.resolve(); formReady = true; },
+      click: async () => {
+        assert.ok(formReady);
+        reply("/item/resolution", updated, "POST");
+        reply("/item/source", reread);
+      },
+    }),
+  };
+  const rows = {
+    first: () => visible(""),
+    nth: index => {
+      assert.equal(index, 1);
+      return { getByRole: () => ({ click: async () => reply("/item/source", source) }) };
+    },
+  };
+  const ctx = {
+    records: { finance: { settlement_import_id: "batch", review_evidence: "asset" } },
+    page: {
+      waitForResponse: match => new Promise(resolve => waiters.push({ match, resolve })),
+      locator: selector => selector.startsWith("table") ? rows : panel,
+    },
+    visit: async role => { assert.equal(role, "finance-checker"); reply("", { items: [{ id: "other" }, row] }); },
+    before: async () => {}, after: async () => {}, interact() {}, item: {},
+    check: (name, ok) => assert.ok(ok, name),
+    setNotRun: () => assert.fail("form was available"),
+  };
+  await returnReconciliation(ctx);
+  assert.deepEqual(order, ["GET ", "GET /item/source", "POST /item/resolution", "GET /item/source"]);
+  assert.equal(ctx.item.original_ids.reconciliation_version, 2);
+  reread.resolution_evidence_asset_id = "other";
+  await assert.rejects(returnReconciliation(ctx), /uc15_reread_evidence/);
+  row.allowed_actions = [];
+  let skipped = false;
+  ctx.setNotRun = () => { skipped = true; };
+  await returnReconciliation(ctx);
+  assert.ok(skipped);
+  assert.equal(order.filter(o => o.startsWith("POST")).length, 2);
+});
+
+test("sales uses real grouped samples, keeps missing denominators null and rejects restricted reads", () => {
+  const sample = { key: "g1", denominator: "4", numerator: "1", value: "0.25", state: "complete" };
+  const unavailable = { key: "g0", denominator: null, numerator: null, value: null, state: "unavailable" };
+  const metric = id => ({ id, state: "segmented", value: null, denominator: null, groups: [unavailable, sample] });
+  const upgrade = metric("same_source_upgrade_rate");
+  const renewal = metric("renewal_rate");
+  const input = {
+    cohortsDoc: { source: "S01", cohorts: [{ denominator: 4, success_rate: 0.25 }] },
+    metricsDoc: { metrics: [upgrade, renewal] },
+    economicsDoc: { state: "complete", consolidated: { recognized: "100" }, total_cost: "40", contribution: "60" },
+  };
+  const ok = verifyFlowSalesMetrics(input);
+  assert.equal(ok.outcome, "passed");
+  assert.equal(ok.upgradeDenominator, 4);
+  assert.equal(ok.renewalGroup, "g1");
+  renewal.groups = [unavailable];
+  const absent = verifyFlowSalesMetrics(input);
+  assert.equal(absent.outcome, "not_run");
+  assert.equal(absent.renewalDenominator, null);
+  renewal.state = "restricted";
+  assert.equal(verifyFlowSalesMetrics(input).outcome, "failed");
+  renewal.state = "segmented";
+  renewal.groups = [{ ...sample, numerator: "3" }];
+  assert.equal(verifyFlowSalesMetrics(input).outcome, "failed");
+});
+
+test("control requires a confirmed earned allocation and approved adjustment for the same refund", () => {
+  const money = amount => ({ amount, currency: "TWD" });
+  const adjustment = {
+    id: "a", state: "approved", refund_id: "r", original_entry_id: "e", original_recipient_id: "person", amount: money("-8.00"),
+  };
+  const row = {
+    original_entry_id: "e", original_run_id: "run", recognition_id: "earned", original_recipient_id: "person",
+    proposed_adjustment: money("-8.00"), adjustment,
+  };
+  const input = {
+    commTrace: { refund_id: "r", allocation_snapshot_id: "snap", items: [row] },
+    refundId: "r", planId: "plan", paymentId: "payment",
+    planData: { id: "plan", evidence_pack: { sha256: "b".repeat(64) } },
+    impact: {
+      journal: { source_id: "r" }, allocation_snapshot_id: "snap", provider_receipt_asset_id: "receipt",
+      refund: { id: "r", original_payment_id: "payment", confirmed_at: "2026-12-10T00:00:00Z",
+        allocations: [{ recognition_id: "earned", earned_reversal_amount: money("500.00") }] },
+    },
+  };
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "passed");
+  const unassigned = { ...row, original_recipient_id: null, adjustment: { ...adjustment, original_recipient_id: null } };
+  input.commTrace.items = [unassigned];
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "not_run");
+  input.commTrace.items = [unassigned, row];
+  assert.equal(verifyFlowControlCommissionAndAudit(input).commissionRecipientId, "person");
+  input.commTrace.items = [row];
+  row.adjustment = { ...adjustment, amount: money("-8.00000000000000001") };
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "failed");
+  row.adjustment = { ...adjustment, original_recipient_id: "person-2" };
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "failed");
+  row.adjustment = { ...adjustment, original_recipient_id: null };
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "failed");
+  row.adjustment = null;
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "not_run");
+  row.adjustment = { ...adjustment, refund_id: "other" };
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "failed");
+  row.adjustment = adjustment;
+  input.impact.refund.allocations[0].earned_reversal_amount = money("0.00");
+  assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "failed");
 });

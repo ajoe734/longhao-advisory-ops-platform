@@ -449,6 +449,15 @@ def _validate_item(
             "frame_transition_occurred", "independent_transition_distinct",
             "node_id_valid", "source_frame_matches_map", "source_node_matches_map",
         }
+        require(
+            tr_chk["expected"] == "destination frame and node_id must differ from source",
+            f"{item_id}: frame_transition_occurred expected mismatch: {tr_chk['expected']!r}",
+        )
+        if expected_meta["nav_key"] in ("09", "10"):
+            require(
+                ind_chk["expected"] == "distinct from nav-index..08 and sibling 09/10",
+                f"{item_id}: independent_transition_distinct expected mismatch: {ind_chk['expected']!r}",
+            )
         for chk in assertions:
             cname = str(chk["check"])
             if cname in checked_special:
@@ -459,18 +468,21 @@ def _validate_item(
             )
         if "node_id_valid" in dom_by_name:
             require(
-                dom_by_name["node_id_valid"]["actual"] == node_id,
-                f"{item_id}: node_id_valid actual disagrees with node_id {node_id!r}",
+                dom_by_name["node_id_valid"]["expected"] == "Figma node_id (<digits>:<digits>)"
+                and dom_by_name["node_id_valid"]["actual"] == node_id,
+                f"{item_id}: node_id_valid disagrees with node_id {node_id!r}",
             )
         if "source_frame_matches_map" in dom_by_name:
             require(
-                dom_by_name["source_frame_matches_map"]["actual"] == src_frame,
-                f"{item_id}: source_frame_matches_map actual disagrees with observed_source_frame {src_frame!r}",
+                dom_by_name["source_frame_matches_map"]["expected"] == src_frame
+                and dom_by_name["source_frame_matches_map"]["actual"] == src_frame,
+                f"{item_id}: source_frame_matches_map disagrees with observed_source_frame {src_frame!r}",
             )
         if "source_node_matches_map" in dom_by_name:
             require(
-                dom_by_name["source_node_matches_map"]["actual"] == src_node_id,
-                f"{item_id}: source_node_matches_map actual disagrees with observed_source_node_id {src_node_id!r}",
+                dom_by_name["source_node_matches_map"]["expected"] == src_node_id
+                and dom_by_name["source_node_matches_map"]["actual"] == src_node_id,
+                f"{item_id}: source_node_matches_map disagrees with observed_source_node_id {src_node_id!r}",
             )
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
