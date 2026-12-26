@@ -1087,6 +1087,7 @@ async function runFlowSales(ctx) {
     ctx.check(`sales_source_${src}_has_rule`, Boolean(srcView?.active_rule), "active_rule >= 1", srcView?.active_rule ?? null, "data");
   }
 
+  ctx.expectHttpStatus("GET", `/api/v1/crm/opportunities/${standard.opportunity_id}/source-case`, 404);
   const oppData = await observeJson(
     ctx,
     `/api/v1/crm/opportunities/${standard.opportunity_id}`,
