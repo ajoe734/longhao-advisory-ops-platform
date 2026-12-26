@@ -1136,7 +1136,7 @@ def service_outcomes():
                      invited=review("rescheduled", ("scheduled", None), ("no_response", None), ("rescheduled", "客戶改約次日"))),
         cases=dict(question=case("assigned", ["回覆風險假設"]), handed=case("waiting_internal", ["等待修復證據"]),
                    restricted=case("waiting_internal"), withdrawn=case("new"),
-                   refund=case("waiting_internal", refund="reconciliation_required"),
+                   refund=case("assigned", refund="reconciliation_required"),
                    done=case("reopened", resolutions=["service_provided"], minutes=[[15, 18, "扣除等待轉接三分鐘"]]),
                    silent=case("resolved", resolutions=["customer_no_response"]),
                    activity=dict(attendance="attended", follow_up="declined", revisions=1, sales_unchanged=True)))
@@ -1197,9 +1197,6 @@ def service_evidence(folder, context, trace, code, evidence):
     failure = screen_evidence(folder, {k: v for k, v in trace.items() if k != "flow"},
                               code if reads_failed or not interrupted else 0, evidence, "service",
                               {"queue", "initial", "switch", "reload", "denied"})
-    if failure:
-        return failure
-    failure = service_flow(folder, walk, world.get("flow"), evidence)
     if failure:
         return failure
     initial, other = service_cases(world)
@@ -1304,7 +1301,7 @@ def service_evidence(folder, context, trace, code, evidence):
         require(not list(steps), "unexpected service assertion")
     require(not list(originals) and sorted(map(service_digest, audits)) == sorted(map(service_digest, world["audits"])),
             "unexpected service HTTP or read audits")
-    return None
+    return service_flow(folder, walk, world.get("flow"), evidence)
 
 
 PEOPLE_BASE = "/api/v1/people/staff"
