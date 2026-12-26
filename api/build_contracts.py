@@ -67,14 +67,25 @@ op('M03','post','/customers/{customer_id}/due-diligence-refreshes','request_due_
 # M04
 op('M04','post','/applications/{application_id}/aml-declarations','submit_aml_declaration','AmlDeclarationRequest','AmlDeclarationReceipt','客戶線上聲明與證明資料，並非 AML 放行','aml_officer','customer',201,True)
 op('M04','post','/aml/screenings','start_aml_screening','ScreeningRequest','AmlScreening','發起身分／名單篩檢','aml_officer',status=202)
+op('M04','get','/aml/screenings','list_aml_screenings',None,'AmlScreeningList','查詢未完成的檢核，或指定申請的完整檢核歷程','aml_officer,aml_supervisor',etag=False,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'application_id','required':False,'schema':{'type':'string','format':'uuid'},'description':'省略時只列各申請最近一次且尚無結果的檢核'}])
 op('M04','post','/webhooks/aml-screenings','receive_aml_screening','ScreeningCallback','CallbackReceipt','接收受限區名單比對結果','aml_adapter','integration',202)
 op('M04','get','/aml/check-statuses','list_aml_check_statuses',None,'AmlCheckStatusList','查詢或依申請 ID 篩選中性檢核狀態','aml_officer,aml_supervisor,finance_operator,finance_checker,sales,sales_supervisor,cms_operator,cms_supervisor,service_agent,service_supervisor,analyst,analyst_reviewer,analyst_signer,research_supervisor,platform_admin,internal_auditor,contract_operator,contract_supervisor,company_acceptor,kyc_reviewer,suitability_reviewer,suitability_authorizer,compliance_reviewer,compliance_supervisor',etag=False,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'application_id','required':False,'schema':{'type':'string','format':'uuid'}}])
 op('M04','post','/aml/payment-referrals','refer_third_party_payment','AmlPaymentReferralRequest','AmlPaymentReferralReceipt','財會以原交易引用提出受限轉介，僅回中性收件狀態','finance_operator,finance_checker',status=202,etag=False)
 op('M04','get','/aml/cases','list_aml_cases',None,'AmlCasePage','受限 AML 案件工作佇列','aml_officer,aml_supervisor',
-   extra_params=[{'in':'query','name':'reference','required':False,'schema':{'type':'string','format':'uuid'},'description':'受限案件、申請或原付款 ID'}])
+   extra_params=[{'in':'query','name':'reference','required':False,'schema':{'type':'string','format':'uuid'},'description':'受限案件、申請或原付款 ID'},
+                 {'in':'query','name':'view','required':False,'schema':{'type':'string','enum':['new_match','data_conflict','payment_exception','review_due','awaiting_supervisor']},'description':'受限佇列視圖'}])
 op('M04','get','/aml/cases/{aml_case_id}','get_aml_case',None,'AmlCase','檢視 AML 證據與審查紀錄','aml_officer,aml_supervisor')
-op('M04','post','/aml/cases/{aml_case_id}/actions','add_aml_case_action','AmlActionRequest','AmlCase','要求 EDD、補件或向主管升級','aml_officer',cas=True)
+op('M04','post','/aml/cases/{aml_case_id}/actions','add_aml_case_action','AmlActionRequest','AmlCase','要求 EDD、補件、向主管升級、建立關聯複核或受限結案','aml_officer',cas=True,
+   description='以案件版本進行 compare-and-set。open_related_review 只用於已核決案件，回傳新案，原案與其版本不變。close_case 須附下次複核日，且申報已有收件回執，或主管已決定不申報且其後沒有新稿。')
+op('M04','get','/aml/filings','list_aml_filings',None,'AmlFilingWorkList','受限申報跨案工作清單','aml_officer,aml_supervisor',etag=False,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'view','required':False,'schema':{'type':'string','enum':['awaiting_decision','awaiting_submission','awaiting_receipt','correction','monitoring']}}])
+op('M04','get','/aml/cases/{aml_case_id}/filing','get_aml_filing',None,'AmlFilingHistory','讀取受限申報版本、核決與原回執','aml_officer,aml_supervisor',
+   description='只讀已存歷史並留調閱稽核，不聯絡申報通路。案件調閱授權不含此查詢。')
+op('M04','post','/aml/cases/{aml_case_id}/filing','command_aml_filing','AmlFilingCommand','AmlFilingResult','受限申報建稿、核決、提交與補正，或決定不申報','aml_officer,aml_supervisor',cas=True,
+   description='以案件版本進行 compare-and-set。建稿、補正與提交限專責，核准、退回與不申報限未經手的主管。no_filing 是已核決案件的整案決定，須附理由與本案證據，原提交未取得收件回執時不得使用，其後建立新稿即須重新判斷。沒有原回執時回 202，只能以原鍵查原，不得換鍵重送。正式通路與申報資格待 BIZ-AML-01 核定。',
+   success_description='已記錄')
 op('M04','post','/aml/cases/{aml_case_id}/decision','decide_aml_case','AmlDecisionRequest','BusinessClearance','受權人裁決與公司建立關係之 clearance','aml_supervisor',cas=True)
 op('M04','get','/applications/{application_id}/business-clearance','get_business_clearance',None,'BusinessClearance','僅輸出通過／待處理／不通過及有效期限','company_acceptor')
 # M05
@@ -354,18 +365,55 @@ resource('AmlDeclarationReceipt',{'application_id':U,'received_at':T,'state':enu
 add('ScreeningRequest',{'application_id':U,'customer_id':U,'kyc_submission_id':U,'screening_policy_version':string(maxlen=80),'scope':arr(enum('sanctions','terrorist_financing','pep','adverse_media'),1,4),'restricted_identity_asset_id':U,'reason_code':string(maxlen=80)})
 resource('AmlScreening',{'application_id':U,'customer_id':U,'provider_ref':string(maxlen=160),'policy_version':string(maxlen=80),'list_version':nullable(string(maxlen=160)),'state':enum('pending','clear','possible_match','confirmed_match','error','identity_conflict','edd_required'),'result_asset_id':nullable(U),'screened_at':nullable(T),'expires_at':nullable(T),'case_id':nullable(U)})
 add('ScreeningCallback',{'event_id':U,'screening_id':U,'provider_ref':string(maxlen=160),'list_version':string(maxlen=160),'screened_at':T,'result':enum('clear','possible_match','confirmed_match','error','identity_conflict','edd_required'),'restricted_result_asset_id':U,'result_sha256':SHA})
+add('AmlScreeningEntry',{**S['AmlScreening']['properties'],'kyc_submission_id':U,'scope':arr(enum('sanctions','terrorist_financing','pep','adverse_media'),0,4),'reason_code':string(maxlen=80),'restricted_identity_asset_id':nullable(U),'manual_required':B,'dispatch_state':nullable(enum('pending','leased','retry','done','dead_letter')),'dispatch_error_code':nullable(string(maxlen=80))})
+add('AmlScreeningList',{'items':arr(ref('AmlScreeningEntry'),0,200),'next_cursor':nullable(U)})
+# Synthetic codes from the S17.2 design. The approved lists are pending (BIZ-AML-01).
+AML_ITEMS=arr(enum('identity_document','payer_relationship','source_of_funds','payment_account_ownership','business_relationship_purpose','other_document'),0,6)
+AML_SCOPES=arr(enum('new_relationship','payment_refund','service_delivery'),0,3)
+AML_CONDITIONS=arr({**string(maxlen=200),'minLength':1},0,10)
+AML_RECOMMENDATION=enum('exclude_match','enhanced_review','restrict','maintain','unable_to_complete')
 resource('AmlCase',{'customer_id':U,'application_id':U,'screening_ids':arr(U,0,50),'state':enum('open','under_review','escalated','cleared','rejected','closed'),'risk_level':enum('low','standard','high'),'assignee_id':nullable(U),'restricted_evidence_ids':arr(U,0,100),'opened_at':T,'next_review_due_at':nullable(T)})
-add('AmlCaseScreening',{'id':U,'provider':string(maxlen=160),'list_version':nullable(string(maxlen=160)),'result':enum('possible_match','confirmed_match','identity_conflict','edd_required'),'policy_version':string(maxlen=80),'screened_at':T,'result_asset_id':nullable(U)})
+add('AmlCaseScreening',{'id':U,'provider':string(maxlen=160),'list_version':nullable(string(maxlen=160)),'result':enum('possible_match','confirmed_match','identity_conflict','edd_required'),'policy_version':string(maxlen=80),'screened_at':T,'result_asset_id':nullable(U),'trigger':string(maxlen=80),'requested_at':T,'identity_asset_id':nullable(U),'identity_preview':nullable(string(maxlen=4000)),'result_preview':nullable(string(maxlen=4000))},['id','provider','list_version','result','policy_version','screened_at','result_asset_id'])
 add('AmlCaseEvidencePreview',{'asset_id':U,'text':string(maxlen=4000)})
-add('AmlCaseActionEntry',{'id':U,'actor_id':U,'action':string(maxlen=80),'reason_code':string(maxlen=80),'occurred_at':T,'note_asset_id':U})
+add('AmlCaseActionEntry',{'id':U,'actor_id':U,'action':string(maxlen=80),'reason_code':string(maxlen=80),'occurred_at':T,'note_asset_id':U,'due_at':nullable(T),'requested_items':AML_ITEMS,'recommendation':nullable(AML_RECOMMENDATION),'restriction_scope':AML_SCOPES,'release_conditions':AML_CONDITIONS,'related_case_id':nullable(U)},['id','actor_id','action','reason_code','occurred_at','note_asset_id'])
+add('AmlOriginalDecision',{'case_id':U,'decision':nullable(enum('approve','deny')),'reason_code':nullable(string(maxlen=80)),'decided_at':nullable(T),'restriction_scope':AML_SCOPES,'release_conditions':AML_CONDITIONS})
+add('AmlNeutralStatus',{'version':POS,'decision':enum('pending','approved','denied','expired'),'decided_at':nullable(T),'expires_at':nullable(T),'delivery':enum('pending','published','failed','not_recorded')})
+add('AmlCustomerSubmission',{'version':POS,'state':enum('received','requires_information'),'received_at':T,'documents':arr(obj({'asset_id':U,'text':nullable(string(maxlen=4000))}),1,31)})
 add('AmlThirdPartyPaymentReference',{'original_payment_id':U,'policy_version':string(maxlen=80)})
-S['AmlCase']['properties'].update({'policy_status':enum('TBD'),'evidence_previews':{'type':'array','items':ref('AmlCaseEvidencePreview')},'screenings':{'type':'array','items':ref('AmlCaseScreening')},'third_party_payments':{'type':'array','items':ref('AmlThirdPartyPaymentReference')},'actions':{'type':'array','items':ref('AmlCaseActionEntry')}})
+S['AmlCase']['properties'].update({'policy_status':enum('TBD'),'evidence_previews':{'type':'array','items':ref('AmlCaseEvidencePreview')},'screenings':{'type':'array','items':ref('AmlCaseScreening')},'third_party_payments':{'type':'array','items':ref('AmlThirdPartyPaymentReference')},'actions':{'type':'array','items':ref('AmlCaseActionEntry')},
+ 'triggers':arr(enum('new_match','data_conflict','enhanced_review','payment_exception','related_review'),0,5),
+ 'available_case_actions':arr(enum('record_investigation','request_edd','request_information','escalate','open_related_review','close_case'),0,6),
+ 'original_decision':nullable(ref('AmlOriginalDecision')),'neutral_status':nullable(ref('AmlNeutralStatus')),'customer_submission':nullable(ref('AmlCustomerSubmission'))})
 add('AmlCheckStatus',{'application_id':U,'status':enum('pending','approved','denied')})
 add('AmlCheckStatusList',{'items':arr(ref('AmlCheckStatus'),0,200),'next_cursor':nullable(U),'allowed_actions':arr(enum('refer_third_party_payment'),0,1)})
 add('AmlPaymentReferralRequest',{'original_payment_id':U})
 add('AmlPaymentReferralReceipt',{'status':enum('received')})
-add('AmlActionRequest',{'action':enum('request_edd','request_information','escalate','record_investigation','record_filing_reference'),'reason_code':string(maxlen=80),'restricted_note_asset_id':U,'restricted_evidence_ids':arr(U,0,30),'due_at':nullable(T)},['action','reason_code','restricted_note_asset_id'])
-add('AmlDecisionRequest',{'decision':enum('approve','deny','request_information'),'risk_level':enum('low','standard','high'),'reason_code':string(maxlen=80),'restricted_evidence_ids':arr(U,1,50),'independent_reviewer_id':nullable(U),'expires_at':nullable(T)},['decision','risk_level','reason_code','restricted_evidence_ids'])
+add('AmlActionRequest',{'action':enum('request_edd','request_information','escalate','record_investigation','record_filing_reference','open_related_review','close_case'),'reason_code':string(maxlen=80),'restricted_note_asset_id':U,'restricted_evidence_ids':arr(U,0,30),'due_at':nullable(T),'requested_items':AML_ITEMS,'recommendation':nullable(AML_RECOMMENDATION),'restriction_scope':AML_SCOPES},['action','reason_code','restricted_note_asset_id'])
+add('AmlDecisionRequest',{'decision':enum('approve','deny','request_information'),'risk_level':enum('low','standard','high'),'reason_code':string(maxlen=80),'restricted_evidence_ids':arr(U,1,50),'independent_reviewer_id':nullable(U),'expires_at':nullable(T),'requested_items':AML_ITEMS,'restriction_scope':AML_SCOPES,'release_conditions':AML_CONDITIONS},['decision','risk_level','reason_code','restricted_evidence_ids'])
+FILING_TEXT={'type':'string','minLength':1,'pattern':r'\S'}
+FILING_REFS={**arr(U,1,100),'uniqueItems':True}
+S['AmlFilingCommand']={'oneOf':[
+ obj({'action':{'type':'string','const':'draft'},'content':FILING_TEXT,'restricted_evidence_ids':FILING_REFS}),
+ obj({'action':{'type':'string','const':'correct'},'content':FILING_TEXT,'restricted_evidence_ids':FILING_REFS,'correction_of':POS}),
+ obj({'action':enum('approve','return'),'revision':POS,'document_sha256':SHA,'reason':FILING_TEXT}),
+ obj({'action':{'type':'string','const':'submit'},'revision':POS,'approval_sha256':SHA}),
+ obj({'action':{'type':'string','const':'no_filing'},'reason':FILING_TEXT,'restricted_evidence_ids':FILING_REFS}),
+]}
+filing_channel={'tenant_id':U,'submission_id':U,'provider':string(maxlen=160),'approval_sha256':SHA}
+filing_state=enum('draft','returned','approved','pending','accepted','correction_required')
+filing_summary={'version':POS,'revision':POS,'state':filing_state,'document_sha256':SHA,'approval_sha256':nullable(SHA),'submission_id':nullable(U),
+ 'receipt':nullable(obj({**filing_channel,'receipt_id':string(maxlen=500),'outcome':enum('accepted','correction_required')}))}
+add('AmlFilingSummary',filing_summary)
+add('AmlNoFilingDecision',{'version':POS,'revision':{**nullable(POS),'description':'決定當時的最新稿版，未曾建稿時為 null'},'state':{'type':'string','const':'no_filing'},'reviewer_id':U,'decided_at':T,'reason':FILING_TEXT,'restricted_evidence_ids':FILING_REFS})
+S['AmlFilingResult']={'oneOf':[ref('AmlFilingSummary'),ref('AmlNoFilingDecision')]}
+add('AmlFilingRevision',{**filing_summary,
+ 'document':obj({'tenant_id':U,'case_id':U,'revision':POS,'maker_id':U,'created_at':T,'content':FILING_TEXT,
+  'evidence':arr({**arr({'type':'string'},2,2),'description':'依序為資產 UUID 與全文 SHA-256'},1,100),'correction_of':nullable(POS),'original_receipt_id':nullable(string(maxlen=500))}),
+ 'decision':nullable(obj({'document_sha256':SHA,'reviewer_id':U,'decided_at':T,'case_version':POS,'decision':enum('approve','return'),'reason':FILING_TEXT})),
+ 'intent':nullable(obj({**filing_channel,'submitted_by':U,'submitted_at':T})),'received_at':nullable(T)})
+add('AmlFilingHistory',{'version':POS,'revisions':{'type':'array','items':ref('AmlFilingRevision')},'no_filing_decisions':{'type':'array','items':ref('AmlNoFilingDecision'),'description':'由舊到新。主管沒有作過不申報決定時省略'}},['version','revisions'])
+add('AmlFilingWorkItem',{'case_id':U,'application_id':U,'case_state':enum('open','under_review','escalated','cleared','rejected','closed'),'case_version':POS,'revision':nullable(POS),'state':enum('undecided','no_filing',*filing_state['enum']),'updated_at':T,'next_review_due_at':nullable(T)})
+add('AmlFilingWorkList',{'items':arr(ref('AmlFilingWorkItem'),0,200),'next_cursor':nullable(U)})
 resource('BusinessClearance',{'application_id':U,'customer_id':U,'decision':enum('pending','approved','denied','expired'),'decided_at':nullable(T),'expires_at':nullable(T),'policy_version':string(maxlen=80)})
 # M05-06
 add('CandidateCreate',{'external_event_id':U,'origin':enum('persona_autonomous','analyst_initiated'),'persona_ref':nullable(string(maxlen=160)),'pool_ref':nullable(string(maxlen=160)),'ticket_ref':ref('ExternalRef'),'plan_ref':nullable(ref('ExternalRef')),'artifact_ref':ref('ExternalRef'),'artifact_content_sha256':SHA,'evidence_bundle_refs':arr(ref('ExternalRef'),1,100),'source_created_at':T,'source_available_at':T,'source_committed_at':nullable(T),'data_scope':{'type':'string','const':'research_only'},'provenance_snapshot_asset_id':U,'license_scope_ref':string(maxlen=160)},['external_event_id','origin','ticket_ref','artifact_ref','artifact_content_sha256','evidence_bundle_refs','source_created_at','source_available_at','data_scope','provenance_snapshot_asset_id','license_scope_ref'])
@@ -1855,6 +1903,8 @@ for row in OPS:
  if oid in spending_oids:
   d['x-synthetic-only']=True
  paths.setdefault(row['path'],{})[method]=d
+filing_responses=paths['/aml/cases/{aml_case_id}/filing']['post']['responses']
+filing_responses['202']={**filing_responses['200'],'description':'提交意圖已保存，尚無原回執。以原鍵查原，不得另送'}
 for row in OPS:
  for key in ['request','response']:
   if row[key] and row[key] not in S: raise ValueError((row['operation_id'],row[key]))
@@ -1887,6 +1937,7 @@ evt(matching_event,'M03','','portfolio_matching',{
 },'customer_confidential','UC-03 匹配操作與自動重評紀錄。不得據此取得交接資料或啟用訂閱。')
 evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。',optional_fields=('screening_id',))
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
+evt('application.information_requested','M04','','information_request',{'information_request_id':U,'clearance_id':U,'application_id':U,'requested_items':{**AML_ITEMS,'minItems':1},'due_at':T},'customer_confidential','對客中性補證要求，只含項目代碼與期限。申請端與 LegendFlow 尚未接線，因此沒有 consumer。')
 evt('research.candidate_received','M05','M05','research_candidate',{'candidate_id':U,'external_event_id':U,'artifact_content_sha256':SHA,'origin':enum('persona_autonomous','analyst_initiated')},'research_confidential')
 evt('research.candidate_validated','M05','M06','research_candidate',{'candidate_id':U,'review_case_id':U,'artifact_content_sha256':SHA,'validation_result':enum('accepted','quarantined','rejected')},'research_confidential')
 evt('decision.case_changed','M05','','decision_case',{'decision_case_id':U,'action':enum('receive','quarantine',*DECISION_ACTIONS),'state':DECISION_STATE,'actor_role':enum('pantheon_adapter','analyst','research_supervisor'),'conflict_pending':B},'research_confidential','M05 Decision Inbox 的原子案例、角色歷程與 outbox 事實；不含會員或持倉資料。')

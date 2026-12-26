@@ -125,7 +125,7 @@
 | `ux5-uat` | Check UX5 runner and receipts offline | `run.py`、`receipt.py` 仍是舊頁與舊金額，見上一節 | 待釋出 |
 | `ux5-browser-evidence`（ubuntu、diagnostics） | Verify three widths… | 該組含 S15.1、S15.2，經過同兩檔 | 推定同因，未讀 log |
 
-同一 SHA 本機通過：finance 39、payables 123、finance_control 80、ux5_ledger 42，以及 shell、repository_checks 與 `test_ux5_ledger_source_cutoff.py` 合計 121。bonus 是 1 失敗、7 通過、12 預期失敗。其餘目錄在該 SHA 沒有本機結果，不能排除 CI 另有失敗。
+同一 SHA 本機通過：finance 39、payables 123、finance_control 80、ux5_ledger 42，以及 shell、repository_checks 與 `test_ux5_ledger_source_cutoff.py` 合計 121。bonus 是 1 失敗、7 通過、12 預期失敗。後續同步時另查到 refund 與 ux5_subscription 各有 1 案失敗，見[下文](#兩個跨模組期望值仍是整年認列)。
 
 ### bonus 失敗：M12 拆分超過獎金池
 
@@ -156,6 +156,66 @@ UX5-BONUS 已登記這項缺陷，但它相依本卡，而本卡的 CI 又需要
 
 `a9de0dc4` 合併 `a09d2b27`（含 UX5-OPS #564）。`openapi.yaml` 與 `schema-index.json` 由產生器重建，重跑內容不變。操作數是原有 250、dev 新增 16、本卡 37，共 303，兩邊都沒有遺失。模組驗收案例 226。文件、契約、SQL 檢查與平台啟動檢查通過。
 
+`86a10047` 合併 `bf405c5f`（含 UX5-SUBSCRIPTION #598）。三個衝突檔中，`openapi.yaml` 與 `schema-index.json` 由產生器重建，`test-catalog.json` 依案例編號合併。與兩邊來源逐鍵比對沒有遺漏：操作 308、schema 568、事件 75、模組案例 229。後續再合併 `01f62376`（含 UX5-PEOPLE #597、UX5-AML #595），同樣三個檔案衝突，作法與核對相同：操作 312、schema 581、事件 76、模組案例 233。
+
+`86a10047` 的本機結果如下。這一輪只跑受影響的目錄，不是全套。
+
+| 套件 | 結果 |
+| --- | --- |
+| finance、payables、finance_control、ux5_ledger | 39、123、80、42 通過 |
+| contracts_entitlements | 42 通過 |
+| `qa/test_ux_v5_ledger.py` 與 `qa/test_ux_v5_subscriptions.py` | 26 通過 |
+| `compliance/test_ux5_usage_review_postgres.py` | 6 通過 |
+| bonus | 1 失敗、7 通過、12 預期失敗，失敗原因見上節 |
+| refund | 1 失敗、18 通過、21 預期失敗，見下節 |
+| ux5_subscription | 1 失敗、71 通過、3 預期失敗，見下節 |
+
+`91794516` 的全套執行到 76 分鐘時停止，不算通過。當時 compliance 有 1 案在 60 秒內沒等到兩個 PostgreSQL 連線，上表的重跑已通過，判斷是本機負載造成。
+
+### 兩個跨模組期望值仍是整年認列
+
+這兩案由本卡改成按日認列後失敗。終止契約仍排除在外，筆數與例外數都正確，只有金額期望沿用「第一個月認列整年」。
+
+| 測試 | 舊期望 | 實得 |
+| --- | --- | --- |
+| `refund` 的 `test_a_e03_a_disputed_amount_delays_neither_the_end_nor_the_revenue_cutoff` | 34285.71 | 3757 |
+| `ux5_subscription` 的 `test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_contracts_and_stop_revenue` | 34285.71 | 3757 |
+
+批次涵蓋服務開始後 40 天，34285.71 × 40 ÷ 365 截位到元等於 3757，符合 UC-15-B 按履約期間認列。因此要改的是期望值，不是產品。
+
+兩檔目前由 UX5-SUBSCRIPTION 持有，差異**尚未套用**。套用差異的暫存副本兩案都通過，原檔沒有改動。新期望值只在本卡的產品變更下成立，須隨本 PR 交付，不能先單獨進 `dev`。
+
+```diff
+--- a/tests/modules/refund/test_ux5_refund_subflow_behavior.py
++++ b/tests/modules/refund/test_ux5_refund_subflow_behavior.py
+@@ -10,3 +10,3 @@
+ from contextlib import contextmanager
+-from datetime import timedelta
++from datetime import date, timedelta
+ from decimal import Decimal
+@@ -355,3 +355,5 @@
+         assert (run["entry_count"], run["exception_count"]) == (1, 1)
+-        assert amount(run["recognized_untaxed_total"]) == Decimal(desk.deal["untaxed"])
++        # The books cover the first 40 service days, booked in whole dollars.
++        start, end = (date.fromisoformat(desk.deal[f"service_period_{side}"][:10]) for side in ("start", "end"))
++        assert amount(run["recognized_untaxed_total"]) == Decimal(desk.deal["untaxed"]) * 40 // (end - start).days
+         bill = desk.bill(deal)
+--- a/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
++++ b/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+@@ -16,3 +16,3 @@
+ from dataclasses import dataclass, replace
+-from datetime import datetime, timedelta, timezone
++from datetime import date, datetime, timedelta, timezone
+ from decimal import Decimal
+@@ -2546,3 +2546,5 @@
+     assert rev_run["exception_count"] == 1
+-    assert rev_run["recognized_untaxed_total"]["amount"] == active["untaxed"]
++    # The run covers the first 40 service days, booked in whole dollars.
++    start, end = (date.fromisoformat(active[f"service_period_{side}"][:10]) for side in ("start", "end"))
++    assert Decimal(rev_run["recognized_untaxed_total"]["amount"]) == Decimal(active["untaxed"]) * 40 // (end - start).days
+
+```
+
 ## 需要公司或其他卡處理
 
 | 事項 | 目前作法 |
@@ -164,6 +224,7 @@ UX5-BONUS 已登記這項缺陷，但它相依本卡，而本卡的 CI 又需要
 | 認列捨入單位（BIZ-FIN-01） | 暫以記帳單位累計截位，TWD 到元，其他幣別到百分位。各期加總仍等於原未稅額 |
 | 相似憑證條件 | 暫以同供應商、同額、同期間提示 |
 | 預算分層 | 暫以未稅額計算，剩餘額扣已付款與已核准未付款 |
+| refund 與 ux5_subscription 的整年認列期望 | 未修，各使 1 案失敗。所需差異見[上文](#兩個跨模組期望值仍是整年認列)。由 UX5-SUBSCRIPTION 持有 |
 | M12 獎金拆分的捨入 | 未修，已使 `tests/modules/bonus` 失敗。反例與所需差異見[上文](#bonus-失敗m12-拆分超過獎金池)。由 UX5-BONUS 持有 |
 
 ## 附錄：run.py 與 receipt.py 的確切差異

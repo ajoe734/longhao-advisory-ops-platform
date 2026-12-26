@@ -8,7 +8,7 @@ from modules.aml_cft.ports import ScreeningProviderPort
 from modules.aml_cft.repository import RestrictedArchive, configured_repository
 
 from .consumer import AmlEventConsumer
-from .tasks import EventPublisherPort, OutboxPublisher, RetentionSweeper, ScreeningDispatchWorker
+from .tasks import EventPublisherPort, OutboxPublisher, RetentionSweeper, ReviewDueWorker, ScreeningDispatchWorker
 
 
 @dataclass(frozen=True)
@@ -18,8 +18,10 @@ class AmlWorkers:
     outbox: OutboxPublisher
     dispatcher: ScreeningDispatchWorker
     retention: RetentionSweeper
+    reviews: ReviewDueWorker
 
     def run_once(self, worker_id: str):
+        self.reviews.run_once(tenant_id=self.tenant_id)
         return (self.dispatcher.run_once(worker_id, tenant_id=self.tenant_id),
                 self.outbox.run_once(worker_id, tenant_id=self.tenant_id))
 
@@ -31,4 +33,4 @@ def configured_workers(tenant_id: str, archive: RestrictedArchive, screening: Sc
         raise RuntimeError("M04 workers require configured providers")
     repository = configured_repository(archive, environment=environment)
     return AmlWorkers(tenant, AmlEventConsumer(repository, tenant_id=tenant), OutboxPublisher(repository, publisher),
-                      ScreeningDispatchWorker(repository, screening), RetentionSweeper(repository))
+                      ScreeningDispatchWorker(repository, screening), RetentionSweeper(repository), ReviewDueWorker(repository))
