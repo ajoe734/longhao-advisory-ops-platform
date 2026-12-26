@@ -58,12 +58,16 @@ def published_record(rows: Rows, now: datetime) -> PortfolioCatalogRecord | None
 def customer_record(rows: Rows, now: datetime, *, sync_required: bool) -> PortfolioCatalogRecord | None:
     """The revision customers may see. A stopped revision never falls back to an older one."""
     for row in approvals(rows):
-        if is_scheduled(row, now):
-            continue
-        if row.state not in PUBLIC_CATALOG_STATES:
+        if not is_scheduled(row, now):
+            if row.state not in PUBLIC_CATALOG_STATES:
+                return None
+            if not sync_required or sync_receipt(row) == "accepted":
+                return row
+        # A normal update may leave its predecessor visible. A pause withdrew
+        # the model, so an older receipt cannot establish a new opening.
+        decision = listing_decision(row)
+        if decision and decision.action == "resume":
             return None
-        if not sync_required or sync_receipt(row) == "accepted":
-            return row
     return None
 
 
