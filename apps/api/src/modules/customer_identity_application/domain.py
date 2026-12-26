@@ -687,11 +687,14 @@ class MergeCase:
         """Everyone who submitted evidence for the proposal, not only the first proposer."""
         return {self.proposer_id, *(row.actor_id for row in self.statements if row.role == "proposal")}
 
-    def identity_evidence_required(self, policy: MergeEvidencePolicy) -> bool:
+    def proposal_evidence(self, policy: MergeEvidencePolicy) -> set[str]:
         # Recheck old statements too. Earlier link conflicts wrote a proposal containing
         # just an account proof. Changing the reason or adding a review must never qualify it.
-        return not any(row.role == "proposal" and row.evidence_asset_ids and policy.accepts(row.evidence_asset_ids)
-                       for row in self.statements)
+        return {asset for row in self.statements if row.role == "proposal" and policy.accepts(row.evidence_asset_ids)
+                for asset in row.evidence_asset_ids}
+
+    def identity_evidence_required(self, policy: MergeEvidencePolicy) -> bool:
+        return not self.proposal_evidence(policy)
 
     @property
     def api_status(self) -> str:

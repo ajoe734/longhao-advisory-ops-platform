@@ -431,7 +431,8 @@ class CustomerIdentityApplicationService:
         def mutate(state: StoreState) -> _Outcome:
             self._stored_customer(state, context.tenant_id, source_id)
             self._stored_customer(state, context.tenant_id, target_id)
-            self._merge_evidence(state, context.tenant_id).validate(evidence_ids)
+            policy = self._merge_evidence(state, context.tenant_id)
+            policy.validate(evidence_ids)
             if self._open_merge_exists(state, context.tenant_id, source_id, target_id):
                 existing = next(
                     case for (tenant, _), case in state.merge_cases.items()
@@ -439,8 +440,10 @@ class CustomerIdentityApplicationService:
                     and case.status == "proposed"
                     and {case.source_customer_id, case.target_customer_id} == {source_id, target_id}
                 )
-                fresh = [value for value in evidence_ids if value not in existing.evidence_asset_ids]
-                if not fresh:
+                # An asset in a rejected mixed statement is stored, but has never been
+                # proposed on its own. Keep the original and append a clean statement.
+                fresh = [value for value in dict.fromkeys(evidence_ids) if value not in existing.evidence_asset_ids]
+                if not fresh and existing.proposal_evidence(policy).issuperset(evidence_ids):
                     if any(replace(row, created_at=now) == statement for row in existing.statements):
                         return self._merge_outcome(existing, context, 201)
                     raise ConflictError("this evidence is already on the open case", code="evidence_already_recorded")
