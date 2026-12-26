@@ -892,7 +892,9 @@ class AmlCftService:
         Safe to call at both ``approve_refund`` and ``execute_refund``. Never
         writes state, audit or outbox rows, never leaks restricted AML data,
         and treats indeterminate, expired, pending, denied or version-changed
-        states as ineligible (``eligible=False``).
+        states as ineligible (``eligible=False``). Samples ``checked_at`` after
+        external port lookups and repository read when evaluating expiry so
+        clearances expiring in-flight are never treated as approved.
         """
         is_allowed = self._staff(context, _REFUND_ELIGIBILITY_STAFF_ROLES) or (
             context.principal_type == "service" and bool(context.roles & _REFUND_ELIGIBILITY_SERVICE_ROLES)
@@ -911,16 +913,14 @@ class AmlCftService:
             expected_clearance_id = require_uuid(expected_clearance_id, "expected_clearance_id")
         if correlation_id is not None:
             require_uuid(correlation_id, "X-Correlation-Id")
-        now = self._clock()
-
-        def indeterminate() -> RefundPaymentEligibility:
+        def indeterminate(checked_at: datetime | None = None) -> RefundPaymentEligibility:
             return RefundPaymentEligibility(
                 tenant_id=context.tenant_id,
                 original_payment_id=original_payment_id,
                 linkage="indeterminate",
                 status="indeterminate",
                 eligible=False,
-                checked_at=now,
+                checked_at=self._clock() if checked_at is None else checked_at,
                 version_changed=False,
                 policy_status="TBD",
             )
@@ -943,6 +943,7 @@ class AmlCftService:
         def query(state: StoreState) -> RefundPaymentEligibility:
             case_id = state.case_id_by_payment.get((context.tenant_id, original_payment_id))
             if case_id is None:
+                checked_at = self._clock()
                 if expected_clearance_version is not None or expected_clearance_id is not None:
                     return RefundPaymentEligibility(
                         tenant_id=context.tenant_id,
@@ -950,7 +951,7 @@ class AmlCftService:
                         linkage="unlinked",
                         status="version_changed",
                         eligible=False,
-                        checked_at=now,
+                        checked_at=checked_at,
                         version_changed=True,
                         policy_status="TBD",
                     )
@@ -960,7 +961,7 @@ class AmlCftService:
                     linkage="unlinked",
                     status="not_linked",
                     eligible=True,
-                    checked_at=now,
+                    checked_at=checked_at,
                     version_changed=False,
                     policy_status="TBD",
                 )
@@ -968,6 +969,7 @@ class AmlCftService:
             if case is None or case.application_id != payment.application_id or case.customer_id != payment.customer_id:
                 return indeterminate()
             clearance = self._latest_clearance(state, context.tenant_id, case.application_id)
+            checked_at = self._clock()
             if clearance is None:
                 version_changed = expected_clearance_version is not None or expected_clearance_id is not None
                 return RefundPaymentEligibility(
@@ -976,17 +978,17 @@ class AmlCftService:
                     linkage="linked",
                     status="pending",
                     eligible=False,
-                    checked_at=now,
+                    checked_at=checked_at,
                     version_changed=version_changed,
                     policy_status="TBD",
                 )
             effective = clearance.decision
-            if effective == "approved" and clearance.valid_until <= now:
+            if effective == "approved" and clearance.valid_until <= checked_at:
                 effective = "expired"
             if effective == "approved" and case.state not in _CASE_RESOLVED:
                 effective = "pending"
             if effective not in {"pending", "approved", "denied", "expired"}:
-                return indeterminate()
+                return indeterminate(checked_at)
             version_changed = (
                 (expected_clearance_version is not None and clearance.version != expected_clearance_version)
                 or (expected_clearance_id is not None and clearance.id != expected_clearance_id)
@@ -1007,7 +1009,7 @@ class AmlCftService:
                 clearance_version=clearance.version,
                 decided_at=clearance.decided_at,
                 expires_at=clearance.valid_until,
-                checked_at=now,
+                checked_at=checked_at,
                 version_changed=version_changed,
                 policy_status="TBD",
             )

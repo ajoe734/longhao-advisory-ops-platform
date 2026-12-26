@@ -950,6 +950,48 @@ def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either
     assert (read2.linkage, read2.status, read2.eligible, read2.version_changed) == ("linked", "approved", True, False)
     assert read2.clearance_id == read1.clearance_id and read2.clearance_version == read1.clearance_version
 
+    # In-flight clock advance before expiry stays approved with post-read checked_at; crossing rejects immediately.
+    class AdvancingPayments:
+        is_fake = True
+
+        def __init__(self, inner, clock_box, advance_to):
+            self._inner = inner
+            self._clock_box = clock_box
+            self._advance_to = advance_to
+
+        def confirmed_payment(self, tenant_id, payment_id):
+            self._clock_box[0] = self._advance_to
+            return self._inner.confirmed_payment(tenant_id, payment_id)
+
+    before_expiry = read1.expires_at - timedelta(seconds=1)
+    clock_box = [read1.expires_at - timedelta(seconds=2)]
+    still_valid = fresh(
+        pay=AdvancingPayments(payments, clock_box, before_expiry),
+        clock=lambda: clock_box[0],
+    ).refund_payment_eligibility(
+        refund_svc, PAYMENT,
+        expected_clearance_version=read1.clearance_version,
+        expected_clearance_id=read1.clearance_id,
+    )
+    assert (still_valid.linkage, still_valid.status, still_valid.eligible, still_valid.version_changed) == (
+        "linked", "approved", True, False,
+    )
+    assert still_valid.checked_at == before_expiry
+
+    clock_box[0] = read1.expires_at - timedelta(seconds=1)
+    crossed_expiry = fresh(
+        pay=AdvancingPayments(payments, clock_box, read1.expires_at),
+        clock=lambda: clock_box[0],
+    ).refund_payment_eligibility(
+        refund_svc, PAYMENT,
+        expected_clearance_version=read1.clearance_version,
+        expected_clearance_id=read1.clearance_id,
+    )
+    assert (crossed_expiry.linkage, crossed_expiry.status, crossed_expiry.eligible, crossed_expiry.version_changed) == (
+        "linked", "expired", False, False,
+    )
+    assert crossed_expiry.checked_at == read1.expires_at
+
     # Expiry check at boundary after restart.
     expired = fresh(clock=lambda: read1.expires_at).refund_payment_eligibility(
         refund_svc, PAYMENT,

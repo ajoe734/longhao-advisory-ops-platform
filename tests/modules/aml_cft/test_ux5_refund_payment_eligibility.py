@@ -632,3 +632,125 @@ def test_full_lifecycle_pending_denied_approved_expired_version_changed_revoked_
     svc.refund_payment_eligibility(env["finance_checker"], PAYMENT_A1)
     svc.refund_payment_eligibility(env["refund_service"], PAYMENT_A2_OTHER_SERVICE)
     assert env["repo"].snapshot() == snapshot_before
+
+
+def _approve_payment_for_expiry_check(env) -> tuple[str, RefundPaymentEligibility]:
+    case_id = _refer(env, PAYMENT_A1)
+    version = env["service"].get_aml_case(env["supervisor"], case_id).data["version"]
+    env["service"].decide_aml_case(
+        env["supervisor"],
+        case_id,
+        {
+            "decision": "approve",
+            "risk_level": "low",
+            "reason_code": SECRET_REASON,
+            "restricted_evidence_ids": [EVIDENCE_3],
+        },
+        expected_version=version,
+        idempotency_key=f"approve-{uuid4()}",
+    )
+    first = env["service"].refund_payment_eligibility(env["finance_checker"], PAYMENT_A1)
+    assert (first.linkage, first.status, first.eligible, first.version_changed) == (
+        "linked",
+        "approved",
+        True,
+        False,
+    )
+    assert first.expires_at is not None and first.clearance_id is not None and first.clearance_version is not None
+    return case_id, first
+
+
+def _advance_clock_at_stage(env, delay_stage: str, target_time) -> None:
+    if delay_stage == "confirmed_payment":
+        orig = env["payments"].confirmed_payment
+
+        def wrapped(tenant_id, payment_id):
+            env["clock"].value = target_time
+            return orig(tenant_id, payment_id)
+
+        env["payments"].confirmed_payment = wrapped
+    elif delay_stage == "customer_for":
+        orig = env["apps"].customer_for
+
+        def wrapped(tenant_id, application_id):
+            env["clock"].value = target_time
+            return orig(tenant_id, application_id)
+
+        env["apps"].customer_for = wrapped
+    elif delay_stage == "repository_read":
+        orig = env["repo"].read
+
+        def wrapped(callback, *, scope):
+            env["clock"].value = target_time
+            return orig(callback, scope=scope)
+
+        env["repo"].read = wrapped
+    else:
+        raise AssertionError(f"unexpected delay_stage: {delay_stage}")
+
+
+@pytest.mark.parametrize("delay_stage", ["confirmed_payment", "customer_for", "repository_read"])
+def test_inflight_expiry_crossing_during_lookup_or_repo_read_rejects_immediately(env, delay_stage):
+    case_id, first = _approve_payment_for_expiry_check(env)
+    env["clock"].value = first.expires_at - timedelta(seconds=1)
+    _advance_clock_at_stage(env, delay_stage, first.expires_at)
+
+    res = env["service"].refund_payment_eligibility(
+        env["refund_service"],
+        PAYMENT_A1,
+        expected_clearance_id=first.clearance_id,
+        expected_clearance_version=first.clearance_version,
+    )
+    assert (res.linkage, res.status, res.eligible, res.version_changed) == (
+        "linked",
+        "expired",
+        False,
+        False,
+    )
+    assert res.checked_at == first.expires_at
+    assert res.expires_at == first.expires_at
+    _assert_neutral(res, (case_id,))
+
+
+@pytest.mark.parametrize("delay_stage", ["confirmed_payment", "customer_for", "repository_read"])
+def test_inflight_clock_advance_before_expiry_remains_approved_with_post_read_checked_at(env, delay_stage):
+    case_id, first = _approve_payment_for_expiry_check(env)
+    expected_checked_at = first.expires_at - timedelta(seconds=1)
+    env["clock"].value = first.expires_at - timedelta(seconds=2)
+    _advance_clock_at_stage(env, delay_stage, expected_checked_at)
+
+    res = env["service"].refund_payment_eligibility(
+        env["refund_service"],
+        PAYMENT_A1,
+        expected_clearance_id=first.clearance_id,
+        expected_clearance_version=first.clearance_version,
+    )
+    assert (res.linkage, res.status, res.eligible, res.version_changed) == (
+        "linked",
+        "approved",
+        True,
+        False,
+    )
+    assert res.checked_at == expected_checked_at
+    assert res.expires_at == first.expires_at
+    _assert_neutral(res, (case_id,))
+
+
+def test_inflight_port_failure_reports_post_failure_checked_at(env):
+    _refer(env, PAYMENT_A1)
+    initial_time = NOW
+    failure_time = NOW + timedelta(seconds=5)
+    env["clock"].value = initial_time
+
+    class SlowFailingPayments:
+        is_fake = True
+
+        def confirmed_payment(self, tenant_id, payment_id):
+            env["clock"].value = failure_time
+            raise DependencyUnavailableError("secret-timeout")
+
+    env["service"].original_payments = SlowFailingPayments()
+    res = env["service"].refund_payment_eligibility(env["refund_service"], PAYMENT_A1)
+    assert (res.linkage, res.status, res.eligible) == ("indeterminate", "indeterminate", False)
+    assert res.checked_at == failure_time
+    _assert_neutral(res, ("secret-timeout",))
