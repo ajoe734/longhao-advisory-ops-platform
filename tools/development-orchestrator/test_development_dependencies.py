@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ spec.loader.exec_module(api)
 from control_plane.domain.chair_policy import open_blocker_fingerprint
 from control_plane.domain.dispatch_policy import (
     DispatchReason, ReadyDispatchPolicy, acceptance_review_snapshot, dependencies_satisfied, dependency_signature,
-    development_receipt, resolve_dispatch_target, review_allows_current_merge,
+    development_receipt, parse_timestamp, resolve_dispatch_target, review_allows_current_merge,
 )
 from control_plane.domain.unblock_resolution import MERGED_RUNTIME_ACCEPTANCE_READY, merged_acceptance_resume_identity
 from control_plane.usecases.task_board_commands import run_task_board_command
@@ -201,14 +202,36 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
         self.source["status"] = "done"
         self.assertTrue(self.ready())
 
+    def seat_fallback(self, previous, current, *, seat="reviewer", at="2026-12-24T04:00:00Z", **overrides):
+        return {
+            **dict(
+                at=at,
+                by="Supervisor",
+                seat=seat,
+                previous=previous,
+                current=current,
+                cause="quota",
+                candidate_sha=self.source["candidate_sha"],
+            ),
+            **overrides,
+        }
+
     def test_reopened_source_resumes_after_reviewer_seat_rotation(self):
         self.source["acceptance_review_request"] = self.reopened_request()
+        two_hop_chain = [
+            self.seat_fallback("Checker", "MidReviewer", at="2026-12-24T04:00:00Z"),
+            self.seat_fallback("Writer", "ReplacementOwner", seat="owner", at="2026-12-24T04:30:00Z"),
+            self.seat_fallback("MidReviewer", "Replacement", at="2026-12-24T05:00:00Z"),
+        ]
         for label, seat_changes in (
-            ("reviewer_only", dict(reviewer="Replacement")),
-            ("owner_and_reviewer", dict(owner="ReplacementOwner", reviewer="Replacement")),
+            ("reviewer_only", dict(reviewer="Replacement", seat_fallbacks=two_hop_chain)),
+            ("owner_and_reviewer", dict(owner="ReplacementOwner", reviewer="Replacement",
+                                        seat_fallbacks=two_hop_chain)),
         ):
             with self.subTest(label=label):
                 rotated = {**self.source, **seat_changes, "status": "blocked"}
+                self.assertFalse(review_allows_current_merge(rotated))
+                self.assertTrue(review_allows_current_merge(rotated, allow_reviewer_seat_chain=True))
                 identity = merged_acceptance_resume_identity(rotated)
                 self.assertIsNotNone(identity)
                 for key in ("candidate_sha", "candidate_generation", "candidate_branch",
@@ -235,8 +258,7 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
     def test_invalid_or_mismatched_handoff_is_rejected_without_fallback(self):
         self.source["acceptance_review_request"] = self.reopened_request()
         base_handoff = self.source["candidate_review_handoff"]
-        fallbacks = [dict(seat="reviewer", previous="Checker", current=self.source["reviewer"],
-                          cause="quota", candidate_sha=self.source["candidate_sha"])]
+        fallbacks = [self.seat_fallback("Checker", "Replacement", at="2026-12-24T05:00:00Z")]
         bad_handoffs = [
             {**base_handoff, "candidate_sha": "c" * 40},
             {**base_handoff, "candidate_generation": "other-gen"},
@@ -257,9 +279,10 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
             bad_handoffs.append(missing)
         for handoff in bad_handoffs:
             with self.subTest(handoff=handoff), patch.dict(
-                self.source, candidate_review_handoff=handoff, seat_fallbacks=fallbacks
+                self.source, reviewer="Replacement", candidate_review_handoff=handoff, seat_fallbacks=fallbacks
             ):
                 self.assertFalse(review_allows_current_merge(self.source))
+                self.assertFalse(review_allows_current_merge(self.source, allow_reviewer_seat_chain=True))
                 self.assertFalse(self.resumable())
                 self.assertIsNone(development_receipt(self.source))
                 with self.assertRaisesRegex(SystemExit, "Unverified development integration"):
@@ -271,6 +294,7 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
         for reviewer in ("Writer", "writer"):
             with self.subTest(reviewer=reviewer), patch.dict(self.source, reviewer=reviewer):
                 self.assertFalse(review_allows_current_merge(self.source))
+                self.assertFalse(review_allows_current_merge(self.source, allow_reviewer_seat_chain=True))
                 self.assertFalse(self.resumable())
                 self.assertIsNone(development_receipt(self.source))
                 with self.assertRaisesRegex(SystemExit, "Unverified development integration"):
@@ -279,6 +303,7 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
 
     def test_reopen_negative_cases_stay_rejected_after_reviewer_seat_rotation(self):
         current = self.source["candidate_sha"]
+        valid_chain = [self.seat_fallback("Checker", "Replacement", at="2026-12-24T05:00:00Z")]
         drifts = [
             dict(resolved_by="Replacement"),
             dict(reviewer="Former", resolved_by="Former"),
@@ -295,14 +320,106 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
             missing = self.reopened_request()
             del missing[key]
             requests.append(missing)
-        with patch.dict(self.source, reviewer="Replacement"):
+        with patch.dict(self.source, reviewer="Replacement", seat_fallbacks=valid_chain):
             for request in requests:
                 with self.subTest(request=request), patch.dict(self.source, acceptance_review_request=request):
                     self.assertFalse(review_allows_current_merge(self.source))
+                    self.assertFalse(review_allows_current_merge(self.source, allow_reviewer_seat_chain=True))
                     self.assertFalse(self.resumable())
                     with self.assertRaisesRegex(SystemExit, "Unverified development integration"):
                         self.bind()
         self.assertNotIn("dependency_tracks", self.target)
+
+    def test_reviewer_seat_chain_positive_and_all_negative_cases(self):
+        sha = "a" * 40
+        card = dict(
+            id="T", status="blocked", owner="Antigravity2", reviewer="Claude2",
+            task_class="implementation", candidate_sha=sha, reviewed_sha=sha, ci_sha=sha,
+            ci_status="success", merge_sha="b" * 40, candidate_generation="g2", candidate_branch="br",
+            required_acceptance=["operational_acceptance_sha", "windows"], acceptance_evidence={},
+            candidate_review_handoff=dict(owner="Codex2", reviewer="Antigravity",
+                                          candidate_sha=sha, candidate_branch="br", candidate_generation="g2"),
+            acceptance_review_request=dict(
+                state="reopened", task_id="T", request_id="r", reviewer="Antigravity",
+                resolved_by="Antigravity", resolved_at="2026-12-14T13:20:23Z", resolution="x",
+                candidate_sha="e" * 40, reviewed_sha="e" * 40, candidate_generation="g1", merge_sha="f" * 40,
+            ),
+        )
+
+        def entry(prev, curr, **overrides):
+            return {
+                **dict(at="2026-12-23T18:03:33Z", by="Supervisor", seat="reviewer",
+                       previous=prev, current=curr, cause="quota", candidate_sha=sha),
+                **overrides,
+            }
+
+        owner_hop = entry("Codex2", "Antigravity2", seat="owner")
+        hop1 = entry("Antigravity", "Claude", at="2026-12-23T18:03:33Z")
+        hop2 = entry("Claude", "Claude2", at="2026-12-24T04:24:26Z")
+
+        # Valid 2-hop chain with leading or interleaved owner record.
+        for label, chain in (("leading_owner", [owner_hop, hop1, hop2]),
+                             ("interleaved_owner", [hop1, owner_hop, hop2])):
+            with self.subTest(valid=label):
+                candidate = {**card, "seat_fallbacks": chain}
+                self.assertFalse(review_allows_current_merge(candidate))
+                self.assertTrue(review_allows_current_merge(candidate, allow_reviewer_seat_chain=True))
+                identity = merged_acceptance_resume_identity(candidate)
+                self.assertIsNotNone(identity)
+                self.assertEqual((identity["owner"], identity["reviewer"]), ("Antigravity2", "Claude2"))
+                self.assertIsNone(development_receipt({**candidate, "status": "acceptance"}))
+
+        # No historical reopen: rotated reviewer still requires valid chain.
+        no_reopen = {k: v for k, v in card.items() if k != "acceptance_review_request"}
+        self.assertIsNotNone(merged_acceptance_resume_identity({**no_reopen, "seat_fallbacks": [hop1, hop2]}))
+        self.assertIsNone(merged_acceptance_resume_identity(no_reopen))
+        self.assertIsNone(merged_acceptance_resume_identity({**no_reopen, "seat_fallbacks": [hop1]}))
+
+        # Self-review stays rejected even with a valid chain.
+        for self_owner in ("Claude2", "claude2"):
+            with self.subTest(self_owner=self_owner):
+                self_card = {**card, "owner": self_owner, "seat_fallbacks": [owner_hop, hop1, hop2]}
+                self.assertFalse(review_allows_current_merge(self_card, allow_reviewer_seat_chain=True))
+                self.assertIsNone(merged_acceptance_resume_identity(self_card))
+
+        # All 11 cases from Claude 08:42 review plus extra format/time/field negatives.
+        negatives = {
+            "no_record": None,
+            "empty": [],
+            "broken": [hop1, entry("Codex", "Claude2", at="2026-12-24T04:24:26Z")],
+            "reversed": [hop2, hop1],
+            "wrong_candidate": [hop1, {**hop2, "candidate_sha": "c" * 40}],
+            "by_worker": [hop1, {**hop2, "by": "Claude2"}],
+            "owner_seat": [hop1, {**hop2, "seat": "owner"}],
+            "missing_by": [hop1, {k: v for k, v in hop2.items() if k != "by"}],
+            "bad_time": [hop1, {**hop2, "at": "not-a-time"}],
+            "last_not_current": [hop1],
+            "malformed_str": "junk",
+            "malformed_dict": {},
+            "malformed_item_none": [None],
+            "malformed_item_str": ["junk"],
+            "before_reopen": [entry("Antigravity", "Claude", at="2026-12-14T13:00:00Z"), hop2],
+            "equal_to_reopen": [entry("Antigravity", "Claude", at="2026-12-14T13:20:23Z"), hop2],
+            "time_out_of_order": [entry("Antigravity", "Claude", at="2026-12-24T05:00:00Z"), hop2],
+            "naive_time": [hop1, {**hop2, "at": "2026-12-24T04:24:26"}],
+            "unknown_seat": [hop1, {**hop2, "seat": "admin"}],
+            "empty_seat": [hop1, {**hop2, "seat": ""}],
+            "missing_seat": [hop1, {k: v for k, v in hop2.items() if k != "seat"}],
+            "missing_previous": [hop1, {k: v for k, v in hop2.items() if k != "previous"}],
+            "missing_current": [hop1, {k: v for k, v in hop2.items() if k != "current"}],
+            "missing_candidate_sha": [hop1, {k: v for k, v in hop2.items() if k != "candidate_sha"}],
+            "missing_at": [hop1, {k: v for k, v in hop2.items() if k != "at"}],
+            "self_loop": [hop1, entry("Claude", "Claude", at="2026-12-24T04:00:00Z"), hop2],
+            "empty_cause": [hop1, {**hop2, "cause": "   "}],
+            "only_owner_hop": [owner_hop],
+        }
+        for label, chain in negatives.items():
+            with self.subTest(negative=label):
+                test_card = dict(card)
+                if chain is not None:
+                    test_card["seat_fallbacks"] = chain
+                self.assertFalse(review_allows_current_merge(test_card, allow_reviewer_seat_chain=True))
+                self.assertIsNone(merged_acceptance_resume_identity(test_card))
 
     def test_legacy_record_without_handoff_uses_current_reviewer_only(self):
         legacy = {k: v for k, v in self.source.items() if k != "candidate_review_handoff"}
@@ -314,10 +431,10 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
             **legacy,
             "status": "blocked",
             "reviewer": "Replacement",
-            "seat_fallbacks": [dict(seat="reviewer", previous="Checker", current="Replacement",
-                                    cause="quota", candidate_sha=legacy["candidate_sha"])],
+            "seat_fallbacks": [self.seat_fallback("Checker", "Replacement", at="2026-12-24T05:00:00Z")],
         }
         self.assertFalse(review_allows_current_merge(rotated_legacy))
+        self.assertFalse(review_allows_current_merge(rotated_legacy, allow_reviewer_seat_chain=True))
         self.assertIsNone(merged_acceptance_resume_identity(rotated_legacy))
 
     def test_reopen_that_is_current_incomplete_or_foreign_is_rejected_by_both_callers(self):
@@ -453,9 +570,48 @@ class ReopenedPrerequisiteCommandTests(DispatchEnvironmentIsolation, unittest.Te
         task_a = next(t for t in board["tasks"] if t["id"] == "A")
         self.assertEqual(task_a["status"], "blocked")
         self.assertEqual(task_a["acceptance_review_request"]["merge_sha"], rejected)
-        task_a["owner"] = "Antigravity2"
-        task_a["reviewer"] = "Codex2"
+        reopened_at = parse_timestamp(task_a["acceptance_review_request"]["resolved_at"])
+        self.assertIsNotNone(reopened_at)
+        hop1_at = (reopened_at + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+        hop2_at = (reopened_at + timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
+        sha = task_a["candidate_sha"]
+
+        # Without seat_fallbacks, rotating reviewer must fail closed.
+        no_chain_board = json.loads(self.path.read_text())
+        no_chain_task = next(t for t in no_chain_board["tasks"] if t["id"] == "A")
+        no_chain_task["owner"] = "Antigravity2"
+        no_chain_task["reviewer"] = "Codex2"
+        self.path.write_text(json.dumps(no_chain_board))
+        self.assertIsNone(merged_acceptance_resume_identity(self.task("A")))
+
+        # With non-Supervisor seat_fallbacks, rotating reviewer must still fail closed.
+        bad_chain = [
+            dict(at=hop1_at, by="Codex2", seat="reviewer", previous="Codex",
+                 current="Claude", cause="quota", candidate_sha=sha),
+            dict(at=hop2_at, by="Supervisor", seat="reviewer", previous="Claude",
+                 current="Codex2", cause="quota", candidate_sha=sha),
+        ]
+        bad_board = json.loads(self.path.read_text())
+        bad_task = next(t for t in bad_board["tasks"] if t["id"] == "A")
+        bad_task["seat_fallbacks"] = bad_chain
+        self.path.write_text(json.dumps(bad_board))
+        self.assertIsNone(merged_acceptance_resume_identity(self.task("A")))
+
+        # Valid 2-hop Supervisor-recorded chain with interleaved owner record.
+        valid_chain = [
+            dict(at=hop1_at, by="Supervisor", seat="reviewer", previous="Codex",
+                 current="Claude", cause="quota", candidate_sha=sha),
+            dict(at=hop1_at, by="Supervisor", seat="owner", previous="Claude2",
+                 current="Antigravity2", cause="quota", candidate_sha=sha),
+            dict(at=hop2_at, by="Supervisor", seat="reviewer", previous="Claude",
+                 current="Codex2", cause="quota", candidate_sha=sha),
+        ]
         self.path.write_text(json.dumps(board))
+        self.run_ok(
+            "Supervisor", "assign", "A", "Antigravity2", "Codex2",
+            TASK_METADATA_JSON=json.dumps({"seat_fallbacks": valid_chain}),
+        )
+        board = json.loads(self.path.read_text())
 
         before = self.task("A")
         identity = merged_acceptance_resume_identity(before)
@@ -495,7 +651,7 @@ class ReopenedPrerequisiteCommandTests(DispatchEnvironmentIsolation, unittest.Te
         self.assertEqual(after["merge_sha"], merge)
         for key in ("owner", "reviewer", "candidate_sha", "candidate_generation", "candidate_branch",
                     "reviewed_sha", "ci_sha", "ci_status", "merge_sha",
-                    "candidate_review_handoff", "acceptance_review_request"):
+                    "candidate_review_handoff", "acceptance_review_request", "seat_fallbacks"):
             self.assertEqual(after[key], before[key])
         self.assertEqual(after["required_acceptance"], ["operational_acceptance_sha", "windows"])
         self.assertFalse(after.get("acceptance_evidence"))

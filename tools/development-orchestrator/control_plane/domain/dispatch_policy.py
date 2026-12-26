@@ -240,33 +240,109 @@ def _candidate_review_authority(task: Mapping[str, Any]) -> str | None:
     return handoff["reviewer"]
 
 
-def review_allows_current_merge(task: Mapping[str, Any]) -> bool:
+def _parse_aware_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        return None
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return result if result.tzinfo is not None else None
+
+
+def _verified_reviewer_seat_chain(
+    task: Mapping[str, Any],
+    from_reviewer: str,
+    to_reviewer: str,
+    *,
+    after: datetime | None = None,
+) -> bool:
+    """Require an unbroken Supervisor-recorded reviewer chain for the current candidate."""
+    records = task.get("seat_fallbacks")
+    candidate_sha = task.get("candidate_sha")
+    if (
+        not isinstance(records, list) or not records
+        or not isinstance(candidate_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)
+    ):
+        return False
+    expected = from_reviewer
+    last_at: datetime | None = None
+    reviewer_hops = 0
+    for entry in records:
+        if not isinstance(entry, Mapping):
+            return False
+        seat = entry.get("seat")
+        if not isinstance(seat, str) or not seat.strip() or seat != seat.strip():
+            return False
+        if seat == "owner":
+            continue
+        if seat != "reviewer":
+            return False
+        if entry.get("by") != "Supervisor" or entry.get("candidate_sha") != candidate_sha:
+            return False
+        prev_agent, curr_agent = entry.get("previous"), entry.get("current")
+        if (
+            not isinstance(prev_agent, str) or not prev_agent.strip() or prev_agent != prev_agent.strip()
+            or not isinstance(curr_agent, str) or not curr_agent.strip() or curr_agent != curr_agent.strip()
+            or prev_agent != expected or curr_agent == prev_agent
+        ):
+            return False
+        if "cause" in entry and (not isinstance(entry["cause"], str) or not entry["cause"].strip()):
+            return False
+        recorded_at = _parse_aware_timestamp(entry.get("at"))
+        if recorded_at is None:
+            return False
+        if after is not None and recorded_at <= after:
+            return False
+        if last_at is not None and recorded_at < last_at:
+            return False
+        expected = curr_agent
+        last_at = recorded_at
+        reviewer_hops += 1
+    return reviewer_hops > 0 and expected == to_reviewer
+
+
+def review_allows_current_merge(
+    task: Mapping[str, Any], *, allow_reviewer_seat_chain: bool = False
+) -> bool:
     """A reopened source stays rejected; only a later independent merge clears it.
 
     Shared by development receipts and merged-acceptance resume. Callers still
-    verify the current candidate's review, CI and merge themselves.
+    verify the current candidate's review, CI and merge themselves. When
+    ``allow_reviewer_seat_chain`` is enabled (merged-acceptance resume only), a
+    current reviewer that differs from the handoff reviewer must additionally be
+    linked by an unbroken Supervisor-recorded reviewer chain for this candidate.
     """
-    request = task.get("acceptance_review_request")
-    if request is None:
-        return True
-    if not isinstance(request, Mapping):
-        return False
-    if request.get("state") == "declined":
-        return True
     reviewer = _candidate_review_authority(task)
-    return (
-        reviewer is not None
-        and request.get("state") == "reopened"
-        and request.get("task_id") == task.get("id")
-        and request.get("reviewer") == request.get("resolved_by") == reviewer
-        and parse_timestamp(request.get("resolved_at")) is not None
-        and all(isinstance(request.get(k), str) and request[k].strip()
-                for k in ("request_id", "resolution", "candidate_generation"))
-        and all(isinstance(request.get(k), str) and re.fullmatch("[0-9a-f]{40}", request[k])
-                for k in ("candidate_sha", "merge_sha"))
-        and request["candidate_sha"] == request.get("reviewed_sha")
-        and all(request[k] != task.get(k) for k in ("candidate_sha", "candidate_generation", "merge_sha"))
-    )
+    if reviewer is None:
+        return False
+    request = task.get("acceptance_review_request")
+    reopened_at: datetime | None = None
+    if request is not None:
+        if not isinstance(request, Mapping):
+            return False
+        if request.get("state") != "declined":
+            reopened_at = parse_timestamp(request.get("resolved_at"))
+            if not (
+                request.get("state") == "reopened"
+                and request.get("task_id") == task.get("id")
+                and request.get("reviewer") == request.get("resolved_by") == reviewer
+                and reopened_at is not None
+                and all(isinstance(request.get(k), str) and request[k].strip()
+                        for k in ("request_id", "resolution", "candidate_generation"))
+                and all(isinstance(request.get(k), str) and re.fullmatch("[0-9a-f]{40}", request[k])
+                        for k in ("candidate_sha", "merge_sha"))
+                and request["candidate_sha"] == request.get("reviewed_sha")
+                and all(request[k] != task.get(k) for k in ("candidate_sha", "candidate_generation", "merge_sha"))
+            ):
+                return False
+    if reviewer != task.get("reviewer"):
+        if not allow_reviewer_seat_chain:
+            return False
+        return _verified_reviewer_seat_chain(
+            task, from_reviewer=reviewer, to_reviewer=task["reviewer"], after=reopened_at
+        )
+    return True
 
 
 def task_index(tasks: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...]) -> dict[str, TaskRecord]:
