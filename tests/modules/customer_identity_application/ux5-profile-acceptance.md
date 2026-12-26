@@ -29,13 +29,33 @@ node --test --test-name-pattern='UC-01-C|restricted handling' apps/admin/tests/p
 npm run build --prefix apps/admin && PROFILE_SCREENSHOTS=<目錄> node --test apps/admin/tests/profile-layout.test.mjs   # F3，限可開瀏覽器的環境
 ```
 
+## 本人驗證依據退修對照
+
+缺陷出現在 `504b497e` 及更早版本。共用電話或信箱的疑似重複案，在覆核人要求補件後，`identity_evidence_required` 變成 `false`，抽屜把系統引用的註冊驗證紀錄列為「本人驗證依據」。原因是舊的 `contact_hint_only` 以 `reason_code` 判斷案件來源，而要求補件會改寫這個欄位。
+
+| 修正 | 位置 | `504b497e` 的結果 | 修正版的證據 |
+| --- | --- | --- | --- |
+| 有沒有本人驗證依據，只看人員的提案紀錄。`contact_hint_only` 已移除 | [domain.py](../../../apps/api/src/modules/customer_identity_application/domain.py) `MergeCase.identity_evidence_required`，核准命令與 GET 共用 | 要求補件後為 `false` | `d_e01_asking_for_evidence_does_not_turn_the_hint_into_evidence`（網站與人員建檔，覆核人有無附件，共四種）；PG `a_stored_request_for_evidence_leaves_the_sign_up_proof_a_hint` |
+| 帳號註冊或連結時的驗證紀錄不能送作依據，回 422 `sign_up_proof_not_evidence`。兩邊帳號與已併入主檔都適用 | [repository.py](../../../apps/api/src/modules/customer_identity_application/repository.py) `StoreState.sign_up_proofs`，[service.py](../../../apps/api/src/modules/customer_identity_application/service.py) `propose_customer_merge` | 送回同一筆線索即可進入覆核 | 同上兩案，以及 `d_e01_a_sign_up_proof_does_not_open_the_way_on_the_first_case` |
+| 抽屜只列人員送出的依據，沒有就顯示「尚未提供」 | [MergeReview.tsx](../../../apps/admin/src/features/customer_identity_application/MergeReview.tsx) `identityEvidence` | 要求補件後列出註冊驗證紀錄的編號 | 畫面「UC-01-D」：要求補件前後、送回線索被拒、合法補入後，以及兼具兩種角色的提出人看不到判定按鈕 |
+| 連結帳號時發現已屬另一客戶，由操作人送出的驗證紀錄改記為提案，原本可送覆核的行為不變 | `service.py` `link_external_identity` | 沒有提案紀錄 | `d_n01_a_verified_account_of_another_customer_is_submitted_evidence` |
+
+合法補入後，提出人自行核准仍回 403 `maker_checker_violation`，須由另一人核准。同一組新案例在 `504b497e` 的匯出目錄執行，後端 7 案與畫面 1 案全部失敗，修正版全部通過。
+
+PG 案例原本拿另一客戶的註冊驗證紀錄當依據，已改用獨立的證據檔。
+
+```bash
+python -m pytest -q -p no:cacheprovider tests/modules/customer_identity_application -k "asking_for_evidence or sign_up_proof or verified_account_of"
+node --test --test-name-pattern='UC-01-D' apps/admin/tests/profile-review.test.mjs
+```
+
 ## 第二輪退修對照（N1–N4）
 
 獨審 `7b637e399b290dc8271e38c4df8c9822657914e6` 確認 F1–F4 已消除，另退回 4 項並請一併判斷 1 項。修正在 `63849d703a0f402e223e125695ac1db8ac75613a`；其中 N2 原可寫明依據後重新核對同版，`e079ba40` 依 Supervisor 裁定改為只能由新版解除。新案例先放進 `7b637e39` 的獨立匯出目錄執行，確認因缺陷失敗，再於修正版執行。
 
 | 項目 | 修正位置與做法 | `7b637e39` 的結果 | 修正版的證據 |
 | --- | --- | --- | --- |
-| N1 一個人就能合併只有電話相同的客戶 | [service.py](../../../apps/api/src/modules/customer_identity_application/service.py) `decide_customer_merge`：只有聯絡資料提示的案件一律不得核准，覆核人自附的檔案不算。須由另一人先補入依據。命令、GET 的 `identity_evidence_required` 與畫面同用 `MergeCase.contact_hint_only` | 覆核人自附任一檔案即 200 `applied` | `d_e01_an_approval_needs_identity_evidence`（網站與人員建檔兩種，含第三位客戶的附件）；PG `a_shared_contact_needs_evidence_from_someone_other_than_the_reviewer`；畫面 15 |
+| N1 一個人就能合併只有電話相同的客戶 | [service.py](../../../apps/api/src/modules/customer_identity_application/service.py) `decide_customer_merge`：只有聯絡資料提示的案件一律不得核准，覆核人自附的檔案不算。須由另一人先補入依據。命令、GET 的 `identity_evidence_required` 與畫面同用一個判斷，現為 `MergeCase.identity_evidence_required` | 覆核人自附任一檔案即 200 `applied` | `d_e01_an_approval_needs_identity_evidence`（網站與人員建檔兩種，含第三位客戶的附件）；PG `a_shared_contact_needs_evidence_from_someone_other_than_the_reviewer`；畫面 15 |
 | N2 取消申辦使疑點消失 | [repository.py](../../../apps/api/src/modules/customer_identity_application/repository.py) `StoreState.open_doubts`：取消只停止向客戶追蹤。未獲答覆的疑點仍使本版不可承接，狀態為 `doubt_unresolved` 並留在我的工作。**只有客戶送新版並完成核對才解除**，承辦可再提更正要求 | 收件回到 `checked`，新申辦契約成立 | `c_e02_a_cancelled_application_does_not_clear_the_doubt_for_the_next_one`（以正式 seed 命令走到公司承接）、`c_e02_the_open_question_leaves_the_effective_contract_alone`、`a_n01_later_doubt_about_a_checked_version_becomes_a_correction`；PG `a_question_left_by_a_cancelled_application_is_persistent_until_it_is_answered`；畫面 12、13 |
 | N3 舊版衝突卡住新版 | `service.py` `_keep_conflict`：衝突綁定它實際牴觸的版本，也就是該事件首次送達的版本，以及內容不符的宣稱版本。只有牴觸最新版才暫停。原件照樣保留 | 記成 `kept_version=2`，v2 不能核對 | `a_e01_a_late_conflict_about_an_old_version_does_not_hold_the_new_one`（同事件、同版本，v2 未核對、已核對，共四種）、`a_e01_a_conflict_belongs_to_the_version_it_contradicts`；PG `a_late_conflict_is_stored_with_the_version_it_contradicts`；畫面 14 |
 | N4 補入依據的說明沒有保存 | [domain.py](../../../apps/api/src/modules/customer_identity_application/domain.py) `MergeStatement`：每人的理由、依據與時間只追加，GET 的 `statements` 可讀。**同查發現覆核理由與說明也沒有保存，已一併修正。** 沒有新依據的另一段說明回 409，不會默默丟棄 | GET 與狀態都沒有這段文字 | `d_n01_every_reason_stays_readable_with_its_author_and_evidence`；PG 同 N1；畫面 15 |
@@ -167,7 +187,7 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 | C 5 結案或說明不接受 | 缺（G11） | 接受新版時結案；不接受須指定項目與理由，要求維持未結 | `c_n01_accepting_the_corrected_version_closes_the_request` |
 | C-E01 只回覆訊息 | 缺（G13、G14） | 列出要求後的客服案件，可在原要求補充說明 | `c_e01_*` 四案、畫面 11 |
 | C-E02 取消本次申辦 | 需修改（G15、G16） | 沒有其他進行中申辦時停止更正；未釐清的疑點仍阻擋新承接，直到新版完成核對；取消原因與對客回覆可查 | `c_e02_*`、畫面 12、13 |
-| D 1 至 3 提示、比對與判定 | 需修改（G20） | 只有聯絡資料相同時，須由覆核人以外的人員先補入本人驗證依據 | `d_e01_an_approval_needs_identity_evidence`、畫面 15 |
+| D 1 至 3 提示、比對與判定 | 需修改（G20） | 只有聯絡資料相同時，須由覆核人以外的人員先補入本人驗證依據 | `d_e01_an_approval_needs_identity_evidence`、`d_e01_asking_for_evidence_does_not_turn_the_hint_into_evidence`、畫面 15 |
 | D 4 獨立覆核 | 需修改（G17、G22） | 補入依據的人也不能核准；每人的理由與依據留存可查；列出契約、款項、權益、申辦與授權影響 | `d_n01_the_person_who_added_evidence_cannot_approve_the_pair`、`d_e02_the_review_shows_what_the_merge_affects`、`d_n01_every_reason_stays_readable_*` |
 | D 5 關聯後回原核對 | 需修改（G18、G24） | 新收件歸保留客戶，兩邊契約都看得到，舊編號與原件不改寫 | `d_n01_later_submissions_reach_the_surviving_customer`、`d_e02_the_merged_contract_stays_visible_on_the_surviving_customer` |
 | D-E01 身分待釐清 | 需修改（G21） | 原案顯示待釐清並停止新申辦與核對結論 | `d_e01_the_identity_waits_for_the_new_evidence` |
@@ -206,31 +226,35 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 
 ## 驗證
 
-下表是前一候選 `419cc219f46bbe4fc47be259e41d5a01f2fa107b` 的本機結果，已合併 `origin/dev` 的 `5c92bb0d`。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。候選只在其後改了本文件，hosted 結果記在 [PR 558](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/558)。
+下表是 `d255d794612768272014723445d137a3db9ae6a7` 的本機結果，已合併 `origin/dev` 的 `3bd10f83`，其後只改本文件。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。**這一版不是候選**：契約缺一個欄位，見下方說明，也還沒有 hosted CI 結果。
 
 ```bash
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
 python -m pytest -q -p no:cacheprovider tests/modules/customer_identity_application
-python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py qa/test_ux_v4_profile.py qa/test_ux_v5_decision.py
+python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py qa/test_ux_v4_profile.py qa/test_ux_v4_aml.py
+python -m pytest -q -p no:cacheprovider tests/modules/aml_cft
 node --test apps/admin/tests/profile-review.test.mjs
 node --test tests/modules/customer_identity_application/ux5-*.test.mjs
 ```
 
 | 範圍 | 通過 | 失敗 | 略過 |
 | --- | ---: | ---: | ---: |
-| M01 模組全套，含 PostgreSQL | 287 | 0 | 0 |
-| `qa` 的 v5 profile、v4 profile 與本次合入的 v5 decision | 71 | 0 | 0 |
-| `profile-review.test.mjs` | 17 | 0 | 0 |
+| M01 模組全套，含 PostgreSQL | 300 | 0 | 0 |
+| `qa` 的 v5 profile、v4 profile、v4 AML | 21 | 1 | 0 |
+| M04 AML 模組全套 | 178 | 0 | 0 |
+| `profile-review.test.mjs` | 23 | 0 | 0 |
 | M01 的 Node 案例 | 81 | 0 | 0 |
 
-契約、契約產生器一致性、SQL 語法與 TypeScript 建置檢查都通過。`qa` 全套、其他模組與瀏覽器案例未在本機執行，由 hosted CI 核對。
+TypeScript 建置檢查、契約驗證、契約產生器一致性、文件與 SQL 語法檢查都通過。
+
+**唯一的失敗是契約缺口**：`qa/test_ux_v5_profile.py` 的 `one_registration_from_transfer_problem_to_checked_profile`，360 回應多了契約沒有的 `specialist_handling`。`api/build_contracts.py` 的 `Customer360` 須新增這個布林欄位，再由產生器更新 `api/openapi.yaml` 與 `mocks/fixtures.json`。三檔目前由 UX5-SUBSCRIPTION 修改中，等它釋放後才寫入。寫入並重跑全部檢查之前不交審。
 
 ## 採用的假設
 
 以下規格未定，採較保守的做法，請審查：
 
 - **核對結論由 `cms_operator` 或 `kyc_reviewer` 作成。** 這不取代 M03 的 KYC 決定。是否須第二人覆核，畫面標示待核定。
-- **「本人驗證依據」** 指系統提示以外、由覆核人以外的人員補入的證據編號。系統只確認檔案存在，不判斷它屬於哪位客戶，由覆核人核對。哪些文件合格待法遵核定。
+- **「本人驗證依據」** 指系統提示以外、由覆核人以外的人員補入的證據編號。帳號註冊時的驗證紀錄不算。其他檔案系統只確認存在，不判斷它屬於哪位客戶，由覆核人核對。哪些文件合格待法遵核定。
 - **首次送件也須核對。** 進行中的申辦只要客戶有網站收件，最新版未核對就不能承接，不限於改版。
 - **權責單位已回覆但不是核准，就顯示限制處理中。** 包含待處理、拒絕與逾期，申辦撤回或被拒絕後不再顯示。尚未回覆時不顯示。這是審查人依設計與現有契約採用的假設，畫面不說明原因。
 - **核對新版後恢復適用既有 KYC 決定。** M01 只解除自己的暫停，不代替 M03 重評；M03 要求更新時仍須重做。改版後是否一律重做 KYC 待法遵核定，完成核對的確認視窗已寫明此影響。
