@@ -492,17 +492,7 @@ class ContractsEntitlementsService:
                 "customer_signature_id": application.customer_signature_id,
                 "kyc_status": kyc.decision if kyc and kyc.decision in {"approved", "rejected", "refresh_required"} else "pending",
                 "kyc_submission_id": kyc.submission_id if kyc else None,
-                "suitability_status": (
-                    "pending"
-                    if suitability is None
-                    else "not_suitable"
-                    if suitability.state == "not_suitable" or suitability.denied_services
-                    else "pending"
-                    if suitability.unassessed_services or suitability.reassessment_due_services
-                    else suitability.state
-                    if suitability.state in {"pending", "suitable", "conditional"}
-                    else "pending"
-                ),
+                "suitability_status": suitability.acceptance_status() if suitability else "pending",
                 "suitability_assessment_id": suitability.assessment_id if suitability else None,
                 "business_clearance": "pending" if clearance is None else
                                       "expired" if clearance.expires_at and clearance.expires_at <= now else clearance.decision,

@@ -173,6 +173,14 @@ class SuitabilityStatus:
             and not self.reassessment_due_services
         )
 
+    def acceptance_status(self) -> str:
+        """Application-level status matching ``ready_for_acceptance`` for the S04.2 decision sheet."""
+        if self.state == "not_suitable" or self.denied_services:
+            return "not_suitable"
+        if self.unassessed_services or self.reassessment_due_services:
+            return "pending"
+        return self.state if self.state in {"pending", "suitable", "conditional"} else "pending"
+
 
 @dataclass(frozen=True)
 class ClearanceStatus:

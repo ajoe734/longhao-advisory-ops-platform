@@ -3,9 +3,6 @@
 Business state only changes through HTTP requests and the background worker. The store is read, never
 written. The customer answers, model catalog, company approval and identities are synthetic sources.
 UX5-UC-03-A-N01 and A-E02 are already covered, see the table in ux5-matching-subflow-behavior.md.
-
-A ``product_gap`` test states what the design requires and fails today. Only ``SpecGap`` counts as that
-gap, so a broken setup or an unexpected pass fails the suite.
 """
 from collections import Counter
 from dataclasses import replace
@@ -27,19 +24,6 @@ from qa.test_ux_v4_subscriptions import APPLICATIONS, model_checkout, platform, 
 RESEARCH = "RESEARCH_ACCESS"
 HIGH_RISK = "leveraged_fx"  # The synthetic questionnaire rule only denies this kind of service.
 RECORDED = "portfolio_matching.action_recorded"
-
-
-class SpecGap(AssertionError):
-    """The product does not yet do what the design requires."""
-
-
-def product_gap(number, reason):
-    return pytest.mark.xfail(strict=True, raises=SpecGap, reason=f"{number} {reason}")
-
-
-def required(met, actual):
-    if not met:
-        raise SpecGap(actual)
 
 
 class Desk:
@@ -524,7 +508,7 @@ def test_b_n01_gap_a_disputed_no_match_can_be_clarified(desk):
     first = no_match(desk)
     response = desk.command({"action": "request_clarification"})
     assert desk.staff()["evaluation_version"] == first["evaluation_version"]
-    required(response.status_code == 200, response.json().get("code"))
+    assert response.status_code == 200, response.json().get("code")
 
 
 def recorded(desk, action, view, **extra):
@@ -736,7 +720,7 @@ def test_b_e02_gap_a_source_timeout_is_reported_as_unavailable(desk, monkeypatch
 
     monkeypatch.setattr(desk.inputs, "read", timeout)
     response = TestClient(desk.client.app, raise_server_exceptions=False).get(desk.path, headers=auth(REVIEWER))
-    required(response.status_code == 503, response.status_code)
+    assert response.status_code == 503, response.status_code
 
 
 def test_b_e02_a_no_match_caused_by_a_failed_sync_leaves_the_denominator(desk):
@@ -1065,7 +1049,7 @@ def test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again(desk):
     desk.assess([RESEARCH])
     desk.recheck()
     services = desk.services()
-    required(set(services.values()) == {"active"}, services)
+    assert set(services.values()) == {"active"}, services
 
 
 def test_c_e01_gap_the_member_is_told_when_the_profile_is_overdue(subscribable):

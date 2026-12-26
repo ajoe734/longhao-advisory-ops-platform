@@ -245,12 +245,22 @@ def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[di
 
     An assessment of other services decides nothing here. Nor does a combined denial that the rule ties to
     other services, though it did assess these. A denial it cannot tie to a service covers every service it
-    assessed.
+    assessed. Assessments recorded before the latest customer signature after a revision are ignored,
+    matching ``M01EventConsumer._assessed_before_revision``.
     """
     sold = {row["service_code"].strip().lower() for row in application.service_selections}
+    signed = _read(world, "M01", lambda state: [
+        row.applied_at for row in state.inbox.values()
+        if (row.tenant_id, row.event_type, row.aggregate_id) == (world.tenant_id, "application.customer_signed", application.id)
+        and row.result_code == "customer_signature_applied"
+    ]) or []
+    if application.state == "draft" and signed:
+        return {}, set(sold)
+    cutoff = max(signed) if len(signed) > 1 else None
     assessments = _read(world, "M03", lambda state: sorted(
         (row for (tenant, _), row in state.assessments.items()
-         if tenant == world.tenant_id and row.application_id == application.id),
+         if tenant == world.tenant_id and row.application_id == application.id
+         and (cutoff is None or (row.assessed_at or row.created_at) >= cutoff)),
         key=lambda row: row.version,
     ))
     decided, unassessed = {}, set(sold)

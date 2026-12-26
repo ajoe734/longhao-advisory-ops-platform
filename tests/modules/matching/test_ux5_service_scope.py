@@ -20,7 +20,7 @@ from longhao_platform.synthetic_seed import TAX_CODE, TAX_MAPPING_VERSION, iso
 from longhao_platform.synthetic_world import existing_world
 from qa.test_ux_v4_compliance import CompanyAuthorityFixture
 from qa.test_ux_v4_matching import TwoTenantAuthenticator
-from tests.modules.matching.test_ux5_matching_subflow_behavior import HIGH_RISK, RESEARCH, Desk, required
+from tests.modules.matching.test_ux5_matching_subflow_behavior import HIGH_RISK, RESEARCH, Desk
 
 
 BOTH = [RESEARCH, HIGH_RISK]
@@ -268,7 +268,7 @@ def test_n1_company_acceptance_refuses_while_a_service_is_due_for_reassessment(o
         due = [code for code in BOTH if code not in reassessed]
         assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "pending"
         before, response = desk.records(), desk.accept()
-        required(response.status == 422, (response.status, response.body.get("state")))
+        assert response.status == 422, (response.status, response.body.get("state"))
         assert response.body["code"] == "gate_not_satisfied" and desk.records() == before
         assert all(code in response.body["detail"] for code in due), response.body["detail"]
         desk.assess(due)
@@ -280,10 +280,77 @@ def test_n1_company_acceptance_refuses_while_a_service_is_due_for_reassessment(o
 def test_u1_the_refusal_names_the_service_that_was_never_assessed(onboarding, monkeypatch):
     def steps(desk):
         refusal = str(desk.refuse())
-        required(HIGH_RISK in refusal and RESEARCH not in refusal, refusal)
+        assert HIGH_RISK in refusal and RESEARCH not in refusal, refusal
         desk.assess([HIGH_RISK])
 
     accept_after(onboarding, monkeypatch, steps, assessed=[RESEARCH])
+
+
+def test_pre_revision_assessments_do_not_revive_after_application_revision(onboarding, monkeypatch):
+    """After a two-service application is revised and re-signed, assessing one service never revives the other's old assessment."""
+    def steps(desk):
+        from datetime import timedelta as _td
+        from longhao_platform.synthetic_projections import project_revision_to_m02, project_suitability_gate
+        from modules.customer_identity_application.repository import ReceivedEvent
+
+        app_id = desk.active["application_id"]
+        pre_time = desk.now - _td(minutes=10)
+        resign_time = desk.now + _td(minutes=5)
+
+        def mark_pre_and_resign(state):
+            state.inbox[(desk.world.tenant_id, "M01", "M02", f"pre-sig-{app_id}")] = ReceivedEvent(
+                aggregate_type="application", schema_version="1.0.0", tenant_id=desk.world.tenant_id,
+                consumer="M01", producer="M02", event_id=f"pre-sig-{app_id}",
+                event_type="application.customer_signed", payload_sha256="0" * 64,
+                aggregate_id=app_id, aggregate_version=1, sequence_no=990,
+                status="applied", result_code="customer_signature_applied", applied_at=pre_time,
+            )
+            state.inbox[(desk.world.tenant_id, "M01", "M02", f"new-sig-{app_id}")] = ReceivedEvent(
+                aggregate_type="application", schema_version="1.0.0", tenant_id=desk.world.tenant_id,
+                consumer="M01", producer="M02", event_id=f"new-sig-{app_id}",
+                event_type="application.customer_signed", payload_sha256="1" * 64,
+                aggregate_id=app_id, aggregate_version=2, sequence_no=991,
+                status="applied", result_code="customer_signature_applied", applied_at=resign_time,
+            )
+
+        desk.world.modules["M01"].repository.atomic(mark_pre_and_resign)
+        desk.world.modules["M03"].repository.atomic(lambda st: [
+            setattr(row, "assessed_at", pre_time) for (t, _), row in st.assessments.items()
+            if t == desk.world.tenant_id and row.application_id == app_id
+        ])
+        project_revision_to_m02(desk.world, {"payload": {"application_id": app_id}})
+
+        desk.assess([RESEARCH])
+        # Stamp the post-revision assessment and mirror M01's acceptance of that assessment_id.
+        desk.world.modules["M03"].repository.atomic(lambda st: setattr(
+            st.assessments[(desk.world.tenant_id, desk.assessment)], "assessed_at", resign_time + _td(minutes=1),
+        ))
+        desk.world.modules["M01"].repository.atomic(lambda st: setattr(
+            st.applications[(desk.world.tenant_id, app_id)], "suitability_assessment_id", desk.assessment,
+        ))
+        project_suitability_gate(desk.world, {"payload": {
+            "application_id": app_id, "assessment_id": desk.assessment, "state": "suitable",
+        }})
+
+        sheet = desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")
+        assert sheet["suitability_status"] == "pending", sheet
+        assert desk.gate() == "pending"
+        refusal = desk.refuse()
+        assert HIGH_RISK in refusal["detail"] and RESEARCH not in refusal["detail"], refusal["detail"]
+
+        desk.assess([HIGH_RISK])
+        desk.world.modules["M03"].repository.atomic(lambda st: setattr(
+            st.assessments[(desk.world.tenant_id, desk.assessment)], "assessed_at", resign_time + _td(minutes=2),
+        ))
+        desk.world.modules["M01"].repository.atomic(lambda st: setattr(
+            st.applications[(desk.world.tenant_id, app_id)], "suitability_assessment_id", desk.assessment,
+        ))
+        project_suitability_gate(desk.world, {"payload": {
+            "application_id": app_id, "assessment_id": desk.assessment, "state": "suitable",
+        }})
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "suitable"
+
+    accept_after(onboarding, monkeypatch, steps, assessed=BOTH)
 
 
 @pytest.mark.parametrize("services", [["another_service"], [RESEARCH]])
@@ -299,7 +366,7 @@ def test_q1_a_denial_of_one_service_leaves_the_other_one_active(desk):
     desk.recheck()
     states = desk.states()
     assert states[HIGH_RISK] == "suspended"
-    required(states[RESEARCH] == "active", states)
+    assert states[RESEARCH] == "active", states
 
 
 def test_r2_reassessing_one_service_never_lifts_the_denial_of_the_other(desk):
@@ -308,7 +375,7 @@ def test_r2_reassessing_one_service_never_lifts_the_denial_of_the_other(desk):
     desk.reassess([RESEARCH])
     states = desk.states()
     assert states[HIGH_RISK] == "suspended"
-    required(states[RESEARCH] == "active", states)
+    assert states[RESEARCH] == "active", states
     desk.reassess([HIGH_RISK])
     assert set(desk.states().values()) == {"active"}
 
@@ -326,7 +393,7 @@ def test_g16_a_service_resumes_only_once_every_other_condition_is_met(desk):
     gates.set_clearance(*subject, clearance)
     desk.recheck()
     states = desk.states()
-    required(set(states.values()) == {"active"}, states)
+    assert set(states.values()) == {"active"}, states
     assert all(desk.entitlement(code)["restriction_codes"] == [] for code in BOTH)
 
 
@@ -343,7 +410,7 @@ def test_r1_a_manual_suspension_after_the_denial_keeps_its_reason_and_is_not_lif
     before = desk.entitlement()
     assert desk.suspend().status_code == 200
     row = desk.entitlement()
-    required("synthetic_manual_hold" in row["restriction_codes"], row["restriction_codes"])
+    assert "synthetic_manual_hold" in row["restriction_codes"], row["restriction_codes"]
     assert row["version"] == before["version"] + 1 and row["last_decision_id"] != before["last_decision_id"]
     desk.reassess(BOTH)
     assert desk.states() == {RESEARCH: "suspended", HIGH_RISK: "active"}
