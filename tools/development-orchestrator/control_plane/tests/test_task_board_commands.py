@@ -520,6 +520,10 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         )
         # Missing/wrong handoff/expected/snapshot/reopen
         for bad in (
+            {"TASK_HANDOFF_FROM": ""},
+            {"TASK_HANDOFF_FROM": "Claude"},
+            {"TASK_HANDOFF_FROM": "Codex"},
+            {"TASK_HANDOFF_FROM": "Supervisor"},
             {"TASK_HANDOFF_TO": ""},
             {"TASK_HANDOFF_TO": "Codex2"},
             {"TASK_EXPECTED_OWNER": ""},
@@ -647,6 +651,147 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertEqual(reassign_log["settled_failed_evidence_request"]["request_id"], self.declined_request["request_id"])
         self.assertEqual(reassign_log["candidate_sha"], self.sha)
         self.assertEqual(reassign_log["candidate_branch"], "codex/tool")
+
+    def test_blocker_and_resume_blocked_enforce_shared_continuation_validation(self):
+        self.call("blocker", "waiting", "Codex2", actor="Codex")
+        initial = self.board()
+        state_file = Path(self.config["paths"]["state_file"])
+        approvals_file = Path(self.config["paths"]["approval_queue"])
+        old_gen = self.task()["candidate_generation"]
+
+        # Unbound resume-blocked without snapshot/handoff env is rejected.
+        self.assert_unchanged("resume-blocked", "in_progress", "Continue")
+        self.assertIsNone(self.decision())
+
+        # Unauthorized actor, worker env, wrong status, helper resume, and bad env bindings.
+        self.assert_unchanged("resume-blocked", "in_progress", "Continue", actor="Codex", **self.continue_env())
+        self.assert_unchanged(
+            "resume-blocked", "in_progress", "Continue", ORCH_RUN_ID="worker-run", **self.continue_env(),
+        )
+        self.assert_unchanged("resume-blocked", "todo", "Continue", **self.continue_env())
+        self.assert_unchanged(
+            "resume-blocked", "in_progress", "Continue", TASK_RESUME_HELPER_ID="HELPER-1", **self.continue_env(),
+        )
+        for bad in (
+            {"TASK_HANDOFF_FROM": ""},
+            {"TASK_HANDOFF_FROM": "Claude"},
+            {"TASK_HANDOFF_FROM": "Codex"},
+            {"TASK_HANDOFF_TO": ""},
+            {"TASK_HANDOFF_TO": "Codex2"},
+            {"TASK_EXPECTED_OWNER": ""},
+            {"TASK_EXPECTED_OWNER": "Codex2"},
+            {"TASK_EXPECTED_REVIEWER": ""},
+            {"TASK_EXPECTED_REVIEWER": "Codex"},
+            {"ACCEPTANCE_REVIEW_SNAPSHOT_JSON": ""},
+            {"ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps({**self.declined_snapshot, "request_id": "other"})},
+            {"TASK_REASSIGN_REOPEN": "1"},
+        ):
+            with self.subTest(bad=bad):
+                self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env(**bad))
+                self.assertIsNone(self.decision())
+
+        # Active worker leases, dispatch_pauses, pending approvals, and malformed runtime JSON.
+        for status in ("running", "retry_backoff", "suspended_approval"):
+            with self.subTest(lease_status=status):
+                state_file.write_text(json.dumps({"workers": {"live": {"task_id": "TOOL", "status": status}}}))
+                self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env())
+                self.assertIsNone(self.decision())
+        state_file.write_text(json.dumps({"workers": {}, "dispatch_pauses": [{"task_id": "TOOL", "kind": "manual"}]}))
+        self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env())
+        state_file.write_text("{broken")
+        self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env())
+        state_file.write_text(json.dumps({"workers": {"w1": {"task_id": "TOOL", "status": "completed"}}}))
+        approvals_file.write_text(json.dumps({"pending": [{"task_id": "TOOL", "status": "pending"}]}))
+        self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env())
+        approvals_file.write_text(json.dumps({"pending": [{"worker_run_id": "w1", "status": "pending"}]}))
+        self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env())
+        approvals_file.write_text("{broken")
+        self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env())
+        state_file.unlink()
+        approvals_file.unlink()
+
+        # Task holds, unrelated open blocker, malformed history, and wrong waiting_for.
+        for board_change in (
+            {"tasks": [{**initial["tasks"][0], "manual_hold": True}]},
+            {"tasks": [{**initial["tasks"][0], "operator_pause": True}]},
+            {"tasks": [{**initial["tasks"][0], "external_gate": True}]},
+            {"tasks": [{**initial["tasks"][0], "waiting_for": "Claude"}]},
+            {"tasks": [{**initial["tasks"][0], "acceptance_review_history": "bad"}]},
+            {**initial, "blockers": [*initial["blockers"], {"task_id": "TOOL", "owner": "Codex", "waiting_for": "Claude", "status": "open"}]},
+        ):
+            with self.subTest(board_change=list(board_change.keys())):
+                self.path.write_text(json.dumps({**initial, **board_change}))
+                self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env())
+        self.path.write_text(json.dumps(initial))
+
+        # Source drift (changed CI_RUN_URL) invalidates the declined ruling and rejects old snapshot.
+        self.call(
+            "reconcile-candidate", actor="Supervisor",
+            **{**self.ci, "CI_RUN_URL": "https://github.com/example/project/actions/runs/7/job/9"},
+        )
+        self.assert_unchanged("resume-blocked", "in_progress", "Continue", **self.continue_env())
+        self.assertIsNone(self.decision())
+        self.path.write_text(json.dumps(initial))
+
+        # Valid explicit blocked continuation settles history, rotates generation, resolves blocker, and records handoff.
+        self.call("resume-blocked", "in_progress", "Continue blocked fix", actor="Supervisor", **self.continue_env())
+        task = self.task()
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertNotIn("acceptance_review_request", task)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+        self.assertEqual(task["acceptance_review_history"][0]["request_id"], self.declined_request["request_id"])
+        self.assertNotEqual(task["candidate_generation"], old_gen)
+        self.assertIsNone(task["candidate_review_handoff"])
+        self.assertEqual(self.board()["blockers"][0]["status"], "resolved")
+        self.assertEqual(self.decision().target_agent, "Codex")
+        recorded = self.board()["handoffs"][-1]
+        self.assertEqual((recorded["from"], recorded["to"], recorded["message"]), ("Codex2", "Codex", "Continue blocked fix"))
+        log_lines = [json.loads(line) for line in (self.root / "ai-activity-log.jsonl").read_text().splitlines()]
+        resume_log = [entry for entry in log_lines if entry.get("type") == "blocked_task_resumed"][-1]
+        self.assertEqual(resume_log["previous_candidate_generation"], old_gen)
+        self.assertEqual(resume_log["candidate_generation"], task["candidate_generation"])
+        self.assertEqual(resume_log["settled_failed_evidence_request"]["request_id"], self.declined_request["request_id"])
+        # Replay is rejected because the task is no longer blocked.
+        self.assert_unchanged("resume-blocked", "in_progress", "Replay", **self.continue_env())
+
+    def test_owner_worker_requires_matching_generation_on_progress_and_handoff(self):
+        old_gen = self.task()["candidate_generation"]
+        self.call("reassign", "Codex", "Codex2", "Continue tool fix", actor="Supervisor", **self.continue_env())
+        new_gen = self.task()["candidate_generation"]
+        self.assertNotEqual(new_gen, old_gen)
+
+        base_worker = {
+            "ORCH_RUN_ID": "old",
+            "ORCH_DISPATCH_ROLE": "owner",
+            "ORCH_DISPATCH_AGENT": "Codex",
+            "ORCH_DISPATCH_TASK_ID": "TOOL",
+        }
+        for label, extra in (
+            ("omitted", {}),
+            ("empty", {"ORCH_DISPATCH_CANDIDATE_GENERATION": ""}),
+            ("old", {"ORCH_DISPATCH_CANDIDATE_GENERATION": old_gen}),
+        ):
+            with self.subTest(generation_case=label):
+                env = {**base_worker, **extra}
+                self.assert_unchanged("progress", "unbound worker", actor="Codex", **env)
+                self.assert_unchanged(
+                    "handoff", "Codex2", "unbound handoff", actor="Codex",
+                    CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH="codex/tool", **env,
+                )
+
+        # Valid new generation is allowed for both progress and handoff.
+        valid_env = {**base_worker, "ORCH_RUN_ID": "new", "ORCH_DISPATCH_CANDIDATE_GENERATION": new_gen}
+        self.call("progress", "bound worker progress", actor="Codex", **valid_env)
+        self.assertEqual(self.task()["next"], "bound worker progress")
+        self.git("commit", "--allow-empty", "-m", "Bound follow-up", "-m", "LLM-Agent: Codex")
+        sha2 = self.git("rev-parse", "HEAD")
+        self.call(
+            "handoff", "Codex2", "bound worker handoff", actor="Codex",
+            CANDIDATE_SHA=sha2, CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"], **valid_env,
+        )
+        self.assertEqual(self.task()["status"], "review")
+        self.assertEqual(self.task()["candidate_sha"], sha2)
 
 
 class AssignSeatRotationCommandTests(DispatchEnvironmentIsolation, unittest.TestCase):

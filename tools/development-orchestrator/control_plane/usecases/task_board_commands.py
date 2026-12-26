@@ -113,7 +113,7 @@ class TaskBoardCommandExecutor:
             for key in ("candidate_sha", "candidate_generation"):
                 if str(task.get(key) or "") != os.environ.get(f"ORCH_DISPATCH_{key.upper()}", ""):
                     raise SystemExit("Review candidate changed; discard stale attempt")
-        elif role == "owner" and "ORCH_DISPATCH_CANDIDATE_GENERATION" in os.environ:
+        elif role == "owner":
             if str(task.get("candidate_generation") or "") != os.environ.get("ORCH_DISPATCH_CANDIDATE_GENERATION", ""):
                 raise SystemExit("Engineering generation changed; discard stale attempt")
 

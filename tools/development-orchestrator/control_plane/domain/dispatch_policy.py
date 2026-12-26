@@ -218,9 +218,13 @@ def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | No
     return request
 
 
-def declined_failed_evidence_snapshot(task: Mapping[str, Any]) -> dict[str, str] | None:
+def declined_failed_evidence_snapshot(
+    task: Mapping[str, Any],
+    *,
+    allowed_statuses: tuple[str, ...] = ("in_progress",),
+) -> dict[str, str] | None:
     """Bind an explicit Supervisor engineering continuation to a declined ruling."""
-    if task.get("status") != "in_progress":
+    if task.get("status") not in allowed_statuses:
         return None
     request = task.get("acceptance_review_request")
     if not is_failed_evidence_request(request) or request.get("state") != "declined":

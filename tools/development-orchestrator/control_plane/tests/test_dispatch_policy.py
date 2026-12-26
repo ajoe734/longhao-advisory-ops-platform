@@ -71,6 +71,29 @@ class FailedEvidencePolicyTests(FailedEvidenceBoard, unittest.TestCase):
         }
         self.assertEqual(dispatch_policy.declined_failed_evidence_snapshot(task), expected)
 
+        blocked_task = {**task, "status": "blocked", "waiting_for": "Codex2"}
+        self.assertIsNone(dispatch_policy.declined_failed_evidence_snapshot(blocked_task))
+        self.assertEqual(
+            dispatch_policy.declined_failed_evidence_snapshot(blocked_task, allowed_statuses=("blocked",)),
+            expected,
+        )
+        for bad_blocked in (
+            {"status": "in_progress", "waiting_for": None},
+            {"waiting_for": None},
+            {"waiting_for": "Claude"},
+            {"acceptance_review_request": {**request, "state": "invalidated"}},
+            *({k: True} for k in dispatch_policy.FAILED_EVIDENCE_HOLD_FIELDS),
+        ):
+            with self.subTest(bad_blocked=bad_blocked):
+                self.assertIsNone(
+                    dispatch_policy.declined_failed_evidence_snapshot(
+                        {**blocked_task, **bad_blocked}, allowed_statuses=("blocked",),
+                    )
+                )
+
+        invalidated_task = {**task, "acceptance_review_request": {**request, "state": "invalidated"}}
+        self.assertIsNone(resolve_dispatch_target(invalidated_task, {"TOOL": invalidated_task}, ReadyDispatchPolicy()))
+
         for task_change in (
             {"status": "blocked"},
             {"status": "review"},

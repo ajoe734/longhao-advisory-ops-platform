@@ -294,7 +294,22 @@ class FailedEvidenceDispatchTests(FailedEvidenceDispatchBoard, unittest.TestCase
         self.assertEqual(after.pop("acceptance_review_request")["resolution"], args[-1])
         before["tasks"][0].pop("acceptance_review_request")
         self.assertEqual(after, before["tasks"][0])
-        self.call("resume-blocked", "in_progress", "Repair now authorized", actor="Supervisor")
+        from control_plane.domain.dispatch_policy import declined_failed_evidence_snapshot
+
+        self.call("resume-blocked", "in_progress", "Unbound override", actor="Supervisor", reject=True)
+        declined_snap = declined_failed_evidence_snapshot(self.task(), allowed_statuses=("blocked",))
+        self.assertIsNotNone(declined_snap)
+        self.call(
+            "resume-blocked",
+            "in_progress",
+            "Repair now authorized",
+            actor="Supervisor",
+            TASK_EXPECTED_OWNER="Codex",
+            TASK_EXPECTED_REVIEWER="Codex2",
+            TASK_HANDOFF_FROM="Codex2",
+            TASK_HANDOFF_TO="Codex",
+            ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(declined_snap),
+        )
         self.assertEqual(self.decision().target_agent, "Codex")
         self.request(reject=True)
 
@@ -485,6 +500,88 @@ class FailedEvidenceContinuationRuntimeTests(FailedEvidenceDispatchBoard, unitte
         self.assertEqual([h["request_id"] for h in history], [req1, req2])
         self.assertEqual([h["candidate_sha"] for h in history], [self.sha, sha2])
         self.assertNotEqual(history[0]["next_candidate_generation"], history[1]["next_candidate_generation"])
+
+    def test_changed_failure_ci_invalidates_declined_ruling_without_resuming_author(self):
+        self.request(actor="Supervisor")
+        ev1 = self.dispatch_env("r1")
+        req1 = self.task()["acceptance_review_request"]
+        self.call(
+            "decline-acceptance-review",
+            req1["request_id"],
+            "Initial failed evidence ruling",
+            actor="Codex2",
+            ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot),
+            **ev1,
+        )
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        old_snap = self._declined_snapshot()
+        self.assertFalse(self.dispatch())
+        events_after_decline = list(self.events())
+
+        new_url = "https://github.com/example/project/actions/runs/7/job/9"
+        changed_ci = {**self.ci, "CI_RUN_URL": new_url}
+        self.call("reconcile-candidate", actor="Supervisor", **changed_ci)
+        self.restart()
+        self.assertFalse(self.dispatch())
+        self.assertEqual(self.events(), events_after_decline)
+
+        task = self.task()
+        self.assertEqual(task["ci_run_url"], new_url)
+        self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+        self.assertEqual(task["acceptance_review_request"]["previous_state"], "declined")
+        self.assertEqual(task["acceptance_review_request"]["ci_run_url"], self.ci["CI_RUN_URL"])
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+        archived1 = task["acceptance_review_history"][0]
+        self.assertEqual(archived1["request_id"], req1["request_id"])
+        self.assertEqual(archived1["ci_run_url"], self.ci["CI_RUN_URL"])
+        self.assertEqual(archived1["invalidated_reason"], "ci_observation_changed")
+        self.assertEqual(archived1["observed_ci_run_url"], new_url)
+
+        # Replay of the changed CI observation stays idempotent and keeps 1 history entry.
+        self.call("reconcile-candidate", actor="Supervisor", **changed_ci)
+        self.restart()
+        self.assertFalse(self.dispatch())
+        self.assertEqual(self.events(), events_after_decline)
+        self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+
+        # Old snapshot/request_id cannot continue, re-request, or decline.
+        self.call("reassign", "Codex", "Codex2", "Stale snapshot", actor="Supervisor",
+                  reject=True, **self._continue_env(old_snap))
+        self.call("request-acceptance-review", "Replay old url", "receipt-old", actor="Supervisor",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), reject=True)
+        self.call("decline-acceptance-review", req1["request_id"], "Stale decline", actor="Codex2",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), reject=True)
+
+        # New evidence at /runs/7/job/9 can be requested and independently reviewed.
+        new_req_snapshot = {**self.snapshot, "ci_run_url": new_url}
+        self.call("request-acceptance-review", "Review new failed job", "receipt-9", actor="Supervisor",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(new_req_snapshot))
+        self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+        ev2 = self.dispatch_env("r2")
+        req2 = self.task()["acceptance_review_request"]
+        self.assertNotEqual(req2["request_id"], req1["request_id"])
+        self.call("decline-acceptance-review", req1["request_id"], "Wrong id", actor="Codex2",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), reject=True, **ev2)
+        self.call("decline-acceptance-review", req2["request_id"], "Second failed evidence ruling",
+                  actor="Codex2", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(new_req_snapshot), **ev2)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.assertFalse(self.dispatch())
+
+        # Old declined snapshot still rejected; explicit continuation with new snapshot succeeds.
+        self.call("reassign", "Codex", "Codex2", "Old ruling snapshot", actor="Supervisor",
+                  reject=True, **self._continue_env(old_snap))
+        new_declined_snap = self._declined_snapshot()
+        old_gen = self.task()["candidate_generation"]
+        self.call("reassign", "Codex", "Codex2", "Continue after second ruling",
+                  actor="Supervisor", **self._continue_env(new_declined_snap))
+        self.assertNotEqual(self.task()["candidate_generation"], old_gen)
+        history = self.task()["acceptance_review_history"]
+        self.assertEqual(len(history), 2)
+        self.assertEqual([h["request_id"] for h in history], [req1["request_id"], req2["request_id"]])
+        self.assertEqual([h["ci_run_url"] for h in history], [self.ci["CI_RUN_URL"], new_url])
+        self.assertTrue(self.dispatch())
+        cont_event = self.events()[-1]
+        self.assertEqual((cont_event["target_agent"], cont_event["reason"]), ("codex", "owned_in_progress_dispatch"))
 
 
 class ProcessQueueDispatchGuardTests(EvidenceOutputIsolation, unittest.TestCase):
