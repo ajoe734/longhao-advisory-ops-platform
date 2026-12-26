@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 
@@ -556,15 +556,24 @@ def test_regression_f4_terminate_contract_records_entitlement_decision(m02):
     )
 
     evidence_id = "60000000-0000-0000-0000-000000000091"
-    notice = {"purpose": "contract_termination", "contract_id": contract_id, "requested_at": wire_time(NOW),
+    received = NOW.replace(microsecond=123456) - timedelta(seconds=1)
+    notice = {"purpose": "contract_termination", "contract_id": contract_id, "requested_at": wire_time(received),
               "effective_at": wire_time(NOW), "reason_code": "customer_withdrawal", "refund_evaluation_required": False}
     m02["evidence"].add(TENANT, evidence_id, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(notice))
-    m02["service"].terminate_contract(
-        operator_ctx(), contract_id,
-        {"requested_at": wire_time(NOW), "effective_at": wire_time(NOW), "reason_code": "customer_withdrawal",
-         "customer_request_evidence_id": evidence_id, "refund_evaluation_required": False},
+    request = {"requested_at": received.astimezone(timezone(timedelta(hours=8))).isoformat(), "effective_at": wire_time(NOW),
+               "reason_code": "customer_withdrawal", "customer_request_evidence_id": evidence_id, "refund_evaluation_required": False}
+    for mismatch in ({"requested_at": wire_time(received + timedelta(microseconds=1))}, {"refund_evaluation_required": True}):
+        with pytest.raises(ValidationError) as failure:
+            m02["service"].terminate_contract(
+                operator_ctx(), contract_id, {**request, **mismatch}, expected_version=2, idempotency_key="terminate-f4-term",
+            )
+        assert failure.value.code == "termination_notice_mismatch"
+    response = m02["service"].terminate_contract(
+        operator_ctx(), contract_id, request,
         expected_version=2, idempotency_key="terminate-f4-term",
     )
+    assert response.data["termination_requested_at"] == wire_time(received)
+    assert not any(job.kind == "refund_review" for job in m02["repository"].snapshot().jobs.values())
     entitlement = next(row for row in m02["repository"].snapshot().entitlements.values() if row.contract_id == contract_id)
     assert entitlement.status == "revoked"
     assert entitlement.last_decision_id is not None

@@ -573,8 +573,9 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       const [terms] = value.service_selections;
       if (!terms) throw new Error("契約條件尚未確認。");
       if (!confirmImpact({ subject: `契約 ${id}`, version: value.version, effective: request.effectiveAt,
-        amount: termination ? "待財會評估" : `${request.amount} ${terms.quoted_price.currency}`,
-        consequence: termination ? "於生效時間終止此契約的服務並啟動退費評估，其他契約不受影響" : "新增接續期間；目前期間與其他契約不變" })) return;
+        amount: termination ? (request.refundEvaluationRequired ? "待財會評估" : "依原通知不新增退款評估")
+          : `${request.amount} ${terms.quoted_price.currency}`,
+        consequence: termination ? "於生效時間終止此契約的服務，其他契約不受影響" : "新增接續期間；目前期間與其他契約不變" })) return;
 
       original.sent = new Date().toISOString();
       reservation.save({ ...original, kind: "unknown" });
@@ -582,7 +583,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       if (termination) {
         const result = await api.terminateContract(id, etag, {
           requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode,
-          customer_request_evidence_id: request.evidenceId, refund_evaluation_required: true,
+          customer_request_evidence_id: request.evidenceId, refund_evaluation_required: request.refundEvaluationRequired,
         }, original.key);
         const receipt = result.value;
         if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id

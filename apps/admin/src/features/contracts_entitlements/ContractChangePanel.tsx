@@ -6,7 +6,13 @@ import { isAllowed } from "./viewState";
 
 export interface RefundTimeline { state: string; id: string | null; confirmed_at: string | null }
 export interface RenewalRequest { effectiveAt: string; amount: string; consentId: string }
-export interface TerminationRequest { requestedAt: string; effectiveAt: string; reasonCode: string; evidenceId: string }
+export interface TerminationRequest {
+  requestedAt: string;
+  effectiveAt: string;
+  reasonCode: string;
+  evidenceId: string;
+  refundEvaluationRequired: boolean;
+}
 
 const entitlementLabels: Record<string, string> = {
   locked: "尚未開通", eligible: "等待起始", active: "使用中", suspended: "已暫停", expired: "已到期", revoked: "已失效",
@@ -18,14 +24,17 @@ const fromTaipei = (value: string) => new Date(value + "+08:00").toISOString();
 function noticeTime(value: string, original: boolean) {
   if (!value) return null;
   if (original) return instantMicros(value) === null ? null : value;
+  if (!Number.isFinite(Date.parse(value + "+08:00"))) return null;
   return fromTaipei(value);
 }
 
 function refundStatus(refund: RefundTimeline | null | undefined) {
   if (refund === null) return "無退款案件";
-  if (!refund || (refund.id === null ? refund.state !== "review_pending" : typeof refund.id !== "string" || !refund.id)) return;
+  if (!refund) return;
+  const pendingReview = refund.state === "review_pending" && refund.id === null;
+  if (!pendingReview && (typeof refund.id !== "string" || !refund.id)) return;
   if (refund.state === "confirmed" || refund.state === "accounting_adjusted") {
-    if (!refund.confirmed_at || instantMicros(refund.confirmed_at) === null) return;
+    if (typeof refund.confirmed_at !== "string" || instantMicros(refund.confirmed_at) === null) return;
     return "已確認退回 " + taipeiTime(refund.confirmed_at);
   }
   if (refund.confirmed_at !== null) return;
@@ -78,6 +87,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   const effectiveAt = noticeTime(end, originalTimes);
   const [reason, setReason] = useState("");
   const [evidence, setEvidence] = useState("");
+  const [refundEvaluationRequired, setRefundEvaluationRequired] = useState(true);
   const waiting = services.filter(row => Date.parse(row.service_period_start) > Date.now() && ["locked", "eligible"].includes(row.status));
   const difference = start && current ? periodDifference(current.service_period_end, start) : 0;
   const priceChanged = amount.trim() !== price;
@@ -129,7 +139,7 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
     {relation === "termination" && <form onSubmit={event => {
       event.preventDefault();
       if (canTerminate && !busy && requestedAt && effectiveAt && reason.trim() && evidence.trim()) {
-        onTerminate({ requestedAt, effectiveAt, reasonCode: reason.trim(), evidenceId: evidence.trim() });
+        onTerminate({ requestedAt, effectiveAt, reasonCode: reason.trim(), evidenceId: evidence.trim(), refundEvaluationRequired });
       }
     }}>
       <label><input type="checkbox" checked={originalTimes} disabled={busy} onChange={event => {
@@ -148,6 +158,9 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
       {((requested && !requestedAt) || (end && !effectiveAt)) &&
         <p role="alert">請核對原通知日期、時間與時區，小數秒最多六位。</p>}
       <label>原因代碼<input disabled={busy} required maxLength={80} value={reason} onChange={event => { setReason(event.target.value); setEvidence(""); }} /></label>
+      <label><input type="checkbox" name="refund_evaluation_required" disabled={busy} checked={refundEvaluationRequired}
+        onChange={event => { setRefundEvaluationRequired(event.target.checked); setEvidence(""); }} />原通知要求財會評估退款</label>
+      {!refundEvaluationRequired && <p>僅限原通知載明不需評估時取消勾選。這次不新增退款評估，既有退款仍由財會處理。</p>}
       <label>終止通知證據 ID<input disabled={busy} required value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
       <p>權益於生效時間截止，不等退款完成；退款與收入調整由財會依原款項處理。</p>
       <button type="submit" disabled={!canTerminate || busy || !requestedAt || !effectiveAt || !reason.trim() || !evidence.trim()}>登記終止生效</button>

@@ -914,6 +914,25 @@ test("S04.3 notice time preserves seconds from Taipei across midnight", async t 
   await until(() => !send.disabled, "correction after rejection");
 });
 
+test("S04.3 a notice without refund evaluation clears the prior evidence and submits false", async t => {
+  const ui = openContract(t, { routes: { ["POST " + contractUrl + "/termination"]: () => problem(422, "termination_notice_mismatch") } });
+  const send = await prepareChange(ui, "termination");
+  const evaluation = ui.document.querySelector('form input[name="refund_evaluation_required"]');
+  assert.ok(evaluation?.checked, "the operator must be able to match the notice's refund instruction");
+  evaluation.click();
+  await until(() => send.disabled && !ui.field("終止通知證據 ID").value, "changed terms clear evidence");
+  ui.type("終止通知證據 ID", uuid(62));
+  await until(() => !send.disabled, "updated original notice");
+  send.click();
+  await ui.waitFor("termination_notice_mismatch");
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.posts[0].body.refund_evaluation_required, false);
+  assert.equal(ui.posts[0].body.customer_request_evidence_id, uuid(62));
+  assert.match(ui.confirms[0], /不新增退款評估/);
+  assert.doesNotMatch(ui.confirms[0], /啟動退費評估/);
+  assert.ok(!send.disabled);
+});
+
 test("S04.3 notice time accepts an exact offset timestamp and its equivalent UTC receipt", async t => {
   const ui = openContract(t, { routes: {
     ["POST " + contractUrl + "/termination"]: () => Response.json({ ...contract, version: 3,
