@@ -447,6 +447,11 @@ class Subscriptions:
             sync = self.sync.get((tenant, application_id), {})
         if receipt and not can_display:
             receipt = {**receipt, "portfolio_refs": []}
+        suitability = m02.suitability.current(tenant, application_id)
+        if contract is None and suitability is not None:
+            # Before acceptance use the same decision as S04.2. A refresh alone
+            # does not suspend services the company has already accepted.
+            suitability = replace(suitability, state=suitability.acceptance_status())
         result = {
             "application_id": app.id, "state": app.state, "application_version": app.version,
             "relation": "upgrade" if record.preceding_contract_id else
@@ -471,7 +476,7 @@ class Subscriptions:
                                    "id": app.customer_signature_id, "at": wire_time(app.customer_signed_at) if app.customer_signed_at else None},
             "checks": {
                 "kyc": self._check(m02.kyc_condition(tenant, application_id), "decision", {"approved"}),
-                "suitability": self._check(m02.suitability.current(tenant, application_id), "state", {"suitable", "conditional"}),
+                "suitability": self._check(suitability, "state", {"suitable", "conditional"}),
                 "business_clearance": self._check(m02.clearance.current(tenant, application_id), "decision", {"approved"}, now=now),
             },
             # A return of the signed terms ends once the customer has changed or signed them again.
