@@ -60,10 +60,12 @@ export class FetchM02Api implements M02Api {
   }
   getContract(contractId: string) { return this.versioned<Contract>(`/contracts/${encodeURIComponent(contractId)}`); }
   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return this.command<Record<string, unknown>>("POST", `/contracts/${encodeURIComponent(contractId)}/amendments`, body, key, etag);
+    return this.command<Record<string, unknown>>("POST", `/contracts/${encodeURIComponent(contractId)}/amendments`, body, key, etag,
+      response => this.readChange<Record<string, unknown>>(response, 201));
   }
   terminateContract(contractId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return this.command<Contract>("POST", `/contracts/${encodeURIComponent(contractId)}/termination`, body, key, etag);
+    return this.command<Contract>("POST", `/contracts/${encodeURIComponent(contractId)}/termination`, body, key, etag,
+      response => this.readChange<Contract>(response, 200));
   }
   listCustomerEntitlements(customerId: string, params: { state?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
     return this.query<Page<Entitlement>>(`/customers/${encodeURIComponent(customerId)}/entitlements`, params);
@@ -73,6 +75,17 @@ export class FetchM02Api implements M02Api {
   }
   suspendEntitlement(entitlementId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<Entitlement>("POST", `/entitlements/${encodeURIComponent(entitlementId)}/suspension`, body, key, etag);
+  }
+
+  private async readChange<T>(response: Response, expected: number): Promise<T> {
+    if (response.status === expected) return this.read<T>(response);
+    const problem = await response.json().catch(() => null);
+    throw new M02ApiError({
+      status: response.status, code: problem?.code ?? "change_unconfirmed",
+      detail: problem?.detail ?? "契約變更結果尚未確認。",
+      correlation_id: response.headers.get("X-Correlation-Id") ?? problem?.correlation_id ?? "",
+      retryable: false,
+    });
   }
 
   private async query<T>(path: string, values: Record<string, unknown>): Promise<T> {
