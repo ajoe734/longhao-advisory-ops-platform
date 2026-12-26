@@ -486,3 +486,38 @@ test("lineage: two copy approvals preserve stopped advice and the responsible pe
   assert.match(text(ui.details()), /既有服務：依核定範圍續行/);
   assert.doesNotMatch(text(ui.details()), /合成主管/);
 });
+
+test("lineage: quarantine arriving in an open approval refreshes the original review without retry", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await decide(ui, "model-a", "評估暫停影響", stopAdvice);
+  await reviewCopy(ui, 2);
+  await ui.choose("model-a", "核定此版本");
+  await until(() => ui.review().querySelector('[name="resume_existing"]'));
+  await ui.server.run('source("model-a", 2, evidence=False)');
+  await ui.click("確認核定此版本", ui.review);
+  await until(() => /catalog_snapshot_quarantined/.test(ui.screen()));
+  await until(ui.review);
+  assert.ok(!ui.button("核定此版本", ui.row("model-a", 1)));
+  assert.match(text(ui.review()), /來源隔離.*v2.*不能核定/);
+  assert.equal(ui.server.posts("/reviews").filter(call => body(call).action === "compliance_approved").length, 1);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+});
+
+test("lineage: correcting a material approval retains its plan and creates no second reassessment", async t => {
+  const ui = await mount(t, { prepare: affected + riskier });
+  await decide(ui, "model-a", "送出上架審查", {}, 2);
+  await ui.as("research");
+  await decide(ui, "model-a", "研究核對完成", {}, 2);
+  await ui.as("compliance");
+  await decide(ui, "model-a", "核定此版本", plan, 2);
+  await reviewCopy(ui, 3, 2);
+  await ui.choose("model-a", "核定此版本", 2);
+  const reviewed = text(ui.review());
+  await confirmed(ui, "確認核定此版本");
+  await ui.open("model-a", 2);
+  assert.match(text(ui.details()), /既有服務：待人工評估/);
+  assert.match(reviewed, /既有服務：待人工評估/);
+  const work = await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")');
+  assert.deepEqual(work.map(r => [r.affected_service_refs, r.affected_application_refs]), [[[id(1)], [id(2)]]]);
+});
