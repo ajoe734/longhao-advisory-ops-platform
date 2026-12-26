@@ -4,3 +4,21 @@
 .people-form fieldset { display: flex; flex-wrap: wrap; gap: .65rem; border: 1px solid var(--color-border); }
 .people-work { padding-block: .75rem; border-block-start: 1px solid var(--color-border); overflow-wrap: anywhere; }
 .people-stack dd { margin: 0; overflow-wrap: anywhere; }
+.people-tabs { display: flex; flex-wrap: wrap; gap: .45rem; }
+.people-tabs button[aria-selected="true"] { font-weight: 600; border-color: currentColor; }
+.people-state-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .6rem; }
+.people-summary-card { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; padding: .6rem .75rem; border: 1px solid var(--color-border); border-radius: .35rem; background: transparent; text-align: left; cursor: pointer; }
+.people-summary-id { font-weight: 600; }
+.people-screen-panel { display: grid; gap: .75rem; padding: .85rem; border: 1px solid var(--color-border); border-radius: .35rem; }
+.people-screen-header { display: grid; gap: .35rem; }
+.people-screen-header h4 { margin: 0; }
+.people-chips { display: flex; flex-wrap: wrap; gap: .4rem; }
+.people-chip { display: inline-block; padding: .15rem .5rem; border-radius: 999px; border: 1px solid var(--color-border); font-size: .85rem; }
+.people-chip-ok { border-color: #2f7d32; }
+.people-chip-warn { border-color: #b71c1c; }
+.people-chip-pending { border-color: #8a6d3b; }
+.people-screen-summary { margin: 0; }
+.people-kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .65rem .9rem; margin: 0; }
+.people-kv-grid dt { font-weight: 600; }
+.people-kv-grid small { display: block; opacity: .8; }
+.people-actions-bar { display: flex; flex-wrap: wrap; gap: .5rem; padding-top: .4rem; border-top: 1px solid var(--color-border); }
