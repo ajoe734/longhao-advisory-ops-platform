@@ -7,7 +7,7 @@ import {
 import { StatePanel } from "../../shell/states";
 import { SourceMetrics, Usage, money } from "./Usage";
 import {
-  ActionForm, Asset, Choices, DecisionRecord, Notes, Text, When, forgetAttempts, leaveMaterial, moment, sameEvidence, useCommands, value,
+  ActionForm, Asset, Choices, DecisionRecord, Incomplete, Notes, Text, When, forgetAttempts, leaveMaterial, moment, sameEvidence, together, useCommands, value,
   type Commands,
 } from "./forms";
 
@@ -72,6 +72,7 @@ const claimRows = (row?: Variant) => Array.from({ length: Math.min(20, Math.max(
 function readClaims(data: FormData, rows: number[]): Claim[] {
   return rows.flatMap(index => {
     const field = (name: string) => value(data, `claim_${index}_${name}`);
+    if (!field("text") && (field("source") || field("basis") || field("as_of"))) throw new Incomplete(`宣稱 ${index + 1} 缺少宣稱文字`);
     return field("text") ? [{
       text: field("text"), kind: field("kind") as Claim["kind"], source_ref: field("source") || null,
       performance_basis: (field("basis") || null) as Claim["performance_basis"], data_as_of: field("as_of") || null,
@@ -163,7 +164,7 @@ function Draft({ commands }: { commands: Commands<Material> }) {
 function readFindings(data: FormData): NonNullable<Decision["findings"]> {
   return [0, 1, 2].flatMap(index => {
     const field = (name: string) => value(data, `finding_${index}_${name}`);
-    return field("location") && field("comment") ? [{
+    return together(`問題 ${index + 1} 的頁次與修正要求須一併填寫`, field("location"), field("comment")) ? [{
       claim_index: field("claim") ? Number(field("claim")) : null, location: field("location"), comment: field("comment"),
       category: field("category") as keyof typeof findingCategories,
     }] : [];
@@ -192,16 +193,26 @@ function Review({ row, unready }: { row: Variant; unready: string }) {
 
 // Entered only for something that was held. Attendance alone authorizes no contact.
 function readActivity(data: FormData): Omit<Activity, "consent_evidence_asset_id"> | undefined {
-  const held_at = moment(data, "held_at"), ended_at = moment(data, "ended_at");
-  if (!held_at || !ended_at) return;
-  return {
-    held_at, ended_at, attendees: Number(value(data, "attendees")),
-    consent_refs: [...new Set(value(data, "consent_refs").split(/\s+/).filter(Boolean))],
-    speakers: [0, 1, 2].flatMap(index => {
-      const [name, qualification_ref, until] = ["name", "ref", "until"].map(key => value(data, `speaker_${index}_${key}`));
-      return name && qualification_ref ? [{ name, qualification_ref, qualification_valid_until: until || null }] : [];
-    }),
-  };
+  const held_at = moment(data, "held_at"), ended_at = moment(data, "ended_at"), attendees = value(data, "attendees");
+  const consent_refs = [...new Set(value(data, "consent_refs").split(/\s+/).filter(Boolean))];
+  const people = [0, 1, 2].map(index => ["name", "ref", "until"].map(key => value(data, `speaker_${index}_${key}`)));
+  if (!together("活動開始與結束時間須一併填寫", held_at, ended_at)) {
+    if (attendees || consent_refs.length || value(data, "consent_evidence") || people.flat().some(Boolean)) {
+      throw new Incomplete("活動開始與結束時間須填寫");
+    }
+    return;
+  }
+  if (!attendees) throw new Incomplete("出席人數須填寫");
+  const speakers = people.flatMap(([name, qualification_ref, until], index) => {
+    const message = `講者 ${index + 1} 的姓名與資格識別碼須一併填寫`;
+    if (!together(message, name, qualification_ref)) {
+      if (until) throw new Incomplete(message);
+      return [];
+    }
+    return [{ name, qualification_ref, qualification_valid_until: until || null }];
+  });
+  if (!speakers.length) throw new Incomplete("至少須填寫一位講者");
+  return { held_at: held_at!, ended_at: ended_at!, attendees: Number(attendees), consent_refs, speakers };
 }
 
 function ActivityFields() {
@@ -239,12 +250,15 @@ function MaterialDetail({ commands, material, canCreate }: {
       reapply={{ fields: ["reason"], allowed: next => next.allowed_actions.includes(action)
         && sameRevision(withdraw ? active(next) : next.versions.at(-1), row) }}
       prepare={async data => {
-        const evidence = await api.evidence(`素材 v${row.revision} 覆核`, value(data, "evidence"));
         const decided = withdraw ? "withdraw" : value(data, "decision");
-        const findings = decided === "return" ? readFindings(data) : [];
-        const requirement = decided === "approve" && value(data, "filing"), basis = value(data, "filing_basis");
+        const findings = readFindings(data);
+        const requirement = value(data, "filing"), basis = value(data, "filing_basis");
+        const filing = together("送件判斷與判斷依據須一併填寫", requirement, basis) ? { requirement, basis } : undefined;
+        if (findings.length && decided !== "return") throw new Incomplete("退修問題只能隨退回送出");
+        if (filing && decided !== "approve") throw new Incomplete("送件判斷只能隨核准送出");
+        const evidence = await api.evidence(`素材 v${row.revision} 覆核`, value(data, "evidence"));
         const body = { ...target(row), decision: decided, reason: value(data, "reason"), evidence_asset_id: evidence.asset_id,
-          findings: findings.length ? findings : undefined, filing: requirement && basis ? { requirement, basis } : undefined };
+          findings: findings.length ? findings : undefined, filing };
         return { body, verifyResult: (next, actor) => {
           const saved = next.versions[row.revision - 1];
           const record = saved?.decisions.at(-1);
@@ -287,6 +301,7 @@ function MaterialDetail({ commands, material, canCreate }: {
         <summary>比較前版 v{previous.revision}</summary>
         <p>{previous.title} · {purposes[previous.purpose]}／{audiences[previous.audience]}／{channels[previous.channel]} · {services[previous.service_scope]} · 來源 {previous.source_ref}</p>
         <pre>{previous.content}</pre>
+        <ClaimList row={previous} gaps={undefined} />
       </details>}
       {row.decisions.map((record, index) => <DecisionRecord decision={record} key={index} />)}
     </details>;

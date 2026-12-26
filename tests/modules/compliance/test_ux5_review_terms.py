@@ -123,6 +123,38 @@ def test_an_event_keeps_qualified_speakers_and_only_real_consent(desk, monkeypat
     assert view["uses"][0]["consent_evidence"]["asset_id"] == held["consent_evidence_asset_id"]
 
 
+def test_an_event_without_its_speakers_is_recorded_but_not_confirmed(desk, monkeypatch):
+    view, row = submitted(desk, purpose="event", channel="event")
+    view = approve(desk, view, row)
+    path = f"/materials/{view['id']}"
+    later = datetime.now(timezone.utc) + timedelta(hours=3)
+    for module in (service, usage_review):
+        monkeypatch.setattr(module, "utc_now", lambda: later)
+    held = {"held_at": stamp(later - timedelta(hours=2)), "ended_at": stamp(later - timedelta(hours=1)), "attendees": 0,
+            "speakers": [{"name": "合成講者", "qualification_ref": "synthetic-qualification", "qualification_valid_until": None}],
+            "consent_refs": [], "consent_evidence_asset_id": None}
+    desk.publish(view, page(placement=PLACEMENT, channel="event", purpose="event"))
+    for extra in ({}, {"activity": held}):
+        view, _ = usage(desk, view, row, **extra)
+    review = desk.review(view["id"])
+    for item in review["uses"]:
+        filing = {"subject_id": item["id"], "requirement": "not_required", "basis": "合成逐案判斷", "receipt_asset_id": None}
+        review, _ = commit(desk, path + "/usage-review/filings", filing, REVIEWER, review["version"])
+
+    def confirmation(item):
+        return {"use_id": item["id"], "reason": "合成確認",
+                "evidence_asset_id": asset(desk.client, f"合成確認 {uuid4()}", REVIEWER)["asset_id"]}
+
+    bare, full = review["uses"]
+    assert (bare["content_status"], full["content_status"]) == ("matched", "matched")
+    offered = read(desk.client, path + "/usage-review", REVIEWER).json()["allowed_actions"]
+    assert [item["subject_id"] for item in offered if item["action"] == usage_review.CONFIRM] == [full["id"]]
+    refuse(desk, path + "/usage-review/confirmations", confirmation(bare), REVIEWER, review["version"],
+           409, "COMPLIANCE_ACTIVITY_EVIDENCE_MISSING")
+    review, _ = commit(desk, path + "/usage-review/confirmations", confirmation(full), REVIEWER, review["version"])
+    assert [item["confirmation"] is None for item in review["uses"]] == [True, False]
+
+
 def test_a_page_still_live_after_expiry_becomes_tracked_work(desk, monkeypatch):
     view, row = submitted(desk, valid_from=stamp(NOW - timedelta(days=1)), valid_until=stamp(NOW + timedelta(days=1)))
     view = approve(desk, view, row)

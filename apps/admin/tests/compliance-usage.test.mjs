@@ -335,3 +335,71 @@ test("S18.3 an approval waits for its prerequisites and names who owes them", as
   assert.equal(boss.posts("/activations").length, 1);
   assert.match(boss.text(), /公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉/);
 });
+
+test("a half-filled group is refused before anything is sent, and the rest of the form stays", async t => {
+  const item = await approved({ purpose: "event", channel: "event" });
+  const maker = await login(t, "marketing");
+  await maker.open(item.title);
+  const label = "記錄 v1 合成使用";
+  const held = Date.now() + 1000;
+  await maker.submit(label, { placement: "hall-a", evidence: fresh("合成現場照片"), cost: "900", opportunities: "0", conversions: "0",
+    held_at: taipei(held), speaker_0_name: "合成講者" });
+  await maker.seen("活動開始與結束時間須一併填寫");
+  await maker.submit(label, { ended_at: taipei(held) });
+  await maker.seen("出席人數須填寫");
+  await maker.submit(label, { attendees: "12" });
+  await maker.seen("講者 1 的姓名與資格識別碼須一併填寫");
+  assert.deepEqual(maker.writes, []);
+  await delay(1100);
+  await maker.submit(label, { speaker_0_ref: "synthetic-license-1" });
+  await maker.seen("已保存使用回執");
+  await maker.seen("講者 合成講者 · 資格 synthetic-license-1", usage);
+  assert.match(maker.text(usage), /出席 12 人 · 同意聯絡 0 人/);
+
+  const checked = await approved();
+  const editor = await login(t, "marketing");
+  await editor.open(checked.title);
+  await editor.submit("建立補正版", { claim_2_source: "research:synthetic" });
+  await editor.seen("宣稱 3 缺少宣稱文字");
+  assert.deepEqual(editor.writes, []);
+  await editor.submit("建立補正版", { claim_2_text: "合成服務說明", claim_2_kind: "service_fact" });
+  await editor.submit("送審 v2");
+  await editor.seen("最新版 v2 · 待法遵覆核");
+
+  const checker = await login(t, "compliance-reviewer");
+  await checker.open(checked.title);
+  const decide = "提交覆核決定";
+  await checker.submit(decide, { decision: "approve", reason: "合成核准", evidence: fresh("合成依據"), filing: "required" });
+  await checker.seen("送件判斷與判斷依據須一併填寫");
+  await checker.submit(decide, { filing_basis: "合成逐案判斷", finding_0_location: "第 1 段" });
+  await checker.seen("問題 1 的頁次與修正要求須一併填寫");
+  await checker.submit(decide, { finding_0_comment: "合成修正要求" });
+  await checker.seen("退修問題只能隨退回送出");
+  assert.deepEqual(checker.writes, []);
+
+  const owner = await login(t, "contract-supervisor");
+  await owner.press("制度版本");
+  const propose = "建立制度版本並送審";
+  await owner.submit(propose, { summary: "合成修訂", applicability: "合成適用", impact: "合成影響", filing_note: "合成送件",
+    document: fresh("合成契約"), source_type: "regulation", source_ref: "" });
+  await owner.seen("變更來源與來源識別碼須一併填寫");
+  await owner.submit(propose, { source_ref: "notice-1", rule_affected: "yes", rule_reference: "", rule_detail: "合成判斷" });
+  await owner.seen("規則影響的判斷、文件與說明須一併填寫");
+  await owner.submit(propose, { rule_reference: "UC-18", existing_contracts: "合成舊約", in_flight_cases: "" });
+  await owner.seen("舊契約與在途案件的適用版本須一併填寫");
+  assert.deepEqual(owner.writes, []);
+});
+
+test("S18.2 an event use without its session and speakers cannot be confirmed", async t => {
+  const item = await approved({ purpose: "event", channel: "event" });
+  await channel({ kind: "publication", material_id: item.view.id, channel: "event", placement_ref: "hall-b",
+    audience: "prospects", purpose: "event", content });
+  await used(item, "hall-b", 100);
+  const checker = await login(t, "compliance-reviewer");
+  await checker.open(item.title);
+  await checker.submit("保存申報判斷", { requirement: "not_required", basis: "合成逐案判斷" });
+  await checker.seen("申報判斷：已判斷無須申報", usage);
+  assert.match(checker.text(usage), /使用相符/);
+  assert.match(checker.text(usage), /未登錄活動場次與講者，無法核對資格，不能確認使用/);
+  assert.equal(checker.button("確認實際使用：活動現場／hall-b"), undefined);
+});

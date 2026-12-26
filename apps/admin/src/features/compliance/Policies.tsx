@@ -2,7 +2,7 @@ import {
   areas, changeSources, ComplianceApi, documents, services, states, target, type Evidence, type PolicyBoard, type PolicyLine, type PolicyVersion,
 } from "./api";
 import {
-  ActionForm, Asset, Choices, DecisionRecord, Notes, Text, When, leaveEditors, moment, sameEvidence, useCommands, value, type Commands,
+  ActionForm, Asset, Choices, DecisionRecord, Notes, Text, When, leaveEditors, moment, sameEvidence, together, useCommands, value, type Commands,
 } from "./forms";
 
 const roleNames: Record<string, string> = {
@@ -119,6 +119,7 @@ function DocumentLine({ commands, board, line, actorId }: {
           canPropose(next) && sameVersion(next) }}
         prepare={async data => {
           const filename = documents[line.document];
+          const answers = assessment(data);
           const filingContent = value(data, "filing");
           const trainingContent = value(data, "training");
           const [document, training, filing] = await Promise.all([
@@ -128,7 +129,7 @@ function DocumentLine({ commands, board, line, actorId }: {
           ]);
           const body = { ...selector, change_summary: value(data, "summary"), applicability: value(data, "applicability"),
             system_impact: value(data, "impact"), filing_note: value(data, "filing_note"), document_asset_id: document.asset_id,
-            training_asset_id: training?.asset_id ?? null, filing_receipt_asset_id: filing?.asset_id ?? null, ...assessment(data) };
+            training_asset_id: training?.asset_id ?? null, filing_receipt_asset_id: filing?.asset_id ?? null, ...answers };
           return { body, verifyResult: (next, actor) => {
             const row = versions(next)?.at(-1);
             return !!row && row.document === line.document && row.service_scope === line.service_scope
@@ -252,23 +253,24 @@ function Assessment({ latest, revising }: { latest?: PolicyVersion; revising: bo
   </>;
 }
 
-// Unanswered parts are left out, so the reviewer sees them as missing rather than as "none".
+// Unanswered areas are left out, so the reviewer sees them as missing rather than as "none".
 function assessment(data: FormData) {
   const type = value(data, "source_type") as keyof typeof changeSources | "";
   const source_ref = value(data, "source_ref");
-  const change_source = type && source_ref ? { type, ref: source_ref } : undefined;
+  const change_source = together("變更來源與來源識別碼須一併填寫", type, source_ref) && type ? { type, ref: source_ref } : undefined;
   const applies = value(data, "applies") !== "no";
   const impacts = (Object.keys(areas) as Array<keyof typeof areas>).flatMap(area => {
     const affected = value(data, `${area}_affected`);
     const reference = value(data, `${area}_reference`), detail = value(data, `${area}_detail`);
-    return affected && reference && detail ? [{ area, affected: affected === "yes", reference, detail }] : [];
+    return together(`${areas[area]}影響的判斷、文件與說明須一併填寫`, affected, reference, detail) ? [{ area, affected: affected === "yes", reference, detail }] : [];
   });
   const existing_contracts = value(data, "existing_contracts"), in_flight_cases = value(data, "in_flight_cases");
   return {
     change_source, impacts: impacts.length ? impacts : undefined, effective_from: moment(data, "effective_from"),
     // The server refuses "does not apply" without a source, instead of dropping the answer here.
     applies: change_source || !applies ? applies : undefined,
-    transition: existing_contracts && in_flight_cases ? { existing_contracts, in_flight_cases } : undefined,
+    transition: together("舊契約與在途案件的適用版本須一併填寫", existing_contracts, in_flight_cases)
+      ? { existing_contracts, in_flight_cases } : undefined,
   };
 }
 

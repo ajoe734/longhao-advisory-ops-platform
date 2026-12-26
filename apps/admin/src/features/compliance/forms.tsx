@@ -487,7 +487,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
         original.releasedWithoutSave = true;
         delete slot.attempt;
         slot.notify?.();
-        setError(http?.message ?? "證據上傳未完成，尚未送出命令。");
+        setError(http?.message ?? (failure instanceof Incomplete ? failure.message : "證據上傳未完成，尚未送出命令。"));
       }
     }
   };
@@ -507,6 +507,15 @@ export function sameEvidence(left: Evidence, right: Evidence) {
 
 export function value(data: FormData, key: string): string {
   return String(data.get(key) ?? "").trim();
+}
+export class Incomplete extends Error {
+  constructor(message: string) { super(`${message}。尚未送出，已填內容仍保留。`); }
+}
+// Fields that only mean something together. A half-filled group must not be sent as if it were empty.
+export function together(message: string, ...fields: Array<string | undefined>) {
+  if (fields.every(Boolean)) return true;
+  if (fields.some(Boolean)) throw new Incomplete(message);
+  return false;
 }
 export function Text({ name, label, initial, maxLength = 160, required = true }: {
   name: string; label: string; initial?: string; maxLength?: number; required?: boolean;

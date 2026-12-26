@@ -207,6 +207,7 @@ function UseRow({ commands, view, use }: Command & { use: ReviewedUse }) {
         person.qualification_valid_until ? `有效至 ${person.qualification_valid_until}` : "未載明期限"}</li>)}</ul>
       {use.consent_evidence && <p>同意證據 <Asset evidence={use.consent_evidence} /></p>}
     </>}
+    {use.channel === "event" && !activity && <p>未登錄活動場次與講者，無法核對資格，不能確認使用。</p>}
     {use.match ? <><p>通路讀取 <code>{use.match.readback_reference}</code></p><ul>{use.match.observations.map((item, index) =>
       <Seen key={index} item={item} />)}</ul></> : use.content_status === "content_unverified" && <p>通路尚未提供可核對的內容，不能視為相符，也不能視為未上線。</p>}
     {use.checks.map((item, index) => <p key={index}>核對 {item.at} · {item.actor_id} · {contentStatus[item.status]}</p>)}

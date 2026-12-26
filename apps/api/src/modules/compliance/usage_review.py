@@ -518,11 +518,18 @@ def content_status(state: Mapping, use_id: str) -> str:
     return MATCHED if any(item["use_id"] == use_id for item in state.get(MATCHES, ())) else UNVERIFIED
 
 
+def activity_complete(use: Mapping) -> bool:
+    """A page has no speakers. Something held on site cannot be confirmed without them."""
+    return use["channel"] != "event" or use.get("activity") is not None
+
+
 def confirm_use(state: dict, use: Mapping, *, actor_id: str, at: str, reason: str, evidence: Mapping) -> None:
     if any(item["use_id"] == use["id"] for item in state.get(CONFIRMATIONS, ())):
         raise PlatformError(409, "COMPLIANCE_USE_ALREADY_CONFIRMED")
     if content_status(state, use["id"]) != MATCHED:
         raise PlatformError(409, "COMPLIANCE_USAGE_CONTENT_UNVERIFIED")
+    if not activity_complete(use):
+        raise PlatformError(409, "COMPLIANCE_ACTIVITY_EVIDENCE_MISSING")
     require_filing(state, use["id"])
     require_new_evidence(state, evidence)
     state.setdefault(CONFIRMATIONS, []).append({
@@ -605,7 +612,8 @@ def _actions(state: Mapping, uses: list[dict], cases: list[dict], actor_id: str,
         if use["confirmation"] is None and permitted(require_independent_of_use, state, use, actor_id):
             if may(FILE):
                 offer(FILE, use["id"])
-            if may(CONFIRM) and use["content_status"] == MATCHED and use["filing"]["status"] in RESOLVED_FILINGS:
+            if (may(CONFIRM) and use["content_status"] == MATCHED and activity_complete(use)
+                    and use["filing"]["status"] in RESOLVED_FILINGS):
                 offer(CONFIRM, use["id"])
     for case in cases:
         if case["state"] != "open":
