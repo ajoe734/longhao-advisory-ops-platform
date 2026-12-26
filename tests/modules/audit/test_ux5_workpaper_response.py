@@ -472,6 +472,19 @@ def test_governance_interim_report_preserves_unresolved_risk(case):
     assert interim["residual_high_risk_count"] == 1
     assert interim["due_count"] == 0 and interim["on_time_rate"] is None
     assert interim["finding_ids"] == [case["finding_id"]]
+    route = path + "/report-deliveries"
+    delivery = {"report_id": interim["id"], "report_sha256": interim["report_sha256"], "channel": "board",
+                "stage": "sent", "reference": "合成送件單", "asset_id": internal_asset(client)}
+    premature = post(client, route, {**delivery, "stage": "received"}, LEAD, version=7)
+    denied(premature, 409, "AUDIT_DELIVERY_SEQUENCE_INVALID")
+    sent = post(client, route, delivery, LEAD, version=7)
+    assert sent.status_code == 201 and sent.json()["report_deliveries"][0]["stage"] == "sent"
+    received = {**delivery, "stage": "received", "reference": "合成收件單", "asset_id": internal_asset(client)}
+    denied(post(client, route, received, REVIEWER, version=8), 403, "AUDIT_LEAD_REQUIRED")
+    result = post(client, route, received, LEAD, version=8)
+    assert result.status_code == 201
+    assert [entry["stage"] for entry in result.json()["report_deliveries"]] == ["sent", "received"]
+    assert result.json()["report_history"] == [interim]
 
 
 def test_request_original_before_finding_with_limited_owner_inbox(case):

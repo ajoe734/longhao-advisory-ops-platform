@@ -3958,6 +3958,22 @@
     "emits": "audit.plan_changed"
   },
   {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/report-deliveries",
+    "operation_id": "record_audit_report_delivery",
+    "request": "AuditReportDeliveryRequest",
+    "response": "AuditPlanDetail",
+    "summary": "依報告雜湊分別登錄董事會或申報送件與收件證明",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
     "module": "M03",
     "method": "get",
     "path": "/customers/{customer_id}/portfolio-matching",

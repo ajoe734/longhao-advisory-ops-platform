@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 538,
+  "schema_count": 540,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -93,6 +93,8 @@
     "AuditReason",
     "AuditRemediationRequest",
     "AuditRemediationSubmission",
+    "AuditReportDelivery",
+    "AuditReportDeliveryRequest",
     "AuditReportRequest",
     "AuditSample",
     "AuditSamplingRequest",

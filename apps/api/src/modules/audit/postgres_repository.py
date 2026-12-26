@@ -23,12 +23,12 @@ from .service import POPULATION_GAP_RECORDED
 from .workpaper_response import WORKPAPER_RESPONDED
 
 _CREATED_ACTIONS = {
-    "create", "sample", "workpaper", "finding", "report",
+    "create", "sample", "workpaper", "finding", "report", "report_delivery",
     REQUESTED, WORKPAPER_RESPONDED, ACCESS_REQUESTED, POPULATION_GAP_RECORDED,
 }
 _SNAPSHOT_ONLY_ACTIONS = {
     REQUESTED, DECIDED, WORKPAPER_RESPONDED,
-    "plan_return", ACCESS_REQUESTED, ACCESS_DECIDED, POPULATION_GAP_RECORDED,
+    "plan_return", "report_delivery", ACCESS_REQUESTED, ACCESS_DECIDED, POPULATION_GAP_RECORDED,
 }
 
 
@@ -142,6 +142,8 @@ class PostgresRepository:
                     raise unavailable()
                 return CommandResult(pid, version, saved["response"], (UUID(saved["event_id"]),), True)
 
+            if "_prior_version" in command.payload:
+                tx.lock("plan", principal.tenant_id, UUID(command.payload["supersedes_plan_id"]))
             tx.lock("plan", principal.tenant_id, pid)
             current = tx.load(pid)
             if (current["version"] if current else 0) != command.expected_version:

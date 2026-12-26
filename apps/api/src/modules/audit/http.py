@@ -20,11 +20,10 @@ from .repository import AuditConfig, SyntheticPlans
 from .evidence import AUDITOR, OWNER, M14AuditEvidence, directory
 from .finding_extension import DECIDE_EXTENSION, REQUEST_EXTENSION
 from .service import (
-    APPROVE, CREATE, FINDING, PLAN, RECORD_GAP, REMEDIATE, REPORT, REVIEW, REVISE, SAMPLE, SEAL, WORKPAPER,
+    APPROVE, CREATE, DELIVERY, FINDING, PLAN, PLAN_DETAILS, RECORD_GAP, REMEDIATE, REPORT, REVIEW, REVISE, SAMPLE, SEAL, WORKPAPER,
     AuditService,
 )
 from .workpaper_response import RESPOND_WORKPAPER
-from .service import PLAN_DETAILS
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
 _ETAG = re.compile(rb'^"([1-9][0-9]{0,17})"$')
@@ -67,7 +66,8 @@ async def _request_body(request: Request, name: str) -> dict:
     if any(item == "" for item in cleaned.values()):
         raise PlatformError(422, "AUDIT_REQUIRED_TEXT")
     # UUID values are identifiers, including when the client writes them in uppercase.
-    for key in ("reviewer_id", "source_event_id", "owner_id", "workpaper_id", "supersedes_plan_id", "related_plan_id", "related_finding_id"):
+    for key in ("reviewer_id", "source_event_id", "owner_id", "workpaper_id", "supersedes_plan_id", "related_plan_id", "related_finding_id",
+                "report_id", "asset_id", "requested_owner_id"):
         if key in cleaned:
             cleaned[key] = str(UUID(cleaned[key]))
     if "sample_ids" in cleaned:
@@ -364,5 +364,9 @@ def register(runtime) -> None:
     @router.post("/plans/{plan_id}/reports", status_code=201, operation_id=REPORT)
     async def report(request: Request, plan_id: UUID):
         return await mutate(request, REPORT, "AuditReportRequest", plan_id=plan_id, status=201)
+
+    @router.post("/plans/{plan_id}/report-deliveries", status_code=201, operation_id=DELIVERY)
+    async def delivery(request: Request, plan_id: UUID):
+        return await mutate(request, DELIVERY, "AuditReportDeliveryRequest", plan_id=plan_id, status=201)
 
     runtime.include_router(router)

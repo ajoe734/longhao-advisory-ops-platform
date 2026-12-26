@@ -220,13 +220,14 @@ M14,create_audit_finding,POST,/audit/plans/{plan_id}/findings,internal_auditor,t
 M14,submit_audit_remediation,POST,/audit/plans/{plan_id}/findings/{finding_id}/remediation,control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,review_audit_finding,POST,/audit/plans/{plan_id}/findings/{finding_id}/review,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,issue_audit_report,POST,/audit/plans/{plan_id}/reports,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,record_audit_report_delivery,POST,/audit/plans/{plan_id}/report-deliveries,internal_auditor,tenant_and_scope,tenant + plan lead + immutable report hash + CAS + idempotency
 M14,revise_audit_plan,PATCH,/audit/plans/{plan_id},internal_auditor,tenant_and_scope,tenant + draft lead only + CAS + idempotency
 M14,amend_audit_plan,POST,/audit/plans/{plan_id}/amendments,internal_auditor,tenant_and_scope,tenant + original plan lead + CAS + linked new draft plan + idempotency
 M14,get_audit_plan_population,GET,/audit/plans/{plan_id}/population,internal_auditor,tenant_and_scope,tenant + plan assignment + approved population and lock basis
 M14,record_audit_population_gap,POST,/audit/plans/{plan_id}/population-gaps,internal_auditor,tenant_and_scope,tenant + plan lead + fieldwork + server-verified gap + CAS + idempotency
 M14,request_audit_access,POST,/audit/plans/{plan_id}/access-requests,internal_auditor,tenant_and_scope,tenant + plan lead + fieldwork + CAS + idempotency
 M14,list_audit_access_requests,GET,/audit/plans/{plan_id}/access-requests,internal_auditor|compliance_supervisor,tenant_and_scope,tenant + plan assignment or compliance supervisor
-M14,decide_audit_access,POST,/audit/plans/{plan_id}/access-requests/{request_id}/decision,compliance_supervisor,tenant_and_scope,tenant + compliance supervisor + different from applicant and lead + CAS + idempotency
+M14,decide_audit_access,POST,/audit/plans/{plan_id}/access-requests/{request_id}/decision,compliance_supervisor,tenant_and_scope,tenant + compliance supervisor + different from applicant and both plan beneficiaries + CAS + idempotency
 M14,list_audit_workpaper_responses,GET,/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses,internal_auditor|control_remediation_owner,tenant_and_scope,tenant + plan assignment or owning finding responsible unit (own responses only)
 M14,respond_audit_workpaper,POST,/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses,control_remediation_owner,tenant_and_scope,tenant + owning finding responsible unit + non-lead/non-reviewer + CAS + idempotency
 M14,create_audit_recurrence_finding,POST,/audit/plans/{plan_id}/findings/{finding_id}/recurrence,internal_auditor,tenant_and_scope,tenant + plan lead + prior finding closed + CAS + idempotency

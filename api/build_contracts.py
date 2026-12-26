@@ -837,6 +837,7 @@ op('M14','post','/audit/plans/{plan_id}/reports','issue_audit_report','AuditRepo
 
 def audit_text(length):
     return {**string(maxlen=length), 'minLength':1}
+op('M14','post','/audit/plans/{plan_id}/report-deliveries','record_audit_report_delivery','AuditReportDeliveryRequest','AuditPlanDetail','依報告雜湊分別登錄董事會或申報送件與收件證明',audit_roles,cas=True,status=201,event=audit_event)
 def audit_entries(name):
     return {'type':'array','items':ref(name)}
 audit_nonnegative = {'type':'integer','minimum':0}
@@ -861,6 +862,9 @@ audit_plan_req_props = {'kind':audit_plan_kind,'title':audit_text(160),'objectiv
     'supersedes_plan_id':U,'resource_impact':audit_text(2000)}
 add('AuditPlanRequest',audit_plan_req_props,audit_plan_req_required)
 add('AuditPlanAmendmentRequest',{**{k:v for k,v in audit_plan_req_props.items() if k != 'supersedes_plan_id'}},['resource_impact'])
+add('AuditReportDeliveryRequest',{'report_id':U,'report_sha256':SHA,'channel':enum('board','filing'),
+    'stage':enum('sent','received'),'reference':audit_text(160),'asset_id':U})
+add('AuditReportDelivery',{**S['AuditReportDeliveryRequest']['properties'],'id':U,'actor_id':U,'at':T,'sha256':SHA})
 add('AuditReportRequest',{'note':audit_text(2000),'interim':B,'due_start':D,'due_end':D},['note'])
 add('AuditReason',{'note':audit_text(2000)})
 add('AuditPlanApprovalRequest',{'note':audit_text(2000),'decision':enum('approve','return')},['note'])
@@ -967,6 +971,7 @@ audit_detail_required = [*audit_plan_req_required,'state','lead_id','scope_sha25
 resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_workflow,'lead_id':U,'scope_sha256':SHA,
     'approval':nullable(ref('AuditPlanApproval')),'samples':audit_entries('AuditSample'),'workpapers':audit_entries('AuditWorkpaper'),
     'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),'report_history':audit_entries('AuditBoardReport'),
+    'report_deliveries':audit_entries('AuditReportDelivery'),
     'policy_status':enum('TBD'),'approval_returns':audit_entries('AuditPlanReturnEntry'),
     'population_gaps':audit_entries('AuditPopulationGapEntry'),'access_requests':audit_entries('AuditAccessRequestEntry')},
     audit_detail_required)

@@ -32,6 +32,7 @@ FINDING = "create_audit_finding"
 REMEDIATE = "submit_audit_remediation"
 REVIEW = "review_audit_finding"
 REPORT = "issue_audit_report"
+DELIVERY = "record_audit_report_delivery"
 POPULATION_GAP_RECORDED = "population_gap"
 # Workpaper responses stay out of AuditWorkpaper until queried from their dedicated route.
 _WORKPAPER_UNPUBLISHED = {"responses"}
@@ -144,7 +145,7 @@ class AuditService:
             RECORD_GAP: self._record_population_gap,
             SAMPLE: self._sample, SEAL: self._seal,
             WORKPAPER: self._workpaper, FINDING: self._finding, REMEDIATE: self._remediate,
-            REVIEW: self._review, REPORT: self._report,
+            REVIEW: self._review, REPORT: self._report, DELIVERY: self._delivery,
             REQUEST_EXTENSION: self._request_extension, DECIDE_EXTENSION: self._decide_extension,
             RESPOND_WORKPAPER: self._respond_workpaper,
             REQUEST_ACCESS: self._request_access, DECIDE_ACCESS: self._decide_access,
@@ -299,6 +300,8 @@ class AuditService:
                 actions.append(FINDING)
             if reviewer and any(item["state"] == "submitted" for item in record["findings"]):
                 actions.append(REVIEW)
+        if lead and (record.get("report") or record.get("report_history")):
+            actions.append(DELIVERY)
         if status == "reported" and lead and record["findings"]:
             actions.append("create_audit_recurrence_finding")
         if status == "evidence_ready" and lead and self._report_ready(record, interim=True):
@@ -813,3 +816,27 @@ class AuditService:
         else:
             record.update(state="reported", report=report)
         return self._complete(record, cmd, actor, "report", focus_id=report["id"])
+
+    def _delivery(self, record, cmd: Command, actor: Principal) -> HandlerResult:
+        """Record supplied dispatch/receipt evidence, without making an external call."""
+        self._lead(record, actor, {"evidence_ready", "reported"})
+        _validate_request(cmd, "AuditReportDeliveryRequest")
+        body = dict(cmd.payload)
+        reports = list(record.get("report_history", ()))
+        if record.get("report"):
+            reports.append(record["report"])
+        target = _item(reports, body["report_id"], "AUDIT_REPORT_NOT_FOUND")
+        if target["report_sha256"] != body["report_sha256"]:
+            raise PlatformError(409, "AUDIT_REPORT_HASH_MISMATCH")
+        entries = record.setdefault("report_deliveries", [])
+        prior = [entry for entry in entries if entry["report_id"] == target["id"]
+                 and entry["channel"] == body["channel"]]
+        if [entry["stage"] for entry in prior] != ([] if body["stage"] == "sent" else ["sent"]):
+            raise PlatformError(409, "AUDIT_DELIVERY_SEQUENCE_INVALID")
+        if any(entry["asset_id"] == body["asset_id"] for entry in prior) or not self.repository.has_assets(
+            actor.tenant_id, [body["asset_id"]]
+        ):
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        row = {**body, "id": _new_id(cmd), "actor_id": str(actor.actor_id), "at": wire_time()}
+        entries.append({**row, "sha256": digest(row)})
+        return self._complete(record, cmd, actor, "report", focus_id=row["id"], change="report_delivery")

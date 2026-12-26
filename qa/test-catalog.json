@@ -6308,7 +6308,8 @@
       "expected": "報告可追到核准範圍、證據快照、底稿、缺失及實際工時。相同命令重送不重複，保留稽核與 outbox。",
       "operation_ids": [
         "seal_audit_evidence_pack",
-        "issue_audit_report"
+        "issue_audit_report",
+        "record_audit_report_delivery"
       ],
       "level": "module_integration",
       "status": "NOT_RUN",
@@ -6810,7 +6811,8 @@
         "request_audit_finding_extension",
         "decide_audit_finding_extension",
         "create_audit_recurrence_finding",
-        "issue_audit_report"
+        "issue_audit_report",
+        "record_audit_report_delivery"
       ],
       "tables": [
         "internal_audit.plan",
