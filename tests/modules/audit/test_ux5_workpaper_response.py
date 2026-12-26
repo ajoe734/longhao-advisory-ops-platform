@@ -532,6 +532,8 @@ def test_request_original_before_finding_with_limited_owner_inbox(case):
     assert get(client, response_path, LEAD).json()["responses"][0]["explanation"] == "原件未保存"
 
 def test_valid_asset_alone_does_not_replace_operating_details(case):
+    from tests.modules.audit.test_ux5_evidence_isolation import grant_sample_access
+
     client, runtime = case["client"], case["runtime"]
     path = case["plan_path"]
     finding = f"{path}/findings/{case['finding_id']}"
@@ -543,6 +545,9 @@ def test_valid_asset_alone_does_not_replace_operating_details(case):
     refused(runtime, lambda: post(client, finding + "/review", review, REVIEWER, version=7),
             409, "AUDIT_OPERATING_PROOF_REQUIRED", plan_path=path)
     assert get(client, path, LEAD).json()["findings"][0]["state"] == "submitted"
+    grant_sample_access(client, path, LEAD, 7)
+    denied(get(client, path + "/source-events", REVIEWER, recheck_finding_id=case["finding_id"]),
+           409, "AUDIT_OPERATING_PROOF_REQUIRED")
 
 
 @pytest.mark.parametrize("scenario", ["cross_day", "new_subject", "read", "early_period", "future_end"])
