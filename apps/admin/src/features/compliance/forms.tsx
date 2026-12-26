@@ -177,6 +177,9 @@ function validReview(view: UsageReview, path: string) {
       && (item.target_id === null || textField(item.target_id)))
     && objectRow(view.policy_status) && validMetrics(view.matched_metrics_by_source)
     && Array.isArray(view.uses) && view.uses.every(use => validUse(use) && labelKey(use.content_status) && validFiling(use.filing)
+      && (use.expense === undefined || (objectRow(use.expense) && !!use.activity && textField(use.expense.voucher_id)
+        && !!use.expense.voucher_id.trim() && Number.isSafeInteger(use.expense.allocation_version) && use.expense.allocation_version > 0
+        && Number.isSafeInteger(use.expense.amount_twd_cents) && use.expense.amount_twd_cents >= 0))
       && Array.isArray(use.checks) && use.checks.every(objectRow)
       && (use.match === null || (objectRow(use.match) && observed(use.match.observations)))
       && (use.confirmation === null || (objectRow(use.confirmation) && validEvidence(use.confirmation.evidence))))
@@ -184,7 +187,9 @@ function validReview(view: UsageReview, path: string) {
       && ["deviation", "withdrawal"].includes(item.kind) && ["open", "closed"].includes(item.state)
       && objectRow(item.approval) && (item.use === null || validUse(item.use)) && observed(item.observations) && validFiling(item.filing)
       && (item.withdrawal === null || validDecision(item.withdrawal))
-      && (item.escalation === null || objectRow(item.escalation))
+      && (item.escalation === null || (objectRow(item.escalation)
+        && [item.escalation.id, item.escalation.at, item.escalation.actor_id, item.escalation.reason].every(textField)
+        && (item.escalation.incident_ref === null || textField(item.escalation.incident_ref))))
       && (item.closure === null || (objectRow(item.closure) && validEvidence(item.closure.evidence)))
       && Array.isArray(item.targets) && item.targets.every(validTarget));
 }

@@ -16,6 +16,7 @@ const revision = {
   revision: 1, revision_sha256: "a".repeat(64), state: "submitted", title: "合成素材",
   created_by: "maker", purpose: "event", audience: "members", channel: "event", source_ref: "event-1",
   content: "合成內文", content_evidence: evidence(0), service_scope: "existing_services", decisions: [],
+  valid_from: "2025-01-01T00:00:00Z", valid_until: "2099-12-31T00:00:00Z",
 };
 async function until(check) {
   for (let i = 0; i < 150; i++) {

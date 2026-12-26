@@ -255,7 +255,7 @@ export function Usage({ api, material, changed, restrict }: {
     {failed && <p role="alert">使用紀錄讀取失敗，屬於缺資料，不代表未上線或已停止。{" "}
       <button type="button" onClick={reload}>重新讀取使用紀錄</button></p>}
     {view && <div key={view.version}>
-      {(view.deviations.some(item => item.escalation) || view.uses.some(item => item.activity)) &&
+      {view.allowed_actions.length > 0 && (view.deviations.some(item => item.escalation) || view.uses.some(item => item.activity)) &&
         <button type="button" onClick={reload} disabled={!!commands.attempt}>查詢事故受理與活動支出</button>}
       <p>{Object.keys(view.policy_status).map(name => policyNames[name] ?? name).join("、")}：公司尚未核定（TBD），以下不作法定期限判定。</p>
       {view.new_use_blocked && <p role="alert">尚有未結的止用案件，暫停新增使用。內部撤回不等於通路已停止，請逐通路確認。</p>}

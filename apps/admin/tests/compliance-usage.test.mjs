@@ -238,7 +238,7 @@ test("S18.2 withdrawing opens tracked work, and each channel is confirmed for it
   const auditor = await login(t, "internal-auditor");
   await auditor.open(item.title);
   assert.match(auditor.text(usage), /已結案/);
-  assert.deepEqual([...auditor.find(usage).querySelectorAll("button, input, textarea")], []);
+  assert.equal(auditor.find(usage).querySelectorAll("button, input, textarea").length, 0);
 });
 
 test("S18.2 a rewritten page is not a qualified use, and an outage is not zero use", async t => {
