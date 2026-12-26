@@ -167,3 +167,49 @@ python3 -m pytest -q -p no:cacheprovider --tb=short "$L"/test_ux5_{restore_deliv
 ```
 
 3aae0fe6 的 M09 全量按上文命令加獨立 XDG_RUNTIME_DIR 重跑，380 過、零略過、退出 0，耗時 436.30 秒。僅有 Starlette 測試客戶端棄用警告。git diff --check 及 git apply --check 通過。待同候選 CI、Antigravity2 獨審及合併，母卡外部驗收未動。
+
+## UX5-DELIVERY-DEV-18 回填
+
+原卡 UX5-DELIVERY，基準 origin/dev 11b71a98245df5eada29bdf0d4fb805ab79a22a2，分支 codex2/ux5-delivery-dev-18。程式版 4f7c2654bd049344f21ca0585fd4b4a8608b9c9f，補跨租戶測試與操作說明至 db629080bbc108e7ed49a06e3c33fa80fcaa0d23。含本證據的候選由 PR head 及 handoff 完整 SHA 指定。核對 git diff --name-only 11b71a98 HEAD 與 git diff --exit-code db629080 HEAD -- . ':!tests/modules/legendflow_delivery/ux5-remaining-delivery-flows.md'。沿上文 #134 至 #608、DEV-15 十三案、DEV-16 及 DEV-17 退修對照，依本卡 inventory、project/ux-v5-workpackets/UX5-DELIVERY.md、flow-acceptance.json、screen-acceptance.json 及 docs/ux-v5/text/{UC_08,S08_1,S08_2}.txt 更新。以下「已符」只涵蓋所述工程行為，尚無正式驗收 SHA。
+
+|UC-08|已符部分及回歸|尚缺與接回|
+|---|---|---|
+|A-N01|W01／02，受眾及權益快照、唯一私人收件者、核定版本、送前重驗及分開回執。G2 銷售僅見指定會員逐版回報，unknown 保留未知。|G1 正式研究分類與簽署權威由 RESEARCH 接回。G2 CRM 指派、採用及 S00.2、共用宿主待接。|
+|A-E01|終止僅停該人，暫停再啟用仍重查原件、用途及時效。|G4a 正式復權事件與 UC-04 由 SUBSCRIPTION 接回。|
+|A-E02|撤回用途或改 Profile 停私人建議，保留原簽版，受阻不發送。|S09.2／S10.1 新判斷及跨模組畫面待驗。|
+|B-N01|W03 原鍵補查、確定失敗才重驅、清單重讀。G3 限主管授權版本，G18 空白、重建及回滾測試見日誌證據。|主管入口、原篩選及正式通路查回待整合驗收。|
+|B-E01|G4b／c，過期移除動作，禁由命令重送，不可讀阻擋。|轉研究重審動線待驗。|
+|B-E02|已送未讀仍成功，無補送權。|實際通路讀取能力未驗。|
+|C-N01|W04，G5／6，依發布件篩選受影響者，未送停止，結果未知只查，通知另建原件關聯。|RESEARCH 新版再簽與正式通知索引及組裝。|
+|C-E01|未簽與同簽章替換均擋，失敗僅重驅該人該通知，保留版本衝突。|S07.1 退回補正、核決與回原件待正式接線。|
+|C-E02|撤回留史，無直接復活動作，再發布要新決策。|正式新版鏈及外部舊 URL 待驗。|
+|C-E03|G7，終止不給新訊號，必要通知僅原本人，晚到回執去重。|PG notice.sql 與正式通知文案、回執契約。|
+|D-N01|G8，原件精確版本、摘要、會員權益及可讀性，內部只查不發票，修復再查同版。|G1 及 S21.2 修復接線，不能以新版本替換。|
+|D-E01|G9，終止後留存交付證據，僅本人可辨識自身歷史。下載維持 403。|具名歷史閱讀與保存政策未核定。|
+|D-E02|私人投組、補充、未指派分析師及跨戶隔離，拒絕時不簽票。|實機權限變更及外部會員端待驗。|
+
+### 本輪新增發現與退修追溯
+
+- 87524f8c 上 test_ux5_remaining_delivery_flows.py 新增四案先跑退出 1，4 敗。G2 缺 report_version_id，G3 下一頁對縮小後的授權仍回傳已移除版本，G8 不符發布或會員仍查報告兩次，G9 權益已終止但投影尚未收到事件時本人只見一般拒絕。service.py 的 list_deliveries 共用 matches 過濾明細與查核，逐頁依 HistoryAuthority 重新比對，sales 只顯示獲授權的版本與採納，主管不能忽略指定版本。request_member_report_access 只有本租戶本人既有受理、送出或送達證據才提示歷史。持續 403 report_access_not_entitled，不簽票。修後合跑 73 過。
+- #608 CI 160582791159、供應者偽造逾時與 F1 至 F4 由 restore_delivery、remaining_delivery_flows、journal_loss 重驗。保留最後確切拒絕代次、回執否決、撤回前查原件、不可讀日誌、交易回滾及舊參照相容性。原稿與第二次查詢退修的基準、呼叫數及恢復操作見 [G18](ux5-journal-recovery.md)。160582791478 與 F4 清單沿用已發布無篩選欄位、會員拒讀碼，提案 DOM 同時斷言 customer_id 及 publication_id。
+- [remaining-contract](../../../database/proposals/ux-v5/delivery/remaining-contract.md) 及同名 patch 由 steward 接回。已更新工作台主管角色提案、查詢 DOM 及可重跑 PG 還原。現役 shared、API、事件及 PG migration 均未改。補丁僅在暫存副本套用，通知索引未部署。真實通路 NOT_CONNECTED。
+
+### S08.1、S08.2 與共同狀態
+
+核對 DeliveryMonitor、RedriveReconciliation、CorrectionWorkspace、PublicationMonitor 及 screens/research.tsx。S08.1 有發布、會員、通路、逐筆權益與原交付、四段結果、停止原因及原交易查詢。全部成功不需人工結案，部分未知查原筆，權益不符重驗，報告不可讀阻擋。仍須在正式畫面核對標的／方向／條件、權益時點、應收與排除分母、送前限制及失敗重試預覽，不能用可見列合計代替。S08.2 有處置類型、原因、新舊關聯、撤回及原版查核。修訂待簽、撤回完成、通知部分失敗與舊連結權益不足分開。仍須串接緊急停止及影響預覽、研究退回再簽、核准通知文字、附件對外範圍及舊連結策略。
+
+|共同狀態|S08.1 操作核對點|S08.2 操作核對點|
+|---|---|---|
+|初次載入|清單載入中不可提交|原件待讀不可處置|
+|真正空清單|清除篩選、原件不存在|無受影響者與查詢失敗分開|
+|載入失敗|重讀、舊資料禁變更|保留草稿，原版重查|
+|必填／跨欄錯誤|原因、原件及重試條件|理由、替換版與新簽章|
+|權限不足|隱藏命令、重新授權|禁止撤回、代客簽票|
+|他人已修改|412 後重讀原筆|衝突後重新選版|
+|外部處理中|阻擋連點，202 不解鎖|處理中互斥、修訂待簽|
+|結果未知|僅查原鍵|分開查通知回執|
+|退回補正|無效或過期轉重審|回研究修訂，不沿用原簽章|
+|恢復完成|重讀逐筆結果|原版修復重查，通知逐人恢復|
+|不採用／撤回／終止|不採用不等於未讀，終止停新訊號|撤回留史，保留必要通知證據|
+
+以上為核對點。候選工程證據是合成 DOM 及後端測試，非逐格實機通過。原稿 e6860703a5c3fa1743d0031928b95c8d03653df6 為設計參照。此版 1440×900 jsdom 不量測佈局，未取得同版 Chromium 或 Windows Edge 畫面原件。VM 禁止啟動預覽與瀏覽器服務。母卡仍須實機核對 1280、1440、1600 寬度、繁中、焦點、鍵盤、截圖、送出請求、清單重讀及回原件。
