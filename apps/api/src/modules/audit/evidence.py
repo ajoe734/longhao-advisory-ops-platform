@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import UTC, date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import lru_cache
 from itertools import islice
 from typing import Iterator
@@ -50,16 +51,28 @@ def _in_scope(row: dict, record: dict, actor: Principal, occurred_utc: datetime)
     )
 
 
-def _observable(row: dict, record: dict, actor: Principal, occurred_utc: datetime, *, allow_restricted: bool = False) -> bool:
-    # Preserve the M14 classification boundary even when the principal has
-    # several roles. Restricted AML evidence is only observable when an
-    # approved in-plan limited-purpose access grant exists for this plan.
-    allowed_classifications = {"internal", "aml_restricted"} if allow_restricted else {"internal"}
-    return (
-        _in_scope(row, record, actor, occurred_utc)
-        and row["classification"] in allowed_classifications
-        and row["action"] != "restricted"
-    )
+@dataclass(frozen=True)
+class _Recheck:
+    submitted: datetime
+    as_of: datetime
+    sources: tuple[dict, ...]
+
+    def matches(self, row: dict, occurred: datetime) -> bool:
+        # M14 emits get/list audit entries even for an ordinary page view.
+        verb = row["action"].rsplit(".", 1)[-1].split("_", 1)[0]
+        if occurred <= self.submitted or verb in {"get", "list", "read", "view", "query", "search", "download"}:
+            return False
+        for source in self.sources:
+            if source["aggregate_type"] != row["aggregate_type"]:
+                continue
+            if source["aggregate_id"] == row["aggregate_id"]:
+                return True
+            # A new case must repeat the sampled operation. Never extend an
+            # in-plan restricted grant to another subject.
+            if (source["classification"] == row["classification"] == "internal"
+                    and source["action"] == row["action"]):
+                return True
+        return False
 
 
 @lru_cache(maxsize=1)
@@ -135,13 +148,9 @@ class M14AuditEvidence:
 
     def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str,
               *, limitations: set[str] | None = None,
-              recheck_window: tuple[str, str, datetime] | None = None) -> Iterator[dict]:
+              recheck: _Recheck | None = None) -> Iterator[dict]:
         approved_scope(plan)
-        as_of = datetime.fromisoformat(plan["approval"]["at"])
-        if recheck_window:
-            # Retain approved subjects and grants. Control dates include the final UTC day.
-            start, end, as_of = recheck_window
-            plan = {**plan, "period_start": start, "period_end": (date.fromisoformat(end) + timedelta(days=1)).isoformat()}
+        as_of = recheck.as_of if recheck else datetime.fromisoformat(plan["approval"]["at"])
         allow_restricted = _restricted_granted(plan, actor)
         while True:
             batch = self._page(actor, cursor, 200, as_of, correlation_id, allow_restricted=allow_restricted)
@@ -164,10 +173,18 @@ class M14AuditEvidence:
                 if occurred_utc > as_of or type(row["version"]) is not int:
                     raise _invalid_page()
                 previous = identifier
-                if _observable(row, plan, actor, occurred_utc, allow_restricted=allow_restricted):
+                if row["tenant_id"] != str(actor.tenant_id):
+                    continue
+                if recheck:
+                    if not recheck.matches(row, occurred_utc):
+                        continue
+                elif not _in_scope(row, plan, actor, occurred_utc):
+                    continue
+                restricted = row["classification"] == "aml_restricted"
+                if row["action"] != "restricted" and (row["classification"] == "internal"
+                                                     or (restricted and allow_restricted)):
                     visible.append(row)
-                elif (limitations is not None and row["classification"] == "aml_restricted"
-                      and _in_scope(row, plan, actor, occurred_utc)):
+                elif limitations is not None and restricted:
                     limitations.add("restricted_aml")
             if next_cursor is not None and (not rows or next_cursor != previous):
                 raise _invalid_page()
@@ -188,19 +205,17 @@ class M14AuditEvidence:
         if not finding["created_at"][:10] <= start <= end <= latest["at"][:10]:
             raise PlatformError(409, "AUDIT_OPERATING_PROOF_REQUIRED", "請退回補正缺失建立後的實際控制運作期間。")
         paper = next(item for item in plan["workpapers"] if item["id"] == finding["workpaper_id"])
-        subjects = {(item["source"]["aggregate_type"], item["source"]["aggregate_id"])
-                    for item in plan["samples"] if item["id"] in paper["sample_ids"]}
+        sources = tuple(item["source"] for item in plan["samples"] if item["id"] in paper["sample_ids"])
+        scope = _Recheck(submitted, now, sources)
         snapshots = {}
-        for row in self._rows(actor, plan, None, correlation_id, recheck_window=(latest["at"][:10], now.date().isoformat(), now)):
-            if row["id"] not in ids or (row["aggregate_type"], row["aggregate_id"]) not in subjects:
+        for row in self._rows(actor, plan, None, correlation_id, recheck=scope):
+            if row["id"] not in ids:
                 continue
-            occurred = datetime.fromisoformat(row["occurred_at"]).astimezone(UTC)
-            if submitted < occurred:
-                snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
-                snapshots[row["id"]] = {"snapshot": snapshot, "source_sha256": digest(snapshot),
-                                        "captured_at": wire_time(now), "captured_by": str(actor.actor_id)}
+            snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
+            snapshots[row["id"]] = {"snapshot": snapshot, "source_sha256": digest(snapshot),
+                                    "captured_at": wire_time(now), "captured_by": str(actor.actor_id)}
         if set(ids) != snapshots.keys():
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點、符合底稿主體的新事件。")
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點的非讀取事件，限底稿原主體或同類型、同動作的內部新案件。")
         return [snapshots[key] for key in ids]
 
     def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str) -> dict:
