@@ -607,11 +607,13 @@ class LegendflowDeliveryService:
                     items[message.id] = item
                     continue
                 projection = state.publications.get((context.tenant_id, message.publication_id))
-                item.update(purpose=message.purpose, report_version_id=message.rendered_asset_id,
-                            link_check_available=not message.is_notice and grant is None,
-                            publication_state=projection.state if projection else None,
-                            correction_publication_id=projection.correction_publication_id if projection else None,
-                            entitlement_id=message.entitlement_id,
+                # The unfiltered advice list is also the published S08.1 receipt contract.
+                if publication_id or customer_id or check_delivery_id or grant or message.is_notice:
+                    item.update(purpose=message.purpose, report_version_id=message.rendered_asset_id,
+                                link_check_available=not message.is_notice and grant is None,
+                                publication_state=projection.state if projection else None,
+                                correction_publication_id=projection.correction_publication_id if projection else None)
+                item.update(entitlement_id=message.entitlement_id,
                             entitlement_version=message.checked_entitlement_version,
                             replaces_delivery_id=message.replaces_delivery_id, receipts=[])
                 if check_delivery_id and not message.is_notice:
@@ -788,14 +790,16 @@ class LegendflowDeliveryService:
             default_status=202, before_idempotency_check=check_and_burn_nonce, area="webhook",
         )
 
-    def _lookup(self, tenant: str, message_id: str, channel: str, key: str, known_reference: str | None) -> SendOutcome:
+    def _lookup(self, tenant: str, message_id: str, channel: str, key: str, known_reference: str | None,
+                *, sent_timeout: bool = False) -> SendOutcome:
         result = self.channel_send.lookup(channel, key)
         if (not isinstance(result, SendOutcome) or result.outcome not in {"accepted", "rejected", "timeout", "unknown"}
                 or result.idempotency_key not in (None, key)
-                or (result.provider_message_id and not known_reference and not result.idempotency_key)
+                or (result.provider_message_id and not known_reference and not result.idempotency_key
+                    and not (sent_timeout and result.outcome == "accepted"))
                 or not self.send_journal.agrees(tenant, message_id, key, result)):
-            # A restored row may have lost its provider reference. Do not bind
-            # an unsolicited reference unless the provider echoes the request key.
+            # Legacy lookup can confirm a recorded send timeout without a key echo.
+            # Lookup-only attempts cannot grant that exception or authorize a resend.
             return SendOutcome("unknown", error_code="provider_lookup_mismatch")
         return result
 
@@ -827,22 +831,28 @@ class LegendflowDeliveryService:
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
         command = (context.actor_id, "reconcile_delivery", idempotency_key)
 
-        def fetch(state: StoreState) -> Delivery | None:
+        def fetch(state: StoreState) -> tuple[Delivery | None, bool]:
             # A single consistent read prevents seeing a winner's bumped version
             # without its receipt between two separate preflight queries.
             if (context.tenant_id, *command) in state.idempotency:
-                return None
+                return None, False
             message = state.deliveries.get((context.tenant_id, delivery_id))
             if message is None:
                 raise NotFoundError("delivery was not found")
             self._cas(message.version, expected_version)
-            return message
+            sent_timeout = message.status == "unknown" and any(
+                tenant == context.tenant_id and attempt.message_id == message.id
+                and attempt.outcome == "unknown" and attempt.error_code == "provider_send_timeout"
+                for (tenant, _), attempt in state.attempts.items()
+            )
+            return message, sent_timeout
 
-        snapshot = self.repository.read(fetch, scope=Scope(context.tenant_id, "reconcile", command))
+        snapshot, sent_timeout = self.repository.read(fetch, scope=Scope(context.tenant_id, "reconcile", command))
         started_at = self._clock()
         try:
             outcome = None if snapshot is None else self._lookup(
                 snapshot.tenant_id, snapshot.id, snapshot.channel, snapshot.provider_idempotency_key, snapshot.provider_message_ref,
+                sent_timeout=sent_timeout,
             )
         except (TimeoutError, ConnectionError):
             # No provider evidence was received. Leave the version and
@@ -1333,7 +1343,9 @@ class LegendflowDeliveryService:
                 provider=CHANNEL_PROVIDER_NAME.get(message.channel, message.channel),
                 outcome={"accepted": "accepted", "rejected": "rejected", "timeout": "unknown", "unknown": "unknown"}[result.outcome],
                 started_at=started_at, finished_at=finished_at, created_at=finished_at, updated_at=finished_at,
-                provider_message_id=result.provider_message_id, error_code=result.error_code,
+                provider_message_id=result.provider_message_id,
+                error_code=("provider_send_timeout" if awaiting_lookup and result.outcome == "timeout" and not result.error_code
+                            else result.error_code),
             )
             state.attempts[(tenant_id, attempt.id)] = attempt
 
