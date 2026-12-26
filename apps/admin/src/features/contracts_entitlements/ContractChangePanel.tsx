@@ -88,10 +88,10 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
     }}>
       {current && <p>目前期間至 {taipeiTime(current.service_period_end)}；目前固定費用 {price ? `${price} ${current.untaxed_service_amount.currency}` : "多項服務，請分別由新申辦處理"}</p>}
       <label>新期間起始（臺北時間）
-        <input type="datetime-local" required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
+        <input type="datetime-local" disabled={busy} required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
       <button type="button" disabled={!current || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>
-      <label>固定費用<input required inputMode="decimal" value={amount} onChange={event => changeAmount(event.target.value)} /></label>
-      <label>客戶同意證據 ID<input value={consent} required={priceChanged} onChange={event => setConsent(event.target.value)} /></label>
+      <label>固定費用<input disabled={busy} required inputMode="decimal" value={amount} onChange={event => changeAmount(event.target.value)} /></label>
+      <label>客戶同意證據 ID<input disabled={busy} value={consent} required={priceChanged} onChange={event => setConsent(event.target.value)} /></label>
       {priceChanged && <p>固定費用須符合公司核定方案。變更費用或起始時間後，請核對客戶同意的新版證據。</p>}
       {difference < 0 && <p role="alert">與目前期間重疊 {Math.abs(difference).toFixed(1)} 天，會重複收費。請修正起始日或接續目前期間。</p>}
       {difference > 0 && <p role="alert">與目前期間相隔 {difference.toFixed(1)} 天沒有服務。請修正起始日或接續目前期間。</p>}
@@ -106,10 +106,10 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
         onTerminate({ requestedAt: fromTaipei(requested), effectiveAt: fromTaipei(end), reasonCode: reason.trim(), evidenceId: evidence.trim() });
       }
     }}>
-      <label>客戶請求收到時間（臺北時間）<input type="datetime-local" required value={requested} onChange={event => setRequested(event.target.value)} /></label>
-      <label>契約核定終止生效時間（臺北時間）<input type="datetime-local" required value={end} onChange={event => setEnd(event.target.value)} /></label>
-      <label>原因代碼<input required maxLength={80} value={reason} onChange={event => setReason(event.target.value)} /></label>
-      <label>終止通知證據 ID<input required value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
+      <label>客戶請求收到時間（臺北時間）<input type="datetime-local" disabled={busy} required value={requested} onChange={event => { setRequested(event.target.value); setEvidence(""); }} /></label>
+      <label>契約核定終止生效時間（臺北時間）<input type="datetime-local" disabled={busy} required value={end} onChange={event => { setEnd(event.target.value); setEvidence(""); }} /></label>
+      <label>原因代碼<input disabled={busy} required maxLength={80} value={reason} onChange={event => { setReason(event.target.value); setEvidence(""); }} /></label>
+      <label>終止通知證據 ID<input disabled={busy} required value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
       <p>權益於生效時間截止，不等退款完成；退款與收入調整由財會依原款項處理。</p>
       <button type="submit" disabled={!canTerminate || busy || !requested || !end || !reason.trim() || !evidence.trim()}>登記終止生效</button>
     </form>}

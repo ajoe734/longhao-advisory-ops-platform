@@ -649,6 +649,11 @@ test("a termination sends the operator's own dates and names what is not affecte
   assert.ok(ui.button("登記終止生效").disabled);
   ui.type("終止通知證據 ID", uuid(61));
   await until(() => !ui.button("登記終止生效").disabled, "complete form");
+  ui.type("原因代碼", "new_reason");
+  await until(() => ui.button("登記終止生效").disabled && !ui.field("終止通知證據 ID").value, "old notice cleared");
+  ui.type("原因代碼", "customer_request");
+  ui.type("終止通知證據 ID", uuid(61));
+  await until(() => !ui.button("登記終止生效").disabled, "notice checked");
   ui.button("登記終止生效").click();
   await until(() => ui.posts.length === 1, "termination");
   assert.deepEqual(ui.posts[0].body, { requested_at: "2026-12-20T02:00:00.000Z", effective_at: "2027-01-30T16:00:00.000Z",
@@ -870,4 +875,22 @@ test("S04.3 a missing second rights page cannot erase the parallel contract", as
   ui.button("重新查詢權益").click();
   await until(() => /RESEARCH_ACCESS.*MODEL_SIGNAL/.test(drawer(ui)), "complete list");
   assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 incomplete termination receipt triggers a read without releasing the key", async t => {
+  let ended = false;
+  const row = () => Response.json(ended ? { ...contract, version: 3, state: "terminated", terminated_at: at, allowed_actions: [] } : contract,
+    { headers: { ETag: ended ? '"3"' : '"2"' } });
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: row,
+    ["POST " + contractUrl + "/termination"]: () => { ended = true; return row(); },
+    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, refund: ended
+      ? { state: "review_pending", id: null, confirmed_at: null } : null }),
+  } });
+  (await prepareChange(ui, "termination")).click();
+  await ui.waitFor("結果尚未確認");
+  await ui.waitFor("退款待查");
+  assert.match(drawer(ui), /終止已生效/);
+  assert.ok(drawer(ui).includes(ui.posts[0].key));
+  assert.equal(ui.posts.length, 1);
 });

@@ -579,7 +579,12 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
           || receipt.application_id !== value.application_id || receipt.version !== value.version + 1
           || result.etag !== '"' + receipt.version + '"'
           || Date.parse(receipt.termination_requested_at ?? "") !== Date.parse(request.requestedAt)
-          || Date.parse(receipt.termination_effective_at ?? "") !== Date.parse(request.effectiveAt)) return;
+          || Date.parse(receipt.termination_effective_at ?? "") !== Date.parse(request.effectiveAt)) {
+          // Refresh the two timelines even if the response cannot identify the
+          // original write. A GET does not release the unknown marker.
+          if (session.live) reload();
+          return;
+        }
       } else {
         const result = await api.createContractAmendment(id, etag, {
           amendment_type: "renewal", new_package_version_id: value.package_version_id, effective_at: request.effectiveAt,
@@ -611,6 +616,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
     {contract.kind === "ready" && contract.value.state === "terminated" &&
       <StatePanel kind="terminal" status="已終止" effective={contract.value.terminated_at ?? "未提供"}
         impact={`契約 ${id} 的對應服務`} />}
+    {contract.kind === "error" && <button type="button" onClick={reload}>重試讀取契約</button>}
     <CaseDrawer available={contract.kind === "ready"} open="契約變更、續期與終止" title="契約變更、續期與終止影響">
       {hold?.kind === "unknown" && <StatePanel kind="unknown" request={hold.key} sent={hold.sent}
         owner="契約營運" last="尚無命令回執" query={reload}
