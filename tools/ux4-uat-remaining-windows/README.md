@@ -23,7 +23,7 @@
 | 項目 | 結果 |
 | --- | --- |
 | 收證提交（Commit A） | `c9662dbcce65aa3f31cdd781d85fac3b1bab38bc` |
-| Run／attempt | [52001664793](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52001664793)／1（`2026-12-26T20:19:05.773824+00:00` → `2026-12-26T20:21:36.802028+00:00`，job `3m15s`） |
+| Run／attempt | [52001664793](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52001664793)／1 |
 | `run_id` | `f5ea4ed9-e931-48b0-aa55-d3f9084759f9` |
 | 主控台 Operations Receipt SHA-256 | `11c73ca1825cef5041a89fa26e31eb96f06058b47ea583d5465ac8fb54fc886d` |
 | `records.json` SHA-256 | `4af8c9fb854ee7b89fa0fa69b7302cde1735bca96bcaa24662ef387b3e7022f6` |
