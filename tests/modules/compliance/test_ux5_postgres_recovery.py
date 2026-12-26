@@ -28,6 +28,7 @@ from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Command, PlatformError, Request
 from modules.compliance.http import SyntheticEvidencePort, _MATERIAL_NAMESPACE
 from modules.compliance.repository import ComplianceConfig, PostgresConfig
+from modules.compliance.usage_review import DEVIATIONS, STATE_FIELDS, published_state
 from modules.compliance.service import (
     CREATE, DECIDE, MATERIAL, POLICY, POLICY_DECIDE, PROPOSE, REVISE, SUBMIT, USE, ComplianceService,
 )
@@ -317,6 +318,11 @@ def _recover(client, attempts):
     assert current.headers["X-Actor-Id"] == str(MARKETER.actor_id)
     assert current.headers["X-Tenant-Id"] == str(TENANT)
     assert current.json()["versions"][-1]["state"] == "withdrawn"
+    assert STATE_FIELDS.isdisjoint(current.json())
+    [case] = read(client, path + "/usage-review").json()["deviations"]
+    assert case["kind"] == "withdrawal" and case["state"] == "open"
+    assert case["targets"][0]["use_ids"] == [current.json()["uses"][0]["id"]]
+    assert case["takedown_summary"]["pending"] == [case["targets"][0]["id"]]
     assert [ref["revision"] for ref in current.json()["uses"][0]["policy_versions"]] == [1] * 4
     board = read(client, "/policies")
     assert board.headers["ETag"] == '"11"'
@@ -378,7 +384,7 @@ def test_postgres_cross_process_original_receipts(cluster):
         SELECT v.aggregate_id,v.version,a.action,a.actor_id,o.event_id,o.event_type,o.sequence_no,o.correlation_id,
                r.idempotency_key,r.request_sha256,r.response_status,r.redacted_response,
                v.xmin=a.xmin AND a.xmin=o.xmin AND o.xmin=r.xmin,a.prior_hash,a.event_hash,
-               v.state || v.projection
+               v.state,v.projection
         FROM compliance.command_revision v
         JOIN core.audit_event a ON (a.tenant_id,a.id)=(v.tenant_id,v.audit_id)
         JOIN core.outbox o ON (o.tenant_id,o.event_id)=(v.tenant_id,v.event_id)
@@ -398,7 +404,14 @@ def test_postgres_cross_process_original_receipts(cluster):
                               cmd.idempotency_key, command_fingerprint(cmd), status)
         assert set(saved[11]) == {"aggregate_type", "aggregate_id", "version", "event_id", "snapshot_sha256"}
         assert saved[12] and saved[13] == previous
-        assert saved[15] == original
+        state, projection = saved[15:]
+        assert state.keys().isdisjoint(projection)
+        assert STATE_FIELDS.isdisjoint(original) and STATE_FIELDS.isdisjoint(projection)
+        assert published_state(state) | projection == original
+        if proof["operation"] == DECIDE and proof["payload"]["decision"] == "withdraw":
+            [case] = state[DEVIATIONS]
+            assert case["withdrawal"] == original["versions"][-1]["decisions"][-1]
+            assert case["targets"][0]["use_ids"] == [original["uses"][0]["id"]]
         previous = saved[14]
 
 

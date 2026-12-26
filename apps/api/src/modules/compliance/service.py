@@ -798,10 +798,9 @@ class ComplianceService:
             effective = state["versions"][state["effective_revision"] - 1]
             if effective["created_by"] != str(actor.actor_id):
                 actions.append("withdraw_compliance_material")
-        published = {key: value for key, value in state.items() if key not in usage_review.STATE_FIELDS}
         effective = state["effective_revision"] and state["versions"][state["effective_revision"] - 1]
         return {
-            **published, "allowed_actions": actions,
+            **usage_review.published_state(state), "allowed_actions": actions,
             "metrics_by_source": _metrics(usage_review.qualified_uses(state)),
             "approval_period": approval_period(effective, utc_now()) if effective else None,
             "claim_gaps": claim_gaps(state["versions"], current),

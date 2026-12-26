@@ -40,6 +40,11 @@ SCOPE_FIELDS = ("purpose", "audience", "channel")
 POLICY_STATUS = {"filing_type": "TBD", "retention_period": "TBD", "validity_period": "TBD"}
 
 
+def published_state(state: Mapping) -> dict:
+    """The revision fields shared by the material API and its persisted receipt."""
+    return {key: value for key, value in state.items() if key not in STATE_FIELDS}
+
+
 @dataclass(frozen=True, slots=True)
 class Publication:
     """What the source itself found live at one placement."""
