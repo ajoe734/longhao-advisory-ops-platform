@@ -314,6 +314,9 @@ class CustomerIdentityApplicationService:
                         proposer_id=context.actor_id,
                         evidence_asset_ids=[proof_ref],
                         reason_code="external_subject_conflict",
+                        # A conflicting link proof (sign-up or re-verification) does not prove
+                        # two accounts belong to one person; leave statements empty so
+                        # identity_evidence_required stays true until submitted via propose_customer_merge.
                         created_at=now,
                         updated_at=now,
                     )
@@ -435,6 +438,11 @@ class CustomerIdentityApplicationService:
         def mutate(state: StoreState) -> _Outcome:
             self._stored_customer(state, context.tenant_id, source_id)
             self._stored_customer(state, context.tenant_id, target_id)
+            if state.sign_up_proofs(context.tenant_id, {source_id, target_id}).intersection(evidence_ids):
+                raise ValidationError(
+                    "帳號註冊時的驗證紀錄只能說明該帳號，不能作為本人驗證依據", code="sign_up_proof_not_evidence",
+                    field_name="evidence_asset_ids",
+                )
             if self._open_merge_exists(state, context.tenant_id, source_id, target_id):
                 existing = next(
                     case for (tenant, _), case in state.merge_cases.items()
@@ -505,7 +513,7 @@ class CustomerIdentityApplicationService:
                 raise ConflictError("merge case is already decided", code="merge_case_already_decided")
             if context.actor_id in case.makers:
                 raise ForbiddenError("maker cannot review the same merge case", code="maker_checker_violation")
-            if body["decision"] == "approve" and case.contact_hint_only:
+            if body["decision"] == "approve" and case.identity_evidence_required:
                 # The reviewer's own attachment does not count, or one person would decide alone.
                 raise ValidationError(
                     "聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據", code="identity_evidence_required",
@@ -2170,7 +2178,7 @@ class CustomerIdentityApplicationService:
                 "reason_code": case.reason_code,
                 "evidence_asset_ids": list(case.evidence_asset_ids),
                 "reviewer_evidence_asset_ids": list(case.reviewer_evidence_asset_ids),
-                "identity_evidence_required": case.contact_hint_only,
+                "identity_evidence_required": case.identity_evidence_required,
                 "statements": [row.to_api() for row in case.statements],
             }
             sides = [(side, customer_id, state.linked_customers(context.tenant_id, customer_id)) for side, customer_id in (
@@ -2264,7 +2272,7 @@ class CustomerIdentityApplicationService:
         # reader list (for example KYC and finance reviewers).  Reusing the
         # ordinary reader would silently turn every one of those legitimate
         # Customer 360 reads into a 403.
-        def customer_projection(state: StoreState) -> tuple[dict[str, Any], set[str], list[dict[str, Any]], bool, dict[str, Any]]:
+        def customer_projection(state: StoreState) -> tuple[dict[str, Any], set[str], list[dict[str, Any]], bool, dict[str, Any], bool]:
             customer = self._stored_customer(state, context.tenant_id, customer_id, resolve_alias=True)
             self._audit(
                 state,
@@ -2283,9 +2291,9 @@ class CustomerIdentityApplicationService:
             ), state.registration_unchecked(context.tenant_id, linked), {
                 "pending": customer.id in waiting,
                 "case_ids": self._duplicate_review_case_ids(state, customer.id, context),
-            }
+            }, state.specialist_handling(context.tenant_id, linked)
 
-        customer, linked, registrations, unchecked, identity_review = self.repository.atomic(customer_projection, scope=Scope.of(context))
+        customer, linked, registrations, unchecked, identity_review, specialist_handling = self.repository.atomic(customer_projection, scope=Scope.of(context))
         snapshots = self._customer_sources(context.tenant_id, linked, self._customer_360_sources(context))
         now = wire_time(self._clock())
         sources = []
@@ -2300,7 +2308,8 @@ class CustomerIdentityApplicationService:
                 "items": rows,
                 "error_code": item.error_code,
             })
-        return {"customer": customer, "sources": sources, "identity_review": identity_review}
+        return {"customer": customer, "sources": sources, "identity_review": identity_review,
+                "specialist_handling": specialist_handling}
 
     def _registration_rows(self, state: StoreState, context: ActorContext, customers: set[str]) -> list[dict[str, Any]]:
         """The conclusion that applies to each latest website version."""

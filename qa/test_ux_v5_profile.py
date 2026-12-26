@@ -154,8 +154,11 @@ def test_reasons_and_open_questions_follow_the_contract(desk):
     known, new = desk.arrive(phone=phone), desk.arrive(phone=phone)
     [case] = desk.receipt(new.rid)["duplicate_review_case_ids"]
     refused(desk.decide(case, "approve"), 422, "identity_evidence_required")
-    added = desk.merge(new.customer, known.customer, reason="網站身分驗證完成")
-    assert (added["id"], desk.decide(case, "approve", version=2).status_code) == (case, 200)
+    assert desk.decide(case, "request_changes").status_code == 200
+    asked = valid("MergeCase", desk.read(SUPERVISOR, f"/customer-merges/{case}"))
+    assert (asked["status"], asked["identity_evidence_required"]) == ("evidence_requested", True)
+    case = desk.merge(new.customer, known.customer, reason="網站身分驗證完成")["id"]
+    assert desk.decide(case, "approve").status_code == 200
     shown = valid("MergeCase", desk.read(SUPERVISOR, f"/customer-merges/{case}"))
     assert [(row["role"], row["reason_code"]) for row in shown["statements"]] == [
         ("proposal", "網站身分驗證完成"), ("review", "synthetic_review")]

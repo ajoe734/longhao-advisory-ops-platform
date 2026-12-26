@@ -204,6 +204,18 @@ class StoreState:
             return "refresh_required"
         return app.kyc_status
 
+    def specialist_handling(self, tenant_id: str, customers: set[str]) -> bool:
+        """Whether the responsible unit has answered for an application without releasing it.
+
+        Only this yes or no leaves M01. Without a ``business_clearance_id`` the unit has not
+        answered yet, so the default ``pending`` says nothing about the application.
+        """
+        return any(
+            app.business_clearance_id is not None and app.business_clearance != "approved"
+            and app.state not in {"rejected", "withdrawn"}
+            for (tenant, _), app in self.applications.items() if tenant == tenant_id and app.customer_id in customers
+        )
+
     def survivor(self, tenant_id: str, customer_id: str) -> str:
         """The current record of a person. Stored rows keep the customer they were received for."""
         len(self.aliases)  # Loads them once. A list resolves a customer for every row.
@@ -221,6 +233,16 @@ class StoreState:
             size = len(linked)
             linked.update(member for link in links if linked.intersection(link) for member in link)
         return linked
+
+    def sign_up_proofs(self, tenant_id: str, customers: set[str]) -> set[str]:
+        """The proofs that created or linked these customers' accounts, including records merged with them.
+
+        M01 cites one when two accounts share a contact. Each verifies its own account and
+        cannot show that two accounts belong to one person.
+        """
+        people = set().union(*(self.linked_customers(tenant_id, customer) for customer in customers))
+        return {row.proof_ref for (tenant, _), row in self.identities.items()
+                if tenant == tenant_id and row.customer_id in people}
 
     def unresolved_identities(self, tenant_id: str) -> set[str]:
         """Customers proposed as a duplicate whose pair has no conclusion yet.

@@ -99,7 +99,7 @@ export function Customer360({
   if (state.kind === "empty") return <StatePanel kind="empty" scope={state.message} updated="未提供" clear={onReload} />;
   if (state.kind === "processing") return <StatePanel kind="pending" request={state.receiptId} owner="契約營運"
     sent="未提供" last="未提供" next="重查客戶資料" query={onReload} />;
-  const { customer, sources, identity_review: identity } = state.value;
+  const { customer, sources, identity_review: identity, specialist_handling: specialist } = state.value;
   if (state.kind === "conflict") return <StatePanel kind="changed" viewed={String(customer.version)}
     current={String(state.currentVersion)} differences={<button onClick={onReload}>重讀客戶資料</button>} />;
   if (state.kind === "stale") return <StatePanel kind="failed" title={state.message} reference="客戶資料" retry={onReload}
@@ -118,6 +118,7 @@ export function Customer360({
       <p>{customer.id}・版本 {customer.version}・更新 {localTime(customer.updated_at)}</p>
       <p>原始來源 {customer.original_marketing_attribution_id ?? "未提供"}・維護人 {customer.maintenance_owner_id ?? "未提供"}</p>
       {customer.status === "blocked" ? <p role="status">限制處理中，請聯繫專責單位。</p> : <p>客戶狀態 {customer.status}</p>}
+      {specialist && <p role="status"><strong>限制處理中</strong>・部分申辦事項由專責處理，請聯繫專責單位。</p>}
       {website.map(item => <p key={String(item.registration_id)}>網站資料{item.registration_id ? `第 ${item.registration_version} 版` : ""}・{valueFor("profile", "state", item.state)}</p>)}
       {stale.length > 0 && <p role="status"><strong>資料過期</strong>・{stale.length} 項投資資料結論已逾覆核日，或網站最新資料尚未核對。完成前不可用於新承接，請由原流程更新，勿手填。</p>}
       {effective.length > 1 && <p role="status">多契約並行・有效契約 {effective.length} 份，請分別核對期間及權益。</p>}
