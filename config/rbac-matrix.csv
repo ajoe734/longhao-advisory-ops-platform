@@ -256,8 +256,8 @@ M03,evaluate_portfolio_matching,POST,/customers/{customer_id}/portfolio-matching
 M03,get_member_portfolio_matching,GET,/member/portfolio-matching,member,self,verified member identity + linked customer + model_signal_subscription.customer_display
 M03,choose_member_portfolio_matching,POST,/member/portfolio-matching/selection,member,self,verified member identity + exact workspace version + current eligibility and model_signal_subscription.customer_display for selection + redacted decline/resume without display
 M03,get_portfolio_matching_metrics,GET,/portfolio-matching/metrics,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose
-M07,get_research_case_workbench,GET,/review-cases/{review_case_id}/research-workbench,analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,tenant + case assignee or authorized reviewer
-M07,download_research_artifact,GET,/review-cases/{review_case_id}/research-artifacts/{asset_id},analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,case scope + scoped asset ID and digest
+M07,get_research_case_workbench,GET,/review-cases/{review_case_id}/research-workbench,analyst|analyst_reviewer|compliance_reviewer|research_supervisor,tenant_and_scope,tenant + case assignee or authorized reviewer
+M07,download_research_artifact,GET,/review-cases/{review_case_id}/research-artifacts/{asset_id},analyst|analyst_reviewer|compliance_reviewer|research_supervisor,tenant_and_scope,case scope + scoped asset ID and digest
 M07,upload_research_version,POST,/review-cases/{review_case_id}/research-versions,analyst,tenant_and_scope,case assignee + version CAS + immutable artifact
 M07,review_research_workbench_version,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/review,analyst_reviewer|compliance_reviewer,tenant_and_scope,exact revision + effective review role + maker_checker
 M07,set_research_publication_scope,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope,analyst,tenant_and_scope,case assignee + current reviewed intake revision + Decision scope + version CAS + idempotency
@@ -265,3 +265,17 @@ M03,get_portfolio_matching_clarification,GET,/customers/{customer_id}/portfolio-
 M03,record_portfolio_matching_judgement,POST,/customers/{customer_id}/portfolio-matching/clarification,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version + model_signal_subscription.customer_display + in-force contract evidence for service handling
 M03,get_portfolio_matching_contract_impact,GET,/customers/{customer_id}/portfolio-matching/contract-impact,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display + contract source reauthorization
 M03,get_customer_available_services,GET,/customers/{customer_id}/available-services,sales,tenant_and_scope,tenant + neutral eligible-service projection + model_signal_subscription.customer_display
+M07,adopt_research_source,POST,/review-cases/{review_case_id}/research-versions/adopt-source,analyst,tenant_and_scope,case assignee + current source digest + analyst eligibility + version CAS + idempotency
+M07,return_to_source_research_case,POST,/review-cases/{review_case_id}/return-to-source,analyst,tenant_and_scope,case assignee + open unsigned case + version CAS + idempotency
+M07,respond_issues_research_case,POST,/review-cases/{review_case_id}/issue-responses,analyst,tenant_and_scope,case assignee + open issue + version CAS + idempotency
+M07,resolve_issues_research_case,POST,/review-cases/{review_case_id}/issue-resolutions,analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,raising discipline only + answered issue + version CAS + idempotency
+M07,confirm_takeover_research_case,POST,/review-cases/{review_case_id}/takeover-confirmation,analyst,tenant_and_scope,current case assignee + exact current version + version CAS + idempotency
+M07,not_adopt_research_case,POST,/review-cases/{review_case_id}/not-adopt,analyst|research_supervisor,tenant_and_scope,case assignee or supervisor + nothing signed or pending + version CAS + idempotency
+M07,continue_research_on_source,POST,/review-cases/{review_case_id}/source-continuation,analyst,tenant_and_scope,original case assignee + validated replacement source + version CAS + idempotency
+M07,get_signing_package,GET,/report-versions/{report_version_id}/signing-package,analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,tenant + report lineage access; no credential or attachment content
+M07,get_signing_outcome,GET,/report-versions/{report_version_id}/signing-outcome,analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,tenant + report lineage access; read only across M05 to M09
+M07,list_signing_candidates,GET,/report-versions/{report_version_id}/signing-candidates,analyst_signer,tenant_and_scope,tenant + signer grant per report; inaccessible reports are omitted
+M07,query_original_signature,POST,/report-versions/{report_version_id}/signature-query,analyst_signer|compliance_reviewer,tenant_and_scope,original signer or compliance reviewer + original request only + idempotency
+M07,request_signing_batch,POST,/signing-batches,analyst_signer,tenant_and_scope,qualified signer + exact version of every item + explicit intent + idempotency
+M07,find_signing_batch,GET,/signing-batches,analyst_signer,tenant_and_scope,the signer who sent this request key
+M07,get_signing_batch,GET,/signing-batches/{signing_batch_id},analyst_signer|compliance_reviewer,tenant_and_scope,original signer or compliance reviewer

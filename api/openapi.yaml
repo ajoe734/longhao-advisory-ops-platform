@@ -36045,6 +36045,7 @@ components:
           - takeover_required
           - eligibility_blocked
           - closed
+        case_version: *id016
         allowed_actions:
           type: array
           items:
@@ -36322,6 +36323,7 @@ components:
       - allowed_reviews
       - allowed_publication_scope
       - stage
+      - case_version
       - allowed_actions
       - due_at
       - open_issues
@@ -36627,8 +36629,10 @@ components:
                 - hold
                 - correction
               rationale:
-                type: string
-                maxLength: 12000
+                anyOf:
+                - type: string
+                  maxLength: 12000
+                - type: 'null'
               valid_from: *id015
               valid_until: *id015
               messages:

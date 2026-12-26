@@ -137,7 +137,7 @@ ports:
     staging_evidence: [exact_package_hash, identity_binding, evidence_verification, callback_replay, timeout_lookup]
   analyst_signature_provider:
     owner: M07
-    operations: [request_analyst_signature, receive_analyst_signature, revoke_signature]
+    operations: [request_analyst_signature, receive_analyst_signature, revoke_signature, query_original_signature, request_signing_batch]
     provider_selection: pending_approved_signing_method
     output_event: report.signature_verified
     staging_evidence: [credential_at_signing, report_manifest_signed_file_hashes, prior_reviews, revocation, automatic_publication]

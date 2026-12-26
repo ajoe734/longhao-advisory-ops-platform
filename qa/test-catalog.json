@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 220,
+  "module_case_count": 224,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6495,6 +6495,110 @@
       "required_evidence": [
         "同一申辦的簽署、檢核、承接與付款引用",
         "原權益前後及 LegendFlow 合成回執"
+      ]
+    },
+    {
+      "id": "UAT-UX5-RESEARCH-001",
+      "requirement_id": "UC-06",
+      "module": "M07",
+      "title": "原稿直接採用，依據不足時逐項退回",
+      "given": "Pantheon 完整候選報告與附件，分析師已受派",
+      "when": "檢視後直接採用，或列出具體問題退回並於補回後重新確認",
+      "expected": "不需下載或重傳即可進入覆核與簽署，未回覆或未解決的問題不能以勾選通過",
+      "operation_ids": [
+        "adopt_research_source",
+        "return_to_source_research_case",
+        "respond_issues_research_case",
+        "resolve_issues_research_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "qa/test_ux_v5_research.py 與模組測試結果",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-RESEARCH-002",
+      "requirement_id": "UC-06",
+      "module": "M07",
+      "title": "不採用、改派接手與來源新版",
+      "given": "審查中決策失效、分析師揭露利益衝突或來源出現新版",
+      "when": "分析師不採用、主管改派合格人員、接手人確認目前版本，或接續新版來源",
+      "expected": "不採用為終態且沒有發布，衝突者不能接手，接手後舊確認不沿用，舊版與新版分案保存並互相連結",
+      "operation_ids": [
+        "not_adopt_research_case",
+        "confirm_takeover_research_case",
+        "continue_research_on_source",
+        "assign_review_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "qa/test_ux_v5_research.py 與模組測試結果",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-RESEARCH-003",
+      "requirement_id": "UC-07",
+      "module": "M07",
+      "title": "整包預覽、簽署結果與原筆查詢",
+      "given": "已固定的合成簽署包，供應商回覆成功、逾時、失敗、取消或摘要不符",
+      "when": "本人確認簽署，結果未知時查詢原請求",
+      "expected": "不產生第二筆簽署，確認未成立才可重試，摘要不符即隔離，簽署、可讀與交付分列",
+      "operation_ids": [
+        "get_signing_package",
+        "get_signing_outcome",
+        "query_original_signature",
+        "request_analyst_signature"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "qa/test_ux_v5_research.py 與模組測試結果",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-RESEARCH-004",
+      "requirement_id": "UC-07",
+      "module": "M07",
+      "title": "具體批次簽署與部分排除",
+      "given": "同一研究支持多筆已形成的決策，其中一筆在確認後變動",
+      "when": "逐項選取並送出固定清單",
+      "expected": "任一項變動則整批不送並指出該項，其餘可重新確認，簽後新增的決策不加入",
+      "operation_ids": [
+        "list_signing_candidates",
+        "request_signing_batch",
+        "find_signing_batch",
+        "get_signing_batch"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 正常、例外與負向權限",
+        "qa/test_ux_v5_research.py 與模組測試結果",
+        "任務合併 SHA 與 1440×900 瀏覽器驗收"
       ]
     }
   ]

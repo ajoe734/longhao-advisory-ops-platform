@@ -46,6 +46,7 @@ from modules.report_signature.ports import (
 )
 from modules.report_signature.postgres_repository import PostgresReportSignatureRepository, _comparable
 from modules.report_signature.repository import InMemoryRepository
+from modules.report_signature.signing import SigningBatchChanged, SigningDesk
 from modules.report_signature.service import ReportSignatureService, _CommandReceipt
 from workers.tasks.report_signature import tasks as m07_tasks
 from workers.tasks.report_signature.consumer import M07EventConsumer
@@ -453,6 +454,62 @@ def _process_three(dsn, signature_id):
     desk = _Desk(dsn, offset=120)
     revoked = desk.revoke(signature_id)
     return os.getpid(), revoked, desk.revoke(signature_id)
+
+
+def test_batch_and_original_query_survive_a_restart(pg):
+    """UC-07-B and UC-07-D: the frozen list and every query answer are read back by a new process."""
+    desk = _Desk(pg.dsn)
+    first, second = desk.frozen("batch-a"), desk.frozen("batch-b")
+    items = [{name: row[name] for name in ("version", "report_content_sha256", "bundle_manifest_sha256", "required_review_ids")}
+             | {"report_version_id": row["id"]} for row in (first, second)]
+    body = {"items": items, "exclusions": [], "credential_id": CREDENTIAL_ID, "signing_intent_confirmed": True}
+    changed = {**body, "items": [items[0], {**items[1], "bundle_manifest_sha256": "f" * 64}]}
+    with pytest.raises(SigningBatchChanged) as refused:
+        SigningDesk(desk.service).request_batch(desk.signer, changed, idempotency_key="batch-changed")
+    assert [row["report_version_id"] for row in refused.value.items] == [second["id"]] and desk.provider.opened == []
+    sent = SigningDesk(desk.service).request_batch(desk.signer, body, idempotency_key="batch-0001")
+    assert [row["state"] for row in sent.data["items"]] == ["waiting", "waiting"] and len(desk.provider.opened) == 2
+
+    later = _Desk(pg.dsn, offset=60)
+    restarted = SigningDesk(later.service)
+    assert restarted.batch_by_key(later.signer, "batch-0001") == sent.data
+    replay = restarted.request_batch(later.signer, body, idempotency_key="batch-0001")
+    assert replay.idempotency_replayed and replay.data == sent.data and later.provider.opened == []
+    with pytest.raises(DomainError) as hidden:
+        restarted.batch(ActorContext(TENANT, ANALYST, frozenset({"analyst_signer"})), sent.data["id"])
+    assert hidden.value.status == 404
+
+    # The first is parked as unknown. The provider's answer is recorded once and lets its own evidence settle it.
+    session = next(row for row in later.repository.snapshot().signature_requests.values() if row.report_version_id == first["id"])
+    later.repository.atomic(lambda state: setattr(state.signature_requests[TENANT, session.id], "manual_review_flagged_at", NOW))
+    later.provider.status = "verified"
+    asked = restarted.query_original(later.signer, first["id"], idempotency_key="query-0001")
+    assert asked.data["result"] == "established"
+    third = _Desk(pg.dsn, offset=120)
+    again = SigningDesk(third.service).query_original(third.signer, first["id"], idempotency_key="query-0001")
+    assert again.idempotency_replayed and again.data == asked.data
+    status = SigningDesk(third.service).signature_status(third.signer, first["id"])
+    assert status["state"] == "established" and [row["kind"] for row in status["attempts"][0]["receipts"]] == ["query"]
+    wire = {"id": session.id, "provider_session_ref": session.provider_transaction_id}
+    assert third.callback(wire, first).data["status"] == "accepted"
+
+    # The second did not happen. Only then can it be sent again, and the first is untouched.
+    third.provider.status = "failed"
+    assert SigningDesk(third.service).query_original(third.signer, second["id"], idempotency_key="query-0002").data["result"] == "failed"
+    final = SigningDesk(_Desk(pg.dsn, offset=180).service)
+    assert [row["state"] for row in final.batch(third.signer, sent.data["id"])["items"]] == ["verified", "failed"]
+    counts = _counts(pg)
+    assert (counts["report.signature_request"], counts["report.signature"]) == (2, 1)
+
+
+def test_common_reading_terms_are_part_of_the_stored_package(pg):
+    desk = _Desk(pg.dsn)
+    report = desk.service.create_report(desk.analyst, report_create_body(), idempotency_key="reading-report").data
+    body = {**report_version_body(), "common_reading": {"source_distribution_ref": "SYN-REDISTRIBUTION-01"}}
+    version = desk.service.create_report_version(desk.analyst, report["id"], body, expected_version=1, idempotency_key="reading-version").data
+    stored = _repository(pg.dsn).snapshot().versions[TENANT, version["id"]]
+    assert stored.to_api([])["common_reading"] == version["common_reading"] == stored.bundle_manifest["common_reading"]
+    assert canonical_hash(stored.bundle_manifest) == version["bundle_manifest_sha256"]
 
 
 def test_unknown_signature_is_recovered_across_processes_without_a_second_signature(pg):

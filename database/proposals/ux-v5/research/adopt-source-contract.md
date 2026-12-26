@@ -1,5 +1,7 @@
 # BUS-20-04｜研究工作台採用來源的契約增量
 
+> 2026-12-26 更新：UX5-RESEARCH 已把下列 operation 與投影納入 `api/build_contracts.py`，並重新產生 OpenAPI、操作目錄、權限矩陣與合成資料。以下保留提案原文。
+
 接回 UX5-RESEARCH W01/W02、S06.1。API steward 請在 `api/build_contracts.py` 現有 M07 ResearchWorkbench 區段追加下列 operation 和選填投影，再產生 OpenAPI、operation catalog 與消費端。此分支只改本庫研究 router 和內部 admin 消費端。尚未晉升共用契約，嚴格拒絕額外欄位的消費端須一併更新。
 
 ## 讀取

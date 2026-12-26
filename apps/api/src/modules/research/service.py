@@ -35,6 +35,7 @@ M06_STEPS = {
 }
 PROVENANCE = "ux4-research-draft-provenance"
 CHECKLIST = "ux4-research-review-checklist"
+PUBLICATION_SCOPE = "ux4-research-publication-scope"
 TAKEOVER = "ux5-research-takeover"
 CLOSURE = "ux5-research-closure"
 # M07 commands that must respect what was decided on the research page.
@@ -1221,7 +1222,7 @@ class ResearchWorkbench:
                 NAMESPACE_URL, f"longhao:research-publication-evidence:{scope.case.id}:{version.id}:{fingerprint}",
             ))
             scope_evidence = self.world.register_asset(
-                "ux4-research-publication-scope",
+                PUBLICATION_SCOPE,
                 content=json.dumps({
                     "draft_report_version_id": version.id,
                     "draft_report_content_sha256": version.report_content_sha256,

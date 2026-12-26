@@ -96,7 +96,7 @@ export interface SigningPackage {
   report_version_id: string; version: number; version_number: number; report_id: string; review_case_id: string;
   title: string; instrument_refs: InstrumentRef[]; state: ReportVersionState; report_text: string | null;
   decisions: Array<{
-    recommendation_version_id: string; action: string; rationale: string; valid_from: string; valid_until: string;
+    recommendation_version_id: string; action: string; rationale: string | null; valid_from: string; valid_until: string;
     messages: Array<{ channel: string; body: string; template_version: string }>;
   }>;
   attachments: Array<{ role: AttachmentRole; name: string; published: boolean; artifact: { id: string; filename: string } | null }>;

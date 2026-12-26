@@ -5,6 +5,7 @@ each owner recorded and never moves one of them.
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
@@ -19,7 +20,7 @@ from modules.report_signature.domain import ActorContext, DomainError, canonical
 from modules.report_signature.signing import SigningDesk
 
 from .artifacts import metadata
-from .service import ResearchWorkbench
+from .service import PUBLICATION_SCOPE, ResearchWorkbench
 
 # M08 job results in words a person can act on, and who acts.
 PUBLISH_BLOCKS = {
@@ -97,6 +98,9 @@ class SigningView:
         text = self._text(version)
         recommendations = self._read("M08", lambda state: [
             state.versions[tenant, key] for key in version.recommendation_version_ids if (tenant, key) in state.versions])
+        # M08 keeps only a reference to the reason. The text is in the signed evidence of the publication scope.
+        terms = next((json.loads(asset.content) for key in version.evidence_snapshot_asset_ids
+                      if (asset := self.world.assets.get(key)) and asset.label == PUBLICATION_SCOPE), {})
         needed = ["professional", *(["compliance"] if version.requires_compliance_review else [])]
         last = {row.review_type: row.decision for row in reviews}
         return {
@@ -105,7 +109,7 @@ class SigningView:
             "instrument_refs": report.instrument_refs, "state": version.status,
             "report_text": text.content if text else None,
             "decisions": [{
-                "recommendation_version_id": row.id, "action": row.action, "rationale": row.rationale,
+                "recommendation_version_id": row.id, "action": row.action, "rationale": terms.get("rationale"),
                 "valid_from": wire_time(row.valid_from), "valid_until": wire_time(row.valid_until),
                 "messages": [{"channel": item["channel"], "body": item["body"], "template_version": item["template_version"]}
                              for item in version.channel_texts if row.id in item["recommendation_version_ids"]],

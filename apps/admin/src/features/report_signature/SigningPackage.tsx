@@ -28,7 +28,7 @@ export function SigningPackage({ value }: { value: Package }) {
       <h3>支持的具體建議（{value.decisions.length} 件）</h3>
       <ul className="m07-items">{value.decisions.map((row) => <li key={row.recommendation_version_id}><details open>
         <summary>{actions[row.action] ?? row.action} · {value.instrument_refs.map((item) => `${item.market} ${item.instrument_code}`).join("、")}</summary>
-        <p>{row.rationale}</p>
+        <p>{row.rationale ?? "建議理由未附於簽署包"}</p>
         <p>適用 {taipeiTime(row.valid_from)} 至 {taipeiTime(row.valid_until)}</p>
         {row.messages.map((message) => <p key={message.channel}><strong>{message.channel}</strong>（{message.template_version}）：{message.body}</p>)}
       </details></li>)}</ul>
