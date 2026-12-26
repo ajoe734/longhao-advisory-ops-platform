@@ -18,6 +18,8 @@ from .quotes import FixedTerms, PlanEvidence, Quote, QuoteVersion, VerifiedPolic
 
 
 class QuoteReader(Protocol):
+    journal: PricingJournal
+
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None: ...
 
 
@@ -77,6 +79,12 @@ class SQLiteQuoteRepository:
         self.path = path
         with closing(sqlite3.connect(path, timeout=10)) as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS pricing_journal (
+                    tenant_id TEXT NOT NULL, resource_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    version INTEGER NOT NULL, actor_id TEXT NOT NULL, command_key TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL, document TEXT NOT NULL, recorded_at TEXT NOT NULL, outbox TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id,resource_id,kind,version), UNIQUE (tenant_id,command_key)
+                );
                 CREATE TABLE IF NOT EXISTS quote_head (
                     tenant TEXT NOT NULL, quote_id TEXT NOT NULL, version INTEGER NOT NULL,
                     PRIMARY KEY (tenant, quote_id)
@@ -139,6 +147,7 @@ class _Transaction:
         self.actor = str(principal.actor_id)
         self.tenant = str(principal.tenant_id)
         self.key = (self.tenant, str(quote_id))
+        self.journal = PricingJournal(db, self.tenant, self.actor, quote_id)
 
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None:
         row = self.db.execute(
@@ -227,3 +236,46 @@ class _Transaction:
              str(cmd.correlation_id), str(cmd.causation_id) if cmd.causation_id else None,
              quote.updated_at.isoformat(), payload, sha256(payload.encode()).hexdigest()),
         )
+
+
+class PricingJournal:
+    """Append-only assessments and consent exceptions. Each row is its own audit and outbox entry."""
+
+    def __init__(self, db, tenant, actor, resource, *, postgres=False):
+        self.db, self.tenant, self.actor, self.resource = db, str(tenant), str(actor), str(resource)
+        self.postgres = postgres
+
+    def query(self, statement, params):
+        if self.postgres:
+            statement = statement.replace("pricing_journal", "contract.pricing_journal").replace("?", "%s")
+        return self.db.execute(statement, params)
+
+    def entries(self, kind):
+        rows = self.query(
+            "SELECT document FROM pricing_journal WHERE tenant_id=? AND resource_id=? AND kind=? ORDER BY version",
+            (self.tenant, self.resource, kind))
+        return [json.loads(row[0]) for row in rows]
+
+    def append(self, kind, key, expected, document, now, correlation):
+        data = _json(document)
+        fingerprint = sha256(_json([self.actor, self.resource, kind, expected, data]).encode()).hexdigest()
+        previous = self.query("SELECT fingerprint,version FROM pricing_journal WHERE tenant_id=? AND command_key=?",
+                              (self.tenant, key)).fetchone()
+        if previous:
+            if previous[0] != fingerprint:
+                raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+            return previous[1], True
+        version = self.query("SELECT count(*) FROM pricing_journal WHERE tenant_id=? AND resource_id=? AND kind=?",
+                             (self.tenant, self.resource, kind)).fetchone()[0]
+        if expected is not None and expected != version:
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        event = _json({"id": str(uuid4()), "type": "pricing." + kind, "resource": self.resource,
+                       "version": version + 1, "correlation_id": str(correlation)})
+        if self.query("""
+            INSERT INTO pricing_journal
+            (tenant_id,resource_id,kind,version,actor_id,command_key,fingerprint,document,recorded_at,outbox)
+            VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+        """, (self.tenant, self.resource, kind, version + 1, self.actor, key, fingerprint, data,
+              now.isoformat(), event)).rowcount != 1:
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        return version + 1, False

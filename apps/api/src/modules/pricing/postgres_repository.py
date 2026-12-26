@@ -15,7 +15,7 @@ from psycopg.errors import DeadlockDetected, SerializationFailure
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal
 
 from .quotes import Quote
-from .repository import QuoteReader, QuoteTransaction, _json, _restore
+from .repository import PricingJournal, QuoteReader, QuoteTransaction, _json, _restore
 
 
 class AuditChain(Protocol):
@@ -103,6 +103,7 @@ class _Transaction:
         self.tenant = principal.tenant_id
         self.actor = principal.actor_id
         self.quote_id = quote_id
+        self.journal = PricingJournal(db, self.tenant, self.actor, quote_id, postgres=True)
         self.audit_chain = audit_chain
 
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None:
@@ -145,7 +146,7 @@ class _Transaction:
         previous = self.db.execute("""
             SELECT request_sha256, redacted_response, completed_at FROM core.idempotency_record
             WHERE tenant_id=%s AND idempotency_key=%s
-              AND operation IN ('create_quote','revise_quote','decide_quote','receive_quote_receipt')
+              AND operation IN ('create_quote','revise_quote','send_quote','decide_quote','receive_quote_receipt')
         """, (self.tenant, cmd.idempotency_key)).fetchone()
         if previous is None:
             # Re-reading in the same SERIALIZABLE snapshot cannot reveal the winner.

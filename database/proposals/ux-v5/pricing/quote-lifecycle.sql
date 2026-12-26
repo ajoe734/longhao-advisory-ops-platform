@@ -49,7 +49,7 @@ CREATE TABLE contract.quote_history (
     FOREIGN KEY (tenant_id, maker_id) REFERENCES core.actor (tenant_id, id),
     FOREIGN KEY (tenant_id, operation, evidence_id, digest)
         REFERENCES contract.quote_evidence_binding (tenant_id, operation, evidence_id, digest),
-    CHECK ((operation IN ('create_quote', 'revise_quote') AND evidence_id IS NULL)
+    CHECK ((operation IN ('create_quote', 'revise_quote', 'send_quote') AND evidence_id IS NULL)
         OR (operation IN ('decide_quote', 'receive_quote_receipt') AND evidence_id IS NOT NULL)),
     CHECK (state @> jsonb_build_object('version', aggregate_version,
         'snapshot', jsonb_build_object('tenant_id', tenant_id, 'quote_id', quote_id, 'number', number)))
@@ -87,6 +87,20 @@ GRANT SELECT, INSERT ON contract.quote_history, contract.quote_evidence_binding 
 -- Preserve the core actor+operation key. Only these commands share a stricter tenant key.
 CREATE UNIQUE INDEX uq_pricing_command_key
     ON core.idempotency_record (tenant_id, idempotency_key)
-    WHERE operation IN ('create_quote', 'revise_quote', 'decide_quote', 'receive_quote_receipt');
+    WHERE operation IN ('create_quote', 'revise_quote', 'send_quote', 'decide_quote', 'receive_quote_receipt');
+
+CREATE TABLE contract.pricing_journal (
+    tenant_id uuid NOT NULL, resource_id uuid NOT NULL, kind TEXT NOT NULL,
+    version INTEGER NOT NULL, actor_id uuid NOT NULL, command_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, document TEXT NOT NULL, recorded_at timestamptz NOT NULL, outbox TEXT NOT NULL,
+    PRIMARY KEY (tenant_id,resource_id,kind,version), UNIQUE (tenant_id,command_key)
+);
+ALTER TABLE contract.pricing_journal ENABLE ROW LEVEL SECURITY;
+ALTER TABLE contract.pricing_journal FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON contract.pricing_journal
+    USING (tenant_id = core.current_tenant_id()) WITH CHECK (tenant_id = core.current_tenant_id());
+CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON contract.pricing_journal
+    FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+GRANT SELECT, INSERT ON contract.pricing_journal TO longhao_m02;
 
 COMMIT;
