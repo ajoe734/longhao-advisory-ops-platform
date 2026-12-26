@@ -23,7 +23,7 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import Principal, utc_now
 from modules.audit.service import APPROVE, REPORT, SEAL
-from qa.test_ux_v4_audit import operating_proof
+from qa.test_ux_v4_audit import fresh_event, operating_proof
 from qa.test_ux_v4_audit import (
     LEAD,
     OTHER_OWNER,
@@ -743,7 +743,7 @@ def test_uc20_c_n01_remediation_enters_submitted_only_and_requires_independent_c
 
     closed, _ = commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub_sha, "note": "經獨立複查新樣本確認有效"},
+        {"decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": sub_sha, "note": "經獨立複查新樣本確認有效"},
         REVIEWER, version=7, schema="AuditPlanDetail", schemas=schemas,
         expected_action="m14.review_audit_finding", expected_version=8,
     )
@@ -827,7 +827,7 @@ def test_uc20_c_e01_insufficient_proof_returns_finding_without_resetting_deadlin
     )
     closed, _ = commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": second_sha, "note": "新樣本驗證有效"},
+        {"decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": second_sha, "note": "新樣本驗證有效"},
         REVIEWER, version=9, schema="AuditPlanDetail", schemas=schemas, expected_version=10,
     )
     assert closed["findings"][0]["state"] == "closed"
@@ -1051,7 +1051,7 @@ def test_negative_idempotent_replay_and_payload_conflict_never_duplicate_records
     replay_and_conflict(f"{finding_path}/remediation", rem_body, {**rem_body, "summary": "改寫"}, OWNER, version=7, status=200, expected=remediated)
 
     sub_sha = remediated["finding"]["submissions"][0]["sha256"]
-    review_body = {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub_sha, "note": "獨立結案"}
+    review_body = {"decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": sub_sha, "note": "獨立結案"}
     reviewed, saved_key = commit(client, runtime, f"{finding_path}/review", review_body, REVIEWER, version=8, expected_version=9)
     replay_and_conflict(f"{finding_path}/review", review_body, {**review_body, "note": "不同複查備註"}, REVIEWER, version=8, status=200, expected=reviewed)
 
@@ -1372,7 +1372,7 @@ def test_gap_g9_c_n01_recurrence_opens_linked_finding_preserving_prior_closure(p
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     closed, _ = commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub_sha, "note": "結案"}, REVIEWER, version=7, expected_version=8,
+        {"decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": sub_sha, "note": "結案"}, REVIEWER, version=7, expected_version=8,
     )
 
     repeat = {
@@ -1465,7 +1465,7 @@ def test_gap_g11_c_e02_published_plan_and_board_report_expose_extensions_overdue
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub_sha, "note": "獨立結案"}, REVIEWER, version=9, expected_version=10,
+        {"decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": sub_sha, "note": "獨立結案"}, REVIEWER, version=9, expected_version=10,
     )
     reported, _ = commit(
         client, runtime, f"{path}/reports", {"note": "董事會彙整報告"}, LEAD,

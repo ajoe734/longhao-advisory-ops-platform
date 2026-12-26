@@ -15,7 +15,7 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.types import Command, PlatformError, Principal, utc_now
 from modules.audit.evidence import audit_schema
-from qa.test_ux_v4_audit import operating_proof
+from qa.test_ux_v4_audit import fresh_event, operating_proof
 from qa.test_ux_v4_audit import (
     LEAD, OTHER_OWNER, OWNER, PREFIX, REVIEWER, ExtendedSyntheticAuth, approve_plan, auth, checked, denied, get,
     identity, internal_asset, plan_body, platform, post, schemas, source_event,  # noqa: F401
@@ -194,7 +194,7 @@ def test_owner_appends_explanations_without_rewriting_original_evidence_or_concl
     }, OWNER, version=8), 200, schemas, "AuditFindingReceipt")
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     checked(post(client, f"{finding_path}/review", {
-        "decision": "close", "recheck_sample_ids": [case["sample_id"]], "submission_sha256": sub_sha, "note": "獨立結案",
+        "decision": "close", "recheck_sample_ids": [fresh_event(client, plan_path)], "submission_sha256": sub_sha, "note": "獨立結案",
     }, REVIEWER, version=9), 200, schemas, "AuditPlanDetail")
     reported = checked(post(client, f"{plan_path}/reports", {"note": "董事會報告"}, LEAD, version=10),
                        201, schemas, "AuditPlanDetail")
@@ -342,7 +342,7 @@ def test_closed_findings_block_new_responses_but_keep_read(case, schemas):  # no
     }, OWNER, version=6), 200, schemas, "AuditFindingReceipt")
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     checked(post(client, f"{finding_path}/review", {
-        "decision": "close", "recheck_sample_ids": [case["sample_id"]], "submission_sha256": sub_sha, "note": "確認有效",
+        "decision": "close", "recheck_sample_ids": [fresh_event(client, plan_path)], "submission_sha256": sub_sha, "note": "確認有效",
     }, REVIEWER, version=7), 200, schemas, "AuditPlanDetail")
 
     refused(
@@ -447,7 +447,7 @@ def test_operating_proof_bound_to_tenant_and_plan(case):
     assert assignment["requested_evidence"] == ["signature"]
     assert assignment["response_workpaper_id"] == case["workpaper_id"]
     body = {"summary": "修正", "evidence_text": "改善紀錄", "root_cause": "缺少檢核",
-            "corrective_actions": ["新增檢核"], "control_period_start": "2025-01-01", "control_period_end": "2025-01-02"}
+            **operating_proof()}
     bad = {**body, "evidence_asset_ids": [str(uuid4())]}
     refused(runtime, lambda: post(client, finding + "/remediation", bad, OWNER, version=6),
             422, "AUDIT_INVALID_REQUEST", plan_path=path)
@@ -459,8 +459,12 @@ def test_operating_proof_bound_to_tenant_and_plan(case):
     for samples in ([], [str(uuid4())]):
         refused(runtime, lambda: post(client, finding + "/review", {**review, "recheck_sample_ids": samples},
                                      REVIEWER, version=7), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
-    assert post(client, finding + "/review", {**review, "recheck_sample_ids": [case["sample_id"]]},
-                REVIEWER, version=7).json()["findings"][0]["state"] == "closed"
+    new_id = fresh_event(client, path)
+    closed = post(client, finding + "/review", {**review, "recheck_sample_ids": [new_id]}, REVIEWER, version=7).json()
+    assert closed["findings"][0]["state"] == "closed"
+    assert closed["evidence_pack"] == case["published"]["evidence_pack"]
+    assert closed["samples"] == case["published"]["samples"]
+    assert closed["findings"][0]["reviews"][0]["recheck_sample_ids"] == [new_id]
 
 
 def test_governance_interim_report_preserves_unresolved_risk(case):
@@ -521,3 +525,28 @@ def test_valid_asset_alone_does_not_replace_operating_details(case):
     refused(runtime, lambda: post(client, finding + "/review", review, REVIEWER, version=7),
             409, "AUDIT_OPERATING_PROOF_REQUIRED", plan_path=path)
     assert get(client, path, LEAD).json()["findings"][0]["state"] == "submitted"
+
+
+@pytest.mark.parametrize("reason", ["original", "before", "old_period", "unrelated", "masked"])
+def test_original_cannot_close(case, reason):
+    client, runtime = case["client"], case["runtime"]
+    path = case["plan_path"]
+    finding = f"{path}/findings/{case['finding_id']}"
+    early = fresh_event(client, path)
+    proof = operating_proof()
+    if reason == "old_period":
+        proof.update(control_period_start="2025-01-01", control_period_end="2025-01-02")
+    receipt = post(client, finding + "/remediation", {
+        "summary": "修正", "evidence_text": "改善紀錄", **proof,
+        "evidence_asset_ids": [internal_asset(client, OWNER)],
+    }, OWNER, version=6).json()
+    new = fresh_event(client, path)
+    sample_id = {"original": case["sample_id"], "before": early, "old_period": new,
+                 "unrelated": source_event(client)["id"],
+                 "masked": fresh_event(client, path, classification="aml_restricted")}[reason]
+    review = {"decision": "close", "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+              "recheck_sample_ids": [sample_id]}
+    refused(runtime, lambda: post(client, finding + "/review", review, REVIEWER, version=7),
+            409 if reason == "old_period" else 422,
+            "AUDIT_OPERATING_PROOF_REQUIRED" if reason == "old_period" else "AUDIT_INVALID_REQUEST", plan_path=path)
+    assert get(client, path).json()["findings"][0]["state"] == "submitted"

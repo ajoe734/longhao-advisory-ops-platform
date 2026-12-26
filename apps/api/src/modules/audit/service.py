@@ -94,6 +94,11 @@ def _plan_visibility(record: dict, actor: Principal) -> None:
         raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
 
 
+def _public_reviews(finding: dict) -> list[dict]:
+    return [{key: value for key, value in review.items() if key != "recheck_originals"}
+            for review in finding["reviews"]]
+
+
 def _owner_view(plan: dict, finding: dict) -> dict:
     paper = _item(plan["workpapers"], finding["workpaper_id"], "AUDIT_WORKPAPER_NOT_FOUND")
     return {
@@ -102,12 +107,13 @@ def _owner_view(plan: dict, finding: dict) -> dict:
             "requested_evidence": [item["kind"] for item in paper["missing_evidence"]]}
            if paper.get("missing_evidence") else {}),
         **{key: value for key, value in finding.items() if key not in _FINDING_PRIVATE},
+        "reviews": _public_reviews(finding),
         **finding_extension.summary(finding),
     }
 
 
 def _plan_finding_view(finding: dict) -> dict:
-    return {**finding, **finding_extension.summary(finding)}
+    return {**finding, "reviews": _public_reviews(finding), **finding_extension.summary(finding)}
 
 
 def _required_roles(name: str):
@@ -707,7 +713,7 @@ class AuditService:
                 )
             if not body.get("recheck_sample_ids"):
                 raise PlatformError(422, "AUDIT_INVALID_REQUEST")
-        elif not body.get("unmet_conditions"):
+        elif not body.get("unmet_conditions") or body.get("recheck_sample_ids"):
             raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         review_entry = {
             "decision": body["decision"],
@@ -721,8 +727,14 @@ class AuditService:
         if "recheck_sample_ids" in body:
             review_entry["recheck_sample_ids"] = [str(UUID(sid)) for sid in body["recheck_sample_ids"]]
             ids = review_entry["recheck_sample_ids"]
-            if len(set(ids)) != len(ids) or not set(ids) <= {item["id"] for item in record["samples"]}:
+            originals = {key for item in record["samples"] for key in (item["id"], item["source"]["id"])}
+            if len(set(ids)) != len(ids) or originals.intersection(ids):
                 raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+            if ids:
+                review_entry["recheck_originals"] = self.evidence.recheck(
+                    actor, record, row, ids, str(cmd.correlation_id),
+                )
+                review_entry["at"] = wire_time()
         row["state"] = "closed" if body["decision"] == "close" else "returned"
         row["reviews"].append(review_entry)
         return self._complete(record, cmd, actor, body["decision"], focus_id=row["id"])

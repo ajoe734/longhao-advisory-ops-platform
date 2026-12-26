@@ -66,6 +66,12 @@ class Source:
             "outcomes": ["denied", "failed", "success"],
         }
 
+    def fresh_event(self):
+        from longhao_platform.types import utc_now
+        row = event(100 + len(self.rows), occurred_at=utc_now().isoformat())
+        self.rows.append(row)
+        return row["id"]
+
     def audit_population_manifest(self, context, *, scope, as_of, correlation_id):
         assert scope == PERIOD and context.tenant_id == TENANT and context.purpose == self.purpose
         return {"as_of": as_of.isoformat().replace("+00:00", "Z"), **self.proof}

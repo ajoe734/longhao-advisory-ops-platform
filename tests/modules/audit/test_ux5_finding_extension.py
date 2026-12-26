@@ -87,7 +87,7 @@ class Plan(SampledPlan):
 
     def review(self, decision):
         fields = ({"unmet_conditions": ["缺件"]} if decision == "return" else
-                  {"recheck_sample_ids": [self.state()["samples"][0]["id"]]})
+                  {"recheck_sample_ids": [self.source.fresh_event()]})
         return self.run(REVIEW, {**fields, "finding_id": self.finding_id, "decision": decision, "note": "異人複查",
                                  "submission_sha256": self.finding()["submissions"][-1]["sha256"]}, REVIEWER)
 
@@ -496,13 +496,14 @@ def test_postgres_extension_history_and_transactions(cluster, clock, capsys):
     assert (restored["due_on"], restored["effective_due_on"]) == ("2099-01-01", "2099-03-01")
     assert process(RECOVERY, "read", saved["id"]) == published
 
-    with recovery.platform(root, Source()) as client:
+    source = Source()
+    with recovery.platform(root, source) as client:
         target = f"{path}/findings/{finding['id']}"
         receipt = recovery.success(post(client, target + "/remediation", {
             "summary": "合成改善", "evidence_text": "已補", **operating_proof(), "evidence_asset_ids": [recovery.proof_asset(client)],
         }, "audit-finance-owner", version=9))
         recovery.success(post(client, target + "/review", {
-            "decision": "close", "recheck_sample_ids": [saved["samples"][0]["id"]], "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+            "decision": "close", "recheck_sample_ids": [source.fresh_event()], "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
         }, "audit-reviewer", version=10))
         report = recovery.success(post(client, path + "/reports", {"note": "合成報告"}, version=11))["report"]
         host = Host(client.app.state.runtime, saved["id"], finding["id"])

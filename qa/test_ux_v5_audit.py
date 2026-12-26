@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from longhao_platform.types import utc_now
-from qa.test_ux_v4_audit import operating_proof
+from qa.test_ux_v4_audit import fresh_event, operating_proof
 from qa.test_ux_v4_audit import (
     LEAD,
     OTHER_OWNER,
@@ -357,16 +357,16 @@ def test_ux5_uc20_c_remediation_proof_return_extension_recurrence_and_metrics(pl
         "root_cause": "缺少核決前系統檢核",
         "corrective_actions": ["導入核決前置閘門", "新增例外日報檢核"],
         "evidence_asset_ids": [proof_asset],
-        "control_period_start": day(1),
-        "control_period_end": day(9),
+        "control_period_start": day(0),
+        "control_period_end": day(0),
     }, OWNER, version=10), 200, schemas, "AuditFindingReceipt")
     sub = strong["finding"]["submissions"][-1]
     assert sub["root_cause"] == "缺少核決前系統檢核" and sub["evidence_asset_ids"] == [proof_asset]
     refuse(client, runtime, lambda: post(client, f"{f1_path}/review", {
-        "decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub["sha256"], "note": "不得兼任結案",
+        "decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": sub["sha256"], "note": "不得兼任結案",
     }, OWNER_AUDITOR, version=11), 404, "AUDIT_PLAN_NOT_FOUND")
     closed_f1 = checked(post(client, f"{f1_path}/review", {
-        "decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub["sha256"], "note": "獨立驗證運作有效",
+        "decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": sub["sha256"], "note": "獨立驗證運作有效",
     }, REVIEWER, version=11), 200, schemas, "AuditPlanDetail")
     assert closed_f1["findings"][0]["state"] == "closed"
 
@@ -387,7 +387,7 @@ def test_ux5_uc20_c_remediation_proof_return_extension_recurrence_and_metrics(pl
         "evidence_asset_ids": [internal_asset(client, OWNER)],
     }, OWNER, version=13), 200, schemas, "AuditFindingReceipt")
     checked(post(client, f"{f2_path}/review", {
-        "decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": f2_rem["finding"]["submissions"][-1]["sha256"],
+        "decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": f2_rem["finding"]["submissions"][-1]["sha256"],
         "note": "複查再發改善有效",
     }, REVIEWER, version=14), 200, schemas, "AuditPlanDetail")
 

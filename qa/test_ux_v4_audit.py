@@ -89,7 +89,23 @@ def identity(client, key):
 
 def operating_proof():
     return {"root_cause": "缺少檢核", "corrective_actions": ["新增檢核"],
-            "control_period_start": "2025-01-01", "control_period_end": "2025-01-02"}
+            "control_period_start": utc_now().date().isoformat(), "control_period_end": utc_now().date().isoformat()}
+
+
+def fresh_event(client, path, **changes):
+    """Seed the built-in test ledger without replacing its reader or scope validation."""
+    from dataclasses import replace
+    from modules.audit.service import APPROVE
+
+    runtime = client.app.state.runtime
+    assert runtime.config.environment == "test"
+    audit = runtime.commands._handlers[f"m14.{APPROVE}"].handler.__self__
+    ledger = audit.evidence.service.finance.repository
+    subject = get(client, path).json()["scopes"][0]
+    original = next(item for item in ledger.snapshot().audit_events if item.aggregate_id == subject["aggregate_id"])
+    row = replace(original, **{"id": str(uuid4()), "occurred_at": utc_now(), "action": "m14.control_checked", **changes})
+    ledger.atomic(lambda state: state.audit_events.append(row))
+    return row.id
 
 
 def internal_asset(client, actor=LEAD):
@@ -212,7 +228,7 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas, outcom
     denied(post(client, finding_path + "/review", {**review, "decision": "close"}, REVIEWER, version=9),
            409, "AUDIT_REMEDIATION_HASH_MISMATCH")
     review.pop("unmet_conditions")
-    review["recheck_sample_ids"] = [sample["id"]]
+    review["recheck_sample_ids"] = [fresh_event(client, path)]
     review["submission_sha256"] = corrected["finding"]["submissions"][-1]["sha256"]
     closed = checked(post(client, finding_path + "/review", {**review, "decision": "close", "note": "已獨立查核"}, REVIEWER, version=9),
                      200, schemas, "AuditPlanDetail")

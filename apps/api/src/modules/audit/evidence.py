@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from itertools import islice
 from typing import Iterator
@@ -134,9 +134,14 @@ class M14AuditEvidence:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True) from error
 
     def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str,
-              *, limitations: set[str] | None = None) -> Iterator[dict]:
+              *, limitations: set[str] | None = None,
+              recheck_window: tuple[str, str, datetime] | None = None) -> Iterator[dict]:
         approved_scope(plan)
         as_of = datetime.fromisoformat(plan["approval"]["at"])
+        if recheck_window:
+            # Retain approved subjects and grants. Control dates include the final UTC day.
+            start, end, as_of = recheck_window
+            plan = {**plan, "period_start": start, "period_end": (date.fromisoformat(end) + timedelta(days=1)).isoformat()}
         allow_restricted = _restricted_granted(plan, actor)
         while True:
             batch = self._page(actor, cursor, 200, as_of, correlation_id, allow_restricted=allow_restricted)
@@ -173,6 +178,30 @@ class M14AuditEvidence:
             if next_cursor is None:
                 return
             cursor = next_cursor
+
+    def recheck(self, actor: Principal, plan: dict, finding: dict, ids: list[str], correlation_id: str) -> list[dict]:
+        """Capture fresh M14 originals under the independent reviewer's own access."""
+        latest = finding["submissions"][-1]
+        submitted = datetime.fromisoformat(latest["at"])
+        now = utc_now()
+        start, end = latest["control_period_start"], latest["control_period_end"]
+        if not finding["created_at"][:10] <= start <= end <= now.date().isoformat():
+            raise PlatformError(409, "AUDIT_OPERATING_PROOF_REQUIRED", "請退回補正缺失建立後的實際控制運作期間。")
+        paper = next(item for item in plan["workpapers"] if item["id"] == finding["workpaper_id"])
+        subjects = {(item["source"]["aggregate_type"], item["source"]["aggregate_id"])
+                    for item in plan["samples"] if item["id"] in paper["sample_ids"]}
+        snapshots = {}
+        for row in self._rows(actor, plan, None, correlation_id, recheck_window=(start, end, now)):
+            if row["id"] not in ids or (row["aggregate_type"], row["aggregate_id"]) not in subjects:
+                continue
+            occurred = datetime.fromisoformat(row["occurred_at"]).astimezone(UTC)
+            if submitted < occurred:
+                snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
+                snapshots[row["id"]] = {"snapshot": snapshot, "source_sha256": digest(snapshot),
+                                        "captured_at": wire_time(now), "captured_by": str(actor.actor_id)}
+        if set(ids) != snapshots.keys():
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取改善提交後、控制期間內且符合底稿主體的新事件。")
+        return [snapshots[key] for key in ids]
 
     def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str) -> dict:
         visible = list(islice(self._rows(actor, plan, cursor, correlation_id), limit + 1))

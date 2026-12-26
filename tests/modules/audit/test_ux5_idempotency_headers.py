@@ -12,7 +12,7 @@ from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
 from longhao_platform.types import utc_now
 from modules.audit import http
 from modules.audit.service import APPROVE, CREATE, PLAN
-from qa.test_ux_v4_audit import operating_proof
+from qa.test_ux_v4_audit import fresh_event, operating_proof
 from qa.test_ux_v4_audit import (
     LEAD, OTHER_OWNER, OWNER, PREFIX, REVIEWER, auth, checked, denied, identity, internal_asset, plan_body, platform, post,
     schemas, source_event,
@@ -245,7 +245,7 @@ def test_every_plan_command_accepts_the_original_key_after_rejection(platform, s
         "summary": "已補正", "evidence_text": "合成證據", **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)],
     }, 6, 200, OWNER)
     commit(finding + "/review", {
-        "decision": "close", "recheck_sample_ids": [sampled["samples"][0]["id"]], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"], "note": "獨立核對",
+        "decision": "close", "recheck_sample_ids": [fresh_event(client, path)], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"], "note": "獨立核對",
     }, 7, 200, REVIEWER)
     reported = commit(path + "/reports", {"note": "合成報告"}, 8, 201)
     assert reported["state"] == "reported"

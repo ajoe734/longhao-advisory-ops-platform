@@ -214,7 +214,7 @@ def test_postgres_restart_and_transactions(cluster):
         assert effects() == [(8, 8, 8, 8)]
         assert post(client, finding + "/remediation", {**edit, "summary": "改動"}, OWNER,
                     version=7, key="same-key").status_code == 409
-        review = {"decision": "close", "recheck_sample_ids": [saved["samples"][0]["id"]], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+        review = {"decision": "close", "recheck_sample_ids": [source.fresh_event()], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
                   "note": "異人複查"}
 
         def close(key, actor=REVIEWER):
@@ -224,7 +224,17 @@ def test_postgres_restart_and_transactions(cluster):
         assert close("lead-review", "internal-auditor").status_code == 403
         assert db.execute("SELECT count(*) FROM core.audit_event WHERE outcome='denied'").fetchone() == (1,)
         assert sorted(r.status_code for r in parallel(close, ["review-A", "review-B"])) == [200, 412]
-        assert success(get(client, path))["findings"][0]["state"] == "closed"
+        closed = process("read", saved["id"])
+        assert closed["findings"][0]["state"] == "closed"
+        assert closed["findings"][0]["reviews"][0]["recheck_sample_ids"] == review["recheck_sample_ids"]
+        assert closed["evidence_pack"] == saved["evidence_pack"]
+        from modules.audit.postgres_repository import PostgresRepository
+        runtime = client.app.state.runtime
+        repo = PostgresRepository(runtime.catalog, runtime.config.audit_providers)
+        restored = repo.load(SYNTHETIC_TENANT_ID, UUID(saved["id"]))
+        captured, = restored["findings"][0]["reviews"][0]["recheck_originals"]
+        assert captured["snapshot"]["id"] == review["recheck_sample_ids"][0]
+        assert db.execute("SELECT count(*) FROM internal_audit.sample_capture").fetchone() == (2,)
         assert success(submit("same-key")) == receipt
         assert success(post(client, path + "/reports", {"note": "合成報告"}, version=9))["state"] == "reported"
         assert effects() == [(10, 10, 10, 10)]
