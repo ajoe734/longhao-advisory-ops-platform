@@ -20,7 +20,7 @@ from longhao_platform.synthetic_seed import TAX_CODE, TAX_MAPPING_VERSION, iso
 from longhao_platform.synthetic_world import existing_world
 from qa.test_ux_v4_compliance import CompanyAuthorityFixture
 from qa.test_ux_v4_matching import TwoTenantAuthenticator
-from tests.modules.matching.test_ux5_matching_subflow_behavior import HIGH_RISK, RESEARCH, Desk, product_gap, required
+from tests.modules.matching.test_ux5_matching_subflow_behavior import HIGH_RISK, RESEARCH, Desk, required
 
 
 BOTH = [RESEARCH, HIGH_RISK]
@@ -222,12 +222,16 @@ def test_company_acceptance_refuses_until_every_service_has_been_assessed(onboar
 def test_a_denial_and_a_missing_assessment_are_told_apart(onboarding, monkeypatch):
     def steps(desk):
         desk.assess([HIGH_RISK], "not_suitable", "low")
-        desk.refuse()
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "not_suitable"
+        refusal = desk.refuse()
         assert desk.gate() == "not_suitable"
+        assert f"(not suitable: {HIGH_RISK}; not assessed: {RESEARCH})" in refusal["detail"]
         desk.assess([HIGH_RISK])
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "pending"
         desk.refuse()
         assert desk.gate() == "pending"  # RESEARCH_ACCESS has still never been assessed.
         desk.assess([RESEARCH])
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "suitable"
 
     accept_after(onboarding, monkeypatch, steps, assessed=["another_service"])
 
@@ -255,22 +259,24 @@ def test_a_joint_denial_of_one_service_never_lifts_an_earlier_denial_of_the_othe
     accept_after(onboarding, monkeypatch, steps)
 
 
-@product_gap("N1", "KYC 更新後，仍有服務未重評也能承接")
 @pytest.mark.parametrize("reassessed", [[], [RESEARCH]])
 def test_n1_company_acceptance_refuses_while_a_service_is_due_for_reassessment(onboarding, monkeypatch, reassessed):
     def steps(desk):
         desk.refresh_kyc()
         if reassessed:
             desk.assess(reassessed)
+        due = [code for code in BOTH if code not in reassessed]
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "pending"
         before, response = desk.records(), desk.accept()
         required(response.status == 422, (response.status, response.body.get("state")))
         assert response.body["code"] == "gate_not_satisfied" and desk.records() == before
-        desk.assess([code for code in BOTH if code not in reassessed])
+        assert all(code in response.body["detail"] for code in due), response.body["detail"]
+        desk.assess(due)
+        assert desk.read(f"/api/v1{desk.url}/company-acceptance", "company-acceptor")["suitability_status"] == "suitable"
 
     accept_after(onboarding, monkeypatch, steps)
 
 
-@product_gap("U1", "承接被拒時沒有指出缺評估的服務，須改 M02")
 def test_u1_the_refusal_names_the_service_that_was_never_assessed(onboarding, monkeypatch):
     def steps(desk):
         refusal = str(desk.refuse())
@@ -288,7 +294,6 @@ def test_a_contract_in_force_stays_active_when_only_part_of_it_is_reassessed_aft
     assert desk.states() == running == {RESEARCH: "active", HIGH_RISK: "active"}
 
 
-@product_gap("Q1", "同一契約只否決一項服務，另一項也被停")
 def test_q1_a_denial_of_one_service_leaves_the_other_one_active(desk):
     desk.deny_high_risk()
     desk.recheck()
@@ -297,7 +302,6 @@ def test_q1_a_denial_of_one_service_leaves_the_other_one_active(desk):
     required(states[RESEARCH] == "active", states)
 
 
-@product_gap("G16", "已重評的服務應恢復，未重評的服務應維持否決")
 def test_r2_reassessing_one_service_never_lifts_the_denial_of_the_other(desk):
     desk.deny(*BOTH)
     assert set(desk.states().values()) == {"suspended"}
@@ -312,7 +316,6 @@ def test_r2_reassessing_one_service_never_lifts_the_denial_of_the_other(desk):
 # ---- what may resume ---------------------------------------------------------
 
 
-@product_gap("G16", "適合度恢復後，原服務沒有恢復途徑")
 def test_g16_a_service_resumes_only_once_every_other_condition_is_met(desk):
     desk.deny(*BOTH)
     gates, subject = desk.world.service("M02", "gates"), (desk.world.tenant_id, desk.active["application_id"])
@@ -335,7 +338,6 @@ def test_a_manual_suspension_before_the_denial_is_not_lifted_by_a_later_suitable
     assert (row["state"], row["restriction_codes"]) == ("suspended", ["synthetic_manual_hold"])
 
 
-@product_gap("R1", "服務已因適合度暫停時，人工暫停沒有留下原因")
 def test_r1_a_manual_suspension_after_the_denial_keeps_its_reason_and_is_not_lifted(desk):
     desk.deny(*BOTH)
     before = desk.entitlement()
@@ -346,6 +348,12 @@ def test_r1_a_manual_suspension_after_the_denial_keeps_its_reason_and_is_not_lif
     desk.reassess(BOTH)
     assert desk.states() == {RESEARCH: "suspended", HIGH_RISK: "active"}
     assert "synthetic_manual_hold" in desk.entitlement()["restriction_codes"]
+
+
+def test_r1_supervisor_cannot_manually_suspend_with_reserved_condition_code(desk):
+    response = desk.suspend(reason="condition_not_met")
+    assert response.status_code == 422, response.text
+    assert desk.states() == {RESEARCH: "active", HIGH_RISK: "active"}
 
 
 def test_a_terminated_contract_never_resumes(desk):

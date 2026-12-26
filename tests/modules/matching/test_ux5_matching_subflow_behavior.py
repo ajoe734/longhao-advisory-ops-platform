@@ -1018,17 +1018,23 @@ def test_c_n01_assessing_an_upgrade_after_a_kyc_refresh_leaves_the_running_servi
     assert gate.state == "suitable"
     desk.refresh_kyc()
     desk.recheck()
-    assert (desk.services(), desk.suitability()) == (running, gate)
+    after_refresh = desk.suitability()
+    assert desk.services() == running
+    assert after_refresh.reassessment_due_services == frozenset({RESEARCH.lower()})
+    assert (after_refresh.assessment_id, after_refresh.state, after_refresh.denied_services) == (
+        gate.assessment_id, gate.state, gate.denied_services,
+    )
     desk.assess(services, decision, risk)
     desk.world.tick()
     desk.recheck()
-    assert (desk.services(), desk.suitability()) == (running, gate)
+    assert (desk.services(), desk.suitability()) == (running, after_refresh)
     # Its own assessment still does.
     desk.assess([RESEARCH])
     desk.world.tick()
     desk.recheck()
     assert desk.services() == running
     assert (desk.suitability().state, desk.suitability().assessment_id) == ("suitable", desk.assessment)
+    assert desk.suitability().reassessment_due_services == frozenset()
     desk.deny(RESEARCH)
     assert (desk.suitability().state, set(desk.services().values())) == ("not_suitable", {"suspended"})
 
@@ -1053,7 +1059,6 @@ def test_c_n01_a_denial_that_no_rule_ties_to_a_service_stops_every_service_it_co
     assert desk.case()["customer_profile"]["denied_services"] is None
 
 
-@product_gap("G16", "適合度恢復後，原服務沒有恢復途徑")
 def test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again(desk):
     desk.deny(RESEARCH)
     assert set(desk.services().values()) == {"suspended"}
