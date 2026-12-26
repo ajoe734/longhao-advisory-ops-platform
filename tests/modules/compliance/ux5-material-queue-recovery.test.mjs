@@ -19,7 +19,7 @@ const row = { id: "30000000-0000-4000-8000-000000000001", title: "合成素材",
 const page = { items: [row], next_cursor: null };
 const first = { ...page, next_cursor: "page+two/=" };
 const nextUrl = materials + "?cursor=page%2Btwo%2F%3D";
-const firstLabel = "合成素材 · v2 · 草稿 · 可用 v1";
+const firstLabel = "合成素材 · v2 · 草稿 · 核准 v1 · 有效期待核對";
 
 function mount(t, ...responses) {
   const errors = [], reads = [], writes = [];

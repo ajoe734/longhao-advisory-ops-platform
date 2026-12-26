@@ -462,9 +462,19 @@ function validQueue(value: unknown): value is QueueView {
 
 const filters = { all: "全部", draft: "草稿", submitted: "待審", returned: "退修", approved: "核准", expired: "到期", withdrawn: "撤回" };
 // A material can have a newer draft while an approved version is still in use, so it can be in both views.
-const inView = (row: QueueView["items"][number], view: string) => view === "all" || row.state === view
-  || (view === "approved" && !!row.effective_revision && row.approval_period !== "expired")
-  || (view === "expired" && !!row.effective_revision && row.approval_period === "expired");
+const inView = (row: QueueView["items"][number], view: string) => {
+  if (view === "approved") return !!row.effective_revision && row.approval_period !== "expired";
+  if (view === "expired") return !!row.effective_revision && row.approval_period === "expired";
+  return view === "all" || row.state === view;
+};
+
+function queueApproval(row: QueueView["items"][number]) {
+  if (!row.effective_revision) return "";
+  if (row.approval_period === "in_period") return ` · 可用 v${row.effective_revision}`;
+  const status = row.approval_period && Object.hasOwn(periods, row.approval_period)
+    ? periods[row.approval_period as keyof typeof periods] : "有效期待核對";
+  return ` · 核准 v${row.effective_revision} · ${status}`;
+}
 
 export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: boolean }) {
   const [queue, setQueue] = useState<QueueView>();
@@ -530,8 +540,7 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
           <ul>{queue.items.filter(row => inView(row, filter)).map((row) => <li key={row.id}>
             <button type="button" aria-pressed={selected === row.id} onClick={() => select(row.id)}>
               {row.title} · v{row.latest_revision} · {knownState(row.state) ? materialState(row.state) : "未知狀態"}
-              {row.effective_revision && ` · 可用 v${row.effective_revision}`}
-              {row.effective_revision && row.approval_period === "expired" && " · 已到期"}
+              {queueApproval(row)}
             </button>
           </li>)}</ul>
         </>}
