@@ -521,6 +521,7 @@ class LegendflowDeliveryService:
         state_filter: str | None = None,
         publication_id: str | None = None,
         customer_id: str | None = None,
+        check_delivery_id: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
         as_of: datetime | None = None,
@@ -560,6 +561,18 @@ class LegendflowDeliveryService:
         correlation_id = self._correlation(correlation_id)
         snapshot_at = as_of or self._clock()
 
+        scope = Scope(context.tenant_id, area="staff_list")
+        checked = None
+        if check_delivery_id is not None:
+            self._authorize_staff(context, {"service_agent", "delivery_operator"})
+            check_delivery_id = require_uuid(check_delivery_id, "check_delivery_id")
+            checked = self.repository.read(
+                lambda state: state.deliveries.get((context.tenant_id, check_delivery_id)), scope=scope,
+            )
+            if checked and not checked.is_notice:
+                # Check the original link without issuing a member's download ticket.
+                link_status = self._check_original_link(checked)
+
         def query(state: StoreState) -> ServiceResponse:
             if grant and grant.valid_until <= self._clock():
                 raise ForbiddenError("delivery history grant expired")
@@ -574,6 +587,7 @@ class LegendflowDeliveryService:
                     if tenant == context.tenant_id
                     and item.created_at <= snapshot_at
                     and (not state_filter or item.status == state_filter)
+                    and (check_delivery_id is None or item.id == check_delivery_id)
                     and (adoption is None or (not item.is_notice
                          and (item.publication_id, item.rendered_asset_id) in adoption))
                     and (publication_id is None or item.publication_id == publication_id)
@@ -594,11 +608,26 @@ class LegendflowDeliveryService:
                     continue
                 projection = state.publications.get((context.tenant_id, message.publication_id))
                 item.update(purpose=message.purpose, report_version_id=message.rendered_asset_id,
+                            link_check_available=not message.is_notice and grant is None,
                             publication_state=projection.state if projection else None,
                             correction_publication_id=projection.correction_publication_id if projection else None,
                             entitlement_id=message.entitlement_id,
                             entitlement_version=message.checked_entitlement_version,
                             replaces_delivery_id=message.replaces_delivery_id, receipts=[])
+                if check_delivery_id and not message.is_notice:
+                    if checked != message or not projection:
+                        item["link_status"] = "changed"
+                    elif projection.state != "published":
+                        item["link_status"] = projection.state
+                    elif self._report_revoked(state, context.tenant_id, projection):
+                        item["link_status"] = "revoked"
+                    elif self._entitlement_denial(state, context.tenant_id, message.customer_id,
+                                                  message.entitlement_id, self._clock()):
+                        item["link_status"] = "not_entitled"
+                    elif projection.report_version_id != message.rendered_asset_id:
+                        item["link_status"] = "unreadable"
+                    else:
+                        item["link_status"] = link_status
                 if "redrive_delivery_event" in actions:
                     job = state.jobs[context.tenant_id, state.job_by_message[context.tenant_id, message.id]]
                     item["dead_letter"] = {"id": job.id, "version": job.version, "event_id": job.dead_letter_event_id}
@@ -611,8 +640,13 @@ class LegendflowDeliveryService:
                         "asset_id": receipt.provider_receipt_asset_id, "sha256": receipt.payload_sha256,
                         "applied": receipt.applied,
                     })
-            self._audit(state, context, "list_deliveries", "customer" if customer_id else "delivery",
-                        customer_id, None, correlation_id, "succeeded")
+            if check_delivery_id:
+                row = items.get(check_delivery_id, {})
+                self._audit(state, context, "list_deliveries", "delivery", check_delivery_id,
+                            row.get("version"), correlation_id, "succeeded", row.get("link_status"))
+            else:
+                self._audit(state, context, "list_deliveries", "customer" if customer_id else "delivery",
+                            customer_id, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
                     "items": list(items.values()),
@@ -622,7 +656,25 @@ class LegendflowDeliveryService:
                 }
             )
 
-        return self.repository.atomic(query, scope=Scope(context.tenant_id, area="staff_list"))
+        return self.repository.atomic(query, scope=scope)
+
+    def _check_original_link(self, message: Delivery) -> str:
+        tenant, publication = message.tenant_id, message.publication_id
+        try:
+            right = self.entitlements.current(tenant, message.entitlement_id)
+            if (right.customer_id != message.customer_id or right.entitlement_id != message.entitlement_id
+                    or right.state not in _ACTIVE_ENTITLEMENT_STATES or right.valid_until <= self._clock()
+                    or not self.publications.permits(tenant, publication, message.customer_id, message.entitlement_id)):
+                return "not_entitled"
+            snapshot = self.publications.get(tenant, publication)
+            if (snapshot.publication_id != publication or snapshot.report_version_id != message.rendered_asset_id
+                    or snapshot.body_sha256 != message.rendered_sha256
+                    or not self.publications.report_readable(
+                        tenant, publication, message.customer_id, message.entitlement_id, self._clock())):
+                return "unreadable"
+            return "readable" if right.valid_until > self._clock() else "not_entitled"
+        except (DomainError, LookupError, OSError, RuntimeError):
+            return "unavailable"
 
     def receive_message_receipt(
         self,

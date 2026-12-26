@@ -97,7 +97,10 @@ export function DeliveryMonitor({
                       <td>{delivery.publication_id}<br />{delivery.purpose === "withdrawn_notice" ? "撤回通知" :
                         delivery.purpose === "corrected_notice" ? "更正通知" : "交付"} {delivery.id} · v{delivery.version}</td>
                       <td>{delivery.customer_id.slice(0, 8)}…{delivery.customer_id.slice(-4)}</td>
-                      <td>{delivery.channel}</td>
+                      <td>{delivery.channel}
+                        {delivery.adoption_status && <p>會員回報：{delivery.adoption_status === "adopted" ? "已採用" :
+                          delivery.adoption_status === "not_adopted" ? "未採用" : "未知"}</p>}
+                      </td>
                       <td>
                         <span className={`m09-state m09-state-${delivery.state}`} role="status">
                           {STATE_LABELS[delivery.state]}

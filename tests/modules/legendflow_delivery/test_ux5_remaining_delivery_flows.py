@@ -146,3 +146,37 @@ def test_history_needs_current_authority_for_actor_member_and_version(m09, opera
     assert service.list_deliveries(supervisor).data["total_estimate"] == 1
     with pytest.raises(ForbiddenError):
         service.list_deliveries(sales)
+
+
+def test_exact_link_check_distinguishes_repair_rights_and_withdrawal(m09, operator, member_b):
+    from modules.legendflow_delivery.http import M09Controller
+
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service = m09["service"]
+    controller = M09Controller(service)
+    row, = service.list_deliveries(operator).data["items"]
+    service.report_access.sign = Mock(side_effect=AssertionError("staff must not mint tickets"))
+    query = {"check_delivery_id": row["id"], "publication_id": PUBLICATION_X}
+
+    def status():
+        response = controller.handle("list_deliveries", operator, query=query)
+        assert response.status == 200
+        result, = response.body["items"]
+        assert result["report_version_id"] == REPORT_VERSION_X and "download_url" not in result
+        return result["link_status"]
+
+    assert controller.handle("list_deliveries", member_b, query=query).status == 403
+    assert status() == "readable"
+    service.publications.guard_report(TENANT, PUBLICATION_X, lambda *_: False)
+    assert status() == "unreadable"
+    service.publications.guard_report(TENANT, PUBLICATION_X, lambda *_: True)
+    assert status() == "readable"
+    set_entitlement(m09, state="terminated")
+    assert status() == "not_entitled"
+    M09EventConsumer(service.repository, service).consume(decision("withdrawn"))
+    assert status() == "withdrawn"
+    service.report_access.sign.assert_not_called()
+    audit = service.repository.snapshot().audit_events[-1]
+    assert (audit.aggregate_id, audit.reason_code) == (row["id"], "withdrawn")

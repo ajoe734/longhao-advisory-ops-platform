@@ -252,6 +252,20 @@ export class FetchM09Api {
     return { items: visible, as_of: asOf, next_cursor: null, total_estimate: visible.length };
   }
 
+  async checkReport(row: Delivery) {
+    const key = recoveryKey(row);
+    if (this.listed.get(key) !== row) throw new Error("delivery_not_current");
+    const query = new URLSearchParams({ check_delivery_id: row.id, publication_id: row.publication_id });
+    const response = await this.fetcher(`${this.baseUrl}/deliveries?${query}`, { credentials: "same-origin", cache: "no-store" });
+    const page = await this.read<Page<Delivery>>(response);
+    const result = page.items[0];
+    if (this.listed.get(key) !== row || page.items.length !== 1 || !sameDelivery(row, result)
+        || row.version !== result.version || result.report_version_id !== row.report_version_id || !result.link_status) {
+      return "changed" as const;
+    }
+    return result.link_status;
+  }
+
   releaseConflict(row: Delivery, attempt: Recovery) {
     const id = recoveryKey(row);
     if (attempt.phase !== "conflict" || this.listed.get(id) !== row || this.attempts.get(id) !== attempt ||

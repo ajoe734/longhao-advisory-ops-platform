@@ -1,9 +1,17 @@
+import { useState } from "react";
 import { useDraft } from "../../shell/drafts";
 import { confirmImpact, StatePanel } from "../../shell/states";
 import { awaitingOriginal, canCompareNewVersion, commandVersion, hasConflict, recoveryAction, recoveryKey,
   type FetchM09Api, type Recovery } from "./api";
 import { formatTime, STATE_LABELS } from "./DeliveryMonitor";
 import type { Delivery } from "./types";
+
+const LINK_STATUS = {
+  readable: "原版本連結可讀", unreadable: "報告連結不可讀，請交維運修復原版本",
+  not_entitled: "舊連結權益不足，請客服核對原契約與歷史保留政策", revoked: "簽章已撤銷",
+  withdrawn: "撤回完成，連結已停止", corrected: "已有更正版本，保留原連結紀錄",
+  changed: "交付已變更，請重讀原交付", unavailable: "暫時無法查核，請稍後再試",
+};
 
 function failureReason(issue: string) {
   if (issue.startsWith("content_expired_cannot_redrive")) return "內容已過期，停止重試。請交分析師評估新建議。";
@@ -48,6 +56,7 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
   onReload: () => void;
   stale: boolean;
 }) {
+  const [check, setCheck] = useState<{ row: Delivery; label: string }>();
   const job = delivery.dead_letter;
   const notice = delivery.purpose === "withdrawn_notice" || delivery.purpose === "corrected_notice";
   const version = delivery.report_version_id ?? reportVersion;
@@ -77,6 +86,19 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
         <h3>會員 {delivery.customer_id} · {delivery.channel}</h3>
         <p>發布 {delivery.publication_id} · 報告版本 {version ?? "未提供"}</p>
         <p>交付 {delivery.id} · v{delivery.version} · 內容 SHA-256 {delivery.content_sha256 ?? "未提供"}</p>
+        {!notice && delivery.link_check_available && delivery.report_version_id && <>
+          <button type="button" disabled={stale || (check?.row === delivery && check.label === "查核中")}
+            onClick={async () => {
+              setCheck({ row: delivery, label: "查核中" });
+              try {
+                const status = await api.checkReport(delivery);
+                setCheck({ row: delivery, label: LINK_STATUS[status] });
+              } catch {
+                setCheck({ row: delivery, label: LINK_STATUS.unavailable });
+              }
+            }}>查核原報告連結</button>
+          {!stale && check?.row === delivery && <p role="status">{check.label}</p>}
+        </>}
         {notice && <p>必要通知，只核對原收件人，不開通新建議。</p>}
         {delivery.replaces_delivery_id && <p>{notice ? "通知所指原交付" : "更正原交付"} {delivery.replaces_delivery_id}</p>}
         {delivery.publication_state === "withdrawn" && <p>撤回完成，原版僅供查核。</p>}
