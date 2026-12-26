@@ -894,3 +894,54 @@ test("S04.3 incomplete termination receipt triggers a read without releasing the
   assert.ok(drawer(ui).includes(ui.posts[0].key));
   assert.equal(ui.posts.length, 1);
 });
+
+test("S04.3 notice time preserves seconds from Taipei across midnight", async t => {
+  const ui = openContract(t, { routes: { ["POST " + contractUrl + "/termination"]: () => problem(422, "termination_notice_mismatch") } });
+  const send = await prepareChange(ui, "termination");
+  ui.type("客戶請求收到時間", "2026-12-20T00:00:17");
+  ui.type("契約核定終止生效時間", "2026-12-21T14:00:59");
+  await until(() => !ui.field("終止通知證據 ID").value, "old notice cleared");
+  ui.type("終止通知證據 ID", uuid(62));
+  await until(() => !send.disabled, "notice ready");
+  assert.ok(ui.field("客戶請求收到時間").checkValidity(), "the received second must be selectable");
+  send.click();
+  await until(() => ui.posts.length === 1, "notice with seconds");
+  assert.equal(ui.posts[0].body.requested_at, "2026-12-19T16:00:17.000Z");
+  assert.equal(ui.posts[0].body.effective_at, "2026-12-21T06:00:59.000Z");
+  await until(() => !send.disabled, "correction after rejection");
+});
+
+test("S04.3 notice time one microsecond off cannot release an unresolved operation", async t => {
+  const ui = openContract(t, { routes: {
+    ["POST " + contractUrl + "/termination"]: () => Response.json({ ...contract, version: 3,
+      termination_requested_at: "2026-12-20T02:00:00.000001Z", termination_effective_at: at }, { headers: { ETag: '"3"' } }),
+  } });
+  (await prepareChange(ui, "termination")).click();
+  await until(() => /結果尚未確認|已收到操作回執/.test(drawer(ui)), "receipt outcome");
+  assert.match(drawer(ui), /結果尚未確認/);
+  assert.ok(drawer(ui).includes(ui.posts[0].key));
+  assert.equal(ui.posts.length, 1);
+});
+
+test("S04.3 a stale progress response cannot clear the refund after termination", async t => {
+  let reads = 0;
+  const ui = openContract(t, { value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] },
+    routes: { ["GET " + progressUrl]: () => {
+      const current = { ...progress, ...active, contract_state: "terminated", termination_effective_at: at };
+      switch (++reads) {
+        case 1: return Response.json({ ...progress, ...active, refund: null });
+        case 2: return Response.json({ ...current, termination_effective_at: "2026-12-21T06:00:00.000001Z" });
+        case 3: return Response.json({ ...current, refund: { state: "confirmed", id: uuid(30), confirmed_at: null } });
+        default: return Response.json({ ...current, refund: { state: "review_pending", id: null, confirmed_at: null } });
+      }
+    } },
+  });
+  for (const n of [1, 2, 3]) {
+    await until(() => reads === n && ui.button("重新查詢退款")?.disabled === false, "refund lookup " + n);
+    assert.match(drawer(ui), /退款狀態目前無法確認/);
+    assert.doesNotMatch(drawer(ui), /無退款案件|已確認退回/);
+    ui.button("重新查詢退款").click();
+  }
+  await ui.waitFor("退款待查");
+  assert.deepEqual(ui.posts, []);
+});
