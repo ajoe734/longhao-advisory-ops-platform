@@ -1526,13 +1526,11 @@ class ContractsEntitlementsService:
     ) -> str:
         if entitlement.status in {"revoked", "expired"}:
             return entitlement.status
-        if entitlement.status == "suspended":
-            return "suspended"
         if contract_status == "terminated":
             return "revoked"
         if now >= service.ends_at:
             return "expired"
-        if not gates_ok:
+        if entitlement.status == "suspended" or not gates_ok:
             return "suspended"
         if now < service.starts_at:
             return "eligible" if contract_status in {"accepted", "effective"} else "locked"
