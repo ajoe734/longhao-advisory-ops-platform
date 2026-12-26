@@ -2624,21 +2624,24 @@ def test_uc04_d_scheduled_cutoff_applies_before_the_worker_runs(harness, monkeyp
     assert detail["terminated_at"] == wire_time(end)
     assert progress["refund"] is None and progress["legendflow"]["state"] == "stopped"
     assert not h.call("contract-operator", "GET", rights + "?state=active&as_of=" + before["as_of"]).body["items"]
-    refused = h.call("contract-supervisor", "POST", f"/entitlements/{row.id}/suspension", {
-        "reason_code": "legal_hold", "evidence_ref": h.asset("synthetic suspension").asset_id,
-    }, etag=f'"{row.version}"', expect=(409,))
-    assert refused.body["code"] == "entitlement_terminal"
     # Reading the deadline doesn't land the worker's durable termination or issue a grant.
     assert h.m02_state().contracts[tenant, contract].status == "effective"
     assert h.m02_state().outbox == scheduled.outbox
     change, = [e for k, e in scheduled.outbox.items() if k not in original.outbox and e.event_type == "entitlement.changed"]
     assert (change.payload["state"], change.payload["valid_until"]) == ("active", wire_time(end))
     assert scheduled.entitlement_decisions[tenant, change.payload["decision_id"]].decision == "keep"
-    h.world.tick()
+
+    # The synthetic HTTP middleware runs workers after every POST, including a 409.
+    refused = h.call("contract-supervisor", "POST", f"/entitlements/{row.id}/suspension", {
+        "reason_code": "legal_hold", "evidence_ref": h.asset("synthetic suspension").asset_id,
+    }, etag=f'"{row.version}"', expect=(409,))
+    assert refused.body["code"] == "entitlement_terminal"
     landed = h.m02_state()
     assert landed.contracts[tenant, contract].terminated_at == end
     assert landed.entitlements[tenant, row.id].status == "revoked"
     assert not any(job.kind == "refund_review" for job in landed.jobs.values())
+    h.world.tick()
+    assert h.m02_state().outbox == landed.outbox
 
 
 def test_uc04_d_e01_customer_declines_upgrade_leaves_original_contract_intact(harness):
