@@ -4,7 +4,7 @@
 
 ## PR #617 第六次交審，Antigravity2 對 d5180921 的三項退修
 
-共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。修前候選 `d5180921aaee2c8614d0ec83b9b5718f57bdb18a`，重現測試 `471fece2a9bdc72e90fabc016657edd3fcb75e46`。產品與測試至 `eaebc46d82e30bdcc6da4f14b0759412c94346dd`，最後一筆只更新本文件，完整候選由原卡 handoff 記錄。以 `git diff --name-only d5180921..eaebc46d` 列出九個程式、契約與測試檔。§1 的 B-E01、C2–3、C-E01 維持需修改，等待同候選獨審及實機驗收。
+退修時共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。修前候選 `d5180921aaee2c8614d0ec83b9b5718f57bdb18a`，重現測試 `471fece2a9bdc72e90fabc016657edd3fcb75e46`。產品與測試至 `eaebc46d82e30bdcc6da4f14b0759412c94346dd`，最後一筆只更新本文件，完整候選由原卡 handoff 記錄。以 `git diff --name-only d5180921..eaebc46d` 列出九個程式、契約與測試檔。§1 的 B-E01、C2–3、C-E01 維持需修改，等待同候選獨審及實機驗收。
 
 | 觸發情境 | 原因、變更與權限邊界 | 重現與修後證據 | 待驗 |
 | --- | --- | --- | --- |
@@ -24,6 +24,17 @@
 
 - 39e06ce2 執行 `python -m pytest -q -rs --tb=short $T/test_ux5_workpaper_response.py $T/test_ux5_audit_migration.py $T/test_ux5_persistence_recovery.py qa/test_ux_v{4,5}_audit.py`，46 pass、4 hosted PG16 skip、2 deprecation warnings，exit 0。含離線遷移及來源修訂後封存原件讀回。補正缺期間後 9b9e6e47 執行 `python -m pytest -q --tb=short $T/test_ux5_workpaper_response.py -k 'valid_asset_alone or independent_write_candidates or test_read_sample or test_recheck_window'`，10 pass、8 deselected、2 deprecation warnings，exit 0。
 - 39e06ce2 的契約版本執行 `for c in validate_contracts check_contract_generator_parity validate_docs validate_sql; do python scripts/$c.py; done` 各 exit 0。295 operations、555 schemas、74 events、537 正向、553 負向、244 驗收案例追溯、14 SQL 檔 2819 statements。後續只補期間缺值處理及測試，契約未再修改。
+
+### 同步 dev 後交審
+
+`4bc506caf27a4fbec2cba89981346e3aed376688` 推送後 PR 與 #620 衝突，無執行中 CI，尚未 handoff。正常合併 dev `e72cfeef5146d271e76280a784ae54355ba84c32` 至 `2eabe70b28b1455e6b471c6e1eb8227e5c7f1193`。唯一衝突在 `apps/api/src/longhao_platform/synthetic_projections.py` 檔尾，保留 SyntheticM14AuditSource 與目錄模組投影，兩側 API 契約自動合併。相對新基底共 47 檔，最終僅再更新本文件。
+
+以下均於 2eabe70b 重跑，exit 0。未重新執行的項目以上方各版本為準。
+
+- `python -m pytest -q --tb=short $T/test_ux5_workpaper_response.py qa/test_ux_v5_audit.py -k 'valid_asset_alone or independent_write_candidates or test_read_sample or test_recheck_window or g12_unmodified_assembly'` 11 pass、13 deselected。
+- `python -m pytest -q --tb=short qa/test_ux_v5_catalog.py -k composed_catalog_relay` 1 pass、12 deselected。兩組各有 2 deprecation warnings。
+- `node --test apps/admin/tests/audit-ux5.test.mjs` 16 pass。`npm run build --prefix apps/admin` 通過，仍有 chunk 大小提醒。
+- `for c in validate_contracts check_contract_generator_parity validate_docs; do python scripts/$c.py; done` 通過，295 operations、555 schemas、74 events。無新增 migration。
 
 ## PR #617 第五次交審，修正封存原件測試的讀取事件預期
 
