@@ -1,8 +1,12 @@
 """Run scripts/run_module_tests.py on small real pytest suites. No database, Node or network."""
+import errno
+import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -93,7 +97,12 @@ def group(folder, name, text):
     return runner.Group(name, (str(path),))
 
 
-def test_groups_overlap_up_to_the_limit_and_keep_their_order(tmp_path):
+@pytest.mark.parametrize("actions,jobs", [(True, None), (False, 2)])
+def test_groups_overlap_up_to_the_limit_and_keep_their_order(tmp_path, monkeypatch, actions, jobs):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true" if actions else "false")
+    monkeypatch.setattr(runner, "cores", lambda: 2 if actions else 1)
+    # Neither mode may try to reserve a host slot.
+    monkeypatch.setattr(runner, "_SLOT_PREFIX", b"x" * 200)
     # Each test waits for the other one's file, so this passes only if both run at once.
     meet = (
         "import pathlib, time\n"
@@ -105,7 +114,7 @@ def test_groups_overlap_up_to_the_limit_and_keep_their_order(tmp_path):
         "        assert time.monotonic() < end\n"
         "        time.sleep(0.01)\n")
     groups = [group(tmp_path, "one", meet.format("one", "two")), group(tmp_path, "two", meet.format("two", "one"))]
-    results = runner.run_groups(groups, tmp_path, jobs=2)
+    results = runner.run_groups(groups, tmp_path, jobs=jobs)
     assert [(result.group.name, result.returncode) for result in results] == [("one", 0), ("two", 0)]
 
 
@@ -142,3 +151,63 @@ def test_only_the_customer_suite_writes_the_shared_admin_build():
              if named.search(path.read_text(encoding="utf-8"))}
     assert users == {"tests/modules/customer_identity_application/test_ui_contract.py"}
     assert runner.AFTER == {"customer_identity_application": "qa"}
+
+
+def wait_for(predicate):
+    deadline = time.monotonic() + 60
+    while not predicate():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("kill_parent,cores", [(False, 1), (True, 3)])
+def test_worktrees_share_a_slot_until_pytest_exits(tmp_path, kill_parent, cores):
+    # Isolate these real kernel locks from unrelated developer and CI runs.
+    prefix = runner._SLOT_PREFIX + f"{os.getpid()}-{time.monotonic_ns()}.".encode()
+    command = (
+        f"import sys; sys.path.insert(0, {str(SCRIPT.parent)!r}); import run_module_tests as r; "
+        f"r.cores = lambda: {cores}; r._SLOT_PREFIX = {prefix!r}; sys.exit(r.main())"
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    suites(first, held=(
+        "from pathlib import Path\nimport time\n"
+        "def test_hold():\n"
+        "    Path('ready').touch()\n"
+        "    end = time.monotonic() + 90\n"
+        "    while not Path('release').exists():\n"
+        "        assert time.monotonic() < end\n"
+        "        time.sleep(0.05)\n"))
+    suites(second, next_group=PASS)
+
+    def launch(root):
+        with (root / "output").open("w") as log:
+            return subprocess.Popen([sys.executable, "-c", command], cwd=root, stdout=log,
+                                    stderr=subprocess.STDOUT, env={**os.environ, "GITHUB_ACTIONS": "false"})
+
+    holder = launch(first)
+    waiter = None
+    try:
+        wait_for((first / "ready").exists)
+        if kill_parent:
+            holder.kill()
+            assert holder.wait(timeout=10) == -9
+        with socket.socket(socket.AF_UNIX) as probe, pytest.raises(OSError) as error:
+            probe.bind(prefix + b"0")
+        assert error.value.errno == errno.EADDRINUSE
+        waiter = launch(second)
+        output = second / "output"
+        wait_for(lambda: "waiting for shared pytest slot: next_group" in output.read_text())
+        assert "start next_group" not in output.read_text()
+        (first / "release").touch()
+        if not kill_parent:
+            assert holder.wait(timeout=60) == 0, (first / "output").read_text()
+        assert waiter.wait(timeout=60) == 0, output.read_text()
+        assert "next_group exit=0 tests=1 passed=1" in output.read_text()
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.bind(prefix + b"0")
+    finally:
+        (first / "release").touch()
+        for process in (holder, waiter):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
