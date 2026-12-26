@@ -1133,10 +1133,39 @@ def parse_bool_env(name: str) -> bool | None:
     raise SystemExit(f"{name} must be a boolean-like string")
 
 
+ASSIGN_EXPLICIT_SEAT_FIELDS = frozenset({"owner", "reviewer"})
+SUPERVISOR_ONLY_METADATA_FIELDS = frozenset({
+    "seat_fallbacks",
+    "candidate_review_handoff",
+    "acceptance_review_request",
+    "acceptance_evidence",
+    "worker_outcomes",
+    "status",
+    "candidate_sha",
+    "reviewed_sha",
+    "ci_sha",
+    "ci_status",
+    "merge_sha",
+    "candidate_generation",
+    "candidate_branch",
+})
+
+
 def task_metadata_from_env() -> dict[str, Any]:
     metadata = parse_json_env("TASK_METADATA_JSON")
     if "dependency_tracks" in metadata:
         raise SystemExit("Use dependency-track to bind a reviewed delivery")
+    seat_fields = sorted(ASSIGN_EXPLICIT_SEAT_FIELDS.intersection(metadata))
+    if seat_fields:
+        raise SystemExit(
+            f"Pass owner and reviewer as assign arguments, not TASK_METADATA_JSON: {', '.join(seat_fields)}"
+        )
+    if current_actor() != "Supervisor":
+        protected = sorted(SUPERVISOR_ONLY_METADATA_FIELDS.intersection(metadata))
+        if protected:
+            raise SystemExit(
+                f"Only Supervisor can write protected metadata fields: {', '.join(protected)}"
+            )
     explicit_fields = {
         "task_class": os.environ.get("TASK_CLASS", "").strip() or None,
         "helper_parent": os.environ.get("TASK_HELPER_PARENT", "").strip() or None,
@@ -1970,7 +1999,12 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         validate_task_eligibility(task)
         state["tasks"].append(task)
     else:
-        if task.get("status") == "review" and (task.get("reviewer") != reviewer or task.get("owner") != owner):
+        old_owner = canonical_agent_name(task.get("owner"))
+        old_reviewer = canonical_agent_name(task.get("reviewer"))
+        seat_changed = (old_owner != owner) or (old_reviewer != reviewer)
+        if seat_changed and current_actor() != "Supervisor":
+            raise SystemExit("Only Supervisor can change owner or reviewer on an existing task")
+        if task.get("status") == "review" and seat_changed:
             raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
         task["owner"] = owner
         task["reviewer"] = reviewer
