@@ -127,7 +127,8 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
         {refundText && refund?.id && <>・原退款 <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a>（由財會處理，本頁不執行退款）</>}
         <button type="button" disabled={loadingRefund} onClick={onReloadRefund}>重新查詢退款</button></dd>
     </dl>}
-    {scheduled && <p role="status">已登記終止，服務至 {taipeiTime(contract.termination_effective_at ?? null)}。退款另行追蹤，不改變終止日期。</p>}
+    {scheduled && <p role="status">{current ? "已登記終止，服務至" : "已登記終止，預定生效時間為"} {taipeiTime(contract.termination_effective_at ?? null)}。
+      {!current && !!contract.services?.length && "本契約不會啟用。"}退款另行追蹤，不改變終止日期。</p>}
     {contract.state !== "terminated" && waiting.map(row => <p role="status" key={row.contract_service_id}>
       續約尚未開始：{row.service_code} 於 {taipeiTime(row.service_period_start)} 起，原期間照原日期結束。</p>)}
     <EntitlementImpact contract={contract} state={entitlements} onReload={onReloadEntitlements} />
