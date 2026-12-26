@@ -237,7 +237,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ownershi
 
 ## PR #619 退修 G1–G3（Claude 審查 402a370c）
 
-舊候選 `402a370c7debd48a35bab03221cf2400bd7ccb8c`，與 dev 的共同基點 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪實作與測試版 `093d302f58050c3ac27d865431462303a4202659`。沿用上面的 UC-11-A 至 F 與 S11.1–S11.3 差異表。本輪只調整 M10 判斷、合成來源與回歸，沒有變更 API、事件、權限或 migration。
+舊候選 `402a370c7debd48a35bab03221cf2400bd7ccb8c`，與 dev 的共同基點 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪初驗版 `093d302f58050c3ac27d865431462303a4202659`，相容性修正後的程式版 `85e7ddb5eeb00b1a08fa7e0568450559e1feeb2a`。沿用上面的 UC-11-A 至 F 與 S11.1–S11.3 差異表。本輪只調整 M10 判斷、合成來源與回歸，沒有變更 API、事件、權限或 migration。
 
 | 觸發與驗收 | 正式路徑與修正邊界 | 修正前 → 修正後 | 命令與限制 |
 |---|---|---|---|
@@ -256,4 +256,26 @@ git archive 402a370c apps/api/src/modules/crm | tar -x -C "$old"
 export OLD_CRM="$old/apps/api/src/modules/crm"
 python3 -c 'import os,modules.crm,pytest; modules.crm.__path__=[os.environ["OLD_CRM"]]; raise SystemExit(pytest.main(["-q","--tb=short","qa/test_ux_v5_opportunity.py","tests/modules/crm/test_ux5_paid_renewal.py","-k","g1 or g2 or g3 or paid_extension"]))'
 python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py tests/modules/crm/test_ux5_paid_renewal.py -k 'g1 or g2 or g3 or paid_extension'
+```
+
+### 本輪實測結果與未解項
+
+沿用前節「重跑方式」環境及命令。下列舊版重放僅替換 M10 套件，測試檔及其他模組相同。
+
+| 項目 | 版本與結果 | 證據限制 |
+|---|---|---|
+| G1–G3 同組重放 | 402a370c 退出 1，6 failed、1 passed（無介入拒絕）。85e7ddb5 加跑 v4 相容性共 8 passed，退出 0，命令見下。 | 兩項 G1、兩項簽約重試、第二期與有介入成交均由失敗轉通過。 |
+| QA v4、v5 及例外 | 初驗 093d302f 合跑退出 1，50 passed、1 failed。v4:444 收到 standard-renewal。85e7ddb5 改用含版本的內部查詢鍵，提案重查同一來源鍵，對外保留 standard。該案重跑通過，另跑 D、F 相關 8 passed，退出 0。 | 未在 85e7ddb5 重跑全部 51 案。前列五項 test_gap 僅重現跨模組缺口。 |
+| CRM 與 S11.1–S11.3 | 85e7ddb5 非畫面 178 passed、1 deselected，退出 0。初驗版啟動的 Node 12 passed、0 skipped，退出 0。 | Node 為 jsdom 與行程內 HTTP。VM 禁止啟動瀏覽器測試服務，未驗 1440×900。 |
+| 歸屬、分析及契約 | 093d302f 兩個 subflow 檔 28 passed、21 xfailed，退出 0。parity 與 validate 退出 0，281 operations、536 schemas、74 events、正例 513、負例 533。pglast 解析 15 敘述，退出 0。 | 未套用 PostgreSQL 提案。分析預期失敗未算通過。 |
+| 待 Supervisor 擴權的年度回顧重播 | [402a370c CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51965313439/job/160667608703) 與本機舊版、85e7ddb5 都在 `tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py:90` 失敗。本機 4 passed、4 errors，退出 1。 | 第 85 行要求所有 renewal 項目重播增版。M10 `service.py:sweep_worklists` 自 dc113f16 跳過已完成提醒。093d302f 暫存副本只對 open、assigned、snoozed 的 renewal 期待增版，8 passed，退出 0。原檔不在寫入範圍，尚未修改。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 均待同版審查、CI、合併及正式驗收。 | 此次不認定外部驗收或正式上線。 |
+
+```bash
+python3 -m pytest -q --tb=short qa/test_ux_v4_crm.py qa/test_ux_v5_opportunity.py tests/modules/crm/test_ux5_paid_renewal.py -k 'standard_upgrade_renewal or g1 or g2 or g3 or paid_extension'
+python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k 'test_d_ or test_f_ or test_ok_d_'
+python3 -m pytest -q --tb=short tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py
+probe=$(mktemp -d)/test_annual_probe.py
+sed -e "s|Path(__file__).resolve().parents\[2\]|Path.cwd() / 'tests'|" -e 's/if item.worklist == "renewal" else item/if item.worklist == "renewal" and item.status in {"open", "assigned", "snoozed"} else item/' tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py >"$probe"
+python3 -m pytest -q --tb=short --rootdir=. "$probe"
 ```
