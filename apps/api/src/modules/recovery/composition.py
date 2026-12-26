@@ -9,7 +9,7 @@ from uuid import UUID
 
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.bus import CommandBus
-from longhao_platform.synthetic_world import SyntheticWorld
+from longhao_platform.synthetic_world import SyntheticWorld, existing_world
 from longhao_platform.types import PlatformError, Principal
 
 from . import drill_ports, privacy, privacy_ports, security_incident, security_incident_ports, vendor, vendor_ports
@@ -26,6 +26,7 @@ from .vendor import VendorGovernance
 from .vendor_ports import VendorAccess, VendorAssessments, VendorReceipts, VendorScopes
 
 if TYPE_CHECKING:
+    from .drill_postgres_repository import DrillPersistenceConfig
     from .postgres_repository import PostgresConfig
 
 
@@ -75,6 +76,7 @@ class RecoveryServices:
 class _Binding:
     ports: GovernancePorts
     persistent_bus: CommandBus | None = None
+    drill_bus: CommandBus | None = None
 
 
 def _command(method):
@@ -121,7 +123,7 @@ class _StoredVendors(VendorGovernance):
 
 @dataclass(frozen=True, slots=True)
 class _Access:
-    authority: IncidentAccess | PrivacyAccess | VendorAccess
+    authority: IncidentAccess | PrivacyAccess | VendorAccess | drill_ports.DrillAccess
 
     def allowed(self, actor: Principal, uid: UUID, action: str) -> bool:
         try:
@@ -216,7 +218,34 @@ def configure_governance(runtime: PlatformRuntime, ports: GovernancePorts) -> No
         runtime._governance_binding = _Binding(ports)
 
 
-def _access(authority: IncidentAccess | PrivacyAccess | VendorAccess, **readers: object) -> _Access | _Unavailable:
+def _isolated_world(runtime: PlatformRuntime) -> SyntheticWorld:
+    world = existing_world(runtime)
+    if (runtime.config.environment != "test" or runtime.config.synthetic_providers is not True
+            or type(runtime.base_authenticator) is not SyntheticAuthenticator
+            or type(world) is not SyntheticWorld or world.tenant_id != str(SyntheticAuthenticator.tenant_id())):
+        raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
+    return world
+
+
+def configure_isolated_drills(runtime: PlatformRuntime, persistence: DrillPersistenceConfig) -> None:
+    """Opt in to persistent synthetic drills before mounting the test application."""
+    with _COMPOSITION_LOCK:
+        world = _isolated_world(runtime)
+        if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_binding"):
+            raise PlatformError(500, "GOVERNANCE_ALREADY_CONFIGURED")
+
+        from .drill_postgres_repository import build_persistent_drill_components
+        from .synthetic import drill_duties, synthetic_ports
+
+        # The same repository owns the drill command journal, attempts, reports,
+        # batches and actor checks. OPS-01 has not authorized any recovery targets.
+        _, bus, source, access = build_persistent_drill_components(runtime.catalog, world, persistence, drill_duties())
+        ports = synthetic_ports(runtime.commands.store, world, drills=(source, access))
+        runtime._governance_binding = _Binding(ports, drill_bus=bus)
+
+
+def _access(authority: IncidentAccess | PrivacyAccess | VendorAccess | drill_ports.DrillAccess,
+            **readers: object) -> _Access | _Unavailable:
     # A missing receipt reader must block even commands that don't read it yet.
     if any(port is _CLOSED or not callable(getattr(port, method, None)) for method, port in readers.items()):
         return _CLOSED
@@ -228,9 +257,11 @@ def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld | None) -> 
     with _COMPOSITION_LOCK:
         if (world is not None) != runtime.config.synthetic_providers:
             raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
+        binding = getattr(runtime, "_governance_binding", None)
+        if binding is not None and binding.drill_bus is not None and world is not _isolated_world(runtime):
+            raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
         services = getattr(runtime, "_recovery_services", None)
         if services is None:
-            binding = getattr(runtime, "_governance_binding", None)
             if binding is None and world is not None and runtime.config.environment != "production":
                 # Like every other module, the development world supplies synthetic originals.
                 from .synthetic import synthetic_ports
@@ -260,10 +291,10 @@ def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld | None) -> 
                     access=_access(ports.vendor_access, scope=ports.vendor_scopes,
                                    assessment=ports.vendor_assessments, lookup=ports.vendor_receipts),
                 ),
-                # 0010 stores only the three case types above. Drills wait for the proposed migration
-                # and have no trusted source yet, so a non-synthetic runtime keeps them closed.
+                # The isolated drill store never handles other governance cases.
+                # Non-synthetic runtimes still have no authorized drill source.
                 drills=RecoveryDrills(
-                    runtime.commands, ports.drill_source,
+                    binding.drill_bus if binding.drill_bus is not None else runtime.commands, ports.drill_source,
                     _access(ports.drill_access, points=ports.drill_source, targets=ports.drill_source,
                             run=ports.drill_source, report=ports.drill_source),
                 ),
