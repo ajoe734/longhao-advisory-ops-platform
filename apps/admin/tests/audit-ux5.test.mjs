@@ -149,8 +149,8 @@ test("1440x900 viewport renders S20.1, S20.2, S20.3 mode tabs and dedicated stat
       id: id(50), issued_at: time, issued_by: id(2), scope_sha256: hashA, evidence_pack_sha256: hashA,
       report_sha256: hashB, sample_ids: [sample.id], workpaper_ids: [id(11)], finding_ids: [],
       collection_minutes: 5, elapsed_seconds: 12, note: "董事會報告",
-      overdue_count: 1, extended_count: 1, on_time_closed_count: 0, on_time_rate: 0,
-      recurrence_count: 0, recurrence_rate: 0, residual_high_risk_count: 0, policy_status: "TBD",
+      overdue_count: 1, extended_count: 1, on_time_closed_count: 0, on_time_rate: "0.0000",
+      recurrence_count: 0, recurrence_rate: "0.0000", residual_high_risk_count: 0, policy_status: "TBD",
     },
   });
   const v3 = await mount(createElement(PlanDetail, { api, plan: lockedPlan, owners, onSave: () => {} }));

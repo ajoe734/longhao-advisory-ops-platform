@@ -17,8 +17,10 @@ function lines(value: string): string[] {
   return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
 }
 
-function fmtRate(rate: number | null | undefined): string {
-  return typeof rate === "number" ? `${(rate * 100).toFixed(1)}%` : "不適用";
+function fmtRate(rate: string | null | undefined): string {
+  if (typeof rate !== "string" || !rate) return "不適用";
+  const parsed = Number(rate);
+  return Number.isFinite(parsed) ? `${(parsed * 100).toFixed(1)}%` : "不適用";
 }
 
 function go(id: string) {

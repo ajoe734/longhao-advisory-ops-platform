@@ -5,6 +5,7 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID, uuid4, uuid5
 
 from longhao_platform.bus import HandlerSpec
@@ -679,6 +680,12 @@ class AuditService:
             and all(finding["state"] == "closed" for finding in record["findings"])
         )
 
+    @staticmethod
+    def _rate(numerator: int, denominator: int) -> str | None:
+        if denominator <= 0:
+            return None
+        return str((Decimal(numerator) / Decimal(denominator)).quantize(Decimal("0.0001")))
+
     def _report(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"evidence_ready"})
         if not self._report_ready(record):
@@ -705,9 +712,9 @@ class AuditService:
             "overdue_count": overdue_count,
             "extended_count": extended_count,
             "on_time_closed_count": on_time_closed_count,
-            "on_time_rate": round(on_time_closed_count / total, 4) if total else None,
+            "on_time_rate": self._rate(on_time_closed_count, total),
             "recurrence_count": recurrence_count,
-            "recurrence_rate": round(recurrence_count / total, 4) if total else None,
+            "recurrence_rate": self._rate(recurrence_count, total),
             "residual_high_risk_count": residual_high_risk_count,
             "policy_status": "TBD",
             **cmd.payload,

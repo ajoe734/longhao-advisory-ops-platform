@@ -842,7 +842,7 @@ add('AuditAssignedFinding',{'plan_id':U,'version':POS,**finding_visibility},
 add('AuditFindingReceipt',{'finding':ref('AuditAssignedFinding')})
 add('AuditEvidencePack',{'sha256':SHA,'scope_sha256':SHA,'sample_ids':arr(U,1,500),'ready_at':T,'prepared_by':U,
     'collection_minutes':audit_nonnegative,'elapsed_seconds':audit_nonnegative,'note':audit_text(2000)})
-audit_rate = nullable({'type':'number','minimum':0,'maximum':1})
+audit_rate = nullable({'type':'string','pattern':r'^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$','description':'比例十進位字串（0–1），禁止 binary float。'})
 audit_report_required = ['id','issued_at','issued_by','audience','scope_sha256','evidence_pack_sha256','report_sha256',
     'sample_ids','workpaper_ids','finding_ids','collection_minutes','elapsed_seconds','note']
 add('AuditBoardReport',{'id':U,'issued_at':T,'issued_by':U,'audience':enum('board'),'scope_sha256':SHA,

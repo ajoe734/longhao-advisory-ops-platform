@@ -150,7 +150,7 @@ export type Plan = PlanSummary & {
     id: string; issued_at: string; issued_by: string; sample_ids: string[]; workpaper_ids: string[]; finding_ids: string[];
     scope_sha256: string; evidence_pack_sha256: string; report_sha256: string; note: string;
     overdue_count?: number; extended_count?: number; on_time_closed_count?: number;
-    on_time_rate?: number | null; recurrence_count?: number; recurrence_rate?: number | null;
+    on_time_rate?: string | null; recurrence_count?: number; recurrence_rate?: string | null;
     residual_high_risk_count?: number; policy_status?: "TBD";
   }) | null;
 };

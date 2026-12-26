@@ -28949,9 +28949,9 @@ components:
         on_time_closed_count: *id073
         on_time_rate: &id074
           anyOf:
-          - type: number
-            minimum: 0
-            maximum: 1
+          - type: string
+            pattern: ^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$
+            description: 比例十進位字串（0–1），禁止 binary float。
           - type: 'null'
         recurrence_count: *id073
         recurrence_rate: *id074

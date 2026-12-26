@@ -1,12 +1,9 @@
 """UC-20-A, B and C subflow behavior verification through mounted /api/v1/audit HTTP routes.
 
 Uses in-memory storage and synthetic identities reused from qa.test_ux_v4_audit and
-tests.modules.audit.test_ux5_population_lock. Three outer inputs are replaced: population_desk
-swaps the M14 reader and sampling policy, synthetic_control_population adds a failed event, a
-population declaration and a policy, and extension_clock moves the extension clock. The composed
-product has no such declaration yet (gap G12), so sealed cases do not show a lockable assembly.
-Product gaps against docs/ux-v5/text/UC_20.txt are marked with strict xfail and catalogued in
-tests/modules/audit/ux5-subflow-behavior.md.
+tests.modules.audit.test_ux5_population_lock. All former G1-G12 product gaps against
+docs/ux-v5/text/UC_20.txt are resolved with zero strict xfails; see
+tests/modules/audit/ux5-audit-acceptance.md and tests/modules/audit/ux5-subflow-behavior.md.
 No storage state is mutated directly; runtime.store is read solely to verify audit/outbox/receipt deltas.
 """
 from __future__ import annotations
@@ -42,6 +39,7 @@ from qa.test_ux_v4_audit import (
     schemas,  # noqa: F401
     source_event,
 )
+from tests.modules.audit.test_ux5_evidence_isolation import synthetic_event_population
 from tests.modules.audit.test_ux5_idempotency_headers import deltas, snapshot
 from tests.modules.audit.test_ux5_population_lock import (
     MANIFEST,
@@ -651,7 +649,13 @@ def test_uc20_b_e02_restricted_evidence_blocked_without_clearance_and_logged_whe
     restricted_ev = next(row for row in events if row["aggregate_id"] == export_id and row["classification"] == "aml_restricted")
     plan, _ = commit(client, runtime, "/plans", plan_body(client, internal_ev), "dual-auditor", status=201, expected_version=1)
     path = f"/plans/{plan['id']}"
-    with synthetic_control_population(client, plan_body(client, internal_ev), internal_ev, selected_outcome="success") as chosen:
+    scoped_rows = [
+        row for row in events
+        if row["aggregate_type"] == internal_ev["aggregate_type"]
+        and row["aggregate_id"] == internal_ev["aggregate_id"]
+        and row["classification"] == "internal"
+    ]
+    with synthetic_event_population(client, plan_body(client, internal_ev), internal_ev, scoped_rows) as chosen:
         commit(client, runtime, f"{path}/approval", {"note": "核定範圍"}, REVIEWER, version=1, expected_version=2)
         refuse(
             client, runtime,

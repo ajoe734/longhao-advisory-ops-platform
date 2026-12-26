@@ -362,9 +362,9 @@ def test_ux5_uc20_c_remediation_proof_return_extension_recurrence_and_metrics(pl
     assert report["overdue_count"] == 1
     assert report["extended_count"] == 1
     assert report["on_time_closed_count"] == 1
-    assert report["on_time_rate"] == 0.5
+    assert report["on_time_rate"] == "0.5000"
     assert report["recurrence_count"] == 1
-    assert report["recurrence_rate"] == 0.5
+    assert report["recurrence_rate"] == "0.5000"
     assert report["residual_high_risk_count"] == 0
     assert reported["findings"][0]["effective_due_on"] == day(20)
     assert reported["findings"][0]["original_overdue"] is True
