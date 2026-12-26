@@ -610,7 +610,8 @@ for (const mode of ["read", "write", "gap", "restricted"]) test(`S20.3 selects f
     const same = { ...fresh, aggregate_id: sample.source.aggregate_id };
     if (mode === "restricted") {
       assert.equal(path, `/api/v1/audit/plans/${plan.id}/source-events?limit=50&recheck_finding_id=${finding.id}`);
-      return jsonResponse({ items: [{ ...source, classification: "aml_restricted", occurred_at: fresh.occurred_at, id: fresh.id }], next_cursor: null });
+      const eligible = { ...source, classification: "aml_restricted", occurred_at: fresh.occurred_at, id: fresh.id };
+      return jsonResponse({ items: [eligible, { ...eligible, aggregate_id: id(92), id: id(107) }], next_cursor: null });
     }
     return jsonResponse({ items: [source, { ...same, id: id(106), actor_id: plan.reviewer_id },
       ...(read ? [{ ...fresh, id: id(101), actor_id: plan.reviewer_id },
@@ -627,8 +628,17 @@ for (const mode of ["read", "write", "gap", "restricted"]) test(`S20.3 selects f
       fresh, { ...same, id: id(100), occurred_at: "2028-03-11T00:00:00.000002Z" }],
       next_cursor: null, as_of: "2028-03-12T00:00:00Z" });
   });
+  if (mode === "restricted") {
+    const incomplete = { ...plan, findings: [{ ...finding, submissions: [{ ...latest, control_period_end: undefined }] }] };
+    const missing = await mount(createElement(PlanDetail, { api, plan: incomplete, owners, onSave() {} }));
+    try {
+      assert.match(missing.text(), /缺少控制運作期間，請退回補正/);
+      assert.equal(findButton(missing.container, "查詢受限複查新事件"), undefined);
+    } finally { await missing.unmount(); }
+  }
   const view = await mount(createElement(PlanDetail, { api, plan, owners, onSave() {} }));
   try {
+    if (mode !== "restricted") assert.equal(findButton(view.container, "查詢受限複查新事件"), undefined);
     await click(findButton(view.container, mode === "restricted" ? "查詢受限複查新事件" : "查詢複查新事件"));
     const choice = view.container.querySelector('select[aria-label="選取授權來源"]');
     assert.deepEqual([...choice.options].map(option => option.value), mode === "gap" ? ["", id(100)] : mode === "restricted" ? ["", fresh.id] : ["", fresh.id, id(100)]);
@@ -638,12 +648,12 @@ for (const mode of ["read", "write", "gap", "restricted"]) test(`S20.3 selects f
     const submit = findButton(view.container, "提交獨立複查");
     submit.form.elements.namedItem("decision").value = "close";
     submit.form.elements.namedItem("note").value = "已驗證";
-    if (read) {
+    if (read || mode === "gap") {
       const input = submit.form.elements.namedItem("recheck_sample_ids");
       input.value = id(102);
       await click(submit);
       assert.ok([...view.container.querySelectorAll('[role="alert"]')].some(node => node.textContent.includes(hint)));
-      input.value = fresh.id;
+      input.value = mode === "gap" ? id(100) : fresh.id;
     }
     await click(submit);
     assert.deepEqual(submitted, { decision: "close", note: "已驗證", submission_sha256: hashB, recheck_sample_ids: [mode === "gap" ? id(100) : fresh.id] });
