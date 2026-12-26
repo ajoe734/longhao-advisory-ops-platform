@@ -537,6 +537,9 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
         const limitations = field(form, "limitations");
         if (limitations) payload.limitations = limitations;
         const missingKind = field(form, "missing_kind");
+        const requested = field(form, "requested_owner_id");
+        if (requested && !missingKind) throw new Error("要求原證據時須指出缺失原證據類型。");
+        if (requested) payload.requested_owner_id = requested;
         if (missingKind) {
           const entry: Record<string, string> = { kind: missingKind, status: field(form, "missing_status") || "not_found" };
           const missingNote = field(form, "missing_note");
@@ -558,6 +561,11 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
         <Input name="missing_kind" label="缺失原證據類型（選填，例如 research_signature）" required={false} />
         <label>缺失狀態（選填）<select name="missing_status" defaultValue="not_found">
           {Object.entries(missingEvidenceStatuses).map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+        </select></label>
+        <label>要求原證據（新增底稿時指派）<select name="requested_owner_id" defaultValue="">
+          <option value="">不另行要求</option>
+          {owners.filter((owner) => owner.id !== plan.reviewer_id && owner.id !== plan.lead_id).map((owner) =>
+            <option key={owner.id} value={owner.id}>{owner.label}</option>)}
         </select></label>
         <Note name="missing_note" label="缺失說明（選填）" required={false} />
       </Action>}

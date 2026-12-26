@@ -5,21 +5,13 @@ import { FindingExtension } from "./FindingExtension";
 import { FindingHistory, NewPlan, PlanDetail } from "./Plan";
 import "./audit.css";
 
-function AssignmentPanel({ api, row, onResponse, onSaved, onExtensionSaved }: {
+function EvidenceReply({ api, row, onResponse }: {
   api: AuditApi;
-  row: Assignment;
+  row: NonNullable<Workspace["evidence_requests"]>[number];
   onResponse: () => void;
-  onSaved: (historical: boolean) => void;
-  onExtensionSaved: (saved: FindingExtensions, historical: boolean) => void;
 }) {
   const responsePath = `/plans/${row.plan_id}/workpapers/${row.response_workpaper_id}/responses`;
-  const path = `/plans/${row.plan_id}/findings/${row.id}/remediation`;
-  const [extension, setExtension] = useState<FindingExtensions>();
-  return <details>
-    <summary>{row.title} · {findingStates[row.state]}</summary>
-    <UnknownCommands api={api} path={path} />
-    <FindingHistory finding={row} extension={extension} />
-    {row.response_workpaper_id && row.state !== "closed" && <>
+  return <section>
       <p>要求原證據：{row.requested_evidence?.join("、")}</p>
       <UnknownCommands api={api} path={responsePath} />
       <Action scope="target" label="回覆底稿" version={row.version} onSaved={onResponse}
@@ -29,7 +21,23 @@ function AssignmentPanel({ api, row, onResponse, onSaved, onExtensionSaved }: {
         <Choice name="evidence_status" label="原紀錄狀態" options={{ supplemental_explanation: "補充原紀錄索引與說明", original_not_found: "原紀錄不存在" }} />
         <Note name="explanation" label="原紀錄索引或不存在的說明" />
       </Action>
-    </>}
+  </section>;
+}
+
+function AssignmentPanel({ api, row, onResponse, onSaved, onExtensionSaved }: {
+  api: AuditApi;
+  row: Assignment;
+  onResponse: () => void;
+  onSaved: (historical: boolean) => void;
+  onExtensionSaved: (saved: FindingExtensions, historical: boolean) => void;
+}) {
+  const path = `/plans/${row.plan_id}/findings/${row.id}/remediation`;
+  const [extension, setExtension] = useState<FindingExtensions>();
+  return <details>
+    <summary>{row.title} · {findingStates[row.state]}</summary>
+    <UnknownCommands api={api} path={path} />
+    <FindingHistory finding={row} extension={extension} />
+    {row.response_workpaper_id && row.state !== "closed" && <EvidenceReply api={api} row={row} onResponse={onResponse} />}
     {(row.state === "open" || row.state === "returned") &&
       <Action scope="target" label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
         submit={(data, intent) => {
@@ -176,6 +184,8 @@ function AuditSession({ api }: { api: AuditApi }) {
           {workspace.plans.map((row) => <li key={row.id}><button type="button" aria-pressed={row.id === selected} onClick={() => select(row.id)}>
             {row.title} · {kinds[row.kind]} · {planStates[row.state]}</button></li>)}
         </ul>}
+        {workspace.evidence_requests?.map((row) => <EvidenceReply key={row.response_workpaper_id}
+          api={api} row={row} onResponse={refresh} />)}
         {workspace.access_inbox?.map((list) => list.access_requests.map((entry) => {
           const path = `/plans/${list.plan_id}/access-requests`;
           return <section key={entry.id}>
@@ -197,7 +207,7 @@ function AuditSession({ api }: { api: AuditApi }) {
           {workspace.assignments.map((row) => <AssignmentPanel key={`${row.plan_id}:${row.id}`} api={api} row={row}
             onResponse={refresh} onSaved={savedFinding} onExtensionSaved={(saved, historical) => savedExtension(saved, historical, false)} />)}
         </section>}
-        {!workspace.access_inbox?.length && !workspace.plans.length && !workspace.assignments.length && <p>尚無指派的計畫或改善事項。</p>}
+        {!workspace.evidence_requests?.length && !workspace.access_inbox?.length && !workspace.plans.length && !workspace.assignments.length && <p>尚無指派的計畫或改善事項。</p>}
         {cursor && <button type="button" onClick={() => changePage("")}>回第一頁</button>}
         {workspace.next_cursor && <button type="button" onClick={() => changePage(workspace.next_cursor!)}>下一頁</button>}
       </>}

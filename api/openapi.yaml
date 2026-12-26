@@ -29850,7 +29850,7 @@ components:
       properties:
         plan_id: *id001
         version: *id018
-        state: &id088
+        state: &id089
           type: string
           enum:
           - draft
@@ -30197,6 +30197,7 @@ components:
           type: string
           maxLength: 2000
           minLength: 1
+        requested_owner_id: *id001
         missing_evidence: &id086
           type: array
           items:
@@ -30213,12 +30214,18 @@ components:
       additionalProperties: false
       properties:
         id: *id001
+        requested_unit: &id087
+          type: string
+          enum:
+          - finance
+          - customer_service
         title: *id081
         procedure: *id082
         conclusion: *id083
         sample_ids: *id084
         control_precedence_verified: *id002
         limitations: *id085
+        requested_owner_id: *id001
         missing_evidence: *id086
         created_by: *id001
         created_at: *id017
@@ -30238,7 +30245,7 @@ components:
           type: string
           maxLength: 2000
           minLength: 1
-        evidence_status: &id087
+        evidence_status: &id088
           type: string
           enum:
           - supplemental_explanation
@@ -30251,17 +30258,13 @@ components:
       properties:
         id: *id001
         actor_id: *id001
-        responsible_unit: &id089
-          type: string
-          enum:
-          - finance
-          - customer_service
+        responsible_unit: *id087
         at: *id017
         explanation:
           type: string
           maxLength: 2000
           minLength: 1
-        evidence_status: *id087
+        evidence_status: *id088
         workpaper_sha256: *id016
         sha256: *id016
       required:
@@ -30280,7 +30283,7 @@ components:
         plan_id: *id001
         version: *id018
         workpaper_id: *id001
-        plan_state: *id088
+        plan_state: *id089
         responses:
           type: array
           items:
@@ -30320,7 +30323,7 @@ components:
           - critical
         due_on: *id011
         workpaper_id: *id001
-        responsible_unit: *id089
+        responsible_unit: *id087
         owner_id: *id001
         related_plan_id: *id001
         related_finding_id: *id001
@@ -30612,7 +30615,7 @@ components:
           minLength: 1
         severity: *id099
         due_on: *id011
-        responsible_unit: *id089
+        responsible_unit: *id087
         owner_id: *id001
         state: *id100
         submissions: &id103
@@ -30669,7 +30672,7 @@ components:
         description: *id102
         severity: *id099
         due_on: *id011
-        responsible_unit: *id089
+        responsible_unit: *id087
         owner_id: *id001
         state: *id100
         submissions: *id103
@@ -30811,7 +30814,7 @@ components:
           maxLength: 160
           minLength: 1
         kind: *id067
-        state: *id088
+        state: *id089
         lead_id: *id001
         reviewer_id: *id001
       required:
@@ -30833,16 +30836,40 @@ components:
           minLength: 1
         responsible_unit:
           anyOf:
-          - *id089
+          - *id087
           - type: 'null'
       required:
       - id
       - label
       - responsible_unit
+    AuditEvidenceRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        plan_id: *id001
+        version: *id018
+        response_workpaper_id: *id001
+        requested_evidence:
+          type: array
+          items:
+            type: string
+            maxLength: 160
+            minLength: 1
+          minItems: 1
+          maxItems: 30
+      required:
+      - plan_id
+      - version
+      - response_workpaper_id
+      - requested_evidence
     AuditWorkspace:
       type: object
       additionalProperties: false
       properties:
+        evidence_requests:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEvidenceRequest'
         access_inbox:
           type: array
           items:
@@ -30913,7 +30940,7 @@ components:
         exclusion_reason: *id075
         supersedes_plan_id: *id001
         resource_impact: *id076
-        state: *id088
+        state: *id089
         lead_id: *id001
         scope_sha256: *id016
         approval:

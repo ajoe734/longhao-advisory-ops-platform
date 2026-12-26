@@ -472,3 +472,24 @@ def test_governance_interim_report_preserves_unresolved_risk(case):
     assert interim["residual_high_risk_count"] == 1
     assert interim["due_count"] == 0 and interim["on_time_rate"] is None
     assert interim["finding_ids"] == [case["finding_id"]]
+
+
+def test_request_original_before_finding_with_limited_owner_inbox(case):
+    client = case["client"]
+    path = case["plan_path"]
+    body = {"title": "索取當時版本", "procedure": "核對簽署", "conclusion": "原件待補",
+            "sample_ids": [case["sample_id"]], "missing_evidence": [{"kind": "原始簽署", "status": "unavailable"}],
+            "requested_owner_id": identity(client, OTHER_OWNER)}
+    created = post(client, path + "/workpapers", body, LEAD, version=6)
+    assert created.status_code == 201, created.text
+    paper = created.json()["workpapers"][-1]
+    inbox = get(client, "/workspace", OTHER_OWNER).json()
+    assert inbox["plans"] == inbox["assignments"] == []
+    assert inbox["evidence_requests"] == [{"response_workpaper_id": paper["id"], "plan_id": case["plan_id"],
+                                            "version": 7, "requested_evidence": ["原始簽署"]}]
+    response_path = path + "/workpapers/" + paper["id"] + "/responses"
+    denied(get(client, response_path, OWNER), 404, "AUDIT_WORKPAPER_NOT_FOUND")
+    saved = post(client, response_path, {"explanation": "原件未保存", "evidence_status": "original_not_found"},
+                 OTHER_OWNER, version=7)
+    assert saved.status_code == 201, saved.text
+    assert get(client, response_path, LEAD).json()["responses"][0]["explanation"] == "原件未保存"

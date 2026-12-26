@@ -897,8 +897,8 @@ add('AuditMissingEvidenceItem',{'kind':audit_text(160),'status':enum('not_found'
 audit_workpaper_req_required = ['title','procedure','conclusion','sample_ids']
 add('AuditWorkpaperRequest',{'title':audit_text(160),'procedure':audit_text(2000),'conclusion':audit_text(2000),
     'sample_ids':{**arr(U,0,30),'uniqueItems':True},'control_precedence_verified':B,'limitations':audit_text(2000),
-    'missing_evidence':arr(ref('AuditMissingEvidenceItem'),1,30)},audit_workpaper_req_required)
-add('AuditWorkpaper',{'id':U,**S['AuditWorkpaperRequest']['properties'],'created_by':U,'created_at':T},
+    'requested_owner_id':U,'missing_evidence':arr(ref('AuditMissingEvidenceItem'),1,30)},audit_workpaper_req_required)
+add('AuditWorkpaper',{'id':U,'requested_unit':audit_unit,**S['AuditWorkpaperRequest']['properties'],'created_by':U,'created_at':T},
     ['id',*audit_workpaper_req_required,'created_by','created_at'])
 audit_evidence_statuses = enum('supplemental_explanation','original_not_found')
 add('AuditWorkpaperResponseRequest',{'explanation':audit_text(2000),'evidence_status':audit_evidence_statuses},['explanation'])
@@ -959,7 +959,8 @@ add('AuditBoardReport',{'id':U,'issued_at':T,'issued_by':U,'audience':enum('boar
     'residual_high_risk_count':audit_nonnegative,'policy_status':enum('TBD')},audit_report_required)
 add('AuditPlanSummary',{'id':U,'version':POS,'title':audit_text(160),'kind':audit_plan_kind,'state':audit_workflow,'lead_id':U,'reviewer_id':U})
 add('AuditDirectoryActor',{'id':U,'label':audit_text(100),'responsible_unit':nullable(audit_unit)})
-add('AuditWorkspace',{'access_inbox':arr(ref('AuditAccessRequestList'),0,200),'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
+add('AuditEvidenceRequest',{'plan_id':U,'version':POS,'response_workpaper_id':U,'requested_evidence':arr(audit_text(160),1,30)})
+add('AuditWorkspace',{'evidence_requests':audit_entries('AuditEvidenceRequest'),'access_inbox':arr(ref('AuditAccessRequestList'),0,200),'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
     'reviewers':arr(ref('AuditDirectoryActor'),0,50),'owners':arr(ref('AuditDirectoryActor'),0,50),
     'next_cursor':nullable(string(maxlen=1024))},['plans','assignments','reviewers','owners','next_cursor'])
 audit_detail_required = [*audit_plan_req_required,'state','lead_id','scope_sha256','approval','samples','workpapers','findings','evidence_pack','report','policy_status']

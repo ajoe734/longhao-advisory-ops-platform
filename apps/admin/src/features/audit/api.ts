@@ -35,7 +35,7 @@ export type MissingEvidenceItem = {
 };
 export type Paper = {
   id: string; title: string; procedure: string; conclusion: string; sample_ids: string[];
-  control_precedence_verified?: boolean; limitations?: string; missing_evidence?: MissingEvidenceItem[];
+  requested_owner_id?: string; control_precedence_verified?: boolean; limitations?: string; missing_evidence?: MissingEvidenceItem[];
   created_by: string; created_at: string;
 };
 export type Finding = {
@@ -160,6 +160,7 @@ export type Plan = PlanSummary & {
 };
 export type DirectoryActor = { id: string; label: string; responsible_unit: keyof typeof units | null };
 export type Workspace = {
+  evidence_requests?: Array<Pick<Assignment, "plan_id" | "version" | "response_workpaper_id" | "requested_evidence">>;
   access_inbox?: AccessRequestList[];
   plans: PlanSummary[]; assignments: Assignment[]; reviewers: DirectoryActor[]; owners: DirectoryActor[]; next_cursor: string | null;
 };
@@ -369,7 +370,7 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
   }
   if (segment === "workpapers") {
     const paper = saved.workpapers.at(-1);
-    return paper?.title === data.title && paper?.procedure === data.procedure && paper?.conclusion === data.conclusion
+    return paper?.requested_owner_id === data.requested_owner_id && paper?.title === data.title && paper?.procedure === data.procedure && paper?.conclusion === data.conclusion
       && JSON.stringify(paper?.sample_ids) === JSON.stringify(data.sample_ids);
   }
   if (segment === "findings" && !findingId) {
