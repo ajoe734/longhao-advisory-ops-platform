@@ -1,10 +1,12 @@
 """Synthetic in-memory tests for M04 read-only neutral refund_payment_eligibility."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
 import json
-from uuid import uuid4
+from types import SimpleNamespace
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -21,6 +23,7 @@ from modules.aml_cft.ports import (
     FakeEvidenceStore,
     FakeOriginalPayments,
     FakeScreeningProvider,
+    OriginalPayment,
 )
 from modules.aml_cft.repository import InMemoryRepository
 from modules.aml_cft.service import AmlCftService
@@ -754,3 +757,238 @@ def test_inflight_port_failure_reports_post_failure_checked_at(env):
     assert (res.linkage, res.status, res.eligible) == ("indeterminate", "indeterminate", False)
     assert res.checked_at == failure_time
     _assert_neutral(res, ("secret-timeout",))
+
+
+def _uuid_variant(value: str, style: str) -> str:
+    if style == "hex":
+        return UUID(value).hex
+    if style == "upper":
+        return value.upper()
+    if style == "braced":
+        return f"{{{value}}}"
+    raise AssertionError(f"unexpected uuid style: {style}")
+
+
+@pytest.mark.parametrize("style", ["hex", "upper", "braced"])
+def test_actor_context_canonicalizes_uuid_fields(style):
+    ctx = ActorContext(
+        tenant_id=_uuid_variant(TENANT, style),
+        actor_id=_uuid_variant(FINANCE_CHECKER, style),
+        roles=frozenset({"customer"}),
+        principal_type="customer",
+        customer_id=_uuid_variant(CUSTOMER_A, style),
+    )
+    assert ctx.tenant_id == TENANT
+    assert ctx.actor_id == FINANCE_CHECKER
+    assert ctx.customer_id == CUSTOMER_A
+
+
+@pytest.mark.parametrize("style", ["hex", "upper", "braced"])
+@pytest.mark.parametrize("normalize_ports", [False, True])
+def test_equivalent_tenant_uuid_formats_do_not_bypass_pending_or_denied_linkage(env, style, normalize_ports):
+    case_id = _refer(env, PAYMENT_A1)
+    seen_payment_calls: list[tuple[str, str]] = []
+    seen_app_calls: list[tuple[str, str]] = []
+    seen_scopes: list[tuple[str | None, str | None]] = []
+
+    orig_payment = env["payments"].confirmed_payment
+    orig_app = env["apps"].customer_for
+    orig_read = env["repo"].read
+
+    def spy_payment(tenant, pid):
+        seen_payment_calls.append((tenant, pid))
+        if normalize_ports:
+            return orig_payment(str(UUID(tenant)), str(UUID(pid)))
+        return orig_payment(tenant, pid)
+
+    def spy_app(tenant, app_id):
+        seen_app_calls.append((tenant, app_id))
+        if normalize_ports:
+            return orig_app(str(UUID(tenant)), str(UUID(app_id)))
+        return orig_app(tenant, app_id)
+
+    def spy_read(callback, *, scope):
+        seen_scopes.append((scope.tenant_id, scope.payment_id))
+        return orig_read(callback, scope=scope)
+
+    env["payments"].confirmed_payment = spy_payment
+    env["apps"].customer_for = spy_app
+    env["repo"].read = spy_read
+
+    alt_checker = replace(env["finance_checker"], tenant_id=_uuid_variant(TENANT, style))
+    alt_payment = _uuid_variant(PAYMENT_A1, style)
+    pending = env["service"].refund_payment_eligibility(alt_checker, alt_payment)
+    assert (pending.linkage, pending.status, pending.eligible, pending.version_changed) == (
+        "linked",
+        "pending",
+        False,
+        False,
+    )
+    assert pending.tenant_id == TENANT
+    assert pending.original_payment_id == PAYMENT_A1
+    _assert_neutral(pending, (case_id,))
+    assert seen_payment_calls == [(TENANT, PAYMENT_A1)]
+    assert seen_app_calls == [(TENANT, APPLICATION_A)]
+    assert seen_scopes == [(TENANT, PAYMENT_A1)]
+
+    # Denied case must also remain linked/denied/False under equivalent tenant UUID strings.
+    version = env["service"].get_aml_case(env["supervisor"], case_id).data["version"]
+    env["service"].decide_aml_case(
+        env["supervisor"],
+        case_id,
+        {
+            "decision": "deny",
+            "risk_level": "high",
+            "reason_code": SECRET_REASON,
+            "restricted_evidence_ids": [EVIDENCE_1],
+        },
+        expected_version=version,
+        idempotency_key=f"deny-{style}-{normalize_ports}",
+    )
+    denied = env["service"].refund_payment_eligibility(alt_checker, alt_payment)
+    assert (denied.linkage, denied.status, denied.eligible, denied.version_changed) == (
+        "linked",
+        "denied",
+        False,
+        False,
+    )
+    assert denied.tenant_id == TENANT
+    assert denied.original_payment_id == PAYMENT_A1
+    _assert_neutral(denied, (case_id,))
+
+    # Truly unlinked payments remain unlinked/not_linked/True with canonical tenant_id.
+    for unrelated in (PAYMENT_A1_UNLINKED, PAYMENT_A2_OTHER_SERVICE):
+        res = env["service"].refund_payment_eligibility(alt_checker, _uuid_variant(unrelated, style))
+        assert (res.linkage, res.status, res.eligible, res.version_changed) == (
+            "unlinked",
+            "not_linked",
+            True,
+            False,
+        )
+        assert res.tenant_id == TENANT
+        assert res.original_payment_id == unrelated
+        _assert_neutral(res, (case_id,))
+
+    # Wrong tenant in equivalent format stays indeterminate with canonical OTHER_TENANT.
+    wrong_ctx = _actor("finance_checker", tenant=_uuid_variant(OTHER_TENANT, style))
+    wrong = env["service"].refund_payment_eligibility(wrong_ctx, alt_payment)
+    assert (wrong.linkage, wrong.status, wrong.eligible) == ("indeterminate", "indeterminate", False)
+    assert wrong.tenant_id == OTHER_TENANT
+    assert wrong.original_payment_id == PAYMENT_A1
+    _assert_neutral(wrong, (case_id,))
+
+
+def test_referral_created_with_equivalent_tenant_uuid_and_approved_recheck_stay_consistent(env):
+    alt_op = replace(env["finance_op"], tenant_id=UUID(TENANT).hex)
+    env["service"].refer_third_party_payment(
+        alt_op,
+        {"original_payment_id": UUID(PAYMENT_A1).hex},
+        idempotency_key=f"refer-hex-{uuid4()}",
+    )
+    case, = env["service"].list_aml_cases(env["officer"], reference=PAYMENT_A1).data["items"]
+    pending = env["service"].refund_payment_eligibility(env["finance_checker"], PAYMENT_A1)
+    assert (pending.linkage, pending.status, pending.eligible) == ("linked", "pending", False)
+    assert pending.tenant_id == TENANT
+
+    env["service"].decide_aml_case(
+        env["supervisor"],
+        case["id"],
+        {
+            "decision": "approve",
+            "risk_level": "low",
+            "reason_code": SECRET_REASON,
+            "restricted_evidence_ids": [EVIDENCE_3],
+        },
+        expected_version=case["version"],
+        idempotency_key=f"approve-hex-{uuid4()}",
+    )
+    first = env["service"].refund_payment_eligibility(env["finance_checker"], PAYMENT_A1)
+    assert (first.linkage, first.status, first.eligible) == ("linked", "approved", True)
+    assert first.clearance_id is not None and first.clearance_version is not None
+
+    alt_service = replace(env["refund_service"], tenant_id=TENANT.upper())
+    rechecked = env["service"].refund_payment_eligibility(
+        alt_service,
+        UUID(PAYMENT_A1).hex,
+        expected_clearance_id=UUID(first.clearance_id).hex,
+        expected_clearance_version=first.clearance_version,
+    )
+    assert (rechecked.linkage, rechecked.status, rechecked.eligible, rechecked.version_changed) == (
+        "linked",
+        "approved",
+        True,
+        False,
+    )
+    assert rechecked.tenant_id == TENANT
+    assert rechecked.original_payment_id == PAYMENT_A1
+    assert rechecked.clearance_id == first.clearance_id
+
+
+def test_duck_typed_context_and_non_canonical_or_malformed_port_ids(env):
+    case_id = _refer(env, PAYMENT_A1)
+    duck_ctx = SimpleNamespace(
+        tenant_id=UUID(TENANT).hex,
+        actor_id=FINANCE_CHECKER,
+        roles=frozenset({"finance_checker"}),
+        principal_type="staff",
+    )
+    duck_res = env["service"].refund_payment_eligibility(duck_ctx, PAYMENT_A1)
+    assert (duck_res.linkage, duck_res.status, duck_res.eligible) == ("linked", "pending", False)
+    assert duck_res.tenant_id == TENANT
+    _assert_neutral(duck_res, (case_id,))
+
+    # External ports returning non-canonical UUID strings still match linked and unlinked records.
+    class VariantIdPayments:
+        is_fake = True
+
+        def confirmed_payment(self, tenant_id, payment_id):
+            if (tenant_id, payment_id) == (TENANT, PAYMENT_A1):
+                return OriginalPayment(application_id=APPLICATION_A.upper(), customer_id=UUID(CUSTOMER_A).hex)
+            if (tenant_id, payment_id) == (TENANT, PAYMENT_A2_OTHER_SERVICE):
+                return OriginalPayment(application_id=UUID(APPLICATION_A2).hex, customer_id=CUSTOMER_A.upper())
+            return None
+
+    class VariantIdApps:
+        is_fake = True
+
+        def customer_for(self, tenant_id, application_id):
+            if (tenant_id, application_id) in {(TENANT, APPLICATION_A), (TENANT, APPLICATION_A2)}:
+                return f"{{{CUSTOMER_A.upper()}}}"
+            return None
+
+        def application_ids(self, tenant_id):
+            return (APPLICATION_A, APPLICATION_A2)
+
+    env["service"].original_payments = VariantIdPayments()
+    env["service"].application_access = VariantIdApps()
+
+    linked = env["service"].refund_payment_eligibility(env["finance_checker"], PAYMENT_A1)
+    assert (linked.linkage, linked.status, linked.eligible) == ("linked", "pending", False)
+    unlinked = env["service"].refund_payment_eligibility(env["finance_checker"], PAYMENT_A2_OTHER_SERVICE)
+    assert (unlinked.linkage, unlinked.status, unlinked.eligible) == ("unlinked", "not_linked", True)
+
+    # Malformed non-UUID values from external ports fail closed as indeterminate.
+    class MalformedPayments:
+        is_fake = True
+
+        def confirmed_payment(self, tenant_id, payment_id):
+            return OriginalPayment(application_id="not-a-uuid", customer_id=CUSTOMER_A)
+
+    env["service"].original_payments = MalformedPayments()
+    bad_pay = env["service"].refund_payment_eligibility(env["finance_checker"], PAYMENT_A1)
+    assert (bad_pay.linkage, bad_pay.status, bad_pay.eligible) == ("indeterminate", "indeterminate", False)
+
+    env["service"].original_payments = VariantIdPayments()
+
+    class MalformedApps:
+        is_fake = True
+
+        def customer_for(self, tenant_id, application_id):
+            return "not-a-uuid"
+
+        def application_ids(self, tenant_id):
+            return ()
+
+    env["service"].application_access = MalformedApps()
+    bad_app = env["service"].refund_payment_eligibility(env["finance_checker"], PAYMENT_A1)
+    assert (bad_app.linkage, bad_app.status, bad_app.eligible) == ("indeterminate", "indeterminate", False)

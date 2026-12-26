@@ -891,16 +891,19 @@ class AmlCftService:
 
         Safe to call at both ``approve_refund`` and ``execute_refund``. Never
         writes state, audit or outbox rows, never leaks restricted AML data,
-        and treats indeterminate, expired, pending, denied or version-changed
-        states as ineligible (``eligible=False``). Samples ``checked_at`` after
-        external port lookups and repository read when evaluating expiry so
-        clearances expiring in-flight are never treated as approved.
+        canonicalizes ``tenant_id`` and ``original_payment_id`` to lowercase
+        hyphenated UUIDs before port/repository lookups, and treats indeterminate,
+        expired, pending, denied or version-changed states as ineligible
+        (``eligible=False``). Samples ``checked_at`` after external port lookups
+        and repository read when evaluating expiry so clearances expiring
+        in-flight are never treated as approved.
         """
         is_allowed = self._staff(context, _REFUND_ELIGIBILITY_STAFF_ROLES) or (
             context.principal_type == "service" and bool(context.roles & _REFUND_ELIGIBILITY_SERVICE_ROLES)
         )
         if not is_allowed:
             raise ForbiddenError("actor is not allowed to query refund payment eligibility")
+        tenant_id = require_uuid(context.tenant_id, "tenant_id")
         original_payment_id = require_uuid(original_payment_id, "original_payment_id")
         if expected_clearance_version is not None and (
             type(expected_clearance_version) is not int or expected_clearance_version < 1
@@ -915,7 +918,7 @@ class AmlCftService:
             require_uuid(correlation_id, "X-Correlation-Id")
         def indeterminate(checked_at: datetime | None = None) -> RefundPaymentEligibility:
             return RefundPaymentEligibility(
-                tenant_id=context.tenant_id,
+                tenant_id=tenant_id,
                 original_payment_id=original_payment_id,
                 linkage="indeterminate",
                 status="indeterminate",
@@ -928,25 +931,36 @@ class AmlCftService:
         if self.original_payments is None:
             return indeterminate()
         try:
-            payment = self.original_payments.confirmed_payment(context.tenant_id, original_payment_id)
+            payment = self.original_payments.confirmed_payment(tenant_id, original_payment_id)
         except (DependencyUnavailableError, OSError, RuntimeError):
             return indeterminate()
         if payment is None:
             return indeterminate()
         try:
-            owner_customer = self.application_access.customer_for(context.tenant_id, payment.application_id)
+            payment_application_id = require_uuid(payment.application_id, "application_id")
+            payment_customer_id = require_uuid(payment.customer_id, "customer_id")
+        except ValidationError:
+            return indeterminate()
+        try:
+            owner_customer = self.application_access.customer_for(tenant_id, payment_application_id)
         except (DependencyUnavailableError, OSError, RuntimeError):
             return indeterminate()
-        if owner_customer != payment.customer_id:
+        if owner_customer is None:
+            return indeterminate()
+        try:
+            owner_customer = require_uuid(owner_customer, "customer_id")
+        except ValidationError:
+            return indeterminate()
+        if owner_customer != payment_customer_id:
             return indeterminate()
 
         def query(state: StoreState) -> RefundPaymentEligibility:
-            case_id = state.case_id_by_payment.get((context.tenant_id, original_payment_id))
+            case_id = state.case_id_by_payment.get((tenant_id, original_payment_id))
             if case_id is None:
                 checked_at = self._clock()
                 if expected_clearance_version is not None or expected_clearance_id is not None:
                     return RefundPaymentEligibility(
-                        tenant_id=context.tenant_id,
+                        tenant_id=tenant_id,
                         original_payment_id=original_payment_id,
                         linkage="unlinked",
                         status="version_changed",
@@ -956,7 +970,7 @@ class AmlCftService:
                         policy_status="TBD",
                     )
                 return RefundPaymentEligibility(
-                    tenant_id=context.tenant_id,
+                    tenant_id=tenant_id,
                     original_payment_id=original_payment_id,
                     linkage="unlinked",
                     status="not_linked",
@@ -965,15 +979,15 @@ class AmlCftService:
                     version_changed=False,
                     policy_status="TBD",
                 )
-            case = state.cases.get((context.tenant_id, case_id))
-            if case is None or case.application_id != payment.application_id or case.customer_id != payment.customer_id:
+            case = state.cases.get((tenant_id, case_id))
+            if case is None or case.application_id != payment_application_id or case.customer_id != payment_customer_id:
                 return indeterminate()
-            clearance = self._latest_clearance(state, context.tenant_id, case.application_id)
+            clearance = self._latest_clearance(state, tenant_id, case.application_id)
             checked_at = self._clock()
             if clearance is None:
                 version_changed = expected_clearance_version is not None or expected_clearance_id is not None
                 return RefundPaymentEligibility(
-                    tenant_id=context.tenant_id,
+                    tenant_id=tenant_id,
                     original_payment_id=original_payment_id,
                     linkage="linked",
                     status="pending",
@@ -1000,7 +1014,7 @@ class AmlCftService:
                 status = effective
                 eligible = False
             return RefundPaymentEligibility(
-                tenant_id=context.tenant_id,
+                tenant_id=tenant_id,
                 original_payment_id=original_payment_id,
                 linkage="linked",
                 status=status,
@@ -1017,7 +1031,7 @@ class AmlCftService:
         try:
             return self.repository.read(
                 query,
-                scope=Scope(context.tenant_id, "payment_eligibility", payment_id=original_payment_id),
+                scope=Scope(tenant_id, "payment_eligibility", payment_id=original_payment_id),
             )
         except (DependencyUnavailableError, OSError):
             return indeterminate()

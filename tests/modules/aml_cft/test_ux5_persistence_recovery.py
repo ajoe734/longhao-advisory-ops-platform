@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.conninfo import make_conninfo
@@ -899,6 +899,15 @@ def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either
     def fresh(*, pay=payments, clock=utc_now):
         return either.make_service(original_payments=pay, clock=clock)
 
+    class NormalizingPayments:
+        is_fake = True
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def confirmed_payment(self, tenant_id, payment_id):
+            return self._inner.confirmed_payment(str(UUID(tenant_id)), str(UUID(payment_id)))
+
     def assert_clean(result, case_id):
         text = json.dumps(result.to_dict(), ensure_ascii=False)
         for token in (case_id, REASON, CONTENT[:12], "payment_refund", "合成解除條件", "no_filing", "reason_code"):
@@ -908,13 +917,30 @@ def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either
     # Unlinked payment (same customer, other service) is eligible.
     unrelated = fresh().refund_payment_eligibility(finance_checker, other_payment)
     assert (unrelated.linkage, unrelated.status, unrelated.eligible) == ("unlinked", "not_linked", True)
+    for alt_tenant in (UUID(T).hex, T.upper()):
+        alt_unlinked = fresh(pay=NormalizingPayments(payments)).refund_payment_eligibility(
+            replace(finance_checker, tenant_id=alt_tenant),
+            other_payment,
+        )
+        assert (alt_unlinked.linkage, alt_unlinked.status, alt_unlinked.eligible) == ("unlinked", "not_linked", True)
+        assert alt_unlinked.tenant_id == T
 
-    # Refer PAYMENT -> fresh read returns pending / ineligible.
+    # Refer PAYMENT -> fresh read returns pending / ineligible (including equivalent UUID strings).
     fresh().refer_third_party_payment(finance_op, {"original_payment_id": PAYMENT}, idempotency_key="ref-pay-01")
     case_id = fresh().list_aml_cases(OFFICER, reference=PAYMENT).data["items"][0]["id"]
     pending = fresh().refund_payment_eligibility(finance_checker, PAYMENT)
     assert (pending.linkage, pending.status, pending.eligible) == ("linked", "pending", False)
     assert_clean(pending, case_id)
+    for alt_tenant in (UUID(T).hex, T.upper()):
+        for pay_adapter in (payments, NormalizingPayments(payments)):
+            alt_pending = fresh(pay=pay_adapter).refund_payment_eligibility(
+                replace(finance_checker, tenant_id=alt_tenant),
+                UUID(PAYMENT).hex,
+            )
+            assert (alt_pending.linkage, alt_pending.status, alt_pending.eligible) == ("linked", "pending", False)
+            assert alt_pending.tenant_id == T
+            assert alt_pending.original_payment_id == PAYMENT
+            assert_clean(alt_pending, case_id)
 
     # Deny with restriction details + filing draft/no_filing -> fresh read stays denied and neutral.
     v = fresh().get_aml_case(REVIEWER, case_id).data["version"]
@@ -930,6 +956,13 @@ def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either
     denied = fresh().refund_payment_eligibility(finance_checker, PAYMENT)
     assert (denied.linkage, denied.status, denied.eligible) == ("linked", "denied", False)
     assert_clean(denied, case_id)
+    alt_denied = fresh(pay=NormalizingPayments(payments)).refund_payment_eligibility(
+        replace(finance_checker, tenant_id=UUID(T).hex),
+        PAYMENT,
+    )
+    assert (alt_denied.linkage, alt_denied.status, alt_denied.eligible) == ("linked", "denied", False)
+    assert alt_denied.tenant_id == T
+    assert_clean(alt_denied, case_id)
 
     # Open related review and approve -> two reads across restarts agree.
     review_id = _act(either, case_id, "open_related_review")["id"]
@@ -949,6 +982,17 @@ def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either
     )
     assert (read2.linkage, read2.status, read2.eligible, read2.version_changed) == ("linked", "approved", True, False)
     assert read2.clearance_id == read1.clearance_id and read2.clearance_version == read1.clearance_version
+    alt_approved = fresh(pay=NormalizingPayments(payments)).refund_payment_eligibility(
+        replace(refund_svc, tenant_id=UUID(T).hex),
+        UUID(PAYMENT).hex,
+        expected_clearance_version=read1.clearance_version,
+        expected_clearance_id=UUID(read1.clearance_id).hex,
+    )
+    assert (alt_approved.linkage, alt_approved.status, alt_approved.eligible, alt_approved.version_changed) == (
+        "linked", "approved", True, False,
+    )
+    assert alt_approved.tenant_id == T
+    assert alt_approved.original_payment_id == PAYMENT
 
     # In-flight clock advance before expiry stays approved with post-read checked_at; crossing rejects immediately.
     class AdvancingPayments:
@@ -1044,6 +1088,12 @@ def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either
     # Wrong tenant and lookup failures fail closed as indeterminate.
     wrong = fresh().refund_payment_eligibility(replace(finance_checker, tenant_id=OTHER), PAYMENT)
     assert (wrong.linkage, wrong.status, wrong.eligible) == ("indeterminate", "indeterminate", False)
+    wrong_hex = fresh(pay=NormalizingPayments(payments)).refund_payment_eligibility(
+        replace(finance_checker, tenant_id=UUID(OTHER).hex),
+        PAYMENT,
+    )
+    assert (wrong_hex.linkage, wrong_hex.status, wrong_hex.eligible) == ("indeterminate", "indeterminate", False)
+    assert wrong_hex.tenant_id == OTHER
     missing_port = fresh(pay=None).refund_payment_eligibility(finance_checker, PAYMENT)
     assert (missing_port.linkage, missing_port.status, missing_port.eligible) == ("indeterminate", "indeterminate", False)
     payments.failure_mode = "unavailable"

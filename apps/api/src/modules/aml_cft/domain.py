@@ -51,10 +51,10 @@ class ActorContext:
     audit_grant_expires_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        require_uuid(self.tenant_id, "tenant_id")
-        require_uuid(self.actor_id, "actor_id")
+        object.__setattr__(self, "tenant_id", require_uuid(self.tenant_id, "tenant_id"))
+        object.__setattr__(self, "actor_id", require_uuid(self.actor_id, "actor_id"))
         if self.customer_id is not None:
-            require_uuid(self.customer_id, "customer_id")
+            object.__setattr__(self, "customer_id", require_uuid(self.customer_id, "customer_id"))
         if self.principal_type not in {"customer", "staff", "service"}:
             raise ValidationError("unsupported principal_type", field_name="principal_type")
 
