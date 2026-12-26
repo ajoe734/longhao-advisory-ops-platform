@@ -1815,7 +1815,7 @@ def _store(db, tenant, app_id, sync: dict) -> None:
                    receipt_ref = %s, receipt_received_at = %s, adapter_name = %s, receipt_payload = %s::jsonb
              WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
             """,
-            (sync["backfilled_at"], *saved_receipt, tenant, app_id, stored[0]),
+            (sync.get("backfilled_at"), *saved_receipt, tenant, app_id, stored[0]),
         )
 
 
