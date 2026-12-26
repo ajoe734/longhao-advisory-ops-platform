@@ -307,3 +307,31 @@ def test_missing_journal_at_operator_timeout_blocks_rebuild(prepared, m09, opera
     assert worker.run_once("restart", TENANT).unknown == 1
     assert port.lookup.call_count == 2
     port.send.assert_not_called()
+
+
+def test_shared_journal_distinguishes_two_tenant_dispatches(prepared, m09):
+    from uuid import uuid4
+    from conftest import ENTITLEMENT_A1, PUBLICATION_X
+    from modules.legendflow_delivery.ports import FakeChannelSendPort
+
+    service, first, worker, _, backup = prepared
+    assert worker.run_once("first", TENANT).accepted == 1
+    tenant = str(uuid4())
+    m09["publications"].register(tenant, m09["publications"].get(TENANT, PUBLICATION_X))
+    m09["recipients"].set(tenant, PUBLICATION_X, m09["recipients"].recipients(TENANT, PUBLICATION_X))
+    m09["entitlements"].set(tenant, m09["entitlements"].current(TENANT, ENTITLEMENT_A1))
+    # Same provider key, separate tenant provider accounts on the shared volume.
+    second = service.channel_send = FakeChannelSendPort()
+    second.send, second.lookup = Mock(wraps=second.send), Mock(wraps=second.lookup)
+    service.dispatch_publication(tenant, PUBLICATION_X, correlation_id=str(uuid4()))
+    queued = service.repository.snapshot()
+    assert worker.run_once("other", tenant).accepted == 1
+    service.repository.replace_for_test(queued)
+    assert worker.run_once("restored", tenant).accepted == 1
+    service.repository.replace_for_test(backup)
+    service.channel_send = first
+    assert worker.run_once("restored", TENANT).accepted == 1
+    assert first.send.call_args == second.send.call_args
+    for provider in (first, second):
+        provider.send.assert_called_once()
+        provider.lookup.assert_called_once_with("legendflow", first.send.call_args.args[2])

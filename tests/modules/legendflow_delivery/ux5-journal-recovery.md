@@ -1,6 +1,6 @@
 # G18 的交付日誌與還原檢查
 
-本機提案基準為 #617 合併版 230d4d6c。實作範圍為 M09。尚須原作者、獨立覆核及部署維護者核對後才可使用。外部驗證遵守 [復原手冊](../../../docs/15-deployment-runbooks.md) 的隔離要求。
+UX5-DELIVERY-DEV-18 接回 UX5-DELIVERY W03、W04。基準為 origin/dev 11b71a98245df5eada29bdf0d4fb805ab79a22a2。此處記錄工程重驗，正式還原由 OPS 在合併版隔離重驗。外部驗證遵守 [復原手冊](../../../docs/15-deployment-runbooks.md) 的隔離要求。
 
 ## 為什麼要驗原件
 
@@ -13,7 +13,18 @@
 - 新工作由生產端在排入時先預留，代數 -1 表示尚未取得派送權。worker 對缺少預留的舊工作只查回。權益、內容與通路檢查維持原順序。未取得派送權時不向通路送出內容。
 - SQLite 使用同一筆即時寫入交易核對訊息、代數與租戶內的通路鍵。新增本機表 provider_guard，欄位為通路鍵摘要、首次取得派送權的訊息摘要及禁止再送標記。沒有修改 PostgreSQL schema、事件或公開 API。新 ID 不能沿用另一個 ID 的派送權。已有受理參照時也要符合原件。
 - 日誌無法建立預留時，事件消費者在業務交易回滾後回 retry。先寫日誌而業務提交失敗，可能留下尚未取得派送權的預留。該預留不會佔用通路鍵。復原時需要先停舊 worker，不能混跑新舊寫入者。
-- 既有期間的正常通路拒絕仍可依原規則辦理。復原模式碰到的鍵保留禁送狀態，關閉設定不解除，僅接受帶回原鍵且有參照的受理結果。未知案件留待逐筆對帳。沒有自動解鎖或調降核決要求的入口。
+- 既有期間的正常通路拒絕仍可依原規則辦理。復原模式碰到的鍵保留禁送狀態，關閉設定不解除，須有原鍵及非空參照。已核實的相同參照可再次確認，不接受異鍵。未知案件留待逐筆對帳。沒有自動解鎖或調降核決要求的入口。
+
+## 首次升級與故障判斷
+
+|啟動時可核對的資料|處理及限制|
+|---|---|
+|正常新件，可信的原卷及完整寫入歷史|生產端先 reserve。只有相同 ID 有未使用預留且該租戶通路鍵未被其他 ID 取得，才可 claim。正式服務鍵含 publication、recipient、channel，必要通知只走 legendflow，鍵含通知目的。|
+|舊 dispatch 或 accepted 表，缺 provider_guard|同一 BEGIN IMMEDIATE 交易新增 provider_guard 及 journal_policy，寫入 legacy_history。即使重啟、換 ID 或關閉復原模式，這個卷仍只查。不得清表解鎖。舊雜湊不可反推通路鍵，建立可信移轉及核准切換前不啟用發送。|
+|排隊前失敗或事件交易回滾|無已提交工作就不會送。未領取的孤立預留不能證明另一 ID 未送，也不阻止成功重試的首個 claim。已 claim 後即使 outbox 回滾也只能查該次結果。|
+|有 queued 或舊未嘗試件，空白、無關或無法開啟的卷|缺該筆預留就只查，能寫入時先寫禁送。不可寫時無法保證禁送標記持久，停排程並保持復原模式。事件消費失敗回 retry，不能把 inbox 標完成。|
+|舊卷仍有 -1 預留，但實際已送，或業務與日誌皆回退至建單前|本地狀態與新件無法區分。必須在**所有**程序建構前設定 LONGHAO_DELIVERY_LOOKUP_ONLY=1，含重建及對帳。若未設定，普通模式可能重送。既有資料不足以自動偵測此狀況。|
+|查無原件、逾時、矛盾拒絕、異鍵或參照不符|維持待查。收到 202 仍須讀回 GET /deliveries 核對會員、通路、原鍵對應交付及受理參照。已受理不能推定送達或已讀。|
 
 ## 升級及還原前置條件
 
@@ -24,3 +35,25 @@
 - 所有未決案件保留，不因重啟或恢復一般流量而放行。部署維護者須獨立核對保存期、交易鎖、授權流程與回復方案。舊程式不辨識本版預留及禁止標記，不能在還原期間直接回退啟動。
 
 [回歸測試](test_ux5_journal_loss.py) 只使用合成通路與隔離狀態。單機 SQLite 測試不能代替 PG 復原、跨主機持久卷、斷電、實際通路查驗或正式驗收。
+
+## DEV-18 可重跑證據
+
+附件位於專案根 .artifacts/ux5-delivery-g18-230d-1227/。sha256sum -c SHA256SUMS 的 11 件均 OK，git bundle verify 通過。git bundle unbundle 只匯入物件，git diff 230d4d6cb833e9ed94761f77fda6626f56f34b09 55a921187bcb16e25c7010b57748226e49bd9833 與 patch 逐位元相符。原件未改。以下 A 指附件絕對路徑，使用專案 venv。探針因內建版本限制，只在任務樹 .artifacts 副本替換基準 SHA，須在乾淨對應版執行。
+
+~~~bash
+mkdir -p .artifacts
+# 基準使用 g18_restore 和 g18_reconcile，修正版使用 g18_guarded
+for f in g18_restore g18_reconcile; do
+  sed "s/230d4d6cb833e9ed94761f77fda6626f56f34b09/$(git rev-parse HEAD)/g" "$A/$f.py" > ".artifacts/$f.py"
+  python -I -B ".artifacts/$f.py"
+done
+sed "s/55a921187bcb16e25c7010b57748226e49bd9833/$(git rev-parse HEAD)/g" "$A/g18_guarded.py" > .artifacts/g18_guarded.py
+python -I -B .artifacts/g18_guarded.py
+~~~
+
+- 基準兩腳本退出 0，成功重現負例。原日誌還原查 1 送 1。空白可寫及重建新 ID 各查 0 送 2，先對帳收到 202 且 queued 各查 1 送 2，先確認原結果及再還原分別查 2 或 3 送 1。計數在 fake 去重前。原草稿 21 案直接跑基準為 20 敗 1 過，含缺少新接口，行為重現以兩腳本為準。
+- e75cadf636b31c0b4e101ae76d51b314b02971a3 對照草稿六檔無差異。ports.py 取用日誌預留及鍵防重，service.py 接 _queue_job 及 _lookup，consumer.py 接事件交易回滾，conftest.py 隔離測試卷，test_ux5_journal_loss.py 接實際反例，本檔保留原操作步驟並補正升級分界。現版只有 process_job 呼叫 channel_send.send。
+- 草稿新增升級及人工逾時探針 2 敗 3 過，舊表重建送 2 次，遺失後人工查詢逾時再重建誤送 1 次。改為 journal_policy 持久隔離及查前檢查預留，兩者均阻擋。交易提交與事件重試仍走原入口。另 bb9fbdf1 重現舊介面兩次確認只有一次 accepted，現版允許已綁定的相同參照，錯鍵、未綁定及不同參照仍拒絕。
+- 4f7c2654bd049344f21ca0585fd4b4a8608b9c9f 重跑 g18_guarded 退出 0。順序 8 程序累計查 7 送 1，併發兩程序再重啟共 3 程序查 2 送 1。含原件、逾時、不能開啟、空白、同鍵換 ID、雙重遺失後受控重建。每組重新建立磁碟 SQLite 與獨立 fake 通路帳本，未跨主機。
+
+PG、套件及畫面結果見 [逐案差異](ux5-remaining-delivery-flows.md) DEV-18 節。OPS 在合併版重跑相同探針、比對實際呼叫及原參照，另核對卷覆蓋、保留期、隔離與真實 adapter 契約，未完成前維持停送。

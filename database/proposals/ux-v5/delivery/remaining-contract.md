@@ -145,3 +145,10 @@ def test_pg_consumer_restore_per_channel(pg, cluster, member_a, operator, monkey
     assert restored.dispatch_worker(environment="test").run_once("restart", TENANT).accepted == 3
     assert sorted(host.channel_send.sent) == sorted(host.channel_send.looked_up) == sorted(KEYS)
 ```
+
+## DEV-18 接回順序
+
+1. G2／G3 的歷史查詢保留現行拒絕預設。steward 同步採用提案的 M09Host、角色、OpenAPI 與路由後，由 CRM、會員投組及主管授權來源實作 HistoryAuthority.resolve。每頁重取，拒絕回 None。sales 須附客戶並逐筆提供發布、版本與回報狀態，未回報為 unknown。主管授權指定發布及版本時同樣限縮，既有主管空清單代表已核准整個查詢範圍，無權時不能回空清單。任何明細權限仍由服務端判斷。
+2. shell/workbench.tsx 提案補主管工作台入口。sales 由 S00.2 本人負責的客戶連到 /deliveries?customer_id=…，不可開放無指定會員的全域入口。research.tsx 傳入 customer_id 與 publication_id，對話框核對原版。S00.2 來源及正式權威仍缺接線。G8／G9 保留會員 403；只允許客服與營運執行 check_delivery_id，不以主管清單授權代發會員票券。
+3. G5 至 G7 由唯一寫入者接入 notice.sql 及索引。上方可拋棄 PG 測試第一案才套通知提案。其餘三案直接使用 production repository、原 migration 與 persistence.sql，複製排隊前或排隊後資料庫，以 M09Host.consumer 重播及 dispatch_worker 驗證。每案兩位合成會員的 legendflow 及其中一位的 line 共三個原鍵，三送三查。未修改 CI 的 PG 檔清單，請 steward 整合時把這三案移入現有 test_ux5_postgres_recovery.py。
+4. G18 依 [操作證據](../../../../tests/modules/legendflow_delivery/ux5-journal-recovery.md) 先隔離。外部 provider 由租戶帳戶隔離，現有 send／lookup 埠不傳 tenant，正式組裝必須逐租戶綁定帳戶，不能以共用 fake 的結果替代外部隔離證明。
