@@ -446,8 +446,7 @@ def test_operating_proof_bound_to_tenant_and_plan(case):
     assignment = get(client, "/workspace", OWNER).json()["assignments"][0]
     assert assignment["requested_evidence"] == ["signature"]
     assert assignment["response_workpaper_id"] == case["workpaper_id"]
-    body = {"summary": "修正", "evidence_text": "改善紀錄", "root_cause": "缺少檢核",
-            **operating_proof()}
+    body = {"summary": "修正", "evidence_text": "改善紀錄", **operating_proof()}
     bad = {**body, "evidence_asset_ids": [str(uuid4())]}
     refused(runtime, lambda: post(client, finding + "/remediation", bad, OWNER, version=6),
             422, "AUDIT_INVALID_REQUEST", plan_path=path)
@@ -465,6 +464,16 @@ def test_operating_proof_bound_to_tenant_and_plan(case):
     assert closed["evidence_pack"] == case["published"]["evidence_pack"]
     assert closed["samples"] == case["published"]["samples"]
     assert closed["findings"][0]["reviews"][0]["recheck_sample_ids"] == [new_id]
+    assert "recheck_originals" not in closed["findings"][0]["reviews"][0]
+    owner = get(client, "/workspace", OWNER).json()["assignments"][0]
+    assert owner["state"] == "closed" and new_id not in str(owner)
+    stored = runtime.store.aggregate(SYNTHETIC_TENANT_ID, "audit_plan", UUID(case["plan_id"])).state
+    review = stored["findings"][0]["reviews"][0]
+    captured, = review["recheck_originals"]
+    from modules.audit.population import digest
+    assert digest(captured["snapshot"]) == captured["source_sha256"]
+    assert captured["snapshot"]["id"] == new_id and captured["captured_by"] == review["actor_id"]
+
 
 
 def test_governance_interim_report_preserves_unresolved_risk(case):

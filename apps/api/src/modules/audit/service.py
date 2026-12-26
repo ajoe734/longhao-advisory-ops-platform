@@ -94,8 +94,11 @@ def _plan_visibility(record: dict, actor: Principal) -> None:
         raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
 
 
-def _public_reviews(finding: dict) -> list[dict]:
-    return [{key: value for key, value in review.items() if key != "recheck_originals"}
+def _public_reviews(finding: dict, *, owner: bool = False) -> list[dict]:
+    private = {"recheck_originals"}
+    if owner:
+        private.add("recheck_sample_ids")
+    return [{key: value for key, value in review.items() if key not in private}
             for review in finding["reviews"]]
 
 
@@ -107,7 +110,7 @@ def _owner_view(plan: dict, finding: dict) -> dict:
             "requested_evidence": [item["kind"] for item in paper["missing_evidence"]]}
            if paper.get("missing_evidence") else {}),
         **{key: value for key, value in finding.items() if key not in _FINDING_PRIVATE},
-        "reviews": _public_reviews(finding),
+        "reviews": _public_reviews(finding, owner=True),
         **finding_extension.summary(finding),
     }
 
