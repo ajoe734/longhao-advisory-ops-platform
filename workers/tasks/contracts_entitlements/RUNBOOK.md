@@ -15,9 +15,12 @@
 
 `M02EventConsumer` 只做 inbox 去重、payload hash／schema 檢查與 audit；收到 `kyc.decision_recorded`、`suitability.assessed`、`business_clearance.changed`、`finance.payment_confirmed`、`finance.refund_confirmed` 只會建立一筆 `gate_changed_recheck`／`payment_confirmed_recheck`／`refund_confirmed_recheck` job，不直接改 entitlement 狀態——真正的授權判斷在 `evaluate_entitlements` 執行時，由各自 port 即時重查權威狀態完成（KYC／適合度／AML 任一失效都會把目標狀態降為 `suspended`，不只看付款條件）。`EntitlementRecheckWorker` 以 `TaskRunner.lease(..., kinds={"gate_changed_recheck","payment_confirmed_recheck","refund_confirmed_recheck"})` 只租用自己認得的 job kind，不會把 `refund_review`／`kyc_refresh_pending_review` 等其他 kind 的 job 租走又晾在 `leased`；`refund_confirmed_recheck` 的 job payload 用 `contract_id`（而非 `application_id`）直接定位契約。`kyc.refresh_required` 只建立 `kyc_refresh_pending_review` job 供人工複核，不自動 suspend；`LegendFlow` 或任何下游都不可憑事件自行開通或撤銷權限。
 
-## 服務起始日到期重驗
+## 服務起迄日重驗
 
-`DueStartWorker` 找出已付款、權益為 `eligible` 且到達服務起始日的契約，以 `worker-due-start:{entitlement_id}:{version}` 呼叫 `evaluate_entitlements`。KYC、適合度、AML 與公司核定都在當下重查，失效者轉 `suspended` 或維持 `locked`，不會啟用。單筆失敗不影響其他契約，下次執行再試。續約期間不在範圍內：續約的付款條件尚未定案，不得以原付款自動啟用。
+`DueStartWorker` 每次對同租戶、同契約最多呼叫一次 `evaluate_entitlements`。已到登記終止時間的契約交由 `DueTerminationWorker` 處理。單筆評估失敗會在下次執行重試。
+
+- 起始時使用 `worker-due-start:{entitlement_id}:{version}`。續約須符合該期付款條件，不能沿用首期付款。核定免付的服務可預先轉為符合資格，起始日前不開通。啟用時仍重查 KYC、適合度、AML 與公司核定。
+- 到期時使用 `worker-due-end:{entitlement_id}:{version}`。即使原期暫停或下期未付，仍須結束原期。若同時有續期，這次評估一併核對新期。查核 `contract.service_ended` 時，以 `contract_service_id` 對應各期，`ended_at` 為實際截止時間，延遲處理時 `occurred_at` 可較晚。單一期末不能視為整份契約終止或退款完成。
 
 ## 客戶資料退回送達 M01
 
