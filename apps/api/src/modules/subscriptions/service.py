@@ -586,6 +586,32 @@ class Subscriptions:
             return "eligible"
         return "locked"
 
+    def _initial_periods(self, contract: Contract) -> dict[str, ContractService]:
+        return self._read("M02", lambda state: {
+            row.id: row for (owner, _), row in state.contract_services.items()
+            if owner == contract.tenant_id and row.contract_id == contract.id and row.predecessor_service_id is None})
+
+    def _pending_payment(self, contract: Contract, periods: dict[str, ContractService], *, require_all: bool) -> str | None:
+        """Only a unique transaction for these terms can be offered for a finance lookup."""
+        tenant = contract.tenant_id
+
+        def query(state):
+            reference = None
+            for (owner, _), payment in state.payments.items():
+                if (owner != tenant or payment.application_id != contract.application_id
+                        or payment.status not in {"pending", "authorized"}):
+                    continue
+                invoice = state.invoices.get((tenant, payment.invoice_id))
+                covered = self._invoice_periods(contract, periods, payment, invoice)
+                if not covered or (require_all and set(covered) != periods.keys()):
+                    continue
+                if reference is not None:
+                    return None
+                reference = payment.id
+            return reference
+
+        return self._read("M14", query)
+
     def _payment(self, record: Selection, contract: Contract | None, renewal: tuple[ContractService, ...]) -> dict:
         """Report a receipt only for the period it covers, including after termination."""
         tenant, app_id = record.tenant_id, record.application_id
@@ -600,13 +626,7 @@ class Subscriptions:
             if not payments.required(tenant, version):
                 return {"state": "not_required", "id": None}
             periods = {row.id: row for row in renewal if not payments.period_ref(tenant, row.id)}
-            def unanswered(state):
-                # Never guess which transaction to trace when several are outstanding.
-                candidates = [row.id for (owner, _), row in state.payments.items()
-                              if owner == tenant and row.application_id == app_id and row.status in {"pending", "authorized"}
-                              and self._invoice_periods(contract, periods, row, state.invoices.get((tenant, row.invoice_id)))]
-                return candidates[0] if len(candidates) == 1 else None
-            return {"state": "pending", "id": self._read("M14", unanswered)}
+            return {"state": "pending", "id": self._pending_payment(contract, periods, require_all=False)}
         condition = payments.condition_ref(tenant, app_id)
         received = payments.received_refs(tenant, app_id)
         original = condition or (received[-1] if received else None)
@@ -624,6 +644,10 @@ class Subscriptions:
             version = self._read("M02", lambda state: state.company_acceptances[(tenant, contract.company_acceptance_id)].payment_condition_version)
             if not payments.required(tenant, version):
                 return {"state": "not_required", "id": None}
+            if not original:
+                first = self._initial_periods(contract)
+                reference = self._pending_payment(contract, first, require_all=True) if len(first) == len(record.selections) else None
+                return {"state": "pending", "id": reference}
         return {"state": "received" if original else "pending", "id": original}
 
     def _refund(self, tenant: str, contract) -> dict | None:
@@ -880,9 +904,7 @@ class Subscriptions:
         if contract is None or contract.customer_id != record.customer_id or contract.application_id != app_id:
             return False
         # The original invoice must cover every initial selection, even if a renewal is already on file.
-        first = self._read("M02", lambda state: {
-            row.id: row for (owner, _), row in state.contract_services.items()
-            if owner == tenant and row.contract_id == contract.id and row.predecessor_service_id is None})
+        first = self._initial_periods(contract)
         if len(first) != len(record.selections) or not first.keys() <= {row.contract_service_id for row in entitlements}:
             return False
 
