@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 import json
 from typing import Protocol
@@ -15,7 +15,8 @@ from longhao_platform.types import Command, CommandResult, PlatformError, Princi
 
 from .plans import Plan, PlanBlocked, VerifiedAvailability
 from .quotes import (
-    AcceptedQuote, FixedTerms, PlanEvidence, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt, VerifiedReview,
+    AcceptedQuote, FixedTerms, PlanEvidence, Quote, QuoteVersion, VerifiedPolicy, VerifiedReceipt,
+    VerifiedReview, _service_date, assess_period_conflict,
 )
 from .repository import QuoteRepository, QuoteTransaction
 
@@ -27,6 +28,10 @@ class QuoteScope:
     customer_id: str
     preceding_contract_id: str
     owner_actor_id: UUID
+    preceding_service_end: date | datetime | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "preceding_service_end", _service_date(self.preceding_service_end))
 
 
 class QuoteAuthority(Protocol):
@@ -211,7 +216,10 @@ class QuoteCommands:
                 quote = Quote(snapshot=snapshot, version=1, updated_at=now)
             else:
                 quote = current.revise(terms=terms, policy=policy, now=now, expected_version=cmd.expected_version)
-            quote = replace(quote, plan=self._gate(scope, terms, now, plan))
+            quote = replace(
+                quote, plan=self._gate(scope, terms, now, plan),
+                period_conflict=assess_period_conflict(terms, scope.preceding_service_end),
+            )
         elif cmd.name == "decide_quote":
             ref = cmd.payload["evidence_id"]
             review = self._authority.verified_review(actor, current.snapshot, ref)
@@ -224,7 +232,10 @@ class QuoteCommands:
             policy, now = self._policy_and_time(scope, terms)
             quote = current.decide(review, policy=policy, now=now, expected_version=cmd.expected_version)
             if approving:
-                quote = replace(quote, plan=self._gate(scope, terms, now, plan))
+                quote = replace(
+                    quote, plan=self._gate(scope, terms, now, plan),
+                    period_conflict=assess_period_conflict(terms, scope.preceding_service_end),
+                )
         else:
             if not current.review:
                 raise PlatformError(409, "QUOTE_APPROVAL_REQUIRED")
@@ -252,7 +263,12 @@ class QuoteCommands:
 
     def get(self, principal: Principal, quote_id: UUID, *, version: int | None = None) -> Quote:
         """Internal history by aggregate version. Never use an archived result as consent."""
-        with self._read(principal, quote_id, "read_quote", version) as (quote, _):
+        with self._read(principal, quote_id, "read_quote", version) as (quote, scope):
+            if quote.period_conflict is None and quote.snapshot.terms.relationship != "parallel":
+                return replace(
+                    quote,
+                    period_conflict=assess_period_conflict(quote.snapshot.terms, scope.preceding_service_end),
+                )
             return quote
 
     def preview(self, principal: Principal, quote_id: UUID) -> dict:

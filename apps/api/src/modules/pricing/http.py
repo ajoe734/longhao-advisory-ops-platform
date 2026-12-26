@@ -144,13 +144,16 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
         version = _version(versions[0]) if versions else None
         quote = service.get(actor, _quote_id(quote_id), version=version)
         snapshot = quote.snapshot
-        return _response({
+        body = {
             "quote_id": snapshot.quote_id, "version": quote.version, "number": snapshot.number,
             "digest": snapshot.digest, "review": quote.review.action if quote.review else None,
             "reason": quote.review.reason if quote.review else None,
             "withdrawn": quote.withdrawal is not None,
             "receipts": [receipt.outcome for receipt in quote.receipts],
-        })
+        }
+        if quote.period_conflict is not None and quote.period_conflict.status != "aligned":
+            body["period_conflict"] = quote.period_conflict.to_api()
+        return _response(body)
 
     @router.get("/{quote_id}/preview", operation_id="preview_quote")
     def preview(request: Request, quote_id: str, access=Depends(authorize)):
