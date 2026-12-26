@@ -202,10 +202,21 @@ test("recovery is offered to contract operators and a refusal keeps the same req
       && !ui.button("恢復原開通事件").disabled, "refusal " + attempt);
   }
   assert.equal(new Set(ui.posts.map(row => row.key)).size, 1);
+  for (const post of ui.posts) {
+    assert.deepEqual(post.body, { reason_code: "provider_confirmed_not_executed", event_ref: legendflow.event_ref });
+  }
 
   const reader = openCase(t, { value: { ...active, legendflow }, identity: { ...staff, roles: ["cms_operator"] } });
   await until(() => reader.document.querySelector(".case-matrix"), "matrix");
   assert.equal(reader.button("恢復原開通事件"), undefined);
+});
+
+test("a missing original activation reference requires a fresh read before recovery", async t => {
+  const ui = openCase(t, { value: { ...active, legendflow: { state: "unknown", receipt: null } } });
+  await ui.waitFor("網站可用性待確認");
+  assert.equal(ui.button("恢復原開通事件"), undefined);
+  assert.ok(ui.button("重新查詢"));
+  assert.deepEqual(ui.posts, []);
 });
 
 test("a declined paid case and a terminated contract each show the money separately", async t => {

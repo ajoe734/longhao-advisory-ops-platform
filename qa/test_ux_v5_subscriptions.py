@@ -16,7 +16,7 @@ from qa.test_ux_v4_matching import auth
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
 from tests.modules.contracts_entitlements.termination import termination_request
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
-    ReturnCase, STD_SERVICE_CODE, _advance_clock, _monthly_review, _unknown_activation, harness,
+    ReturnCase, STD_SERVICE_CODE, _advance_clock, _monthly_renewal, _monthly_review, _unknown_activation, harness,
 )
 
 VIEWS = {"company", "external", "customer", "review", "technical", "upcoming", "settled"}
@@ -180,6 +180,43 @@ def test_first_activation_lookup_outage_is_scheduled_without_a_premature_send(ha
     assert bool(result["backfilled_at"]) == already_completed
     assert bool(result["submitted_at"]) != already_completed
     assert len(h.submissions_for(app)) == (0 if already_completed else 1)
+
+
+def test_activation_retry_is_bound_to_the_event_the_operator_saw(harness, monkeypatch):
+    h = harness
+    customer, app, contract, renewal = _monthly_renewal(h, mode="unknown")
+    path = f"{APPLICATIONS}/{app}"
+    first = h.call("contract-operator", "GET", path).body["legendflow"]
+    h.call("contract-operator", "POST", f"/contracts/{contract}/amendments", renewal, etag='"2"')
+    period = next(row for row in h.m02_state().contract_services.values()
+                  if row.contract_id == contract and row.predecessor_service_id)
+    h.pay_contract(customer, app, contract, total="1200.00", service_ids=(period.id,))
+    _advance_clock(monkeypatch, h, period.starts_at + timedelta(seconds=1))
+    h.world.tick()
+    current = h.call("contract-operator", "GET", path).body
+    event = current["legendflow"]["event_ref"]
+    assert first["state"] == current["legendflow"]["state"] == "unknown" and first["event_ref"] != event
+    provider = h.service("M02", "legendflow_subscriptions")
+    scope = h.world.tenant_id, app, tuple(current["entitlement"]["active_ids"])
+    provider.not_executed[scope] = "not-executed-new"
+    provider.mode = "acknowledged"
+    retry = path + "/activation-sync/retry"
+    stale = {"reason_code": "provider_confirmed_not_executed", "event_ref": first["event_ref"]}
+    latest = {**stale, "event_ref": event}
+    key = f"period-retry-{uuid4()}"
+    refused = h.call("contract-operator", "POST", retry, stale, key=key, expect=(409,))
+    assert refused.body["code"] == "activation_event_changed"
+    assert provider.not_executed[scope] == "not-executed-new" and scope not in provider.receipts
+    assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+    h.call("member-a", "POST", retry, latest, expect=(403,))
+    result = h.call("contract-operator", "POST", retry, latest, key=key, expect=(202,))
+    assert result.body["legendflow"]["event_ref"] == event
+    assert result.body["legendflow"]["receipt"]["entitlement_ids"] == list(scope[2])
+    assert h.call("contract-operator", "POST", retry, latest, key=key).headers["Idempotency-Replayed"] == "true"
+    conflict = h.call("contract-operator", "POST", retry, stale, key=key, expect=(409,))
+    assert conflict.body["code"] == "idempotency_conflict"
+    assert len(h.submissions_for(app)) == 2
+    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_activation_sync"] == ["resent"]
 
 
 @pytest.mark.parametrize("manual", [False, True], ids=["worker", "operator"])
