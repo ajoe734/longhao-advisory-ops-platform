@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -16,14 +16,21 @@ import {
   SCOPES,
   parseDeliveryDetailHeader,
   parsePublicationSnapshotBlock,
-  validateUc08To14Bundle,
+  selectExecutionPlan,
+  validateEvidenceBundle,
   verifyPublicationMatchesDelivery,
 } from "./operations.mjs";
+import { SCOPES as DEV7_SCOPES } from "../ux4-uat-operations-windows/operations.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
 const RUN_OPERATIONS = join(HERE, "run_operations.py");
 const MANUAL_MATRIX = join(REPO_ROOT, "tests/e2e/ux4_uat/windows/manual_matrix.json");
+
+const SETUP_COMMANDS = [
+  "node", "npm", "product", "archive", "venv",
+  "dependencies", "admin", "build", "fixture", "browser",
+];
 
 const FAKE_PNG = Buffer.concat([
   Buffer.from([
@@ -85,7 +92,7 @@ function makePassedItem(id, images, dir) {
   };
 }
 
-function buildOpsBundle(dir, scope, mutator) {
+function buildBundle(dir, scope, mutator) {
   const images = {};
   const ids = SCOPES[scope];
   const items = ids.map(id => makePassedItem(id, images, dir));
@@ -106,10 +113,48 @@ function buildOpsBundle(dir, scope, mutator) {
     images,
     items,
   };
-  if (mutator) mutator({ ops, dir });
+  const statusMap = Object.fromEntries(items.map(i => [i.id, i.status]));
+  const receipt = {
+    schema: SCHEMA,
+    uat_pr: EXPECTED_UAT_PR,
+    product_sha: EXPECTED_PRODUCT_SHA,
+    tool_sha: EXPECTED_TOOL_SHA,
+    runner_sha: "b".repeat(40),
+    scope,
+    expected_ids: ids,
+    matrix_sha256: "c".repeat(64),
+    records_sha256: ops.records_sha256,
+    operations_sha256: "",
+    system: "Windows",
+    windows: "10.0.26100",
+    python: "3.12.10",
+    node: "v24.24.0",
+    edge: ops.edge,
+    origin: ops.origin,
+    started_utc: "2026-12-26T01:00:00+00:00",
+    ended_utc: "2026-12-26T01:05:00+00:00",
+    stage: "closed",
+    commands: Object.fromEntries(SETUP_COMMANDS.map(c => [c, 0])),
+    summary: {
+      total: ids.length,
+      passed: ids.length,
+      failed: 0,
+      not_run: 0,
+      remaining_manual_matrix_not_run: 159 - ids.length,
+      remaining_prototype_nav_not_run: 231,
+    },
+    item_statuses: statusMap,
+    visual_review_required: true,
+    acceptance: "pending",
+  };
+  if (mutator) mutator({ ops, receipt, dir });
+  const opsRaw = Buffer.from(JSON.stringify(ops, null, 2), "utf8");
   const opsPath = join(dir, "operations.json");
-  writeFileSync(opsPath, JSON.stringify(ops, null, 2), "utf8");
-  return { ops, opsPath };
+  writeFileSync(opsPath, opsRaw);
+  if (!receipt.operations_sha256) receipt.operations_sha256 = sha256(opsRaw);
+  const receiptRaw = Buffer.from(JSON.stringify(receipt, null, 2), "utf8");
+  writeFileSync(join(dir, "operations-receipt.json"), receiptRaw);
+  return { ops, opsPath, receipt, receiptHash: sha256(receiptRaw) };
 }
 
 function runPyValidate(opsPath, scope, extraArgs = []) {
@@ -118,6 +163,23 @@ function runPyValidate(opsPath, scope, extraArgs = []) {
     [
       "-B", RUN_OPERATIONS,
       "--validate-ops", opsPath,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", scope,
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+}
+
+function runVerify(dir, receiptHash, scope, extraArgs = []) {
+  return spawnSync(
+    "python3",
+    [
+      "-B", RUN_OPERATIONS,
+      "--verify", dir,
+      "--sha256", receiptHash,
       "--candidate-sha", EXPECTED_TOOL_SHA,
       "--product-sha", EXPECTED_PRODUCT_SHA,
       "--uat-pr", String(EXPECTED_UAT_PR),
@@ -137,13 +199,19 @@ function withTemp(fn) {
   }
 }
 
-test("scopes cover UC-08.entry (1) and UC-08..UC-14 (35) with zero DEV-7 overlap", () => {
+test("scopes cover UC-08.entry (1) and UC-08..UC-14 (35) with zero DEV-7 overlap and strict selection", () => {
   assert.deepEqual(SCOPES["uc08-entry"], ["UC-08.entry"]);
   assert.equal(SCOPES["uc08-uc14"].length, 35);
   assert.equal(new Set(SCOPES["uc08-uc14"]).size, 35);
+  const dev7Set = new Set(DEV7_SCOPES["uc01-uc07"]);
   for (const id of SCOPES["uc08-uc14"]) {
     assert.match(id, /^UC-(0[89]|1[0-4])\.(entry|normal|exception|return|recovered)$/);
+    assert.equal(dev7Set.has(id), false, `${id} must not overlap DEV-7`);
   }
+  assert.deepEqual(selectExecutionPlan("uc08-entry", SCOPES, EXECUTION_ORDER), ["UC-08.entry"]);
+  assert.deepEqual(selectExecutionPlan("uc08-uc14", SCOPES, EXECUTION_ORDER), EXECUTION_ORDER);
+  assert.throws(() => selectExecutionPlan("uc01-uc07", SCOPES, EXECUTION_ORDER), /unknown scope/);
+  assert.throws(() => selectExecutionPlan("uc08-uc14", DEV7_SCOPES), /unknown scope/);
 });
 
 test("all 35 IDs exist in read-only manual_matrix.json and UC-09.return mentions UC10/X2", () => {
@@ -232,126 +300,162 @@ test("UC-08.entry DOM parsers and matcher accept matching values and reject mism
   assert.equal(verifyPublicationMatchesDelivery(pubParsed, missingVersion, model).allMatched, false);
 });
 
-test("valid uc08-entry and uc08-uc14 bundles pass JS and shared Python validation", () => {
+test("valid uc08-entry and uc08-uc14 bundles pass shared JS and Python validation and --verify", () => {
   for (const scope of ["uc08-entry", "uc08-uc14"]) {
     withTemp(dir => {
-      const { ops, opsPath } = buildOpsBundle(dir, scope);
-      assert.deepEqual(validateUc08To14Bundle(ops, scope), []);
-      const res = runPyValidate(opsPath, scope, ["--folder", dir]);
-      assert.equal(res.status, 0, res.stderr || res.stdout);
-      const out = JSON.parse(res.stdout);
-      assert.equal(out.summary.total, SCOPES[scope].length);
-      assert.equal(out.summary.passed, SCOPES[scope].length);
-      assert.equal(out.summary.remaining_manual_matrix_not_run, 159 - SCOPES[scope].length);
-      assert.equal(out.summary.remaining_prototype_nav_not_run, 231);
+      const { ops, opsPath, receiptHash } = buildBundle(dir, scope);
+      assert.deepEqual(validateEvidenceBundle(ops, scope, SCOPES), []);
+
+      const valRes = runPyValidate(opsPath, scope, ["--folder", dir]);
+      assert.equal(valRes.status, 0, valRes.stderr || valRes.stdout);
+      const valOut = JSON.parse(valRes.stdout);
+      assert.equal(valOut.summary.total, SCOPES[scope].length);
+      assert.equal(valOut.summary.passed, SCOPES[scope].length);
+      assert.equal(valOut.summary.remaining_manual_matrix_not_run, 159 - SCOPES[scope].length);
+      assert.equal(valOut.summary.remaining_prototype_nav_not_run, 231);
+
+      const verRes = runVerify(dir, receiptHash, scope);
+      assert.equal(verRes.status, 0, verRes.stderr || verRes.stdout);
+      const verOut = JSON.parse(verRes.stdout);
+      assert.equal(verOut.schema, SCHEMA);
+      assert.equal(verOut.passed, SCOPES[scope].length);
+      assert.equal(verOut.images_verified, SCOPES[scope].length * 2);
+      assert.equal(verOut.acceptance, "pending");
     });
   }
 });
 
-test("rejects missing item, duplicate item, wrong SHA, and tampered PNG bytes", () => {
+test("rejects missing item, duplicate item, wrong SHA, tampered PNG, and unexpected 4xx", () => {
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-uc14", ({ ops, dir }) => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops, dir }) => {
       const removed = ops.items.pop();
       delete ops.images[removed.screenshots.before.file];
       delete ops.images[removed.screenshots.after.file];
       rmSync(join(dir, removed.screenshots.before.file));
       rmSync(join(dir, removed.screenshots.after.file));
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-uc14").some(e => e.includes("missing id")));
-    const res = runPyValidate(opsPath, "uc08-uc14", ["--folder", dir]);
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /missing item ids/);
+    assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("missing id")));
+    assert.match(runPyValidate(opsPath, "uc08-uc14", ["--folder", dir]).stderr, /missing item ids/);
+    assert.match(runVerify(dir, receiptHash, "uc08-uc14").stderr, /missing item ids/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items.push({ ...ops.items[0] });
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("duplicate id")));
-    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /duplicate item id/);
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("duplicate id")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /duplicate item id/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /duplicate item id/);
   });
 
   const wrongSha = "0".repeat(40);
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops, receipt }) => {
       ops.product_sha = wrongSha;
+      receipt.product_sha = wrongSha;
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("product_sha")));
-    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /product_sha mismatch/);
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("product_sha")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /product_sha mismatch/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /product_sha mismatch/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops, receipt }) => {
       ops.tool_sha = wrongSha;
+      receipt.tool_sha = wrongSha;
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("tool_sha")));
-    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /tool_sha mismatch/);
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("tool_sha")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /tool_sha mismatch/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /tool_sha mismatch/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops, receipt }) => {
       ops.uat_pr = 999;
+      receipt.uat_pr = 999;
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("uat_pr")));
-    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /uat_pr mismatch/);
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("uat_pr")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /uat_pr mismatch/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /uat_pr mismatch/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry");
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry");
     const targetPng = join(dir, ops.items[0].screenshots.after.file);
     const bytes = Buffer.from(FAKE_PNG);
     bytes[50] ^= 0xff;
     writeFileSync(targetPng, bytes);
-    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /sha256 mismatch/);
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /sha256 mismatch/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /sha256 mismatch/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].http_responses.push({
+        method: "POST",
+        path: "/api/v1/deliveries/reconcile",
+        status: 422,
+        request_body: { reason_code: "bad" },
+      });
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("unexpected 4xx")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /unexpected 4xx/i);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /unexpected 4xx/i);
+  });
+
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].http_responses.push({
+        method: "POST",
+        path: "/api/v1/member-portfolios/x/portfolio",
+        status: 404,
+        expected: true,
+        if_match: '"2"',
+        request_body: { source_snapshot_id: "00000000-0000-0000-0000-000000000099" },
+      });
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc08-entry", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc08-entry");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
   });
 });
 
 test("rejects passed item without UI interaction, missing screenshot, or missing original version", () => {
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].ui_interactions = [];
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("UI interaction")));
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("UI interaction")));
     const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /real UI interaction/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].screenshots.before = null;
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("before and after")));
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("before and after")));
     const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /missing before screenshot/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].screenshots.after = null;
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("before and after")));
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("before and after")));
     const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /missing after screenshot/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].original_ids = { report_version_id: "00000000-0000-0000-0000-000000000002" };
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => /original version/i.test(e)));
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => /original version/i.test(e)));
     const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /original version/i);
@@ -360,49 +464,162 @@ test("rejects passed item without UI interaction, missing screenshot, or missing
 
 test("rejects invalid status, incomplete not_run, and incomplete failed records", () => {
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].status = "captured";
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("invalid status")));
-    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
-    assert.notEqual(res.status, 0);
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("invalid status")));
+    assert.notEqual(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).status, 0);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].status = "not_run";
       ops.items[0].not_run_reason = "";
       ops.items[0].missing_prerequisites = [];
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("not_run_reason")));
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("not_run_reason")));
     const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /not_run_reason/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].status = "failed";
       ops.items[0].first_failure_assertion = "";
       ops.items[0].defect_classification = "product";
       ops.items[0].product_card = "";
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("first_failure_assertion")));
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("first_failure_assertion")));
     const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /first_failure_assertion/);
   });
 
   withTemp(dir => {
-    const { ops, opsPath } = buildOpsBundle(dir, "uc08-entry", ({ ops }) => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
       ops.items[0].status = "failed";
       ops.items[0].first_failure_assertion = "dom mismatch";
       ops.items[0].defect_classification = "product";
       ops.items[0].product_card = "";
     });
-    assert.ok(validateUc08To14Bundle(ops, "uc08-entry").some(e => e.includes("product_card")));
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("product_card")));
     const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /product_card/);
+  });
+});
+
+const README_REL = "tools/ux4-uat-operations-uc08-14/README.md";
+const WORKFLOW_REL = ".github/workflows/ux4-uat-operations-uc08-14-windows.yml";
+const OPS_MJS_REL = "tools/ux4-uat-operations-uc08-14/operations.mjs";
+const RUN_PY_REL = "tools/ux4-uat-operations-uc08-14/run_operations.py";
+
+function git(cwd, ...args) {
+  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(res.status, 0, `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+  return res.stdout.trim();
+}
+
+function writeRepoFile(repoDir, relPath, content) {
+  const full = join(repoDir, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, "utf8");
+}
+
+function makeDev8ReadmeFixture({ evidenceSha, failedId = "UC-10.return", collectExit = 1 }) {
+  const rows = SCOPES["uc08-uc14"].map(id => {
+    if (failedId && id === failedId) {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | **產品缺陷（\`UX4-MEMBER\`）**：詳見下節 |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  const passed = failedId ? 34 : 35;
+  const failed = failedId ? 1 : 0;
+  return [
+    "# Fixture DEV-8 README",
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${EXPECTED_TOOL_SHA}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${EXPECTED_PRODUCT_SHA}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
+    "| Run／attempt | [51900000000](https://example.invalid/runs/51900000000)／1 |",
+    `| 主控台 Operations Receipt SHA-256 | \`${"5".repeat(64)}\` |`,
+    `| 35 項結果統計 | **\`passed: ${passed}\`、\`failed: ${failed}\`、\`not_run: 0\`** |`,
+    `| \`collect\` 退出碼 | \`${collectExit}\`（synthetic status） |`,
+    "",
+    "## 35 項逐項結果",
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明／缺件／產品缺陷 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+function runCheckSkip(repoDir, headSha, scope = "uc08-uc14", extraArgs = []) {
+  const res = spawnSync(
+    "python3",
+    [
+      "-B", RUN_OPERATIONS,
+      "--check-skip", repoDir,
+      "--head-sha", headSha,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", scope,
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
+test("check-skip via shared BatchConfig handles DEV-8 README-only Commit B and rejects non-README changes", () => {
+  withTemp(repoDir => {
+    git(repoDir, "init");
+    git(repoDir, "config", "user.name", "Test User");
+    git(repoDir, "config", "user.email", "test@example.invalid");
+    git(repoDir, "config", "core.autocrlf", "false");
+    writeRepoFile(repoDir, WORKFLOW_REL, "name: dev8\n");
+    writeRepoFile(repoDir, OPS_MJS_REL, "// ops v1\n");
+    writeRepoFile(repoDir, RUN_PY_REL, "# py v1\n");
+    writeRepoFile(repoDir, README_REL, "# initial\n");
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit A");
+    const shaA = git(repoDir, "rev-parse", "HEAD");
+
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit B README only");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+
+    const summaryPath = join(repoDir, "summary.md");
+    const ok = runCheckSkip(repoDir, shaB, "uc08-uc14", ["--summary-file", summaryPath]);
+    assert.equal(ok.skip, true, ok.reason);
+    const summary = readFileSync(summaryPath, "utf8");
+    assert.ok(summary.includes("UX4-UAT-DEV-8"));
+    assert.ok(summary.includes("UC-10.return"));
+    assert.ok(summary.includes("UX4-MEMBER"));
+    assert.ok(summary.includes(README_REL));
+
+    const partial = runCheckSkip(repoDir, shaB, "uc08-entry");
+    assert.equal(partial.skip, false);
+    assert.match(partial.reason, /uc08-uc14/i);
+
+    writeRepoFile(repoDir, OPS_MJS_REL, "// ops v2\n");
+    git(repoDir, "add", OPS_MJS_REL);
+    git(repoDir, "commit", "-m", "Touch ops");
+    const shaC = git(repoDir, "rev-parse", "HEAD");
+    const bad = runCheckSkip(repoDir, shaC);
+    assert.equal(bad.skip, false);
+    assert.match(bad.reason, /non-README changes/i);
   });
 });

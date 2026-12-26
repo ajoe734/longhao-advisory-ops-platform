@@ -1,20 +1,32 @@
 // Hosted Windows Edge UI operations collector for UX4-UAT-DEV-8 (UC-08..UC-14).
-// Reuses shared constants, helpers, and item validator directly from DEV-7.
-// Pure helpers are exported for offline node:test on Linux without Playwright.
+// Uses the single shared session, CLI, visibility, and validator entrypoint in
+// ../ux4-uat-operations-windows/operations.mjs (no duplicate harness or wrappers).
+import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-import * as sharedOps from "../ux4-uat-operations-windows/operations.mjs";
 import {
   EXPECTED_PRODUCT_SHA,
   EXPECTED_TOOL_SHA,
   EXPECTED_UAT_PR,
   ProductDefectError,
   SCHEMA,
+  STATES,
   VALID_DEFECT_CLASSES,
   VALID_INTERACTION_TYPES,
   VALID_STATUSES,
+  assertInViewport,
+  ensureVisibleInViewport,
+  findUnexpected4xx,
   hasOriginalVersion,
+  matchAuth,
   normalizeText,
+  parseCliArgs,
+  readDefinitionList,
+  readStreamSha256,
+  resolveRef,
+  runOperationsSession,
   sanitizeHttpPath,
+  selectExecutionPlan,
+  validateEvidenceBundle,
   validateItemRecord,
 } from "../ux4-uat-operations-windows/operations.mjs";
 
@@ -24,16 +36,26 @@ export {
   EXPECTED_UAT_PR,
   ProductDefectError,
   SCHEMA,
+  STATES,
   VALID_DEFECT_CLASSES,
   VALID_INTERACTION_TYPES,
   VALID_STATUSES,
+  assertInViewport,
+  ensureVisibleInViewport,
+  findUnexpected4xx,
   hasOriginalVersion,
+  matchAuth,
   normalizeText,
+  parseCliArgs,
+  readDefinitionList,
+  readStreamSha256,
+  resolveRef,
+  runOperationsSession,
   sanitizeHttpPath,
+  selectExecutionPlan,
+  validateEvidenceBundle,
   validateItemRecord,
 };
-
-const STATES = ["entry", "normal", "exception", "return", "recovered"];
 
 export const SCOPES = {
   "uc08-entry": ["UC-08.entry"],
@@ -57,27 +79,6 @@ export const EXECUTION_ORDER = [
   "UC-09.return",
   "UC-09.recovered",
 ];
-
-export function validateUc08To14Bundle(bundle, scope) {
-  const errors = [];
-  const expected = SCOPES[scope];
-  if (!expected) return [`unknown scope: ${scope}`];
-  if (bundle?.schema !== SCHEMA) errors.push(`unexpected schema: ${String(bundle?.schema)}`);
-  if (bundle?.product_sha !== EXPECTED_PRODUCT_SHA) errors.push("wrong product_sha");
-  if (bundle?.tool_sha !== EXPECTED_TOOL_SHA) errors.push("wrong tool_sha");
-  if (bundle?.uat_pr !== EXPECTED_UAT_PR) errors.push("wrong uat_pr");
-  const expectedSet = new Set(expected);
-  const seen = new Set();
-  for (const item of bundle?.items || []) {
-    if (seen.has(item?.id)) errors.push(`duplicate id: ${item.id}`);
-    seen.add(item?.id);
-    errors.push(...validateItemRecord(item, expectedSet, bundle?.images || {}));
-  }
-  for (const id of expected) {
-    if (!seen.has(id)) errors.push(`missing id: ${id}`);
-  }
-  return errors;
-}
 
 // Parse <details> and audience summary text from PublicationMonitor.tsx (at 7253c900).
 export function parsePublicationSnapshotBlock(text) {
@@ -234,32 +235,25 @@ export async function runUc08Entry(ctx) {
   await ctx.after();
 }
 
-export async function runBrowserOperations(args) {
-  if (typeof sharedOps.runOperationsSession !== "function") {
-    throw new Error(
-      "shared tools/ux4-uat-operations-windows/operations.mjs does not yet export runOperationsSession; " +
-      "request write_scopes expansion for tools/ux4-uat-operations-windows/operations.mjs and " +
-      "tools/ux4-uat-operations-windows/run_operations.py before hosted Edge execution"
-    );
+export const HANDLERS = {
+  "UC-08.entry": runUc08Entry,
+};
+
+export async function runUc08To14(session) {
+  for (const id of session.selectedIds) {
+    const handler = HANDLERS[id];
+    assert.equal(typeof handler, "function", `missing handler for ${id}`);
+    await session.runItem(id, handler);
   }
-  return sharedOps.runOperationsSession(args, {
-    scopes: SCOPES,
-    executionOrder: EXECUTION_ORDER,
-    handlers: {
-      "UC-08.entry": runUc08Entry,
-    },
-  });
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const parseCliArgs = sharedOps.parseCliArgs;
-  if (typeof parseCliArgs !== "function") {
-    console.error("shared operations.mjs does not yet export parseCliArgs");
-    process.exitCode = 1;
-  } else {
-    runBrowserOperations(parseCliArgs(process.argv.slice(2))).catch(err => {
-      console.error(err instanceof Error ? err.message : String(err));
-      process.exitCode ||= 1;
-    });
-  }
+  runOperationsSession(parseCliArgs(process.argv.slice(2)), {
+    scopes: SCOPES,
+    executionOrder: EXECUTION_ORDER,
+    run: runUc08To14,
+  }).catch(err => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode ||= 1;
+  });
 }

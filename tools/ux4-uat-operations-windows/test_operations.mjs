@@ -15,9 +15,11 @@ import {
   SCOPES,
   compareReceiptModelsWithSelection,
   extractPortfolioRefFromDomItem,
+  findUnexpected4xx,
   normalizeText,
   parseAssessmentIdFromDom,
   sanitizeHttpPath,
+  selectExecutionPlan,
   validateEvidenceBundle,
   verifyDomAssessmentMatchesExpected,
 } from "./operations.mjs";
@@ -756,4 +758,78 @@ test("G2: verifyDomAssessmentMatchesExpected compares DOM assessment ID to expec
   assert.equal(verifyDomAssessmentMatchesExpected("評估資訊遺失", expectedId).matches, false);
   assert.equal(verifyDomAssessmentMatchesExpected(`適合度評估 ${expectedId.slice(0, 8)} · Profile 版本 v1`, expectedId).matches, false);
   assert.equal(verifyDomAssessmentMatchesExpected(lineOk, "").matches, false);
+});
+
+test("selectExecutionPlan selects exact batch scopes and rejects cross-batch, unknown, or broken orders", () => {
+  assert.equal(selectExecutionPlan("uc01", SCOPES).length, 5);
+  assert.deepEqual(selectExecutionPlan("uc01", SCOPES), SCOPES.uc01);
+  assert.equal(selectExecutionPlan("uc01-uc07", SCOPES).length, 35);
+  assert.throws(() => selectExecutionPlan("uc08-entry", SCOPES), /unknown scope/);
+  assert.throws(() => selectExecutionPlan("uc08-uc14", SCOPES), /unknown scope/);
+
+  const customScopes = {
+    "batch-b-one": ["UC-08.entry"],
+    "batch-b-pair": ["UC-09.return", "UC-10.entry"],
+  };
+  assert.deepEqual(selectExecutionPlan("batch-b-one", customScopes), ["UC-08.entry"]);
+  assert.deepEqual(
+    selectExecutionPlan("batch-b-pair", customScopes, ["UC-10.entry", "UC-09.return"]),
+    ["UC-10.entry", "UC-09.return"],
+  );
+  assert.throws(() => selectExecutionPlan("uc01", customScopes), /unknown scope/);
+  assert.throws(
+    () => selectExecutionPlan("batch-b-pair", customScopes, ["UC-10.entry"]),
+    /missing from executionOrder/,
+  );
+  assert.throws(
+    () => selectExecutionPlan("batch-b-pair", customScopes, ["UC-10.entry", "UC-10.entry", "UC-09.return"]),
+    /duplicate IDs/,
+  );
+});
+
+test("rejects unexpected 4xx HTTP response on passed item while permitting expected=true negative check", () => {
+  assert.deepEqual(findUnexpected4xx([{ method: "GET", path: "/api/v1/ok", status: 200 }]), []);
+  assert.deepEqual(
+    findUnexpected4xx([{ method: "POST", path: "/api/v1/x", status: 422, expected: true }]),
+    [],
+  );
+  assert.equal(
+    findUnexpected4xx([{ method: "POST", path: "/api/v1/x", status: 422 }]).length,
+    1,
+  );
+  assert.equal(
+    findUnexpected4xx([{ method: "GET", path: "/api/v1/x", status: 403, expected: false }]).length,
+    1,
+  );
+
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+      ops.items[0].http_responses.push({
+        method: "POST",
+        path: "/api/v1/customers",
+        status: 422,
+        request_body: { bad: true },
+      });
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc01", SCOPES).some(e => e.includes("unexpected 4xx")));
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /unexpected 4xx/i);
+  });
+
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc01", ({ ops }) => {
+      ops.items[0].http_responses.push({
+        method: "POST",
+        path: "/api/v1/customers",
+        status: 422,
+        expected: true,
+        if_match: '"1"',
+        request_body: { bad: true },
+      });
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc01", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc01");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
 });

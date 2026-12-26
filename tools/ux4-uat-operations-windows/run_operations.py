@@ -8,6 +8,7 @@ receipt schema (`UX4-UAT-Operations-Windows/1`) and never impersonates
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -63,6 +64,28 @@ PNG_FOOTER = b"\0\0\0\0IEND\xaeB\x60\x82"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
+
+
+@dataclass(frozen=True)
+class BatchConfig:
+    task_id: str
+    description: str
+    scopes: dict[str, tuple[str, ...]]
+    full_scope: str
+    operations_mjs: Path
+    readme_rel_path: str
+    item_id_pattern: str
+
+
+DEV7_CONFIG = BatchConfig(
+    task_id="UX4-UAT-DEV-7",
+    description=__doc__ or "",
+    scopes=SCOPES,
+    full_scope="uc01-uc07",
+    operations_mjs=Path(__file__).resolve().with_name("operations.mjs"),
+    readme_rel_path=README_REL_PATH,
+    item_id_pattern=r"UC-0[1-7]\.(?:entry|normal|exception|return|recovered)",
+)
 
 
 def require(ok: object, message: str) -> None:
@@ -208,6 +231,13 @@ def _validate_item(
         require("?" not in path and "#" not in path, f"{item_id}.http_responses[{idx}].path must omit query/fragment")
         require(type(resp.get("status")) is int and 100 <= resp["status"] <= 599,
                 f"{item_id}.http_responses[{idx}].status invalid")
+        if "expected" in resp:
+            require(isinstance(resp["expected"], bool), f"{item_id}.http_responses[{idx}].expected must be bool")
+        if "if_match" in resp:
+            require(
+                resp["if_match"] is None or isinstance(resp["if_match"], str),
+                f"{item_id}.http_responses[{idx}].if_match must be str or null",
+            )
 
     original_ids = item.get("original_ids")
     require(isinstance(original_ids, dict), f"{item_id}.original_ids must be an object")
@@ -233,6 +263,16 @@ def _validate_item(
         require(len(assertions) >= 1, f"{item_id}: passed item requires at least one assertion")
         require(all(a["passed"] is True for a in assertions), f"{item_id}: passed item has failing assertion")
         require(len(http_responses) >= 1, f"{item_id}: passed item requires observed HTTP status")
+        unexpected_4xx = [
+            r for r in http_responses
+            if 400 <= r["status"] < 500 and r.get("expected") is not True
+        ]
+        require(
+            not unexpected_4xx,
+            f"{item_id}: passed item has unexpected 4xx HTTP response: "
+            f"{unexpected_4xx[0]['method']} {unexpected_4xx[0]['path']} -> {unexpected_4xx[0]['status']}"
+            if unexpected_4xx else "",
+        )
         require(len(original_ids) >= 1, f"{item_id}: passed item requires original_ids")
         require(
             _has_original_version(original_ids),
@@ -344,9 +384,10 @@ def verify_bundle(
     uat_pr: int,
     scope: str,
     allow_item_failures: bool = False,
+    config: BatchConfig = DEV7_CONFIG,
 ) -> dict[str, object]:
     check_sha_binding(candidate_sha, product_sha, uat_pr)
-    require(scope in SCOPES, f"unknown scope: {scope}")
+    require(scope in config.scopes, f"unknown scope: {scope}")
     require(HEX64.fullmatch(receipt_sha256) is not None, "invalid receipt sha256")
     require(folder.is_dir(), f"evidence folder not found: {folder}")
 
@@ -390,7 +431,7 @@ def verify_bundle(
     require(receipt["tool_sha"] == candidate_sha, "receipt tool_sha mismatch")
     require(receipt["scope"] == scope, "receipt scope mismatch")
 
-    expected_ids = SCOPES[scope]
+    expected_ids = config.scopes[scope]
     require(receipt["expected_ids"] == list(expected_ids), "receipt expected_ids mismatch")
     require(isinstance(receipt["matrix_sha256"], str) and HEX64.fullmatch(receipt["matrix_sha256"]),
             "invalid matrix_sha256")
@@ -528,9 +569,10 @@ def collect(
     uat_pr: int,
     scope: str,
     runner_sha: str | None,
+    config: BatchConfig = DEV7_CONFIG,
 ) -> int:
     check_sha_binding(candidate_sha, product_sha, uat_pr)
-    require(scope in SCOPES, f"unknown scope: {scope}")
+    require(scope in config.scopes, f"unknown scope: {scope}")
     output = output.resolve()
     tool_root = tool_root.resolve()
     runner_root = Path(__file__).resolve().parents[2]
@@ -538,7 +580,7 @@ def collect(
     require(not output.is_relative_to(tool_root), "output must be outside tool checkout")
     require(not output.is_relative_to(runner_root), "output must be outside runner checkout")
 
-    expected_ids = SCOPES[scope]
+    expected_ids = config.scopes[scope]
     output.mkdir(parents=True, exist_ok=False)
     receipt_path = output / "operations-receipt.json"
     commands: dict[str, int | None] = dict.fromkeys(SETUP_COMMANDS)
@@ -700,7 +742,8 @@ def collect(
                 bound_guide = run_windows.bind_instructions(guide, records)
                 write_json(repo / "instructions.json", bound_guide)
 
-                ops_mjs = Path(__file__).resolve().with_name("operations.mjs")
+                ops_mjs = config.operations_mjs.resolve()
+                require(ops_mjs.is_file(), f"operations script not found: {ops_mjs}")
                 report["stage"] = "browser"
                 write_json(receipt_path, report)
                 browser_cmd = [
@@ -791,6 +834,7 @@ def collect(
                 uat_pr=uat_pr,
                 scope=scope,
                 allow_item_failures=False,
+                config=config,
             )
             exit_code = 0 if verify_summary["failed"] == 0 else 1
         except Exception as exc:
@@ -831,7 +875,11 @@ def _extract_single_match(pattern: str, text: str, label: str) -> re.Match[str]:
     return matches[0]
 
 
-def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
+def parse_readme_evidence_record(
+    readme_text: str,
+    *,
+    config: BatchConfig = DEV7_CONFIG,
+) -> dict[str, object]:
     tool_match = _extract_single_match(
         r"^\|\s*工具基準／PR #120 候選 `C`\s*\|\s*`([0-9a-fA-F]+)`",
         readme_text,
@@ -877,15 +925,15 @@ def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
     )
     receipt_sha256 = receipt_match.group(1)
 
+    expected_ids = config.scopes[config.full_scope]
     summary_match = _extract_single_match(
-        r"^\|\s*35 項結果統計\s*\|\s*\*\*`passed: (\d+)`、`failed: (\d+)`、`not_run: (\d+)`\*\*\s*\|$",
+        rf"^\|\s*{len(expected_ids)} 項結果統計\s*\|\s*\*\*`passed: (\d+)`、`failed: (\d+)`、`not_run: (\d+)`\*\*\s*\|$",
         readme_text,
-        "35-item summary",
+        f"{len(expected_ids)}-item summary",
     )
     passed = int(summary_match.group(1))
     failed = int(summary_match.group(2))
     not_run = int(summary_match.group(3))
-    expected_ids = SCOPES["uc01-uc07"]
     require(
         passed + failed + not_run == len(expected_ids),
         f"README summary total mismatch: {passed}+{failed}+{not_run} != {len(expected_ids)}",
@@ -904,7 +952,7 @@ def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
     )
 
     row_pattern = re.compile(
-        r"^\|[ \t]*`(UC-0[1-7]\.(?:entry|normal|exception|return|recovered))`[ \t]*\|[ \t]*`(passed|failed|not_run)`[ \t]*\|[^\r\n]*\|[ \t]*([^|\r\n]+?)[ \t]*\|$"
+        rf"^\|[ \t]*`({config.item_id_pattern})`[ \t]*\|[ \t]*`(passed|failed|not_run)`[ \t]*\|[^\r\n]*\|[ \t]*([^|\r\n]+?)[ \t]*\|$"
     )
     item_statuses: dict[str, str] = {}
     failed_items: list[dict[str, str]] = []
@@ -927,7 +975,7 @@ def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
     actual_set = set(item_statuses)
     require(
         actual_set == expected_set,
-        f"README 35-item table mismatch: missing={sorted(expected_set - actual_set)}, extra={sorted(actual_set - expected_set)}",
+        f"README {len(expected_ids)}-item table mismatch: missing={sorted(expected_set - actual_set)}, extra={sorted(actual_set - expected_set)}",
     )
     table_passed = sum(1 for s in item_statuses.values() if s == "passed")
     table_failed = sum(1 for s in item_statuses.values() if s == "failed")
@@ -967,13 +1015,16 @@ def evaluate_readme_only_skip(
     candidate_sha: str,
     product_sha: str,
     uat_pr: int,
-    scope: str = "uc01-uc07",
+    scope: str | None = None,
     event_name: str = "pull_request",
-    readme_rel_path: str = README_REL_PATH,
     evidence_sha: str | None = None,
+    config: BatchConfig = DEV7_CONFIG,
 ) -> dict[str, object]:
+    if scope is None:
+        scope = config.full_scope
+    readme_rel_path = config.readme_rel_path
     check_sha_binding(candidate_sha, product_sha, uat_pr)
-    require(scope in SCOPES, f"unknown scope: {scope}")
+    require(scope in config.scopes, f"unknown scope: {scope}")
 
     def _no_skip(
         reason: str,
@@ -993,8 +1044,8 @@ def evaluate_readme_only_skip(
 
     if event_name != "pull_request":
         return _no_skip(f"event_name {event_name!r} is not pull_request; never skip")
-    if scope != "uc01-uc07":
-        return _no_skip(f"scope {scope!r} is not uc01-uc07; never skip")
+    if scope != config.full_scope:
+        return _no_skip(f"scope {scope!r} is not {config.full_scope}; never skip")
     if HEX40.fullmatch(head_sha) is None:
         return _no_skip(f"invalid head_sha format: {head_sha!r}")
 
@@ -1021,7 +1072,7 @@ def evaluate_readme_only_skip(
         return _no_skip(f"unable to read {readme_rel_path} at {head_sha}")
     try:
         readme_text = show_proc.stdout.decode("utf-8")
-        record = parse_readme_evidence_record(readme_text)
+        record = parse_readme_evidence_record(readme_text, config=config)
     except (UnicodeDecodeError, ValueError) as exc:
         return _no_skip(f"invalid README evidence record: {exc}", ev_sha=evidence_sha)
 
@@ -1096,6 +1147,7 @@ def format_skip_summary(
     uat_pr: int,
     candidate_sha: str,
     product_sha: str,
+    config: BatchConfig = DEV7_CONFIG,
 ) -> str:
     record = decision["record"]
     require(isinstance(record, dict), "missing README evidence record for skip summary")
@@ -1107,13 +1159,13 @@ def format_skip_summary(
     status_label = "失敗／紅燈" if collect_exit != 0 else "無失敗項"
 
     lines = [
-        f"### UX4-UAT-DEV-7 operations on hosted Windows Edge ({scope}) — 已略過重複收證",
+        f"### {config.task_id} operations on hosted Windows Edge ({scope}) — 已略過重複收證",
         "",
         "> **本次為略過重複收證（README-only 結果紀錄提交），略過不算通過。**",
         "",
         f"- PR head（Commit B）：`{decision['head_sha']}`",
         f"- 依據收證提交（Commit A）：`{decision['evidence_sha']}`",
-        f"- 完整歷史核對：Commit A 為 PR head 祖先，且 `A..head` 差異僅含 `{README_REL_PATH}`",
+        f"- 完整歷史核對：Commit A 為 PR head 祖先，且 `A..head` 差異僅含 `{config.readme_rel_path}`",
         f"- Commit A Run／attempt：`{record['run_id']}`／`{record['attempt']}`",
         f"- Commit A Operations Receipt SHA-256：`{record['receipt_sha256']}`",
         f"- Tool / PR 120 candidate C：`{candidate_sha}`",
@@ -1121,7 +1173,7 @@ def format_skip_summary(
         f"- UAT PR：#{uat_pr}",
         f"- Commit A 實際 `collect` 退出碼：`{collect_exit}`（**收證工作{status_label}**）",
         (
-            f"- Commit A 35 項統計：`passed: {summary['passed']}`、`failed: {summary['failed']}`、"
+            f"- Commit A {summary['total']} 項統計：`passed: {summary['passed']}`、`failed: {summary['failed']}`、"
             f"`not_run: {summary['not_run']}`（其餘 `{summary['remaining_manual_matrix_not_run']}` 項人工矩陣與 "
             f"`{summary['remaining_prototype_nav_not_run']}` 項原型導覽仍為 `not_run`）"
         ),
@@ -1134,18 +1186,20 @@ def format_skip_summary(
     return "\n".join(lines)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def run_cli(config: BatchConfig = DEV7_CONFIG, argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=config.description, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--validate-ops", type=Path, metavar="OPERATIONS_JSON", help="validate an operations.json file offline")
     mode.add_argument("--verify", type=Path, help="verify an operations evidence folder offline")
     mode.add_argument("--output", type=Path, help="new output folder outside checkouts for capture")
     mode.add_argument("--check-skip", type=Path, metavar="REPO_ROOT", help="check whether PR head is a README-only follow-up commit")
 
     parser.add_argument("--tool-root", type=Path, help="path to pinned tool checkout (capture mode)")
+    parser.add_argument("--folder", type=Path, help="optional screenshot directory for --validate-ops")
     parser.add_argument("--candidate-sha", required=True, help="pinned tool commit SHA")
     parser.add_argument("--product-sha", required=True, help="pinned product commit SHA")
     parser.add_argument("--uat-pr", required=True, type=int, help="pinned UX4-UAT PR number")
-    parser.add_argument("--scope", choices=sorted(SCOPES), default="uc01-uc07")
+    parser.add_argument("--scope", choices=sorted(config.scopes), default=config.full_scope)
     parser.add_argument("--runner-sha", help="optional runner commit SHA recorded in receipt")
     parser.add_argument("--sha256", help="trusted Operations Receipt SHA-256 (verify mode)")
     parser.add_argument(
@@ -1157,7 +1211,36 @@ def main() -> int:
     parser.add_argument("--event-name", default="pull_request", help="GitHub event name (--check-skip mode)")
     parser.add_argument("--evidence-sha", help="optional explicit Commit A SHA override (--check-skip mode)")
     parser.add_argument("--summary-file", type=Path, help="append Markdown skip summary when skipping (--check-skip mode)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    if args.validate_ops is not None:
+        try:
+            check_sha_binding(args.candidate_sha, args.product_sha, args.uat_pr)
+            ops_raw = check_regular_file(args.validate_ops.resolve(), args.validate_ops.name)
+            ops = decode_json(ops_raw)
+            checked = validate_operations_data(
+                ops,
+                expected_ids=config.scopes[args.scope],
+                candidate_sha=args.candidate_sha,
+                product_sha=args.product_sha,
+                uat_pr=args.uat_pr,
+                folder=args.folder.resolve() if args.folder is not None else None,
+            )
+            print(
+                json.dumps(
+                    {
+                        "schema": SCHEMA,
+                        "scope": args.scope,
+                        "summary": checked["summary"],
+                        "item_statuses": checked["item_statuses"],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError) as exc:
+            print(f"Rejected: {exc}", file=sys.stderr)
+            return 1
 
     if args.check_skip is not None:
         if not args.head_sha:
@@ -1172,6 +1255,7 @@ def main() -> int:
                 scope=args.scope,
                 event_name=args.event_name,
                 evidence_sha=args.evidence_sha,
+                config=config,
             )
             if decision["skip"] is True and args.summary_file is not None:
                 summary_md = format_skip_summary(
@@ -1180,6 +1264,7 @@ def main() -> int:
                     uat_pr=args.uat_pr,
                     candidate_sha=args.candidate_sha,
                     product_sha=args.product_sha,
+                    config=config,
                 )
                 with args.summary_file.open("a", encoding="utf-8") as fh:
                     fh.write(summary_md)
@@ -1201,6 +1286,7 @@ def main() -> int:
                 uat_pr=args.uat_pr,
                 scope=args.scope,
                 allow_item_failures=args.allow_item_failures,
+                config=config,
             )
             print(json.dumps(result, ensure_ascii=False))
             return 0
@@ -1218,8 +1304,9 @@ def main() -> int:
         uat_pr=args.uat_pr,
         scope=args.scope,
         runner_sha=args.runner_sha,
+        config=config,
     )
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli(DEV7_CONFIG))

@@ -13,13 +13,45 @@ export const EXPECTED_PRODUCT_SHA = "7253c90065bbc2c5591360c4e25bb14255fe3efa";
 export const EXPECTED_TOOL_SHA = "6d0f8743eeb086827dec7559f3f8f829a19edeec";
 export const EXPECTED_UAT_PR = 120;
 
-const STATES = ["entry", "normal", "exception", "return", "recovered"];
+export const STATES = ["entry", "normal", "exception", "return", "recovered"];
 export const SCOPES = {
   uc01: STATES.map(state => `UC-01.${state}`),
   "uc01-uc07": Array.from({ length: 7 }, (_, i) =>
     STATES.map(state => `UC-${String(i + 1).padStart(2, "0")}.${state}`),
   ).flat(),
 };
+
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+export function findUnexpected4xx(httpResponses) {
+  if (!Array.isArray(httpResponses)) return [];
+  return httpResponses.filter(
+    resp =>
+      resp &&
+      typeof resp.status === "number" &&
+      resp.status >= 400 &&
+      resp.status < 500 &&
+      resp.expected !== true,
+  );
+}
+
+export function selectExecutionPlan(scope, scopes, executionOrder = null) {
+  assert.ok(scopes && typeof scopes === "object", "scopes map required");
+  assert.ok(Object.hasOwn(scopes, scope), `unknown scope: ${scope}`);
+  const expected = scopes[scope];
+  assert.ok(Array.isArray(expected) && expected.length > 0, `empty scope: ${scope}`);
+  const expectedSet = new Set(expected);
+  assert.equal(expectedSet.size, expected.length, `duplicate IDs in scope: ${scope}`);
+  if (executionOrder == null) return [...expected];
+  assert.ok(Array.isArray(executionOrder), "executionOrder must be an array");
+  const orderSet = new Set(executionOrder);
+  assert.equal(orderSet.size, executionOrder.length, "duplicate IDs in executionOrder");
+  const filtered = executionOrder.filter(id => expectedSet.has(id));
+  const missing = expected.filter(id => !orderSet.has(id));
+  assert.equal(missing.length, 0, `scope IDs missing from executionOrder: ${missing.join(", ")}`);
+  assert.equal(filtered.length, expected.length, `executionOrder mismatch for scope: ${scope}`);
+  return filtered;
+}
 
 export const VALID_STATUSES = new Set(["passed", "failed", "not_run"]);
 export const VALID_INTERACTION_TYPES = new Set([
@@ -157,6 +189,26 @@ export function validateItemRecord(item, expectedIds, images) {
   }
   if (!Array.isArray(item.http_responses)) {
     errors.push(`${id}: http_responses must be array`);
+  } else {
+    for (const [i, resp] of item.http_responses.entries()) {
+      if (!resp || typeof resp !== "object") {
+        errors.push(`${id}: invalid http_responses[${i}]`);
+        continue;
+      }
+      if (!nonEmptyString(resp.method)) errors.push(`${id}: missing http_responses[${i}].method`);
+      if (!nonEmptyString(resp.path) || resp.path.includes("?") || resp.path.includes("#")) {
+        errors.push(`${id}: invalid http_responses[${i}].path`);
+      }
+      if (!Number.isInteger(resp.status) || resp.status < 100 || resp.status > 599) {
+        errors.push(`${id}: invalid http_responses[${i}].status`);
+      }
+      if (resp.expected !== undefined && typeof resp.expected !== "boolean") {
+        errors.push(`${id}: http_responses[${i}].expected must be boolean`);
+      }
+      if (resp.if_match !== undefined && resp.if_match !== null && typeof resp.if_match !== "string") {
+        errors.push(`${id}: http_responses[${i}].if_match must be string or null`);
+      }
+    }
   }
   if (!item.original_ids || typeof item.original_ids !== "object" || Array.isArray(item.original_ids)) {
     errors.push(`${id}: original_ids must be object`);
@@ -184,7 +236,17 @@ export function validateItemRecord(item, expectedIds, images) {
     if (!item.assertions?.length || item.assertions.some(a => a?.passed !== true)) {
       errors.push(`${id}: passed requires passing assertions`);
     }
-    if (!item.http_responses?.length) errors.push(`${id}: passed requires HTTP response`);
+    if (!item.http_responses?.length) {
+      errors.push(`${id}: passed requires HTTP response`);
+    } else {
+      const unexpected = findUnexpected4xx(item.http_responses);
+      if (unexpected.length) {
+        const first = unexpected[0];
+        errors.push(
+          `${id}: passed item has unexpected 4xx HTTP response (${first.method} ${first.path} -> ${first.status})`,
+        );
+      }
+    }
     if (!Object.keys(item.original_ids || {}).length) errors.push(`${id}: passed requires original_ids`);
     if (!hasOriginalVersion(item.original_ids)) {
       errors.push(`${id}: passed requires original version in original_ids`);
@@ -213,9 +275,9 @@ export function validateItemRecord(item, expectedIds, images) {
   return errors;
 }
 
-export function validateEvidenceBundle(bundle, scope) {
+export function validateEvidenceBundle(bundle, scope, scopes = SCOPES) {
   const errors = [];
-  const expected = SCOPES[scope];
+  const expected = scopes && Object.hasOwn(scopes, scope) ? scopes[scope] : null;
   if (!expected) return [`unknown scope: ${scope}`];
   if (bundle?.schema !== SCHEMA) errors.push(`unexpected schema: ${String(bundle?.schema)}`);
   if (bundle?.product_sha !== EXPECTED_PRODUCT_SHA) errors.push("wrong product_sha");
@@ -234,7 +296,7 @@ export function validateEvidenceBundle(bundle, scope) {
   return errors;
 }
 
-function resolveRef(records, ref) {
+export function resolveRef(records, ref) {
   let value = records;
   for (const part of ref.split(".")) {
     if (value == null) return undefined;
@@ -243,7 +305,7 @@ function resolveRef(records, ref) {
   return value;
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const parsed = {};
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i];
@@ -254,7 +316,7 @@ function parseCliArgs(argv) {
   return parsed;
 }
 
-async function readDefinitionList(container) {
+export async function readDefinitionList(container) {
   return container.evaluate(el => {
     const result = {};
     for (const dt of el.querySelectorAll("dt")) {
@@ -267,7 +329,7 @@ async function readDefinitionList(container) {
   });
 }
 
-async function readStreamSha256(download) {
+export async function readStreamSha256(download) {
   const stream = await download.createReadStream();
   const hash = createHash("sha256");
   const chunks = [];
@@ -278,7 +340,32 @@ async function readStreamSha256(download) {
   return { sha256: hash.digest("hex"), bytes: Buffer.concat(chunks).length };
 }
 
-export async function runBrowserOperations(args) {
+export const matchAuth = (path, method = "GET") => res =>
+  new URL(res.url()).pathname === path &&
+  res.request().method() === method &&
+  Boolean(res.request().headers().authorization);
+
+export async function ensureVisibleInViewport(locator, label, block = "start") {
+  await locator.waitFor({ state: "visible" });
+  await locator.evaluate((el, b) => el.scrollIntoView({ block: b, inline: "nearest" }), block);
+  await locator.page().waitForTimeout(120);
+  const inViewport = await locator.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+  });
+  assert.ok(inViewport, `Element not visible in viewport before screenshot: ${label}`);
+}
+
+export async function assertInViewport(locator, label) {
+  await locator.waitFor({ state: "visible" });
+  const inViewport = await locator.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+  });
+  assert.ok(inViewport, `Secondary element not visible in viewport before screenshot: ${label}`);
+}
+
+export async function runOperationsSession(args, { scopes, executionOrder = null, run }) {
   const origin = args.origin;
   const output = resolve(args.output);
   const toolDir = resolve(args["tool-dir"]);
@@ -293,7 +380,8 @@ export async function runBrowserOperations(args) {
   assert.equal(candidateSha, EXPECTED_TOOL_SHA, "tool SHA mismatch");
   assert.equal(productSha, EXPECTED_PRODUCT_SHA, "product SHA mismatch");
   assert.equal(uatPr, EXPECTED_UAT_PR, "UAT PR mismatch");
-  assert.ok(Object.hasOwn(SCOPES, scope), `unknown scope: ${scope}`);
+  assert.equal(typeof run, "function", "run callback required");
+  const selectedIds = selectExecutionPlan(scope, scopes, executionOrder);
 
   const { localOrigin, manualTarget, handoffs } = await import(
     pathToFileURL(join(toolDir, "browser.mjs")).href
@@ -331,10 +419,17 @@ export async function runBrowserOperations(args) {
   };
 
   let browser;
-  let stalePage = null;
+  const cleanups = [];
+  const registerCleanup = fn => {
+    if (typeof fn === "function") cleanups.push(fn);
+  };
   const uploadDir = mkdtempSync(join(tmpdir(), "ux4-ops-uploads-"));
   let unhealthy = false;
   let currentHttp = null;
+  let currentExpectedHttp = null;
+
+  const expectedKey = (method, path, status) =>
+    `${String(method).toUpperCase()} ${path} ${status}`;
 
   try {
     const readyRes = await fetch(origin + "/health/ready", {
@@ -392,11 +487,28 @@ export async function runBrowserOperations(args) {
         try {
           const url = new URL(response.url());
           if (url.origin === origin && url.pathname.startsWith("/api/")) {
-            currentHttp.push({
-              method: response.request().method(),
-              path: sanitizeHttpPath(response.url()),
-              status: response.status(),
-            });
+            const method = response.request().method();
+            const path = sanitizeHttpPath(response.url());
+            const status = response.status();
+            const entry = { method, path, status };
+            if (WRITE_METHODS.has(method)) {
+              const postData = response.request().postData();
+              if (postData) {
+                try {
+                  entry.request_body = JSON.parse(postData);
+                } catch {
+                  entry.request_body = postData.slice(0, 2000);
+                }
+              }
+              const ifMatch = response.request().headers()["if-match"];
+              if (ifMatch !== undefined) {
+                entry.if_match = ifMatch;
+              }
+            }
+            if (currentExpectedHttp?.has(expectedKey(method, path, status))) {
+              entry.expected = true;
+            }
+            currentHttp.push(entry);
           }
         } catch {
           // Ignore unparseable URLs.
@@ -435,35 +547,11 @@ export async function runBrowserOperations(args) {
       assert.equal(await targetPage.locator(".identity select").inputValue(), role);
     };
 
-    const matchAuth = (path, method = "GET") => res =>
-      new URL(res.url()).pathname === path &&
-      res.request().method() === method &&
-      Boolean(res.request().headers().authorization);
-
-    const ensureVisibleInViewport = async (locator, label, block = "start") => {
-      await locator.waitFor({ state: "visible" });
-      await locator.evaluate((el, b) => el.scrollIntoView({ block: b, inline: "nearest" }), block);
-      await locator.page().waitForTimeout(120);
-      const inViewport = await locator.evaluate(el => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
-      });
-      assert.ok(inViewport, `Element not visible in viewport before screenshot: ${label}`);
-    };
-
-    const assertInViewport = async (locator, label) => {
-      await locator.waitFor({ state: "visible" });
-      const inViewport = await locator.evaluate(el => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
-      });
-      assert.ok(inViewport, `Secondary element not visible in viewport before screenshot: ${label}`);
-    };
-
     const runItem = async (id, fn) => {
       const task = guide[id];
       assert.ok(task, `missing guide entry for ${id}`);
       let explicitlyNotRun = false;
+      const expectedHttp = new Set();
       const item = {
         id,
         frame: task.frame,
@@ -490,9 +578,18 @@ export async function runBrowserOperations(args) {
       const ctx = {
         item,
         page,
+        context,
+        origin,
+        uploadDir,
         records,
         task,
         handoffMap,
+        matchAuth,
+        ensureVisibleInViewport,
+        assertInViewport,
+        readDefinitionList,
+        readStreamSha256,
+        visitOn,
         target(param) {
           const resolved = manualTarget(task, records, param);
           assert.ok(resolved, `manualTarget returned null for ${id}`);
@@ -511,6 +608,15 @@ export async function runBrowserOperations(args) {
           const step = { type, target };
           if (detail !== undefined) step.detail = detail;
           item.ui_interactions.push(step);
+        },
+        expectHttpStatus(method, path, expectedStatus) {
+          const key = expectedKey(method, path, expectedStatus);
+          expectedHttp.add(key);
+          for (const resp of item.http_responses) {
+            if (expectedKey(resp.method, resp.path, resp.status) === key) {
+              resp.expected = true;
+            }
+          }
         },
         check(name, condition, expected, actual) {
           const passed = Boolean(condition);
@@ -537,10 +643,27 @@ export async function runBrowserOperations(args) {
       };
 
       currentHttp = item.http_responses;
+      currentExpectedHttp = expectedHttp;
       console.log(`=== START ${id} ===`);
       try {
         await fn(ctx);
-        item.status = explicitlyNotRun ? "not_run" : "passed";
+        if (!explicitlyNotRun) {
+          const unexpected = findUnexpected4xx(item.http_responses);
+          if (unexpected.length) {
+            const first = unexpected[0];
+            const msg = `Unexpected 4xx HTTP response: ${first.method} ${first.path} -> ${first.status}`;
+            item.assertions.push({
+              check: "no_unexpected_4xx",
+              passed: false,
+              expected: "no unexpected 4xx",
+              actual: msg,
+            });
+            throw new Error(msg);
+          }
+          item.status = "passed";
+        } else {
+          item.status = "not_run";
+        }
       } catch (err) {
         item.status = "failed";
         const message = err instanceof Error ? err.message : String(err);
@@ -565,6 +688,7 @@ export async function runBrowserOperations(args) {
         console.error(`=== FAILED ${id} (${item.defect_classification}): ${message} ===`);
       } finally {
         currentHttp = null;
+        currentExpectedHttp = null;
         if (!item.roles_used.length && item.status === "not_run") {
           item.roles_used.push(task.role);
         }
@@ -573,6 +697,69 @@ export async function runBrowserOperations(args) {
         console.log(`=== END ${id} -> ${item.status} ===`);
       }
     };
+
+    const session = {
+      scope,
+      selectedIds,
+      records,
+      guide,
+      handoffMap,
+      page,
+      context,
+      origin,
+      output,
+      uploadDir,
+      attachHttpListener,
+      registerCleanup,
+      runItem,
+      matchAuth,
+      ensureVisibleInViewport,
+      assertInViewport,
+      readDefinitionList,
+      readStreamSha256,
+      visitOn,
+    };
+
+    await run(session);
+
+    assert.ok(!unhealthy && !page.isClosed(), "browser page became unhealthy");
+    evidence.outcome = "finished";
+  } catch (err) {
+    evidence.outcome = "failed";
+    console.error("Operations runner aborted:", err instanceof Error ? err.message : String(err));
+    throw err;
+  } finally {
+    for (const cleanup of cleanups.reverse()) {
+      await Promise.resolve(cleanup()).catch(() => {});
+    }
+    rmSync(uploadDir, { recursive: true, force: true });
+    try {
+      save();
+    } finally {
+      await browser?.close();
+    }
+  }
+
+  const hasFailures = evidence.items.some(item => item.status === "failed");
+  if (hasFailures) {
+    process.exitCode = 1;
+  }
+}
+
+async function runUc01To07(session) {
+  const {
+    scope,
+    records,
+    context,
+    uploadDir,
+    attachHttpListener,
+    registerCleanup,
+    runItem,
+  } = session;
+  let stalePage = null;
+  registerCleanup(async () => {
+    await stalePage?.close().catch(() => {});
+  });
 
     // Shared state and helpers across Phase A and Phase B
     const reg0 = records.registration[0];
@@ -1534,6 +1721,7 @@ export async function runBrowserOperations(args) {
           { signature: modelInfo.signature, audience: modelInfo.audience },
           { signature: pub.signature_id, audience: pub.audience_snapshot_id });
 
+        ctx.expectHttpStatus("GET", `/api/v1/report-versions/${modelInfo.version}`, 403);
         const [deniedSignRes] = await Promise.all([
           ctx.page.waitForResponse(matchAuth(`/api/v1/report-versions/${modelInfo.version}`, "GET")),
           ctx.page.getByRole("button", { name: "開啟發布報告", exact: true }).click(),
@@ -1947,6 +2135,7 @@ export async function runBrowserOperations(args) {
         const precedingInput = ctx.page.getByLabel("原契約 ID（僅升級填寫）");
         await precedingInput.fill("bad-contract");
         ctx.interact("fill", "原契約 ID（僅升級填寫）", "bad-contract");
+        ctx.expectHttpStatus("POST", "/api/v1/subscriptions/applications", 422);
         const [badRes] = await Promise.all([
           ctx.page.waitForResponse(matchAuth("/api/v1/subscriptions/applications", "POST")),
           ctx.page.getByRole("button", { name: "建立申辦", exact: true }).click(),
@@ -2323,6 +2512,7 @@ export async function runBrowserOperations(args) {
         }
         await staleForm.getByLabel("覆核原因").fill("uc06_stale_etag_attempt");
         ctx.interact("fill", "覆核原因 (舊版分頁)", "uc06_stale_etag_attempt");
+        ctx.expectHttpStatus("POST", `/api/v1/review-cases/${draftCaseId}/research-versions/${v1VersionId}/review`, 412);
         const [staleRes] = await Promise.all([
           stalePage.waitForResponse(res =>
             new URL(res.url()).pathname === `/api/v1/review-cases/${draftCaseId}/research-versions/${v1VersionId}/review` &&
@@ -2530,6 +2720,8 @@ export async function runBrowserOperations(args) {
           if (new URL(req.url()).pathname === actionsPath && req.method() === "POST") actionPosts++;
         };
         ctx.page.on("request", countReq);
+        ctx.expectHttpStatus("POST", actionsPath, 404);
+        ctx.expectHttpStatus("GET", versionPath, 404);
         let actionRes;
         try {
           [actionRes] = await Promise.all([
@@ -2584,37 +2776,15 @@ export async function runBrowserOperations(args) {
         };
         await ensureVisibleInViewport(detail, "UC-07.exception history detail", "center");
         await ctx.after();
-      });
-    }
-
-    assert.ok(!unhealthy && !page.isClosed(), "browser page became unhealthy");
-    evidence.outcome = "finished";
-  } catch (err) {
-    evidence.outcome = "failed";
-    console.error("Operations runner aborted:", err instanceof Error ? err.message : String(err));
-    throw err;
-  } finally {
-    try {
-      await stalePage?.close().catch(() => {});
-    } catch {
-      // Ignore cleanup errors.
-    }
-    rmSync(uploadDir, { recursive: true, force: true });
-    try {
-      save();
-    } finally {
-      await browser?.close();
-    }
-  }
-
-  const hasFailures = evidence.items.some(item => item.status === "failed");
-  if (hasFailures) {
-    process.exitCode = 1;
+    });
   }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  runBrowserOperations(parseCliArgs(process.argv.slice(2))).catch(() => {
+  runOperationsSession(parseCliArgs(process.argv.slice(2)), {
+    scopes: SCOPES,
+    run: runUc01To07,
+  }).catch(() => {
     process.exitCode ||= 1;
   });
 }

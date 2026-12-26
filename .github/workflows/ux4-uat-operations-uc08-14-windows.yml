@@ -8,6 +8,7 @@ on:
       - "tools/ux4-uat-operations-uc08-14/**"
       - "tools/ux4-uat-operations-windows/run_operations.py"
       - "tools/ux4-uat-operations-windows/operations.mjs"
+      - "tools/ux4-uat-operations-windows/test_operations.mjs"
   workflow_dispatch:
     inputs:
       scope:
