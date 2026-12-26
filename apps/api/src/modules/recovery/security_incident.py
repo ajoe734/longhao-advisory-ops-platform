@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from longhao_platform.bus import CommandBus, HandlerSpec
@@ -11,6 +11,7 @@ from longhao_platform.types import (
     AggregateRecord, Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now,
 )
 
+from .cases import inventory, visible, wire
 from .security_incident_ports import (
     Evidence, Impact, IncidentAccess, IncidentEvidence, IncidentReceipts, Notice, Receipt,
 )
@@ -130,7 +131,7 @@ def _evidence(proof: Evidence | None, facts: Impact, action: str, version: int, 
             or not datetime.fromisoformat(earliest) <= proof.observed_at <= utc_now()):
         raise PlatformError(409, "INCIDENT_EVIDENCE_INVALID")
     return {"evidence_id": str(proof.evidence_id), "outcome": proof.outcome,
-            "observed_at": proof.observed_at.astimezone(timezone.utc).isoformat()}
+            "observed_at": wire(proof.observed_at)}
 
 
 def _notice(facts: Impact, operation: str) -> Notice:
@@ -158,10 +159,11 @@ def _observe(receipt: Receipt | None, facts: Impact, notice: Notice, revision: d
             or (last and earliest == receipt.observed_at and last["outcome"] != receipt.outcome)):
         raise PlatformError(409, "INCIDENT_RECEIPT_INVALID")
     return {"operation_id": operation, "outcome": receipt.outcome, "evidence_id": str(receipt.evidence_id),
-            "observed_at": receipt.observed_at.astimezone(timezone.utc).isoformat()}
+            "observed_at": wire(receipt.observed_at)}
 
 
-def _axes(facts: Impact, revision: dict | None, approved: bool) -> dict:
+def _axes(facts: Impact, revisions: list[dict], approved: bool) -> dict:
+    revision = revisions[-1] if revisions else None
     current = revision is not None and revision["digest"] == facts.digest
     stale = revision is not None and (not current or (_last(revision, "approve") and not approved))
     deadline = "pending_approval"
@@ -172,9 +174,13 @@ def _axes(facts: Impact, revision: dict | None, approved: bool) -> dict:
         results = {(_last(revision, "lookup", str(n.operation_id)) or {}).get("outcome", "unknown")
                    for n in facts.notices}
         notification = next(iter(results), "not_required") if len(results) <= 1 else "partial"
+    contained = current and bool(_last(revision, "contain"))
+    # An earlier scope stays contained when the case grows. Only the new part still needs work.
+    earlier = any(_last(item, "contain") for item in revisions)
     return {
         "impact": "known" if current and not facts.unresolved else "unknown",
-        "contained": current and bool(_last(revision, "contain")),
+        "contained": contained,
+        "containment": "current" if contained else "earlier_scope" if earlier else "none",
         "preserved": current and bool(_last(revision, "preserve")),
         "approval": "stale" if stale else "approved" if approved else "pending",
         "deadline": deadline, "repair": repair, "notification": notification,
@@ -325,7 +331,7 @@ class SecurityIncidents:
             self._identity(facts, state)
         revision, details = self._record(state["revisions"], facts, actor, command, action)
         revision["history"].append({
-            **details, "action": action, "actor_id": str(actor.actor_id), "at": utc_now().isoformat(),
+            **details, "action": action, "actor_id": str(actor.actor_id), "at": wire(utc_now()),
             "correlation_id": str(command.correlation_id), "version": command.expected_version + 1,
         })
         approved = self._recheck(actor, action, facts, revision)
@@ -355,7 +361,7 @@ class SecurityIncidents:
         latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         self._authorize(actor, uid, action)
         _check_version(latest, version)
-        summary = {"version": version, **_axes(facts, revision, approved)}
+        summary = {"version": version, **_axes(facts, revisions, approved)}
         if action == "view":
             if grants:
                 # A grant can disappear during either the evidence or the case read.
@@ -369,6 +375,16 @@ class SecurityIncidents:
     def view(self, actor: Principal, uid: UUID) -> dict:
         summary, _, _ = self._read(actor, uid, "view")
         return summary
+
+    def list(self, actor: Principal) -> dict:
+        def row(uid: UUID) -> dict:
+            summary, facts, _ = self._read(actor, uid, "view")
+            return {"incident_id": str(uid), "origin": facts.origin, "severity": facts.severity,
+                    "detected_at": wire(facts.detected_at), **summary}
+
+        result = visible(inventory(self.source, "incidents", actor.tenant_id), row, "INCIDENT_ACCESS_DENIED")
+        result["items"].sort(key=lambda item: item["detected_at"], reverse=True)
+        return result
 
     def investigation(self, actor: Principal, uid: UUID) -> dict:
         summary, facts, revisions = self._read(actor, uid, "investigation")

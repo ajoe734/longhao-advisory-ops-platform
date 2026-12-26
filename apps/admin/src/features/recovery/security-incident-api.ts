@@ -19,6 +19,7 @@ export type Action = keyof typeof actions;
 type Permission = Action | "investigation" | "notice";
 export type Axes = {
   version: number; impact: "known" | "unknown"; contained: boolean; preserved: boolean;
+  containment: "none" | "current" | "earlier_scope";
   approval: keyof typeof approvals; deadline: keyof typeof deadlines;
   repair: keyof typeof repairs; notification: keyof typeof notifications; complete: boolean;
 };
@@ -26,6 +27,8 @@ export type Incident = Axes & {
   // DEV-10 does not supply this projection yet. Never infer grants from roles.
   allowed_actions?: Permission[];
 };
+
+export type IncidentRow = Incident & { incident_id: string; origin: keyof typeof origins; severity: string; detected_at: string };
 
 export function isId(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
@@ -45,11 +48,12 @@ async function read<T>(response: Response): Promise<T> {
   return response.json();
 }
 
-const axisKeys = ["version", "impact", "contained", "preserved", "approval", "deadline", "repair", "notification", "complete"] as const;
+const axisKeys = ["version", "impact", "contained", "containment", "preserved", "approval", "deadline", "repair", "notification", "complete"] as const;
 const named = (codes: object, value: string) => typeof value === "string" && Object.hasOwn(codes, value);
 function validAxes(view: Axes, response: Response) {
   const { version, impact, contained, preserved, approval, deadline, repair, notification, complete } = view;
   if (!Number.isSafeInteger(version) || version < 0 || response.headers.get("ETag") !== '"' + version + '"'
+    || !["none", "current", "earlier_scope"].includes(view.containment) || contained !== (view.containment === "current")
     || (impact !== "known" && impact !== "unknown") || typeof contained !== "boolean" || typeof preserved !== "boolean"
     || !named(approvals, approval) || !named(deadlines, deadline) || !named(repairs, repair)
     || !named(notifications, notification)) return false;

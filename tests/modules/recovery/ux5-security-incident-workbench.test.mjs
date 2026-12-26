@@ -50,6 +50,8 @@ async function mount(t, respond) {
   window.fetch = async (url, init = {}) => {
     if (url === "/health/ready") return Response.json({ status: "ready" });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
+    // The left queue has its own cases in ux5-governance-queues.test.mjs.
+    if (/^\/api\/v1\/operations\/[a-z-]+$/.test(url)) return Response.json({ items: [], unreadable: 0 });
     if (url.startsWith("/api/v1/operations/recovery?")) {
       return Response.json({ items: [], next_after: null, counts: { waiting: 0, unknown: 0, succeeded: 0, failed: 0 } });
     }
@@ -448,7 +450,7 @@ test("failed repair, new verification, unknown, sent and delivered stay distinct
   assert.match(u.text(), /fixture-new/);
   await u.click("記錄影響評估");
   await u.ready(10);
-  assert.match(u.text(), /待核實圍堵.*待核實保全.*待核定/);
+  assert.match(u.text(), /原範圍已圍堵，新範圍待補.*待核實保全.*待核定/);
 });
 
 test("different recipients stay partial, no automatic second lookup", async t => {
@@ -707,7 +709,7 @@ for (const kind of ["general", "investigation", "notice", "send"]) {
       const other = crypto.randomUUID();
       const u = await open(t, "approved", async r => {
         if (r.url === prefix + other) return Response.json({
-          version: 0, impact: "unknown", contained: false, preserved: false, approval: "pending",
+          version: 0, impact: "unknown", contained: false, containment: "none", preserved: false, approval: "pending",
           deadline: "pending_approval", repair: "unverified", notification: "pending_approval", complete: false,
         }, { headers: { ETag: '"0"' } });
         const response = await http(r);
