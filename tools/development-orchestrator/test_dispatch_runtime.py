@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -88,6 +87,24 @@ class FailedEvidenceDispatchTests(FailedEvidenceBoard, unittest.TestCase):
             self.assertFalse(self.dispatch())
         self.assertEqual(self.events(), [])
 
+    def test_watcher_replay_cannot_bypass_capacity_dispatch(self):
+        self.config.update(schema={"tasks_path": "tasks", "handoffs_path": "handoffs", "task_id_field": "id",
+                                   "status_field": "status", "assignee_field": "owner", "reviewer_field": "reviewer"},
+                           events={"enqueue_runtime_events": True, "status_targets": {"blocked": "owner"}})
+        supervisor.run_scan(self.config, self.state, replay=True)
+        replay, = self.events()
+        self.assertEqual(replay["reason"], "status:blocked")
+        self.process()
+        self.deliver.assert_not_called()
+        self.assertTrue(self.dispatch())
+        self.process()
+        self.restart()
+        supervisor.run_scan(self.config, self.state, replay=True)
+        self.process()
+        self.assertFalse(self.dispatch())
+        self.deliver.assert_called_once()
+        self.assertEqual(self.deliver.call_args.args[0].agent_id, "codex2")
+
     def test_sync_restart_retry_and_replay_produce_one_assessment(self):
         self.assertTrue(self.dispatch())
         event, = self.events()
@@ -125,10 +142,8 @@ class FailedEvidenceDispatchTests(FailedEvidenceBoard, unittest.TestCase):
         self.assertTrue(supervisor.worker_matches_current_assignment(self.config, worker, {"TOOL": task}))
         expected = supervisor.worker_expected_completion_statuses(self.config, worker, task)
         self.assertIn("blocked", expected)
-        for first in (True, False):
-            self.assertEqual(supervisor.finalize_exited_worker(
-                self.config, self.state, worker, current_mode="execution", task_status="blocked",
-                expected_completion_statuses=expected, now=datetime.now(timezone.utc)), first)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.assertFalse(supervisor.poll_workers(self.config, self.state, provider_report={}))
         self.assertEqual(worker["status"], "completed")
         self.assertEqual(worker["terminal_outcome"], "advanced")
         self.assertEqual(self.state["queue"]["events"][event["event_id"]]["status"], "completed")
@@ -148,6 +163,9 @@ class FailedEvidenceDispatchTests(FailedEvidenceBoard, unittest.TestCase):
         self.assertEqual(after.pop("acceptance_review_request")["resolution"], args[-1])
         before["tasks"][0].pop("acceptance_review_request")
         self.assertEqual(after, before["tasks"][0])
+        self.call("resume-blocked", "in_progress", "Repair now authorized", actor="Supervisor")
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.request(reject=True)
 
 
 class ProcessQueueDispatchGuardTests(EvidenceOutputIsolation, unittest.TestCase):

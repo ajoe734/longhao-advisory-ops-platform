@@ -2236,6 +2236,10 @@ def _failed_review_available(
     return _source_independent(task, task["reviewer"], config_path(config, "status_file").parent) is True
 
 
+def _legacy_task_wakeup(reason: str | None) -> bool:
+    return (reason or "").startswith("status:") or reason in ("handoff_pending", "assignee_changed", "reviewer_changed")
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -2274,6 +2278,10 @@ def start_worker_for_request(
 
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
+    if request.task_id and _legacy_task_wakeup(request.reason):
+        live = task_index_from_status(config, load_status(config)).get(request.task_id) or {}
+        if is_failed_evidence_request(live.get("acceptance_review_request")):
+            return False, "dispatch_acceptance_review_changed", None
     # A retry can retain metadata from an earlier phase. Derive access anew.
     for name in ("dispatch_access", "dispatch_merge_sha", "failed_evidence_snapshot"):
         request_metadata.pop(name, None)
@@ -6691,6 +6699,9 @@ def orphaned_queue_event_skip_message(
 def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], task_map: dict[str, dict[str, Any]]) -> str | None:
     reason = str(event.get("reason") or "")
     if reason not in TASK_DISPATCH_REASONS:
+        task = task_map.get(event.get("task_id")) or {}
+        if _legacy_task_wakeup(reason) and is_failed_evidence_request(task.get("acceptance_review_request")):
+            return "Only the frozen evidence request may dispatch this task."
         return orphaned_queue_event_skip_message(event, task_map)
 
     expected_key = current_dispatch_event_key(config, event, task_map)
@@ -8120,7 +8131,8 @@ def blocked_task_triage_action(
     status: dict[str, Any],
     task: dict[str, Any],
 ) -> tuple[str, str | None]:
-    if task.get("external_gate") or blocked_task_holds_delivery(task) or pending_acceptance_review(task):
+    if (task.get("external_gate") or blocked_task_holds_delivery(task)
+            or is_failed_evidence_request(task.get("acceptance_review_request"))):
         return "wait_for_parent_resolution", None
     task_id = str(task.get("id") or "").strip()
     if not task_id:
@@ -8250,7 +8262,8 @@ def create_chair_unblock_task(
     parent = task_map.get(parent_id)
     if parent is None or str(parent.get("status") or "").lower() != "blocked":
         return False
-    if parent.get("external_gate") or blocked_task_holds_delivery(parent) or pending_acceptance_review(parent):
+    if (parent.get("external_gate") or blocked_task_holds_delivery(parent)
+            or is_failed_evidence_request(parent.get("acceptance_review_request"))):
         return False
     # Recursion base case: a blocked unblock/repair task or auto-generated helper
     # must NOT spawn another governance
@@ -8418,6 +8431,8 @@ def apply_chair_parent_resume_action(
 
     unblock_kind = blocked_task_triage_kind(parent)
     completed_helper = completed_unblock_task_for_parent(status, task_id, unblock_kind)
+    if is_failed_evidence_request(parent.get("acceptance_review_request")):
+        return False
     if completed_helper is None:
         return False
     if parent_resume_blocker(status, parent, completed_helper):

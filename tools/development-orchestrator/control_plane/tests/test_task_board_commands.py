@@ -323,6 +323,7 @@ class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
             *({"candidate_review_handoff": {**handoff, k: "stale"}} for k in handoff),
             {"ci_sha": "b" * 40}, {"ci_status": "closed"}, {"merge_sha": self.sha},
             {"reviewed_sha": self.sha}, {"development_for": None}, {"previous_owners": ["Codex2"]},
+            {"acceptance": [f"Keep {self.product} or {'b' * 40}"]}, {"acceptance": []},
             {"product_sha": "c" * 40}, {"manual_hold": True}, {"pending_review_decision": True},
             {"reviewer": "Codex", "candidate_review_handoff": {**handoff, "reviewer": "Codex"}},
         ]:
@@ -334,6 +335,31 @@ class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
         self.call("start", "Repairing")
         self.request(reject=True)
         self.assertEqual(self.decision().target_agent, "Codex")
+
+    def test_no_legacy_receipt_fallback_or_unrelated_blocker(self):
+        self.call("blocker", "Manual intervention", "Claude")
+        self.request(reject=True)
+        self.call("blocker", "Await reviewer too", "Codex2")
+        self.request(reject=True)
+        state = self.board()
+        state["blockers"] = []
+        task = state["tasks"][0]
+        task.update(status="in_progress", waiting_for=None, worker_outcomes={"run": {
+            "command": "handoff", "outcome": "advanced", "agent": task["owner"], "role": "owner",
+            "candidate_sha": self.sha, "candidate_generation": task["candidate_generation"]}})
+        task.pop("candidate_review_handoff")
+        self.path.write_text(json.dumps(state))
+        self.request(reject=True)
+
+    def test_participant_on_an_earlier_commit_cannot_review(self):
+        self.git("commit", "--allow-empty", "-m", "Earlier edits", "-m", "LLM-Agent: Codex2")
+        self.git("commit", "--allow-empty", "-m", "Latest edits", "-m", "LLM-Agent: Codex")
+        sha = self.git("rev-parse", "HEAD")
+        self.call("handoff", "Codex2", "New generation", CANDIDATE_SHA=sha,
+                  CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"])
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_HEAD_SHA": sha})
+        self.snapshot.update(candidate_sha=sha, ci_sha=sha, candidate_generation=self.task()["candidate_generation"])
+        self.request(reject=True)
 
     def test_rejects_foreign_snapshot_or_shared_account(self):
         for key in self.snapshot:
@@ -356,6 +382,7 @@ class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
         self.assertIsNone(self.decision())
         before = self.board()
         self.request(actor="Supervisor")
+        self.call("resume-blocked", "in_progress", "Override", actor="Supervisor", reject=True)
         self.assertEqual(self.decision().target_agent, "Codex2")
         self.call("reconcile-candidate", actor="Supervisor", **self.ci)
         self.assertEqual(self.decision().target_agent, "Codex2")

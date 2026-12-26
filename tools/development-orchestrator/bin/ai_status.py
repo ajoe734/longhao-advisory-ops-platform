@@ -2026,6 +2026,7 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
 
     old_owner = canonical_agent_name(task.get("owner"))
     old_reviewer = canonical_agent_name(task.get("reviewer"))
+    _guard_failed_evidence_review(task)
     expected_owner = canonical_agent_name(os.environ.get("TASK_EXPECTED_OWNER"))
     expected_reviewer = canonical_agent_name(os.environ.get("TASK_EXPECTED_REVIEWER"))
     if expected_owner and expected_owner != old_owner:
@@ -2123,6 +2124,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("status") != "blocked":
         raise SystemExit(f"{task_id} is not blocked")
+    if not resume_basis:
+        _guard_failed_evidence_review(task)
     if merged_acceptance:
         validate_merged_acceptance_resume(state, task)
     elif resume_basis:
@@ -2135,6 +2138,11 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         if reason:
             raise SystemExit(f"Cannot resume {task_id} via {helper_id}: {reason}")
     timestamp = iso_now()
+    if not resume_basis and is_failed_evidence_request(task.get("acceptance_review_request")):
+        # Explicit Supervisor resumption after assessment hands back repair
+        # to the author. The assessment itself cannot release the blocker.
+        task.pop("acceptance_review_request")
+        task["candidate_review_handoff"] = None
     task["status"] = resume_status
     task["last_update"] = timestamp
     task["next"] = message
@@ -2380,8 +2388,13 @@ def command_request_acceptance_review(state: dict[str, Any], args: list[str]) ->
     if actor not in {task.get("owner"), task.get("reviewer"), "Supervisor"}:
         raise SystemExit("Only the owner, reviewer, or Supervisor can request acceptance review")
     snapshot = _require_acceptance_review_snapshot(task)
-    if is_failed_evidence_request(snapshot) and task.get("acceptance_review_request") is not None:
-        raise SystemExit("Review already recorded. Do not replace an existing decision or replay this handoff")
+    if is_failed_evidence_request(snapshot):
+        if task.get("acceptance_review_request") is not None:
+            raise SystemExit("Review already recorded. Do not replace an existing decision or replay this handoff")
+        for blocker in state.get("blockers", []):
+            if (blocker.get("task_id") == task_id and blocker.get("status") == "open"
+                    and (blocker.get("owner"), blocker.get("waiting_for")) != (task["owner"], task["reviewer"])):
+                raise SystemExit("A different open blocker is holding this task")
     if pending_acceptance_review(task):
         raise SystemExit("An acceptance review request is already pending; await the assigned reviewer")
     request = {
@@ -2561,6 +2574,7 @@ def command_blocker(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can block {task_id}")
+    _guard_failed_evidence_review(task)
     timestamp = iso_now()
     task["status"] = "blocked"
     task["waiting_for"] = waiting_for

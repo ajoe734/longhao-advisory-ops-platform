@@ -68,7 +68,8 @@ def current_dispatch_event_key(config: dict[str, Any], event: dict[str, Any], ta
     request = task.get("acceptance_review_request")
     if is_failed_evidence_request(request):
         queued = (event.get("metadata") or {}).get("task") or event.get("task") or {}
-        if queued.get("acceptance_review_request") != request or queued.get("candidate_branch") != task.get("candidate_branch"):
+        if not isinstance(queued, dict) or any(queued.get(k) != task.get(k) for k in (
+                "acceptance_review_request", "candidate_sha", "candidate_generation", "candidate_branch")):
             return None
     return str(build_domain_dispatch_event(task, decision, task_map).get("key") or "")
 

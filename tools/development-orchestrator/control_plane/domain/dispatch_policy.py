@@ -109,12 +109,26 @@ def is_failed_evidence_request(request: Any) -> bool:
     return isinstance(request, Mapping) and request.get("kind") == "failed_evidence"
 
 
+def _matches_product_pin(task: Mapping[str, Any], sha: str) -> bool:
+    pins = [task[k] for k in ("product_sha", "pinned_product_sha") if k in task]
+    if pins:
+        return all(pin == sha for pin in pins)
+    # Older evidence tasks record the exact pin only in their acceptance
+    # criteria. Verify the supplied SHA against an unambiguous existing pin.
+    # Never take a pin from a mutable status message or the CI tool's head.
+    criteria = task.get("acceptance")
+    return isinstance(criteria, list) and {
+        pin for item in criteria if isinstance(item, str)
+        for pin in re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", item)
+    } == {sha}
+
+
 def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, str] | None:
     """Bind an explicit failed collection request without relaxing merged acceptance.
 
     A tool's development_for edge and separate product pin distinguish collection
-    from ordinary product CI. Legacy tools specify the pin in the request. Never
-    infer it, reviewer authority or consent from prose or a completed queue entry.
+    from ordinary product CI. Never infer consent or reviewer authority from
+    prose or a completed queue entry.
     """
     if not is_failed_evidence_request(request):
         return acceptance_review_snapshot(task)
@@ -142,12 +156,13 @@ def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, 
     if any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in snapshot.values()):
         return None
     reviewer = snapshot["reviewer"].casefold()
-    if (reviewer == snapshot["owner"].casefold()
-            or reviewer in {str(v).strip().casefold() for v in task.get("previous_owners") or ()}
+    previous_owners = task.get("previous_owners", [])
+    if (reviewer == snapshot["owner"].casefold() or not isinstance(previous_owners, list)
+            or reviewer in {str(v).strip().casefold() for v in previous_owners}
             or snapshot["development_for"] == snapshot["task_id"]
             or any(not re.fullmatch("[0-9a-f]{40}", snapshot[k]) for k in ("candidate_sha", "product_sha"))
             or snapshot["product_sha"] == snapshot["candidate_sha"]
-            or any(task[k] != snapshot["product_sha"] for k in ("product_sha", "pinned_product_sha") if k in task)):
+            or not _matches_product_pin(task, snapshot["product_sha"])):
         return None
     return snapshot
 
@@ -155,10 +170,10 @@ def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, 
 def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Fail closed on incomplete, foreign or drifted request metadata."""
     request = task.get("acceptance_review_request")
-    snapshot = review_request_snapshot(task, request)
-    if not isinstance(request, Mapping) or request.get("state") != "pending" or snapshot is None:
+    if not isinstance(request, Mapping) or request.get("state") != "pending":
         return None
-    if any(request.get(key) != value for key, value in snapshot.items()):
+    snapshot = review_request_snapshot(task, request)
+    if snapshot is None or any(request.get(key) != value for key, value in snapshot.items()):
         return None
     if any(not isinstance(request.get(key), str) or not request[key].strip()
            for key in ("request_id", "requested_at", "reason", "evidence_ref")):
