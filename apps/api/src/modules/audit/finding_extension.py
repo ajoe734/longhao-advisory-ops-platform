@@ -65,9 +65,13 @@ def _deadlines(finding: dict, on: str) -> dict:
     approved = [row["requested_due_on"] for row in finding.get("extensions", ())
                 if row["decision"] and row["decision"]["decision"] == "approve"]
     current = approved[-1] if approved else finding["due_on"]
+    ever_overdue = any(
+        row.get("original_overdue") or (row.get("decision") and row["decision"].get("original_overdue"))
+        for row in finding.get("extensions", ())
+    )
     return {
         "due_on": finding["due_on"], "effective_due_on": current,
-        "original_overdue": on > finding["due_on"], "effective_overdue": on > current,
+        "original_overdue": ever_overdue or on > finding["due_on"], "effective_overdue": on > current,
     }
 
 

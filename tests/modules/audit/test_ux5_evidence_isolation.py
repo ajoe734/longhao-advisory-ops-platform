@@ -87,13 +87,12 @@ def multi_subject_population(client, scope, rows):
     from modules.audit.evidence import _SNAPSHOT_FIELDS, wire_time
     from modules.audit.population import digest
     from modules.audit.service import APPROVE
-    from modules.finance_control.domain import ServiceResponse
 
     runtime = client.app.state.runtime
     audit = runtime.commands._handlers[f"m14.{APPROVE}"].handler.__self__
     real = audit.evidence.service
     extras = [
-        {**row, "id": str(UUID(int=2**128 - 10 - idx)), "outcome": "failed", "action": "m14.synthetic_failed"}
+        {**row, "id": str(UUID(int=2**128 - 10 + idx)), "outcome": "failed", "action": "m14.synthetic_failed"}
         for idx, row in enumerate(rows)
     ]
 
@@ -106,7 +105,7 @@ def multi_subject_population(client, scope, rows):
             room = max(0, limit - len(page.data["items"]))
             items = page.data["items"] + deepcopy(pending[:room])
             next_cursor = items[-1]["id"] if len(pending) > room else None
-            return ServiceResponse({**page.data, "items": items, "next_cursor": next_cursor})
+            return replace(page, data={**page.data, "items": items, "next_cursor": next_cursor})
 
         def audit_population_manifest(self, context, *, scope, as_of, correlation_id):
             combined = sorted(rows + extras, key=lambda r: r["id"])
@@ -125,11 +124,11 @@ def multi_subject_population(client, scope, rows):
     @contextmanager
     def manager():
         with patch.object(audit.evidence, "service", Provider()), patch.object(
-            audit, "sampling_policy", {"method": "sha256-rank-v1", "seed": "multi-seed", "size": 1},
+            audit, "sampling_policy", {"method": "sha256-rank-v1", "seed": "multi-seed", "size": len(rows)},
         ):
-            # Force first row selectable by choosing policy seed or monkeypatching select
+            # Select all provided rows so capturing only the first leaves sampling pending.
             from modules.audit import service as audit_service
-            with patch.object(audit_service, "select", lambda snapshot, policy: [rows[0]["id"]]):
+            with patch.object(audit_service, "select", lambda snapshot, policy: [r["id"] for r in rows]):
                 yield
 
     return manager()
