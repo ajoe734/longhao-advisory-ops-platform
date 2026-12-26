@@ -20,6 +20,7 @@ from modules.compliance.usage_review import (
     CLOSE, FILE, RECHECK, TAKEDOWN, Publication, TakedownReceipt, UsageReadback,
 )
 from qa.test_ux_v4_compliance import checked, problem, read, schemas, use as http_use, write
+from tests.modules.compliance.material_fixtures import PERIOD
 from tests.modules.compliance.test_ux5_postgres_recovery import cluster, config, counts, engine, server
 
 APPROVED = "合成活動說明。過往模擬績效不代表未來表現。"
@@ -98,8 +99,7 @@ class Desk:
     def draft(self, content=APPROVED, **scope):
         return {"title": "合成活動", "purpose": "advertisement", "audience": "prospects", "channel": "website",
                 "service_scope": "existing_services", "source_ref": "campaign:synthetic-ux5",
-                "valid_from": "2025-01-01T00:00:00Z", "valid_until": "2099-12-31T00:00:00Z",
-                "content_asset_id": self.asset(content), **scope}
+                "content_asset_id": self.asset(content), **PERIOD, **scope}
 
     def approve(self, view):
         target = {key: view["versions"][-1][key] for key in ("revision", "revision_sha256")}

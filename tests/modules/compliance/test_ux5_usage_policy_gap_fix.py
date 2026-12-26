@@ -21,7 +21,6 @@ from qa.test_ux_v4_compliance import (
     SUPERVISOR,
     asset,
     checked,
-    draft,
     platform,
     problem,
     read,
@@ -30,6 +29,7 @@ from qa.test_ux_v4_compliance import (
     use,
     write,
 )
+from tests.modules.compliance.material_fixtures import draft
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 
 ALL_DOCUMENTS = tuple(policy.DOCUMENTS)

@@ -34,8 +34,9 @@ from modules.compliance.service import (
 )
 from qa.test_ux_v4_compliance import (
     AUDITOR, MARKETING, PREFIX, REVIEWER, SUPERVISOR, TestAuthenticator as SyntheticIssuer,
-    asset, decision, draft, problem, read, target, use, write,
+    asset, decision, problem, read, target, use, write,
 )
+from tests.modules.compliance.material_fixtures import PERIOD, draft
 from tests.modules.audit.verify_population_schema import binaries
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_principal_projection import _revoke
@@ -541,7 +542,7 @@ def test_postgres_competing_connections(cluster):
         # Both app instances have the same immutable synthetic input.
         for client in (left, right):
             evidence = existing_world(client.app.state.runtime).register_asset("合成場次", content="合成首稿")
-        body = dict(title="合成活動", content_asset_id=evidence.asset_id, purpose="event", audience="prospects",
+        body = dict(**PERIOD, title="合成活動", content_asset_id=evidence.asset_id, purpose="event", audience="prospects",
                     channel="event", service_scope="existing_services", source_ref="campaign:synthetic-ux18")
 
         def race(path, payload, version, keys):

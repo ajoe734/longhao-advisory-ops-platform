@@ -20,8 +20,9 @@ from modules.compliance.service import (
 )
 from modules.compliance.usage_review import CLOSE, ESCALATE, FILE, RECHECK, TAKEDOWN, VERIFY
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, draft, problem, read, schemas, target, use, write,
+    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, problem, read, schemas, target, use, write,
 )
+from tests.modules.compliance.material_fixtures import draft
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_postgres_recovery import counts, lookup
 from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, facts, page, stopped
@@ -85,8 +86,7 @@ def original(site, operation, uid, version, body, actor, saved, key):
 
 
 def material(site, content=APPROVED, **scope):
-    return {**draft(site.client, content), "purpose": "advertisement", "channel": "website",
-            "valid_from": stamp(NOW - timedelta(days=1)), "valid_until": stamp(NOW + timedelta(days=30)), **scope}
+    return {**draft(site.client, content), "purpose": "advertisement", "channel": "website", **scope}
 
 
 def ruling(site, row, action, reason, actor=REVIEWER, **selector):
@@ -628,7 +628,8 @@ def test_undated_draft_can_only_be_revised_and_preserves_its_original_receipt(de
     assert revised["versions"][0] == {**row, "state": "superseded"}
     second = revised["versions"][1]
     approved = approve(desk, submit(desk, revised, second), second)
-    assert approved["effective_revision"] == 2 and USE in approved["allowed_actions"]
+    assert approved["effective_revision"] == 2 and USE not in approved["allowed_actions"]
+    assert USE in read(desk.client, path, MARKETING).json()["allowed_actions"]
     original(desk, CREATE, first["id"], 0, body, MARKETING, first, key)
 
 
