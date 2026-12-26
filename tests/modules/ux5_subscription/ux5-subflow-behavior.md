@@ -611,3 +611,6 @@ Python 測試均以 `PYTHONPATH=.:apps/api/src` 執行。產品與測試版本�
 | `python3 -m pytest -q --tb=short tests/modules/contracts_entitlements` | 0 | 42 passed |
 | `npm run build --prefix apps/admin` | 0 | TypeScript 與 Vite 通過。Vite 提示部分輸出檔較大。 |
 | `node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 0 | 58 passed，2 skipped。1440×900、1280×800 的 Chrome 版面與鍵盤操作待託管驗證。 |
+| `python3 -m pytest -q --tb=short tests/modules/kyc_suitability` | 0 | 34 passed |
+| `python3 -m pytest -v --tb=short tests/modules/ux5_subscription qa/test_ux_v4_subscriptions.py -k 'review_r1 or unknown_sync_shows_original_event or retry_resends_the_original_event or recovered_receipt_keeps_provider or test_model_signal_payment_and_receipt'` | 0 | 8 passed，涵蓋 §9.3 的兩個撤權案例、R1 三案、未知回執升級、核實後重送及回補時間。 |
+| `python3 scripts/validate_docs.py`、`python3 scripts/validate_sql.py`、`python3 scripts/validate_contracts.py`、`python3 scripts/check_contract_generator_parity.py`、`python3 scripts/check_public_repository.py` | 各 0 | `ebd952f9c12ad024325f4f1755e730f95f28df89` 相對產品版只補本文件。255 個操作、455 個 schema、65 個事件契約，重建一致。公開檔案檢查在乾淨的本地 clone 執行，涵蓋 2401 個檔案，未提交工作樹的依賴連結。 |
