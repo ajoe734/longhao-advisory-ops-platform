@@ -493,3 +493,40 @@ def test_g1_full_capacity_joins_open_case(s, monkeypatch):
     again, = generate(s, "S04").body["decisions"]
     assert again["linked_opportunity_id"] == row["opportunity_id"]
     assert len(call(s, seller, "GET", path).body["sources"]) == 2
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_g2_failed_signup_attempt_does_not_block_renewal(s, monkeypatch, automatic):
+    real = s.call
+    intents = []
+
+    def retry(persona, method, path, body=None, **kwargs):
+        if path == "/finance/payment-intents":
+            intents.append(body)
+        if path == "/webhooks/payments" and intents:
+            failure = dict(body, status="failed", event_id=str(uuid4()), provider_transaction_ref="failed-first")
+            real(persona, method, path, failure, headers=s.webhook_headers("payment-provider-01"))
+            again = real("finance-operator", "POST", "/finance/payment-intents", intents.pop())
+            body = dict(body, payment_intent_id=again.body["id"])
+        return real(persona, method, path, body, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s, "call", retry)
+        member = enrol(s, patch, "standard")
+    contract, items = originals(s, member)
+    if automatic:
+        s.world.modules["M02"].repository.atomic(
+            lambda state: setattr(state.contract_services[s.world.tenant_id, member["contract_service_id"]], "auto_renew", True))
+    at(s, ends_at(items) - timedelta(days=20))
+    signal, = native(s, "S05", member["customer_id"])
+    feed(s, monkeypatch, signal)
+    row, = generate(s, "S05").body["decisions"]
+    assert row["reason"] == ("automatic_renewal" if automatic else "assigned")
+    assert (row["renewal"]["payment"], row["renewal"]["payment_id"]) == ("none", None)
+    intent = payment_intent(s, member, renewal_invoice(s, member, contract))
+    feed(s, monkeypatch, signal, replace(signal, id=str(uuid4())))
+    unknown, = generate(s, "S05").body["decisions"]
+    assert (unknown["reason"], unknown["handler"]) == ("payment_result_unknown", "finance")
+    payment_result(s, intent, "failed")
+    failed, = generate(s, "S05").body["decisions"]
+    assert (failed["reason"], failed["handler"], failed["renewal"]["payment_id"]) == ("payment_obstacle", "finance", intent["id"])

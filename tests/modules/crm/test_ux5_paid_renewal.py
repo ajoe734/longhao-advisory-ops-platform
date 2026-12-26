@@ -34,4 +34,5 @@ def test_paid_extension_retires_only_the_previous_period(harness, monkeypatch):
     h.world.tick()
     assert offers() == ["completed"]
     second = next(e for e in h.m02_state().entitlements.values() if e.contract_service_id == period.id)
-    assert crm.source_inputs.renewal(tenant, cid, second.id, h.now).successor_contract_id is None
+    next_term = crm.source_inputs.renewal(tenant, cid, second.id, h.now)
+    assert (next_term.successor_contract_id, next_term.payment, next_term.payment_id) == (None, "none", None)
