@@ -515,7 +515,11 @@ class GovernanceProjections:
         return _read(incident.Evidence, self.sources.incident_evidence.evidence, tenant_id, uid, action, version)
 
     def read(self, tenant_id: UUID, uid: UUID) -> personal.Original | None:
-        return _read(personal.Original, self.sources.privacy_originals.read, tenant_id, uid)
+        value = _read(personal.Original, self.sources.privacy_originals.read, tenant_id, uid)
+        if value is not None and not self.test_fixture and any(
+                isinstance(item, personal.SyntheticExpiredContract) for item in value.scope):
+            raise PlatformError(403, "PRIVACY_ACCESS_DENIED")
+        return value
 
     def scope(self, tenant_id: UUID, uid: UUID) -> vendor.VendorScope | None:
         value = _read(vendor.VendorScope, self.sources.vendor_scopes.scope, tenant_id, uid)
