@@ -70,7 +70,7 @@
 | 項目 | 現況與需要的條件 |
 | --- | --- |
 | 1440×900 真實瀏覽器 | **未驗**。本 VM 不得啟動瀏覽器測試。U 只設定視窗大小，不能證明版面，由 Windows 驗收環境補跑 |
-| 兩程序 PostgreSQL 競爭 | **本機未通過**。`two_processes_on_one_case…` 在本 VM 超過 60 秒啟動上限，以同版 hosted CI 為準 |
+| 兩程序 PostgreSQL 競爭 | **本機未通過**，超過 60 秒啟動上限，以同版 hosted CI 為準。詳見「本機結果」 |
 | 轉 UC-21 事故 | 本案留下轉出紀錄並維持未結，`incident_ref` 為空。UX5-OPS 尚無對應的受理入口，需兩卡協調 |
 | 活動成本來源 | 成本由行銷登錄，尚未連到 UC-15 支出 |
 | 真實通路與申報 | 只有合成通路。接真實來源前，須先把讀取移出交易，見[持久化契約](../../../database/proposals/ux-v5/compliance/persistence-contract.md#接線前須處理) |
@@ -105,4 +105,20 @@ python3 -m pytest -q -rs -p no:cacheprovider tests/e2e/ux5_uat tests/e2e/ux4_uat
 node --test --test-concurrency=2 apps/admin/tests/*.test.mjs tests/modules/compliance/ux5-*.test.mjs
 ```
 
-候選完整 SHA、各命令結果與同版 hosted CI 記在 PR 與任務交接，避免補記結果時改變候選。
+## 本機結果
+
+兩個實測版本都匯出到獨立目錄執行。`91f7a75b` 是 `8cf28a94` 併入 `origin/dev@2e94ae10`，法遵產品碼相同。最終候選再併入只改 people 的 `bbf3943e`，之後只改本文，沒有重跑下表。
+
+| 檢查 | 版本 | 通過 | 失敗 | 略過 |
+| --- | --- | ---: | ---: | ---: |
+| compliance Python 全套 | `8cf28a94` | 139 | 1 | 7 |
+| qa 全套 | `8cf28a94` | 395 | 0 | 1 |
+| 子流程、使用比對 HTTP、前置規則與相關 qa 共 7 檔 | `91f7a75b` | 118 | 0 | 0 |
+| 管理端與 compliance Node | `91f7a75b` | 453 | 0 | 7 |
+
+- 失敗的 1 例是 `two_processes_on_one_case…`，訊息為 `did not observe two blocked PostgreSQL backends`。用暫時副本只把等待上限由 60 秒放寬到 420 秒就通過（費時 200 秒），其餘斷言不變。因此判斷是本機負載造成啟動逾時，仍須以 hosted CI 為準。
+- compliance 略過的 7 例都是限 hosted 的多連線 PostgreSQL 案例。Node 略過的 7 例需要 hosted Chrome。
+- qa 略過的 1 例需要 git 歷史，已在工作樹補跑通過。
+- `tests/e2e/ux5_uat` 只跑了 S18.3 與 CI 登錄檢查兩檔：90 例通過、1 例失敗。失敗原因是新增的 PostgreSQL 測試檔未登錄，併入已登錄的檔案後，該檢查已通過。其餘 UAT 由 hosted CI 執行。
+
+候選完整 SHA 與同版 hosted CI 記在任務交接，避免補記結果時改變候選。
