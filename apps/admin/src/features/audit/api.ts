@@ -148,6 +148,10 @@ export type Plan = PlanSummary & {
   access_requests?: AccessRequestEntry[];
   samples: Sample[]; workpapers: Paper[]; findings: Array<Finding & { workpaper_id: string }>;
   evidence_pack: (Effort & { sha256: string; sample_ids: string[]; ready_at: string; note: string }) | null;
+  report_deliveries?: Array<{
+    id: string; report_id: string; report_sha256: string; channel: "board" | "filing"; stage: "sent" | "received";
+    asset_id: string; reference: string; actor_id: string; at: string; sha256: string;
+  }>;
   report_history?: Array<NonNullable<Plan["report"]>>;
   report: (Effort & {
     due_start?: string; due_end?: string; due_count?: number; interim?: boolean;
@@ -199,6 +203,8 @@ const problems: Record<string, string> = {
   AUDIT_FINDING_STATE_CONFLICT: "缺失目前的狀態不允許此作業。",
   AUDIT_INDEPENDENT_REVIEW_REQUIRED: "須由計畫指定的獨立內稽複查。",
   AUDIT_REMEDIATION_HASH_MISMATCH: "補正證據已更新，請重新載入。",
+  AUDIT_DELIVERY_SEQUENCE_INVALID: "送件與收件狀態不符，請重讀報告回執。",
+  AUDIT_REPORT_HASH_MISMATCH: "報告摘要不符，請重讀報告版本。",
   AUDIT_REPORT_NOT_READY: "請確認證據已封存、每筆樣本都有底稿、所有缺失均已獨立結案。",
   AUDIT_PERIOD_INVALID: "結束日須晚於起始日。",
   AUDIT_FINDING_NOT_FOUND: "找不到缺失或已無權檢視，請重新載入工作區。",
@@ -207,7 +213,7 @@ const problems: Record<string, string> = {
   AUDIT_EXTENSION_DECIDED: "此展延申請已完成核定，請重新查詢展延紀錄。",
   AUDIT_EXTENSION_NOT_FOUND: "找不到指定的展延申請，請重新查詢展延紀錄。",
   AUDIT_EXTENSION_DUE_DATE_INVALID: "申請新期限須晚於目前有效期限且不得早於今日（UTC）。",
-  AUDIT_OPERATING_PROOF_REQUIRED: "改善提交缺少新控制運作證明（附件 UUID），獨立複查不得結案，請退回並列出未滿足條件。",
+  AUDIT_OPERATING_PROOF_REQUIRED: "改善提交缺少根因、措施、控制期間或有效運作證明，獨立複查不得結案，請退回並列出未滿足條件。",
   AUDIT_POPULATION_COMPLETE: "目前母體已完整且符合抽樣規則，無須登記缺口。",
   AUDIT_ACCESS_APPROVER_REQUIRED: "須由具法遵主管權限且非申請人與非計畫主查者核定限目的調閱。",
   AUDIT_ACCESS_REQUEST_PENDING: "此範圍已有待核定的調閱申請，請等候核定結果。",
@@ -362,6 +368,12 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
   }
   if (segment === "population-gaps") return saved.population_gaps?.at(-1)?.note === data.note;
   if (segment === "access-requests") return saved.access_requests?.at(-1)?.reason === data.reason;
+  if (segment === "report-deliveries") {
+    const entry = saved.report_deliveries?.at(-1);
+    return Boolean(entry && entry.report_id === data.report_id && entry.report_sha256 === data.report_sha256
+      && entry.stage === data.stage && entry.channel === data.channel && entry.reference === data.reference
+      && entry.asset_id === data.asset_id);
+  }
   if (segment === "reports") {
     const report = data.interim ? saved.report_history?.at(-1) : saved.report;
     return saved.state === (data.interim ? "evidence_ready" : "reported")

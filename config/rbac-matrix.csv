@@ -207,7 +207,7 @@ M02,retry_subscription_activation,POST,/subscriptions/applications/{application_
 M13,list_service_fulfillments,GET,/service-cases/{case_id}/fulfillments,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
 M13,record_service_fulfillment,POST,/service-cases/{case_id}/fulfillments,service_agent|analyst,tenant_and_scope,tenant + advisory scope + assigned role + contract evidence
 M02,list_member_portfolio_withdrawable_authorizations,GET,/member-portfolio-workspaces/withdrawable-authorizations,member,self,verified linked customer + original authorization identity + active scopes
-M14,get_audit_workspace,GET,/audit/workspace,internal_auditor|control_remediation_owner|compliance_supervisor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,get_audit_workspace,GET,/audit/workspace,internal_auditor|control_remediation_owner|compliance_supervisor,tenant_and_scope,tenant + plan assignment or finding owner or requested evidence owner or independent approval inbox + approved subject and period + maker_checker
 M14,create_audit_plan,POST,/audit/plans,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,get_audit_plan,GET,/audit/plans/{plan_id},internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,approve_audit_plan,POST,/audit/plans/{plan_id}/approval,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
@@ -225,7 +225,7 @@ M14,revise_audit_plan,PATCH,/audit/plans/{plan_id},internal_auditor,tenant_and_s
 M14,amend_audit_plan,POST,/audit/plans/{plan_id}/amendments,internal_auditor,tenant_and_scope,tenant + original plan lead + CAS + linked new draft plan + idempotency
 M14,get_audit_plan_population,GET,/audit/plans/{plan_id}/population,internal_auditor,tenant_and_scope,tenant + plan assignment + approved population and lock basis
 M14,record_audit_population_gap,POST,/audit/plans/{plan_id}/population-gaps,internal_auditor,tenant_and_scope,tenant + plan lead + fieldwork + server-verified gap + CAS + idempotency
-M14,request_audit_access,POST,/audit/plans/{plan_id}/access-requests,internal_auditor,tenant_and_scope,tenant + plan lead + fieldwork + CAS + idempotency
+M14,request_audit_access,POST,/audit/plans/{plan_id}/access-requests,internal_auditor,tenant_and_scope,tenant + plan lead + (fieldwork or evidence_ready) + CAS + idempotency
 M14,list_audit_access_requests,GET,/audit/plans/{plan_id}/access-requests,internal_auditor|compliance_supervisor,tenant_and_scope,tenant + plan assignment or compliance supervisor
 M14,decide_audit_access,POST,/audit/plans/{plan_id}/access-requests/{request_id}/decision,compliance_supervisor,tenant_and_scope,tenant + compliance supervisor + different from applicant and both plan beneficiaries + CAS + idempotency
 M14,list_audit_workpaper_responses,GET,/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses,internal_auditor|control_remediation_owner,tenant_and_scope,tenant + plan assignment or owning finding responsible unit (own responses only)

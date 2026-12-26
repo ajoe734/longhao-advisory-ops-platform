@@ -603,6 +603,29 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
       </Action>}
 
       <h4>董事會查核報告</h4>
+      {[...(plan.report_history ?? []), ...(plan.report ? [plan.report] : [])].map((report) =>
+        <details key={report.id}>
+          <summary>董事會／申報回執 · {report.issued_at} · {report.note}</summary>
+          <p>請依實際提交結果登錄。此處不會傳送報告給外部機構。</p>
+          {(["board", "filing"] as const).map((channel) => {
+            const entries = plan.report_deliveries?.filter((row) => row.report_id === report.id && row.channel === channel) ?? [];
+            const stage = entries.length ? "received" : "sent";
+            const destination = channel === "board" ? "董事會" : "申報";
+            return <section key={channel}>
+              <h5>{destination}</h5>
+              {entries.map((row) => <p key={row.id}>{row.stage === "sent" ? "已送件" : "已收件"} · {row.reference} · {row.at} · {row.actor_id} · 附件 {row.asset_id}</p>)}
+              {can("record_audit_report_delivery") && entries.length < 2 &&
+                <Action scope="target" label={destination + (stage === "sent" ? "登錄送件" : "登錄收件")}
+                  version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => post("report-deliveries", {
+                    report_id: report.id, report_sha256: report.report_sha256, channel, stage,
+                    reference: field(form, "reference"), asset_id: field(form, "asset_id").toLowerCase(),
+                  }, intent)}>
+                  <Input name="reference" label="實際送件或收件編號" />
+                  <Input name="asset_id" label="證明附件 UUID" max={36} />
+                </Action>}
+            </section>;
+          })}
+        </details>)}
       {plan.report_history?.map((report) => <details key={report.id}>
         <summary>{report.interim ? "期中風險報告" : "歷次結案報告"} · {report.issued_at} · 殘餘高風險 {report.residual_high_risk_count}</summary>
         <p>{report.note} · 當期到期 {report.due_count} · 按期改善率 {fmtRate(report.on_time_rate)}</p>
