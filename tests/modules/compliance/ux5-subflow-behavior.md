@@ -2,6 +2,8 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md)第 4 節的 UC-18-A、B、C，對應 W01 至 W04。規格另據 [UC_18.txt](../../../docs/ux-v5/text/UC_18.txt)。原卡 UX5-COMPLIANCE 的狀態、候選與外部驗收不變。
 
+> 本文是 DEV-17 當時的紀錄。G1 至 G11 的處理結果見[原卡驗收對照](ux5-compliance-acceptance.md)。
+
 **九個案例都有實際測試，但對照規格仍有十一項產品缺口（G1 至 G11），不能視為九案全部驗收通過。** 建議先處理三項已會產生錯誤結果的缺口：
 
 - G10：制度缺申報回執仍可核准，並立即生效。

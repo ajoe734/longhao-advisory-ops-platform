@@ -3,27 +3,30 @@
 UC-18-A and B use the DEV-16 composition, in memory and on a disposable PostgreSQL. UC-18-C
 starts from an empty policy board, so it uses a new in-memory application for every case.
 The gaps found while writing these cases, and where each was closed, are listed in
-ux5-subflow-behavior.md.
+ux5-subflow-behavior.md. Dates are examples of what an applicant might declare. No filing rule,
+deadline or retention period of the company is assumed, and nothing contacts a real channel.
 """
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
 
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID as TENANT
+from modules.compliance import service, usage_review
 from modules.compliance.policy import DOCUMENTS
 from modules.compliance.service import (
     ACTIVATE, CREATE, DECIDE, POLICY_DECIDE, PROPOSE, REVISE, SUBMIT, SUPPLEMENT, USE,
 )
-from modules.compliance.usage_review import CLOSE, FILE, RECHECK, TAKEDOWN
+from modules.compliance.usage_review import CLOSE, ESCALATE, FILE, RECHECK, TAKEDOWN, VERIFY
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, draft, problem, read, target, use, write,
+    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, draft, problem, read, schemas, target, use, write,
 )
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_postgres_recovery import counts, lookup
 from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, facts, page, stopped
 from tests.modules.compliance.test_ux5_usage_review_http import (
-    BOTH, PLACEMENT, ROUTES, application, mounted, site,
+    BOTH, OUTSIDER, PLACEMENT, ROUTES, application, mounted, site,
 )
 from tests.modules.compliance.test_ux5_usage_review_postgres import cluster
 
@@ -540,3 +543,437 @@ def test_c_e02_missing_training_or_approval_keeps_the_new_rules_unapplied(desk):
         (ACTIVATE, supplied, confirmed, SUPERVISOR, active, activated),
     ):
         original(desk, operation, TENANT, before["version"] - 1, body, actor, saved, key)
+
+
+# ---- Terms that travel with one revision ------------------------------------
+
+NOW = datetime.now(timezone.utc)
+
+
+def stamp(at):
+    return at.isoformat().replace("+00:00", "Z")
+
+
+def submitted(desk, **terms):
+    view, _ = commit(desk, "/materials", material(desk, **terms), MARKETING, None, status=201)
+    [row] = view["versions"]
+    return submit(desk, view, row), row
+
+
+def claim(text, basis, source):
+    return {"text": text, "kind": "performance", "performance_basis": basis, "source_ref": source, "data_as_of": "2026-11-30"}
+
+
+def test_a_pool_result_cannot_come_back_as_the_customers_own(desk):
+    pool = claim("合成 pool 年化報酬", "pool", "research:synthetic-pool")
+    refuse(desk, "/materials", material(desk, claims=[{**pool, "performance_basis": None}]), MARKETING, None,
+           422, "COMPLIANCE_CLAIM_BASIS_INVALID")
+    view, row = submitted(desk, claims=[pool, claim("合成無來源績效", "model", None)], disclosure="合成揭露")
+    path = f"/materials/{view['id']}"
+    assert view["claim_gaps"] == [{"claim_index": 1, "code": "source_missing"}]
+    refuse(desk, path + "/decisions", ruling(desk, row, "approve", "合成核准"), REVIEWER, 2, 409, "COMPLIANCE_CLAIM_UNSUPPORTED")
+    finding = {"claim_index": 1, "location": "第 2 段", "category": "missing_evidence", "comment": "合成修正要求"}
+    refuse(desk, path + "/decisions", {**ruling(desk, row, "return", "合成退修"), "findings": [{**finding, "claim_index": 2}]},
+           REVIEWER, 2, 422, "COMPLIANCE_FINDING_CLAIM_NOT_FOUND")
+    view, _ = commit(desk, path + "/decisions", {**ruling(desk, row, "return", "合成退修"), "findings": [finding]}, REVIEWER, 2)
+    assert view["versions"][0]["decisions"][0]["findings"] == [finding]
+
+    renamed = {**pool, "performance_basis": "customer_actual"}
+    view, _ = commit(desk, path + "/versions", material(desk, claims=[renamed]), MARKETING, 3, status=201)
+    second = view["versions"][1]
+    view = submit(desk, view, second)
+    assert view["claim_gaps"] == [{"claim_index": 0, "code": "performance_basis_changed"}]
+    refuse(desk, path + "/decisions", ruling(desk, second, "approve", "合成核准"), REVIEWER, 5, 409, "COMPLIANCE_CLAIM_UNSUPPORTED")
+    assert view["effective_revision"] is None and view["versions"][0]["claims"][0] == pool
+
+
+def test_an_expired_approval_covers_no_new_use_and_is_not_inherited(desk, monkeypatch):
+    period = {"valid_from": stamp(NOW - timedelta(days=1)), "valid_until": stamp(NOW + timedelta(days=30))}
+    refuse(desk, "/materials", material(desk, valid_from=period["valid_until"], valid_until=period["valid_from"]), MARKETING,
+           None, 422, "COMPLIANCE_VALIDITY_PERIOD_INVALID")
+    refuse(desk, "/materials", material(desk, valid_from=period["valid_from"]), MARKETING, None,
+           422, "COMPLIANCE_VALIDITY_PERIOD_INVALID")
+    view, row = submitted(desk, **period)
+    view = approve(desk, view, row)
+    path = f"/materials/{view['id']}"
+    assert view["approval_period"] == "in_period"
+    view, _ = usage(desk, view, row, placement_ref="within-period")
+
+    later = NOW + timedelta(days=31)
+    monkeypatch.setattr(service, "utc_now", lambda: later)
+    shown = read(desk.client, path).json()
+    assert shown["approval_period"] == "expired" and USE not in shown["allowed_actions"] and shown["uses"] == view["uses"]
+    [listed] = [item for item in read(desk.client, "/materials").json()["items"] if item["id"] == view["id"]]
+    assert listed["approval_period"] == "expired"
+    refuse_late(desk, path, row, view["version"])
+    # Asking again with the same dates cannot extend anything. New dates need their own approval.
+    view, _ = commit(desk, path + "/versions", material(desk, **period), MARKETING, view["version"], status=201)
+    view = submit(desk, view, view["versions"][1])
+    refuse(desk, path + "/decisions", ruling(desk, view["versions"][1], "approve", "合成延用"), REVIEWER,
+           view["version"], 409, "COMPLIANCE_APPROVAL_EXPIRED")
+    # A revision without dates reports that. No default period is assumed for it.
+    undeclared, first = submitted(desk)
+    assert approve(desk, undeclared, first)["approval_period"] == "undeclared"
+
+
+def refuse_late(desk, path, row, version):
+    # The channel is asked once, because a page still live after expiry would be a deviation.
+    problem(write(desk.client, path + "/uses", use(desk.client, row), version=version), 409, "COMPLIANCE_APPROVAL_EXPIRED")
+    assert read(desk.client, path).json()["version"] == version
+
+
+def test_an_event_keeps_qualified_speakers_and_only_real_consent(desk, monkeypatch):
+    view = desk.approved()
+    path, row = f"/materials/{view['id']}", view["versions"][0]
+    later = datetime.now(timezone.utc) + timedelta(hours=3)
+    monkeypatch.setattr(service, "utc_now", lambda: later)
+    held = {"held_at": stamp(later - timedelta(hours=2)), "ended_at": stamp(later - timedelta(hours=1)), "attendees": 40,
+            "speakers": [{"name": "合成講者", "qualification_ref": "synthetic-qualification", "qualification_valid_until": None}],
+            "consent_refs": ["contact-a", "contact-b"],
+            "consent_evidence_asset_id": asset(desk.client, f"合成同意 {uuid4()}")["asset_id"]}
+    expired = [{**held["speakers"][0], "qualification_valid_until": "2020-01-01"}]
+    for change, status, code in (
+        ({"speakers": expired}, 409, "COMPLIANCE_SPEAKER_NOT_QUALIFIED"),
+        ({"ended_at": stamp(later - timedelta(hours=3))}, 422, "COMPLIANCE_ACTIVITY_TIME_INVALID"),
+        ({"held_at": stamp(later - timedelta(days=2))}, 409, "COMPLIANCE_ACTIVITY_OUTSIDE_APPROVAL"),
+        ({"attendees": 1}, 422, "COMPLIANCE_CONSENT_COUNT_INVALID"),
+        ({"consent_evidence_asset_id": None}, 422, "COMPLIANCE_CONSENT_EVIDENCE_REQUIRED"),
+    ):
+        refuse(desk, path + "/uses", use(desk.client, row, activity={**held, **change}), MARKETING, 3, status, code)
+
+    view, _ = usage(desk, view, row, placement_ref="event-1", activity=held, cost_twd_cents=900, opportunities=0, conversions=0)
+    again = {**held, "consent_refs": ["contact-b", "contact-c"],
+             "consent_evidence_asset_id": asset(desk.client, f"合成同意 {uuid4()}")["asset_id"]}
+    view, _ = usage(desk, view, row, placement_ref="event-2", activity=again, cost_twd_cents=300, opportunities=0, conversions=0)
+    [total] = view["metrics_by_source"]
+    # Eighty people attended, three agreed to be contacted, and none of them is an opportunity yet.
+    assert (total["consented_contacts"], total["cost_per_consented_contact_twd_cents"], total["opportunities"]) == (3, 400, 0)
+    assert view["uses"][0]["consent_evidence"]["asset_id"] == held["consent_evidence_asset_id"]
+
+
+def test_an_event_without_its_speakers_is_recorded_but_not_confirmed(desk, monkeypatch):
+    view, row = submitted(desk, purpose="event", channel="event")
+    view = approve(desk, view, row)
+    path = f"/materials/{view['id']}"
+    later = datetime.now(timezone.utc) + timedelta(hours=3)
+    for module in (service, usage_review):
+        monkeypatch.setattr(module, "utc_now", lambda: later)
+    held = {"held_at": stamp(later - timedelta(hours=2)), "ended_at": stamp(later - timedelta(hours=1)), "attendees": 0,
+            "speakers": [{"name": "合成講者", "qualification_ref": "synthetic-qualification", "qualification_valid_until": None}],
+            "consent_refs": [], "consent_evidence_asset_id": None}
+    desk.publish(view, page(placement=PLACEMENT, channel="event", purpose="event"))
+    for extra in ({}, {"activity": held}):
+        view, _ = usage(desk, view, row, **extra)
+    review = desk.review(view["id"])
+    for item in review["uses"]:
+        filing = {"subject_id": item["id"], "requirement": "not_required", "basis": "合成逐案判斷", "receipt_asset_id": None}
+        review, _ = commit(desk, path + "/usage-review/filings", filing, REVIEWER, review["version"])
+
+    def confirmation(item):
+        return {"use_id": item["id"], "reason": "合成確認",
+                "evidence_asset_id": asset(desk.client, f"合成確認 {uuid4()}", REVIEWER)["asset_id"]}
+
+    bare, full = review["uses"]
+    assert (bare["content_status"], full["content_status"]) == ("matched", "matched")
+    offered = read(desk.client, path + "/usage-review", REVIEWER).json()["allowed_actions"]
+    assert [item["subject_id"] for item in offered if item["action"] == usage_review.CONFIRM] == [full["id"]]
+    refuse(desk, path + "/usage-review/confirmations", confirmation(bare), REVIEWER, review["version"],
+           409, "COMPLIANCE_ACTIVITY_EVIDENCE_MISSING")
+    review, _ = commit(desk, path + "/usage-review/confirmations", confirmation(full), REVIEWER, review["version"])
+    assert [item["confirmation"] is None for item in review["uses"]] == [True, False]
+
+
+def test_a_page_still_live_after_expiry_becomes_tracked_work(desk, monkeypatch):
+    view, row = submitted(desk, valid_from=stamp(NOW - timedelta(days=1)), valid_until=stamp(NOW + timedelta(days=1)))
+    view = approve(desk, view, row)
+    view, _ = usage(desk, view, row)
+    used_id = view["uses"][0]["id"]
+    # Two days later the channel still shows the approved text.
+    monkeypatch.setattr(usage_review, "utc_now", lambda: NOW + timedelta(days=3))
+    desk.publish(view, page(placement=PLACEMENT, age=-timedelta(days=2)))
+    review, _ = commit(desk, f"/materials/{view['id']}/usage-review/use-checks", {"use_id": used_id}, MARKETING, view["version"])
+    [case] = review["deviations"]
+    assert case["use"]["id"] == used_id and case["targets"][0]["differences"] == ["period"] and review["new_use_blocked"]
+
+
+SOURCE = {"type": "product_decision", "ref": "decision-synthetic"}
+IMPACTS = [{"area": area, "affected": area == "contract", "reference": "UC-18", "detail": "合成逐項判斷"}
+           for area in ("policy", "contract", "disclosure", "permission", "rule", "training")]
+
+
+def test_a_change_that_does_not_apply_keeps_its_reason_and_the_version_in_force(desk):
+    board = enacted(desk, ("contract",))
+    [first] = versions(board)
+    body = {**policy(desk, "contract", transition=None), "applies": False}
+    refuse(desk, "/policies/versions", body, REVIEWER, board["version"], 422, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
+    board, _ = propose(desk, board, {**body, "change_source": SOURCE})
+    assert board["open_items"] == []
+    board = judged(desk, board, "contract", "approve", "合成確認不適用")[0]
+    kept, ruled = versions(board)
+    assert kept == first and (ruled["state"], ruled["effective_at"], ruled["applicability"]) == (
+        "not_applicable", None, body["applicability"])
+    assert ruled["change_source"] == SOURCE and ruled["decision"]["reason"] == "合成確認不適用"
+
+
+def test_named_impacts_and_the_effective_date_both_hold_a_version_back(desk, monkeypatch):
+    start = NOW + timedelta(days=10)
+    body = {**policy(desk, "contract"), "change_source": SOURCE, "effective_from": stamp(start)}
+    board, _ = propose(desk, board_of(desk), {**body, "impacts": IMPACTS[:-1]})
+    assert [(item["code"], item["responsible_role"]) for item in board["open_items"]] == [
+        ("impact:training", "contract_supervisor"), ("effective_from", "compliance_supervisor")]
+    row = versions(board)[0]
+    refuse(desk, "/policies/decisions", ruling(desk, row, "approve", "合成核定", SUPERVISOR, service_scope=SCOPE, document="contract"),
+           SUPERVISOR, board["version"], 409, "COMPLIANCE_POLICY_IMPACT_INCOMPLETE")
+    board = judged(desk, board, "contract", "return")[0]
+    board, _ = propose(desk, board, {**body, "impacts": IMPACTS})
+    board = judged(desk, board, "contract", "approve")[0]
+    waiting = versions(board)[1]
+    assert waiting["state"] == "pending_effective" and [item["code"] for item in board["open_items"]] == ["effective_from"]
+    confirm = {"service_scope": SCOPE, "document": "contract", **target(waiting), "reason": "合成生效查核",
+               "evidence_asset_id": asset(desk.client, f"合成生效查核 {uuid4()}", SUPERVISOR)["asset_id"]}
+    refuse(desk, "/policies/activations", confirm, SUPERVISOR, board["version"], 409, "COMPLIANCE_POLICY_NOT_YET_DUE")
+    monkeypatch.setattr(service, "utc_now", lambda: start)
+    board, _ = commit(desk, "/policies/activations", confirm, SUPERVISOR, board["version"])
+    assert versions(board)[1]["state"] == "approved" and board["open_items"] == []
+
+
+@pytest.mark.parametrize("document,allowed", [("contract", True), ("disclosure", False)])
+def test_a_responsible_role_prepares_only_its_own_document(desk, schemas, document, allowed):
+    owner = "contract-supervisor"
+    board = checked(read(desk.client, "/policies", owner), 200, schemas, "CompliancePolicyBoard")
+    assert board["owned_documents"] == ["contract"]
+    body = policy(desk, document, actor=owner)
+    if allowed:
+        board, _ = propose(desk, board, body, owner)
+        assert versions(board, document)[0]["state"] == "submitted"
+    else:
+        refuse(desk, "/policies/versions", body, owner, 1, 403, "COMPLIANCE_POLICY_DOCUMENT_ROLE_REQUIRED", denied=1)
+    problem(read(desk.client, "/materials", owner), 403, "AUTHORIZATION_DENIED")
+
+
+# ---- UC-18-B E02: withdrawing an approval that is still in use ---------------
+
+POST, MAIL = "synthetic-post", "synthetic-mail"
+PATHS = {**ROUTES, VERIFY: "/usage-review/takedown-verifications", ESCALATE: "/usage-review/escalations"}
+
+
+def used(site, view, place, *pages, actor=MARKETING):
+    row = view["versions"][view["effective_revision"] - 1]
+    site.publish(view, *pages)
+    site.source.pages[place] = site.source.pages.pop(PLACEMENT)
+    return commit(site, f"/materials/{view['id']}/uses", use(site.client, row, placement_ref=place), actor,
+                  view["version"], status=201)[0]
+
+
+def withdraw(site, view, actor=SUPERVISOR):
+    row = view["versions"][view["effective_revision"] - 1]
+    body = ruling(site, row, "withdraw", "合成撤回原因", actor)
+    saved, key = commit(site, f"/materials/{view['id']}/decisions", body, actor, view["version"])
+    return saved, (view["version"], body, actor, saved, key)
+
+
+def live(site):
+    """One page the channel confirmed and one use without any read-back. Neither is known to be gone."""
+    view = site.approved()
+    view = used(site, view, "home-banner", page(placement="home-banner"))
+    return used(site, view, POST)
+
+
+def step(site, name, review, body, actor):
+    saved, key = commit(site, f"/materials/{review['material_id']}{PATHS[name]}", body, actor, review["version"])
+    assert facts(saved) == site.review(review["material_id"])
+    return facts(saved), (review["version"], body, actor, saved, key)
+
+
+def places(case):
+    return {item["placement_ref"]: item for item in case["targets"]}
+
+
+def statuses(case):
+    return {place: item["status"] for place, item in places(case).items()}
+
+
+def test_withdrawing_lists_every_live_placement_without_claiming_it_stopped(site, schemas):
+    view = live(site)
+    before = site.review(view["id"])
+    row = view["versions"][0]
+    withdrawn, sent = withdraw(site, view)
+    assert withdrawn["effective_revision"] is None and withdrawn["versions"][0]["state"] == "withdrawn"
+    assert withdrawn["uses"] == view["uses"] and withdrawn["metrics_by_source"] == view["metrics_by_source"]
+
+    shown = checked(read(site.client, f"/materials/{view['id']}/usage-review", SUPERVISOR), 200, schemas,
+                    "ComplianceUsageReview")
+    [case] = shown["deviations"]
+    assert (case["kind"], case["state"], case["use"], case["closure"]) == ("withdrawal", "open", None, None)
+    assert case["withdrawal"] == withdrawn["versions"][0]["decisions"][1]
+    assert target(case["approval"]) == target(row) and case["opened_at"] == case["withdrawal"]["at"]
+    assert statuses(case) == {"home-banner": "pending", POST: "pending"}
+    assert case["takedown_summary"]["stopped"] == case["takedown_summary"]["unknown"] == []
+    for item, entry in zip(case["targets"], before["uses"]):
+        assert (item["use_ids"], item["revisions"], item["takedown"]) == ([entry["id"]], [1], None)
+        assert item["differences"] == ["approval_withdrawn"]
+    # The withdrawal asked no channel anything, and the earlier facts are as they were.
+    assert site.source.lookups == [] and shown["uses"] == before["uses"] and shown["new_use_blocked"]
+
+    # A replay is the same withdrawal. It opens no second case.
+    version, body, actor, saved, key = sent
+    with effects(site, 0):
+        again = write(site.client, f"/materials/{view['id']}/decisions", body, actor, version=version, key=key)
+    assert again.json() == saved and again.headers["Idempotency-Replayed"] == "true"
+    assert site.review(view["id"]) == facts(shown)
+    original(site, DECIDE, view["id"], *sent)
+    refuse(site, f"/materials/{view['id']}/uses", use(site.client, row), MARKETING, withdrawn["version"],
+           409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+
+
+def test_each_channel_answers_for_itself_and_an_unknown_one_is_checked_by_hand(site):
+    view, _ = withdraw(site, live(site))
+    path, review = "/materials/" + view["id"], site.review(view["id"])
+    [opened] = review["deviations"]
+    ids = {place: {"case_id": opened["id"], "target_id": item["id"]} for place, item in places(opened).items()}
+    receipts = []
+
+    def run(name, body, actor):
+        nonlocal review
+        review, sent = step(site, name, review, body, actor)
+        receipts.append((name, sent))
+        return review["deviations"][0]
+
+    def closing():
+        return {"case_id": opened["id"], "reason": "合成複驗結論",
+                "evidence_asset_id": asset(site.client, f"合成複驗 {uuid4()}", REVIEWER)["asset_id"]}
+
+    refuse(site, path + PATHS[RECHECK], ids[POST], SUPERVISOR, review["version"], 409, "COMPLIANCE_TAKEDOWN_NOT_REQUESTED")
+    case = run(TAKEDOWN, {**ids["home-banner"], "reason": "合成逐通路撤回"}, SUPERVISOR)
+    # Asking is not stopping, and asking one channel says nothing about the other.
+    assert statuses(case) == {"home-banner": "unknown", POST: "pending"}
+    case = run(TAKEDOWN, {**ids[POST], "reason": "合成逐通路撤回"}, SUPERVISOR)
+    requested = {place: item["takedown"]["request_id"] for place, item in places(case).items()}
+    site.source.results["home-banner"] = stopped()
+    case = run(RECHECK, ids["home-banner"], SUPERVISOR)
+    case = run(RECHECK, ids[POST], MARKETING)
+    assert statuses(case) == {"home-banner": "stopped", POST: "unknown"}
+    refuse(site, path + PATHS[TAKEDOWN], {**ids[POST], "reason": "合成重送"}, SUPERVISOR, review["version"],
+           409, "COMPLIANCE_TAKEDOWN_ALREADY_REQUESTED")
+    refuse(site, path + PATHS[CLOSE], closing(), REVIEWER, review["version"], 409, "COMPLIANCE_TAKEDOWN_INCOMPLETE")
+
+    # An outage is not an answer. The same request is asked about again afterwards.
+    site.source.results[POST] = RuntimeError("synthetic outage")
+    with effects(site, 0):
+        problem(site.send(RECHECK, view["id"], ids[POST], SUPERVISOR, review["version"]),
+                503, "COMPLIANCE_USAGE_SOURCE_UNAVAILABLE")
+    site.source.results[POST] = stopped(outcome="unknown", stopped_at=None)
+    case = run(RECHECK, ids[POST], SUPERVISOR)
+    assert [item["outcome"] for item in places(case)[POST]["takedown"]["lookups"]] == ["unknown", "unknown"]
+    assert [item["request_id"] for item in site.source.lookups] == [requested["home-banner"], *[requested[POST]] * 3]
+
+    case = run(ESCALATE, {"case_id": opened["id"], "reason": "合成回執不足"}, REVIEWER)
+    assert case["state"] == "open" and case["escalation"]["incident_ref"] is None
+    # The person who asked for the stop cannot also vouch for it.
+    proof = {**ids[POST], "stopped_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+             "reason": "合成人工核驗", "evidence_asset_id": asset(site.client, f"合成核驗 {uuid4()}", REVIEWER)["asset_id"]}
+    refuse(site, path + PATHS[VERIFY], proof, SUPERVISOR, review["version"],
+           403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED", denied=1)
+    early = (datetime.fromisoformat(places(case)[POST]["last_observed_at"]) - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    refuse(site, path + PATHS[VERIFY], {**proof, "stopped_at": early}, REVIEWER, review["version"],
+           422, "COMPLIANCE_TAKEDOWN_TIME_INVALID")
+    case = run(VERIFY, proof, REVIEWER)
+    receipt = places(case)[POST]["takedown"]["receipt"]
+    assert statuses(case) == {"home-banner": "stopped", POST: "stopped"}
+    assert receipt["evidence"]["asset_id"] == proof["evidence_asset_id"] and receipt["verified_by"]
+    assert len(places(case)[POST]["takedown"]["lookups"]) == 2
+
+    refuse(site, path + PATHS[CLOSE], closing(), BOTH, review["version"], 409, "COMPLIANCE_FILING_INCOMPLETE")
+    case = run(FILE, {"subject_id": opened["id"], "requirement": "not_required", "basis": "合成申報判斷",
+                      "receipt_asset_id": None}, REVIEWER)
+    refuse(site, path + PATHS[CLOSE], closing(), REVIEWER, review["version"],
+           403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED", denied=1)
+    case = run(CLOSE, closing(), BOTH)
+    assert case["state"] == "closed" and not review["new_use_blocked"]
+    for key in ("id", "opened_at", "withdrawal", "approval"):
+        assert case[key] == opened[key]
+    # Every command can still be found by its own key after the case closed.
+    for name, sent in receipts:
+        original(site, name, view["id"], *sent)
+
+
+def test_stopped_and_already_tracked_placements_are_not_asked_again(site):
+    unused = site.approved()
+    withdrawn, _ = withdraw(site, unused)
+    review = site.review(unused["id"])
+    assert review["deviations"] == [] and not review["new_use_blocked"] and withdrawn["effective_revision"] is None
+
+    # The rewritten page is stopped and closed. The other placement carried on.
+    view, review = site.deviate()
+    site.step(CLOSE, site.take_down(review), REVIEWER)
+    view = read(site.client, "/materials/" + view["id"]).json()
+    view = used(site, view, MAIL, page(placement=MAIL))
+    closed = site.review(view["id"])["deviations"]
+    view, _ = withdraw(site, view)
+    first, second = site.review(view["id"])["deviations"]
+    assert [first] == closed and list(places(second)) == [MAIL]
+
+    # An open case keeps its own request. The withdrawal adds only what nobody follows yet.
+    view = used(site, site.approved(), MAIL, page(placement=MAIL))
+    row = view["versions"][0]
+    site.publish(view, page(placement=PLACEMENT, content=REWRITTEN))
+    view, _ = commit(site, f"/materials/{view['id']}/uses", use(site.client, row), MARKETING, view["version"], status=201)
+    view, _ = withdraw(site, view)
+    deviation, withdrawal = site.review(view["id"])["deviations"]
+    assert (deviation["kind"], list(places(deviation))) == ("deviation", [PLACEMENT])
+    assert (withdrawal["kind"], list(places(withdrawal))) == ("withdrawal", [MAIL])
+
+
+def test_a_later_approval_also_answers_for_pages_of_the_version_it_replaced(site):
+    view = used(site, site.approved(), "home-banner", page(placement="home-banner"))
+    path = "/materials/" + view["id"]
+    view, _ = commit(site, path + "/versions", material(site, "合成第二版"), MARKETING, view["version"], status=201)
+    second = view["versions"][1]
+    view = approve(site, submit(site, view, second), second)
+    view = used(site, view, "home-banner", page(placement="home-banner", content="合成第二版"))
+    view = used(site, view, MAIL, page(placement=MAIL, content="合成第二版"))
+    refuse(site, path + "/decisions", ruling(site, view["versions"][0], "withdraw", "合成舊版撤回", SUPERVISOR), SUPERVISOR,
+           view["version"], 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+    view, _ = withdraw(site, view)
+    [case] = site.review(view["id"])["deviations"]
+    assert {place: item["revisions"] for place, item in places(case).items()} == {"home-banner": [1, 2], MAIL: [2]}
+
+    # A corrected version can be approved meanwhile, but reaches no channel until the stop is finished.
+    view, _ = commit(site, path + "/versions", material(site, "合成第三版"), MARKETING, view["version"], status=201)
+    third = view["versions"][2]
+    view = approve(site, submit(site, view, third), third)
+    assert USE not in view["allowed_actions"]
+    refuse(site, path + "/uses", use(site.client, third), MARKETING, view["version"], 409, "COMPLIANCE_USAGE_DEVIATION_OPEN")
+
+
+def test_stale_versions_and_people_without_the_role_change_nothing(site):
+    view = live(site)
+    path, row = "/materials/" + view["id"], view["versions"][0]
+    decision = ruling(site, row, "withdraw", "合成越權撤回", SUPERVISOR)
+    for actor in (MARKETING, AUDITOR):
+        refuse(site, path + "/decisions", decision, actor, view["version"], 403, "AUTHORIZATION_DENIED")
+    refuse(site, path + "/decisions", decision, REVIEWER, view["version"], 403, "AUTHORIZATION_DENIED", denied=1)
+    refuse(site, path + "/decisions", decision, SUPERVISOR, view["version"] - 1, 412, "STALE_AGGREGATE_VERSION")
+    assert site.review(view["id"])["deviations"] == []
+
+    view, _ = withdraw(site, view)
+    review = site.review(view["id"])
+    [case] = review["deviations"]
+    order = {"case_id": case["id"], "target_id": case["targets"][0]["id"], "reason": "合成逐通路撤回"}
+    refuse(site, path + PATHS[TAKEDOWN], order, AUDITOR, review["version"], 403, "AUTHORIZATION_DENIED")
+    refuse(site, path + PATHS[TAKEDOWN], order, OUTSIDER, review["version"], 404, "COMPLIANCE_MATERIAL_NOT_FOUND")
+    refuse(site, path + PATHS[TAKEDOWN], order, SUPERVISOR, review["version"] - 1, 412, "STALE_AGGREGATE_VERSION")
+    assert site.review(view["id"]) == review
+    assert site.offered(view["id"], AUDITOR) == set()
+    assert site.offered(view["id"], MARKETING) == {TAKEDOWN}
+    assert {TAKEDOWN, FILE} <= site.offered(view["id"], REVIEWER) and CLOSE not in site.offered(view["id"], REVIEWER)
+
+    # Two people asked from the same version. The later one must read again and finds the first request.
+    review, sent = step(site, TAKEDOWN, review, order, SUPERVISOR)
+    refuse(site, path + PATHS[TAKEDOWN], {**order, "reason": "合成同時送出"}, MARKETING, review["version"] - 1,
+           412, "STALE_AGGREGATE_VERSION")
+    refuse(site, path + PATHS[TAKEDOWN], {**order, "reason": "合成同時送出"}, MARKETING, review["version"],
+           409, "COMPLIANCE_TAKEDOWN_ALREADY_REQUESTED")
+    version, body, _actor, _saved, key = sent
+    proof = dict(operation=TAKEDOWN, aggregate_id=view["id"], expected_version=version, idempotency_key=key, payload=body)
+    assert lookup(site.client, proof, MARKETING) == {"kind": "unknown"}
