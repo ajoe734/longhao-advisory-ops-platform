@@ -1801,3 +1801,28 @@ def test_uc02_b_only_effective_plans_change_inherited_scope(harness):
     assert final["service_restriction"]["existing_services"] == "stop_new_advice"
     assert len([e for e in h.repository.snapshot().outbox.values()
                 if e.event_type == "portfolio.catalog_reassessment_required"]) == 2
+
+
+def test_uc02_a_quarantine_after_a_prelisting_pause_also_blocks_copy_approval(harness):
+    """A pause can precede the first approval. A draft cannot mask a late supplier receipt."""
+    h = harness
+    candidate = h.ingest(_snapshot(source_version=2)).json()
+    paused = h.review(candidate["id"], 1, SUPERVISOR, "pause").json()
+    h.clock.advance()
+    late = h.ingest(_snapshot(source_version=1)).json()
+    assert late["integrity_codes"] == ["source_version_stale"]
+    draft = h.revise_description(paused, {
+        "version": "copy", "text": "合成修字", "risk_disclosure_version": candidate["risk_disclosure_version"],
+    }).json()
+    assert h.review(draft["id"], 1, PRODUCT, "product_verified").status_code == 200
+    assert h.review(draft["id"], 2, RESEARCH, "research_verified").status_code == 200
+    recovery = next(c for c in h.resume_readiness(paused).json()["conditions"] if c["condition"] == "source_recovery")
+    assert recovery["reason"] == "latest_source_quarantined"
+    before = h.repository.snapshot()
+    refused = h.review(draft["id"], 3, COMPLIANCE, "compliance_approved")
+    assert (refused.status_code, refused.json().get("code")) == (409, "catalog_snapshot_quarantined")
+    assert h.repository.snapshot() == before
+    repaired = h.ingest(_snapshot(source_version=3, description_version="description-v2")).json()
+    assert repaired["listing_state"] == "pending_product"
+    assert h.review(draft["id"], 3, COMPLIANCE, "compliance_approved").json()["code"] == "catalog_source_changed"
+    assert h.approve_through_http(repaired)["snapshot_version"] == 3

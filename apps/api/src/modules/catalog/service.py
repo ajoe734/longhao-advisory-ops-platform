@@ -51,6 +51,7 @@ from .listing import (
     deciding_revision,
     latest_approval,
     listing_decision,
+    paused_holder,
     published_record,
     scheduled_after,
     source_change,
@@ -1018,13 +1019,8 @@ class PortfolioCatalogService:
         if record.state != "paused":
             raise ConflictError("portfolio listing is not paused", code="catalog_listing_not_paused")
         rows = self._lineage_records(state, record)
-        # The latest approval decides whether the model is listed, so its
-        # pause is the one to resolve. A model that was never approved is
-        # held by its newest paused revision.
-        holder = latest_approval(rows) or max(
-            (row for row in rows if row.state == "paused"), key=source_order,
-        )
-        if holder.id != record.id:
+        holder = paused_holder(rows)
+        if holder is None or holder.id != record.id:
             raise StaleVersionError("another revision now decides this listing", current_version=record.version)
         return record, rows
 
@@ -1034,7 +1030,7 @@ class PortfolioCatalogService:
     ) -> dict[str, Any]:
         usable = self._latest_usable(rows)
         return project_resume_readiness(
-            record, latest_approval(rows), usable, unresolved_quarantine(rows, record),
+            record, latest_approval(rows), usable, unresolved_quarantine(rows),
             project_service_impact(request, snapshot, now), source_order=source_order,
         )
 
@@ -1171,7 +1167,7 @@ class PortfolioCatalogService:
         """
         if not any(not row.integrity_codes for row in prior_records):
             return False
-        if unresolved_quarantine(prior_records, latest_approval(prior_records)):
+        if unresolved_quarantine(prior_records):
             return False
         current = cls._latest_usable(prior_records)
         return (current.state in PUBLIC_CATALOG_STATES or current.state in _PENDING_STATES) and (
@@ -1215,7 +1211,7 @@ class PortfolioCatalogService:
             actions = [action for action in actions if action not in _FORWARD_ACTIONS]
         if not blocker and record.state in {"pending_product", "pending_research", "paused"}:
             # A text draft may still be edited and checked, but cannot be approved.
-            blocker = unresolved_quarantine(rows, latest_approval(rows))
+            blocker = unresolved_quarantine(rows)
         if scheduled_after(rows, record, now) is not None:
             actions = [action for action in actions if action != "pause"]
         return record.to_staff_api(

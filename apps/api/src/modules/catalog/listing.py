@@ -40,6 +40,14 @@ def latest_approval(rows: Rows) -> PortfolioCatalogRecord | None:
     return next(iter(approvals(rows)), None)
 
 
+def paused_holder(rows: Rows) -> PortfolioCatalogRecord | None:
+    """The latest approval controls a pause. Before first listing use the newest paused case."""
+    approval = latest_approval(rows)
+    if approval:
+        return approval if approval.state == "paused" else None
+    return max((row for row in rows if row.state == "paused"), key=source_order, default=None)
+
+
 def is_scheduled(record: PortfolioCatalogRecord, now: datetime) -> bool:
     effective_at = record.effective_at()
     return record.state in PUBLIC_CATALOG_STATES and effective_at is not None and effective_at > now
@@ -130,7 +138,7 @@ def change_of(rows: Rows, record: PortfolioCatalogRecord) -> tuple[str | None, l
     return classification, fields
 
 
-def unresolved_quarantine(rows: Rows, holder: PortfolioCatalogRecord | None) -> PortfolioCatalogRecord | None:
+def unresolved_quarantine(rows: Rows) -> PortfolioCatalogRecord | None:
     """Only a source receipt can resolve a quarantine. Staff text is never a receipt."""
     receipts = [row for row in rows if row.description_revision == 1]
     latest = max(receipts, key=source_order)
@@ -139,7 +147,7 @@ def unresolved_quarantine(rows: Rows, holder: PortfolioCatalogRecord | None) -> 
     # Even an older fenced receipt needs investigation if it arrived after
     # the pause and the supplier has not sent a usable snapshot since.
     last = receipts[-1]
-    if last.integrity_codes and holder and holder.state == "paused":
+    if last.integrity_codes and (holder := paused_holder(rows)):
         pause = next((r for r in reversed(holder.reviews) if r.action == "pause"), None)
         if pause is None or last.received_at >= pause.decided_at:
             return last
@@ -152,9 +160,8 @@ def source_change(rows: Rows, record: PortfolioCatalogRecord) -> PortfolioCatalo
     A daily metrics receipt or newer supplier text does not. A material source
     change does, and so does a staff rewrite of the text under review.
     """
-    holder = latest_approval(rows)
     if record.state == "pending_compliance":
-        blocked = unresolved_quarantine(rows, holder)
+        blocked = unresolved_quarantine(rows)
         if blocked:
             return blocked
     newer = sorted(
@@ -165,7 +172,7 @@ def source_change(rows: Rows, record: PortfolioCatalogRecord) -> PortfolioCatalo
         return newer[0]
     # Review the repaired source itself, even when its risk and wording did
     # not change. A copy of the paused snapshot cannot stand in for it.
-    if holder and holder.state == "paused":
+    if newer and paused_holder(rows):
         replacement = next((row for row in newer if row.state != "snapshot_retained"), None)
         if replacement:
             return replacement
