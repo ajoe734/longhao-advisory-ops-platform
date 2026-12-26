@@ -30,14 +30,41 @@ function go(id: string) {
   entry?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
+function readScopes(form: FormData) {
+  return Array.from(form.keys()).filter((key) => /^type-\d+$/.test(key)).map((key) => ({
+    aggregate_type: field(form, key), aggregate_id: field(form, key.replace("type-", "id-")),
+  }));
+}
+
+function ScopeEditor({ initial = [] }: { initial?: Plan["scopes"] }) {
+  const [scopes, setScopes] = useState(() => initial.length ? initial.map((_, i) => i + 1) : [1]);
+  return <>
+    {scopes.map((scope) => <div className="audit-scope-row" key={scope}>
+      <Choice name={`type-${scope}`} label="來源主體類型" options={sources} defaultValue={initial[scope - 1]?.aggregate_type} />
+      <Input name={`id-${scope}`} label="來源主體 UUID" max={36} defaultValue={initial[scope - 1]?.aggregate_id} />
+      {scopes.length > 1 && <button type="button" onClick={() => setScopes((current) => current.filter((item) => item !== scope))}>移除此主體</button>}
+    </div>)}
+    {scopes.length < 30 && <button type="button" onClick={() => setScopes((current) => [...current, Math.max(initial.length, ...current) + 1])}>增加來源主體</button>}
+  </>;
+}
+
+function PlanScopeFields({ plan, reviewers }: { plan: Plan; reviewers: DirectoryActor[] }) {
+  return <>
+    <Input name="period_start" label="來源期間起日（UTC，含）" type="date" defaultValue={plan.period_start} />
+    <Input name="period_end" label="來源期間迄日（UTC，不含）" type="date" defaultValue={plan.period_end} />
+    <Choice name="reviewer" label="獨立內稽複查員" defaultValue={plan.reviewer_id}
+      options={{ [plan.reviewer_id]: plan.reviewer_id, ...Object.fromEntries(reviewers.map((row) => [row.id, row.label])) }} />
+    <ScopeEditor initial={plan.scopes} />
+  </>;
+}
+
 export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: DirectoryActor[]; onSave: (plan: Plan) => void }) {
-  const [scopes, setScopes] = useState([1]);
   return <Action scope="target" label="建立計畫並送核定" onSaved={onSave} submit={(data, intent) => {
     const payload: Record<string, unknown> = {
       kind: field(data, "kind"), title: field(data, "title"), objective: field(data, "objective"),
       period_start: field(data, "period_start"), period_end: field(data, "period_end"),
       reviewer_id: field(data, "reviewer"),
-      scopes: scopes.map((scope) => ({ aggregate_type: field(data, `type-${scope}`), aggregate_id: field(data, `id-${scope}`) })),
+      scopes: readScopes(data),
     };
     const supersedes = field(data, "supersedes_plan_id");
     const resourceImpact = field(data, "resource_impact");
@@ -51,12 +78,7 @@ export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: 
     <Input name="period_start" label="來源期間起日（UTC，含）" type="date" />
     <Input name="period_end" label="來源期間迄日（UTC，不含）" type="date" />
     <Choice name="reviewer" label="獨立內稽複查員" options={Object.fromEntries(reviewers.map((row) => [row.id, row.label]))} />
-    {scopes.map((scope) => <div className="audit-scope-row" key={scope}>
-      <Choice name={`type-${scope}`} label="來源主體類型" options={sources} />
-      <Input name={`id-${scope}`} label="來源主體 UUID" max={36} />
-      {scopes.length > 1 && <button type="button" onClick={() => setScopes((current) => current.filter((item) => item !== scope))}>移除此主體</button>}
-    </div>)}
-    {scopes.length < 30 && <button type="button" onClick={() => setScopes((current) => [...current, Math.max(...current) + 1])}>增加來源主體</button>}
+    <ScopeEditor />
     <Input name="supersedes_plan_id" label="關聯原計畫 UUID（變更／緊急版選填）" max={36} required={false} />
     <Note name="resource_impact" label="範圍與資源影響（變更／緊急版必填）" required={false} />
   </Action>;
@@ -315,11 +337,12 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
   </details>;
 }
 
-export function PlanDetail({ api, plan, owners, onSave, onCreated, onExtensionSaved }: {
+export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreated, onExtensionSaved }: {
   api: AuditApi;
   plan: Plan;
   owners: DirectoryActor[];
   onSave: (plan: Plan) => void;
+  reviewers?: DirectoryActor[];
   onCreated?: (plan: Plan) => void;
   onExtensionSaved?: (saved: FindingExtensions, historical: boolean) => void;
 }) {
@@ -418,13 +441,12 @@ export function PlanDetail({ api, plan, owners, onSave, onCreated, onExtensionSa
         submit={(form, intent) => api.patch<Plan>(base, {
           kind: field(form, "kind"), title: field(form, "title"), objective: field(form, "objective"),
           period_start: field(form, "period_start"), period_end: field(form, "period_end"),
-          reviewer_id: plan.reviewer_id, scopes: plan.scopes,
+          reviewer_id: field(form, "reviewer"), scopes: readScopes(form),
         }, intent, plan.version)}>
         <Choice name="kind" label="計畫類型" options={kinds} defaultValue={plan.kind} />
         <Input name="title" label="計畫名稱" defaultValue={plan.title} />
         <Note name="objective" label="查核目的" defaultValue={plan.objective} />
-        <Input name="period_start" label="來源期間起日（UTC，含）" type="date" defaultValue={plan.period_start} />
-        <Input name="period_end" label="來源期間迄日（UTC，不含）" type="date" defaultValue={plan.period_end} />
+        <PlanScopeFields key={plan.version} plan={plan} reviewers={reviewers} />
       </Action>}
       {can("sample_audit_evidence") && <>
         <SourceSelection key={plan.version} api={api} base={base} plan={plan} onSave={saveMatchingPlan} />
@@ -437,13 +459,18 @@ export function PlanDetail({ api, plan, owners, onSave, onCreated, onExtensionSa
       {!independentReviewer && ["fieldwork", "evidence_ready", "reported"].includes(plan.state) && <Action scope="target" label="建立變更／緊急版本"
         version={plan.version} onSaved={onCreated ?? onSave}
         submit={(form, intent) => {
-          const payload: Record<string, unknown> = { resource_impact: field(form, "resource_impact") };
+          const payload: Record<string, unknown> = {
+            resource_impact: field(form, "resource_impact"), scopes: readScopes(form),
+            period_start: field(form, "period_start"), period_end: field(form, "period_end"),
+            reviewer_id: field(form, "reviewer"),
+          };
           const nextTitle = field(form, "title");
           const nextObjective = field(form, "objective");
           if (nextTitle) payload.title = nextTitle;
           if (nextObjective) payload.objective = nextObjective;
           return api.post<Plan>(`${base}/amendments`, payload, intent, plan.version);
         }}>
+        <PlanScopeFields key={plan.version} plan={plan} reviewers={reviewers} />
         <Input name="title" label="新版本名稱（選填）" required={false} />
         <Note name="objective" label="新範圍或緊急查核目的（選填）" required={false} />
         <Note name="resource_impact" label="範圍與資源影響" />

@@ -217,9 +217,6 @@ class Transaction:
                    status=plan["state"], lead_id=plan["lead_id"], reviewer_id=plan["reviewer_id"],
                    period_start=plan["period_start"], period_end=plan["period_end"],
                    scope_sha256=plan["scope_sha256"], created_at=plan["created_at"], updated_at=plan["updated_at"])
-            for scope in plan["scopes"]:
-                insert(self.db, "internal_audit.scope", **parent, source_type=scope["aggregate_type"],
-                       subject_id=scope["aggregate_id"])
             return
         if action == "plan_revise":
             advanced = self.db.execute("""
@@ -230,11 +227,6 @@ class Transaction:
                   plan["scope_sha256"], self.tenant, pid, version - 1)).fetchone()
             if advanced != (version,):
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION")
-            for scope in plan["scopes"]:
-                self.db.execute("""
-                    INSERT INTO internal_audit.scope (tenant_id, plan_id, source_type, subject_id)
-                    VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
-                """, (self.tenant, pid, scope["aggregate_type"], scope["aggregate_id"]))
             return
         advanced = self.db.execute("""
             UPDATE internal_audit.plan SET status=%s WHERE tenant_id=%s AND id=%s AND version=%s RETURNING version
@@ -254,6 +246,11 @@ class Transaction:
         record_id = focus
         kind = action
         if action == "approve":
+            # Draft scopes live in immutable version snapshots. Only the approved
+            # revision can establish foreign-key targets for sample capture.
+            for scope in plan["scopes"]:
+                insert(self.db, "internal_audit.scope", **parent, source_type=scope["aggregate_type"],
+                       subject_id=scope["aggregate_id"])
             kind, document = "approval", plan["approval"]
             record_id, at = uuid5(pid, "approval"), document["at"]
         elif action == "seal":

@@ -203,7 +203,7 @@ function AuditSession({ api }: { api: AuditApi }) {
       </>}
     </section>
     {detailError ? <p role="alert">{detailError} <button type="button" onClick={() => select(selected)}>重新載入計畫</button></p> :
-      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan} onCreated={createdPlan}
+      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} reviewers={workspace.reviewers} onSave={savedPlan} onCreated={createdPlan}
         onExtensionSaved={(saved, historical) => savedExtension(saved, historical, true)} /> :
       selected && workspace && <p role="status">載入計畫中…</p>}
   </div>;
