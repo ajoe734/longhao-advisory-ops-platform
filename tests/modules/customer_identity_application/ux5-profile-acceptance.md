@@ -226,28 +226,68 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 
 ## 驗證
 
-下表是 `d255d794612768272014723445d137a3db9ae6a7` 的本機結果，已合併 `origin/dev` 的 `3bd10f83`，其後只改本文件。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。**這一版不是候選**：契約缺一個欄位，見下方說明，也還沒有 hosted CI 結果。
+下表是 `c75331db27cdb905ca6d7379186b173d4b6b8516` 的本機完整回歸結果，已合併 `origin/dev` 的 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`（其後僅本文件更新為交審版，無產品碼、契約或測試變更）。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動開發伺服器或瀏覽器。
+
+接手核對：確認無其他工作區或現役 worker 持有 `claude2/ux5-profile`，本機 `c75331db` 為 `origin/claude2/ux5-profile`（`9aab55b1`）與 `origin/dev`（`63967ad1`）之共同後代，完整保留原作者 Claude2 歷史；未修改任何 UX5-SUBSCRIPTION 持有之 M01 接線／測試或共用契約檔。`3217a3f8` 已補齊 `Customer360.specialist_handling` 並同步 `api/openapi.yaml`、`mocks/fixtures.json`，唯讀產生器一致性比對無差異。
 
 ```bash
+# 1. 唯讀公開庫檢查、契約產生器一致性與靜態驗證（前兩項於 git archive HEAD 暫存副本執行）
+python3 -B scripts/check_public_repository.py
+python3 -B api/build_contracts.py
+diff -ru "$TMP_EXPORT/api" api && diff -ru "$TMP_EXPORT/events" events && diff -ru "$TMP_EXPORT/mocks/fixtures.json" mocks/fixtures.json
+python3 -B scripts/validate_docs.py
+python3 -B scripts/validate_contracts.py
+python3 -B scripts/validate_sql.py
+PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 python3 -m longhao_platform.main --check
+git diff --check origin/dev..HEAD
+
+# 2. pytest 回歸
 export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
-python -m pytest -q -p no:cacheprovider tests/modules/customer_identity_application
-python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py qa/test_ux_v4_profile.py qa/test_ux_v4_aml.py
-python -m pytest -q -p no:cacheprovider tests/modules/aml_cft
+python3 -m pytest -q -p no:cacheprovider -rs -rx tests/modules/customer_identity_application
+python3 -m pytest -q -p no:cacheprovider -rs -rx tests/modules/aml_cft
+python3 -m pytest -q -p no:cacheprovider -rs -rx qa/test_ux_v5_profile.py qa/test_ux_v4_profile.py qa/test_ux_v4_aml.py
+python3 -m pytest -q -p no:cacheprovider -rs -rx qa
+
+# 3. TypeScript 與 Node 測試（未設 GITHUB_ACTIONS 或 PROFILE_SCREENSHOTS）
+npm run typecheck --prefix apps/admin
+npm run build --prefix apps/admin
 node --test apps/admin/tests/profile-review.test.mjs
 node --test tests/modules/customer_identity_application/ux5-*.test.mjs
+node --test apps/admin/tests/profile-layout.test.mjs
 ```
 
-| 範圍 | 通過 | 失敗 | 略過 |
-| --- | ---: | ---: | ---: |
-| M01 模組全套，含 PostgreSQL | 300 | 0 | 0 |
-| `qa` 的 v5 profile、v4 profile、v4 AML | 21 | 1 | 0 |
-| M04 AML 模組全套 | 178 | 0 | 0 |
-| `profile-review.test.mjs` | 23 | 0 | 0 |
-| M01 的 Node 案例 | 81 | 0 | 0 |
+| 檢查／範圍 | 退出碼 | 通過 | 失敗 | 略過 | 預期失敗 | 備註 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `check_public_repository.py`（乾淨匯出） | 0 | 2489 檔 | 0 | 0 | 0 | 針對性公開庫檢查；工作樹未追蹤的 `apps/admin/node_modules` symlink 不在匯出與 commit 內 |
+| `api/build_contracts.py` 一致性比對 | 0 | 529 schemas / 258 paths / 281 ops / 74 events / 281 fixtures | 0 | 0 | 0 | `api/`、`events/`、`mocks/fixtures.json` 與產生結果完全一致 |
+| `validate_docs.py` | 0 | 14 模組 / 281 ops / 241 驗收案例 / 182 trace rows | 0 | 0 | 0 | — |
+| `validate_contracts.py` | 0 | 513 正例 / 533 負例 | 0 | 0 | 0 | — |
+| `validate_sql.py` | 0 | 14 檔 / 2819 語句 | 0 | 0 | 0 | 僅語法檢查，不含執行期與 RLS |
+| `longhao_platform.main --check` | 0 | 14/14 模組載入 | 0 | 0 | 0 | `release_gate_passed: true`（synthetic） |
+| `git diff --check origin/dev..HEAD` | 0 | 通過 | 0 | 0 | 0 | — |
+| M01 模組全套，含 PostgreSQL | 0 | 304 | 0 | 0 | 0 | 含 `test_ux5_postgres_repository.py`；971.34s（1 warning） |
+| M04 AML 模組全套 | 0 | 201 | 0 | 0 | 0 | 909.09s（1 warning） |
+| `qa` 目標組合（v5 profile、v4 profile、v4 AML） | 0 | 22 | 0 | 0 | 0 | 含原失敗案例 `one_registration_from_transfer_problem_to_checked_profile`；84.18s |
+| `qa` 全套 | 0 | 451 | 0 | 0 | 0 | 3008.17s（1 warning） |
+| `npm run typecheck --prefix apps/admin` | 0 | 通過 | 0 | 0 | 0 | `tsc -b` |
+| `npm run build --prefix apps/admin` | 0 | 通過 | 0 | 0 | 0 | `tsc -b && vite build`（3.99s） |
+| `apps/admin/tests/profile-review.test.mjs` | 0 | 23 | 0 | 0 | 0 | 含 F1、F2 與本人驗證依據畫面回歸 |
+| `tests/modules/customer_identity_application/ux5-*.test.mjs` | 0 | 81 | 0 | 0 | 0 | — |
+| `apps/admin/tests/profile-layout.test.mjs` | 0 | 0 | 0 | 1 | 0 | `SKIP: needs hosted Chrome`（本 VM 禁開瀏覽器，未執行） |
 
-TypeScript 建置檢查、契約驗證、契約產生器一致性、文件與 SQL 語法檢查都通過。
+先前 `d255d794` 的唯一契約缺口（`Customer360.specialist_handling`）已於 `3217a3f8` 補齊並在本輪通過全部驗證。上述完整輸出保存於執行環境暫存紀錄 `/tmp/ux5-profile-verify/{01-parity-and-validators,02-pytest-suites,05-ts-and-node}.log`。本輪交審時 `origin/dev` 已另有無重疊提交（`befc8d46` `AGENTS.md`、`45780a12` `UX4-UAT-DEV-8` 工具與 `project/deliverables.json`），候選維持以 `63967ad1` 為同步基準，待獨審與 hosted CI 結果。
 
-**唯一的失敗是契約缺口**：`qa/test_ux_v5_profile.py` 的 `one_registration_from_transfer_problem_to_checked_profile`，360 回應多了契約沒有的 `specialist_handling`。`api/build_contracts.py` 的 `Customer360` 須新增這個布林欄位，再由產生器更新 `api/openapi.yaml` 與 `mocks/fixtures.json`。三檔目前由 UX5-SUBSCRIPTION 修改中，等它釋放後才寫入。寫入並重跑全部檢查之前不交審。
+## §0.7 交接證據對照
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| F1：S00.2 限制處理中 | `repository.py` `StoreState.specialist_handling`、`service.py` `get_customer_360`、`Customer360.tsx`、`api/build_contracts.py`、`api/openapi.yaml`、`mocks/fixtures.json`（`3217a3f8`） | `8bc15462` 無此欄位與提示 → `c75331db` 後端與畫面僅回中性布林旗標，不含敏感案情，契約一致 | M01 304/0/0、AML 201/0/0、`qa` 451/0/0、`profile-review.test.mjs` 23/0/0、`api/build_contracts.py` 一致（皆 exit 0，SHA `c75331db`） | 真實 1440×900 Edge 收證待新產品合併後由 UX5-PROFILE-DEV-14 重跑 |
+| F2：送出更正要求多跳草稿詢問、取消零寫入與草稿保留 | `LegendFlowRegistrationReceipt.tsx` `CorrectionForm.submit`、`RegistrationReview.tsx` `keep`、`viewState.ts` `KeepOpinion` | `8bc15462` 跳兩次視窗且按取消仍送出 → 影響確認恰好一次且不含內部註記；取消 0 寫入且草稿不變；被拒／失聯／未知保留勾選 | `profile-review.test.mjs` 23/0/0（exit 0，SHA `c75331db`）；詳見「合併後驗收退修對照（F1–F3）」 | 共用 `useDraft` 未改；真實 Edge 互動待 DEV-14 重跑 |
+| F3：S01.2 重複身分判定抽屜捲動與按鈕間距 | `styles.css` `.m01-drawer[open]`（`grid-auto-rows: max-content`）與 `.m01-panel > .work-actions ~ .work-actions`、`apps/admin/tests/profile-layout.test.mjs` | `8bc15462` Edge 截圖影響清單被壓扁且兩按鈕相疊 → CSS 已改並新增 Chrome 版面檢查 | 本機 `profile-layout.test.mjs` 0 通過 / 0 失敗 / 1 略過（exit 0，`needs hosted Chrome`，SHA `c75331db`） | **未驗**：本 VM 禁開瀏覽器，須由 hosted CI Chrome 與合併後 DEV-14 Windows Edge 截圖確認 |
+| 本人驗證依據修正 | `domain.py` `MergeCase.identity_evidence_required`、`repository.py` `StoreState.sign_up_proofs`、`service.py` `propose_customer_merge` / `decide_customer_merge`、`MergeReview.tsx` | `504b497e` 補件後誤將註冊證明當本人依據 → 僅採人員 `proposal` 紀錄，註冊證明回 `422 sign_up_proof_not_evidence`，同人自核回 `403` | M01 304/0/0（含 PG）、`qa` 目標 22/0/0、`profile-review.test.mjs` 23/0/0（皆 exit 0，SHA `c75331db`） | 合格驗證文件清單待法遵核定；跨檔案系統歸屬仍待核對 |
+| UC-01-A～D 差異表、N1–N4／N5 與第一輪 F1–F4、最新已核對版本承接界線、機械檢核與必要審查界線 | 本文件既有「第一輪／第二輪退修對照」「承接退回更正入口」「差異表」；未改 SUBSCRIPTION 持有切面 | 舊版多項退修均已保留回歸，未核對新版／雜湊不符／未結疑點均擋承接，現行必要人工審查保留 | M01 304/0/0、AML 201/0/0、`qa` 451/0/0、M01 Node 81/0/0、`typecheck` / `build` exit 0（SHA `c75331db`） | 完全例外審查未核定，不可視為免除；M02 承接退回接線由 UX5-SUBSCRIPTION 處理 |
+| `operational_acceptance_sha` | 不適用（驗收登錄鍵） | 未登錄 | 未呼叫 `record-acceptance` | **缺件**：待新候選獨審、CI 及合併後，以實際 merge SHA 驗收再登錄 |
+| `ux_v5_acceptance_report` | 不適用（驗收登錄鍵） | 未登錄 | 未呼叫 `record-acceptance` | **缺件**：待 DEV-14 工具完成後以新產品合併 SHA 重收 14 項瀏覽器證據並彙整同版回歸；產品與工具版本分記；舊 `8bc15462` 12/1/1 收據不得沿用 |
 
 ## 採用的假設
 
