@@ -541,9 +541,37 @@ def test_uc06_c_n01_gap_g5_return_requires_structured_issues_and_owner(platform)
     assert closed.status_code == 201, closed.text
     assert [row["id"] for row in closed.json()["resolved_issues"]] == [found[0]["id"]]
     assert [row["id"] for row in closed.json()["open_issues"]] == [found[1]["id"]]
+    # The same problem may return later in the same words. It is a new command, not a replay.
+    for number in range(2):
+        repeated = step(client, path, "return-to-source", {"issues": [
+            {"category": "source", "description": "來源時點不明", "responsible_role": "analyst"}]}, key=f"uc06-c-g5-again-{number}")
+        assert repeated.status_code == 201, repeated.text
     steps = [row.reason_code for row in world.modules["M06"].repository.snapshot().audit_events
              if row.action == "m06.record_research_step" and row.result == "succeeded"]
-    assert steps == ["responded", "issues_resolved"]
+    assert steps == ["responded", "issues_resolved", "returned", "returned"]
+
+
+def test_uc06_c_e02_the_assigned_analyst_can_end_the_research_and_nothing_goes_on(platform):
+    """M05 lets only a supervisor close a decision in research, so its state is shown and nothing is signed."""
+    client, world = platform
+    decision = decision_handoff(client)
+    instrument = decision["event"]["instrument"]["instrument_code"]
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+    v1 = upload(client, path, workspace(client, path), "分析師不採用的研究稿。", instrument=instrument).json()["versions"][0]
+    approve_both_reviews(client, path, v1, key_prefix="uc06-c-analyst")
+    ended = step(client, path, "not-adopt", {"reason": "不值得再補"})
+    assert ended.status_code == 201, ended.text
+    assert ended.json()["stage"] == "closed" and ended.json()["closure"]["decision_state"] == "awaiting_supervisor"
+    scoped = client.post(f"{path}/research-versions/{v1['id']}/publication-scope", headers={
+        **auth("analyst"), "If-Match": ended.headers["etag"], "Idempotency-Key": "uc06-c-analyst-scope"}, json=scope_payload("不應建立"))
+    assert scoped.status_code == 409
+    assert client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()["state"] == "handed_off"
+    record = client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor"))
+    declined = client.post(f"{API}/decision-cases/{decision['id']}/actions", json={"action": "decline", "reason": "研究不採用"}, headers={
+        **auth("research-supervisor"), "If-Match": record.headers["etag"], "Idempotency-Key": "uc06-c-analyst-decline"})
+    assert declined.status_code == 200, declined.text
+    assert workspace(client, path).json()["closure"]["decision_state"] == "stopped"
+    assert not world.modules["M08"].repository.snapshot().publications
 
 
 def test_uc06_c_e01_gap_g6_unrelated_upload_keeps_unresolved_issue_open(platform):

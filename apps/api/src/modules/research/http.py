@@ -18,7 +18,7 @@ from longhao_platform.types import PlatformError, Request as PlatformRequest, ut
 from .artifacts import metadata
 from .eligibility import ResearchEligibility
 from .service import ResearchWorkbench
-from .signing import CommonReadingAuthority, SigningView
+from .signing import CommonReadingAuthority, ReplacedPackageGuard, SigningView
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 InstrumentText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
@@ -243,6 +243,9 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
     if "M07" in world.modules:
         # What M07 signed about reading the body. M09 still checks each member itself.
         world.modules["M07"].services.setdefault("common_report_authority", CommonReadingAuthority(world))
+        publishing = world.service("M08", "service")
+        if publishing is not None:
+            publishing.report_bundles = ReplacedPackageGuard(world, publishing.report_bundles)
 
     def principal(request: Request):
         return runtime.authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))

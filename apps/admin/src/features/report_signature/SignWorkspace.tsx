@@ -282,6 +282,8 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       {sent ? <>
         <ActionError error={error} />
         <SigningOutcome api={api} reportVersionId={id} onChanged={() => { setOutcome(true); refresh(); }} onRetry={() => { setOutcome(false); reload(); }} />
+        {/* The exact package that was sent. Its button stays off. */}
+        <SignatureConfirmation state={view} signer={signer} onConfirmSign={() => undefined} onReload={reload} />
       </> : <>
         <section className="panel">
           <label>資格憑證 ID<input value={credentialId} disabled={pending || unknown || !!lostBatch} onChange={(event) => {
@@ -314,7 +316,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
 
 /** What became of every item of the batch just confirmed. */
 function BatchResult({ batch, current }: { batch: SigningBatch; current: string }) {
-  return <section className="m07-panel" aria-labelledby="batch-result-title">
+  return <section className="m07-outcome" aria-labelledby="batch-result-title">
     <h2 id="batch-result-title">本次批次（{batch.items.length} 件）</h2>
     <ul>{batch.items.map((row) => <li key={row.report_version_id}>
       {row.report_version_id === current ? row.title : <a href={`#/report-versions/${row.report_version_id}/sign`}>{row.title}</a>}

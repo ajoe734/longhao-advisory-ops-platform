@@ -481,7 +481,8 @@ def test_batch_and_original_query_survive_a_restart(pg):
 
     # The first is parked as unknown. The provider's answer is recorded once and lets its own evidence settle it.
     session = next(row for row in later.repository.snapshot().signature_requests.values() if row.report_version_id == first["id"])
-    later.repository.atomic(lambda state: setattr(state.signature_requests[TENANT, session.id], "manual_review_flagged_at", NOW))
+    later.service._flag_unknown_signature_request(later.signer, session.id, str(uuid4()), "synthetic_lost_answer")
+    assert later.repository.snapshot().signature_requests[TENANT, session.id].manual_review_flagged_at is not None
     later.provider.status = "verified"
     asked = restarted.query_original(later.signer, first["id"], idempotency_key="query-0001")
     assert asked.data["result"] == "established"

@@ -352,7 +352,7 @@ def test_uc07_c_n01_a_signed_package_publishes_once_after_the_decision_conflict_
     resent["payload_sha256"] = canonical_hash(resent)
     from longhao_platform.types import PlatformError
 
-    with pytest.raises(PlatformError, match="隔離"):
+    with pytest.raises(PlatformError, match="DECISION_HASH_CONFLICT"):
         inbox.ingest(desk.world.tenant_id, case.source.integration_actor_id, resent, "uc07-c-conflict", str(uuid4()))
 
     # Signed, but the advice has to wait. The page says why and who acts.
@@ -420,13 +420,15 @@ def test_uc07_c_e01_changed_content_needs_its_own_signature_and_the_old_basis_ne
     second = desk.freeze(path)
     assert second["signature_id"] is None and second["report_content_sha256"] != frozen["report_content_sha256"]
 
-    # The old store is repaired. The replaced package still stays stopped.
+    # The old store is repaired and its retry falls due. The replaced package still stays stopped.
     bundles._failures.clear()
+    desk.world.modules["M08"].repository.atomic(lambda state: [setattr(job, "next_attempt_at", None) for job in state.jobs.values()])
     for _ in range(3):
         desk.world.tick()
     assert desk.count() == (1, 1, 0)
     old = desk.outcome(frozen)
-    assert old["state"] == "superseded" and old["signature"]["evidence"] and old["reading"]["state"] != "readable"
+    assert old["signature"]["evidence"]["matches_report"] and old["reading"]["state"] == "blocked"
+    assert old["blocker"]["code"] == "package_replaced" and old["delivery"]["items"][0]["state"] == "waiting_basis"
     assert desk.answer(second, desk.sign(second).json()) == "accepted"
     assert desk.outcome(second)["reading"]["state"] == "readable" and desk.count() == (2, 2, 1)
 
@@ -525,7 +527,7 @@ def test_shared_reading_is_reviewed_signed_and_separate_from_who_receives_the_ad
     assert version.audience_policy["service_codes"] == ["SYNTHETIC_RESEARCH"]
     revoked = desk.post(f"/signatures/{version.signature_id}/revocation", {
         "reason_code": "synthetic_revocation", "evidence_asset_id": desk.world.register_asset("revocation").asset_id,
-        "effective_at": iso(utc_now())}, actor="compliance-supervisor", etag='"1"')
+        "effective_at": iso(utc_now()), "notify_recipients": False}, actor="compliance-supervisor", etag='"1"')
     assert revoked.status_code in {200, 201}, revoked.text
     assert authority.current(desk.world.tenant_id, frozen["id"]) is None
     assert desk.outcome(frozen)["signature"]["state"] == "revoked"
@@ -536,6 +538,68 @@ def test_a_report_without_shared_reading_grants_none(desk):
     assert desk.answer(frozen, desk.sign(frozen).json()) == "accepted"
     assert frozen["common_reading"] is None
     assert desk.world.service("M07", "common_report_authority").current(desk.world.tenant_id, frozen["id"]) is None
+
+
+def test_member_research_is_private_from_download_to_signature(desk):
+    from qa.test_ux_v4_decision import action, sample_case
+
+    client = desk.client
+    received = action(client, action(client, sample_case(client, "member"), "take"), "supplement")
+    decision = action(client, received, "assign_research", actor="research-supervisor",
+                      analyst_id=str(PERSONAS_BY_KEY["analyst"].id)).json()
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+    code = decision["event"]["instrument"]["instrument_code"]
+    draft = upload(client, path, workspace(client, path), "會員專屬合成研究。", instrument=code).json()["versions"][0]
+    scope = matches(workspace(client, path).json(), "ResearchWorkbench")["download_scope"]
+    assert {row["role"] for row in scope if row["name"].startswith("report-") or row["asset_id"] == draft["artifact"]["id"]} == {"member_private"}
+    assert workspace(client, path, "analyst-2").status_code == 404
+    assert client.get(f"{API}/report-versions/{draft['id']}/signing-package", headers=auth("analyst-signer")).status_code == 404
+
+    checked = desk.approve(path, draft)
+    shared = desk.scope(path, draft, checked, "會員專屬合成訊號", common_reading={"source_distribution_ref": "SYN-1"})
+    assert shared.status_code == 422 and shared.json()["code"] == "RESEARCH_COMMON_READING_PRIVATE"
+    scoped = desk.scope(path, draft, checked, "會員專屬合成訊號")
+    assert scoped.status_code == 201, scoped.text
+    desk.approve(path, scoped.json()["versions"][0])
+    frozen = desk.freeze(path)
+
+    # The signer reads the fixed version only. It is marked private, and another analyst learns nothing.
+    package = matches(desk.get(f"/report-versions/{frozen['id']}/signing-package"), "SigningPackage")
+    assert [row["role"] for row in package["attachments"] if row["published"]] == ["member_private"]
+    assert package["report_text"] == "會員專屬合成研究。" and package["blockers"] == []
+    for name in ("signing-package", "signing-outcome"):
+        assert client.get(f"{API}/report-versions/{frozen['id']}/{name}", headers=auth("analyst-2")).status_code == 404
+    assert client.get(f"{API}/report-versions/{draft['id']}", headers=auth("analyst-signer")).status_code == 404
+    request = desk.sign(frozen)
+    assert request.status_code == 202, request.text
+    assert desk.outcome(frozen)["signature"]["state"] == "waiting"
+
+
+def test_uc06_d_an_adopted_decision_version_is_compared_before_any_new_confirmation(desk):
+    from qa.test_ux_v4_decision import event_from
+    from qa.test_ux_v5_decision import SUPERVISOR, commit, confirm, handed_off, isolate, read, review_path
+
+    client, world = desk.client, desk.world
+    event = event_from(client, "model")
+    accepted, assigned = handed_off(client, world, event)
+    path, code = review_path(assigned), event["instrument"]["instrument_code"]
+    draft = upload(client, path, workspace(client, path), "依原決策寫成的合成研究。", instrument=code).json()["versions"][0]
+    desk.approve(path, draft)
+    assert workspace(client, path).json()["stage"] == "scope_required"
+
+    newer = {**event, "event_version": 2, "rationale": "來源更正後的理由（合成）"}
+    confirm(world, newer)
+    isolate(client, world, newer)
+    assert workspace(client, path).json()["stage"] == "source_changed"
+    commit(client, world, read(client, accepted["decision_case_id"], SUPERVISOR), "adopt_version", SUPERVISOR, reason="來源確認新版")
+
+    value = matches(workspace(client, path).json(), "ResearchWorkbench")
+    assert value["stage"] == "source_changed" and value["allowed_publication_scope"] is False
+    fields = {row["field"]: (row["before"], row["after"]) for row in value["source_changes"]["fields"]}
+    assert value["source_changes"]["kind"] == "decision" and fields["rationale"] == (event["rationale"], newer["rationale"])
+    second = upload(client, path, workspace(client, path), "依新版決策重寫的合成研究。", base=draft["id"])
+    assert second.status_code == 201, second.text
+    assert second.json()["source_changes"] is None and second.json()["stage"] == "review_required"
 
 
 # ---- the second review follows the policy --------------------------------------

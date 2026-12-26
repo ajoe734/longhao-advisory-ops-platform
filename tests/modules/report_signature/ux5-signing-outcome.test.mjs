@@ -251,8 +251,9 @@ test("S07.2 unknown keeps the three facts apart and only asks about the original
   assert.match(fact("reading"), /未發布，待簽署結果/);
   assert.match(fact("delivery"), /1 件待依據.*待依據，未傳送/);
   assert.match(page(), /原請求 .*查明前不發布，也不能再次簽署/);
-  assert.ok(!button("確認簽署") && !button("返回簽署重試"));
-  assert.ok(![...document.querySelectorAll("button, a")].some(item => /發布$/.test(item.textContent) && !/阻塞/.test(item.textContent)), "no manual publish");
+  assert.ok(button("確認簽署").disabled && !button("返回簽署重試"));
+  assert.match(document.querySelector("#sign-blocked").textContent, /已送簽，不能重複簽署/);
+  assert.ok(![...document.querySelectorAll("button, a")].some(item => /發布$/.test(item.textContent)), "no manual publish");
   server.query = () => problem(503, "UNAVAILABLE");
   await click(button("查詢原簽署"));
   assert.match(page(), /原筆仍待查.*勿重新簽署/);
@@ -290,7 +291,7 @@ test("S07.2 signed and readable shows the evidence and needs no further approval
   assert.match(fact("delivery"), /有未知或失敗（送達 1，未知 1，失敗 0，停止 1）/);
   assert.match(page(), /沒有另外的人工發布步驟/);
   assert.equal(link("前往交付"), "#/deliveries?publication=" + id(80));
-  assert.ok(!button("查詢原簽署") && !button("確認簽署"));
+  assert.ok(!button("查詢原簽署") && button("確認簽署").disabled);
 });
 
 test("S07.2 a blocked publication keeps the signature and names who repairs it", async t => {

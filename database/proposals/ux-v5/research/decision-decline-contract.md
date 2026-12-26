@@ -40,7 +40,7 @@ def close_from_research(self, tenant: str, review_case_id: str, actor: str, reas
 ```
 
 - **唯一呼叫端**：`ResearchWorkbench._stop_decision`。分析師身分與指派已由研究案核對，本方法再核一次 `assigned_analyst_id`。
-- **順序與重試**：先停決策，再結束研究案。第二步失敗時，以原命令重做即可，方法回傳 `False` 且不重複記錄。
+- **順序與重試**：先結束研究案，再停決策。第二步失敗時，研究頁顯示決策待結案，由研究主管在原決策結案。方法遇到已結案的決策回傳 `False`，不重複記錄。
 - **事件**：沿用 `decision.case_changed` 的 `decline` 與 `analyst` 角色，事件 schema 不變。
 - **待 M05 確認**：會員案件的 `assigned_analyst_id` 與研究案 `assignee_id` 在改派後是否同步。不同步時應改以研究案目前的承辦人核對。
 

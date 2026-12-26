@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { StatePanel } from "../../shell/states";
 import { ResearchApi, ResearchProblem } from "./api";
 import type { Artifact, Revision, Snapshot, Workspace } from "./api";
 import { Difference } from "./Difference";
@@ -68,11 +69,10 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
     <h2 id="research-workbench-title">研究工作頁</h2>
     {notice && <p role="status">{notice}</p>}
     {downloadError && <p role="alert">{downloadError}</p>}
-    {result.state === "loading" && <p role="status">載入報告與研究依據…</p>}
-    {result.state === "error" && <section className="panel error">
-      <p role="alert">{errorText(result.error)}</p>
-      <button type="button" onClick={() => reload("")}>重新載入</button>
-    </section>}
+    {result.state === "loading" && <StatePanel kind="loading" title="研究工作頁" />}
+    {result.state === "error" && (denied
+      ? <StatePanel kind="denied" title="您目前不能開啟此研究案" reference={errorText(result.error)} />
+      : <StatePanel kind="failed" title="研究工作頁載入失敗" reference={errorText(result.error)} retry={() => reload("")} />)}
     {workspace && (() => {
       const displayedFile = selected ? selected.artifact : workspace.source_artifact;
       const sources = [workspace.source_artifact, ...workspace.versions.map((row) => row.artifact)]

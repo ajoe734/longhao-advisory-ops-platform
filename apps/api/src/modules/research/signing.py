@@ -285,6 +285,9 @@ class SigningView:
         if stop:
             return {"code": stop[0], "detail": f"已簽署但未發布。{stop[1]}", "owner_role": stop[2],
                     "open": "decision", "target_id": version.decision_scope["decision_case_id"]}
+        if replaced_package(self.world, version):
+            return {"code": "package_replaced", "detail": "已有內容不同的新簽署包，本版保留紀錄，不再發布。", "owner_role": "analyst",
+                    "open": "publication", "target_id": None}
         if not reading["report_stored"]:
             return {"code": "report_missing", "detail": "正式報告原件無法讀取或摘要不符。", "owner_role": "delivery_operator",
                     "open": "publication", "target_id": None}
@@ -310,8 +313,39 @@ class SigningView:
         return [{"at": at, "event": event, "ref": ref} for at, event, ref in sorted(rows, key=lambda row: row[0])]
 
 
+def replaced_package(world: SyntheticWorld, version) -> bool:
+    """A later formal package answers for this research now. Repairing the old one must not release it."""
+    return world.modules["M07"].repository.read(lambda state: any(
+        row.tenant_id == version.tenant_id and row.report_id == version.report_id and not row.research_intake_only
+        and row.version_number > version.version_number and row.status != "withdrawn" for row in state.versions.values()))
+
+
+class ReplacedPackageGuard:
+    """M08's bundle check, refusing a first publication of a package that was replaced before it went out.
+
+    A report that is already published keeps its own withdrawal and correction rules."""
+
+    is_fake = True
+
+    def __init__(self, world: SyntheticWorld, bundles: Any) -> None:
+        self._world, self._bundles = world, bundles
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._bundles, name)
+
+    def verify(self, tenant_id: str, report_version_id: str, recommendation_version_id: str, expected_content_sha256: str):
+        version = self._world.modules["M07"].repository.read(lambda state: state.versions.get((tenant_id, report_version_id)))
+        published = self._world.modules["M08"].repository.read(
+            lambda state: (tenant_id, recommendation_version_id) in state.publications_by_version)
+        if version is not None and not published and replaced_package(self._world, version):
+            raise PublicationNotFound("a newer signed package replaces this one")
+        return self._bundles.verify(tenant_id, report_version_id, recommendation_version_id, expected_content_sha256)
+
+
 def bundle_ready(world: SyntheticWorld, version) -> bool:
-    """The signed package is registered for every advice in it, with the digests that were signed."""
+    """The signed package may still go out and is registered for every advice in it, with the digests that were signed."""
+    if replaced_package(world, version):
+        return False
     bundles, tenant = world.service("M08", "report_bundles"), version.tenant_id
     content = world.modules["M08"].repository.read(lambda state: {
         key: state.versions[tenant, key].content_sha256 for key in version.recommendation_version_ids if (tenant, key) in state.versions})

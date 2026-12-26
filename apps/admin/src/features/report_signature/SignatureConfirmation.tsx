@@ -74,6 +74,8 @@ export function SignatureConfirmation({ state, signer, scope = "", children, onC
     blockedReason = state.kind === "stale"
       ? "顯示資料可能已過期，請重載並重新檢視後再簽署"
       : "版本衝突，請重載並重新檢視後再簽署";
+  } else if (["signature_pending", "signed", "superseded", "withdrawn"].includes(version.state)) {
+    blockedReason = "此版本已送簽，不能重複簽署。結果請看簽署結果與發布";
   } else if (version.state !== "ready_to_sign") {
     blockedReason = "缺任一必要覆核或凍結尚未完成，暫不能簽署";
   } else if (!isAllowed(version.allowed_actions, "request_analyst_signature")) {

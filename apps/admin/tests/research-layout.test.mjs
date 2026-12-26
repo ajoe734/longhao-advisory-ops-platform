@@ -150,7 +150,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await page.getByRole("heading", { name: "簽署結果與發布" }).waitFor();
     assert.equal(await page.locator("[data-fact]").count(), 3);
     await page.getByRole("heading", { name: "發布阻塞" }).waitFor();
-    assert.equal(await page.getByRole("button", { name: /確認簽署/ }).count(), 0);
+    assert.ok(await page.getByRole("button", { name: /確認簽署/ }).isDisabled());
     await fits("S07.2");
     assert.equal(posts.length, 1);
     assert.deepEqual(failures, []);

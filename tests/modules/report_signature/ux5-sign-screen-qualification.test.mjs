@@ -254,7 +254,7 @@ test("the approved credential and the reviewed package are sent once", async t =
   checkOriginal(server);
   assert.ok(server.calls.every(c => c.auth === identity.authorization));
   assert.ok(server.calls.filter(c => c.kind === "qualify").every(c => c.cache === "no-store"));
-  assert.equal(confirm(), undefined);
+  assert.equal(confirm().disabled, true);
   assert.equal(credential(), null);
   assert.match(document.querySelector("#outcome-title").parentElement.textContent, /簽署處理中.*待依據/);
 });
@@ -474,7 +474,7 @@ test("a lost reply keeps the original request and only queries it", async t => {
   Object.assign(detail, { version: 3, state: "succeeded", domain_state: "verified" });
   await click(button("查詢原筆簽署"));
   assert.equal(storage.length, 0);
-  assert.equal(confirm(), undefined);
+  assert.equal(confirm().disabled, true);
   assert.equal(server.count("sign"), 1);
 });
 

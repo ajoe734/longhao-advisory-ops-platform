@@ -216,6 +216,9 @@ class ResearchWorkbench:
             # Only the original signer may use the signing grant. Reviewers
             # must possess their own current member research authorization.
             signature = "analyst_signer" in context.roles and signer == context.actor_id
+        elif operation == "get_report_version" and "analyst_signer" in context.roles:
+            # A signer reads the fixed version they answer for (S07.1, S07.2), and none of the drafts.
+            signature = any(row.id == request["report_version_id"] and row.status not in REVIEWABLE for row in versions)
         actor = f"m07:{signer or context.actor_id}" if signature else context.actor_id
         scope = self._case_scope(tenant, actor, context.roles, case_id, signature=signature)
         if not scope.customer_id or scope.case.id != case_id:
@@ -1100,16 +1103,17 @@ class ResearchWorkbench:
             if label == issue_log.LABEL:
                 record = self._signed_entries(principal, entries)
             asset_id = str(uuid4())
+            # The same words may be needed again later in the case, so the caller's key identifies the command.
+            command = canonical_hash([case_id, name, key])
             try:
-                if name == "not_adopt":
-                    # The decision ends first. Should the second write fail, repeating this command completes it.
-                    self._stop_decision(principal, scope, body["reason"], fingerprint, correlation)
                 self._review_service().record_research_step(
                     self._review_context(principal), case_id, M06_STEPS[name], asset_id,
-                    expected_version=scope.case.version, idempotency_key=f"research-step:{fingerprint}", correlation_id=correlation)
+                    expected_version=scope.case.version, idempotency_key=f"research-step:{command}", correlation_id=correlation)
             except ReviewDomainError as exc:
                 raise PlatformError(exc.status, exc.code, "研究案件未接受此操作，請重新載入。") from exc
             self._file(scope, principal, label, record, asset_id, correlation)
+            if name == "not_adopt":
+                self._stop_decision(principal, scope, body["reason"], command, correlation)
             case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, case_id])
             value, etag = self._view(principal, replace(scope, case=case, origin=self._origin(case)))
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
@@ -1127,13 +1131,18 @@ class ResearchWorkbench:
         return PlatformError(409, "RESEARCH_ACTION_UNAVAILABLE", "目前案件狀態或職務不能執行此操作，請重新載入。")
 
     def _stop_decision(self, principal: Principal, scope: Scope, reason: str, key: str, correlation: str) -> None:
-        """End the decision with the research. M05 decides who may do that."""
+        """End the decision with the research. M05 decides who may do that.
+
+        The research has already ended. A decision that could not be closed here is shown as waiting for the supervisor."""
         inbox = self.world.service("M05", "delivery_decisions")
         origin = scope.origin
         if inbox is None or origin is None or origin.terminal or "research_supervisor" not in principal.roles:
             return
-        inbox.act(principal, origin.id, {"action": "decline", "reason": reason}, origin.version,
-                  f"research-decline:{key}", correlation)
+        try:
+            inbox.act(principal, origin.id, {"action": "decline", "reason": reason}, origin.version,
+                      f"research-decline:{key}", correlation)
+        except PlatformError:
+            return
 
     def continue_on_source(self, principal: Principal, case_id: str, expected: int, key: str, correlation: str) -> dict[str, Any]:
         """Go on with the replacement in the case M06 opened for it. The old case keeps its own history."""
