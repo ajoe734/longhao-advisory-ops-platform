@@ -35,3 +35,15 @@
 +          - amount_twd_cents
        required:
        - id
+--- a/tests/modules/compliance/test_ux5_subflow_behavior.py
++++ b/tests/modules/compliance/test_ux5_subflow_behavior.py
+@@ -868,3 +868,3 @@
+-def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(platform, monkeypatch):
++def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(platform, monkeypatch, schemas):
+     client, runtime = platform
+     channel = runtime.compliance_usage_source
+@@ -905,3 +905,3 @@
+     with effects(desk, 0):
+-        shown = desk.review(uid)
++        shown = facts(checked(read(client, path, AUDITOR), 200, schemas, "ComplianceUsageReview"))
+         assert shown["version"] == review["version"] and shown["new_use_blocked"]
