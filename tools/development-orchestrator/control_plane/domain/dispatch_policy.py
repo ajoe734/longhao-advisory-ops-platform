@@ -105,10 +105,57 @@ def acceptance_review_snapshot(task: Mapping[str, Any]) -> dict[str, str] | None
     return {"task_id": task["id"], **{key: task[key] for key in fields}}
 
 
+def is_failed_evidence_request(request: Any) -> bool:
+    return isinstance(request, Mapping) and request.get("kind") == "failed_evidence"
+
+
+def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, str] | None:
+    """Bind an explicit failed collection request without relaxing merged acceptance.
+
+    A tool's development_for edge and separate product pin distinguish collection
+    from ordinary product CI. Legacy tools specify the pin in the request. Never
+    infer it, reviewer authority or consent from prose or a completed queue entry.
+    """
+    if not is_failed_evidence_request(request):
+        return acceptance_review_snapshot(task)
+    if (task.get("status") not in ("in_progress", "blocked")
+            or task.get("task_class") != "implementation" or task.get("mutates_canonical") is not True
+            or task.get("ci_status") != "failure" or task.get("ci_sha") != task.get("candidate_sha")
+            or task.get("reviewed_sha") or task.get("merge_sha")
+            or task.get("waiting_for") != (task.get("reviewer") if task.get("status") == "blocked" else None)
+            or any(task.get(k) for k in (
+                "human_hold", "manual_hold", "operator_hold", "operator_pause", "external_gate",
+                "dispatch_hold_reason", "non_dispatchable", "human_required_roles", "approval_binding",
+                "review_binding", "pending_review_decision", "review_decision_intent", "pending_approval",
+            ))):
+        return None
+    handoff = {k: task.get(k) for k in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
+    )}
+    if task.get("candidate_review_handoff") != handoff:
+        return None
+    snapshot = {
+        **handoff, "task_id": task.get("id"), "kind": "failed_evidence",
+        "product_sha": request.get("product_sha"),
+        **{k: task.get(k) for k in ("ci_status", "ci_sha", "ci_run_url", "pr_url", "development_for")},
+    }
+    if any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in snapshot.values()):
+        return None
+    reviewer = snapshot["reviewer"].casefold()
+    if (reviewer == snapshot["owner"].casefold()
+            or reviewer in {str(v).strip().casefold() for v in task.get("previous_owners") or ()}
+            or snapshot["development_for"] == snapshot["task_id"]
+            or any(not re.fullmatch("[0-9a-f]{40}", snapshot[k]) for k in ("candidate_sha", "product_sha"))
+            or snapshot["product_sha"] == snapshot["candidate_sha"]
+            or any(task[k] != snapshot["product_sha"] for k in ("product_sha", "pinned_product_sha") if k in task)):
+        return None
+    return snapshot
+
+
 def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Fail closed on incomplete, foreign or drifted request metadata."""
     request = task.get("acceptance_review_request")
-    snapshot = acceptance_review_snapshot(task)
+    snapshot = review_request_snapshot(task, request)
     if not isinstance(request, Mapping) or request.get("state") != "pending" or snapshot is None:
         return None
     if any(request.get(key) != value for key, value in snapshot.items()):
@@ -329,14 +376,17 @@ def resolve_dispatch_target(
     record = _task(task)
     if record.raw.get("non_dispatchable") or record.raw.get("dispatch_hold_reason"):
         return None
-    if record.status == "acceptance":
-        request = record.raw.get("acceptance_review_request")
+    request = record.raw.get("acceptance_review_request")
+    if record.status == "acceptance" or is_failed_evidence_request(request):
         if isinstance(request, Mapping) and request.get("state") == "pending":
             if (pending_acceptance_review(record.raw) is None
                     or record.raw.get("external_gate")
                     or not dependencies_satisfied(record, tasks_by_id, policy.dependency_done_statuses)):
                 return None
             return DispatchDecision(record.id, record.reviewer, DispatchReason.REVIEW_READY)
+        if is_failed_evidence_request(request):
+            # A completed assessment does not re-arm the author on every poll.
+            return None
         if request is not None and (not isinstance(request, Mapping)
                                     or request.get("state") not in ("declined", "reopened")):
             return None
@@ -379,6 +429,8 @@ def ready_dispatch_signature(
         payload.update({key: record.raw.get(key) for key in (
             "acceptance_review_request", "candidate_generation", "reviewed_sha", "merge_sha"
         )})
+        if is_failed_evidence_request(record.raw["acceptance_review_request"]):
+            payload.pop("last_update")  # notes and repeated observations are not new work
     return json.dumps(payload, ensure_ascii=True, sort_keys=True)
 
 
@@ -423,6 +475,8 @@ def material_task_fingerprint(
     }
     if "acceptance_review_request" in raw:
         payload["acceptance_review_request"] = raw["acceptance_review_request"]
+        if is_failed_evidence_request(raw["acceptance_review_request"]):
+            payload.update({k: raw.get(k) for k in ("candidate_review_handoff", "ci_run_url", "pr_url")})
     encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 

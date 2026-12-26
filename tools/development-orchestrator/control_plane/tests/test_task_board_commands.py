@@ -315,6 +315,42 @@ class FailedEvidenceBoard(DispatchEnvironmentIsolation):
 
 
 class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
+    def test_rejects_missing_or_invalidated_handoff_and_ordinary_failure(self):
+        initial = self.board()
+        handoff = self.task()["candidate_review_handoff"]
+        for change in [
+            {"candidate_review_handoff": None}, {"candidate_review_handoff": {}},
+            *({"candidate_review_handoff": {**handoff, k: "stale"}} for k in handoff),
+            {"ci_sha": "b" * 40}, {"ci_status": "closed"}, {"merge_sha": self.sha},
+            {"reviewed_sha": self.sha}, {"development_for": None}, {"previous_owners": ["Codex2"]},
+            {"product_sha": "c" * 40}, {"manual_hold": True}, {"pending_review_decision": True},
+            {"reviewer": "Codex", "candidate_review_handoff": {**handoff, "reviewer": "Codex"}},
+        ]:
+            with self.subTest(change=change):
+                self.path.write_text(json.dumps({**initial, "tasks": [{**initial["tasks"][0], **change}]}))
+                self.request(reject=True)
+        self.path.write_text(json.dumps(initial))
+        self.request(actor="Claude", reject=True)
+        self.call("start", "Repairing")
+        self.request(reject=True)
+        self.assertEqual(self.decision().target_agent, "Codex")
+
+    def test_rejects_foreign_snapshot_or_shared_account(self):
+        for key in self.snapshot:
+            with self.subTest(key=key), mock.patch.dict(self.snapshot, {key: "wrong"}):
+                self.request(reject=True)
+        self.config["agents"]["codex2"]["provider"] = "codex"
+        self.request(reject=True)
+
+    def test_no_blocker_required_to_replace_owner_retry_with_one_request(self):
+        self.request()
+        self.assertEqual(self.decision().target_agent, "Codex2")
+        self.request(reject=True)
+        for command, args in (("start", ["rewrite"]), ("handoff", ["Codex2", "again"]),
+                              ("reopen", ["discard"]), ("approve", ["ok"]), ("record-acceptance", ["ok"])):
+            self.call(command, *args, actor="Codex" if command in ("start", "handoff") else "Codex2",
+                      CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH="codex/tool", REVIEWED_SHA=self.sha, reject=True)
+
     def test_frozen_handoff_survives_failure_and_explicit_reviewer_block(self):
         self.call("blocker", "Evidence needs independent assessment", "Codex2")
         self.assertIsNone(self.decision())
