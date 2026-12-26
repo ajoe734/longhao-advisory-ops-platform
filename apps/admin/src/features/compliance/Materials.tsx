@@ -112,6 +112,25 @@ function ClaimList({ row, gaps }: { row: Variant; gaps: Material["claim_gaps"] }
   </>;
 }
 
+// Marks what a reviewer must look at again. Everything else in the two revisions is the same.
+function Changes({ row, previous }: { row: Variant; previous: Variant }) {
+  const terms = ({ purpose, audience, channel, service_scope, source_ref, claims, disclosure, valid_from, valid_until }: Variant) => ({
+    "用途、受眾或通路": [purpose, audience, channel, service_scope], 來源: [source_ref], 宣稱與績效來源: claims ?? [],
+    "揭露／警語": [disclosure], 有效期: [valid_from, valid_until],
+  });
+  const before = terms(previous);
+  const changed = Object.entries(terms(row)).filter(([name, value]) =>
+    JSON.stringify(value) !== JSON.stringify(before[name as keyof typeof before])).map(([name]) => name);
+  const old = previous.content.split("\n"), now = row.content.split("\n");
+  const added = now.filter(line => !old.includes(line));
+  if (row.content !== previous.content) changed.unshift("內容");
+  return <>
+    <p><strong>{changed.length ? `與前版不同：${changed.join("、")}` : "與前版內容及範圍相同"}</strong></p>
+    <pre>{old.map((line, index) => <span key={index}>{index > 0 && "\n"}{now.includes(line) ? line : <del>{line}</del>}</span>)}</pre>
+    {added.length > 0 && <><p>本版新增或改寫：</p><pre>{added.map((line, index) => <span key={index}>{index > 0 && "\n"}<ins>{line}</ins></span>)}</pre></>}
+  </>;
+}
+
 function Draft({ commands }: { commands: Commands<Material> }) {
   const { api, current: material } = commands;
   const row = material?.versions.at(-1);
@@ -176,7 +195,7 @@ function Review({ row, unready }: { row: Variant; unready: string }) {
   return <>
     {unready && <p role="alert">核准停用：{unready}</p>}
     <Choices name="decision" label="覆核結果" options={unready ? { return: "退回補正" } : { return: "退回補正", approve: "核准合成使用" }} />
-    <details><summary>逐項退修問題（退回時填寫）</summary>
+    <details><summary>逐項退修問題（退回時至少一項）</summary>
       {[0, 1, 2].map(index => <fieldset key={index}><legend>問題 {index + 1}</legend>
         <Choices name={`finding_${index}_claim`} label="對應宣稱" options={{ "": "整份素材",
           ...Object.fromEntries((row.claims ?? []).map((claim, at) => [String(at), `宣稱 ${at + 1}：${claim.text}`])) }} />
@@ -255,6 +274,7 @@ function MaterialDetail({ commands, material, canCreate }: {
         const findings = readFindings(data);
         const requirement = value(data, "filing"), basis = value(data, "filing_basis");
         const filing = together("送件判斷與判斷依據須一併填寫", requirement, basis) ? { requirement, basis } : undefined;
+        if (decided === "return" && !findings.length) throw new Incomplete("退回須至少指出一項具體問題");
         if (findings.length && decided !== "return") throw new Incomplete("退修問題只能隨退回送出");
         if (filing && decided !== "approve") throw new Incomplete("送件判斷只能隨核准送出");
         const evidence = await api.evidence(`素材 v${row.revision} 覆核`, value(data, "evidence"));
@@ -301,7 +321,7 @@ function MaterialDetail({ commands, material, canCreate }: {
       {previous && <details>
         <summary>比較前版 v{previous.revision}</summary>
         <p>{previous.title} · {purposes[previous.purpose]}／{audiences[previous.audience]}／{channels[previous.channel]} · {services[previous.service_scope]} · 來源 {previous.source_ref}</p>
-        <pre>{previous.content}</pre>
+        <Changes row={row} previous={previous} />
         <ClaimList row={previous} gaps={undefined} />
       </details>}
       {row.decisions.map((record, index) => <DecisionRecord decision={record} key={index} />)}

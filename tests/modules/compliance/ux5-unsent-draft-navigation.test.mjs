@@ -125,6 +125,8 @@ test("取消保留目前素材與全部輸入，確認只還原理由，手動�
   assert.equal(ui.prompts.length, 3);
   assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [4, 0, 0]);
   ui.edit("evidence", "新證據");
+  ui.edit("finding_0_location", "第 1 段");
+  ui.edit("finding_0_comment", "合成要求");
   ui.field("reason").form.requestSubmit();
   await until(() => ui.find('[data-state="unknown"]'));
   assert.deepEqual([ui.posts.length, ui.uploads.length], [1, 1]);

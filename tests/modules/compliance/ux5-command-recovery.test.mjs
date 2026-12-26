@@ -175,7 +175,7 @@ for (const policy of [false, true]) {
     assert.equal(find('[name="reason"]').value, fields.reason);
     assert.equal(find('[name="evidence"]').value, "");
     assert.notEqual(find('[name="decision"]').value, "approve");
-    submit(label, { decision: "return", evidence: "新證據" });
+    submit(label, { decision: "return", evidence: "新證據", ...(policy ? {} : { finding_0_location: "第 1 段", finding_0_comment: "合成要求" }) });
     await until(() => posts.length === 2);
     assert.equal(posts[1].version, '"4"');
     assert.notEqual(posts[1].key, posts[0].key);

@@ -272,7 +272,10 @@ test("S18.1 a claim without a source cannot be approved and the return names it"
   assert.match(checker.text(), /pool 年化報酬 18% · 績效宣稱 · pool 績效 · 來源 未提供/);
   const choices = checker.button("提交覆核決定").form.elements.namedItem("decision");
   assert.deepEqual([...choices.options].map(option => option.value), ["return"]);
-  await checker.submit("提交覆核決定", { reason: "合成退修", evidence: fresh("合成退修依據"), finding_0_claim: "0",
+  await checker.submit("提交覆核決定", { reason: "合成退修", evidence: fresh("合成退修依據") });
+  await checker.seen("退回須至少指出一項具體問題");
+  assert.deepEqual(checker.writes, []);
+  await checker.submit("提交覆核決定", { finding_0_claim: "0",
     finding_0_location: "第 1 段", finding_0_category: "missing_evidence", finding_0_comment: "請附 pool 研究來源" });
   await checker.seen("宣稱 1 · 第 1 段 · 缺證 · 請附 pool 研究來源");
 
@@ -287,10 +290,13 @@ test("S18.1 a claim without a source cannot be approved and the return names it"
   assert.deepEqual([await show("returned"), await show("approved"), await show("all")], [true, false, true]);
 
   await maker.press("重新載入");
-  await maker.submit("建立補正版", { claim_0_source: "research:synthetic-pool", claim_0_as_of: "2026-11-30" });
+  await maker.submit("建立補正版", { claim_0_source: "research:synthetic-pool", claim_0_as_of: "2026-11-30", content: content + "\n合成新增說明。" });
   await maker.submit("送審 v2");
   await maker.seen("最新版 v2 · 待法遵覆核");
   await checker.press("重新載入");
+  await checker.seen("與前版不同：內容、宣稱與績效來源");
+  assert.deepEqual([...checker.window.document.querySelectorAll(".compliance-workspace ins")].map(item => item.textContent), ["合成新增說明。"]);
+  assert.equal(checker.find(".compliance-workspace del"), null);
   await checker.submit("提交覆核決定", { decision: "approve", reason: "合成核准", evidence: fresh("合成核准依據"),
     filing: "not_required", filing_basis: "合成逐案判斷" });
   await checker.seen("目前可用版 v2 · 有效期內");
