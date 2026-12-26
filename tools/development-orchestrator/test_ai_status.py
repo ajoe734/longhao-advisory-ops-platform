@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -722,6 +723,43 @@ class CandidateLifecycleTest(unittest.TestCase):
         self.assertNotIn("candidate_sha", task)
         self.assertNotIn("reviewed_sha", task)
         self.assertNotIn("ci_sha", task)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_the_board_shows_both_checks_and_takes_success_only_from_the_full_one(self, _log: mock.Mock) -> None:
+        state = self.state()
+        task = self.task(state)
+        task.update(status="integrating", candidate_sha="abc123", candidate_branch="codex/task-001",
+                    reviewed_sha="abc123")
+        base = {"AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": "abc123", "CANDIDATE_QUICK_CHECK_STATUS": "success"}
+
+        def reconcile(**env: str) -> None:
+            with mock.patch.dict(os.environ, {**base, **env}, clear=True):
+                ai_status.command_reconcile_candidate(state, ["TASK-001"])
+
+        def listed() -> str:
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                ai_status.command_list(state, [])
+            return output.getvalue()
+
+        self.assertNotIn("quick=", listed())
+        reconcile(CANDIDATE_CI_STATUS="queued", CANDIDATE_FULL_CHECK_STATUS="not_started")
+        self.assertIn("quick=success full=not_started", listed())
+        # Neither the observation nor a caller that leaves the full check out can claim a pass.
+        for full in ("not_started", "requested", "running", "cancelled", "incomplete", "unknown", ""):
+            before = copy.deepcopy(task)
+            with self.subTest(full=full), self.assertRaisesRegex(SystemExit, "while the full check is"):
+                reconcile(CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS=full, MERGE_SHA="fedcba")
+            self.assertEqual(task, before)
+        with self.assertRaisesRegex(SystemExit, "full_check_status must be one of"):
+            reconcile(CANDIDATE_CI_STATUS="queued", CANDIDATE_FULL_CHECK_STATUS="green")
+        reconcile(CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS="success",
+                  CANDIDATE_FULL_CHECK_URL="https://example.test/runs/9")
+        self.assertEqual((task["ci_status"], task["full_check_run_url"]), ("success", "https://example.test/runs/9"))
+
+        reconcile(CANDIDATE_HEAD_SHA="def456")
+        self.assertEqual(task["status"], "in_progress")
+        for field in ai_status.CANDIDATE_CHECK_FIELDS.values():
+            self.assertNotIn(field, task)
 
     @mock.patch.object(ai_status, "append_log")
     def test_merge_waits_for_required_acceptance_before_done(self, _log: mock.Mock) -> None:
@@ -1888,6 +1926,14 @@ class CandidateCiResumeTransactionTests(unittest.TestCase):
         resumed = [row for row in logs if row["type"] == "blocked_task_resumed"]
         self.assertEqual([row.get("resume_basis") for row in resumed], ["candidate_ci_recovered"])
         self.assertFalse(any(row["type"] in {"candidate_approved", "handoff"} for row in logs))
+
+    def test_a_recovered_quick_check_restores_review_without_claiming_the_full_check(self) -> None:
+        self.execute("resume-blocked", "in_progress", "Quick check recovered", env={
+            **self.env, "CANDIDATE_CI_STATUS": "queued", "CANDIDATE_QUICK_CHECK_STATUS": "success",
+            "CANDIDATE_FULL_CHECK_STATUS": "not_started"})
+        task = json.loads(self.path.read_text())["tasks"][0]
+        self.assertEqual((task["status"], task["ci_status"], task["quick_check_status"], task["full_check_status"]),
+                         ("review", "queued", "success", "not_started"))
 
     def test_stale_generation_invalid_handoff_failure_and_wrong_actor_do_not_write(self) -> None:
         for kind in ("generation", "handoff", "failure", "branch", "head", "pr", "owner", "external_gate",
