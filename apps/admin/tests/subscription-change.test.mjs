@@ -902,6 +902,47 @@ test("S04.3 incomplete rights metadata or a different snapshot cannot establish 
   assert.deepEqual(ui.posts, []);
 });
 
+test("S04.3 stale or incomplete entitlement rows after termination require a fresh read", async t => {
+  let reads = 0;
+  const ui = openContract(t, { value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] },
+    routes: {
+      ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => {
+        const own = entitlement(uuid(31), contractId, "RESEARCH_ACCESS", ++reads === 1 ? "active" : "revoked");
+        const other = entitlement(uuid(32), uuid(40), "MODEL_SIGNAL");
+        if (reads === 2) delete other.state;
+        if (reads === 3) delete other.contract_id;
+        if (reads === 4) other.id = own.id;
+        return Response.json({ items: [own, other], next_cursor: null, as_of: at });
+      },
+    } });
+  for (const attempt of [1, 2, 3, 4]) {
+    await until(() => reads === attempt && /重新查詢權益|本契約受影響的權益/.test(drawer(ui)), "rights " + attempt);
+    assert.doesNotMatch(drawer(ui), /RESEARCH_ACCESS・使用中|沒有其他有效契約權益|契約 undefined/);
+    assert.match(drawer(ui), /目前無法確認本契約與其他契約的權益/);
+    ui.button("重新查詢權益").click();
+  }
+  await until(() => /RESEARCH_ACCESS・已失效.*MODEL_SIGNAL/.test(drawer(ui)), "verified current rights");
+  assert.equal(reads, 5);
+  assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 renewal at the termination boundary cannot be presented as an upcoming service", async t => {
+  const next = { ...contract.services[0], contract_service_id: uuid(15), service_period_start: end,
+    service_period_end: "2100-01-20T01:02:03.123456Z", status: "eligible" };
+  const ui = openContract(t, { value: { termination_effective_at: end, allowed_actions: [], services: [...contract.services, next] },
+    routes: {
+      ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => Response.json({ as_of: at, next_cursor: null, items: [
+        entitlement(uuid(31), contractId, "RESEARCH_ACCESS"),
+        { ...entitlement(uuid(32), contractId, "RESEARCH_ACCESS", "eligible"), valid_from: end, valid_until: next.service_period_end },
+        entitlement(uuid(33), uuid(40), "MODEL_SIGNAL"),
+      ] }),
+    } });
+  await until(() => drawer(ui).includes("MODEL_SIGNAL"), "scheduled rights");
+  assert.doesNotMatch(drawer(ui), /續約尚未開始|等待起始/);
+  assert.match(drawer(ui), /RESEARCH_ACCESS・使用中.*RESEARCH_ACCESS・終止後不啟用.*MODEL_SIGNAL/);
+  assert.deepEqual(ui.posts, []);
+});
+
 test("S04.3 access withdrawn on preflight prevents both contract writes", async t => {
   for (const kind of ["termination", "amendments"]) {
     let reads = 0;
