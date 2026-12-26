@@ -91,12 +91,13 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         if folder is not None:
             (folder / b_name).write_bytes(b_png)
             (folder / a_name).write_bytes(a_png)
+        exp_src_role, exp_dst_role = rp.expected_roles_for_nav(str(meta["uc"]), str(meta["nav_key"]))
         assertions = [
             {"check": "file_key_matches", "kind": "dom", "passed": True, "expected": rp.EXPECTED_PROTOTYPE_FILE_KEY, "actual": figma_url},
             {"check": "prototype_version_matches", "kind": "dom", "passed": True, "expected": PROTO_VERSION, "actual": PROTO_VERSION},
             {"check": "no_midrun_security_gate", "kind": "dom", "passed": True, "expected": "none", "actual": "none"},
-            {"check": "source_frame_matches_graph", "kind": "dom", "passed": True, "expected": src, "actual": src},
-            {"check": "destination_frame_matches_graph", "kind": "dom", "passed": True, "expected": dst, "actual": dst},
+            {"check": "source_frame_matches_graph", "kind": "dom", "passed": True, "expected": exp_src_role, "actual": src},
+            {"check": "destination_frame_matches_graph", "kind": "dom", "passed": True, "expected": exp_dst_role, "actual": dst},
             {
                 "check": "frame_transition_occurred",
                 "kind": "dom",
@@ -584,7 +585,11 @@ class PrototypeReceiptTests(unittest.TestCase):
                 observed_destination_frame=p["items"][1]["observed_destination_frame"],
                 observed_destination_node_id=p["items"][1]["observed_destination_node_id"],
                 assertions=[
-                    *p["items"][1]["assertions"],
+                    *(
+                        {**a, "expected": "UC-01:ANY"} if a["check"] == "source_frame_matches_graph"
+                        else ({**a, "expected": "VALID_FRAME_DIFFERENT_FROM_SOURCE"} if a["check"] == "destination_frame_matches_graph" else dict(a))
+                        for a in p["items"][1]["assertions"]
+                    ),
                     {
                         "check": "independent_transition_distinct",
                         "kind": "dom",
@@ -607,6 +612,10 @@ class PrototypeReceiptTests(unittest.TestCase):
             ("bogus_expected_node_id_valid", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "node_id_valid", "kind": "dom", "passed": True, "expected": "0", "actual": p["items"][0]["node_id"]}), "node_id_valid disagrees"),
             ("bogus_expected_src_frame_map", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "source_frame_matches_map", "kind": "dom", "passed": True, "expected": "0", "actual": p["items"][0]["observed_source_frame"]}), "source_frame_matches_map disagrees"),
             ("bogus_expected_src_node_map", lambda p, _r, _f: p["items"][0]["assertions"].append({"check": "source_node_matches_map", "kind": "dom", "passed": True, "expected": "0", "actual": p["items"][0]["observed_source_node_id"]}), "source_node_matches_map disagrees"),
+            ("r5_uc01_nav01_bad_src_expected", lambda p, _r, _f: next(a for a in p["items"][1]["assertions"] if a["check"] == "source_frame_matches_graph").__setitem__("expected", "UC-21:恢復"), "source_frame_matches_graph expected"),
+            ("r5_uc01_nav01_bad_dst_expected", lambda p, _r, _f: next(a for a in p["items"][1]["assertions"] if a["check"] == "destination_frame_matches_graph").__setitem__("expected", "UC-21:恢復"), "destination_frame_matches_graph expected"),
+            ("r5_uc01_nav09_bad_src_expected", lambda p, _r, _f: next(a for a in p["items"][9]["assertions"] if a["check"] == "source_frame_matches_graph").__setitem__("expected", "UC-02:ANY"), "source_frame_matches_graph expected"),
+            ("r5_uc01_nav09_bad_dst_expected", lambda p, _r, _f: next(a for a in p["items"][9]["assertions"] if a["check"] == "destination_frame_matches_graph").__setitem__("expected", "UC-21:恢復"), "destination_frame_matches_graph expected"),
         ]
         for name, mutate, pattern in cases:
             with self.subTest(name=name):
@@ -631,6 +640,34 @@ class PrototypeReceiptTests(unittest.TestCase):
         _, _, dp = _build_bundle(fp, scope="uc01-nav", session_mode="existing_authorized_cdp", status="passed", mutator=mut_r2)
         with self.assertRaises(ValueError):
             rp.verify_bundle(fp, dp, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
+
+        # R5 Finding 4 (R4-4): UC-21.nav-06 bad destination expected and positive exact-frame/role checks
+        imgs21: dict[str, str] = {}
+        it21 = _make_item("UC-21.nav-06", imgs21, None, status="passed")
+        for a in it21["assertions"]:
+            if a["check"] == "destination_frame_matches_graph":
+                a["expected"] = "UC-21:正常"
+        with self.assertRaisesRegex(ValueError, "destination_frame_matches_graph expected"):
+            rp._validate_item(
+                it21, {"UC-21.nav-06"}, imgs21, None, {}, "existing_authorized_cdp",
+                run_prototype_version=PROTO_VERSION, run_operator_session="cdp-target:mock-tab-1",
+            )
+        # Positive: exact observed frame strings and role tokens (including UC-01:ANY / VALID_FRAME_DIFFERENT_FROM_SOURCE) both pass
+        for item_id in ("UC-01.nav-01", "UC-01.nav-09", "UC-21.nav-06"):
+            for use_exact_frame in (False, True):
+                imgs_ok: dict[str, str] = {}
+                it_ok = _make_item(item_id, imgs_ok, None, status="passed")
+                if use_exact_frame:
+                    for a in it_ok["assertions"]:
+                        if a["check"] == "source_frame_matches_graph":
+                            a["expected"] = it_ok["observed_source_frame"]
+                        elif a["check"] == "destination_frame_matches_graph":
+                            a["expected"] = it_ok["observed_destination_frame"]
+                iid_ok, st_ok = rp._validate_item(
+                    it_ok, {item_id}, imgs_ok, None, {}, "existing_authorized_cdp",
+                    run_prototype_version=PROTO_VERSION, run_operator_session="cdp-target:mock-tab-1",
+                )
+                self.assertEqual((iid_ok, st_ok), (item_id, "passed"))
 
     def test_rejects_missing_dup_wrong_target_mixed_run_and_security_violations(self) -> None:
         wrong_sha = "0" * 40

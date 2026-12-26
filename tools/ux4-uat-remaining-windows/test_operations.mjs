@@ -13,6 +13,9 @@ import {
   filtersAt,
   finalizeItemOutcome,
   findUnexpectedHttpErrors,
+  hasVersionEqualsEntityCollision,
+  hasVersionToken,
+  isPassedAssertionConsistent,
   isValidOriginalVersion,
   linkTarget,
   parseCostHeadings,
@@ -864,7 +867,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
     cellText: selector => selector.endsWith("::dd[1]") ? value : undefined,
     routeHandler: op => op === "click" ? {
       text: "原付款 36000 TWD 清算總額／費用／淨額 " + value + " 清算附件",
-      responses: [{ url: "/api/v1/finance/payments/pay-1/trace", status: 200, body: { payment_id: "pay-1" } }],
+      responses: [{ url: "/api/v1/finance/payments/pay-1/trace", status: 200, body: { payment_id: "pay-1", invoice: { version: 1 } } }],
     } : { text: "對帳", responses: [] },
   });
   await valid(makeUc15(correct));
@@ -911,6 +914,10 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
   const makeX10 = (supText, { hasDraftDetails = true } = {}) => makeFakeCtx("X10", {
     records: x10Records,
     cellText: (selector, text) => {
+      if (selector.includes("m10-table-scroll tbody tr")) {
+        if (selector.endsWith("td:nth(0)")) return "v2";
+        if (selector.endsWith("td:nth(2)")) return "已核准";
+      }
       const panel = /m10-panel:nth\((\d+)\)/.exec(selector);
       if (!panel) return;
       const [version, , denominator] = (text.split(" / ")[Number(panel[1])] ?? "").split(" ");
@@ -1085,9 +1092,9 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       if (op === "click" && info.role === "aml-officer") return { text: "案件", responses: [{ url: "/api/v1/aml/cases", status: 200, body: { items: [] } }] };
       if (op === "visit" && info.role === "sales") return { text: "申請檢核狀態", responses: [{ url: "/api/v1/aml/check-statuses", status: 200, body: { items: [] } }] };
       if (op === "visit" && info.role === "compliance-reviewer") return { text: "v2", responses: [{ url: "/api/v1/compliance/materials", status: 200, body: { items: [{ id: "mat-1", version: 2 }] } }] };
-      if (op === "visit" && info.role === "internal-auditor") return { text: sha, responses: [] };
+      if (op === "visit" && info.role === "internal-auditor") return { text: `年度／專案稽核 ${sha}`, responses: [] };
       if (op === "click" && info.role === "internal-auditor") {
-        return { text: sha, responses: [{ url: `/api/v1/audit/plans/${planUuid}`, status: 200, body: { id: planUuid, version: 1, evidence_pack: { sha256: sha } } }] };
+        return { text: `年度／專案稽核 ${sha}`, responses: [{ url: `/api/v1/audit/plans/${planUuid}`, status: 200, body: { id: planUuid, version: 1, evidence_pack: { sha256: sha } } }] };
       }
       if (op === "visit" && info.role === "compliance-supervisor") return { text: "人員資格與權限", responses: [{ url: "/api/v1/people/staff", status: 200, body: { items: [] } }] };
       if (op === "visit" && info.role === "finance-checker") return { text: "結果", responses: [{ url: "/api/v1/operations/recovery", status: 200, body: {} }] };
@@ -1240,4 +1247,72 @@ test("control requires a confirmed earned allocation and approved adjustment for
   row.adjustment = adjustment;
   input.impact.refund.allocations[0].earned_reversal_amount = money("0.00");
   assert.equal(verifyFlowControlCommissionAndAudit(input).outcome, "failed");
+});
+
+test("R5 version token, entity-ID-as-version collision, and assertion token helpers", () => {
+  assert.equal(hasVersionToken("v2", "v2"), true);
+  assert.equal(hasVersionToken("版本 v2 · 已核准", "v2"), true);
+  assert.equal(hasVersionToken("v20", "v2"), false);
+  assert.equal(hasVersionToken("v21 · 已核准", "v2"), false);
+  assert.equal(hasVersionToken("rev2", "v2"), false);
+  assert.equal(hasVersionToken("v2 · v20", "v2"), true);
+
+  assert.equal(isPassedAssertionConsistent({ kind: "dom", expected: "token v2", actual: "v2 · 已核准" }), true);
+  assert.equal(isPassedAssertionConsistent({ kind: "dom", expected: "token v2", actual: "v20 · 已核准" }), false);
+  assert.equal(isPassedAssertionConsistent({ kind: "dom", expected: "token v2", actual: "v21" }), false);
+
+  const uuid = "8a4f469f-16bb-455a-a59e-167ccb4792dd";
+  assert.ok(hasVersionEqualsEntityCollision({ recognition_id: uuid, analytics_version: uuid }));
+  assert.ok(hasVersionEqualsEntityCollision({ settlement_import_id: uuid, trace_version: uuid }));
+  assert.ok(hasVersionEqualsEntityCollision({ unknown_delivery: uuid, recovery_version: uuid }));
+  assert.equal(hasVersionEqualsEntityCollision({ assessment_id: "00000000-0000-4000-8000-000000000001", evaluation_version: uuid }), null);
+  assert.equal(hasVersionEqualsEntityCollision({ refund_id: uuid, refund_version: 2 }), null);
+});
+
+test("R5 X10 rejects substring v20 or missing approved status in RuleTable row", async () => {
+  const x10Records = { sales: { S01: "s01-id" } };
+  const supCohorts = {
+    cohorts: [
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, sample: 8, denominator: 5, success_rate: 0.4 },
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 2, sample: 8, denominator: 6, success_rate: 0.5 },
+    ],
+    comparisons: [{ offer: "o", month: "m", segment: "s", campaign: "c", baseline_number: 1, current_number: 2 }],
+  };
+  const makeBadX10 = (verCell, statusCell) => makeFakeCtx("X10", {
+    records: x10Records,
+    hasDraftDetails: true,
+    cellText: (selector, text) => {
+      if (selector.includes("m10-table-scroll tbody tr")) {
+        if (selector.endsWith("td:nth(0)")) return verCell;
+        if (selector.endsWith("td:nth(2)")) return statusCell;
+      }
+      const panel = /m10-panel:nth\((\d+)\)/.exec(selector);
+      if (!panel) return;
+      const [version, , denominator] = (text.split(" / ")[Number(panel[1])] ?? "").split(" ");
+      if (selector.endsWith(">>h3")) return "o・" + version + "・m";
+      if (selector.endsWith(">>td:nth(1)")) return "8／" + denominator;
+    },
+    routeHandler: (op, info) => {
+      const target = String(info.target ?? "");
+      if (op === "click" && target.includes("儲存草稿")) {
+        return { text: "S01 v2 草稿", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"', request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft" } }] };
+      }
+      if (op === "click" && target.includes("模擬")) {
+        return { text: "S01 v2 已模擬", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"', request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated" } }] };
+      }
+      if (op === "click" && target.includes("核准生效排程")) {
+        return { text: "S01 v2 已核准", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"', request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved" } }] };
+      }
+      if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/funnel") {
+        return { text: "v1 分母 5 / v2 分母 6", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: supCohorts }] };
+      }
+      if (op === "visit" && info.role === "marketing" && info.route === "/crm/funnel") {
+        return { text: "marketing", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { cohorts: [], comparisons: [] } }] };
+      }
+      return { text: "S01", responses: [] };
+    },
+  });
+  await assert.rejects(() => dispatchItem(makeBadX10("v20", "已核准").ctx), /x10_v2_approved_visible/);
+  await assert.rejects(() => dispatchItem(makeBadX10("v2", "草稿").ctx), /x10_v2_approved_visible/);
+  await dispatchItem(makeBadX10("v2", "生效中").ctx);
 });

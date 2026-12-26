@@ -54,14 +54,16 @@ def _sample_value_for_id_key(key: str) -> object:
     sample_uuid = "00000000-0000-4000-8000-000000000001"
     if key.endswith("_sha256"):
         return "a" * 64
-    if key == "version" or key.endswith("_version") or key.endswith("_version_number"):
-        return 1
-    if key in ("dates", "payment_ids", "catalog_ids", "models", "sales_s01"):
-        return [sample_uuid]
+    if key == "evaluation_version":
+        return "00000000-0000-4000-8000-0000000000e1"
     if key == "period":
         return {"start": "2026-12-25", "end": "2026-12-29", "timezone": "Asia/Taipei", "as_of": "2026-12-27T00:00:00Z"}
     if key == "metric":
         return "valid_delivery_rate"
+    if key in ("version", "before_staff_revision", "before_change_revision", "recuse_revision", "revised_revision", "approved_revision") or key.endswith("_version") or key.endswith("_version_number"):
+        return 1
+    if key in ("dates", "payment_ids", "catalog_ids", "models", "sales_s01"):
+        return [sample_uuid]
     if key == "recipient_count":
         return 2
     if key in ("v1_mature_denominator", "v2_mature_denominator", "mature_cohort_denominator", "upgrade_denominator", "renewal_denominator"):
@@ -77,6 +79,18 @@ def _sample_value_for_id_key(key: str) -> object:
     if key == "cross_tenant_identity":
         return "tenant-2"
     return sample_uuid
+
+
+def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
+    parts = dotted_key.split(".")
+    cur: dict[str, object] = obj
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
 
 
 def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
@@ -120,7 +134,9 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         pid = str(original_ids["payment_id"])
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {pid}", "actual": pid}
     if item_id == "UC-18.return" and chk in ("uc18_returned_state", "uc18_v2_visible", "uc18_v2_submitted"):
-        needle = {"uc18_returned_state": "退回補正", "uc18_v2_visible": "v2", "uc18_v2_submitted": "待法遵覆核"}[chk]
+        if chk == "uc18_v2_visible":
+            return {"check": chk, "kind": "dom", "passed": True, "expected": "token v2", "actual": "v2"}
+        needle = {"uc18_returned_state": "退回補正", "uc18_v2_submitted": "待法遵覆核"}[chk]
         return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {needle}", "actual": needle}
     if item_id == "UC-19.recovered" and chk in ("uc19_independent_approved", "uc19_hr_sees_approved"):
         return {"check": chk, "kind": "dom", "passed": True, "expected": "includes 已核准", "actual": "已核准"}
@@ -168,7 +184,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         return {"check": chk, "kind": "dom", "passed": True, "expected": value, "actual": value}
     if item_id == "X10" and chk == "x10_v2_approved_visible":
         rv = str(original_ids["rule_version"])
-        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {rv}", "actual": rv}
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"{rv} · 已核准 or {rv} · 生效中", "actual": f"{rv} · 已核准"}
     if item_id == "X10" and chk in ("x10_v1_mature_denominator_visible", "x10_v2_mature_denominator_visible"):
         version = "v1" if "v1" in chk else "v2"
         value = f"o・{version}・m · 100／10"
@@ -206,12 +222,72 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     for req_key in contract.get("required_original_id_keys", ()):  # type: ignore[union-attr]
         original_ids[str(req_key)] = _sample_value_for_id_key(str(req_key))
 
+    # Apply realistic R5 version increments & distinct entity IDs per scenario
+    if item_id in ("UC-16.normal", "UC-16.exception"):
+        original_ids.update(before_version=1, refund_version=2)
+    elif item_id == "UC-16.return":
+        original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
+    elif item_id == "UC-17.normal":
+        original_ids.update(before_version=1, aml_version=2)
+    elif item_id in ("UC-17.return", "UC-17.recovered"):
+        original_ids.update(before_version=1, after_escalate_version=2, case_version=3)
+    elif item_id == "UC-18.return":
+        original_ids.update(
+            before_version=1, after_return_version=2, after_revise_version=3,
+            material_version=4, revised_revision=2, revised_revision_sha256="b" * 64,
+        )
+    elif item_id == "UC-18.normal":
+        original_ids.update(
+            before_version=1, after_approve_version=2, material_version=3,
+            approved_revision=2, approved_revision_sha256="c" * 64,
+        )
+    elif item_id == "UC-19.normal":
+        original_ids.update(period="2026-12", before_staff_revision=1, change_version=1)
+    elif item_id == "UC-19.return":
+        original_ids.update(before_work_version=1, recuse_revision=2, work_version=3)
+    elif item_id == "UC-19.recovered":
+        original_ids.update(before_change_revision=1, change_version=2)
+    elif item_id == "UC-20.normal":
+        original_ids.update(before_version=1, after_workpaper_version=2, version=3)
+    elif item_id in ("UC-20.exception", "UC-20.return"):
+        original_ids.update(before_version=1, version=2)
+    elif item_id == "UC-20.recovered":
+        original_ids.update(before_version=1, after_remediation_version=2, after_review_version=3, version=4)
+    elif item_id in ("UC-21.exception", "UC-21.recovered"):
+        original_ids.update(before_version=1, recovery_version=2)
+    elif item_id == "F10":
+        original_ids.update(before_version=1, application_version=2)
+    elif item_id == "F14":
+        original_ids.update(before_version=1, case_version=2)
+    elif item_id == "keyboard":
+        original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
+    elif item_id == "handoff":
+        original_ids.update(stale_before_version=1, stale_recovery_id="00000000-0000-4000-8000-000000000041")
+    elif item_id == "X5":
+        original_ids.update(
+            v1_version_id="00000000-0000-4000-8000-000000000011",
+            v2_version_id="00000000-0000-4000-8000-000000000012",
+            v1_version_number=1, v2_version_number=2,
+        )
+    elif item_id == "receipts":
+        original_ids.update(recomputed_pack_sha256=original_ids["audit_pack_sha256"])
+
     http_responses: list[dict[str, object]] = []
     for rule in contract["required_http"]:  # type: ignore[union-attr]
         sample_path = _sample_path_for_regex(str(rule["path_desc"])).replace("(", "").replace(")", "")
-        bind_key = rule.get("bind_id_key")
-        if bind_key and bind_key in original_ids:
-            sample_path = sample_path.replace("00000000-0000-4000-8000-000000000001", str(original_ids[str(bind_key)]))
+        bind_keys = rule.get("bind_id_keys")
+        if bind_keys:
+            keys_iter = iter(bind_keys)  # type: ignore[arg-type]
+            sample_path = re.sub(
+                r"00000000-0000-4000-8000-000000000001",
+                lambda _m: str(original_ids[str(next(keys_iter))]),
+                sample_path,
+                count=len(bind_keys),  # type: ignore[arg-type]
+            )
+        else:
+            bind_key = rule.get("bind_id_key")
+            if bind_key and bind_key in original_ids:
+                sample_path = sample_path.replace("00000000-0000-4000-8000-000000000001", str(original_ids[str(bind_key)]), 1)
         entry: dict[str, object] = {
             "method": rule["method"],
             "path": sample_path,
@@ -219,16 +295,28 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         }
         if rule["expected"]:
             entry["expected"] = True
-        if rule["if_match"]:
+        if_match_key = rule.get("if_match_from_id_key")
+        if if_match_key:
+            entry["if_match"] = f'"{original_ids[str(if_match_key)]}"'
+        elif rule["if_match"]:
             entry["if_match"] = '"1"'
         if rule.get("role"):
             entry["role"] = rule["role"]
         elif rule.get("role_from_id_key"):
             entry["role"] = str(original_ids[str(rule["role_from_id_key"])])
+        req_body: dict[str, object] = {}
         if rule.get("body_fields"):
-            entry["request_body"] = dict(rule["body_fields"])  # type: ignore[arg-type]
-            if item_id == "X10":
-                entry["request_body"]["number"] = 2
+            req_body.update(dict(rule["body_fields"]))  # type: ignore[arg-type]
+        if rule.get("body_id_keys"):
+            for bkey, id_key in rule["body_id_keys"].items():  # type: ignore[union-attr]
+                _set_nested(req_body, str(bkey), original_ids[str(id_key)])
+        if item_id == "UC-19.normal" and rule["method"] == "POST":
+            _set_nested(req_body, "details.instruments", ["TWSE:2330"])
+            req_body["evidence_id"] = "00000000-0000-4000-8000-000000000099"
+        if item_id == "X10" and req_body:
+            req_body["number"] = 2
+        if req_body:
+            entry["request_body"] = req_body
         http_responses.append(entry)
 
     if item_id == "UC-15.return":
@@ -561,7 +649,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("wrong_role_approve", lambda it: it["http_responses"][2].__setitem__("role", "marketing"), "missing ordered sales-supervisor-2 approve POST"),
             ("mismatched_number", lambda it: it["http_responses"][2]["request_body"].__setitem__("number", 3), "missing ordered sales-supervisor-2 approve POST"),
             ("out_of_order_approve_before_sim", lambda it: it["http_responses"].__setitem__(slice(1, 3), [it["http_responses"][2], it["http_responses"][1]]), "missing ordered sales-supervisor-2 approve POST"),
-            ("bogus_v2_approved_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(expected="0", actual="0"), "must verify 'v2'"),
+            ("bogus_v2_approved_dom", lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(expected="0", actual="0"), "must verify exact 'v2'"),
         ]
         for label, mut, err in x10_cases:
             with self.subTest(case=f"x10_{label}"):
@@ -664,12 +752,16 @@ class RemainingReceiptTests(unittest.TestCase):
 
         if path:
             # Historical R3 artifact 17936393794 has the pre-fix UC-16.exception
-            # role race (finance-operator on POST /execution) and literal SHA-256
-            # checks on UC-20. The hardened full-bundle validator MUST catch it;
-            # validate UC-15.normal item-level mutations directly in memory.
-            with self.assertRaisesRegex(ValueError, "UC-16.exception|UC-20"):
+            # role race, literal SHA-256 checks on UC-20, and R4/R5 missing DOM checks.
+            with self.assertRaisesRegex(ValueError, "UC-16.exception|UC-20|F01"):
                 validate(original)
-            item_ok = next(i for i in original["items"] if i["id"] == "UC-15.normal")
+            item_ok = deepcopy(next(i for i in original["items"] if i["id"] == "UC-15.normal"))
+            # R5 also rejects the historical R3 trace_version == entity_id collision;
+            # confirm that, then normalize the version key to test UC-15 DOM mutations.
+            with self.assertRaisesRegex(ValueError, "cannot equal entity ID"):
+                ro._validate_item(item_ok, {"UC-15.normal"}, original["images"], None, {})
+            item_ok["original_ids"].pop("trace_version", None)
+            item_ok["original_ids"]["invoice_version"] = 1
             self.assertEqual(ro._validate_item(item_ok, {"UC-15.normal"}, original["images"], None, {}), ("UC-15.normal", "passed"))
             for case, value in [
                 ("self", "0"), ("tenfold", label + "360000 TWD ／ 7200 TWD ／ 352800 TWD"),
@@ -1324,6 +1416,153 @@ class RemainingReceiptTests(unittest.TestCase):
             scope="kpi",
         )
         self.assertFalse(res2["skip"])
+
+    def test_r5_finding3_all_seven_repros_and_generalizations(self) -> None:
+        # Build a clean valid remaining-all bundle and verify single-field mutations fail
+        def check_rejected(item_id: str, mutator, label: str) -> None:
+            images: dict[str, str] = {}
+            base = _make_item(item_id, images, None)
+            ro._validate_item(base, set(ro.SCOPES["remaining-all"]), images, None, {})
+            mut = deepcopy(base)
+            mutator(mut)
+            with self.assertRaises(ValueError, msg=f"expected rejection for {label}"):
+                ro._validate_item(mut, set(ro.SCOPES["remaining-all"]), images, None, {})
+
+        # 1. UC-17.entry POST original_payment_id swapped
+        check_rejected(
+            "UC-17.entry",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST")["request_body"].update(
+                original_payment_id="00000000-0000-4000-8000-000000000099"
+            ),
+            "UC-17.entry wrong original_payment_id",
+        )
+        # 2. UC-18.normal uses revision=1 and sha='a'*64
+        check_rejected(
+            "UC-18.normal",
+            lambda it: next(r for r in it["http_responses"] if "/uses" in r["path"])["request_body"].update(
+                revision=1, revision_sha256="a" * 64
+            ),
+            "UC-18.normal uses rev1",
+        )
+        # 3. UC-20.return review URL finding UUID swapped
+        def swap_finding(it: dict[str, object], needle: str) -> None:
+            for r in it["http_responses"]:  # type: ignore[union-attr]
+                if r["method"] == "POST" and needle in r["path"]:
+                    r["path"] = re.sub(
+                        r"/findings/[^/]+/",
+                        "/findings/00000000-0000-4000-8000-000000000098/",
+                        r["path"],
+                    )
+        check_rejected("UC-20.return", lambda it: swap_finding(it, "/review"), "UC-20.return wrong finding UUID")
+        # 4. UC-19.normal remove request_body
+        check_rejected(
+            "UC-19.normal",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").pop("request_body", None),
+            "UC-19.normal missing request_body",
+        )
+        # 5. UC-16.normal if_match '"9999"'
+        check_rejected(
+            "UC-16.normal",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").update(if_match='"9999"'),
+            "UC-16.normal bad if_match",
+        )
+        # 6a. UC-16.return remove both POST if_match & reverse http_responses
+        def strip_ifmatch_and_reverse(it: dict[str, object]) -> None:
+            for r in it["http_responses"]:  # type: ignore[union-attr]
+                if r["method"] == "POST":
+                    r.pop("if_match", None)
+            it["http_responses"].reverse()  # type: ignore[union-attr]
+        check_rejected("UC-16.return", strip_ifmatch_and_reverse, "UC-16.return no if_match + reversed")
+        # 6b. UC-16.return reverse order ONLY (keeping valid if_match headers)
+        check_rejected("UC-16.return", lambda it: it["http_responses"].reverse(), "UC-16.return reversed only")
+        # 7. UC-18.return uc18_v2_visible.actual = 'v20'
+        check_rejected(
+            "UC-18.return",
+            lambda it: next(a for a in it["assertions"] if a["check"] == "uc18_v2_visible").update(actual="v20"),
+            "UC-18.return v20 substring",
+        )
+
+        # Generalizations
+        check_rejected("UC-20.exception", lambda it: swap_finding(it, "/remediation"), "UC-20.exception wrong finding")
+        check_rejected(
+            "UC-20.exception",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").update(if_match='"99"'),
+            "UC-20.exception wrong if_match",
+        )
+        check_rejected("UC-20.recovered", lambda it: it["http_responses"].reverse(), "UC-20.recovered reversed")
+        check_rejected("UC-20.recovered", lambda it: swap_finding(it, "/review"), "UC-20.recovered wrong finding")
+        check_rejected(
+            "UC-21.exception",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").update(if_match='"99"'),
+            "UC-21.exception wrong if_match",
+        )
+        check_rejected(
+            "UC-21.recovered",
+            lambda it: next(r for r in it["http_responses"] if r["method"] == "POST").update(if_match='"99"'),
+            "UC-21.recovered wrong if_match",
+        )
+        check_rejected("UC-18.return", lambda it: it["http_responses"].reverse(), "UC-18.return reversed")
+        check_rejected("UC-17.return", lambda it: it["http_responses"].reverse(), "UC-17.return reversed")
+        check_rejected(
+            "X10",
+            lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(actual="v20 · 已核准"),
+            "X10 v20 substring",
+        )
+        check_rejected(
+            "X10",
+            lambda it: next(a for a in it["assertions"] if a["check"] == "x10_v2_approved_visible").update(actual="v2 · 草稿"),
+            "X10 missing approved status",
+        )
+
+    def test_r5_finding2_rejects_entity_id_as_version_and_preserves_contract_uuids(self) -> None:
+        sample_uuid = "8a4f469f-16bb-455a-a59e-167ccb4792dd"
+        for item_id, extra_ids in (
+            ("UC-15.normal", {"recognition_id": sample_uuid, "analytics_version": sample_uuid}),
+            ("UC-16.entry", {"settlement_import_id": sample_uuid, "trace_version": sample_uuid}),
+            ("UC-21.entry", {"unknown_delivery": sample_uuid, "recovery_version": sample_uuid}),
+            ("UC-17.exception", {"aml_case_id": sample_uuid, "case_version": sample_uuid}),
+        ):
+            images: dict[str, str] = {}
+            it = _make_item(item_id, images, None)
+            it["original_ids"].update(extra_ids)  # type: ignore[union-attr]
+            if item_id == "UC-17.exception":
+                for r in it["http_responses"]:  # type: ignore[union-attr]
+                    if "/aml/cases/" in r["path"]:
+                        r["path"] = f"/api/v1/aml/cases/{sample_uuid}"
+            with self.assertRaisesRegex(ValueError, "cannot equal entity ID"):
+                ro._validate_item(it, set(ro.SCOPES["remaining-all"]), images, None, {})
+
+        # Genuine contract UUID evaluation_version (distinct from assessment_id) remains valid
+        images_f03: dict[str, str] = {}
+        f03 = _make_item("F03", images_f03, None)
+        self.assertNotEqual(f03["original_ids"]["assessment_id"], f03["original_ids"]["evaluation_version"])  # type: ignore[index]
+        ro._validate_item(f03, set(ro.SCOPES["remaining-all"]), images_f03, None, {})
+
+    def test_r5_finding1_rejects_old_r4_smoke_items(self) -> None:
+        env_zip = os.environ.get("UX4_R5_OPERATIONS_ZIP")
+        zip_path = Path(env_zip) if env_zip else Path("/tmp/ux4-r4-reconcile/rem.zip")
+        if not zip_path.exists():
+            self.skipTest("R4 operations.zip not present")
+        with ZipFile(zip_path) as zf:
+            raw = json.loads(zf.read("evidence/operations.json").decode("utf-8"))
+        with self.assertRaises(ValueError):
+            ro.validate_operations_data(
+                raw,
+                expected_ids=ro.SCOPES["remaining-all"],
+                candidate_sha=str(raw["tool_sha"]),
+                product_sha=str(raw["product_sha"]),
+                uat_pr=int(raw["uat_pr"]),
+                runner_sha=str(raw["runner_sha"]),
+            )
+        expected_ids = set(ro.SCOPES["remaining-all"])
+        images = raw["images"]
+        for bad_id in (
+            "UC-19.return", "UC-15.recovered", "UC-21.recovered", "X5",
+            "F01", "F05", "F10", "F14", "forms", "keyboard", "handoff", "receipts",
+        ):
+            it = next(x for x in raw["items"] if x["id"] == bad_id)
+            with self.assertRaises(ValueError, msg=f"R4 false-pass {bad_id} must be rejected"):
+                ro._validate_item(it, expected_ids, images, None, {})
 
 
 if __name__ == "__main__":

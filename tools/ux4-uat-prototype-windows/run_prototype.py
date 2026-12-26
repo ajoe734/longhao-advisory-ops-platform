@@ -89,6 +89,33 @@ def _is_any_valid_proto_frame(frame: str) -> bool:
     return VALID_INDEX_FRAME_RE.fullmatch(s) is not None or VALID_UC_STATE_FRAME_RE.fullmatch(s) is not None
 
 
+def expected_roles_for_nav(uc: str, nav_key: str) -> tuple[str, str]:
+    """Mirror prototype.mjs expectedRolesForNav exactly for expected binding."""
+    uc_num = int(uc[3:])
+    next_uc = f"UC-{uc_num + 1:02}" if uc_num < 21 else None
+    if nav_key == "index":
+        return ("00:索引", f"{uc}:入口")
+    if nav_key == "01":
+        return (f"{uc}:入口", f"{uc}:正常")
+    if nav_key == "02":
+        return (f"{uc}:入口", f"{uc}:例外")
+    if nav_key == "03":
+        return (f"{uc}:例外", f"{uc}:退回")
+    if nav_key == "04":
+        return (f"{uc}:退回", f"{uc}:恢復")
+    if nav_key == "05":
+        return (f"{uc}:正常", f"{uc}:入口")
+    if nav_key == "06":
+        return (f"{uc}:正常", f"{next_uc}:入口" if next_uc is not None else "INDEX_OR_ANY_UC_NOT_UC-21_NORMAL")
+    if nav_key == "07":
+        return (f"{uc}:恢復", f"{uc}:入口")
+    if nav_key == "08":
+        return (f"{uc}:恢復", f"{next_uc}:入口" if next_uc is not None else "INDEX_OR_ANY_UC_NOT_UC-21_RECOVERED")
+    if nav_key in ("09", "10"):
+        return (f"{uc}:ANY", "VALID_FRAME_DIFFERENT_FROM_SOURCE")
+    raise ValueError(f"unknown nav_key {nav_key!r}")
+
+
 def validate_graph_transition(item_id: str, observed_source: str, observed_dest: str) -> None:
     """Validate observed source/destination frames against coverage.json + 05-prototype-map."""
     meta = PROTOTYPE_ENTRIES[item_id]
@@ -420,15 +447,20 @@ def _validate_item(
             gate_chk["expected"] == "none" and gate_chk["actual"] == "none",
             f"{item_id}: no_midrun_security_gate mismatch: expected={gate_chk['expected']!r} actual={gate_chk['actual']!r}",
         )
+        exp_src_role, exp_dst_role = expected_roles_for_nav(str(expected_meta["uc"]), str(expected_meta["nav_key"]))
         src_chk = dom_by_name["source_frame_matches_graph"]
         require(
-            src_chk["actual"] == src_frame,
-            f"{item_id}: source_frame_matches_graph actual={src_chk['actual']!r} disagrees with observed_source_frame={src_frame!r}",
+            src_chk["actual"] == src_frame
+            and src_chk["expected"] in (exp_src_role, src_frame),
+            f"{item_id}: source_frame_matches_graph expected={src_chk['expected']!r} actual={src_chk['actual']!r} "
+            f"disagrees with expected_source_role={exp_src_role!r} or observed_source_frame={src_frame!r}",
         )
         dst_chk = dom_by_name["destination_frame_matches_graph"]
         require(
-            dst_chk["actual"] == dst_frame,
-            f"{item_id}: destination_frame_matches_graph actual={dst_chk['actual']!r} disagrees with observed_destination_frame={dst_frame!r}",
+            dst_chk["actual"] == dst_frame
+            and dst_chk["expected"] in (exp_dst_role, dst_frame),
+            f"{item_id}: destination_frame_matches_graph expected={dst_chk['expected']!r} actual={dst_chk['actual']!r} "
+            f"disagrees with expected_dest_role={exp_dst_role!r} or observed_destination_frame={dst_frame!r}",
         )
         expected_transition = f"{src_frame} ({src_node_id}) -> {dst_frame} ({dst_node_id})"
         tr_chk = dom_by_name["frame_transition_occurred"]
