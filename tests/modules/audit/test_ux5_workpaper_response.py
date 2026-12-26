@@ -335,7 +335,7 @@ def test_closed_findings_block_new_responses_but_keep_read(case, schemas):  # no
     finding_path = f"{plan_path}/findings/{case['finding_id']}"
 
     rem = checked(post(client, f"{finding_path}/remediation", {
-        "summary": "已改善", "evidence_text": "新控制運作樣本",
+        "summary": "已改善", "evidence_text": "新控制運作樣本", "evidence_asset_ids": [str(uuid4())],
     }, OWNER, version=6), 200, schemas, "AuditFindingReceipt")
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     checked(post(client, f"{finding_path}/review", {

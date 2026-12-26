@@ -85,12 +85,16 @@ def extension_of(response, status, version, replayed=False):
 
 @pytest.fixture
 def case(platform, schemas):  # noqa: F811
+    from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
     client, runtime = platform
     source = source_event(client)
-    path, _ = approve_plan(client, plan_body(client, source), LEAD, schemas)
-    plan = checked(post(client, path + "/samples", {
-        "source_event_id": source["id"], "selection_reason": "合成選樣", "collection_minutes": 5,
-    }, version=2), 201, schemas, "AuditPlanDetail")
+    draft = plan_body(client, source)
+    with synthetic_control_population(client, draft, source, selected_outcome="success") as chosen:
+        path, _ = approve_plan(client, draft, LEAD, schemas)
+        plan = checked(post(client, path + "/samples", {
+            "source_event_id": chosen["id"], "selection_reason": "合成選樣", "collection_minutes": 5,
+        }, version=2), 201, schemas, "AuditPlanDetail")
     plan = checked(post(client, path + "/workpapers", {
         "title": "合成底稿", "procedure": "核對控制紀錄", "conclusion": "待補佐證",
         "sample_ids": [plan["samples"][0]["id"]],

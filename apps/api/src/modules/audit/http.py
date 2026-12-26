@@ -15,42 +15,21 @@ from starlette.concurrency import run_in_threadpool
 
 from longhao_platform.contracts import ROOT
 from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
+from .access_request import APPROVER, DECIDE_ACCESS, REQUEST_ACCESS
 from .repository import AuditConfig, SyntheticPlans
 from .evidence import AUDITOR, OWNER, M14AuditEvidence, directory
 from .finding_extension import DECIDE_EXTENSION, REQUEST_EXTENSION
-from .service import APPROVE, CREATE, FINDING, PLAN, REMEDIATE, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER, AuditService
-from .workpaper_response import EVIDENCE_STATUSES, RESPOND_WORKPAPER
+from .service import (
+    APPROVE, CREATE, FINDING, PLAN, RECORD_GAP, REMEDIATE, REPORT, REVIEW, REVISE, SAMPLE, SEAL, WORKPAPER,
+    AuditService,
+)
+from .workpaper_response import RESPOND_WORKPAPER
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
 _ETAG = re.compile(rb'^"([1-9][0-9]{0,17})"$')
 _OWNER_COMMANDS = {REMEDIATE, REQUEST_EXTENSION, RESPOND_WORKPAPER}
-_AUDITED_REFUSAL_COMMANDS = {REQUEST_EXTENSION, DECIDE_EXTENSION, RESPOND_WORKPAPER}
-
-
-def _object(**properties) -> dict:
-    return {"type": "object", "additionalProperties": False, "properties": properties, "required": list(properties)}
-
-
-_TEXT = {"type": "string", "minLength": 1, "maxLength": 2000}
-# Local until the contract steward publishes these requests in OpenAPI. The
-# number and length of extensions are TBD, so no limit is stated here.
-_LOCAL_SCHEMAS = {
-    "AuditFindingExtensionRequest": _object(
-        reason=_TEXT, interim_controls=_TEXT, residual_risk=_TEXT,
-        requested_due_on={"type": "string", "format": "date"},
-    ),
-    "AuditFindingExtensionDecision": _object(
-        decision={"type": "string", "enum": ["approve", "reject"]}, note=_TEXT,
-    ),
-    "AuditWorkpaperResponseRequest": {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "explanation": _TEXT,
-            "evidence_status": {"type": "string", "enum": list(EVIDENCE_STATUSES)},
-        },
-        "required": ["explanation"],
-    },
+_AUDITED_REFUSAL_COMMANDS = {
+    REQUEST_EXTENSION, DECIDE_EXTENSION, RESPOND_WORKPAPER, REQUEST_ACCESS, DECIDE_ACCESS,
 }
 
 
@@ -59,11 +38,9 @@ def _components() -> dict:
     return yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _validator(name: str) -> Draft202012Validator:
-    schema = _LOCAL_SCHEMAS.get(name) or {
-        "$ref": f"#/components/schemas/{name}", "components": _components(),
-    }
+    schema = {"$ref": f"#/components/schemas/{name}", "components": _components()}
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
 
@@ -89,13 +66,29 @@ async def _request_body(request: Request, name: str) -> dict:
     if any(item == "" for item in cleaned.values()):
         raise PlatformError(422, "AUDIT_REQUIRED_TEXT")
     # UUID values are identifiers, including when the client writes them in uppercase.
-    for key in ("reviewer_id", "source_event_id", "owner_id", "workpaper_id"):
+    for key in ("reviewer_id", "source_event_id", "owner_id", "workpaper_id", "supersedes_plan_id", "related_finding_id"):
         if key in cleaned:
             cleaned[key] = str(UUID(cleaned[key]))
     if "sample_ids" in cleaned:
         cleaned["sample_ids"] = [str(UUID(item)) for item in cleaned["sample_ids"]]
         if len(cleaned["sample_ids"]) != len(set(cleaned["sample_ids"])):
             raise PlatformError(422, "AUDIT_DUPLICATE_REFERENCE")
+    for list_key in ("evidence_asset_ids", "recheck_sample_ids"):
+        if list_key in cleaned:
+            cleaned[list_key] = [str(UUID(item)) for item in cleaned[list_key]]
+    for str_list_key in ("corrective_actions", "unmet_conditions"):
+        if str_list_key in cleaned:
+            cleaned[str_list_key] = [item.strip() for item in cleaned[str_list_key]]
+            if any(item == "" for item in cleaned[str_list_key]):
+                raise PlatformError(422, "AUDIT_REQUIRED_TEXT")
+    if "missing_evidence" in cleaned:
+        normalized_missing = []
+        for item in cleaned["missing_evidence"]:
+            entry = {k: v.strip() if isinstance(v, str) else v for k, v in item.items()}
+            if not entry["kind"] or ("note" in entry and not entry["note"]):
+                raise PlatformError(422, "AUDIT_REQUIRED_TEXT")
+            normalized_missing.append(entry)
+        cleaned["missing_evidence"] = normalized_missing
     if "scopes" in cleaned:
         cleaned["scopes"] = [{**row, "aggregate_id": str(UUID(row["aggregate_id"]))} for row in cleaned["scopes"]]
         if len(cleaned["scopes"]) != len({(row["aggregate_type"], row["aggregate_id"]) for row in cleaned["scopes"]}):
@@ -134,12 +127,15 @@ def register(runtime) -> None:
             staff_directory=providers.directory, sampling_policy=providers.sampling_policy,
         )
     elif runtime.config.synthetic_providers:
+        from longhao_platform.synthetic_projections import SyntheticM14AuditSource
         from longhao_platform.synthetic_world import existing_world
 
         world = existing_world(runtime)
         if world is not None:
-            audit = AuditService(runtime, M14AuditEvidence(world), repository=SyntheticPlans(runtime),
-                                 staff_directory=directory)
+            audit = AuditService(
+                runtime, M14AuditEvidence(source=SyntheticM14AuditSource(world)),
+                repository=SyntheticPlans(runtime), staff_directory=directory,
+            )
 
     def authenticate(request: Request):
         # Preserve first-value auth semantics without collapsing command keys or
@@ -175,19 +171,23 @@ def register(runtime) -> None:
             headers["Idempotency-Replayed"] = str(replayed).lower()
         return JSONResponse(plan, status_code=status, headers=headers)
 
-    async def mutate(request, name, schema, *, plan_id=None, finding_id=None, workpaper_id=None, extension_id=None, status=200):
+    async def mutate(request, name, schema, *, plan_id=None, finding_id=None, workpaper_id=None,
+                     extension_id=None, request_id=None, status=200):
         owner = name in _OWNER_COMMANDS
+        approver = name == DECIDE_ACCESS
+        allowed_roles = APPROVER if approver else (OWNER if owner else AUDITOR)
         principal = authenticate(request)
         correlation = UUID(request.state.correlation_id)
         try:
-            admit(principal, OWNER if owner else AUDITOR)
+            admit(principal, allowed_roles)
             if name != CREATE:
                 await run_in_threadpool(
-                    audit.check_access, principal, plan_id, finding_id, workpaper_id=workpaper_id, owner=owner,
+                    audit.check_access, principal, plan_id, finding_id,
+                    workpaper_id=workpaper_id, owner=owner, approver=approver,
                 )
         except PlatformError as error:
-            # These refusals precede the bus. Extensions and workpaper responses
-            # must still leave a denial entry naming only the plan.
+            # These refusals precede the bus. Extensions, workpaper responses and
+            # access requests must still leave a denial entry naming only the plan.
             if name in _AUDITED_REFUSAL_COMMANDS and audit is not None and error.status in {403, 404}:
                 refused = Command(f"m14.{name}", PLAN, plan_id, 0, "", {}, correlation)
                 await run_in_threadpool(audit.bus.store.record_denial, refused, principal, error.code)
@@ -198,11 +198,18 @@ def register(runtime) -> None:
             plan_id = uuid5(_NAMESPACE, f"{principal.tenant_id}:{principal.actor_id}:{key}")
         body = await _request_body(request, schema)
         if finding_id is not None:
-            body["finding_id"] = str(finding_id)
+            if "related_finding_id" in body and body["related_finding_id"] != str(finding_id):
+                raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+            if name == FINDING:
+                body["related_finding_id"] = str(finding_id)
+            else:
+                body["finding_id"] = str(finding_id)
         if workpaper_id is not None:
             body["workpaper_id"] = str(workpaper_id)
         if extension_id is not None:
             body["extension_id"] = str(extension_id)
+        if request_id is not None:
+            body["request_id"] = str(request_id)
         command = Command(f"m14.{name}", PLAN, plan_id, version, key, body, correlation)
         try:
             result = await run_in_threadpool(audit.bus.execute, command, principal)
@@ -226,9 +233,68 @@ def register(runtime) -> None:
         principal = actor(request)
         return response(audit.read_plan(principal, plan_id))
 
+    @router.patch("/plans/{plan_id}", operation_id=REVISE)
+    async def revise(request: Request, plan_id: UUID):
+        return await mutate(request, REVISE, "AuditPlanRequest", plan_id=plan_id)
+
     @router.post("/plans/{plan_id}/approval", operation_id=APPROVE)
     async def approve(request: Request, plan_id: UUID):
-        return await mutate(request, APPROVE, "AuditReason", plan_id=plan_id)
+        return await mutate(request, APPROVE, "AuditPlanApprovalRequest", plan_id=plan_id)
+
+    @router.post("/plans/{plan_id}/amendments", status_code=201, operation_id="amend_audit_plan")
+    async def amend(request: Request, plan_id: UUID):
+        principal = actor(request)
+        correlation = UUID(request.state.correlation_id)
+        prior = await run_in_threadpool(audit.read_plan, principal, plan_id)
+        if str(principal.actor_id) != prior["lead_id"]:
+            refused = Command(f"m14.{CREATE}", PLAN, plan_id, 0, "", {}, correlation)
+            await run_in_threadpool(audit.bus.store.record_denial, refused, principal, "AUDIT_LEAD_REQUIRED")
+            raise PlatformError(403, "AUDIT_LEAD_REQUIRED")
+        if prior["state"] not in {"fieldwork", "evidence_ready", "reported"}:
+            raise PlatformError(409, "AUDIT_STATE_CONFLICT")
+        if _expected_version(request) != prior["version"]:
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        key = _idempotency_key(request)
+        patch = await _request_body(request, "AuditPlanAmendmentRequest")
+        merged = {
+            **{k: prior[k] for k in ("kind", "title", "objective", "period_start", "period_end", "scopes", "reviewer_id")},
+            **patch,
+            "supersedes_plan_id": str(plan_id),
+        }
+        new_plan_id = uuid5(_NAMESPACE, f"{principal.tenant_id}:{principal.actor_id}:amend:{plan_id}:{key}")
+        command = Command(f"m14.{CREATE}", PLAN, new_plan_id, 0, key, merged, correlation)
+        try:
+            result = await run_in_threadpool(audit.bus.execute, command, principal)
+        except PlatformError as error:
+            if error.status == 403:
+                await run_in_threadpool(audit.bus.store.record_denial, command, principal, error.code)
+            raise
+        return response(dict(result.response), 201, result.replayed)
+
+    @router.get("/plans/{plan_id}/population", operation_id="get_audit_plan_population")
+    def population(request: Request, plan_id: UUID):
+        principal = actor(request)
+        return response(audit.read_population(principal, plan_id))
+
+    @router.post("/plans/{plan_id}/population-gaps", status_code=201, operation_id=RECORD_GAP)
+    async def population_gap(request: Request, plan_id: UUID):
+        return await mutate(request, RECORD_GAP, "AuditPopulationGapRequest", plan_id=plan_id, status=201)
+
+    @router.post("/plans/{plan_id}/access-requests", status_code=201, operation_id=REQUEST_ACCESS)
+    async def request_access(request: Request, plan_id: UUID):
+        return await mutate(request, REQUEST_ACCESS, "AuditAccessRequestCreate", plan_id=plan_id, status=201)
+
+    @router.get("/plans/{plan_id}/access-requests", operation_id="list_audit_access_requests")
+    def access_requests(request: Request, plan_id: UUID):
+        principal = actor(request, AUDITOR | APPROVER)
+        return response(audit.read_access_requests(principal, plan_id))
+
+    @router.post("/plans/{plan_id}/access-requests/{request_id}/decision", operation_id=DECIDE_ACCESS)
+    async def decide_access(request: Request, plan_id: UUID, request_id: UUID):
+        return await mutate(
+            request, DECIDE_ACCESS, "AuditAccessRequestDecision",
+            plan_id=plan_id, request_id=request_id,
+        )
 
     @router.get("/plans/{plan_id}/source-events", operation_id="list_audit_plan_source_events")
     def sources(request: Request, plan_id: UUID, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
@@ -266,6 +332,11 @@ def register(runtime) -> None:
     @router.post("/plans/{plan_id}/findings", status_code=201, operation_id=FINDING)
     async def finding(request: Request, plan_id: UUID):
         return await mutate(request, FINDING, "AuditFindingRequest", plan_id=plan_id, status=201)
+
+    @router.post("/plans/{plan_id}/findings/{finding_id}/recurrence", status_code=201,
+                 operation_id="create_audit_recurrence_finding")
+    async def recurrence_finding(request: Request, plan_id: UUID, finding_id: UUID):
+        return await mutate(request, FINDING, "AuditFindingRequest", plan_id=plan_id, finding_id=finding_id, status=201)
 
     @router.post("/plans/{plan_id}/findings/{finding_id}/remediation", operation_id=REMEDIATE)
     async def remediate(request: Request, plan_id: UUID, finding_id: UUID):

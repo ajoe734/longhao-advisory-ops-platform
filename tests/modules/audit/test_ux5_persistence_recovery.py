@@ -181,7 +181,7 @@ def test_postgres_restart_and_transactions(cluster):
         assert get(client, evidence, REVIEWER).status_code == 404
         assert success(get(client, path)) == saved
         finding = path + "/findings/" + saved["findings"][0]["id"]
-        edit = {"summary": "合成改善說明", "evidence_text": "已補上文件"}
+        edit = {"summary": "合成改善說明", "evidence_text": "已補上文件", "evidence_asset_ids": [str(uuid4())]}
 
         def submit(key):
             return post(client, finding + "/remediation", edit, OWNER, version=7, key=key)

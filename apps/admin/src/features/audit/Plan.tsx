@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  type AuditApi, type DirectoryActor, type Finding, type FindingExtensions, type Plan, type Sample, type Snapshot,
-  findingStates, kinds, planStates, severities, sources, units,
+  type AccessRequestEntry, type AccessRequestList, type AuditApi, type DirectoryActor, type Finding,
+  type FindingExtensions, type Plan, type PopulationBasis, type Sample, type Snapshot,
+  accessRequestStates, findingStates, kinds, missingEvidenceStatuses, outcomes, planStates, severities, sources, units,
 } from "./api";
 import { SourceSelection } from "./SourceSelection";
 import { FindingDeadline } from "./FindingDeadline";
@@ -9,6 +10,16 @@ import { FindingExtension } from "./FindingExtension";
 import { WorkpaperResponsesPanel } from "./WorkpaperResponses";
 import type { CommandIntent } from "./CommandAttempts";
 import { Action, Choice, Input, Note, PlanTenant, UnknownCommands, field } from "./forms";
+
+type ScreenMode = "all" | "S20.1" | "S20.2" | "S20.3";
+
+function lines(value: string): string[] {
+  return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+}
+
+function fmtRate(rate: number | null | undefined): string {
+  return typeof rate === "number" ? `${(rate * 100).toFixed(1)}%` : "不適用";
+}
 
 function go(id: string) {
   const entry = document.getElementById(id);
@@ -19,12 +30,19 @@ function go(id: string) {
 
 export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: DirectoryActor[]; onSave: (plan: Plan) => void }) {
   const [scopes, setScopes] = useState([1]);
-  return <Action scope="target" label="建立計畫並送核定" onSaved={onSave} submit={(data, intent) => api.post<Plan>("/plans", {
-    kind: field(data, "kind"), title: field(data, "title"), objective: field(data, "objective"),
-    period_start: field(data, "period_start"), period_end: field(data, "period_end"),
-    reviewer_id: field(data, "reviewer"),
-    scopes: scopes.map((scope) => ({ aggregate_type: field(data, `type-${scope}`), aggregate_id: field(data, `id-${scope}`) })),
-  }, intent)}>
+  return <Action scope="target" label="建立計畫並送核定" onSaved={onSave} submit={(data, intent) => {
+    const payload: Record<string, unknown> = {
+      kind: field(data, "kind"), title: field(data, "title"), objective: field(data, "objective"),
+      period_start: field(data, "period_start"), period_end: field(data, "period_end"),
+      reviewer_id: field(data, "reviewer"),
+      scopes: scopes.map((scope) => ({ aggregate_type: field(data, `type-${scope}`), aggregate_id: field(data, `id-${scope}`) })),
+    };
+    const supersedes = field(data, "supersedes_plan_id");
+    const resourceImpact = field(data, "resource_impact");
+    if (supersedes) payload.supersedes_plan_id = supersedes;
+    if (resourceImpact) payload.resource_impact = resourceImpact;
+    return api.post<Plan>("/plans", payload, intent);
+  }}>
     <Choice name="kind" label="計畫類型" options={kinds} />
     <Input name="title" label="計畫名稱" />
     <Note name="objective" label="查核目的" />
@@ -37,22 +55,30 @@ export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: 
       {scopes.length > 1 && <button type="button" onClick={() => setScopes((current) => current.filter((item) => item !== scope))}>移除此主體</button>}
     </div>)}
     {scopes.length < 30 && <button type="button" onClick={() => setScopes((current) => [...current, Math.max(...current) + 1])}>增加來源主體</button>}
+    <Input name="supersedes_plan_id" label="關聯原計畫 UUID（變更／緊急版選填）" max={36} required={false} />
+    <Note name="resource_impact" label="範圍與資源影響（變更／緊急版必填）" required={false} />
   </Action>;
 }
 
 export function FindingHistory({ finding, extension }: { finding: Finding; extension?: FindingExtensions }) {
   return <>
     <p>{finding.description}</p>
+    {finding.related_finding_id && <p>再發關聯前次缺失：<code>{finding.related_finding_id}</code></p>}
     <p>{severities[finding.severity]}級 · {units[finding.responsible_unit]} · <FindingDeadline finding={finding} extension={extension} /></p>
     {finding.submissions?.map((item) => <div key={item.id}>
       <p>改善提交紀錄 {item.at} · {item.actor_id} · {item.summary}</p>
       <p>{item.evidence_text}</p>
+      {item.root_cause && <p>根因分析：{item.root_cause}</p>}
+      {item.corrective_actions && item.corrective_actions.length > 0 && <p>改善措施：{item.corrective_actions.join("；")}</p>}
+      {item.evidence_asset_ids && item.evidence_asset_ids.length > 0 && <p>運作證明附件：{item.evidence_asset_ids.join("、")}</p>}
+      {(item.control_period_start || item.control_period_end) && <p>新控制運作期間：{item.control_period_start ?? "未填"} 至 {item.control_period_end ?? "未填"}</p>}
       <p>證據 SHA-256 <code>{item.sha256}</code></p>
     </div>)}
     {finding.reviews?.map((review) => <p key={review.submission_sha256}>
       {review.decision === "close" ? "複查結案" : review.decision === "return" ? "退回補正" : "複查結果未知"}
-      {" · "}{review.at} · {review.actor_id} · {review.note}<br />
-      證據 SHA-256 <code>{review.submission_sha256}</code>
+      {" · "}{review.at} · {review.actor_id} · {review.note}
+      {review.unmet_conditions && review.unmet_conditions.length > 0 && <><br />未滿足條件：{review.unmet_conditions.join("；")}</>}
+      <br />證據 SHA-256 <code>{review.submission_sha256}</code>
     </p>)}
   </>;
 }
@@ -106,31 +132,172 @@ function SampleEvidence({ api, base, sample }: { api: AuditApi; base: string; sa
   </details>;
 }
 
-function PlanFindingItem({ api, plan, row, ownerLabel, paperLinks, canReview, reviewerId, onSavePlan, onExtensionSaved }: {
+function PopulationBasisPanel({ api, planId }: { api: AuditApi; planId: string }) {
+  const [basis, setBasis] = useState<PopulationBasis>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  const load = async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setError("");
+    setBasis(undefined);
+    try {
+      const data = await api.get<PopulationBasis>(`/plans/${planId}/population`, controller.signal);
+      if (controller.signal.aborted) return;
+      if (data?.plan_id !== planId) {
+        setError("母體與鎖樣資料與目前計畫不符，無法顯示。");
+        return;
+      }
+      setBasis(data);
+    } catch (failure) {
+      if (!controller.signal.aborted) {
+        setError(failure instanceof Error && failure.message ? failure.message : "母體與鎖樣依據暫時無法載入。");
+      }
+    } finally {
+      if (request.current === controller) request.current = null;
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  };
+  return <section className="audit-section" aria-label="母體證明與鎖樣依據">
+    <h5>母體證明與鎖樣依據</h5>
+    <button type="button" disabled={loading} onClick={load}>
+      {loading ? "載入中…" : basis ? "重新查詢母體與鎖樣依據" : "查詢母體與鎖樣依據"}
+    </button>
+    {error && <p role="alert">{error}</p>}
+    {basis && <div>
+      <p>政策狀態：{basis.policy_status}（抽樣參數待公司核定）</p>
+      <p>母體快照：{basis.population ? `筆數 ${String(basis.population.count ?? "")} · 來源版本 ${String(basis.population.source_version ?? "")}` : "尚未保存完整母體"}</p>
+      {basis.sample_lock && <p>鎖定樣本：鎖樣版本 {String(basis.sample_lock.lock_version ?? "")} · 母體摘要 <code>{String(basis.sample_lock.population_sha256 ?? "")}</code></p>}
+      {basis.population_gaps.length > 0 && <ol>
+        {basis.population_gaps.map((gap) => <li key={gap.id}>
+          {gap.at} · {gap.code} · 缺漏結果：{gap.missing_outcomes.map((o) => outcomes[o] ?? o).join("、") || "無"} · {gap.note}
+        </li>)}
+      </ol>}
+    </div>}
+  </section>;
+}
+
+function AccessRequestsPanel({ api, plan, onSavePlan }: {
   api: AuditApi;
   plan: Plan;
+  onSavePlan: (saved: Plan) => void;
+}) {
+  const [list, setList] = useState<AccessRequestList>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  const path = `/plans/${plan.id}/access-requests`;
+  const load = async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setError("");
+    setList(undefined);
+    try {
+      const data = await api.get<AccessRequestList>(path, controller.signal);
+      if (controller.signal.aborted) return;
+      if (data?.plan_id !== plan.id) {
+        setError("調閱申請紀錄與目前計畫不符，無法顯示。");
+        return;
+      }
+      setList(data);
+    } catch (failure) {
+      if (!controller.signal.aborted) {
+        setError(failure instanceof Error && failure.message ? failure.message : "調閱申請紀錄暫時無法載入。");
+      }
+    } finally {
+      if (request.current === controller) request.current = null;
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  };
+  const entries: AccessRequestEntry[] = list?.access_requests ?? plan.access_requests ?? [];
+  const hasPending = entries.some((item) => item.state === "pending");
+  const canRequest = plan.state === "fieldwork"
+    && (plan.allowed_actions.includes("sample_audit_evidence") || plan.allowed_actions.includes("seal_audit_evidence_pack"));
+  return <section className="audit-section" aria-label="受限證據調閱申請">
+    <h5>受限證據限目的調閱申請</h5>
+    <p>AML 等受限證據未獲獨立主管核准前不載入敏感內容；申請中仍維持隔離。</p>
+    <button type="button" disabled={loading} onClick={load}>
+      {loading ? "載入中…" : list ? "重新查詢調閱申請" : "查詢調閱申請紀錄"}
+    </button>
+    {error && <p role="alert">{error}</p>}
+    {entries.length === 0 ? <p>尚無調閱申請紀錄。</p> : <ol>
+      {entries.map((entry) => <li key={entry.id}>
+        <p>{entry.at} · {accessRequestStates[entry.state] ?? entry.state} · {entry.purpose} / {entry.scope} · {entry.reason}</p>
+        {entry.decision && <p>核定結果：{entry.decision.decision === "approve" ? "已核准" : "已駁回"} · {entry.decision.actor_id} · {entry.decision.note}</p>}
+        {entry.state === "pending" && <Action scope="target" label="核定調閱申請" version={list?.version ?? plan.version}
+          submit={(form, intent) => api.post<AccessRequestList>(`${path}/${entry.id}/decision`, {
+            decision: field(form, "decision"), note: field(form, "note"),
+          }, intent, list?.version ?? plan.version)}
+          onSaved={(saved) => setList(saved)}>
+          <Choice name="decision" label="調閱核定" options={{ approve: "核准限目的調閱", reject: "駁回申請" }} />
+          <Note name="note" label="核定依據" />
+        </Action>}
+      </li>)}
+    </ol>}
+    {canRequest && !hasPending && <Action scope="target" label="申請限目的調閱權限" version={plan.version}
+      submit={(form, intent) => api.post<Plan>(path, {
+        purpose: "internal_audit", scope: "restricted_aml", reason: field(form, "reason"),
+      }, intent, plan.version)}
+      onSaved={onSavePlan}>
+      <Note name="reason" label="調閱目的與範圍說明" />
+    </Action>}
+  </section>;
+}
+
+function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canReview, canCreateRecurrence, reviewerId, onSavePlan, onExtensionSaved }: {
+  api: AuditApi;
+  plan: Plan;
+  owners: DirectoryActor[];
   row: Plan["findings"][number];
   ownerLabel: string;
   paperLinks: ReactNode;
   canReview: boolean;
+  canCreateRecurrence: boolean;
   reviewerId?: string;
   onSavePlan: (saved: Plan) => void;
   onExtensionSaved?: (saved: FindingExtensions, historical: boolean) => void;
 }) {
   const [extension, setExtension] = useState<FindingExtensions>();
   return <details id={`audit-finding-${row.id}`} tabIndex={-1}>
-    <summary>{row.title} · {severities[row.severity]} · {findingStates[row.state]}</summary>
+    <summary>{row.title} · {severities[row.severity]} · {findingStates[row.state]}{row.related_finding_id ? " · 再發" : ""}</summary>
     <FindingHistory finding={row} extension={extension} /><p>責任人 {ownerLabel}</p>
     <p>關聯底稿 {paperLinks}</p>
     {canReview && row.state === "submitted" &&
-      <Action scope="target" label="提交獨立複查" version={plan.version} onSaved={onSavePlan} submit={(form, intent) => api.post<Plan>(
-        `/plans/${plan.id}/findings/${row.id}/review`, {
-          decision: field(form, "decision"), submission_sha256: row.submissions.at(-1)?.sha256,
-          note: field(form, "note"),
-        }, intent, plan.version,
-      )}>
+      <Action scope="target" label="提交獨立複查" version={plan.version} onSaved={onSavePlan} submit={(form, intent) => {
+        const decision = field(form, "decision");
+        const unmet = lines(field(form, "unmet_conditions"));
+        const payload: Record<string, unknown> = {
+          decision, submission_sha256: row.submissions.at(-1)?.sha256, note: field(form, "note"),
+        };
+        if (decision === "return" && unmet.length) payload.unmet_conditions = unmet;
+        return api.post<Plan>(`/plans/${plan.id}/findings/${row.id}/review`, payload, intent, plan.version);
+      }}>
         <Choice name="decision" label="複查結果" options={{ return: "退回補正", close: "確認結案" }} />
         <Note label="複查依據或補正要求" />
+        <Note name="unmet_conditions" label="未滿足條件（退回時選填，每行一項）" required={false} />
+      </Action>}
+    {canCreateRecurrence && row.state === "closed" && owners.length > 0 &&
+      <Action scope="target" label="建立再發關聯缺失" version={plan.version} onSaved={onSavePlan} submit={(form, intent) => {
+        const ownerId = field(form, "owner");
+        return api.post<Plan>(`/plans/${plan.id}/findings/${row.id}/recurrence`, {
+          title: field(form, "title"), description: field(form, "description"), severity: field(form, "severity"),
+          due_on: field(form, "due"), workpaper_id: row.workpaper_id, owner_id: ownerId,
+          responsible_unit: owners.find((person) => person.id === ownerId)?.responsible_unit,
+        }, intent, plan.version);
+      }}>
+        <Input label="再發缺失名稱" name="title" />
+        <Note label="再發事實與要求" name="description" />
+        <Choice label="缺失分級" name="severity" options={severities} defaultValue={row.severity} />
+        <Input label="改善期限（UTC）" name="due" type="date" />
+        <Choice name="owner" label="責任單位／承辦" options={Object.fromEntries(owners.map((person) =>
+          [person.id, `${person.responsible_unit ? units[person.responsible_unit] : ""}／${person.label}`]))} />
       </Action>}
     <FindingExtension api={api} planId={plan.id} finding={row} version={plan.version} mode="decide"
       reviewerId={reviewerId} extension={extension} onLoaded={setExtension}
@@ -149,6 +316,7 @@ export function PlanDetail({ api, plan, owners, onSave, onExtensionSaved }: {
   // cursor, form and evidence before rendering a new identity or plan.
   const [session, setSession] = useState({ api, key: 0 });
   if (session.api !== api) setSession({ api, key: session.key + 1 });
+  const [mode, setMode] = useState<ScreenMode>("all");
   const base = `/plans/${plan.id}`;
   const can = (action: string) => plan.allowed_actions.includes(action);
   // allowed_actions does not name the extension decision yet. The server returns
@@ -168,85 +336,217 @@ export function PlanDetail({ api, plan, owners, onSave, onExtensionSaved }: {
   const samples = Object.fromEntries(plan.samples.map((row) => [row.id, row.source.action + " · " + row.source.occurred_at]));
   const papers = Object.fromEntries(plan.workpapers.map((row) => [row.id, row.title]));
   const findings = Object.fromEntries(plan.findings.map((row) => [row.id, row.title]));
+
+  const s201Badge = plan.state === "draft"
+    ? { text: "計畫待核定", status: "warning" }
+    : plan.evidence_pack
+      ? { text: "樣本已鎖", status: "ready" }
+      : (plan.population_gaps?.length ?? 0) > 0
+        ? { text: "母體不全", status: "warning" }
+        : { text: planStates[plan.state], status: "normal" };
+  const s202Badge = plan.access_requests?.some((item) => item.state === "pending")
+    ? { text: "調閱權限不足", status: "restricted" }
+    : plan.workpapers.some((paper) => (paper.missing_evidence?.length ?? 0) > 0)
+      ? { text: "原證據缺失", status: "warning" }
+      : plan.samples.length > 0
+        ? { text: "證據齊備", status: "ready" }
+        : { text: "尚待取證", status: "normal" };
+  const s203Badge = plan.findings.some((item) => Boolean(item.related_finding_id))
+    ? { text: "已結案後再發", status: "restricted" }
+    : plan.findings.some((item) => item.state === "returned" || item.original_overdue)
+      ? { text: "逾期／退回", status: "warning" }
+      : plan.findings.some((item) => item.state === "open" || item.state === "submitted")
+        ? { text: "待改善／待複查", status: "normal" }
+        : { text: plan.findings.length > 0 ? "缺失皆已結案" : "尚無缺失", status: "ready" };
+  const showS201 = mode === "all" || mode === "S20.1";
+  const showS202 = mode === "all" || mode === "S20.2";
+  const showS203 = mode === "all" || mode === "S20.3";
+
   const detail = <section className="panel" key={`${session.key}:${plan.tenant_id}:${plan.id}:${plan.scope_sha256}`}>
     <h3>{plan.title}</h3>
     <UnknownCommands api={api} path={base} nested />
+    <div className="audit-mode-bar" role="tablist" aria-label="稽核畫面模式">
+      {([
+        ["all", "全部模式"],
+        ["S20.1", "S20.1 年度稽核計畫與抽樣"],
+        ["S20.2", "S20.2 查核底稿與證據索引"],
+        ["S20.3", "S20.3 缺失改善、獨立複查與報告"],
+      ] as const).map(([key, label]) => <button key={key} type="button" role="tab" aria-selected={mode === key}
+        onClick={() => setMode(key)}>{label}</button>)}
+    </div>
+    <div className="audit-badges" role="group" aria-label="畫面狀態摘要">
+      <span className="audit-badge" data-status={s201Badge.status}>S20.1：{s201Badge.text}</span>
+      <span className="audit-badge" data-status={s202Badge.status}>S20.2：{s202Badge.text}</span>
+      <span className="audit-badge" data-status={s203Badge.status}>S20.3：{s203Badge.text}</span>
+    </div>
     <p>{kinds[plan.kind]} · 計畫版本 {plan.version} · {planStates[plan.state]} · 制度狀態 {plan.policy_status} · {plan.objective}</p>
+    {plan.supersedes_plan_id && <p>變更／緊急關聯原計畫：<code>{plan.supersedes_plan_id}</code> · 資源影響：{plan.resource_impact ?? "未填"}</p>}
     <p>來源期間 {plan.period_start} 至 {plan.period_end}（UTC，含起日、不含迄日）</p>
     <p>主辦 {plan.lead_id} · 指定複查 {plan.reviewer_id}</p>
     <ul>{plan.scopes.map((scope) => <li key={`${scope.aggregate_type}:${scope.aggregate_id}`}>
       {sources[scope.aggregate_type]} <code>{scope.aggregate_id}</code></li>)}</ul>
     <p>範圍 SHA-256 <code>{plan.scope_sha256}</code></p>
-    {plan.approval && <p>核定 {plan.approval.at} · {plan.approval.actor_id} · {plan.approval.note}</p>}
-    {can("approve_audit_plan") && <Action scope="target" label="核定期間與主體" version={plan.version} onSaved={saveMatchingPlan}
-      submit={(form, intent) => post("approval", { note: field(form, "note") }, intent)}><Note label="核定依據" /></Action>}
-    {can("sample_audit_evidence") && <SourceSelection key={plan.version} api={api} base={base} plan={plan} onSave={saveMatchingPlan} />}
-    <h4>證據索引與工時</h4>
-    {!plan.samples.length && <p>尚未選樣。</p>}
-    {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row}
-      key={[row.id, row.source.id, row.source.aggregate_type, row.source.aggregate_id, row.source_sha256, row.captured_at].join(":")} />)}
-    {plan.evidence_pack && <dl>
-      <dt>取證工時／範圍提出至證據可查耗時</dt>
-      <dd>{plan.evidence_pack.collection_minutes} 分鐘／{plan.evidence_pack.elapsed_seconds} 秒</dd>
-      <dt>證據包封存</dt><dd>{plan.evidence_pack.ready_at} · <code>{plan.evidence_pack.sha256}</code></dd>
-    </dl>}
-    {can("seal_audit_evidence_pack") && <Action scope="request" label="封存證據包" version={plan.version} onSaved={saveMatchingPlan}
-      submit={(form, intent) => post("evidence-pack", { note: field(form, "note") }, intent)}><Note label="證據完整性說明" /></Action>}
 
-    <h4>查核底稿</h4>
-    {!plan.workpapers.length && <p>尚無底稿。</p>}
-    {plan.workpapers.map((row) => <details id={`audit-paper-${row.id}`} tabIndex={-1} key={row.id}>
-      <summary>{row.title}</summary><p>{row.procedure}</p><p>{row.conclusion}</p>
-      <p>取證來源 {refLinks("sample", row.sample_ids, samples)}</p>
-      <WorkpaperResponsesPanel api={api} planId={plan.id} workpaperId={row.id} />
-    </details>)}
-    {can("create_audit_workpaper") && <Action scope="target" label="新增底稿" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) =>
-      post("workpapers", {
-        title: field(form, "title"), procedure: field(form, "procedure"), conclusion: field(form, "conclusion"),
-        sample_ids: form.getAll("sample").map(String),
-      }, intent)}>
-      <Input label="底稿名稱" name="title" /><Note label="查核程序" name="procedure" /><Note label="查核結論" name="conclusion" />
-      <label>關聯樣本（可多選）<select name="sample" required multiple>
-        {Object.entries(samples).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
-      </select></label>
-    </Action>}
+    {showS201 && <section aria-label="S20.1 年度稽核計畫與抽樣">
+      {plan.approval && <p>核定 {plan.approval.at} · {plan.approval.actor_id} · {plan.approval.note}</p>}
+      {plan.approval_returns && plan.approval_returns.length > 0 && <div className="audit-section">
+        <h5>計畫退回修正紀錄</h5>
+        <ol>{plan.approval_returns.map((entry) => <li key={entry.id}>
+          {entry.at} · {entry.actor_id} · {entry.note}
+        </li>)}</ol>
+      </div>}
+      {can("approve_audit_plan") && <>
+        <Action scope="target" label="核定期間與主體" version={plan.version} onSaved={saveMatchingPlan}
+          submit={(form, intent) => post("approval", { note: field(form, "note") }, intent)}><Note label="核定依據" /></Action>
+        <Action scope="target" label="退回修正計畫" version={plan.version} onSaved={saveMatchingPlan}
+          submit={(form, intent) => post("approval", { decision: "return", note: field(form, "note") }, intent)}>
+          <Note label="退回原因與應補資源" />
+        </Action>
+      </>}
+      {can("revise_audit_plan") && <Action scope="target" label="修正計畫草案" version={plan.version} onSaved={saveMatchingPlan}
+        submit={(form, intent) => api.patch<Plan>(base, {
+          kind: field(form, "kind"), title: field(form, "title"), objective: field(form, "objective"),
+          period_start: field(form, "period_start"), period_end: field(form, "period_end"),
+          reviewer_id: plan.reviewer_id, scopes: plan.scopes,
+        }, intent, plan.version)}>
+        <Choice name="kind" label="計畫類型" options={kinds} defaultValue={plan.kind} />
+        <Input name="title" label="計畫名稱" defaultValue={plan.title} />
+        <Note name="objective" label="查核目的" defaultValue={plan.objective} />
+        <Input name="period_start" label="來源期間起日（UTC，含）" type="date" defaultValue={plan.period_start} />
+        <Input name="period_end" label="來源期間迄日（UTC，不含）" type="date" defaultValue={plan.period_end} />
+      </Action>}
+      {can("sample_audit_evidence") && <>
+        <SourceSelection key={plan.version} api={api} base={base} plan={plan} onSave={saveMatchingPlan} />
+        <Action scope="target" label="要求補足母體" version={plan.version} onSaved={saveMatchingPlan}
+          submit={(form, intent) => post("population-gaps", { note: field(form, "note") }, intent)}>
+          <Note label="母體缺口說明與要求補足事項" />
+        </Action>
+      </>}
+      <PopulationBasisPanel api={api} planId={plan.id} />
+      {["fieldwork", "evidence_ready", "reported"].includes(plan.state) && <Action scope="target" label="建立變更／緊急版本"
+        version={plan.version} onSaved={onSave}
+        submit={(form, intent) => {
+          const payload: Record<string, unknown> = { resource_impact: field(form, "resource_impact") };
+          const nextTitle = field(form, "title");
+          const nextObjective = field(form, "objective");
+          if (nextTitle) payload.title = nextTitle;
+          if (nextObjective) payload.objective = nextObjective;
+          return api.post<Plan>(`${base}/amendments`, payload, intent, plan.version);
+        }}>
+        <Input name="title" label="新版本名稱（選填）" required={false} />
+        <Note name="objective" label="新範圍或緊急查核目的（選填）" required={false} />
+        <Note name="resource_impact" label="範圍與資源影響" />
+      </Action>}
+      <h4>證據索引與工時</h4>
+      {!plan.samples.length && <p>尚未選樣。</p>}
+      {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row}
+        key={[row.id, row.source.id, row.source.aggregate_type, row.source.aggregate_id, row.source_sha256, row.captured_at].join(":")} />)}
+      {plan.evidence_pack && <dl>
+        <dt>取證工時／範圍提出至證據可查耗時</dt>
+        <dd>{plan.evidence_pack.collection_minutes} 分鐘／{plan.evidence_pack.elapsed_seconds} 秒</dd>
+        <dt>證據包封存</dt><dd>{plan.evidence_pack.ready_at} · <code>{plan.evidence_pack.sha256}</code></dd>
+      </dl>}
+      {can("seal_audit_evidence_pack") && <Action scope="request" label="封存證據包" version={plan.version} onSaved={saveMatchingPlan}
+        submit={(form, intent) => post("evidence-pack", { note: field(form, "note") }, intent)}><Note label="證據完整性說明" /></Action>}
+    </section>}
 
-    <h4>缺失與改善</h4>
-    {!plan.findings.length && <p>尚無缺失。</p>}
-    {plan.findings.map((row) => <PlanFindingItem key={row.id} api={api} plan={plan} row={row}
-      ownerLabel={names([row.owner_id])[row.owner_id] ?? row.owner_id}
-      paperLinks={refLinks("paper", [row.workpaper_id], papers)}
-      canReview={can("review_audit_finding")}
-      reviewerId={independentReviewer && row.owner_id !== plan.reviewer_id ? plan.reviewer_id : undefined}
-      onSavePlan={saveMatchingPlan} onExtensionSaved={onExtensionSaved} />)}
-    {can("create_audit_finding") && owners.length > 0 && <Action scope="target" label="指派分級缺失" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => {
-      const ownerId = field(form, "owner");
-      return post("findings", {
-        title: field(form, "title"), description: field(form, "description"), severity: field(form, "severity"),
-        due_on: field(form, "due"), workpaper_id: field(form, "paper"), owner_id: ownerId,
-        responsible_unit: owners.find((person) => person.id === ownerId)?.responsible_unit,
-      }, intent);
-    }}>
-      <Input label="缺失名稱" name="title" /><Note label="缺失與改善要求" name="description" />
-      <Choice label="缺失分級" name="severity" options={severities} /><Input label="改善期限（UTC）" name="due" type="date" />
-      <Choice name="paper" label="關聯底稿" options={papers} />
-      <Choice name="owner" label="責任單位／承辦" options={Object.fromEntries(owners.map((person) =>
-        [person.id, `${person.responsible_unit ? units[person.responsible_unit] : ""}／${person.label}`]))} />
-    </Action>}
+    {showS202 && <section className="audit-section" aria-label="S20.2 查核底稿與證據索引">
+      <AccessRequestsPanel api={api} plan={plan} onSavePlan={saveMatchingPlan} />
+      <h4>查核底稿</h4>
+      {!plan.workpapers.length && <p>尚無底稿。</p>}
+      {plan.workpapers.map((row) => <details id={`audit-paper-${row.id}`} tabIndex={-1} key={row.id}>
+        <summary>{row.title}{row.missing_evidence?.length ? " · 原證據缺失" : ""}</summary>
+        <p>{row.procedure}</p>
+        <p>{row.conclusion}</p>
+        {typeof row.control_precedence_verified === "boolean" && <p>控制先於行為成立：{row.control_precedence_verified ? "是" : "否（查有後補或時序缺口）"}</p>}
+        {row.limitations && <p>查核限制：{row.limitations}</p>}
+        {row.missing_evidence && row.missing_evidence.length > 0 && <p>缺失原證據：{row.missing_evidence.map((item) =>
+          `${item.kind}（${missingEvidenceStatuses[item.status] ?? item.status}${item.note ? `：${item.note}` : ""}）`).join("、")}</p>}
+        <p>取證來源 {row.sample_ids.length ? refLinks("sample", row.sample_ids, samples) : "無（已記錄原證據缺失）"}</p>
+        <WorkpaperResponsesPanel api={api} planId={plan.id} workpaperId={row.id} />
+      </details>)}
+      {can("create_audit_workpaper") && <Action scope="target" label="新增底稿" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => {
+        const payload: Record<string, unknown> = {
+          title: field(form, "title"), procedure: field(form, "procedure"), conclusion: field(form, "conclusion"),
+          sample_ids: form.getAll("sample").map(String).filter(Boolean),
+        };
+        const precedence = field(form, "control_precedence_verified");
+        if (precedence === "true") payload.control_precedence_verified = true;
+        if (precedence === "false") payload.control_precedence_verified = false;
+        const limitations = field(form, "limitations");
+        if (limitations) payload.limitations = limitations;
+        const missingKind = field(form, "missing_kind");
+        if (missingKind) {
+          const entry: Record<string, string> = { kind: missingKind, status: field(form, "missing_status") || "not_found" };
+          const missingNote = field(form, "missing_note");
+          if (missingNote) entry.note = missingNote;
+          payload.missing_evidence = [entry];
+        }
+        return post("workpapers", payload, intent);
+      }}>
+        <Input label="底稿名稱" name="title" /><Note label="查核程序" name="procedure" /><Note label="查核結論" name="conclusion" />
+        <label>關聯樣本（可多選；若無原證據請填寫下方缺失項目）<select name="sample" multiple>
+          {Object.entries(samples).map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+        </select></label>
+        <label>控制是否先於行為成立（選填）<select name="control_precedence_verified" defaultValue="">
+          <option value="">未指定</option>
+          <option value="true">是</option>
+          <option value="false">否（後補或時序缺口）</option>
+        </select></label>
+        <Note name="limitations" label="查核限制說明（選填）" required={false} />
+        <Input name="missing_kind" label="缺失原證據類型（選填，例如 research_signature）" required={false} />
+        <label>缺失狀態（選填）<select name="missing_status" defaultValue="not_found">
+          {Object.entries(missingEvidenceStatuses).map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+        </select></label>
+        <Note name="missing_note" label="缺失說明（選填）" required={false} />
+      </Action>}
+    </section>}
 
-    <h4>董事會查核報告</h4>
-    {plan.report ? <section>
-      <p>{plan.report.note} · {plan.report.issued_at} · {plan.report.issued_by}</p>
-      <p>查核範圍 <code>{plan.report.scope_sha256}</code> · 證據包 <code>{plan.report.evidence_pack_sha256}</code></p>
-      <p>報告 SHA-256 <code>{plan.report.report_sha256}</code></p>
-      <p>工時 {plan.report.collection_minutes} 分鐘 · 取證耗時 {plan.report.elapsed_seconds} 秒</p>
-      <p>樣本 {refLinks("sample", plan.report.sample_ids, samples)}</p>
-      <p>底稿 {refLinks("paper", plan.report.workpaper_ids, papers)}</p>
-      <p>缺失 {plan.report.finding_ids.length ? refLinks("finding", plan.report.finding_ids, findings) : "無"}</p>
-    </section> : can("issue_audit_report") ?
-      <Action scope="target" label="留存董事會報告" version={plan.version} onSaved={saveMatchingPlan}
-        submit={(form, intent) => post("reports", { note: field(form, "note") }, intent)}><Note label="查核摘要" /></Action> :
-      <p>證據封存、各樣本完成底稿且缺失皆經獨立結案後，由主辦留存報告。</p>}
+    {showS203 && <section className="audit-section" aria-label="S20.3 缺失改善、獨立複查與報告">
+      <h4>缺失與改善</h4>
+      {!plan.findings.length && <p>尚無缺失。</p>}
+      {plan.findings.map((row) => <PlanFindingItem key={row.id} api={api} plan={plan} owners={owners} row={row}
+        ownerLabel={names([row.owner_id])[row.owner_id] ?? row.owner_id}
+        paperLinks={refLinks("paper", [row.workpaper_id], papers)}
+        canReview={can("review_audit_finding")}
+        canCreateRecurrence={can("create_audit_finding")}
+        reviewerId={independentReviewer && row.owner_id !== plan.reviewer_id ? plan.reviewer_id : undefined}
+        onSavePlan={saveMatchingPlan} onExtensionSaved={onExtensionSaved} />)}
+      {can("create_audit_finding") && owners.length > 0 && <Action scope="target" label="指派分級缺失" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) => {
+        const ownerId = field(form, "owner");
+        return post("findings", {
+          title: field(form, "title"), description: field(form, "description"), severity: field(form, "severity"),
+          due_on: field(form, "due"), workpaper_id: field(form, "paper"), owner_id: ownerId,
+          responsible_unit: owners.find((person) => person.id === ownerId)?.responsible_unit,
+        }, intent);
+      }}>
+        <Input label="缺失名稱" name="title" /><Note label="缺失與改善要求" name="description" />
+        <Choice label="缺失分級" name="severity" options={severities} /><Input label="改善期限（UTC）" name="due" type="date" />
+        <Choice name="paper" label="關聯底稿" options={papers} />
+        <Choice name="owner" label="責任單位／承辦" options={Object.fromEntries(owners.map((person) =>
+          [person.id, `${person.responsible_unit ? units[person.responsible_unit] : ""}／${person.label}`]))} />
+      </Action>}
+
+      <h4>董事會查核報告</h4>
+      {plan.report ? <section>
+        <p>{plan.report.note} · {plan.report.issued_at} · {plan.report.issued_by}</p>
+        <p>查核範圍 <code>{plan.report.scope_sha256}</code> · 證據包 <code>{plan.report.evidence_pack_sha256}</code></p>
+        <p>報告 SHA-256 <code>{plan.report.report_sha256}</code></p>
+        <p>工時 {plan.report.collection_minutes} 分鐘 · 取證耗時 {plan.report.elapsed_seconds} 秒</p>
+        {plan.report.policy_status && <p>
+          治理指標（政策 {plan.report.policy_status}）：逾期數 {plan.report.overdue_count ?? 0} · 展延數 {plan.report.extended_count ?? 0} ·{" "}
+          按期結案 {plan.report.on_time_closed_count ?? 0}（按期改善率 {fmtRate(plan.report.on_time_rate)}） ·{" "}
+          再發數 {plan.report.recurrence_count ?? 0}（再發率 {fmtRate(plan.report.recurrence_rate)}） ·{" "}
+          殘餘高風險 {plan.report.residual_high_risk_count ?? 0}
+        </p>}
+        <p>樣本 {refLinks("sample", plan.report.sample_ids, samples)}</p>
+        <p>底稿 {refLinks("paper", plan.report.workpaper_ids, papers)}</p>
+        <p>缺失 {plan.report.finding_ids.length ? refLinks("finding", plan.report.finding_ids, findings) : "無"}</p>
+      </section> : can("issue_audit_report") ?
+        <Action scope="target" label="留存董事會報告" version={plan.version} onSaved={saveMatchingPlan}
+          submit={(form, intent) => post("reports", { note: field(form, "note") }, intent)}><Note label="查核摘要" /></Action> :
+        <p>證據封存、各樣本完成底稿且缺失皆經獨立結案後，由主辦留存報告。</p>}
+    </section>}
   </section>;
   return <PlanTenant.Provider value={plan.tenant_id}>{detail}</PlanTenant.Provider>;
 }

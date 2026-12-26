@@ -196,7 +196,7 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas, outcom
     returned = checked(post(client, finding_path + "/review", review, REVIEWER, version=7), 200, schemas, "AuditPlanDetail")
     assert returned["findings"][0]["state"] == "returned"
     key = str(uuid4())
-    corrected_body = {**edit, "evidence_text": "補上異人核決"}
+    corrected_body = {**edit, "evidence_text": "補上異人核決", "evidence_asset_ids": [internal_asset(client, OWNER)]}
     corrected = checked(post(client, finding_path + "/remediation", corrected_body, OWNER, version=8, key=key),
                         200, schemas, "AuditFindingReceipt")
     assert post(client, finding_path + "/remediation", corrected_body, OWNER, version=8, key=key).headers["Idempotency-Replayed"] == "true"

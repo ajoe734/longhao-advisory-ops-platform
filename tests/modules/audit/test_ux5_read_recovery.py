@@ -42,7 +42,7 @@ def test_workspace_cursor_and_plan_access_after_identity_change(platform, schema
         assert fresh["plans"] == fresh["assignments"] == []
         assert fresh["next_cursor"] is None
 
-    for actor, actions in ((REVIEWER, ["approve_audit_plan"]), (LEAD, [])):
+    for actor, actions in ((REVIEWER, ["approve_audit_plan"]), (LEAD, ["revise_audit_plan"])):
         assert workspace(actor)["plans"] == first["plans"]
         detail = checked(get(client, path, actor), 200, schemas, "AuditPlanDetail")
         assert detail["id"] == first_plan["id"]

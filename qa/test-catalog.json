@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 220,
+  "module_case_count": 223,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6117,7 +6117,14 @@
         "get_audit_workspace",
         "create_audit_plan",
         "get_audit_plan",
+        "revise_audit_plan",
         "approve_audit_plan",
+        "amend_audit_plan",
+        "get_audit_plan_population",
+        "record_audit_population_gap",
+        "request_audit_access",
+        "list_audit_access_requests",
+        "decide_audit_access",
         "list_audit_plan_source_events",
         "sample_audit_evidence",
         "read_audit_sample_evidence"
@@ -6142,9 +6149,15 @@
       "expected": "以新版證據 SHA-256 複查，責任人僅能查核其指派與送補正，原始取證與結案仍限指定內稽。",
       "operation_ids": [
         "create_audit_workpaper",
+        "list_audit_workpaper_responses",
+        "respond_audit_workpaper",
         "create_audit_finding",
+        "create_audit_recurrence_finding",
         "submit_audit_remediation",
-        "review_audit_finding"
+        "review_audit_finding",
+        "list_audit_finding_extensions",
+        "request_audit_finding_extension",
+        "decide_audit_finding_extension"
       ],
       "level": "module_integration",
       "status": "NOT_RUN",
@@ -6495,6 +6508,109 @@
       "required_evidence": [
         "同一申辦的簽署、檢核、承接與付款引用",
         "原權益前後及 LegendFlow 合成回執"
+      ]
+    },
+    {
+      "id": "UAT-UX5-AUDIT-01",
+      "requirement_id": "UC-20-A",
+      "task_id": "UX5-AUDIT",
+      "module": "M14",
+      "title": "UC-20-A 計畫核定、退回修正、跨流程範圍、完整母體缺口與版本變更",
+      "given": "合成租戶內已配置指定主查、獨立複查員與核定之合成母體來源。",
+      "when": "建立含非財會流程範圍之計畫、退回修正後核定、驗證母體不全缺口並補齊鎖樣、查閱母體鎖樣依據及建立關聯變更版",
+      "expected": "G1/G2a/G2b/G3/G4/G12 均透過正式契約完成；未齊母體阻擋鎖樣且缺口留存；原計畫不受變更影響；抽樣政策仍標 TBD。",
+      "operation_ids": [
+        "create_audit_plan",
+        "revise_audit_plan",
+        "approve_audit_plan",
+        "amend_audit_plan",
+        "get_audit_plan_population",
+        "record_audit_population_gap",
+        "sample_audit_evidence",
+        "seal_audit_evidence_pack"
+      ],
+      "tables": [
+        "internal_audit.plan",
+        "internal_audit.scope",
+        "internal_audit.population",
+        "internal_audit.selection",
+        "internal_audit.sample_capture",
+        "internal_audit.sample_lock"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_audit.py 與 tests/modules/audit/test_ux5_subflow_behavior.py 實測結果",
+        "同版 hosted CI、PG16 與合併後實際畫面驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-AUDIT-02",
+      "requirement_id": "UC-20-B",
+      "task_id": "UX5-AUDIT",
+      "module": "M14",
+      "title": "UC-20-B 原證據缺失底稿、責任單位說明、控制時序與受限調閱核定",
+      "given": "合成租戶內已核定或封存之稽核計畫，以及含受限 AML 事件之合成匯出。",
+      "when": "建立原證據缺失底稿與含控制時序限制底稿、由責任單位補充說明、申請限目的 AML 調閱並由異人法遵主管核定",
+      "expected": "G5a/G5b/G6/G7 均符合隔離與稽核要求；說明不改寫原證據或結論；調閱申請中不揭露敏感內容，核准後始可讀取。",
+      "operation_ids": [
+        "create_audit_workpaper",
+        "list_audit_workpaper_responses",
+        "respond_audit_workpaper",
+        "request_audit_access",
+        "list_audit_access_requests",
+        "decide_audit_access",
+        "list_audit_plan_source_events",
+        "read_audit_sample_evidence"
+      ],
+      "tables": [
+        "internal_audit.plan",
+        "internal_audit.record",
+        "internal_audit.sample"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_audit.py 與 tests/modules/audit/test_ux5_workpaper_response.py 實測結果",
+        "同版 hosted CI、PG16 與合併後實際畫面驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX5-AUDIT-03",
+      "requirement_id": "UC-20-C",
+      "task_id": "UX5-AUDIT",
+      "module": "M14",
+      "title": "UC-20-C 結構化改善、無運作證明阻擋結案、展延、再發關聯與董事會指標",
+      "given": "合成租戶內已建立底稿並分派責任單位之稽核缺失。",
+      "when": "提交宣導型改善嘗試結案、退回並記未滿足條件、逾期展延核定、提交含運作證明之結構化改善結案、開立再發缺失並出具報告",
+      "expected": "G8/G9/G10a/G10b/G11 均符合設計；無運作證明回 409；原期限與逾期事實保留；再發保留前次結案；報告輸出治理指標且政策標 TBD。",
+      "operation_ids": [
+        "submit_audit_remediation",
+        "review_audit_finding",
+        "list_audit_finding_extensions",
+        "request_audit_finding_extension",
+        "decide_audit_finding_extension",
+        "create_audit_recurrence_finding",
+        "issue_audit_report"
+      ],
+      "tables": [
+        "internal_audit.plan",
+        "internal_audit.record"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_audit.py 與 apps/admin/tests/audit-ux5.test.mjs 實測結果",
+        "同版 hosted CI、PG16 與合併後實際畫面驗收"
       ]
     }
   ]

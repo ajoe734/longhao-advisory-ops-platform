@@ -14,11 +14,22 @@ from longhao_platform.bus import CommandBus
 from longhao_platform.store import IDEMPOTENCY_PATTERN, command_fingerprint
 from longhao_platform.types import CommandResult, PlatformError
 
+from .access_request import ACCESS_DECIDED, ACCESS_REQUESTED
 from .evidence import wire_time
 from .finding_extension import DECIDED, REQUESTED
 from .population import digest
 from .repository import AuditProviders, ObjectRef
+from .service import POPULATION_GAP_RECORDED
 from .workpaper_response import WORKPAPER_RESPONDED
+
+_CREATED_ACTIONS = {
+    "create", "sample", "workpaper", "finding", "report",
+    REQUESTED, WORKPAPER_RESPONDED, ACCESS_REQUESTED, POPULATION_GAP_RECORDED,
+}
+_SNAPSHOT_ONLY_ACTIONS = {
+    REQUESTED, DECIDED, WORKPAPER_RESPONDED,
+    "plan_return", ACCESS_REQUESTED, ACCESS_DECIDED, POPULATION_GAP_RECORDED,
+}
 
 
 def unavailable():
@@ -140,7 +151,7 @@ class PostgresRepository:
                      snapshot_id(pid, version))
             insert(tx.db, "core.idempotency_record", tenant_id=tx.tenant, actor_id=principal.actor_id,
                    operation=command.name, idempotency_key=command.idempotency_key, request_sha256=fingerprint,
-                   response_status=201 if action in {"create", "sample", "workpaper", "finding", "report", REQUESTED, WORKPAPER_RESPONDED} else 200,
+                   response_status=201 if action in _CREATED_ACTIONS else 200,
                    redacted_response=Jsonb({"plan_id": str(pid), "version": version, "event_id": str(event_id)}),
                    completed_at=wire_time(), expires_at="infinity")
             return CommandResult(pid, version, outcome.response, (event_id,))
@@ -202,6 +213,21 @@ class Transaction:
                 insert(self.db, "internal_audit.scope", **parent, source_type=scope["aggregate_type"],
                        subject_id=scope["aggregate_id"])
             return
+        if action == "plan_revise":
+            advanced = self.db.execute("""
+                UPDATE internal_audit.plan
+                SET status=%s, plan_kind=%s, reviewer_id=%s, period_start=%s, period_end=%s, scope_sha256=%s
+                WHERE tenant_id=%s AND id=%s AND version=%s RETURNING version
+            """, (plan["state"], plan["kind"], plan["reviewer_id"], plan["period_start"], plan["period_end"],
+                  plan["scope_sha256"], self.tenant, pid, version - 1)).fetchone()
+            if advanced != (version,):
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+            for scope in plan["scopes"]:
+                self.db.execute("""
+                    INSERT INTO internal_audit.scope (tenant_id, plan_id, source_type, subject_id)
+                    VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
+                """, (self.tenant, pid, scope["aggregate_type"], scope["aggregate_id"]))
+            return
         advanced = self.db.execute("""
             UPDATE internal_audit.plan SET status=%s WHERE tenant_id=%s AND id=%s AND version=%s RETURNING version
         """, (plan["state"], self.tenant, pid, version - 1)).fetchone()
@@ -210,8 +236,8 @@ class Transaction:
         if action == "sample":
             self.capture(plan, parent)
             return
-        if action in {REQUESTED, DECIDED, WORKPAPER_RESPONDED}:
-            # 0007 admits no extension or workpaper_response kind. The immutable version snapshot written
+        if action in _SNAPSHOT_ONLY_ACTIONS:
+            # 0007 admits only the original record kinds. The immutable version snapshot written
             # by execute keeps the whole history, so nothing is stored as a review or workpaper.
             return
 

@@ -94,11 +94,15 @@ def test_http_current_reader_and_trace_get_only_the_original_version(sampled, sc
 
 
 def test_http_composed_m14_records_access_separately_from_the_archived_event(platform, schemas):
+    from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
     client, runtime = platform
     event = source_event(client)
-    path, _ = approve_plan(client, plan_body(client, event), LEAD, schemas)
-    body = {"source_event_id": event["id"], "selection_reason": "合成調閱", "collection_minutes": 1}
-    detail = checked(post(client, path + "/samples", body, version=2), 201, schemas, "AuditPlanDetail")
+    draft = plan_body(client, event)
+    with synthetic_control_population(client, draft, event, selected_outcome="success") as chosen:
+        path, _ = approve_plan(client, draft, LEAD, schemas)
+        body = {"source_event_id": chosen["id"], "selection_reason": "合成調閱", "collection_minutes": 1}
+        detail = checked(post(client, path + "/samples", body, version=2), 201, schemas, "AuditPlanDetail")
     sample, = detail["samples"]
     before = effects(runtime, detail["id"])
     response = get(client, f"{path}/samples/{sample['id']}/evidence", REVIEWER)

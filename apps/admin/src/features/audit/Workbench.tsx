@@ -19,9 +19,18 @@ function AssignmentPanel({ api, row, onSaved, onExtensionSaved }: {
     <FindingHistory finding={row} extension={extension} />
     {(row.state === "open" || row.state === "returned") &&
       <Action scope="target" label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
-        submit={(data, intent) => api.post<{ finding: Assignment }>(path, {
-          summary: field(data, "summary"), evidence_text: field(data, "evidence"),
-        }, intent, row.version)}
+        submit={(data, intent) => {
+          const rootCause = field(data, "root_cause");
+          const actions = field(data, "corrective_actions").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          const assetIds = field(data, "evidence_asset_ids").split(/[\s,，]+/).map((item) => item.trim()).filter(Boolean);
+          const payload: Record<string, unknown> = {
+            summary: field(data, "summary"), evidence_text: field(data, "evidence"),
+          };
+          if (rootCause) payload.root_cause = rootCause;
+          if (actions.length) payload.corrective_actions = actions;
+          if (assetIds.length) payload.evidence_asset_ids = assetIds;
+          return api.post<{ finding: Assignment }>(path, payload, intent, row.version);
+        }}
         onSaved={({ finding }) => {
           if (finding?.plan_id !== row.plan_id || finding.id !== row.id) {
             throw new Error("回應與提交的缺失不符，請重新載入工作區核對。");
@@ -29,6 +38,9 @@ function AssignmentPanel({ api, row, onSaved, onExtensionSaved }: {
           onSaved(finding.version <= row.version);
         }}>
         <Note name="summary" label="改善說明" /><Note name="evidence" label="合成改善證據" max={4000} />
+        <Note name="root_cause" label="根因分析（選填）" required={false} />
+        <Note name="corrective_actions" label="可檢驗改善措施（選填，每行一項）" required={false} />
+        <Note name="evidence_asset_ids" label="運作證明附件 UUID（結案必備，逗號或換行分隔）" required={false} />
       </Action>}
     <FindingExtension api={api} planId={row.plan_id} finding={row} version={row.version} mode="request"
       extension={extension} onLoaded={setExtension} onSaved={onExtensionSaved} />

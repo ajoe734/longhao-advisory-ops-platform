@@ -111,6 +111,17 @@ def decide(finding: dict, body: dict, *, actor_id: str) -> None:
     }
 
 
+def summary(finding: dict) -> dict:
+    """Return deadline, overdue and extension facts without mutating the finding."""
+    closed = finding["state"] == "closed"
+    at = datetime.fromisoformat(finding["reviews"][-1]["at"]) if closed else utc_now()
+    rows = finding.get("extensions", [])
+    result = {**_deadlines(finding, at.date().isoformat())}
+    if rows:
+        result["extensions"] = rows
+    return result
+
+
 def view(plan: dict, finding: dict) -> dict:
     """A closed finding is measured at its closing review, not at the time of reading."""
     closed = finding["state"] == "closed"

@@ -597,3 +597,84 @@ def install(world: SyntheticWorld) -> None:
     for event_type, projections in PROJECTIONS.items():
         for projection in projections:
             world.on(event_type, projection)
+
+
+class SyntheticM14AuditSource:
+    """Synthetic M14 read port declaring an authoritative all-outcome audit population manifest.
+
+    Delegates list_audit_events directly to the M14 finance service and delegates
+    audit_population_manifest to upstream if provided. This synthetic source is
+    never used when synthetic_providers is False.
+    """
+
+    _SNAPSHOT_FIELDS = (
+        "id", "aggregate_type", "aggregate_id", "occurred_at", "action", "outcome",
+        "classification", "actor_id", "correlation_id", "evidence_asset_ids",
+        "before_sha256", "after_sha256",
+    )
+
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.finance = world.service("M14", "service")
+
+    def list_audit_events(self, context, **kwargs):
+        return self.finance.list_audit_events(context, **kwargs)
+
+    def audit_population_manifest(self, context, *, scope: dict[str, Any], as_of: datetime, correlation_id: str) -> dict[str, Any]:
+        import hashlib
+        import json
+        from datetime import UTC
+
+        upstream = getattr(self.finance, "audit_population_manifest", None)
+        if upstream is not None:
+            return upstream(context, scope=scope, as_of=as_of, correlation_id=correlation_id)
+
+        from modules.finance_control.domain import COMPLIANCE_REVIEWER, INTERNAL_AUDITOR, wire_time
+
+        self.finance._authorize(context, {INTERNAL_AUDITOR, COMPLIANCE_REVIEWER})
+        subjects = {(row["aggregate_type"], row["aggregate_id"]) for row in scope["scopes"]}
+        period_start = scope["period_start"]
+        period_end = scope["period_end"]
+        allow_restricted = (
+            getattr(context, "purpose", None) == "internal_audit_restricted"
+            and "compliance_supervisor" in context.roles
+        )
+
+        def _digest(value: Any) -> str:
+            payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            return hashlib.sha256(payload).hexdigest()
+
+        def read_snapshot(state: Any) -> tuple[int, list[dict[str, Any]]]:
+            tenant_events = [item for item in state.audit_events if item.tenant_id == context.tenant_id]
+            selected_rows = []
+            for item in sorted(tenant_events, key=lambda row: row.id):
+                occurred_utc = item.occurred_at.astimezone(UTC)
+                if occurred_utc > as_of:
+                    continue
+                if not (period_start <= occurred_utc.date().isoformat() < period_end):
+                    continue
+                if (item.aggregate_type, item.aggregate_id) not in subjects:
+                    continue
+                if item.action == "restricted":
+                    continue
+                if item.classification == "internal" or (allow_restricted and item.classification == "aml_restricted"):
+                    api_row = item.to_api()
+                    snapshot = {field: api_row[field] for field in self._SNAPSHOT_FIELDS}
+                    selected_rows.append({
+                        "id": api_row["id"],
+                        "version": api_row["version"],
+                        "outcome": api_row["outcome"],
+                        "source_sha256": _digest(snapshot),
+                    })
+            return len(tenant_events), selected_rows
+
+        total_tenant_events, manifest = self.finance.repository.read(read_snapshot)
+        return {
+            "source_version": f"synthetic-m14-v{total_tenant_events}",
+            "tenant_id": context.tenant_id,
+            "scope_sha256": _digest(scope),
+            "as_of": wire_time(as_of),
+            "complete": True,
+            "outcomes": ["denied", "failed", "success"],
+            "count": len(manifest),
+            "manifest_sha256": _digest(manifest),
+        }
