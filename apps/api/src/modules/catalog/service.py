@@ -1112,4 +1112,4 @@ class PortfolioCatalogService:
         state.outbox[(record.tenant_id, event.event_id)] = event
 
     def _time(self) -> str:
-        return self._clock().astimezone().isoformat(timespec="microseconds").replace("+00:00", "Z")
+        return wire_time(self._clock())
