@@ -109,6 +109,16 @@
         "reason_code": {
           "type": "string",
           "maxLength": 80
+        },
+        "review_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "effective_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
+          "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
         }
       },
       "required": [
@@ -139,5 +149,5 @@
     "payload_sha256",
     "payload"
   ],
-  "description": "型錄上架狀態的可稽核轉換；客戶讀取只接受 approved。"
+  "description": "型錄版本核定與生效時間；不代表對外目錄已同步，也不取代每次建議的分析師確認。"
 }

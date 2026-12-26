@@ -1,0 +1,85 @@
+// S02.1 and S02.2 wording for facts the service reports. Nothing here decides eligibility.
+import type { CatalogListRow, ExistingServices, PortfolioCatalogRecord, SentCommand } from "./types";
+
+export const newSubscriptionLabels = { open: "開放", pause: "暫停", stop: "停止" } as const;
+export const existingServiceLabels: Record<ExistingServices, string> = {
+  keep_active: "依核定範圍續行", manual_review: "待人工評估", stop_new_advice: "停止特定新建議",
+};
+export const changeLabels: Record<string, string> = {
+  routine_snapshot: "僅更新指標", description_correction: "說明修正", material_change: "重大變更",
+};
+const fieldLabels: Record<string, string> = {
+  "legal_entity.external_id": "法人識別", "legal_entity.legal_name": "法人名稱", "legal_entity.jurisdiction": "法人所在地",
+  "pool.external_id": "Pool", "agent.external_id": "Agent", "portfolio.strategy_category": "策略類別", "portfolio.market": "市場",
+  "portfolio.display_name": "模型名稱", "risk_snapshot.risk_level": "風險等級",
+  "client_description.risk_disclosure_version": "風險揭露版本", "client_description.version": "說明版本",
+  "client_description.text": "對客說明內容", "display_rights.evidence_ref": "展示權利依據",
+};
+export const riskLabels: Record<string, string> = { low: "低", moderate: "中", high: "高", very_high: "極高" };
+export const roleLabels: Record<string, string> = {
+  product_operator: "產品營運", research_supervisor: "研究主管", compliance_reviewer: "法遵審查員", compliance_supervisor: "法遵主管",
+};
+
+export const rowKey = (row: PortfolioCatalogRecord) => `${row.tenant_id}:${row.id}`;
+export const isPending = (row: PortfolioCatalogRecord) => /^pending_/.test(row.listing_state);
+
+export function changedFields(row: PortfolioCatalogRecord) {
+  return (row.changed_fields ?? []).map(name => fieldLabels[name] ?? name).join("、");
+}
+
+/** Whose decision the revision is waiting for. */
+export function reviewingRole(row: PortfolioCatalogRecord) {
+  return ({ pending_product: "product_operator", pending_research: "research_supervisor",
+    pending_compliance: "compliance_reviewer" } as Record<string, string>)[row.listing_state];
+}
+
+export function revisionLabel(row: { snapshot_version: number; description_revision?: number }) {
+  const text = row.description_revision ?? 1;
+  return `v${row.snapshot_version}${text > 1 ? `・說明第 ${text} 版` : ""}`;
+}
+
+/** Evidence the review needs that the source has not supplied. */
+export function evidenceGaps(row: PortfolioCatalogRecord) {
+  return [
+    !row.display_rights?.evidence_ref && "展示權利依據",
+    !row.performance_fee_basis && "績效費用口徑",
+    !row.performance_trade_evidence_ref && "績效交易證據",
+  ].filter((gap): gap is string => Boolean(gap));
+}
+
+export const performanceSupported = (row: PortfolioCatalogRecord) =>
+  row.performance_verified === true && Boolean(row.performance_fee_basis && row.performance_trade_evidence_ref);
+
+/** The revision in force. A corrected description shares its snapshot version with the one it replaces. */
+export function isPublished(row: PortfolioCatalogRecord) {
+  return row.listing_state === "approved" && (row.published_record_id
+    ? row.published_record_id === row.id : row.published_listing_version === row.snapshot_version);
+}
+
+export const catalogViews = { all: "全部版本", pending: "待核定", open: "可新訂閱", existing: "僅既有服務", paused: "暫停" } as const;
+export type CatalogView = keyof typeof catalogViews;
+
+function inView(row: PortfolioCatalogRecord, view: CatalogView) {
+  const limit = row.service_restriction;
+  switch (view) {
+    case "all": return true;
+    case "pending": return isPending(row);
+    case "open": return isPublished(row) && (!limit || limit.new_subscriptions === "open");
+    case "existing": return row.listing_state === "paused" && limit?.existing_services === "keep_active";
+    case "paused": return row.listing_state === "paused";
+  }
+}
+
+export interface CatalogFilter { view: CatalogView; risk: string; market: string }
+export const noFilter: CatalogFilter = { view: "all", risk: "", market: "" };
+
+export function filterRows(rows: CatalogListRow[], filter: CatalogFilter) {
+  return rows.filter(row => inView(row, filter.view) && (!filter.risk || row.risk_level === filter.risk) &&
+    (!filter.market || row.market === filter.market));
+}
+
+/** An unanswered command blocks its row until the version it was written for is gone. */
+export function unanswered(commands: ReadonlyMap<string, SentCommand> | undefined, row: PortfolioCatalogRecord) {
+  const sent = commands?.get(rowKey(row));
+  return sent && sent.record.version >= row.version ? sent : undefined;
+}
