@@ -29774,6 +29774,12 @@ components:
             - success
           minItems: 0
           maxItems: 3
+        missing_scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditPlanScope'
+          minItems: 0
+          maxItems: 30
         outcome_counts:
           type: object
           additionalProperties:

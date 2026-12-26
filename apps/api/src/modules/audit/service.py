@@ -41,7 +41,6 @@ _GAP_CODES = frozenset({
     "AUDIT_POPULATION_SCOPE_GAP",
     "AUDIT_POPULATION_INSUFFICIENT",
     "AUDIT_POPULATION_UNVERIFIED",
-    "AUDIT_SAMPLING_POLICY_REQUIRED",
 })
 
 
@@ -417,7 +416,9 @@ class AuditService:
         if gap_code is None:
             raise PlatformError(409, "AUDIT_POPULATION_COMPLETE")
         counts: Counter[str] = Counter()
+        covered = set()
         for row in self.evidence._rows(actor, record, None, str(cmd.correlation_id)):
+            covered.add((row["aggregate_type"], row["aggregate_id"]))
             counts[row["outcome"]] += 1
         missing = [outcome for outcome in ("success", "failed") if not counts[outcome]]
         entry_data = {
@@ -426,6 +427,8 @@ class AuditService:
             "actor_id": str(actor.actor_id),
             "code": gap_code,
             "missing_outcomes": missing,
+            "missing_scopes": [scope for scope in record["scopes"]
+                               if (scope["aggregate_type"], scope["aggregate_id"]) not in covered],
             "outcome_counts": dict(sorted(counts.items())),
             "source_version": source_version,
             "note": cmd.payload["note"].strip(),

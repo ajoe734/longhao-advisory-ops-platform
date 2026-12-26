@@ -59,6 +59,7 @@ export type PlanReturnEntry = {
 };
 export type PopulationGapEntry = {
   id: string; at: string; actor_id: string; code: string;
+  missing_scopes?: Plan["scopes"];
   missing_outcomes: Array<keyof typeof outcomes>;
   outcome_counts: Record<string, number>;
   source_version: string | null; note: string; sha256: string;
@@ -163,6 +164,7 @@ export type Workspace = {
 // A source page has no population proof. Recovery reuses the workbench's
 // read-only refresh to fetch the current plan, permissions and eligible sources.
 const samplingProblems: Record<string, string> = {
+  AUDIT_RESTRICTED_ACCESS_REQUIRED: "核定範圍含受限紀錄，無法確認完整母體。請至 S20.2 申請限目的調閱，核准後重試。",
   AUDIT_POPULATION_UNVERIFIED: "母體尚未核實。請資料責任人核對來源版本、截止時點與完整性證明。",
   AUDIT_POPULATION_SCOPE_GAP: "母體未涵蓋全部核定主體。請資料責任人依核定範圍與期間補足來源。",
   AUDIT_POPULATION_OUTCOME_GAP: "母體缺少成功或失敗紀錄。請資料責任人核對並補足各類結果。",

@@ -864,9 +864,10 @@ add('AuditPlanApprovalRequest',{'note':audit_text(2000),'decision':enum('approve
 add('AuditPlanReturnEntry',{'id':U,'actor_id':U,'at':T,'scope_sha256':SHA,'note':audit_text(2000)})
 add('AuditPopulationGapRequest',{'note':audit_text(2000)})
 add('AuditPopulationGapEntry',{'id':U,'at':T,'actor_id':U,'code':audit_text(80),
-    'missing_outcomes':arr(audit_outcomes,0,3),
+    'missing_outcomes':arr(audit_outcomes,0,3),'missing_scopes':arr(ref('AuditPlanScope'),0,30),
     'outcome_counts':{'type':'object','additionalProperties':{'type':'integer','minimum':0}},
-    'source_version':nullable(audit_text(160)),'note':audit_text(2000),'sha256':SHA})
+    'source_version':nullable(audit_text(160)),'note':audit_text(2000),'sha256':SHA},
+    ['id','at','actor_id','code','missing_outcomes','outcome_counts','source_version','note','sha256'])
 add('AuditPopulationBasis',{'plan_id':U,'version':POS,'state':audit_workflow,'policy_status':enum('TBD'),
     'population':nullable({'type':'object','additionalProperties':True}),
     'sample_lock':nullable({'type':'object','additionalProperties':True}),

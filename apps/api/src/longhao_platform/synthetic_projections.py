@@ -665,8 +665,9 @@ class SyntheticM14AuditSource:
             payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
             return hashlib.sha256(payload).hexdigest()
 
-        def read_snapshot(state: Any) -> tuple[int, list[dict[str, Any]]]:
+        def read_snapshot(state: Any) -> tuple[int, list[dict[str, Any]], bool]:
             tenant_events = [item for item in state.audit_events if item.tenant_id == context.tenant_id]
+            restricted = False
             selected_rows = []
             for item in sorted(tenant_events, key=lambda row: row.id):
                 occurred_utc = item.occurred_at.astimezone(UTC)
@@ -678,6 +679,9 @@ class SyntheticM14AuditSource:
                     continue
                 if item.action == "restricted":
                     continue
+                if item.classification == "aml_restricted" and not allow_restricted:
+                    restricted = True
+                    continue
                 if item.classification == "internal" or (allow_restricted and item.classification == "aml_restricted"):
                     api_row = item.to_api()
                     snapshot = {field: api_row[field] for field in self._SNAPSHOT_FIELDS}
@@ -687,15 +691,16 @@ class SyntheticM14AuditSource:
                         "outcome": api_row["outcome"],
                         "source_sha256": _digest(snapshot),
                     })
-            return len(tenant_events), selected_rows
+            return len(tenant_events), selected_rows, restricted
 
-        total_tenant_events, manifest = self.finance.repository.read(read_snapshot)
+        total_tenant_events, manifest, restricted = self.finance.repository.read(read_snapshot)
         return {
             "source_version": f"synthetic-m14-v{total_tenant_events}",
             "tenant_id": context.tenant_id,
             "scope_sha256": _digest(scope),
             "as_of": wire_time(as_of),
-            "complete": True,
+            "complete": not restricted,
+            **({"restriction": "restricted_aml"} if restricted else {}),
             "outcomes": ["denied", "failed", "success"],
             "count": len(manifest),
             "manifest_sha256": _digest(manifest),

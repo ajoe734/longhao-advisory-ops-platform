@@ -27,6 +27,8 @@ def approved_scope(plan: dict) -> dict:
 def verify_population(plan: dict, manifest: list[dict], covered: set[tuple[str, str]], proof: dict) -> dict:
     """Check an independent source declaration, never infer coverage from the page count."""
     scope = approved_scope(plan)
+    if isinstance(proof, dict) and proof.get("complete") is False and proof.get("restriction") == "restricted_aml":
+        raise PlatformError(409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
     expected = {
         "tenant_id": plan["tenant_id"], "scope_sha256": plan["scope_sha256"], "as_of": plan["approval"]["at"],
         "count": len(manifest), "manifest_sha256": digest(manifest), "outcomes": list(OUTCOMES),

@@ -69,7 +69,7 @@ const finding = {
   due_on: assignment.due_on, owner_id: assignment.owner_id, responsible_unit: "finance", workpaper_id: paper.id,
   created_by: plan.lead_id, created_at: time, state: "submitted", submissions: [submission], reviews: [],
 };
-const review = { decision: "close", recheck_sample_ids: [sample.id], submission_sha256: hash, note: "已獨立查核" };
+const review = { decision: "close", submission_sha256: hash, note: "已獨立查核", recheck_sample_ids: [sample.id] };
 const reviewPlan = { ...plan, version: 8, findings: [finding], allowed_actions: ["review_audit_finding"] };
 const reviewed = {
   ...reviewPlan, version: 9, allowed_actions: [],

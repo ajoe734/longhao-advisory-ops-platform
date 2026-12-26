@@ -176,6 +176,9 @@ function PopulationBasisPanel({ api, planId }: { api: AuditApi; planId: string }
       {basis.sample_lock && <p>鎖定樣本：鎖樣版本 {String(basis.sample_lock.lock_version ?? "")} · 母體摘要 <code>{String(basis.sample_lock.population_sha256 ?? "")}</code></p>}
       {basis.population_gaps.length > 0 && <ol>
         {basis.population_gaps.map((gap) => <li key={gap.id}>
+          {gap.missing_scopes?.map((scope) => <p key={scope.aggregate_type + scope.aggregate_id}>
+            缺漏主體：{sources[scope.aggregate_type]} · {scope.aggregate_id}
+          </p>)}
           {gap.at} · {gap.code} · 缺漏結果：{gap.missing_outcomes.map((o) => outcomes[o] ?? o).join("、") || "無"} · {gap.note}
         </li>)}
       </ol>}
