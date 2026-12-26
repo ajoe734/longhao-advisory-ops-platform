@@ -1563,3 +1563,24 @@ JS
 - `python3 scripts/check_contract_generator_parity.py`、`python3 scripts/validate_docs.py` 退出 0，追蹤 281 個 API 操作、241 個驗收案例。兩項可選查詢 header 和可選回執連同 §11.21 的開通事件識別在本 PR 提請 API steward 核對。沒有新增事件、RBAC、fixtures 或正式 migration。
 - §10.11 四檔不在本卡寫入範圍，同步時未從 dev 收到修復。MATCH #613 仍可單取 `9b87d1d0` 的申辦測試檔，與本版同一 blob `55737aaea88b83d33263c21ade99c58cddc748d7`。保留 §11.14、§11.18–19 的相容處理。完整託管執行與同版證據見 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607)。
 - 同版執行 §11.23 J 的契約、SQL、載入指令及 `git diff --check origin/dev...HEAD` 均退出 0。529 schemas、74 事件、513 正例、533 反例，正式 SQL 14 檔 2819 句語法通過，合成環境 14 模組均可載入。
+
+### 11.27 Codex2 接手 #607，核對六案與四檔
+
+[Run 51987392382](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51987392382) 的 head 為 `af189c7ab336177598935e248ca4d4b89a83d3ad`。六個工作中五個成功。[完整模組 160737508135](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51987392382/job/160737508135) 在測試合併 `fd4ee073a51f590de1337b626b3e3d0e00fe5d3f`（base `cee8d164daae97ce22281425637b6d55ffc498a4`）執行 `python scripts/run_module_tests.py qa` 退出 1。M02 55、申辦 90、QA 469 passed，均無跳過。下表前五案是全部 FAILED。第六案只在另跑診斷時出現。
+
+[UAT 160737507750](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51987392382/job/160737507750) 離線 1185 passed，Node／Chrome 3612 passed、0 skipped，含第 256、257 案、S04.3 鍵盤及原筆查回。[PG16 160737508160](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51987392382/job/160737508160) 56 檔 1524 passed，未含申辦持久化診斷。這些結果只對應舊 run。
+
+原工作樹已不在 git worktree 清單，無該路徑的活動程序。原本地與遠端 Codex 分支、#607 的 head 一致。指定的 `codex2/ux5-subscription` 由 `origin/dev@e72cfeef5146d271e76280a784ae54355ba84c32` 建立，普通合併上述 #607 head 得 `511b3f260355b1ea2767db5b31e6bdcef5849644`，再執行 `git merge origin/dev` 已同步。#607 的來源分支仍為 `codex/ux5-subscription`，新分支未鎖候選。
+
+| §10.11 檔案（相對 tests/）及案例 | 511b3f26 實測 | 責任卡與唯讀核對 |
+| --- | --- | --- |
+| modules/matching/test_ux5_matching_subflow_behavior.py · `test_c_n01_a_terminated_contract_cannot_be_continued` | 422，尚未驗到拒絕續用 | UX5-MATCH #613，7742b6ff 仍用一般文件，應依 §10.11 綁定原件。 |
+| 同檔 · `test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again` | G16 恢復成功，XPASS(strict) | UX5-MATCH #613，7742b6ff 已移除 G16 標記並保留 active 斷言。 |
+| modules/ownership_pool/test_ux5_attribution_subflow_behavior.py · `test_c_e03_refund_and_termination_only_add_an_adjustment` | 422，未到歸因調整 | UX5-OPPORTUNITY #619，c1650baa 的 Desk.terminate 已用 termination_request，尚未進 dev。 |
+| 同檔 · `test_f_e01_an_active_annual_contract_blocks_reclaim_until_every_service_ended` | 422，未到年度服務結束檢查 | UX5-OPPORTUNITY #619，同一入口，兩案整合探查見 §11.19。 |
+| modules/service_cases/test_ux5_service_subflow_behavior.py · `test_d_e03_termination_takes_effect_while_the_refund_is_still_unknown` | 422，未到原款查詢 | UX5-SERVICE #575，dd8e855a 仍用一般合成聲明，須保留終止與退款分線斷言。 |
+| diagnostics/test_ux5_opportunity_subflow_exceptions.py · `test_gap_f_e04_refusing_renewal_can_only_be_filed_as_immediate_termination` | 422，未到截止日 | UX5-OPPORTUNITY #619，c1650baa 已換通知並改名為 `test_gap_f_e04_no_auto_renewal_control_and_cutoff_requires_tick`，但第 610 行仍期待到點 active。須保留到期前一微秒有效、到點即 revoked、排程後 terminated 及自動續訂缺口。 |
+
+重現使用 Python 3.12.3、pytest 9.2.0。§10.6 原命令把 `test_gap_f_e04_refusing` 改成 `test_gap_f_e04_` 兼容改名，並使用 `--tb=short`，退出 1，18 passed、5 failed、216 deselected。本卡分析 14、交付 3、會員 1 均通過。G16 另以 `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/matching/test_ux5_matching_subflow_behavior.py::test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again` 退出 1，1 failed。五個 422 均為 `termination_notice_mismatch`。保留 M02 service.py 的 `terminate_contract` 對租戶、本人及指定契約通知摘要的核對，及 `list_customer_entitlements` 經 domain.py 的 `Entitlement.for_read`、`Contract.termination_due` 於截止瞬間撤權。
+
+#613 先合併，本卡在後。已釋放 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 供 MATCH 取用 `9b87d1d0820ab9d6fd2b45591fdc9fd38fb15ea9` 的三項標記移除，與 M02 逐服務修正一併交付。接手未再修改該檔，blob 仍為 `55737aaea88b83d33263c21ade99c58cddc748d7`。G16 是另一個標記。
