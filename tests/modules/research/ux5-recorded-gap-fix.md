@@ -86,3 +86,71 @@ E   assert 0 > 0
 
 - `BIZ-SIG-01`：客戶／分析師正式簽署方法、憑證／電子簽章強度與供應商。
 - `BIZ-RES-01`：各類報告必要覆核條件（含第二覆核適用條件）、報告有效期限、退修／調度 SLA 與 Persona pool 衝突政策。
+
+## 修正內容（單一 `compare` 路徑）
+
+- `apps/api/src/modules/research/artifacts.py`：
+  - 新增私有輔助函式 `_channel_lines` 與 `_diff_section`，擴充 `compare(..., before_channel_texts=(), after_channel_texts=())` 同時比對對客訊號（`channel_texts`）與報告本文。
+  - 對客訊號行以 `[對客訊號 {channel}/{locale}] ` 標記呈現，並於 `NUMBER.findall` 與表格偵測時只評估原始本文（不受前綴影響）。
+  - 訊號差異優先輸出於報告本文差異之前，避免超過 `MAX_CHANGES`（200）截斷時遺失對客變更；訊號行號自 `len(old_body)+1`／`len(new_body)+1` 起算，確保與本文 1-based 行號嚴格互斥且 `(before_line, after_line)` 鍵值唯一，完全符合既有 OpenAPI `ResearchComparison` 與 `ResearchDiffLine`（`additionalProperties: false`）及 `ResearchWorkbench.tsx` 渲染契約。
+- `apps/api/src/modules/research/service.py`：
+  - 新增 `_draft_channel_texts` 與 `_base_version`（支援 `adopt-source`、`set_publication_scope` 等共用同一 `report_asset_id` 情境，正確取得比較基準版本的 `channel_texts`）。
+  - `_view` 呼叫單一 `compare` 並傳入 `before_channel_texts`／`after_channel_texts`。
+  - 移除 `upload()` 內被取代的舊判斷 `v.report_content_sha256 == content_hash and v.channel_texts[0]["body"] == body["signal_text"]`，改以同一 `compare` 路徑判定 `409 RESEARCH_UNCHANGED`。
+  - `_create_version()` 改用 `_draft_channel_texts`，避免重複定義草稿訊號結構。
+- `tests/modules/research/test_ux5_review_subflow_behavior.py` 與 `tests/modules/research/ux5-review-subflow-behavior.md`：
+  - 僅移除 `test_uc06_b_n01_gap_g3_comparison_surfaces_signal_and_direction_risk_changes` 之 `@product_gap("G3", ...)` 裝飾器並加註修正來源，保留函式名稱與全部斷言未放寬；同步更新 DEV-17 說明文件摘要、十案表與 `G3` 列（保留歷史 `--runxfail` 輸出）。
+- `tests/modules/research/test_ux5_recorded_gap_fix.py`：
+  - 保留原修正前失敗反例全部斷言並擴充終態／版本／稽核／副作用次數／`409 RESEARCH_UNCHANGED` 驗證；另新增多行 CSV 截斷優先序與 `publication-scope` 比較、越權／過期／冪等重播與衝突、簽署後僅改訊號另存不變動原稿／舊版／簽署證據與發布紀錄共 4 項測試。
+
+## 修正後驗證命令與結果
+
+全部於前景執行完成（環境 Python 3.12.3；未連線 PostgreSQL、未啟動開發伺服器／瀏覽器／Docker Compose）：
+
+| 命令 | 退出碼 | 結果 | 略過項目 | 耗時 |
+| --- | ---: | --- | --- | ---: |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs tests/modules/research/test_ux5_recorded_gap_fix.py` | 0 | `4 passed, 1 warning` | 0 | 79.42s |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs tests/modules/research/test_ux5_review_subflow_behavior.py` | 0 | `9 passed, 10 xfailed, 1 warning` | 0 | 403.27s |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs tests/modules/research` | 0 | `20 passed, 10 xfailed, 1 warning` | 0 | 513.67s |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs tests/modules/agora_review` | 0 | `155 passed, 1 warning` | 0 | 390.21s |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs tests/modules/report_signature` | 0 | `127 passed, 1 warning` | 0 | 300.23s |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q -rs qa/test_ux_v4_research.py qa/test_ux_v4_member_research.py` | 0 | `10 passed, 1 warning` | 0 | 229.95s |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` | 0 | `1 passed, 48 deselected` | 0 | 56.19s |
+
+靜態單一路徑與範圍核對：
+
+- `grep -rn "channel_texts\|compare(" apps/api/src/modules/research/`：確認已無 `channel_texts[0]["body"] ==` 舊判斷，`_view` 與 `upload` 共用 `artifacts.compare`。
+- `git diff --name-only 2e94ae10`：僅含以下 6 個核准檔案：
+  - `apps/api/src/modules/research/artifacts.py`
+  - `apps/api/src/modules/research/service.py`
+  - `tests/modules/research/test_ux5_recorded_gap_fix.py`
+  - `tests/modules/research/test_ux5_review_subflow_behavior.py`
+  - `tests/modules/research/ux5-recorded-gap-fix.md`
+  - `tests/modules/research/ux5-review-subflow-behavior.md`
+
+註：各 pytest 執行僅出現 1 筆既有環境棄用警告（`StarletteDeprecationWarning: Using httpx with starlette.testclient is deprecated`）；`research`、`agora_review`、`report_signature` 三模組全套皆為 0 skipped（無既有略過項目）。
+
+## 交付證據對照表（依 `AI_COLLABORATION_GUIDE.md` §0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 引用 DEV-17 缺口原文、主線重現結果與選定理由 | `tests/modules/research/ux5-review-subflow-behavior.md`（`ffdcb0d3`）；本檔前節 | `2e94ae10` 上 11 項 `SpecGap` 全數重現 → 選定唯一核准範圍內可完整修正且無未核定政策衝突之 `G3` | `pytest --runxfail -k gap_`（exit 1：`11 failed, 8 deselected`）；見本檔〈最新主線逐項重現結果〉與〈選定理由〉 | 其餘 `G1/G2/G4-G11` 保留於 `UX5-RESEARCH` 追蹤 |
+| 選定缺口修正前自正式 HTTP 入口重現失敗 | `apps/api/src/modules/research/http.py`、`service.py` `_view`/`upload`、`artifacts.py` `compare` | `63ca0929`：`change_count=0, lines=[]` 失敗 → 修正後同測試通過 | 修正前 `pytest test_ux5_recorded_gap_fix.py`（exit 1，`1 failed`）；見本檔〈修正前最小反例〉 | 僅合成環境，不連外部服務 |
+| 修正後同案通過並核對終態／版本／稽核／副作用 | `artifacts.py` `compare`/`_channel_lines`/`_diff_section`、`service.py` `_view`/`_base_version`/`upload`/`_draft_channel_texts` | `63ca0929` 失敗 → 候選版 `v2` 為 `draft`、`[2, 1]`、M07 稽核含 `create_report` 與兩筆 `create_report_version`、0 簽署請求、0 outbox、0 M08 發布、M06 稽核不變、`409 RESEARCH_UNCHANGED` | `pytest tests/modules/research/test_ux5_recorded_gap_fix.py`（exit 0，`4 passed, 0 skipped`） | hosted CI 待 PR 觸發 |
+| 越權與過期版本遭拒、同命令重送不重複建資料 | `test_g3_negative_guards_unauthorized_stale_and_idempotency`（`service.py` `upload`/`_replay`） | `analyst-2` 404、`analyst-reviewer`/`platform-admin` 403、不外洩訊號文字；舊 `If-Match` 412、舊 `base_version_id` 409；同鍵重播 `201 Idempotency-Replayed: true` 零增量；異本文同鍵 409 | 同上（exit 0，`4 passed, 0 skipped`） | 無 |
+| 原稿、舊版本及既有簽署證據保持不變 | `test_g3_signal_only_revision_preserves_source_prior_versions_and_signed_evidence` | 簽署發布 `v1` 後僅改訊號另存 `v2`：原稿與 `v1` 位元組、`v1` `channel_texts`/`status`/`signed_at`/`signed_file_sha256`/`bundle_manifest_sha256`、`signature_requests`、`publications` 與發布讀取 API 皆不變 | 同上（exit 0，`4 passed, 0 skipped`） | 使用假簽署供應商，非外部憑證 |
+| 尚未核定政策標待核定且不自訂門檻 | `docs/18-decision-register.md`；本檔〈待核定治理政策〉 | 維持 `BIZ-SIG-01` 與 `BIZ-RES-01` 待核定，未新增任何自訂簽署方法／時效／覆核門檻 | 文件內容核對（不適用動態測試） | 待業務正式核定 |
+| 移除被取代判斷與呼叫端，無新舊雙路徑 | `service.py` `upload()` 移除 `v.report_content_sha256 == content_hash and v.channel_texts[0]["body"] == body["signal_text"]`；`_create_version()` 共用 `_draft_channel_texts` | 舊判斷已移除，統一由 `artifacts.compare` 執行 | `grep -rn "channel_texts\|compare(" apps/api/src/modules/research/`（已核對無舊判斷） | `set_publication_scope` 內為正式樣板版號 `channel_texts` 建構，不屬比較判斷 |
+| 三模組 Python 測試全套退出 0、新增零略過、另列既有略過 | `tests/modules/research`、`tests/modules/agora_review`、`tests/modules/report_signature` | `research`：`20 passed, 10 xfailed`；`agora_review`：`155 passed`；`report_signature`：`127 passed`；另 `qa/test_ux_v4_research.py` + `qa/test_ux_v4_member_research.py`：`10 passed`；`covers_all_storage`：`1 passed` | 全數退出 0，略過數皆為 0（無既有略過項目） | PostgreSQL 實機與瀏覽器不在本 VM 執行範圍 |
+| 未放寬既有斷言且缺口標示與主線一致 | `tests/modules/research/test_ux5_review_subflow_behavior.py`、`ux5-review-subflow-behavior.md` | DEV-17 G3 測試僅移除 `@product_gap("G3", ...)` 並保留全部斷言；`9 passed, 10 xfailed`（無 xpass） | `pytest test_ux5_review_subflow_behavior.py`（exit 0，`9 passed, 10 xfailed, 0 skipped`） | 無 |
+| 差異僅含核准範圍、同版 CI 與獨立審查 | 6 個核准檔案，未改 `apps/admin`、`api/`、`events/`、`app.py`、`registry.json`、`rbac-matrix.csv`、DB 提案與 `ci.yml` | 本地 `git diff --name-only 2e94ae10` 僅 6 檔 | PR 建立後由 GitHub CI 執行同版檢查，並交 `Antigravity2` 獨審 | hosted CI 與獨立審查待 PR 觸發後完成 |
+
+## 接回母卡 `UX5-RESEARCH` 之剩餘缺口
+
+本次僅修正 `G3`（接回 `UX5-RESEARCH` 第 2 節 `UX5-RESEARCH-W02`）。下列 10 項仍未解，維持 strict xfail 並交回 `UX5-RESEARCH` 後續排程與契約協調：
+
+- `G1`（W01，需 OpenAPI 與 `UX5-DECISION` 協調）、`G2`（W02，需 OpenAPI `downloadable_scope`）、`G4`（W02，待去識別／個資合規政策核定）
+- `G5`、`G6`（W06，需 OpenAPI 結構化退修問題清單）、`G7`（W06，受限 `ReportVersion.state` enum 與既有 `qa/test_ux_v4_research.py`）、`G8`（W06，需 `UX5-DECISION` 協調）
+- `G9`、`G10`、`G11`（W03／W04／W06，需 `consumer.py` 與 OpenAPI／人員指派契約協調）
+
+`apps/admin/src/screens/research.tsx`（S06／S07 畫面）、`UX5-DECISION` 相依與全部外部驗收均保留在母卡 `UX5-RESEARCH`。
