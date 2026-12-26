@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 227,
+  "module_case_count": 233,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -1633,135 +1633,6 @@
       "required_evidence": [
         "合成付款及轉介 TestClient 場景、錯誤原交易和跨租戶負向回應",
         "原付款關聯、去重和事件權限查核"
-      ]
-    },
-    {
-      "id": "UAT-M04-015",
-      "requirement_id": "UX5-AML",
-      "module": "M04",
-      "title": "供應商中斷後查原檢核並重檢",
-      "given": "已核准申請的週期檢核逾時或回報錯誤",
-      "when": "專責查未完成檢核與該申請歷程，再以當時有效政策版本重檢",
-      "expected": "未完成檢核不顯示通過，原失敗紀錄不變；正常檢核只在指定申請時可查；一般角色讀取遭拒",
-      "operation_ids": [
-        "list_aml_screenings",
-        "start_aml_screening",
-        "receive_aml_screening"
-      ],
-      "tables": [
-        "aml.screening",
-        "aml.business_clearance"
-      ],
-      "event_types": [
-        "business_clearance.changed"
-      ],
-      "level": "module_integration",
-      "status": "NOT_RUN",
-      "actual_result": null,
-      "executed_at": null,
-      "evidence_refs": [],
-      "required_evidence": [
-        "檢核歷程前後逐欄比對",
-        "一般角色及跨租戶拒絕回應"
-      ]
-    },
-    {
-      "id": "UAT-M04-016",
-      "requirement_id": "UX5-AML",
-      "module": "M04",
-      "title": "補證、限制範圍、關聯複核與解除",
-      "given": "原付款轉介案待調查",
-      "when": "專責指定缺項及期限，主管核定限制範圍與解除條件，新證據到達後建立關聯複核並核決",
-      "expected": "對客事件只含中性項目代碼與期限；原案及限制歷史不變；補證期間維持原限制；只有新核決能解除",
-      "operation_ids": [
-        "add_aml_case_action",
-        "decide_aml_case",
-        "get_aml_case",
-        "list_aml_cases"
-      ],
-      "tables": [
-        "aml.case_file",
-        "aml.case_action",
-        "aml.business_clearance"
-      ],
-      "event_types": [
-        "application.information_requested",
-        "business_clearance.changed",
-        "aml.case_changed"
-      ],
-      "level": "module_integration",
-      "status": "NOT_RUN",
-      "actual_result": null,
-      "executed_at": null,
-      "evidence_refs": [],
-      "required_evidence": [
-        "原案與 clearance 序列前後比對",
-        "事件本文欄位"
-      ]
-    },
-    {
-      "id": "UAT-M04-017",
-      "requirement_id": "UX5-AML",
-      "module": "M04",
-      "title": "受限申報工作清單、回執未明與受限結案",
-      "given": "案件已有核准申報版本",
-      "when": "專責提交後未取得回執，查原，取得回執後登錄下次複核日結案，複核日到期",
-      "expected": "未明回執不標成功且不重複提交；未取得收件回執不得結案；到期只就最新主管核決案開立一次關聯複核，不改變業務狀態",
-      "operation_ids": [
-        "command_aml_filing",
-        "get_aml_filing",
-        "list_aml_filings",
-        "add_aml_case_action"
-      ],
-      "tables": [
-        "aml.filing_revision",
-        "aml.filing_intent",
-        "aml.filing_receipt",
-        "aml.case_file"
-      ],
-      "event_types": [
-        "aml.case_changed"
-      ],
-      "level": "module_integration",
-      "status": "NOT_RUN",
-      "actual_result": null,
-      "executed_at": null,
-      "evidence_refs": [],
-      "required_evidence": [
-        "提交次數及原回執識別",
-        "結案前後狀態與到期複核"
-      ]
-    },
-    {
-      "id": "UAT-M04-018",
-      "requirement_id": "UX5-AML",
-      "module": "M04",
-      "title": "主管決定不申報後受限結案",
-      "given": "關係已核決，案內沒有申報判斷",
-      "when": "專責嘗試結案，未經手主管記錄不申報的理由與依據，之後專責新增申報稿",
-      "expected": "沒有申報判斷不得結案；經手人及承辦不得決定；新增稿件後須重新判斷；業務端及一般案件明細看不到此決定",
-      "operation_ids": [
-        "command_aml_filing",
-        "get_aml_filing",
-        "list_aml_filings",
-        "add_aml_case_action"
-      ],
-      "tables": [
-        "aml.case_action",
-        "aml.filing_revision",
-        "aml.case_file"
-      ],
-      "event_types": [
-        "aml.case_changed"
-      ],
-      "level": "module_integration",
-      "status": "NOT_RUN",
-      "actual_result": null,
-      "executed_at": null,
-      "evidence_refs": [],
-      "required_evidence": [
-        "決定前後的結案回應",
-        "經手人、承辦及業務角色拒絕回應"
       ]
     },
     {
@@ -6627,6 +6498,180 @@
       ]
     },
     {
+      "id": "UAT-UX5-LEDGER-01",
+      "requirement_id": "UC-15-A",
+      "module": "M14",
+      "title": "收款差異的責任、異人覆核與第三人付款",
+      "given": "已建立契約應收，金流與銀行檔有短溢收、重複檔及第三人付款",
+      "when": "匯入、重送同檔、轉介第三人付款並由覆核人處置差異",
+      "expected": "同檔只有一次匯入；匯入人不能自行核定；已結案差異不可改寫；第三人付款核實前不入帳",
+      "operation_ids": [
+        "import_settlement",
+        "receive_payment_webhook",
+        "resolve_reconciliation_item",
+        "get_reconciliation_source"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-02",
+      "requirement_id": "UC-15-B",
+      "module": "M14",
+      "title": "依履約期間認列與終止調整",
+      "given": "全年預收、期中終止及缺生效依據的契約",
+      "when": "試算、補件重算、異人核准並比對預收",
+      "expected": "各期金額加總等於原未稅額；終止後不認列；未核定政策不能送核；批次與付款軌跡的預收一致",
+      "operation_ids": [
+        "run_revenue_recognition",
+        "approve_revenue_run",
+        "get_revenue_run",
+        "get_payment_trace"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-03",
+      "requirement_id": "UC-15-F",
+      "module": "M14",
+      "title": "關帳版本、匯出回執與原期更正",
+      "given": "本期分錄已過帳，另有未結算收款與遲到的更正證據",
+      "when": "覆核控制總額、匯出、外部拒收後重送，關帳後更正原期",
+      "expected": "製單人不能核准關帳；鎖定期間拒絕補過帳；拒收後新批次引用原批次；更正新增版本且原版本不變",
+      "operation_ids": [
+        "get_period_close",
+        "approve_period_close",
+        "create_accounting_export",
+        "acknowledge_accounting_export",
+        "request_period_correction",
+        "approve_period_correction",
+        "list_period_corrections"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-PAYABLE",
+      "requirement_id": "UC-15-C",
+      "task_id": "UX5-LEDGER",
+      "module": "M14",
+      "title": "應付核對與異人核准合成演練",
+      "given": "同租戶原憑證、驗收與試算政策，兩位不同的有效人員",
+      "when": "建立、核對、送核、異人核准及讀回，另驗自核、撤權、跨戶、改版與重播",
+      "expected": "逐版保存狀態、收據、稽核及事件。拒絕不當寫入，缺契約回滾，不啟動付款。",
+      "operation_ids": [
+        "create_payable",
+        "verify_payable",
+        "submit_payable",
+        "approve_payable",
+        "get_payable"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "四版請款與同交易證據",
+        "合成隔離、版本、權限與冪等負例"
+      ]
+    },
+    {
+      "id": "UAT-UX5-LEDGER-04",
+      "requirement_id": "UC-15-C",
+      "module": "M14",
+      "title": "付款批次異人放行與原指令查詢",
+      "given": "已核准應付、已核實帳戶與合成付款端",
+      "when": "建立批次、異人放行、逾時後查原筆、確認未執行後重送",
+      "expected": "同一應付只有一筆有效指令；結果未知時不能再次付款；重送沿用原指令；銀行入帳後才標示已付款",
+      "operation_ids": [
+        "list_payables",
+        "list_payable_vouchers",
+        "list_payment_batches",
+        "get_payment_batch",
+        "create_payment_batch",
+        "decide_payment_batch",
+        "query_payment_batch",
+        "resend_supplier_payment"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
+      "id": "UAT-UX5-LEDGER-05",
+      "requirement_id": "UC-15-E",
+      "module": "M14",
+      "title": "成本單次歸集、預算三層與資產保證金異動",
+      "given": "已核准支出與核定預算",
+      "when": "分攤、補使用量重算、調整預算、處分資產及退回保證金",
+      "expected": "分攤加總等於來源成本；同筆支出只有一種成本紀錄；核准與外部證明齊備前異動不生效；歷次版本保留",
+      "operation_ids": [
+        "list_cost_allocations",
+        "create_cost_allocation",
+        "revise_cost_allocation",
+        "decide_cost_allocation",
+        "list_finance_budgets",
+        "create_finance_budget",
+        "revise_finance_budget",
+        "change_finance_budget",
+        "decide_finance_budget",
+        "list_finance_assets",
+        "create_finance_asset",
+        "revise_finance_asset",
+        "change_finance_asset",
+        "decide_finance_asset",
+        "list_finance_deposits",
+        "create_finance_deposit",
+        "revise_finance_deposit",
+        "change_finance_deposit",
+        "decide_finance_deposit"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受測 SHA 的行為測試結果"
+      ],
+      "task_id": "UX5-LEDGER"
+    },
+    {
       "id": "UAT-UX5-SUBSCRIPTION-01",
       "requirement_id": "UX5-SUBSCRIPTION",
       "module": "M02",
@@ -6708,6 +6753,135 @@
       "required_evidence": [
         "tests/modules/ux5_subscription 執行結果",
         "S04.1 與 S04.2 真實瀏覽器驗收（1440×900）"
+      ]
+    },
+    {
+      "id": "UAT-M04-015",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "供應商中斷後查原檢核並重檢",
+      "given": "已核准申請的週期檢核逾時或回報錯誤",
+      "when": "專責查未完成檢核與該申請歷程，再以當時有效政策版本重檢",
+      "expected": "未完成檢核不顯示通過，原失敗紀錄不變；正常檢核只在指定申請時可查；一般角色讀取遭拒",
+      "operation_ids": [
+        "list_aml_screenings",
+        "start_aml_screening",
+        "receive_aml_screening"
+      ],
+      "tables": [
+        "aml.screening",
+        "aml.business_clearance"
+      ],
+      "event_types": [
+        "business_clearance.changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "檢核歷程前後逐欄比對",
+        "一般角色及跨租戶拒絕回應"
+      ]
+    },
+    {
+      "id": "UAT-M04-016",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "補證、限制範圍、關聯複核與解除",
+      "given": "原付款轉介案待調查",
+      "when": "專責指定缺項及期限，主管核定限制範圍與解除條件，新證據到達後建立關聯複核並核決",
+      "expected": "對客事件只含中性項目代碼與期限；原案及限制歷史不變；補證期間維持原限制；只有新核決能解除",
+      "operation_ids": [
+        "add_aml_case_action",
+        "decide_aml_case",
+        "get_aml_case",
+        "list_aml_cases"
+      ],
+      "tables": [
+        "aml.case_file",
+        "aml.case_action",
+        "aml.business_clearance"
+      ],
+      "event_types": [
+        "application.information_requested",
+        "business_clearance.changed",
+        "aml.case_changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "原案與 clearance 序列前後比對",
+        "事件本文欄位"
+      ]
+    },
+    {
+      "id": "UAT-M04-017",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "受限申報工作清單、回執未明與受限結案",
+      "given": "案件已有核准申報版本",
+      "when": "專責提交後未取得回執，查原，取得回執後登錄下次複核日結案，複核日到期",
+      "expected": "未明回執不標成功且不重複提交；未取得收件回執不得結案；到期只就最新主管核決案開立一次關聯複核，不改變業務狀態",
+      "operation_ids": [
+        "command_aml_filing",
+        "get_aml_filing",
+        "list_aml_filings",
+        "add_aml_case_action"
+      ],
+      "tables": [
+        "aml.filing_revision",
+        "aml.filing_intent",
+        "aml.filing_receipt",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "aml.case_changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "提交次數及原回執識別",
+        "結案前後狀態與到期複核"
+      ]
+    },
+    {
+      "id": "UAT-M04-018",
+      "requirement_id": "UX5-AML",
+      "module": "M04",
+      "title": "主管決定不申報後受限結案",
+      "given": "關係已核決，案內沒有申報判斷",
+      "when": "專責嘗試結案，未經手主管記錄不申報的理由與依據，之後專責新增申報稿",
+      "expected": "沒有申報判斷不得結案；經手人及承辦不得決定；新增稿件後須重新判斷；業務端及一般案件明細看不到此決定",
+      "operation_ids": [
+        "command_aml_filing",
+        "get_aml_filing",
+        "list_aml_filings",
+        "add_aml_case_action"
+      ],
+      "tables": [
+        "aml.case_action",
+        "aml.filing_revision",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "aml.case_changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "決定前後的結案回應",
+        "經手人、承辦及業務角色拒絕回應"
       ]
     }
   ]

@@ -95,7 +95,8 @@ def validate_refund_allocations(
                 raise ConflictError("refund exceeds original invoice line balances", code="refund_allocation_exceeds_source")
         if item.recognition_id is not None:
             reversal = sum((row.earned_reversal_amount for row in combined if row.recognition_id == item.recognition_id), ZERO)
-            if reversal > recognized[item.recognition_id][0].untaxed_amount:
+            corrected = sum((row.untaxed_amount for row, _ in recognized.values() if row.reverses_id == item.recognition_id), ZERO)
+            if reversal > recognized[item.recognition_id][0].untaxed_amount + corrected:
                 raise ConflictError("refund exceeds original recognition balance", code="refund_allocation_exceeds_source")
 
 
@@ -144,7 +145,8 @@ def payment_trace(state: StoreState, tenant_id: str, payment_id: str) -> dict:
         ],
         "recognitions": [
             {"recognition_id": row.id, "run_id": row.run_id, "contract_service_id": schedule.contract_service_id,
-             "invoice_line_id": schedule.invoice_line_id, "period_start": wire_date(schedule.period_start), "period_end": wire_date(schedule.period_end),
+             "invoice_line_id": schedule.invoice_line_id, "period_start": wire_date(row.period_start or schedule.period_start),
+             "period_end": wire_date(row.period_end or schedule.period_end),
              "original_untaxed": money_to_api(row.untaxed_amount, row.currency)}
             for row, schedule in recognized
         ],

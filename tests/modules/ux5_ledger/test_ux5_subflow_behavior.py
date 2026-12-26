@@ -1,9 +1,8 @@
 """UC-15-A, B, C, E and F through the mounted M14 and payables HTTP routes.
 
 Cases already proven by other suites are cited in ux5-subflow-behavior.md, not repeated.
-Tests marked ``gap`` assert the specified result and fail today for that reason only: a
-broken setup raises something other than AssertionError, and a fixed product turns the
-strict xfail into a failure so the marker has to be removed.
+Tests named ``test_fixed_`` each began as a strict xfail for one gap in that document. A broken
+setup still raises something other than AssertionError.
 """
 from collections import Counter
 from contextlib import contextmanager
@@ -26,7 +25,7 @@ from modules.finance_control.repository import StoreState
 from tests.modules.finance_control.conftest import (
     RECOGNITION_POLICY_VERSION, TAX_CODE, TAX_MAPPING_VERSION, Decimal, invoice_body, money,
 )
-from tests.modules.payables.test_commands import Case, proposal
+from tests.modules.payables.test_commands import Case
 
 MAKER, CHECKER = "finance-operator", "finance-checker"
 PSP, REFUNDS, ERP = "payment-adapter", "refund-service", "accounting-adapter"
@@ -34,10 +33,6 @@ JAN, FEB = ("2026-01-01", "2026-02-01"), ("2026-02-01", "2026-03-01")
 RUNS, ITEMS, EXPORTS = "/finance/revenue-runs", "/finance/reconciliation-items", "/finance/accounting-exports"
 IMPORTS, INTENTS, CLOSES = "/finance/settlement-imports", "/finance/payment-intents", "/finance/period-closes"
 PAYABLES = "/finance/payables"
-
-
-def gap(reason):
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
 
 
 class BrokenSetup(Exception):
@@ -221,9 +216,28 @@ class Desk:
         [row] = [row for row in self.get(CLOSES)["items"] if row["close_key"] == ":".join(period)]
         return row
 
+    def totals(self, period=JAN):
+        return self.get(f"{CLOSES}/{':'.join(period)}")
+
+    def sign_off(self, view=None, actor=CHECKER):
+        """The checker's approval of the control totals, with a stated reason for every ledger left open."""
+        view = view or self.totals()
+        return self.post(f"{CLOSES}/{view['close_key']}/approval", {
+            "control_sha256": view["control_sha256"], "reason_code": "synthetic_review",
+            "review_evidence_id": self.asset("close review").asset_id,
+            "disclosures": [{"ledger": row["ledger"], "treatment": "disclosed_open", "reason_code": "synthetic_open_item"}
+                            for row in view["ledgers"] if row["status"] != "clear"]}, actor)
+
+    def settled(self, deal):
+        """The bank has paid the receipt out, so nothing about it is still open in its month."""
+        gross = deal.invoice["total_amount"]["amount"]
+        if ok(self.post(IMPORTS, self.statement((deal.ref, gross, f"bank-{deal.intent}"))))["state"] != "matched":
+            raise BrokenSetup("settlement")
+
     def closed(self, run):
         export = ok(self.export(run["journal_ids"]), 202)
         ok(self.acknowledge(export, "accepted", run["journal_ids"])[1], 202)
+        ok(self.sign_off(), 200)
         if self.close()["state"] != "closed":
             raise BrokenSetup(self.close())
         return export
@@ -257,9 +271,9 @@ def desk():
 
 
 @pytest.fixture
-def claims(tmp_path):
-    """The payables routes with a proposed event registry, as in tests/modules/payables."""
-    case = Case(proposal(tmp_path))
+def claims():
+    """The payables routes alone, as in tests/modules/payables."""
+    case = Case(PlatformConfig(environment="test"))
     with TestClient(create_app(case.runtime)) as client:
         def step(name, version, body=None, actor=MAKER):
             path = PAYABLES + ("" if name == "create" else f"/{case.uid}/{name}")
@@ -382,8 +396,7 @@ def test_a_e02_a_different_amount_is_held_until_the_original_receipt_is_verified
     assert payment.customer_id == invoice.customer_id == deal.customer and len(state.reconciliation_items) == 1
 
 
-@gap("G1")
-def test_gap_a_n01_a_resent_batch_joins_the_original_import(desk):
+def test_fixed_a_n01_a_resent_batch_joins_the_original_import(desk):
     deal = desk.paid()
     batch = desk.statement((deal.ref, "1050", "bank-1"))
     ok(desk.post(IMPORTS, batch))
@@ -392,8 +405,7 @@ def test_gap_a_n01_a_resent_batch_joins_the_original_import(desk):
     assert seen == ([], 1), seen
 
 
-@gap("G2")
-def test_gap_a_n01_the_importer_cannot_decide_their_own_difference(desk, monkeypatch):
+def test_fixed_a_n01_the_importer_cannot_decide_their_own_difference(desk, monkeypatch):
     persona = PERSONAS_BY_KEY[MAKER]
     both = replace(persona.principal(), roles=frozenset({"finance_operator", "finance_checker"}))
     monkeypatch.setitem(desk.runtime.base_authenticator._principals, persona.authorization, both)
@@ -403,8 +415,7 @@ def test_gap_a_n01_the_importer_cannot_decide_their_own_difference(desk, monkeyp
     assert decided.status_code == 403, (decided.status_code, decided.json().get("state"))
 
 
-@gap("G3")
-def test_gap_a_e02_a_decided_difference_is_not_rewritten(desk):
+def test_fixed_a_e02_a_decided_difference_is_not_rewritten(desk):
     ok(desk.post(IMPORTS, desk.statement(("synthetic-stranger", "70", "bank-1"))))
     [item] = desk.items()
     item = ok(desk.resolve(item, "accept_timing"), 200)
@@ -416,15 +427,13 @@ def test_gap_a_e02_a_decided_difference_is_not_rewritten(desk):
     assert (again.status_code, kept) == (409, True), (again.status_code, again.json().get("state"), kept)
 
 
-@gap("G4")
-def test_gap_a_e02_a_third_party_payer_is_held_for_a_restricted_check(desk):
+def test_fixed_a_e02_a_third_party_payer_is_held_for_a_restricted_check(desk):
     deal = desk.bill(JAN)
     answer = desk.notify(desk.callback(deal, payer_ref="synthetic-other-person"))
     assert answer.status_code == 202, (answer.status_code, answer.json()["detail"])
 
 
-@gap("G5")
-def test_gap_a_e02_an_overpayment_can_be_handed_to_a_refund(desk):
+def test_fixed_a_e02_an_overpayment_can_be_handed_to_a_refund(desk):
     deal = desk.bill(JAN)
     ok(desk.notify(desk.callback(deal, "1100")))
     [item] = desk.items()
@@ -506,15 +515,13 @@ def test_b_e02_a_refund_after_the_close_adds_a_journal_and_keeps_the_closed_figu
     assert desk.close() == closed and closed["accounting_export_ids"] == [export["id"]]
 
 
-@gap("G6")
-def test_gap_b_n01_an_annual_prepayment_is_not_earned_in_its_first_month(desk):
+def test_fixed_b_n01_an_annual_prepayment_is_not_earned_in_its_first_month(desk):
     desk.paid(("2026-01-01", "2027-01-01"), untaxed="12000", tax="600")
     run = ok(desk.calculate(), 202)
     assert Decimal(run["recognized_untaxed_total"]["amount"]) < 12000, run["recognized_untaxed_total"]
 
 
-@gap("G6")
-def test_gap_b_n01_service_given_before_a_mid_period_termination_is_recognized(desk):
+def test_fixed_b_n01_service_given_before_a_mid_period_termination_is_recognized(desk):
     deal = desk.paid()
     desk.terminated(deal, "2026-01-16T00:00:00Z")
     run = ok(desk.calculate(), 202)
@@ -522,8 +529,7 @@ def test_gap_b_n01_service_given_before_a_mid_period_termination_is_recognized(d
     assert Decimal(run["recognized_untaxed_total"]["amount"]) > 0, seen
 
 
-@gap("G7")
-def test_gap_b_n01_one_terminated_contract_does_not_block_everyone_else(desk):
+def test_fixed_b_n01_one_terminated_contract_does_not_block_everyone_else(desk):
     ended = desk.paid(FEB)
     desk.paid(FEB)
     desk.terminated(ended, "2026-02-01T00:00:00Z")
@@ -534,8 +540,7 @@ def test_gap_b_n01_one_terminated_contract_does_not_block_everyone_else(desk):
     assert reviewed.status_code == 200, (reviewed.status_code, reviewed.json()["code"])
 
 
-@gap("G8")
-def test_gap_b_n01_january_revenue_is_dated_in_january(desk):
+def test_fixed_b_n01_january_revenue_is_dated_in_january(desk):
     desk.paid()
     desk.posted()
     [journal] = desk.state.journals.values()
@@ -543,15 +548,13 @@ def test_gap_b_n01_january_revenue_is_dated_in_january(desk):
     assert JAN[0] <= dated < JAN[1], dated
 
 
-@gap("G23")
-def test_gap_b_n01_the_batch_and_the_receipt_show_the_same_deferred_balance(desk):
+def test_fixed_b_n01_the_batch_and_the_receipt_show_the_same_deferred_balance(desk):
     deal = desk.paid()
     shown = desk.posted()["deferred_remaining"], desk.trace(deal)["prepayment_remaining"]
     assert shown[0] == shown[1], shown
 
 
-@gap("G9")
-def test_gap_b_e01_an_unknown_policy_is_refused(desk):
+def test_fixed_b_e01_an_unknown_policy_is_refused(desk):
     desk.paid()
     run = desk.calculate(policy="synthetic-unapproved-policy")
     reviewed = desk.review(run.json()) if run.is_success else None
@@ -559,8 +562,7 @@ def test_gap_b_e01_an_unknown_policy_is_refused(desk):
     assert not run.is_success, seen
 
 
-@gap("G10")
-def test_gap_b_e01_the_same_batch_is_recalculated_once_the_basis_arrives(desk):
+def test_fixed_b_e01_the_same_batch_is_recalculated_once_the_basis_arrives(desk):
     deal = desk.paid(effective=False)
     ok(desk.calculate(), 202)
     desk.effective(deal)
@@ -569,8 +571,7 @@ def test_gap_b_e01_the_same_batch_is_recalculated_once_the_basis_arrives(desk):
     assert seen == (1, 0), seen
 
 
-@gap("G11")
-def test_gap_b_e02_a_closed_period_refuses_a_late_posting(desk):
+def test_fixed_b_e02_a_closed_period_refuses_a_late_posting(desk):
     desk.paid()
     desk.closed(desk.posted())
     desk.paid()
@@ -580,8 +581,7 @@ def test_gap_b_e02_a_closed_period_refuses_a_late_posting(desk):
     assert not late.is_success, seen
 
 
-@gap("G11")
-def test_gap_b_e02_a_correction_of_the_original_period_can_be_raised(desk):
+def test_fixed_b_e02_a_correction_of_the_original_period_can_be_raised(desk):
     found = operations(desk.client.app, "correction", "adjustment", "reversal", "reopen", "restate")
     assert found, found
 
@@ -619,27 +619,17 @@ def test_c_e02_a_changed_account_stops_the_claim_until_it_is_verified_again(clai
     assert claims.counts() == (1, 7, 7, 7)
 
 
-# The five operations delivered by DEV-3. Anything else mounted beside them would be the payment work.
-KNOWN = {"POST /api/v1" + PAYABLES, *(f"{verb} /api/v1{PAYABLES}/{{payable_id}}{tail}" for verb, tail in (
-    ("GET", ""), ("POST", "/verification"), ("POST", "/submission"), ("POST", "/approval")))}
+def test_fixed_c_n01_an_approved_payable_enters_a_payment_batch(platform):
+    # qa/test_ux_v5_ledger.py walks the batch itself. This keeps the operation mounted in the default composition.
+    assert "POST /api/v1/finance/payment-batches" in operations(platform, "payment-batches", method="POST")
 
 
-@gap("G12")
-def test_gap_c_n01_an_approved_payable_enters_a_payment_batch(claims):
-    approved = claims.through("create", "verification", "submission", "approval")
-    found = set(operations(claims.client.app, "", method="POST")) - KNOWN
-    assert found, (approved["status"], approved["payment_status"])
+def test_fixed_c_e02_an_unknown_payment_is_looked_up_by_its_original(platform):
+    found = operations(platform, "inquiry", method="POST")
+    assert found == ["POST /api/v1/finance/payment-batches/{record_id}/inquiry"], found
 
 
-@gap("G12")
-def test_gap_c_e02_an_unknown_payment_is_looked_up_by_its_original(claims):
-    approved = claims.through("create", "verification", "submission", "approval")
-    found = set(operations(claims.client.app, "", method="GET")) - KNOWN
-    assert found, (approved["status"], approved["payment_status"])
-
-
-@gap("G13")
-def test_gap_c_e01_a_second_voucher_with_the_same_supplier_amount_and_period_is_flagged(claims):
+def test_fixed_c_e01_a_second_voucher_with_the_same_supplier_amount_and_period_is_flagged(claims):
     first = claims.through("create")
     claims.source.voucher = claims.source.voucher.model_copy(update={"voucher_id": uuid4()})
     second = claims.step("create", 0, {**claims.claim, "voucher_id": str(claims.source.voucher.voucher_id)})
@@ -651,14 +641,12 @@ def test_gap_c_e01_a_second_voucher_with_the_same_supplier_amount_and_period_is_
 
 @pytest.mark.parametrize("words", [("budget",), ("allocation", "cost"), ("asset", "depreciation"), ("deposit",)],
                          ids=["budget", "allocation", "asset", "deposit"])
-@gap("G14")
-def test_gap_e_n01_finance_can_classify_allocate_and_track_a_cost(platform, words):
+def test_fixed_e_n01_finance_can_classify_allocate_and_track_a_cost(platform, words):
     found = operations(platform, *words)
     assert found, found
 
 
-@gap("G15")
-def test_gap_e_e01_a_payable_without_an_allocation_basis_is_marked_as_pending(claims):
+def test_fixed_e_e01_a_payable_without_an_allocation_basis_is_marked_as_pending(claims):
     def status(view):
         """Everything the payable says about itself, apart from the copied originals and history."""
         return {name: value for name, value in view.items()
@@ -674,8 +662,7 @@ def test_gap_e_e01_a_payable_without_an_allocation_basis_is_marked_as_pending(cl
     assert status(missing) != status(supplied), status(missing)
 
 
-@gap("G14")
-def test_gap_e_e02_an_unapproved_disposal_or_deposit_change_is_kept_as_a_request(platform):
+def test_fixed_e_e02_an_unapproved_disposal_or_deposit_change_is_kept_as_a_request(platform):
     found = operations(platform, "disposal", "deposit", "asset", method="POST")
     assert found, found
 
@@ -715,6 +702,12 @@ def test_f_n01_a_month_closes_on_one_export_and_its_external_receipt(desk):
     with desk.adds(idempotency=1, audit_events=1):  # The same receipt again changes nothing.
         assert ok(desk.acknowledge(export, "accepted", journals, event_id=receipt["event_id"])[1]) == done
     assert desk.get(f"{EXPORTS}/{export['id']}") == done
+    assert desk.close()["state"] == "approval_pending"
+    totals = desk.totals()
+    with desk.refuses(403, "forbidden") as answer:
+        answer(desk.sign_off(totals, MAKER))
+    with desk.adds(period_closes=1, idempotency=1, audit_events=1):
+        ok(desk.sign_off(totals), 200)
     row = desk.close()
     assert (row["state"], row["accounting_export_ids"]) == ("closed", [export["id"]])
     assert desk.state.journals == before.journals and desk.state.revenue_runs == before.revenue_runs
@@ -766,14 +759,14 @@ def test_f_e02_an_export_without_a_receipt_is_looked_up_and_never_duplicated(des
     assert desk.close()["state"] == "export_pending"
     late = ok(desk.acknowledge(export, "accepted", journals[1:])[1], 202)
     assert (late["id"], late["state"], late["version"]) == (export["id"], "acknowledged", 3)
+    ok(desk.sign_off(), 200)
     assert late["export_sha256"] == export["export_sha256"] and desk.close()["state"] == "closed"
     assert len(desk.state.accounting_exports) == 1
     assert Counter(row.event_type for row in desk.state.outbox.values())["finance.accounting_export_acknowledged"] == 2
 
 
 @pytest.mark.parametrize("open_work", ["unsettled receipt", "refund"])
-@gap("G16")
-def test_gap_f_n01_the_close_lists_every_open_ledger(desk, open_work):
+def test_fixed_f_n01_the_close_lists_every_open_ledger(desk, open_work):
     deal = desk.paid()
     settle = desk.statement((deal.ref, "1050", "bank-1"))
     if open_work == "refund":
@@ -786,8 +779,7 @@ def test_gap_f_n01_the_close_lists_every_open_ledger(desk, open_work):
     assert row["state"] != "ready_for_export", (row["state"], row["unresolved_reconciliation_count"])
 
 
-@gap("G17")
-def test_gap_f_n01_a_month_with_an_unexported_journal_is_not_closed(desk):
+def test_fixed_f_n01_a_month_with_an_unexported_journal_is_not_closed(desk):
     desk.paid()
     first = desk.posted()
     desk.paid()
@@ -799,8 +791,7 @@ def test_gap_f_n01_a_month_with_an_unexported_journal_is_not_closed(desk):
     assert desk.close()["state"] != "closed", desk.close()["state"]
 
 
-@gap("G18")
-def test_gap_f_n01_a_close_is_not_finished_by_its_preparer_alone(desk):
+def test_fixed_f_n01_a_close_is_not_finished_by_its_preparer_alone(desk):
     desk.paid()
     journals = desk.posted()["journal_ids"]
     export = ok(desk.export(journals), 202)
@@ -809,8 +800,7 @@ def test_gap_f_n01_a_close_is_not_finished_by_its_preparer_alone(desk):
     assert desk.close()["state"] != "closed", seen
 
 
-@gap("G19")
-def test_gap_f_e01_a_blocked_month_cannot_be_exported(desk):
+def test_fixed_f_e01_a_blocked_month_cannot_be_exported(desk):
     desk.paid()
     run = desk.posted()
     ok(desk.post(IMPORTS, desk.statement(("synthetic-stranger", "70", "bank-1"))))
@@ -820,26 +810,23 @@ def test_gap_f_e01_a_blocked_month_cannot_be_exported(desk):
     assert export.status_code == 409, (export.status_code, export.json().get("state"))
 
 
-@gap("G20")
-def test_gap_f_e01_another_months_difference_does_not_block_this_month(desk):
-    desk.paid()
+def test_fixed_f_e01_another_months_difference_does_not_block_this_month(desk):
+    desk.settled(desk.paid())
     desk.posted()
     ok(desk.post(IMPORTS, desk.statement(("synthetic-stranger", "70", "bank-march"), day="2026-03-05")))
     row = desk.close()
     assert row["state"] == "ready_for_export", (row["state"], row["unresolved_reconciliation_count"])
 
 
-@gap("G21")
-def test_gap_f_e01_a_returned_batch_can_be_recalculated_and_the_month_closed(desk):
-    desk.paid()
+def test_fixed_f_e01_a_returned_batch_can_be_recalculated_and_the_month_closed(desk):
+    desk.settled(desk.paid())
     returned = ok(desk.review(ok(desk.calculate(), 202), "reject"), 200)
     desk.posted(cutoff="2026-02-02T00:00:00Z")
     row = desk.close()
     assert row["state"] == "ready_for_export", (returned["state"], row["state"])
 
 
-@gap("G22")
-def test_gap_f_e02_a_rejected_export_can_be_sent_again(desk):
+def test_fixed_f_e02_a_rejected_export_can_be_sent_again(desk):
     desk.paid()
     journals = desk.posted()["journal_ids"]
     first = ok(desk.export(journals), 202)

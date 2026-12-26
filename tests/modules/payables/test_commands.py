@@ -1,5 +1,4 @@
 """Synthetic read projections, real M14 commands, platform store and event checks."""
-import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
@@ -10,9 +9,9 @@ from uuid import uuid4
 import pytest
 
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
-from longhao_platform.contracts import EventCatalog, PlatformConfig
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
-from longhao_platform.types import Command, PlatformError
+from longhao_platform.types import Command, PendingEvent, PlatformError
 from modules.payables.composition import compose_payables
 from modules.payables.domain import AGGREGATE, APPROVE, CREATE, EVENT, SUBMIT, VERIFY, payable_id
 from modules.payables.ports import Acceptance, Money, Originals, TrialPolicy, Voucher
@@ -21,39 +20,6 @@ from modules.payables.ports import Acceptance, Money, Originals, TrialPolicy, Vo
 MAKER = PERSONAS_BY_KEY["finance-operator"].principal()
 CHECKER = PERSONAS_BY_KEY["finance-checker"].principal()
 TENANT = MAKER.tenant_id
-
-
-def proposal(tmp_path, *, reject_approval=False):
-    """Extend a temporary registry only. Keep the entire official M14 envelope validation."""
-    config = PlatformConfig(environment="test")
-    path = config.event_registry_path
-    rows = json.loads(path.read_text())
-    for row in rows:
-        row["schema"] = str(path.parent / row["schema"])
-    schema = json.loads((path.parent / "schemas/finance.revenue_recognized.v1.schema.json").read_text())
-    schema.pop("$id")
-    schema["title"] = "finance.payable_changed"
-    fields = schema["properties"]
-    fields["event_type"]["const"] = "finance.payable_changed"
-    fields["aggregate_type"]["const"] = "payable"
-    statuses = ["draft", "verified", "submitted"]
-    if not reject_approval:
-        statuses.append("approved")
-    fields["payload"] = {
-        "type": "object", "additionalProperties": False,
-        "required": ["status", "voucher_version", "acceptance_version", "simulation_only"],
-        "properties": {
-            "status": {"enum": statuses}, "voucher_version": {"type": "integer", "minimum": 1},
-            "acceptance_version": {"type": ["integer", "null"], "minimum": 1},
-            "simulation_only": {"const": True},
-        },
-    }
-    (tmp_path / "payable.json").write_text(json.dumps(schema))
-    rows.append(dict(event_type="finance.payable_changed", producer="M14", aggregate_type="payable",
-                     schema_version="1.0.0", consumers=["M14"], classification="internal", schema="payable.json"))
-    registry = tmp_path / "registry.json"
-    registry.write_text(json.dumps(rows))
-    return replace(config, event_registry_path=registry)
 
 
 class Source:
@@ -118,9 +84,9 @@ class Case:
 
 
 @pytest.fixture
-def case(tmp_path, monkeypatch):
+def case(monkeypatch):
     monkeypatch.delenv("LONGHAO_SYNTHETIC_PEOPLE_DB", raising=False)
-    return Case(proposal(tmp_path))
+    return Case(PlatformConfig(environment="test"))
 
 
 def test_originals_receipts_and_financial_audit(case):
@@ -295,15 +261,19 @@ def test_two_checkers_compete(case):
     assert case.counts() == (1, 4, 4, 4)
 
 
-def test_catalog_failure_rolls_back_command_and_key(tmp_path, monkeypatch):
-    monkeypatch.delenv("LONGHAO_SYNTHETIC_PEOPLE_DB", raising=False)
-    case = Case(proposal(tmp_path, reject_approval=True))
+def corrupt_event(name, payload):
+    # Fault injection at the producer boundary. Keep the actual catalog, validator and store.
+    return PendingEvent(name, {**payload, "simulation_only": False})
+
+
+def test_catalog_failure_rolls_back_command_and_key(case, monkeypatch):
     case.submit()
     before = case.snapshot()
-    with pytest.raises(PlatformError, match="EVENT_SCHEMA_VALIDATION_FAILED"):
-        case.run(APPROVE)
+    with monkeypatch.context() as fault:
+        fault.setattr("modules.payables.service.PendingEvent", corrupt_event)
+        with pytest.raises(PlatformError, match="EVENT_SCHEMA_VALIDATION_FAILED"):
+            case.run(APPROVE)
     assert case.snapshot() == before
-    case.store.catalog = EventCatalog.load(proposal(tmp_path).event_registry_path)
     assert not case.run(APPROVE).replayed
     assert case.counts() == (1, 4, 4, 4)
 

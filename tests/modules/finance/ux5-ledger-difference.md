@@ -1,0 +1,483 @@
+# UX5-LEDGER 差異表：對照 UX4-FINANCE
+
+[工作包](../../../project/ux-v5-workpackets/UX5-LEDGER.md) · [原缺口清單 G1 至 G23](../ux5_ledger/ux5-subflow-behavior.md) · [持久化驗證](../finance_control/ux5-finance-control-persistence.md)
+
+基準是開工時 `origin/dev` 上的 UX4-FINANCE 與 DEV-3 至 DEV-10。「已符合」沿用原實作，「需修改」與「缺」都已在本分支補上，除非註明未完成。全部使用合成資料與替身，不代表真實金流、銀行或會計系統通過。
+
+測試代號：**S** 是 [test_ux5_subflow_behavior.py](../ux5_ledger/test_ux5_subflow_behavior.py)，**Q** 是 [test_ux_v5_ledger.py](../../../qa/test_ux_v5_ledger.py)，**D** 是 [expenditure.test.mjs](../../../apps/admin/tests/expenditure.test.mjs)，**P** 是 [test_ux5_spending_postgres.py](test_ux5_spending_postgres.py)。Q 的 UC-15-C、E、F 案例也在 P 以 PostgreSQL 重跑。
+
+## 子流程
+
+| 步驟或例外 | 開工時 | 本次處理 | 證據 |
+| --- | --- | --- | --- |
+| A-1 自動配對 | 需修改 | 同一結算檔以新鍵重送時接回原匯入，不再產生假差異 | S `a_n01_a_matching_receipt…`、`a_resent_batch_joins…` |
+| A-2 並排查差額 | 需修改 | 新增差額、負責人與業務日期，三方並列 | D `three sources side by side` |
+| A-3 查原交易、第三人付款 | 缺 | 付款人不符先扣留並轉受限檢核，財會頁只顯示中性狀態 | S `a_third_party_payer…`，D `another payer…` |
+| A-4 異人覆核 | 需修改 | 匯入人不能核定自己的差異，已結案的不可改寫 | S `the_importer_cannot_decide…`、`a_decided_difference…` |
+| A-E01 銀行未結算 | 已符合 | 畫面標示「待銀行結算」 | S `a_e01…` |
+| A-E02 短款、溢收、第三人 | 需修改 | 溢收連到退款流程，第三人連到受限檢核 | S `a_e02…`、`an_overpayment…` |
+| B-1 分列現金、預收、履約 | 需修改 | 依履約日數認列，批次與付款軌跡的預收一致 | S `an_annual_prepayment…`、`the_same_deferred_balance` |
+| B-2 終止後停止排程 | 需修改 | 月中終止認列到終止日，不拖累其他契約 | S `service_given_before…`、`one_terminated_contract…` |
+| B-3 預覽與憑證調整 | 需修改 | 批次明細列出契約、期間、例外及預收。稅務憑證系統沒有來源可接，畫面只引用既有發票 | D `close: a batch…` |
+| B-4 覆核入帳 | 需修改 | 分錄日期落在認列期間 | S `january_revenue_is_dated…` |
+| B-E01 日期或政策缺失 | 需修改 | 未核定政策拒絕試算，補件後可重算 | S `an_unknown_policy…`、`recalculated_once…` |
+| B-E02 已關帳期間 | 缺 | 鎖定原期，由覆核人指定承接日期另立調整 | S `a_closed_period_refuses…` |
+| C-1 建立請款 | 需修改 | 正式掛載應付路由，可從原憑證建立請款 | D `a received voucher…` |
+| C-2 主管核對 | 已符合 | 沿用 DEV-3、DEV-5 | payables 套件 |
+| C-3 付款批次 | 缺 | 顯示遮罩帳戶、幣別總額與筆數。同一應付只有一筆有效指令 | Q `a_claim_is_paid_once…` |
+| C-4 異人放行並追回執 | 缺 | 先保存授權再送付款端，有銀行明細才標已付款 | Q `the_preparer_never…`、`an_inquiry_that_overtakes…`，P `a_resent_release…`、`a_crash_before_the_answer…` |
+| C-E01 缺驗收、疑似重複 | 需修改 | 指出既有應付，製單人比對後才能入批 | Q `a_lookalike_claim…` |
+| C-E02 帳戶變更、付款未知 | 缺 | 帳戶未核實或入批後變更不出款。未知只能查原筆，確認未執行才以原指令重送 | Q `a_changed_account…`、`an_unknown_payment…`、`never_ran…` |
+| E-1 歸類一次 | 缺 | 分攤、資產、保證金三選一 | Q `a_shared_cost…`，P `two_processes_record_one_cost_once` |
+| E-2 核定分攤基礎 | 缺 | 加總等於來源成本，由另一人核定 | Q `no_split_gains…` |
+| E-3 預算對實際與承諾 | 缺 | 已付款、已核准未付款、已送核分開列。折舊標示政策待核定 | Q `budget_keeps…` |
+| E-4 核准異動 | 缺 | 調整預算、移轉、處分、退回都保留異動前後 | Q `a_disposal_or_deposit…` |
+| E-E01 缺使用量 | 缺 | 顯示不可計算，補來源或核定替代基礎後另立版本 | Q `missing_usage…`，D `cost: missing usage…` |
+| E-E02 異動缺核准 | 缺 | 只保存申請，處分與退回另需外部證明 | Q 同 E-4，D `a deposit refund…` |
+| F-1 跨子帳勾稽 | 需修改 | 納入未結算、退款、應付、估列與獎金批次，負責人分列 | S `lists_every_open_ledger`，Q `the_close_names…` |
+| F-2 估列與揭露 | 缺 | 每個未決子帳都要選明示未決或須估列 | D `close: a batch…` |
+| F-3 核准並匯出 | 需修改 | 製單人不能核准，版本保存控制總額與摘要 | S `f_n01…`、`not_finished_by_its_preparer…` |
+| F-4 遲到回執另立調整 | 需修改 | 更正引用原認列並新增版本，標示重編 | S `b_e02…`、`a_correction_of_the_original…` |
+| F-E01 勾稽不平 | 需修改 | 阻擋匯出與關帳，差異依期間判斷 | S `a_blocked_month…`、`another_months_difference…` |
+| F-E02 匯出接收未知 | 需修改 | 只查原批次，明確拒收後才可重送 | S `f_e02…`、`a_rejected_export…` |
+
+## 畫面專屬狀態
+
+| 畫面 | 狀態 | 開工時 | 目前 |
+| --- | --- | --- | --- |
+| S15.1 | 待處理 | 需修改 | 差額、類型、負責人置頂 |
+| S15.1 | 無差異／載入失敗 | 需修改 | 兩種訊息分開，故障不顯示為零筆 |
+| S15.1 | 結果未知 | 已符合 | 由收款人員查原付款，銀行欄標示待結算 |
+| S15.1 | 版本衝突 | 缺 | 保留草稿，比較後才可重新套入 |
+| S15.2 | 可覆核 | 缺 | 批次明細、例外與覆核表單 |
+| S15.2 | 政策待核定 | 缺 | 拒絕未核定版本，不產生分錄 |
+| S15.2 | 關帳後更正 | 缺 | 顯示原期鎖定與更正鏈 |
+| S15.2 | 外部入帳未知 | 需修改 | 顯示原批次，只提供查詢 |
+| S15.3 | 待補憑證 | 已符合 | 列表與明細顯示缺項，補件沿用 DEV-5 |
+| S15.3 | 超預算／帳戶變更 | 缺 | 預算分層與帳戶變更警示，核准前不出款 |
+| S15.3 | 出款未知 | 缺 | 只剩「查原出款」 |
+| S15.3 | 已付款／重複憑證 | 缺 | 連到原批次與既有應付 |
+
+命令沒有回音時，財會表單會鎖住，並以同一冪等鍵取回原結果。見 D `a lost answer…`。
+
+## 入口與未完成
+
+- S15.1 是 `#/finance/reconciliation` 的預設頁，`?item=` 直接開啟該筆差異。S15.2 的認列批次、覆核、關帳、匯出與更正在 `#/finance/close`，批次查閱在 `#/finance/revenue`。S15.3 是新路由 `#/finance/expenditure`，登錄為 `UX4-18`。舊的「PSP 與銀行差異」畫面與 `?view=` 入口都已移除。
+- 切換時比對舊頁，補回新 S15.1 缺少的金流編號、結算檔 SHA-256、差異編號、覆核人與覆核附件。未送出的處理決定連同附件可保留為草稿。
+- 付款批次、分攤、預算、資產與保證金可存入 PostgreSQL，見[驗證紀錄](ux5-spending-persistence.md)。資料表仍是[提案](../../../database/proposals/ux-v5/ledger/spending-persistence-contract.md)，尚未編入正式 migration，並且只接受合成環境。
+- 1440×900 的真實瀏覽器驗收未執行。DOM 測試用 jsdom，不驗版面。
+- 會計科目與成本中心沒有核定對照表，畫面標示待設定。
+
+## ux5_uat 探測的失敗分類
+
+827f040c 在乾淨 clone 跑整套，得到 6 項失敗與 92 項錯誤，另有 1 項 `test_ci_integration` 因本機負載超過 60 秒而逾時，與本卡無關。
+
+| 類別 | 數量 | 直接原因 | 對應規格 | 處理 |
+| --- | --- | --- | --- | --- |
+| S15.2 對照批次使用未核定政策 | 92 錯誤 | `run.py` 以虛構政策 `synthetic-<摘要>` 試算，正式 API 回 409 `recognition_policy_not_approved` | UC-15-B 例外 1：「明示不可試算」 | 改用已知方法試算，並以截止時點綁定同輪收據 |
+| S15.2 舊認列算法 | 被上一類遮住 | 舊值在第一個月認列整年未稅額 34285.71，再把稅額 1714.29 當成預收餘額 | UC-15-B：按履約期間認列 | 依履約日數重算。2026-12-25 開始的服務，當月 7 天認列 657，預收 33628.71 |
+| S15.2 舊回應欄位 | 被上一類遮住 | 批次新增製單人、核准人、入帳日與政策狀態，明細新增逐契約履約期間 | S15.2 的契約期間、核准與入帳欄位 | 逐欄重算後比對 |
+| S15.1 舊回應欄位 | 5 失敗 | 差異現在有責任人、差額、業務日期、理由與轉介。舊驗證要求 `owner_id` 為空 | UC-15-A：「差異有責任人」 | 逐欄比對新欄位 |
+| 整合執行 | 1 失敗 | `test_runner` 的整合案例使用同一份 S15.1 驗證 | 同上 | 隨 S15.1 修正，`test_runner.py` 不需要改 |
+
+第一類已對照規格判斷。S15.2 的「保存試算但不入帳」指方法已知、尚未核定的政策，產品支援這種試算。虛構的政策名稱沒有計算方法，拒絕才符合規格，因此不改產品。
+
+修正前輸出的關鍵行：
+
+```text
+92x ERROR test_revenue.py  run.py:1153 POST /finance/revenue-runs -> 409
+    "code": "recognition_policy_not_approved"
+    "detail": "this recognition policy has no approved version; ask the accounting owner to approve it first"
+ 6x FAILED receipt.py:1652 ValueError: wrong reconciliation original, version or settlement line
+    test_reconciliation.py::test_read_boundary
+    test_reconciliation.py::test_concurrent_reads_can_finish_in_either_order
+    test_reconciliation.py::test_reconciliation_cli[partial-0], [wrong amount-1], [leak-1]
+    test_runner.py::test_all_selected_share_member_fixture
+7 failed, 1083 passed, 1 warning, 92 errors in 2094.44s
+```
+
+負例全部保留。S15.1 新增差額與負責人 2 例。S15.2 新增全額認列、入帳日、政策狀態、試算標記、履約日、原始收款與未核定政策 7 例。
+
+## 待釋出的 run.py 與 receipt.py 差異
+
+**尚未套用。** 兩檔依序由 UX5-CATALOG、UX5-SERVICE 持有，Supervisor 確認後才套用。在此之前，本分支的 `test_reconciliation.py`、`test_revenue.py` 與 `test_runner.py` 整合案例會失敗。
+
+| 檔案 | 修改 | 理由 |
+| --- | --- | --- |
+| `run.py` | S15.1 起始路徑加 `state=open` | 新頁預設只列待處理 |
+| `run.py` | 對照批次改用已知政策，截止時點由收據綁定產生 | 未核定政策不可試算。改標籤重用舊收據仍會因計算摘要不符而被拒 |
+| `run.py` | 旁證加上契約、服務起訖、未稅額與已收款 | 驗證端須能獨立重算 |
+| `receipt.py` | S15.1 重建三方並列畫面與新欄位 | 頁面與正式回應已改 |
+| `receipt.py` | S15.2 依履約日數重算金額、分錄、預收、摘要與明細 | 取代寫死的舊算法金額 |
+| `receipt.py` | 兩頁拒讀文字加入「支出與應付」 | 財會導覽新增 S15.3 |
+
+確切內容見[附錄](#附錄runpy-與-receiptpy-的確切差異)，以 `git apply` 套用。已用 `patch --dry-run` 確認能套在 `a9de0dc4`、`origin/claude2/ux5-catalog`（`601142f7`）與 `origin/claude/ux5-service`（`f37bd10f`）的兩檔上。
+
+[ux5_uat/README.md](../../e2e/ux5_uat/README.md) 的 S15.1、S15.2 段落仍描述舊頁與舊金額，不在本卡範圍，請一併安排更新。
+
+## PR #589 的 CI 失敗定位
+
+對象是 `4910b369d68b35dedc5ae209c78aee38d34d2905`，run 51834479593，attempt 1。只讀到各 job 的步驟結果，沒有讀到 job log。因此下表的 bonus 原因來自同一 SHA 的本機重現，另外兩項依檔案關係判斷。
+
+| Job | 首個失敗步驟 | 原因 | 狀態 |
+| --- | --- | --- | --- |
+| `contracts-and-documentation` | 第 15 步 Module test suites | `tests/modules/bonus` 的 `test_uc15_g_e03_new_policy_version…` 失敗，見下節 | 已重現。修正檔由 UX5-BONUS 持有，未套用 |
+| `ux5-uat` | Check UX5 runner and receipts offline | `run.py`、`receipt.py` 仍是舊頁與舊金額，見上一節 | 待釋出 |
+| `ux5-browser-evidence`（ubuntu、diagnostics） | Verify three widths… | 該組含 S15.1、S15.2，經過同兩檔 | 推定同因，未讀 log |
+
+同一 SHA 本機通過：finance 39、payables 123、finance_control 80、ux5_ledger 42，以及 shell、repository_checks 與 `test_ux5_ledger_source_cutoff.py` 合計 121。bonus 是 1 失敗、7 通過、12 預期失敗。後續同步時另查到 refund 與 ux5_subscription 各有 1 案失敗，見[下文](#兩個跨模組期望值仍是整年認列)。
+
+### bonus 失敗：M12 拆分超過獎金池
+
+[calculation.py](../../../apps/api/src/modules/commissions/calculation.py) 的 `compute_split` 把行銷與業務份額各自進位，兩份都進位時合計會超過獎金池，整批回 422 `commission_conservation_violated`。
+
+| 版本 | 認列額 | 費率 | 獎金池 | 行銷 + 業務 | 結果 |
+| --- | --- | --- | --- | --- | --- |
+| 開工時，第一個月認列整年 | 34285.71 | 15% | 5142.86 | 1542.86 + 3600.00 | 通過 |
+| 本卡，按履約日認列 6 天 | 563 | 15% | 84.45 | 25.34 + 59.12 = 84.46 | 422 |
+
+缺陷原本就在 M12，由本卡改成按日認列後觸發。未稅額 34285.71、費率 15%、三七拆分時，當月履約 1 至 15 天及 31 天會失敗，16 至 30 天會通過，所以同一測試會隨執行日期變化。改認列捨入單位只會換一組失敗金額，因此不在財會端繞過。
+
+UX5-BONUS 已登記這項缺陷，但它相依本卡，而本卡的 CI 又需要這個修正。請 Supervisor 決定由誰先交付。所需差異如下，**尚未套用**：
+
+```text
+ calculation.py，compute_split，取代 company_retained 那一行
++    overshoot = marketing_award + sales_award - rounded_base_pool
++    if overshoot > 0:
++        # Two shares can each round up past the pool. Who bears the minor unit is not decided yet.
++        sales_award -= overshoot
++        unapproved.append("rounding_remainder:taken_from_sales")
+     company_retained = rounded_base_pool - marketing_award - sales_award
+```
+
+尾差由誰承擔屬於獎金政策，尚未核定，這裡只標示為未核定假設。在記憶體內套用後，上述失敗案例通過；兩種進位、0 與 2 位小數、兩種遞減方式、兩種費率、認列額 0 至 2999 元共 48,000 組，三份合計都等於獎金池且沒有負數，其中 7,544 組用到尾差調整。原檔沒有改動，也沒有跑 commissions 全套。
+
+### 同步 origin/dev
+
+`a9de0dc4` 合併 `a09d2b27`（含 UX5-OPS #564）。`openapi.yaml` 與 `schema-index.json` 由產生器重建，重跑內容不變。操作數是原有 250、dev 新增 16、本卡 37，共 303，兩邊都沒有遺失。模組驗收案例 226。文件、契約、SQL 檢查與平台啟動檢查通過。
+
+`86a10047` 合併 `bf405c5f`（含 UX5-SUBSCRIPTION #598）。三個衝突檔中，`openapi.yaml` 與 `schema-index.json` 由產生器重建，`test-catalog.json` 依案例編號合併。與兩邊來源逐鍵比對沒有遺漏：操作 308、schema 568、事件 75、模組案例 229。後續再合併 `01f62376`（含 UX5-PEOPLE #597、UX5-AML #595），同樣三個檔案衝突，作法與核對相同：操作 312、schema 581、事件 76、模組案例 233。
+
+`86a10047` 的本機結果如下。這一輪只跑受影響的目錄，不是全套。
+
+| 套件 | 結果 |
+| --- | --- |
+| finance、payables、finance_control、ux5_ledger | 39、123、80、42 通過 |
+| contracts_entitlements | 42 通過 |
+| `qa/test_ux_v5_ledger.py` 與 `qa/test_ux_v5_subscriptions.py` | 26 通過 |
+| `compliance/test_ux5_usage_review_postgres.py` | 6 通過 |
+| bonus | 1 失敗、7 通過、12 預期失敗，失敗原因見上節 |
+| refund | 1 失敗、18 通過、21 預期失敗，見下節 |
+| ux5_subscription | 1 失敗、71 通過、3 預期失敗，見下節 |
+
+`91794516` 的全套執行到 76 分鐘時停止，不算通過。當時 compliance 有 1 案在 60 秒內沒等到兩個 PostgreSQL 連線，上表的重跑已通過，判斷是本機負載造成。
+
+### 兩個跨模組期望值仍是整年認列
+
+這兩案由本卡改成按日認列後失敗。終止契約仍排除在外，筆數與例外數都正確，只有金額期望沿用「第一個月認列整年」。
+
+| 測試 | 舊期望 | 實得 |
+| --- | --- | --- |
+| `refund` 的 `test_a_e03_a_disputed_amount_delays_neither_the_end_nor_the_revenue_cutoff` | 34285.71 | 3757 |
+| `ux5_subscription` 的 `test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_contracts_and_stop_revenue` | 34285.71 | 3757 |
+
+批次涵蓋服務開始後 40 天，34285.71 × 40 ÷ 365 截位到元等於 3757，符合 UC-15-B 按履約期間認列。因此要改的是期望值，不是產品。
+
+兩檔目前由 UX5-SUBSCRIPTION 持有，差異**尚未套用**。套用差異的暫存副本兩案都通過，原檔沒有改動。新期望值只在本卡的產品變更下成立，須隨本 PR 交付，不能先單獨進 `dev`。
+
+```diff
+--- a/tests/modules/refund/test_ux5_refund_subflow_behavior.py
++++ b/tests/modules/refund/test_ux5_refund_subflow_behavior.py
+@@ -10,3 +10,3 @@
+ from contextlib import contextmanager
+-from datetime import timedelta
++from datetime import date, timedelta
+ from decimal import Decimal
+@@ -355,3 +355,5 @@
+         assert (run["entry_count"], run["exception_count"]) == (1, 1)
+-        assert amount(run["recognized_untaxed_total"]) == Decimal(desk.deal["untaxed"])
++        # The books cover the first 40 service days, booked in whole dollars.
++        start, end = (date.fromisoformat(desk.deal[f"service_period_{side}"][:10]) for side in ("start", "end"))
++        assert amount(run["recognized_untaxed_total"]) == Decimal(desk.deal["untaxed"]) * 40 // (end - start).days
+         bill = desk.bill(deal)
+--- a/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
++++ b/tests/modules/ux5_subscription/test_ux5_subflow_behavior.py
+@@ -16,3 +16,3 @@
+ from dataclasses import dataclass, replace
+-from datetime import datetime, timedelta, timezone
++from datetime import date, datetime, timedelta, timezone
+ from decimal import Decimal
+@@ -2546,3 +2546,5 @@
+     assert rev_run["exception_count"] == 1
+-    assert rev_run["recognized_untaxed_total"]["amount"] == active["untaxed"]
++    # The run covers the first 40 service days, booked in whole dollars.
++    start, end = (date.fromisoformat(active[f"service_period_{side}"][:10]) for side in ("start", "end"))
++    assert Decimal(rev_run["recognized_untaxed_total"]["amount"]) == Decimal(active["untaxed"]) * 40 // (end - start).days
+
+```
+
+## 需要公司或其他卡處理
+
+| 事項 | 目前作法 |
+| --- | --- |
+| 核決金額、付款日程、資產化門檻、折舊、分攤政策、會計科目 | 一律標 TBD，不預設數值 |
+| 認列捨入單位（BIZ-FIN-01） | 暫以記帳單位累計截位，TWD 到元，其他幣別到百分位。各期加總仍等於原未稅額 |
+| 相似憑證條件 | 暫以同供應商、同額、同期間提示 |
+| 預算分層 | 暫以未稅額計算，剩餘額扣已付款與已核准未付款 |
+| refund 與 ux5_subscription 的整年認列期望 | 未修，各使 1 案失敗。所需差異見[上文](#兩個跨模組期望值仍是整年認列)。由 UX5-SUBSCRIPTION 持有 |
+| M12 獎金拆分的捨入 | 未修，已使 `tests/modules/bonus` 失敗。反例與所需差異見[上文](#bonus-失敗m12-拆分超過獎金池)。由 UX5-BONUS 持有 |
+
+## 附錄：run.py 與 receipt.py 的確切差異
+
+```diff
+diff --git a/tests/e2e/ux5_uat/receipt.py b/tests/e2e/ux5_uat/receipt.py
+index 0e415109..98b6e242 100644
+--- a/tests/e2e/ux5_uat/receipt.py
++++ b/tests/e2e/ux5_uat/receipt.py
+@@ -1,7 +1,8 @@
+ """Source-bound UX5 coverage and offline verification. No product acceptance authority."""
+ import argparse
+ from collections.abc import Callable
+-from datetime import datetime, timedelta, timezone
++from datetime import date, datetime, timedelta, timezone
++from decimal import ROUND_DOWN, Decimal
+ import hashlib
+ import json
+ from pathlib import Path
+@@ -1593,36 +1594,47 @@ def refund_evidence(folder, context, trace, code, evidence):
+
+ RECONCILIATION_PHASES = ("list", "source", "linked", "reload", "denied")
+ RECONCILIATION_BASE = "/api/v1/finance/reconciliation-items"
+-RECONCILIATION_LIST = RECONCILIATION_BASE + "?limit=30"
++RECONCILIATION_LIST = RECONCILIATION_BASE + "?limit=30&state=open"
+
+
+ def reconciliation_view(phase, source, problems):
+-    """Reconstruct UI-28, including the empty payment lookup and both denial alerts."""
++    """Reconstruct UI-28: the open queue, the three-source detail, the empty payment lookup and both denial alerts."""
+     def money(value):
+         return value["amount"] + " " + value["currency"]
+
+     item = source["item"]
+     denied = phase == "denied"
+     alerts = [f'操作失敗：{p["code"]}：{p["detail"]}（{p["correlation_id"]}）' for p in problems]
+-    view = dict(heading=["PSP 與銀行差異"], headers=[], rows=[], title=[], fields=[], sha256=[],
+-                buttons=[["查詢", False], ["重新整理", False]], inputs=[["id", ""]], forms=1,
+-                records=0, hidden=0, alerts=alerts, deniedText=None)
++    lookup = ["查詢", False]
++    view = dict(heading=["收款對帳差異"], headers=[], rows=[], title=[], fields=[], sha256=[],
++                buttons=[["重新整理", False], ["重查原交易", False], lookup],
++                inputs=[["", ""], ["", "open"], ["id", ""]], forms=1, records=0, hidden=0, alerts=alerts, deniedText=None)
+     if denied:
+-        view["deniedText"] = "收款與對帳退款案件收入認列月結與匯出獎金調整原付款 ID查詢PSP 與銀行差異重新整理" + "".join(alerts)
++        view["deniedText"] = (
++            "收款與對帳退款案件收入認列月結與匯出支出與應付獎金調整收款對帳差異"
++            "差異類型 全部未配對短溢收與費用第三人付款重複結算時差處理狀態 全部待處理查明中已轉其他流程已結案重新整理"
++            + "".join(alerts) + "重查原交易原付款 ID查詢")
+         return view
+-    view.update(headers=["差異", "應收", "實收", "狀態", "明細"], records=1,
+-                rows=[[item["difference_type"], money(item["expected_amount"]), money(item["actual_amount"]),
+-                       item["state"], "查看來源"]])
+-    view["buttons"].append(["查看來源", False])
++    difference = money(item["difference_amount"])
++    view.update(headers=["差異", "應收", "實收", "差額", "日期", "狀態", "負責人", "明細"], records=1,
++                rows=[["結算未配對", money(item["expected_amount"]), money(item["actual_amount"]), difference,
++                       item["business_date"], "待處理", "財務作業員", "查看來源"]],
++                buttons=[["重新整理", False], ["查看來源", False], lookup])
+     if phase == "list":
+         return view
+     line = source["statement_line"]
+-    return dict(view, records=3, title=["差異 " + item["id"], f'狀態 {item["state"]} · 覆核人 尚未覆核'],
+-                fields=[["PSP／批次", line["provider"] + " · " + line["batch_ref"]],
+-                        ["PSP 原交易", line["provider_transaction_ref"]],
+-                        ["銀行入帳", line["settlement_date"] + " · " + line["bank_line_ref"]],
+-                        ["清算總額／費用／淨額", " ／ ".join(money(line[k]) for k in ("gross", "fee", "net"))],
+-                        ["清算附件及 SHA-256", line["statement_asset_id"] + line["statement_sha256"]]],
++    return dict(view, records=3, heading=["收款對帳差異", "結算未配對 · 待處理"],
++                headers=[*view["headers"], "項目", "契約應收", "金流交易", "銀行結算"],
++                buttons=[*view["buttons"][:2], ["查原交易", False], lookup],
++                title=[f"差額 {difference}（系統計算） · 負責 財務作業員",
++                       f'差異 {item["id"]} · 第 {item["version"]} 版 · 覆核人 尚未覆核',
++                       "會計科目與成本中心：無核定對照表，待設定。", "須由匯入人以外的財務覆核員決定。"],
++                fields=[["識別", "尚未連到應收", "查無原付款",
++                         f'{line["provider"]} · {line["batch_ref"]}金流編號 {line["provider_transaction_ref"]}{line["bank_line_ref"]}'],
++                        ["金額", "—未稅 — ／ 稅 —", f'通知實收 {money(item["actual_amount"])}已退款 —',
++                         f'總額 {money(line["gross"])}費用 {money(line["fee"])} ／ 淨額 {money(line["net"])}'],
++                        ["時點與依據", "—", "尚未確認收款附件 —",
++                         f'{line["settlement_date"]}附件 {line["statement_asset_id"]}SHA-256 {line["statement_sha256"]}']],
+                 sha256=[line["statement_sha256"]])
+
+
+@@ -1644,7 +1656,9 @@ def reconciliation_original(world, selected):
+     row = dict(id=item["id"], tenant_id=TENANT, version=1, created_at=item["created_at"],
+                updated_at=item["created_at"], allowed_actions=[], settlement_id=item["settlement_id"],
+                payment_id=None, difference_type="unmatched_settlement", expected_amount=twd(0),
+-               actual_amount=twd(1200), state="open", owner_id=None, resolved_by=None)
++               actual_amount=twd(1200), state="open", owner_id=FINANCE_OPERATOR, resolved_by=None,
++               difference_amount=twd(1200), business_date=date, owner_role="finance_operator",
++               reason_code=None, case_handoff=None)
+     line = dict(import_id=batch["id"], provider="synthetic_payment_provider", batch_ref=batch["ref"],
+                 settlement_date=date, statement_asset_id=batch["asset"], statement_sha256=batch["sha256"],
+                 provider_transaction_ref="ptx-unknown01", bank_line_ref="bank-line-0002",
+@@ -1773,8 +1787,32 @@ def revenue_period(day):
+     return start.isoformat(), (start + timedelta(days=31)).replace(day=1).isoformat()
+
+
++def revenue_control_cutoff(previous, context):
++    """An instant inside the control period that only this capture would choose. It enters the run key and manifest."""
++    offset = int(canonical(context)[:16], 16) % (24 * 3600 * 10**6)
++    start = datetime.fromisoformat(previous).replace(tzinfo=timezone.utc)
++    return (start + timedelta(microseconds=offset)).isoformat(timespec="microseconds").replace("+00:00", "Z")
++
++
++def revenue_share(world, start, end):
++    """UC-15-B: the served days of this month, cumulative and cut to whole TWD, never the collected prepayment."""
++    service = world["service"]
++    first, last = date.fromisoformat(service["start"]), date.fromisoformat(service["end"])
++    low, high = max(first, date.fromisoformat(start)), min(last, date.fromisoformat(end))
++    billed = Decimal(service["untaxed"])
++    require(service["untaxed"] == "34285.71" and service["collected"] == "36000" and first < last and low < high,
++            "wrong revenue service or billed amount")
++
++    def earned(day):
++        served = (day - first).days
++        return billed if day == last else (billed * served / (last - first).days).to_integral_value(ROUND_DOWN)
++
++    amount = earned(high) - earned(low)
++    return low.isoformat(), high.isoformat(), format(amount, "f"), format(billed - amount, "f")
++
++
+ def revenue_originals(world, context, seen):
+-    """Recompute both manifests from the synthetic schedules, policy, cutoff and exact wire amounts."""
++    """Recompute both manifests from the synthetic service days, policy, cutoffs and exact wire amounts."""
+     counts = dict(runs=2, recognitions=1, journals=1, payments=1, refunds=0, commands=6, outbox=2,
+                   payables=0, adjustments=0, payout_batches=0, payout_lines=0,
+                   platform_commands=0, platform_outbox=0, platform_audits=0)
+@@ -1782,35 +1820,58 @@ def revenue_originals(world, context, seen):
+             and world["unchanged"] is True and same(world["writes"], 0), "revenue ledger or payment changed")
+     for key in ("schedule", "recognition", "journal"):
+         finance_reference(seen, world[key])
+-    require(world["lines"] == [["deferred_revenue_liability", "34285.71", "0"],
+-                               ["service_revenue", "0", "34285.71"]], "wrong revenue journal lines")
+     rows = world["rows"]
+     require(isinstance(rows, list) and len(rows) == 2 and rows[0]["id"] < rows[1]["id"]
+             and {row["state"] for row in rows} == {"calculated", "posted"}, "missing revenue runs")
+     cutoff = datetime.fromisoformat(world["cutoff"])
+     start, end = revenue_period(cutoff.date())
+     previous, _ = revenue_period(cutoff.date().replace(day=1) - timedelta(days=1))
++    low, high, share, deferred = revenue_share(world, start, end)
++    require(world["lines"] == [["deferred_revenue_liability", share, "0"], ["service_revenue", "0", share]],
++            "wrong revenue journal lines")
++    policy = "service_period_straight_line_v1"
+     for row in rows:
+         posted = row["state"] == "posted"
+-        policy = "service_period_straight_line_v1" if posted else "synthetic-" + canonical(context)
+-        total = "34285.71" if posted else "0"
++        total = share if posted else "0"
+         key = dict(period_start=start if posted else previous, period_end=end if posted else start,
+-                   policy=policy, cutoff_at=world["cutoff"], dry_run=not posted)
+-        manifest = canonical(dict(included=[world["schedule"]] if posted else [], excluded=[],
+-                                  total=total, run_key=canonical(key)))
++                   policy=policy, dry_run=not posted,
++                   cutoff_at=world["cutoff"] if posted else revenue_control_cutoff(previous, context))
++        entry = f'{world["schedule"]}:{low}:{high}:{Decimal(share).normalize()}'
++        manifest = canonical(dict(entries=[entry] if posted else [], excluded=[],
++                                  total=str(Decimal(total).normalize()), run_key=canonical(key)))
+         expected = dict(id=finance_reference(seen, row["id"]), tenant_id=TENANT, version=2 if posted else 1,
+                         state=row["state"], created_at=row["created_at"], allowed_actions=[],
+                         updated_at=row["updated_at"] if posted else row["created_at"],
+                         period_start=key["period_start"], period_end=key["period_end"],
+                         recognition_policy_version=policy, entry_count=int(posted), exception_count=0,
+                         recognized_untaxed_total=dict(amount=total, currency="TWD"),
+-                        deferred_remaining=dict(amount="1714.29" if posted else "0", currency="TWD"),
+-                        calculation_manifest_sha256=manifest, journal_ids=[world["journal"]] if posted else [])
++                        deferred_remaining=dict(amount=deferred if posted else "0", currency="TWD"),
++                        calculation_manifest_sha256=manifest, journal_ids=[world["journal"]] if posted else [],
++                        dry_run=not posted, policy_status="TBD", prepared_by=FINANCE_OPERATOR,
++                        approved_by=FINANCE_CHECKER if posted else None, posted_at=row["updated_at"] if posted else None,
++                        accounting_date=(date.fromisoformat(end) - timedelta(days=1)).isoformat() if posted else None,
++                        adjusts_close_id=None)
+         require(same(row, expected) and cutoff <= datetime.fromisoformat(row["created_at"])
+                 <= datetime.fromisoformat(row["updated_at"]), "wrong revenue original or manifest")
+     return {r["state"]: r for r in rows}
+
+
++def revenue_detail(world, row):
++    """A detail adds the service days and billed source behind each entry to its list row."""
++    entries = []
++    if row["state"] == "posted":
++        service = world["service"]
++        low, high, share, deferred = revenue_share(world, row["period_start"], row["period_end"])
++        entries.append(dict(
++            schedule_id=world["schedule"], contract_id=service["contract"], contract_service_id=service["contract_service"],
++            invoice_id=service["invoice"], service_period_start=service["start"], service_period_end=service["end"],
++            recognized_from=low, recognized_to=high,
++            **{name: dict(amount=amount, currency="TWD") for name, amount in dict(
++                billed_untaxed=service["untaxed"], amount=share, collected=service["collected"],
++                prepayment_remaining=deferred).items()}))
++    return dict(row, entries=entries, exceptions=[], superseded=False)
++
++
+ def revenue_view(rows, row, problems, lookup):
+     """Reconstruct the entire finance panel and both panels' refusal state from validated GETs."""
+     def money(m):
+@@ -1825,7 +1886,7 @@ def revenue_view(rows, row, problems, lookup):
+                 economics=["三條服務鏈的收入與成本"], deniedText=None)
+     if problems:
+         view.update(economics=[], deniedText=(
+-            "收款與對帳退款案件收入認列月結與匯出獎金調整經營分析與單位服務經濟"
++            "收款與對帳退款案件收入認列月結與匯出支出與應付獎金調整經營分析與單位服務經濟"
+             "資料模式已接通的模組資料合成對帳情境分析起始日分析結束日（不含）基準起日基準迄日（不含）套用"
+             "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。查資料缺口目前身分無權查看此資料。重試"
+             "期間收入認列認列批次 ID查詢重新整理" + "".join(alerts)))
+@@ -1940,7 +2001,7 @@ def revenue_observations(world, context, checks):
+                         id=audit_id, at=audit["at"], actor=FINANCE_OPERATOR, tenant=TENANT, action=action,
+                         result="success", subject=row["id"] if row else audit_id)), "wrong revenue read audit")
+                     if row:
+-                        body, etag = row, f'"{row["version"]}"'
++                        body, etag = revenue_detail(world, row), f'"{row["version"]}"'
+                     else:
+                         stamp = http["body"]["as_of"]
+                         require(start <= datetime.fromisoformat(stamp) <= at, "stale revenue list")
+diff --git a/tests/e2e/ux5_uat/run.py b/tests/e2e/ux5_uat/run.py
+index d4e0af83..6c8972f4 100644
+--- a/tests/e2e/ux5_uat/run.py
++++ b/tests/e2e/ux5_uat/run.py
+@@ -800,7 +800,7 @@ class ReconciliationWorld(FinanceWorld):
+     """Use the unmatched settlement already imported by synthetic_seed.finance_operations."""
+
+     prefix = "/api/v1/finance/reconciliation-items"
+-    startup = prefix + "?limit=30"
++    startup = prefix + "?limit=30&state=open"
+
+     def __init__(self, app, summary, refund):
+         from fastapi.testclient import TestClient
+@@ -1150,9 +1150,11 @@ class RevenueWorld(ReadOnlyWorld):
+             previous, _ = seed._month(demo.now.replace(day=1) - timedelta(days=1))
+             cutoff = seed.iso(datetime.now(UTC))
+             # A distinct, unposted control makes a stale selection observable in either list order.
++            # Its cutoff carries the capture binding, because an unknown policy cannot be tried (UC-15-B E01).
+             demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
+-                period_start=previous, period_end=start, dry_run=True, cutoff_at=cutoff,
+-                recognition_policy_version="synthetic-" + receipt.canonical(binding)))
++                period_start=previous, period_end=start, dry_run=True,
++                cutoff_at=receipt.revenue_control_cutoff(previous, binding),
++                recognition_policy_version="service_period_straight_line_v1"))
+             pending = demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
+                 period_start=start, period_end=end, dry_run=False, cutoff_at=cutoff,
+                 recognition_policy_version="service_period_straight_line_v1"))
+@@ -1178,8 +1180,13 @@ class RevenueWorld(ReadOnlyWorld):
+                         and posted.currency == journal.currency == recognition.currency == "TWD"
+                         and posted.recognition_policy_version == recognition.policy_version
+                         and posted.recognized_untaxed_total == recognition.untaxed_amount, "unlinked revenue posting")
++        schedule = self.before.service_schedules[receipt.TENANT, recognition.schedule_id]
++        invoice = self.before.invoices[receipt.TENANT, schedule.invoice_id]
+         self.originals = dict(
+             rows=[row.to_api([]) for _, row in sorted(self.before.revenue_runs.items())],
++            service=dict(contract=invoice.contract_id, contract_service=schedule.contract_service_id, invoice=invoice.id,
++                         start=schedule.period_start.isoformat(), end=schedule.period_end.isoformat(),
++                         untaxed=str(schedule.untaxed_amount), collected=format(invoice.paid_amount.normalize(), "f")),
+             cutoff=wire_time(posted.cutoff_at), schedule=recognition.schedule_id,
+             recognition=recognition.id, journal=journal.id,
+             lines=[[line.account_code, str(line.debit), str(line.credit)] for line in journal.lines])
+```

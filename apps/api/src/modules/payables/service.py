@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Callable
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -13,23 +14,24 @@ from modules.finance_control.domain import FINANCE_CHECKER, FINANCE_OPERATOR
 
 from .domain import (
     AGGREGATE, APPROVE, CREATE, EVENT, SUBMIT, VERIFY, Claim, Empty, Verification,
-    check_acceptance, check_policy, check_voucher, payable_id,
+    check_acceptance, check_policy, check_voucher, cost_status, payable_id, similar,
 )
 from .ports import Originals, PayableSource
+from .repository import rows, snapshot
 
 
 _INPUTS = {CREATE: Claim, VERIFY: Verification, SUBMIT: Empty, APPROVE: Empty}
 _READERS = frozenset({FINANCE_OPERATOR, FINANCE_CHECKER})
 
 
-def _identity(actor: Principal) -> None:
+def check_identity(actor: Principal) -> None:
     if (not isinstance(actor, Principal)
             or not isinstance(actor.actor_id, UUID) or not isinstance(actor.tenant_id, UUID)
             or not actor.subject or not isinstance(actor.roles, frozenset)):
         raise PlatformError(403, "PAYABLE_ACCESS_DENIED")
 
 
-def _authorize(actor: Principal, roles: frozenset[str]) -> None:
+def authorize(actor: Principal, roles: frozenset[str]) -> None:
     if actor.enabled is not True or actor.actor_type != "human" or actor.roles.isdisjoint(roles):
         raise PlatformError(403, "PAYABLE_ACCESS_DENIED")
 
@@ -49,6 +51,8 @@ class Payables:
         if runtime.config.environment not in {"test", "development"} or runtime.config.synthetic_providers is not True:
             raise PlatformError(500, "PAYABLE_SYNTHETIC_ONLY")
         self.source = source
+        # Payment batches and cost records live beside the payable. Their owner reports them here.
+        self.follow_up: Callable[[UUID, UUID], dict] = lambda tenant, uid: {}
         # Explicit injection only: a durable bus replaces the runtime's in-memory
         # bus wholesale. There is no second, parallel command path or dual write.
         # Composing twice on the same runtime must fail the same way regardless of
@@ -61,19 +65,49 @@ class Payables:
             self.bus.register(HandlerSpec(name, AGGREGATE, "M14", frozenset({self._dispatch}), self._handle))
 
     def read(self, actor: Principal, uid: UUID) -> dict:
-        _identity(actor)
-        _authorize(actor, _READERS)
-        row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
-        if row is None:
-            raise PlatformError(404, "PAYABLE_NOT_FOUND")
-        return {**row.state, "payable_id": str(uid), "version": row.version}
+        check_identity(actor)
+        authorize(actor, _READERS)
+        with snapshot(self.bus.store, actor.tenant_id):
+            row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+            if row is None:
+                raise PlatformError(404, "PAYABLE_NOT_FOUND")
+            return {**self._view(actor.tenant_id, uid, row.state), **self.follow_up(actor.tenant_id, uid),
+                    "payable_id": str(uid), "version": row.version}
+
+    def list(self, actor: Principal) -> list[dict]:
+        """Work queue rows, newest first."""
+        check_identity(actor)
+        authorize(actor, _READERS)
+        with snapshot(self.bus.store, actor.tenant_id):
+            return self._list(actor)
+
+    def _list(self, actor: Principal) -> list[dict]:
+        found = rows(self.bus.store, actor.tenant_id, AGGREGATE)
+        return [{
+            "payable_id": str(row.aggregate_id), "tenant_id": str(row.tenant_id), "version": row.version, "status": row.state["status"],
+            "purpose": row.state["purpose"], "created_by": row.state["created_by"],
+            **{name: row.state["voucher"][name] for name in (
+                "supplier_id", "gross", "period_start", "period_end", "expense_category", "cost_center",
+                "budget_cleared", "account_verified")},
+            "payment_status": row.state["payment_status"], "payment_batch_id": None,
+            "cost_status": cost_status(row.state["voucher"]),
+            "similar_payable_ids": sorted(str(other.aggregate_id) for other in found
+                                          if similar(row.state["voucher"], other.state["voucher"])),
+            **self.follow_up(actor.tenant_id, row.aggregate_id),
+        } for row in reversed(found)]
+
+    def _view(self, tenant: UUID, uid: UUID, state: dict) -> dict:
+        """The stored record and what other payables currently say about it. Only the record is evidence."""
+        return {**state, "payment_batch_id": None, "cost_status": cost_status(state["voucher"]), "similar_payable_ids": sorted(
+            str(row.aggregate_id) for row in rows(self.bus.store, tenant, AGGREGATE)
+            if row.aggregate_id != uid and similar(state["voucher"], row.state["voucher"]))}
 
     def execute(self, actor: Principal, name: str, payload: dict, *, uid: UUID | None = None,
                 expected_version: int, key: str, correlation_id: UUID | None = None) -> CommandResult:
         if (name not in _INPUTS or type(expected_version) is not int or expected_version < 0
                 or not isinstance(key, str) or not isinstance(payload, dict)):
             raise PlatformError(422, "PAYABLE_COMMAND_INVALID")
-        _identity(actor)
+        check_identity(actor)
         # Preserve the original JSON fields for the bus fingerprint. Trimming a
         # business purpose for storage must not collapse two different requests.
         payload = dict(payload)
@@ -91,10 +125,11 @@ class Payables:
         command = Command(name, AGGREGATE, uid, expected_version, key, payload,
                           correlation_id=correlation_id or uuid4())
         try:
-            _authorize(actor, frozenset({FINANCE_CHECKER if name == APPROVE else FINANCE_OPERATOR}))
+            authorize(actor, frozenset({FINANCE_CHECKER if name == APPROVE else FINANCE_OPERATOR}))
             if name != CREATE:
                 _participant(self.read(actor, uid), name, actor)
-            return self.bus.execute(command, replace(actor, roles=actor.roles | {self._dispatch}))
+            result = self.bus.execute(command, replace(actor, roles=actor.roles | {self._dispatch}))
+            return replace(result, response=self._view(actor.tenant_id, uid, dict(result.response)))
         except PlatformError as exc:
             if exc.status == 403:
                 self.bus.store.record_denial(command, actor, exc.code)

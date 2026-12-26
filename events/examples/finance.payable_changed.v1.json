@@ -1,0 +1,24 @@
+{
+  "event_id": "67b8e791-b78d-58f9-8808-75b1381c99f8",
+  "event_type": "finance.payable_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M14",
+  "aggregate_type": "payable",
+  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "finance.payable_changed:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "9335f360442768861fc4dc44379bb0f6f8a145da1ce19aaee3e3ecce39a1a271",
+  "payload": {
+    "status": "draft",
+    "voucher_version": 1,
+    "acceptance_version": null,
+    "simulation_only": true
+  }
+}

@@ -274,3 +274,40 @@ M03,get_portfolio_matching_clarification,GET,/customers/{customer_id}/portfolio-
 M03,record_portfolio_matching_judgement,POST,/customers/{customer_id}/portfolio-matching/clarification,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version + model_signal_subscription.customer_display + in-force contract evidence for service handling
 M03,get_portfolio_matching_contract_impact,GET,/customers/{customer_id}/portfolio-matching/contract-impact,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display + contract source reauthorization
 M03,get_customer_available_services,GET,/customers/{customer_id}/available-services,sales,tenant_and_scope,tenant + neutral eligible-service projection + model_signal_subscription.customer_display
+M14,get_period_close,GET,/finance/period-closes/{close_key},finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + unavailable ledgers stay visible
+M14,approve_period_close,POST,/finance/period-closes/{close_key}/approval,finance_checker,tenant_and_scope,not a preparer of the period + unchanged control digest + no blocker + a decision for every open ledger + idempotency
+M14,list_period_corrections,GET,/finance/period-corrections,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role
+M14,request_period_correction,POST,/finance/period-corrections,finance_operator,tenant_and_scope,closed original period + original recognition + new evidence + remaining amount + idempotency
+M14,approve_period_correction,POST,/finance/period-corrections/{correction_id}/approval,finance_checker,tenant_and_scope,maker_checker + version CAS + open accounting date after the original period + idempotency
+M14,create_payable,POST,/finance/payables,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + canonical voucher + expected version 0
+M14,verify_payable,POST,/finance/payables/{payable_id}/verification,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + original maker + not approved + voucher and acceptance versions
+M14,submit_payable,POST,/finance/payables/{payable_id}/submission,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + original maker + verified + current originals and trial policy
+M14,approve_payable,POST,/finance/payables/{payable_id}/approval,finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + submitted + distinct from maker and submitter + unchanged originals and trial policy
+M14,get_payable,GET,/finance/payables/{payable_id},finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored snapshot
+M14,list_payables,GET,/finance/payables,finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored records
+M14,list_payable_vouchers,GET,/finance/payable-vouchers,finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored records
+M14,list_payment_batches,GET,/finance/payment-batches,finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored records
+M14,get_payment_batch,GET,/finance/payment-batches/{record_id},finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored records
+M14,create_payment_batch,POST,/finance/payment-batches,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + approved payables + verified current account + budget position + one live instruction per payable
+M14,decide_payment_batch,POST,/finance/payment-batches/{record_id}/approval,finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + distinct from batch preparer and payable maker + unchanged accounts + version CAS
+M14,query_payment_batch,POST,/finance/payment-batches/{record_id}/inquiry,finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + original instruction only + version CAS
+M14,resend_supplier_payment,POST,/finance/payment-batches/{record_id}/resubmission,finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + distinct from preparer + rail states not executed + evidence + same instruction key
+M14,list_cost_allocations,GET,/finance/cost-allocations,finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored records
+M14,create_cost_allocation,POST,/finance/cost-allocations,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + approved payable + no other cost record
+M14,revise_cost_allocation,POST,/finance/cost-allocations/{record_id}/revision,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + new method version + earlier versions kept
+M14,decide_cost_allocation,POST,/finance/cost-allocations/{record_id}/approval,finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + distinct from method preparer + complete basis
+M14,list_finance_budgets,GET,/finance/budgets,finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored records
+M14,create_finance_budget,POST,/finance/budgets,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + evidence + one record per budget line or payable cost
+M14,revise_finance_budget,POST,/finance/budgets/{record_id}/revision,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + returned or under review
+M14,change_finance_budget,POST,/finance/budgets/{record_id}/changes,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + active record + evidence
+M14,decide_finance_budget,POST,/finance/budgets/{record_id}/approval,finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + distinct from requester + external proof for disposal or refund
+M14,list_finance_assets,GET,/finance/assets,finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored records
+M14,create_finance_asset,POST,/finance/assets,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + evidence + one record per budget line or payable cost
+M14,revise_finance_asset,POST,/finance/assets/{record_id}/revision,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + returned or under review
+M14,change_finance_asset,POST,/finance/assets/{record_id}/changes,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + active record + evidence
+M14,decide_finance_asset,POST,/finance/assets/{record_id}/approval,finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + distinct from requester + external proof for disposal or refund
+M14,list_finance_deposits,GET,/finance/deposits,finance_operator|finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + stored records
+M14,create_finance_deposit,POST,/finance/deposits,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + evidence + one record per budget line or payable cost
+M14,revise_finance_deposit,POST,/finance/deposits/{record_id}/revision,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + returned or under review
+M14,change_finance_deposit,POST,/finance/deposits/{record_id}/changes,finance_operator,tenant_and_scope,synthetic only + enabled human + same tenant + active record + evidence
+M14,decide_finance_deposit,POST,/finance/deposits/{record_id}/approval,finance_checker,tenant_and_scope,synthetic only + enabled human + same tenant + distinct from requester + external proof for disposal or refund

@@ -10,14 +10,16 @@ facts visible to the next module.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Callable
+from uuid import UUID
 
 from longhao_platform.synthetic_world import SyntheticWorld
 
 if TYPE_CHECKING:
     from modules.aml_cft.ports import OriginalPayment
+    from modules.finance_control.closing import OpenLedger
 
 
 def _parse(value: str | None) -> datetime | None:
@@ -292,10 +294,55 @@ class SyntheticOriginalPaymentAccess:
     def confirmed_payment(self, tenant_id: str, payment_id: str) -> OriginalPayment | None:
         from modules.aml_cft.ports import OriginalPayment
 
-        payment = _read(self.world, "M14", lambda state: state.payments.get((tenant_id, payment_id)))
-        if payment is None or payment.paid_at is None or payment.application_id is None:
+        def received(state):
+            payment = state.payments.get((tenant_id, payment_id))
+            held = any(tenant == tenant_id and row.payment_id == payment_id and row.held_receipt and row.status != "resolved"
+                       for (tenant, _), row in state.reconciliation_items.items())
+            # A receipt from another payer reached the provider but is not booked until this check clears it.
+            return payment if payment is not None and (payment.paid_at is not None or held) else None
+
+        payment = _read(self.world, "M14", received)
+        if payment is None or payment.application_id is None:
             return None
         return OriginalPayment(application_id=payment.application_id, customer_id=payment.customer_id)
+
+
+class SyntheticPayerChecks:
+    """Tell M14 only whether the restricted case on a payment ended in clearance."""
+
+    is_fake = True
+
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.world = world
+
+    def cleared(self, tenant_id: str, payment_id: str) -> bool:
+        def decided(state):
+            case = state.cases.get((tenant_id, state.case_id_by_payment.get((tenant_id, payment_id), "")))
+            return case is not None and case.state == "cleared"
+
+        return bool(_read(self.world, "M04", decided))
+
+
+class SyntheticLedgers:
+    """Report to the month close what payables, unpaid approvals and commission runs still have open."""
+
+    is_fake = True
+
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.world = world
+
+    def open_items(self, tenant_id: str, period_start: date, period_end: date) -> list[OpenLedger]:
+        from modules.finance_control.closing import OpenLedger
+
+        spending = self.world.modules["M14"].services["spending"]
+        found = spending.open_items(UUID(tenant_id), period_start.isoformat(), period_end.isoformat())
+        ledgers = [OpenLedger(name, tuple(ids)) for name, ids in found.items()]
+        # Without M12 in this process the close keeps naming the ledger as not connected.
+        runs = _read(self.world, "M12", lambda state: tuple(
+            run.id for (tenant, _), run in state.runs.items()
+            if tenant == tenant_id and run.state not in {"exported", "rejected", "failed"}
+            and run.period_start < period_end and period_start < run.period_end))
+        return ledgers if runs is None else [*ledgers, OpenLedger("commission_payouts", runs)]
 
 
 def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -> None:

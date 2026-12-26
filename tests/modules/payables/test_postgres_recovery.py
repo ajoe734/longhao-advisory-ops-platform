@@ -25,11 +25,12 @@ from psycopg.types.json import Jsonb
 
 from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from modules.payables.composition import compose_payables
 from modules.payables.domain import payable_id
 from modules.payables.postgres_repository import PostgresConfig
-from test_commands import CHECKER, MAKER, TENANT, Source, proposal
+from test_commands import CHECKER, MAKER, TENANT, Source
 from test_http import headers as auth_headers
 from tests.modules.audit.verify_population_schema import binaries
 
@@ -171,10 +172,8 @@ def fresh_source():
 
 
 def registry_config():
-    """A tmp registry on real disk -- both parent and spawned child read the same path."""
-    import tempfile
-
-    return proposal(Path(tempfile.mkdtemp(prefix="payables-registry-")))
+    """Parent and spawned child both read the central registry."""
+    return PlatformConfig(environment="test")
 
 
 def test_memory_composition_loses_everything_across_a_process_boundary():

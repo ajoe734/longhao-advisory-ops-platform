@@ -4100,7 +4100,15 @@
       },
       "state": "open",
       "owner_id": null,
-      "resolved_by": null
+      "resolved_by": null,
+      "owner_role": null,
+      "reason_code": null,
+      "difference_amount": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "business_date": null,
+      "case_handoff": null
     }
   },
   "run_revenue_recognition": {
@@ -4135,7 +4143,14 @@
       "entry_count": 0,
       "exception_count": 0,
       "journal_ids": [],
-      "calculation_manifest_sha256": "3560b58a25636fbc23c42af9537c2543658e4e3f5f11b3760a4c217f8ac82501"
+      "calculation_manifest_sha256": "3560b58a25636fbc23c42af9537c2543658e4e3f5f11b3760a4c217f8ac82501",
+      "dry_run": false,
+      "policy_status": "TBD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "posted_at": null,
+      "accounting_date": null,
+      "adjusts_close_id": null
     }
   },
   "request_refund": {
@@ -4366,7 +4381,10 @@
       "export_sha256": null,
       "acknowledgement_ref": null,
       "period_start": "2026-11-22",
-      "period_end": "2026-11-22"
+      "period_end": "2026-11-22",
+      "journal_ids": [],
+      "rejected_journal_ids": [],
+      "replaces_export_id": null
     }
   },
   "acknowledge_accounting_export": {
@@ -4404,7 +4422,10 @@
       "export_sha256": null,
       "acknowledgement_ref": null,
       "period_start": "2026-11-22",
-      "period_end": "2026-11-22"
+      "period_end": "2026-11-22",
+      "journal_ids": [],
+      "rejected_journal_ids": [],
+      "replaces_export_id": null
     }
   },
   "list_audit_events": {
@@ -4740,7 +4761,17 @@
       "entry_count": 0,
       "exception_count": 0,
       "journal_ids": [],
-      "calculation_manifest_sha256": "3560b58a25636fbc23c42af9537c2543658e4e3f5f11b3760a4c217f8ac82501"
+      "calculation_manifest_sha256": "3560b58a25636fbc23c42af9537c2543658e4e3f5f11b3760a4c217f8ac82501",
+      "dry_run": false,
+      "policy_status": "TBD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "posted_at": null,
+      "accounting_date": null,
+      "adjusts_close_id": null,
+      "entries": [],
+      "exceptions": [],
+      "superseded": false
     }
   },
   "approve_revenue_run": {
@@ -4774,7 +4805,14 @@
       "entry_count": 0,
       "exception_count": 0,
       "journal_ids": [],
-      "calculation_manifest_sha256": "3560b58a25636fbc23c42af9537c2543658e4e3f5f11b3760a4c217f8ac82501"
+      "calculation_manifest_sha256": "3560b58a25636fbc23c42af9537c2543658e4e3f5f11b3760a4c217f8ac82501",
+      "dry_run": false,
+      "policy_status": "TBD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "posted_at": null,
+      "accounting_date": null,
+      "adjusts_close_id": null
     }
   },
   "get_refund": {
@@ -4848,7 +4886,10 @@
       "export_sha256": null,
       "acknowledgement_ref": null,
       "period_start": "2026-11-22",
-      "period_end": "2026-11-22"
+      "period_end": "2026-11-22",
+      "journal_ids": [],
+      "rejected_journal_ids": [],
+      "replaces_export_id": null
     }
   },
   "get_evidence_export": {
@@ -5269,6 +5310,137 @@
       "items": [],
       "next_cursor": null,
       "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "get_period_close": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "close_key": "2026-11-01:2026-12-01",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "state": "blocked",
+      "revenue_run_ids": [],
+      "accounting_export_ids": [],
+      "unresolved_reconciliation_count": 0,
+      "locked": false,
+      "close_version": 0,
+      "restated": false,
+      "blockers": [],
+      "ledgers": [],
+      "ledgers_not_connected": [],
+      "totals": [],
+      "journals": [],
+      "control_sha256": "d885238defd4aace33bbfb392820a230de588b142b1e1f533e4339dba3e361e4",
+      "versions": [],
+      "allowed_actions": []
+    }
+  },
+  "approve_period_close": {
+    "module": "M14",
+    "request": {
+      "control_sha256": "d885238defd4aace33bbfb392820a230de588b142b1e1f533e4339dba3e361e4",
+      "disclosures": [],
+      "reason_code": "synthetic_reason_code",
+      "review_evidence_id": "2352c987-9bee-56fc-a8a7-f81a5f38a7d9"
+    },
+    "response_status": 200,
+    "response": {
+      "close_key": "2026-11-01:2026-12-01",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "state": "blocked",
+      "revenue_run_ids": [],
+      "accounting_export_ids": [],
+      "unresolved_reconciliation_count": 0,
+      "locked": false,
+      "close_version": 0,
+      "restated": false,
+      "blockers": [],
+      "ledgers": [],
+      "ledgers_not_connected": [],
+      "totals": [],
+      "journals": [],
+      "control_sha256": "d885238defd4aace33bbfb392820a230de588b142b1e1f533e4339dba3e361e4",
+      "versions": [],
+      "allowed_actions": []
+    }
+  },
+  "list_period_corrections": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "request_period_correction": {
+    "module": "M14",
+    "request": {
+      "recognition_id": "1dc2c6d5-625b-508b-bf43-c6dc0c5efdc5",
+      "amount": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "recognition_id": "1dc2c6d5-625b-508b-bf43-c6dc0c5efdc5",
+      "original_journal_id": "618ece25-b716-5ffc-9a3b-7116a3f0812c",
+      "close_id": "087dd4a8-970b-525a-9ec9-e91bd3150d23",
+      "amount": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "state": "review_pending",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "accounting_date": null,
+      "journal_id": null
+    }
+  },
+  "approve_period_correction": {
+    "module": "M14",
+    "request": {
+      "decision": "approve",
+      "reason_code": "synthetic_reason_code",
+      "review_evidence_id": "2352c987-9bee-56fc-a8a7-f81a5f38a7d9"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "recognition_id": "1dc2c6d5-625b-508b-bf43-c6dc0c5efdc5",
+      "original_journal_id": "618ece25-b716-5ffc-9a3b-7116a3f0812c",
+      "close_id": "087dd4a8-970b-525a-9ec9-e91bd3150d23",
+      "amount": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "state": "review_pending",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "accounting_date": null,
+      "journal_id": null
     }
   },
   "list_subscription_plans": {
@@ -6283,7 +6455,15 @@
         },
         "state": "open",
         "owner_id": null,
-        "resolved_by": null
+        "resolved_by": null,
+        "owner_role": null,
+        "reason_code": null,
+        "difference_amount": {
+          "amount": "100.000000",
+          "currency": "TWD"
+        },
+        "business_date": null,
+        "case_handoff": null
       },
       "statement_line": null,
       "original_payment": null,
@@ -7489,6 +7669,1259 @@
       "contribution": null,
       "entries": [],
       "allocations": []
+    }
+  },
+  "create_payable": {
+    "module": "M14",
+    "request": {
+      "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+      "voucher_version": 1,
+      "purpose": "synthetic_purpose"
+    },
+    "response_status": 201,
+    "response": {
+      "status": "draft",
+      "version": 1,
+      "voucher": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "supplier_version": 1,
+        "gross": {
+          "amount": "100.00",
+          "currency": "TWD"
+        },
+        "untaxed_amount": "100.00",
+        "tax_amount": "0.00",
+        "tax_code": "synthetic_tax_code",
+        "period_start": "2026-11-22",
+        "period_end": "2026-11-22",
+        "expense_category": "synthetic_expense_category",
+        "cost_center": "synthetic_cost_center",
+        "cost_driver": null,
+        "allocation_version": null,
+        "budget_cleared": true,
+        "account_verified": true
+      },
+      "acceptance": null,
+      "policy": null,
+      "submitted_by": null,
+      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "approved_by": null,
+      "purpose": "synthetic_purpose",
+      "previous_reviews": [],
+      "simulation_only": true,
+      "payment_status": "not_initiated",
+      "payment_batch_id": null,
+      "cost_status": "pending",
+      "similar_payable_ids": []
+    }
+  },
+  "verify_payable": {
+    "module": "M14",
+    "request": {
+      "voucher_version": 1,
+      "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
+      "acceptance_version": 1
+    },
+    "response_status": 200,
+    "response": {
+      "status": "verified",
+      "version": 2,
+      "voucher": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "supplier_version": 1,
+        "gross": {
+          "amount": "100.00",
+          "currency": "TWD"
+        },
+        "untaxed_amount": "100.00",
+        "tax_amount": "0.00",
+        "tax_code": "synthetic_tax_code",
+        "period_start": "2026-11-22",
+        "period_end": "2026-11-22",
+        "expense_category": "synthetic_expense_category",
+        "cost_center": "synthetic_cost_center",
+        "cost_driver": null,
+        "allocation_version": null,
+        "budget_cleared": true,
+        "account_verified": true
+      },
+      "acceptance": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
+        "version": 1,
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "voucher_version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "accepted": true
+      },
+      "policy": null,
+      "submitted_by": null,
+      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "approved_by": null,
+      "purpose": "synthetic_purpose",
+      "previous_reviews": [
+        {
+          "status": "draft",
+          "version": 1,
+          "voucher": {
+            "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+            "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+            "version": 1,
+            "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+            "supplier_version": 1,
+            "gross": {
+              "amount": "100.00",
+              "currency": "TWD"
+            },
+            "untaxed_amount": "100.00",
+            "tax_amount": "0.00",
+            "tax_code": "synthetic_tax_code",
+            "period_start": "2026-11-22",
+            "period_end": "2026-11-22",
+            "expense_category": "synthetic_expense_category",
+            "cost_center": "synthetic_cost_center",
+            "cost_driver": null,
+            "allocation_version": null,
+            "budget_cleared": true,
+            "account_verified": true
+          },
+          "acceptance": null,
+          "policy": null,
+          "submitted_by": null
+        }
+      ],
+      "simulation_only": true,
+      "payment_status": "not_initiated",
+      "payment_batch_id": null,
+      "cost_status": "pending",
+      "similar_payable_ids": []
+    }
+  },
+  "submit_payable": {
+    "module": "M14",
+    "request": {},
+    "response_status": 200,
+    "response": {
+      "status": "submitted",
+      "version": 3,
+      "voucher": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "supplier_version": 1,
+        "gross": {
+          "amount": "100.00",
+          "currency": "TWD"
+        },
+        "untaxed_amount": "100.00",
+        "tax_amount": "0.00",
+        "tax_code": "synthetic_tax_code",
+        "period_start": "2026-11-22",
+        "period_end": "2026-11-22",
+        "expense_category": "synthetic_expense_category",
+        "cost_center": "synthetic_cost_center",
+        "cost_driver": null,
+        "allocation_version": null,
+        "budget_cleared": true,
+        "account_verified": true
+      },
+      "acceptance": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
+        "version": 1,
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "voucher_version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "accepted": true
+      },
+      "policy": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "approval_version": "synthetic_approval_version",
+        "ceiling": {
+          "amount": "100.00",
+          "currency": "TWD"
+        },
+        "tax_version": "synthetic_tax_version",
+        "tax_code": "synthetic_tax_code",
+        "tax_rate": "0"
+      },
+      "submitted_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "approved_by": null,
+      "purpose": "synthetic_purpose",
+      "previous_reviews": [
+        {
+          "status": "draft",
+          "version": 1,
+          "voucher": {
+            "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+            "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+            "version": 1,
+            "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+            "supplier_version": 1,
+            "gross": {
+              "amount": "100.00",
+              "currency": "TWD"
+            },
+            "untaxed_amount": "100.00",
+            "tax_amount": "0.00",
+            "tax_code": "synthetic_tax_code",
+            "period_start": "2026-11-22",
+            "period_end": "2026-11-22",
+            "expense_category": "synthetic_expense_category",
+            "cost_center": "synthetic_cost_center",
+            "cost_driver": null,
+            "allocation_version": null,
+            "budget_cleared": true,
+            "account_verified": true
+          },
+          "acceptance": null,
+          "policy": null,
+          "submitted_by": null
+        }
+      ],
+      "simulation_only": true,
+      "payment_status": "not_initiated",
+      "payment_batch_id": null,
+      "cost_status": "pending",
+      "similar_payable_ids": []
+    }
+  },
+  "approve_payable": {
+    "module": "M14",
+    "request": {},
+    "response_status": 200,
+    "response": {
+      "status": "approved",
+      "version": 4,
+      "voucher": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "supplier_version": 1,
+        "gross": {
+          "amount": "100.00",
+          "currency": "TWD"
+        },
+        "untaxed_amount": "100.00",
+        "tax_amount": "0.00",
+        "tax_code": "synthetic_tax_code",
+        "period_start": "2026-11-22",
+        "period_end": "2026-11-22",
+        "expense_category": "synthetic_expense_category",
+        "cost_center": "synthetic_cost_center",
+        "cost_driver": null,
+        "allocation_version": null,
+        "budget_cleared": true,
+        "account_verified": true
+      },
+      "acceptance": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
+        "version": 1,
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "voucher_version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "accepted": true
+      },
+      "policy": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "approval_version": "synthetic_approval_version",
+        "ceiling": {
+          "amount": "100.00",
+          "currency": "TWD"
+        },
+        "tax_version": "synthetic_tax_version",
+        "tax_code": "synthetic_tax_code",
+        "tax_rate": "0"
+      },
+      "submitted_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "approved_by": "c7c94505-858c-57df-b71d-be66c3fb4604",
+      "purpose": "synthetic_purpose",
+      "previous_reviews": [
+        {
+          "status": "draft",
+          "version": 1,
+          "voucher": {
+            "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+            "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+            "version": 1,
+            "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+            "supplier_version": 1,
+            "gross": {
+              "amount": "100.00",
+              "currency": "TWD"
+            },
+            "untaxed_amount": "100.00",
+            "tax_amount": "0.00",
+            "tax_code": "synthetic_tax_code",
+            "period_start": "2026-11-22",
+            "period_end": "2026-11-22",
+            "expense_category": "synthetic_expense_category",
+            "cost_center": "synthetic_cost_center",
+            "cost_driver": null,
+            "allocation_version": null,
+            "budget_cleared": true,
+            "account_verified": true
+          },
+          "acceptance": null,
+          "policy": null,
+          "submitted_by": null
+        }
+      ],
+      "simulation_only": true,
+      "payment_status": "not_initiated",
+      "payment_batch_id": null,
+      "cost_status": "pending",
+      "similar_payable_ids": []
+    }
+  },
+  "get_payable": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "status": "approved",
+      "version": 4,
+      "voucher": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "supplier_version": 1,
+        "gross": {
+          "amount": "100.00",
+          "currency": "TWD"
+        },
+        "untaxed_amount": "100.00",
+        "tax_amount": "0.00",
+        "tax_code": "synthetic_tax_code",
+        "period_start": "2026-11-22",
+        "period_end": "2026-11-22",
+        "expense_category": "synthetic_expense_category",
+        "cost_center": "synthetic_cost_center",
+        "cost_driver": null,
+        "allocation_version": null,
+        "budget_cleared": true,
+        "account_verified": true
+      },
+      "acceptance": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "acceptance_id": "b7759dab-cb33-5a7d-84e8-602ba59d0a47",
+        "version": 1,
+        "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+        "voucher_version": 1,
+        "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+        "accepted": true
+      },
+      "policy": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "approval_version": "synthetic_approval_version",
+        "ceiling": {
+          "amount": "100.00",
+          "currency": "TWD"
+        },
+        "tax_version": "synthetic_tax_version",
+        "tax_code": "synthetic_tax_code",
+        "tax_rate": "0"
+      },
+      "submitted_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "payable_id": "b93bd6bf-f762-51db-bffc-48448a2bbee7",
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "approved_by": "c7c94505-858c-57df-b71d-be66c3fb4604",
+      "purpose": "synthetic_purpose",
+      "previous_reviews": [
+        {
+          "status": "draft",
+          "version": 1,
+          "voucher": {
+            "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+            "voucher_id": "9512c9da-3fec-57a3-9b61-9dfb85720453",
+            "version": 1,
+            "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+            "supplier_version": 1,
+            "gross": {
+              "amount": "100.00",
+              "currency": "TWD"
+            },
+            "untaxed_amount": "100.00",
+            "tax_amount": "0.00",
+            "tax_code": "synthetic_tax_code",
+            "period_start": "2026-11-22",
+            "period_end": "2026-11-22",
+            "expense_category": "synthetic_expense_category",
+            "cost_center": "synthetic_cost_center",
+            "cost_driver": null,
+            "allocation_version": null,
+            "budget_cleared": true,
+            "account_verified": true
+          },
+          "acceptance": null,
+          "policy": null,
+          "submitted_by": null
+        }
+      ],
+      "simulation_only": true,
+      "payment_status": "not_initiated",
+      "payment_batch_id": null,
+      "cost_status": "pending",
+      "similar_payable_ids": []
+    }
+  },
+  "list_payables": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "list_payable_vouchers": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "list_payment_batches": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "get_payment_batch": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "released_by": null,
+      "reason_code": null,
+      "planned_payment_date": "2026-11-22",
+      "schedule_policy_status": "TBD",
+      "total": {
+        "amount": "100.00",
+        "currency": "TWD"
+      },
+      "item_count": 1,
+      "items": [
+        {
+          "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+          "payable_version": 1,
+          "purpose": "synthetic_purpose",
+          "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+          "supplier_version": 1,
+          "masked_account": "****0000",
+          "account_changed_since_approval": false,
+          "distinct_from": [],
+          "gross": {
+            "amount": "100.00",
+            "currency": "TWD"
+          },
+          "instruction_key": "a86b1792-051f-5096-a504-b7559774c78d",
+          "status": "pending",
+          "attempts": 0,
+          "reference": null,
+          "bank_line_ref": null,
+          "settled_on": null,
+          "checks": []
+        }
+      ],
+      "simulation_only": true
+    }
+  },
+  "create_payment_batch": {
+    "module": "M14",
+    "request": {
+      "payable_ids": [
+        "089529c7-beb4-5ed4-868f-e75dcff4836c"
+      ],
+      "planned_payment_date": "2026-11-22"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "released_by": null,
+      "reason_code": null,
+      "planned_payment_date": "2026-11-22",
+      "schedule_policy_status": "TBD",
+      "total": {
+        "amount": "100.00",
+        "currency": "TWD"
+      },
+      "item_count": 1,
+      "items": [
+        {
+          "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+          "payable_version": 1,
+          "purpose": "synthetic_purpose",
+          "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+          "supplier_version": 1,
+          "masked_account": "****0000",
+          "account_changed_since_approval": false,
+          "distinct_from": [],
+          "gross": {
+            "amount": "100.00",
+            "currency": "TWD"
+          },
+          "instruction_key": "a86b1792-051f-5096-a504-b7559774c78d",
+          "status": "pending",
+          "attempts": 0,
+          "reference": null,
+          "bank_line_ref": null,
+          "settled_on": null,
+          "checks": []
+        }
+      ],
+      "simulation_only": true
+    }
+  },
+  "decide_payment_batch": {
+    "module": "M14",
+    "request": {
+      "decision": "approve",
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "released_by": null,
+      "reason_code": null,
+      "planned_payment_date": "2026-11-22",
+      "schedule_policy_status": "TBD",
+      "total": {
+        "amount": "100.00",
+        "currency": "TWD"
+      },
+      "item_count": 1,
+      "items": [
+        {
+          "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+          "payable_version": 1,
+          "purpose": "synthetic_purpose",
+          "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+          "supplier_version": 1,
+          "masked_account": "****0000",
+          "account_changed_since_approval": false,
+          "distinct_from": [],
+          "gross": {
+            "amount": "100.00",
+            "currency": "TWD"
+          },
+          "instruction_key": "a86b1792-051f-5096-a504-b7559774c78d",
+          "status": "pending",
+          "attempts": 0,
+          "reference": null,
+          "bank_line_ref": null,
+          "settled_on": null,
+          "checks": []
+        }
+      ],
+      "simulation_only": true
+    }
+  },
+  "query_payment_batch": {
+    "module": "M14",
+    "request": {},
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "released_by": null,
+      "reason_code": null,
+      "planned_payment_date": "2026-11-22",
+      "schedule_policy_status": "TBD",
+      "total": {
+        "amount": "100.00",
+        "currency": "TWD"
+      },
+      "item_count": 1,
+      "items": [
+        {
+          "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+          "payable_version": 1,
+          "purpose": "synthetic_purpose",
+          "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+          "supplier_version": 1,
+          "masked_account": "****0000",
+          "account_changed_since_approval": false,
+          "distinct_from": [],
+          "gross": {
+            "amount": "100.00",
+            "currency": "TWD"
+          },
+          "instruction_key": "a86b1792-051f-5096-a504-b7559774c78d",
+          "status": "pending",
+          "attempts": 0,
+          "reference": null,
+          "bank_line_ref": null,
+          "settled_on": null,
+          "checks": []
+        }
+      ],
+      "simulation_only": true
+    }
+  },
+  "resend_supplier_payment": {
+    "module": "M14",
+    "request": {
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "released_by": null,
+      "reason_code": null,
+      "planned_payment_date": "2026-11-22",
+      "schedule_policy_status": "TBD",
+      "total": {
+        "amount": "100.00",
+        "currency": "TWD"
+      },
+      "item_count": 1,
+      "items": [
+        {
+          "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+          "payable_version": 1,
+          "purpose": "synthetic_purpose",
+          "supplier_id": "c36166a5-b148-5afd-a6dc-8c50bdf2b580",
+          "supplier_version": 1,
+          "masked_account": "****0000",
+          "account_changed_since_approval": false,
+          "distinct_from": [],
+          "gross": {
+            "amount": "100.00",
+            "currency": "TWD"
+          },
+          "instruction_key": "a86b1792-051f-5096-a504-b7559774c78d",
+          "status": "pending",
+          "attempts": 0,
+          "reference": null,
+          "bank_line_ref": null,
+          "settled_on": null,
+          "checks": []
+        }
+      ],
+      "simulation_only": true
+    }
+  },
+  "list_cost_allocations": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "create_cost_allocation": {
+    "module": "M14",
+    "request": {
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "basis_code": "synthetic_basis_code",
+      "evidence_asset_id": null,
+      "substitute": false,
+      "shares": [
+        {
+          "target": "synthetic_target",
+          "quantity": null
+        }
+      ]
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "basis_missing",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "policy_status": "TBD",
+      "total": {
+        "amount": "100.00",
+        "currency": "TWD"
+      },
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "method": {
+        "method_version": 1,
+        "basis_code": "synthetic_basis_code",
+        "substitute": false,
+        "evidence_asset_id": null,
+        "shares": [
+          {
+            "target": "synthetic_target",
+            "quantity": null,
+            "amount": null
+          }
+        ],
+        "allocated": "100.00",
+        "unallocated": "100.00",
+        "unit_cost": null,
+        "unit_cost_status": "computed",
+        "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+        "approved_by": null,
+        "reason_code": null
+      },
+      "effective": null,
+      "previous_methods": [],
+      "simulation_only": true
+    }
+  },
+  "revise_cost_allocation": {
+    "module": "M14",
+    "request": {
+      "basis_code": "synthetic_basis_code",
+      "evidence_asset_id": null,
+      "substitute": false,
+      "shares": [
+        {
+          "target": "synthetic_target",
+          "quantity": null
+        }
+      ]
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "basis_missing",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "policy_status": "TBD",
+      "total": {
+        "amount": "100.00",
+        "currency": "TWD"
+      },
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "method": {
+        "method_version": 1,
+        "basis_code": "synthetic_basis_code",
+        "substitute": false,
+        "evidence_asset_id": null,
+        "shares": [
+          {
+            "target": "synthetic_target",
+            "quantity": null,
+            "amount": null
+          }
+        ],
+        "allocated": "100.00",
+        "unallocated": "100.00",
+        "unit_cost": null,
+        "unit_cost_status": "computed",
+        "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+        "approved_by": null,
+        "reason_code": null
+      },
+      "effective": null,
+      "previous_methods": [],
+      "simulation_only": true
+    }
+  },
+  "decide_cost_allocation": {
+    "module": "M14",
+    "request": {
+      "decision": "approve",
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "basis_missing",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "policy_status": "TBD",
+      "total": {
+        "amount": "100.00",
+        "currency": "TWD"
+      },
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "method": {
+        "method_version": 1,
+        "basis_code": "synthetic_basis_code",
+        "substitute": false,
+        "evidence_asset_id": null,
+        "shares": [
+          {
+            "target": "synthetic_target",
+            "quantity": null,
+            "amount": null
+          }
+        ],
+        "allocated": "100.00",
+        "unallocated": "100.00",
+        "unit_cost": null,
+        "unit_cost_status": "computed",
+        "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+        "approved_by": null,
+        "reason_code": null
+      },
+      "effective": null,
+      "previous_methods": [],
+      "simulation_only": true
+    }
+  },
+  "list_finance_budgets": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "create_finance_budget": {
+    "module": "M14",
+    "request": {
+      "cost_center": "synthetic_cost_center",
+      "expense_category": "synthetic_expense_category",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "currency": "TWD",
+      "amount": "100.00",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "cost_center": "synthetic_cost_center",
+      "expense_category": "synthetic_expense_category",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "currency": "TWD",
+      "amount": "100.00",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "position": {
+        "paid": "100.00",
+        "committed": "100.00",
+        "forecast": "100.00",
+        "remaining": "100.000000",
+        "over_budget": false
+      },
+      "original_amount": "100.00",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "revise_finance_budget": {
+    "module": "M14",
+    "request": {
+      "amount": "100.00",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "cost_center": "synthetic_cost_center",
+      "expense_category": "synthetic_expense_category",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "currency": "TWD",
+      "amount": "100.00",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "position": {
+        "paid": "100.00",
+        "committed": "100.00",
+        "forecast": "100.00",
+        "remaining": "100.000000",
+        "over_budget": false
+      },
+      "original_amount": "100.00",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "change_finance_budget": {
+    "module": "M14",
+    "request": {
+      "change": "adjust",
+      "amount": "100.00",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "cost_center": "synthetic_cost_center",
+      "expense_category": "synthetic_expense_category",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "currency": "TWD",
+      "amount": "100.00",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "position": {
+        "paid": "100.00",
+        "committed": "100.00",
+        "forecast": "100.00",
+        "remaining": "100.000000",
+        "over_budget": false
+      },
+      "original_amount": "100.00",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "decide_finance_budget": {
+    "module": "M14",
+    "request": {
+      "decision": "approve",
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "cost_center": "synthetic_cost_center",
+      "expense_category": "synthetic_expense_category",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "currency": "TWD",
+      "amount": "100.00",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "position": {
+        "paid": "100.00",
+        "committed": "100.00",
+        "forecast": "100.00",
+        "remaining": "100.000000",
+        "over_budget": false
+      },
+      "original_amount": "100.00",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "list_finance_assets": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "create_finance_asset": {
+    "module": "M14",
+    "request": {
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "useful_life_months": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "useful_life_months": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "amount": "100.00",
+      "depreciation_status": "policy_pending",
+      "original_amount": "100.00",
+      "currency": "TWD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "revise_finance_asset": {
+    "module": "M14",
+    "request": {
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "useful_life_months": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "useful_life_months": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "amount": "100.00",
+      "depreciation_status": "policy_pending",
+      "original_amount": "100.00",
+      "currency": "TWD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "change_finance_asset": {
+    "module": "M14",
+    "request": {
+      "change": "transfer",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "useful_life_months": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "amount": "100.00",
+      "depreciation_status": "policy_pending",
+      "original_amount": "100.00",
+      "currency": "TWD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "decide_finance_asset": {
+    "module": "M14",
+    "request": {
+      "decision": "approve",
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "useful_life_months": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "amount": "100.00",
+      "depreciation_status": "policy_pending",
+      "original_amount": "100.00",
+      "currency": "TWD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "list_finance_deposits": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "create_finance_deposit": {
+    "module": "M14",
+    "request": {
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "maturity_date": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "maturity_date": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "amount": "100.00",
+      "original_amount": "100.00",
+      "currency": "TWD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "revise_finance_deposit": {
+    "module": "M14",
+    "request": {
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "maturity_date": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "maturity_date": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "amount": "100.00",
+      "original_amount": "100.00",
+      "currency": "TWD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "change_finance_deposit": {
+    "module": "M14",
+    "request": {
+      "change": "return",
+      "amount": "100.00",
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "maturity_date": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "amount": "100.00",
+      "original_amount": "100.00",
+      "currency": "TWD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
+    }
+  },
+  "decide_finance_deposit": {
+    "module": "M14",
+    "request": {
+      "decision": "approve",
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "version": 1,
+      "status": "review_pending",
+      "payable_id": "dbb28c27-ce7d-5012-960f-87f8572fd60f",
+      "name": "synthetic_name",
+      "custodian_id": "b3d2e99d-d312-5285-b22f-20ad74ea79f2",
+      "maturity_date": null,
+      "reason_code": "synthetic_reason_code",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "amount": "100.00",
+      "original_amount": "100.00",
+      "currency": "TWD",
+      "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+      "approved_by": null,
+      "policy_status": "TBD",
+      "pending_change": null,
+      "events": [],
+      "simulation_only": true
     }
   }
 }
