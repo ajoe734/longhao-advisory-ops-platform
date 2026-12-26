@@ -98,3 +98,16 @@ git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch
 ```
 
 提案 PG 及暫存重產命令另見 remaining-contract.md。暫存重產 513 schemas、252 paths、275 operations、70 events、275 fixtures，核對三參數、七欄位及兩角色。Node 22.23.5 建置通過，有大於 500 kB 的既有分塊警告。含提案 jsdom 一案共 60 過、零略過。快速組 95 過，儲存測試選案檢查 1 過 48 未選。G18 1 過 3 未選。新 Python 案位於兩模組 test_*.py。
+
+## 交審核對
+
+|驗收項|版本、位置及結果|未驗限制|
+|---|---|---|
+|M09 正式全量|第一輪 0f9cb6a3 起跑 358 過。實作版 768315d2 全量 365 過，退出 0，零略過。JUnit 確認 restore 9 及 remaining 9 均入選。含 PG、重啟、租約、去重、原子性、權限、版本、DEV-15 全案及 DEV-16 預檢。|早期一輪與開發重疊，以末版為準。|
+|M08 正式全量|77e7937d 的 publication 108 過，退出 0，零略過，含新增更正時序 1 案。後端及測試與實作版逐檔相同。|專業簽署由研究端負責。|
+|舊 G 探針|768315d2 再跑 5 過 6 敗，退出 1，失敗仍為 G1、G2、G3、G4a、G8、G9，細目見上表。|跨模組、正式授權及會員契約尚待接回。|
+|G18、PG 提案、建置、DOM 及快速回歸|768315d2 上述命令各退出 0。實作版後只改本證據。git diff --check 及 git apply --check 通過。|合併後 OPS 依同一探針補驗。|
+|共用契約相容|主線後續 #606 bbf3943ec4b0f4f7c337aa195a81c73bf6b945a2 為人事變更。改以該版 git archive 暫存套 patch 並重產，514 schemas，其餘計數不變，三參數、七欄位及角色檢查退出 0。|未直接異動共用檔，仍待 steward 整合。|
+|operational_acceptance_sha、ux_v5_acceptance_report|保留 UX5-DELIVERY，由原流程記錄同版候選、CI、獨審與合併證據。|真實供應者、瀏覽器及跨模組 E2E 均未列通過。|
+
+請 Antigravity2 一輪列出所有問題與同類反例，後續退修沿本檔補證。此交付只申請模組開發獨審。
