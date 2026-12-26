@@ -853,3 +853,57 @@ PY
 | `npm run build --prefix apps/admin`、`node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | `00335e39` 兩者退出 0。建置有超過 500 kB 的 chunk 警告。81 passed、0 failed、2 skipped。至 `e0278e28` 管理端無差異。未啟動 Chrome 或伺服器。 |
 | `python3 scripts/validate_contracts.py && python3 scripts/validate_sql.py && python3 scripts/check_contract_generator_parity.py` | `e0278e28` 退出 0，271 operations、500 schemas、69 events、493 正例、510 反例。14 檔、2819 條 SQL 語法通過。沿用原 API、事件與 RBAC，無 migration。未執行 PostgreSQL、RLS 或供應商驗收。 |
 | `operational_acceptance_sha`、`ux_v5_acceptance_report` | 尚未交審或合併。待 Supervisor 協調 §10.6、修正測試後重跑整體回歸，再以同一候選進行 Antigravity2 獨審、CI、瀏覽器與合併後驗收。正式原件儲存與 LegendFlow 仍未接線。 |
+
+### 10.11 七份合成通知的修正提案與平行檔案核對
+
+2026-12-26 以 `codex/ux5-subscription@f0212917e91a902c83bd6526b39e1bc940e564a8` 重跑 §10.6 原命令，退出 1，**23 failed、216 deselected**。14 個分析案例由 `terminate_contract` 拒絕文件，其他 9 個 HTTP 案例未通過通知核對。正式核對維持 §10.3。以下為協調用探查，七檔未修改，正式失敗仍保留。
+
+同版以 Python 3.12.3、pytest 9.2.0 在記憶體編譯七個測試模組副本。使用 §10.6 相同路徑及 `-k` 條件，透過 `pytest_pycollect_makemodule` 載入下表的副本，執行 `pytest.main(["-q", "--tb=short", "-s", "-p", "no:cacheprovider", *args], plugins=[Proposal()])`，退出 0，**23 項探查通過、216 deselected**。沒有替換產品邏輯、HTTP 處理器或證據核對。此結果只表示下列合成輸入足以走到原後續斷言。仍需 Supervisor 協調原檔，再跑不帶探查程式的 §10.6 和受影響套件。
+
+| §10.6 順序、原檔行號 | 在副本採用的輸入與核對 |
+| --- | --- |
+| 機會 534–544 | 按 §10.9 使用本人與原契約，保留前兩個自動續訂缺口斷言。另驗登記回傳的 `termination_effective_at` 為原到期日，原有效期仍超過 300 天，到期前一微秒不撤權、到期時停權，tick 後終止。 |
+| 分析 617–622 | 用原有兩個時點、原因與退款旗標組 `terms`。以 `z.CUSTOMER_ACTOR` 及 `z.canonical_hash({"purpose": "contract_termination", "contract_id": contract, **terms})` 呼叫 `m["evidence"].add`，傳入同一組 terms 與原件 ID。保留 3 組歷史與 11 組歷史異常案例。 |
+| 交付 242–256 | `termination_request(seed, current.body["customer_id"], contract_id, ...)`，同一次 `iso(utc_now())`，保留 `customer_requested` 與 true。 |
+| 匹配 967–971 | `termination_request(desk.seeder, desk.customer, desk.active["contract_id"], ...)`，`iso(desk.now)`、`synthetic_termination` 與 false。 |
+| 會員 141–145 | `termination_request(self.seeder, self.entry["customer_id"], self.entry["contract_id"], ...)`，沿用 now、`customer_request` 與 false。 |
+| 歸屬 211–214 | `termination_request(self, contract.body["customer_id"], deal["contract_id"], ...)`，受理用 `iso(self.now)`，生效用一次 `iso(datetime.now(timezone.utc))`，`customer_withdrawal` 與 true。 |
+| 客服 705–708 | `termination_request(s, profile["customer_id"], profile["contract_id"], ...)`，`iso(s.now)`、`complaint_termination` 與 true。原申訴證據及退款查詢不變。 |
+
+HTTP 原件均用 `tests/modules/contracts_entitlements/termination.py`，保留原角色、版本及路由。10:17 UTC 用 §10.9 的 `gh pr list` 命令核對 34 個開啟中的 PR，七檔仍只有 #567 及 #575 的三個重疊位置，兩者 head 同 §10.9。#592 是前輪獨審退修分支。同期本分支只查到已合併的 #598。工作分支相對 `origin/dev@2e94ae10e62dfd48aa2bf3ff6a0bf4be040c53d3` 的共同基準仍為 `bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`。自共同基準起至該 dev，以下分支差異 20 檔及七份待協調測試均未在 dev 異動。
+
+### 10.12 UC-04-D 續期及首次開通的時間邊界
+
+沿用 §10.1 的第 1、2、4 項及 D-E03。檢查點依序為 `5ecaaf0384d5220219f4915c3628af5a553bf432`、`c08155420dee77b7418b6eb4221abb224aabf072`、`ad8b78efdcb1f070faf1ccb202d1aca5fb412133`、`dcb9eee22a8fdaf9f7d9abc02f7fecb34d274ade`、`c59b46807d8978fd67eada4a1d2bcaa01d02c31a`、`c35529efca95a3b1716393e156f54ea877f1ec6e`、`85de365330ead60921febad8f9f31c695a198231`。以下根目錄命令沿用 §10.2 的合成資料、正式 HTTP 與 React 元件邊界。原契約及服務列不因查詢而變更。
+
+| 觸發 | 來源及修正 | 舊版重現 → 修正版 |
+| --- | --- | --- |
+| S04.3 臺北時間手選的起日比原約到期早一微秒 | `ContractChangePanel.periodDifference` 對齊 M02 的 `_require_adjacent_period`，用 `instantMicros` 比較，按鈕與表單共用判斷。 | R 於 `5ecaaf03` 退出 1，1 failed、2 passed，原本可送出。於 `c0815542` 加選 `unreadable renewal boundary`，退出 0，4 passed。重疊不能提交，接續原期間只送一次且保留六位小數。無法解析的截止日禁止送出。 |
+| 續期已預建，終止恰好落在續期開始 | `Entitlement.for_read` 供 `get_contract`、`list_customer_entitlements` 與 `Subscriptions._customer_contracts` 使用。`Subscriptions.progress` 只彙總截止前有服務的期間。 | S 於 `ad8b78ef` 退出 1，1 failed、86 deselected，本案顯示 2028 年而契約在 2027 年截止，續期仍列 eligible。於 `dcb9eee2` 退出 0，1 passed、86 deselected。本案及另一申辦都顯示同一截止日，原期 active、續期 locked，查詢不送事件，保留原價與原期。截止時不再列入並行權益。 |
+| 已付費，終止早於首次起始一微秒 | `Subscriptions.progress`、`_activation`、`_waiting_on` 依契約期間決定是否停止開通。S04.1 `ProgressPanel`、S04.3 `ContractChangePanel` 及 `ContractEntitlementDetail` 區分預定終止與仍在服務。 | T、U 於 `c59b4680` 各退出 1。Python 1 failed、87 deselected，原列等待起始。DOM 1 failed、1 passed，原稱服務繼續。於 `c35529ef` 各退出 0，Python 1 passed、87 deselected，DOM 2 passed。契約到點才終止，開通已停止，財會仍追原款，另一契約維持 active。最後 `85de3653` 讓待辦直接採用內部判斷，網站回執不決定退款工作。 |
+
+```bash
+# R
+node --test --test-name-pattern='a renewal one microsecond early|a renewal is blocked|date refusal' apps/admin/tests/subscription-change.test.mjs
+# S
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k scheduled_cutoff_excludes
+# T
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k scheduled_cutoff_before_first_start
+# U
+node --test --test-name-pattern='cutoff before first service|registered, ended' apps/admin/tests/subscription-change.test.mjs
+# V
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'scheduled_cutoff or future_termination or cannot_truncate or without_capacity_a_later_start or d_e03_overlap or d_n01_parallel or d_e02_unknown or c_e02_progress_stops or c_e02_retry_is_refused or d_e03_unpaid or d_e01_customer'
+# W
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'scheduled_cutoff or due_start_activates_automatically or d_e02_unknown'
+```
+
+### 10.13 本輪驗證與未驗項
+
+| 執行版本、命令 | 實際結果與限制 |
+| --- | --- |
+| `dcb9eee2` 啟動 V | 退出 0，13 passed、74 deselected。包含續約重疊、指定終止、拒絕恢復、其他契約與未知退款。 |
+| `dcb9eee2` 設定 `PYTHONDONTWRITEBYTECODE=1`、`PYTHONPATH=.:apps/api/src` 後依序執行 `python3 -m pytest -q --tb=short tests/modules/contracts_entitlements && python3 -m pytest -q --tb=short qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py` | 兩次退出 0，M02 42 passed，QA 30 passed。V 與 QA 皆在後續修改前收集，不能當作最後一版全套回歸。 |
+| `85de3653` 執行 W | 退出 0，5 passed、83 deselected。三項截止情境、正常起始啟用、退款待查與確認。各組不累加，TestClient 有既有 httpx 棄用警告。 |
+| `c35529ef` 的 `npm run build --prefix apps/admin`、`node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 兩者退出 0。建置有 chunk 超過 500 kB 警告，Node 22.23.5 共 84 passed、0 failed、2 skipped。至 `85de3653` 管理端未修改。1440×900 與 1280×800 需要託管 Chrome，本 VM 沒有啟動瀏覽器或任何伺服器。 |
+| `dcb9eee2` 啟動 `python3 scripts/validate_contracts.py && python3 scripts/validate_sql.py && python3 scripts/check_contract_generator_parity.py` | 退出 0，271 個操作、500 個 schema、69 個事件、493 正例與 510 反例。14 檔 2819 條 SQL 僅檢查語法。沿用 `SubscriptionProgress` 的可空期間及原有狀態列舉。API、事件、RBAC 及 migration 未改，未執行 PostgreSQL、RLS 或外部供應商驗收。 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 兩項待驗。§10.11 原檔失敗尚待修正，無新候選、同版獨審、CI、正式瀏覽器或合併結果。沿用 §8 差異表，待合併後重跑並記錄對應 SHA 及 PR 報告。 |
