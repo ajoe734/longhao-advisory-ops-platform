@@ -418,11 +418,18 @@ function validQueue(value: unknown): value is QueueView {
     && nonBlank(row.state) && !Object.hasOwn(Object.prototype, row.state));
 }
 
+const filters = { all: "全部", draft: "草稿", submitted: "待審", returned: "退修", approved: "核准", expired: "到期", withdrawn: "撤回" };
+// A material can have a newer draft while an approved version is still in use, so it can be in both views.
+const inView = (row: QueueView["items"][number], view: string) => view === "all" || row.state === view
+  || (view === "approved" && !!row.effective_revision && row.approval_period !== "expired")
+  || (view === "expired" && !!row.effective_revision && row.approval_period === "expired");
+
 export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: boolean }) {
   const [queue, setQueue] = useState<QueueView>();
   const nextCursor = queue?.next_cursor;
   const [selected, setSelected] = useState<string>();
   const [cursor, setCursor] = useState<string | null>(null);
+  const [filter, setFilter] = useState("all");
   const [tick, setTick] = useState(0);
   const [reloadId, setReloadId] = useState(0);
   const [error, setError] = useState("");
@@ -472,15 +479,20 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
       {canCreate && queue && <CreateMaterial api={api} restrict={restrict}
         saved={next => { if (select(next.id)) setReloadId(n => n + 1); refresh(); }} />}
       {error ? <p role="alert">{error}</p> : !queue ? <p role="status">載入素材中…</p> :
-        queue.items.length === 0 ? <p>尚無素材。</p> : <ul>
-          {queue.items.map((row) => <li key={row.id}>
+        queue.items.length === 0 ? <p>尚無素材。</p> : <>
+          <label>本頁素材狀態<select value={filter} onChange={event => setFilter(event.target.value)}>
+            {Object.entries(filters).map(([key, name]) => <option key={key} value={key}>
+              {name}（{queue.items.filter(row => inView(row, key)).length}）</option>)}</select></label>
+          {!queue.items.some(row => inView(row, filter)) && <p role="status">本頁沒有此狀態的素材。{" "}
+            <button type="button" onClick={() => setFilter("all")}>清除篩選</button></p>}
+          <ul>{queue.items.filter(row => inView(row, filter)).map((row) => <li key={row.id}>
             <button type="button" aria-pressed={selected === row.id} onClick={() => select(row.id)}>
               {row.title} · v{row.latest_revision} · {knownState(row.state) ? materialState(row.state) : "未知狀態"}
               {row.effective_revision && ` · 可用 v${row.effective_revision}`}
               {row.effective_revision && row.approval_period === "expired" && " · 已到期"}
             </button>
-          </li>)}
-        </ul>}
+          </li>)}</ul>
+        </>}
       {cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(null); }}>回第一頁</button>}
       {nextCursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(nextCursor); }}>下一頁</button>}
     </section>

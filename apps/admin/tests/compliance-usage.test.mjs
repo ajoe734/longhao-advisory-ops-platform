@@ -276,6 +276,16 @@ test("S18.1 a claim without a source cannot be approved and the return names it"
     finding_0_location: "第 1 段", finding_0_category: "missing_evidence", finding_0_comment: "請附 pool 研究來源" });
   await checker.seen("宣稱 1 · 第 1 段 · 缺證 · 請附 pool 研究來源");
 
+  await checker.until(() => checker.button(new RegExp(`^${title} · v1 · 退回補正`)), "the reloaded queue");
+  const views = checker.find(".compliance-workspace select");
+  const show = async view => {
+    views.value = view;
+    views.dispatchEvent(new checker.window.Event("change", { bubbles: true }));
+    await delay(20);
+    return !!checker.button(new RegExp(`^${title} ·`));
+  };
+  assert.deepEqual([await show("returned"), await show("approved"), await show("all")], [true, false, true]);
+
   await maker.press("重新載入");
   await maker.submit("建立補正版", { claim_0_source: "research:synthetic-pool", claim_0_as_of: "2026-11-30" });
   await maker.submit("送審 v2");
