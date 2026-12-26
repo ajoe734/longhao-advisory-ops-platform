@@ -525,6 +525,34 @@ test("UC-01-D: a shared phone needs the person's own evidence and another review
   await reviewer.until(() => reviewer.writes.length === 1 && !reviewer.text().includes("身分疑似重複"), "merged");
 });
 
+test("UC-01-D: conflicting accounts with different contacts open one blocked review in Customer 360", async t => {
+  const row = await website("submit", ["distinct_a"], { horizon: "三年" });
+  await website("submit", ["distinct_b"], { horizon: "五年" });
+  const proof = await website("sign_up_proof", ["distinct_b"]);
+  for (let n = 0; n < 2; n++) {
+    assert.deepEqual(await website("link_account", ["distinct_a", "distinct_b"]), { status: 409, code: "identity_link_conflict" });
+  }
+  const page = "/customers/" + row.customer;
+  const supervisor = await login(t, "cms-supervisor", page);
+  await supervisor.seen("身分待釐清，已停止本次新承接");
+  const buttons = () => [...supervisor.document.querySelectorAll("button")].filter(b => b.textContent.startsWith("核對身分案"));
+  await supervisor.until(() => buttons().length, "conflict visible");
+  assert.equal(buttons().length, 1);
+  const label = buttons()[0].textContent;
+  await supervisor.press(label);
+  await supervisor.seen("尚未提供，帳號連結衝突仍待釐清");
+  assert.ok(!supervisor.text().includes(proof) && supervisor.find('input[value="approve"]').disabled);
+  await supervisor.check('input[value="request_changes"]');
+  await supervisor.change('input[name="merge_reason"]', "仍需本人釐清");
+  await supervisor.press("送出身分判定");
+  await supervisor.until(() => supervisor.writes.length === 1 && supervisor.button(label), "asked for evidence");
+  const operator = await login(t, "cms-operator", page);
+  await operator.press(label);
+  await operator.seen("尚未提供，帳號連結衝突仍待釐清");
+  assert.ok(operator.find('input[name="identity_evidence"]') && !operator.button("送出身分判定"));
+  assert.ok(!operator.text().includes(proof));
+});
+
 test("UC-01-D: a link conflict with a sign-up proof still hides it from identity evidence and blocks approval", async t => {
   await website("submit", ["link_a"], { horizon: "三年" });
   const row = await website("submit", ["link_b"], { shares: "link_a", horizon: "三年" });

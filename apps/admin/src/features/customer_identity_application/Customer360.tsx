@@ -127,7 +127,7 @@ export function Customer360({
         onClick={() => navigate(need.path)}>{need.label}</button>) : <span>須由客服或業務角色依客戶原問題建立</span>}</div>
     </header>
     {identity && (identity.pending || identity.case_ids.length > 0) && <section className="m01-callout" role="status" aria-label="身分疑似重複">
-      <strong>身分疑似重複・{identity.pending ? "身分待釐清，已停止本次新承接" : "另一筆註冊與此客戶聯絡資料相同"}</strong>
+      <strong>身分疑似重複・{identity.pending ? "身分待釐清，已停止本次新承接" : "有另一筆客戶資料待比對"}</strong>
       <p>核定關聯前兩筆資料各自保留，不會自動合併。{identity.case_ids.length ? `覆核案 ${identity.case_ids.join("、")}` : "請洽契約營運或資料覆核人。"}</p>
     </section>}
     {identityPanel}
