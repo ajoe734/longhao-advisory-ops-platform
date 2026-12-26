@@ -67,7 +67,7 @@ END $$;
 --   case_b    = 04030000-0000-5000-8000-000000000201 (explicit root for pay_ro_b)
 --   case_b1   = 04030000-0000-5000-8000-000000000202 (-> case_b)
 -- =============================================================================
-BEGIN ISOLATION LEVEL SERIALIZABLE;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
 
 INSERT INTO customer.application (
@@ -165,7 +165,7 @@ COMMIT;
 -- Phase 2: Verify lineage, explicit root vs unknown history, rejection cases,
 -- immutability, RLS, and least privilege. Entire phase rolls back.
 -- =============================================================================
-BEGIN ISOLATION LEVEL SERIALIZABLE;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
 
 SELECT pg_temp.assert_true(
@@ -602,6 +602,7 @@ SELECT pg_temp.expect_error(
 );
 
 RESET ROLE;
+SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
 
 -- Immutability via triggers even for privileged table owner.
 SELECT pg_temp.expect_error(
@@ -719,11 +720,13 @@ SELECT pg_temp.assert_true(
 ROLLBACK;
 
 -- =============================================================================
--- Phase 3: Atomicity, explicit ROLLBACK, write-failure rollback preserving one
--- independent rejection audit (formal service.py _audit_failure semantics),
--- privilege restore, retry success, and idempotency replay rejection.
+-- Phase 3: Atomicity, explicit ROLLBACK, SQL-level rollback/retry simulation
+-- preserving one independent rejection audit (hand-written audit row rolled
+-- back at the end of Phase 3; does NOT replace formal repository _audit_failure
+-- or cross-process restart verification on #636 / UX5-REFUND), privilege
+-- restore, retry success, and idempotency replay rejection.
 -- =============================================================================
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
 SET LOCAL ROLE longhao_m04;
 INSERT INTO aml.case_file (
@@ -745,7 +748,7 @@ INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES (
 );
 ROLLBACK;
 
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
 SET LOCAL ROLE longhao_m04;
 SELECT pg_temp.assert_true(
@@ -766,7 +769,7 @@ SELECT pg_temp.assert_true(
 RESET ROLE;
 COMMIT;
 
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
 
 INSERT INTO finance.payment (
@@ -972,4 +975,94 @@ BEGIN
   PERFORM pg_temp.assert_true('RO-26 duplicate idempotency key replay rejected without extra writes', dup_rejected);
 END $retry_test$;
 
+ROLLBACK;
+
+-- =============================================================================
+-- Phase 4: Isolation level enforcement (Codex2 PR #639 Finding #1).
+-- Reads remain permitted under REPEATABLE READ and SERIALIZABLE; writes to
+-- aml.case_review_origin (both explicit root and parent-linked rows) are
+-- rejected with SQLSTATE 25000 unless the transaction runs at READ COMMITTED.
+-- =============================================================================
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
+SET LOCAL ROLE longhao_m04;
+
+SELECT pg_temp.assert_true(
+  'RO-27a REPEATABLE READ SELECT remains permitted and pins snapshot',
+  (SELECT count(*) = 6 FROM aml.case_review_origin)
+);
+
+INSERT INTO aml.case_file (
+  tenant_id, id, customer_id, application_id, screening_id, status, owner_actor_id, risk_level
+) VALUES
+  ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000521', '37c81365-3290-5667-8091-8e32df231885', '04030000-0000-5000-8000-000000000001', NULL, 'open', 'b44e574a-39b0-5d78-98f0-a91477cab96b', 'standard'),
+  ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000522', '37c81365-3290-5667-8091-8e32df231885', '04030000-0000-5000-8000-000000000001', NULL, 'open', 'b44e574a-39b0-5d78-98f0-a91477cab96b', 'standard');
+
+SELECT pg_temp.expect_error(
+  'RO-27b REPEATABLE READ root insert rejected',
+  $test$INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000521', NULL)$test$,
+  '25000',
+  'READ COMMITTED'
+);
+
+SELECT pg_temp.expect_error(
+  'RO-27c REPEATABLE READ linked insert rejected',
+  $test$INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000521', '04030000-0000-5000-8000-000000000522')$test$,
+  '25000',
+  'READ COMMITTED'
+);
+
+RESET ROLE;
+ROLLBACK;
+
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
+SET LOCAL ROLE longhao_m04;
+
+SELECT pg_temp.assert_true(
+  'RO-27d SERIALIZABLE SELECT remains permitted and pins snapshot',
+  (SELECT count(*) = 6 FROM aml.case_review_origin)
+);
+
+INSERT INTO aml.case_file (
+  tenant_id, id, customer_id, application_id, screening_id, status, owner_actor_id, risk_level
+) VALUES
+  ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000523', '37c81365-3290-5667-8091-8e32df231885', '04030000-0000-5000-8000-000000000001', NULL, 'open', 'b44e574a-39b0-5d78-98f0-a91477cab96b', 'standard'),
+  ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000524', '37c81365-3290-5667-8091-8e32df231885', '04030000-0000-5000-8000-000000000001', NULL, 'open', 'b44e574a-39b0-5d78-98f0-a91477cab96b', 'standard');
+
+SELECT pg_temp.expect_error(
+  'RO-27e SERIALIZABLE root insert rejected',
+  $test$INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000523', NULL)$test$,
+  '25000',
+  'READ COMMITTED'
+);
+
+SELECT pg_temp.expect_error(
+  'RO-27f SERIALIZABLE linked insert rejected',
+  $test$INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000523', '04030000-0000-5000-8000-000000000524')$test$,
+  '25000',
+  'READ COMMITTED'
+);
+
+RESET ROLE;
+ROLLBACK;
+
+BEGIN ISOLATION LEVEL READ UNCOMMITTED;
+SELECT set_config('app.tenant_id', 'a2d788c2-2287-5f87-a543-e0ad843ccea7', true);
+SET LOCAL ROLE longhao_m04;
+
+INSERT INTO aml.case_file (
+  tenant_id, id, customer_id, application_id, screening_id, status, owner_actor_id, risk_level
+) VALUES
+  ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000525', '37c81365-3290-5667-8091-8e32df231885', '04030000-0000-5000-8000-000000000001', NULL, 'open', 'b44e574a-39b0-5d78-98f0-a91477cab96b', 'standard'),
+  ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000526', '37c81365-3290-5667-8091-8e32df231885', '04030000-0000-5000-8000-000000000001', NULL, 'open', 'b44e574a-39b0-5d78-98f0-a91477cab96b', 'standard');
+
+SELECT pg_temp.expect_error(
+  'RO-27g READ UNCOMMITTED linked insert rejected',
+  $test$INSERT INTO aml.case_review_origin (tenant_id, case_id, parent_case_id) VALUES ('a2d788c2-2287-5f87-a543-e0ad843ccea7', '04030000-0000-5000-8000-000000000525', '04030000-0000-5000-8000-000000000526')$test$,
+  '25000',
+  'READ COMMITTED'
+);
+
+RESET ROLE;
 ROLLBACK;

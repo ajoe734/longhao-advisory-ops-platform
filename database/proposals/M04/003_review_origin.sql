@@ -51,6 +51,12 @@ CREATE TRIGGER no_truncate BEFORE TRUNCATE ON aml.case_review_origin
 -- Runs AFTER INSERT so RLS WITH CHECK (42501), CHECK (23514), PK (23505), and
 -- composite FKs (23503) enforce in canonical PostgreSQL order first and all rows
 -- inserted by a single multi-row statement are visible to the cycle check.
+-- All writes require READ COMMITTED isolation (SQLSTATE 25000 otherwise),
+-- matching apps/api/src/modules/aml_cft/postgres_repository.py:73, so
+-- pg_advisory_xact_lock always precedes a fresh MVCC snapshot for the recursive
+-- cycle check (preventing REPEATABLE READ stale-snapshot and mixed
+-- SERIALIZABLE/READ COMMITTED concurrent cycles). SELECT reads remain
+-- permitted under any isolation level.
 CREATE FUNCTION aml.check_review_origin() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
@@ -59,6 +65,11 @@ DECLARE
   parent_app_id uuid;
   parent_customer_id uuid;
 BEGIN
+  IF pg_catalog.lower(pg_catalog.current_setting('transaction_isolation')) <> 'read committed' THEN
+    RAISE EXCEPTION 'aml.case_review_origin writes require READ COMMITTED isolation'
+      USING ERRCODE = '25000';
+  END IF;
+
   SELECT cf.application_id, cf.customer_id
     INTO child_app_id, child_customer_id
     FROM aml.case_file AS cf
