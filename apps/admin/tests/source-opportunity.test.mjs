@@ -37,6 +37,8 @@ async function backend(t) {
   });
   t.after(async () => {
     const closed = new Promise(resolve => child.on("close", resolve));
+    // Drain queued requests before closing the stdio bridge.
+    await turn;
     child.stdin.end();
     await closed;
   });
@@ -218,7 +220,7 @@ test("S11.1 shows salespeople only their own cases and other roles nothing", asy
   assert.ok(!foreign.region("機會詳情與聯絡結果"));
   const marketing = await open(t, server, "marketing", "/crm/worklists");
   await until(() => marketing.document.querySelector(".screen"));
-  await delay(200);
+  await marketing.see(/工作清單沒有待辦。/);
   assert.ok(!marketing.region("業務機會中心"));
 });
 

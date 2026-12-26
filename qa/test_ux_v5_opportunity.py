@@ -22,6 +22,7 @@ from modules.crm.source_policy import DemandEvidence
 from modules.crm.synthetic_sources import OFFERS
 from qa.test_ux_v4_crm import call, confirm_need, generate, reassess
 from qa.test_ux_v4_service import open_case
+from tests.modules.crm.termination import termination_request
 from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import (  # noqa: F401 (s is a fixture)
     at, ends_at, enrol, feed, m10, native, opened, opportunities, originals, payment_intent, payment_result,
     renewal_invoice, request_for, s, work_items,
@@ -222,9 +223,11 @@ def test_d_step1_a_terminated_contract_opens_no_renewal(s, contract, monkeypatch
     ends = ends_at(before[1])
     signal, = native(s, "S05", customer)
     current = call(s, "contract-operator", "GET", f"/contracts/{member['contract_id']}")
-    call(s, "contract-operator", "POST", f"/contracts/{member['contract_id']}/termination", {
-        "requested_at": iso(s.now), "effective_at": iso(s.now), "reason_code": "customer_request",
-        "customer_request_evidence_id": s.asset("合成終止要求").asset_id, "refund_evaluation_required": False}, current.etag)
+    notice = termination_request(
+        s, customer, member["contract_id"], requested_at=iso(s.now), effective_at=iso(s.now),
+        reason_code="customer_request", refund_evaluation_required=False,
+    )
+    call(s, "contract-operator", "POST", f"/contracts/{member['contract_id']}/termination", notice, current.etag)
     at(s, ends - timedelta(days=30))
     feed(s, monkeypatch, signal)
     row = one(s, contract, "S05", customer)
