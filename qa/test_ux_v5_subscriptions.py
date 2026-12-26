@@ -182,6 +182,49 @@ def test_first_activation_lookup_outage_is_scheduled_without_a_premature_send(ha
 
 
 @pytest.mark.parametrize("manual", [False, True], ids=["worker", "operator"])
+def test_invalid_activation_receipt_stays_unknown_until_the_original_is_verified(harness, manual):
+    h = harness
+    app, contract, right = _unknown_activation(h)
+    path = f"{APPLICATIONS}/{app}"
+    before = h.call("contract-operator", "GET", path).body
+    provider = h.service("M02", "legendflow_subscriptions")
+    scope = h.world.tenant_id, app, (right,)
+    provider.acknowledge(*scope, ("model-a",))
+    valid = provider.receipts[scope]
+    retry = path + "/activation-sync/retry"
+    reason = {"reason_code": "provider_confirmed_not_executed"}
+    key = f"verify-receipt-{uuid4()}"
+    for bad in (
+        {**valid, "received_at": "2026-02-30T10:00:00Z"},
+        {**valid, "received_at": "2026-12-20T10:00:00"},
+        {**valid, "receipt_ref": " "}, {**valid, "receipt_ref": "x" * 161},
+        {**valid, "adapter": "other"}, {**valid, "internal_note": "synthetic"},
+        ["not a receipt"],
+    ):
+        provider.receipts[scope] = bad
+        if manual:
+            response = h.call("contract-operator", "POST", retry, reason, key=key, expect=(409, 202))
+            assert (response.status, response.body.get("code")) == (409, "activation_result_unknown")
+        else:
+            h.world.tick()
+        current = h.call("member-a", "GET", path).body
+        assert current["legendflow"] == {"state": "unknown", "receipt": None}
+        assert current["waiting_on"] == "website" and current["contract_id"] == contract
+        assert current["entitlement"]["active_ids"] == [right]
+        assert not h.service("M03", "matching_inputs").subscribed_portfolios(scope[0], before["handoff_id"])
+        assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+
+    provider.receipts[scope] = valid
+    if manual:
+        h.call("contract-operator", "POST", retry, reason, key=key, expect=(202,))
+    h.world.tick()
+    recovered = h.call("contract-operator", "GET", path).body["legendflow"]
+    assert recovered["state"] == "acknowledged" and recovered["receipt"] == valid
+    assert recovered["backfilled_at"] and recovered["event_ref"] == before["legendflow"]["event_ref"]
+    assert h.submissions_for(app) == [scope]
+
+
+@pytest.mark.parametrize("manual", [False, True], ids=["worker", "operator"])
 def test_activation_expiring_during_receipt_lookup_cannot_confirm_the_old_period(harness, monkeypatch, manual):
     h = harness
     app, contract, right = _unknown_activation(h)
