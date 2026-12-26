@@ -282,5 +282,5 @@ M07,get_signing_outcome,GET,/report-versions/{report_version_id}/signing-outcome
 M07,list_signing_candidates,GET,/report-versions/{report_version_id}/signing-candidates,analyst_signer,tenant_and_scope,tenant + signer grant per report; inaccessible reports are omitted
 M07,query_original_signature,POST,/report-versions/{report_version_id}/signature-query,analyst_signer|compliance_reviewer,tenant_and_scope,original signer or compliance reviewer + original request only + idempotency
 M07,request_signing_batch,POST,/signing-batches,analyst_signer,tenant_and_scope,qualified signer + exact version of every item + explicit intent + idempotency
-M07,find_signing_batch,GET,/signing-batches,analyst_signer,tenant_and_scope,the signer who sent this request key
+M07,find_signing_batch,GET,/signing-batches/by-request/{request_key},analyst_signer,tenant_and_scope,the signer who sent this request key
 M07,get_signing_batch,GET,/signing-batches/{signing_batch_id},analyst_signer|compliance_reviewer,tenant_and_scope,original signer or compliance reviewer

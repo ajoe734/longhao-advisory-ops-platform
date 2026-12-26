@@ -1613,6 +1613,7 @@ add('SigningBatch',{'id':U,'signer_id':U,'confirmed_at':T,'exclusions':S['Signin
     'items':arr(obj({**SIGNING_ITEM,'title':string(maxlen=200),'decision_scope':nullable(ref('DecisionSignatureScope')),
         'state':enum('not_sent','waiting','unknown','established','verified','failed','cancelled','not_found','expired','mismatch')}),1,20)},
     d='本次確認的固定清單。各項各有一筆簽署，其中一項變動不影響其他項，簽後新增的決策不會加入。')
+REQUEST_KEY = {'type':'string','pattern':'^[A-Za-z0-9._:-]{8,128}$'}
 add('SignatureQueryResult',{'signature_request_id':U,'report_version_id':U,'result':enum('waiting','established','failed','cancelled','not_found','unknown'),
     'provider_state':string(maxlen=80),'queried_at':T,'queried_by':U})
 op('M07','get','/report-versions/{report_version_id}/signing-package','get_signing_package',None,'SigningPackage',
@@ -1625,8 +1626,7 @@ op('M07','post','/report-versions/{report_version_id}/signature-query','query_or
    '只查詢原簽署請求，不建立第二筆簽署','analyst_signer,compliance_reviewer',etag=False)
 op('M07','post','/signing-batches','request_signing_batch','SigningBatchCreate','SigningBatch','固定本次清單並逐項送簽，任一項變動則整批不送出',
    'analyst_signer',status=202,etag=False)
-op('M07','get','/signing-batches','find_signing_batch',None,'SigningBatch','以原請求鍵查回本人的批次；查無表示未成立','analyst_signer',etag=False,
-   skip_auto_page=True,extra_params=[{'in':'query','name':'request_key','required':True,'schema':{'type':'string','pattern':'^[A-Za-z0-9._:-]{8,128}$'}}])
+op('M07','get','/signing-batches/by-request/{request_key}','find_signing_batch',None,'SigningBatch','以原請求鍵查回本人的批次；查無表示未成立','analyst_signer',etag=False)
 op('M07','get','/signing-batches/{signing_batch_id}','get_signing_batch',None,'SigningBatch','讀取固定清單與各項簽署結果',
    'analyst_signer,compliance_reviewer',etag=False)
 
@@ -1716,7 +1716,7 @@ paths={}
 for row in OPS:
  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
  params=[{'$ref':'#/components/parameters/CorrelationId'}]
- for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':METRIC_ID if p=='metric_id' else CRM_SOURCE if p=='source_code' else U})
+ for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':METRIC_ID if p=='metric_id' else CRM_SOURCE if p=='source_code' else REQUEST_KEY if p=='request_key' else U})
  if mutation: params.append({'$ref':'#/components/parameters/IdempotencyKey'})
  if row['compare_and_set']: params.append({'$ref':'#/components/parameters/IfMatch'})
  if row['response'].endswith('Page') and not row['skip_auto_page']:

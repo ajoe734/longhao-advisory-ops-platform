@@ -95,7 +95,7 @@ async function mount(t, options = {}) {
     if (path === base + "/signing-package") return server.package ? Response.json(server.package) : problem(503, "UNAVAILABLE");
     if (path === base + "/signing-candidates") return Response.json({ items: [{ ...server.row, title: "主報告", blocked_reason: null }, ...server.others] });
     if (path === base + "/signing-outcome") return Response.json(server.outcome());
-    if (path.startsWith("/signing-batches?request_key=")) return server.find(path);
+    if (path.startsWith("/signing-batches/by-request/")) return server.find(path);
     throw new Error("unexpected GET " + path);
   };
   let app;

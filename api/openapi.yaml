@@ -17280,6 +17280,7 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/SigningBatchCreate'
+  /signing-batches/by-request/{request_key}:
     get:
       operationId: find_signing_batch
       summary: 以原請求鍵查回本人的批次；查無表示未成立
@@ -17289,7 +17290,7 @@ paths:
       - staffBearer: []
       parameters:
       - $ref: '#/components/parameters/CorrelationId'
-      - in: query
+      - in: path
         name: request_key
         required: true
         schema:

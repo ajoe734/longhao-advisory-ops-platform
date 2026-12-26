@@ -464,7 +464,7 @@ def test_uc07_d_n01_and_e01_a_batch_signs_only_the_confirmed_list(desk):
     assert refused.status_code == 409 and refused.json()["code"] == "signing_batch_changed"
     assert [(row["field"], row["code"]) for row in refused.json()["field_errors"]] == [(third["id"], "research_issues_open")]
     assert desk.count() == (0, 0, 0)
-    assert desk.client.get(f"{API}/signing-batches", params={"request_key": "uc07-d-batch-1"}, headers=auth("analyst-signer")).status_code == 404
+    assert desk.client.get(f"{API}/signing-batches/by-request/uc07-d-batch-1", headers=auth("analyst-signer")).status_code == 404
 
     # The unaffected two are confirmed again as a new, explicit list.
     confirmed = {**chosen, "items": [item(first), item(second)], "exclusions": [
@@ -475,7 +475,7 @@ def test_uc07_d_n01_and_e01_a_batch_signs_only_the_confirmed_list(desk):
     assert [row["state"] for row in value["items"]] == ["waiting", "waiting"] and len(value["exclusions"]) == 2
     again = desk.post("/signing-batches", confirmed, key="uc07-d-batch-2")
     assert again.headers["idempotency-replayed"] == "true" and desk.count() == (2, 0, 0)
-    assert desk.get("/signing-batches?request_key=uc07-d-batch-2")["id"] == value["id"]
+    assert desk.get("/signing-batches/by-request/uc07-d-batch-2")["id"] == value["id"]
     assert desk.post("/signing-batches", {**confirmed, "exclusions": []}, key="uc07-d-batch-2").status_code == 409
 
     # One is signed and one is refused. Each keeps its own result, and a later decision is not swept in.

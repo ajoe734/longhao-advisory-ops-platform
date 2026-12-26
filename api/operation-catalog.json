@@ -4824,7 +4824,7 @@
   {
     "module": "M07",
     "method": "get",
-    "path": "/signing-batches",
+    "path": "/signing-batches/by-request/{request_key}",
     "operation_id": "find_signing_batch",
     "request": null,
     "response": "SigningBatch",

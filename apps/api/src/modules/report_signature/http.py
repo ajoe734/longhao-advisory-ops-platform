@@ -136,7 +136,7 @@ class M07Controller:
         if operation_id == "request_signing_batch":
             return self.desk.request_batch(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "find_signing_batch":
-            return ServiceResponse(self.desk.batch_by_key(context, query.get("request_key")))
+            return ServiceResponse(self.desk.batch_by_key(context, path["request_key"]))
         if operation_id == "get_signing_batch":
             return ServiceResponse(self.desk.batch(context, path["signing_batch_id"]))
         if operation_id == "receive_analyst_signature":
@@ -176,7 +176,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/report-versions/{report_version_id}/signature-query", "query_original_signature"),
     ("GET", "/report-versions/{report_version_id}/signing-candidates", "list_signing_candidates"),
     ("POST", "/signing-batches", "request_signing_batch"),
-    ("GET", "/signing-batches", "find_signing_batch"),
+    ("GET", "/signing-batches/by-request/{request_key}", "find_signing_batch"),
     ("GET", "/signing-batches/{signing_batch_id}", "get_signing_batch"),
     ("POST", "/webhooks/analyst-signatures", "receive_analyst_signature"),
     ("POST", "/signatures/{signature_id}/revocation", "revoke_signature"),

@@ -110,7 +110,7 @@ export class FetchM07Api implements M07Api {
   async requestSigningBatch(body: Record<string, unknown>, key: string) {
     return (await this.command<SigningBatch>("POST", "/signing-batches", body, key)).value;
   }
-  findSigningBatch(key: string) { return this.fresh<SigningBatch>(`/signing-batches?request_key=${encodeURIComponent(key)}`); }
+  findSigningBatch(key: string) { return this.fresh<SigningBatch>(`/signing-batches/by-request/${encodeURIComponent(key)}`); }
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<SignatureRevocation>("POST", `/signatures/${encodeURIComponent(signatureId)}/revocation`, body, key, etag);
   }
