@@ -341,6 +341,8 @@ def test_no_implicit_sampling_standard(policy):
     before = plan.effects()
     with pytest.raises(PlatformError, match="AUDIT_SAMPLING_POLICY_REQUIRED"):
         plan.sample(selected()[0])
+    with pytest.raises(PlatformError, match="AUDIT_SAMPLING_POLICY_REQUIRED"):
+        plan.execute("record_audit_population_gap", 2, {"note": "政策待定"})
     assert plan.effects() == before
 
 

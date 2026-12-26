@@ -248,6 +248,8 @@ def test_ux5_uc20_b_evidence_responses_limitations_and_restricted_access(platfor
     commit(client, runtime, f"{r_path}/approval", {"note": "核定"}, REVIEWER, version=1, expected_version=2)
     assert restricted["id"] not in {row["id"] for row in get(client, f"{r_path}/source-events", LEAD).json()["items"]}
 
+    refuse(client, runtime, lambda: post(client, f"{r_path}/population-gaps",
+        {"note": "查核調閱限制"}, LEAD, version=2), 409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
     req_detail = checked(post(client, f"{r_path}/access-requests", {
         "purpose": "internal_audit", "scope": "restricted_aml", "reason": "限本計畫查核 AML 控制",
     }, LEAD, version=2), 201, schemas, "AuditPlanDetail")
