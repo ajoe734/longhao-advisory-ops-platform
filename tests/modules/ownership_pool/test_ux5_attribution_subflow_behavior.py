@@ -27,7 +27,7 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_business_configuration, seed_configuration
 from longhao_platform.synthetic_world import existing_world
-from modules.crm.synthetic_sources import OFFERS, synthetic_id
+from modules.crm.synthetic_sources import OFFERS, WINDOWS, synthetic_id
 from modules.customer_identity_application.ports import VerifiedIdentity
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
 from tests.modules.ownership_pool.conftest import contract_effective_envelope
@@ -243,6 +243,14 @@ def clock(desk):
     return value
 
 
+def confirmed(desk, seller, path, case):
+    """A lead carries no stated need, so nothing is offered until sales records what the customer said."""
+    desk.refused(seller, path, {"action": "recommend"}, case.etag, 409, "need_confirmation_required")
+    return desk.done("M10", seller, path, {
+        "action": "record_outcome", "outcome": "interested", "need_summary": "合成客戶希望訂閱研究", "next_step": "提出固定報價",
+        "contacted_at": iso(datetime.now(timezone.utc)), "channel": "phone"}, case.etag, events=[CHANGED])
+
+
 def source_deal(desk, *, hold_payment=False):
     """A recommended S01 case with two-way evidence, then the customer's own application."""
     configuration, business = seed_configuration(desk), seed_business_configuration(desk)
@@ -251,7 +259,7 @@ def source_deal(desk, *, hold_payment=False):
     row = next(row for row in desk.generate() if row["customer_id"] == customer)
     seller = desk.seller(row)
     opportunity = f"/crm/opportunities/{row['opportunity_id']}"
-    case = desk.call(seller, "GET", opportunity + "/source-case")
+    case = confirmed(desk, seller, opportunity + "/source-case", desk.call(seller, "GET", opportunity + "/source-case"))
     case = desk.done("M10", seller, opportunity + "/source-case", {"action": "recommend"}, case.etag, events=[CHANGED])
     activity = desk.activity(seller, opportunity, case.etag)
     desk.now = datetime.now(timezone.utc)
@@ -394,17 +402,23 @@ def test_b_n01_every_contact_result_stays_in_the_original_batch(desk, clock):
     desk.refused(seller, paths[0] + "/source-case", result, cases[0].etag, 412, "stale_version")
     wanted = desk.done("M10", seller, paths[0] + "/source-case", {"action": "recommend"}, reached.etag, events=[CHANGED])
     assert wanted.body["opportunity"]["state"] == "proposal"
-    deferred = desk.done("M10", seller, paths[1] + "/source-case", {
-        "action": "record_outcome", "outcome": "deferred", "next_step": "客戶約定年後再談"}, cases[1].etag, events=[CHANGED])
+    later = {"action": "record_outcome", "outcome": "deferred", "next_step": "客戶約定年後再談"}
+    desk.refused(seller, paths[1] + "/source-case", later, cases[1].etag, 422, "validation_failed")  # No agreed date.
+    agreed = iso(clock.now + timedelta(days=30))
+    deferred = desk.done("M10", seller, paths[1] + "/source-case", {**later, "next_step_due_at": agreed}, cases[1].etag,
+                         events=[CHANGED])
     assert (deferred.body["outcome"], deferred.body["opportunity"]["state"]) == ("deferred", "open")
     declined = desk.done("M10", seller, paths[2] + "/source-case", {
         "action": "close_failed", "outcome": "declined"}, cases[2].etag, events=[CHANGED])
     assert (declined.body["opportunity"]["state"], declined.body["allowed_actions"]) == ("lost", [])
     desk.refused(seller, paths[2] + "/source-case", result, declined.etag, 409, "opportunity_terminal")
 
-    # Only the recorded follow-up is work. Nobody gets a reminder for the untouched cases.
-    work, = desk.read(SUPERVISOR, "/crm/worklists")["items"]
-    assert (work["opportunity_id"], work["action_type"]) == (mine[0]["opportunity_id"], "追蹤申辦")
+    # Only the recorded follow-up and the agreed date are work. Nobody gets a reminder for the untouched cases.
+    work = {row["opportunity_id"]: row for row in desk.read(SUPERVISOR, "/crm/worklists")["items"]}
+    assert {key: row["action_type"] for key, row in work.items()} == {
+        mine[0]["opportunity_id"]: "追蹤申辦", mine[1]["opportunity_id"]: "客戶約定年後再談"}
+    due = datetime.fromisoformat(work[mine[1]["opportunity_id"]]["due_at"])
+    assert due == datetime.fromisoformat(agreed) and work[mine[1]["opportunity_id"]]["owner_id"] == desk.actor(seller)
     clock.advance(days=8)
     batch, = desk.cohorts()
     assert (batch["assigned"], batch["denominator"], batch["valid_demand"], batch["successes"]) == (6, 6, 1, 0)
@@ -442,13 +456,14 @@ def test_b_e01_a_customer_stop_is_lifted_only_by_the_customers_own_consent(desk)
     assert original.valid_until is None and lifted.valid_until is not None
     resumed = desk.call(seller, "GET", path + "/source-case")
     assert resumed.body["outreach_exclusion"] is None and resumed.body["assigned_at"] == row["assigned_at"]
+    resumed = confirmed(desk, seller, path + "/source-case", resumed)
     desk.done("M10", seller, path + "/source-case", {"action": "recommend"}, resumed.etag, events=[CHANGED])
 
 
 def test_b_e02_only_the_approved_offer_can_be_recommended(desk, clock, monkeypatch):
     row = desk.generate()[0]
     seller, path = desk.seller(row), f"/crm/opportunities/{row['opportunity_id']}/source-case"
-    case = desk.call(seller, "GET", path)
+    case = confirmed(desk, seller, path, desk.call(seller, "GET", path))
     desk.refused(seller, path, {"action": "recommend", "terms": "加送專屬投組"}, case.etag, 422, "validation_failed")
     with monkeypatch.context() as patch:
         patch.setitem(OFFERS, "online", replace(OFFERS["online"], version="offer-unapproved", terms="加送專屬投組"))
@@ -639,19 +654,30 @@ def test_d_e03_a_small_or_different_group_is_not_ranked_until_it_has_enough(desk
 def rule(desk, clock, number, etag, *, signals=1, after=timedelta(hours=1)):
     return desk.done("M10", SUPERVISOR, S01 + "/rules", {
         "action": "draft", "number": number, "effective_from": iso(clock.now + after),
-        "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": signals},
+        "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": signals, **WINDOWS},
     }, etag, events=["crm.source_rule_changed"])
 
 
-def rule_step(desk, actor, action, number, etag):
-    return desk.done("M10", actor, S01 + "/rules", {"action": action, "number": number}, etag, events=["crm.source_rule_changed"])
+def rule_step(desk, actor, action, number, etag, **fields):
+    return desk.done("M10", actor, S01 + "/rules", {"action": action, "number": number, **fields}, etag,
+                     events=["crm.source_rule_changed"])
+
+
+def submit(desk, simulated):
+    """The maker checks every candidate of the trial by hand, then sends the version to review."""
+    sample = [{"signal_id": row["signal_id"], "finding": "valid"} for row in simulated.body["simulation"]["candidates"]]
+    number = simulated.body["number"]
+    desk.refused(CHECKER, S01 + "/rules", {"action": "approve", "number": number}, simulated.etag, 409, "sample_review_required")
+    return rule_step(desk, SUPERVISOR, "submit", number, simulated.etag, note="合成逐筆人工核對", sample=sample)
 
 
 def enact(desk, clock, number, etag, **fields):
     desk.leads(1, clock.now)  # A simulation needs candidate evidence.
     draft = rule(desk, clock, number, etag, **fields)
     simulated = rule_step(desk, SUPERVISOR, "simulate", number, draft.etag)
-    approved = rule_step(desk, CHECKER, "approve", number, simulated.etag)
+    submitted = submit(desk, simulated)
+    desk.refused(SUPERVISOR, S01 + "/rules", {"action": "approve", "number": number}, submitted.etag, 403, "maker_checker_violation")
+    approved = rule_step(desk, CHECKER, "approve", number, submitted.etag)
     clock.advance(hours=2)
     return approved
 
@@ -687,8 +713,11 @@ def test_e_e02_a_returned_draft_never_replaces_the_rule_in_force(desk, clock):
     simulated = rule_step(desk, SUPERVISOR, "simulate", 2, draft.etag)
     assert simulated.body["simulation"]["baseline"] == [{"reason": "eligible", "count": 6}]
     assert simulated.body["simulation"]["draft"] == [{"reason": "threshold_not_met", "count": 6}]
-    desk.refused(SUPERVISOR, S01 + "/rules", {"action": "return", "number": 2}, simulated.etag, 403, "maker_checker_violation")
-    returned = rule_step(desk, CHECKER, "return", 2, simulated.etag)
+    submitted = submit(desk, simulated)
+    turned_down = {"action": "return", "number": 2, "reason": "合成退回：門檻過高"}
+    desk.refused(SUPERVISOR, S01 + "/rules", turned_down, submitted.etag, 403, "maker_checker_violation")
+    returned = rule_step(desk, CHECKER, "return", 2, submitted.etag, reason=turned_down["reason"])
+    assert returned.body["return_reason"] == turned_down["reason"]
     desk.refused(CHECKER, S01 + "/rules", {"action": "approve", "number": 2}, returned.etag, 409, "rule_frozen")
 
     corrected = rule(desk, clock, 3, returned.etag, after=timedelta(hours=2))
@@ -696,7 +725,9 @@ def test_e_e02_a_returned_draft_never_replaces_the_rule_in_force(desk, clock):
     assert again.body["simulation"]["draft"] == [{"reason": "eligible", "count": 6}]
     page = desk.read(SUPERVISOR, S01)
     assert page["active_rule"] == 1 and page["rules"][0] == in_force
-    assert page["rules"][1] == returned.body and returned.body["simulation"] == simulated.body["simulation"]
+    # The page also names each version's first batch. A returned version never has one.
+    assert page["rules"][1] == {**returned.body, "first_batch_at": None}
+    assert returned.body["simulation"] == simulated.body["simulation"]
     assert {row["rule_number"] for row in desk.generate()} == {1}
 
 

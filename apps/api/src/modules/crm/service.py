@@ -52,7 +52,9 @@ from .domain import (
 )
 from .ports import EvidencePort
 from .repository import InMemoryRepository, StoreState
-from .source_policy import SOURCE_CONDITIONS, SourceInputs, SourceSignal
+from .source_policy import (
+    SOURCE_CONDITIONS, UPGRADE_SOURCES, SourceAssignment, SourceInputs, SourceSignal, same_day,
+)
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -146,6 +148,8 @@ class CrmService:
             ):
                 raise ConflictError("a source opportunity is already open for this customer and service",
                                     code="duplicate_open_opportunity")
+            if not self._has_contact_basis(state, context.tenant_id, customer_id, kind, service_code):
+                raise ConflictError("no usable contact basis is on file for this customer", code="contact_consent_required")
             suitable, suitability_reason = self._upgrade_suitability(state, context.tenant_id, customer_id, kind)
             opportunity = Opportunity(
                 id=new_id(),
@@ -314,6 +318,7 @@ class CrmService:
                 customer_id=opportunity.customer_id,
                 opportunity_id=opportunity.id,
                 worklist=worklist,
+                cycle=opportunity.id,
                 next_action=next_action_text,
                 due_at=next_action_due_at,
                 reason_codes=[body["outcome"]],
@@ -412,6 +417,7 @@ class CrmService:
                 customer_id=opportunity.customer_id,
                 opportunity_id=opportunity.id,
                 worklist=worklist,
+                cycle=opportunity.id,
                 next_action=body["action_type"],
                 due_at=due_at,
                 reason_codes=[reason_code],
@@ -852,9 +858,16 @@ class CrmService:
                 if tenant != tenant_id or contract.terminated_at is not None or contract.service_ends_at is None:
                     continue
                 if now <= contract.service_ends_at <= now + _RENEWAL_WINDOW:
+                    cycle = self._renewal_cycle(contract.contract_id, contract.service_ends_at)
+                    if self._renewal_needs_no_offer(state, contract, now):
+                        if (tenant_id, f"{contract.customer_id}:renewal:{cycle}") not in state.work_item_by_dedupe:
+                            skipped += 1
+                            continue
+                        self._close_work_item(state, tenant_id, contract.customer_id, "renewal", cycle)
                     before = len(state.work_items)
                     self._upsert_work_item(
                         state, tenant_id, customer_id=contract.customer_id, opportunity_id=None, worklist="renewal",
+                        cycle=cycle,
                         next_action="renewal_offer", due_at=contract.service_ends_at - timedelta(days=14),
                         reason_codes=["renewal_due"], evidence_refs=[], owner_actor_id=None, suggestion_origin="rule", now=now,
                     )
@@ -880,6 +893,37 @@ class CrmService:
 
         self.repository.atomic(transaction)
         return SweepSummary(created, updated, skipped)
+
+    @staticmethod
+    def _renewal_cycle(contract_id: str, ends_at: datetime) -> str:
+        return f"{contract_id}:{wire_time(ends_at)}"
+
+    def _renewal_needs_no_offer(self, state: StoreState, contract: ContractProjection, now: datetime) -> bool:
+        """This contract period already has its S05 case, open or answered, is renewed, or renews by itself."""
+        if self._renewal_case(state, contract.tenant_id, contract.contract_id, contract.service_ends_at, now):
+            return True
+        if self.source_inputs is None:
+            return False
+        facts = self.source_inputs.renewal(contract.tenant_id, contract.contract_id, None, now)
+        return facts is not None and (facts.mode == "automatic" or facts.successor_contract_id is not None)
+
+    @staticmethod
+    def _renewal_case(
+        state: StoreState, tenant: str, contract_id: str | None, ends_at: datetime | None, now: datetime, service_code: str | None = None,
+    ) -> str | None:
+        """The S05 case of this contract period, the open one first. A misfiled case answers nothing.
+
+        Until the end date a case was opened with has passed, another date corrects that period. It is not the next one.
+        """
+        rows = [
+            (state.opportunities[tenant, key].status in OPPORTUNITY_OPEN_STATES, row.assigned_at, key)
+            for (owner, key), row in state.source_assignments.items()
+            if owner == tenant and row.source == "S05" and row.reclassified is None and row.service_ends_at
+            and contract_id is not None and row.signal.current_contract_id == contract_id
+            and service_code in (None, row.offer.service_code)
+            and (same_day(row.service_ends_at, ends_at) or now < row.service_ends_at)
+        ]
+        return max(rows)[2] if rows else None
 
     # ---- upstream projection updates (worker/consumer entry points) -------
 
@@ -981,8 +1025,9 @@ class CrmService:
 
     def record_support_case_resolved(self, state: StoreState, tenant_id: str, case_id: str, now: datetime, correlation_id: str) -> None:
         case = state.support_cases.get((tenant_id, case_id))
-        if case is not None:
+        if case is not None and case.open:
             case.open = False
+            case.resolved_at = now
         for (tenant, _), suppression in state.suppressions.items():
             if tenant == tenant_id and suppression.scope == "sales_contact" and suppression.reason_ref == case_id and suppression.active(now):
                 suppression.valid_until = now
@@ -1010,8 +1055,9 @@ class CrmService:
     def record_payment_failed(self, state: StoreState, tenant_id: str, application_id: str, customer_id: str, reason_code: str, now: datetime) -> None:
         state.payments[(tenant_id, application_id)] = PaymentProjection(tenant_id=tenant_id, application_id=application_id, status="failed", customer_id=customer_id, reason_code=reason_code)
         self._upsert_work_item(
-            state, tenant_id, customer_id=customer_id, opportunity_id=None, worklist="unpaid", next_action="complete_documents",
-            due_at=now + timedelta(days=1), reason_codes=[reason_code], evidence_refs=[], owner_actor_id=None, suggestion_origin="rule", now=now,
+            # No approved policy says whether to charge again or grant a grace period. Look into the original payment.
+            state, tenant_id, customer_id=customer_id, opportunity_id=None, worklist="unpaid", next_action="resolve_issue",
+            due_at=now + timedelta(days=1), reason_codes=[reason_code, "payment_policy_pending"], evidence_refs=[], owner_actor_id=None, suggestion_origin="rule", now=now,
         )
 
     def record_kyc_refresh_required(self, state: StoreState, tenant_id: str, customer_id: str, refresh_case_id: str, due_at: datetime, now: datetime) -> None:
@@ -1087,13 +1133,13 @@ class CrmService:
 
     # ---- work item upsert helper (UAT-M10-012) -----------------------------
 
-    def _close_work_item(self, state: StoreState, tenant_id: str, customer_id: str, worklist: str) -> None:
+    def _close_work_item(self, state: StoreState, tenant_id: str, customer_id: str, worklist: str, cycle: str | None = None) -> None:
         """Complete a rule-generated work item whose triggering condition has been resolved.
 
         Items someone already started (in_progress) keep their owner's status;
         completed and cancelled items are left as they are.
         """
-        existing_id = state.work_item_by_dedupe.get((tenant_id, f"{customer_id}:{worklist}"))
+        existing_id = state.work_item_by_dedupe.get((tenant_id, f"{customer_id}:{worklist}" + (f":{cycle}" if cycle else "")))
         item = state.work_items.get((tenant_id, existing_id)) if existing_id else None
         if item is not None:
             self._complete_work_item(item, self._clock())
@@ -1114,6 +1160,7 @@ class CrmService:
         customer_id: str,
         opportunity_id: str | None,
         worklist: str,
+        cycle: str | None = None,
         next_action: str,
         due_at: datetime,
         reason_codes: list[str],
@@ -1126,7 +1173,8 @@ class CrmService:
     ) -> CrmWorkItem:
         if worklist not in WORKLISTS:
             raise ValidationError("worklist is not supported", code="worklist_not_supported")
-        dedupe_key = f"{customer_id}:{worklist}"
+        # A finished cycle must not swallow the next one, nor one opportunity another's follow-up.
+        dedupe_key = f"{customer_id}:{worklist}" + (f":{cycle}" if cycle else "")
         existing_id = state.work_item_by_dedupe.get((tenant_id, dedupe_key))
         if existing_id:
             item = state.work_items[(tenant_id, existing_id)]
@@ -1181,39 +1229,105 @@ class CrmService:
                 return True, suppression.reason_code
         return False, None
 
-    def _outreach_exclusion(self, state: StoreState, tenant: str, signal: SourceSignal, now: datetime) -> str | None:
-        if signal.source == "S06":
-            return "annual_review_unclassified"
+    def _contact_basis_reason(self, state: StoreState, tenant: str, signal: SourceSignal) -> str | None:
         purpose = SOURCE_CONDITIONS[signal.source][2]
         if signal.consent_purpose != purpose or not signal.consent_granted or not signal.consent_evidence_id:
             return "contact_consent_required"
         current = state.consents.get((tenant, signal.consent_evidence_id))
         if current and (current["customer_id"] != signal.customer_id or not current["granted"]):
             return "contact_consent_revoked"
+        return None
+
+    def _contact_limit_reason(
+        self, state: StoreState, tenant: str, signal: SourceSignal, now: datetime, assignment: SourceAssignment | None = None,
+    ) -> str | None:
         if self._sales_push_blocked(state, tenant, signal.customer_id, now)[0]:
             return "outreach_suppressed"
-        if signal.service_restricted or any(
-            case.tenant_id == tenant and case.customer_id == signal.customer_id and case.open
-            and case.category == "complaint"
-            for case in state.support_cases.values()
-        ):
+        complaints = [case for case in state.support_cases.values()
+                      if case.tenant_id == tenant and case.customer_id == signal.customer_id and case.category == "complaint"]
+        if signal.service_restricted or any(case.open for case in complaints):
             return "service_restricted"
+        # A solved complaint does not revive the sale. The customer has to say the need is still there.
+        said_at = signal.said_at
+        if assignment and assignment.need_confirmed_at:
+            said_at = max(said_at, assignment.need_confirmed_at)
+        if any(case.resolved_at and case.resolved_at > said_at for case in complaints):
+            return "need_reconfirmation_required"
+        return None
+
+    def _outreach_exclusion(
+        self, state: StoreState, tenant: str, signal: SourceSignal, now: datetime, assignment: SourceAssignment | None = None,
+    ) -> str | None:
+        if signal.source == "S06":
+            return "annual_review_unclassified"
+        reason = (self._contact_basis_reason(state, tenant, signal)
+                  or self._contact_limit_reason(state, tenant, signal, now, assignment))
+        if reason:
+            return reason
         if not signal.eligible:
             return "not_suitable"
-        if signal.source in {"S03", "S04"}:
+        if signal.source in UPGRADE_SOURCES:
             if not self._upgrade_suitability(state, tenant, signal.customer_id, "upgrade")[0]:
                 return "not_suitable"
             if self.source_inputs and not self.source_inputs.current_service_active(tenant, signal, now):
                 return "prior_service_inactive"
+        if signal.source == "S05" and assignment and self.source_inputs:
+            facts = self.source_inputs.renewal(tenant, signal.current_contract_id, signal.current_entitlement_id, now)
+            if facts and not same_day(assignment.service_ends_at, facts.ends_at):
+                return "contract_dates_conflict"
+            rule = state.source_rules.get((tenant, "S05", assignment.rule_number))
+            if (assignment.corrections and rule and rule.settings.renewal_window_days
+                    and assignment.service_ends_at > now + timedelta(days=rule.settings.renewal_window_days)):
+                return "outside_renewal_window"
+            if facts and facts.payment == "unknown":
+                return "payment_result_unknown"
         return None
+
+    def _has_contact_basis(self, state: StoreState, tenant: str, customer_id: str, kind: str, service_code: str) -> bool:
+        """Whether sales may start contacting this customer about this service.
+
+        A consent, a usable source event or a request for the same service counts. An event
+        that shows no consent is a known refusal to be called, so an existing service
+        relationship does not replace it. A renewal always rests on its own contract.
+        """
+        contracted = any(row.tenant_id == tenant and row.customer_id == customer_id and row.terminated_at is None
+                         for row in state.contracts.values())
+        if kind in {"renewal", "retention"} and contracted:
+            return True
+        if any(key[0] == tenant and row["customer_id"] == customer_id and row["purpose"] == "marketing" and row["granted"]
+               for key, row in state.consents.items()):
+            return True
+        refused = False
+        for (owner, _), row in state.source_decisions.items():
+            signal = row.signal
+            if owner != tenant or signal.customer_id != customer_id or signal.source == "S06":
+                continue
+            case = state.source_assignments.get((tenant, row.opportunity_id)) if row.opportunity_id else None
+            usable = self._contact_basis_reason(state, tenant, signal) is None and not (case and case.withdrawn_at)
+            if signal.consent_purpose == "requested_contact":
+                usable = usable and bool(row.offer) and row.offer.service_code == service_code
+            elif signal.consent_purpose == "renewal_contact":
+                usable = usable and kind in {"renewal", "retention"}
+            elif not usable:
+                refused = True
+            if usable:
+                return True
+        if refused:
+            return False
+        return (any(row.tenant_id == tenant and row.customer_id == customer_id for row in state.applications.values())
+                or any(row.tenant_id == tenant and row.customer_id == customer_id for row in state.contracts.values())
+                or (tenant, customer_id) in state.ownership)
 
     def _require_outreach(self, state: StoreState, opportunity: Opportunity, now: datetime) -> None:
         assignment = state.source_assignments.get((opportunity.tenant_id, opportunity.id))
         if not assignment:
+            if opportunity.status in OPPORTUNITY_OPEN_STATES and not self._has_contact_basis(
+                    state, opportunity.tenant_id, opportunity.customer_id, opportunity.kind, opportunity.target_service_code):
+                raise ConflictError("no usable contact basis is on file for this customer", code="contact_consent_required")
             return
         if opportunity.status not in OPPORTUNITY_OPEN_STATES:
             raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
-        reason = self._outreach_exclusion(state, opportunity.tenant_id, assignment.signal, now)
+        reason = self._outreach_exclusion(state, opportunity.tenant_id, assignment.signal, now, assignment)
         if reason:
             raise ConflictError("sales outreach is blocked", code=reason)
 

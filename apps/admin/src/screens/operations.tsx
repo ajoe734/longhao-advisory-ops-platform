@@ -76,22 +76,25 @@ export function WorklistScreen({ fetcher, identity, search }: ScreenProps) {
     <ActionError error={error} /><SalesWorkbench state={state} currentActorId={identity?.actor_id ?? ""} onReload={reload} onAssign={assign} /></>;
 }
 
-export function OpportunityScreen({ path, template, fetcher }: ScreenProps) {
+export function OpportunityScreen({ path, template, fetcher, identity }: ScreenProps) {
   const id = routeParam(path, template);
   if (!id) return <IdLookup label="業務機會 ID" base="/crm/opportunities" hint="也可以從業務機會中心開啟。" />;
-  return <OpportunityRoute id={id} fetcher={fetcher} />;
+  return <OpportunityRoute id={id} fetcher={fetcher} identity={identity} />;
 }
 
-function OpportunityRoute({ id, fetcher }: { id: string; fetcher: typeof fetch }) {
+function OpportunityRoute({ id, fetcher, identity }: { id: string } & Pick<ScreenProps, "fetcher" | "identity">) {
   const path = `/crm/opportunities/${encodeURIComponent(id)}/source-case`;
-  const { result, reload } = useSourceQuery<SourceCase>(fetcher, path);
+  const { result, reload, replace } = useSourceQuery<SourceCase>(fetcher, path);
   if (result.state === "loading") return <p role="status">載入業務機會中…</p>;
   if (result.state === "error") {
     if (result.error instanceof M10ApiError && result.error.problem.status === 404) return <OpportunityForms id={id} fetcher={fetcher} />;
-    return <SourceError error={result.error} reload={reload} />;
+    if (!result.previous) return <SourceError error={result.error} reload={reload} />;
   }
-  return <><SourceCasePanel entry={result.data} fetcher={fetcher} reload={reload} />
-    <OpportunityForms id={id} fetcher={fetcher} source={result.data} refreshSource={reload} /></>;
+  const entry = result.state === "ready" ? result.data : result.previous!;
+  return <>{result.state === "error" && <SourceError error={result.error} reload={reload} />}
+    <SourceCasePanel key={id} entry={entry} fetcher={fetcher} replace={replace}
+      mayOpen={(owner) => owner === identity?.actor_id || Boolean(identity?.roles.includes("sales_supervisor"))} />
+    <OpportunityForms id={id} fetcher={fetcher} source={entry} refreshSource={reload} /></>;
 }
 
 function OpportunityForms({ id, fetcher, source, refreshSource }: {
@@ -134,7 +137,7 @@ export function FunnelScreen(props: ScreenProps) {
   return <SalesFunnel {...props} />;
 }
 
-function SalesFunnel({ fetcher, identity }: ScreenProps) {
+function SalesFunnel({ fetcher, identity, search }: ScreenProps) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [state, reload] = useViewState<M10View<FunnelMetrics>>(
     () => api.getFunnelMetrics().then((value) => ({ kind: "ready" as const, value })).catch((failure) => m10Failed<FunnelMetrics>(failure)),
@@ -142,7 +145,7 @@ function SalesFunnel({ fetcher, identity }: ScreenProps) {
   );
   const canDrill = Boolean(identity?.roles.includes("sales_supervisor"));
   const showSource = canDrill || identity?.roles.includes("marketing");
-  return <><AnalyticsWorkbench fetcher={fetcher} />{showSource && <SourcePerformance fetcher={fetcher} canDrill={canDrill} />}
+  return <><AnalyticsWorkbench fetcher={fetcher} />{showSource && <SourcePerformance fetcher={fetcher} canDrill={canDrill} search={search} />}
     <FunnelDashboard state={state} onReload={reload} /></>;
 }
 

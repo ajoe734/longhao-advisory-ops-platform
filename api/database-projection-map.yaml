@@ -269,6 +269,9 @@ resources:
       revision: source_rule_version.version
       settings: source_rule_version.settings
       simulation: source_rule_version.simulation
+      data_fields: source_rule_version.data_fields
+      sample_review: source_rule_version.sample_review
+      return_reason: source_rule_version.return_reason
       maker_id: source_rule_version.maker_id
       checker_id: source_rule_version.checker_id
     invariant: >-
@@ -283,11 +286,16 @@ resources:
       rule_number: source_decision.rule_number
       decision_reason: source_decision.decision_reason
       opportunity_id: source_decision.opportunity_id
+      linked_opportunity_id: source_decision.linked_opportunity_id
+      prior_opportunity: source_decision.prior_opportunity_id加該機會的結束原因與結束時間
+      checks: source_decision.checks
+      history: source_decision.history
       owner_id: source_assignment.owner_actor_id
       mature_at: source_assignment.assigned_at加source_assignment.maturity_days
     invariant: >-
       `(tenant_id, source_code, source_event_id)` 唯一；同一來源事件重播只回原決策，不能新建
-      opportunity。固定方案、分派、成熟期與客群分層是評估時快照；維護人、促成人及獎金受領人各自由 M11/M10/M12 保存。
+      opportunity。等待資料、契約、付款或容量的事件以原快照重評，前次結果保留在 history。
+      固定方案、分派、成熟期與客群分層是評估時快照；維護人、促成人及獎金受領人各自由 M11/M10/M12 保存。
   SalesActivity:
     owner: M10
     authority: [crm.activity]

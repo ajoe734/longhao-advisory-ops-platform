@@ -1713,7 +1713,7 @@
     "operation_id": "change_crm_source_rule",
     "request": "CrmSourceRuleCommand",
     "response": "CrmSourceRule",
-    "summary": "建立草稿、模擬、退回及獨立核准來源版本",
+    "summary": "建立與修改草稿、試算、抽樣送覆核、退回及獨立核准來源版本",
     "roles": [
       "sales_supervisor"
     ],
@@ -1779,9 +1779,10 @@
     "operation_id": "change_crm_source_case",
     "request": "CrmSourceCaseCommand",
     "response": "CrmSourceCase",
-    "summary": "記錄固定方案、聯絡結果或結束本次商機",
+    "summary": "記錄聯絡結果、送需求評估、提出固定方案、結束本次機會或更正分類",
     "roles": [
-      "sales"
+      "sales",
+      "sales_supervisor"
     ],
     "auth": "staff",
     "status": 200,

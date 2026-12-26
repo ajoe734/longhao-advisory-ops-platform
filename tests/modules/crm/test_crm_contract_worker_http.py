@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import pytest
 
-from envelope import make_envelope
+from envelope import make_envelope, on_file
 
 from modules.crm.domain import (
     ConflictError,
@@ -43,7 +43,7 @@ def _iso(value: datetime) -> str:
 
 def test_idempotency_key_replay_returns_identical_response(service, actors):
     body = {
-        "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+        "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
         "reason_code": "renewal_due", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
     }
     first = service.create_opportunity(actors.sales(), body, idempotency_key="contract-replay-00000001")
@@ -55,7 +55,7 @@ def test_idempotency_key_replay_returns_identical_response(service, actors):
 
 def test_idempotency_key_reused_with_different_payload_conflicts(service, actors):
     body_a = {
-        "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+        "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
         "reason_code": "renewal_due", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
     }
     body_b = {**body_a, "service_code": "advisory-pro"}
@@ -68,7 +68,7 @@ def test_idempotency_key_reused_with_different_payload_conflicts(service, actors
 def test_missing_if_match_is_428(service, actors):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "renewal_due", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="contract-428-00000001",
     )
@@ -83,7 +83,7 @@ def test_missing_if_match_is_428(service, actors):
 def test_stale_if_match_is_412(service, actors):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "renewal_due", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="contract-412-00000001",
     )
@@ -160,7 +160,7 @@ def test_http_controller_maps_domain_error_to_problem_json(service, actors):
 
 def test_http_controller_echoes_idempotency_replayed_header(service, actors):
     controller = M10Controller(service)
-    body = {"customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic", "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5))}
+    body = {"customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic", "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5))}
     headers = {"idempotency-key": "http-replay-000000001"}
     first = controller.handle("create_opportunity", actors.sales(), body=body, headers=headers)
     second = controller.handle("create_opportunity", actors.sales(), body=body, headers=headers)
@@ -264,7 +264,7 @@ def test_consumer_applies_every_officially_registered_m10_subscribed_event(consu
 def test_outbox_publisher_resolves_unknown_result_via_lookup(repository, service, actors):
     service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="outbox-unknown-00000001",
     )
@@ -292,7 +292,7 @@ def test_outbox_publisher_resolves_unknown_result_via_lookup(repository, service
 def test_refund_confirmed_reverses_an_approved_conversion(consumer, service, actors, evidence):
     opp = service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="refund-opp-00000001",
     )
@@ -362,7 +362,7 @@ def test_refund_confirmed_for_unknown_contract_is_a_no_op(consumer, actors):
 def test_outbox_publisher_dead_letters_after_max_attempts(repository, service, actors):
     service.create_opportunity(
         actors.sales(), {
-            "customer_id": _uuid(), "type": "renewal", "service_code": "advisory-basic",
+            "customer_id": on_file(service, actors), "type": "renewal", "service_code": "advisory-basic",
             "reason_code": "x", "owner_id": actors.sales_id, "due_at": _iso(_now() + timedelta(days=5)),
         }, idempotency_key="outbox-deadletter-00000001",
     )
@@ -431,7 +431,7 @@ def test_converted_opportunity_completes_its_follow_up_item(service, actors, evi
 
     customer_id = str(uuid4())
     opportunity = service.create_opportunity(actors.sales(), {
-        "customer_id": customer_id, "type": "new_subscription", "service_code": "advisory-basic",
+        "customer_id": on_file(service, actors, customer_id), "type": "new_subscription", "service_code": "advisory-basic",
         "reason_code": "signup_followup", "owner_id": actors.sales_id, "due_at": at(timedelta(days=5)),
     }, idempotency_key=f"conv-item-opp-{uuid4()}").data
     notes, reply, causality = str(uuid4()), str(uuid4()), str(uuid4())
