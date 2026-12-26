@@ -261,6 +261,7 @@ def declined_failed_evidence_snapshot(
 
 
 FAILED_EVIDENCE_CI_STATUSES = frozenset({"queued", "running", "success", "failure", "merge_conflict", "closed"})
+FAILED_EVIDENCE_SYSTEM_BLOCK_SOURCES = frozenset({"worker_result_recovery", "reviewer_worker"})
 
 
 def _is_trimmed_non_empty(value: Any) -> bool:
@@ -430,6 +431,29 @@ def invalidated_failed_evidence_snapshot(
         if not _is_trimmed_non_empty(obs_head_sha) or obs_head_sha == request["candidate_sha"]:
             return None
         snapshot["observed_head_sha"] = obs_head_sha
+    if any(key in request for key in ("system_block_source", "system_block_run_id")):
+        block_source = request.get("system_block_source")
+        block_run_id = request.get("system_block_run_id")
+        if (
+            task.get("status") != "blocked"
+            or block_source not in FAILED_EVIDENCE_SYSTEM_BLOCK_SOURCES
+            or not _is_trimmed_non_empty(block_run_id)
+        ):
+            return None
+        receipts = task.get("worker_outcomes")
+        receipt = receipts.get(block_run_id) if isinstance(receipts, Mapping) else None
+        if (
+            not isinstance(receipt, Mapping)
+            or receipt.get("command") != "system-block"
+            or receipt.get("outcome") != "blocked"
+            or receipt.get("role") != "reviewer"
+            or receipt.get("agent") != request["reviewer"]
+            or receipt.get("candidate_sha") != request["candidate_sha"]
+            or receipt.get("candidate_generation") != request["candidate_generation"]
+        ):
+            return None
+        snapshot["system_block_source"] = block_source
+        snapshot["system_block_run_id"] = block_run_id
     return snapshot
 
 

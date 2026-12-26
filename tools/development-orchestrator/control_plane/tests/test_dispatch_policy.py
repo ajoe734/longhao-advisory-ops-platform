@@ -377,6 +377,130 @@ class FailedEvidencePolicyTests(FailedEvidenceBoard, unittest.TestCase):
         }
         self.assertIsNone(resolve_dispatch_target(malformed, {"TOOL": malformed}, ReadyDispatchPolicy()))
 
+    def test_invalidated_system_block_provenance_validation_and_fail_closed(self) -> None:
+        self.request()
+        base_task = self.task()
+        base_req = {
+            **base_task["acceptance_review_request"],
+            "state": "invalidated",
+            "previous_state": "declined",
+            "resolved_by": "Codex2",
+            "resolved_at": "2026-12-26T12:00:00Z",
+            "resolution": "Product defect confirmed.",
+            "requested_at": "2026-12-26T11:00:00Z",
+            "invalidated_at": "2026-12-26T13:00:00Z",
+            "invalidated_by": "Supervisor",
+            "invalidated_reason": "ci_observation_changed",
+            "observation_seq": 2,
+            "observed_ci_status": "running",
+            "observed_ci_sha": self.sha,
+            "observed_ci_run_url": base_task["ci_run_url"],
+            "observed_pr_url": base_task["pr_url"],
+            "observed_handoff_current": True,
+        }
+        valid_receipt = {
+            "command": "system-block",
+            "outcome": "blocked",
+            "role": "reviewer",
+            "agent": "Codex2",
+            "candidate_sha": self.sha,
+            "candidate_generation": base_task["candidate_generation"],
+        }
+
+        for source in ("worker_result_recovery", "reviewer_worker"):
+            with self.subTest(source=source):
+                req = {**base_req, "system_block_source": source, "system_block_run_id": "r2"}
+                task = {
+                    **base_task,
+                    "status": "blocked",
+                    "waiting_for": "Codex2",
+                    "ci_status": "running",
+                    "acceptance_review_request": req,
+                    "worker_outcomes": {"r2": dict(valid_receipt)},
+                }
+                snap = dispatch_policy.invalidated_failed_evidence_snapshot(task, allowed_statuses=("blocked",))
+                self.assertIsNotNone(snap)
+                self.assertEqual(snap["system_block_source"], source)
+                self.assertEqual(snap["system_block_run_id"], "r2")
+                self.assertEqual(
+                    dispatch_policy.failed_evidence_continuation_snapshot(task, allowed_statuses=("blocked",)),
+                    snap,
+                )
+                self.assertIsNone(dispatch_policy.invalidated_failed_evidence_snapshot(task))
+
+        # candidate_head_changed with system-block provenance remains verifiable
+        head_req = {
+            **base_req,
+            "invalidated_reason": "candidate_head_changed",
+            "observed_head_sha": self.product,
+            "system_block_source": "worker_result_recovery",
+            "system_block_run_id": "r2",
+        }
+        for key in (
+            "observed_ci_status", "observed_ci_sha", "observed_ci_run_url",
+            "observed_pr_url", "observed_handoff_current",
+        ):
+            head_req.pop(key, None)
+        head_task = {
+            **base_task,
+            "status": "blocked",
+            "waiting_for": "Codex2",
+            "candidate_sha": None,
+            "candidate_branch": None,
+            "candidate_review_handoff": None,
+            "ci_status": None,
+            "ci_sha": None,
+            "ci_run_url": None,
+            "pr_url": None,
+            "acceptance_review_request": head_req,
+            "worker_outcomes": {"r2": dict(valid_receipt)},
+        }
+        head_snap = dispatch_policy.invalidated_failed_evidence_snapshot(head_task, allowed_statuses=("blocked",))
+        self.assertIsNotNone(head_snap)
+        self.assertEqual(head_snap["system_block_source"], "worker_result_recovery")
+        self.assertEqual(head_snap["system_block_run_id"], "r2")
+
+        # Negative fail-closed checks
+        valid_req = {
+            **base_req,
+            "system_block_source": "worker_result_recovery",
+            "system_block_run_id": "r2",
+        }
+        valid_task = {
+            **base_task,
+            "status": "blocked",
+            "waiting_for": "Codex2",
+            "ci_status": "running",
+            "acceptance_review_request": valid_req,
+            "worker_outcomes": {"r2": dict(valid_receipt)},
+        }
+        for bad_task in (
+            {"waiting_for": None},
+            {"waiting_for": "Claude"},
+            {"status": "in_progress", "waiting_for": None},
+            {"worker_outcomes": {}},
+            {"worker_outcomes": None},
+            {"acceptance_review_request": {**valid_req, "system_block_source": "unknown"}},
+            {"acceptance_review_request": {k: v for k, v in valid_req.items() if k != "system_block_source"}},
+            {"acceptance_review_request": {k: v for k, v in valid_req.items() if k != "system_block_run_id"}},
+            {"acceptance_review_request": {**valid_req, "system_block_run_id": " r2 "}},
+            *({"worker_outcomes": {"r2": {**valid_receipt, k: v}}} for k, v in (
+                ("command", "blocker"),
+                ("outcome", "progress"),
+                ("role", "owner"),
+                ("agent", "Codex"),
+                ("candidate_sha", self.product),
+                ("candidate_generation", "stale-gen"),
+            )),
+            *({k: True} for k in dispatch_policy.FAILED_EVIDENCE_HOLD_FIELDS),
+        ):
+            with self.subTest(bad_task=bad_task):
+                self.assertIsNone(
+                    dispatch_policy.invalidated_failed_evidence_snapshot(
+                        {**valid_task, **bad_task}, allowed_statuses=("blocked",),
+                    )
+                )
+
 
 class CandidateDispatchPolicyTest(unittest.TestCase):
     def setUp(self) -> None:

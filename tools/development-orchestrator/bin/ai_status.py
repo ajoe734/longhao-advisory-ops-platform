@@ -43,6 +43,7 @@ from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
     FAILED_EVIDENCE_CI_STATUSES,
     FAILED_EVIDENCE_DISPATCH_PREFIX,
+    FAILED_EVIDENCE_HOLD_FIELDS,
     declined_failed_evidence_snapshot,
     development_receipt,
     dependencies_satisfied,
@@ -2153,6 +2154,8 @@ def _settle_failed_evidence_request(
             "observed_ci_run_url",
             "observed_pr_url",
             "observed_handoff_current",
+            "system_block_source",
+            "system_block_run_id",
         ):
             if key in resolved_request:
                 settlement[f"settled_{key}"] = resolved_request[key]
@@ -2238,6 +2241,7 @@ def _validate_failed_evidence_continuation(
             f"TASK_HANDOFF_FROM ({handoff_from}) must match the failed_evidence ruling reviewer ({ruling_reviewer})"
         )
 
+    has_reviewer_wait_blocker = False
     for blocker in state.get("blockers", []) or []:
         if not isinstance(blocker, dict) or blocker.get("task_id") != task_id or blocker.get("status") != "open":
             continue
@@ -2245,8 +2249,18 @@ def _validate_failed_evidence_continuation(
             canonical_agent_name(blocker.get("owner")),
             canonical_agent_name(blocker.get("waiting_for")),
         ) == (old_owner, old_reviewer):
+            has_reviewer_wait_blocker = True
             continue
         raise SystemExit(f"{task_id} has an open blocker; cannot continue engineering handoff")
+
+    if (
+        task.get("status") == "blocked"
+        and not has_reviewer_wait_blocker
+        and not expected_snapshot.get("system_block_run_id")
+    ):
+        raise SystemExit(
+            f"{task_id} has no verifiable reviewer wait blocker or system-block provenance"
+        )
 
     _guard_runtime_continuation_holds(task_id)
 
@@ -2758,6 +2772,20 @@ def _sync_history_observation_seq(task: dict[str, Any], request_id: Any, seq: in
             history[-1]["observation_seq"] = max(prev_int, seq)
 
 
+def _has_unrelated_open_blocker(
+    state: dict[str, Any], task_id: str, *, owner: str, reviewer: str
+) -> bool:
+    for blocker in state.get("blockers", []) or []:
+        if not isinstance(blocker, dict) or blocker.get("task_id") != task_id or blocker.get("status") != "open":
+            continue
+        if (
+            canonical_agent_name(blocker.get("owner")),
+            canonical_agent_name(blocker.get("waiting_for")),
+        ) != (owner, reviewer):
+            return True
+    return False
+
+
 def _build_invalidated_failed_evidence_request(
     entry: dict[str, Any],
     *,
@@ -2771,6 +2799,8 @@ def _build_invalidated_failed_evidence_request(
     observed_ci_run_url: Any = None,
     observed_pr_url: Any = None,
     observed_handoff_current: bool | None = None,
+    system_block_source: str | None = None,
+    system_block_run_id: str | None = None,
 ) -> dict[str, Any]:
     built = deepcopy(entry)
     for obs_key in (
@@ -2780,6 +2810,8 @@ def _build_invalidated_failed_evidence_request(
         "observed_ci_run_url",
         "observed_pr_url",
         "observed_handoff_current",
+        "system_block_source",
+        "system_block_run_id",
     ):
         built.pop(obs_key, None)
     built.update({
@@ -2800,6 +2832,9 @@ def _build_invalidated_failed_evidence_request(
             "observed_pr_url": observed_pr_url,
             "observed_handoff_current": observed_handoff_current,
         })
+    if system_block_source and system_block_run_id:
+        built["system_block_source"] = system_block_source
+        built["system_block_run_id"] = system_block_run_id
     return built
 
 
@@ -3121,15 +3156,54 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     _guard_failed_evidence_review(task)
     timestamp = iso_now()
+    previous_status = str(task.get("status") or "").lower()
+    actor = current_actor("Supervisor")
+    owner = canonical_agent_name(task.get("owner"))
+    reviewer = canonical_agent_name(task.get("reviewer"))
+    run_id = os.environ.get("ORCH_RUN_ID", "").strip()
+    dispatch_role = os.environ.get("ORCH_DISPATCH_ROLE", "").strip()
+    dispatch_agent = canonical_agent_name(os.environ.get("ORCH_DISPATCH_AGENT"))
+    dispatch_task_id = os.environ.get("ORCH_DISPATCH_TASK_ID", "").strip()
+    dispatch_sha = os.environ.get("ORCH_DISPATCH_CANDIDATE_SHA", "").strip()
+    dispatch_gen = os.environ.get("ORCH_DISPATCH_CANDIDATE_GENERATION", "").strip()
+    producer = os.environ.get("AI_STATUS_PRODUCER", "").strip()
+    is_reviewer_worker_block = (
+        previous_status == "review"
+        and not task.get("waiting_for")
+        and not any(task.get(k) for k in FAILED_EVIDENCE_HOLD_FIELDS)
+        and bool(reviewer)
+        and reviewer != owner
+        and not _has_unrelated_open_blocker(state, task_id, owner=owner, reviewer=reviewer)
+        and bool(run_id)
+        and dispatch_role == "reviewer"
+        and dispatch_agent == reviewer
+        and dispatch_task_id == task_id
+        and bool(dispatch_sha)
+        and dispatch_sha == str(task.get("candidate_sha") or "")
+        and bool(dispatch_gen)
+        and dispatch_gen == str(task.get("candidate_generation") or "")
+        and (
+            (actor == "Supervisor" and producer == "worker_result_recovery")
+            or actor == reviewer
+        )
+    )
+    system_block_source: str | None = None
+    system_block_run_id: str | None = None
     if task.get("acceptance_review_request") is None:
         unsettled = unsettled_failed_evidence_history_entry(task)
         if unsettled is not None and task.get("ci_status") in FAILED_EVIDENCE_CI_STATUSES:
+            system_block_source = (
+                "worker_result_recovery"
+                if (actor == "Supervisor" and producer == "worker_result_recovery")
+                else "reviewer_worker"
+            ) if is_reviewer_worker_block else None
+            system_block_run_id = run_id if is_reviewer_worker_block else None
             next_seq = _next_observation_seq(unsettled)
             unsettled["observation_seq"] = next_seq
             task["acceptance_review_request"] = _build_invalidated_failed_evidence_request(
                 unsettled,
                 timestamp=timestamp,
-                actor=current_actor("Supervisor"),
+                actor="Supervisor" if is_reviewer_worker_block else actor,
                 reason="ci_observation_changed",
                 observation_seq=next_seq,
                 observed_ci_status=task.get("ci_status"),
@@ -3137,7 +3211,11 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
                 observed_ci_run_url=task.get("ci_run_url"),
                 observed_pr_url=task.get("pr_url"),
                 observed_handoff_current=candidate_review_handoff_is_current(task),
+                system_block_source=system_block_source,
+                system_block_run_id=system_block_run_id,
             )
+            if is_reviewer_worker_block:
+                task["waiting_for"] = reviewer
     task["status"] = "blocked"
     task["next"] = message
     task["last_update"] = timestamp
@@ -3147,15 +3225,20 @@ def command_system_block(state: dict[str, Any], args: list[str]) -> None:
         if evidence_ref not in refs:
             refs.append(evidence_ref)
         task["evidence_refs"] = refs
-    append_log(
-        {
-            "ts": timestamp,
-            "agent": current_actor("Supervisor"),
-            "type": "system_block",
-            "task_id": task_id,
-            "message": message,
-        }
-    )
+    log_entry: dict[str, Any] = {
+        "ts": timestamp,
+        "agent": actor,
+        "type": "system_block",
+        "task_id": task_id,
+        "message": message,
+    }
+    if system_block_source and system_block_run_id:
+        log_entry.update({
+            "waiting_for": reviewer,
+            "system_block_source": system_block_source,
+            "system_block_run_id": system_block_run_id,
+        })
+    append_log(log_entry)
 
 
 def command_done(state: dict[str, Any], args: list[str]) -> None:

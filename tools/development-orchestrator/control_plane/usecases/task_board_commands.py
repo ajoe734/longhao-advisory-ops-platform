@@ -109,6 +109,15 @@ class TaskBoardCommandExecutor:
                 raise SystemExit("Only a reviewer dispatch can decline acceptance review")
             if acceptance_review_reopen and role != "reviewer":
                 raise SystemExit("Only a reviewer dispatch can reopen acceptance review")
+        if command == "system-block":
+            actor_env = os.environ.get("AI_NAME", "")
+            producer_env = os.environ.get("AI_STATUS_PRODUCER", "")
+            if actor_env != agent and not (
+                actor_env == "Supervisor" and producer_env == "worker_result_recovery"
+            ):
+                raise SystemExit(
+                    "System block actor must match the dispatched agent or Supervisor worker recovery"
+                )
         if role == "reviewer":
             for key in ("candidate_sha", "candidate_generation"):
                 if str(task.get(key) or "") != os.environ.get(f"ORCH_DISPATCH_{key.upper()}", ""):
@@ -143,9 +152,19 @@ class TaskBoardCommandExecutor:
         # A long external wait must not evict the only same-generation
         # approval needed to verify an integrated development dependency.
         if len(receipts) > 32:
-            keep = current_approval_id(task) if task.get("status") == "acceptance" else None
+            keep_ids: set[str] = set()
+            if task.get("status") == "acceptance":
+                approval_id = current_approval_id(task)
+                if approval_id:
+                    keep_ids.add(approval_id)
+            req = task.get("acceptance_review_request")
+            if isinstance(req, dict) and req.get("system_block_run_id"):
+                keep_ids.add(str(req["system_block_run_id"]))
             while len(receipts) > 32:
-                receipts.pop(next(key for key in receipts if key != keep))
+                evict = next((key for key in receipts if key not in keep_ids), None)
+                if evict is None:
+                    break
+                receipts.pop(evict)
 
 
 _MODULE_CACHE: dict[tuple[str, str], ModuleType] = {}

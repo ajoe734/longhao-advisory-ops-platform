@@ -1377,13 +1377,85 @@ class CandidateLifecycleTest(unittest.TestCase):
         self.assertEqual(task["acceptance_review_history"][0]["settled_via"], "reopen")
         self.assertEqual(task["acceptance_review_history"][0]["next_candidate_generation"], task["candidate_generation"])
 
-        # system-block restores invalidated marker onto blocked task
+        # Non-worker system-block restores invalidated marker WITHOUT waiting_for and cannot resume
         state, task = restored_task()
-        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor"}, clear=True):
+        with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "ORCH_STATE_FILE": "", "ORCH_APPROVAL_QUEUE_FILE": ""}, clear=True):
             ai_status.command_system_block(state, ["TASK-001", "System block"])
         self.assertEqual(task["status"], "blocked")
+        self.assertIsNone(task.get("waiting_for"))
         self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
         self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
+        self.assertNotIn("system_block_run_id", task["acceptance_review_request"])
+        self.assertIsNone(ai_status.failed_evidence_continuation_snapshot(task, allowed_statuses=("blocked",)))
+
+        # Reviewer worker-recovery system-block binds waiting_for + provenance and allows bound resume-blocked
+        state, task = restored_task()
+        old_gen = task["candidate_generation"]
+        rec_env = {
+            "AI_NAME": "Supervisor",
+            "AI_STATUS_PRODUCER": "worker_result_recovery",
+            "ORCH_STATE_FILE": "",
+            "ORCH_APPROVAL_QUEUE_FILE": "",
+            "ORCH_RUN_ID": "r-rec",
+            "ORCH_DISPATCH_ROLE": "reviewer",
+            "ORCH_DISPATCH_AGENT": "Claude",
+            "ORCH_DISPATCH_TASK_ID": "TASK-001",
+            "ORCH_DISPATCH_CANDIDATE_SHA": "a" * 40,
+            "ORCH_DISPATCH_CANDIDATE_GENERATION": old_gen,
+        }
+        with mock.patch.dict(os.environ, rec_env, clear=True):
+            ai_status.command_system_block(state, ["TASK-001", "Policy hold"])
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["waiting_for"], "Claude")
+        self.assertEqual(task["acceptance_review_request"]["system_block_source"], "worker_result_recovery")
+        self.assertEqual(task["acceptance_review_request"]["system_block_run_id"], "r-rec")
+        # Without matching worker_outcomes receipt, snapshot fails closed
+        self.assertIsNone(ai_status.failed_evidence_continuation_snapshot(task, allowed_statuses=("blocked",)))
+        task["worker_outcomes"] = {
+            "r-rec": {
+                "command": "system-block",
+                "outcome": "blocked",
+                "role": "reviewer",
+                "agent": "Claude",
+                "candidate_sha": "a" * 40,
+                "candidate_generation": old_gen,
+            }
+        }
+        inv_snap = ai_status.failed_evidence_continuation_snapshot(task, allowed_statuses=("blocked",))
+        self.assertIsNotNone(inv_snap)
+        cont_env = {
+            "AI_NAME": "Supervisor",
+            "ORCH_STATE_FILE": "",
+            "ORCH_APPROVAL_QUEUE_FILE": "",
+            "TASK_EXPECTED_OWNER": "Codex",
+            "TASK_EXPECTED_REVIEWER": "Claude",
+            "TASK_HANDOFF_FROM": "Claude",
+            "TASK_HANDOFF_TO": "Codex",
+            "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(inv_snap),
+        }
+        with mock.patch.dict(os.environ, cont_env, clear=True):
+            ai_status.command_resume_blocked(state, ["TASK-001", "in_progress", "Hold resolved"])
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("waiting_for", task)
+        self.assertNotEqual(task["candidate_generation"], old_gen)
+        self.assertEqual(task["acceptance_review_history"][0]["settled_system_block_run_id"], "r-rec")
+
+        # Pre-existing waiting_for, hold, and unrelated open blocker are preserved and not stamped
+        for label, setup in (
+            ("waiting_for", lambda s, t: t.__setitem__("waiting_for", "Gemini")),
+            ("manual_hold", lambda s, t: t.__setitem__("manual_hold", True)),
+            ("unrelated_blocker", lambda s, t: s.__setitem__("blockers", [
+                {"task_id": "TASK-001", "owner": "Codex", "waiting_for": "Gemini", "status": "open"}
+            ])),
+        ):
+            with self.subTest(preserve=label):
+                state, task = restored_task()
+                setup(state, task)
+                with mock.patch.dict(os.environ, {**rec_env, "ORCH_DISPATCH_CANDIDATE_GENERATION": task["candidate_generation"]}, clear=True):
+                    ai_status.command_system_block(state, ["TASK-001", f"Hold {label}"])
+                self.assertEqual(task["status"], "blocked")
+                self.assertNotIn("system_block_run_id", task["acceptance_review_request"])
+                self.assertEqual(task.get("waiting_for"), "Gemini" if label == "waiting_for" else None)
 
     @mock.patch.object(ai_status, "append_log")
     def test_ordinary_ci_recovery_cycle_is_unaffected(self, _log: mock.Mock) -> None:

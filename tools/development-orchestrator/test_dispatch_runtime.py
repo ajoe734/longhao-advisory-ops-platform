@@ -1115,6 +1115,180 @@ class FailedEvidenceContinuationRuntimeTests(FailedEvidenceDispatchBoard, unitte
         self.assertEqual((self.events()[-1]["target_agent"], self.events()[-1]["reason"]),
                          ("codex", "owned_in_progress_dispatch"))
 
+    def test_restored_review_worker_system_block_resumes_only_via_bound_supervisor_handoff(self):
+        from control_plane.domain.dispatch_policy import failed_evidence_continuation_snapshot
+
+        req1, old_snap = self._decline_initial()
+        events_after_decline = list(self.events())
+        old_gen = self.task()["candidate_generation"]
+
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "running"})
+        self.assertEqual(self.task()["status"], "review")
+        self.dispatch_env("r2", evidence=False)
+        events_before_block = list(self.events())
+        self.assertTrue(supervisor.apply_worker_reported_block(
+            self.config, self.state["workers"]["r2"], {"blocker": "Review requires a policy decision"}
+        ))
+
+        # Before poll_workers retires r2, active lease must reject resume-blocked.
+        supervisor.save_runtime_state(self.config, self.state)
+        inv_snap = failed_evidence_continuation_snapshot(self.task(), allowed_statuses=("blocked",))
+        self.assertIsNotNone(inv_snap)
+        self.call("resume-blocked", "in_progress", "Blocked while r2 active", actor="Supervisor",
+                  reject=True, **self._continue_env(inv_snap))
+
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.restart()
+        task = self.task()
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["waiting_for"], "Codex2")
+        self.assertEqual(self.board().get("blockers") or [], [])
+        req = task["acceptance_review_request"]
+        self.assertEqual(req["state"], "invalidated")
+        self.assertEqual(req["observation_seq"], 2)
+        self.assertEqual(req["system_block_source"], "worker_result_recovery")
+        self.assertEqual(req["system_block_run_id"], "r2")
+
+        # Without explicit resume, replay/restart never dispatch.
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "running"})
+        self.restart()
+        self.assertIsNone(self.decision())
+        self.assertFalse(self.dispatch())
+        self.assertEqual(self.events(), events_before_block)
+
+        # Reject unbound resume, old declined snapshot, reassign, and owner/reviewer bypasses.
+        self.call("resume-blocked", "in_progress", "Unbound", actor="Supervisor", reject=True)
+        self.call("resume-blocked", "in_progress", "Old declined snap", actor="Supervisor",
+                  reject=True, **self._continue_env(old_snap))
+        self.call("reassign", "Codex", "Codex2", "Reassign while blocked", actor="Supervisor",
+                  reject=True, **self._continue_env(inv_snap))
+        self.call("start", "Bypass start", actor="Codex", reject=True)
+        self.call("handoff", "Codex2", "Bypass handoff", actor="Codex",
+                  CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH="codex/tool", reject=True)
+        self.call("reopen", "Bypass reopen", actor="Codex2", reject=True)
+
+        # Manual pause, pending approval, active lease, unrelated blocker, and manual_hold block resume.
+        self.state["dispatch_pauses"] = [{"task_id": "TOOL", "kind": "manual"}]
+        supervisor.save_runtime_state(self.config, self.state)
+        self.call("resume-blocked", "in_progress", "Paused", actor="Supervisor",
+                  reject=True, **self._continue_env(inv_snap))
+        self.state["dispatch_pauses"] = []
+        approvals = Path(self.config["paths"]["approval_queue"])
+        approvals.write_text(json.dumps({"pending": [{"task_id": "TOOL", "status": "pending"}]}))
+        supervisor.save_runtime_state(self.config, self.state)
+        self.call("resume-blocked", "in_progress", "Approval", actor="Supervisor",
+                  reject=True, **self._continue_env(inv_snap))
+        approvals.write_text("{}")
+        self.state["workers"]["lease"] = {"run_id": "lease", "task_id": "TOOL", "agent_id": "codex", "status": "running"}
+        supervisor.save_runtime_state(self.config, self.state)
+        self.call("resume-blocked", "in_progress", "Lease", actor="Supervisor",
+                  reject=True, **self._continue_env(inv_snap))
+        self.state["workers"].pop("lease", None)
+        supervisor.save_runtime_state(self.config, self.state)
+
+        before_board = self.board()
+        for mutate in (
+            lambda b: b["tasks"][0].__setitem__("manual_hold", True),
+            lambda b: b.__setitem__("blockers", [
+                {"task_id": "TOOL", "owner": "Codex", "waiting_for": "Claude", "status": "open"}
+            ]),
+        ):
+            mutated = json.loads(json.dumps(before_board))
+            mutate(mutated)
+            self.path.write_text(json.dumps(mutated))
+            self.call("resume-blocked", "in_progress", "Blocked by hold", actor="Supervisor",
+                      reject=True, **self._continue_env(inv_snap))
+        self.path.write_text(json.dumps(before_board))
+
+        # Explicit Supervisor resume-blocked settles history, rotates gen, and dispatches owner once.
+        self.call("resume-blocked", "in_progress", "Hold resolved; continue repair",
+                  actor="Supervisor", **self._continue_env(inv_snap))
+        after = self.task()
+        self.assertEqual(after["status"], "in_progress")
+        self.assertNotIn("waiting_for", after)
+        self.assertNotEqual(after["candidate_generation"], old_gen)
+        self.assertEqual(len(after["acceptance_review_history"]), 1)
+        self.assertEqual(after["acceptance_review_history"][0]["request_id"], req1["request_id"])
+        self.assertEqual(after["acceptance_review_history"][0]["settled_system_block_run_id"], "r2")
+        self.assertEqual(after["acceptance_review_history"][0]["settled_observation_seq"], 2)
+
+        # Replay of resume-blocked and reassign rejected.
+        self.call("resume-blocked", "in_progress", "Replay", actor="Supervisor",
+                  reject=True, **self._continue_env(inv_snap))
+        self.call("reassign", "Codex", "Codex2", "Replay reassign", actor="Supervisor",
+                  reject=True, **self._continue_env(inv_snap))
+
+        self.assertTrue(self.dispatch())
+        self.assertEqual(len(self.events()), len(events_before_block) + 1)
+        self.assertEqual((self.events()[-1]["target_agent"], self.events()[-1]["reason"]),
+                         ("codex", "owned_in_progress_dispatch"))
+        self.restart()
+        self.assertFalse(self.dispatch())
+
+        self.deliver.return_value.run_id = "r3"
+        self.assertTrue(self.process())
+        owner_env = {}
+        apply_worker_unit_env(owner_env, self.config, "r3", self.deliver.call_args.args[0].metadata)
+        self.git("commit", "--allow-empty", "-m", "Repair after policy hold", "-m", "LLM-Agent: Codex")
+        sha2 = self.git("rev-parse", "HEAD")
+        self.call("handoff", "Codex2", "Fresh candidate", actor="Codex",
+                  CANDIDATE_SHA=sha2, CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"], **owner_env)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        rev_env = self.dispatch_env("r4", evidence=False)
+        self.call("approve", "Old sha rejected", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **rev_env)
+        self.call("approve", "Fresh sha2 approved", actor="Codex2", REVIEWED_SHA=sha2, **rev_env)
+        self.assertEqual(self.task()["status"], "integrating")
+        self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+
+    def test_restored_review_system_block_negative_sources_and_manual_wait(self):
+        from control_plane.domain.dispatch_policy import failed_evidence_continuation_snapshot
+
+        # 1. Non-worker Supervisor system-block -> waiting_for=None, no dispatch, no continuation snapshot
+        self._decline_initial()
+        events_after_decline = list(self.events())
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "running"})
+        self.call("system-block", "Manual hold", actor="Supervisor")
+        task = self.task()
+        self.assertEqual(task["status"], "blocked")
+        self.assertIsNone(task.get("waiting_for"))
+        self.assertIsNone(failed_evidence_continuation_snapshot(task, allowed_statuses=("blocked",)))
+        self.assertFalse(self.dispatch())
+        self.assertEqual(self.events(), events_after_decline)
+        self.call("resume-blocked", "in_progress", "Cannot resume", actor="Supervisor", reject=True)
+
+        # 2. Stale/owner worker apply_worker_reported_block rejected, board unchanged
+        self.tearDown()
+        self.setUp()
+        self._decline_initial()
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "running"})
+        before = self.board()
+        stale_worker = {
+            "run_id": "stale-owner",
+            "task_id": "TOOL",
+            "request_snapshot": {"metadata": {
+                "dispatch_task_id": "TOOL",
+                "dispatch_role": "owner",
+                "dispatch_agent": "Codex",
+                "dispatch_candidate_sha": self.sha,
+                "dispatch_candidate_generation": "stale-gen",
+            }},
+        }
+        self.assertFalse(supervisor.apply_worker_reported_block(
+            self.config, stale_worker, {"blocker": "Stale owner block"}
+        ))
+        self.assertEqual(self.board(), before)
+
+        # 3. Pre-existing manual waiting_for is never overwritten by reviewer system-block
+        self.dispatch_env("r2", evidence=False)
+        manual = self.board()
+        manual["tasks"][0]["waiting_for"] = "Claude"
+        self.path.write_text(json.dumps(manual))
+        self.assertFalse(supervisor.apply_worker_reported_block(
+            self.config, self.state["workers"]["r2"], {"blocker": "Policy block on manual wait"}
+        ))
+        self.assertEqual(self.board(), manual)
+        self.assertFalse(self.dispatch())
+
 
 class ProcessQueueDispatchGuardTests(EvidenceOutputIsolation, unittest.TestCase):
     def setUp(self) -> None:
