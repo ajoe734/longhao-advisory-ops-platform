@@ -80,13 +80,16 @@ export function expectedRolesForNav(ucNum, navKey) {
   }
 }
 
+const NAV_ORDER = ["index", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10"];
+
 export function buildPrototypeCatalog(spec = COVERAGE) {
   const manual = spec.manual;
   const entries = {};
   const allIds = [];
   for (const [uc, row] of Object.entries(manual.use_cases)) {
     const ucNum = Number(uc.slice(3));
-    for (const [navKey, action] of Object.entries(manual.navigation_per_uc)) {
+    for (const navKey of NAV_ORDER) {
+      const action = manual.navigation_per_uc[navKey];
       const id = `${uc}.nav-${navKey}`;
       allIds.push(id);
       entries[id] = {
@@ -110,18 +113,27 @@ export function buildPrototypeCatalog(spec = COVERAGE) {
   };
 }
 
+const VALID_INDEX_FRAME_RE = /^00[\s｜|·\-–—]+索引(?:[\s｜|·\-–—]+[^\s<>][^<>]{0,59})?$/;
+const VALID_UC_STATE_FRAME_RE = /^(UC-(?:0[1-9]|1[0-9]|2[01]))[\s｜|·\-–—]+(入口|正常|例外|退回|恢復)(?:[\s｜|·\-–—]+[^\s<>][^<>]{0,59})?$/;
+
 function isIndexFrame(frame) {
-  return typeof frame === "string" && /\b00\b/.test(frame) && frame.includes(STATE_LABEL.index);
+  return typeof frame === "string" && VALID_INDEX_FRAME_RE.test(frame.trim());
 }
 
 function isUcStateFrame(frame, uc, stateKey) {
-  if (typeof frame !== "string" || !frame.trim()) return false;
-  return frame.includes(uc) && frame.includes(STATE_LABEL[stateKey]);
+  if (typeof frame !== "string") return false;
+  const m = VALID_UC_STATE_FRAME_RE.exec(frame.trim());
+  return Boolean(m && m[1] === uc && m[2] === STATE_LABEL[stateKey]);
+}
+
+function isAnyValidUcFrameFor(frame, uc) {
+  if (typeof frame !== "string") return false;
+  const m = VALID_UC_STATE_FRAME_RE.exec(frame.trim());
+  return Boolean(m && m[1] === uc);
 }
 
 function isAnyValidUcFrame(frame) {
-  if (typeof frame !== "string" || !frame.trim()) return false;
-  return /UC-(?:0[1-9]|1[0-9]|2[01])\b/.test(frame);
+  return typeof frame === "string" && VALID_UC_STATE_FRAME_RE.test(frame.trim());
 }
 
 function isAnyValidPrototypeFrame(frame) {
@@ -188,7 +200,7 @@ export function validateGraphTransition(entry, observedSource, observedDest) {
       break;
     case "09":
     case "10":
-      if (!src.includes(uc)) errors.push(`source frame must belong to ${uc}, got ${src}`);
+      if (!isAnyValidUcFrameFor(src, uc)) errors.push(`source frame must be valid ${uc} state frame, got ${src}`);
       if (!isAnyValidPrototypeFrame(dst)) errors.push(`destination frame must be valid prototype frame, got ${dst}`);
       if (dst === src) errors.push(`destination frame must differ from source frame (${src})`);
       break;
@@ -241,7 +253,9 @@ function makeNotRunItem(entry, reason, prerequisites) {
     prototype_version: null,
     node_id: null,
     observed_source_frame: null,
+    observed_source_node_id: null,
     observed_destination_frame: null,
+    observed_destination_node_id: null,
     screenshots: { before: null, after: null, failure: null, extra: [] },
     not_run_reason: reason,
     missing_prerequisites: prerequisites,
@@ -355,22 +369,35 @@ const PROBE_PAGE_EXPRESSION = `(() => {
     document.querySelector('[data-paywall="true"]')
     || /upgrade to pro|paywall|訂閱付費方案以繼續|requires a paid plan/i.test(bodyText)
   );
-  const version = (
+  const params = (() => {
+    try { return new URLSearchParams(location.search || ""); } catch { return null; }
+  })();
+  const domVersion = (
     document.documentElement?.dataset?.prototypeVersion
     || document.querySelector('meta[name="prototype-version"]')?.getAttribute("content")
     || null
   );
+  const urlVersion = params?.get("version-id") || null;
+  const version = domVersion || urlVersion || null;
   const currentFrame = (
     document.documentElement?.dataset?.currentFrame
     || document.querySelector('[data-current-frame]')?.getAttribute("data-current-frame")
     || null
   );
-  const currentNodeId = (
+  const domNodeId = (
     document.documentElement?.dataset?.currentNodeId
     || document.querySelector('[data-current-node-id]')?.getAttribute("data-current-node-id")
     || null
   );
-  return { href, title, authGate, captchaGate, paywallGate, version, currentFrame, currentNodeId };
+  const rawUrlNode = params?.get("node-id") || null;
+  const urlNodeId = rawUrlNode ? rawUrlNode.replace("-", ":") : null;
+  const currentNodeId = domNodeId || urlNodeId || null;
+  const observationSource = {
+    version: domVersion ? "dom" : (urlVersion ? "url_query" : "missing"),
+    frame: currentFrame ? "dom" : "missing",
+    node_id: domNodeId ? "dom" : (urlNodeId ? "url_query" : "missing"),
+  };
+  return { href, title, authGate, captchaGate, paywallGate, version, currentFrame, currentNodeId, observationSource };
 })()`;
 
 function buildLocateHotspotExpression(itemId) {
@@ -462,6 +489,7 @@ export async function runPrototypeSession(args, runtimeOverrides = {}) {
     scope,
     prototype_file_key: EXPECTED_PROTOTYPE_FILE_KEY,
     prototype_version: null,
+    operator_session: null,
     session_mode: sessionMode,
     credentials_read: false,
     paid_action_attempted: false,
@@ -583,12 +611,23 @@ export async function runPrototypeSession(args, runtimeOverrides = {}) {
 
     evidence.prototype_version = protoVersion;
     const operatorSession = `cdp-target:${target.id}`;
+    evidence.operator_session = operatorSession;
     const seenIndependentByUc = new Map();
     const seenStandardByUc = new Map();
+    let abortedByGate = null;
     save();
 
     for (const id of selectedIds) {
       const entry = entries[id];
+      if (abortedByGate) {
+        evidence.items.push(makeNotRunItem(
+          entry,
+          `前項執行期間已偵測到安全閘門（${abortedByGate}），已中止後續點擊。`,
+          [`無 ${abortedByGate} 閘門阻擋的授權 Figma 工作階段`],
+        ));
+        save();
+        continue;
+      }
       const item = {
         id: entry.id,
         uc: entry.uc,
@@ -600,7 +639,9 @@ export async function runPrototypeSession(args, runtimeOverrides = {}) {
         prototype_version: protoVersion,
         node_id: null,
         observed_source_frame: null,
+        observed_source_node_id: null,
         observed_destination_frame: null,
+        observed_destination_node_id: null,
         screenshots: { before: null, after: null, failure: null, extra: [] },
         not_run_reason: null,
         missing_prerequisites: [],
@@ -624,17 +665,29 @@ export async function runPrototypeSession(args, runtimeOverrides = {}) {
         }
 
         const preProbe = await evaluateJson(cdp, PROBE_PAGE_EXPRESSION);
-        if (preProbe?.authGate || preProbe?.captchaGate || preProbe?.paywallGate) {
-          const gates = [
-            preProbe.authGate ? "login/auth" : null,
-            preProbe.captchaGate ? "CAPTCHA" : null,
-            preProbe.paywallGate ? "paywall" : null,
-          ].filter(Boolean);
+        const preGates = [
+          preProbe?.authGate ? "login/auth" : null,
+          preProbe?.captchaGate ? "CAPTCHA" : null,
+          preProbe?.paywallGate ? "paywall" : null,
+        ].filter(Boolean);
+        if (preGates.length > 0) {
+          abortedByGate = preGates.join(", ");
           evidence.items.push(makeNotRunItem(
             entry,
-            `執行期間偵測到安全閘門（${gates.join(", ")}）；立即停止操作該項。`,
-            [`無 ${gates.join("/")} 閘門阻擋的授權 Figma 工作階段`],
+            `執行期間偵測到安全閘門（${abortedByGate}）；立即停止操作該項及後續項目。`,
+            [`無 ${preGates.join("/")} 閘門阻擋的授權 Figma 工作階段`],
           ));
+          save();
+          continue;
+        }
+
+        if (!isTargetFileUrl(preProbe?.href) || (preProbe?.version || "").trim() !== protoVersion) {
+          addCheck("file_key_matches", isTargetFileUrl(preProbe?.href), EXPECTED_PROTOTYPE_FILE_KEY, preProbe?.href ?? null);
+          addCheck("prototype_version_matches", (preProbe?.version || "").trim() === protoVersion, protoVersion, preProbe?.version ?? null);
+          item.screenshots.failure = savePngScreenshot(output, `${id}-fail.png`, (await cdp.send("Page.captureScreenshot", { format: "png" })).data, evidence.images);
+          item.status = "failed";
+          item.defect_classification = "environment";
+          evidence.items.push(item);
           save();
           continue;
         }
@@ -644,7 +697,8 @@ export async function runPrototypeSession(args, runtimeOverrides = {}) {
           hotspot = {
             label: mapped.label || id,
             node_id: mapped.node_id || null,
-            source_frame: mapped.source_frame || preProbe?.currentFrame || null,
+            source_frame: mapped.source_frame || null,
+            source_node_id: mapped.source_node_id || null,
             x: Number(mapped.x),
             y: Number(mapped.y),
             width: Number(mapped.width ?? 10),
@@ -664,8 +718,43 @@ export async function runPrototypeSession(args, runtimeOverrides = {}) {
           continue;
         }
 
+        // Source frame & source node MUST come exclusively from live preProbe (node-map cannot replace observation).
+        const liveSrcFrame = preProbe?.currentFrame ? String(preProbe.currentFrame).trim() : null;
+        const liveSrcNode = preProbe?.currentNodeId ? String(preProbe.currentNodeId).trim() : null;
+        if (!liveSrcFrame || !liveSrcNode || !FIGMA_NODE_ID_RE.test(liveSrcNode)) {
+          evidence.items.push(makeNotRunItem(
+            entry,
+            `目前分頁未提供可觀測之來源畫面／節點（data-current-frame 與 data-current-node-id / URL node-id）；node-map 不可替代實測，未執行點擊。`,
+            ["即時分頁可讀取之 data-current-frame 與 node_id（data-current-node-id 或 URL node-id）"],
+          ));
+          save();
+          continue;
+        }
+
         item.node_id = String(hotspot.node_id);
-        item.observed_source_frame = hotspot.source_frame || preProbe?.currentFrame || null;
+        item.observed_source_frame = liveSrcFrame;
+        item.observed_source_node_id = liveSrcNode;
+
+        // Verify live preProbe matches node-map & expected source role BEFORE clicking.
+        if (mapped?.source_frame && String(mapped.source_frame).trim() !== liveSrcFrame) {
+          addCheck("source_frame_matches_map", false, String(mapped.source_frame).trim(), liveSrcFrame);
+        }
+        if (mapped?.source_node_id && String(mapped.source_node_id).trim() !== liveSrcNode) {
+          addCheck("source_node_matches_map", false, String(mapped.source_node_id).trim(), liveSrcNode);
+        }
+        const preTransition = validateGraphTransition(entry, liveSrcFrame, entry.nav_key === "09" || entry.nav_key === "10" ? (liveSrcFrame === "00 索引" ? "UC-01 入口" : "00 索引") : liveSrcFrame);
+        const preSourceOk = !preTransition.errors.some(e => e.includes("source frame"));
+        if (!preSourceOk) {
+          addCheck("source_frame_matches_graph", false, entry.expected_source_role, liveSrcFrame);
+        }
+        if (item.assertions.some(a => !a.passed)) {
+          item.screenshots.before = savePngScreenshot(output, `${id}-before.png`, (await cdp.send("Page.captureScreenshot", { format: "png" })).data, evidence.images);
+          item.status = "failed";
+          item.defect_classification = "operation";
+          evidence.items.push(item);
+          save();
+          continue;
+        }
 
         const beforeShot = await cdp.send("Page.captureScreenshot", { format: "png" });
         item.screenshots.before = savePngScreenshot(output, `${id}-before.png`, beforeShot.data, evidence.images);
@@ -690,7 +779,28 @@ export async function runPrototypeSession(args, runtimeOverrides = {}) {
         const afterShot = await cdp.send("Page.captureScreenshot", { format: "png" });
         item.screenshots.after = savePngScreenshot(output, `${id}-after.png`, afterShot.data, evidence.images);
 
-        item.observed_destination_frame = postProbe?.currentFrame || null;
+        const postGates = [
+          postProbe?.authGate ? "login/auth" : null,
+          postProbe?.captchaGate ? "CAPTCHA" : null,
+          postProbe?.paywallGate ? "paywall" : null,
+        ].filter(Boolean);
+        addCheck(
+          "no_midrun_security_gate",
+          postGates.length === 0,
+          "none",
+          postGates.length === 0 ? "none" : postGates.join(","),
+        );
+        if (postGates.length > 0) {
+          abortedByGate = postGates.join(", ");
+          item.status = "failed";
+          item.defect_classification = "environment";
+          evidence.items.push(item);
+          save();
+          continue;
+        }
+
+        item.observed_destination_frame = postProbe?.currentFrame ? String(postProbe.currentFrame).trim() : null;
+        item.observed_destination_node_id = postProbe?.currentNodeId ? String(postProbe.currentNodeId).trim() : null;
 
         addCheck(
           "file_key_matches",
@@ -725,6 +835,19 @@ export async function runPrototypeSession(args, runtimeOverrides = {}) {
           destOk,
           entry.expected_dest_role,
           item.observed_destination_frame,
+        );
+        const moved = Boolean(
+          item.observed_destination_frame
+          && item.observed_destination_frame !== item.observed_source_frame
+          && item.observed_destination_node_id
+          && FIGMA_NODE_ID_RE.test(item.observed_destination_node_id)
+          && item.observed_destination_node_id !== item.observed_source_node_id,
+        );
+        addCheck(
+          "frame_transition_occurred",
+          moved,
+          "destination frame and node_id must differ from source",
+          `${item.observed_source_frame} (${item.observed_source_node_id}) -> ${item.observed_destination_frame} (${item.observed_destination_node_id})`,
         );
 
         const sig = `${item.node_id}|${item.observed_source_frame}|${item.observed_destination_frame}`;

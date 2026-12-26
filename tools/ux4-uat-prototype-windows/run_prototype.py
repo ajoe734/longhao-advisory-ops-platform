@@ -46,8 +46,16 @@ HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
 FIGMA_NODE_ID_RE = re.compile(r"^\d+:\d+$")
+OPERATOR_SESSION_RE = re.compile(r"^cdp-target:[A-Za-z0-9._-]+$")
+FIGMA_FILE_URL_RE = re.compile(
+    rf"^https://www\.figma\.com/(?:design|proto|file)/{EXPECTED_PROTOTYPE_FILE_KEY}(?:[/?#]|$)"
+)
+VALID_INDEX_FRAME_RE = re.compile(r"^00[\s｜|·\-–—]+索引(?:[\s｜|·\-–—]+[^\s<>][^<>]{0,59})?$")
+VALID_UC_STATE_FRAME_RE = re.compile(
+    r"^(UC-(?:0[1-9]|1[0-9]|2[01]))[\s｜|·\-–—]+(入口|正常|例外|退回|恢復)(?:[\s｜|·\-–—]+[^\s<>][^<>]{0,59})?$"
+)
 NON_DOM_CHECK_RE = re.compile(
-    r"^(?:api_only_|http_status$|status_code$|(?:GET|POST|PUT|PATCH|DELETE)\s+/|query:)",
+    r"^(?:api_only_|http_status$|status_code$|response_json$|response_body$|api_|http_|json_|(?:GET|POST|PUT|PATCH|DELETE)\s+/|query:)",
     re.IGNORECASE,
 )
 ITEM_ID_PATTERN = r"UC-(?:0[1-9]|1[0-9]|2[01])\.nav-(?:index|0[1-9]|10)"
@@ -63,15 +71,22 @@ _STATE_LABEL = {
 
 
 def _is_index_frame(frame: str) -> bool:
-    return bool(re.search(r"\b00\b", frame)) and _STATE_LABEL["index"] in frame
+    return VALID_INDEX_FRAME_RE.fullmatch(frame.strip()) is not None
 
 
 def _is_uc_state_frame(frame: str, uc: str, state_key: str) -> bool:
-    return uc in frame and _STATE_LABEL[state_key] in frame
+    m = VALID_UC_STATE_FRAME_RE.fullmatch(frame.strip())
+    return m is not None and m.group(1) == uc and m.group(2) == _STATE_LABEL[state_key]
+
+
+def _is_any_uc_frame_for(frame: str, uc: str) -> bool:
+    m = VALID_UC_STATE_FRAME_RE.fullmatch(frame.strip())
+    return m is not None and m.group(1) == uc
 
 
 def _is_any_valid_proto_frame(frame: str) -> bool:
-    return _is_index_frame(frame) or bool(re.search(r"UC-(?:0[1-9]|1[0-9]|2[01])\b", frame))
+    s = frame.strip()
+    return VALID_INDEX_FRAME_RE.fullmatch(s) is not None or VALID_UC_STATE_FRAME_RE.fullmatch(s) is not None
 
 
 def validate_graph_transition(item_id: str, observed_source: str, observed_dest: str) -> None:
@@ -124,7 +139,7 @@ def validate_graph_transition(item_id: str, observed_source: str, observed_dest:
                 f"{item_id}: UC-21.nav-08 destination must be valid index/UC frame other than UC-21 恢復, got {dst!r}",
             )
     elif nav_key in ("09", "10"):
-        require(uc in src, f"{item_id}: source frame must belong to {uc}, got {src!r}")
+        require(_is_any_uc_frame_for(src, uc), f"{item_id}: source frame must be valid {uc} state frame, got {src!r}")
         require(_is_any_valid_proto_frame(dst), f"{item_id}: destination frame must be valid prototype frame, got {dst!r}")
         require(dst != src, f"{item_id}: destination frame must differ from source frame {src!r}")
     else:
@@ -275,6 +290,7 @@ def _validate_item(
     seen_images: dict[str, str],
     session_mode: str,
     run_prototype_version: str | None = None,
+    run_operator_session: str | None = None,
 ) -> tuple[str, str]:
     require(isinstance(item, dict), "item must be an object")
     item_id = _check_non_empty_str(item.get("id"), "item.id")
@@ -301,11 +317,15 @@ def _validate_item(
     require(isinstance(assertions, list), f"{item_id}.assertions must be a list")
     for idx, check in enumerate(assertions):
         require(isinstance(check, dict), f"{item_id}.assertions[{idx}] must be an object")
-        _check_non_empty_str(check.get("check"), f"{item_id}.assertions[{idx}].check")
+        check_name = _check_non_empty_str(check.get("check"), f"{item_id}.assertions[{idx}].check")
         require(isinstance(check.get("passed"), bool), f"{item_id}.assertions[{idx}].passed must be bool")
         require("expected" in check and "actual" in check, f"{item_id}.assertions[{idx}] missing expected/actual")
-        if "kind" in check:
-            require(check["kind"] in ("dom", "http", "data"), f"{item_id}.assertions[{idx}].kind invalid")
+        require(
+            "kind" in check and check["kind"] in ("dom", "http", "data"),
+            f"{item_id}.assertions[{idx}].kind missing or invalid: {check.get('kind')!r}",
+        )
+        if check["kind"] == "dom" and NON_DOM_CHECK_RE.match(check_name.strip()):
+            raise ValueError(f"{item_id}.assertions[{idx}]: non-DOM check {check_name!r} cannot claim kind='dom'")
 
     screenshots = item.get("screenshots")
     require(isinstance(screenshots, dict), f"{item_id}.screenshots must be an object")
@@ -324,16 +344,35 @@ def _validate_item(
         visible_dom = [
             a for a in assertions
             if a["passed"] is True
-            and not NON_DOM_CHECK_RE.match(str(a["check"]))
-            and a.get("kind", "dom") == "dom"
+            and not NON_DOM_CHECK_RE.match(str(a["check"]).strip())
+            and a["kind"] == "dom"
         ]
         require(len(visible_dom) >= 1, f"{item_id}: passed item requires visible DOM assertion")
-        visible_names = {str(a["check"]) for a in visible_dom}
+        dom_by_name = {str(a["check"]): a for a in visible_dom}
+        required_checks = {
+            "file_key_matches",
+            "prototype_version_matches",
+            "no_midrun_security_gate",
+            "source_frame_matches_graph",
+            "destination_frame_matches_graph",
+            "frame_transition_occurred",
+        }
+        if expected_meta["nav_key"] in ("09", "10"):
+            required_checks.add("independent_transition_distinct")
+        missing_checks = sorted(required_checks - set(dom_by_name))
         require(
-            "source_frame_matches_graph" in visible_names and "destination_frame_matches_graph" in visible_names,
-            f"{item_id}: passed item requires passing source_frame_matches_graph and destination_frame_matches_graph DOM assertions",
+            not missing_checks,
+            f"{item_id}: passed item missing required passing DOM assertions: {missing_checks}",
         )
-        _check_non_empty_str(item.get("operator_session"), f"{item_id}.operator_session")
+        op_session = _check_non_empty_str(item.get("operator_session"), f"{item_id}.operator_session")
+        require(
+            OPERATOR_SESSION_RE.fullmatch(op_session) is not None,
+            f"{item_id}.operator_session invalid format: {op_session!r}",
+        )
+        require(
+            run_operator_session is not None and op_session == run_operator_session,
+            f"{item_id}.operator_session mismatch: expected {run_operator_session!r}, got {op_session!r}",
+        )
         proto_ver = _check_non_empty_str(item.get("prototype_version"), f"{item_id}.prototype_version")
         require(
             run_prototype_version is not None and proto_ver == run_prototype_version,
@@ -341,9 +380,75 @@ def _validate_item(
         )
         node_id = _check_non_empty_str(item.get("node_id"), f"{item_id}.node_id")
         require(FIGMA_NODE_ID_RE.fullmatch(node_id) is not None, f"{item_id}: invalid Figma node_id {node_id!r}")
+        src_node_id = _check_non_empty_str(item.get("observed_source_node_id"), f"{item_id}.observed_source_node_id")
+        dst_node_id = _check_non_empty_str(item.get("observed_destination_node_id"), f"{item_id}.observed_destination_node_id")
+        require(FIGMA_NODE_ID_RE.fullmatch(src_node_id) is not None, f"{item_id}: invalid observed_source_node_id {src_node_id!r}")
+        require(FIGMA_NODE_ID_RE.fullmatch(dst_node_id) is not None, f"{item_id}: invalid observed_destination_node_id {dst_node_id!r}")
+        require(dst_node_id != src_node_id, f"{item_id}: observed_destination_node_id must differ from observed_source_node_id ({src_node_id!r})")
         src_frame = _check_non_empty_str(item.get("observed_source_frame"), f"{item_id}.observed_source_frame")
         dst_frame = _check_non_empty_str(item.get("observed_destination_frame"), f"{item_id}.observed_destination_frame")
+        require(dst_frame.strip() != src_frame.strip(), f"{item_id}: observed_destination_frame must differ from observed_source_frame ({src_frame!r})")
         validate_graph_transition(item_id, src_frame, dst_frame)
+
+        # Verify assertion `actual` values strictly match observed facts (never trust passed=True alone)
+        fk_chk = dom_by_name["file_key_matches"]
+        require(
+            fk_chk["expected"] == EXPECTED_PROTOTYPE_FILE_KEY
+            and isinstance(fk_chk["actual"], str)
+            and FIGMA_FILE_URL_RE.match(fk_chk["actual"]) is not None,
+            f"{item_id}: file_key_matches actual must match target Figma URL, got {fk_chk['actual']!r}",
+        )
+        ver_chk = dom_by_name["prototype_version_matches"]
+        require(
+            ver_chk["expected"] == proto_ver and ver_chk["actual"] == proto_ver,
+            f"{item_id}: prototype_version_matches mismatch: expected={ver_chk['expected']!r} actual={ver_chk['actual']!r}",
+        )
+        gate_chk = dom_by_name["no_midrun_security_gate"]
+        require(
+            gate_chk["expected"] == "none" and gate_chk["actual"] == "none",
+            f"{item_id}: no_midrun_security_gate mismatch: expected={gate_chk['expected']!r} actual={gate_chk['actual']!r}",
+        )
+        src_chk = dom_by_name["source_frame_matches_graph"]
+        require(
+            src_chk["actual"] == src_frame,
+            f"{item_id}: source_frame_matches_graph actual={src_chk['actual']!r} disagrees with observed_source_frame={src_frame!r}",
+        )
+        dst_chk = dom_by_name["destination_frame_matches_graph"]
+        require(
+            dst_chk["actual"] == dst_frame,
+            f"{item_id}: destination_frame_matches_graph actual={dst_chk['actual']!r} disagrees with observed_destination_frame={dst_frame!r}",
+        )
+        expected_transition = f"{src_frame} ({src_node_id}) -> {dst_frame} ({dst_node_id})"
+        tr_chk = dom_by_name["frame_transition_occurred"]
+        require(
+            tr_chk["actual"] == expected_transition,
+            f"{item_id}: frame_transition_occurred actual={tr_chk['actual']!r} disagrees with {expected_transition!r}",
+        )
+        if expected_meta["nav_key"] in ("09", "10"):
+            expected_sig = f"{node_id}|{src_frame}|{dst_frame}"
+            ind_chk = dom_by_name["independent_transition_distinct"]
+            require(
+                ind_chk["actual"] == expected_sig,
+                f"{item_id}: independent_transition_distinct actual={ind_chk['actual']!r} disagrees with {expected_sig!r}",
+            )
+        checked_special = {
+            "file_key_matches", "prototype_version_matches", "no_midrun_security_gate",
+            "source_frame_matches_graph", "destination_frame_matches_graph",
+            "frame_transition_occurred", "independent_transition_distinct",
+            "node_id_valid", "source_frame_matches_map", "source_node_matches_map",
+        }
+        for cname, chk in dom_by_name.items():
+            if cname in checked_special:
+                continue
+            require(
+                chk["expected"] == chk["actual"],
+                f"{item_id}: passed assertion {cname!r} has inconsistent expected={chk['expected']!r} vs actual={chk['actual']!r}",
+            )
+        if "node_id_valid" in dom_by_name:
+            require(
+                dom_by_name["node_id_valid"]["actual"] == node_id,
+                f"{item_id}: node_id_valid actual disagrees with node_id {node_id!r}",
+            )
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
     elif status == "failed":
@@ -356,6 +461,12 @@ def _validate_item(
         missing = item.get("missing_prerequisites")
         require(isinstance(missing, list) and len(missing) >= 1 and all(isinstance(m, str) and m.strip() for m in missing),
                 f"{item_id}.missing_prerequisites must be a non-empty list")
+        failing_assertions = [a for a in assertions if a["passed"] is False]
+        require(
+            not failing_assertions,
+            f"{item_id}: not_run item masked failing assertion: {failing_assertions[0]['check']}"
+            if failing_assertions else "",
+        )
 
     return item_id, status
 
@@ -408,6 +519,15 @@ def validate_prototype_data(
     if proto_version_top is not None:
         _check_non_empty_str(proto_version_top, "prototype.prototype_version")
 
+    op_session_top = proto.get("operator_session")
+    if session_mode == "unauthenticated_probe":
+        require(op_session_top is None, "unauthenticated_probe must have operator_session=null")
+    elif op_session_top is not None:
+        require(
+            isinstance(op_session_top, str) and OPERATOR_SESSION_RE.fullmatch(op_session_top) is not None,
+            f"invalid prototype.operator_session: {op_session_top!r}",
+        )
+
     items = proto.get("items")
     require(isinstance(items, list), "prototype.items must be a list")
     expected_set = set(expected_ids)
@@ -425,6 +545,7 @@ def validate_prototype_data(
             seen_images,
             session_mode,
             run_prototype_version=proto_version_top if isinstance(proto_version_top, str) else None,
+            run_operator_session=op_session_top if isinstance(op_session_top, str) else None,
         )
         require(item_id not in seen, f"duplicate item id: {item_id}")
         seen[item_id] = status

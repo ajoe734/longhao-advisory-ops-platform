@@ -11,7 +11,9 @@ import {
   SCOPES,
   amount,
   filtersAt,
+  finalizeItemOutcome,
   findUnexpectedHttpErrors,
+  isValidOriginalVersion,
   linkTarget,
   parseCostHeadings,
   parseMidnightPeriod,
@@ -21,6 +23,13 @@ import {
   validatePage,
   validateRemainingBundle,
   validateTotals,
+  verifyFlowControlCommissionAndAudit,
+  verifyFlowSalesMetrics,
+  verifyX10DualVersionMatureCohorts,
+  verifyX1MultiRecipientDeliveries,
+  verifyX7PostRevocation,
+  verifyX8SingleSubmissionAndPosting,
+  verifyX9CrossTenantIsolation,
 } from "./operations.mjs";
 import { SCOPES as DEV7_SCOPES } from "../ux4-uat-operations-windows/operations.mjs";
 import { SCOPES as DEV8_SCOPES } from "../ux4-uat-operations-uc08-14/operations.mjs";
@@ -129,6 +138,50 @@ const kpiRow = (id, delivered = false) => ({
 const kpiItems = [kpiRow("model", true), kpiRow("private"), kpiRow("unknown")];
 const kpiPage = { ...overview, metric: metric.id, source_version: metric.source_version, total: 3, records: kpiItems, next_offset: null };
 const kpiSummary = { observations: 3, state: "partial", pending: 2, numerator: "1", denominator: "3", value: "0.333333" };
+
+test("finalizeItemOutcome turns observed errors into failed even when explicitlyNotRun is true", () => {
+  const mkBase = () => ({
+    id: "X7",
+    status: "not_run",
+    not_run_reason: "missing fixture",
+    missing_prerequisites: ["two recipients"],
+    assertions: [],
+    http_responses: [],
+    original_ids: { version: 1 },
+    first_failure_assertion: null,
+    defect_classification: null,
+    product_card: null,
+  });
+
+  const item500 = mkBase();
+  item500.http_responses.push({ method: "GET", path: "/api/v1/deliveries", status: 500 });
+  const r500 = finalizeItemOutcome(item500, { explicitlyNotRun: true });
+  assert.equal(r500.failed, true);
+  assert.equal(item500.status, "failed");
+  assert.equal(item500.defect_classification, "product");
+  assert.ok(item500.product_card);
+  assert.match(item500.first_failure_assertion, /500/);
+
+  const item403 = mkBase();
+  item403.http_responses.push({ method: "GET", path: "/api/v1/deliveries", status: 403 });
+  const r403 = finalizeItemOutcome(item403, { explicitlyNotRun: true });
+  assert.equal(r403.failed, true);
+  assert.equal(item403.status, "failed");
+  assert.equal(item403.defect_classification, "operation");
+
+  const itemClean = mkBase();
+  itemClean.http_responses.push({ method: "GET", path: "/api/v1/deliveries", status: 200 });
+  itemClean.http_responses.push({ method: "GET", path: "/api/v1/denied", status: 403, expected: true });
+  const rClean = finalizeItemOutcome(itemClean, { explicitlyNotRun: true });
+  assert.equal(rClean.failed, false);
+  assert.equal(itemClean.status, "not_run");
+
+  const itemFailedAssert = mkBase();
+  itemFailedAssert.assertions.push({ check: "x7_revoke_effective", kind: "dom", passed: false, expected: 403, actual: 200 });
+  const rAssert = finalizeItemOutcome(itemFailedAssert, { explicitlyNotRun: true });
+  assert.equal(rAssert.failed, true);
+  assert.equal(itemFailedAssert.status, "failed");
+});
 
 test("KPI Taipei half-open date window follows snapshot across year boundary", () => {
   assert.deepEqual(filtersAt("2026-12-31T16:00:00Z"), {
@@ -289,7 +342,155 @@ test("validateRemainingBundle rejects missing, duplicate, wrong target, 5xx, api
   reused.items[1].screenshots.before = reused.items[0].screenshots.before;
   assert.ok(validateRemainingBundle(reused, "interactions").some(e => e.includes("reused")));
 
+  const missingKind = makeBundle("interactions");
+  delete missingKind.items[0].assertions[0].kind;
+  assert.ok(validateRemainingBundle(missingKind, "interactions").some(e => e.includes("explicit kind")));
+
+  const badVer = makeBundle("interactions");
+  badVer.items[0].original_ids = { version: "-1" };
+  assert.ok(validateRemainingBundle(badVer, "interactions").some(e => e.includes("valid original version")));
+
+  const badExpectedActual = makeBundle("interactions");
+  badExpectedActual.items[0].assertions = [{ check: "dom_heading", kind: "dom", passed: true, expected: "OK", actual: "ERROR" }];
+  assert.ok(validateRemainingBundle(badExpectedActual, "interactions").some(e => e.includes("inconsistent")));
+
+  const badIfMatch = makeBundle("interactions");
+  badIfMatch.items[0].http_responses.push({ method: "POST", path: "/api/v1/x", status: 200, if_match: "unrelated" });
+  assert.ok(validateRemainingBundle(badIfMatch, "interactions").some(e => e.includes("if_match")));
+
+  const masked500 = makeBundle("interactions");
+  masked500.items[0].status = "not_run";
+  masked500.items[0].not_run_reason = "missing fixture";
+  masked500.items[0].missing_prerequisites = ["fixture"];
+  masked500.items[0].http_responses.push({ method: "GET", path: "/api/v1/deliveries", status: 500 });
+  assert.ok(validateRemainingBundle(masked500, "interactions").some(e => e.includes("masked observed HTTP error")));
+
+  for (const v of [1, "v1", "synthetic-v1", "ux4-kpi-v2", "m08/m09:subscription:v1", "5f8aa0e9-7f65-47d4-b8ed-ad1953cb225c"]) {
+    assert.equal(isValidOriginalVersion(v), true, `expected valid version: ${String(v)}`);
+  }
+  for (const v of [0, -1, "-1", "0", "", "unrelated", "seeded", null, false]) {
+    assert.equal(isValidOriginalVersion(v), false, `expected invalid version: ${String(v)}`);
+  }
+
   assert.equal(KNOWN_PRODUCT_FAILURES_AT_M.length, 5);
+});
+
+test("F2 business verifiers enforce X1, X7, X8, X9, X10, flow-sales and flow-control invariants", () => {
+  const h = "a".repeat(64);
+  // X1
+  assert.equal(verifyX1MultiRecipientDeliveries([{ customer_id: "c1" }], "p1", h).outcome, "not_run");
+  assert.equal(verifyX1MultiRecipientDeliveries([
+    { id: "d1", customer_id: "c1", publication_id: "p1", content_sha256: "b".repeat(64), acceptance_id: "a1" },
+    { id: "d2", customer_id: "c2", publication_id: "p1", content_sha256: h, acceptance_id: "a2" },
+  ], "p1", h).outcome, "failed");
+  assert.equal(verifyX1MultiRecipientDeliveries([
+    { id: "d1", customer_id: "c1", publication_id: "p1", content_sha256: h, status: "delivered", receipts: [] },
+    { id: "d2", customer_id: "c2", publication_id: "p1", content_sha256: h },
+  ], "p1", h).outcome, "failed");
+  assert.equal(verifyX1MultiRecipientDeliveries([
+    { id: "d1", customer_id: "c1", publication_id: "p1", content_sha256: h, acceptance_id: "a1", status: "accepted" },
+    { id: "d2", customer_id: "c2", publication_id: "p1", content_sha256: h, acceptance_id: "a2", status: "delivered", receipts: [{ id: "r1" }] },
+  ], "p1", h).outcome, "passed");
+
+  // X7
+  assert.equal(verifyX7PostRevocation({ revokeStatus: 200, memberADetailStatus: 200, memberAFeedItems: [], memberBDetailStatus: 200, memberBFeedItems: [{ publication_id: "p1", id: "d2" }], publicationId: "p1", memberADeliveryId: "d1", memberBDeliveryId: "d2" }).ok, false);
+  assert.equal(verifyX7PostRevocation({ revokeStatus: 200, memberADetailStatus: 403, memberAFeedItems: [{ publication_id: "p1", id: "d1" }], memberBDetailStatus: 200, memberBFeedItems: [{ publication_id: "p1", id: "d2" }], publicationId: "p1", memberADeliveryId: "d1", memberBDeliveryId: "d2" }).ok, false);
+  assert.equal(verifyX7PostRevocation({ revokeStatus: 200, memberADetailStatus: 403, memberAFeedItems: [], memberBDetailStatus: 403, memberBFeedItems: [], publicationId: "p1", memberADeliveryId: "d1", memberBDeliveryId: "d2" }).ok, false);
+  assert.equal(verifyX7PostRevocation({ revokeStatus: 200, memberADetailStatus: 403, memberAFeedItems: [], memberBDetailStatus: 200, memberBFeedItems: [{ publication_id: "p1", id: "d2" }], publicationId: "p1", memberADeliveryId: "d1", memberBDeliveryId: "d2" }).ok, true);
+
+  // X8
+  const baseImp = { refund: { state: "accounting_adjusted" }, journal: { id: "j1" } };
+  assert.equal(verifyX8SingleSubmissionAndPosting({ replayStatus: 200, beforeImpact: baseImp, afterImpact: { ...baseImp, submission_count: 2 }, expectedJournalId: "j1" }).ok, false);
+  assert.equal(verifyX8SingleSubmissionAndPosting({ replayStatus: 200, beforeImpact: baseImp, afterImpact: { ...baseImp, journals: [{ id: "j1" }, { id: "j2" }] }, expectedJournalId: "j1" }).ok, false);
+  assert.equal(verifyX8SingleSubmissionAndPosting({ replayStatus: 200, beforeImpact: baseImp, afterImpact: { ...baseImp, submission_count: 1, journals: [{ id: "j1" }] }, expectedJournalId: "j1" }).ok, true);
+
+  // X9
+  assert.equal(verifyX9CrossTenantIsolation({ salesCaseStatus: 403, crossTenantCaseStatus: 200, crossTenantBody: { id: "c1" }, caseId: "c1" }).ok, false);
+  assert.equal(verifyX9CrossTenantIsolation({ salesCaseStatus: 403, salesAttachmentStatus: 200, crossTenantCaseStatus: 404, caseId: "c1" }).ok, false);
+  assert.equal(verifyX9CrossTenantIsolation({ salesCaseStatus: 403, crossTenantCaseStatus: 404, crossTenantBody: { error: "leaked c1" }, caseId: "c1" }).ok, false);
+  assert.equal(verifyX9CrossTenantIsolation({ salesCaseStatus: 403, salesAttachmentStatus: 403, crossTenantCaseStatus: 404, crossTenantBody: { error: "not_found" }, caseId: "c1" }).ok, true);
+
+  // X10
+  const mktClean = { cohorts: [{ salespeople: [], opportunity_ids: [] }], comparisons: [] };
+  assert.equal(verifyX10DualVersionMatureCohorts({ cohorts: [], comparisons: [] }, 1, 2, mktClean).outcome, "not_run");
+  assert.equal(verifyX10DualVersionMatureCohorts({
+    cohorts: [
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, denominator: 0, success_rate: 0.5 },
+    ],
+    comparisons: [],
+  }, 1, 2, mktClean).outcome, "failed");
+  assert.equal(verifyX10DualVersionMatureCohorts({
+    cohorts: [
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, denominator: 5, success_rate: 0.4 },
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 2, denominator: 0, success_rate: null },
+    ],
+    comparisons: [{ offer: "o", month: "m", segment: "s", campaign: "c", baseline_number: 1, current_number: 2 }],
+  }, 1, 2, mktClean).outcome, "failed");
+  assert.equal(verifyX10DualVersionMatureCohorts({
+    cohorts: [
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 1, denominator: 5, success_rate: 0.4 },
+      { offer: "o", month: "m", segment: "s", campaign: "c", rule_number: 2, denominator: 6, success_rate: 0.5 },
+    ],
+    comparisons: [{ offer: "o", month: "m", segment: "s", campaign: "c", baseline_number: 1, current_number: 2 }],
+  }, 1, 2, mktClean).outcome, "passed");
+
+  // flow-sales
+  assert.equal(verifyFlowSalesMetrics({
+    cohortsDoc: { source: "S01", cohorts: [], screening: [] },
+    metricsDoc: { metrics: [{ id: "same_source_upgrade_rate", state: "unavailable", value: null }] },
+    economicsDoc: { state: "unavailable", contribution: null },
+  }).outcome, "not_run");
+  assert.equal(verifyFlowSalesMetrics({
+    cohortsDoc: { source: "S01", cohorts: [{ denominator: 0, success_rate: 0.5 }], screening: [] },
+    metricsDoc: { metrics: [] },
+    economicsDoc: { state: "unavailable", contribution: null },
+  }).outcome, "failed");
+  assert.equal(verifyFlowSalesMetrics({
+    cohortsDoc: { source: "S01", cohorts: [{ denominator: 4, success_rate: 0.5 }], screening: [] },
+    metricsDoc: {
+      metrics: [
+        { id: "same_source_upgrade_rate", state: "complete", numerator: 1, denominator: 4, value: 0.25 },
+        { id: "renewal_rate", state: "complete", numerator: 2, denominator: 5, value: 0.4 },
+      ],
+    },
+    economicsDoc: { state: "complete", consolidated: { recognized_revenue: 1000 }, total_cost: 200, contribution: 500 },
+  }).outcome, "failed");
+  assert.equal(verifyFlowSalesMetrics({
+    cohortsDoc: { source: "S01", cohorts: [{ denominator: 4, success_rate: 0.5 }], screening: [] },
+    metricsDoc: {
+      metrics: [
+        { id: "same_source_upgrade_rate", state: "complete", numerator: 1, denominator: 4, value: 0.25 },
+        { id: "renewal_rate", state: "complete", numerator: 2, denominator: 5, value: 0.4 },
+      ],
+    },
+    economicsDoc: { state: "complete", consolidated: { recognized_revenue: 1000 }, total_cost: 200, contribution: 800 },
+  }).outcome, "passed");
+
+  // flow-control
+  assert.equal(verifyFlowControlCommissionAndAudit({
+    commTrace: { refund_id: "r1", items: [] },
+    refundId: "r1",
+    planData: { id: "p1", evidence_pack: { sha256: h } },
+    planId: "p1",
+  }).outcome, "not_run");
+  assert.equal(verifyFlowControlCommissionAndAudit({
+    commTrace: { refund_id: "r1", items: [{ original_entry_id: "e1", original_run_id: "run1", proposed_adjustment: { amount: "100" } }] },
+    refundId: "r1",
+    planData: { id: "p1", evidence_pack: { sha256: h } },
+    planId: "p1",
+  }).outcome, "failed");
+  assert.equal(verifyFlowControlCommissionAndAudit({
+    commTrace: { refund_id: "r1", items: [] },
+    refundId: "r1",
+    planData: { id: "p1", evidence_pack: { sha256: "SHA-256" } },
+    planId: "p1",
+  }).outcome, "failed");
+  assert.equal(verifyFlowControlCommissionAndAudit({
+    commTrace: { refund_id: "r1", items: [{ original_entry_id: "e1", original_run_id: "run1", proposed_adjustment: { amount: "-100" } }] },
+    refundId: "r1",
+    planData: { id: "p1", evidence_pack: { sha256: h } },
+    planId: "p1",
+  }).outcome, "passed");
 });
 
 test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous main selectors, and conditional skips", () => {
@@ -298,10 +499,11 @@ test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous ma
   assert.doesNotMatch(source, /\/api\/v1\/member-portfolios\/contracts\//);
   assert.match(source, /\/api\/v1\/member-portfolio-workspaces\/\$\{priv\.contract\}\/authorization/);
   assert.doesNotMatch(source, /\?\?\s*["']seeded["']/);
-  assert.match(source, /findUnexpectedHttpErrors\(item\.http_responses\)/);
+  assert.match(source, /finalizeItemOutcome\(item,/);
   assert.match(source, /\["S02", "S03", "S04", "S05", "S06", "S07", "S01"\]/);
   assert.doesNotMatch(source, /analytics_visible.*指標口徑/);
-  assert.match(source, /if \(recipients\.size >= 2\)/);
+  assert.match(source, /verifyX1MultiRecipientDeliveries\(samePub, model\.publication, model\.content\)/);
+  assert.doesNotMatch(source, /planData\?\.evidence_pack\?\.sha256 \?\? "SHA-256"/);
   assert.match(source, /if \(!hasNoMatch\)/);
   assert.match(source, /if \(await submittedDetails\.count\(\) === 0\)/);
   assert.match(source, /if \(await returnedAssign\.count\(\) === 0\)/);

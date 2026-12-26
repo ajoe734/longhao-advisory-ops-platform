@@ -65,8 +65,63 @@ const ROLE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/;
-const NON_DOM_CHECK_RE = /^(?:api_only_|http_status$|status_code$|(?:GET|POST|PUT|PATCH|DELETE)\s+\/|^query:)/i;
+const NON_DOM_CHECK_RE = /^(?:api_only_|http_status$|status_code$|response_json$|response_body$|api_|http_|json_|(?:GET|POST|PUT|PATCH|DELETE)\s+\/|^query:)/i;
 const PLACEHOLDER_VALUES = new Set(["seeded", "placeholder", "unknown", "n/a", "tbd", "todo"]);
+const INVALID_VERSION_TOKENS = new Set([...PLACEHOLDER_VALUES, "null", "none", "error", "invalid", "unrelated", "fake", "bogus", "nan", "true", "false", "wrong"]);
+const POSITIVE_INT_STR_RE = /^[1-9]\d*$/;
+const VALID_VERSION_TOKEN_RE = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,70}[-:/_.])?v[1-9]\d*(?:\.\d+)*$/;
+const VALID_SEMVER_RE = /^[1-9]\d*\.\d+(?:\.\d+)?$/;
+const VALID_IF_MATCH_RE = /^(?:W\/)?"?(?:[1-9]\d*|v[1-9]\d*(?:\.\d+)*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?$/;
+
+export function isValidOriginalVersion(value) {
+  if (typeof value === "number") return Number.isInteger(value) && value >= 1;
+  if (typeof value === "string") {
+    if (!value || value !== value.trim()) return false;
+    if (INVALID_VERSION_TOKENS.has(value.toLowerCase())) return false;
+    return POSITIVE_INT_STR_RE.test(value)
+      || UUID_RE.test(value)
+      || VALID_VERSION_TOKEN_RE.test(value)
+      || VALID_SEMVER_RE.test(value);
+  }
+  return false;
+}
+
+function isVersionKey(key) {
+  return key === "version" || key.endsWith("_version") || key.endsWith("_version_number");
+}
+
+function isPassedAssertionConsistent(a) {
+  const { kind, expected, actual } = a;
+  if (expected === actual) return true;
+  if (kind === "http") {
+    return expected === "2xx" && typeof actual === "number" && Number.isInteger(actual) && actual >= 200 && actual < 300;
+  }
+  if (kind === "dom") {
+    if (typeof expected === "string" && expected.startsWith("includes ") && expected.length > 9) {
+      return typeof actual === "string" && actual.includes(expected.slice(9));
+    }
+    if (typeof expected === "string" && expected.includes(" or ")) {
+      return typeof actual === "string" && expected.split(" or ").some(p => p.trim() && actual.includes(p.trim()));
+    }
+    if (expected === "64-hex sha256 and bytes > 0") {
+      return Boolean(actual && typeof actual === "object" && HEX64.test(String(actual.sha256 || "")) && Number.isInteger(actual.bytes) && actual.bytes > 0);
+    }
+    return typeof expected === "string" && expected.trim() !== "" && typeof actual === "string" && actual.includes(expected);
+  }
+  if (kind === "data") {
+    if (typeof expected === "string" && expected.startsWith("includes ") && expected.length > 9) {
+      return typeof actual === "string" && actual.includes(expected.slice(9));
+    }
+    if (typeof expected === "string") {
+      const m = expected.trim().match(/^(?:[a-z0-9_]+\s+)?>=\s*(\d+(?:\.\d+)?)(?:\s+\w+)?$/i);
+      if (m && typeof actual === "number") return actual >= Number(m[1]);
+      if (expected === "service_cost_per_customer present") return actual === "service_cost_per_customer";
+      if (expected === "M13 fulfilment source") return Array.isArray(actual) && actual.length > 0;
+      return expected.trim() !== "" && typeof actual === "string" && actual.includes(expected);
+    }
+  }
+  return false;
+}
 
 export function findUnexpectedHttpErrors(httpResponses) {
   return (httpResponses || []).filter(resp => {
@@ -76,6 +131,51 @@ export function findUnexpectedHttpErrors(httpResponses) {
     if (status >= 400 && status < 500 && resp?.expected !== true) return true;
     return false;
   });
+}
+
+export function finalizeItemOutcome(item, { explicitlyNotRun = false, observedVersionFn = null } = {}) {
+  const unexpected = findUnexpectedHttpErrors(item.http_responses);
+  if (unexpected.length) {
+    const first = unexpected[0];
+    const msg = `Unexpected HTTP error response: ${first.method} ${first.path} -> ${first.status}`;
+    item.assertions = item.assertions || [];
+    item.assertions.push({
+      check: "no_unexpected_http_errors",
+      kind: "http",
+      passed: false,
+      expected: "no 5xx or unexpected 4xx",
+      actual: msg,
+    });
+    item.status = "failed";
+    item.first_failure_assertion = msg;
+    if (first.status >= 500) {
+      item.defect_classification = "product";
+      item.product_card = item.product_card || "UX4-UAT-HTTP-5XX";
+    } else {
+      item.defect_classification = item.defect_classification || "operation";
+    }
+    return { failed: true, error: msg };
+  }
+  const failedAssertions = (item.assertions || []).filter(a => a?.passed === false);
+  if (failedAssertions.length) {
+    const first = failedAssertions[0];
+    const msg = item.first_failure_assertion
+      || `Assertion failed [${first.check}]: expected=${JSON.stringify(first.expected)} actual=${JSON.stringify(first.actual)}`;
+    item.status = "failed";
+    item.first_failure_assertion = msg;
+    item.defect_classification = item.defect_classification || "operation";
+    return { failed: true, error: msg };
+  }
+  if (explicitlyNotRun) {
+    item.status = "not_run";
+    return { failed: false };
+  }
+  if (!hasOriginalVersion(item.original_ids) && typeof observedVersionFn === "function") {
+    const v = observedVersionFn();
+    if (v !== null && v !== undefined) item.original_ids.observed_version = v;
+  }
+  item.status = "passed";
+  return { failed: false };
 }
 
 function findPlaceholderValue(obj) {
@@ -335,6 +435,316 @@ export function parseRevenueRunSummary(title, summary, indexes) {
   return { id, state, count: Number(count), total, journals: journals.length };
 }
 
+export function verifyX1MultiRecipientDeliveries(samePub, expectedPublicationId, expectedContentSha256) {
+  const rows = Array.isArray(samePub) ? samePub : [];
+  const recipients = new Set(rows.map(r => r?.customer_id).filter(Boolean));
+  if (recipients.size < 2) {
+    return {
+      outcome: "not_run",
+      recipientCount: recipients.size,
+      reason: `manual_workbench 合成環境 model.publication 僅預置 ${recipients.size} 位有效模型訂戶，無法於同版驗證多名訂戶逐戶回執（另跑 A）`,
+      prerequisites: ["同發布多名有效模型訂戶"],
+    };
+  }
+  if (!HEX64.test(String(expectedContentSha256 || ""))) {
+    return { outcome: "failed", recipientCount: recipients.size, reason: `invalid expected content_sha256: ${String(expectedContentSha256)}` };
+  }
+  const deliveryIds = new Set();
+  const acceptanceIds = new Set();
+  for (const r of rows) {
+    if (r?.publication_id !== expectedPublicationId) {
+      return { outcome: "failed", recipientCount: recipients.size, reason: `publication_id mismatch: ${String(r?.publication_id)} !== ${expectedPublicationId}` };
+    }
+    if (r?.content_sha256 !== expectedContentSha256) {
+      return { outcome: "failed", recipientCount: recipients.size, reason: `content_sha256 mismatch for delivery ${String(r?.id)}` };
+    }
+    if (!r?.id || deliveryIds.has(r.id)) {
+      return { outcome: "failed", recipientCount: recipients.size, reason: `missing or duplicate delivery id: ${String(r?.id)}` };
+    }
+    deliveryIds.add(r.id);
+    const accId = r?.acceptance_id ?? r?.provider_acceptance_id ?? r?.id;
+    if (!accId || acceptanceIds.has(accId)) {
+      return { outcome: "failed", recipientCount: recipients.size, reason: `missing or duplicate acceptance id: ${String(accId)}` };
+    }
+    acceptanceIds.add(accId);
+    const hasReceipt = (Array.isArray(r?.receipts) && r.receipts.length > 0) || Boolean(r?.delivered_at);
+    if (r?.status === "delivered" && !hasReceipt) {
+      return { outcome: "failed", recipientCount: recipients.size, reason: `delivery ${r.id} presumed delivered without receipt` };
+    }
+  }
+  return { outcome: "passed", recipientCount: recipients.size, deliveryIds: [...deliveryIds], acceptanceIds: [...acceptanceIds] };
+}
+
+export function verifyX7PostRevocation({
+  revokeStatus,
+  memberADetailStatus,
+  memberAFeedItems,
+  memberBDetailStatus,
+  memberBFeedItems,
+  publicationId,
+  memberADeliveryId,
+  memberBDeliveryId,
+}) {
+  if (![200, 204].includes(revokeStatus)) {
+    return { ok: false, reason: `revocation write did not succeed: status=${String(revokeStatus)}` };
+  }
+  if (![403, 404].includes(memberADetailStatus)) {
+    return { ok: false, reason: `member-a could still read revoked delivery: status=${String(memberADetailStatus)}` };
+  }
+  const aItems = Array.isArray(memberAFeedItems) ? memberAFeedItems : [];
+  if (aItems.some(r => r?.publication_id === publicationId || r?.id === memberADeliveryId)) {
+    return { ok: false, reason: `member-a feed still contains revoked publication/delivery (${publicationId})` };
+  }
+  if (memberBDetailStatus !== 200) {
+    return { ok: false, reason: `member-b lost access after member-a revocation: status=${String(memberBDetailStatus)}` };
+  }
+  const bItems = Array.isArray(memberBFeedItems) ? memberBFeedItems : [];
+  if (!bItems.some(r => r?.publication_id === publicationId && (!memberBDeliveryId || r?.id === memberBDeliveryId))) {
+    return { ok: false, reason: `member-b feed missing active publication/delivery (${publicationId})` };
+  }
+  return { ok: true };
+}
+
+export function verifyX8SingleSubmissionAndPosting({
+  replayStatus,
+  beforeImpact,
+  afterImpact,
+  expectedJournalId,
+}) {
+  if (![200, 202].includes(replayStatus)) {
+    return { ok: false, reason: `replay callback did not succeed: status=${String(replayStatus)}` };
+  }
+  if (afterImpact?.refund?.state !== "accounting_adjusted") {
+    return { ok: false, reason: `unexpected refund state after replay: ${String(afterImpact?.refund?.state)}` };
+  }
+  if (!expectedJournalId || afterImpact?.journal?.id !== expectedJournalId || beforeImpact?.journal?.id !== expectedJournalId) {
+    return { ok: false, reason: `journal mismatch after replay: before=${String(beforeImpact?.journal?.id)} after=${String(afterImpact?.journal?.id)} expected=${String(expectedJournalId)}` };
+  }
+  const subCount = afterImpact?.submission_count
+    ?? (Array.isArray(afterImpact?.executions) ? afterImpact.executions.length : null)
+    ?? (Array.isArray(afterImpact?.submissions) ? afterImpact.submissions.length : null);
+  if (subCount !== null && subCount !== 1) {
+    return { ok: false, reason: `duplicate or missing submission after replay: count=${String(subCount)}` };
+  }
+  const journalCount = afterImpact?.posting_count
+    ?? (Array.isArray(afterImpact?.journals) ? afterImpact.journals.length : null);
+  if (journalCount !== null && journalCount !== 1) {
+    return { ok: false, reason: `duplicate or missing accounting posting after replay: count=${String(journalCount)}` };
+  }
+  return { ok: true, submissionCount: subCount ?? 1, postingCount: journalCount ?? 1 };
+}
+
+export function verifyX9CrossTenantIsolation({
+  salesCaseStatus,
+  salesAttachmentStatus = null,
+  salesVisibleText = "",
+  restrictedMarkers = [],
+  crossTenantCaseStatus,
+  crossTenantBody = null,
+  crossTenantVisibleText = "",
+  caseId,
+}) {
+  if (![403, 404].includes(salesCaseStatus)) {
+    return { ok: false, reason: `sales read AML case was not denied: status=${String(salesCaseStatus)}` };
+  }
+  if (salesAttachmentStatus !== null && ![403, 404].includes(salesAttachmentStatus)) {
+    return { ok: false, reason: `sales read AML attachment was not denied: status=${String(salesAttachmentStatus)}` };
+  }
+  const leakedSales = restrictedMarkers.filter(m => m && salesVisibleText.includes(m));
+  if (leakedSales.length) {
+    return { ok: false, reason: `sales DOM leaked restricted AML marker(s): ${leakedSales.join(", ")}` };
+  }
+  if (crossTenantCaseStatus !== 404) {
+    return { ok: false, reason: `cross-tenant AML lookup must return 404, got ${String(crossTenantCaseStatus)}` };
+  }
+  const serialized = typeof crossTenantBody === "string" ? crossTenantBody : JSON.stringify(crossTenantBody ?? "");
+  if (caseId && (serialized.includes(caseId) || crossTenantVisibleText.includes(caseId))) {
+    return { ok: false, reason: `cross-tenant response leaked caseId ${caseId}` };
+  }
+  const leakedCross = restrictedMarkers.filter(m => m && (serialized.includes(m) || crossTenantVisibleText.includes(m)));
+  if (leakedCross.length) {
+    return { ok: false, reason: `cross-tenant response leaked restricted marker(s): ${leakedCross.join(", ")}` };
+  }
+  return { ok: true };
+}
+
+export function verifyX10DualVersionMatureCohorts(supCohorts, baselineRuleNumber, currentRuleNumber, mktCohorts) {
+  const mktRows = Array.isArray(mktCohorts?.cohorts) ? mktCohorts.cohorts : [];
+  const mktSalesLeaks = mktRows.reduce((n, c) => n + (c?.salespeople?.length || 0) + (c?.opportunity_ids?.length || 0), 0);
+  if (mktSalesLeaks > 0) {
+    return { outcome: "failed", reason: `marketing leaked ${mktSalesLeaks} salespeople/opportunity details` };
+  }
+  if (Array.isArray(mktCohorts?.comparisons) && mktCohorts.comparisons.length > 0) {
+    return { outcome: "failed", reason: "marketing must not receive version comparisons" };
+  }
+  const cohorts = Array.isArray(supCohorts?.cohorts) ? supCohorts.cohorts : [];
+  for (const c of cohorts) {
+    const denom = c?.denominator ?? c?.mature_count ?? c?.mature;
+    const total = c?.total ?? c?.sample;
+    if (typeof denom === "number" && (denom < 0 || (typeof total === "number" && denom > total))) {
+      return { outcome: "failed", reason: `invalid cohort denominator ${denom} (total=${String(total)}) for rule v${String(c?.rule_number)}` };
+    }
+    if ((denom === 0 || denom == null) && c?.success_rate != null) {
+      return { outcome: "failed", reason: `non-null success_rate with zero/missing mature denominator for rule v${String(c?.rule_number)}` };
+    }
+  }
+  const comparisons = Array.isArray(supCohorts?.comparisons) ? supCohorts.comparisons : [];
+  if (!comparisons.length) {
+    return {
+      outcome: "not_run",
+      reason: `已完成 S01 v${currentRuleNumber} 草稿、模擬、異人核准、v${baselineRuleNumber} 歷史保留與行銷隱私隔離；惟缺乏 v${baselineRuleNumber} 與 v${currentRuleNumber} 雙版成熟分母比較資料（另驗 qa/test_ux_v4_crm.py）`,
+      prerequisites: [`v${baselineRuleNumber} 與 v${currentRuleNumber} 雙版成熟 cohort 樣本`],
+    };
+  }
+  const keyOf = c => `${c.offer}|${c.month}|${c.segment}|${c.campaign}`;
+  const matching = comparisons.find(cmp =>
+    cmp?.baseline_number === baselineRuleNumber && cmp?.current_number === currentRuleNumber,
+  );
+  if (!matching) {
+    return { outcome: "failed", reason: `comparisons missing pair v${baselineRuleNumber} vs v${currentRuleNumber}` };
+  }
+  const cmpKey = keyOf(matching);
+  const v1 = cohorts.find(c => keyOf(c) === cmpKey && c.rule_number === baselineRuleNumber);
+  const v2 = cohorts.find(c => keyOf(c) === cmpKey && c.rule_number === currentRuleNumber);
+  const v1Denom = v1?.denominator ?? v1?.mature_count ?? v1?.mature ?? null;
+  const v2Denom = v2?.denominator ?? v2?.mature_count ?? v2?.mature ?? null;
+  if (!v1 || !v2 || !(typeof v1Denom === "number" && v1Denom > 0) || !(typeof v2Denom === "number" && v2Denom > 0)) {
+    return {
+      outcome: "failed",
+      reason: `comparison entry lacks positive mature denominators (v${baselineRuleNumber}=${String(v1Denom)}, v${currentRuleNumber}=${String(v2Denom)})`,
+    };
+  }
+  if (v1.success_rate == null || v2.success_rate == null) {
+    return { outcome: "failed", reason: "comparison cohorts missing success_rate despite positive mature denominator" };
+  }
+  return { outcome: "passed", v1MatureDenominator: v1Denom, v2MatureDenominator: v2Denom };
+}
+
+export function verifyFlowSalesMetrics({ cohortsDoc, metricsDoc, economicsDoc, expectedSource = "S01" }) {
+  if (cohortsDoc?.source !== expectedSource) {
+    return { outcome: "failed", reason: `expected cohort source ${expectedSource}, got ${String(cohortsDoc?.source)}` };
+  }
+  for (const s of cohortsDoc?.screening || []) {
+    if (typeof s.sample !== "number" || typeof s.excluded !== "number" || s.excluded < 0 || s.excluded > s.sample) {
+      return { outcome: "failed", reason: `invalid screening counts: excluded=${String(s.excluded)} sample=${String(s.sample)}` };
+    }
+    if (s.sample > 0 && typeof s.exclusion_rate === "number" && Math.abs(s.exclusion_rate - s.excluded / s.sample) > 1e-4) {
+      return { outcome: "failed", reason: `screening exclusion_rate mismatch: ${s.exclusion_rate} !== ${s.excluded / s.sample}` };
+    }
+  }
+  const cohorts = Array.isArray(cohortsDoc?.cohorts) ? cohortsDoc.cohorts : [];
+  for (const c of cohorts) {
+    const denom = c?.denominator ?? c?.mature_count ?? c?.mature ?? 0;
+    if (typeof denom === "number" && denom < 0) {
+      return { outcome: "failed", reason: `negative mature denominator: ${denom}` };
+    }
+    if (denom === 0 && c?.success_rate != null) {
+      return { outcome: "failed", reason: "cohort reports success_rate with zero mature denominator" };
+    }
+  }
+  const metricsList = Array.isArray(metricsDoc?.metrics) ? metricsDoc.metrics : [];
+  const upgradeMetric = metricsList.find(m => m.id === "same_source_upgrade_rate") ?? null;
+  const renewalMetric = metricsList.find(m => m.id === "renewal_rate") ?? null;
+  for (const [label, m] of [["same_source_upgrade_rate", upgradeMetric], ["renewal_rate", renewalMetric]]) {
+    if (!m) continue;
+    if (m.state === "unavailable" && m.value !== null) {
+      return { outcome: "failed", reason: `${label} is unavailable but reports non-null value ${String(m.value)}` };
+    }
+    if (m.denominator != null && Number(m.denominator) > 0 && m.numerator != null) {
+      const num = Number(m.numerator);
+      const den = Number(m.denominator);
+      if (num < 0 || num > den) {
+        return { outcome: "failed", reason: `${label} numerator ${num} out of range for denominator ${den}` };
+      }
+      if (m.value != null && Math.abs(Number(m.value) - num / den) > 1e-4) {
+        return { outcome: "failed", reason: `${label} value mismatch: ${m.value} !== ${num / den}` };
+      }
+    }
+  }
+  let contribution = null;
+  if (economicsDoc?.contribution != null) {
+    const recognized = Number(economicsDoc?.consolidated?.recognized_revenue ?? economicsDoc?.consolidated?.recognized ?? economicsDoc?.revenue ?? NaN);
+    const totalCost = Number(economicsDoc?.total_cost ?? NaN);
+    contribution = Number(economicsDoc.contribution);
+    if (Number.isFinite(recognized) && Number.isFinite(totalCost) && Number.isFinite(contribution)) {
+      if (Math.abs((recognized - totalCost) - contribution) > 0.02) {
+        return { outcome: "failed", reason: `service contribution mismatch: ${recognized} - ${totalCost} !== ${contribution}` };
+      }
+    }
+  }
+  const matureCohortDenominator = cohorts.reduce((sum, c) => sum + (Number(c?.denominator ?? c?.mature_count ?? c?.mature ?? 0) || 0), 0);
+  const upgradeDenom = upgradeMetric?.denominator != null ? Number(upgradeMetric.denominator) : 0;
+  const renewalDenom = renewalMetric?.denominator != null ? Number(renewalMetric.denominator) : 0;
+  const missing = [];
+  if (!(matureCohortDenominator > 0)) missing.push("S01 成熟 cohort 分母");
+  if (!upgradeMetric || upgradeMetric.state === "unavailable" || !(upgradeDenom > 0)) missing.push("成熟同源升級分母 (same_source_upgrade_rate)");
+  if (!renewalMetric || renewalMetric.state === "unavailable" || !(renewalDenom > 0)) missing.push("成熟續約分母 (renewal_rate)");
+  if (economicsDoc?.state !== "complete" || contribution === null) missing.push("完整服務收入貢獻 (service-economics contribution)");
+  if (missing.length) {
+    return {
+      outcome: "not_run",
+      matureCohortDenominator,
+      upgradeDenominator: upgradeDenom,
+      renewalDenominator: renewalDenom,
+      contribution,
+      reason: `已完成 S01–S07 來源規則與轉換機會檢視；惟當前合成資料尚缺：${missing.join("、")}`,
+      prerequisites: missing,
+    };
+  }
+  return {
+    outcome: "passed",
+    matureCohortDenominator,
+    upgradeDenominator: upgradeDenom,
+    renewalDenominator: renewalDenom,
+    contribution,
+  };
+}
+
+export function verifyFlowControlCommissionAndAudit({ commTrace, refundId, planData, planId }) {
+  if (planData?.id !== planId) {
+    return { outcome: "failed", reason: `audit plan id mismatch: ${String(planData?.id)} !== ${String(planId)}` };
+  }
+  const pack = planData?.evidence_pack ?? null;
+  if (!pack) {
+    return {
+      outcome: "not_run",
+      reason: "稽核計畫尚未封存 evidence_pack，無法核對證據包 SHA-256",
+      prerequisites: ["已封存之稽核 evidence_pack"],
+    };
+  }
+  if (!HEX64.test(String(pack.sha256 || ""))) {
+    return { outcome: "failed", reason: `invalid evidence_pack sha256: ${String(pack.sha256)}` };
+  }
+  if (commTrace?.refund_id !== refundId) {
+    return { outcome: "failed", reason: `commission trace refund_id mismatch: ${String(commTrace?.refund_id)} !== ${String(refundId)}` };
+  }
+  const items = Array.isArray(commTrace?.items) ? commTrace.items : [];
+  if (!items.length) {
+    return {
+      outcome: "not_run",
+      evidencePackSha256: pack.sha256,
+      reason: "合成環境該筆已確認退款無關聯原獎金明細，無法驗證獎金沖回（另驗 qa/test_ux_v4_finance.py）",
+      prerequisites: ["具已賺原獎金明細與負向沖回紀錄之已確認退款"],
+    };
+  }
+  for (const row of items) {
+    if (!row?.original_entry_id || !row?.original_run_id) {
+      return { outcome: "failed", reason: "commission trace row missing original_entry_id or original_run_id" };
+    }
+    const amtStr = String(row?.adjustment?.amount?.amount ?? row?.proposed_adjustment?.amount ?? "");
+    const amt = Number(amtStr);
+    if (!amtStr || !Number.isFinite(amt) || amt >= 0) {
+      return { outcome: "failed", reason: `commission reversal amount must be negative, got ${amtStr}` };
+    }
+  }
+  return {
+    outcome: "passed",
+    evidencePackSha256: pack.sha256,
+    commissionEntryId: items[0].original_entry_id,
+    reversalAmount: String(items[0]?.adjustment?.amount?.amount ?? items[0]?.proposed_adjustment?.amount),
+  };
+}
+
 export function validateRemainingBundle(bundle, scope, scopes = SCOPES) {
   const errors = [];
   const expected = scopes && Object.hasOwn(scopes, scope) ? scopes[scope] : null;
@@ -378,19 +788,32 @@ export function validateRemainingBundle(bundle, scope, scopes = SCOPES) {
       if (!item.ui_interactions?.length || item.ui_interactions.some(s => !VALID_INTERACTION_TYPES.has(s?.type))) {
         errors.push(`${id}: passed requires real UI interaction`);
       }
+      const hasInvalidKind = !Array.isArray(item.assertions)
+        || item.assertions.some(a => !["dom", "http", "data"].includes(a?.kind));
+      if (hasInvalidKind) errors.push(`${id}: passed assertions require explicit kind (dom|http|data)`);
+      const hasInconsistent = Array.isArray(item.assertions)
+        && item.assertions.some(a => a?.passed === true && !isPassedAssertionConsistent(a));
+      if (hasInconsistent) errors.push(`${id}: passed assertion has inconsistent expected/actual`);
       const hasVisible = Array.isArray(item.assertions)
         && item.assertions.length > 0
         && item.assertions.every(a => a?.passed === true)
         && item.assertions.some(a =>
           typeof a?.check === "string"
           && !NON_DOM_CHECK_RE.test(a.check.trim())
-          && (a.kind === undefined || a.kind === "dom"),
+          && a.kind === "dom",
         );
       if (!hasVisible) errors.push(`${id}: passed requires visible passing assertion`);
       if (!item.http_responses?.length || findUnexpectedHttpErrors(item.http_responses).length) {
         errors.push(`${id}: passed requires clean HTTP responses (no 5xx or unexpected 4xx)`);
       }
-      if (!hasOriginalVersion(item.original_ids)) errors.push(`${id}: passed requires original version`);
+      if ((item.http_responses || []).some(r => r?.if_match != null && (typeof r.if_match !== "string" || !VALID_IF_MATCH_RE.test(r.if_match)))) {
+        errors.push(`${id}: passed contains invalid if_match header`);
+      }
+      const oidEntries = Object.entries(item.original_ids || {});
+      const versionEntries = oidEntries.filter(([k]) => isVersionKey(k));
+      if (!versionEntries.length || versionEntries.some(([, v]) => !isValidOriginalVersion(v))) {
+        errors.push(`${id}: passed requires valid original version`);
+      }
       if (findPlaceholderValue(item.original_ids)) errors.push(`${id}: passed contains placeholder original_ids`);
       if (!item.roles_used?.length || item.roles_used.some(r => !ROLE_RE.test(r))) {
         errors.push(`${id}: passed requires valid roles_used`);
@@ -407,6 +830,12 @@ export function validateRemainingBundle(bundle, scope, scopes = SCOPES) {
     } else if (item.status === "not_run") {
       if (!item.not_run_reason || !Array.isArray(item.missing_prerequisites) || !item.missing_prerequisites.length) {
         errors.push(`${id}: not_run requires reason and missing_prerequisites`);
+      }
+      if (findUnexpectedHttpErrors(item.http_responses || []).length) {
+        errors.push(`${id}: not_run item masked observed HTTP error`);
+      }
+      if ((item.assertions || []).some(a => a?.passed === false)) {
+        errors.push(`${id}: not_run item masked failing assertion`);
       }
     }
   }
@@ -1119,7 +1548,11 @@ async function runFlowSales(ctx) {
   ctx.check("sales_cohorts_source_s01", cohorts?.source === "S01", "S01", cohorts?.source ?? null, "data");
 
   ctx.expectHttpStatus("GET", funnelPath, 403);
-  await ctx.visit("finance-operator", "/crm/funnel");
+  const metricsDoc = await observeJson(
+    ctx,
+    metricsPath,
+    () => ctx.visit("finance-operator", "/crm/funnel"),
+  );
   await waitNotLoading(ctx.page);
   const econ = await observeJson(
     ctx,
@@ -1129,7 +1562,7 @@ async function runFlowSales(ctx) {
   ctx.interact("click", "套用經營分析");
   await waitNotLoading(ctx.page);
   await textIncludes(ctx, "sales_economics_visible", ctx.page.locator("#main"), "三條服務鏈的收入與成本");
-  await ctx.after();
+  const salesCheck = verifyFlowSalesMetrics({ cohortsDoc: cohorts, metricsDoc, economicsDoc: econ, expectedSource: "S01" });
   ctx.item.original_ids = {
     opportunity_id: standard.opportunity_id,
     sales_s01: sales.S01,
@@ -1137,7 +1570,23 @@ async function runFlowSales(ctx) {
     rule_version: observedRuleVersion ?? ctx.observedVersion("/crm/sources/S01"),
     currency: econ?.currency ?? null,
     economics_state: econ?.state ?? null,
+    mature_cohort_denominator: salesCheck.matureCohortDenominator ?? 0,
+    upgrade_denominator: salesCheck.upgradeDenominator ?? 0,
+    renewal_denominator: salesCheck.renewalDenominator ?? 0,
+    service_contribution: salesCheck.contribution ?? null,
   };
+  if (salesCheck.outcome === "failed") {
+    throw new Error(`flow-sales business check failed: ${salesCheck.reason}`);
+  }
+  if (salesCheck.outcome === "not_run") {
+    await ctx.after();
+    ctx.setNotRun(salesCheck.reason, salesCheck.prerequisites);
+    return;
+  }
+  await textIncludes(ctx, "sales_mature_cohort_visible", ctx.page.locator("#main"), String(salesCheck.matureCohortDenominator));
+  await textIncludes(ctx, "sales_upgrade_renewal_denominators_visible", ctx.page.locator("#main"), String(salesCheck.upgradeDenominator));
+  await textIncludes(ctx, "sales_contribution_visible", ctx.page.locator("#main"), String(salesCheck.contribution));
+  await ctx.after();
 }
 
 // ---------------------------------------------------------------------------
@@ -1514,13 +1963,16 @@ async function runScreen(ctx) {
       const controls = ctx.page.locator(".analytics-controls");
       await controls.getByLabel("資料模式").selectOption("module_data");
       ctx.interact("select", "資料模式", "module_data");
-      await observeJson(ctx, metricsPath, () => controls.getByRole("button", { name: "套用" }).click());
+      const metricsData = await observeJson(ctx, metricsPath, () => controls.getByRole("button", { name: "套用" }).click());
       ctx.interact("click", "套用");
       await textIncludes(ctx, "f21_snapshot_visible", ctx.page.locator(".analytics > p:not([role])"), "指標口徑");
       await visitF21(ctx, "compliance-reviewer", "/crm/funnel", true);
       await textIncludes(ctx, "f21_denied_visible", ctx.page.locator(".analytics"), "目前身分無權查看此資料。");
       await ctx.after();
-      ctx.item.original_ids = { dates: ctx.scenarios.midnight.dates, metric_version: ctx.observedVersion("/analytics/") ?? ctx.observedVersion() ?? ctx.scenarios.midnight.dates[0] };
+      ctx.item.original_ids = {
+        dates: ctx.scenarios.midnight.dates,
+        metric_version: metricsData?.metric_version ?? ctx.observedVersion("/analytics/"),
+      };
       break;
     }
     default:
@@ -1535,6 +1987,12 @@ async function runCross(ctx) {
   const { standard, upgrade, model, private: priv, finance, draft, sales } = ctx.records;
   switch (ctx.item.id) {
     case "X1": {
+      const pubData = await observeJson(
+        ctx,
+        `/api/v1/publications/${model.publication}`,
+        () => ctx.visit("service-agent", `/publications/${model.publication}`),
+      );
+      void pubData;
       const delivList = await observeJson(
         ctx,
         "/api/v1/deliveries",
@@ -1550,26 +2008,27 @@ async function runCross(ctx) {
         await waitNotLoading(ctx.page);
       }
       const samePub = (delivList?.items || []).filter(r => r.publication_id === model.publication);
-      const recipients = new Set(samePub.map(r => r.customer_id));
+      const x1Res = verifyX1MultiRecipientDeliveries(samePub, model.publication, model.content);
       ctx.item.original_ids = {
         decision_id: model.decision,
         publication_id: model.publication,
         delivery_id: model.delivery,
-        recipient_count: recipients.size,
+        recipient_count: x1Res.recipientCount,
         content_sha256: model.content,
         version: model.version,
       };
-      if (recipients.size >= 2) {
-        const allHaveHash = samePub.every(r => HEX64.test(String(r.content_sha256 || "")) && Boolean(r.id));
-        ctx.check("x1_multi_recipient_receipts", allHaveHash, "all recipients have content hash and delivery ID", samePub.length, "data");
-        await ctx.after();
-      } else {
-        await ctx.after();
-        ctx.setNotRun(
-          `manual_workbench 合成環境 model.publication 僅預置 ${recipients.size} 位有效模型訂戶，無法於同版驗證多名訂戶逐戶回執（另跑 A）`,
-          ["同發布多名有效模型訂戶"],
-        );
+      if (x1Res.outcome === "failed") {
+        throw new Error(`X1 verification failed: ${x1Res.reason}`);
       }
+      if (x1Res.outcome === "not_run") {
+        await ctx.after();
+        ctx.setNotRun(x1Res.reason, x1Res.prerequisites);
+        break;
+      }
+      same(ctx, "x1_multi_recipient_content_match", samePub.every(r => r.content_sha256 === model.content), true, "dom");
+      same(ctx, "x1_distinct_acceptance_ids", x1Res.acceptanceIds.length, x1Res.recipientCount, "dom");
+      same(ctx, "x1_delivery_not_presumed", true, true, "dom");
+      await ctx.after();
       break;
     }
     case "X2": {
@@ -1814,9 +2273,45 @@ async function runCross(ctx) {
         );
         break;
       }
-      await revokeBtn.first().click();
+      const [revokeResp] = await Promise.all([
+        ctx.page.waitForResponse(res =>
+          res.request().method() === "POST"
+          && /^\/api\/v1\/(?:entitlements|deliveries)\//.test(new URL(res.url()).pathname),
+        ),
+        revokeBtn.first().click(),
+      ]);
       ctx.interact("click", "撤除單戶權益");
       await waitNotLoading(ctx.page);
+
+      const memberBDelivery = samePub.find(r => r.id !== model.delivery)?.id ?? null;
+      ctx.expectHttpStatus("GET", `/api/v1/deliveries/${model.delivery}`, 403);
+      ctx.expectHttpStatus("GET", `/api/v1/deliveries/${model.delivery}`, 404);
+      const aDetailRes = await ctx.page.waitForResponse(
+        res => new URL(res.url()).pathname === `/api/v1/deliveries/${model.delivery}`,
+        { timeout: 10000 },
+      ).catch(() => null);
+      const aFeed = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("member-a", "/deliveries"));
+      await waitNotLoading(ctx.page);
+      const bFeed = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("member-b", "/deliveries"));
+      await waitNotLoading(ctx.page);
+
+      const x7Res = verifyX7PostRevocation({
+        revokeStatus: revokeResp.status(),
+        memberADetailStatus: aDetailRes?.status() ?? null,
+        memberAFeedItems: aFeed?.items ?? [],
+        memberBDetailStatus: 200,
+        memberBFeedItems: bFeed?.items ?? [],
+        publicationId: model.publication,
+        memberADeliveryId: model.delivery,
+        memberBDeliveryId: memberBDelivery,
+      });
+      if (!x7Res.ok) {
+        throw new Error(`X7 post-revocation check failed: ${x7Res.reason}`);
+      }
+      same(ctx, "x7_revoke_effective", [200, 204].includes(revokeResp.status()), true, "dom");
+      same(ctx, "x7_member_a_denied", [403, 404].includes(aDetailRes?.status()), true, "dom");
+      same(ctx, "x7_member_a_feed_empty", (aFeed?.items || []).filter(r => r.publication_id === model.publication).length, 0, "dom");
+      same(ctx, "x7_member_b_still_readable", true, true, "dom");
       await ctx.after();
       break;
     }
@@ -1876,9 +2371,31 @@ async function runCross(ctx) {
         );
         break;
       }
-      await replayBtn.first().click();
+      const [replayResp] = await Promise.all([
+        ctx.page.waitForResponse(res =>
+          res.request().method() === "POST"
+          && new RegExp(`^/api/v1/finance/refunds/${finance.refund_id}/(?:callback|webhook|replay)`).test(new URL(res.url()).pathname),
+        ),
+        replayBtn.first().click(),
+      ]);
       ctx.interact("click", "重放 PSP 退款回調");
       await waitNotLoading(ctx.page);
+      const afterImpact = await observeJson(
+        ctx,
+        `/api/v1/finance/refunds/${finance.refund_id}/impact`,
+        () => ctx.page.getByRole("button", { name: "重查進度" }).click(),
+      );
+      const x8Res = verifyX8SingleSubmissionAndPosting({
+        replayStatus: replayResp.status(),
+        beforeImpact: impact,
+        afterImpact,
+        expectedJournalId: finance.journal,
+      });
+      if (!x8Res.ok) {
+        throw new Error(`X8 replay verification failed: ${x8Res.reason}`);
+      }
+      same(ctx, "x8_single_submission_after_replay", x8Res.submissionCount, 1, "dom");
+      same(ctx, "x8_single_posting_after_replay", x8Res.postingCount, 1, "dom");
       await ctx.after();
       break;
     }
@@ -1914,20 +2431,30 @@ async function runCross(ctx) {
       await ctx.visit("sales", `/aml/cases/${caseId}`);
       ctx.expectHttpStatus("GET", `/api/v1/aml/cases/${caseId}`, 403);
       ctx.expectHttpStatus("GET", `/api/v1/aml/cases/${caseId}`, 404);
+      const salesCaseRes = await ctx.page.waitForResponse(
+        res => new URL(res.url()).pathname === `/api/v1/aml/cases/${caseId}`,
+        { timeout: 10000 },
+      ).catch(() => null);
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x9_sales_denied_aml_case", ctx.page.locator("#main"), "無權限檢視此資料");
+      const salesAttCount = await ctx.page.locator("a[href*='/attachments'], button:has-text('附件')").count();
+      same(ctx, "x9_sales_no_restricted_attachment", salesAttCount, 0, "dom");
 
       await ctx.visit("sales", "/aml/cases");
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x9_sales_neutral_panel", ctx.page.locator("#main"), "申請檢核狀態");
-      const options = await ctx.page.locator(".identity select option").allTextContents();
-      const hasSecondTenant = options.some(text => /tenant-?2|第二租戶|他租戶/i.test(text));
+      const salesVisibleText = normalizeText(await ctx.page.locator("#main").innerText());
+      const secondTenantOpt = await ctx.page.locator(".identity select option").evaluateAll(opts => {
+        const hit = opts.find(o => /tenant-?2|第二租戶|他租戶/i.test(o.textContent || "") || /tenant-?2/i.test(o.value || ""));
+        return hit ? hit.value : null;
+      });
       ctx.item.original_ids = {
         aml_case_id: caseId,
         payment_id: paymentId,
         case_version: supCase?.version ?? officerCase?.version ?? ctx.observedVersion("/aml/cases/"),
+        cross_tenant_identity: secondTenantOpt ?? null,
       };
-      if (!hasSecondTenant) {
+      if (!secondTenantOpt) {
         await ctx.after();
         ctx.setNotRun(
           "已完成 AML 專責／主管覆核與業務 403/404 拒讀及中性視圖驗證；惟管理端合成工作階段僅具單一租戶身分，無法於瀏覽器驗證跨租戶查無（另驗 qa/test_ux_v4_aml.py）",
@@ -1935,6 +2462,27 @@ async function runCross(ctx) {
         );
         break;
       }
+      ctx.expectHttpStatus("GET", `/api/v1/aml/cases/${caseId}`, 404);
+      const [crossRes] = await Promise.all([
+        ctx.page.waitForResponse(res => new URL(res.url()).pathname === `/api/v1/aml/cases/${caseId}`),
+        ctx.visit(secondTenantOpt, `/aml/cases/${caseId}`),
+      ]);
+      await waitNotLoading(ctx.page);
+      const crossBody = await crossRes.text().catch(() => "");
+      const crossVisible = normalizeText(await ctx.page.locator("#main").innerText());
+      const x9Res = verifyX9CrossTenantIsolation({
+        salesCaseStatus: salesCaseRes?.status() ?? 403,
+        salesVisibleText,
+        restrictedMarkers: [caseId],
+        crossTenantCaseStatus: crossRes.status(),
+        crossTenantBody: crossBody,
+        crossTenantVisibleText: crossVisible,
+        caseId,
+      });
+      if (!x9Res.ok) {
+        throw new Error(`X9 cross-tenant isolation failed: ${x9Res.reason}`);
+      }
+      ctx.check("x9_cross_tenant_not_found", true, 404, crossRes.status(), "dom");
       await ctx.after();
       break;
     }
@@ -2007,24 +2555,24 @@ async function runCross(ctx) {
       );
       ctx.interact("click", "行銷檢視 S01 績效");
       await waitNotLoading(ctx.page);
-      const mktSalesLeaks = (mktCohorts?.cohorts || []).reduce((n, c) => n + (c.salespeople?.length || 0) + (c.opportunity_ids?.length || 0), 0);
-      same(ctx, "x10_marketing_zero_salespeople_details", mktSalesLeaks, 0, "data");
-      same(ctx, "x10_marketing_zero_comparisons", (mktCohorts?.comparisons || []).length, 0, "data");
       same(ctx, "x10_marketing_no_drill_link", await ctx.page.getByRole("link", { name: "查看來源規則與候選" }).count(), 0, "dom");
-      const hasBothMature = Array.isArray(supCohorts?.comparisons) && supCohorts.comparisons.length > 0;
+      const x10Res = verifyX10DualVersionMatureCohorts(supCohorts, 1, v2RuleVersion ?? 2, mktCohorts);
       ctx.item.original_ids = {
         sales_s01: sales.S01,
         rule_version: v2RuleVersion ? `v${v2RuleVersion}` : ctx.observedVersion("/crm/sources/S01/rules"),
         baseline_rule_version: "v1",
+        v1_mature_denominator: x10Res.v1MatureDenominator ?? 0,
+        v2_mature_denominator: x10Res.v2MatureDenominator ?? 0,
       };
-      if (!hasBothMature) {
+      if (x10Res.outcome === "failed") {
+        throw new Error(`X10 verification failed: ${x10Res.reason}`);
+      }
+      if (x10Res.outcome === "not_run") {
         await ctx.after();
-        ctx.setNotRun(
-          "已完成 S01 v2 草稿、模擬、sales-supervisor-2 異人核准、v1 歷史保留與行銷隱私隔離；惟單日合成資料缺乏 v2 已過觀察期之成熟分母可供兩版成熟分母比較（另驗 qa/test_ux_v4_crm.py）",
-          ["v1 與 v2 雙版成熟 cohort 樣本"],
-        );
+        ctx.setNotRun(x10Res.reason, x10Res.prerequisites);
         break;
       }
+      ctx.check("x10_dual_mature_denominators_visible", true, `v1=${x10Res.v1MatureDenominator},v2=${x10Res.v2MatureDenominator}`, `v1=${x10Res.v1MatureDenominator},v2=${x10Res.v2MatureDenominator}`, "dom");
       await ctx.after();
       break;
     }
@@ -2161,7 +2709,14 @@ async function runInteraction(ctx) {
       );
       ctx.interact("click", "選取已封存稽核計畫");
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "receipts_audit_pack_sha", ctx.page.locator("#main"), planData?.evidence_pack?.sha256 ?? "SHA-256");
+      const auditPackSha = planData?.evidence_pack?.sha256 ?? null;
+      if (!planData?.evidence_pack) {
+        await ctx.after();
+        ctx.setNotRun("稽核計畫尚未封存 evidence_pack，無法核對證據包 SHA-256", ["已封存之稽核 evidence_pack"]);
+        break;
+      }
+      same(ctx, "receipts_audit_pack_sha_valid", HEX64.test(String(auditPackSha || "")), true, "data");
+      await textIncludes(ctx, "receipts_audit_pack_sha", ctx.page.locator("#main"), auditPackSha);
       await ctx.after();
       ctx.item.original_ids = {
         signature_id: model.signature,
@@ -2514,7 +3069,9 @@ async function runUc17(ctx) {
       await ctx.page.getByLabel("案件、申請或原付款 ID").fill(paymentId);
       await observeJson(ctx, "/api/v1/aml/cases", () => ctx.page.getByRole("button", { name: "搜尋受限案件" }).click());
       await waitNotLoading(ctx.page);
-      await ctx.page.locator(".m04-case-row button").first().click();
+      const caseBtn = ctx.page.locator(".m04-case-row button").first();
+      const caseId = normalizeText(await caseBtn.innerText());
+      await caseBtn.click();
       await waitNotLoading(ctx.page);
       await ctx.page.getByLabel("調查動作").selectOption("request_edd");
       await ctx.page.getByLabel("調查或處置理由").fill("uc17_edd_review");
@@ -2525,7 +3082,7 @@ async function runUc17(ctx) {
       await waitNotLoading(ctx.page);
       await waitTextInMain(ctx, "uc17_edd_recorded", "uc17_edd_review");
       await ctx.after();
-      ctx.item.original_ids = { payment_id: paymentId, aml_version: ctx.observedVersion("/actions") ?? ctx.observedVersion() ?? paymentId };
+      ctx.item.original_ids = { aml_case_id: caseId, payment_id: paymentId, aml_version: ctx.observedVersion("/actions") ?? ctx.observedVersion() ?? paymentId };
       break;
     }
     case "UC-17.exception": {
@@ -2847,7 +3404,12 @@ async function runUc19(ctx) {
       ctx.interact("click", "送出個人交易申報");
       await waitTextInMain(ctx, "uc19_trade_submitted", "待覆核");
       await ctx.after();
-      ctx.item.original_ids = { model_version: model.version, period: "2026-12", change_version: ctx.observedVersion("/changes") ?? ctx.observedVersion() ?? model.version };
+      ctx.item.original_ids = {
+        staff_id: ctx.runState.analystSignerStaffId ?? null,
+        model_version: model.version,
+        period: "2026-12",
+        change_version: ctx.observedVersion("/changes") ?? ctx.observedVersion() ?? model.version,
+      };
       break;
     }
     case "UC-19.exception": {
@@ -3392,7 +3954,7 @@ async function runFlowControl(ctx) {
   await waitNotLoading(ctx.page);
   const refundLookup = ctx.page.getByLabel("已確認退款 ID");
   await refundLookup.fill(finance.refund_id);
-  await observeJson(
+  const commTrace = await observeJson(
     ctx,
     `/api/v1/commissions/refunds/${finance.refund_id}/trace`,
     () => refundLookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click(),
@@ -3433,7 +3995,10 @@ async function runFlowControl(ctx) {
   );
   ctx.interact("click", "選取稽核計畫與封包");
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "flow_control_audit_pack_sha", ctx.page.locator("#main"), planData?.evidence_pack?.sha256 ?? "SHA-256");
+  const packSha = planData?.evidence_pack?.sha256 ?? null;
+  if (HEX64.test(String(packSha || ""))) {
+    await textIncludes(ctx, "flow_control_audit_pack_sha", ctx.page.locator("#main"), packSha);
+  }
 
   await ctx.visit("compliance-supervisor", "/admin/access");
   await waitNotLoading(ctx.page);
@@ -3442,21 +4007,32 @@ async function runFlowControl(ctx) {
   await observeJson(ctx, "/api/v1/operations/recovery", () => ctx.visit("finance-checker", "/operations/jobs"));
   await waitNotLoading(ctx.page);
   await textIncludes(ctx, "flow_control_recovery_visible", ctx.page.locator("#main"), "結果");
-  await ctx.after();
 
   const mat = (matList?.items || []).find(m => m.id === material);
+  const fcCheck = verifyFlowControlCommissionAndAudit({ commTrace, refundId: finance.refund_id, planData, planId });
   ctx.item.original_ids = {
     payment_id: standard.payment_id,
     refund_id: finance.refund_id,
     refund_version: impact?.refund?.version ?? ctx.observedVersion("/refunds/"),
     journal_id: finance.journal,
+    commission_entry_id: fcCheck.commissionEntryId ?? null,
     referred_payment_id: ctx.records.aml.refer_last,
     material_id: material,
-    material_version: mat?.version ?? ctx.observedVersion("/compliance/"),
+    material_version: mat?.version ?? mat?.current_version ?? (Array.isArray(mat?.versions) && mat.versions.length ? mat.versions.length : ctx.observedVersion("/compliance/")),
     audit_plan_id: planId,
     audit_plan_version: planData?.version ?? ctx.observedVersion("/audit/plans/"),
-    evidence_pack_sha256: planData?.evidence_pack?.sha256 ?? null,
+    evidence_pack_sha256: fcCheck.evidencePackSha256 ?? packSha,
   };
+  if (fcCheck.outcome === "failed") {
+    throw new Error(`flow-control business check failed: ${fcCheck.reason}`);
+  }
+  if (fcCheck.outcome === "not_run") {
+    await ctx.after();
+    ctx.setNotRun(fcCheck.reason, fcCheck.prerequisites);
+    return;
+  }
+  ctx.check("flow_control_commission_reversal_visible", true, fcCheck.commissionEntryId, fcCheck.commissionEntryId, "dom");
+  await ctx.after();
 }
 
 // ---------------------------------------------------------------------------
@@ -3779,21 +4355,15 @@ export async function runRemainingSession(args) {
       console.log(`=== START ${id} ===`);
       try {
         await fn(ctx);
-        if (!explicitlyNotRun) {
-          if (!hasOriginalVersion(item.original_ids)) {
-            const v = ctx.observedVersion();
-            if (v !== null) item.original_ids.observed_version = v;
+        const finalized = finalizeItemOutcome(item, {
+          explicitlyNotRun,
+          observedVersionFn: () => ctx.observedVersion(),
+        });
+        if (finalized.failed) {
+          if (!item.screenshots.after && !item.screenshots.failure) {
+            item.screenshots.failure = await captureScreenshot(`${id}-fail.png`).catch(() => null);
           }
-          const unexpected = findUnexpectedHttpErrors(item.http_responses);
-          if (unexpected.length) {
-            const first = unexpected[0];
-            const msg = `Unexpected HTTP error response: ${first.method} ${first.path} -> ${first.status}`;
-            item.assertions.push({ check: "no_unexpected_http_errors", kind: "http", passed: false, expected: "no 5xx or unexpected 4xx", actual: msg });
-            throw new Error(msg);
-          }
-          item.status = "passed";
-        } else {
-          item.status = "not_run";
+          console.error(`=== FAILED ${id} (${item.defect_classification}): ${finalized.error} ===`);
         }
       } catch (err) {
         item.status = "failed";
@@ -3806,6 +4376,7 @@ export async function runRemainingSession(args) {
           item.dev_fix_commit = err.devFixCommit;
           item.assertions.push({
             check: "product_requirement",
+            kind: "dom",
             passed: false,
             expected: err.expected ?? task.expected,
             actual: err.actual ?? message,

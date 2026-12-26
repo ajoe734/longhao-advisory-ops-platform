@@ -68,7 +68,9 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         "prototype_version": None,
         "node_id": None,
         "observed_source_frame": None,
+        "observed_source_node_id": None,
         "observed_destination_frame": None,
+        "observed_destination_node_id": None,
         "screenshots": {"before": None, "after": None, "failure": None, "extra": []},
         "not_run_reason": None,
         "missing_prerequisites": [],
@@ -80,24 +82,47 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         item["missing_prerequisites"] = ["existing authorized Edge CDP session"]
     elif status == "passed":
         src, dst, node_id = _graph_frames(item_id)
+        src_node_id = f"200:{node_id.split(':')[1]}"
+        dst_node_id = f"300:{node_id.split(':')[1]}"
+        figma_url = f"https://www.figma.com/design/{rp.EXPECTED_PROTOTYPE_FILE_KEY}?node-id={dst_node_id}"
         b_name, a_name = f"{item_id}-b.png", f"{item_id}-a.png"
         b_png, a_png = _png_for(item_id + "B"), _png_for(item_id + "A")
         images[b_name], images[a_name] = _sha(b_png), _sha(a_png)
         if folder is not None:
             (folder / b_name).write_bytes(b_png)
             (folder / a_name).write_bytes(a_png)
+        assertions = [
+            {"check": "file_key_matches", "kind": "dom", "passed": True, "expected": rp.EXPECTED_PROTOTYPE_FILE_KEY, "actual": figma_url},
+            {"check": "prototype_version_matches", "kind": "dom", "passed": True, "expected": PROTO_VERSION, "actual": PROTO_VERSION},
+            {"check": "no_midrun_security_gate", "kind": "dom", "passed": True, "expected": "none", "actual": "none"},
+            {"check": "source_frame_matches_graph", "kind": "dom", "passed": True, "expected": src, "actual": src},
+            {"check": "destination_frame_matches_graph", "kind": "dom", "passed": True, "expected": dst, "actual": dst},
+            {
+                "check": "frame_transition_occurred",
+                "kind": "dom",
+                "passed": True,
+                "expected": "destination frame and node_id must differ from source",
+                "actual": f"{src} ({src_node_id}) -> {dst} ({dst_node_id})",
+            },
+        ]
+        if meta["nav_key"] in ("09", "10"):
+            assertions.append({
+                "check": "independent_transition_distinct",
+                "kind": "dom",
+                "passed": True,
+                "expected": "distinct from nav-index..08 and sibling 09/10",
+                "actual": f"{node_id}|{src}|{dst}",
+            })
         item.update(
             ui_interactions=[{"type": "click", "target": f"hotspot-{item_id}"}],
-            assertions=[
-                {"check": "file_key_matches", "kind": "dom", "passed": True, "expected": rp.EXPECTED_PROTOTYPE_FILE_KEY, "actual": rp.EXPECTED_PROTOTYPE_FILE_KEY},
-                {"check": "source_frame_matches_graph", "kind": "dom", "passed": True, "expected": src, "actual": src},
-                {"check": "destination_frame_matches_graph", "kind": "dom", "passed": True, "expected": dst, "actual": dst},
-            ],
+            assertions=assertions,
             operator_session="cdp-target:mock-tab-1",
             prototype_version=PROTO_VERSION,
             node_id=node_id,
             observed_source_frame=src,
+            observed_source_node_id=src_node_id,
             observed_destination_frame=dst,
+            observed_destination_node_id=dst_node_id,
             screenshots={
                 "before": {"file": b_name, "sha256": images[b_name]},
                 "after": {"file": a_name, "sha256": images[a_name]},
@@ -125,6 +150,7 @@ def _build_bundle(
     scope: str = "uc01-nav",
     session_mode: str = "unauthenticated_probe",
     status: str = "not_run",
+    runner_sha: str = RUNNER_SHA,
     mutator=None,
 ) -> tuple[dict[str, object], dict[str, object], str]:
     images: dict[str, str] = {}
@@ -136,11 +162,12 @@ def _build_bundle(
         "product_sha": rp.EXPECTED_PRODUCT_SHA,
         "target": rp.EXPECTED_PRODUCT_SHA,
         "tool_sha": rp.EXPECTED_TOOL_SHA,
-        "runner_sha": RUNNER_SHA,
+        "runner_sha": runner_sha,
         "uat_pr": rp.EXPECTED_UAT_PR,
         "scope": scope,
         "prototype_file_key": rp.EXPECTED_PROTOTYPE_FILE_KEY,
         "prototype_version": PROTO_VERSION if status == "passed" else None,
+        "operator_session": "cdp-target:mock-tab-1" if session_mode == "existing_authorized_cdp" and status == "passed" else None,
         "session_mode": session_mode,
         "credentials_read": False,
         "paid_action_attempted": False,
@@ -166,7 +193,7 @@ def _build_bundle(
         "product_sha": rp.EXPECTED_PRODUCT_SHA,
         "target": rp.EXPECTED_PRODUCT_SHA,
         "tool_sha": rp.EXPECTED_TOOL_SHA,
-        "runner_sha": RUNNER_SHA,
+        "runner_sha": runner_sha,
         "scope": scope,
         "expected_ids": list(ids),
         "coverage_sha256": rp.COVERAGE_SHA256,
@@ -263,13 +290,22 @@ class MockCdpServer:
         auth_gate: bool = False,
         captcha_gate: bool = False,
         wrong_dest_for: dict[str, str] | None = None,
+        source_frame_mismatch_for: dict[str, str] | None = None,
+        no_transition_for: set[str] | None = None,
+        post_click_gate_for: dict[str, str] | None = None,
     ) -> None:
         self.tab_url = tab_url
         self.version = version
         self.auth_gate = auth_gate
         self.captcha_gate = captcha_gate
         self.wrong_dest_for = wrong_dest_for or {}
+        self.source_frame_mismatch_for = source_frame_mismatch_for or {}
+        self.no_transition_for = no_transition_for or set()
+        self.post_click_gate_for = post_click_gate_for or {}
         self.current_frame = "00 索引"
+        self.current_node_id = "200:0"
+        self.current_url = tab_url
+        self.active_post_gate: str | None = None
         self.clicks: list[tuple[int, int]] = []
         self.shot_counter = 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -279,22 +315,26 @@ class MockCdpServer:
         self.port = self.sock.getsockname()[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.stop_event = threading.Event()
-        self.node_transitions: dict[tuple[int, int], tuple[str, str]] = {}
+        self.node_transitions: dict[tuple[int, int], tuple[str, str, str]] = {}
+        self.src_node_frames: dict[str, str] = {}
         self.node_map: dict[str, dict[str, object]] = {}
         for idx, item_id in enumerate(rp.SCOPES["uc01-nav"]):
             src, dst, node_id = _graph_frames(item_id)
+            src_node_id = f"200:{idx}"
+            dst_node_id = f"300:{idx}"
             x, y = 100 + idx * 10, 200 + idx * 10
             self.node_map[item_id] = {
                 "label": f"hotspot-{item_id}",
                 "node_id": node_id,
                 "source_frame": src,
-                "source_node_id": f"200:{idx}",
+                "source_node_id": src_node_id,
                 "x": x,
                 "y": y,
                 "width": 40,
                 "height": 20,
             }
-            self.node_transitions[(x, y)] = (item_id, self.wrong_dest_for.get(item_id, dst))
+            self.src_node_frames[src_node_id] = self.source_frame_mismatch_for.get(item_id, src)
+            self.node_transitions[(x, y)] = (item_id, self.wrong_dest_for.get(item_id, dst), dst_node_id)
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
 
@@ -364,19 +404,27 @@ class MockCdpServer:
                     method = req.get("method")
                     params = req.get("params") or {}
                     result: dict[str, object] = {}
-                    if method == "Runtime.evaluate":
+                    if method == "Page.navigate":
+                        nav_url = str(params.get("url") or self.tab_url)
+                        self.current_url = nav_url
+                        if "node-id=" in nav_url:
+                            raw_nid = nav_url.split("node-id=", 1)[1].split("&", 1)[0].replace("%3A", ":").replace("%3a", ":")
+                            self.current_node_id = raw_nid
+                            if raw_nid in self.src_node_frames:
+                                self.current_frame = self.src_node_frames[raw_nid]
+                    elif method == "Runtime.evaluate":
                         result = {
                             "result": {
                                 "type": "object",
                                 "value": {
-                                    "href": self.tab_url,
+                                    "href": self.current_url,
                                     "title": "UX4 Prototype",
-                                    "authGate": self.auth_gate,
-                                    "captchaGate": self.captcha_gate,
-                                    "paywallGate": False,
+                                    "authGate": self.auth_gate or self.active_post_gate == "auth",
+                                    "captchaGate": self.captcha_gate or self.active_post_gate == "captcha",
+                                    "paywallGate": self.active_post_gate == "paywall",
                                     "version": self.version,
                                     "currentFrame": self.current_frame,
-                                    "currentNodeId": "100:1",
+                                    "currentNodeId": self.current_node_id,
                                 },
                             }
                         }
@@ -385,8 +433,13 @@ class MockCdpServer:
                             pos = (int(params["x"]), int(params["y"]))
                             self.clicks.append(pos)
                             if pos in self.node_transitions:
-                                _, dst = self.node_transitions[pos]
-                                self.current_frame = dst
+                                iid, dst, dst_nid = self.node_transitions[pos]
+                                if iid in self.post_click_gate_for:
+                                    self.active_post_gate = self.post_click_gate_for[iid]
+                                if iid not in self.no_transition_for:
+                                    self.current_frame = dst
+                                    self.current_node_id = dst_nid
+                                    self.current_url = f"{self.tab_url}?node-id={dst_nid}"
                     elif method == "Page.captureScreenshot":
                         self.shot_counter += 1
                         png = _png_for(f"shot-{self.shot_counter}")
@@ -518,13 +571,31 @@ class PrototypeReceiptTests(unittest.TestCase):
             ("wrong_source_frame", lambda p, _r, _f: p["items"][0].__setitem__("observed_source_frame", "wrong"), "source frame must be"),
             ("wrong_dest_frame", lambda p, _r, _f: p["items"][1].__setitem__("observed_destination_frame", "UC-01 例外"), "destination frame must be UC-01 正常"),
             ("drift_version", lambda p, _r, _f: p["items"][0].__setitem__("prototype_version", "drift"), "prototype_version mismatch"),
+            ("other_tab_session", lambda p, _r, _f: p["items"][-1].__setitem__("operator_session", "other-tab"), "operator_session"),
+            ("junk_nav10_src", lambda p, _r, _f: p["items"][-1].__setitem__("observed_source_frame", "UC-01 junk"), "must be valid UC-01 state frame"),
+            ("junk_nav10_dst", lambda p, _r, _f: p["items"][-1].__setitem__("observed_destination_frame", "UC-12 junk"), "must be valid prototype frame"),
+            ("wrong_actual_assert", lambda p, _r, _f: p["items"][-1]["assertions"][0].__setitem__("actual", "WRONG"), "file_key_matches actual"),
+            ("missing_kind", lambda p, _r, _f: p["items"][0]["assertions"][0].pop("kind"), "kind missing or invalid"),
+            ("same_src_dst_node", lambda p, _r, _f: p["items"][0].__setitem__("observed_destination_node_id", p["items"][0]["observed_source_node_id"]), "observed_destination_node_id must differ"),
             ("dup_nav09_transition", lambda p, _r, _f: p["items"][9].update(
                 node_id=p["items"][1]["node_id"],
                 observed_source_frame=p["items"][1]["observed_source_frame"],
+                observed_source_node_id=p["items"][1]["observed_source_node_id"],
                 observed_destination_frame=p["items"][1]["observed_destination_frame"],
+                observed_destination_node_id=p["items"][1]["observed_destination_node_id"],
+                assertions=[
+                    *p["items"][1]["assertions"],
+                    {
+                        "check": "independent_transition_distinct",
+                        "kind": "dom",
+                        "passed": True,
+                        "expected": "distinct from nav-index..08 and sibling 09/10",
+                        "actual": f"{p['items'][1]['node_id']}|{p['items'][1]['observed_source_frame']}|{p['items'][1]['observed_destination_frame']}",
+                    },
+                ],
             ), "duplicates nav-index..08"),
             ("http_only_assertion", lambda p, _r, _f: p["items"][0].__setitem__("assertions", [{"check": "http_status", "kind": "http", "passed": True, "expected": 200, "actual": 200}]), "visible DOM assertion"),
-            ("missing_graph_assertions", lambda p, _r, _f: p["items"][0].__setitem__("assertions", [{"check": "generic_dom", "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"}]), "source_frame_matches_graph"),
+            ("missing_graph_assertions", lambda p, _r, _f: p["items"][0].__setitem__("assertions", [{"check": "generic_dom", "kind": "dom", "passed": True, "expected": "ok", "actual": "ok"}]), "missing required passing DOM assertions"),
         ]
         for name, mutate, pattern in cases:
             with self.subTest(name=name):
@@ -533,6 +604,22 @@ class PrototypeReceiptTests(unittest.TestCase):
                 _, _, digest = _build_bundle(folder, scope="uc01-nav", session_mode="existing_authorized_cdp", status="passed", mutator=mutate)
                 with self.assertRaisesRegex(ValueError, pattern):
                     rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
+
+        # Codex2 R2 Finding 1 exact combined probe MUST be rejected
+        fp = self.tmp / "f1_r2_probe"
+        fp.mkdir()
+
+        def mut_r2(p, _r, _f):
+            last = p["items"][-1]
+            last["operator_session"] = "other-tab"
+            last["observed_source_frame"] = "UC-01 junk"
+            last["observed_destination_frame"] = "UC-12 junk"
+            for a in last["assertions"]:
+                a["actual"] = "WRONG"
+
+        _, _, dp = _build_bundle(fp, scope="uc01-nav", session_mode="existing_authorized_cdp", status="passed", mutator=mut_r2)
+        with self.assertRaises(ValueError):
+            rp.verify_bundle(fp, dp, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
 
     def test_rejects_missing_dup_wrong_target_mixed_run_and_security_violations(self) -> None:
         wrong_sha = "0" * 40
@@ -629,6 +716,58 @@ class PrototypeReceiptTests(unittest.TestCase):
             self.assertFalse(res["browser_pass"])
         finally:
             srv_auth.close()
+
+        # 5. Map-vs-live source_frame mismatch: fails BEFORE clicking (zero clicks on mismatched item).
+        srv_mm = MockCdpServer(tab_url=figma_url, source_frame_mismatch_for={"UC-01.nav-01": "UC-02 入口"})
+        try:
+            node_map = self.tmp / "node-map-mm.json"
+            node_map.write_text(json.dumps(srv_mm.node_map), encoding="utf-8")
+            out_mm = self.tmp / "cdp_src_mismatch"
+            out_mm.mkdir()
+            proc = _run_prototype_mjs(out_mm, srv_mm.base_url, node_map)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(srv_mm.clicks), 10)  # nav-01 was NOT clicked
+            proto_mm = json.loads((out_mm / "prototype.json").read_text(encoding="utf-8"))
+            nav01 = next(x for x in proto_mm["items"] if x["id"] == "UC-01.nav-01")
+            self.assertEqual(nav01["status"], "failed")
+            self.assertEqual(nav01["ui_interactions"], [])
+        finally:
+            srv_mm.close()
+
+        # 6. Click causes NO transition (same frame/node): fails product check.
+        srv_nt = MockCdpServer(tab_url=figma_url, no_transition_for={"UC-01.nav-02"})
+        try:
+            node_map = self.tmp / "node-map-nt.json"
+            node_map.write_text(json.dumps(srv_nt.node_map), encoding="utf-8")
+            out_nt = self.tmp / "cdp_no_trans"
+            out_nt.mkdir()
+            proc = _run_prototype_mjs(out_nt, srv_nt.base_url, node_map)
+            self.assertEqual(proc.returncode, 1)
+            proto_nt = json.loads((out_nt / "prototype.json").read_text(encoding="utf-8"))
+            nav02 = next(x for x in proto_nt["items"] if x["id"] == "UC-01.nav-02")
+            self.assertEqual(nav02["status"], "failed")
+            self.assertTrue(any(a["check"] == "frame_transition_occurred" and a["passed"] is False for a in nav02["assertions"]))
+        finally:
+            srv_nt.close()
+
+        # 7. Mid-run post-click CAPTCHA/paywall/auth gate: fails that item and halts remaining clicks as not_run.
+        srv_mg = MockCdpServer(tab_url=figma_url, post_click_gate_for={"UC-01.nav-01": "captcha"})
+        try:
+            node_map = self.tmp / "node-map-mg.json"
+            node_map.write_text(json.dumps(srv_mg.node_map), encoding="utf-8")
+            out_mg = self.tmp / "cdp_midrun_gate"
+            out_mg.mkdir()
+            proc = _run_prototype_mjs(out_mg, srv_mg.base_url, node_map)
+            self.assertEqual(proc.returncode, 1)
+            expected_clicks = list(rp.SCOPES["uc01-nav"]).index("UC-01.nav-01") + 1
+            self.assertEqual(len(srv_mg.clicks), expected_clicks)
+            proto_mg = json.loads((out_mg / "prototype.json").read_text(encoding="utf-8"))
+            by_id = {x["id"]: x for x in proto_mg["items"]}
+            self.assertEqual(by_id["UC-01.nav-01"]["status"], "failed")
+            self.assertEqual(by_id["UC-01.nav-01"]["defect_classification"], "environment")
+            self.assertEqual(by_id["UC-01.nav-02"]["status"], "not_run")
+        finally:
+            srv_mg.close()
 
     def test_refuses_forbidden_env_and_non_loopback_cdp(self) -> None:
         with self.assertRaisesRegex(ValueError, "forbidden credential"):
