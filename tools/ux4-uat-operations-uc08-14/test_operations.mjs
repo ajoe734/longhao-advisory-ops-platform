@@ -12,9 +12,12 @@ import {
   EXPECTED_PRODUCT_SHA,
   EXPECTED_TOOL_SHA,
   EXPECTED_UAT_PR,
+  HANDLERS,
   SCHEMA,
   SCOPES,
+  findEditablePriceInputs,
   parseDeliveryDetailHeader,
+  parseMemberWorkspaceStatus,
   parsePublicationOriginalCard,
   selectExecutionPlan,
   validateEvidenceBundle,
@@ -296,6 +299,29 @@ test("UC-08.entry DOM parsers and matcher accept matching values and reject mism
   const missingVersion = parseDeliveryDetailHeader(delText.replace("快照版本 3", "快照版本 未提供"));
   assert.equal(missingVersion.entitlementVersion, null);
   assert.equal(verifyPublicationMatchesDelivery(pubParsed, missingVersion, model).allMatched, false);
+});
+
+test("HANDLERS covers all 35 UC-08..UC-14 items and helper parsers enforce strict contracts", () => {
+  assert.deepEqual(Object.keys(HANDLERS).sort(), [...SCOPES["uc08-uc14"]].sort());
+  assert.deepEqual(parseMemberWorkspaceStatus("專屬投組可使用・工作區版本 4"), {
+    statusLabel: "專屬投組可使用",
+    version: 4,
+  });
+  assert.deepEqual(parseMemberWorkspaceStatus("待會員確認資料用途・工作區版本 5"), {
+    statusLabel: "待會員確認資料用途",
+    version: 5,
+  });
+  assert.deepEqual(parseMemberWorkspaceStatus("invalid"), { statusLabel: null, version: null });
+
+  const safeControls = [
+    { name: "", id: "", type: "text", disabled: false, readOnly: false, label: "原契約 ID（僅升級填寫）" },
+    { name: "", id: "", type: "checkbox", disabled: false, readOnly: false, label: "模型 1200.00 TWD" },
+  ];
+  assert.deepEqual(findEditablePriceInputs(safeControls), []);
+  const badControls = [
+    { name: "custom_price", id: "price", type: "number", disabled: false, readOnly: false, label: "自訂售價" },
+  ];
+  assert.equal(findEditablePriceInputs(badControls).length, 1);
 });
 
 test("valid uc08-entry and uc08-uc14 bundles pass shared JS and Python validation and --verify", () => {
