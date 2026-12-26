@@ -815,3 +815,45 @@ test("DEV-8 check-skip allows dual-batch Commit B READMEs when own README is inc
     assert.match(bad.reason, /does not include/i);
   });
 });
+
+test("UC-08.recovered product defect (UX5-DELIVERY, HTTP 403) passes allow-item-failures verify and fails strict verify", () => {
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops, receipt }) => {
+      const target = ops.items.find(item => item.id === "UC-08.recovered");
+      assert.ok(target, "UC-08.recovered must exist in bundle");
+      target.status = "failed";
+      target.ui_interactions = [];
+      target.http_responses = [
+        { method: "GET", path: "/api/v1/deliveries", status: 200 },
+        { method: "GET", path: "/api/v1/publications/00000000-0000-0000-0000-000000000001", status: 403 },
+      ];
+      target.assertions = [
+        {
+          check: "product_requirement",
+          passed: false,
+          expected: "HTTP 200 and enabled 建立更正關聯 form",
+          actual: "HTTP 403: 無權限",
+        },
+      ];
+      target.first_failure_assertion = "analyst-reviewer get_publication returned HTTP 403";
+      target.defect_classification = "product";
+      target.product_card = "UX5-DELIVERY";
+      target.product_file = "apps/api/src/modules/publication/service.py";
+      receipt.item_statuses["UC-08.recovered"] = "failed";
+      receipt.summary.passed -= 1;
+      receipt.summary.failed += 1;
+    });
+
+    assert.deepEqual(validateEvidenceBundle(ops, "uc08-uc14", SCOPES), []);
+
+    const allowed = runVerify(dir, receiptHash, "uc08-uc14", ["--allow-item-failures"]);
+    assert.equal(allowed.status, 0, allowed.stderr || allowed.stdout);
+    const allowedOut = JSON.parse(allowed.stdout);
+    assert.equal(allowedOut.passed, 34);
+    assert.equal(allowedOut.failed, 1);
+
+    const strict = runVerify(dir, receiptHash, "uc08-uc14");
+    assert.notEqual(strict.status, 0);
+    assert.match(strict.stderr, /1 failed item/);
+  });
+});

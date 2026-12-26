@@ -725,17 +725,12 @@ async function runUc08Recovered(ctx) {
       analyst_reviewer_dom_message: deniedText,
       separate_data_gap: "MODEL-SYN-01 僅預置單一已發布版本，另缺第二筆已發布替代發布與撤回情境（追 #111）",
     };
-    ctx.check(
-      "analyst_reviewer_can_open_correction_workspace",
-      false,
-      "HTTP 200 and enabled 建立更正關聯 form",
-      `HTTP ${pubStatus}: ${deniedText}`,
-    );
     throw new ProductDefectError(
       `analyst-reviewer 具 link_publication_correction 權限（publication/service.py:327,928），但 get_publication（publication/service.py:393）遺漏 analyst_reviewer 致開啟 UI-17 回 HTTP 403「無權限」無法查看更正表單；資料缺件另列：MODEL-SYN-01 僅預置單一已發布版本，缺第二筆已發布替代發布與撤回情境（追 #111）`,
       {
         productCard: "UX5-DELIVERY",
         productFile: "apps/api/src/modules/publication/service.py",
+        devFixCommit: "未修正（截至 dev，publication/service.py get_publication 仍僅授權 analyst/service_agent/compliance_reviewer，未含 analyst_reviewer）",
         expected: "HTTP 200 and enabled 建立更正關聯 form",
         actual: `HTTP ${pubStatus}: ${deniedText}`,
       },
@@ -766,12 +761,12 @@ async function runUc08Recovered(ctx) {
   };
   if (inputDisabled) {
     const formText = normalizeText(await corrForm.innerText());
-    ctx.check("correction_form_enabled_for_analyst_reviewer", false, "enabled replacement input", formText);
     throw new ProductDefectError(
       `analyst-reviewer 讀取 published 發布回 HTTP 200，但建立更正關聯表單仍停用（${formText}）；資料缺件另列：MODEL-SYN-01 僅預置單一已發布版本`,
       {
         productCard: "UX5-DELIVERY",
         productFile: "apps/api/src/modules/publication/service.py",
+        devFixCommit: "未修正（截至 dev，publication/service.py get_publication 仍僅授權 analyst/service_agent/compliance_reviewer，未含 analyst_reviewer）",
         expected: "enabled replacement input for analyst-reviewer",
         actual: formText,
       },
@@ -1427,10 +1422,12 @@ async function runUc11Recovered(ctx) {
 // UC-12 (F07 & F06): CRM Performance Cohorts & Rule Governance
 // =====================================================================
 
-async function readDomCohorts(perf, sourceCode) {
+async function readDomCohorts(page, perf, sourceCode) {
   const statusEl = perf.locator('p[role="status"]').filter({ hasText: new RegExp(`^${CRM_SOURCE_NAMES[sourceCode]}・`) }).first();
   await statusEl.waitFor();
-  const cohortCards = perf.locator("section.m10-panel").filter({ has: perf.locator("h3", { hasText: /・v\d+・\d{4}-\d{2}/ }) });
+  const cohortCards = perf.locator("section.m10-panel").filter({
+    has: page.locator("h3", { hasText: /・v\d+・\d{4}-\d{2}/ }),
+  });
   await cohortCards.first().waitFor();
   const statusText = normalizeText(await statusEl.innerText());
   const rawCards = await cohortCards.evaluateAll(nodes =>
@@ -1450,7 +1447,7 @@ async function runUc12Entry(ctx) {
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
   await perf.waitFor();
 
-  const beforeSnap = await readDomCohorts(perf, "S01");
+  const beforeSnap = await readDomCohorts(ctx.page, perf, "S01");
   ctx.check(
     "s01_active_status_before",
     isActiveCrmSourceStatus(beforeSnap.statusText, "S01"),
@@ -1483,7 +1480,7 @@ async function runUc12Entry(ctx) {
   // segment, campaign, and maturity days match field-by-field in the DOM.
   const backRes = await selectSourceTab(ctx, "S01", "/api/v1/crm/sources/S01/cohorts");
   ctx.check("s01_return_cohorts_200", backRes.status() === 200, 200, backRes.status());
-  const afterSnap = await readDomCohorts(perf, "S01");
+  const afterSnap = await readDomCohorts(ctx.page, perf, "S01");
   ctx.check(
     "s01_active_status_after",
     isActiveCrmSourceStatus(afterSnap.statusText, "S01"),
@@ -1641,7 +1638,7 @@ async function runUc12Recovered(ctx) {
   const funnelBody = await funnelRes.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
   await perf.waitFor();
-  const afterSnap = await readDomCohorts(perf, "S01");
+  const afterSnap = await readDomCohorts(ctx.page, perf, "S01");
   ctx.check(
     "history_retains_v1_in_dom",
     afterSnap.cohorts.length >= 1 && afterSnap.cohorts.every(c => c && c.ruleVersion === "v1"),
@@ -2146,8 +2143,9 @@ async function runUc14Return(ctx) {
   await ctx.page.getByRole("button", { name: "案件歷程", exact: true }).click();
   ctx.interact("click", "案件歷程", complaintId);
   await ctx.page.locator('section[aria-labelledby="timeline"]').waitFor();
-  await ctx.page.locator("main.m13-stack header.m13-panel h1").waitFor();
-  const negHistoryResolveBtn = ctx.page.getByRole("button", { name: "結案", exact: true });
+  const caseDetailHeader = ctx.page.locator("main.m13-stack header.m13-panel").filter({ hasText: "案件詳情" });
+  await caseDetailHeader.locator("h1").waitFor();
+  const negHistoryResolveBtn = caseDetailHeader.getByRole("button", { name: "結案", exact: true });
   await negHistoryResolveBtn.waitFor();
   const negHistoryResolveState = {
     present: (await negHistoryResolveBtn.count()) === 1,
