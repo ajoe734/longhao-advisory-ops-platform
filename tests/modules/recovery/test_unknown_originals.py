@@ -1,0 +1,74 @@
+"""UC-21-C. Synthetic original reads never call the send capability."""
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+from modules.customer_identity_application.domain import Job, RegistrationCorrectionRequest
+from modules.publication.domain import OutboxEvent, utc_now
+from qa.test_ux_v4_recovery import QUEUE, act, auth, get, platform  # noqa: F401
+
+
+@pytest.mark.parametrize("kind,actor,other", [
+    ("publication", "compliance-reviewer", "delivery-operator"),
+    ("legendflow_sync", "delivery-operator", "compliance-reviewer"),
+])
+def test_unknown_original(platform, kind, actor, other):
+    client, world = platform
+    tenant, uid, related = world.tenant_id, str(uuid4()), str(uuid4())
+    now = utc_now()
+    if kind == "publication":
+        binding = world.modules["M08"]
+        event = OutboxEvent(uid, "publication.created", tenant, "publication", related, 1, 1,
+                            str(uuid4()), None, "private-key", "internal", {}, now, now,
+                            status="retry", attempt_count=1, last_error_code="publisher_unknown")
+        binding.repository.atomic(lambda s: s.outbox.update({(tenant, uid): event}))
+        adapter = Mock(is_fake=True)
+        lookup, send = adapter.lookup, adapter.publish
+        lookup.return_value = "accepted"
+        def resolve(s):
+            s.outbox[tenant, uid].status = "published"
+    else:
+        binding = world.modules["M01"]
+        request = RegistrationCorrectionRequest(uid, tenant, related, str(uuid4()), None, [],
+                                                "private-key", str(uuid4()), status="retry", version=2)
+        job = Job(str(uuid4()), tenant, "legendflow_correction_request", {"correction_request_id": uid},
+                  status="retry", attempt_count=1, last_error_code="legendflow_correction_unknown")
+        def seed(s):
+            s.correction_requests[tenant, uid] = request
+            s.jobs[tenant, job.id] = job
+        binding.repository.atomic(seed)
+        adapter = binding.services["correction_adapter"]
+        adapter.lookup_correction = lookup = Mock(return_value=None)
+        adapter.request_correction = send = Mock()
+        def resolve(s):
+            s.correction_requests[tenant, uid].status = "sent"
+
+    def queue():
+        return client.get(QUEUE, params={"kind": kind}, headers=auth(actor)).json()["items"]
+    assert [item["id"] for item in queue()] == [uid]
+    assert get(client, kind, uid, other).status_code == 403
+    first = get(client, kind, uid, actor)
+    assert first.json()["state"] == "unknown" and "private-key" not in first.text
+    assert act(client, kind, first, other).status_code == 403
+    pending = act(client, kind, first, actor)
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["last_lookup"]["state"] == "unknown", pending.text
+    if kind == "publication":
+        assert pending.json()["last_lookup"]["unavailable"]
+        binding.services["publication_lookup"] = adapter
+    else:
+        lookup.return_value = "synthetic-legendflow-correction:" + uid
+    assert act(client, kind, first, actor).status_code == 412
+    current = get(client, kind, uid, actor)
+    key = "case:" + str(uuid4())
+    before = lookup.call_count
+    for _ in range(2):
+        result = act(client, kind, current, actor, key=key)
+        assert result.json()["last_lookup"]["state"] == "succeeded", result.text
+    assert lookup.call_count == before + 1
+    lookup.assert_called_with(uid)
+    send.assert_not_called()
+    binding.repository.atomic(resolve)
+    assert not queue()
+    assert get(client, kind, uid, actor).status_code == 404

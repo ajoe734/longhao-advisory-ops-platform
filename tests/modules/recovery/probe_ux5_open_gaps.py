@@ -1,6 +1,6 @@
-"""Minimal reproductions of the UX5-OPS gaps whose fix is outside this card.
+"""Minimal reproductions of the UX5-OPS gaps for the acceptance review.
 
-Not collected by the suites. The G18 and G3 list cases fail until the gap is fixed.
+Not collected by the suites. Run G3 separately while restore remains blocked.
 """
 from datetime import timedelta
 import importlib.util
