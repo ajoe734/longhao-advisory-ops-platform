@@ -476,7 +476,7 @@ def test_c_e01_an_assessment_missing_old_contracts_is_returned_and_supplemented(
     original(desk, POLICY_DECIDE, TENANT, returned_board["version"] - 2, ruled, SUPERVISOR, returned_board, key)
 
 
-def test_c_e02_missing_training_or_approval_keeps_the_new_rules_unapplied(desk):
+def test_c_e02_missing_training_or_approval_keeps_the_new_rules_unapplied(desk, monkeypatch, subtests):
     *ready, last = DOCUMENTS
     board = enacted(desk, ready)
     view, row = new_service_material(desk)
@@ -544,6 +544,20 @@ def test_c_e02_missing_training_or_approval_keeps_the_new_rules_unapplied(desk):
         (ACTIVATE, supplied, confirmed, SUPERVISOR, active, activated),
     ):
         original(desk, operation, TENANT, before["version"] - 1, body, actor, saved, key)
+
+    # Independence must still be provable in both the current board and the original receipt.
+    approver = entry["activation"]["actor_id"]
+    current = desk.store._aggregates[TENANT, service.POLICY, TENANT].state
+    receipt = desk.store._receipts[TENANT, UUID(approver), f"m14.{ACTIVATE}", activated]
+    proof = dict(operation=ACTIVATE, aggregate_id=str(TENANT), expected_version=supplied["version"] - 1,
+                 idempotency_key=activated, payload=confirmed)
+    for source, state in (("current", current), ("receipt", receipt.result.response)):
+        supplement = versions(state, last)[-1]["supplements"][0]
+        for actor_id in (approver, None):
+            with subtests.test(source=source, actor_id=actor_id), monkeypatch.context() as change, effects(desk, 0):
+                change.setitem(supplement, "actor_id", actor_id)
+                assert lookup(desk.client, proof, SUPERVISOR) == {"kind": "unknown"}
+    original(desk, ACTIVATE, TENANT, supplied["version"] - 1, confirmed, SUPERVISOR, active, activated)
 
 
 # ---- Terms that travel with one revision ------------------------------------

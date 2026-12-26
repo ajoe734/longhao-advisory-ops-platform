@@ -707,9 +707,15 @@ class ComplianceService:
                 return False
             try:
                 maker = UUID(row["created_by"])
-            except ValueError:
+                if op == ACTIVATE:
+                    # Both snapshots must establish independence from every preparer.
+                    if not isinstance(row.get("supplements", []), list) or any(
+                        not isinstance(person, str) or UUID(person) == actor.actor_id for person in _preparers(row)
+                    ):
+                        return False
+            except (KeyError, TypeError, ValueError):
                 return False
-            if op in {DECIDE, POLICY_DECIDE, ACTIVATE} and maker == actor.actor_id:
+            if op in {DECIDE, POLICY_DECIDE} and maker == actor.actor_id:
                 return False
             if op == SUBMIT and maker != actor.actor_id:
                 return False
