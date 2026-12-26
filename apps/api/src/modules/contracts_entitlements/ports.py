@@ -101,6 +101,8 @@ class EvidencePort(Protocol):
 
     def exists(self, tenant_id: str, asset_id: str) -> bool: ...
 
+    def confirms(self, tenant_id: str, asset_id: str, customer_id: str, document_sha256: str) -> bool: ...
+
 
 @dataclass(frozen=True)
 class SignatureSessionDraft:
@@ -327,10 +329,15 @@ class FakeEvidenceStore:
     is_fake = True
 
     def __init__(self) -> None:
-        self._assets: set[tuple[str, str]] = set()
+        self._assets: dict[tuple[str, str], tuple[str | None, str | None]] = {}
 
-    def add(self, tenant_id: str, asset_id: str) -> None:
-        self._assets.add((tenant_id, asset_id))
+    def add(self, tenant_id: str, asset_id: str, *, customer_id: str | None = None, document_sha256: str | None = None) -> None:
+        self._assets[tenant_id, asset_id] = (customer_id, document_sha256)
+
+    def confirms(self, tenant_id: str, asset_id: str, customer_id: str, document_sha256: str) -> bool:
+        # Synthetic assets have no independent purpose field. The expected document
+        # includes the purpose and grant, never inferred from a label or UUID.
+        return self._assets.get((tenant_id, asset_id)) == (customer_id, document_sha256)
 
     def exists(self, tenant_id: str, asset_id: str) -> bool:
         return (tenant_id, asset_id) in self._assets

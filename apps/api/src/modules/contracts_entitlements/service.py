@@ -586,8 +586,15 @@ class ContractsEntitlementsService:
                 raise ConflictError("a contract already exists for this application", code="contract_already_exists")
             intended_effective_at = self._parse_time(body["intended_effective_at"], "intended_effective_at")
             consent = [terms["start_consent_evidence_id"]] if "start_consent_evidence_id" in terms else []
-            if consent and intended_effective_at <= now:
-                raise ValidationError("a later start must be in the future", field_name="intended_effective_at")
+            if consent:
+                if intended_effective_at <= now:
+                    raise ValidationError("a later start must be in the future", field_name="intended_effective_at")
+                terms["consent_document_sha256"] = self._verify_consent(
+                    context.tenant_id, application.customer_id, "start_consent_evidence_id", consent[0], "later_start",
+                    {"application_id": application_id, "customer_signature_id": customer_signature_id,
+                     "package_version_id": package_version_id, "intended_effective_at": wire_time(intended_effective_at),
+                     "payment_condition_version": body["payment_condition_version"]},
+                )
             kyc = self._kyc_held(state, application, linked)
             if kyc is None or kyc.decision != "approved":
                 raise ValidationError("KYC has not been approved", code="gate_not_satisfied")
@@ -701,6 +708,16 @@ class ContractsEntitlementsService:
         linked = self._linked_customers(application, self._clock())
         return self.repository.read(lambda state: self._kyc_held(state, application, linked))
 
+    def _verify_consent(self, tenant_id: str, customer_id: str, field: str, evidence_id: str,
+                        purpose: str, terms: dict[str, Any]) -> str:
+        """Bind the source owner and the precise, affirmative document to this command."""
+        digest = canonical_hash({"purpose": purpose, "granted": True, **terms})
+        if not self.evidence.exists(tenant_id, evidence_id):
+            raise ValidationError("customer consent evidence does not exist", code="evidence_not_found", field_name=field)
+        if not self.evidence.confirms(tenant_id, evidence_id, customer_id, digest):
+            raise ValidationError("customer consent does not match these terms", code="customer_consent_mismatch", field_name=field)
+        return digest
+
     def _decision_terms(self, tenant_id: str, application_id: str, body: dict[str, Any], now: datetime) -> dict[str, Any]:
         """What has to be corrected, or the capacity and agreed start an acceptance relies on."""
         items, capacity, consent = body.get("correction_items"), body.get("service_capacity"), body.get("start_consent_evidence_id")
@@ -722,8 +739,8 @@ class ContractsEntitlementsService:
         if (capacity == "later_start") != (consent is not None):
             raise ValidationError("a later start needs the customer's own consent evidence", code="customer_consent_required",
                                   field_name="start_consent_evidence_id")
-        if consent is not None and not self.evidence.exists(tenant_id, require_uuid(consent, "start_consent_evidence_id")):
-            raise ValidationError("customer consent evidence does not exist", code="evidence_not_found", field_name="start_consent_evidence_id")
+        if consent is not None:
+            consent = require_uuid(consent, "start_consent_evidence_id")
         return {key: value for key, value in (("correction_items", items), ("requested_fields", fields), ("no_items_reason", no_items_reason),
                                               ("service_capacity", capacity), ("start_consent_evidence_id", consent)) if value is not None}
 
@@ -830,8 +847,8 @@ class ContractsEntitlementsService:
         self._validate_service_selections(body["service_selections"])
         effective_at = self._parse_time(body["effective_at"], "effective_at")
         consent_id = body.get("customer_consent_evidence_id")
-        if consent_id is not None and not self.evidence.exists(context.tenant_id, require_uuid(consent_id, "customer_consent_evidence_id")):
-            raise ValidationError("customer consent evidence does not exist", code="evidence_not_found", field_name="customer_consent_evidence_id")
+        if consent_id is not None:
+            consent_id = require_uuid(consent_id, "customer_consent_evidence_id")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
@@ -874,6 +891,14 @@ class ContractsEntitlementsService:
             # Every amendment type creates service periods through this command. Verify all
             # terms before creating any period, including member requests and staff with consent.
             selections = body["service_selections"]
+            consent_digest = None
+            if consent_id:
+                consent_digest = self._verify_consent(
+                    context.tenant_id, contract.customer_id, "customer_consent_evidence_id", consent_id, "contract_amendment",
+                    {"contract_id": contract_id, "amendment_type": body["amendment_type"],
+                     "new_package_version_id": new_package_version_id, "effective_at": wire_time(effective_at),
+                     "service_selections": selections},
+                )
             guard = self.subscription_renewal_guard
             if (new_package_version_id != contract.package_version_id or new_package.effective_from > now
                     or not (guard(contract, selections) if guard else selections == contract.service_selections)):
@@ -901,6 +926,7 @@ class ContractsEntitlementsService:
             record = AmendmentRecord(
                 id=new_id(), tenant_id=context.tenant_id, customer_id=contract.customer_id, package_version_id=new_package_version_id,
                 contract_id=contract_id, new_contract_service_ids=new_service_ids, created_at=now, updated_at=now,
+                customer_consent_evidence_id=consent_id, consent_document_sha256=consent_digest,
             )
             state.amendments[(context.tenant_id, record.id)] = record
             return _Outcome(record.to_api(), 201, "contract", contract_id, contract.version)

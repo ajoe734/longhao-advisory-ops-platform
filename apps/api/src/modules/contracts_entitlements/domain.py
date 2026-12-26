@@ -500,6 +500,8 @@ class AmendmentRecord:
     package_version_id: str
     contract_id: str
     new_contract_service_ids: list[str]
+    customer_consent_evidence_id: str | None = None
+    consent_document_sha256: str | None = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
 

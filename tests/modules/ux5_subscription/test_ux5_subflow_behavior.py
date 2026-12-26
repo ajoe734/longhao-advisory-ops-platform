@@ -44,7 +44,7 @@ from modules.compliance.gate import (
     SERVICE_ACTIVATION,
     VerifiedCompanyApproval,
 )
-from modules.contracts_entitlements.domain import canonical_hash
+from modules.contracts_entitlements.domain import canonical_hash, wire_time
 from modules.matching.domain import Listing, Offer
 import modules.subscriptions.service as subscriptions_module
 
@@ -1204,14 +1204,31 @@ def test_uc04_b_n01_neutral_aml_block_request_changes_remediation_and_reject_pre
     assert [e for e in ents_after if e["contract_id"] == orig_contract_id] == orig_ent_before
 
 
+def _consent_asset(h, owner, purpose, **terms):
+    document = json.dumps({"purpose": purpose, "granted": True, **terms}, sort_keys=True, separators=(",", ":"))
+    return h.asset(f"synthetic consent {uuid4()}", customer_id=owner, content=document).asset_id
+
+
 def test_uc04_b_n01_without_capacity_a_later_start_needs_consent_and_opens_on_that_date(harness, monkeypatch):
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
     app_id, customer_id = created["application_id"], active["customer_id"]
     sig_id = harness.sign_application("member-a", customer_id, app_id, harness.model_package_id, harness.model_package_sha256)
     gates = harness.complete_reviews("member-a", customer_id, app_id, sig_id, service_codes=[MODEL_SERVICE_CODE])
-    consent = harness.asset(f"later start consent {app_id}", customer_id=customer_id).asset_id
     start = harness.now + timedelta(days=20)
+    document = {"application_id": app_id, "package_version_id": harness.model_package_id, "customer_signature_id": sig_id,
+                "payment_condition_version": "payment-terms-2026.11", "intended_effective_at": wire_time(start)}
+    consent = _consent_asset(harness, customer_id, "later_start", **document)
+    before_change = _business_state(harness)
+    for owner, purpose, delta in ((str(uuid4()), "later_start", {}), (None, "later_start", {}),
+                                  (customer_id, "privacy", {}), (customer_id, "later_start", {"granted": False}),
+                                  (customer_id, "later_start", {"intended_effective_at": wire_time(start + timedelta(days=1))}),
+                                  (customer_id, "later_start", {"customer_signature_id": str(uuid4())})):
+        wrong = _consent_asset(harness, owner, purpose, **{**document, **delta})
+        rejected = harness.accept_app(app_id, harness.model_package_id, sig_id, gates, intended_effective_at=start,
+                                      service_capacity="later_start", start_consent_evidence_id=wrong, expect=(422,))
+        assert rejected.body["code"] == "customer_consent_mismatch"
+        assert _business_state(harness) == before_change
     terms = {"service_capacity": "later_start", "start_consent_evidence_id": consent}
 
     harness.accept_app(app_id, harness.model_package_id, sig_id, gates, intended_effective_at=start, service_capacity="later_start", expect=(422,))
@@ -2734,7 +2751,10 @@ def test_uc04_d_e03_overlap_gap_or_new_price_is_blocked_and_the_corrected_renewa
     assert periods() == [original]  # Nothing was moved or saved
     assert harness.m02_state().contracts[(harness.world.tenant_id, contract_b)].version == 2
 
-    consent = harness.asset(f"renewal consent {contract_b}", customer_id=active["customer_id"]).asset_id
+    document = {"contract_id": contract_b, "amendment_type": "renewal", "new_package_version_id": harness.model_package_id,
+                "effective_at": wire_time(original.ends_at), "service_selections": [{**original.features_snapshot, **new_price}]}
+    customer = active["customer_id"]
+    consent = _consent_asset(harness, customer, "contract_amendment", **document)
     # Even genuine consent is insufficient before the synthetic company offer is updated.
     before_change = _business_state(harness)
     assert renew(original.ends_at, '"2"', (409,), consent=consent, **new_price).body["code"] == "subscription_terms_unavailable"
@@ -2743,7 +2763,18 @@ def test_uc04_d_e03_overlap_gap_or_new_price_is_blocked_and_the_corrected_renewa
     inputs = source.read(harness.world.tenant_id, active["customer_id"])
     source.set_catalog(inputs.listings, [replace(offer, amount="1500.00") for offer in inputs.offers])
     monkeypatch.setitem(subscriptions_module.PLANS, "model_signal", replace(subscriptions_module.PLANS["model_signal"], amount="1500.00"))
-    renew(original.ends_at, '"2"', consent=consent, **new_price)
+    for owner, purpose, delta in ((str(uuid4()), "contract_amendment", {}), (None, "contract_amendment", {}),
+                                  (customer, "privacy", {}), (customer, "contract_amendment", {"granted": False}),
+                                  (customer, "contract_amendment", {"contract_id": str(uuid4())}),
+                                  (customer, "contract_amendment", {"service_selections": [original.features_snapshot]}),
+                                  (customer, "contract_amendment", {"effective_at": wire_time(original.ends_at + timedelta(days=1))})):
+        wrong = _consent_asset(harness, owner, purpose, **{**document, **delta})
+        assert renew(original.ends_at, '"2"', (422,), consent=wrong, **new_price).body["code"] == "customer_consent_mismatch"
+        assert _business_state(harness) == before_change
+    amendment = renew(original.ends_at, '"2"', consent=consent, **new_price)
+    saved = harness.m02_state().amendments[harness.world.tenant_id, amendment.body["id"]]
+    assert saved.customer_consent_evidence_id == consent
+    assert saved.consent_document_sha256 == harness.world.assets[consent].sha256
     renewed = periods()[1]
     assert (renewed.starts_at, renewed.predecessor_service_id) == (original.ends_at, original.id)
     # The same period cannot be sold twice.

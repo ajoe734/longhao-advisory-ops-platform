@@ -108,7 +108,8 @@ def register(runtime: Any) -> None:
             MODULE_ID,
             repository,
             consumer=M02EventConsumer(repository),
-            evidence_sink=lambda tenant, asset_id, record: evidence.add(tenant, asset_id),
+            evidence_sink=lambda tenant, asset_id, record: evidence.add(
+                tenant, asset_id, customer_id=record.customer_id, document_sha256=record.sha256),
             service=service,
             applications=applications,
             gates=gates,
