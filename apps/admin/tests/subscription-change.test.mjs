@@ -456,6 +456,39 @@ const returned = { waiting_on: "correction", company_acceptance: "changes_reques
 const plan = (plan_id, title) => ({ plan_id, title, service_scope: null, fixed_price: { amount: "36000.00", currency: "TWD" }, billing_interval: "year", capacity: 1,
   available: true, customer_display_allowed: true, service_activation_allowed: true, policy_status: "TBD", shared_model_ref: null });
 
+for (const revision of [false, true]) test("unknown customer signature blocks a second session until lookup, revision=" + revision, async t => {
+  const label = revision ? "以相同內容重新簽署" : "建立契約客簽";
+  const session = { provider_session_ref: "original-signing", created_at: at, expires_at: at };
+  const result = { application_id: appId, state: "expired", provider_state: "expired", session, checked_at: at };
+  const replies = [{ ...result, application_id: uuid(99) }, { ...result, state: "unknown", provider_state: "signed" }, result];
+  const ui = openCase(t, { identity: member, value: {
+    ...(revision ? returned : { state: "draft", package_sha256: "a".repeat(64) }),
+    customer_signature: { state: "unknown", at: null, id: null }, waiting_on: "signature_result",
+  }, routes: {
+    ["GET " + appUrl + "/customer-signature"]: () => Response.json(replies.shift()),
+    ["POST " + appUrl + "/customer-signature"]: () => Response.json({ redirect_url: "https://signing.example.invalid/recovered" }, { status: 202 }),
+  } });
+  await ui.waitFor("簽署結果待查");
+  assert.equal(Boolean(ui.button(label)), false);
+  ui.button("查詢原簽署").click();
+  await ui.waitFor("無法核對原簽署");
+  assert.doesNotMatch(ui.text(), /original-signing/);
+  assert.equal(Boolean(ui.button(label)), false);
+  ui.button("查詢原簽署").click();
+  await ui.waitFor("原簽署事件 original-signing");
+  assert.equal(Boolean(ui.button(label)), false);
+  assert.deepEqual(ui.posts, []);
+  ui.button("查詢原簽署").click();
+  await until(() => ui.button(label), "confirmed unsigned");
+  assert.match(matrix(ui, "客簽").textContent, /已逾期/);
+  assert.doesNotMatch(ui.text(), /查明前不可/);
+  ui.type("電子簽署同意證據 ID", uuid(73));
+  ui.button(label).click();
+  await ui.waitFor("https://signing.example.invalid/recovered");
+  assert.equal(Boolean(ui.button(label)), false);
+  assert.deepEqual(ui.posts.map(row => [row.url, row.etag]), [[appUrl + "/customer-signature", '"7"']]);
+});
+
 test("a member chooses other terms on the same application, and a lost answer is sent again as the same request", async t => {
   let current = returned;
   const ui = openCase(t, { identity: member, routes: {

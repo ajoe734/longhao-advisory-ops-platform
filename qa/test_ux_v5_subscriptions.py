@@ -71,6 +71,47 @@ def test_a_case_always_shows_who_acts_next_until_the_website_confirms(platform):
     assert len(provider.submissions) == 1
 
 
+def test_failed_replacement_signature_does_not_show_the_returned_signature_as_verified(harness):
+    h = harness
+    case = ReturnCase(h, reviewed=True)
+    case.send(correction_items=["customer_signature"])
+    session = h.start_signature("member-a", case.customer, case.id, h.model_package_id, h.model_package_sha256).body
+    h.call("signature-adapter", "POST", "/webhooks/customer-signatures", {
+        "event_id": str(uuid4()), "application_id": case.id, "package_version_id": h.model_package_id,
+        "document_sha256": h.model_package_sha256, "provider_session_ref": session["provider_session_ref"],
+        "result": "failed",
+    }, headers=h.webhook_headers("m02-signature-provider", signature="valid"))
+    for actor in ("contract-operator", "member-a"):
+        failed = case.progress(actor)
+        assert failed["customer_signature"] == {"state": "failed", "id": None, "at": None}
+        assert failed["waiting_on"] == "customer_signature" and failed["company_acceptance"] == "changes_requested"
+    assert case.accept(409).body["code"] == "customer_signature_superseded"
+    assert (h.world.tenant_id, case.signature) in h.m02_state().signatures
+    case.signature = h.sign_application("member-a", case.customer, case.id, h.model_package_id, h.model_package_sha256)
+    assert case.progress()["customer_signature"]["id"] == case.signature
+    assert case.accept().body["contract_id"]
+
+
+def test_signature_lookup_reports_confirmed_unsigned_without_starting_another_session(harness):
+    h = harness
+    member = h.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    created, _, _ = h.start_model_subscription("member-a", member, ("model-a",))
+    app = created["application_id"]
+    sign = "member-a", member["customer_id"], app, h.model_package_id, h.model_package_sha256
+    session = h.start_signature(*sign).body
+    provider = h.service("M02", "service").signature_provider
+    before = h.m02_state().sessions
+    for answer, expected in ((None, "unknown"), ("signed", "unknown"), ("failed", "failed"), ("expired", "expired")):
+        provider.results[session["provider_session_ref"]] = answer
+        for actor in ("member-a", "company-acceptor", "contract-operator"):
+            seen = h.call(actor, "GET", f"/applications/{app}/customer-signature").body
+            assert (seen["application_id"], seen["session"]["id"], seen["state"]) == (app, session["id"], expected)
+            assert seen["provider_state"] == answer
+        assert h.m02_state().sessions == before
+    assert h.start_signature(*sign).body["id"] != session["id"]
+    assert h.m02_state().sessions[h.world.tenant_id, session["id"]].status == "expired"
+
+
 def test_first_payment_tracks_only_one_matching_intent_until_confirmation(harness):
     h = harness
     customer, app, signature, gates = _monthly_review(h)
