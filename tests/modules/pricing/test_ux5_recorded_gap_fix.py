@@ -174,7 +174,8 @@ def test_an_accepted_quote_keeps_the_answer_and_shows_the_plan_is_blocked(host, 
             else:
                 assert (reply.status_code, reply.json()["code"], reply.json()["detail"]) == (status, code, detail)
         sale.originals.service_plan, sale.originals.availability = plan_for(host.world.tenant_id), {}
-        assert ok(acceptance()) == {**plain, "accepted": True}
+        assert ok(acceptance()) == {**plain, "accepted": True, "application_conditions": ["application"],
+                                    "contract_impact": "no_application"}
         assert sale.stored() == stored and sale.read()["receipts"] == ["accepted"]
 
 
@@ -350,6 +351,8 @@ class StandInConnection:
     def execute(self, query, values=()):
         text, row, count = " ".join(query.split()), None, 1
         rows = self.rows
+        if text.startswith("SELECT DISTINCT r->>"):
+            return []  # These synthetic histories contain no refusals.
         if text.startswith("SELECT NOT"):
             row = (True,)
         elif text.startswith("SELECT h.state::text"):

@@ -26,6 +26,8 @@ class QuoteReader(Protocol):
 class QuoteTransaction(QuoteReader, Protocol):
     """After live authorization, reserve the tenant key or return its completed result."""
 
+    def other_refusals(self, customer: str, service: str, maker: UUID) -> set[str]: ...
+
     def replay(self, cmd: Command, fingerprint: str) -> CommandResult | None: ...
 
     def save(self, cmd: Command, fingerprint: str, quote: Quote, maker: UUID, status: str) -> CommandResult: ...
@@ -185,6 +187,16 @@ class _Transaction:
              str(event_ids[0]) if event_ids else None, _json(response)),
         )
         return CommandResult(cmd.aggregate_id, quote.version, response, event_ids)
+
+    def other_refusals(self, customer, service, maker):
+        return {row[0] for row in self.db.execute("""
+            SELECT DISTINCT json_extract(r.value,'$.evidence_id')
+            FROM quote_history h, json_each(h.state,'$.receipts') r
+            WHERE h.tenant=? AND h.maker<>? AND h.operation='receive_quote_receipt'
+              AND json_extract(h.state,'$.snapshot.customer_id')=?
+              AND json_extract(h.state,'$.snapshot.terms.service_code')=?
+              AND json_extract(r.value,'$.outcome')='rejected'
+        """, (self.tenant, str(maker), customer, service))}
 
     def _advance(self, cmd: Command, quote: Quote, maker: UUID) -> None:
         evidence_id = cmd.payload.get("evidence_id")

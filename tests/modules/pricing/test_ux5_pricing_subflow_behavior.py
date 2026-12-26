@@ -492,6 +492,7 @@ def test_gap_b_n01_an_assessment_can_be_saved(case):
     response = save()
     assert response.is_success, response.status_code
     assert save().headers["idempotency-replayed"] == "true"
+    assert ok(assessment(case))["saved_choice"] == "proposal"
     assert save({**body, "choice": "original"}).status_code == 409
     assert case.send(SALES, "POST", url, body, version="read-7").status_code == 412
     with closing(sqlite3.connect(case.host.path)) as db:
@@ -606,6 +607,7 @@ def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
     with pytest.raises(TimeoutError):
         deliver(*args)
     assert deliver(*args, recover=True) == "sent"
+    assert deliver(*args) == "sent"  # redelivery of the outbox event is lookup-only
     assert host.provider.sent[case.digest] == (case.customer, ok(case.preview()))
     ok(case.receipt("sent"))
     assert not case.accepted()
@@ -803,7 +805,6 @@ def test_gap_e_e02_withdrawing_an_accepted_quote_checks_for_a_contract(case):
 
 def test_gap_e_e03_a_refused_customer_is_not_quoted_again_by_someone_else(case):
     ok(case.approved().receipt("rejected"))
-    case.originals.contact_allowed = False  # CRM authority after refusal
     other = Case(case.host, case.originals, case.customer, case.contract)
     other.assign(OTHER_SALES, str(uuid4()))
     response = other.create(OTHER_SALES)

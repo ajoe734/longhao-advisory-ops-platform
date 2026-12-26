@@ -183,6 +183,15 @@ class _Transaction:
             raise _unavailable()
         return CommandResult(self.quote_id, quote.version, response, event_ids)
 
+    def other_refusals(self, customer, service, maker):
+        return {row[0] for row in self.db.execute("""
+            SELECT DISTINCT r->>'evidence_id'
+            FROM contract.quote_history h, jsonb_array_elements(h.state->'receipts') r
+            WHERE h.tenant_id=%s AND h.maker_id<>%s AND h.operation='receive_quote_receipt'
+              AND h.state#>>'{snapshot,customer_id}'=%s
+              AND h.state#>>'{snapshot,terms,service_code}'=%s AND r->>'outcome'='rejected'
+        """, (self.tenant, maker, customer, service))}
+
     def _advance(self, cmd: Command, quote: Quote, maker: UUID) -> None:
         snapshot = quote.snapshot
         if cmd.expected_version == 0:

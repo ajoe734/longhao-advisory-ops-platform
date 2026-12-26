@@ -56,14 +56,14 @@ def _forecast(forecast: Forecast) -> dict:
     }
 
 
-def _response(read: AssessmentRead) -> JSONResponse:
+def _response(read: AssessmentRead, saved: dict) -> JSONResponse:
     grant, result = read.grant, read.result
     headers = {"Cache-Control": "no-store", "ETag": f'"{grant.revision}"'}
     if result is None:
         return JSONResponse({"kind": "unknown"}, headers=headers)
     # Project only the view's fields. Never serialize the grant, principal or source object.
     return JSONResponse({
-        "kind": "authorized", "case_id": str(grant.ref.case_id), "identity_scope": grant.identity_scope,
+        **saved, "kind": "authorized", "case_id": str(grant.ref.case_id), "identity_scope": grant.identity_scope,
         "revision": grant.revision, "source_version": grant.ref.source_version,
         "result": {
             "mode": result.mode, "policy_version": result.policy_version,
@@ -127,7 +127,7 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
         def resolve():
             reply = service.read(actor, case_id, expected_revision=revision)
             try:
-                response = _response(reply)
+                response = _response(reply, service.saved(reply))
             except (ValueError, OverflowError, TypeError):
                 raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE") from None
             # Also discard the reply if the issuer or current staff projection changed during I/O.

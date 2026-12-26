@@ -7,7 +7,8 @@ from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from longhao_platform.types import PlatformError, Principal
+from longhao_platform.types import PlatformError, Principal, utc_now
+from longhao_platform.store import IDEMPOTENCY_PATTERN
 
 from .assessment import Assessment, Evidence, Scenario, assess
 
@@ -86,7 +87,7 @@ def _label(value: str) -> bool:
 
 
 class AssessmentService:
-    def __init__(self, authority: AssessmentAuthority | None, source: AssessmentSource | None, *, repository=None, clock=None):
+    def __init__(self, authority: AssessmentAuthority | None, source: AssessmentSource | None, *, repository=None, clock=utc_now):
         self._repository = repository
         self._clock = clock
         self._authority = authority
@@ -129,7 +130,10 @@ class AssessmentService:
             snapshot = self._source.load(grant.ref)
         except Exception as exc:
             raise _provider_error(exc) from None
-
+        if (type(snapshot) is AssessmentSnapshot and type(snapshot.evidence) is Evidence
+                and snapshot.evidence.purpose != "commercial_assessment"
+                and (not _label(grant.disclosure_policy) or snapshot.evidence.purpose != "other")):
+            raise _hidden()
 
         # The source may have blocked. Never release even an empty read under a superseded grant.
         current = self._current(actor, case_id)
@@ -140,7 +144,21 @@ class AssessmentService:
         result = None if snapshot is None else self._evaluate(grant, snapshot)
         return AssessmentRead(grant, result, snapshot)
 
+    def saved(self, read):
+        grant = read.grant
+        if self._repository is None or grant.save_allowed is not True or not read.snapshot:
+            return {}
+        with self._repository.read(grant.principal, grant.ref.case_id) as tx:
+            records = tx.journal.entries("assessment")
+        if self._current(grant.principal, grant.ref.case_id) != grant:
+            raise _hidden()
+        latest = records[-1] if records else None
+        same_source = latest and latest["ref"] == json.loads(json.dumps(asdict(grant.ref), default=str))
+        return {"saved_version": len(records), "saved_choice": latest["choice"] if same_source else None}
+
     def save(self, actor, case_id, revision, key, version, choice, authenticate):
+        if not isinstance(key, str) or not IDEMPOTENCY_PATTERN.fullmatch(key):
+            raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
         if choice not in ("original", "proposal", "trial") or type(version) is not int or not 0 <= version < 2**31:
             raise PlatformError(422, "INVALID_ASSESSMENT_CHOICE")
         if self._repository is None:
