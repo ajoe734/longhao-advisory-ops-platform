@@ -218,3 +218,28 @@ python3 -m pytest -q --runxfail --tb=line -p no:cacheprovider $T
   先查未決原件再恢復。未執行正式異動或復原演練。
 - 未啟動產品服務、瀏覽器伺服器、Docker 或真實外部程序。未修改其他卡、外部專案或核准任何正式政策。
   G9、G10、G15、共用 API/Event、PG16、必要 CI、Antigravity 獨審、合併及原卡外部驗收仍在交付門檻內。
+
+### DEV-18 實跑紀錄
+
+在指定 worktree，PATH 前置本庫共用 .venv/bin，設定
+`PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:`。
+下表 `T=tests/modules/pricing`，除基準列外，程式與測試均對應上列受測版。
+首次未設 PYTHONPATH 時誤載另一工作樹，收集失敗，排除該次結果。
+
+| 命令 | 退出碼與實際結果 |
+| --- | --- |
+| 基準 `python -m pytest $T/test_ux5_pricing_subflow_behavior.py --runxfail -q --tb=line` | pytest 1，19 通過、15 失敗。G2 與 G12 已過 |
+| `python -m pytest -q --runxfail --tb=line -p no:cacheprovider $T/test_ux5_pricing_subflow_behavior.py` | 1，36 通過、3 失敗。G9 回 422 extra_forbidden，G10 回 201 issued，G15 機會仍 open |
+| `python -m pytest -q $T --tb=short -p no:cacheprovider` | 0，506 通過、94 略過、3 strict xfail、0 其他失敗，兩則套件棄用警告 |
+| `PRICING_DOM=1 node --test $T/*.test.mjs` | 0，90 通過、0 略過、0 失敗 |
+| 在 apps/admin 執行 `node_modules/.bin/tsc -p tsconfig.app.json --tsBuildInfoFile /tmp/ux5pricing18.tsbuildinfo` | 0，無型別錯誤 |
+| `python -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage -p no:cacheprovider --tb=line` | 0，1 通過，48 未選。僅驗證 CI 清單 |
+| `git diff --check origin/dev` | 0 |
+
+本機 PostgreSQL 16.2 單使用者 SQL 載入案例通過。hosted 限定的 61 項方案及 33 項報價案例略過，
+其中新增 `test_plan_http_replay_competition_and_restart` 與 `test_journal_is_atomic_with_core_audit_and_outbox`。
+不可由 SQLite、儲存替身或單使用者驗證推論 RLS、跨連線競爭或正式環境已通過。
+
+中間回歸曾出現未配置的唯讀端 POST 改回 428、用途遮蔽多查 grant、
+接受查詢欄位及一般讀取契約影響欄位不符。已保留唯讀端 405 及原遮蔽查詢次數，
+契約影響只在接受查詢及撤回後顯示，完整回歸已覆蓋。未改母卡驗收結論。
