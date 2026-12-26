@@ -6,13 +6,15 @@ from threading import Lock
 from typing import Any, Mapping
 from uuid import UUID, uuid4
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, FormatChecker
 
 from longhao_platform.types import PlatformError
 
+from .handoffs import ActivityExpense, IncidentAcceptance
 from .usage_review import Publication, TakedownReceipt, UsageReadback
 
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 160}
+_ID = {"type": "string", "format": "uuid", "not": {"const": str(UUID(int=0))}}
 _FACT = Draft202012Validator({"oneOf": [{
     "type": "object", "additionalProperties": False,
     "required": ["kind", "material_id", "channel", "placement_ref", "audience", "purpose", "content"],
@@ -22,7 +24,18 @@ _FACT = Draft202012Validator({"oneOf": [{
     "type": "object", "additionalProperties": False, "required": ["kind", "channel", "placement_ref", "outcome"],
     "properties": {"kind": {"const": "takedown"}, "channel": _TEXT, "placement_ref": _TEXT,
                    "outcome": {"enum": ["stopped", "unknown"]}},
-}]})
+}, {
+    "type": "object", "additionalProperties": False,
+    "required": ["kind", "material_id", "escalation_id", "incident_id"],
+    "properties": {"kind": {"const": "incident_accepted"}, "material_id": _ID,
+                   "escalation_id": _ID, "incident_id": _ID},
+}, {
+    "type": "object", "additionalProperties": False,
+    "required": ["kind", "material_id", "use_id", "source_ref", "voucher_id", "allocation_version", "amount_twd_cents"],
+    "properties": {"kind": {"const": "activity_expense"}, "material_id": _ID, "use_id": _ID, "source_ref": _TEXT,
+                   "voucher_id": _ID, "allocation_version": {"type": "integer", "minimum": 1, "maximum": 2**53 - 1},
+                   "amount_twd_cents": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}},
+}]}, format_checker=FormatChecker())
 
 
 class SyntheticChannel:
@@ -33,6 +46,16 @@ class SyntheticChannel:
         self._lock = Lock()
         self._pages: dict[tuple[str, str], dict[str, Publication]] = {}
         self._stops: dict[tuple[str, str], tuple[str, datetime]] = {}
+        self._incidents: dict[tuple[UUID, UUID], IncidentAcceptance] = {}
+        self._expenses: dict[tuple[UUID, UUID], ActivityExpense] = {}
+
+    def accepted_incident(self, tenant_id: UUID, material_id: UUID, escalation_id: UUID) -> IncidentAcceptance | None:
+        with self._lock:
+            return self._incidents.get((material_id, escalation_id)) if tenant_id == self.tenant_id else None
+
+    def activity_expense(self, tenant_id: UUID, material_id: UUID, use_id: UUID) -> ActivityExpense | None:
+        with self._lock:
+            return self._expenses.get((material_id, use_id)) if tenant_id == self.tenant_id else None
 
     def declare(self, tenant_id: UUID, fact: Any) -> dict[str, str]:
         if tenant_id != self.tenant_id:
@@ -43,6 +66,20 @@ class SyntheticChannel:
         with self._lock:
             if fact["kind"] == "takedown":
                 self._stops[fact["channel"], fact["placement_ref"]] = fact["outcome"], now
+            elif fact["kind"] == "incident_accepted":
+                key = UUID(fact["material_id"]), UUID(fact["escalation_id"])
+                accepted = IncidentAcceptance(tenant_id, *key, UUID(fact["incident_id"]), now)
+                if self._incidents.setdefault(key, accepted).incident_id != accepted.incident_id:
+                    raise PlatformError(409, "SYNTHETIC_INCIDENT_CONFLICT")
+            elif fact["kind"] == "activity_expense":
+                key = UUID(fact["material_id"]), UUID(fact["use_id"])
+                expense = ActivityExpense(tenant_id, *key, fact["source_ref"], UUID(fact["voucher_id"]),
+                                          int(fact["allocation_version"]), int(fact["amount_twd_cents"]))
+                previous = self._expenses.get(key)
+                if previous and previous != expense and (
+                        previous.voucher_id != expense.voucher_id or previous.allocation_version >= expense.allocation_version):
+                    raise PlatformError(409, "SYNTHETIC_ALLOCATION_CONFLICT")
+                self._expenses[key] = expense
             else:
                 page = Publication(observed_at=now, **{
                     key: fact[key] for key in ("channel", "placement_ref", "audience", "purpose", "content")})

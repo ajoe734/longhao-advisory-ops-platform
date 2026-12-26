@@ -21,6 +21,7 @@ from longhao_platform.types import (
 )
 
 from . import policy, usage_review
+from .handoffs import HandoffPort, enrich_review
 from .repository import repository_for
 from .usage_review import approval_period, declared_period
 
@@ -489,12 +490,14 @@ class ComplianceService:
     def __init__(
         self, runtime, evidence_port, *, register_handlers: bool = True,
         usage_source: usage_review.UsageSourcePort | None = None,
+        handoffs: HandoffPort | None = None,
     ):
         self.runtime = runtime
         self.repository = repository_for(runtime)
         self.store = self.repository.bus.store
         self.evidence_port = evidence_port
         self.usage_source = usage_source
+        self.handoffs = handoffs
         if register_handlers and runtime.config.synthetic_providers:
             material_handlers = {
                 CREATE: partial(self._revise, new=True), REVISE: partial(self._revise, new=False),
@@ -811,7 +814,10 @@ class ComplianceService:
             row = self.store.aggregate(actor.tenant_id, MATERIAL, material_id)
             if row is None:
                 raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
-            return self._usage_view(row.state, actor)
+            review = self._usage_view(row.state, actor)
+        if self.handoffs is not None:
+            enrich_review(self.handoffs, actor.tenant_id, review)
+        return review
 
     @staticmethod
     def _usage_view(state: dict, actor: Principal) -> dict:

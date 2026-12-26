@@ -84,7 +84,9 @@ def register(runtime) -> None:
         # channel knows nothing until it is told, so uses stay unverified by default.
         if runtime.compliance_usage_source is None and world is not None:
             runtime.compliance_usage_source = SyntheticChannel(UUID(world.tenant_id))
-        service = ComplianceService(runtime, evidence, usage_source=runtime.compliance_usage_source)
+        source = runtime.compliance_usage_source
+        service = ComplianceService(runtime, evidence, usage_source=source,
+                                    handoffs=source if isinstance(source, SyntheticChannel) else None)
 
     def principal(request: Request, roles=READERS, *, actor_type="human"):
         actor = runtime.authenticator.authenticate(
