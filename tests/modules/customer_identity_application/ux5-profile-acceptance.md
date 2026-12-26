@@ -45,6 +45,7 @@ python3 -m pytest -q -p no:cacheprovider --tb=short "$T/test_ux5_postgres_reposi
 | 檢查範圍 | 通過 / 失敗 / 略過 | 退出碼與說明 |
 | --- | --- | --- |
 | `37d9dc47` 再跑 `probe_link_variants.py` | 探針逐項讀值 | 0。Q1 一案、待釐清且申辦 409。Q2 兩種共用電話都回 409，同人核對 409，後續同電話出現提示 |
+| `37d9dc47`，`python3 -m pytest -q -p no:cacheprovider -rs --tb=short "$T"` | 325 / 0 / 0 | 0。完整 M01 含真實 PG、歷次退修與 UC-01-A 至 D。耗時 1517.67 秒，兩則相依套件棄用警告。其後只有 DOM 測試、合成資料與文件變更 |
 | `37d9dc47`，QA v5 Profile、v4 Profile、v4 AML | 22 / 0 / 0 | 0 |
 | `37d9dc47`，型別檢查、建置、M01 Node、Profile DOM | 81 / 0 / 0、25 / 0 / 0 | 各 0。建置提示有大於 500 kB 的區塊 |
 | `b66d3718`，Profile DOM | 26 / 0 / 0 | 0。新增舊混合提案單獨補件，核對送出內容、覆核人重開同案及按鈕狀態 |
@@ -306,7 +307,7 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 | C-E02 取消本次申辦 | 需修改（G15、G16） | 沒有其他進行中申辦時停止更正；未釐清的疑點仍阻擋新承接，直到新版完成核對；取消原因與對客回覆可查 | `c_e02_*`、畫面 17、18 |
 | D 1 提示 | 需修改 | 先收件或先連結都比對目標及第三人聯絡資料。待釐清帳號獨立建檔，原收件不外露。成功連結的線索供後續比對 | `d_n01_a_shared_contact_*`、`d_n01_staff_link_and_receipt_*`、`d_n01_successful_link_records_*`、PG `staff_link_shared_contact_*` |
 | D 2 身分比對 | 需修改 | 註冊、連結與重新驗證單一帳號的紀錄均不得作合併依據 | `d_e01_every_proposal_and_review_rejects_account_proofs`、畫面 20、21 |
-| D 3 提交判定依據 | 需修改（G20） | 聯絡相同或連結衝突均須由另一人補入獨立依據。舊混合提案可在原案單獨補送合格依據 | `d_e01_an_approval_needs_identity_evidence`、`d_e01_asking_for_evidence_*`、`d_e01_legacy_mixed_proposal_*`、畫面 20、26 |
+| D 3 提交判定依據 | 需修改（G20） | 聯絡相同或連結衝突均須由核准人以外的人員補入獨立依據。舊混合提案可在原案單獨補送合格依據 | `d_e01_an_approval_needs_identity_evidence`、`d_e01_asking_for_evidence_*`、`d_e01_legacy_mixed_proposal_*`、畫面 20、26 |
 | D 4 獨立覆核 | 需修改（G17、G22） | 補入依據的人也不能核准；每人的理由與依據留存可查；列出契約、款項、權益、申辦與授權影響 | `d_n01_the_person_who_added_evidence_cannot_approve_the_pair`、`d_e02_the_review_shows_what_the_merge_affects`、`d_n01_every_reason_stays_readable_*` |
 | D 5 關聯後回原核對 | 需修改（G18、G24） | 異人核准後新收件及同客戶重送歸保留客戶，兩邊契約都看得到，舊編號與原件不改寫 | `d_n01_later_submissions_reach_the_surviving_customer`、`d_n01_staff_link_and_receipt_*`、`d_e02_the_merged_contract_stays_visible_on_the_surviving_customer` |
 | D-E01 身分待釐清 | 需修改（G21） | 連結衝突 409，無案留一筆，既有案含退回補件都沿用。360 顯示待釐清，操作清單與正式命令一致停止新申辦和核對。補合格依據後交異人決定 | `d_n01_a_link_conflict_*`、`d_e01_the_identity_waits_*`、`d_e01_linking_a_sign_up_proof_*`、畫面 20 至 22 |
@@ -432,7 +433,7 @@ node --test apps/admin/tests/profile-layout.test.mjs
 
 | 項目 | 狀態 |
 | --- | --- |
-| 1440×900 實際版面 | Chrome 跑次與結果見文首，本機 jsdom 只驗互動。合併後以新版產品及 DEV-14 工具重收 14 項 Windows 瀏覽器證據，F1 用正式 AML 篩檢回呼準備合成資料 |
+| 1440×900 實際版面 | 本輪代管 Chrome 跑次與結果見 [PR #623](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/623)，本機 jsdom 只驗互動。合併後以新版產品及 DEV-14 工具重收 14 項 Windows 瀏覽器證據，F1 用正式 AML 篩檢回呼準備合成資料 |
 | 正式環境的 M02 承接條件 | repo 尚無正式的 KYC 條件來源。接上時須採用 M01 申辦回應的 `kyc_status`。資料表欄位只保存 M03 的決定，直接讀取會漏掉未核對的收件 |
 | 承接退回的 M02 接線 | 基準版已有 M02 內部呼叫與合成組裝，見「承接退回更正入口」。正式環境部署另驗 |
 | M03 自動建立重審案 | 未做。需在 `workers/tasks/kyc_suitability/consumer.py` 的 `_RISK_RELEVANT_FIELDS` 加入 `website_registration`，不在本卡範圍 |
