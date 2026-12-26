@@ -64,10 +64,22 @@ class AccessRule:
 class AccessPolicy:
     version: str
     rules: tuple[AccessRule, ...] = ()
+    mutually_exclusive_roles: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self):
         if not self.version.strip() or len(self.version) > 80:
             raise ValueError("Expected a People policy version")
+        for pair in self.mutually_exclusive_roles:
+            if (len(pair) != 2 or pair[0] == pair[1]
+                    or pair[0] not in MANAGED_ROLES or pair[1] not in MANAGED_ROLES):
+                raise ValueError("Invalid People SoD role pair")
+
+    def sod_conflict(self, roles: set[str] | frozenset[str]) -> tuple[str, str] | None:
+        present = set(roles)
+        for pair in self.mutually_exclusive_roles:
+            if pair[0] in present and pair[1] in present:
+                return pair
+        return None
 
     def allows(self, kind: str, details: dict, start: datetime, end: datetime) -> bool:
         return any(rule.matches(kind, details, end - start) for rule in self.rules)
