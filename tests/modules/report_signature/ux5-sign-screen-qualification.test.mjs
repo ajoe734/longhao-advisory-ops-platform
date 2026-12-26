@@ -88,6 +88,25 @@ const accepted = () => Response.json({
   expires_at: original.valid_until, provider_session_ref: "synthetic", redirect_url: "https://provider.invalid/",
 }, { status: 202, headers: { ETag: '"1"', "Idempotency-Replayed": "false" } });
 
+// What the signer reads before confirming (S07.1), and what became of the request (S07.2).
+const packaged = row => ({
+  report_version_id: row.id, version: row.version, version_number: row.version_number, report_id: row.report_id, review_case_id: id(70),
+  title: "合成研究報告", instrument_refs: [{ market: "TEST", instrument_code: "SYN", instrument_type: "equity" }], state: row.state,
+  report_text: "合成報告全文", decisions: [{ recommendation_version_id: id(19), action: "entry", rationale: "合成理由", valid_from: created,
+    valid_until: row.valid_until, messages: [{ channel: "sms", body: row.channel_texts[0].body, template_version: "1" }] }],
+  attachments: [{ role: "common_research", name: "正式研究報告", published: true, artifact: null }, { role: "internal_source", name: "來源證據 1", published: false, artifact: null }],
+  common_reading: null, reviews: [], missing_reviews: [], blockers: [], signing_method: { kind: "provider_session", synthetic: true, policy_status: "pending_approval" },
+});
+const outcomes = row => ({
+  report_version_id: row.id, version_number: row.version_number, report_id: row.report_id, review_case_id: id(70), title: "合成研究報告", state: row.state,
+  report_content_sha256: row.report_content_sha256, bundle_manifest_sha256: row.bundle_manifest_sha256, checked_at: created,
+  signature: { state: "waiting", can_query: true, can_retry: false, revoked_at: null, evidence: null, attempts: [{ signature_request_id: id(30), state: "waiting",
+    signer_id: id(1), requested_at: created, expires_at: row.valid_until, reason_code: null, last_queried_at: null, receipts: [] }] },
+  reading: { state: "not_ready", report_stored: true, published: false, readable: false, recipient_count: 0, stopped_count: 0, published_at: null, publication_ids: [], failure_code: null },
+  delivery: { waiting_count: 1, items: [{ recommendation_version_id: id(19), publication_id: null, state: "waiting_basis", delivered: 0, unknown: 0, failed: 0, stopped: 0, waiting: 0 }] },
+  blocker: null, timeline: [],
+});
+
 const button = text => [...document.querySelectorAll("button")].find(b => b.textContent.startsWith(text));
 const confirm = () => button("確認簽署");
 const lookup = () => button("查詢本人簽署資格") ?? button("重新查詢簽署資格");
@@ -109,6 +128,9 @@ async function mount(t, options = {}) {
       server.row = { ...server.row, version: 5, state: "signature_pending", allowed_actions: [] };
       return accepted();
     },
+    package: row => Response.json(packaged(row)),
+    candidates: () => Response.json({ items: [] }),
+    outcome: row => Response.json(outcomes(row)),
     count: kind => calls.filter(call => call.kind === kind).length,
     async render(next = identity) {
       if (actor !== next) fetcher = authorizedFetch(next);
@@ -136,6 +158,9 @@ async function mount(t, options = {}) {
       : method + " " + url === "GET /api/v1/people/work-items?report_version_id=" + server.row.id ? "qualify"
         : method + " " + url === "POST " + base + "/signature" ? "sign"
           : url.startsWith("/api/v1/operations/recovery") ? "recovery" : undefined;
+    // Reading pages change nothing. They are kept apart from the calls each case counts.
+    const page = { "/signing-package": "package", "/signing-candidates": "candidates", "/signing-outcome": "outcome" }[url.slice(base.length)];
+    if (method === "GET" && url.startsWith(base) && page) return server[page](server.row);
     if (!kind) {
       unexpected ??= method + " " + url;
       throw new Error(unexpected);
@@ -229,8 +254,9 @@ test("the approved credential and the reviewed package are sent once", async t =
   checkOriginal(server);
   assert.ok(server.calls.every(c => c.auth === identity.authorization));
   assert.ok(server.calls.filter(c => c.kind === "qualify").every(c => c.cache === "no-store"));
-  assert.equal(confirm().disabled, true);
-  assert.equal(credential().value, "");
+  assert.equal(confirm(), undefined);
+  assert.equal(credential(), null);
+  assert.match(document.querySelector("#outcome-title").parentElement.textContent, /簽署處理中.*待依據/);
 });
 
 const edit = change => row => {
@@ -448,7 +474,7 @@ test("a lost reply keeps the original request and only queries it", async t => {
   Object.assign(detail, { version: 3, state: "succeeded", domain_state: "verified" });
   await click(button("查詢原筆簽署"));
   assert.equal(storage.length, 0);
-  assert.equal(confirm().disabled, true);
+  assert.equal(confirm(), undefined);
   assert.equal(server.count("sign"), 1);
 });
 

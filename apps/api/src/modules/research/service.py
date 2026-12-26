@@ -1182,7 +1182,10 @@ class ResearchWorkbench:
                 raise PlatformError(409, "decision_version_changed", "決策來源已採用新版，請以新版重新覆核。")
             if not self._scope_ready_for_publication(principal, scope, version, reviews[version.id]):
                 raise PlatformError(409, "RESEARCH_SUBSTANTIVE_REVIEW_REQUIRED", "需完成來源、數值與風險的獨立實質覆核。")
-            if scope.decision is None:
+            decision, source = scope.decision, scope.candidate
+            # Licensed research can carry advice of its own. Anything else needs the decision it answers.
+            if decision is None and not (source.customer_distribution_allowed and source.license_scope_ref == SHARED_DISTRIBUTION_SCOPE
+                                         and source.artifact_ref.get("kind") == "report"):
                 raise PlatformError(409, "RESEARCH_DECISION_SCOPE_REQUIRED", "沒有可確認的決策事件與投組範圍。")
             if body.get("common_reading") and scope.customer_id:
                 raise PlatformError(422, "RESEARCH_COMMON_READING_PRIVATE", "會員專屬研究不可開放共同閱讀。")
@@ -1192,7 +1195,6 @@ class ResearchWorkbench:
             if body["action"] != "entry" and not body.get("supersedes_recommendation_version_id"):
                 raise PlatformError(422, "RESEARCH_RECOMMENDATION_LINEAGE_REQUIRED", "更新、出場、持有或更正須指定被延續的建議版本。")
 
-            decision = scope.decision
             reserved_recommendation_id = str(uuid5(
                 NAMESPACE_URL, f"longhao:research-publication:{scope.case.id}:{version.id}:{fingerprint}",
             ))
@@ -1208,7 +1210,13 @@ class ResearchWorkbench:
                 "event_sha256": decision["event_sha256"], "portfolio_kind": decision["portfolio_kind"],
                 "portfolio_ref": decision["portfolio_ref"], "instrument": decision["instrument"],
                 "data_at": decision["data_at"], "decided_at": decision["decided_at"],
-            }
+            } if decision else None
+            origin_ref = {
+                "system": "pantheon", "external_id": decision["event_id"], "kind": "decision_event",
+                "version": "1", "checksum_sha256": decision["event_sha256"],
+            } if decision else {**source.artifact_ref, "checksum_sha256": source.content_sha256}
+            instrument = decision["instrument"] if decision else {
+                name: report.instrument_refs[0][name] for name in ("market", "instrument_code")}
             scope_evidence_id = str(uuid5(
                 NAMESPACE_URL, f"longhao:research-publication-evidence:{scope.case.id}:{version.id}:{fingerprint}",
             ))
@@ -1235,20 +1243,15 @@ class ResearchWorkbench:
             )
             try:
                 series = publication_service.create_recommendation_series(publication_context, {
-                    "instrument_ref": {**decision["instrument"], "instrument_type": self._report_instrument_type(report)},
-                    "strategy_scope_ref": f"{decision['portfolio_kind']}:{decision['portfolio_ref']}",
-                    "research_origin_ref": {
-                        "system": "pantheon", "external_id": decision["event_id"], "kind": "decision_event",
-                        "version": "1", "checksum_sha256": decision["event_sha256"],
-                    },
+                    "instrument_ref": {**instrument, "instrument_type": self._report_instrument_type(report)},
+                    "strategy_scope_ref": f"{decision['portfolio_kind']}:{decision['portfolio_ref']}" if decision
+                    else f"research:{source.external_candidate_id}",
+                    "research_origin_ref": origin_ref,
                 }, idempotency_key=f"research-publication-series:{fingerprint}", correlation_id=correlation).data
                 formal = report_service.create_report_version(report_context, report.id, {
                     "source_candidate_id": scope.case.candidate_id,
-                    "source_artifact_ref": {
-                        "system": "pantheon", "external_id": decision["event_id"], "kind": "decision_event",
-                        "version": "1", "checksum_sha256": decision["event_sha256"],
-                    },
-                    "decision_scope": decision_scope,
+                    "source_artifact_ref": origin_ref,
+                    **({"decision_scope": decision_scope} if decision_scope else {}),
                     "report_asset_id": version.report_asset_id,
                     "report_content_sha256": version.report_content_sha256,
                     "evidence_snapshot_asset_ids": [*version.evidence_snapshot_asset_ids, scope_evidence.asset_id],

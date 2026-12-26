@@ -1,0 +1,554 @@
+"""UC-06 to UC-07 from the original report to a readable publication, through the mounted routes.
+
+Identities, sources, credentials and the signature provider are synthetic. The provider is the only
+simulated edge. Reviews, freezing, signing, publication and delivery run in the real modules.
+Case numbers follow project/ux-v5-workpackets/UX5-RESEARCH.md. UC-06 step cases are in
+tests/modules/research/test_ux5_review_subflow_behavior.py.
+"""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+from jsonschema import Draft202012Validator, FormatChecker
+
+from longhao_platform.contracts import ROOT
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_seed import Seeder, iso, provision_signer_eligibility
+from longhao_platform.types import utc_now
+from modules.pantheon_intake.domain import canonical_hash, wire_time
+from modules.report_signature.ports import QualifiedCredential
+from qa.test_ux_v4_research import API, auth, decision_handoff, make_case, platform, review, upload, workspace  # noqa: F401
+from tests.modules.research.test_ux5_adopt_source import adoption, headers as adopt_headers
+
+SIGNER = str(PERSONAS_BY_KEY["analyst-signer"].id)
+
+
+def matches(value, schema):
+    """The answer is exactly what the published contract says."""
+    import yaml
+
+    global _SPEC
+    _SPEC = globals().get("_SPEC") or yaml.load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    errors = [f"{'/'.join(map(str, row.absolute_path))}: {row.message[:200]}" for row in Draft202012Validator(
+        {"$ref": f"#/components/schemas/{schema}", "components": _SPEC["components"]}, format_checker=FormatChecker()).iter_errors(value)]
+    assert not errors, errors[:5]
+    return value
+
+
+class Desk:
+    """One signer with a current credential, and the synthetic provider's side of a signature."""
+
+    def __init__(self, client, world):
+        self.client, self.world, self.seed = client, world, Seeder(client, world)
+        self.credential = str(uuid4())
+        self.world.service("M07", "qualifications").register(world.tenant_id, SIGNER, self.credential, QualifiedCredential(
+            self.credential, SIGNER, "analyst_report", utc_now() + timedelta(days=30), f"subject:{SIGNER}"))
+        provision_signer_eligibility(self.seed, self.credential)
+
+    @property
+    def provider(self):
+        return self.world.service("M07", "signature_provider")
+
+    def get(self, path, actor="analyst-signer", status=200):
+        response = self.client.get(f"{API}{path}", headers=auth(actor))
+        assert response.status_code == status, response.text
+        return response.json()
+
+    def post(self, path, body, *, actor="analyst-signer", etag=None, key=None):
+        return self.client.post(f"{API}{path}", json=body, headers={
+            **auth(actor), "Idempotency-Key": key or f"desk-{uuid4()}", **({"If-Match": etag} if etag else {})})
+
+    def approve(self, path, version):
+        for actor, kind in (("analyst-reviewer", "professional"), ("compliance-reviewer", "compliance")):
+            done = review(self.client, path, version, "approve", actor=actor, kind=kind)
+            assert done.status_code == 201, done.text
+            version = done.json()["versions"][0]
+        return done
+
+    def scope(self, path, draft, checked, signal, **extra):
+        now = utc_now()
+        return self.client.post(f"{path}/research-versions/{draft['id']}/publication-scope", headers={
+            **auth("analyst"), "If-Match": checked.headers["etag"], "Idempotency-Key": f"scope-{uuid4()}",
+        }, json={
+            "action": "entry", "rationale": "依已覆核研究建立的合成建議理由", "signal_text": signal, "template_version": "v5-signal-1",
+            "audience_policy": {"policy_id": str(uuid4()), "policy_version": "v5-audience-1",
+                                "service_codes": ["SYNTHETIC_RESEARCH"], "restriction_policy_version": "v5-restriction-1"},
+            "valid_from": iso(now), "valid_until": iso(now + timedelta(days=30)), **extra,
+        })
+
+    def freeze(self, path):
+        """The one button from S06.1 to S07.1."""
+        value = workspace(self.client, path).json()
+        assert value["stage"] == "ready_to_confirm" and value["signing"]["can_freeze"] is True
+        version = value["versions"][0]
+        done = self.post(f"/report-versions/{version['id']}/freeze", {
+            "report_content_sha256": version["report_content_sha256"], "bundle_manifest_sha256": version["bundle_manifest_sha256"],
+            "required_review_ids": [row["id"] for row in version["reviews"]], "canonicalization": "RFC8785",
+        }, actor="analyst", etag=f'"{version["version"]}"')
+        assert done.status_code == 200, done.text
+        return done.json()
+
+    def ready(self, decision, text="合成研究正文：估值與風險皆已揭露。", **extra):
+        """A decision taken to a frozen package that waits for its signature."""
+        path = f"{API}/review-cases/{decision['review_case_id']}"
+        code = decision["event"]["instrument"]["instrument_code"]
+        first = upload(self.client, path, workspace(self.client, path), text, instrument=code)
+        assert first.status_code == 201, first.text
+        scoped = self.scope(path, first.json()["versions"][0], self.approve(path, first.json()["versions"][0]),
+                            f"【{code}】{decision['event']['portfolio']['portfolio_ref']} 合成對客訊號", **extra)
+        assert scoped.status_code == 201, scoped.text
+        self.approve(path, scoped.json()["versions"][0])
+        return path, self.freeze(path)
+
+    def body(self, version):
+        return {
+            "report_content_sha256": version["report_content_sha256"], "bundle_manifest_sha256": version["bundle_manifest_sha256"],
+            "credential_id": self.credential, "required_review_ids": version["required_review_ids"], "signing_intent_confirmed": True,
+        }
+
+    def sign(self, version, *, key=None):
+        return self.post(f"/report-versions/{version['id']}/signature", self.body(version), etag=f'"{version["version"]}"', key=key)
+
+    def answer(self, version, request, result="verified", **change):
+        """The provider's signed callback for one session."""
+        evidence = {name: self.world.register_asset(f"{name} {uuid4()}", classification="research_confidential", asset_id=str(uuid4()))
+                    for name in ("signed", "verification")}
+        body = {
+            "event_id": str(uuid4()), "signature_request_id": request["id"], "provider_session_ref": request["provider_session_ref"],
+            "report_version_id": version["id"], "report_content_sha256": version["report_content_sha256"],
+            "bundle_manifest_sha256": version["bundle_manifest_sha256"], "verification_result": result,
+            **({"signed_asset_id": evidence["signed"].asset_id, "signed_file_sha256": evidence["signed"].sha256,
+                "signer_subject_ref": f"subject:{SIGNER}", "signed_at": iso(utc_now()),
+                "verification_evidence_asset_id": evidence["verification"].asset_id} if result == "verified" else {}), **change,
+        }
+        done = self.client.post(f"{API}/webhooks/analyst-signatures", json=body, headers={
+            **auth("signature-adapter"), **self.seed.webhook_headers("m07-signature-provider", signature="valid"),
+            "Idempotency-Key": f"callback-{uuid4()}"})
+        assert done.status_code == 202, done.text
+        self.world.tick()
+        return done.json()["status"]
+
+    def outcome(self, version, actor="analyst-signer"):
+        return matches(self.get(f"/report-versions/{version['id']}/signing-outcome", actor), "SigningOutcome")
+
+    def ask(self, version, **options):
+        return self.post(f"/report-versions/{version['id']}/signature-query", {}, **options)
+
+    def count(self):
+        state, published = self.world.modules["M07"].repository.snapshot(), self.world.modules["M08"].repository.snapshot()
+        return len(state.signature_requests), len(state.signatures), len(published.publications)
+
+
+@pytest.fixture
+def desk(platform):  # noqa: F811
+    client, world = platform
+    return Desk(client, world)
+
+
+def another_decision(desk, *, member=False):
+    """The seeded model source sends one more decision on the same instrument, and it is handed to research."""
+    from modules.decision.http import create_router  # noqa: F401  (the route is mounted by the platform)
+
+    inbox = desk.client.app.state.runtime.decision_inbox
+    first = next(row for row in inbox.repository.read(lambda store: list(store.cases.values())) if row.source.kind == "model")
+    event = {**{name: value for name, value in first.event.items() if name != "payload_sha256"}, "event_id": str(uuid4()),
+             "rationale": "同一研究支持的另一筆合成決策。", "decided_at": wire_time(utc_now() - timedelta(minutes=30)), "executed_at": None}
+    event["payload_sha256"] = canonical_hash(event)
+    inbox.ingest(desk.world.tenant_id, first.source.integration_actor_id, event, f"another-{event['event_id']}", str(uuid4()))
+    listed = desk.get("/decision-cases", "analyst")["items"]
+    found = next(row["id"] for row in listed if row["event_id"] == event["event_id"])
+
+    def act(action, actor, **fields):
+        current = desk.client.get(f"{API}/decision-cases/{found}", headers=auth(actor))
+        done = desk.post(f"/decision-cases/{found}/actions", {"action": action, "reason": "同一研究的另一筆決策", **fields},
+                         actor=actor, etag=current.headers["etag"])
+        assert done.status_code == 200, done.text
+        return done.json()
+
+    act("take", "analyst")
+    act("supplement", "analyst")
+    return act("assign_research", "research-supervisor", analyst_id=str(PERSONAS_BY_KEY["analyst"].id))
+
+
+# ---- UC-06-A into UC-07-A ----------------------------------------------------
+
+def test_uc06_a_n01_an_unchanged_original_is_adopted_reviewed_signed_and_published_once(desk):
+    client, world = desk.client, desk.world
+    path, case_id, candidate_id, _ = make_case(client, world)
+    before = workspace(client, path)
+    matches(before.json(), "ResearchWorkbench")
+    assert before.json()["stage"] == "original_available"
+
+    adopted = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adoption(before))
+    assert adopted.status_code == 201, adopted.text
+    draft = matches(adopted.json(), "ResearchWorkbench")["versions"][0]
+    assert draft["report_content_sha256"] == before.json()["source_artifact"]["sha256"] and adopted.json()["stage"] == "review_required"
+    assert adopted.json()["review_requirement"]["missing"] == ["professional", "compliance"]
+    checked = desk.approve(path, draft)
+    assert checked.json()["stage"] == "scope_required"
+    scoped = desk.scope(path, draft, checked, "【2330】依原稿形成的合成訊號")
+    assert scoped.status_code == 201, scoped.text
+    desk.approve(path, scoped.json()["versions"][0])
+    frozen = desk.freeze(path)
+
+    # S07.1 shows the same text that Pantheon sent. Nothing was downloaded or uploaded on the way.
+    package = matches(desk.get(f"/report-versions/{frozen['id']}/signing-package"), "SigningPackage")
+    assert package["report_text"] == before.json()["preview"] and package["blockers"] == []
+    assert not [row for row in world.modules["M06"].repository.snapshot().audit_events if row.action == "m06.download_research_artifact"]
+    request = desk.sign(frozen)
+    assert request.status_code == 202, request.text
+    assert desk.answer(frozen, request.json()) == "accepted"
+    outcome = desk.outcome(frozen)
+    assert outcome["signature"]["state"] == "verified" and outcome["reading"]["state"] == "readable", outcome
+    world.tick()
+    assert desk.count() == (1, 1, 1)
+    assert workspace(client, path).json()["stage"] == "signed"
+
+
+def test_uc07_a_n01_one_confirmation_publishes_and_every_link_can_be_followed(desk):
+    path, frozen = desk.ready(decision_handoff(desk.client))
+    package = matches(desk.get(f"/report-versions/{frozen['id']}/signing-package"), "SigningPackage")
+    assert [row["action"] for row in package["decisions"]] == ["entry"]
+    assert package["decisions"][0]["messages"][0]["body"] == frozen["channel_texts"][0]["body"]
+    published = {row["role"]: row["published"] for row in package["attachments"]}
+    assert published == {"common_research": True, "internal_source": False}
+    assert package["signing_method"] == {"kind": "provider_session", "synthetic": True, "policy_status": "pending_approval"}
+
+    before = desk.outcome(frozen)
+    assert before["signature"]["state"] == "not_requested" and before["delivery"]["items"][0]["state"] == "waiting_basis"
+    request = desk.sign(frozen, key="uc07-a-n01-sign")
+    assert request.status_code == 202, request.text
+    waiting = desk.outcome(frozen)
+    assert (waiting["signature"]["state"], waiting["reading"]["state"]) == ("waiting", "not_ready")
+    assert waiting["signature"]["can_retry"] is False and desk.count() == (1, 0, 0)
+
+    assert desk.answer(frozen, request.json()) == "accepted"
+    done = desk.outcome(frozen)
+    evidence, publication = done["signature"]["evidence"], done["reading"]["publication_ids"][0]
+    assert done["signature"]["state"] == "verified" and evidence["matches_report"] and evidence["signer_id"] == SIGNER
+    assert done["reading"]["state"] == "readable" and done["blocker"] is None and done["delivery"]["waiting_count"] == 0
+    assert [row["event"] for row in done["timeline"]] == ["frozen", "requested", "callback_accepted", "verified", "published"]
+    # Signature, report version, advice and publication each point at exactly one other.
+    stored = desk.world.modules["M08"].repository.snapshot().publications[desk.world.tenant_id, publication]
+    assert (stored.report_version_id, stored.signature_id) == (frozen["id"], evidence["signature_id"])
+    assert stored.recommendation_version_id == done["delivery"]["items"][0]["recommendation_version_id"]
+    assert desk.sign(frozen, key="uc07-a-n01-sign").headers["idempotency-replayed"] == "true"
+    assert desk.count() == (1, 1, 1)
+
+
+def test_uc07_a_e01_a_newer_version_stops_the_old_confirmation(desk):
+    path, frozen = desk.ready(decision_handoff(desk.client))
+    newer = upload(desk.client, path, workspace(desk.client, path), "簽署前又補入的重大風險。", base=frozen["id"])
+    assert newer.status_code == 201, newer.text
+    package = desk.get(f"/report-versions/{frozen['id']}/signing-package")
+    assert [row["code"] for row in package["blockers"]] == ["newer_version"]
+    qualification = desk.get(f"/people/work-items?report_version_id={frozen['id']}")["signing_qualification"]
+    assert qualification == {"qualified": False, "blocking_reason": "version_unavailable"}
+    assert desk.count() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("actor", ["analyst-2", "service-agent", "platform-admin"])
+def test_uc07_signing_pages_and_commands_need_their_duty(desk, actor):
+    path, frozen = desk.ready(decision_handoff(desk.client))
+    version = f"/report-versions/{frozen['id']}"
+    for name in ("signing-candidates",):
+        assert desk.client.get(f"{API}{version}/{name}", headers=auth(actor)).status_code == 403
+    if actor != "analyst-2":  # An analyst may read a shared report. Reading is not signing.
+        for name in ("signing-package", "signing-outcome"):
+            assert desk.client.get(f"{API}{version}/{name}", headers=auth(actor)).status_code == 403
+    assert desk.post(f"{version}/signature", desk.body(frozen), actor=actor, etag=f'"{frozen["version"]}"').status_code == 403
+    assert desk.ask(frozen, actor=actor).status_code == 403
+    batch = {"items": [item(frozen)], "exclusions": [], "credential_id": desk.credential, "signing_intent_confirmed": True}
+    assert desk.post("/signing-batches", batch, actor=actor).status_code == 403
+    assert desk.count() == (0, 0, 0)
+
+
+# ---- UC-07-B -----------------------------------------------------------------
+
+def test_uc07_b_n01_a_lost_answer_is_traced_to_the_original_and_then_publishes(desk):
+    _, frozen = desk.ready(decision_handoff(desk.client))
+    desk.provider.failure_mode = "lost_response"
+    lost = desk.sign(frozen)
+    assert lost.status_code == 503
+    unknown = desk.outcome(frozen)
+    assert unknown["signature"]["state"] == "unknown" and unknown["signature"]["can_query"] and not unknown["signature"]["can_retry"]
+    current = desk.get(f"/report-versions/{frozen['id']}")
+    again = desk.sign({**frozen, "version": current["version"]})
+    assert again.status_code == 409 and desk.count() == (1, 0, 0)
+
+    # The provider itself cannot be reached. Asking is not an answer.
+    desk.provider.failure_mode = "timeout"
+    still = desk.ask(frozen, key="uc07-b-query-1")
+    assert still.status_code == 200 and matches(still.json(), "SignatureQueryResult")["result"] == "unknown"
+    assert desk.outcome(frozen)["signature"]["state"] == "unknown"
+    desk.provider.failure_mode = None
+    session = next(iter(desk.provider._sessions))
+    desk.provider.settle(session, "verified")
+    found = desk.ask(frozen, key="uc07-b-query-2")
+    assert found.json()["result"] == "established"
+    assert desk.ask(frozen, key="uc07-b-query-2").json() == found.json()
+    traced = desk.outcome(frozen)
+    # Nobody can turn "signed at the provider" into a signature here. The evidence has to arrive.
+    assert traced["signature"]["state"] == "established" and traced["signature"]["evidence"] is None and desk.count() == (1, 0, 0)
+    desk.world.tick()
+
+    attempt = traced["signature"]["attempts"][0]
+    request = {"id": attempt["signature_request_id"], "provider_session_ref": attempt["provider_ref"]}
+    assert desk.answer(frozen, request) == "accepted"
+    done = desk.outcome(frozen)
+    assert done["signature"]["state"] == "verified" and done["reading"]["state"] == "readable"
+    assert [row["event"] for row in done["timeline"]] == [
+        "frozen", "requested", "query_unknown", "query_established", "callback_accepted", "verified", "published"]
+    assert desk.count() == (1, 1, 1)
+    assert desk.ask(frozen).json()["code"] == "signature_already_settled"
+
+
+@pytest.mark.parametrize("ending", ["not_found", "failed", "cancelled"])
+def test_uc07_b_n01_only_a_confirmed_failure_allows_a_new_request(desk, ending):
+    _, frozen = desk.ready(decision_handoff(desk.client))
+    desk.provider.failure_mode = "timeout" if ending == "not_found" else "lost_response"
+    assert desk.sign(frozen).status_code == 503
+    desk.provider.failure_mode = None
+    for session in desk.provider._sessions:
+        desk.provider.settle(session, ending)
+    asked = desk.ask(frozen)
+    assert asked.json()["result"] == ending
+    failed = desk.outcome(frozen)
+    assert failed["signature"]["state"] == ending and failed["signature"]["can_retry"] and not failed["signature"]["can_query"]
+    current = desk.get(f"/report-versions/{frozen['id']}")
+    assert current["state"] == "ready_to_sign" and current["bundle_manifest_sha256"] == frozen["bundle_manifest_sha256"]
+    second = desk.sign(current)
+    assert second.status_code == 202, second.text
+    assert desk.answer(current, second.json()) == "accepted"
+    done = desk.outcome(frozen)
+    assert [row["state"] for row in done["signature"]["attempts"]] == [ending, "verified"]
+    assert desk.count() == (2, 1, 1)
+
+
+def test_uc07_b_e01_a_success_for_other_content_is_isolated(desk):
+    _, frozen = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(frozen).json()
+    assert desk.answer(frozen, request, bundle_manifest_sha256="f" * 64) == "quarantined"
+    outcome = desk.outcome(frozen)
+    assert outcome["signature"]["state"] == "mismatch" and outcome["signature"]["evidence"] is None
+    assert outcome["blocker"]["code"] == "signature_mismatch" and outcome["blocker"]["open"] == "recovery"
+    assert outcome["reading"]["state"] == "not_ready" and desk.count() == (1, 0, 0)
+    # The same provider answer sent again for the right content cannot revive the isolated request.
+    assert desk.answer(frozen, request) == "quarantined" and desk.count() == (1, 0, 0)
+
+
+# ---- UC-07-C -----------------------------------------------------------------
+
+def test_uc07_c_n01_a_signed_package_publishes_once_after_the_decision_conflict_is_settled(desk):
+    decision = decision_handoff(desk.client)
+    _, frozen = desk.ready(decision)
+    request = desk.sign(frozen).json()
+    inbox = desk.client.app.state.runtime.decision_inbox
+    case = inbox.repository.read(lambda store: store.cases[decision["id"]])
+    resent = {**{name: value for name, value in case.event.items() if name != "payload_sha256"}, "event_version": 2, "rationale": "來源更正後的理由（合成）"}
+    resent["payload_sha256"] = canonical_hash(resent)
+    from longhao_platform.types import PlatformError
+
+    with pytest.raises(PlatformError, match="隔離"):
+        inbox.ingest(desk.world.tenant_id, case.source.integration_actor_id, resent, "uc07-c-conflict", str(uuid4()))
+
+    # Signed, but the advice has to wait. The page says why and who acts.
+    assert desk.answer(frozen, request) == "accepted"
+    held = desk.outcome(frozen)
+    assert held["signature"]["state"] == "verified" and held["signature"]["evidence"]["matches_report"]
+    assert held["reading"]["state"] == "blocked" and held["reading"]["published"] is False
+    assert held["delivery"]["items"][0]["state"] == "waiting_basis" and held["delivery"]["waiting_count"] == 1
+    assert (held["blocker"]["code"], held["blocker"]["owner_role"]) == ("decision_conflict", "research_supervisor")
+    assert held["blocker"]["target_id"] == decision["id"]
+    desk.world.tick()
+    assert desk.count() == (1, 1, 0)
+
+    current = desk.client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor"))
+    kept = desk.post(f"/decision-cases/{decision['id']}/actions", {
+        "action": "retain_original", "reason": "來源確認原版有效", "target_payload_sha256": resent["payload_sha256"]},
+        actor="research-supervisor", etag=current.headers["etag"])
+    assert kept.status_code == 200, kept.text
+    desk.world.tick()
+    done = desk.outcome(frozen)
+    assert done["reading"]["state"] == "readable" and done["blocker"] is None, done
+    assert done["signature"]["evidence"] == held["signature"]["evidence"]
+    for _ in range(2):
+        desk.world.tick()
+    assert desk.count() == (1, 1, 1)
+
+
+def test_uc07_c_n01_a_repaired_bundle_store_publishes_the_same_signature_once(desk):
+    _, frozen = desk.ready(decision_handoff(desk.client))
+    bundles, advice = desk.world.service("M08", "report_bundles"), frozen["recommendation_version_ids"][0]
+    bundles.fail(desk.world.tenant_id, frozen["id"], advice, "timeout")
+    request = desk.sign(frozen).json()
+    assert desk.answer(frozen, request) == "accepted"
+
+    def give_up(state):
+        # The retries are used up before anyone repairs the store.
+        for job in state.jobs.values():
+            job.status, job.last_error_code = "dead_letter", "report_bundle_timeout"
+
+    desk.world.modules["M08"].repository.atomic(give_up)
+    held = desk.outcome(frozen)
+    assert held["reading"]["state"] == "blocked" and held["blocker"]["owner_role"] == "delivery_operator"
+    desk.world.tick()
+    assert desk.count() == (1, 1, 0)
+    bundles._failures.clear()
+    for _ in range(3):
+        desk.world.tick()
+    assert desk.outcome(frozen)["reading"]["state"] == "readable" and desk.count() == (1, 1, 1)
+
+
+def test_uc07_c_e01_changed_content_needs_its_own_signature_and_the_old_basis_never_returns(desk):
+    path, frozen = desk.ready(decision_handoff(desk.client))
+    request = desk.sign(frozen).json()
+    bundles, advice = desk.world.service("M08", "report_bundles"), frozen["recommendation_version_ids"][0]
+    bundles.fail(desk.world.tenant_id, frozen["id"], advice, "timeout")
+    assert desk.answer(frozen, request) == "accepted" and desk.count() == (1, 1, 0)
+
+    changed = upload(desk.client, path, workspace(desk.client, path), "修復時改寫的研究結論。", base=frozen["id"])
+    assert changed.status_code == 201, changed.text
+    draft = changed.json()["versions"][0]
+    scoped = desk.scope(path, draft, desk.approve(path, draft), "改寫後的合成對客訊號", action="update",
+                        supersedes_recommendation_version_id=advice)
+    assert scoped.status_code == 201, scoped.text
+    desk.approve(path, scoped.json()["versions"][0])
+    second = desk.freeze(path)
+    assert second["signature_id"] is None and second["report_content_sha256"] != frozen["report_content_sha256"]
+
+    # The old store is repaired. The replaced package still stays stopped.
+    bundles._failures.clear()
+    for _ in range(3):
+        desk.world.tick()
+    assert desk.count() == (1, 1, 0)
+    old = desk.outcome(frozen)
+    assert old["state"] == "superseded" and old["signature"]["evidence"] and old["reading"]["state"] != "readable"
+    assert desk.answer(second, desk.sign(second).json()) == "accepted"
+    assert desk.outcome(second)["reading"]["state"] == "readable" and desk.count() == (2, 2, 1)
+
+
+# ---- UC-07-D -----------------------------------------------------------------
+
+def item(version):
+    return {name: version[name] for name in ("report_content_sha256", "bundle_manifest_sha256", "required_review_ids", "version")
+            } | {"report_version_id": version["id"]}
+
+
+def test_uc07_d_n01_and_e01_a_batch_signs_only_the_confirmed_list(desk):
+    text = "同一份合成研究，支持多筆已形成的決策。"
+    decisions = [decision_handoff(desk.client), *(another_decision(desk) for _ in range(3))]
+    (path_a, first), (_, second), (path_c, third) = (desk.ready(row, text) for row in decisions[:3])
+    fourth = f"{API}/review-cases/{decisions[3]['review_case_id']}"
+    draft = upload(desk.client, fourth, workspace(desk.client, fourth), text).json()["versions"][0]
+    late = desk.scope(fourth, draft, desk.approve(fourth, draft), "尚未覆核的合成訊號").json()["versions"][0]
+
+    listed = matches(desk.get(f"/report-versions/{first['id']}/signing-candidates"), "SigningCandidateList")["items"]
+    assert listed[0]["id"] == first["id"]
+    assert {row["id"]: row["blocked_reason"] for row in listed} == {
+        first["id"]: None, second["id"]: None, third["id"]: None, late["id"]: "review_incomplete"}
+
+    # One item changes after the list was read. Nothing is sent, and only that item is named.
+    chosen = {"items": [item(first), item(second), item(third)], "credential_id": desk.credential, "signing_intent_confirmed": True,
+              "exclusions": [{"report_version_id": late["id"], "reason_code": "review_incomplete"}]}
+    step = desk.client.post(f"{path_c}/return-to-source", headers={
+        **auth("analyst"), "If-Match": workspace(desk.client, path_c).headers["etag"], "Idempotency-Key": "uc07-d-return"},
+        json={"issues": [{"category": "risk", "description": "新增匯率風險", "responsible_role": "analyst"}]})
+    assert step.status_code == 201, step.text
+    refused = desk.post("/signing-batches", chosen, key="uc07-d-batch-1")
+    assert refused.status_code == 409 and refused.json()["code"] == "signing_batch_changed"
+    assert [(row["field"], row["code"]) for row in refused.json()["field_errors"]] == [(third["id"], "research_issues_open")]
+    assert desk.count() == (0, 0, 0)
+    assert desk.client.get(f"{API}/signing-batches", params={"request_key": "uc07-d-batch-1"}, headers=auth("analyst-signer")).status_code == 404
+
+    # The unaffected two are confirmed again as a new, explicit list.
+    confirmed = {**chosen, "items": [item(first), item(second)], "exclusions": [
+        *chosen["exclusions"], {"report_version_id": third["id"], "reason_code": "content_changed"}]}
+    batch = desk.post("/signing-batches", confirmed, key="uc07-d-batch-2")
+    assert batch.status_code == 202, batch.text
+    value = matches(batch.json(), "SigningBatch")
+    assert [row["state"] for row in value["items"]] == ["waiting", "waiting"] and len(value["exclusions"]) == 2
+    again = desk.post("/signing-batches", confirmed, key="uc07-d-batch-2")
+    assert again.headers["idempotency-replayed"] == "true" and desk.count() == (2, 0, 0)
+    assert desk.get("/signing-batches?request_key=uc07-d-batch-2")["id"] == value["id"]
+    assert desk.post("/signing-batches", {**confirmed, "exclusions": []}, key="uc07-d-batch-2").status_code == 409
+
+    # One is signed and one is refused. Each keeps its own result, and a later decision is not swept in.
+    another = another_decision(desk)
+    attempts = [desk.outcome(row)["signature"]["attempts"][0] for row in (first, second)]
+    requests = [{"id": row["signature_request_id"], "provider_session_ref": row["provider_ref"]} for row in attempts]
+    assert desk.answer(first, requests[0]) == "accepted"
+    assert desk.answer(second, requests[1], "failed") == "accepted"
+    final = desk.get(f"/signing-batches/{value['id']}")
+    assert [row["state"] for row in final["items"]] == ["verified", "failed"]
+    assert desk.count() == (2, 1, 1)
+    assert desk.outcome(first)["reading"]["state"] == "readable"
+    assert workspace(desk.client, path_c).json()["open_issues"][0]["description"] == "新增匯率風險"
+    assert another["review_case_id"] not in json.dumps(final)
+
+
+def test_uc07_d_a_batch_refuses_mixed_research_duplicates_and_missing_intent(desk):
+    first, second = decision_handoff(desk.client), another_decision(desk)
+    _, one = desk.ready(first, "第一份合成研究。")
+    _, two = desk.ready(second, "第二份不同的合成研究。")
+    base = {"items": [item(one)], "exclusions": [], "credential_id": desk.credential, "signing_intent_confirmed": True}
+    for change, code in (
+        ({"items": [item(one), item(two)]}, "signing_batch_mixed_research"), ({"items": [item(one), item(one)]}, "signing_batch_duplicate_item"),
+        ({"signing_intent_confirmed": False}, "validation_failed"), ({"items": []}, "validation_failed"),
+    ):
+        refused = desk.post("/signing-batches", {**base, **change})
+        assert refused.status_code == 422 and refused.json()["code"] == code, refused.text
+    unqualified = desk.post("/signing-batches", {**base, "credential_id": str(uuid4())})
+    assert unqualified.status_code == 403 and desk.count() == (0, 0, 0)
+
+
+# ---- shared reading (UX5-RESEARCH-W05, BUS-20-02) ----------------------------
+
+def test_shared_reading_is_reviewed_signed_and_separate_from_who_receives_the_advice(desk):
+    path, frozen = desk.ready(decision_handoff(desk.client), common_reading={"source_distribution_ref": "SYN-REDISTRIBUTION-01"})
+    authority = desk.world.service("M07", "common_report_authority")
+    assert frozen["common_reading"]["source_distribution_ref"] == "SYN-REDISTRIBUTION-01"
+    assert authority.current(desk.world.tenant_id, frozen["id"]) is None
+    assert desk.answer(frozen, desk.sign(frozen).json()) == "accepted"
+    grant = authority.current(desk.world.tenant_id, frozen["id"])
+    version = desk.world.modules["M07"].repository.snapshot().versions[desk.world.tenant_id, frozen["id"]]
+    assert (grant.signature_id, grant.content_sha256) == (version.signature_id, version.report_content_sha256)
+    assert grant.audience == "active_members" and grant.evidence_sha256 == tuple(
+        desk.world.assets[key].sha256 for key in version.evidence_snapshot_asset_ids)
+    # M09 reads the same grant through its own checks. The audience of the advice is what was signed.
+    from modules.legendflow_delivery.plugin import SyntheticReportEligibility
+
+    assert SyntheticReportEligibility(desk.world)._common_grant(version, utc_now()) == grant
+    assert version.audience_policy["service_codes"] == ["SYNTHETIC_RESEARCH"]
+    revoked = desk.post(f"/signatures/{version.signature_id}/revocation", {
+        "reason_code": "synthetic_revocation", "evidence_asset_id": desk.world.register_asset("revocation").asset_id,
+        "effective_at": iso(utc_now())}, actor="compliance-supervisor", etag='"1"')
+    assert revoked.status_code in {200, 201}, revoked.text
+    assert authority.current(desk.world.tenant_id, frozen["id"]) is None
+    assert desk.outcome(frozen)["signature"]["state"] == "revoked"
+
+
+def test_a_report_without_shared_reading_grants_none(desk):
+    _, frozen = desk.ready(decision_handoff(desk.client))
+    assert desk.answer(frozen, desk.sign(frozen).json()) == "accepted"
+    assert frozen["common_reading"] is None
+    assert desk.world.service("M07", "common_report_authority").current(desk.world.tenant_id, frozen["id"]) is None
+
+
+# ---- the second review follows the policy --------------------------------------
+
+def test_the_second_review_is_asked_for_only_when_the_policy_needs_it(desk):
+    service = desk.world.service("M07", "service")
+    path = f"{API}/review-cases/{decision_handoff(desk.client)['review_case_id']}"
+    service.requires_compliance_review = lambda report, scope: False
+    draft = upload(desk.client, path, workspace(desk.client, path), "不適用第二覆核的合成研究。").json()["versions"][0]
+    done = review(desk.client, path, draft, "approve")
+    assert done.json()["review_requirement"]["types"] == ["professional"] and done.json()["review_requirement"]["missing"] == []
+    scoped = desk.scope(path, draft, done, "只需專業覆核的合成訊號")
+    assert scoped.status_code == 201, scoped.text
+    assert review(desk.client, path, scoped.json()["versions"][0], "approve").status_code == 201
+    frozen = desk.freeze(path)
+    assert desk.sign(frozen).status_code == 202

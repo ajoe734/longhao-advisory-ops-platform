@@ -254,13 +254,17 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
       {conflict?.id !== id && assignment}
       <ActionError error={error} />
       <ResearchWorkbench key={`${id}:${identity?.actor_id ?? ""}`} fetcher={fetcher} caseId={id} />
-      <ReviewCaseWorkspaceView
-        state={state}
-        onOpenConversation={openConversation}
-        onRequestRevision={() => setError("請先開啟 Servant 對話；修訂請求需引用對話 ID。")}
-        onOpenReportVersion={(reportVersionId) => navigate(`/report-versions/${reportVersionId}/sign`)}
-        onReload={reload}
-      />
+      <details className="panel">
+        <summary>Servant 協作（選用）</summary>
+        <p>不需要 Servant 也能完成檢視、退修與編修。</p>
+        <ReviewCaseWorkspaceView
+          state={state}
+          onOpenConversation={openConversation}
+          onRequestRevision={() => setError("Servant 修訂須先開啟對話。也可直接用上方的外部編修上傳新版本，不需要 Servant。")}
+          onOpenReportVersion={(reportVersionId) => navigate(`/report-versions/${reportVersionId}/sign`)}
+          onReload={reload}
+        />
+      </details>
       {conversation?.reviewId === id && conversation.actor === identity?.actor_id &&
         <p role="status">已開啟 Servant 對話 {conversation.reference}</p>}
     </>

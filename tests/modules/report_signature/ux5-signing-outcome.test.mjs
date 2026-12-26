@@ -1,0 +1,313 @@
+// UC-07 on the real SignScreen: S07.1 package and batch, S07.2 outcome. Only HTTP and identity are simulated.
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const admin = new URL("../../../apps/admin/", import.meta.url);
+const require = createRequire(new URL("package.json", admin));
+const { build } = require("vite");
+const { JSDOM } = require("jsdom");
+const { window } = new JSDOM("<main></main>", { url: "https://admin.invalid/" });
+const { document } = window;
+Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+after(() => window.close());
+const { act, createElement } = require("react");
+const { createRoot } = require("react-dom/client");
+const root = fileURLToPath(admin);
+const outDir = await mkdtemp(join(root, ".signing-outcome-test-"));
+after(() => rm(outDir, { recursive: true, force: true }));
+await build({
+  root, configFile: false, logLevel: "error",
+  build: { outDir, lib: { entry: "src/screens/research.tsx", formats: ["cjs"], fileName: () => "research.cjs" },
+    rolldownOptions: { external: ["react", "react/jsx-runtime", "react-dom"] } },
+});
+const { SignScreen } = require(join(outDir, "research.cjs"));
+
+const id = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const at = "2026-12-01T00:00:00Z", until = "2099-12-31T00:00:00Z", credential = id(3);
+const identity = { key: "signer", label: "簽章分析師", group: "合成", actor_type: "human", actor_id: id(1), roles: ["analyst", "analyst_signer"], authorization: "synthetic" };
+const version = (n, ref, extra = {}) => ({
+  id: id(n), tenant_id: id(11), report_id: id(n + 1000), version_number: 2, version: 4, created_at: at, updated_at: at, frozen_at: at, signed_at: null,
+  state: "ready_to_sign", allowed_actions: ["request_analyst_signature"], source_candidate_id: id(13), source_artifact_ref: { system: "pantheon", external_id: "synthetic", kind: "report" },
+  report_asset_id: id(14), report_content_sha256: "a".repeat(64), bundle_manifest_asset_id: id(15), bundle_manifest_sha256: n.toString(16).padStart(64, "0"),
+  required_review_ids: [id(16)], recommendation_version_ids: [id(n + 2000)], signed_file_sha256: null, signature_id: null, valid_from: at, valid_until: until,
+  decision_scope: { decision_case_id: id(n + 3000), event_id: id(n + 4000), event_sha256: "e".repeat(64), portfolio_kind: "model", portfolio_ref: ref,
+    instrument: { market: "TWSE", instrument_code: "2330" }, data_at: at, decided_at: at },
+  channel_texts: [{ channel: "legendflow", locale: "zh-TW", body: ref + " 的對客訊息", body_sha256: "1".repeat(64), template_version: "1", recommendation_version_ids: [id(n + 2000)] }],
+  audience_policy: { policy_id: id(20), policy_version: "1", service_codes: ["SYNTHETIC"], required_entitlement_state: "active", restriction_policy_version: "1", audience_policy_sha256: "2".repeat(64) },
+  common_reading: null, ...extra,
+});
+const main = version(10, "MODEL-甲");
+const packaged = (row, extra = {}) => ({
+  report_version_id: row.id, version: row.version, version_number: 2, report_id: row.report_id, review_case_id: id(70), title: "合成研究", state: row.state,
+  instrument_refs: [{ market: "TWSE", instrument_code: "2330", instrument_type: "equity" }], report_text: "合成報告全文與風險揭露",
+  decisions: [{ recommendation_version_id: id(2010), action: "entry", rationale: "合成建議理由", valid_from: at, valid_until: until, messages: [{ channel: "legendflow", body: "MODEL-甲 的對客訊息", template_version: "1" }] }],
+  attachments: [{ role: "common_research", name: "正式研究報告", published: true, artifact: null }, { role: "internal_source", name: "決策來源附件 1", published: false, artifact: null }],
+  common_reading: null, reviews: [], missing_reviews: [], blockers: [], signing_method: { kind: "provider_session", synthetic: true, policy_status: "pending_approval" }, ...extra,
+});
+const outcome = (row, signature = {}, reading = {}, extra = {}) => ({
+  report_version_id: row.id, version_number: 2, report_id: row.report_id, review_case_id: id(70), title: "合成研究", state: row.state, checked_at: at,
+  report_content_sha256: row.report_content_sha256, bundle_manifest_sha256: row.bundle_manifest_sha256,
+  signature: { state: "unknown", can_query: true, can_retry: false, revoked_at: null, evidence: null, attempts: [{ signature_request_id: id(30), state: "unknown",
+    signer_id: id(1), requested_at: at, expires_at: until, reason_code: null, last_queried_at: null, receipts: [] }], ...signature },
+  reading: { state: "not_ready", report_stored: true, published: false, readable: false, recipient_count: 0, stopped_count: 0, published_at: null, publication_ids: [], failure_code: null, ...reading },
+  delivery: { waiting_count: 1, items: [{ recommendation_version_id: id(2010), publication_id: null, state: "waiting_basis", delivered: 0, unknown: 0, failed: 0, stopped: 0, waiting: 0 }] },
+  blocker: null, timeline: [{ at, event: "requested", ref: id(30) }], ...extra,
+});
+const evidence = { signature_id: id(31), signer_id: id(1), signed_at: at, verified_at: at, content_sha256: "a".repeat(64), bundle_sha256: main.bundle_manifest_sha256, signed_file_sha256: "9".repeat(64), matches_report: true };
+const problem = (status, code, extra = {}) => Response.json({ title: code, status, code, detail: "合成拒絕", retryable: status >= 500, correlation_id: id(status), ...extra }, { status });
+
+const page = () => document.body.textContent;
+const button = text => [...document.querySelectorAll("button")].find(b => b.textContent.startsWith(text));
+const link = text => [...document.querySelectorAll("a")].find(a => a.textContent === text)?.getAttribute("href");
+const fact = name => document.querySelector(`[data-fact="${name}"]`).textContent;
+const boxes = () => [...document.querySelectorAll('.m07-items input[type="checkbox"]')];
+const consent = () => [...document.querySelectorAll('input[type="checkbox"]')].at(-1);
+async function click(target) {
+  assert.ok(target && !target.matches(":disabled"), "a usable control");
+  await act(async () => target.click());
+  await act(async () => { await new Promise(done => setTimeout(done)); });
+}
+
+async function mount(t, options = {}) {
+  window.sessionStorage.clear();
+  window.location.hash = "";
+  const server = {
+    row: main, others: [], posts: [], package: packaged(main), outcome: () => outcome(server.row),
+    batch: () => problem(503, "UNAVAILABLE"), find: () => problem(404, "resource_not_found"), query: () => Response.json({ result: "unknown" }), ...options,
+  };
+  const fetcher = async (url, init = {}) => {
+    const path = url.replace("/api/v1", ""), base = "/report-versions/" + server.row.id;
+    if (init.method === "POST") {
+      const post = { path, body: JSON.parse(init.body), key: new Headers(init.headers).get("Idempotency-Key") };
+      server.posts.push(post);
+      if (path === "/signing-batches") return server.batch(post);
+      if (path === base + "/signature-query") return server.query(post);
+      throw new Error("unexpected POST " + path);
+    }
+    if (path === base) return Response.json(server.row, { headers: { ETag: `"${server.row.version}"` } });
+    if (path.startsWith("/people/work-items")) return Response.json({ items: [], policy: {}, signing_qualification: {
+      qualified: true, blocking_reason: null, tenant_id: id(11), actor_id: id(1), report_version_id: server.row.id, report_revision: server.row.version,
+      credential_id: credential, valid_until: until, service_scope: { role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential", resource_id: server.row.id } } });
+    if (path === base + "/signing-package") return server.package ? Response.json(server.package) : problem(503, "UNAVAILABLE");
+    if (path === base + "/signing-candidates") return Response.json({ items: [{ ...server.row, title: "主報告", blocked_reason: null }, ...server.others] });
+    if (path === base + "/signing-outcome") return Response.json(server.outcome());
+    if (path.startsWith("/signing-batches?request_key=")) return server.find(path);
+    throw new Error("unexpected GET " + path);
+  };
+  let app;
+  server.open = async () => {
+    app = createRoot(document.querySelector("main"));
+    await act(async () => app.render(createElement(SignScreen, { path: `/report-versions/${server.row.id}/sign`, template: "/report-versions/:id/sign", identity, fetcher })));
+    await act(async () => { await new Promise(done => setTimeout(done)); });
+  };
+  server.close = () => act(() => app.unmount());
+  t.after(() => server.close());
+  await server.open();
+  return server;
+}
+
+test("S07.1 shows the whole package before the only confirmation and leaves without sending", async t => {
+  const server = await mount(t);
+  assert.equal(consent()?.checked ?? null, null);
+  await click(button("查詢本人簽署資格"));
+  assert.match(page(), /整包預覽：合成研究 v2/);
+  assert.match(page(), /合成報告全文與風險揭露/);
+  assert.match(page(), /進場 · TWSE 2330.*合成建議理由.*MODEL-甲 的對客訊息/);
+  assert.match(page(), /對客共通研究（1）正式研究報告 · 簽署成功後自動發布/);
+  assert.match(page(), /內部取證來源（1）決策來源附件 1 · 僅內部留存，不對外/);
+  assert.match(page(), /不代表已具 CA 數位簽章效力/);
+  assert.ok(button("確認簽署").disabled);
+  await click(consent());
+  assert.ok(!button("確認簽署").disabled);
+  await click(button("取消"));
+  assert.equal(window.location.hash, "#/reviews/" + id(70));
+  assert.equal(server.posts.length, 0);
+});
+
+test("S07.1 names each missing item with its handler and offers nothing to tick", async t => {
+  await mount(t, { package: packaged(main, { blockers: [
+    { code: "newer_version", detail: "已有較新的報告版本。", owner_role: "analyst" }, { code: "compliance_review_missing", detail: "缺法遵覆核。", owner_role: "compliance_reviewer" }] }) });
+  await click(button("查詢本人簽署資格"));
+  assert.match(page(), /資格或必要覆核不足.*已有較新的報告版本。處理人：承辦分析師.*缺法遵覆核。處理人：法遵覆核人/);
+  assert.equal(document.querySelectorAll('input[type="checkbox"]').length, 0);
+  assert.ok(button("確認簽署").disabled);
+});
+
+test("S07.1 a version still in review shows what is missing without a qualification lookup", async t => {
+  await mount(t, { row: { ...main, state: "in_review", allowed_actions: [] }, package: packaged(main, { state: "in_review", missing_reviews: ["compliance"],
+    blockers: [{ code: "compliance_review_missing", detail: "缺法遵覆核。", owner_role: "compliance_reviewer" }] }) });
+  assert.match(page(), /缺法遵覆核。處理人：法遵覆核人/);
+  assert.ok(button("查詢本人簽署資格").disabled);
+});
+
+test("S07.1 an unreadable package cannot be confirmed", async t => {
+  const server = await mount(t, { package: null });
+  await click(button("查詢本人簽署資格"));
+  assert.match(document.querySelector("#sign-blocked").textContent, /整包預覽暫時無法載入/);
+  server.package = packaged(main, { report_text: null });
+  await click(button("重新查詢簽署資格"));
+  assert.match(page(), /無法讀取與簽署摘要一致的報告原件/);
+  assert.ok(button("確認簽署").disabled);
+  server.package = packaged({ ...main, version: 5 });
+  await click(button("重新查詢簽署資格"));
+  assert.match(document.querySelector("#sign-blocked").textContent, /與目前版本不符/);
+});
+
+const second = { ...version(40, "MODEL-乙"), title: "乙決策", blocked_reason: null };
+const third = { ...version(41, "MODEL-丙"), title: "丙決策", blocked_reason: null };
+const late = { ...version(42, "MODEL-丁", { state: "in_review" }), title: "丁決策", blocked_reason: "review_incomplete" };
+const accepted = (rows, exclusions = []) => ({ id: id(90), signer_id: id(1), confirmed_at: at, exclusions,
+  items: rows.map(row => ({ report_version_id: row.id, title: row.title ?? "主報告", state: "waiting", decision_scope: row.decision_scope })) });
+
+test("UC-07-D sends exactly the chosen list with a reason for every other item", async t => {
+  const server = await mount(t, { others: [second, third, late] });
+  server.batch = () => { server.row = { ...main, version: 5, state: "signature_pending", allowed_actions: [] };
+    return Response.json(accepted([main, second], [{ report_version_id: third.id, reason_code: "not_applicable" }, { report_version_id: late.id, reason_code: "review_incomplete" }]), { status: 202 }); };
+  await click(button("查詢本人簽署資格"));
+  assert.match(page(), /丁決策.*不能納入：覆核未完成/);
+  assert.equal(boxes().length, 2);
+  assert.ok(boxes().every(box => !box.checked), "nothing is chosen for the signer");
+  await click(consent());
+  await click(boxes()[0]);
+  assert.ok(button("確認簽署").disabled, "another item needs another confirmation");
+  assert.match(page(), /本次共簽署 2 件，排除 2 件/);
+  const reason = [...document.querySelectorAll(".m07-items select")].at(-1);
+  await act(async () => { reason.value = "not_applicable"; reason.dispatchEvent(new window.Event("change", { bubbles: true })); });
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.equal(server.posts.length, 1);
+  const { body } = server.posts[0];
+  assert.deepEqual(body.items.map(row => row.report_version_id), [main.id, second.id]);
+  assert.deepEqual(body.items[1], { report_version_id: second.id, version: 4, report_content_sha256: second.report_content_sha256,
+    bundle_manifest_sha256: second.bundle_manifest_sha256, required_review_ids: second.required_review_ids });
+  assert.deepEqual(body.exclusions, [{ report_version_id: third.id, reason_code: "not_applicable" }, { report_version_id: late.id, reason_code: "review_incomplete" }]);
+  assert.match(page(), /本次批次（2 件）.*乙決策.*排除 2 件，回原研究案處理：不適用本研究、覆核未完成/);
+  assert.equal(link("乙決策"), `#/report-versions/${second.id}/sign`);
+  assert.equal(window.sessionStorage.length, 0);
+});
+
+test("UC-07-D-E01 only the changed item loses its confirmation and nothing is sent", async t => {
+  const server = await mount(t, { others: [second, third] });
+  await click(button("查詢本人簽署資格"));
+  for (const box of boxes()) await click(box);
+  await click(consent());
+  server.others = [second, { ...third, version: 5, bundle_manifest_sha256: "c".repeat(64) }];
+  await click(button("確認簽署"));
+  assert.equal(server.posts.length, 0);
+  assert.deepEqual(boxes().map(box => box.checked), [true, false]);
+  assert.match(page(), /部分項目在確認後已有變動，整批未送出/);
+  assert.match(page(), /丙決策.*此項在確認後已有變動/);
+  // A change that only the server saw is treated the same way.
+  server.batch = () => problem(409, "signing_batch_changed", { field_errors: [{ field: second.id, code: "content_changed_since_freeze", message: "" }] });
+  await click(button("重新查詢簽署資格") ?? button("查詢本人簽署資格"));
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.equal(server.posts.length, 1);
+  assert.deepEqual(boxes().map(box => box.checked), [false, false]);
+  assert.equal(window.sessionStorage.length, 0);
+});
+
+test("a lost batch reply survives a reload and is looked up by its original key", async t => {
+  const server = await mount(t, { others: [second] });
+  await click(button("查詢本人簽署資格"));
+  await click(boxes()[0]);
+  await click(consent());
+  await click(button("確認簽署"));
+  assert.match(page(), /批次簽署結果未知/);
+  await server.close();
+  await server.open();
+  assert.ok(button("確認簽署").disabled && !button("查詢本人簽署資格"));
+  server.find = () => problem(503, "UNAVAILABLE");
+  await click(button("查詢原批次"));
+  assert.match(page(), /原批次仍待查/);
+  server.find = path => { assert.ok(path.endsWith(encodeURIComponent(server.posts[0].key))); return Response.json(accepted([main, second])); };
+  server.row = { ...main, version: 5, state: "signature_pending", allowed_actions: [] };
+  await click(button("查詢原批次"));
+  assert.match(page(), /本次批次（2 件）/);
+  assert.equal(server.posts.length, 1);
+  assert.equal(window.sessionStorage.length, 0);
+});
+
+test("a batch that never arrived is confirmed absent before it can be sent again", async t => {
+  const server = await mount(t, { others: [second], batch: () => { throw new TypeError("offline"); } });
+  await click(button("查詢本人簽署資格"));
+  await click(boxes()[0]);
+  await click(consent());
+  await click(button("確認簽署"));
+  await click(button("查詢原批次"));
+  assert.match(page(), /確認沒有送出任何簽署/);
+  assert.ok(!button("查詢本人簽署資格").disabled);
+  assert.equal(server.posts.length, 1);
+});
+
+const pending = { ...main, version: 5, state: "signature_pending", allowed_actions: [] };
+test("S07.2 unknown keeps the three facts apart and only asks about the original", async t => {
+  const server = await mount(t, { row: pending });
+  assert.match(fact("signature"), /結果未知.*不能手工改為成功/);
+  assert.match(fact("reading"), /未發布，待簽署結果/);
+  assert.match(fact("delivery"), /1 件待依據.*待依據，未傳送/);
+  assert.match(page(), /原請求 .*查明前不發布，也不能再次簽署/);
+  assert.ok(!button("確認簽署") && !button("返回簽署重試"));
+  assert.ok(![...document.querySelectorAll("button, a")].some(item => /發布$/.test(item.textContent) && !/阻塞/.test(item.textContent)), "no manual publish");
+  server.query = () => problem(503, "UNAVAILABLE");
+  await click(button("查詢原簽署"));
+  assert.match(page(), /原筆仍待查.*勿重新簽署/);
+  server.query = () => Response.json({ result: "established" });
+  server.outcome = () => outcome(pending, { state: "established" });
+  await click(button("查詢原簽署"));
+  assert.match(page(), /供應商已確認簽署，待核驗證據/);
+  assert.equal(server.posts.length, 2);
+  assert.equal(server.posts[0].key, server.posts[1].key, "the unanswered query keeps its key");
+});
+
+test("S07.2 a confirmed failure returns to S07.1 and keeps the earlier record", async t => {
+  const failed = { ...main, version: 6 };
+  const server = await mount(t, { row: pending });
+  server.query = () => { server.row = failed; server.package = packaged(failed); return Response.json({ result: "failed" }); };
+  server.outcome = () => outcome(failed, { state: "failed", can_query: false, can_retry: true });
+  await click(button("查詢原簽署"));
+  assert.match(page(), /明確失敗.*本次簽署沒有成立，沒有發布/);
+  await click(button("返回簽署重試"));
+  assert.ok(button("確認簽署").disabled, "the package is read and confirmed again");
+  await click(button("查詢本人簽署資格"));
+  await click(consent());
+  assert.ok(!button("確認簽署").disabled);
+  await click(button("檢視先前簽署紀錄"));
+  assert.match(page(), /明確失敗/);
+});
+
+test("S07.2 signed and readable shows the evidence and needs no further approval", async t => {
+  const signed = { ...main, version: 6, state: "signed", signature_id: id(31), allowed_actions: [] };
+  await mount(t, { row: signed, outcome: () => outcome(signed, { state: "verified", can_query: false, evidence }, {
+    state: "readable", published: true, readable: true, recipient_count: 3, stopped_count: 1, published_at: at, publication_ids: [id(80)] }, {
+    delivery: { waiting_count: 0, items: [{ recommendation_version_id: id(2010), publication_id: id(80), state: "exception", delivered: 1, unknown: 1, failed: 0, stopped: 1, waiting: 0 }] } }) });
+  assert.match(fact("signature"), /簽署成功，已核驗.*與報告版本一致/);
+  assert.match(fact("reading"), /正式報告已可讀.*3 位可收，1 位停止/);
+  assert.match(fact("delivery"), /有未知或失敗（送達 1，未知 1，失敗 0，停止 1）/);
+  assert.match(page(), /沒有另外的人工發布步驟/);
+  assert.equal(link("前往交付"), "#/deliveries?publication=" + id(80));
+  assert.ok(!button("查詢原簽署") && !button("確認簽署"));
+});
+
+test("S07.2 a blocked publication keeps the signature and names who repairs it", async t => {
+  const signed = { ...main, version: 6, state: "signed", signature_id: id(31), allowed_actions: [] };
+  await mount(t, { row: signed, outcome: () => outcome(signed, { state: "verified", can_query: false, evidence }, { state: "blocked", failure_code: "bundle_not_registered" }, {
+    blocker: { code: "decision_conflict", detail: "已簽署但未發布。決策來源有未處置的版本衝突。", owner_role: "research_supervisor", open: "decision", target_id: id(3010) } }) });
+  assert.match(fact("signature"), /簽署成功，已核驗/);
+  assert.match(fact("reading"), /已簽署，報告尚不可讀/);
+  assert.match(page(), /發布阻塞.*處理人：研究主管.*同一內容不需重簽/);
+  assert.equal(link("檢視發布阻塞"), "#/research/candidates/decision-inbox?case=" + id(3010));
+});
+
+test("S07.2 a mismatched answer is isolated and offers no way to call it a success", async t => {
+  const server = await mount(t, { row: pending, outcome: () => outcome(pending, { state: "mismatch", can_query: false, can_retry: false }, {}, {
+    blocker: { code: "signature_mismatch", detail: "供應商回覆與目前報告的摘要或範圍不符，已隔離，不會發布。", owner_role: "compliance_reviewer", open: "recovery", target_id: null } }) });
+  assert.match(page(), /核驗不符，已隔離.*不能人工改為成功/);
+  assert.equal(link("檢視發布阻塞"), "#/operations/jobs");
+  assert.ok(!button("查詢原簽署") && !button("返回簽署重試"));
+  assert.equal(server.posts.length, 0);
+});

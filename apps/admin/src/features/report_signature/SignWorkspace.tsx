@@ -249,7 +249,11 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     try {
       const original = await api.recoverSignatureRequest(id);
       if (current !== attempt.current) return;
-      if (!original || (original.state !== "waiting" && original.state !== "unknown")) return reload();
+      if (!original) return reload();
+      if (original.state !== "waiting" && original.state !== "unknown") {
+        setOutcome(true); // The result is shown before anyone confirms again.
+        return reload();
+      }
       setError("原筆簽署尚待確認，請稍後再查。");
     } catch (failure) {
       if (current !== attempt.current) return;
@@ -277,7 +281,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       {batch && <BatchResult batch={batch} current={id} />}
       {sent ? <>
         <ActionError error={error} />
-        <SigningOutcome api={api} reportVersionId={id} onChanged={refresh} onRetry={() => { setOutcome(false); reload(); }} />
+        <SigningOutcome api={api} reportVersionId={id} onChanged={() => { setOutcome(true); refresh(); }} onRetry={() => { setOutcome(false); reload(); }} />
       </> : <>
         <section className="panel">
           <label>資格憑證 ID<input value={credentialId} disabled={pending || unknown || !!lostBatch} onChange={(event) => {
