@@ -180,8 +180,15 @@ async function audit(page, trace, check, actors) {
   await create.getByLabel("獨立內稽複查員").selectOption(actors[reviewer].actor_id);
   await create.getByLabel("來源主體類型").selectOption(scope.scopes[0].aggregate_type);
   await create.getByLabel("來源主體 UUID").fill(scope.scopes[0].aggregate_id);
+  const planning = {
+    legal_entity: "合成法人", sampling_method: "依核定排序抽樣", resources: "合成查核組",
+    schedule: "按計畫分期執行", exclusion_reason: "無排除項目",
+  };
+  for (const [key, value] of Object.entries(planning)) {
+    await create.locator(`textarea[name="${key}"]`).fill(value);
+  }
   const draft = await exchange("create", api, () => button(create, "建立計畫並送核定").click(), 201, 0);
-  assert.deepEqual(draft.request, { ...scope, kind: "annual", title, objective: "合成稽核",
+  assert.deepEqual(draft.request, { ...scope, ...planning, kind: "annual", title, objective: "合成稽核",
     reviewer_id: actors[reviewer].actor_id });
   assert.equal(draft.body.state, "draft");
   check.plan_id = planId = draft.body.id;
@@ -194,6 +201,7 @@ async function audit(page, trace, check, actors) {
   await approval.getByLabel("核定依據").fill("合成核定");
   const approved = await exchange("approve", base + "/approval",
     () => button(approval, "核定期間與主體").click(), 200, 1);
+  assert.deepEqual(approved.request, { note: "合成核定" });
   assert.equal(approved.body.approval.actor_id, actors[reviewer].actor_id);
   assert.equal(approved.body.approval.scope_sha256, draft.body.scope_sha256);
   await version(2);

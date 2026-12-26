@@ -40,13 +40,14 @@ def observations(tmp_path_factory):
 
 
 def exercise(client, world, title):
-    from qa.test_ux_v4_audit import REVIEWER, get, identity, post
+    from qa.test_ux_v4_audit import PLAN_DETAILS, REVIEWER, get, identity, post
 
     marker = world.directory / "audit-complete"
     marker.unlink(missing_ok=True)
-    draft = dict(world.scope, title=title, kind="annual", objective="合成稽核", reviewer_id=identity(client, REVIEWER))
+    draft = dict(world.scope, **PLAN_DETAILS, title=title, kind="annual", objective="合成稽核", reviewer_id=identity(client, REVIEWER))
     created = post(client, "/plans", draft)
     assert created.status_code == 201
+    assert all(created.json()[key] == value for key, value in PLAN_DETAILS.items())
     path = "/plans/" + created.json()["id"]
     approval = post(client, path + "/approval", {"note": "合成核定"}, REVIEWER, version=1)
     assert approval.status_code == 200
