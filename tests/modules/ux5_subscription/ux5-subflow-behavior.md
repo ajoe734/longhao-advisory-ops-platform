@@ -1442,3 +1442,113 @@ python3 "$D/combined/scripts/check_contract_generator_parity.py"
 | L | 與 `dev@45780a121279f1521a0f1c13a322b7e811650ea7` 的隔離合併樹 `8fbfccb95fe6b7ef4d1d773499c9efb83b0a0fb1` 產生器一致，退出 0。未修改任一分支。 |
 | 跨卡通知與 G16 | `MATCH@7742b6ff` 的 C-N01 與 `SERVICE@20ad7a9e` 的 D-E03 仍傳一般文件。歸屬 C-E03、F-E01 及機會 F-E04 見 §11.19，`OPPORTUNITY@c1650baa` 的 F-E04 仍把到期瞬間預期為 active。請各原線依 §10.11、§11.18 修正與整合。保留原失敗。 |
 | `operational_acceptance_sha`、`ux_v5_acceptance_report` | 兩項均待交審、同版 CI、合併與合併後重跑。最新草稿 head、測試合併、各 job 及畫面原件由 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607) 對應。§8.7 和 §11.11 的外部限制及制度待定項保留。 |
+
+### 11.24 S04.3 抽屜的鍵盤操作與原筆查詢
+
+接續 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607) 及 §10.1 的第 3、4 項。前一版 `e966c2cf3e75d9083fcbb2d2eb5b6e950e8e198b` 的 [run 51978786938](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51978786938) 已結束，四個工作成功、兩個失敗。
+
+- [UAT 160710213217](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51978786938/job/160710213217) 檢出該 head，離線 1185 passed。Node 與 Chrome 3567 passed、1 failed、0 skipped。[TAP 17924899417](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51978786938/artifacts/17924899417) 第 227 案於 1440×900 等待抽屜內的 `rights_unavailable` 逾時，原行號 180。第 228 案 1280×800 通過。
+- [完整模組 160710213007](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51978786938/job/160710213007) 檢出測試合併 `1014d55be219f795bff3ae23e247aad443401c85`。申辦 90、M02 54、QA 468 passed。模組命令退出 1。§10.11 的 MATCH C-N01、SERVICE D-E03、歸屬 C-E03、F-E01 共四項仍因一般文件被拒。MATCH G16 恢復已成功，原標記造成 XPASS(strict)。[PG16 160710212809](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51978786938/job/160710212809) 於同一測試合併執行，56 檔 1524 passed，未選申辦儲存診斷。
+
+以下以 Node 22.23.5、Python 3.12.3、pytest 9.2.0 在根目錄執行。§10.1 的退修來源、§8 差異表與 §11.18–23 的前輪修復繼續適用。四項測試失敗的重現版 `f5299777a8869a314816ff6fc6d34b52cbd137b0` 與前版只差測試。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與退出碼 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| S04.3 載入較慢，鍵盤未打開抽屜 | `ContractCase` 將契約 ready 狀態交給 `CaseDrawer.available`，按鈕載入中已在頁面上但停用。抽屜關閉時內容仍掛載。 | 舊版 Chrome 第 227 案失敗。A 延後契約 GET，確認停用時點擊無效。啟用後聚焦開啟，權益 503 不宣稱空白，重查兩約恢復，零寫入。`subscription-layout.test.mjs` 限定啟用的原按鈕按 Enter，先核對抽屜可見，保留原提示與所有後續斷言。 | `ecb23fc531eec13f054242bbcd9daa77cb6f79de` A 退出 0，1 passed。§11.23 I 的 96 項亦過。 | JSDOM 只代替原生 modal 與 HTTP 回覆。真正鍵盤行為以 hosted Chrome 的兩個尺寸為準。 |
+| 已完成續約或終止但回覆遺失，查原筆仍看不到回執 | M02 `http.py`、`service.py` 的 `get_contract` 與 `domain.IdempotencyReceipt`。與命令結果一起記錄契約版本。續期的回應是申辦，不能用申辦版本代替。 | B、C 原本各 1 failed。新版以原 tenant、actor、操作與鍵讀同一契約的成功回執。相同鍵分別查回續約版本 3 及終止版本 4。未帶參數不附回執，同客他約、別人及查無鍵均不揭露。另驗未登入、失權、跨租戶、會員及不完整參數。讀取只留稽核。 | B、C 在重現版各退出 1，於 `fcef0fb4d708c1ffde28b7d409fb3a07b24b35f1` 各 1 passed、退出 0。 | `get_contract` 的兩個可選 header 成對使用，限契約營運本人。無新增角色或操作。現行 M02 為記憶體 repository。正式 `core.idempotency_record.redacted_response` 的版本對應待持久化整合。 |
+| 抽屜重讀新版後仍無法判斷原操作 | `onboarding.tsx` 的 `ContractCase`、`contracts_entitlements/{types,api,contractCommand}.ts`。以 Web Crypto 計算 M02 對契約與實際送出本文的摘要。只在「查詢原筆」提供原操作與鍵。 | D 舊版兩案都未送辨識資訊。新版驗證原人、操作、鍵、契約下一版、請求摘要及本次讀回 ETag，全部符合才解除。查無回執或任一不符繼續阻擋。查回後焦點回到結果，原終止與退款分開追蹤。 | D 舊版退出 1，於 `ffb7396cb0f6acb121e473720f3c0681ea3584bb` 連同四項防重測試共 6 passed。於 `721ef69b1938cef8054ed1692aa15841e862a630` 加驗焦點，D 2 passed。兩次退出 0。 | 沿用單分頁保留，不保存請求原文。原操作沒有摘要、未取得成功回執或無法驗證時仍須由契約營運查原件。不自動重送。 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 本卡仍沿用 §8、§10.1 及後續回歸。 | 尚未交審，無本次合併結果。 | [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607) 依實際 head 記錄後續 hosted 工作及原件。 | 待跨卡四檔、同版獨審、CI、合併後驗收及 Windows 實機。外部網站、原件與金流皆為合成來源。 |
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+# A
+node --check apps/admin/tests/subscription-layout.test.mjs
+node --test --test-name-pattern='S04.3 unavailable rights' apps/admin/tests/subscription-change.test.mjs
+# B
+python3 -m pytest -q --tb=short tests/modules/contracts_entitlements -k change_receipt
+# C
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py -k contract_change_receipt
+# D
+node --test --test-name-pattern='looks up only the original' apps/admin/tests/subscription-change.test.mjs
+```
+
+### 11.25 接到 TestClient 的原操作查回
+
+於 `721ef69b` 將 S04.3 的真實畫面、FetchM02Api、FastAPI 及 M02 repository 接在同一條測試路徑。使用標準輸入輸出，沒有啟動伺服器。僅在命令成功後丟棄回覆。第一次探查把原鍵和測試驅動器的隨機預設鍵同時送出，未進入第二筆操作，退出 1。改由驅動器的 `key` 參數傳入畫面唯一原鍵後，1 passed、退出 0。續約 201、終止 200，兩筆皆以 GET 200 讀回原回執。只建立一筆續期、一筆終止事件和一筆退款評估工作。
+
+<details>
+<summary>重跑畫面至 API 的探查，使用 721ef69b 的測試夾具與合成身分</summary>
+
+```bash
+(cd apps/admin/tests
+export PYTHONPATH=../../..:../../../apps/api/src
+{ sed -n '1,93p' subscription-change.test.mjs | sed 's/i < 150/i < 1200/'
+cat <<'JS'
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+test("S04.3 committed changes with lost HTTP replies",async t=>{
+ const proc=spawn("python3",["-Bu","-c",`
+import contextlib, json, pytest, sys
+import tests.modules.ux5_subscription.test_ux5_subflow_behavior as s
+from modules.contracts_entitlements.domain import wire_time
+from tests.modules.contracts_entitlements.termination import termination_request
+with pytest.MonkeyPatch.context() as m, contextlib.contextmanager(s.harness.__wrapped__)(m) as h:
+    customer,app,cid,_ = s._monthly_renewal(h)
+    stamp=wire_time(h.now)
+    notice=termination_request(h,customer,cid,requested_at=stamp,effective_at=stamp,reason_code="customer_request",refund_evaluation_required=True)
+    actor="contract-operator"
+    print(json.dumps([customer,app,cid,stamp,notice["customer_request_evidence_id"],str(s.PERSONAS_BY_KEY[actor].id)]))
+    for line in sys.stdin:
+        method,path,headers,body=json.loads(line)
+        result=h.call(actor,method,path,body,key=headers.pop("idempotency-key", None),headers=headers)
+        print(method,path.rsplit("/",1)[-1] if method=="POST" else "read",result.status,"receipt" if "change_receipt" in result.body else "",file=sys.stderr)
+        print(json.dumps([result.body,result.etag,result.status]))
+    state=h.m02_state()
+    assert len(state.amendments)==1
+    assert sum(e.event_type=="contract.terminated" for e in state.outbox.values())==1
+    assert sum(j.kind=="refund_review" for j in state.jobs.values())==1
+`],{stdio:["pipe","pipe","inherit"]})
+ const exit=new Promise(ok=>proc.on("close",ok))
+ const lines=createInterface({input:proc.stdout})[Symbol.asyncIterator]()
+ const read=async()=>JSON.parse((await lines.next()).value)
+ try {
+  const [customer,app,cid,time,evidence,actor_id]=await read()
+  const root="/contracts/"+cid, routes={}, writes=[]
+  for(const path of [root,"/customers/"+customer+"/entitlements","/subscriptions/applications/"+app,root+"/amendments",root+"/termination"]){
+    const method=path.startsWith(root+"/")?"POST":"GET"
+    routes[method+" /api/v1"+path]=async(n,headers)=>{
+      proc.stdin.write(JSON.stringify([method,path,Object.fromEntries(headers),method==="POST"?ui.posts.at(-1).body:null])+"\n")
+      const [row,etag,status]=await read()
+      if(method==="POST"){writes.push(status);throw TypeError("reply lost")}
+      return Response.json(row,{headers:{ETag:etag}})
+    }
+  }
+  const ui=mount(t,"ContractScreen",root,"/contracts/:id",routes,{...staff,actor_id})
+  await until(()=>!ui.button("契約變更、續期與終止").disabled,"contract")
+  ui.button("契約變更、續期與終止").click()
+  ui.button("接續目前期間").click()
+  async function send(label){
+    await until(()=>!ui.button(label).disabled,label)
+    ui.button(label).click()
+    await ui.waitFor("結果尚未確認")
+    ui.button("查詢原筆").click()
+    await ui.waitFor("已核對原操作回執")
+  }
+  await send("確認變更")
+  await ui.waitFor("續約尚未開始")
+  ui.pick("單約終止")
+  await ui.waitFor("貼上原通知時間")
+  ui.pick("貼上原通知時間")
+  await ui.waitFor("保留原通知的時區")
+  for(const [label,value] of [["客戶請求收到時間",time],["契約核定終止生效時間",time],["原因代碼","customer_request"],["終止通知證據 ID",evidence]])ui.type(label,value)
+  await send("登記終止生效")
+  await ui.waitFor("退款待查")
+  assert.deepEqual(writes,[201,200])
+  assert.equal(ui.posts.length,2)
+ } catch (e) { console.error(e.message);throw e } finally {proc.stdin.end();assert.equal(await exit,0)}
+})
+JS
+} | node --input-type=module)
+```
+
+</details>
