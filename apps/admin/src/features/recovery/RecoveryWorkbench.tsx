@@ -24,6 +24,8 @@ function queuePosition(list: HTMLDivElement) {
 }
 
 const readRoles: Record<Kind, string[]> = {
+  publication: ["compliance_reviewer"],
+  legendflow_sync: ["delivery_operator"],
   signature: ["analyst_signer", "analyst_reviewer", "compliance_reviewer"],
   delivery: ["delivery_operator", "delivery_supervisor"],
   refund: ["finance_operator", "finance_checker"],
@@ -427,7 +429,7 @@ function Facts({ value }: { value: CaseDetail }) {
     <p><strong>{kindLabel[value.kind]} · {stateLabel[value.state]}</strong> · 原業務狀態 {value.domain_state}</p>
     <dl className="recovery-facts">
       <dt>原物件 ID</dt><dd>{value.id}</dd>
-      <dt>關聯業務物件</dt><dd><a href={sourceLink(value)}>{value.related_id}（開啟業務模組）</a></dd>
+      <dt>關聯業務物件</dt><dd>{sourceLink(value) ? <a href={sourceLink(value) ?? undefined}>{value.related_id}（開啟業務模組）</a> : value.related_id}</dd>
       <dt>Provider</dt><dd>{value.provider ?? missing}</dd>
       <dt>原 provider 參考</dt><dd>{value.provider_ref ?? missing}</dd>
       <dt>原查詢鍵指紋</dt><dd><code>{value.lookup_key_sha256 ?? missing}</code></dd>

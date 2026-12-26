@@ -24,28 +24,33 @@ from .cases import inventory
 
 # Internal command capability, never a directory or login role.
 ORIGINAL_SIGNER = "signature_recovery_owner"
+# TBD OPS-02: duty to investigate only, never a grant to publish or send.
+LOOKUP_ONLY = {"publication": "compliance_reviewer", "legendflow_sync": "delivery_operator"}
 READ_ROLES = {
+    **{kind: frozenset({role}) for kind, role in LOOKUP_ONLY.items()},
     "signature": frozenset({SIGNING_ROLE, "analyst_reviewer", "compliance_reviewer"}),
     "delivery": frozenset({"delivery_operator", "delivery_supervisor"}),
     "refund": frozenset({"finance_operator", "finance_checker"}),
     "payment": frozenset({"finance_operator", "finance_checker"}),
 }
 WRITE_ROLES = {
+    **{kind: (role,) for kind, role in LOOKUP_ONLY.items()},
     "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_operator",),
     "refund": ("finance_operator", "finance_checker"),
     "payment": ("finance_operator", "finance_checker"),
 }
-HANDOFF_ROLES = {"signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker",
+HANDOFF_ROLES = {**LOOKUP_ONLY, "signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker",
                  "payment": "finance_checker"}
 # Who may approve a recovery plan or close a case. Always a different person. Pending rights-matrix approval.
 REVIEW_ROLES = {
+    **{kind: () for kind in LOOKUP_ONLY},
     "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_supervisor", "delivery_operator"),
     "refund": ("finance_checker", "finance_operator"),
     "payment": ("finance_checker", "finance_operator"),
 }
-MODULES = {"signature": "M07", "delivery": "M09", "refund": "M14", "payment": "M14"}
+MODULES = {"publication": "M08", "legendflow_sync": "M01", "signature": "M07", "delivery": "M09", "refund": "M14", "payment": "M14"}
 STATE_TABLE = {"delivery": "deliveries", "refund": "refunds", "payment": "payments"}
 # The customer's payment was collected. A later refund or dispute is known too, and never undoes that fact.
 COLLECTED = frozenset({"paid", "refund_pending", "refunded", "disputed"})
@@ -149,6 +154,38 @@ class RecoverySources:
             ]
 
         def project(state: Any) -> list[Original]:
+            if kind == "publication":
+                return [
+                    Original(kind, uid, event.attempt_count + 1, event.aggregate_id, "publication",
+                             None, _fingerprint(uid), event.correlation_id, event.last_error_code,
+                             "unknown", event.occurred_at, event.emitted_at, None,
+                             event.attempt_count + 1, event.aggregate_version)
+                    for (owner, uid), event in state.outbox.items()
+                    if owner == event.tenant_id == tenant and uid == event.event_id
+                    and (original_id is None or original_id == uid)
+                    and event.event_type == "publication.created" and event.aggregate_type == "publication"
+                    and event.status in {"retry", "dead_letter"} and event.last_error_code == "publisher_unknown"
+                ]
+            if kind == "legendflow_sync":
+                results = []
+                for (owner, jid), job in state.jobs.items():
+                    if (owner != tenant or job.tenant_id != tenant or job.id != jid
+                            or job.kind != "legendflow_correction_request"
+                            or job.status not in {"retry", "manual_recovery"}
+                            or job.last_error_code not in {"legendflow_correction_unknown", "unconfirmed_correction_receipt"}):
+                        continue
+                    uid = job.payload.get("correction_request_id")
+                    if original_id is not None and uid != original_id:
+                        continue
+                    request = state.correction_requests.get((tenant, uid))
+                    if (request and request.tenant_id == tenant and request.id == uid
+                            and request.status == job.status and not request.provider_reference):
+                        results.append(Original(
+                            kind, uid, request.version, request.registration_id, "LegendFlow", None,
+                            _fingerprint(uid), None, job.last_error_code, "unknown",
+                            request.created_at, request.updated_at, None, request.version, request.version,
+                        ))
+                return results
             rows = getattr(state, STATE_TABLE[kind])
             if original_id is not None:
                 row = rows.get((tenant, original_id))
@@ -307,6 +344,24 @@ class RecoverySources:
 
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
+        if original.kind in LOOKUP_ONLY:
+            publication = original.kind == "publication"
+            adapter = self.world.service(MODULES[original.kind], "publication_lookup" if publication else "correction_adapter")
+            if adapter is None:
+                return Observation("unknown", unavailable=True)
+            self._require_synthetic(adapter)
+            try:
+                if publication:
+                    if adapter.lookup(original.id) == "accepted":
+                        return Observation("succeeded", original.id)
+                else:
+                    ref = adapter.lookup_correction(original.id)
+                    if isinstance(ref, str) and safe_ref(ref):
+                        return Observation("succeeded", ref)
+            except Exception:
+                # A failed lookup never proves the original failed.
+                return Observation("unknown", unavailable=True)
+            return Observation("unknown")
         if original.kind == "payment":
             # M14 has no payment status port yet. The result stays unknown until a verified callback arrives.
             return Observation("unknown", unavailable=True)

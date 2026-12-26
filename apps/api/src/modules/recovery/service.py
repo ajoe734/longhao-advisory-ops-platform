@@ -15,7 +15,7 @@ from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import wire_time
 
 from .sources import (
-    HANDOFF_ROLES, ORIGINAL_SIGNER, READ_ROLES, REVIEW_ROLES, WRITE_ROLES, Observation, Original, RecoverySources,
+    HANDOFF_ROLES, LOOKUP_ONLY, ORIGINAL_SIGNER, READ_ROLES, REVIEW_ROLES, WRITE_ROLES, Observation, Original, RecoverySources,
 )
 
 
@@ -233,6 +233,8 @@ class RecoveryWorkbench:
             current, current_role = self._action_target(principal, kind, str(command.aggregate_id), self._clock())
             if current_role != role:
                 raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
+            if kind in LOOKUP_ONLY and current != original:
+                raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
             if kind == "signature" and (current.related_id != original.related_id
                                         or current.owner_actor_id != original.owner_actor_id
                                         or current.key_fingerprint != original.key_fingerprint):
@@ -295,6 +297,8 @@ class RecoveryWorkbench:
     @staticmethod
     def _plans(original: Original, info: Investigation) -> list[str]:
         """Plans whose prerequisite is met by the latest look at this exact original."""
+        if original.kind in LOOKUP_ONLY:
+            return []
         found, plans = info.last_lookup, []
         if (found and not found["unavailable"] and found["state"] in ("succeeded", "failed")
                 and info.lookup_revision == original.revision):
