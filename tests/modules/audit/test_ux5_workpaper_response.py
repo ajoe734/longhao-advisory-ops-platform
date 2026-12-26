@@ -637,19 +637,23 @@ def test_read_sample(platform, schemas):
     sample_id, = [s["id"] for s in sealed["samples"] if s["source"]["id"] == sampled.id]
     paper = checked(post(client, path + "/workpapers", {"sample_ids": [sample_id], "title": "讀取控制",
                     "procedure": "查核調閱", "conclusion": "需改善"}, version=6), 201, schemas)
+    # Every sealed sample needs a conclusion for reporting. Keep writes off the finding's paper.
+    writes = [s["id"] for s in sealed["samples"] if s["id"] != sample_id]
+    checked(post(client, path + "/workpapers", {"sample_ids": writes, "title": "建立控制",
+                 "procedure": "核對成功和失敗紀錄", "conclusion": "已驗證"}, version=7), 201, schemas)
     found = checked(post(client, path + "/findings", {
         "title": "調閱缺失", "description": "補強查核", "severity": "high", "due_on": day(10),
         "workpaper_id": paper["workpapers"][0]["id"], "responsible_unit": "finance",
-        "owner_id": identity(client, OWNER)}, version=7), 201, schemas)
+        "owner_id": identity(client, OWNER)}, version=8), 201, schemas)
     finding = path + "/findings/" + found["findings"][0]["id"]
     early = read(original, LEAD)
     receipt = post(client, finding + "/remediation", {"summary": "改善", "evidence_text": "運作紀錄",
-                   **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)]}, OWNER, version=8).json()
+                   **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)]}, OWNER, version=9).json()
 
     def close(*ids):
         return post(client, finding + "/review", {"decision": "close", "note": "調閱複查",
                     "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
-                    "recheck_sample_ids": list(ids)}, REVIEWER, version=9)
+                    "recheck_sample_ids": list(ids)}, REVIEWER, version=10)
 
     other = export()
     for invalid in (early.id, read(original, REVIEWER).id, read(other, REVIEWER).id,
@@ -664,4 +668,4 @@ def test_read_sample(platform, schemas):
     assert closed["findings"][0]["state"] == "closed"
     assert closed["findings"][0]["reviews"][0]["recheck_sample_ids"] == valid
     assert closed["evidence_pack"] == sealed["evidence_pack"]
-    checked(post(client, path + "/reports", {"note": "結案報告"}, version=10), 201, schemas)
+    checked(post(client, path + "/reports", {"note": "結案報告"}, version=11), 201, schemas)
