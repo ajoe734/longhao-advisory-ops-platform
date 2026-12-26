@@ -38,17 +38,78 @@ export interface AmlCase {
   restricted_evidence_ids: string[];
   opened_at: string;
   next_review_due_at: string | null;
+  triggers?: CaseTrigger[];
 }
 
-export interface AmlCaseInvestigation extends AmlCase {
+// Synthetic codes from the S17.2 design. The approved lists are pending (BIZ-AML-01).
+export type RequestedItem = "identity_document" | "payer_relationship" | "source_of_funds" | "payment_account_ownership"
+  | "business_relationship_purpose" | "other_document";
+export type RestrictionScope = "new_relationship" | "payment_refund" | "service_delivery";
+export type Recommendation = "exclude_match" | "enhanced_review" | "restrict" | "maintain" | "unable_to_complete";
+export type CaseTrigger = "new_match" | "data_conflict" | "enhanced_review" | "payment_exception" | "related_review";
+export type CaseListView = "new_match" | "data_conflict" | "payment_exception" | "review_due" | "awaiting_supervisor";
+export type FilingListView = "awaiting_decision" | "awaiting_submission" | "awaiting_receipt" | "correction" | "monitoring";
+
+export interface CaseActionEntry {
+  id: string; actor_id: string; action: string; reason_code: string; occurred_at: string; note_asset_id: string;
+  due_at?: string | null; requested_items?: RequestedItem[]; recommendation?: Recommendation | null;
+  restriction_scope?: RestrictionScope[]; release_conditions?: string[]; related_case_id?: string | null;
+}
+
+// Read-only context of one case. Each part is absent when the reader may not see it.
+export interface CaseContext {
+  available_case_actions?: InvestigationAction[];
+  original_decision?: {
+    case_id: string; decision: "approve" | "deny" | null; reason_code: string | null; decided_at: string | null;
+    restriction_scope: RestrictionScope[]; release_conditions: string[];
+  } | null;
+  neutral_status?: {
+    version: number; decision: ClearanceDecision; decided_at: string | null; expires_at: string | null;
+    delivery: "pending" | "published" | "failed" | "not_recorded";
+  } | null;
+  customer_submission?: {
+    version: number; state: "received" | "requires_information"; received_at: string;
+    documents: { asset_id: string; text: string | null }[];
+  } | null;
+}
+
+export interface AmlCaseInvestigation extends AmlCase, CaseContext {
   policy_status: "TBD";
   evidence_previews: { asset_id: string; text: string }[];
   screenings: {
     id: string; provider: string; list_version: string | null; result: ScreeningState;
     policy_version: string; screened_at: string; result_asset_id: string | null;
+    trigger?: string; requested_at?: string; identity_asset_id?: string | null;
+    identity_preview?: string | null; result_preview?: string | null;
   }[];
   third_party_payments: { original_payment_id: string; policy_version: string }[];
-  actions: { id: string; actor_id: string; action: string; reason_code: string; occurred_at: string; note_asset_id: string }[];
+  actions: CaseActionEntry[];
+}
+
+export interface ScreeningEntry extends AmlScreening {
+  kyc_submission_id: string;
+  scope: string[];
+  reason_code: string;
+  restricted_identity_asset_id: string | null;
+  manual_required: boolean;
+  dispatch_state: "pending" | "leased" | "retry" | "done" | "dead_letter" | null;
+  dispatch_error_code: string | null;
+}
+
+export interface FilingWorkItem {
+  case_id: string;
+  application_id: string;
+  case_state: CaseState;
+  case_version: number;
+  revision: number | null;
+  state: FilingSummary["state"] | "undecided" | "no_filing";
+  updated_at: string;
+  next_review_due_at: string | null;
+}
+
+export interface CursorList<T> {
+  items: T[];
+  next_cursor: string | null;
 }
 
 export interface CheckStatus {
@@ -62,8 +123,22 @@ export interface CheckStatusList {
   allowed_actions: string[];
 }
 
-export type InvestigationAction = "request_edd" | "record_investigation" | "escalate";
+export type InvestigationAction = "request_edd" | "request_information" | "record_investigation" | "escalate"
+  | "open_related_review" | "close_case";
 export type ReviewAction = "approve" | "deny" | "request_information";
+
+export interface ActionDetail {
+  due_at?: string;
+  requested_items?: RequestedItem[];
+  recommendation?: Recommendation;
+  restriction_scope?: RestrictionScope[];
+}
+
+export interface DecisionDetail {
+  requested_items?: RequestedItem[];
+  restriction_scope?: RestrictionScope[];
+  release_conditions?: string[];
+}
 
 export interface BusinessClearance {
   id: string;
@@ -127,7 +202,8 @@ export type FilingCommand =
   | { action: "draft"; content: string; restricted_evidence_ids: string[] }
   | { action: "correct"; content: string; restricted_evidence_ids: string[]; correction_of: number }
   | { action: "approve" | "return"; revision: number; document_sha256: string; reason: string }
-  | { action: "submit"; revision: number; approval_sha256: string };
+  | { action: "submit"; revision: number; approval_sha256: string }
+  | { action: "no_filing"; reason: string; restricted_evidence_ids: string[] };
 
 interface FilingChannel {
   tenant_id: string;
@@ -170,7 +246,19 @@ export interface FilingRevision extends FilingSummary {
   received_at: string | null;
 }
 
+// A supervisor's decision on the whole case. A later draft reopens the question.
+export interface NoFilingDecision {
+  version: number;
+  revision: number | null;
+  state: "no_filing";
+  reviewer_id: string;
+  decided_at: string;
+  reason: string;
+  restricted_evidence_ids: string[];
+}
+
 export interface FilingHistory {
   version: number;
   revisions: FilingRevision[];
+  no_filing_decisions?: NoFilingDecision[];
 }

@@ -21,23 +21,19 @@ from test_ux5_filing_lifecycle import DRAFT, case_id as case_id, flow as flow
 
 
 PATH = "/aml/cases/{aml_case_id}/filing"
-PROPOSED = (("POST", PATH, "command_aml_filing"), ("GET", PATH, "get_aml_filing"))
+PUBLISHED = (("POST", PATH, "command_aml_filing"), ("GET", PATH, "get_aml_filing"))
 ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.fixture(scope="module")
 def schemas():
-    proposal = (ROOT / "database/proposals/ux-v5/aml/filing-http-contract.md").read_text()
-    proposed = yaml.safe_load(proposal.split("```yaml\n", 1)[1].split("```", 1)[0])
     published = yaml.safe_load((ROOT / "api/openapi.yaml").read_text())
-    for method, path, _ in PROPOSED:
-        assert method.lower() not in published["paths"].get(path, {})
+    for method, path, operation in PUBLISHED:
+        assert published["paths"][path][method.lower()]["operationId"] == operation
     return {
-        name: Draft202012Validator(schema, format_checker=FormatChecker())
-        for name, schema in {
-            **proposed["components"]["schemas"],
-            "Problem": {"$ref": "#/components/schemas/Problem", "components": published["components"]},
-        }.items()
+        name: Draft202012Validator(
+            {"$ref": f"#/components/schemas/{name}", "components": published["components"]}, format_checker=FormatChecker())
+        for name in ("AmlFilingCommand", "AmlFilingSummary", "AmlFilingHistory", "Problem")
     }
 
 
