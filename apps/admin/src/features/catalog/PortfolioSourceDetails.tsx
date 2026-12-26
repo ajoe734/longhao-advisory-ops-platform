@@ -1,4 +1,6 @@
-import type { ListingState, PortfolioCatalogRecord, ReviewAction, SourceRef } from "./types";
+import type { ReactNode } from "react";
+import { isPublished } from "./modelStatus";
+import type { HistoryAction, ListingState, PortfolioCatalogRecord, ReviewAction, SourceRef } from "./types";
 
 const sources: [string, string][] = [
   ["legal_entity", "法人"], ["pool", "Pool"], ["agent", "Agent"], ["portfolio", "模型"],
@@ -14,16 +16,24 @@ const validTime = (value: unknown) => text(value) && !Number.isNaN(new Date(valu
 const listing: Record<ListingState, string> = {
   pending_product: "待產品核對", pending_research: "待研究核對", pending_compliance: "待法遵核准", approved: "已核准上架",
   changes_requested: "已退修", paused: "已暫停", quarantined: "來源／績效隔離",
+  snapshot_retained: "僅留存指標快照",
 };
-const action: Record<ReviewAction, string> = {
+// What the history says was decided. The control that asks for it uses actionLabel.
+const action: Record<HistoryAction, string> = {
   product_verified: "產品核對完成", research_verified: "研究核對完成", compliance_approved: "法遵核准上架",
   request_changes: "退回補正", pause: "暫停上架",
+  resume: "恢復訂閱", external_sync_accepted: "對外目錄已接收", external_sync_rejected: "對外目錄拒收",
+};
+const control: Record<ReviewAction, string> = {
+  product_verified: "送出上架審查", research_verified: "研究核對完成", compliance_approved: "核定此版本",
+  request_changes: "退回修正", pause: "評估暫停影響",
 };
 const integrity: Record<string, string> = {
   model_member_funds_mixed: "模型資金與會員資產混用", performance_not_verified: "績效未驗證",
   performance_period_invalid: "績效期間無效", performance_time_before_risk_snapshot: "績效時間早於風險快照",
   metric_time_after_source_snapshot: "指標時間晚於來源快照", source_version_stale: "來源版本過舊",
-  source_occurred_at_stale: "來源事件時間過舊",
+  source_occurred_at_stale: "來源事件時間過舊", missing_display_rights: "展示權利依據缺漏",
+  missing_performance_fee_basis: "績效費用口徑缺漏", missing_performance_trade_evidence_ref: "績效交易證據缺漏",
 };
 
 export function listingLabel(record: PortfolioCatalogRecord) {
@@ -33,7 +43,9 @@ export function listingLabel(record: PortfolioCatalogRecord) {
     if (!positive(record.snapshot_version) || (published !== null && !positive(published))) {
       return "已核准・現行上架版本未提供";
     }
-    if (published !== record.snapshot_version) return "已核准・非現行上架";
+    if (!isPublished(record)) {
+      return record.effective_at && Date.parse(record.effective_at) > Date.now() ? "已核准・尚未生效" : "已核准・非現行上架";
+    }
   }
   return listing[record.listing_state];
 }
@@ -43,8 +55,12 @@ export function publishedVersion(value: number | null) {
   return positive(value) ? `v${value}` : unknown;
 }
 
-export function reviewLabel(value: ReviewAction) {
+export function reviewLabel(value: HistoryAction) {
   return Object.hasOwn(action, value) ? action[value] : unknown;
+}
+
+export function actionLabel(value: ReviewAction) {
+  return Object.hasOwn(control, value) ? control[value] : unknown;
 }
 
 export function formatTime(value?: string | null) {
@@ -60,10 +76,13 @@ function ref(value: SourceRef | null | undefined) {
 }
 
 function integrityLabel(code: string) {
+  const [, source] = /^missing_or_invalid_(.+)_source$/.exec(code) ?? [];
+  const label = sources.find(([name]) => name === source)?.[1];
+  if (label) return `${label}來源引用無效（${code}）`;
   return Object.hasOwn(integrity, code) ? `${integrity[code]}（${code}）` : shown(code);
 }
 
-function sourceGaps(record: PortfolioCatalogRecord): string[] {
+export function sourceGaps(record: PortfolioCatalogRecord): string[] {
   const gaps = sources.filter(([name]) => !ref(record.source_refs?.[name])).map(([, label]) => `${label}來源引用缺漏`);
   const required: [unknown, string][] = [
     [record.client_description, "對客說明缺漏"], [record.description_version, "說明版本缺漏"],
@@ -89,7 +108,9 @@ function sourceGaps(record: PortfolioCatalogRecord): string[] {
   return gaps;
 }
 
-export function PortfolioSourceDetails({ record, onClose }: { record: PortfolioCatalogRecord; onClose: () => void }) {
+export function PortfolioSourceDetails({ record, onClose, children }: {
+  record: PortfolioCatalogRecord; onClose: () => void; children?: ReactNode;
+}) {
   const gaps = sourceGaps(record);
   const codes = Array.isArray(record.integrity_codes) ? record.integrity_codes.map(integrityLabel).join("、") : undefined;
   const rows: [string, string][] = [
@@ -125,6 +146,7 @@ export function PortfolioSourceDetails({ record, onClose }: { record: PortfolioC
     {(codes || record.listing_state === "quarantined") && <p role="alert" className="catalog-danger">來源隔離或完整性異常：{codes || "原因未提供"}。請勿視為可展示。</p>}
     {gaps.length > 0 && <p role="alert" className="catalog-danger">資料不完整：{gaps.join("、")}。請勿視為可展示，補齊後重新載入。</p>}
     {record.performance_verified !== true && <p role="alert" className="catalog-danger">績效尚未驗證，不得作為已查證績效對客展示。</p>}
+    {children}
     <div className="catalog-table-scroll"><table className="data" style={{ overflowWrap: "anywhere" }}>
       <caption>來源與揭露版本</caption>
       <tbody>{rows.map(([label, value]) => <tr key={label}><th scope="row">{label}</th><td>{value}</td></tr>)}</tbody>

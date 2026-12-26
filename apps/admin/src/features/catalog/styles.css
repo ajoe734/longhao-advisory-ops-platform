@@ -5,3 +5,13 @@
 .catalog-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
 .catalog-danger { display: block; color: var(--color-error); font-weight: 700; }
 @media (max-width: 48rem) { .catalog-header { align-items: stretch; flex-direction: column; } }
+.catalog-review { max-width: none; }
+.catalog-review-columns { display: grid; gap: 1rem; align-items: start; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow-wrap: anywhere; }
+.catalog-review form { display: grid; gap: .75rem; align-content: start; }
+.catalog-review label, .catalog-workbench form label { display: grid; gap: .25rem; }
+.catalog-workbench textarea { font: inherit; width: 100%; padding: .5rem; border: 1px solid var(--border-strong); border-radius: var(--radius-md); }
+.catalog-actions-inline, .catalog-detail-actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.catalog-detail-actions button.primary { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.catalog-workbench button:disabled { opacity: .55; cursor: not-allowed; }
+.catalog-kind { display: inline-block; margin-inline-start: .4rem; font-weight: 400; }
+@media (max-width: 72rem) { .catalog-review-columns { grid-template-columns: minmax(0, 1fr); } }
