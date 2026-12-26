@@ -104,12 +104,18 @@ def catalog_snapshot(event_id: str, *, source_version: int, label: str = "平衡
             "period_end": "2026-12-10T00:00:00Z",
             "return_bps": 375,
             "verified": verified,
+            "fee_basis": "合成費用口徑：扣除管理費後",
+            "trade_evidence_ref": f"synthetic://trades/pantheon-model-portfolio-001-v{source_version}",
             "source_ref": _source_ref("performance_snapshot", f"{source_version}"),
         },
         "client_description": {
             "version": f"description-v{source_version}",
             "risk_disclosure_version": "risk-disclosure-v1",
             "text": "合成對客說明；會員自行決定是否採納並自行下單。",
+        },
+        "display_rights": {
+            "evidence_ref": "synthetic://display-rights/pantheon-model-portfolio-001",
+            "source_ref": _source_ref("display_rights", "001"),
         },
     }
 
@@ -249,6 +255,36 @@ def test_catalog_quarantines_unverified_or_unattributed_model_snapshots(client):
     assert public.json()["items"] == []
     staff_detail = client.get(f"/api/v1/catalog/portfolios/{record['id']}", headers={"Authorization": "Bearer synthetic-member-a"})
     assert staff_detail.status_code == 403
+
+
+@pytest.mark.parametrize(("entity", "field", "code"), [
+    ("performance_snapshot", "fee_basis", "missing_performance_fee_basis"),
+    ("performance_snapshot", "trade_evidence_ref", "missing_performance_trade_evidence_ref"),
+    ("display_rights", None, "missing_display_rights"),
+])
+def test_catalog_refuses_review_while_any_source_evidence_is_missing(client, entity, field, code):
+    """UC-02-A: each missing item is named and the revision cannot be submitted for review."""
+    payload = catalog_snapshot(str(uuid4()), source_version=1)
+    if field is None:
+        del payload[entity]
+    else:
+        del payload[entity][field]
+    response = ingest(client, payload, uuid4().hex)
+
+    assert response.status_code == 202, response.text
+    record = response.json()
+    assert (record["listing_state"], record["integrity_codes"]) == ("quarantined", [code])
+    assert record["allowed_actions"] == []
+    refused = review(client, record["id"], 1, "product-operator", "product_verified", uuid4().hex)
+    assert (refused.status_code, refused.json()["code"]) == (409, "catalog_snapshot_quarantined")
+    public = client.get("/api/v1/member/catalog/portfolios", headers={"Authorization": "Bearer synthetic-member-a"})
+    assert public.json()["items"] == []
+
+    # Supplying the evidence is a new source revision; the incomplete one is kept as received.
+    complete = ingest(client, catalog_snapshot(str(uuid4()), source_version=2), uuid4().hex).json()
+    assert (complete["listing_state"], complete["integrity_codes"]) == ("pending_product", [])
+    accepted = review(client, complete["id"], 1, "product-operator", "product_verified", uuid4().hex)
+    assert accepted.status_code == 200, accepted.text
 
 
 @pytest.mark.parametrize("stop_action", ["pause", "request_changes"])

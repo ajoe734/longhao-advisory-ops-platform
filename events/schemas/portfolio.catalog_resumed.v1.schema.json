@@ -1,0 +1,291 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.example.invalid/longgood/portfolio.catalog_resumed.v1.schema.json",
+  "title": "portfolio.catalog_resumed",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "event_type": {
+      "const": "portfolio.catalog_resumed",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "1.0.0",
+      "type": "string"
+    },
+    "tenant_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "producer": {
+      "const": "M05",
+      "type": "string"
+    },
+    "aggregate_type": {
+      "const": "portfolio_catalog",
+      "type": "string"
+    },
+    "aggregate_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "aggregate_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "sequence_no": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
+      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
+    },
+    "emitted_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
+      "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
+    },
+    "correlation_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "causation_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "format": "uuid"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "idempotency_key": {
+      "type": "string",
+      "maxLength": 160
+    },
+    "classification": {
+      "const": "research_confidential",
+      "type": "string"
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "portfolio_catalog_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "portfolio_ref": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "snapshot_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "listing_state": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "pending_product",
+            "pending_research",
+            "pending_compliance"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "source_snapshot_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "resume_review_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "effective_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?Z$",
+          "description": "UTC RFC3339；不得用來源交易時間倒填發布時間。"
+        },
+        "pause_review_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "research_review_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "service_impact_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resume_scope": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "new_subscriptions": {
+              "type": "string",
+              "enum": [
+                "resume",
+                "keep_paused"
+              ]
+            },
+            "existing_services": {
+              "type": "string",
+              "enum": [
+                "resume_verified",
+                "keep_paused"
+              ]
+            },
+            "replay_stale_signals": {
+              "type": "boolean",
+              "const": false
+            }
+          },
+          "required": [
+            "new_subscriptions",
+            "existing_services",
+            "replay_stale_signals"
+          ]
+        },
+        "resumed_service_refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "minItems": 0,
+          "maxItems": 500
+        },
+        "non_resumable_services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "service_ref": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "contract_terminated",
+                  "member_unsubscribed",
+                  "pending_individual_review"
+                ]
+              },
+              "resumable": {
+                "type": "boolean",
+                "const": false
+              },
+              "in_service_impact": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "service_ref",
+              "reason",
+              "resumable",
+              "in_service_impact"
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 500
+        },
+        "deferred_application_refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "minItems": 0,
+          "maxItems": 500
+        },
+        "withheld_delivery_refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "minItems": 0,
+          "maxItems": 500
+        },
+        "replay_stale_signals": {
+          "type": "boolean",
+          "const": false
+        },
+        "retained_existing_services": {
+          "type": "string",
+          "enum": [
+            "keep_active",
+            "manual_review",
+            "stop_new_advice"
+          ]
+        }
+      },
+      "required": [
+        "portfolio_catalog_id",
+        "portfolio_ref",
+        "snapshot_version",
+        "listing_state",
+        "reason_code",
+        "source_snapshot_sha256",
+        "resume_review_id",
+        "effective_at",
+        "pause_review_id",
+        "research_review_id",
+        "service_impact_sha256",
+        "resume_scope",
+        "resumed_service_refs",
+        "non_resumable_services",
+        "deferred_application_refs",
+        "withheld_delivery_refs",
+        "replay_stale_signals"
+      ]
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "tenant_id",
+    "producer",
+    "aggregate_type",
+    "aggregate_id",
+    "aggregate_version",
+    "sequence_no",
+    "occurred_at",
+    "emitted_at",
+    "correlation_id",
+    "causation_id",
+    "idempotency_key",
+    "classification",
+    "payload_sha256",
+    "payload"
+  ],
+  "description": "暫停解除的範圍、排除名單與生效時間，未到 effective_at 不得提前恢復；不補發過時訊號，不重啟已終止服務。"
+}

@@ -343,7 +343,7 @@ def test_source_offset_digest_is_stored_not_recomputed(pg):
     # The database refuses a digest that does not belong to the stored text.
     columns = ("external_event_id, external_portfolio_id, snapshot_version, source_occurred_at, received_at, "
                "legal_entity_snapshot, pool_snapshot, agent_snapshot, portfolio_snapshot, risk_snapshot, "
-               "performance_snapshot, client_description, source_snapshot_text, listing_state")
+               "performance_snapshot, client_description, display_rights, source_snapshot_text, listing_state")
     with pytest.raises(psycopg.errors.CheckViolation, match="portfolio_snapshot_source_hash"):
         pg.db.execute(
             f"INSERT INTO catalog.portfolio_snapshot (id, tenant_id, source_snapshot_sha256, {columns}) "
@@ -633,7 +633,7 @@ def test_source_rows_are_immutable_and_reviews_append_only(pg):
         "SELECT column_name, udt_name FROM information_schema.columns "
         "WHERE table_schema='catalog' AND table_name='portfolio_snapshot' AND is_identity='NO'").fetchall())
     fixed = sorted(types.keys() - {"listing_state", "version", "updated_at"})
-    assert len(fixed) == 18 and "source_snapshot_text" in fixed
+    assert len(fixed) == 20 and {"source_snapshot_text", "display_rights", "description_revision"} <= set(fixed)
     values = {"uuid": "gen_random_uuid()", "text": "'x'", "bpchar": "repeat('b', 64)", "int4": "7", "jsonb": "'[7]'",
               "timestamptz": "now()"}
     statements = [f"UPDATE catalog.portfolio_snapshot SET {name}={values[types[name]]}" for name in fixed]
