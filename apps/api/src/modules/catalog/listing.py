@@ -175,36 +175,56 @@ def source_change(rows: Rows, record: PortfolioCatalogRecord) -> PortfolioCatalo
 # ---- limits on the model
 
 
+def _existing_services(history: Rows, through: datetime) -> tuple[str, str | None]:
+    """Walk back to the decision that actually set the existing-service scope."""
+    for row in history:
+        if is_scheduled(row, through):
+            continue
+        for review in reversed(row.reviews):
+            if review.decided_at > through:
+                continue  # later edits to a superseded listing do not affect its successor
+            details = review.details or {}
+            if review.action == "pause":
+                scope = details.get("pause_scope") or DEFAULT_PAUSE_SCOPE
+                return scope["existing_services"], details.get("follow_up_owner")
+            if review.action == "request_changes":
+                return "manual_review", None
+            if review.action == "resume" and (details.get("resume_scope") or {}).get("existing_services") == "resume_verified":
+                return "keep_active", None
+            if review.action == "compliance_approved":
+                resumed = details.get("resume")
+                plan = details.get("treatment_plan")
+                # keep_paused retains both the pause scope and its owner. An
+                # explicit plan governs the services released for reassessment.
+                if not resumed or resumed["resume_scope"]["existing_services"] != "keep_paused":
+                    if plan:
+                        return plan["existing_services"], None
+                    if resumed:
+                        return "keep_active", None
+                # A text approval carries the prior decision forward. Stop at
+                # approval so pre-listing workflow pauses cannot become limits.
+                through = row.effective_at() or review.decided_at
+                break
+    # Only an initial listing with no prior service decision starts unrestricted.
+    return "keep_active", None
+
+
 def service_restriction(rows: Rows, now: datetime) -> dict[str, Any] | None:
-    """New sales and existing services are two separate states. None if never listed."""
-    holder = deciding_revision(rows, now)
+    """New sales follow the live listing. Existing services follow their last explicit decision."""
+    history = approvals(rows)
+    holder = next((row for row in history if not is_scheduled(row, now)), None)
     if holder is None:
         return None
-    new, existing, review_id, owner = "open", "keep_active", None, None
-    for review in holder.reviews:
-        details = review.details or {}
-        if review.action == "compliance_approved":
-            plan, resumed = details.get("treatment_plan"), details.get("resume")
-            new = "open"
-            if resumed and resumed["resume_scope"]["existing_services"] == "keep_paused":
-                existing = resumed["retained_existing_services"]
-            elif plan:
-                existing = plan["existing_services"]
-        elif review.action == "pause":
-            scope = details.get("pause_scope") or DEFAULT_PAUSE_SCOPE
-            new, existing, owner = scope["new_subscriptions"], scope["existing_services"], details.get("follow_up_owner")
-        elif review.action == "request_changes":
-            new, existing = "stop", "manual_review"
-        elif review.action == "resume":
-            new = "open"
-            if (details.get("resume_scope") or {}).get("existing_services") == "resume_verified":
-                existing = "keep_active"
-        else:
-            continue
-        review_id = review.id
+    decision = listing_decision(holder)
+    new = "open"
+    if decision and decision.action == "pause":
+        new = ((decision.details or {}).get("pause_scope") or DEFAULT_PAUSE_SCOPE)["new_subscriptions"]
+    elif decision and decision.action == "request_changes":
+        new = "stop"
+    existing, owner = _existing_services(history, now)
     return {
         "new_subscriptions": new, "existing_services": existing, "snapshot_version": holder.snapshot_version,
-        "review_id": review_id, "follow_up_owner": owner,
+        "review_id": decision.id if decision else None, "follow_up_owner": owner,
     }
 
 

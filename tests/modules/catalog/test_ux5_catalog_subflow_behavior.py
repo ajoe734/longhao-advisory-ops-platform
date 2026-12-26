@@ -1739,3 +1739,65 @@ def test_negative_unauthorized_stale_version_and_idempotent_replay_across_catalo
     assert resume_mismatch.status_code == 409
     assert resume_mismatch.json()["code"] == "idempotency_payload_mismatch"
     assert harness.repository.snapshot() == snap_a7
+
+
+@pytest.mark.parametrize("existing", ["keep_paused", "resume_verified"])
+def test_uc02_c_resume_then_copy_preserves_the_explicit_scope(harness, existing):
+    h = harness
+    service = uuid4()
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", service, 1),))
+    live = h.approve_through_http(h.ingest(_snapshot()).json())
+    paused = h.review(live["id"], live["version"], SUPERVISOR, "pause", extra={"pause_scope": {
+        "new_subscriptions": "pause", "existing_services": "manual_review", "follow_up_owner": "合成主管",
+    }}).json()
+    h.clock.advance()
+    confirmed = h.confirm_resume_risk(paused).json()
+    digest = h.resume_readiness(confirmed).json()["service_impact"]["preview_sha256"]
+    verified = existing == "resume_verified"
+    refs = [str(service)] if verified else []
+    response = h.resume(confirmed, _resume_payload(
+        confirmed, h.clock, service_impact_sha256=digest, existing_services=existing, resumed_service_refs=refs,
+    ))
+    assert response.status_code == 200, response.text
+    current = response.json()
+    limits = [current["service_restriction"]]
+    for version in ("copy-2", "copy-3"):
+        draft = h.revise_description(current, {
+            "version": version, "text": "合成修訂 " + version, "risk_disclosure_version": current["risk_disclosure_version"],
+        })
+        assert draft.status_code == 201
+        current = h.approve_through_http(draft.json())
+        limits.append(h.get_staff(current["id"]).json()["service_restriction"])
+    expected = ("keep_active", None) if verified else ("manual_review", "合成主管")
+    assert [(r["existing_services"], r["follow_up_owner"]) for r in limits] == [expected] * 3
+    assert all(r["new_subscriptions"] == "open" for r in limits)
+    resumed, = [e.payload for e in h.repository.snapshot().outbox.values() if e.event_type == "portfolio.catalog_resumed"]
+    assert resumed["resumed_service_refs"] == refs and resumed["resume_scope"]["existing_services"] == existing
+
+
+def test_uc02_b_only_effective_plans_change_inherited_scope(harness):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    h.approve_through_http(h.ingest(_snapshot()).json())
+    second = h.approve_through_http(h.ingest(_snapshot(source_version=2, risk_level="high")).json(), treat=True)
+    assert second["service_restriction"]["existing_services"] == "manual_review"
+    h.clock.advance()
+    third = h.ingest(_snapshot(source_version=3, risk_level="low")).json()
+    h.review(third["id"], 1, PRODUCT, "product_verified")
+    pending = h.review(third["id"], 2, RESEARCH, "research_verified").json()
+    starts = h.clock.now + timedelta(minutes=5)
+    scheduled = h.review(third["id"], 3, COMPLIANCE, "compliance_approved", extra={
+        **h.treatment(pending, existing_services="stop_new_advice"), "effective_at": starts.isoformat(),
+    })
+    assert scheduled.status_code == 200, scheduled.text
+    assert scheduled.json()["service_restriction"] == second["service_restriction"]
+    h.clock.advance(300)
+    current = h.get_staff(third["id"]).json()
+    assert current["service_restriction"]["existing_services"] == "stop_new_advice"
+    copy = h.revise_description(current, {
+        "version": "copy-4", "text": "合成說明修訂", "risk_disclosure_version": current["risk_disclosure_version"],
+    }).json()
+    final = h.approve_through_http(copy)
+    assert final["service_restriction"]["existing_services"] == "stop_new_advice"
+    assert len([e for e in h.repository.snapshot().outbox.values()
+                if e.event_type == "portfolio.catalog_reassessment_required"]) == 2
