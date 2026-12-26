@@ -237,10 +237,11 @@ export function Usage({ api, material, changed, restrict }: {
   const { commands, current: view, panel, reload, failed } = useCommands<UsageReview>(api, reviewPath(material.id), {
     onSaved: changed, onDenied: restrict,
   });
-  const { attempt } = commands;
-  // Both projections share one version. A saved material command makes this one stale.
-  const stale = !!view && !attempt && (material.version ?? 0) > view.version;
-  useEffect(() => { if (stale) reload(); }, [stale]);
+  // Both projections share one version, so a saved material command makes this one stale. Read once
+  // for each new material version. A server that still answers with an old one must not cause a loop.
+  useEffect(() => {
+    if (view && !commands.attempt && (material.version ?? 0) > view.version) reload();
+  }, [material.version]);
   return <section className="panel" aria-label="實際使用與撤回">
     <h3>實際使用、活動證據與撤回</h3>
     {panel}

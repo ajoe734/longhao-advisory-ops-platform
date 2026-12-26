@@ -1,0 +1,327 @@
+// S18.1, S18.2 and S18.3. The production App against the composed application.
+// jsdom has no layout engine, so this proves behavior and wording at the 1440x900
+// viewport setting, not pixels. Pixels need the hosted or Windows browser run.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { webcrypto } from "node:crypto";
+import { createInterface } from "node:readline";
+import test, { after } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { JSDOM } from "jsdom";
+import { build } from "vite";
+
+const admin = new URL("../", import.meta.url);
+const [bundle] = await build({
+  root: fileURLToPath(admin), logLevel: "error",
+  define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  build: { write: false, lib: { entry: "src/main.tsx", formats: ["iife"], name: "App" } },
+});
+const script = bundle.output.find(item => item.type === "chunk").code;
+
+const bridge = spawn("python3", [fileURLToPath(new URL("compliance_bridge.py", import.meta.url))], {
+  cwd: fileURLToPath(new URL("../../../", import.meta.url)), stdio: ["pipe", "pipe", "inherit"],
+  env: { ...process.env, PYTHONPATH: ".:apps/api/src", PYTHONDONTWRITEBYTECODE: "1", LONGHAO_DECISION_SQLITE_PATH: ":memory:" },
+});
+const replies = [];
+createInterface({ input: bridge.stdout }).on("line", line => replies.shift()?.resolve(JSON.parse(line)));
+bridge.on("exit", code => replies.splice(0).forEach(reply => reply.reject(new Error("bridge ended " + code))));
+after(() => { bridge.stdin.end(); });
+function ask(message) {
+  const reply = Promise.withResolvers();
+  replies.push(reply);
+  bridge.stdin.write(JSON.stringify(message) + "\n");
+  return reply.promise;
+}
+
+const base = "/api/v1/compliance";
+let serial = 0;
+const fresh = text => `${text} ${++serial}`;
+const identities = Object.fromEntries(JSON.parse((await ask({ method: "GET", path: "/internal/platform/dev-identities", headers: {} })).body)
+  .items.map(item => [item.key, item]));
+
+// Someone else's request, outside the page under test.
+async function send(actor, path, body, version) {
+  const headers = { Authorization: identities[actor].authorization, "Content-Type": "application/json", "Idempotency-Key": webcrypto.randomUUID() };
+  if (version) headers["If-Match"] = `"${version}"`;
+  const reply = await ask({ method: body ? "POST" : "GET", path, headers, body: body && JSON.stringify(body) });
+  const value = JSON.parse(reply.body);
+  assert.ok(reply.status < 300, `${path} ${reply.status} ${reply.body}`);
+  return value;
+}
+const upload = async (actor, content) => (await send(actor, "/internal/platform/world/assets",
+  { label: "合成附件", classification: "internal", content })).asset_id;
+const channel = fact => send("platform-admin", "/internal/platform/world/compliance-channel", fact);
+const review = id => send("internal-auditor", `${base}/materials/${id}/usage-review`);
+const exact = row => ({ revision: row.revision, revision_sha256: row.revision_sha256 });
+
+const content = "合成素材內文。模擬績效不代表未來表現。";
+async function approved(extra = {}) {
+  const title = fresh("合成素材");
+  let view = await send("marketing", base + "/materials", {
+    title, purpose: "advertisement", audience: "prospects", channel: "website", service_scope: "existing_services",
+    source_ref: "campaign-synthetic", content_asset_id: await upload("marketing", content), ...extra });
+  const path = `${base}/materials/${view.id}`;
+  view = await send("marketing", path + "/submissions", exact(view.versions[0]), 1);
+  view = await send("compliance-reviewer", path + "/decisions", { ...exact(view.versions[0]), decision: "approve", reason: "合成核准",
+    evidence_asset_id: await upload("compliance-reviewer", fresh("合成核准依據")) }, 2);
+  return { title, view, path };
+}
+async function used(item, placement_ref, cost) {
+  const row = item.view.versions[0];
+  item.view = await send("marketing", item.path + "/uses", { ...exact(row), purpose: row.purpose, audience: row.audience, channel: row.channel,
+    placement_ref, evidence_asset_id: await upload("marketing", fresh("合成使用快照")), cost_twd_cents: cost,
+    opportunities: 4, conversions: 1 }, item.view.version);
+}
+
+async function login(t, actor) {
+  const { window } = new JSDOM('<div id="root"></div>', {
+    url: `https://example.invalid/admin/?as=${actor}#/compliance`, runScripts: "outside-only", pretendToBeVisual: true,
+  });
+  Object.assign(window, { innerWidth: 1440, innerHeight: 900, TextEncoder });
+  Object.defineProperty(window.crypto, "subtle", { value: webcrypto.subtle });
+  const { document } = window;
+  const writes = [], hooks = {};
+  window.confirm = () => true;
+  window.scrollTo = () => {};
+  window.fetch = async (url, init = {}) => {
+    const headers = Object.fromEntries(new Headers(init.headers));
+    const method = init.method ?? "GET";
+    if (hooks.fail?.(String(url), method)) return new Response("{}", { status: 503 });
+    if (method !== "GET") writes.push({ url: String(url), headers, body: JSON.parse(init.body) });
+    const reply = await ask({ method, path: String(url), headers, body: init.body });
+    if (hooks.lose?.(String(url), method)) { hooks.lose = undefined; throw new TypeError("connection lost"); }
+    return new Response(reply.body, { status: reply.status, headers: reply.headers });
+  };
+  t.after(() => window.close());
+  window.eval(script);
+  const find = selector => document.querySelector(selector);
+  const text = (selector = ".compliance-workspace") => find(selector)?.textContent ?? "";
+  const buttons = () => [...document.querySelectorAll(".compliance-workspace button")];
+  const button = label => buttons().find(item => typeof label === "string" ? item.textContent.trim() === label : label.test(item.textContent));
+  async function until(check, what = check) {
+    for (let i = 0; i < 1500; i++) {
+      const found = check();
+      if (found) return found;
+      await delay(10);
+    }
+    assert.fail(`No match for ${what} — ${text()}`);
+  }
+  const seen = (value, selector) => until(() => text(selector).includes(value), value);
+  const press = async label => (await until(() => { const item = button(label); return item && !item.matches(":disabled") && item; }, label)).click();
+  async function submit(label, fields = {}) {
+    const control = await until(() => { const item = button(label); return item && !item.matches(":disabled") && item; }, label);
+    for (const [name, value] of Object.entries(fields)) {
+      const input = control.form.elements.namedItem(name);
+      assert.ok(input, `${label} ${name}`);
+      input.value = value;
+      assert.equal(input.value.replace(/\.000$/, ""), value, name);
+    }
+    assert.ok(control.form.checkValidity(), label);
+    control.click();
+  }
+  const open = async title => {
+    await press(new RegExp(`^${title} ·`));
+    await until(() => find(".compliance-workspace pre") && find('[aria-label="實際使用與撤回"] h4') && !find('[data-state="loading"]'), "both projections");
+  };
+  const posts = suffix => writes.filter(item => item.url.endsWith(suffix));
+  return { window, find, text, buttons, button, writes, hooks, until, seen, press, submit, open, posts };
+}
+const usage = '[aria-label="實際使用與撤回"]';
+// The field drops whole-minute seconds by itself.
+const taipei = at => new Date(at + 8 * 3_600_000).toISOString().slice(0, 19).replace(/:00$/, "");
+
+test("S18.2 withdrawing opens tracked work, and each channel is confirmed for itself", async t => {
+  const item = await approved();
+  await channel({ kind: "publication", material_id: item.view.id, channel: "website", placement_ref: "home-banner",
+    audience: "prospects", purpose: "advertisement", content });
+  await used(item, "home-banner", 1200);
+  await used(item, "partner-page", 300);
+  const home = "網站／home-banner", partner = "網站／partner-page";
+
+  const boss = await login(t, "compliance-supervisor");
+  await boss.open(item.title);
+  assert.match(boss.text(usage), /使用相符/);
+  assert.match(boss.text(usage), /通路內容未核對/);
+  assert.match(boss.text(), /內部撤回不會停止通路/);
+  await boss.submit("撤回核准版", { reason: "合成撤回原因", evidence: fresh("合成撤回依據") });
+  await boss.seen("待撤回 2 · 結果未知 0 · 已確認停止 0", usage);
+  assert.match(boss.text(usage), /暫停新增使用。內部撤回不等於通路已停止/);
+  assert.match(boss.text(), /v1 內部核准已撤回/);
+  assert.equal(boss.posts("/takedowns").length, 0);
+
+  const maker = await login(t, "marketing");
+  await maker.open(item.title);
+
+  // The reply to a takedown request is lost. The original key is looked up and nothing is sent again.
+  maker.hooks.lose = url => url.endsWith("/takedowns");
+  await maker.submit(`發起止用：${home}`, { reason: "合成止用原因" });
+  await maker.until(() => maker.button("查詢原筆"));
+  assert.ok(maker.text(usage).includes(maker.posts("/takedowns")[0].headers["idempotency-key"]));
+  assert.ok(maker.button(`發起止用：${partner}`).matches(":disabled"));
+  await maker.press("查詢原筆");
+  await maker.seen("原命令已確認提交", usage);
+  await maker.seen("待撤回 1 · 結果未知 1 · 已確認停止 0", usage);
+  assert.equal(maker.posts("/takedowns").length, 1);
+  assert.equal(maker.button(`發起止用：${home}`), undefined);
+  assert.match(maker.text(usage), /此通路可能仍在曝光/);
+
+  // Another window asked the other channel first. The page must show that request, not add another one.
+  let state = await review(item.view.id);
+  const [open] = state.deviations;
+  const second = open.targets.find(target => target.placement_ref === "partner-page");
+  await send("marketing", `${item.path}/usage-review/takedowns`, { case_id: open.id, target_id: second.id, reason: "另一視窗已送出" }, state.version);
+  await maker.submit(`發起止用：${partner}`, { reason: "同時送出的原因" });
+  await maker.press("比較差異");
+  await maker.press("捨棄原輸入，查看新版");
+  await maker.seen("另一視窗已送出", usage);
+  assert.equal(maker.button(`發起止用：${partner}`), undefined);
+  assert.ok(!maker.text(usage).includes("同時送出的原因"));
+
+  await channel({ kind: "takedown", channel: "website", placement_ref: "home-banner", outcome: "stopped" });
+  await maker.submit(`查原撤回結果：${home}`);
+  await maker.seen("待撤回 0 · 結果未知 1 · 已確認停止 1", usage);
+  await maker.submit(`查原撤回結果：${partner}`);
+  await maker.seen("查無停止回執", usage);
+  assert.match(maker.text(usage), /待撤回 0 · 結果未知 1 · 已確認停止 1/);
+  assert.equal(maker.button("複驗結案"), undefined);
+
+  // Nobody who asked for the stop may verify it. The reviewer took no part so far.
+  const checker = await login(t, "compliance-reviewer");
+  await checker.open(item.title);
+  await checker.submit("證據不足，轉事故處理", { reason: "合成回執不足" });
+  await checker.seen("事故端尚未受理，本案維持未結", usage);
+  await checker.submit(`保存人工核驗：${partner}`, { stopped_at: taipei(Date.now()), reason: "合成人工核驗", evidence: fresh("合成核驗畫面") });
+  await checker.seen("待撤回 0 · 結果未知 0 · 已確認停止 2", usage);
+  assert.match(checker.text(usage), /人工核驗/);
+  assert.equal(checker.button("複驗結案"), undefined);
+  await checker.submit("保存申報判斷", { requirement: "required", basis: "合成逐案判斷" });
+  await checker.seen("欠申報回執", usage);
+  assert.equal(checker.button("複驗結案"), undefined);
+  await checker.submit("保存申報判斷", { requirement: "required", basis: "合成逐案判斷", receipt: fresh("合成申報回執") });
+  await checker.seen("申報判斷：已有申報回執", usage);
+  assert.equal(checker.button("複驗結案"), undefined, "the verifier cannot also close");
+
+  await boss.press("重新載入");
+  await boss.submit("複驗結案", { reason: "合成複驗結論", evidence: fresh("合成複驗依據") });
+  await boss.seen("2 個使用位置均已確認停止", usage);
+  assert.doesNotMatch(boss.text(usage), /暫停新增使用/);
+  state = await review(item.view.id);
+  assert.equal(state.deviations.length, 1);
+  assert.equal(state.deviations[0].state, "closed");
+  assert.equal(state.uses.length, 2);
+
+  const auditor = await login(t, "internal-auditor");
+  await auditor.open(item.title);
+  assert.match(auditor.text(usage), /已結案/);
+  assert.deepEqual([...auditor.find(usage).querySelectorAll("button, input, textarea")], []);
+});
+
+test("S18.2 a rewritten page is not a qualified use, and an outage is not zero use", async t => {
+  const item = await approved();
+  await channel({ kind: "publication", material_id: item.view.id, channel: "website", placement_ref: "rewritten",
+    audience: "public", purpose: "advertisement", content: "合成改文：保證獲利。" });
+  const maker = await login(t, "marketing");
+  await maker.open(item.title);
+  assert.match(maker.text(usage), /已成功讀取，目前沒有使用紀錄/);
+  await maker.submit("記錄 v1 合成使用", { placement: "rewritten", evidence: fresh("合成快照"), cost: "500", opportunities: "0", conversions: "0" });
+  await maker.seen("通路實際內容與核准版不符。已保存為止用案件", ".compliance-workspace");
+  await maker.seen("差異：內容改文、受眾", usage);
+  assert.match(maker.text(usage), /保證獲利/);
+  assert.equal(maker.button("記錄 v1 合成使用"), undefined);
+  assert.match(maker.text(usage), /尚無內容相符的使用可計算/);
+
+  maker.hooks.fail = url => url.endsWith("/usage-review");
+  await maker.press("重新載入");
+  await maker.seen("屬於缺資料，不代表未上線或已停止", usage);
+  assert.doesNotMatch(maker.text(usage), /目前沒有使用紀錄|已確認停止/);
+  maker.hooks.fail = undefined;
+  await maker.press("重新讀取使用紀錄");
+  await maker.seen("差異：內容改文、受眾", usage);
+  assert.doesNotMatch(maker.text(usage), /缺資料/);
+});
+
+test("S18.2 a matching use is confirmed by someone else after its filing judgement", async t => {
+  const item = await approved();
+  await used(item, "late-page", 700);
+  await channel({ kind: "publication", material_id: item.view.id, channel: "website", placement_ref: "late-page",
+    audience: "prospects", purpose: "advertisement", content });
+  const checker = await login(t, "compliance-reviewer");
+  await checker.open(item.title);
+  assert.equal(checker.button("確認實際使用：網站／late-page"), undefined);
+  await checker.submit("重新核對實際內容：網站／late-page");
+  await checker.seen("網站／late-page · 使用相符 · 未確認", usage);
+  await checker.submit("保存申報判斷", { requirement: "not_required", basis: "合成逐案判斷" });
+  await checker.submit("確認實際使用：網站／late-page", { reason: "合成確認結論", evidence: fresh("合成確認證據") });
+  await checker.seen("網站／late-page · 使用相符 · 已確認", usage);
+  assert.match(checker.text(usage), /NT\$ 7\.00/);
+});
+
+test("S18.1 a claim without a source cannot be approved and the return names it", async t => {
+  const title = fresh("合成宣稱稿");
+  const maker = await login(t, "marketing");
+  await maker.press("新增素材");
+  await maker.submit("建立素材草稿", { title, purpose: "advertisement", channel: "website", source_ref: "campaign-claims", content,
+    claim_0_text: "pool 年化報酬 18%", claim_0_kind: "performance", claim_0_basis: "pool",
+    valid_from: "2026-01-01T00:00", valid_until: "2099-12-31T00:00" });
+  await maker.submit("送審 v1");
+  await maker.seen("待法遵覆核");
+  const checker = await login(t, "compliance-reviewer");
+  await checker.open(title);
+  assert.match(checker.text(), /核准停用：仍有宣稱缺少可信來源/);
+  assert.match(checker.text(), /pool 年化報酬 18% · 績效宣稱 · pool 績效 · 來源 未提供/);
+  const choices = checker.button("提交覆核決定").form.elements.namedItem("decision");
+  assert.deepEqual([...choices.options].map(option => option.value), ["return"]);
+  await checker.submit("提交覆核決定", { reason: "合成退修", evidence: fresh("合成退修依據"), finding_0_claim: "0",
+    finding_0_location: "第 1 段", finding_0_category: "missing_evidence", finding_0_comment: "請附 pool 研究來源" });
+  await checker.seen("宣稱 1 · 第 1 段 · 缺證 · 請附 pool 研究來源");
+
+  await maker.press("重新載入");
+  await maker.submit("建立補正版", { claim_0_source: "research:synthetic-pool", claim_0_as_of: "2026-11-30" });
+  await maker.submit("送審 v2");
+  await maker.seen("最新版 v2 · 待法遵覆核");
+  await checker.press("重新載入");
+  await checker.submit("提交覆核決定", { decision: "approve", reason: "合成核准", evidence: fresh("合成核准依據"),
+    filing: "not_required", filing_basis: "合成逐案判斷" });
+  await checker.seen("目前可用版 v2 · 有效期內");
+  assert.match(checker.text(), /送件／備查判斷：不需要 · 合成逐案判斷/);
+});
+
+test("S18.3 an approval waits for its prerequisites and names who owes them", async t => {
+  const line = ui => [...ui.window.document.querySelectorAll(".compliance-workspace section > details")]
+    .find(item => item.textContent.startsWith("服務契約"));
+  const enter = async actor => {
+    const ui = await login(t, actor);
+    await ui.press("制度版本");
+    await ui.until(() => line(ui));
+    return ui;
+  };
+  const owner = await enter("contract-supervisor");
+  // The responsible role prepares only the contract, once for each of the two services.
+  assert.equal(owner.buttons().filter(item => item.textContent === "建立制度版本並送審").length, 2);
+  await owner.submit("建立制度版本並送審", { summary: "合成契約修訂", applicability: "合成新訂閱", impact: "合成影響", filing_note: "合成送件",
+    document: fresh("合成契約"), source_type: "product_decision", source_ref: "decision-synthetic",
+    ...Object.fromEntries(["policy", "contract", "disclosure", "permission", "rule", "training"].flatMap(area => [
+      [`${area}_affected`, area === "contract" ? "yes" : "no"], [`${area}_reference`, "UC-18"], [`${area}_detail`, "合成逐項判斷"]])) });
+  await owner.until(() => /前置未完成.*必要訓練證據 · 責任 法遵審查員.*申報回執/.test(line(owner).textContent));
+
+  const boss = await enter("compliance-supervisor");
+  await boss.submit("提交制度覆核", { decision: "approve", reason: "合成核定", evidence: fresh("合成核定依據") });
+  await boss.seen("已核定，前置未齊，尚未生效。");
+  assert.match(line(boss).textContent, /現行合成適用版 · 尚無核准版本/);
+  assert.match(line(boss).textContent, /已核定但尚未生效。目前沒有適用版本/);
+  assert.equal(boss.button("查核前置並標為合成生效"), undefined);
+
+  await owner.press("重新載入");
+  await owner.submit("補生效前置", { training: fresh("合成訓練"), filing: fresh("合成回執"), note: "合成補件" });
+  await owner.seen("已補件。須由未參與準備者查核後才生效。");
+  assert.equal(owner.button("查核前置並標為合成生效"), undefined);
+  await boss.press("重新載入");
+  boss.hooks.lose = url => url.endsWith("/activations");
+  await boss.submit("查核前置並標為合成生效", { reason: "合成前置查核", evidence: fresh("合成查核依據") });
+  await boss.press("查詢原筆");
+  await boss.seen("原命令已確認提交");
+  assert.match(line(boss).textContent, /現行合成適用版 · v1 · 合成核准/);
+  assert.equal(boss.posts("/activations").length, 1);
+  assert.match(boss.text(), /公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉/);
+});

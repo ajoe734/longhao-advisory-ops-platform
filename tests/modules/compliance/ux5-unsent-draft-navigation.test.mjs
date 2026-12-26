@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { isReview, materialUrl, reviewOf } from "./ux5-usage-review-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -59,7 +60,11 @@ async function mount(t, action = revise) {
       return new Response(null, { status: 503 });
     }
     const actor = identities.find(row => row.authorization === init.headers.get("Authorization"));
-    const route = url.replace("/api/v1/compliance/materials", "");
+    const route = materialUrl(url).replace("/api/v1/compliance/materials", "");
+    if (isReview(url)) {
+      const next = reviewOf(rows[route.slice(1)], route.slice(1));
+      return typeof next === "number" ? new Response(null, { status: next }) : Response.json(next, { headers: { "X-Actor-Id": actor.actor_id, "X-Tenant-Id": tenant } });
+    }
     reads.push([actor.key, route]);
     const result = route ? rows[route.slice(1)] : { items, next_cursor: null };
     if (typeof result === "number") return new Response(null, { status: result });
