@@ -665,7 +665,7 @@ class SyntheticM14AuditSource:
             payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
             return hashlib.sha256(payload).hexdigest()
 
-        def read_snapshot(state: Any) -> tuple[int, list[dict[str, Any]], bool]:
+        def read_snapshot(state: Any) -> tuple[list[dict[str, Any]], bool]:
             tenant_events = [item for item in state.audit_events if item.tenant_id == context.tenant_id]
             restricted = False
             selected_rows = []
@@ -691,11 +691,11 @@ class SyntheticM14AuditSource:
                         "outcome": api_row["outcome"],
                         "source_sha256": _digest(snapshot),
                     })
-            return len(tenant_events), selected_rows, restricted
+            return selected_rows, restricted
 
-        total_tenant_events, manifest, restricted = self.finance.repository.read(read_snapshot)
+        manifest, restricted = self.finance.repository.read(read_snapshot)
         return {
-            "source_version": f"synthetic-m14-v{total_tenant_events}",
+            "source_version": "synthetic-m14-" + _digest(manifest),
             "tenant_id": context.tenant_id,
             "scope_sha256": _digest(scope),
             "as_of": wire_time(as_of),

@@ -405,3 +405,40 @@ def test_ux5_uc20_c_remediation_proof_return_extension_recurrence_and_metrics(pl
     assert reported["findings"][0]["effective_due_on"] == day(20)
     assert reported["findings"][0]["original_overdue"] is True
     assert len(reported["findings"][0]["extensions"]) == 1
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_builtin_population_lock(platform, schemas, changed):
+    from dataclasses import replace
+    from modules.audit.service import APPROVE
+    from tests.modules.audit.test_ux5_population_lock import POLICY
+    from qa.test_ux_v4_audit import approve_plan
+
+    client, runtime = platform
+    audit = runtime.commands._handlers[f"m14.{APPROVE}"].handler.__self__
+    audit.sampling_policy = dict(POLICY, size=2)
+    source = source_event(client)
+    ledger = audit.evidence.service.finance.repository
+    original = next(item for item in ledger.snapshot().audit_events if item.id == source["id"])
+    failure = replace(original, id=str(uuid4()), outcome="failed")
+    ledger.atomic(lambda state: state.audit_events.append(failure))
+    path, _ = approve_plan(client, plan_body(client, source), LEAD, schemas)
+
+    def sample(event, version):
+        return post(client, path + "/samples", {"source_event_id": event.id, "selection_reason": "全查",
+                                               "collection_minutes": 3}, version=version)
+
+    checked(sample(original, 2), 201, schemas)
+    source_event(client)  # unrelated M14 write and audited read
+    assert len(get(client, path + "/source-events").json()["items"]) == 2
+    if changed:
+        ledger.atomic(lambda state: state.audit_events.append(replace(original, id=str(uuid4()))))
+        denied(sample(failure, 3), 409, "AUDIT_POPULATION_CHANGED")
+        return
+    sampled = checked(sample(failure, 3), 201, schemas)
+    checked(post(client, path + "/evidence-pack", {"note": "封存"}, version=4), 200, schemas)
+    ids = [item["id"] for item in sampled["samples"]]
+    checked(post(client, path + "/workpapers", {"sample_ids": ids, "title": "查核", "procedure": "核對",
+                                                "conclusion": "已查核"}, version=5), 201, schemas)
+    report = checked(post(client, path + "/reports", {"note": "完成"}, version=6), 201, schemas)
+    assert report["report"]["sample_ids"] == ids
