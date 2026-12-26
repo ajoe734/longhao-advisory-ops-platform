@@ -788,11 +788,12 @@ class LegendflowDeliveryService:
             default_status=202, before_idempotency_check=check_and_burn_nonce, area="webhook",
         )
 
-    def _lookup(self, channel: str, key: str, known_reference: str | None) -> SendOutcome:
+    def _lookup(self, tenant: str, message_id: str, channel: str, key: str, known_reference: str | None) -> SendOutcome:
         result = self.channel_send.lookup(channel, key)
         if (not isinstance(result, SendOutcome) or result.outcome not in {"accepted", "rejected", "timeout", "unknown"}
                 or result.idempotency_key not in (None, key)
-                or (result.provider_message_id and not known_reference and not result.idempotency_key)):
+                or (result.provider_message_id and not known_reference and not result.idempotency_key)
+                or not self.send_journal.agrees(tenant, message_id, key, result)):
             # A restored row may have lost its provider reference. Do not bind
             # an unsolicited reference unless the provider echoes the request key.
             return SendOutcome("unknown", error_code="provider_lookup_mismatch")
@@ -841,9 +842,9 @@ class LegendflowDeliveryService:
         started_at = self._clock()
         try:
             outcome = None if snapshot is None else self._lookup(
-                snapshot.channel, snapshot.provider_idempotency_key, snapshot.provider_message_ref,
+                snapshot.tenant_id, snapshot.id, snapshot.channel, snapshot.provider_idempotency_key, snapshot.provider_message_ref,
             )
-        except TimeoutError:
+        except (TimeoutError, ConnectionError):
             # No provider evidence was received. Leave the version and
             # command key available for a retry against the same message.
             raise DependencyUnavailableError("provider lookup timed out", code="lookup_unavailable") from None
@@ -1300,7 +1301,7 @@ class LegendflowDeliveryService:
         # The DB intent alone may have disappeared in a restore. A repeated
         # generation can only reconcile, even if the restored row says queued.
         lookup_only = prep.lookup_only or not self.send_journal.claim(
-            tenant_id, job_id, prep.idempotency_key, prep.generation,
+            tenant_id, prep.message_id, prep.idempotency_key, prep.generation,
         )
 
         def record(state: StoreState, result: SendOutcome, started_at: datetime, finished_at: datetime,
@@ -1386,15 +1387,20 @@ class LegendflowDeliveryService:
                 scope=scope,
             )
             if not awaiting_lookup:
+                if outcome.result == "accepted":
+                    self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, reference)
                 return outcome
 
         lookup_started = self._clock()
         try:
-            lookup = self._lookup(prep.channel, prep.idempotency_key, reference)
+            lookup = self._lookup(tenant_id, prep.message_id, prep.channel, prep.idempotency_key, reference)
         except (DependencyUnavailableError, TimeoutError, ConnectionError):
             lookup = SendOutcome("unknown", error_code="provider_lookup_unavailable")
         lookup_finished = self._clock()
-        return self.repository.atomic(lambda state: record(state, lookup, lookup_started, lookup_finished), scope=scope)
+        outcome = self.repository.atomic(lambda state: record(state, lookup, lookup_started, lookup_finished), scope=scope)
+        if outcome.result == "accepted":
+            self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, lookup.provider_message_id or reference)
+        return outcome
 
     # ---- command transaction helpers -------------------------------------
 

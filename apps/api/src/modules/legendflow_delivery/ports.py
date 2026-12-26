@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
+import os
+from pathlib import Path
+import sqlite3
 from datetime import datetime
 from typing import Callable, Protocol
 
@@ -414,27 +418,46 @@ class SendJournal:
     """
 
     def __init__(self):
-        import os
-        from pathlib import Path
-
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         self.path = root / "longhao" / "delivery.sqlite3"
 
-    def claim(self, tenant: str, job: str, key: str, generation: int) -> bool:
-        import sqlite3
-        from contextlib import closing
-
+    @contextmanager
+    def _transaction(self):
         try:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.path)) as db, db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("CREATE TABLE IF NOT EXISTS dispatch (identity TEXT PRIMARY KEY, generation INTEGER NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS accepted (identity TEXT PRIMARY KEY, reference_hash TEXT)")
+                yield db
+        except (sqlite3.Error, OSError) as exc:
+            raise DependencyUnavailableError("send journal unavailable", code="send_journal_unavailable") from exc
+
+    def claim(self, tenant: str, message: str, key: str, generation: int) -> bool:
+        identity = canonical_hash([tenant, message, key])
+        try:
+            with self._transaction() as db:
                 row = db.execute(
-                    "INSERT INTO dispatch VALUES (?, ?) ON CONFLICT(identity) DO UPDATE "
-                    "SET generation=excluded.generation WHERE dispatch.generation < excluded.generation",
-                    (canonical_hash([tenant, job, key]), generation),
+                    "INSERT INTO dispatch SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM accepted WHERE identity=?) "
+                    "ON CONFLICT(identity) DO UPDATE SET generation=excluded.generation "
+                    "WHERE dispatch.generation < excluded.generation",
+                    (identity, generation, identity),
                 )
                 return row.rowcount == 1
-        except (sqlite3.Error, OSError):
-            # No proof of a new attempt. The original provider key is still safe to query.
+        except DependencyUnavailableError:
             return False
+
+    def confirm(self, tenant: str, message: str, key: str, reference: str | None) -> None:
+        # A confirmation is a veto only. Recovery always queries the provider.
+        with self._transaction() as db:
+            db.execute("INSERT OR IGNORE INTO accepted VALUES (?, ?)",
+                       (canonical_hash([tenant, message, key]), canonical_hash(reference) if reference else None))
+
+    def agrees(self, tenant: str, message: str, key: str, result: SendOutcome) -> bool:
+        with self._transaction() as db:
+            row = db.execute("SELECT reference_hash FROM accepted WHERE identity=?",
+                             (canonical_hash([tenant, message, key]),)).fetchone()
+        if row is None:
+            return True
+        return (result.outcome == "accepted"
+                and (row[0] is None or row[0] == canonical_hash(result.provider_message_id)))

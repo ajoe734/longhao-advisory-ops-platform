@@ -42,3 +42,26 @@ def test_restore_before_first_attempt(m09, reply, monkeypatch, tmp_path):
         m09["clock"].advance(60)
         assert DispatchWorker(service).run_once("retry", TENANT).unknown == 1
     port.send.assert_called_once()
+
+
+def test_restore_contradictory_rejection_cannot_unlock_send(m09, operator):
+    """Even a key echo cannot repudiate an acceptance under a different reference."""
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    backup = service.repository.snapshot()
+    row, = backup.deliveries.values()
+    port.send = Mock(wraps=port.send)
+    worker = DispatchWorker(service)
+    assert worker.run_once("first", TENANT).accepted == 1
+    service.repository.replace_for_test(backup)
+    port.lookup = Mock(return_value=SendOutcome("rejected", "foreign", idempotency_key=row.provider_idempotency_key))
+    assert worker.run_once("restore", TENANT).unknown == 1
+    current, = service.repository.snapshot().deliveries.values()
+    result = service.reconcile_delivery(operator, row.id, {"reason_code": "verify"},
+                                        expected_version=current.version, idempotency_key="recheck-recovery")
+    assert result.data["state"] == "unknown" and result.data["provider_message_ref"] is None
+    m09["clock"].advance(60)
+    assert worker.run_once("retry", TENANT).unknown == 1
+    port.send.assert_called_once()
