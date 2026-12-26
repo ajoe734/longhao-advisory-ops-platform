@@ -65,13 +65,13 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 `service.mjs::serviceFlow` 在 S14.2 探針之後執行，只跑 1440×900。寫入由畫面操作送出，落在另外三個合成 App（`run.py::ServiceFlow`），不影響 S14.2 的唯讀核對。唯一例外是 `case-conflict` 的另一分頁儲存，由頁面內的請求送出。
 
-收據規則 `receipt.py::service_flow` 逐張核對 25 張畫面的文字、不得出現的文字、停用的按鈕、入口、角色、版面溢出、表單欄位重疊與截圖雜湊；再核對 12 筆寫入，以及模組儲存庫的最終結果。
+收據規則 `receipt.py::service_flow` 逐張核對 26 張畫面的文字、不得出現的文字、停用的按鈕、入口、角色、版面溢出、表單欄位重疊與截圖雜湊；再核對 13 筆寫入，以及模組儲存庫的最終結果。
 
 | 範圍 | 畫面 |
 | --- | --- |
 | S14.1 | `schedule-full`、`-outage`、`-denied`、`-empty`、`-due`、`-unknown`、`-booked`、`-unanswered`、`-moved` |
 | S14.2 | `case-unknown`、`-progress`、`-load-failed`、`-waiting`、`-conflict`、`-withdrawn`、`-restricted` |
-| S14.3 | `close-refund`、`-time`、`-ready`、`-unknown`、`closed`、`reopened`、`close-silent`、`cost-estimated` |
+| S14.3 | `close-refund`、`-time`、`time-corrected`、`close-ready`、`-unknown`、`closed`、`reopened`、`close-silent`、`cost-estimated` |
 | UC-14-E | `activity` |
 
 | 要求 | 證明方式 |
@@ -82,10 +82,11 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 | 版本衝突 | 另一分頁先儲存後，舊分頁得到 412，內容未寫入 |
 | 結案結果未知 | 查詢後顯示已結案，舊操作不再提供，處置只有一筆 |
 | 改期與未回覆 | 原到期日不變，完成次數仍為 0 |
-| 工時校正 | 保留來源 18 分鐘、校正 15 分鐘與理由 |
+| 登錄時校正工時 | 保留來源 18 分鐘、登錄 15 分鐘與理由 |
+| 事後校正工時 | 原執行人再校正為 14 分鐘，15 分鐘的原紀錄保留並標為已取代；主管查看顧問的履約時沒有校正表單 |
 | 活動與銷售分開 | 不同意聯絡者完成活動後，商機資料不變 |
 
-負例：`test_reject_flow_screen` 25 例，逐一移除每個必要文字、加入禁止文字、啟用應停用的按鈕；`test_reject_flow_evidence` 31 例，涵蓋缺件、角色、案件、截圖、重送、衝突與最終結果。
+負例：`test_reject_flow_screen` 26 例，逐一移除每個必要文字、加入禁止文字、啟用應停用的按鈕；`test_reject_flow_evidence` 33 例，涵蓋缺件、角色、案件、截圖、重送、衝突與最終結果。
 
 這條流程找出並修正的缺陷：
 
@@ -95,6 +96,32 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 | 帶入來源工時，或選擇核准紀錄 | `service/styles.css`；`service.mjs::observe` | 選單過寬，蓋住「實際時間」與「通路」，文字無法閱讀 → 欄位不超出自己的格子（`a09c9185`） | 舊版以 run 51971790886 的 `service-close-time-1440.png` 為證；新版由流程的 `covered` 檢查，須真實瀏覽器 |
 | 查看首次回應期限、履約、通知與回執時間 | `ServiceFulfillmentWorkbench.tsx`、`CaseDetail.tsx` | 顯示 UTC 原字串，易誤讀 8 小時 → 臺北時間（`a09c9185`） | S14.2 標頭由 `receipt.py::taipei_time` 獨立計算比對；流程 `close-ready` |
 | 收據中重送使用新的金鑰 | `receipt.py::service_flow` | `KeyError` 中斷 → 以 `wrong service flow replay` 拒絕（`af5a8695`） | `test_reject_flow_evidence[new_key]` |
+
+## `20ad7a9e` 退修的修復
+
+審查來源：Antigravity 對 `20ad7a9ef4d74d6cf2a33a422f720287b94531d7` 的退修。「舊版」指該 SHA 的產品碼配上本次新增的測試。
+
+| 觸發情境 | 位置 | 舊版 → 修正後 | 測試 |
+| --- | --- | --- | --- |
+| F1：執行人事後要校正工時 | `service.py::_fulfillment_actions`、`fulfillment.py::to_api`、`build_contracts.py`（`ServiceFulfillment`）、`ServiceFulfillmentWorkbench.tsx` | 畫面看案件層權限，伺服器從不提供，表單永遠不出現 → 每筆履約各自帶 `allowed_actions`，只有原執行人可校正自己尚未被取代的紀錄 | C `only_the_performer…`（兩名承辦、主管、403 負例、舊分頁）；U「a corrected entry…」「work by two people…」；流程 `time-corrected`、`cost-estimated` |
+| F1：校正結果未知後重送 | `ServiceFulfillmentWorkbench.tsx::replayBlock` | 看案件層權限 → 核對目標履約列；該列不在或已無權限就不得重送 | U「a correction with an unknown result…」三例 |
+| F2：先記行政工時，後補連契約 | `costs.py::CostEvidence.query`、`ServiceCostEvidence.tsx::hasCostEvidence` | 成本永久回 409 → 行政工時可沒有契約；指向其他契約，或使用契約服務卻沒有契約，仍拒絕 | C `work_recorded_before…[billing]`；`test_ux5_service_costs.py::test_administrative_work_may_predate…`、`…revision_read_before…`；U「administrative time recorded before…」 |
+| 註記：已有他案併入的案件再併入更早案件 | `case_context.py::link_original_case` | 最早的原案漏列第一次併入的案件 → 已併入的案件一起改指最早原案，各案留下併案紀錄 | C `joining_a_case_that_others_joined…`；P `continuity`（需 PostgreSQL） |
+
+修復時一併處理的同類問題：
+
+- 先記行政工時，再把案件改列專業提問。後端可算出成本，畫面卻因案件已在顧問佇列而拒絕顯示。已移除該條件，測試為 C `work_recorded_before…[research_question]` 與 U 同一例。
+- 校正送出後，已送出的內容仍被當成未送出的草稿保留。現在會清除，測試為 U「a correction with an unknown result…」第一例。
+
+舊版實際結果：後端 6 例、畫面 6 例全部失敗；修正後全部通過。
+
+### 履約回應新增欄位對既有測試的影響
+
+履約列現在依讀取者帶不同的 `allowed_actions`，因此「執行人的寫入回應等於他人讀到的清單」不再成立。這類斷言改為他人讀到的 `allowed_actions` 必須是空清單，其餘欄位仍須完全相同：`test_ux5_annual_review.py` 1 處、`test_ux5_service_subflow_behavior.py` 4 處、`qa/test_ux_v4_service.py` 1 處（第 207 行）。
+
+### 年度測試檔的交接
+
+`test_ux5_crm_annual_lifecycle.py` 可單檔交接給 UX5-OPPORTUNITY。本分支沒有修改過它，內容與 dev `cee8d164` 相同，也沒有其他本卡工作樹在改它。其他測試只引用它的 `diagnostic` fixture，請保留該名稱：`test_ux5_case_continuity.py`、`test_ux5_service_subflow_behavior.py`、`qa/test_ux_v5_service.py`，以及分析模組的 `test_ux5_analytics_subflow_behavior.py`。
 
 ## Hosted 結果
 

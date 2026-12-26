@@ -569,7 +569,7 @@ def test_composed_m13_without_sales_inputs_and_zero_sales_effects(monkeypatch):
         for _ in range(2):
             work = s.call("analyst-signer", "POST", url, completion(slot), etag=schedule.headers["ETag"],
                           headers={"Idempotency-Key": "work-command"})
-        assert s.call("service-agent", "GET", url).body["items"] == [work.body]
+        assert s.call("service-agent", "GET", url).body["items"] == [{**work.body, "allowed_actions": []}]
         finished = controller.handle("get_annual_review", agent, path=path)
         assert finished.body["status"] == "completed"
         replay = controller.handle(operation, caller, body=body, headers=headers)

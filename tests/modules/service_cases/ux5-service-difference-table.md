@@ -13,9 +13,9 @@
 | A-1 義務產生一次工作 | 已符合 | 沿用 | B `a_n01` |
 | A-2 安排合格顧問與時段 | 缺（G2 無路由、無時段來源） | 履約日程、可約時段、安排與改期；同一顧問同時段不得重複約定 | C `schedule_shows…`、`annual_booking…`、`one_adviser…`；Q；U |
 | A-3 進行約定服務 | 已符合 | 沿用 | B `a_n01` |
-| A-4 確認對客摘要與實際投入 | 需修改 | 工時由通話或會議紀錄帶入，校正需理由並保留原值 | C `time_comes_from…`；U |
+| A-4 確認對客摘要與實際投入 | 需修改 | 工時由通話或會議紀錄帶入，校正需理由並保留原值；事後只有原執行人可校正自己的紀錄 | C `time_comes_from…`、`only_the_performer…`；U |
 | A-5 更新義務完成與成本 | 需修改（G1 成本 404） | 成本路由與主管權限；校正後不重複計入 | C `time_comes_from…`；Q |
-| B-1 收件並連會員契約 | 需修改（G8） | 提示可能同案，由客服確認後關聯 | C `second_report…`；U |
+| B-1 收件並連會員契約 | 需修改（G8） | 提示可能同案，由客服確認後關聯；多次併案都歸到最早原案 | C `second_report…`、`joining_a_case…`；U |
 | B-2 判斷專業需求與權益 | 需修改 | 可改分類；跨專業或申訴需重新指派合格承辦；未連契約時先說明服務邊界 | C `reclassifying…`、`changing_the_category…`；U |
 | B-3 查看引用報告 | 需修改（G5、G6） | 顯示有效、撤回、更正、過期，並保留客戶當時版本 | C `correction_keeps…`、`withdrawn_research…` |
 | B-4 準備適當回覆 | 需修改（G7、G17） | 指派顧問可引用正式研究撰寫；新建議送研究，發布前擋結案 | C `adviser_answers…`、`new_advice…`；U |
@@ -24,7 +24,7 @@
 | C-2 查可見的實際狀態 | 需修改（G9、G14） | 同頁顯示契約、款項、退款、交付；讀不到與沒有分開 | C `contract_end…`；U |
 | C-3 轉交權責子任務 | 需修改（G4） | 保存並顯示交接與改派理由，客服保留主責 | C `reasons_for…` |
 | C-4 處理原筆結果 | 需修改（G12） | 付款查詢只等原付款，不再誤等退款 | C `payment_inquiry…`、`customer_refund…` |
-| C-5 確認處置與子任務 | 需修改（G10） | 行政客服工時計入本案，不扣契約服務 | C `administrative_work…` |
+| C-5 確認處置與子任務 | 需修改（G10） | 行政客服工時計入本案，不扣契約服務；記工時後才補連契約也照常計入 | C `administrative_work…`、`work_recorded_before…` |
 | D-1 保存原陳述與請求 | 需修改（G9） | 原話唯讀顯示 | C `original_words…`；U |
 | D-2 分級並指派獨立處理者 | 已符合 | 沿用；改為申訴時清除原承辦 | B `d_e02`；C `reclassifying…` |
 | D-3 收集原契約、研究、交付證據 | 需修改（G5、G14、G19） | 見 B-3、C-1、C-2；受限事項只顯示中性狀態 | C `restricted_review…`；U |
@@ -74,7 +74,7 @@
 | S14.2 對話載入失敗 | 已符合 | 沿用；脈絡缺漏時不提供操作 | U |
 | S14.3 可結案 | 已符合 | 沿用 | `ux5-closure-evidence.test.mjs` |
 | S14.3 仍待退款／技術結果 | 需修改 | 另加付款、研究、退回補正 | U |
-| S14.3 工時異常 | 需修改 | 帶入來源、校正需理由、保留原值 | C `time_comes_from…`；U |
+| S14.3 工時異常 | 需修改 | 帶入來源、校正需理由、保留原值；校正表單逐筆依執行人提供 | C `time_comes_from…`、`only_the_performer…`；U |
 | S14.3 客戶無回覆 | 已符合 | 沿用 | `test_ux5_closure_evidence.py` |
 | S14.3 同問題重開 | 已符合 | 沿用；併入原案者回原案處理 | C `second_report…` |
 
