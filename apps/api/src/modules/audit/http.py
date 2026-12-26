@@ -250,16 +250,13 @@ def register(runtime) -> None:
             refused = Command(f"m14.{CREATE}", PLAN, plan_id, 0, "", {}, correlation)
             await run_in_threadpool(audit.bus.store.record_denial, refused, principal, "AUDIT_LEAD_REQUIRED")
             raise PlatformError(403, "AUDIT_LEAD_REQUIRED")
-        if prior["state"] not in {"fieldwork", "evidence_ready", "reported"}:
-            raise PlatformError(409, "AUDIT_STATE_CONFLICT")
-        if _expected_version(request) != prior["version"]:
-            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        prior_version = _expected_version(request)
         key = _idempotency_key(request)
         patch = await _request_body(request, "AuditPlanAmendmentRequest")
         merged = {
             **{k: prior[k] for k in ("kind", "title", "objective", "period_start", "period_end", "scopes", "reviewer_id")},
             **patch,
-            "supersedes_plan_id": str(plan_id),
+            "supersedes_plan_id": str(plan_id), "_prior_version": prior_version,
         }
         new_plan_id = uuid5(_NAMESPACE, f"{principal.tenant_id}:{principal.actor_id}:amend:{plan_id}:{key}")
         command = Command(f"m14.{CREATE}", PLAN, new_plan_id, 0, key, merged, correlation)

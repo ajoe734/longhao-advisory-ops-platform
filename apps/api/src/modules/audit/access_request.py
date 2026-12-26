@@ -2,7 +2,7 @@
 
 An uncleared plan lead may request limited-purpose access to restricted AML
 evidence inside a fieldwork plan. Only a human with compliance_supervisor who
-is neither the applicant nor the plan lead may approve or reject it.
+is neither the applicant nor a plan beneficiary may approve or reject it.
 Pending or rejected requests never disclose restricted evidence.
 """
 from __future__ import annotations
@@ -110,10 +110,10 @@ def decide(plan: dict, body: dict, *, actor: Principal) -> dict:
         or not (APPROVER <= actor.roles)
         or str(actor.tenant_id) != plan["tenant_id"]
         or str(actor.actor_id) == row["applicant_id"]
-        or str(actor.actor_id) == plan["lead_id"]
+        or str(actor.actor_id) in (plan["lead_id"], plan["reviewer_id"])
     ):
         raise PlatformError(403, "AUDIT_ACCESS_APPROVER_REQUIRED")
-    if plan["state"] != "fieldwork":
+    if plan["state"] not in {"fieldwork", "evidence_ready"}:
         raise PlatformError(409, "AUDIT_STATE_CONFLICT")
     if row["state"] != "pending" or row["decision"] is not None:
         raise PlatformError(409, "AUDIT_ACCESS_REQUEST_DECIDED")

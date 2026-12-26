@@ -18,7 +18,6 @@ RESPOND_WORKPAPER = "respond_audit_workpaper"
 # Exact change name for core.audit_event; the published plan_changed event enum stays coarser.
 WORKPAPER_RESPONDED = "workpaper_response"
 EVIDENCE_STATUSES = ("supplemental_explanation", "original_not_found")
-_WORKPAPER_FIELDS = ("id", "title", "procedure", "conclusion", "sample_ids", "created_by", "created_at")
 
 _REQUEST = Draft202012Validator({
     "type": "object",
@@ -57,7 +56,7 @@ def add(workpaper: dict, body: dict, *, identifier: str, actor_id: str, responsi
         "at": wire_time(),
         "explanation": body["explanation"],
         "evidence_status": body["evidence_status"],
-        "workpaper_sha256": digest({key: workpaper[key] for key in _WORKPAPER_FIELDS}),
+        "workpaper_sha256": digest({key: value for key, value in workpaper.items() if key != "responses"}),
     }
     workpaper.setdefault("responses", []).append({**row, "sha256": digest(row)})
 

@@ -331,6 +331,15 @@ class AuditService:
     def _create(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         if state is not None:
             raise PlatformError(409, "AUDIT_PLAN_EXISTS")
+        # The bus returns committed receipts before invoking this handler.
+        if "_prior_version" in cmd.payload:
+            payload = dict(cmd.payload)
+            expected = payload.pop("_prior_version")
+            prior = self._record(actor, UUID(payload["supersedes_plan_id"]))
+            self._lead(prior, actor, {"fieldwork", "evidence_ready", "reported"})
+            if expected != prior["version"]:
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+            cmd = replace(cmd, payload=payload)
         _validate_request(cmd, "AuditPlanRequest")
         body = self._normalize_plan_body(cmd.payload, actor)
         at = wire_time()
@@ -409,7 +418,7 @@ class AuditService:
         return self._complete(record, cmd, actor, "sample", focus_id=entry_data["id"], change=POPULATION_GAP_RECORDED)
 
     def _request_access(self, record, cmd: Command, actor: Principal) -> HandlerResult:
-        self._lead(record, actor, {"fieldwork"})
+        self._lead(record, actor, {"fieldwork", "evidence_ready"})
         body = access_request.request_body(cmd.payload)
         entry = access_request.add(record, body, identifier=_new_id(cmd), applicant_id=str(actor.actor_id))
         done = self._complete(record, cmd, actor, "approve", focus_id=entry["id"], change=ACCESS_REQUESTED)
