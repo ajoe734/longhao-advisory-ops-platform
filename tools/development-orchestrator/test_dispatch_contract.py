@@ -15,6 +15,49 @@ from control_plane.domain.task_records import task_is_dispatch_eligible_for_agen
 from control_plane.domain.worker_lifecycle import worker_reported_outcome
 from control_plane.usecases.task_board_commands import TaskBoardCommandExecutor, TaskBoardCommandRuntime
 from control_plane.runtime import supervisor_runtime as runtime
+from control_plane.tests.test_task_board_commands import FailedEvidenceBoard
+
+
+class FailedEvidenceContractTests(FailedEvidenceBoard, unittest.TestCase):
+    def test_ordinary_product_failure_and_same_sha_ci_recovery_use_normal_lifecycle(self):
+        board = self.board()
+        board["tasks"][0].pop("development_for")
+        self.path.write_text(json.dumps(board))
+        self.request(reject=True)
+        self.assertEqual(self.decision().target_agent, "Codex")
+        success = {**self.ci, "CANDIDATE_CI_STATUS": "success"}
+        self.call("reconcile-candidate", actor="Supervisor", **success)
+        self.assertEqual(self.task()["status"], "review")
+        self.assertEqual(self.decision().target_agent, "Codex2")
+        self.call("approve", "Wrong version", actor="Codex2", REVIEWED_SHA=self.product, reject=True)
+        self.call("approve", "Independent check", actor="Codex2", REVIEWED_SHA=self.sha)
+        self.assertEqual(self.task()["status"], "integrating")
+        self.call("reconcile-candidate", actor="Supervisor", **{**success, "MERGE_SHA": self.sha})
+        self.assertEqual(self.task()["status"], "acceptance")
+        self.assertEqual(self.task()["reviewed_sha"], self.sha)
+        self.assertNotIn("acceptance_evidence", self.task())
+
+    def test_pending_request_rejects_old_event_and_foreign_decisions(self):
+        old = runtime.build_dispatch_event(self.task(), "Codex", self.decision().reason.value, {})
+        self.request()
+        task = self.task()
+        self.assertTrue(runtime.stale_dispatch_skip_message(self.config, old, {"TOOL": task}))
+        request_id = task["acceptance_review_request"]["request_id"]
+        env = dict(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), ORCH_RUN_ID="review",
+                   ORCH_DISPATCH_ROLE="reviewer", ORCH_DISPATCH_AGENT="Codex2", ORCH_DISPATCH_TASK_ID="TOOL",
+                   ORCH_DISPATCH_CANDIDATE_SHA=self.sha, ORCH_DISPATCH_CANDIDATE_GENERATION=task["candidate_generation"])
+        for change in ({"ORCH_DISPATCH_CANDIDATE_GENERATION": "old"}, {"ORCH_DISPATCH_ROLE": "owner"},
+                       {"ORCH_DISPATCH_CANDIDATE_SHA": self.product}, {"ORCH_DISPATCH_TASK_ID": "PRODUCT"}):
+            self.call("decline-acceptance-review", request_id, "stale", actor="Codex2", reject=True,
+                      **{**env, **change})
+        self.call("decline-acceptance-review", "stale", "wrong request", actor="Codex2", reject=True, **env)
+        self.call("decline-acceptance-review", request_id, "self", actor="Codex", reject=True, **env)
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "MERGE_SHA": self.sha})
+        self.assertEqual(self.task(), task)
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.call("decline-acceptance-review", request_id, "stale", actor="Codex2", reject=True, **env)
+        self.assertNotIn("reviewed_sha", self.task())
+        self.assertEqual(self.task()["status"], "review")
 
 
 class DispatchContractTests(unittest.TestCase):
