@@ -1552,3 +1552,14 @@ JS
 ```
 
 </details>
+
+### 11.26 同步 dev 與契約型別
+
+於 `721ef69b1938cef8054ed1692aa15841e862a630` 執行 §11.23 的 G–K，全部退出 0。申辦與目錄 QA 48 passed，M02 55 passed，管理端建置通過，JSDOM 98 passed、0 skipped。TestClient 提示 httpx 棄用，Vite 提示 chunk 大於 500 kB。公開檔檢查在乾淨副本通過 2439 檔。原工作樹的未追蹤相依連結未加入提交。
+
+本分支單獨通過產生器核對。但 §11.23 L 換成 `git merge-tree --write-tree 721ef69b cee8d164` 得到樹 `bc167027a68b3a48505bb82bfdcb753ad6ef5bdb`，Git 沒有標衝突，產生器核對卻退出 1。API 的 YAML 別名已重排，`contract_version` 指向摘要字串，`request_sha256` 指向分析查詢參數。前輪 CI 已結束，未鎖候選。在原分支合併 `origin/dev@cee8d164daae97ce22281425637b6d55ffc498a4` 並執行 `python3 api/build_contracts.py`，相對自動合併僅重建兩個別名。提交 `4843bb2b848dd17ac639f3b8183a21c9f0f8a65c` 恢復正整數版本與 64 位小寫十六進位摘要，保留上游其他操作與結構。
+
+- §11.23 H、I 與 §11.24 A 的語法檢查及 C 在同步後皆退出 0。M02 55 passed，建置通過，DOM 98 passed、0 skipped，C 1 passed、20 deselected，包含用同步後的 OpenAPI 驗證實際回應。未把同步前的 48 項當成同步後重跑。
+- `python3 scripts/check_contract_generator_parity.py`、`python3 scripts/validate_docs.py` 退出 0，追蹤 281 個 API 操作、241 個驗收案例。兩項可選查詢 header 和可選回執連同 §11.21 的開通事件識別在本 PR 提請 API steward 核對。沒有新增事件、RBAC、fixtures 或正式 migration。
+- §10.11 四檔不在本卡寫入範圍，同步時未從 dev 收到修復。MATCH #613 仍可單取 `9b87d1d0` 的申辦測試檔，與本版同一 blob `55737aaea88b83d33263c21ade99c58cddc748d7`。保留 §11.14、§11.18–19 的相容處理。完整託管執行與同版證據見 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607)。
+- 同版執行 §11.23 J 的契約、SQL、載入指令及 `git diff --check origin/dev...HEAD` 均退出 0。529 schemas、74 事件、513 正例、533 反例，正式 SQL 14 檔 2819 句語法通過，合成環境 14 模組均可載入。
