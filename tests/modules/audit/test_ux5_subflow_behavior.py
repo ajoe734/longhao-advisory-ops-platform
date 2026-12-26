@@ -67,6 +67,10 @@ class SubflowSyntheticAuth(ExtendedSyntheticAuth):
     """Add an owner principal who also holds internal_auditor to test SoD boundaries."""
 
     def authenticate(self, request):
+        if request.headers.get("authorization") == "Bearer synthetic-beneficiary":
+            reviewer = PERSONAS_BY_KEY[REVIEWER].principal()
+            return Principal(reviewer.actor_id, reviewer.tenant_id, "beneficiary",
+                             reviewer.roles | {"compliance_supervisor"})
         if request.headers.get("authorization") == f"Bearer synthetic-{OWNER_AUDITOR}":
             owner = PERSONAS_BY_KEY[OWNER].principal()
             return Principal(
@@ -1196,12 +1200,20 @@ def test_gap_g4_a_e02_plan_change_creates_linked_new_version_with_resource_impac
     commit(client, runtime, f"{path}/approval", {"note": "核定原年度計畫"}, REVIEWER, version=1, expected_version=2)
 
     impact = {"resource_impact": "需增加 16 小時內稽工時"}
-    changed = post(client, f"{path}/amendments", {"objective": "新增緊急查核範圍", **impact}, LEAD, version=2)
+    key = str(uuid4())
+    changed = post(client, f"{path}/amendments", {"objective": "新增緊急查核範圍", **impact}, LEAD, version=2, key=key)
     linked = met(changed, 201, UNPUBLISHED)
     assert linked["supersedes_plan_id"] == plan["id"] and linked["resource_impact"] == impact["resource_impact"]
     assert linked["id"] != plan["id"] and linked["state"] == "draft"
     # Original plan remains intact and unchanged at version 2.
     assert get(client, path, LEAD).json()["version"] == 2
+
+    lock_selected(client, runtime, path, 2)
+    replay = post(client, f"{path}/amendments", {"objective": "新增緊急查核範圍", **impact}, LEAD, version=2, key=key)
+    assert replay.status_code == 201 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == linked
+    refuse(client, runtime, lambda: post(client, f"{path}/amendments", impact, LEAD, version=2),
+           412, "STALE_AGGREGATE_VERSION")
 
 
 def test_gap_g5a_b_n01_responsible_unit_can_explain_without_rewriting_the_original(platform, schemas):
@@ -1471,3 +1483,17 @@ def test_gap_g12_a_n01_composed_m14_declares_the_population(platform):
     denied(sampled, 409, "AUDIT_POPULATION_OUTCOME_GAP")
     assert "failed" in sampled.text
     assert get(client, path, LEAD).json()["samples"] == []
+
+def test_access_beneficiary_cannot_decide(platform):
+    client, runtime = platform
+    plan, _ = commit(client, runtime, "/plans", plan_body(client, source_event(client)), LEAD, status=201)
+    path = f"/plans/{plan['id']}"
+    commit(client, runtime, f"{path}/approval", {"note": "核定"}, REVIEWER, version=1)
+    requested = post(client, f"{path}/access-requests",
+                     {"purpose": "internal_audit", "scope": "restricted_aml", "reason": "查核"},
+                     LEAD, version=2).json()
+    decision = f"{path}/access-requests/{requested['access_requests'][0]['id']}/decision"
+    body = {"decision": "approve", "note": "核准"}
+    refuse(client, runtime, lambda: post(client, decision, body, "beneficiary", version=3),
+           403, "AUDIT_ACCESS_APPROVER_REQUIRED", denied_audits=1)
+    assert post(client, decision, body, "dual-auditor", version=3).status_code == 200

@@ -80,7 +80,8 @@ def case(platform, schemas):  # noqa: F811
                 200, schemas, "AuditPlanDetail")
     paper = checked(post(client, f"{plan_path}/workpapers", {
         "title": "控制時序底稿", "procedure": "核對當時核准原件", "conclusion": "查有證據缺口，需管理單位說明",
-        "sample_ids": [sample_id],
+        "sample_ids": [sample_id], "limitations": "缺原件", "control_precedence_verified": False,
+        "missing_evidence": [{"kind": "signature", "status": "not_found"}],
     }, LEAD, version=4), 201, schemas, "AuditPlanDetail")
     workpaper_id = paper["workpapers"][0]["id"]
     found = checked(post(client, f"{plan_path}/findings", {
@@ -135,6 +136,9 @@ def test_owner_appends_explanations_without_rewriting_original_evidence_or_concl
     assert row1["responsible_unit"] == "finance"
     assert row1["explanation"] == EXPLANATION
     assert row1["evidence_status"] == "supplemental_explanation"
+    from modules.audit.population import digest
+    paper = case["published"]["workpapers"][0]
+    assert row1["workpaper_sha256"] == digest({k: v for k, v in paper.items() if k != "responses"})
     assert len(row1["workpaper_sha256"]) == 64 and len(row1["sha256"]) == 64
 
     second = responses_of(
