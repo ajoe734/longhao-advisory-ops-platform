@@ -530,3 +530,67 @@ def test_g2_failed_signup_attempt_does_not_block_renewal(s, monkeypatch, automat
     payment_result(s, intent, "failed")
     failed, = generate(s, "S05").body["decisions"]
     assert (failed["reason"], failed["handler"], failed["renewal"]["payment_id"]) == ("payment_obstacle", "finance", intent["id"])
+
+
+def test_g3_approve_same_contract_extension_after_intervention(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    cid, customer = member["contract_id"], member["customer_id"]
+    contract, items = originals(s, member)
+
+    def advance(moment):
+        s.now = moment
+        for module in ("M02", "M10", "M14"):
+            monkeypatch.setattr(s.service(module, "service"), "_clock", lambda: moment)
+        monkeypatch.setattr("modules.subscriptions.service.utc_now", lambda: moment)
+
+    # The synthetic upstream clearance must still be valid when the second term starts.
+    key = (s.world.tenant_id, member["application_id"])
+    clearance = s.service("M02", "service").clearance.current(*key)
+    s.service("M02", "gates").set_clearance(*key, replace(clearance, expires_at=ends_at(items) + timedelta(days=30)))
+    advance(ends_at(items) - timedelta(days=20))
+    signal, = native(s, "S05", customer)
+    feed(s, monkeypatch, signal)
+    row, = generate(s, "S05").body["decisions"]
+    seller, path, current = opened(s, row)
+    current = confirm_need(s, seller, path, current.etag)
+    current = call(s, seller, "POST", path, {"action": "recommend"}, current.etag)
+    opp = path.removesuffix("/source-case")
+    activity = call(s, seller, "POST", opp + "/activities", {
+        "activity_type": "meeting", "occurred_at": iso(s.now), "activity_evidence_asset_id": s.asset("CRM meeting").asset_id,
+        "customer_response_evidence_id": s.asset("CRM reply").asset_id, "needs_summary": "合成續約需求",
+        "next_action": "客戶自行續約", "next_action_due_at": iso(s.now + timedelta(days=1)), "outcome": "proposal_requested",
+    }, current.etag)
+
+    advance(s.now + timedelta(hours=1))
+    repo = s.world.modules["M02"].repository
+    state = repo.snapshot()
+    original = state.contract_services[s.world.tenant_id, member["contract_service_id"]]
+    etag = call(s, "contract-operator", "GET", f"/contracts/{cid}").etag
+    call(s, "member-a", "POST", f"/contracts/{cid}/amendments", {
+        "amendment_type": "renewal", "new_package_version_id": state.contracts[s.world.tenant_id, cid].package_version_id,
+        "service_selections": [original.features_snapshot], "effective_at": iso(original.ends_at),
+    }, etag, expect=(201,))
+    period, = [x for x in repo.snapshot().contract_services.values() if x.predecessor_service_id == original.id]
+    line, = contract["services"]
+    invoice = renewal_invoice(s, member, {"services": [dict(line, contract_service_id=period.id)]})
+    intent = payment_intent(s, member, invoice)
+    s.call("payment-adapter", "POST", "/webhooks/payments", {
+        "event_id": str(uuid4()), "provider_transaction_ref": f"paid-{intent['id']}",
+        "payment_intent_id": intent["id"], "status": "paid", "amount": {"amount": "24000.00", "currency": "TWD"},
+        "provider_occurred_at": iso(s.now), "evidence_asset_id": s.asset("合成續約付款").asset_id,
+    }, headers=s.webhook_headers("payment-provider-01"))
+    s.world.tick()
+    advance(period.starts_at + timedelta(hours=1))
+    s.world.tick()
+    second, = [e for e in repo.snapshot().entitlements.values() if e.contract_service_id == period.id]
+    assert (second.status, second.payment_condition_ref) == ("active", intent["id"])
+    ids = [activity.body["id"]]
+    claim = call(s, seller, "POST", opp + "/conversion-claims", {
+        "application_id": member["application_id"], "contract_id": period.id, "finance_transaction_ref": intent["id"],
+        "sales_activity_ids": ids, "conversion_type": "renewal", "claimed_salesperson_id": s.actor(seller),
+        "reason_code": "synthetic_converted",
+    }, call(s, seller, "GET", path).etag)
+    call(s, SUPERVISOR, "POST", f"/crm/conversions/{claim.body['id']}/decision", {
+        "decision": "approve", "reason_code": "verified", "approved_salesperson_id": s.actor(seller),
+        "qualifying_activity_ids": ids, "causality_evidence_asset_id": s.asset("合成因果").asset_id,
+    }, claim.etag)
