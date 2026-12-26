@@ -2618,17 +2618,20 @@ def test_uc04_d_scheduled_cutoff_applies_before_the_worker_runs(harness, monkeyp
     progress = h.call("member-a", "GET", f"{SUB_APPS}/{member['application_id']}").body
     detail = h.call("contract-operator", "GET", path).body
     listed, = h.call("member-a", "GET", rights).body["items"]
-    assert (progress["contract_state"], progress["entitlement"]["state"], detail["state"],
-            detail["services"][0]["status"], listed["state"], availability(row, owner, h.now)) == (
-                "terminated", "revoked", "terminated", "revoked", "revoked", "entitlement_not_active")
+    assert progress["contract_state"] == detail["state"] == "terminated"
+    assert progress["entitlement"]["state"] == detail["services"][0]["status"] == listed["state"] == "revoked"
+    assert availability(row, owner, h.now) == "entitlement_not_active"
     assert detail["terminated_at"] == wire_time(end)
     assert progress["refund"] is None and progress["legendflow"]["state"] == "stopped"
     assert not h.call("contract-operator", "GET", rights + "?state=active&as_of=" + before["as_of"]).body["items"]
+    refused = h.call("contract-supervisor", "POST", f"/entitlements/{row.id}/suspension", {
+        "reason_code": "legal_hold", "evidence_ref": h.asset("synthetic suspension").asset_id,
+    }, etag=f'"{row.version}"', expect=(409,))
+    assert refused.body["code"] == "entitlement_terminal"
     # Reading the deadline doesn't land the worker's durable termination or issue a grant.
     assert h.m02_state().contracts[tenant, contract].status == "effective"
     assert h.m02_state().outbox == scheduled.outbox
-    changes = [e for k, e in scheduled.outbox.items() if k not in original.outbox and e.event_type == "entitlement.changed"]
-    change, = changes
+    change, = [e for k, e in scheduled.outbox.items() if k not in original.outbox and e.event_type == "entitlement.changed"]
     assert (change.payload["state"], change.payload["valid_until"]) == ("active", wire_time(end))
     assert scheduled.entitlement_decisions[tenant, change.payload["decision_id"]].decision == "keep"
     h.world.tick()

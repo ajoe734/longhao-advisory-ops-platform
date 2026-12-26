@@ -1137,6 +1137,7 @@ class ContractsEntitlementsService:
         if state_filter and state_filter not in {"locked", "eligible", "active", "suspended", "expired", "revoked"}:
             raise ValidationError("state filter is not supported", field_name="state")
         correlation_id = self._correlation(correlation_id)
+
         def query(state: StoreState) -> ServiceResponse:
             now = self._clock()
             snapshot_at = as_of or now
@@ -1316,12 +1317,11 @@ class ContractsEntitlementsService:
         def mutate(state: StoreState) -> _Outcome:
             entitlement = self._stored_entitlement(state, context.tenant_id, entitlement_id)
             self._cas(entitlement.version, expected_version)
-            if self._stored_contract(state, context.tenant_id, entitlement.contract_id).termination_due(now):
+            if (entitlement.status in {"expired", "revoked"}
+                    or self._stored_contract(state, context.tenant_id, entitlement.contract_id).termination_due(self._clock())):
                 raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             if entitlement.status == "suspended":
                 return _Outcome(entitlement.to_api(self._entitlement_actions(entitlement, context)), 200, "entitlement", entitlement.id, entitlement.version)
-            if entitlement.status in {"expired", "revoked"}:
-                raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             entitlement.status = "suspended"
             entitlement.restriction_codes = sorted(set(entitlement.restriction_codes) | {reason_code})
             entitlement.version += 1
