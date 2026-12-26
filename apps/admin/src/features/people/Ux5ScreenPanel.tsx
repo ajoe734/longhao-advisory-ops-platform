@@ -3,7 +3,7 @@ import { StatePanel } from "../../shell/states";
 import type { ChangeKind, StaffView, Work } from "./api";
 import {
   deriveS191State, deriveS192State, deriveS193State, deriveS211State,
-  isDisclosureResolved, type PeopleScreenMode, type ScreenDerivation,
+  hasReturnedQualification, isDisclosureResolved, type PeopleScreenMode, type ScreenDerivation,
 } from "./ux5State";
 
 type Props = {
@@ -47,7 +47,7 @@ function ScreenActions({ mode, view, identity, allowed, locked, onStartProposal,
   const has = (kind: ChangeKind) => allowed.includes(kind);
   const pickFirst = (candidates: ChangeKind[]) => candidates.find((kind) => has(kind));
   const qualProposal = pickFirst(["qualification", "hire", "transfer"]);
-  const hasReturnedQual = view.history.some((row) => row.kind === "qualification" && row.state === "returned");
+  const hasReturnedQual = hasReturnedQualification(view);
   const trainingReviewable = canApproveInHistory(view, identity, ["training"]);
   const trainingSchedule = pickFirst(["training", "delegate"]);
   const conflictSubmit = pickFirst(["trade_declaration", "conflict_disclosure"]);

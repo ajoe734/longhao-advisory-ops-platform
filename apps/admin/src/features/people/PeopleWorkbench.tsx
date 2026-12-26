@@ -457,10 +457,11 @@ function StaffDetail({ id, session, identity, drafts, mode, workItems, onSelectM
       }} />;
   }
 
-  const hideTradesInS193 = mode === "S19.3" && !canViewPersonalTrades(view, identity);
-  const visibleHistory = hideTradesInS193
-    ? view.history.filter(item => item.kind !== "trade_declaration")
+  const hideSensitiveDisclosures = !canViewPersonalTrades(view, identity);
+  const visibleHistory = hideSensitiveDisclosures
+    ? view.history.filter(item => item.kind !== "trade_declaration" && item.kind !== "conflict_disclosure")
     : view.history;
+  const hasHiddenDisclosures = visibleHistory.length < view.history.length;
 
   return <section className="panel people-stack">
     <h3>{view.staff.name}・{STAFF_STATES[view.staff.employment]}</h3>
@@ -511,8 +512,12 @@ function StaffDetail({ id, session, identity, drafts, mode, workItems, onSelectM
       </StaffForm>
     </details>}
     <h4>沿革與證據</h4>
-    {hideTradesInS193 && <p role="status">已依權限隱藏個人交易明細；一般主管僅見必要職務限制。</p>}
-    {visibleHistory.length === 0 && <p>目前沒有已記錄的異動。</p>}
+    {hideSensitiveDisclosures && (mode === "S19.3" || hasHiddenDisclosures) && (
+      <p role="status">已依權限隱藏個人交易明細與利益衝突細節；一般主管僅見必要職務限制。</p>
+    )}
+    {visibleHistory.length === 0 && (
+      <p>{hasHiddenDisclosures ? "目前沒有可檢視的異動。" : "目前沒有已記錄的異動。"}</p>
+    )}
     {[...visibleHistory].reverse().map((item) => {
       const clearance = item.kind === "clear_conflict"
         ? isDisclosureResolved(view.history, String(item.details.disclosure_id ?? ""))

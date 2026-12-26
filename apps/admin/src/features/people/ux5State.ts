@@ -12,6 +12,7 @@ export const PEOPLE_SCREEN_MODES: readonly { id: PeopleScreenMode; label: string
 ];
 
 const VALID_MODES = new Set<PeopleScreenMode>(["overview", "S19.1", "S19.2", "S19.3", "S21.1"]);
+const REQUIRED_SIGNING_COURSES = ["analyst_report"] as const;
 
 export function parseScreenMode(hash: string): PeopleScreenMode {
   const idx = hash.indexOf("?");
@@ -104,6 +105,125 @@ function roleLabelList(roles: string[]): string {
   return roles.map((role) => ROLE_LABELS[role as keyof typeof ROLE_LABELS] ?? role).join("、");
 }
 
+type OrderPoint = { effMs: number; decidedMs: number; idx: number };
+
+function orderPoint(row: Change, idx: number): OrderPoint {
+  return {
+    effMs: effectiveTimeMs(row),
+    decidedMs: Date.parse(row.decided_at ?? row.proposed_at),
+    idx,
+  };
+}
+
+function compareOrder(a: OrderPoint, b: OrderPoint): number {
+  if (a.effMs !== b.effMs) return a.effMs - b.effMs;
+  if (a.decidedMs !== b.decidedMs) return a.decidedMs - b.decidedMs;
+  return a.idx - b.idx;
+}
+
+function isAfterBoundary(row: Change, idx: number, boundary: OrderPoint | null): boolean {
+  if (!boundary) return true;
+  return compareOrder(orderPoint(row, idx), boundary) > 0;
+}
+
+type ReplayEntry = { change: Change; validUntilMs: number };
+
+type EmploymentReplay = {
+  employment: "active" | "departed" | "unknown";
+  lastEmploymentBoundary: OrderPoint | null;
+  lastAccessBoundary: OrderPoint | null;
+  credentials: Map<string, ReplayEntry>;
+  training: Map<string, ReplayEntry>;
+  liveAccess: Map<string, Change>;
+  reviewedUntilMs: number | null;
+  reviewedUntilIso: string | null;
+};
+
+/**
+ * Mirrors backend PeopleService._role_state employment/transfer boundary replay:
+ * - approved hire/departure resets credentials, training, grants, delegations, and review_due_at
+ * - approved transfer (while active) resets grants, delegations, and review_due_at, preserving credentials and training
+ * - approved revoke removes grants and delegations for the target role
+ */
+function replayEmploymentState(view: StaffView, nowMs: number): EmploymentReplay {
+  let employment: "active" | "departed" | "unknown" = view.staff.employment === "unknown" ? "unknown" : "active";
+  let lastEmploymentBoundary: OrderPoint | null = null;
+  let lastAccessBoundary: OrderPoint | null = null;
+  const credentials = new Map<string, ReplayEntry>();
+  const training = new Map<string, ReplayEntry>();
+  const liveAccess = new Map<string, Change>();
+  let reviewedUntilMs: number | null = null;
+  let reviewedUntilIso: string | null = null;
+
+  const effectiveApproved = view.history
+    .map((change, idx) => ({ change, idx, point: orderPoint(change, idx) }))
+    .filter(({ change, point }) => change.state === "approved" && point.effMs <= nowMs)
+    .sort((a, b) => compareOrder(a.point, b.point));
+
+  for (const { change, point } of effectiveApproved) {
+    const details = change.details;
+    if (change.kind === "hire" || change.kind === "transfer" || change.kind === "departure") {
+      if (change.kind === "transfer" && employment !== "active") continue;
+      employment = change.kind === "departure" ? "departed" : "active";
+      lastAccessBoundary = point;
+      liveAccess.clear();
+      reviewedUntilMs = null;
+      reviewedUntilIso = null;
+      if (change.kind !== "transfer") {
+        lastEmploymentBoundary = point;
+        credentials.clear();
+        training.clear();
+      }
+    } else if (change.kind === "qualification") {
+      const credId = String(details.credential_id ?? "");
+      const validUntilMs = Date.parse(String(details.valid_until ?? ""));
+      if (credId && !Number.isNaN(validUntilMs)) {
+        credentials.set(credId, { change, validUntilMs });
+      }
+    } else if (change.kind === "training") {
+      const course = String(details.course_code ?? "");
+      const validUntilMs = Date.parse(String(details.valid_until ?? ""));
+      if (course && !Number.isNaN(validUntilMs)) {
+        training.set(course, { change, validUntilMs });
+      }
+    } else if (change.kind === "grant" || change.kind === "delegate") {
+      liveAccess.set(change.id, change);
+    } else if (change.kind === "revoke") {
+      const role = String(details.role ?? "");
+      for (const [id, item] of liveAccess) {
+        if (String(item.details.role ?? "") === role) {
+          liveAccess.delete(id);
+        }
+      }
+    } else if (change.kind === "review") {
+      const dueIso = details.review_due_at ? String(details.review_due_at) : null;
+      const dueMs = dueIso ? Date.parse(dueIso) : Number.NaN;
+      reviewedUntilMs = Number.isNaN(dueMs) ? null : dueMs;
+      reviewedUntilIso = Number.isNaN(dueMs) ? null : dueIso;
+    }
+  }
+
+  return {
+    employment,
+    lastEmploymentBoundary,
+    lastAccessBoundary,
+    credentials,
+    training,
+    liveAccess,
+    reviewedUntilMs,
+    reviewedUntilIso,
+  };
+}
+
+export function hasReturnedQualification(view: StaffView, nowMs = Date.now()): boolean {
+  const replay = replayEmploymentState(view, nowMs);
+  return view.history.some(
+    (row, idx) => row.kind === "qualification"
+      && row.state === "returned"
+      && isAfterBoundary(row, idx, replay.lastEmploymentBoundary),
+  );
+}
+
 export type FieldRow = { label: string; value: string; note: string };
 
 export type ScreenDerivation = {
@@ -117,15 +237,19 @@ export type ScreenDerivation = {
 };
 
 export function deriveS191State(view: StaffView, nowMs = Date.now()): ScreenDerivation {
-  const qualifications = view.history.filter((row) => row.kind === "qualification");
-  const valid = qualifications.filter((row) => row.state === "approved"
-    && effectiveTimeMs(row) <= nowMs && Date.parse(String(row.details.valid_until)) > nowMs);
-  const expired = qualifications.filter((row) => row.state === "approved"
-    && Date.parse(String(row.details.valid_until)) <= nowMs);
-  const future = qualifications.filter((row) => row.state === "approved" && effectiveTimeMs(row) > nowMs);
-  const pending = view.history.filter((row) =>
-    ["qualification", "hire", "transfer"].includes(row.kind) && row.state === "requested");
-  const returned = qualifications.filter((row) => row.state === "returned");
+  const replay = replayEmploymentState(view, nowMs);
+  const valid = [...replay.credentials.values()].filter((e) => e.validUntilMs > nowMs).map((e) => e.change);
+  const expired = [...replay.credentials.values()].filter((e) => e.validUntilMs <= nowMs).map((e) => e.change);
+  const future = view.history.filter((row) => row.kind === "qualification" && row.state === "approved"
+    && effectiveTimeMs(row) > nowMs && Date.parse(String(row.details.valid_until ?? "")) > nowMs);
+  const pending = view.history.filter((row, idx) =>
+    ["qualification", "hire", "transfer"].includes(row.kind)
+    && row.state === "requested"
+    && isAfterBoundary(row, idx, replay.lastEmploymentBoundary));
+  const returned = view.history.filter((row, idx) =>
+    row.kind === "qualification"
+    && row.state === "returned"
+    && isAfterBoundary(row, idx, replay.lastEmploymentBoundary));
   const delegations = view.history.filter((row) => row.kind === "delegate" && row.state === "approved"
     && (view.effective_access ?? []).includes(row.id));
   const conflicts = activeConflicts(view.history, nowMs);
@@ -182,20 +306,26 @@ export function deriveS191State(view: StaffView, nowMs = Date.now()): ScreenDeri
 }
 
 export function deriveS192State(view: StaffView, nowMs = Date.now()): ScreenDerivation {
-  const trainings = view.history.filter((row) => row.kind === "training");
-  const valid = trainings.filter((row) => row.state === "approved"
-    && effectiveTimeMs(row) <= nowMs && Date.parse(String(row.details.valid_until)) > nowMs);
-  const expired = trainings.filter((row) => row.state === "approved"
-    && Date.parse(String(row.details.valid_until)) <= nowMs);
-  const requested = trainings.filter((row) => row.state === "requested");
-  const returned = trainings.filter((row) => row.state === "returned");
+  const replay = replayEmploymentState(view, nowMs);
+  const valid = [...replay.training.values()].filter((e) => e.validUntilMs > nowMs).map((e) => e.change);
+  const expired = [...replay.training.values()].filter((e) => e.validUntilMs <= nowMs).map((e) => e.change);
+  const currentTrainings = view.history.filter((row, idx) =>
+    row.kind === "training" && isAfterBoundary(row, idx, replay.lastEmploymentBoundary));
+  const requested = currentTrainings.filter((row) => row.state === "requested");
+  const returned = currentTrainings.filter((row) => row.state === "returned");
+  const future = currentTrainings.filter((row) => row.state === "approved"
+    && effectiveTimeMs(row) > nowMs && Date.parse(String(row.details.valid_until ?? "")) > nowMs);
 
-  const validCourses = new Set(valid.map((row) => String(row.details.course_code ?? "")));
-  const expiredGap = expired.some((row) => !validCourses.has(String(row.details.course_code ?? "")));
+  const expiredGap = expired.length > 0;
   const returnedGap = returned.some((row) => {
     const course = String(row.details.course_code ?? "");
-    const returnedIdx = trainings.indexOf(row);
-    return !valid.some((v) => String(v.details.course_code ?? "") === course && trainings.indexOf(v) > returnedIdx);
+    const retIdx = view.history.indexOf(row);
+    const currentEntry = replay.training.get(course);
+    return !currentEntry || currentEntry.validUntilMs <= nowMs || view.history.indexOf(currentEntry.change) <= retIdx;
+  });
+  const missingRequiredTraining = view.staff.qualification_required && !REQUIRED_SIGNING_COURSES.every((course) => {
+    const entry = replay.training.get(course);
+    return entry !== undefined && entry.validUntilMs > nowMs;
   });
 
   let state: string;
@@ -209,7 +339,7 @@ export function deriveS192State(view: StaffView, nowMs = Date.now()): ScreenDeri
     state = "證明不足";
     summary = "退回補證，原提交與退回理由均保留。";
     recovery = "補齊核實來源後重送核實，不重複造課或覆寫原提交。";
-  } else if (valid.length === 0 && (view.staff.qualification_required || requested.length > 0)) {
+  } else if (missingRequiredTraining || (valid.length === 0 && (view.staff.qualification_required || requested.length > 0 || future.length > 0))) {
     state = "待完成";
     summary = "顯示原因、期限與最小必要缺口。";
     recovery = "只產生必要待辦；正式訓練矩陣與時數期限依核定版本（TBD）。";
@@ -223,8 +353,8 @@ export function deriveS192State(view: StaffView, nowMs = Date.now()): ScreenDeri
     recovery = "正式訓練矩陣、時數與排課規則待公司核定（TBD）。";
   }
 
-  const latest = trainings[trainings.length - 1];
-  const courseList = [...new Set(trainings.map((row) => String(row.details.course_code ?? "—")))].join("、") || "依角色矩陣（TBD）";
+  const latest = currentTrainings[currentTrainings.length - 1];
+  const courseList = [...new Set(currentTrainings.map((row) => String(row.details.course_code ?? "—")))].join("、") || "依角色矩陣（TBD）";
   return {
     screen: "S19.2",
     state,
@@ -304,18 +434,45 @@ export function deriveS193State(view: StaffView, identity: DevIdentity, nowMs = 
 }
 
 export function deriveS211State(view: StaffView, nowMs = Date.now(), workItems?: Work[]): ScreenDerivation {
+  const replay = replayEmploymentState(view, nowMs);
   const accessChanges = view.history.filter((row) => scoped(row.kind));
+  const currentAccessChanges = view.history.filter((row, idx) =>
+    scoped(row.kind) && isAfterBoundary(row, idx, replay.lastAccessBoundary));
   const requestedAccess = accessChanges.filter((row) => row.state === "requested");
   const approvedAccess = accessChanges.filter((row) => row.state === "approved");
   const effectiveIds = new Set(view.effective_access ?? []);
   const activeAccess = approvedAccess.filter((row) => effectiveIds.has(row.id));
-  const approvedNotEffective = approvedAccess.filter((row) => !effectiveIds.has(row.id));
+  const approvedNotEffective = approvedAccess.filter((row) => {
+    if (effectiveIds.has(row.id)) return false;
+    const validUntilMs = Date.parse(String(row.details.valid_until ?? ""));
+    if (Number.isNaN(validUntilMs) || validUntilMs <= nowMs) return false;
+    if (row.policy_version !== view.policy.version) return false;
+    if (effectiveTimeMs(row) > nowMs) return true;
+    return replay.liveAccess.has(row.id);
+  });
+  const endedAccessCount = approvedAccess.length - activeAccess.length - approvedNotEffective.length;
 
-  const reviewExpired = view.staff.review_due_at !== null && Date.parse(view.staff.review_due_at) <= nowMs;
+  const effectiveReviewDueIso = replay.lastAccessBoundary !== null
+    ? replay.reviewedUntilIso
+    : (replay.reviewedUntilIso ?? view.staff.review_due_at);
+  const effectiveReviewDueMs = effectiveReviewDueIso ? Date.parse(effectiveReviewDueIso) : null;
+  const reviewExpired = effectiveReviewDueMs !== null && !Number.isNaN(effectiveReviewDueMs) && effectiveReviewDueMs <= nowMs;
+  const reviewMissing = view.staff.qualification_required && (effectiveReviewDueMs === null || Number.isNaN(effectiveReviewDueMs));
   const stalePolicyPending = requestedAccess.some((row) => row.policy_version !== view.policy.version);
-  const hasValidQual = view.history.some((row) => row.kind === "qualification" && row.state === "approved"
-    && effectiveTimeMs(row) <= nowMs && Date.parse(String(row.details.valid_until)) > nowMs);
+  const hasValidQual = [...replay.credentials.values()].some((entry) => entry.validUntilMs > nowMs);
+  const hasValidRequiredTraining = REQUIRED_SIGNING_COURSES.every((course) => {
+    const entry = replay.training.get(course);
+    return entry !== undefined && entry.validUntilMs > nowMs;
+  });
   const qualGap = view.staff.qualification_required && !hasValidQual;
+  const trainingGap = view.staff.qualification_required && !hasValidRequiredTraining;
+  const blockReasons = [
+    reviewExpired ? "定期複核期限已到" : "",
+    reviewMissing ? "尚未完成職權定期複核" : "",
+    qualGap ? "簽署資格未生效或已過期" : "",
+    trainingGap ? "未完成有效必要訓練" : "",
+    stalePolicyPending ? "待核申請使用舊版授權政策" : "",
+  ].filter(Boolean);
 
   const openWork = (workItems ?? []).filter((w) =>
     w.assignee_id === view.staff.staff_id && (w.state === "ready_to_sign" || w.state === "signature_pending"));
@@ -329,14 +486,10 @@ export function deriveS211State(view: StaffView, nowMs = Date.now(), workItems?:
     secondaryState = "外部撤權未知";
     summary = "原人不可登入或操作，撤權不等交接完成；未驗證外部系統逐項列出。";
     recovery = "由主管接管未完工作，不恢復原帳號；外部 IdP 撤權狀態為 NOT_CONNECTED，不得標示全部完成。";
-  } else if (reviewExpired || stalePolicyPending || qualGap) {
+  } else if (blockReasons.length > 0) {
     state = "職責衝突／資格不足";
-    summary = [
-      reviewExpired ? "定期複核期限已到" : "",
-      qualGap ? "簽署資格未生效或已過期" : "",
-      stalePolicyPending ? "待核申請使用舊版授權政策" : "",
-    ].filter(Boolean).join("、") + "。";
-    recovery = "退回縮範圍、重新核對政策或補齊資格後再授權；職責互斥表待公司核定（TBD）。";
+    summary = `${blockReasons.join("、")}。`;
+    recovery = "退回縮範圍、重新核對政策或補齊資格、訓練與定期複核後再授權；職責互斥表待公司核定（TBD）。";
   } else if (requestedAccess.length > 0 || approvedNotEffective.length > 0) {
     state = "待核／待生效";
     summary = "申請、核准與實際生效三狀態分開顯示，未生效前不假稱已開通。";
@@ -347,7 +500,7 @@ export function deriveS211State(view: StaffView, nowMs = Date.now(), workItems?:
     recovery = "定期複核到期或臨時權限到期時自動停止。";
   }
 
-  const latestAccess = accessChanges[accessChanges.length - 1];
+  const latestAccess = currentAccessChanges[currentAccessChanges.length - 1];
   const scopeText = latestAccess
     ? `${ROLE_LABELS[String(latestAccess.details.role) as keyof typeof ROLE_LABELS] ?? latestAccess.details.role}・${latestAccess.details.purpose ?? "—"}・${latestAccess.details.classification ?? "—"}`
     : "尚無限時授權異動";
@@ -361,10 +514,10 @@ export function deriveS211State(view: StaffView, nowMs = Date.now(), workItems?:
       { label: "人員／任職事件", value: `${view.staff.name}・${view.staff.employment === "active" ? "在職" : view.staff.employment === "departed" ? "離職已生效" : "未核定任職"}`, note: "離職生效時間獨立於交接完成" },
       { label: "角色／資源／操作", value: roleLabelList(view.staff.roles), note: "依已核定 RBAC／政策範圍（職責互斥表 TBD）" },
       { label: "目的／資料範圍", value: scopeText, note: "敏感調閱與跨範圍授權須具體目的" },
-      { label: "生效／失效／代理期間", value: `複核期限：${formatTime(view.staff.review_due_at)}`, note: "臨時權限與代理具到期自動停止" },
-      { label: "資格／職責衝突檢查", value: reviewExpired ? "定期複核已逾期" : qualGap ? "簽署資格不足" : stalePolicyPending ? "政策版本不符" : "目前無阻擋（互斥規則 TBD）", note: "製單與覆核分離" },
+      { label: "生效／失效／代理期間", value: `複核期限：${formatTime(effectiveReviewDueIso)}`, note: "臨時權限與代理具到期自動停止" },
+      { label: "資格／職責衝突檢查", value: blockReasons.length > 0 ? blockReasons.join("、") : "目前無阻擋（互斥規則 TBD）", note: "製單與覆核分離" },
       { label: "核准人／權限擁有人", value: latestAccess?.checker_id ? `核決人 ${latestAccess.checker_id}` : "須由非本人獨立核定", note: "本人不能核自己的權限" },
-      { label: "實際授權／撤權回執", value: `待核 ${requestedAccess.length} 筆／已核准未生效 ${approvedNotEffective.length} 筆／目前生效 ${activeAccess.length} 筆${view.staff.employment === "departed" ? "・外部撤權：外部撤權未知（NOT_CONNECTED）" : ""}`, note: "申請、核准與實際三狀態分開" },
+      { label: "實際授權／撤權回執", value: `待核 ${requestedAccess.length} 筆／已核准未生效 ${approvedNotEffective.length} 筆／目前生效 ${activeAccess.length} 筆${endedAccessCount > 0 ? `／已到期或失效 ${endedAccessCount} 筆` : ""}${view.staff.employment === "departed" ? "・外部撤權：外部撤權未知（NOT_CONNECTED）" : ""}`, note: "申請、核准與實際三狀態分開" },
       { label: "未交接工作／責任人", value: workItems ? `研究簽署未完待辦 ${openWork.length} 筆` : "請參閱下方研究簽署待辦（非研究類交接由原模組追蹤）", note: "不作延遲撤權條件" },
     ],
   };

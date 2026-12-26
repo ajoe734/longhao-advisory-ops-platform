@@ -77,6 +77,7 @@ async function mount(t, {
   staffError = null,
   expectDenied = false,
   confirmResult = true,
+  identities = roster,
 } = {}) {
   const requests = [];
   const posts = [];
@@ -96,7 +97,7 @@ async function mount(t, {
     requests.push({ url, method: init.method ?? "GET" });
     if (url === "/health/ready") return Response.json({ modules: [] });
     if (url === "/internal/platform/dev-identities") {
-      return Response.json({ tenant_id: id(999), items: roster });
+      return Response.json({ tenant_id: id(999), items: identities });
     }
     if (init.method === "POST") {
       posts.push({ url, body: JSON.parse(init.body), headers: new Headers(init.headers) });
@@ -165,6 +166,8 @@ test("S19.1 renders valid, pending/future, expired and 503 source-outage states 
   assert.equal(validPanel.getAttribute("data-specific-state"), "有效");
   assert.match(validPanel.textContent, /有 1 筆未解除限制/);
   assert.equal(validPanel.textContent.includes("TWSE:2330"), false);
+  assert.equal(valid.doc.body.textContent.includes("TWSE:2330"), false);
+  assert.equal(valid.doc.body.textContent.includes("2026-11"), false);
 
   // Action bar opens proposal form pre-selected to delegate
   const delegateBtn = [...validPanel.querySelectorAll("button")].find((b) => b.textContent === "指定合格代理");
@@ -341,7 +344,11 @@ test("G5 UI guard disables clear_conflict approval until disclosure is approved 
 });
 
 test("S21.1 separates requested/approved/effective access, shows conflict/expiry and departed external unknown", async (t) => {
-  // 1. 待核／待生效 (approved grant NOT in effective_access)
+  // 1. 待核／待生效 (approved grant NOT in effective_access; qual + training + review valid)
+  const validTraining = makeChange({
+    id: id(145), kind: "training",
+    details: { course_code: "analyst_report", valid_until: isoOffset(30) },
+  });
   const grant = makeChange({
     id: id(140), kind: "grant", state: "approved", effective_at: isoOffset(3),
     details: {
@@ -351,7 +358,7 @@ test("S21.1 separates requested/approved/effective access, shows conflict/expiry
   });
   const pending = await mount(t, {
     mode: "S21.1",
-    history: [makeChange({ id: id(141) }), grant],
+    history: [makeChange({ id: id(141) }), validTraining, grant],
     effective_access: [],
   });
   const pendingPanel = pending.doc.querySelector('[data-ux5-screen="S21.1"]');
@@ -368,10 +375,14 @@ test("S21.1 separates requested/approved/effective access, shows conflict/expiry
   const overdue = await mount(t, {
     mode: "S21.1",
     staff: { ...signerStaff, review_due_at: isoOffset(-1) },
-    history: [makeChange({ id: id(142) })],
+    history: [makeChange({ id: id(142) }), makeChange({
+      id: id(146), kind: "training",
+      details: { course_code: "analyst_report", valid_until: isoOffset(30) },
+    })],
   });
   const overduePanel = overdue.doc.querySelector('[data-ux5-screen="S21.1"]');
   assert.equal(overduePanel.getAttribute("data-specific-state"), "職責衝突／資格不足");
+  assert.match(overduePanel.textContent, /定期複核期限已到/);
   assert.match(overduePanel.textContent, /職責互斥表待公司核定（TBD）/);
 
   // 3. 離職已生效／交接未完 + 外部撤權未知
@@ -431,4 +442,279 @@ test("denied and revoked sessions hide mode tabs and leave zero interactive work
   assert.equal(revokedRoot.querySelector("form, button, details, select, .people-stack"), null);
   assert.equal(revokedRoot.textContent.includes(signerStaff.name), false);
   assert.equal(revokedRoot.textContent.includes(signerStaff.staff_id), false);
+});
+
+test("F1 masks trade_declaration and conflict_disclosure across all modes for non-compliance, non-self viewers", async (t) => {
+  const history = [
+    makeChange({ id: id(150) }),
+    makeChange({
+      id: id(151), kind: "trade_declaration", state: "requested", checker_id: null, decided_at: null,
+      details: { period: "2026-11", instruments: ["TWSE:2330"] },
+    }),
+    makeChange({
+      id: id(152), kind: "conflict_disclosure", state: "requested", checker_id: null, decided_at: null,
+      details: { instruments: ["TWSE:2317"] },
+    }),
+  ];
+
+  // Negative: HR viewer sees no symbols/period in full doc.body across all 5 modes
+  for (const mode of ["", "S19.1", "S19.2", "S19.3", "S21.1"]) {
+    const view = await mount(t, { mode, identity: hrMaker, history });
+    const bodyText = view.doc.body.textContent;
+    assert.equal(bodyText.includes("TWSE:2330"), false, `mode=${mode || "overview"} leaked TWSE:2330`);
+    assert.equal(bodyText.includes("2026-11"), false, `mode=${mode || "overview"} leaked 2026-11`);
+    assert.equal(bodyText.includes("TWSE:2317"), false, `mode=${mode || "overview"} leaked TWSE:2317`);
+    assert.match(bodyText, /已依權限隱藏個人交易明細/);
+    if (mode === "S19.1") {
+      assert.match(view.doc.querySelector('[data-ux5-screen="S19.1"]').textContent, /有 2 筆未解除限制/);
+    }
+    if (mode === "S19.3") {
+      const s193 = view.doc.querySelector('[data-ux5-screen="S19.3"]');
+      assert.equal(s193.getAttribute("data-specific-state"), "無權限");
+      assert.match(s193.textContent, /明細已遮罩/);
+    }
+  }
+
+  // Tab switching from S19.3 to overview and S19.1 keeps full body masked
+  const tabbed = await mount(t, { mode: "S19.3", identity: hrMaker, history });
+  const getTab = (label) => [...tabbed.doc.querySelectorAll('nav.people-tabs button[role="tab"]')]
+    .find((b) => b.textContent.includes(label));
+  getTab("全部總覽").click();
+  await until(() => tabbed.doc.querySelector("[data-ux5-summary]"));
+  assert.equal(tabbed.doc.body.textContent.includes("TWSE:2330"), false);
+  assert.equal(tabbed.doc.body.textContent.includes("2026-11"), false);
+  assert.equal(tabbed.doc.body.textContent.includes("TWSE:2317"), false);
+  getTab("S19.1").click();
+  await until(() => tabbed.doc.querySelector('[data-ux5-screen="S19.1"]'));
+  assert.equal(tabbed.doc.body.textContent.includes("TWSE:2330"), false);
+  assert.equal(tabbed.doc.body.textContent.includes("2026-11"), false);
+  assert.equal(tabbed.doc.body.textContent.includes("TWSE:2317"), false);
+
+  // Positive: compliance_supervisor, compliance_reviewer, and self still see disclosures
+  const selfIdentity = {
+    key: "self-signer", actor_id: signerStaff.staff_id, actor_type: "human", group: "合成",
+    label: "簽署人本人", roles: ["analyst_signer"], authorization: "synthetic-self-signer",
+  };
+  for (const viewer of [complianceSupervisor, complianceReviewer, selfIdentity]) {
+    for (const mode of ["", "S19.3"]) {
+      const ok = await mount(t, { mode, identity: viewer, history, identities: [...roster, selfIdentity] });
+      assert.match(ok.doc.body.textContent, /TWSE:2330/, `viewer=${viewer.key} mode=${mode}`);
+      assert.match(ok.doc.body.textContent, /2026-11/, `viewer=${viewer.key} mode=${mode}`);
+      assert.match(ok.doc.body.textContent, /TWSE:2317/, `viewer=${viewer.key} mode=${mode}`);
+    }
+  }
+});
+
+test("F2 expired, revoked, and transfer-superseded grants do not stay stuck in 待核／待生效", async (t) => {
+  const baseQual = makeChange({ id: id(160), effective_at: isoOffset(-30), proposed_at: isoOffset(-31), decided_at: isoOffset(-30) });
+  const baseTraining = makeChange({
+    id: id(161), kind: "training", effective_at: isoOffset(-30), proposed_at: isoOffset(-31), decided_at: isoOffset(-30),
+    details: { course_code: "analyst_report", valid_until: isoOffset(30) },
+  });
+
+  // 1. Expired approved grant
+  const expiredGrant = makeChange({
+    id: id(162), kind: "grant", state: "approved",
+    effective_at: isoOffset(-10), proposed_at: isoOffset(-11), decided_at: isoOffset(-10),
+    details: {
+      role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
+      resource_id: id(501), valid_until: isoOffset(-1),
+    },
+  });
+  const expiredView = await mount(t, {
+    mode: "S21.1",
+    history: [baseQual, baseTraining, expiredGrant],
+    effective_access: [],
+  });
+  const expiredPanel = expiredView.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(expiredPanel.getAttribute("data-specific-state"), "權限有效");
+  assert.match(expiredPanel.textContent, /已核准未生效 0 筆／目前生效 0 筆/);
+  assert.match(expiredPanel.textContent, /已到期或失效 1 筆/);
+
+  // 2. Unexpired approved grant revoked by effective revoke
+  const liveGrant = makeChange({
+    id: id(163), kind: "grant", state: "approved",
+    effective_at: isoOffset(-10), proposed_at: isoOffset(-11), decided_at: isoOffset(-10),
+    details: {
+      role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
+      resource_id: id(502), valid_until: isoOffset(20),
+    },
+  });
+  const revoke = makeChange({
+    id: id(164), kind: "revoke", state: "approved",
+    effective_at: isoOffset(-2), proposed_at: isoOffset(-3), decided_at: isoOffset(-2),
+    details: { role: "analyst_signer" },
+  });
+  const revokedView = await mount(t, {
+    mode: "S21.1",
+    history: [baseQual, baseTraining, liveGrant, revoke],
+    effective_access: [],
+  });
+  const revokedPanel = revokedView.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(revokedPanel.getAttribute("data-specific-state"), "權限有效");
+  assert.match(revokedPanel.textContent, /已核准未生效 0 筆／目前生效 0 筆/);
+  assert.match(revokedPanel.textContent, /已到期或失效 1 筆/);
+
+  // 3. Unexpired approved grant cleared by transfer to non-signing role
+  const transfer = makeChange({
+    id: id(165), kind: "transfer", state: "approved",
+    effective_at: isoOffset(-2), proposed_at: isoOffset(-3), decided_at: isoOffset(-2),
+    details: { roles: ["analyst"] },
+  });
+  const transferredView = await mount(t, {
+    mode: "S21.1",
+    staff: { ...signerStaff, roles: ["analyst"], qualification_required: false, review_due_at: null },
+    history: [baseQual, baseTraining, liveGrant, transfer],
+    effective_access: [],
+  });
+  const transferredPanel = transferredView.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(transferredPanel.getAttribute("data-specific-state"), "權限有效");
+  assert.match(transferredPanel.textContent, /已核准未生效 0 筆／目前生效 0 筆/);
+  assert.match(transferredPanel.textContent, /已到期或失效 1 筆/);
+});
+
+test("F3 slices employment and access periods on effective hire, departure, and transfer", async (t) => {
+  const preQual = makeChange({
+    id: id(170), effective_at: isoOffset(-30), proposed_at: isoOffset(-31), decided_at: isoOffset(-30),
+    details: { credential_id: id(400), valid_until: isoOffset(30) },
+  });
+  const preReturnedQual = makeChange({
+    id: id(171), kind: "qualification", state: "returned",
+    effective_at: isoOffset(-25), proposed_at: isoOffset(-26), decided_at: isoOffset(-25),
+    details: { credential_id: id(401), valid_until: isoOffset(30) },
+  });
+  const preTraining = makeChange({
+    id: id(172), kind: "training", effective_at: isoOffset(-30), proposed_at: isoOffset(-31), decided_at: isoOffset(-30),
+    details: { course_code: "analyst_report", valid_until: isoOffset(30) },
+  });
+  const preReturnedTraining = makeChange({
+    id: id(173), kind: "training", state: "returned",
+    effective_at: isoOffset(-20), proposed_at: isoOffset(-21), decided_at: isoOffset(-20),
+    details: { course_code: "ethics_extra", valid_until: isoOffset(30) },
+  });
+  const preReview = makeChange({
+    id: id(174), kind: "review", effective_at: isoOffset(-28), proposed_at: isoOffset(-29), decided_at: isoOffset(-28),
+    details: { review_due_at: isoOffset(30) },
+  });
+  const departure = makeChange({
+    id: id(175), kind: "departure", effective_at: isoOffset(-10), proposed_at: isoOffset(-11), decided_at: isoOffset(-10),
+    details: {},
+  });
+  const rehire = makeChange({
+    id: id(176), kind: "hire", effective_at: isoOffset(-5), proposed_at: isoOffset(-6), decided_at: isoOffset(-5),
+    details: { roles: ["analyst_signer"] },
+  });
+  const rehireHistory = [preQual, preReturnedQual, preTraining, preReturnedTraining, preReview, departure, rehire];
+  const rehireStaff = { ...signerStaff, employment: "active", qualification_required: true, review_due_at: null };
+
+  const s191 = await mount(t, { mode: "S19.1", staff: rehireStaff, history: rehireHistory });
+  const s191Panel = s191.doc.querySelector('[data-ux5-screen="S19.1"]');
+  assert.equal(s191Panel.getAttribute("data-specific-state"), "待核驗／未生效");
+  assert.match(s191Panel.textContent, /尚未登錄有效期限/);
+  const fixQualBtn = [...s191Panel.querySelectorAll("button")].find((b) => b.textContent === "補正資格證明");
+  assert.equal(fixQualBtn.disabled, true);
+
+  const s192 = await mount(t, { mode: "S19.2", staff: rehireStaff, history: rehireHistory });
+  const s192Panel = s192.doc.querySelector('[data-ux5-screen="S19.2"]');
+  assert.equal(s192Panel.getAttribute("data-specific-state"), "待完成");
+  assert.match(s192Panel.textContent, /尚未提交完成證明/);
+
+  const s211 = await mount(t, { mode: "S21.1", staff: rehireStaff, history: rehireHistory });
+  const s211Panel = s211.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(s211Panel.getAttribute("data-specific-state"), "職責衝突／資格不足");
+  assert.match(s211Panel.textContent, /尚未完成職權定期複核/);
+  assert.match(s211Panel.textContent, /簽署資格未生效或已過期/);
+  assert.match(s211Panel.textContent, /未完成有效必要訓練/);
+
+  // Transfer preserves qualification & training while clearing grant & review
+  const preGrant = makeChange({
+    id: id(177), kind: "grant", state: "approved",
+    effective_at: isoOffset(-20), proposed_at: isoOffset(-21), decided_at: isoOffset(-20),
+    details: {
+      role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
+      resource_id: id(503), valid_until: isoOffset(20),
+    },
+  });
+  const transfer = makeChange({
+    id: id(178), kind: "transfer", state: "approved",
+    effective_at: isoOffset(-3), proposed_at: isoOffset(-4), decided_at: isoOffset(-3),
+    details: { roles: ["analyst_signer"] },
+  });
+  const transferHistory = [preQual, preTraining, preReview, preGrant, transfer];
+  const t191 = await mount(t, { mode: "S19.1", staff: rehireStaff, history: transferHistory });
+  assert.equal(t191.doc.querySelector('[data-ux5-screen="S19.1"]').getAttribute("data-specific-state"), "有效");
+  const t192 = await mount(t, { mode: "S19.2", staff: rehireStaff, history: transferHistory });
+  assert.equal(t192.doc.querySelector('[data-ux5-screen="S19.2"]').getAttribute("data-specific-state"), "已完成（有效）");
+  const t211 = await mount(t, { mode: "S21.1", staff: rehireStaff, history: transferHistory, effective_access: [] });
+  const t211Panel = t211.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(t211Panel.getAttribute("data-specific-state"), "職責衝突／資格不足");
+  assert.match(t211Panel.textContent, /尚未完成職權定期複核/);
+  assert.equal(t211Panel.textContent.includes("簽署資格未生效或已過期"), false);
+  assert.equal(t211Panel.textContent.includes("未完成有效必要訓練"), false);
+  assert.match(t211Panel.textContent, /已核准未生效 0 筆/);
+  assert.match(t211Panel.textContent, /已到期或失效 1 筆/);
+});
+
+test("F4 S21.1 mirrors _qualification_denial for missing review_due_at and missing/expired required training", async (t) => {
+  const validQual = makeChange({ id: id(180) });
+  const validTraining = makeChange({
+    id: id(181), kind: "training",
+    details: { course_code: "analyst_report", valid_until: isoOffset(30) },
+  });
+  const expiredTraining = makeChange({
+    id: id(182), kind: "training", effective_at: isoOffset(-30), proposed_at: isoOffset(-31), decided_at: isoOffset(-30),
+    details: { course_code: "analyst_report", valid_until: isoOffset(-1) },
+  });
+
+  // 1. Missing review + missing training
+  const bothMissing = await mount(t, {
+    mode: "S21.1",
+    staff: { ...signerStaff, qualification_required: true, review_due_at: null },
+    history: [validQual],
+  });
+  const p1 = bothMissing.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(p1.getAttribute("data-specific-state"), "職責衝突／資格不足");
+  assert.match(p1.textContent, /尚未完成職權定期複核/);
+  assert.match(p1.textContent, /未完成有效必要訓練/);
+  assert.equal(p1.textContent.includes("目前無阻擋"), false);
+
+  // 2. Missing review only
+  const noReview = await mount(t, {
+    mode: "S21.1",
+    staff: { ...signerStaff, qualification_required: true, review_due_at: null },
+    history: [validQual, validTraining],
+  });
+  const p2 = noReview.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(p2.getAttribute("data-specific-state"), "職責衝突／資格不足");
+  assert.match(p2.textContent, /尚未完成職權定期複核/);
+  assert.equal(p2.textContent.includes("未完成有效必要訓練"), false);
+
+  // 3. Expired training only
+  const badTraining = await mount(t, {
+    mode: "S21.1",
+    staff: { ...signerStaff, qualification_required: true, review_due_at: isoOffset(30) },
+    history: [validQual, expiredTraining],
+  });
+  const p3 = badTraining.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(p3.getAttribute("data-specific-state"), "職責衝突／資格不足");
+  assert.match(p3.textContent, /未完成有效必要訓練/);
+  assert.equal(p3.textContent.includes("尚未完成職權定期複核"), false);
+
+  // 4. Positive control: all three satisfied -> 權限有效 / 目前無阻擋
+  const ok = await mount(t, {
+    mode: "S21.1",
+    staff: { ...signerStaff, qualification_required: true, review_due_at: isoOffset(30) },
+    history: [validQual, validTraining],
+  });
+  const p4 = ok.doc.querySelector('[data-ux5-screen="S21.1"]');
+  assert.equal(p4.getAttribute("data-specific-state"), "權限有效");
+  assert.match(p4.textContent, /目前無阻擋/);
+
+  // 5. Non-signing control: qualification_required=false -> 權限有效
+  const nonSigning = await mount(t, {
+    mode: "S21.1",
+    staff: { ...signerStaff, roles: ["analyst"], qualification_required: false, review_due_at: null },
+    history: [],
+  });
+  assert.equal(nonSigning.doc.querySelector('[data-ux5-screen="S21.1"]').getAttribute("data-specific-state"), "權限有效");
 });

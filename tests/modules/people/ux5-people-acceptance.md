@@ -99,7 +99,7 @@ G14 customer True
 | --- | --- | --- | --- | --- |
 | S19.1 | `有效`、`待核驗／未生效`、`資格過期`、`核驗來源故障`；7 欄位與操作列（`送核資格／職務`、`補正資格證明`、`指定合格代理`）；衝突僅摘要不洩漏交易明細 | 缺（僅扁平表單） | **已符合（前端模式）** | `ux5-people-screens.test.mjs` |
 | S19.2 | `待完成`、`證明不足`、`到期未完成`、`已完成（有效）`；7 欄位與操作列（`核實完成證明`、`退回補證`、`改排課與代理`）；標記訓練矩陣／時數 `TBD` | 缺（僅扁平表單） | **已符合（前端模式）**（後端矩陣／自助提交仍列 G1／G2） | `ux5-people-screens.test.mjs` |
-| S19.3 | `待審`、`資料矛盾／逾期`、`需迴避`、`無權限`；非本人且非法遵隱藏個人交易明細；7 欄位與操作列（`送審申報`、`核定處置`、`改派相關工作`、`提出新證據複核`）；G5 `clear_conflict` 核准守門 | 缺（無模式、無交易遮罩、無 G5 前端守門） | **已符合（前端模式）**（處置種類／來源比對／時點規則仍列 G3／G4／G13） | `ux5-people-screens.test.mjs` |
+| S19.3 | `待審`、`資料矛盾／逾期`、`需迴避`、`無權限`；非本人且非法遵於**所有檢視模式**（`overview`、`S19.1`、`S19.2`、`S19.3`、`S21.1`）皆隱藏 `trade_declaration` 與 `conflict_disclosure` 明細（僅保留受限必要摘要）；7 欄位與操作列（`送審申報`、`核定處置`、`改派相關工作`、`提出新證據複核`）；G5 `clear_conflict` 核准守門 | 缺（無模式、無交易遮罩、無 G5 前端守門） | **已符合（前端模式）**（後端 `GET /api/v1/people/staff/{id}` 仍回傳原始 `trade_declaration`/`conflict_disclosure` 予非 compliance `STAFF_READERS` 屬未結後端缺口；處置種類／來源比對／時點規則仍列 G3／G4／G13） | `ux5-people-screens.test.mjs` |
 | S21.1 | `待核／待生效`、`職責衝突／資格不足`、`離職已生效／交接未完`、`外部撤權未知`；申請／核准／實際生效三狀態分列；8 欄位與操作列（`送核權限變更`、`核定並套用`、`立即撤銷／限制`、`核對實際權限`） | 缺（僅扁平表單） | **已符合（前端模式）**（外部 IdP `NOT_CONNECTED`、互斥規則 TBD） | `ux5-people-screens.test.mjs` |
 | 共用規則 | UX5-FOUNDATION `StatePanel`（`denied`、`unknown`、`changed`）、未送出草稿切換保護（含 mode tab）、`PEOPLE_ACCESS_REVIEW_MISSING` 與 `PEOPLE_DISCLOSURE_NOT_RESOLVED` 中文文案、不新增額外 GET | 部分符合 | **已符合** | 既有 93 例＋新增 6 例＝99／99 |
 
@@ -159,6 +159,10 @@ G6[credential_expiry] assignee_matches=True sup.signing_block=PEOPLE_ROLE_OUT_OF
 | G6 三案例重現與共用契約提案 | 第 5 節；`api/build_contracts.py` `PeopleWorkItem`（未動） | 三案例皆回 `sup.signing_block=PEOPLE_ROLE_OUT_OF_SCOPE` | G6 三案例腳本（0） | 待共用寫入順序釋放後實作 |
 | `validate_docs`／`check_public_repository`／`validate_contracts` | repo scripts | docs PASS；contracts PASS；8 個任務檔 hygiene check clean；`check_public_repository.py` 僅報既有環境 symlink `apps/admin/node_modules` | 見下表（docs 0、contracts 0） | 環境 symlink 不可提交或刪除 |
 | CI `ux5-uat` S19.1 `denied` interaction（`20b3d2a0`） | `apps/admin/src/features/people/PeopleWorkbench.tsx::PeopleContent`（`.people-tabs` 改為 `staff.result.kind === "ready"` 才渲染）；`tests/modules/people/ux5-people-screens.test.mjs` | `20b3d2a0` 拒權時殘留 5 顆 `.people-tabs` 按鈕，CI run `51895309707` job `160445994791` 回 `S19.1 1280/1440/1600 denied interaction`（exit 1）→ 修正後拒權與途中撤權皆 `0` 個殘留控制項 | 見下方 `20b3d2a0` 退修驗證表；`test_people.py` 68／0／0（0）、`tests/modules/people/*.test.mjs` 100／0／0（0）、CI 同款 DOM 指令 295／0／3（0，3 筆皆 `# needs hosted Chrome`） | 實機 Chrome S19.1 probe（`people.mjs`）待新候選 hosted CI `ux5-uat` 執行（本 VM 禁止 dev server／playwright） |
+| **F1 (P0)** 跨分頁交易／衝突明細外洩（`6bd7288e` PR #597 comment `8087795544`） | `apps/admin/src/features/people/PeopleWorkbench.tsx::StaffDetail`（`hideSensitiveDisclosures`／`visibleHistory` 改為所有模式對 `!canViewPersonalTrades(view, identity)` 過濾 `trade_declaration` 與 `conflict_disclosure`）；`tests/modules/people/ux5-people-screens.test.mjs` | `6bd7288e`：`OVERVIEW`/`S19.1` 外洩 `TWSE:2330`/`2026-11`/`TWSE:2317`，`S19.3` 外洩 `TWSE:2317` → 修正後 5 模式全 body 皆 `false`，且法遵／本人仍可見 | 見下方 `6bd7288e` 獨審退修（F1–F4）驗證表；`ux5-people-screens.test.mjs` 11／0／0（0） | **後端未結缺口**：`GET /api/v1/people/staff/{id}`（`apps/api/src/modules/people/service.py` L138）仍回傳原始 `trade_declaration`/`conflict_disclosure` 予非 compliance `STAFF_READERS`（超出本局部前端 PR 範圍） |
+| **F2 (P1)** 到期／撤銷／調職取代授權永久卡在 `待核／待生效`（`6bd7288e` comment `8087795544`） | `apps/admin/src/features/people/ux5State.ts::deriveS211State`（`approvedNotEffective` 排除已到期、`policy_version` 不符、被 `revoke`／`hire`／`departure`／`transfer` 清除之授權，另計 `endedAccessCount`）；`tests/modules/people/ux5-people-screens.test.mjs` | `6bd7288e`：`PROBE2=待核／待生效`、`已核准未生效 1 筆／目前生效 0 筆` → 修正後 `權限有效`、`已核准未生效 0 筆／目前生效 0 筆／已到期或失效 1 筆` | 見下方驗證表；`ux5-people-screens.test.mjs` 11／0／0（0） | 外部 IdP 撤權回執仍為 `NOT_CONNECTED` |
+| **F3 (P1)** 離職再任用／調職未切分任職與授權區間（`6bd7288e` comment `8087795544`） | `apps/admin/src/features/people/ux5State.ts::replayEmploymentState`、`hasReturnedQualification`、`deriveS191State`、`deriveS192State`、`deriveS211State`；`Ux5ScreenPanel.tsx::ScreenActions`（對齊 `service.py::_role_state`） | `6bd7288e`：`PROBE3={"S19.1":"有效","S19.2":"已完成（有效）","S21.1":"權限有效"}` → 修正後 `{"S19.1":"待核驗／未生效","S19.2":"待完成","S21.1":"職責衝突／資格不足"}` | 見下方驗證表；`ux5-people-screens.test.mjs` 11／0／0（0） | 後端 `_role_state` 仍為權威判定；無跨模組通知（G12） |
+| **F4 (P1)** `qualification_required=true` 漏判缺 `review_due_at` 與缺／過期必要訓練（`6bd7288e` comment `8087795544`） | `apps/admin/src/features/people/ux5State.ts::deriveS211State`（補 `reviewMissing` 與 `trainingGap`，對齊 `policy.py::REQUIRED_COURSES` 與 `service.py::_qualification_denial`） | `6bd7288e`：`PROBE4=權限有效`、`MATCH_NO_BLOCK=true` → 修正後 `職責衝突／資格不足`、`MATCH_NO_BLOCK=false` | 見下方驗證表；`ux5-people-screens.test.mjs` 11／0／0（0） | 正式訓練矩陣與定期複核週期仍為 `TBD` |
 
 ### 完整命令結果
 
@@ -196,8 +200,37 @@ G6[credential_expiry] assignee_matches=True sup.signing_block=PEOPLE_ROLE_OUT_OF
 | `PYTHONPATH=.:apps/api/src .venv/bin/python scripts/validate_docs.py` | PASS（14 modules / 250 ops / 229 cases / 182 trace rows） | 0 | 使用 canonical `.venv/bin/python` |
 | `PYTHONPATH=.:apps/api/src .venv/bin/python scripts/validate_contracts.py` | PASS（14 modules / 250 ops / 448 schemas / 64 event contracts / 461 pos / 483 neg） | 0 | 使用 canonical `.venv/bin/python` |
 
+### `6bd7288e` 獨審退修（F1–F4）修復驗證紀錄
+
+審查來源：PR #597 `Antigravity2` 獨審留言 `8087795544`（針對 `6bd7288e8309f3fb2a69afd03087b1aa3443f6ec`）。本輪僅修改 `apps/admin/src/features/people/{PeopleWorkbench.tsx,ux5State.ts,Ux5ScreenPanel.tsx}` 與 `tests/modules/people/{ux5-people-screens.test.mjs,ux5-people-acceptance.md}`，未動後端或共用檔。
+
+- **BEFORE（`6bd7288e` 建置套件 `apps/admin/dist`）→ AFTER（修復後重建套件 `apps/admin/dist/assets/index-C_ag1C_s.js`）動態 probe 實際輸出**：
+
+| Probe | BEFORE（`6bd7288e`） | AFTER（修復後） |
+| --- | --- | --- |
+| `PROBE1_OVERVIEW` | `HAS_TWSE2330=true HAS_2026_11=true HAS_TWSE2317=true` | `HAS_TWSE2330=false HAS_2026_11=false HAS_TWSE2317=false` |
+| `PROBE1_S19.1` | `HAS_TWSE2330=true HAS_2026_11=true HAS_TWSE2317=true` | `HAS_TWSE2330=false HAS_2026_11=false HAS_TWSE2317=false` |
+| `PROBE1_S19.3` | `HAS_TWSE2330=false HAS_2026_11=false HAS_TWSE2317=true` | `HAS_TWSE2330=false HAS_2026_11=false HAS_TWSE2317=false` |
+| `PROBE2_EXPIRED_GRANT_S211` | `STATE=待核／待生效 TEXT_MATCH_PENDING=true` | `STATE=權限有效 TEXT_MATCH_PENDING=false TEXT_MATCH_ENDED=true` |
+| `PROBE3_REHIRE_STATES` | `{"S19.1":"有效","S19.2":"已完成（有效）","S21.1":"權限有效"}` | `{"S19.1":"待核驗／未生效","S19.2":"待完成","S21.1":"職責衝突／資格不足"}` |
+| `PROBE4_NO_REVIEW_NO_TRAINING_S211` | `STATE=權限有效 MATCH_NO_BLOCK=true` | `STATE=職責衝突／資格不足 MATCH_NO_BLOCK=false` |
+
+- **修復後完整驗證命令與結果**（Python 使用 canonical `.venv/bin/python`）：
+
+| 命令 | 結果（pass／fail／skip） | 退出碼 | 備註 |
+| --- | --- | --- | --- |
+| `npm run build --prefix apps/admin` | PASS（4.02s） | 0 | `dist/assets/index-C_ag1C_s.js`（保留既有 chunk > 500 kB 警告） |
+| 內嵌 Node/JSDOM AFTER probe（F1–F4） | PASS | 0 | 輸出見上表 |
+| `node --test tests/modules/people/ux5-people-screens.test.mjs` | 11／0／0（27.06s） | 0 | 既有 7＋F1/F2/F3/F4 回歸 4；0 失敗、0 略過 |
+| `node --test --test-concurrency=2 tests/modules/people/*.test.mjs` | 104／0／0（82.73s） | 0 | 既有 93＋UX5 11；0 失敗、0 略過 |
+| `PYTHONPATH=.:apps/api/src /home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python -m pytest -q tests/e2e/ux5_uat/test_people.py --tb=short` | 68／0／0（113.24s） | 0 | 含 `test_mounted_people_app`（純離線 `TestClient`＋`JSDOM`） |
+| `node --test --test-concurrency=2 apps/admin/tests/*.test.mjs apps/admin/tests/workbench-return-focus.mjs apps/admin/tests/recovery-return-focus.mjs apps/admin/tests/research-revision-validation.mjs tests/modules/people/ux5-*.test.mjs` | 299／0／3（246.72s） | 0 | 3 筆略過皆為既定 `# needs hosted Chrome`（其中 1 筆另含 `and a loopback server`） |
+| `PYTHONPATH=.:apps/api/src /home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python scripts/validate_contracts.py` | PASS（14 modules / 250 ops / 448 schemas / 64 event contracts / 461 pos / 483 neg） | 0 | — |
+| `PYTHONPATH=.:apps/api/src /home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python scripts/validate_docs.py` | PASS | 0 | 更新本文件後重跑確認 |
+
 ## 7. 未驗項與具體限制
 
+- **後端交易／衝突明細暴露缺口（F1 後端項）**：`GET /api/v1/people/staff/{id}`（`apps/api/src/modules/people/service.py` L138）目前仍會對非 compliance 之 `STAFF_READERS`（如 `hr_operator`、`hr_supervisor`）回傳原始 `trade_declaration` 與 `conflict_disclosure` 紀錄。本局部 PR 已於前端所有檢視模式（`overview`、`S19.1`、`S19.2`、`S19.3`、`S21.1`）完全遮罩明細，但伺服器端欄位裁剪仍為未結後端缺口，須另於後端／契約 PR 修復。
 - **共用契約與跨模組缺口**：G6（已提 `assignee_signing_block` 提案，待共用寫入順序釋放）、G1–G4、G7–G8、G10–G16 仍待共用契約、跨模組或公司制度核定。
 - **外部整合**：正式 IdP、外部撤權確認與證據登錄仍為 `NOT_CONNECTED`。
 - **實機瀏覽器與驗收**：本 VM 禁止啟動 dev server、playwright 與 docker compose；1440×900 繁中實機 Edge 畫面驗收、同版 hosted CI 與母卡 `operational_acceptance_sha`／`ux_v5_acceptance_report` 均待後續補齊。局部 PR 不關閉 `UX5-PEOPLE`。
