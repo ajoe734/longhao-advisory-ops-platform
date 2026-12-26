@@ -80,7 +80,7 @@ def compose_pricing(
     # before calling the host so concurrent or recursive installs cannot win twice.
     with _COMPOSITION_LOCK:
         if hasattr(runtime, "_pricing_router") or any(
-            getattr(existing, "prefix", None) in (quotes.prefix, assessments.prefix) for existing in runtime.routers
+            getattr(existing, "prefix", None) in (quotes.prefix, assessments.prefix, "/pricing/plans") for existing in runtime.routers
         ):
             raise PlatformError(500, "PRICING_ALREADY_CONFIGURED")
         runtime._pricing_router = router

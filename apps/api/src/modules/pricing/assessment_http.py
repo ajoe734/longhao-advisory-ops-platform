@@ -16,7 +16,7 @@ from longhao_platform.types import PlatformError, Request as PlatformRequest
 
 from .assessment import Forecast
 from .assessment_service import AssessmentRead, AssessmentService
-from .http import _references, _required
+from .http import _correlation, _references, _required
 
 
 def _revision(request: Request) -> str:
@@ -112,30 +112,37 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
             raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
         revision = _revision(request)
 
-        if request.method == "POST":
-            key = _required(request, "idempotency-key")
-            payload = await _references(request, {"choice", "version"})
-            if (not IDEMPOTENCY_PATTERN.fullmatch(key)
-                    or not re.fullmatch(r"0|[1-9][0-9]{0,9}", payload["version"])):
-                raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
-            saved, replay = await run_in_threadpool(service.save, actor, case_id, revision, key,
-                                                    int(payload["version"]), payload["choice"],
-                                                    lambda: authenticate(identity))
-            return JSONResponse({"version": saved, "choice": payload["choice"]},
-                                headers={"Cache-Control": "no-store", "Idempotency-Replayed": str(replay).lower()})
+        try:
+            if request.method == "POST":
+                key = _required(request, "idempotency-key")
+                payload = await _references(request, {"choice", "version"})
+                if (not IDEMPOTENCY_PATTERN.fullmatch(key)
+                        or not re.fullmatch(r"0|[1-9][0-9]{0,9}", payload["version"])):
+                    raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
+                saved, replay = await run_in_threadpool(service.save, actor, case_id, revision, key,
+                                                        int(payload["version"]), payload["choice"],
+                                                        lambda: authenticate(identity), _correlation(request))
+                return JSONResponse({"version": saved, "choice": payload["choice"]},
+                                    headers={"Cache-Control": "no-store", "Idempotency-Replayed": str(replay).lower()})
 
-        def resolve():
-            reply = service.read(actor, case_id, expected_revision=revision)
-            try:
-                response = _response(reply, service.saved(reply))
-            except (ValueError, OverflowError, TypeError):
-                raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE") from None
-            # Also discard the reply if the issuer or current staff projection changed during I/O.
-            if authenticate(identity) != actor:
-                raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED")
-            return response
+            def resolve():
+                reply = service.read(actor, case_id, expected_revision=revision)
+                try:
+                    response = _response(reply, service.saved(reply))
+                except (ValueError, OverflowError, TypeError):
+                    raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE") from None
+                # Also discard the reply if the issuer or current staff projection changed during I/O.
+                if authenticate(identity) != actor:
+                    raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED")
+                return response
 
-        return await run_in_threadpool(resolve)
+            return await run_in_threadpool(resolve)
+
+        except PlatformError as exc:
+            if (exc.code == "ASSESSMENT_PURPOSE_RESTRICTED"
+                    and await run_in_threadpool(authenticate, identity) != actor):
+                raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED") from None
+            raise
 
     if service and service.writable:
         router.add_api_route("/{opportunity_id}/assessment", read, methods=["POST"], operation_id="save_pricing_assessment")

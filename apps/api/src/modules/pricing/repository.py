@@ -137,10 +137,10 @@ class SQLiteQuoteRepository:
                     version INTEGER NOT NULL, event_type TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
                     correlation_id TEXT NOT NULL, causation_id TEXT, occurred_at TEXT NOT NULL,
                     payload TEXT NOT NULL CHECK (json_valid(payload)), payload_sha256 TEXT NOT NULL,
-                    PRIMARY KEY (tenant, event_id), kind TEXT NOT NULL DEFAULT 'quote',
+                    kind TEXT NOT NULL DEFAULT 'quote',
                     history_id TEXT AS (CASE WHEN kind='quote' THEN quote_id END),
                     journal_id TEXT AS (CASE WHEN kind!='quote' THEN quote_id END),
-                    UNIQUE (tenant, quote_id, kind, version),
+                    PRIMARY KEY (tenant, event_id), UNIQUE (tenant, quote_id, kind, version),
                     FOREIGN KEY (tenant, history_id, version) REFERENCES quote_history,
                     FOREIGN KEY (tenant, journal_id, kind, version) REFERENCES pricing_journal
                 );

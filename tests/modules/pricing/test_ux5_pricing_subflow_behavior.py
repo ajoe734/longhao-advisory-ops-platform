@@ -26,6 +26,7 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
+from modules.pricing.assessment_service import DisclosurePolicy
 from modules.pricing.commands import QuoteScope
 from modules.pricing.composition import compose_pricing
 from modules.pricing.plans import _months_after
@@ -331,7 +332,7 @@ def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host, case):
     def change(actor, op, version, **body):
         return case.send(actor, "POST", path + "/" + op + "_service_plan", body, version=version)
 
-    assert ok(change(SALES, "create", 0, terms_ref="draft"))["status"] == "draft"
+    assert ok(change(SALES, "create", 0, terms_ref="draft"), 201)["status"] == "draft"
     assert ok(change(SALES, "submit", 1))["status"] == "pending_approval"
     assert change(SALES, "decide", 2, evidence_id="approve").status_code == 403
     case.originals.now = NOW + HOUR
@@ -518,7 +519,12 @@ def test_gap_b_n01_an_assessment_can_be_saved(case):
 def test_gap_b_e01_the_owner_learns_that_the_purpose_is_restricted(case):
     grant(case, purpose="other")
     assert assessment(case).status_code == 404
-    case.host.authority.grant = replace(case.host.authority.grant, disclosure_policy="approved-test-v1")
+    policy = DisclosurePolicy(version=1, approved=True, effective_from=LIVE, valid_until=LIVE + HOUR)
+    for invalid in (replace(policy, approved=False), replace(policy, version=0),
+                    replace(policy, valid_until=LIVE), replace(policy, effective_from=LIVE + HOUR)):
+        case.host.authority.grant = replace(case.host.authority.grant, disclosure_policy=invalid)
+        assert assessment(case).status_code == 404
+    case.host.authority.grant = replace(case.host.authority.grant, disclosure_policy=policy)
     restricted = assessment(case)
     assert restricted.status_code == 403 and restricted.json()["code"] == "ASSESSMENT_PURPOSE_RESTRICTED"
     case.host.authority.grant = None

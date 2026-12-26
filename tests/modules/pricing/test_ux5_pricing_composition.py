@@ -125,7 +125,7 @@ def test_failed_install_can_retry_without_partial_mount(runtime, ports):
         assert assessment.get(client, headers=READ)["kind"] == "authorized"
 
 
-@pytest.mark.parametrize("factory", [create_quote_router, create_assessment_router])
+@pytest.mark.parametrize("factory", [create_quote_router, create_assessment_router, lambda *_: APIRouter(prefix="/pricing/plans")])
 def test_existing_manual_router_cannot_be_shadowed(runtime, ports, factory):
     original = factory(runtime.authenticator, None)
     runtime.include_router(original)

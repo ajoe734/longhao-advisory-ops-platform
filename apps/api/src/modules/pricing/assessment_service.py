@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 import json
 from datetime import UTC, datetime
 from typing import Protocol
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from longhao_platform.types import PlatformError, Principal, utc_now
 from longhao_platform.store import IDEMPOTENCY_PATTERN
@@ -29,6 +29,20 @@ class SourceRef:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class DisclosurePolicy:
+    version: int
+    approved: bool
+    effective_from: datetime
+    valid_until: datetime
+
+    def active(self, now: datetime) -> bool:
+        return (type(self.version) is int and self.version > 0 and self.approved is True
+                and all(type(t) is datetime and t.utcoffset() is not None
+                        for t in (self.effective_from, self.valid_until, now))
+                and self.effective_from.astimezone(UTC) <= now.astimezone(UTC) < self.valid_until.astimezone(UTC))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AssessmentGrant:
     principal: Principal
     owner_actor_id: UUID | None
@@ -36,7 +50,7 @@ class AssessmentGrant:
     revision: str
     ref: SourceRef
     save_allowed: bool = False
-    disclosure_policy: str | None = None
+    disclosure_policy: DisclosurePolicy | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -113,6 +127,11 @@ class AssessmentService:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         return grant
 
+    def _disclose(self, grant):
+        policy = grant.disclosure_policy
+        return (grant.owner_actor_id == grant.principal.actor_id and type(policy) is DisclosurePolicy
+                and policy.active(self._clock()))
+
     def read(self, actor: Principal, case_id: UUID, *, expected_revision: str) -> AssessmentRead:
         if (not isinstance(actor, Principal) or actor.enabled is not True or actor.actor_type != "human"
                 or not isinstance(actor.tenant_id, UUID) or not isinstance(actor.actor_id, UUID)
@@ -132,7 +151,7 @@ class AssessmentService:
             raise _provider_error(exc) from None
         if (type(snapshot) is AssessmentSnapshot and type(snapshot.evidence) is Evidence
                 and snapshot.evidence.purpose != "commercial_assessment"
-                and (not _label(grant.disclosure_policy) or snapshot.evidence.purpose != "other")):
+                and (not self._disclose(grant) or snapshot.evidence.purpose != "other")):
             raise _hidden()
 
         # The source may have blocked. Never release even an empty read under a superseded grant.
@@ -156,7 +175,7 @@ class AssessmentService:
         same_source = latest and latest["ref"] == json.loads(json.dumps(asdict(grant.ref), default=str))
         return {"saved_version": len(records), "saved_choice": latest["choice"] if same_source else None}
 
-    def save(self, actor, case_id, revision, key, version, choice, authenticate):
+    def save(self, actor, case_id, revision, key, version, choice, authenticate, correlation):
         if not isinstance(key, str) or not IDEMPOTENCY_PATTERN.fullmatch(key):
             raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
         if choice not in ("original", "proposal", "trial") or type(version) is not int or not 0 <= version < 2**31:
@@ -172,12 +191,11 @@ class AssessmentService:
                 raise PlatformError(409, "ASSESSMENT_SOURCE_REQUIRED")
             document = json.loads(json.dumps(asdict(read.snapshot), default=str))
             document.update(choice=choice, revision=revision)
-            return tx.journal.append("assessment", key, version, document, self._clock(), uuid4())
+            return tx.journal.append("assessment", key, version, document, self._clock(), correlation)
 
         return self._repository.write(actor, case_id, apply)
 
-    @staticmethod
-    def _evaluate(grant: AssessmentGrant, snapshot: AssessmentSnapshot) -> Assessment:
+    def _evaluate(self, grant: AssessmentGrant, snapshot: AssessmentSnapshot) -> Assessment:
         ref = grant.ref
         if (type(snapshot) is not AssessmentSnapshot or type(snapshot.ref) is not SourceRef
                 or type(snapshot.evidence) is not Evidence):
@@ -190,7 +208,7 @@ class AssessmentService:
             if actual != ref or snapshot.evidence.as_of.astimezone(UTC) != ref.as_of:
                 raise _stale()
             if snapshot.evidence.purpose != "commercial_assessment":
-                if (snapshot.evidence.purpose == "other" and _label(grant.disclosure_policy)
+                if (snapshot.evidence.purpose == "other" and self._disclose(grant)
                         and grant.owner_actor_id == grant.principal.actor_id):
                     raise PlatformError(403, "ASSESSMENT_PURPOSE_RESTRICTED")
                 raise _hidden()

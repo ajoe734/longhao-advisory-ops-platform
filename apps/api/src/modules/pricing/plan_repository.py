@@ -271,6 +271,9 @@ class _Transaction(_Reader):
         cmd, before = self.cmd, self.load()
         actions = _DECISIONS.get(cmd.name, ())
         last = plan.releases[-1].snapshot
+        if cmd.name in ("suspend_service_plan", "resume_service_plan") and "evidence_id" in cmd.payload:
+            control = next(c for c in plan.controls if c.evidence_id == cmd.payload["evidence_id"])
+            last = next(r.snapshot for r in plan.releases if r.snapshot.digest == control.version_digest)
         response = {"number": last.number, "digest": last.digest, "status": status}
         event_ids = ()
         # Plan.decide returns the same plan for a decision it already holds. Keep the
