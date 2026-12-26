@@ -22,8 +22,7 @@ from longhao_platform.types import Command, CommandResult, PlatformError, Princi
 
 from .plans import CostItem, Plan, PlanRelease, PlanTerms, PlanVersion, VerifiedBasis, VerifiedDecision
 from .postgres_repository import AuditChain
-from .repository import _StaleSnapshot
-from .repository import _json
+from .repository import _StaleSnapshot, _json
 
 
 # The database checks the same names. A command name is also its idempotency scope.

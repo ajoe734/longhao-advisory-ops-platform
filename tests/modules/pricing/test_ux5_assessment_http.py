@@ -270,5 +270,7 @@ def test_restricted_policy_rechecks_issuer_and_hides_from_non_owner(client, issu
     supervisor = replace(SALES, actor_id=uuid4(), roles=frozenset({"sales_supervisor"}))
     issuer._principals[HEADERS["Authorization"]] = supervisor
     authority.grant = replace(authority.grant, principal=supervisor)
+    source.on_load = None
+    reject(client, 404, "ASSESSMENT_NOT_FOUND", headers={**HEADERS, "If-Match": '"read-6"'})
     source.on_load = lambda: setattr(authority, "grant", replace(authority.grant, revision="read-8"))
     reject(client, 404, "ASSESSMENT_NOT_FOUND")

@@ -673,3 +673,29 @@ def test_journal_race(pg, mode):
         results = sorted(pool.map(run, range(2)))
     assert results == [(1, False), {"replay": (1, True), "append": (2, False),
                                     "conflict": (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")}[mode]]
+
+
+def test_journal_zero_rows_retries_visible_winner(pg):
+    suppress_reservation(pg)
+    pg.db.execute("""
+        CREATE TRIGGER skip_journal BEFORE INSERT ON contract.pricing_journal
+        FOR EACH ROW WHEN (current_setting('pricing.skip_reservation', true) = 'on')
+        EXECUTE FUNCTION public.skip_reservation()
+    """)
+    repo = PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain)
+    key, correlation = str(uuid4()), uuid4()
+    attempts = []
+
+    def append(tx):
+        return tx.journal.append("assessment", key, 0, {"choice": "trial"}, START, correlation)
+
+    def race_winner(tx):
+        attempts.append(tx.db)
+        if len(attempts) == 1:
+            assert not tx.journal.entries("assessment")
+            tx.db.execute("SET LOCAL pricing.skip_reservation = 'on'")
+            assert repo.write(SALES, QUOTE, append) == (1, False)
+        return append(tx)
+
+    assert repo.write(SALES, QUOTE, race_winner) == (1, True)
+    assert len(attempts) == 2 and all(db.closed for db in attempts)

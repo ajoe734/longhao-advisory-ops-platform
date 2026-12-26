@@ -143,7 +143,7 @@ class AssessmentService:
         if self._source is None:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         grant = self._current(actor, case_id)
-        if expected_revision != grant.revision:
+        if expected_revision != grant.revision and grant.owner_actor_id == actor.actor_id:
             raise _stale()
         try:
             snapshot = self._source.load(grant.ref)
@@ -158,7 +158,7 @@ class AssessmentService:
         current = self._current(actor, case_id)
         if current.identity_scope != grant.identity_scope or current.ref.customer_id != grant.ref.customer_id:
             raise _hidden()
-        if current != grant:
+        if current != grant or expected_revision != grant.revision:
             raise _stale()
         result = None if snapshot is None else self._evaluate(grant, snapshot)
         return AssessmentRead(grant, result, snapshot)

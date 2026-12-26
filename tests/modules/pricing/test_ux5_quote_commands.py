@@ -554,3 +554,16 @@ def test_revision_maker_is_persisted_across_assignment_change(service, path, sou
     denied(403, reopened.execute, replace(REVIEW, expected_version=2), new_owner)
     sources.reviews["review"] = replace(sources.reviews["review"], actor_id=str(CHECKER.actor_id))
     assert reopened.execute(replace(REVIEW, expected_version=2), CHECKER).version == 3
+
+
+def test_journal_outbox_failure_rolls_back_audit_and_document(path):
+    repo = SQLiteQuoteRepository(path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TRIGGER fail_event BEFORE INSERT ON quote_outbox "
+                   "BEGIN SELECT RAISE(ABORT, 'outbox failed'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="outbox failed"):
+        repo.write(SALES, QUOTE, lambda tx: tx.journal.append("assessment", str(uuid4()), 0,
+                                                              {"choice": "trial"}, START, uuid4()))
+    with repo.read(SALES, QUOTE) as tx:
+        assert tx.journal.entries("assessment") == []
+    assert counts(path) == (0, 0, 0, 0, 0)
