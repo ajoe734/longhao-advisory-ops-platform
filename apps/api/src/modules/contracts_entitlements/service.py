@@ -800,7 +800,8 @@ class ContractsEntitlementsService:
         def query(state: StoreState) -> ServiceResponse:
             contract = self._stored_contract(state, context.tenant_id, contract_id)
             self._authorize_customer_resource(context, contract.customer_id, {"contract_operator"})
-            contract = contract.for_read(self._clock())
+            now = self._clock()
+            contract = contract.for_read(now)
             signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
             acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
             services = sorted(
@@ -811,7 +812,7 @@ class ContractsEntitlementsService:
                 key=lambda row: (row.starts_at, row.ends_at, row.id),
             )
             service_statuses = {
-                row.contract_service_id: "revoked" if contract.status == "terminated" else row.status
+                row.contract_service_id: row.for_read(contract, now).status
                 for (tenant_id, _), row in state.entitlements.items()
                 if tenant_id == context.tenant_id and row.contract_id == contract.id
             }
@@ -1156,9 +1157,8 @@ class ContractsEntitlementsService:
                 if context.principal_type == "customer" and not permitted(row.feature_code, CUSTOMER_DISPLAY):
                     continue
                 # as_of bounds page membership, never the current authorization check.
-                if self._stored_contract(state, tenant, row.contract_id).termination_due(now):
-                    row = replace(row, status="revoked")
-                elif row.status in {"eligible", "active"} and not permitted(row.feature_code, SERVICE_ACTIVATION):
+                row = row.for_read(self._stored_contract(state, tenant, row.contract_id), now)
+                if row.status in {"eligible", "active"} and not permitted(row.feature_code, SERVICE_ACTIVATION):
                     # Project the current company gate for reads. The evaluation
                     # command owns durable state transitions and outbox events.
                     row = replace(row, status="locked")

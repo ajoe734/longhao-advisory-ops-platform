@@ -443,6 +443,14 @@ class Entitlement:
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
 
+    def for_read(self, contract: Contract, now: datetime) -> Entitlement:
+        """A renewal starting at or after the cutoff can never become available."""
+        if contract.status == "terminated" or contract.termination_due(now):
+            return replace(self, status="revoked")
+        if self.status in {"eligible", "active"} and contract.termination_due(self.valid_from):
+            return replace(self, status="locked")
+        return self
+
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
             "id": self.id,
