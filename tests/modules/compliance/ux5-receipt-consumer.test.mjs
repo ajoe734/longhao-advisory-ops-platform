@@ -29,6 +29,7 @@ const draft = {
 function material(row, version, action) {
   return { id: materialId, tenant_id: tenant, created_by: row.created_by, created_at: at, updated_at: at,
     version, versions: [row], effective_revision: row.state === "approved" ? 1 : null,
+    approval_period: row.state === "approved" ? "in_period" : null,
     allowed_actions: action ? [action] : [], uses: [], metrics_by_source: [] };
 }
 const submit = { operation: "submit_compliance_material", label: "送審 v1", route: path + "/submissions",

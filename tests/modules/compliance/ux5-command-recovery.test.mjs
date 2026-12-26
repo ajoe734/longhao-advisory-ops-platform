@@ -266,7 +266,7 @@ for (const policy of [false, true]) {
 test("even an exact use on a later GET cannot prove the original key", async t => {
   const approved = { ...revision, state: "approved", decisions: [{ ...receipt, evidence: evidence(7) }] };
   const view = { ...material, version: 3, versions: [approved], effective_revision: 1,
-    allowed_actions: ["record_compliance_material_use", "revise_compliance_material"] };
+    approval_period: "in_period", allowed_actions: ["record_compliance_material_use", "revise_compliance_material"] };
   const { model, submit, button, posts, uploads, click, text, find, reads } = await mount(t, {
     [path]: view, roles: ["marketing"],
   });
@@ -455,4 +455,23 @@ test("switching identity during an evidence upload cannot start the old actor's 
   await delay(20);
   assert.equal(posts.length, 0);
   assert.doesNotMatch(text(), /合成內文|第一次附件|合成依據/);
+});
+
+test("缺核准期間或期間狀態時，舊操作清單不能開放新使用", async t => {
+  const approved = { ...revision, state: "approved", decisions: [{ ...receipt, evidence: evidence(7) }] };
+  const view = { ...material, version: 3, versions: [approved], effective_revision: 1,
+    allowed_actions: ["record_compliance_material_use", "revise_compliance_material"] };
+  const { model, button, posts, uploads, click, text } = await mount(t, { [path]: view, roles: ["marketing"] });
+  const label = "記錄 v1 合成使用";
+  assert.ok(!button(label));
+  assert.match(text(), /有效期待核對/);
+  model[path] = { ...view, approval_period: "in_period", versions: [{ ...approved, valid_until: undefined, title: "合成期間缺漏" }] };
+  await click("重新載入");
+  await until(() => text().includes("合成期間缺漏") && text().includes("核准期間資料不完整"));
+  assert.ok(!button(label));
+  assert.doesNotMatch(text(), /目前可用版/);
+  model[path] = { ...view, approval_period: "in_period" };
+  await click("重新載入");
+  await until(() => button(label));
+  assert.deepEqual([posts.length, uploads.length], [0, 0]);
 });

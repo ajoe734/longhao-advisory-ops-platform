@@ -289,6 +289,7 @@ test("使用紀錄保留位置並清空證據，返回時不觸發上傳", async
   const row = ui.rows.B;
   row.effective_revision = 1;
   row.versions[0].state = "approved";
+  row.approval_period = "in_period";
   row.allowed_actions = ["record_compliance_material_use"];
   await ui.open("B");
   ui.edit("placement", "活動 B");

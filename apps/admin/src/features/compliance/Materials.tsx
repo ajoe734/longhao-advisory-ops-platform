@@ -13,14 +13,17 @@ import {
 
 const externalNotice = "內部撤回不會停止通路。撤回後系統會為仍在線的使用位置開立止用案件，並逐通路記錄待撤、未知與已停止。";
 const active = (view: Material) => view.versions.find(row => row.revision === view.effective_revision);
-const hasPeriod = (row: Variant) => !!row.valid_from && !!row.valid_until;
+const hasPeriod = (row?: Variant) => !!row?.valid_from && !!row.valid_until
+  && Date.parse(row.valid_from) < Date.parse(row.valid_until);
+const mayRecordUse = (view: Material) => view.approval_period === "in_period" && hasPeriod(active(view))
+  && view.allowed_actions.includes("record_compliance_material_use");
 const materialState = (state: Variant["state"]) => state === "withdrawn" ? "內部核准已撤回" : states[state];
 
 // A version can be in date while a deviation or a missing policy blocks new use.
 function approvalSummary(material: Material) {
   if (!material.effective_revision) return "目前無核准版";
   const period = material.approval_period;
-  const available = period === "in_period" && material.allowed_actions.includes("record_compliance_material_use");
+  const available = mayRecordUse(material);
   return `目前${available ? "可用" : "核准"}版 v${material.effective_revision} · ${period && Object.hasOwn(periods, period) ? periods[period] : "有效期待核對"}`;
 }
 
@@ -321,6 +324,8 @@ function MaterialDetail({ commands, material, canCreate }: {
         && " · 暫停新增使用，請核對止用案件與適用制度。"}</p>
     {effective && material.approval_period === "expired" && <p role="alert">核准有效期已過，不可用於新發布。請另立新版重新評估，舊核准不會沿用。</p>}
     {effective && material.approval_period === "undeclared" && <p role="alert">原核准未載明有效期間，不能新增使用。請另立新版重審。</p>}
+    {effective && (!material.approval_period || (material.approval_period === "in_period" && !hasPeriod(effective))) &&
+      <p role="alert">核准期間資料不完整，暫停新增使用。請重新載入。</p>}
     {material.versions.slice().reverse().map((row) => {
       const previous = material.versions[row.revision - 2];
       return <details key={row.revision} open={row.revision === latest.revision || undefined}>
@@ -353,14 +358,14 @@ function MaterialDetail({ commands, material, canCreate }: {
       } })} />}
     {allowed("decide_compliance_material") && decision(latest, false)}
     {effective && allowed("withdraw_compliance_material") && decision(effective, true)}
-    {effective && allowed("record_compliance_material_use") &&
+    {effective && mayRecordUse(material) &&
       <ActionForm commands={commands} label={`記錄 v${effective.revision} 合成使用`} complete={saved => saved.uses.length > material.uses.length ? "已保存使用回執。"
           : "通路實際內容與核准版不符。已保存為止用案件，不計入合格使用。"}
         draft={{ action: "record_compliance_material_use", row: effective }}
         operation="record_compliance_material_use"
         subject={`素材 ${material.id} v${effective.revision} 使用`} describe={describe} path={base + "/uses"}
         reapply={{ fields: ["placement", "cost", "opportunities", "conversions"], allowed: next =>
-          next.allowed_actions.includes("record_compliance_material_use") && sameRevision(active(next), effective) }}
+          mayRecordUse(next) && sameRevision(active(next), effective) }}
         prepare={async data => {
           const placement = value(data, "placement");
           const held = readActivity(data);
