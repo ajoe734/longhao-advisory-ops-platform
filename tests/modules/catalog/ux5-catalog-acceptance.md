@@ -220,10 +220,39 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat/test_catalog.py
 | 修正後（`27c0548f`） | 7 通過 | 6 個負例都以 `different catalog intake` 拒絕 |
 | 變異檢查：三欄預期值改抄 `body`，未提交 | 3 失敗、4 通過 | 三個竄改負例會漏放而失敗，所以這組測試能擋下抄回應的寫法 |
 
+## 接續 #569 的回歸與驗收（2026-12-26）
+
+從 `601142f7838ef55a97fc3e9dbaa98022c19bc6d9` 接手，沿用上方逐步對照和 DEV 至 DEV-15 的交付。前候選因合併衝突退回。下列兩個行為缺陷由接手檢查發現。最後一次歸檔沒有未提交的產品差異，更早的拆檔與 QA 草稿保留作對照。可重跑的回歸在 [HTTP 契約測試](test_ux5_catalog_contract.py)，使用正式路由、合成身分和合成來源。
+
+| 觸發情境或驗收項 | 原始碼依據與修改位置 | 舊版重現與修正版結果 | 執行證據 | 未驗範圍 |
+| --- | --- | --- | --- | --- |
+| 主機時區為台北 | `catalog/service.py` 的 `_time` 共用 `wire_time` | `601142f7` 員工清單、歷史與會員清單的時點帶 +08:00，`bebfc0c6` 同一瞬間輸出 UTC Z | `page_times` 退出 1 → 0 | 時區切換使用支援 tzset 的主機 |
+| 已上架 v2，暫停後恢復待同步或遭拒 | `catalog/listing.py` 的 `customer_record` 同時供 `list_public` 和 `staff_facts` 使用 | `601142f7` 和 `abcdc273` 錯誤顯示舊版。自 `41929d01` 起兩種狀態都不可見，收到新回執才顯示 v2。一般改版待同步仍可保留有效前版 | `exchanges_and_events` 退出 1 → 0，核對 12 條路由的請求、回應及目錄事件 | 合成回執 |
+| S02.2 與三條流程原只有 DOM 驗證 | [瀏覽器測試](../../../apps/admin/tests/catalog-layout.test.mjs) 使用建置後的 App 和 `catalog-host.mjs` | `d2e42cc4` 的 Hosted Chrome 在 1440×900 繁中環境走通 A、B、C，含拒絕、未知查原筆、恢復與六個版面檢查點 | [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51932770240/job/160565406720) 退出 0 | 合成埠與 TestClient，未接正式身分 |
+| 組裝後的影響查詢 | 上方 M05 `pantheon_intake/plugin.py` 仍缺 scope、關聯與同步埠 | QA5 注入 resolver 的正例通過，組裝負例仍回 403 | `composed_host_still_refuses_the_unassigned_scope` | 待該檔負責人接線，未放寬權限 |
+| `operational_acceptance_sha` | 實際合併版 | 尚未合併 | 未執行 | 必須記錄 merge SHA |
+| `ux_v5_acceptance_report` | Windows 1440×900，S02.1、S02.2 和 UC-02 全流程 | 尚無合併版報告 | 未執行 | 需重建合併版並驗證實際組裝 |
+
+重現舊版只把測試檔複製到獨立副本。固定 UTC 使第二個案例能到達恢復步驟，第一個案例自行設定台北時區。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+copy=$(mktemp -d)
+git archive 601142f7838ef55a97fc3e9dbaa98022c19bc6d9 | tar -x -C "$copy"
+testfile=tests/modules/catalog/test_ux5_catalog_contract.py
+cp "$testfile" "$copy/$testfile"
+(cd "$copy" && TZ=UTC python3 -m pytest -q -p no:cacheprovider "$testfile" --tb=short)
+python3 -m pytest -q -p no:cacheprovider "$testfile" tests/modules/catalog/test_ux5_catalog_subflow_behavior.py
+```
+
+舊版 2 失敗，`d2e42cc49152806603fc329cf8b45658ad18679a` 連同子流程 31 通過。該版 [CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51932770240) 六項通過，catalog 371 通過，Node 3569 通過且無略過。S02.1 唯讀收據仍為部分驗證。Windows 合成畫面可在建置後設 `$env:CATALOG_SCREENSHOTS` 為輸出目錄，再執行 `node --test apps/admin/tests/catalog-layout.test.mjs`，依 checkout SHA 留圖。
+
+首次同步由 `8bc15462` 比較 `601142f7` 與 `2e94ae10`，從合併後的 `api/build_contracts.py` 產生 `abcdc273`。#606 進入 dev 後再以 `2e94ae10` 比較 `d2e42cc4` 和 `bbf3943e`，僅 `api/schema-index.json` 衝突。兩輪都逐鍵比較 OpenAPI 操作、operation-catalog、schema、fixture 和事件的完整值。相對基準只有單方改動時保留該方，沒有雙方不一致或遺漏。第二輪操作 281、schema 529、fixture 281、事件 74。每輪確切候選 SHA、命令與各自的 CI 見 [PR #569](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/569)。
+
 ## 未驗與 TBD
 
 - 組裝後的端到端結果未驗。組裝應用目前對服務影響一律回 403，見 QA5 `composed_host_still_refuses_the_unassigned_scope`，需等上節 `plugin.py` 接線。
-- 1440×900 真實瀏覽器只跑過 S02.1 的清單、詳情與無權限畫面，收據已成立。S02.2 與三條子流程只有 DOM 行為測試，版面未驗，需由 Windows 驗收環境補跑。
+- 合成來源的 Hosted Chrome 結果如上。合併版 Windows 驗收需另跑。
 - 正式身分的 scope 發放對象、過期門檻、審查期限均為 TBD。
 - 真實 Pantheon 與 LegendFlow 目錄同步未驗，測試使用合成來源與合成回執。
 - `operational_acceptance_sha`、`ux_v5_acceptance_report` 仍缺件，需合併後補。

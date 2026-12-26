@@ -82,6 +82,8 @@ export interface StaffView {
   allowed_changes: ChangeKind[];
   can_review: boolean;
   effective_access?: string[];
+  active_conflict_count?: number;
+  disclosures_redacted?: boolean;
 }
 
 export interface Work {
@@ -94,6 +96,7 @@ export interface Work {
   state: "draft" | "in_review" | "changes_requested" | "ready_to_sign" | "signature_pending" | "signed" | "superseded" | "withdrawn" | "expired";
   expires_at: string;
   signing_block: string | null;
+  assignee_signing_block?: string | null;
   allowed_actions: Array<"recuse" | "assign">;
   eligible_assignees: Pick<Staff, "staff_id" | "name">[];
   history: Array<{
