@@ -83,6 +83,7 @@ class Originals(Sources):
         self.service_plan, self.availability = None, {}
         self.contact_allowed = True
 
+    store = None
     active_codes = frozenset()
     progress = None
 
@@ -103,7 +104,8 @@ class Originals(Sources):
         return reading(plan, self.now, **self.availability)
 
     def plan(self, scope, terms):
-        return self.service_plan, self.service_plan and reading(self.service_plan, self.now, **self.availability)
+        plan = self.store.load() if self.store else self.service_plan
+        return plan, plan and reading(plan, self.now, **self.availability)
 
 
 def preceding_service_end(host, contract_id):
@@ -266,7 +268,7 @@ def host(tmp_path_factory):
         demo = SubscriptionSeeder(client, existing_world(runtime))
         member = synthetic_seed.onboard_customer(demo, synthetic_seed.seed_configuration(demo), "member-a",
                                                  "合成原契約會員", "+886900008613")
-        yield SimpleNamespace(provider=provider, services=services, path=path, originals=originals, authority=authority, source=source, client=client,
+        yield SimpleNamespace(plans=plans, provider=provider, services=services, path=path, originals=originals, authority=authority, source=source, client=client,
                               demo=demo, world=demo.world, member=member)
 
 
@@ -282,6 +284,7 @@ def case(host):
     host.originals.service_plan = active(host)
     host.originals.active_codes = frozenset({current_service(host)["service_code"]})
     host.originals.progress = None
+    host.originals.store = None
     return Case(host, host.originals, host.member["customer_id"], host.member["contract_id"])
 
 
@@ -322,6 +325,7 @@ def tells(body, *words):
 def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host, case):
     path = "/pricing/plans/" + str(uuid4())
     case.originals.now = NOW
+    case.originals.store = host.plans
 
     def change(actor, op, version, **body):
         return case.send(actor, "POST", path + "/" + op + "_service_plan", body, version=version)
@@ -333,9 +337,13 @@ def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host, case):
     ok(change(CHECKER, "decide", 2, evidence_id="approve"))
     case.originals.now = LIVE
     assert ok(case.send(SALES, "GET", path))["status"] == "effective"
+    ok(case.create(), 201)
     case.originals.availability = {"overloaded": True}
     assert ok(case.send(SALES, "GET", path))["status"] == "capacity_insufficient"
     assert ok(change(CHECKER, "suspend", 3, evidence_id="suspend"))["status"] == "suspended"
+    case.originals.availability = {}
+    with case.refuses(409, "QUOTE_PLAN_BLOCKED") as answer:
+        answer(case.review())
     operations = pricing_operations(host)
     if ("POST", QUOTES + "/{quote_id}") not in operations:
         raise BrokenSetup(operations)
