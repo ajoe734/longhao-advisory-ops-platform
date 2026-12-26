@@ -137,7 +137,12 @@ def test_corrected_declaration_keeps_the_returned_original_and_its_restriction(p
     decide(seed, release, reviewer=COMPLIANCE)
     request_signature(seed, version, content, etag)
 
-    assert [row for row in staff(seed).body["history"] if row["kind"] == kind][0] == returned
+    assert [row for row in staff(seed, COMPLIANCE).body["history"] if row["kind"] == kind][0] == returned
+    assert [row for row in staff(seed, SIGNER).body["history"] if row["kind"] == kind][0] == returned
+    hr_view = staff(seed, HR).body
+    assert [row for row in hr_view["history"] if row["kind"] in {"trade_declaration", "conflict_disclosure", "clear_conflict"}] == []
+    assert hr_view["disclosures_redacted"] is True
+    assert hr_view["active_conflict_count"] == (0 if kind == "trade_declaration" else 1)
     assert receipts(runtime, seed, returned["id"]) == [
         ("people.change_requested", original.body), ("people.change_returned", returned)]
 
