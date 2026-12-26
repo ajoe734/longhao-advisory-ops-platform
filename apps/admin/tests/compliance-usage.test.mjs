@@ -197,7 +197,9 @@ test("S18.2 withdrawing opens tracked work, and each channel is confirmed for it
   assert.equal(maker.button(`發起止用：${partner}`), undefined);
   assert.ok(!maker.text(usage).includes("同時送出的原因"));
 
-  await channel({ kind: "takedown", channel: "website", placement_ref: "home-banner", outcome: "stopped" });
+  const first = open.targets.find(target => target.placement_ref === "home-banner");
+  await channel({ kind: "takedown", request_id: first.takedown.request_id,
+    channel: "website", placement_ref: "home-banner", outcome: "stopped" });
   await maker.submit(`查原撤回結果：${home}`);
   await maker.seen("待撤回 0 · 結果未知 1 · 已確認停止 1", usage);
   await maker.submit(`查原撤回結果：${partner}`);

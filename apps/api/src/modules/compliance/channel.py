@@ -21,8 +21,8 @@ _FACT = Draft202012Validator({"oneOf": [{
     "properties": {"kind": {"const": "publication"}, "material_id": _TEXT, "channel": _TEXT, "placement_ref": _TEXT,
                    "audience": _TEXT, "purpose": _TEXT, "content": {"type": "string", "minLength": 1, "maxLength": 12000}},
 }, {
-    "type": "object", "additionalProperties": False, "required": ["kind", "channel", "placement_ref", "outcome"],
-    "properties": {"kind": {"const": "takedown"}, "channel": _TEXT, "placement_ref": _TEXT,
+    "type": "object", "additionalProperties": False, "required": ["kind", "request_id", "channel", "placement_ref", "outcome"],
+    "properties": {"kind": {"const": "takedown"}, "request_id": _ID, "channel": _TEXT, "placement_ref": _TEXT,
                    "outcome": {"enum": ["stopped", "unknown"]}},
 }, {
     "type": "object", "additionalProperties": False,
@@ -45,7 +45,7 @@ class SyntheticChannel:
         self.tenant_id = tenant_id
         self._lock = Lock()
         self._pages: dict[tuple[str, str], dict[str, Publication]] = {}
-        self._stops: dict[tuple[str, str], tuple[str, datetime]] = {}
+        self._stops: dict[tuple[UUID, str, str], TakedownReceipt] = {}
         self._incidents: dict[tuple[UUID, UUID], IncidentAcceptance] = {}
         self._expenses: dict[tuple[UUID, UUID], ActivityExpense] = {}
 
@@ -65,7 +65,10 @@ class SyntheticChannel:
         now = datetime.now(timezone.utc)
         with self._lock:
             if fact["kind"] == "takedown":
-                self._stops[fact["channel"], fact["placement_ref"]] = fact["outcome"], now
+                key = UUID(fact["request_id"]), fact["channel"], fact["placement_ref"]
+                self._stops[key] = TakedownReceipt(
+                    tenant_id, *key, f"synthetic-channel:{uuid4()}", fact["outcome"],
+                    now if fact["outcome"] == "stopped" else None)
             elif fact["kind"] == "incident_accepted":
                 key = UUID(fact["material_id"]), UUID(fact["escalation_id"])
                 accepted = IncidentAcceptance(tenant_id, *key, UUID(fact["incident_id"]), now)
@@ -96,11 +99,7 @@ class SyntheticChannel:
         return UsageReadback(tenant_id, material_id, f"synthetic-channel:{uuid4()}", pages)
 
     def takedown_result(self, tenant_id: UUID, request: Mapping[str, Any]) -> TakedownReceipt | None:
-        with self._lock:
-            found = self._stops.get((request["channel"], request["placement_ref"]))
-        if tenant_id != self.tenant_id or found is None:
+        if tenant_id != self.tenant_id:
             return None
-        outcome, at = found
-        return TakedownReceipt(
-            tenant_id, UUID(request["request_id"]), request["channel"], request["placement_ref"],
-            f"synthetic-channel:{uuid4()}", outcome, at if outcome == "stopped" else None)
+        with self._lock:
+            return self._stops.get((UUID(request["request_id"]), request["channel"], request["placement_ref"]))

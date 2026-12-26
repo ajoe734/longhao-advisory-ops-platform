@@ -865,6 +865,42 @@ def places(case):
     return {item["placement_ref"]: item for item in case["targets"]}
 
 
+def test_stop_receipt_belongs_to_one_request_even_when_materials_share_a_placement(platform):
+    client, runtime = platform
+    desk = Site(client, runtime.compliance_usage_source)
+
+    def request_stop():
+        approved = desk.approved()
+        view, _ = usage(desk, approved, approved["versions"][0], placement_ref=POST)
+        withdraw(desk, view)
+        review = desk.review(view["id"])
+        return desk.step(TAKEDOWN, review, MARKETING)
+
+    def declare(**extra):
+        return client.post("/internal/platform/world/compliance-channel",
+                           headers={"Authorization": "Bearer synthetic-platform-admin"},
+                           json={"kind": "takedown", "channel": "website", "placement_ref": POST,
+                                 "outcome": "stopped", **extra})
+
+    def stop_target(review):
+        return places(review["deviations"][0])[POST]
+
+    first, second = request_stop(), request_stop()
+    first_id = stop_target(first)["takedown"]["request_id"]
+    assert first_id != stop_target(second)["takedown"]["request_id"]
+    unbound = declare()
+    second = desk.step(RECHECK, second, MARKETING)
+    assert stop_target(second)["status"] == "unknown"
+    problem(unbound, 422, "SYNTHETIC_CHANNEL_FACT_INVALID")
+    assert declare(request_id=first_id).status_code == 201
+    first = desk.step(RECHECK, first, MARKETING)
+    assert stop_target(first)["status"] == "stopped"
+    second = desk.step(RECHECK, second, MARKETING)
+    assert stop_target(second)["status"] == "unknown"
+    assert stop_target(second)["takedown"]["receipt"] is None
+    assert second["new_use_blocked"]
+
+
 def test_activity_allocation_and_incident_acceptance_never_rewrite_receipts(platform, monkeypatch):
     client, runtime = platform
     channel = runtime.compliance_usage_source
