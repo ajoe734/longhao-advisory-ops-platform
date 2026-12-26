@@ -2241,6 +2241,14 @@ def _legacy_task_wakeup(reason: str | None) -> bool:
     return (reason or "").startswith("status:") or reason in ("handoff_pending", "assignee_changed", "reviewer_changed")
 
 
+def _legacy_wakeup_held(live: dict[str, Any], queued: Any) -> bool:
+    # A watcher event has no authority to release a blocker or take over a
+    # review. After resumption only fresh work may wake the owner.
+    return any(isinstance(task, dict) and (
+        task.get("status") == "blocked" or is_failed_evidence_request(task.get("acceptance_review_request"))
+    ) for task in (live, queued))
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -2279,9 +2287,10 @@ def start_worker_for_request(
 
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
-    if request.task_id and _legacy_task_wakeup(request.reason):
+    legacy_wakeup = request.task_id and _legacy_task_wakeup(request.reason)
+    if legacy_wakeup:
         live = task_index_from_status(config, load_status(config)).get(request.task_id) or {}
-        if is_failed_evidence_request(live.get("acceptance_review_request")):
+        if _legacy_wakeup_held(live, request_metadata.get("task")):
             return False, "dispatch_acceptance_review_changed", None
     # A retry can retain metadata from an earlier phase. Derive access anew.
     for name in ("dispatch_access", "dispatch_merge_sha", "failed_evidence_snapshot"):
@@ -2533,12 +2542,13 @@ def start_worker_for_request(
         )
         return False, reason, None
 
-    if development_owner_dispatch and request.task_id:
+    if legacy_wakeup or (development_owner_dispatch and request.task_id):
         # Worktree I/O can outlast handoff, review and even merge. Never
         # convert a development prompt into a collection attempt in place.
         current_map = task_index_from_status(config, load_status(config))
-        error = dispatch_contract_error(current_map, target)
-        if error:
+        if legacy_wakeup and _legacy_wakeup_held(current_map.get(request.task_id) or {}, task_payload):
+            return False, "dispatch_acceptance_review_changed", None
+        if development_owner_dispatch and (error := dispatch_contract_error(current_map, target)):
             return False, error, None
 
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
@@ -6708,8 +6718,8 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
     reason = str(event.get("reason") or "")
     if reason not in TASK_DISPATCH_REASONS:
         task = task_map.get(event.get("task_id")) or {}
-        if _legacy_task_wakeup(reason) and is_failed_evidence_request(task.get("acceptance_review_request")):
-            return "Only the frozen evidence request may dispatch this task."
+        if _legacy_task_wakeup(reason) and _legacy_wakeup_held(task, (event.get("metadata") or {}).get("task") or event.get("task")):
+            return "A blocked task or evidence review cannot dispatch via a watcher event."
         return orphaned_queue_event_skip_message(event, task_map)
 
     expected_key = current_dispatch_event_key(config, event, task_map)

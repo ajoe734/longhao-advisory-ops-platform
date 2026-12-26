@@ -190,10 +190,33 @@ class FailedEvidenceDispatchTests(FailedEvidenceDispatchBoard, unittest.TestCase
             self.assertFalse(self.dispatch())
         self.assertEqual(self.events(), [])
 
-    def test_watcher_replay_cannot_bypass_capacity_dispatch(self):
+    def enable_blocked_watcher(self):
         self.config.update(schema={"tasks_path": "tasks", "handoffs_path": "handoffs", "task_id_field": "id",
                                    "status_field": "status", "assignee_field": "owner", "reviewer_field": "reviewer"},
                            events={"enqueue_runtime_events": True, "status_targets": {"blocked": "owner"}})
+
+    def test_watcher_cannot_wake_owner_after_blocked_head_changes(self):
+        self.enable_blocked_watcher()
+        supervisor.run_scan(self.config, self.state, replay=True)
+        event, = self.events()
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_HEAD_SHA": self.product})
+        self.restart()
+        supervisor.run_scan(self.config, self.state, replay=True)
+        self.process()
+        self.deliver.assert_not_called()
+        self.assertFalse(self.dispatch())
+        self.assertFalse(supervisor.start_worker_for_request(
+            self.config, self.state, {}, supervisor.build_request(self.config, event),
+            queue_event_id="replay", attempt_count=2, event_id_for_log=None)[0])
+        self.call("resume-blocked", "in_progress", "Repair now authorized", actor="Supervisor")
+        self.assertTrue(supervisor.stale_dispatch_skip_message(self.config, event, {"TOOL": self.task()}))
+        self.assertTrue(self.dispatch())
+        self.process()
+        self.deliver.assert_called_once()
+        self.assertEqual(self.deliver.call_args.args[0].metadata["dispatch_role"], "owner")
+
+    def test_watcher_replay_cannot_bypass_capacity_dispatch(self):
+        self.enable_blocked_watcher()
         supervisor.run_scan(self.config, self.state, replay=True)
         replay, = self.events()
         self.assertEqual(replay["reason"], "status:blocked")
