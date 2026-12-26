@@ -16,7 +16,7 @@ import pytest
 
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.synthetic_world import existing_world
-from longhao_platform.types import Request
+from longhao_platform.types import PlatformError, Request
 from modules.catalog import CatalogRepository, PortfolioCatalogService
 from modules.catalog.synthetic import SyntheticCatalogSync
 from modules.catalog.service_impact import ServiceLink, ServiceLinkSnapshot
@@ -377,8 +377,9 @@ def test_composed_catalog_relay_preserves_intake_and_does_not_reassess_copy(asse
     assert world.modules["M05"].consumer.consume(events[-1]).status == "duplicate"
 
 
-def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(assembled, monkeypatch):
-    from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_configuration
+@pytest.mark.parametrize("association", ["active_service", "pending_signature"])
+def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(assembled, monkeypatch, association):
+    from longhao_platform.synthetic_seed import SERVICE_CODE, TAX_MAPPING_VERSION, Seeder, iso, onboard_customer, seed_configuration
     from qa.test_ux_v4_matching import catalog, matching_snapshot, ready_profile
 
     world = existing_world(assembled.http.app.state.runtime)
@@ -397,9 +398,19 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     unaffected = matching_snapshot(world, second)
     assert before[0].runs[-1].decision.eligible[MODEL].listing.listing_version == 1
 
-    # The provider links a real synthetic M02 service, not a customer ID supplied by staff.
+    # M02 service and M01 draft come from their owners, never from a staff-supplied customer ID.
+    ref = first["contract_service_id"]
+    if association == "pending_signature":
+        ref = seed.call("cms-operator", "POST", "/applications", {
+            "customer_id": first["customer_id"], "package_version_id": config["package_id"],
+            "intent": "new", "service_selections": [{
+                "service_code": SERVICE_CODE, "offer_version": "offer-2026.11", "quantity": 1,
+                "billing_interval": "year", "quoted_price": {"amount": "36000.00", "currency": "TWD"},
+                "tax_mapping_version": TAX_MAPPING_VERSION,
+            }],
+        }).body["id"]
     assembled.links.replace(MODEL, [
-        ServiceLink(TENANT, MODEL, "active_service", UUID(first["contract_service_id"]), 1),
+        ServiceLink(TENANT, MODEL, association, UUID(ref), 1),
         ServiceLink(TENANT, MODEL, "contract_terminated", UUID(ENDED), 1),
     ])
     body = catalog_snapshot(str(uuid4()), source_version=2)
@@ -412,7 +423,8 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     assert response.status_code == 200, response.text
     decision = response.json()
     event, = [e for e in world.events if e["event_type"] == "portfolio.catalog_reassessment_required"]
-    assert event["payload"]["affected_service_refs"] == [first["contract_service_id"]]
+    assert event["payload"]["affected_service_refs"] == ([ref] if association == "active_service" else [])
+    assert event["payload"]["affected_application_refs"] == ([ref] if association == "pending_signature" else [])
     delivery, = [d for d in world.deliveries if d.event_id == event["event_id"]]
     assert (delivery.target, delivery.status) == ("M03", "applied"), world.failures
     assembled.sync.acknowledge(decision["id"], decision["reviews"][-1]["id"])
@@ -428,7 +440,19 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     assert after[0].runs[:-1] == before[0].runs
     candidate, = after[0].runs[-1].decision.candidates
     assert (candidate.listing.listing_version, candidate.reason) == (2, "risk_outside_profile")
-    assert world.modules["M03"].consumer.consume(event).status == "duplicate"
+    consumer = world.modules["M03"].consumer
+    assert consumer.consume(event).status == "duplicate"
+    for altered, code in [
+        (dict(event, tenant_id=str(uuid4())), "CATALOG_EVENT_OUTSIDE_SCOPE"),
+        (dict(event, aggregate_id=str(uuid4())), "CATALOG_EVENT_BINDING_MISMATCH"),
+        (dict(event, payload_sha256="0" * 64), "CATALOG_EVENT_BINDING_MISMATCH"),
+        (dict(event, correlation_id=str(uuid4())), "CATALOG_EVENT_REPLAY_MISMATCH"),
+    ]:
+        with pytest.raises(PlatformError) as exc:
+            consumer.consume(altered)
+        assert exc.value.code == code
+    # A syntactically correct event without corresponding committed evidence is retriable.
+    assert consumer.consume(dict(event, event_id=str(uuid4()))).status == "retry"
     world.tick()
     assert matching_snapshot(world, first) == after
     assert matching_snapshot(world, second) == unaffected
