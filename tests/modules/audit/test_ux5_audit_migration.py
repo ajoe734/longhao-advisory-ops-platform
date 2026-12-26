@@ -253,7 +253,7 @@ def check_archived_originals(client, saved):
             WHERE c.tenant_id=%s AND c.plan_id=%s ORDER BY c.capture_position
         """, (tenant, UUID(saved["id"]))).fetchall()
     for version, (row, sample, original) in enumerate(
-        zip(rows, saved["samples"], reversed(ORIGINALS[::2]), strict=True), start=3
+        zip(rows, saved["samples"], CAPTURE_ORDER, strict=True), start=3
     ):
         sample_id, captured, event_version, checksum, length, *asset = row
         assert (str(sample_id), captured, event_version) == (sample["id"], version, 1)
@@ -327,3 +327,32 @@ def test_reinstall_refused_with_committed_receipt_and_originals(cluster):
         replay = remediate()
         assert recovery.success(replay) == result and replay.headers["Idempotency-Replayed"] == "true"
         assert history() == committed
+
+
+CAPTURE_ORDER = tuple(reversed(ORIGINALS[::2]))
+
+
+def test_restart_originals_after_provider_revision(monkeypatch):
+    """Exercise the hosted writer and HTTP archive expectations without a PG server."""
+    from functools import partial
+
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.synthetic_world import existing_world
+    from modules.audit import http
+    from modules.audit.service import AuditService
+
+    monkeypatch.setattr(http, "AuditService", partial(AuditService, sampling_policy=recovery.POLICY))
+    runtime = recovery.PlatformRuntime.bootstrap(PlatformConfig(environment="test"),
+                                                 authenticator=recovery.ExtendedSyntheticAuth())
+    provider = recovery.restart_source()
+    finance = existing_world(runtime).service("M14", "service")
+    monkeypatch.setattr(finance, "list_audit_events", provider.list_audit_events)
+    monkeypatch.setattr(finance, "audit_population_manifest", provider.audit_population_manifest, raising=False)
+    with recovery.TestClient(recovery.create_app(runtime)) as client:
+        saved = recovery.write_plan(client)
+        for row in provider.rows:
+            row["after_sha256"] = "b" * 64
+        for sample, original in zip(saved["samples"], CAPTURE_ORDER, strict=True):
+            path = f"/plans/{saved['id']}/samples/{sample['id']}/evidence"
+            evidence = recovery.success(get(client, path, REVIEWER))
+            assert evidence == {**original, "captured_at": sample["captured_at"], "source_sha256": sample["source_sha256"]}
