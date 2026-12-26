@@ -23,7 +23,16 @@ const fromTaipei = (value: string) => new Date(value + "+08:00").toISOString();
 // Original notices may have more precision than a native date picker or JS Date.
 function noticeTime(value: string, original: boolean) {
   if (!value) return null;
-  if (original) return instantMicros(value) === null ? null : value;
+  if (original) {
+    const instant = instantMicros(value);
+    if (instant === null) return null;
+    if (value.endsWith("Z")) return value;
+    // Send the UTC wire format. Only the whole seconds need timezone
+    // conversion, so keep the notice's fractional digits outside JS Date.
+    const seconds = new Date(value.slice(0, 19) + value.slice(-6)).toISOString().slice(0, 19);
+    const utc = seconds + value.slice(19, -6) + "Z";
+    return instantMicros(utc) === instant ? utc : null;
+  }
   if (!Number.isFinite(Date.parse(value + "+08:00"))) return null;
   return fromTaipei(value);
 }

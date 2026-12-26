@@ -54,6 +54,9 @@ from .repository import InMemoryRepository, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+# Retain support for equivalent explicit offsets from existing callers, but
+# never silently truncate a timestamp when verifying a notice or consent.
+_TERMS_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:[0-5]\d)", re.ASCII)
 _PENDING_STATES = {"pending_company_acceptance"}
 _AMENDMENT_TYPES = {"upgrade", "renewal", "scope_change"}
 # Terms the customer must confirm again; staff cannot change them on their own.
@@ -584,7 +587,7 @@ class ContractsEntitlementsService:
             )
             if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
                 raise ConflictError("a contract already exists for this application", code="contract_already_exists")
-            intended_effective_at = self._parse_time(body["intended_effective_at"], "intended_effective_at")
+            intended_effective_at = self._terms_time(body["intended_effective_at"], "intended_effective_at")
             consent = [terms["start_consent_evidence_id"]] if "start_consent_evidence_id" in terms else []
             if consent:
                 if intended_effective_at <= now:
@@ -845,7 +848,7 @@ class ContractsEntitlementsService:
             raise ValidationError("amendment_type is not supported", field_name="amendment_type")
         new_package_version_id = require_uuid(body["new_package_version_id"], "new_package_version_id")
         self._validate_service_selections(body["service_selections"])
-        effective_at = self._parse_time(body["effective_at"], "effective_at")
+        effective_at = self._terms_time(body["effective_at"], "effective_at")
         consent_id = body.get("customer_consent_evidence_id")
         if consent_id is not None:
             consent_id = require_uuid(consent_id, "customer_consent_evidence_id")
@@ -958,8 +961,8 @@ class ContractsEntitlementsService:
         evidence_id = require_uuid(body["customer_request_evidence_id"], "customer_request_evidence_id")
         if not isinstance(body["refund_evaluation_required"], bool):
             raise ValidationError("refund_evaluation_required must be boolean", field_name="refund_evaluation_required")
-        effective_at = self._parse_time(body["effective_at"], "effective_at")
-        requested_at = self._parse_time(body["requested_at"], "requested_at")
+        effective_at = self._terms_time(body["effective_at"], "effective_at")
+        requested_at = self._terms_time(body["requested_at"], "requested_at")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
@@ -1520,6 +1523,11 @@ class ContractsEntitlementsService:
         if current != expected:
             raise StaleVersionError("resource version has changed", current_version=current)
 
+    def _terms_time(self, value: str, field_name: str) -> datetime:
+        if not isinstance(value, str) or not _TERMS_TIME.fullmatch(value):
+            raise ValidationError("請核對原件日期、時間與時區，小數秒最多六位。", field_name=field_name)
+        return self._parse_time(value, field_name)
+
     @staticmethod
     def _parse_time(value: str, field_name: str) -> datetime:
         try:
@@ -1527,7 +1535,7 @@ class ContractsEntitlementsService:
             if parsed.tzinfo is None:
                 raise ValueError
             return parsed.astimezone(timezone.utc)
-        except (ValueError, AttributeError) as exc:
+        except (ValueError, AttributeError, OverflowError) as exc:
             raise ValidationError(f"{field_name} must be an RFC3339 timestamp", field_name=field_name) from exc
 
     @staticmethod
