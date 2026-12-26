@@ -10,7 +10,7 @@ from threading import RLock
 from typing import Protocol
 
 from longhao_platform.types import PlatformError, utc_now
-from modules.contracts_entitlements.domain import Contract, canonical_hash, wire_time
+from modules.contracts_entitlements.domain import Contract, ContractService, canonical_hash, wire_time
 from modules.customer_identity_application.domain import ActorContext
 from modules.matching.rules import evaluate
 
@@ -411,7 +411,7 @@ class Subscriptions:
         # does not replace the current price or payment until its agreed start.
         started = max((row.valid_from for row in covered if row.valid_from <= now), default=None)
         renewal = ()
-        if started is not None and started > contract.intended_effective_at:
+        if contract and started is not None and started > contract.intended_effective_at:
             renewal = self._read("M02", lambda state: tuple(
                 state.contract_services[tenant, row.contract_service_id] for row in covered if row.valid_from == started))
         terms = replace(record, selections=tuple(row.features_snapshot for row in renewal)) if renewal else record
@@ -586,17 +586,27 @@ class Subscriptions:
             return "eligible"
         return "locked"
 
-    def _payment(self, record: Selection, contract, renewal) -> dict:
+    def _payment(self, record: Selection, contract: Contract | None, renewal: tuple[ContractService, ...]) -> dict:
         """Report a receipt only for the period it covers, including after termination."""
         tenant, app_id = record.tenant_id, record.application_id
         payments = self.world.service("M02", "payments")
-        if renewal:
+        if contract and renewal:
             refs = {payments.period_ref(tenant, row.id) for row in renewal}
             if None not in refs:
                 # A single payment ID must never stand in for separate invoices.
                 return {"state": "confirmed", "id": next(iter(refs)) if len(refs) == 1 else None}
-            version = self._read("M02", lambda state: state.company_acceptances[tenant, contract.company_acceptance_id].payment_condition_version)
-            return {"state": "pending" if payments.required(tenant, version) else "not_required", "id": None}
+            version = self._read("M02", lambda state: state.company_acceptances[
+                tenant, contract.company_acceptance_id].payment_condition_version)
+            if not payments.required(tenant, version):
+                return {"state": "not_required", "id": None}
+            periods = {row.id: row for row in renewal if not payments.period_ref(tenant, row.id)}
+            def unanswered(state):
+                # Never guess which transaction to trace when several are outstanding.
+                candidates = [row.id for (owner, _), row in state.payments.items()
+                              if owner == tenant and row.application_id == app_id and row.status in {"pending", "authorized"}
+                              and self._renewal_lines(contract, periods, row, state.invoices.get((tenant, row.invoice_id)))]
+                return candidates[0] if len(candidates) == 1 else None
+            return {"state": "pending", "id": self._read("M14", unanswered)}
         condition = payments.condition_ref(tenant, app_id)
         received = payments.received_refs(tenant, app_id)
         original = condition or (received[-1] if received else None)
@@ -826,6 +836,25 @@ class Subscriptions:
         m02.repository.atomic(lambda state: m02._audit(
             state, context, "retry_activation_sync", "contract", contract.id, contract.version, correlation, result, reason))
 
+    @staticmethod
+    def _renewal_lines(contract: Contract, periods: dict[str, ContractService], payment, invoice) -> tuple[str, ...]:
+        """Use the same original invoice for a pending lookup and a confirmed renewal."""
+        if (invoice is None or payment.application_id != contract.application_id
+                or payment.customer_id != contract.customer_id or invoice.customer_id != contract.customer_id
+                or invoice.contract_id != contract.id or payment.amount != invoice.total_amount
+                or payment.currency != invoice.currency or invoice.currency != contract.currency):
+            return ()
+        covered = []
+        for line in invoice.lines:
+            period = periods.get(line.contract_service_id)
+            if (period is None or period.id in covered or line.service_code != period.service_code
+                    or line.service_period_start != period.starts_at.date() or line.service_period_end != period.ends_at.date()
+                    or line.tax_mapping_version != period.tax_profile_ref or line.quantity != period.features_snapshot["quantity"]
+                    or line.untaxed_amount + line.tax_amount != Decimal(period.untaxed_contract_amount) * line.quantity):
+                return ()
+            covered.append(period.id)
+        return tuple(covered)
+
     def renewed_periods_paid(self, tenant: str, app_id: str, payment_id: str) -> tuple[str, ...]:
         """Renewed periods this payment covers. Every invoice line must match one renewed period and its price."""
         contract = self._read("M02", lambda state: state.contracts.get(
@@ -838,17 +867,9 @@ class Subscriptions:
 
         def query(state):
             payment = state.payments.get((tenant, payment_id))
-            invoice = state.invoices.get((tenant, payment.invoice_id)) if payment else None
-            if (invoice is None or payment.status != "paid" or payment.application_id != app_id
-                    or payment.customer_id != contract.customer_id or invoice.contract_id != contract.id
-                    or payment.amount != invoice.total_amount or payment.currency != invoice.currency):
+            if payment is None or payment.status != "paid":
                 return ()
-            for line in invoice.lines:
-                period = periods.get(line.contract_service_id)
-                if (period is None or line.quantity != period.features_snapshot["quantity"]
-                        or line.untaxed_amount + line.tax_amount != Decimal(period.untaxed_contract_amount) * line.quantity):
-                    return ()
-            return tuple(line.contract_service_id for line in invoice.lines)
+            return self._renewal_lines(contract, periods, payment, state.invoices.get((tenant, payment.invoice_id)))
         return self._read("M14", query) or ()
 
     def matches_payment(self, tenant: str, app_id: str, payment_id: str) -> bool:
