@@ -1,4 +1,5 @@
 import { changeLabels, existingServiceLabels } from "./modelStatus";
+import { formatTime } from "./PortfolioSourceDetails";
 import { ServiceDecisions, serviceDecisions, undecidedServices } from "./ServiceDecisions";
 import { affectedCount } from "./serviceImpact";
 import type {
@@ -23,6 +24,11 @@ export interface Subject { record: CatalogListRow; baseline: PortfolioCatalogRec
 const isMaterial = (record: CatalogListRow) => record.change_classification === "material_change";
 /** Approving a newer revision ends the pause of the one it replaces. */
 const endsPause = (baseline: Subject["baseline"]) => baseline?.listing_state === "paused";
+function scheduledStart(baseline: Subject["baseline"], now: number) {
+  const start = baseline?.listing_state === "approved" && baseline.effective_at;
+  return start && Date.parse(start) > now ? start : undefined;
+}
+
 export const needsImpact = ({ record, baseline }: Subject, action?: ReviewAction) =>
   action === "pause" || (action === "compliance_approved" && (isMaterial(record) || endsPause(baseline)));
 
@@ -45,11 +51,15 @@ export function readDecision(
     draft.change_classification = value("change_classification") as ChangeClass;
   }
   if (action === "compliance_approved") {
-    if (value("effective_at")) {
-      const at = taipeiInstant(value("effective_at"));
-      if (at > Date.now()) draft.effective_at = new Date(at).toISOString();
-      else issues.push({ name: "effective_at", message: "生效時間須晚於現在，不可回填" });
-    }
+    const now = Date.now();
+    const start = scheduledStart(baseline, now);
+    const stated = value("effective_at");
+    const at = stated ? taipeiInstant(stated) : now;
+    if (start && at < Date.parse(start)) {
+      issues.push({ name: "effective_at", message: `不得早於前一版的生效時間（台北時間 ${formatTime(start)}）` });
+    } else if (stated && (!Number.isFinite(at) || at <= now)) {
+      issues.push({ name: "effective_at", message: "生效時間須晚於現在，不可回填" });
+    } else if (stated) draft.effective_at = new Date(at).toISOString();
     if (impact) draft.service_impact_sha256 = impact.preview_sha256;
     if (isMaterial(record) && impact && affectedCount(impact)) {
       issues.push(...required(fields, [["plan_existing", "既有訂閱處理"], ["plan_applications", "待簽申辦處理"], ...planFields]));
@@ -102,6 +112,7 @@ export function ReviewDecisionFields({ record, baseline, action, fields, impact 
   action: ReviewAction; fields: Fields; impact: KnownImpact | undefined;
 }) {
   const { control, note, value } = fields;
+  const start = scheduledStart(baseline, Date.now());
   return <>
     {action === "product_verified" && <p>送審會凍結這一版的說明與來源快照，仍不可新訂閱。要改內容請另存說明新版。</p>}
     {action === "research_verified" && (record.baseline
@@ -113,7 +124,7 @@ export function ReviewDecisionFields({ record, baseline, action, fields, impact 
         </select>{note("change_classification")}</label>
       : <p>這是新模型，沒有前一核准版可判定變更。</p>)}
     {action === "compliance_approved" && <>
-      <label>生效時間（台北時間，留空為核定當下）
+      <label>生效時間（台北時間，{start ? `最早為 ${formatTime(start)}` : "留空為核定當下"}）
         <input type="datetime-local" {...control("effective_at")} />{note("effective_at")}</label>
       {isMaterial(record) && (impact && affectedCount(impact)
         ? <>
