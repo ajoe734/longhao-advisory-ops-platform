@@ -1,5 +1,5 @@
 import { dataGapSession, improvementSession } from "./AnalyticsImprovementSession";
-import { AnalyticsImprovementHandoff, type ImprovementPort } from "./AnalyticsImprovementHandoff";
+import { AnalyticsImprovementComparison, AnalyticsImprovementHandoff, type ImprovementPort } from "./AnalyticsImprovementHandoff";
 import { useCostEvidence } from "./AnalyticsCostEvidence";
 import { instantMicros, validDay } from "./AnalyticsTime";
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
@@ -832,6 +832,9 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, 
         <PeriodDetails view={baseline} label="基準期間" reload={reload} />
       </SourceNavigation.Provider>}
     </div>
+    {improvementPort?.compare && query.analysis.mode === "module_data" && (
+      <AnalyticsImprovementComparison session={session} view={analysis} port={improvementPort} />
+    )}
   </>;
 }
 

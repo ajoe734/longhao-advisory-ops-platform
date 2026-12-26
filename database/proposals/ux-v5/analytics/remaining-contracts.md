@@ -18,7 +18,7 @@ git apply --check database/proposals/ux-v5/analytics/remaining-contracts.patch
 
 | 檔案 | 變更內容 | 對應缺口 |
 | --- | --- | --- |
-| `api/build_contracts.py` | 擴充 `METRIC_ID` 至 17 項與 `AnalyticsOverview.metrics.maxItems: 17`；`GET /analytics/metrics` 與 `GET /analytics/metrics/{metric_id}/records` 新增選填查詢參數 `source`、`service`、`rule_version`（`GET /analytics/service-economics` 不接收此三篩選，畫面明示維持全期間母體）；`AnalyticsRecord` 新增可空 `outcome`、`context`；`AnalyticsChainEconomics` 與 `AnalyticsEconomics` 新增可空 `direct_cost`、`shared_cost`；`AnalyticsEconomics` 新增含 `currency` 欄位的 `customer_results`、`forecast` 並將 `policy_state` 列舉擴充為 `['TBD', 'approved']`；新增 4 個 POST 操作 `/analytics/improvements/{preview,submit,compare}` 與 `/analytics/data-gaps/dispatch`，明確對齊 `api/build_contracts.py:1716` 必填 `Idempotency-Key` 標頭語意（`submit` / `dispatch` 本文 `idempotency_key` 選填，提供時須與標頭一致） | G2、G3、G4、G5a–c、G6a–c、G8、G9b–c、G10a–b、G11b、G12a–d、G13a–b |
+| `api/build_contracts.py` | 擴充 `METRIC_ID` 至 17 項與 `AnalyticsOverview.metrics.maxItems: 17`；`GET /analytics/metrics` 與 `GET /analytics/metrics/{metric_id}/records` 新增選填查詢參數 `source`、`service`、`rule_version`（`GET /analytics/service-economics` 不接收此三篩選，畫面明示維持全期間母體）；`AnalyticsRecord` 新增可空 `outcome`、`context`；`AnalyticsChainEconomics` 與 `AnalyticsEconomics` 新增可空 `direct_cost`、`shared_cost`；`AnalyticsEconomics` 新增含 `currency` 欄位的 `customer_results`、`forecast` 並將 `policy_state` 列舉擴充為 `['TBD', 'approved']`；新增 4 個 POST 操作 `/analytics/improvements/{preview,submit,compare}` 與 `/analytics/data-gaps/dispatch`（`AnalyticsDataGapRequest` 支援選填可空 `group`、`source`、`service`、`rule_version`，與前端可見群組及篩選上下文一致），明確對齊 `api/build_contracts.py:1716` 必填 `Idempotency-Key` 標頭語意（`submit` / `dispatch` 本文 `idempotency_key` 選填，提供時須與標頭一致） | G2、G3、G4、G5a–c、G6a–c、G8、G9b–c、G10a–b、G11b、G12a–d、G13a–b |
 | `config/rbac-matrix.csv` | 補齊 4 個 POST 操作的 RBAC 列（`M14`、`tenant_and_scope`、各操作對應授權範圍） | G4、G11b、G13a |
 | `apps/api/src/longhao_platform/http.py` | 將宿主組裝的 `AnalyticsService` / `ModuleFacts` 切換至 `UX5_EXTENDED_POLICY`，啟用單一正式路徑上的擴充欄位與指標 | G2、G3、G6、G8、G9b–c、G12、G13b |
 | `qa/test_ux_v4_analytics.py` | `test_all_thirteen_have_period_formula_source_version_and_authorized_reference` 的指標數量斷言自 `len(DEFINITIONS) == 13` 改為 `len(ALL_DEFINITIONS) == 17` | G12a–d |
@@ -59,8 +59,8 @@ git apply --check database/proposals/ux-v5/analytics/remaining-contracts.patch
 
 本卡已同步 `apps/admin/src/features/analytics/` 全部相關元件（`AnalyticsWorkbench.tsx`、`AnalyticsComparison.tsx`、`AnalyticsDataGaps.tsx`、`AnalyticsImprovementHandoff.tsx`、`AnalyticsImprovementHttpPort.ts`、`AnalyticsImprovementSession.ts`、`analytics.css`）。共享 `apps/admin/src/screens/` 呼叫端維持原有 `fetcher` 介面相容，後續宿主接線時傳入：
 
-- `improvementPort={createImprovementHttpPort(fetcher, improvementTarget, { sendIdempotencyHeader: true })}`
-- `dataGapPort={createDataGapHttpPort(fetcher, dataGapTarget)}`
+- `improvementPort={createImprovementHttpPort(fetcher, improvementTarget, { sendIdempotencyHeader: true, works, listWorks })}`（`works`／`listWorks` 供成熟日後重返介面直接選取既有 `work_id` 進行觀察期比較，無須重新送出提案）
+- `dataGapPort={createDataGapHttpPort(fetcher, dataGapTarget)}`（內建 `recover` 供承接版本變動時仍以原鍵原摘要查回，同時禁止以舊版本新增）
 
 ## 4. 暫存副本驗證方式（非正式整合通過）
 

@@ -1,8 +1,9 @@
-import type { ImprovementPort } from "./AnalyticsImprovementHandoff";
+import type { ImprovementPort, ImprovementWorkRef } from "./AnalyticsImprovementHandoff";
 
 type Request = Parameters<ImprovementPort["submit"]>[0];
 type Outcome = "pending" | "unknown" | "confirmed" | "denied" | "conflict" | "rejected" | "not_connected";
 type Snapshot = { request: Request; state: Outcome; work?: string };
+const EMPTY_WORKS: readonly ImprovementWorkRef[] = Object.freeze([]);
 
 // App replaces authorizedFetch on identity changes. Never persist requests in route or draft storage.
 const sessions = new WeakMap<typeof fetch, ImprovementSession>();
@@ -18,14 +19,43 @@ export function improvementSession(fetcher: typeof fetch) {
 
 export class ImprovementSession {
   private attempts = new Map<string, Attempt>();
+  private confirmed: readonly ImprovementWorkRef[] = EMPTY_WORKS;
+  private workListeners = new Set<() => void>();
 
   open(source: string) {
-    return this.attempts.get(source) ?? new Attempt(this.attempts, source);
+    return this.attempts.get(source) ?? new Attempt(this.attempts, source, ref => this.rememberConfirmed(ref));
+  }
+
+  readWorks = () => this.confirmed;
+
+  subscribeWorks = (listener: () => void) => {
+    this.workListeners.add(listener);
+    return () => { this.workListeners.delete(listener); };
+  };
+
+  rememberConfirmed(ref: ImprovementWorkRef) {
+    const id = ref.work_id.trim();
+    if (!id) return;
+    const next: ImprovementWorkRef = { ...ref, work_id: id };
+    const existingIndex = this.confirmed.findIndex(item => item.work_id === id);
+    if (existingIndex >= 0) {
+      const updated = this.confirmed.slice();
+      updated[existingIndex] = { ...updated[existingIndex], ...next };
+      this.confirmed = Object.freeze(updated);
+    } else {
+      this.confirmed = Object.freeze([next, ...this.confirmed]);
+    }
+    this.workListeners.forEach(listener => listener());
   }
 
   revoke(metric?: string) {
     for (const attempt of this.attempts.values()) {
       if (!metric || attempt.read()?.request.selection.metric === metric) attempt.finish("denied");
+    }
+    const filtered = metric ? this.confirmed.filter(item => item.metric !== metric) : EMPTY_WORKS;
+    if (filtered.length !== this.confirmed.length) {
+      this.confirmed = filtered.length ? Object.freeze(filtered) : EMPTY_WORKS;
+      this.workListeners.forEach(listener => listener());
     }
   }
 }
@@ -36,7 +66,11 @@ class Attempt {
   private snapshot?: Snapshot;
   private listeners = new Set<() => void>();
 
-  constructor(private attempts: Map<string, Attempt>, private source: string) {}
+  constructor(
+    private attempts: Map<string, Attempt>,
+    private source: string,
+    private onConfirmed: (ref: ImprovementWorkRef) => void,
+  ) {}
 
   read = () => this.snapshot;
   subscribe = (listener: () => void) => {
@@ -56,7 +90,16 @@ class Attempt {
 
   finish(state: Outcome, work?: string) {
     if (!this.snapshot || this.attempts.get(this.source) !== this) return;
-    this.snapshot = { request: this.snapshot.request, state, work };
+    const req = this.snapshot.request;
+    this.snapshot = { request: req, state, work };
+    if (state === "confirmed" && work?.trim()) {
+      this.onConfirmed({
+        work_id: work.trim(),
+        metric: req.selection.metric,
+        observe_from: req.observe_from,
+        observe_until: req.observe_until,
+      });
+    }
     if (state !== "unknown" && state !== "confirmed") this.release();
     this.listeners.forEach(listener => listener());
   }
@@ -69,7 +112,8 @@ class Attempt {
     this.snapshot = { request, state: "pending" };
     this.listeners.forEach(listener => listener());
     try {
-      const result = await port.submit({ ...request, selection: { ...request.selection } });
+      const payload = { ...request, selection: { ...request.selection } };
+      const result = replay && port.recover ? await port.recover(payload) : await port.submit(payload);
       if (result.state === "confirmed" && result.work_id?.trim()) this.finish("confirmed", result.work_id);
       else this.finish(result.state === "not_connected" && !replay ? "not_connected" : "unknown");
     } catch (failure) {
@@ -85,6 +129,10 @@ class Attempt {
 export type DataGapRequestLike = {
   scope: "metric" | "economics";
   metric: string | null;
+  group?: string | null;
+  source?: string | null;
+  service?: string | null;
+  rule_version?: string | null;
   start: string;
   end: string;
   as_of: string;
@@ -97,6 +145,7 @@ export type DataGapRequestLike = {
 export type DataGapDispatchPortLike = {
   expected_version: number;
   dispatch(request: DataGapRequestLike): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
+  recover?(request: DataGapRequestLike): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
 };
 type DataGapOutcome = "pending" | "unknown" | "confirmed" | "denied" | "conflict" | "rejected" | "not_connected";
 type DataGapSnapshot = { request: DataGapRequestLike; state: DataGapOutcome; work?: string };
@@ -136,11 +185,11 @@ export class DataGapSession {
   }
 }
 
-class DataGapAttempt {
+export class DataGapAttempt {
   private snapshot?: DataGapSnapshot;
   private listeners = new Set<() => void>();
 
-  constructor(private attempts: Map<string, DataGapAttempt>, private key: string) {}
+  constructor(private attempts: Map<string, DataGapAttempt>, readonly key: string) {}
 
   read = () => this.snapshot;
   subscribe = (listener: () => void) => {
@@ -173,7 +222,8 @@ class DataGapAttempt {
     this.snapshot = { request, state: "pending" };
     this.listeners.forEach(listener => listener());
     try {
-      const res = await port.dispatch({ ...request });
+      const payload = { ...request };
+      const res = replay && port.recover ? await port.recover(payload) : await port.dispatch(payload);
       if (res.state === "confirmed" && res.work_id?.trim()) this.finish("confirmed", res.work_id);
       else if (res.state === "not_connected" && !replay) this.finish("not_connected");
       else this.finish("unknown");

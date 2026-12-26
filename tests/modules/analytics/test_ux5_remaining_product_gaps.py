@@ -586,13 +586,20 @@ def test_g6b_g6c_renewal_lost_and_list_price_context(monkeypatch):
     assert "price_basis" in row["context"] and "offer_version" in row["context"]
 
     # Attach a synthetic approved renewal conversion and verify list-price / discounted / missing actual price
+    from modules.contracts_entitlements.domain import ContractService
+    from modules.finance_control.domain import Invoice, InvoiceLine, Payment, OutboxEvent as M14OutboxEvent
+
     s05_dec = next(
         d for (t, _), d in world.modules["M10"].repository.snapshot().source_decisions.items()
         if t == world.tenant_id and d.signal.source == "S05"
     )
     list_amount = Decimal(OFFERS["standard"].amount)
     pay_id = str(uuid4())
+    inv_id = str(uuid4())
+    ev_pay_id = str(uuid4())
     cs_id = str(uuid4())
+    app_id = str(uuid4())
+    contract_id_new = str(uuid4())
     win_id = str(uuid4())
     decided_at = s05_dec.evaluated_at + timedelta(days=1)
 
@@ -605,7 +612,7 @@ def test_g6b_g6c_renewal_lost_and_list_price_context(monkeypatch):
             id=win_id, tenant_id=world.tenant_id, version=2,
             created_at=decided_at, updated_at=decided_at,
             customer_id=s05_dec.signal.customer_id, opportunity_id=opp_id,
-            contract_service_id=cs_id, application_id=str(uuid4()),
+            contract_service_id=cs_id, application_id=app_id,
             conversion_kind="renewal", finance_transaction_ref=pay_id,
             claimed_salesperson_id=str(sales.actor_id),
             claim_history=(ClaimRecord(str(sales.actor_id), ("act-1",), decided_at, "renewal"),),
@@ -614,35 +621,133 @@ def test_g6b_g6c_renewal_lost_and_list_price_context(monkeypatch):
         )
     world.modules["M10"].repository.atomic(add_renewal_win)
 
-    # Missing actual price -> MUST NOT assert renewed_at_list_price
+    # 1. Missing actual price -> MUST NOT assert renewed_at_list_price
     r_missing, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
     assert r_missing["outcome"] == "renewed"
     assert r_missing["context"]["price_basis"] == "actual_price_missing"
+    assert r_missing["context"]["actual_price_amount"] is None
+    assert not any(ref["module"] == "M14" for ref in r_missing["sources"])
 
-    # Inject matching list price -> renewed_at_list_price
-    from modules.finance_control.domain import Payment
-    world.modules["M14"].repository.atomic(lambda st: st.payments.update({
-        (world.tenant_id, pay_id): Payment(
-            id=pay_id, tenant_id=world.tenant_id, customer_id=s05_dec.signal.customer_id,
-            application_id="app-r", invoice_id="inv-r", amount=list_amount, currency="TWD",
-            method="card", return_route="/return", provider="mock_psp",
-            provider_transaction_id=f"tx-{pay_id}", checkout_url="https://example.invalid/pay",
-            expires_at=decided_at + timedelta(hours=1), status="paid", paid_at=decided_at,
-            version=1, created_at=decided_at, updated_at=decided_at,
-        ),
-    }))
+    # 2. Quoted price ONLY on M02 ContractService (no confirmed M14 payment) -> MUST stay missing!
+    world.modules["M02"].repository.atomic(lambda st: (
+        st.contracts.update({
+            (world.tenant_id, contract_id_new): Contract(
+                contract_id_new, world.tenant_id, app_id, s05_dec.signal.customer_id, "sig-r", "acc-r", "pkg-r",
+                "C-REN-1", "TWD", {}, decided_at, version=2, status="effective", effective_at=decided_at,
+                created_at=decided_at, updated_at=decided_at,
+            ),
+        }),
+        st.contract_services.update({
+            (world.tenant_id, cs_id): ContractService(
+                id=cs_id, tenant_id=world.tenant_id, contract_id=contract_id_new,
+                service_code="STANDARD_ADVISORY", service_chain_id="standard_advisory",
+                starts_at=decided_at, ends_at=decided_at + timedelta(days=365),
+                untaxed_contract_amount=str(int(list_amount)), tax_profile_ref="tax-2026",
+                features_snapshot={"quoted_price": {"amount": str(int(list_amount)), "currency": "TWD"}},
+                created_at=decided_at, updated_at=decided_at,
+            ),
+        }),
+    ))
+    r_quote_only, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_quote_only["outcome"] == "renewed"
+    assert r_quote_only["context"]["price_basis"] == "actual_price_missing"
+    assert r_quote_only["context"]["actual_price_amount"] is None
+    assert not any(ref["module"] == "M14" for ref in r_quote_only["sources"])
+
+    def seed_m14_payment(*, customer_id, application_id, invoice_service_id, amount, created_at, confirmed_at):
+        def _apply(st):
+            st.invoices[(world.tenant_id, inv_id)] = Invoice(
+                id=inv_id, tenant_id=world.tenant_id, customer_id=customer_id,
+                contract_id=contract_id_new, invoice_number="INV-REN-1",
+                invoice_date=decided_at.date(), due_date=decided_at.date(),
+                invoice_type="standard", currency="TWD",
+                lines=[InvoiceLine(
+                    id=f"line-{inv_id}", line_no=1, contract_service_id=invoice_service_id,
+                    service_code="STANDARD_ADVISORY", service_period_start=decided_at.date(),
+                    service_period_end=(decided_at + timedelta(days=365)).date(), quantity=1,
+                    untaxed_amount=amount, tax_amount=Decimal("0"), tax_code="taxable", tax_mapping_version="tax-2026",
+                )],
+                status="paid", paid_amount=amount, version=1, created_at=created_at, updated_at=created_at,
+            )
+            st.payments[(world.tenant_id, pay_id)] = Payment(
+                id=pay_id, tenant_id=world.tenant_id, customer_id=customer_id,
+                application_id=application_id, invoice_id=inv_id, amount=amount, currency="TWD",
+                method="card", return_route="/return", provider="mock_psp",
+                provider_transaction_id=f"tx-{pay_id}", checkout_url="https://example.invalid/pay",
+                expires_at=decided_at + timedelta(hours=1), status="paid", paid_at=decided_at,
+                version=2, created_at=created_at, updated_at=created_at,
+            )
+            st.outbox.pop((world.tenant_id, ev_pay_id), None)
+            if confirmed_at is not None:
+                st.outbox[(world.tenant_id, ev_pay_id)] = M14OutboxEvent(
+                    event_id=ev_pay_id, event_type="finance.payment_confirmed", tenant_id=world.tenant_id,
+                    aggregate_type="payment", aggregate_id=pay_id, aggregate_version=2, sequence_no=1,
+                    correlation_id=str(uuid4()), causation_id=None, idempotency_key=ev_pay_id,
+                    classification="customer_confidential",
+                    payload={"payment_id": pay_id, "application_id": application_id, "invoice_id": inv_id,
+                             "confirmed_at": iso(decided_at)},
+                    occurred_at=confirmed_at, emitted_at=confirmed_at,
+                )
+        world.modules["M14"].repository.atomic(_apply)
+
+    # 3. Wrong customer -> MUST NOT disclose other customer's amount!
+    seed_m14_payment(customer_id="other-customer", application_id=app_id, invoice_service_id=cs_id,
+                     amount=list_amount, created_at=decided_at, confirmed_at=decided_at)
+    r_wrong_cust, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_wrong_cust["outcome"] == "renewed"
+    assert r_wrong_cust["context"]["actual_price_amount"] is None
+    assert r_wrong_cust["context"]["price_basis"] == "actual_price_unverified"
+    assert not any(ref["module"] == "M14" for ref in r_wrong_cust["sources"])
+
+    # 4. Wrong application / wrong invoice contract service -> MUST NOT disclose amount!
+    seed_m14_payment(customer_id=s05_dec.signal.customer_id, application_id="other-app", invoice_service_id=cs_id,
+                     amount=list_amount, created_at=decided_at, confirmed_at=decided_at)
+    r_wrong_app, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_wrong_app["outcome"] == "renewed" and r_wrong_app["context"]["actual_price_amount"] is None
+    assert r_wrong_app["context"]["price_basis"] == "actual_price_unverified"
+
+    seed_m14_payment(customer_id=s05_dec.signal.customer_id, application_id=app_id, invoice_service_id="other-cs",
+                     amount=list_amount, created_at=decided_at, confirmed_at=decided_at)
+    r_wrong_svc, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_wrong_svc["outcome"] == "renewed" and r_wrong_svc["context"]["actual_price_amount"] is None
+    assert r_wrong_svc["context"]["price_basis"] == "actual_price_unverified"
+
+    # 5. Late creation / unconfirmed (backdated paid_at, created after cutoff, no confirmation event) -> MUST NOT disclose!
+    late_at = after_expiry + timedelta(days=1)
+    seed_m14_payment(customer_id=s05_dec.signal.customer_id, application_id=app_id, invoice_service_id=cs_id,
+                     amount=list_amount, created_at=late_at, confirmed_at=None)
+    r_late, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_late["outcome"] == "renewed"
+    assert r_late["context"]["actual_price_amount"] is None
+    assert r_late["context"]["price_basis"] == "actual_price_missing"
+    assert not any(ref["module"] == "M14" for ref in r_late["sources"])
+
+    # Late confirmation event (created before cutoff, event after cutoff) -> MUST NOT disclose!
+    seed_m14_payment(customer_id=s05_dec.signal.customer_id, application_id=app_id, invoice_service_id=cs_id,
+                     amount=list_amount, created_at=decided_at, confirmed_at=late_at)
+    r_late_ev, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_late_ev["outcome"] == "renewed" and r_late_ev["context"]["actual_price_amount"] is None
+    assert not any(ref["module"] == "M14" for ref in r_late_ev["sources"])
+
+    # 6. Valid confirmed payment at list price -> renewed_at_list_price + traceable M14 sources!
+    seed_m14_payment(customer_id=s05_dec.signal.customer_id, application_id=app_id, invoice_service_id=cs_id,
+                     amount=list_amount, created_at=decided_at, confirmed_at=decided_at)
     r_list, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
     assert r_list["outcome"] == "renewed_at_list_price"
     assert r_list["context"]["actual_price_amount"] == str(int(list_amount))
+    assert any(ref["module"] == "M14" and ref["resource"] == "confirmed_payment" and ref["id"] == pay_id for ref in r_list["sources"])
+    assert any(ref["module"] == "M14" and ref["resource"] == "finance.payment_confirmed" and ref["id"] == ev_pay_id for ref in r_list["sources"])
 
-    # Inject discounted actual price -> renewed_discounted
-    world.modules["M14"].repository.atomic(lambda st: setattr(st.payments[(world.tenant_id, pay_id)], "amount", list_amount - Decimal("1000")))
+    # 7. Inject discounted actual price -> renewed_discounted with M14 sources
+    seed_m14_payment(customer_id=s05_dec.signal.customer_id, application_id=app_id, invoice_service_id=cs_id,
+                     amount=list_amount - Decimal("1000"), created_at=decided_at, confirmed_at=decided_at)
     r_disc, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
     assert r_disc["outcome"] == "renewed_discounted"
     assert r_disc["context"]["actual_price_amount"] == str(int(list_amount - Decimal("1000")))
 
-    # Unconfigured list-price basis -> MUST NOT assert renewed_at_list_price even at matching price
-    world.modules["M14"].repository.atomic(lambda st: setattr(st.payments[(world.tenant_id, pay_id)], "amount", list_amount))
+    # 8. Unconfigured list-price basis -> MUST NOT assert renewed_at_list_price even at matching price
+    seed_m14_payment(customer_id=s05_dec.signal.customer_id, application_id=app_id, invoice_service_id=cs_id,
+                     amount=list_amount, created_at=decided_at, confirmed_at=decided_at)
     svc_none_basis = _extended_service(
         runtime, world,
         policy=replace(UX5_EXTENDED_POLICY, renewal_list_price_reference="none"),
@@ -652,9 +757,10 @@ def test_g6b_g6c_renewal_lost_and_list_price_context(monkeypatch):
     assert r_none_basis["outcome"] == "renewed"
     assert r_none_basis["context"]["price_basis"] == "unconfigured"
 
-    # Historical pre-refund vs post-refund reversal evidence
+    # 9. Historical pre-refund vs post-refund reversal evidence
     from modules.crm.domain import Opportunity, OutboxEvent as M10OutboxEvent
-    world.modules["M14"].repository.atomic(lambda st: setattr(st.payments[(world.tenant_id, pay_id)], "amount", list_amount - Decimal("1000")))
+    seed_m14_payment(customer_id=s05_dec.signal.customer_id, application_id=app_id, invoice_service_id=cs_id,
+                     amount=list_amount - Decimal("1000"), created_at=decided_at, confirmed_at=decided_at)
     rev_at = after_expiry + timedelta(hours=1)
     opp_id_used = world.modules["M10"].repository.snapshot().conversions[(world.tenant_id, win_id)].opportunity_id
     def reverse_renewal(st):
@@ -1248,3 +1354,189 @@ def test_g11_submit_lookup_first_and_idempotency_key_header_alignment():
         no_body_key = {k: v for k, v in payload.items() if k != "idempotency_key"}
         ok2 = c.post("/api/v1/analytics/improvements/submit", json=no_body_key, headers={"Idempotency-Key": "ux5-ext-sub-01"})
         assert ok2.status_code == 200 and ok2.json() == {"state": "confirmed", "work_id": "m13-w1"}
+
+
+# ---------------------------------------------------------------------------
+# PR #632 Second Review Regressions (F1, F3, F4, F5)
+# ---------------------------------------------------------------------------
+
+
+def test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering(monkeypatch):
+    """F1: Multiple official change_crm_source_case commands preserve prior as_of snapshots and ordering invariance."""
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=TAIPEI)
+    t_int = t0 + timedelta(minutes=10)
+    t_mid = t0 + timedelta(minutes=15)
+    t_def = t0 + timedelta(minutes=20)
+    t_after_def = t0 + timedelta(minutes=25)
+    t_close = t0 + timedelta(minutes=30)
+    now = t0 + timedelta(minutes=40)
+    runtime, _app, _client, world, s = subflow._make_runtime_and_seeder(monkeypatch, clock=lambda: now)
+    m10 = world.service("M10", "service")
+    m10.source_inputs = SyntheticSourceInputs(world, t0)
+    m10._clock = lambda: t0
+    gen = generate(s, "S01")
+    row0 = gen.body["decisions"][0]
+    path = case_path(row0)
+    owner = actor_for(s, row0)
+    opp_id = row0["opportunity_id"]
+    sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
+    svc = _extended_service(runtime, world, clock=lambda: now)
+
+    def outcome_at(at: datetime) -> str:
+        res = svc.records(sales, "rule_conversion_rate", "2026-12-01", "2027-01-01", "module_data", iso(at), None, 0, 20)
+        return next(r for r in res["records"] if r["id"] == opp_id)["outcome"]
+
+    # 1. 09:10 interested
+    m10._clock = lambda: t_int
+    r1 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "interested", "next_step": "call back"},
+                etag=s.call(owner, "GET", path).etag)
+    assert r1.status == 200
+    assert outcome_at(t0 + timedelta(minutes=5)) == "uncontacted"
+    assert outcome_at(t_mid) == "interested"
+
+    # 2. 09:20 deferred -> 09:15 snapshot MUST STILL be interested!
+    m10._clock = lambda: t_def
+    r2 = s.call(owner, "POST", path, {"action": "record_outcome", "outcome": "deferred", "next_step": "next week"},
+                etag=s.call(owner, "GET", path).etag)
+    assert r2.status == 200
+    assert outcome_at(t_mid) == "interested"
+    assert outcome_at(t_after_def) == "deferred"
+
+    # 3. 09:30 close_failed(declined) -> prior snapshots stay exact!
+    m10._clock = lambda: t_close
+    r3 = s.call(owner, "POST", path, {"action": "close_failed", "outcome": "declined"},
+                etag=s.call(owner, "GET", path).etag)
+    assert r3.status == 200
+    assert outcome_at(t_mid) == "interested"
+    assert outcome_at(t_after_def) == "deferred"
+    assert outcome_at(t_close + timedelta(minutes=5)) == "declined"
+
+    # 4. Reversing idempotency store order yields identical historical snapshots
+    world.modules["M10"].repository.atomic(
+        lambda st: setattr(st, "idempotency", dict(reversed(list(st.idempotency.items()))))
+    )
+    assert outcome_at(t_mid) == "interested"
+    assert outcome_at(t_after_def) == "deferred"
+    assert outcome_at(t_close + timedelta(minutes=5)) == "declined"
+
+
+def test_g12d_retention_start_and_half_open_end_boundaries():
+    """F3: Retention requires active contract & entitlement at valid_from and uses half-open valid_until > milestone."""
+    from modules.contracts_entitlements.domain import wire_time
+
+    base = datetime(2026, 9, 1, 9, 0, tzinfo=TAIPEI)
+    milestone = base + timedelta(days=90)  # 2026-11-30 09:00 +08:00
+    cutoff = base + timedelta(days=100)    # 2026-12-10 09:00 +08:00
+    tid = str(uuid4())
+    period = Period.parse("2026-11-01", "2026-12-15", iso(cutoff), cutoff)
+    policy = replace(UX5_EXTENDED_POLICY, retention_policy_approved=True)
+
+    def run_case(effective_at: datetime, activated_at: datetime, valid_until: datetime):
+        cid, eid, did, evid = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
+        state = SimpleNamespace(
+            contracts={(tid, cid): Contract(
+                cid, tid, "app", "cust", "sig", "acc", "pkg", "C1", "TWD", {}, base,
+                version=2, status="effective", effective_at=effective_at,
+                created_at=base, updated_at=effective_at,
+            )},
+            entitlements={(tid, eid): Entitlement(
+                eid, tid, "cust", cid, "svc", "STANDARD_ADVISORY", base, valid_until,
+                status="active", payment_condition_ref="paid", last_decision_id=did,
+                version=2, created_at=base, updated_at=activated_at,
+            )},
+            entitlement_decisions={(tid, did): EntitlementDecision(
+                did, tid, cid, "grant", "v1", [], [eid], activated_at, created_at=activated_at,
+            )},
+            outbox={(tid, evid): M02OutboxEvent(
+                event_id=evid, event_type="entitlement.changed", tenant_id=tid,
+                aggregate_type="entitlement", aggregate_id=eid, aggregate_version=2, sequence_no=1,
+                correlation_id=str(uuid4()), causation_id=None, idempotency_key=evid,
+                classification="internal",
+                payload={"entitlement_id": eid, "customer_id": "cust", "contract_id": cid,
+                         "state": "active", "decision_id": did, "valid_until": wire_time(valid_until)},
+                occurred_at=activated_at, emitted_at=activated_at,
+            )},
+        )
+        return ModuleFacts._retention(state, tid, period, policy)
+
+    # Boundary 1: activated only at milestone (11/30 09:00) -> NOT active at start -> unavailable gap!
+    late_start = run_case(milestone, milestone, datetime(2026, 12, 1, 9, 0, tzinfo=TAIPEI))
+    assert late_start.samples == () and late_start.gaps
+
+    # Boundary 2: active at start, valid_until EXACTLY equals milestone (11/30 09:00) -> half-open churned (0/1)!
+    exact_end = run_case(base, base, milestone)
+    assert not exact_end.gaps
+    assert [(s.outcome, str(s.numerator), str(s.denominator)) for s in exact_end.samples] == [("churned", "0", "1")]
+
+    # Control: active at start, valid_until after milestone (12/01 09:00) -> retained (1/1)!
+    normal = run_case(base, base, datetime(2026, 12, 1, 9, 0, tzinfo=TAIPEI))
+    assert not normal.gaps
+    assert [(s.outcome, str(s.numerator), str(s.denominator)) for s in normal.samples] == [("retained", "1", "1")]
+
+
+def test_g4_g5_data_gap_dispatch_group_and_filter_context():
+    """F4/F5: DataGapHandoff validates group/filter gaps and supports lookup-first recovery across version bumps."""
+    from longhao_platform.types import Principal
+
+    tid, aid = uuid4(), uuid4()
+    sales = Principal(aid, tid, "sales", frozenset({"sales_supervisor"}))
+    now = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+    s01_key = "S01／o@1／1／2026-12／seg／cmp"
+    s02_key = "S02／o@1／1／2026-12／seg／cmp"
+
+    class SegFacts:
+        def metric(self, tenant, mid, period, principal):
+            if mid != "rule_conversion_rate":
+                return Dataset("empty")
+            t_ev = datetime(2026, 12, 10, 1, 0, tzinfo=UTC)
+            return Dataset("m10-source-generation-v1", (
+                Sample("o1", t_ev, Decimal(1), Decimal(1), (Evidence("M10", "source_generation", "g1", t_ev, "S01@1.1"),), s01_key, minimum_sample=2, source_code="S01"),
+                Sample("o2", t_ev, Decimal(0), Decimal(1), (Evidence("M10", "source_generation", "g1", t_ev, "S01@1.1"),), s01_key, minimum_sample=2, source_code="S01"),
+                Sample("o3", t_ev, Decimal(0), Decimal(1), (Evidence("M10", "source_generation", "g2", t_ev, "S02@1.1"),), s02_key, minimum_sample=2, source_code="S02"),
+            ))
+
+        def economy(self, tenant, period):
+            raise NotImplementedError
+
+    svc = AnalyticsService(SegFacts(), SegFacts(), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    port = _FakeDataGapPort(sales, str(aid), expected_version=1)
+    handoff = DataGapHandoff(svc, {"M10": port})
+    base = {
+        "scope": "metric", "metric": "rule_conversion_rate",
+        "start": "2026-12-01", "end": "2027-01-01", "as_of": iso(now),
+        "module": "M10", "owner_id": str(aid), "gap_summary": "補 S02 樣本",
+        "expected_version": 1,
+    }
+
+    # Group with gap (S02) succeeds, including timeout + version bump 1->2 recovery!
+    port.timeout_once = True
+    first = handoff.dispatch(sales, {**base, "group": s02_key, "idempotency_key": "f4-s02-grp-01"})
+    assert first.state == "unknown"
+    port.expected_version = 2
+    recovered = handoff.dispatch(sales, {**base, "group": s02_key, "idempotency_key": "f4-s02-grp-01"})
+    assert recovered.state == "confirmed" and recovered.work_id == "gap-work-1"
+
+    # New key with stale expected_version=1 MUST fail with 409 VERSION_CONFLICT (never creates with old version)
+    with pytest.raises(PlatformError) as stale_err:
+        handoff.dispatch(sales, {**base, "group": s02_key, "idempotency_key": "f4-s02-grp-02"})
+    assert stale_err.value.status == 409 and stale_err.value.code == "VERSION_CONFLICT"
+
+    # Source-filtered S02 succeeds, unfiltered metric citing S02 gap succeeds
+    res_s02 = handoff.dispatch(sales, {**base, "expected_version": 2, "source": "S02", "idempotency_key": "f4-s02-src-01"})
+    assert res_s02.state == "confirmed"
+    res_top = handoff.dispatch(sales, {**base, "expected_version": 2, "idempotency_key": "f4-top-01"})
+    assert res_top.state == "confirmed"
+
+    # Complete group S01 / source S01 rejected with 409 DATA_GAP_NOT_PRESENT
+    for bad in ({"group": s01_key, "idempotency_key": "f4-s01-grp-01"}, {"source": "S01", "idempotency_key": "f4-s01-src-01"}):
+        with pytest.raises(PlatformError) as err:
+            handoff.dispatch(sales, {**base, "expected_version": 2, **bad})
+        assert err.value.status == 409 and err.value.code == "DATA_GAP_NOT_PRESENT"
+
+    # Economics scope rejects metric/group/dimension filters with 422
+    with pytest.raises(PlatformError) as econ_err:
+        handoff.dispatch(sales, {
+            **base, "scope": "economics", "metric": None, "source": "S01", "expected_version": 2,
+            "idempotency_key": "f4-econ-bad-01",
+        })
+    assert econ_err.value.status == 422 and econ_err.value.code == "DATA_GAP_INVALID"

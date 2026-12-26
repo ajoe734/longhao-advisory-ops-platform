@@ -1,4 +1,4 @@
-import { useId, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import type { CohortView } from "./AnalyticsCohortFilter";
 import { evidence, Gaps, indexRows } from "./AnalyticsComparison";
 import { DataGapSession } from "./AnalyticsImprovementSession";
@@ -7,6 +7,10 @@ import type { Filters, Metrics, PeriodResult, Query } from "./AnalyticsWorkbench
 export type DataGapRequest = {
   scope: "metric" | "economics";
   metric: string | null;
+  group?: string | null;
+  source?: string | null;
+  service?: string | null;
+  rule_version?: string | null;
   start: string;
   end: string;
   as_of: string;
@@ -20,6 +24,7 @@ export type DataGapRequest = {
 export type DataGapPort = {
   expected_version: number;
   dispatch(request: DataGapRequest): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
+  recover?(request: DataGapRequest): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
 };
 
 const METRIC_GAP_MODULES: Record<string, DataGapRequest["module"]> = {
@@ -46,6 +51,7 @@ type DispatchTarget = {
   key: string;
   scope: "metric" | "economics";
   metric: string | null;
+  group: string | null;
   label: string;
   defaultModule: DataGapRequest["module"];
 };
@@ -55,25 +61,37 @@ function availableGapTargets(analysis: PeriodResult, view: CohortView): Dispatch
   if (!column) return [];
   const targets: DispatchTarget[] = [];
   if (column.data.can_view_economics) {
-    const econHasGap = (analysis.economicsResult.kind === "ready"
-      && (analysis.economicsResult.value.state !== "complete" || analysis.economicsResult.value.gaps.length > 0))
-      || Boolean(analysis.economics?.gap);
+    const econHasGap = analysis.economicsResult.kind === "ready"
+      && (analysis.economicsResult.value.state !== "complete" || analysis.economicsResult.value.gaps.length > 0);
     if (econHasGap) {
-      targets.push({ key: "economics", scope: "economics", metric: null, label: "服務成本與貢獻（財務）", defaultModule: "M14" });
+      targets.push({ key: "economics", scope: "economics", metric: null, group: null, label: "服務成本與貢獻（財務）", defaultModule: "M14" });
     }
   }
   for (const metric of column.data.metrics) {
     if (metric.state === "restricted") continue;
-    const hasMetricGap = metric.state === "unavailable" || metric.gaps.length > 0
-      || metric.groups.some(group => view.visible(metric, group) && (group.state === "unavailable" || group.gaps.length > 0));
-    if (hasMetricGap) {
+    const defaultModule = METRIC_GAP_MODULES[metric.id] ?? "M14";
+    if (metric.state === "unavailable" || metric.gaps.length > 0) {
       targets.push({
         key: "metric:" + metric.id,
         scope: "metric",
         metric: metric.id,
+        group: null,
         label: metric.title,
-        defaultModule: METRIC_GAP_MODULES[metric.id] ?? "M14",
+        defaultModule,
       });
+    }
+    for (const group of metric.groups) {
+      if (group.state === "restricted" || !view.visible(metric, group)) continue;
+      if (group.state === "unavailable" || group.gaps.length > 0) {
+        targets.push({
+          key: `metric:${metric.id}|group:${group.key}`,
+          scope: "metric",
+          metric: metric.id,
+          group: group.key,
+          label: `${metric.title} · ${group.key}`,
+          defaultModule,
+        });
+      }
     }
   }
   return targets;
@@ -84,6 +102,7 @@ const gapDispatchMessages = {
   pending: "派工送出中，請勿重送。",
   confirmed: "已建立補件工作",
   unknown: "派工結果未知，請以原鍵查回。",
+  unknown_changed: "派工結果未知（承接版本已變動），請以原鍵查回；若原件未成立則不會以舊版本新增。",
   not_connected: "補件承接端未接通，尚未建立工作。",
   denied: "權限不足，無法派工。",
   conflict: "版本或缺口狀態已變更，請重新查詢。",
@@ -95,49 +114,97 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
   port: DataGapPort; analysis: PeriodResult; query: Query; view: CohortView; session: DataGapSession;
 }) {
   const asOf = analysis.column?.data.period.as_of ?? "";
-  const prefix = `${query.analysis.period_start}|${query.analysis.period_end}|${asOf}|`;
+  const filterKey = `${query.analysis.source?.trim() ?? ""}|${query.analysis.service?.trim() ?? ""}|${query.analysis.rule_version?.trim() ?? ""}`;
+  const prefix = `${query.analysis.period_start}|${query.analysis.period_end}|${asOf}|${filterKey}|`;
   const targets = availableGapTargets(analysis, view);
   const existing = session.activeAttempt(prefix);
   const existingReq = existing?.read()?.request;
   const fallbackTarget: DispatchTarget | undefined = existingReq ? {
-    key: existingReq.scope === "economics" ? "economics" : "metric:" + existingReq.metric,
+    key: existingReq.scope === "economics"
+      ? "economics"
+      : existingReq.group
+        ? `metric:${existingReq.metric}|group:${existingReq.group}`
+        : "metric:" + existingReq.metric,
     scope: existingReq.scope,
     metric: existingReq.metric,
-    label: existingReq.scope === "economics" ? "服務成本與貢獻（財務）" : (existingReq.metric ?? "指標缺口"),
+    group: existingReq.group ?? null,
+    label: existingReq.scope === "economics"
+      ? "服務成本與貢獻（財務）"
+      : existingReq.group
+        ? `${existingReq.metric ?? "指標缺口"} · ${existingReq.group}`
+        : (existingReq.metric ?? "指標缺口"),
     defaultModule: existingReq.module,
   } : undefined;
   const allTargets = fallbackTarget && !targets.some(t => t.key === fallbackTarget.key)
     ? [fallbackTarget, ...targets] : targets;
   const [selectedKey, setSelectedKey] = useState(() => fallbackTarget?.key ?? allTargets[0]?.key ?? "");
   const activeTarget = allTargets.find(t => t.key === selectedKey) ?? allTargets[0];
-  const attempt = existing ?? session.open(prefix + (activeTarget?.key ?? "none"));
+  const desiredKey = prefix + (activeTarget?.key ?? "none");
+  // Hold the current attempt instance in state so terminal failures (403/409/422/not_connected)
+  // remain visible after DataGapAttempt.finish releases them from the session map.
+  const [attempt, setAttempt] = useState(() => existing ?? session.open(desiredKey));
+  useEffect(() => {
+    const active = session.activeAttempt(prefix);
+    if (active && active !== attempt) {
+      setAttempt(active);
+      return;
+    }
+    if (!active && attempt.key !== desiredKey) {
+      const snap = attempt.read();
+      const keepTerminal = Boolean(
+        snap && attempt.key.startsWith(prefix) && (
+          snap.state === "denied" || snap.state === "conflict" || snap.state === "rejected"
+          || snap.state === "not_connected" || snap.state === "confirmed"
+        ) && attempt.key === prefix + (activeTarget?.key ?? "none"),
+      );
+      if (!keepTerminal) setAttempt(session.open(desiredKey));
+    }
+  }, [session, prefix, desiredKey, attempt, activeTarget]);
   const submitted = useSyncExternalStore(attempt.subscribe, attempt.read);
   const [ownerId, setOwnerId] = useState(() => submitted?.request.owner_id ?? "");
   const [module, setModule] = useState<DataGapRequest["module"]>(() => submitted?.request.module ?? activeTarget?.defaultModule ?? "M14");
   const [summary, setSummary] = useState(() => submitted?.request.gap_summary ?? "");
   const busy = useRef(false);
 
-  if (!activeTarget && !submitted) return null;
+  if (!activeTarget && !submitted) {
+    return <section className="analytics-gap-dispatch" aria-label="派補資料來源">
+      <h4>派補資料來源</h4>
+      <p>目前可見分析期間沒有可派補的資料缺口，無法派工。</p>
+    </section>;
+  }
 
-  const changed = submitted && submitted.request.expected_version !== port.expected_version;
-  const status: keyof typeof gapDispatchMessages = changed ? "conflict" : submitted?.state ?? "idle";
-  const workId = !changed ? submitted?.work ?? null : null;
-  const locked = status === "unknown" || status === "pending";
-  const replay = status === "unknown";
+  const changed = Boolean(submitted && submitted.request.expected_version !== port.expected_version);
+  const rawState = submitted?.state ?? "idle";
+  const replay = rawState === "unknown";
+  const canRecoverChanged = replay && changed && Boolean(port.recover);
+  const status: keyof typeof gapDispatchMessages = replay && changed
+    ? (canRecoverChanged ? "unknown_changed" : "conflict")
+    : (changed && rawState !== "confirmed" ? "conflict" : rawState);
+  const workId = rawState === "confirmed" ? submitted?.work ?? null : null;
+  const locked = rawState === "unknown" || rawState === "pending" || rawState === "confirmed" || status === "denied" || status === "conflict";
   const validOwner = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(ownerId) && /[1-9a-f]/.test(ownerId);
-  const canSubmit = Boolean(asOf && activeTarget && validOwner && summary.trim() && !busy.current && !changed);
+  const canSubmit = Boolean(asOf && activeTarget && validOwner && summary.trim() && !busy.current && !locked);
+  const canReplay = replay && (!changed || Boolean(port.recover));
 
   function selectTarget(nextKey: string) {
     setSelectedKey(nextKey);
     const next = allTargets.find(t => t.key === nextKey);
     if (next) setModule(next.defaultModule);
+    setAttempt(session.open(prefix + nextKey));
   }
 
   async function submit(useReplay: boolean) {
     if (busy.current || !asOf) return;
+    const isMetric = activeTarget?.scope === "metric";
     const req: DataGapRequest | undefined = useReplay ? submitted?.request : (activeTarget ? {
       scope: activeTarget.scope,
       metric: activeTarget.metric,
+      ...(isMetric ? {
+        group: activeTarget.group,
+        source: query.analysis.source?.trim() || null,
+        service: query.analysis.service?.trim() || null,
+        rule_version: query.analysis.rule_version?.trim() || null,
+      } : {}),
       start: query.analysis.period_start,
       end: query.analysis.period_end,
       as_of: asOf,
@@ -147,7 +214,9 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
       expected_version: port.expected_version,
       idempotency_key: crypto.randomUUID(),
     } : undefined);
-    if (!req || req.expected_version !== port.expected_version) return;
+    if (!req) return;
+    if (!useReplay && req.expected_version !== port.expected_version) return;
+    if (useReplay && req.expected_version !== port.expected_version && !port.recover) return;
     if (!useReplay) attempt.reset();
     busy.current = true;
     try {
@@ -172,7 +241,7 @@ function DataGapDispatch({ port, analysis, query, view, session }: {
         onChange={event => setOwnerId(event.target.value)} /></label>
       <label>缺口說明<input name="gap_summary" value={summary} readOnly={locked}
         onChange={event => setSummary(event.target.value)} /></label>
-      {replay
+      {canReplay
         ? <button type="button" onClick={() => void submit(true)}>以原鍵查回</button>
         : <button type="button" disabled={!canSubmit} onClick={() => void submit(false)}>派補資料來源</button>}
     </div>

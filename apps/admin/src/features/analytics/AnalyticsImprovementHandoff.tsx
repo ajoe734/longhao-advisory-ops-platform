@@ -1,5 +1,5 @@
 import { ImprovementSession } from "./AnalyticsImprovementSession";
-import { useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { amount, isAmount } from "./AnalyticsComparison";
 import { validDay } from "./AnalyticsTime";
 import type { PeriodResult, RecordPage } from "./AnalyticsWorkbench";
@@ -53,12 +53,23 @@ const UNGROUPED_HANDOFF_METRICS = new Set([
   "obligation_completion_rate",
 ]);
 
+export type ImprovementWorkRef = {
+  work_id: string;
+  metric?: string | null;
+  label?: string | null;
+  observe_from?: string | null;
+  observe_until?: string | null;
+};
+
 // Local adapter seam only. Target version must come from authorized target state.
 export type ImprovementPort = {
   expected_version: number;
   preview(selection: Selection): Promise<Source & { fingerprint: string }>;
   submit(request: Request): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
+  recover?(request: Request): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
   compare?(workId: string, asOf?: string): Promise<ImprovementComparison>;
+  works?: readonly ImprovementWorkRef[];
+  listWorks?(): Promise<readonly ImprovementWorkRef[]>;
 };
 
 function bind(view: PeriodResult) {
@@ -137,11 +148,26 @@ const messages = {
   draft: "草稿僅留在本畫面，切換來源或離開將清除。",
   checking: "正在核對完整群組與來源。", ready: "來源已核對，請確認提案。",
   pending: "送出中，請勿重送。", unknown: "結果未知。請用原提案查回，確認不存在時才會建立。",
+  unknown_changed: "結果未知（承接版本已變動）。請用原提案查回；若原件未成立則不會以舊版本新增。",
   denied: "權限不足，請重新核對權限並套用查詢。", conflict: "版本或來源不一致，請重新套用查詢。",
   rejected: "提案驗證未通過，請修正草稿後重新核對來源。",
   failed: "無法核對來源，請稍後再核對。", not_connected: "承接端未接通，尚未建立工作。",
   confirmed: "已確認改善工作",
 };
+
+function compareErrorMessage(failure: unknown): string {
+  const status = (failure as { status?: number } | null)?.status;
+  if (status === 401 || status === 403) return "權限不足，無法比較此改善工作。";
+  if (status === 404) return "找不到指定的改善工作。";
+  return "無法讀取改善觀察期比較，請稍後再試。";
+}
+
+function ComparisonSummary({ comparison }: { comparison: ImprovementComparison }) {
+  const unit = (comparison.unit ?? undefined) as "ratio" | "minutes" | "TWD" | undefined;
+  return <p>{comparison.comparable
+    ? `可比較 · 基期 ${amount(comparison.baseline_value, unit)} → 觀察期 ${amount(comparison.followup_value, unit)} · 差額 ${amount(comparison.delta, unit)}${comparison.target_met === null ? "" : comparison.target_met ? " · 已達標" : " · 未達標"}`
+    : `不可比較 · ${comparison.reasons.join("；")}`}</p>;
+}
 
 type Connection = { port?: ImprovementPort; session: ImprovementSession };
 
@@ -155,15 +181,18 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
     return { owner_id, problem, measure, target, observe_from, observe_until };
   });
   const [local, setState] = useState<keyof typeof messages>("draft");
-  const changed = submitted && submitted.request.expected_version !== port?.expected_version;
-  const state = changed ? "conflict" : submitted?.state ?? local;
+  const changed = Boolean(submitted && submitted.request.expected_version !== port?.expected_version);
+  const canRecoverChanged = Boolean(changed && submitted?.state === "unknown" && port?.recover);
+  const state: keyof typeof messages = canRecoverChanged
+    ? "unknown_changed"
+    : (changed && submitted?.state !== "confirmed" ? "conflict" : submitted?.state ?? local);
   const busy = useRef(false);
   const prepared = useRef<Request | undefined>(undefined);
   const { selection } = source;
   const module: ImprovementModule = MODULE_OWNERS[selection.metric] ?? (source.unit === "ratio" ? "M10" : "M13");
   const error = validate(draft, source);
   const editable = state === "draft" || state === "rejected" || state === "failed" || state === "not_connected";
-  const replay = state === "unknown";
+  const replay = state === "unknown" || state === "unknown_changed";
   const send = state === "ready" || replay;
   async function act() {
     if (!port || busy.current || error || (!editable && !send)) return;
@@ -181,7 +210,7 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
         return setState("ready");
       }
       const request = replay ? submitted?.request : prepared.current;
-      if (!request || request.expected_version !== port.expected_version) return setState("conflict");
+      if (!request || (!canRecoverChanged && request.expected_version !== port.expected_version)) return setState("conflict");
       await attempt.submit(port, request);
     } catch (failure) {
       const status = (failure as { status?: number } | null)?.status;
@@ -203,8 +232,9 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
     setCompareError("");
     try {
       setComparison(await port.compare(submitted.work));
-    } catch {
-      setCompareError("無法讀取改善觀察期比較，請稍後再試。");
+    } catch (failure) {
+      setComparison(null);
+      setCompareError(compareErrorMessage(failure));
     }
   }
   return <><form aria-label="改善提案" onSubmit={event => event.preventDefault()}>
@@ -219,7 +249,7 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
       {field("observe_from", "觀察起日（台北）", "date")}{field("observe_until", "觀察迄日（不含）", "date")}
     </div>
     <p id="improvement-validation" aria-live="polite">{error}</p>
-    <p role="status">{messages[port ? state : "not_connected"]} {!changed && submitted?.work} {!port && messages.draft}</p>
+    <p role="status">{messages[port ? state : "not_connected"]} {state === "confirmed" && submitted?.work} {!port && messages.draft}</p>
     <div className="analytics-controls">
       {port && (editable || send) && <button type="button" disabled={!!error} onClick={act}>
         {replay ? "以原提案查回並續辦" : send ? "送出改善提案" : "核對改善來源"}
@@ -228,15 +258,96 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
       {!replay && state !== "pending" && <button type="button" onClick={() => { if (state === "confirmed") attempt.release(); close(); }}>關閉提案</button>}
     </div>
   </form>
-  {state === "confirmed" && !changed && submitted?.work && port?.compare && <section className="analytics-subsection" aria-label="改善觀察期比較">
+  {state === "confirmed" && submitted?.work && port?.compare && <section className="analytics-subsection" aria-label="改善觀察期比較">
     <button type="button" onClick={() => void runCompare()}>比較觀察期結果</button>
     {compareError && <p role="alert">{compareError}</p>}
-    {comparison && <>
-      <p>{comparison.comparable
-        ? `可比較 · 基期 ${amount(comparison.baseline_value, (comparison.unit ?? undefined) as "ratio" | "minutes" | "TWD" | undefined)} → 觀察期 ${amount(comparison.followup_value, (comparison.unit ?? undefined) as "ratio" | "minutes" | "TWD" | undefined)} · 差額 ${amount(comparison.delta, (comparison.unit ?? undefined) as "ratio" | "minutes" | "TWD" | undefined)}${comparison.target_met === null ? "" : comparison.target_met ? " · 已達標" : " · 未達標"}`
-        : `不可比較 · ${comparison.reasons.join("；")}`}</p>
-    </>}
+    {comparison && <ComparisonSummary comparison={comparison} />}
   </section>}</>;
+}
+
+export function AnalyticsImprovementComparison({ view, port, session }: Connection & { view: PeriodResult }) {
+  const sessionWorks = useSyncExternalStore(session.subscribeWorks, session.readWorks);
+  const [loadedWorks, setLoadedWorks] = useState<readonly ImprovementWorkRef[]>([]);
+  const [loadError, setLoadError] = useState("");
+  useEffect(() => {
+    setLoadedWorks([]);
+    setLoadError("");
+    if (!port?.listWorks) return;
+    let cancelled = false;
+    void port.listWorks().then(items => {
+      if (!cancelled) setLoadedWorks(Array.isArray(items) ? items : []);
+    }).catch(failure => {
+      if (!cancelled) {
+        setLoadedWorks([]);
+        setLoadError(compareErrorMessage(failure));
+      }
+    });
+    return () => { cancelled = true; };
+  }, [port, session]);
+
+  const metricsById = useMemo(() => {
+    const map = new Map<string, { state: string; can_drill: boolean; title: string }>();
+    for (const metric of view.column?.data.metrics ?? []) {
+      map.set(metric.id, { state: metric.state, can_drill: metric.can_drill, title: metric.title });
+    }
+    return map;
+  }, [view.column]);
+
+  const works = useMemo(() => {
+    const merged = new Map<string, ImprovementWorkRef>();
+    for (const ref of [...(port?.works ?? []), ...loadedWorks, ...sessionWorks]) {
+      const id = ref.work_id?.trim();
+      if (!id) continue;
+      if (ref.metric) {
+        const meta = metricsById.get(ref.metric);
+        if (meta && (meta.state === "restricted" || !meta.can_drill)) continue;
+      }
+      if (!merged.has(id)) merged.set(id, { ...ref, work_id: id });
+    }
+    return [...merged.values()];
+  }, [port?.works, loadedWorks, sessionWorks, metricsById]);
+
+  const [selectedWorkId, setSelectedWorkId] = useState("");
+  const activeWorkId = works.some(w => w.work_id === selectedWorkId) ? selectedWorkId : (works[0]?.work_id ?? "");
+  const asOf = view.column?.data.period.as_of;
+  const [comparison, setComparison] = useState<ImprovementComparison | null>(null);
+  const [compareError, setCompareError] = useState("");
+  useEffect(() => {
+    setComparison(null);
+    setCompareError("");
+  }, [activeWorkId, port, session, asOf]);
+
+  if (!port?.compare || !view.column) return null;
+
+  async function runCompare() {
+    if (!port?.compare || !activeWorkId) return;
+    setCompareError("");
+    try {
+      setComparison(await port.compare(activeWorkId, asOf));
+    } catch (failure) {
+      setComparison(null);
+      setCompareError(compareErrorMessage(failure));
+    }
+  }
+
+  return <section className="analytics-subsection" aria-label="既有改善觀察期比較">
+    <h4>既有改善觀察期比較</h4>
+    {loadError && <p role="alert">{loadError}</p>}
+    {works.length === 0 ? <p>目前沒有可比較的既有改善工作。</p> : <div className="analytics-controls">
+      <label>既有改善工作<select name="improvement_work_id" value={activeWorkId}
+        onChange={event => setSelectedWorkId(event.target.value)}>
+        {works.map(work => {
+          const metricLabel = work.metric ? (metricsById.get(work.metric)?.title ?? work.metric) : "";
+          const windowLabel = work.observe_from && work.observe_until ? `${work.observe_from}～${work.observe_until}` : "";
+          const text = [work.work_id, work.label || metricLabel, windowLabel].filter(Boolean).join(" · ");
+          return <option key={work.work_id} value={work.work_id}>{text}</option>;
+        })}
+      </select></label>
+      <button type="button" onClick={() => void runCompare()}>比較觀察期結果</button>
+    </div>}
+    {compareError && <p role="alert">{compareError}</p>}
+    {comparison && <ComparisonSummary comparison={comparison} />}
+  </section>;
 }
 
 export function AnalyticsImprovementHandoff({ view, port, session }: Connection & { view: PeriodResult }) {

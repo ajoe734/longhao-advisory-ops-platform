@@ -70,7 +70,7 @@ index e5ee5ec..7e4f90d 100644
      'sources':arr(ref('AnalyticsSource'),0,100000)})
  add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_version':string(maxlen=1000),
      'records':arr(ref('AnalyticsRecord'),0,100),'gaps':arr(string(maxlen=400),0,100),
-@@ -1698,16 +1717,49 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
+@@ -1698,16 +1717,51 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
  analytic_flows=obj({kind:nullable(ANALYTIC_AMOUNT) for kind in ANALYTIC_KIND['enum']})
  analytic_costs=obj({category:nullable(ANALYTIC_AMOUNT) for category in ANALYTIC_CATEGORY['enum']})
  add('AnalyticsChainEconomics',{'id':ANALYTIC_CHAIN,'flows':analytic_flows,'costs':analytic_costs,
@@ -116,6 +116,8 @@ index e5ee5ec..7e4f90d 100644
 +    'delta':nullable(ANALYTIC_AMOUNT),'target':nullable(ANALYTIC_AMOUNT),'target_met':nullable(B),
 +    'policy_state':nullable(enum('TBD','approved')),'reasons':arr(string(maxlen=400),0,50)})
 +S['AnalyticsDataGapRequest']=obj({'scope':enum('metric','economics'),'metric':nullable(METRIC_ID),
++    'group':nullable(ANALYTIC_GROUP),'source':nullable(string(maxlen=160)),
++    'service':nullable(ANALYTIC_CHAIN),'rule_version':nullable(string(maxlen=160)),
 +    'start':D,'end':D,'as_of':T,'module':enum('M02','M06','M10','M13','M14'),'owner_id':U,
 +    'gap_summary':string(maxlen=1000),'expected_version':ANALYTIC_COUNT,'idempotency_key':string(maxlen=128)},
 +    ['scope','start','end','as_of','module','owner_id','gap_summary','expected_version'])

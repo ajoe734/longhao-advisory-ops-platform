@@ -14,7 +14,7 @@ from longhao_platform.types import PlatformError, Principal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .domain import ALL_BY_ID, CHAINS, ECON_ROLES, TAIPEI, Period, decimal_wire, local_date_time, wire
-from .service import AnalyticsService
+from .service import AnalyticsService, _parse_filters
 
 OWNERS = {
     "same_source_upgrade_rate": "M10",
@@ -150,6 +150,10 @@ class ComparisonResult(Model):
 class DataGapRequest(Model):
     scope: Literal["metric", "economics"]
     metric: str | None = Field(default=None, max_length=120)
+    group: str | None = Field(default=None, max_length=200)
+    source: str | None = Field(default=None, max_length=160)
+    service: str | None = Field(default=None, max_length=160)
+    rule_version: str | None = Field(default=None, max_length=160)
     start: str
     end: str
     as_of: str
@@ -684,10 +688,23 @@ class DataGapHandoff:
             if not request.metric or request.metric not in ALL_BY_ID:
                 raise PlatformError(422, "DATA_GAP_INVALID", "請指定有效的缺口指標。")
             definition = ALL_BY_ID[request.metric]
+            try:
+                source_filter, service_filter, rule_filter = _parse_filters(
+                    request.source, request.service, request.rule_version,
+                )
+            except PlatformError as exc:
+                raise PlatformError(422, "DATA_GAP_INVALID", exc.detail) from exc
+            if request.group is not None and (
+                not definition.grouped or not request.group.strip() or request.group != request.group.strip()
+            ):
+                raise PlatformError(422, "DATA_GAP_INVALID", "請指定有效的缺口分層鍵。")
             self.analytics._context(principal, definition.roles, request.start, request.end, "module_data", request.as_of)
         else:
-            if request.metric is not None:
-                raise PlatformError(422, "DATA_GAP_INVALID", "成本缺口派工不得指定單一指標。")
+            if any(v is not None for v in (
+                request.metric, request.group, request.source, request.service, request.rule_version,
+            )):
+                raise PlatformError(422, "DATA_GAP_INVALID", "成本缺口派工不得指定單一指標、分層或維度篩選。")
+            source_filter = service_filter = rule_filter = None
             self.analytics._context(principal, ECON_ROLES, request.start, request.end, "module_data", request.as_of)
 
         digest = _digest(request.model_dump())
@@ -707,15 +724,38 @@ class DataGapHandoff:
                 return Result(state="confirmed", work_id=receipt.work_id)
 
         if request.scope == "metric":
-            overview = self.analytics.view(principal, request.start, request.end, "module_data", request.as_of)
+            overview = self.analytics.view(
+                principal, request.start, request.end, "module_data", request.as_of,
+                source=source_filter, service=service_filter, rule_version=rule_filter,
+            )
             metric = next((m for m in overview["metrics"] if m["id"] == request.metric), None)
             if metric is None or metric["state"] == "restricted":
                 raise PlatformError(403, "DATA_GAP_ACCESS_DENIED", "目前身分無權派工此指標缺口。")
-            gaps = list(metric["gaps"])
-            if metric["state"] == "unavailable" and not gaps:
-                gaps.append("指標來源尚未齊備。")
-            if metric["state"] != "unavailable" and not gaps:
-                raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前指標沒有待補資料缺口。")
+            if request.group is not None:
+                group_row = next((g for g in metric["groups"] if g["key"] == request.group), None)
+                if group_row is None:
+                    raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前篩選條件下找不到該分層或沒有待補資料缺口。")
+                if group_row["state"] == "restricted":
+                    raise PlatformError(403, "DATA_GAP_ACCESS_DENIED", "目前身分無權派工此分層缺口。")
+                gaps = list(dict.fromkeys([*metric["gaps"], *group_row["gaps"]]))
+                if group_row["state"] == "unavailable" and not gaps:
+                    gaps.append("指標分層來源尚未齊備。")
+                if group_row["state"] != "unavailable" and not gaps:
+                    raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前分層沒有待補資料缺口。")
+            else:
+                gaps = list(metric["gaps"])
+                if metric["state"] == "unavailable" and not gaps:
+                    gaps.append("指標來源尚未齊備。")
+                if not gaps and metric["groups"]:
+                    group_gaps = [
+                        f"{g['key']}：{gap}"
+                        for g in metric["groups"]
+                        if g["state"] != "restricted"
+                        for gap in (g["gaps"] or (["分層來源尚未齊備。"] if g["state"] == "unavailable" else []))
+                    ]
+                    gaps.extend(group_gaps)
+                if metric["state"] != "unavailable" and not gaps:
+                    raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前指標沒有待補資料缺口。")
             metric_version = overview["metric_version"]
         else:
             econ = self.analytics.economics(principal, request.start, request.end, "module_data", request.as_of)

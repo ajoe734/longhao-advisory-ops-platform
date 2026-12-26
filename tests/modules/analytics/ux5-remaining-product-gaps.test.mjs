@@ -323,6 +323,205 @@ test("S21.4 comparison formats approved TWD deltas in 元 (not 分鐘) and HTTP 
   assert.equal(window.createDataGapHttpPort(fakeFetch, { expected_version: -1 }), undefined);
 });
 
+test("S21.4 F4/F5 data-gap targets exact visible group, hides filtered-out groups, retains 403/409/422/not_connected, and recovers across version bump", async t => {
+  const s01Key = "S01／o@1／1／2026-12／seg／cmp";
+  const s02Key = "S02／o@1／1／2026-12／seg／cmp";
+  const makeFetcher = () => async () => Response.json({
+    period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+    metrics: [{
+      id: "rule_conversion_rate", title: "規則整體成功率", source: "M10", formula: "f", denominator_label: "d",
+      unit: "ratio", state: "segmented", value: null, numerator: null, denominator: null,
+      observations: 3, pending: 0, gaps: [], source_version: "m10-source-generation-v1", can_drill: true,
+      groups: [
+        { key: s01Key, state: "complete", value: "0.5", numerator: "1", denominator: "2", observations: 2, pending: 0, gaps: [] },
+        { key: s02Key, state: "unavailable", value: null, numerator: null, denominator: null, observations: 1, pending: 0, gaps: ["成熟有效樣本未達規則門檻 2 筆。"] },
+      ],
+    }],
+  });
+
+  // Positive: only S02 is offered (not S01); cohort filter to S01 hides dispatch button and shows non-dispatchable notice
+  const win = setupDom(t);
+  const posted = [];
+  const gapPort = {
+    expected_version: 1,
+    async dispatch(req) {
+      posted.push(req);
+      return { state: "confirmed", work_id: "gap-s02-1" };
+    },
+  };
+  win.mount(makeFetcher(), undefined, gapPort);
+  await waitFor(() => win.document.body.textContent.includes("查資料缺口"), win.document, "gap btn");
+  [...win.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => win.document.querySelector('select[name="gap_target"]'), win.document, "gap select");
+  const options = [...win.document.querySelectorAll('select[name="gap_target"] option')].map(o => o.textContent);
+  assert.ok(options.some(text => text.includes("S02")));
+  assert.ok(!options.some(text => text.includes("S01")));
+  setValue(win, win.document.querySelector('input[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+  setValue(win, win.document.querySelector('input[name="gap_summary"]'), "補 S02");
+  await waitFor(() => [...win.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "派補資料來源" && !b.disabled), win.document, "send enabled");
+  [...win.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
+  await waitFor(() => win.document.body.textContent.includes("gap-s02-1"), win.document, "confirmed S02");
+  assert.equal(posted[0].scope, "metric");
+  assert.equal(posted[0].metric, "rule_conversion_rate");
+  assert.equal(posted[0].group, s02Key);
+
+  // Filter cohort to S01 -> non-dispatchable notice, no submit button
+  const winFilter = setupDom(t);
+  winFilter.mount(makeFetcher(), undefined, gapPort);
+  await waitFor(() => winFilter.document.querySelector('select[name="source"]'), winFilter.document, "cohort source select");
+  setValue(winFilter, winFilter.document.querySelector('select[name="source"]'), "S01");
+  [...winFilter.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => winFilter.document.body.textContent.includes("沒有可派補的資料缺口"), winFilter.document, "no dispatchable gap");
+  assert.equal(winFilter.document.querySelector('.analytics-gap-dispatch button'), null);
+
+  // Failure persistence after 100ms+: 403, 409, 422, not_connected
+  for (const [behavior, expectedText] of [
+    [async () => { throw { status: 403 }; }, "權限不足，無法派工。"],
+    [async () => { throw { status: 409 }; }, "版本或缺口狀態已變更"],
+    [async () => { throw { status: 422 }; }, "派工欄位驗證未通過"],
+    [async () => ({ state: "not_connected", work_id: null }), "補件承接端未接通"],
+  ]) {
+    const fw = setupDom(t);
+    fw.mount(makeFetcher(), undefined, { expected_version: 1, dispatch: behavior });
+    await waitFor(() => fw.document.body.textContent.includes("查資料缺口"), fw.document, "open btn");
+    [...fw.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+    await waitFor(() => fw.document.querySelector('input[name="gap_owner_id"]'), fw.document, "owner input");
+    setValue(fw, fw.document.querySelector('input[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+    setValue(fw, fw.document.querySelector('input[name="gap_summary"]'), "test");
+    await waitFor(() => [...fw.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => !b.disabled), fw.document, "btn enabled");
+    [...fw.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
+    await new Promise(r => setTimeout(r, 120));
+    const status = fw.document.querySelector('.analytics-gap-dispatch [role="status"]');
+    assert.ok(status && status.textContent.includes(expectedText), `expected "${expectedText}", got "${status?.textContent}"`);
+  }
+
+  // Version bump 1 -> 2 still allows original key recovery via HTTP port recover(), never stale new write
+  const rw = setupDom(t);
+  const httpCalls = [];
+  let attemptCount = 0;
+  const backendFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    httpCalls.push(body);
+    attemptCount++;
+    if (attemptCount === 1) throw new TypeError("Failed to fetch");
+    return Response.json({ state: "confirmed", work_id: "gap-recovered-v2" });
+  };
+  const fetcher = makeFetcher();
+  const portV1 = rw.createDataGapHttpPort(backendFetch, { expected_version: 1 });
+  rw.mount(fetcher, undefined, portV1);
+  await waitFor(() => rw.document.body.textContent.includes("查資料缺口"), rw.document, "gap btn");
+  [...rw.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => rw.document.querySelector('input[name="gap_owner_id"]'), rw.document, "gap input");
+  setValue(rw, rw.document.querySelector('input[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+  setValue(rw, rw.document.querySelector('input[name="gap_summary"]'), "recover v2");
+  await waitFor(() => [...rw.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => !b.disabled), rw.document, "send");
+  [...rw.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
+  await waitFor(() => rw.document.body.textContent.includes("派工結果未知"), rw.document, "unknown");
+  // Remount with expected_version=2 on the same fetcher session!
+  const portV2 = rw.createDataGapHttpPort(backendFetch, { expected_version: 2 });
+  rw.mount(fetcher, undefined, portV2);
+  await waitFor(() => rw.document.body.textContent.includes("承接版本已變動"), rw.document, "unknown_changed");
+  await assert.rejects(portV2.dispatch({ ...httpCalls[0], idempotency_key: "stale-new-key" }), { status: 409 });
+  [...rw.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "以原鍵查回").click();
+  await waitFor(() => rw.document.body.textContent.includes("gap-recovered-v2"), rw.document, "recovered after bump");
+  assert.equal(httpCalls.length, 2);
+  assert.equal(httpCalls[0].idempotency_key, httpCalls[1].idempotency_key);
+  assert.equal(httpCalls[1].expected_version, 1);
+});
+
+test("S21.4 F6 mature-day return comparison works after closing proposal or reload, and clears stale result on 403", async t => {
+  const window = setupDom(t);
+  const snapshot = {
+    selection: { metric: "research_basis_completeness", group: null, record_id: "dec-1", start: "2026-12-01", end: "2027-01-01", as_of: basePeriod.as_of },
+    metric_version: "ux4-kpi-v2", source_version: "m05/m07/m08-decision-scope-v1", rule_versions: ["ux4-kpi-v2"],
+    value: "0.5", numerator: "1", denominator: "2", unit: "ratio",
+    evidence: [{ module: "M05", resource: "decision_event", id: "dec-1", version: "1", at: "2026-12-10T00:00:00Z" }],
+    fingerprint: "a".repeat(64),
+  };
+  let compareCall = 0;
+  const port = {
+    expected_version: 2,
+    async preview() { return snapshot; },
+    async submit() { return { state: "confirmed", work_id: "m06-return-1" }; },
+    async compare(workId) {
+      compareCall++;
+      if (compareCall === 2) throw { status: 403 };
+      return {
+        state: "comparable", comparable: true, work_id: workId, metric: "research_basis_completeness",
+        unit: "ratio", as_of: basePeriod.as_of, baseline_value: "0.5", followup_value: "1",
+        delta: "0.5", target: "0.8", target_met: true, policy_state: null, reasons: [],
+      };
+    },
+  };
+  const fetcher = async url => {
+    if (String(url).includes("/records")) {
+      return Response.json({
+        period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2",
+        metric: "research_basis_completeness", source_version: "m05/m07/m08-decision-scope-v1",
+        gaps: [], total: 1, next_offset: null,
+        records: [{ id: "dec-1", at: "2026-12-10T00:00:00Z", numerator: "1", denominator: "2", group: null, state: "observed", sources: snapshot.evidence.map(e => ({ ...e, link: null })) }],
+      });
+    }
+    return Response.json({
+      period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+      metrics: [{
+        id: "research_basis_completeness", title: "研究依據完整率", source: "M05", formula: "f", denominator_label: "d",
+        unit: "ratio", state: "complete", value: "0.5", numerator: "1", denominator: "2",
+        observations: 1, pending: 0, gaps: [], source_version: "m05/m07/m08-decision-scope-v1", can_drill: true, groups: [],
+      }],
+    });
+  };
+  window.mount(fetcher, port);
+  await waitFor(() => window.document.body.textContent.includes("查看研究依據完整率來源"), window.document, "drill btn");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "查看研究依據完整率來源").click();
+  await waitFor(() => window.document.body.textContent.includes("提出改善"), window.document, "handoff btn");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "提出改善").click();
+  await waitFor(() => window.document.querySelector('form[aria-label="改善提案"]'), window.document, "proposal form");
+  setValue(window, window.document.querySelector('input[name="owner_id"]'), "22222222-2222-2222-2222-222222222222");
+  setValue(window, window.document.querySelector('input[name="problem"]'), "研究缺證");
+  setValue(window, window.document.querySelector('input[name="measure"]'), "補強覆核");
+  setValue(window, window.document.querySelector('input[name="target"]'), "0.8");
+  setValue(window, window.document.querySelector('input[name="observe_from"]'), "2027-01-03");
+  setValue(window, window.document.querySelector('input[name="observe_until"]'), "2027-02-01");
+  await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "核對改善來源" && !b.disabled), window.document, "check");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
+  await waitFor(() => window.document.body.textContent.includes("送出改善提案"), window.document, "ready");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "送出改善提案").click();
+  await waitFor(() => window.document.body.textContent.includes("m06-return-1"), window.document, "confirmed");
+  // Close proposal -> confirmed work MUST remain selectable in 既有改善觀察期比較 without resubmitting!
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "關閉提案").click();
+  await waitFor(() => !window.document.querySelector('form[aria-label="改善提案"]'), window.document, "closed");
+  const compSection = () => window.document.querySelector('section[aria-label="既有改善觀察期比較"]');
+  await waitFor(() => compSection()?.querySelector('select[name="improvement_work_id"]'), window.document, "existing work select");
+  [...compSection().querySelectorAll("button")].find(b => b.textContent === "比較觀察期結果").click();
+  await waitFor(() => compSection().textContent.includes("已達標"), window.document, "comparable success");
+  // Second compare throws 403 -> stale comparison result MUST be cleared!
+  [...compSection().querySelectorAll("button")].find(b => b.textContent === "比較觀察期結果").click();
+  await waitFor(() => compSection().textContent.includes("權限不足，無法比較此改善工作。"), window.document, "403 alert");
+  assert.doesNotMatch(compSection().textContent, /已達標|基期|差額/);
+
+  // Simulated reload on maturity day with host-supplied work reference (never opening Proposal!)
+  const reloadWin = setupDom(t);
+  const reloadPort = {
+    expected_version: 3,
+    works: [{ work_id: "m06-mature-99", metric: "research_basis_completeness", observe_from: "2027-01-03", observe_until: "2027-02-01" }],
+    async preview() { throw new Error("must not preview"); },
+    async submit() { throw new Error("must not submit"); },
+    async compare(workId) {
+      assert.equal(workId, "m06-mature-99");
+      return {
+        state: "comparable", comparable: true, work_id: workId, metric: "research_basis_completeness",
+        unit: "ratio", as_of: basePeriod.as_of, baseline_value: "0.5", followup_value: "0.9",
+        delta: "0.4", target: "0.8", target_met: true, policy_state: null, reasons: [],
+      };
+    },
+  };
+  reloadWin.mount(fetcher, reloadPort);
+  await waitFor(() => reloadWin.document.querySelector('section[aria-label="既有改善觀察期比較"] select[name="improvement_work_id"]'), reloadWin.document, "reloaded work ref");
+  [...reloadWin.document.querySelectorAll('section[aria-label="既有改善觀察期比較"] button')].find(b => b.textContent === "比較觀察期結果").click();
+  await waitFor(() => reloadWin.document.querySelector('section[aria-label="既有改善觀察期比較"]').textContent.includes("已達標"), reloadWin.document, "reloaded compare");
+});
+
 test("S21.4 ungrouped research improvement handoff submits M06 with null group and compares outcome", async t => {
   const window = setupDom(t);
   const submitted = [];

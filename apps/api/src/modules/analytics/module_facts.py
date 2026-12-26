@@ -169,7 +169,7 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
 
 
 def _retention_entitlement_timeline(state, item, milestone: datetime, cutoff: datetime, events):
-    """Validate M02 entitlement lifecycle events and return (version_at_as_of, state_at_milestone, active_by_milestone).
+    """Validate M02 entitlement lifecycle events and return (version_at_as_of, state_at_start, state_at_milestone).
 
     Returns None when evidence is missing, inconsistent, or never activated.
     """
@@ -179,8 +179,8 @@ def _retention_entitlement_timeline(state, item, milestone: datetime, cutoff: da
         return None
     previous = item.created_at
     version_at_as_of = None
+    state_at_start = "locked"
     state_at_milestone = "locked"
-    active_by_milestone = False
     activated_ever = False
     status = "locked"
     for sequence, event in enumerate(sorted(events, key=lambda e: e.sequence_no), 1):
@@ -205,13 +205,13 @@ def _retention_entitlement_timeline(state, item, milestone: datetime, cutoff: da
             activated_ever = True
         if previous <= cutoff:
             version_at_as_of = event.aggregate_version
+        if previous <= item.valid_from and previous <= cutoff:
+            state_at_start = status
         if previous <= milestone and previous <= cutoff:
             state_at_milestone = status
-            if status == "active":
-                active_by_milestone = True
     if not activated_ever or previous != item.updated_at or status != item.status or version_at_as_of is None:
         return None
-    return version_at_as_of, state_at_milestone, active_by_milestone
+    return version_at_as_of, state_at_start, state_at_milestone
 
 
 def _expiry_version(state, item, cutoff, events):
@@ -526,29 +526,78 @@ class ModuleFacts:
         if identifier == "renewal_rate":
             def _read_m02_renewal(state):
                 entitlements = _expiring_entitlements(state, tenant, period)
-                service_prices: dict[str, tuple[Decimal, str]] = {}
+                m02_services: dict[str, tuple[str, str, str | None]] = {}
                 for cs in scoped(state.contract_services, tenant):
                     if cs.created_at > period.as_of:
                         continue
-                    quoted = (cs.features_snapshot or {}).get("quoted_price")
-                    if isinstance(quoted, dict) and quoted.get("amount") is not None and is_valid_currency(quoted.get("currency")):
-                        try:
-                            service_prices[cs.id] = (Decimal(str(quoted["amount"])), quoted["currency"])
-                        except Exception:
-                            pass
-                return entitlements, service_prices
+                    contract = state.contracts.get((tenant, cs.contract_id))
+                    if contract is None or contract.created_at > period.as_of:
+                        continue
+                    m02_services[cs.id] = (cs.contract_id, contract.customer_id, contract.application_id)
+                return entitlements, m02_services
+
+            def _read_m14_renewal_payments(state):
+                confirmations: dict[str, Any] = {}
+                for ev in scoped(state.outbox, tenant):
+                    if (ev.event_type == "finance.payment_confirmed"
+                            and ev.aggregate_type == "payment"
+                            and ev.occurred_at <= period.as_of):
+                        if ev.payload.get("payment_id", ev.aggregate_id) != ev.aggregate_id:
+                            continue
+                        prev = confirmations.get(ev.aggregate_id)
+                        if prev is None or (ev.occurred_at, ev.aggregate_version, ev.event_id) < (
+                            prev.occurred_at, prev.aggregate_version, prev.event_id
+                        ):
+                            confirmations[ev.aggregate_id] = ev
+                invoices = {
+                    inv.id: inv
+                    for inv in scoped(state.invoices, tenant)
+                    if inv.created_at <= period.as_of and inv.status != "void"
+                }
+                records: dict[str, dict[str, Any]] = {}
+                for p in scoped(state.payments, tenant):
+                    if (p.status != "paid" or p.paid_at is None or p.paid_at > period.as_of
+                            or p.created_at > period.as_of or not is_valid_currency(p.currency)
+                            or p.amount < ZERO):
+                        continue
+                    ev = confirmations.get(p.id)
+                    if ev is None:
+                        continue
+                    ev_inv = ev.payload.get("invoice_id")
+                    if ev_inv is not None and ev_inv != p.invoice_id:
+                        continue
+                    ev_app = ev.payload.get("application_id")
+                    if p.application_id and ev_app and ev_app != p.application_id:
+                        continue
+                    inv = invoices.get(p.invoice_id) if p.invoice_id else None
+                    records[p.id] = {
+                        "amount": p.amount,
+                        "currency": p.currency,
+                        "customer_id": p.customer_id,
+                        "application_id": p.application_id,
+                        "invoice_id": p.invoice_id,
+                        "invoice_exists": inv is not None,
+                        "invoice_customer_id": inv.customer_id if inv is not None else None,
+                        "invoice_contract_id": inv.contract_id if inv is not None else None,
+                        "invoice_currency": inv.currency if inv is not None else None,
+                        "invoice_service_ids": (
+                            frozenset(line.contract_service_id for line in inv.lines) if inv is not None else frozenset()
+                        ),
+                        "paid_at": p.paid_at,
+                        "payment_version": ev.aggregate_version or p.version,
+                        "event_id": ev.event_id,
+                        "event_occurred_at": ev.occurred_at,
+                        "event_version": ev.aggregate_version,
+                    }
+                return records
 
             m02_data = self._read(tenant, "M02", _read_m02_renewal)
             if m02_data is None:
                 return self._absent("M02")
-            entitlements, service_prices = m02_data
-            payment_prices = self._read(tenant, "M14", lambda state: {
-                p.id: (p.amount, p.currency)
-                for p in scoped(state.payments, tenant)
-                if p.status == "paid" and p.paid_at is not None and p.paid_at <= period.as_of and is_valid_currency(p.currency)
-            }) or {}
+            entitlements, m02_services = m02_data
+            payment_records = self._read(tenant, "M14", _read_m14_renewal_payments) or {}
             return self._read(tenant, "M10", lambda state: self._renewal(
-                state, tenant, period, entitlements, self.policy, (service_prices, payment_prices))) or self._absent("M10")
+                state, tenant, period, entitlements, self.policy, (m02_services, payment_records))) or self._absent("M10")
         if identifier == "retention_rate":
             return self._read(tenant, "M02", lambda state: self._retention(
                 state, tenant, period, self.policy)) or self._absent("M02")
@@ -778,12 +827,33 @@ class ModuleFacts:
                     events[event.aggregate_id, event.aggregate_version].append(event)
         change_receipts = defaultdict(list)
         for receipt in getattr(state, "idempotency", {}).values():
-            if (receipt.tenant_id == tenant and receipt.operation == "change_source_case"
-                    and not receipt.error and receipt.completed_at <= period.as_of
-                    and isinstance(receipt.response_value, dict)):
-                opp_obj = receipt.response_value.get("opportunity")
-                if isinstance(opp_obj, dict) and opp_obj.get("id"):
-                    change_receipts[opp_obj["id"]].append(receipt)
+            if (receipt.tenant_id != tenant or receipt.operation != "change_crm_source_case"
+                    or receipt.error is not None or receipt.response_status != 200
+                    or receipt.completed_at > period.as_of
+                    or not isinstance(receipt.response_value, dict)):
+                continue
+            opp_obj = receipt.response_value.get("opportunity")
+            if not isinstance(opp_obj, dict):
+                continue
+            opp_id = opp_obj.get("id")
+            opp_ver = opp_obj.get("version")
+            opp_updated_raw = opp_obj.get("updated_at")
+            if (not isinstance(opp_id, str) or not opp_id
+                    or opp_obj.get("tenant_id") != tenant
+                    or not isinstance(opp_ver, int) or isinstance(opp_ver, bool) or opp_ver < 1
+                    or (receipt.aggregate_version is not None and receipt.aggregate_version != opp_ver)
+                    or not isinstance(opp_updated_raw, str) or not opp_updated_raw):
+                continue
+            try:
+                opp_updated = datetime.fromisoformat(opp_updated_raw.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if opp_updated.tzinfo is None or opp_updated > period.as_of:
+                continue
+            change_receipts[opp_id].append((
+                opp_ver, opp_updated, receipt.completed_at, receipt.key,
+                opp_obj.get("customer_id"), receipt.response_value,
+            ))
         activities_by_opp = defaultdict(list)
         for act in scoped(getattr(state, "activities", {}), tenant):
             if act.occurred_at <= period.as_of and act.created_at <= period.as_of:
@@ -855,11 +925,14 @@ class ModuleFacts:
                 )
                 as_of_outcome = assignment.outcome
             else:
-                past_receipts = change_receipts.get(key, ())
+                past_receipts = [
+                    r for r in change_receipts.get(key, ())
+                    if r[4] == signal.customer_id and r[0] <= opportunity.version and at <= r[1] <= opportunity.updated_at
+                ]
                 if past_receipts:
-                    latest = max(past_receipts, key=lambda r: r.completed_at)
-                    as_of_failure = latest.response_value.get("failure_reason")
-                    as_of_outcome = latest.response_value.get("outcome")
+                    latest = max(past_receipts, key=lambda r: (r[0], r[1], r[2], r[3]))
+                    as_of_failure = latest[5].get("failure_reason")
+                    as_of_outcome = latest[5].get("outcome")
                 else:
                     as_of_failure = None
                     as_of_outcome = "assigned"
@@ -1020,24 +1093,53 @@ class ModuleFacts:
                 actual_amount: Decimal | None = None
                 actual_currency: str | None = None
                 price_basis = "unconfigured"
+                sample_refs = list(evidence)
                 if not renewed:
                     outcome = "refunded" if qualifying_refunds else "lost"
                     price_basis = policy.renewal_list_price_reference if offer else "unconfigured"
                 else:
-                    win = approved_wins[0] if approved_wins else None
-                    p_price = payment_prices.get(win.finance_transaction_ref) if win else None
-                    cs_price = service_prices.get(win.contract_service_id) if win else None
-                    if p_price and cs_price:
-                        if p_price == cs_price:
-                            actual_amount, actual_currency = p_price
-                        else:
-                            price_basis = "price_conflict"
-                    elif p_price:
-                        actual_amount, actual_currency = p_price
-                    elif cs_price:
-                        actual_amount, actual_currency = cs_price
+                    if len(approved_wins) != 1:
+                        price_basis = "price_conflict"
                     else:
-                        price_basis = "actual_price_missing"
+                        win = approved_wins[0]
+                        pay = payment_prices.get(win.finance_transaction_ref) if win.finance_transaction_ref else None
+                        svc = service_prices.get(win.contract_service_id)
+                        if pay is None:
+                            price_basis = "actual_price_missing"
+                        else:
+                            same_customer = (pay["customer_id"] == win.customer_id == item.customer_id)
+                            same_application = bool(win.application_id) and (pay["application_id"] == win.application_id)
+                            invoice_ok = True
+                            if pay["invoice_id"]:
+                                invoice_ok = (
+                                    pay["invoice_exists"]
+                                    and pay["invoice_customer_id"] == win.customer_id
+                                    and pay["invoice_currency"] == pay["currency"]
+                                    and pay["invoice_service_ids"] == frozenset({win.contract_service_id})
+                                )
+                            service_ok = True
+                            if svc is not None:
+                                svc_contract_id, svc_customer_id, svc_application_id = svc
+                                service_ok = (
+                                    svc_customer_id == win.customer_id
+                                    and svc_application_id == win.application_id
+                                    and (not pay["invoice_exists"] or pay["invoice_contract_id"] == svc_contract_id)
+                                )
+                            elif not pay["invoice_id"]:
+                                service_ok = False
+                            if not (same_customer and same_application and invoice_ok and service_ok):
+                                price_basis = "actual_price_unverified"
+                            else:
+                                actual_amount = pay["amount"]
+                                actual_currency = pay["currency"]
+                                sample_refs.append(Evidence(
+                                    "M14", "confirmed_payment", win.finance_transaction_ref,
+                                    pay["paid_at"], str(pay["payment_version"]),
+                                ))
+                                sample_refs.append(Evidence(
+                                    "M14", "finance.payment_confirmed", pay["event_id"],
+                                    pay["event_occurred_at"], str(pay["event_version"]),
+                                ))
                     if (policy.renewal_list_price_reference == "offer_amount"
                             and offer is not None and offer.status == "approved"):
                         if actual_amount is not None and actual_currency is not None:
@@ -1057,6 +1159,8 @@ class ModuleFacts:
                             outcome = "renewed"
                     else:
                         outcome = "renewed"
+                        if actual_amount is not None:
+                            price_basis = "unconfigured"
                 context = {
                     "owner_id": assignment.owner_id if assignment else None,
                     "signal_id": chosen_row.signal.id if chosen_row else None,
@@ -1070,7 +1174,7 @@ class ModuleFacts:
                 }
                 rule_version = f"S05@{number}.{rule.revision}" if rule else f"S05@{number}"
                 samples.append(Sample(
-                    item.id, at, Decimal(int(renewed)), Decimal(1), evidence, group,
+                    item.id, at, Decimal(int(renewed)), Decimal(1), tuple(dict.fromkeys(sample_refs)), group,
                     minimum_sample=min_sample, outcome=outcome, context=context,
                     source_code="S05", service_chain=_service_chain_for(item.feature_code),
                     rule_version=rule_version,
@@ -1204,8 +1308,8 @@ class ModuleFacts:
             contract = state.contracts.get((tenant, item.contract_id))
             if (contract is None or contract.customer_id != item.customer_id
                     or contract.created_at > period.as_of
-                    or contract.effective_at is None or contract.effective_at > milestone):
-                gaps.add("留存權益缺少對應有效契約證據，不可計算。")
+                    or contract.effective_at is None or contract.effective_at > item.valid_from):
+                gaps.add("留存權益缺少對應期初有效契約證據，不可計算。")
                 continue
             if contract.updated_at <= period.as_of:
                 contract_ver = contract.version
@@ -1226,12 +1330,12 @@ class ModuleFacts:
                 else:
                     gaps.add("無法核對截止時的 M02 留存權益歷史版本與狀態證據，無法比較。")
                 continue
-            ent_ver, state_at_milestone, active_by_milestone = timeline
-            if not active_by_milestone:
+            ent_ver, state_at_start, state_at_milestone = timeline
+            if state_at_start != "active" or (term_at and term_at <= item.valid_from and term_at <= period.as_of):
                 gaps.add("留存權益缺少 M02 期初生效與狀態轉換證據，不可計算。")
                 continue
             terminated = bool(term_at and term_at <= milestone and term_at <= period.as_of)
-            retained = (state_at_milestone == "active") and (item.valid_until >= milestone) and (not terminated)
+            retained = (state_at_milestone == "active") and (item.valid_until > milestone) and (not terminated)
             group = f"{item.feature_code}／{milestone.astimezone(TAIPEI):%Y-%m}／retention-{policy.retention_window_days}d"
             refs = (
                 Evidence("M02", "entitlement", item.id, item.valid_from, str(ent_ver)),
