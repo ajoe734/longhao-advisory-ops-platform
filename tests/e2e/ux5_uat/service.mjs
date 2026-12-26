@@ -12,6 +12,8 @@ const [origin, output] = process.argv.slice(2);
 const operator = "service-agent", denied = "sales", adviser = "analyst-signer", supervisor = "service-supervisor", reviewer = "compliance-reviewer";
 const base = "/api/v1/service-cases";
 const digest = value => createHash("sha256").update(value).digest("hex");
+const taipei = at => new Intl.DateTimeFormat("zh-TW", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Taipei" })
+  .format(new Date(at)) + "（臺北）";
 const exact = (root, text) => root.getByText(text, { exact: true }).waitFor();
 const button = (root, name) => root.getByRole("button", { name, exact: true });
 async function read(path, actor, status = 200) {
@@ -100,7 +102,7 @@ export function assertService(row, work, history) {
   }
   assert.deepEqual(work.header, [
     row.subject, "行政客服與申訴・" + ({ new: "新受理", assigned: "已指派" })[row.state],
-    `承辦人 ${row.assignee_id ?? "未指派"}・首次回應期限 ${row.first_response_due_at}`,
+    `承辦人 ${row.assignee_id ?? "未指派"}・首次回應期限 ${taipei(row.first_response_due_at)}`,
     ...(row.linked_contract_id ? ["關聯契約 " + row.linked_contract_id] : []),
   ]);
   assert.deepEqual(history.header, [row.subject, [row.id, row.state, row.priority].join(" · ")]);
@@ -405,13 +407,24 @@ export async function serviceFlow(ui) {
   await ui.shot("activity", roll);
 }
 
-/** Runs inside the page. What a person can read and press, and whether the layout fits the window. */
+/** Runs inside the page. What a person can read and press, and whether the layout fits the window without covering a field. */
 export function observe() {
   const root = document.querySelector(".screen");
   const named = off => [...root.querySelectorAll("button")].filter(b => b.matches(":disabled") === off).map(b => b.textContent.trim());
+  // A field must not reach into its neighbour. A long option once hid the actual time beside it.
+  const covered = [...root.querySelectorAll(".ux-service-form")].flatMap(form => {
+    const cells = [...form.children].filter(cell => cell.getClientRects().length);
+    return [...form.querySelectorAll("input, select, textarea, button")].filter(field => {
+      const a = field.getBoundingClientRect();
+      return a.width && cells.some(cell => {
+        const b = cell.getBoundingClientRect();
+        return !cell.contains(field) && a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+      });
+    }).map(field => field.name || field.textContent.trim());
+  });
   return { text: (root.innerText ?? root.textContent).replace(/\s+/g, ""), enabled: named(false), disabled: named(true),
     entry: location.pathname + location.search + location.hash, actor: document.querySelector(".identity select").value,
-    overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+    covered, overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
 }
 
 /** Runs inside the page: the same person saves from another tab, on the version that is current there. */

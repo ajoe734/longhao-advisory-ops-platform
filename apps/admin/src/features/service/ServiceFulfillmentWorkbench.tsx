@@ -371,7 +371,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
     <header>
       <h2>{item.subject}</h2>
       <p>{item.work_queue === "advisory" ? "顧問服務" : "行政客服與申訴"}・{item.service_origin && `${SERVICE_ORIGINS[item.service_origin]}・`}{CASE_STATE[item.state]}</p>
-      <p>承辦人 {item.assignee_id ?? "未指派"}・首次回應期限 {item.first_response_due_at}</p>
+      <p>承辦人 {item.assignee_id ?? "未指派"}・首次回應期限 {taipeiTime(item.first_response_due_at)}</p>
       {item.linked_contract_id && <p>關聯契約 {item.linked_contract_id}</p>}
       {item.handoff_queue && <p>交接佇列 {queueLabel(item.handoff_queue)}</p>}
       {item.handoff_context_asset_id && <p>交接證據 {item.handoff_context_asset_id}</p>}
@@ -393,7 +393,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
         <h3>跨通路受理</h3>
         {contacts.items.length > 0 ? <ul className="ux-service-channels">
           {contacts.items.map((row) => <li key={row.id}>
-            <strong>{DIRECTION[row.direction]}</strong>・{CHANNELS[row.channel]}・{row.occurred_at}
+            <strong>{DIRECTION[row.direction]}</strong>・{CHANNELS[row.channel]}・{taipeiTime(row.occurred_at)}
             <p>{row.summary}</p>
           </li>)}
         </ul> : <p>目前沒有附加互動。</p>}
@@ -406,7 +406,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
       <section className="panel ux-service-stack">
         <h3>實際履約</h3>
         {fulfillments.items.length ? <ol>{fulfillments.items.map((row) => <li key={row.id}>
-          <strong>{OUTCOME[row.outcome]}</strong>・{row.minutes_spent} 分鐘・{row.occurred_at}
+          <strong>{OUTCOME[row.outcome]}</strong>・{row.minutes_spent} 分鐘・{taipeiTime(row.occurred_at)}
           {row.superseded_by && "・已由校正後紀錄取代，不計入成本"}
           <p>{row.outcome_summary}</p>
           {row.source_minutes != null && <p>來源紀錄 {row.source_minutes} 分鐘{row.correction_reason && `・校正理由：${row.correction_reason}`}</p>}
@@ -529,7 +529,7 @@ function FulfillmentForm({ item, initial, submit }: { initial?: Record<string, s
     }}>
       <option value="">不使用紀錄，自行填寫</option>
       {sessions.filter((row) => !row.recorded).map((row) =>
-        <option key={row.source_id} value={row.source_id}>{taipeiTime(row.occurred_at)}・{row.minutes} 分鐘</option>)}
+        <option key={row.source_id} value={row.source_id}>{row.minutes} 分鐘・{taipeiTime(row.occurred_at)}</option>)}
     </select></label>}
     {session ? <p>實際時間 {taipeiTime(session.occurred_at)}（來源紀錄）</p>
       : <label>實際完成時間（本地）<input name="occurred" type="datetime-local" required /></label>}
@@ -687,7 +687,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
     </li>)}</ul>
     {lookup?.status === "pending" && <p role="status">正在查詢回覆 {lookup.id} 的原回執…</p>}
     {receipt && <p role="status">回覆 {receipt.id}・{DELIVERY[receipt.state]}
-      {receipt.delivered_at && `・送達時間 ${receipt.delivered_at}`}{receipt.read_at && `・讀取時間 ${receipt.read_at}`}</p>}
+      {receipt.delivered_at && `・送達時間 ${taipeiTime(receipt.delivered_at)}`}{receipt.read_at && `・讀取時間 ${taipeiTime(receipt.read_at)}`}</p>}
     {lookup?.status === "failed" && <p role="alert">回覆 {lookup.id}：{lookup.message}</p>}
     <TimelinePaging label="回覆分頁" next={workflow.next_cursor} asOf={workflow.as_of} pager={pager} />
   </section>;

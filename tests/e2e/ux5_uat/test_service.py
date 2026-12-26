@@ -523,6 +523,7 @@ FLOW_FAULTS = {
     "actor": ("wrong case-unknown entry", lambda t, w: t["flow"]["shots"][9].update(actor="service-agent")),
     "other_case": ("wrong closed entry", lambda t, w: t["flow"]["shots"][20].update(entry=t["flow"]["shots"][22]["entry"])),
     "too_wide": ("wider than the window", lambda t, w: t["flow"]["shots"][0].update(overflow=12)),
+    "covered": ("close-time covers a neighbouring field", lambda t, w: t["flow"]["shots"][17].update(covered=["source"])),
     "reused_image": ("wrong schedule-outage screenshot",
                      lambda t, w: t["flow"]["shots"][1].update(image=t["flow"]["shots"][0]["image"])),
     "missing_image": ("missing evidence service-closed-1440.png",

@@ -1,6 +1,6 @@
 import React, { useState, useSyncExternalStore } from "react";
 import { FetchM13Api, M13ApiError } from "./api";
-import { idempotencyKey } from "../../shell/runtime";
+import { idempotencyKey, taipeiTime } from "../../shell/runtime";
 import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
@@ -200,11 +200,11 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
   return <section className="m13-stack" aria-label="結案與重開">
     <p>案件版本 v{item.version}</p>
     {message && <p role="status">{message}</p>}
-    {notice && <p>本輪通知・{labels[notice.state]}・{notice.at}・滿意度未知</p>}
+    {notice && <p>本輪通知・{labels[notice.state]}・{taipeiTime(notice.at)}・滿意度未知</p>}
     {error && <p role="alert">{error}</p>}
     {attempt && <aside role="alert">
       <strong>{attempt.phase === "sending" ? "送出中" : attempt.phase === "conflict" ? "版本衝突" : "結果未知"}</strong>
-      <p>原請求 {attempt.key}・{attempt.started}・v{attempt.version}</p>
+      <p>原請求 {attempt.key}・{taipeiTime(attempt.started)}・v{attempt.version}</p>
       {attempt.phase !== "sending" && <button disabled={reading} onClick={() => void compare(attempt)}>查詢原案並比較</button>}
       {compared && <>
         <p>原案 v{attempt.version}（{states[attempt.state]}）→ 目前 v{compared.value.version}（{states[compared.value.state]}）</p>

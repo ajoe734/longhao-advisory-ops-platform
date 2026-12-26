@@ -1006,6 +1006,14 @@ def service_context(row, held, source):
     return context, "refund_outcome_pending" if waiting else "notice_required"
 
 
+def taipei_time(at):
+    """The words staff read, computed here rather than copied from the page."""
+    local = datetime.fromisoformat(at).astimezone(timezone(timedelta(hours=8)))
+    part = next(name for hour, name in ((19, "晚上"), (13, "下午"), (12, "中午"), (8, "上午"), (5, "清晨"), (0, "凌晨"))
+                if local.hour >= hour)
+    return f"{local.year}年{local.month}月{local.day}日 {part}{(local.hour - 1) % 12 + 1}:{local.minute:02}（臺北）"
+
+
 def service_fields(row, tab, http):
     assignee = row["assignee_id"]
     if tab == "queue":
@@ -1015,7 +1023,7 @@ def service_fields(row, tab, http):
     contract = row["linked_contract_id"]
     if tab == "work":
         header = [row["subject"], "行政客服與申訴・" + ("已指派" if assignee else "新受理"),
-                  f'承辦人 {assignee or "未指派"}・首次回應期限 {row["first_response_due_at"]}']
+                  f'承辦人 {assignee or "未指派"}・首次回應期限 {taipei_time(row["first_response_due_at"])}']
         if contract:
             header.append("關聯契約 " + contract)
         return dict(header=header, version=version)
@@ -1094,7 +1102,7 @@ SERVICE_FLOW = (
      ["已確認退款"], ["結案"]),
     ("close-time", "desk", "service-agent", "done", ["（來源紀錄）", "與來源不同的理由", "尚無履約紀錄"], [], ["結案"]),
     ("close-ready", "desk", "service-agent", "done",
-     ["15分鐘", "來源紀錄18分鐘・校正理由：扣除等待轉接三分鐘", "本輪通知・已送達", "滿意度未知"], ["本案已結案"], ["結案", "重開案件"]),
+     ["15分鐘", "來源紀錄18分鐘・校正理由：扣除等待轉接三分鐘", "本輪通知・已送達", "（臺北）・滿意度未知"], ["本案已結案"], ["結案", "重開案件"]),
     ("close-unknown", "desk", "service-agent", "done", ["結果未知", "→目前v4（已結案）", "新版已不提供原操作"], ["沿用原請求重試"], ["結案"]),
     ("closed", "desk", "service-agent", "done", ["本案已結案。", "各次處置結果", "已說明原問題與限制"], ["結果未知"], ["結案", "重開案件"]),
     ("reopened", "desk", "service-agent", "done",
@@ -1157,13 +1165,14 @@ def service_flow(folder, trace, world, evidence):
     require([shot["name"] for shot in trace["shots"]] == [row[0] for row in SERVICE_FLOW], "missing service flow screen")
     images = set()
     for shot, (name, stage, actor, case, shown, hidden, off) in zip(trace["shots"], SERVICE_FLOW, strict=True):
-        require(set(shot) == {"name", "text", "enabled", "disabled", "entry", "actor", "overflow", "image"}, f"invalid {name} screen")
+        require(set(shot) == {"name", "text", "enabled", "disabled", "entry", "actor", "covered", "overflow", "image"}, f"invalid {name} screen")
         route = "/support" + ("/" + ids["desk"][case] if case else "")
         require(shot["actor"] == actor and shot["entry"] == f"/admin/?as={actor}#{route}", f"wrong {name} entry")
         require(all(words in shot["text"] for words in shown) and not any(words in shot["text"] for words in hidden),
                 f"wrong {name} words")
         require(set(off) <= set(shot["disabled"]) and not set(off) & set(shot["enabled"]), f"wrong {name} controls")
         require(same(shot["overflow"], 0), f"{name} is wider than the window")
+        require(same(shot["covered"], []), f"{name} covers a neighbouring field")
         path = f"service-{name}-1440.png"
         evidence[path] = screenshot(folder, path, 1440)
         require(shot["image"] == evidence[path] and evidence[path] not in images, f"wrong {name} screenshot")
