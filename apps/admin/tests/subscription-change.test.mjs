@@ -486,7 +486,33 @@ for (const revision of [false, true]) test("unknown customer signature blocks a 
   ui.button(label).click();
   await ui.waitFor("https://signing.example.invalid/recovered");
   assert.equal(Boolean(ui.button(label)), false);
+  assert.match(matrix(ui, "客簽").textContent, /等待客戶簽署/);
   assert.deepEqual(ui.posts.map(row => [row.url, row.etag]), [[appUrl + "/customer-signature", '"7"']]);
+});
+
+test("lost customer signature response requires an original session lookup before a new attempt", async t => {
+  const session = { provider_session_ref: "original-signing", created_at: at, expires_at: at };
+  const replies = ["pending", "failed"];
+  const ui = openCase(t, { identity: member, value: {
+    state: "draft", package_sha256: "a".repeat(64), customer_signature: { state: "pending", at: null, id: null },
+  }, routes: {
+    ["POST " + appUrl + "/customer-signature"]: () => { throw new TypeError("lost"); },
+    ["GET " + appUrl + "/customer-signature"]: () => {
+      const state = replies.shift();
+      return Response.json({ application_id: appId, state, provider_state: state, session, checked_at: at });
+    },
+  } });
+  await ui.waitFor("建立契約客簽");
+  ui.type("電子簽署同意證據 ID", uuid(73));
+  ui.button("建立契約客簽").click();
+  await ui.waitFor("簽署結果待查");
+  assert.equal(Boolean(ui.button("建立契約客簽")), false);
+  ui.button("查詢原簽署").click();
+  await ui.waitFor("原簽署事件 original-signing");
+  assert.equal(Boolean(ui.button("建立契約客簽")), false);
+  ui.button("查詢原簽署").click();
+  await ui.waitFor("建立契約客簽");
+  assert.equal(ui.posts.length, 1);
 });
 
 test("a member chooses other terms on the same application, and a lost answer is sent again as the same request", async t => {

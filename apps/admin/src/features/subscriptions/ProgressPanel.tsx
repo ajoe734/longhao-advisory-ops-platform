@@ -232,16 +232,34 @@ function CaseSummary({ progress, member, roles }: { progress: Progress; member: 
   </>;
 }
 
+function matchesSignature(value: SignatureLookup, id: string) {
+  if (value?.application_id !== id || !Object.hasOwn(signatureLabels, value.state) || !Number.isFinite(Date.parse(value.checked_at))) return false;
+  if (value.state === "not_started") return value.session === null;
+  return typeof value.session?.provider_session_ref === "string" && !!value.session.provider_session_ref.trim()
+    && Number.isFinite(Date.parse(value.session.created_at));
+}
+
 function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, progress, reload }: PanelProps & { progress: Progress; reload: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [signingUrl, setSigningUrl] = useState<string | null>(null);
   const [lookup, setLookup] = useState<SignatureLookup | null>(null);
+  const [signatureUncertain, setSignatureUncertain] = useState(false);
   const [revising, setRevising] = useState(false);
   // A lost response has to be retried as the same request.
   const [retryKey] = useState(() => idempotencyKey("retry_subscription_activation"));
   const activationEvent = progress.legendflow.event_ref;
-  const canLookUp = canRecover && progress.customer_signature.state !== "verified" && !["withdrawn", "rejected"].includes(progress.state);
+  const canLookUp = (member || canRecover || roles.includes("company_acceptor"))
+    && (progress.customer_signature.state !== "verified" || progress.can_revise)
+    && !["withdrawn", "rejected"].includes(progress.state);
+  const signatureState = signatureUncertain ? "unknown" : signingUrl ? "pending"
+    : lookup && lookup.state !== "not_started" ? lookup.state : progress.customer_signature.state;
+  const maySign = !signingUrl && signatureState !== "unknown" && (!lookup || ["not_started", "failed", "expired"].includes(lookup.state));
+  const displayed = signatureState === progress.customer_signature.state ? progress : {
+    ...progress, customer_signature: { state: signatureState, id: null, at: null },
+    waiting_on: signatureState === "unknown" ? "signature_result"
+      : progress.waiting_on === "signature_result" ? "customer_signature" : progress.waiting_on,
+  };
   const path = "/applications/" + encodeURIComponent(id);
   const invoke = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -258,14 +276,24 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
   const sign = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const consentId = new FormData(event.currentTarget).get("consent");
-    if (busy || !progress.package_sha256) return;
+    if (busy || !maySign || !progress.package_sha256) return;
     void invoke(async () => {
-      const result = await request<{ redirect_url: string }>(fetcher, path + "/customer-signature", {
-        body: { package_version_id: progress.package_version_id, package_sha256: progress.package_sha256,
-          electronic_signing_consent_id: consentId, return_route: "application_progress" },
-        key: idempotencyKey("create_customer_signature"), etag: '"' + progress.application_version + '"',
-      });
-      setSigningUrl(result.value.redirect_url);
+      try {
+        const result = await request<{ redirect_url: string }>(fetcher, path + "/customer-signature", {
+          body: { package_version_id: progress.package_version_id, package_sha256: progress.package_sha256,
+            electronic_signing_consent_id: consentId, return_route: "application_progress" },
+          key: idempotencyKey("create_customer_signature"), etag: '"' + progress.application_version + '"',
+        });
+        if (!result.value?.redirect_url) throw new Error("未取得簽署連結，請查詢原簽署。");
+        setLookup(null);
+        setSigningUrl(result.value.redirect_url);
+      } catch (failure) {
+        if (!(failure instanceof SubscriptionApiError) || failure.status >= 500 || failure.status === 409) {
+          setLookup(null);
+          setSignatureUncertain(true);
+        }
+        throw failure;
+      }
     });
   };
 
@@ -273,7 +301,7 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
     <h2 id="subscription-progress">訂閱進度</h2>
     <ActionError error={error} />
     <button type="button" disabled={busy} onClick={reload}>重新查詢</button>
-    <CaseSummary progress={progress} member={member} roles={roles} />
+    <CaseSummary progress={displayed} member={member} roles={roles} />
     <dl>
       <dt>申辦 ID</dt><dd>{progress.application_id}</dd>
       <dt>申辦版本</dt><dd>{progress.application_version}</dd>
@@ -288,13 +316,22 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
     <table className="case-matrix">
       <caption>條件矩陣：正常條件自動推進，只有真正阻塞需要處理</caption>
       <thead><tr><th scope="col">條件</th><th scope="col">目前狀態</th><th scope="col">依據</th><th scope="col">責任</th><th scope="col">下一步</th></tr></thead>
-      <tbody>{conditions(progress, member, roles).map(row => <tr key={row.name} data-blocking={Boolean(row.blocking)}>
+      <tbody>{conditions(displayed, member, roles).map(row => <tr key={row.name} data-blocking={Boolean(row.blocking)}>
         <th scope="row">{row.name}</th><td>{row.state}</td><td>{row.basis}</td><td>{row.owner}</td><td>{row.next ?? "無"}</td>
       </tr>)}</tbody>
     </table>
     <EndedNotice progress={progress} />
-    {canLookUp && <button type="button" disabled={busy} onClick={() => void invoke(async () =>
-      setLookup((await request<SignatureLookup>(fetcher, path + "/customer-signature")).value))}>查詢原簽署</button>}
+    {canLookUp && <button type="button" disabled={busy} onClick={() => void invoke(async () => {
+      setLookup(null);
+      setSignatureUncertain(true);
+      const { value } = await request<SignatureLookup>(fetcher, path + "/customer-signature");
+      if (!matchesSignature(value, id) || (progress.customer_signature.state === "unknown" && !value.session)) {
+        throw new Error("無法核對原簽署，請重新查詢。");
+      }
+      if (value.state !== "pending") setSigningUrl(null);
+      setLookup(value);
+      setSignatureUncertain(false);
+    })}>查詢原簽署</button>}
     {lookup && <p role="status">{lookup.session
       ? <>原簽署事件 {lookup.session.provider_session_ref} · {signatureLabels[lookup.state] ?? lookup.state} · 送出 {taipei(lookup.session.created_at)}</>
       : "尚無簽署事件"} · 最後查詢 {taipei(lookup.checked_at)}{lookup.state === "unknown" && "。結果查明前不可要求客戶重新簽署。"}</p>}
@@ -320,11 +357,11 @@ function LoadedProgress({ id, fetcher, member, canRecover, roles = noRoles, prog
         <Checkout fetcher={fetcher} member revising={{ id, version: progress.application_version, onRevised: reload }} />
       </>}
     </section>}
-    {member && (progress.state === "draft" || (progress.can_revise && !revising)) && progress.package_sha256 && <form onSubmit={sign}>
+    {member && maySign && (progress.state === "draft" || (progress.can_revise && !revising)) && progress.package_sha256 && <form onSubmit={sign}>
       <label>電子簽署同意證據 ID <input name="consent" required /></label>
       <button type="submit" disabled={busy}>{progress.can_revise ? "以相同內容重新簽署" : "建立契約客簽"}</button>
-      {signingUrl && <p>簽署端回傳連結 <code>{signingUrl}</code></p>}
     </form>}
+    {member && signingUrl && !signatureUncertain && <p>簽署端回傳連結 <code>{signingUrl}</code></p>}
     {member && progress.can_withdraw && <button disabled={busy} onClick={() => {
       void invoke(async () => {
         await request(fetcher, path + "/withdrawal", {
