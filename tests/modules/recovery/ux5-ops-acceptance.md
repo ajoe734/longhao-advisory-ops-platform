@@ -207,3 +207,20 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/recovery
 兩例均為 test_unknown_original 的 publication 與 legendflow_sync，
 失敗在 POST 的 operations.recovery_recorded 事件 payload/kind 驗證。
 交接後需在含正式契約產物的新 SHA 重跑。上述 7 例不能取代整體回歸。
+
+### G3 查詢期間版本競爭（2026-12-26）
+
+接續 `1743be10b8f5ad7f38a21f52023129e6b649f990`，基底仍為 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。
+本次測試版本 `75c69dc1d544a5ab1c8325b1e369fb382d4987d7`。僅擴充
+`tests/modules/recovery/test_unknown_originals.py`，未改產品碼或 migration。
+
+| 觸發情境 | 正式路徑及結果 | 命令與限制 |
+| --- | --- | --- |
+| 查原請求已送出，回執尚未返回時原筆更新 | 新增 test_unknown_original_changes_during_lookup。假查詢端在回傳成立前經 repository.atomic 增加 M08 outbox.attempt_count 或 M01 correction_requests.version。RecoveryWorkbench._handle_command 重讀後回 412 RECOVERY_SOURCE_CHANGED。GET 版本加一、無回執或時間線，舊版本重試未再查詢。越權 403，送件 0 次 | 前輪只測前次操作後沿用舊版。分支執行下列命令加 `-k changes_during_lookup`，2 過、2 未選、退出 0 |
+| 原筆未變，查原應可記錄未知或成立 | 分支兩類仍於首筆合法 POST 回 500，operations.recovery_recorded 的 payload/kind 不接受新增類別 | 下列命令 2 過、2 失敗、1 警告、退出 1。未交審 |
+| 同版隔離套用契約提案 | 上節匯出步驟將 git archive 的版本改為本次測試版本，兩次生成一致，validate_contracts 通過 281 操作、529 schemas、74 events。G3、G18 與 G9 合計 9 過、23 未選、1 警告、退出 0 | 仍待共用契約唯一寫入交接。核對 #617、#613、#609 等 PR 的 generator 均未含新兩類。未改其分支 |
+| Windows 離線防線與兩項驗收 | tools/ux5-ops-windows/README.md 兩條離線命令 Node 1 過、Python 7 過，均退出 0 | 未執行 Edge、PG 或外部整合。G17、演練持久化、OPS-02 與兩項 required_acceptance 限制同上 |
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/recovery/test_unknown_originals.py
+```
