@@ -560,6 +560,9 @@ class ComplianceService:
                     raise PlatformError(403, "AUTHORIZATION_DENIED")
                 if op == DECIDE and cmd.payload.get("decision") == "withdraw":
                     self.runtime.require_roles(actor, SUPERVISOR)
+                # The bus may replay a receipt or reject a stale version without calling the handler.
+                if op in {PROPOSE, SUPPLEMENT}:
+                    self._require_preparer(actor, cmd.payload["document"])
                 return self.repository.bus.execute(cmd, actor)
         except PlatformError as exc:
             if exc.status == 403:
@@ -594,6 +597,11 @@ class ComplianceService:
         if op == DECIDE and isinstance(payload, Mapping) and payload.get("decision") == "withdraw":
             required_roles = SUPERVISOR
         self.runtime.require_roles(actor, required_roles)
+        if op in {PROPOSE, SUPPLEMENT}:
+            document = payload.get("document") if isinstance(payload, Mapping) else None
+            if not isinstance(document, str) or document not in policy.DOCUMENTS:
+                return unknown
+            self._require_preparer(actor, document)
 
         if isinstance(aggregate_id, UUID):
             target_id = aggregate_id

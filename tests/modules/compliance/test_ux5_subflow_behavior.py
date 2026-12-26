@@ -1,7 +1,7 @@
 """UC-18-A, B and C through the mounted HTTP routes: normal, returned and recovered.
 
-UC-18-A and B use the DEV-16 composition, in memory and on a disposable PostgreSQL. UC-18-C
-starts from an empty policy board, so it uses a new in-memory application for every case.
+UC-18-A, B and document role changes use the DEV-16 composition in memory and on a disposable
+PostgreSQL. Other UC-18-C cases use a new in-memory application for an empty policy board.
 The gaps found while writing these cases, and where each was closed, are listed in
 ux5-subflow-behavior.md. Dates are examples of what an applicant might declare. No filing rule,
 deadline or retention period of the company is assumed, and nothing contacts a real channel.
@@ -27,7 +27,7 @@ from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versio
 from tests.modules.compliance.test_ux5_postgres_recovery import counts, lookup
 from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, facts, page, stopped
 from tests.modules.compliance.test_ux5_usage_review_http import (
-    BOTH, OUTSIDER, PLACEMENT, ROUTES, Site, application, mounted, site,
+    BOTH, OUTSIDER, PLACEMENT, ROUTES, Issuer, Site, application, mounted, site,
 )
 from tests.modules.compliance.test_ux5_usage_review_postgres import cluster
 
@@ -869,6 +869,61 @@ def test_a_responsible_role_prepares_only_its_own_document(desk, schemas, docume
     else:
         refuse(desk, "/policies/versions", body, owner, 1, 403, "COMPLIANCE_POLICY_DOCUMENT_ROLE_REQUIRED", denied=1)
     problem(read(desk.client, "/materials", owner), 403, "AUTHORIZATION_DENIED")
+
+
+def test_document_role_change_precedes_replay_lookup_and_version_checks(site, monkeypatch, subtests):
+    # Use the same tenant and actor (also installed by the PostgreSQL fixture) throughout.
+    marker = "Bearer synthetic-colleague"
+    dual = replace(Issuer._principals[marker], roles=frozenset({"compliance_reviewer", "contract_supervisor"}))
+    monkeypatch.setitem(Issuer._principals, marker, dual)
+    document = "business_plan_v25"
+    body = policy(site, document, actor=COLLEAGUE)
+    training = body["training_asset_id"]
+    body["training_asset_id"] = None
+    submitted, proposed = propose(site, board_of(site), body, COLLEAGUE)
+    pending, _, _ = judged(site, submitted, document, "approve")
+    row = versions(pending, document)[-1]
+    assert row["state"] == "pending_effective"
+    supplement = {**target(row), "service_scope": SCOPE, "document": document, "note": "合成訓練補件",
+                  "training_asset_id": training, "filing_receipt_asset_id": None}
+    supplied, added = commit(site, "/policies/supplements", supplement, COLLEAGUE, pending["version"])
+    commands = (
+        (PROPOSE, "/policies/versions", body, proposed, submitted, 201),
+        (SUPPLEMENT, "/policies/supplements", supplement, added, supplied, 200),
+    )
+
+    monkeypatch.setitem(Issuer._principals, marker, replace(dual, roles=frozenset({"contract_supervisor"})))
+    assert read(site.client, "/policies", COLLEAGUE).json()["owned_documents"] == ["contract"]
+    code = "COMPLIANCE_POLICY_DOCUMENT_ROLE_REQUIRED"
+    reader = service.ComplianceService(site.client.app.state.runtime, None, register_handlers=False)
+    for op, path, payload, key, saved, _ in commands:
+        version = saved["version"] - 1  # The HTTP board version starts at 1.
+        proof = dict(operation=op, aggregate_id=str(TENANT), expected_version=version - 1,
+                     idempotency_key=key, payload=payload)
+        with subtests.test(op=op, action="lookup"), effects(site, 0):
+            assert lookup(site.client, proof, COLLEAGUE, status=403)["code"] == code
+        # Direct callers don't have the HTTP route's schema validation.
+        with effects(site, 0):
+            for invalid in (None, {}, {"document": []}, {"document": "unlisted"}):
+                malformed = {**proof, "payload": invalid}
+                assert reader.lookup_command_receipt(Issuer._principals[marker], **malformed) == {"kind": "unknown"}
+        for action, match, request_key in (("replay", version, key), ("stale", version, None),
+                                           ("current", supplied["version"], None)):
+            with subtests.test(op=op, action=action), effects(site, 0, denied=1):
+                response = write(site.client, path, payload, COLLEAGUE, version=match, key=request_key)
+                problem(response, 403, code)
+                assert "Idempotency-Replayed" not in response.headers
+
+    # Restoring responsibility recovers the original results without another write.
+    monkeypatch.setitem(Issuer._principals, marker, dual)
+    for op, path, payload, key, saved, status in commands:
+        version = saved["version"] - 1
+        with effects(site, 0):
+            response = write(site.client, path, payload, COLLEAGUE, version=version, key=key)
+            assert response.status_code == status and response.headers["Idempotency-Replayed"] == "true"
+            assert response.json() == saved
+        original(site, op, TENANT, version - 1, payload, COLLEAGUE, saved, key)
+    assert board_of(site)["lines"] == supplied["lines"]
 
 
 # ---- UC-18-B E02: withdrawing an approval that is still in use ---------------
