@@ -13,6 +13,8 @@ over this guide on product, scope and external-boundary questions.
 Trunk: task branches open PRs to `dev`; `main` is promoted from `dev`
 by a human. See `docs/ops/branch-strategy.md`.
 
+**Other project hosts:** you may be able to log in to the hosts of the other projects. Before any `ssh` to one of them, read "Other project hosts" in `AGENTS.md`: read only, and changes go through a card on that project's own board.
+
 ## 0.5 Machine Truth Discipline
 
 The dashboard and supervisor are only allowed to speak from machine truth.
