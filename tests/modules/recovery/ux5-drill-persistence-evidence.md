@@ -1,95 +1,105 @@
-# UX5-OPS-DEV-28 驗證與交付證據（UC-21-G 跨程序持久化與 G17 副作用守恆）
+# UX5-OPS-DEV-28　隔離演練中斷與跨程序復原
 
-- **Task ID**: `UX5-OPS-DEV-28`（母卡：`UX5-OPS`）
-- **Owner / Reviewer**: `Antigravity2` / `Codex2`
-- **Branch / Base**: `antigravity2/ux5-ops-dev-28`，以 `origin/dev` (`cee8d164daae97ce22281425637b6d55ffc498a4`) 為基準。
-- **前一候選 SHA（首審退修來源）**: `949231a49d3eaa873e62e4fa65b245ad36562bc7`（PR #626，`Codex2` 首審 `reopen` 退回 4 項 finding）。
-- **目前狀態**: **WIP anchor commit（非 review candidate；等待 Supervisor 擴充 `write_scopes`）**。
-  - 現行 13 檔 `write_scopes` 內已完成 **F2、F3、F4 全部實修與驗證**，以及 **F1 全部後端持久化組件**（`recovery.drill_batch`、`DrillPersistenceConfig`、`PersistentDrillAccess`、`build_persistent_drill_components`、移除跨程序傳遞 `batch`）。
-  - **尚待 Supervisor 擴充 `write_scopes` 加入以下 2 檔後才可完成 F1 正式入口接線並交審**：
-    - `apps/api/src/modules/recovery/composition.py`
-    - `apps/api/src/modules/recovery/synthetic.py`
-- **母卡接回位置與參考比對**:
-  - 僅接回並補強演練持久化獨立增量，**未搬入** `codex2/ux5-ops` (`bc5864775d31b2204734fa6bf515e1c309d45c33`) 其他未合併改動，**未修改**母卡 `UX5-OPS` 或其候選。
-  - 參考草稿 `.artifacts/ux5-support-20261227/UX5-OPS.patch`（對應 bundle HEAD `c01f6fb4306442da74c1cdd2c47553148af5170f`）。
-- **未核定政策與外部邊界**:
-  - OPS-01（RTO/RPO 恢復目標）保持 `targets = None`（`target_result = "target_not_approved"`，不標達標）。
-  - OPS-02（保存期限與正式刪除政策）保持停用。
-  - 僅使用合成身分、隔離 PG16 與 fake providers，不接正式資料或外部供應商。
+## 交付邊界與版本
 
-## 一、基準缺陷重現（`origin/dev` `cee8d164`）
+本次接續 [PR #626](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/626)，由 Codex 修正、Codex2 獨立複審。開發分支 `codex/ux5-ops-dev-28` 與原 PR 頭 `antigravity2/ux5-ops-dev-28` 採普通快轉，同版交接。鎖定 SHA 和 generation 以本卡 handoff 為準。
 
-| 缺陷 | 觸發條件 | 基準 `cee8d164` 實際輸出 | 結果 |
+| 代號 | 完整 SHA | 依據 |
+| --- | --- | --- |
+| B | `e72cfeef5146d271e76280a784ae54355ba84c32` | 本次 fetch 後的 origin/dev，差異從此計算 |
+| R | `949231a49d3eaa873e62e4fa65b245ad36562bc7` | Codex2 於 2026-12-26 18:13 UTC 首審退回 F1–F4。原基準為 `cee8d164daae97ce22281425637b6d55ffc498a4` |
+| W | `d395fbccca9e39790f6ca7ac0a6d0fe290d0a782` | 原 owner 最後錨點，保留原報告、前次測試及未接線情況，舊結果不計入本次 |
+| A | `e6d638ffb6653c05bc6682d207ce81a59a65828b` | 以 W 為父的三檔接線草稿，與 626-isolated-drills.patch 的穩定 patch ID 同為 `5a55670c7cba88252ea3df369ed7ef0dd2f90063` |
+| N | `592000102fd040fff4e6ea7aaaad70410a9e89cb` | 本輪實作、SQL 與測試版本，見 [執行紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51998044235) |
+
+原生租約紀錄 `antigravity2-20261226T181355Z-254b06bb` 的工作目錄為 `auto/antigravity2-ux5-ops-dev-28`。接手時該樹已回收，無原作者在途寫入，原分支、本機紀錄及 #626 同指 W。僅接續 W 和驗證過的 A，未套用 626-ci-targets。母卡 `UX5-OPS` 的 `bc5864775d31b2204734fa6bf515e1c309d45c33` 及附件 `c01f6fb4306442da74c1cdd2c47553148af5170f` 只做比對。附件 patch 和 bundle 差異的穩定 patch ID 均為 `e97fb160fdd9413bef8578e2b61d87e676634757`。
+
+## 逐項退修與驗收
+
+下表的 B、R、W、N 均指上表的完整提交。S 為 [合成演練測試](test_ux5_synthetic_drill_attempt.py)，P 為 [既有 PG16 登記檔](test_ux5_ops_subflow_behavior.py)。命令與退出碼在下節。
+
+| 項目 | 舊版實測或定位 | N 的正式路徑與回歸案例 | 可驗證的結果 |
 | --- | --- | --- | --- |
-| 1a. 中斷後同鍵重試重跑演練 | `request → approve → run` 於 `_totals` 拋出 `409 DRILL_REPORT_MISSING`，再以同鍵重送 `run` | `DEFECT1 first_run=409:DRILL_REPORT_MISSING retry_same_key=200:verifying` | 缺陷重現（誤重跑並成功） |
-| 1b. 中斷後新鍵重試重跑演練 | 同上，再以新 `Idempotency-Key` 重送 `run` | `DEFECT1_NEWKEY first_run=409:DRILL_REPORT_MISSING retry_new_key=200:verifying` | 缺陷重現（誤重跑並成功） |
-| 2. 非合成與竄改摘要來源被接受 | 直接傳入 `synthetic=False` 或竄改 `batch_sha256="0"*64` | `DEFECT2 non_synthetic_report_created=True tampered_hash_report_created=True` | 缺陷重現（誤產生報告） |
-| 3. 缺跨程序持久化 | 程序 1 `request` 回 200 v1；fresh subprocess `GET` | `DEFECT3 process1_request=200 version=1 has_reports_attr=True` / `DEFECT3 process2_get=404:DRILL_NOT_FOUND` | 缺陷重現（跨程序遺失） |
+| F1 組裝與持久化 | R 的 `composition.compose_recovery` 只用 runtime.commands，舊 `_mounted` 覆寫私有 services，父程序傳回批次。W 仍覆寫 services。B 無組裝入口。 | `configure_isolated_drills` → `synthetic_ports` → `_StoredDrills` → 同一 `PostgresDrillRepository`。P 的 `test_isolated_drills_*` 和 `test_cross_process_*`。 | 正常 bootstrap 後、create_app 前設定。測試禁止讀寫 runtime.store 的案件、回執和命令。僅傳隔離 DSN、目錄與案號，兩次 spawn 的 PID 必須不同。斷線、錯角色、特權角色或 RLS 漂移回 503。 |
+| F1 中斷與同鍵、新鍵 | B 中斷後再次 `source.run` 產生報告，`relaunched True`。原始 HTTP 重現見 W，兩種鍵均從 409 變 200。 | `RecoveryDrills._handle` 只在命令庫完成授權、回執與版本檢查後呼叫 `SyntheticDrills.run`。S 的 `test_an_interrupted_restore_*`，P 的 `test_cross_process_interruption_*`。 | N 同探針 `relaunched False`。獨立認領保留，無報告代表結果未知。HTTP 重試兩次都應回 409，版本仍為 2，無第二次還原。 |
+| F2 缺漏、替換、跨租戶及非合成來源 | B 的 `synthetic=False` 仍產生報告。R 將 `export_batch` 的八項基準換成空字典，`load_batch` → `run` → `_report` 實測核對 0 項仍 passed=True。 | `validate_batch_manifest`、`_load_trusted_batch`、`_decode_and_verify_envelope`、`_report`。S 的 `test_only_the_original_*`、`test_untrusted_batch_*`，P 的 `test_cross_process_damaged_*`、`test_security_boundaries_*`。 | N 已移除任意匯入及 pickle。錯來源回 412，不生成報告。實存摘要先於解碼，完整批次必須有八項基準與四軸。缺檔、替換及目標改變在認領前拒絕，原始損毀保留 failed 報告。跨租戶、越權拒絕，衝突鍵及舊版號不認領。 |
+| F3 簽署、出款、交付及開通 | R 的 FakeChannelSendPort.send 同鍵兩次都 accepted，計數實測 `[0,1,1]`。原列狀態變動也未反映在列數。 | `_install_provider_probes` 計 M02/M07 create_session、M14 submit、M09 send 每次呼叫，包含拒絕及重送。M02 另計開通決策與 entitlement.changed，四軸各比對列摘要。S 的 `test_g17_*`、P 的 `test_cross_process_restart_*`。 | N 同鍵兩次均 accepted，計數 `[0,1,2]`。以真實替身呼叫、決策寫入與既有列變更觸發失敗，不替換計數結果。重啟程序各自有非零基準，逐程序比較執行、重放與拒絕前後，無跨程序共用計數器。 |
+| F4 停用或離職 | R 的 `core.actor` 檢查只存在未被呼叫的 `committed_version`，舊測試只接 Duties。 | `PersistentDrillAccess.allowed`、`actor_active`、`execute` 和 `claim_attempt`。P 的 `test_authoritative_actor_disabled_and_departed_*`。 | principal 仍有效時，兩種身分均須拒絕清單、單案、既有回執、執行及直接庫重放，無認領。恢復在職後同案可查、可重放和執行。 |
+| 交易失敗及競爭 | W 的七項 PG 測試在 SQL 最後修改前啟動，沒有覆蓋兩個獨立交易的提交失敗。 | P 的 `test_tx_failure_at_each_write_*`、`test_claim_and_report_transaction_*`、`test_concurrent_competing_*`。 | 認領回滾時還原 0 次，報告回滾後保留未知。audit、outbox、receipt、revision 及 deferred commit 故障後保有同一報告，重啟補交不重做。並行同鍵 200/200 僅一次新寫，新鍵競爭 200/412，成功四表 xmin 相同。 |
+| SQL 與歷史 | 0010 僅允許 D/E/F。W 的最終 CHECK 使用 IS TRUE 防止缺鍵 NULL 通過。 | P 的 `test_sql_and_plpgsql_*`、`test_prior_cases_*`、`test_refuse_baseline_*`、`test_once_per_attempt_*`、`test_drill_attempt_and_report_rls_*`。 | 正式編號清單後套 [up/down](../../../database/proposals/ux-v5/ops/drill-persistence.md)。既有三案回執和歷史逐列比對。驗跨租戶、FK、不可變、重複套用及只剩批次、認領或演練修訂時拒絕降級。 |
+| CI 原故障 | W 的 [job 160747603490](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51990527912/job/160747603490) 第 20 步報兩檔 unregistered、stale=[]。[job 160747603448](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51990527912/job/160747603448) 第 15 步找不到 PG16 或 pgserver。 | 將 `test_ux5_drill_migration_proposal.py` 和 `test_ux5_drill_postgres_recovery.py` 併入 P，移除舊檔，沿用其既有暫存 PG 啟動器。 | 比對 B 的 P 和 A 的兩檔，原 30 個測試函式均保留，逐函式 assert 與 pytest.raises 數無減少，合計 232 → 253，新增一個獨立交易測試。PG16 job 仍限定主版 16 和零略過，一般模組 job 另跑 PG16 以上。不改工作流。 |
 
-## 二、首審退修逐項重現（`949231a49d3eaa873e62e4fa65b245ad36562bc7`）與修復結果
+## 複驗方法
 
-| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `949231a4` 重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
-| --- | --- | --- | --- | --- |
-| **F1** 正式入口未接持久化、重啟靠父程序傳 `batch` | `database/proposals/ux-v5/ops/drill-persistence.{up,down}.sql`（新增 `recovery.drill_batch` 並加複合外鍵）、`drill_ports.py` (`BatchManifest`, `save_batch`/`list_batches`/`get_batch`)、`drill_postgres_repository.py` (`DrillPersistenceConfig`, `PersistentDrillAccess`, `build_persistent_drill_components`, 8 表/4 政策 RLS guard)、`synthetic_drill.py` (`batch_dir` 原子檔案寫讀、移除跨程序傳遞 `batch`) | 舊版 `949231a4`：`grep -rn "PostgresDrillRepository" apps/` 僅見定義行 `drill_postgres_repository.py:59`；`_mounted` 覆寫 `_recovery_services` 且父程序傳回 `batch` → 本輪後端完成：跨程序只傳 `(app_dsn, batch_dir, uid)`，程序 2 自 PG `recovery.drill_batch` + `batch_dir` 取回可信原批次且不回退記憶體；`build_persistent_drill_components` 已就緒 | `test_ux5_drill_migration_proposal.py` (5/5, PG `160002`, exit 0)；`test_ux5_drill_postgres_recovery.py` (7/7, PG `160002`, exit 0) | **Blocker**：`composition.py` 與 `synthetic.py` 不在現行 13 檔 `write_scopes`，`_mounted` 暫仍以 `build_persistent_drill_components` 接上 `runtime._recovery_services`。待 Supervisor 擴充 scope 後移除該覆寫並補正式入口兩程序 HTTP 測試後再交審 |
-| **F2** `load_batch`/`run` 接受未綁計畫的 `expected`（空 `{}` 仍 `passed=True`）及 `pickle` 解碼 | `drill_ports.py` (`EXPECTED_CHECK_CODES`, `SIDE_EFFECT_AXES`)、`drill_repository.py` (`validate_expected_checks`, `validate_batch_manifest`)、`drill.py` (`_report` 強制唯一碼、`batch_integrity`、4 軸 `side_effects_*` 且完整性通過時必備全部 8 項業務核對)、`synthetic_drill.py`（移除 `pickle`、`export_batch`、`load_batch`；改 canonical JSON `uc21g-synthetic-batch-v1` + `O_NOFOLLOW` 防 symlink + `stored_sha256` + 解碼前驗信封）、`drill-persistence.up.sql`（純 JSONB `CHECK (...) IS TRUE` 鎖精確 8 字串鍵） | 舊版 `949231a4` 實測輸出：`F2 expected_keys_exported=['deliveries', 'entitlements', 'journal_balance', 'payments_paid', 'record_counts', 'refunds', 'research_versions', 'signature_evidence'] passed=True check_codes=['batch_integrity', 'side_effects_signing', 'side_effects_payout', 'side_effects_delivery', 'side_effects_entitlement', 'approved_batch', 'no_external_effect']` → 修正版：移除 `export_batch`/`load_batch` 與 `pickle`；`drill._report` 缺任一核對即拋 `409 DRILL_REPORT_INVALID`；篡改 `batch_dir` JSON（含空 `expected={}`）於認領前即拋 `412 DRILL_PLAN_CHANGED`（`attempt is None`）；損毀批次跨程序仍保留 `batch_integrity=False` 失敗報告；PG16 `CHECK` 拒絕 `{}`/缺鍵/多鍵/非字串/`synthetic=false` | `test_ux5_synthetic_drill_attempt.py::test_untrusted_batch_backdoors_removed_and_incomplete_report_rejected` (pass)；`test_ux5_drill_postgres_recovery.py::test_cross_process_damaged_batch_fails_integrity_and_tampered_file_refuses_claim` (pass, PG `160002`)；`test_ux5_drill_migration_proposal.py::test_drill_attempt_and_report_rls_immutability_and_downgrade_protection` (pass, PG `160002`, 含 `IS TRUE` 修正後重跑) | 僅涵蓋合成批次與隔離 JSON 儲存；正式外部備份原件契約不在本卡範圍 |
-| **F3** G17 計數漏重送、混合列數與呼叫數、測試 mock 計數器 | `synthetic_drill.py`（新增 `_install_provider_probes` 單調包裝 `M07.signature_provider.create_session`、`M02.service.signature_provider.create_session`、`M14.refund_provider.submit`、`M09.channel_send.send`；新增 `AxisSnapshot`、`side_effect_snapshot`、`side_effect_deltas`，分軸獨立追蹤 `provider_calls`、`action_records` 與既有列欄位摘要 `state_fingerprints`） | 舊版 `949231a4` 實測輸出：`F3a delivery_send outcomes=(accepted,accepted) counts=(3,4,4)`、`F3b entitlement_mutate (active->suspended) counts=(2,2)` → 修正版：同鍵兩次 `send` 的 `provider_calls` 與 `delivery` 計數皆嚴格 `+1, +1`；不 mock 計數器下，真實觸發 `signing_m07`/`signing_m02`/`payout`（重複 submit 拋 `already submitted` 仍計數）/`delivery_resend`（重送既有已接受 key）/`entitlement`（寫入新 `EntitlementDecision`）皆使演練 `failed` 且 `no_external_effect=False`；既有列原地變更（列數不變）於四軸皆使演練 `failed`；PG16 跨程序 `replay`/`stale`/`retry` 前後 `side_effect_snapshot()` 完全一致 | `test_ux5_synthetic_drill_attempt.py`（14/15 + `payout` 補種子後 1/1 = 15/15 全過，無任何 mock 計數器）；`test_ux5_drill_postgres_recovery.py`（程序 1/2 皆斷言 `side_effect_snapshot()` 相等，7/7 pass） | 僅涵蓋隔離合成世界與 fake providers；G3/G18 真實外部整合仍由其他卡與母卡驗收 |
-| **F4** `core.actor` 啟用/離職檢查未被演練呼叫，持久化路徑僅查合成 roster | `drill_postgres_repository.py`（新增 `actor_active(actor)` 查詢 `core.actor WHERE tenant_id=%s AND id=%s AND actor_type='human' AND enabled AND departed_at IS NULL`；`execute()` 在查回執重放與呼叫 handler **之前**強制執行 `actor_active`；新增 `PersistentDrillAccess` 同時核對職務矩陣與 `actor_active`） | 舊版 `949231a4`：`grep -rn "committed_version" apps/api/src/modules/recovery/drill*.py` 僅見定義行 `drill_postgres_repository.py:142`；`_mounted` 僅用 `Duties` 查合成 roster → 修正版：在 `principal` 仍有效情況下將 `core.actor.enabled=false` 或 `departed_at=now()`，實測 `GET /recovery-drills`、`GET /{uid}`、已提交鍵重放（無 `idempotency-replayed` header）、已核定 `run`（`repo.get_attempt(...) is None` 未認領）及直呼 `repo.execute()` 重放一律回 `403 DRILL_ACCESS_DENIED`；恢復啟用並清空 `departed_at` 後三者皆正常通過 | `test_ux5_drill_postgres_recovery.py::test_authoritative_actor_disabled_and_departed_rejected_before_read_replay_and_claim` (pass, PG `160002`) | 權限矩陣本身仍為合成測試設定，正式權限矩陣待核定 |
-| 隔離 PG16 SQL up/down、RLS 與不可變歷史保留 | `drill-persistence.{up,down}.sql`、`drill-persistence.md`、`drill_postgres_repository.py`（8 表/4 政策 guard） | 首輪 PG16 實測攔截 `expected_checks` `CHECK` 三值邏輯漏洞（缺鍵回 `NULL` 被 PG 視為合法），已加 `) IS TRUE` 修正；`drill_batch` / `drill_attempt` / `drill_report` 皆驗證 RLS 跨租戶隔離、`longhao_m14` 禁 `UPDATE`/`DELETE`、superuser trigger 禁刪、`drill_attempt -> drill_batch` FK、`drill_report -> drill_attempt` FK、任一表有資料（含僅有 `drill_batch`）皆拒絕降級；`drill_batch` 與 `drill_attempt` `NO FORCE ROW LEVEL SECURITY` 漂移皆回 `503` | `test_ux5_drill_migration_proposal.py` (5/5, PG `160002`, exit 0, 於 `IS TRUE` 修正後實跑)；`validate_sql.py` (pass, exit 0) | 未編號提案，待 DB steward 審查編列編號；`test_ux5_drill_postgres_recovery.py` 將於擴充 `write_scopes` 完成 F1 正式入口接線後以最終 SQL 全量重跑 |
-| 未核定政策停用 & 既有回歸 | `synthetic_drill.py`、`drill_postgres_repository.py` | 全程 `targets=None`（`target_not_approved`）、OPS-02 停用、未改 `database/migrations/` 與 `.github/workflows/ci.yml` | `qa/test_ux_v5_ops.py` (23 passed, 0 skipped) + `test_ux5_governance_persistence.py` (3 passed, 10 skipped hosted-only `cluster` fixture)；合計 26 passed, 10 skipped, 0 failed, exit 0 | OPS-01 與 OPS-02 待具名治理核定；10 項 hosted-only 測試須於 authorized hosted workflow 執行 |
+B 與 N 的最小探針均從測試 bootstrap 經 `compose_recovery` 取 source。選第二個復原點，讓首次 `_totals` 拋出 `PlatformError(409, "DRILL_REPORT_MISSING")`，撤銷故障後重送同一案號與 attempt=1，檢查 report 是否存在。另取新案號傳入 `replace(point, synthetic=False)`。R 使用 `git archive 949231a4` 的暫存副本，在合成世界取得上述批次，將空字典交給第二個來源，並對同一交付鍵呼叫兩次 send。B、R、N 探針退出碼均為 0，輸出差異在上表。所有 HTTP 請求都經 TestClient，沒有對外監聽。
 
-## 三、實際執行命令與結果彙總
+### PostgreSQL 與跨程序原件
 
-環境設定：
+[PG16 job 160771416087](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51998044235/job/160771416087)
+在 N 上以原 `pg16-module-storage` 步驟執行 P。service 與 initdb 的 server_version_num 都是 160016。
+P 的測試庫印出 `PG 160016 template=0010_recovery_governance.sql`。
+退出 0，34 項通過、略過 0、失敗 0、錯誤 0，148.79 秒。已逐一讀取
+[pg16-module-storage-51998044235-1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51998044235/artifacts/17932490523)
+中的 `recovery.xml`，34 個 testcase 均沒有 skipped、failure 或 error。以下為本輪新增案例，另 16 項為既有 C–G 案例。
 
-```bash
-export PYTHONUSERBASE=/home/hsinping_hung_cctech_support_com/.local
-export PYTHONDONTWRITEBYTECODE=1
-export LONGHAO_DECISION_SQLITE_PATH=:memory:
-export PYTHONPATH=.:apps/api/src
+| P 的測試函式 | 通過數 | JUnit 耗時（秒） |
+| --- | ---: | ---: |
+| `test_sql_and_plpgsql_round_trip_the_0010_constraint` | 1 | 0.015 |
+| `test_prior_cases_and_receipts_survive_both_directions` | 1 | 1.574 |
+| `test_refuse_baseline_drift_and_reinstallation` | 1 | 0.114 |
+| `test_once_per_attempt_with_competing_sessions_and_downgrade_refusal` | 1 | 0.131 |
+| `test_drill_attempt_and_report_rls_immutability_and_downgrade_protection` | 1 | 0.166 |
+| `test_isolated_drills_reject_non_test_or_non_synthetic_runtime` | 3 | 0.005 / 0.002 / 0.006 |
+| `test_isolated_drills_require_synthetic_issuer_and_one_explicit_binding` | 1 | 2.818 |
+| `test_isolated_drills_missing_store_never_falls_back_to_memory` | 1 | 3.413 |
+| `test_cross_process_interruption_blocks_same_and_new_key_retries` | 1 | 9.291 |
+| `test_cross_process_restart_replay_and_g17_side_effect_conservation` | 1 | 11.279 |
+| `test_cross_process_damaged_batch_fails_integrity_and_tampered_file_refuses_claim` | 1 | 13.357 |
+| `test_tx_failure_at_each_write_and_commit_recovers_original_report_without_rerun` | 1 | 10.055 |
+| `test_authoritative_actor_disabled_and_departed_rejected_before_read_replay_and_claim` | 1 | 5.029 |
+| `test_security_boundaries_plan_changes_and_fail_closed` | 1 | 29.679 |
+| `test_concurrent_competing_run_commands` | 1 | 7.552 |
+| `test_claim_and_report_transaction_failures_have_distinct_retry_boundaries` | 1 | 6.514 |
+
+已核對下載檔的 SHA-256 和 GitHub metadata。實測 SQL 和壓縮檔指紋如下。
+
+```text
+a4c16cbdf7a26b725a1b0f2392b6e31ce502abda2a20eba4e2b1fdb3a2f00a6c  pg16-module-storage-51998044235-1.zip
+d1eee2259b09e5714a9fdab7565e5c1ba56e57109e805b52aa803cd3d521f964  drill-persistence.up.sql
+ca76c12cd8a720ffdc40b8b4250dd0b3e39674e7f68bdd3fd1e6a5419710a7ac  drill-persistence.down.sql
 ```
 
-| 命令 | 退出碼 | Pass | Fail | Skip | 耗時／備註 |
-| --- | --- | --- | --- | --- | --- |
-| `949231a4` 缺陷重現 probe（F1/F2/F3/F4，唯讀未改檔前） | `0` | - | - | - | `F2 passed=True`、`F3a counts=(3,4,4)`、`F3b counts=(2,2)`、`F1`/`F4` grep 確認未接線 |
-| `python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/recovery/test_ux5_drill_migration_proposal.py`（首輪） | `1` | `4` | `1` | `0` | PG `160002`；攔截 `expected_checks` `CHECK` 缺鍵 `NULL` 三值邏輯問題 |
-| `python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/recovery/test_ux5_drill_migration_proposal.py && python3 scripts/validate_sql.py`（修正 `) IS TRUE` 後） | `0` | `5` | `0` | `0` | `30.14s`；PG `160002`；`validate_sql.py` 14 files, 2819 top-level statements |
-| `python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/recovery/test_ux5_synthetic_drill_attempt.py`（首輪） | `1` | `14` | `1` | `0` | `283.06s`；唯一失敗為新測試 `payout` 案例在空 `submit_calls` 上 `next(iter(...))` 拋 `StopIteration` |
-| `python3 -m pytest -q -p no:cacheprovider --tb=short -rs -k "test_g17_real_provider_calls_and_actions_fail_the_drill_without_mocking_counters and payout" tests/modules/recovery/test_ux5_synthetic_drill_attempt.py`（補 pre-submit seed 後） | `0` | `1` | `0` | `0` | `29.80s`；驗證真實 duplicate submit 拋 `already submitted` 仍觸發 `side_effects_payout` 失敗 |
-| `python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/recovery/test_ux5_drill_postgres_recovery.py` | `0` | `7` | `0` | `0` | `368.23s`；PG `160002`；註：於 `drill-persistence.up.sql` 補 `) IS TRUE` 前啟動（對合法 8 鍵資料等價；最終 SQL 將於 F1 正式入口接線後全量重跑） |
-| `python3 -m pytest -q -p no:cacheprovider --tb=short -rs qa/test_ux_v5_ops.py tests/modules/recovery/test_ux5_governance_persistence.py` | `0` | `26` | `0` | `10` | `340.93s`；`qa/test_ux_v5_ops.py` 23 passed / 0 skipped；`test_ux5_governance_persistence.py` 3 passed / 10 skipped（限 GitHub Actions hosted job） |
-| `python3 scripts/validate_docs.py && python3 scripts/validate_contracts.py && python3 scripts/validate_sql.py && git diff --check` | `0` | - | - | - | `validate_docs` 14 modules / 281 ops / 241 acceptance / 182 trace；`validate_contracts` 529 schemas / 74 event contracts；`validate_sql` 14 files / 2819 statements |
+### 本機與其他工作流
 
-## 四、變更檔案清單（嚴格限於現行 `write_scopes` 13 檔）
+在 N 啟動下列本機回歸。其間只提交提案說明。退出 0，58 passed、0 failed、0 skipped、14 deselected，724.47 秒。
+S 的 15 項和 `qa/test_ux_v5_ops.py` 的 23 項全跑，P 跑 20 項，其餘 14 項已在上述 PG16 job 實跑，不把兩次的共同案例重複計入。
 
-1. `apps/api/src/modules/recovery/drill_ports.py`
-2. `apps/api/src/modules/recovery/drill_repository.py`
-3. `apps/api/src/modules/recovery/drill_postgres_repository.py`
-4. `apps/api/src/modules/recovery/synthetic_drill.py`
-5. `apps/api/src/modules/recovery/drill.py`
-6. `database/proposals/ux-v5/ops/drill-persistence.up.sql`
-7. `database/proposals/ux-v5/ops/drill-persistence.down.sql`
-8. `database/proposals/ux-v5/ops/drill-persistence.md`
-9. `tests/modules/recovery/test_ux5_governance_persistence.py`（相對 `origin/dev` 既有增量，本輪未變）
-10. `tests/modules/recovery/test_ux5_drill_migration_proposal.py`
-11. `tests/modules/recovery/test_ux5_synthetic_drill_attempt.py`
-12. `tests/modules/recovery/test_ux5_drill_postgres_recovery.py`
-13. `tests/modules/recovery/ux5-drill-persistence-evidence.md`
+```bash
+export PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONPATH=.:apps/api/src
+unset LONGHAO_SYNTHETIC_PEOPLE_DB
+t=tests/modules/recovery
+python3 -m pytest -q --tb=short -p no:cacheprovider -rs "$t/test_ux5_synthetic_drill_attempt.py" qa/test_ux_v5_ops.py "$t/test_ux5_ops_subflow_behavior.py" -k 'not test_g_e02 and not prior_cases_and_receipts and not refuse_baseline_drift and not once_per_attempt and not drill_attempt_and_report_rls and not cross_process and not test_tx_failure and not test_authoritative_actor and not security_boundaries_plan and not concurrent_competing and not claim_and_report_transaction'
+```
 
-## 五、Supervisor Scope 協調請求（解除 F1 最後接線阻擋）
+- 原 CI 登記和漏登偵測兩項於 `34a0d2ac` 前的移檔檢查通過。完整 `python3 -m pytest -q -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py` 本機首輪退出 1，42 過、7 敗。當中一次提交說明文件使 HEAD 改變，產生 wrong tool checkout。固定 `dccd6df8fbc2f121b22b8d5c9f16270926b16a52` 並設 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` 重跑，43 過、6 敗，退出 1。六項都是 `test_pg16_module_storage_step_enforces_junit_counts_and_zero_skips` 的 stub 子程序超過 60 秒，期間四個共用 pytest 槽位均占用。未改逾時或排程。槽位釋放後在同一 SHA 和環境加 `-k pg16_module_storage_step_enforces_junit_counts_and_zero_skips` 重跑，七個參數情境均通過，42 deselected，退出 0，132.75 秒。隨後在同一 SHA 重跑完整 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q --tb=line -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py`，49 過、0 敗、0 略過，退出 0，212.81 秒。
+- N 的 [ux5-uat job 160771415793](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51998044235/job/160771415793) 退出 0。第 20 步 `tests/e2e/ux5_uat` 包含上述測試，1185 過、零略過。第 21 步 Node/DOM 3572 過、零略過。
+- N 的文件更新版 `dccd6df8` 執行 `python3 scripts/validate_docs.py`、`python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py` 和 `git diff --check origin/dev...HEAD` 均退出 0。涵蓋 281 個操作、529 個 schemas、74 個事件和 14 份編號 SQL，提案另由 P 解析並實跑。工作樹執行 `python3 scripts/check_public_repository.py` 退出 1，唯一項目為既有未追蹤的 `apps/admin/node_modules` 絕對路徑 symlink。未更動或提交該連結。以同版 `git archive` 搭配該提交的索引重跑，2504 檔通過、退出 0。
+- [一般模組 job 160771416009](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51998044235/job/160771416009) 執行 `python scripts/run_module_tests.py qa`，復原模組印出 PG 180007、`recovery exit=0 tests=863 passed=863 xfailed=0 skipped=0 failed=0`。包含先前 W 缺執行環境的 11 項。N 的六個 hosted jobs 皆成功，其他模組仍有既有 xfail，未據此宣告全平台驗收。
 
-請 Supervisor 協助將以下 2 檔加入 `UX5-OPS-DEV-28` 的 `write_scopes`：
-- `apps/api/src/modules/recovery/composition.py`（新增可配置隔離組裝入口，以 `build_persistent_drill_components` 接上同一 `PostgresDrillRepository` 管理版本、回執、批次與嘗試報告；非合成與正式外部仍關閉）
-- `apps/api/src/modules/recovery/synthetic.py`（支援傳入持久化 `drill_source`／`drill_access` 或共用 `DRILL_DUTIES`）
+## 交接與限制
 
-擴充後下一輪將：
-1. 接回正式組裝入口並移除 `test_ux5_drill_postgres_recovery.py:_mounted` 對 `runtime._recovery_services` 的覆寫。
-2. 於最終程式碼與最終 `drill-persistence.up.sql` 重跑全套測試（`test_ux5_drill_migration_proposal.py`、`test_ux5_synthetic_drill_attempt.py`、`test_ux5_drill_postgres_recovery.py`、`qa/test_ux_v5_ops.py`、`test_ux5_governance_persistence.py` 及靜態檢查）。
-3. Commit、push 並正式 `handoff` 給 `Codex2` 審查。
+N 至交審版僅更新本文件和 SQL 提案說明，實作、測試和 SQL 以 `git diff --exit-code 59200010 HEAD -- apps/api/src/modules/recovery tests/modules/recovery/*.py database/proposals/ux-v5/ops/*.sql` 核對。交審版的完整 SHA 由 handoff 綁定，CI 及獨立審查分別以 [#626 檢查](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/626/checks) 和該版 review 為準。不能用 N 的結果替代其他提交的通過紀錄。
 
-## 六、CI Steward 交接與母卡保留項
+相對 B 僅修改下列 13 檔，沿用既有 OpenAPI、事件、RBAC、工作流與編號 migration。
 
-- **CI 交接（不修改 `.github/workflows/ci.yml`）**：合併後請 CI steward 將下列兩檔加入 `database-runtime-and-isolation` job 的 `TARGETS` 清單（兩檔皆驗證 PG16 `server_version // 10000 == 16`）：
-  - `tests/modules/recovery/test_ux5_drill_migration_proposal.py`
-  - `tests/modules/recovery/test_ux5_drill_postgres_recovery.py`
-- **DB Steward 交接**：審查未編號提案 `database/proposals/ux-v5/ops/drill-persistence.{up.sql,down.sql,md}` 並排定核心 migration 編號。
-- **母卡 `UX5-OPS` 保留項（本子卡不代結案）**：G3 發布與 LegendFlow 同步恢復契約（`UX5-CATALOG`）、共用契約 500 修正、S21.2/S21.3 Windows 瀏覽器驗收、OPS-01/OPS-02 核定、母卡 `operational_acceptance_sha` 與 `ux_v5_acceptance_report`。
+- `apps/api/src/modules/recovery/` 下的 `composition.py`、`synthetic.py`、`drill.py`、`drill_ports.py`、`drill_repository.py`、`drill_postgres_repository.py`、`synthetic_drill.py`。
+- `database/proposals/ux-v5/ops/` 下的 `drill-persistence.up.sql`、`drill-persistence.down.sql`、`drill-persistence.md`。
+- `tests/modules/recovery/` 下的 `test_ux5_ops_subflow_behavior.py`、`test_ux5_synthetic_drill_attempt.py`、`ux5-drill-persistence-evidence.md`。
+
+母卡 `UX5-OPS` 於合併後正常同步，接回 `composition.configure_isolated_drills` 和 S21.2 既有
+`/api/v1/operations/recovery-drills`，無需重套草稿。此次僅驗證合成業務投影和假供應商，
+沒有正式備份、真實簽署、出款、開通、傳送或外部整合。未更動畫面，原 API 對應核定、驗證中、
+驗證完成、失敗和目標未核定等狀態。未知結果仍保留在核定版，HTTP 回 409，無自動重做。
+OPS-01、OPS-02 仍未核准，正式刪除及外部動作保持停用。編號與正式部署留給 DB steward。
+G3 由 UX5-CATALOG 處理。母卡的契約 500、S21.2／S21.3 Windows、`operational_acceptance_sha`
+和 `ux_v5_acceptance_report` 不在本卡代驗或結案。
