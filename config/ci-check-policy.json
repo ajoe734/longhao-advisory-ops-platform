@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "workflow": ".github/workflows/ci.yml",
+  "quick_checks": [
+    "quick-checks"
+  ],
+  "full_checks": [
+    "contracts-and-documentation",
+    "ux5-uat",
+    "ux5-browser-evidence (ubuntu-latest, chrome, refund)",
+    "ux5-browser-evidence (windows-latest, msedge, refund)",
+    "ux5-browser-evidence (ubuntu-latest, chrome, diagnostics)",
+    "database-runtime-and-isolation"
+  ]
+}

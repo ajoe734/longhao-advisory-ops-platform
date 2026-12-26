@@ -600,6 +600,16 @@ def commit_sha_differs(candidate_sha: str, head_sha: str) -> bool:
 
 
 CANDIDATE_CI_STATUSES = {"queued", "running", "success", "failure", "merge_conflict", "closed"}
+# `ci_status` is the merge gate: only a passing full check of the same SHA is `success`.
+# These fields show which check the candidate is at.
+CANDIDATE_CHECK_FIELDS = {
+    "CANDIDATE_QUICK_CHECK_STATUS": "quick_check_status",
+    "CANDIDATE_FULL_CHECK_STATUS": "full_check_status",
+    "CANDIDATE_FULL_CHECK_URL": "full_check_run_url",
+}
+CANDIDATE_CHECK_STATUSES = {
+    "not_run", "not_started", "requested", "running", "success", "failure", "cancelled", "incomplete", "unknown",
+}
 LEGACY_INTEGRATION_FIELDS = {
     "integration_status",
     "integration_recorded_at",
@@ -738,6 +748,7 @@ def clear_candidate_evidence(task: dict[str, Any], *, preserve_failed_sha: bool 
         "ci_sha",
         "ci_status",
         "ci_run_url",
+        *CANDIDATE_CHECK_FIELDS.values(),
         "pr_url",
         "merge_sha",
         "acceptance_evidence",
@@ -1154,6 +1165,7 @@ SUPERVISOR_ONLY_METADATA_FIELDS = frozenset({
     "reviewed_sha",
     "ci_sha",
     "ci_status",
+    *CANDIDATE_CHECK_FIELDS.values(),
     "merge_sha",
     "candidate_generation",
     "candidate_branch",
@@ -1606,6 +1618,16 @@ def task_delivery_layer(task: dict[str, Any]) -> str:
     return "primary"
 
 
+def display_candidate_checks(task: dict[str, Any]) -> str:
+    """Name the quick and the full check separately; empty before the first reading."""
+    if task.get("status") not in {"review", "integrating"}:
+        return ""
+    return " ".join(
+        f"{label}={task[field]}"
+        for label, field in (("quick", "quick_check_status"), ("full", "full_check_status")) if task.get(field)
+    )
+
+
 def display_task_title(task: dict[str, Any]) -> str:
     return str(task.get("title") or "")
 
@@ -1633,7 +1655,7 @@ def write_current_work(state: dict[str, Any], logs: list[dict[str, Any]]) -> Non
                     phase=cell(task["phase"]),
                     title=cell(display_task_title(task)),
                     owner=cell(task["owner"]),
-                    status=cell(task["status"]),
+                    status=cell(" ".join(filter(None, (task["status"], display_candidate_checks(task))))),
                     depends=cell(depends),
                     summary=cell(task.get("summary_zh") or "-"),
                 )
@@ -2659,7 +2681,9 @@ def validate_candidate_ci_resume(
         os.environ.get("CANDIDATE_HEAD_SHA", "").strip() != identity["candidate_sha"]
         or os.environ.get("CANDIDATE_BRANCH", "").strip() != identity["candidate_branch"]
         or os.environ.get("PR_URL", "").strip() != identity["pr_url"]
-        or os.environ.get("CANDIDATE_CI_STATUS", "").strip().lower() != "success"
+        # `queued`: every check on the PR passed and only the full check, which
+        # starts after approval, is outstanding.
+        or os.environ.get("CANDIDATE_CI_STATUS", "").strip().lower() not in {"success", "queued"}
     ):
         raise SystemExit("Candidate CI recovery requires matching successful PR observation")
 
@@ -3354,6 +3378,12 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
 
     if ci_status and ci_status not in CANDIDATE_CI_STATUSES:
         raise SystemExit(f"CANDIDATE_CI_STATUS must be one of: {', '.join(sorted(CANDIDATE_CI_STATUSES))}")
+    observed_checks = {
+        field: os.environ.get(name, "").strip() for name, field in CANDIDATE_CHECK_FIELDS.items()
+    }
+    for field in ("quick_check_status", "full_check_status"):
+        if observed_checks[field] and observed_checks[field] not in CANDIDATE_CHECK_STATUSES:
+            raise SystemExit(f"{field} must be one of: {', '.join(sorted(CANDIDATE_CHECK_STATUSES))}")
     if head_sha and commit_sha_differs(candidate_sha, head_sha):
         _require_valid_history_list(task)
         existing_req = task.get("acceptance_review_request")
@@ -3448,6 +3478,10 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         )
         return
 
+    full_check = observed_checks["full_check_status"] or task.get("full_check_status")
+    if ci_status == "success" and full_check and full_check != "success":
+        raise SystemExit(f"CI cannot be recorded as success while the full check is {full_check}")
+
     observed_branch = os.environ.get("CANDIDATE_BRANCH", "").strip()
     if observed_branch and task.get("candidate_branch") and task["candidate_branch"] != observed_branch:
         raise SystemExit("CANDIDATE_BRANCH must match the frozen handoff branch")
@@ -3484,6 +3518,7 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     if ci_status:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha
+    task.update({field: value for field, value in observed_checks.items() if value})
     if ci_status in {"merge_conflict", "closed"}:
         # Unlike retryable CI, these observations require owner repair.
         # Clear before capturing after_observation so observed_handoff_current
@@ -3929,13 +3964,14 @@ def command_list(state: dict[str, Any], args: list[str]) -> None:
         rows.append(t)
     for t in rows:
         print(
-            "{id:<32s} {status:<16s} owner={owner:<10s} reviewer={reviewer:<10s} {last}".format(
+            "{id:<32s} {status:<16s} owner={owner:<10s} reviewer={reviewer:<10s} {last} {checks}".format(
                 id=str(t.get("id") or "")[:32],
                 status=str(t.get("status") or "")[:16],
                 owner=str(t.get("owner") or "-")[:10],
                 reviewer=str(t.get("reviewer") or "-")[:10],
                 last=str(t.get("last_update") or "")[:19],
-            )
+                checks=display_candidate_checks(t),
+            ).rstrip()
         )
     if not rows:
         print("(no matches)")
