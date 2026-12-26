@@ -547,6 +547,36 @@ def test_quarantine_blocks_copy_until_corrected_source_is_reviewed(assembled, fi
     assert resumed["replay_stale_signals"] is False and resumed["withheld_delivery_refs"] == [DELIVERY]
 
 
+@pytest.mark.parametrize("copy", [False, True], ids=["pending-original", "live-copy"])
+def test_repaired_source_supersedes_unpaused_review(assembled, copy):
+    a = assembled
+    first = a.advance(a.receive(), STEPS if copy else STEPS[:2])
+    bad = catalog_snapshot(str(uuid4()), source_version=2)
+    del bad["display_rights"]
+    quarantined = signed_ingest(a.http, bad, uuid4().hex)
+    assert quarantined.status_code == 202 and quarantined.json()["listing_state"] == "quarantined"
+    pending = copy_for_approval(a, first, 2) if copy else first
+    blocked = a.review(pending, *STEPS[2])
+    assert (blocked.status_code, blocked.json().get("code")) == (409, "catalog_snapshot_quarantined")
+
+    # The supplier restores the original rights and text. The repaired receipt still needs review.
+    repaired = catalog_snapshot(str(uuid4()), source_version=3)
+    repaired["client_description"]["version"] = "description-v1"
+    receipt = signed_ingest(a.http, repaired, uuid4().hex)
+    assert receipt.status_code == 202 and receipt.json()["listing_state"] == "pending_product"
+    before = a.repository.snapshot()
+    outdated = a.review(pending, *STEPS[2])
+    assert (outdated.status_code, outdated.json().get("code")) == (409, "catalog_source_changed")
+    assert a.repository.snapshot() == before
+    staff = a.call(STAFF[2], "GET", f"{BASE}/{pending['id']}").json()
+    assert staff["source_change"]["record_id"] == receipt.json()["id"]
+    assert set(staff["allowed_actions"]) == {"request_changes", "pause"}
+    assert a.public() == ({MODEL: 1} if copy else {})
+    assert a.advance(receipt.json())["snapshot_version"] == 3
+    assert a.public() == {MODEL: 3}
+    assert not a.events("portfolio.catalog_reassessment_required")
+
+
 @pytest.mark.parametrize("handling", ["stop_new_advice", "manual_review"])
 def test_copy_inherits_restriction_and_owner_across_three_approvals(assembled, handling):
     a = assembled

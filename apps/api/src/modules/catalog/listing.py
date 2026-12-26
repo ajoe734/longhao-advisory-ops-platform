@@ -170,9 +170,11 @@ def source_change(rows: Rows, record: PortfolioCatalogRecord) -> PortfolioCatalo
     )
     if newer and compare(rows, record, newer[0].snapshot)[0] == MATERIAL:
         return newer[0]
-    # Review the repaired source itself, even when its risk and wording did
-    # not change. A copy of the paused snapshot cannot stand in for it.
-    if newer and paused_holder(rows):
+    # A repair after quarantine needs its own review even if the model
+    # was never paused and the supplier restored the original wording.
+    if newer and (paused_holder(rows) or any(
+        row.integrity_codes and source_order(row) > source_order(record) for row in rows
+    )):
         replacement = next((row for row in newer if row.state != "snapshot_retained"), None)
         if replacement:
             return replacement
