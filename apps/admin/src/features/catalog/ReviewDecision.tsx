@@ -131,11 +131,12 @@ export function ReviewDecisionFields({ record, baseline, action, fields, impact 
       {endsPause(baseline) && <>
         <p>此模型目前限制中。核定後新訂閱恢復，既有服務預設維持原限制
           （{existingServiceLabels[record.service_restriction?.existing_services ?? "manual_review"]}）。過時訊號不補發。</p>
-        {impact && impact.active_services.count > 0 && <label>既有服務恢復範圍<select {...control("resume_existing")}>
+        {impact && <label>既有服務恢復範圍<select {...control("resume_existing")}>
           <option value="">維持原限制</option>
-          <option value="resume_verified">逐件決定恢復</option>
+          <option value="resume_verified">{impact.active_services.count > 0
+            ? "逐件決定恢復" : "解除原限制（無有效服務）"}</option>
         </select></label>}
-        {impact && value("resume_existing") === "resume_verified" &&
+        {impact && impact.active_services.count > 0 && value("resume_existing") === "resume_verified" &&
           <ServiceDecisions services={impact.active_services.items} fields={fields} />}
       </>}
       <p>目錄核定是服務產品治理，每次對客建議仍須分析師確認。</p>

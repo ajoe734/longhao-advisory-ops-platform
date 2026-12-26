@@ -462,6 +462,38 @@ assert h.ingest(bad).status_code == 202`);
   assert.deepEqual(resumes.map(r => [r.resumed_service_refs, r.replay_stale_signals]), [[[id(1)], false]]);
 });
 
+test("lineage: zero active services can release the pause without restarting ended contracts", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await decide(ui, "model-a", "評估暫停影響", stopAdvice);
+  await ui.server.run('links("model-a", ("member_unsubscribed", 1), ("contract_terminated", 4))');
+  await reviewCopy(ui, 2);
+  await ui.choose("model-a", "核定此版本");
+  await until(() => /既有服務 0 件/.test(text(ui.review())));
+  assert.match(text(ui.review()), /停止特定新建議.*後續責任人 合成主管/);
+  assert.match(text(ui.review()), /已終止或退訂 2 件/);
+  const scope = ui.review().querySelector('[name="resume_existing"]');
+  assert.ok(scope, "verified zero is a known impact and permits a scope decision");
+  assert.equal(scope.value, "", "preserve the original restriction by default");
+  await ui.set(ui.review, { resume_existing: "resume_verified" });
+  assert.equal(ui.review().querySelector('[name^="service:"]'), null);
+  await confirmed(ui, "確認核定此版本");
+
+  const command = body(ui.server.posts("/reviews").at(-1));
+  assert.deepEqual(command.resume_scope, {
+    new_subscriptions: "resume", existing_services: "resume_verified", replay_stale_signals: false,
+  });
+  assert.deepEqual(command.resumed_service_refs, []);
+  assert.deepEqual(command.excluded_service_refs, []);
+  const events = await ui.server.run('result = payloads("portfolio.catalog_resumed")');
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].resumed_service_refs, []);
+  assert.deepEqual(events[0].non_resumable_services.map(s => [s.service_ref, s.reason, s.resumable]),
+    [[id(1), "member_unsubscribed", false], [id(4), "contract_terminated", false]]);
+  await ui.open("model-a");
+  assert.match(text(ui.details()), /新訂閱：開放.*既有服務：依核定範圍續行/);
+  assert.doesNotMatch(text(ui.details()), /後續責任人 合成主管/);
+});
+
 test("lineage: two copy approvals preserve stopped advice and the responsible person on both screens", async t => {
   const ui = await mount(t, { prepare: affected });
   await decide(ui, "model-a", "評估暫停影響", stopAdvice);
