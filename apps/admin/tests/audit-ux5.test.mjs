@@ -583,7 +583,7 @@ test("S20.1 selects an authorized subject without copying a UUID and excludes ma
 });
 
 for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other actor reads" : "writes"} and sends the M14 ID`, async () => {
-  const source = read ? { ...sample.source, action: "m07.get_report" } : sample.source;
+  const source = read ? { ...sample.source, aggregate_type: "evidence_export", action: "m14.get_evidence_export" } : sample.source;
   const latest = { id: id(81), actor_id: id(5), at: "2028-03-11T00:00:00.000001Z", sha256: hashB, summary: "完成改善", evidence_text: "新控制",
     control_period_start: "2028-03-04", control_period_end: "2028-03-10" };
   const finding = { id: id(82), workpaper_id: id(11), title: "缺失", description: "說明", severity: "high",
@@ -593,17 +593,23 @@ for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other acto
     workpapers: [{ id: id(11), title: "底稿", sample_ids: [sample.id], procedure: "核對", conclusion: "失效" }],
     allowed_actions: ["review_audit_finding"] });
   const fresh = { ...source, actor_id: id(2), id: id(90), aggregate_id: id(92), occurred_at: "2028-03-11T12:00:00Z" };
+  const hint = "請選取最新改善提交後至複查時點的事件，限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。";
   let submitted;
   const api = new AuditApi(async (path, init) => {
     if (init.method === "POST") {
-      submitted = JSON.parse(init.body);
+      const payload = JSON.parse(init.body);
+      if (payload.recheck_sample_ids.includes(id(102))) {
+        return jsonResponse({ code: "AUDIT_INVALID_REQUEST", detail: hint }, 422);
+      }
+      submitted = payload;
       return jsonResponse({ ...plan, version: 8, findings: [{ ...finding, state: "closed", reviews: [submitted] }] });
     }
     const same = { ...fresh, aggregate_id: sample.source.aggregate_id };
     return jsonResponse({ items: [source,
       ...(read ? [{ ...fresh, id: id(101), actor_id: plan.reviewer_id },
         { ...same, id: id(102), actor_id: plan.reviewer_id }, { ...same, id: id(103), actor_id: null },
-        { ...same, id: id(104), action: "m07.publish" }, { ...same, id: id(105), occurred_at: time }] : []), { ...fresh, id: id(91), action: "m07.edit" },
+        { ...same, id: id(104), action: "m14.create_evidence_export" }, { ...same, id: id(105), occurred_at: time }] : []),
+      { ...fresh, id: id(91), action: "m07.edit" },
       { ...fresh, id: id(93), occurred_at: latest.at },
       { ...same, id: id(94), action: "m14.get_accounting_export" },
       { ...same, id: id(95), action: "m14.get_revenue_run" },
@@ -619,12 +625,19 @@ for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other acto
     await click(findButton(view.container, "查詢複查新事件"));
     const choice = view.container.querySelector('select[aria-label="選取授權來源"]');
     assert.deepEqual([...choice.options].map(option => option.value), ["", fresh.id, id(100)]);
-    assert.match(view.text(), /同類型、同動作/);
+    assert.ok(view.text().includes(hint));
     choice.selectedIndex = 1;
     await act(async () => choice.dispatchEvent(new window.Event("change", { bubbles: true })));
     const submit = findButton(view.container, "提交獨立複查");
     submit.form.elements.namedItem("decision").value = "close";
     submit.form.elements.namedItem("note").value = "已驗證";
+    if (read) {
+      const input = submit.form.elements.namedItem("recheck_sample_ids");
+      input.value = id(102);
+      await click(submit);
+      assert.ok([...view.container.querySelectorAll('[role="alert"]')].some(node => node.textContent.includes(hint)));
+      input.value = fresh.id;
+    }
     await click(submit);
     assert.deepEqual(submitted, { decision: "close", note: "已驗證", submission_sha256: hashB, recheck_sample_ids: [fresh.id] });
   } finally { await view.unmount(); }

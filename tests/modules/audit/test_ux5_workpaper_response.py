@@ -654,7 +654,10 @@ def test_read_sample(platform, schemas):
     other = export()
     for invalid in (early.id, read(original, REVIEWER).id, read(other, REVIEWER).id,
                     fresh_event(client, path, action="m14.list_evidence_exports"),
-                    fresh_event(client, path, action=sampled.action, actor_id=None)):
+                    fresh_event(client, path, action=sampled.action, actor_id=None),
+                    fresh_event(client, path, action=sampled.action, classification="aml_restricted"),
+                    fresh_event(client, path, action=sampled.action, tenant_id=str(uuid4())),
+                    fresh_event(client, path, action=create.action)):
         refused(runtime, lambda: close(invalid), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
     valid = [read(subject, LEAD).id for subject in (original, other)]
     closed = checked(close(*valid), 200, schemas)
