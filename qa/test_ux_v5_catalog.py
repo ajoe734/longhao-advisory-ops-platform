@@ -349,3 +349,29 @@ def test_composed_scopes_and_people_revocation(assembled, monkeypatch):
 
 def test_composed_resume(assembled):
     test_uc02_c_resume_needs_research_and_restores_only_valid_services(assembled)
+
+
+def test_composed_catalog_relay_preserves_intake_and_does_not_reassess_copy(assembled):
+    world = existing_world(assembled.http.app.state.runtime)
+    first = assembled.advance(assembled.receive())
+    corrected = assembled.call(
+        "product-operator", "POST", f"{BASE}/{first['id']}/description-revisions", version=first["version"],
+        json={"client_description": {"version": "corrected-v2", "risk_disclosure_version": "risk-disclosure-v1",
+                                    "text": "合成模型說明更正，原始資料不變。"},
+              "reason_code": "correct_copy", "evidence_ref": "synthetic://copy"})
+    assert corrected.status_code == 201, corrected.text
+    assembled.advance(corrected.json())
+    rows = assembled.repository.snapshot().outbox
+    assert len(rows) == 10
+    assert {e.event_type for e in rows.values()} >= {
+        "portfolio.catalog_description_revised", "portfolio.catalog_approved", "portfolio.catalog_sync_recorded",
+    }
+    assert assembled.events("portfolio.catalog_reassessment_required") == []
+    events = [e for e in world.events if e["aggregate_type"] == "portfolio_catalog"]
+    assert events == [e.envelope() for e in rows.values()]
+    assert [(d.target, d.status) for d in world.deliveries if d.event_type.startswith("portfolio.catalog_")] == [
+        ("M05", "applied")] * len(events)
+    assert not world.failures
+    assert not world.modules["M05"].repository.snapshot().jobs
+    assert world.relay() == 0
+    assert world.modules["M05"].consumer.consume(events[-1]).status == "duplicate"

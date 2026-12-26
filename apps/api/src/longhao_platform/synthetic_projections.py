@@ -619,3 +619,36 @@ def install(world: SyntheticWorld) -> None:
     for event_type, projections in PROJECTIONS.items():
         for projection in projections:
             world.on(event_type, projection)
+
+
+class _M05Repositories:
+    """SyntheticWorld reads one outbox per module. Keep both M05 writers independent."""
+
+    def __init__(self, intake, catalog):
+        self.intake = intake
+        self.catalog = catalog
+
+    def read(self, reader):
+        from dataclasses import replace
+
+        events = self.catalog.read(lambda state: state.outbox)
+        return self.intake.read(lambda state: reader(replace(state, outbox=state.outbox | events)))
+
+    def snapshot(self):
+        return self.read(lambda state: state)
+
+    def atomic(self, command):
+        # Existing candidate fixtures write through this binding. Catalogue
+        # commands always use the separately bound PortfolioCatalogService.
+        return self.intake.atomic(command)
+
+
+def bind_catalog_events(world, registry):
+    from workers.tasks.catalog.consumer import CatalogConsumer
+
+    binding = world.modules["M05"]
+    repository = binding.services["catalog"].repository
+    binding.repository = _M05Repositories(binding.repository, repository)
+    binding.consumer = CatalogConsumer(
+        registry, world.tenant_id, "M05", binding.consumer, binding.services["catalog_sync"].receive,
+    )

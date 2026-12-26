@@ -21,6 +21,17 @@ class SyntheticCatalogSync:
         self.clock = clock
         self._lock = RLock()
         self._receipts: dict[tuple[str, str, str], tuple[str, datetime]] = {}
+        self._latest = {}
+
+    def receive(self, envelope):
+        """Track delivered revisions. Transport alone never proves external acceptance."""
+        record_id = envelope["aggregate_id"]
+        with self._lock:
+            previous = self._latest.get(record_id)
+            if previous and previous[0] >= envelope["sequence_no"]:
+                return "stale_sequence_ignored"
+            self._latest[record_id] = (envelope["sequence_no"], envelope["event_type"], envelope["event_id"])
+            return "catalog_revision_received"
 
     def acknowledge(self, record_id: str, sync_key: str, *, target: str = "published",
                     result: Literal["accepted", "rejected"] = "accepted") -> None:

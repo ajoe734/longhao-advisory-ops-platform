@@ -9,6 +9,7 @@ from .service import PortfolioCatalogService
 def bind_catalog(runtime, service: PortfolioCatalogService) -> PortfolioCatalogService:
     env = runtime.config.environment
     if runtime.config.synthetic_providers:
+        from longhao_platform.synthetic_projections import bind_catalog_events
         from .synthetic import SyntheticCatalogSync, SyntheticServiceLinks
 
         world = existing_world(runtime)
@@ -18,6 +19,7 @@ def bind_catalog(runtime, service: PortfolioCatalogService) -> PortfolioCatalogS
         links = SyntheticServiceLinks(world.tenant_id, runtime.people)
         catalog = PortfolioCatalogService(service.repository, environment=env, external_sync=sync, service_links=links)
         world.modules["M05"].services.update(catalog=catalog, catalog_sync=sync, catalog_service_links=links)
+        bind_catalog_events(world, runtime.catalog)
         return catalog
 
     # The M05 plugin already verified the repository and any supplied service links.
