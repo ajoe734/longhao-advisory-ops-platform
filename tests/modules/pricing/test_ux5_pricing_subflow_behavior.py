@@ -20,6 +20,8 @@ from fastapi.testclient import TestClient
 
 from longhao_platform import synthetic_seed
 from longhao_platform.app import PlatformRuntime
+from longhao_platform.types import CommandResult
+from test_ux5_plan_versions import decision
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
@@ -79,6 +81,26 @@ class Originals(Sources):
         self.now = LIVE
         self.terms = {"terms-1": QUOTE_TERMS, "terms-2": replace(QUOTE_TERMS, amount="1350.00")}
         self.service_plan, self.availability = None, {}
+        self.contact_allowed = True
+
+    active_codes = frozenset()
+    progress = None
+
+    def sale_rights(self, scope, terms):
+        return self.contact_allowed, self.active_codes
+
+    def allowed(self, actor, uid, operation):
+        return True
+
+    def content(self, actor, uid, ref):
+        return PLAN_TERMS, tuple(basis(PLAN_TERMS, k, tenant_id=str(actor.tenant_id), plan_id=str(uid))
+                                 for k in KINDS)
+
+    def decision(self, actor, plan, ref):
+        return decision(plan, ref, self.now, actor_id=str(actor.actor_id), evidence_id=ref)
+
+    def plan_availability(self, plan):
+        return reading(plan, self.now, **self.availability)
 
     def plan(self, scope, terms):
         return self.service_plan, self.service_plan and reading(self.service_plan, self.now, **self.availability)
@@ -188,6 +210,45 @@ class Case:
         return self
 
 
+class PlanStore:
+    """Storage fake for HTTP, PG adapter has a separate integration suite."""
+    plan = None
+
+    def load(self):
+        return self.plan
+
+    def replay(self):
+        return None
+
+    def save(self, plan, status):
+        self.plan = plan
+        return CommandResult(self.uid, plan.version, {"status": status}, (uuid4(),))
+
+    def history(self):
+        return ()
+
+    @contextmanager
+    def read(self, actor, uid):
+        yield self
+
+    def write(self, actor, cmd, apply):
+        self.uid = cmd.aggregate_id
+        return apply(self)
+
+
+class Provider:
+    def __init__(self):
+        self.sent = {}
+
+    def send_once(self, key, customer, document):
+        assert key not in self.sent
+        self.sent[key] = (customer, document)
+        raise TimeoutError()
+
+    def lookup(self, key):
+        return "sent" if key in self.sent else "unknown"
+
+
 @pytest.fixture(scope="module")
 def host(tmp_path_factory):
     """One world with an effective contract. compose_pricing runs before the app is created."""
@@ -195,13 +256,17 @@ def host(tmp_path_factory):
     originals, authority, source = Originals(), FakeAuthority(), FakeSource()
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator(),
                                         company_approvals=CompanyAuthorityFixture())
-    compose_pricing(runtime, quote_authority=originals, quote_repository=SQLiteQuoteRepository(path),
+    provider, plans = Provider(), PlanStore()
+    plan_authority = SimpleNamespace(allowed=originals.allowed, decision=originals.decision,
+                                     content=originals.content, availability=originals.plan_availability)
+    services = compose_pricing(runtime, plan_repository=plans, plan_authority=plan_authority, delivery=provider,
+                    application_progress=lambda snapshot: originals.progress, quote_authority=originals, quote_repository=SQLiteQuoteRepository(path),
                     assessment_authority=authority, assessment_source=source, clock=lambda: originals.now)
     with TestClient(create_app(runtime)) as client:
         demo = SubscriptionSeeder(client, existing_world(runtime))
         member = synthetic_seed.onboard_customer(demo, synthetic_seed.seed_configuration(demo), "member-a",
                                                  "合成原契約會員", "+886900008613")
-        yield SimpleNamespace(path=path, originals=originals, authority=authority, source=source, client=client,
+        yield SimpleNamespace(provider=provider, services=services, path=path, originals=originals, authority=authority, source=source, client=client,
                               demo=demo, world=demo.world, member=member)
 
 
@@ -215,6 +280,8 @@ def case(host):
         offer_version=QUOTE_TERMS.offer_version, version=1, evidence_id="synthetic-policy",
         effective_from=LIVE - HOUR, valid_until=END + HOUR)
     host.originals.service_plan = active(host)
+    host.originals.active_codes = frozenset({current_service(host)["service_code"]})
+    host.originals.progress = None
     return Case(host, host.originals, host.member["customer_id"], host.member["contract_id"])
 
 
@@ -252,8 +319,23 @@ def tells(body, *words):
 # UC-13-A
 
 
-@gap("G1: S13.1 has no command or read entry; the plan rules have no caller")
-def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host):
+def test_gap_a_n01_a_plan_can_be_drafted_submitted_and_approved(host, case):
+    path = "/pricing/plans/" + str(uuid4())
+    case.originals.now = NOW
+
+    def change(actor, op, version, **body):
+        return case.send(actor, "POST", path + "/" + op + "_service_plan", body, version=version)
+
+    assert ok(change(SALES, "create", 0, terms_ref="draft"))["status"] == "draft"
+    assert ok(change(SALES, "submit", 1))["status"] == "pending_approval"
+    assert change(SALES, "decide", 2, evidence_id="approve").status_code == 403
+    case.originals.now = NOW + HOUR
+    ok(change(CHECKER, "decide", 2, evidence_id="approve"))
+    case.originals.now = LIVE
+    assert ok(case.send(SALES, "GET", path))["status"] == "effective"
+    case.originals.availability = {"overloaded": True}
+    assert ok(case.send(SALES, "GET", path))["status"] == "capacity_insufficient"
+    assert ok(change(CHECKER, "suspend", 3, evidence_id="suspend"))["status"] == "suspended"
     operations = pricing_operations(host)
     if ("POST", QUOTES + "/{quote_id}") not in operations:
         raise BrokenSetup(operations)
@@ -389,7 +471,6 @@ def test_b_e03_without_an_approved_policy_a_quote_is_only_a_trial_until_it_is_co
     assert case.audit() == [("create_quote", sales, 1), ("revise_quote", sales, 2), ("decide_quote", checker, 3)]
 
 
-@gap("G3: a dearer quote for the service already in force passes as an added service")
 def test_gap_b_n01_the_same_service_cannot_be_sold_again_as_an_added_one(case):
     quote_member_service(case, relationship="parallel", amount="48000.00")
     response = case.create()
@@ -511,10 +592,23 @@ def test_c_e03_an_unknown_reply_waits_for_the_original_event_on_the_same_version
     assert case.read()["receipts"] == ["unknown", "delivered", "accepted"]
 
 
-@gap("G6: an approved quote has no command that hands it to LegendFlow")
 def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
     case.approved()
     ok(case.preview())
+    body = {"digest": case.digest}
+    key = str(uuid4())
+    assert case.write(SALES, "/send", body).status_code == 403
+    assert ok(case.write(OPS, "/send", body, key=key))["status"] == "delivery_requested"
+    assert case.write(OPS, "/send", body, key=key, version=2).headers["idempotency-replayed"] == "true"
+    assert case.write(OPS, "/send", body).status_code == 409
+    args = PERSONAS_BY_KEY[OPS].principal(), UUID(case.id), case.version
+    deliver = host.services.quotes.delivery_request
+    with pytest.raises(TimeoutError):
+        deliver(*args)
+    assert deliver(*args, recover=True) == "sent"
+    assert host.provider.sent[case.digest] == (case.customer, ok(case.preview()))
+    ok(case.receipt("sent"))
+    assert not case.accepted()
     writes = {path.removeprefix(QUOTES + "/{quote_id}") for method, path in pricing_operations(host)
               if method == "POST" and path.startswith(QUOTES)}
     if "/receipts" not in writes:
@@ -522,7 +616,6 @@ def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
     assert writes - {"", "/revisions", "/decisions", "/receipts"}, sorted(writes)
 
 
-@gap("G7: a returned quote goes back for review unchanged and unexplained")
 def test_gap_c_e01_a_revision_explains_what_was_changed(case):
     ok(case.create(), 201)
     ok(case.review("return", "金額與現約不符"))
@@ -531,7 +624,6 @@ def test_gap_c_e01_a_revision_explains_what_was_changed(case):
         response.status_code, response.json()["status"], case.read())
 
 
-@gap("G8: a refused consent leaves operations nothing to follow up")
 def test_gap_c_e02_consent_to_an_old_version_is_left_for_clarification(case):
     case.approved()
     first = {"quote_digest": case.digest, "approval_id": case.approval}
@@ -541,6 +633,8 @@ def test_gap_c_e02_consent_to_an_old_version_is_left_for_clarification(case):
     refused = case.receipt("accepted", **first)
     if refused.status_code != 409:
         raise BrokenSetup(refused.status_code, refused.text)
+    assert case.read()["clarifications"][0]["version"] == 2
+    assert not case.accepted()
     assert (case.read(), case.audit()) != before, refused.json()["code"]
 
 
@@ -583,13 +677,15 @@ def test_gap_d_n01_a_quote_without_a_contract_cannot_be_billed(host, case):
     assert not response.is_success, (response.status_code, response.json()["state"], response.json()["total_amount"])
 
 
-@gap("G11: an accepted quote does not show which condition is still open")
 def test_gap_d_e01_an_accepted_quote_lists_the_open_conditions(case):
     ok(case.approved().receipt("accepted"))
     body = ok(case.send(OPS, "GET", f"{QUOTES}/{case.id}/acceptance", version=case.version))
     if body["accepted"] is not True:
         raise BrokenSetup(body)
     assert tells(body, "application", "contract", "payment"), body
+    assert body["application_conditions"] == ["application"]
+    case.originals.progress = {"preceding_contract_id": "other"}
+    assert case.read()["application_conditions"] == ["unknown"]
 
 
 @pytest.mark.parametrize("days", [-10, 10], ids=["overlap", "break"])
@@ -659,21 +755,21 @@ def test_e_e01_a_withdrawn_approval_stops_the_offer_and_new_terms_need_a_new_con
         assert case.read(version=withdrawn["version"]) == old
 
 
-@gap("G13: reading an expired quote gives the same reply as before it expired")
 def test_gap_e_n01_an_expired_quote_reads_as_expired(case):
     before = case.approved().read()
     case.originals.now = END
     if case.preview().status_code != 409:
         raise BrokenSetup(before)
+    assert case.read()["status"] == "expired"
     assert case.read() != before, before
 
 
-@gap("G14: the customer's reason for refusing has nowhere to go")
 def test_gap_e_n01_a_refusal_keeps_the_customers_reason_or_says_none_was_given(case):
     ok(case.approved().receipt("rejected"))
     body = case.read()
     if body["receipts"] != ["rejected"]:
         raise BrokenSetup(body)
+    assert body["customer_reason"] is None
     assert tells(body, "customer_reason", "refusal", "rejection", "decline"), sorted(body)
 
 
@@ -699,16 +795,15 @@ def test_gap_e_e01_lost_capacity_stops_an_unsent_quote(case):
     assert not response.is_success, response.status_code
 
 
-@gap("G11: withdrawing an accepted quote says nothing about a contract that may exist")
 def test_gap_e_e02_withdrawing_an_accepted_quote_checks_for_a_contract(case):
     ok(case.approved().receipt("accepted"))
     response = case.review("withdraw", "客戶要求取消")
     assert tells(case.read(), "contract"), (response.status_code, response.json()["status"], sorted(case.read()))
 
 
-@gap("G16: another salesperson can quote the same service straight after a refusal")
 def test_gap_e_e03_a_refused_customer_is_not_quoted_again_by_someone_else(case):
     ok(case.approved().receipt("rejected"))
+    case.originals.contact_allowed = False  # CRM authority after refusal
     other = Case(case.host, case.originals, case.customer, case.contract)
     other.assign(OTHER_SALES, str(uuid4()))
     response = other.create(OTHER_SALES)
