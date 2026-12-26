@@ -45,6 +45,7 @@ from control_plane.domain.dispatch_policy import (
     declined_failed_evidence_snapshot,
     development_receipt,
     dependencies_satisfied,
+    failed_evidence_continuation_snapshot,
     failed_evidence_dispatch_generation,
     is_failed_evidence_request,
     pending_acceptance_review,
@@ -2124,20 +2125,51 @@ def _settle_failed_evidence_request(
     resolved_request = task.pop("acceptance_review_request")
     previous_generation = task.get("candidate_generation")
     new_generation = uuid.uuid4().hex
-    archived = {
-        **deepcopy(resolved_request),
-        "settled_at": timestamp,
-        "settled_by": actor,
-        "settled_reason": reason,
-        "handoff_owner": owner,
-        "handoff_reviewer": reviewer,
-        "next_candidate_generation": new_generation,
-    }
     history = task.get("acceptance_review_history")
-    if history is None:
-        task["acceptance_review_history"] = [archived]
+    if (
+        resolved_request.get("state") == "invalidated"
+        and isinstance(history, list)
+        and history
+        and isinstance(history[-1], dict)
+        and history[-1].get("request_id") == resolved_request.get("request_id")
+    ):
+        settlement: dict[str, Any] = {
+            "settled_at": timestamp,
+            "settled_by": actor,
+            "settled_reason": reason,
+            "settled_from_state": "invalidated",
+            "settled_invalidated_reason": resolved_request.get("invalidated_reason"),
+            "settled_observation_seq": resolved_request.get("observation_seq"),
+            "handoff_owner": owner,
+            "handoff_reviewer": reviewer,
+            "next_candidate_generation": new_generation,
+        }
+        for key in (
+            "observed_head_sha",
+            "observed_ci_status",
+            "observed_ci_sha",
+            "observed_ci_run_url",
+            "observed_pr_url",
+            "observed_handoff_current",
+        ):
+            if key in resolved_request:
+                settlement[f"settled_{key}"] = resolved_request[key]
+        history[-1].update(settlement)
+        archived = deepcopy(history[-1])
     else:
-        history.append(archived)
+        archived = {
+            **deepcopy(resolved_request),
+            "settled_at": timestamp,
+            "settled_by": actor,
+            "settled_reason": reason,
+            "handoff_owner": owner,
+            "handoff_reviewer": reviewer,
+            "next_candidate_generation": new_generation,
+        }
+        if history is None:
+            task["acceptance_review_history"] = [archived]
+        else:
+            history.append(archived)
     task["candidate_generation"] = new_generation
     task["candidate_review_handoff"] = None
     for key in ("reviewed_sha", "merge_sha", "acceptance_evidence", "waiting_for"):
@@ -2155,7 +2187,7 @@ def _validate_failed_evidence_continuation(
     old_reviewer: str,
     allowed_statuses: tuple[str, ...],
     allow_reviewer_wait_blocker: bool,
-) -> tuple[dict[str, str], str, str]:
+) -> tuple[dict[str, Any], str, str]:
     task_id = str(task.get("id") or "")
     request = task.get("acceptance_review_request")
     if not is_failed_evidence_request(request):
@@ -2192,13 +2224,13 @@ def _validate_failed_evidence_continuation(
     except (ValueError, TypeError) as exc:
         raise SystemExit(f"Invalid ACCEPTANCE_REVIEW_SNAPSHOT_JSON: {exc}") from exc
 
-    expected_snapshot = declined_failed_evidence_snapshot(task, allowed_statuses=allowed_statuses)
+    expected_snapshot = failed_evidence_continuation_snapshot(task, allowed_statuses=allowed_statuses)
     if expected_snapshot is None:
         raise SystemExit("Failed evidence request is not eligible for engineering continuation")
     if supplied_snapshot != expected_snapshot:
         raise SystemExit("ACCEPTANCE_REVIEW_SNAPSHOT_JSON must exactly match the declined failed_evidence snapshot")
 
-    ruling_reviewer = canonical_agent_name(expected_snapshot["resolved_by"])
+    ruling_reviewer = canonical_agent_name(expected_snapshot.get("resolved_by") or expected_snapshot["reviewer"])
     if handoff_from != ruling_reviewer:
         raise SystemExit(
             f"TASK_HANDOFF_FROM ({handoff_from}) must match the failed_evidence ruling reviewer ({ruling_reviewer})"
@@ -2692,6 +2724,39 @@ def command_note(state: dict[str, Any], args: list[str]) -> None:
     append_log({"ts": timestamp, "agent": actor, "type": "note", "task_id": task_id, "message": message})
 
 
+def _can_replace_invalidated_failed_evidence(
+    task: dict[str, Any],
+    existing: Any,
+    snapshot: dict[str, str],
+) -> bool:
+    if not is_failed_evidence_request(existing) or existing.get("state") != "invalidated":
+        return False
+    history = task.get("acceptance_review_history") or []
+    if isinstance(history, list):
+        match_keys = (
+            "candidate_sha",
+            "candidate_generation",
+            "product_sha",
+            "ci_status",
+            "ci_sha",
+            "ci_run_url",
+            "pr_url",
+        )
+        for entry in history:
+            if (
+                isinstance(entry, dict)
+                and entry.get("state") == "declined"
+                and all(entry.get(key) == snapshot.get(key) for key in match_keys)
+            ):
+                return False
+    if existing.get("previous_state") == "pending":
+        return True
+    return any(
+        existing.get(key) != snapshot.get(key)
+        for key in ("ci_status", "ci_sha", "ci_run_url", "pr_url")
+    )
+
+
 def _require_acceptance_review_snapshot(
     task: dict[str, Any], *, allow_invalidated_replacement: bool = False
 ) -> dict[str, str]:
@@ -2710,12 +2775,7 @@ def _require_acceptance_review_snapshot(
         eligible_task = task
         if (
             allow_invalidated_replacement
-            and is_failed_evidence_request(existing)
-            and existing.get("state") == "invalidated"
-            and any(
-                existing.get(key) != snapshot.get(key)
-                for key in ("ci_status", "ci_sha", "ci_run_url", "pr_url")
-            )
+            and _can_replace_invalidated_failed_evidence(task, existing, snapshot)
         ):
             eligible_task = {k: v for k, v in task.items() if k != "acceptance_review_request"}
         if (not reviewer_eligible(eligible_task, reviewer) or _source_independent(task, reviewer, ROOT) is not True
@@ -2737,16 +2797,8 @@ def command_request_acceptance_review(state: dict[str, Any], args: list[str]) ->
     snapshot = _require_acceptance_review_snapshot(task, allow_invalidated_replacement=True)
     if is_failed_evidence_request(snapshot):
         existing = task.get("acceptance_review_request")
-        if existing is not None:
-            if not (
-                is_failed_evidence_request(existing)
-                and existing.get("state") == "invalidated"
-                and any(
-                    existing.get(key) != snapshot.get(key)
-                    for key in ("ci_status", "ci_sha", "ci_run_url", "pr_url")
-                )
-            ):
-                raise SystemExit("Review already recorded. Do not replace an existing decision or replay this handoff")
+        if existing is not None and not _can_replace_invalidated_failed_evidence(task, existing, snapshot):
+            raise SystemExit("Review already recorded. Do not replace an existing decision or replay this handoff")
         for blocker in state.get("blockers", []):
             if (blocker.get("task_id") == task_id and blocker.get("status") == "open"
                     and (blocker.get("owner"), blocker.get("waiting_for")) != (task["owner"], task["reviewer"])):
@@ -3088,21 +3140,57 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"CANDIDATE_CI_STATUS must be one of: {', '.join(sorted(CANDIDATE_CI_STATUSES))}")
     if head_sha and commit_sha_differs(candidate_sha, head_sha):
         existing_req = task.get("acceptance_review_request")
-        if is_failed_evidence_request(existing_req) and existing_req.get("state") == "declined":
+        req_state = existing_req.get("state") if is_failed_evidence_request(existing_req) else None
+        preserve_invalidated = is_failed_evidence_request(existing_req) and (
+            req_state in ("declined", "invalidated")
+            or (req_state == "pending" and task.get("status") != "blocked")
+        )
+        archived_head: dict[str, Any] | None = None
+        invalidated_head_request: dict[str, Any] | None = None
+        if preserve_invalidated:
             if "acceptance_review_history" in task and not isinstance(task.get("acceptance_review_history"), list):
                 raise SystemExit("Malformed acceptance_review_history")
-            archived_head = {
-                **deepcopy(existing_req),
-                "invalidated_at": timestamp,
-                "invalidated_by": current_actor("Supervisor"),
-                "invalidated_reason": "candidate_head_changed",
-                "observed_head_sha": head_sha,
-            }
-            history = task.get("acceptance_review_history")
-            if history is None:
-                task["acceptance_review_history"] = [archived_head]
+            resolved_head_sha = resolve_full_commit_sha(head_sha) or head_sha
+            if req_state in ("declined", "pending"):
+                archived_head = {
+                    **deepcopy(existing_req),
+                    "invalidated_at": timestamp,
+                    "invalidated_by": current_actor("Supervisor"),
+                    "invalidated_reason": "candidate_head_changed",
+                    "observed_head_sha": resolved_head_sha,
+                }
+                history = task.get("acceptance_review_history")
+                if history is None:
+                    task["acceptance_review_history"] = [archived_head]
+                else:
+                    history.append(archived_head)
+                invalidated_head_request = {
+                    **deepcopy(archived_head),
+                    "state": "invalidated",
+                    "previous_state": req_state,
+                    "observation_seq": 1,
+                }
             else:
-                history.append(archived_head)
+                invalidated_head_request = deepcopy(existing_req)
+                for obs_key in (
+                    "observed_ci_status",
+                    "observed_ci_sha",
+                    "observed_ci_run_url",
+                    "observed_pr_url",
+                    "observed_handoff_current",
+                ):
+                    invalidated_head_request.pop(obs_key, None)
+                prev_seq = existing_req.get("observation_seq")
+                next_seq = (
+                    prev_seq if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) and prev_seq >= 1 else 0
+                ) + 1
+                invalidated_head_request.update({
+                    "invalidated_at": timestamp,
+                    "invalidated_by": current_actor("Supervisor"),
+                    "invalidated_reason": "candidate_head_changed",
+                    "observed_head_sha": resolved_head_sha,
+                    "observation_seq": next_seq,
+                })
         # Invalidate the source, never a separate hold. The blocker message
         # and waiting_for still describe what must happen before resumption.
         message = "Candidate changed after review; previous review and CI evidence were invalidated."
@@ -3110,6 +3198,8 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
             task["status"] = "in_progress"
             task["next"] = message
         clear_candidate_evidence(task)
+        if invalidated_head_request is not None:
+            task["acceptance_review_request"] = invalidated_head_request
         task["last_update"] = timestamp
         mark_handoffs_done(state, task_id)
         append_log(
@@ -3121,6 +3211,11 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
                 "candidate_sha": candidate_sha,
                 "head_sha": head_sha,
                 "message": message,
+                **(
+                    {"invalidated_failed_evidence_request": archived_head}
+                    if archived_head is not None
+                    else {}
+                ),
             }
         )
         return
@@ -3148,15 +3243,21 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     existing_request = task.get("acceptance_review_request")
     if (
         is_failed_evidence_request(existing_request)
-        and existing_request.get("state") == "declined"
+        and (
+            existing_request.get("state") == "declined"
+            or (existing_request.get("state") == "pending" and task.get("status") != "blocked")
+        )
         and "acceptance_review_history" in task
         and not isinstance(task.get("acceptance_review_history"), list)
     ):
         raise SystemExit("Malformed acceptance_review_history")
 
     before_observation = {
-        key: task.get(key)
-        for key in ("ci_status", "ci_sha", "ci_run_url", "pr_url", "candidate_branch")
+        **{
+            key: task.get(key)
+            for key in ("ci_status", "ci_sha", "ci_run_url", "pr_url", "candidate_branch")
+        },
+        "handoff_current": candidate_review_handoff_is_current(task),
     }
     for env_name, key in (("PR_URL", "pr_url"), ("CANDIDATE_BRANCH", "candidate_branch"), ("CI_RUN_URL", "ci_run_url")):
         value = os.environ.get(env_name, "").strip()
@@ -3165,25 +3266,65 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     if ci_status:
         task["ci_status"] = ci_status
         task["ci_sha"] = candidate_sha
+    if ci_status in {"merge_conflict", "closed"}:
+        # Unlike retryable CI, these observations require owner repair.
+        # Clear before capturing after_observation so observed_handoff_current
+        # always matches the live task record.
+        task["candidate_review_handoff"] = None
     after_observation = {
-        key: task.get(key)
-        for key in ("ci_status", "ci_sha", "ci_run_url", "pr_url", "candidate_branch")
+        **{
+            key: task.get(key)
+            for key in ("ci_status", "ci_sha", "ci_run_url", "pr_url", "candidate_branch")
+        },
+        "handoff_current": candidate_review_handoff_is_current(task),
     }
 
     # A failure at another job, run or PR needs an explicit new request.
-    # Retire a pending route in the same transaction; for a declined ruling,
-    # archive it into history and mark it invalidated instead of dropping it
-    # or resuming the author without explicit handoff.
+    # For declined rulings and non-blocked pending routes, archive into history
+    # and mark invalidated instead of dropping the route or resuming the author
+    # without explicit handoff.
     request = task.get("acceptance_review_request")
     failed_review = is_failed_evidence_request(request)
     invalidated_failed_evidence: dict[str, Any] | None = None
-    if failed_review and any(request.get(key) != task.get(key) for key in (
-            "ci_status", "ci_sha", "ci_run_url", "pr_url")):
+    if failed_review:
         req_state = request.get("state")
-        if req_state == "pending":
-            task.pop("acceptance_review_request")
-            failed_review = False
-        elif req_state == "declined":
+        ci_drifted_from_request = any(
+            request.get(key) != task.get(key)
+            for key in ("ci_status", "ci_sha", "ci_run_url", "pr_url")
+        )
+        can_restore_review = (
+            task.get("status") != "blocked"
+            and task.get("ci_status") in {"queued", "running", "success"}
+            and candidate_review_handoff_is_current(task)
+        )
+        if req_state == "pending" and ci_drifted_from_request:
+            if task.get("status") == "blocked" or can_restore_review:
+                task.pop("acceptance_review_request")
+                failed_review = False
+            else:
+                invalidated_failed_evidence = {
+                    **deepcopy(request),
+                    "invalidated_at": timestamp,
+                    "invalidated_by": current_actor("Supervisor"),
+                    "invalidated_reason": "ci_observation_changed",
+                    "observed_ci_status": task.get("ci_status"),
+                    "observed_ci_sha": task.get("ci_sha"),
+                    "observed_ci_run_url": task.get("ci_run_url"),
+                    "observed_pr_url": task.get("pr_url"),
+                    "observed_handoff_current": candidate_review_handoff_is_current(task),
+                }
+                history = task.get("acceptance_review_history")
+                if history is None:
+                    task["acceptance_review_history"] = [invalidated_failed_evidence]
+                else:
+                    history.append(invalidated_failed_evidence)
+                task["acceptance_review_request"] = {
+                    **deepcopy(invalidated_failed_evidence),
+                    "state": "invalidated",
+                    "previous_state": "pending",
+                    "observation_seq": 1,
+                }
+        elif req_state == "declined" and ci_drifted_from_request:
             invalidated_failed_evidence = {
                 **deepcopy(request),
                 "invalidated_at": timestamp,
@@ -3193,13 +3334,14 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
                 "observed_ci_sha": task.get("ci_sha"),
                 "observed_ci_run_url": task.get("ci_run_url"),
                 "observed_pr_url": task.get("pr_url"),
+                "observed_handoff_current": candidate_review_handoff_is_current(task),
             }
             history = task.get("acceptance_review_history")
             if history is None:
                 task["acceptance_review_history"] = [invalidated_failed_evidence]
             else:
                 history.append(invalidated_failed_evidence)
-            if task.get("ci_status") in {"queued", "running", "success"} and candidate_review_handoff_is_current(task):
+            if can_restore_review:
                 task.pop("acceptance_review_request")
                 failed_review = False
             else:
@@ -3207,24 +3349,33 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
                     **deepcopy(invalidated_failed_evidence),
                     "state": "invalidated",
                     "previous_state": "declined",
+                    "observation_seq": 1,
                 }
         elif req_state == "invalidated":
-            if task.get("ci_status") in {"queued", "running", "success"} and candidate_review_handoff_is_current(task):
+            if can_restore_review:
                 task.pop("acceptance_review_request")
                 failed_review = False
             elif after_observation != before_observation:
+                prev_seq = request.get("observation_seq")
+                next_seq = (
+                    prev_seq if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) and prev_seq >= 1 else 0
+                ) + 1
                 request.update({
+                    "invalidated_at": timestamp,
+                    "invalidated_by": current_actor("Supervisor"),
+                    "invalidated_reason": "ci_observation_changed",
                     "observed_ci_status": task.get("ci_status"),
                     "observed_ci_sha": task.get("ci_sha"),
                     "observed_ci_run_url": task.get("ci_run_url"),
                     "observed_pr_url": task.get("pr_url"),
+                    "observed_handoff_current": candidate_review_handoff_is_current(task),
+                    "observation_seq": next_seq,
                 })
 
     if task.get("status") == "blocked" or failed_review:
         # Replaying a failed observation cannot resume an explicit blocker
         # or replace the assessor with the author.
-        if ci_status in {"merge_conflict", "closed"}:
-            task["candidate_review_handoff"] = None
+        pass
     elif task.get("status") == "review" and ci_status not in {"failure", "merge_conflict", "closed"}:
         task["last_update"] = timestamp
         task["next"] = args[1] if len(args) > 1 else f"Candidate {candidate_sha[:12]} is ready for reviewer evidence."

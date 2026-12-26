@@ -169,6 +169,150 @@ class FailedEvidencePolicyTests(FailedEvidenceBoard, unittest.TestCase):
             fp1,
         )
 
+    def test_invalidated_failed_evidence_snapshot_binds_observation_and_fails_closed(self) -> None:
+        self.request()
+        base_task = self.task()
+        base_req = {
+            **base_task["acceptance_review_request"],
+            "state": "invalidated",
+            "previous_state": "declined",
+            "resolved_by": "Codex2",
+            "resolved_at": "2026-12-26T12:00:00Z",
+            "resolution": "Product defect confirmed; keep evidence.",
+            "requested_at": "2026-12-26T11:00:00Z",
+            "invalidated_at": "2026-12-26T13:00:00Z",
+            "invalidated_by": "Supervisor",
+            "invalidated_reason": "ci_observation_changed",
+            "observation_seq": 1,
+        }
+
+        # 1. closed and merge_conflict with cleared handoff
+        for ci_status in ("closed", "merge_conflict"):
+            with self.subTest(ci_status=ci_status):
+                req = {
+                    **base_req,
+                    "observed_ci_status": ci_status,
+                    "observed_ci_sha": self.sha,
+                    "observed_ci_run_url": base_task["ci_run_url"],
+                    "observed_pr_url": base_task["pr_url"],
+                    "observed_handoff_current": False,
+                }
+                task = {
+                    **base_task,
+                    "ci_status": ci_status,
+                    "candidate_review_handoff": None,
+                    "acceptance_review_request": req,
+                }
+                snap = dispatch_policy.invalidated_failed_evidence_snapshot(task)
+                self.assertIsNotNone(snap)
+                self.assertEqual(dispatch_policy.failed_evidence_continuation_snapshot(task), snap)
+                self.assertIsNone(dispatch_policy.declined_failed_evidence_snapshot(task))
+                self.assertIsNone(resolve_dispatch_target(task, {"TOOL": task}, ReadyDispatchPolicy()))
+                self.assertEqual(snap["observed_ci_status"], ci_status)
+                self.assertIs(snap["observed_handoff_current"], False)
+                # Reject if handoff is still live for closed/merge_conflict
+                bad = {**task, "candidate_review_handoff": base_task["candidate_review_handoff"]}
+                self.assertIsNone(dispatch_policy.invalidated_failed_evidence_snapshot(bad))
+
+        # 2. changed / round-tripped ci_run_url with observation_seq=2, in_progress and blocked
+        url_req = {
+            **base_req,
+            "observation_seq": 2,
+            "observed_ci_status": "failure",
+            "observed_ci_sha": self.sha,
+            "observed_ci_run_url": base_task["ci_run_url"],
+            "observed_pr_url": base_task["pr_url"],
+            "observed_handoff_current": True,
+        }
+        url_task = {**base_task, "acceptance_review_request": url_req}
+        url_snap = dispatch_policy.failed_evidence_continuation_snapshot(url_task)
+        self.assertIsNotNone(url_snap)
+        self.assertEqual(url_snap["observation_seq"], 2)
+        self.assertIs(url_snap["observed_handoff_current"], True)
+        self.assertIsNone(resolve_dispatch_target(url_task, {"TOOL": url_task}, ReadyDispatchPolicy()))
+        blocked_url_task = {**url_task, "status": "blocked", "waiting_for": "Codex2"}
+        self.assertIsNone(dispatch_policy.invalidated_failed_evidence_snapshot(blocked_url_task))
+        self.assertEqual(
+            dispatch_policy.failed_evidence_continuation_snapshot(blocked_url_task, allowed_statuses=("blocked",)),
+            url_snap,
+        )
+
+        # 3. candidate_head_changed from declined and pending, in_progress and blocked
+        for prev_state in ("declined", "pending"):
+            with self.subTest(head_changed_from=prev_state):
+                head_req = {
+                    **base_req,
+                    "previous_state": prev_state,
+                    "invalidated_reason": "candidate_head_changed",
+                    "observed_head_sha": self.product,
+                }
+                if prev_state == "pending":
+                    for k in ("resolved_by", "resolved_at", "resolution"):
+                        head_req.pop(k, None)
+                head_task = {
+                    **base_task,
+                    "candidate_sha": None,
+                    "candidate_branch": None,
+                    "candidate_review_handoff": None,
+                    "ci_status": None,
+                    "ci_sha": None,
+                    "ci_run_url": None,
+                    "pr_url": None,
+                    "acceptance_review_request": head_req,
+                }
+                head_snap = dispatch_policy.failed_evidence_continuation_snapshot(head_task)
+                self.assertIsNotNone(head_snap)
+                self.assertEqual(head_snap["previous_state"], prev_state)
+                self.assertEqual(head_snap["observed_head_sha"], self.product)
+                self.assertIsNone(resolve_dispatch_target(head_task, {"TOOL": head_task}, ReadyDispatchPolicy()))
+                if prev_state == "pending":
+                    self.assertNotIn("resolved_by", head_snap)
+                else:
+                    self.assertEqual(head_snap["resolved_by"], "Codex2")
+                # Non-None live candidate field rejected
+                self.assertIsNone(dispatch_policy.invalidated_failed_evidence_snapshot({**head_task, "candidate_sha": self.sha}))
+                blocked_head = {**head_task, "status": "blocked", "waiting_for": "Codex2"}
+                self.assertEqual(
+                    dispatch_policy.invalidated_failed_evidence_snapshot(blocked_head, allowed_statuses=("blocked",)),
+                    head_snap,
+                )
+
+        # 4. Fail-closed checks
+        for req_change in (
+            {"previous_state": "invalid"},
+            {"invalidated_reason": "other"},
+            {"observation_seq": None},
+            {"observation_seq": 0},
+            {"observation_seq": -1},
+            {"observation_seq": True},
+            {"observation_seq": "1"},
+            {"observed_ci_status": "closed"},
+            {"observed_ci_sha": self.product},
+            {"observed_ci_run_url": base_task["ci_run_url"] + "9"},
+            {"observed_pr_url": "https://github.com/example/project/pull/999"},
+            {"observed_handoff_current": False},
+            {"invalidated_by": "Codex2"},
+            {"invalidated_at": "2026-12-26T11:30:00Z"},
+            {"invalidated_at": "2026-12-26T13:00:00"},
+            {"resolved_at": "2026-12-26T14:00:00Z"},
+            {"resolved_by": "Codex"},
+            {"resolution": "   "},
+            {"requested_at": "2026-12-26T11:00:00"},
+            {"state": "declined"},
+        ):
+            with self.subTest(bad_req=req_change):
+                drifted = {**url_task, "acceptance_review_request": {**url_req, **req_change}}
+                self.assertIsNone(dispatch_policy.invalidated_failed_evidence_snapshot(drifted))
+
+        for task_change in (
+            {"ci_status": "success"},
+            {"previous_owners": ["Codex2"]},
+            {"previous_owners": "bad"},
+            *({k: True} for k in dispatch_policy.FAILED_EVIDENCE_HOLD_FIELDS),
+        ):
+            with self.subTest(bad_task=task_change):
+                self.assertIsNone(dispatch_policy.invalidated_failed_evidence_snapshot({**url_task, **task_change}))
+
 
 class CandidateDispatchPolicyTest(unittest.TestCase):
     def setUp(self) -> None:

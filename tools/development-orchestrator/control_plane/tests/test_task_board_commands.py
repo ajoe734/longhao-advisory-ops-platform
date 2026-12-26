@@ -11,6 +11,8 @@ from orchestrator_test_support import DispatchEnvironmentIsolation
 from control_plane.domain.dispatch_policy import (
     ReadyDispatchPolicy,
     declined_failed_evidence_snapshot,
+    failed_evidence_continuation_snapshot,
+    invalidated_failed_evidence_snapshot,
     resolve_dispatch_target,
 )
 
@@ -792,6 +794,219 @@ class FailedEvidenceContinuationCommandTests(FailedEvidenceBoard, unittest.TestC
         )
         self.assertEqual(self.task()["status"], "review")
         self.assertEqual(self.task()["candidate_sha"], sha2)
+
+    def test_invalidated_closed_and_merge_conflict_continuation_and_guards(self):
+        initial = self.board()
+        state_file = Path(self.config["paths"]["state_file"])
+        approvals_file = Path(self.config["paths"]["approval_queue"])
+        for ci_status in ("closed", "merge_conflict"):
+            with self.subTest(ci_status=ci_status):
+                self.path.write_text(json.dumps(initial))
+                if state_file.exists():
+                    state_file.unlink()
+                if approvals_file.exists():
+                    approvals_file.unlink()
+                old_gen = self.task()["candidate_generation"]
+                self.call("reconcile-candidate", actor="Supervisor",
+                          **{**self.ci, "CANDIDATE_CI_STATUS": ci_status, "CI_RUN_URL": ""})
+                task = self.task()
+                self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+                self.assertEqual(task["acceptance_review_request"]["previous_state"], "declined")
+                self.assertIs(task["acceptance_review_request"]["observed_handoff_current"], False)
+                self.assertIsNone(task["candidate_review_handoff"])
+                self.assertIsNone(self.decision())
+                self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+                inv_snap = invalidated_failed_evidence_snapshot(task)
+                self.assertIsNotNone(inv_snap)
+                # Reject old declined snapshot and bypasses
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Old snap", **self.continue_env())
+                self.assert_unchanged("start", "Bypass start", actor="Codex")
+                self.assert_unchanged("handoff", "Codex2", "Bypass handoff", actor="Codex",
+                                      CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH="codex/tool")
+                self.assert_unchanged("reopen", "Bypass reopen", actor="Codex2")
+                self.assert_unchanged(
+                    "request-acceptance-review", "Re-request", "r", actor="Supervisor",
+                    ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps({**self.snapshot, "ci_status": ci_status}),
+                )
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Wrong from",
+                                      **self.continue_env(TASK_HANDOFF_FROM="Codex",
+                                                          ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+                # Runtime lease/pause/approval guards
+                for lease_status in ("running", "retry_backoff", "suspended_approval"):
+                    state_file.write_text(json.dumps({"workers": {"w": {"task_id": "TOOL", "status": lease_status}}}))
+                    self.assert_unchanged("reassign", "Codex", "Codex2", "Leased",
+                                          **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+                state_file.write_text(json.dumps({"workers": {}, "dispatch_pauses": [{"task_id": "TOOL"}]}))
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Paused",
+                                      **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+                state_file.unlink()
+                approvals_file.write_text(json.dumps({"pending": [{"task_id": "TOOL", "status": "pending"}]}))
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Pending approval",
+                                      **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+                approvals_file.unlink()
+
+                # Valid continuation enriches the single history entry and rotates generation
+                self.call("reassign", "Codex", "Codex2", f"Continue after {ci_status}", actor="Supervisor",
+                          **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+                after = self.task()
+                self.assertNotIn("acceptance_review_request", after)
+                self.assertNotEqual(after["candidate_generation"], old_gen)
+                self.assertEqual(len(after["acceptance_review_history"]), 1)
+                h = after["acceptance_review_history"][0]
+                self.assertEqual(h["request_id"], self.declined_request["request_id"])
+                self.assertEqual(h["settled_from_state"], "invalidated")
+                self.assertEqual(h["settled_observed_ci_status"], ci_status)
+                self.assertIs(h["settled_observed_handoff_current"], False)
+                self.assertEqual(self.decision().target_agent, "Codex")
+                # Replay rejected
+                self.assert_unchanged("reassign", "Codex", "Codex2", "Replay",
+                                      **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+
+        # New candidate sha2 completes fresh review
+        self.git("commit", "--allow-empty", "-m", "Repair closed/conflict", "-m", "LLM-Agent: Codex")
+        sha2 = self.git("rev-parse", "HEAD")
+        self.call("handoff", "Codex2", "New candidate", CANDIDATE_SHA=sha2,
+                  CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"])
+        self.assert_unchanged("approve", "Old sha", actor="Codex2", REVIEWED_SHA=self.sha)
+        self.call("approve", "Fresh sha2", actor="Codex2", REVIEWED_SHA=sha2)
+        self.assertEqual(self.task()["status"], "integrating")
+        self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+
+    def test_invalidated_round_trip_failure_ci_rejects_stale_snapshots_and_re_request(self):
+        old_gen = self.task()["candidate_generation"]
+        url9 = "https://github.com/example/project/actions/runs/7/job/9"
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CI_RUN_URL": url9})
+        inv_snap_9 = invalidated_failed_evidence_snapshot(self.task())
+        self.assertEqual(inv_snap_9["observation_seq"], 1)
+        self.assertEqual(inv_snap_9["observed_ci_run_url"], url9)
+
+        # Bounce back to /job/8
+        self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+        inv_snap_8 = invalidated_failed_evidence_snapshot(self.task())
+        self.assertEqual(inv_snap_8["observation_seq"], 2)
+        self.assertEqual(inv_snap_8["observed_ci_run_url"], self.ci["CI_RUN_URL"])
+        self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+
+        # Replay of /job/8 keeps observation_seq=2
+        self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+        self.assertEqual(invalidated_failed_evidence_snapshot(self.task()), inv_snap_8)
+        self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+
+        # Old declined snapshot, stale /job/9 invalidated snapshot, and re-requesting declined /job/8 all rejected
+        self.assert_unchanged("reassign", "Codex", "Codex2", "Old declined", **self.continue_env())
+        self.assert_unchanged("reassign", "Codex", "Codex2", "Stale seq 1",
+                              **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap_9)))
+        self.assert_unchanged("request-acceptance-review", "Re-request declined /job/8", "r8", actor="Supervisor",
+                              ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot))
+
+        # Continuation with current seq 2 snapshot succeeds and enriches single history entry
+        self.call("reassign", "Codex", "Codex2", "Continue after round-trip", actor="Supervisor",
+                  **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap_8)))
+        task = self.task()
+        self.assertNotIn("acceptance_review_request", task)
+        self.assertNotEqual(task["candidate_generation"], old_gen)
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+        self.assertEqual(task["acceptance_review_history"][0]["settled_observation_seq"], 2)
+        self.assertEqual(task["acceptance_review_history"][0]["settled_observed_ci_run_url"], self.ci["CI_RUN_URL"])
+        self.assertEqual(self.decision().target_agent, "Codex")
+
+    def test_invalidated_candidate_head_changed_for_in_progress_and_blocked(self):
+        # in_progress case
+        old_gen = self.task()["candidate_generation"]
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_HEAD_SHA": self.product})
+        task = self.task()
+        self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+        self.assertEqual(task["acceptance_review_request"]["invalidated_reason"], "candidate_head_changed")
+        self.assertIsNone(self.decision())
+        self.assert_unchanged("reassign", "Codex", "Codex2", "Unbound", actor="Supervisor")
+        self.assert_unchanged("reassign", "Codex", "Codex2", "Old snap", **self.continue_env())
+        inv_snap = failed_evidence_continuation_snapshot(task)
+        self.assertIsNotNone(inv_snap)
+        self.call("reassign", "Codex", "Codex2", "Continue after head change", actor="Supervisor",
+                  **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+        after = self.task()
+        self.assertNotIn("acceptance_review_request", after)
+        self.assertNotEqual(after["candidate_generation"], old_gen)
+        self.assertEqual(len(after["acceptance_review_history"]), 1)
+        self.assertEqual(after["acceptance_review_history"][0]["settled_observed_head_sha"], self.product)
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.assert_unchanged("reassign", "Codex", "Codex2", "Replay",
+                              **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+
+    def test_invalidated_candidate_head_changed_while_blocked_resume(self):
+        self.call("blocker", "waiting", "Codex2", actor="Codex")
+        old_gen = self.task()["candidate_generation"]
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_HEAD_SHA": self.product})
+        task = self.task()
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+        self.assertIsNone(self.decision())
+        self.assert_unchanged("resume-blocked", "in_progress", "Unbound")
+        self.assert_unchanged("resume-blocked", "in_progress", "Old snap", **self.continue_env())
+        inv_snap = invalidated_failed_evidence_snapshot(task, allowed_statuses=("blocked",))
+        self.assertIsNotNone(inv_snap)
+        self.call("resume-blocked", "in_progress", "Resume after head change", actor="Supervisor",
+                  **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+        after = self.task()
+        self.assertEqual(after["status"], "in_progress")
+        self.assertNotIn("acceptance_review_request", after)
+        self.assertNotEqual(after["candidate_generation"], old_gen)
+        self.assertEqual(len(after["acceptance_review_history"]), 1)
+        self.assertEqual(self.board()["blockers"][0]["status"], "resolved")
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.assert_unchanged("resume-blocked", "in_progress", "Replay",
+                              **self.continue_env(ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap)))
+
+
+class PendingFailedEvidenceDriftCommandTests(FailedEvidenceBoard, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.request(actor="Supervisor")
+
+    def test_pending_in_progress_ci_drift_preserves_invalidated_route_for_continue_or_rerequest(self):
+        initial = self.board()
+        url9 = "https://github.com/example/project/actions/runs/7/job/9"
+        old_gen = self.task()["candidate_generation"]
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CI_RUN_URL": url9})
+        task = self.task()
+        self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+        self.assertEqual(task["acceptance_review_request"]["previous_state"], "pending")
+        self.assertIsNone(self.decision())
+        self.assertEqual(len(task["acceptance_review_history"]), 1)
+
+        inv_snap = invalidated_failed_evidence_snapshot(task)
+        self.assertIsNotNone(inv_snap)
+        env = {
+            "TASK_EXPECTED_OWNER": "Codex",
+            "TASK_EXPECTED_REVIEWER": "Codex2",
+            "TASK_HANDOFF_FROM": "Codex2",
+            "TASK_HANDOFF_TO": "Codex",
+            "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(inv_snap),
+        }
+        # Wrong TASK_HANDOFF_FROM rejected
+        for wrong_from in ("Supervisor", "Codex"):
+            self.call("reassign", "Codex", "Codex2", "Wrong from", actor="Supervisor",
+                      reject=True, **{**env, "TASK_HANDOFF_FROM": wrong_from})
+        # Valid explicit continuation succeeds and enriches single history entry
+        self.call("reassign", "Codex", "Codex2", "Continue after pending drift", actor="Supervisor", **env)
+        after = self.task()
+        self.assertNotIn("acceptance_review_request", after)
+        self.assertNotEqual(after["candidate_generation"], old_gen)
+        self.assertEqual(len(after["acceptance_review_history"]), 1)
+        self.assertEqual(after["acceptance_review_history"][0]["state"], "pending")
+        self.assertEqual(after["acceptance_review_history"][0]["settled_from_state"], "invalidated")
+        self.assertEqual(self.decision().target_agent, "Codex")
+
+        # Separate path: fresh request-acceptance-review replaces invalidated pending route
+        self.path.write_text(json.dumps(initial))
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CI_RUN_URL": url9})
+        snap9 = {**self.snapshot, "ci_run_url": url9}
+        self.call("request-acceptance-review", "Review /job/9", "r9", actor="Supervisor",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snap9))
+        self.assertEqual(self.task()["acceptance_review_request"]["state"], "pending")
+        self.assertEqual(self.task()["acceptance_review_request"]["ci_run_url"], url9)
+        self.assertEqual(self.decision().target_agent, "Codex2")
 
 
 class AssignSeatRotationCommandTests(DispatchEnvironmentIsolation, unittest.TestCase):
