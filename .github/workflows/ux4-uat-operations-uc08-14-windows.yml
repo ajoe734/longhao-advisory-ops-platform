@@ -1,0 +1,232 @@
+name: UX4-UAT Windows operations evidence (UC-08..UC-14)
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux4-uat-operations-uc08-14-windows.yml"
+      - "tools/ux4-uat-operations-uc08-14/**"
+      - "tools/ux4-uat-operations-windows/run_operations.py"
+      - "tools/ux4-uat-operations-windows/operations.mjs"
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Operations scope to execute"
+        type: choice
+        default: uc08-entry
+        options:
+          - uc08-entry
+          - uc08-uc14
+
+permissions:
+  contents: read
+
+jobs:
+  ux4-uat-operations-uc08-14-windows:
+    # Uses only synthetic identities and 127.0.0.1 inside this hosted runner.
+    # Never run for forks or with secrets.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE_SHA: 6d0f8743eeb086827dec7559f3f8f829a19edeec
+      PRODUCT_SHA: 7253c90065bbc2c5591360c4e25bb14255fe3efa
+      UAT_PR: "120"
+      SCOPE: ${{ inputs.scope || 'uc08-entry' }}
+      RUNNER_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      PYTHONUTF8: "1"
+    steps:
+      # inspect_receipt.tool_revision() compares raw working-tree bytes with Git blobs.
+      - name: Keep checked out bytes unchanged
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Check out operations runner (PR head with full history)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          path: runner
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+
+      - name: Run offline negative and helper tests
+        run: |
+          set -euo pipefail
+          node --check runner/tools/ux4-uat-operations-uc08-14/operations.mjs
+          python -X utf8 -B -m py_compile runner/tools/ux4-uat-operations-uc08-14/run_operations.py
+          node --test runner/tools/ux4-uat-operations-uc08-14/test_operations.mjs
+          node --test runner/tools/ux4-uat-operations-windows/test_operations.mjs
+
+      - name: Check whether PR head is README-only follow-up to recorded evidence commit
+        id: skip_check
+        run: |
+          set -euo pipefail
+          python -X utf8 -B runner/tools/ux4-uat-operations-uc08-14/run_operations.py \
+            --check-skip runner \
+            --head-sha "$RUNNER_HEAD_SHA" \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --product-sha "$PRODUCT_SHA" \
+            --uat-pr "$UAT_PR" \
+            --scope "$SCOPE" \
+            --summary-file "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/skip-decision.json"
+          cat "$RUNNER_TEMP/skip-decision.json"
+          skip=$(python -X utf8 -B -c 'import json, pathlib, sys; data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print("true" if data.get("skip") is True else "false")' "$RUNNER_TEMP/skip-decision.json")
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository with full history for pinned tool
+        if: steps.skip_check.outputs.skip != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: dev
+          path: tool
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch dev and PR 120 head and pin tool worktree to C
+        if: steps.skip_check.outputs.skip != 'true'
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev
+          git fetch --no-tags origin refs/pull/120/head
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_SHA"
+          git switch --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor "$PRODUCT_SHA" refs/remotes/origin/dev
+          test "$(git rev-parse "${CANDIDATE_SHA}^{tree}")" = "$(git rev-parse "${PRODUCT_SHA}^{tree}")"
+
+      - name: Check environment and normalize long paths
+        if: steps.skip_check.outputs.skip != 'true'
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          test -z "$(env | grep -i '^LONGHAO_' || true)"
+          python -X utf8 -B -c '
+          import os, platform, sys
+          from pathlib import Path
+          assert sys.platform == "win32" and platform.system() == "Windows", (sys.platform, platform.system())
+          assert sys.version_info[:2] == (3, 12), sys.version_info
+          assert sys.maxsize > 2**32, "64-bit Python required"
+          runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          local_appdata = Path(os.environ["LOCALAPPDATA"]).resolve()
+          for name, path in (("TEMP", runner_temp), ("TMP", runner_temp), ("LOCALAPPDATA", local_appdata)):
+              assert path.is_dir(), f"{name} is not a directory: {path}"
+              assert "~" not in str(path) and path == path.resolve(), f"{name} is not a full long path: {path}"
+          edge_roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), str(local_appdata)]
+          edge_paths = [Path(root) / "Microsoft/Edge/Application/msedge.exe" for root in edge_roots if root]
+          found_edge = next((p for p in edge_paths if p.is_file()), None)
+          assert found_edge is not None, f"Microsoft Edge stable not found in {edge_paths}"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"TEMP={runner_temp}\nTMP={runner_temp}\nLOCALAPPDATA={local_appdata}\n")
+          print("Windows:", platform.system(), platform.version())
+          print("Python:", sys.executable, platform.python_version(), "64-bit")
+          print("TEMP/TMP:", runner_temp)
+          print("LOCALAPPDATA:", local_appdata)
+          print("Edge:", found_edge)
+          '
+          echo "Node: $(node --version)"
+          echo "npm: $(npm.cmd --version)"
+
+      - name: Collect UC-08..UC-14 operations evidence in headed Edge
+        id: collect
+        if: steps.skip_check.outputs.skip != 'true'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          test -z "$(env | grep -i '^LONGHAO_' || true)"
+          mkdir -p "$RUNNER_TEMP/ux4-uat-operations-uc08-14"
+          test ! -e "$RUNNER_TEMP/ux4-uat-operations-uc08-14/evidence"
+          status=0
+          python -X utf8 -B runner/tools/ux4-uat-operations-uc08-14/run_operations.py \
+            --tool-root tool \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --product-sha "$PRODUCT_SHA" \
+            --uat-pr "$UAT_PR" \
+            --scope "$SCOPE" \
+            --runner-sha "$RUNNER_HEAD_SHA" \
+            --output "$RUNNER_TEMP/ux4-uat-operations-uc08-14/evidence" 2>&1 | tee "$RUNNER_TEMP/console.txt" || status=$?
+          digest=$(sed -n 's/^Operations Receipt SHA-256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$RUNNER_TEMP/console.txt" | head -n 1)
+          echo "receipt=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### UX4-UAT-DEV-8 operations on hosted Windows Edge ($SCOPE)"
+            echo
+            echo "- Run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT"
+            echo "- Tool / PR 120 candidate C: \`$CANDIDATE_SHA\`"
+            echo "- Product M: \`$PRODUCT_SHA\`"
+            echo "- UAT PR: #$UAT_PR"
+            echo "- Runner PR head SHA: \`$RUNNER_HEAD_SHA\`"
+            echo "- Scope: \`$SCOPE\`"
+            echo "- \`run_operations.py\` exit code: $status"
+            echo "- Operations Receipt SHA-256 (console): \`${digest:-missing}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 0 ] && [ -z "$digest" ]; then
+            echo "Error: run_operations.py exited 0 but console Operations Receipt SHA-256 was missing" >&2
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Verify evidence bundle integrity with console digest
+        id: verify
+        if: always() && steps.skip_check.outputs.skip != 'true' && steps.collect.outputs.receipt != ''
+        env:
+          RECEIPT_SHA: ${{ steps.collect.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          status=0
+          python -X utf8 -B runner/tools/ux4-uat-operations-uc08-14/run_operations.py \
+            --verify "$RUNNER_TEMP/ux4-uat-operations-uc08-14/evidence" \
+            --sha256 "$RECEIPT_SHA" \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --product-sha "$PRODUCT_SHA" \
+            --uat-pr "$UAT_PR" \
+            --scope "$SCOPE" \
+            --allow-item-failures 2>&1 | tee "$RUNNER_TEMP/verify.txt" || status=$?
+          {
+            echo "- Integrity verify (\`--allow-item-failures\`) exit code: $status"
+            sed 's/^/- /' "$RUNNER_TEMP/verify.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          (cd tool && test -z "$(git status --porcelain)")
+          exit "$status"
+
+      - name: Record a failure outside the evidence
+        if: (failure() || cancelled()) && steps.skip_check.outputs.skip != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ux4-uat-operations-uc08-14"
+          {
+            echo "job: ${{ job.status }}"
+            echo "collect: ${{ steps.collect.outcome }}"
+            echo "verify: ${{ steps.verify.outcome }}"
+            echo "--- console.txt ---"
+            cat "$RUNNER_TEMP/console.txt" 2>/dev/null || true
+            echo "--- verify.txt ---"
+            cat "$RUNNER_TEMP/verify.txt" 2>/dev/null || true
+          } | tee "$RUNNER_TEMP/ux4-uat-operations-uc08-14/failure.txt" >> "$GITHUB_STEP_SUMMARY"
+          cp -r "$LOCALAPPDATA/npm-cache/_logs" "$RUNNER_TEMP/ux4-uat-operations-uc08-14/npm-logs" || true
+
+      - name: Upload the original evidence
+        if: always() && steps.skip_check.outputs.skip != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ux4-uat-operations-uc08-14-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+          path: ${{ runner.temp }}/ux4-uat-operations-uc08-14/
