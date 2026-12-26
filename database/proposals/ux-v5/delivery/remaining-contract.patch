@@ -39,7 +39,27 @@ diff --git a/apps/admin/src/screens/research.tsx b/apps/admin/src/screens/resear
 +      onDeliveries={identity?.roles.some(role => ["service_agent", "delivery_operator", "delivery_supervisor"].includes(role)) ? (publication) => navigate(`/deliveries?publication=${encodeURIComponent(publication)}`) : undefined}
        onOpenReportVersion={(versionId) => navigate(`/report-versions/${encodeURIComponent(versionId)}/sign`)}
        onLinkCorrection={(publication) => navigate(`/publications/${publication.id}`)}
-@@ -606,5 +606,5 @@
+@@ -538,4 +538,5 @@
+   const publication = params.get("publication");
+   const original = params.get("delivery");
++  const customer = params.get("customer_id");
+   const [member, setMember] = useState("");
+   const [filter, setFilter] = useState("");
+@@ -550,5 +551,5 @@
+     let live = true;
+     setUpdating(true);
+-    api.listDeliveries(publication, original).then(page => {
++    api.listDeliveries(publication, original, customer).then(page => {
+       if (!live) return;
+       setState(original && !page.items.length
+@@ -566,5 +567,5 @@
+     }).finally(() => { if (live) setUpdating(false); });
+     return () => { live = false; };
+-  }, [api, original, publication, revision, refresh]);
++  }, [api, original, publication, customer, revision, refresh]);
+
+   const page = state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
+@@ -606,5 +607,5 @@
        onClear={() => { setMember(""); setFilter(""); setSelectedId(original); }} />
      {selected && <RedriveReconciliation key={JSON.stringify([recoveryKey(selected), selected.version, selected.dead_letter?.event_id])}
 -      delivery={selected} reportVersion={reportVersion} attempt={attempts.get(recoveryKey(selected))}

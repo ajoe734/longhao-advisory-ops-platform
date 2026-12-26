@@ -552,7 +552,7 @@ class LegendflowDeliveryService:
                     raise ForbiddenError("ambiguous adoption history")
         if publication_id is not None:
             publication_id = require_uuid(publication_id, "publication_id")
-        if customer_id is not None:
+        if customer_id is not None and grant is None:
             customer_id = require_uuid(customer_id, "customer_id")
         if not 1 <= limit <= 200:
             raise ValidationError("limit must be between 1 and 200", field_name="limit")
@@ -880,7 +880,12 @@ class LegendflowDeliveryService:
                 self._emit_status_changed(state, message, correlation_id=correlation_id, causation_id=None, now=now)
             return _Outcome(message.to_api(self._delivery_actions(state, message, context)), 202, "delivery", message.id, message.version)
 
-        return self._run_command(context, "reconcile_delivery", idempotency_key, request, correlation_id, mutate, default_status=202, area="reconcile")
+        response = self._run_command(context, "reconcile_delivery", idempotency_key, request, correlation_id,
+                                     mutate, default_status=202, area="reconcile")
+        if snapshot and outcome and outcome.outcome == "accepted" and not response.idempotency_replayed:
+            self.send_journal.confirm(snapshot.tenant_id, snapshot.id, snapshot.provider_idempotency_key,
+                                      outcome.provider_message_id or snapshot.provider_message_ref)
+        return response
 
     def redrive_delivery_event(
         self,

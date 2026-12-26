@@ -223,11 +223,12 @@ export class FetchM09Api {
     return row;
   }
 
-  async listDeliveries(publication: string | null, original: string | null): Promise<Page<Delivery>> {
+  async listDeliveries(publication: string | null, original: string | null, customer?: string | null): Promise<Page<Delivery>> {
     const generation = ++this.readGeneration;
     this.listed.clear();
     const query = new URLSearchParams({ limit: "50" });
     if (publication) query.set("publication_id", publication);
+    if (customer) query.set("customer_id", customer);
     const items: Delivery[] = [];
     let asOf: string | undefined;
     const cursors = new Set<string>();
@@ -237,7 +238,8 @@ export class FetchM09Api {
       asOf ??= page.as_of;
       if (asOf !== page.as_of) throw new Error("delivery_snapshot_changed");
       for (const row of page.items) {
-        if ((publication && row.publication_id !== publication) || (original && row.id !== original)) continue;
+        if ((publication && row.publication_id !== publication) || (original && row.id !== original) ||
+            (customer && row.customer_id !== customer)) continue;
         items.push(row);
       }
       if (!page.next_cursor || (original && items.length)) break;
