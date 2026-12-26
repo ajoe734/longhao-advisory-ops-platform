@@ -36,6 +36,7 @@ from control_plane.domain.dispatch_policy import (
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
     acceptance_review_snapshot,
+    failed_evidence_dispatch_generation,
     is_failed_evidence_request,
     material_task_fingerprint,
     pending_acceptance_review,
@@ -2357,6 +2358,7 @@ def start_worker_for_request(
                 acceptance_review_dispatch = True
             elif role == "reviewer" and task.get("ci_status") == "failure":
                 return False, "dispatch_acceptance_review_changed", None
+            dispatch_generation = task.get("candidate_generation") or ""
             if acceptance_review_dispatch or (acceptance_owner_dispatch and task.get("mutates_canonical") is not False):
                 evidence_snapshot = review_request_snapshot(task, review_request)
                 if evidence_snapshot is None:
@@ -2364,12 +2366,13 @@ def start_worker_for_request(
                 request.metadata.update(dispatch_access="evidence_only")
                 if is_failed_evidence_request(evidence_snapshot):
                     request.metadata["failed_evidence_snapshot"] = evidence_snapshot
+                    dispatch_generation = failed_evidence_dispatch_generation(review_request)
                 else:
                     request.metadata["dispatch_merge_sha"] = evidence_snapshot["merge_sha"]
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
-                                     "dispatch_candidate_generation": task.get("candidate_generation") or ""})
+                                     "dispatch_candidate_generation": dispatch_generation})
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     if adapter_name == "codex":
         # Queued events and retries can predate the failure, or override the
@@ -5078,7 +5081,9 @@ def worker_expected_completion_statuses(
     if reason == "review_ready_dispatch":
         snapshot_task = ((worker.get("request_snapshot") or {}).get("metadata") or {}).get("task") or {}
         if is_failed_evidence_request(snapshot_task.get("acceptance_review_request")):
-            return {"blocked", "in_progress"}
+            # The phase alone cannot distinguish an assessment from a
+            # superseded attempt whose replacement is waiting on the same hold.
+            return {"blocked", "in_progress"} if task and _failed_review_receipt_matches(worker, task) else set()
         if (snapshot_task.get("acceptance_review_request") or {}).get("state") == "pending":
             statuses.update({"acceptance", "in_progress"})
             return statuses

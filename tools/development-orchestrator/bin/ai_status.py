@@ -34,6 +34,7 @@ if str(_TOOL_ROOT) not in sys.path:
 from control_plane.usecases.task_board_commands import (  # noqa: E402
     TaskBoardCommandExecutor,
     TaskBoardCommandRuntime,
+    _temporary_environ,
 )
 from control_plane.infra.review_source import _source_independent, task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import validate_task_eligibility
@@ -41,6 +42,7 @@ from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
     development_receipt,
     dependencies_satisfied,
+    failed_evidence_dispatch_generation,
     is_failed_evidence_request,
     pending_acceptance_review,
     review_request_snapshot,
@@ -3141,8 +3143,32 @@ def _command_runtime() -> TaskBoardCommandRuntime:
     )
 
 
+class _StatusCommandExecutor(TaskBoardCommandExecutor):
+    @staticmethod
+    def _guard_worker_command(state: dict[str, Any], command: str, args: list[str]) -> None:
+        # Under the board lock, only the exact pending assessment may use
+        # the embedded handoff generation for the ordinary reviewer checks.
+        key = "ORCH_DISPATCH_CANDIDATE_GENERATION"
+        generation = os.environ.get(key, "")
+        if generation.startswith("failed_evidence:"):
+            if (not os.environ.get("ORCH_RUN_ID") or os.environ.get("ORCH_DISPATCH_ROLE") != "reviewer"
+                    or command != "decline-acceptance-review" or len(args) != 3):
+                raise SystemExit("Evidence workers may only report findings on their assigned request")
+            request = pending_acceptance_review(get_task(state, args[0]) or {})
+            if (not is_failed_evidence_request(request) or request["request_id"] != args[1]
+                    or generation != failed_evidence_dispatch_generation(request)):
+                raise SystemExit("Evidence review request changed; discard stale attempt")
+            with _temporary_environ({key: request["candidate_generation"]}):
+                return TaskBoardCommandExecutor._guard_worker_command(state, command, args)
+        if command == "decline-acceptance-review" and args and os.environ.get("ORCH_RUN_ID"):
+            task = get_task(state, args[0]) or {}
+            if is_failed_evidence_request(task.get("acceptance_review_request")):
+                raise SystemExit("This worker was not dispatched for the failed evidence request")
+        TaskBoardCommandExecutor._guard_worker_command(state, command, args)
+
+
 def execute_command(command: str, args: list[str]) -> Any:
-    return TaskBoardCommandExecutor(_command_runtime()).execute_with_result(command, args)
+    return _StatusCommandExecutor(_command_runtime()).execute_with_result(command, args)
 
 
 def main(argv: list[str]) -> int:
