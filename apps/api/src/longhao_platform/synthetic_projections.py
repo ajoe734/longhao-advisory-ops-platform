@@ -705,3 +705,157 @@ class SyntheticM14AuditSource:
             "count": len(manifest),
             "manifest_sha256": _digest(manifest),
         }
+
+
+class _M05Repositories:
+    """SyntheticWorld reads one outbox per module. Keep both M05 writers independent."""
+
+    def __init__(self, intake, catalog):
+        self.intake = intake
+        self.catalog = catalog
+
+    def read(self, reader):
+        from dataclasses import replace
+
+        events = self.catalog.read(lambda state: state.outbox)
+        return self.intake.read(lambda state: reader(replace(state, outbox=state.outbox | events)))
+
+    def snapshot(self):
+        return self.read(lambda state: state)
+
+    def atomic(self, command):
+        # Existing candidate fixtures write through this binding. Catalogue
+        # commands always use the separately bound PortfolioCatalogService.
+        return self.intake.atomic(command)
+
+
+def bind_catalog_events(world, registry):
+    from workers.tasks.catalog.consumer import CatalogConsumer
+
+    binding = world.modules["M05"]
+    repository = binding.services["catalog"].repository
+    binding.repository = _M05Repositories(binding.repository, repository)
+    binding.consumer = CatalogConsumer(
+        registry, world.tenant_id, "M05", binding.consumer, binding.services["catalog_sync"].receive,
+    )
+
+
+class _CatalogMatchingInputs:
+    """Project a UC-02 batch into the affected subjects' UC-03 input only.
+
+    The existing M03 worker compares effective inputs and owns all writes to
+    matching history, audit and outbox. No assessment is made by the relay.
+    """
+
+    def __init__(self, world, matching, catalog):
+        from threading import RLock
+
+        self.world = world
+        self.matching = matching
+        self.base = matching.sources
+        self.catalog = catalog
+        self._lock = RLock()
+        self._changes = {}
+
+    def __getattr__(self, name):
+        # The owner still supplies profiles, website corrections, offers and subscriptions.
+        return getattr(self.base, name)
+
+    def _subjects(self, payload):
+        tenant = self.world.tenant_id
+
+        def services(state):
+            owners = set()
+            for key in payload["affected_service_refs"]:
+                service = state.contract_services.get((tenant, key))
+                contract = service and state.contracts.get((tenant, service.contract_id))
+                if not contract:
+                    return None
+                if contract.status == "effective":
+                    owners.add(contract.customer_id)
+            return owners
+
+        subjects = _read(self.world, "M02", services)
+        if subjects is None:
+            return None
+        if payload["pending_applications"] == "reassess":
+            for key in payload["affected_application_refs"]:
+                application = _m01_application(self.world, key)
+                if not application:
+                    return None
+                if application.customer_signed_at is None and application.state not in {"withdrawn", "rejected"}:
+                    subjects.add(application.customer_id)
+        return subjects
+
+    def receive(self, envelope):
+        from longhao_platform.types import PlatformError
+
+        # A schema-valid external envelope alone cannot assign work. Bind the
+        # exact event to M05's committed audience before resolving any owner.
+        tenant = self.world.tenant_id
+        original = self.catalog.read(lambda state: state.outbox.get((tenant, envelope["event_id"])))
+        if original is None:
+            return None
+        if original.envelope() != envelope:
+            raise PlatformError(409, "CATALOG_EVENT_SOURCE_MISMATCH")
+        payload = original.payload
+        subjects = self._subjects(payload)
+        if subjects is None:
+            return None
+        with self._lock:
+            for subject in subjects:
+                changes = self._changes.setdefault((tenant, subject), {})
+                changes[payload["review_id"]] = (_parse(payload["effective_at"]), payload["portfolio_catalog_id"])
+        return "catalog_reassessment_scheduled" if subjects else "no_active_subjects"
+
+    def read(self, tenant_id, customer_id):
+        from dataclasses import replace
+        from modules.catalog.listing import source_order, sync_receipt
+
+        inputs = self.base.read(tenant_id, customer_id)
+        if not inputs.exists or not inputs.listings:
+            return inputs
+        now = self.matching.clock()
+        with self._lock:
+            changes = self._changes.get((tenant_id, customer_id), {})
+            ids = [record for effective, record in changes.values() if effective <= now]
+        if not ids:
+            return inputs
+        rows = self.catalog.read(lambda state: [state.records[tenant_id, key] for key in ids])
+        latest = {row.external_portfolio_id: row for row in sorted(rows, key=source_order)}
+
+        def updated(listing):
+            row = latest.get(listing.portfolio_ref)
+            if row is None or row.snapshot_version < listing.listing_version:
+                return listing
+            snapshot = row.snapshot
+            # Never invent an offer or turn an unconfirmed listing into a selection.
+            return replace(
+                listing, listing_version=row.snapshot_version, name=snapshot["portfolio"]["display_name"],
+                market=snapshot["portfolio"]["market"], risk_level=snapshot["risk_snapshot"]["risk_level"],
+                risk_as_of=_parse(snapshot["risk_snapshot"]["as_of"]),
+                description_version=snapshot["client_description"]["version"],
+                description=snapshot["client_description"]["text"],
+                state=row.state if sync_receipt(row) == "accepted" else "pending",
+            )
+
+        return replace(inputs, listings=tuple(updated(item) for item in inputs.listings))
+
+
+def bind_catalog_matching(runtime):
+    """Bind after discovery, independent of M03/M05 registration order."""
+    from longhao_platform.synthetic_world import existing_world
+    from workers.tasks.catalog.consumer import CatalogConsumer
+
+    world = existing_world(runtime)
+    if world is None:
+        return
+    matching = world.service("M03", "matching")
+    catalog = world.service("M05", "catalog")
+    if matching is None or catalog is None:
+        return
+    binding = world.modules["M03"]
+    projection = _CatalogMatchingInputs(world, matching, catalog.repository)
+    matching.sources = binding.services["matching_inputs"] = projection
+    binding.consumer = CatalogConsumer(registry=runtime.catalog, tenant_id=world.tenant_id, target="M03",
+                                       other=binding.consumer, apply=projection.receive)
