@@ -433,6 +433,19 @@ class SendJournal:
         except (sqlite3.Error, OSError) as exc:
             raise DependencyUnavailableError("send journal unavailable", code="send_journal_unavailable") from exc
 
+    def requires_lookup(self, tenant: str, message: str, key: str, generation: int) -> bool:
+        """Check before local suppression. Only claim() can authorize the send."""
+        identity = canonical_hash([tenant, message, key])
+        try:
+            with self._transaction() as db:
+                return db.execute(
+                    "SELECT 1 FROM accepted WHERE identity=? UNION ALL "
+                    "SELECT 1 FROM dispatch WHERE identity=? AND generation>=?",
+                    (identity, identity, generation),
+                ).fetchone() is not None
+        except DependencyUnavailableError:
+            return True
+
     def claim(self, tenant: str, message: str, key: str, generation: int) -> bool:
         identity = canonical_hash([tenant, message, key])
         try:

@@ -209,7 +209,7 @@ class _Unit:
         area = self.scope.area
         if area in ("feed", "report_access", "staff_list", "webhook", "reconcile", "redrive", "dispatch", "process", "consumer"):
             self.load_deliveries(state)
-        if area in ("staff_list", "reconcile", "dispatch", "process"):
+        if area in ("staff_list", "reconcile", "dispatch", "process", "consumer"):
             self.load_attempts(state)
         if area in ("staff_list", "webhook"):
             self.load_receipts(state)
