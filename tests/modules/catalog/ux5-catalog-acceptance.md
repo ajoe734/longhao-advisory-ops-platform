@@ -606,3 +606,66 @@ assert outcomes.count(("ConflictError", 409, "catalog_snapshot_quarantined", Non
 assert (200, '"4"', "paused", False) in outcomes
 PY
 ```
+
+### 全部流程、例外及畫面複核清單
+
+依 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/text/{UC_02,S02_1,S02_2}.txt` 與工作包核對。
+[UX4 逐項差異](#子流程步驟) 及 [專屬狀態](#畫面專屬狀態) 保留原狀態與既有測試，下表列出本次複核點。①② 對應上節裁決。所有操作從 `/catalog`、目錄 HTTP 或對應正式服務進入。
+
+| 步驟／例外 | 畫面 | 現行判斷及終態 | 複核證據 |
+| --- | --- | --- | --- |
+| A-1 | S02.1 | 來源、Agent、另一投資公司法人、Pool、績效性質、費用、交易證據與展示權利分欄 | UI A-N01、A-E01，SF G04、G14 |
+| A-2 | S02.1 → S02.2 | 產品角色送審凍結來源、對客說明與揭露版，未核定不可見 | UI A-N01，SF `a_n01_staff_approval` |
+| A-3 | S02.2 | 研究核對與法遵分權，比對差異，退修必填具體項目 | UI A-E02、`approvable`、`access` |
+| A-4 | S02.2 | 來源變更須重比，隔離阻擋核定，可指定未來生效時間 | SF G01、G03，UI `source changed`、① |
+| A-5 | S02.1 | 按原決定查回執，未知不重送，需公司展示權且核定已生效 | SF G02，UI A-N01、①，QA4、法遵共用閘門 |
+| A-E01 | S02.1／S02.2 | 缺證來源不可送審，歷史原件保留。舊說明可修但不能繞過新來源隔離 | SF G04、G14，QA5 及 UI ① |
+| A-E02 | S02.1 → S02.2 | 退回修字另存版次，原 Pool 不變，重新三角審查 | SF G05、`a_e02_returned_description`，UI A-E02 |
+| B-1 | S02.1 | 僅更新指標的收件只留存，編輯草稿不覆蓋已核定版本 | SF G07，UI B-E01 |
+| B-2 | S02.2 | 比對風險、揭露、適合度及契約變更，不得調降重大分類 | SF G08，UI B-N01 |
+| B-3 | S02.2 | 核對有效服務、待簽申辦、待交付與受影響範圍摘要，重大變更未決不核定 | SF G09，QA5 `uc02_b_material_change`，UI B-E02 |
+| B-4 | S02.1 | 按生效批次交接 M03，只重評關聯客戶，保留歷史與其他模型，重送不重複 | SF G06，QA5 `composed_material_change_reassesses_only_linked_customers_at_effective_time` 兩組 |
+| B-E01 | S02.1／S02.2 | 純文案不發重評，不解除既有限制 | QA5 `composed_catalog_relay_preserves_intake_and_does_not_reassess_copy`、② |
+| B-E02 | S02.1／S02.2 | 先限制新推薦，核對契約依據、通知與排除名單後再核定，後續修字沿用方案 | UI B-E02、`correcting a material approval`，SF G09、② |
+| C-1 | S02.1 | 只查同租戶與模型的影響，缺權或來源不明不能當作零件 | SF G10、G13，QA5 `composed_scopes_and_people_revocation`，UI `access` |
+| C-2 | S02.2 | 新售和既有服務分開選，停止特定建議須契約、通知依據，保留責任人 | UI C-N01、`two copy approvals`，SF G10 |
+| C-3 | S02.1 | 暫停不刪歷史，限制按生效決定承接，其他模型不變 | SF `c_n01_pause_model_a`，QA5 及 UI ② |
+| C-4 | S02.2 | 來源、風險確認、展示權利、期限與恢復範圍分別核對，技術回復不自動開放 | SF G11、G12，`test_ux5_resume_readiness.py`、`test_ux5_resume_command.py`、① |
+| C-5 | S02.1 | 按核准時間只恢復有效清單，不補過時訊號。保持限制與逐件解除均可查 | SF G15，QA5 `composed_resume`、①② |
+| C-E01 | S02.2 | 來源已復原但風險未清時維持暫停，研究主管確認後法遵另決 | UI C-E01，SF `c_e01_source_recovered`、G11、G12 |
+| C-E02 | S02.2 → S02.1 | 終止或已退訂者不得恢復，不自動重啟收費 | SF `c_e02_services_ended`、G13，UI C-E01 末段，QA5 ① |
+| S02.1 四態 | 待審、資料暫不可得、來源未驗證、暫停新訂閱 | 待核對角色與缺項、最後可靠時點、來源隔離與補證、歷史及有效限制 | UI A-N01、`performance unavailable`、A-E01、C-N01、①② |
+| S02.2 四態 | 可核定、來源改變、權限不足、同步未知 | 只提供伺服器允許的動作，展示範圍與阻擋，未知查原筆。目錄核定不取代分析師逐次確認 | UI `approvable`、`source changed`、`access`、A-N01、①② |
+| 共用互動 | S02.1／S02.2 | 載入、空清單、讀取失敗、欄位錯誤、拒絕、衝突、送出鎖、未知、退回、恢復及終態 | UI `unknown result` 三組、A-E02、C-E01，模組 `ux5-review-confirmation`、`ux5-review-inflight`、`ux5-resume-ui`、`ux5-service-impact-ui`、`ux5-source-details`、`ux5-source-revision-comparison` |
+
+### 歷次退修與本輪驗收責任
+
+| 來源 | 本輪保留的實作及驗證位置 | 未驗或後續 |
+| --- | --- | --- |
+| UX4 與 DEV 至 DEV-15（含 #557） | 本檔 G01–G15 表與上表對應 SF、QA4、QA5、UI。所有原正負案例保留 | 不重寫共用契約 |
+| #565／#569 收據、來源證據與 UTC、同步回退 | `test_ux5_receipt_evidence_fields.py` 正例及三項各刪除、竄改，離線 `test_catalog.py`、`test_runner.py`。時區與上架／恢復的原回執見 `test_ux5_catalog_contract.py` | 未動 SERVICE 的 `receipt.py`。重啟、RLS 與正式持久化由 PG16 驗證 |
+| #611 分行與組裝裁決 `28e1bb6856004afab6ab3e9ea2247dd5` | `catalog-layout.test.mjs` 保留來源次行檢查。A-4/5 原決定回執與公司授權、B-2/3 與 C-1/4/5 四角色可信現職與撤權、B-4 M05 轉送及 M03 逐件重評均沿用 [#620 既有對照](#pr620-recheck) 的 QA 與原始碼 | 既有 Linux 畫面不沿用為本輪收據 |
+| #620 共用契約及撤權測試 | OPS G3 的兩種 recovery kind 保持相容。原 People 調職、授權撤回、錯租戶、偽造標頭及無 scope 檢查仍走原路由。正式身分與公司政策未設定 | 沒有更動 People、OPS、M03、收件外掛或 RBAC |
+| #620 驗收裁決 `88dd66c514e2424f80482ab4ac83dfe8` | ①② 的失敗、定位、變更邊界、正負回歸與相鄰版本見上節。S02.2 摘要加了既有服務欄，初跑 DOM 129 過 1 敗，嚴格逐欄預期漏了新欄。補驗缺值顯示「未提供」後 `ux5-review-confirmation.test.mjs` 9 過，沒有放寬整份比對 | 請 Antigravity 首輪一次列出所有問題及同類入口。舊簽核、CI 和驗收結果均不沿用 |
+| `operational_acceptance_sha` | 新候選同版獨審與必要 CI 通過後，依實際合併版重跑目錄、組裝、服務範圍與原件復原 | 待合併。候選、試合併及 #620 都不能填此鍵 |
+| `ux_v5_acceptance_report` | 同一合併版 Windows 1440×900 繁中，含權限拒絕、未知查原筆、終止服務排除、隔離阻擋、v3 恢復及兩輪修字。保存原圖、命令、SHA 和結果，連結至新 PR | 待合併及 Windows。VM 不執行瀏覽器、PG 或伺服器。Linux 與 JSDOM 分開記錄 |
+
+沿用 `database/proposals/ux-v5/catalog/catalog-persistence.sql` 的 `description_revision`、`received_no`、`review_no` 與
+`details`。PostgreSQL 讀取依原收件與逐案審查順序重建，依 `tenant_id` 與 `external_portfolio_id` 分組。
+無 schema、事件、RBAC、fixture、migration、歷史資料回填或外部專案更動。沿用 `source_change` 的四個欄位
+與 `service_restriction` 既有列舉。佈署回復只涉及應用版本。未連真實 Pantheon、LegendFlow、Agora／Servant，
+正式授權、時間門檻、排程、獨立消費者及跨程序去重仍依前節界線。
+
+Windows 取證時在已安裝依賴及 Chrome 的授權環境執行。以實際合併 SHA 分目錄保留原件，與 CI 的 Linux 結果區分。
+
+```powershell
+$sha = git rev-parse HEAD
+$env:CATALOG_SCREENSHOTS = Join-Path $env:TEMP "UX5-CATALOG"
+$target = Join-Path $env:CATALOG_SCREENSHOTS $sha
+New-Item -ItemType Directory -Force -Path $target | Out-Null
+npm run build --prefix apps/admin
+if ($LASTEXITCODE -ne 0) { throw "Admin build failed" }
+node --test --test-reporter=tap apps/admin/tests/catalog-layout.test.mjs | Tee-Object -FilePath (Join-Path $target "catalog.tap")
+if ($LASTEXITCODE -ne 0) { throw "Catalog screen test failed" }
+Get-ChildItem -File $target | Get-FileHash -Algorithm SHA256
+```
