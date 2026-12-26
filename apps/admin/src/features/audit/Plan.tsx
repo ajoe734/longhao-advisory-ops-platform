@@ -4,6 +4,7 @@ import {
   type FindingExtensions, type Plan, type PopulationBasis, type Sample, type Snapshot,
   accessRequestStates, findingStates, kinds, missingEvidenceStatuses, outcomes, planStates, severities, sources, units,
 } from "./api";
+import type { AuditEventRow, Page } from "../finance_control/types";
 import { SourceSelection } from "./SourceSelection";
 import { FindingDeadline } from "./FindingDeadline";
 import { FindingExtension } from "./FindingExtension";
@@ -54,10 +55,59 @@ function readScopes(form: FormData) {
   }));
 }
 
-function ScopeEditor({ initial = [] }: { initial?: Plan["scopes"] }) {
+function SubjectPicker({ api, scope }: { api: AuditApi; scope: number }) {
+  const [page, setPage] = useState<Page<AuditEventRow>>();
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function load(next = false) {
+    setLoading(true);
+    setFailed(false);
+    const params = new URLSearchParams({ limit: "50" });
+    if (next && page?.next_cursor) {
+      params.set("cursor", page.next_cursor);
+      params.set("as_of", page.as_of);
+    }
+    try {
+      setPage(await api.get<Page<AuditEventRow>>(`/events?${params}`));
+    } catch {
+      setPage(undefined);
+      setFailed(true);
+    } finally {
+      setLoading(false);
+    }
+  }
+  // M14 substitutes the event ID for a masked target. It cannot identify a subject.
+  const rows = page?.items.filter(row => row.action !== "restricted" && row.classification !== "aml_restricted"
+    && row.aggregate_id && Object.hasOwn(sources, row.aggregate_type)) ?? [];
+  return <div>
+    <button type="button" disabled={loading} onClick={() => load()}>查詢授權來源</button>
+    {loading && <span role="status">查詢中…</span>}
+    {failed && <span role="alert">無法取得來源，請確認權限後重試。</span>}
+    {page && !loading && <>
+      <p>依可見事件帶入主體，請核對期間。完整母體於核定後查驗。</p>
+      {rows.length ? <select aria-label="選取授權來源" value="" onChange={event => {
+        const row = rows.find(item => item.id === event.currentTarget.value);
+        const fields = event.currentTarget.form?.elements;
+        if (fields && row?.aggregate_id) {
+          (fields.namedItem(`type-${scope}`) as HTMLSelectElement).value = row.aggregate_type;
+          (fields.namedItem(`id-${scope}`) as HTMLInputElement).value = row.aggregate_id;
+        }
+      }}>
+        <option value="">選取授權來源</option>
+        {rows.map(row => <option key={row.id} value={row.id}>
+          {sources[row.aggregate_type as keyof typeof sources]} · {row.action} · {row.occurred_at} · {row.aggregate_id}
+        </option>)}
+      </select> : <span>本頁無可選主體。</span>}
+      {page.next_cursor && <button type="button" onClick={() => load(true)}>下一頁來源</button>}
+    </>}
+  </div>;
+}
+
+function ScopeEditor({ api, initial = [] }: { api: AuditApi; initial?: Plan["scopes"] }) {
   const [scopes, setScopes] = useState(() => initial.length ? initial.map((_, i) => i + 1) : [1]);
   return <>
     {scopes.map((scope) => <div className="audit-scope-row" key={scope}>
+      <SubjectPicker api={api} scope={scope} />
       <Choice name={`type-${scope}`} label="來源主體類型" options={sources} defaultValue={initial[scope - 1]?.aggregate_type} />
       <Input name={`id-${scope}`} label="來源主體 UUID" max={36} defaultValue={initial[scope - 1]?.aggregate_id} />
       {scopes.length > 1 && <button type="button" onClick={() => setScopes((current) => current.filter((item) => item !== scope))}>移除此主體</button>}
@@ -66,13 +116,13 @@ function ScopeEditor({ initial = [] }: { initial?: Plan["scopes"] }) {
   </>;
 }
 
-function PlanScopeFields({ plan, reviewers }: { plan: Plan; reviewers: DirectoryActor[] }) {
+function PlanScopeFields({ api, plan, reviewers }: { api: AuditApi; plan: Plan; reviewers: DirectoryActor[] }) {
   return <>
     <Input name="period_start" label="來源期間起日（UTC，含）" type="date" defaultValue={plan.period_start} />
     <Input name="period_end" label="來源期間迄日（UTC，不含）" type="date" defaultValue={plan.period_end} />
     <Choice name="reviewer" label="獨立內稽複查員" defaultValue={plan.reviewer_id}
       options={{ [plan.reviewer_id]: plan.reviewer_id, ...Object.fromEntries(reviewers.map((row) => [row.id, row.label])) }} />
-    <ScopeEditor initial={plan.scopes} />
+    <ScopeEditor api={api} initial={plan.scopes} />
     <PlanningFields plan={plan} />
   </>;
 }
@@ -97,7 +147,7 @@ export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: 
     <Input name="period_start" label="來源期間起日（UTC，含）" type="date" />
     <Input name="period_end" label="來源期間迄日（UTC，不含）" type="date" />
     <Choice name="reviewer" label="獨立內稽複查員" options={Object.fromEntries(reviewers.map((row) => [row.id, row.label]))} />
-    <ScopeEditor />
+    <ScopeEditor api={api} />
     <PlanningFields />
     <Input name="supersedes_plan_id" label="關聯原計畫 UUID（變更／緊急版選填）" max={36} required={false} />
     <Note name="resource_impact" label="範圍與資源影響（變更／緊急版必填）" required={false} />
@@ -470,7 +520,7 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
         <Choice name="kind" label="計畫類型" options={kinds} defaultValue={plan.kind} />
         <Input name="title" label="計畫名稱" defaultValue={plan.title} />
         <Note name="objective" label="查核目的" defaultValue={plan.objective} />
-        <PlanScopeFields key={plan.version} plan={plan} reviewers={reviewers} />
+        <PlanScopeFields api={api} key={plan.version} plan={plan} reviewers={reviewers} />
       </Action>}
       {can("sample_audit_evidence") && <>
         <SourceSelection key={plan.version} api={api} base={base} plan={plan} onSave={saveMatchingPlan} />
@@ -494,7 +544,7 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
           if (nextObjective) payload.objective = nextObjective;
           return api.post<Plan>(`${base}/amendments`, payload, intent, plan.version);
         }}>
-        <PlanScopeFields key={plan.version} plan={plan} reviewers={reviewers} />
+        <PlanScopeFields api={api} key={plan.version} plan={plan} reviewers={reviewers} />
         <Input name="title" label="新版本名稱（選填）" required={false} />
         <Note name="objective" label="新範圍或緊急查核目的（選填）" required={false} />
         <Note name="resource_impact" label="範圍與資源影響" />

@@ -521,3 +521,44 @@ test("S20.3 separates board dispatch from receipt and binds the report digest", 
       channel: "board", reference: "收件單", asset_id: id(16) });
   } finally { await view.unmount(); }
 });
+
+test("S20.1 selects an authorized subject without copying a UUID and excludes masked event targets", async () => {
+  const { NewPlan } = require(join(outDir, "plan.cjs"));
+  const calls = [];
+  let submitted;
+  const api = new AuditApi(async (path, init) => {
+    if (init.method === "POST") {
+      submitted = JSON.parse(init.body);
+      return jsonResponse(makePlan(), 201);
+    }
+    calls.push(path);
+    if (calls.length === 1) return jsonResponse({ code: "FORBIDDEN" }, 403);
+    if (calls.length === 2) return jsonResponse({
+      items: [{ ...sample.source, action: "restricted", aggregate_id: id(10), classification: "aml_restricted" },
+        { ...sample.source, aggregate_type: "audit_event" }],
+      next_cursor: id(10), as_of: time,
+    });
+    return jsonResponse({ items: [sample.source], next_cursor: null, as_of: time });
+  });
+  const view = await mount(createElement(NewPlan, { api, reviewers: [{ id: id(3), label: "複查員" }], onSave() {} }));
+  try {
+    const load = () => click(findButton(view.container, "查詢授權來源"));
+    assert.ok(findButton(view.container, "查詢授權來源"));
+    await load();
+    assert.ok(view.container.querySelector('[role="alert"]'));
+    await load();
+    assert.doesNotMatch(view.text(), /restricted|audit_event/);
+    assert.ok(!view.text().includes(id(10)));
+    await click(findButton(view.container, "下一頁來源"));
+    assert.equal(calls[2], "/api/v1/audit/events?limit=50&cursor=" + id(10) + "&as_of=" + encodeURIComponent(time));
+    const choice = view.container.querySelector('select[aria-label="選取授權來源"]');
+    assert.equal(choice.options.length, 2);
+    choice.selectedIndex = 1;
+    await act(async () => choice.dispatchEvent(new window.Event("change", { bubbles: true })));
+    const form = view.container.querySelector("form");
+    for (const [key, value] of Object.entries({ ...planning, title: "合成", objective: "查核",
+      period_start: "2028-01-01", period_end: "2028-04-01" })) form.elements.namedItem(key).value = value;
+    await click(findButton(view.container, "建立計畫並送核定"));
+    assert.deepEqual(submitted.scopes, makePlan().scopes);
+  } finally { await view.unmount(); }
+});
