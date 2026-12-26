@@ -11,17 +11,17 @@ from starlette.concurrency import run_in_threadpool
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Command, PlatformError, Principal, Request as PlatformRequest
 
+from .channel import SyntheticChannel
 from .repository import ComplianceConfig
 from .service import (
-    ALL_COMMANDS, COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, POLICY, POLICY_COMMANDS,
-    POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USAGE_COMMANDS, USE, ComplianceService, command_payload,
-    response_status,
+    ACTIVATE, ALL_COMMANDS, COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, POLICY, POLICY_COMMANDS,
+    POLICY_DECIDE, POLICY_READERS, PROPOSE, READERS, REVISE, SUBMIT, SUPPLEMENT, USAGE_COMMANDS, USE,
+    ComplianceService, command_payload, response_status,
 )
-from .usage_review import CLOSE, RECHECK, TAKEDOWN
+from .usage_review import CHECK, CLOSE, CONFIRM, ESCALATE, FILE, RECHECK, TAKEDOWN, VERIFY
 
 _MATERIAL_NAMESPACE = UUID("3243ebd8-dc8b-4f27-a792-0326e2dafcb3")
 _ETAG = re.compile(r'^"([1-9][0-9]{0,17})"$')
-_ROLES = {**ALL_COMMANDS, **USAGE_COMMANDS}
 _LOOKUP_FIELDS = {"operation", "aggregate_id", "expected_version", "idempotency_key", "payload"}
 
 
@@ -78,10 +78,13 @@ def register(runtime) -> None:
     router = APIRouter(prefix="/compliance", tags=["M14"])
     service = None
     if runtime.config.synthetic_providers or isinstance(runtime.config, ComplianceConfig):
-        evidence = SyntheticEvidencePort(existing_world(runtime)) if runtime.config.synthetic_providers else None
-        # Only the host's composition supplies this source. Without one, uses stay unverified.
-        service = ComplianceService(
-            runtime, evidence, usage_source=getattr(runtime, "compliance_usage_source", None))
+        world = existing_world(runtime)
+        evidence = SyntheticEvidencePort(world) if runtime.config.synthetic_providers else None
+        # Only the host's composition supplies this source, never a request. The synthetic
+        # channel knows nothing until it is told, so uses stay unverified by default.
+        if runtime.compliance_usage_source is None and world is not None:
+            runtime.compliance_usage_source = SyntheticChannel(UUID(world.tenant_id))
+        service = ComplianceService(runtime, evidence, usage_source=runtime.compliance_usage_source)
 
     def principal(request: Request, roles=READERS, *, actor_type="human"):
         actor = runtime.authenticator.authenticate(
@@ -96,7 +99,7 @@ def register(runtime) -> None:
 
     async def mutate(request, name, *, material_id=None):
         is_policy = name in POLICY_COMMANDS
-        actor = principal(request, _ROLES[name])
+        actor = principal(request, ALL_COMMANDS[name])
         if not runtime.config.synthetic_providers:
             raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
         key = request.headers.get("idempotency-key", "")
@@ -113,7 +116,7 @@ def register(runtime) -> None:
         cmd = Command(f"m14.{name}", POLICY if is_policy else MATERIAL, aggregate_id, expected, key,
                       body, UUID(request.state.correlation_id))
         result = await run_in_threadpool(service.execute, cmd, actor)
-        # The published material has no field for a review, so each keeps its own projection.
+        # The published material has no field for a review, so each has its own projection.
         material = dict(result.response)
         review = material.pop("usage_review", None)
         return _response(review if name in USAGE_COMMANDS else material, response_status(cmd.name), result.replayed)
@@ -189,9 +192,29 @@ def register(runtime) -> None:
     async def close_usage_deviation(request: Request, material_id: UUID):
         return await mutate(request, CLOSE, material_id=material_id)
 
+    @router.post("/materials/{material_id}/usage-review/takedown-verifications", operation_id=VERIFY)
+    async def verify_usage_takedown(request: Request, material_id: UUID):
+        return await mutate(request, VERIFY, material_id=material_id)
+
+    @router.post("/materials/{material_id}/usage-review/escalations", operation_id=ESCALATE)
+    async def escalate_usage_case(request: Request, material_id: UUID):
+        return await mutate(request, ESCALATE, material_id=material_id)
+
+    @router.post("/materials/{material_id}/usage-review/filings", operation_id=FILE)
+    async def record_usage_filing(request: Request, material_id: UUID):
+        return await mutate(request, FILE, material_id=material_id)
+
+    @router.post("/materials/{material_id}/usage-review/use-checks", operation_id=CHECK)
+    async def recheck_material_use(request: Request, material_id: UUID):
+        return await mutate(request, CHECK, material_id=material_id)
+
+    @router.post("/materials/{material_id}/usage-review/confirmations", operation_id=CONFIRM)
+    async def confirm_material_use(request: Request, material_id: UUID):
+        return await mutate(request, CONFIRM, material_id=material_id)
+
     @router.get("/policies", operation_id="get_compliance_policies")
     def get_policies(request: Request):
-        actor = principal(request)
+        actor = principal(request, POLICY_READERS)
         return _read_response(service.policies(actor), actor)
 
     @router.post("/policies/versions", status_code=201, operation_id=PROPOSE)
@@ -201,6 +224,14 @@ def register(runtime) -> None:
     @router.post("/policies/decisions", operation_id=POLICY_DECIDE)
     async def decide_policy(request: Request):
         return await mutate(request, POLICY_DECIDE)
+
+    @router.post("/policies/supplements", operation_id=SUPPLEMENT)
+    async def supplement_policy(request: Request):
+        return await mutate(request, SUPPLEMENT)
+
+    @router.post("/policies/activations", operation_id=ACTIVATE)
+    async def activate_policy(request: Request):
+        return await mutate(request, ACTIVATE)
 
     @router.get("/service-gates", operation_id="get_compliance_service_gates")
     def get_service_gates(request: Request):

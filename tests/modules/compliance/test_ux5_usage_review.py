@@ -14,11 +14,10 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID as TENANT
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Command, PlatformError, Principal
-from modules.compliance import policy
 from modules.compliance.http import SyntheticEvidencePort
 from modules.compliance.service import CREATE, DECIDE, MATERIAL, REVISE, SUBMIT, USE, ComplianceService
 from modules.compliance.usage_review import (
-    CLOSE, RECHECK, TAKEDOWN, Publication, TakedownReceipt, UsageReadback,
+    CLOSE, FILE, RECHECK, TAKEDOWN, Publication, TakedownReceipt, UsageReadback,
 )
 from qa.test_ux_v4_compliance import checked, problem, read, schemas, use as http_use, write
 from tests.modules.compliance.test_ux5_postgres_recovery import cluster, config, counts, engine, server
@@ -140,6 +139,11 @@ class Desk:
         body = {"case_id": case(view)["id"], "reason": "合成複驗結論", "evidence_asset_id": self.asset()}
         return self.run(CLOSE, view, body, actor, **kwargs)
 
+    def ruled(self, view, actor=REVIEWER):
+        """Whether a filing is due is a person's recorded judgement. No company rule exists yet."""
+        return self.run(FILE, view, {"subject_id": case(view)["id"], "requirement": "not_required",
+                                     "basis": "合成申報判斷", "receipt_asset_id": None}, actor).response
+
     def usage(self, view, actor=AUDITOR):
         return self.service.material_usage(actor, UUID(view["id"]))
 
@@ -147,6 +151,11 @@ class Desk:
 def page(channel="website", placement="home-banner", audience="prospects", purpose="advertisement",
          content=APPROVED, age=timedelta()):
     return Publication(channel, placement, audience, purpose, content, datetime.now(timezone.utc) - age)
+
+
+def facts(review):
+    """The offered actions depend on the reader. Everything else is the same for all of them."""
+    return {key: value for key, value in review.items() if key != "allowed_actions"}
 
 
 def case(view):
@@ -192,11 +201,11 @@ def test_rewritten_content_with_the_approved_digest_is_not_a_qualified_use(desk)
     assert opened["observations"][0]["content"] == REWRITTEN
     assert opened["observations"][0]["differences"] == ["content"]
     assert opened["approval"]["decision"] == view["versions"][0]["decisions"][0]
-    assert desk.usage(result) == review
-    # The fact is audited. No event reports it as a use.
+    assert facts(desk.usage(result)) == facts(review) and desk.usage(result)["allowed_actions"] == []
+    # The fact is audited. Its own event never reports it as a use.
     assert desk.store.audits()[-1].redacted_changes == {"usage_deviation": "changed"}
     assert [event.payload["action"] for event in desk.store.outbox() if event.aggregate_id == UUID(view["id"])] == [
-        "create", "submit", "approve"]
+        "create", "submit", "approve", "deviation_opened"]
 
 
 @pytest.mark.parametrize("field,value", [("channel", "social"), ("audience", "public"), ("purpose", "event")])
@@ -305,7 +314,8 @@ def test_each_channel_is_tracked_and_blocks_new_use_until_closed(desk):
     view = {**view, "usage_review": desk.usage(view)}
     desk.source.results["synthetic-mail"] = stopped()
     view = desk.recheck(view, targets["email"]).response
-    view = desk.close(view).response
+    refused("COMPLIANCE_FILING_INCOMPLETE", 409, desk.close, view)
+    view = desk.close(desk.ruled(view)).response
     assert case(view)["state"] == "closed" and not view["usage_review"]["new_use_blocked"]
     assert USE in desk.service.material(MAKER, UUID(view["id"]))["allowed_actions"]
     assert len(desk.run(USE, view, desk.use_body(view), RECORDER).response["uses"]) == 1
@@ -366,6 +376,7 @@ def test_reviewer_must_be_independent_of_maker_recorder_and_executors(desk):
         denial = desk.store.audits()[-1]
         assert (denial.actor_id, denial.outcome) == (actor.actor_id, "denied")
     assert case({"usage_review": desk.usage(view)})["state"] == "open"
+    view = desk.ruled(view)
     body = {"case_id": case(view)["id"], "reason": "合成複驗結論",
             "evidence_asset_id": case(view)["use"]["evidence"]["asset_id"]}
     refused("COMPLIANCE_REVIEW_EVIDENCE_REUSED", 409, desk.run, CLOSE, view, body, REVIEWER)
@@ -398,7 +409,7 @@ def test_withdrawal_and_new_approval_leave_history_unchanged(desk):
     [target] = case(view)["targets"]
     view = desk.takedown(view, target).response
     desk.source.results["home-banner"] = stopped()
-    view = desk.close(desk.recheck(view, target).response).response
+    view = desk.close(desk.ruled(desk.recheck(view, target).response)).response
     for key in ("id", "use", "approval", "observations", "opened_at"):
         assert case(view)[key] == case(before)[key]
     assert view["metrics_by_source"] == before["metrics_by_source"]
@@ -420,7 +431,7 @@ def test_replay_versions_and_tenants_for_every_command(desk):
         rows = desk.store.audits(), desk.store.outbox()
         again = desk.run(name, view, body, actor, key=key)
         assert again.replayed and replace(again, replayed=False) == first
-        changed = {**body, "placement_ref": "changed"} if name == USE else {**body, "case_id": str(uuid4())}
+        changed = {**body, {USE: "placement_ref", FILE: "basis"}.get(name, "case_id"): str(uuid4())}
         refused("IDEMPOTENCY_PAYLOAD_CONFLICT", 409, desk.run, name, view, changed, actor, key=key)
         assert (len(desk.source.reads), len(desk.source.lookups)) == calls
         assert (desk.store.audits(), desk.store.outbox()) == rows
@@ -434,6 +445,8 @@ def test_replay_versions_and_tenants_for_every_command(desk):
     refused("COMPLIANCE_INVALID_REQUEST", 422, desk.run, TAKEDOWN, view, ids(view, target), EXECUTOR)
     view = step(TAKEDOWN, view, {**ids(view, target), "reason": "合成止用原因"}, EXECUTOR)
     view = step(RECHECK, view, ids(view, target), EXECUTOR)
+    view = step(FILE, view, {"subject_id": case(view)["id"], "requirement": "not_required",
+                             "basis": "合成申報判斷", "receipt_asset_id": None}, REVIEWER)
     view = step(CLOSE, view, {"case_id": case(view)["id"], "reason": "合成複驗結論",
                               "evidence_asset_id": desk.asset()}, REVIEWER)
     refused("COMPLIANCE_MATERIAL_NOT_FOUND", 404, desk.usage, view, OUTSIDER)
@@ -461,48 +474,19 @@ def test_mounted_http_keeps_the_published_contract_and_honours_the_block(desk, s
         assert lookup.json() == {"kind": "unknown"}
 
 
-def refuses_review_storage(service, view, actor):
-    body = {"case_id": str(uuid4()), "target_id": str(uuid4()), "reason": "合成原因",
-            "evidence_asset_id": str(uuid4())}
-    for name, fields in ((TAKEDOWN, ("case_id", "target_id", "reason")), (RECHECK, ("case_id", "target_id")),
-                         (CLOSE, ("case_id", "reason", "evidence_asset_id"))):
-        command = Command(f"m14.{name}", MATERIAL, UUID(view["id"]), view["version"], str(uuid4()),
-                          {field: body[field] for field in fields})
-        refused("COMPLIANCE_USAGE_REVIEW_PERSISTENCE_UNAVAILABLE", 503, service.execute, command, actor)
-
-
-def test_postgres_mode_refuses_reviews_before_connecting(desk, tmp_path, monkeypatch):
-    view = desk.approved()
-    state = desk.store.aggregate(TENANT, MATERIAL, UUID(view["id"])).state
-    durable = Desk(config(tmp_path))
-    refuses_review_storage(durable.service, view, REVIEWER)
-    # Only the policy read is replaced here. The hosted case below uses the real transaction.
-    monkeypatch.setattr(durable.service, "_policy", lambda actor: policy.baseline())
-    for content in (REWRITTEN,):
-        durable.publish(view, page(content=content))
-        command = Command(f"m14.{USE}", MATERIAL, UUID(view["id"]), view["version"], str(uuid4()),
-                          durable.use_body(view))
-        refused("COMPLIANCE_USAGE_REVIEW_PERSISTENCE_UNAVAILABLE", 503,
-                durable.service._use, copy.deepcopy(state), command, RECORDER)
-
-
-def test_postgres_refusal_leaves_no_rows_and_keeps_unverified_uses(cluster):
+def test_postgres_keeps_unverified_uses_and_deviations_with_the_published_events(cluster):
     root, db = cluster
     marketing, reviewer = (PERSONAS_BY_KEY[key].principal() for key in ("marketing", "compliance-reviewer"))
     desk = Desk(config(root), maker=marketing, reviewer=reviewer)
     view = desk.approved()
     saved = counts(db)
-    refuses_review_storage(desk.service, view, reviewer)
-    for content in (REWRITTEN,):
-        desk.publish(view, page(content=content))
-        refused("COMPLIANCE_USAGE_REVIEW_PERSISTENCE_UNAVAILABLE", 503,
-                desk.run, USE, view, desk.use_body(view), marketing)
-    assert counts(db) == saved
-    material = desk.service.material(marketing, UUID(view["id"]))
-    assert material["version"] == view["version"] and material["uses"] == []
     desk.publish(view)
     view = desk.run(USE, view, desk.use_body(view), marketing).response
     assert counts(db) == tuple(count + 1 for count in saved)
     review = desk.usage(view, marketing)
-    assert [use["content_status"] for use in review["uses"]] == ["content_unverified"]
-    assert review["deviations"] == []
+    assert [use["content_status"] for use in review["uses"]] == ["content_unverified"] and review["deviations"] == []
+    desk.publish(view, page(content=REWRITTEN))
+    view = desk.run(USE, view, desk.use_body(view), marketing).response
+    assert counts(db) == tuple(count + 2 for count in saved)
+    review = desk.usage(view, marketing)
+    assert review["new_use_blocked"] and case({"usage_review": review})["observations"][0]["content"] == REWRITTEN

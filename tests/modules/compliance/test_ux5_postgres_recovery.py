@@ -285,6 +285,7 @@ def _issue(client):
         proposal = dict(**selector, change_summary="合成條文更新", applicability="新訂閱", system_impact="追蹤舊約",
                         filing_note="合成申報", document_asset_id=asset(client, document, REVIEWER)["asset_id"],
                         training_asset_id=asset(client, "合成訓練", REVIEWER)["asset_id"],
+                        transition=dict(existing_contracts="合成過渡：舊約沿用原版。", in_flight_cases="合成過渡：依送件時版本。"),
                         filing_receipt_asset_id=asset(client, f"合成送件回執 {document} {board['version']}", REVIEWER)["asset_id"])
         board = commit("/policies/versions", PROPOSE, proposal, REVIEWER, board["version"])
         decision_body = {**selector, **target(versions(board, document)[-1]), "decision": "approve",

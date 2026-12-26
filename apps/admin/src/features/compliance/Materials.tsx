@@ -1,13 +1,17 @@
 import { useEffect, useState } from "react";
 import {
-  audiences, channels, ComplianceApi, denied, documents, purposes, retainsMaterialRevision, services, states, target,
-  type Material, type Queue, type Use, type Variant,
+  audiences, channels, claimKinds, ComplianceApi, denied, documents, findingCategories, performanceBases, periods, purposes,
+  retainsMaterialRevision, services, states, target,
+  type Activity, type Claim, type Decision, type Material, type Queue, type Use, type Variant,
 } from "./api";
 import { StatePanel } from "../../shell/states";
-import { ActionForm, Asset, Choices, DecisionRecord, Notes, Text, forgetAttempts, leaveMaterial, sameEvidence, useCommands, value, type Commands } from "./forms";
+import { SourceMetrics, Usage, money } from "./Usage";
+import {
+  ActionForm, Asset, Choices, DecisionRecord, Incomplete, Notes, Text, When, forgetAttempts, leaveMaterial, moment, sameEvidence, together, useCommands, value,
+  type Commands,
+} from "./forms";
 
-const money = (cents: number) => `NT$ ${(cents / 100).toLocaleString("zh-TW", { minimumFractionDigits: 2 })}`;
-const externalNotice = "外部通路撤下狀態未知。尚無撤下回執，請逐一核實各使用位置。";
+const externalNotice = "內部撤回不會停止通路。撤回後系統會為仍在線的使用位置開立止用案件，並逐通路記錄待撤、未知與已停止。";
 const active = (view: Material) => view.versions.find(row => row.revision === view.effective_revision);
 const materialState = (state: Variant["state"]) => state === "withdrawn" ? "內部核准已撤回" : states[state];
 
@@ -44,11 +48,15 @@ function UseEvidence({ use }: { use: Use }) {
 
 function WithdrawalImpact({ material, row }: { material: Material; row: Variant }) {
   const { uses, summary } = withdrawalScope(material, row);
+  const place = (use: Use) => JSON.stringify([use.channel, use.placement_ref]);
+  const listed = new Set(uses.map(place));
+  const elsewhere = new Set(material.uses.map(place).filter(key => !listed.has(key))).size;
   return <section aria-label="撤回影響">
     <h4>撤回影響 · {row.title} v{row.revision}</h4>
     <p>素材 <code>{material.id}</code> · 核准通路 {channels[row.channel]} · 版次 SHA-256 <code>{row.revision_sha256}</code></p>
     <p>撤回內部核准後，系統將阻擋此版新增使用，保留歷史使用紀錄與成本。</p>
     <p>{externalNotice}</p>
+    {elsewhere > 0 && <p>其他版次另有 {elsewhere} 個使用位置，未確認停止者也會列入同一案件。</p>}
     {uses.length === 0 ? <p>此版次與摘要尚無相符的使用紀錄。</p> : <>
       <p>{summary}</p>
       <ol>{uses.map(use => <li key={use.id}>
@@ -59,24 +67,93 @@ function WithdrawalImpact({ material, row }: { material: Material; row: Variant 
   </section>;
 }
 
+// One row per claim, so a review can name the exact one. Rows without a text are not sent.
+const claimRows = (row?: Variant) => Array.from({ length: Math.min(20, Math.max(6, (row?.claims?.length ?? 0) + 3)) }, (_, index) => index);
+function readClaims(data: FormData, rows: number[]): Claim[] {
+  return rows.flatMap(index => {
+    const field = (name: string) => value(data, `claim_${index}_${name}`);
+    if (!field("text") && (field("source") || field("basis") || field("as_of"))) throw new Incomplete(`宣稱 ${index + 1} 缺少宣稱文字`);
+    return field("text") ? [{
+      text: field("text"), kind: field("kind") as Claim["kind"], source_ref: field("source") || null,
+      performance_basis: (field("basis") || null) as Claim["performance_basis"], data_as_of: field("as_of") || null,
+    }] : [];
+  });
+}
+const sameClaim = (left: Claim | undefined, right: Claim) => !!left && left.text === right.text && left.kind === right.kind
+  && left.source_ref === right.source_ref && left.performance_basis === right.performance_basis && left.data_as_of === right.data_as_of;
+
+function ClaimFields({ row }: { row?: Variant }) {
+  return <details open={!!row?.claims?.length || undefined}><summary>宣稱、績效與研究來源（逐項填寫，留空不送出）</summary>
+    {claimRows(row).map(index => {
+      const claim = row?.claims?.[index];
+      const name = `claim_${index}`;
+      return <fieldset key={index}><legend>宣稱 {index + 1}</legend>
+        <Text name={`${name}_text`} label="宣稱文字" initial={claim?.text} maxLength={500} required={false} />
+        <Choices name={`${name}_kind`} label="類別" options={claimKinds} initial={claim?.kind} />
+        <Choices name={`${name}_basis`} label="績效基礎" options={{ "": "非績效宣稱", ...performanceBases }} initial={claim?.performance_basis ?? ""} />
+        <Text name={`${name}_source`} label="研究或績效來源識別碼" initial={claim?.source_ref ?? undefined} required={false} />
+        <label>資料時點<input name={`${name}_as_of`} type="date" defaultValue={claim?.data_as_of ?? undefined} /></label>
+      </fieldset>;
+    })}
+  </details>;
+}
+
+function ClaimList({ row, gaps }: { row: Variant; gaps: Material["claim_gaps"] }) {
+  const problems = { source_missing: "缺少可信來源", performance_basis_changed: "同一來源曾標為 pool 或模型績效，不能改列客戶實績" };
+  return <>
+    {row.claims?.length ? <ol>{row.claims.map((claim, index) => {
+      const gap = gaps?.find(item => item.claim_index === index);
+      return <li key={index}>{claim.text} · {claimKinds[claim.kind]}{claim.performance_basis && ` · ${performanceBases[claim.performance_basis]}`}
+        {" · "}來源 {claim.source_ref ?? "未提供"} · 資料時點 {claim.data_as_of ?? "未提供"}
+        {gap && <strong> · {problems[gap.code]}</strong>}</li>;
+    })}</ol> : <p>未逐項申報宣稱來源。</p>}
+    <p>揭露／警語：{row.disclosure ?? "未填寫"}</p>
+    <p>申請有效期：{row.valid_from ? `${row.valid_from} ～ ${row.valid_until}` : "未申報。公司尚未核定預設期限（TBD）。"}</p>
+  </>;
+}
+
+// Marks what a reviewer must look at again. Everything else in the two revisions is the same.
+function Changes({ row, previous }: { row: Variant; previous: Variant }) {
+  const terms = ({ purpose, audience, channel, service_scope, source_ref, claims, disclosure, valid_from, valid_until }: Variant) => ({
+    "用途、受眾或通路": [purpose, audience, channel, service_scope], 來源: [source_ref], 宣稱與績效來源: claims ?? [],
+    "揭露／警語": [disclosure], 有效期: [valid_from, valid_until],
+  });
+  const before = terms(previous);
+  const changed = Object.entries(terms(row)).filter(([name, value]) =>
+    JSON.stringify(value) !== JSON.stringify(before[name as keyof typeof before])).map(([name]) => name);
+  const old = previous.content.split("\n"), now = row.content.split("\n");
+  const added = now.filter(line => !old.includes(line));
+  if (row.content !== previous.content) changed.unshift("內容");
+  return <>
+    <p><strong>{changed.length ? `與前版不同：${changed.join("、")}` : "與前版內容及範圍相同"}</strong></p>
+    <pre>{old.map((line, index) => <span key={index}>{index > 0 && "\n"}{now.includes(line) ? line : <del>{line}</del>}</span>)}</pre>
+    {added.length > 0 && <><p>本版新增或改寫：</p><pre>{added.map((line, index) => <span key={index}>{index > 0 && "\n"}<ins>{line}</ins></span>)}</pre></>}
+  </>;
+}
+
 function Draft({ commands }: { commands: Commands<Material> }) {
   const { api, current: material } = commands;
   const row = material?.versions.at(-1);
   const label = material ? "建立補正版" : "建立素材草稿";
+  const rows = claimRows(row);
   return <ActionForm commands={commands} label={label} complete="已保存草稿。"
     draft={row && { action: "revise_compliance_material", row }}
     operation={material ? "revise_compliance_material" : "create_compliance_material"}
     subject={material ? `素材 ${material.id} 補正` : "新增素材"} describe={describe}
     path={material ? `/materials/${material.id}/versions` : "/materials"}
-    reapply={{ fields: ["title", "source_ref", "content"], allowed: next =>
+    reapply={{ fields: ["title", "source_ref", "content", "disclosure",
+      ...rows.flatMap(index => [`claim_${index}_text`, `claim_${index}_source`])], allowed: next =>
       !!row && sameRevision(next.versions.at(-1), row) && next.allowed_actions.includes("revise_compliance_material") }}
     prepare={async data => {
       const title = value(data, "title");
       const content = value(data, "content");
+      const claims = readClaims(data, rows);
       const asset = await api.evidence(title, content);
       const body = {
         title, content_asset_id: asset.asset_id, purpose: value(data, "purpose"), audience: value(data, "audience"),
         channel: value(data, "channel"), service_scope: value(data, "service_scope"), source_ref: value(data, "source_ref"),
+        claims: claims.length ? claims : undefined, disclosure: value(data, "disclosure") || undefined,
+        valid_from: moment(data, "valid_from"), valid_until: moment(data, "valid_until"),
       };
       return { body, verifyResult: (next, actor) => {
         const saved = next.versions[row?.revision ?? 0];
@@ -84,7 +161,9 @@ function Draft({ commands }: { commands: Commands<Material> }) {
           && saved === next.versions.at(-1) && saved.state === "draft" && (!actor || saved.created_by === actor)
           && saved.title === title && saved.content === content && sameEvidence(saved.content_evidence, asset)
           && saved.purpose === body.purpose && saved.audience === body.audience && saved.channel === body.channel
-          && saved.service_scope === body.service_scope && saved.source_ref === body.source_ref;
+          && saved.service_scope === body.service_scope && saved.source_ref === body.source_ref
+          && (saved.claims?.length ?? 0) === claims.length && claims.every((claim, index) => sameClaim(saved.claims?.[index], claim))
+          && saved.disclosure === body.disclosure && saved.valid_from === body.valid_from && saved.valid_until === body.valid_until;
       } };
   }}>
     <Text name="title" label="素材名稱" initial={row?.title} />
@@ -94,7 +173,80 @@ function Draft({ commands }: { commands: Commands<Material> }) {
     <Choices name="service_scope" label="服務範圍" options={services} initial={row?.service_scope} />
     <Text name="source_ref" label="活動／歸因來源識別碼" initial={row?.source_ref} />
     <Notes name="content" label="合成素材內容" initial={row?.content} maxLength={12000} />
+    <ClaimFields row={row} />
+    <Notes name="disclosure" label="揭露／警語（不能補救不實內容）" initial={row?.disclosure} required={false} />
+    <When name="valid_from" label="申請有效期開始" initial={row?.valid_from} required />
+    <When name="valid_until" label="申請有效期結束" initial={row?.valid_until} required />
+    <p>有效期由申請人填寫、法遵覆核。公司尚未核定預設期限（TBD）。</p>
   </ActionForm>;
+}
+
+function readFindings(data: FormData): NonNullable<Decision["findings"]> {
+  return [0, 1, 2].flatMap(index => {
+    const field = (name: string) => value(data, `finding_${index}_${name}`);
+    return together(`問題 ${index + 1} 的頁次與修正要求須一併填寫`, field("location"), field("comment")) ? [{
+      claim_index: field("claim") ? Number(field("claim")) : null, location: field("location"), comment: field("comment"),
+      category: field("category") as keyof typeof findingCategories,
+    }] : [];
+  });
+}
+
+function Review({ row, unready }: { row: Variant; unready: string }) {
+  return <>
+    {unready && <p role="alert">核准停用：{unready}</p>}
+    <Choices name="decision" label="覆核結果" options={unready ? { return: "退回補正" } : { return: "退回補正", approve: "核准合成使用" }} />
+    <details><summary>逐項退修問題（退回時至少一項）</summary>
+      {[0, 1, 2].map(index => <fieldset key={index}><legend>問題 {index + 1}</legend>
+        <Choices name={`finding_${index}_claim`} label="對應宣稱" options={{ "": "整份素材",
+          ...Object.fromEntries((row.claims ?? []).map((claim, at) => [String(at), `宣稱 ${at + 1}：${claim.text}`])) }} />
+        <Text name={`finding_${index}_location`} label="頁次或段落" required={false} />
+        <Choices name={`finding_${index}_category`} label="問題分類" options={findingCategories} />
+        <Text name={`finding_${index}_comment`} label="修正要求" maxLength={1000} required={false} />
+      </fieldset>)}
+    </details>
+    {!unready && <details><summary>送件／備查適用判斷（核准時填寫）</summary>
+      <Choices name="filing" label="此素材是否須送件" options={{ "": "尚未判斷", required: "需要，須連實際回執", not_required: "不需要" }} />
+      <Text name="filing_basis" label="判斷依據" maxLength={2000} required={false} />
+    </details>}
+  </>;
+}
+
+// Entered only for something that was held. Attendance alone authorizes no contact.
+function readActivity(data: FormData): Omit<Activity, "consent_evidence_asset_id"> | undefined {
+  const held_at = moment(data, "held_at"), ended_at = moment(data, "ended_at"), attendees = value(data, "attendees");
+  const consent_refs = [...new Set(value(data, "consent_refs").split(/\s+/).filter(Boolean))];
+  const people = [0, 1, 2].map(index => ["name", "ref", "until"].map(key => value(data, `speaker_${index}_${key}`)));
+  if (!together("活動開始與結束時間須一併填寫", held_at, ended_at)) {
+    if (attendees || consent_refs.length || value(data, "consent_evidence") || people.flat().some(Boolean)) {
+      throw new Incomplete("活動開始與結束時間須填寫");
+    }
+    return;
+  }
+  if (!attendees) throw new Incomplete("出席人數須填寫");
+  const speakers = people.flatMap(([name = "", qualification_ref = "", until], index) => {
+    const message = `講者 ${index + 1} 的姓名與資格識別碼須一併填寫`;
+    if (!together(message, name, qualification_ref)) {
+      if (until) throw new Incomplete(message);
+      return [];
+    }
+    return [{ name, qualification_ref, qualification_valid_until: until || null }];
+  });
+  if (!speakers.length) throw new Incomplete("至少須填寫一位講者");
+  return { held_at: held_at!, ended_at: ended_at!, attendees: Number(attendees), consent_refs, speakers };
+}
+
+function ActivityFields() {
+  return <details><summary>活動場次、講者與同意聯絡（活動使用時填寫）</summary>
+    <When name="held_at" label="活動開始" /><When name="ended_at" label="活動結束" />
+    <label>出席人數<input name="attendees" type="number" min="0" max="1000000000" step="1" /></label>
+    {[0, 1, 2].map(index => <fieldset key={index}><legend>講者 {index + 1}</legend>
+      <Text name={`speaker_${index}_name`} label="姓名" required={false} />
+      <Text name={`speaker_${index}_ref`} label="資格識別碼" required={false} />
+      <label>資格有效至<input name={`speaker_${index}_until`} type="date" /></label>
+    </fieldset>)}
+    <Notes name="consent_refs" label="明確同意聯絡的識別碼（每行一筆，出席不代表同意）" required={false} />
+    <Notes name="consent_evidence" label="合成同意證據（有同意者必填）" required={false} />
+  </details>;
 }
 
 function MaterialDetail({ commands, material, canCreate }: {
@@ -108,6 +260,9 @@ function MaterialDetail({ commands, material, canCreate }: {
   function decision(row: Variant, withdraw: boolean) {
     const label = withdraw ? "撤回核准版" : "提交覆核決定";
     const action = withdraw ? "withdraw_compliance_material" : "decide_compliance_material";
+    // The content must be on this page before anyone can approve it.
+    const unready = !row.content.trim() ? "內容未載入，請重新取得檔案。不能只憑標題核准。"
+      : material.claim_gaps?.length ? "仍有宣稱缺少可信來源，只能退回修訂。" : "";
     return <ActionForm commands={commands} label={label} draft={{ action, row }} path={base + "/decisions"} operation="decide_compliance_material"
       complete={withdraw ? `v${row.revision} 內部核准已撤回，已阻擋此版新增使用。` : "已保存法遵決定。"}
       subject={`素材 ${material.id} v${row.revision} ${withdraw ? "撤回內部核准" : "覆核"}`}
@@ -115,9 +270,16 @@ function MaterialDetail({ commands, material, canCreate }: {
       reapply={{ fields: ["reason"], allowed: next => next.allowed_actions.includes(action)
         && sameRevision(withdraw ? active(next) : next.versions.at(-1), row) }}
       prepare={async data => {
+        const decided = withdraw ? "withdraw" : value(data, "decision");
+        const findings = readFindings(data);
+        const requirement = value(data, "filing"), basis = value(data, "filing_basis");
+        const filing = together("送件判斷與判斷依據須一併填寫", requirement, basis) ? { requirement, basis } : undefined;
+        if (decided === "return" && !findings.length) throw new Incomplete("退回須至少指出一項具體問題");
+        if (findings.length && decided !== "return") throw new Incomplete("退修問題只能隨退回送出");
+        if (filing && decided !== "approve") throw new Incomplete("送件判斷只能隨核准送出");
         const evidence = await api.evidence(`素材 v${row.revision} 覆核`, value(data, "evidence"));
-        const body = { ...target(row), decision: withdraw ? "withdraw" : value(data, "decision"),
-          reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
+        const body = { ...target(row), decision: decided, reason: value(data, "reason"), evidence_asset_id: evidence.asset_id,
+          findings: findings.length ? findings : undefined, filing };
         return { body, verifyResult: (next, actor) => {
           const saved = next.versions[row.revision - 1];
           const record = saved?.decisions.at(-1);
@@ -127,18 +289,26 @@ function MaterialDetail({ commands, material, canCreate }: {
                 : saved.state === "returned")
             && saved.decisions.length === row.decisions.length + 1 && !!record?.actor_id
             && (!actor || record.actor_id === actor) && record.actor_id !== saved.created_by
-            && record.decision === body.decision && record.reason === body.reason && sameEvidence(record.evidence, evidence);
+            && record.decision === body.decision && record.reason === body.reason && sameEvidence(record.evidence, evidence)
+            && record.findings?.length === body.findings?.length && findings.every((item, index) => {
+              const saved = record.findings?.[index];
+              return saved?.comment === item.comment && saved.location === item.location && saved.category === item.category
+                && saved.claim_index === item.claim_index;
+            })
+            && record.filing?.requirement === body.filing?.requirement && record.filing?.basis === body.filing?.basis;
         } };
     }}>
       {withdraw ? <WithdrawalImpact material={material} row={row} /> :
-        <Choices name="decision" label="覆核結果" options={{ return: "退回補正", approve: "核准合成使用" }} />}
+        <Review row={row} unready={unready} />}
       <Notes name="reason" label={withdraw ? "撤回原因" : "核准依據或退修要求"} />
       <Notes name="evidence" label="合成覆核證據" />
     </ActionForm>;
   }
   return <section className="panel">
     <h3>{latest.title}</h3>
-    <p>最新版 v{latest.revision} · {materialState(latest.state)} · 目前可用版 {effective ? `v${effective.revision}` : "無"}</p>
+    <p>最新版 v{latest.revision} · {materialState(latest.state)} · 目前可用版 {effective ? `v${effective.revision}` : "無"}
+      {effective && material.approval_period && ` · ${periods[material.approval_period]}`}</p>
+    {effective && material.approval_period === "expired" && <p role="alert">核准有效期已過，不可用於新發布。請另立新版重新評估，舊核准不會沿用。</p>}
     {material.versions.slice().reverse().map((row) => {
       const previous = material.versions[row.revision - 2];
       return <details key={row.revision} open={row.revision === latest.revision || undefined}>
@@ -147,16 +317,20 @@ function MaterialDetail({ commands, material, canCreate }: {
       <p>建立 {row.created_at} · {row.created_by}{row.submitted_at && ` · 送審 ${row.submitted_at}`}{row.effective_at && ` · 生效 ${row.effective_at}`}</p>
       <p>版次 SHA-256 <code>{row.revision_sha256}</code></p>
       <pre>{row.content}</pre><p><Asset evidence={row.content_evidence} /></p>
+      <ClaimList row={row} gaps={row === latest ? material.claim_gaps : undefined} />
       {previous && <details>
         <summary>比較前版 v{previous.revision}</summary>
         <p>{previous.title} · {purposes[previous.purpose]}／{audiences[previous.audience]}／{channels[previous.channel]} · {services[previous.service_scope]} · 來源 {previous.source_ref}</p>
-        <pre>{previous.content}</pre>
+        <Changes row={row} previous={previous} />
+        <ClaimList row={previous} gaps={undefined} />
       </details>}
       {row.decisions.map((record, index) => <DecisionRecord decision={record} key={index} />)}
     </details>;
     })}
     {allowed("revise_compliance_material") && <details><summary>另立新版本</summary><Draft commands={commands} /></details>}
-    {allowed("submit_compliance_material") && <ActionForm commands={commands} label={`送審 v${latest.revision}`}
+    {allowed("submit_compliance_material") && !latest.valid_until &&
+      <p role="status">此版未填有效期，不能送審。請另立新版補上有效期間。</p>}
+    {allowed("submit_compliance_material") && !!latest.valid_until && <ActionForm commands={commands} label={`送審 v${latest.revision}`}
       operation="submit_compliance_material"
       subject={`素材 ${material.id} 送審`} describe={describe} path={base + "/submissions"} complete="已送交法遵。"
       prepare={async () => ({ body: target(latest), verifyResult: (next, actor) => {
@@ -168,7 +342,8 @@ function MaterialDetail({ commands, material, canCreate }: {
     {allowed("decide_compliance_material") && decision(latest, false)}
     {effective && allowed("withdraw_compliance_material") && decision(effective, true)}
     {effective && allowed("record_compliance_material_use") &&
-      <ActionForm commands={commands} label={`記錄 v${effective.revision} 合成使用`} complete="已保存使用回執。"
+      <ActionForm commands={commands} label={`記錄 v${effective.revision} 合成使用`} complete={saved => saved.uses.length > material.uses.length ? "已保存使用回執。"
+          : "通路實際內容與核准版不符。已保存為止用案件，不計入合格使用。"}
         draft={{ action: "record_compliance_material_use", row: effective }}
         operation="record_compliance_material_use"
         subject={`素材 ${material.id} v${effective.revision} 使用`} describe={describe} path={base + "/uses"}
@@ -176,18 +351,29 @@ function MaterialDetail({ commands, material, canCreate }: {
           next.allowed_actions.includes("record_compliance_material_use") && sameRevision(active(next), effective) }}
         prepare={async data => {
           const placement = value(data, "placement");
+          const held = readActivity(data);
+          const consent = held && value(data, "consent_evidence") ? await api.evidence("合成同意聯絡", value(data, "consent_evidence")) : null;
+          const activity = held && { ...held, consent_evidence_asset_id: consent?.asset_id ?? null };
           const evidence = await api.evidence(`素材使用：${placement}`, value(data, "evidence"));
           const body = { ...target(effective), purpose: effective.purpose, audience: effective.audience, channel: effective.channel,
             placement_ref: placement, evidence_asset_id: evidence.asset_id, cost_twd_cents: Number(value(data, "cost")),
-            opportunities: Number(value(data, "opportunities")), conversions: Number(value(data, "conversions")) };
+            opportunities: Number(value(data, "opportunities")), conversions: Number(value(data, "conversions")), activity };
           return { body, verifyResult: (next, actor) => {
             const use = next.uses.at(-1);
+            // The channel showed something else. The fact is kept in a case below instead.
+            if (next.uses.length === material.uses.length) {
+              return retainsMaterialRevision(active(next), effective) && next.uses.every((item, index) => item.id === material.uses[index]?.id)
+                && !next.allowed_actions.includes("record_compliance_material_use");
+            }
             return next.uses.length === material.uses.length + 1 && retainsMaterialRevision(active(next), effective)
               && !!use?.actor_id && (!actor || use.actor_id === actor) && use.mode === "synthetic"
               && sameRevision(use, effective) && use.purpose === body.purpose
               && use.audience === body.audience && use.channel === body.channel && use.source_ref === effective.source_ref
               && use.placement_ref === placement && sameEvidence(use.evidence, evidence) && use.cost_twd_cents === body.cost_twd_cents
-              && use.opportunities === body.opportunities && use.conversions === body.conversions;
+              && use.opportunities === body.opportunities && use.conversions === body.conversions
+              && use.activity?.held_at === activity?.held_at && use.activity?.ended_at === activity?.ended_at
+              && use.activity?.attendees === activity?.attendees && use.activity?.speakers.length === activity?.speakers.length
+              && use.activity?.consent_refs.length === activity?.consent_refs.length;
           } };
       }}>
         <p>{purposes[effective.purpose]}／{audiences[effective.audience]}／{channels[effective.channel]} · {effective.source_ref}</p>
@@ -196,19 +382,15 @@ function MaterialDetail({ commands, material, canCreate }: {
         <label>成本（新臺幣分）<input name="cost" type="number" min="0" max="1000000000" step="1" required /></label>
         <label>有效機會數<input name="opportunities" type="number" min="0" max="1000000000" step="1" required /></label>
         <label>轉換數<input name="conversions" type="number" min="0" max="1000000000" step="1" required /></label>
+        {(effective.channel === "event" || effective.purpose === "event") && <ActivityFields />}
       </ActionForm>}
     {canCreate && effective && effective.service_scope !== "existing_services" && !allowed("record_compliance_material_use") &&
       <p>此服務受制度覆核限制，請查閱制度版本。</p>}
     <h4>歷史使用、來源與成本（全部版本）</h4>
     {material.versions.filter(row => row.state === "withdrawn").map(row =>
-      <p key={row.revision}>v{row.revision} 內部核准已撤回。{externalNotice}</p>)}
+      <p key={row.revision}>v{row.revision} 內部核准已撤回。各通路是否停止，以「實際使用、活動證據與撤回」的逐通路結果為準。</p>)}
     {material.metrics_by_source.length === 0 && <p>尚無使用證據。</p>}
-    {material.metrics_by_source.map((metrics) => <dl key={metrics.source_ref}>
-      <dt>{metrics.source_ref}</dt>
-      <dd>{metrics.first_used_at} ～ {metrics.last_used_at} · {metrics.uses} 筆合成使用 · {money(metrics.cost_twd_cents)}</dd>
-      <dd>轉換 {metrics.conversions}／{metrics.opportunities} · {metrics.conversion_rate_bps === null ? "不可計算" : `${metrics.conversion_rate_bps / 100}%`}</dd>
-      <dd>每次轉換成本 {metrics.cost_per_conversion_twd_cents === null ? "不可計算" : money(metrics.cost_per_conversion_twd_cents)}</dd>
-    </dl>)}
+    <SourceMetrics rows={material.metrics_by_source} />
     {material.uses.slice().reverse().map((use) => <details key={use.id}>
       <summary>v{use.revision} · {use.placement_ref} · {use.used_at}</summary>
       <p>版次 <code>{use.revision_sha256}</code> · 轉換 {use.conversions}／{use.opportunities}</p>
@@ -221,10 +403,17 @@ function MaterialDetail({ commands, material, canCreate }: {
 function Selected({ api, id, canCreate, refresh, restrict }: {
   api: ComplianceApi; id: string; canCreate: boolean; refresh: () => void; restrict: () => void;
 }) {
-  const { commands, current, panel } = useCommands<Material>(api, `/materials/${id}`, {
+  const { commands, current, panel, reload } = useCommands<Material>(api, `/materials/${id}`, {
     onSaved: refresh, onDenied: restrict,
   });
-  return <>{panel}{current && <MaterialDetail key={current.version} commands={commands} material={current} canCreate={canCreate} />}</>;
+  return <>
+    {panel}{current && <MaterialDetail key={current.version} commands={commands} material={current} canCreate={canCreate} />}
+    <Usage api={api} material={{ id, version: current?.version }} restrict={restrict} changed={() => {
+      refresh();
+      // A material command still in flight settles against this new version by itself.
+      if (commands.attempt?.kind !== "pending") reload();
+    }} />
+  </>;
 }
 
 function CreateMaterial({ api, restrict, saved }: {
@@ -246,7 +435,7 @@ function CreateMaterial({ api, restrict, saved }: {
 type Summary = Queue["items"][number];
 type QueueView = {
   items: Array<Pick<Summary, "id" | "title" | "latest_revision"> & {
-    state: string; effective_revision?: Summary["effective_revision"];
+    state: string; effective_revision?: Summary["effective_revision"]; approval_period?: string | null;
   }>;
   next_cursor?: Queue["next_cursor"];
 };
@@ -267,11 +456,18 @@ function validQueue(value: unknown): value is QueueView {
     && nonBlank(row.state) && !Object.hasOwn(Object.prototype, row.state));
 }
 
+const filters = { all: "全部", draft: "草稿", submitted: "待審", returned: "退修", approved: "核准", expired: "到期", withdrawn: "撤回" };
+// A material can have a newer draft while an approved version is still in use, so it can be in both views.
+const inView = (row: QueueView["items"][number], view: string) => view === "all" || row.state === view
+  || (view === "approved" && !!row.effective_revision && row.approval_period !== "expired")
+  || (view === "expired" && !!row.effective_revision && row.approval_period === "expired");
+
 export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: boolean }) {
   const [queue, setQueue] = useState<QueueView>();
   const nextCursor = queue?.next_cursor;
   const [selected, setSelected] = useState<string>();
   const [cursor, setCursor] = useState<string | null>(null);
+  const [filter, setFilter] = useState("all");
   const [tick, setTick] = useState(0);
   const [reloadId, setReloadId] = useState(0);
   const [error, setError] = useState("");
@@ -321,14 +517,20 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
       {canCreate && queue && <CreateMaterial api={api} restrict={restrict}
         saved={next => { if (select(next.id)) setReloadId(n => n + 1); refresh(); }} />}
       {error ? <p role="alert">{error}</p> : !queue ? <p role="status">載入素材中…</p> :
-        queue.items.length === 0 ? <p>尚無素材。</p> : <ul>
-          {queue.items.map((row) => <li key={row.id}>
+        queue.items.length === 0 ? <p>尚無素材。</p> : <>
+          <label>本頁素材狀態<select value={filter} onChange={event => setFilter(event.target.value)}>
+            {Object.entries(filters).map(([key, name]) => <option key={key} value={key}>
+              {name}（{queue.items.filter(row => inView(row, key)).length}）</option>)}</select></label>
+          {!queue.items.some(row => inView(row, filter)) && <p role="status">本頁沒有此狀態的素材。{" "}
+            <button type="button" onClick={() => setFilter("all")}>清除篩選</button></p>}
+          <ul>{queue.items.filter(row => inView(row, filter)).map((row) => <li key={row.id}>
             <button type="button" aria-pressed={selected === row.id} onClick={() => select(row.id)}>
               {row.title} · v{row.latest_revision} · {knownState(row.state) ? materialState(row.state) : "未知狀態"}
               {row.effective_revision && ` · 可用 v${row.effective_revision}`}
+              {row.effective_revision && row.approval_period === "expired" && " · 已到期"}
             </button>
-          </li>)}
-        </ul>}
+          </li>)}</ul>
+        </>}
       {cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(null); }}>回第一頁</button>}
       {nextCursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(nextCursor); }}>下一頁</button>}
     </section>
