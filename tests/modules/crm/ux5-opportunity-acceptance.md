@@ -186,3 +186,34 @@ UC-11-E 的入口條件是「收到客戶主動詢問服務／費用／升級」
 - 畫面測試在 jsdom 執行，沒有版面。1440×900 的 Chromium 與 Edge 畫面須由 Windows 驗收環境補跑。
 - 持久化為提案 SQL，只通過語法檢查，沒有在 PostgreSQL 執行。
 - `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 待合併後以合併版取證。
+
+## PR #567 交接後的核對
+
+Codex2 在隔離分支合併 dev `63967ad1e6b3ffa1c912bcd569de1517384bf50f` 和 Claude2 原稿 `ff325063b730c2349d9a7e95f6314bf5075155fd`，合併點為 `0cd19abfa6836cc591b6c36a45df730e7887e77f`。變更清單以 `git diff --name-status 63967ad1...HEAD` 查詢。上方保留 Claude 對 `206f42d1` 的 F1–F5、N1–N3 觸發情境、修正位置及對應案例。
+
+| 觸發情境 | 原件與修改 | 重現及回歸 |
+|---|---|---|
+| UC-11-D/F 同約自助續期已付，仍列首期銷售工作 | SUBSCRIPTION §11.6。M10 `SyntheticSourceInputs.renewal` 按 M02 服務前期、同約、同服務及日期銜接查 `payments.period_ref`。原約 ID 也是此續期的接續契約 ID。未付修約不能當已付，也不代表授權自動續訂。 | 在 0cd19abf 加入 `test_ux5_paid_renewal.py`，支付下一期後 GET 仍回 open，退出 1。c5b9d6cd 連同流程測試 100 passed，退出 0。新期不會被自己的付款誤判為已有下期。 |
+| 延遲掃描重複計入已完成提醒 | `CrmService.sweep_worklists` 按原到期週期找既有待辦。逾期不新建，完成後不再增加版本或更新數。 | 71f3011d 加入 `test_d_step1_late_payment_closes_the_reminder_only_once`，第二次 updated 為 1，應為 0。dc113f16 重跑通過。 |
+| F-E04、歸屬 C-E03/F-E01 及 QA D1 的終止通知 | SUBSCRIPTION §10.6、§10.9、§10.11。dev 未含該 helper，從 ac262487 取回 `tests/modules/contracts_entitlements/termination.py` 原件到本卡 `tests/modules/crm/termination.py`，blob `13952a40b46308f0030ba5313bf70d39838bc014`。原件綁本人、契約、用途、時間、原因與退款旗標。 | 原 F-E04 預期登記即撤權，與 dev 的排程終止矛盾。見例外表的三個時間點。排程前讀取缺口及逐期授權操作仍待 M02。dev 僅檢查附件存在，本輪未驗未合併的 M02 內容驗證。 |
+| S11.1 行銷角色頁面尚在取資料即關閉測試程序 | `source-opportunity.test.mjs` 等可核對的空清單訊息與已排入的請求完成，保留所有權限斷言。 | 0cd19abf 首輪 Node 11 passed、1 failed，角色隔離案例出現 ERR_STREAM_WRITE_AFTER_END。 |
+
+### 重跑方式
+
+從 repo 根目錄執行。QA 與 ownership_pool 各自執行，避免後者的無限定名稱 `from conftest import` 誤載 QA fixtures。兩者合跑曾在收集時退出 2，不計產品結果。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+python3 -m pytest -q --tb=short tests/modules/{crm,ownership_pool,analytics}
+python3 -m pytest -q --tb=short qa/test_ux_v4_crm.py qa/test_ux_v5_opportunity.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
+python3 -m pytest -q --tb=short tests/modules/crm -k 'not test_opportunity_screens'
+node --test apps/admin/tests/source-opportunity.test.mjs
+python3 -m pytest -q --tb=short tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py -k 'gap_f_e04 or c_e03_refund or f_e01_an_active'
+python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py -k terminated_contract
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_contracts.py
+python3 -c "from pglast import parse_sql; print(len(parse_sql(open('database/proposals/ux-v5/opportunity/source-case-facts.sql').read())))"
+```
+
+- dc113f1645164ee181614930a4afaf605ca6a90a 的 CRM 非畫面 178 passed、1 deselected，立即終止 QA 1 passed、18 deselected。終止通知三項在 de0aca96 的測試內容上 3 passed、38 deselected。各退出 0。
+- 合併時只在 OpenAPI 與 schema-index 出現衝突。從合併後的 `api/build_contracts.py` 重新產生，兩父提交 schema 名稱與 operation ID 的聯集均無遺失。parity 與 validate 各退出 0，共 536 schemas、281 operations、74 events，正例 513、負例 533。pglast 解析 15 個敘述，退出 0。未套用 migration。
