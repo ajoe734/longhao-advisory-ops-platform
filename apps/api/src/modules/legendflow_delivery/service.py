@@ -47,6 +47,7 @@ from .ports import (
     ChannelSendPort,
     CommonReportGrant,
     EntitlementPort,
+    FakeChannelSendPort,
     HistoryAuthority,
     HistoryGrant,
     IntegrationKeyPort,
@@ -58,7 +59,7 @@ from .ports import (
     SendJournal,
     SendOutcome,
 )
-from .repository import PendingSend, Repository, Scope, StoreState
+from .repository import InMemoryRepository, PendingSend, Repository, Scope, StoreState
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -179,7 +180,9 @@ class LegendflowDeliveryService:
         self.report_access = report_access
         self.channel_proof = channel_proof
         self.channel_send = channel_send
-        self.send_journal = SendJournal()
+        # A synthetic platform has neither a persistent queue nor a persistent provider.
+        self.send_journal = SendJournal(synthetic=type(repository) is InMemoryRepository
+                                        and type(channel_send) is FakeChannelSendPort)
         self.integration_keys = integration_keys
         self._hmac_key = hmac_key
         self._clock = clock

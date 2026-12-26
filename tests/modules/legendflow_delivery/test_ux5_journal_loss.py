@@ -335,3 +335,53 @@ def test_shared_journal_distinguishes_two_tenant_dispatches(prepared, m09):
     for provider in (first, second):
         provider.send.assert_called_once()
         provider.lookup.assert_called_once_with("legendflow", first.send.call_args.args[2])
+
+
+@pytest.mark.parametrize("attempted", [True, False])
+def test_offline_cutover_keeps_old_keys_and_admits_new_work(prepared, m09, monkeypatch, attempted):
+    import sqlite3
+    from contextlib import closing
+    from uuid import uuid4
+
+    from modules.legendflow_delivery.domain import canonical_hash
+
+    service, port, worker, before, backup = prepared
+    original, = backup.deliveries.values()
+    if attempted:
+        assert worker.run_once("legacy", TENANT).accepted == 1
+    with closing(sqlite3.connect(service.send_journal.path)) as db, db:
+        db.execute("DROP TABLE provider_guard")
+        db.execute("DELETE FROM dispatch WHERE generation=-1")
+    service.send_journal = SendJournal()
+    assert service.send_journal.restrictions() == ("legacy_history",)
+    inventory = [[TENANT, original.id, original.provider_idempotency_key]]
+    digest = canonical_hash(inventory)
+    with pytest.raises(ValueError):
+        service.send_journal.cutover(inventory, digest)
+    monkeypatch.setenv("LONGHAO_DELIVERY_LOOKUP_ONLY", "1")
+    offline = SendJournal()
+    assert set(offline.restrictions()) == {"legacy_history", "lookup_only"}
+    with pytest.raises(ValueError):
+        offline.cutover(inventory, canonical_hash([]))
+    if attempted:
+        with pytest.raises(ValueError):
+            offline.cutover([], canonical_hash([]))
+    assert "legacy_history" in offline.restrictions()
+    offline.cutover(inventory, digest)
+    assert offline.restrictions() == ("lookup_only",)
+    monkeypatch.delenv("LONGHAO_DELIVERY_LOOKUP_ONLY")
+    service.send_journal = SendJournal()
+    assert not service.send_journal.restrictions()
+    service.repository.replace_for_test(backup)
+    worker.run_once("original", TENANT)
+    service.repository.replace_for_test(before)
+    dispatch(m09)
+    rebuilt, = service.repository.snapshot().deliveries.values()
+    assert rebuilt.id != original.id and rebuilt.provider_idempotency_key == original.provider_idempotency_key
+    worker.run_once("replay", TENANT)
+    assert port.lookup.call_count == 2 and port.send.call_count == int(attempted)
+    new = str(uuid4())
+    seed_publication(m09, publication_id=new, recipient_id=str(uuid4()), report_version_id=str(uuid4()))
+    dispatch(m09, new)
+    assert worker.run_once("fresh", TENANT).accepted == 1
+    assert port.send.call_count == int(attempted) + 1

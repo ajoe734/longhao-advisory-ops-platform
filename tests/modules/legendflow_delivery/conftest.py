@@ -27,6 +27,7 @@ from modules.legendflow_delivery.ports import (
     IntegrationKey,
     PublicationSnapshot,
     RecipientSnapshot,
+    SendJournal,
     VerifiedChannelProof,
 )
 from modules.legendflow_delivery.repository import InMemoryRepository
@@ -104,6 +105,8 @@ def m09():
         report_access=report_access, channel_proof=channel_proof, channel_send=channel_send,
         integration_keys=integration_keys, hmac_key=HMAC_KEY, clock=clock,
     )
+    # Recovery probes explicitly exercise the shared disk journal across processes.
+    service.send_journal = SendJournal()
     return {
         "service": service,
         "repository": repository,

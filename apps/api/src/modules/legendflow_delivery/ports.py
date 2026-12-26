@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from datetime import datetime
 from typing import Callable, Protocol
 
@@ -417,7 +418,9 @@ class SendJournal:
     entries while a backup containing the corresponding job can be restored.
     """
 
-    def __init__(self):
+    def __init__(self, *, synthetic: bool = False):
+        self._memory = sqlite3.connect(":memory:", check_same_thread=False) if synthetic else None
+        self._lock = Lock()
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         self.path = root / "longhao" / "delivery.sqlite3"
         # During a restore, a replay can materialise a new message ID for a
@@ -427,8 +430,10 @@ class SendJournal:
     @contextmanager
     def _transaction(self):
         try:
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with closing(sqlite3.connect(self.path)) as db, db:
+            if self._memory is None:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with self._lock, (nullcontext(self._memory) if self._memory is not None
+                              else closing(sqlite3.connect(self.path))) as db, db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
                 # Pre-guard hashes cannot be inverted to recover the provider key.
@@ -451,6 +456,46 @@ class SendJournal:
         # when the operator later switches off recovery mode.
         db.execute("INSERT INTO provider_guard VALUES (?, ?, 1) "
                    "ON CONFLICT(key_hash) DO UPDATE SET held=1", (provider, identity))
+
+    def restrictions(self) -> tuple[str, ...]:
+        """Local OPS diagnostic. Reading a legacy volume also persists quarantine."""
+        with self._transaction() as db:
+            reasons = tuple(row[0] for row in db.execute("SELECT reason FROM journal_policy ORDER BY reason"))
+        return reasons + (("lookup_only",) if self.lookup_only else ())
+
+    def cutover(self, inventory: list[list[str]], approved_digest: str) -> None:
+        """Offline only. OPS must attest complete history including unattempted work."""
+        if not self.lookup_only or self._memory is not None or not self.path.is_file():
+            raise ValueError("offline recovery on the original volume required")
+        if not isinstance(inventory, list) or canonical_hash(inventory) != approved_digest:
+            raise ValueError("inventory approval mismatch")
+        providers = {}
+        for row in inventory:
+            if not isinstance(row, list) or len(row) != 3 or not all(isinstance(v, str) and v.strip() for v in row):
+                raise ValueError("invalid legacy tenant, message or provider key")
+            tenant, message, key = row
+            providers[canonical_hash(row)] = canonical_hash([tenant, key])
+        with self._transaction() as db:
+            if db.execute("SELECT reason FROM journal_policy").fetchall() != [("legacy_history",)]:
+                raise ValueError("expected quarantined legacy volume")
+            if any(identity not in providers for identity, in db.execute(
+                    "SELECT identity FROM dispatch UNION SELECT identity FROM accepted")):
+                raise ValueError("unmapped journal history")
+            # A rebuilt ID must also be checked against the original reference.
+            references = {}
+            for identity, ref in db.execute("SELECT identity,reference_hash FROM accepted WHERE reference_hash IS NOT NULL"):
+                provider = providers[identity]
+                if references.setdefault(provider, ref) != ref:
+                    raise ValueError("conflicting legacy references")
+            for identity, provider in providers.items():
+                self._hold(db, provider, identity)
+            for provider, ref in references.items():
+                db.execute("INSERT INTO accepted SELECT first_identity, ? FROM provider_guard WHERE key_hash=? "
+                           "ON CONFLICT(identity) DO UPDATE SET reference_hash=excluded.reference_hash "
+                           "WHERE accepted.reference_hash IS NULL", (ref, provider))
+            db.execute("CREATE TABLE IF NOT EXISTS journal_cutover (inventory_digest TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO journal_cutover VALUES (?)", (approved_digest,))
+            db.execute("DELETE FROM journal_policy WHERE reason='legacy_history'")
 
     def _restricted(self, db) -> bool:
         return self.lookup_only or bool(db.execute("SELECT 1 FROM journal_policy").fetchone())
