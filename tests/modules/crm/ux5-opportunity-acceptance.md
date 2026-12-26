@@ -180,6 +180,7 @@ UC-11-E 的入口條件是「收到客戶主動詢問服務／費用／升級」
 ## 待核定與未驗項目
 
 - 需求次數、觀察窗口、冷卻期、成熟期、可接受的誤判比例都維持 TBD。合成設定標明不是公司政策，未核定的版本只能試算。
+- M18 續約率只把 `duplicate_open_opportunity` 認作重播。同週期結案後再收到事件時，該權益仍顯示「判定衝突，無法比較」，與 `206f42d1` 相同。決策現在直接帶原案編號，M18 可據此合併，修改位置是 `apps/api/src/modules/analytics/module_facts.py` 的 `_renewal_replay`，不在本卡範圍。
 - 固定報價送出後的 S13.2 工作頁由 `UX5-PRICING` 接續，本卡只記錄已提出。
 - 畫面測試在 jsdom 執行，沒有版面。1440×900 的 Chromium 與 Edge 畫面須由 Windows 驗收環境補跑。
 - 持久化為提案 SQL，只通過語法檢查，沒有在 PostgreSQL 執行。

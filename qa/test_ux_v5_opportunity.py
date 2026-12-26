@@ -200,7 +200,7 @@ def test_d_step1_a_period_with_an_answer_or_a_new_contract_opens_no_second_case(
     # An upgrade names the same predecessor, but it does not renew this service.
     follow_on(s, member, service_selections=[{"service_code": OFFERS["guided"].service_code}])
     row = one(s, contract, "S05", customer)
-    assert row["reason"] == "assigned" and row["renewal"]["successor_contract_id"] is None
+    assert row["reason"] == "assigned"
     done = closed(s, contract, row)
     successor = follow_on(s, member) if renewed else None
     at(s, ends - timedelta(days=30))
@@ -208,7 +208,7 @@ def test_d_step1_a_period_with_an_answer_or_a_new_contract_opens_no_second_case(
     again = one(s, contract, "S05", customer)
     assert again["reason"] == ("already_renewed" if renewed else "renewal_period_closed")
     assert (again["opportunity_id"], again["linked_opportunity_id"], again["waiting"]) == (None, row["opportunity_id"], False)
-    assert again["renewal"]["successor_contract_id"] == successor
+    assert (row["renewal"]["successor_contract_id"], again["renewal"]["successor_contract_id"]) == (None, successor)
     # Read by the same salesperson, the finished case is field for field what it was. Only its list of sources grew.
     case = contract("CrmSourceCase", opened(s, row)[2].body)
     assert case["opportunity"] == done.body["opportunity"] and case["contacts"] == done.body["contacts"]
@@ -238,12 +238,12 @@ def test_b_e03_only_a_new_question_reopens_the_goal_and_it_names_the_refused_cas
     signal, = native(s, source, customer)
     feed(s, monkeypatch, signal)
     first = one(s, contract, source, customer)
-    assert first["prior_opportunity"] is None
     closed(s, contract, first)
     now = datetime.now(timezone.utc)
     feed(s, monkeypatch, signal, replace(signal, id=str(uuid4()), occurred_at=now))
     old = one(s, contract, source, customer)
     assert old["demand"] == first["demand"] and old["reason"] == "need_already_answered"
+    assert first["prior_opportunity"] is None
     assert (old["opportunity_id"], old["linked_opportunity_id"]) == (None, first["opportunity_id"])
     at(s, now + timedelta(days=30))  # Long after any cooldown the answer is the same, and nothing waits.
     assert generate(s, source).body["decisions"] == []
