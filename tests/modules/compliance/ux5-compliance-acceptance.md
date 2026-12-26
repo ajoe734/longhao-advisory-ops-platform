@@ -2,7 +2,7 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-18、S18.1、S18.2 與 S18.3。對照基準是已合併的 UX4-COMPLIANCE 與 DEV-6 至 DEV-18。
 
-**尚未交審。** 本輪從 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f` 接回，保留原分支和[失敗的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394)。目前基線為 `origin/dev@63967ad1e6b3ffa1c912bcd569de1517384bf50f`。產品改動截至 `codex/ux5-compliance@166456a386efcbc499dc8c4620accd9800d5bd3c`。合成案件、跨程序持久化、瀏覽器畫面和正式來源分開驗證。
+**[#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 尚未交審。** 本輪從 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f` 接回，保留原分支和[失敗的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394)。共同基線為 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪產品改動截至 `codex/ux5-compliance@12b8de1ba9fc42cbbc4fdc7bd41f8c48152e9c10`。合成案件、跨程序持久化、瀏覽器畫面和正式來源分開驗證。
 
 從 `#/compliance` 進入「廣告與活動素材」、「制度版本」或「實際使用與撤回」。素材與實際使用兩個視圖共用選取的素材、原請求及未送出表單。實際使用視圖先列止用案件，可篩活動場次及核對結果。篩選只影響使用明細，未結案件仍可見。所有通路、檔案、身分與跨模組回執均為合成資料。
 
@@ -22,7 +22,7 @@
 | A 步驟 4 核准版本與範圍 | 需修改（G2） | 已符合 | 核准隨版本保存有效期與送件判斷 | S `an_expired_approval…`、`a_n01…` |
 | A-E01 來源不足 | 需修改（G1） | 已符合 | 退回指明第幾項宣稱。pool 或模型績效改標客戶實績時擋下 | S `a_pool_result…`、`a_e01…` |
 | A-E02 到期或通路改變 | 需修改（G2） | 已符合 | 到期後不能新增使用，舊核准不沿用 | S `an_expired_approval…`、`a_e02…` |
-| B 步驟 1 回存使用與活動 | 缺（G3） | 已符合 | 講者、資格、場次、出席與同意聯絡分開保存 | S `an_event_keeps…` |
+| B 步驟 1 回存使用與活動 | 缺（G3） | 已符合 | 講者、資格、場次、出席與同意聯絡分開保存。回應失真時查原鍵，核對同意原件 | S `an_event_keeps…`，U 第 10 例 |
 | B 步驟 2 核對內容與申報 | 需修改（G4、G11） | 已符合 | 比對通路實際內容，逐案記錄申報判斷與回執，由他人確認使用 | U 第 3、7 例，S `an_event_without…` |
 | B 步驟 3 逐通路撤回 | 缺（G5） | 已符合 | 撤回核准後列出每個仍在線的位置，分列待撤、未知、已停止 | S `withdrawing_lists…`、`each_channel_answers…`，U 第 1 例 |
 | B 步驟 4 歸集成本與同意 | 需修改（G3） | 已符合合成流程 | 同意者去重，出席不算商機。依使用編號和來源碼核對 UC-15 分攤，保留原登錄成本與轉換 | S `an_event_keeps…`、`activity_allocation…`，U 第 6 例 |
@@ -44,7 +44,7 @@
 | S18.1 已到期／撤回 | 需修改 | 封鎖新使用，保留重審與止用。S `an_expired_approval…`、U 第 1 例 |
 | S18.1 預覽失敗 | 缺 | 缺內文只允許退回，重新讀取原件後恢復核准。U 第 9 例 |
 | S18.2 使用相符 | 需修改 | 依通路內容、申報及獨立覆核判斷確認，活動與通路可篩選。U 第 3、6、7、8 例 |
-| S18.2 未核准改文／錯標績效 | 需修改 | 顯示改文與受眾差異，阻擋新使用。U 第 2 例，S `same_revision_cannot…` |
+| S18.2 未核准改文／錯標績效 | 需修改 | 顯示改文與受眾差異，阻擋新使用。清單保留核准版次，明細依伺服器操作權限標示可用性。U 第 2 例，S `same_revision_cannot…` |
 | S18.2 撤回未知 | 缺 | 逐位置查原要求，已停止與未知不可混用。U 第 1 例，S `stop_receipt_belongs…` |
 | S18.2 零使用／讀取故障 | 需修改 | 區分查無使用、篩選無結果與讀取故障。U 第 2、8 例 |
 | S18.3 設計中／待核定 | 需修改 | 列出適用理由、影響與責任人。U 第 5 例，S `a_change_that_does_not_apply…` |
@@ -89,6 +89,34 @@
 | `operational_acceptance_sha` | 依原卡合併後重驗 | 未登錄 | 須以實際 merge SHA 重跑 |
 | `ux_v5_acceptance_report` | 本文提供測試映射 | 未登錄 | 待同版驗收報告及 PR 證據 |
 
+## #621 續修與回歸
+
+前一版為 `fffecd6f07359afbcadc19900c6e2c2f67e04c2e`。[CI 51967339336](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51967339336) 共有五項成功、一項失敗。以下區分 PR 分支與 CI 測試合併版，兩者均未取得合併後驗收。
+
+| 觸發情境 | 程式與契約 | 重現及修正後結果 | 範圍與限制 |
+| --- | --- | --- | --- |
+| UX4 共用送審缺有效期間 | `qa/test_ux_v4_compliance.py:draft`、`tests/e2e/ux4_uat/windows/manual_scenarios.py:91–96`、`service._submit` | [測試合併版 0f69d163](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51967339336/job/160674022822) 有 31 過、11 個初始化錯誤、77 個子測試過。下方第一個 Python 命令在 `fffecd6f` 有 13 過、3 敗、1 個初始化錯誤、39 未選，退出 1。三個送審均回 409 `COMPLIANCE_APPROVAL_UNDECLARED` | [前輪隔離副本](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 只補一行起迄，UX4 UAT 與合規 QA 共 55 過、77 個子測試過，退出 0。仍待原卡納入該檔。原檔與產品拒絕條件均保留 |
+| 通路改文後清單和明細仍稱可用，空統計誤稱無證據 | U 第 2 例，`Materials.tsx` 的 `queueApproval`、`approvalSummary`、`MaterialDetail`。以 `ComplianceService.material_view` 的 `allowed_actions` 和核准期間為準 | 在 `fffecd6f` 套用新斷言，看到「可用 v1」「目前可用版 v1」「尚無使用證據」，1 敗，退出 1。`a3649a0547afec8a7644679313d3fc501ccbe46a` 1 過，退出 0。改文後、讀取故障及恢復後均無誤標，使用只寫一次 | 清單只有核准版與期間。僅有使用權且在期內的明細顯示可用 |
+| 同意識別碼包含空格，或回應替換講者、同意人、附件 | U 第 10 例，`Materials.readActivity`、`MaterialDetail`、`api.sameActivity`、`forms.sameEvidence`，沿用 `ComplianceActivity`、`ComplianceEvidence` | `a3649a05` 將兩個識別碼拆成三筆，退出 1。`9cc936363fb04f7bc941e50c10d110cedb04eae8` 逐行去重正確，但講者資格被替換仍顯示成功，退出 1。`12b8de1b` 1 過，退出 0。三種錯置均查原鍵，三場活動共三筆寫入，讀回原講者與兩位同意者 | 僅改測試傳輸回應，正式 App、HTTP、命令與原收據查詢照常執行。這一輪未改 API、資料庫或核定政策 |
+
+前一版的 [UX5 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51967339336/job/160674022897) 直接取 `fffecd6f`，Python 1,185 過、Node 3,582 過，包含 1440×900 Chrome 的 S18.1 內稽、S18.2 未知與恢復、S18.3 政策。另有 [S18.3 三寬收據](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51967339336/artifacts/17919812651)。[PG16 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51967339336/job/160674022877) 使用 `0f69d1632c8cc1458069dfa433e4bb0aaa712b85`，通過跨程序原收據及交易回歸。新版的 CI 與實際 checkout SHA 另見 #621。
+
+下列兩個 Node 命令分別驗止用與活動回應。重現舊行為時，在匯出的舊版只替換 U 測試檔。Python 命令使用匯出目錄，第一個命令預期重現失敗，第二個檢查單行提案及既有未填期間拒絕流程。
+
+```bash
+node --test --test-name-pattern="a rewritten page" apps/admin/tests/compliance-usage.test.mjs
+node --test --test-name-pattern="同意聯絡識別碼" apps/admin/tests/compliance-usage.test.mjs
+fixture=$(mktemp -d)
+git archive fffecd6f07359afbcadc19900c6e2c2f67e04c2e | tar -x -C "$fixture"
+(
+  cd "$fixture" || exit 1
+  export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+  python3 -m pytest -q -rs -p no:cacheprovider --tb=short qa/test_ux_v4_compliance.py tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_refs tests/modules/compliance/test_ux5_subflow_behavior.py -k 'test_refs or test_ux_v4_compliance or undated_draft or approval_includes or an_expired_approval'
+  patch --batch -p1 < database/proposals/ux-v5/compliance/positive-fixtures.patch || exit 1
+  python3 -m pytest -q -rs -p no:cacheprovider --tb=short qa/test_ux_v4_compliance.py tests/e2e/ux4_uat tests/modules/compliance -k 'not postgres or test_ux5_postgres_recovery or test_ux5_compliance_migration'
+)
+```
+
 ## 仍缺
 
 | 項目 | 現況與需要的條件 |
@@ -107,7 +135,7 @@
 | --- | --- | --- |
 | 差異表 | 本文 | 已附 |
 | 子流程走通、例外可操作 | S、P、U | 合成環境通過，部分項目如上 |
-| 畫面欄位、條件與操作 | U | JSDOM 通過，真實瀏覽器未驗 |
+| 畫面欄位、條件與操作 | U | `fffecd6f` 已驗 Chrome。新版依 #621 同版紀錄判定 |
 | 期限與層級不冒充法定值 | S `an_expired_approval…`，U 第 1、5 例 | 通過 |
 | 每次使用有確切核准版本，異常可止用，同一適用版本 | S `a_n01…`、`b_n01…`、`c_n01…`、`withdrawing_lists…` | 通過 |
 | 負向權限、結果未知與恢復 | U 第 1、2、5 例，S `stale_versions…` | 通過 |
@@ -121,6 +149,7 @@
 | v4 正向案例 | `53a4421acf00ac998f019d2047c5255ef4b1e777` 原檔 10 過、3 敗，退出 1。第 144、238、262 行均在送審收到 409 `COMPLIANCE_APPROVAL_UNDECLARED` | `94e2db2d` 的隔離副本只加測試日期，9 過、4 略。加上 `qa` 匯入路徑重跑略過的 Catalog 與 Member 案例，4 過。兩次均退出 0，未改工作樹 QA 原檔 |
 | S18.1 至 S18.3 管理端 | `a67b5614b8a7677ac3c3b5a0fc6ebef2e68d707d` 建置成功，Node 242 過，Chrome 1 略，退出 0 | App 案例使用真實組裝的 API 與行程內傳輸。JSDOM 不驗像素 |
 | S18.3 原有角色切換 | `a67b5614` 離線測試 41 過、1 敗，退出 1。`test_real_app_policy_disclosure_and_role_switch` 第二個導覽按鈕無法展開制度版本。`166456a3` 將實際使用入口接在既有按鈕之後，重跑 42 過，退出 0 | 採用既有 UAT 斷言，離線樣本不授予瀏覽器驗收 |
+| #621 止用顯示與活動回執 | `12b8de1ba9fc42cbbc4fdc7bd41f8c48152e9c10` 匯出目錄建置成功。以下 Node 合規回歸 243 過、0 敗、1 略，退出 0。含 U 前 10 例 | Chrome 限 hosted 或 Windows，這次本機略過。建置有既有的 JS 檔案大小警告 |
 
 以下在本 VM 不啟動服務。舊版重現時，將對應新增的測試套在舊版產品碼，保留舊版的契約、正式路由與儲存行為。
 
