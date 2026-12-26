@@ -1,19 +1,31 @@
 import { useEffect, useState } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { RecoveryApi, RecoveryProblem } from "./api";
-import type { CaseDetail, Command, Input, Kind, Reason, State, Summary, Versioned } from "./api";
+import type { CaseDetail, Command, FollowUp, Input, Kind, Plan, Reason, RootCause, State, Summary, Versioned } from "./api";
 
-export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款" };
+export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款", payment: "付款" };
 export const stateLabel: Record<State, string> = {
   waiting: "等待回執", unknown: "結果未知", failed: "已失敗", succeeded: "已成功", closed: "已關閉",
 };
 export const roleLabel: Record<string, string> = {
   analyst_signer: "指定簽章分析師", compliance_reviewer: "法遵審查員",
-  delivery_operator: "交付作業員", finance_checker: "財務覆核員", finance_operator: "財務作業員",
+  delivery_operator: "交付作業員", delivery_supervisor: "交付主管", finance_checker: "財務覆核員", finance_operator: "財務作業員",
 };
-export const nextRole: Record<Kind, string> = { signature: "compliance_reviewer", delivery: "delivery_operator", refund: "finance_checker" };
+export const nextRole: Record<Kind, string> = { signature: "compliance_reviewer", delivery: "delivery_operator", refund: "finance_checker", payment: "finance_checker" };
 export const reasons: Record<Reason, string> = {
   callback_evidence_required: "待核對原始回執", provider_confirmation_required: "待供應商確認", domain_follow_up: "交業務負責人續查",
+};
+
+export const planLabel: Record<Plan, string> = {
+  attach_receipt: "補回原始回執", replay_event: "重播同一事件", repair_data: "修正本地資料", manual_resolution: "人工處置",
+};
+export const rootCauses: Record<RootCause, string> = {
+  provider_timeout: "供應商逾時", callback_lost: "回呼遺失", data_mismatch: "資料不一致",
+  operator_error: "操作錯誤", undetermined: "根因未明，另案追查",
+};
+export const followUps: Record<FollowUp, string> = {
+  none: "不需後續工作", provider_improvement: "要求供應商改善", control_fix: "修正流程或控制",
+  data_repair: "補正關聯資料", investigation: "繼續追查根因",
 };
 
 const taipeiTime = new Intl.DateTimeFormat("zh-TW", {
@@ -34,6 +46,7 @@ export function duration(seconds: number): string {
 export function sourceLink(row: Summary): string {
   if (row.kind === "signature") return `#/report-versions/${row.related_id}/sign`;
   if (row.kind === "refund") return `#/finance/refunds/${row.id}`;
+  if (row.kind === "payment") return "#/finance/reconciliation";
   return "#/deliveries";
 }
 

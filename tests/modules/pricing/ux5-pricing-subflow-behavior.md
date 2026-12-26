@@ -1,5 +1,9 @@
 # UX5-PRICING-DEV-15　UC-13 五條子流程逐案行為驗證
 
+> **後續更新**：
+> - **DEV-16（`b6e802fe55aaae57e93d9c9aae2c5d161d998947`）** 已修復 **G2**（5 例），詳見 [ux5-recorded-gap-fix.md](ux5-recorded-gap-fix.md)。
+> - **DEV-17** 已修復 **G12** 報價端（`overlap`、`break` 2 例，詳見 [ux5-quote-period-gap.md](ux5-quote-period-gap.md)），契約端仍保留於 UC-04 G9。本檔其餘內容保留 DEV-15 基準紀錄（現況為 19 通過、15 xfail）。
+
 接回 [UX5-PRICING 工作包](../../../project/ux-v5-workpackets/UX5-PRICING.md)第 4 節與第 5 節特別驗收。原卡的狀態、候選與外部驗收不變。本卡只新增[測試](test_ux5_pricing_subflow_behavior.py)與本文。
 
 **二十案都有對應，但不能視為全部驗收通過。** 已符合 5 案，需修改 10 案，缺 5 案。產品缺口共 16 項（G1 至 G16）。

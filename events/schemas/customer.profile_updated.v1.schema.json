@@ -97,11 +97,12 @@
               "contact_channel",
               "identity_evidence",
               "residency",
-              "beneficial_owner"
+              "beneficial_owner",
+              "website_registration"
             ]
           },
           "minItems": 1,
-          "maxItems": 5
+          "maxItems": 6
         },
         "profile_evidence_ref": {
           "type": "string",

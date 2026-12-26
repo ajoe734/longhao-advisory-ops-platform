@@ -80,6 +80,8 @@ def test_empty_and_populated_reads_commit_only_one_audit_each(m01, operator):
         "id": FIRST, "customer_id": customer, "version": 2,
         "event_id": receipt["event_id"], "event_version": 2, "answers_version": "Q-1",
         "submission_state": "submitted", "state": "validated", "has_open_correction": False,
+        "review_state": "awaiting_review", "has_source_conflict": False, "has_open_investigation": False,
+        "identity_review_pending": False,
         "occurred_at": receipt["occurred_at"], "created_at": receipt["created_at"],
     }]
     after = repo.snapshot()

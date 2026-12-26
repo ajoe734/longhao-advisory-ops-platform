@@ -1,6 +1,6 @@
 # M01 網站收件清單 HTTP 契約提案
 
-UX5-PROFILE-DEV-6 接回 [UX5-PROFILE W01](../../../../project/ux-v5-workpackets/UX5-PROFILE.md) 的 UC-01-A、S00.2／S01.1。**待核定，正式端點尚未啟用。** [隔離驗證](../../../../tests/modules/customer_identity_application/ux5-registration-queue-http.md)只涵蓋 M01 controller 與測試掛載。保留 [DEV-5 的清單語義](../../../../tests/modules/customer_identity_application/ux5-registration-queue.md)及既有詳情、收件和更正命令。
+UX5-PROFILE-DEV-6 接回 [UX5-PROFILE W01](../../../../project/ux-v5-workpackets/UX5-PROFILE.md) 的 UC-01-A、S00.2／S01.1。**已由 UX5-PROFILE 登錄至 [OpenAPI](../../../../api/openapi.yaml)，並加入人工核對進度等欄位；契約以 OpenAPI 為準，以下保留當時的提案。** [隔離驗證](../../../../tests/modules/customer_identity_application/ux5-registration-queue-http.md)只涵蓋 M01 controller 與測試掛載。保留 [DEV-5 的清單語義](../../../../tests/modules/customer_identity_application/ux5-registration-queue.md)及既有詳情、收件和更正命令。
 
 ## 提交給契約維護者的增量
 

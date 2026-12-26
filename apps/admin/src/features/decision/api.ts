@@ -19,6 +19,7 @@ export type NextStep = "take" | "select_research" | "await_source" | "query_sour
   | "assign_research" | "continue_research" | "closed";
 export type EvidenceField = "evidence" | "rationale" | "assumptions" | "risks" | "data_at" | "decided_at"
   | "executed_at" | "research_at" | "before" | "after" | "portfolio";
+export type CorrectionField = Exclude<EvidenceField, "assumptions" | "risks"> | "schema_version" | "instrument" | "decision_type";
 export type AddedClass = "missing_field" | "time_reversed" | "entity_mismatch";
 export type AnomalyClass = AddedClass | "content_conflict";
 export type Anomaly = {
@@ -81,6 +82,7 @@ export type Conflict = {
 type SourceQuarantine = Pick<Conflict, "payload_sha256" | "received_at" | "resolved_at" | "source_time"> & {
   event_id: string; reason_code: string; correlation_id: string;
   portfolio_kind: Portfolio["kind"]; event_version: number | null; system_classes?: AnomalyClass[];
+  correction_fields?: CorrectionField[];
 };
 export type SourceBlock = {
   reason_code: string; source_time: string | null; blocked_at: string; resolved_at: string | null;

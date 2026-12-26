@@ -8,7 +8,11 @@
 - 命中解除與關係核定只接受 `principal_type == "staff"` 且角色正確；任何 `service`（包含 LLM 摘要 service principal）呼叫 `decide_aml_case` 一律 403，不論其 scope 為何（見 `automation.py` 的隔離設計）。
 - `add_aml_case_action` 與 `decide_aml_case` 皆採 maker-checker：對同一案件新增過 action 的 actor，不能再核定該案件（`maker_checker_violation`）。
 - 名單 provider 失聯／結果未知保持 `pending`/`manual_required`，絕不等同 `clear`；`start_aml_screening` 只建立 `pending` screening 並排入 dispatch job，真正對外呼叫在 worker（`workers/tasks/aml_cft`）內完成，不在 DB 交易中等待網路。
-- `aml.business_clearance` 依資料字典標記為 append-only：每次決策（screening clear/error、case 決定、EDD 要求）都建立新版本列，舊版本保留供追溯；`get_business_clearance` 只回最新版本，並在讀取時把已過期的 `approved` 投影為 `expired`（不回寫 storage）。
+- `aml.business_clearance` 依資料字典標記為 append-only：案件核決、需人工判斷的命中、EDD 要求，以及會改變關係狀態的檢核結果，都建立新版本列，舊版本保留供追溯；`get_business_clearance` 只回最新版本，並在讀取時把已過期的 `approved` 投影為 `expired`（不回寫 storage）。
+- 檢核結果不一定建立新 clearance。最新一筆為 `denied` 時，`clear`、`error` 與供應商逾時（worker `_mark_manual_required`）只保存檢核本身與稽核，不新增 clearance，也不發 `business_clearance.changed`；`error` 與逾時仍標記 `manual_required`，逾時的 dispatch job 仍為 `dead_letter`。只有新的主管核決能解除 `denied`；`possible_match` 等命中照舊開複核案並轉為 `pending`。最新為 `approved` 或沒有紀錄時，`error` 與逾時建立 `pending`。較舊檢核晚到的 `clear` 若已有較新的失敗檢核，也不會核准。
+- 受限結案須有關係核決，加上已接收的申報回執或主管的不申報決定。不申報由 `command_aml_filing` 的 `no_filing` 記錄為 `aml.case_action` 的 `decision_no_filing`，其後新增申報稿即失效。它只在受限申報查詢中可見，不進 `get_aml_case`、內稽 grant 或事件。
+- 到期複核只看同一關係最新主管核決案登錄的日期。較早案件的日期在後續核決後不再觸發。
+- `application.information_requested` 以每次補證為獨立聚合（`information_request`），不使用 `business_clearance` 的序號。M01、M02 才能在漏收核決事件時發現缺號。目前沒有 consumer。
 - 受限內稽存取採獨立 grant（`grant_case_read`，尚未公開路由，見下）：`internal_auditor` 角色沒有案件瀏覽權，只能用授權人核發、限定案件、有效期內的 grant 讀取單一案件；每次讀取皆落 audit。
 
 ## 本模組對 OpenAPI／資料字典落差的實作決定

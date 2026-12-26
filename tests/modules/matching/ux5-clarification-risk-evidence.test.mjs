@@ -32,6 +32,12 @@ const view = {
     risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],
 };
 
+// The drawer also reads its own clarification record. These cases cover the evaluation,
+// so answer with an empty record of the same version and leave that read out of the request list.
+const emptyRecord = (url, version) => Response.json({ customer_id: url.split("/")[4], version, evaluation_version: null,
+  stale: false, profile_updated_at: null, profile_valid_until: null, progress: null, customer_profile: null, requirements: [], website_corrections: null,
+  judgements: [], allowed_actions: [] });
+
 async function until(check) {
   for (let i = 0; i < 200; i++) {
     if (check()) return;
@@ -59,15 +65,19 @@ async function mount(t, respond = () => Response.json(view)) {
   const actor = { key: "reviewer", roles: ["suitability_reviewer"], label: "合成人員", actor_type: "human",
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
+  let version = null;
   window.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "second", actor_id: "second", authorization: "synthetic-second" },
       { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
     ] });
+    if (url.includes("/clarification")) return emptyRecord(url, version);
     const request = { url, method: init.method ?? "GET", headers: init.headers, body: init.body, signal: init.signal };
     requests.push(request);
-    return respond(request);
+    const response = await respond(request);
+    if (response.ok) version = (await response.clone().json().catch(() => null))?.version ?? version;
+    return response;
   };
   window.eval(script);
   const panel = () => document.querySelector('[aria-labelledby="matching-title"]');
@@ -85,6 +95,7 @@ async function mount(t, respond = () => Response.json(view)) {
     trigger.focus();
     trigger.click();
     await until(dialog);
+    await until(() => !dialog().querySelector('[data-state="loading"]'));
     return dialog();
   };
   lookup();

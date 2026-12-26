@@ -8,9 +8,9 @@ import json
 from typing import Callable, Protocol
 
 from longhao_platform.types import PlatformError
-from modules.matching.domain import Listing, Offer
+from modules.matching.domain import Listing, Offer, Profile
 from modules.matching.rules import Candidate, Decision
-from modules.matching.service import Handoff, Run, Workspace
+from modules.matching.service import Handoff, Judgement, Run, Workspace
 
 from . import domain
 from .automation import FieldExtractionSuggestion, OcrExtractionReview, OcrExtractionRun
@@ -43,13 +43,26 @@ _COLLECTIONS = {
     "suitability_overrides": dict,
 }
 _RECORDS = {cls.__name__: cls for cls in (
-    *_COLLECTIONS.values(), FieldExtractionSuggestion, Run, Decision, Candidate, Listing, Offer, Handoff,
+    *_COLLECTIONS.values(), FieldExtractionSuggestion, Run, Decision, Candidate, Listing, Offer, Profile, Handoff, Judgement,
 ) if cls is not dict}
 _ERRORS = {cls.__name__: cls for cls in (
     domain.DomainError, domain.ValidationError, domain.UnauthorizedError, domain.ForbiddenError,
     domain.NotFoundError, domain.ConflictError, domain.StaleVersionError, domain.PreconditionRequiredError,
     domain.DependencyUnavailableError,
 )}
+
+
+# Fields added after v1 was released, with the value older revisions stand for. The value itself is
+# never written, so an older revision still re-encodes to its exact original bytes.
+_ADDED = {
+    "SuitabilityAssessment": {
+        "investment_horizon_months": None, "liquidity_need": None, "preferred_risk": None, "risk_tolerance": None,
+        "service_decisions": None,
+    },
+    "Decision": {"profile": None},
+    "Listing": {"min_horizon_months": None, "liquidity_needs": None},
+    "Workspace": {"judgements": []},
+}
 
 
 def _require(condition):
@@ -76,7 +89,9 @@ def _pack(value):
     if _ERRORS.get(tag) is type(value):
         return {tag: {key: getattr(value, key) for key in ("detail", "code", "current_version", "field_name")}}
     _require(_RECORDS.get(tag) is type(value))
-    return {tag: {f.name: _pack(getattr(value, f.name)) for f in fields(value)}}
+    added = _ADDED.get(tag, {})
+    return {tag: {f.name: _pack(getattr(value, f.name)) for f in fields(value)
+                  if f.name not in added or getattr(value, f.name) != added[f.name]}}
 
 
 def _unpack(value):
@@ -101,7 +116,9 @@ def _unpack(value):
     if tag in _ERRORS:
         return _ERRORS[tag](**data)
     cls = _RECORDS.get(tag)
-    _require(cls is not None and set(data) == {f.name for f in fields(cls)})
+    _require(cls is not None)
+    names = {f.name for f in fields(cls)}
+    _require(set(data) <= names and names - set(data) <= _ADDED.get(tag, {}).keys())
     return cls(**{key: _unpack(item) for key, item in data.items()})
 
 
@@ -113,6 +130,7 @@ def _validate(tenant, name, key, row):
         _require(all(run.version == i for i, run in enumerate(row.runs, 1)))
         _require(row.pending_handoff is None or row.pending_handoff in row.handoffs)
         _require(row.closed_handoffs.keys() <= row.handoffs.keys())
+        _require(all(1 <= item.evaluation_version <= len(row.runs) for item in row.judgements))
         for ref, handoff in row.handoffs.items():
             _require(ref == handoff.id and 1 <= handoff.run.version <= len(row.runs)
                      and row.runs[handoff.run.version - 1] == handoff.run

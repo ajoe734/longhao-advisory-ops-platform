@@ -10,6 +10,8 @@ from uuid import UUID
 
 from longhao_platform.types import Principal
 
+from .cases import wire
+
 
 def digest(material: dict) -> str:
     canonical = json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -35,6 +37,8 @@ class VendorScope:
     cost: str
     currency: str
     synthetic: bool
+    # From the approved contract version. None means the contract source has not stated one.
+    valid_until: datetime | None = None
 
     def material(self) -> dict:
         return {
@@ -42,6 +46,7 @@ class VendorScope:
             "vendor_id": str(self.vendor_id), "service_id": str(self.service_id),
             "contract_version_id": str(self.contract_version_id),
             "data_classes": sorted(self.data_classes), "access_scope": sorted(self.access_scope),
+            "valid_until": wire(self.valid_until) if self.valid_until else None,
         }
 
     @property
@@ -85,6 +90,10 @@ class VendorAccess(Protocol):
 
 
 class VendorScopes(Protocol):
+    def engagements(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        """Every canonical engagement, including those not yet submitted."""
+        ...
+
     def scope(self, tenant_id: UUID, engagement_id: UUID) -> VendorScope | None: ...
 
 

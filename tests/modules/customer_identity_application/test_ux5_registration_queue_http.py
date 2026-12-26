@@ -22,6 +22,7 @@ SESSION = "Bearer synthetic-queue-reader"
 SUMMARY = {
     "id", "customer_id", "version", "event_id", "event_version", "answers_version",
     "submission_state", "state", "occurred_at", "created_at",
+    "review_state", "has_source_conflict", "has_open_investigation", "identity_review_pending",
 }
 
 
@@ -60,14 +61,11 @@ def test_normal_router_serves_registration_queue_and_detail(m01, operator):
 
 @pytest.fixture(scope="module")
 def response_schemas():
-    # Validate real wire bodies against the proposal without generating or publishing routes.
-    path = ROOT / "database/proposals/ux-v5/profile/registration-queue-http-contract.md"
-    proposal = yaml.safe_load(path.read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("```", 1)[0])
-    success = proposal["paths"][PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
     shared = yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))
+    success = shared["paths"][PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
     return {
         "application/json": Draft202012Validator(
-            {**success, "components": proposal["components"]}, format_checker=FormatChecker(),
+            {**success, "components": shared["components"]}, format_checker=FormatChecker(),
         ),
         "application/problem+json": Draft202012Validator(
             {"$ref": "#/components/schemas/Problem", "components": shared["components"]}, format_checker=FormatChecker(),
@@ -148,7 +146,9 @@ def test_empty_and_filtered_pages_use_only_verified_tenant(m01, operator, queue)
 
     filters = {"state": "validated", "customer_id": first["customer_id"], "has_open_correction": "true"}
     [item] = read(filters)["items"]
-    assert item == {**{key: first[key] for key in SUMMARY}, "has_open_correction": True}
+    assert item == {**{key: first[key] for key in SUMMARY & first.keys()}, "has_open_correction": True,
+                    "review_state": "awaiting_correction", "has_source_conflict": False,
+                    "has_open_investigation": False, "identity_review_pending": False}
     assert read({**filters, "has_open_correction": "false"}) == empty
     assert read({**filters, "state": "sync_failed"}) == empty
     assert read({**filters, "customer_id": foreign["customer_id"]}) == empty

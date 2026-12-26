@@ -1,6 +1,6 @@
 # UX5-DECISION　決策收件、來源衝突與修復：差異表與驗收證據
 
-設計依據為 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/` 的 UC_05、S05_1、S05_2 與 States。比較基準是 UX4-DECISION 與已合併的 UX5-DECISION-DEV 系列。本文的「修改前」指 `origin/dev@42e0dc43`。
+設計依據為 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/` 的 UC_05、S05_1、S05_2 與 States。比較基準是 UX4-DECISION 與已合併的 UX5-DECISION-DEV 系列。本文的「修改前」指 `origin/dev@42e0dc43`。F1、F2 兩項是 PR #563 合併後由審查者裁定重開的缺口，「修改前」指合併版 `48759776`。F3 是 PR #580 合併後裁定重開的缺陷，見[期限格式的重現與修正](#f3-的重現與修正)。
 
 DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項缺口，DEV-11 修正了 [G6](ux5-recorded-gap-fix.md)。本卡處理其餘十項。沒有重寫已合格的收件、去重、簽章、冪等、儲存或命令防重。
 
@@ -10,7 +10,8 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 
 | 流程與步驟 | 修改前 | 本卡處理 | 證據 |
 | --- | --- | --- | --- |
-| A-1 接收並比對事件 | 已符合 | 未改 | SUB `a_n01` |
+| A-1 接收並比對事件：驗證來源、法人、時點與欄位後去重 | 需修改（F1）。去重已符合，但首次收件的欄位或時點不合格時只回 422，不留紀錄 | 去重未改。首次收件的內容不合格時留隔離列與稽核，狀態碼與錯誤碼不變。界線見[首次收件的隔離](#首次收件的隔離) | SUB `a_n01`；V5 `refused_content_is_kept`（九例）、`member_content_refused` |
+| A 流程圖「來源與欄位可核驗？」答否，隔離來源缺項，修正並重驗 | 需修改（F1、F2）。更正後重送可建案，但先前的隔離列一直停在待查 | 清單列出原因、異常分類與須更正的項目。同事件成功建案時解除它的全部隔離列，原因與收件時間保留 | V5 `a_corrected_company_or_member`、`one_corrected_event_resolves`、`a_receipt_names_what`；PG `refused_content_is_kept`；SCR 第 14 例；1440 |
 | A-2 看得出未分派件、負責人與期限 | 缺（G10） | 清單新增負責人、分析師、期限與下一步。受阻的案件排最前，結案的排最後 | V5 `the_queue_names_the_owner`、`stopped_work_leads_the_queue`；SCR 第 1 例 |
 | A-3 看方向、假設、風險與來源時點 | 缺（G8） | 候選報告帶出簽署證據所載的方向、假設、風險與適用時間 | V5 `a_usable_report_shows_what_it_supports` |
 | A-4 延續同一研究工作 | 已符合 | 未改 | SUB `a_n01` |
@@ -21,7 +22,7 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 | B-4 採用經核驗版本 | 缺（G3） | 新增 `adopt_version`。只有來源確認、且不早於目前版本者可採用。被取代的版本完整保留 | V5 `a_confirmed_version_is_adopted`、`only_a_version_the_source_confirms`；PG `an_adopted_version`；SCR 第 6 例 |
 | B-E01 查詢結果未知 | 已符合；已對客影響缺（G2） | 維持阻擋，顯示查詢時間並可續查。已對客影響另列 | V5 同 B-3；SUB `b_e01`；SCR 第 8、10 例 |
 | C-1 顯示缺少哪份資料 | 已符合（DEV-11） | 另提供逐件附件狀態，缺件與查詢未完成分開 | V5 `the_status_view_tells_missing_from_unknown` |
-| C-2 要求補齊具體項目 | 缺（G7） | 要求可逐項列出欄位、資料期、引用與回覆時間。畫面強制填寫項目與時間 | V5 `missing_items_are_named`；SCR 第 5 例 |
+| C-2 要求補齊具體項目 | 缺（G7） | 要求可逐項列出欄位、資料期、引用與回覆時間。畫面強制填寫項目與時間。回覆時間原本每次都被契約拒絕（F3），已修正 | V5 `missing_items_are_named`；SCR 第 5、15、16、18 例 |
 | C-3 新資料新增版本，不回填時點 | 已符合 | 採版後，原時點仍留在被取代的版本 | V5 同上 |
 | C-4 重驗後回研究，或不採用 | 不採用缺 | 新增 `decline`，終態不可重開，只能由新事件再開始 | V5 `a_declined_case_has_a_clear_end` |
 | C-E01 撤銷且曾對客 | 需修改（G1）、缺（G2） | 來源通知由背景工作自動入案。撤銷後不能再寫稿、凍結、簽署或發布。列出發布件與受眾並連到發布詳情 | V5 `a_withdrawn_source_stops`、`a_withdrawal_after_publication`、`a_source_notice_closes`；SUB `c_e01`；SCR 第 11 例 |
@@ -96,7 +97,32 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 - 補充分類不處置衝突、不修改原始內容，也不改變下一步。
 - 衝突待處置時由研究主管補充，因為已合併的案例（`qa/test_ux_v4_decision.py`）規定此時分析師沒有可用操作。待補證據、已退回來源與來源待查的案件，由案件負責人或研究主管補充。
 - 建案前被拒的來源，隔離回執也顯示系統分類。因為還沒有案件，不能補充。
-- 首次收件就缺欄或時間倒置時，API 直接以 422 退回來源，不建案也不留隔離列。這是既有行為，所以系統只會在既有案件的重送版本標出時間倒置。
+- 首次收件的內容不合格時，隔離列同樣帶系統分類。方向或持倉矛盾不屬設計的四類，顯示「未歸類」。
+
+### 首次收件的隔離
+
+以下都指尚未建案的事件。「留列」是指新增一筆隔離列與一筆稽核，不建案、不產生事件、不推播。同一內容以相同原因再送不會新增。
+
+| 收件情形 | 回應 | 是否留列 | 異常分類 | 須更正或補上的項目 |
+| --- | --- | --- | --- | --- |
+| 理由空白 | 422 `DECISION_RATIONALE_REQUIRED` | 留 | 缺欄或缺件 | 決策理由 |
+| 附件重複或無法核對 | 422 `DECISION_EVIDENCE_INVALID` | 留 | 缺欄或缺件 | 來源附件 |
+| 時點順序不合或在未來 | 422 `DECISION_TIME_ORDER` | 留 | 時間倒置 | 事件所載的各個時點 |
+| 方向與持倉變化不符 | 422 `DECISION_DIRECTION_MISMATCH` | 留 | 未歸類 | 決策方向、變動前後持倉 |
+| 持倉重複或權重超出範圍 | 422 `DECISION_HOLDINGS_INVALID` | 留 | 未歸類 | 變動前後持倉 |
+| 只缺必填內容（欄位不存在、為 null、空字串或空陣列），且可識別 | 422 `DECISION_SCHEMA_INVALID` | 留 | 缺欄或缺件 | 逐項列出缺少的欄位 |
+| 來源未上架、投資公司或會員歸屬不符 | 403 或 409，未改 | 留（既有） | 依原因 | 不列，由權責人修正歸屬 |
+| 缺欄但無法識別，或另有格式錯誤、未定義欄位 | 422 `DECISION_SCHEMA_INVALID` | 不留 | | |
+| 簽章無效 | 401 | 不留 | | |
+| 摘要與內容不符 | 422 `DECISION_HASH_MISMATCH` | 不留 | | |
+| 來源查詢沒有回覆 | 503 | 不留 | | |
+
+- **可識別**指事件編號（標準小寫 UUID）、事件版本、來源類型都在，且摘要與收到的內容相符。缺少任一項時，平台無法確認這是哪個事件，只能退回。
+- 缺欄的收件尚未查核投資公司與會員歸屬。補齊後重送才會查核，屆時若歸屬不符會另留一列。
+- 同一內容後來因不同原因被拒，沿用原列並換成目前的原因，另寫一筆稽核。收件時間不變。
+- 內容不合格的收件不占用冪等鍵，來源可用原鍵送出更正內容。歸屬不符的收件仍占用原鍵，更正內容須換新鍵，這是既有行為。
+- 已建案的事件若重送缺欄內容，仍以 422 退回，不留列，原案不受影響。
+- 隔離列只有研究主管看得到，平台不提供代填。
 
 ## 完成條件對應
 
@@ -123,8 +149,67 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 - 來源權威、會員歸屬與證據都是合成替身。真實 Pantheon 查詢與撤銷通知尚未接線，正式部署也還沒有排程來源通知工作。
 - 本機依規定不能開瀏覽器，1440 版面案例在本機列為略過，由 hosted CI 以 Chrome 執行。Windows 驗收環境的真實瀏覽器驗收待合併後補跑。
 
+## F1、F2 的重現與修正
 
-## 執行結果
+審查者 Claude2 於 2026-12-25 裁定重開，兩項都屬驗收條件 2 的缺口。產品程式的修改都在 `a410792fd07da36deddbf368a9a91d968332f370`，其後更正文件、把 SCR 的新案例移到檔尾，並合併 `dev@e50bd7db`（`api/openapi.yaml` 的衝突由產生器重建）。
+
+候選 SHA、本機與 hosted 的執行結果記在本次 PR 的驗收紀錄，因為寫回本文會改變候選 SHA。
+
+| 項目 | 修改位置 | 舊版（`48759776` 套用新案例） | 修正版應有結果與案例 | 未驗與限制 |
+| --- | --- | --- | --- | --- |
+| F1 首次收件被拒不留紀錄 | `service.py` 的 `CONTENT_REFUSALS`、`_quarantine`、`keep_incomplete`；`http.py` 的 `_absent_fields`；`build_contracts.py` 的 `DECISION_QUARANTINE_REASON`、`DECISION_CORRECTION_FIELD`；`DecisionInbox.tsx`、`view.ts` | 九種內容各新增 0 筆，九例全部失敗。會員來源、他租戶讀取與原因更換三例也失敗。SCR 第 14 例失敗 | 各留一列與一筆稽核，不建案、不推播，同內容再送不增列。以原冪等鍵更正後建一案。V5 `refused_content_is_kept`（九例）、`member_content_refused`、`another_tenant_cannot_read`、`a_receipt_names_what`；SCR 第 14 例；1440 | 無法識別的收件仍不留列，界線見上表 |
+| F2 更正後重送，隔離列不解除 | `service.py` 的 `ingest`：建案時解除同租戶同事件的全部未解除列 | 投資公司、會員歸屬及多列解除三例失敗，PostgreSQL 一例失敗 | 舊列解除，計數歸零，其他事件與其他租戶的列不變。V5 `a_corrected_company_or_member`（兩例）、`one_corrected_event_resolves`；PG `refused_content_is_kept` | 修正前已建案而仍卡住的舊列，要等來源再送一次該事件才會解除。平台目前只有合成資料，沒有另做回填 |
+
+舊版共 16 個 pytest 案例與 1 個 SCR 案例失敗。維持原狀的界線案例（無法識別、簽章無效、摘要不符、來源查詢未知、已建案重送）在舊版與修正版都應通過。
+
+`qa/test_ux_v4_decision.py` 沒有修改。
+
+有一個既有案例因裁定而改變預期：DEV-11 的 [test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py)，`test_g6_intake_duplicate_mismatched_hash_and_duplicate_resend`。它原本要求附件重複或摘要不符的首次收件不增加任何資料，與 F1 第 1 點相反。兩處改為各增加一筆隔離列與一筆稽核，狀態碼、錯誤碼、錯誤內容與其他筆數的檢查都沒有動。
+
+重現命令：
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+python -m pytest -q qa/test_ux_v4_decision.py qa/test_ux_v5_decision.py tests/modules/decision tests/modules/pantheon_intake
+node --test tests/modules/decision/ux5-*.test.mjs
+npm run build --prefix apps/admin && node --test apps/admin/tests/decision-layout.test.mjs   # 需要 Chrome
+```
+
+合併後須在新的 merge SHA 重跑驗收，S05.1、S05.2 的 Windows 真實瀏覽器驗收也以該 SHA 執行。
+
+## F3 的重現與修正
+
+審查者 Claude2 裁定重開：合併版 `5c92bb0d` 的畫面送不出「要求來源補齊」與「核定本案處理期限」。畫面送 `+08:00`，契約 `DecisionInboxAction.due_at` 只收 `Z`，每次都是 422。先前的 DOM 案例模擬 API，還把錯誤格式寫成預期值，所以沒有抓到。
+
+產品修改只在 `DecisionDetails.tsx`，契約與 API 都沒有改：
+
+- `dueTime` 以固定的 `+08:00` 把台北時間換成 UTC `Z`，不依瀏覽器時區。空值、無效日期與不存在的日子（例如 2 月 30 日）得到空字串，不拋錯，送出鈕停用。
+- `dueInput` 是反向換算。還原未完成操作時用它，期限欄仍顯示原本的台北時間。
+
+第 15 例的內容由畫面實際送出，再由 [ux5_screen_commands.py](ux5_screen_commands.py) 交給 `api/openapi.yaml` 的 `DecisionInboxAction` 與組裝後的正式路由，不是比對字串。該例另送一筆 `+08:00` 對照，確認契約仍會拒絕。
+
+| 必要回歸 | SCR 案例 | 舊版（`5c92bb0d` 的畫面，套用新案例） | 修正版 |
+| --- | --- | --- | --- |
+| 兩個操作送出的內容通過正式契約 | 第 15 例 | 失敗：契約指出 `due_at`，路由回 422 `DECISION_SCHEMA_INVALID` | 通過：兩個操作都是 200，存下的期限等於所填的台北時間 |
+| 預期值改為代表 `2099-01-01T01:00:00Z` 的 UTC 值 | 第 5 例 | 失敗：送出 `2099-01-01T09:00:00+08:00` | 通過 |
+| 結果未知後返回案件，顯示原台北時間，重送相同 | 第 16、17 例 | 通過（舊格式直接截取剛好正確） | 通過 |
+| 非台北時區結果不變 | 第 15 例（台北、UTC、紐約），第 16、17 例（紐約） | 第 15 例失敗，原因同上 | 通過。所填時間落在紐約日光節約跳過的時段 |
+| 空值與無效日期不拋錯，也不可送出 | 第 18 例 | 失敗：2 月 30 日可以送出 | 通過 |
+
+第 16、17 例在舊版就會通過，因此另以兩種不完整的修法確認新案例有鑑別力：只改送出、不改還原時，第 16、17 例失敗，期限欄顯示 `01:00`；改用瀏覽器時區換算時，第 15 至 17 例失敗。
+
+未驗：Windows Edge 的真實瀏覽器驗收與來源撤銷，由 UX5-DECISION-DEV-12 在新的合併版重跑。候選 SHA 的本機與 hosted 結果記在本次 PR。
+
+重現命令：
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1   # python3 須為已安裝專案套件的環境
+node --test tests/modules/decision/ux5-source-repair-screen.test.mjs
+```
+
+## PR #563 的執行結果
+
+本節是 F1、F2 修正前的紀錄，不能當作目前版本的驗收結果。
 
 產品程式最後一次變更在 `1317fcbf1db0adfb8fef0f8b67046c36f9516bd5`，其後只更正本文。候選 SHA 以 PR #563 的 head 與 handoff 紀錄為準。
 
@@ -146,7 +231,7 @@ DEV-10 的 [八案驗證](ux5-subflow-behavior.md)列出 G1 至 G11 共十一項
 | `ux5-*.test.mjs` | 37 通過、0 失敗、0 略過 |
 | 契約、產生器一致性、文件、SQL、公開版本庫、TypeScript | 結束碼皆為 0 |
 
-### 退修項目
+### PR #563 的退修項目
 
 審查者 Claude2 於 `ef773162` 提出三項，修正都在 `1317fcbf`。
 

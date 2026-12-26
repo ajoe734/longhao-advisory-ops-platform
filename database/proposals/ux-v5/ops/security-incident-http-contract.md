@@ -1,5 +1,7 @@
 # UX5-OPS-DEV-10／DEV-17｜UC-21-D 資安事件 HTTP 契約提案
 
+> 已登錄為正式契約。現行欄位與差異以[登錄紀錄](governance-registration.md)及 `api/openapi.yaml` 為準，本文保留原提案內容。
+
 供 [UX5-OPS](../../../../project/ux-v5-workpackets/UX5-OPS.md) W04 接回 [S21.3 資安事件分頁](../../../../docs/ux-v5/text/S21_3.txt)。[路由](../../../../apps/api/src/modules/recovery/security_incident_http.py) 只在隔離 FastAPI 測試組裝，**共享 App 尚未掛載**。沿用 [DEV-9 合成治理契約](security-incident-contract.md)，未變更 OpenAPI、權限矩陣、事件目錄或 migration。
 
 ## 路徑及資料界線

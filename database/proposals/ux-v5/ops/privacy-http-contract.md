@@ -1,5 +1,7 @@
 # UX5-OPS-DEV-5／DEV-7 個資權利請求授權 HTTP adapter 契約提案
 
+> 已登錄為正式契約。現行欄位與差異以[登錄紀錄](governance-registration.md)及 `api/openapi.yaml` 為準，本文保留原提案內容。
+
 原卡：`UX5-OPS`（保留原交付與外部驗收，本卡不修改）。前置核心：`UX5-OPS-DEV-4`（`privacy.py`、`privacy_ports.py`）。本檔是提案，不是已核准契約。
 
 ## 範圍

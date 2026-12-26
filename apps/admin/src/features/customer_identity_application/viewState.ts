@@ -24,7 +24,9 @@ export function localTime(value?: string | null) {
   return value ? new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", hour12: false }) + "（台北）" : "未提供";
 }
 
-export type ActiveReceipt = { row: LegendFlowRegistration; close: () => void };
+/** What an identity review is opened from: a website receipt, or the customer record itself. */
+export type ReviewSubject = Pick<LegendFlowRegistration, "id" | "tenant_id" | "customer_id" | "duplicate_review_case_ids">;
+export type ActiveReceipt = { row: ReviewSubject; close: () => void };
 export const ReceiptContext = createContext<{
   customerId: string;
   tenantId: string;

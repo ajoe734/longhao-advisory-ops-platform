@@ -156,7 +156,7 @@ for (const status of [403, 503]) {
     await until(() => ui.find('.screen [role="alert"]'));
     assert.ok(!ui.detail());
     assert.ok(!ui.screen().includes("原始說明"));
-    ui.action(status === 403 ? "權限恢復後重新查詢" : "重試").click();
+    ui.action(status === 403 ? "權限恢復後重新查詢" : "重新載入").click();
     await until(() => ui.find(".catalog-workbench"));
     assert.ok(!ui.detail(), "recovery requires a fresh selection");
   });

@@ -8,9 +8,11 @@ from threading import RLock
 from typing import Any, Callable, Protocol, TypeVar
 
 from .domain import (
+    CLOSED_APPLICATIONS,
     ActorContext,
     Application,
     AuditEvent,
+    CompanyReturn,
     Consent,
     Customer,
     ExternalIdentity,
@@ -20,7 +22,11 @@ from .domain import (
     LegendFlowRegistration,
     MergeCase,
     OutboxEvent,
+    RegistrationCheck,
+    RegistrationConflict,
     RegistrationCorrectionRequest,
+    RegistrationReview,
+    SyncInvestigation,
 )
 
 
@@ -58,9 +64,16 @@ class StoreState:
     applications: MutableMapping[tuple[str, str], Application] = field(default_factory=dict)
     consents: MutableMapping[tuple[str, str], Consent] = field(default_factory=dict)
     registrations: MutableMapping[tuple[str, str, int], LegendFlowRegistration] = field(default_factory=dict)
-    registration_events: MutableMapping[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    # Registration, request hash and the source version the event was first sent for.
+    registration_events: MutableMapping[tuple[str, str], tuple[str, str, int]] = field(default_factory=dict)
     registration_latest_versions: MutableMapping[tuple[str, str], int] = field(default_factory=dict)
     correction_requests: MutableMapping[tuple[str, str], RegistrationCorrectionRequest] = field(default_factory=dict)
+    # By M02 decision.
+    company_returns: MutableMapping[tuple[str, str], CompanyReturn] = field(default_factory=dict)
+    registration_reviews: MutableMapping[tuple[str, str], RegistrationReview] = field(default_factory=dict)
+    registration_checks: MutableMapping[tuple[str, str], RegistrationCheck] = field(default_factory=dict)
+    registration_conflicts: MutableMapping[tuple[str, str], RegistrationConflict] = field(default_factory=dict)
+    sync_investigations: MutableMapping[tuple[str, str], SyncInvestigation] = field(default_factory=dict)
     merge_cases: MutableMapping[tuple[str, str], MergeCase] = field(default_factory=dict)
     aliases: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
     audit_events: list[AuditEvent] = field(default_factory=list)
@@ -86,15 +99,119 @@ class StoreState:
             if tenant == tenant_id and event.aggregate_type == aggregate_type and event.aggregate_id == aggregate_id
         ), default=0)
 
-    def open_corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
-        # No resolution command exists yet. Every notification state, including
-        # sent, still represents an open request. Preserve historical duplicates.
+    def corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
         return sorted(
             (row for (tenant, _), row in self.correction_requests.items()
              if tenant == row.tenant_id == registration.tenant_id
              and row.registration_id == registration.id and row.customer_id == registration.customer_id),
             key=lambda row: (row.created_at, row.id),
         )
+
+    def open_corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
+        # Every notification state, including sent, is still open until a
+        # conclusion or a cancelled application resolves it.
+        return [row for row in self.corrections(registration) if row.resolution is None]
+
+    def of_registration(self, rows: MutableMapping[tuple[str, str], Any], registration: LegendFlowRegistration) -> list[Any]:
+        """Appended records of one registration, oldest first."""
+        return sorted(
+            (row for (tenant, _), row in rows.items()
+             if tenant == registration.tenant_id and row.registration_id == registration.id),
+            key=lambda row: row.created_at,
+        )
+
+    def open_doubts(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest | CompanyReturn]:
+        """Questions about this version that nobody is asking the customer about.
+
+        Cancelling an application ends the follow-up, and a company return can come
+        when nobody may be asked. Only a new version answers either of them.
+        """
+        return [
+            *(row for row in self.corrections(registration) if row.resolution == "application_withdrawn"
+              and (row.original_registration_version or registration.version) >= registration.version),
+            *(row for row in self.of_registration(self.company_returns, registration)
+              if row.correction_request_id is None and row.registration_version >= registration.version),
+        ]
+
+    def returns_without_receipt(self, tenant_id: str, customers: set[str]) -> list[CompanyReturn]:
+        """Company returns made before the website sent anything for this person.
+
+        They hold until a person accepts something the website sent afterwards.
+        """
+        waiting = [row for (tenant, _), row in self.company_returns.items()
+                   if tenant == tenant_id and row.customer_id in customers and row.registration_id is None]
+        if not waiting:
+            return []
+        accepted = [
+            self.registrations[(tenant_id, review.registration_id, review.registration_version)].created_at
+            for registration in self.latest_registrations(tenant_id, customers)
+            for review in self.of_registration(self.registration_reviews, registration) if review.conclusion == "accepted"
+        ]
+        return [row for row in waiting if not any(received > row.decided_at for received in accepted)]
+
+    def version_accepted(self, registration: LegendFlowRegistration) -> bool:
+        """A person accepted exactly this version. That is not taken back, see ``open_doubts`` for what came later."""
+        return any(row.conclusion == "accepted" and row.registration_version == registration.version
+                   for row in self.of_registration(self.registration_reviews, registration))
+
+    def review_state(self, registration: LegendFlowRegistration, corrections: bool = True) -> str:
+        """Where the latest version stands. Readers who may not see corrections must not infer one from this."""
+        if corrections and any((row.original_registration_version or registration.version) >= registration.version
+                               for row in self.open_corrections(registration)):
+            return "awaiting_correction"
+        doubted = bool(self.open_doubts(registration))
+        if corrections and doubted:
+            return "doubt_unresolved"
+        if self.version_accepted(registration) and not doubted:
+            return "checked"
+        reviews = self.of_registration(self.registration_reviews, registration)
+        if [row.conclusion for row in reviews if row.registration_version == registration.version][-1:] == ["not_accepted"]:
+            return "not_accepted"
+        return "recheck_required" if any(row.conclusion == "accepted" for row in reviews) else "awaiting_review"
+
+    def latest_registrations(self, tenant_id: str, customers: set[str]) -> list[LegendFlowRegistration]:
+        latest: dict[str, LegendFlowRegistration] = {}
+        for (tenant, registration_id, version), row in self.registrations.items():
+            if tenant == tenant_id and row.customer_id in customers and (
+                registration_id not in latest or version > latest[registration_id].version
+            ):
+                latest[registration_id] = row
+        return list(latest.values())
+
+    def registration_unchecked(self, tenant_id: str, customers: set[str]) -> bool:
+        """The one rule for a new acceptance: nothing about this person's website data is still open.
+
+        The latest version of everything the website sent must be accepted, without a later
+        question. An account that never got past registration on the website has sent nothing yet.
+        """
+        return bool(self.returns_without_receipt(tenant_id, customers)) or any(
+            self.review_state(latest) != "checked" and any(
+                row.submission_state != "unsubmitted" for (tenant, registration_id, _), row in self.registrations.items()
+                if tenant == tenant_id and registration_id == latest.id
+            )
+            for latest in self.latest_registrations(tenant_id, customers)
+        )
+
+    def kyc_status(self, app: Application) -> str:
+        """The KYC condition a company acceptance may rely on. Readers outside M01 must use this one.
+
+        ``app.kyc_status`` keeps what M03 decided. It does not count while the
+        website data waits for a check, whichever of the two came first.
+        """
+        if app.kyc_status == "approved" and app.state not in CLOSED_APPLICATIONS and self.registration_unchecked(
+            app.tenant_id, self.linked_customers(app.tenant_id, app.customer_id),
+        ):
+            return "refresh_required"
+        return app.kyc_status
+
+    def survivor(self, tenant_id: str, customer_id: str) -> str:
+        """The current record of a person. Stored rows keep the customer they were received for."""
+        len(self.aliases)  # Loads them once. A list resolves a customer for every row.
+        seen = {customer_id}
+        while (following := self.aliases.get((tenant_id, customer_id))) is not None and following not in seen:
+            seen.add(following)
+            customer_id = following
+        return customer_id
 
     def linked_customers(self, tenant_id: str, customer_id: str) -> set[str]:
         """Every customer record already merged with this one, in either direction, including itself."""
@@ -109,22 +226,26 @@ class StoreState:
         """Customers proposed as a duplicate whose pair has no conclusion yet.
 
         Only the proposed duplicate waits. The known customer must not be stopped
-        by an account that shares a phone number. A request for evidence closes
-        its case, but only a later decision on the same two customers settles them.
+        by an account that shares a phone number.
         """
+        return {case.source_customer_id for case in self.unresolved_merges(tenant_id)}
+
+    def unresolved_merges(self, tenant_id: str) -> list[MergeCase]:
+        """Cases without a conclusion. A request for evidence closes its case, but only a
+        later decision on the same two customers settles them."""
         cases = [case for (tenant, _), case in self.merge_cases.items() if tenant == tenant_id]
         concluded: dict[frozenset[str], datetime] = {}
         for case in cases:
             if case.decided_at is not None and not case.evidence_requested:
                 pair = frozenset((case.source_customer_id, case.target_customer_id))
                 concluded[pair] = max(case.decided_at, concluded.get(pair, case.decided_at))
-        waiting = set()
+        waiting = []
         for case in cases:
             settled = concluded.get(frozenset((case.source_customer_id, case.target_customer_id)))
             if case.status == "proposed" or (
                 case.evidence_requested and (settled is None or settled < case.decided_at)
             ):
-                waiting.add(case.source_customer_id)
+                waiting.append(case)
         return waiting
 
     def correction_job_id(self, request: RegistrationCorrectionRequest) -> str | None:

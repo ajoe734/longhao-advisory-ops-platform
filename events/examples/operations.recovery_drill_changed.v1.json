@@ -1,0 +1,22 @@
+{
+  "event_id": "9d97d28a-9c5b-5a1f-8986-193a26b49563",
+  "event_type": "operations.recovery_drill_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M14",
+  "aggregate_type": "recovery_drill",
+  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "operations.recovery_drill_changed:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "f020d42c83a5f2d559ccf84e858960a766ce8418385f58061a7ffe47760516e2",
+  "payload": {
+    "action": "request",
+    "status": "review"
+  }
+}

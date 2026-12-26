@@ -84,7 +84,8 @@ def test_missing_terms_then_independent_review_and_drift(http):
     case.provider.source = replace(case.provider.source, version=2, cost="2100.00")
     case.provider.evaluate()
     assert http.read(target) is False
-    assert actions(http, "review_required", "submit")["target"] is None
+    # What was approved before can still exit while the wider scope waits.
+    assert actions(http, "review_required", "submit", "begin_exit")["target"] is None
     actions(http, "review_required", who="checker")
     http.submit()
     assert actions(http, "review", "approve", who="checker")["target"]["revision"] == 3

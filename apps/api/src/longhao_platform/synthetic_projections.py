@@ -55,7 +55,16 @@ def project_application_to_m02(world: SyntheticWorld, envelope: dict[str, Any]) 
         intent=application.intent,
         preceding_contract_id=application.preceding_contract_id,
         state=application.state,
+        customer_signature_id=application.customer_signature_id,
     ))
+
+
+def project_revision_to_m02(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """New terms need their own suitability assessment. KYC and AML are about the person and stay."""
+    project_application_to_m02(world, envelope)
+    gates = world.service("M02", "gates")
+    if gates is not None:
+        gates.clear_suitability(world.tenant_id, envelope["payload"]["application_id"])
 
 
 def project_application_to_m04(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
@@ -137,10 +146,40 @@ def project_m01_application_version_to_m02_m03(world: SyntheticWorld, envelope: 
     project_signed_application_to_m03(world, synthetic_envelope)
 
 
-def project_company_decision_to_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """Accepting a signed application also bumps customer.version in M01
-    (prospect/applicant -> active); M03's cached customer version must follow.
+def project_registration_recheck(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """M02 re-reads the KYC condition of applications that follow the website check.
+
+    M01 holds an approval back while the latest website data is unchecked and
+    lets it count again afterwards. Only an application still in progress
+    follows, so a signed contract keeps the gate it was accepted with.
     """
+    customer_id = envelope["payload"].get("customer_id")
+    gates = world.service("M02", "gates")
+    followers = _read(world, "M01", lambda state: [
+        (app, state.kyc_status(app)) for (tenant, _), app in state.applications.items()
+        if tenant == world.tenant_id and app.customer_id in state.linked_customers(tenant, customer_id)
+        and app.kyc_status in {"approved", "refresh_required"} and app.state not in {"accepted", "rejected", "withdrawn"}
+    ]) or []
+    if gates is None or not followers:
+        return
+    from modules.contracts_entitlements.ports import KycStatus
+
+    for app, decision in followers:
+        gates.set_kyc(world.tenant_id, app.id, KycStatus(
+            submission_id=app.kyc_submission_id, decision=decision,
+            version=_version_of(world, "M03", "submissions", app.kyc_submission_id),
+        ))
+        project_m01_application_version_to_m02_m03(world, {
+            "event_type": envelope["event_type"], "payload": {"application_id": app.id},
+        })
+
+
+def project_company_decision_to_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """Every company decision bumps application.version in M01, so a case returned
+    for correction can only be reassessed once M03 holds that version. Accepting
+    also bumps customer.version (prospect/applicant -> active).
+    """
+    project_signed_application_to_m03(world, envelope)
     application_id = envelope["payload"].get("application_id")
     application = _m01_application(world, application_id) if application_id else None
     if application is None or not application.customer_id:
@@ -179,16 +218,23 @@ def _version_of(world: SyntheticWorld, module_id: str, collection: str, record_i
 
 
 def project_kyc_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """M02 re-reads the current KYC decision for the application before acceptance."""
+    """M02 re-reads the current KYC decision for the application before acceptance.
+
+    An approval recorded while the website data waits for a check does not count yet.
+    """
     payload = envelope["payload"]
     gates = world.service("M02", "gates")
     if gates is None or not payload.get("application_id"):
         return
     from modules.contracts_entitlements.ports import KycStatus
 
+    held = payload["decision"] == "approved" and _read(world, "M01", lambda state: any(
+        state.kyc_status(app) == "refresh_required" for (tenant, app_id), app in state.applications.items()
+        if (tenant, app_id) == (world.tenant_id, payload["application_id"])
+    ))
     gates.set_kyc(world.tenant_id, payload["application_id"], KycStatus(
         submission_id=payload["submission_id"],
-        decision=payload["decision"],
+        decision="refresh_required" if held else payload["decision"],
         version=_version_of(world, "M03", "submissions", payload["submission_id"]),
     ))
 
@@ -200,6 +246,19 @@ def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) ->
         return
     from modules.contracts_entitlements.ports import SuitabilityStatus
 
+    # An assessment of other services decides nothing about the services this application sells. Nor does a
+    # combined denial that the rule ties to other services. A denial it cannot tie to a service stops them all.
+    assessment = _read(world, "M03", lambda state: state.assessments.get((world.tenant_id, payload["assessment_id"])))
+    application = _m01_application(world, payload["application_id"])
+    if application is not None and application.suitability_assessment_id != payload["assessment_id"]:
+        return  # M01 did not take it, for example because the customer has replaced the terms it was about.
+    if assessment is not None and application is not None:
+        assessed = {code.strip().lower() for code in assessment.service_codes}
+        sold = {row["service_code"].strip().lower() for row in application.service_selections}
+        if payload["state"] == "not_suitable" and assessment.denied_services is not None:
+            assessed = {code.strip().lower() for code in assessment.denied_services}
+        if sold and assessed.isdisjoint(sold):
+            return
     gates.set_suitability(world.tenant_id, payload["application_id"], SuitabilityStatus(
         assessment_id=payload["assessment_id"],
         state=payload["state"],
@@ -244,7 +303,13 @@ def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -
     payload = envelope["payload"]
     payments = world.service("M02", "payments")
     if payments is not None and payload.get("application_id"):
+        payments.record_received(world.tenant_id, payload["application_id"], payload["payment_id"])
         subscriptions = world.service("M02", "subscriptions")
+        renewed = subscriptions.renewed_periods_paid(world.tenant_id, payload["application_id"], payload["payment_id"]) if subscriptions else ()
+        for contract_service_id in renewed:
+            payments.set_period(world.tenant_id, contract_service_id, payload["payment_id"])
+        if renewed:
+            return
         if subscriptions is None or subscriptions.matches_payment(world.tenant_id, payload["application_id"], payload["payment_id"]):
             payments.set_condition(world.tenant_id, payload["application_id"], payload["payment_id"])
 
@@ -287,6 +352,8 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
     if (payment is not None and payment.application_id
             and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id):
         payments.set_condition(world.tenant_id, payment.application_id, None)
+    if payment is not None:
+        payments.clear_periods(world.tenant_id, payment.id)
 
 
 # ------------------------------------------------- research -> publication
@@ -535,12 +602,13 @@ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], .
     "business_clearance.changed": (project_clearance_gate, project_m01_application_version_to_m02_m03),
     "customer.consent_changed": (project_consent_as_evidence, project_customer_to_m03),
     "application.created": (project_application_to_m02, project_application_to_m04),
+    "application.revised": (project_revision_to_m02,),
     "application.customer_signed": (project_application_to_m02, project_signed_application_to_m03),
     "application.company_decided": (project_application_to_m02, project_company_decision_to_m03),
     "ownership.assignment_changed": (project_customer_to_m03,),
     "ownership.employee_departed": (project_employee_departure_to_m03,),
     "customer.created": (project_customer_to_m03,),
-    "customer.profile_updated": (project_customer_to_m03,),
+    "customer.profile_updated": (project_customer_to_m03, project_registration_recheck),
 }
 
 

@@ -1,0 +1,188 @@
+name: UX5 Decision Windows Edge evidence
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux5-decision-windows.yml"
+      - "tools/ux5-decision-windows/**"
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Decision evidence scope"
+        type: choice
+        default: full
+        options:
+          - s05-1-reviewable
+          - full
+
+permissions:
+  contents: read
+
+jobs:
+  ux5-decision-windows:
+    # Uses only synthetic identities and 127.0.0.1 inside this hosted runner.
+    # Never run for forks or with secrets.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: 5af322fbb05a061fa95d67bbf01f0302f9c6b218
+      TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      SCOPE: ${{ inputs.scope || 'full' }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Keep checked out bytes and long paths unchanged
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Check out tool candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TOOL_SHA }}
+          path: tool
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out pinned product revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tool and product full SHAs separately
+        run: |
+          set -euo pipefail
+          actual_tool=$(git -C tool rev-parse HEAD)
+          actual_product=$(git -C product rev-parse HEAD)
+          echo "tool_sha=$actual_tool expected=$TOOL_SHA"
+          echo "product_sha=$actual_product expected=$PRODUCT_SHA"
+          test "$actual_tool" = "$TOOL_SHA"
+          test "$actual_product" = "$PRODUCT_SHA"
+          test -z "$(git -C product status --porcelain)"
+          {
+            echo "### UX5 Decision Windows Edge evidence"
+            echo
+            echo "- Run \`$GITHUB_RUN_ID\`, attempt \`$GITHUB_RUN_ATTEMPT\`"
+            echo "- Scope: \`$SCOPE\`"
+            echo "- Product SHA (pinned): \`$actual_product\`"
+            echo "- Tool SHA: \`$actual_tool\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.23.5"
+          package-manager-cache: false
+
+      - name: Normalize Windows long paths and confirm Edge stable
+        run: |
+          set -euo pipefail
+          test -z "$(env | grep -i '^LONGHAO_' || true)"
+          python -X utf8 -B -c '
+          import os, platform, sys
+          from pathlib import Path
+          assert sys.platform == "win32" and platform.system() == "Windows", (sys.platform, platform.system())
+          assert sys.version_info[:2] == (3, 12), sys.version_info
+          assert sys.maxsize > 2**32, "64-bit Python required"
+          runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          local_appdata = Path(os.environ["LOCALAPPDATA"]).resolve()
+          for name, path in (("TEMP", runner_temp), ("TMP", runner_temp), ("LOCALAPPDATA", local_appdata)):
+              assert path.is_dir(), f"{name} is not a directory: {path}"
+              assert "~" not in str(path) and path == path.resolve(), f"{name} is not a full long path: {path}"
+          edge_roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), str(local_appdata)]
+          edge_paths = [Path(root) / "Microsoft/Edge/Application/msedge.exe" for root in edge_roots if root]
+          found_edge = next((p for p in edge_paths if p.is_file()), None)
+          assert found_edge is not None, f"Microsoft Edge stable not found in {edge_paths}"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"TEMP={runner_temp}\nTMP={runner_temp}\nLOCALAPPDATA={local_appdata}\n")
+          print("Windows:", platform.system(), platform.version())
+          print("Python:", sys.executable, platform.python_version(), "64-bit")
+          print("Edge:", found_edge)
+          '
+          echo "Node: $(node --version)"
+
+      - name: Run offline tool checks
+        run: |
+          set -euo pipefail
+          node --check tool/tools/ux5-decision-windows/decision.mjs
+          node --test tool/tools/ux5-decision-windows/test_decision.mjs
+
+      - name: Install pinned product Python dependencies
+        run: python -m pip install -r product/requirements-dev.txt -e product/apps/api
+
+      - name: Build pinned product admin app
+        working-directory: product/apps/admin
+        run: |
+          set -euo pipefail
+          npm install --ignore-scripts --no-package-lock --no-audit --no-fund
+          npm run build
+
+      - name: Collect S05.1 and S05.2 evidence in headed Edge
+        id: collect
+        timeout-minutes: 30
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/ux5-decision"
+          test ! -e "$RUNNER_TEMP/ux5-decision/evidence"
+          status=0
+          python -X utf8 -B tool/tools/ux5-decision-windows/run_decision.py \
+            --product-dir product \
+            --tool-dir tool \
+            --output "$RUNNER_TEMP/ux5-decision/evidence" \
+            --product-sha "$PRODUCT_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --scope "$SCOPE" \
+            --run-id "ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --attempt "$GITHUB_RUN_ATTEMPT" 2>&1 | tee "$RUNNER_TEMP/ux5-decision/console.txt" || status=$?
+          digest=$(sed -n 's/^Decision Receipt SHA-256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$RUNNER_TEMP/ux5-decision/console.txt" | head -n 1)
+          echo "receipt=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "- \`run_decision.py\` exit code: \`$status\`"
+            echo "- Receipt SHA-256 (console): \`${digest:-missing}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 0 ] && [ -z "$digest" ]; then
+            echo "Error: collector exited 0 but console Receipt SHA-256 was missing" >&2
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Verify receipt integrity with console digest
+        id: verify
+        if: always() && steps.collect.outputs.receipt != ''
+        env:
+          RECEIPT_SHA: ${{ steps.collect.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          python -X utf8 -B tool/tools/ux5-decision-windows/run_decision.py \
+            --verify \
+            --output "$RUNNER_TEMP/ux5-decision/evidence" \
+            --product-sha "$PRODUCT_SHA" \
+            --tool-sha "$TOOL_SHA" \
+            --scope "$SCOPE" \
+            --sha256 "$RECEIPT_SHA" \
+            --allow-item-failures 2>&1 | tee "$RUNNER_TEMP/ux5-decision/verify.txt"
+          {
+            echo "- Offline verifier exit code: \`0\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload all original evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ux5-decision-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 90
+          if-no-files-found: error
+          path: ${{ runner.temp }}/ux5-decision/

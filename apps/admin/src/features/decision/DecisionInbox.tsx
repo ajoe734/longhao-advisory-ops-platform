@@ -5,7 +5,7 @@ import { DecisionApi } from "./api";
 import type { CaseSummary, InboxPage } from "./api";
 import { DecisionDetails } from "./DecisionDetails";
 import {
-  anomalyLabels, directionLabels, dueText, errorReference, errorText, inboxLink, isDenied, kindLabel, nextStepLabels,
+  anomalyLabels, correctionFieldLabels, directionLabels, dueText, errorReference, errorText, inboxLink, isDenied, kindLabel, nextStepLabels,
   sourceReasonLabels, stateLabels, timeText, useDecisionQuery,
 } from "./view";
 import "./styles.css";
@@ -138,13 +138,15 @@ export function DecisionInbox({ fetcher, initialCase, canReadCandidates }: {
         </div>
         {result.value.source_quarantine.length > 0 && <details open={result.value.source_quarantine.some((row) => !row.resolved_at)}>
           <summary>來源隔離回執（尚未建立案件）</summary>
-          <p>由產品或來源權責人修正上架、投資公司或會員歸屬資料。修正後由來源重送原事件，會進入同一筆收件，不會重複建立研究工作。</p>
+          <p>由產品或來源權責人修正上架、投資公司或會員歸屬資料。內容缺項或矛盾時，由來源更正列出的項目，平台不代填。修正後由來源以同一事件編號重送，會進入同一筆收件，不會重複建立研究工作。</p>
           <ul>{result.value.source_quarantine.map((row) => <li key={`${row.event_id}:${row.payload_sha256}`}>
             {sourceReasonLabels[row.reason_code] ?? row.reason_code}
-            {row.system_classes?.length ? ` · 異常分類 ${row.system_classes.map((name) => anomalyLabels[name]).join("、")}` : ""}
+            {" · "}異常分類 {row.system_classes?.map((name) => anomalyLabels[name]).join("、") || "未歸類"}
+            {row.correction_fields?.length ? ` · 須更正或補上 ${row.correction_fields.map((name) => correctionFieldLabels[name]).join("、")}` : ""}
             {" · "}{kindLabel(row.portfolio_kind ?? "member")}
             {" · "}{row.event_id}{row.event_version && ` v${row.event_version}`} · {timeText(row.received_at)}
-            {" · "}{row.resolved_at ? "來源查核已恢復" : "待來源查核"}<br />
+            {" · "}{row.correction_fields?.length ? row.resolved_at ? "已更正並建立案件" : "待來源更正"
+              : row.resolved_at ? "來源查核已恢復" : "待來源查核"}<br />
             <code>{row.payload_sha256}</code><br /><small>回執 {row.correlation_id}</small>
           </li>)}</ul>
         </details>}

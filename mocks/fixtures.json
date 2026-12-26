@@ -241,7 +241,11 @@
         "masked_email": null,
         "masked_phone": null
       },
-      "sources": []
+      "sources": [],
+      "identity_review": {
+        "pending": false,
+        "case_ids": []
+      }
     }
   },
   "receive_legendflow_registration": {
@@ -322,6 +326,130 @@
       "reason_code": "synthetic_reason_code",
       "state": "queued",
       "provider_reference": null
+    }
+  },
+  "list_legendflow_registrations": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "get_registration_review": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "version": 1,
+      "state": "unsubmitted",
+      "inconsistency_codes": [],
+      "review_state": "awaiting_review",
+      "blockers": [],
+      "allowed_actions": [],
+      "versions": [
+        {
+          "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+          "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+          "version": 1,
+          "created_at": "2026-11-22T00:00:00Z",
+          "updated_at": "2026-11-22T00:00:00Z",
+          "allowed_actions": [],
+          "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+          "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+          "event_version": 1,
+          "submission_state": "unsubmitted",
+          "state": "unsubmitted",
+          "occurred_at": "2026-11-22T00:00:00Z",
+          "attachments": [],
+          "consents": [],
+          "inconsistency_codes": [],
+          "duplicate_review_case_ids": []
+        }
+      ],
+      "reviews": [],
+      "checks": [],
+      "conflicts": [],
+      "investigations": [],
+      "doubts": [],
+      "company_returns": [],
+      "corrections": [],
+      "answers": [],
+      "customer_messages": null
+    }
+  },
+  "complete_registration_review": {
+    "module": "M01",
+    "request": {
+      "conclusion": "accepted"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "registration_version": 1,
+      "reviewer_id": "971b8651-7f00-5d50-8258-8c145a53d9e5",
+      "conclusion": "accepted",
+      "item_codes": [],
+      "reason_code": null,
+      "ruleset_version": "synthetic_ruleset_version",
+      "reviewed_at": "2026-11-22T00:00:00Z"
+    }
+  },
+  "request_registration_sync_investigation": {
+    "module": "M01",
+    "request": {
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "registration_version": 1,
+      "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
+      "asset_ids": [],
+      "reason_code": "synthetic_reason_code",
+      "requested_by": "65d2e998-abc6-50fe-8e10-32978320812f",
+      "state": "open",
+      "resolution_reason": null,
+      "resolved_by": null,
+      "resolved_at": null
+    }
+  },
+  "resolve_registration_sync_investigation": {
+    "module": "M01",
+    "request": {
+      "outcome": "repaired",
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "registration_version": 1,
+      "source_event_id": "52f35115-7769-5a00-ad5a-041965559783",
+      "asset_ids": [],
+      "reason_code": "synthetic_reason_code",
+      "requested_by": "65d2e998-abc6-50fe-8e10-32978320812f",
+      "state": "open",
+      "resolution_reason": null,
+      "resolved_by": null,
+      "resolved_at": null
     }
   },
   "create_contract_package": {
@@ -452,6 +580,18 @@
       "status": "pending"
     }
   },
+  "get_customer_signature": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "not_started",
+      "session": null,
+      "provider_state": null,
+      "checked_at": "2026-11-22T00:00:00Z"
+    }
+  },
   "receive_customer_signature": {
     "module": "M02",
     "request": {
@@ -475,6 +615,32 @@
       "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295"
     }
   },
+  "get_company_acceptance_review": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "state": "synthetic_state",
+      "customer_signature_id": null,
+      "kyc_status": "pending",
+      "kyc_submission_id": null,
+      "suitability_status": "pending",
+      "suitability_assessment_id": null,
+      "business_clearance": "pending",
+      "business_clearance_id": null,
+      "payment_status": "pending",
+      "payment_id": null,
+      "company_accepted_at": null,
+      "contract_id": null,
+      "decisions": [],
+      "customer_data_return": null
+    }
+  },
   "decide_company_acceptance": {
     "module": "M02",
     "request": {
@@ -486,7 +652,8 @@
       "suitability_assessment_id": "58c2101c-9543-58fb-ab83-06e6d81f6ecc",
       "business_clearance_id": "79f0f74f-2c9e-5f1e-b217-6d5f19d8e613",
       "intended_effective_at": "2026-11-22T00:00:00Z",
-      "payment_condition_version": "synthetic_payment_condition_version"
+      "payment_condition_version": "synthetic_payment_condition_version",
+      "requested_fields": []
     },
     "response_status": 200,
     "response": {
@@ -528,6 +695,8 @@
       "service_starts_at": null,
       "service_ends_at": null,
       "terminated_at": null,
+      "termination_requested_at": null,
+      "termination_effective_at": null,
       "service_selections": [
         {
           "service_code": "synthetic_service_code",
@@ -610,6 +779,8 @@
       "service_starts_at": null,
       "service_ends_at": null,
       "terminated_at": null,
+      "termination_requested_at": null,
+      "termination_effective_at": null,
       "service_selections": [
         {
           "service_code": "synthetic_service_code",
@@ -1032,6 +1203,15 @@
       "case_id": null
     }
   },
+  "list_aml_screenings": {
+    "module": "M04",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null
+    }
+  },
   "receive_aml_screening": {
     "module": "M04",
     "request": {
@@ -1129,6 +1309,44 @@
       "restricted_evidence_ids": [],
       "opened_at": "2026-11-22T00:00:00Z",
       "next_review_due_at": null
+    }
+  },
+  "list_aml_filings": {
+    "module": "M04",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null
+    }
+  },
+  "get_aml_filing": {
+    "module": "M04",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "revisions": []
+    }
+  },
+  "command_aml_filing": {
+    "module": "M04",
+    "request": {
+      "action": "draft",
+      "content": "synthetic_content",
+      "restricted_evidence_ids": [
+        "a5a136e1-36ad-5ee3-ad16-04338390a6c2"
+      ]
+    },
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "revision": 1,
+      "state": "draft",
+      "document_sha256": "eda1a7bdaee08056611f9a59aa815a8030b9243f5c2b59c2babfb59f1de69a74",
+      "approval_sha256": null,
+      "submission_id": null,
+      "receipt": null
     }
   },
   "decide_aml_case": {
@@ -1582,6 +1800,480 @@
         "performance_snapshot": null
       },
       "reviews": []
+    }
+  },
+  "preview_service_impact": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "version": 1,
+      "snapshot_version": 1,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "published_listing_version": null,
+      "status": "known",
+      "reason": null,
+      "pending_decisions": [
+        "change_classification",
+        "change_classification"
+      ],
+      "association_snapshot": null,
+      "active_services": null,
+      "pending_applications": null,
+      "pending_deliveries": null,
+      "non_resumable_services": null,
+      "preview_sha256": null
+    }
+  },
+  "check_resume_readiness": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "paused_source": {
+        "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+        "version": 1,
+        "snapshot_version": 1,
+        "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+        "listing_state": "pending_product",
+        "received_at": "2026-11-22T00:00:00Z",
+        "integrity_codes": []
+      },
+      "action_source": null,
+      "restriction_retained": false,
+      "open_conditions": [],
+      "pending_roles": [],
+      "conditions": [
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        },
+        {
+          "condition": "pause_release",
+          "status": "satisfied",
+          "reason": null,
+          "source": {
+            "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+            "version": 1,
+            "snapshot_version": 1,
+            "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+            "listing_state": "pending_product",
+            "received_at": "2026-11-22T00:00:00Z",
+            "integrity_codes": []
+          },
+          "review": null,
+          "pending_role": null,
+          "details": {}
+        }
+      ],
+      "service_impact": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "record_id": "7c66b628-28d2-51e0-91c3-e62da3396dae",
+        "portfolio_ref": "synthetic_portfolio_ref",
+        "version": 1,
+        "snapshot_version": 1,
+        "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+        "published_listing_version": null,
+        "status": "known",
+        "reason": null,
+        "pending_decisions": [
+          "change_classification",
+          "change_classification"
+        ],
+        "association_snapshot": null,
+        "active_services": null,
+        "pending_applications": null,
+        "pending_deliveries": null,
+        "non_resumable_services": null,
+        "preview_sha256": null
+      },
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "confirm_resume_risk": {
+    "module": "M05",
+    "request": {
+      "expected_portfolio_ref": "synthetic_expected_portfolio_ref",
+      "expected_source_snapshot_sha256": "49b5a583057fb8d1d98bf7763dc84dab6366956bbc05e73cc478ae9875cde2c1",
+      "pause_review_id": "f1687dc7-564d-5f95-8818-ccc867777ff1",
+      "reason_code": "synthetic_reason_code",
+      "evidence_ref": "synthetic_evidence_ref"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": []
+    }
+  },
+  "resume_portfolio_catalog": {
+    "module": "M05",
+    "request": {
+      "expected_portfolio_ref": "synthetic_expected_portfolio_ref",
+      "expected_source_snapshot_sha256": "49b5a583057fb8d1d98bf7763dc84dab6366956bbc05e73cc478ae9875cde2c1",
+      "reason_code": "synthetic_reason_code",
+      "evidence_ref": "synthetic_evidence_ref",
+      "pause_review_id": "f1687dc7-564d-5f95-8818-ccc867777ff1",
+      "resume_scope": {
+        "new_subscriptions": "resume",
+        "existing_services": "resume_verified",
+        "replay_stale_signals": false
+      }
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": [],
+      "resume_summary": {
+        "pause_review_id": "f1687dc7-564d-5f95-8818-ccc867777ff1",
+        "research_review_id": "33b11745-081e-5722-ad2a-fcdaa34db93f",
+        "service_impact_sha256": null,
+        "resume_scope": {
+          "new_subscriptions": "resume",
+          "existing_services": "resume_verified",
+          "replay_stale_signals": false
+        },
+        "resumed_service_refs": [],
+        "non_resumable_services": [],
+        "deferred_application_refs": [],
+        "withheld_delivery_refs": [],
+        "replay_stale_signals": false,
+        "restored_state": "pending_product",
+        "source_recovery_evidence_ref": "synthetic_source_recovery_evidence_ref",
+        "source_freshness_valid_until": "2026-11-22T00:00:00Z",
+        "policy_decision_refs": {
+          "data_freshness": "synthetic_data_freshness",
+          "display_rights": "synthetic_display_rights"
+        },
+        "resume_review_id": "cb1f2259-aac5-52dd-88fd-c415189c35cd"
+      }
+    }
+  },
+  "revise_portfolio_catalog_description": {
+    "module": "M05",
+    "request": {
+      "client_description": {
+        "version": "synthetic_version",
+        "risk_disclosure_version": "synthetic_risk_disclosure_version",
+        "text": "synthetic_text"
+      },
+      "reason_code": "synthetic_reason_code",
+      "evidence_ref": "synthetic_evidence_ref"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": []
+    }
+  },
+  "check_portfolio_catalog_sync": {
+    "module": "M05",
+    "request": {},
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": [],
+      "sync_check": {
+        "result": "accepted",
+        "reason": null
+      }
     }
   },
   "list_member_portfolio_catalog": {
@@ -3071,6 +3763,7 @@
       "state": "draft",
       "expires_at": "2026-12-22T00:00:00Z",
       "signing_block": null,
+      "assignee_signing_block": null,
       "allowed_actions": [],
       "eligible_assignees": [],
       "history": []
@@ -5521,10 +6214,12 @@
       "contract_id": null,
       "contract_state": null,
       "effective_at": null,
+      "termination_effective_at": null,
       "payment": {
         "state": "pending",
         "id": null
       },
+      "refund": null,
       "entitlement": {
         "state": "locked",
         "active_ids": []
@@ -5533,7 +6228,93 @@
         "state": "pending",
         "receipt": null
       },
-      "can_withdraw": false
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
+    }
+  },
+  "revise_subscription_application": {
+    "module": "M02",
+    "request": {
+      "plan_id": "model_signal"
+    },
+    "response_status": 200,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "synthetic_state",
+      "application_version": 1,
+      "plan_id": "model_signal",
+      "policy_status": "TBD",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "package_sha256": null,
+      "fixed_total": null,
+      "portfolios": [],
+      "shared_model_ref": null,
+      "preceding_contract_id": null,
+      "handoff_id": null,
+      "evaluation_version": null,
+      "customer_signature": {
+        "state": "pending",
+        "id": null,
+        "at": null
+      },
+      "checks": {
+        "kyc": "pending",
+        "suitability": "pending",
+        "business_clearance": "pending"
+      },
+      "company_acceptance": "pending",
+      "contract_id": null,
+      "contract_state": null,
+      "effective_at": null,
+      "termination_effective_at": null,
+      "payment": {
+        "state": "pending",
+        "id": null
+      },
+      "refund": null,
+      "entitlement": {
+        "state": "locked",
+        "active_ids": []
+      },
+      "legendflow": {
+        "state": "pending",
+        "receipt": null
+      },
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
+    }
+  },
+  "list_subscription_applications": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "counts": {
+        "company": 0,
+        "external": 0,
+        "customer": 0,
+        "review": 0,
+        "technical": 0,
+        "upcoming": 0,
+        "settled": 0
+      },
+      "as_of": "2026-11-22T00:00:00Z",
+      "next_cursor": null
     }
   },
   "get_subscription_progress": {
@@ -5568,10 +6349,12 @@
       "contract_id": null,
       "contract_state": null,
       "effective_at": null,
+      "termination_effective_at": null,
       "payment": {
         "state": "pending",
         "id": null
       },
+      "refund": null,
       "entitlement": {
         "state": "locked",
         "active_ids": []
@@ -5580,7 +6363,74 @@
         "state": "pending",
         "receipt": null
       },
-      "can_withdraw": false
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
+    }
+  },
+  "retry_subscription_activation": {
+    "module": "M02",
+    "request": {
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 202,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "synthetic_state",
+      "application_version": 1,
+      "plan_id": "model_signal",
+      "policy_status": "TBD",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "package_sha256": null,
+      "fixed_total": null,
+      "portfolios": [],
+      "shared_model_ref": null,
+      "preceding_contract_id": null,
+      "handoff_id": null,
+      "evaluation_version": null,
+      "customer_signature": {
+        "state": "pending",
+        "id": null,
+        "at": null
+      },
+      "checks": {
+        "kyc": "pending",
+        "suitability": "pending",
+        "business_clearance": "pending"
+      },
+      "company_acceptance": "pending",
+      "contract_id": null,
+      "contract_state": null,
+      "effective_at": null,
+      "termination_effective_at": null,
+      "payment": {
+        "state": "pending",
+        "id": null
+      },
+      "refund": null,
+      "entitlement": {
+        "state": "locked",
+        "active_ids": []
+      },
+      "legendflow": {
+        "state": "pending",
+        "receipt": null
+      },
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
     }
   },
   "list_member_portfolio_withdrawable_authorizations": {
@@ -6110,7 +6960,123 @@
       "recommended_portfolios": 0,
       "subscribed_portfolios": 0,
       "match_rate": null,
-      "acceptance_rate": null
+      "acceptance_rate": null,
+      "no_match_reasons": [],
+      "due_reassessments": 0,
+      "completed_reassessments": 0,
+      "overdue_reassessments": 0,
+      "reassessment_rate": null
+    }
+  },
+  "get_portfolio_matching_clarification": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "version": 1,
+      "evaluation_version": null,
+      "stale": false,
+      "profile_updated_at": null,
+      "profile_valid_until": null,
+      "customer_profile": null,
+      "requirements": [],
+      "progress": null,
+      "website_corrections": null,
+      "judgements": [],
+      "allowed_actions": []
+    }
+  },
+  "record_portfolio_matching_judgement": {
+    "module": "M03",
+    "request": {
+      "action": "explain",
+      "reason": "synthetic_reason"
+    },
+    "response_status": 200,
+    "response": {
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "version": 1,
+      "evaluation_version": null,
+      "stale": false,
+      "profile_updated_at": null,
+      "profile_valid_until": null,
+      "customer_profile": null,
+      "requirements": [],
+      "progress": null,
+      "website_corrections": null,
+      "judgements": [],
+      "allowed_actions": []
+    }
+  },
+  "get_portfolio_matching_contract_impact": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "previous": {
+        "evaluation_version": 1,
+        "evaluated_at": "2026-11-22T00:00:00Z",
+        "state": "eligible",
+        "reason": "synthetic_reason",
+        "rule_version": "synthetic_rule_version",
+        "assessment_ref": null,
+        "profile_version": null
+      },
+      "current": {
+        "evaluation_version": 1,
+        "evaluated_at": "2026-11-22T00:00:00Z",
+        "state": "eligible",
+        "reason": "synthetic_reason",
+        "rule_version": "synthetic_rule_version",
+        "assessment_ref": null,
+        "profile_version": null
+      },
+      "is_latest": false,
+      "stale": false,
+      "portfolios": [],
+      "status": "known",
+      "reason": null,
+      "association_snapshot": {
+        "source_version": 1,
+        "observed_at": "2026-11-22T00:00:00Z",
+        "valid_until": "2026-12-22T00:00:00Z",
+        "complete": true
+      },
+      "affected_contracts": {
+        "items": [],
+        "count": 0
+      },
+      "unaffected_contracts": {
+        "items": [],
+        "count": 0
+      },
+      "other_contracts": {
+        "items": [],
+        "count": 0
+      },
+      "ended_contracts": {
+        "items": [],
+        "count": 0
+      },
+      "upgrade_requests": {
+        "items": [],
+        "count": 0
+      }
+    }
+  },
+  "get_customer_available_services": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "evaluated_at": null,
+      "state": "available",
+      "declined": false,
+      "services": [],
+      "selected_portfolio_refs": []
     }
   },
   "get_payment_trace": {
@@ -6653,6 +7619,266 @@
       "responsible_role": null,
       "allowed_actions": [],
       "timeline": []
+    }
+  },
+  "list_security_incidents": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "unreadable": 0
+    }
+  },
+  "get_security_incident": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 0,
+      "impact": "unknown",
+      "contained": false,
+      "containment": "none",
+      "preserved": false,
+      "approval": "pending",
+      "deadline": "pending_approval",
+      "repair": "unverified",
+      "notification": "pending_approval",
+      "complete": false,
+      "allowed_actions": []
+    }
+  },
+  "act_on_security_incident": {
+    "module": "M14",
+    "request": {
+      "action": "assess"
+    },
+    "response_status": 200,
+    "response": {
+      "incident_id": "9438c6fe-d378-5e32-a241-b9f8972e71c6",
+      "version": 1,
+      "action": "assess"
+    }
+  },
+  "get_security_incident_investigation": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 0,
+      "impact": "unknown",
+      "contained": false,
+      "containment": "none",
+      "preserved": false,
+      "approval": "pending",
+      "deadline": "pending_approval",
+      "repair": "unverified",
+      "notification": "pending_approval",
+      "complete": false,
+      "material": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "incident_id": "9438c6fe-d378-5e32-a241-b9f8972e71c6",
+        "revision": 1,
+        "origin": "monitor",
+        "detected_at": "2026-11-22T00:00:00Z",
+        "owner_id": "fff95a62-0757-5c23-b0c2-8f7448282439",
+        "severity": "synthetic_severity",
+        "investigation_id": "3b8af20e-ef14-59e8-8450-ba6b47c39f40",
+        "systems": [],
+        "data_classes": [],
+        "groups": [],
+        "unresolved": [],
+        "policy_version": null,
+        "repair_sha256": null,
+        "notices": null,
+        "synthetic": false
+      },
+      "digest": "a76b5d1651497710ef0ce4bc132b4363cc3fac6334e89449627c5195de414732",
+      "revisions": []
+    }
+  },
+  "get_security_incident_approved_notice": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "content_sha256": "140eb2203aff983f4b851abc376d7ad60ab6ce60683cf790f7adb701871df4c1"
+    }
+  },
+  "list_privacy_requests": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "unreadable": 0
+    }
+  },
+  "get_privacy_request": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "request_id": "cce1ce7a-79ad-5ea1-aa92-3a9f54a80781",
+      "version": 1,
+      "status": "needs_supplement",
+      "missing": [],
+      "received_at": "2026-11-22T00:00:00Z",
+      "kind": "access",
+      "target": null,
+      "allowed_actions": [],
+      "evidence": null,
+      "approval": null,
+      "decisions": [],
+      "operations": []
+    }
+  },
+  "act_on_privacy_request": {
+    "module": "M14",
+    "request": {
+      "action": "receive"
+    },
+    "response_status": 200,
+    "response": {
+      "request_id": "cce1ce7a-79ad-5ea1-aa92-3a9f54a80781",
+      "version": 1,
+      "action": "receive",
+      "status": "needs_supplement"
+    }
+  },
+  "get_privacy_request_case_view": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "status": "needs_supplement",
+      "received_at": "2026-11-22T00:00:00Z",
+      "missing": [],
+      "customer_result": null
+    }
+  },
+  "list_vendor_engagements": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "unreadable": 0
+    }
+  },
+  "get_vendor_engagement": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 0,
+      "status": "new",
+      "allowed_actions": [],
+      "scope": {
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "engagement_id": "514d7fd2-4abd-5cad-9739-9cc2fec52fdd",
+        "vendor_id": "83fb40d6-1a47-5c31-a469-2aeb338782af",
+        "service_id": "307854a5-ef8d-50bc-a82b-4136283706df",
+        "version": 1,
+        "contract_version_id": "05871838-5747-5174-a1b9-82b1de0b5302",
+        "purpose": "synthetic_purpose",
+        "data_classes": [],
+        "access_scope": [],
+        "cost": "synthetic_cost",
+        "currency": "TWD",
+        "synthetic": false,
+        "valid_until": null
+      },
+      "scope_digest": "1ba1d5c541d6cf53cdc3d721b32bfa1150f73169c68cb3d6d6b35a8557ddd245",
+      "target": null,
+      "assessment": null,
+      "missing": [],
+      "obligations": [],
+      "remaining": [],
+      "expired": false,
+      "escalation": null,
+      "proposals": []
+    }
+  },
+  "act_on_vendor_engagement": {
+    "module": "M14",
+    "request": {
+      "action": "submit"
+    },
+    "response_status": 200,
+    "response": {
+      "engagement_id": "514d7fd2-4abd-5cad-9739-9cc2fec52fdd",
+      "version": 1,
+      "action": "submit",
+      "status": "pending"
+    }
+  },
+  "get_vendor_eligibility": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "eligible": false
+    }
+  },
+  "list_recovery_drills": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "points": [],
+      "targets": null,
+      "allowed_actions": []
+    }
+  },
+  "get_recovery_drill": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "drill_id": "be63f06f-9fb8-5673-8f4c-3e1e66e58dad",
+      "version": 1,
+      "status": "review",
+      "attempts": [
+        {
+          "attempt": 1,
+          "point": {
+            "point_id": "48030768-aa13-55e8-a24b-febbb65d7c22",
+            "label": "synthetic_label",
+            "datasets": [
+              "synthetic_datasets"
+            ],
+            "batch_sha256": "f40494f8952d91223ba4168f87ddfca871b97166459165e2d8becc3e345bd9f7",
+            "taken_at": "2026-11-22T00:00:00Z"
+          },
+          "targets": null,
+          "digest": "a76b5d1651497710ef0ce4bc132b4363cc3fac6334e89449627c5195de414732",
+          "requested_by": "65d2e998-abc6-50fe-8e10-32978320812f",
+          "requested_at": "2026-11-22T00:00:00Z",
+          "returned": null,
+          "approval": null,
+          "run_by": null,
+          "report": null,
+          "verification": null,
+          "target_result": "target_not_approved"
+        }
+      ],
+      "plan_change": null,
+      "allowed_actions": []
+    }
+  },
+  "act_on_recovery_drill": {
+    "module": "M14",
+    "request": {
+      "action": "request"
+    },
+    "response_status": 200,
+    "response": {
+      "drill_id": "be63f06f-9fb8-5673-8f4c-3e1e66e58dad",
+      "version": 1,
+      "action": "request",
+      "status": "review"
     }
   },
   "ingest_decision_event": {

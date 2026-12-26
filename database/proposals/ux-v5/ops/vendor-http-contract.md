@@ -1,5 +1,7 @@
 # UC-21-F 供應商治理 HTTP 契約提案
 
+> 已登錄為正式契約。現行欄位與差異以[登錄紀錄](governance-registration.md)及 `api/openapi.yaml` 為準，本文保留原提案內容。
+
 [UX5-OPS 工作包](../../../../project/ux-v5-workpackets/UX5-OPS.md) 的 S21.2「供應商風險與合約」使用本提案接回 [DEV-8 治理契約](vendor-governance-contract.md)。[create_vendor_router](../../../../apps/api/src/modules/recovery/vendor_http.py) 接收平台 `Authenticator` 及已組裝的 [VendorGovernance](../../../../apps/api/src/modules/recovery/vendor.py)。僅在[專項](../../../../tests/modules/recovery/test_ux5_vendor_http.py) 掛載。未登錄共享路由、OpenAPI、權限、資料表或事件。
 
 ## 資源與身分

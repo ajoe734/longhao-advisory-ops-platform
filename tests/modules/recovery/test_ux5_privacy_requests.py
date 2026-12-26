@@ -1,5 +1,4 @@
-"""UC-21-E through the real CommandBus, atomic store and an isolated proposal catalog."""
-import json
+"""UC-21-E through the real CommandBus, atomic store and the generated event catalog."""
 from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -8,7 +7,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from longhao_platform.bus import CommandBus
-from longhao_platform.contracts import ROOT, EventCatalog, EventDefinition
+from longhao_platform.contracts import EventCatalog, PlatformConfig
 from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import Command, PlatformError, Principal
 from modules.recovery.privacy import AGGREGATE, COMMAND, EVENT, PrivacyRequests
@@ -16,25 +15,9 @@ from modules.recovery.privacy_ports import Original, Receipt, ScopeItem
 
 
 @pytest.fixture
-def catalog(tmp_path):
-    # Preserve envelope validation. Only this test catalog knows the proposed event.
-    schema = json.loads((ROOT / "events/schemas/operations.recovery_recorded.v1.schema.json").read_text())
-    schema.pop("$id")
-    schema["title"] = EVENT
-    fields = schema["properties"]
-    fields["event_type"]["const"] = EVENT
-    fields["aggregate_type"]["const"] = AGGREGATE
-    fields["payload"] = {
-        "type": "object", "additionalProperties": False, "required": ["action", "status"],
-        "properties": {
-            "action": {"enum": ["receive", "refresh", "assess", "approve", "process", "reply", "lookup"]},
-            "status": {"enum": ["needs_supplement", "ready", "review", "approved", "processing",
-                                "reply_ready", "reply_pending", "returned", "responded"]},
-        },
-    }
-    path = tmp_path / "proposal.json"
-    path.write_text(json.dumps(schema))
-    return EventCatalog([EventDefinition(EVENT, "1.0.0", "M14", (), AGGREGATE, "internal", path)])
+def catalog(_tmp_path=None):
+    # The workbench bridge also calls this fixture with its temporary directory.
+    return EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
 
 
 class SyntheticSources:
@@ -258,7 +241,7 @@ def test_delete_conflicts_and_safe_case_projection(case):
     reply = case.operations()[-1]
     result = case.confirm(reply, "delivered")
     projection = case.core.case_view(case.service, case.uid)
-    assert set(projection) == {"status", "received_at", "customer_result"}
+    assert set(projection) == {"status", "received_at", "missing", "customer_result"}
     assert projection["customer_result"]["outcome"] == "limited"
     assert {item["category"]: item["reason"] for item in projection["customer_result"]["items"]} == {
         "contact": "schedule_pending", "contract": "preservation_required", "profile": "limited", "consent": "limited",
@@ -492,8 +475,7 @@ def test_maker_cannot_approve_even_with_two_roles(case):
 
 
 def test_missing_event_contract_aborts_state_audit_outbox_and_receipt(catalog):
-    canonical = EventCatalog.load(ROOT / "events/registry.json")
-    case = Scenario(canonical)
+    case = Scenario(EventCatalog([]))
     command = case.command("receive")
     case.reject(command, case.owner, 500, "EVENT_CONTRACT_NOT_REGISTERED")
     assert case.effects() == (None, [], ())

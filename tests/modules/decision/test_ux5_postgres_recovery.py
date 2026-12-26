@@ -378,6 +378,44 @@ def test_member_binding_recovery_resolves_only_the_original_quarantine(pg):
     assert _counts(pg) == (1, 1, 0, 2, 1)
 
 
+def test_refused_content_is_kept_corrected_and_resolved_after_restart(pg):
+    inbox, repository = _inbox(pg.dsn, pg.tenant)
+    other, other_repository = _inbox(pg.dsn, OTHER)
+    event = _event(pg.tenant, _model_source(pg.tenant))
+
+    def changed(**change):
+        body = {name: value for name, value in {**event, **change}.items() if name != "payload_sha256" and value != "absent"}
+        return {**body, "payload_sha256": canonical_hash(body)}
+
+    company = changed(portfolio={**event["portfolio"], "owner_ref": "OTHER-COMPANY-SYN"})
+    blank, absent = changed(rationale=" "), changed(rationale="absent")
+    for service, sent, code in [(inbox, company, "DECISION_SOURCE_SCOPE"), (inbox, blank, "DECISION_RATIONALE_REQUIRED"),
+                                (inbox, blank, "DECISION_RATIONALE_REQUIRED"), (other, blank, "DECISION_RATIONALE_REQUIRED")]:
+        with pytest.raises(PlatformError) as caught:
+            service.ingest(service.repository.tenant_id, ADAPTER_ACTOR, sent, "ingest:" + sent["payload_sha256"], str(uuid4()))
+        assert caught.value.code == code
+    refusal = PlatformError(422, "DECISION_SCHEMA_INVALID", "請核對必填欄位與格式。")
+    for _ in range(2):
+        inbox.keep_incomplete(pg.tenant, ADAPTER_ACTOR, absent, ["rationale"], refusal, str(uuid4()))
+    pending = repository.snapshot().source_quarantine
+    assert {key[2]: (row["reason_code"], row["resolved_at"]) for key, row in pending.items()} == {
+        company["payload_sha256"]: ("DECISION_SOURCE_SCOPE", None),
+        blank["payload_sha256"]: ("DECISION_RATIONALE_REQUIRED", None),
+        absent["payload_sha256"]: ("DECISION_SCHEMA_INVALID", None),
+    }
+    # No case and no outbox event. Three audits here, one for the other tenant, and the key a 403 always keeps.
+    assert _counts(pg) == (0, 1, 0, 4, 0)
+
+    restarted, _ = _inbox(pg.dsn, pg.tenant)
+    accepted, duplicate = restarted.ingest(pg.tenant, ADAPTER_ACTOR, event, "ingest:corrected", str(uuid4()))
+    store = repository.snapshot()
+    assert not duplicate and list(store.cases) == [accepted["decision_case_id"]] and len(store.outbox) == 1
+    assert all(row["resolved_at"] for row in store.source_quarantine.values())
+    assert {key: {**row, "resolved_at": None} for key, row in store.source_quarantine.items()} == pending
+    (foreign,) = other_repository.snapshot().source_quarantine.values()
+    assert foreign["resolved_at"] is None
+
+
 def _receive(dsn, tenant, original):
     inbox, _ = _inbox(dsn, tenant)
     accepted, _ = inbox.ingest(tenant, ADAPTER_ACTOR, original, "ingest:original", str(uuid4()))

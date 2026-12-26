@@ -3,12 +3,11 @@ import type { Contract, Entitlement, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 export function ContractEntitlementDetail({
-  contractState, entitlementsState, onSuspend, onTerminate, onReload,
+  contractState, entitlementsState, onSuspend, onReload,
 }: {
   contractState: ViewState<Contract>;
   entitlementsState: ViewState<Entitlement[]>;
   onSuspend: (entitlementId: string, etag: string, reasonCode: string, evidenceRef: string) => void;
-  onTerminate: (reasonCode: string, evidenceId: string) => void;
   onReload: () => void;
 }) {
   const [reasonCode, setReasonCode] = useState("");
@@ -22,7 +21,6 @@ export function ContractEntitlementDetail({
   }
 
   const contract = contractState.value as Contract;
-  const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract");
 
   return (
     <section className="m02-panel" aria-labelledby="contract-detail-title">
@@ -33,7 +31,7 @@ export function ContractEntitlementDetail({
         <dt>契約編號</dt><dd>{contract.id}</dd>
         <dt>狀態</dt><dd>{contract.state}</dd>
         <dt>生效時間</dt><dd>{contract.effective_at ?? "尚未生效"}</dd>
-        <dt>終止時間</dt><dd>{contract.terminated_at ?? "未終止"}</dd>
+        <dt>終止時間</dt><dd>{contract.terminated_at ?? (contract.termination_effective_at ? `已登記，服務至 ${contract.termination_effective_at}` : "未終止")}</dd>
         <dt>服務期間</dt><dd>{contract.service_starts_at ?? "—"} ～ {contract.service_ends_at ?? "—"}</dd>
       </dl>
 
@@ -77,13 +75,7 @@ export function ContractEntitlementDetail({
       <form aria-label="手動例外操作">
         <label>原因代碼<input required maxLength={80} value={reasonCode} onChange={(event) => setReasonCode(event.target.value)} /></label>
         <label>證據 ID<input required value={evidenceRef} onChange={(event) => setEvidenceRef(event.target.value)} /></label>
-        <button
-          disabled={!canTerminate || !reasonCode.trim() || !evidenceRef.trim()}
-          onClick={(event) => { event.preventDefault(); onTerminate(reasonCode.trim(), evidenceRef.trim()); }}
-        >
-          終止契約
-        </button>
-        <p>終止僅停止對應服務；契約與簽署原件仍可稽核，受保全物件不會被刪除。手動暫停／終止需獨立權限、理由與證據，不能略過法遵 mandatory gate。</p>
+        <p>暫停需獨立權限、理由與證據，不能略過法遵 mandatory gate。續約與終止請由「契約變更、續期與終止」處理；契約與簽署原件仍可稽核。</p>
       </form>
     </section>
   );

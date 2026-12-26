@@ -78,6 +78,10 @@ class PrivacyAccess(Protocol):
 
 
 class PrivacyOriginals(Protocol):
+    def requests(self, tenant_id: UUID) -> tuple[UUID, ...]:
+        """Every canonical request, including those not yet received."""
+        ...
+
     def read(self, tenant_id: UUID, request_id: UUID) -> Original | None:
         """Resolve from a consistent local snapshot, including policy and hold gates."""
         ...

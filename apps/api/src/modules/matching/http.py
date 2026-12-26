@@ -9,10 +9,18 @@ from fastapi.responses import JSONResponse
 
 from longhao_platform.types import PlatformError
 
+from .service import HANDLINGS, JUDGEMENTS
+from .work_items import PATH as WORK_ITEMS_PATH
+
 
 def _staff(context):
     if context.principal_type != "staff" or "suitability_reviewer" not in context.roles:
         raise PlatformError(403, "matching_staff_required", "需要適合度審查人員權限。")
+
+
+def _sales(context):
+    if context.principal_type != "staff" or "sales" not in context.roles:
+        raise PlatformError(403, "matching_sales_required", "需要業務人員權限。")
 
 
 def _member(context):
@@ -85,6 +93,47 @@ def router_for(service, resolve_context):
         result = service.get((context.tenant_id, _customer_id(customer_id)), run_version=None if version is None else _positive(version))
         return _response(result)
 
+    @router.get(staff_path + "/clarification", operation_id="get_portfolio_matching_clarification")
+    def clarification(request: Request, customer_id: str):
+        context = resolve_context(request)
+        _staff(context)
+        version = request.query_params.get("evaluation_version")
+        return _response(service.clarification((context.tenant_id, _customer_id(customer_id)),
+                                               run_version=None if version is None else _positive(version)))
+
+    @router.post(staff_path + "/clarification", operation_id="record_portfolio_matching_judgement")
+    async def record_judgement(request: Request, customer_id: str):
+        context = resolve_context(request)
+        _staff(context)
+        key, expected, payload = await _command(request)
+        action = payload.get("action")
+        if action not in tuple(JUDGEMENTS):
+            raise PlatformError(422, "matching_invalid_action", "請選擇有效的判斷結論。")
+        fields = {"action", "reason"} | ({"contract_id", "handling"} if action == "propose_service_handling" else set())
+        reason = payload.get("reason")
+        if set(payload) != fields or not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
+            raise PlatformError(422, "matching_invalid_judgement", "請填寫 1 至 1000 字的理由，且不要附加其他欄位。")
+        contract_id, handling = payload.get("contract_id"), payload.get("handling")
+        if action == "propose_service_handling":
+            if handling not in tuple(HANDLINGS):
+                raise PlatformError(422, "matching_invalid_judgement", "請選擇續行、限縮新建議或契約調整。")
+            try:
+                contract_id = str(UUID(contract_id))
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise PlatformError(422, "matching_invalid_judgement", "契約 ID 格式錯誤。") from exc
+        # The contract source reauthorizes this purpose. It is fixed here, never taken from the request.
+        result, replayed = service.record_judgement(
+            replace(context, purpose="suitability_review"), _customer_id(customer_id), key, expected, action, reason.strip(),
+            contract_id=contract_id, handling=handling, correlation_id=request.state.correlation_id,
+        )
+        return _response(result, replayed)
+
+    @router.get("/customers/{customer_id}/available-services", operation_id="get_customer_available_services")
+    def available_services(request: Request, customer_id: str):
+        context = resolve_context(request)
+        _sales(context)
+        return service.available_services((context.tenant_id, _customer_id(customer_id)))
+
     @router.get(staff_path + "/contract-impact", operation_id="get_portfolio_matching_contract_impact")
     def contract_impact(request: Request, customer_id: str):
         context = resolve_context(request)
@@ -136,6 +185,17 @@ def router_for(service, resolve_context):
             correlation_id=request.state.correlation_id,
         )
         return _response(result, replayed)
+
+    # Read by the shared workbench only, like the M01 source. Not a published operation.
+    @router.get(WORK_ITEMS_PATH, include_in_schema=False)
+    def work_items(request: Request):
+        context = resolve_context(request)
+        if context.principal_type != "staff" or context.roles.isdisjoint(
+                {"cms_operator", "contract_operator", "suitability_reviewer"}):
+            raise PlatformError(403, "matching_work_items_denied", "此身分沒有適合度交接工作。")
+        if request.query_params:
+            raise PlatformError(422, "UNSUPPORTED_WORK_ITEM_QUERY")
+        return service.work_items(context)
 
     @router.get("/portfolio-matching/metrics", operation_id="get_portfolio_matching_metrics")
     def metrics(request: Request):

@@ -568,7 +568,6 @@ def let_the_source_expire(p):
     return source, record
 
 
-@product_gap("G4", "資料過期後，負責顧問看不到工作區")
 def test_uc09_b_n01_gap_the_advisor_still_sees_the_restricted_workspace(portfolio):
     p = portfolio
     let_the_source_expire(p)

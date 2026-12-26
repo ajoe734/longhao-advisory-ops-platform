@@ -43,6 +43,8 @@ async function mount(t, respond) {
     actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
   const requests = [];
   window.fetch = async (url, init) => {
+    // The page's own read of answers and requirements is covered by ux5-clarification-case.test.mjs.
+    if (url.includes("/clarification") && !init.method && !window.document.querySelector("dialog[open]")) return new Promise(() => {});
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [
       actor, { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
@@ -71,7 +73,8 @@ const metricsPath = `/api/v1/portfolio-matching/metrics?cohort=${encodeURICompon
 const metrics = {
   cohort: view.cohort, as_of: "2026-12-12T02:21:00.123456Z",
   evaluated_members: 4, matched_members: 3, recommended_portfolios: 5, subscribed_portfolios: 2,
-  match_rate: 0.75, acceptance_rate: 0.4,
+  match_rate: 0.75, acceptance_rate: 0.4, no_match_reasons: [{ reason: "risk_outside_profile", members: 1 }],
+  due_reassessments: 2, completed_reassessments: 1, overdue_reassessments: 1, reassessment_rate: 0.5,
 };
 
 function workspace(t, nextMetrics) {

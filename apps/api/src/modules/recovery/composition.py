@@ -12,7 +12,8 @@ from longhao_platform.bus import CommandBus
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, Principal
 
-from . import privacy, privacy_ports, security_incident, security_incident_ports, vendor, vendor_ports
+from . import drill_ports, privacy, privacy_ports, security_incident, security_incident_ports, vendor, vendor_ports
+from .drill import RecoveryDrills
 from .privacy import PrivacyRequests
 from .privacy_ports import PrivacyAccess, PrivacyOriginals, PrivacyReceipts
 from .security_incident import SecurityIncidents
@@ -38,6 +39,7 @@ class _Unavailable:
         raise PlatformError(503, "GOVERNANCE_SOURCE_UNAVAILABLE")
 
     impact = evidence = read = scope = assessment = lookup = _missing
+    incidents = requests = engagements = points = targets = run = report = _missing
 
 
 _CLOSED = _Unavailable()
@@ -56,6 +58,8 @@ class GovernancePorts:
     vendor_scopes: VendorScopes = _CLOSED
     vendor_assessments: VendorAssessments = _CLOSED
     vendor_receipts: VendorReceipts = _CLOSED
+    drill_access: drill_ports.DrillAccess = _CLOSED
+    drill_source: drill_ports.DrillSource = _CLOSED
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +68,7 @@ class RecoveryServices:
     incidents: SecurityIncidents
     privacy: PrivacyRequests
     vendors: VendorGovernance
+    drills: RecoveryDrills
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,18 +99,24 @@ class _StoredIncidents(SecurityIncidents):
     view = _query(SecurityIncidents.view)
     investigation = _query(SecurityIncidents.investigation)
     approved_notice = _query(SecurityIncidents.approved_notice)
+    list = _query(SecurityIncidents.list)
 
 
 class _StoredPrivacy(PrivacyRequests):
     execute = _command(PrivacyRequests.execute)
     view = _query(PrivacyRequests.view)
     case_view = _query(PrivacyRequests.case_view)
+    list = _query(PrivacyRequests.list)
 
 
 class _StoredVendors(VendorGovernance):
     execute = _command(VendorGovernance.execute)
     view = _query(VendorGovernance.view)
     eligible = _query(VendorGovernance.eligible)
+    list = _query(VendorGovernance.list)
+
+    def _engaged(self, scope):
+        return self.bus.store.open_vendor_case(scope)
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +230,13 @@ def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld | None) -> 
             raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
         services = getattr(runtime, "_recovery_services", None)
         if services is None:
-            binding = getattr(runtime, "_governance_binding", _Binding(GovernancePorts()))
+            binding = getattr(runtime, "_governance_binding", None)
+            if binding is None and world is not None and runtime.config.environment != "production":
+                # Like every other module, the development world supplies synthetic originals.
+                from .synthetic import synthetic_ports
+
+                binding = _Binding(synthetic_ports(runtime.commands.store, world))
+            binding = binding or _Binding(GovernancePorts())
             ports = binding.ports
             if binding.persistent_bus is None:
                 bus = runtime.commands
@@ -242,6 +259,13 @@ def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld | None) -> 
                     bus, ports.vendor_scopes, ports.vendor_assessments, ports.vendor_receipts,
                     access=_access(ports.vendor_access, scope=ports.vendor_scopes,
                                    assessment=ports.vendor_assessments, lookup=ports.vendor_receipts),
+                ),
+                # 0010 stores only the three case types above. Drills wait for the proposed migration
+                # and have no trusted source yet, so a non-synthetic runtime keeps them closed.
+                drills=RecoveryDrills(
+                    runtime.commands, ports.drill_source,
+                    _access(ports.drill_access, points=ports.drill_source, targets=ports.drill_source,
+                            run=ports.drill_source, report=ports.drill_source),
                 ),
             )
             # S21.2 RecoveryWorld checks the identity of the seeded provider workbench.

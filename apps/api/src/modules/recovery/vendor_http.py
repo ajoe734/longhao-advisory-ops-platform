@@ -92,6 +92,13 @@ def create_vendor_router(authenticator: Authenticator, governance: VendorGoverna
             raise PlatformError(400, "UNTRUSTED_TENANT_HEADER")
         return authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
 
+    @router.get("", operation_id="list_vendor_engagements")
+    def listing(request: Request):
+        actor = principal(request)
+        if request.query_params:
+            raise PlatformError(422, "VENDOR_INPUT_INVALID")
+        return _response(governance.list(actor))
+
     @router.get("/{engagement_id}", operation_id="get_vendor_engagement")
     def view(request: Request, engagement_id: str):
         actor = principal(request)

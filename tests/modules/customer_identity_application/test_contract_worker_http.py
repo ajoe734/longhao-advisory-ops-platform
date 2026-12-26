@@ -36,7 +36,7 @@ from conftest import (
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_all_18_openapi_operations_have_http_routes():
+def test_every_openapi_operation_has_an_http_route():
     specification = yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))
     published = {
         (method.upper(), path, operation["operationId"])
@@ -44,16 +44,17 @@ def test_all_18_openapi_operations_have_http_routes():
         for method, operation in methods.items()
         if isinstance(operation, dict) and operation.get("x-module") == "M01"
     }
-    assert len(published) == 18
+    assert len(published) == 23
     assert {operation for _, _, operation in published} == {
         "create_customer", "list_customers", "get_customer", "update_customer", "link_external_identity",
         "propose_customer_merge", "list_customer_merges", "get_customer_merge", "decide_customer_merge",
         "create_application", "list_applications", "get_application", "withdraw_application", "record_consent",
         "get_customer_360", "receive_legendflow_registration", "get_legendflow_registration", "request_legendflow_correction",
+        "list_legendflow_registrations", "get_registration_review", "complete_registration_review",
+        "request_registration_sync_investigation", "resolve_registration_sync_investigation",
     }
-    proposed = ("GET", "/legendflow/registrations", "list_legendflow_registrations")
-    assert len(ROUTES) == 19
-    assert set(ROUTES) == published | {proposed}
+    assert len(ROUTES) == len(published)
+    assert set(ROUTES) == published
 
 
 def test_controller_returns_etag_problem_and_replay_headers(m01, operator):

@@ -84,6 +84,16 @@ class Originals(Sources):
         return self.service_plan, self.service_plan and reading(self.service_plan, self.now, **self.availability)
 
 
+def preceding_service_end(host, contract_id):
+    """Read the effective contract's latest service end from the trusted M02 repository."""
+    contract = host.world.modules["M02"].repository.snapshot().contracts.get((host.world.tenant_id, contract_id))
+    if contract is None or contract.status != "effective":
+        return None
+    ends = [datetime.fromisoformat(row["ends_at"].replace("Z", "+00:00"))
+            for row in contract.terms_snapshot.get("service_windows", ())]
+    return max(ends) if ends else None
+
+
 class Case:
     """One quote on its own opportunity. Each write goes through HTTP and remembers the reply."""
 
@@ -95,8 +105,10 @@ class Case:
 
     def assign(self, owner, opportunity):
         self.opportunity = opportunity
-        self.originals.binding = QuoteScope(self.host.world.tenant_id, opportunity, self.customer, self.contract,
-                                            actor_id(owner))
+        self.originals.binding = QuoteScope(
+            self.host.world.tenant_id, opportunity, self.customer, self.contract, actor_id(owner),
+            preceding_service_end=preceding_service_end(self.host, self.contract),
+        )
 
     def send(self, persona, method, path, body=None, *, version=None, key=None, prefix=""):
         headers = {"Authorization": prefix + PERSONAS_BY_KEY[persona].authorization}
@@ -560,7 +572,6 @@ def test_gap_d_e01_an_accepted_quote_lists_the_open_conditions(case):
     assert tells(body, "application", "contract", "payment"), body
 
 
-@gap("G12: a service start that overlaps or leaves a break is approved without a warning")
 @pytest.mark.parametrize("days", [-10, 10], ids=["overlap", "break"])
 def test_gap_d_e02_a_start_date_that_conflicts_with_the_contract_is_shown(host, case, days):
     end = current_service(host)["service_end"]

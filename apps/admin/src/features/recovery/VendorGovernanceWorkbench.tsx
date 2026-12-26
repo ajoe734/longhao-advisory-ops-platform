@@ -1,20 +1,23 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ActionBar, StatePanel, confirmImpact } from "../../shell/states";
 import { RecoveryProblem } from "./api";
+import { CaseQueue } from "./CaseQueue";
 import { accessLost, time } from "./view";
 import {
   command, controls, getEligibility, getVendor, isEngagementId, outcomes, sendVendor, stages,
-  type Action, type Command, type Receipt, type VendorView,
+  type Action, type Command, type Receipt, type VendorRow, type VendorView,
 } from "./vendor-api";
 
 const labels: Record<Action, string> = {
   submit: "送審供應商方案", approve: "核定本版方案", begin_exit: "啟動退出查證", check_exit: "查證未完成項目",
+  escalate: "轉資安事件處理",
 };
 const impacts: Record<Action, string> = {
   submit: "依原案範圍與條款建立提案，缺件須補正，齊備後由另一人核定。",
   approve: "核定所列提案與合約範圍。取用前仍須重查資格，不會開通帳號。",
   begin_exit: "停止取用資格，逐版建立資料與存取查證項目，不會對外撤權或停付。",
   check_exit: "只查尚缺證明的原操作，證明齊備才結案。",
+  escalate: "將尚缺證明的項目交資安事件處理。退出仍維持未完成。",
 };
 
 function explain(error: unknown) {
@@ -25,6 +28,8 @@ function explain(error: unknown) {
   }
   if (error.status === 401) return "登入已失效，請重新登入。";
   if (error.message === "VENDOR_INDEPENDENT_APPROVAL_REQUIRED") return "送審、評估與核定須由不同人員辦理。";
+  if (error.message === "VENDOR_SERVICE_ALREADY_ENGAGED") return "同一供應商與服務已有未退出案件，請在原案續約、變更或退出。";
+  if (error.message === "VENDOR_TERM_EXPIRED") return "合約期間已屆滿，請由來源提供續約版本或辦理退出。";
   if (error.status === 403) return "此身分無權執行本案操作，請洽授權人員。";
   if (error.message === "VENDOR_NOT_FOUND") return "查無原案或已無權查看。";
   if ([404, 405, 501].includes(error.status)) return "供應商路由尚未掛載或契約不符。";
@@ -77,7 +82,14 @@ function nextAction(view: VendorView, eligible?: boolean): Action | undefined {
   if ((status === "new" || status === "review_required") && allowed_actions.includes("submit")) return "submit";
   if (status === "review" && allowed_actions.includes("approve")) return "approve";
   if (status === "approved" && eligible === true && allowed_actions.includes("begin_exit")) return "begin_exit";
+  if (status === "review_required" && allowed_actions.includes("begin_exit")) return "begin_exit";
   if (status === "exiting" && allowed_actions.includes("check_exit")) return "check_exit";
+}
+
+// The other valid course for the same state. It never replaces the primary action.
+function otherAction(view: VendorView, primary?: Action): Action | undefined {
+  const other = view.status === "exiting" ? "escalate" : view.status === "review_required" ? "begin_exit" : undefined;
+  return other && other !== primary && view.allowed_actions?.includes(other) ? other : undefined;
 }
 
 export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof fetch; onBack: () => void }) {
@@ -96,6 +108,7 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
   const waiting = requests.get(id);
   const view = current?.view;
   const action = view && !waiting && !busy ? nextAction(view, eligible) : undefined;
+  const other = view && !waiting && !busy ? otherAction(view, action) : undefined;
 
   useLayoutEffect(() => {
     field.current?.focus();
@@ -120,18 +133,18 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
     setError(error instanceof Error ? error : new Error());
   }
 
-  async function load(signal: AbortSignal) {
+  async function load(signal: AbortSignal, uid = id) {
     setBusy("read");
     setCurrent(undefined);
     try {
-      const fresh = await getVendor(fetcher, id, signal);
+      const fresh = await getVendor(fetcher, uid, signal);
       if (signal.aborted) return;
-      const attempt = requests.get(id);
+      const attempt = requests.get(uid);
       if (attempt && source(fresh) !== attempt.source) throw new RecoveryProblem(404, "VENDOR_NOT_FOUND");
       const receipt = attempt?.receipt;
       if (receipt) {
         if (!consistent(fresh, receipt)) throw new Error("STALE_VENDOR_READ");
-        requests.delete(id);
+        requests.delete(uid);
         setNotice("已核對操作回執，以下為目前原案。");
       }
       setCurrent({ view: fresh, at: time(new Date().toISOString()) });
@@ -145,16 +158,16 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
     }
   }
 
-  function query() {
+  function query(uid = id) {
     if (active.current) return;
-    if (!isEngagementId(id)) {
+    if (!isEngagementId(uid)) {
       setInvalid(true);
       field.current?.focus();
       return;
     }
-    clear(id);
+    clear(uid);
     active.current = new AbortController();
-    void load(active.current.signal);
+    void load(active.current.signal, uid);
   }
 
   async function checkEligibility() {
@@ -183,17 +196,17 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
   // The store checks a scoped receipt before CAS. A strictly newer authorized
   // view prevents a missing receipt from causing a first execution on replay.
   const replayable = waiting && !waiting.conflict && !waiting.receipt && view && view.version > waiting.original.version;
-  async function send() {
-    if (active.current || !view || requests.get(id) !== waiting || (!action && !replayable)) return;
+  async function send(chosen = action) {
+    if (active.current || !view || requests.get(id) !== waiting || (!chosen && !replayable)) return;
     let attempt = waiting;
-    if (action) {
+    if (chosen) {
       const { scope } = view;
       if (!confirmImpact({
-        subject: [labels[action], id, scope.purpose, scope.contract_version_id, ...scope.data_classes,
+        subject: [labels[chosen], id, scope.purpose, scope.contract_version_id, ...scope.data_classes,
           ...scope.access_scope, describe(view)].join(" · "),
-        version: view.version, amount: scope.currency + " " + scope.cost, effective: "依核定合約", consequence: impacts[action],
+        version: view.version, amount: scope.currency + " " + scope.cost, effective: "依核定合約", consequence: impacts[chosen],
       })) return;
-      attempt = { original: command(view, action), source: source(view), viewed: describe(view),
+      attempt = { original: command(view, chosen), source: source(view), viewed: describe(view),
         scopeDigest: view.scope_digest, status: view.status };
       requests.set(id, attempt);
     }
@@ -247,12 +260,17 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
           <button type="button" key={uid} disabled={!!busy} onClick={() => { clear(uid); field.current?.focus(); }}>
             帶入待核對案號 {index + 1}
           </button>)}
+        <CaseQueue<VendorRow> fetcher={fetcher} path="vendor-engagements" title="供應商服務清單" selected={id}
+          revision={current?.at} disabled={!!busy} id={row => row.engagement_id} choose={row => query(row.engagement_id)}
+          label={row => row.purpose}
+          detail={row => <>{stages[row.status]}{row.remaining > 0 && ` · 待返還或撤權 ${row.remaining} 項`}
+            {" · "}{row.expired ? "合約已屆期" : row.valid_until ? "到期 " + time(row.valid_until) : "到期日未提供"}</>} />
       </form>
       <div className="work-items">
         {busy && busy !== "send" && <StatePanel kind="loading" title={busy === "read" ? "查詢供應商原案" : "查核本版取用資格"} />}
         {busy === "send" && request && <StatePanel kind="pending" {...request} next="等待命令回執" />}
         {error && (accessLost(error) ? <StatePanel kind="denied" title={explain(error)} reference={reference} />
-          : <StatePanel kind="failed" title={explain(error)} reference={reference} retry={query} />)}
+          : <StatePanel kind="failed" title={explain(error)} reference={reference} retry={() => query()} />)}
         {notice && <p role="status">{notice}</p>}
         {!busy && waiting && request && (waiting.conflict ? <>
           <p role="alert">{waiting.conflict}</p>
@@ -266,20 +284,21 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
               }}>確認目前版本</button> : <p>尚未讀到變更，請重新查詢供應商原案。</p>}
             </>} />}
         </> : waiting.receipt ? <p role="status">已收到回執，待重新查詢原案。{request.request}</p> : <>
-          <StatePanel kind="unknown" {...request} query={query}
+          <StatePanel kind="unknown" {...request} query={() => query()}
             guidance="先重讀原案。版本增加無法證實這筆命令，須以原鍵核對回執。" />
           {replayable && <button type="button" onClick={() => void send()}>以原鍵核對操作回執</button>}
         </>)}
         {current && <VendorDetail view={current.view} at={current.at} eligible={eligible}
-          unresolved={!!waiting && !waiting.conflict} action={action} send={send}
+          unresolved={!!waiting && !waiting.conflict} action={action} other={other} send={send}
           check={!waiting && !busy ? checkEligibility : undefined} />}
       </div>
     </div>
   </section>;
 }
 
-function VendorDetail({ view, at, eligible, unresolved, action, send, check }: {
-  view: VendorView; at: string; eligible?: boolean; unresolved: boolean; action?: Action; send: () => void; check?: () => void;
+function VendorDetail({ view, at, eligible, unresolved, action, other, send, check }: {
+  view: VendorView; at: string; eligible?: boolean; unresolved: boolean; action?: Action; other?: Action;
+  send: (action?: Action) => Promise<void>; check?: () => void;
 }) {
   const { scope, status, target, assessment, obligations, remaining } = view;
   const context = <>
@@ -292,7 +311,7 @@ function VendorDetail({ view, at, eligible, unresolved, action, send, check }: {
       <p>評估識別碼 {assessment.assessment_id}</p>
       <p>評估人 {assessment.assessor_id}</p>
     </>}
-    <p>期限依核定合約，原案未提供。費用由財會核對，帳號與密鑰由權限管理人員處理。</p>
+    <p>合約期限 {scope.valid_until ? time(scope.valid_until) : "來源未提供"}{view.expired && "，已屆期"}。費用由財會核對，帳號與密鑰由權限管理人員處理。</p>
   </>;
   const closed = status === "exited" && !unresolved;
   const condition = unresolved ? "原命令尚待核對。" : closed ? "本案已結案，僅供查閱。"
@@ -322,7 +341,8 @@ function VendorDetail({ view, at, eligible, unresolved, action, send, check }: {
       {status === "pending" && <StatePanel kind="returned" issue={"缺少條款 · " + view.missing.map(key => controls[key]).join("、")}
         owner="服務權責人" method="在來源補足條款或縮限範圍" release="重查新版評估並重新送審" reviewPoint="供應商方案" />}
       {status === "review" && <p>送審、評估與核定須由不同人員辦理。待核定期間不得取用資料。</p>}
-      {status === "review_required" && <p className="unknown-result">原核定不適用目前範圍，請核對合約及成本後重新送審。</p>}
+      {status === "review_required" && <p className="unknown-result">{view.expired ? "合約期間已屆滿，已停止取用資格。請由來源提供續約版本後重新送審，或辦理退出。"
+        : "原核定不適用目前範圍，請核對合約及成本後重新送審。"}</p>}
       {status === "approved" && <>
         <p role="status">{eligible === true ? "本次查核符合取用資格，僅適用所示提案與查詢當下。"
           : eligible === false ? "本版已不符合取用資格，請重查原案。" : "取用資格尚未查核。核定不代表已開通帳號。"}</p>
@@ -345,11 +365,22 @@ function VendorDetail({ view, at, eligible, unresolved, action, send, check }: {
           </details>
         </section>)}
       </>}
+      {view.escalation && <p role="status">已於 {time(view.escalation.at)} 轉資安事件 {view.escalation.incident_id}，
+        交辦 {view.escalation.operation_ids.length} 項。退出證明齊備前不結案。</p>}
+      {!!view.proposals.length && <details>
+        <summary>送審與評估歷程（{view.proposals.length} 版）</summary>
+        <ol>{view.proposals.map(item => <li key={item.target.revision}>
+          範圍 v{item.scope_version} · 合約 {item.contract_version_id} · 評估 {item.assessment?.assessment_id ?? "尚未提供"}
+          {" · "}{item.missing.length ? "待補 " + item.missing.map(key => controls[key]).join("、") : "條款齊備"}
+          {" · "}{item.approval ? "核定 " + time(item.approval.at) + " · " + item.approval.actor_id : "未核定"}
+        </li>)}</ol>
+      </details>}
+      {other && <button type="button" onClick={() => void send(other)}>{labels[other]}</button>}
     </article>
     <aside className="panel work-context" tabIndex={0}>{context}</aside>
     <details className="work-drawer" onKeyDown={event => {
       if (event.key === "Escape") event.currentTarget.open = false;
     }}><summary>查看本案上下文</summary><aside className="panel">{context}</aside></details>
-    <ActionBar primary={action && { label: labels[action], run: send }} condition={condition} />
+    <ActionBar primary={action && { label: labels[action], run: () => void send() }} condition={condition} />
   </div>;
 }

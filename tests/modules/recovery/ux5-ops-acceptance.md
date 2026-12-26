@@ -1,0 +1,167 @@
+# UX5-OPS　原卡驗收對照
+
+接回 [UX5-OPS 工作包](../../../project/ux-v5-workpackets/UX5-OPS.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-21、S21.2 與 S21.3。對照基準是已合併的 UX4-OPS 與 DEV-4 至 DEV-27。
+
+**結論：UC-21-C 至 G 都能從正式產品入口用合成案件走完，但本卡還不能算完成。** 五項缺口仍未完成，不在本卡改碼（見「仍缺」）。1440×900 真實瀏覽器驗收也還沒做。
+
+本次之前，資安、個資與供應商三個工作頁雖然存在，但正式入口沒有案件來源，一律回 403。接上來源後，命令也會因事件未登錄而回 500，而且只能輸入 UUID 查單筆。
+
+## 差異表：子流程與例外
+
+「原狀」是本卡開工時的判定，「現況」是本候選。測試名稱省去 `test_`：**R** 是 [test_ux5_resolution.py](test_ux5_resolution.py)，**Q** 是 [test_ux_v5_ops.py](../../../qa/test_ux_v5_ops.py)，**N** 是 [ux5-governance-queues.test.mjs](ux5-governance-queues.test.mjs)。
+
+| 案例 | 原狀 | 現況 | 本次補上 | 證據 |
+| --- | --- | --- | --- | --- |
+| C 步驟 1 開事故、指明影響 | 需修改 | 部分 | 付款結果未知納入清單。發布與 LegendFlow 同步仍缺（G3） | R `an_expired_checkout_is_unknown…` |
+| C 步驟 2 查原結果與版本 | 已符合 | 已符合 | 無 | DEV-27 |
+| C 步驟 3 選恢復方案並送核 | 缺 | 已符合 | 四種方案各有前置，未確認未成立時不能重播，由另一人核定 | R `only_a_confirmed_absence…`、`plan_approval_callback…` |
+| C 步驟 4 驗證後結案 | 缺 | 已符合 | 原業務有正式結果且只成立一次，才由非提案人記錄根因與後續工作並結案。根因未明時必須選後續工作。後續送達、已讀或退款保留結案，結果改變才重開並保留原結案 | R `a_duplicate_business_result…`、`progress_keeps…`、`another_result_reopens…`，N 最後兩例 |
+| C-E01 結果無法取得 | 已符合 | 已符合 | 供應商無法查詢時顯示依賴服務與受影響物件 | R `nothing_can_be_planned…` |
+| C-E02 他人已更新 | 已符合 | 已符合 | 原筆更新後，舊方案自動失效 | R `a_new_result…withdraws_the_plan` |
+| D 步驟 1 至 4 | 需修改 | 已符合 | 登錄事件，補清單與合成案件 | Q `incident_contains_first…` |
+| D-E01 範圍未明 | 需修改 | 已符合 | 範圍擴大時仍顯示原圍堵，新範圍標示待補 | 同上，N 第 3 例 |
+| D-E02 修補失敗、通知未知 | 需修改 | 已符合 | 失敗紀錄保留，通知逐筆查回 | Q `failed_repair_stays…` |
+| E 步驟 1 至 4 | 需修改 | 已符合 | 登錄事件，補清單與四類合成請求 | Q `correction_waits…`、`stopping_use…` |
+| E-E01 本人或範圍不清 | 需修改 | 已符合 | 客服可看到待補項目代碼 | Q `correction_waits…`，N 第 4 例 |
+| E-E02 保存義務、副本未確認 | 需修改 | 部分 | 逐類列保留理由。保存期滿後的再處理仍缺（G9） | Q `deletion_lists…` |
+| F 步驟 1 申請、連既有供應商 | 需修改 | 已符合 | 同一服務不得另立新案 | [G10 紀錄](ux5-vendor-duplicate-engagement.md) |
+| F 步驟 2、3 評估與核定 | 需修改 | 已符合 | 登錄事件，各版評估可查 | Q `insufficient_terms…` |
+| F 步驟 4 續約或退出 | 缺 | 已符合 | 合約到期即失去取用資格，可續約或退出 | Q `an_ended_contract…` |
+| F-E01 條款不足 | 需修改 | 已符合 | 退回的原評估仍可讀取 | Q `insufficient_terms…` |
+| F-E02 退出證明不齊 | 需修改 | 已符合 | 可轉成資安事件，退出維持未完成 | Q `an_unproven_exit…`，N 第 2 例 |
+| G 步驟 1、2 選復原點與核定 | 缺 | 已符合 | 新增演練申請、退回與異人核定。核定後批次或目標變更，可在原案退回或重新送核 | Q `drill_keeps_the_damaged…`、`an_approved_drill_whose_plan_changed…` |
+| G 步驟 3 還原與核對 | 需修改 | 部分 | 合成的契約、研究簽署、發布、交付與財務紀錄可隔離還原並比對。不含 PostgreSQL 財務資料（G17） | 同上 |
+| G 步驟 4 獨立驗證 | 缺 | 已符合 | 申請、核定與執行人都不能驗證。目標未核定時不標達標 | 同上，Q `an_approved_target…` |
+| G-E01 備份損毀 | 需修改 | 已符合 | 失敗批次、雜湊與損失窗口保留，可換復原點重驗 | 同上，N `a failed drill keeps…` |
+| G-E02 可能重播外部動作 | 需修改 | 部分 | 演練不接供應商，並列出須先查原結果的筆數。實際還原後的 worker 仍會重送（G18） | Q `drill_keeps_the_damaged…` |
+
+## 退修 ff8b7d13 的四項
+
+「舊版」是 `ff8b7d13` 的產品碼加本候選的測試，「新版」是本候選。每例都從正式 HTTP 路徑操作合成資料。
+
+| 退修項目 | 修改位置 | 舊版結果 | 新版結果與回歸 |
+| --- | --- | --- | --- |
+| 1 已結清的付款列為未知 | `sources.py` 的 `COLLECTED`、`_payment`、`effects` | 全額退款與爭議付款都列為 `unknown` | 不列入清單，可結案。R `a_payment_refunded_in_full…`、`a_disputed_payment…`、`a_payment_disputed_during…` |
+| 2 回呼確認的交付記為 0 次 | `sources.py` 的 `effects`、`service.py` 的 `_resolve` | 0 次仍回 200 結案 | 記為 1 次。成功但不是 1 次時回 409 `RECOVERY_EFFECT_UNCONFIRMED`。R `a_delivery_confirmed_only…` |
+| 3 後續回執使結案消失 | `sources.py` 的 `result_revision`、`service.py` 的 `_closed`、`Resolution.tsx` | 送達、已讀或退款後 `closure` 變成 `null` | 保留結案。結果改變時重開，原根因與結案人仍可見。R `progress_keeps…`、`another_result_reopens…`、`a_closed_payment_keeps…`，N `delivery progress keeps…` |
+| 4 演練核定後變更即卡死 | `drill.py` 的 `_change`、`_accepts`、`RecoveryDrillWorkbench.tsx` | 三個角色都沒有可用操作 | 申請人可重新送核，核定人可退回，原核定紀錄保留，畫面顯示變更的是批次或目標。Q `an_approved_drill_whose_plan_changed…`（4 例）、`a_plan_that_changes…`，N `an approved drill whose targets changed…` |
+
+付款狀態的對應如下，`domain_state` 一律保留 M14 原值：
+
+| M14 狀態 | 恢復狀態 | 說明 |
+| --- | --- | --- |
+| `paid`、`refund_pending`、`refunded`、`disputed` | `succeeded` | 款項曾成立。退款與爭議由 M14 接續處理，結案後才發生時不重開本案 |
+| `failed` | `failed` | 無 |
+| `pending`、`authorized` | 逾期前 `waiting`，逾期後 `unknown` | 已授權但逾期未請款，也不能推定結果 |
+
+成立次數的計法：
+
+- 付款：同一張發票有兩筆成立時不可結案，其中一筆全額退款後才可結案。本筆自己退款後仍算成立 1 次。
+- 交付：同一則訊息重複查詢只算 1 次。舊版會算成 2 次而擋下結案，本次一併修正。R `looking_up_an_accepted…`。
+
+保留的行為有逾期付款 `unknown`、重複結果不可結案、失敗且 0 次可結案，以及原結果改變後舊方案失效，都由 R 原有案例驗證。
+
+契約有兩處新增：`RecoveryClosure.current` 與 `RecoveryDrill.plan_change`。演練退回原因多一項 `plan_changed`，只在批次或目標確實變更時接受。
+
+## 候選 9ec3b81b 的 CI 失敗
+
+run 51851359675 的 `ux5-uat`（job 160304742486）有 1 例失敗、1181 例通過。兩項修正都只動 `tests/modules/recovery/` 的測試設施，沒有改產品碼或斷言，也沒有改 `tests/e2e/ux5_uat/` 與 CI 設定。
+
+| 項目 | 原因 | 修正 | 修正前 | 修正後 |
+| --- | --- | --- | --- | --- |
+| 1 CI 失敗：`test_ci_integration.py` 的 `test_database_job_pins_pg16…` | R 從含 PostgreSQL 案例的 `test_ux5_ops_subflow_behavior.py` 匯入 `Refund`，因此被當成未登錄的儲存測試。R 本身只用記憶體平台 | `Refund` 移到 [ux5_refund_case.py](ux5_refund_case.py)，內容不變 | `unregistered=['tests/modules/recovery/test_ux5_resolution.py']`。基準 `8bc15462` 通過 | 通過。試併 `origin/dev@998b0ce5` 後也通過 |
+| 2 本機全套發現的不穩定案例 | 逾時的交付兩秒後可自動重試。機器忙碌時，人工核對為拒絕後 worker 會接著重送，案例便讀到已接受的結果。明確拒絕後可再送是 M09 的既有設計 | `test_ux5_remaining_gap_fix.py` 的 `delivery` 先把重試延後一小時 | M09 時鐘固定快 5 秒時，8 例中 4 例失敗 | 同樣條件 8 例通過 |
+
+沒有把 R 加進 CI 的 PostgreSQL 清單，因為它沒有儲存案例，加入只會讓清單失準。R 仍由 `contracts-and-documentation` 執行。
+
+## 差異表：S21.2 與 S21.3
+
+| 畫面項目 | 現況 | 說明 |
+| --- | --- | --- |
+| S21.2 九個欄位 | 已符合 7、部分 2 | 「服務水準」只有條款是否符合，數值待合約來源。「影響物件」只列關聯業務物件，不彙整受影響客戶數 |
+| S21.2 查原事件、送核、執行演練 | 已符合 | 各動作分開，條件不符時不提供按鈕 |
+| S21.2 驗證結果並結案 | 已符合 | 保留根因、後續工作、起訖時間與成立次數 |
+| S21.2 專屬狀態四項 | 已符合 | 外部未知、provider 不可用、供應商待核定／退出、演練失敗 |
+| S21.3 八個欄位 | 已符合 7、部分 1 | 「適用期限」只顯示來源提供的期限，個資請求的期限尚無核定政策 |
+| S21.3 立即圍堵 | 部分 | 記錄已查驗的圍堵證明，不直接停用帳號或系統，且須先記錄影響評估 |
+| S21.3 補驗證、送核、查結果 | 已符合 | 無 |
+| S21.3 專屬狀態四項 | 已符合 | 範圍未明、身分未驗、保存義務衝突、通知未知與回覆退回 |
+| 共用狀態 | 已符合 | 載入、空清單、失敗、欄位錯誤、權限、版本衝突、處理中、未知、退回與恢復都有對應。清單讀不到時顯示錯誤，不顯示空清單 |
+
+## 仍缺
+
+| 缺口 | 現況與需要的條件 |
+| --- | --- |
+| **G18** 由較早備份還原後，已送出的交付會再送一次 | **未完成，待 Supervisor 安排**。重現結果是查詢 0 次、送出 2 次，兩次使用同一冪等鍵。未修前，實際還原不能視為安全 |
+| **G17** 財務資料的持久化備份與還原 | **未完成**。M14 持久化由 UX5-LEDGER 的 `778e4c39` 承接，尚未合併進 `dev`。合併後補驗還原與出款不重複 |
+| **G3 其餘** 發布與 LegendFlow 同步的結果未知 | **未完成，待 Supervisor 安排**。恢復清單對兩者都回 422 `RECOVERY_KIND_INVALID` |
+| **G9** 保存期滿後再處理保留資料 | **未完成**，待 OPS-02 核定保存期限 |
+| 演練紀錄持久化 | 需新增編號 migration，內容見[登錄紀錄](../../../database/proposals/ux-v5/ops/governance-registration.md) |
+
+### G18 與 G3 的最小重現
+
+程式是 [probe_ux5_open_gaps.py](probe_ux5_open_gaps.py)，不會被測試套件自動收集。在 `2c799dd3` 的結果是 3 例失敗、1 例通過。失敗的 3 例就是缺口，修好後應轉為通過。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules/recovery/probe_ux5_open_gaps.py
+```
+
+| 缺口 | 需要修改的檔案 |
+| --- | --- |
+| G18 | `apps/api/src/modules/legendflow_delivery/service.py` 的 `process_job`。它只在訊息為 `unknown` 或留有 `provider_pending` 時先查通路，還原後的訊息是 `queued`，因此直接送出。還原後需先標記待核對，再由 worker 查原結果 |
+| G3 發布 | M08 的 outbox 已保存 `publisher_unknown`（`workers/tasks/publication/tasks.py` 的 `_fail`），也能查詢，缺的是讀取介面。需改 `apps/api/src/modules/publication/service.py`，再接到 `recovery/sources.py` 與 `api/build_contracts.py` 的 `RECOVERY_KIND` |
+| G3 同步 | 資料更正請求已保存 `legendflow_correction_unknown`，重試時只查不重送（`workers/tasks/customer_identity_application/tasks.py`）。需在 `apps/api/src/modules/customer_identity_application/service.py` 提供讀取介面，再接到同兩處 |
+
+`publication` 與 `legendflow_sync` 是示意名稱，正式列舉值與可讀職務由契約負責人決定。
+
+另外待核定：權限矩陣、OPS-01 復原目標、適用通報期限。目前的職務對應只用於合成環境，定義在 [synthetic.py](../../../apps/api/src/modules/recovery/synthetic.py)。付款沒有查詢供應商的介面，查詢一律回「無法查詢」，由驗證過的回呼決定結果。非合成環境的四個治理工作台維持關閉。
+
+## 驗收項目
+
+| 驗收 | 證據 | 狀態 |
+| --- | --- | --- |
+| 差異表 | 本文 | 已附 |
+| 子流程逐步走通、例外可操作 | R、Q、N | 合成環境通過，缺口如上 |
+| 畫面欄位、條件與操作 | N，內建 App 接正式 API | JSDOM 通過，真實瀏覽器未驗 |
+| 未核定政策標 TBD | Q `an_approved_target…`、演練頁文字 | 通過 |
+| 結果以測試證明 | 每個成功命令恰好一版、一筆稽核、一則事件，外部動作次數不變 | 通過 |
+| 1440×900 瀏覽器 | 本 VM 不得啟動瀏覽器測試 | **未驗**，由 Windows 驗收環境補跑 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 合併後填寫 | 未到 |
+
+## 執行結果
+
+實測的產品碼版本是 `2c799dd3`，以 `ff8b7d13` 為基礎。`origin/dev` 之後的更新和本卡沒有衝突，因此沒有再併入。
+
+| 本機檢查 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- |
+| recovery Python 全套 | 811 | 0 | 19 |
+| recovery Node 全套 | 150 | 0 | 0 |
+| 受影響 qa，共 16 檔 | 265 | 0 | 0 |
+| 客戶資料 Node | 17 | 0 | 0 |
+| 退修的 Python 新案例，用舊版 `ff8b7d13` 產品碼 | 1 | 13 | 0 |
+| 退修的 Node 新案例，用舊版 `ff8b7d13` 產品碼 | 0 | 2 | 0 |
+
+- 舊版通過的 1 例是 `two_collections_on_one_invoice…`，用來確認重複收款仍會擋下結案，新舊版都應通過。
+- 舊版失敗的 13 例中，`a_plan_that_changes…` 是因為舊版沒有 `plan_change` 欄位。舊版在核定前變更時本來就能退回，只是不說明原因。
+- 兩個 Python 全套在 `2c799dd3` 提交前開始執行。其間只調整了兩個測試的斷言順序（R `a_closed_payment_keeps…`、Q `an_approved_drill_whose_plan_changed…`），產品碼沒有改變，兩者已在 `2c799dd3` 重跑通過。
+- 契約重建後沒有差異，契約、文件檢查與後台建置都通過。
+- 全套費時：recovery Python 約 41 分鐘，qa 約 48 分鐘。執行時限請設在一小時以上。
+- `2c799dd3` 之後沒有再改產品碼。測試設施改到 `861e48fd`，其後只改本文。上表是 `2c799dd3` 的結果，最終候選的完整 SHA、重跑結果與同版 hosted CI 記在任務交接，避免補記結果時改變候選。
+
+先啟用已安裝 `requirements-dev.txt` 的虛擬環境，DOM 測試也會呼叫其中的 `python3`。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1
+python3 api/build_contracts.py && git diff --exit-code -- api events mocks
+python3 scripts/validate_contracts.py && python3 scripts/validate_docs.py
+npm run build --prefix apps/admin
+python3 -m pytest -q -rs -p no:cacheprovider tests/modules/recovery
+python3 -m pytest -q -rs -p no:cacheprovider \
+  qa/test_ux_v4_{recovery,decision,matching,shell,profile}.py \
+  qa/test_ux_v5_{ops,decision,matching,foundation,workbench_assignment,profile}.py \
+  qa/test_{catalog_counts,ui_registry,module_integration,synthetic_identities,synthetic_world}.py
+node --test --test-concurrency=2 apps/admin/tests/recovery-return-focus.mjs tests/modules/recovery/ux5-*.test.mjs
+node --test apps/admin/tests/profile-review.test.mjs
+```
+
+本 VM 略過的 19 例都是 hosted 限定的 PostgreSQL 案例，由 CI 的 `contracts-and-documentation` 執行。

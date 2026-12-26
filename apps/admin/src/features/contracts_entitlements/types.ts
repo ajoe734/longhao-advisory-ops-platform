@@ -57,6 +57,37 @@ export interface CompanyAcceptance {
   decision_evidence_ids: string[];
   intended_effective_at: string | null;
   contract_id: string | null;
+  correction_items?: string[];
+  requested_fields?: string[];
+  /** Why a customer_data return names no item. */
+  no_items_reason?: "no_registration";
+  service_capacity?: "confirmed" | "later_start";
+}
+
+/** What a company decision has to name. The company acceptor reads it here, not in the M01 application. */
+export interface AcceptanceReview {
+  id: string;
+  tenant_id: string;
+  version: number;
+  customer_id: string;
+  package_version_id: string;
+  state: string;
+  customer_signature_id: string | null;
+  kyc_status: "pending" | "approved" | "rejected" | "refresh_required";
+  kyc_submission_id: string | null;
+  suitability_status: "pending" | "suitable" | "conditional" | "not_suitable";
+  suitability_assessment_id: string | null;
+  business_clearance: "pending" | "approved" | "denied" | "expired";
+  business_clearance_id: string | null;
+  payment_status: "pending" | "paid";
+  payment_id: string | null;
+  company_accepted_at: string | null;
+  contract_id: string | null;
+  decisions: CompanyAcceptance[];
+  /** What a customer_data return may ask the customer to correct. Only the company acceptor gets it. Unknown is not empty. */
+  registration_items?: { state: "available" | "no_registration" | "unknown"; items: { code: string; name: string }[] };
+  /** Whether M01 has recorded the latest customer_data return. Until it has, nothing can be accepted. */
+  customer_data_return?: { decision_id: string; state: "pending" | "correction_requested" | "held" | "failed"; held_reason: string | null } | null;
 }
 
 export interface ServiceSelection {
@@ -85,6 +116,10 @@ export interface Contract {
   service_starts_at: string | null;
   service_ends_at: string | null;
   terminated_at: string | null;
+  termination_requested_at?: string | null;
+  termination_effective_at?: string | null;
+  services?: Array<{ contract_service_id: string; service_code: string; service_period_start: string;
+    service_period_end: string; untaxed_service_amount: { amount: string; currency: string }; status: EntitlementState }>;
   service_selections: ServiceSelection[];
   preceding_contract_id: string | null;
 }

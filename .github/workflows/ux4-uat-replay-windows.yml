@@ -1,0 +1,195 @@
+name: UX4-UAT Windows replay evidence
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux4-uat-replay-windows.yml"
+      - "tools/ux4-uat-replay-windows/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ux4-uat-replay-windows:
+    # The collector uses only synthetic identities and 127.0.0.1 inside this
+    # hosted runner. Do not run it for forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE_SHA: 6d0f8743eeb086827dec7559f3f8f829a19edeec
+      PRODUCT_SHA: 7253c90065bbc2c5591360c4e25bb14255fe3efa
+      UAT_PR: "120"
+      PYTHONUTF8: "1"
+    steps:
+      # inspect_receipt.tool_revision() compares raw working-tree bytes with Git blobs.
+      - name: Keep checked out bytes unchanged
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Check out repository with full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: dev
+          path: tool
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch dev and PR 120 head and pin tool worktree to C
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev
+          git fetch --no-tags origin refs/pull/120/head
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_SHA"
+          git switch --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor "$PRODUCT_SHA" refs/remotes/origin/dev
+          test "$(git rev-parse "${CANDIDATE_SHA}^{tree}")" = "$(git rev-parse "${PRODUCT_SHA}^{tree}")"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      # npm 10 on Windows treats "install --prefix <dir>" as a global install and
+      # looks for package.json in the working directory. Node 24 ships npm 11.
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+
+      - name: Check environment and normalize long paths
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          test -z "$(env | grep -i '^LONGHAO_' || true)"
+          python -X utf8 -B -c '
+          import os, platform, sys
+          from pathlib import Path
+          assert sys.platform == "win32" and platform.system() == "Windows", (sys.platform, platform.system())
+          assert sys.version_info[:2] == (3, 12), sys.version_info
+          assert sys.maxsize > 2**32, "64-bit Python required"
+          runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          local_appdata = Path(os.environ["LOCALAPPDATA"]).resolve()
+          for name, path in (("TEMP", runner_temp), ("TMP", runner_temp), ("LOCALAPPDATA", local_appdata)):
+              assert path.is_dir(), f"{name} is not a directory: {path}"
+              assert "~" not in str(path) and path == path.resolve(), f"{name} is not a full long path: {path}"
+          edge_roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), str(local_appdata)]
+          edge_paths = [Path(root) / "Microsoft/Edge/Application/msedge.exe" for root in edge_roots if root]
+          found_edge = next((p for p in edge_paths if p.is_file()), None)
+          assert found_edge is not None, f"Microsoft Edge stable not found in {edge_paths}"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"TEMP={runner_temp}\nTMP={runner_temp}\nLOCALAPPDATA={local_appdata}\n")
+          print("Windows:", platform.system(), platform.version())
+          print("Python:", sys.executable, platform.python_version(), "64-bit")
+          print("TEMP/TMP:", runner_temp)
+          print("LOCALAPPDATA:", local_appdata)
+          print("Edge:", found_edge)
+          '
+          echo "Node: $(node --version)"
+          echo "npm: $(npm.cmd --version)"
+
+      - name: Collect smoke and 16-step replay evidence in headed Edge
+        id: collect
+        timeout-minutes: 45
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          test -z "$(env | grep -i '^LONGHAO_' || true)"
+          python -X utf8 -B -c '
+          import os, tempfile
+          from pathlib import Path
+          for name in ("TEMP", "TMP", "LOCALAPPDATA"):
+              p = Path(os.environ[name])
+              assert p.is_dir() and "~" not in str(p) and p == p.resolve(), f"{name} invalid: {p}"
+          td = Path(tempfile.gettempdir())
+          assert td.is_dir() and "~" not in str(td) and td == td.resolve(), f"tempdir invalid: {td}"
+          print("Verified long paths:", os.environ["TEMP"], os.environ["TMP"], os.environ["LOCALAPPDATA"], td)
+          '
+          mkdir -p "$RUNNER_TEMP/ux4-uat-replay"
+          test ! -e "$RUNNER_TEMP/ux4-uat-replay/evidence"
+          status=0
+          python -X utf8 -B tests/e2e/ux4_uat/windows/run_windows.py \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --product-sha "$PRODUCT_SHA" \
+            --uat-pr "$UAT_PR" \
+            --output "$RUNNER_TEMP/ux4-uat-replay/evidence" \
+            --replay 2>&1 | tee "$RUNNER_TEMP/console.txt" || status=$?
+          # Take the digest from the console output right now, never from the evidence files.
+          digest=$(sed -n 's/^Receipt SHA-256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$RUNNER_TEMP/console.txt" | head -n 1)
+          echo "receipt=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### UX4-UAT-DEV-6 replay on a hosted Windows runner"
+            echo
+            echo "- Run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT"
+            echo "- Tool / PR 120 candidate C: \`$CANDIDATE_SHA\`"
+            echo "- Product M: \`$PRODUCT_SHA\`"
+            echo "- UAT PR: #$UAT_PR"
+            echo "- \`run_windows.py --replay\` exit code: $status"
+            echo "- Receipt SHA-256 (console): \`${digest:-missing}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 0 ] && [ -z "$digest" ]; then
+            echo "Error: run_windows.py exited 0 but console Receipt SHA-256 was missing" >&2
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Inspect the evidence with the console digest
+        id: inspect
+        working-directory: tool
+        env:
+          RECEIPT_SHA: ${{ steps.collect.outputs.receipt }}
+        run: |
+          set -euo pipefail
+          test -n "$RECEIPT_SHA"
+          status=0
+          python -X utf8 -B tests/e2e/ux4_uat/windows/inspect_receipt.py \
+            "$RUNNER_TEMP/ux4-uat-replay/evidence" \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --product-sha "$PRODUCT_SHA" \
+            --uat-pr "$UAT_PR" \
+            --sha256 "$RECEIPT_SHA" 2>&1 | tee "$RUNNER_TEMP/inspect.txt" || status=$?
+          {
+            echo "- \`inspect_receipt.py\` exit code: $status"
+            sed 's/^/- /' "$RUNNER_TEMP/inspect.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test -z "$(git status --porcelain)"
+          exit "$status"
+
+      # Record the failure outside the sealed evidence directory without touching originals.
+      - name: Record a failure outside the evidence
+        if: failure() || cancelled()
+        run: |
+          mkdir -p "$RUNNER_TEMP/ux4-uat-replay"
+          {
+            echo "job: ${{ job.status }}"
+            echo "collect: ${{ steps.collect.outcome }}"
+            echo "inspect: ${{ steps.inspect.outcome }}"
+            echo "--- console.txt ---"
+            cat "$RUNNER_TEMP/console.txt" 2>/dev/null || true
+            echo "--- inspect.txt ---"
+            cat "$RUNNER_TEMP/inspect.txt" 2>/dev/null || true
+            echo "--- receipt summary ---"
+            python -X utf8 -B -c 'import json, os; from pathlib import Path; p = Path(os.environ["RUNNER_TEMP"]) / "ux4-uat-replay/evidence/receipt.json"; d = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}; keys = ("stage", "outcome", "commands", "windows", "python", "node", "edge"); print(json.dumps({k: d.get(k) for k in keys}, ensure_ascii=False, indent=2))' 2>/dev/null || true
+          } | tee "$RUNNER_TEMP/ux4-uat-replay/failure.txt" >> "$GITHUB_STEP_SUMMARY"
+          cp -r "$LOCALAPPDATA/npm-cache/_logs" "$RUNNER_TEMP/ux4-uat-replay/npm-logs" || true
+
+      - name: Upload the original evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ux4-uat-replay-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+          path: ${{ runner.temp }}/ux4-uat-replay/

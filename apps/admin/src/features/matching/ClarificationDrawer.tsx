@@ -1,6 +1,11 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { instantMicros } from "../analytics/AnalyticsTime";
+import {
+  ClarificationCase, correctionText, judgementText, timeText, useClarification, type JudgementDraft,
+} from "./ClarificationCase";
+import { CustomerProfileFacts, RequirementFacts } from "./CustomerProfileFacts";
+import type { Judgement } from "./judgements";
 import type { MatchingState, MatchingView } from "./MatchingScreen";
 
 export const labels: Record<MatchingState, string> = {
@@ -12,12 +17,17 @@ const reasons: Record<string, string> = {
   profile_incomplete: "適合度尚未確認或缺少授權的屬性",
   profile_expired_or_incomplete: "投資屬性已到期或資料不足",
   suitability_denied: "適合度未通過，停止推薦",
+  service_not_denied: "不合適結論未涵蓋此契約的服務",
   source_unavailable: "型錄或固定方案來源暫不可用",
   ambiguous_listing: "型錄存在衝突版本",
   listing_unavailable: "型錄未開放新訂閱",
   risk_snapshot_unavailable: "風險資料不足或已到期",
   market_restricted: "市場受限制",
   risk_outside_profile: "超出有效風險範圍",
+  horizon_not_provided: "客戶尚未提供投資期限",
+  horizon_too_short: "投資期限短於模型要求",
+  liquidity_not_provided: "客戶尚未提供資金流動需求",
+  liquidity_mismatch: "資金流動需求與模型不符",
   fixed_offer_unavailable: "固定方案或上架版本待確認",
   qualification_required: "尚未具備方案資格",
   service_not_assessed: "適合度尚未涵蓋該服務",
@@ -93,13 +103,22 @@ interface DrawerProps {
   historical: boolean;
   needsReview: boolean;
   pending?: "unknown" | "changed";
+  fetcher: typeof fetch;
+  endpoint: string;
+  draft: JudgementDraft;
+  onDraft: (draft: JudgementDraft) => void;
+  onJudge?: (judgement: Judgement) => void;
+  onDenied: (reference: string) => void;
   children: ReactNode;
 }
 
 // Mounted only for an authorized ready page. Leaving that page discards the
 // open state as well as the evidence. Commands and recovery stay with the page.
-export function ClarificationDrawer({ view, subject, historical, needsReview, pending, children }: DrawerProps) {
+export function ClarificationDrawer({ view, subject, historical, needsReview, pending, fetcher, endpoint,
+  draft, onDraft, onJudge, onDenied, children }: DrawerProps) {
   const [open, setOpen] = useState(false);
+  const record = useClarification({ open, fetcher, endpoint, subject, onDenied,
+    run: historical ? view.evaluation_version : null });
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -162,32 +181,40 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
           <div><dt>評估版本</dt><dd>{view.evaluation_version}</dd></div>
           <div><dt>規則版本</dt><dd>{view.rule_version ?? "尚未取得"}</dd></div>
           <div><dt>評估時點</dt><dd>{view.evaluated_at ? timestamp(view.evaluated_at) : "尚未取得"}</dd></div>
-          <div><dt>Profile 更新時點</dt><dd>尚未取得</dd></div>
-          <div><dt>資料有效期限</dt><dd>尚未取得</dd></div>
+          <div><dt>Profile 更新時點</dt><dd>{timeText(record, "profile_updated_at")}</dd></div>
+          <div><dt>資料有效期限</dt><dd>{timeText(record, "profile_valid_until")}</dd></div>
         </dl>
         <h3>觸發規則與疑點</h3>
         <p>{historical && view.stale && view.reason === "evaluation_stale"
           ? originalRunLabel(view) : resultLabel(view, undefined, true)}</p>
         {view.candidates.length > 0 && <table className="data">
           <caption>逐項評估依據</caption>
-          <thead><tr><th scope="col">模型與來源版本</th><th scope="col">市場／風險級別與資料時點</th><th scope="col">狀態與原因</th></tr></thead>
+          <thead><tr><th scope="col">模型與來源版本</th><th scope="col">市場／風險級別與資料時點</th><th scope="col">模型要求與客戶答案</th><th scope="col">狀態與原因</th></tr></thead>
           <tbody>{view.candidates.map(row => <tr key={row.portfolio_ref}>
             <th scope="row">{row.name}<div>{row.portfolio_ref?.trim() ? row.portfolio_ref : "尚未取得"}</div>
               <div>上架版 {row.listing_version ?? "尚未取得"} · 說明版 {row.description_version?.trim() || "尚未取得"}</div>
               {row.offer && <div>方案版 {row.offer.offer_version?.trim() || "尚未取得"}</div>}</th>
             <td>{marketRisk(row)}<div>{timestamp(row.risk_as_of)}</div></td>
+            <td><RequirementFacts row={row} state={record} /></td>
             <td>{resultLabel(view, row, true)}</td>
           </tr>)}</tbody>
         </table>}
+        <h3>客戶答案與核定限制</h3>
+        <CustomerProfileFacts state={record} />
         <h3>釐清與既有服務</h3>
         <dl>
           <div><dt>釐清登記</dt><dd>{view.clarification_requested ? "已登記釐清" : "未登記釐清"}</dd></div>
-          <div><dt>網站更正案與最後回覆</dt><dd>尚未取得</dd></div>
-          <div><dt>專業判斷結論</dt><dd>尚未取得</dd></div>
-          <div><dt>契約與既有服務影響</dt><dd>尚未取得</dd></div>
+          <div><dt>網站更正案與最後回覆</dt><dd>{correctionText(record)}</dd></div>
+          <div><dt>專業判斷結論</dt><dd>{judgementText(record)}</dd></div>
+          <div><dt>契約與既有服務影響</dt><dd>請關閉抽屜，在「重評對契約與既有服務的影響」查詢並提出處理建議。</dd></div>
+          <div><dt>對客處理說明</dt><dd>核定模板待核定（TBD），目前不會自動通知客戶。{!readOnly && view.state === "no_match"
+            && "可說明目前無可提供的合適組合。"}請勿提供規則代碼、內部判斷或 AML 資訊。</dd></div>
+          <div><dt>重新評估條件</dt><dd>客戶資料、模型目錄或核定規則有新版。重新評估週期待核定。</dd></div>
         </dl>
         <p>原答案如有誤，須由客戶在網站更正。取得新版資料或規則後再重新評估。</p>
         {pending && <p role="status">{pending === "unknown" ? "原請求結果未知" : "版本衝突"}，請關閉後核對原請求。</p>}
+        <ClarificationCase state={record} version={view.version} readOnly={readOnly} draft={draft} onDraft={onDraft}
+          onSubmit={onJudge} />
         {!readOnly && <footer className="lookup">{children}</footer>}
       </dialog>, document.body)}
   </div>;

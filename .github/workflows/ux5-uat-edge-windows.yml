@@ -1,0 +1,174 @@
+name: UX5 UAT Windows Edge evidence
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/ux5-uat-edge-windows.yml"
+      - "tools/ux5-uat-edge-windows/README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.case }}
+    # The probes use only synthetic identities and 127.0.0.1 inside this
+    # hosted runner. Do not run them for forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The refund group (S16.2 and S21.2) already runs on Edge in ci.yml.
+        case:
+          - S00.2
+          - S02.1
+          - S03.1
+          - S07.1
+          - S08.1
+          - S09.1
+          - S14.2
+          - S15.1
+          - S15.2
+          - S17.3
+          - S18.3
+          - S19.1
+          - S20.1
+          - S21.4
+    defaults:
+      run:
+        shell: bash
+    env:
+      # A merge commit on dev. The product and the probes both come from it.
+      TESTED_SHA: 4a331bb430843fbc0e629914972c15072fe8a8a7
+      WORKFLOW_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      UX5_CASE: ${{ matrix.case }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Keep checked out bytes and long paths unchanged
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Check out the tested merge
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          path: tested
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the checkout to the tested merge
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ux5"
+          head=$(git -C tested rev-parse HEAD)
+          {
+            echo "case $UX5_CASE"
+            echo "run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"
+            echo "workflow $WORKFLOW_SHA"
+            echo "checkout $head expected $TESTED_SHA"
+          } | tee "$RUNNER_TEMP/ux5/commands.log"
+          {
+            echo "### $UX5_CASE on hosted Windows Edge"
+            echo
+            echo "- Run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT"
+            echo "- Workflow $WORKFLOW_SHA"
+            echo "- Product and probe checkout $head"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$head" = "$TESTED_SHA"
+          git -C tested merge-base --is-ancestor "$TESTED_SHA" refs/remotes/origin/dev
+          test -z "$(git -C tested status --porcelain)"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.23.5"
+          package-manager-cache: false
+
+      - name: Install the synthetic API and test dependencies
+        working-directory: tested
+        run: python -m pip install -r requirements-dev.txt -e apps/api
+
+      - name: Run the probe and check it with the console digest
+        id: probe
+        timeout-minutes: 20
+        working-directory: tested
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/ux5"
+          args=("$out/evidence" --case "$UX5_CASE" --channel msedge
+                --product-sha "$TESTED_SHA" --tool-sha "$TESTED_SHA"
+                --run-id "edge-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${UX5_CASE/./-}")
+          log() { echo "$*" | tee -a "$out/commands.log"; }
+
+          log "python -B tests/e2e/ux5_uat/run.py ${args[*]}"
+          run_exit=0
+          python -B tests/e2e/ux5_uat/run.py "${args[@]}" 2>&1 | tee "$out/run.txt" || run_exit=$?
+          log "run.py exit $run_exit"
+
+          # Take the digest from the console, never from the evidence files.
+          digest=$(sed -n 's/^.* receipt SHA256 \([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$out/run.txt")
+          log "console receipt SHA256 ${digest:-missing}"
+
+          # Exit 1 is a recorded product or probe failure, so its receipt is checked too.
+          check_exit=missing
+          if [ -n "$digest" ]; then
+            log "python -B tests/e2e/ux5_uat/receipt.py ${args[*]} --receipt-sha256 $digest"
+            check_exit=0
+            python -B tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$digest" \
+              2>&1 | tee "$out/check.txt" || check_exit=$?
+          fi
+          log "receipt.py exit $check_exit"
+
+          missing=()
+          [ -s "$out/evidence/receipt.json" ] || missing+=(receipt.json)
+          for width in 1280 1440 1600; do
+            [ -n "$(find "$out/evidence" -name "*-$width.png" -size +0c)" ] || missing+=("$width.png")
+          done
+          log "missing originals: ${missing[*]:-none}"
+
+          result=FAIL
+          if [ "$run_exit" = 0 ] && [ "$check_exit" = 0 ] && [ "${#missing[@]}" = 0 ]; then
+            result=PASS
+          fi
+          log "case result $result"
+          {
+            echo "- run.py exit code $run_exit"
+            echo "- Receipt SHA-256 (console) ${digest:-missing}"
+            echo "- receipt.py exit code $check_exit"
+            echo "- Missing originals: ${missing[*]:-none}"
+            echo "- **$UX5_CASE $result** (partial synthetic probe, no acceptance)"
+            echo
+            echo '```text'
+            tail -n 20 "$out/run.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$result" = PASS ]
+
+      # A failure keeps the job red. The originals are uploaded either way.
+      - name: Record a failure outside the evidence
+        if: failure() || cancelled()
+        run: |
+          mkdir -p "$RUNNER_TEMP/ux5"
+          {
+            echo "job: ${{ job.status }}"
+            echo "probe: ${{ steps.probe.outcome }}"
+          } | tee "$RUNNER_TEMP/ux5/failure.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the originals
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ux5-uat-edge-${{ matrix.case }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 90
+          path: ${{ runner.temp }}/ux5/

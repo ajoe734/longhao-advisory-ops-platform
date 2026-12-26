@@ -1,4 +1,4 @@
-// DEV-5 proposal only. There is no privacy queue or provider endpoint in the shared App.
+// UC-21-E. The server owns every verification, decision and receipt shown here.
 import { idempotencyKey } from "../../shell/runtime";
 import { RecoveryProblem } from "./api";
 
@@ -48,6 +48,7 @@ export const categories = {
 export const reasons = {
   limited: "限縮處理", preservation_required: "須保存證據", schedule_pending: "銷毀時程待核定", permitted: "可處理",
 };
+export const origins = { legendflow: "會員網站", service_case: "客服原案" };
 export const purposes = { service: "服務", marketing: "行銷", evidence: "證據" };
 export const retention = { clear: "無保留限制", retain: "須保存", hold: "保全中" };
 type Decision = {
@@ -69,6 +70,10 @@ export type PrivacyView = {
   decisions: Decision[]; operations: Operation[];
   // Optional permission projection from the server. DEV-5 alone is read-only after intake.
   allowed_actions?: Action[];
+};
+
+export type PrivacyRow = Pick<PrivacyView, "request_id" | "version" | "kind" | "received_at" | "missing"> & {
+  origin: keyof typeof origins; status: PrivacyView["status"] | "new"; allowed_actions: Action[];
 };
 
 const timestamp = (v: string) => typeof v === "string" && v.endsWith("Z") && Number.isFinite(Date.parse(v));

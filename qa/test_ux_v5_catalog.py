@@ -1,0 +1,282 @@
+"""UX5-CATALOG acceptance through the catalogue's own HTTP routes (UC-02-A, UC-02-B, UC-02-C).
+
+``adapter`` mounts the production router and service with an injected identity resolver and
+synthetic service links, because the composed M05 host supplies neither
+``catalog:service_impact:read`` nor service links yet (UX5-DECISION owns that wiring).
+``client`` is the composed application. It proves that the missing scope is refused there.
+Who receives the scope in production is still to be decided (TBD).
+
+The S02.1 and S02.2 screens are covered by ``apps/admin/tests/catalog-subflows.test.mjs``.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+
+import pytest
+
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
+from modules.catalog import CatalogRepository, PortfolioCatalogService
+from modules.catalog.service_impact import ServiceLink, ServiceLinkSnapshot
+from modules.pantheon_intake.domain import ActorContext, ForbiddenError
+from qa.test_ux_v4_catalog import catalog_snapshot, client as client, ingest as signed_ingest
+
+TENANT = str(SYNTHETIC_TENANT_ID)
+SCOPE = "catalog:service_impact:read"
+BASE = "/api/v1/catalog/portfolios"
+MODEL, OTHER_MODEL = "pantheon-model-portfolio-001", "pantheon-model-portfolio-002"
+SERVICE, APPLICATION, DELIVERY, ENDED, OTHER_SERVICE = (str(UUID(int=n)) for n in range(1, 6))
+STAFF = ("product-operator", "research-supervisor", "compliance-reviewer", "compliance-supervisor")
+STEPS = (("product-operator", "product_verified"), ("research-supervisor", "research_verified"),
+         ("compliance-reviewer", "compliance_approved"))
+
+
+class Links:
+    """Synthetic service links. The port authorizes every read by itself."""
+
+    def __init__(self):
+        self.rows, self.calls = {}, 0
+        self.observed_at = datetime.now(timezone.utc)
+
+    def set(self, model, **kinds):
+        self.rows[model] = tuple(ServiceLink(TENANT, model, kind, UUID(ref), 1) for kind, ref in kinds.items())
+
+    def read(self, request):
+        self.calls += 1
+        if SCOPE not in request.context.scopes:
+            raise ForbiddenError("synthetic service link denial")
+        return ServiceLinkSnapshot(
+            request, 1, self.observed_at, self.observed_at + timedelta(hours=1), True,
+            self.rows.get(request.portfolio_ref, ()),
+        )
+
+
+class Adapter:
+    def __init__(self, http, links, repository, scoped):
+        self.http, self.links, self.repository, self.scoped = http, links, repository, scoped
+
+    def call(self, who, method, path, *, version=None, key=None, **options):
+        headers = {"X-Test-Persona": who}
+        if method == "POST":
+            headers["Idempotency-Key"] = key or uuid4().hex
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        return self.http.request(method, path, headers=headers, **options)
+
+    def receive(self, version=1, *, model=MODEL, risk="moderate", **changes):
+        body = catalog_snapshot(str(uuid4()), source_version=version, **changes)
+        body["portfolio"]["external_id"] = model
+        body["risk_snapshot"]["risk_level"] = risk
+        response = self.call("pantheon", "POST", "/api/v1/catalog/intake", json=body)
+        assert response.status_code == 202, response.text
+        assert response.json()["integrity_codes"] == []
+        return response.json()
+
+    def review(self, record, who, action, **fields):
+        return self.call(who, "POST", f"{BASE}/{record['id']}/reviews", version=record["version"], json={
+            "action": action, "reason_code": "ux5_catalog", "evidence_ref": "synthetic://review", **fields})
+
+    def advance(self, record, steps=STEPS):
+        for who, action in steps:
+            response = self.review(record, who, action)
+            assert response.status_code == 200, response.text
+            record = response.json()
+        return record
+
+    def bound(self, record, name, who="compliance-reviewer"):
+        return self.call(who, "GET", f"{BASE}/{record['id']}/{name}", params={
+            "expected_version": record["version"], **binding(record)})
+
+    def impact(self, record, who="compliance-reviewer"):
+        """The digest belongs to the person who looked. Another reviewer has to look again."""
+        response = self.bound(record, "service-impact", who)
+        assert response.status_code == 200 and response.json()["status"] == "known", response.text
+        return response.json()
+
+    def get(self, record):
+        return self.call("product-operator", "GET", f"{BASE}/{record['id']}").json()
+
+    def public(self):
+        rows = self.call("member-a", "GET", "/api/v1/member/catalog/portfolios").json()["items"]
+        return {row["portfolio_ref"]: row["listing_version"] for row in rows}
+
+    def events(self, name):
+        return [row.payload for row in self.repository.snapshot().outbox.values() if row.event_type == name]
+
+
+def binding(record):
+    return {"expected_portfolio_ref": record["portfolio_ref"],
+            "expected_source_snapshot_sha256": record["source_snapshot_sha256"]}
+
+
+@pytest.fixture
+def adapter():
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from modules.catalog.http import create_fastapi_router
+
+    scoped, links, repository = set(STAFF), Links(), CatalogRepository()
+
+    def resolve(request):
+        key = request.headers["X-Test-Persona"]
+        if key == "pantheon":
+            return ActorContext(TENANT, str(uuid4()), frozenset({"pantheon_adapter"}), principal_type="integration")
+        persona = PERSONAS_BY_KEY[key]
+        return ActorContext(
+            TENANT, str(persona.id), persona.roles, scopes=frozenset({SCOPE} if key in scoped else ()),
+            principal_type="staff" if persona.actor_type == "human" else persona.actor_type,
+        )
+
+    app = FastAPI()
+    app.include_router(create_fastapi_router(PortfolioCatalogService(repository, service_links=links), resolve), prefix="/api/v1")
+    links.set(MODEL, active_service=SERVICE, pending_signature=APPLICATION, pending_delivery=DELIVERY, contract_terminated=ENDED)
+    links.set(OTHER_MODEL, active_service=OTHER_SERVICE)
+    with TestClient(app) as http:
+        yield Adapter(http, links, repository, scoped)
+
+
+def treatment(impact):
+    return {"service_impact_sha256": impact["preview_sha256"], "treatment_plan": {
+        "existing_services": "manual_review", "pending_applications": "reassess",
+        "contract_basis_ref": "synthetic://contract-basis", "notification_plan_ref": "synthetic://notice"}}
+
+
+def pause(adapter, record, **scope):
+    response = adapter.review(record, "compliance-supervisor", "pause",
+                              service_impact_sha256=adapter.impact(record, "compliance-supervisor")["preview_sha256"],
+                              pause_scope={"new_subscriptions": "pause", "existing_services": "manual_review", **scope})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_uc02_a_listing_names_its_source_and_disclosure_versions(adapter):
+    listed = adapter.advance(adapter.receive())
+    item, = adapter.call("member-a", "GET", "/api/v1/member/catalog/portfolios").json()["items"]
+    assert (item["description_version"], item["risk_disclosure_version"]) == ("description-v1", "risk-disclosure-v1")
+    assert (item["pool_legal_entity_name"], item["listing_version"]) == ("Pantheon 投資公司（合成）", 1)
+    assert item["effective_at"] == listed["effective_at"]
+    assert {"source_refs", "reviews", "display_rights", "performance_trade_evidence_ref"}.isdisjoint(item)
+    # Approving the listing governs the product. It creates no advice, signature or publication.
+    assert {row.event_type.split(".")[0] for row in adapter.repository.snapshot().outbox.values()} == {"portfolio"}
+
+
+def test_service_impact_lists_only_the_selected_model(adapter):
+    record = adapter.advance(adapter.receive())
+    impact = adapter.impact(record)
+    groups = ("active_services", "pending_applications", "pending_deliveries", "non_resumable_services")
+    assert [[row["id"] for row in impact[name]["items"]] for name in groups] == [[SERVICE], [APPLICATION], [DELIVERY], [ENDED]]
+    assert impact["non_resumable_services"]["items"][0]["reason"] == "contract_terminated"
+    assert OTHER_SERVICE not in str(impact)
+
+
+def test_uc02_b_material_change_needs_a_current_plan_and_hands_over_affected_customers(adapter):
+    adapter.advance(adapter.receive())
+    adapter.advance(adapter.receive(model=OTHER_MODEL))
+    waiting = adapter.advance(adapter.receive(2, risk="high"), STEPS[:2])
+    assert (waiting["change_classification"], waiting["changed_fields"][0]) == ("material_change", "risk_snapshot.risk_level")
+
+    before = adapter.repository.snapshot()
+    refused = adapter.review(waiting, "compliance-reviewer", "compliance_approved")
+    assert refused.status_code == 409, refused.text
+    assert adapter.repository.snapshot() == before and adapter.public()[MODEL] == 1
+
+    # The audience changed after the reviewer looked at it.
+    plan = treatment(adapter.impact(waiting))
+    adapter.links.set(MODEL, active_service=SERVICE)
+    assert adapter.review(waiting, "compliance-reviewer", "compliance_approved", **plan).status_code == 412
+    assert adapter.repository.snapshot() == before
+
+    adapter.links.set(MODEL, active_service=SERVICE, pending_signature=APPLICATION)
+    approved = adapter.review(waiting, "compliance-reviewer", "compliance_approved", **treatment(adapter.impact(waiting)))
+    assert approved.status_code == 200, approved.text
+    handoff, = adapter.events("portfolio.catalog_reassessment_required")
+    assert (handoff["portfolio_ref"], handoff["affected_service_refs"], handoff["affected_application_refs"]) == (
+        MODEL, [SERVICE], [APPLICATION])
+    assert adapter.public() == {MODEL: 2, OTHER_MODEL: 1}
+
+
+def test_uc02_b_text_correction_creates_no_customer_work(adapter):
+    adapter.advance(adapter.receive())
+    calls = adapter.links.calls
+    corrected = adapter.advance(adapter.receive(2, label="平衡模型（更名）"))
+    assert corrected["change_classification"] == "description_correction" and adapter.public() == {MODEL: 2}
+    assert adapter.events("portfolio.catalog_reassessment_required") == [] and adapter.links.calls == calls
+
+
+def test_uc02_c_resume_needs_research_and_restores_only_valid_services(adapter):
+    adapter.advance(adapter.receive(model=OTHER_MODEL))
+    paused = pause(adapter, adapter.advance(adapter.receive()), new_subscriptions="stop")
+    assert adapter.public() == {OTHER_MODEL: 1}
+    restriction = paused["service_restriction"]
+    assert (restriction["new_subscriptions"], restriction["existing_services"]) == ("stop", "manual_review")
+
+    readiness = adapter.bound(paused, "resume-readiness", "compliance-supervisor").json()
+    assert readiness["restriction_retained"] is True
+    assert {"research_review", "data_freshness", "display_rights"} <= set(readiness["open_conditions"])
+
+    def resume(record, research, resumed, excluded):
+        return adapter.call("compliance-supervisor", "POST", f"{BASE}/{record['id']}/resumes", version=record["version"], json={
+            **binding(record), "reason_code": "ux5_resume", "evidence_ref": "synthetic://resume",
+            "pause_review_id": pause_id, "research_review_id": research,
+            "source_recovery_evidence_ref": "synthetic://recovery",
+            "source_freshness_valid_until": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            "policy_decision_refs": {"data_freshness": "synthetic://freshness", "display_rights": "synthetic://rights"},
+            "service_impact_sha256": adapter.impact(record, "compliance-supervisor")["preview_sha256"],
+            "resume_scope": {"new_subscriptions": "resume", "existing_services": "resume_verified", "replay_stale_signals": False},
+            "resumed_service_refs": resumed, "excluded_service_refs": excluded})
+
+    pause_id = paused["reviews"][-1]["id"]
+    # A recovered source alone reopens nothing.
+    early = resume(paused, paused["reviews"][1]["id"], [SERVICE], [])
+    assert (early.status_code, early.json()["code"]) == (409, "catalog_resume_conditions_unmet")
+    assert adapter.get(paused)["listing_state"] == "paused"
+
+    confirmed = adapter.call(
+        "research-supervisor", "POST", f"{BASE}/{paused['id']}/resume-risk-confirmations", version=paused["version"],
+        json={**binding(paused), "pause_review_id": pause_id, "reason_code": "risk_checked", "evidence_ref": "synthetic://risk"})
+    assert confirmed.status_code == 200, confirmed.text
+    confirmed = confirmed.json()
+    assert confirmed["listing_state"] == "paused"
+
+    research = confirmed["reviews"][-1]["id"]
+    ended = resume(confirmed, research, [SERVICE, ENDED], [])
+    assert (ended.status_code, ended.json()["code"]) == (409, "catalog_resume_scope_invalid")
+    done = resume(confirmed, research, [SERVICE], [])
+    assert done.status_code == 200, done.text
+    summary = done.json()["resume_summary"]
+    assert (summary["resumed_service_refs"], summary["replay_stale_signals"]) == ([SERVICE], False)
+    assert [(row["service_ref"], row["reason"]) for row in summary["non_resumable_services"]] == [(ENDED, "contract_terminated")]
+    assert adapter.public() == {MODEL: 1, OTHER_MODEL: 1}
+
+
+@pytest.mark.parametrize("name", ["service-impact", "resume-readiness"])
+def test_staff_without_the_scope_are_refused_without_a_lookup(adapter, name):
+    paused = pause(adapter, adapter.advance(adapter.receive()))
+    calls = adapter.links.calls
+    adapter.scoped.clear()
+    for who in STAFF:
+        refused = adapter.bound(paused, name, who)
+        assert (refused.status_code, refused.json()["code"]) == (403, "forbidden")
+        assert SERVICE not in refused.text
+    assert adapter.links.calls == calls
+
+
+def test_material_approval_without_the_scope_changes_nothing(adapter):
+    adapter.advance(adapter.receive())
+    waiting = adapter.advance(adapter.receive(2, risk="high"), STEPS[:2])
+    plan = treatment(adapter.impact(waiting))
+    adapter.scoped.clear()
+    refused = adapter.review(waiting, "compliance-reviewer", "compliance_approved", **plan)
+    assert (refused.status_code, refused.json()["code"]) == (403, "forbidden")
+    assert adapter.get(waiting)["version"] == waiting["version"] and adapter.public() == {MODEL: 1}
+    assert adapter.events("portfolio.catalog_reassessment_required") == []
+
+
+def test_composed_host_still_refuses_the_unassigned_scope(client):
+    """The composed resolver grants nobody the scope. Remove this once UX5-DECISION wires it."""
+    record = signed_ingest(client, catalog_snapshot(str(uuid4()), source_version=1), uuid4().hex).json()
+    for who in STAFF:
+        refused = client.get(f"{BASE}/{record['id']}/service-impact", params={
+            "expected_version": record["version"], **binding(record)}, headers={"Authorization": f"Bearer synthetic-{who}"})
+        assert (refused.status_code, refused.json()["code"]) == (403, "forbidden")

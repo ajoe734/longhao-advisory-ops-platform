@@ -1,0 +1,227 @@
+# UX5-PROFILE　網站資料核對、更正與客戶 360 驗收對照
+
+依 [工作包](../../../project/ux-v5-workpackets/UX5-PROFILE.md)、[UC_01.txt](../../../docs/ux-v5/text/UC_01.txt) 與 [S00.2](../../../docs/ux-v5/text/S00_2.txt)、[S01.1](../../../docs/ux-v5/text/S01_1.txt)、[S01.2](../../../docs/ux-v5/text/S01_2.txt)。以已合併的 UX4-PROFILE、UX5-PROFILE-DEV 至 DEV-13 為基礎，只補差異。缺口編號沿用 [DEV-11 缺口表](ux5-profile-subflow-behavior.md#缺口)。
+
+**DEV-11 列出的 24 項缺口都已修正，測試中沒有預期失敗。** 還不能視為正式驗收完成，見[未驗與限制](#未驗與限制)。
+
+## 第二輪退修對照（N1–N4）
+
+獨審 `7b637e399b290dc8271e38c4df8c9822657914e6` 確認 F1–F4 已消除，另退回 4 項並請一併判斷 1 項。修正在 `63849d703a0f402e223e125695ac1db8ac75613a`；其中 N2 原可寫明依據後重新核對同版，`e079ba40` 依 Supervisor 裁定改為只能由新版解除。新案例先放進 `7b637e39` 的獨立匯出目錄執行，確認因缺陷失敗，再於修正版執行。
+
+| 項目 | 修正位置與做法 | `7b637e39` 的結果 | 修正版的證據 |
+| --- | --- | --- | --- |
+| N1 一個人就能合併只有電話相同的客戶 | [service.py](../../../apps/api/src/modules/customer_identity_application/service.py) `decide_customer_merge`：只有聯絡資料提示的案件一律不得核准，覆核人自附的檔案不算。須由另一人先補入依據。命令、GET 的 `identity_evidence_required` 與畫面同用 `MergeCase.contact_hint_only` | 覆核人自附任一檔案即 200 `applied` | `d_e01_an_approval_needs_identity_evidence`（網站與人員建檔兩種，含第三位客戶的附件）；PG `a_shared_contact_needs_evidence_from_someone_other_than_the_reviewer`；畫面 15 |
+| N2 取消申辦使疑點消失 | [repository.py](../../../apps/api/src/modules/customer_identity_application/repository.py) `StoreState.open_doubts`：取消只停止向客戶追蹤。未獲答覆的疑點仍使本版不可承接，狀態為 `doubt_unresolved` 並留在我的工作。**只有客戶送新版並完成核對才解除**，承辦可再提更正要求 | 收件回到 `checked`，新申辦契約成立 | `c_e02_a_cancelled_application_does_not_clear_the_doubt_for_the_next_one`（以正式 seed 命令走到公司承接）、`c_e02_the_open_question_leaves_the_effective_contract_alone`、`a_n01_later_doubt_about_a_checked_version_becomes_a_correction`；PG `a_question_left_by_a_cancelled_application_is_persistent_until_it_is_answered`；畫面 12、13 |
+| N3 舊版衝突卡住新版 | `service.py` `_keep_conflict`：衝突綁定它實際牴觸的版本，也就是該事件首次送達的版本，以及內容不符的宣稱版本。只有牴觸最新版才暫停。原件照樣保留 | 記成 `kept_version=2`，v2 不能核對 | `a_e01_a_late_conflict_about_an_old_version_does_not_hold_the_new_one`（同事件、同版本，v2 未核對、已核對，共四種）、`a_e01_a_conflict_belongs_to_the_version_it_contradicts`；PG `a_late_conflict_is_stored_with_the_version_it_contradicts`；畫面 14 |
+| N4 補入依據的說明沒有保存 | [domain.py](../../../apps/api/src/modules/customer_identity_application/domain.py) `MergeStatement`：每人的理由、依據與時間只追加，GET 的 `statements` 可讀。**同查發現覆核理由與說明也沒有保存，已一併修正。** 沒有新依據的另一段說明回 409，不會默默丟棄 | GET 與狀態都沒有這段文字 | `d_n01_every_reason_stays_readable_with_its_author_and_evidence`；PG 同 N1；畫面 15 |
+| 附帶：源檔損壞後同版原檔重送相符 | `service.py` `_source_damage_confirmed`：損壞結論只在檔案仍未通過檢核時有效。原檔到達且相符即可核對，不必再向客戶索件，調查結論留存 | 收件 `validated` 仍不能核對 | `b_e02_the_original_that_arrives_after_all_answers_the_damage_finding` |
+
+```bash
+M01=tests/modules/customer_identity_application
+python -m pytest -q -p no:cacheprovider $M01 -k "approval_needs or needs_evidence_from"                                          # N1
+python -m pytest -q -p no:cacheprovider $M01 -k "later_doubt or cancelled_application or open_question"                          # N2
+python -m pytest -q -p no:cacheprovider $M01 -k "late_conflict or conflict_belongs"                                              # N3
+python -m pytest -q -p no:cacheprovider $M01 -k "every_reason or needs_evidence_from"                                            # N4
+python -m pytest -q -p no:cacheprovider $M01 -k "damage_finding"                                                                 # 附帶
+```
+
+以上 15 案在 `7b637e39` 全部失敗，在修正版全部通過，都沒有略過。N2 的同版恢復案例隨裁定移除，所以比前次的 16 案少一案。
+
+畫面共 17 案，在修正版全部通過。畫面 13 驗證 `7b637e39` 沒有的承接退回入口，不列入比較。其餘 16 案在 `7b637e39` 失敗 4 案：12、14、15 是上述缺陷，11 只是狀態文字改變。
+
+為了在舊版執行，匯出目錄的案例只拿掉 `company_returns` 計數欄位與畫面 13，其他不變。
+
+**原本把缺陷當成通過的案例已改寫**：`d_e01_an_approval_needs_identity_evidence` 末段、`a_n01_later_doubt_*` 末段。[test_ux5_recorded_gap_fix.py](test_ux5_recorded_gap_fix.py) 與 PG 的 `applications_touches_withdrawal_consent_and_alias` 原以覆核人自附依據完成合併，現在先由承辦補入依據。
+
+已提出更正要求後，若原檔才以同版到達，要求仍等客戶的新版，因為客戶已收到通知。
+
+## 承接退回更正入口
+
+Supervisor 裁定由本卡提供 M01 端入口，M02 的呼叫由 UX5-SUBSCRIPTION 在本卡合併後接上，**目前沒有任何正式流程會呼叫它**。實作在 `e079ba40`，沒有修改 `contracts_entitlements`。
+
+| 裁定 | 做法 | 證據 |
+| --- | --- | --- |
+| 1 由退回決定建立更正要求，記錄申辦、決定與項目 | [service.py](../../../apps/api/src/modules/customer_identity_application/service.py) `request_correction_for_company_return` 保存 `CompanyReturn`，並綁定作成決定時的收件版本 | `c_e02_a_company_return_holds_every_later_application_until_a_new_version_is_checked`、畫面 13 |
+| 2 重送不重複，併入未結要求 | 以決定編號去重，命令收據過期後仍有效。項目已有人追問就併入；只有缺的項目才補充送出 | `c_e02_the_same_company_return_asks_the_customer_once`、`c_e02_a_company_return_joins_the_open_request`、`c_e02_a_supplement_waits_until_the_original_request_is_confirmed`；PG `a_company_return_is_persistent_and_asks_once` |
+| 3 取消只停止追蹤，疑點保留到新版完成核對 | 與 N2 共用 `StoreState.open_doubts`，同版不能再以說明解除 | 同裁定 1；`c_e02_a_company_return_is_kept_when_the_customer_cannot_be_asked`、`c_e02_a_company_return_waits_for_the_first_registration` |
+| 4 其他原因不建立要求，對客不帶 AML 細節 | 只處理 `customer_data`。入口拒收任何說明文字，客戶只收到項目代碼與固定理由 | `c_e02_other_company_returns_ask_the_customer_for_nothing`（五種原因）、`c_e02_a_company_return_is_refused_without_a_trace` |
+| 5 與 N2 共用承接判斷 | 都由 `StoreState.registration_unchecked` 決定 | 同裁定 1，退回、取消、再申辦，走到公司承接 |
+
+併入時若原通知尚未確認送達，補充會排隊等待，不會先寄。畫面顯示「通知結果待查」，與承辦手動補充的規則相同。
+
+### 給 UX5-SUBSCRIPTION 的介面
+
+`request_correction_for_company_return(context, application_id, body, *, correlation_id=None)`。這是內部呼叫，沒有 HTTP 路徑。呼叫者須是 `principal_type="service"` 且具 `m01:company_return` scope。
+
+| 欄位 | 必填 | 內容 |
+| --- | --- | --- |
+| `decision_id` | 是 | M02 決定的 UUID，同時是去重鍵，不必另給 idempotency key |
+| `decided_at` | 是 | 決定時間，用來找出當時依據的收件版本 |
+| `correction_items` | 是 | M02 的退回項目代碼。含 `customer_data` 才處理 |
+| `requested_fields` | 有 `customer_data` 時 | 1 至 20 個待更正項目，須是原件內的題號、檔案或區段 |
+
+| 結果 | 狀態 | 意義 |
+| --- | --- | --- |
+| `correction_requested` | 202 | 已向客戶提出，或併入 `correction_request_id` |
+| `held` | 200 | 已保留疑點但未追問。`held_reason` 為 `no_registration`、`newer_version_received`、`registration_not_submitted`、`source_check_required` 或 `application_closed` |
+| `not_applicable` | 200 | 不含 `customer_data`，M01 沒有任何變更 |
+
+| 錯誤碼 | HTTP | 情境 |
+| --- | --- | --- |
+| `forbidden` | 403 | 不是服務身分或缺 scope |
+| `validation_failed` | 422 | 欄位缺漏、格式錯誤或帶入其他欄位 |
+| `item_not_in_original` | 422 | 項目不在原件內；原件沒有逐題格式時，只接受檔案與區段 |
+| `resource_not_found` | 404 | 找不到申辦 |
+| `idempotency_conflict` | 409 | 同一決定已用其他申辦或項目記錄 |
+
+## 第一輪退修對照（F1–F4）
+
+獨審 `6cc87a1cc39165c59887ae0301370acf47818f25` 退回 4 項。新案例先放進該版的獨立匯出目錄執行，確認因缺陷失敗，再於修正版執行。測試名稱省略 `test_`。
+
+| 退修項目 | 修正位置與做法 | `6cc87a1c` 的結果 | 修正版的證據 |
+| --- | --- | --- | --- |
+| F1 未核對的新版仍可完成公司承接 | [repository.py](../../../apps/api/src/modules/customer_identity_application/repository.py) `StoreState.kyc_status`：M03 的決定原樣保存；客戶最新收件未核對時，對外的 KYC 條件一律是 `refresh_required`。M01 申辦、M02 投影與 360 標示共用同一判斷，`service.py` `_following_check` 在條件改變時更新申辦版本並發事件 | 先改版、後核准：公司承接成功，契約成立。先核准、後改版：核對新版後仍不能恢復 | `c_n01_only_the_checked_latest_version_reaches_company_acceptance`（兩種順序，走完正式 seed 命令至承接）、`c_n01_every_unchecked_receipt_holds_an_application_in_progress`（同步失敗、雜湊不符、更正未結、已核對版本再提更正、主檔合併）；PG `an_accepted_version_is_final_and_only_the_checked_one_lets_an_approval_count` |
+| F2 同步調查跨版後卡死 | `service.py` `_hand_over_investigation`：新版到達時，舊調查以 `superseded` 結束、不作結論；新版仍有同步問題時，自動以新事件與檔案接續一筆 | 調查停在舊版，新版沒有可執行的操作 | `b_e02_an_investigation_continues_on_the_version_that_replaced_it`（同步失敗→缺檔、缺檔→缺檔，走到更正要求）、`b_e01_an_investigation_ends_when_the_customer_reopens_the_registration`；PG `an_investigation_is_handed_over_to_the_next_version`；畫面 9 |
+| F3 雜湊不符時指示矛盾、按鈕無作用 | `service.py` `_in_question` 為唯一判斷，缺檔、雜湊與大小不符在確認源檔損壞前都不得索件。`LegendFlowRegistrationReceipt.tsx` `sourceIssue` 採同一規則；沒有更正抽屜時，`RegistrationReview.tsx` 停用「帶入更正要求」並說明原因 | 更正要求回 202 並通知客戶；按鈕可按但沒有反應 | `b_n01_a_copy_that_differs_is_investigated_before_the_customer_is_asked`（三種不符）；畫面 6、7、8、10 |
+| F4 同版結論三處不一致 | **已核對的版本不能撤回**，命令、操作清單與唯一索引一致。事後疑點改提更正要求，申辦隨即暫停承接。取消申辦後的處理見 N2 | 核對後仍可記錄不接受（201） | `a_n01_a_person_concludes_on_the_version_they_read`、`a_n01_later_doubt_about_a_checked_version_becomes_a_correction`；PG 同 F1；畫面 1 |
+
+UC-01-C 的案例改用可讀、雜湊相符但答案互相矛盾的原件。
+
+產品碼的修正在 `88545501`（F1、F2 及 F3、F4 的命令判斷）與 `315c0dab`（契約、畫面、資料表提案與回歸案例）。各項可單獨執行，環境變數同[驗證](#驗證)：
+
+```bash
+M01=tests/modules/customer_identity_application
+python -m pytest -q -p no:cacheprovider $M01 -k "c_n01_only_the_checked or c_n01_every_unchecked or an_accepted_version_is_final"          # F1
+python -m pytest -q -p no:cacheprovider $M01 -k "an_investigation_continues or an_investigation_ends or an_investigation_is_handed_over"  # F2
+python -m pytest -q -p no:cacheprovider $M01 -k "b_n01_a_copy_that_differs"                                                             # F3
+python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_doubt or an_accepted_version_is_final"                     # F4
+```
+
+同一組案例分別在兩版執行：
+
+| 項目 | `6cc87a1c` 的產品碼 | `ac4a5e36` |
+| --- | --- | --- |
+| F1 | 4 案失敗：公司承接沒有被擋、KYC 條件仍為 `approved` | 4 案通過 |
+| F2 | 4 案失敗：舊調查仍為 `open`，新版沒有接續 | 4 案通過 |
+| F3 | 3 案失敗：查明前仍列出 `request_legendflow_correction` | 3 案通過 |
+| F4 | 3 案失敗：2 案顯示核對後仍可另作結論；PG 案與 F1 共用，先停在 F1 的斷言 | 3 案通過 |
+| 畫面 15 案 | 7 案失敗（1、6 至 10、14），8 案通過 | 15 案通過 |
+
+失敗都出自上述行為，沒有環境或 fixture 錯誤，也沒有略過。本節的畫面編號是當輪編號；之後新增畫面 13、14，原 13 至 15 順延為 15 至 17。
+
+### UX4 案例隨 F3 改變
+
+[test_ux_v4_profile.py](../../../qa/test_ux_v4_profile.py) 的 `legendflow_registration_replay_distinguishes_all_exception_states_and_returns_correction_without_overwriting_original_answers` 原本對雜湊不符的收件直接索件，預期 202。這正是 F3 退回的行為：雜湊不符可能只是同步問題，查明前不應要客戶重送。`ac4a5e36` 只改這一案：
+
+1. 直接索件必須回 409 `source_check_required`，且沒有新增更正要求、工作或通知。
+2. 經正式 HTTP 入口轉同步調查，由 `platform-admin` 確認源檔損壞。
+3. 再索件回 202，之後的原有斷言全部保留。`If-Match` 改用當時讀回的 ETag，不再寫死版本。
+
+同一檔案在修正前的 `1bb6dafa` 是 12 過 1 敗（`assert 409 == 202`），在 `ac4a5e36` 是 13 過。
+
+## 差異表
+
+「原狀」指本卡開工時的 `origin/dev`。測試省略 `test_`，未註明者在 [test_ux5_profile_subflow_behavior.py](test_ux5_profile_subflow_behavior.py)；「畫面 n」指 [profile-review.test.mjs](../../../apps/admin/tests/profile-review.test.mjs) 的第 n 案。
+
+### UC-01 步驟與例外
+
+| 項目 | 原狀 | 本卡結果 | 證據 |
+| --- | --- | --- | --- |
+| A 1、2 收件去重與機械檢核 | 已符合 | 不變 | `a_n01_one_complete_submission_becomes_one_checked_receipt` |
+| A 3 指定人員完成核對 | 缺（G1） | 結論綁定收件版本，保存審查人、時間與檢核規則版本 | `a_n01_a_person_concludes_on_the_version_they_read`、畫面 1、2 |
+| A 4 保存有效 Profile | 缺（G2） | 360 的投資 Profile 列出收件、版本與核對狀態 | `a_n01_the_customer_profile_cites_the_checked_version` |
+| A-E01 同事件不同內容 | 需修改（G3） | 被拒內容保留一份並綁定所牴觸的版本。牴觸最新版才暫停核對，可驗證新版到達後恢復 | `a_e01_the_conflict_is_kept_until_a_verifiable_version_arrives`、`a_e01_a_reused_command_key_does_not_hide_the_conflict`、N3 案例 |
+| A-E02 核對中收到新版 | 需修改（G4、G5） | 舊版送出回 412，意見留作草稿；新舊逐題比較；進行中申辦在新版核對前不能承接，與 KYC 決定的先後無關 | `a_e02_*` 四案、`c_n01_only_the_checked_latest_version_*`、畫面 3 |
+| B 1 查來源證據 | 已符合 | 不變 | `b_n01_a_missing_copy_is_repaired_at_the_source_without_asking_the_customer` |
+| B 2、3 轉同步調查與查修 | 缺（G6） | 附原事件與檔案識別交平台管理員，不含客戶答案 | `b_n01_a_missing_copy_is_investigated_without_asking_the_customer`、畫面 5 |
+| B 4 重新驗證後回原位 | 需修改（G7） | 同一版本重新檢核版本、雜湊與大小，相符才解除 | `b_n01_the_same_version_is_checked_again_after_the_repair` |
+| B-E01 來源待查 | 需修改（G8、G9） | 查明前不得向客戶索件，含雜湊與大小不符 | `b_e01_*` 四案、畫面 6 至 8 |
+| B-E02 源檔損壞 | 需修改（G10） | 與本地缺檔分開；確認損壞後才可要求更正。結論只適用實際查驗的版本，新版自動接續調查；原檔重送相符即可核對 | `b_e02_*` 四案、畫面 9 |
+| C 1、2 選項目並送出 | 需修改（G12） | 有逐題格式的原件，伺服器只接受原件內的項目 | `c_n01_only_an_item_of_the_original_answers_can_be_selected`、畫面 11 |
+| C 3、4 等待並重審新版 | 已符合 | 不變 | `c_n01_one_request_covers_the_case_until_a_corrected_version_is_verified` |
+| C 5 結案或說明不接受 | 缺（G11） | 接受新版時結案；不接受須指定項目與理由，要求維持未結 | `c_n01_accepting_the_corrected_version_closes_the_request` |
+| C-E01 只回覆訊息 | 缺（G13、G14） | 列出要求後的客服案件，可在原要求補充說明 | `c_e01_*` 四案、畫面 11 |
+| C-E02 取消本次申辦 | 需修改（G15、G16） | 沒有其他進行中申辦時停止更正；未釐清的疑點仍阻擋新承接，直到新版完成核對；取消原因與對客回覆可查 | `c_e02_*`、畫面 12、13 |
+| D 1 至 3 提示、比對與判定 | 需修改（G20） | 只有聯絡資料相同時，須由覆核人以外的人員先補入本人驗證依據 | `d_e01_an_approval_needs_identity_evidence`、畫面 15 |
+| D 4 獨立覆核 | 需修改（G17、G22） | 補入依據的人也不能核准；每人的理由與依據留存可查；列出契約、款項、權益、申辦與授權影響 | `d_n01_the_person_who_added_evidence_cannot_approve_the_pair`、`d_e02_the_review_shows_what_the_merge_affects`、`d_n01_every_reason_stays_readable_*` |
+| D 5 關聯後回原核對 | 需修改（G18、G24） | 新收件歸保留客戶，兩邊契約都看得到，舊編號與原件不改寫 | `d_n01_later_submissions_reach_the_surviving_customer`、`d_e02_the_merged_contract_stays_visible_on_the_surviving_customer` |
+| D-E01 身分待釐清 | 需修改（G21） | 原案顯示待釐清並停止新申辦與核對結論 | `d_e01_the_identity_waits_for_the_new_evidence` |
+| D-E02 契約或資金矛盾 | 已符合（DEV-13） | 不變，影響表標示原因並停用核准 | `d_e02_unassigned_contracts_stop_the_merge` |
+
+### 畫面狀態
+
+| 畫面與專屬狀態 | 原狀 | 本卡結果 |
+| --- | --- | --- |
+| S00.2 多契約並行 | 已符合 | 每列可依角色開啟原契約 |
+| S00.2 限制處理中 | 已符合 | 不變，只顯示中性狀態 |
+| S00.2 身份疑似重複 | 缺 | 顯示待釐清與覆核案，可直接開啟，不需先找收件編號 |
+| S00.2 資料過期 | 需修改 | 標示逾覆核日的結論；網站最新資料未核對時，標示不可用於新承接 |
+| S01.1 可核對 | 缺 | 核對工作區：檢核項目、逐題原答案、附件、授權、意見與三個操作的啟用條件 |
+| S01.1 無待核對項目 | 需修改 | 完成後離開我的工作，清單可切換已完成 |
+| S01.1 文件不可讀 | 需修改 | 區分本地缺檔、校驗不符與源檔損壞，索件前須先查明 |
+| S01.1 資料版本已更新 | 需修改 | 保留未送出的意見，逐題列出差異 |
+| S01.1 權限不足 | 已符合 | 無權角色看不到原答案，操作旁說明條件 |
+| S01.2 待送出 | 需修改 | 對客內容與內部註記分開，註記不送出 |
+| S01.2 已有未結要求 | 需修改 | 可補充原要求；前一則通知未確認時不可再送 |
+| S01.2 客戶回傳新版 | 需修改 | 同 S01.1 的逐題比較 |
+| S01.2 身分仍無法確定 | 缺 | 可選要求補證；承辦補入依據後交他人覆核 |
+| S01.2 通知結果待查 | 已符合 | 不變 |
+
+三個畫面沿用 UX5-FOUNDATION 的 `StatePanel`、`confirmImpact` 與草稿保存。逐題原答案只在按下「開始核對」後讀取，並另留查閱稽核。
+
+## 契約與資料
+
+- **新增五個 M01 操作**，已同步產生 OpenAPI、操作目錄、schema 索引、mock、RBAC 與 UAT 對照。收件清單由提案轉為正式契約。既有收件詳情的欄位不變。
+- **事件**：`customer.profile_updated` 的欄位代碼新增 `website_registration`。M03、M04 目前會忽略此代碼。
+- **資料表**：[registration-review.sql](../../../database/proposals/ux-v5/profile/registration-review.sql) 新增六張表與欄位，只提案、未編 migration 號。結論、重新檢核、衝突、承接退回與合併判定理由只能追加。
+- **M02 承接條件**：合成環境的投影採用 `StoreState.kyc_status`，與 M01 申辦回應相同。客戶從未由網站送件，或申辦已結束，都不受影響。
+- **同步調查**：狀態新增 `superseded`，表示新版到達而未作結論。
+- **核對進度**：`review_state` 新增 `doubt_unresolved`，只有契約營運會在清單看到；其他角色顯示 `recheck_required`。工作區新增 `doubts` 與 `company_returns`，提供給可作結論的角色。
+- **合併案詳情**新增 `statements`；衝突的 `kept_version` 可為空，表示所指版本從未保存。
+
+## 驗證
+
+下表是 `419cc219f46bbe4fc47be259e41d5a01f2fa107b` 的本機結果，已合併 `origin/dev` 的 `5c92bb0d`。環境為 Python 3.12.3、Node v22.23.5，合成資料，未啟動伺服器或瀏覽器。候選只在其後改了本文件，hosted 結果記在 [PR 558](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/558)。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+python -m pytest -q -p no:cacheprovider tests/modules/customer_identity_application
+python -m pytest -q -p no:cacheprovider qa/test_ux_v5_profile.py qa/test_ux_v4_profile.py qa/test_ux_v5_decision.py
+node --test apps/admin/tests/profile-review.test.mjs
+node --test tests/modules/customer_identity_application/ux5-*.test.mjs
+```
+
+| 範圍 | 通過 | 失敗 | 略過 |
+| --- | ---: | ---: | ---: |
+| M01 模組全套，含 PostgreSQL | 287 | 0 | 0 |
+| `qa` 的 v5 profile、v4 profile 與本次合入的 v5 decision | 71 | 0 | 0 |
+| `profile-review.test.mjs` | 17 | 0 | 0 |
+| M01 的 Node 案例 | 81 | 0 | 0 |
+
+契約、契約產生器一致性、SQL 語法與 TypeScript 建置檢查都通過。`qa` 全套、其他模組與瀏覽器案例未在本機執行，由 hosted CI 核對。
+
+## 採用的假設
+
+以下規格未定，採較保守的做法，請審查：
+
+- **核對結論由 `cms_operator` 或 `kyc_reviewer` 作成。** 這不取代 M03 的 KYC 決定。是否須第二人覆核，畫面標示待核定。
+- **「本人驗證依據」** 指系統提示以外、由覆核人以外的人員補入的證據編號。系統只確認檔案存在，不判斷它屬於哪位客戶，由覆核人核對。哪些文件合格待法遵核定。
+- **首次送件也須核對。** 進行中的申辦只要客戶有網站收件，最新版未核對就不能承接，不限於改版。
+- **核對新版後恢復適用既有 KYC 決定。** M01 只解除自己的暫停，不代替 M03 重評；M03 要求更新時仍須重做。改版後是否一律重做 KYC 待法遵核定，完成核對的確認視窗已寫明此影響。
+- **已核對的版本不能撤回。** 若制度要求可撤回，須另定撤回人員與影響範圍。
+- **承接退回時沒有可核對的網站收件**，仍保留疑點，客戶在網站送件並完成核對後才恢復承接。
+- **原件沒有逐題格式時**，伺服器無法核對更正項目，仍會接受。逐題格式沿用 KYC 的 `QuestionAnswer`，LegendFlow 實際格式待確認。
+- 期限、通知文案與網站連結仍未核定，畫面不填示例值。
+
+## 未驗與限制
+
+| 項目 | 狀態 |
+| --- | --- |
+| 1440×900 實際版面 | 未驗。本 VM 不可啟動瀏覽器，jsdom 沒有版面計算。S00.2 由 hosted CI 執行；S01.1 工作區與 S01.2 抽屜待 Windows 驗收環境補跑 |
+| 正式環境的 M02 承接條件 | repo 尚無正式的 KYC 條件來源。接上時須採用 M01 申辦回應的 `kyc_status`。資料表欄位只保存 M03 的決定，直接讀取會漏掉未核對的收件 |
+| 承接退回的 M02 接線 | 未做，由 UX5-SUBSCRIPTION 在本卡合併後完成。接上前，M02 的退回不會建立更正要求 |
+| M03 自動建立重審案 | 未做。需在 `workers/tasks/kyc_suitability/consumer.py` 的 `_RISK_RELEVANT_FIELDS` 加入 `website_registration`，不在本卡範圍 |
+| 逐項歸屬決定 | 仍由契約與財務人員以既有命令處理，沒有新增歸屬命令 |
+| 客戶訊息對應哪一筆要求 | M13 沒有這個關聯，畫面列出要求之後的客服案件並註明 |
+| 建立具體需求 | 只連到既有的客服與業務入口，該兩處表單尚不能帶入客戶 |
+| 真實 LegendFlow、正式身分與物件儲存 | 未連線，全部為合成資料 |

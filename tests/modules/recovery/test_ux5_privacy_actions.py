@@ -256,9 +256,9 @@ def test_service_projection_has_no_capabilities_or_investigation_data(http):
     assert actions(http, "owner", "reply")["operations"] == []
     http.act("owner", "reply")
     assert read(http, "service", suffix="/case") == {
-        "status": "reply_pending", "received_at": received_at, "customer_result": None,
+        "status": "reply_pending", "received_at": received_at, "missing": [], "customer_result": None,
     }
     http.lookup(http.operations()[-1], "delivered")
     assert read(http, "service", suffix="/case") == {
-        "status": "responded", "received_at": received_at, "customer_result": {"outcome": "limited", "items": []},
+        "status": "responded", "received_at": received_at, "missing": [], "customer_result": {"outcome": "limited", "items": []},
     }

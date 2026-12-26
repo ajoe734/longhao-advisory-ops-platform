@@ -10,7 +10,7 @@
 
 本卡只新增測試與本文，未改產品程式、契約或 CI。
 
-**後續更新**：G19 已由 [UX5-PROFILE-DEV-12](ux5-recorded-gap-fix.md) 在 `3554d86a` 修正，G23 已由 [UX5-PROFILE-DEV-13](ux5-followup-gap-fix.md) 在 `89f7238e` 修正，**目前剩 22 項缺口**。本文的執行結果表是 DEV-11 當時的紀錄；現在 T 為 17 通過、22 預期失敗，R 為 219 通過、22 預期失敗，兩者皆退出 0、0 略過。
+**後續更新**：24 項缺口都已修正，其中 G19 由 [DEV-12](ux5-recorded-gap-fix.md)、G23 由 [DEV-13](ux5-followup-gap-fix.md)、其餘 22 項由 [UX5-PROFILE](ux5-profile-acceptance.md) 完成。測試檔已改為一般案例，名稱中的 `_gap_` 已移除，**現況與證據以 [UX5-PROFILE 驗收對照](ux5-profile-acceptance.md)為準**。以下是 DEV-11 當時的紀錄。
 
 ## 版本與執行結果
 
@@ -127,3 +127,13 @@ A-E02 的結論競爭以 M03 的 KYC 決定驗證，因為目前沒有網站收�
 ## 保留給原卡
 
 UX5-FOUNDATION 相依、S00.2／S01.1／S01.2 的畫面與 Windows 實機、真實 LegendFlow、PostgreSQL 執行、`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 均未由本卡完成。合併後由 Supervisor 依缺口表接回 UX5-PROFILE 並決定續派。
+
+## UX5-SUBSCRIPTION 接上公司退回（2026-12-26）
+
+以下由 `UX5-SUBSCRIPTION` 補上，本卡原有的候選、合併紀錄與驗收不變。
+
+- **讀取入口**：`get_company_return_items` 只回項目代碼與名稱，`get_company_return` 以決定編號查原筆。兩者只給持有 `m01:company_return` 的契約服務身分。
+- **沒有網站收件**：退回可不列項目，仍記為 `held`／`no_registration`。已有收件而沒有項目，仍回 `422` 且不留紀錄。
+- **`c_e02_a_company_return_holds_*`**：M02 決定補上 `customer_data` 與 `horizon`，原有斷言未改，另加三種缺項目遭拒的負例。案例先暫停 M02 送出工作，才能逐筆量測 M01 的寫入；恢復後 M02 對同一決定送出，沒有第二筆。
+- **`c_e02_a_supplement_waits_until_the_original_request_is_confirmed`**：先前單獨重跑才通過的就是這一項，與 `UX5-CATALOG` 回報的相同。重試以真實時鐘等待 2 秒，主機較慢時原要求在最後一次執行前再次到期，狀態退回 `retry`。在最後一次執行前多等 2.1 秒可穩定重現（`['retry', 'sent'] != ['sent', 'sent']`）。測試改用固定時鐘，正式退避政策未改。
+- **原案改版**：`revise_application` 供會員在同一申辦改選條件，見[訂閱子流程文件 §8.4](../ux5_subscription/ux5-subflow-behavior.md)。

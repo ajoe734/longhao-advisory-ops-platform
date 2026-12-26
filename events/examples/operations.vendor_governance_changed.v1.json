@@ -1,0 +1,22 @@
+{
+  "event_id": "8450e284-b432-5d2a-88a2-d4d4d785e18c",
+  "event_type": "operations.vendor_governance_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M14",
+  "aggregate_type": "vendor_engagement",
+  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "operations.vendor_governance_changed:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "fffe33a743bce0842c0b1df444894871ecf6129ff3d2c67143fc3d97c717f63b",
+  "payload": {
+    "action": "submit",
+    "status": "pending"
+  }
+}

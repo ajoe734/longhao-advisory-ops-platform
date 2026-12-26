@@ -12,6 +12,7 @@ _IN_FORCE = ("pending_company_acceptance", "accepted", "effective", "suspended")
 _ENDED = ("expired", "terminated")
 # These exclusions describe the listing or offer on sale now, not a contract already signed.
 _CURRENT_SALE_TERMS = frozenset({"listing_unavailable", "qualification_required"})
+_OWN_TERMS = _CURRENT_SALE_TERMS | {"service_not_denied"}
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,8 @@ class ContractLink:
     version: int
     status: Literal["pending_company_acceptance", "accepted", "effective", "suspended", "expired", "terminated"]
     portfolio_refs: tuple[str, ...]
+    # Set when the contract covers services that use no model. Models are then empty.
+    service_codes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,11 @@ def valid_version(value: object) -> bool:
     return type(value) is int and value > 0
 
 
+def _references(values) -> bool:
+    return (isinstance(values, tuple) and all(isinstance(ref, str) and ref for ref in values)
+            and len(set(values)) == len(values))
+
+
 def _valid_link(link, kind, request, seen) -> bool:
     return (
         isinstance(link, kind)
@@ -79,9 +87,8 @@ def _valid_link(link, kind, request, seen) -> bool:
         and link.customer_id == request.customer_id
         and isinstance(link.reference, UUID) and bool(link.reference.int) and link.reference not in seen
         and valid_version(link.version)
-        and isinstance(link.portfolio_refs, tuple) and bool(link.portfolio_refs)
-        and all(isinstance(ref, str) and ref for ref in link.portfolio_refs)
-        and len(set(link.portfolio_refs)) == len(link.portfolio_refs)
+        and _references(link.portfolio_refs) and _references(getattr(link, "service_codes", ()))
+        and bool(link.portfolio_refs or getattr(link, "service_codes", ()))
     )
 
 
@@ -134,8 +141,11 @@ def _conclusion(decision: Decision, ref: str) -> dict[str, str]:
     return {"conclusion": "undetermined", "reason": "portfolio_not_evaluated"}
 
 
-def _contract_conclusion(decision: Decision, ref: str) -> dict[str, str]:
+def _contract_conclusion(decision: Decision, ref: str, services: tuple[str, ...]) -> dict[str, str]:
     result = _conclusion(decision, ref)
+    if result["reason"] == "suitability_denied" and not decision.denies(services):
+        # Another service was denied. That says nothing about what this contract already covers.
+        return {"conclusion": "undetermined", "reason": "service_not_denied"}
     if result["reason"] in _CURRENT_SALE_TERMS:
         return {**result, "conclusion": "undetermined"}
     return result
@@ -143,7 +153,10 @@ def _contract_conclusion(decision: Decision, ref: str) -> dict[str, str]:
 
 def _portfolios(link: ContractLink | UpgradeLink, previous: Decision, current: Decision) -> list[dict[str, Any]]:
     upgrade = isinstance(link, UpgradeLink)
-    conclude = _conclusion if upgrade else _contract_conclusion
+
+    def conclude(decision, ref):
+        return _conclusion(decision, ref) if upgrade else _contract_conclusion(decision, ref, link.service_codes)
+
     rows = []
     for ref in sorted(link.portfolio_refs):
         after = conclude(current, ref)
@@ -152,7 +165,7 @@ def _portfolios(link: ContractLink | UpgradeLink, previous: Decision, current: D
         elif after["conclusion"] == "not_supported":
             follow_up = "upgrade_not_supported" if upgrade else "contract_adjustment_review"
         else:
-            follow_up = "own_terms_review" if after["reason"] in _CURRENT_SALE_TERMS else "awaiting_data"
+            follow_up = "own_terms_review" if after["reason"] in _OWN_TERMS else "awaiting_data"
         rows.append({
             "portfolio_ref": ref, "previous": conclude(previous, ref), "current": after,
             "affected": follow_up is not None, "follow_up": follow_up,
@@ -178,6 +191,14 @@ def compare_portfolios(previous: Decision, current: Decision) -> list[dict[str, 
     return rows
 
 
+def contract_in_force(request: ContractImpactRequest, snapshot, reference: str, now: datetime) -> bool | None:
+    """Whether this customer's contract is still in force. None when the evidence cannot prove it."""
+    if snapshot is None or _invalid_reason(request, snapshot, now):
+        return None
+    link = next((row for row in snapshot.contracts if str(row.reference) == reference), None)
+    return link is not None and link.status in _IN_FORCE
+
+
 def project_contract_impact(
     request: ContractImpactRequest, previous: Decision, current: Decision,
     snapshot: ContractLinkSnapshot | None, now: datetime,
@@ -186,14 +207,18 @@ def project_contract_impact(
     if snapshot is None or reason:
         return {
             "status": "unknown", "reason": reason, "association_snapshot": None, "affected_contracts": None,
-            "unaffected_contracts": None, "ended_contracts": None, "upgrade_requests": None,
+            "unaffected_contracts": None, "other_contracts": None, "ended_contracts": None, "upgrade_requests": None,
         }
 
-    affected, unaffected, ended, upgrades = [], [], [], []
+    affected, unaffected, other, ended, upgrades = [], [], [], [], []
     for link in sorted(snapshot.contracts, key=lambda row: row.reference):
         item: dict[str, Any] = {"id": str(link.reference), "version": link.version, "status": link.status}
         if link.status in _ENDED:
             ended.append({**item, "portfolio_refs": sorted(link.portfolio_refs)})
+            continue
+        if not link.portfolio_refs:
+            # No model to compare. The evaluation says nothing about this contract.
+            other.append({**item, "service_codes": sorted(link.service_codes), "follow_up": "own_terms_review"})
             continue
         item["portfolios"] = _portfolios(link, previous, current)
         (affected if any(row["affected"] for row in item["portfolios"]) else unaffected).append(item)
@@ -205,7 +230,7 @@ def project_contract_impact(
         })
     lists = {
         "affected_contracts": affected, "unaffected_contracts": unaffected,
-        "ended_contracts": ended, "upgrade_requests": upgrades,
+        "other_contracts": other, "ended_contracts": ended, "upgrade_requests": upgrades,
     }
     return {
         "status": "known", "reason": None,

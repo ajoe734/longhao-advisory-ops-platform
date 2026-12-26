@@ -1,6 +1,8 @@
 # UX5-REFUND-DEV-4　UC-16 三條子流程逐案行為驗證
 
-十案都有對應的測試或缺口紀錄，但產品**尚未完整符合 UC-16**。[新增測試](test_ux5_refund_subflow_behavior.py)共 36 項：13 項通過，23 項是缺口（G1 至 G22，G5 有兩項），零略過。缺口以 `strict xfail` 記錄，不算通過。
+十案都有對應的測試或缺口紀錄，但產品**尚未完整符合 UC-16**。[新增測試](test_ux5_refund_subflow_behavior.py)共 36 項：15 項通過，21 項是缺口（G2 至 G5、G7 至 G22，G5 有兩項），零略過。缺口以 `strict xfail` 記錄，不算通過。
+
+G1、G6 已由 UX5-SUBSCRIPTION 修復，見[修復紀錄](#修復紀錄g1g6)。「版本與結果」與「前一候選的 CI 失敗」保留 DEV-4 當時的數字（13 項通過、23 項缺口）。
 
 最需要先處理的五項，都牽涉錢或服務：
 
@@ -62,6 +64,29 @@ python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_stor
 
 處理方式是正常合併 dev。未改 `ci.yml`、`tests/e2e` 或產品程式，也沒有略過案例、放寬斷言或延長逾時。這三項在新候選的結果以 PR #527 的新 CI 為準。
 
+## 修復紀錄：G1、G6
+
+產品修正在 `f4e4be36`，測試更新在 `3be43fdb`，兩者都在 `claude/ux5-subscription`。這兩項原為 `strict xfail`，現為一般測試；測試數仍是 36，其他案例的斷言未改。
+
+| 編號 | 原名稱 → 現名稱（省略 `test_`） | 更新前的失敗 | 現在驗證 |
+| --- | --- | --- | --- |
+| G1 | `gap_a_n01_a_future_end_date_keeps_the_service_until_then` → `a_n01_a_future_end_date_keeps_the_service_until_then` | 前置斷言失敗：`None == '2027-01-04T…'`。登記當下 `terminated_at` 為空是正確行為，約定日在 `termination_effective_at` | 登記後與到期前一秒：契約 `effective`、權益 `active`、版本加一，沒有終止事件或退款評估。到期後：契約 `terminated`、權益 `revoked`、版本再加一。終止事件、權益撤銷與退款評估各一次，稽核為登記與到期各一筆，再跑背景工作也不增加。重複登記回 `409`，另一契約不變，不動款項 |
+| G6 | `gap_a_e02_the_original_request_time_is_kept` → `a_e02_the_original_request_time_is_kept` | `[XPASS(strict)]`：缺口已修 | 契約回應與儲存都保留原申請時間，且與終止日分開。試算退回、重新送核與重送終止後都不變。重送只多一筆稽核，版本、事件與退款評估不增加 |
+
+更新前的失敗在 `b224d9963f9c4435a6e8550489477b8da23f7fee` 重現，與 [run 51700107168](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700107168) 相同。新測試放進未含修正的 `origin/dev@d273b389`，兩項都失敗，因為契約沒有這兩個時間欄位。
+
+```bash
+export PYTHONPATH=.:apps/api/src
+F=tests/modules/refund/test_ux5_refund_subflow_behavior.py
+# 現況，預期 2 passed
+python3 -m pytest -q $F -k "future_end_date or original_request"
+# 更新前的失敗，預期 2 failed：在 b224d996 的獨立工作目錄執行同一命令
+# 其餘缺口，預期 21 failed，全部是 SpecGap
+python3 -m pytest -q --runxfail --tb=line $F -k gap
+```
+
+G2 未修：終止後財務仍沒有可追的未結項目。
+
 ## 十案對照
 
 - **已符合**：通過的測試已證明。
@@ -72,9 +97,9 @@ python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_stor
 
 | 案例 | 通過的測試 | 已符合 | 需修改 | 缺 |
 | --- | --- | --- | --- | --- |
-| A-N01 | `a_n01_the_contract_ends_first_and_the_refund_is_settled_on_its_own` | 先終止指定契約，再試算、異人核准、出款一次、入帳一筆。另一契約不變 | G1、G3、G5（核准證據） | G2、G4、G5（受款方式） |
+| A-N01 | `a_n01_the_contract_ends_first_and_the_refund_is_settled_on_its_own` | 先終止指定契約，再試算、異人核准、出款一次、入帳一筆。另一契約不變。`a_n01_a_future_end_date_keeps_the_service_until_then`：未來終止日到期才停止服務 | G3、G5（核准證據） | G2、G4、G5（受款方式） |
 | A-E01 | `a_e01_an_unfinished_refund_never_brings_the_contract_back`（未知、失敗各一） | 退款未知或失敗時，重評權益、重送付款通知及續約都不能恢復契約 | 失敗後的出路見 G16 | |
-| A-E02 | `a_e02_a_returned_trial_is_kept_and_only_the_new_version_is_paid` | 退回的試算保留且不能出款，只付新核准的金額 | | G6、G7、G8 |
+| A-E02 | `a_e02_a_returned_trial_is_kept_and_only_the_new_version_is_paid` | 退回的試算保留且不能出款，只付新核准的金額。`a_e02_the_original_request_time_is_kept`：保留原申請時間 | | G7、G8 |
 | A-E03 | `a_e03_a_disputed_amount_delays_neither_the_end_nor_the_revenue_cutoff` | 金額爭議、待核及付清三個階段，終止日、權益與收入截止都不變 | | |
 | B-N01 | `b_n01_one_of_two_charges_goes_back_and_the_service_stays` | 退回較早那筆後，服務與保留付款不變，也不產生獎金調整 | G9、G10、G11 | G12 |
 | B-E01 | `b_e01_the_payment_of_another_contract_is_matched_there_and_not_refunded_here` | 不能用另一契約的款項退款。對帳只能配回原契約 | G13 | |
@@ -93,18 +118,16 @@ python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_stor
 
 ## 缺口
 
-第三欄是重現命令的實際輸出。路徑以 `apps/api/src/` 為根，`finance` 指 `modules/finance_control/service.py`，`trace` 指 `modules/finance_control/traceability.py`，`contracts` 指 `modules/contracts_entitlements/service.py`。
+第三欄是重現命令的實際輸出，位置欄的行號以 DEV-4 實跑版為準。G1、G6 已移至修復紀錄。路徑以 `apps/api/src/` 為根，`finance` 指 `modules/finance_control/service.py`，`trace` 指 `modules/finance_control/traceability.py`，`contracts` 指 `modules/contracts_entitlements/service.py`。
 
 單項重現：把下列名稱接在 `python3 -m pytest -q --runxfail --tb=line tests/modules/refund/test_ux5_refund_subflow_behavior.py -k` 之後。
 
 | 編號 | 測試 | 實際輸出與意義 | 規格要求 | 位置 |
 | --- | --- | --- | --- | --- |
-| G1 | `gap_a_n01_a_future_end_date` | `('revoked', 'terminated', …)`：終止日在十天後，權益當下就撤銷 | 到生效日才停 | `contracts:633`、`:648` |
 | G2 | `gap_a_n01_a_termination_leaves` | `('pending', {… 0, … 0, … 0})`：退費工作只留在契約模組，財務三個清單都沒有 | 終止後財務有可追的未結項目 | `contracts:685`，沒有接手的程式 |
 | G3 | `gap_a_n01_an_unapproved_formula` | `(200, 'approved', 'TBD')`：任意公式版本都能核准 | 公式核定後才可核准金額 | `finance:1232`、`:1399` |
 | G4 | `gap_a_n01_the_trial_shows` | 試算只有金額、分攤與版本欄位，沒有期間、日數或公式 | 列出公式及已履約、未履約部分 | `finance:1225` |
 | G5 | `gap_a_n01_approval_needs`（兩項） | 皆為 `(200, 'approved', [])`：沒有附證據可核准，退款也沒有受款方式 | 證據與受款方式完備才可出款 | `finance:1390`、`:1412`；`domain.py` `Refund` |
-| G6 | `gap_a_e02_the_original_request` | `requested_at is in none of […]`：只檢查格式，沒有保存 | 保留原申請時間 | `contracts:619` |
 | G7 | `gap_a_e02_the_preparer_sees` | `('rejected', […])`：退回原因不在退款或影響資料內 | 製單者看得到具體爭點 | `finance:1390`、`:1414` |
 | G8 | `gap_a_e02_a_corrected_trial` | `([], False)`：退回後沒有可用動作，新案也沒有關聯原案 | 以新版本重算並保留沿革 | `finance:2611` |
 | G9 | `gap_b_n01_returning_the_later` | `('eligible', 'effective', 'paid')`：保留付款仍有效，權益卻離開 `active` | 原服務持續有效 | `longhao_platform/synthetic_projections.py:249`、`:287`，每件申辦只記最後一筆付款 |
@@ -127,7 +150,7 @@ python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_stor
 ### 接回母卡
 
 - 合併後把本表接回 UX5-REFUND。修改 `finance_control` 的項目排在 UX5-LEDGER 持久化合併之後。
-- G1、G2、G6 屬契約模組，須與 UX5-SUBSCRIPTION 協調。G9 屬組裝投影。
+- G2 牽涉契約模組與財務，須與 UX5-SUBSCRIPTION 協調。G9 屬組裝投影。
 - G3、G4 須等退費公式核定。G19、G21、G22 須等拒付政策核定。
 - G21、G22 須先由 API 負責人確認 OpenAPI。
 
@@ -158,7 +181,7 @@ DEV 至 DEV-3 只涵蓋退款送核與待核畫面，沒有逐案涵蓋 UC-16。
 | 拒付與退款核對且不雙重出款 | **部分符合**。先拒付後新申請、先全額退款後拒付都不會再出款；G17、G18、G19 未符合 |
 | 每條子流程有未授權遭拒 | 符合，見上表 |
 | 缺口有命令與輸出，不以略過或反向斷言充當通過 | 符合 |
-| 零略過，三個模組全套通過 | 符合。缺口另計 23 項 |
+| 零略過，三個模組全套通過 | 符合。缺口另計 21 項 |
 | 文件列出 SHA、命令、對照表與分類 | 符合 |
 
 ## 模擬範圍與未驗項目

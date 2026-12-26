@@ -15,8 +15,7 @@ from longhao_platform.types import utc_now
 from modules.recovery.security_incident import AGGREGATE, COMMAND, EVENT
 from modules.recovery.security_incident_ports import Evidence, Receipt
 from test_ux5_governance_composition import (
-    CHECKER, INCIDENT, OWNER, REVIEWER, auth, incident_catalog, local_state, post, privacy_catalog,
-    proposal_config, sources, vendor_catalog,
+    CHECKER, INCIDENT, OWNER, REVIEWER, auth, local_state, official_config, post, sources,
 )
 
 CONTAINER = REVIEWER
@@ -112,8 +111,8 @@ class Incident:
 
 
 @pytest.fixture
-def incident(sources, proposal_config):
-    runtime = sources.bootstrap(proposal_config)
+def incident(sources, official_config):
+    runtime = sources.bootstrap(official_config)
     with TestClient(create_app(runtime)) as client:
         yield Incident(sources, client, runtime.store)
 

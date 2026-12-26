@@ -250,10 +250,24 @@ class SuitabilityAssessment:
     next_review_due_at: datetime | None = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    # The statements portfolio matching compares. Other answers stay as a digest.
+    investment_horizon_months: int | None = None
+    liquidity_need: str | None = None
+    preferred_risk: str | None = None
+    risk_tolerance: str | None = None
+    # The rule applied to each service alone. None when an authorizer replaced the rule's decision.
+    service_decisions: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         if self.status not in _SUITABILITY_STATES:
             raise ValidationError("suitability status is invalid")
+
+    @property
+    def denied_services(self) -> frozenset[str] | None:
+        """Services this denial covers. None when it cannot be tied to single services, so it covers them all."""
+        if self.status != "not_suitable" or self.service_decisions is None:
+            return None
+        return frozenset(code for code, decision in self.service_decisions.items() if decision == "not_suitable") or None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {

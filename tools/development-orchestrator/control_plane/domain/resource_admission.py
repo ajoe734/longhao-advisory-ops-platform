@@ -111,7 +111,7 @@ def decide(
             return AdmissionDecision(False, "lane worker limit reached", execution, control, heavy, lane_workers, total)
 
     snapshot = state.get("resource_guard") if isinstance(state.get("resource_guard"), Mapping) else {}
-    worker_memory = int(snapshot.get("worker_memory_current_bytes") or 0)
+    worker_memory = int(snapshot.get("worker_memory_working_set_bytes") or 0)
     if worker_memory and worker_memory >= int(cfg["dispatch_memory_high_bytes"]):
         return AdmissionDecision(False, "worker memory admission threshold reached", execution, control, heavy, lane_workers, total)
     host_available = int(snapshot.get("host_available_bytes") or 0)

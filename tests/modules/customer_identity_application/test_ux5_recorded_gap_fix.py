@@ -139,8 +139,9 @@ def test_asking_for_evidence_does_not_answer_the_question(desk):
 def test_a_confirmed_duplicate_continues_only_on_the_surviving_customer(desk):
     old, new, case = pair(desk)
     held(desk, new.customer)
+    desk.merge(new.customer, old.customer)  # The shared phone alone cannot be approved.
     with effects(desk, aliases=1, **DONE):
-        assert desk.decide(case, "approve").json()["status"] == "applied"
+        assert desk.decide(case, "approve", version=2).json()["status"] == "applied"
     with effects(desk, rejected=1):
         refused(apply(desk, new.customer), 409, "customer_merged")
     opened(desk, old.customer)
@@ -230,7 +231,8 @@ def test_postgres_rows_give_the_same_answer(desk):
     assert desk.decide(cleared[2], "request_changes").status_code == 200
     assert desk.decide(desk.merge(cleared[1].customer, cleared[0].customer)["id"], "reject").status_code == 200
     memory = desk.repo.snapshot()
-    tables = {"customer.merge_case": [], "customer.merge_case_evidence": [], "customer.customer_alias": []}
+    tables = {"customer.merge_case": [], "customer.merge_case_evidence": [], "customer.merge_case_statement": [],
+              "customer.customer_alias": []}
     writer = SimpleNamespace(
         merge_cases=SimpleNamespace(changes=lambda: [(None, case) for case in memory.merge_cases.values()]),
         _insert=lambda table, row: tables[table].append({"tenant_id": desk.tenant, **row}),
@@ -242,6 +244,9 @@ def test_postgres_rows_give_the_same_answer(desk):
             if "merge_case_evidence" in str(query):
                 rows = [row for row in tables["customer.merge_case_evidence"] if row["merge_case_id"] == args[1]]
                 return SimpleNamespace(fetchall=lambda: rows)
+            if "merge_case_statement" in str(query):
+                return [{field: value for field, value in row.items() if field not in {"tenant_id", "merge_case_id", "ordinal"}}
+                        for row in tables["customer.merge_case_statement"] if row["merge_case_id"] == args[1]]
             return [{**row, "id": UUID(row["id"]), "proposer_id": UUID(row["proposed_by"]),
                      "reviewer_id": row["reviewed_by"]} for row in tables["customer.merge_case"]]
 
@@ -251,6 +256,8 @@ def test_postgres_rows_give_the_same_answer(desk):
     stored.merge_cases = _Rows(database, desk.tenant, "", "id", lambda row: _UnitOfWork._merge(reader, row))
     answer = stored.unresolved_identities(desk.tenant)
     assert answer == memory.unresolved_identities(desk.tenant)
+    assert {case.id: case.statements for case in stored.merge_cases.values()} == {
+        case.id: case.statements for case in memory.merge_cases.values()}
     assert {waiting[1].customer, asked[1].customer} <= answer
     assert not {cleared[1].customer, waiting[0].customer, asked[0].customer} & answer
     assert stored.unresolved_identities(str(uuid4())) == set()

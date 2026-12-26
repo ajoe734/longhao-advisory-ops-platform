@@ -216,6 +216,7 @@ def test_normal_empty_response_and_unauthorized_staff_boundary():
         "aml", "research_candidates", "deliveries", "crm", "service_cases", "finance_reconciliation",
         "people-signing",
         "legendflow_registrations",
+        "portfolio_matching",
     }
 
 

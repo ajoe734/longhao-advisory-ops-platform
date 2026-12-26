@@ -83,11 +83,12 @@ class SyntheticCustomer360Sources:
             submissions = [self._row(row, {
                 "kind": "kyc", "submission_id": row.id, "application_id": row.application_id,
                 "state": row.status, "form_version": row.form_version, "next_review_due_at": self._time(row.next_review_due_at),
+                "recorded_at": self._time(row.updated_at),
             }) for (tenant, _), row in state.submissions.items() if tenant == self.world.tenant_id and row.customer_id == customer_id]
             assessments = [self._row(row, {
                 "kind": "suitability", "assessment_id": row.id, "application_id": row.application_id,
                 "state": row.status, "questionnaire_version": row.questionnaire_version, "rule_version": row.rule_version,
-                "next_review_due_at": self._time(row.next_review_due_at),
+                "next_review_due_at": self._time(row.next_review_due_at), "recorded_at": self._time(row.updated_at),
             }) for (tenant, _), row in state.assessments.items() if tenant == self.world.tenant_id and row.customer_id == customer_id]
             return sorted(submissions + assessments, key=lambda item: (item.get("application_id", ""), item["kind"]))
         return self._source("M03", "profile", read)
@@ -129,7 +130,7 @@ class SyntheticCustomer360Sources:
             rows = [row for (tenant, _), row in state.cases.items() if tenant == self.world.tenant_id and row.customer_id == customer_id]
             return [self._row(row, {
                 "case_id": row.id, "state": row.status, "category": row.category, "priority": row.priority,
-                "assignee_id": row.assignee_id,
+                "assignee_id": row.assignee_id, "opened_at": self._time(row.created_at),
             }) for row in sorted(rows, key=lambda item: item.created_at)]
         return self._source("M13", "services", read)
 

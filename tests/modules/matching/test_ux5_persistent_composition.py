@@ -150,6 +150,52 @@ def test_closed_codec_round_trip_and_rejections(scenario):
         _pack(object())
 
 
+def test_revisions_saved_before_the_new_fields_still_load_and_keep_their_bytes():
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from longhao_platform.types import PlatformError
+    from modules.kyc_suitability.postgres_repository import _ADDED, _encode, _unpack, _validate
+    from modules.matching.domain import Inputs, Profile
+    from modules.matching.rules import evaluate
+    from modules.matching.service import Judgement, Run, Workspace
+    from qa.test_ux_v4_matching import catalog
+
+    now = datetime(2026, 12, 25, tzinfo=timezone.utc)
+    key = (CUSTOMER, CUSTOMER)
+    listings, offers = catalog({"configuration": {"package_id": CUSTOMER}}, now)
+    profile = Profile("assessment", "1", "suitable", now + timedelta(days=9), frozenset({"low", "moderate"}),
+                      frozenset(), frozenset(), frozenset({"RESEARCH_ACCESS"}))
+    workspace = Workspace(runs=[Run(1, evaluate(Inputs(True, profile, listings, offers), now), now)])
+    old = _encode(key, workspace)
+    # Drop what the new code adds, which gives the exact bytes the earlier code wrote.
+    raw = json.loads(old)
+    del raw["tuple"][1]["Workspace"]["runs"][0]["Run"]["decision"]["Decision"]["profile"]
+    old = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode()
+    assert not any(f'"{name}"'.encode() in old for names in _ADDED.values() for name in names)
+    restored = _unpack(json.loads(old))
+    assert restored == (key, workspace) and _encode(*restored) == old
+    assert restored[1].runs[0].decision.profile is None
+    # A new revision keeps the exact Profile. Equality ignores it, so compare it directly.
+    restored = _unpack(json.loads(_encode(key, workspace)))
+    assert restored[1].runs[0].decision.profile == profile
+
+    workspace.judgements.append(Judgement(1, "explain", "合成理由", CUSTOMER, now))
+    raw = _encode(key, workspace)
+    restored = _unpack(json.loads(raw))
+    assert restored == (key, workspace) and _encode(*restored) == raw
+    _validate(CUSTOMER, "matching_workspaces", *restored)
+    workspace.judgements.append(Judgement(2, "explain", "沒有這次評估", CUSTOMER, now))
+    with pytest.raises(PlatformError):
+        _validate(CUSTOMER, "matching_workspaces", key, workspace)
+    # Only the listed additions may be absent. Anything else missing or unknown is still rejected.
+    for change in (lambda row: row.pop("receipts"), lambda row: row.update(unexpected=None)):
+        broken = json.loads(old)
+        change(broken["tuple"][1]["Workspace"])
+        with pytest.raises(PlatformError):
+            _unpack(broken)
+
+
 def test_original_kyc_upload_requires_current_customer_binding():
     from modules.kyc_suitability import domain
     from modules.kyc_suitability.ports import FakeApplicationGateway, FakeCustomerGateway

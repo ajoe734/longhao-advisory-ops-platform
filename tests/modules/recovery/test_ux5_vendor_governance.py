@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from longhao_platform.bus import CommandBus
-from longhao_platform.contracts import ROOT, EventCatalog, EventDefinition
+from longhao_platform.contracts import EventCatalog, PlatformConfig
 from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import Command, PlatformError, Principal, utc_now
 from modules.recovery.vendor import AGGREGATE, COMMAND, EVENT, VendorGovernance
@@ -17,23 +17,9 @@ from modules.recovery.vendor_ports import ExitReceipt, Terms, VendorScope
 
 
 @pytest.fixture
-def catalog(tmp_path):
-    schema = json.loads((ROOT / "events/schemas/operations.recovery_recorded.v1.schema.json").read_text())
-    schema.pop("$id")
-    schema["title"] = EVENT
-    fields = schema["properties"]
-    fields["event_type"]["const"] = EVENT
-    fields["aggregate_type"]["const"] = AGGREGATE
-    fields["payload"] = {
-        "type": "object", "additionalProperties": False, "required": ["action", "status"],
-        "properties": {
-            "action": {"enum": ["submit", "approve", "begin_exit", "check_exit"]},
-            "status": {"enum": ["pending", "review", "approved", "exiting", "exited"]},
-        },
-    }
-    path = tmp_path / "vendor-proposal.json"
-    path.write_text(json.dumps(schema))
-    return EventCatalog([EventDefinition(EVENT, "1.0.0", "M14", (), AGGREGATE, "internal", path)])
+def catalog(_tmp_path=None):
+    # The workbench bridge also calls this fixture with its temporary directory.
+    return EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
 
 
 class Synthetic:
@@ -598,16 +584,16 @@ def test_receipt_projection_failure_does_not_consume_key(case):
 
 
 @pytest.mark.parametrize("missing", [True, False])
-def test_event_failure_leaves_no_business_write_or_receipt(case, missing):
+def test_event_failure_leaves_no_business_write_or_receipt(case, missing, tmp_path):
     case.act("submit")
     cmd = case.command("approve", **case.view()["target"])
-    proposal = case.store.catalog
+    official = case.store.catalog
     if missing:
-        case.store.catalog = EventCatalog.load(ROOT / "events/registry.json")
+        case.store.catalog = EventCatalog([])
         code = "EVENT_CONTRACT_NOT_REGISTERED"
     else:
-        definition = proposal.get(EVENT)
-        invalid = definition.schema_path.with_name("incompatible.json")
+        definition = official.get(EVENT)
+        invalid = tmp_path / "incompatible.json"
         schema = json.loads(definition.schema_path.read_text())
         schema["properties"]["payload"]["properties"]["status"] = {"const": "pending"}
         invalid.write_text(json.dumps(schema))
@@ -615,7 +601,7 @@ def test_event_failure_leaves_no_business_write_or_receipt(case, missing):
         code = "EVENT_SCHEMA_VALIDATION_FAILED"
     case.reject(cmd, case.checker, code)
     assert case.view()["status"] == "review"
-    case.store.catalog = proposal
+    case.store.catalog = official
     result = case.core.execute(cmd, case.checker)
     assert not result.replayed and case.view()["status"] == "approved"
     row, audits, events, external = case.snapshot()

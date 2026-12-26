@@ -31,6 +31,37 @@ def _normalize_times(record: object, *names: str) -> None:
         object.__setattr__(record, name, _instant(getattr(record, name)))
 
 
+def _service_date(value: date | datetime | None) -> date | None:
+    """Normalize a trusted service boundary to a UTC calendar date."""
+    if value is None:
+        return None
+    if type(value) is date:
+        return value
+    if type(value) is datetime:
+        return _instant(value).date()
+    raise ValueError("invalid preceding service end")
+
+
+def _parse_date(value: object, *, required: bool) -> date | None:
+    if value is None:
+        if required:
+            raise ValueError("missing date")
+        return None
+    if type(value) is date:
+        return value
+    if type(value) is str:
+        return date.fromisoformat(value)
+    raise ValueError("invalid date")
+
+
+PeriodStatus = Literal["aligned", "overlap", "break", "unknown"]
+FeeImpactStatus = Literal["pending_approval"]
+_PERIOD_KEYS = frozenset({
+    "status", "relationship", "preceding_service_end", "service_start",
+    "affected_start", "affected_end", "affected_days", "fee_impact",
+})
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FixedTerms:
     """One service, with a fixed Money amount per billing interval."""
@@ -186,6 +217,127 @@ class PlanEvidence:
             raise ValueError("invalid plan evidence")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PeriodConflict:
+    """Comparison between a replacement/renewal start date and the trusted preceding contract end."""
+
+    status: PeriodStatus
+    relationship: Literal["replace", "next_term"]
+    preceding_service_end: date | None
+    service_start: date
+    affected_start: date | None = None
+    affected_end: date | None = None
+    affected_days: int | None = None
+    fee_impact: FeeImpactStatus | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in ("aligned", "overlap", "break", "unknown"):
+            raise ValueError("invalid period conflict status")
+        if self.relationship not in ("replace", "next_term"):
+            raise ValueError("invalid period conflict relationship")
+        if type(self.service_start) is not date:
+            raise ValueError("invalid service start")
+        if self.preceding_service_end is not None and type(self.preceding_service_end) is not date:
+            raise ValueError("invalid preceding service end")
+        if self.status == "aligned":
+            if (self.preceding_service_end != self.service_start
+                    or self.affected_start is not None or self.affected_end is not None
+                    or type(self.affected_days) is not int or self.affected_days != 0
+                    or self.fee_impact is not None):
+                raise ValueError("invalid aligned period record")
+        elif self.status == "unknown":
+            if (self.preceding_service_end is not None
+                    or self.affected_start is not None or self.affected_end is not None
+                    or self.affected_days is not None or self.fee_impact != "pending_approval"):
+                raise ValueError("invalid unknown period record")
+        else:
+            if (self.preceding_service_end is None
+                    or type(self.affected_start) is not date or type(self.affected_end) is not date
+                    or self.affected_start >= self.affected_end
+                    or type(self.affected_days) is not int
+                    or self.affected_days != (self.affected_end - self.affected_start).days
+                    or self.fee_impact != "pending_approval"):
+                raise ValueError("invalid period conflict record")
+            if self.status == "overlap" and (
+                self.service_start >= self.preceding_service_end
+                or self.affected_start != self.service_start
+                or self.affected_end > self.preceding_service_end
+            ):
+                raise ValueError("invalid overlap period record")
+            if self.status == "break" and (
+                self.service_start <= self.preceding_service_end
+                or self.affected_start != self.preceding_service_end
+                or self.affected_end != self.service_start
+            ):
+                raise ValueError("invalid break period record")
+
+    @classmethod
+    def from_record(cls, raw: dict) -> PeriodConflict:
+        if type(raw) is not dict or raw.keys() != _PERIOD_KEYS:
+            raise ValueError("invalid period conflict record")
+        return cls(
+            status=raw["status"],
+            relationship=raw["relationship"],
+            preceding_service_end=_parse_date(raw["preceding_service_end"], required=False),
+            service_start=_parse_date(raw["service_start"], required=True),
+            affected_start=_parse_date(raw["affected_start"], required=False),
+            affected_end=_parse_date(raw["affected_end"], required=False),
+            affected_days=raw["affected_days"],
+            fee_impact=raw["fee_impact"],
+        )
+
+    def to_api(self) -> dict:
+        return {
+            "status": self.status,
+            "relationship": self.relationship,
+            "preceding_service_end": self.preceding_service_end.isoformat() if self.preceding_service_end else None,
+            "service_start": self.service_start.isoformat(),
+            "affected_start": self.affected_start.isoformat() if self.affected_start else None,
+            "affected_end": self.affected_end.isoformat() if self.affected_end else None,
+            "affected_days": self.affected_days,
+            "fee_impact": self.fee_impact,
+        }
+
+
+def assess_period_conflict(
+    terms: FixedTerms, preceding_service_end: date | datetime | None,
+) -> PeriodConflict | None:
+    """Single source of truth for replacement/renewal overlap, break and unknown assessment."""
+    if type(terms) is not FixedTerms:
+        raise ValueError("fixed terms required")
+    end = _service_date(preceding_service_end)
+    if terms.relationship == "parallel":
+        return None
+    if end is None:
+        return PeriodConflict(
+            status="unknown", relationship=terms.relationship,
+            preceding_service_end=None, service_start=terms.service_start,
+            fee_impact="pending_approval",
+        )
+    if terms.service_start == end:
+        return PeriodConflict(
+            status="aligned", relationship=terms.relationship,
+            preceding_service_end=end, service_start=terms.service_start,
+            affected_days=0,
+        )
+    if terms.service_start < end:
+        affected_end = min(terms.service_end, end)
+        return PeriodConflict(
+            status="overlap", relationship=terms.relationship,
+            preceding_service_end=end, service_start=terms.service_start,
+            affected_start=terms.service_start, affected_end=affected_end,
+            affected_days=(affected_end - terms.service_start).days,
+            fee_impact="pending_approval",
+        )
+    return PeriodConflict(
+        status="break", relationship=terms.relationship,
+        preceding_service_end=end, service_start=terms.service_start,
+        affected_start=end, affected_end=terms.service_start,
+        affected_days=(terms.service_start - end).days,
+        fee_impact="pending_approval",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class AcceptedQuote:
     """Evidence for UC-04 to recheck against the current quote, never a contract."""
@@ -206,15 +358,26 @@ class Quote:
     withdrawal: VerifiedReview | None = None
     receipts: tuple[VerifiedReceipt, ...] = ()
     plan: PlanEvidence | None = None  # None only for rows stored before the plan was checked
+    period_conflict: PeriodConflict | None = None  # None for parallel or rows stored before period check
 
     def __post_init__(self) -> None:
         q = self.snapshot
         if type(q) is not QuoteVersion or type(self.version) is not int or self.version < q.number:
             raise ValueError("invalid quote state")
         _normalize_times(self, "updated_at")
+        if type(self.period_conflict) is dict:
+            object.__setattr__(self, "period_conflict", PeriodConflict.from_record(self.period_conflict))
         created, updated = q.created_at, self.updated_at
         if updated < created or type(self.receipts) is not tuple or type(self.plan) not in (PlanEvidence, type(None)):
             raise ValueError("invalid quote history")
+        pc = self.period_conflict
+        if type(pc) not in (PeriodConflict, type(None)):
+            raise ValueError("invalid period conflict")
+        if pc is not None:
+            if (q.terms.relationship == "parallel" or pc.relationship != q.terms.relationship
+                    or pc.service_start != q.terms.service_start
+                    or (pc.status == "overlap" and pc.affected_end != min(q.terms.service_end, pc.preceding_service_end))):
+                raise ValueError("invalid period conflict for this version")
         if self.review is not None:
             r = self.review
             if (type(r) is not VerifiedReview or r.action == "withdraw" or r.quote_digest != q.digest

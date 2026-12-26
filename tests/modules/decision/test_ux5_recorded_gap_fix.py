@@ -204,7 +204,7 @@ def test_g6_intake_duplicate_mismatched_hash_and_duplicate_resend(platform, monk
 
     with monkeypatch.context() as patch:
         patch.setattr(inbox.intake, "_evidence_exists", tracking_exists)
-        with effects(world):
+        with effects(world, audits=1, quarantine=1):
             dup_resp = post_event(client, dup_event)
     problem(dup_resp, 422, "DECISION_EVIDENCE_INVALID")
     assert called == []
@@ -214,7 +214,7 @@ def test_g6_intake_duplicate_mismatched_hash_and_duplicate_resend(platform, monk
     # Mismatched sha256 on one of two assets lists only the bad asset_id.
     bad_ref = {**second_ref, "sha256": "0" * 64}
     mismatch_event = {**deepcopy(event), "event_id": str(uuid4()), "evidence": [valid_ref, bad_ref]}
-    with effects(world):
+    with effects(world, audits=1, quarantine=1):
         mismatch_resp = post_event(client, mismatch_event)
     problem(mismatch_resp, 422, "DECISION_EVIDENCE_INVALID")
     _assert_detail_identifies(

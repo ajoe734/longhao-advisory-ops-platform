@@ -67,6 +67,7 @@ async function mount(t, respond, { caseId = "case-1", as = "officer" } = {}) {
     requests.push(request);
     return respond(request);
   };
+  window.confirm = () => true;
   window.eval(script);
   const main = () => window.document.getElementById("main");
   await until(() => main()?.querySelector('a[href="#/aml/cases"]'));
@@ -82,16 +83,31 @@ async function mount(t, respond, { caseId = "case-1", as = "officer" } = {}) {
     if (!target) throw new Error(`no evidence candidate available${assetId ? ` for ${assetId}` : ""}`);
     if (!target.checked) target.click();
   };
+  // A supervisor names the returned items, the restricted services and the release conditions.
+  // Each decision sends only its own fields.
+  const fillDecision = () => {
+    main().querySelectorAll(".m04-choices").forEach(group => {
+      if (!group.querySelector("input:checked")) group.querySelector("input").click();
+    });
+    const field = find("textarea");
+    if (!field) return;
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(field, "合成解除條件");
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  };
   const fillReason = (value) => {
     const field = find("input");
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, value);
     field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    fillDecision();
     selectEvidence();
   };
   const chooseInvestigation = (value) => {
-    const select = find("select");
-    Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set.call(select, value);
-    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    const choose = (select, next) => {
+      Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set.call(select, next);
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    };
+    choose(find("select"), value);
+    if (value === "escalate") choose(main().querySelectorAll("select")[1], "maintain");
   };
   return {
     window, main, button, find, requests, fillReason, chooseInvestigation, selectEvidence,
@@ -771,14 +787,14 @@ for (const route of ["manual", "mount"]) {
       return Response.json(baseCase("case-1", { version: reads === 1 ? 3 : reads === 3 ? 4 : 6 }));
     });
     await submitInvestigation(ui);
-    const reload = () => ui.button("重載並檢視差異") ?? ui.button("重試");
+    const reload = () => ui.button("重載並檢視差異") ?? ui.button("重新載入");
     await until(() => reload());
     if (route === "mount") {
       ui.window.location.hash = "/aml/cases/case-2";
       await until(() => ui.text().includes("案件 case-2"));
       ui.window.location.hash = "/aml/cases/case-1";
     } else reload().click();
-    await until(() => ui.button("重試") || ui.text().includes("重讀案件失敗"));
+    await until(() => ui.button("重新載入") || ui.text().includes("重讀案件失敗"));
     reload().click();
     await until(() => ui.text().includes("尚未取得") || ui.button("確認差異並使用新版"));
     assert.ok(!ui.button("確認差異並使用新版") && !ui.find("input"));
@@ -824,8 +840,8 @@ for (const review of [false, true]) {
         ui.window.location.hash = "/aml/cases/case-2";
         await until(() => ui.text().includes("案件 case-2"));
         ui.window.location.hash = "/aml/cases/case-1";
-        await until(() => ui.button("重試"));
-        ui.button("重試").click();
+        await until(() => ui.button("重新載入"));
+        ui.button("重新載入").click();
       } else {
         ui.button("查原案件").click();
         await until(() => ui.text().includes("重讀案件失敗"));
@@ -857,11 +873,11 @@ for (const review of [false, true]) {
       ui.button("查原案件").click();
       await until(() => /重讀案件失敗|原請求結果仍未確認/.test(ui.text()));
       ui.button("重送原請求").click();
-      await until(() => ui.text().includes("作業已記錄") && (ui.button("重試") || ui.find("input")));
+      await until(() => ui.text().includes("作業已記錄") && (ui.button("重新載入") || ui.find("input")));
       assert.ok(!ui.find("input") && !ui.button("重送原請求"));
-      ui.button("重試").click();
+      ui.button("重新載入").click();
       await until(() => ui.text().includes("ref-503"));
-      ui.button("重試").click();
+      ui.button("重新載入").click();
       await until(() => ui.text().includes("無權限"));
       assert.ok(!ui.find("input") && !ui.button("重送原請求"));
       await returnToCase(ui);
@@ -905,14 +921,14 @@ for (const review of [false, true]) {
     await until(() => ui.find("input"));
     ui.fillReason("合成直接送出");
     ui.button(review ? "退回補正" : "送出調查作業").click();
-    await until(() => ui.text().includes("作業已記錄") && ui.button("重試"));
+    await until(() => ui.text().includes("作業已記錄") && ui.button("重新載入"));
     ui.window.location.hash = "/aml/cases/case-2";
     await until(() => ui.text().includes("案件 case-2"));
     ui.window.location.hash = "/aml/cases/case-1";
     for (const count of [3, 4, 5]) {
-      await until(() => reads === count && ui.button("重試"));
+      await until(() => reads === count && ui.button("重新載入"));
       assert.ok(!ui.find("input") && !ui.button("重送原請求"));
-      ui.button("重試").click();
+      ui.button("重新載入").click();
     }
     await until(() => ui.text().includes("版本 8") && !ui.find("input")?.disabled);
     assert.ok(ui.find("input"));
@@ -964,10 +980,10 @@ for (const review of [false, true]) {
       ui.button("重送原請求").click();
       await until(() => ui.text().includes("作業已記錄") && ui.text().includes("明細不完整"));
       assert.ok(!ui.button("重送原請求") && !ui.find("input"));
-      ui.button("重試").click();
+      ui.button("重新載入").click();
       await until(() => ui.text().includes("尚未讀到"));
       assert.ok(!ui.find("input"));
-      ui.button("重試").click();
+      ui.button("重新載入").click();
       await until(() => ui.find("input") && !ui.find("input").disabled);
       assert.match(ui.text(), /版本 7/);
       assert.deepEqual(commands, [commands[0], commands[0]]);
@@ -995,7 +1011,7 @@ for (const review of [false, true]) {
         return Response.json(snapshot(reads === 1 ? original : reads === 3 || !trusted ? original + 1 : 6));
       }, { as: review ? "supervisor" : "officer" });
       await send(ui);
-      const reload = () => ui.button("重載並檢視差異") ?? ui.button("重試");
+      const reload = () => ui.button("重載並檢視差異") ?? ui.button("重新載入");
       await until(reload);
       if (route !== "mount") reload().click();
       if (trusted) {
@@ -1049,10 +1065,10 @@ for (const review of [false, true]) {
       await until(() => ui.text().includes("明細不完整"));
       assert.equal(ui.text().includes("作業已記錄"), version === 6);
       assert.ok(!ui.find("input") && !ui.button("重送原請求"));
-      ui.button("重試").click();
+      ui.button("重新載入").click();
       await until(() => ui.text().includes("尚未讀到"));
       assert.ok(!ui.find("input"));
-      ui.button("重試").click();
+      ui.button("重新載入").click();
       await until(() => ui.find("input") && !ui.find("input").disabled);
       assert.ok(ui.text().includes(`版本 ${version}`));
       if (version === 4) {
@@ -1121,7 +1137,7 @@ for (const review of [false, true]) {
       commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
       return post(commands.length);
     }, { as: review ? "supervisor" : "officer" });
-    await until(() => ui.find("input") || ui.button("重試"));
+    await until(() => ui.find("input") || ui.button("重新載入"));
     return { ...ui, commands };
   }
   const lost = () => { throw new TypeError("lost receipt"); };
@@ -1189,7 +1205,7 @@ for (const review of [false, true]) {
       application_id: undefined, customer_id: undefined, screenings: [], restricted_evidence_ids: [], evidence_previews: [] }) : readCase(n), lost);
     assert.ok(ui.find("#aml-case-detail-title") && ui.button(action).disabled);
     ui.button(action).click();
-    ui.button("重試").click();
+    ui.button("重新載入").click();
     await until(() => ui.find("input") && !ui.find("input").disabled);
     assert.match(ui.text(), /版本 6/);
   });
@@ -1275,7 +1291,7 @@ for (const review of [false, true]) {
           return n === 1 ? lost() : replay(receipt());
         });
         if (route.startsWith("partial")) {
-          ui.button("重試").click();
+          ui.button("重新載入").click();
           await until(() => ui.text().includes("讀取失敗"));
         } else if (route === "conflict") {
           send(ui);
@@ -1289,9 +1305,9 @@ for (const review of [false, true]) {
           await until(() => ui.text().includes("作業已記錄"));
         }
         const posts = ui.commands.length;
-        if (!ui.button("重試")) await until(() => ui.find("input") && !ui.find("input").disabled);
+        if (!ui.button("重新載入")) await until(() => ui.find("input") && !ui.find("input").disabled);
         returning = true;
-        if (route === "initial" || route === "partial") ui.button("重試").click();
+        if (route === "initial" || route === "partial") ui.button("重新載入").click();
         else {
           ui.window.location.hash = "/aml/cases/case-2";
           await until(() => ui.text().includes("案件 case-2"));
@@ -1300,7 +1316,7 @@ for (const review of [false, true]) {
         await until(() => /尚未讀到|案件 case-1/.test(ui.text()));
         await tryNew(ui);
         assert.equal(ui.commands.length, posts + Number(!stale));
-        if (stale) assert.ok(ui.button("重試") && !ui.find("input") && !ui.button("確認差異並使用新版"));
+        if (stale) assert.ok(ui.button("重新載入") && !ui.find("input") && !ui.button("確認差異並使用新版"));
         else assert.equal(ui.commands.at(-1)[3], '"6"');
       });
     }
@@ -1348,6 +1364,13 @@ const outcomes = {
   deny: ["denied", "approved", "核定限制"],
   request_information: ["pending", "approved", "退回補正"],
 };
+// Only the fields that belong to the chosen action or decision are sent.
+const sentFields = {
+  escalate: { recommendation: "maintain" },
+  request_edd: { requested_items: ["identity_document"] },
+  deny: { restriction_scope: ["new_relationship"], release_conditions: ["合成解除條件"] },
+  request_information: { requested_items: ["identity_document"] },
+};
 for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
   const version = label ? 4 : 3;
   const snapshot = v => baseCase("case-1", { version: v, state: label ? "escalated" : "under_review",
@@ -1390,9 +1413,9 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
       assert.equal(url, path("case-1") + (label ? "/decision" : "/actions"));
       assert.ok(key);
       assert.equal(match, `"${version}"`);
-      assert.deepEqual(JSON.parse(body), label
+      assert.deepEqual(JSON.parse(body), { ...sentFields[kind], ...(label
         ? { decision: kind, risk_level: kind === "deny" ? "high" : "standard", reason_code: "synthetic_probe", restricted_evidence_ids: ["evidence-1"] }
-        : { action: kind, reason_code: "synthetic_probe", restricted_note_asset_id: "evidence-1" });
+        : { action: kind, reason_code: "synthetic_probe", restricted_note_asset_id: "evidence-1" }) });
       ui.button("重送原請求").click();
       await until(() => ui.text().includes("作業已記錄") && ui.find("input")?.disabled === false);
       assert.deepEqual(commands, Array(replay ? 3 : 2).fill(commands[0]));

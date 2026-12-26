@@ -61,6 +61,7 @@ function impact(patch = {}) {
       valid_until: new Date(Date.now() + 3_600_000).toISOString(), complete: true },
     affected_contracts: group(contract(contractB, "effective", keeps, loses)),
     unaffected_contracts: group(contract(contractA, "suspended", keeps)),
+    other_contracts: group(),
     ended_contracts: group({ id: contractC, version: 2, status: "terminated", portfolio_refs: ["model-a"] }),
     upgrade_requests: group({ id: upgradeId, version: 1, preceding_contract_id: contractA,
       portfolios: [{ ...loses, follow_up: "upgrade_not_supported" }] }),
@@ -68,7 +69,7 @@ function impact(patch = {}) {
   };
 }
 const unknown = reason => impact({ status: "unknown", reason, association_snapshot: null, affected_contracts: null,
-  unaffected_contracts: null, ended_contracts: null, upgrade_requests: null });
+  unaffected_contracts: null, other_contracts: null, ended_contracts: null, upgrade_requests: null });
 const empty = () => impact({ affected_contracts: group(), unaffected_contracts: group(), ended_contracts: group(),
   upgrade_requests: group() });
 const problem = (status, code) => Response.json({ code }, { status, headers: { "X-Correlation-Id": "request-" + status } });
@@ -95,6 +96,8 @@ async function mount(t, respondImpact, respondView = () => Response.json(view)) 
   const roster = [actor, { ...actor, key: "second", actor_id: "second", authorization: "synthetic-second" }];
   const requests = [];
   window.fetch = async (url, init) => {
+    // The page's own read of answers and requirements is covered by ux5-clarification-case.test.mjs.
+    if (url.includes("/clarification") && !init.method && !window.document.querySelector("dialog[open]")) return new Promise(() => {});
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: roster });
     const request = { url, method: init.method ?? "GET", headers: init.headers, signal: init.signal };
@@ -155,8 +158,13 @@ test("affected contracts and unaffected services are separate, with versions and
   assert.match(facts["契約資料時點"], /2026\/12\/13.*10:30:00.*臺北時間/);
   assert.match(facts["契約來源版本與有效期限"], /^9 · 20/);
 
-  // Read only: one GET per request and no command besides reading again.
-  assert.deepEqual([...ui.section().querySelectorAll("button, a, input, select")].map(node => node.textContent), ["重新查詢受影響契約"]);
+  // One GET per request. A handling is only proposed, and only for a contract still in force.
+  assert.deepEqual([...ui.section().querySelectorAll("button")].map(node => node.textContent), ["提出處理建議", "重新查詢受影響契約"]);
+  assert.ok(ui.section().querySelector('button[type="submit"]').disabled);
+  const [contracts, handling] = ui.section().querySelectorAll("select");
+  assert.deepEqual([...contracts.options].map(row => row.value), ["", contractB, contractA]);
+  assert.deepEqual([...handling.options].map(row => row.textContent), ["請選擇", "續行原服務", "限縮新建議", "建議契約調整"]);
+  assert.match(ui.impact(), /既有服務待決 · 受影響契約 1 件.*重評不會終止契約或下單賣出/);
   assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", path(customer)], ["GET", impactPath(customer)]]);
 });
 

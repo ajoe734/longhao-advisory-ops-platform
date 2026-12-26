@@ -1,11 +1,11 @@
 """Deterministic synthetic UC03 rules. Production policy values require approval."""
 from collections import Counter
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 import json
 from datetime import datetime, timedelta, timezone
 
-from .domain import Inputs, Listing, Offer
+from .domain import Inputs, Listing, Offer, Profile
 
 RULE_VERSION = "synthetic-match-v1"
 RISK_ORDER = {"low": 0, "moderate": 1, "high": 2, "very_high": 3}
@@ -46,10 +46,19 @@ class Decision:
     valid_evaluation: bool = False
     source_digest: str = ""
     profile_valid_until: datetime | None = None
+    # The answers and approved limits this run used. The Profile version already tells two assessments apart.
+    profile: Profile | None = field(default=None, compare=False)
 
     @property
     def eligible(self):
         return {row.listing.portfolio_ref: row for row in self.candidates if row.state == "eligible"}
+
+    def denies(self, services) -> bool:
+        """Whether a denied suitability covers any of these services. Unknown services count as covered."""
+        denied = self.profile.denied_services if self.profile is not None else None
+        if denied is None or not services:
+            return True
+        return not {code.strip().lower() for code in denied}.isdisjoint(code.strip().lower() for code in services)
 
 
 def _canonical_input(value):
@@ -62,19 +71,50 @@ def _canonical_input(value):
     raise TypeError(f"Unsupported matching input type {type(value).__name__}")
 
 
+# Added after the first saved evaluations. Left out while empty so their digests stay comparable.
+_OPTIONAL_INPUTS = (
+    "horizon_months", "liquidity_need", "preferred_risk", "risk_tolerance", "denied_services", "min_horizon_months",
+    "liquidity_needs",
+)
+
+
+def _stated(row):
+    return {name: value for name, value in row.items() if value is not None or name not in _OPTIONAL_INPUTS}
+
+
 def evaluate(inputs: Inputs, now: datetime) -> Decision:
     payload = asdict(inputs)
-    for field in ("listings", "offers"):
-        if payload[field] is not None:
-            payload[field] = sorted(
-                json.dumps(row, default=_canonical_input, sort_keys=True) for row in payload[field]
+    if payload["profile"] is not None:
+        payload["profile"].pop("updated_at")
+        payload["profile"].pop("assessed_at")
+        payload["profile"] = _stated(payload["profile"])
+    for source in ("listings", "offers"):
+        if payload[source] is not None:
+            payload[source] = sorted(
+                json.dumps(_stated(row), default=_canonical_input, sort_keys=True) for row in payload[source]
             )
     canonical = json.dumps(payload, default=_canonical_input, sort_keys=True)
     stamp = sha256(canonical.encode()).hexdigest()
     return replace(
         _evaluate(inputs, now), source_digest=stamp,
         profile_valid_until=inputs.profile.valid_until if inputs.profile is not None else None,
+        profile=inputs.profile,
     )
+
+
+def _customer_limit(profile, listing):
+    """Compare the customer's own statements with the requirements the catalog owner published."""
+    if listing.min_horizon_months is not None:
+        if profile.horizon_months is None:
+            return "needs_review", "horizon_not_provided"
+        if profile.horizon_months < listing.min_horizon_months:
+            return "excluded", "horizon_too_short"
+    if listing.liquidity_needs is not None:
+        if profile.liquidity_need is None:
+            return "needs_review", "liquidity_not_provided"
+        if profile.liquidity_need not in listing.liquidity_needs:
+            return "excluded", "liquidity_mismatch"
+    return None
 
 
 def _evaluate(inputs: Inputs, now: datetime) -> Decision:
@@ -110,6 +150,8 @@ def _evaluate(inputs: Inputs, now: datetime) -> Decision:
             candidates.append(Candidate(listing, "excluded", "market_restricted"))
         elif listing.risk_level not in profile.allowed_risks:
             candidates.append(Candidate(listing, "excluded", "risk_outside_profile"))
+        elif limit := _customer_limit(profile, listing):
+            candidates.append(Candidate(listing, *limit))
         else:
             active = [
                 offer for offer in offers.get((listing.portfolio_ref, listing.listing_version), ())
@@ -125,8 +167,11 @@ def _evaluate(inputs: Inputs, now: datetime) -> Decision:
                 candidates.append(Candidate(listing, "eligible", "meets_versioned_rules", active[0]))
 
     order = {"eligible": 0, "needs_review": 1, "excluded": 2}
+    # The stated preference only orders models that already passed every requirement.
     candidates.sort(key=lambda row: (
-        order[row.state], RISK_ORDER.get(row.listing.risk_level, len(RISK_ORDER)), row.listing.portfolio_ref,
+        order[row.state], row.state == "eligible" and profile.preferred_risk is not None
+        and row.listing.risk_level != profile.preferred_risk,
+        RISK_ORDER.get(row.listing.risk_level, len(RISK_ORDER)), row.listing.portfolio_ref,
     ))
     states = {row.state for row in candidates}
     if "eligible" in states:

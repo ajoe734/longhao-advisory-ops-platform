@@ -1,4 +1,4 @@
-import type { ApiProblem, Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page, RegistrationCorrectionRequest, RegistrationPage, RegistrationQuery } from "./types";
+import type { ApiProblem, Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page, RegistrationCorrectionRequest, RegistrationPage, RegistrationQuery, RegistrationReview, ReviewWorkspace, SyncInvestigation } from "./types";
 
 export class M01ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -185,6 +185,11 @@ export interface M01Api {
   listLegendFlowRegistrations(params?: RegistrationQuery): Promise<RegistrationPage>;
   getLegendFlowRegistration(registrationId: string): Promise<Versioned<LegendFlowRegistration>>;
   requestLegendFlowCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<CorrectionResult>;
+  getRegistrationReview(registrationId: string): Promise<Versioned<ReviewWorkspace>>;
+  completeRegistrationReview(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<RegistrationReview>>;
+  supplementCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<RegistrationCorrectionRequest>>;
+  requestSyncInvestigation(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SyncInvestigation>>;
+  resolveSyncInvestigation(investigationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SyncInvestigation>>;
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Customer>>;
   linkIdentity(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
   createApplication(body: Record<string, unknown>, key: string): Promise<Versioned<Application>>;
@@ -202,6 +207,7 @@ export class FetchM01Api implements M01Api {
   constructor(private readonly baseUrl = "/api/v1", private readonly fetcher: typeof fetch = fetch) {}
 
   private customer?: Customer;
+  private identityCases: string[] = [];
   private receipt?: LegendFlowRegistration;
 
   private review(path: string) {
@@ -224,7 +230,7 @@ export class FetchM01Api implements M01Api {
           || (operation === "request_legendflow_correction") !== ("customer_id" in row)
           || ("customer_id" in row ? row.customer_id !== customer.id
             || row.open_corrections?.some(item => !belongsToReceipt(row, item.request))
-            : !this.receipt?.duplicate_review_case_ids.includes(row.id)
+            : ![...this.receipt?.duplicate_review_case_ids ?? [], ...this.identityCases].includes(row.id)
               || ![row.source_customer_id, row.target_customer_id].includes(customer.id))) {
         throw scopeChanged();
       }
@@ -250,16 +256,18 @@ export class FetchM01Api implements M01Api {
   async getCustomer360(customerId: string) {
     this.customer = undefined;
     this.receipt = undefined;
+    this.identityCases = [];
     const result = await this.versioned<Customer360>(`/customers/${encodeURIComponent(customerId)}/360`);
     if (!result.value.customer.tenant_id || result.value.customer.id !== customerId.toLowerCase()) throw scopeChanged();
     this.customer = result.value.customer;
+    this.identityCases = result.value.identity_review?.case_ids ?? [];
     return result;
   }
   // Stateless page reads. Propagate conflicts so callers can clear displayed
   // pages before restarting, and never turn a failed read into an empty page.
-  async listLegendFlowRegistrations({ state, customerId, hasOpenCorrection, cursor, limit }: RegistrationQuery = {}) {
+  async listLegendFlowRegistrations({ state, customerId, hasOpenCorrection, reviewState, cursor, limit }: RegistrationQuery = {}) {
     const page = await this.query<RegistrationPage>("/legendflow/registrations", {
-      state, customerId, has_open_correction: hasOpenCorrection, cursor, limit,
+      state, customerId, has_open_correction: hasOpenCorrection, review_state: reviewState, cursor, limit,
     });
     for (const row of page.items) {
       if (customerId && row.customer_id !== customerId.toLowerCase()) throw scopeChanged();
@@ -285,6 +293,32 @@ export class FetchM01Api implements M01Api {
       if (review.snapshot().kind === "reconciling") return { kind: "lookup_required" };
       throw error;
     }
+  }
+  private registration(registrationId: string) {
+    return `/legendflow/registrations/${encodeURIComponent(registrationId.toLowerCase())}`;
+  }
+  async getRegistrationReview(registrationId: string) {
+    const result = await this.versioned<ReviewWorkspace>(this.registration(registrationId) + "/review");
+    const row = result.value;
+    if (!this.customer || row.tenant_id !== this.customer.tenant_id || row.customer_id !== this.customer.id
+        || row.registration_id !== registrationId.toLowerCase()) throw scopeChanged();
+    if (result.etag !== '"' + row.version + '"') {
+      throw new M01ApiError({ status: 503, code: "registration_version_unavailable", detail: "無法核對收件版本。",
+        correlation_id: "M01", retryable: true });
+    }
+    return result;
+  }
+  completeRegistrationReview(registrationId: string, etag: string, body: Record<string, unknown>, key: string) {
+    return this.command<RegistrationReview>("POST", this.registration(registrationId) + "/reviews", body, key, etag);
+  }
+  supplementCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string) {
+    return this.command<RegistrationCorrectionRequest>("POST", this.registration(registrationId) + "/correction-requests", body, key, etag);
+  }
+  requestSyncInvestigation(registrationId: string, etag: string, body: Record<string, unknown>, key: string) {
+    return this.command<SyncInvestigation>("POST", this.registration(registrationId) + "/sync-investigations", body, key, etag);
+  }
+  resolveSyncInvestigation(investigationId: string, etag: string, body: Record<string, unknown>, key: string) {
+    return this.command<SyncInvestigation>("POST", `/legendflow/sync-investigations/${encodeURIComponent(investigationId)}/resolution`, body, key, etag);
   }
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<Customer>("PATCH", `/customers/${encodeURIComponent(customerId)}`, body, key, etag);

@@ -18,6 +18,7 @@ from modules.kyc_suitability import plugin
 from modules.kyc_suitability.domain import ActorContext, DependencyUnavailableError, ForbiddenError
 from modules.kyc_suitability.postgres_repository import PostgresRepository
 from modules.matching.domain import Inputs
+from modules.matching.synthetic import SyntheticContractLinks
 from qa.test_ux_v4_matching import CompanyAuthorityFixture, OTHER_TENANT, REVIEWER, TwoTenantAuthenticator, auth
 from tests.modules.matching import test_ux5_contract_impact as projection
 from tests.modules.matching.test_ux5_contract_impact import (
@@ -68,7 +69,7 @@ def assembled():
     authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
     runtime = PlatformRuntime.bootstrap(authenticator=TwoTenantAuthenticator(), company_approvals=authority)
     matching = runtime.m03_matching
-    assert matching.contract_links is None  # Registration connects no contract source yet.
+    assert type(matching.contract_links) is SyntheticContractLinks  # Each case below replaces it.
     matching.sources, matching.clock = Sources(HOME), lambda: NOW
     with TestClient(create_app(runtime)) as client:
         assert client.get("/health/ready").json()["loaded_modules"] == 14
@@ -153,7 +154,7 @@ def raising(error):
 ])
 def test_unproven_source_is_unknown_and_never_reads_as_no_impact(app, fault, reason):
     if fault is None:
-        app.matching.contract_links = None  # As registered today.
+        app.matching.contract_links = None  # A configured host may leave it out.
     else:
         app.links.result = fault(app.links)
     response = get(app)

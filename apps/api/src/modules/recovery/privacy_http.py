@@ -109,7 +109,7 @@ def _response(value: dict, *, replayed: bool | None = None) -> JSONResponse:
 def create_privacy_router(authenticator: Authenticator, privacy: PrivacyRequests) -> APIRouter:
     router = APIRouter(prefix=PRIVACY_PATH, tags=["M14"])
 
-    def context(request: Request, request_id: str) -> tuple[Principal, UUID]:
+    def caller(request: Request) -> Principal:
         credentials = request.headers.getlist("authorization")
         if len(credentials) != 1 or "," in credentials[0]:
             raise PlatformError(401, "AUTHENTICATION_REQUIRED")
@@ -118,7 +118,14 @@ def create_privacy_router(authenticator: Authenticator, privacy: PrivacyRequests
         actor = authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
         if request.query_params:
             raise PlatformError(422, "PRIVACY_INPUT_INVALID", "此路徑不接受查詢參數。")
-        return actor, _id(request_id)
+        return actor
+
+    def context(request: Request, request_id: str) -> tuple[Principal, UUID]:
+        return caller(request), _id(request_id)
+
+    @router.get("", operation_id="list_privacy_requests")
+    def list_privacy_requests(request: Request):
+        return _response(privacy.list(caller(request)))
 
     @router.get("/{request_id}", operation_id="get_privacy_request")
     def get_privacy_request(request: Request, request_id: str):

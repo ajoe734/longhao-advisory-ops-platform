@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import json
 from typing import Protocol
 
 from .domain import DependencyUnavailableError, UnauthorizedError
@@ -38,6 +39,11 @@ class EvidencePort(Protocol):
     def merge_allowed(self, tenant_id: str, customer_ids: tuple[str, str]) -> bool: ...
 
     def content_sha256(self, tenant_id: str, asset_id: str) -> str | None: ...
+
+    def content_size(self, tenant_id: str, asset_id: str) -> int | None: ...
+
+    def answers(self, tenant_id: str, asset_id: str) -> list[dict] | None:
+        """The questions of a stored original, or None when it has no published structure."""
 
 
 @dataclass(frozen=True)
@@ -96,6 +102,7 @@ class FakeEvidenceStore:
         self._assets: set[tuple[str, str]] = set()
         self._customer_authors: dict[tuple[str, str], str] = {}
         self._content_sha256: dict[tuple[str, str], str] = {}
+        self._content: dict[tuple[str, str], str] = {}
         self.blocked_merges: set[tuple[str, str, str]] = set()
 
     def add(
@@ -105,12 +112,15 @@ class FakeEvidenceStore:
         customer_id: str | None = None,
         *,
         sha256: str | None = None,
+        content: str | None = None,
     ) -> None:
         self._assets.add((tenant_id, asset_id))
         if customer_id:
             self._customer_authors[(tenant_id, asset_id)] = customer_id
         if sha256:
             self._content_sha256[(tenant_id, asset_id)] = sha256
+        if content is not None:
+            self._content[(tenant_id, asset_id)] = content
 
     def exists(self, tenant_id: str, asset_id: str) -> bool:
         return (tenant_id, asset_id) in self._assets
@@ -123,6 +133,20 @@ class FakeEvidenceStore:
 
     def content_sha256(self, tenant_id: str, asset_id: str) -> str | None:
         return self._content_sha256.get((tenant_id, asset_id))
+
+    def content_size(self, tenant_id: str, asset_id: str) -> int | None:
+        content = self._content.get((tenant_id, asset_id))
+        return None if content is None else len(content.encode("utf-8"))
+
+    def answers(self, tenant_id: str, asset_id: str) -> list[dict] | None:
+        """Reads the published QuestionAnswer items of a synthetic original."""
+        try:
+            rows = json.loads(self._content.get((tenant_id, asset_id), ""))["answers"]
+            if all(isinstance(row["question_id"], str) and row["question_id"] for row in rows):
+                return rows
+        except (ValueError, KeyError, TypeError):
+            pass
+        return None
 
 
 class FakeCustomerSources:

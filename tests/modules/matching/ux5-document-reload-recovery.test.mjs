@@ -52,6 +52,8 @@ function tab(t, respond) {
       roles: ["suitability_reviewer"], authorization: "synthetic-" + actor };
     let rosterReads = 0;
     window.fetch = async (url, init) => {
+      // The page's own read of answers and requirements is covered by ux5-clarification-case.test.mjs.
+      if (url.includes("/clarification") && !init.method && !window.document.querySelector("dialog[open]")) return new Promise(() => {});
       if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
       if (url === "/internal/platform/dev-identities") {
         const row = rosterReads++ === 0 ? identity

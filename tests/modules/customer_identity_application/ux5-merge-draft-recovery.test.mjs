@@ -270,7 +270,9 @@ test("reopened drawer observes a late successful POST with a still-listed case",
   assert.ok(!ui.button("送出身分判定"));
   ui.server.merge = { ...merge, version: 2, reviewer_id: reviewer.actor_id, status: "rejected", allowed_actions: [] };
   ui.post.resolve(json(ui.server.merge));
-  await ui.until(() => ui.text().includes("rejected") && ui.find('[data-state="changed"]'));
+  await ui.until(() => ui.text().includes("不同客戶，未合併"));
+  // It is the reviewer's own confirmed decision, so it is not reported as someone else's change.
+  assert.ok(!ui.find('[data-state="changed"]') && !ui.button("送出身分判定"));
   assert.equal(ui.drafts.size, 0);
   assert.equal(ui.writes.length, 1);
 });

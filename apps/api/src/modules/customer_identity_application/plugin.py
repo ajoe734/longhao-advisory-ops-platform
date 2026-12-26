@@ -63,7 +63,7 @@ def _synthetic(runtime):
     world.bind(
         MODULE_ID, repository, consumer=M01EventConsumer(repository),
         evidence_sink=lambda tenant, asset_id, record: evidence.add(
-            tenant, asset_id, record.customer_id, sha256=record.sha256,
+            tenant, asset_id, record.customer_id, sha256=record.sha256, content=record.content,
         ),
         service=service, identity_provider=identity_provider,
         customer_sources=customer_sources, correction_adapter=correction_adapter,
