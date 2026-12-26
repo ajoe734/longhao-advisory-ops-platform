@@ -2,6 +2,22 @@
 
 接回 [UX5-AUDIT 工作包](../../../project/ux-v5-workpackets/UX5-AUDIT.md)，設計基準 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/`（`UC_20.txt`、`S20_1.txt`、`S20_2.txt`、`S20_3.txt`）。對照基準為已合併的 `UX4-AUDIT`（`#62`）與 `UX5-AUDIT-DEV` 至 `DEV-21`（含 [ux5-subflow-behavior.md](ux5-subflow-behavior.md) 列出的 G1–G12 產品缺口）。
 
+## PR #617 第五次交審，修正封存原件測試的讀取事件預期
+
+共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。前候選 `177e7cd3a803732820ba32829c315c8b2c411c11` 的 [CI 51980404972](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51980404972/job/160715321008) 使用合併測試 checkout `c780879270dbab3888f14f37498eeaa0ac10fe91`。PG16 稽核組 80 pass、1 fail、0 skip，exit 1。該次 AUDIT_PG_RECEIPT 的重啟交易與強制 RLS 均通過，不能代替新候選驗證。
+
+| 項目 | 依據與修正 | 重現與驗證 | 待驗 |
+| --- | --- | --- | --- |
+| 來源修訂後比對封存原件 | test_ux5_persistence_recovery 的子程序透過 restart_source 和 write_plan 封存拒絕的寫入與成功的讀取。test_ux5_audit_migration.py 的 check_archived_originals 仍用兩筆寫入比對，CI 第 264 行失敗。重啟改用相同來源，CAPTURE_ORDER 獨立指定兩筆原件及順序，保留全文、版本、雜湊、回放及回滾檢查。 | 新增 test_restart_originals_after_provider_revision，用合成 M14、測試政策和記憶體儲存，經正式 HTTP 建案、封存、修改來源再調閱。修前只有 action 不符，實為 m14.get_evidence_export，預期 m14.synthetic。修後兩筆均符合。 | 正式 0007、PostgresRepository、多連線及物件讀回待 hosted 重跑。未更動產品、契約或 migration。 |
+| UC-20-C 步驟 2–3、C-E01 | 沿用下節 Claude2 對 d9119c93 的讀取樣本退修紀錄。 | 本輪只修測試，維持需修改，待同 SHA 獨審。 | 舊 ux4_audit 瀏覽器案例漏送核五欄待 Supervisor 協調，核定政策仍 TBD。 |
+| operational_acceptance_sha | 缺 | 待同候選 CI、審查、合併與營運驗收。 | 不以舊 CI 或本機測試回填。 |
+| ux_v5_acceptance_report | 缺 | 本輪未執行瀏覽器。 | VM 限制，待 S20.1–3 1440×900 繁中實機、權限拒絕及未知結果恢復。 |
+
+沿用下文 PATH、PYTHONPATH、T，Python 3.12.3。初次探測在 bootstrap 後才注入政策，409 不計重現。改為初始化前注入後取得以下結果。最終候選僅再更新本文件，SHA 見同卡 handoff。
+
+- `388ab3c81d82fc095b1280ae87e4fda4821f78e4` 執行 `python -m pytest -q --tb=short $T/test_ux5_audit_migration.py -k restart_originals`（提交前同內容），1 fail、15 deselected，exit 1。
+- `b5c90ee771d4edcfe10b2641b3923555b604a1d6` 執行 `python -m pytest -q -rs --tb=short $T/test_ux5_audit_migration.py $T/test_ux5_persistence_recovery.py $T/test_ux5_population_schema.py`，19 pass、5 hosted skip、2 deprecation warnings，exit 0。
+
 ## PR #617 第四次交審，Claude2 對 d9119c93 的讀取樣本退修
 
 沿用上輪 dev 共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。前輪 `c0e2004c81453c4521111f91f92abc1aae7078d8` 的一次性主體問題，在 `d9119c939a3f21700f24aedba4786575ca6cac37` 仍影響讀取樣本。測試先行版本 `eb9ecb3669af1323537cf0e0513db6590ef47ba7` 沿用 d9119c93 全部產品碼，修正版本 `ce7e8adec36832be2aa9af83f629481d382eba95`，補強測試版本 `51cbc1f365a7573cdfddef8191b2b5947403735e`。另於 `50b8680a210ddef6e5856f67a14bf85baf50ac89` 補齊測試的寫入底稿。最後僅更新本文件，完整候選見同卡 handoff。可用 `git diff --name-only d9119c93..50b8680a` 查核六個程式與測試檔。
