@@ -972,3 +972,45 @@ for (const invalid of [{delivery_requested:1}, {contract_impact:"invented"}, {pe
     assert.ok(!ui.button("核准此版"));
   });
 }
+
+test("S13.1 keeps the prior summary on read failure and clears it on denial", async t => {
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const source = {id, scope:"session", version:2, operation:"submit_service_plan", summary:"確認"};
+  const replies = [
+    Response.json({plan_id:id, number:1, version:2, digest:head.digest, status:"draft", history:[],
+      terms:{name:"合成成本"}}, {headers:{ETag:'"2"'}}),
+    problem(503,"PLAN_AUTHORITY_UNAVAILABLE"), problem(403,"PLAN_ACCESS_DENIED"),
+  ];
+  const fetcher = async () => replies.shift();
+  await act(async () => root.render(createElement(compiled.ServicePlanWorkbench,{source,fetcher})));
+  const read = () => act(async () => main.querySelector("button").click());
+  await read();
+  assert.ok(main.querySelector("footer button"));
+  await read();
+  assert.match(main.textContent,/合成成本/);
+  assert.ok(main.querySelector('[data-state="failed"]'));
+  assert.equal(main.querySelector("footer button"), null);
+  await read();
+  assert.doesNotMatch(main.textContent,/合成成本/);
+  assert.ok(main.querySelector('[data-state="denied"]'));
+});
+
+for (const bad of ["replay", "digest", "status"]) {
+  test("S13.1 invalid " + bad + " cannot confirm a write", async t => {
+    const main = document.querySelector("main");
+    const root = createRoot(main);
+    t.after(() => act(() => root.unmount()));
+    window.confirm = () => true;
+    const source = {id, scope:"session", version:0, operation:"create_service_plan", reference:"draft", summary:"草案"};
+    const fetcher = async () => Response.json({plan_id:id, number:1, version:1,
+      digest:bad === "digest" ? "x" : head.digest, status:bad === "status" ? "invented" : "draft"},
+      {status:201, headers:{ETag:'"1"', "Idempotency-Replayed":bad === "replay" ? "yes" : "false"}});
+    await act(async () => root.render(createElement(compiled.ServicePlanWorkbench,{source,fetcher})));
+    await act(async () => main.querySelector("footer button").click());
+    assert.match(main.textContent,/結果未知/);
+    assert.doesNotMatch(main.textContent,/已登記/);
+    assert.equal(main.querySelector("footer button"), null);
+  });
+}
