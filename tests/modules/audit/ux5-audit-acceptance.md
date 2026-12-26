@@ -4,15 +4,17 @@
 
 **版本資訊**
 
-- 分支：`antigravity/ux5-audit`，基底已同步 `origin/dev@78ecd95b1d504d820845e678e7fc4b9d40a0febf`。
-- 實跑驗證程式版本（`TEST_SHA`）：`cf710cbbd305e2d36007b62d9176ff501d0dfdeb`。其後僅新增／更新本文件與 `ux5-subflow-behavior.md` 頂端結案連結。
+- 分支：`antigravity/ux5-audit`，基底已正常 merge 同步 `origin/dev@bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`（前次同步基準 `78ecd95b1d504d820845e678e7fc4b9d40a0febf`，前次候選 `68271aff4b0c505dfd740c358b52327ba9e5aed4` 保留於正常 merge 歷史）。
+- 實跑驗證程式版本（`TEST_SHA`）：`7599a59eb507a14116130a54194ceac97f361519`（merge commit）。其後僅更新本驗收文件。
+- merge 衝突與逐鍵核對（對照 `68271aff4b0c505dfd740c358b52327ba9e5aed4` 與 `bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`）：實際衝突檔為 `api/openapi.yaml`、`api/schema-index.json`、`qa/test-catalog.json`。自動合併的 `api/build_contracts.py`、`config/rbac-matrix.csv`、`apps/api/src/longhao_platform/synthetic_projections.py` 均確認保留雙方變更（M02 `application.revised` / `project_revision_to_m02` 與 M14 `SyntheticM14AuditSource.audit_population_manifest` / G1–G12），再以 `python3 api/build_contracts.py` 重建全部契約產物並完成逐鍵核對：`operation-catalog`（old=279 / dev=271 / merged=284）、`schema-index`（515 / 500 / 522）、`events-registry`（68 / 69 / 69）、`mocks-fixtures`（279 / 271 / 284）、`rbac-matrix`（279 / 271 / 284）、`openapi-ops`（279 / 271 / 284）、`openapi-schemas`（515 / 500 / 522），全部 `miss_old=[]`、`miss_dev=[]`、`extra=[]`。`qa/test-catalog.json` 保留雙方共 240 案（`module_case_count=226`、`end_to_end_case_count=14`，含 `UAT-UX5-SUBSCRIPTION-01..03` 與 `UAT-UX5-AUDIT-01..03`）。
 - 政策邊界：抽樣方法參數、風險等級門檻、改善／展延上限與董事會申報時程均未核定，系統一律標示 `policy_status: "TBD"`，不以 UX 示例冒充正式標準。
-- 模擬邊界：本 VM 測試使用記憶體儲存、合成身分與合成來源（必要時使用 `population_desk`、`synthetic_control_population`、`synthetic_event_population`、`multi_subject_population` 或 `extension_clock`），並未啟動 dev server、瀏覽器或 Docker Compose。真實 PostgreSQL 16（6 案）、hosted Chrome S20.1 與 Windows Edge 1440×900 實機瀏覽器驗收列於「未驗項與待執行」。
-- `qa/test_ux_v4_audit.py` 單行異動揭露：因 G10a 強制「缺少 `evidence_asset_ids` 不得獨立結案」，既有 v4 回歸案例 `test_plan_sample_to_report_and_independent_recheck` 之補正提交補上 `"evidence_asset_ids": [internal_asset(client, OWNER)]`（符合 `DEV-21` 文件事前提示）。若 reviewer 或 orchestrator 判定須將該檔正式納入 `UX5-AUDIT` `write_scopes`，於 PR 與 handoff 一併明示。
+- 模擬邊界：本 VM 測試使用記憶體儲存、合成身分與合成來源（必要時使用 `population_desk`、`synthetic_control_population`、`synthetic_event_population`、`multi_subject_population` 或 `extension_clock`），並未啟動 dev server、瀏覽器或 Docker Compose。真實 PostgreSQL 16（6 案）、hosted Chrome（S20.1 探測；S20.2／S20.3 目前僅有 jsdom 1440×900 驗證）與 Windows Edge 1440×900 實機瀏覽器驗收列於「未驗項與待執行」。
+- `qa/test_ux_v4_audit.py` 單行異動揭露：因 G10a 強制「缺少 `evidence_asset_ids` 不得獨立結案」，既有 v4 回歸案例 `test_plan_sample_to_report_and_independent_recheck` 之補正提交補上 `"evidence_asset_ids": [internal_asset(client, OWNER)]`（`git diff origin/dev -- qa/test_ux_v4_audit.py` 僅此單行異動，未放寬任何斷言）。
+- G5a 復原留存確認：`apps/api/src/modules/audit/workpaper_response.py`、`apps/admin/src/features/audit/WorkpaperResponses.tsx`、`tests/modules/audit/test_ux5_workpaper_response.py`、`tests/modules/audit/ux5-workpaper-response-ui.test.mjs` 均保留完整。
 
 ## 1. UX4-AUDIT → UX5-AUDIT 差異表
 
-「UX4／DEV-21 前狀」為本卡補差前的狀態；「UX5 現況」為本候選（`TEST_SHA=cf710cbbd305e2d36007b62d9176ff501d0dfdeb`）。
+「UX4／DEV-21 前狀」為本卡補差前的狀態；「UX5 現況」為本候選（`TEST_SHA=7599a59eb507a14116130a54194ceac97f361519`）。
 
 ### 1.1 UC-20-A｜核定計畫、完整母體與獨立抽樣（S20.1）
 
@@ -79,22 +81,24 @@
 
 ## 3. §0.7 交付驗收對照表
 
-下列命令皆於 `TEST_SHA=cf710cbbd305e2d36007b62d9176ff501d0dfdeb` 對應的同一組產品碼與測試碼上執行（僅 `test_ux5_finding_extension_http.py` 與 `test_ux5_workpaper_response.py` 兩個測試檔在首輪發現舊斷言失敗後修訂並重跑）。
+下列命令皆於 `TEST_SHA=7599a59eb507a14116130a54194ceac97f361519`（同步 `origin/dev@bf405c5ffa9b996b7b4e6fa66f24799bd566fd07` 後的 merge commit）上實跑完成，退出碼全數為 0：
 
 | 檢查／驗收項 | 命令 | 退出碼 | 結果（pass / fail / skip / xfail） | 未驗項與具體限制 |
 | --- | --- | ---: | --- | --- |
-| Admin TypeScript 型別檢查與建置 | `(cd apps/admin && npx tsc --noEmit)`、`npm run build --prefix apps/admin` | 0 / 0 | 通過（`tsc` 與 Vite build 皆成功） | 驗證完已移除暫存 `apps/admin/node_modules` symlink 與 `dist/` |
-| Admin S20.1–S20.3 與 audit 模組 Node DOM／API 測試 | `node --test apps/admin/tests/audit-ux5.test.mjs tests/modules/audit/*.test.mjs` | 0 | 259 / 0 / 0 / 0 | jsdom 1440×900，非真實瀏覽器截圖 |
-| 文件、契約、Parity、SQL 與宿主啟動檢查 | `scripts/validate_docs.py`、`validate_contracts.py`、`check_contract_generator_parity.py`、`validate_sql.py`、`python -m longhao_platform.main --check` | 全為 0 | 14 modules、279 ops、515 schemas、68 events、2819 SQL statements | 契約驗證不代表外部供應商或正式部署就緒 |
-| Mock server 回歸 | `pytest -q mocks/test_server.py` | 0 | 8 / 0 / 0 / 0 | 合成 mock |
-| CI PG16 測試檔登錄閘門 | `pytest -q -rsx -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py -k "pg16"` | 0 | 8 / 0 / 0 / 0（41 deselected） | `test_postgres_http_workpaper_response` 已遷入已登錄之 `test_ux5_persistence_recovery.py` |
+| 雙親契約逐鍵核對 | Python 比對 `68271aff`、`bf405c5f` 與重建後工作樹 | 0 | 284 ops / 522 schemas / 69 events / 284 fixtures / 284 RBAC rows（`miss_old=[]`, `miss_dev=[]`, `extra=[]`） | 僅證明無鍵值遺失 |
+| Admin TypeScript 型別檢查與建置 | `(cd apps/admin && npx tsc --noEmit)`、`npm run build --prefix apps/admin` | 0 / 0 | 通過（`tsc` 與 Vite 260 modules build 皆成功） | 驗證完已移除暫存 `apps/admin/node_modules` symlink 與 `dist/` |
+| Admin S20.1–S20.3、audit 模組與 reload races Node DOM／API 測試 | `node --test apps/admin/tests/audit-ux5.test.mjs tests/modules/audit/*.test.mjs tests/e2e/ux5_uat/audit-reload-races.test.mjs` | 0 | 272 / 0 / 0 / 0（todo 0） | jsdom 1440×900，非真實瀏覽器截圖 |
+| 文件、契約、Parity、SQL 與宿主啟動檢查 | `scripts/validate_docs.py`、`validate_contracts.py`、`check_contract_generator_parity.py`、`validate_sql.py`、`python3 -m longhao_platform.main --check` | 全為 0 | 14 modules、284 ops、522 schemas（515 pos / 528 neg）、69 events、240 acceptance cases、2819 SQL statements | 契約驗證不代表外部供應商或正式部署就緒 |
+| Mock server 與 module runner 回歸 | `pytest -q mocks/test_server.py tests/test_run_module_tests.py` | 0 | 22 / 0 / 0 / 0 | 合成 mock |
+| CI PG16 測試檔登錄閘門 | `pytest -q -rsx -p no:cacheprovider tests/e2e/ux5_uat/test_ci_integration.py -k "pg16"` | 0 | 8 / 0 / 0 / 0（41 deselected） | `test_postgres_http_workpaper_response` 位於已登錄之 `test_ux5_persistence_recovery.py` |
 | UX5 UAT 稽核離線回執與鎖樣回歸 | `pytest -q -rsx -p no:cacheprovider tests/e2e/ux5_uat/test_audit.py` | 0 | 35 / 0 / 0 / 0 | 離線回執，無瀏覽器啟動 |
 | UC-20 逐案子流程行為與 G1–G12 | `pytest -q -rsx -p no:cacheprovider tests/modules/audit/test_ux5_subflow_behavior.py` | 0 | 27 / 0 / 0 / 0 | 記憶體儲存與合成來源（詳見模擬邊界） |
 | QA UX5 / UX4 端到端稽核套件 | `pytest -q -rsx -p no:cacheprovider qa/test_ux_v5_audit.py qa/test_ux_v4_audit.py` | 0 | 10 / 0 / 0 / 0 | 含封存後／報告後 G7 拒核回歸；`qa/test_ux_v4_audit.py` 單行 G10a 更新 |
-| 其餘 `tests/modules/audit` 測試（含修正後重跑） | `pytest -q -rsx -p no:cacheprovider tests/modules/audit --ignore=tests/modules/audit/test_ux5_subflow_behavior.py`（首輪 288 passed / 6 skipped / 2 failed；修正兩處舊斷言後重跑 `test_ux5_finding_extension_http.py` 與 `test_ux5_workpaper_response.py` 18 passed / 1 skipped / 1 failed，再修正 `decided.pop` 比對後單跑 `test_owner_requests_and_named_reviewer_approves` 1 passed） | 0（最終） | 合計 290 / 0 / 6 / 0 | 6 項 PG16 skip 需 hosted runner |
-| 公開庫衛生與空白格式檢查 | `scripts/check_public_repository.py`、`git show --format= --check HEAD` | 於最終 commit 核對 | 詳見 PR 與 handoff | — |
+| 合併進來之 `origin/dev` 訂閱回歸檢查 | `pytest -q -p no:cacheprovider qa/test_ux_v5_subscriptions.py` | 0 | 3 / 0 / 0 / 0 | 確認合併 `bf405c5f` 後訂閱流程與重建契約相容 |
+| 其餘 `tests/modules/audit` 測試 | `pytest -q -rsx -p no:cacheprovider tests/modules/audit --ignore=tests/modules/audit/test_ux5_subflow_behavior.py` | 0 | 290 / 0 / 6 / 0 | 6 項 PG16 skip 需新候選 hosted runner 實跑，不可沿用本機 skip |
+| 公開庫衛生、worktree 計畫與空白格式檢查 | `scripts/check_public_repository.py`、`scripts/prepare_worktrees.py --base HEAD`、`git show --format= --check HEAD` | 於最終 commit 核對 | 詳見 PR #603 與 handoff | — |
 
-**6 項本機略過的 hosted PostgreSQL 16 案例：**
+**6 項本機略過的 hosted PostgreSQL 16 案例（須由新候選 hosted `database-runtime-and-isolation` 取得實跑結果，不能沿用本機 skip）：**
 
 - `tests/modules/audit/test_ux5_audit_migration.py:269`
 - `tests/modules/audit/test_ux5_finding_extension.py:423`
@@ -105,8 +109,8 @@
 
 **尚待候選流程與外部環境完成：**
 
-- GitHub hosted CI（`contracts-and-documentation`、`ux5-uat` 含 Chrome S20.1、`database-runtime-and-isolation` 含上述 6 項 PG16 案例）。
+- GitHub hosted CI（新候選 `CANDIDATE_SHA` 的 `contracts-and-documentation`、`ux5-uat` 含 Chrome S20.1、`database-runtime-and-isolation` 含上述 6 項 PG16 案例；`68271aff` 因 merge conflict 無 CI run）。
+- Hosted Chrome／Windows Edge 實機 1440×900 繁中畫面驗收：目前既有 `ux5-uat`／`ux5-uat-edge-windows.yml` 僅覆蓋 `S20.1` 探測，`S20.2` 與 `S20.3` 目前具備 `apps/admin/tests/audit-ux5.test.mjs` jsdom 1440×900 證據；因 `tests/e2e/ux5_uat/` 與 `.github/workflows/` 不在 `UX5-AUDIT` `write_scopes` 內，後續如需補 hosted 瀏覽器探測須透過 steward 協調範圍。
 - `Claude2` 同 SHA 獨立審查。
-- Windows 驗收環境實機瀏覽器（Edge / Chrome 1440×900）補跑。
 - 公司正式治理政策核定（抽樣政策、風險等級、改善期限、展延上限、申報時程；目前維持 `TBD`）。
-- 合併後由 merge SHA 重跑驗收並回填 `operational_acceptance_sha` 與 `ux_v5_acceptance_report`。
+- 合併後由實際 merge SHA 重跑驗收並回填 `operational_acceptance_sha` 與 `ux_v5_acceptance_report`（兩項 `required_acceptance` 均保留，未獲實證不填通過）。
