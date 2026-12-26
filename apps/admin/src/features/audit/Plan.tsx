@@ -55,6 +55,14 @@ function readScopes(form: FormData) {
   }));
 }
 
+// Date.parse truncates M14 timestamps to milliseconds. Compare the remaining
+// microseconds when events share a millisecond with submission or page as_of.
+function compareEventTime(left: string, right: string): number {
+  const remainder = (stamp: string) => Number((stamp.match(/\.(\d+)/)?.[1] ?? "").padEnd(6, "0").slice(3, 6));
+  const delta = Date.parse(left) - Date.parse(right);
+  return delta === 0 ? remainder(left) - remainder(right) : delta;
+}
+
 function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
   recheck?: { plan: Plan; finding: Plan["findings"][number] } }) {
   const [page, setPage] = useState<Page<AuditEventRow>>();
@@ -83,10 +91,14 @@ function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
   const rows = page?.items.filter(row => row.action !== "restricted" && row.classification !== "aml_restricted"
     && row.aggregate_id && Object.hasOwn(sources, row.aggregate_type)
     && (!recheck || (latest && row.classification === "internal"
-      && Date.parse(row.occurred_at) >= Date.parse(latest.at)
-      && !recheck.plan.samples.some(item => item.source.id === row.id)
+      && compareEventTime(row.occurred_at, latest.at) > 0
+      && compareEventTime(row.occurred_at, page.as_of) <= 0
+      && !/(?:^|\.)(?:get|list|read|view|query|search|download)(?:_[^.]*)?$/.test(row.action)
+      && !recheck.plan.samples.some(item => item.source.id === row.id || item.id === row.id)
       && recheck.plan.samples.some(item => paper?.sample_ids.includes(item.id)
-        && item.source.aggregate_type === row.aggregate_type && item.source.aggregate_id === row.aggregate_id)))) ?? [];
+        && item.source.aggregate_type === row.aggregate_type
+        && (item.source.aggregate_id === row.aggregate_id
+          || (item.source.classification === "internal" && item.source.action === row.action)))))) ?? [];
   return <div>
     <button type="button" disabled={loading} onClick={() => load()}>{recheck ? "查詢複查新事件" : "查詢授權來源"}</button>
     {loading && <span role="status">查詢中…</span>}
@@ -391,7 +403,7 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
         <Choice name="decision" label="複查結果" options={{ return: "退回補正", close: "確認結案" }} />
         <Note label="複查依據或補正要求" />
         <fieldset><legend>複查樣本（結案必選）</legend>
-          <p>請選取最新改善提交後、控制運作期間內的同主體事件。結案時另存快照，不變更原封存包。</p>
+          <p>請選取最新改善提交後至複查時點的非讀取事件，限底稿原主體或同類型、同動作的內部新案件。結案時另存快照，不變更原封存包。</p>
           <SubjectPicker api={api} recheck={{ plan, finding: row }} />
           <Note name="recheck_sample_ids" label="複查事件識別碼（每行一筆，可手填）" required={false} />
         </fieldset>

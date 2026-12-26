@@ -337,6 +337,7 @@ test("AuditWorkbench AssignmentPanel submits control_period_start and control_pe
     details.open = true;
     const form = view.container.querySelector("form");
     assert.ok(form);
+    assert.match(view.text(), /缺失建立日至提交當日/);
     const setVal = (name, value) => {
       const el = form.querySelector(`[name="${name}"]`);
       assert.ok(el, `missing field ${name}`);
@@ -570,30 +571,40 @@ test("S20.1 selects an authorized subject without copying a UUID and excludes ma
   } finally { await view.unmount(); }
 });
 
-test("S20.3 selects a fresh event for the workpaper subject and sends only its M14 ID", async () => {
-  const latest = { id: id(81), actor_id: id(5), at: time, sha256: hashB, summary: "完成改善", evidence_text: "新控制",
-    control_period_start: "2028-03-02", control_period_end: "2028-03-02" };
+test("S20.3 selects a fresh matching operation on a new case after submission and sends only its M14 ID", async () => {
+  const latest = { id: id(81), actor_id: id(5), at: "2028-03-11T00:00:00.000001Z", sha256: hashB, summary: "完成改善", evidence_text: "新控制",
+    control_period_start: "2028-03-04", control_period_end: "2028-03-10" };
   const finding = { id: id(82), workpaper_id: id(11), title: "缺失", description: "說明", severity: "high",
     due_on: "2028-04-01", responsible_unit: "finance", owner_id: id(5), state: "submitted", submissions: [latest],
     reviews: [], created_at: time, created_by: id(2) };
   const plan = makePlan({ state: "evidence_ready", version: 7, samples: [sample], findings: [finding],
     workpapers: [{ id: id(11), title: "底稿", sample_ids: [sample.id], procedure: "核對", conclusion: "失效" }],
     allowed_actions: ["review_audit_finding"] });
-  const fresh = { ...sample.source, id: id(90), occurred_at: "2028-03-02T02:00:00Z" };
+  const fresh = { ...sample.source, id: id(90), aggregate_id: id(92), occurred_at: "2028-03-11T12:00:00Z" };
   let submitted;
   const api = new AuditApi(async (path, init) => {
     if (init.method === "POST") {
       submitted = JSON.parse(init.body);
       return jsonResponse({ ...plan, version: 8, findings: [{ ...finding, state: "closed", reviews: [submitted] }] });
     }
-    return jsonResponse({ items: [sample.source, { ...fresh, id: id(91), aggregate_id: id(92) },
-      { ...fresh, id: id(93), occurred_at: "2028-03-01T00:00:00Z" }, fresh], next_cursor: null, as_of: fresh.occurred_at });
+    const same = { ...fresh, aggregate_id: sample.source.aggregate_id };
+    return jsonResponse({ items: [sample.source, { ...fresh, id: id(91), action: "m07.edit" },
+      { ...fresh, id: id(93), occurred_at: latest.at },
+      { ...same, id: id(94), action: "m14.get_accounting_export" },
+      { ...same, id: id(95), action: "m14.get_revenue_run" },
+      { ...same, id: id(96), action: "m14.list_revenue_runs" },
+      { ...fresh, id: id(97), occurred_at: "2028-03-12T00:00:00.000001Z" },
+      { ...fresh, id: id(98), classification: "aml_restricted" },
+      { ...fresh, id: id(99), aggregate_type: "payment" },
+      fresh, { ...same, id: id(100), occurred_at: "2028-03-11T00:00:00.000002Z" }],
+      next_cursor: null, as_of: "2028-03-12T00:00:00Z" });
   });
   const view = await mount(createElement(PlanDetail, { api, plan, owners, onSave() {} }));
   try {
     await click(findButton(view.container, "查詢複查新事件"));
     const choice = view.container.querySelector('select[aria-label="選取授權來源"]');
-    assert.deepEqual([...choice.options].map(option => option.value), ["", fresh.id]);
+    assert.deepEqual([...choice.options].map(option => option.value), ["", fresh.id, id(100)]);
+    assert.match(view.text(), /同類型、同動作/);
     choice.selectedIndex = 1;
     await act(async () => choice.dispatchEvent(new window.Event("change", { bubbles: true })));
     const submit = findButton(view.container, "提交獨立複查");

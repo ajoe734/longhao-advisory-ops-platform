@@ -66,6 +66,7 @@ function AssignmentPanel({ api, row, onResponse, onSaved, onExtensionSaved }: {
         <Note name="root_cause" label="根因分析（結案必備）" required={false} />
         <Note name="corrective_actions" label="可檢驗改善措施（結案必備，每行一項）" required={false} />
         <Note name="evidence_asset_ids" label="運作證明附件 UUID（結案必備，逗號或換行分隔）" required={false} />
+        <p>請填寫已實際運作的期間，限缺失建立日至提交當日（UTC）。獨立複查另取提交後的新事件。</p>
         <Input name="control_period_start" label="新控制運作起日（結案必備，UTC）" type="date" required={false} />
         <Input name="control_period_end" label="新控制運作迄日（結案必備，UTC）" type="date" required={false} />
       </Action>}
