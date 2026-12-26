@@ -660,9 +660,13 @@ class MergeCase:
         return {self.proposer_id, *(row.actor_id for row in self.statements if row.role == "proposal")}
 
     @property
-    def contact_hint_only(self) -> bool:
-        """Nobody has added identity evidence to the case M01 opened for a shared contact."""
-        return self.reason_code == CONTACT_MATCH and not any(row.role == "proposal" for row in self.statements)
+    def identity_evidence_required(self) -> bool:
+        """Nobody has submitted identity evidence, so the case only holds what M01 cited for its own hint.
+
+        Only a proposal statement counts. ``reason_code`` changes with the review and says
+        nothing about where the evidence came from.
+        """
+        return not any(row.role == "proposal" for row in self.statements)
 
     @property
     def api_status(self) -> str:

@@ -23,7 +23,9 @@ ALTER TABLE customer.correction_request
 -- version, not whichever one is the latest by then.
 ALTER TABLE customer.registration_event ADD COLUMN event_version bigint NOT NULL CHECK (event_version > 0);
 
--- What each person said about a proposed pair. merge_case.reason_code keeps the first reason only.
+-- What each person said about a proposed pair. merge_case.reason_code changes with the review, so
+-- it never tells where evidence came from. A case without a 'proposal' row only holds the sign-up
+-- proof M01 cited for a shared contact, and has no identity evidence.
 CREATE TABLE customer.merge_case_statement (
     tenant_id uuid NOT NULL,
     merge_case_id uuid NOT NULL,

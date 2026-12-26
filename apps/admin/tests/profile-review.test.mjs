@@ -474,8 +474,12 @@ test("UC-01-D: a shared phone needs the person's own evidence and another review
   const open = await supervisor.until(() => [...supervisor.document.querySelectorAll("button")]
     .find(item => item.textContent.startsWith("核對身分案")), "identity case");
   const caseId = open.textContent.replace("核對身分案 ", "");
+  const hint = await website("sign_up_proof", ["again"]);
+  const evidence = ui => [...ui.document.querySelectorAll("dt")].find(item => item.textContent === "本人驗證依據").nextElementSibling.textContent;
+  const missing = "尚未提供，目前只有聯絡資料相同的提示";
   open.click();
   await supervisor.seen("影響清單");
+  assert.equal(evidence(supervisor), missing);
   assert.match(supervisor.text(), /聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據/);
   assert.ok(supervisor.find('input[value="approve"]').disabled && !supervisor.find('input[name="identity_evidence"]'));
   await supervisor.check('input[value="request_changes"]');
@@ -488,6 +492,13 @@ test("UC-01-D: a shared phone needs the person's own evidence and another review
   await operator.press("核對身分案 " + caseId);
   await operator.seen("身分待釐清，等待本人驗證依據");
   assert.ok(!operator.button("送出身分判定"));
+  // The request changed the case, not what is known about the person.
+  assert.equal(evidence(operator), missing);
+  await operator.change('input[name="identity_evidence"]', hint);
+  await operator.change('input[name="identity_reason"]', "同一支電話");
+  await operator.press("送交覆核");
+  await operator.seen("未送出：這是帳號註冊時的驗證紀錄，不能作為本人驗證依據");
+  assert.equal(evidence(operator), missing);
   const proof = await website("evidence", ["again"]);
   await operator.change('input[name="identity_evidence"]', proof.asset_id);
   await operator.change('input[name="identity_reason"]', "網站身分驗證完成");
@@ -496,9 +507,17 @@ test("UC-01-D: a shared phone needs the person's own evidence and another review
     .find(item => item.textContent.startsWith("核對身分案") && !item.textContent.includes(caseId)), "new case");
   const nextId = next.textContent.replace("核對身分案 ", "");
 
+  await website("holds", ["cms-operator", "cms_operator", "cms_supervisor"]);
+  const maker = await login(t, "cms-operator", "/customers/" + row.customer);
+  await maker.press("核對身分案 " + nextId);
+  await maker.seen("僅限有權限且與提案人不同的覆核人決定待審案件");
+  assert.ok(evidence(maker) === proof.asset_id && !maker.button("送出身分判定"));
+  await website("holds", ["cms-operator", "cms_operator"]);
+
   const reviewer = await login(t, "cms-supervisor", "/customers/" + row.customer);
   await reviewer.press("核對身分案 " + nextId);
   await reviewer.seen(proof.asset_id);
+  assert.equal(evidence(reviewer), proof.asset_id);
   assert.match(reviewer.text(), /判定理由紀錄（唯讀）[^]*提出依據・\S*?網站身分驗證完成/);
   await reviewer.check('input[value="approve"]');
   await reviewer.change('input[name="merge_reason"]', "本人驗證相符");

@@ -314,6 +314,8 @@ class CustomerIdentityApplicationService:
                         proposer_id=context.actor_id,
                         evidence_asset_ids=[proof_ref],
                         reason_code="external_subject_conflict",
+                        # The proof this person submitted verifies the other customer's account.
+                        statements=[MergeStatement("proposal", context.actor_id, "external_subject_conflict", None, [proof_ref], now)],
                         created_at=now,
                         updated_at=now,
                     )
@@ -435,6 +437,11 @@ class CustomerIdentityApplicationService:
         def mutate(state: StoreState) -> _Outcome:
             self._stored_customer(state, context.tenant_id, source_id)
             self._stored_customer(state, context.tenant_id, target_id)
+            if state.sign_up_proofs(context.tenant_id, {source_id, target_id}).intersection(evidence_ids):
+                raise ValidationError(
+                    "帳號註冊時的驗證紀錄只能說明該帳號，不能作為本人驗證依據", code="sign_up_proof_not_evidence",
+                    field_name="evidence_asset_ids",
+                )
             if self._open_merge_exists(state, context.tenant_id, source_id, target_id):
                 existing = next(
                     case for (tenant, _), case in state.merge_cases.items()
@@ -505,7 +512,7 @@ class CustomerIdentityApplicationService:
                 raise ConflictError("merge case is already decided", code="merge_case_already_decided")
             if context.actor_id in case.makers:
                 raise ForbiddenError("maker cannot review the same merge case", code="maker_checker_violation")
-            if body["decision"] == "approve" and case.contact_hint_only:
+            if body["decision"] == "approve" and case.identity_evidence_required:
                 # The reviewer's own attachment does not count, or one person would decide alone.
                 raise ValidationError(
                     "聯絡資料相同不足以認定本人，須先由另一位人員補入本人驗證依據", code="identity_evidence_required",
@@ -2047,7 +2054,7 @@ class CustomerIdentityApplicationService:
                 "reason_code": case.reason_code,
                 "evidence_asset_ids": list(case.evidence_asset_ids),
                 "reviewer_evidence_asset_ids": list(case.reviewer_evidence_asset_ids),
-                "identity_evidence_required": case.contact_hint_only,
+                "identity_evidence_required": case.identity_evidence_required,
                 "statements": [row.to_api() for row in case.statements],
             }
             sides = [(side, customer_id, state.linked_customers(context.tenant_id, customer_id)) for side, customer_id in (

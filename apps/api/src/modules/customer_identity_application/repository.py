@@ -234,6 +234,16 @@ class StoreState:
             linked.update(member for link in links if linked.intersection(link) for member in link)
         return linked
 
+    def sign_up_proofs(self, tenant_id: str, customers: set[str]) -> set[str]:
+        """The proofs that created or linked these customers' accounts, including records merged with them.
+
+        M01 cites one when two accounts share a contact. Each verifies its own account and
+        cannot show that two accounts belong to one person.
+        """
+        people = set().union(*(self.linked_customers(tenant_id, customer) for customer in customers))
+        return {row.proof_ref for (tenant, _), row in self.identities.items()
+                if tenant == tenant_id and row.customer_id in people}
+
     def unresolved_identities(self, tenant_id: str) -> set[str]:
         """Customers proposed as a duplicate whose pair has no conclusion yet.
 

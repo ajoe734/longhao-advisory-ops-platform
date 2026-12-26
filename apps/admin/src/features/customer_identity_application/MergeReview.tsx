@@ -81,6 +81,11 @@ function mergeBlockers(merge: MergeCase): string[] {
   return [...merge.identity_evidence_required ? ["identity_evidence_required"] : [], ...merge.impact?.blockers ?? []];
 }
 
+/** What people submitted as identity evidence. The proof M01 cited for a shared contact is not in a statement. */
+function identityEvidence(merge: MergeCase): string[] {
+  return [...new Set((merge.statements ?? []).filter(row => row.role === "proposal").flatMap(row => row.evidence_asset_ids))];
+}
+
 const statusLabel: Record<MergeCase["status"], string> = {
   proposed: "待獨立覆核", approved: "已核准", rejected: "不同客戶，未合併", applied: "已合併", evidence_requested: "身分待釐清，等待本人驗證依據",
 };
@@ -219,7 +224,7 @@ export function MergeReview({ state, onDecision, onReload, onPropose }: {
       <dt>來源客戶</dt><dd>{merge.source_customer_id}</dd><dt>保留客戶</dt><dd>{merge.target_customer_id}</dd>
       <dt>提案人</dt><dd>{merge.proposer_id}</dd><dt>覆核人</dt><dd>{merge.reviewer_id ?? "尚未覆核"}</dd>
       <dt>案件版本</dt><dd>{merge.version}</dd><dt>狀態</dt><dd>{statusLabel[merge.status]}</dd>
-      <dt>本人驗證依據</dt><dd>{merge.identity_evidence_required || !merge.evidence_asset_ids?.length ? "尚未提供，目前只有聯絡資料相同的提示" : merge.evidence_asset_ids.join("、")}</dd>
+      <dt>本人驗證依據</dt><dd>{identityEvidence(merge).join("、") || "尚未提供，目前只有聯絡資料相同的提示"}</dd>
     </dl>
     <Statements rows={merge.statements ?? []} />
     <p>相同電話或信箱僅是線索。身分待釐清或歸屬有衝突時請勿核准合併。</p>

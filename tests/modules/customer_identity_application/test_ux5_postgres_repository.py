@@ -19,7 +19,7 @@ from psycopg.conninfo import make_conninfo
 import pytest
 
 from conftest import (
-    CUSTOMER_ACTOR_A, NOW, OPERATOR, PACKAGE, PROOF_A, PROOF_B, SUPERVISOR, TENANT,
+    CUSTOMER_ACTOR_A, MERGE_EVIDENCE, NOW, OPERATOR, PACKAGE, PROOF_A, PROOF_B, SUPERVISOR, TENANT,
     application_body, create_customer, customer_context,
 )
 from modules.customer_identity_application.domain import (
@@ -92,7 +92,7 @@ def cluster():
                                (tenant, actor, actor, "service" if actor == ADAPTER.actor_id else "human"))
                 policy = db.execute("""INSERT INTO core.retention_policy(tenant_id,policy_code,policy_version,trigger_event)
                                        VALUES (%s,'synthetic',1,'fixture') RETURNING id""", (tenant,)).fetchone()[0]
-                for asset in (PROOF_A, PROOF_B):
+                for asset in (PROOF_A, PROOF_B, MERGE_EVIDENCE):
                     db.execute("""INSERT INTO core.object_asset(tenant_id,id,storage_key,object_version,sha256,
                                   byte_length,media_type,classification,key_ref,retention_policy_id)
                                   VALUES (%s,%s,%s,'1',%s,1,'text/plain','personal','fixture',%s)""",
@@ -144,6 +144,7 @@ def _service(dsn, folder):
         ))
         for tenant in (TENANT, OTHER):
             evidence.add(tenant, proof, sha256="a"*64)
+            evidence.add(tenant, MERGE_EVIDENCE, sha256="a"*64)
     return CustomerIdentityApplicationService(
         repository, provider, evidence, FakeCustomerSources(), clock=lambda: NOW,
         hmac_key=b"s" * 32, environment="test",
@@ -416,7 +417,7 @@ def test_applications_touches_withdrawal_consent_and_alias(pg, operator, supervi
             SourceSnapshot("contracts", "available", None, []), SourceSnapshot("finance", "available", None, []),
         ])
     b.propose_customer_merge(operator, {
-        "source_customer_id": source, "target_customer_id": customer, "evidence_asset_ids": [PROOF_A], "reason_code": "fixture",
+        "source_customer_id": source, "target_customer_id": customer, "evidence_asset_ids": [MERGE_EVIDENCE], "reason_code": "fixture",
     }, idempotency_key="merge-evidence")
     b.decide_customer_merge(supervisor, case["id"], {
         "decision": "approve", "reason_code": "fixture", "evidence_asset_ids": [PROOF_A],
@@ -655,7 +656,7 @@ def test_added_evidence_the_survivor_and_the_reply_are_persistent(pg, operator, 
                                             "evidence_asset_ids": [PROOF_A], "reason_code": "x"}, idempotency_key="peer-key-1")
     both = _reviewer(SUPERVISOR, "cms_operator", "cms_supervisor")
     again = pg.service().propose_customer_merge(both, {
-        "source_customer_id": new, "target_customer_id": old, "evidence_asset_ids": [PROOF_A], "reason_code": "fixture",
+        "source_customer_id": new, "target_customer_id": old, "evidence_asset_ids": [MERGE_EVIDENCE], "reason_code": "fixture",
     }, idempotency_key="add-evidence").data
     assert (again["id"], again["version"]) == (case["id"], 2)
     with pytest.raises(ForbiddenError) as error:
@@ -721,7 +722,7 @@ def test_a_shared_contact_needs_evidence_from_someone_other_than_the_reviewer(pg
     assert pg.db.execute("SELECT status, version FROM customer.merge_case").fetchall() == [("proposed", 1)]
 
     added = pg.service().propose_customer_merge(operator, {
-        "source_customer_id": new, "target_customer_id": old, "evidence_asset_ids": [PROOF_A], "reason_code": "網站身分驗證完成",
+        "source_customer_id": new, "target_customer_id": old, "evidence_asset_ids": [MERGE_EVIDENCE], "reason_code": "網站身分驗證完成",
     }, idempotency_key="add-evidence").data
     assert (added["id"], added["version"]) == (case["id"], 2)
     view = pg.service().get_customer_merge(supervisor, case["id"]).data
@@ -730,13 +731,43 @@ def test_a_shared_contact_needs_evidence_from_someone_other_than_the_reviewer(pg
     assert done.data["status"] == "applied"
     assert [(row["role"], row["actor_id"], row["reason_code"], row["note"], row["evidence_asset_ids"])
             for row in pg.service().get_customer_merge(operator, case["id"]).data["statements"]] == [
-        ("proposal", OPERATOR, "網站身分驗證完成", None, [PROOF_A]), ("review", SUPERVISOR, "本人驗證相符", "兩人核對", [])]
+        ("proposal", OPERATOR, "網站身分驗證完成", None, [MERGE_EVIDENCE]), ("review", SUPERVISOR, "本人驗證相符", "兩人核對", [])]
     with pytest.raises(psycopg.errors.CheckViolation):
         pg.db.execute("UPDATE customer.merge_case_statement SET reason_code='lost'")
     with psycopg.connect(pg.dsn) as db:
         db.execute("SET LOCAL ROLE longhao_m01")
         db.execute("SELECT set_config('app.tenant_id', %s, true)", (OTHER,))
         assert db.execute("SELECT * FROM customer.merge_case_statement").fetchall() == []
+
+
+def test_a_stored_request_for_evidence_leaves_the_sign_up_proof_a_hint(pg, operator, supervisor):
+    old = create_customer(pg.service(), operator, PROOF_A, "create-old").data["id"]
+    new = create_customer(pg.service(), operator, PROOF_B, "create-new").data["id"]
+    [case] = pg.service().list_customer_merges(supervisor).data["items"]
+
+    def shown(merge_case=case["id"]):
+        view = pg.service().get_customer_merge(operator, merge_case).data
+        return view["status"], view["identity_evidence_required"], [row["role"] for row in view["statements"]]
+
+    def propose(evidence, key):
+        return pg.service().propose_customer_merge(operator, {
+            "source_customer_id": new, "target_customer_id": old, "evidence_asset_ids": evidence, "reason_code": "網站身分驗證完成",
+        }, idempotency_key=key).data
+
+    assert shown() == ("proposed", True, [])
+    pg.service().decide_customer_merge(supervisor, case["id"], {"decision": "request_changes", "reason_code": "無法確認本人"},
+                                       expected_version=1, idempotency_key="ask-evidence")
+    assert shown() == ("evidence_requested", True, ["review"])
+    # The stored link names the proof each account signed up with. Neither one is about both accounts.
+    for number, evidence in enumerate(([PROOF_B], [PROOF_A], [PROOF_B, MERGE_EVIDENCE])):
+        with pytest.raises(ValidationError) as error:
+            propose(evidence, f"hint-key-{number}")
+        assert error.value.code == "sign_up_proof_not_evidence"
+    assert shown() == ("evidence_requested", True, ["review"])
+    assert pg.db.execute("SELECT count(*) FROM customer.merge_case").fetchone() == (1,)
+    again = propose([MERGE_EVIDENCE], "real-evidence")
+    assert again["id"] != case["id"] and shown(again["id"]) == ("proposed", False, ["proposal"])
+    assert shown() == ("evidence_requested", True, ["review"])
 
 
 def test_a_question_left_by_a_cancelled_application_is_persistent_until_it_is_answered(pg, operator):

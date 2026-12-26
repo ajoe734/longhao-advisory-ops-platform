@@ -3,13 +3,14 @@
 The React App sends its real requests to the composed application. The named
 actions only stand in for LegendFlow, the object store and the member's website.
 """
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/modules/customer_identity_application"))
 
-from test_ux5_profile_subflow_behavior import ADAPTER, INGRESS, Desk, _asset, missing, post_callback, settle_aml_case  # noqa: E402
+from test_ux5_profile_subflow_behavior import ADAPTER, INGRESS, Desk, _asset, auth, missing, post_callback, settle_aml_case  # noqa: E402
 
 
 class Website(Desk):
@@ -53,6 +54,18 @@ class Website(Desk):
     def evidence(self, name):
         """What the website would hand over after the customer completed the identity check."""
         return _asset(self.client, self.sites[name].customer, "合成本人驗證", f"合成本人驗證 {name}")
+
+    def sign_up_proof(self, name):
+        """The stored proof the account was created with. It is all M01 had when it saw the shared phone."""
+        self.world.register_asset("合成註冊驗證", asset_id=self.sites[name].proof, content="合成註冊驗證")
+        return self.sites[name].proof
+
+    def holds(self, actor, *roles):
+        """One person with the given roles, for example both the proposing and the reviewing one."""
+        issuer, marker = self.runtime.base_authenticator, auth(actor)["Authorization"]
+        person = replace(issuer._principals[marker], roles=frozenset(roles))
+        issuer._principals = {**issuer._principals, marker: person}
+        return {}
 
     def member(self):
         member = self.onboard("member-a")
