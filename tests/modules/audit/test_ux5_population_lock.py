@@ -67,8 +67,9 @@ class Source:
         }
 
     def fresh_event(self):
+        from modules.audit.evidence import wire_time
         from longhao_platform.types import utc_now
-        row = event(100 + len(self.rows), occurred_at=utc_now().isoformat())
+        row = event(100 + len(self.rows), occurred_at=wire_time(utc_now()))
         self.rows.append(row)
         return row["id"]
 
