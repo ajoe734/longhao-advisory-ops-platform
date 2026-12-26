@@ -76,7 +76,7 @@ export const WORKSPACE_NAVIGATION: readonly WorkspaceLink[] = [
   { key: "finance", label: "財會與獎金", frames: ["S15.1", "S15.2", "S15.3", "S15.4", "S15.5", "S16.1", "S16.2", "S16.3"], path: "/finance/reconciliation", requiredRoles: ["finance_operator", "finance_checker", "commission_operator", "commission_approver", "payroll_operator"] },
   { key: "aml", label: "法遵與 AML", frames: ["S17.1", "S17.2", "S17.3", "S18.1", "S18.2", "S18.3"], path: "/aml/cases", requiredRoles: ["aml_officer", "aml_supervisor", "compliance_reviewer", "compliance_supervisor", "marketing", "internal_auditor"] },
   { key: "people", label: "人員與權限", frames: ["S19.1", "S19.2", "S19.3", "S21.1"], path: "/admin/access", requiredRoles: ["hr_operator", "hr_supervisor", "platform_admin", "cms_supervisor", "contract_supervisor", "kyc_reviewer", "suitability_reviewer", "suitability_authorizer", "analyst_signer", "delivery_supervisor"] },
-  { key: "audit", label: "內部稽核", frames: ["S20.1", "S20.2", "S20.3"], path: "/audit/evidence", requiredRoles: ["internal_auditor", "control_remediation_owner"] },
+  { key: "audit", label: "內部稽核", frames: ["S20.1", "S20.2", "S20.3"], path: "/audit/evidence", requiredRoles: ["internal_auditor", "control_remediation_owner", "compliance_supervisor"] },
   { key: "operations", label: "系統與資安", frames: ["S21.2", "S21.3"], path: "/operations/jobs", requiredRoles: ["platform_admin"] },
   { key: "analytics", label: "經營分析", frames: ["S21.4"], path: "/crm/funnel", requiredRoles: ["finance_operator", "finance_checker", "research_supervisor", "analyst_reviewer", "suitability_reviewer", "sales_supervisor", "marketing", "delivery_operator", "service_agent", "service_supervisor", "internal_auditor", "platform_admin"] },
 ];
