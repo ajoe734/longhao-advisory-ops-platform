@@ -145,6 +145,17 @@ def _matches_product_pin(task: Mapping[str, Any], sha: str) -> bool:
     } == {sha}
 
 
+FAILED_EVIDENCE_HOLD_FIELDS = (
+    "human_hold", "manual_hold", "operator_hold", "operator_pause", "external_gate",
+    "dispatch_hold_reason", "non_dispatchable", "human_required_roles", "approval_binding",
+    "review_binding", "pending_review_decision", "review_decision_intent", "pending_approval",
+)
+TASK_DISPATCH_HOLD_FIELDS = (
+    "non_dispatchable", "dispatch_hold_reason",
+    "human_hold", "manual_hold", "operator_hold", "operator_pause",
+)
+
+
 def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, str] | None:
     """Bind an explicit failed collection request without relaxing merged acceptance.
 
@@ -159,11 +170,7 @@ def review_request_snapshot(task: Mapping[str, Any], request: Any) -> dict[str, 
             or task.get("ci_status") != "failure" or task.get("ci_sha") != task.get("candidate_sha")
             or task.get("reviewed_sha") or task.get("merge_sha")
             or task.get("waiting_for") != (task.get("reviewer") if task.get("status") == "blocked" else None)
-            or any(task.get(k) for k in (
-                "human_hold", "manual_hold", "operator_hold", "operator_pause", "external_gate",
-                "dispatch_hold_reason", "non_dispatchable", "human_required_roles", "approval_binding",
-                "review_binding", "pending_review_decision", "review_decision_intent", "pending_approval",
-            ))):
+            or any(task.get(k) for k in FAILED_EVIDENCE_HOLD_FIELDS)):
         return None
     handoff = {k: task.get(k) for k in (
         "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
@@ -209,6 +216,44 @@ def pending_acceptance_review(task: Mapping[str, Any]) -> Mapping[str, Any] | No
     except ValueError:
         return None
     return request
+
+
+def declined_failed_evidence_snapshot(task: Mapping[str, Any]) -> dict[str, str] | None:
+    """Bind an explicit Supervisor engineering continuation to a declined ruling."""
+    if task.get("status") != "in_progress":
+        return None
+    request = task.get("acceptance_review_request")
+    if not is_failed_evidence_request(request) or request.get("state") != "declined":
+        return None
+    snapshot = review_request_snapshot(task, request)
+    if snapshot is None or any(request.get(key) != value for key, value in snapshot.items()):
+        return None
+    if any(
+        not isinstance(request.get(key), str) or not request[key].strip() or request[key] != request[key].strip()
+        for key in ("request_id", "requested_at", "resolved_at", "resolved_by")
+    ):
+        return None
+    if any(
+        not isinstance(request.get(key), str) or not request[key].strip()
+        for key in ("reason", "evidence_ref", "resolution")
+    ):
+        return None
+    requested_by = request.get("requested_by")
+    if not isinstance(requested_by, str) or requested_by not in {snapshot["owner"], snapshot["reviewer"], "Supervisor"}:
+        return None
+    if request["resolved_by"] != snapshot["reviewer"]:
+        return None
+    requested_at = _parse_aware_timestamp(request["requested_at"])
+    resolved_at = _parse_aware_timestamp(request["resolved_at"])
+    if requested_at is None or resolved_at is None or resolved_at < requested_at:
+        return None
+    return {
+        **snapshot,
+        "request_id": request["request_id"],
+        "state": "declined",
+        "resolved_by": request["resolved_by"],
+        "resolved_at": request["resolved_at"],
+    }
 
 
 def _candidate_review_authority(task: Mapping[str, Any]) -> str | None:
@@ -483,7 +528,7 @@ def resolve_dispatch_target(
     policy: ReadyDispatchPolicy,
 ) -> DispatchDecision | None:
     record = _task(task)
-    if record.raw.get("non_dispatchable") or record.raw.get("dispatch_hold_reason"):
+    if any(record.raw.get(k) for k in TASK_DISPATCH_HOLD_FIELDS):
         return None
     request = record.raw.get("acceptance_review_request")
     if record.status == "acceptance" or is_failed_evidence_request(request):
@@ -534,6 +579,8 @@ def ready_dispatch_signature(
         "status": record.status,
         "task_id": record.id,
     }
+    if record.raw.get("candidate_generation") is not None:
+        payload["candidate_generation"] = record.raw.get("candidate_generation")
     if "acceptance_review_request" in record.raw:
         payload.update({key: record.raw.get(key) for key in (
             "acceptance_review_request", "candidate_generation", "reviewed_sha", "merge_sha"
@@ -586,6 +633,11 @@ def material_task_fingerprint(
         payload["acceptance_review_request"] = raw["acceptance_review_request"]
         if is_failed_evidence_request(raw["acceptance_review_request"]):
             payload.update({k: raw.get(k) for k in ("candidate_review_handoff", "ci_run_url", "pr_url")})
+    if "acceptance_review_history" in raw:
+        payload["acceptance_review_history"] = raw["acceptance_review_history"]
+    for hold_key in ("human_hold", "manual_hold", "operator_hold", "operator_pause"):
+        if raw.get(hold_key):
+            payload[hold_key] = raw.get(hold_key)
     encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 

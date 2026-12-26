@@ -113,6 +113,9 @@ class TaskBoardCommandExecutor:
             for key in ("candidate_sha", "candidate_generation"):
                 if str(task.get(key) or "") != os.environ.get(f"ORCH_DISPATCH_{key.upper()}", ""):
                     raise SystemExit("Review candidate changed; discard stale attempt")
+        elif role == "owner" and "ORCH_DISPATCH_CANDIDATE_GENERATION" in os.environ:
+            if str(task.get("candidate_generation") or "") != os.environ.get("ORCH_DISPATCH_CANDIDATE_GENERATION", ""):
+                raise SystemExit("Engineering generation changed; discard stale attempt")
 
     @staticmethod
     def _record_worker_outcome(state: dict[str, Any], command: str, args: list[str]) -> None:
@@ -208,6 +211,14 @@ def run_task_board_command(
         return TaskBoardCommandResult(2, stderr=f"Status command module not found at {script}")
 
     command_env = {str(key): str(value) for key, value in (environ or {}).items()}
+    for path_key, env_key in (
+        ("state_file", "ORCH_STATE_FILE"),
+        ("approval_queue", "ORCH_APPROVAL_QUEUE_FILE"),
+    ):
+        if env_key in command_env:
+            continue
+        raw_path = paths.get(path_key)
+        command_env[env_key] = str(Path(str(raw_path)).expanduser().resolve()) if raw_path else ""
     try:
         module = _load_task_board_module(status_root, script)
         with _temporary_environ(command_env):

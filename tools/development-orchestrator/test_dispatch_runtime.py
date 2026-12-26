@@ -299,6 +299,194 @@ class FailedEvidenceDispatchTests(FailedEvidenceDispatchBoard, unittest.TestCase
         self.request(reject=True)
 
 
+class FailedEvidenceContinuationRuntimeTests(FailedEvidenceDispatchBoard, unittest.TestCase):
+    def _declined_snapshot(self):
+        from control_plane.domain.dispatch_policy import declined_failed_evidence_snapshot
+
+        snap = declined_failed_evidence_snapshot(self.task())
+        self.assertIsNotNone(snap)
+        return snap
+
+    def _continue_env(self, snap, **overrides):
+        env = {
+            "TASK_EXPECTED_OWNER": "Codex",
+            "TASK_EXPECTED_REVIEWER": "Codex2",
+            "TASK_HANDOFF_FROM": "Codex2",
+            "TASK_HANDOFF_TO": "Codex",
+            "ACCEPTANCE_REVIEW_SNAPSHOT_JSON": json.dumps(snap),
+        }
+        env.update(overrides)
+        return env
+
+    def test_no_handoff_never_dispatches_and_explicit_continuation_dispatches_once_through_lifecycle(self):
+        # Match UX5-PROFILE-DEV-14: in_progress (no blocker), declined failed_evidence, Supervisor note.
+        self.request(actor="Supervisor")
+        ev_env = self.dispatch_env("r1")
+        req_id = self.task()["acceptance_review_request"]["request_id"]
+        self.call(
+            "decline-acceptance-review",
+            req_id,
+            "Product defect confirmed; keep failed evidence.",
+            actor="Codex2",
+            ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot),
+            **ev_env,
+        )
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        self.call("note", "Supervisor revised plan; keep PR and candidate.", actor="Supervisor")
+        self.assertEqual(self.task()["status"], "in_progress")
+        events_after_decline = list(self.events())
+
+        # 1. No explicit handoff: 3 consecutive ticks + replay + restart -> 0 dispatches.
+        for _ in range(3):
+            self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+            self.restart()
+            self.assertFalse(self.dispatch())
+            self.assertEqual(self.events(), events_after_decline)
+        self.assertEqual(self.deliver.call_count, 1)
+
+        # Unbound reassign fails and still produces 0 dispatches.
+        self.call("reassign", "Codex", "Codex2", "Unbound", actor="Supervisor", reject=True)
+        self.assertFalse(self.dispatch())
+        self.assertEqual(self.events(), events_after_decline)
+
+        snap = self._declined_snapshot()
+        old_gen = self.task()["candidate_generation"]
+
+        # 2. Runtime dispatch_pauses, pending approval, and active leases reject continuation.
+        self.state["dispatch_pauses"] = [{"task_id": "TOOL", "kind": "manual"}]
+        supervisor.save_runtime_state(self.config, self.state)
+        self.call("reassign", "Codex", "Codex2", "Blocked by pause", actor="Supervisor",
+                  reject=True, **self._continue_env(snap))
+        self.assertFalse(self.dispatch())
+        self.state["dispatch_pauses"] = []
+
+        approvals = Path(self.config["paths"]["approval_queue"])
+        approvals.write_text(json.dumps({"pending": [{"task_id": "TOOL", "status": "pending"}]}))
+        supervisor.save_runtime_state(self.config, self.state)
+        self.call("reassign", "Codex", "Codex2", "Blocked by approval", actor="Supervisor",
+                  reject=True, **self._continue_env(snap))
+        self.assertFalse(self.dispatch())
+        approvals.write_text("{}")
+
+        for lease_status in ("running", "retry_backoff", "suspended_approval"):
+            with self.subTest(lease_status=lease_status):
+                self.state["workers"]["lease"] = {"run_id": "lease", "task_id": "TOOL", "agent_id": "codex", "status": lease_status}
+                supervisor.save_runtime_state(self.config, self.state)
+                self.call("reassign", "Codex", "Codex2", "Blocked by lease", actor="Supervisor",
+                          reject=True, **self._continue_env(snap))
+                self.assertFalse(self.dispatch())
+        self.state["workers"].pop("lease", None)
+        supervisor.save_runtime_state(self.config, self.state)
+
+        # 3. Explicit Supervisor continuation -> unique queue event and single owner lease.
+        self.call("reassign", "Codex", "Codex2", "Explicit continuation on codex/tool",
+                  actor="Supervisor", **self._continue_env(snap))
+        new_gen = self.task()["candidate_generation"]
+        self.assertNotEqual(new_gen, old_gen)
+        self.assertTrue(self.dispatch())
+        self.assertEqual(len(self.events()), len(events_after_decline) + 1)
+        cont_event = self.events()[-1]
+        self.assertEqual((cont_event["target_agent"], cont_event["reason"]), ("codex", "owned_in_progress_dispatch"))
+
+        # Replay/restart/reconcile/reassign replay do not enqueue again.
+        for _ in range(2):
+            self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+            self.restart()
+            self.assertFalse(self.dispatch())
+            self.assertEqual(len(self.events()), len(events_after_decline) + 1)
+        self.call("reassign", "Codex", "Codex2", "Replay continuation",
+                  actor="Supervisor", reject=True, **self._continue_env(snap))
+
+        self.deliver.return_value.run_id = "r2"
+        self.assertTrue(self.process())
+        self.assertEqual(self.deliver.call_count, 2)
+        owner_meta = self.deliver.call_args.args[0].metadata
+        self.assertEqual(owner_meta["dispatch_role"], "owner")
+        self.assertEqual(owner_meta["dispatch_candidate_generation"], new_gen)
+        owner_env = {}
+        apply_worker_unit_env(owner_env, self.config, "r2", owner_meta)
+
+        # Active lease r2 prevents duplicate delivery across restart and reconcile replay.
+        self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+        self.restart()
+        self.assertFalse(self.dispatch())
+        self.assertFalse(self.process())
+        self.assertEqual(self.deliver.call_count, 2)
+
+        # 4. Stale attempts are fenced; r2 submits sha_2 and completes normal dev lifecycle.
+        stale_owner_env = {**owner_env, "ORCH_RUN_ID": "stale-owner", "ORCH_DISPATCH_CANDIDATE_GENERATION": old_gen}
+        self.call("progress", "Stale write", actor="Codex", reject=True, **stale_owner_env)
+        self.git("commit", "--allow-empty", "-m", "Tool repair", "-m", "LLM-Agent: Codex")
+        sha2 = self.git("rev-parse", "HEAD")
+        self.call("handoff", "Codex2", "New candidate for review", actor="Codex",
+                  CANDIDATE_SHA=sha2, CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"], **owner_env)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        history = self.task()["acceptance_review_history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["request_id"], req_id)
+        self.assertEqual(history[0]["candidate_sha"], self.sha)
+        self.assertEqual(history[0]["candidate_branch"], "codex/tool")
+        self.assertEqual(history[0]["ci_run_url"], self.ci["CI_RUN_URL"])
+
+        reviewer_env = self.dispatch_env("r3", evidence=False)
+        self.call("approve", "Old sha rejected", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **reviewer_env)
+        self.call("approve", "Fresh sha2 approved", actor="Codex2", REVIEWED_SHA=sha2, **reviewer_env)
+        self.assertEqual(self.task()["status"], "integrating")
+        self.call("reconcile-candidate", actor="Supervisor", **{
+            **self.ci, "CANDIDATE_HEAD_SHA": sha2, "CANDIDATE_CI_STATUS": "success", "MERGE_SHA": sha2,
+        })
+        self.assertEqual(self.task()["status"], "acceptance")
+        self.assertEqual(self.task()["reviewed_sha"], sha2)
+        self.assertEqual(self.task()["acceptance_review_history"], history)
+
+    def test_second_failed_evidence_cycle_appends_history_after_continuation(self):
+        self.request(actor="Supervisor")
+        ev1 = self.dispatch_env("r1")
+        req1 = self.task()["acceptance_review_request"]["request_id"]
+        self.call("decline-acceptance-review", req1, "First findings", actor="Codex2",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), **ev1)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        snap1 = self._declined_snapshot()
+        self.call("reassign", "Codex", "Codex2", "First continuation",
+                  actor="Supervisor", **self._continue_env(snap1))
+
+        owner_env = self.dispatch_env("r2", evidence=False)
+        self.git("commit", "--allow-empty", "-m", "Second attempt", "-m", "LLM-Agent: Codex")
+        sha2 = self.git("rev-parse", "HEAD")
+        self.call("handoff", "Codex2", "Second failed candidate", actor="Codex",
+                  CANDIDATE_SHA=sha2, CANDIDATE_BRANCH="codex/tool", PR_URL=self.ci["PR_URL"], **owner_env)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        ci2 = {**self.ci, "CANDIDATE_HEAD_SHA": sha2, "CI_RUN_URL": "https://github.com/example/project/actions/runs/99/job/100"}
+        self.call("reconcile-candidate", actor="Supervisor", **ci2)
+        t2 = self.task()
+        snap2_req = {
+            "task_id": "TOOL", "kind": "failed_evidence", "product_sha": self.product,
+            **{k: t2[k] for k in ("owner", "reviewer", "candidate_sha", "candidate_generation",
+                                  "candidate_branch", "ci_status", "ci_sha", "ci_run_url",
+                                  "pr_url", "development_for")},
+        }
+        self.call("request-acceptance-review", "Second failed review", "receipt-99", actor="Supervisor",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snap2_req))
+        # Pending review blocks continuation.
+        self.call("reassign", "Codex", "Codex2", "Blocked while pending", actor="Supervisor",
+                  reject=True, **self._continue_env(snap1))
+
+        ev2 = self.dispatch_env("r3")
+        req2 = self.task()["acceptance_review_request"]["request_id"]
+        self.assertNotEqual(req2, req1)
+        self.call("decline-acceptance-review", req2, "Second findings", actor="Codex2",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(snap2_req), **ev2)
+        self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
+        snap2 = self._declined_snapshot()
+        self.call("reassign", "Codex", "Codex2", "Second continuation",
+                  actor="Supervisor", **self._continue_env(snap2))
+        history = self.task()["acceptance_review_history"]
+        self.assertEqual(len(history), 2)
+        self.assertEqual([h["request_id"] for h in history], [req1, req2])
+        self.assertEqual([h["candidate_sha"] for h in history], [self.sha, sha2])
+        self.assertNotEqual(history[0]["next_candidate_generation"], history[1]["next_candidate_generation"])
+
+
 class ProcessQueueDispatchGuardTests(EvidenceOutputIsolation, unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()

@@ -49,6 +49,103 @@ class FailedEvidencePolicyTests(FailedEvidenceBoard, unittest.TestCase):
         task["acceptance_review_request"]["request_id"] = "another"
         self.assertNotEqual(dispatch_policy.build_dispatch_event(task, decision, {})["key"], first["key"])
 
+    def test_declined_failed_evidence_snapshot_binds_full_ruling_and_fails_closed(self):
+        self.request()
+        task = self.task()
+        request = task["acceptance_review_request"]
+        request.update(
+            state="declined",
+            resolved_by="Codex2",
+            resolved_at="2099-01-01T00:00:00Z",
+            resolution="Product defect confirmed; keep evidence.",
+        )
+        expected = {
+            **{
+                k: request[k]
+                for k in (
+                    "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
+                    "task_id", "kind", "product_sha", "ci_status", "ci_sha", "ci_run_url",
+                    "pr_url", "development_for", "request_id", "state", "resolved_by", "resolved_at",
+                )
+            }
+        }
+        self.assertEqual(dispatch_policy.declined_failed_evidence_snapshot(task), expected)
+
+        for task_change in (
+            {"status": "blocked"},
+            {"status": "review"},
+            {"status": "todo"},
+            {"ci_status": "success"},
+            {"reviewed_sha": self.sha},
+            {"waiting_for": "Codex2"},
+            {"candidate_review_handoff": None},
+            *({k: True} for k in dispatch_policy.FAILED_EVIDENCE_HOLD_FIELDS),
+        ):
+            with self.subTest(task_change=task_change):
+                self.assertIsNone(dispatch_policy.declined_failed_evidence_snapshot({**task, **task_change}))
+
+        for req_change in (
+            {"state": "pending"},
+            {"state": "reopened"},
+            {"request_id": ""},
+            {"request_id": " pad "},
+            {"requested_at": "invalid"},
+            {"requested_at": "2026-12-26T10:00:00"},
+            {"resolved_at": "invalid"},
+            {"resolved_at": "2020-01-01T00:00:00Z"},
+            {"resolved_at": "2026-12-26T10:00:00"},
+            {"resolved_by": "Codex"},
+            {"resolved_by": "Supervisor"},
+            {"resolved_by": " Codex2"},
+            {"requested_by": "Gemini"},
+            {"reason": "   "},
+            {"evidence_ref": ""},
+            {"resolution": ""},
+            {"candidate_generation": "drifted"},
+            {"candidate_sha": self.product},
+            {"product_sha": self.sha},
+        ):
+            with self.subTest(req_change=req_change):
+                drifted = {**task, "acceptance_review_request": {**request, **req_change}}
+                self.assertIsNone(dispatch_policy.declined_failed_evidence_snapshot(drifted))
+
+    def test_manual_holds_block_dispatch_without_blocking_external_gate_prep(self):
+        task = self.task()
+        for key in dispatch_policy.TASK_DISPATCH_HOLD_FIELDS:
+            with self.subTest(key=key):
+                held = {**task, key: True}
+                self.assertIsNone(resolve_dispatch_target(held, {"TOOL": held}, ReadyDispatchPolicy()))
+        prep = {**task, "external_gate": True}
+        decision = resolve_dispatch_target(prep, {"TOOL": prep}, ReadyDispatchPolicy())
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.reason, DispatchReason.OWNED_IN_PROGRESS)
+
+    def test_generation_rotation_and_history_update_signature_and_fingerprint(self):
+        task = self.task()
+        task["candidate_generation"] = "gen-1"
+        task_map = {"TOOL": task}
+        sig1 = dispatch_policy.ready_dispatch_signature(task, DispatchReason.OWNED_IN_PROGRESS, task_map)
+        fp1 = dispatch_policy.material_task_fingerprint(task, task_map)
+        rotated = {**task, "candidate_generation": "gen-2"}
+        self.assertNotEqual(
+            dispatch_policy.ready_dispatch_signature(rotated, DispatchReason.OWNED_IN_PROGRESS, {"TOOL": rotated}),
+            sig1,
+        )
+        self.assertNotEqual(
+            dispatch_policy.material_task_fingerprint(rotated, {"TOOL": rotated}),
+            fp1,
+        )
+        with_history = {**task, "acceptance_review_history": [{"request_id": "r1"}]}
+        self.assertNotEqual(
+            dispatch_policy.material_task_fingerprint(with_history, {"TOOL": with_history}),
+            fp1,
+        )
+        with_hold = {**task, "manual_hold": True}
+        self.assertNotEqual(
+            dispatch_policy.material_task_fingerprint(with_hold, {"TOOL": with_hold}),
+            fp1,
+        )
+
 
 class CandidateDispatchPolicyTest(unittest.TestCase):
     def setUp(self) -> None:
