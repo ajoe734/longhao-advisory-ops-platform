@@ -396,7 +396,7 @@ class Subscriptions:
         m02 = self.world.service("M02", "service")
         now = utc_now()
         payment = self._payment(record, contract, decision)
-        active = self._active_ids(record, contract, entitlements)
+        period, active = self._period_and_active_ids(record, contract, entitlements)
         entitlement_state = self._entitlement_state(app, contract, entitlements, active)
         resign = contract is None and m02.signature_returned(tenant, application_id)
         signing = m02.signature_state(tenant, application_id, now=now)
@@ -404,8 +404,12 @@ class Subscriptions:
         plan = PLANS[record.plan_id]
         can_display = customer is None or self._permits(tenant, plan, "customer_display")
         package = self.package(tenant, plan, record.package_version_id) if can_display else None
-        sync = self._period_sync(record, active)
+        sync = self._period_sync(record, period)
         receipt = sync.get("receipt")
+        if period and not active:
+            # The customer can still inspect this period's redacted proof. A withdrawn
+            # activation permission must not show availability or offer recovery.
+            sync = {}
         if entitlement_state in {"revoked", "expired", "closed"}:
             # Keep the stopped event reference for staff, never its historical availability.
             sync = self.sync.get((tenant, application_id), {})
@@ -637,18 +641,24 @@ class Subscriptions:
         return self._read("M02", query)
 
     def _active_ids(self, record: Selection, contract, entitlements) -> tuple[str, ...]:
+        return self._period_and_active_ids(record, contract, entitlements)[1]
+
+    def _period_and_active_ids(self, record: Selection, contract, entitlements) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Identify the paid, current rights separately from permission to activate them."""
         now = utc_now()
         if (not contract or contract.status != "effective" or contract.termination_due(now)
-                or not self._permits(record.tenant_id, PLANS[record.plan_id], "service_activation")
                 or not self.world.service("M02", "service")._gates_satisfied(record.tenant_id, record.application_id, now)):
-            return ()
+            return (), ()
         m02 = self.world.service("M02", "service")
         met = self._read("M02", lambda state: {
             row.id: m02.payment_ref(state, contract, state.contract_services[(record.tenant_id, row.contract_service_id)])
             for row in entitlements})
-        active = tuple(sorted(row.id for row in entitlements if row.status == "active" and met[row.id] is not None
+        period = tuple(sorted(row.id for row in entitlements if row.status == "active" and met[row.id] is not None
                               and row.payment_condition_ref == met[row.id] and row.valid_from <= now < row.valid_until))
-        return active if len(active) == len(record.selections) else ()
+        if len(period) != len(record.selections):
+            return (), ()
+        allowed = self._permits(record.tenant_id, PLANS[record.plan_id], "service_activation")
+        return period, period if allowed else ()
 
     @staticmethod
     def _matches_receipt(record: Selection, receipt: dict | None, active: tuple[str, ...], portfolios: tuple[str, ...]) -> bool:

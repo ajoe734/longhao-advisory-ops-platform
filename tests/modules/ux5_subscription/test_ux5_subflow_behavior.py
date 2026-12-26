@@ -2879,6 +2879,13 @@ def test_review_r1_renewal_requires_a_receipt_for_the_new_entitlements(harness, 
     assert current["waiting_on"] is None and len(h.submissions_for(app)) == 2
     history = h.service("M02", "subscriptions").activations
     assert history[h.world.tenant_id, app, tuple(old["entitlement_ids"])]["receipt"] == old
+    h.authority.approvals.clear()
+    hidden = h.call("member-a", "GET", path).body
+    assert hidden["entitlement"]["active_ids"] == [] and hidden["portfolios"] == []
+    assert hidden["legendflow"] == {
+        "state": "pending", "receipt": {**current["legendflow"]["receipt"], "portfolio_refs": []},
+    }
+    assert history[h.world.tenant_id, app, tuple(active)]["receipt"]["portfolio_refs"] == ["model-a"]
 
 
 def test_review_r2_member_cannot_choose_company_terms(harness):
