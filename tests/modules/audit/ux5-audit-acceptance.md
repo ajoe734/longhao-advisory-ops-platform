@@ -1,6 +1,44 @@
-# UX5-AUDIT｜UX4-AUDIT → UX5-AUDIT 差異表、G1–G12 關閉與驗收對照
+# UX5-AUDIT｜UX4-AUDIT 差異、PR #603 退修與驗收證據
 
 接回 [UX5-AUDIT 工作包](../../../project/ux-v5-workpackets/UX5-AUDIT.md)，設計基準 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/`（`UC_20.txt`、`S20_1.txt`、`S20_2.txt`、`S20_3.txt`）。對照基準為已合併的 `UX4-AUDIT`（`#62`）與 `UX5-AUDIT-DEV` 至 `DEV-21`（含 [ux5-subflow-behavior.md](ux5-subflow-behavior.md) 列出的 G1–G12 產品缺口）。
+
+## 0. 2026-12-26 Claude2 退修追蹤
+
+PR #603，分支 `codex2/ux5-audit`。共同基底 `bbf3943ec4b0f4f7c337aa195a81c73bf6b945a2`，退修版本 `ed105c613176fc134ce7f1887775d907b1ec79bc`。本輪程式檢查點 `c2f29dfc8813f11438ef1613801761446d18ca64`。以 `git diff --name-only ed105c6..c2f29dfc` 查產品、測試、契約及產生檔。後續文件提交與遠端 HEAD 記於同卡 progress。本節優先於下方歷史結論。除已列本機結果，仍待獨審、同版 CI 與合併後驗收。
+
+下表的 API 位於 `apps/api/src/modules/audit/`，前端位於 `apps/admin/src/features/audit/`。所有重現使用合成身分、記憶體儲存與本地來源，HTTP 走正式 router、command bus 及 handler。Node 使用 jsdom 與合成 HTTP 回應。失敗重現的 pytest／Node 退出碼為 1，通過為 0。舊版重現指在原產品提交加上同名回歸案例，未重置工作樹。
+
+| 退修編號及畫面 | 觸發與修正位置 | 前後結果及尚缺證據 |
+|---|---|---|
+| 1 C1–3、E01 | `service._remediate/_review`、兩種 repository 的 `has_assets`、Plan、Workbench | 8c5562df 隨機 UUID 回 200，f0c19e64 `operating_proof_bound` 通過。只接受本租戶 internal 資產。可提交待補說明，結案必須有根因、措施、期間、附件、計畫樣本，退回必須列缺項。PG 他租戶實存資產案例待驗。 |
+| 2 B-E02 | `access_request.decide` 排除申請人、主查與複查者 | ed105c6 受益複查者可自批，b40323d4 拒絕且零業務變更，獨立主管可核准。 |
+| 3 A3–4、B-E02 | SyntheticM14AuditSource、`evidence.capture`、`population.verify_population`、調閱狀態 | 9b4e40e0 受限事件被當一般缺口，7c36b999 可用可見清單取樣。070b458c 與 4448ce1e 分別阻擋，鎖樣後可申請。db807f8d 測到取樣後授權擴大母體，保留原版並透過變更版重新核定、調閱、取樣、封存。真實來源仍需提供完整性聲明。 |
+| 4 B-E02 | `http.workspace`、`service.workspace`、Workbench 主管待辦 | 原畫面按鈕不存在，8c5562df 操作測試通過。只提供同租戶非受益主管待核項，不開放完整 GET plan。**缺** `apps/admin/src/shell/workbench.tsx:79` 的法遵主管入口，已請 Supervisor 協調寫入範圍。 |
+| 5 B3、B-E01 | `_workpaper/_respond_workpaper`、Workspace、Plan、Workbench | 8c5562df 補缺失負責人表單。686c9b58 未建缺失前指定原件責任人回 422，c0ac2cca `request_original_before` 通過，僅提供缺件種類及回覆所需識別碼。 |
+| 6 C4 | `_finding`、Plan、`AuditFindingRequest` | 1c55dfab 跨計畫關聯失敗，158eddcc `gap_g9` 通過。來源需有計畫權限且已結案，同計畫報告移入歷史並恢復改善流程。 |
+| 7 C4 | `_report/_delivery`、Plan、`AuditReportRequest` 與 `record_audit_report_delivery` | 8f424bce 無期中報告，c0ac2cca 無送收件路徑，ca8e2371 `governance_interim` 通過。期中報告不關案，原期限落在統計期間才計入，預設核定計畫期間，起含迄不含。董事會與申報各依原報告雜湊登錄送件及收件附件。僅留存實際結果，未對外發送或取得真實回執。 |
+| 8 A1–2、E02 | Plan 的 ScopeEditor、PlanningFields，`_approve` | 8f424bce 無可編輯主體，18828c6b 資料不全可核准。1c55dfab 與 075603ab 通過修正及核定回歸。草案保留舊契約，核准須具法人、方法、資源、排程、排除理由。**需修改** 超出範圍的 `tests/e2e/ux5_uat/audit.mjs:174–185` 建立操作和送件斷言。 |
+| 9 A-E02 | `http.amend`、`_create`、PG 來源鎖 | ed105c6 回 412，b40323d4 由 bus 先重播原 201，異鍵過期仍 412。 |
+| 10 A-E01 | `_record_population_gap`、PopulationBasisPanel | 9b4e40e0 六組政策誤記缺口，070b458c 全拒絕，db807f8d 核對缺漏主體與結果。 |
+| 11 S20.2 | Plan 徽章與核定表單 | 退回仍顯示齊備，8c5562df 修正。8179989a 另要求封存與樣本底稿覆蓋。 |
+| 12 B3 | `workpaper_response.add` | ed105c6 回覆摘要未綁缺口，b40323d4 核對完整底稿除歷次回覆以外的雜湊通過。 |
+| 13 A、B、C 的 PG16 | `Transaction.advance`、`test_ux5_persistence_recovery.py` | 原 create/revise 累加不可變主體。1c55dfab 改核定才投影，c2f29dfc 沿用相符舊列並阻擋殘留主體。無 migration，未清除既有資料。退回、修訂、缺口、調閱、變更、再發已補 hosted 案例，仍需 PG16。 |
+| operational_acceptance_sha | 尚無 merge SHA | 缺 |
+| ux_v5_acceptance_report | 1440×900 繁中實機、權限與未知結果恢復原件 | 缺。VM 禁止起服務、瀏覽器及 Compose。 |
+
+### 本輪可重跑命令與實際結果
+
+在根目錄執行，`T=tests/modules/audit`，`export PYTHONPATH=apps/api/src:.`。各批結果有重疊，不加總。抽樣參數、風險門檻、改善期限與申報日程仍為 TBD。
+
+- b40323d4，`python3 -m pytest -q --tb=short $T/test_ux5_subflow_behavior.py $T/test_ux5_workpaper_response.py -k 'beneficiary or gap_g4 or owner_appends or gap_g7'`，舊版 3 fail / 1 pass，修正 4 pass。
+- a620e08d，`python3 -m pytest -q --tb=short $T/test_ux5_finding_extension.py -k 'not postgres_extension_history'`，42 pass，1 deselected。
+- 075603ab，`python3 -m pytest -q --tb=short $T/test_ux5_population_lock.py $T/test_ux5_subflow_behavior.py $T/test_ux5_workpaper_response.py qa/test_ux_v4_audit.py qa/test_ux_v5_audit.py $T/test_ux5_idempotency_headers.py -k 'plan_cannot_be_approved or gap_g or ux5_uc20_ or test_plan_sample_to_report or test_every_plan_command or operating_proof_bound or test_access_beneficiary or test_owner_appends or test_closed_findings_block or test_uc20_c_ or test_negative_idempotent'`，31 pass，114 deselected。
+- ca8e2371，`python3 -m pytest -q --tb=short $T/test_ux5_workpaper_response.py -k 'governance_interim or request_original_before or operating_proof_bound'`，3 pass。db807f8d，`python3 -m pytest -q --tb=short $T/test_ux5_population_lock.py $T/test_ux5_subflow_behavior.py -k 'access_after_first or inadequate_coverage'`，3 pass。
+- 524930e6，`python3 scripts/validate_contracts.py`、`python3 scripts/check_contract_generator_parity.py`、`python3 scripts/validate_docs.py`、`python3 scripts/validate_sql.py`、`python3 -m longhao_platform.main --check` 均 exit 0。289 operations、540 schemas、70 events、523 正向、534 負向、2819 SQL statements。無供應商驗收。
+- c2f29dfc，`python3 -m pytest -q --tb=short $T/test_ux5_persistence_recovery.py $T/test_ux5_finding_extension.py -k 'postgres_projection or return_revise_scope or restart_and_transactions'`，2 pass、2 hosted skip、43 deselected。未執行實庫遷移。
+- 8179989a，`node --test --test-concurrency=2 apps/admin/tests/audit-ux5.test.mjs $T/*.test.mjs tests/e2e/ux5_uat/audit-reload-races.test.mjs`，277 pass，0 skip。`npm run build --prefix apps/admin` exit 0，Vite 大檔警告。
+
+### 歷史交接資料
 
 ## Codex2 接手 PR #603（2026-12-26）
 
@@ -34,18 +72,18 @@
 
 ## 1. UX4-AUDIT → UX5-AUDIT 差異表
 
-「UX4／DEV-21 前狀」為本卡補差前的狀態；「UX5 現況」為本候選（`TEST_SHA=7599a59eb507a14116130a54194ceac97f361519`）。
+「UX4／DEV-21 前狀」為本卡補差前的狀態；「UX5 現況」已依退修重新標記，末兩欄沿用歷史證據（`TEST_SHA=7599a59eb507a14116130a54194ceac97f361519`）。
 
 ### 1.1 UC-20-A｜核定計畫、完整母體與獨立抽樣（S20.1）
 
 | 項目 | UX4／DEV-21 前狀 | UX5 現況 | 差異與補齊實作位置 | 對應測試／證據 |
 | --- | --- | --- | --- | --- |
-| 步驟 1 依風險及控制範圍擬計畫 | 需修改（G1） | 已符合 | `api/build_contracts.py` / `api/openapi.yaml` `AuditPlanScope.aggregate_type` 擴充支援 `research_report`、`publication_batch`、`member_portfolio`、`customer_profile`、`subscription_contract`、`aml_case`、`access_role`、`compliance_rule` 等實際流程 | `qa/test_ux_v5_audit.py::test_ux5_uc20_a_full_lifecycle_g1_to_g4_and_g12`；`test_ux5_subflow_behavior.py::test_gap_g1_*` |
-| 步驟 2 核決機關核定適用年度計畫與資源（可退回修正） | 需修改（G2a） | 已符合 | `POST /plans/{id}/approval` 支援 `decision=return`（保留 `approval_returns`），新增 `PATCH /plans/{id}`（`revise_audit_plan`）由主辦修正草案並重算 `scope_sha256` | `test_ux5_uc20_a_full_lifecycle_g1_to_g4_and_g12`；`test_gap_g2a_*` |
-| 步驟 3 讀取含成功與失敗的完整母體 | 缺（G12、G2b） | 已符合 | `apps/api/src/longhao_platform/synthetic_projections.py` 新增 `SyntheticM14AuditSource.audit_population_manifest`；新增 `GET /plans/{id}/population`（`AuditPopulationBasis`）公開完整母體、鎖樣依據與缺口歷程 | `test_ux5_uc20_a_g12_unmodified_assembly_declares_population`；`test_gap_g12_*`；`test_gap_g2b_*` |
-| 步驟 4 鎖定抽樣依據與樣本 | 需修改（G2b） | 已符合 | 保留 `population.py` 確定性 `sha256-rank-v1` 鎖樣邏輯，`AuditPlanDetail` 維持精簡並由 `GET /plans/{id}/population` 提供鎖定依據與 `population_gaps` | `test_ux5_population_lock.py`；`tests/e2e/ux5_uat/test_audit.py`（35 passed） |
-| 例外 `UX5-UC-20-A-E01` 母體只含已完成案件 | 需修改（G3） | 已符合 | `verify_population` 之 `409 AUDIT_POPULATION_OUTCOME_GAP` 明確列出缺少結果類型；新增 `POST /plans/{id}/population-gaps`（`record_audit_population_gap`）留存最初缺口於 `population_gaps` 並在補齊鎖樣後持續可查 | `test_uc20_a_e01_*`；`test_gap_g3_*`；`test_ux5_uc20_a_full_lifecycle_g1_to_g4_and_g12` |
-| 例外 `UX5-UC-20-A-E02` 計畫變更／緊急專案 | 需修改（G4） | 已符合 | 新增 `POST /plans/{id}/amendments`（`amend_audit_plan`）與 `supersedes_plan_id` / `resource_impact`，建立關聯新草案版本且原完成查核不變；UI `Workbench.tsx` / `Plan.tsx` 建新版本後自動切換至新草案，並對獨立複查者隱藏主查限定按鈕 | `test_uc20_a_e02_*`；`test_gap_g4_*`；`apps/admin/tests/audit-ux5.test.mjs` |
+| 步驟 1 依風險及控制範圍擬計畫 | 需修改（G1） | 需修改（本輪追蹤見 §0） | `api/build_contracts.py` / `api/openapi.yaml` `AuditPlanScope.aggregate_type` 擴充支援 `research_report`、`publication_batch`、`member_portfolio`、`customer_profile`、`subscription_contract`、`aml_case`、`access_role`、`compliance_rule` 等實際流程 | `qa/test_ux_v5_audit.py::test_ux5_uc20_a_full_lifecycle_g1_to_g4_and_g12`；`test_ux5_subflow_behavior.py::test_gap_g1_*` |
+| 步驟 2 核決機關核定適用年度計畫與資源（可退回修正） | 需修改（G2a） | 需修改（本輪追蹤見 §0） | `POST /plans/{id}/approval` 支援 `decision=return`（保留 `approval_returns`），新增 `PATCH /plans/{id}`（`revise_audit_plan`）由主辦修正草案並重算 `scope_sha256` | `test_ux5_uc20_a_full_lifecycle_g1_to_g4_and_g12`；`test_gap_g2a_*` |
+| 步驟 3 讀取含成功與失敗的完整母體 | 缺（G12、G2b） | 需修改（本輪追蹤見 §0） | `apps/api/src/longhao_platform/synthetic_projections.py` 新增 `SyntheticM14AuditSource.audit_population_manifest`；新增 `GET /plans/{id}/population`（`AuditPopulationBasis`）公開完整母體、鎖樣依據與缺口歷程 | `test_ux5_uc20_a_g12_unmodified_assembly_declares_population`；`test_gap_g12_*`；`test_gap_g2b_*` |
+| 步驟 4 鎖定抽樣依據與樣本 | 需修改（G2b） | 需修改（本輪追蹤見 §0） | 保留 `population.py` 確定性 `sha256-rank-v1` 鎖樣邏輯，`AuditPlanDetail` 維持精簡並由 `GET /plans/{id}/population` 提供鎖定依據與 `population_gaps` | `test_ux5_population_lock.py`；`tests/e2e/ux5_uat/test_audit.py`（35 passed） |
+| 例外 `UX5-UC-20-A-E01` 母體只含已完成案件 | 需修改（G3） | 需修改（本輪追蹤見 §0） | `verify_population` 之 `409 AUDIT_POPULATION_OUTCOME_GAP` 明確列出缺少結果類型；新增 `POST /plans/{id}/population-gaps`（`record_audit_population_gap`）留存最初缺口於 `population_gaps` 並在補齊鎖樣後持續可查 | `test_uc20_a_e01_*`；`test_gap_g3_*`；`test_ux5_uc20_a_full_lifecycle_g1_to_g4_and_g12` |
+| 例外 `UX5-UC-20-A-E02` 計畫變更／緊急專案 | 需修改（G4） | 需修改（本輪追蹤見 §0） | 新增 `POST /plans/{id}/amendments`（`amend_audit_plan`）與 `supersedes_plan_id` / `resource_impact`，建立關聯新草案版本且原完成查核不變；UI `Workbench.tsx` / `Plan.tsx` 建新版本後自動切換至新草案，並對獨立複查者隱藏主查限定按鈕 | `test_uc20_a_e02_*`；`test_gap_g4_*`；`apps/admin/tests/audit-ux5.test.mjs` |
 
 ### 1.2 UC-20-B｜原證據取用、缺口與查核結論（S20.2）
 
@@ -53,33 +91,33 @@
 | --- | --- | --- | --- | --- |
 | 步驟 1 開樣本並查看當時文件與事件時間線 | 已符合 | 已符合 | 沿用 `GET /plans/{id}/samples/{sample_id}/evidence` 不可變原件快照與撤權重驗（DEV-8 / DEV-10） | `test_ux5_snapshot_access.py`；`test_uc20_b_n01_*` |
 | 步驟 2 檢查必要控制是否在行為之前成立 | 缺（G5b） | 已符合 | `AuditWorkpaperRequest` 新增 `control_precedence_verified` 與 `limitations`，記錄後補或時序缺口 | `test_gap_g5b_*`；`test_ux5_uc20_b_evidence_responses_limitations_and_restricted_access` |
-| 步驟 3 責任單位依缺口提供原紀錄或明示不存在 | 缺（G5a） | 已符合 | 復原並整合 `workpaper_response.py`、`GET/POST /plans/{id}/workpapers/{workpaper_id}/responses`、`WorkpaperResponses.tsx`；僅附加說明與 `evidence_status`，不改原事件時間、快照或底稿結論 | `test_ux5_workpaper_response.py`；`ux5-workpaper-response-ui.test.mjs`；`test_gap_g5a_*`；`test_postgres_http_workpaper_response`（已遷入 `test_ux5_persistence_recovery.py`） |
+| 步驟 3 責任單位依缺口提供原紀錄或明示不存在 | 缺（G5a） | 需修改（本輪追蹤見 §0） | 復原並整合 `workpaper_response.py`、`GET/POST /plans/{id}/workpapers/{workpaper_id}/responses`、`WorkpaperResponses.tsx`；僅附加說明與 `evidence_status`，不改原事件時間、快照或底稿結論 | `test_ux5_workpaper_response.py`；`ux5-workpaper-response-ui.test.mjs`；`test_gap_g5a_*`；`test_postgres_http_workpaper_response`（已遷入 `test_ux5_persistence_recovery.py`） |
 | 步驟 4 形成有證據或明示限制的結論 | 需修改（G5b） | 已符合 | `AuditWorkpaperRequest` 保存 `limitations`；需改善者移交 S20.3，未結案或無底稿時阻擋出具報告 | `test_uc20_b_n01_*`；`test_gap_g5b_*` |
-| 例外 `UX5-UC-20-B-E01` 原研究／簽署／交付證據缺失 | 需修改（G6） | 已符合 | `AuditWorkpaperRequest` 允許 `sample_ids: []` 搭配非空 `missing_evidence`（拒絕兩者皆空 `422`），保留原證據不存在事實 | `test_uc20_b_e01_*`；`test_gap_g6_*` |
-| 例外 `UX5-UC-20-B-E02` 敏感證據尚無調閱授權 | 需修改（G7） | 已符合 | 新增 `access_request.py` 與 `GET/POST /plans/{id}/access-requests`、`POST .../decision`（限定非申請人且非主查的 `compliance_supervisor` 核定，申請中隔離不外洩；本次補上 `plan["state"] != "fieldwork"` 回 `409 AUDIT_STATE_CONFLICT` 狀態防呆） | `test_uc20_b_e02_*`；`test_gap_g7_*`；`test_ux5_uc20_b_evidence_responses_limitations_and_restricted_access`（含封存後／報告後拒核回歸） |
+| 例外 `UX5-UC-20-B-E01` 原研究／簽署／交付證據缺失 | 需修改（G6） | 需修改（本輪追蹤見 §0） | `AuditWorkpaperRequest` 允許 `sample_ids: []` 搭配非空 `missing_evidence`（拒絕兩者皆空 `422`），保留原證據不存在事實 | `test_uc20_b_e01_*`；`test_gap_g6_*` |
+| 例外 `UX5-UC-20-B-E02` 敏感證據尚無調閱授權 | 需修改（G7） | 需修改（本輪追蹤見 §0） | 新增 `access_request.py` 與 `GET/POST /plans/{id}/access-requests`、`POST .../decision`（限定非申請人且非主查的 `compliance_supervisor` 核定，申請中隔離不外洩；本次補上 `plan["state"] != "fieldwork"` 回 `409 AUDIT_STATE_CONFLICT` 狀態防呆） | `test_uc20_b_e02_*`；`test_gap_g7_*`；`test_ux5_uc20_b_evidence_responses_limitations_and_restricted_access`（含封存後／報告後拒核回歸） |
 
 ### 1.3 UC-20-C｜改善提交、獨立複查、展延與再發（S20.3）
 
 | 項目 | UX4／DEV-21 前狀 | UX5 現況 | 差異與補齊實作位置 | 對應測試／證據 |
 | --- | --- | --- | --- | --- |
-| 步驟 1 填根因與可檢驗措施 | 缺（G8） | 已符合 | `AuditRemediationRequest` 新增 `root_cause`、`corrective_actions`、`evidence_asset_ids`、`control_period_start`、`control_period_end`；`Workbench.tsx` `AssignmentPanel` 補齊 `control_period_start`／`control_period_end` 輸入並送出完整結構化欄位 | `test_gap_g8_*`；`apps/admin/tests/audit-ux5.test.mjs` |
-| 步驟 2 提交改善及新控制運作證據（不自關） | 已符合（結構欄位補 G8） | 已符合 | 提交後狀態只轉 `submitted`，責任人／兼任稽核責任人／主查皆不可自行結案 | `test_uc20_c_n01_*`；`test_ux5_uc20_c_*` |
-| 步驟 3 內稽用新樣本獨立驗證，有效才結案 | 需修改（G10a） | 已符合 | `_review` 於 `decision=close` 強制要求最新提交含 `evidence_asset_ids`，否則回 `409 AUDIT_OPERATING_PROOF_REQUIRED` | `test_gap_g10a_*`；`qa/test_ux_v4_audit.py`（已依 G10a 補 `evidence_asset_ids`） |
-| 步驟 4 彙整董事會／適用申報及回執與再發 | 缺（G9、G11） | 已符合 | 新增 `POST /plans/{id}/findings/{finding_id}/recurrence` 與 `related_finding_id` 保留原結案歷史；`AuditBoardReport` 新增 `overdue_count`、`extended_count`、`on_time_closed_count`、`on_time_rate`、`recurrence_count`、`recurrence_rate`、`residual_high_risk_count`（比例採十進位字串、`policy_status: "TBD"`） | `test_gap_g9_*`；`test_gap_g11_*`；`test_ux5_uc20_c_*` |
-| 例外 `UX5-UC-20-C-E01` 措施只是宣導、缺少運作證明 | 缺（G10a、G10b） | 已符合 | 欠缺運作證明擋下結案（`409 AUDIT_OPERATING_PROOF_REQUIRED`）；`AuditFindingReview` 新增 `unmet_conditions` 退回清單且原期限不歸零 | `test_uc20_c_e01_*`；`test_gap_g10a_*`；`test_gap_g10b_*` |
+| 步驟 1 填根因與可檢驗措施 | 缺（G8） | 需修改（本輪追蹤見 §0） | `AuditRemediationRequest` 新增 `root_cause`、`corrective_actions`、`evidence_asset_ids`、`control_period_start`、`control_period_end`；`Workbench.tsx` `AssignmentPanel` 補齊 `control_period_start`／`control_period_end` 輸入並送出完整結構化欄位 | `test_gap_g8_*`；`apps/admin/tests/audit-ux5.test.mjs` |
+| 步驟 2 提交改善及新控制運作證據（不自關） | 已符合（結構欄位補 G8） | 需修改（本輪追蹤見 §0） | 提交後狀態只轉 `submitted`，責任人／兼任稽核責任人／主查皆不可自行結案 | `test_uc20_c_n01_*`；`test_ux5_uc20_c_*` |
+| 步驟 3 內稽用新樣本獨立驗證，有效才結案 | 需修改（G10a） | 需修改（本輪追蹤見 §0） | `_review` 於 `decision=close` 強制要求最新提交含 `evidence_asset_ids`，否則回 `409 AUDIT_OPERATING_PROOF_REQUIRED` | `test_gap_g10a_*`；`qa/test_ux_v4_audit.py`（已依 G10a 補 `evidence_asset_ids`） |
+| 步驟 4 彙整董事會／適用申報及回執與再發 | 缺（G9、G11） | 需修改（本輪追蹤見 §0） | 新增 `POST /plans/{id}/findings/{finding_id}/recurrence` 與 `related_finding_id` 保留原結案歷史；`AuditBoardReport` 新增 `overdue_count`、`extended_count`、`on_time_closed_count`、`on_time_rate`、`recurrence_count`、`recurrence_rate`、`residual_high_risk_count`（比例採十進位字串、`policy_status: "TBD"`） | `test_gap_g9_*`；`test_gap_g11_*`；`test_ux5_uc20_c_*` |
+| 例外 `UX5-UC-20-C-E01` 措施只是宣導、缺少運作證明 | 缺（G10a、G10b） | 需修改（本輪追蹤見 §0） | 欠缺運作證明擋下結案（`409 AUDIT_OPERATING_PROOF_REQUIRED`）；`AuditFindingReview` 新增 `unmet_conditions` 退回清單且原期限不歸零 | `test_uc20_c_e01_*`；`test_gap_g10a_*`；`test_gap_g10b_*` |
 | 例外 `UX5-UC-20-C-E02` 改善逾期需展延 | 已符合（報告指標補 G11） | 已符合 | 沿用 `finding_extension.py`（DEV-18–20）；修復結案後 `original_overdue` 保留曾經逾期紀錄，公開 `AuditPlanDetail.findings` 與報告顯示 `extensions`、`effective_due_on` 及逾期／展延統計 | `test_uc20_c_e02_*`；`test_ux5_finding_extension_http.py`；`test_gap_g11_*` |
 
 ### 1.4 畫面與 UX5-FOUNDATION 共用狀態（S20.1、S20.2、S20.3）
 
 | 畫面／共用層 | UX4／DEV-21 前狀 | UX5 現況 | 實作位置與驗證 |
 | --- | --- | --- | --- |
-| S20.1 專屬狀態：`計畫待核定`、`母體不全`、`樣本已鎖` | 需修改 | 已符合 | `Plan.tsx` 模式分頁與 `audit-badges` 呈現三狀態；`PopulationBasisPanel` 查核母體與缺口；`audit-ux5.test.mjs` 1440×900 驗證 |
-| S20.2 專屬狀態：`證據齊備`、`原證據缺失`、`調閱權限不足` | 需修改 | 已符合 | `Plan.tsx` `AccessRequestsPanel` 與底稿缺失提示呈現三狀態；`WorkpaperResponsesPanel` 獨立讀取責任單位說明 |
-| S20.3 專屬狀態：`待改善／待複查`、`逾期／退回`、`已結案後再發` | 需修改 | 已符合 | `Plan.tsx` `PlanFindingItem` 與 `Workbench.tsx` `AssignmentPanel`（含新控制運作起迄日、根因、措施與附件）呈現三狀態與治理指標 |
-| 共用狀態：載入、空清單、失敗／重試、必填驗證、權限不足、版本衝突、結果未知與恢復、遲到回應隔離 | 已符合／部分 | 已符合 | `forms.tsx` `UnknownCommands`、`CommandAttempts.ts`、`api.ts`（含 `PATCH` 與新端點回執驗證）；`audit-ux5.test.mjs` 與 `tests/modules/audit/*.test.mjs`（259 passed） |
+| S20.1 專屬狀態：`計畫待核定`、`母體不全`、`樣本已鎖` | 需修改 | 需修改（本輪追蹤見 §0） | `Plan.tsx` 模式分頁與 `audit-badges` 呈現三狀態；`PopulationBasisPanel` 查核母體與缺口；`audit-ux5.test.mjs` 1440×900 驗證 |
+| S20.2 專屬狀態：`證據齊備`、`原證據缺失`、`調閱權限不足` | 需修改 | 需修改（本輪追蹤見 §0） | `Plan.tsx` `AccessRequestsPanel` 與底稿缺失提示呈現三狀態；`WorkpaperResponsesPanel` 獨立讀取責任單位說明 |
+| S20.3 專屬狀態：`待改善／待複查`、`逾期／退回`、`已結案後再發` | 需修改 | 需修改（本輪追蹤見 §0） | `Plan.tsx` `PlanFindingItem` 與 `Workbench.tsx` `AssignmentPanel`（含新控制運作起迄日、根因、措施與附件）呈現三狀態與治理指標 |
+| 共用狀態：載入、空清單、失敗／重試、必填驗證、權限不足、版本衝突、結果未知與恢復、遲到回應隔離 | 已符合／部分 | 需修改（本輪追蹤見 §0） | `forms.tsx` `UnknownCommands`、`CommandAttempts.ts`、`api.ts`（含 `PATCH` 與新端點回執驗證）；`audit-ux5.test.mjs` 與 `tests/modules/audit/*.test.mjs`（259 passed） |
 | 1440×900 繁中實機瀏覽器截圖與焦點／返回驗收 | 未執行 | 待執行（環境限制） | 本 VM 禁跑 browser/server；jsdom 1440×900 邏輯與 DOM 驗證已通過，Chrome S20.1 與 Windows Edge 實機驗收待 hosted CI / Windows 補跑 |
 
-## 2. G1–G12 缺口關閉總表（15 案 strict xfail → 0）
+## 2. 歷史 G1–G12 缺口關閉總表（15 案 strict xfail → 0）
 
 | 缺口 | 測試名稱（`test_ux5_subflow_behavior.py`） | 狀態 | 關鍵修正 |
 | --- | --- | --- | --- |
@@ -99,7 +137,7 @@
 | G11 | `test_gap_g11_c_e02_published_plan_and_board_report_expose_extensions_overdue_and_rates` | 已關閉（PASS） | 公開 `findings` 展延資訊與報告十進位字串指標 |
 | G12 | `test_gap_g12_a_n01_composed_m14_declares_the_population` | 已關閉（PASS） | `SyntheticM14AuditSource.audit_population_manifest` |
 
-## 3. §0.7 交付驗收對照表
+## 3. 歷史 §0.7 交付驗收對照表
 
 下列命令皆於 `TEST_SHA=7599a59eb507a14116130a54194ceac97f361519`（同步 `origin/dev@bf405c5ffa9b996b7b4e6fa66f24799bd566fd07` 後的 merge commit）上實跑完成，退出碼全數為 0：
 
