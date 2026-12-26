@@ -2,6 +2,29 @@
 
 接回 [UX5-AUDIT 工作包](../../../project/ux-v5-workpackets/UX5-AUDIT.md)，設計基準 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/`（`UC_20.txt`、`S20_1.txt`、`S20_2.txt`、`S20_3.txt`）。對照基準為已合併的 `UX4-AUDIT`（`#62`）與 `UX5-AUDIT-DEV` 至 `DEV-21`（含 [ux5-subflow-behavior.md](ux5-subflow-behavior.md) 列出的 G1–G12 產品缺口）。
 
+## PR #617 第六次交審，Antigravity2 對 d5180921 的三項退修
+
+共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。修前候選 `d5180921aaee2c8614d0ec83b9b5718f57bdb18a`，重現測試 `471fece2a9bdc72e90fabc016657edd3fcb75e46`。產品與測試至 `eaebc46d82e30bdcc6da4f14b0759412c94346dd`，最後一筆只更新本文件，完整候選由原卡 handoff 記錄。以 `git diff --name-only d5180921..eaebc46d` 列出九個程式、契約與測試檔。§1 的 B-E01、C2–3、C-E01 維持需修改，等待同候選獨審及實機驗收。
+
+| 觸發情境 | 原因、變更與權限邊界 | 重現與修後證據 | 待驗 |
+| --- | --- | --- | --- |
+| P1 缺原件底稿無樣本，改善後無法結案 | `apps/api/src/modules/audit/evidence.py` 的 `_recheck_scope` 與 `_Recheck.matches` 在底稿明載缺件且樣本清單為空時，以已核定的主體類型及 UUID 比對。沒有原動作可比，僅接受原主體於最新提交後至複查時的非讀取事件。沿用租戶、分類、封存排除及授權檢查。 | `test_independent_write_candidates[gap]` 原為 422，修後 200，正式報告 201。原底稿、缺件與封存包不變。提交前、封存原件、本人、跨租戶、無權受限、讀取、他主體均 422，`refused` 比對含版本與缺失的計畫、回執、稽核與 outbox 零變動。 | 此範圍為本次實作選擇，正式抽樣、風險、期限與申報政策仍 TBD。 |
+| P2-1 複查員本人寫入可自證 | `_Recheck.matches` 以驗證主體比對 M14 actor_id，讀寫皆排除本人，UUID 字母大小寫不影響。讀取仍限可識別的他人同動作。 | `[write]` 本人寫入原回 200，修後 422 零變動。他人寫入仍可結案出報告。`apps/admin/src/features/audit/Plan.tsx` 的 SubjectPicker 同步過濾，`api.ts` 提示及 422 白名單同步。 | 合成 M14 帳本，未接正式來源。 |
+| P2-2 已授權的非主管複查員查不到受限新事件 | `api/build_contracts.py`、`api/openapi.yaml` 對既有 GET `/audit/plans/{plan_id}/source-events` 增選填 UUID `recheck_finding_id`。模組 `http.py` → `service.list_sources` 與結案共用 `_review_target`，`evidence.page` 再核計畫授權及相同複查條件，只回同主體受限候選的 AuditScopedSourceList。一般 /events 遮罩、未帶參數的核定截止時間、資料表及事件契約不變。 | `[restricted]` 修前只回核定時舊事件，修後由指派複查員取得新 UUID 並結案。未授權與已結案 409，主查 403，排除本人及他主體。S20.3 獨立按鈕只在核准時呈現，核對查詢與送出 ID。 | 本例用同主體新增的受限寫入。尚待實機及正式來源授權驗收。 |
+| C-E01 僅附件、缺控制期間 | 查詢沿用結案的期間檢查。`AuditRemediationSubmission` 允許省略起迄日，修為缺值回 409，畫面提示退回補正。 | `test_valid_asset_alone_does_not_replace_operating_details` 在 39e06ce2 加 311e5094 測試，原為 KeyError，修後驗證 AUDIT_OPERATING_PROOF_REQUIRED。 | 須由受查單位補正再提交。 |
+| operational_acceptance_sha | 缺 | 待同候選 CI、獨審、合併與營運驗收。 | PG16 重啟重讀及 RLS 走 hosted CI。無 migration 變更。 |
+| ux_v5_acceptance_report | 缺 | 本機 jsdom 為 1440×900 繁中合成 HTTP 回應，Python TestClient 使用正式路由、合成身分及測試帳本。 | VM 禁啟伺服器、瀏覽器與 Compose，待 S20.1–3 實機、權限拒絕及未知結果恢復。舊 ux4_audit 瀏覽器案例送核缺五欄待 Supervisor 協調範圍。 |
+
+### 本輪命令與結果
+
+使用工作樹根目錄、共用 .venv 的 Python 3.12.3、Node v22.23.5，`export PYTHONPATH=.:apps/api/src T=tests/modules/audit`。
+
+- `python -m pytest -q --tb=short $T/test_ux5_workpaper_response.py -k independent_write_candidates` 修前 3 fail，exit 1。3207f2b1 以 `-k 'independent_write_candidates and not restricted'` 2 pass，dd4d5147 以 `-k 'independent_write_candidates and restricted'` 1 pass，皆 exit 0。相同檔案以 `-k valid_asset_alone` 修前 1 fail，exit 1。
+- `node --test --test-name-pattern='S20.3 selects' apps/admin/tests/audit-ux5.test.mjs` 修前 1 pass、3 fail，exit 1，39e06ce2 修後 4 pass，exit 0。該版 `node --test --test-concurrency=2 apps/admin/tests/{audit-ux5,foundation}.test.mjs tests/modules/audit/*.test.mjs tests/e2e/ux5_uat/audit-reload-races.test.mjs` 391 pass、1 hosted Chrome skip。eaebc46d 重跑 `node --test apps/admin/tests/audit-ux5.test.mjs` 16 pass，`npm run build --prefix apps/admin` 通過，Vite 提醒 chunk 超過 500 kB，皆 exit 0。
+
+- 39e06ce2 執行 `python -m pytest -q -rs --tb=short $T/test_ux5_workpaper_response.py $T/test_ux5_audit_migration.py $T/test_ux5_persistence_recovery.py qa/test_ux_v{4,5}_audit.py`，46 pass、4 hosted PG16 skip、2 deprecation warnings，exit 0。含離線遷移及來源修訂後封存原件讀回。補正缺期間後 9b9e6e47 執行 `python -m pytest -q --tb=short $T/test_ux5_workpaper_response.py -k 'valid_asset_alone or independent_write_candidates or test_read_sample or test_recheck_window'`，10 pass、8 deselected、2 deprecation warnings，exit 0。
+- 39e06ce2 的契約版本執行 `for c in validate_contracts check_contract_generator_parity validate_docs validate_sql; do python scripts/$c.py; done` 各 exit 0。295 operations、555 schemas、74 events、537 正向、553 負向、244 驗收案例追溯、14 SQL 檔 2819 statements。後續只補期間缺值處理及測試，契約未再修改。
+
 ## PR #617 第五次交審，修正封存原件測試的讀取事件預期
 
 共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。前候選 `177e7cd3a803732820ba32829c315c8b2c411c11` 的 [CI 51980404972](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51980404972/job/160715321008) 使用合併測試 checkout `c780879270dbab3888f14f37498eeaa0ac10fe91`。PG16 稽核組 80 pass、1 fail、0 skip，exit 1。該次 AUDIT_PG_RECEIPT 的重啟交易與強制 RLS 均通過，不能代替新候選驗證。
@@ -233,8 +256,8 @@ done
 | 步驟 2 檢查必要控制是否在行為之前成立 | 缺（G5b） | 已符合 | `AuditWorkpaperRequest` 新增 `control_precedence_verified` 與 `limitations`，記錄後補或時序缺口 | `test_gap_g5b_*`；`test_ux5_uc20_b_evidence_responses_limitations_and_restricted_access` |
 | 步驟 3 責任單位依缺口提供原紀錄或明示不存在 | 缺（G5a） | 已符合（本機，實機待驗） | 復原並整合 `workpaper_response.py`、`GET/POST /plans/{id}/workpapers/{workpaper_id}/responses`、`WorkpaperResponses.tsx`；僅附加說明與 `evidence_status`，不改原事件時間、快照或底稿結論 | `test_ux5_workpaper_response.py`；`ux5-workpaper-response-ui.test.mjs`；`test_gap_g5a_*`；`test_postgres_http_workpaper_response`（已遷入 `test_ux5_persistence_recovery.py`） |
 | 步驟 4 形成有證據或明示限制的結論 | 需修改（G5b） | 已符合 | `AuditWorkpaperRequest` 保存 `limitations`；需改善者移交 S20.3，未結案時可留存期中報告，阻擋出具最終報告 | `test_uc20_b_n01_*`；`test_gap_g5b_*` |
-| 例外 `UX5-UC-20-B-E01` 原研究／簽署／交付證據缺失 | 需修改（G6） | 已符合（本機，實機待驗） | `AuditWorkpaperRequest` 允許 `sample_ids: []` 搭配非空 `missing_evidence`（拒絕兩者皆空 `422`），保留原證據不存在事實 | `test_uc20_b_e01_*`；`test_gap_g6_*` |
-| 例外 `UX5-UC-20-B-E02` 敏感證據尚無調閱授權 | 需修改（G7） | 已符合（本機，實機待驗） | 新增 `access_request.py` 與 `GET/POST /plans/{id}/access-requests`、`POST .../decision`（限定非申請人且非主查的 `compliance_supervisor` 核定，申請中隔離不外洩；本次補上 `plan["state"] != "fieldwork"` 回 `409 AUDIT_STATE_CONFLICT` 狀態防呆） | `test_uc20_b_e02_*`；`test_gap_g7_*`；`test_ux5_uc20_b_evidence_responses_limitations_and_restricted_access`（含封存後／報告後拒核回歸） |
+| 例外 `UX5-UC-20-B-E01` 原研究／簽署／交付證據缺失 | 需修改（G6） | 需修改（P1） | 無樣本底稿按核定原主體複查，見 `test_independent_write_candidates[gap]`。`AuditWorkpaperRequest` 允許 `sample_ids: []` 搭配非空 `missing_evidence`（拒絕兩者皆空 `422`），保留原證據不存在事實 | `test_uc20_b_e01_*`；`test_gap_g6_*` |
+| 例外 `UX5-UC-20-B-E02` 敏感證據尚無調閱授權 | 需修改（G7） | 已符合（本機，實機待驗） | 新增 `access_request.py` 與 `GET/POST /plans/{id}/access-requests`、`POST .../decision`（限定非申請人且非主查的 `compliance_supervisor` 核定，申請中隔離不外洩；限 fieldwork 或 evidence_ready 核准，已核准者在 S20.3 由指派獨立複查員查詢同主體受限新事件） | `test_uc20_b_e02_*`；`test_gap_g7_*`；`test_ux5_uc20_b_evidence_responses_limitations_and_restricted_access`（另見 test_independent_write_candidates[restricted]） |
 
 ### 1.3 UC-20-C｜改善提交、獨立複查、展延與再發（S20.3）
 
@@ -242,7 +265,7 @@ done
 | --- | --- | --- | --- | --- |
 | 步驟 1 填根因與可檢驗措施 | 缺（G8） | 已符合（本機，實機待驗） | `AuditRemediationRequest` 新增 `root_cause`、`corrective_actions`、`evidence_asset_ids`、`control_period_start`、`control_period_end`；`Workbench.tsx` `AssignmentPanel` 補齊 `control_period_start`／`control_period_end` 輸入並送出完整結構化欄位 | `test_gap_g8_*`；`apps/admin/tests/audit-ux5.test.mjs` |
 | 步驟 2 提交改善及新控制運作證據（不自關） | 已符合（結構欄位補 G8） | 需修改（P1） | 提交檢核實際運作期間，狀態只轉 `submitted`，責任人／兼任稽核責任人／主查皆不可自行結案 | `test_uc20_c_n01_*`；`test_ux5_uc20_c_*` |
-| 步驟 3 內稽用新樣本獨立驗證，有效才結案 | 需修改（G10a） | 需修改（P1、P2） | 核對提交後新事件，讀取控制須他人同動作讀取，寫入控制排除讀取（本輪 test_read_sample、test_recheck_window），`_review` 於 `decision=close` 強制要求最新提交含 `evidence_asset_ids`，否則回 `409 AUDIT_OPERATING_PROOF_REQUIRED` | `test_gap_g10a_*`；`qa/test_ux_v4_audit.py`（已依 G10a 補 `evidence_asset_ids`） |
+| 步驟 3 內稽用新樣本獨立驗證，有效才結案 | 需修改（G10a） | 需修改（P1、P2） | 核對提交後新事件，讀取控制須他人同動作讀取，寫入控制排除讀取，讀寫皆排除複查員本人（test_read_sample、test_recheck_window、test_independent_write_candidates），`_review` 於 `decision=close` 強制要求最新提交含 `evidence_asset_ids`，否則回 `409 AUDIT_OPERATING_PROOF_REQUIRED` | `test_gap_g10a_*`；`qa/test_ux_v4_audit.py`（已依 G10a 補 `evidence_asset_ids`） |
 | 步驟 4 彙整董事會／適用申報及回執與再發 | 缺（G9、G11） | 已符合（本機，實機待驗） | 新增 `POST /plans/{id}/findings/{finding_id}/recurrence` 與 `related_finding_id` 保留原結案歷史；`AuditBoardReport` 新增 `overdue_count`、`extended_count`、`on_time_closed_count`、`on_time_rate`、`recurrence_count`、`recurrence_rate`、`residual_high_risk_count`（比例採十進位字串、`policy_status: "TBD"`） | `test_gap_g9_*`；`test_gap_g11_*`；`test_ux5_uc20_c_*` |
 | 例外 `UX5-UC-20-C-E01` 措施只是宣導、缺少運作證明 | 缺（G10a、G10b） | 需修改（P1、P2） | 欠缺運作證明擋下結案（`409 AUDIT_OPERATING_PROOF_REQUIRED`）；`AuditFindingReview` 新增 `unmet_conditions` 退回清單且原期限不歸零 | `test_uc20_c_e01_*`；`test_gap_g10a_*`；`test_gap_g10b_*` |
 | 例外 `UX5-UC-20-C-E02` 改善逾期需展延 | 已符合（報告指標補 G11） | 已符合 | 沿用 `finding_extension.py`（DEV-18–20）；修復結案後 `original_overdue` 保留曾經逾期紀錄，公開 `AuditPlanDetail.findings` 與報告顯示 `extensions`、`effective_due_on` 及逾期／展延統計 | `test_uc20_c_e02_*`；`test_ux5_finding_extension_http.py`；`test_gap_g11_*` |
