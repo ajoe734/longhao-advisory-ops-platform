@@ -288,3 +288,93 @@ def test_workbench_and_audit_share_one_partial_selection(tmp_path, observations)
     write_json(tmp_path / "audit.json", original)
     with pytest.raises(ValueError, match="mixed browser run"):
         receipt.report(tmp_path, binding, rows, selected, codes)
+
+
+def test_fieldwork_inboxes_lost_response_and_independent_return(tmp_path, monkeypatch):
+    """Run the extra 1440 case against the composed app without opening a socket."""
+    from fastapi.testclient import TestClient
+    from uuid import uuid4
+
+    monkeypatch.chdir(receipt.ROOT)
+    monkeypatch.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
+    monkeypatch.syspath_prepend(str(receipt.ROOT))
+    from qa.test_ux_v4_audit import LEAD, OWNER, PLAN_DETAILS, REVIEWER, get, identity, post
+
+    supervisor = "compliance-supervisor"
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        app = run.build_fixture()
+        world = run.AuditWorld(app, tmp_path)
+        with TestClient(app) as client:
+            scope = deepcopy(world.scope)
+            scope["scopes"][0]["aggregate_id"] = str(uuid4())
+            draft = dict(scope, kind="annual", title="合成缺件", objective="合成稽核",
+                         reviewer_id=identity(client, REVIEWER))
+            store = world.runtime.store
+
+            def submit(path, body, actor, prior, status, *, key=None, replay=False):
+                before = store.outbox()
+                result = post(client, path, body, actor, version=prior, key=key)
+                assert result.status_code == status, result.text
+                if status >= 400 or replay:
+                    assert store.outbox() == before
+                if status < 400:
+                    assert result.headers["etag"] == f'"{(prior or 0) + 1}"'
+                    assert result.headers["idempotency-replayed"] == str(replay).lower()
+                    if not replay:
+                        assert len(store.outbox()) == len(before) + 1
+                return result.json()
+
+            incomplete = submit("/plans", draft, LEAD, None, 201)
+            path = "/plans/" + incomplete["id"]
+            approval = {"note": "合成核定"}
+            assert submit(path + "/approval", approval, REVIEWER, 1, 409)["code"] == "AUDIT_PLAN_DETAILS_REQUIRED"
+            assert get(client, path).json() == incomplete
+            created = submit("/plans", dict(draft, **PLAN_DETAILS), LEAD, None, 201)
+            path = "/plans/" + created["id"]
+            submit(path + "/approval", approval, REVIEWER, 1, 200)
+            requested = submit(path + "/access-requests", {
+                "purpose": "internal_audit", "scope": "restricted_aml", "reason": "核對合成控制",
+            }, LEAD, 2, 201)
+            entry = requested["access_requests"][0]
+            inbox = get(client, "/workspace", supervisor).json()
+            assert inbox["plans"] == [] and inbox["access_inbox"][0]["access_requests"] == [entry]
+            assert get(client, path, supervisor).status_code == 403
+            decision = path + "/access-requests/" + entry["id"] + "/decision"
+            grant = {"decision": "approve", "note": "限本次查核"}
+            submit(decision, grant, REVIEWER, 3, 403)
+            assert get(client, path).json() == requested
+            approved = submit(decision, grant, supervisor, 3, 200)
+            assert approved["access_requests"][0]["decision"]["request_sha256"] == entry["sha256"]
+            paper = {"title": "查核原件", "procedure": "比對原始簽署", "conclusion": "缺原件，無法確認",
+                     "sample_ids": [], "missing_evidence": [{"kind": "signature", "status": "not_found"}],
+                     "requested_owner_id": identity(client, OWNER)}
+            key = str(uuid4())
+            saved = submit(path + "/workpapers", paper, LEAD, 4, 201, key=key)
+            assert get(client, path).json() == saved
+            assert submit(path + "/workpapers", paper, LEAD, 4, 201, key=key, replay=True) == saved
+            workpaper, = saved["workpapers"]
+            item, = get(client, "/workspace", OWNER).json()["evidence_requests"]
+            assert item["response_workpaper_id"] == workpaper["id"]
+            reply = submit(path + "/workpapers/" + workpaper["id"] + "/responses", {
+                "evidence_status": "original_not_found", "explanation": "原件未保存",
+            }, OWNER, 5, 201)
+            assert reply["workpaper_responses"]["responses"][0]["actor_id"] == identity(client, OWNER)
+            assigned = submit(path + "/findings", {
+                "title": "合成簽署缺件", "description": "補充控制證明", "severity": "high",
+                "due_on": scope["period_end"], "workpaper_id": workpaper["id"],
+                "owner_id": identity(client, OWNER), "responsible_unit": "finance",
+            }, LEAD, 6, 201)
+            finding = path + "/findings/" + assigned["findings"][0]["id"]
+            sent = submit(finding + "/remediation", {"summary": "已宣導", "evidence_text": "待補運作證明"},
+                          OWNER, 7, 200)["finding"]
+            current = get(client, path).json()
+            assert current["version"] == 8 and sent["state"] == "submitted"
+            review = {"decision": "return", "submission_sha256": sent["submissions"][0]["sha256"],
+                      "note": "無運作證明", "unmet_conditions": ["補交新控制期間與附件"]}
+            submit(finding + "/review", review, OWNER, 8, 403)
+            assert get(client, path).json() == current
+            returned = submit(finding + "/review", review, REVIEWER, 8, 200)
+            assert get(client, path).json() == returned
+            assert returned["findings"][0]["state"] == "returned"
+            assert returned["findings"][0]["reviews"][0]["actor_id"] == identity(client, REVIEWER)
