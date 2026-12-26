@@ -170,6 +170,25 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await drawerFits(drawer);
     await check(change.page, "S04.3-termination");
     assert.equal(change.posts.length, 0);
+    await drawer.getByLabel("客戶請求收到時間").fill("2026-12-12T10:20");
+    await drawer.getByLabel("契約核定終止生效時間").fill("2026-12-21T14:00");
+    await drawer.getByLabel("原因代碼").fill("customer_request");
+    await drawer.getByLabel("終止通知證據 ID").fill(uid(61));
+    change.page.once("dialog", confirmation => confirmation.accept());
+    const submit = drawer.getByRole("button", { name: "登記終止生效" });
+    await submit.click();
+    await drawer.getByText("結果尚未確認", { exact: false }).waitFor();
+    assert.ok(await submit.isDisabled());
+    assert.equal(change.posts[0].pathname, `/api/v1/contracts/${contractId}/termination`);
+    assert.equal(change.posts[0].body.customer_request_evidence_id, uid(61));
+    await drawer.getByRole("button", { name: "查詢原筆" }).focus();
+    await drawerFits(drawer);
+    await check(change.page, "S04.3-unknown");
+    await change.page.reload();
+    await change.page.getByRole("button", { name: "契約變更、續期與終止", exact: true }).click();
+    await drawer.getByText("結果尚未確認", { exact: false }).waitFor();
+    assert.ok(await drawer.getByRole("button", { name: "接續目前期間" }).isDisabled());
+    assert.equal(change.posts.length, 1);
     assert.deepEqual(failures, []);
   });
 }
