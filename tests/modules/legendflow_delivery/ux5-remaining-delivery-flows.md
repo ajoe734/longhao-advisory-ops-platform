@@ -254,3 +254,7 @@ Claude 退回 PR #635 的 26b6b90c2cc990013dfe13abf8217c5733cf8d38。基準 orig
 - 依 F5 修正版命令重跑四輪，退出 0。順序每輪 8 程序查 7 送 1，併發含重啟每輪 3 程序，第 1、4 輪失去租約查 1 送 1，第 2、3 輪查 2 送 1。每輪原鍵、唯一收據、受理參照、卷身分與重啟結果均通過。
 - $L/test_ux5_{journal_loss,restore_delivery,remaining_delivery_flows,partial_recovery,redrive_preflight}.py -rs 89 過零略過，退出 0。含事件入口、回滾、異鍵、跨租戶與通路、還原和重建。
 - 舊卷 qa/test_ux_v4_delivery.py 2 過，退出 0。remaining-contract.md 可拋棄 PG 測試 4 過，退出 0。git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch 通過。僅有 SQLite 受控切換，無現役 PG migration、UI 或 API 契約變更。
+- $L/test_{contract_worker_http,platform_integration,security_automation,uat,ui_contract,ux5_common_report_access,ux5_delivery_subflow_behavior,ux5_report_eligibility}.py -rs 156 過零略過，退出 0。與上列五檔共覆蓋本模組非 PG 13 檔 245 案。
+- $L/test_ux5_{host_composition,persistent_composition,postgres_recovery,postgres_repository}.py -rs 174 過零略過，退出 0，568.79 秒。隔離 pgserver、正式 schema 及 repository，供應者為合成替身。
+- F1 的 be0c6632db358fc5fb524af12f893aa6d568791a 啟動舊卷四檔 qa/test_ux_v4_delivery.py qa/test_cross_module_runtime.py qa/test_synthetic_world.py tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py，共 40 過、22 個既有 product_gap 預期失敗、零非預期失敗、零略過，退出 0。此組在 F2、F3 開發期間執行，末版另重跑上述 v4 兩案。
+- 退修前 26b6b90c 的 PR 6 項 CI 均成功。新候選需另收同版 CI、Claude 獨審、合併與母卡正式驗收。未重跑實機瀏覽器，畫面沿上節分版證據。真實通路、跨機持久卷、舊件清冊與核准、歷史閱讀政策、G1 至 G9 宿主接線依上表保留。大量受眾的逐筆 SQLite 預留延遲尚未做容量評估。
