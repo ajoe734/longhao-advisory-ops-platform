@@ -56,11 +56,12 @@ const sample = {
   },
   source_sha256: hashC, selection_reason: "合成選樣", captured_by: id(2), captured_at: time, collection_minutes: 5,
 };
+const planning = { legal_entity: "合成法人", sampling_method: "核定抽樣", resources: "查核組", schedule: "分期查核", exclusion_reason: "無排除" };
 const makePlan = (overrides = {}) => ({
   id: id(1), tenant_id: id(4), version: 1, title: "UX5 年度稽核計畫", kind: "annual", state: "draft",
   lead_id: id(2), reviewer_id: id(3), objective: "核對跨流程控制", period_start: "2028-01-01", period_end: "2028-04-01",
   scopes: [{ aggregate_type: "research_report", aggregate_id: id(6) }], scope_sha256: hashA, created_at: time,
-  policy_status: "TBD", allowed_actions: [], approval: null,
+  ...planning, policy_status: "TBD", allowed_actions: [], approval: null,
   samples: [], workpapers: [], findings: [], evidence_pack: null, report: null, ...overrides,
 });
 

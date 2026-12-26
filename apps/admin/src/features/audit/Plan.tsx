@@ -30,6 +30,24 @@ function go(id: string) {
   entry?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
+const planningLabels = {
+  legal_entity: "受查法人", sampling_method: "抽樣方法與依據", resources: "查核人力與資源",
+  schedule: "查核排程", exclusion_reason: "排除理由（無排除項目亦請敘明）",
+} as const;
+const planningKeys = Object.keys(planningLabels) as Array<keyof typeof planningLabels>;
+
+function planningData(form: FormData) {
+  return Object.fromEntries(planningKeys.map((key) => [key, field(form, key)]));
+}
+
+function PlanningFields({ plan }: { plan?: Plan }) {
+  return <fieldset>
+    <legend>送核條件 · 方法與資源完整</legend>
+    {planningKeys.map((key) => <Note key={key} name={key} label={planningLabels[key]} defaultValue={plan?.[key]}
+      max={key === "legal_entity" ? 160 : key === "sampling_method" ? 500 : 2000} />)}
+  </fieldset>;
+}
+
 function readScopes(form: FormData) {
   return Array.from(form.keys()).filter((key) => /^type-\d+$/.test(key)).map((key) => ({
     aggregate_type: field(form, key), aggregate_id: field(form, key.replace("type-", "id-")),
@@ -55,6 +73,7 @@ function PlanScopeFields({ plan, reviewers }: { plan: Plan; reviewers: Directory
     <Choice name="reviewer" label="獨立內稽複查員" defaultValue={plan.reviewer_id}
       options={{ [plan.reviewer_id]: plan.reviewer_id, ...Object.fromEntries(reviewers.map((row) => [row.id, row.label])) }} />
     <ScopeEditor initial={plan.scopes} />
+    <PlanningFields plan={plan} />
   </>;
 }
 
@@ -64,7 +83,7 @@ export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: 
       kind: field(data, "kind"), title: field(data, "title"), objective: field(data, "objective"),
       period_start: field(data, "period_start"), period_end: field(data, "period_end"),
       reviewer_id: field(data, "reviewer"),
-      scopes: readScopes(data),
+      scopes: readScopes(data), ...planningData(data),
     };
     const supersedes = field(data, "supersedes_plan_id");
     const resourceImpact = field(data, "resource_impact");
@@ -79,6 +98,7 @@ export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: 
     <Input name="period_end" label="來源期間迄日（UTC，不含）" type="date" />
     <Choice name="reviewer" label="獨立內稽複查員" options={Object.fromEntries(reviewers.map((row) => [row.id, row.label]))} />
     <ScopeEditor />
+    <PlanningFields />
     <Input name="supersedes_plan_id" label="關聯原計畫 UUID（變更／緊急版選填）" max={36} required={false} />
     <Note name="resource_impact" label="範圍與資源影響（變更／緊急版必填）" required={false} />
   </Action>;
@@ -423,6 +443,8 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
     <p>範圍 SHA-256 <code>{plan.scope_sha256}</code></p>
 
     {showS201 && <section aria-label="S20.1 年度稽核計畫與抽樣">
+      <dl>{planningKeys.map((key) => <div key={key}><dt>{planningLabels[key]}</dt><dd>{plan[key] || "待補"}</dd></div>)}</dl>
+      <p>方法與資源完整：{planningKeys.every((key) => plan[key]?.trim()) ? "是" : "否，須補齊後才能核定"}</p>
       {plan.approval && <p>核定 {plan.approval.at} · {plan.approval.actor_id} · {plan.approval.note}</p>}
       {plan.approval_returns && plan.approval_returns.length > 0 && <div className="audit-section">
         <h5>計畫退回修正紀錄</h5>
@@ -442,7 +464,7 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
         submit={(form, intent) => api.patch<Plan>(base, {
           kind: field(form, "kind"), title: field(form, "title"), objective: field(form, "objective"),
           period_start: field(form, "period_start"), period_end: field(form, "period_end"),
-          reviewer_id: field(form, "reviewer"), scopes: readScopes(form),
+          reviewer_id: field(form, "reviewer"), scopes: readScopes(form), ...planningData(form),
         }, intent, plan.version)}>
         <Choice name="kind" label="計畫類型" options={kinds} defaultValue={plan.kind} />
         <Input name="title" label="計畫名稱" defaultValue={plan.title} />
@@ -461,7 +483,7 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
         version={plan.version} onSaved={onCreated ?? onSave}
         submit={(form, intent) => {
           const payload: Record<string, unknown> = {
-            resource_impact: field(form, "resource_impact"), scopes: readScopes(form),
+            resource_impact: field(form, "resource_impact"), scopes: readScopes(form), ...planningData(form),
             period_start: field(form, "period_start"), period_end: field(form, "period_end"),
             reviewer_id: field(form, "reviewer"),
           };

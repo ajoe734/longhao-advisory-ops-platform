@@ -432,9 +432,10 @@ const draft = {
   ...plan, version: 1, state: "draft", approval: null, samples: [], workpapers: [], evidence_pack: null,
   allowed_actions: ["approve_audit_plan"],
 };
+const planning = { legal_entity: "合成法人", sampling_method: "核定抽樣", resources: "查核組", schedule: "分期查核", exclusion_reason: "無排除" };
 const createBody = {
   kind: draft.kind, title: draft.title, objective: draft.objective, period_start: draft.period_start,
-  period_end: draft.period_end, reviewer_id: draft.reviewer_id, scopes: draft.scopes,
+  period_end: draft.period_end, reviewer_id: draft.reviewer_id, scopes: draft.scopes, ...planning,
 };
 const paperBody = { title: paper.title, procedure: paper.procedure, conclusion: paper.conclusion, sample_ids: paper.sample_ids };
 const findingBody = {
@@ -446,7 +447,7 @@ for (const command of [
   { label: "建立計畫並送核定", row: {}, route: "/plans", body: createBody, status: 201,
     list: { ...workspace(), reviewers: [{ id: draft.reviewer_id, label: "合成複查員", responsible_unit: null }] },
     fields: { title: draft.title, objective: draft.objective, period_start: draft.period_start,
-      period_end: draft.period_end, "id-1": draft.scopes[0].aggregate_id },
+      period_end: draft.period_end, ...planning, "id-1": draft.scopes[0].aggregate_id },
     receipt: { ...draft, allowed_actions: [] } },
   { label: "核定期間與主體", row: draft, route: path(draft) + "/approval",
     fields: { note: "核定" }, body: { note: "核定" },
