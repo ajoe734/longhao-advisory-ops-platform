@@ -359,12 +359,20 @@ test("a half-filled group is refused before anything is sent, and the rest of th
   const checked = await approved();
   const editor = await login(t, "marketing");
   await editor.open(checked.title);
-  await editor.submit("建立補正版", { claim_2_source: "research:synthetic" });
+  const dates = { valid_from: "2026-01-01T00:00", valid_until: "2099-12-31T00:00" };
+  await editor.submit("建立補正版", { ...dates, claim_2_source: "research:synthetic" });
   await editor.seen("宣稱 3 缺少宣稱文字");
   assert.deepEqual(editor.writes, []);
-  await editor.submit("建立補正版", { claim_2_text: "合成服務說明", claim_2_kind: "service_fact" });
-  await editor.submit("送審 v2");
-  await editor.seen("最新版 v2 · 待法遵覆核");
+  // Made before the page asked for a period. It cannot be sent for review until one is declared.
+  const undated = await send("marketing", checked.path + "/versions", { title: checked.title, purpose: "advertisement", audience: "prospects",
+    channel: "website", service_scope: "existing_services", source_ref: "campaign-synthetic",
+    content_asset_id: await upload("marketing", content) }, checked.view.version);
+  await editor.press("重新載入");
+  await editor.seen("此版未填有效期，不能送審");
+  assert.equal(editor.button(`送審 v${undated.versions.length}`), undefined);
+  await editor.submit("建立補正版", { claim_2_source: "research:synthetic", claim_2_text: "合成服務說明", claim_2_kind: "service_fact", ...dates });
+  await editor.submit("送審 v3");
+  await editor.seen("最新版 v3 · 待法遵覆核");
 
   const checker = await login(t, "compliance-reviewer");
   await checker.open(checked.title);

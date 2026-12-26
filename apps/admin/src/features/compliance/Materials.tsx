@@ -156,8 +156,9 @@ function Draft({ commands }: { commands: Commands<Material> }) {
     <Notes name="content" label="合成素材內容" initial={row?.content} maxLength={12000} />
     <ClaimFields row={row} />
     <Notes name="disclosure" label="揭露／警語（不能補救不實內容）" initial={row?.disclosure} required={false} />
-    <When name="valid_from" label="申請有效期開始" initial={row?.valid_from} />
-    <When name="valid_until" label="申請有效期結束" initial={row?.valid_until} />
+    <When name="valid_from" label="申請有效期開始" initial={row?.valid_from} required />
+    <When name="valid_until" label="申請有效期結束" initial={row?.valid_until} required />
+    <p>有效期由申請人填寫、法遵覆核。公司尚未核定預設期限（TBD）。</p>
   </ActionForm>;
 }
 
@@ -203,7 +204,7 @@ function readActivity(data: FormData): Omit<Activity, "consent_evidence_asset_id
     return;
   }
   if (!attendees) throw new Incomplete("出席人數須填寫");
-  const speakers = people.flatMap(([name, qualification_ref, until], index) => {
+  const speakers = people.flatMap(([name = "", qualification_ref = "", until], index) => {
     const message = `講者 ${index + 1} 的姓名與資格識別碼須一併填寫`;
     if (!together(message, name, qualification_ref)) {
       if (until) throw new Incomplete(message);
@@ -307,7 +308,9 @@ function MaterialDetail({ commands, material, canCreate }: {
     </details>;
     })}
     {allowed("revise_compliance_material") && <details><summary>另立新版本</summary><Draft commands={commands} /></details>}
-    {allowed("submit_compliance_material") && <ActionForm commands={commands} label={`送審 v${latest.revision}`}
+    {allowed("submit_compliance_material") && !latest.valid_until &&
+      <p role="status">此版未填有效期，不能送審。請另立新版補上有效期間。</p>}
+    {allowed("submit_compliance_material") && !!latest.valid_until && <ActionForm commands={commands} label={`送審 v${latest.revision}`}
       operation="submit_compliance_material"
       subject={`素材 ${material.id} 送審`} describe={describe} path={base + "/submissions"} complete="已送交法遵。"
       prepare={async () => ({ body: target(latest), verifyResult: (next, actor) => {

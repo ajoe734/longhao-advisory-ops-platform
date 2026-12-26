@@ -360,11 +360,13 @@ test("definite rejection and failed attachment do not create an unknown business
 
 test("selecting a similar draft cannot resolve CREATE or a later unknown SUBMIT", async t => {
   const { model, submit, button, posts, click, text, find, uploads } = await mount(t, { roles: ["marketing"], skipOpen: true });
-  const first = { ...revision, created_by: "operator", content_evidence: evidence(1), state: "draft", submitted_at: null };
+  const first = { ...revision, created_by: "operator", content_evidence: evidence(1), state: "draft", submitted_at: null,
+    valid_from: "2025-12-31T16:00:00.000Z", valid_until: "2099-12-30T16:00:00.000Z" };
   const draft = { ...material, version: 1, created_by: "operator", versions: [first],
     allowed_actions: ["revise_compliance_material", "submit_compliance_material"] };
   const input = { title: first.title, purpose: first.purpose, audience: first.audience, channel: first.channel,
-    service_scope: first.service_scope, content: first.content, source_ref: first.source_ref };
+    service_scope: first.service_scope, content: first.content, source_ref: first.source_ref,
+    valid_from: "2026-01-01T00:00", valid_until: "2099-12-31T00:00" };
   await click("新增素材");
   await until(() => button("建立素材草稿"));
   submit("建立素材草稿", input);

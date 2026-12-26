@@ -260,7 +260,8 @@ test("新增成功後取消自動切換，留在原補正版且不重送", async
   const ui = await mount(t);
   ui.edit("content", "留在 A");
   const creator = "20000000-0000-4000-8000-000000000000";
-  const first = { ...revision, title: "新增 C", state: "draft", created_by: creator, content_evidence: evidence(1) };
+  const first = { ...revision, title: "新增 C", state: "draft", created_by: creator, content_evidence: evidence(1),
+    valid_from: "2025-12-31T16:00:00.000Z", valid_until: "2099-12-30T16:00:00.000Z" };
   ui.created = { ...ui.rows.A, id: "C", created_by: creator, version: 1, versions: [first] };
   const button = label => [...ui.window.document.querySelectorAll("button")].find(b => b.textContent === label);
   button("新增素材").click();
@@ -269,6 +270,8 @@ test("新增成功後取消自動切換，留在原補正版且不重送", async
   for (const name of ["title", "purpose", "audience", "channel", "service_scope", "source_ref", "content"]) {
     form.elements.namedItem(name).value = first[name];
   }
+  form.elements.namedItem("valid_from").value = "2026-01-01T00:00";
+  form.elements.namedItem("valid_until").value = "2099-12-31T00:00";
   ui.leave = false;
   form.requestSubmit();
   await until(() => ui.prompts.length === 1 && ui.reads.length >= 3 && button("新增素材"));
