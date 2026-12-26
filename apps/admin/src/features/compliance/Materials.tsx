@@ -13,11 +13,13 @@ import {
 
 const externalNotice = "內部撤回不會停止通路。撤回後系統會為仍在線的使用位置開立止用案件，並逐通路記錄待撤、未知與已停止。";
 const active = (view: Material) => view.versions.find(row => row.revision === view.effective_revision);
+const hasPeriod = (row: Variant) => !!row.valid_from && !!row.valid_until;
+const available = (view: Material) => view.approval_period === "in_period" ? view.effective_revision : null;
 const materialState = (state: Variant["state"]) => state === "withdrawn" ? "內部核准已撤回" : states[state];
 
 function describe(material: Material) {
   const row = material.versions.at(-1)!;
-  return `v${row.revision} · ${materialState(row.state)} · ${row.title} · ${row.revision_sha256} · 可用版 ${material.effective_revision ?? "無"} · 全版本使用 ${material.uses.length} 筆`;
+  return `v${row.revision} · ${materialState(row.state)} · ${row.title} · ${row.revision_sha256} · 可用版 ${available(material) ?? "無"} · 全版本使用 ${material.uses.length} 筆`;
 }
 
 function sameRevision(row: Pick<Variant, "revision" | "revision_sha256"> | undefined, original: Variant) {
@@ -261,7 +263,8 @@ function MaterialDetail({ commands, material, canCreate }: {
     const label = withdraw ? "撤回核准版" : "提交覆核決定";
     const action = withdraw ? "withdraw_compliance_material" : "decide_compliance_material";
     // The content must be on this page before anyone can approve it.
-    const unready = !row.content.trim() ? "內容未載入，請重新取得檔案。不能只憑標題核准。"
+    const unready = !row.content?.trim() ? "內容未載入，請重新取得檔案。不能只憑標題核准。"
+      : !hasPeriod(row) ? "未填有效期，請退回製作者另立新版。"
       : material.claim_gaps?.length ? "仍有宣稱缺少可信來源，只能退回修訂。" : "";
     return <ActionForm commands={commands} label={label} draft={{ action, row }} path={base + "/decisions"} operation="decide_compliance_material"
       complete={withdraw ? `v${row.revision} 內部核准已撤回，已阻擋此版新增使用。` : "已保存法遵決定。"}
@@ -306,9 +309,10 @@ function MaterialDetail({ commands, material, canCreate }: {
   }
   return <section className="panel">
     <h3>{latest.title}</h3>
-    <p>最新版 v{latest.revision} · {materialState(latest.state)} · 目前可用版 {effective ? `v${effective.revision}` : "無"}
+    <p>最新版 v{latest.revision} · {materialState(latest.state)} · 目前可用版 {available(material) ? `v${available(material)}` : "無"}
       {effective && material.approval_period && ` · ${periods[material.approval_period]}`}</p>
     {effective && material.approval_period === "expired" && <p role="alert">核准有效期已過，不可用於新發布。請另立新版重新評估，舊核准不會沿用。</p>}
+    {effective && material.approval_period === "undeclared" && <p role="alert">原核准未載明有效期間，不能新增使用。請另立新版重審。</p>}
     {material.versions.slice().reverse().map((row) => {
       const previous = material.versions[row.revision - 2];
       return <details key={row.revision} open={row.revision === latest.revision || undefined}>
@@ -328,9 +332,9 @@ function MaterialDetail({ commands, material, canCreate }: {
     </details>;
     })}
     {allowed("revise_compliance_material") && <details><summary>另立新版本</summary><Draft commands={commands} /></details>}
-    {allowed("submit_compliance_material") && !latest.valid_until &&
+    {allowed("revise_compliance_material") && latest.state === "draft" && !hasPeriod(latest) &&
       <p role="status">此版未填有效期，不能送審。請另立新版補上有效期間。</p>}
-    {allowed("submit_compliance_material") && !!latest.valid_until && <ActionForm commands={commands} label={`送審 v${latest.revision}`}
+    {allowed("submit_compliance_material") && hasPeriod(latest) && <ActionForm commands={commands} label={`送審 v${latest.revision}`}
       operation="submit_compliance_material"
       subject={`素材 ${material.id} 送審`} describe={describe} path={base + "/submissions"} complete="已送交法遵。"
       prepare={async () => ({ body: target(latest), verifyResult: (next, actor) => {

@@ -140,6 +140,7 @@ const problems: Record<string, string> = {
   COMPLIANCE_VALIDITY_PERIOD_INVALID: "有效期須同時填寫起訖，且結束晚於開始。",
   COMPLIANCE_APPROVAL_EXPIRED: "核准有效期已過，請另立新版重新評估。",
   COMPLIANCE_APPROVAL_NOT_STARTED: "核准有效期尚未開始。",
+  COMPLIANCE_APPROVAL_UNDECLARED: "未載明有效期間，請另立新版重審。",
   COMPLIANCE_USE_OUTSIDE_APPROVED_SCOPE: "使用範圍超出核准，請變更範圍重新送審。",
   COMPLIANCE_USAGE_DEVIATION_OPEN: "尚有未結的止用案件，暫停新增使用。",
   COMPLIANCE_USAGE_SOURCE_UNAVAILABLE: "通路查詢失敗，不代表未上線或已停止。請稍後再查。",

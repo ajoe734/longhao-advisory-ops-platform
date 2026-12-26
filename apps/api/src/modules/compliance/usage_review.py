@@ -121,13 +121,19 @@ def _sha256(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def outside_period(row: Mapping, at: datetime) -> str | None:
+def declared_period(row: Mapping) -> bool:
+    return row.get("valid_from") is not None and row.get("valid_until") is not None
+
+
+def approval_period(row: Mapping, at: datetime) -> str:
     """Only the period approved with this revision counts. No default period is assumed."""
-    if row.get("valid_until") is not None and at > instant(row["valid_until"]):
+    if not declared_period(row):
+        return "undeclared"
+    if at > instant(row["valid_until"]):
         return "expired"
-    if row.get("valid_from") is not None and at < instant(row["valid_from"]):
+    if at < instant(row["valid_from"]):
         return "not_started"
-    return None
+    return "in_period"
 
 
 def _checked_readback(value: Any, tenant_id: UUID, material_id: UUID) -> UsageReadback:
@@ -168,7 +174,7 @@ def compare(row: Mapping, use: Mapping, value: Any, tenant_id: UUID, material_id
         observed["differences"] = [
             *(["content"] if observed["content_sha256"] != approved_sha256 else []),
             *(field for field in SCOPE_FIELDS if observed[field] != row[field]),
-            *(["period"] if outside_period(row, item.observed_at) else []),
+            *(["period"] if approval_period(row, item.observed_at) != "in_period" else []),
         ]
         observations.append(observed)
     if any(item["differences"] for item in observations):
@@ -533,6 +539,8 @@ def confirm_use(state: dict, use: Mapping, *, actor_id: str, at: str, reason: st
         raise PlatformError(409, "COMPLIANCE_USE_ALREADY_CONFIRMED")
     if content_status(state, use["id"]) != MATCHED:
         raise PlatformError(409, "COMPLIANCE_USAGE_CONTENT_UNVERIFIED")
+    if not declared_period(state["versions"][use["revision"] - 1]):
+        raise PlatformError(409, "COMPLIANCE_APPROVAL_UNDECLARED")
     if not activity_complete(use):
         raise PlatformError(409, "COMPLIANCE_ACTIVITY_EVIDENCE_MISSING")
     require_filing(state, use["id"])
@@ -618,6 +626,7 @@ def _actions(state: Mapping, uses: list[dict], cases: list[dict], actor_id: str,
             if may(FILE):
                 offer(FILE, use["id"])
             if (may(CONFIRM) and use["content_status"] == MATCHED and activity_complete(use)
+                    and declared_period(state["versions"][use["revision"] - 1])
                     and use["filing"]["status"] in RESOLVED_FILINGS):
                 offer(CONFIRM, use["id"])
     for case in cases:

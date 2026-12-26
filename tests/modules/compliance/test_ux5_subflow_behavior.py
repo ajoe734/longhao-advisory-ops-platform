@@ -85,7 +85,8 @@ def original(site, operation, uid, version, body, actor, saved, key):
 
 
 def material(site, content=APPROVED, **scope):
-    return {**draft(site.client, content), "purpose": "advertisement", "channel": "website", **scope}
+    return {**draft(site.client, content), "purpose": "advertisement", "channel": "website",
+            "valid_from": stamp(NOW - timedelta(days=1)), "valid_until": stamp(NOW + timedelta(days=30)), **scope}
 
 
 def ruling(site, row, action, reason, actor=REVIEWER, **selector):
@@ -591,7 +592,9 @@ def test_an_expired_approval_covers_no_new_use_and_is_not_inherited(desk, monkey
     period = {"valid_from": stamp(NOW - timedelta(days=1)), "valid_until": stamp(NOW + timedelta(days=30))}
     refuse(desk, "/materials", material(desk, valid_from=period["valid_until"], valid_until=period["valid_from"]), MARKETING,
            None, 422, "COMPLIANCE_VALIDITY_PERIOD_INVALID")
-    refuse(desk, "/materials", material(desk, valid_from=period["valid_from"]), MARKETING, None,
+    partial = material(desk, **period)
+    del partial["valid_until"]
+    refuse(desk, "/materials", partial, MARKETING, None,
            422, "COMPLIANCE_VALIDITY_PERIOD_INVALID")
     view, row = submitted(desk, **period)
     view = approve(desk, view, row)
@@ -611,9 +614,42 @@ def test_an_expired_approval_covers_no_new_use_and_is_not_inherited(desk, monkey
     view = submit(desk, view, view["versions"][1])
     refuse(desk, path + "/decisions", ruling(desk, view["versions"][1], "approve", "合成延用"), REVIEWER,
            view["version"], 409, "COMPLIANCE_APPROVAL_EXPIRED")
-    # A revision without dates reports that. No default period is assumed for it.
-    undeclared, first = submitted(desk)
-    assert approve(desk, undeclared, first)["approval_period"] == "undeclared"
+
+
+def test_undated_draft_can_only_be_revised_and_preserves_its_original_receipt(desk):
+    body = material(desk)
+    del body["valid_from"], body["valid_until"]
+    first, key = commit(desk, "/materials", body, MARKETING, None, status=201)
+    path = f"/materials/{first['id']}"
+    [row] = first["versions"]
+    refuse(desk, path + "/submissions", target(row), MARKETING, 1, 409, "COMPLIANCE_APPROVAL_UNDECLARED")
+    assert first["allowed_actions"] == [REVISE]
+    revised, _ = commit(desk, path + "/versions", material(desk), MARKETING, 1, status=201)
+    assert revised["versions"][0] == {**row, "state": "superseded"}
+    second = revised["versions"][1]
+    approved = approve(desk, submit(desk, revised, second), second)
+    assert approved["effective_revision"] == 2 and USE in approved["allowed_actions"]
+    original(desk, CREATE, first["id"], 0, body, MARKETING, first, key)
+
+
+def test_approval_includes_both_declared_instants_only(desk, monkeypatch):
+    start, end = NOW + timedelta(days=1), NOW + timedelta(days=2)
+    view, row = submitted(desk, valid_from=stamp(start), valid_until=stamp(end))
+    view = approve(desk, view, row)
+    path = f"/materials/{view['id']}"
+    tick = timedelta(microseconds=1)
+    for at, status in ((start - tick, "not_started"), (start, "in_period"),
+                       (end, "in_period"), (end + tick, "expired")):
+        monkeypatch.setattr(service, "utc_now", lambda: at)
+        shown = read(desk.client, path).json()
+        assert shown["approval_period"] == status
+        assert (USE in shown["allowed_actions"]) == (status == "in_period")
+        if status == "in_period":
+            view, _ = usage(desk, view, row)
+        else:
+            with effects(desk, 0):
+                problem(write(desk.client, path + "/uses", use(desk.client, row), version=view["version"]),
+                        409, f"COMPLIANCE_APPROVAL_{status.upper()}")
 
 
 def refuse_late(desk, path, row, version):

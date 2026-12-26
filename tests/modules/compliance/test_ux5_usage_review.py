@@ -98,6 +98,7 @@ class Desk:
     def draft(self, content=APPROVED, **scope):
         return {"title": "合成活動", "purpose": "advertisement", "audience": "prospects", "channel": "website",
                 "service_scope": "existing_services", "source_ref": "campaign:synthetic-ux5",
+                "valid_from": "2025-01-01T00:00:00Z", "valid_until": "2099-12-31T00:00:00Z",
                 "content_asset_id": self.asset(content), **scope}
 
     def approve(self, view):

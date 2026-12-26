@@ -22,6 +22,7 @@ from longhao_platform.types import (
 
 from . import policy, usage_review
 from .repository import repository_for
+from .usage_review import approval_period, declared_period
 
 MATERIAL = "compliance_material"
 POLICY = "compliance_policy"
@@ -145,13 +146,6 @@ def claim_gaps(versions: list[dict], row: Mapping) -> list[dict]:
         elif claim["performance_basis"] == "customer_actual" and claim["source_ref"] in other:
             gaps.append({"claim_index": index, "code": "performance_basis_changed"})
     return gaps
-
-
-def approval_period(row: Mapping, now: datetime) -> str:
-    """Undeclared is reported as such. The company has not approved a default period."""
-    if row.get("valid_until") is None:
-        return "undeclared"
-    return usage_review.outside_period(row, now) or "in_period"
 
 
 def _at() -> str:
@@ -779,30 +773,26 @@ class ComplianceService:
 
     def material_view(self, state: dict, actor: Principal) -> dict:
         current = state["versions"][-1]
+        effective = state["effective_revision"] and state["versions"][state["effective_revision"] - 1]
+        period = approval_period(effective, utc_now()) if effective else None
         actions = []
         if MARKETING & actor.roles:
             if state["created_by"] == str(actor.actor_id) and current["state"] != "submitted":
                 actions.append(REVISE)
-                if current["state"] == "draft":
+                if current["state"] == "draft" and declared_period(current):
                     actions.append(SUBMIT)
-            if state["effective_revision"] is not None:
-                effective = state["versions"][state["effective_revision"] - 1]
+            if effective and period == "in_period" and not usage_review.blocked(state):
                 scope = effective["service_scope"]
-                if not usage_review.blocked(state) and approval_period(effective, utc_now()) in ("undeclared", "in_period") and (
-                    scope == "existing_services" or policy.simulated_ready(self._policy(actor), scope)
-                ):
+                if scope == "existing_services" or policy.simulated_ready(self._policy(actor), scope):
                     actions.append(USE)
         if REVIEW & actor.roles and current["state"] == "submitted" and current["created_by"] != str(actor.actor_id):
             actions.append(DECIDE)
-        if SUPERVISOR & actor.roles and state["effective_revision"] is not None:
-            effective = state["versions"][state["effective_revision"] - 1]
-            if effective["created_by"] != str(actor.actor_id):
-                actions.append("withdraw_compliance_material")
-        effective = state["effective_revision"] and state["versions"][state["effective_revision"] - 1]
+        if SUPERVISOR & actor.roles and effective and effective["created_by"] != str(actor.actor_id):
+            actions.append("withdraw_compliance_material")
         return {
             **usage_review.published_state(state), "allowed_actions": actions,
             "metrics_by_source": _metrics(usage_review.qualified_uses(state)),
-            "approval_period": approval_period(effective, utc_now()) if effective else None,
+            "approval_period": period,
             "claim_gaps": claim_gaps(state["versions"], current),
         }
 
@@ -929,6 +919,8 @@ class ComplianceService:
         row = _target(state["versions"], cmd.payload)
         if row is not state["versions"][-1] or row["state"] != "draft":
             raise PlatformError(409, "COMPLIANCE_DRAFT_REQUIRED")
+        if not declared_period(row):
+            raise PlatformError(409, "COMPLIANCE_APPROVAL_UNDECLARED")
         at = _at()
         row.update(state="submitted", submitted_at=at)
         state.update(updated_at=at, version=cmd.expected_version + 1)
@@ -964,8 +956,9 @@ class ComplianceService:
             if gaps := claim_gaps(state["versions"], row):
                 raise PlatformError(409, "COMPLIANCE_CLAIM_UNSUPPORTED", "未有可信依據的宣稱：" + "、".join(
                     f"第 {gap['claim_index'] + 1} 項「{row['claims'][gap['claim_index']]['text']}」" for gap in gaps))
-            if approval_period(row, utc_now()) == "expired":
-                raise PlatformError(409, "COMPLIANCE_APPROVAL_EXPIRED")
+            period = approval_period(row, utc_now())
+            if period in ("undeclared", "expired"):
+                raise PlatformError(409, f"COMPLIANCE_APPROVAL_{period.upper()}")
             current = state["effective_revision"]
             if current is not None:
                 state["versions"][current - 1]["state"] = "superseded"
@@ -991,7 +984,7 @@ class ComplianceService:
         if ended < held or ended > utc_now():
             raise PlatformError(422, "COMPLIANCE_ACTIVITY_TIME_INVALID")
         if held < usage_review.instant(row["effective_at"]) or any(
-                usage_review.outside_period(row, at) for at in (held, ended)):
+                approval_period(row, at) != "in_period" for at in (held, ended)):
             raise PlatformError(409, "COMPLIANCE_ACTIVITY_OUTSIDE_APPROVAL")
         held_on = (ended + TAIPEI).date().isoformat()  # Qualifications expire on a local date.
         if any(item["qualification_valid_until"] is not None and item["qualification_valid_until"] < held_on
@@ -1012,13 +1005,15 @@ class ComplianceService:
         if usage_review.blocked(state):
             raise PlatformError(409, "COMPLIANCE_USAGE_DEVIATION_OPEN")
         declared_in_scope = all(body[field] == row[field] for field in SCOPE_FIELDS)
-        period = usage_review.outside_period(row, utc_now())
+        period = approval_period(row, utc_now())
+        if period == "undeclared":
+            raise PlatformError(409, "COMPLIANCE_APPROVAL_UNDECLARED")
 
         def refuse_outside() -> None:
             # Without the source's own evidence, neither fact can be kept as a deviation.
             if not declared_in_scope:
                 raise PlatformError(422, "COMPLIANCE_USE_OUTSIDE_APPROVED_SCOPE")
-            if period is not None:
+            if period != "in_period":
                 raise PlatformError(409, f"COMPLIANCE_APPROVAL_{period.upper()}")
 
         if self.usage_source is None:
