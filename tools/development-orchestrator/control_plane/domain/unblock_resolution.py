@@ -51,7 +51,7 @@ def merged_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | 
     if task.get("status") != "blocked":
         return None
     snapshot = acceptance_review_snapshot({**task, "status": "acceptance"})
-    if (snapshot is None or not review_allows_current_merge(task)
+    if (snapshot is None or not review_allows_current_merge(task, allow_reviewer_seat_chain=True)
             or task.get("external_gate") or task.get("dispatch_hold_reason") or task.get("non_dispatchable")):
         return None
     required = task.get("required_acceptance")

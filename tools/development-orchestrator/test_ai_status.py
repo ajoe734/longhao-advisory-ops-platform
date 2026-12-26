@@ -1889,3 +1889,115 @@ class DashboardMirrorRemovalTests(unittest.TestCase):
                 ai_status.sync_dashboard()
 
             self.assertTrue(asset.exists(), "sync removed a dashboard asset")
+
+
+class AssignSeatAndMetadataGuardTests(unittest.TestCase):
+    def _state(self, status: str = "blocked") -> dict[str, object]:
+        return {
+            "agents": [],
+            "handoffs": [],
+            "blockers": [],
+            "tasks": [
+                {
+                    "id": "TASK-GUARD",
+                    "title": "Guarded task",
+                    "phase": "test",
+                    "owner": "Codex",
+                    "reviewer": "Claude",
+                    "status": status,
+                    "depends_on": [],
+                    "artifacts": [],
+                    "acceptance": [],
+                    "next": "Waiting",
+                    "candidate_lifecycle_version": 1,
+                }
+            ],
+        }
+
+    def test_non_supervisor_cannot_change_seats_on_existing_task(self) -> None:
+        for status in ("blocked", "in_progress", "acceptance"):
+            for owner, reviewer in (("Codex2", "Claude"), ("Codex", "Codex2"), ("Codex2", "Claude2")):
+                with self.subTest(status=status, owner=owner, reviewer=reviewer):
+                    state = self._state(status)
+                    original = copy.deepcopy(state)
+                    with mock.patch.dict(os.environ, {"AI_NAME": "Codex2"}, clear=True), \
+                            mock.patch.object(ai_status, "append_log") as log:
+                        with self.assertRaisesRegex(SystemExit, "Only Supervisor can change owner or reviewer"):
+                            ai_status.command_assign(state, ["TASK-GUARD", owner, reviewer])
+                    self.assertEqual(state, original)
+                    log.assert_not_called()
+
+    def test_non_supervisor_cannot_write_protected_metadata_fields(self) -> None:
+        protected_payloads = [
+            {"seat_fallbacks": [{"by": "Supervisor", "seat": "reviewer"}]},
+            {"candidate_review_handoff": {"owner": "Codex", "reviewer": "Codex2"}},
+            {"acceptance_review_request": {"state": "reopened"}},
+            {"acceptance_evidence": {"windows": "fake"}},
+            {"worker_outcomes": {"fake": {}}},
+            {"status": "acceptance"},
+            {"merge_sha": "b" * 40},
+        ]
+        for target_id in ("TASK-GUARD", "TASK-NEW"):
+            for payload in protected_payloads:
+                with self.subTest(target_id=target_id, field=next(iter(payload))):
+                    state = self._state("blocked")
+                    original = copy.deepcopy(state)
+                    env = {"AI_NAME": "Codex2", "TASK_METADATA_JSON": json.dumps(payload)}
+                    with mock.patch.dict(os.environ, env, clear=True), \
+                            mock.patch.object(ai_status, "append_log") as log:
+                        with self.assertRaisesRegex(SystemExit, "Only Supervisor can write protected metadata"):
+                            ai_status.command_assign(state, [target_id, "Codex", "Claude"])
+                    self.assertEqual(state, original)
+                    log.assert_not_called()
+
+    def test_seat_fields_rejected_in_task_metadata_json_for_all_actors(self) -> None:
+        for actor in ("Codex2", "Supervisor"):
+            for payload in ({"owner": "Codex2"}, {"reviewer": "Codex2"}):
+                with self.subTest(actor=actor, payload=payload):
+                    state = self._state("blocked")
+                    original = copy.deepcopy(state)
+                    env = {"AI_NAME": actor, "TASK_METADATA_JSON": json.dumps(payload)}
+                    with mock.patch.dict(os.environ, env, clear=True), \
+                            mock.patch.object(ai_status, "append_log") as log:
+                        with self.assertRaisesRegex(SystemExit, "Pass owner and reviewer as assign arguments"):
+                            ai_status.command_assign(state, ["TASK-GUARD", "Codex", "Claude"])
+                    self.assertEqual(state, original)
+                    log.assert_not_called()
+
+    def test_legitimate_assign_workflows_remain_allowed(self) -> None:
+        # Non-Supervisor creating a new unblock task with normal metadata.
+        state = self._state("blocked")
+        unblock_meta = {
+            "task_class": "unblock",
+            "auto_generated": True,
+            "helper_parent": "TASK-GUARD",
+            "helper_kind": "manual_unblock",
+            "mutates_canonical": True,
+            "auto_created_by": "chairman-blocked-task-triage",
+        }
+        with mock.patch.dict(os.environ, {"AI_NAME": "Codex", "TASK_METADATA_JSON": json.dumps(unblock_meta)}, clear=True), \
+                mock.patch.object(ai_status, "append_log"):
+            ai_status.command_assign(state, ["TASK-UNBLOCK", "Codex", "Claude", "Unblock helper"])
+        self.assertEqual(len(state["tasks"]), 2)
+
+        # Non-Supervisor updating non-protected metadata on existing task with unchanged seats.
+        with mock.patch.dict(
+            os.environ,
+            {"AI_NAME": "Codex2", "TASK_METADATA_JSON": json.dumps({"evidence_refs": ["evidence/note.md"]})},
+            clear=True,
+        ), mock.patch.object(ai_status, "append_log"):
+            ai_status.command_assign(state, ["TASK-GUARD", "Codex", "Claude", "Updated title"])
+        existing = state["tasks"][0]
+        self.assertEqual(existing["evidence_refs"], ["evidence/note.md"])
+        self.assertEqual((existing["owner"], existing["reviewer"]), ("Codex", "Claude"))
+
+        # Supervisor rotating seats and recording seat_fallbacks on blocked task.
+        fallbacks = [{"by": "Supervisor", "seat": "reviewer", "previous": "Claude", "current": "Claude2"}]
+        with mock.patch.dict(
+            os.environ,
+            {"AI_NAME": "Supervisor", "TASK_METADATA_JSON": json.dumps({"seat_fallbacks": fallbacks})},
+            clear=True,
+        ), mock.patch.object(ai_status, "append_log"):
+            ai_status.command_assign(state, ["TASK-GUARD", "Codex", "Claude2"])
+        self.assertEqual(existing["reviewer"], "Claude2")
+        self.assertEqual(existing["seat_fallbacks"], fallbacks)
