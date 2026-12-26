@@ -672,6 +672,8 @@ class IdempotencyReceipt:
     response_value: Any
     error: DomainError | None
     completed_at: datetime
+    # A renewal's response is an application. Its version is not the contract's ETag.
+    aggregate_version: int | None = None
 
 
 @dataclass

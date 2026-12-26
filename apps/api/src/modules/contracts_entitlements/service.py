@@ -811,13 +811,34 @@ class ContractsEntitlementsService:
             view["service_ends_at"] = wire_time(latest)
         return view
 
-    def get_contract(self, context, contract_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+    def get_contract(self, context, contract_id: str, *, correlation_id: str | None = None,
+                     change_operation: str | None = None, change_key: str | None = None) -> ServiceResponse:
         contract_id = require_uuid(contract_id, "contract_id")
         correlation_id = self._correlation(correlation_id)
 
         def query(state: StoreState) -> ServiceResponse:
             contract = self._stored_contract(state, context.tenant_id, contract_id)
             self._authorize_customer_resource(context, contract.customer_id, {"contract_operator"})
+            view = {}
+            if change_operation is not None or change_key is not None:
+                self._authorize_staff(context, {"contract_operator"})
+                if change_operation not in {"create_contract_amendment", "terminate_contract"} or not _KEY_RE.fullmatch(change_key or ""):
+                    raise ValidationError("provide the original contract change operation and key together")
+                # Check the receipt and the current contract in one read. Absence is
+                # inconclusive, never evidence that it is safe to write again.
+                identity = (context.tenant_id, context.actor_id, change_operation, change_key)
+                receipt = state.idempotency.get(identity)
+                amendment = change_operation == "create_contract_amendment"
+                if (receipt and not receipt.error and receipt.response_status == (201 if amendment else 200)
+                        and (receipt.tenant_id, receipt.actor_id, receipt.operation, receipt.key) == identity
+                        and receipt.aggregate_version and receipt.aggregate_version <= contract.version
+                        and receipt.response_value.get("contract_id" if amendment else "id") == contract_id
+                        and receipt.response_value.get("tenant_id") == context.tenant_id
+                        and receipt.response_value.get("customer_id") == contract.customer_id):
+                    view["change_receipt"] = {
+                        "operation": receipt.operation, "key": receipt.key, "actor_id": receipt.actor_id,
+                        "contract_version": receipt.aggregate_version, "request_sha256": receipt.request_sha256,
+                    }
             now = self._clock()
             contract = contract.for_read(now)
             services = sorted(
@@ -836,6 +857,7 @@ class ContractsEntitlementsService:
             return ServiceResponse(
                 {
                     **self._contract_view(state, contract, context),
+                    **view,
                     "services": [
                         service.to_api(
                             currency=contract.currency,
@@ -1388,6 +1410,7 @@ class ContractsEntitlementsService:
             state.idempotency[receipt_key] = IdempotencyReceipt(
                 tenant_id=context.tenant_id, actor_id=context.actor_id, operation=operation, key=key, request_sha256=fingerprint,
                 response_status=outcome.status, response_value=outcome.value, error=outcome.error, completed_at=self._clock(),
+                aggregate_version=outcome.aggregate_version,
             )
             return outcome, False
 
