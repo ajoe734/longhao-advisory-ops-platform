@@ -462,5 +462,146 @@ class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
         self.assertEqual(task, before["tasks"][0])
 
 
+class AssignSeatRotationCommandTests(DispatchEnvironmentIsolation, unittest.TestCase):
+    """Verify assign rejects unauthorized seat/metadata writes without dispatch env."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        self.status_file = self.root / "ai-status.json"
+        self.config = {"paths": {"status_file": str(self.status_file)}}
+        self.sha = "a" * 40
+        self.merge = "b" * 40
+        self.handoff = {
+            "owner": "Claude2",
+            "reviewer": "Codex",
+            "candidate_sha": self.sha,
+            "candidate_generation": "gen-2",
+            "candidate_branch": "feature-2",
+        }
+        self.state = {
+            "sprint": "test",
+            "objective": "Guard assign seat and protected metadata writes",
+            "tasks": [
+                {
+                    "id": "TASK-MERGED",
+                    "title": "Merged blocked task",
+                    "phase": "test",
+                    "owner": "Claude2",
+                    "reviewer": "Codex",
+                    "task_class": "implementation",
+                    "mutates_canonical": True,
+                    "status": "blocked",
+                    "depends_on": [],
+                    "artifacts": [],
+                    "acceptance": [],
+                    "next": "Waiting runtime acceptance",
+                    "candidate_lifecycle_version": 1,
+                    "candidate_sha": self.sha,
+                    "candidate_generation": "gen-2",
+                    "candidate_branch": "feature-2",
+                    "reviewed_sha": self.sha,
+                    "ci_sha": self.sha,
+                    "ci_status": "success",
+                    "merge_sha": self.merge,
+                    "candidate_review_handoff": dict(self.handoff),
+                    "acceptance_review_request": {
+                        "state": "reopened",
+                        "task_id": "TASK-MERGED",
+                        "request_id": "req-1",
+                        "reviewer": "Codex",
+                        "resolved_by": "Codex",
+                        "resolved_at": "2026-12-24T03:00:00Z",
+                        "resolution": "Repair source",
+                        "candidate_sha": "e" * 40,
+                        "reviewed_sha": "e" * 40,
+                        "candidate_generation": "gen-1",
+                        "merge_sha": "f" * 40,
+                    },
+                    "required_acceptance": ["operational_acceptance_sha", "windows"],
+                    "acceptance_evidence": {},
+                }
+            ],
+            "blockers": [],
+            "handoffs": [],
+            "agents": [],
+        }
+        self.status_file.write_text(json.dumps(self.state), encoding="utf-8")
+
+    def assert_board_unchanged(self) -> None:
+        self.assertEqual(json.loads(self.status_file.read_text(encoding="utf-8")), self.state)
+        self.assertFalse((self.root / "ai-activity-log.jsonl").exists())
+
+    def test_non_supervisor_assign_cannot_rotate_reviewer_or_forge_chain(self) -> None:
+        from control_plane.domain.unblock_resolution import merged_acceptance_resume_identity
+
+        # 1. Direct reviewer rotation via positional arg.
+        result = run_task_board_command(
+            self.config, "assign", ["TASK-MERGED", "Claude2", "Codex2"],
+            environ={"AI_NAME": "Codex2"},
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("Only Supervisor can change owner or reviewer", result.error)
+        self.assert_board_unchanged()
+
+        # 2. Forging seat_fallbacks via TASK_METADATA_JSON with unchanged seats.
+        forged_chain = [
+            {
+                "at": "2026-12-24T04:00:00Z", "by": "Supervisor", "seat": "reviewer",
+                "previous": "Codex", "current": "Codex2", "cause": "quota", "candidate_sha": self.sha,
+            }
+        ]
+        result = run_task_board_command(
+            self.config, "assign", ["TASK-MERGED", "Claude2", "Codex"],
+            environ={"AI_NAME": "Codex2", "TASK_METADATA_JSON": json.dumps({"seat_fallbacks": forged_chain})},
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("Only Supervisor can write protected metadata fields", result.error)
+        self.assert_board_unchanged()
+
+        # 3. Smuggling reviewer inside TASK_METADATA_JSON.
+        result = run_task_board_command(
+            self.config, "assign", ["TASK-MERGED", "Claude2", "Codex"],
+            environ={"AI_NAME": "Codex2", "TASK_METADATA_JSON": json.dumps({"reviewer": "Codex2"})},
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("Pass owner and reviewer as assign arguments", result.error)
+        self.assert_board_unchanged()
+
+        # 4. Non-Supervisor creating a NEW unblock task stays allowed.
+        unblock_meta = {
+            "task_class": "unblock", "auto_generated": True, "helper_parent": "TASK-MERGED",
+            "helper_kind": "manual_unblock", "mutates_canonical": True,
+            "auto_created_by": "chairman-blocked-task-triage",
+        }
+        result = run_task_board_command(
+            self.config, "assign", ["TASK-UNBLOCK", "Codex", "Claude", "Unblock helper"],
+            environ={"AI_NAME": "Codex", "TASK_METADATA_JSON": json.dumps(unblock_meta)},
+        )
+        self.assertTrue(result.ok, result.error)
+
+        # 5. Supervisor rotating reviewer without seat_fallbacks still fails resume identity.
+        result = run_task_board_command(
+            self.config, "assign", ["TASK-MERGED", "Claude2", "Codex2"],
+            environ={"AI_NAME": "Supervisor"},
+        )
+        self.assertTrue(result.ok, result.error)
+        board = json.loads(self.status_file.read_text(encoding="utf-8"))
+        task = next(t for t in board["tasks"] if t["id"] == "TASK-MERGED")
+        self.assertIsNone(merged_acceptance_resume_identity(task))
+
+        # 6. Supervisor recording valid seat_fallbacks unlocks merged_acceptance_resume_identity.
+        result = run_task_board_command(
+            self.config, "assign", ["TASK-MERGED", "Claude2", "Codex2"],
+            environ={"AI_NAME": "Supervisor", "TASK_METADATA_JSON": json.dumps({"seat_fallbacks": forged_chain})},
+        )
+        self.assertTrue(result.ok, result.error)
+        board = json.loads(self.status_file.read_text(encoding="utf-8"))
+        task = next(t for t in board["tasks"] if t["id"] == "TASK-MERGED")
+        self.assertIsNotNone(merged_acceptance_resume_identity(task))
+
+
 if __name__ == "__main__":
     unittest.main()
