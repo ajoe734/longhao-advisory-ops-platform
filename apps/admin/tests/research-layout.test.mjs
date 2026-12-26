@@ -67,7 +67,7 @@ const outcome = {
 
 function answer(path, state) {
   switch (path) {
-    case "/health/ready": return { status: "ready", modules: [{ module_id: "M07", status: "loaded" }] };
+    case "/health/ready": return { status: "ready", modules: ["M06", "M07"].map((module_id) => ({ module_id, status: "loaded" })) };
     case "/internal/platform/dev-identities": return { items: [signer] };
     case `/api/v1/review-cases/${caseId}/research-workbench`: return workspace;
     case `/api/v1/review-cases/${caseId}`: return { id: caseId, version: 5, state: "assigned", candidate_id: uid(11), assignee_id: uid(1), professional_reviewer_id: null, compliance_review_required: false,
