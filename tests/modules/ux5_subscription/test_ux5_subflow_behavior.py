@@ -2304,6 +2304,30 @@ def test_uc04_c_e01_unanswered_lookup_blocks_the_first_submission(harness, monke
     assert len(harness.submissions_for(active["application_id"])) == 1
 
 
+def test_uc04_c_e02_period_ends_during_the_first_activation_lookup(harness, monkeypatch):
+    provider = harness.service("M02", "legendflow_subscriptions")
+    lookup = provider.lookup
+    checked = []
+
+    def slow_lookup(tenant, app_id, entitlement_ids):
+        receipt = lookup(tenant, app_id, entitlement_ids)
+        if not checked:
+            checked.append(app_id)
+            row = harness.m02_state().entitlements[tenant, entitlement_ids[0]]
+            _advance_clock(monkeypatch, harness, row.valid_until)
+        return receipt
+
+    monkeypatch.setattr(provider, "lookup", slow_lookup)
+    active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    app_id = active["application_id"]
+    assert checked == [app_id]
+    assert harness.submissions_for(app_id) == []
+    progress = harness.call("contract-operator", "GET", f"{SUB_APPS}/{app_id}").body
+    assert progress["entitlement"] == {"state": "expired", "active_ids": []}
+    assert progress["legendflow"]["state"] == "stopped"
+    assert progress["legendflow"]["receipt"] is None
+
+
 def test_uc04_c_e02_terminated_contract_before_recovery_blocks_reactivation_and_requires_new_application(harness):
     active = harness.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
     created, _, _ = harness.start_model_subscription("member-a", active, ("model-a",))
