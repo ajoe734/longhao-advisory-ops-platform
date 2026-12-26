@@ -1,7 +1,7 @@
 import { useId, useRef, useState, useSyncExternalStore } from "react";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  checkAcceptance, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
+  checkAcceptance, planActions, planRequest, type PlanSource, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
   validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
@@ -409,5 +409,70 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
       <p role="status">缺少可核對的狀態版與條件版，請回原機會查詢。</p>}
     <ActionBar primary={!busy && !blocked && work ? { label: label(work), run: submit } : undefined}
       condition={busy ? "正在核對，請勿重送。" : blocked ?? ""} />
+  </section>;
+}
+
+const planStates: Record<string, string> = {
+  draft: "方案草案", pending_approval: "待核准", returned: "已退回", effective: "可承接", scheduled: "尚未生效",
+  suspended: "暫停新承接", capacity_insufficient: "容量不足", expired: "已到期",
+  source_unavailable: "容量來源待確認", superseded: "已有新版",
+};
+
+type PlanProps = { fetcher: typeof fetch; source: PlanSource };
+
+export function ServicePlanWorkbench(props: PlanProps) {
+  if (!props.source?.scope || !validId(props.source.id)) return <StatePanel kind="denied" reference="S13.1" />;
+  return <ServicePlan key={JSON.stringify(props.source)} {...props} />;
+}
+
+function ServicePlan({ fetcher, source }: PlanProps) {
+  const [record, show] = useState<Awaited<ReturnType<typeof planRequest>>>();
+  const [message, report] = useState("");
+  const [busy, pending] = useState(false);
+  const attempted = useRef(false);
+  const { operation, version } = source;
+  const ready = !attempted.current && operation && (operation === "create_service_plan"
+    ? version === 0 && !record : record?.version === version);
+  async function request(write: boolean) {
+    if (busy || (write && !ready)) return;
+    if (write) attempted.current = true;
+    pending(true);
+    show(undefined);
+    report("正在核對方案原件");
+    try {
+      const result = await planRequest(fetcher, source, write);
+      if (!write) show(result);
+      report(write ? "已登記，請查閱最新方案" : version !== result.version ? "版本已更新，請重新取得授權" : "");
+    } catch (error) {
+      report(error instanceof QuoteError && [401, 403, 404].includes(error.status) ? "無權查閱或處理此方案" :
+        error instanceof QuoteError && [409, 412].includes(error.status) ? "方案版本或條件已變更，請重查原件" :
+          "無法確認結果，請查詢原件，勿重送");
+    } finally {
+      pending(false);
+    }
+  }
+  const terms = record?.terms;
+  return <section className="workbench" aria-label="服務方案及容量版本" aria-busy={busy}>
+    <h2>服務方案及容量版本</h2>
+    <button type="button" disabled={busy} onClick={() => request(false)}>查詢方案原件</button>
+    <p role="status">{message}</p>
+    {terms && <section className="panel">
+      <h3>{terms.name} · 第 {record.number} 版 · {planStates[record.status] ?? "待確認"}</h3>
+      <dl>
+        <dt>服務與頻率</dt><dd>{terms.service_scope} · {terms.frequency ?? "未定"}</dd>
+        <dt>固定價格</dt><dd>{terms.amount ?? "未定"} {terms.currency}</dd>
+        <dt>承接上限</dt><dd>{terms.capacity_limit ?? "未定"} {terms.capacity_unit} · {terms.capacity_source_ref}</dd>
+        <dt>生效期間</dt><dd>{terms.effective_from ?? "未定"} 至 {terms.valid_until ?? "未定"}</dd>
+        <dt>成本假設</dt><dd>{terms.costs?.map((cost: {amount: string; currency: string; source_ref: string}) =>
+          <p key={cost.source_ref}>{cost.amount} {cost.currency} · {cost.source_ref}</p>)}</dd>
+      </dl>
+      <p>變更欄位 · {record.changes?.join("、") || "無"}</p>
+      <ol>{record.history.map((item: {aggregate_version: number; evidence_id?: string; operation: PlanAction}) =>
+        <li key={item.aggregate_version}>{item.aggregate_version} · {planActions[item.operation]} · {item.evidence_id}</li>)}</ol>
+    </section>}
+    {ready && operation && <div className="work-item">
+      <p>待核對原件 · {source.summary} · 狀態版 {version}</p>
+      <button type="button" disabled={busy} onClick={() => request(true)}>{planActions[operation]}</button>
+    </div>}
   </section>;
 }

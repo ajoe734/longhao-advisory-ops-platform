@@ -243,3 +243,40 @@ export async function submitQuote(fetcher: typeof fetch, command: QuoteRequest):
     && matchesResult(command, result) && (replayed === "true" || replayed === "false"));
   return { ...result, replayed: replayed === "true" };
 }
+
+export const planActions = {
+  create_service_plan: "建立方案草案", edit_service_plan: "更新方案草案", revise_service_plan: "建立修訂版",
+  submit_service_plan: "送方案核准", decide_service_plan: "登錄核決原件",
+  suspend_service_plan: "暫停新承接", resume_service_plan: "恢復新承接",
+};
+export type PlanAction = keyof typeof planActions;
+export interface PlanSource {
+  scope: string;
+  id: string;
+  version: number;
+  operation?: PlanAction;
+  reference?: string;
+  summary: string;
+}
+export async function planRequest(fetcher: typeof fetch, source: PlanSource, write = false) {
+  const { id, operation, reference: ref, version } = source;
+  check(validId(id) && !!source.scope && (version === 0 || validVersion(version)));
+  let url = "/api/v1/pricing/plans/" + id;
+  const init: RequestInit = { cache: "no-store", credentials: "same-origin", redirect: "error" };
+  if (write) {
+    check(operation && Object.hasOwn(planActions, operation));
+    const submit = operation === "submit_service_plan";
+    check(submit || reference(ref ?? ""));
+    url += "/" + operation;
+    init.method = "POST";
+    init.headers = { "If-Match": `"${version}"`, "Idempotency-Key": idempotencyKey(operation),
+      "Content-Type": "application/json" };
+    init.body = JSON.stringify(submit ? {} : /^(create|edit|revise)_/.test(operation) ? { terms_ref: ref } : { evidence_id: ref });
+  }
+  const response = await fetcher(url, init);
+  if (!response.ok) throw new QuoteError(response.status, "PLAN_UNAVAILABLE");
+  const value = await response.json();
+  check(value.plan_id === id && validVersion(value.version) && response.headers.get("ETag") === `"${value.version}"`
+    && text(value.status) && (write || (value.terms && validVersion(value.number) && Array.isArray(value.history))));
+  return value;
+}

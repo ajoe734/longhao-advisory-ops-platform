@@ -260,6 +260,8 @@ class QuoteCommands:
                                           for item in tx.journal.entries("clarification") if item["head"] == quote.version]}
             if any(r.outcome == "accepted" for r in quote.receipts):
                 details.update(self.application(quote.snapshot))
+                if not quote.withdrawal:
+                    details.pop("contract_impact", None)
             rejected = [r for r in quote.receipts if r.outcome == "rejected"]
             if rejected:
                 details["customer_reason"] = rejected[-1].customer_reason
