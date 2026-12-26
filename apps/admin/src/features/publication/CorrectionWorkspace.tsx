@@ -76,6 +76,8 @@ export function CorrectionWorkspace({
   const replacementMatchesInput = replacementPublication !== null
     && replacementPublication.state === "published"
     && replacementPublication.id !== originalPublication.id
+    && (!originalPublication.signature_id || (replacementPublication.signature_id
+      && replacementPublication.signature_id !== originalPublication.signature_id))
     && replacementPublication.report_version_id !== originalPublication.report_version_id
     && (!originalPublication.published_at || !replacementPublication.published_at ||
       Date.parse(replacementPublication.published_at) >= Date.parse(originalPublication.published_at))

@@ -99,7 +99,7 @@ diff --git a/apps/admin/tests/ux5-delivery-history.mjs b/apps/admin/tests/ux5-de
 new file mode 100644
 --- /dev/null
 +++ b/apps/admin/tests/ux5-delivery-history.mjs
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,71 @@
 +// Run after npm run build, from apps/admin. jsdom does not measure layout.
 +import assert from "node:assert/strict";
 +import { createRequire } from "node:module";
@@ -112,7 +112,8 @@ new file mode 100644
 +test("S08.1 and S08.2 check the original version without granting a member ticket", async t => {
 +  const { JSDOM } = createRequire(resolve("package.json"))("jsdom");
 +  const dist = pathToFileURL(resolve("dist") + "/");
-+  const url = "https://synthetic.invalid/admin/?as=delivery#/deliveries";
++  const publication = crypto.randomUUID();
++  const url = "https://synthetic.invalid/admin/?as=delivery#/deliveries?publication=" + publication;
 +  const { window } = new JSDOM(readFileSync(new URL("index.html", dist), "utf8"), { url, pretendToBeVisual: true });
 +  t.after(() => window.close());
 +  Object.defineProperties(window, { innerWidth: { value: 1440 }, innerHeight: { value: 900 } });
@@ -121,7 +122,7 @@ new file mode 100644
 +  }
 +  const row = { id: crypto.randomUUID(), tenant_id: crypto.randomUUID(), customer_id: crypto.randomUUID(),
 +    version: 1, content_sha256: "a".repeat(64), channel: "legendflow", state: "unknown", purpose: "service",
-+    report_version_id: crypto.randomUUID(), publication_id: crypto.randomUUID(), link_check_available: true,
++    report_version_id: crypto.randomUUID(), publication_id: publication, link_check_available: true,
 +    allowed_actions: ["reconcile_delivery"], attempt_count: 1 };
 +  const notice = { ...row, id: crypto.randomUUID(), purpose: "withdrawn_notice", state: "failed",
 +    replaces_delivery_id: row.id, link_check_available: false, publication_state: "withdrawn", allowed_actions: [] };
@@ -136,6 +137,7 @@ new file mode 100644
 +      roles: ["delivery_operator"], group: "test", authorization: "synthetic-delivery",
 +    }] });
 +    assert.equal(u.pathname, "/api/v1/deliveries");
++    assert.equal(u.searchParams.get("publication_id"), publication);
 +    if (u.searchParams.has("check_delivery_id")) {
 +      assert.equal(u.searchParams.get("check_delivery_id"), row.id);
 +      assert.equal(u.searchParams.get("publication_id"), row.publication_id);
@@ -169,6 +171,33 @@ new file mode 100644
 +  assert.equal(button(), undefined);
 +  assert.ok(requests.every(([path, method]) => method === "GET" && !path.includes("/member/")));
 +});
+diff --git a/tests/modules/publication/ux5-correction-state.test.mjs b/tests/modules/publication/ux5-correction-state.test.mjs
+--- a/tests/modules/publication/ux5-correction-state.test.mjs
++++ b/tests/modules/publication/ux5-correction-state.test.mjs
+@@ -34,8 +34,8 @@
+ const original = {
+   id: crypto.randomUUID(), tenant_id: crypto.randomUUID(), report_version_id: crypto.randomUUID(),
+-  version: 3, state: "published", recipient_count: 17, valid_until: "2027-01-01T00:00:00Z",
++  signature_id: crypto.randomUUID(), version: 3, state: "published", recipient_count: 17, valid_until: "2027-01-01T00:00:00Z",
+   allowed_actions: ["link_publication_correction"],
+ };
+-const replacement = { ...original, id: crypto.randomUUID(), report_version_id: crypto.randomUUID(), allowed_actions: [] };
++const replacement = { ...original, signature_id: crypto.randomUUID(), id: crypto.randomUUID(), report_version_id: crypto.randomUUID(), allowed_actions: [] };
+ const ready = value => ({ kind: "ready", value });
+ const conflict = failedState(new M08ApiError({
+@@ -82,4 +82,12 @@
+ }
+ 
++test("replacement cannot reuse the original signature", t => {
++  const { render, calls } = mount(t);
++  render(ready(original), ready({ ...replacement, signature_id: original.signature_id }));
++  assert.equal(submit().disabled, true);
++  attemptSubmit();
++  assert.equal(calls.submits.length, 0);
++});
++
+ function attemptSubmit() {
+   click(submit());
 diff --git a/database/proposals/ux-v5/delivery/notice.sql b/database/proposals/ux-v5/delivery/notice.sql
 new file mode 100644
 --- /dev/null
