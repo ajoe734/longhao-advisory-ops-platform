@@ -68,6 +68,13 @@ class FixedClock:
         self.value += timedelta(seconds=seconds)
 
 
+@pytest.fixture(autouse=True)
+def isolated_journal(tmp_path, monkeypatch):
+    # Each test has an independent fake provider with the same synthetic keys.
+    # The workers within a test, including spawned processes, share one volume.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "delivery-state"))
+
+
 @pytest.fixture
 def m09():
     repository = InMemoryRepository()

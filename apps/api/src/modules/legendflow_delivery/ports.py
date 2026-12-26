@@ -420,6 +420,9 @@ class SendJournal:
     def __init__(self):
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         self.path = root / "longhao" / "delivery.sqlite3"
+        # During a restore, a replay can materialise a new message ID for a
+        # previously used provider key. In that mode even new jobs only look up.
+        self.lookup_only = os.environ.get("LONGHAO_DELIVERY_LOOKUP_ONLY", "0") != "0"
 
     @contextmanager
     def _transaction(self):
@@ -429,49 +432,91 @@ class SendJournal:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("CREATE TABLE IF NOT EXISTS dispatch (identity TEXT PRIMARY KEY, generation INTEGER NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS accepted (identity TEXT PRIMARY KEY, reference_hash TEXT)")
+                db.execute("CREATE TABLE IF NOT EXISTS provider_guard "
+                           "(key_hash TEXT PRIMARY KEY, first_identity TEXT NOT NULL, held INTEGER NOT NULL)")
                 yield db
         except (sqlite3.Error, OSError) as exc:
             raise DependencyUnavailableError("send journal unavailable", code="send_journal_unavailable") from exc
 
-    def requires_lookup(self, tenant: str, message: str, key: str, generation: int) -> bool:
-        """Check before local suppression. Only claim() can authorize the send."""
+    @staticmethod
+    def _hold(db, provider: str, identity: str) -> None:
+        # A replay or unknown history must not turn into an ordinary first send
+        # when the operator later switches off recovery mode.
+        db.execute("INSERT INTO provider_guard VALUES (?, ?, 1) "
+                   "ON CONFLICT(key_hash) DO UPDATE SET held=1", (provider, identity))
+
+    def before_lookup(self, tenant: str, message: str, key: str) -> None:
+        # Manual reconciliation and pending jobs can skip requires_lookup().
+        # Persist the hold before a provider timeout can interrupt the query.
+        if self.lookup_only:
+            with self._transaction() as db:
+                self._hold(db, canonical_hash([tenant, key]), canonical_hash([tenant, message, key]))
+
+    def reserve(self, tenant: str, message: str, key: str) -> None:
+        """Only the producer can record an unsent job. Never reset a previous claim."""
         identity = canonical_hash([tenant, message, key])
+        with self._transaction() as db:
+            if self.lookup_only:
+                self._hold(db, canonical_hash([tenant, key]), identity)
+                return
+            db.execute("INSERT INTO dispatch VALUES (?, -1) ON CONFLICT(identity) DO NOTHING", (identity,))
+
+    def _eligible(self, db, identity: str, provider: str, generation: int) -> bool:
+        row = db.execute("SELECT generation FROM dispatch WHERE identity=?", (identity,)).fetchone()
+        if self.lookup_only or row is None:
+            self._hold(db, provider, identity)
+            return False
+        if row[0] >= generation or db.execute("SELECT 1 FROM accepted WHERE identity=?", (identity,)).fetchone():
+            return False
+        # A restored publication can acquire a different local message ID.
+        # Only the ID that claimed this tenant/key may retry after rejection.
+        guard = db.execute("SELECT first_identity,held FROM provider_guard WHERE key_hash=?", (provider,)).fetchone()
+        return guard is None or guard == (identity, 0)
+
+    def requires_lookup(self, tenant: str, message: str, key: str, generation: int) -> bool:
+        """No reservation means missing history, not evidence that no send occurred."""
         try:
             with self._transaction() as db:
-                return db.execute(
-                    "SELECT 1 FROM accepted WHERE identity=? UNION ALL "
-                    "SELECT 1 FROM dispatch WHERE identity=? AND generation>=?",
-                    (identity, identity, generation),
-                ).fetchone() is not None
+                return not self._eligible(db, canonical_hash([tenant, message, key]),
+                                          canonical_hash([tenant, key]), generation)
         except DependencyUnavailableError:
             return True
 
     def claim(self, tenant: str, message: str, key: str, generation: int) -> bool:
-        identity = canonical_hash([tenant, message, key])
+        identity, provider = canonical_hash([tenant, message, key]), canonical_hash([tenant, key])
         try:
             with self._transaction() as db:
-                row = db.execute(
-                    "INSERT INTO dispatch SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM accepted WHERE identity=?) "
-                    "ON CONFLICT(identity) DO UPDATE SET generation=excluded.generation "
-                    "WHERE dispatch.generation < excluded.generation",
-                    (identity, generation, identity),
-                )
-                return row.rowcount == 1
+                # Eligibility and both claims must observe the same journal.
+                db.execute("BEGIN IMMEDIATE")
+                if not self._eligible(db, identity, provider, generation):
+                    return False
+                db.execute("INSERT OR IGNORE INTO provider_guard VALUES (?, ?, 0)", (provider, identity))
+                db.execute("UPDATE dispatch SET generation=? WHERE identity=?", (generation, identity))
+                return True
         except DependencyUnavailableError:
             return False
 
     def confirm(self, tenant: str, message: str, key: str, reference: str | None) -> None:
         # A confirmation is a veto only. Recovery always queries the provider.
+        identity, provider = canonical_hash([tenant, message, key]), canonical_hash([tenant, key])
         with self._transaction() as db:
-            db.execute("INSERT INTO accepted VALUES (?, ?) ON CONFLICT(identity) DO UPDATE "
-                       "SET reference_hash=excluded.reference_hash WHERE accepted.reference_hash IS NULL",
-                       (canonical_hash([tenant, message, key]), canonical_hash(reference) if reference else None))
+            self._hold(db, provider, identity)
+            original, = db.execute("SELECT first_identity FROM provider_guard WHERE key_hash=?", (provider,)).fetchone()
+            for target in {identity, original}:
+                db.execute("INSERT INTO accepted VALUES (?, ?) ON CONFLICT(identity) DO UPDATE "
+                           "SET reference_hash=excluded.reference_hash WHERE accepted.reference_hash IS NULL",
+                           (target, canonical_hash(reference) if reference else None))
 
     def agrees(self, tenant: str, message: str, key: str, result: SendOutcome) -> bool:
+        identity, provider = canonical_hash([tenant, message, key]), canonical_hash([tenant, key])
         with self._transaction() as db:
-            row = db.execute("SELECT reference_hash FROM accepted WHERE identity=?",
-                             (canonical_hash([tenant, message, key]),)).fetchone()
-        if row is None:
-            return True
-        return (result.outcome == "accepted"
-                and (row[0] is None or row[0] == canonical_hash(result.provider_message_id)))
+            if self.lookup_only or not db.execute("SELECT 1 FROM dispatch WHERE identity=?", (identity,)).fetchone():
+                self._hold(db, provider, identity)
+            guard = db.execute("SELECT first_identity,held FROM provider_guard WHERE key_hash=?", (provider,)).fetchone()
+            if guard and guard != (identity, 0):
+                if result.outcome != "accepted" or result.idempotency_key != key or not result.provider_message_id:
+                    return False
+            references = db.execute("SELECT reference_hash FROM accepted WHERE identity IN (?, ?)",
+                                    (identity, guard[0] if guard else identity)).fetchall()
+        return all(result.outcome == "accepted" and (previous is None or previous == canonical_hash(result.provider_message_id))
+                   for previous, in references)

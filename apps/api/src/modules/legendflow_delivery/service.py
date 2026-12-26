@@ -796,6 +796,7 @@ class LegendflowDeliveryService:
 
     def _lookup(self, tenant: str, message_id: str, channel: str, key: str, known_reference: str | None,
                 *, sent_timeout: bool = False) -> SendOutcome:
+        self.send_journal.before_lookup(tenant, message_id, key)
         result = self.channel_send.lookup(channel, key)
         if (not isinstance(result, SendOutcome) or result.outcome not in {"accepted", "rejected", "timeout", "unknown"}
                 or result.idempotency_key not in (None, key)
@@ -1846,9 +1847,9 @@ class LegendflowDeliveryService:
             self._queue_job(state, notice, now)
             self._emit_status_changed(state, notice, correlation_id=correlation_id, causation_id=event_id, now=now)
 
-    @staticmethod
-    def _queue_job(state: StoreState, message: Delivery, now: datetime) -> None:
+    def _queue_job(self, state: StoreState, message: Delivery, now: datetime) -> None:
         tenant = message.tenant_id
+        self.send_journal.reserve(tenant, message.id, message.provider_idempotency_key)
         job = DispatchJob(id=new_id(), tenant_id=tenant, version=1, created_at=now, updated_at=now,
                           message_id=message.id, status="pending")
         state.jobs[tenant, job.id] = job
