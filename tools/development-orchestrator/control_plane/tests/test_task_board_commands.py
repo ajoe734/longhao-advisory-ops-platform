@@ -315,6 +315,57 @@ class FailedEvidenceBoard(DispatchEnvironmentIsolation):
 
 
 class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
+    def test_changed_failure_url_retires_only_the_old_request(self):
+        self.call("blocker", "Await assessment", "Codex2")
+        before = self.board()
+        self.request(actor="Supervisor")
+        for suffix in ("7/job/89", "10/job/11"):
+            with self.subTest(suffix=suffix):
+                old = self.task()["acceptance_review_request"]["request_id"]
+                url = "https://github.com/example/project/actions/runs/" + suffix
+                observation = {**self.ci, "CI_RUN_URL": url}
+                self.call("reconcile-candidate", actor="Supervisor", **observation)
+                self.assertEqual(self.task(), {**before["tasks"][0], "ci_run_url": url})
+                self.assertIsNone(self.decision())
+                self.request(reject=True)
+                self.call("decline-acceptance-review", old, "Stale evidence", actor="Codex2",
+                          ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), reject=True)
+                self.snapshot["ci_run_url"] = url
+                self.request(actor="Supervisor")
+                renewed = self.task()
+                self.assertNotEqual(renewed["acceptance_review_request"]["request_id"], old)
+                self.call("decline-acceptance-review", old, "Stale id", actor="Codex2",
+                          ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), reject=True)
+                self.call("reconcile-candidate", actor="Supervisor", **observation)
+                self.request(reject=True)
+                self.assertEqual(self.task(), renewed)
+                self.assertEqual(self.decision().target_agent, "Codex2")
+                self.assertEqual(self.board()["blockers"], before["blockers"])
+        self.call("decline-acceptance-review", self.task()["acceptance_review_request"]["request_id"],
+                  "Findings", actor="Codex2", ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot))
+        self.assertEqual(self.task()["ci_status"], "failure")
+        self.assertEqual(self.board()["blockers"], before["blockers"])
+
+    def test_changed_head_revokes_review_without_releasing_the_blocker(self):
+        self.call("blocker", "Await assessment", "Codex2")
+        self.request(actor="Supervisor")
+        before = self.board()
+        changed = {**self.ci, "CANDIDATE_HEAD_SHA": self.product}
+        for observation in (changed, changed, self.ci):
+            self.call("reconcile-candidate", actor="Supervisor", **observation)
+            task = self.task()
+            self.assertEqual(task["status"], "blocked")
+            self.assertIsNone(self.decision())
+            for key in ("waiting_for", "next", "acceptance", "candidate_generation"):
+                self.assertEqual(task[key], before["tasks"][0][key])
+            for key in ("candidate_sha", "candidate_review_handoff", "acceptance_review_request"):
+                self.assertNotIn(key, task)
+            self.assertEqual(self.board()["blockers"], before["blockers"])
+            self.request(reject=True)
+        self.call("resume-blocked", "in_progress", "Repair now authorized", actor="Supervisor")
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.assertEqual(self.board()["blockers"][0]["status"], "resolved")
+
     def test_rejects_missing_or_invalidated_handoff_and_ordinary_failure(self):
         initial = self.board()
         handoff = self.task()["candidate_review_handoff"]
