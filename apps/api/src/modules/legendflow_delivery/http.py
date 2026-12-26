@@ -117,6 +117,7 @@ class M09Controller:
             return self.service.set_communication_preference(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "list_deliveries":
             return self.service.list_deliveries(
+                publication_id=query.get("publication_id"), customer_id=query.get("customer_id"),
                 context, state_filter=query.get("state"), cursor=query.get("cursor"),
                 limit=self._limit(query.get("limit")), as_of=self._as_of(query.get("as_of")), correlation_id=correlation_id,
             )

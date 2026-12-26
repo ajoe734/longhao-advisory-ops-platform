@@ -233,6 +233,9 @@ class M09EventConsumer:
             # instead of leaving them visible as pending/queued until the
             # worker next leases them.
             cancelled = self.service.cancel_queued_deliveries(state, tenant_id, payload["publication_id"], "publication_withdrawn")
+            if payload["notify_recipients"] is True:
+                self.service.queue_notices(state, projection, envelope["correlation_id"], envelope["event_id"])
+                return f"publication_marked_withdrawn:cancelled={cancelled}:notify"
             return f"publication_marked_withdrawn:cancelled={cancelled}"
 
         if event_type == "publication.corrected":
@@ -247,6 +250,8 @@ class M09EventConsumer:
             # replacement was dispatched before or after this event arrives.
             state.correction_links[(tenant_id, payload["replacement_publication_id"])] = payload["publication_id"]
             linked = self.service.link_correction_deliveries(state, tenant_id, payload["publication_id"], payload["replacement_publication_id"])
+            self.service.cancel_queued_deliveries(state, tenant_id, payload["publication_id"], "publication_corrected")
+            self.service.queue_notices(state, projection, envelope["correlation_id"], envelope["event_id"])
             return f"publication_marked_corrected:linked={linked}"
 
         if event_type == "crm.suppression_changed":

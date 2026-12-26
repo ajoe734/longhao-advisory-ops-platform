@@ -215,13 +215,14 @@ class _Unit:
             self.load_receipts(state)
         if area == "webhook":
             self.load_webhook_nonces(state)
+            self.load_inbox(state)
         if area in ("staff_list", "webhook", "reconcile", "redrive", "dispatch", "lease", "process", "consumer"):
             self.load_jobs(state)
         if area in ("channel", "dispatch", "process", "consumer"):
             self.load_channel_bindings(state)
         if area in ("preference", "dispatch", "process", "consumer"):
             self.load_preferences(state)
-        if area in ("feed", "dispatch", "process", "consumer", "redrive", "report_access"):
+        if area in ("feed", "staff_list", "webhook", "dispatch", "process", "consumer", "redrive", "report_access"):
             self.load_publications(state)
             self.load_revoked_signatures(state)
             self.load_terminated_customers(state)

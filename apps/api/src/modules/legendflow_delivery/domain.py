@@ -177,6 +177,10 @@ class Delivery:
     last_error_code: str | None = None
     replaces_delivery_id: str | None = None
 
+    @property
+    def is_notice(self) -> bool:
+        return self.purpose in {"corrected_notice", "withdrawn_notice"}
+
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
             "id": self.id,
