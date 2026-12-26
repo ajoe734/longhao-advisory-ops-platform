@@ -9,11 +9,12 @@ from uuid import UUID, uuid4, uuid5
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
-from . import finding_extension
+from . import finding_extension, workpaper_response
 from .evidence import AUDITOR, OWNER, M14AuditEvidence, audit_schema, directory, wire_time
 from .finding_extension import DECIDE_EXTENSION, DECIDED, REQUEST_EXTENSION, REQUESTED
 from .repository import SyntheticPlans
 from .population import CAPACITY, digest, lock_selection, select, selection_complete
+from .workpaper_response import RESPOND_WORKPAPER, WORKPAPER_RESPONDED
 
 PLAN = "audit_plan"
 CREATE = "create_audit_plan"
@@ -25,8 +26,9 @@ FINDING = "create_audit_finding"
 REMEDIATE = "submit_audit_remediation"
 REVIEW = "review_audit_finding"
 REPORT = "issue_audit_report"
-# Extensions stay out of both published finding shapes until OpenAPI admits them.
+# Extensions and workpaper responses stay out of published shapes until OpenAPI admits them.
 _FINDING_UNPUBLISHED = {"extensions"}
+_WORKPAPER_UNPUBLISHED = {"responses"}
 _FINDING_PRIVATE = {"workpaper_id", "created_by", "created_at"} | _FINDING_UNPUBLISHED
 _SUMMARY = ("id", "version", "title", "kind", "state", "lead_id", "reviewer_id")
 
@@ -41,6 +43,13 @@ def _assigned(record: dict, actor: Principal) -> bool:
 
 def _owns(finding: dict, actor: Principal) -> bool:
     return OWNER <= actor.roles and str(actor.actor_id) == finding["owner_id"]
+
+
+def _workpaper_owner_findings(record: dict, workpaper_id: str, actor: Principal) -> list[dict]:
+    return [
+        finding for finding in record["findings"]
+        if finding["workpaper_id"] == workpaper_id and _owns(finding, actor)
+    ]
 
 
 def _item(records: list[dict], identifier: str, code: str) -> dict:
@@ -93,10 +102,12 @@ class AuditService:
             WORKPAPER: self._workpaper, FINDING: self._finding, REMEDIATE: self._remediate,
             REVIEW: self._review, REPORT: self._report,
             REQUEST_EXTENSION: self._request_extension, DECIDE_EXTENSION: self._decide_extension,
+            RESPOND_WORKPAPER: self._respond_workpaper,
         }
         for name, handler in self.commands.items():
             self.bus.register(HandlerSpec(
-                f"m14.{name}", PLAN, "M14", OWNER if name in {REMEDIATE, REQUEST_EXTENSION} else AUDITOR, handler,
+                f"m14.{name}", PLAN, "M14",
+                OWNER if name in {REMEDIATE, REQUEST_EXTENSION, RESPOND_WORKPAPER} else AUDITOR, handler,
             ))
 
     def _record(self, actor: Principal, plan_id: UUID) -> dict:
@@ -110,14 +121,29 @@ class AuditService:
         _plan_visibility(record, actor)
         return self._view(record, actor)
 
-    def check_access(self, actor: Principal, plan_id: UUID, finding_id: UUID | None, *, owner: bool) -> None:
+    def check_access(self, actor: Principal, plan_id: UUID, finding_id: UUID | None, *,
+                     workpaper_id: UUID | None = None, owner: bool) -> None:
         record = self._record(actor, plan_id)
         if owner:
+            if workpaper_id is not None:
+                paper = _item(record["workpapers"], str(workpaper_id), "AUDIT_WORKPAPER_NOT_FOUND")
+                if not _workpaper_owner_findings(record, paper["id"], actor):
+                    raise PlatformError(404, "AUDIT_WORKPAPER_NOT_FOUND")
+                return
             target = _item(record["findings"], str(finding_id), "AUDIT_FINDING_NOT_FOUND")
             if not _owns(target, actor):
                 raise PlatformError(404, "AUDIT_FINDING_NOT_FOUND")
         else:
             _plan_visibility(record, actor)
+
+    def read_workpaper_responses(self, actor: Principal, plan_id: UUID, workpaper_id: UUID) -> dict:
+        record = self._record(actor, plan_id)
+        paper = _item(record["workpapers"], str(workpaper_id), "AUDIT_WORKPAPER_NOT_FOUND")
+        if _assigned(record, actor):
+            return workpaper_response.view(record, paper)
+        if _workpaper_owner_findings(record, paper["id"], actor):
+            return workpaper_response.view(record, paper, actor_id=str(actor.actor_id))
+        raise PlatformError(404, "AUDIT_WORKPAPER_NOT_FOUND")
 
     def read_finding_extensions(self, actor: Principal, plan_id: UUID, finding_id: UUID) -> dict:
         record = self._record(actor, plan_id)
@@ -181,6 +207,8 @@ class AuditService:
             **{key: value for key, value in record.items()
                if key not in {"population", "sampling_policy", "sampling", "sample_lock"}},
             "samples": [{key: value for key, value in sample.items() if key != "snapshot"} for sample in record["samples"]],
+            "workpapers": [{key: value for key, value in paper.items() if key not in _WORKPAPER_UNPUBLISHED}
+                           for paper in record["workpapers"]],
             "findings": [{key: value for key, value in finding.items() if key not in _FINDING_UNPUBLISHED}
                          for finding in record["findings"]],
             "allowed_actions": actions,
@@ -311,6 +339,31 @@ class AuditService:
         paper = {"id": _new_id(cmd), "created_at": wire_time(), "created_by": str(actor.actor_id), **cmd.payload}
         record["workpapers"].append(paper)
         return self._complete(record, cmd, actor, "workpaper", focus_id=paper["id"])
+
+    def _respond_workpaper(self, record, cmd: Command, actor: Principal) -> HandlerResult:
+        if not record:
+            raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
+        body = workpaper_response.request_body(cmd.payload)
+        paper = _item(record["workpapers"], body["workpaper_id"], "AUDIT_WORKPAPER_NOT_FOUND")
+        owned = _workpaper_owner_findings(record, paper["id"], actor)
+        if not owned:
+            raise PlatformError(404, "AUDIT_WORKPAPER_NOT_FOUND")
+        if str(actor.actor_id) in (record["lead_id"], record["reviewer_id"]):
+            raise PlatformError(403, "AUDIT_INDEPENDENT_REVIEW_REQUIRED")
+        if record["state"] not in {"fieldwork", "evidence_ready"}:
+            raise PlatformError(409, "AUDIT_STATE_CONFLICT")
+        if all(finding["state"] == "closed" for finding in owned):
+            raise PlatformError(409, "AUDIT_FINDING_STATE_CONFLICT")
+        workpaper_response.add(
+            paper, body, identifier=_new_id(cmd), actor_id=str(actor.actor_id),
+            responsible_unit=owned[0]["responsible_unit"],
+        )
+        done = self._complete(record, cmd, actor, "workpaper", focus_id=paper["id"])
+        return replace(
+            done,
+            response={"workpaper_responses": workpaper_response.view(record, paper, actor_id=str(actor.actor_id))},
+            changed_fields=(WORKPAPER_RESPONDED,),
+        )
 
     def _finding(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"fieldwork", "evidence_ready"})

@@ -18,6 +18,7 @@ from .evidence import wire_time
 from .finding_extension import DECIDED, REQUESTED
 from .population import digest
 from .repository import AuditProviders, ObjectRef
+from .workpaper_response import WORKPAPER_RESPONDED
 
 
 def unavailable():
@@ -139,7 +140,7 @@ class PostgresRepository:
                      snapshot_id(pid, version))
             insert(tx.db, "core.idempotency_record", tenant_id=tx.tenant, actor_id=principal.actor_id,
                    operation=command.name, idempotency_key=command.idempotency_key, request_sha256=fingerprint,
-                   response_status=201 if action in {"create", "sample", "workpaper", "finding", "report", REQUESTED} else 200,
+                   response_status=201 if action in {"create", "sample", "workpaper", "finding", "report", REQUESTED, WORKPAPER_RESPONDED} else 200,
                    redacted_response=Jsonb({"plan_id": str(pid), "version": version, "event_id": str(event_id)}),
                    completed_at=wire_time(), expires_at="infinity")
             return CommandResult(pid, version, outcome.response, (event_id,))
@@ -209,9 +210,9 @@ class Transaction:
         if action == "sample":
             self.capture(plan, parent)
             return
-        if action in {REQUESTED, DECIDED}:
-            # 0007 admits no extension kind. The immutable version snapshot written
-            # by execute keeps the whole history, so nothing is stored as a review.
+        if action in {REQUESTED, DECIDED, WORKPAPER_RESPONDED}:
+            # 0007 admits no extension or workpaper_response kind. The immutable version snapshot written
+            # by execute keeps the whole history, so nothing is stored as a review or workpaper.
             return
 
         parent_id = None

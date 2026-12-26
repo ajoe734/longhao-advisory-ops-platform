@@ -19,11 +19,12 @@ from .repository import AuditConfig, SyntheticPlans
 from .evidence import AUDITOR, OWNER, M14AuditEvidence, directory
 from .finding_extension import DECIDE_EXTENSION, REQUEST_EXTENSION
 from .service import APPROVE, CREATE, FINDING, PLAN, REMEDIATE, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER, AuditService
+from .workpaper_response import EVIDENCE_STATUSES, RESPOND_WORKPAPER
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
 _ETAG = re.compile(rb'^"([1-9][0-9]{0,17})"$')
-_OWNER_COMMANDS = {REMEDIATE, REQUEST_EXTENSION}
-_EXTENSION_COMMANDS = {REQUEST_EXTENSION, DECIDE_EXTENSION}
+_OWNER_COMMANDS = {REMEDIATE, REQUEST_EXTENSION, RESPOND_WORKPAPER}
+_AUDITED_REFUSAL_COMMANDS = {REQUEST_EXTENSION, DECIDE_EXTENSION, RESPOND_WORKPAPER}
 
 
 def _object(**properties) -> dict:
@@ -31,9 +32,9 @@ def _object(**properties) -> dict:
 
 
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 2000}
-# Local until the contract steward publishes both requests in OpenAPI. The
+# Local until the contract steward publishes these requests in OpenAPI. The
 # number and length of extensions are TBD, so no limit is stated here.
-_EXTENSION_SCHEMAS = {
+_LOCAL_SCHEMAS = {
     "AuditFindingExtensionRequest": _object(
         reason=_TEXT, interim_controls=_TEXT, residual_risk=_TEXT,
         requested_due_on={"type": "string", "format": "date"},
@@ -41,6 +42,15 @@ _EXTENSION_SCHEMAS = {
     "AuditFindingExtensionDecision": _object(
         decision={"type": "string", "enum": ["approve", "reject"]}, note=_TEXT,
     ),
+    "AuditWorkpaperResponseRequest": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "explanation": _TEXT,
+            "evidence_status": {"type": "string", "enum": list(EVIDENCE_STATUSES)},
+        },
+        "required": ["explanation"],
+    },
 }
 
 
@@ -51,7 +61,7 @@ def _components() -> dict:
 
 @lru_cache(maxsize=16)
 def _validator(name: str) -> Draft202012Validator:
-    schema = _EXTENSION_SCHEMAS.get(name) or {
+    schema = _LOCAL_SCHEMAS.get(name) or {
         "$ref": f"#/components/schemas/{name}", "components": _components(),
     }
     return Draft202012Validator(schema, format_checker=FormatChecker())
@@ -156,24 +166,29 @@ def register(runtime) -> None:
         return principal
 
     def response(plan: dict, status=200, replayed: bool | None = None):
-        version = next((plan[key] for key in ("finding", "extension") if key in plan), plan)["version"]
+        version = next(
+            (plan[key] for key in ("finding", "extension", "workpaper_responses") if key in plan),
+            plan,
+        )["version"]
         headers = {"ETag": f'"{version}"'}
         if replayed is not None:
             headers["Idempotency-Replayed"] = str(replayed).lower()
         return JSONResponse(plan, status_code=status, headers=headers)
 
-    async def mutate(request, name, schema, *, plan_id=None, finding_id=None, extension_id=None, status=200):
+    async def mutate(request, name, schema, *, plan_id=None, finding_id=None, workpaper_id=None, extension_id=None, status=200):
         owner = name in _OWNER_COMMANDS
         principal = authenticate(request)
         correlation = UUID(request.state.correlation_id)
         try:
             admit(principal, OWNER if owner else AUDITOR)
             if name != CREATE:
-                await run_in_threadpool(audit.check_access, principal, plan_id, finding_id, owner=owner)
+                await run_in_threadpool(
+                    audit.check_access, principal, plan_id, finding_id, workpaper_id=workpaper_id, owner=owner,
+                )
         except PlatformError as error:
-            # These refusals precede the bus. Extensions must still leave a denial
-            # entry. The request is not parsed yet, so the entry names only the plan.
-            if name in _EXTENSION_COMMANDS and audit is not None and error.status in {403, 404}:
+            # These refusals precede the bus. Extensions and workpaper responses
+            # must still leave a denial entry naming only the plan.
+            if name in _AUDITED_REFUSAL_COMMANDS and audit is not None and error.status in {403, 404}:
                 refused = Command(f"m14.{name}", PLAN, plan_id, 0, "", {}, correlation)
                 await run_in_threadpool(audit.bus.store.record_denial, refused, principal, error.code)
             raise
@@ -184,6 +199,8 @@ def register(runtime) -> None:
         body = await _request_body(request, schema)
         if finding_id is not None:
             body["finding_id"] = str(finding_id)
+        if workpaper_id is not None:
+            body["workpaper_id"] = str(workpaper_id)
         if extension_id is not None:
             body["extension_id"] = str(extension_id)
         command = Command(f"m14.{name}", PLAN, plan_id, version, key, body, correlation)
@@ -235,6 +252,16 @@ def register(runtime) -> None:
     @router.post("/plans/{plan_id}/workpapers", status_code=201, operation_id=WORKPAPER)
     async def workpaper(request: Request, plan_id: UUID):
         return await mutate(request, WORKPAPER, "AuditWorkpaperRequest", plan_id=plan_id, status=201)
+
+    @router.get("/plans/{plan_id}/workpapers/{workpaper_id}/responses", operation_id="list_audit_workpaper_responses")
+    def workpaper_responses(request: Request, plan_id: UUID, workpaper_id: UUID):
+        principal = actor(request, AUDITOR | OWNER)
+        return response(audit.read_workpaper_responses(principal, plan_id, workpaper_id))
+
+    @router.post("/plans/{plan_id}/workpapers/{workpaper_id}/responses", status_code=201, operation_id=RESPOND_WORKPAPER)
+    async def respond_workpaper(request: Request, plan_id: UUID, workpaper_id: UUID):
+        return await mutate(request, RESPOND_WORKPAPER, "AuditWorkpaperResponseRequest",
+                            plan_id=plan_id, workpaper_id=workpaper_id, status=201)
 
     @router.post("/plans/{plan_id}/findings", status_code=201, operation_id=FINDING)
     async def finding(request: Request, plan_id: UUID):

@@ -1183,7 +1183,6 @@ def test_gap_g4_a_e02_plan_change_creates_linked_new_version_with_resource_impac
     assert linked["supersedes_plan_id"] == plan["id"] and linked["resource_impact"] == impact["resource_impact"]
 
 
-@product_gap(reason="G5a: the responsible unit has no endpoint to explain a workpaper gap")
 def test_gap_g5a_b_n01_responsible_unit_can_explain_without_rewriting_the_original(platform, schemas):
     """UC-20-B Step 3: the unit adds an explanation and the original event stays as captured."""
     client, runtime = platform

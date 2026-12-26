@@ -5,6 +5,7 @@ export const planStates = { draft: "待範圍核定", fieldwork: "取證中", ev
 export const findingStates = { open: "待改善", submitted: "待獨立複查", returned: "退回補正", closed: "已結案" };
 export const severities = { low: "低", medium: "中", high: "高", critical: "重大" };
 export const units = { finance: "財會", customer_service: "客服" };
+export const evidenceStatuses = { supplemental_explanation: "補充說明", original_not_found: "明示原紀錄不存在" };
 export const outcomes = { success: "成功", failed: "失敗", denied: "拒絕" };
 export const sources = {
   invoice: "應收", payment: "收款", settlement_import: "結算匯入", reconciliation_item: "對帳項目",
@@ -66,6 +67,24 @@ export type FindingExtensions = ExtensionDeadlines & {
   policy_status: "TBD";
 };
 export type FindingExtensionReceipt = { extension: FindingExtensions };
+export type WorkpaperResponseEntry = {
+  id: string;
+  actor_id: string;
+  responsible_unit: keyof typeof units;
+  at: string;
+  explanation: string;
+  evidence_status: keyof typeof evidenceStatuses;
+  workpaper_sha256: string;
+  sha256: string;
+};
+export type WorkpaperResponses = {
+  plan_id: string;
+  version: number;
+  workpaper_id: string;
+  plan_state: keyof typeof planStates;
+  responses: WorkpaperResponseEntry[];
+};
+export type WorkpaperResponseReceipt = { workpaper_responses: WorkpaperResponses };
 export type Assignment = Finding & { plan_id: string; version: number };
 export type PlanSummary = {
   id: string; version: number; title: string; kind: keyof typeof kinds;
@@ -124,6 +143,7 @@ const problems: Record<string, string> = {
   AUDIT_REPORT_NOT_READY: "請確認證據已封存、每筆樣本都有底稿、所有缺失均已獨立結案。",
   AUDIT_PERIOD_INVALID: "結束日須晚於起始日。",
   AUDIT_FINDING_NOT_FOUND: "找不到缺失或已無權檢視，請重新載入工作區。",
+  AUDIT_WORKPAPER_NOT_FOUND: "找不到查核底稿或已無權檢視，請重新載入工作區。",
   AUDIT_EXTENSION_PENDING: "此缺失已有待核定的展延申請，請先查詢展延紀錄並等待核定。",
   AUDIT_EXTENSION_DECIDED: "此展延申請已完成核定，請重新查詢展延紀錄。",
   AUDIT_EXTENSION_NOT_FOUND: "找不到指定的展延申請，請重新查詢展延紀錄。",
@@ -216,6 +236,19 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
         : saved.effective_due_on === decision.effective_due_on;
     }
     return false;
+  }
+  if (segment === "workpapers" && Boolean(findingId) && action === "responses") {
+    const saved = (result as { workpaper_responses?: WorkpaperResponses })?.workpaper_responses;
+    const entry = saved?.responses?.at(-1);
+    const expectedStatus = data.evidence_status ?? "supplemental_explanation";
+    return Boolean(
+      saved && saved.plan_id === planId && saved.workpaper_id === findingId && saved.version === expected
+      && Array.isArray(saved.responses) && entry
+      && typeof entry.id === "string" && entry.id.length > 0
+      && typeof entry.sha256 === "string" && entry.sha256.length > 0
+      && typeof entry.workpaper_sha256 === "string" && entry.workpaper_sha256.length > 0
+      && entry.explanation === data.explanation && entry.evidence_status === expectedStatus,
+    );
   }
   if (action === "remediation") {
     const row = (result as { finding?: Assignment })?.finding;

@@ -6,6 +6,7 @@ import {
 import { SourceSelection } from "./SourceSelection";
 import { FindingDeadline } from "./FindingDeadline";
 import { FindingExtension } from "./FindingExtension";
+import { WorkpaperResponsesPanel } from "./WorkpaperResponses";
 import type { CommandIntent } from "./CommandAttempts";
 import { Action, Choice, Input, Note, PlanTenant, UnknownCommands, field } from "./forms";
 
@@ -197,6 +198,7 @@ export function PlanDetail({ api, plan, owners, onSave, onExtensionSaved }: {
     {plan.workpapers.map((row) => <details id={`audit-paper-${row.id}`} tabIndex={-1} key={row.id}>
       <summary>{row.title}</summary><p>{row.procedure}</p><p>{row.conclusion}</p>
       <p>取證來源 {refLinks("sample", row.sample_ids, samples)}</p>
+      <WorkpaperResponsesPanel api={api} planId={plan.id} workpaperId={row.id} />
     </details>)}
     {can("create_audit_workpaper") && <Action scope="target" label="新增底稿" version={plan.version} onSaved={saveMatchingPlan} submit={(form, intent) =>
       post("workpapers", {
