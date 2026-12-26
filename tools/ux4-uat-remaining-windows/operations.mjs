@@ -812,8 +812,8 @@ async function runFlowStandard(ctx) {
 
   await ctx.visit("analyst-signer", `/support/${standard.case_id}`);
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "fulfillment_35_min", ctx.page.locator("#main"), "35 分鐘");
-  await textIncludes(ctx, "fulfillment_contract_service", ctx.page.locator("#main"), standard.contract_service_id);
+  await waitTextInMain(ctx, "fulfillment_35_min", "35 分鐘");
+  await waitTextInMain(ctx, "fulfillment_contract_service", standard.contract_service_id);
   const historyBtn = ctx.page.getByRole("button", { name: "案件歷程" }).first();
   if (await historyBtn.count() > 0) {
     await historyBtn.click();
@@ -1011,17 +1011,20 @@ async function runScreen(ctx) {
       await ctx.visit("analyst", `/reviews/${draft}`);
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "F05_visible", ctx.page.locator("#main"), draft);
-      const openVer = ctx.page.getByRole("button", { name: "開啟目前報告版本" });
-      if (await openVer.count() > 0) {
-        await openVer.click();
-        ctx.interact("click", "開啟目前報告版本");
-        await waitNotLoading(ctx.page);
+      await waitTextInMain(ctx, "F05_visible", draft);
+      const reloadBtn = ctx.page.getByRole("button", { name: "重新載入" }).first();
+      if (await reloadBtn.count() > 0) {
+        await observeJson(
+          ctx,
+          `/api/v1/review-cases/${draft}/research-workbench`,
+          () => reloadBtn.click(),
+        );
+        ctx.interact("click", "重新載入");
       } else {
-        const fallback = ctx.page.locator("#main details summary, #main button:not([disabled])").first();
-        await fallback.click();
-        ctx.interact("click", "展開審閱資訊");
-        await waitNotLoading(ctx.page);
+        const summary = ctx.page.locator("#main details summary").first();
+        await summary.waitFor({ state: "visible" });
+        await summary.click();
+        ctx.interact("click", "展開訊號與覆核證據");
       }
       await ctx.after();
       ctx.item.original_ids = { review_case_id: draft, model_version: model.version, version: 1 };
@@ -1216,21 +1219,21 @@ async function runScreen(ctx) {
       ctx.item.original_ids = { material_id: material, version: 1 };
       break;
     }
-    case "F18":
-      await runGenericScreenCheck(ctx, {
-        role: "internal-auditor",
-        hash: "/audit/evidence",
-        expectedText: "年度／專案稽核",
-        interactFn: async () => {
-          const btn = ctx.page.locator("#main button[aria-pressed]").first();
-          if (await btn.count() > 0) {
-            await btn.click();
-            ctx.interact("click", "選取稽核計畫");
-          }
-        },
-        originalIds: { audit_plan_id: audit.plan_id ?? audit.id ?? "seeded", version: 1 },
-      });
+    case "F18": {
+      await ctx.visit("internal-auditor", "/audit/evidence");
+      await waitNotLoading(ctx.page);
+      await ctx.before();
+      await openAuditPlansTab(ctx);
+      const planBtn = ctx.page.locator("#main .audit-workspace ul button[aria-pressed]").first();
+      if (await planBtn.count() > 0) {
+        await planBtn.click();
+        ctx.interact("click", "選取稽核計畫");
+        await waitNotLoading(ctx.page);
+      }
+      await ctx.after();
+      ctx.item.original_ids = { audit_plan_id: audit.plan_id ?? audit.id ?? "seeded", version: 1 };
       break;
+    }
     case "F19":
       await runGenericScreenCheck(ctx, {
         role: "hr-operator",
@@ -1608,8 +1611,8 @@ async function runInteraction(ctx) {
       ctx.interact("click", "檢視異人核決權限");
       await ctx.visit("service-supervisor", `/support/${support.complaint}`);
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "handoff_complaint_section", ctx.page.locator("#main"), "原案件交接");
-      await textIncludes(ctx, "handoff_complaint_queue", ctx.page.locator("#main"), "獨立法遵／申訴");
+      await waitTextInMain(ctx, "handoff_complaint_section", "原案件交接");
+      await waitTextInMain(ctx, "handoff_complaint_queue", "獨立法遵／申訴");
       const historyBtn = ctx.page.getByRole("button", { name: "案件歷程" }).first();
       if (await historyBtn.count() > 0) {
         await historyBtn.click();
@@ -2209,6 +2212,7 @@ async function runUc19(ctx) {
     case "UC-19.normal": {
       await ctx.visit("analyst-signer", "/admin/access");
       await waitNotLoading(ctx.page);
+      await ctx.page.locator("#main").getByText("沿革與證據", { exact: false }).first().waitFor({ state: "visible" });
       await ctx.before();
       const proposeDetails = ctx.page.locator("details").filter({ hasText: "提出人員異動或申報" }).first();
       if (await proposeDetails.count() === 0) {
@@ -2305,6 +2309,14 @@ async function runUc19(ctx) {
   }
 }
 
+async function openAuditPlansTab(ctx) {
+  const plansTab = ctx.page.getByRole("button", { name: "稽核計畫與改善", exact: true });
+  await plansTab.waitFor({ state: "visible" });
+  await plansTab.click();
+  ctx.interact("click", "稽核計畫與改善");
+  await waitTextInMain(ctx, "audit_plans_heading", "年度／專案稽核");
+}
+
 async function runUc20(ctx) {
   const { audit } = ctx.records;
   switch (ctx.item.id) {
@@ -2312,11 +2324,12 @@ async function runUc20(ctx) {
       await ctx.visit("internal-auditor", "/audit/evidence");
       await waitNotLoading(ctx.page);
       await ctx.before();
-      const btn = ctx.page.locator("#main button[aria-pressed]").first();
+      await openAuditPlansTab(ctx);
+      const btn = ctx.page.locator("#main .audit-workspace ul button[aria-pressed]").first();
       await btn.click();
       ctx.interact("click", "選取稽核計畫");
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "uc20_plan_selected", ctx.page.locator("#main"), "證據包封存");
+      await waitTextInMain(ctx, "uc20_plan_selected", "證據包封存");
       await ctx.after();
       ctx.item.original_ids = { audit_plan_id: audit.plan_id ?? audit.id ?? "seeded", version: 1 };
       break;
@@ -2325,7 +2338,9 @@ async function runUc20(ctx) {
       await ctx.visit("internal-auditor", "/audit/evidence");
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await ctx.page.locator("#main button[aria-pressed]").first().click();
+      await openAuditPlansTab(ctx);
+      await ctx.page.locator("#main .audit-workspace ul button[aria-pressed]").first().click();
+      ctx.interact("click", "選取稽核計畫");
       await waitNotLoading(ctx.page);
       const sampleSummary = ctx.page.locator("details[id^='audit-sample-'] summary").first();
       if (await sampleSummary.count() > 0) {
@@ -2335,7 +2350,7 @@ async function runUc20(ctx) {
         ctx.interact("click", "唯讀查看原始證據");
         await waitNotLoading(ctx.page);
       }
-      await textIncludes(ctx, "uc20_evidence_pack_sha", ctx.page.locator("#main"), "SHA-256");
+      await waitTextInMain(ctx, "uc20_evidence_pack_sha", "SHA-256");
       await ctx.after();
       ctx.item.original_ids = { audit_plan_id: audit.plan_id ?? audit.id ?? "seeded", version: 1 };
       break;
@@ -2354,8 +2369,9 @@ async function runUc20(ctx) {
       await ctx.visit("audit-reviewer", "/audit/evidence");
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "uc20_reviewer_workspace", ctx.page.locator("#main"), "年度／專案稽核");
-      const planBtn = ctx.page.locator("#main button[aria-pressed]").first();
+      await openAuditPlansTab(ctx);
+      await waitTextInMain(ctx, "uc20_reviewer_workspace", "年度／專案稽核");
+      const planBtn = ctx.page.locator("#main .audit-workspace ul button[aria-pressed]").first();
       if (await planBtn.count() > 0) {
         await planBtn.click();
         ctx.interact("click", "開啟稽核計畫進行獨立複查");
@@ -2373,8 +2389,8 @@ async function runUc20(ctx) {
       await ctx.visit("audit-reviewer", "/audit/evidence");
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "uc20_reviewer_report_check", ctx.page.locator("#main"), "年度／專案稽核");
-      ctx.interact("click", "檢視獨立複查入口");
+      await openAuditPlansTab(ctx);
+      await waitTextInMain(ctx, "uc20_reviewer_report_check", "年度／專案稽核");
       await ctx.after();
       ctx.item.original_ids = { audit_plan_id: audit.plan_id ?? audit.id ?? "seeded", version: 1 };
       ctx.setNotRun(
@@ -2466,25 +2482,59 @@ async function runUc21(ctx) {
       await ctx.visit("delivery-operator", "/operations/jobs");
       await waitNotLoading(ctx.page);
       await ctx.before();
-      const stateSelect = ctx.page.locator(".recovery-filters").getByLabel("結果");
-      await stateSelect.selectOption("unknown");
-      await ctx.page.locator(".recovery-filters").getByLabel("原物件／Correlation ID／Provider").fill(recovery.recoverable);
+      const filters = ctx.page.locator(".recovery-filters");
+      await filters.getByLabel("原物件／Correlation ID／Provider").fill(recovery.recoverable);
       ctx.interact("fill", "原物件查詢", recovery.recoverable);
-      await observeJson(ctx, "/api/v1/operations/recovery", () => ctx.page.locator(".recovery-filters").getByRole("button", { name: "搜尋" }).click());
+      await Promise.all([
+        ctx.page.waitForResponse(res =>
+          res.request().method() === "GET"
+          && new URL(res.url()).pathname === "/api/v1/operations/recovery"
+          && new URL(res.url()).searchParams.get("q") === recovery.recoverable
+          && res.status() === 200,
+        ),
+        filters.getByRole("button", { name: "搜尋" }).click(),
+      ]);
+      ctx.interact("click", "搜尋可恢復交付");
       const btn = ctx.page.locator(`#recovery-delivery-${recovery.recoverable}`);
       await btn.click();
       ctx.interact("click", "開啟可恢復原交付");
       const detail = ctx.page.locator(".recovery-detail");
       await detail.locator(".recovery-facts").waitFor({ state: "visible" });
-      await observeJson(ctx, `/api/v1/operations/recovery/${recovery.recoverable}/actions`, () =>
-        detail.getByRole("button", { name: "查詢原始結果" }).click(),
-        null,
-        200,
-        "POST",
-      );
-      ctx.interact("click", "查詢原始結果（恢復）");
-      await waitNotLoading(ctx.page);
       same(ctx, "uc21_recoverable_original_id", await readDlValue(detail.locator(".recovery-facts"), "原物件 ID"), recovery.recoverable);
+      const queryBtn = detail.getByRole("button", { name: "查詢原始結果" });
+      if (await queryBtn.count() > 0 && await queryBtn.first().isEnabled()) {
+        await observeJson(
+          ctx,
+          `/api/v1/operations/recovery/${recovery.recoverable}/actions`,
+          () => queryBtn.first().click(),
+          null,
+          200,
+          "POST",
+        );
+        ctx.interact("click", "查詢原始結果（恢復）");
+        await waitNotLoading(ctx.page);
+      }
+      const detailText = normalizeText(await detail.innerText());
+      ctx.check(
+        "uc21_recoverable_succeeded_state",
+        detailText.includes("已成功") || detailText.includes("供應商已回報成功"),
+        "已成功 or 供應商已回報成功",
+        detailText,
+      );
+      same(ctx, "uc21_recoverable_original_id_after", await readDlValue(detail.locator(".recovery-facts"), "原物件 ID"), recovery.recoverable);
+      await Promise.all([
+        ctx.page.waitForResponse(res => {
+          const url = new URL(res.url());
+          return res.request().method() === "GET"
+            && url.pathname === "/api/v1/operations/recovery"
+            && url.searchParams.get("q") === recovery.recoverable
+            && url.searchParams.get("state") === "unknown"
+            && res.status() === 200;
+        }),
+        filters.getByLabel("結果").selectOption("unknown"),
+      ]);
+      ctx.interact("select", "結果", "unknown");
+      same(ctx, "uc21_absent_from_unknown_queue", await ctx.page.locator(`#recovery-delivery-${recovery.recoverable}`).count(), 0);
       await ctx.after();
       ctx.item.original_ids = { recoverable_delivery: recovery.recoverable, version: 2 };
       break;
@@ -2518,7 +2568,7 @@ async function runFlowControl(ctx) {
 
   await ctx.visit("internal-auditor", "/audit/evidence");
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "flow_control_audit", ctx.page.locator("#main"), "年度／專案稽核");
+  await openAuditPlansTab(ctx);
   await ctx.after();
   ctx.item.original_ids = {
     payment_id: standard.payment_id,
