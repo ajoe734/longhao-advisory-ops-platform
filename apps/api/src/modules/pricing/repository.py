@@ -22,8 +22,8 @@ class QuoteReader(Protocol):
 
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None: ...
 
-
     def other_refusals(self, customer: str, service: str, maker: UUID) -> set[str]: ...
+
 
 class QuoteTransaction(QuoteReader, Protocol):
     """After live authorization, reserve the tenant key or return its completed result."""
@@ -291,7 +291,7 @@ class _StaleSnapshot(Exception):
 
 
 class PricingJournal:
-    """Append-only assessments and consent exceptions. Each row is its own audit and outbox entry."""
+    """Append one document and emit its audit and outbox records in the same transaction."""
 
     def __init__(self, db, tenant, actor, resource, *, emit, postgres=False):
         self.db, self.tenant, self.actor, self.resource = db, str(tenant), str(actor), str(resource)

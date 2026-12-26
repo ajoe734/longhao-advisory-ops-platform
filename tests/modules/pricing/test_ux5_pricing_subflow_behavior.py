@@ -244,6 +244,7 @@ class PlanStore:
 
     def write(self, actor, cmd, apply):
         self.uid = cmd.aggregate_id
+        self.correlation = cmd.correlation_id
         return apply(self)
 
 
@@ -520,6 +521,7 @@ def test_gap_b_n01_an_assessment_can_be_saved(case):
         assert saved["choice"] == "proposal" and saved["ref"]["as_of"] == str(REF.as_of)
         assert saved["proposal"]["assumptions_version"] == SNAPSHOT.proposal.assumptions_version
         assert json.loads(event)["version"] == 1
+        assert json.loads(event)["correlation_id"] == response.headers["X-Correlation-Id"]
         for table in ("quote_audit", "quote_outbox"):
             assert db.execute(f"SELECT count(*) FROM {table} WHERE quote_id=?", (case.opportunity,)).fetchone()[0] == 1
 
@@ -909,6 +911,7 @@ def test_review_plan_incomplete(case, monkeypatch):
     monkeypatch.setattr(case.originals, "content", lambda *args: (PLAN_TERMS, ()))
     response = case.send(SALES, "POST", path + "/create_service_plan", {"terms_ref": "draft"}, version=0)
     assert response.status_code == 201
+    assert str(case.host.plans.correlation) == response.headers["X-Correlation-Id"]
     blocked = case.send(SALES, "POST", path + "/submit_service_plan", {}, version=1)
     assert blocked.status_code == 409 and "approval." in blocked.json()["detail"]
 
@@ -984,6 +987,7 @@ def test_review_controls_target_approved_release_under_new_draft(case, monkeypat
     case.originals.now = NOW + HOUR
     change(CHECKER, "decide", 2, evidence_id="approve")
     case.originals.now = LIVE
+    monkeypatch.setattr(case.originals, "content", lambda *args: (replace(PLAN_TERMS, offer_version="new-draft"), ()))
     assert change(SALES, "revise", 3, terms_ref="revision")["status"] == "draft"
 
     def control(actor, plan, ref):
@@ -995,3 +999,15 @@ def test_review_controls_target_approved_release_under_new_draft(case, monkeypat
     assert change(CHECKER, "suspend", 4, evidence_id="suspend")["status"] == "suspended"
     assert change(CHECKER, "resume", 5, evidence_id="resume")["status"] == "effective"
     assert ok(case.send(SALES, "GET", path))["status"] == "draft"
+
+
+def test_review_progress_value_error_is_unknown(case, monkeypatch):
+    ok(case.approved().receipt("accepted"))
+
+    def malformed(snapshot):
+        raise ValueError("unreadable original")
+
+    monkeypatch.setattr(case.host.services.quotes, "_progress", malformed)
+    assert case.read()["application_conditions"] == ["unknown"]
+    ok(case.review("withdraw", "撤回"))
+    assert case.read()["contract_impact"] == "verify_before_action"

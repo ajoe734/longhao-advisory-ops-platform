@@ -291,7 +291,7 @@ def test_an_expired_quote_is_still_refused_as_expired(sale):
     sale.originals.now = END
     with refuses(sale, 409, "QUOTE_PREVIEW_UNAVAILABLE", "") as answer:
         answer(sale.preview())
-    with sale.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+    with sale.refuses(409, "QUOTE_DECISION_INVALID", clarification=True) as answer:
         answer(sale.receipt("accepted"))
     assert not sale.accepted()
 

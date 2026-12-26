@@ -277,7 +277,9 @@ def create_plan_router(authenticator, repository, authority, clock):
                 else:
                     try:
                         terms, bases = authority.content(actor, uid, payload["terms_ref"])
-                    except (OSError, TypeError, ValueError, LookupError) as exc:
+                    except PlatformError:
+                        raise
+                    except Exception as exc:
                         raise PlatformError(503, "PLAN_AUTHORITY_UNAVAILABLE", retryable=True) from exc
                     content = dict(terms=terms, bases=bases, maker_id=str(actor.actor_id), now=clock())
                     if not plan:

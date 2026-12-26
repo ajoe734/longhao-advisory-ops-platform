@@ -21,7 +21,8 @@ from psycopg.errors import DeadlockDetected, SerializationFailure
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal
 
 from .plans import CostItem, Plan, PlanRelease, PlanTerms, PlanVersion, VerifiedBasis, VerifiedDecision
-from .postgres_repository import AuditChain, _StaleSnapshot
+from .postgres_repository import AuditChain
+from .repository import _StaleSnapshot
 from .repository import _json
 
 
@@ -272,7 +273,9 @@ class _Transaction(_Reader):
         actions = _DECISIONS.get(cmd.name, ())
         last = plan.releases[-1].snapshot
         if cmd.name in ("suspend_service_plan", "resume_service_plan") and "evidence_id" in cmd.payload:
-            control = next(c for c in plan.controls if c.evidence_id == cmd.payload["evidence_id"])
+            control = next((c for c in plan.controls if c.evidence_id == cmd.payload["evidence_id"]), None)
+            if not control or control.action not in actions:
+                raise PlatformError(409, "PLAN_HISTORY_CONFLICT")
             last = next(r.snapshot for r in plan.releases if r.snapshot.digest == control.version_digest)
         response = {"number": last.number, "digest": last.digest, "status": status}
         event_ids = ()
