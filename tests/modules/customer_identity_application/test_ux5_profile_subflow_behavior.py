@@ -1474,6 +1474,10 @@ def test_c_e02_a_supplement_waits_until_the_original_request_is_confirmed(desk):
     assert states() == ["retry", "queued"]
     state = desk.repo.snapshot()
     state.correction_requests[desk.tenant, asked["id"]].status = "sent"
+    # A confirmed request has no open retry. Left pending, it runs again once two seconds have passed.
+    for job in state.jobs.values():
+        if job.payload.get("correction_request_id") == asked["id"]:
+            job.status, job.next_attempt_at = "completed", None
     desk.repo.replace_for_test(state)
     desk.world.tick()
     assert states() == ["sent", "sent"] and list(desk.notices).count(more) == 1
