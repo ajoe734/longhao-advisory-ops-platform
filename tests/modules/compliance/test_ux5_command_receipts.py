@@ -35,6 +35,7 @@ from qa.test_ux_v4_compliance import (
     SUPERVISOR,
     TestAuthenticator,
     asset,
+    draft,
     platform,
     problem,
     read,
@@ -42,7 +43,6 @@ from qa.test_ux_v4_compliance import (
     use,
     write,
 )
-from tests.modules.compliance.material_fixtures import draft
 
 
 def _auth(runtime: PlatformRuntime, marker: str) -> Principal:

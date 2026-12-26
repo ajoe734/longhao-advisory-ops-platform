@@ -34,9 +34,9 @@ from modules.compliance.service import (
 )
 from qa.test_ux_v4_compliance import (
     AUDITOR, MARKETING, PREFIX, REVIEWER, SUPERVISOR, TestAuthenticator as SyntheticIssuer,
-    asset, decision, problem, read, target, use, write,
+    asset, decision, draft, problem, read, target, use, write,
 )
-from tests.modules.compliance.material_fixtures import PERIOD, draft
+from tests.modules.compliance.material_fixtures import PERIOD
 from tests.modules.audit.verify_population_schema import binaries
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_principal_projection import _revoke

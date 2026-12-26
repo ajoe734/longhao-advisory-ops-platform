@@ -19,10 +19,9 @@ from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID as TENANT
 from modules.compliance.service import USE
 from modules.compliance.usage_review import CLOSE, FILE, RECHECK, STATE_FIELDS, TAKEDOWN, UsageReadback
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, PREFIX, REVIEWER, SUPERVISOR, asset, checked, decision, problem, read, schemas, target,
+    AUDITOR, MARKETING, PREFIX, REVIEWER, SUPERVISOR, asset, checked, decision, draft, problem, read, schemas, target,
     use, write,
 )
-from tests.modules.compliance.material_fixtures import draft
 from tests.modules.compliance.test_ux5_postgres_recovery import OTHER, Issuer as RecoveryIssuer, config, counts, lookup
 from tests.modules.compliance.test_ux5_receipt_native_http import UNKNOWN
 from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, ChannelSource, facts, page, stopped

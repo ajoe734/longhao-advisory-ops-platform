@@ -2,9 +2,8 @@
 from uuid import uuid4
 
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, platform, problem, read, target, use, write,
+    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, draft, platform, problem, read, target, use, write,
 )
-from tests.modules.compliance.material_fixtures import draft
 
 
 def committed_once(platform, resource, suffix, actor, version, body, status, action):

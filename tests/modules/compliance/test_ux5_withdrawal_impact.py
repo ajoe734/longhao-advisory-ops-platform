@@ -2,10 +2,9 @@
 from uuid import UUID, uuid4
 
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, decision,
+    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, decision, draft,
     platform, problem, read, schemas, target, use, write,
 )
-from tests.modules.compliance.material_fixtures import draft
 
 
 def approve(client, payload, prior=None):

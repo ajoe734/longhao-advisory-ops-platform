@@ -2,9 +2,8 @@
 import pytest
 
 from qa.test_ux_v4_compliance import (
-    REVIEWER, SUPERVISOR, asset, checked, decision, platform, problem, read, schemas, target, use, write,
+    REVIEWER, SUPERVISOR, asset, checked, decision, draft, platform, problem, read, schemas, target, use, write,
 )
-from tests.modules.compliance.material_fixtures import draft
 
 
 SCOPE = "model_signal_subscription"

@@ -21,9 +21,8 @@ from modules.compliance.service import (
 )
 from modules.compliance.usage_review import CLOSE, ESCALATE, FILE, RECHECK, TAKEDOWN, VERIFY
 from qa.test_ux_v4_compliance import (
-    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, platform, problem, read, schemas, target, use, write,
+    AUDITOR, MARKETING, REVIEWER, SUPERVISOR, asset, checked, draft, platform, problem, read, schemas, target, use, write,
 )
-from tests.modules.compliance.material_fixtures import draft
 from tests.modules.compliance.test_ux5_policy_applicability import SCOPE, versions
 from tests.modules.compliance.test_ux5_postgres_recovery import counts, lookup
 from tests.modules.compliance.test_ux5_usage_review import APPROVED, REWRITTEN, facts, page, stopped
