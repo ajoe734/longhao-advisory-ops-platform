@@ -722,8 +722,18 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         else:
             found = find_existing_pr(repo, branch, base)
             if found:
-                number = int(found["number"])
+                raw_number = found.get("number")
+                if isinstance(raw_number, bool) or not isinstance(raw_number, int) or raw_number <= 0:
+                    return False
+                number = int(raw_number)
                 if str(found.get("headRefOid") or "") != candidate_sha:
+                    return invalidate_approved_candidate_on_head_change(
+                        config, bus_state, task, number, found
+                    )
+                if (
+                    ("headRefName" in found and str(found.get("headRefName") or "").strip() != branch)
+                    or ("state" in found and str(found.get("state") or "").upper() != "OPEN")
+                ):
                     return False
                 run_gh(["pr", "edit", str(number), "--repo", repo, "--title", title, "--body-file", str(body_file)])
                 pr = {"number": number, "url": found.get("url"), "title": title, "headRefName": branch}
@@ -740,7 +750,18 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     if pr.get("number"):
         sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         observation = candidate_pr_observation(repo, int(pr["number"]))
-        if observation.get("isDraft"):
+        if not isinstance(observation.get("isDraft"), bool):
+            return False
+        if "headRefOid" in observation and str(observation.get("headRefOid") or "").strip() != candidate_sha:
+            return invalidate_approved_candidate_on_head_change(
+                config, bus_state, task, int(pr["number"]), observation
+            )
+        if (
+            ("state" in observation and str(observation.get("state") or "").upper() != "OPEN")
+            or ("headRefName" in observation and str(observation.get("headRefName") or "").strip() != branch)
+        ):
+            return False
+        if observation["isDraft"]:
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
 
     entry["review_pr"] = {
@@ -837,6 +858,43 @@ def action_run_id(check: dict[str, Any]) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _workflow_run_order_key(run: dict[str, Any]) -> tuple[datetime, int, int]:
+    """Order workflow runs by the start time of their latest attempt."""
+    created = _parse_iso(run.get("created_at"))
+    if created is None:
+        raise ValueError("Incomplete workflow run")
+    raw_id = run.get("id")
+    if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+        raise ValueError("Invalid workflow run identity")
+    raw_attempt = run.get("run_attempt")
+    if raw_attempt is None:
+        attempt = 1
+    elif isinstance(raw_attempt, bool) or not isinstance(raw_attempt, int) or raw_attempt < 1:
+        raise ValueError("Invalid workflow run attempt")
+    else:
+        attempt = raw_attempt
+    raw_started = run.get("run_started_at")
+    started = _parse_iso(raw_started) if raw_started is not None and raw_started != "" else None
+    if raw_started is not None and raw_started != "" and started is None:
+        raise ValueError("Invalid workflow run_started_at")
+    raw_updated = run.get("updated_at")
+    updated = _parse_iso(raw_updated) if raw_updated is not None and raw_updated != "" else None
+    if raw_updated is not None and raw_updated != "" and updated is None:
+        raise ValueError("Invalid workflow updated_at")
+    if attempt > 1:
+        if str(run.get("status") or "").lower() != "completed":
+            effective_at = max(ts for ts in (created, started, updated) if ts is not None)
+        elif started is not None and started > created:
+            effective_at = started
+        elif updated is not None and updated > created:
+            effective_at = updated
+        else:
+            effective_at = started or created
+    else:
+        effective_at = max(created, started) if started is not None else created
+    return (effective_at, attempt, raw_id)
+
+
 def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list[dict[str, Any]]]:
     """Discard an older run only with matching head and workflow context."""
     checks = observation.get("statusCheckRollup") or []
@@ -872,7 +930,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
         context = (run["workflow_id"], run["event"], run["head_branch"], tuple(sorted(pr["number"] for pr in prs)))
         contexts[run_id] = context
         previous = latest.get(context)
-        if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
+        if previous is None or _workflow_run_order_key(run) > _workflow_run_order_key(previous):
             latest[context] = run
     # A rerun may have been created before any of its CheckRuns appear.
     # Include equivalent newer runs from the head-specific API response too.
@@ -887,7 +945,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
             raise ValueError("Incomplete newer workflow context")
         context = (run.get("workflow_id"), run.get("event"), run.get("head_branch"), tuple(sorted(pr["number"] for pr in prs)))
         previous = latest.get(context)
-        if previous is not None and (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
+        if previous is not None and _workflow_run_order_key(run) > _workflow_run_order_key(previous):
             latest[context] = run
     retained = [
         check for check in checks
@@ -1065,6 +1123,8 @@ def candidate_check_evidence(
         for run in rows:
             if str(run.get("path") or "").split("@")[0] != policy["workflow"]:
                 continue
+            if isinstance(run.get("id"), bool) or not isinstance(run.get("id"), int):
+                raise ValueError("Invalid workflow run identity")
             if run["id"] in by_id and by_id[run["id"]] != run:
                 raise ValueError("Conflicting workflow run snapshots")
             if run.get("head_sha") != head or run.get("head_branch") != observation.get("headRefName"):
@@ -1072,7 +1132,7 @@ def candidate_check_evidence(
             if _parse_iso(run.get("created_at")) is None or not run.get("event"):
                 raise ValueError("Incomplete workflow run")
             by_id[run["id"]] = run
-        runs = sorted(by_id.values(), key=lambda run: (_parse_iso(run["created_at"]), run["id"]), reverse=True)
+        runs = sorted(by_id.values(), key=_workflow_run_order_key, reverse=True)
         quick: dict[str, Any] = {"status": "not_run", "url": "", "detail": ""}
         full: dict[str, Any] | None = None
         fallback: dict[str, Any] = {"status": "not_started", "url": "", "detail": ""}
@@ -1189,16 +1249,30 @@ def candidate_pr_for_task(
     if not branch or branch == "not_applicable":
         return None
     found = find_existing_pr(repo, branch, default_branch(config))
-    if not found or not found.get("number") or str(found.get("headRefOid") or "") != candidate_sha:
+    if not found:
+        return None
+    raw_number = found.get("number")
+    if isinstance(raw_number, bool) or not isinstance(raw_number, int) or raw_number <= 0:
+        return None
+    number = int(raw_number)
+    if str(found.get("headRefOid") or "") != candidate_sha:
+        invalidate_approved_candidate_on_head_change(
+            config, bus_state, task, number, found
+        )
+        return None
+    if (
+        ("headRefName" in found and str(found.get("headRefName") or "").strip() != branch)
+        or ("state" in found and str(found.get("state") or "").upper() != "OPEN")
+    ):
         return None
     entry["review_pr"] = {
-        "number": found["number"],
+        "number": number,
         "url": found.get("url"),
         "branch": branch,
         "head_sha": candidate_sha,
         "state": "open",
     }
-    return int(found["number"])
+    return number
 
 
 def approved_candidate_still_current(
@@ -1245,6 +1319,9 @@ def approved_candidate_still_current(
     return True, ""
 
 
+_HEAD_INVALIDATION_SEQ = 0
+
+
 def trusted_new_candidate_head(task: dict[str, Any], observation: dict[str, Any]) -> str:
     """Return the observed PR head SHA if it is a trustworthy replacement for an approved candidate."""
     candidate_sha = str(task.get("candidate_sha") or "").strip()
@@ -1258,7 +1335,10 @@ def trusted_new_candidate_head(task: dict[str, Any], observation: dict[str, Any]
         and task.get("reviewed_sha") == candidate_sha
         and bool(re.fullmatch(r"[0-9a-f]{40}", head_sha))
         and obs_state in {"OPEN", "MERGED"}
-        and (not branch or obs_branch == branch)
+        and bool(branch)
+        and branch != "not_applicable"
+        and obs_branch == branch
+        and ("isDraft" not in observation or isinstance(observation.get("isDraft"), bool))
     ):
         return head_sha
     return ""
@@ -1272,6 +1352,7 @@ def invalidate_approved_candidate_on_head_change(
     observation: dict[str, Any],
 ) -> bool:
     """Invalidate the exact approved generation when its PR branch moves to a trustworthy new head."""
+    global _HEAD_INVALIDATION_SEQ
     head_sha = trusted_new_candidate_head(task, observation)
     if not head_sha:
         return False
@@ -1297,6 +1378,7 @@ def invalidate_approved_candidate_on_head_change(
     entry = task_bus_entry(bus_state, str(task["id"]))
     entry.pop("candidate_head_mismatch", None)
     entry["review_pr"] = None
+    _HEAD_INVALIDATION_SEQ += 1
     return True
 
 
@@ -1317,8 +1399,11 @@ def reconcile_candidate_lifecycle(
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if not candidate_sha or candidate_sha == "not_applicable":
             continue
+        before_invalidation = _HEAD_INVALIDATION_SEQ
         number = candidate_pr_for_task(config, bus_state, repo, task)
         if not number:
+            if _HEAD_INVALIDATION_SEQ != before_invalidation:
+                changed = True
             continue
         observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
@@ -1629,8 +1714,11 @@ def request_full_checks(
             or task.get("full_check_status") not in {*RETRYABLE_FULL_CHECKS, "requested"}
         ):
             continue
+        before_invalidation = _HEAD_INVALIDATION_SEQ
         number = candidate_pr_for_task(config, bus_state, repo, task)
         if not number:
+            if _HEAD_INVALIDATION_SEQ != before_invalidation:
+                changed = True
             continue
         log = {"task_id": task.get("id"), "candidate_sha": candidate_sha, "github_pr": number}
         try:
@@ -1810,8 +1898,11 @@ def request_candidate_auto_merge(
             continue
         if task.get("ci_sha") != candidate_sha or task.get("ci_status") != "success":
             continue
+        before_invalidation = _HEAD_INVALIDATION_SEQ
         number = candidate_pr_for_task(config, bus_state, repo, task)
         if not number:
+            if _HEAD_INVALIDATION_SEQ != before_invalidation:
+                changed = True
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         if entry.get("auto_merge_candidate_sha") == candidate_sha:

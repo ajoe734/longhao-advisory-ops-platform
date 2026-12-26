@@ -1690,6 +1690,120 @@ class CheckEvidenceTests(unittest.TestCase):
         self.assertEqual(self.read()["ci_status"], "success")
         self.assertEqual(self.hub.count(*jobs), 2)
 
+    def test_workflow_run_attempt_ordering_for_reruns_and_controls(self):
+        full_ok = dict.fromkeys(FULL, "success")
+        # Older run rerun (attempt 2) in_progress or failure supersedes newer-created success.
+        for conclusion, expected_ci, expected_full in (
+            (None, "running", "running"),
+            ("failure", "failure", "failure"),
+        ):
+            with self.subTest(case="older_rerun_attempt_2", conclusion=conclusion):
+                self.reset()
+                r1 = self.hub.add_run("pull_request", full_ok)
+                self.hub.now += timedelta(minutes=1)
+                self.hub.add_run("workflow_dispatch", full_ok)
+                self.hub.now += timedelta(minutes=1)
+                stamp = self.hub.now.isoformat()
+                self.hub.set_jobs(
+                    r1,
+                    dict.fromkeys(FULL, conclusion),
+                    status="completed" if conclusion else "in_progress",
+                    conclusion=conclusion,
+                    run_attempt=2,
+                    run_started_at=stamp,
+                    updated_at=stamp,
+                )
+                checks = self.read()
+                self.assertEqual((checks["ci_status"], checks["full"]["status"]), (expected_ci, expected_full))
+
+        # Active attempt 3 rerun with older run_started_at but newer updated_at supersedes r2.
+        with self.subTest(case="older_rerun_attempt_3_active_updated_at"):
+            self.reset()
+            t0 = self.hub.now
+            r1 = self.hub.add_run("workflow_dispatch", full_ok)
+            t1 = t0 + timedelta(minutes=1)
+            t2 = t0 + timedelta(minutes=2)
+            t3 = t0 + timedelta(minutes=3)
+            self.hub.now = t2
+            self.hub.add_run(
+                "workflow_dispatch",
+                full_ok,
+                run_started_at=t2.isoformat(),
+                updated_at=t2.isoformat(),
+            )
+            self.hub.set_jobs(
+                r1,
+                dict.fromkeys(FULL, None),
+                status="in_progress",
+                conclusion=None,
+                run_attempt=3,
+                run_started_at=t1.isoformat(),
+                updated_at=t3.isoformat(),
+            )
+            checks = self.read()
+            self.assertEqual((checks["ci_status"], checks["full"]["status"]), ("running", "running"))
+
+        # Positive control: slow historical failure (attempt 1) is still superseded by newer success.
+        with self.subTest(case="slow_historical_failure_superseded"):
+            self.reset()
+            t0 = self.hub.now
+            t1 = t0 + timedelta(minutes=1)
+            t2 = t0 + timedelta(minutes=2)
+            t10 = t0 + timedelta(minutes=10)
+            self.hub.add_run(
+                "workflow_dispatch",
+                dict.fromkeys(FULL, "failure"),
+                conclusion="failure",
+                run_attempt=1,
+                run_started_at=t0.isoformat(),
+                updated_at=t10.isoformat(),
+            )
+            self.hub.now = t1
+            self.hub.add_run(
+                "workflow_dispatch",
+                full_ok,
+                run_attempt=1,
+                run_started_at=t1.isoformat(),
+                updated_at=t2.isoformat(),
+            )
+            self.assertEqual(self.read()["ci_status"], "success")
+
+        # Positive control: historical failed rerun (attempt 2) is superseded by newer run r2.
+        with self.subTest(case="historical_failed_rerun_superseded"):
+            self.reset()
+            t0 = self.hub.now
+            t1 = t0 + timedelta(minutes=1)
+            t2 = t0 + timedelta(minutes=2)
+            t3 = t0 + timedelta(minutes=3)
+            t5 = t0 + timedelta(minutes=5)
+            self.hub.add_run(
+                "workflow_dispatch",
+                dict.fromkeys(FULL, "failure"),
+                conclusion="failure",
+                run_attempt=2,
+                run_started_at=t1.isoformat(),
+                updated_at=t5.isoformat(),
+            )
+            self.hub.now = t2
+            self.hub.add_run(
+                "workflow_dispatch",
+                full_ok,
+                run_attempt=1,
+                run_started_at=t2.isoformat(),
+                updated_at=t3.isoformat(),
+            )
+            self.assertEqual(self.read()["ci_status"], "success")
+
+        # Positive control: newer quick-only run does not replace older full check success.
+        for event in ("pull_request", "workflow_dispatch"):
+            with self.subTest(case="newer_quick_does_not_replace_full", event=event):
+                self.reset()
+                self.hub.add_run(event, full_ok)
+                self.hub.now += timedelta(minutes=2)
+                self.hub.quick_run()
+                checks = self.read()
+                self.assertEqual((checks["ci_status"], checks["full"]["status"]), ("success", "success"))
+
 
 class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCase):
     """Real board transactions, Git commits and bus sync; only GitHub and the clock are doubles."""
@@ -2657,6 +2771,353 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.sync()
         self.assertEqual(self.hub.dispatches, 1)
         self.assertEqual(len(self.bus()["full_check"]["requests"]), 1)
+
+    def _run_unbound_pr_case(self, mode, *, quick_only=False, no_diff=False):
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.config["github_bus"]["templates"] = {
+                "review_pr": "tools/development-orchestrator/templates/github_review_pr.md"
+            }
+            orig_sha = t.sha
+            if quick_only:
+                t.hub.quick_run()
+            else:
+                t.hub.add_run("pull_request", dict.fromkeys(FULL, "success"))
+            t.call("handoff", "Codex2", "for review", actor="Codex",
+                   CANDIDATE_SHA=orig_sha, CANDIDATE_BRANCH=t.BRANCH)
+            t.approve()
+            new_sha = t.commit()
+            counts = {"list": 0, "view": 0, "sync": 0}
+            ready_calls = []
+
+            def wrapped_gh(args, **kw):
+                if args[:2] == ["pr", "list"]:
+                    counts["list"] += 1
+                    head = new_sha if (
+                        (mode == "first_list" and counts["list"] == 1)
+                        or (mode == "first_sync" and counts["sync"] == 1)
+                    ) else orig_sha
+                    t.hub.pr["headRefOid"] = head
+                    return subprocess.CompletedProcess(
+                        ["gh", *args], 0, json.dumps([dict(t.hub.pr, number=5)]), ""
+                    )
+                if args[:2] == ["pr", "edit"]:
+                    return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+                if args[:2] == ["pr", "ready"]:
+                    ready_calls.append(t.hub.pr["headRefOid"])
+                    return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+                if args[:2] == ["pr", "view"]:
+                    counts["view"] += 1
+                    head = new_sha if (
+                        (mode == "first_view" and counts["view"] == 1)
+                        or (mode == "first_sync" and counts["sync"] == 1)
+                    ) else orig_sha
+                    t.hub.pr["headRefOid"] = head
+                return t.hub.gh(args, **kw)
+
+            with (
+                mock.patch.object(github_bus, "ROOT", t.root),
+                mock.patch.object(github_bus.run_gh, "side_effect", wrapped_gh),
+                mock.patch.object(github_bus, "branch_has_diff", return_value=not no_diff),
+            ):
+                counts["sync"] = 1
+                first_task = t.sync()
+                counts["sync"] = 2
+                second_task = t.sync()
+            bus_path = t.root / "bus.json"
+            bus_entry = (json.loads(bus_path.read_text())["tasks"].get("CARD") or {}) if bus_path.exists() else {}
+            return first_task, second_task, t.hub.dispatches, t.hub.merges, ready_calls, bus_entry
+        finally:
+            t.doCleanups()
+
+    def test_unbound_pr_discovery_and_adoption_invalidate_approved_candidate_on_head_change(self):
+        for quick_only in (False, True):
+            for mode in ("first_list", "first_view", "first_sync"):
+                with self.subTest(quick_only=quick_only, mode=mode):
+                    first_task, second_task, dispatches, merges, ready_calls, bus = self._run_unbound_pr_case(
+                        mode, quick_only=quick_only
+                    )
+                    self.assertEqual(first_task["status"], "in_progress")
+                    self.assertEqual(second_task["status"], "in_progress")
+                    for field in ("reviewed_sha", "candidate_sha", "full_check_status"):
+                        self.assertNotIn(field, second_task)
+                    self.assertEqual((dispatches, merges, ready_calls), (0, 0, []))
+                    self.assertIsNone(bus.get("review_pr"))
+
+        # branch_has_diff=False forces first pr list into candidate_pr_for_task.
+        for quick_only in (False, True):
+            with self.subTest(quick_only=quick_only, mode="first_list_no_diff"):
+                first_task, second_task, dispatches, merges, ready_calls, bus = self._run_unbound_pr_case(
+                    "first_list", quick_only=quick_only, no_diff=True
+                )
+                self.assertEqual(first_task["status"], "in_progress")
+                self.assertEqual(second_task["status"], "in_progress")
+                for field in ("reviewed_sha", "candidate_sha", "full_check_status"):
+                    self.assertNotIn(field, second_task)
+                self.assertEqual((dispatches, merges, ready_calls), (0, 0, []))
+
+        # Positive controls: all reads stay on original SHA A.
+        with self.subTest(mode="control_quick"):
+            _, second_task, dispatches, merges, _, _ = self._run_unbound_pr_case("none", quick_only=True)
+            self.assertEqual((second_task["status"], dispatches, merges), ("integrating", 1, 0))
+        with self.subTest(mode="control_full"):
+            _, second_task, dispatches, merges, _, _ = self._run_unbound_pr_case("none", quick_only=False)
+            self.assertEqual((second_task["status"], dispatches, merges), ("acceptance", 0, 1))
+
+    def test_unbound_pr_discovery_ignores_untrusted_or_unapproved_head_change(self):
+        # Untrusted list/view payloads must not invalidate an approved candidate.
+        for override in (
+            {"headRefName": "other/branch", "headRefOid": "b" * 40},
+            {"state": "CLOSED", "headRefOid": "b" * 40},
+            {"isDraft": "true", "headRefOid": "b" * 40},
+            {"isDraft": None, "headRefOid": "b" * 40},
+            {"isDraft": 1, "headRefOid": "b" * 40},
+            {"headRefOid": "not-a-sha"},
+        ):
+            with self.subTest(entry="upsert_list", override=override):
+                t = FullCheckAfterApprovalTests()
+                t.setUp()
+                try:
+                    t.config["github_bus"]["templates"] = {
+                        "review_pr": "tools/development-orchestrator/templates/github_review_pr.md"
+                    }
+                    t.hub.quick_run()
+                    t.call("handoff", "Codex2", "for review", actor="Codex",
+                           CANDIDATE_SHA=t.sha, CANDIDATE_BRANCH=t.BRANCH)
+                    t.approve()
+                    before_task = t.task()
+                    found = {
+                        "number": 5, "url": t.hub.pr["url"], "state": "OPEN",
+                        "headRefName": t.BRANCH, "headRefOid": t.sha, **override,
+                    }
+                    with (
+                        mock.patch.object(github_bus, "ROOT", t.root),
+                        mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                        mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+                    ):
+                        changed = github_bus.upsert_review_pr(
+                            t.config, {"tasks": {}}, {"tasks": [t.task()]}, FakeGitHub.REPO, t.task()
+                        )
+                    self.assertFalse(changed)
+                    self.assertEqual(t.task(), before_task)
+                finally:
+                    t.doCleanups()
+
+            with self.subTest(entry="candidate_pr_for_task", override=override):
+                t = FullCheckAfterApprovalTests()
+                t.setUp()
+                try:
+                    t.hub.quick_run()
+                    t.call("handoff", "Codex2", "for review", actor="Codex",
+                           CANDIDATE_SHA=t.sha, CANDIDATE_BRANCH=t.BRANCH)
+                    t.approve()
+                    before_task = t.task()
+                    found = {
+                        "number": 5, "url": t.hub.pr["url"], "state": "OPEN",
+                        "headRefName": t.BRANCH, "headRefOid": t.sha, **override,
+                    }
+                    with mock.patch.object(github_bus, "find_existing_pr", return_value=found):
+                        number = github_bus.candidate_pr_for_task(
+                            t.config, {"tasks": {}}, FakeGitHub.REPO, t.task()
+                        )
+                    self.assertIsNone(number)
+                    self.assertEqual(t.task(), before_task)
+                finally:
+                    t.doCleanups()
+
+            with self.subTest(entry="upsert_view", override=override):
+                t = FullCheckAfterApprovalTests()
+                t.setUp()
+                try:
+                    t.config["github_bus"]["templates"] = {
+                        "review_pr": "tools/development-orchestrator/templates/github_review_pr.md"
+                    }
+                    t.hub.quick_run()
+                    t.call("handoff", "Codex2", "for review", actor="Codex",
+                           CANDIDATE_SHA=t.sha, CANDIDATE_BRANCH=t.BRANCH)
+                    t.approve()
+                    before_task = t.task()
+                    obs = {
+                        "url": t.hub.pr["url"], "state": "OPEN", "isDraft": False,
+                        "headRefName": t.BRANCH, "headRefOid": t.sha,
+                        "statusCheckRollup": [], **override,
+                    }
+                    def wrapped_gh(args, **kw):
+                        if args[:2] == ["pr", "edit"]:
+                            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+                        return t.hub.gh(args, **kw)
+                    with (
+                        mock.patch.object(github_bus, "ROOT", t.root),
+                        mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                        mock.patch.object(github_bus, "find_existing_pr",
+                                          return_value={"number": 5, "url": t.hub.pr["url"],
+                                                        "headRefName": t.BRANCH, "headRefOid": t.sha, "state": "OPEN"}),
+                        mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs),
+                        mock.patch.object(github_bus.run_gh, "side_effect", wrapped_gh),
+                    ):
+                        changed = github_bus.upsert_review_pr(
+                            t.config, {"tasks": {}}, {"tasks": [t.task()]}, FakeGitHub.REPO, t.task()
+                        )
+                    self.assertFalse(changed)
+                    self.assertEqual(t.task(), before_task)
+                finally:
+                    t.doCleanups()
+
+        # Stale approved snapshot must not clobber a newer handoff generation.
+        with self.subTest(entry="stale_snapshot"):
+            t = FullCheckAfterApprovalTests()
+            t.setUp()
+            try:
+                t.config["github_bus"]["templates"] = {
+                    "review_pr": "tools/development-orchestrator/templates/github_review_pr.md"
+                }
+                orig_sha = t.sha
+                t.hub.quick_run()
+                t.call("handoff", "Codex2", "for review", actor="Codex",
+                       CANDIDATE_SHA=orig_sha, CANDIDATE_BRANCH=t.BRANCH)
+                t.approve()
+                stale_task = t.task()
+                new_sha = t.commit()
+                t.call("reopen", "new version", actor="Codex", REVIEWED_SHA=orig_sha)
+                t.sha = t.hub.pr["headRefOid"] = new_sha
+                t.call("handoff", "Codex2", "new review", actor="Codex",
+                       CANDIDATE_SHA=new_sha, CANDIDATE_BRANCH=t.BRANCH)
+                found = {
+                    "number": 5, "url": t.hub.pr["url"], "state": "OPEN",
+                    "headRefName": t.BRANCH, "headRefOid": "b" * 40,
+                }
+                with (
+                    mock.patch.object(github_bus, "ROOT", t.root),
+                    mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                    mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+                ):
+                    self.assertFalse(
+                        github_bus.upsert_review_pr(
+                            t.config, {"tasks": {}}, {"tasks": [stale_task]}, FakeGitHub.REPO, stale_task
+                        )
+                    )
+                    self.assertIsNone(
+                        github_bus.candidate_pr_for_task(
+                            t.config, {"tasks": {}}, FakeGitHub.REPO, stale_task
+                        )
+                    )
+                self.assertEqual((t.task()["status"], t.task()["candidate_sha"]), ("review", new_sha))
+            finally:
+                t.doCleanups()
+
+        # Unapproved checkpoint push preserves the handoff checkpoint and does not adopt B.
+        with self.subTest(entry="unapproved_review"):
+            t = FullCheckAfterApprovalTests()
+            t.setUp()
+            try:
+                t.config["github_bus"]["templates"] = {
+                    "review_pr": "tools/development-orchestrator/templates/github_review_pr.md"
+                }
+                orig_sha = t.sha
+                t.hub.quick_run()
+                t.call("handoff", "Codex2", "for review", actor="Codex",
+                       CANDIDATE_SHA=orig_sha, CANDIDATE_BRANCH=t.BRANCH)
+                new_sha = t.commit()
+                found = {
+                    "number": 5, "url": t.hub.pr["url"], "state": "OPEN",
+                    "headRefName": t.BRANCH, "headRefOid": new_sha,
+                }
+                with (
+                    mock.patch.object(github_bus, "ROOT", t.root),
+                    mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                    mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+                ):
+                    self.assertFalse(
+                        github_bus.upsert_review_pr(
+                            t.config, {"tasks": {}}, {"tasks": [t.task()]}, FakeGitHub.REPO, t.task()
+                        )
+                    )
+                    self.assertIsNone(
+                        github_bus.candidate_pr_for_task(
+                            t.config, {"tasks": {}}, FakeGitHub.REPO, t.task()
+                        )
+                    )
+                self.assertEqual((t.task()["status"], t.task()["candidate_sha"]), ("review", orig_sha))
+            finally:
+                t.doCleanups()
+
+    def test_rerun_of_earlier_full_check_run_blocks_merge_and_returns_on_failure(self):
+        full_ok = dict.fromkeys(FULL, "success")
+        # Group A: rerun begins during premerge re-check.
+        for target in ("r1", "r2"):
+            for conclusion in (None, "failure"):
+                with self.subTest(group="premerge", target=target, conclusion=conclusion):
+                    t = FullCheckAfterApprovalTests()
+                    t.setUp()
+                    try:
+                        r1 = t.hub.add_run("pull_request", full_ok)
+                        t.hub.now += timedelta(minutes=1)
+                        r2 = t.hub.add_run("workflow_dispatch", full_ok)
+                        t.handoff()
+                        t.approve()
+                        chosen = r1 if target == "r1" else r2
+
+                        def during(*_, run=chosen, x=conclusion, hub=t.hub):
+                            hub.now += timedelta(minutes=1)
+                            stamp = hub.now.isoformat()
+                            hub.set_jobs(
+                                run,
+                                dict.fromkeys(FULL, x),
+                                status="completed" if x else "in_progress",
+                                conclusion=x,
+                                run_attempt=2,
+                                run_started_at=stamp,
+                                updated_at=stamp,
+                            )
+                            return True, "ok"
+
+                        t.premerge.side_effect = during
+                        t.sync()
+                        self.assertEqual((t.hub.merges, t.hub.pr["state"]), (0, "OPEN"))
+                        self.assertTrue(t.events("candidate_auto_merge_deferred"))
+                    finally:
+                        t.doCleanups()
+
+        # Group B: rerun happens before normal sync poll.
+        for target in ("r1", "r2"):
+            for conclusion in (None, "failure"):
+                with self.subTest(group="poll", target=target, conclusion=conclusion):
+                    t = FullCheckAfterApprovalTests()
+                    t.setUp()
+                    try:
+                        r1 = t.hub.add_run("workflow_dispatch", full_ok)
+                        t.hub.now += timedelta(minutes=1)
+                        r2 = t.hub.add_run("workflow_dispatch", full_ok)
+                        t.hub.quick_run()
+                        t.handoff()
+                        t.approve()
+                        t.hub.now += timedelta(minutes=1)
+                        stamp = t.hub.now.isoformat()
+                        chosen = r1 if target == "r1" else r2
+                        t.hub.set_jobs(
+                            chosen,
+                            dict.fromkeys(FULL, conclusion),
+                            status="completed" if conclusion else "in_progress",
+                            conclusion=conclusion,
+                            run_attempt=2,
+                            run_started_at=stamp,
+                            updated_at=stamp,
+                        )
+                        task = t.sync()
+                        self.assertEqual((t.hub.merges, t.hub.pr["state"]), (0, "OPEN"))
+                        if conclusion is None:
+                            self.assertEqual(
+                                (task["status"], task["ci_status"], task["full_check_status"]),
+                                ("integrating", "running", "running"),
+                            )
+                        else:
+                            self.assertEqual(
+                                (task["status"], task["ci_status"], task["full_check_status"]),
+                                ("in_progress", "failure", "failure"),
+                            )
+                    finally:
+                        t.doCleanups()
 
     def test_the_switch_stops_requests_but_not_the_gate(self):
         self.config["github_bus"]["full_check"] = {"enabled": False}
