@@ -417,16 +417,116 @@ test("S21.4 F4/F5 data-gap targets exact visible group, hides filtered-out group
   await waitFor(() => [...rw.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => !b.disabled), rw.document, "send");
   [...rw.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
   await waitFor(() => rw.document.body.textContent.includes("派工結果未知"), rw.document, "unknown");
-  // Remount with expected_version=2 on the same fetcher session!
+  // Remount with expected_version=2 on the same fetcher session, close and reopen panel!
   const portV2 = rw.createDataGapHttpPort(backendFetch, { expected_version: 2 });
   rw.mount(fetcher, undefined, portV2);
   await waitFor(() => rw.document.body.textContent.includes("承接版本已變動"), rw.document, "unknown_changed");
+  [...rw.document.querySelectorAll("button")].find(b => b.textContent === "關閉資料缺口").click();
+  await waitFor(() => !rw.document.querySelector('input[name="gap_owner_id"]'), rw.document, "gap closed");
+  [...rw.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => rw.document.body.textContent.includes("承接版本已變動"), rw.document, "reopened unknown_changed");
   await assert.rejects(portV2.dispatch({ ...httpCalls[0], idempotency_key: "stale-new-key" }), { status: 409 });
   [...rw.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "以原鍵查回").click();
   await waitFor(() => rw.document.body.textContent.includes("gap-recovered-v2"), rw.document, "recovered after bump");
   assert.equal(httpCalls.length, 2);
   assert.equal(httpCalls[0].idempotency_key, httpCalls[1].idempotency_key);
   assert.equal(httpCalls[1].expected_version, 1);
+
+  // If original write never landed and backend returns 409 on recover(), surface conflict without creating with old version
+  const cw = setupDom(t);
+  let conflictCall = 0;
+  const conflictFetch = async () => {
+    conflictCall++;
+    if (conflictCall === 1) throw new TypeError("Failed to fetch");
+    return Response.json({ detail: "version conflict" }, { status: 409 });
+  };
+  const cFetcher = makeFetcher();
+  cw.mount(cFetcher, undefined, cw.createDataGapHttpPort(conflictFetch, { expected_version: 1 }));
+  await waitFor(() => cw.document.body.textContent.includes("查資料缺口"), cw.document, "gap btn conflict");
+  [...cw.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => cw.document.querySelector('input[name="gap_owner_id"]'), cw.document, "gap input conflict");
+  setValue(cw, cw.document.querySelector('input[name="gap_owner_id"]'), "11111111-1111-1111-1111-111111111111");
+  setValue(cw, cw.document.querySelector('input[name="gap_summary"]'), "never landed");
+  await waitFor(() => [...cw.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => !b.disabled), cw.document, "send conflict");
+  [...cw.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
+  await waitFor(() => cw.document.body.textContent.includes("派工結果未知"), cw.document, "unknown conflict");
+  cw.mount(cFetcher, undefined, cw.createDataGapHttpPort(conflictFetch, { expected_version: 2 }));
+  await waitFor(() => cw.document.body.textContent.includes("承接版本已變動"), cw.document, "unknown_changed conflict");
+  [...cw.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "以原鍵查回").click();
+  await waitFor(() => cw.document.body.textContent.includes("版本或缺口狀態已變更"), cw.document, "conflict shown");
+  assert.equal(conflictCall, 2);
+});
+
+test("S21.4 F5 ImprovementHandoff recovers unknown submission across version bump 1 -> 2 while submit rejects stale version", async t => {
+  const window = setupDom(t);
+  const snapshot = {
+    selection: { metric: "research_basis_completeness", group: null, record_id: "dec-1", start: "2026-12-01", end: "2027-01-01", as_of: basePeriod.as_of },
+    metric_version: "ux4-kpi-v2", source_version: "m05/m07/m08-decision-scope-v1", rule_versions: ["ux4-kpi-v2"],
+    value: "0.5", numerator: "1", denominator: "2", unit: "ratio",
+    evidence: [{ module: "M05", resource: "decision_event", id: "dec-1", version: "1", at: "2026-12-10T00:00:00Z" }],
+    fingerprint: "a".repeat(64),
+  };
+  const submitPosts = [];
+  let submitCount = 0;
+  const backendFetch = async (url, init) => {
+    if (String(url).includes("/improvements/preview")) {
+      return Response.json(snapshot);
+    }
+    const body = JSON.parse(init.body);
+    submitPosts.push(body);
+    submitCount++;
+    if (submitCount === 1) throw new TypeError("Failed to fetch");
+    return Response.json({ state: "confirmed", work_id: "m06-recovered-v2" });
+  };
+  const fetcher = async url => {
+    if (String(url).includes("/records")) {
+      return Response.json({
+        period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2",
+        metric: "research_basis_completeness", source_version: "m05/m07/m08-decision-scope-v1",
+        gaps: [], total: 1, next_offset: null,
+        records: [{ id: "dec-1", at: "2026-12-10T00:00:00Z", numerator: "1", denominator: "2", group: null, state: "observed", sources: snapshot.evidence.map(e => ({ ...e, link: null })) }],
+      });
+    }
+    return Response.json({
+      period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+      metrics: [{
+        id: "research_basis_completeness", title: "研究依據完整率", source: "M05", formula: "f", denominator_label: "d",
+        unit: "ratio", state: "complete", value: "0.5", numerator: "1", denominator: "2",
+        observations: 1, pending: 0, gaps: [], source_version: "m05/m07/m08-decision-scope-v1", can_drill: true, groups: [],
+      }],
+    });
+  };
+  const portV1 = window.createImprovementHttpPort(backendFetch, { expected_version: 1 }, { sendIdempotencyHeader: true });
+  window.mount(fetcher, portV1);
+  await waitFor(() => window.document.body.textContent.includes("查看研究依據完整率來源"), window.document, "drill btn");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "查看研究依據完整率來源").click();
+  await waitFor(() => window.document.body.textContent.includes("提出改善"), window.document, "handoff btn");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "提出改善").click();
+  await waitFor(() => window.document.querySelector('form[aria-label="改善提案"]'), window.document, "proposal form");
+  setValue(window, window.document.querySelector('input[name="owner_id"]'), "22222222-2222-2222-2222-222222222222");
+  setValue(window, window.document.querySelector('input[name="problem"]'), "研究缺證");
+  setValue(window, window.document.querySelector('input[name="measure"]'), "補強覆核");
+  setValue(window, window.document.querySelector('input[name="target"]'), "0.8");
+  setValue(window, window.document.querySelector('input[name="observe_from"]'), "2027-01-03");
+  setValue(window, window.document.querySelector('input[name="observe_until"]'), "2027-02-01");
+  await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "核對改善來源" && !b.disabled), window.document, "check");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "核對改善來源").click();
+  await waitFor(() => window.document.body.textContent.includes("送出改善提案"), window.document, "ready");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "送出改善提案").click();
+  await waitFor(() => window.document.body.textContent.includes("結果未知"), window.document, "unknown");
+
+  // Remount with expected_version=2 on the same fetcher session -> reopen 提出改善
+  const portV2 = window.createImprovementHttpPort(backendFetch, { expected_version: 2 }, { sendIdempotencyHeader: true });
+  window.mount(fetcher, portV2);
+  await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "提出改善"), window.document, "reopen handoff");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "提出改善").click();
+  await waitFor(() => window.document.body.textContent.includes("承接版本已變動"), window.document, "unknown_changed");
+  await assert.rejects(portV2.submit({ ...submitPosts[0], idempotency_key: "stale-imp-new-key" }), { status: 409 });
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "以原提案查回並續辦").click();
+  await waitFor(() => window.document.body.textContent.includes("m06-recovered-v2"), window.document, "recovered imp");
+  assert.equal(submitPosts.length, 2);
+  assert.equal(submitPosts[0].idempotency_key, submitPosts[1].idempotency_key);
+  assert.equal(submitPosts[1].expected_version, 1);
 });
 
 test("S21.4 F6 mature-day return comparison works after closing proposal or reload, and clears stale result on 403", async t => {
