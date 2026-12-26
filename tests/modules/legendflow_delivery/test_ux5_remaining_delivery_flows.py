@@ -109,7 +109,9 @@ def test_resume_rechecks_live_report_before_sending(m09):
     worker = DispatchWorker(service)
     assert worker.run_once("held", TENANT).suppressed == 1
     service.publications.guard_report(TENANT, PUBLICATION_X, lambda *_: False)
+    held, = service.repository.snapshot().jobs.values()
     assert change("active", 2).status == "applied"
+    assert service.repository.snapshot().jobs[TENANT, held.id].version == held.version + 1
     assert worker.run_once("resumed", TENANT).suppressed == 1
     message, = service.repository.snapshot().deliveries.values()
     assert message.suppression_reason == "report_not_readable"

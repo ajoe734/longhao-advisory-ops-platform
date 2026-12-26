@@ -89,3 +89,101 @@ def test_lookup_error_cannot_fabricate_original_send_timeout(m09, operator):
         assert response.data["state"] == "unknown"
         assert response.data["provider_message_ref"] is None
     port.send.assert_called_once()
+
+
+@pytest.mark.parametrize("notice", [False, True])
+@pytest.mark.parametrize("reply", [SendOutcome("unknown"), SendOutcome("rejected", idempotency_key="other")])
+def test_failed_backup_lookup_does_not_authorize_new_send(m09, operator, notice, reply):
+    from test_ux5_remaining_delivery_flows import confirm, decision, M09EventConsumer
+
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    worker = DispatchWorker(service)
+    repo = service.repository
+    if notice:
+        assert worker.run_once("original", TENANT).accepted == 1
+        confirm(m09, next(iter(repo.snapshot().deliveries.values())))
+        M09EventConsumer(repo, service).consume(decision("withdrawn"))
+    row, = [m for m in repo.snapshot().deliveries.values() if m.is_notice == notice]
+    port.send = Mock(side_effect=[SendOutcome("rejected"), SendOutcome("timeout"), SendOutcome("accepted")])
+    worker.run_once("rejected", TENANT)
+    backup = repo.snapshot()
+    failed = backup.deliveries[TENANT, row.id]
+    assert failed.status == "failed"
+    m09["clock"].advance(60)
+    assert worker.run_once("timeout", TENANT).unknown == 1
+    repo.replace_for_test(backup)
+    port.lookup = Mock(return_value=reply)
+    service.reconcile_delivery(operator, row.id, {"reason_code": "verify"},
+                               expected_version=failed.version, idempotency_key="verify-after-restore")
+    worker.run_once("restore", TENANT)
+    assert port.send.call_count == 2
+    assert port.lookup.call_count == 2
+
+
+def test_confirmed_webhook_survives_restore(m09):
+    from test_ux5_remaining_delivery_flows import confirm
+
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    worker = DispatchWorker(service)
+    backup = service.repository.snapshot()
+    port.send = Mock(return_value=SendOutcome("timeout"))
+    assert worker.run_once("first", TENANT).unknown == 1
+    row, = service.repository.snapshot().deliveries.values()
+    row.provider_message_ref = "confirmed-ref"
+    confirm(m09, row)
+    assert service.repository.snapshot().deliveries[TENANT, row.id].status == "delivered"
+    service.repository.replace_for_test(backup)
+    port.lookup = Mock(return_value=SendOutcome("rejected", idempotency_key=row.provider_idempotency_key))
+    assert worker.run_once("restore", TENANT).unknown == 1
+    m09["clock"].advance(60)
+    assert worker.run_once("retry", TENANT).unknown == 1
+    port.send.assert_called_once()
+
+
+@pytest.mark.parametrize("stop", ["expiry", "terminated", "withdrawn", "corrected"])
+def test_restore_resolves_before_suppression(m09, stop):
+    from test_ux5_remaining_delivery_flows import confirm, decision, M09EventConsumer
+
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    worker = DispatchWorker(service)
+    repo = service.repository
+    backup = repo.snapshot()
+    row, = backup.deliveries.values()
+    port.send, port.lookup = Mock(wraps=port.send), Mock(wraps=port.lookup)
+    assert worker.run_once("first", TENANT).accepted == 1
+    repo.replace_for_test(backup)
+    if stop == "expiry":
+        m09["clock"].advance(30 * 86400)
+    elif stop == "terminated":
+        set_entitlement(m09, state="terminated")
+    else:
+        M09EventConsumer(repo, service).consume(decision(stop))
+    assert worker.run_once("restore", TENANT).accepted == 1
+    port.lookup.assert_called_once_with(row.channel, row.provider_idempotency_key)
+    port.send.assert_called_once()
+    if stop in {"withdrawn", "corrected"}:
+        confirm(m09, repo.snapshot().deliveries[TENANT, row.id])
+        notice, = [m for m in repo.snapshot().deliveries.values() if m.is_notice]
+        assert notice.replaces_delivery_id == row.id
+
+
+@pytest.mark.parametrize("sent,expected", [("invalid", "unknown"), ("timeout", "accepted")])
+def test_immediate_lookup_validation(m09, sent, expected):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    port = m09["channel_send"]
+    port.send = Mock(return_value=SendOutcome(sent))
+    port.lookup = Mock(return_value=SendOutcome("accepted", "legacy-ref"))
+    result = DispatchWorker(m09["service"]).run_once("first", TENANT)
+    assert getattr(result, expected) == 1
+    port.send.assert_called_once()
