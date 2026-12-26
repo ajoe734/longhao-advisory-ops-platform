@@ -64,6 +64,43 @@ def test_a_case_always_shows_who_acts_next_until_the_website_confirms(platform):
     assert len(provider.submissions) == 1
 
 
+def test_first_payment_tracks_only_one_matching_intent_until_confirmation(harness):
+    h = harness
+    customer, app, signature, gates = _monthly_review(h)
+    contract = h.accept_app(app, h.model_package_id, signature, gates).body["contract_id"]
+    path = f"{APPLICATIONS}/{app}"
+
+    def pending(reference):
+        for actor in ("contract-operator", "member-a"):
+            progress = h.call(actor, "GET", path).body
+            assert progress["payment"] == {"state": "pending", "id": reference}
+            assert progress["waiting_on"] == "payment" and not progress["entitlement"]["active_ids"]
+        assert not h.submissions_for(app)
+
+    # A different service on the same application cannot supply the reference.
+    h.prepare_payment(customer, app, contract, total="1200.00", line_changes={"service_code": STD_SERVICE_CODE})
+    pending(None)
+    intent = h.prepare_payment(customer, app, contract, total="1200.00")["payment_intent_id"]
+    trace = f"/finance/payments/{intent}/trace"
+    h.call("contract-operator", "GET", trace, expect=(403,))
+    assert h.call("finance-operator", "GET", trace).body["payment_state"] == "pending"
+    pending(intent)
+    h.world.tick()
+    pending(intent)
+
+    # Two plausible payments must not be resolved by insertion order.
+    h.prepare_payment(customer, app, contract, total="1200.00")
+    pending(None)
+    before = set(h.m14_state().payments)
+    h.confirm_payment(intent, "1200.00")
+    h.world.tick()
+    active = h.call("member-a", "GET", path).body
+    assert active["payment"] == {"state": "confirmed", "id": intent}
+    assert active["waiting_on"] is None and active["entitlement"]["state"] == "active"
+    assert h.call("finance-operator", "GET", trace).body["payment_state"] == "paid"
+    assert set(h.m14_state().payments) == before and len(h.submissions_for(app)) == 1
+
+
 def test_first_payment_requires_the_invoiced_service_and_period_to_match(harness):
     h = harness
     customer, app, signature, gates = _monthly_review(h)
