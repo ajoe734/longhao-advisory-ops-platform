@@ -215,7 +215,8 @@ def test_uat_m02_008_callback_result_failed_is_not_verification(m02):
     assert "application.customer_signed" not in outbox_types
 
 
-def test_uat_m02_009_amendment_does_not_grant_early_access(m02):
+@pytest.fixture
+def renewed_monthly_contract(m02):
     package, package_sha256 = create_approved_package(m02)
     register_application(m02, APPLICATION_A, CUSTOMER_ACTOR, package["id"], selections=[service_selection(billing_interval="month")])
     _, _, signature_id = sign_application(m02, APPLICATION_A, package, package_sha256)
@@ -231,11 +232,69 @@ def test_uat_m02_009_amendment_does_not_grant_early_access(m02):
         expected_version=2, idempotency_key="amend-0001",
     )
     assert amendment.data["state"] == "draft"
+    return contract_id
 
+
+def test_uat_m02_009_amendment_does_not_grant_early_access(m02, renewed_monthly_contract):
+    contract_id = renewed_monthly_contract
     m02["service"].evaluate_entitlements(entitlement_service_ctx(), contract_id, {"cause_event_id": new_id(), "policy_version": "v1"}, expected_version=3, idempotency_key="eval-post-amend")
     items = m02["service"].list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR).data["items"]
     states = sorted(row["state"] for row in items)
     assert states == ["active", "eligible"]
+
+
+def test_renewal_window_includes_next_period_without_rewriting_signed_terms(m02, renewed_monthly_contract):
+    cid = renewed_monthly_contract
+    contract = m02["service"].get_contract(customer_ctx(CUSTOMER_ACTOR), cid).data
+    assert contract["service_ends_at"] == contract["services"][-1]["service_period_end"] == wire_time(NOW + timedelta(days=60))
+    original = m02["repository"].snapshot().contracts[TENANT, cid].terms_snapshot["service_windows"]
+    assert original == [{"starts_at": wire_time(NOW), "ends_at": wire_time(NOW + timedelta(days=30))}]
+
+
+def test_renewal_window_at_expiry_precedes_worker_and_cannot_be_suspended(m02, renewed_monthly_contract):
+    service = m02["service"]
+    def active():
+        return service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR, state_filter="active", as_of=NOW).data["items"]
+
+    m02["clock"].advance(days=30, microseconds=-1)
+    row, = active()
+    m02["clock"].advance(microseconds=1)
+    assert not active()
+    result = service.get_contract(operator_ctx(), renewed_monthly_contract).data
+    assert [s["status"] for s in result["services"]] == ["expired", "locked"]
+    evidence_id = new_id()
+    m02["evidence"].add(TENANT, evidence_id)
+    with pytest.raises(ConflictError, match="terminal"):
+        service.suspend_entitlement(supervisor_ctx(), row["id"], {"reason_code": "hold", "evidence_ref": evidence_id},
+                                    expected_version=row["version"], idempotency_key="suspend-expired")
+    stored = m02["repository"].snapshot().entitlements[TENANT, row["id"]]
+    assert stored.status == "active" and stored.version == row["version"]
+
+
+def test_renewal_window_delayed_evaluation_and_termination_keep_one_end_per_service(m02, renewed_monthly_contract):
+    cid = renewed_monthly_contract
+    service = m02["service"]
+    contract = service.get_contract(operator_ctx(), cid).data
+    first, next_period = contract["services"]
+    m02["payments"].set_period(TENANT, next_period["contract_service_id"], "paid-second-period")
+    m02["clock"].advance(days=31)
+    service.evaluate_entitlements(entitlement_service_ctx(), cid, {"cause_event_id": new_id(), "policy_version": "v1"},
+                                  expected_version=3, idempotency_key="evaluate-next-period")
+    m02["clock"].advance(days=5)
+    end = wire_time(m02["clock"]())
+    terms = dict(requested_at=end, effective_at=end, reason_code="customer_request", refund_evaluation_required=False)
+    evidence = new_id()
+    m02["evidence"].add(TENANT, evidence, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(
+        {"purpose": "contract_termination", "contract_id": cid, **terms}))
+    result = service.terminate_contract(operator_ctx(), cid, {**terms, "customer_request_evidence_id": evidence},
+                                        expected_version=3, idempotency_key="end-renewed-contract")
+    ended = [e for e in m02["repository"].snapshot().outbox.values() if e.event_type == "contract.service_ended"]
+    assert [(e.aggregate_id, e.payload["ended_at"]) for e in ended] == [
+        (first["contract_service_id"], first["service_period_end"]), (next_period["contract_service_id"], end),
+    ]
+    assert ended[0].occurred_at == NOW + timedelta(days=31)
+    assert result.data["service_ends_at"] == next_period["service_period_end"]
+    assert result.data["terminated_at"] == end
 
 
 def test_uat_m02_010_segregation_of_duties_blocks_self_acceptance(m02):
