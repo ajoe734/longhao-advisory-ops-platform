@@ -529,10 +529,14 @@ class SendJournal:
         with self._transaction() as db:
             self._generation(db, identity, provider)
             guard = db.execute("SELECT first_identity,held FROM provider_guard WHERE key_hash=?", (provider,)).fetchone()
-            if guard and guard != (identity, 0):
-                if result.outcome != "accepted" or result.idempotency_key != key or not result.provider_message_id:
-                    return False
             references = db.execute("SELECT reference_hash FROM accepted WHERE identity IN (?, ?)",
                                     (identity, guard[0] if guard else identity)).fetchall()
-        return all(result.outcome == "accepted" and (previous is None or previous == canonical_hash(result.provider_message_id))
-                   for previous, in references)
+        reference = canonical_hash(result.provider_message_id) if result.provider_message_id else None
+        if guard and guard != (identity, 0):
+            # After confirmation a legacy adapter may repeat the exact bound
+            # reference. A keyless answer cannot establish a new binding.
+            if result.outcome != "accepted" or not reference:
+                return False
+            if result.idempotency_key != key and not (result.idempotency_key is None and (reference,) in references):
+                return False
+        return all(result.outcome == "accepted" and previous in (None, reference) for previous, in references)

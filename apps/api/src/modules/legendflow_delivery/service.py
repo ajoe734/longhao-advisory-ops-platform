@@ -810,6 +810,8 @@ class LegendflowDeliveryService:
         if not journal_available:
             return SendOutcome("unknown", error_code="send_journal_unavailable")
         if (not isinstance(result, SendOutcome) or result.outcome not in ("accepted", "rejected", "timeout", "unknown")
+                or (result.provider_message_id is not None and (not isinstance(result.provider_message_id, str)
+                    or not result.provider_message_id.strip() or len(result.provider_message_id) > 200))
                 or (result.outcome == "accepted" and not known_reference and not result.provider_message_id)
                 or result.idempotency_key not in (None, key)
                 or result.error_code == "provider_send_timeout"  # reserved for local send evidence

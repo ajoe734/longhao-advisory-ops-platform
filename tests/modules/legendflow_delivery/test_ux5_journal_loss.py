@@ -46,6 +46,7 @@ def test_restored_queue_requires_existing_reservation(prepared, tmp_path, fault)
     SendOutcome("unknown"), SendOutcome("rejected"), SendOutcome("accepted"),
     SendOutcome("accepted", "wrong-key", idempotency_key="other"),
     SendOutcome("accepted", "unbound"),
+    SendOutcome("accepted", "   "),
 ])
 def test_missing_history_does_not_authorize_a_retry(prepared, m09, tmp_path, answer):
     service, port, worker, _, backup = prepared
