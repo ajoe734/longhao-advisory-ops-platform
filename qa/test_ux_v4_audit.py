@@ -87,6 +87,11 @@ def identity(client, key):
     return next(persona["actor_id"] for persona in rows if persona["key"] == key)
 
 
+def operating_proof():
+    return {"root_cause": "缺少檢核", "corrective_actions": ["新增檢核"],
+            "control_period_start": "2025-01-01", "control_period_end": "2025-01-02"}
+
+
 def internal_asset(client, actor=LEAD):
     return client.post("/internal/platform/world/assets", headers=auth(actor),
                        json={"label": "合成稽核證據", "classification": "internal"}).json()["asset_id"]
@@ -105,13 +110,17 @@ def source_event(client):
     return source
 
 
+PLAN_DETAILS = {"legal_entity": "合成法人", "sampling_method": "依核定排序抽樣",
+                "resources": "合成查核組", "schedule": "按計畫分期執行", "exclusion_reason": "無排除項目"}
+
+
 def plan_body(client, source, *, kind="project", actor=REVIEWER):
     day = utc_now().date()
     return {
         "kind": kind, "title": "合成財務抽查", "objective": "抽查財務控制異常",
         "period_start": (day - timedelta(days=2)).isoformat(), "period_end": (day + timedelta(days=2)).isoformat(),
         "scopes": [{"aggregate_type": source["aggregate_type"], "aggregate_id": source["aggregate_id"]}],
-        "reviewer_id": identity(client, actor),
+        **PLAN_DETAILS, "reviewer_id": identity(client, actor),
     }
 
 
@@ -190,18 +199,20 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas, outcom
     denied(post(client, finding_path + "/remediation", edit, OTHER_OWNER, version=6), 404, "AUDIT_FINDING_NOT_FOUND")
     remediated = checked(post(client, finding_path + "/remediation", edit, OWNER, version=6), 200, schemas, "AuditFindingReceipt")
     submitted = remediated["finding"]["submissions"][0]
-    review = {"decision": "return", "submission_sha256": submitted["sha256"], "note": "請補獨立核決證據"}
+    review = {"decision": "return", "unmet_conditions": ["未提供核決證據"], "submission_sha256": submitted["sha256"], "note": "請補獨立核決證據"}
     denied(post(client, finding_path + "/review", review, OWNER, version=7), 403, "AUTHORIZATION_DENIED")
     denied(post(client, finding_path + "/review", review, LEAD, version=7), 403, "AUDIT_INDEPENDENT_REVIEW_REQUIRED")
     returned = checked(post(client, finding_path + "/review", review, REVIEWER, version=7), 200, schemas, "AuditPlanDetail")
     assert returned["findings"][0]["state"] == "returned"
     key = str(uuid4())
-    corrected_body = {**edit, "evidence_text": "補上異人核決"}
+    corrected_body = {**edit, **operating_proof(), "evidence_text": "補上異人核決", "evidence_asset_ids": [internal_asset(client, OWNER)]}
     corrected = checked(post(client, finding_path + "/remediation", corrected_body, OWNER, version=8, key=key),
                         200, schemas, "AuditFindingReceipt")
     assert post(client, finding_path + "/remediation", corrected_body, OWNER, version=8, key=key).headers["Idempotency-Replayed"] == "true"
     denied(post(client, finding_path + "/review", {**review, "decision": "close"}, REVIEWER, version=9),
            409, "AUDIT_REMEDIATION_HASH_MISMATCH")
+    review.pop("unmet_conditions")
+    review["recheck_sample_ids"] = [sample["id"]]
     review["submission_sha256"] = corrected["finding"]["submissions"][-1]["sha256"]
     closed = checked(post(client, finding_path + "/review", {**review, "decision": "close", "note": "已獨立查核"}, REVIEWER, version=9),
                      200, schemas, "AuditPlanDetail")

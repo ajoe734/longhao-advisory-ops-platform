@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from qa.test_ux_v4_audit import PLAN_DETAILS
+
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
@@ -48,9 +50,10 @@ class Source:
     """The provider's declared ledger is independent of page failures/omissions."""
 
     def __init__(self):
+        self.purpose = "internal_audit"
         visible = deepcopy(ORIGINALS)
         self.rows = [
-            visible[0], event(2, classification="aml_restricted"), visible[1],
+            visible[0], event(2, classification="aml_restricted", aggregate_id=str(UUID(int=503))), visible[1],
             event(4, occurred_at=PERIOD["period_end"] + "T00:00:00Z"),
             event(5, aggregate_type="invoice"), visible[2],
         ]
@@ -64,11 +67,11 @@ class Source:
         }
 
     def audit_population_manifest(self, context, *, scope, as_of, correlation_id):
-        assert scope == PERIOD and context.tenant_id == TENANT and context.purpose == "internal_audit"
+        assert scope == PERIOD and context.tenant_id == TENANT and context.purpose == self.purpose
         return {"as_of": as_of.isoformat().replace("+00:00", "Z"), **self.proof}
 
     def list_audit_events(self, context, *, cursor, limit, as_of, correlation_id):
-        assert context.tenant_id == TENANT and context.purpose == "internal_audit"
+        assert context.tenant_id == TENANT and context.purpose == self.purpose
         self.calls.append((cursor, limit, as_of, correlation_id))
         rows = [
             {"tenant_id": TENANT, "version": 1, "allowed_actions": [], "actor_type": "staff",
@@ -101,7 +104,7 @@ class Plan:
         self.service = AuditService(self.runtime, M14AuditEvidence(world), sampling_policy=deepcopy(policy))
         self.execute(CREATE, 0, {
             **PERIOD, "title": "合成稽核", "kind": "project", "objective": "檢查結果",
-            "reviewer_id": str(REVIEWER.actor_id),
+            **PLAN_DETAILS, "reviewer_id": str(REVIEWER.actor_id),
         })
         self.execute(APPROVE, 1, {"note": "合成核定"}, REVIEWER)
 
@@ -341,6 +344,8 @@ def test_no_implicit_sampling_standard(policy):
     before = plan.effects()
     with pytest.raises(PlatformError, match="AUDIT_SAMPLING_POLICY_REQUIRED"):
         plan.sample(selected()[0])
+    with pytest.raises(PlatformError, match="AUDIT_SAMPLING_POLICY_REQUIRED"):
+        plan.execute("record_audit_population_gap", 2, {"note": "政策待定"})
     assert plan.effects() == before
 
 
@@ -366,6 +371,8 @@ def test_inadequate_coverage_even_when_provider_confirms_the_manifest(gap):
     with pytest.raises(PlatformError, match=f"AUDIT_POPULATION_{gap.upper()}_GAP"):
         plan.sample(selected()[0])
     assert plan.effects() == before
+    plan.execute("record_audit_population_gap", 2, {"note": "來源核對"})
+    assert plan.state()["population_gaps"][0]["missing_scopes"] == ([OTHER] if gap == "scope" else [])
 
 
 def test_unattested_source_cannot_promote_an_original_to_a_lock():
@@ -444,8 +451,13 @@ def test_hidden_original_is_neither_selectable_nor_counted(row):
     with pytest.raises(PlatformError, match="AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE"):
         plan.sample(row["id"])
     assert plan.effects() == before
-    plan.sample(selected()[0])
-    assert plan.state()["population"]["manifest"] == MANIFEST
+    if row["classification"] == "aml_restricted":
+        with pytest.raises(PlatformError, match="AUDIT_RESTRICTED_ACCESS_REQUIRED"):
+            plan.sample(selected()[0])
+        assert plan.effects() == before
+    else:
+        plan.sample(selected()[0])
+        assert plan.state()["population"]["manifest"] == MANIFEST
 
 
 @pytest.mark.parametrize("fault", [
@@ -652,9 +664,9 @@ def test_composed_control_with_synthetic_failure_and_unconfigured_followup(outco
 
         other = approve()
         assert get(client, other + "/source-events").json()["items"] == rows[:1]
-        sample(other, success)
-        denied(post(client, other + "/evidence-pack", {"note": "無來源證明"}, version=3),
-               409, "AUDIT_POPULATION_UNVERIFIED")
+        denied(post(client, other + "/samples", {
+            "source_event_id": success["id"], "selection_reason": "單一成功事件缺口", "collection_minutes": 32,
+        }, version=2), 409, "AUDIT_POPULATION_OUTCOME_GAP")
 
 
 def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch):
@@ -685,7 +697,7 @@ def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch)
     with TestClient(create_app(runtime)) as client:
         draft = checked(post(client, "/plans", {
             **PERIOD, "title": "合成稽核", "kind": "project", "objective": "查核全部狀態",
-            "reviewer_id": str(REVIEWER.actor_id),
+            **PLAN_DETAILS, "reviewer_id": str(REVIEWER.actor_id),
         }), 201)
         path = f"/plans/{draft['id']}"
         checked(post(client, path + "/approval", {"note": "核定合成範圍"}, reviewer, version=1), 200)
@@ -723,3 +735,24 @@ def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch)
         reported = checked(post(client, path + "/reports", {"note": "合成報告"}, version=6), 201)
         assert reported["report"]["evidence_pack_sha256"] == sealed["evidence_pack"]["sha256"]
         assert reported["samples"] == sealed["samples"]
+
+
+def test_visible_manifest_cannot_certify_hidden_in_scope_aml_row():
+    plan = Plan()
+    plan.source.rows[1] = event(2, classification="aml_restricted")
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_RESTRICTED_ACCESS_REQUIRED"):
+        plan.sample(selected()[0])
+    assert plan.effects() == before
+
+
+def test_plan_cannot_be_approved_without_method_resources_or_scope_rationale():
+    plan = Plan()
+    pid = uuid4()
+    body = {**PERIOD, "title": "待補", "kind": "annual", "objective": "查核",
+            "reviewer_id": str(REVIEWER.actor_id)}
+    plan.runtime.commands.execute(Command(f"m14.{CREATE}", PLAN, pid, 0, str(uuid4()), body), LEAD)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_PLAN_DETAILS_REQUIRED"):
+        plan.runtime.commands.execute(Command(f"m14.{APPROVE}", PLAN, pid, 1, str(uuid4()), {"note": "核定"}), REVIEWER)
+    assert plan.effects() == before

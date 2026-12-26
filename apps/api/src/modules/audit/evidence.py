@@ -41,16 +41,24 @@ def wire_time(value: datetime | None = None) -> str:
     return (value or utc_now()).isoformat().replace("+00:00", "Z")
 
 
-def _observable(row: dict, record: dict, actor: Principal, occurred_utc: datetime) -> bool:
-    # Preserve the M14 classification boundary even when the principal has
-    # several roles. UC-20 approves identified internal evidence only.
+def _in_scope(row: dict, record: dict, actor: Principal, occurred_utc: datetime) -> bool:
     return (
         row["tenant_id"] == str(actor.tenant_id)
-        and row["classification"] == "internal"
-        and row["action"] != "restricted"
         and any(row["aggregate_type"] == scoped["aggregate_type"] and row["aggregate_id"] == scoped["aggregate_id"]
                 for scoped in record["scopes"])
         and record["period_start"] <= occurred_utc.date().isoformat() < record["period_end"]
+    )
+
+
+def _observable(row: dict, record: dict, actor: Principal, occurred_utc: datetime, *, allow_restricted: bool = False) -> bool:
+    # Preserve the M14 classification boundary even when the principal has
+    # several roles. Restricted AML evidence is only observable when an
+    # approved in-plan limited-purpose access grant exists for this plan.
+    allowed_classifications = {"internal", "aml_restricted"} if allow_restricted else {"internal"}
+    return (
+        _in_scope(row, record, actor, occurred_utc)
+        and row["classification"] in allowed_classifications
+        and row["action"] != "restricted"
     )
 
 
@@ -82,20 +90,30 @@ def _invalid_page() -> PlatformError:
     return PlatformError(409, "AUDIT_POPULATION_INVALID_PAGE")
 
 
-def _context(actor: Principal) -> ActorContext:
-    return ActorContext(str(actor.tenant_id), str(actor.actor_id), actor.roles, purpose="internal_audit")
+def _context(actor: Principal, *, allow_restricted: bool = False) -> ActorContext:
+    roles = actor.roles | {"compliance_supervisor"} if allow_restricted else actor.roles
+    purpose = "internal_audit_restricted" if allow_restricted else "internal_audit"
+    return ActorContext(str(actor.tenant_id), str(actor.actor_id), roles, purpose=purpose)
+
+
+def _restricted_granted(plan: dict, actor: Principal) -> bool:
+    from .access_request import restricted_granted
+
+    return restricted_granted(plan, actor)
 
 
 class M14AuditEvidence:
     def __init__(self, world=None, *, source=None):
         self.service = world.service("M14", "service") if world else source
 
-    def _page(self, actor: Principal, cursor: str | None, limit: int, as_of: datetime, correlation_id: str) -> dict:
+    def _page(self, actor: Principal, cursor: str | None, limit: int, as_of: datetime, correlation_id: str,
+              *, allow_restricted: bool = False) -> dict:
         if self.service is None:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True)
         try:
             result = self.service.list_audit_events(
-                _context(actor), cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id,
+                _context(actor, allow_restricted=allow_restricted),
+                cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id,
             )
             # Only a successful list_audit_events receipt authorizes use of its body.
             status = getattr(result, "status", None)
@@ -115,11 +133,13 @@ class M14AuditEvidence:
         except OSError as error:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True) from error
 
-    def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str) -> Iterator[dict]:
+    def _rows(self, actor: Principal, plan: dict, cursor: str | None, correlation_id: str,
+              *, limitations: set[str] | None = None) -> Iterator[dict]:
         approved_scope(plan)
         as_of = datetime.fromisoformat(plan["approval"]["at"])
+        allow_restricted = _restricted_granted(plan, actor)
         while True:
-            batch = self._page(actor, cursor, 200, as_of, correlation_id)
+            batch = self._page(actor, cursor, 200, as_of, correlation_id, allow_restricted=allow_restricted)
             rows = batch["items"]
             next_cursor = batch["next_cursor"]
             if datetime.fromisoformat(batch["as_of"]) != as_of:
@@ -139,8 +159,11 @@ class M14AuditEvidence:
                 if occurred_utc > as_of or type(row["version"]) is not int:
                     raise _invalid_page()
                 previous = identifier
-                if _observable(row, plan, actor, occurred_utc):
+                if _observable(row, plan, actor, occurred_utc, allow_restricted=allow_restricted):
                     visible.append(row)
+                elif (limitations is not None and row["classification"] == "aml_restricted"
+                      and _in_scope(row, plan, actor, occurred_utc)):
+                    limitations.add("restricted_aml")
             if next_cursor is not None and (not rows or next_cursor != previous):
                 raise _invalid_page()
             for row in visible:
@@ -175,7 +198,8 @@ class M14AuditEvidence:
         manifest = []
         covered = set()
         original = None
-        for row in self._rows(actor, plan, None, correlation_id):
+        limitations = set()
+        for row in self._rows(actor, plan, None, correlation_id, limitations=limitations):
             snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
             manifest.append({
                 "id": row["id"], "version": row["version"], "outcome": row["outcome"],
@@ -187,14 +211,18 @@ class M14AuditEvidence:
         if source_id is not None and original is None:
             raise PlatformError(404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
 
+        if limitations:
+            raise PlatformError(409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
+
         # The v4 reader has no authoritative all-outcome declaration. Its originals
         # remain readable, but a page, total_estimate or local digest cannot attest them.
         declare = getattr(self.service, "audit_population_manifest", None)
         if declare is None:
             return original, None
+        allow_restricted = _restricted_granted(plan, actor)
         try:
             proof = declare(
-                _context(actor), scope=deepcopy(approved_scope(plan)),
+                _context(actor, allow_restricted=allow_restricted), scope=deepcopy(approved_scope(plan)),
                 as_of=datetime.fromisoformat(plan["approval"]["at"]), correlation_id=correlation_id,
             )
         except DomainError as error:

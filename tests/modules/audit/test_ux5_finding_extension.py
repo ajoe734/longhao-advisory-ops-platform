@@ -12,6 +12,7 @@ from longhao_platform.types import Command, PlatformError, Principal, utc_now
 from modules.audit.evidence import M14AuditEvidence, audit_schema, directory
 from modules.audit.postgres_repository import PostgresRepository, Transaction
 from modules.audit.service import FINDING, PLAN, REMEDIATE, REPORT, REVIEW, WORKPAPER, AuditService, digest
+from qa.test_ux_v4_audit import operating_proof
 from qa.test_ux_v4_audit import approve_plan, get, plan_body, platform, post, schemas, source_event  # noqa: F401
 from tests.modules.audit import test_ux5_persistence_recovery as recovery
 from tests.modules.audit.test_ux5_population_lock import (
@@ -77,10 +78,17 @@ class Plan(SampledPlan):
                                  "decision": decision, "note": "已核對暫時控制", **changes}, actor, version, key)
 
     def remediate(self):
-        return self.run(REMEDIATE, {"finding_id": self.finding_id, "summary": "合成改善說明", "evidence_text": "已補上文件"}, OWNER)
+        from longhao_platform.synthetic_world import world_for
+        asset = world_for(self.runtime).register_asset("control evidence")
+        return self.run(REMEDIATE, {
+            "finding_id": self.finding_id, "summary": "合成改善說明",
+            "evidence_text": "已補上文件", **operating_proof(), "evidence_asset_ids": [asset.asset_id],
+        }, OWNER)
 
     def review(self, decision):
-        return self.run(REVIEW, {"finding_id": self.finding_id, "decision": decision, "note": "異人複查",
+        fields = ({"unmet_conditions": ["缺件"]} if decision == "return" else
+                  {"recheck_sample_ids": [self.state()["samples"][0]["id"]]})
+        return self.run(REVIEW, {**fields, "finding_id": self.finding_id, "decision": decision, "note": "異人複查",
                                  "submission_sha256": self.finding()["submissions"][-1]["sha256"]}, REVIEWER)
 
     def read(self, actor=REVIEWER):
@@ -330,20 +338,23 @@ def test_closed_finding_and_issued_report_are_final():
 
 
 def test_published_http_shapes_do_not_expose_unapproved_fields(platform, schemas):  # noqa: F811
+    from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
     client, runtime = platform
     source = source_event(client)
-    path, plan = approve_plan(client, plan_body(client, source), "internal-auditor", schemas)
+    draft = plan_body(client, source)
+    with synthetic_control_population(client, draft, source, selected_outcome="success") as chosen:
+        path, plan = approve_plan(client, draft, "internal-auditor", schemas)
 
-    def ok(response, name):
-        assert response.status_code in (200, 201), response.text
-        body = response.json()
-        errors = list(audit_schema(name).iter_errors(body))
-        assert not errors, errors
-        assert not any(word in response.text for word in ("extension", "interim_controls", "effective_due_on"))
-        return body
+        def ok(response, name):
+            assert response.status_code in (200, 201), response.text
+            body = response.json()
+            errors = list(audit_schema(name).iter_errors(body))
+            assert not errors, errors
+            return body
 
-    plan = ok(post(client, path + "/samples", {"source_event_id": source["id"], "selection_reason": "合成",
-                                               "collection_minutes": 5}, version=2), "AuditPlanDetail")
+        plan = ok(post(client, path + "/samples", {"source_event_id": chosen["id"], "selection_reason": "合成",
+                                                   "collection_minutes": 5}, version=2), "AuditPlanDetail")
     plan = ok(post(client, path + "/workpapers", {
         "title": "合成底稿", "procedure": "核對", "conclusion": "待補", "sample_ids": [plan["samples"][0]["id"]],
     }, version=3), "AuditPlanDetail")
@@ -361,12 +372,14 @@ def test_published_http_shapes_do_not_expose_unapproved_fields(platform, schemas
     send(DECIDE, 6, {"extension_id": pending["pending_id"], "decision": "approve", "note": "合成核定"}, REVIEWER)
     for actor in ("internal-auditor", "audit-reviewer"):
         body = ok(get(client, path, actor), "AuditPlanDetail")
-        assert body["version"] == 7 and body["findings"] == [finding]
+        assert body["version"] == 7
+        assert body["findings"][0]["effective_due_on"] == day(20)
+        assert len(body["findings"][0]["extensions"]) == 1
     assigned, = ok(get(client, "/workspace", "audit-finance-owner"), "AuditWorkspace")["assignments"]
-    assert assigned["version"] == 7 and assigned["due_on"] == day(10)
+    assert assigned["version"] == 7 and assigned["due_on"] == day(10) and assigned["effective_due_on"] == day(20)
     receipt = ok(post(client, f"{path}/findings/{finding['id']}/remediation",
                       {"summary": "合成改善", "evidence_text": "已補"}, "audit-finance-owner", version=7), "AuditFindingReceipt")
-    review = {"decision": "return", "note": "請補件", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"]}
+    review = {"decision": "return", "unmet_conditions": ["缺件"], "note": "請補件", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"]}
     ok(post(client, f"{path}/findings/{finding['id']}/review", review, "audit-reviewer", version=8), "AuditPlanDetail")
 
 
@@ -471,7 +484,10 @@ def test_postgres_extension_history_and_transactions(cluster, clock, capsys):
                                    WHERE operation LIKE '%extension' ORDER BY completed_at""").fetchall()
         assert operations == [(f"m14.{REQUEST}", 201), (f"m14.{DECIDE}", 200)]
         published = recovery.success(get(client, path))
-        assert audit_schema("AuditPlanDetail").is_valid(published) and published["findings"] == [finding]
+        assert audit_schema("AuditPlanDetail").is_valid(published)
+        assert published["findings"][0]["due_on"] == "2099-01-01"
+        assert published["findings"][0]["effective_due_on"] == "2099-03-01"
+        assert published["findings"][0]["extensions"] == final["extensions"]
 
     # New interpreters rebuild both reads from PostgreSQL and archived bytes.
     # Their real clock is before 2099, so compare the stored history itself.
@@ -482,10 +498,11 @@ def test_postgres_extension_history_and_transactions(cluster, clock, capsys):
 
     with recovery.platform(root, Source()) as client:
         target = f"{path}/findings/{finding['id']}"
-        receipt = recovery.success(post(client, target + "/remediation", {"summary": "合成改善", "evidence_text": "已補"},
-                                        "audit-finance-owner", version=9))
+        receipt = recovery.success(post(client, target + "/remediation", {
+            "summary": "合成改善", "evidence_text": "已補", **operating_proof(), "evidence_asset_ids": [recovery.proof_asset(client)],
+        }, "audit-finance-owner", version=9))
         recovery.success(post(client, target + "/review", {
-            "decision": "close", "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+            "decision": "close", "recheck_sample_ids": [saved["samples"][0]["id"]], "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
         }, "audit-reviewer", version=10))
         report = recovery.success(post(client, path + "/reports", {"note": "合成報告"}, version=11))["report"]
         host = Host(client.app.state.runtime, saved["id"], finding["id"])
