@@ -36,7 +36,8 @@ PR #603，分支 `codex2/ux5-audit`。共同基底 `bbf3943ec4b0f4f7c337aa195a81
 - ca8e2371，`python3 -m pytest -q --tb=short $T/test_ux5_workpaper_response.py -k 'governance_interim or request_original_before or operating_proof_bound'`，3 pass。db807f8d，`python3 -m pytest -q --tb=short $T/test_ux5_population_lock.py $T/test_ux5_subflow_behavior.py -k 'access_after_first or inadequate_coverage'`，3 pass。
 - 524930e6，`python3 scripts/validate_contracts.py`、`python3 scripts/check_contract_generator_parity.py`、`python3 scripts/validate_docs.py`、`python3 scripts/validate_sql.py`、`python3 -m longhao_platform.main --check` 均 exit 0。289 operations、540 schemas、70 events、523 正向、534 負向、2819 SQL statements。無供應商驗收。
 - c2f29dfc，`python3 -m pytest -q --tb=short $T/test_ux5_persistence_recovery.py $T/test_ux5_finding_extension.py -k 'postgres_projection or return_revise_scope or restart_and_transactions'`，2 pass、2 hosted skip、43 deselected。未執行實庫遷移。
-- 8179989a，`node --test --test-concurrency=2 apps/admin/tests/audit-ux5.test.mjs $T/*.test.mjs tests/e2e/ux5_uat/audit-reload-races.test.mjs`，277 pass，0 skip。`npm run build --prefix apps/admin` exit 0，Vite 大檔警告。
+- ffbe2ce0，`python3 -m pytest -q --tb=short $T/test_ux5_workpaper_response.py $T/test_ux5_subflow_behavior.py $T/test_ux5_population_lock.py $T/test_ux5_persistence_recovery.py -k 'valid_asset_alone or operating_proof_bound or governance_interim or request_original_before or access_after_first or beneficiary or gap_g9 or gap_g4 or owner_appends or visible_manifest or plan_cannot_be_approved or inadequate_coverage or return_revise_scope or restart_and_transactions'`，13 pass、2 hosted skip、110 deselected，exit 0。確認僅附件、退回未列條件皆遭拒。
+- 8179989a、c2f29dfc 各重跑一次，`node --test --test-concurrency=2 apps/admin/tests/audit-ux5.test.mjs $T/*.test.mjs tests/e2e/ux5_uat/audit-reload-races.test.mjs`，277 pass，0 skip。`npm run build --prefix apps/admin` exit 0，Vite 大檔警告。
 
 ### 歷史交接資料
 
