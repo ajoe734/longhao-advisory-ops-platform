@@ -2584,6 +2584,56 @@ def test_uc04_d_n01_future_termination_keeps_the_service_until_its_effective_dat
     assert harness.m14_state().refunds == {}  # The end date did not wait for any refund
 
 
+def test_uc04_d_scheduled_cutoff_excludes_a_prepared_renewal_from_both_cases(harness, monkeypatch):
+    h = harness
+    member = h.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    contract, customer = member["contract_id"], member["customer_id"]
+    other, _, _ = h.start_model_subscription("member-a", member, with_preceding=False)
+    path = f"/contracts/{contract}"
+    rights = f"/customers/{customer}/entitlements"
+    own_case = f"{SUB_APPS}/{member['application_id']}"
+    other_case = f"{SUB_APPS}/{other['application_id']}"
+    original = h.call("contract-operator", "GET", path).body
+    h.call("contract-operator", "POST", path + "/amendments", {
+        "amendment_type": "renewal", "new_package_version_id": original["package_version_id"],
+        "service_selections": original["service_selections"], "effective_at": original["service_ends_at"],
+    }, etag='"2"')
+    h.call("entitlement-service", "POST", path + "/entitlement-evaluations", {
+        "cause_event_id": str(uuid4()), "policy_version": "due-renewal-v1",
+    }, etag='"3"')
+    periods = h.call("contract-operator", "GET", path).body["services"]
+    assert [row["status"] for row in periods] == ["active", "eligible"]
+    parallel, = h.call("member-a", "GET", other_case).body["other_contracts"]
+    assert parallel["contract_id"] == contract and parallel["ends_at"] == periods[1]["service_period_end"]
+
+    # The next period starts exactly at the cutoff. Its original terms remain auditable.
+    cutoff = original["service_ends_at"]
+    notice = termination_request(
+        h, customer, contract, requested_at=wire_time(h.now), effective_at=cutoff,
+        reason_code="customer_no_renewal", refund_evaluation_required=False,
+    )
+    h.call("contract-operator", "POST", path + "/termination", notice, etag='"3"')
+    snapshot = h.m02_state()
+    own = h.call("member-a", "GET", own_case).body
+    parallel, = h.call("member-a", "GET", other_case).body["other_contracts"]
+    services = h.call("contract-operator", "GET", path).body["services"]
+    listed = sorted(h.call("contract-operator", "GET", rights).body["items"], key=lambda row: row["valid_from"])
+    assert own["entitlement"]["state"] == "active"
+    assert (own["service_period"]["ends_at"], parallel["ends_at"],
+            [row["status"] for row in services], [row["state"] for row in listed]) == (
+        cutoff, cutoff, ["active", "locked"], ["active", "locked"])
+    assert not h.call("member-a", "GET", rights + "?state=eligible").body["items"]
+    assert services[1] == {**periods[1], "status": "locked"}
+    assert h.m02_state().outbox == snapshot.outbox
+    _advance_clock(monkeypatch, h, datetime.fromisoformat(cutoff))
+    assert not h.call("member-a", "GET", other_case).body["other_contracts"]
+    h.world.tick()
+    ended = h.call("member-a", "GET", own_case).body
+    assert ended["service_period"]["ends_at"] == ended["termination_effective_at"] == cutoff
+    assert ended["entitlement"] == {"state": "revoked", "active_ids": []}
+    assert ended["refund"] is None
+
+
 def test_uc04_d_scheduled_cutoff_applies_before_the_worker_runs(harness, monkeypatch):
     from modules.publication.audience import availability
 
