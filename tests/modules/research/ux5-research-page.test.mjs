@@ -198,7 +198,7 @@ test("UC-06-D a takeover is confirmed on the exact version", async t => {
 });
 
 test("UC-06-D a replaced source lists the changes and continues in its own case", async t => {
-  const comparison = { before_sha256: "a", after_sha256: "b", change_count: 1, truncated: false, signal: null,
+  const comparison = { before_sha256: "a", after_sha256: "b", change_count: 1, truncated: false,
     lines: [{ before_line: 1, after_line: 1, before: "目標價 100", after: "目標價 120", changed_numbers: true, classification: "text", topics: ["figure", "conclusion"] }] };
   const server = await mount(t, workspace({ stage: "source_changed", source_needs_attention: true, allowed_actions: ["continue_on_source"],
     source_changes: { kind: "candidate", fields: [{ field: "version", before: "1", after: "2" }], comparison, continue_case_id: null, ready: true } }), () => Response.json({ review_case_id: "case-2", continued_from: "case" }, { status: 201 }));
@@ -232,8 +232,9 @@ test("S06.1 a stop on the research page is named and cannot be ticked away", asy
 });
 
 test("S06.2 lists what may leave, marks what stays, and puts a changed direction first", async t => {
-  const comparison = { before_sha256: "a", after_sha256: "b", change_count: 2, truncated: false, signal: { before: "增持", after: "減持", changed: true, topics: ["direction"] },
-    lines: [{ before_line: 1, after_line: 1, before: "排版一", after: "排版二", changed_numbers: false, classification: "text", topics: [] },
+  const comparison = { before_sha256: "a", after_sha256: "b", change_count: 3, truncated: false,
+    lines: [{ before_line: 9, after_line: 9, before: "[對客訊號 legendflow/zh-TW] 增持", after: "[對客訊號 legendflow/zh-TW] 減持", changed_numbers: false, classification: "text", part: "signal", topics: ["direction"] },
+      { before_line: 1, after_line: 1, before: "排版一", after: "排版二", changed_numbers: false, classification: "text", topics: [] },
       { before_line: 5, after_line: 5, before: "風險低", after: "風險高", changed_numbers: false, classification: "text", topics: ["risk"] }] };
   await mount(t, workspace({ allowed_upload: true, comparison, download_scope: [
     { role: "common_research", name: "report-v1.txt", asset_id: "file1", downloadable: true, reason: null },
@@ -241,9 +242,10 @@ test("S06.2 lists what may leave, marks what stays, and puts a changed direction
   assert.match(page(), /內部來源 1 件 · 共用正式研究 1 份 · 本人私密補充 0 份/);
   assert.match(page(), /來源附件 1內部來源不提供。僅供內部取證/);
   assert.match(page(), /重要變更：方向、風險/);
-  assert.match(page(), /對客訊號有變更變更前增持變更後減持/);
+  assert.match(page(), /對客訊號有變更/);
   const rows = [...document.querySelectorAll(".research-diff tbody tr")].map(row => row.textContent);
-  assert.match(rows[0], /風險低.*風險高/);
+  assert.match(rows[0], /^\[對客訊號 legendflow\/zh-TW\] 增持\[對客訊號 legendflow\/zh-TW\] 減持/);
+  assert.match(rows[1], /5：風險低5：風險高/);
 });
 
 test("S06.2 private content is refused by place, and the draft and summary stay", async t => {

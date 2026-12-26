@@ -556,6 +556,30 @@ class ResearchWorkbench:
                 item["preview"] = assets[item["id"]].content
         return projection
 
+    @staticmethod
+    def _draft_channel_texts(signal_text: str, reserved_id: str) -> list[dict[str, Any]]:
+        return [{
+            "channel": "legendflow", "locale": "zh-TW", "body": signal_text,
+            "body_sha256": sha256(signal_text.encode("utf-8")).hexdigest(),
+            "template_version": "ux4-research-draft", "recommendation_version_ids": [reserved_id],
+        }]
+
+    @staticmethod
+    def _base_version(scope: Scope, versions: list, selected, base_asset_id: str | None):
+        if base_asset_id is None:
+            return None
+        matching = [row for row in versions if row.report_asset_id == base_asset_id]
+        if selected is not None:
+            prior_matches = [row for row in matching if row.version_number < selected.version_number]
+            if prior_matches:
+                return prior_matches[-1]
+            if scope.source is not None and base_asset_id == scope.source.asset_id:
+                return None
+            return matching[-1] if matching else None
+        if scope.source is not None and base_asset_id == scope.source.asset_id:
+            return None
+        return matching[-1] if matching else None
+
     def _view(self, principal: Principal, scope: Scope, selected_id: str | None = None, base_asset_id: str | None = None):
         report, versions, reviews = self._report(scope)
         assets = self._available(scope, versions)
@@ -566,9 +590,13 @@ class ResearchWorkbench:
         preview = assets.get(selected.report_asset_id) if selected is not None else assets.get(
             scope.source.asset_id if scope.source else "",
         )
+        base_version = None
         if base_asset_id is None and selected is not None:
             preceding = [row for row in versions if row.version_number < selected.version_number and row.report_asset_id in assets]
-            base_asset_id = preceding[-1].report_asset_id if preceding else scope.source.asset_id if scope.source else None
+            base_version = preceding[-1] if preceding else None
+            base_asset_id = base_version.report_asset_id if base_version is not None else (scope.source.asset_id if scope.source else None)
+        else:
+            base_version = self._base_version(scope, versions, selected, base_asset_id)
         if base_asset_id is not None and base_asset_id not in assets:
             raise self._not_found()
         base = assets.get(base_asset_id)
@@ -586,7 +614,12 @@ class ResearchWorkbench:
             "selected_version_id": selected.id if selected is not None else None,
             "preview": preview[0].content if preview is not None else None,
             "comparison_base_asset_id": base_asset_id,
-            "comparison": compare(base[0], preview[0], *self._signals(versions, base_asset_id, selected)) if base and preview else None,
+            "comparison": compare(
+                base[0],
+                preview[0],
+                before_channel_texts=base_version.channel_texts if base_version is not None else (),
+                after_channel_texts=selected.channel_texts if selected is not None else (),
+            ) if base and preview else None,
             "allowed_upload": self._may_write(principal, scope),
             "allowed_reviews": self._review_types(principal, scope, current, current_reviews) if current and selected == current else [],
             "allowed_publication_scope": bool(
@@ -619,15 +652,6 @@ class ResearchWorkbench:
         actor = str(principal.actor_id)
         return (self._editable(scope) and scope.case.assignee_id == actor and "analyst" in principal.roles
                 and not self._denial(scope.case, actor, self._instruments(scope.case)))
-
-    @staticmethod
-    def _signals(versions: list, base_asset_id: str | None, selected) -> tuple[str | None, str | None]:
-        """The customer wording belongs to the version, not to the file. Two versions can share one file."""
-        if selected is None:
-            return None, None
-        base = next((row for row in reversed(versions) if row.report_asset_id == base_asset_id
-                     and row.version_number < selected.version_number), None)
-        return base.channel_texts[0]["body"] if base else None, selected.channel_texts[0]["body"]
 
     def _download_scope(self, scope: Scope, versions: list) -> list[dict[str, Any]]:
         """What may leave the platform for the analyst's own tool, and what stays inside."""
@@ -936,10 +960,25 @@ class ResearchWorkbench:
                 body["instrument"][name] != value for name, value in scope.decision["instrument"].items()
             ):
                 raise PlatformError(422, "RESEARCH_INSTRUMENT_MISMATCH", "報告標的與決策來源不符。")
-            content_hash = sha256(content.encode("utf-8")).hexdigest()
-            if any(v.id == current_id and v.report_content_sha256 == content_hash and
-                   v.channel_texts[0]["body"] == body["signal_text"] for v in versions):
-                raise PlatformError(409, "RESEARCH_UNCHANGED", "文件與訊號未改變。")
+            current = next((v for v in versions if v.id == current_id), None) if current_id else None
+            if current is not None:
+                current_file = self._available(scope, versions).get(current.report_asset_id)
+                if current_file is not None:
+                    candidate_asset = AssetRecord(
+                        asset_id="", label=filename,
+                        sha256=sha256(content.encode("utf-8")).hexdigest(),
+                        content=content,
+                        classification="customer_confidential" if scope.customer_id else "research_confidential",
+                        customer_id=scope.customer_id,
+                    )
+                    diff = compare(
+                        current_file[0],
+                        candidate_asset,
+                        before_channel_texts=current.channel_texts,
+                        after_channel_texts=self._draft_channel_texts(body["signal_text"], ""),
+                    )
+                    if diff["before_sha256"] == diff["after_sha256"] and diff["change_count"] == 0:
+                        raise PlatformError(409, "RESEARCH_UNCHANGED", "文件與訊號未改變。")
             report_id, version = self._create_version(principal, scope, report, body, fingerprint, correlation, adoption)
             made = {"version_id": version["id"], "version_number": version["version_number"]}
             self._record_issues(scope, principal, [{**entry, **made} for entry in (*closing, *answers)], correlation)
@@ -992,11 +1031,7 @@ class ResearchWorkbench:
                 "report_asset_id": asset.asset_id, "report_content_sha256": asset.sha256,
                 "evidence_snapshot_asset_ids": [evidence_record.asset_id],
                 "recommendation_version_ids": [reserved_id],
-                "channel_texts": [{
-                    "channel": "legendflow", "locale": "zh-TW", "body": body["signal_text"],
-                    "body_sha256": sha256(body["signal_text"].encode("utf-8")).hexdigest(),
-                    "template_version": "ux4-research-draft", "recommendation_version_ids": [reserved_id],
-                }],
+                "channel_texts": self._draft_channel_texts(body["signal_text"], reserved_id),
                 "audience_policy": {**policy, "audience_policy_sha256": canonical_hash(policy)},
                 "valid_from": wire_time(now), "valid_until": wire_time(now + timedelta(days=30)),
                 **({"supersedes_version_id": body["base_version_id"]} if body.get("base_version_id") else {}),

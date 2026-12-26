@@ -1,4 +1,7 @@
-"""Run every tests/modules/* directory in its own pytest process, one process per core.
+"""Run every tests/modules/* directory in its own pytest process, one process per group.
+
+On Linux development hosts all worktrees share half the available cores (at least one).
+GitHub Actions uses all cores. Explicit jobs sets an independent per-run limit.
 
 Directories given as arguments run alongside them: python scripts/run_module_tests.py qa
 
@@ -9,15 +12,18 @@ fails, crashes or leaves no result fails the run and is named at the end.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 import xml.etree.ElementTree as ET
 
 # Seconds on a hosted runner (run 51785752648). Only the start order uses them, so that a slow
@@ -55,18 +61,47 @@ def cores() -> int:
     return len(os.sched_getaffinity(0))
 
 
-def _run(group: Group, folder: Path, env: Mapping[str, str] | None) -> Result:
-    print(f"start {group.name}", flush=True)
+# Linux abstract Unix socket names are exclusive within the host network namespace.
+# No listener, filesystem entry or stale lock cleanup is needed.
+_SLOT_PREFIX = b"\0run_module_tests.py.slot."
+
+
+@contextmanager
+def _slot(name: str, limit: int | None) -> Iterator[tuple[int, ...]]:
+    if limit is None:
+        yield ()
+        return
+    announced = False
+    while True:
+        for index in range(limit):
+            with socket.socket(socket.AF_UNIX) as lock:
+                try:
+                    lock.bind(_SLOT_PREFIX + str(index).encode())
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+                # pytest must retain the lock even if the runner is killed mid-test.
+                yield (lock.fileno(),)
+                return
+        if not announced:
+            print(f"waiting for shared pytest slot: {name}", flush=True)
+            announced = True
+        sleep(0.1)
+
+
+def _run(group: Group, folder: Path, env: Mapping[str, str] | None, limit: int | None) -> Result:
     xml, log = folder / f"{group.name}.xml", folder / f"{group.name}.log"
-    started = monotonic()
-    with log.open("wb") as output:
+    with _slot(group.name, limit) as fds, log.open("wb") as output:
+        print(f"start {group.name}", flush=True)
+        started = monotonic()
         code = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *group.options,
              f"--junitxml={xml}", *group.targets],
-            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, env=env,
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, env=env, pass_fds=fds,
         ).returncode
-    seconds = monotonic() - started
-    print(f"end {group.name} exit={code} seconds={seconds:.1f}", flush=True)
+        seconds = monotonic() - started
+        print(f"end {group.name} exit={code} seconds={seconds:.1f}", flush=True)
     return Result(group, code, seconds, log.read_text(encoding="utf-8", errors="replace"), xml)
 
 
@@ -78,8 +113,11 @@ def run_groups(
 
     ``after`` maps a group to the one that must have ended, passed or not, before it starts.
     """
-    jobs, after = jobs or cores(), after or {}
-    print(f"{len(groups)} groups, {jobs} at a time, {cores()} cores", flush=True)
+    available = cores()
+    shared = jobs is None and os.environ.get("GITHUB_ACTIONS") != "true"
+    limit = max(1, available // 2) if shared else None
+    jobs, after = jobs or limit or available, after or {}
+    print(f"{len(groups)} groups, {jobs} at a time, {available} cores", flush=True)
     waiting = sorted(groups, key=lambda group: -SECONDS.get(group.name, 0))
     running, results = {}, {}
     with ThreadPoolExecutor(jobs) as pool:
@@ -89,7 +127,7 @@ def run_groups(
             assert ready or running, f"groups wait for each other: {sorted(unfinished)}"
             for group in ready[:jobs - len(running)]:
                 waiting.remove(group)
-                running[pool.submit(_run, group, folder, env)] = group
+                running[pool.submit(_run, group, folder, env, limit)] = group
             for future in wait(running, return_when=FIRST_COMPLETED).done:
                 results[running.pop(future).name] = future.result()
     return [results[group.name] for group in groups]

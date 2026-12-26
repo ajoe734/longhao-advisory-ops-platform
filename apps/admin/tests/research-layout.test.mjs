@@ -29,8 +29,9 @@ const workspace = {
     decision_type: "increase", rationale: "合成決策理由：依風險預算增加持倉。", linked_report_version_id: null },
   source_needs_attention: false, report: { id: uid(12), title: "台積電（2330）合成研究", current_version_id: versionId }, versions: [revision(versionId, 2, {}), revision(draftId, 1, { state: "changes_requested", publication_scope_pending: true })],
   selected_version_id: versionId, preview: text, comparison_base_asset_id: uid(31),
-  comparison: { before_sha256: hash("a"), after_sha256: hash("b"), change_count: 2, truncated: false, signal: { before: "【2330】持有", after: "【2330】增持，目標價 120 元", changed: true, topics: ["figure", "direction", "conclusion"] },
-    lines: [{ before_line: 2, after_line: 2, before: "目標價 100 元，下檔風險 5%。", after: "目標價 120 元，下檔風險 8%。", changed_numbers: true, classification: "text", topics: ["figure", "risk", "conclusion"] },
+  comparison: { before_sha256: hash("a"), after_sha256: hash("b"), change_count: 3, truncated: false,
+    lines: [{ before_line: 12, after_line: 12, before: "[對客訊號 legendflow/zh-TW] 【2330】持有", after: "[對客訊號 legendflow/zh-TW] 【2330】增持，目標價 120 元", changed_numbers: true, classification: "text", part: "signal", topics: ["figure", "direction", "conclusion"] },
+      { before_line: 2, after_line: 2, before: "目標價 100 元，下檔風險 5%。", after: "目標價 120 元，下檔風險 8%。", changed_numbers: true, classification: "text", topics: ["figure", "risk", "conclusion"] },
       { before_line: 3, after_line: 3, before: "段落一", after: "段落二", changed_numbers: false, classification: "text", topics: [] }] },
   allowed_upload: true, allowed_reviews: [], allowed_publication_scope: false, stage: "ready_to_confirm", case_version: 5, allowed_actions: ["return_to_source", "not_adopt"], due_at: null, open_issues: [],
   resolved_issues: [{ id: uid(80), raised_as: "professional", category: "risk", description: "未揭露下檔風險", responsible_role: "analyst", version_id: draftId, version_number: 1, state: "resolved", rounds: [
@@ -118,7 +119,7 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     const bench = page.locator(".research-workbench");
     await bench.getByText("可確認內容").waitFor();
     await bench.getByText("重要變更：").first().waitFor();
-    await bench.getByRole("heading", { name: "對客訊號有變更" }).waitFor();
+    await bench.getByText("對客訊號有變更").waitFor();
     await fits("S06.1");
     await bench.getByText("內部來源 1 件").waitFor();
     await bench.getByRole("button", { name: "上傳並建立新版本" }).scrollIntoViewIfNeeded();

@@ -30,9 +30,8 @@ export type IssueInput = { category: IssueCategory; description: string; respons
 export type Topic = "figure" | "direction" | "source" | "risk" | "conclusion";
 export type Comparison = {
   before_sha256: string; after_sha256: string; change_count: number; truncated: boolean;
-  signal?: { before: string | null; after: string; changed: boolean; topics: Topic[] } | null;
   lines: Array<{ before_line: number | null; after_line: number | null; before: string | null; after: string | null;
-    changed_numbers: boolean; classification: "text" | "table"; topics?: Topic[] }>;
+    changed_numbers: boolean; classification: "text" | "table"; part?: "signal" | "report"; topics?: Topic[] }>;
 };
 export type Stage = "original_available" | "source_insufficient" | "review_required" | "scope_required" | "ready_to_confirm"
   | "ready_to_sign" | "signature_pending" | "signed" | "source_changed" | "takeover_required" | "eligibility_blocked" | "closed";

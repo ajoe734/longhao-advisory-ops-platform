@@ -1332,6 +1332,7 @@ def test_uc06_b_n01_gap_g2_download_records_audit_and_exposes_downloadable_scope
                 if row.action == "m06.download_research_artifact"]) == 1
 
 
+# Fixed in UX5-RESEARCH-DEV-18 (G3): comparison now surfaces channel_texts changes.
 def test_uc06_b_n01_gap_g3_comparison_surfaces_signal_and_direction_risk_changes(platform):
     client, world = platform
     path, _case_id, _cand_id, _ = make_case(client, world)
@@ -1357,21 +1358,22 @@ def test_uc06_b_n01_gap_g3_comparison_surfaces_signal_and_direction_risk_changes
     )
     assert changed_signal.status_code == 201, changed_signal.text
     comparison = changed_signal.json()["comparison"]
-    assert comparison["change_count"] == 0 and comparison["signal"]["changed"] is True
-    assert comparison["signal"]["before"] == v1["channel_texts"][0]["body"]
-    assert "減持" in comparison["signal"]["after"] and set(comparison["signal"]["topics"]) >= {"direction", "risk", "conclusion"}
+    row, = comparison["lines"]
+    assert comparison["change_count"] == 1 and row["part"] == "signal"
+    assert v1["channel_texts"][0]["body"] in row["before"] and "減持" in row["after"]
+    assert set(row["topics"]) >= {"direction", "risk", "conclusion"}
 
     figures = client.post(f"{path}/research-versions", headers={
         **auth("analyst"), "If-Match": changed_signal.headers["etag"], "Idempotency-Key": "uc06-b-g3-v3",
     }, json={
         "filename": "figures.md", "content": "研究內文固定不變。\n目標價 120 元，下檔風險 8%。\n",
         "base_version_id": changed_signal.json()["versions"][0]["id"], "change_summary": "補入目標價與下檔風險",
-        "signal_text": comparison["signal"]["after"],
+        "signal_text": "由增持調整為減持：下修目標價與毛利率風險",
     })
     assert figures.status_code == 201, figures.text
     row, = figures.json()["comparison"]["lines"]
-    assert row["changed_numbers"] is True and set(row["topics"]) == {"figure", "risk", "conclusion"}
-    assert figures.json()["comparison"]["signal"]["changed"] is False
+    assert row["part"] == "report" and row["changed_numbers"] is True
+    assert set(row["topics"]) == {"figure", "risk", "conclusion"}
 
 
 def test_uc06_b_e01_gap_g4_shared_upload_blocks_unredacted_customer_pii(platform):

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import PurePosixPath
+from typing import Any
 from uuid import uuid4
 
 from longhao_platform.synthetic_world import AssetRecord, SyntheticWorld
@@ -97,43 +99,89 @@ def metadata(asset: AssetRecord, filename: str) -> dict:
     }
 
 
-def compare(before: AssetRecord, after: AssetRecord, before_signal: str | None = None, after_signal: str | None = None) -> dict:
-    old, new = before.content.splitlines(), after.content.splitlines()
-    rows = []
-    csv_document = any(asset.label.lower().endswith(".csv") for asset in (before, after))
-    for tag, a, b, c, d in SequenceMatcher(a=old, b=new).get_opcodes():
+def _topics(text: str) -> list[str]:
+    return [name for name, pattern in TOPICS.items() if pattern.search(text)]
+
+
+def _channel_lines(channel_texts: Sequence[dict[str, Any]]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for item in sorted(channel_texts, key=lambda entry: (str(entry.get("channel", "")), str(entry.get("locale", "")))):
+        prefix = f"[對客訊號 {item.get('channel', '')}/{item.get('locale', '')}] "
+        body_lines = str(item.get("body", "")).splitlines() or [""]
+        pairs.extend((f"{prefix}{line}", line) for line in body_lines)
+    return pairs
+
+
+def _diff_section(
+    old_pairs: list[tuple[str, str]],
+    new_pairs: list[tuple[str, str]],
+    rows: list[dict[str, Any]],
+    *,
+    before_offset: int,
+    after_offset: int,
+    part: str,
+    csv_document: bool,
+) -> None:
+    old_rendered = [rendered for rendered, _ in old_pairs]
+    new_rendered = [rendered for rendered, _ in new_pairs]
+    for tag, a, b, c, d in SequenceMatcher(a=old_rendered, b=new_rendered).get_opcodes():
         if tag == "equal":
             continue
         for offset in range(max(b - a, d - c)):
-            before_line = old[a + offset] if a + offset < b else None
-            after_line = new[c + offset] if c + offset < d else None
-            before_text, after_text = before_line or "", after_line or ""
-            changed_numbers = NUMBER.findall(before_text) != NUMBER.findall(after_text)
-            table = csv_document or any("|" in text or "\t" in text for text in (before_text, after_text))
+            before_pair = old_pairs[a + offset] if a + offset < b else None
+            after_pair = new_pairs[c + offset] if c + offset < d else None
+            before_rendered, before_raw = before_pair if before_pair is not None else (None, "")
+            after_rendered, after_raw = after_pair if after_pair is not None else (None, "")
+            changed_numbers = NUMBER.findall(before_raw) != NUMBER.findall(after_raw)
+            table = csv_document or any("|" in text or "\t" in text for text in (before_raw, after_raw))
             rows.append({
-                "before_line": a + offset + 1 if before_line is not None else None,
-                "after_line": c + offset + 1 if after_line is not None else None,
-                "before": before_line, "after": after_line,
-                "changed_numbers": changed_numbers, "classification": "table" if table else "text",
-                "topics": [*(["figure"] if changed_numbers else []), *_topics(before_text + "\n" + after_text)],
+                "before_line": before_offset + a + offset + 1 if before_rendered is not None else None,
+                "after_line": after_offset + c + offset + 1 if after_rendered is not None else None,
+                "before": before_rendered,
+                "after": after_rendered,
+                "changed_numbers": changed_numbers,
+                "classification": "table" if table else "text",
+                "part": part,
+                "topics": [*(["figure"] if changed_numbers else []), *_topics(before_raw + "\n" + after_raw)],
             })
-    # Over the limit, drop plain wording before a changed figure, direction, source, risk or conclusion.
+
+
+def compare(
+    before: AssetRecord,
+    after: AssetRecord,
+    *,
+    before_channel_texts: Sequence[dict[str, Any]] = (),
+    after_channel_texts: Sequence[dict[str, Any]] = (),
+) -> dict:
+    old_body = [(line, line) for line in before.content.splitlines()]
+    new_body = [(line, line) for line in after.content.splitlines()]
+    old_channels = _channel_lines(before_channel_texts)
+    new_channels = _channel_lines(after_channel_texts)
+    rows: list[dict[str, Any]] = []
+    # Emit channel_texts (client signal/direction/risk) diffs first so they are
+    # prioritized and never lost when body diffs exceed MAX_CHANGES (200).
+    # Number channel lines strictly after body lines so body line numbers remain
+    # 1-based file lines and (before_line, after_line) pairs are disjoint and unique.
+    _diff_section(
+        old_channels, new_channels, rows,
+        before_offset=len(old_body), after_offset=len(new_body), part="signal", csv_document=False,
+    )
+    csv_document = any(asset.label.lower().endswith(".csv") for asset in (before, after))
+    _diff_section(
+        old_body, new_body, rows,
+        before_offset=0, after_offset=0, part="report", csv_document=csv_document,
+    )
+    # Over the limit, drop plain wording before the client signal or a changed
+    # figure, direction, source, risk or conclusion.
     kept = rows
     if len(rows) > MAX_CHANGES:
-        chosen = sorted(range(len(rows)), key=lambda index: (not rows[index]["topics"], index))[:MAX_CHANGES]
+        chosen = sorted(range(len(rows)), key=lambda index: (
+            rows[index]["part"] != "signal", not rows[index]["topics"], index))[:MAX_CHANGES]
         kept = [rows[index] for index in sorted(chosen)]
-    signal = None
-    if after_signal is not None:
-        signal = {
-            "before": before_signal, "after": after_signal, "changed": before_signal != after_signal,
-            "topics": [] if before_signal == after_signal else [
-                *(["figure"] if NUMBER.findall(before_signal or "") != NUMBER.findall(after_signal) else []),
-                *_topics(f"{before_signal or ''}\n{after_signal}"),
-            ],
-        }
-    return {"before_sha256": before.sha256, "after_sha256": after.sha256, "signal": signal,
-            "change_count": len(rows), "truncated": len(rows) > len(kept), "lines": kept}
-
-
-def _topics(text: str) -> list[str]:
-    return [name for name, pattern in TOPICS.items() if pattern.search(text)]
+    return {
+        "before_sha256": before.sha256,
+        "after_sha256": after.sha256,
+        "change_count": len(rows),
+        "truncated": len(rows) > len(kept),
+        "lines": kept,
+    }

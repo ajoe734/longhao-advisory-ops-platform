@@ -1503,9 +1503,9 @@ add('ResearchDecisionOrigin',{'id':U,'event_id':U,'event_sha256':SHA,'portfolio_
     'conflict_pending':B,'linked_report_version_id':nullable(U)})
 RESEARCH_TOPICS = arr(enum('figure','direction','source','risk','conclusion'),0,5)
 add('ResearchDiffLine',{'before_line':nullable(POS),'after_line':nullable(POS),'before':nullable(string(maxlen=65536)),
-    'after':nullable(string(maxlen=65536)),'changed_numbers':B,'classification':enum('text','table'),'topics':RESEARCH_TOPICS})
+    'after':nullable(string(maxlen=65536)),'changed_numbers':B,'classification':enum('text','table'),
+    'part':enum('signal','report'),'topics':RESEARCH_TOPICS})
 add('ResearchComparison',{'before_sha256':SHA,'after_sha256':SHA,'change_count':{'type':'integer','minimum':0},
-    'signal':nullable(obj({'before':nullable(string(maxlen=12000)),'after':string(maxlen=12000),'changed':B,'topics':RESEARCH_TOPICS})),
     'truncated':B,'lines':arr(ref('ResearchDiffLine'),0,200)})
 RESEARCH_HISTORY = {**S['ReviewDecision']['properties'], 'disposition':nullable(RESEARCH_DISPOSITIONS),
                     'note':nullable(string(maxlen=200))}
