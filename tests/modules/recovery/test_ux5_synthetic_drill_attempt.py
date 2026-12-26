@@ -21,6 +21,8 @@ from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, utc_now
 from modules.contracts_entitlements.domain import EntitlementDecision
 from modules.finance_control.domain import DependencyUnavailableError
+from modules.finance_control.ports import RefundProviderResult
+from modules.recovery.composition import compose_recovery
 from modules.recovery import drill, synthetic_drill
 from modules.recovery.drill_ports import EXPECTED_CHECK_CODES, SIDE_EFFECT_AXES, Check, Report
 from modules.recovery.synthetic_drill import SyntheticDrills
@@ -29,7 +31,7 @@ from qa.test_ux_v5_ops import HANDLER, SUPERVISOR, VERIFIER, Desk, Item, contrac
 
 @pytest.fixture
 def approved(desk):  # noqa: F811
-    source = desk.runtime._recovery_services.drills.source
+    source = compose_recovery(desk.runtime, existing_world(desk.runtime)).drills.source
     uid = uuid4()
     point = source.points(TENANT)[1]
     case = Item(desk, "recovery-drills", uid, "recovery_drill", HANDLER)
@@ -47,7 +49,12 @@ def seeded_approved(monkeypatch, contract):  # noqa: F811
         d = Desk(client, runtime, contract)
         world = existing_world(runtime)
         seed_world(client, world)
-        source = runtime._recovery_services.drills.source
+        source = compose_recovery(runtime, world).drills.source
+        # The standard seed requests a refund but never calls submit.
+        provider = world.service("M14", "refund_provider")
+        provider.register("drill-payout", RefundProviderResult("confirmed", "synthetic", utc_now()))
+        provider.submit("drill-payout", Decimal("1.00"), "TWD", "ref-seed")
+        assert source.side_effect_counts()["payout"] == len(provider.submit_calls) > 0
         uid = uuid4()
         point = source.points(TENANT)[1]
         case = Item(d, "recovery-drills", uid, "recovery_drill", HANDLER)
@@ -276,13 +283,6 @@ def test_g17_real_provider_calls_and_actions_fail_the_drill_without_mocking_coun
             m02.atomic(add_decision)
         return orig_totals(snapshot)
 
-    if axis == "payout":
-        provider = world.service("M14", "refund_provider")
-        if not provider.submit_calls:
-            try:
-                provider.submit("drill-dup-refund-seed", Decimal("1.00"), "TWD", "ref-seed")
-            except DependencyUnavailableError:
-                pass
     monkeypatch.setattr(synthetic_drill, "_totals", trigger_real_side_effect)
     ran = case.act(HANDLER, "run")
     report = ran["attempts"][-1]["report"]

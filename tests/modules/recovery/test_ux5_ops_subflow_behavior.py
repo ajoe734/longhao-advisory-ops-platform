@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 from dataclasses import replace
+from decimal import Decimal
 from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
@@ -1121,12 +1122,17 @@ def _mounted(dsn, batch_dir, *, seed=False, tenant=TENANT):
     services = compose_recovery(runtime, world)
     source, repo = services.drills.source, services.drills.bus.store
     assert isinstance(repo, PostgresDrillRepository)
+    assert not hasattr(source, "_batches")
     assert source._attempt_store is services.drills.access.authority.repository is repo
     assert services.incidents.bus is services.privacy.bus is services.vendors.bus is runtime.commands
 
     with TestClient(app) as client:
         if seed:
             seed_world(client, world)
+            provider = world.service("M14", "refund_provider")
+            provider.register("drill-payout", RefundProviderResult("confirmed", "synthetic", utc_now()))
+            provider.submit("drill-payout", Decimal("1.00"), "TWD", "ref-seed")
+            assert source.side_effect_counts()["payout"] == len(provider.submit_calls) > 0
         yield client, source, repo
     assert not touches
 
@@ -1164,6 +1170,15 @@ def test_isolated_drills_require_synthetic_issuer_and_one_explicit_binding(tmp_p
     runtime = PlatformRuntime.bootstrap(config)
     with pytest.raises(PlatformError, match="GOVERNANCE_PERSISTENCE_INVALID"):
         configure_isolated_drills(runtime, None)
+    with monkeypatch.context() as change:
+        change.setattr(runtime, "authenticator", _NoIssuer())
+        with pytest.raises(PlatformError, match="GOVERNANCE_RUNTIME_INVALID"):
+            configure_isolated_drills(runtime, persistence)
+    with monkeypatch.context() as change:
+        change.setitem(existing_world(runtime).modules["M09"].services, "channel_send", object())
+        with pytest.raises(PlatformError, match="GOVERNANCE_RUNTIME_INVALID"):
+            configure_isolated_drills(runtime, persistence)
+    assert not persistence.batch_dir.exists()
     configure_isolated_drills(runtime, persistence)
     with pytest.raises(PlatformError, match="GOVERNANCE_RUNTIME_INVALID"):
         compose_recovery(runtime, SyntheticWorld(OTHER_TENANT))

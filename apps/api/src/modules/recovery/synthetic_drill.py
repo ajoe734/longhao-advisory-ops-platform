@@ -18,7 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from typing import Any
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import PlatformError, utc_now
@@ -161,47 +161,53 @@ def _row_digest(row: Any) -> str:
     return sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _providers(world: SyntheticWorld):
+    from modules.contracts_entitlements.ports import FakeSignatureProvider as ContractSigning
+    from modules.finance_control.ports import FakeRefundProvider
+    from modules.legendflow_delivery.ports import FakeChannelSendPort
+    from modules.report_signature.ports import FakeSignatureProvider as ReportSigning
+
+    contracts = world.service("M02", "service")
+    return (
+        (world.service("M07", "signature_provider"), ReportSigning, "create_session", "signing"),
+        (getattr(contracts, "signature_provider", None), ContractSigning, "create_session", "signing"),
+        (world.service("M14", "refund_provider"), FakeRefundProvider, "submit", "payout"),
+        (world.service("M09", "channel_send"), FakeChannelSendPort, "send", "delivery"),
+    )
+
+
+def require_isolated_providers(world: SyntheticWorld) -> None:
+    if (not DATASETS.keys() <= world.modules.keys()
+            or any(type(provider) is not fake for provider, fake, _, _ in _providers(world))):
+        raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
+
+
 def _install_provider_probes(world: SyntheticWorld) -> dict[str, int]:
-    """Attach idempotent monotonic call counters to all fake providers in the world."""
+    """Count calls since binding, including duplicate and rejected requests."""
     with _PROBE_LOCK:
         counts = getattr(world, "_drill_provider_call_counts", None)
         if counts is None:
             counts = {"signing": 0, "payout": 0, "delivery": 0}
             world._drill_provider_call_counts = counts
-        probed: set[tuple[str, int]] = getattr(world, "_drill_probed_providers", None)
-        if probed is None:
-            probed = set()
-            world._drill_probed_providers = probed
 
-        def wrap(provider: Any, method_name: str, axis: str, initial: int = 0) -> None:
-            if provider is None:
+        def wrap(provider: Any, method: str, axis: str) -> None:
+            original = getattr(provider, method)
+            if getattr(original, "_drill_counts", None) is counts:
                 return
-            token = (f"{axis}:{method_name}", id(provider))
-            if token in probed:
-                return
-            original = getattr(provider, method_name, None)
-            if not callable(original):
-                return
-            counts[axis] += int(initial)
 
             @functools.wraps(original)
             def wrapped(*args: Any, **kwargs: Any) -> Any:
-                counts[axis] += 1
+                with _PROBE_LOCK:
+                    counts[axis] += 1
                 return original(*args, **kwargs)
 
-            setattr(provider, method_name, wrapped)
-            probed.add(token)
+            wrapped._drill_counts = counts
+            setattr(provider, method, wrapped)
 
-        m07_provider = world.service("M07", "signature_provider")
-        wrap(m07_provider, "create_session", "signing", len(getattr(m07_provider, "_sessions", ())))
-        m02_service = world.service("M02", "service")
-        m02_provider = getattr(m02_service, "signature_provider", None)
-        wrap(m02_provider, "create_session", "signing", len(getattr(m02_provider, "sessions", ())))
-        refund_provider = world.service("M14", "refund_provider")
-        wrap(refund_provider, "submit", "payout", len(getattr(refund_provider, "submit_calls", ())))
-        channel_provider = world.service("M09", "channel_send")
-        wrap(channel_provider, "send", "delivery", len(getattr(channel_provider, "_results", ())))
-        return counts
+        for provider, fake, method, axis in _providers(world):
+            if type(provider) is fake:
+                wrap(provider, method, axis)
+        return counts.copy()
 
 
 def side_effect_deltas(before: dict[str, AxisSnapshot], after: dict[str, AxisSnapshot]) -> dict[str, int]:
@@ -220,7 +226,7 @@ def side_effect_deltas(before: dict[str, AxisSnapshot], after: dict[str, AxisSna
 def _read_batch_file(batch_dir: Path, tenant_id: UUID, point_id: UUID) -> bytes:
     path = batch_dir / f"{tenant_id}_{point_id}.json"
     try:
-        if path.is_symlink() or not path.resolve().is_relative_to(batch_dir.resolve()):
+        if batch_dir.is_symlink() or path.is_symlink() or not path.resolve().is_relative_to(batch_dir.resolve()):
             raise PlatformError(412, "DRILL_PLAN_CHANGED")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as exc:
@@ -234,7 +240,7 @@ def _read_batch_file(batch_dir: Path, tenant_id: UUID, point_id: UUID) -> bytes:
 
 def _write_batch_file(batch_dir: Path, tenant_id: UUID, point_id: UUID, data: bytes) -> None:
     target = batch_dir / f"{tenant_id}_{point_id}.json"
-    if target.is_symlink() or not target.resolve().is_relative_to(batch_dir.resolve()):
+    if batch_dir.is_symlink() or target.is_symlink() or not target.resolve().is_relative_to(batch_dir.resolve()):
         raise PlatformError(412, "DRILL_PLAN_CHANGED")
     fd, tmp_name = tempfile.mkstemp(prefix=".batch-", dir=str(batch_dir))
     try:
@@ -242,14 +248,10 @@ def _write_batch_file(batch_dir: Path, tenant_id: UUID, point_id: UUID, data: by
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, target)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+        # A concurrent capture can never replace the original of a committed batch.
+        os.link(tmp_name, target)
+    finally:
+        os.unlink(tmp_name)
 
 
 def _decode_and_verify_envelope(
@@ -267,6 +269,7 @@ def _decode_and_verify_envelope(
             or envelope.get("synthetic") is not True
             or envelope.get("tenant_id") != str(tenant_id)
             or envelope.get("point_id") != str(point.point_id)
+            or envelope.get("label") != point.label
             or envelope.get("datasets") != list(point.datasets)
             or not isinstance(envelope.get("snapshot"), dict)):
         raise PlatformError(412, "DRILL_PLAN_CHANGED")
@@ -289,11 +292,15 @@ class SyntheticDrills:
         if batch_dir is not None:
             if not isinstance(batch_dir, Path) or batch_dir.is_symlink():
                 raise PlatformError(500, "GOVERNANCE_PERSISTENCE_INVALID")
-            batch_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                batch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            except OSError:
+                raise PlatformError(500, "GOVERNANCE_PERSISTENCE_INVALID") from None
+        else:
+            self._batches: dict[UUID, tuple[RecoveryPoint, bytes, dict[str, str], str]] = {}
         self.world = world
         self._approved_targets = targets
         self._batch_dir = batch_dir
-        self._batches: dict[UUID, tuple[RecoveryPoint, bytes, dict[str, str], str]] = {}
         self._attempt_store: DrillAttemptStore = (
             attempt_store if attempt_store is not None else InMemoryDrillAttemptStore()
         )
@@ -304,11 +311,8 @@ class SyntheticDrills:
         with self._lock:
             tenant = UUID(self.world.tenant_id)
             datasets = tuple(DATASETS[key] for key in DATASETS if key in self.world.modules)
-            if self._batch_dir is not None:
-                index = len(self._attempt_store.list_batches(tenant))
-            else:
-                index = len(self._batches)
-            point_id = uuid5(_NAMESPACE, f"{tenant}:{index}")
+            # A process-local sequence is not unique across independent captures.
+            point_id = uuid4() if self._batch_dir is not None else uuid5(_NAMESPACE, f"{tenant}:{len(self._batches)}")
             snapshot = _extract_snapshot(self.world)
             expected = validate_expected_checks(_totals(snapshot))
             envelope = {
@@ -327,11 +331,14 @@ class SyntheticDrills:
             stored_sha256 = sha256(stored_bytes).hexdigest()
             point = RecoveryPoint(tenant, point_id, label, datasets, batch_sha256, utc_now(), True)
             manifest = BatchManifest(point, stored_sha256, tuple(sorted(expected.items())))
+            validate_batch_manifest(tenant, manifest)
             if self._batch_dir is not None:
-                _write_batch_file(self._batch_dir, tenant, point_id, stored_bytes)
+                try:
+                    _write_batch_file(self._batch_dir, tenant, point_id, stored_bytes)
+                except OSError:
+                    raise PlatformError(503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE", retryable=True) from None
                 self._attempt_store.save_batch(manifest)
             else:
-                self._attempt_store.save_batch(manifest)
                 self._batches[point.point_id] = (point, stored_bytes, expected, stored_sha256)
             return point
 
@@ -479,10 +486,7 @@ class SyntheticDrills:
         return snapshots
 
     def side_effect_counts(self) -> dict[str, int]:
-        """G17 combined side-effect counters across signing, payout, delivery, and entitlement."""
+        """Provider invocations for external actions, decision/event records for grants."""
         snap = self.side_effect_snapshot()
-        return {axis: snap[axis].provider_calls + snap[axis].action_records for axis in SIDE_EFFECT_AXES}
-
-    def _provider_calls(self) -> int:
-        """External work the running fakes have done. Any increase during a drill fails it."""
-        return sum(self.side_effect_counts().values())
+        return {axis: row.action_records if axis == "entitlement" else row.provider_calls
+                for axis, row in snap.items()}

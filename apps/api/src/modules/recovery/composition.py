@@ -11,6 +11,7 @@ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.bus import CommandBus
 from longhao_platform.synthetic_world import SyntheticWorld, existing_world
 from longhao_platform.types import PlatformError, Principal
+from modules.people.integration import PeopleAuthenticator
 
 from . import drill_ports, privacy, privacy_ports, security_incident, security_incident_ports, vendor, vendor_ports
 from .drill import RecoveryDrills
@@ -220,8 +221,11 @@ def configure_governance(runtime: PlatformRuntime, ports: GovernancePorts) -> No
 
 def _isolated_world(runtime: PlatformRuntime) -> SyntheticWorld:
     world = existing_world(runtime)
+    issuer = runtime.authenticator
+    if type(issuer) is PeopleAuthenticator:
+        issuer = issuer.base
     if (runtime.config.environment != "test" or runtime.config.synthetic_providers is not True
-            or type(runtime.base_authenticator) is not SyntheticAuthenticator
+            or type(runtime.base_authenticator) is not SyntheticAuthenticator or issuer is not runtime.base_authenticator
             or type(world) is not SyntheticWorld or world.tenant_id != str(SyntheticAuthenticator.tenant_id())):
         raise PlatformError(500, "GOVERNANCE_RUNTIME_INVALID")
     return world
@@ -234,14 +238,21 @@ def configure_isolated_drills(runtime: PlatformRuntime, persistence: DrillPersis
         if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_binding"):
             raise PlatformError(500, "GOVERNANCE_ALREADY_CONFIGURED")
 
-        from .drill_postgres_repository import build_persistent_drill_components
+        from .drill_postgres_repository import DrillPersistenceConfig, PersistentDrillAccess, PostgresDrillRepository
         from .synthetic import drill_duties, synthetic_ports
+        from .synthetic_drill import SyntheticDrills, require_isolated_providers
+
+        if type(persistence) is not DrillPersistenceConfig or persistence.batch_dir is None:
+            raise PlatformError(500, "GOVERNANCE_PERSISTENCE_INVALID")
+        require_isolated_providers(world)
 
         # The same repository owns the drill command journal, attempts, reports,
         # batches and actor checks. OPS-01 has not authorized any recovery targets.
-        _, bus, source, access = build_persistent_drill_components(runtime.catalog, world, persistence, drill_duties())
+        repository = PostgresDrillRepository(runtime.catalog, persistence.postgres)
+        source = SyntheticDrills(world, attempt_store=repository, batch_dir=persistence.batch_dir)
+        access = PersistentDrillAccess(drill_duties(), repository)
         ports = synthetic_ports(runtime.commands.store, world, drills=(source, access))
-        runtime._governance_binding = _Binding(ports, drill_bus=bus)
+        runtime._governance_binding = _Binding(ports, drill_bus=CommandBus(repository))
 
 
 def _access(authority: IncidentAccess | PrivacyAccess | VendorAccess | drill_ports.DrillAccess,

@@ -8,14 +8,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from longhao_platform.bus import CommandBus
 from longhao_platform.contracts import EventCatalog
 from longhao_platform.store import AUDIT_CLASSIFICATIONS, IDEMPOTENCY_PATTERN, Handler, command_fingerprint
 from longhao_platform.types import (
@@ -29,7 +27,6 @@ from .drill_ports import (
     DrillAccess,
     RecoveryPoint,
     Report,
-    Targets,
 )
 from .drill_repository import (
     report_from_json,
@@ -39,10 +36,6 @@ from .drill_repository import (
     validate_recovery_point,
 )
 from .postgres_repository import PostgresConfig
-
-if TYPE_CHECKING:
-    from longhao_platform.synthetic_world import SyntheticWorld
-    from .synthetic_drill import SyntheticDrills
 
 
 def _unavailable() -> PlatformError:
@@ -194,17 +187,6 @@ class PostgresDrillRepository:
         """, (actor.tenant_id, actor.actor_id)).fetchone()
         return row is not None
 
-    def committed_version(self, actor: Principal, aggregate: str, uid: UUID) -> int | None:
-        session = self._current(actor.tenant_id)
-        if session.actor != actor:
-            return None
-        row = session.db.execute("""
-            SELECT COALESCE((SELECT max(version) FROM recovery.governance_revision
-                             WHERE tenant_id=%s AND aggregate_type=%s AND aggregate_id=%s), 0)
-            FROM core.actor WHERE tenant_id=%s AND id=%s AND actor_type='human' AND enabled AND departed_at IS NULL
-        """, (actor.tenant_id, aggregate, uid, actor.tenant_id, actor.actor_id)).fetchone()
-        return row[0] if row else None
-
     def aggregate(self, tenant_id: UUID, aggregate_type: str, aggregate_id: UUID) -> AggregateRecord | None:
         key = (tenant_id, aggregate_type, aggregate_id)
         row = self._current(tenant_id).db.execute("""
@@ -217,15 +199,6 @@ class PostgresDrillRepository:
         return tuple(row[0] for row in self._current(tenant_id).db.execute(
             "SELECT DISTINCT aggregate_id FROM recovery.governance_revision WHERE tenant_id=%s AND aggregate_type=%s",
             (tenant_id, aggregate_type)).fetchall())
-
-    def has_receipt(self, command: Command, principal: Principal) -> bool:
-        session = self._current(principal.tenant_id)
-        row = session.db.execute("""
-            SELECT 1 FROM core.idempotency_record
-            WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s
-            LIMIT 1
-        """, (principal.tenant_id, principal.actor_id, command.name, command.idempotency_key)).fetchone()
-        return row is not None
 
     def record_denial(self, command: Command, principal: Principal, code: str) -> None:
         with self._connection(principal.tenant_id, write=True) as db:
@@ -380,14 +353,25 @@ class PostgresDrillRepository:
         validate_recovery_point(tenant_id, point)
         if not isinstance(started_at, datetime) or started_at.utcoffset() is None:
             raise PlatformError(422, "DRILL_INPUT_INVALID")
+        session = self._current(tenant_id)
+        cmd = session.command
+        if (cmd is None or cmd.name != drill.COMMAND or cmd.aggregate_id != drill_id
+                or cmd.payload.get("action") != "run" or not self.actor_active(session.actor)):
+            raise PlatformError(403, "DRILL_ACCESS_DENIED")
         with self._connection(tenant_id, write=True) as db:
+            # Revocation may have committed while we read the batch. Check identity
+            # in the claim statement itself, on this independent transaction.
             row = db.execute("""
                 INSERT INTO recovery.drill_attempt
                     (tenant_id, drill_id, attempt, point_id, batch_sha256, synthetic, started_at)
-                VALUES (%s, %s, %s, %s, %s, true, %s)
+                SELECT tenant_id, %s, %s, %s, %s, true, %s FROM core.actor
+                WHERE tenant_id=%s AND id=%s AND actor_type='human' AND enabled AND departed_at IS NULL
                 ON CONFLICT (tenant_id, drill_id, attempt) DO NOTHING
                 RETURNING attempt
-            """, (tenant_id, drill_id, attempt, point.point_id, point.batch_sha256, started_at)).fetchone()
+            """, (drill_id, attempt, point.point_id, point.batch_sha256, started_at,
+                  tenant_id, session.actor.actor_id)).fetchone()
+            if row is None and not self.actor_active(session.actor):
+                raise PlatformError(403, "DRILL_ACCESS_DENIED")
             return row is not None
 
     def save_report(self, report: Report) -> None:
@@ -445,26 +429,3 @@ class PersistentDrillAccess:
         if self.duties.allowed(actor, uid, action) is not True:
             return False
         return self.repository.actor_active(actor) is True
-
-
-def build_persistent_drill_components(
-    catalog: EventCatalog,
-    world: SyntheticWorld,
-    config: DrillPersistenceConfig,
-    duties: DrillAccess,
-    *,
-    targets: Targets | None = None,
-) -> tuple[PostgresDrillRepository, CommandBus, SyntheticDrills, PersistentDrillAccess]:
-    """Construct one authoritative PG repository wired across bus, source, and actor access."""
-    if (type(config) is not DrillPersistenceConfig or type(config.postgres) is not PostgresConfig
-            or not isinstance(config.batch_dir, Path)):
-        raise PlatformError(500, "GOVERNANCE_PERSISTENCE_INVALID")
-    if config.batch_dir.is_symlink():
-        raise PlatformError(500, "GOVERNANCE_PERSISTENCE_INVALID")
-    config.batch_dir.mkdir(parents=True, exist_ok=True)
-    from .synthetic_drill import SyntheticDrills
-
-    repository = PostgresDrillRepository(catalog, config.postgres)
-    source = SyntheticDrills(world, targets=targets, attempt_store=repository, batch_dir=config.batch_dir)
-    access = PersistentDrillAccess(duties=duties, repository=repository)
-    return repository, CommandBus(repository), source, access

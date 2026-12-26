@@ -54,7 +54,7 @@ def validate_expected_checks(expected: object) -> dict[str, str]:
     if not isinstance(expected, dict) or set(expected.keys()) != set(EXPECTED_CHECK_CODES):
         raise PlatformError(412, "DRILL_PLAN_CHANGED")
     for code in EXPECTED_CHECK_CODES:
-        if not isinstance(expected[code], str):
+        if not isinstance(expected[code], str) or not expected[code].strip():
             raise PlatformError(412, "DRILL_PLAN_CHANGED")
     return {code: expected[code] for code in EXPECTED_CHECK_CODES}
 
