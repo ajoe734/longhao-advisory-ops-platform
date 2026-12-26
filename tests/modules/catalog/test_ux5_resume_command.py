@@ -22,6 +22,7 @@ import pytest
 
 from modules.catalog import CatalogRepository, PortfolioCatalogService
 from modules.catalog.domain import CatalogReview, utc_now
+from modules.catalog.synthetic import SyntheticCatalogSync
 from modules.catalog.service_impact import ServiceLink, ServiceLinkSnapshot
 from modules.pantheon_intake.domain import (
     ActorContext,
@@ -120,8 +121,18 @@ def catalog():
     clock = Clock()
     port = SyntheticLinks(clock)
     repo = CatalogRepository()
-    service = PortfolioCatalogService(repo, clock=clock, service_links=port)
+    port.sync = SyntheticCatalogSync(TENANT, clock=clock)
+    service = PortfolioCatalogService(repo, clock=clock, service_links=port, external_sync=port.sync)
     return service, port, clock
+
+
+def _accept(catalog, row):
+    service, port, _ = catalog
+    port.sync.acknowledge(row["id"], row["reviews"][-1]["id"])
+    receipt = service.check_external_sync(
+        STAFF_PRODUCT, row["id"], expected_version=row["version"], idempotency_key=uuid4().hex,
+    )
+    assert receipt.data["customer_visible"] is True
 
 
 def _ingest(
@@ -339,7 +350,7 @@ def test_approved_listing_confirm_risk_then_resume_restores_public_state(catalog
     assert resumed_resp.idempotency_replayed is False
     assert resumed["listing_state"] == "approved"
     assert resumed["version"] == confirmed["version"] + 1
-    assert [item["listing_version"] for item in service.list_public(MEMBER).data["items"]] == [1]
+    assert service.list_public(MEMBER).data["items"] == []
 
     # Original pause reason and full review trail are preserved.
     actions = [r["action"] for r in resumed["reviews"]]
@@ -375,6 +386,8 @@ def test_approved_listing_confirm_risk_then_resume_restores_public_state(catalog
     audits = service.repository.snapshot().audit_events
     assert len(audits) == before_audit + 1
     assert (audits[-1].action, audits[-1].result, audits[-1].aggregate_id) == ("catalog.resume", "accepted", resumed["id"])
+    _accept(catalog, resumed)
+    assert [item["listing_version"] for item in service.list_public(MEMBER).data["items"]] == [1]
 
 
 def test_compliance_reviewer_role_can_resume_with_deterministic_role(catalog):
@@ -521,6 +534,7 @@ def test_newer_approved_version_blocks_resuming_older_paused_revision(catalog):
             _resume_body(v1_confirmed, clock, service_impact_sha256="a" * 64),
         )
     assert service.repository.snapshot() == before
+    _accept(catalog, v2_approved)
     assert [item["listing_version"] for item in service.list_public(MEMBER).data["items"]] == [2]
 
 
@@ -901,6 +915,7 @@ def test_resuming_model_a_does_not_affect_model_b(catalog):
     confirmed_a, body_a = _prepare_resumable(service, clock, model_a)
     resumed_a = _call_resume(service, confirmed_a, body_a).data
     assert resumed_a["listing_state"] == "approved"
+    _accept(catalog, resumed_a)
     assert [item["portfolio_ref"] for item in service.list_public(MEMBER).data["items"]] == ["model-a"]
 
     assert service.get_staff(STAFF_COMPLIANCE, model_b["id"]).data == b_before

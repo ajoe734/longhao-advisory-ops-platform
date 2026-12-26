@@ -219,9 +219,22 @@ def create_fastapi_router(service: PortfolioCatalogService, context_resolver: Ca
     controller = CatalogController(service)
     router = APIRouter(tags=["M05", "catalog"])
 
+    interactive = context_resolver
+
+    def bind_runtime(runtime):
+        nonlocal interactive
+        from .composition import bind_catalog, platform_context
+
+        controller.service = bind_catalog(runtime, service)
+        interactive = platform_context(runtime)
+
+    router.bind_runtime = bind_runtime
+
     def endpoint_for(operation_id: str, method: str) -> Callable[..., Any]:
         async def endpoint(request: Request) -> JSONResponse:
-            context = context_resolver(request)
+            # Signed intake stays on the original M05 webhook verifier.
+            resolve = context_resolver if operation_id == "ingest_portfolio_catalog_snapshot" else interactive
+            context = resolve(request)
             if inspect.isawaitable(context):
                 context = await context
             request_body: dict[str, Any] | bytes = {}

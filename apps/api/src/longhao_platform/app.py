@@ -34,6 +34,17 @@ class SyntheticAuthenticator:
 
     _principals = {persona.authorization: persona.principal() for persona in PERSONAS}
 
+    def __init__(self):
+        # The complete appointment, including tenant and current roles, must match.
+        # Keep Principal unchanged for consumers with strict identity contracts.
+        self._catalog_grants = {
+            persona.principal(): frozenset({"catalog:service_impact:read"})
+            for persona in PERSONAS if persona.catalog_impact
+        }
+
+    def catalog_scopes(self, principal: Principal) -> frozenset[str]:
+        return self._catalog_grants.get(principal, frozenset())
+
     @staticmethod
     def tenant_id() -> UUID:
         return SYNTHETIC_TENANT_ID
@@ -69,6 +80,7 @@ class PlatformRuntime:
     ):
         self.config = config
         self.catalog = catalog
+        self._catalog_external_sync = None
         # Keep the verified issuer adapter separate from the policy-resolved
         # principal. People changes take effect for every normal HTTP request,
         # while development identity discovery still reports the issuer's fixed
@@ -114,9 +126,34 @@ class PlatformRuntime:
             register_compliance(runtime)
         return runtime
 
+    def catalog_scopes(self, principal: Principal) -> frozenset[str]:
+        """Ask the trusted issuer about the appointment resolved by People on this request."""
+        lookup = getattr(self.base_authenticator, "catalog_scopes", None)
+        if not callable(lookup) or not principal.enabled or principal.actor_type != "human":
+            return frozenset()
+        grants = lookup(principal)
+        return grants if isinstance(grants, frozenset) else frozenset()
+
+    @property
+    def catalog_external_sync(self):
+        return self._catalog_external_sync
+
+    @catalog_external_sync.setter
+    def catalog_external_sync(self, port):
+        """Configured hosts inject a verified, read-only receipt adapter before discovery."""
+        from modules.decision.composition import require_trusted
+
+        if self.config.synthetic_providers:
+            raise RuntimeError("synthetic M05 cannot use configured catalogue adapters")
+        require_trusted(port, "read")
+        self._catalog_external_sync = port
+
     def include_router(self, router: Any) -> None:
         if router in self.routers:
             raise PlatformError(500, "DUPLICATE_ROUTER")
+        bind = getattr(router, "bind_runtime", None)
+        if bind is not None:
+            bind(self)
         self.routers.append(router)
 
     def register_work_item_source(self, source: WorkItemSource) -> None:
@@ -163,6 +200,10 @@ class PlatformRuntime:
             except Exception:
                 statuses.append(ModuleStatus(module_id, slug, title, "broken", "MODULE_REGISTRATION_FAILED"))
         self.module_statuses = statuses
+        if self.config.synthetic_providers:
+            from longhao_platform.synthetic_projections import bind_catalog_matching
+
+            bind_catalog_matching(self)
         for status in statuses:
             source = DEFAULT_SOURCES.get(status.module_id)
             if (status.status == "loaded" and source is not None
