@@ -596,7 +596,7 @@ for (const mode of ["read", "write", "gap", "restricted"]) test(`S20.3 selects f
   if (mode === "gap") Object.assign(plan.workpapers[0], { sample_ids: [], missing_evidence: [{ kind: "signature", status: "not_found" }] });
   if (mode === "restricted") plan.access_requests = [{ purpose: "internal_audit", scope: "restricted_aml", state: "approve" }];
   const fresh = { ...source, actor_id: id(2), id: id(90), aggregate_id: id(92), occurred_at: "2028-03-11T12:00:00Z" };
-  const hint = "請選取最新改善提交後至複查時點的事件，限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。";
+  const hint = "請選取最新改善提交後至複查時點的事件，排除複查員本人產生的事件。無樣本缺件底稿只接受核定主體的非讀取事件。有樣本時限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。";
   let submitted;
   const api = new AuditApi(async (path, init) => {
     if (init.method === "POST") {

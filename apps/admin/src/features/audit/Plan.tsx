@@ -63,12 +63,13 @@ function compareEventTime(left: string, right: string): number {
   return delta === 0 ? remainder(left) - remainder(right) : delta;
 }
 
-function matchesControl(source: Sample["source"], row: AuditEventRow, reviewerId: string): boolean {
+const readAction = /(?:^|\.)(?:get|list|read|view|query|search|download)(?:_[^.]*)?$/;
+
+function matchesControl(source: Sample["source"], row: AuditEventRow): boolean {
   if (source.aggregate_type !== row.aggregate_type) return false;
-  const read = /(?:^|\.)(?:get|list|read|view|query|search|download)(?:_[^.]*)?$/;
-  if (read.test(row.action)) {
-    if (source.action !== row.action || !row.actor_id || row.actor_id.toLowerCase() === reviewerId.toLowerCase()) return false;
-  } else if (read.test(source.action)) return false;
+  if (readAction.test(row.action)) {
+    if (source.action !== row.action || !row.actor_id) return false;
+  } else if (readAction.test(source.action)) return false;
   return source.aggregate_id === row.aggregate_id
     || (source.classification === "internal" && source.action === row.action);
 }
@@ -104,8 +105,12 @@ function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
       && compareEventTime(row.occurred_at, latest.at) > 0
       && compareEventTime(row.occurred_at, page.as_of) <= 0
       && !recheck.plan.samples.some(item => item.source.id === row.id || item.id === row.id)
-      && recheck.plan.samples.some(item => paper?.sample_ids.includes(item.id)
-        && matchesControl(item.source, row, recheck.plan.reviewer_id))))) ?? [];
+      && row.actor_id?.toLowerCase() !== recheck.plan.reviewer_id.toLowerCase()
+      && (paper?.sample_ids.length === 0 && paper.missing_evidence?.length
+        ? !readAction.test(row.action) && recheck.plan.scopes.some(s =>
+          s.aggregate_type === row.aggregate_type && s.aggregate_id === row.aggregate_id)
+        : recheck.plan.samples.some(item => paper?.sample_ids.includes(item.id)
+          && matchesControl(item.source, row)))))) ?? [];
   return <div>
     <button type="button" disabled={loading} onClick={() => load()}>{recheck ? "查詢複查新事件" : "查詢授權來源"}</button>
     {loading && <span role="status">查詢中…</span>}

@@ -62,14 +62,19 @@ class _Recheck:
     submitted: datetime
     as_of: datetime
     sources: tuple[dict, ...]
+    gap_subjects: frozenset[tuple[str, str]]
+    originals: frozenset[str]
 
     def matches(self, row: dict, occurred: datetime) -> bool:
-        if occurred <= self.submitted:
+        if occurred <= self.submitted or row["id"] in self.originals:
             return False
         reading = _is_read(row["action"])
-        # Opening a page during review must never supply independent evidence.
-        if reading and (not row["actor_id"] or row["actor_id"].lower() == self.reviewer_id):
+        actor = row["actor_id"]
+        if (actor and actor.lower() == self.reviewer_id) or (reading and not actor):
             return False
+        if self.gap_subjects:
+            # Without a sampled operation there is no basis for matching a new case.
+            return not reading and (row["aggregate_type"], row["aggregate_id"]) in self.gap_subjects
         for source in self.sources:
             if source["aggregate_type"] != row["aggregate_type"]:
                 continue
@@ -206,8 +211,8 @@ class M14AuditEvidence:
                 return
             cursor = next_cursor
 
-    def recheck(self, actor: Principal, plan: dict, finding: dict, ids: list[str], correlation_id: str) -> list[dict]:
-        """Capture fresh M14 originals under the independent reviewer's own access."""
+    @staticmethod
+    def _recheck_scope(actor: Principal, plan: dict, finding: dict) -> _Recheck:
         latest = finding["submissions"][-1]
         submitted = datetime.fromisoformat(latest["at"])
         now = utc_now()
@@ -216,16 +221,23 @@ class M14AuditEvidence:
             raise PlatformError(409, "AUDIT_OPERATING_PROOF_REQUIRED", "請退回補正缺失建立後的實際控制運作期間。")
         paper = next(item for item in plan["workpapers"] if item["id"] == finding["workpaper_id"])
         sources = tuple(item["source"] for item in plan["samples"] if item["id"] in paper["sample_ids"])
-        scope = _Recheck(str(actor.actor_id), submitted, now, sources)
+        gap = not paper["sample_ids"] and paper.get("missing_evidence")
+        subjects = frozenset((s["aggregate_type"], s["aggregate_id"]) for s in plan["scopes"] if gap)
+        originals = frozenset(key for item in plan["samples"] for key in (item["id"], item["source"]["id"]))
+        return _Recheck(str(actor.actor_id), submitted, now, sources, subjects, originals)
+
+    def recheck(self, actor: Principal, plan: dict, finding: dict, ids: list[str], correlation_id: str) -> list[dict]:
+        """Capture fresh M14 originals under the independent reviewer's own access."""
+        scope = self._recheck_scope(actor, plan, finding)
         snapshots = {}
         for row in self._rows(actor, plan, None, correlation_id, recheck=scope):
             if row["id"] not in ids:
                 continue
             snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
             snapshots[row["id"]] = {"snapshot": snapshot, "source_sha256": digest(snapshot),
-                                    "captured_at": wire_time(now), "captured_by": str(actor.actor_id)}
+                                    "captured_at": wire_time(scope.as_of), "captured_by": str(actor.actor_id)}
         if set(ids) != snapshots.keys():
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點的事件，限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。")
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點的事件，排除複查員本人產生的事件。無樣本缺件底稿只接受核定主體的非讀取事件。有樣本時限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。")
         return [snapshots[key] for key in ids]
 
     def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str) -> dict:
