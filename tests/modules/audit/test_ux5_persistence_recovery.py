@@ -21,7 +21,7 @@ from modules.audit.evidence import audit_schema, directory
 from modules.audit.repository import AuditConfig, AuditProviders, ObjectRef
 from tests.modules.audit.verify_population_schema import binaries
 from qa.test_ux_v4_audit import operating_proof
-from qa.test_ux_v4_audit import ExtendedSyntheticAuth, OTHER_OWNER, OWNER, REVIEWER, denied, get, identity, post
+from qa.test_ux_v4_audit import PREFIX, auth, ExtendedSyntheticAuth, OTHER_OWNER, OWNER, REVIEWER, denied, get, identity, post
 from tests.modules.audit.test_ux5_population_lock import ORIGINALS, PERIOD, POLICY, Source
 from tests.modules.audit.test_ux5_workpaper_response import EXPLANATION, RESPOND, responses_of
 
@@ -135,7 +135,7 @@ def cluster():
                 admin.execute("INSERT INTO core.tenant(id,code) VALUES (%s,'audit'),(%s,'empty')", (tenant, UUID(int=93)))
                 admin.execute("""INSERT INTO core.retention_policy(tenant_id,id,policy_code,policy_version,trigger_event)
                                  VALUES (%s,%s,'synthetic',1,'synthetic')""", (tenant, UUID(int=804)))
-                for key in ("internal-auditor", REVIEWER, OWNER):
+                for key in ("internal-auditor", REVIEWER, OWNER, "compliance-supervisor"):
                     admin.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
                                      VALUES (%s,%s,%s,'human','synthetic')""", (tenant, PERSONAS_BY_KEY[key].id, key))
                 yield root, admin
@@ -221,6 +221,54 @@ def test_postgres_restart_and_transactions(cluster):
         assert success(post(client, path + "/reports", {"note": "合成報告"}, version=9))["state"] == "reported"
         assert effects() == [(10, 10, 10, 10)]
         assert not client.app.state.runtime.store.outbox()
+
+
+        recurrence = success(post(client, finding + "/recurrence", {
+            "title": "查核再發", "description": "再次失效", "severity": "high", "due_on": "2099-02-01",
+            "workpaper_id": saved["workpapers"][0]["id"], "owner_id": identity(client, OWNER),
+            "responsible_unit": "finance",
+        }, version=10))
+        assert recurrence["report_history"][0]["finding_ids"] == [saved["findings"][0]["id"]]
+        assert recurrence["findings"][-1]["related_finding_id"] == saved["findings"][0]["id"]
+        assert effects() == [(11, 11, 11, 11)]
+
+
+def test_postgres_return_revise_scope_gap_access_and_amendment(cluster):
+    root, db = cluster
+    source = Source()
+    with platform(root, source) as client:
+        removed = {"aggregate_type": "invoice", "aggregate_id": str(uuid4())}
+        draft = {**PERIOD, "title": "新範圍", "kind": "annual", "objective": "範圍投影",
+                 "reviewer_id": identity(client, REVIEWER)}
+        plan = success(post(client, "/plans", {**draft, "scopes": [removed]}))
+        path = "/plans/" + plan["id"]
+        success(post(client, path + "/approval", {"decision": "return", "note": "修正範圍"}, REVIEWER, version=1))
+        revised = success(client.patch(PREFIX + path, json=draft, headers={
+            **auth("internal-auditor"), "If-Match": '"2"', "Idempotency-Key": str(uuid4()),
+        }))
+        assert revised["version"] == 3 and revised["approval_returns"][0]["note"] == "修正範圍"
+        success(post(client, path + "/approval", {"note": "核准"}, REVIEWER, version=3))
+        rows = db.execute("SELECT source_type,subject_id FROM internal_audit.scope WHERE plan_id=%s",
+                          (plan["id"],)).fetchall()
+        assert set(rows) == {(item["aggregate_type"], UUID(item["aggregate_id"])) for item in PERIOD["scopes"]}
+        source.proof["complete"] = False
+        gap = success(post(client, path + "/population-gaps", {"note": "待補足"}, version=4))
+        assert gap["population_gaps"][0]["code"] == "AUDIT_POPULATION_UNVERIFIED"
+        key = str(uuid4())
+        patch = {"resource_impact": "新增查核工時"}
+        amendment = success(post(client, path + "/amendments", patch, version=5, key=key))
+        requested = success(post(client, path + "/access-requests", {
+            "purpose": "internal_audit", "scope": "restricted_aml", "reason": "底稿調閱",
+        }, version=5))
+        route = path + "/access-requests/" + requested["access_requests"][0]["id"] + "/decision"
+        success(post(client, route, {"decision": "approve", "note": "核對用途"}, "compliance-supervisor", version=6))
+        replay = post(client, path + "/amendments", patch, version=5, key=key)
+        assert replay.headers["Idempotency-Replayed"] == "true" and success(replay) == amendment
+    with platform(root, source) as client:
+        plan = success(get(client, path))
+        assert plan["version"] == 7 and plan["access_requests"][0]["state"] == "approve"
+        assert plan["population_gaps"] == gap["population_gaps"]
+        assert db.execute("SELECT count(*) FROM core.outbox").fetchone() == (8,)
 
 
 def test_postgres_http_workpaper_response(cluster, capsys):
