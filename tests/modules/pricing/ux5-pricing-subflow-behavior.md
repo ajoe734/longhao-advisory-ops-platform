@@ -288,3 +288,13 @@ UI 衝突後驗證查詢及比較兩個操作，無提交入口。偽造欄位�
 - 完整異動以 `git diff --name-only b4f408fc HEAD` 查閱。只修改定價前後端、測試與提案。
   SQLite 為新建合成庫，未遷移舊測試檔。正式資料庫、共用 API/Event、對客傳送及簽驗、
   申辦對照、獨審、同 SHA CI、合併和母卡驗收均另待核對。
+- `python -m pytest -q $T --tb=line -p no:cacheprovider` 退出 0，519 通過、98 略過、
+  3 strict xfail、0 其他失敗、2 則相依套件棄用警告。單使用者載入 SQL 案例通過。
+  61 項方案與 37 項報價 hosted PG 案例未執行，包含新增四項 journal 競爭與零列重試。
+- `python scripts/validate_sql.py`、`python scripts/validate_contracts.py`、
+  `python scripts/validate_docs.py`、`git diff --check origin/dev` 各退出 0。
+  主庫語法檢查涵蓋 14 檔 2819 敘述。另對 database/proposals/ux-v5/pricing 的兩個 SQL
+  以 `pglast.parse_sql` 解析，quote-lifecycle 33、plan-versions 28 敘述，退出 0。
+  共用契約檢查 295 操作、555 schemas、74 事件，未把定價提案當作已登錄契約。
+- `git diff --exit-code ff0771ef HEAD -- apps/api apps/admin 'tests/modules/pricing/*.py' 'tests/modules/pricing/*.mjs' 'database/proposals/ux-v5/pricing/*.sql'`
+  退出 0。最後只更新文字與 DOM 證據。前端 104 項通過及 TypeScript 結果見工作頁證據。
