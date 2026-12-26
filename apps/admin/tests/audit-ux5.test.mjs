@@ -475,3 +475,22 @@ for (const supervisor of [true, false]) {
     } finally { await view.unmount(); }
   });
 }
+
+test("returned draft can replace its subject and reviewer", async () => {
+  const plan = makePlan({ allowed_actions: ["revise_audit_plan"] });
+  const calls = [];
+  const api = new AuditApi(async (url, init) => {
+    if (init.method === "PATCH") calls.push(JSON.parse(init.body));
+    return jsonResponse({ code: "STALE_AGGREGATE_VERSION" }, 412);
+  });
+  const view = await mount(createElement(PlanDetail, { api, plan, owners, reviewers: [{ id: id(55), label: "新複查員" }], onSave() {} }));
+  try {
+    const button = findButton(view.container, "修正計畫草案");
+    const fields = button.form.elements;
+    fields.namedItem("id-1").value = id(56);
+    fields.namedItem("reviewer").value = id(55);
+    await click(button);
+    assert.deepEqual(calls[0].scopes, [{ aggregate_type: "research_report", aggregate_id: id(56) }]);
+    assert.equal(calls[0].reviewer_id, id(55));
+  } finally { await view.unmount(); }
+});

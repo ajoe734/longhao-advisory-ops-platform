@@ -459,3 +459,16 @@ def test_operating_proof_bound_to_tenant_and_plan(case):
                                      REVIEWER, version=7), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
     assert post(client, finding + "/review", {**review, "recheck_sample_ids": [case["sample_id"]]},
                 REVIEWER, version=7).json()["findings"][0]["state"] == "closed"
+
+
+def test_governance_interim_report_preserves_unresolved_risk(case):
+    client = case["client"]
+    path = case["plan_path"]
+    response = post(client, path + "/reports", {"note": "期中未解高風險", "interim": True}, LEAD, version=6)
+    assert response.status_code == 201, response.text
+    saved = response.json()
+    assert saved["state"] == "evidence_ready" and saved["report"] is None
+    interim = saved["report_history"][-1]
+    assert interim["residual_high_risk_count"] == 1
+    assert interim["due_count"] == 0 and interim["on_time_rate"] is None
+    assert interim["finding_ids"] == [case["finding_id"]]
