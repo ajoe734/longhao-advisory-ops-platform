@@ -1,22 +1,24 @@
 """UX5-CATALOG acceptance through the catalogue's own HTTP routes (UC-02-A, UC-02-B, UC-02-C).
 
-``adapter`` mounts the production router and service with an injected identity resolver and
-synthetic service links, because the composed M05 host supplies neither
-``catalog:service_impact:read`` nor service links yet (UX5-DECISION owns that wiring).
-``client`` is the composed application. It proves that the missing scope is refused there.
-Who receives the scope in production is still to be decided (TBD).
+The composed client exercises signed M05 ingress, People, the catalogue and local providers.
+The isolated adapter also covers missing grants and audience changes without a platform.
+Production grant policy and live provider contracts are still TBD.
 
 The S02.1 and S02.2 screens are covered by ``apps/admin/tests/catalog-subflows.test.mjs``.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
 
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
+from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import PlatformError, Request
 from modules.catalog import CatalogRepository, PortfolioCatalogService
+from modules.catalog.synthetic import SyntheticCatalogSync
 from modules.catalog.service_impact import ServiceLink, ServiceLinkSnapshot
 from modules.pantheon_intake.domain import ActorContext, ForbiddenError
 from qa.test_ux_v4_catalog import catalog_snapshot, client as client, ingest as signed_ingest
@@ -52,7 +54,8 @@ class Links:
 
 
 class Adapter:
-    def __init__(self, http, links, repository, scoped):
+    def __init__(self, http, links, repository, scoped, sync):
+        self.sync = sync
         self.http, self.links, self.repository, self.scoped = http, links, repository, scoped
 
     def call(self, who, method, path, *, version=None, key=None, **options):
@@ -81,7 +84,15 @@ class Adapter:
             response = self.review(record, who, action)
             assert response.status_code == 200, response.text
             record = response.json()
-        return record
+        return self.accept(record) if record["listing_state"] == "approved" else record
+
+    def accept(self, record):
+        assert record["customer_visible"] is False
+        self.sync.acknowledge(record["id"], record["reviews"][-1]["id"])
+        response = self.call("product-operator", "POST", f"{BASE}/{record['id']}/sync-checks",
+                             version=record["version"], json={})
+        assert response.status_code == 200 and response.json()["customer_visible"] is True, response.text
+        return self.get(record)
 
     def bound(self, record, name, who="compliance-reviewer"):
         return self.call(who, "GET", f"{BASE}/{record['id']}/{name}", params={
@@ -129,11 +140,13 @@ def adapter():
         )
 
     app = FastAPI()
-    app.include_router(create_fastapi_router(PortfolioCatalogService(repository, service_links=links), resolve), prefix="/api/v1")
+    sync = SyntheticCatalogSync(TENANT)
+    service = PortfolioCatalogService(repository, service_links=links, external_sync=sync)
+    app.include_router(create_fastapi_router(service, resolve), prefix="/api/v1")
     links.set(MODEL, active_service=SERVICE, pending_signature=APPLICATION, pending_delivery=DELIVERY, contract_terminated=ENDED)
     links.set(OTHER_MODEL, active_service=OTHER_SERVICE)
     with TestClient(app) as http:
-        yield Adapter(http, links, repository, scoped)
+        yield Adapter(http, links, repository, scoped, sync)
 
 
 def treatment(impact):
@@ -193,6 +206,7 @@ def test_uc02_b_material_change_needs_a_current_plan_and_hands_over_affected_cus
     handoff, = adapter.events("portfolio.catalog_reassessment_required")
     assert (handoff["portfolio_ref"], handoff["affected_service_refs"], handoff["affected_application_refs"]) == (
         MODEL, [SERVICE], [APPLICATION])
+    adapter.accept(approved.json())
     assert adapter.public() == {MODEL: 2, OTHER_MODEL: 1}
 
 
@@ -247,6 +261,8 @@ def test_uc02_c_resume_needs_research_and_restores_only_valid_services(adapter):
     summary = done.json()["resume_summary"]
     assert (summary["resumed_service_refs"], summary["replay_stale_signals"]) == ([SERVICE], False)
     assert [(row["service_ref"], row["reason"]) for row in summary["non_resumable_services"]] == [(ENDED, "contract_terminated")]
+    assert adapter.public() == {OTHER_MODEL: 1}
+    adapter.accept(done.json())
     assert adapter.public() == {MODEL: 1, OTHER_MODEL: 1}
 
 
@@ -273,10 +289,179 @@ def test_material_approval_without_the_scope_changes_nothing(adapter):
     assert adapter.events("portfolio.catalog_reassessment_required") == []
 
 
-def test_composed_host_still_refuses_the_unassigned_scope(client):
-    """The composed resolver grants nobody the scope. Remove this once UX5-DECISION wires it."""
-    record = signed_ingest(client, catalog_snapshot(str(uuid4()), source_version=1), uuid4().hex).json()
+class Assembled(Adapter):
+    """Use the same scenarios through the signed host with its actual issuer and providers."""
+
+    def call(self, who, method, path, *, version=None, key=None, **options):
+        if who == "pantheon":
+            return signed_ingest(self.http, options["json"], uuid4().hex)
+        headers = {"Authorization": PERSONAS_BY_KEY[who].authorization}
+        if method == "POST":
+            headers["Idempotency-Key"] = key or uuid4().hex
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        return self.http.request(method, path, headers=headers, **options)
+
+
+@pytest.fixture
+def assembled(client):
+    world = existing_world(client.app.state.runtime)
+    services = world.modules["M05"].services
+    links = services["catalog_service_links"]
+    links.replace(MODEL, [
+        ServiceLink(TENANT, MODEL, kind, UUID(ref), 1) for kind, ref in (
+            ("active_service", SERVICE), ("pending_signature", APPLICATION),
+            ("pending_delivery", DELIVERY), ("contract_terminated", ENDED),
+        )
+    ])
+    links.replace(OTHER_MODEL, [ServiceLink(TENANT, OTHER_MODEL, "active_service", UUID(OTHER_SERVICE), 1)])
+    return Assembled(client, links, services["catalog"].repository, None, services["catalog_sync"])
+
+
+def test_composed_scopes_and_people_revocation(assembled, monkeypatch):
+    from longhao_platform.synthetic_seed import Seeder
+    from longhao_platform.types import Principal
+    from qa.test_ux_v4_people import approved
+
+    runtime = assembled.http.app.state.runtime
+    paused = pause(assembled, assembled.advance(assembled.receive()))
     for who in STAFF:
-        refused = client.get(f"{BASE}/{record['id']}/service-impact", params={
-            "expected_version": record["version"], **binding(record)}, headers={"Authorization": f"Bearer synthetic-{who}"})
-        assert (refused.status_code, refused.json()["code"]) == (403, "forbidden")
+        assert assembled.impact(paused, who)["active_services"]["items"] == [{"id": SERVICE, "version": 1}]
+        ready = assembled.bound(paused, "resume-readiness", who)
+        assert ready.status_code == 200 and ready.json()["restriction_retained"] is True
+    issuer = runtime.base_authenticator
+    marker = PERSONAS_BY_KEY["product-operator"].authorization
+    principal = issuer._principals[marker]
+    assert type(principal) is Principal
+    for denied, scopes in (
+        (principal, frozenset()), (principal, SCOPE),
+        (replace(principal, roles=frozenset({"compliance_reviewer"})), frozenset({SCOPE})),
+        (replace(principal, tenant_id=uuid4()), frozenset({SCOPE})),
+        (replace(principal, enabled=False), frozenset({SCOPE})),
+    ):
+        monkeypatch.setitem(issuer._catalog_grants, principal, scopes)
+        monkeypatch.setitem(issuer._principals, marker, denied)
+        for name in ("service-impact", "resume-readiness"):
+            refused = assembled.bound(paused, name, "product-operator")
+            assert refused.status_code == 403 and SERVICE not in refused.text
+    monkeypatch.setitem(issuer._principals, marker, principal)
+    monkeypatch.setitem(issuer._catalog_grants, principal, frozenset({SCOPE}))
+    request = Request("GET", BASE, {"authorization": marker})
+    assert runtime.catalog_scopes(runtime.authenticator.authenticate(request)) == frozenset({SCOPE})
+    seed = Seeder(assembled.http, existing_world(runtime))
+    approved(seed, "transfer", {"roles": ["sales"]}, subject="product-operator")
+    assert not runtime.catalog_scopes(runtime.authenticator.authenticate(request))
+    assert assembled.bound(paused, "service-impact", "product-operator").status_code == 403
+    assert assembled.bound(paused, "resume-readiness", "product-operator").status_code == 403
+
+
+def test_composed_resume(assembled):
+    test_uc02_c_resume_needs_research_and_restores_only_valid_services(assembled)
+
+
+def test_composed_catalog_relay_preserves_intake_and_does_not_reassess_copy(assembled):
+    world = existing_world(assembled.http.app.state.runtime)
+    first = assembled.advance(assembled.receive())
+    corrected = assembled.call(
+        "product-operator", "POST", f"{BASE}/{first['id']}/description-revisions", version=first["version"],
+        json={"client_description": {"version": "corrected-v2", "risk_disclosure_version": "risk-disclosure-v1",
+                                    "text": "合成模型說明更正，原始資料不變。"},
+              "reason_code": "correct_copy", "evidence_ref": "synthetic://copy"})
+    assert corrected.status_code == 201, corrected.text
+    assembled.advance(corrected.json())
+    rows = assembled.repository.snapshot().outbox
+    assert len(rows) == 10
+    assert {e.event_type for e in rows.values()} >= {
+        "portfolio.catalog_description_revised", "portfolio.catalog_approved", "portfolio.catalog_sync_recorded",
+    }
+    assert assembled.events("portfolio.catalog_reassessment_required") == []
+    events = [e for e in world.events if e["aggregate_type"] == "portfolio_catalog"]
+    assert events == [e.envelope() for e in rows.values()]
+    assert [(d.target, d.status) for d in world.deliveries if d.event_type.startswith("portfolio.catalog_")] == [
+        ("M05", "applied")] * len(events)
+    assert not world.failures
+    assert not world.modules["M05"].repository.snapshot().jobs
+    assert world.relay() == 0
+    assert world.modules["M05"].consumer.consume(events[-1]).status == "duplicate"
+
+
+@pytest.mark.parametrize("association", ["active_service", "pending_signature"])
+def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(assembled, monkeypatch, association):
+    from longhao_platform.synthetic_seed import SERVICE_CODE, TAX_MAPPING_VERSION, Seeder, iso, onboard_customer, seed_configuration
+    from qa.test_ux_v4_matching import catalog, matching_snapshot, ready_profile
+
+    world = existing_world(assembled.http.app.state.runtime)
+    seed = Seeder(assembled.http, world)
+    config = seed_configuration(seed)
+    first = onboard_customer(seed, config, "member-a", "合成甲", "+886900000101")
+    second = onboard_customer(seed, config, "member-b", "合成乙", "+886900000102", stop_after="screening")
+    for customer in (first, second):
+        ready_profile(assembled.http, world, customer)
+    now = datetime.now(timezone.utc)
+    listings, offers = catalog({"configuration": config}, now)
+    world.service("M03", "matching_inputs").set_catalog(
+        [replace(listings[0], portfolio_ref=MODEL)], [replace(offers[0], portfolio_ref=MODEL)])
+    assembled.advance(assembled.receive())
+    before = matching_snapshot(world, first)
+    unaffected = matching_snapshot(world, second)
+    assert before[0].runs[-1].decision.eligible[MODEL].listing.listing_version == 1
+
+    # M02 service and M01 draft come from their owners, never from a staff-supplied customer ID.
+    ref = first["contract_service_id"]
+    if association == "pending_signature":
+        ref = seed.call("cms-operator", "POST", "/applications", {
+            "customer_id": first["customer_id"], "package_version_id": config["package_id"],
+            "intent": "new", "service_selections": [{
+                "service_code": SERVICE_CODE, "offer_version": "offer-2026.11", "quantity": 1,
+                "billing_interval": "year", "quoted_price": {"amount": "36000.00", "currency": "TWD"},
+                "tax_mapping_version": TAX_MAPPING_VERSION,
+            }],
+        }).body["id"]
+    assembled.links.replace(MODEL, [
+        ServiceLink(TENANT, MODEL, association, UUID(ref), 1),
+        ServiceLink(TENANT, MODEL, "contract_terminated", UUID(ENDED), 1),
+    ])
+    body = catalog_snapshot(str(uuid4()), source_version=2)
+    body["source_occurred_at"] = body["performance_snapshot"]["as_of"] = iso(now)
+    body["risk_snapshot"].update(risk_level="high", as_of=iso(now))
+    waiting = assembled.advance(signed_ingest(assembled.http, body, uuid4().hex).json(), STEPS[:2])
+    effective = now + timedelta(hours=1)
+    response = assembled.review(waiting, "compliance-reviewer", "compliance_approved", effective_at=iso(effective),
+                                **treatment(assembled.impact(waiting)))
+    assert response.status_code == 200, response.text
+    decision = response.json()
+    event, = [e for e in world.events if e["event_type"] == "portfolio.catalog_reassessment_required"]
+    assert event["payload"]["affected_service_refs"] == ([ref] if association == "active_service" else [])
+    assert event["payload"]["affected_application_refs"] == ([ref] if association == "pending_signature" else [])
+    delivery, = [d for d in world.deliveries if d.event_id == event["event_id"]]
+    assert (delivery.target, delivery.status) == ("M03", "applied"), world.failures
+    assembled.sync.acknowledge(decision["id"], decision["reviews"][-1]["id"])
+    checked = assembled.call("product-operator", "POST", f"{BASE}/{decision['id']}/sync-checks",
+                             version=decision["version"], json={})
+    assert checked.json()["sync_check"]["result"] == "accepted" and not checked.json()["customer_visible"]
+    assert matching_snapshot(world, first) == before and matching_snapshot(world, second) == unaffected
+    monkeypatch.setattr(world.service("M03", "matching"), "clock", lambda: effective)
+    monkeypatch.setattr(world.service("M05", "catalog"), "_clock", lambda: effective)
+    world.tick()
+    after = matching_snapshot(world, first)
+    assert [len(after[i]) - len(before[i]) for i in (1, 2)] == [1, 1]
+    assert after[0].runs[:-1] == before[0].runs
+    candidate, = after[0].runs[-1].decision.candidates
+    assert (candidate.listing.listing_version, candidate.reason) == (2, "risk_outside_profile")
+    consumer = world.modules["M03"].consumer
+    assert consumer.consume(event).status == "duplicate"
+    for altered, code in [
+        (dict(event, tenant_id=str(uuid4())), "CATALOG_EVENT_OUTSIDE_SCOPE"),
+        (dict(event, aggregate_id=str(uuid4())), "CATALOG_EVENT_BINDING_MISMATCH"),
+        (dict(event, payload_sha256="0" * 64), "CATALOG_EVENT_BINDING_MISMATCH"),
+        (dict(event, correlation_id=str(uuid4())), "CATALOG_EVENT_REPLAY_MISMATCH"),
+    ]:
+        with pytest.raises(PlatformError) as exc:
+            consumer.consume(altered)
+        assert exc.value.code == code
+    # A syntactically correct event without corresponding committed evidence is retriable.
+    assert consumer.consume(dict(event, event_id=str(uuid4()))).status == "retry"
+    world.tick()
+    assert matching_snapshot(world, first) == after
+    assert matching_snapshot(world, second) == unaffected
+    assert not world.failures
