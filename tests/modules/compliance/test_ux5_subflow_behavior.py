@@ -700,6 +700,30 @@ def test_an_event_keeps_qualified_speakers_and_only_real_consent(desk, monkeypat
     assert view["uses"][0]["consent_evidence"]["asset_id"] == held["consent_evidence_asset_id"]
 
 
+def test_consent_refs_stay_unique_after_trimming_and_keep_internal_spaces(site, schemas):
+    view, row = submitted(site, purpose="event", channel="event")
+    approved = approve(site, view, row)
+    path = f"/materials/{view['id']}"
+    at = stamp(datetime.now(timezone.utc))
+    activity = {
+        "held_at": at, "ended_at": at, "attendees": 2,
+        "speakers": [{"name": "合成講者", "qualification_ref": "synthetic", "qualification_valid_until": None}],
+        "consent_evidence_asset_id": asset(site.client, f"合成同意 {uuid4()}")["asset_id"],
+        "consent_refs": ["contact A", " contact A "],
+    }
+    body = use(site.client, row, activity=activity)
+    refuse(site, path + "/uses", body, MARKETING, approved["version"], 422, "COMPLIANCE_INVALID_REQUEST")
+
+    # Fix only the second reference. The original evidence and version must still be usable.
+    body["activity"]["consent_refs"][1] = " contactA "
+    saved, key = commit(site, path + "/uses", body, MARKETING, approved["version"], status=201)
+    shown = checked(read(site.client, path), 200, schemas, "ComplianceMaterial")
+    [record] = shown["uses"]
+    assert record["activity"]["consent_refs"] == ["contact A", "contactA"]
+    assert shown["metrics_by_source"][0]["consented_contacts"] == 2
+    original(site, USE, view["id"], approved["version"], body, MARKETING, saved, key)
+
+
 def test_an_event_without_its_speakers_is_recorded_but_not_confirmed(desk, monkeypatch):
     view, row = submitted(desk, purpose="event", channel="event")
     view = approve(desk, view, row)

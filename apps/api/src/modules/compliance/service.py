@@ -997,6 +997,9 @@ class ComplianceService:
                for item in activity["speakers"]):
             raise PlatformError(409, "COMPLIANCE_SPEAKER_NOT_QUALIFIED")
         contacts, asset_id = activity["consent_refs"], activity["consent_evidence_asset_id"]
+        # The request schema checks uniqueItems before command_payload trims each reference.
+        if len(set(contacts)) != len(contacts):
+            raise PlatformError(422, "COMPLIANCE_INVALID_REQUEST", "同一場次的同意聯絡識別碼不得重複。")
         if len(contacts) > activity["attendees"]:
             raise PlatformError(422, "COMPLIANCE_CONSENT_COUNT_INVALID")
         if bool(contacts) != (asset_id is not None):
