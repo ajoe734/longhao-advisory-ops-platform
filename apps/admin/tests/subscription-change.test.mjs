@@ -150,6 +150,28 @@ const active = {
   state: "accepted", company_acceptance: "accepted", contract_id: contractId, contract_state: "effective", effective_at: at,
   payment: { state: "confirmed", id: uuid(20) }, entitlement: { state: "active", active_ids: [uuid(21)] },
 };
+test("S04.1 tracks the same unanswered renewal payment through confirmation without another charge", async t => {
+  const paid = { ...progress, ...active, as_of: at, waiting_on: null,
+    fixed_total: { amount: "1500.00", currency: "TWD" }, billing_interval: "month",
+    legendflow: { state: "acknowledged", receipt: { receipt_ref: "synthetic-current", received_at: at } } };
+  let current = { ...paid, payment: { state: "pending", id: uuid(20) }, waiting_on: "payment",
+    entitlement: { state: "locked", active_ids: [] }, legendflow: { state: "pending", receipt: null } };
+  const ui = openCase(t, { routes: { ["GET " + progressUrl]: () => Response.json(current) } });
+  await ui.waitFor("原款項 " + uuid(20));
+  const payment = () => matrix(ui, "財會收款");
+  assert.match(payment().textContent, /款項待查.*查核原交易.*請勿再次付款/);
+  assert.equal(payment().dataset.blocking, "true");
+  assert.equal(payment().querySelector("a"), null);
+  assert.match(ui.text(), /1500\.00 TWD／月/);
+  assert.doesNotMatch(ui.text(), /synthetic-current/);
+  current = paid;
+  ui.button("重新查詢").click();
+  await ui.waitFor("synthetic-current");
+  assert.match(payment().textContent, new RegExp("已確認.*原款項 " + uuid(20)));
+  assert.equal(payment().dataset.blocking, "false");
+  assert.deepEqual(ui.posts, []);
+});
+
 test("recovery is offered to contract operators and a refusal keeps the same request key", async t => {
   const legendflow = { state: "unknown", receipt: null, event_ref: "legendflow-activation:1", submitted_at: at, last_checked_at: at,
     next_check_at: at, escalation_required_at: null, backfilled_at: null };
