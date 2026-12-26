@@ -19,6 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "apps/api/src"), str(ROOT)]
 
+from tests.modules.contracts_entitlements.termination import termination_request
 from modules.finance_control.domain import DependencyUnavailableError
 from modules.finance_control.ports import RefundProviderResult, SettlementLine
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
@@ -216,9 +217,9 @@ class Desk:
         return {row["contract_id"]: row["state"] for row in rows}
 
     def end(self, deal, *, days=0, actor="contract-operator", etag=None):
-        body = {"requested_at": iso(self.now - timedelta(days=3)), "effective_at": iso(self.now + timedelta(days=days)),
-                "reason_code": "customer_request", "refund_evaluation_required": True,
-                "customer_request_evidence_id": self.evidence("termination request")}
+        body = termination_request(self.harness, self.customer, deal["contract_id"],
+                                   requested_at=iso(self.now - timedelta(days=3)), effective_at=iso(self.now + timedelta(days=days)),
+                                   reason_code="customer_request", refund_evaluation_required=True)
         response = self.call(actor, "POST", f"/contracts/{deal['contract_id']}/termination", body,
                              etag=etag or self.contract(deal).etag, expect=ANY)
         self.world.tick()

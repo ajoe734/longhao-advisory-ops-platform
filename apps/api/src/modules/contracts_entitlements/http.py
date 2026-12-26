@@ -128,7 +128,10 @@ class M02Controller:
         if operation_id == "decide_company_acceptance":
             return self.service.decide_company_acceptance(context, path["application_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_contract":
-            return self.service.get_contract(context, path["contract_id"], correlation_id=correlation_id)
+            return self.service.get_contract(
+                context, path["contract_id"], correlation_id=correlation_id,
+                change_operation=headers.get("x-contract-change-operation"), change_key=headers.get("x-contract-change-key"),
+            )
         if operation_id == "create_contract_amendment":
             return self.service.create_contract_amendment(context, path["contract_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "terminate_contract":

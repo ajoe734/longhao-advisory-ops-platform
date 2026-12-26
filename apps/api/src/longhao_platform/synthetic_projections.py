@@ -10,6 +10,7 @@ facts visible to the next module.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Callable
@@ -239,30 +240,101 @@ def project_kyc_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     ))
 
 
+def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[dict[str, Any], set[str]]:
+    """The latest assessment that decides each service this application sells, and the services never assessed.
+
+    An assessment of other services decides nothing here. Nor does a combined denial that the rule ties to
+    other services, though it did assess these. A denial it cannot tie to a service covers every service it
+    assessed. Assessments recorded before the latest customer signature after a revision are ignored,
+    matching ``M01EventConsumer._assessed_before_revision``.
+    """
+    sold = {row["service_code"].strip().lower() for row in application.service_selections}
+    signed = _read(world, "M01", lambda state: [
+        row.applied_at for row in state.inbox.values()
+        if (row.tenant_id, row.event_type, row.aggregate_id) == (world.tenant_id, "application.customer_signed", application.id)
+        and row.result_code == "customer_signature_applied"
+    ]) or []
+    if application.state == "draft" and signed:
+        return {}, set(sold)
+    cutoff = max(signed) if len(signed) > 1 else None
+    assessments = _read(world, "M03", lambda state: sorted(
+        (row for (tenant, _), row in state.assessments.items()
+         if tenant == world.tenant_id and row.application_id == application.id
+         and (cutoff is None or (row.assessed_at or row.created_at) >= cutoff)),
+        key=lambda row: row.version,
+    ))
+    decided, unassessed = {}, set(sold)
+    for row in assessments:
+        covered = row.service_codes if row.denied_services is None else row.denied_services
+        decided.update(dict.fromkeys(sold & {code.strip().lower() for code in covered}, row))
+        unassessed -= {code.strip().lower() for code in row.service_codes}
+    return decided, unassessed
+
+
+def project_kyc_refresh_to_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """Mark services whose latest assessment became ``reassessment_due`` without suspending active contracts."""
+    gates = world.service("M02", "gates")
+    submission_id = envelope["payload"].get("submission_id")
+    if gates is None or not submission_id:
+        return
+    application_id = _read(world, "M03", lambda state: (
+        state.submissions[(world.tenant_id, submission_id)].application_id
+        if (world.tenant_id, submission_id) in state.submissions else None
+    ))
+    if not application_id:
+        return
+    current = gates.suitability_port().current(world.tenant_id, application_id)
+    if current is None:
+        return
+    application = _m01_application(world, application_id)
+    if application is None or not application.service_selections:
+        return
+    decided, _ = _suitability_by_service(world, application)
+    due = frozenset(code for code, row in decided.items() if row.status == "reassessment_due")
+    if due != current.reassessment_due_services:
+        gates.set_suitability(world.tenant_id, application_id, replace(current, reassessment_due_services=due))
+
+
 def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """A denial stands until that same service is assessed again.
+
+    A combined denial of other services never lifts it, even if the rule found this service suitable. Without a
+    denial, a service nobody has assessed leaves the application ``pending``, never ``not_suitable``. An
+    assessment that decides none of the services sold here changes nothing, even if theirs are due again.
+    ``reassessment_due_services`` blocks new company acceptance without suspending active entitlements.
+    """
     payload = envelope["payload"]
     gates = world.service("M02", "gates")
     if gates is None:
         return
     from modules.contracts_entitlements.ports import SuitabilityStatus
 
-    # An assessment of other services decides nothing about the services this application sells. Nor does a
-    # combined denial that the rule ties to other services. A denial it cannot tie to a service stops them all.
-    assessment = _read(world, "M03", lambda state: state.assessments.get((world.tenant_id, payload["assessment_id"])))
+    assessment_id, state = payload["assessment_id"], payload["state"]
+    denied: frozenset[str] | None = None
+    unassessed_set: frozenset[str] = frozenset()
+    due: frozenset[str] = frozenset()
     application = _m01_application(world, payload["application_id"])
     if application is not None and application.suitability_assessment_id != payload["assessment_id"]:
         return  # M01 did not take it, for example because the customer has replaced the terms it was about.
-    if assessment is not None and application is not None:
-        assessed = {code.strip().lower() for code in assessment.service_codes}
-        sold = {row["service_code"].strip().lower() for row in application.service_selections}
-        if payload["state"] == "not_suitable" and assessment.denied_services is not None:
-            assessed = {code.strip().lower() for code in assessment.denied_services}
-        if sold and assessed.isdisjoint(sold):
+    if application is not None and application.service_selections:
+        decided, unassessed = _suitability_by_service(world, application)
+        if all(row.id != assessment_id for row in decided.values()):
             return
+        denials = [row for row in decided.values() if row.status == "not_suitable"]
+        if denials:
+            assessment_id, state = max(denials, key=lambda row: row.version).id, "not_suitable"
+        elif unassessed:
+            state = "pending"
+        denied = frozenset(code for code, row in decided.items() if row.status == "not_suitable")
+        unassessed_set = frozenset(unassessed)
+        due = frozenset(code for code, row in decided.items() if row.status == "reassessment_due")
     gates.set_suitability(world.tenant_id, payload["application_id"], SuitabilityStatus(
-        assessment_id=payload["assessment_id"],
-        state=payload["state"],
-        version=_version_of(world, "M03", "assessments", payload["assessment_id"]),
+        assessment_id=assessment_id,
+        state=state,
+        version=_version_of(world, "M03", "assessments", assessment_id),
+        denied_services=denied,
+        unassessed_services=unassessed_set,
+        reassessment_due_services=due,
     ))
 
 
@@ -597,7 +669,7 @@ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], .
     "entitlement.changed": (project_entitlement_to_m09,),
     "finance.payment_confirmed": (project_payment_condition,),
     "kyc.decision_recorded": (project_kyc_gate, project_m01_application_version_to_m02_m03),
-    "kyc.refresh_required": (project_m01_application_version_to_m02_m03,),
+    "kyc.refresh_required": (project_kyc_refresh_to_suitability_gate, project_m01_application_version_to_m02_m03),
     "suitability.assessed": (project_suitability_gate, project_m01_application_version_to_m02_m03),
     "business_clearance.changed": (project_clearance_gate, project_m01_application_version_to_m02_m03),
     "customer.consent_changed": (project_consent_as_evidence, project_customer_to_m03),
