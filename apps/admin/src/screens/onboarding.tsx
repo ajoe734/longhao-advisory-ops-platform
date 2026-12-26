@@ -7,6 +7,7 @@ import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlem
 import type { RefundTimeline, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
+import { instantMicros } from "../features/analytics/AnalyticsTime";
 import type { AcceptanceReview, CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import { acquire, reconcile, scopeOf, useAcceptanceHold } from "../features/contracts_entitlements/acceptanceCommand";
 import { reconcileChange, reserveChange, useChangeHold, type ChangeOperation } from "../features/contracts_entitlements/contractCommand";
@@ -465,6 +466,11 @@ function changeFailure(failure: unknown) {
   return describe(failure);
 }
 
+function sameNoticeTime(actual: string | null | undefined, expected: string) {
+  const instant = instantMicros(actual ?? "");
+  return instant !== null && instant === instantMicros(expected);
+}
+
 export function ContractScreen(props: ScreenProps) {
   const id = routeParam(props.path, props.template);
   if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
@@ -578,8 +584,8 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
         if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
           || receipt.application_id !== value.application_id || receipt.version !== value.version + 1
           || result.etag !== '"' + receipt.version + '"'
-          || Date.parse(receipt.termination_requested_at ?? "") !== Date.parse(request.requestedAt)
-          || Date.parse(receipt.termination_effective_at ?? "") !== Date.parse(request.effectiveAt)) {
+          || !sameNoticeTime(receipt.termination_requested_at, request.requestedAt)
+          || !sameNoticeTime(receipt.termination_effective_at, request.effectiveAt)) {
           // Refresh the two timelines even if the response cannot identify the
           // original write. A GET does not release the unknown marker.
           if (session.live) reload();

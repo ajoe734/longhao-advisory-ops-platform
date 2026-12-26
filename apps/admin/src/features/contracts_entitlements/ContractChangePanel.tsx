@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { taipeiTime } from "../../shell/runtime";
+import { instantMicros } from "../analytics/AnalyticsTime";
 import type { Contract, Entitlement, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
@@ -11,7 +12,14 @@ const entitlementLabels: Record<string, string> = {
   locked: "尚未開通", eligible: "等待起始", active: "使用中", suspended: "已暫停", expired: "已到期", revoked: "已失效",
 };
 const taipeiInput = (value: string) => new Date(Date.parse(value) + 8 * 3_600_000).toISOString().slice(0, 16);
-const fromTaipei = (value: string) => new Date(value + ":00+08:00").toISOString();
+const fromTaipei = (value: string) => new Date(value + "+08:00").toISOString();
+
+// Original notices may have more precision than a native date picker or JS Date.
+function noticeTime(value: string, original: boolean) {
+  if (!value) return null;
+  if (original) return instantMicros(value) === null ? null : value;
+  return fromTaipei(value);
+}
 
 /** Days between the current period and a requested start; negative means both periods would be charged. */
 export function periodDifference(currentEnd: string, requestedStart: string): number {
@@ -50,6 +58,9 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   };
   const [requested, setRequested] = useState("");
   const [end, setEnd] = useState("");
+  const [originalTimes, setOriginalTimes] = useState(false);
+  const requestedAt = noticeTime(requested, originalTimes);
+  const effectiveAt = noticeTime(end, originalTimes);
   const [reason, setReason] = useState("");
   const [evidence, setEvidence] = useState("");
   const waiting = services.filter(row => Date.parse(row.service_period_start) > Date.now() && ["locked", "eligible"].includes(row.status));
@@ -102,16 +113,29 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
 
     {relation === "termination" && <form onSubmit={event => {
       event.preventDefault();
-      if (canTerminate && !busy && requested && end && reason.trim() && evidence.trim()) {
-        onTerminate({ requestedAt: fromTaipei(requested), effectiveAt: fromTaipei(end), reasonCode: reason.trim(), evidenceId: evidence.trim() });
+      if (canTerminate && !busy && requestedAt && effectiveAt && reason.trim() && evidence.trim()) {
+        onTerminate({ requestedAt, effectiveAt, reasonCode: reason.trim(), evidenceId: evidence.trim() });
       }
     }}>
-      <label>客戶請求收到時間（臺北時間）<input type="datetime-local" disabled={busy} required value={requested} onChange={event => { setRequested(event.target.value); setEvidence(""); }} /></label>
-      <label>契約核定終止生效時間（臺北時間）<input type="datetime-local" disabled={busy} required value={end} onChange={event => { setEnd(event.target.value); setEvidence(""); }} /></label>
+      <label><input type="checkbox" checked={originalTimes} disabled={busy} onChange={event => {
+        setOriginalTimes(event.target.checked);
+        setRequested("");
+        setEnd("");
+        setEvidence("");
+      }} />貼上原通知時間（含時區，可保留小數秒）</label>
+      {originalTimes && <p>請保留原通知的時區與精度，例如 2026-12-20T10:00:17.123456+08:00 或 2026-12-20T02:00:17Z。</p>}
+      <label>客戶請求收到時間（{originalTimes ? "含時區" : "臺北時間"}）
+        <input type={originalTimes ? "text" : "datetime-local"} step={originalTimes ? undefined : 1} disabled={busy} required
+          value={requested} onChange={event => { setRequested(event.target.value); setEvidence(""); }} /></label>
+      <label>契約核定終止生效時間（{originalTimes ? "含時區" : "臺北時間"}）
+        <input type={originalTimes ? "text" : "datetime-local"} step={originalTimes ? undefined : 1} disabled={busy} required
+          value={end} onChange={event => { setEnd(event.target.value); setEvidence(""); }} /></label>
+      {((requested && !requestedAt) || (end && !effectiveAt)) &&
+        <p role="alert">請核對原通知日期、時間與時區，小數秒最多六位。</p>}
       <label>原因代碼<input disabled={busy} required maxLength={80} value={reason} onChange={event => { setReason(event.target.value); setEvidence(""); }} /></label>
       <label>終止通知證據 ID<input disabled={busy} required value={evidence} onChange={event => setEvidence(event.target.value)} /></label>
       <p>權益於生效時間截止，不等退款完成；退款與收入調整由財會依原款項處理。</p>
-      <button type="submit" disabled={!canTerminate || busy || !requested || !end || !reason.trim() || !evidence.trim()}>登記終止生效</button>
+      <button type="submit" disabled={!canTerminate || busy || !requestedAt || !effectiveAt || !reason.trim() || !evidence.trim()}>登記終止生效</button>
     </form>}
   </section>;
 }

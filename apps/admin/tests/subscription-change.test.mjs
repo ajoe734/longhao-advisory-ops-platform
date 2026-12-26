@@ -911,6 +911,31 @@ test("S04.3 notice time preserves seconds from Taipei across midnight", async t 
   await until(() => !send.disabled, "correction after rejection");
 });
 
+test("S04.3 notice time accepts an exact offset timestamp and its equivalent UTC receipt", async t => {
+  const ui = openContract(t, { routes: {
+    ["POST " + contractUrl + "/termination"]: () => Response.json({ ...contract, version: 3,
+      termination_requested_at: "2026-12-19T16:00:17.123456Z", termination_effective_at: "2026-12-21T06:00:00.000001Z" },
+      { headers: { ETag: '"3"' } }),
+  } });
+  const send = await prepareChange(ui, "termination");
+  ui.pick("貼上原通知時間");
+  await until(() => send.disabled && !ui.field("終止通知證據 ID").value, "new notice needed");
+  ui.type("客戶請求收到時間", "2026-12-20T00:00:17.123456+08:00");
+  ui.type("契約核定終止生效時間", "2026-12-21T06:00:00.0000001Z");
+  ui.type("終止通知證據 ID", uuid(62));
+  await ui.waitFor("小數秒最多六位");
+  assert.ok(send.disabled);
+  ui.type("契約核定終止生效時間", "2026-12-21T06:00:00.000001Z");
+  await until(() => !ui.field("終止通知證據 ID").value, "timestamp change clears notice");
+  ui.type("終止通知證據 ID", uuid(63));
+  await until(() => !send.disabled, "exact notice");
+  send.click();
+  await ui.waitFor("已收到操作回執");
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.posts[0].body.requested_at, "2026-12-20T00:00:17.123456+08:00");
+  assert.equal(ui.posts[0].body.effective_at, "2026-12-21T06:00:00.000001Z");
+});
+
 test("S04.3 notice time one microsecond off cannot release an unresolved operation", async t => {
   const ui = openContract(t, { routes: {
     ["POST " + contractUrl + "/termination"]: () => Response.json({ ...contract, version: 3,
