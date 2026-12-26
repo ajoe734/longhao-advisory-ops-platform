@@ -63,6 +63,17 @@
 
 契約有兩處新增：`RecoveryClosure.current` 與 `RecoveryDrill.plan_change`。演練退回原因多一項 `plan_changed`，只在批次或目標確實變更時接受。
 
+## 候選 9ec3b81b 的 CI 失敗
+
+run 51851359675 的 `ux5-uat`（job 160304742486）有 1 例失敗、1181 例通過。兩項修正都只動 `tests/modules/recovery/` 的測試設施，沒有改產品碼或斷言，也沒有改 `tests/e2e/ux5_uat/` 與 CI 設定。
+
+| 項目 | 原因 | 修正 | 修正前 | 修正後 |
+| --- | --- | --- | --- | --- |
+| 1 CI 失敗：`test_ci_integration.py` 的 `test_database_job_pins_pg16…` | R 從含 PostgreSQL 案例的 `test_ux5_ops_subflow_behavior.py` 匯入 `Refund`，因此被當成未登錄的儲存測試。R 本身只用記憶體平台 | `Refund` 移到 [ux5_refund_case.py](ux5_refund_case.py)，內容不變 | `unregistered=['tests/modules/recovery/test_ux5_resolution.py']`。基準 `8bc15462` 通過 | 通過。試併 `origin/dev@998b0ce5` 後也通過 |
+| 2 本機全套發現的不穩定案例 | 逾時的交付兩秒後可自動重試。機器忙碌時，人工核對為拒絕後 worker 會接著重送，案例便讀到已接受的結果。明確拒絕後可再送是 M09 的既有設計 | `test_ux5_remaining_gap_fix.py` 的 `delivery` 先把重試延後一小時 | M09 時鐘固定快 5 秒時，8 例中 4 例失敗 | 同樣條件 8 例通過 |
+
+沒有把 R 加進 CI 的 PostgreSQL 清單，因為它沒有儲存案例，加入只會讓清單失準。R 仍由 `contracts-and-documentation` 執行。
+
 ## 差異表：S21.2 與 S21.3
 
 | 畫面項目 | 現況 | 說明 |
@@ -135,7 +146,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules
 - 兩個 Python 全套在 `2c799dd3` 提交前開始執行。其間只調整了兩個測試的斷言順序（R `a_closed_payment_keeps…`、Q `an_approved_drill_whose_plan_changed…`），產品碼沒有改變，兩者已在 `2c799dd3` 重跑通過。
 - 契約重建後沒有差異，契約、文件檢查與後台建置都通過。
 - 全套費時：recovery Python 約 41 分鐘，qa 約 48 分鐘。執行時限請設在一小時以上。
-- 候選在 `2c799dd3` 之後只改本文。候選完整 SHA 與同版 hosted CI 結果記在 [PR #564](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/564)，避免補記結果時改變候選。
+- `2c799dd3` 之後沒有再改產品碼。測試設施改到 `861e48fd`，其後只改本文。上表是 `2c799dd3` 的結果，最終候選的完整 SHA、重跑結果與同版 hosted CI 記在任務交接，避免補記結果時改變候選。
 
 先啟用已安裝 `requirements-dev.txt` 的虛擬環境，DOM 測試也會呼叫其中的 `python3`。
 
