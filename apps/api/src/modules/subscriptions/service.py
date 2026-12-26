@@ -432,7 +432,9 @@ class Subscriptions:
         stopped = bool(entitlements and not covered) or entitlement_state in {"revoked", "expired", "closed"}
         resign = contract is None and m02.signature_returned(tenant, application_id)
         signing = m02.signature_state(tenant, application_id, now=now)
-        signed = app.customer_signature_id is not None and not (resign and signing in {"pending", "unknown"})
+        # During a second attempt M01 still holds the signature the company returned.
+        # Do not attribute that evidence or its timestamp to the replacement session.
+        signed = app.customer_signature_id is not None and (not resign or signing == "not_started")
         plan = PLANS[record.plan_id]
         can_display = customer is None or self._permits(tenant, plan, "customer_display")
         package = self.package(tenant, plan, record.package_version_id) if can_display else None
@@ -473,7 +475,8 @@ class Subscriptions:
             "preceding_contract_id": record.preceding_contract_id, "handoff_id": record.handoff_id,
             "evaluation_version": record.evaluation_version,
             "customer_signature": {"state": "verified" if signed else {"not_started": "pending"}.get(signing, signing),
-                                   "id": app.customer_signature_id, "at": wire_time(app.customer_signed_at) if app.customer_signed_at else None},
+                                   "id": app.customer_signature_id if signed else None,
+                                   "at": wire_time(app.customer_signed_at) if signed and app.customer_signed_at else None},
             "checks": {
                 "kyc": self._check(m02.kyc_condition(tenant, application_id), "decision", {"approved"}),
                 "suitability": self._check(suitability, "state", {"suitable", "conditional"}),

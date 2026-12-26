@@ -317,7 +317,8 @@ class ContractsEntitlementsService:
 
     def _provider_signature_state(self, session: SignatureSession) -> str | None:
         try:
-            return self.signature_provider.lookup(session.provider_session_ref)
+            result = self.signature_provider.lookup(session.provider_session_ref)
+            return result if result in ("pending", "signed", "failed", "expired") else None
         except Exception:
             return None
 
@@ -363,8 +364,9 @@ class ContractsEntitlementsService:
         state = self.signature_state(context.tenant_id, application_id, now=now)
         provider_state = self._provider_signature_state(session) if session else None
         if session and session.status == "pending" and provider_state != "pending":
-            # The provider ended the session but its verified callback has not arrived.
-            state = "unknown"
+            # Read only. A provider's "signed" still requires a verified callback.
+            # The create command rechecks an unsigned result before replacing a session.
+            state = provider_state if provider_state in {"failed", "expired"} else "unknown"
         self.repository.atomic(lambda store: self._audit(
             store, context, "get_customer_signature", "signature_session", session.id if session else None,
             session.version if session else None, correlation_id, "succeeded"))
