@@ -2772,7 +2772,16 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.assertEqual(self.hub.dispatches, 1)
         self.assertEqual(len(self.bus()["full_check"]["requests"]), 1)
 
-    def _run_unbound_pr_case(self, mode, *, quick_only=False, no_diff=False):
+    def _run_unbound_pr_case(
+        self,
+        mode,
+        *,
+        quick_only=False,
+        no_diff=False,
+        approval_timing="before",
+        change_head=True,
+        capture=None,
+    ):
         t = FullCheckAfterApprovalTests()
         t.setUp()
         try:
@@ -2786,19 +2795,32 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                 t.hub.add_run("pull_request", dict.fromkeys(FULL, "success"))
             t.call("handoff", "Codex2", "for review", actor="Codex",
                    CANDIDATE_SHA=orig_sha, CANDIDATE_BRANCH=t.BRANCH)
-            t.approve()
+            if approval_timing == "before":
+                t.approve()
             new_sha = t.commit()
+            if capture is not None:
+                capture.update(orig_sha=orig_sha, new_sha=new_sha)
             counts = {"list": 0, "view": 0, "sync": 0}
+            approved = {"done": approval_timing == "before"}
+            quick_added = {"done": False}
             ready_calls = []
 
             def wrapped_gh(args, **kw):
                 if args[:2] == ["pr", "list"]:
                     counts["list"] += 1
-                    head = new_sha if (
+                    trigger = (
                         (mode == "first_list" and counts["list"] == 1)
                         or (mode == "first_sync" and counts["sync"] == 1)
-                    ) else orig_sha
+                    )
+                    if trigger and approval_timing == "mid_query" and not approved["done"]:
+                        t.approve()
+                        assert t.task()["reviewed_sha"] == orig_sha
+                        approved["done"] = True
+                    head = new_sha if (change_head and trigger) else orig_sha
                     t.hub.pr["headRefOid"] = head
+                    if approval_timing != "before" and not quick_only and head == new_sha and not quick_added["done"]:
+                        t.hub.quick_run()
+                        quick_added["done"] = True
                     return subprocess.CompletedProcess(
                         ["gh", *args], 0, json.dumps([dict(t.hub.pr, number=5)]), ""
                     )
@@ -2809,11 +2831,19 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                     return subprocess.CompletedProcess(["gh", *args], 0, "", "")
                 if args[:2] == ["pr", "view"]:
                     counts["view"] += 1
-                    head = new_sha if (
+                    trigger = (
                         (mode == "first_view" and counts["view"] == 1)
                         or (mode == "first_sync" and counts["sync"] == 1)
-                    ) else orig_sha
+                    )
+                    if trigger and approval_timing == "mid_query" and not approved["done"]:
+                        t.approve()
+                        assert t.task()["reviewed_sha"] == orig_sha
+                        approved["done"] = True
+                    head = new_sha if (change_head and trigger) else orig_sha
                     t.hub.pr["headRefOid"] = head
+                    if approval_timing != "before" and not quick_only and head == new_sha and not quick_added["done"]:
+                        t.hub.quick_run()
+                        quick_added["done"] = True
                 return t.hub.gh(args, **kw)
 
             with (
@@ -3118,6 +3148,219 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
                             )
                     finally:
                         t.doCleanups()
+
+    def test_mid_query_approval_with_head_change_on_bound_pr_invalidates_old_generation(self):
+        # 6 failing cases (quick_only in False/True x view offset 0/1/2)
+        # + 18 controls (pre_approved, unapproved, no_head_change).
+        for quick_only in (False, True):
+            for offset in (0, 1, 2):
+                for mode in ("mid_query", "pre_approved", "unapproved", "no_head_change"):
+                    with self.subTest(quick_only=quick_only, offset=offset, mode=mode):
+                        t = FullCheckAfterApprovalTests()
+                        t.setUp()
+                        try:
+                            orig_sha = t.sha
+                            if quick_only:
+                                t.hub.quick_run()
+                            else:
+                                t.hub.add_run("pull_request", dict.fromkeys(FULL, "success"))
+                            t.handoff()
+                            t.sync()
+                            if mode == "pre_approved":
+                                t.approve()
+                                self.assertEqual(t.task()["reviewed_sha"], orig_sha)
+                            new_sha = t.commit()
+                            n = t.hub.count("pr", "view")
+
+                            def gh(args, hub=t.hub, target=n + offset, m=mode, a=orig_sha, b=new_sha, **kw):
+                                if args[:2] == ["pr", "view"]:
+                                    if hub.count("pr", "view") == target:
+                                        if m in ("mid_query", "no_head_change"):
+                                            t.approve()
+                                            assert t.task()["reviewed_sha"] == a
+                                        if m in ("mid_query", "pre_approved", "unapproved"):
+                                            hub.pr["headRefOid"] = b
+                                            hub.quick_run()
+                                    else:
+                                        hub.pr["headRefOid"] = a
+                                return hub.gh(args, **kw)
+
+                            github_bus.run_gh.side_effect = gh
+                            t.sync()
+                            row = t.sync()
+                            result = (row["status"], bool(row.get("reviewed_sha")), t.hub.dispatches, t.hub.merges)
+                            if mode in ("mid_query", "pre_approved"):
+                                self.assertEqual(result, ("in_progress", False, 0, 0))
+                                for field in ("reviewed_sha", "candidate_sha", "full_check_status"):
+                                    self.assertNotIn(field, row)
+                                self.assertEqual(t.hub.pr["state"], "OPEN")
+                            elif mode == "unapproved":
+                                self.assertEqual(result, ("review", False, 0, 0))
+                                self.assertEqual(row["candidate_sha"], orig_sha)
+                            else:
+                                expected = ("integrating", True, 1, 0) if quick_only else ("acceptance", True, 0, 1)
+                                self.assertEqual(result, expected)
+                        finally:
+                            t.doCleanups()
+
+        # After invalidation and restoring A, re-handoff + fresh approval works normally.
+        with self.subTest(control="rehandoff_after_invalidation"):
+            t = FullCheckAfterApprovalTests()
+            t.setUp()
+            try:
+                orig_sha = t.sha
+                t.hub.quick_run()
+                t.handoff()
+                t.sync()
+                new_sha = t.commit()
+                n = t.hub.count("pr", "view")
+
+                def gh(args, **kw):
+                    if args[:2] == ["pr", "view"]:
+                        if t.hub.count("pr", "view") == n:
+                            t.approve()
+                            assert t.task()["reviewed_sha"] == orig_sha
+                            t.hub.pr["headRefOid"] = new_sha
+                            t.hub.quick_run()
+                        else:
+                            t.hub.pr["headRefOid"] = orig_sha
+                    return t.hub.gh(args, **kw)
+
+                github_bus.run_gh.side_effect = gh
+                t.sync()
+                self.assertEqual((t.task()["status"], t.hub.dispatches, t.hub.merges), ("in_progress", 0, 0))
+                github_bus.run_gh.side_effect = t.hub.gh
+                t.hub.pr["headRefOid"] = orig_sha
+                t.sync()
+                self.assertEqual((t.task()["status"], t.hub.dispatches, t.hub.merges), ("in_progress", 0, 0))
+                t.handoff()
+                t.sync()
+                t.approve()
+                t.sync()
+                self.assertEqual((t.task()["status"], t.hub.dispatches, t.hub.merges), ("integrating", 1, 0))
+            finally:
+                t.doCleanups()
+
+        # Untrusted observations during mid-query approval must not invalidate.
+        for override in (
+            {"headRefName": "other/branch", "headRefOid": "b" * 40},
+            {"state": "CLOSED", "headRefOid": "b" * 40},
+            {"isDraft": "true", "headRefOid": "b" * 40},
+            {"headRefOid": "not-a-sha"},
+        ):
+            with self.subTest(control="untrusted_mid_query", override=override):
+                t = FullCheckAfterApprovalTests()
+                t.setUp()
+                try:
+                    t.hub.quick_run()
+                    t.handoff()
+                    stale_review_task = t.task()
+                    t.approve()
+                    approved_task = t.task()
+                    obs = {
+                        "url": t.hub.pr["url"],
+                        "state": "OPEN",
+                        "isDraft": False,
+                        "headRefName": t.BRANCH,
+                        "headRefOid": t.sha,
+                        "statusCheckRollup": [],
+                        **override,
+                    }
+                    changed = github_bus.invalidate_approved_candidate_on_head_change(
+                        t.config, {"tasks": {}}, stale_review_task, 5, obs
+                    )
+                    self.assertFalse(changed)
+                    self.assertEqual(t.task(), approved_task)
+                finally:
+                    t.doCleanups()
+
+        # Stale review snapshot must not clobber a newer handoff generation (review or integrating).
+        for g2_approved in (False, True):
+            with self.subTest(control="stale_review_snapshot_g2", g2_approved=g2_approved):
+                t = FullCheckAfterApprovalTests()
+                t.setUp()
+                try:
+                    t.hub.quick_run()
+                    t.handoff()
+                    stale_review_task = t.task()
+                    t.approve()
+                    t.call("reopen", "new version", actor="Codex2", REVIEWED_SHA=t.sha)
+                    g2_sha = t.commit()
+                    t.sha = t.hub.pr["headRefOid"] = g2_sha
+                    t.hub.quick_run()
+                    t.handoff()
+                    if g2_approved:
+                        t.approve()
+                    expected_task = t.task()
+                    changed = github_bus.invalidate_approved_candidate_on_head_change(
+                        t.config,
+                        {"tasks": {}},
+                        stale_review_task,
+                        5,
+                        {
+                            "url": t.hub.pr["url"],
+                            "state": "OPEN",
+                            "isDraft": False,
+                            "headRefName": t.BRANCH,
+                            "headRefOid": "b" * 40,
+                        },
+                    )
+                    self.assertFalse(changed)
+                    self.assertEqual(t.task(), expected_task)
+                finally:
+                    t.doCleanups()
+
+    def test_mid_query_approval_with_head_change_on_unbound_pr_invalidates_old_generation(self):
+        # 6 failing cases (quick_only in False/True x first_list, first_view, first_list_no_diff)
+        # + 12 controls (unapproved head move, mid_query without head change).
+        cases = (("first_list", False), ("first_view", False), ("first_list", True))
+        for quick_only in (False, True):
+            for mode, no_diff in cases:
+                label = f"{mode}_no_diff" if no_diff else mode
+                with self.subTest(quick_only=quick_only, mode=label, case="mid_query_head_change"):
+                    first_task, second_task, dispatches, merges, ready_calls, bus = self._run_unbound_pr_case(
+                        mode,
+                        quick_only=quick_only,
+                        no_diff=no_diff,
+                        approval_timing="mid_query",
+                        change_head=True,
+                    )
+                    self.assertEqual(first_task["status"], "in_progress")
+                    self.assertEqual(second_task["status"], "in_progress")
+                    for field in ("reviewed_sha", "candidate_sha", "full_check_status"):
+                        self.assertNotIn(field, second_task)
+                    self.assertEqual((dispatches, merges, ready_calls), (0, 0, []))
+                    self.assertIsNone(bus.get("review_pr"))
+
+                with self.subTest(quick_only=quick_only, mode=label, case="control_unapproved"):
+                    captured = {}
+                    _, second_task, dispatches, merges, _, _ = self._run_unbound_pr_case(
+                        mode,
+                        quick_only=quick_only,
+                        no_diff=no_diff,
+                        approval_timing="none",
+                        change_head=True,
+                        capture=captured,
+                    )
+                    self.assertEqual(
+                        (second_task["status"], bool(second_task.get("reviewed_sha")), dispatches, merges),
+                        ("review", False, 0, 0),
+                    )
+                    self.assertEqual(second_task["candidate_sha"], captured["orig_sha"])
+
+                with self.subTest(quick_only=quick_only, mode=label, case="control_no_head_change"):
+                    _, second_task, dispatches, merges, _, _ = self._run_unbound_pr_case(
+                        mode,
+                        quick_only=quick_only,
+                        no_diff=no_diff,
+                        approval_timing="mid_query",
+                        change_head=False,
+                    )
+                    expected = ("integrating", True, 1, 0) if quick_only else ("acceptance", True, 0, 1)
+                    self.assertEqual(
+                        (second_task["status"], bool(second_task.get("reviewed_sha")), dispatches, merges),
+                        expected,
+                    )
 
     def test_the_switch_stops_requests_but_not_the_gate(self):
         self.config["github_bus"]["full_check"] = {"enabled": False}

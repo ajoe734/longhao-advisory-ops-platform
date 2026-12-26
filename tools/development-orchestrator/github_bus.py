@@ -1283,10 +1283,19 @@ def approved_candidate_still_current(
     full_check_statuses: set[str] | frozenset[str] | None = None,
 ) -> tuple[bool, str]:
     """Re-read the board to verify an approved candidate is still current."""
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    candidate_generation = str(task.get("candidate_generation") or "").strip()
+    candidate_branch = str(task.get("candidate_branch") or "").strip()
     if not (config.get("paths") or {}).get("status_file"):
+        if (
+            not candidate_sha
+            or task.get("status") != "integrating"
+            or str(task.get("reviewed_sha") or "").strip() != candidate_sha
+        ):
+            return False, f"Candidate {candidate_sha[:12]} is not an approved integrating candidate; stopping."
         return True, ""
-    candidate_sha = str(task.get("candidate_sha") or "")
-    candidate_generation = str(task.get("candidate_generation") or "")
+    if not candidate_sha:
+        return False, "Candidate SHA is missing; stopping."
     try:
         fresh_status = load_status(config)
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1300,9 +1309,10 @@ def approved_candidate_still_current(
     if (
         not isinstance(fresh_task, dict)
         or fresh_task.get("status") != "integrating"
-        or str(fresh_task.get("candidate_sha") or "") != candidate_sha
-        or str(fresh_task.get("reviewed_sha") or "") != candidate_sha
-        or str(fresh_task.get("candidate_generation") or "") != candidate_generation
+        or str(fresh_task.get("candidate_sha") or "").strip() != candidate_sha
+        or str(fresh_task.get("reviewed_sha") or "").strip() != candidate_sha
+        or str(fresh_task.get("candidate_generation") or "").strip() != candidate_generation
+        or str(fresh_task.get("candidate_branch") or "").strip() != candidate_branch
         or (
             ci_statuses is not None
             and (
@@ -1323,7 +1333,7 @@ _HEAD_INVALIDATION_SEQ = 0
 
 
 def trusted_new_candidate_head(task: dict[str, Any], observation: dict[str, Any]) -> str:
-    """Return the observed PR head SHA if it is a trustworthy replacement for an approved candidate."""
+    """Return the observed PR head SHA if it is a trustworthy same-branch head change."""
     candidate_sha = str(task.get("candidate_sha") or "").strip()
     head_sha = str(observation.get("headRefOid") or "").strip()
     branch = str(task.get("candidate_branch") or "").strip()
@@ -1332,7 +1342,6 @@ def trusted_new_candidate_head(task: dict[str, Any], observation: dict[str, Any]
     if (
         candidate_sha
         and head_sha != candidate_sha
-        and task.get("reviewed_sha") == candidate_sha
         and bool(re.fullmatch(r"[0-9a-f]{40}", head_sha))
         and obs_state in {"OPEN", "MERGED"}
         and bool(branch)
@@ -1415,7 +1424,7 @@ def reconcile_candidate_lifecycle(
                 # the new head as a handed-off candidate.
                 changed = True
                 continue
-            if trusted_new_candidate_head(task, observation):
+            if task.get("reviewed_sha") == candidate_sha and trusted_new_candidate_head(task, observation):
                 # The board already moved past that approved generation; do not record a
                 # stale mismatch against the superseded generation.
                 continue
