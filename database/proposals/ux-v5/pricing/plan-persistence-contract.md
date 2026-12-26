@@ -83,3 +83,20 @@
 3. 依 `(service_code, offer_version)` 取回方案，供 `QuoteAuthority` 使用。`service_plan_version` 已有唯一索引可查。
 4. 即時容量讀數與扣減。這裡只保存容量上限與核定依據，不保存已承接數，也不保留名額。
 5. 報價接受的銜接仍等 UX5-SUBSCRIPTION。
+
+## DEV-18 方案入口提案
+
+前述「沒有呼叫端」是 DEV-14 當時的限制。現在 `compose_pricing` 同時取得
+`plan_repository` 與 `plan_authority` 才註冊 `create_plan_router`。兩者只提供其一時拒絕組裝。
+授權端以當前登入者、方案 UUID 及操作回應 `allowed`，另提供核定依據與條件原件
+`content`、本人授權核決 `decision`、即時容量 `availability`。正式銷售的
+`QuoteAuthority.plan` 必須指向同租戶同方案儲存與容量來源。不得用另一份價目表替代。
+
+- `GET /api/v1/pricing/plans/{plan_id}` 回狀態版、條件版、摘要、條件、差異、歷程、承接狀態及 ETag。
+- `POST /api/v1/pricing/plans/{plan_id}/{operation}` 僅接受 `PLAN_OPERATIONS`。
+  create_service_plan、edit_service_plan、revise_service_plan 只傳 `terms_ref`，
+  submit_service_plan 傳空物件，decide_service_plan、suspend_service_plan、resume_service_plan
+  只傳 `evidence_id`，後三者另需主管權限。建立用 `If-Match: "0"`，後續用當前狀態版。
+  每次傳 Idempotency-Key。成功為 200，回狀態版、條件版、摘要、狀態及重播標頭。
+- 保留原訂售與履約區分。暫停不需要即時容量，不中止已成立契約。正式 RBAC、
+  方案條件編輯宿主、核決驗證與版本對照由平台整合，這裡不配置正式人員。

@@ -36,3 +36,33 @@
 3. 依 DEV-3 提案先驗正式 PG migration、租戶 RLS、CAS、鍵唯一性、audit／outbox 同交易、故障回滾和復原，再登錄及消費 `pricing.quote_changed`。目前 SQLite 僅留 pending，未投遞。
 4. 由 UC-04 在建立或連接原申辦的交易內，重新取得目前報價、核定文件、客戶同意與前約歸屬，按租戶、報價、條件版唯一消費。核對 `Subscriptions.create`、`_terms`、`guard_terms`，不得讓前端回填 accepted、金額或另開第二條申辦路徑。客簽、盡調、公司承接、款項、契約生效及權益仍各自把關。接回 S13.3 及 accepted_quote → effective_contract → earned_revenue → contribution 追蹤。
 5. 本增量未掛載、未改正式契約、資料表或外部專案。回退時移除隔離掛載與本轉接層，保留既有原件、報價歷史、鍵與待送事件。實際角色、授權帶、時效、服務容量、前約處置和對客內容均待核定。
+
+## DEV-18 定價增量提案
+
+以下補充原投影。共用 OpenAPI、事件、RBAC、註冊與 migration 尚待 steward 整合。
+
+- 內部 GET 增加即時 status、changes、delivery_requested、clarifications。
+  changes 列相對上版固定條件的差異欄位。退回後不接受原條件重新提交。
+  拒絕另列 customer_reason，null 表示未提供。reason 專供內部核決。
+  舊版或逾期的已驗證接受原件保留在澄清紀錄，回覆仍為拒絕，禁止將原件改綁新版。
+- POST `/api/v1/pricing/quotes/{quote_id}/send` 使用最新狀態版 If-Match、
+  Idempotency-Key 與單一 digest，由 contract_operator 和即時原案授權共同把關。
+  以現行 VerifiedPolicy 的版本、適用服務及有效期間重查。未核定只能內部試算。
+  200 delivery_requested 表示已記錄送出請求。M02 outbox 消費者以原版本及授權身份
+  呼叫 `delivery_request`，送前重驗方案、容量與預覽。只給 adapter 固定文件、收件者與
+  去重摘要。已登記嘗試後只可 lookup，未知時禁止另送。原始事件仍須由服務身分以
+  /receipts 查驗後登錄。未接上 LegendFlow 或啟用外部傳送。
+- 來源端需提供 `sale_rights(scope, terms)`，回傳當前 CRM 可聯絡決定及有效契約的服務代碼集合。
+  相同服務不能並行新增。跨業務同客戶同服務若已有拒絕，需有權威端明確解除的
+  `QuoteScope.cleared_refusals` 原件識別才可再提案，預設空集合。不得由 HTTP 指定。
+- UC-04 透過 `subscription_progress` 以租戶、客戶、原機會、報價 ID 及 digest
+  解析申辦，再用 `progress(tenant, application_id, customer=...)` 查詢。
+  已接受的 /acceptance 可增加 application_conditions 與 contract_impact。
+  內部 GET 顯示未成立條件，已撤回另列契約影響。未接線時保留既有接受查詢，
+  查無申辦標 application，資料不符或讀取失敗標 unknown。不可由回應創建契約、
+  帳款或權益。G9、G10、G15 分別待 SUBSCRIPTION、LEDGER、OPPORTUNITY 完成交付。
+- `quote-lifecycle.sql` 是新庫提案。既有庫須由 steward 在切換前擴充操作檢查及唯一索引，
+  建立 pricing_journal、RLS 和不可變更保護。journal 依租戶、資源、種類及版本追加，
+  保留原件與去重指紋。PG 同交易寫 core.audit_event 和 core.outbox，事件
+  pricing.assessment、pricing.clarification、pricing.delivery 僅含識別、版本與追蹤資訊。
+  發送請求沿用 pricing.quote_changed。未登錄正式事件或套用正式 migration。
