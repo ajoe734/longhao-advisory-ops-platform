@@ -243,3 +243,48 @@ python3 -m pytest -q --runxfail --tb=line -p no:cacheprovider $T
 中間回歸曾出現未配置的唯讀端 POST 改回 428、用途遮蔽多查 grant、
 接受查詢欄位及一般讀取契約影響欄位不符。已保留唯讀端 405 及原遮蔽查詢次數，
 契約影響只在接受查詢及撤回後顯示，完整回歸已覆蓋。未改母卡驗收結論。
+
+## DEV-18 首輪獨審退修與接回
+
+接回原卡 UX5-PRICING 的 W01–W05。沿用上節 G1 至 G16 矩陣與外部責任分工。
+Antigravity 退回 [PR #637](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/637)
+候選 `b4f408fc0987d65c780deb205e79ea2c969c1cde`。基線
+`11b71a98245df5eada29bdf0d4fb805ab79a22a2`。分支 `codex2/ux5-pricing-dev-18` 保留已發布歷史。
+Python 與 SQL 受測版 `bed61a88c4575dc511c49e1c961fb31667d11578`，其後僅新增四個 Node 案例及文件。
+前端最終受測版 `ff0771ef4a75c06ed7a1b097406ef282fe87bf46`。候選完整 SHA 以實際推送後
+Supervisor handoff 的 candidate_sha 及同版 PR head 核對。尚無合併或 operational_acceptance_sha，
+不得以此取代合併後的 ux_v5_acceptance_report。
+
+### 修復邊界與最小重現
+
+沿用上節環境，令 `T=tests/modules/pricing`、`F=$T/test_ux5_pricing_subflow_behavior.py`。
+先在退回版執行 `python -m pytest $F --runxfail -q --tb=line`，36 通過，3 失敗。
+將首批回歸放入退回版後，`python -m pytest -q $F -k 'review_ or assessment_can_be_saved or approved_quote_can_be_sent' --tb=line`
+退出 1，8 失敗，37 未選。原始現象按下表列出。後續擴充正式入口與負例，以下測試名稱均可用 pytest -k 定位。
+
+| Finding 與觸發條件 | 舊候選結果、實作依據 | 修正版證據與限制 |
+| --- | --- | --- |
+| F1 評估寫入及重播 | SQLite 已有 journal，audit 和 outbox 各 0。repository._Transaction 改用同一交易與雜湊鏈追加，依種類區分同資源同版，分別外鍵連向 history 或 journal | assessment_can_be_saved 確認兩者各 1、同 correlation_id。journal_outbox_failure 注入 outbox 錯誤，原件與稽核一起回滾。澄清額外產生的兩筆紀錄亦逐表驗證 |
+| F1 SERIALIZABLE 同鍵及不同鍵競爭 | 原 PricingJournal.append 在 INSERT 0 列直接拋 412。現拋共用 _StaleSnapshot，PostgresQuoteRepository.write 重新核權、重讀指紋及版本。SQL 提案增租戶、同租戶 actor 外鍵以及 kind、正版本、指紋檢查 | test_journal_race 三案及 test_journal_zero_rows_retries_visible_winner 使用正式 PG adapter，後者以 trigger 強制零列。此處只核對程式路徑，兩連線情境須 hosted。原有預期版本不符仍為 412 |
+| F2 G1 方案 HTTP | 非建立操作查無原件回 412、建立回 200，缺項 detail 遺失。http.create_plan_router 在保留鍵前檢查存在性，PlanBlocked 保留具體欄位。建立與 PG 收據同為 201 | review_plan_missing_and_get_body、review_plan_incomplete、review_plan_source_outage 驗證 404、GET 帶內容 422、201、追蹤 ID、缺項 409 與來源失敗 503。composition 額外保留 /pricing/plans，manual_router 三路均拒重複 |
+| F2 最新為草案時停售、恢復 | 原取 releases[-1] 將已核准版誤報 draft。HTTP 依已驗決定的 version_digest 取目標版，PlanRepository 回對應 number 與 digest | review_controls_target 依序建立、送核、核准、另開草稿、停售、恢復，控制回 suspended、effective，GET 保留 draft。正式容量權威及 PG 回放待接 |
+| F3 G5 用途遮蔽 | 草稿字串原回 403。assessment_service.DisclosurePolicy 限正版本、核定且生效的半開期間，受限案先遮蔽非本人，assessment_http 在提示前複驗身份 | review_unapproved_disclosure、gap_b_e01、restricted_policy_rechecks_issuer 驗草稿、未生效、過期、非承辦主管及授權漂移 404，僅本人有效政策有提示，撤權 403 不洩用途。正式設定預設關閉 |
+| F4 G8 撤回後收到舊同意 | 原同版無澄清、嚴格驗證器回 403；倒序搜尋會把撤回版當核准版。QuoteCommands._clarify 依時間序逐摘要核對首次核准，驗證後保留原件並回 409 | review_withdrawn_consent 兩案均記 v2，涵蓋 v3 撤回及再修訂重核。既有 expired、replaced、cannot_rebind 案核對報價不前進、稽核和事件各增一筆、不可移用 |
+| F5 G3、G16 權利與跨業務拒絕 | 錯型別原回 409，拒絕後仍可預覽。_gate 驗 bool、frozenset，QuoteScope 驗解除原件集合，preview 和 accepted_for_application 依實際製單者查其他拒絕 | review_invalid_rights 回 503。review_other_refusal 先核准兩筆，再由另一承辦人記拒絕，預覽 409、申辦不可用，解除指定原件後才放行 |
+| F5 G4、G6、G11 追蹤與查回 | 收 sent 後用原版 recover 曾拋 QUOTE_DELIVERY_UNAVAILABLE。delivery_request 依已提交預約版查原 digest，application 捕捉來源 ValueError，assessment_service.save 沿用請求追蹤 ID | approved_quote_can_be_sent 驗逾時、查回及版本前進後僅查原件。review_progress_value_error 顯示 unknown 與 verify_before_action。只用合成傳送端及申辦來源 |
+| F6、F7 畫面 | 保存版、重掛、換帳號與回應驗證 | [原工作頁證據](ux5-fixed-quote-workbench.md) 有逐案重現、修正、命令與本版 DOM |
+
+中間迭代曾有 SQLite 建表順序錯誤、舊斷言未計澄清事件、共用合成客戶已有拒絕、修訂 fixture
+重用了 offer_version。已更正建表、明列額外事件並確認報價歷程不變，改用獨立客戶和新方案版號。
+UI 衝突後驗證查詢及比較兩個操作，無提交入口。偽造欄位須顯示回應不符。
+
+### 最終驗證與未驗項
+
+- `python -m pytest -q --runxfail --tb=line -p no:cacheprovider $F` 退出 1，46 通過、3 失敗。
+  G9 申辦拒絕 accepted_quote (422)，G10 無契約仍開出應收 (201)，G15 原機會仍 open。
+  三案 strict xfail 原樣保留，依序等待 SUBSCRIPTION、LEDGER、OPPORTUNITY。
+- `python -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage -p no:cacheprovider --tb=line`
+  退出 0，1 通過、48 未選，僅核對清單。
+- 完整異動以 `git diff --name-only b4f408fc HEAD` 查閱。只修改定價前後端、測試與提案。
+  SQLite 為新建合成庫，未遷移舊測試檔。正式資料庫、共用 API/Event、對客傳送及簽驗、
+  申辦對照、獨審、同 SHA CI、合併和母卡驗收均另待核對。

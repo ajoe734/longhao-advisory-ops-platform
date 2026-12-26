@@ -302,3 +302,168 @@ git diff --check f057fb8a8a52718c4e8947019f12f8a698b13c82...HEAD
 </footer>
 </section>
 ```
+
+## DEV-18 首輪獨審退修（F6、F7）
+
+[PR #637](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/637) 的 Antigravity 退回版
+`b4f408fc0987d65c780deb205e79ea2c969c1cde`，基線及後端結果見
+[子流程退修證據](ux5-pricing-subflow-behavior.md)。下列正式元件以 Vite 建置，React 掛載於
+1440 × 900 JSDOM，僅替換網路與確認對話框。無瀏覽器排版、截圖、對客送出或真實登入驗收。
+
+| 觸發與原位置 | 舊版結果與本次處理 | 回歸證據 |
+| --- | --- | --- |
+| F6 `ValueAssessmentPanel.Request`、`assessmentHost.createAssessmentSave` | GET 已保存版 3 卻送 0。原 SaveTrial 重查卸載後失去鎖。選擇、鍵與送出狀態現留在 Request，讀回較新版才可再送。radio 共用唯一群組名稱，同步 ref 阻止連點 | `save uses the latest grant version` 驗證 POST 依次送 3、4，逾時重查同版後仍只有兩次送出 |
+| F6 授權和錯誤 | 唯讀授權仍有保存區，舊版錯誤一律列未知。缺 saved_version 時隱藏操作。403 清除數值，409 提示核對，412 提示比對新版，傳輸失敗保留未知 | `read-only grants`、`S13.2 distinguishes save rejection` 和已保存選擇的實際 request body |
+| F7 `ServicePlanWorkbench`、`ServicePlan.request` | 替換 fetcher 後舊成本仍顯示，同來源重掛可重送。按 fetcher 隔離 session，依 scope、方案、狀態版留首次命令鍵，先確認影響再鎖定。空白 scope 拒絕，忙碌用 ref 同步檢查 | `clears costs on fetcher change` 驗證重掛後無第二次 POST。取消確認不寫入。查詢故障保留上次摘要與時點且停用 ActionBar，拒絕時清空，StatePanel 顯示差異或恢復操作 |
+| F7 `api.planRequest` | 查無方案一律鎖定建立。現在只在有建立授權、版本 0 且讀取回 PLAN_NOT_FOUND 時保留建立。檢查回應 HTTP 狀態、ETag、digest、狀態值、重播標頭，保留錯誤碼及安全缺項 | `create survives GET 404`、`keeps the prior summary` 與三種 `cannot confirm a write`。寫入回應不合約時鎖定為未知 |
+| F7 `api.readQuote` | 原可接受偽造傳送旗標、契約影響與缺欄位的期間衝突。增加布林、列舉、日期、天數及衝突方向核對 | 三項 `reject forged quote field` 均顯示回應不符，禁止核准 |
+
+以本版新增案例套用舊元件，執行
+`node --test --test-name-pattern='latest grant|read-only grants|clears costs' tests/modules/pricing/ux5-{fixed-quote-workbench,assessment-http-host}.test.mjs`，
+退出 1，三項皆失敗。補正後受測版 `ff0771ef4a75c06ed7a1b097406ef282fe87bf46`，
+`PRICING_DOM=1 node --test tests/modules/pricing/*.test.mjs` 退出 0，104 通過，0 略過，0 失敗。
+在 apps/admin 執行 `node_modules/.bin/tsc -p tsconfig.app.json --tsBuildInfoFile /tmp/ux5pricing18r.tsbuildinfo` 退出 0。
+鍵只在當次工作階段記憶體留存，重新登入或整頁重載仍需由宿主查核原件與授權。
+
+### 本版合成 DOM 原始輸出
+
+S13.1
+
+```html
+<section class="workbench" aria-label="服務方案及容量版本" aria-busy="false">
+<h2>服務方案及容量版本</h2>
+<button type="button">查詢方案原件</button>
+<p>上次查詢 · 2026-12-26T22:49:48.030Z</p>
+<section class="panel">
+<h3>合成服務 · 第 1 版 · 可承接</h3>
+<dl>
+<dt>服務與頻率</dt>
+<dd>研究說明 · 每月</dd>
+<dt>固定價格</dt>
+<dd>1200 TWD</dd>
+<dt>承接上限</dt>
+<dd>4 戶 · capacity-v1</dd>
+<dt>生效期間</dt>
+<dd>2027-01-01 至 2028-01-01</dd>
+<dt>成本假設</dt>
+<dd>
+<p>100 TWD · cost-v1</p>
+</dd>
+</dl>
+<p>變更欄位 · 無</p>
+<ol>
+</ol>
+</section>
+<p>待核對原件 · 超載 · 狀態版 2</p>
+<footer class="work-actions">
+<button type="button">暫停新承接</button>
+</footer>
+</section>
+```
+
+S13.2
+
+```html
+<section class="panel" aria-label="內部價值評估" style="overflow-wrap: anywhere;">
+<h2>內部價值評估</h2>
+<p>政策版本 draft-v1 · 政策尚未核定，僅供內部試算</p>
+<p>資料來源：已驗證客戶來源 · 來源已驗證 · 商業評估</p>
+<p>來源時點：2026-12-01T00:00:00Z · 來源版本：source-v1</p>
+<p>客戶實際投資結果：未知。不可用投資池或模型績效代替。</p>
+<p role="status">預期貢獻差額（提案減原方案）：未知</p>
+<section class="panel" aria-label="原方案">
+<h3>原方案</h3>
+<dl>
+<dt>服務期間</dt>
+<dd>2027-01-01 至 2028-01-01（不含迄日）</dd>
+<dt>幣別</dt>
+<dd>TWD</dd>
+<dt>固定費</dt>
+<dd>100.000000 TWD</dd>
+<dt>留存機率</dt>
+<dd>0.9</dd>
+<dt>假設版本</dt>
+<dd>v1</dd>
+<dt>分攤依據</dt>
+<dd>headcount</dd>
+<dt>續約履約成本（svc）</dt>
+<dd>10.000000 TWD</dd>
+<dt>預期貢獻</dt>
+<dd>未知</dd>
+</dl>
+<p>資料完整度：未知</p>
+</section>
+<section class="panel" aria-label="提案">
+<h3>提案</h3>
+<dl>
+<dt>服務期間</dt>
+<dd>2027-01-01 至 2028-01-01（不含迄日）</dd>
+<dt>幣別</dt>
+<dd>TWD</dd>
+<dt>固定費</dt>
+<dd>100.000000 TWD</dd>
+<dt>留存機率</dt>
+<dd>0.9</dd>
+<dt>假設版本</dt>
+<dd>v1</dd>
+<dt>分攤依據</dt>
+<dd>headcount</dd>
+<dt>續約履約成本（svc）</dt>
+<dd>10.000000 TWD</dd>
+<dt>預期貢獻</dt>
+<dd>未知</dd>
+</dl>
+<p>資料完整度：未知</p>
+</section>
+</section>
+<section class="panel">
+<fieldset>
+<legend>保存本次假設與選擇</legend>
+<label>
+<input type="radio" checked="" name="_r_s_">僅試算</label>
+<label>
+<input type="radio" name="_r_s_">保留原方案</label>
+<label>
+<input type="radio" name="_r_s_">提案</label>
+<button type="button">保存試算</button>
+</fieldset>
+</section>
+<button type="button">重查評估原件</button>
+```
+
+S13.3
+
+```html
+<section class="workbench" aria-label="固定報價" aria-busy="false">
+<header>
+<h2>固定報價</h2>
+<p>報價編號 00000000-0000-4000-8000-000000000013</p>
+<p>工作來源 · 狀態版 4（ETag "4"） · 條件版 2</p>
+<p>拒絕、過期或撤回均不改原契約及權益。客戶接受後仍須由 UC-04 核對原申辦、簽約、承接及付款。</p>
+</header>
+<div class="worklist-controls">
+<button type="button">讀取最新報價</button>
+<label>歷史狀態版<input inputmode="numeric" aria-invalid="false" value="">
+</label>
+<button type="button">查閱歷史版</button>
+</div>
+<section class="panel" aria-label="內部報價紀錄">
+<h3>原報價紀錄</h3>
+<p>狀態版 4（ETag "4"） · 條件版 2</p>
+<p>條件摘要 <code>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</code>
+</p>
+<p>客戶已拒絕 · 有效期與現行政策須另行核對</p>
+<p>客戶已拒絕</p>
+<p>修訂欄位 · amount</p>
+<p>舊版同意待澄清 · 狀態版 2 · 原件 original-2，不可移用。</p>
+<p>客戶拒絕理由：暫無需求</p>
+<p>內部核決理由：核定說明</p>
+<p>回執順序：拒絕回執</p>
+</section>
+<div class="lookup">
+</div>
+<footer class="work-actions">
+<span>報價已結束或有衝突，請核對原件。</span>
+</footer>
+</section>
+```
