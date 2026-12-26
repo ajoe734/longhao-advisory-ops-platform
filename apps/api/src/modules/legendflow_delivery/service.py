@@ -796,9 +796,12 @@ class LegendflowDeliveryService:
 
     def _lookup(self, tenant: str, message_id: str, channel: str, key: str, known_reference: str | None,
                 *, sent_timeout: bool = False) -> SendOutcome:
-        self.send_journal.before_lookup(tenant, message_id, key)
+        journal_available = self.send_journal.before_lookup(tenant, message_id, key)
         result = self.channel_send.lookup(channel, key)
-        if (not isinstance(result, SendOutcome) or result.outcome not in {"accepted", "rejected", "timeout", "unknown"}
+        if not journal_available:
+            return SendOutcome("unknown", error_code="send_journal_unavailable")
+        if (not isinstance(result, SendOutcome) or result.outcome not in ("accepted", "rejected", "timeout", "unknown")
+                or (result.outcome == "accepted" and not known_reference and not result.provider_message_id)
                 or result.idempotency_key not in (None, key)
                 or result.error_code == "provider_send_timeout"  # reserved for local send evidence
                 or (result.provider_message_id and not known_reference and not result.idempotency_key

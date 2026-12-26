@@ -228,3 +228,81 @@ def test_claim_is_scoped_to_tenant_and_never_reset_by_reservation(prepared):
         assert not journal.claim(TENANT, message, key, 0)
     journal.reserve("another-tenant", original.id, key)
     assert journal.claim("another-tenant", original.id, key, 0)
+
+
+@pytest.mark.parametrize("attempted", [True, False])
+def test_upgrade_without_key_history(prepared, m09, attempted):
+    import sqlite3
+    from contextlib import closing
+
+    service, port, worker, before, backup = prepared
+    if attempted:
+        assert worker.run_once("legacy", TENANT).accepted == 1
+    # Recreate the pre-upgrade schema from the actual journal. Legacy producers
+    # never reserved unattempted jobs and never indexed the channel key.
+    with closing(sqlite3.connect(service.send_journal.path)) as db, db:
+        db.execute("DROP TABLE provider_guard")
+        db.execute("DELETE FROM dispatch WHERE generation=-1")
+    service.send_journal = SendJournal()
+    if attempted:
+        service.repository.replace_for_test(before)
+        dispatch(m09)
+        assert worker.run_once("rebuilt", TENANT).accepted == 1
+        port.send.assert_called_once()
+    else:
+        service.repository.replace_for_test(backup)
+        assert worker.run_once("old-queue", TENANT).unknown == 1
+        port.send.assert_not_called()
+    port.lookup.assert_called_once()
+
+
+@pytest.mark.parametrize("loss", ["reserved_snapshot", "both"])
+def test_recovery_with_rolled_back_journal_and_202(prepared, m09, monkeypatch, operator, loss):
+    service, port, worker, before, backup = prepared
+    path = service.send_journal.path
+    queued = path.read_bytes()
+    assert worker.run_once("original", TENANT).accepted == 1
+    monkeypatch.setenv("LONGHAO_DELIVERY_LOOKUP_ONLY", "1")
+    if loss == "both":
+        path.unlink()
+        service.repository.replace_for_test(before)
+    else:
+        path.write_bytes(queued)
+        service.repository.replace_for_test(backup)
+    service.send_journal = SendJournal()
+    if loss == "both":
+        dispatch(m09)
+    row, = service.repository.snapshot().deliveries.values()
+    original, = backup.deliveries.values()
+    assert (row.id != original.id) == (loss == "both")
+    assert row.provider_idempotency_key == original.provider_idempotency_key
+    port.lookup.return_value = SendOutcome("unknown")
+    result = service.reconcile_delivery(operator, row.id, {"reason_code": "verify"},
+                                        expected_version=row.version, idempotency_key="check-original")
+    assert result.status == 202 and result.data["state"] == "queued"
+    monkeypatch.delenv("LONGHAO_DELIVERY_LOOKUP_ONLY")
+    service.send_journal = SendJournal()
+    assert worker.run_once("restart", TENANT).unknown == 1
+    m09["clock"].advance(60)
+    port.lookup.return_value = SendOutcome("accepted", "ref", idempotency_key=row.provider_idempotency_key)
+    assert worker.run_once("verify", TENANT).accepted == 1
+    assert port.lookup.call_count == 3
+    port.send.assert_called_once()
+
+
+def test_missing_journal_at_operator_timeout_blocks_rebuild(prepared, m09, operator):
+    from modules.legendflow_delivery.domain import DependencyUnavailableError
+
+    service, port, worker, before, backup = prepared
+    row, = backup.deliveries.values()
+    service.send_journal.path.unlink()
+    port.lookup.side_effect = TimeoutError()
+    with pytest.raises(DependencyUnavailableError):
+        service.reconcile_delivery(operator, row.id, {"reason_code": "verify"},
+                                   expected_version=row.version, idempotency_key="check-original")
+    service.repository.replace_for_test(before)
+    dispatch(m09)
+    port.lookup.side_effect = None
+    assert worker.run_once("restart", TENANT).unknown == 1
+    assert port.lookup.call_count == 2
+    port.send.assert_not_called()

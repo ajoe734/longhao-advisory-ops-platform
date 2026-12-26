@@ -430,6 +430,13 @@ class SendJournal:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.path)) as db, db:
                 db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                # Pre-guard hashes cannot be inverted to recover the provider key.
+                # Persist quarantine across processes, including newly built IDs.
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_guard'").fetchone():
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('dispatch','accepted')").fetchone():
+                        db.execute("CREATE TABLE IF NOT EXISTS legacy_history (quarantined INTEGER)")
+                        db.execute("INSERT INTO legacy_history VALUES (1)")
                 db.execute("CREATE TABLE IF NOT EXISTS dispatch (identity TEXT PRIMARY KEY, generation INTEGER NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS accepted (identity TEXT PRIMARY KEY, reference_hash TEXT)")
                 db.execute("CREATE TABLE IF NOT EXISTS provider_guard "
@@ -445,28 +452,40 @@ class SendJournal:
         db.execute("INSERT INTO provider_guard VALUES (?, ?, 1) "
                    "ON CONFLICT(key_hash) DO UPDATE SET held=1", (provider, identity))
 
-    def before_lookup(self, tenant: str, message: str, key: str) -> None:
-        # Manual reconciliation and pending jobs can skip requires_lookup().
-        # Persist the hold before a provider timeout can interrupt the query.
-        if self.lookup_only:
+    def _restricted(self, db) -> bool:
+        return self.lookup_only or bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_history'"
+        ).fetchone())
+
+    def _generation(self, db, identity: str, provider: str) -> int | None:
+        row = db.execute("SELECT generation FROM dispatch WHERE identity=?", (identity,)).fetchone()
+        if self._restricted(db) or row is None:
+            self._hold(db, provider, identity)
+            return None
+        return row[0]
+
+    def before_lookup(self, tenant: str, message: str, key: str) -> bool:
+        # Pending jobs and manual queries bypass requires_lookup. Veto an
+        # unreserved key even if the subsequent provider query times out.
+        try:
             with self._transaction() as db:
-                self._hold(db, canonical_hash([tenant, key]), canonical_hash([tenant, message, key]))
+                self._generation(db, canonical_hash([tenant, message, key]), canonical_hash([tenant, key]))
+            return True
+        except DependencyUnavailableError:
+            return False
 
     def reserve(self, tenant: str, message: str, key: str) -> None:
         """Only the producer can record an unsent job. Never reset a previous claim."""
         identity = canonical_hash([tenant, message, key])
         with self._transaction() as db:
-            if self.lookup_only:
+            if self._restricted(db):
                 self._hold(db, canonical_hash([tenant, key]), identity)
                 return
             db.execute("INSERT INTO dispatch VALUES (?, -1) ON CONFLICT(identity) DO NOTHING", (identity,))
 
     def _eligible(self, db, identity: str, provider: str, generation: int) -> bool:
-        row = db.execute("SELECT generation FROM dispatch WHERE identity=?", (identity,)).fetchone()
-        if self.lookup_only or row is None:
-            self._hold(db, provider, identity)
-            return False
-        if row[0] >= generation or db.execute("SELECT 1 FROM accepted WHERE identity=?", (identity,)).fetchone():
+        previous = self._generation(db, identity, provider)
+        if previous is None or previous >= generation or db.execute("SELECT 1 FROM accepted WHERE identity=?", (identity,)).fetchone():
             return False
         # A restored publication can acquire a different local message ID.
         # Only the ID that claimed this tenant/key may retry after rejection.
@@ -487,7 +506,6 @@ class SendJournal:
         try:
             with self._transaction() as db:
                 # Eligibility and both claims must observe the same journal.
-                db.execute("BEGIN IMMEDIATE")
                 if not self._eligible(db, identity, provider, generation):
                     return False
                 db.execute("INSERT OR IGNORE INTO provider_guard VALUES (?, ?, 0)", (provider, identity))
@@ -510,8 +528,7 @@ class SendJournal:
     def agrees(self, tenant: str, message: str, key: str, result: SendOutcome) -> bool:
         identity, provider = canonical_hash([tenant, message, key]), canonical_hash([tenant, key])
         with self._transaction() as db:
-            if self.lookup_only or not db.execute("SELECT 1 FROM dispatch WHERE identity=?", (identity,)).fetchone():
-                self._hold(db, provider, identity)
+            self._generation(db, identity, provider)
             guard = db.execute("SELECT first_identity,held FROM provider_guard WHERE key_hash=?", (provider,)).fetchone()
             if guard and guard != (identity, 0):
                 if result.outcome != "accepted" or result.idempotency_key != key or not result.provider_message_id:
