@@ -1294,7 +1294,9 @@ def _proc_complete_drill(dsn, batch_dir):
 
 
 def _proc_replay_and_read(dsn, batch_dir, uid):
-    with _mounted(dsn, batch_dir) as (client, source, _repo):
+    with _mounted(dsn, batch_dir, seed=True) as (client, source, _repo):
+        before_axes = source.side_effect_counts()
+        assert all(value > 0 for value in before_axes.values())
         before_snap = source.side_effect_snapshot()
         orig_totals = synthetic_drill._totals
         calls = 0
@@ -1311,6 +1313,7 @@ def _proc_replay_and_read(dsn, batch_dir, uid):
             unavail = _send(client, uid, HANDLER, "run", version=4, key="p2-unavail-0001")
         after_snap = source.side_effect_snapshot()
         assert after_snap == before_snap
+        assert source.side_effect_counts() == before_axes
         return (
             os.getpid(),
             view.status_code,
@@ -1423,13 +1426,20 @@ def test_cross_process_damaged_batch_fails_integrity_and_tampered_file_refuses_c
 
     # Tampering the stored batch file in batch_dir fails with 412 BEFORE claiming recovery.drill_attempt.
     sound_file = batch_dir / f"{TENANT}_{sound.point_id}.json"
-    tampered = json.loads(sound_file.read_text(encoding="utf-8"))
-    tampered["expected"] = {}
-    sound_file.write_text(json.dumps(tampered), encoding="utf-8")
+    original = sound_file.read_bytes()
+    payload = json.loads(original)
+    sound_file.unlink()
     with _mounted(app_dsn, batch_dir) as (client2, _source2, repo2):
-        res = _send(client2, uid_tamper, HANDLER, "run", version=2, key="tmp-run-0001")
-        assert (res.status_code, res.json()["code"]) == (412, "DRILL_PLAN_CHANGED")
-        assert repo2.get_attempt(TENANT, uid_tamper, 1) is None
+        for change in (None, {"expected": {}}, {"synthetic": False}, {"tenant_id": str(OTHER_TENANT)},
+                       {"expected": {**payload["expected"], "record_counts": "999999"}}):
+            if change is not None:
+                sound_file.write_text(json.dumps({**payload, **change}), encoding="utf-8")
+            res = _send(client2, uid_tamper, HANDLER, "run", version=2, key="tmp-run-0001")
+            assert (res.status_code, res.json()["code"]) == (412, "DRILL_PLAN_CHANGED")
+            assert repo2.get_attempt(TENANT, uid_tamper, 1) is None
+        sound_file.write_bytes(original)
+        restored = _send(client2, uid_tamper, HANDLER, "run", version=2, key="tmp-run-0001")
+        assert (restored.status_code, restored.json()["status"]) == (200, "verifying")
 
 
 def test_tx_failure_at_each_write_and_commit_recovers_original_report_without_rerun(drill_pg):
@@ -1543,6 +1553,12 @@ def test_security_boundaries_plan_changes_and_fail_closed(drill_pg):
         digest = client.get(f"{BASE}/{uid}", headers=auth(HANDLER)).json()["attempts"][0]["digest"]
         assert _send(client, uid, SUPERVISOR, "approve", version=1, key="sec-app-0001", attempt=1, digest=digest).status_code == 200
 
+        for who, expected in ((OUTSIDER, 403), (SUPERVISOR, 403)):
+            assert _send(client, uid, who, "run", version=2, key="sec-deny-001").status_code == expected
+        assert client.get(f"{BASE}/{uid}").status_code == 401
+        assert _send(client, uid, HANDLER, "run", version=1, key="sec-stale-01").status_code == 412
+        assert repo.get_attempt(TENANT, uid, 1) is None
+
         # Reused idempotency key with different payload must not claim the attempt.
         conflict = _send(client, uid, HANDLER, "run", version=2, key="sec-req-0001")
         assert conflict.status_code == 409
@@ -1564,6 +1580,8 @@ def test_security_boundaries_plan_changes_and_fail_closed(drill_pg):
     # Cross-tenant actor cannot see TENANT's drill.
     with _mounted(app_dsn, batch_dir, tenant=OTHER_TENANT) as (other_client, _, _):
         assert other_client.get(f"{BASE}/{uid}", headers=auth(HANDLER)).status_code == 403
+        assert _send(other_client, uid, HANDLER, "run", version=2, key="sec-run-0001").status_code == 403
+        assert repo.get_attempt(TENANT, uid, 1) is None
 
     # Wrong role, privileged superuser role, and unreachable DSN all fail closed with 503.
     for bad_dsn in (wrong_dsn, admin.info.dsn, "postgresql://nobody@127.0.0.1:1/does-not-exist"):
@@ -1572,7 +1590,7 @@ def test_security_boundaries_plan_changes_and_fail_closed(drill_pg):
             assert (res.status_code, res.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")
 
     # RLS drift on drill_batch or drill_attempt fails closed with 503.
-    for drifted_table in ("recovery.drill_batch", "recovery.drill_attempt"):
+    for drifted_table in ("recovery.drill_batch", "recovery.drill_attempt", "recovery.drill_report"):
         admin.execute(f"ALTER TABLE {drifted_table} NO FORCE ROW LEVEL SECURITY")
         try:
             with _mounted(app_dsn, batch_dir) as (drifted_client, _, _):
@@ -1620,3 +1638,38 @@ def test_concurrent_competing_run_commands(drill_pg):
                 diff = list(pool.map(lambda pair: submit2(*pair), ((left, "race2-key-a1"), (right, "race2-key-b1"))))
             assert sorted(r.status_code for r in diff) == [200, 412]
             assert _counts(admin) == (6, 2, 2, 2, 6, 6, 6)
+
+
+def test_claim_and_report_transaction_failures_have_distinct_retry_boundaries(drill_pg):
+    _, dsn, _, admin, batch_dir = drill_pg
+    with _mounted(dsn, batch_dir, seed=True) as (client, source, repo):
+        uid = uuid4()
+        inventory = client.get(BASE, headers=auth(HANDLER))
+        assert inventory.status_code == 200
+        point = inventory.json()["points"][1]
+        assert _send(client, uid, HANDLER, "request", version=0, key="tx-req-1", point_id=point["point_id"]).status_code == 200
+        digest = client.get(f"{BASE}/{uid}", headers=auth(HANDLER)).json()["attempts"][0]["digest"]
+        assert _send(client, uid, SUPERVISOR, "approve", version=1, key="tx-app-1", attempt=1, digest=digest).status_code == 200
+        before = source.side_effect_snapshot()
+        with patch.object(synthetic_drill, "_totals", wraps=synthetic_drill._totals) as totals:
+            for table, runs in (("drill_attempt", 0), ("drill_report", 1)):
+                target = sql.Identifier("recovery", table)
+                admin.execute(sql.SQL(
+                    "CREATE CONSTRAINT TRIGGER fault AFTER INSERT ON {} DEFERRABLE INITIALLY DEFERRED "
+                    "FOR EACH ROW EXECUTE FUNCTION core.synthetic_fault()"
+                ).format(target))
+                try:
+                    res = _send(client, uid, HANDLER, "run", version=2, key="tx-run-1")
+                    assert (res.status_code, res.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")
+                    assert _counts(admin) == (2, 2, runs, 0, 2, 2, 2)
+                    assert totals.call_count == runs
+                finally:
+                    admin.execute(sql.SQL("DROP TRIGGER fault ON {}").format(target))
+            claimed = repo.get_attempt(TENANT, uid, 1)
+            assert claimed is not None and not claimed.outcome_known
+            for key in ("tx-run-1", "tx-run-2"):
+                res = _send(client, uid, HANDLER, "run", version=2, key=key)
+                assert (res.status_code, res.json()["code"]) == (409, "DRILL_REPORT_MISSING")
+            assert totals.call_count == 1
+            assert repo.get_attempt(TENANT, uid, 1) == claimed
+            assert source.side_effect_snapshot() == before

@@ -97,6 +97,12 @@ def _query(method):
 
 
 # Keep preflight, handler and post-replay authorization on the same connection.
+class _StoredDrills(RecoveryDrills):
+    execute = _command(RecoveryDrills.execute)
+    view = _query(RecoveryDrills.view)
+    list = _query(RecoveryDrills.list)
+
+
 class _StoredIncidents(SecurityIncidents):
     execute = _command(SecurityIncidents.execute)
     view = _query(SecurityIncidents.view)
@@ -286,6 +292,7 @@ def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld | None) -> 
             else:
                 bus = binding.persistent_bus
                 incidents, privacy_requests, vendors = _StoredIncidents, _StoredPrivacy, _StoredVendors
+            drills = _StoredDrills if binding.drill_bus is not None else RecoveryDrills
             services = RecoveryServices(
                 workbench=RecoveryWorkbench(runtime, RecoverySources(world)) if world is not None else None,
                 incidents=incidents(
@@ -304,7 +311,7 @@ def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld | None) -> 
                 ),
                 # The isolated drill store never handles other governance cases.
                 # Non-synthetic runtimes still have no authorized drill source.
-                drills=RecoveryDrills(
+                drills=drills(
                     binding.drill_bus if binding.drill_bus is not None else runtime.commands, ports.drill_source,
                     _access(ports.drill_access, points=ports.drill_source, targets=ports.drill_source,
                             run=ports.drill_source, report=ports.drill_source),

@@ -1,23 +1,18 @@
 """UC-21-G authoritative PostgreSQL repository for drill revisions, batches, attempts, and reports."""
 from __future__ import annotations
 
-import json
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import psycopg
-from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from longhao_platform.contracts import EventCatalog
-from longhao_platform.store import AUDIT_CLASSIFICATIONS, IDEMPOTENCY_PATTERN, Handler, command_fingerprint
+from longhao_platform.store import Handler
 from longhao_platform.types import (
-    AggregateRecord, Command, CommandResult, HandlerResult, PlatformError, Principal, utc_now,
+    Command, CommandResult, HandlerResult, PlatformError, Principal, utc_now,
 )
 
 from . import drill
@@ -35,26 +30,7 @@ from .drill_repository import (
     validate_batch_manifest,
     validate_recovery_point,
 )
-from .postgres_repository import PostgresConfig
-
-
-def _unavailable() -> PlatformError:
-    return PlatformError(503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE", retryable=True)
-
-
-def _digest(material: object) -> str:
-    data = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return sha256(data.encode()).hexdigest()
-
-
-def _insert(db: psycopg.Connection, table: str, **values: object) -> None:
-    statement = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
-        sql.Identifier(*table.split(".")),
-        sql.SQL(",").join(map(sql.Identifier, values)),
-        sql.SQL(",").join(sql.Placeholder() for _ in values),
-    )
-    if db.execute(statement, tuple(values.values())).rowcount != 1:
-        raise _unavailable()
+from .postgres_repository import PostgresConfig, PostgresRepository, _digest, _insert, _unavailable
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,13 +38,6 @@ class DrillPersistenceConfig:
     """Explicit isolated persistence configuration for UC-21-G synthetic recovery drills."""
     postgres: PostgresConfig
     batch_dir: Path
-
-
-@dataclass(frozen=True, slots=True)
-class _Session:
-    db: psycopg.Connection
-    actor: Principal
-    command: Command | None
 
 
 def _row_to_manifest(row: tuple) -> BatchManifest:
@@ -85,91 +54,28 @@ def _row_to_manifest(row: tuple) -> BatchManifest:
     return manifest
 
 
-class PostgresDrillRepository:
-    """Single authoritative PG repository implementing both CommandBus store and DrillAttemptStore."""
-
-    def __init__(self, catalog: EventCatalog, config: PostgresConfig) -> None:
-        if (type(config) is not PostgresConfig or not isinstance(config.dsn, str) or not config.dsn.strip()
-                or not callable(getattr(config.chain, "lock_prior_hash", None))):
-            raise PlatformError(500, "GOVERNANCE_PERSISTENCE_INVALID")
-        self.catalog = catalog
-        self.config = config
-        self._session = ContextVar[_Session | None]("drill_governance_session", default=None)
+class PostgresDrillRepository(PostgresRepository):
+    """One governance journal, extended with independent claims and reports."""
 
     @contextmanager
     def _connection(self, tenant: UUID, *, write: bool):
-        if not isinstance(tenant, UUID) or not tenant.int:
-            raise _unavailable()
-        try:
-            with psycopg.connect(self.config.dsn, connect_timeout=5) as db:
-                db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED" if write else
-                           "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY")
-                db.execute("SET LOCAL search_path = pg_catalog")
-                db.execute("SET LOCAL lock_timeout = '10s'")
-                if not db.execute("""
-                    SELECT NOT rolsuper AND NOT rolbypassrls AND pg_has_role(session_user,'longhao_m14','MEMBER')
-                    FROM pg_roles WHERE rolname=session_user
-                """).fetchone()[0]:
-                    raise _unavailable()
-                db.execute("SET LOCAL ROLE longhao_m14")
-                db.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
-                if not db.execute("""
-                    SELECT count(*) = 8 AND bool_and(relforcerowsecurity AND row_security_active(oid))
-                      AND (SELECT count(*) = 4 AND bool_and(
-                              polname='tenant_isolation' AND polcmd='*' AND polpermissive
-                              AND polroles=ARRAY['longhao_m14'::regrole]::oid[]
-                              AND pg_get_expr(polqual,polrelid)='(tenant_id = core.current_tenant_id())'
-                              AND pg_get_expr(polwithcheck,polrelid)='(tenant_id = core.current_tenant_id())')
-                           FROM pg_policy WHERE polrelid IN (
-                               'recovery.governance_revision'::regclass,
-                               'recovery.drill_batch'::regclass,
-                               'recovery.drill_attempt'::regclass,
-                               'recovery.drill_report'::regclass))
-                      AND (SELECT count(*) = 4 FROM pg_policy WHERE polrelid IN (
-                               'recovery.governance_revision'::regclass,
-                               'recovery.drill_batch'::regclass,
-                               'recovery.drill_attempt'::regclass,
-                               'recovery.drill_report'::regclass))
-                    FROM pg_class WHERE oid IN (
-                        'recovery.governance_revision'::regclass,
-                        'recovery.drill_batch'::regclass,
-                        'recovery.drill_attempt'::regclass,
-                        'recovery.drill_report'::regclass,
-                        'core.actor'::regclass,
-                        'core.idempotency_record'::regclass,
-                        'core.audit_event'::regclass,
-                        'core.outbox'::regclass)
-                """).fetchone()[0]:
-                    raise _unavailable()
-                try:
-                    yield db
-                finally:
-                    if db.info.transaction_status != psycopg.pq.TransactionStatus.INTRANS:
-                        raise _unavailable() from None
-        except (psycopg.Error, OSError, ValueError):
-            raise _unavailable() from None
-
-    @contextmanager
-    def scope(self, actor: Principal, command: Command | None = None):
-        if self._session.get() is not None:
-            raise _unavailable()
-        with self._connection(actor.tenant_id, write=command is not None) as db:
-            if command is not None:
-                for key in (("receipt", actor.actor_id, command.name, command.idempotency_key),
-                            ("case", command.aggregate_type, command.aggregate_id)):
-                    db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
-                               (json.dumps(["recovery", str(actor.tenant_id), *map(str, key)]),))
-            token = self._session.set(_Session(db, actor, command))
-            try:
-                yield
-            finally:
-                self._session.reset(token)
-
-    def _current(self, tenant: UUID) -> _Session:
-        current = self._session.get()
-        if current is None or current.actor.tenant_id != tenant:
-            raise _unavailable()
-        return current
+        # The shared repository checks the login, role, tenant and the five
+        # existing tables. Require exactly one tenant policy on each new table.
+        with super()._connection(tenant, write=write) as db:
+            if not db.execute("""
+                SELECT count(*) = 3 AND count(DISTINCT c.oid) = 3 AND bool_and(
+                    c.relforcerowsecurity AND row_security_active(c.oid)
+                    AND p.polname='tenant_isolation' AND p.polcmd='*' AND p.polpermissive
+                    AND p.polroles=ARRAY['longhao_m14'::regrole]::oid[]
+                    AND pg_get_expr(p.polqual, c.oid)='(tenant_id = core.current_tenant_id())'
+                    AND pg_get_expr(p.polwithcheck, c.oid)='(tenant_id = core.current_tenant_id())')
+                FROM pg_class c JOIN pg_policy p ON p.polrelid=c.oid
+                WHERE c.oid IN ('recovery.drill_batch'::regclass,
+                                'recovery.drill_attempt'::regclass,
+                                'recovery.drill_report'::regclass)
+            """).fetchone()[0]:
+                raise _unavailable()
+            yield db
 
     def actor_active(self, actor: Principal) -> bool:
         """Check authoritative core.actor status (human, enabled, not departed) on current session."""
@@ -186,40 +92,6 @@ class PostgresDrillRepository:
             LIMIT 1
         """, (actor.tenant_id, actor.actor_id)).fetchone()
         return row is not None
-
-    def aggregate(self, tenant_id: UUID, aggregate_type: str, aggregate_id: UUID) -> AggregateRecord | None:
-        key = (tenant_id, aggregate_type, aggregate_id)
-        row = self._current(tenant_id).db.execute("""
-            SELECT version, state FROM recovery.governance_revision
-            WHERE tenant_id=%s AND aggregate_type=%s AND aggregate_id=%s ORDER BY version DESC LIMIT 1
-        """, key).fetchone()
-        return AggregateRecord(*key, *row) if row else None
-
-    def cases(self, tenant_id: UUID, aggregate_type: str) -> tuple[UUID, ...]:
-        return tuple(row[0] for row in self._current(tenant_id).db.execute(
-            "SELECT DISTINCT aggregate_id FROM recovery.governance_revision WHERE tenant_id=%s AND aggregate_type=%s",
-            (tenant_id, aggregate_type)).fetchall())
-
-    def record_denial(self, command: Command, principal: Principal, code: str) -> None:
-        with self._connection(principal.tenant_id, write=True) as db:
-            self._audit(db, command, principal, "denied", "internal", (code,))
-
-    def _audit(self, db: psycopg.Connection, cmd: Command, actor: Principal, outcome: str,
-               classification: str, fields: tuple[str, ...]) -> UUID:
-        try:
-            prior = self.config.chain.lock_prior_hash(db, actor.tenant_id)
-        except Exception:
-            raise _unavailable() from None
-        audit_id = uuid4()
-        material = dict(tenant_id=str(actor.tenant_id), actor_id=str(actor.actor_id), action=cmd.name,
-                        resource_type=cmd.aggregate_type, resource_id=str(cmd.aggregate_id),
-                        correlation_id=str(cmd.correlation_id), outcome=outcome, classification=classification,
-                        occurred_at=utc_now().isoformat().replace("+00:00", "Z"), prior_hash=prior,
-                        redacted_changes={key: "changed" for key in fields})
-        checksum = _digest({**material, "event_id": str(audit_id)})
-        material["redacted_changes"] = Jsonb(material["redacted_changes"])
-        _insert(db, "core.audit_event", **material, id=audit_id, event_hash=checksum)
-        return audit_id
 
     def _outbox(self, db: psycopg.Connection, cmd: Command, tenant: UUID, producer: str,
                 result: HandlerResult, version: int) -> UUID:
@@ -243,55 +115,11 @@ class PostgresDrillRepository:
         return event_id
 
     def execute(self, command: Command, principal: Principal, *, producer: str, handler: Handler) -> CommandResult:
-        tenant = principal.tenant_id
-        session = self._current(tenant)
-        if (command.name != drill.COMMAND or command.aggregate_type != drill.AGGREGATE
-                or session.command != command or session.actor.actor_id != principal.actor_id
-                or producer != "M14" or principal.actor_type != "human" or principal.enabled is not True):
+        if command.name != drill.COMMAND or command.aggregate_type != drill.AGGREGATE:
             raise PlatformError(403, "GOVERNANCE_ACCESS_DENIED")
         if not self.actor_active(principal):
             raise PlatformError(403, "DRILL_ACCESS_DENIED")
-        if type(command.expected_version) is not int or command.expected_version < 0:
-            raise PlatformError(422, "INVALID_EXPECTED_VERSION")
-        if not isinstance(command.idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key):
-            raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
-        db = session.db
-        fingerprint = command_fingerprint(command)
-        uid, kind = command.aggregate_id, command.aggregate_type
-        version = command.expected_version + 1
-        prior = db.execute("""
-            SELECT r.request_sha256, r.response_status, r.redacted_response, r.completed_at,
-                   g.aggregate_type, g.aggregate_id, g.version, g.response, g.event_id
-            FROM core.idempotency_record r LEFT JOIN recovery.governance_revision g
-              ON (g.tenant_id, g.receipt_id) = (r.tenant_id, r.id)
-            WHERE r.tenant_id=%s AND r.actor_id=%s AND r.operation=%s AND r.idempotency_key=%s
-        """, (tenant, principal.actor_id, command.name, command.idempotency_key)).fetchone()
-        if prior:
-            saved_hash, status, locator, completed, saved_kind, saved_id, saved_version, response, event_id = prior
-            if saved_hash != fingerprint:
-                raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
-            if (status != 200 or completed is None or (saved_kind, saved_id, saved_version) != (kind, uid, version)
-                    or locator != {"aggregate_id": str(uid), "version": version, "event_id": str(event_id)}):
-                raise _unavailable()
-            return CommandResult(uid, version, response, (event_id,), True)
-
-        row = self.aggregate(tenant, kind, uid)
-        if (row.version if row else 0) != command.expected_version:
-            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
-        result = handler(row.state if row else None, command, principal)
-        if not isinstance(result, HandlerResult) or result.classification not in AUDIT_CLASSIFICATIONS:
-            raise PlatformError(500, "INVALID_HANDLER_RESULT")
-        audit_id = self._audit(db, command, principal, "success", result.classification, result.changed_fields)
-        event_id = self._outbox(db, command, tenant, producer, result, version)
-        receipt_id = uuid4()
-        _insert(db, "core.idempotency_record", tenant_id=tenant, id=receipt_id, actor_id=principal.actor_id,
-                operation=command.name, idempotency_key=command.idempotency_key, request_sha256=fingerprint,
-                response_status=200, completed_at=utc_now(), expires_at="infinity",
-                redacted_response=Jsonb({"aggregate_id": str(uid), "version": version, "event_id": str(event_id)}))
-        _insert(db, "recovery.governance_revision", tenant_id=tenant, aggregate_id=uid, aggregate_type=kind,
-                version=version, state=Jsonb(result.state), response=Jsonb(result.response), receipt_id=receipt_id,
-                audit_id=audit_id, event_id=event_id)
-        return CommandResult(uid, version, result.response, (event_id,))
+        return super().execute(command, principal, producer=producer, handler=handler)
 
     # ---- DrillAttemptStore (independent short transactions) ---------------
 

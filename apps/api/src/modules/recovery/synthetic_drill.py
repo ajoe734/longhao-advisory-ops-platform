@@ -219,7 +219,7 @@ def side_effect_deltas(before: dict[str, AxisSnapshot], after: dict[str, AxisSna
         record_delta = abs(a.action_records - b.action_records)
         keys = b.state_fingerprints.keys() | a.state_fingerprints.keys()
         mutation_delta = sum(1 for key in keys if b.state_fingerprints.get(key) != a.state_fingerprints.get(key))
-        deltas[axis] = call_delta + record_delta + mutation_delta
+        deltas[axis] = call_delta + max(record_delta, mutation_delta)
     return deltas
 
 
