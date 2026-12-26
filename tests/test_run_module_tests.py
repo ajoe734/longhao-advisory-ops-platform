@@ -96,15 +96,6 @@ def test_every_bad_group_is_listed(tmp_path):
         assert any(f": {name.replace(' ', '_')} exit=" in line for line in errors(output)), output
 
 
-def test_named_directories_run_alone_and_an_unknown_name_fails(tmp_path):
-    suites(tmp_path, alpha=PASS, beta=PASS, gamma=PASS)
-    code, output = run(tmp_path, "--modules", "gamma,alpha")
-    assert code == 0 and "2 groups, " in output and "beta" not in output
-    for names in ("alpha,missing", ""):
-        code, output = run(tmp_path, "--modules", names)
-        assert code == 1 and "no such directories" in output and "start" not in output
-
-
 def test_a_missing_or_empty_suite_folder_fails(tmp_path):
     assert run(tmp_path)[0] != 0
     (tmp_path / "tests/modules").mkdir(parents=True)

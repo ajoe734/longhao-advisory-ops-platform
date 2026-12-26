@@ -29,6 +29,10 @@ Never call `done` directly. Never use branch-only, a merged commit message, or a
 | Decides | whether the candidate is worth reviewing | whether it may merge |
 | Board fields | `quick_check_status` | `full_check_status`, `full_check_run_url` |
 
+Until `ci.yml` has a `quick-checks` job, a pull request run is itself the full check and
+`quick_check_status` stays `not_run`. Hand off after scoped local verification then; do not
+wait for that run.
+
 `ci_status` is the merge gate. It is `success` only when every job in the
 `full_checks` list of `config/ci-check-policy.json` completed with `success` in one
 workflow run of the candidate SHA. A job that is missing, SKIPPED, NEUTRAL, CANCELLED

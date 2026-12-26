@@ -14,6 +14,9 @@ commit may merge. It runs once for each approved SHA, for pushes to `main`, and 
 `workflow_dispatch`. The supervisor's GitHub bus starts it after approval, records the result and
 merges; workers never force-push or merge their own PRs.
 
+The quick check arrives in a second change, once the running dispatcher includes this gate. Until
+then every pull request run of `ci.yml` is the full check, and the bus uses its result.
+
 `config/ci-check-policy.json` names the jobs of both checks, and a test compares it with `ci.yml`.
 The running dispatcher uses the list of its own release. Adding a full-check job therefore needs no
 special step. Removing or renaming one leaves the old name missing, so the bus refuses that PR and a
