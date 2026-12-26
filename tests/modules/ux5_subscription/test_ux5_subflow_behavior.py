@@ -2936,13 +2936,19 @@ def test_uc04_d_e03_overlap_gap_or_new_price_is_blocked_and_the_corrected_renewa
     paid = harness.pay_contract(active["customer_id"], app_b, contract_b, total="1500.00", service_ids=(renewed.id,))
     after = harness.call("member-a", "GET", f"{SUB_APPS}/{app_b}").body
     assert after["entitlement"] == before["entitlement"] and after["payment"] == before["payment"]
+    assert after["fixed_total"] == before["fixed_total"] == {"amount": "1200.00", "currency": "TWD"}
 
-    _advance_clock(monkeypatch, harness, renewed.starts_at + timedelta(seconds=1))
+    _advance_clock(monkeypatch, harness, renewed.starts_at)
     harness.world.tick()
     rows = {row.contract_service_id: row for row in harness.m02_state().entitlements.values() if row.contract_id == contract_b}
     assert rows[original.id].status == "expired" and rows[renewed.id].status == "active"
     assert rows[renewed.id].payment_condition_ref == paid["payment_id"]
-    assert harness.call("member-a", "GET", f"{SUB_APPS}/{app_b}").body["entitlement"]["active_ids"] == [rows[renewed.id].id]
+    for persona in ("member-a", "contract-operator"):
+        current = harness.call(persona, "GET", f"{SUB_APPS}/{app_b}").body
+        assert current["entitlement"]["active_ids"] == [rows[renewed.id].id]
+        assert current["payment"] == {"state": "confirmed", "id": paid["payment_id"]}
+        assert current["fixed_total"] == {"amount": "1500.00", "currency": "TWD"}
+        assert current["waiting_on"] is None
 
 
 def test_uc04_d_e03_unpaid_renewal_is_not_activated_by_the_original_payment(harness, monkeypatch):
@@ -2961,6 +2967,12 @@ def test_uc04_d_e03_unpaid_renewal_is_not_activated_by_the_original_payment(harn
     rows = {row.contract_service_id: row.status for row in harness.m02_state().entitlements.values() if row.contract_id == contract_id}
     assert rows.pop(original.id) == "expired"
     assert set(rows.values()).isdisjoint({"active"})
+    progress = harness.call("contract-operator", "GET", f"{SUB_APPS}/{active['application_id']}").body
+    assert progress["payment"] == {"state": "pending", "id": None}
+    assert progress["waiting_on"] == "payment"
+    assert progress["legendflow"]["receipt"] is None
+    queue = harness.call("contract-operator", "GET", SUB_APPS + "?view=external").body
+    assert [(item["application_id"], item["waiting_on"]) for item in queue["items"]] == [(active["application_id"], "payment")]
 
 # PR 592 review of f8351572. All commands below go through the mounted HTTP handlers.
 def _monthly_review(h):
