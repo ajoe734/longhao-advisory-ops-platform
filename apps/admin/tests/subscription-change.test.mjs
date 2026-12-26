@@ -1128,6 +1128,40 @@ test("S04.3 a stale progress response cannot clear the refund after termination"
   assert.deepEqual(ui.posts, []);
 });
 
+for (const [name, incomplete] of [
+  ["missing field", undefined],
+  ["confirmation without a time", { state: "confirmed", id: uuid(30), confirmed_at: null }],
+  ["invalid reference", { state: "submitted", id: "unknown", confirmed_at: null }],
+  ["conflicting evidence", { state: "failed", id: uuid(30), confirmed_at: at }],
+]) {
+  test("S04.1 and S04.3 recover the original refund after " + name, async t => {
+    let refund = incomplete;
+    const routes = { ["GET " + progressUrl]: () => Response.json({
+      ...progress, ...active, contract_state: "terminated", termination_effective_at: at, refund,
+      entitlement: { state: "revoked", active_ids: [] }, legendflow: { state: "stopped", receipt: null },
+    }) };
+    const overview = openCase(t, { routes });
+    const detail = openContract(t, { value: { state: "terminated", terminated_at: at, allowed_actions: [] }, routes });
+    for (const ui of [overview, detail]) {
+      await until(() => ui.document.querySelector('[aria-label="終止與退款時間線"]')
+        && (ui !== detail || ui.button("重新查詢退款")?.disabled === false), "termination timeline");
+      const timeline = ui.document.querySelector('[aria-label="終止與退款時間線"]');
+      assert.match(timeline.textContent, /終止已生效.*退款狀態目前無法確認/);
+      assert.equal(timeline.querySelector("a"), null);
+    }
+    refund = { state: "confirmed", id: uuid(30), confirmed_at: "2026-12-22T06:00:00Z" };
+    overview.button("重新查詢").click();
+    detail.button("重新查詢退款").click();
+    for (const ui of [overview, detail]) {
+      await ui.waitFor("已確認退回");
+      const timeline = ui.document.querySelector('[aria-label="終止與退款時間線"]');
+      assert.match(timeline.textContent, /12月21日.*終止已生效.*已確認退回.*12月22日/);
+      assert.equal(timeline.querySelector("a").getAttribute("href"), "#/finance/refunds/" + uuid(30));
+      assert.deepEqual(ui.posts, []);
+    }
+  });
+}
+
 test("S04.3 refund rejection and failure stay separate from pending and confirmed cash", async t => {
   for (const [state, label] of [["rejected", "不予退款"], ["failed", "退款失敗"]]) {
     const ui = openContract(t, {
