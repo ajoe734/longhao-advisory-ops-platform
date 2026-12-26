@@ -16,9 +16,11 @@ from __future__ import annotations
 from dataclasses import fields
 from typing import Any
 
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
+from .customer_data import M01CustomerData
 from .domain import ActorContext
 from .http import create_fastapi_router
 from .ports import (
@@ -26,6 +28,7 @@ from .ports import (
     FakeEvidenceStore,
     FakeGateDirectory,
     FakePaymentDirectory,
+    FakeRegistrationItems,
     FakeSignatureProvider,
     FakeWebhookVerifier,
 )
@@ -75,16 +78,22 @@ def register(runtime: Any) -> None:
     applications = FakeApplicationSource()
     gates = FakeGateDirectory()
     payments = FakePaymentDirectory()
+    world = world_for(runtime)
+    if world is None:
+        customer_data = FakeRegistrationItems()
+    else:
+        customer_data = M01CustomerData(
+            lambda: world.service("M01", "service"), str(PERSONAS_BY_KEY["entitlement-service"].id), is_fake=True)
     evidence = FakeEvidenceStore()
     webhook = FakeWebhookVerifier()
     service = ContractsEntitlementsService(
         repository, applications, gates.kyc_port(), gates.suitability_port(), gates.clearance_port(),
-        payments, FakeSignatureProvider(), evidence, environment=env, service_capabilities=runtime.service_capabilities,
+        payments, FakeSignatureProvider(), evidence, customer_data, environment=env, service_capabilities=runtime.service_capabilities,
     )
     router = create_fastapi_router(service, webhook, _context_resolver(runtime))
 
-    world = world_for(runtime)
     if world is not None:
+        payments.not_required.add((world.tenant_id, "payment-not-required-v1"))
         from modules.member_portfolio.http import create_router as create_member_portfolio_router
         from modules.member_portfolio.ports import MemberPortfolioBindingReader
         from modules.member_portfolio.service import MemberPortfolioService
@@ -108,8 +117,16 @@ def register(runtime: Any) -> None:
             member_portfolio_binding=MemberPortfolioBindingReader(member_portfolios.lookup_binding),
             member_portfolio_inputs=member_inputs,
         )
-        from workers.tasks.contracts_entitlements.tasks import EntitlementRecheckWorker
+        from workers.tasks.contracts_entitlements.tasks import (
+            CompanyReturnWorker, DueStartWorker, DueTerminationWorker, EntitlementRecheckWorker,
+        )
 
+        due_termination = DueTerminationWorker(repository, service)
+        world.add_worker("M02.due_termination", due_termination.run_once)
         recheck = EntitlementRecheckWorker(repository, service)
         world.add_worker("M02.entitlement_recheck", lambda: recheck.run_once("dev-world"))
+        company_return = CompanyReturnWorker(repository, customer_data, clock=lambda: service._clock())
+        world.add_worker("M02.company_return", lambda: company_return.run_once("dev-world"))
+        due_start = DueStartWorker(repository, service)
+        world.add_worker("M02.due_start", due_start.run_once)
     runtime.include_router(router)

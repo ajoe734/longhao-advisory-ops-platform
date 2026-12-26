@@ -1,5 +1,7 @@
 # UX5-SUBSCRIPTION-DEV-5 申辦綁定與開通同步 PostgreSQL 儲存驗證證據
 
+> **現行版本請看 [§6](#6-查詢排程升級補登與重送)**（母卡 `UX5-SUBSCRIPTION`，2026-12-25）。§1 至 §5 是 DEV-5 當時（#431）的紀錄，摘要、案例數與四表敘述都以當時版本為準。
+
 本報告記錄 [UX5-SUBSCRIPTION](../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 之獨立開發子卡 `UX5-SUBSCRIPTION-DEV-5` 的交付內容、實跑命令、結果與剩餘邊界。本案**只驗證 PostgreSQL 儲存結構提案與約束行為**，不宣稱現行 `Subscriptions` 服務已能重啟復原，亦不代行母卡之外部驗收。
 
 ## 1. 交付範圍與版本
@@ -101,3 +103,92 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEB
 - **跨客戶請求觸發器**：另一客戶以新鍵、新收據指向既有交接的申辦，得 `23514`，且收據一併回滾。把 SQL 臨時副本中的客戶核對改為 `IF false` 後，此案例以 `DID NOT RAISE CheckViolation` 失敗，證明它確實覆蓋該檢查。
 - **未驗範圍**：兩個 `409` 回覆碼是契約對 repository 的要求，本卡沒有 repository 可跑；由母卡 `UX5-SUBSCRIPTION` 實作時以服務層案例驗證。
 - **提交身分**：`25df62d1` 的 git 作者因共用設定顯示為 Claude2，實際由 Claude 提交，歷史不改寫；本次起以 Claude 身分提交。
+
+## 6. 查詢排程、升級、補登與重送
+
+DEV-5 合併後，`Subscriptions` 增加了查詢排程、升級、補登與人員重送，提案沒有跟上。本節補齊這些狀態。SQL 仍是提案，沒有修改正式 migration，服務也仍使用記憶體。
+
+### 6.1 版本與檔案
+
+- **分支**：`claude/ux5-subscription`。基準為合併 `origin/dev@a52606bf` 後的 `d9f058cf`。
+- **環境**：Linux、Python 3.12.3、pytest 9.2.0、psycopg 3.3.9、`pgserver` 隨附 PostgreSQL 16.2。私有 Unix socket 暫存叢集，無 TCP、無 Docker。
+- **檔案 SHA-256**：
+
+| 檔案 | SHA-256 |
+|---|---|
+| [subscription-persistence.sql](../../database/proposals/ux-v5/subscriptions/subscription-persistence.sql) | `6e3e406c6f7e3b178e6b1dc5db3b02279c24da753e815193e766c1ffbe141c50` |
+| [subscription-persistence-contract.md](../../database/proposals/ux-v5/subscriptions/subscription-persistence-contract.md) | `e60205144f72907775a63ff935805229e78cc55cd43ea2658e01d1bcd13b270a` |
+| [test_ux5_subscription_persistence.py](test_ux5_subscription_persistence.py) | `75830bfe393b7b3edd7eab259607437f3640d8a78afc08bbf6e815728cf490b3` |
+
+### 6.2 命令與結果
+
+**以下都是本機實跑，不是 CI 結果。** `ci.yml` 不執行 `tests/diagnostics/`，請 Claude2 在同一 SHA 獨立重跑第 1 條命令，確認 22 通過、0 失敗、0 略過。
+
+```bash
+VENV_PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
+PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 \
+  "$VENV_PY" -m pytest -v -rs -p no:cacheprovider --tb=short \
+  tests/diagnostics/test_ux5_subscription_persistence.py
+```
+
+| 步驟 | 退出碼 | 結果 |
+|---|---:|---|
+| 合併後、修改前，原 12 案 | 0 | 12 passed |
+| 新測試配舊 SQL | 1 | 16 failed、6 passed。失敗原因是舊提案沒有新欄位與重送表 |
+| 新測試配新 SQL | 0 | 22 passed、0 failed、0 skipped（39.80s） |
+| `validate_docs.py`、`validate_contracts.py`、`validate_sql.py` | 0 | 通過 |
+
+`test_sql_syntax_rls_grants_and_pricing_proposal_compatibility` 在另一個資料庫依序套用 `0001..0010`、`pricing/quote-lifecycle.sql` 與本提案，八張表並存，沒有名稱衝突。
+
+### 6.3 逐項對照
+
+| 要求 | 儲存方式 | 案例 |
+|---|---|---|
+| 重新連線後排程與升級狀態不變 | `next_check_at` 必填，只有到期查詢或重送可往後移；`escalation_required_at` 寫入後不可改 | `test_lookup_schedule_and_escalation_survive_reconnect_and_cannot_be_rewritten`：未到期查詢、到期升級、來源中斷各存一次，每次都以新連線讀回並與服務狀態逐欄相等 |
+| 同一重送並行時只成立一筆 | 收據唯一鍵；同一份未執行證據唯一；插入時鎖住同步列 | `test_concurrent_resend_is_recorded_and_sent_once`（同鍵、異鍵同證據兩種）、`test_resend_waits_for_a_receipt_being_saved_and_is_then_refused` |
+| 補登不可改寫 | `backfilled_at` 只能隨回執寫入，終態不可更新 | `test_backfilled_receipt_is_kept_apart_from_one_returned_by_the_submission`、`test_retry_that_finds_the_receipt_is_stored_as_backfill_without_resend_evidence` |
+| 重送證據不可改寫 | 新表 `contract.subscription_activation_retry` 只能新增，每次重送一列 | `test_resend_history_survives_reconnect_and_cannot_be_rewritten`：一般角色與管理者的更新、刪除都遭拒，第二次重送後第一次證據仍在 |
+| 沒有證據、契約或權益已失效時不得重送 | 插入觸發器核對 | `test_resend_requires_evidence_an_open_activation_and_services_in_force` |
+| 跨租戶讀寫遭拒 | 新表啟用並強制 RLS | `test_cross_tenant_schedule_and_resend_access_is_denied`，以及既有跨租戶案例（已納入新表） |
+| 交易中斷不留部分資料 | 單一交易；延遲觸發器拒絕沒有重排查詢的重送 | `test_interrupted_resend_leaves_no_partial_state_and_the_key_can_retry`：提交時遭拒與連線中斷兩種，收據、重送列、同步列都維持原狀，原鍵可重試 |
+
+- **預期狀態的來源**：排程、補登與重送案例直接執行現行 `Subscriptions.sync_active()`、`_confirm()` 與 `retry_activation()`，再把結果存入資料庫比對。只固定了 M01/M02 的讀取（契約與有效權益）、稽核寫入與時鐘；LegendFlow 使用既有合成來源。
+- **既有 12 案**：斷言沒有放寬。同步列的 `INSERT` 補上兩個必填時間；提案資料表數由 4 改 5，並存物件數由 7 改 8。
+- **取代的舊約束**：`unknown` 必須已送出的 `CHECK` 已移除，因為先查到不符回執時從未送出；待查索引改依 `next_check_at` 排序。
+
+### 6.4 變異測試
+
+在臨時副本逐一移除 21 道新增防線，再執行新增案例。每一道移除後都至少有一個案例失敗。首輪有 6 道存活：其中「升級須同時更動下次查詢時間」與 `CHECK (escalation_required_at < next_check_at)` 重複，已刪除這項條件，只留 `CHECK`；其餘補上案例後都能攔下。
+
+### 6.5 與前次差異表的不同
+
+前次建議把 `retried_at`、`not_executed_ref` 加在同步列上。現行服務允許多次重送，加在同步列會覆蓋前一次證據，因此改為每次一列的重送表，同時作為防重紀錄。對外的 `retried_at` 取最近一筆 `resent`。
+
+### 6.6 未驗與待定
+
+- 服務尚未接上資料庫，本節不證明服務重啟後可復原。
+- 資料庫無法分辨「已送出、事後查回」卻漏填 `backfilled_at` 的情形，由 repository 負責。
+- 同一申辦的每份未執行證據須有不同編號，正式 LegendFlow 是否提供仍待外部契約確認（TBD）。
+- 查詢間隔、升級處理期限、收據與證據保存期限均為 TBD。
+- 原案改版與重簽（G4）已於第 7 節處理。
+
+## 7. 原案改版
+
+公司退回後，會員可在同一申辦改選方案或模型。`customer.application` 只保留目前條件，因此新增 `contract.subscription_revision` 保存每次改版，並以檢視 `contract.subscription_terms` 讀取所有版本。第 6 節的檔案雜湊屬當時版本，本節為目前版本。
+
+| 檔案 | SHA-256 |
+|---|---|
+| `subscription-persistence.sql` | `68ec7dd2043f07de7b6857a4952cc589447a1af2f2eca5fdbde2e13dcb3d203d` |
+| `subscription-persistence-contract.md` | `a3199762c35bbed0d00a5de62d675cf06e0a3a41fa2aa41edfadc81aa4b44e7b` |
+| `test_ux5_subscription_persistence.py` | `61328d529b00e5ab8656b3f78ecd7afc15819813b4e3a152b2a49fc45b64a3bf` |
+
+命令與 6.2 相同。本機 PostgreSQL 16.2 實跑：退出碼 0，23 passed、0 failed、0 skipped。**這不是 CI 結果**，`ci.yml` 不執行本檔，請 Claude2 在同一 SHA 重跑。
+
+新增案例 `test_revised_terms_keep_every_version_and_only_the_latest_is_sent` 驗證：
+
+- 重新連線後讀回兩版條件、兩份交接，以及第一版當時的服務內容。
+- 已重新簽署、版本跳號、前版內容不符、模型數與服務數不符、缺少交接，以及跨租戶寫入都遭拒。
+- 改版列不可更新或刪除，一般角色與管理者都一樣。
+- 開通同步只接受目前版本的模型，送前一版遭拒。
+
+既有案例只更動資料表數量（5 改 6、並存 8 改 9）。同一申辦可有多份交接，因此移除交接表以申辦唯一的限制；同一交接仍只屬於一件申辦。
