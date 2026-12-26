@@ -534,7 +534,7 @@ class LegendflowDeliveryService:
         if not self._has_role(context, {"service_agent", "delivery_operator"}):
             self._authorize_staff(context, {"sales", "delivery_supervisor"})
             if self.history_authority is None:
-                raise ForbiddenError("delivery history grant required")
+                raise ForbiddenError("actor is not authorized for this operation")
             if customer_id is not None:
                 customer_id = require_uuid(customer_id, "customer_id")
             grant = self.history_authority.resolve(context, customer_id)

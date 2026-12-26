@@ -227,7 +227,9 @@ export class FetchM09Api {
     const generation = ++this.readGeneration;
     this.listed.clear();
     const query = new URLSearchParams({ limit: "50" });
-    if (publication) query.set("publication_id", publication);
+    // The two-argument host uses the published list contract and filters locally.
+    // The scoped host supplies a customer filter (null for all authorized customers).
+    if (customer !== undefined && publication) query.set("publication_id", publication);
     if (customer) query.set("customer_id", customer);
     const items: Delivery[] = [];
     let asOf: string | undefined;
