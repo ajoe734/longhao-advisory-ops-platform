@@ -811,16 +811,29 @@ audit_cursor = [{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/p
 op('M14','get','/audit/workspace','get_audit_workspace',None,'AuditWorkspace','檢視本人稽核計畫或被指派的缺失',f'{audit_roles},{audit_owner}',etag=False,extra_params=audit_cursor)
 op('M14','post','/audit/plans','create_audit_plan','AuditPlanRequest','AuditPlanDetail','建立年度／專案計畫並提出精確資料範圍',audit_roles,status=201,event=audit_event)
 op('M14','get','/audit/plans/{plan_id}','get_audit_plan',None,'AuditPlanDetail','查詢授權計畫、樣本、底稿、缺失與董事會報告',audit_roles)
-op('M14','post','/audit/plans/{plan_id}/approval','approve_audit_plan','AuditReason','AuditPlanDetail','指定的異人內稽核定精確資料範圍',audit_roles,cas=True,event=audit_event)
+op('M14','patch','/audit/plans/{plan_id}','revise_audit_plan','AuditPlanRequest','AuditPlanDetail','主查修正尚未核定的計畫草案並保留退回歷程',audit_roles,cas=True,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/approval','approve_audit_plan','AuditPlanApprovalRequest','AuditPlanDetail','指定的異人內稽核定精確資料範圍或退回修正',audit_roles,cas=True,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/amendments','amend_audit_plan','AuditPlanAmendmentRequest','AuditPlanDetail','依已核定或執行中計畫另立關聯變更／緊急版本並揭露資源影響',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/population','get_audit_plan_population',None,'AuditPopulationBasis','檢視計畫的完整母體證明、鎖定樣本依據與最初缺口歷程',audit_roles)
+op('M14','post','/audit/plans/{plan_id}/population-gaps','record_audit_population_gap','AuditPopulationGapRequest','AuditPlanDetail','由來源驗證母體缺口並留存不可變要求補足紀錄',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/access-requests','request_audit_access','AuditAccessRequestCreate','AuditPlanDetail','計畫主查申請限目的及範圍之受限證據調閱權限',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/access-requests','list_audit_access_requests',None,'AuditAccessRequestList','查閱受限證據調閱申請與核定歷程',f'{audit_roles},compliance_supervisor')
+op('M14','post','/audit/plans/{plan_id}/access-requests/{request_id}/decision','decide_audit_access','AuditAccessRequestDecision','AuditAccessRequestList','具權限且非申請人之主管核定或駁回限目的調閱申請','compliance_supervisor',cas=True,event=audit_event)
 op('M14','get','/audit/plans/{plan_id}/source-events','list_audit_plan_source_events',None,'AuditScopedSourceList','在核准主體及期間內找可抽樣的原始稽核事件',audit_roles,etag=False,extra_params=audit_cursor)
 op('M14','post','/audit/plans/{plan_id}/samples','sample_audit_evidence','AuditSamplingRequest','AuditPlanDetail','選樣並保存原始事件快照與實際工時',audit_roles,cas=True,status=201,event=audit_event)
 op('M14','get','/audit/plans/{plan_id}/samples/{sample_id}/evidence','read_audit_sample_evidence',None,'AuditSourceSnapshot','唯讀查閱核准範圍內的精確版本證據',audit_roles,etag=False)
 op('M14','post','/audit/plans/{plan_id}/evidence-pack','seal_audit_evidence_pack','AuditReason','AuditPlanDetail','封存證據索引、工時與查核範圍',audit_roles,cas=True,event=audit_event)
-op('M14','post','/audit/plans/{plan_id}/workpapers','create_audit_workpaper','AuditWorkpaperRequest','AuditPlanDetail','新增底稿並連到計畫中已選取的證據',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/workpapers','create_audit_workpaper','AuditWorkpaperRequest','AuditPlanDetail','新增底稿並連到計畫中已選取的證據或原證據缺失',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses','list_audit_workpaper_responses',None,'AuditWorkpaperResponses','查詢底稿上的責任單位補充說明',f'{audit_roles},{audit_owner}')
+op('M14','post','/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses','respond_audit_workpaper','AuditWorkpaperResponseRequest','AuditWorkpaperResponseReceipt','責任單位針對底稿缺口新增補充說明或明示原紀錄不存在',audit_owner,cas=True,status=201,event=audit_event)
 op('M14','post','/audit/plans/{plan_id}/findings','create_audit_finding','AuditFindingRequest','AuditPlanDetail','指派有期限的分級缺失並連結底稿',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/recurrence','create_audit_recurrence_finding','AuditFindingRequest','AuditPlanDetail','針對已結案缺失另立關聯再發缺失並保留原結案依據',audit_roles,cas=True,status=201,event=audit_event)
 op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/remediation','submit_audit_remediation','AuditRemediationRequest','AuditFindingReceipt','責任單位提交或補正其缺失證據',audit_owner,cas=True,event=audit_event)
 op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/review','review_audit_finding','AuditFindingReview','AuditPlanDetail','由指定獨立內稽依精確證據退修或結案',audit_roles,cas=True,event=audit_event)
-op('M14','post','/audit/plans/{plan_id}/reports','issue_audit_report','AuditReason','AuditPlanDetail','留存可回溯範圍、樣本、底稿、缺失及工時的董事會報告',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/findings/{finding_id}/extensions','list_audit_finding_extensions',None,'AuditFindingExtensions','查詢缺失展延申請與核定歷程',f'{audit_roles},{audit_owner}')
+op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/extensions','request_audit_finding_extension','AuditFindingExtensionRequest','AuditFindingExtensionReceipt','責任單位申請缺失改善展延並保留原期限及逾期事實',audit_owner,cas=True,status=201,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/extensions/{extension_id}/decision','decide_audit_finding_extension','AuditFindingExtensionDecision','AuditFindingExtensionReceipt','指定獨立內稽核定或駁回缺失改善展延',audit_roles,cas=True,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/reports','issue_audit_report','AuditReason','AuditPlanDetail','留存可回溯範圍、樣本、底稿、缺失、指標及工時的董事會報告',audit_roles,cas=True,status=201,event=audit_event)
 
 def audit_text(length):
     return {**string(maxlen=length), 'minLength':1}
@@ -832,13 +845,41 @@ audit_finding_status = enum('open','submitted','returned','closed')
 audit_severity = enum('low','medium','high','critical')
 audit_unit = enum('finance','customer_service')
 audit_plan_kind = enum('annual','project')
-audit_resource_type = enum('invoice','payment','settlement_import','reconciliation_item','revenue_run','refund','accounting_export','control_exception','evidence_export')
+audit_outcomes = enum('denied','failed','success')
+audit_resource_type = enum(
+    'invoice','payment','settlement_import','reconciliation_item','revenue_run','refund',
+    'accounting_export','control_exception','evidence_export',
+    'research_report','publication_batch','member_portfolio','customer_profile',
+    'subscription_contract','aml_case','access_role','compliance_rule',
+)
 add('AuditPlanScope',{'aggregate_type':audit_resource_type,'aggregate_id':U})
-add('AuditPlanRequest',{'kind':audit_plan_kind,'title':audit_text(160),'objective':audit_text(2000),'period_start':D,'period_end':D,
-    'scopes':{**arr(ref('AuditPlanScope'),1,30),'uniqueItems':True},'reviewer_id':U})
+audit_plan_req_required = ['kind','title','objective','period_start','period_end','scopes','reviewer_id']
+audit_plan_req_props = {'kind':audit_plan_kind,'title':audit_text(160),'objective':audit_text(2000),'period_start':D,'period_end':D,
+    'scopes':{**arr(ref('AuditPlanScope'),1,30),'uniqueItems':True},'reviewer_id':U,
+    'supersedes_plan_id':U,'resource_impact':audit_text(2000)}
+add('AuditPlanRequest',audit_plan_req_props,audit_plan_req_required)
+add('AuditPlanAmendmentRequest',{**{k:v for k,v in audit_plan_req_props.items() if k != 'supersedes_plan_id'}},['resource_impact'])
 add('AuditReason',{'note':audit_text(2000)})
+add('AuditPlanApprovalRequest',{'note':audit_text(2000),'decision':enum('approve','return')},['note'])
+add('AuditPlanReturnEntry',{'id':U,'actor_id':U,'at':T,'scope_sha256':SHA,'note':audit_text(2000)})
+add('AuditPopulationGapRequest',{'note':audit_text(2000)})
+add('AuditPopulationGapEntry',{'id':U,'at':T,'actor_id':U,'code':audit_text(80),
+    'missing_outcomes':arr(audit_outcomes,0,3),
+    'outcome_counts':{'type':'object','additionalProperties':{'type':'integer','minimum':0}},
+    'source_version':nullable(audit_text(160)),'note':audit_text(2000),'sha256':SHA})
+add('AuditPopulationBasis',{'plan_id':U,'version':POS,'state':audit_workflow,'policy_status':enum('TBD'),
+    'population':nullable({'type':'object','additionalProperties':True}),
+    'sample_lock':nullable({'type':'object','additionalProperties':True}),
+    'population_gaps':audit_entries('AuditPopulationGapEntry')})
+add('AuditAccessRequestCreate',{'purpose':enum('internal_audit'),'scope':enum('restricted_aml'),'reason':audit_text(2000)})
+add('AuditAccessRequestDecision',{'decision':enum('approve','reject'),'note':audit_text(2000)})
+add('AuditAccessRequestDecisionEntry',{'decision':enum('approve','reject'),'note':audit_text(2000),'actor_id':U,'at':T,'request_sha256':SHA})
+add('AuditAccessRequestEntry',{'id':U,'applicant_id':U,'at':T,'purpose':enum('internal_audit'),'scope':enum('restricted_aml'),
+    'reason':audit_text(2000),'state':enum('pending','approve','reject'),'sha256':SHA,
+    'decision':nullable(ref('AuditAccessRequestDecisionEntry'))})
+add('AuditAccessRequestList',{'plan_id':U,'version':POS,'access_requests':audit_entries('AuditAccessRequestEntry')})
 add('AuditScopedSource',{'id':U,**S['AuditPlanScope']['properties'],'occurred_at':T,'action':audit_text(160),
-    'outcome':enum('success','denied','failed'),'classification':enum('internal')})
+    'outcome':enum('success','denied','failed'),'classification':enum('internal','aml_restricted')})
 add('AuditScopedSourceList',{'items':arr(ref('AuditScopedSource'),0,200),'next_cursor':nullable(string(maxlen=1024))})
 add('AuditSourceSnapshot',{**S['AuditScopedSource']['properties'],'actor_id':nullable(U),'correlation_id':U,
     'evidence_asset_ids':arr(U,0,50),'before_sha256':nullable(SHA),'after_sha256':nullable(SHA),
@@ -848,35 +889,81 @@ add('AuditSamplingRequest',{'source_event_id':U,'selection_reason':audit_text(10
 add('AuditSample',{'id':U,'source':ref('AuditScopedSource'),'source_sha256':SHA,'captured_by':U,'captured_at':T,
     'selection_reason':audit_text(1000),'collection_minutes':{'type':'integer','minimum':1,'maximum':1440}})
 add('AuditPlanApproval',{'actor_id':U,'at':T,'scope_sha256':SHA,'note':audit_text(2000)})
+add('AuditMissingEvidenceItem',{'kind':audit_text(160),'status':enum('not_found','incomplete','unavailable'),'note':audit_text(2000)},['kind','status'])
+audit_workpaper_req_required = ['title','procedure','conclusion','sample_ids']
 add('AuditWorkpaperRequest',{'title':audit_text(160),'procedure':audit_text(2000),'conclusion':audit_text(2000),
-    'sample_ids':{**arr(U,1,30),'uniqueItems':True}})
-add('AuditWorkpaper',{'id':U,**S['AuditWorkpaperRequest']['properties'],'created_by':U,'created_at':T})
+    'sample_ids':{**arr(U,0,30),'uniqueItems':True},'control_precedence_verified':B,'limitations':audit_text(2000),
+    'missing_evidence':arr(ref('AuditMissingEvidenceItem'),1,30)},audit_workpaper_req_required)
+add('AuditWorkpaper',{'id':U,**S['AuditWorkpaperRequest']['properties'],'created_by':U,'created_at':T},
+    ['id',*audit_workpaper_req_required,'created_by','created_at'])
+audit_evidence_statuses = enum('supplemental_explanation','original_not_found')
+add('AuditWorkpaperResponseRequest',{'explanation':audit_text(2000),'evidence_status':audit_evidence_statuses},['explanation'])
+add('AuditWorkpaperResponseEntry',{'id':U,'actor_id':U,'responsible_unit':audit_unit,'at':T,
+    'explanation':audit_text(2000),'evidence_status':audit_evidence_statuses,'workpaper_sha256':SHA,'sha256':SHA})
+add('AuditWorkpaperResponses',{'plan_id':U,'version':POS,'workpaper_id':U,'plan_state':audit_workflow,
+    'responses':audit_entries('AuditWorkpaperResponseEntry')})
+add('AuditWorkpaperResponseReceipt',{'workpaper_responses':ref('AuditWorkpaperResponses')})
+audit_finding_req_required = ['title','description','severity','due_on','workpaper_id','responsible_unit','owner_id']
 add('AuditFindingRequest',{'title':audit_text(160),'description':audit_text(2000),'severity':audit_severity,'due_on':D,
-    'workpaper_id':U,'responsible_unit':audit_unit,'owner_id':U})
-add('AuditRemediationRequest',{'summary':audit_text(2000),'evidence_text':audit_text(4000)})
-add('AuditRemediationSubmission',{'id':U,**S['AuditRemediationRequest']['properties'],'actor_id':U,'at':T,'sha256':SHA})
-add('AuditFindingReview',{'decision':enum('return','close'),'submission_sha256':SHA,'note':audit_text(2000)})
-add('AuditFindingDecision',{**S['AuditFindingReview']['properties'],'actor_id':U,'at':T})
+    'workpaper_id':U,'responsible_unit':audit_unit,'owner_id':U,'related_finding_id':U},audit_finding_req_required)
+audit_rem_props = {'summary':audit_text(2000),'evidence_text':audit_text(4000),'root_cause':audit_text(2000),
+    'corrective_actions':arr(audit_text(500),1,30),'evidence_asset_ids':arr(U,0,50),
+    'control_period_start':D,'control_period_end':D}
+add('AuditRemediationRequest',audit_rem_props,['summary','evidence_text'])
+add('AuditRemediationSubmission',{'id':U,**audit_rem_props,'actor_id':U,'at':T,'sha256':SHA},
+    ['id','summary','evidence_text','actor_id','at','sha256'])
+audit_review_props = {'decision':enum('return','close'),'submission_sha256':SHA,'note':audit_text(2000),
+    'unmet_conditions':arr(audit_text(500),1,30),'recheck_sample_ids':arr(U,0,30)}
+add('AuditFindingReview',audit_review_props,['decision','submission_sha256','note'])
+add('AuditFindingDecision',{**audit_review_props,'actor_id':U,'at':T},
+    ['decision','submission_sha256','note','actor_id','at'])
+audit_ext_deadlines = {'due_on':D,'effective_due_on':D,'original_overdue':B,'effective_overdue':B}
+add('AuditFindingExtensionRequest',{'reason':audit_text(2000),'interim_controls':audit_text(2000),
+    'residual_risk':audit_text(2000),'requested_due_on':D})
+add('AuditFindingExtensionDecision',{'decision':enum('approve','reject'),'note':audit_text(2000)})
+add('AuditFindingExtensionDecisionEntry',{'decision':enum('approve','reject'),'note':audit_text(2000),
+    'actor_id':U,'at':T,'request_sha256':SHA,**audit_ext_deadlines})
+add('AuditFindingExtensionEntry',{'id':U,'actor_id':U,'at':T,**audit_ext_deadlines,
+    'reason':audit_text(2000),'interim_controls':audit_text(2000),'residual_risk':audit_text(2000),
+    'requested_due_on':D,'sha256':SHA,'decision':nullable(ref('AuditFindingExtensionDecisionEntry'))})
+add('AuditFindingExtensions',{'plan_id':U,'version':POS,'finding_id':U,'state':audit_finding_status,
+    **audit_ext_deadlines,'pending_id':nullable(U),'extensions':audit_entries('AuditFindingExtensionEntry'),
+    'policy_status':enum('TBD')})
+add('AuditFindingExtensionReceipt',{'extension':ref('AuditFindingExtensions')})
+finding_vis_required = ['id','title','description','severity','due_on','responsible_unit','owner_id','state','submissions','reviews']
 finding_visibility = {'id':U,'title':audit_text(160),'description':audit_text(2000),'severity':audit_severity,
     'due_on':D,'responsible_unit':audit_unit,'owner_id':U,'state':audit_finding_status,
-    'submissions':audit_entries('AuditRemediationSubmission'),'reviews':audit_entries('AuditFindingDecision')}
-add('AuditPlanFinding',{**finding_visibility,'workpaper_id':U,'created_at':T,'created_by':U})
-add('AuditAssignedFinding',{'plan_id':U,'version':POS,**finding_visibility})
+    'submissions':audit_entries('AuditRemediationSubmission'),'reviews':audit_entries('AuditFindingDecision'),
+    'related_finding_id':U,'effective_due_on':D,'original_overdue':B,'effective_overdue':B,
+    'extensions':audit_entries('AuditFindingExtensionEntry')}
+add('AuditPlanFinding',{**finding_visibility,'workpaper_id':U,'created_at':T,'created_by':U},
+    [*finding_vis_required,'workpaper_id','created_at','created_by'])
+add('AuditAssignedFinding',{'plan_id':U,'version':POS,**finding_visibility},
+    ['plan_id','version',*finding_vis_required])
 add('AuditFindingReceipt',{'finding':ref('AuditAssignedFinding')})
 add('AuditEvidencePack',{'sha256':SHA,'scope_sha256':SHA,'sample_ids':arr(U,1,500),'ready_at':T,'prepared_by':U,
     'collection_minutes':audit_nonnegative,'elapsed_seconds':audit_nonnegative,'note':audit_text(2000)})
+audit_rate = nullable({'type':'string','pattern':r'^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$','description':'比例十進位字串（0–1），禁止 binary float。'})
+audit_report_required = ['id','issued_at','issued_by','audience','scope_sha256','evidence_pack_sha256','report_sha256',
+    'sample_ids','workpaper_ids','finding_ids','collection_minutes','elapsed_seconds','note']
 add('AuditBoardReport',{'id':U,'issued_at':T,'issued_by':U,'audience':enum('board'),'scope_sha256':SHA,
     'evidence_pack_sha256':SHA,'report_sha256':SHA,'sample_ids':arr(U,1,500),'workpaper_ids':arr(U,1,500),
-    'finding_ids':arr(U,0,500),'collection_minutes':audit_nonnegative,'elapsed_seconds':audit_nonnegative,'note':audit_text(2000)})
+    'finding_ids':arr(U,0,500),'collection_minutes':audit_nonnegative,'elapsed_seconds':audit_nonnegative,'note':audit_text(2000),
+    'overdue_count':audit_nonnegative,'extended_count':audit_nonnegative,'on_time_closed_count':audit_nonnegative,
+    'on_time_rate':audit_rate,'recurrence_count':audit_nonnegative,'recurrence_rate':audit_rate,
+    'residual_high_risk_count':audit_nonnegative,'policy_status':enum('TBD')},audit_report_required)
 add('AuditPlanSummary',{'id':U,'version':POS,'title':audit_text(160),'kind':audit_plan_kind,'state':audit_workflow,'lead_id':U,'reviewer_id':U})
 add('AuditDirectoryActor',{'id':U,'label':audit_text(100),'responsible_unit':nullable(audit_unit)})
 add('AuditWorkspace',{'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
     'reviewers':arr(ref('AuditDirectoryActor'),0,50),'owners':arr(ref('AuditDirectoryActor'),0,50),
     'next_cursor':nullable(string(maxlen=1024))})
+audit_detail_required = [*audit_plan_req_required,'state','lead_id','scope_sha256','approval','samples','workpapers','findings','evidence_pack','report','policy_status']
 resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_workflow,'lead_id':U,'scope_sha256':SHA,
     'approval':nullable(ref('AuditPlanApproval')),'samples':audit_entries('AuditSample'),'workpapers':audit_entries('AuditWorkpaper'),
     'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),
-    'policy_status':enum('TBD')})
+    'policy_status':enum('TBD'),'approval_returns':audit_entries('AuditPlanReturnEntry'),
+    'population_gaps':audit_entries('AuditPopulationGapEntry'),'access_requests':audit_entries('AuditAccessRequestEntry')},
+    audit_detail_required)
 # UC03 matching operations
 matching_event='portfolio_matching.action_recorded'
 op('M03','get','/customers/{customer_id}/portfolio-matching','get_portfolio_matching',None,'PortfolioMatchingStaffView','讀取目前或指定歷史版匹配與釐清狀態','suitability_reviewer',extra_params=[{'in':'query','name':'evaluation_version','required':False,'schema':{'type':'integer','minimum':1}}])

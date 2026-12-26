@@ -240,7 +240,9 @@ def test_every_plan_command_accepts_the_original_key_after_rejection(platform, s
         "responsible_unit": "finance", "owner_id": identity(client, OWNER),
     }, 5, 201)
     finding = f"{path}/findings/{assigned['findings'][0]['id']}"
-    receipt = commit(finding + "/remediation", {"summary": "已補正", "evidence_text": "合成證據"}, 6, 200, OWNER)
+    receipt = commit(finding + "/remediation", {
+        "summary": "已補正", "evidence_text": "合成證據", "evidence_asset_ids": [str(uuid4())],
+    }, 6, 200, OWNER)
     commit(finding + "/review", {
         "decision": "close", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"], "note": "獨立核對",
     }, 7, 200, REVIEWER)

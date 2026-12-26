@@ -5,14 +5,22 @@ export const planStates = { draft: "待範圍核定", fieldwork: "取證中", ev
 export const findingStates = { open: "待改善", submitted: "待獨立複查", returned: "退回補正", closed: "已結案" };
 export const severities = { low: "低", medium: "中", high: "高", critical: "重大" };
 export const units = { finance: "財會", customer_service: "客服" };
+export const evidenceStatuses = { supplemental_explanation: "補充說明", original_not_found: "明示原紀錄不存在" };
+export const accessRequestStates = { pending: "待核定", approve: "已核准", reject: "已駁回" };
+export const missingEvidenceStatuses = { not_found: "不存在", incomplete: "不完整", unavailable: "暫無法取得" };
 export const outcomes = { success: "成功", failed: "失敗", denied: "拒絕" };
 export const sources = {
   invoice: "應收", payment: "收款", settlement_import: "結算匯入", reconciliation_item: "對帳項目",
   revenue_run: "收入認列", refund: "退款", accounting_export: "會計匯出", control_exception: "內控例外",
-  evidence_export: "證據匯出",
+  evidence_export: "證據匯出", research_report: "研究報告", publication_batch: "發布批次",
+  member_portfolio: "會員投資組合", customer_profile: "客戶主檔", subscription_contract: "訂閱契約",
+  aml_case: "AML 案件", access_role: "權限角色", compliance_rule: "法遵制度",
 };
 export type Scope = { aggregate_type: keyof typeof sources; aggregate_id: string };
-export type Source = Scope & { id: string; occurred_at: string; action: string; outcome: keyof typeof outcomes; classification: "internal" };
+export type Source = Scope & {
+  id: string; occurred_at: string; action: string; outcome: keyof typeof outcomes;
+  classification: "internal" | "aml_restricted";
+};
 export type SourcePage = { items: Source[]; next_cursor: string | null };
 export type Snapshot = Source & {
   actor_id: string | null; correlation_id: string; evidence_asset_ids: string[];
@@ -22,15 +30,52 @@ export type Sample = {
   id: string; source: Source; source_sha256: string; captured_by: string; captured_at: string;
   selection_reason: string; collection_minutes: number;
 };
+export type MissingEvidenceItem = {
+  kind: string; status: keyof typeof missingEvidenceStatuses; note?: string;
+};
 export type Paper = {
   id: string; title: string; procedure: string; conclusion: string; sample_ids: string[];
+  control_precedence_verified?: boolean; limitations?: string; missing_evidence?: MissingEvidenceItem[];
   created_by: string; created_at: string;
 };
 export type Finding = {
   id: string; title: string; description: string; severity: keyof typeof severities; due_on: string; responsible_unit: keyof typeof units;
-  owner_id: string; state: keyof typeof findingStates; submissions: Array<{
+  owner_id: string; state: keyof typeof findingStates;
+  related_finding_id?: string;
+  effective_due_on?: string; original_overdue?: boolean; effective_overdue?: boolean;
+  extensions?: ExtensionEntry[];
+  submissions: Array<{
     id: string; summary: string; evidence_text: string; actor_id: string; at: string; sha256: string;
-  }>; reviews: Array<{ decision: "return" | "close"; submission_sha256: string; note: string; actor_id: string; at: string }>;
+    root_cause?: string; corrective_actions?: string[]; evidence_asset_ids?: string[];
+    control_period_start?: string; control_period_end?: string;
+  }>;
+  reviews: Array<{
+    decision: "return" | "close"; submission_sha256: string; note: string; actor_id: string; at: string;
+    unmet_conditions?: string[]; recheck_sample_ids?: string[];
+  }>;
+};
+export type PlanReturnEntry = {
+  id: string; actor_id: string; at: string; scope_sha256: string; note: string;
+};
+export type PopulationGapEntry = {
+  id: string; at: string; actor_id: string; code: string;
+  missing_outcomes: Array<keyof typeof outcomes>;
+  outcome_counts: Record<string, number>;
+  source_version: string | null; note: string; sha256: string;
+};
+export type PopulationBasis = {
+  plan_id: string; version: number; state: keyof typeof planStates; policy_status: "TBD";
+  population: Record<string, unknown> | null;
+  sample_lock: Record<string, unknown> | null;
+  population_gaps: PopulationGapEntry[];
+};
+export type AccessRequestEntry = {
+  id: string; applicant_id: string; at: string; purpose: "internal_audit"; scope: "restricted_aml";
+  reason: string; state: keyof typeof accessRequestStates; sha256: string;
+  decision: { decision: "approve" | "reject"; note: string; actor_id: string; at: string; request_sha256: string } | null;
+};
+export type AccessRequestList = {
+  plan_id: string; version: number; access_requests: AccessRequestEntry[];
 };
 export type ExtensionDeadlines = {
   due_on: string;
@@ -66,6 +111,24 @@ export type FindingExtensions = ExtensionDeadlines & {
   policy_status: "TBD";
 };
 export type FindingExtensionReceipt = { extension: FindingExtensions };
+export type WorkpaperResponseEntry = {
+  id: string;
+  actor_id: string;
+  responsible_unit: keyof typeof units;
+  at: string;
+  explanation: string;
+  evidence_status: keyof typeof evidenceStatuses;
+  workpaper_sha256: string;
+  sha256: string;
+};
+export type WorkpaperResponses = {
+  plan_id: string;
+  version: number;
+  workpaper_id: string;
+  plan_state: keyof typeof planStates;
+  responses: WorkpaperResponseEntry[];
+};
+export type WorkpaperResponseReceipt = { workpaper_responses: WorkpaperResponses };
 export type Assignment = Finding & { plan_id: string; version: number };
 export type PlanSummary = {
   id: string; version: number; title: string; kind: keyof typeof kinds;
@@ -75,13 +138,20 @@ type Effort = { collection_minutes: number; elapsed_seconds: number };
 export type Plan = PlanSummary & {
   tenant_id: string;
   objective: string; period_start: string; period_end: string; scopes: Scope[]; scope_sha256: string; created_at: string;
+  supersedes_plan_id?: string; resource_impact?: string;
   policy_status: "TBD"; allowed_actions: string[];
   approval: { actor_id: string; at: string; scope_sha256: string; note: string } | null;
+  approval_returns?: PlanReturnEntry[];
+  population_gaps?: PopulationGapEntry[];
+  access_requests?: AccessRequestEntry[];
   samples: Sample[]; workpapers: Paper[]; findings: Array<Finding & { workpaper_id: string }>;
   evidence_pack: (Effort & { sha256: string; sample_ids: string[]; ready_at: string; note: string }) | null;
   report: (Effort & {
     id: string; issued_at: string; issued_by: string; sample_ids: string[]; workpaper_ids: string[]; finding_ids: string[];
     scope_sha256: string; evidence_pack_sha256: string; report_sha256: string; note: string;
+    overdue_count?: number; extended_count?: number; on_time_closed_count?: number;
+    on_time_rate?: string | null; recurrence_count?: number; recurrence_rate?: string | null;
+    residual_high_risk_count?: number; policy_status?: "TBD";
   }) | null;
 };
 export type DirectoryActor = { id: string; label: string; responsible_unit: keyof typeof units | null };
@@ -124,10 +194,17 @@ const problems: Record<string, string> = {
   AUDIT_REPORT_NOT_READY: "請確認證據已封存、每筆樣本都有底稿、所有缺失均已獨立結案。",
   AUDIT_PERIOD_INVALID: "結束日須晚於起始日。",
   AUDIT_FINDING_NOT_FOUND: "找不到缺失或已無權檢視，請重新載入工作區。",
+  AUDIT_WORKPAPER_NOT_FOUND: "找不到查核底稿或已無權檢視，請重新載入工作區。",
   AUDIT_EXTENSION_PENDING: "此缺失已有待核定的展延申請，請先查詢展延紀錄並等待核定。",
   AUDIT_EXTENSION_DECIDED: "此展延申請已完成核定，請重新查詢展延紀錄。",
   AUDIT_EXTENSION_NOT_FOUND: "找不到指定的展延申請，請重新查詢展延紀錄。",
   AUDIT_EXTENSION_DUE_DATE_INVALID: "申請新期限須晚於目前有效期限且不得早於今日（UTC）。",
+  AUDIT_OPERATING_PROOF_REQUIRED: "改善提交缺少新控制運作證明（附件 UUID），獨立複查不得結案，請退回並列出未滿足條件。",
+  AUDIT_POPULATION_COMPLETE: "目前母體已完整且符合抽樣規則，無須登記缺口。",
+  AUDIT_ACCESS_APPROVER_REQUIRED: "須由具法遵主管權限且非申請人與非計畫主查者核定限目的調閱。",
+  AUDIT_ACCESS_REQUEST_PENDING: "此範圍已有待核定的調閱申請，請等候核定結果。",
+  AUDIT_ACCESS_REQUEST_DECIDED: "此調閱申請已完成核定，請重新查詢調閱歷程。",
+  AUDIT_ACCESS_REQUEST_NOT_FOUND: "找不到指定的調閱申請，請重新查詢調閱歷程。",
   AUDIT_REQUIRED_TEXT: "必填文字欄位不可僅填空白，請補齊後再送出。",
   AUDIT_INVALID_REQUEST: "送出內容未符合契約格式，請核對欄位後再試。",
   IDEMPOTENCY_PAYLOAD_CONFLICT: "同一請求識別鍵已用於不同內容，請核對原始紀錄。",
@@ -141,7 +218,10 @@ async function unpack<T>(response: Response): Promise<T> {
   if (response.status === 403 && code === "AUDIT_EVIDENCE_UNAVAILABLE") {
     text = "目前沒有讀取來源證據的權限。請確認授權後再重新載入。";
   } else if (Object.hasOwn(samplingProblems, code)) {
-    text = `${samplingProblems[code]}確認後請按「重新載入」核對計畫。`;
+    const detail = code === "AUDIT_POPULATION_OUTCOME_GAP" && typeof body.detail === "string"
+      && body.detail && body.detail !== code && !/^[A-Z0-9_]+$/.test(body.detail)
+      ? `${body.detail}。` : "";
+    text = `${samplingProblems[code]}${detail}確認後請按「重新載入」核對計畫。`;
   }
   throw new Error(body.correlation_id ? `${text}（${body.correlation_id}）` : text);
 }
@@ -155,20 +235,29 @@ export class AuditApi {
     return this.fetcher(`/api/v1/audit${path}`, { signal }).then(unpack<T>);
   }
 
-  async post<T>(path: string, data: Record<string, unknown>, command: CommandIntent, version?: number) {
+  post<T>(path: string, data: Record<string, unknown>, command: CommandIntent, version?: number) {
+    return this.send<T>("POST", path, data, command, version);
+  }
+
+  patch<T>(path: string, data: Record<string, unknown>, command: CommandIntent, version?: number) {
+    return this.send<T>("PATCH", path, data, command, version);
+  }
+
+  private async send<T>(method: "POST" | "PATCH", path: string, data: Record<string, unknown>,
+                        command: CommandIntent, version?: number) {
     const attempt = this.attempts.begin(path, data, version, command);
     const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": attempt.key };
     if (attempt.version !== undefined) headers["If-Match"] = `"${attempt.version}"`;
     let response: Response | undefined;
     try {
-      response = await this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body: attempt.body });
+      response = await this.fetcher(`/api/v1/audit${path}`, { method, headers, body: attempt.body });
       const result = await unpack<T>(response);
       const replayed = response.headers.get("Idempotency-Replayed");
       // A retry can commit for the first time only at the original version.
       // Across versions, only the command store's replay proves the result.
       const confirmed = replayed === "true" || (replayed === "false" && attempt.version === version);
       if ((attempt.retry && !confirmed) || ![200, 201].includes(response.status)
-        || !matchesReceipt(path, result, attempt.version, command.tenantId, data)) throw new Error();
+        || !matchesReceipt(path, result, attempt.version, command.tenantId, data, method)) throw new Error();
       attempt.finish("success");
       return result;
     } catch (failure) {
@@ -185,9 +274,17 @@ export class AuditApi {
 
 // A successful HTTP status alone does not establish which record was saved.
 function matchesReceipt(path: string, result: unknown, version: number | undefined,
-  tenantId: string | undefined, data: Record<string, unknown>) {
+  tenantId: string | undefined, data: Record<string, unknown>, method: "POST" | "PATCH" = "POST") {
   const [, , planId, segment, findingId, action, extensionId, subAction] = path.split("/");
   const expected = (version ?? 0) + 1;
+  if (segment === "access-requests" && Boolean(findingId) && action === "decision") {
+    const saved = result as AccessRequestList;
+    const entry = saved?.access_requests?.find((row) => row.id === findingId);
+    return Boolean(
+      saved && saved.plan_id === planId && saved.version === expected
+      && entry && entry.decision?.decision === data.decision && entry.decision?.note === data.note,
+    );
+  }
   if (segment === "findings" && action === "extensions") {
     const saved = (result as { extension?: FindingExtensions })?.extension;
     if (!saved || saved.plan_id !== planId || saved.finding_id !== findingId || saved.version !== expected
@@ -217,6 +314,19 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
     }
     return false;
   }
+  if (segment === "workpapers" && Boolean(findingId) && action === "responses") {
+    const saved = (result as { workpaper_responses?: WorkpaperResponses })?.workpaper_responses;
+    const entry = saved?.responses?.at(-1);
+    const expectedStatus = data.evidence_status ?? "supplemental_explanation";
+    return Boolean(
+      saved && saved.plan_id === planId && saved.workpaper_id === findingId && saved.version === expected
+      && Array.isArray(saved.responses) && entry
+      && typeof entry.id === "string" && entry.id.length > 0
+      && typeof entry.sha256 === "string" && entry.sha256.length > 0
+      && typeof entry.workpaper_sha256 === "string" && entry.workpaper_sha256.length > 0
+      && entry.explanation === data.explanation && entry.evidence_status === expectedStatus,
+    );
+  }
   if (action === "remediation") {
     const row = (result as { finding?: Assignment })?.finding;
     const submission = row?.submissions?.at(-1);
@@ -224,12 +334,26 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
       && submission?.summary === data.summary && submission?.evidence_text === data.evidence_text;
   }
   const saved = result as Plan;
+  if (segment === "amendments") {
+    return Boolean(saved?.id && saved.id !== planId && saved.version === 1 && saved.state === "draft"
+      && saved.supersedes_plan_id === planId && saved.resource_impact === data.resource_impact
+      && (!tenantId || saved.tenant_id === tenantId));
+  }
   if (!saved?.id || (planId && saved.id !== planId) || saved.version !== expected
     || (tenantId && saved.tenant_id !== tenantId) || !Array.isArray(saved.allowed_actions)
     || !Array.isArray(saved.samples) || !Array.isArray(saved.workpapers)
     || !Array.isArray(saved.findings) || !Array.isArray(saved.scopes)) return false;
-  if (!segment) return saved.state === "draft" && saved.title === data.title && saved.reviewer_id === data.reviewer_id;
-  if (segment === "approval") return saved.approval?.note === data.note;
+  if (!segment) {
+    return saved.state === "draft" && saved.title === data.title && saved.reviewer_id === data.reviewer_id
+      && (method !== "PATCH" || saved.objective === data.objective);
+  }
+  if (segment === "approval") {
+    return data.decision === "return"
+      ? saved.state === "draft" && saved.approval_returns?.at(-1)?.note === data.note
+      : saved.approval?.note === data.note;
+  }
+  if (segment === "population-gaps") return saved.population_gaps?.at(-1)?.note === data.note;
+  if (segment === "access-requests") return saved.access_requests?.at(-1)?.reason === data.reason;
   if (segment === "reports") return saved.state === "reported" && saved.report?.note === data.note;
   if (segment === "workpapers") {
     const paper = saved.workpapers.at(-1);
@@ -239,6 +363,10 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
   if (segment === "findings" && !findingId) {
     const row = saved.findings.at(-1);
     return row?.owner_id === data.owner_id && row?.workpaper_id === data.workpaper_id && row?.title === data.title;
+  }
+  if (segment === "findings" && action === "recurrence") {
+    const row = saved.findings.at(-1);
+    return row?.related_finding_id === findingId && row?.title === data.title && row?.state === "open";
   }
   if (action === "review") {
     const review = saved.findings.find(row => row.id === findingId)?.reviews.at(-1);

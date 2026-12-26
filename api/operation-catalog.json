@@ -3587,14 +3587,127 @@
   },
   {
     "module": "M14",
+    "method": "patch",
+    "path": "/audit/plans/{plan_id}",
+    "operation_id": "revise_audit_plan",
+    "request": "AuditPlanRequest",
+    "response": "AuditPlanDetail",
+    "summary": "主查修正尚未核定的計畫草案並保留退回歷程",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
     "method": "post",
     "path": "/audit/plans/{plan_id}/approval",
     "operation_id": "approve_audit_plan",
-    "request": "AuditReason",
+    "request": "AuditPlanApprovalRequest",
     "response": "AuditPlanDetail",
-    "summary": "指定的異人內稽核定精確資料範圍",
+    "summary": "指定的異人內稽核定精確資料範圍或退回修正",
     "roles": [
       "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/amendments",
+    "operation_id": "amend_audit_plan",
+    "request": "AuditPlanAmendmentRequest",
+    "response": "AuditPlanDetail",
+    "summary": "依已核定或執行中計畫另立關聯變更／緊急版本並揭露資源影響",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/population",
+    "operation_id": "get_audit_plan_population",
+    "request": null,
+    "response": "AuditPopulationBasis",
+    "summary": "檢視計畫的完整母體證明、鎖定樣本依據與最初缺口歷程",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/population-gaps",
+    "operation_id": "record_audit_population_gap",
+    "request": "AuditPopulationGapRequest",
+    "response": "AuditPlanDetail",
+    "summary": "由來源驗證母體缺口並留存不可變要求補足紀錄",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/access-requests",
+    "operation_id": "request_audit_access",
+    "request": "AuditAccessRequestCreate",
+    "response": "AuditPlanDetail",
+    "summary": "計畫主查申請限目的及範圍之受限證據調閱權限",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/access-requests",
+    "operation_id": "list_audit_access_requests",
+    "request": null,
+    "response": "AuditAccessRequestList",
+    "summary": "查閱受限證據調閱申請與核定歷程",
+    "roles": [
+      "internal_auditor",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/access-requests/{request_id}/decision",
+    "operation_id": "decide_audit_access",
+    "request": "AuditAccessRequestDecision",
+    "response": "AuditAccessRequestList",
+    "summary": "具權限且非申請人之主管核定或駁回限目的調閱申請",
+    "roles": [
+      "compliance_supervisor"
     ],
     "auth": "staff",
     "status": 200,
@@ -3672,9 +3785,42 @@
     "operation_id": "create_audit_workpaper",
     "request": "AuditWorkpaperRequest",
     "response": "AuditPlanDetail",
-    "summary": "新增底稿並連到計畫中已選取的證據",
+    "summary": "新增底稿並連到計畫中已選取的證據或原證據缺失",
     "roles": [
       "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses",
+    "operation_id": "list_audit_workpaper_responses",
+    "request": null,
+    "response": "AuditWorkpaperResponses",
+    "summary": "查詢底稿上的責任單位補充說明",
+    "roles": [
+      "internal_auditor",
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses",
+    "operation_id": "respond_audit_workpaper",
+    "request": "AuditWorkpaperResponseRequest",
+    "response": "AuditWorkpaperResponseReceipt",
+    "summary": "責任單位針對底稿缺口新增補充說明或明示原紀錄不存在",
+    "roles": [
+      "control_remediation_owner"
     ],
     "auth": "staff",
     "status": 201,
@@ -3689,6 +3835,22 @@
     "request": "AuditFindingRequest",
     "response": "AuditPlanDetail",
     "summary": "指派有期限的分級缺失並連結底稿",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/recurrence",
+    "operation_id": "create_audit_recurrence_finding",
+    "request": "AuditFindingRequest",
+    "response": "AuditPlanDetail",
+    "summary": "針對已結案缺失另立關聯再發缺失並保留原結案依據",
     "roles": [
       "internal_auditor"
     ],
@@ -3731,12 +3893,61 @@
   },
   {
     "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/extensions",
+    "operation_id": "list_audit_finding_extensions",
+    "request": null,
+    "response": "AuditFindingExtensions",
+    "summary": "查詢缺失展延申請與核定歷程",
+    "roles": [
+      "internal_auditor",
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/extensions",
+    "operation_id": "request_audit_finding_extension",
+    "request": "AuditFindingExtensionRequest",
+    "response": "AuditFindingExtensionReceipt",
+    "summary": "責任單位申請缺失改善展延並保留原期限及逾期事實",
+    "roles": [
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/extensions/{extension_id}/decision",
+    "operation_id": "decide_audit_finding_extension",
+    "request": "AuditFindingExtensionDecision",
+    "response": "AuditFindingExtensionReceipt",
+    "summary": "指定獨立內稽核定或駁回缺失改善展延",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
     "method": "post",
     "path": "/audit/plans/{plan_id}/reports",
     "operation_id": "issue_audit_report",
     "request": "AuditReason",
     "response": "AuditPlanDetail",
-    "summary": "留存可回溯範圍、樣本、底稿、缺失及工時的董事會報告",
+    "summary": "留存可回溯範圍、樣本、底稿、缺失、指標及工時的董事會報告",
     "roles": [
       "internal_auditor"
     ],

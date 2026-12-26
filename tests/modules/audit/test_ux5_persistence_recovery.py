@@ -17,11 +17,12 @@ from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
-from modules.audit.evidence import directory
+from modules.audit.evidence import audit_schema, directory
 from modules.audit.repository import AuditConfig, AuditProviders, ObjectRef
 from tests.modules.audit.verify_population_schema import binaries
-from qa.test_ux_v4_audit import ExtendedSyntheticAuth, OWNER, REVIEWER, get, identity, post
+from qa.test_ux_v4_audit import ExtendedSyntheticAuth, OTHER_OWNER, OWNER, REVIEWER, denied, get, identity, post
 from tests.modules.audit.test_ux5_population_lock import ORIGINALS, PERIOD, POLICY, Source
+from tests.modules.audit.test_ux5_workpaper_response import EXPLANATION, RESPOND, responses_of
 
 
 def success(response):
@@ -181,7 +182,7 @@ def test_postgres_restart_and_transactions(cluster):
         assert get(client, evidence, REVIEWER).status_code == 404
         assert success(get(client, path)) == saved
         finding = path + "/findings/" + saved["findings"][0]["id"]
-        edit = {"summary": "合成改善說明", "evidence_text": "已補上文件"}
+        edit = {"summary": "合成改善說明", "evidence_text": "已補上文件", "evidence_asset_ids": [str(uuid4())]}
 
         def submit(key):
             return post(client, finding + "/remediation", edit, OWNER, version=7, key=key)
@@ -211,6 +212,64 @@ def test_postgres_restart_and_transactions(cluster):
         assert success(post(client, path + "/reports", {"note": "合成報告"}, version=9))["state"] == "reported"
         assert effects() == [(10, 10, 10, 10)]
         assert not client.app.state.runtime.store.outbox()
+
+
+def test_postgres_http_workpaper_response(cluster, capsys):
+    root, db = cluster
+    with platform(root, Source()) as client:
+        saved = write_plan(client)
+        paper = saved["workpapers"][0]
+        finding = saved["findings"][0]
+        path = f"/plans/{saved['id']}/workpapers/{paper['id']}/responses"
+        body = {"explanation": EXPLANATION, "evidence_status": "original_not_found"}
+
+        def rows():
+            return [db.execute(f"SELECT to_jsonb(t) FROM {table} t ORDER BY to_jsonb(t)::text").fetchall() for table in (
+                "internal_audit.plan", "internal_audit.record", "core.object_asset", "core.idempotency_record",
+                "core.outbox",
+            )]
+
+        def denials():
+            return db.execute("""SELECT action,redacted_changes FROM core.audit_event
+                                 WHERE outcome='denied' ORDER BY created_at""").fetchall()
+
+        def unauthorized(target, value, actor, version, status, code):
+            before, logged = rows(), denials()
+            denied(post(client, target, value, actor, version=version), status, code)
+            assert rows() == before and denials() == [*logged, (RESPOND, {code: "changed"})]
+
+        # Unregistered denied actors fail closed without leaving writes.
+        before = rows(), denials()
+        for actor in (OTHER_OWNER, "outside-tenant"):
+            denied(post(client, path, body, actor, version=7), 503, "AUDIT_PERSISTENCE_UNAVAILABLE")
+        assert (rows(), denials()) == before
+
+        for tenant, actor in ((SYNTHETIC_TENANT_ID, PERSONAS_BY_KEY[OTHER_OWNER].id), (UUID(int=93), UUID(int=92))):
+            db.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
+                          VALUES (%s,%s,'synthetic-refused','human','synthetic')""", (tenant, actor))
+
+        unauthorized(path, body, OTHER_OWNER, 7, 404, "AUDIT_WORKPAPER_NOT_FOUND")
+        unauthorized(path, body, "outside-tenant", 7, 404, "AUDIT_PLAN_NOT_FOUND")
+        unauthorized(path, body, REVIEWER, 7, 403, "AUTHORIZATION_DENIED")
+
+        before = rows()
+        denied(post(client, path, body, OWNER, version=7, key="rollback-commit"), 503, "AUDIT_PERSISTENCE_UNAVAILABLE")
+        denied(post(client, path, body, OWNER, version=6), 412, "STALE_AGGREGATE_VERSION")
+        assert rows() == before
+
+        created = responses_of(post(client, path, body, OWNER, version=7, key="explain-once"), 201, 8, replayed=False)
+        committed = rows()
+        replay = post(client, path, body, OWNER, version=7, key="explain-once")
+        assert responses_of(replay, 201, 8, replayed=True) == created and rows() == committed
+
+    with platform(root, Source()) as client:
+        assert success(get(client, path, OWNER)) == created
+        assert success(get(client, path, REVIEWER)) == created
+        published = success(get(client, f"/plans/{saved['id']}"))
+        assert audit_schema("AuditPlanDetail").is_valid(published)
+        assert published["workpapers"] == [paper] and published["findings"] == [finding]
+    with capsys.disabled():
+        print("\nAUDIT_WORKPAPER_RESPONSE_PG completed")
 
 
 if __name__ == "__main__":

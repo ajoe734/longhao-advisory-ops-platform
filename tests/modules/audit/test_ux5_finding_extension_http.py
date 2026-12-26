@@ -85,12 +85,16 @@ def extension_of(response, status, version, replayed=False):
 
 @pytest.fixture
 def case(platform, schemas):  # noqa: F811
+    from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
     client, runtime = platform
     source = source_event(client)
-    path, _ = approve_plan(client, plan_body(client, source), LEAD, schemas)
-    plan = checked(post(client, path + "/samples", {
-        "source_event_id": source["id"], "selection_reason": "合成選樣", "collection_minutes": 5,
-    }, version=2), 201, schemas, "AuditPlanDetail")
+    draft = plan_body(client, source)
+    with synthetic_control_population(client, draft, source, selected_outcome="success") as chosen:
+        path, _ = approve_plan(client, draft, LEAD, schemas)
+        plan = checked(post(client, path + "/samples", {
+            "source_event_id": chosen["id"], "selection_reason": "合成選樣", "collection_minutes": 5,
+        }, version=2), 201, schemas, "AuditPlanDetail")
     plan = checked(post(client, path + "/workpapers", {
         "title": "合成底稿", "procedure": "核對控制紀錄", "conclusion": "待補佐證",
         "sample_ids": [plan["samples"][0]["id"]],
@@ -156,9 +160,13 @@ def test_owner_requests_and_named_reviewer_approves(case, schemas):  # noqa: F81
     assert deltas(before, after) == (0, 2, 2, 2)
     assert [entry.action for entry in after[2][-2:]] == [REQUEST, DECIDE]
     assert not any(text in str(after[1]) + str(after[2]) for text in [*TEXT.values(), APPROVE["note"]])
-    # The published plan keeps its shape and the original deadline.
+    # The published plan keeps its original deadline and exposes extension history.
     detail = checked(get(case.client, case.plan), 200, schemas, "AuditPlanDetail")
-    assert detail["version"] == 7 and detail["findings"] == case.published["findings"]
+    assert detail["version"] == 7
+    assert detail["findings"][0]["id"] == case.finding
+    assert detail["findings"][0]["due_on"] == day(10)
+    assert detail["findings"][0]["effective_due_on"] == day(20)
+    assert detail["findings"][0]["extensions"] == [{**decided, "decision": decision}]
 
 
 def test_both_sides_read_the_same_history(case):
@@ -399,6 +407,10 @@ def test_postgres_http_extension(cluster, capsys):
     with recovery.platform(root, Source()) as client:
         assert recovery.success(get(client, path, OWNER)) == approved
         published = recovery.success(get(client, f"/plans/{saved['id']}"))
-        assert audit_schema("AuditPlanDetail").is_valid(published) and published["findings"] == [finding]
+        assert audit_schema("AuditPlanDetail").is_valid(published)
+        assert published["findings"][0]["id"] == finding["id"]
+        assert published["findings"][0]["due_on"] == "2099-01-01"
+        assert published["findings"][0]["effective_due_on"] == "2099-03-01"
+        assert published["findings"][0]["extensions"] == approved["extensions"]
     with capsys.disabled():
         print("\nAUDIT_EXTENSION_HTTP_PG completed")

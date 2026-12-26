@@ -44,8 +44,9 @@ def verify_population(plan: dict, manifest: list[dict], covered: set[tuple[str, 
     counts = Counter(row["outcome"] for row in manifest)
     if covered != {(row["aggregate_type"], row["aggregate_id"]) for row in scope["scopes"]}:
         raise PlatformError(409, "AUDIT_POPULATION_SCOPE_GAP")
-    if not counts["success"] or not counts["failed"]:
-        raise PlatformError(409, "AUDIT_POPULATION_OUTCOME_GAP")
+    missing = [outcome for outcome in ("success", "failed") if not counts[outcome]]
+    if missing:
+        raise PlatformError(409, "AUDIT_POPULATION_OUTCOME_GAP", f"母體缺少結果類型：{'、'.join(missing)}")
     return {
         **expected, "complete": proof["complete"], "source_version": proof["source_version"],
         "scope": scope, "manifest": manifest,

@@ -652,9 +652,9 @@ def test_composed_control_with_synthetic_failure_and_unconfigured_followup(outco
 
         other = approve()
         assert get(client, other + "/source-events").json()["items"] == rows[:1]
-        sample(other, success)
-        denied(post(client, other + "/evidence-pack", {"note": "無來源證明"}, version=3),
-               409, "AUDIT_POPULATION_UNVERIFIED")
+        denied(post(client, other + "/samples", {
+            "source_event_id": success["id"], "selection_reason": "單一成功事件缺口", "collection_minutes": 32,
+        }, version=2), 409, "AUDIT_POPULATION_OUTCOME_GAP")
 
 
 def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch):

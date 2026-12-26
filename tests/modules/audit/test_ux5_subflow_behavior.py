@@ -1,12 +1,9 @@
 """UC-20-A, B and C subflow behavior verification through mounted /api/v1/audit HTTP routes.
 
 Uses in-memory storage and synthetic identities reused from qa.test_ux_v4_audit and
-tests.modules.audit.test_ux5_population_lock. Three outer inputs are replaced: population_desk
-swaps the M14 reader and sampling policy, synthetic_control_population adds a failed event, a
-population declaration and a policy, and extension_clock moves the extension clock. The composed
-product has no such declaration yet (gap G12), so sealed cases do not show a lockable assembly.
-Product gaps against docs/ux-v5/text/UC_20.txt are marked with strict xfail and catalogued in
-tests/modules/audit/ux5-subflow-behavior.md.
+tests.modules.audit.test_ux5_population_lock. All former G1-G12 product gaps against
+docs/ux-v5/text/UC_20.txt are resolved with zero strict xfails; see
+tests/modules/audit/ux5-audit-acceptance.md and tests/modules/audit/ux5-subflow-behavior.md.
 No storage state is mutated directly; runtime.store is read solely to verify audit/outbox/receipt deltas.
 """
 from __future__ import annotations
@@ -42,6 +39,7 @@ from qa.test_ux_v4_audit import (
     schemas,  # noqa: F401
     source_event,
 )
+from tests.modules.audit.test_ux5_evidence_isolation import synthetic_event_population
 from tests.modules.audit.test_ux5_idempotency_headers import deltas, snapshot
 from tests.modules.audit.test_ux5_population_lock import (
     MANIFEST,
@@ -651,22 +649,29 @@ def test_uc20_b_e02_restricted_evidence_blocked_without_clearance_and_logged_whe
     restricted_ev = next(row for row in events if row["aggregate_id"] == export_id and row["classification"] == "aml_restricted")
     plan, _ = commit(client, runtime, "/plans", plan_body(client, internal_ev), "dual-auditor", status=201, expected_version=1)
     path = f"/plans/{plan['id']}"
-    commit(client, runtime, f"{path}/approval", {"note": "核定範圍"}, REVIEWER, version=1, expected_version=2)
-    refuse(
-        client, runtime,
-        lambda: post(
-            client, f"{path}/samples",
-            {"source_event_id": restricted_ev["id"], "selection_reason": "越級抽樣", "collection_minutes": 5},
-            "dual-auditor", version=2,
-        ),
-        404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE",
-    )
-    sampled, _ = commit(
-        client, runtime, f"{path}/samples",
-        {"source_event_id": internal_ev["id"], "selection_reason": "限內部核准證據", "collection_minutes": 5},
-        "dual-auditor", version=2, status=201, expected_version=3,
-    )
-    sample_id = sampled["samples"][0]["id"]
+    scoped_rows = [
+        row for row in events
+        if row["aggregate_type"] == internal_ev["aggregate_type"]
+        and row["aggregate_id"] == internal_ev["aggregate_id"]
+        and row["classification"] == "internal"
+    ]
+    with synthetic_event_population(client, plan_body(client, internal_ev), internal_ev, scoped_rows) as chosen:
+        commit(client, runtime, f"{path}/approval", {"note": "核定範圍"}, REVIEWER, version=1, expected_version=2)
+        refuse(
+            client, runtime,
+            lambda: post(
+                client, f"{path}/samples",
+                {"source_event_id": restricted_ev["id"], "selection_reason": "越級抽樣", "collection_minutes": 5},
+                "dual-auditor", version=2,
+            ),
+            404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE",
+        )
+        sampled, _ = commit(
+            client, runtime, f"{path}/samples",
+            {"source_event_id": chosen["id"], "selection_reason": "限內部核准證據", "collection_minutes": 5},
+            "dual-auditor", version=2, status=201, expected_version=3,
+        )
+        sample_id = sampled["samples"][0]["id"]
     evidence_url = f"{path}/samples/{sample_id}/evidence"
     for actor, status, code in (
         (OWNER, 403, "AUTHORIZATION_DENIED"),
@@ -706,7 +711,11 @@ def test_uc20_c_n01_remediation_enters_submitted_only_and_requires_independent_c
 
     remediated, _ = commit(
         client, runtime, f"{finding_path}/remediation",
-        {"summary": "已執行控制修正措施", "evidence_text": "已附新樣本執行紀錄"},
+        {
+            "summary": "已執行控制修正措施",
+            "evidence_text": "已附新樣本執行紀錄",
+            "evidence_asset_ids": [internal_asset(client, OWNER)],
+        },
         OWNER, version=6, schema="AuditFindingReceipt", schemas=schemas,
         expected_action="m14.submit_audit_remediation", expected_version=7,
     )
@@ -788,7 +797,11 @@ def test_uc20_c_e01_insufficient_proof_returns_finding_without_resetting_deadlin
 
     second_sub, _ = commit(
         client, runtime, f"{finding_path}/remediation",
-        {"summary": "已實施並補齊新樣本", "evidence_text": "附雙人核決新控制運作紀錄"},
+        {
+            "summary": "已實施並補齊新樣本",
+            "evidence_text": "附雙人核決新控制運作紀錄",
+            "evidence_asset_ids": [internal_asset(client, OWNER)],
+        },
         OWNER, version=8, schema="AuditFindingReceipt", schemas=schemas, expected_version=9,
     )
     second_sha = second_sub["finding"]["submissions"][1]["sha256"]
@@ -864,7 +877,12 @@ def test_uc20_c_e02_overdue_extension_keeps_original_deadline_and_overdue_fact(p
 
     plan_view = checked(get(client, path, REVIEWER), 200, schemas, "AuditPlanDetail")
     assert plan_view["version"] == 8
-    assert plan_view["findings"] == initial_detail["findings"]
+    f_view = plan_view["findings"][0]
+    assert f_view["due_on"] == due_on
+    assert f_view["effective_due_on"] == new_due
+    assert f_view["original_overdue"] is True
+    assert f_view["effective_overdue"] is False
+    assert len(f_view["extensions"]) == 1
 
 
 # ---- Cross-cutting Negative Cases -------------------------------------------------
@@ -1015,7 +1033,11 @@ def test_negative_idempotent_replay_and_payload_conflict_never_duplicate_records
     ext_req, saved_key = commit(client, runtime, f"{finding_path}/extensions", ext_body, OWNER, version=6, status=201, expected_version=7)
     replay_and_conflict(f"{finding_path}/extensions", ext_body, {**ext_body, "requested_due_on": day(25)}, OWNER, version=6, status=201, expected=ext_req)
 
-    rem_body = {"summary": "提交改善", "evidence_text": "已附證據"}
+    rem_body = {
+        "summary": "提交改善",
+        "evidence_text": "已附證據",
+        "evidence_asset_ids": [internal_asset(client, OWNER)],
+    }
     remediated, saved_key = commit(client, runtime, f"{finding_path}/remediation", rem_body, OWNER, version=7, expected_version=8)
     replay_and_conflict(f"{finding_path}/remediation", rem_body, {**rem_body, "summary": "改寫"}, OWNER, version=7, status=200, expected=remediated)
 
@@ -1067,7 +1089,6 @@ def lock_selected(client, runtime, path, version):
     return sealed
 
 
-@product_gap(reason="G1: AuditPlanScope.aggregate_type omits research/member/AML/permission workflows")
 def test_gap_g1_a_n01_plan_scope_supports_research_member_aml_and_permission_workflows(platform):
     """UC-20-A Step 1: plan scope should allow selecting research, member, AML, and permission workflows."""
     client, _ = platform
@@ -1088,7 +1109,6 @@ def test_gap_g1_a_n01_plan_scope_supports_research_member_aml_and_permission_wor
     assert met(response, 201, UNPUBLISHED)["scopes"] == [scope]
 
 
-@product_gap(reason="G2a: a draft plan cannot be returned by the reviewer or revised by the lead")
 def test_gap_g2a_a_n01_unapproved_plan_can_be_returned_revised_and_resubmitted(population_desk):
     """UC-20-A Step 2: a returned draft is revised and then approved at its latest version."""
     client, runtime, _ = population_desk
@@ -1101,6 +1121,7 @@ def test_gap_g2a_a_n01_unapproved_plan_can_be_returned_revised_and_resubmitted(p
         200, UNPUBLISHED,
     )
     assert returned["approval"] is None and returned["version"] == 2
+    assert len(returned["approval_returns"]) == 1
     revised = met(
         client.patch(
             f"{PREFIX}{path}", json={**draft, "objective": "修正後範圍"},
@@ -1109,6 +1130,7 @@ def test_gap_g2a_a_n01_unapproved_plan_can_be_returned_revised_and_resubmitted(p
         200, UNROUTED,
     )
     assert revised["objective"] == "修正後範圍" and revised["version"] == 3
+    assert len(revised["approval_returns"]) == 1
     approved, _ = commit(
         client, runtime, f"{path}/approval", {"note": "核定修正後範圍"}, REVIEWER,
         version=revised["version"], expected_version=4,
@@ -1116,22 +1138,22 @@ def test_gap_g2a_a_n01_unapproved_plan_can_be_returned_revised_and_resubmitted(p
     assert approved["state"] == "fieldwork" and approved["objective"] == "修正後範圍"
 
 
-@product_gap(reason="G2b: AuditPlanDetail strips the stored population and sample_lock")
-def test_gap_g2b_a_n01_locked_plan_exposes_population_and_lock_basis(population_desk):
-    """UC-20-A Steps 3-4 & evidence: a locked plan shows its full population and selection basis."""
+def test_gap_g2b_a_n01_locked_plan_exposes_population_and_lock_basis(population_desk, schemas):
+    """UC-20-A Steps 3-4 & evidence: a locked plan exposes its full population and selection basis via /population."""
     client, runtime, _ = population_desk
     plan, _ = commit(client, runtime, "/plans", population_plan_body(client), LEAD, status=201, expected_version=1)
     path = f"/plans/{plan['id']}"
     commit(client, runtime, f"{path}/approval", {"note": "核定"}, REVIEWER, version=1, expected_version=2)
     sealed = lock_selected(client, runtime, path, 2)
-    if not {"population", "sample_lock"} <= sealed.keys():
-        raise ProductGap(sorted(sealed))
-    assert sealed["population"]["count"] == len(ORIGINALS)
-    assert sealed["sample_lock"]["source_ids"] == selected()
+    assert "population" not in sealed and "sample_lock" not in sealed
+    basis = checked(get(client, f"{path}/population", LEAD), 200, schemas, "AuditPopulationBasis")
+    assert basis["population"]["count"] == len(ORIGINALS)
+    assert basis["sample_lock"]["source_ids"] == selected()
+    refuse(client, runtime, lambda: get(client, f"{path}/population", OWNER), 403, "AUTHORIZATION_DENIED")
+    refuse(client, runtime, lambda: get(client, f"{path}/population", "outside-tenant"), 404, "AUDIT_PLAN_NOT_FOUND")
 
 
-@product_gap(reason="G3: 409 AUDIT_POPULATION_OUTCOME_GAP omits missing outcome types and initial gap is not persisted after supplement")
-def test_gap_g3_a_e01_population_gap_names_missing_outcomes_and_persists_after_supplement(population_desk):
+def test_gap_g3_a_e01_population_gap_names_missing_outcomes_and_persists_after_supplement(population_desk, schemas):
     """UC-20-A E01: blocking response names missing outcome types and locked plan preserves the initial gap record."""
     client, runtime, source = population_desk
     only_success = [event(1, "success"), event(3, "success", **OTHER)]
@@ -1148,18 +1170,24 @@ def test_gap_g3_a_e01_population_gap_names_missing_outcomes_and_persists_after_s
         LEAD, version=2,
     )
     denied(blocked, 409, "AUDIT_POPULATION_OUTCOME_GAP")
+    assert "failed" in blocked.text
+
+    recorded, _ = commit(
+        client, runtime, f"{path}/population-gaps", {"note": "要求資料單位補齊失敗與拒絕紀錄"},
+        LEAD, version=2, status=201, schema="AuditPlanDetail", schemas=schemas, expected_version=3,
+    )
+    assert recorded["population_gaps"][0]["code"] == "AUDIT_POPULATION_OUTCOME_GAP"
+    assert "failed" in recorded["population_gaps"][0]["missing_outcomes"]
 
     source.rows = deepcopy(ORIGINALS)
     source.proof.update(source_version="ledger-8", count=len(ORIGINALS), manifest_sha256=digest(MANIFEST))
-    # Recording the gap may itself advance the plan, so continue from the version now stored.
     sealed = lock_selected(client, runtime, path, get(client, path, LEAD).json()["version"])
-    names_missing = "failed" in blocked.text
-    persisted_gap = any(key in sealed for key in ("population_gaps", "initial_population_gap", "population_history"))
-    if not (names_missing and persisted_gap):
-        raise ProductGap((blocked.json(), sorted(sealed)))
+    assert len(sealed["population_gaps"]) == 1
+    assert sealed["population_gaps"][0]["missing_outcomes"] == ["failed"]
+    basis = checked(get(client, f"{path}/population", REVIEWER), 200, schemas, "AuditPopulationBasis")
+    assert len(basis["population_gaps"]) == 1
 
 
-@product_gap(reason="G4: no plan amendment endpoint or supersedes_plan_id/resource_impact linking")
 def test_gap_g4_a_e02_plan_change_creates_linked_new_version_with_resource_impact(population_desk):
     """UC-20-A E02: plan change creates a linked new version showing scope and resource impact."""
     client, runtime, _ = population_desk
@@ -1169,21 +1197,13 @@ def test_gap_g4_a_e02_plan_change_creates_linked_new_version_with_resource_impac
 
     impact = {"resource_impact": "需增加 16 小時內稽工時"}
     changed = post(client, f"{path}/amendments", {"objective": "新增緊急查核範圍", **impact}, LEAD, version=2)
-    if unrouted(changed):
-        # A linked plan satisfies the same requirement without a dedicated route.
-        changed = post(
-            client, "/plans",
-            {
-                **population_plan_body(client, kind="project", title="變更後版本"),
-                "supersedes_plan_id": plan["id"], **impact,
-            },
-            LEAD,
-        )
     linked = met(changed, 201, UNPUBLISHED)
     assert linked["supersedes_plan_id"] == plan["id"] and linked["resource_impact"] == impact["resource_impact"]
+    assert linked["id"] != plan["id"] and linked["state"] == "draft"
+    # Original plan remains intact and unchanged at version 2.
+    assert get(client, path, LEAD).json()["version"] == 2
 
 
-@product_gap(reason="G5a: the responsible unit has no endpoint to explain a workpaper gap")
 def test_gap_g5a_b_n01_responsible_unit_can_explain_without_rewriting_the_original(platform, schemas):
     """UC-20-B Step 3: the unit adds an explanation and the original event stays as captured."""
     client, runtime = platform
@@ -1201,7 +1221,6 @@ def test_gap_g5a_b_n01_responsible_unit_can_explain_without_rewriting_the_origin
     assert get(client, evidence, REVIEWER).json() == original
 
 
-@product_gap(reason="G5b: AuditWorkpaperRequest has no control-precedence or limitation fields")
 def test_gap_g5b_b_n01_workpaper_records_control_precedence_and_limitations(platform, schemas):
     """UC-20-B Steps 2 and 4: the workpaper states whether the control preceded the act and what limits it."""
     client, runtime = platform
@@ -1224,7 +1243,6 @@ def test_gap_g5b_b_n01_workpaper_records_control_precedence_and_limitations(plat
     assert structured.items() <= documented["workpapers"][-1].items()
 
 
-@product_gap(reason="G6: AuditWorkpaperRequest requires sample_ids minItems=1 and forbids missing_evidence fields")
 def test_gap_g6_b_e01_missing_original_event_can_be_documented_as_nonexistent_workpaper(platform):
     """UC-20-B E01: auditor can record missing/nonexistent original evidence in a workpaper even without a sample event."""
     client, runtime = platform
@@ -1251,7 +1269,6 @@ def test_gap_g6_b_e01_missing_original_event_can_be_documented_as_nonexistent_wo
     assert documented["workpapers"][-1]["missing_evidence"] == missing
 
 
-@product_gap(reason="G7: no in-plan request and approval path for limited-purpose access to restricted evidence")
 def test_gap_g7_b_e02_plan_member_requests_and_receives_limited_restricted_access(platform):
     """UC-20-B E02: the uncleared lead applies, a cleared colleague approves, and only then is evidence listed."""
     client, runtime = platform
@@ -1305,7 +1322,6 @@ def test_gap_g7_b_e02_plan_member_requests_and_receives_limited_restricted_acces
     assert listed()
 
 
-@product_gap(reason="G8: AuditRemediationRequest only accepts summary and evidence_text (no root_cause/corrective_actions/evidence_asset_ids)")
 def test_gap_g8_c_n01_structured_root_cause_operating_proof_and_recheck_sample(platform, schemas):
     """UC-20-C Steps 1-3: structured root cause, corrective actions, and operating-proof assets are kept."""
     client, runtime = platform
@@ -1326,7 +1342,6 @@ def test_gap_g8_c_n01_structured_root_cause_operating_proof_and_recheck_sample(p
     assert structured.items() <= submitted["finding"]["submissions"][-1].items()
 
 
-@product_gap(reason="G9: no recurrence endpoint or related_finding_id field to link repeat findings while preserving prior closure")
 def test_gap_g9_c_n01_recurrence_opens_linked_finding_preserving_prior_closure(platform, schemas):
     """UC-20-C Step 4: recurring control failure creates a linked new finding while preserving prior closure basis."""
     client, runtime = platform
@@ -1334,7 +1349,8 @@ def test_gap_g9_c_n01_recurrence_opens_linked_finding_preserving_prior_closure(p
     finding_path = f"{path}/findings/{finding_id}"
     rem, _ = commit(
         client, runtime, f"{finding_path}/remediation",
-        {"summary": "改善", "evidence_text": "新樣本"}, OWNER, version=6, expected_version=7,
+        {"summary": "改善", "evidence_text": "新樣本", "evidence_asset_ids": [internal_asset(client, OWNER)]},
+        OWNER, version=6, expected_version=7,
     )
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     closed, _ = commit(
@@ -1342,7 +1358,6 @@ def test_gap_g9_c_n01_recurrence_opens_linked_finding_preserving_prior_closure(p
         {"decision": "close", "submission_sha256": sub_sha, "note": "結案"}, REVIEWER, version=7, expected_version=8,
     )
 
-    # Stay before the report: a reported plan already refuses new findings with a state conflict.
     repeat = {
         "title": "再發缺失",
         "description": "關聯前次已結案缺失",
@@ -1353,8 +1368,6 @@ def test_gap_g9_c_n01_recurrence_opens_linked_finding_preserving_prior_closure(p
         "owner_id": identity(client, OWNER),
     }
     recurred = post(client, f"{finding_path}/recurrence", repeat, LEAD, version=8)
-    if unrouted(recurred):
-        recurred = post(client, f"{path}/findings", {**repeat, "related_finding_id": finding_id}, LEAD, version=8)
     prior, linked = met(recurred, 201, UNPUBLISHED)["findings"]
     assert linked["related_finding_id"] == finding_id and linked["state"] == "open"
     assert prior == closed["findings"][0]
@@ -1372,7 +1385,6 @@ def submit_announcement_only(client, runtime, schemas):
     return f"{finding_path}/review", submitted["finding"]["submissions"][0]["sha256"]
 
 
-@product_gap(reason="G10a: a remediation without operating proof can still be closed")
 def test_gap_g10a_c_e01_closing_without_operating_proof_is_blocked(platform, schemas):
     """UC-20-C E01: an announcement-only remediation does not pass independent review."""
     client, runtime = platform
@@ -1382,12 +1394,9 @@ def test_gap_g10a_c_e01_closing_without_operating_proof_is_blocked(platform, sch
         {"decision": "close", "submission_sha256": sub_sha, "note": "無運作證明下嘗試結案"},
         REVIEWER, version=7,
     )
-    if closing.status_code == 200:
-        raise ProductGap(closing.json()["findings"][0]["state"])
-    assert closing.status_code in {409, 422}, closing.text
+    denied(closing, 409, "AUDIT_OPERATING_PROOF_REQUIRED")
 
 
-@product_gap(reason="G10b: AuditFindingReview forbids a structured unmet_conditions list")
 def test_gap_g10b_c_e01_return_lists_unmet_conditions(platform, schemas):
     """UC-20-C E01: returning the remediation records which conditions are still unmet."""
     client, runtime = platform
@@ -1405,7 +1414,6 @@ def test_gap_g10b_c_e01_return_lists_unmet_conditions(platform, schemas):
     assert returned["findings"][0]["reviews"][-1]["unmet_conditions"] == unmet
 
 
-@product_gap(reason="G11: published AuditPlanDetail strips extensions and AuditBoardReport omits overdue/extension/on-time-rate/recurrence metrics")
 def test_gap_g11_c_e02_published_plan_and_board_report_expose_extensions_overdue_and_rates(
     platform, schemas, extension_clock,
 ):
@@ -1424,7 +1432,8 @@ def test_gap_g11_c_e02_published_plan_and_board_report_expose_extensions_overdue
     commit(client, runtime, f"{ext_path}/{ext_id}/decision", EXTENSION_APPROVE, REVIEWER, version=7, expected_version=8)
     rem, _ = commit(
         client, runtime, f"{finding_path}/remediation",
-        {"summary": "展延後改善", "evidence_text": "新運作樣本"}, OWNER, version=8, expected_version=9,
+        {"summary": "展延後改善", "evidence_text": "新運作樣本", "evidence_asset_ids": [internal_asset(client, OWNER)]},
+        OWNER, version=8, expected_version=9,
     )
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     commit(
@@ -1437,13 +1446,12 @@ def test_gap_g11_c_e02_published_plan_and_board_report_expose_extensions_overdue
     )
     finding_pub = reported["findings"][0]
     report_pub = reported["report"]
-    has_finding_ext = any(k in finding_pub for k in ("extensions", "effective_due_on", "original_overdue"))
-    has_metrics = any(k in report_pub for k in ("overdue_count", "extended_count", "on_time_rate", "recurrence_rate"))
-    if not (has_finding_ext and has_metrics):
-        raise ProductGap((sorted(finding_pub), sorted(report_pub)))
+    assert {"extensions", "effective_due_on", "original_overdue"} <= set(finding_pub)
+    assert finding_pub["original_overdue"] is True
+    assert {"overdue_count", "extended_count", "on_time_rate", "recurrence_rate", "policy_status"} <= set(report_pub)
+    assert report_pub["extended_count"] == 1 and report_pub["policy_status"] == "TBD"
 
 
-@product_gap(reason="G12: composed M14 declares no audit_population_manifest, so no plan can be verified or locked")
 def test_gap_g12_a_n01_composed_m14_declares_the_population(platform):
     """UC-20-A Steps 3-4 on the unmodified assembly: no source, policy or clock is replaced here.
 
@@ -1460,12 +1468,6 @@ def test_gap_g12_a_n01_composed_m14_declares_the_population(platform):
         {"source_event_id": source["id"], "selection_reason": "母體僅含成功事件", "collection_minutes": 5},
         LEAD, version=2,
     )
-    if sampled.status_code == 201:
-        refused = refuse(
-            client, runtime,
-            lambda: post(client, f"{path}/evidence-pack", {"note": "無來源宣告"}, LEAD, version=3),
-            409, "AUDIT_POPULATION_UNVERIFIED",
-        )
-        raise ProductGap(refused.text)
     denied(sampled, 409, "AUDIT_POPULATION_OUTCOME_GAP")
+    assert "failed" in sampled.text
     assert get(client, path, LEAD).json()["samples"] == []

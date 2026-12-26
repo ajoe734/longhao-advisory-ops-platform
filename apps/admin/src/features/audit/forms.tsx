@@ -63,12 +63,16 @@ export function Action<T>({ label, version, scope = "request", children, submit,
   </form>;
 }
 
-export function Input({ name, label, type = "text", max = 160 }: { name: string; label: string; type?: "text" | "date"; max?: number }) {
-  return <label>{label}<input name={name} type={type} maxLength={max} required /></label>;
+export function Input({ name, label, type = "text", max = 160, required = true, defaultValue }: {
+  name: string; label: string; type?: "text" | "date"; max?: number; required?: boolean; defaultValue?: string;
+}) {
+  return <label>{label}<input name={name} type={type} maxLength={max} required={required} defaultValue={defaultValue} /></label>;
 }
 
-export function Note({ name = "note", label, max = 2000 }: { name?: string; label: string; max?: number }) {
-  return <label>{label}<textarea rows={3} name={name} maxLength={max} required /></label>;
+export function Note({ name = "note", label, max = 2000, required = true, defaultValue }: {
+  name?: string; label: string; max?: number; required?: boolean; defaultValue?: string;
+}) {
+  return <label>{label}<textarea rows={3} name={name} maxLength={max} required={required} defaultValue={defaultValue} /></label>;
 }
 
 export function Choice({ name, label, options, defaultValue }: {
