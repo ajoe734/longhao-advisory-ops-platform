@@ -63,7 +63,9 @@ function beforeCutoff(time: string, cutoff: string | null | undefined) {
 
 /** Days between the current period and a requested start; negative means both periods would be charged. */
 export function periodDifference(currentEnd: string, requestedStart: string): number {
-  return (Date.parse(requestedStart) - Date.parse(currentEnd)) / 86_400_000;
+  const end = instantMicros(currentEnd);
+  const start = instantMicros(requestedStart);
+  return start === null || end === null ? NaN : Number(start - end) / 86_400_000_000;
 }
 
 export function ContractChangePanel({ contract, entitlements, onReloadEntitlements, refund, loadingRefund, onReloadRefund, busy, error, onRenew, onTerminate }: {
@@ -108,8 +110,11 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   const [refundEvaluationRequired, setRefundEvaluationRequired] = useState(true);
   const waiting = services.filter(row => Date.parse(row.service_period_start) > Date.now() && ["locked", "eligible"].includes(row.status));
   const difference = start && current ? periodDifference(current.service_period_end, start) : 0;
+  const duration = Math.abs(difference) < 0.1 ? "不到 0.1 天" : Math.abs(difference).toFixed(1) + " 天";
+  const canContinue = !!current && instantMicros(current.service_period_end) !== null;
   const priceChanged = amount.trim() !== price;
-  const canRenew = isAllowed(contract.allowed_actions, "create_contract_amendment") && !!current && terms.length === 1;
+  const canRenew = isAllowed(contract.allowed_actions, "create_contract_amendment") && canContinue && terms.length === 1
+    && !busy && !!start && difference === 0 && !!amount.trim() && (!priceChanged || !!consent.trim());
   const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract");
   const scheduled = contract.termination_effective_at && contract.state !== "terminated";
   const refundText = refundStatus(refund);
@@ -138,20 +143,21 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
 
     {relation === "renewal" && <form onSubmit={event => {
       event.preventDefault();
-      if (canRenew && !busy && start && !difference && (!priceChanged || consent.trim())) onRenew({ effectiveAt: start, amount: amount.trim(), consentId: consent.trim() });
+      if (canRenew) onRenew({ effectiveAt: start, amount: amount.trim(), consentId: consent.trim() });
     }}>
       {current && <p>{cutoff ? "原約定期間至" : "目前期間至"} {taipeiTime(current.service_period_end)}；固定費用 {price ? `${price} ${current.untaxed_service_amount.currency}` : "多項服務，請分別由新申辦處理"}</p>}
       <label>新期間起始（臺北時間）
         <input type="datetime-local" disabled={busy} required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
-      <button type="button" disabled={!current || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>
+      <button type="button" disabled={!canContinue || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>
       <label>固定費用<input disabled={busy} required inputMode="decimal" value={amount} onChange={event => changeAmount(event.target.value)} /></label>
       <label>客戶同意證據 ID<input disabled={busy} value={consent} required={priceChanged} onChange={event => setConsent(event.target.value)} /></label>
       {priceChanged && <p>固定費用須符合公司核定方案。變更費用或起始時間後，請核對客戶同意的新版證據。</p>}
-      {difference < 0 && <p role="alert">與目前期間重疊 {Math.abs(difference).toFixed(1)} 天，會重複收費。請修正起始日或接續目前期間。</p>}
-      {difference > 0 && <p role="alert">與目前期間相隔 {difference.toFixed(1)} 天沒有服務。請修正起始日或接續目前期間。</p>}
+      {current && !canContinue && <p role="alert">無法核對目前期間的截止時間，請重新載入契約。</p>}
+      {difference < 0 && <p role="alert">與目前期間重疊 {duration}，會重複收費。請修正起始日或接續目前期間。</p>}
+      {difference > 0 && <p role="alert">與目前期間相隔 {duration}沒有服務。請修正起始日或接續目前期間。</p>}
       {priceChanged && !consent.trim() && <p role="status">等待客戶同意：新價尚未生效，原有效服務繼續。請客戶在網站確認新版後填入同意證據。
         <button type="button" onClick={() => changeAmount(price)}>取消新價，維持原條件</button></p>}
-      <button type="submit" disabled={!canRenew || busy || !start || difference !== 0 || !amount.trim() || (priceChanged && !consent.trim())}>確認變更</button>
+      <button type="submit" disabled={!canRenew}>確認變更</button>
     </form>}
 
     {relation === "termination" && <form onSubmit={event => {

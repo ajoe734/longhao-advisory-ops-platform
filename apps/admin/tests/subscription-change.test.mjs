@@ -649,6 +649,21 @@ test("S04.3 a renewal one microsecond early must use the exact period boundary",
   assert.equal(ui.posts[0].body.effective_at, boundary);
 });
 
+test("S04.3 an unreadable renewal boundary cannot be selected or submitted", async t => {
+  const ui = openContract(t, { value: {
+    services: [{ ...contract.services[0], service_period_end: "2099-01-20T01:02:00.0000001Z" }],
+  } });
+  await ui.waitFor("無法核對目前期間的截止時間");
+  assert.ok(ui.button("接續目前期間").disabled);
+  ui.type("新期間起始", "2099-01-20T09:02");
+  const submit = ui.button("確認變更");
+  assert.ok(submit.disabled);
+  submit.form.requestSubmit();
+  await delay(20);
+  assert.deepEqual(ui.posts, []);
+  assert.deepEqual(ui.confirms, []);
+});
+
 test("the server's date refusal is shown as not saved", async t => {
   const ui = openContract(t, { routes: { ["POST " + contractUrl + "/amendments"]: () => problem(409, "service_period_overlap") } });
   await until(() => ui.button("接續目前期間"), "renewal form");
