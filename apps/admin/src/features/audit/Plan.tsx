@@ -442,11 +442,13 @@ export function PlanDetail({ api, plan, owners, reviewers = [], onSave, onCreate
   const papers = Object.fromEntries(plan.workpapers.map((row) => [row.id, row.title]));
   const findings = Object.fromEntries(plan.findings.map((row) => [row.id, row.title]));
 
+  const latestGap = plan.population_gaps?.at(-1);
+  const latestSample = plan.samples.at(-1);
   const s201Badge = plan.state === "draft"
     ? { text: "計畫待核定", status: "warning" }
     : plan.evidence_pack
       ? { text: "樣本已鎖", status: "ready" }
-      : (plan.population_gaps?.length ?? 0) > 0
+      : latestGap && (!latestSample || Date.parse(latestGap.at) > Date.parse(latestSample.captured_at))
         ? { text: "母體不全", status: "warning" }
         : { text: planStates[plan.state], status: "normal" };
   const documented = new Set(plan.workpapers.flatMap((paper) => paper.sample_ids));

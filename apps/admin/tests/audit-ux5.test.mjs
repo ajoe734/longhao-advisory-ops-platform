@@ -134,6 +134,13 @@ test("1440x900 viewport renders S20.1, S20.2, S20.3 mode tabs and dedicated stat
     await v2.unmount();
   }
 
+  const resumed = await mount(createElement(PlanDetail, { api, plan: { ...gapPlan, samples: [sample] }, owners, onSave: () => {} }));
+  try {
+    assert.doesNotMatch(resumed.text(), /S20\.1：母體不全/);
+  } finally {
+    await resumed.unmount();
+  }
+
   const lockedPlan = makePlan({
     version: 6, state: "reported",
     samples: [sample],
