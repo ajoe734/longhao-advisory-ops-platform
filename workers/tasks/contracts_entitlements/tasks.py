@@ -4,9 +4,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Protocol
 
-from modules.contracts_entitlements.domain import ActorContext, ConflictError, Job, utc_now
+from modules.compliance.gate import SERVICE_ACTIVATION
+from modules.contracts_entitlements.domain import ActorContext, ConflictError, DomainError, Job, utc_now
+from modules.contracts_entitlements.ports import CompanyReturnPort
 from modules.contracts_entitlements.repository import InMemoryRepository, StoreState
-from modules.contracts_entitlements.service import ContractsEntitlementsService
+from modules.contracts_entitlements.service import COMPANY_RETURN, ContractsEntitlementsService
 
 
 class RetryableTaskError(Exception):
@@ -181,17 +183,40 @@ class TaskRunner:
 
         return self.repository.atomic(lease_jobs)
 
-    def complete(self, tenant_id: str, job_id: str, worker_id: str) -> None:
+    def complete(self, tenant_id: str, job_id: str, worker_id: str, result: dict[str, Any] | None = None) -> None:
         def finish(state: StoreState) -> None:
             job = state.jobs[(tenant_id, job_id)]
             if job.lease_owner != worker_id or job.status != "leased":
                 raise ConflictError("job lease was lost", code="worker_lease_lost")
             job.status = "done"
+            job.result = result
+            job.last_error_code = None
             job.lease_owner = None
             job.lease_until = None
             job.updated_at = self._clock()
 
         self.repository.atomic(finish)
+
+    def fail(self, job: Job, worker_id: str, code: str | None = None, *, final: bool = False) -> bool:
+        now = self._clock()
+
+        def give_up(state: StoreState) -> bool:
+            stored = state.jobs[(job.tenant_id, job.id)]
+            if stored.lease_owner != worker_id or stored.status != "leased":
+                raise ConflictError("job lease was lost", code="worker_lease_lost")
+            stored.attempt_count += 1
+            stored.last_error_code = code
+            stored.lease_owner = None
+            stored.lease_until = None
+            stored.updated_at = now
+            if final or stored.attempt_count >= stored.max_attempts:
+                stored.status = "dead_letter"
+                return True
+            stored.status = "retry"
+            stored.next_attempt_at = now + timedelta(seconds=min(300, 2 ** stored.attempt_count))
+            return False
+
+        return self.repository.atomic(give_up)
 
     def redrive(self, tenant_id: str, job_id: str, reason: str) -> Job:
         if not reason.strip():
@@ -248,6 +273,8 @@ class EntitlementRecheckWorker:
                     application_id = job.payload["application_id"]
                     contract_id = self.repository.read(lambda state: state.contract_by_application.get((job.tenant_id, application_id)))
                 if contract_id is None:
+                    if job.kind == "payment_confirmed_recheck":
+                        self.service.review_late_payment(job.tenant_id, application_id)
                     runner.complete(job.tenant_id, job.id, worker_id)
                     processed += 1
                     continue
@@ -266,26 +293,116 @@ class EntitlementRecheckWorker:
                 runner.complete(job.tenant_id, job.id, worker_id)
                 processed += 1
             except Exception:
-                job_dead = self._fail(job.tenant_id, job.id, worker_id)
+                job_dead = runner.fail(job, worker_id)
                 dead += int(job_dead)
                 retried += int(not job_dead)
         return WorkerResult(processed, retried, dead)
 
-    def _fail(self, tenant_id: str, job_id: str, worker_id: str) -> bool:
-        now = self._clock()
 
-        def fail(state: StoreState) -> bool:
-            job = state.jobs[(tenant_id, job_id)]
-            if job.lease_owner != worker_id or job.status != "leased":
-                raise ConflictError("job lease was lost", code="worker_lease_lost")
-            job.attempt_count += 1
-            job.lease_owner = None
-            job.lease_until = None
-            if job.attempt_count >= job.max_attempts:
-                job.status = "dead_letter"
-                return True
-            job.status = "retry"
-            job.next_attempt_at = now + timedelta(seconds=min(300, 2 ** job.attempt_count))
-            return False
+class CompanyReturnWorker:
+    """Hands each ``customer_data`` return to M01, which asks the customer and keeps the question open.
 
-        return self.repository.atomic(fail)
+    The decision identifies the request, so M01 is always asked first whether it already recorded it.
+    A lost answer or an expired lease therefore never asks the customer twice. A refusal is final
+    and waits for a person; the return keeps holding new acceptances until M01 has recorded it.
+    """
+
+    def __init__(self, repository: InMemoryRepository, returns: CompanyReturnPort, *, clock: Callable[[], datetime] = utc_now) -> None:
+        self.repository = repository
+        self.returns = returns
+        self._clock = clock
+
+    def run_once(self, worker_id: str, limit: int = 20) -> WorkerResult:
+        runner = TaskRunner(self.repository, clock=self._clock)
+        processed = retried = dead = 0
+        for job in runner.lease(worker_id, limit, kinds={COMPANY_RETURN}):
+            command = {key: value for key, value in job.payload.items() if key != "application_id"}
+            try:
+                result = self.returns.find(job.tenant_id, command["decision_id"]) or self.returns.record(
+                    job.tenant_id, job.payload["application_id"], command)
+            except DomainError as exc:
+                failed = runner.fail(job, worker_id, exc.code, final=not exc.retryable)
+            except Exception:
+                failed = runner.fail(job, worker_id, "company_return_unknown")
+            else:
+                runner.complete(job.tenant_id, job.id, worker_id, result)
+                processed += 1
+                continue
+            dead += int(failed)
+            retried += int(not failed)
+        return WorkerResult(processed, retried, dead)
+
+
+class DueStartWorker:
+    """Re-evaluates a period once its agreed start arrives and its payment condition is met.
+
+    ``evaluate_entitlements`` reads every gate again at that moment, so a
+    condition that lapsed while waiting suspends the entitlement instead of
+    activating it. A renewed period needs its own payment. Contracts whose
+    approved condition does not ask for payment have no payment event, so their
+    new periods are picked up here as well.
+    """
+
+    def __init__(self, repository: InMemoryRepository, service: ContractsEntitlementsService) -> None:
+        self.repository = repository
+        self.service = service
+
+    def run_once(self, limit: int = 20) -> WorkerResult:
+        now = self.service._clock()
+
+        def due(state: StoreState) -> dict[tuple[str, str], tuple[Any, Any]]:
+            rows = {}
+            for (tenant_id, _), entitlement in state.entitlements.items():
+                if entitlement.status not in {"locked", "eligible"}:
+                    continue
+                period = state.contract_services[(tenant_id, entitlement.contract_service_id)]
+                contract = state.contracts[(tenant_id, entitlement.contract_id)]
+                started = period.starts_at <= now < period.ends_at
+                paid = self.service.payment_ref(state, contract, period)
+                waiting = entitlement.status == "locked" and paid is not None and paid.startswith("not-required:")
+                if paid is not None and (started or waiting):
+                    rows.setdefault((tenant_id, contract.id), (contract, entitlement))
+            return rows
+
+        processed = retried = 0
+        for (tenant_id, contract_id), (contract, entitlement) in self.repository.read(due).items():
+            if processed + retried >= limit:
+                break
+            if not self.service._capabilities_available(tenant_id, (entitlement.feature_code,), SERVICE_ACTIVATION):
+                continue  # Evaluating now would only record another refusal; wait for the company approval.
+            try:
+                self.service.evaluate_entitlements(
+                    _entitlement_service_identity(tenant_id), contract_id,
+                    {"cause_event_id": entitlement.id, "policy_version": "worker-due-start-v1"},
+                    expected_version=contract.version,
+                    idempotency_key=f"worker-due-start:{entitlement.id}:{entitlement.version}",
+                )
+                processed += 1
+            except Exception:
+                retried += 1  # Still eligible, so the next run picks it up again.
+        return WorkerResult(processed, retried, 0)
+
+
+class DueTerminationWorker:
+    """Ends a contract once its registered termination date arrives, whatever the refund state is."""
+
+    def __init__(self, repository: InMemoryRepository, service: ContractsEntitlementsService) -> None:
+        self.repository = repository
+        self.service = service
+
+    def run_once(self, limit: int = 20) -> WorkerResult:
+        now = self.service._clock()
+        due = self.repository.read(lambda state: [
+            row for row in state.contracts.values() if row.status != "terminated" and row.termination_due(now)
+        ])[:limit]
+        processed = retried = 0
+        for contract in due:
+            try:
+                self.service.complete_due_termination(
+                    _entitlement_service_identity(contract.tenant_id), contract.id,
+                    expected_version=contract.version, idempotency_key=f"worker-due-termination:{contract.id}",
+                )
+                processed += 1
+            except Exception:
+                retried += 1  # Still registered, so the next run picks it up again.
+        return WorkerResult(processed, retried, 0)

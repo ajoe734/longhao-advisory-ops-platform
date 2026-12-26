@@ -1,0 +1,146 @@
+"""UX5-SUBSCRIPTION S04.1 work views and S04.2 decisions through the composed API, with synthetic providers.
+
+The step-by-step UC-04 cases are in tests/modules/ux5_subscription. The 1440x900 screens are in
+apps/admin/tests/subscription-layout.test.mjs.
+"""
+from datetime import timedelta
+from uuid import uuid4
+
+from longhao_platform import synthetic_seed
+from longhao_platform.synthetic_seed import iso
+from qa.test_ux_v4_matching import auth
+from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
+
+VIEWS = {"company", "external", "customer", "review", "technical", "upcoming", "settled"}
+
+
+def cases(s, query="", persona="contract-operator", expect=(200,)):
+    # SubscriptionSeeder checks every subscription reply as one case; this one is a page.
+    reply = synthetic_seed.Seeder.call(s, persona, "GET", APPLICATIONS + query, expect=expect)
+    if reply.status == 200:
+        response_schema("SubscriptionWorkPage").validate(reply.body)
+        assert set(reply.body["counts"]) == VIEWS
+    return reply.body
+
+
+def case(s, application):
+    return next(row for row in cases(s)["items"] if row["application_id"] == application)
+
+
+def decisions(s):
+    return len(s.world.modules["M02"].repository.snapshot().acceptance_decisions)
+
+
+def test_a_case_always_shows_who_acts_next_until_the_website_confirms(platform):
+    s, _, _, active = platform
+    initial = model_checkout(platform, ["model-a"])
+    application, customer = initial["application_id"], active["customer_id"]
+    path = f"{APPLICATIONS}/{application}"
+
+    def now():
+        row = case(s, application)
+        progress = s.call("contract-operator", "GET", path).body
+        assert row["waiting_on"] == progress["waiting_on"]
+        assert [item["application_id"] for item in cases(s, "?view=" + row["view"])["items"]].count(application) == 1
+        # The contract the customer already has is listed at every step.
+        assert [row["contract_id"] for row in progress["other_contracts"]] == [active["contract_id"]]
+        return row["view"], row["waiting_on"]
+
+    assert now() == ("customer", "customer_signature")
+    assert case(s, application)["relation"] == "upgrade"
+    contract = check_and_accept(s, customer, initial)
+    s.world.tick()
+    assert now() == ("external", "payment")
+    provider = s.service("M02", "legendflow_subscriptions")
+    provider.mode = "unknown"
+    pay(s, customer, contract, application, "1200.00")
+    assert now() == ("technical", "website")
+    member = s.call("member-a", "GET", path).body
+    assert member["service_period"]["starts_at"] < member["service_period"]["ends_at"]
+    provider.acknowledge(s.world.tenant_id, application, tuple(member["entitlement"]["active_ids"]), ("model-a",))
+    s.world.tick()
+    assert now() == ("settled", None)
+    assert len(provider.submissions) == 1
+
+
+def test_the_acceptor_reads_the_exact_case_and_returns_or_declines_it_traceably(platform):
+    s, _, _, active = platform
+    initial = model_checkout(platform, ["model-a"])
+    application, customer = initial["application_id"], active["customer_id"]
+    signature = sign(s, customer, initial)
+    path = f"/applications/{application}/company-acceptance"
+    entitlements = s.call("contract-operator", "GET", f"/customers/{customer}/entitlements").body["items"]
+
+    # The acceptor has no M01 role, so the decision sheet has to carry everything the command names.
+    s.call("company-acceptor", "GET", f"/applications/{application}", expect=(404,))
+    sheet = s.call("company-acceptor", "GET", path)
+    response_schema("CompanyAcceptanceReview").validate(sheet.body)
+    assert sheet.etag == f'"{sheet.body["version"]}"'
+    assert (sheet.body["customer_signature_id"], sheet.body["package_version_id"]) == (signature, initial["package_version_id"])
+    assert sheet.body["kyc_status"] == sheet.body["business_clearance"] == "pending" and sheet.body["decisions"] == []
+    for persona in ("sales", "cms-operator", "member-a"):
+        s.call(persona, "GET", path, expect=(403,))
+    s.call("company-acceptor", "GET", f"/applications/{uuid4()}/company-acceptance", expect=(404,))
+
+    def decide(expect=200, persona="company-acceptor", **values):
+        current = s.call("company-acceptor", "GET", path)
+        body = {"package_version_id": initial["package_version_id"], "customer_signature_id": signature, "reason_code": "INTERNAL-REASON", **values}
+        response_schema("CompanyAcceptanceRequest").validate(body) if expect == 200 else None
+        reply = s.call(persona, "POST", path, body, etag=current.etag, expect=(expect,))
+        s.world.tick()
+        return reply.body
+
+    before = decisions(s)
+    gates = {"kyc_submission_id": str(uuid4()), "suitability_assessment_id": str(uuid4()), "business_clearance_id": str(uuid4()),
+             "intended_effective_at": iso(s.now + timedelta(days=30)), "payment_condition_version": "payment-terms-2026.11"}
+    decide(422, decision="request_changes")
+    decide(422, decision="request_changes", correction_items=["aml_hit"])
+    decide(422, decision="request_changes", correction_items=["suitability", "suitability"])
+    decide(422, decision="reject", correction_items=["suitability"])
+    decide(422, decision="reject", service_capacity="confirmed")
+    assert decide(422, decision="accept", service_capacity="later_start", **gates)["code"] == "customer_consent_required"
+    assert decide(422, decision="accept", service_capacity="later_start", start_consent_evidence_id=str(uuid4()), **gates)["code"] == "evidence_not_found"
+    decide(403, persona="contract-operator", decision="reject")
+    assert decisions(s) == before
+
+    for items, view in ((["service_capacity"], "company"), (["suitability"], "review"), (["contract_terms", "service_capacity"], "customer")):
+        assert decide(decision="request_changes", correction_items=items)["correction_items"] == items
+        assert (case(s, application)["view"], case(s, application)["waiting_on"]) == (view, "correction")
+    sheet = s.call("company-acceptor", "GET", path).body
+    response_schema("CompanyAcceptanceReview").validate(sheet)
+    assert [row["decision"] for row in sheet["decisions"]] == ["request_changes"] * 3
+    seen = s.call("member-a", "GET", f"{APPLICATIONS}/{application}").body
+    assert seen["company_decision"]["correction_items"] == ["contract_terms", "service_capacity"]
+    assert seen["company_decision"]["reason_code"] is None and "INTERNAL-REASON" not in str(seen)
+
+    decide(decision="reject")
+    closed = s.call("contract-operator", "GET", f"{APPLICATIONS}/{application}").body
+    assert (closed["company_acceptance"], closed["waiting_on"], case(s, application)["view"]) == ("rejected", None, "settled")
+    assert closed["company_decision"]["reason_code"] == "INTERNAL-REASON"
+    assert [row["contract_id"] for row in closed["other_contracts"]] == [active["contract_id"]]
+    assert s.call("contract-operator", "GET", f"/customers/{customer}/entitlements").body["items"] == entitlements
+
+
+def test_the_list_is_staff_only_and_pages_in_order(platform):
+    s, _, _, active = platform
+    created = []
+    for _ in range(3):
+        row = s.call("member-a", "POST", APPLICATIONS, {"plan_id": "standard_member", "preceding_contract_id": active["contract_id"]}).body
+        created.append(row["application_id"])
+        s.call("member-a", "POST", f"/applications/{row['application_id']}/withdrawal", {"reason_code": "member_declined"},
+               etag=f'"{row["application_version"]}"')
+    seen, cursor = [], None
+    while True:
+        page = cases(s, "?view=settled&limit=2" + (f"&cursor={cursor}" if cursor else ""), persona="company-acceptor")
+        seen += [row["application_id"] for row in page["items"]]
+        assert page["counts"]["settled"] == 3
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == created
+    assert cases(s, "?view=company")["items"] == []
+    assert cases(s, f"?cursor={uuid4()}", expect=(422,))["code"] == "invalid_cursor"
+    cases(s, "?view=everything", expect=(422,))
+    for persona in ("member-a", "sales", "finance-operator"):
+        cases(s, persona=persona, expect=(403,))
+    assert s.client.get("/api/v1" + APPLICATIONS, headers=auth("contract-operator", "qa-other-tenant ")).status_code == 404

@@ -387,7 +387,7 @@ class _UnitOfWork(StoreState):
             sql.Identifier(*table.split(".")),
             sql.SQL(",").join(sql.SQL("{}=%s").format(sql.Identifier(k)) for k in values),
             sql.SQL(" AND ").join(sql.SQL("{}=%s").format(sql.Identifier(k)) for k in conditions),
-        ), [*values.values(), *conditions.values()])
+        ), [*(Jsonb(v) if isinstance(v, (list, dict)) else v for v in values.values()), *conditions.values()])
         if result.rowcount != 1:
             raise StaleVersionError("M01 row changed during the transaction")
 
@@ -440,6 +440,9 @@ class _UnitOfWork(StoreState):
                 })
             elif app.version != old.version:
                 _require(app.version == old.version + 1)
+                terms = _columns(app, "package_version_id service_selections")
+                if terms != _columns(old, "package_version_id service_selections"):
+                    values.update(terms, service_code=app.service_selections[0]["service_code"])
                 self._update("customer.application", {"id": app.id}, old.version, values)
             for ordinal, source in enumerate(app.acquisition_touches):
                 if old and ordinal < len(old.acquisition_touches):
