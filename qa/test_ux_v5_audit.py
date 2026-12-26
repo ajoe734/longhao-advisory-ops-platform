@@ -265,6 +265,38 @@ def test_ux5_uc20_b_evidence_responses_limitations_and_restricted_access(platfor
     assert decided["access_requests"][0]["state"] == "approve"
     assert restricted["id"] in {row["id"] for row in get(client, f"{r_path}/source-events", LEAD).json()["items"]}
 
+    # Post-fieldwork state guard: a pending restricted access request cannot be decided after sealing/reporting.
+    post_source = source_event(client)
+    post_draft = plan_body(client, post_source, kind="project")
+    with synthetic_control_population(client, post_draft, post_source, selected_outcome="success") as chosen:
+        post_plan, _ = commit(client, runtime, "/plans", post_draft, LEAD, status=201, expected_version=1)
+        post_path = f"/plans/{post_plan['id']}"
+        commit(client, runtime, f"{post_path}/approval", {"note": "核定"}, REVIEWER, version=1, expected_version=2)
+        pending = checked(post(client, f"{post_path}/access-requests", {
+            "purpose": "internal_audit", "scope": "restricted_aml", "reason": "封存前提出之待核定調閱申請",
+        }, LEAD, version=2), 201, schemas, "AuditPlanDetail")
+        pending_req_id = pending["access_requests"][0]["id"]
+        sampled_post = checked(post(client, f"{post_path}/samples", {
+            "source_event_id": chosen["id"], "selection_reason": "核對時序", "collection_minutes": 5,
+        }, LEAD, version=3), 201, schemas, "AuditPlanDetail")
+        sealed_post = checked(post(client, f"{post_path}/evidence-pack", {"note": "封存"}, LEAD, version=4),
+                              200, schemas, "AuditPlanDetail")
+        assert sealed_post["state"] == "evidence_ready"
+        assert sampled_post["version"] == 4
+    refuse(client, runtime, lambda: post(client, f"{post_path}/access-requests/{pending_req_id}/decision", {
+        "decision": "approve", "note": "封存後不得核准",
+    }, "dual-auditor", version=5), 409, "AUDIT_STATE_CONFLICT")
+    checked(post(client, f"{post_path}/workpapers", {
+        "title": "已封存底稿", "procedure": "核對原件", "conclusion": "證據齊備",
+        "sample_ids": [sampled_post["samples"][0]["id"]],
+    }, LEAD, version=5), 201, schemas, "AuditPlanDetail")
+    reported_post = checked(post(client, f"{post_path}/reports", {"note": "結案報告"}, LEAD, version=6),
+                            201, schemas, "AuditPlanDetail")
+    assert reported_post["state"] == "reported"
+    refuse(client, runtime, lambda: post(client, f"{post_path}/access-requests/{pending_req_id}/decision", {
+        "decision": "reject", "note": "報告後不得核定",
+    }, "dual-auditor", version=7), 409, "AUDIT_STATE_CONFLICT")
+
 
 def test_ux5_uc20_c_remediation_proof_return_extension_recurrence_and_metrics(platform, schemas, extension_clock):  # noqa: F811
     """UC-20-C: G8 structured remediation, G10a/b operating proof & unmet conditions, G9 recurrence, G11 board metrics."""

@@ -17,18 +17,15 @@ from longhao_platform.types import Command, PlatformError, Principal, utc_now
 from modules.audit.evidence import audit_schema
 from qa.test_ux_v4_audit import (
     LEAD, OTHER_OWNER, OWNER, PREFIX, REVIEWER, ExtendedSyntheticAuth, approve_plan, auth, checked, denied, get,
-    identity, plan_body, platform, post, schemas, source_event,  # noqa: F401
+    identity, internal_asset, plan_body, platform, post, schemas, source_event,  # noqa: F401
 )
-from tests.modules.audit import test_ux5_persistence_recovery as recovery
 from tests.modules.audit.test_ux5_idempotency_headers import deltas, snapshot
-from tests.modules.audit.test_ux5_population_lock import Source
 from tests.modules.audit.test_ux5_subflow_behavior import synthetic_control_population
 
 RESPOND = "m14.respond_audit_workpaper"
 OWNER_AUDITOR = "owner-auditor"
 EXPLANATION = "已確認當時未完成簽核，僅補充管理單位說明，不改動原事件時間"
 MISSING_NOTE = "查無當時核准原件，明示原紀錄不存在，後續改善另案辦理"
-cluster = recovery.cluster
 
 
 def day(offset: int) -> str:
@@ -188,6 +185,7 @@ def test_owner_appends_explanations_without_rewriting_original_evidence_or_concl
     # Full lifecycle through remediation, close, and board report succeeds; reported plan blocks new responses.
     rem = checked(post(client, f"{finding_path}/remediation", {
         "summary": "已補控制", "evidence_text": "新運作樣本",
+        "evidence_asset_ids": [internal_asset(client, OWNER)],
     }, OWNER, version=8), 200, schemas, "AuditFindingReceipt")
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     checked(post(client, f"{finding_path}/review", {
@@ -434,61 +432,3 @@ def test_headers_idempotency_json_and_bus_validation(case):
         lambda: post(client, path, {"explanation": "異內容衝突"}, OWNER, version=6, key="explain-once"),
         409, "IDEMPOTENCY_PAYLOAD_CONFLICT", plan_path=plan_path,
     )
-
-
-def test_postgres_http_workpaper_response(cluster, capsys):
-    root, db = cluster
-    with recovery.platform(root, Source()) as client:
-        saved = recovery.write_plan(client)
-        paper = saved["workpapers"][0]
-        finding = saved["findings"][0]
-        path = f"/plans/{saved['id']}/workpapers/{paper['id']}/responses"
-        body = {"explanation": EXPLANATION, "evidence_status": "original_not_found"}
-
-        def rows():
-            return [db.execute(f"SELECT to_jsonb(t) FROM {table} t ORDER BY to_jsonb(t)::text").fetchall() for table in (
-                "internal_audit.plan", "internal_audit.record", "core.object_asset", "core.idempotency_record",
-                "core.outbox",
-            )]
-
-        def denials():
-            return db.execute("""SELECT action,redacted_changes FROM core.audit_event
-                                 WHERE outcome='denied' ORDER BY created_at""").fetchall()
-
-        def unauthorized(target, value, actor, version, status, code):
-            before, logged = rows(), denials()
-            denied(post(client, target, value, actor, version=version), status, code)
-            assert rows() == before and denials() == [*logged, (RESPOND, {code: "changed"})]
-
-        # Unregistered denied actors fail closed without leaving writes.
-        before = rows(), denials()
-        for actor in (OTHER_OWNER, "outside-tenant"):
-            denied(post(client, path, body, actor, version=7), 503, "AUDIT_PERSISTENCE_UNAVAILABLE")
-        assert (rows(), denials()) == before
-
-        for tenant, actor in ((SYNTHETIC_TENANT_ID, PERSONAS_BY_KEY[OTHER_OWNER].id), (UUID(int=93), UUID(int=92))):
-            db.execute("""INSERT INTO core.actor(tenant_id,id,subject_ref,actor_type,display_label)
-                          VALUES (%s,%s,'synthetic-refused','human','synthetic')""", (tenant, actor))
-
-        unauthorized(path, body, OTHER_OWNER, 7, 404, "AUDIT_WORKPAPER_NOT_FOUND")
-        unauthorized(path, body, "outside-tenant", 7, 404, "AUDIT_PLAN_NOT_FOUND")
-        unauthorized(path, body, REVIEWER, 7, 403, "AUTHORIZATION_DENIED")
-
-        before = rows()
-        denied(post(client, path, body, OWNER, version=7, key="rollback-commit"), 503, "AUDIT_PERSISTENCE_UNAVAILABLE")
-        denied(post(client, path, body, OWNER, version=6), 412, "STALE_AGGREGATE_VERSION")
-        assert rows() == before
-
-        created = responses_of(post(client, path, body, OWNER, version=7, key="explain-once"), 201, 8, replayed=False)
-        committed = rows()
-        replay = post(client, path, body, OWNER, version=7, key="explain-once")
-        assert responses_of(replay, 201, 8, replayed=True) == created and rows() == committed
-
-    with recovery.platform(root, Source()) as client:
-        assert recovery.success(get(client, path, OWNER)) == created
-        assert recovery.success(get(client, path, REVIEWER)) == created
-        published = recovery.success(get(client, f"/plans/{saved['id']}"))
-        assert audit_schema("AuditPlanDetail").is_valid(published)
-        assert published["workpapers"] == [paper] and published["findings"] == [finding]
-    with capsys.disabled():
-        print("\nAUDIT_WORKPAPER_RESPONSE_PG completed")

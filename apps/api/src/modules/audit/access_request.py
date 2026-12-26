@@ -113,6 +113,8 @@ def decide(plan: dict, body: dict, *, actor: Principal) -> dict:
         or str(actor.actor_id) == plan["lead_id"]
     ):
         raise PlatformError(403, "AUDIT_ACCESS_APPROVER_REQUIRED")
+    if plan["state"] != "fieldwork":
+        raise PlatformError(409, "AUDIT_STATE_CONFLICT")
     if row["state"] != "pending" or row["decision"] is not None:
         raise PlatformError(409, "AUDIT_ACCESS_REQUEST_DECIDED")
     row["state"] = body["decision"]

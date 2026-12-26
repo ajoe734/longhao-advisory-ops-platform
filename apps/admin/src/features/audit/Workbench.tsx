@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { type Assignment, type AuditApi, type FindingExtensions, type Plan, type Workspace, findingStates, kinds, planStates } from "./api";
-import { Action, CommandView, Note, UnknownCommands, field } from "./forms";
+import { Action, CommandView, Input, Note, UnknownCommands, field } from "./forms";
 import { FindingExtension } from "./FindingExtension";
 import { FindingHistory, NewPlan, PlanDetail } from "./Plan";
 import "./audit.css";
@@ -23,12 +23,16 @@ function AssignmentPanel({ api, row, onSaved, onExtensionSaved }: {
           const rootCause = field(data, "root_cause");
           const actions = field(data, "corrective_actions").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
           const assetIds = field(data, "evidence_asset_ids").split(/[\s,，]+/).map((item) => item.trim()).filter(Boolean);
+          const controlStart = field(data, "control_period_start");
+          const controlEnd = field(data, "control_period_end");
           const payload: Record<string, unknown> = {
             summary: field(data, "summary"), evidence_text: field(data, "evidence"),
           };
           if (rootCause) payload.root_cause = rootCause;
           if (actions.length) payload.corrective_actions = actions;
           if (assetIds.length) payload.evidence_asset_ids = assetIds;
+          if (controlStart) payload.control_period_start = controlStart;
+          if (controlEnd) payload.control_period_end = controlEnd;
           return api.post<{ finding: Assignment }>(path, payload, intent, row.version);
         }}
         onSaved={({ finding }) => {
@@ -41,6 +45,8 @@ function AssignmentPanel({ api, row, onSaved, onExtensionSaved }: {
         <Note name="root_cause" label="根因分析（選填）" required={false} />
         <Note name="corrective_actions" label="可檢驗改善措施（選填，每行一項）" required={false} />
         <Note name="evidence_asset_ids" label="運作證明附件 UUID（結案必備，逗號或換行分隔）" required={false} />
+        <Input name="control_period_start" label="新控制運作起日（選填，UTC）" type="date" required={false} />
+        <Input name="control_period_end" label="新控制運作迄日（選填，UTC）" type="date" required={false} />
       </Action>}
     <FindingExtension api={api} planId={row.plan_id} finding={row} version={row.version} mode="request"
       extension={extension} onLoaded={setExtension} onSaved={onExtensionSaved} />
@@ -168,7 +174,7 @@ function AuditSession({ api }: { api: AuditApi }) {
       </>}
     </section>
     {detailError ? <p role="alert">{detailError} <button type="button" onClick={() => select(selected)}>重新載入計畫</button></p> :
-      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan}
+      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan} onCreated={createdPlan}
         onExtensionSaved={(saved, historical) => savedExtension(saved, historical, true)} /> :
       selected && workspace && <p role="status">載入計畫中…</p>}
   </div>;

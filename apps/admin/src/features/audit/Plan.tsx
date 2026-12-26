@@ -307,11 +307,12 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
   </details>;
 }
 
-export function PlanDetail({ api, plan, owners, onSave, onExtensionSaved }: {
+export function PlanDetail({ api, plan, owners, onSave, onCreated, onExtensionSaved }: {
   api: AuditApi;
   plan: Plan;
   owners: DirectoryActor[];
   onSave: (plan: Plan) => void;
+  onCreated?: (plan: Plan) => void;
   onExtensionSaved?: (saved: FindingExtensions, historical: boolean) => void;
 }) {
   // AuditApi is bound to the signed-in fetcher. Discard the previous reader's
@@ -425,8 +426,8 @@ export function PlanDetail({ api, plan, owners, onSave, onExtensionSaved }: {
         </Action>
       </>}
       <PopulationBasisPanel api={api} planId={plan.id} />
-      {["fieldwork", "evidence_ready", "reported"].includes(plan.state) && <Action scope="target" label="建立變更／緊急版本"
-        version={plan.version} onSaved={onSave}
+      {!independentReviewer && ["fieldwork", "evidence_ready", "reported"].includes(plan.state) && <Action scope="target" label="建立變更／緊急版本"
+        version={plan.version} onSaved={onCreated ?? onSave}
         submit={(form, intent) => {
           const payload: Record<string, unknown> = { resource_impact: field(form, "resource_impact") };
           const nextTitle = field(form, "title");

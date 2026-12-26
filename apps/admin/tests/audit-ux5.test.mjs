@@ -287,3 +287,145 @@ test("PopulationBasisPanel fetches on-demand basis and shows error recovery", as
     await view.unmount();
   }
 });
+
+test("AuditWorkbench AssignmentPanel submits control_period_start and control_period_end with structured proof", async () => {
+  const submitted = [];
+  const assetId = id(77);
+  const finding = {
+    id: id(40), plan_id: id(1), version: 3, title: "控制期間缺失", description: "說明",
+    severity: "high", due_on: "2028-04-01", responsible_unit: "finance", owner_id: id(5),
+    state: "open", submissions: [], reviews: [],
+  };
+  const api = new AuditApi(async (url, init) => {
+    if (url.endsWith("/workspace")) {
+      return jsonResponse({ plans: [], assignments: [finding], reviewers: [], owners: [], next_cursor: null });
+    }
+    if (url.endsWith(`/plans/${id(1)}/findings/${id(40)}/extensions`)) {
+      return jsonResponse({
+        plan_id: id(1), version: 3, finding_id: id(40), state: "open",
+        due_on: "2028-04-01", effective_due_on: "2028-04-01",
+        original_overdue: false, effective_overdue: false, pending_id: null,
+        extensions: [], policy_status: "TBD",
+      });
+    }
+    if (url.endsWith(`/plans/${id(1)}/findings/${id(40)}/remediation`) && init?.method === "POST") {
+      const payload = JSON.parse(init.body);
+      submitted.push(payload);
+      return jsonResponse({
+        finding: {
+          ...finding, version: 4, state: "submitted",
+          submissions: [{ id: id(88), actor_id: id(5), at: time, sha256: hashA, ...payload }],
+        },
+      }, 200, { ETag: '"4"', "Idempotency-Replayed": "false" });
+    }
+    return jsonResponse({}, 404);
+  });
+
+  const view = await mount(createElement(AuditWorkbench, { api }));
+  try {
+    await flush();
+    const details = view.container.querySelector("details");
+    assert.ok(details);
+    details.open = true;
+    const form = view.container.querySelector("form");
+    assert.ok(form);
+    const setVal = (name, value) => {
+      const el = form.querySelector(`[name="${name}"]`);
+      assert.ok(el, `missing field ${name}`);
+      el.value = value;
+    };
+    setVal("summary", "已導入前置檢核");
+    setVal("evidence", "附運作紀錄");
+    setVal("root_cause", "缺少前置檢核");
+    setVal("corrective_actions", "導入前置檢核\n每日複核例外");
+    setVal("evidence_asset_ids", assetId);
+    setVal("control_period_start", "2028-03-01");
+    setVal("control_period_end", "2028-03-31");
+    await act(async () => {
+      form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    assert.equal(submitted.length, 1);
+    assert.deepEqual(submitted[0], {
+      summary: "已導入前置檢核",
+      evidence_text: "附運作紀錄",
+      root_cause: "缺少前置檢核",
+      corrective_actions: ["導入前置檢核", "每日複核例外"],
+      evidence_asset_ids: [assetId],
+      control_period_start: "2028-03-01",
+      control_period_end: "2028-03-31",
+    });
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("AuditWorkbench selects the newly created amendment plan and hides amendment form from independent reviewer", async () => {
+  const prior = makePlan({
+    id: id(1), version: 4, state: "evidence_ready", title: "原核定計畫",
+    allowed_actions: ["create_audit_workpaper"],
+    evidence_pack: {
+      sha256: hashA, scope_sha256: hashA, sample_ids: [sample.id], ready_at: time,
+      prepared_by: id(2), collection_minutes: 5, elapsed_seconds: 10, note: "封存",
+    },
+    samples: [sample],
+  });
+  const amended = makePlan({
+    id: id(2), version: 1, state: "draft", title: "緊急變更版本",
+    supersedes_plan_id: id(1), resource_impact: "增加 8 小時",
+    allowed_actions: ["revise_audit_plan"],
+  });
+  const plans = new Map([[prior.id, prior], [amended.id, amended]]);
+  const api = new AuditApi(async (url, init) => {
+    if (url.endsWith("/workspace")) {
+      return jsonResponse({
+        plans: [...plans.values()].map(({ id: pid, version, title, kind, state, lead_id, reviewer_id }) => ({
+          id: pid, version, title, kind, state, lead_id, reviewer_id,
+        })),
+        assignments: [], reviewers: [], owners, next_cursor: null,
+      });
+    }
+    if (url.endsWith(`/plans/${prior.id}/amendments`) && init?.method === "POST") {
+      return jsonResponse(amended, 201, { ETag: '"1"', "Idempotency-Replayed": "false" });
+    }
+    const match = url.match(/\/plans\/([^/?]+)$/);
+    if (match && plans.has(match[1])) return jsonResponse(plans.get(match[1]));
+    return jsonResponse({}, 404);
+  });
+
+  // Independent reviewer does not see the lead-only amendment action.
+  const reviewerPlan = makePlan({
+    id: id(3), version: 4, state: "evidence_ready", title: "覆核中計畫",
+    workpapers: [{ id: id(11), title: "底稿", procedure: "查核", conclusion: "結論", sample_ids: [sample.id], created_at: time, created_by: id(2) }],
+    allowed_actions: [],
+  });
+  const rv = await mount(createElement(PlanDetail, { api, plan: reviewerPlan, owners, onSave: () => {} }));
+  try {
+    assert.equal(findButton(rv.container, "建立變更／緊急版本"), undefined);
+  } finally {
+    await rv.unmount();
+  }
+
+  // Lead creating an amendment switches active selection to the new draft without reverting.
+  const view = await mount(createElement(AuditWorkbench, { api }));
+  try {
+    await flush();
+    await click(findButton(view.container, "原核定計畫 · 年度 · 證據已封存"));
+    await flush();
+    assert.match(view.text(), /原核定計畫/);
+    const submitBtn = findButton(view.container, "建立變更／緊急版本");
+    assert.ok(submitBtn);
+    const form = submitBtn.closest("form");
+    form.querySelector('[name="title"]').value = "緊急變更版本";
+    form.querySelector('[name="resource_impact"]').value = "增加 8 小時";
+    await act(async () => {
+      form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    assert.match(view.text(), /變更／緊急關聯原計畫：00000000-0000-4000-8000-000000000001/);
+    assert.match(view.text(), /資源影響：增加 8 小時/);
+    assert.match(view.text(), /S20\.1：計畫待核定/);
+  } finally {
+    await view.unmount();
+  }
+});
