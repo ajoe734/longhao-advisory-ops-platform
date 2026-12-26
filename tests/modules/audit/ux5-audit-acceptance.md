@@ -2,6 +2,28 @@
 
 接回 [UX5-AUDIT 工作包](../../../project/ux-v5-workpackets/UX5-AUDIT.md)，設計基準 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/`（`UC_20.txt`、`S20_1.txt`、`S20_2.txt`、`S20_3.txt`）。對照基準為已合併的 `UX4-AUDIT`（`#62`）與 `UX5-AUDIT-DEV` 至 `DEV-21`（含 [ux5-subflow-behavior.md](ux5-subflow-behavior.md) 列出的 G1–G12 產品缺口）。
 
+## PR #617 第三次交審，Claude2 對 c0e2004 的退修
+
+修前候選 `c0e2004c81453c4521111f91f92abc1aae7078d8`，dev 共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪產品及測試版本 `478fcb402db939c174a48773027551cceee38769`，最後只更新本文件。完整候選見同卡 handoff 及 [PR #617](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/617)。以 `git diff --name-only c0e2004..478fcb40` 列出程式及測試變更。下表取代前輪 C2–3、C-E01 的時間與主體規則，差異表仍列需修改，待獨審及實機驗收。
+
+| 退修／驗收 | 來源與修正邊界 | 修前 → 修後 | 待驗 |
+| --- | --- | --- | --- |
+| P1 期間早於提交日結束便無法結案 | `service._remediate` 按 UTC 驗證缺失建立日 ≤ 起日 ≤ 迄日 ≤ 提交日，缺件仍可待補。舊資料在 `evidence.recheck` 複驗。新事件須晚於最新提交且不晚於複查時點。 | c0e2004 加 7000e50f 測試，D2–8 運作、D9 提交、D9.5 事件、D10 複查回 422，過早及未來期間卻可提交。c650bdbb 三例通過，結案後可提交正式報告。原樣本及其來源、D5、提交同刻、未來事件均拒絕。 | 實際最短運作期間、抽樣方法、風險分級、期限與申報日程均 TBD。 |
+| P2 一次性主體無新樣本，讀取可充當新事件 | `evidence._Recheck.matches` 只用該缺失底稿連結的樣本。保留原主體，其他主體限雙方 internal 且 aggregate_type 和 action 皆相同。查詢仍以指定複查員身分，保留租戶、分類、調閱、核定範圍摘要及分頁檢核。原主體的受限授權不延伸至新主體。 | c0e2004 同動作新案件回 422、讀取可結案。cce35f2b 五例全過。以正式 HTTP 建立第二筆 control_exception。合成帳本注入 M14 `get_accounting_export`、`get_revenue_run`、`list_accounting_exports` 動作，均拒絕。跨租戶、遮罩、異類型、新主體異動作也遭拒。拒絕前後比較版本、缺失、outbox 與回執。 | 未連實際財會系統。依現行 M14 動作名稱排除 get/list 等讀取，新來源動詞需核對。控制成效仍由獨立複查員判斷。 |
+| S20.3 表單與選單 | `Workbench.AssignmentPanel` 說明期間。 `Plan.SubjectPicker` 比對提交與頁面 as_of 至微秒，排除讀取、原樣本、遮罩和不符條件的新主體。 `api.unpack` 僅轉達兩則固定 422 提示。 | 新增 jsdom 案例在舊介面 2 fail，aabd80fd 13 pass。再補 422 錯誤回復，修前 AssignmentPanel 1 fail，478fcb40 13 pass。驗證修正重送及選單送出 M14 事件 UUID。 | 1440×900 合成資料，實機待驗。 |
+| PG 重讀及相容性 | `test_postgres_restart_and_transactions` 增加跨日、新主體、拒絕無寫入、另一程序重讀與快照主體核對。HTTP、事件及資料型別不變，沿用 0007 及既有私有複查快照。 | 無新增 migration。正式 schema 的 hosted 測試在本機跳過。 | 需同 SHA PG16、RLS、重啟及並行回放。 |
+| operational_acceptance_sha | 缺 | 待同候選獨審、CI、合併與營運驗收。 | 不自行寫入。 |
+| ux_v5_acceptance_report | 缺 | 待繁中實機、負向權限、結果未知與恢復原件。 | VM 禁止瀏覽器伺服器。舊 `tests/e2e/ux4_audit/audit-browser.spec.mjs:115–123` 漏送核五欄，待 Supervisor 協調 scope。 |
+
+### 本輪驗證
+
+沿用下節環境變數、四組 pytest 分檔及 Node、build、契約命令。第 2 組直接併入 `tests/e2e/ux5_uat/{test_audit,test_runner}.py`。測試用 TestClient，僅調整 audit 的時鐘並使用合成帳本，未啟動產品服務。
+
+- `python -m pytest -q --tb=short $T/test_ux5_workpaper_response.py -k recheck_window` 在修前加測試為 5 fail，exit 1。c650bdbb 改用 `-k 'cross_day or early_period or future_end'` 為 3 pass，cce35f2b 全五例 pass，皆 exit 0。
+- `node --test --test-name-pattern=AssignmentPanel apps/admin/tests/audit-ux5.test.mjs` 修前 exit 1，完整檔修後 exit 0。478fcb40 管理端建置 exit 0，Vite 提醒 chunk 超過 500 kB。
+- 8b29f2ebe796da31fc49942daf03c55d8947c48c 啟動 Python 四組，後續只改管理端與本文件。依序 141 pass、48 pass / 1 skip、195 pass / 1 skip、30 pass / 5 skip，各 exit 0。合計 414 pass（含離線 UAT）、7 hosted PG16／RLS skip。
+- 478fcb40 的 Node 完整回歸 388 pass、1 hosted Chrome skip，exit 0。validate_contracts、check_contract_generator_parity、validate_docs 各 exit 0，295 operations、555 schemas、74 events。未做外部整合驗收。
+
 ## PR #617 第二次交審，Claude2 退修追蹤
 
 本輪以 `6b55f3cbb6f9c646316983dc982cdf6154f122c1` 為修前基準，dev 共同基底 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`，程式及測試版本 `6d0c1ae123b4505bfd4f923da7155753bddeeb6e`。最後一筆提交只更新本驗收文件，完整候選 SHA 見同卡 handoff 及 [PR #617](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/617)。用 `git diff --name-only 6b55f3cb..6d0c1ae1` 列出本輪修改。§1 的 A 步驟 3、4 和 C 步驟 3、E01 依退修改回「需修改」，保留至獨審及實機驗收。
@@ -181,10 +203,10 @@ done
 | 項目 | UX4／DEV-21 前狀 | UX5 現況 | 差異與補齊實作位置 | 對應測試／證據 |
 | --- | --- | --- | --- | --- |
 | 步驟 1 填根因與可檢驗措施 | 缺（G8） | 已符合（本機，實機待驗） | `AuditRemediationRequest` 新增 `root_cause`、`corrective_actions`、`evidence_asset_ids`、`control_period_start`、`control_period_end`；`Workbench.tsx` `AssignmentPanel` 補齊 `control_period_start`／`control_period_end` 輸入並送出完整結構化欄位 | `test_gap_g8_*`；`apps/admin/tests/audit-ux5.test.mjs` |
-| 步驟 2 提交改善及新控制運作證據（不自關） | 已符合（結構欄位補 G8） | 已符合（本機，實機待驗） | 提交後狀態只轉 `submitted`，責任人／兼任稽核責任人／主查皆不可自行結案 | `test_uc20_c_n01_*`；`test_ux5_uc20_c_*` |
-| 步驟 3 內稽用新樣本獨立驗證，有效才結案 | 需修改（G10a） | 需修改（P1-2） | `_review` 於 `decision=close` 強制要求最新提交含 `evidence_asset_ids`，否則回 `409 AUDIT_OPERATING_PROOF_REQUIRED` | `test_gap_g10a_*`；`qa/test_ux_v4_audit.py`（已依 G10a 補 `evidence_asset_ids`） |
+| 步驟 2 提交改善及新控制運作證據（不自關） | 已符合（結構欄位補 G8） | 需修改（P1） | 提交檢核實際運作期間，狀態只轉 `submitted`，責任人／兼任稽核責任人／主查皆不可自行結案 | `test_uc20_c_n01_*`；`test_ux5_uc20_c_*` |
+| 步驟 3 內稽用新樣本獨立驗證，有效才結案 | 需修改（G10a） | 需修改（P1、P2） | 核對提交後非讀取新事件，`_review` 於 `decision=close` 強制要求最新提交含 `evidence_asset_ids`，否則回 `409 AUDIT_OPERATING_PROOF_REQUIRED` | `test_gap_g10a_*`；`qa/test_ux_v4_audit.py`（已依 G10a 補 `evidence_asset_ids`） |
 | 步驟 4 彙整董事會／適用申報及回執與再發 | 缺（G9、G11） | 已符合（本機，實機待驗） | 新增 `POST /plans/{id}/findings/{finding_id}/recurrence` 與 `related_finding_id` 保留原結案歷史；`AuditBoardReport` 新增 `overdue_count`、`extended_count`、`on_time_closed_count`、`on_time_rate`、`recurrence_count`、`recurrence_rate`、`residual_high_risk_count`（比例採十進位字串、`policy_status: "TBD"`） | `test_gap_g9_*`；`test_gap_g11_*`；`test_ux5_uc20_c_*` |
-| 例外 `UX5-UC-20-C-E01` 措施只是宣導、缺少運作證明 | 缺（G10a、G10b） | 需修改（P1-2） | 欠缺運作證明擋下結案（`409 AUDIT_OPERATING_PROOF_REQUIRED`）；`AuditFindingReview` 新增 `unmet_conditions` 退回清單且原期限不歸零 | `test_uc20_c_e01_*`；`test_gap_g10a_*`；`test_gap_g10b_*` |
+| 例外 `UX5-UC-20-C-E01` 措施只是宣導、缺少運作證明 | 缺（G10a、G10b） | 需修改（P1、P2） | 欠缺運作證明擋下結案（`409 AUDIT_OPERATING_PROOF_REQUIRED`）；`AuditFindingReview` 新增 `unmet_conditions` 退回清單且原期限不歸零 | `test_uc20_c_e01_*`；`test_gap_g10a_*`；`test_gap_g10b_*` |
 | 例外 `UX5-UC-20-C-E02` 改善逾期需展延 | 已符合（報告指標補 G11） | 已符合 | 沿用 `finding_extension.py`（DEV-18–20）；修復結案後 `original_overdue` 保留曾經逾期紀錄，公開 `AuditPlanDetail.findings` 與報告顯示 `extensions`、`effective_due_on` 及逾期／展延統計 | `test_uc20_c_e02_*`；`test_ux5_finding_extension_http.py`；`test_gap_g11_*` |
 
 ### 1.4 畫面與 UX5-FOUNDATION 共用狀態（S20.1、S20.2、S20.3）
