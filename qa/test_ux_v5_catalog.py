@@ -17,6 +17,7 @@ import pytest
 
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from modules.catalog import CatalogRepository, PortfolioCatalogService
+from modules.catalog.synthetic import SyntheticCatalogSync
 from modules.catalog.service_impact import ServiceLink, ServiceLinkSnapshot
 from modules.pantheon_intake.domain import ActorContext, ForbiddenError
 from qa.test_ux_v4_catalog import catalog_snapshot, client as client, ingest as signed_ingest
@@ -52,7 +53,8 @@ class Links:
 
 
 class Adapter:
-    def __init__(self, http, links, repository, scoped):
+    def __init__(self, http, links, repository, scoped, sync):
+        self.sync = sync
         self.http, self.links, self.repository, self.scoped = http, links, repository, scoped
 
     def call(self, who, method, path, *, version=None, key=None, **options):
@@ -81,7 +83,15 @@ class Adapter:
             response = self.review(record, who, action)
             assert response.status_code == 200, response.text
             record = response.json()
-        return record
+        return self.accept(record) if record["listing_state"] == "approved" else record
+
+    def accept(self, record):
+        assert record["customer_visible"] is False
+        self.sync.acknowledge(record["id"], record["reviews"][-1]["id"])
+        response = self.call("product-operator", "POST", f"{BASE}/{record['id']}/sync-checks",
+                             version=record["version"], json={})
+        assert response.status_code == 200 and response.json()["customer_visible"] is True, response.text
+        return self.get(record)
 
     def bound(self, record, name, who="compliance-reviewer"):
         return self.call(who, "GET", f"{BASE}/{record['id']}/{name}", params={
@@ -129,11 +139,13 @@ def adapter():
         )
 
     app = FastAPI()
-    app.include_router(create_fastapi_router(PortfolioCatalogService(repository, service_links=links), resolve), prefix="/api/v1")
+    sync = SyntheticCatalogSync(TENANT)
+    service = PortfolioCatalogService(repository, service_links=links, external_sync=sync)
+    app.include_router(create_fastapi_router(service, resolve), prefix="/api/v1")
     links.set(MODEL, active_service=SERVICE, pending_signature=APPLICATION, pending_delivery=DELIVERY, contract_terminated=ENDED)
     links.set(OTHER_MODEL, active_service=OTHER_SERVICE)
     with TestClient(app) as http:
-        yield Adapter(http, links, repository, scoped)
+        yield Adapter(http, links, repository, scoped, sync)
 
 
 def treatment(impact):
@@ -193,6 +205,7 @@ def test_uc02_b_material_change_needs_a_current_plan_and_hands_over_affected_cus
     handoff, = adapter.events("portfolio.catalog_reassessment_required")
     assert (handoff["portfolio_ref"], handoff["affected_service_refs"], handoff["affected_application_refs"]) == (
         MODEL, [SERVICE], [APPLICATION])
+    adapter.accept(approved.json())
     assert adapter.public() == {MODEL: 2, OTHER_MODEL: 1}
 
 
@@ -247,6 +260,8 @@ def test_uc02_c_resume_needs_research_and_restores_only_valid_services(adapter):
     summary = done.json()["resume_summary"]
     assert (summary["resumed_service_refs"], summary["replay_stale_signals"]) == ([SERVICE], False)
     assert [(row["service_ref"], row["reason"]) for row in summary["non_resumable_services"]] == [(ENDED, "contract_terminated")]
+    assert adapter.public() == {OTHER_MODEL: 1}
+    adapter.accept(done.json())
     assert adapter.public() == {MODEL: 1, OTHER_MODEL: 1}
 
 

@@ -219,6 +219,13 @@ def create_fastapi_router(service: PortfolioCatalogService, context_resolver: Ca
     controller = CatalogController(service)
     router = APIRouter(tags=["M05", "catalog"])
 
+    def bind_runtime(runtime):
+        from .composition import bind_catalog
+
+        controller.service = bind_catalog(runtime, service)
+
+    router.bind_runtime = bind_runtime
+
     def endpoint_for(operation_id: str, method: str) -> Callable[..., Any]:
         async def endpoint(request: Request) -> JSONResponse:
             context = context_resolver(request)

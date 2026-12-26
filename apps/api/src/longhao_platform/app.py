@@ -69,6 +69,7 @@ class PlatformRuntime:
     ):
         self.config = config
         self.catalog = catalog
+        self._catalog_external_sync = None
         # Keep the verified issuer adapter separate from the policy-resolved
         # principal. People changes take effect for every normal HTTP request,
         # while development identity discovery still reports the issuer's fixed
@@ -114,9 +115,26 @@ class PlatformRuntime:
             register_compliance(runtime)
         return runtime
 
+    @property
+    def catalog_external_sync(self):
+        return self._catalog_external_sync
+
+    @catalog_external_sync.setter
+    def catalog_external_sync(self, port):
+        """Configured hosts inject a verified, read-only receipt adapter before discovery."""
+        from modules.decision.composition import require_trusted
+
+        if self.config.synthetic_providers:
+            raise RuntimeError("synthetic M05 cannot use configured catalogue adapters")
+        require_trusted(port, "read")
+        self._catalog_external_sync = port
+
     def include_router(self, router: Any) -> None:
         if router in self.routers:
             raise PlatformError(500, "DUPLICATE_ROUTER")
+        bind = getattr(router, "bind_runtime", None)
+        if bind is not None:
+            bind(self)
         self.routers.append(router)
 
     def register_work_item_source(self, source: WorkItemSource) -> None:

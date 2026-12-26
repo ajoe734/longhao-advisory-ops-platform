@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[3]
 def test_catalog_page_times_are_utc_on_a_taipei_host(harness, monkeypatch):
     """All three page envelopes use the same UTC instant, independent of host settings."""
     record = harness.approve_through_http(harness.ingest(_snapshot()).json())
+    harness.accept(record)
     try:
         with monkeypatch.context() as env:
             env.setenv("TZ", "Asia/Taipei")
