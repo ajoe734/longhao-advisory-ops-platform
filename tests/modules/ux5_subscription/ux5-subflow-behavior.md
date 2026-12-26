@@ -1287,3 +1287,51 @@ python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'decision_shee
 # F
 python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py -k reassessment_due_blocks
 ```
+
+### 11.19 回歸、跨模組驗證與交接
+
+本機使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5、npm 10.9.9。產品與測試的最後提交為 `053dadf4299efcef9b1d41088dca369a9751416e`，其後只補本證據文件。從儲存庫根目錄執行。所有 TestClient 檢查的外部網站、簽署、原件及金流均為合成環境。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+# G
+python3 -m pytest -q --tb=short tests/modules/ux5_subscription -k 'uc04_c_ or review_r1 or decision_sheet_agrees_with_acceptance_for_two_services'
+# H
+python3 -m pytest -q --tb=short qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py
+# I
+python3 scripts/validate_docs.py && python3 scripts/validate_contracts.py && python3 scripts/validate_sql.py && python3 scripts/check_contract_generator_parity.py && python3 -m longhao_platform.main --check
+# J
+npm run build --prefix apps/admin && node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs
+git diff --check bf405c5f..HEAD
+```
+
+| 項目 | 版本、退出碼與讀回 | 邊界 |
+| --- | --- | --- |
+| D、G、H | D、H 在 `f4041665` 分別 47、40 passed。接入 MATCH 後 G 在 `f52f7dcd` 21 passed、69 deselected。D、H 在 `053dadf4` 分別 54、41 passed。均退出 0。 | G 含雙服務六案、回執查回、獨立續期與重送防重。FastAPI TestClient 有 httpx 棄用警告。 |
+| I、J | `053dadf4` 均退出 0。237 驗收項、271 操作、500 schemas、69 事件、493 正例、510 反例。正式 SQL 14 檔 2819 句語法通過，契約產生器一致，14 個模組載入。建置通過，有超過 500 kB 的 chunk。Node 92 passed、2 skipped。 | 沿用 API、事件及 RBAC，無 migration。未在 VM 啟動服務。1440×900、1280×800 Chrome 交 hosted 執行。 |
+| 七檔原通知 | `053dadf4` 依 §10.6 原命令，僅將 `test_gap_f_e04_refusing` 改為 `test_gap_f_e04_`，退出 1，18 passed、5 failed、216 deselected。 | MATCH C-N01、SERVICE D-E03、歸屬 C-E03 與 F-E01、機會 F-E04 仍使用無法核對的終止原件，HTTP 422 `termination_notice_mismatch`。四檔不在本卡寫入範圍。各原件欄位及 helper 見 §10.11、§11.11。 |
+| `operational_acceptance_sha` | 未取得，PR #607 草稿，待 Antigravity2 同版獨審、CI 及實際合併。 | §10.1 四項仍以同一分支的實際回歸結果核對。前輪合併及測試合併不作本輪驗收。 |
+| `ux_v5_acceptance_report` | 未取得。§8 差異表及 §11.17–19 是開發證據。 | 仍需合併版驗證。§8.7、§11.11、§11.13 的外部回執、授權、自動續訂、PG 儲存及制度核定限制保留。 |
+
+[OPPORTUNITY #619](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/619) 的交審版另以唯讀合併樹 `b47370d320b06a02df68ecab114fe48c9eb74b42` 檢查，沒有改動任一分支。以下退出 1，2 passed、1 failed、38 deselected。歸屬 C-E03、F-E01 已通過。F-E04 的原通知也已核實，測到期時點第 610 行仍預期 active，實際讀回 revoked。原線整合時保留截止前一微秒仍有效、到點即撤權與排程後終止的驗證，見 §10.9。此結果不抵本卡七檔失敗。
+
+```bash
+D=$(mktemp -d)
+tree=$(git merge-tree --write-tree 053dadf4299efcef9b1d41088dca369a9751416e 402a370c7debd48a35bab03221cf2400bd7ccb8c)
+git archive "$tree" | tar -x -C "$D"
+cd "$D"
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short \
+  tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py \
+  tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py \
+  -k 'test_gap_f_e04_ or test_c_e03_refund_and_termination or test_f_e01_an_active_annual'
+```
+
+### 11.20 上輪 PR #607 的 hosted 結果
+
+[Run 51963546532](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51963546532) 的 PR head 是 `1a788baa67d363200b31dad9f5b09d6b825d3e0d`。六個工作均已結束，五個成功，一個失敗。此版早於 §11.17–19 的修改。
+
+- [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51963546532/job/160662043077) 直接檢出該 head，離線 1185 passed，TAP 3564 passed、0 failed、0 skipped。第 223、224 項為申辦矩陣、承接及變更抽屜的 1440×900、1280×800 繁中鍵盤操作。[原件 17918951645](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51963546532/artifacts/17918951645)。
+- [PG16](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51963546532/job/160662043032) 在測試合併 `07ba1a3a3e54cd57347568c9a9584c67e93a00d9`（base `63967ad1e6b3ffa1c912bcd569de1517384bf50f`）執行，16.16 共 56 檔 1524 passed。未含申辦儲存診斷。
+- [完整模組](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51963546532/job/160662042984) 於同一測試合併執行 `python scripts/run_module_tests.py qa` 退出 1。M02 47 passed、QA 457 passed、P 87 passed 與 §8.4.4 三項 failed。另有 MATCH C-N01、歸屬 C-E03 與 F-E01、SERVICE D-E03 的四項通知失敗。診斷 F-E04 另跑，詳見 §11.19。
+
+本輪提交的實際 head、CI checkout、失敗及原件連結記在 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607)。兩項驗收仍待獨立審查及合併後執行。
