@@ -2,6 +2,8 @@
 
 接回母卡 [UX5-SUBSCRIPTION](../../../project/ux-v5-workpackets/UX5-SUBSCRIPTION.md) 第 4 節的 UC-04-A 至 UC-04-D（對應 W01 至 W04）及差異表；規格另據 [UC_04.txt](../../../docs/ux-v5/text/UC_04.txt)。本卡只新增兩個指定檔案（本文件與 [test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)），未修改任何產品程式、既有測試、`qa/`、`tests/modules/subscriptions/`、`tests/modules/contracts_entitlements/` 或 CI。
 
+**本文件第 1 至 6 節保留 DEV-6 當時的基準、命令與結果。G3、G6a、G7、G8 之後已由母卡修復，修復紀錄見[第 7 節](#7-母卡修復紀錄g3g6ag7g8-與-checkout-一般錯誤)，現況與差異表見[第 8 節](#8-差異表uc-04-與-s041-至-s043)。原 G4 案例 `gap_g4_cannot_revise_*` 修復後改名為 `b_e01_a_returned_signature_can_be_signed_again_*`。**
+
 **13 個案例（4 個正常、9 個例外）均有具名實跑測試，對照規格仍有 9 項產品缺口（G1 至 G9，其中 G6 拆為 G6a、G6b，共 10 個 `strict xfail`，另計且不算作通過）。`B-E02` 的通過測試只涵蓋注入付款條件後的 M02 反應，原款項關聯與退款完成未驗證（見第 3 節與 5.1）。** 原卡 `UX5-SUBSCRIPTION` 的狀態、候選、瀏覽器畫面證據、`UX5-FOUNDATION` 前置及外部驗收全部保留；專用工作區的 `ProgressPanel` 草稿不屬本次交付，未重套。
 
 ## 1. 基準核對與既有測試引用（不重寫）
@@ -68,13 +70,13 @@ python scripts/check_public_repository.py
 | --- | --- | --- | --- | --- | --- | --- |
 | `UX5-UC-04-A-N01` | 步驟 1 簽署≠承接≠啟用；步驟 2 授權確認；步驟 3 收款依契約政策；步驟 4 並行獨立權益；步驟 5 前台回執 | `test_uc04_a_n01_new_subscription_separates_signing_acceptance_payment_activation_and_sync`、`test_uc04_a_n01_gap_g1_contract_policy_payment_not_required_still_hardcodes_payment_gate` | v4 `test_model_signal_payment_and_receipt[False]`；`test_uat_m02_001`、`002`、`003`、`010`；DEV-5 `test_concurrent_same_tenant_handoff_binds_only_one_application` | `PASS` + `XFAIL (G1)` | `subscriptions/service.py` `create`(L183)、`progress`(L286)、`_active_ids`(L360–368)、`sync_active`(L370–395)；`contracts_entitlements/service.py` `decide_company_acceptance`(L349)、`_compute_target`(L1077–1096) | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g1` |
 | `UX5-UC-04-A-E01` | 簽署缺失／版本錯誤維持待查，不可成立；查原簽署並重簽後保留原事件 | `test_uc04_a_e01_missing_or_mismatched_signature_blocks_and_recovers_with_history`、`test_uc04_a_e01_gap_g2_failed_signature_session_not_distinguished_or_queryable` | `test_uat_m02_006`、`008`；`test_regression_f2_package_hash_mismatch_persists_session_failure`、`test_regression_f6_create_customer_signature_replay_does_not_duplicate_provider_session` | `PASS` + `XFAIL (G2)` | `contracts_entitlements/service.py` `create_customer_signature`(L215)、`receive_customer_signature`(L268)；`contracts_entitlements/http.py` `ROUTES`(L171–184)；`subscriptions/service.py` `progress`(L319–320) | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g2` |
-| `UX5-UC-04-A-E02` | 服務起始日期未到不提前開通；到期自動重驗條件後啟用 | `test_uc04_a_e02_future_start_date_holds_eligible_without_early_activation_and_rechecks_gates`、`test_uc04_a_e02_gap_g3_no_automatic_due_start_activation_worker_or_waiting_start_state` | `test_regression_f4_evaluate_entitlements_suspends_when_live_gates_fail`、`test_regression_f4_evaluate_entitlements_rejects_evaluation_before_acceptance` | `PASS` + `XFAIL (G3)` | `contracts_entitlements/service.py` `_compute_target`(L1090–1091)；`subscriptions/service.py` `progress`(L332)；`workers/tasks/contracts_entitlements/tasks.py` `EntitlementRecheckWorker`(L223) | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g3` |
+| `UX5-UC-04-A-E02` | 服務起始日期未到不提前開通；到期自動重驗條件後啟用 | `test_uc04_a_e02_future_start_date_holds_eligible_without_early_activation_and_rechecks_gates`、`test_uc04_a_e02_due_start_activates_automatically_once_and_syncs_the_website`、`test_uc04_a_e02_due_start_does_not_activate_when_aml_was_denied_while_waiting` | `test_regression_f4_evaluate_entitlements_suspends_when_live_gates_fail`、`test_regression_f4_evaluate_entitlements_rejects_evaluation_before_acceptance` | `PASS`（G3 已修，見第 7 節） | `contracts_entitlements/service.py` `_compute_target`(L1090–1091)；`subscriptions/service.py` `progress`(L332)；`workers/tasks/contracts_entitlements/tasks.py` `EntitlementRecheckWorker`(L223) | 無 |
 | `UX5-UC-04-B-N01` | 步驟 1 中性限制（不露 AML 細節）；步驟 2 補正／不承接；步驟 3–4 重評或結束；步驟 5 保留原契約 | `test_uc04_b_n01_neutral_aml_block_request_changes_remediation_and_reject_preserves_existing_contract` | v4 `test_reject_upgrade`；DEV-2 `ux5-progress-load-recovery.test.mjs`；DEV-3/DEV-4 承接工作台重入與宿主補丁 | `PASS` | `subscriptions/service.py` `progress`(L321–328)；`contracts_entitlements/service.py` `decide_company_acceptance`(L349–488) | 無（已測範圍通過；AML 命中、調查、核准均走 M04 正式 API；UI 抽屜與防重整合留母卡與 DEV-4） |
 | `UX5-UC-04-B-E01` | 補正期間變更服務選項／評估版本，原版不可直接核准；延續原案版本鏈重簽 | `test_uc04_b_e01_terms_change_during_remediation_blocks_approving_old_version`、`test_uc04_b_e01_gap_g4_cannot_revise_and_resign_service_selection_on_same_application_chain` | `test_uat_m02_007`；`test_regression_f3_decide_company_acceptance_rejects_mismatched_package_version`；DEV-5 `test_terms_digest_exposes_application_change_after_binding` | `PASS` + `XFAIL (G4)` | `subscriptions/service.py` `guard_terms`(L255–284)；`contracts_entitlements/service.py` `create_customer_signature`(L229–230)；`customer_identity_application/service.py` | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g4` |
 | `UX5-UC-04-B-E02` | 已付款但不承接：顯示不承接與原款項處理中，不改不承接結論、保留原有服務 | `test_uc04_b_e02_reject_with_injected_payment_condition_queues_one_refund_review_and_keeps_existing_service`、`test_uc04_b_e02_gap_g5_pre_acceptance_m14_payment_not_linked_or_refundable_without_contract` | `test_uat_m02_004_rejecting_an_already_paid_application_queues_refund_not_payout` | `PASS`（限注入範圍）+ `XFAIL (G5)`。`PASS` 只證明：M02 付款條件已存在時，不承接會建 1 筆 `refund_review`、0 份新契約，且原契約仍有效。該條件由測試直接寫入替身，M14 並無此款項；正式路徑在無契約時 `matches_payment` 回 `False`，到不了此狀態。**未驗**：原款項關聯（G5 缺口）、退款完成後不承接結論不變（被 G5 阻擋） | `contracts_entitlements/service.py` `decide_company_acceptance`(L394–397)；`subscriptions/service.py` `matches_payment`(L397–416)；`longhao_platform/synthetic_projections.py` `project_payment_condition`(L242–249)；`finance_control/service.py` `_refund_request`(L1183–1187) | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g5` |
-| `UX5-UC-04-C-N01` | 步驟 1 內部權益與前台分欄；步驟 2–3 未知先查原結果並回補證據；步驟 4 安全重試；步驟 5 核對可用 | `test_uc04_c_n01_unknown_activation_recovers_original_receipt_without_duplicate_subscription`、`test_uc04_c_n01_gap_g6a_recovered_receipt_has_no_local_backfill_timestamp`、`test_uc04_c_n01_gap_g6b_no_authorized_retry_for_unexecuted_activation_with_valid_entitlement` | v4 `test_model_signal_payment_and_receipt[True]`；DEV-5 `test_unknown_activation_sync_preserves_key_across_reconnect_without_second_submission`、`test_two_workers_reserve_and_submit_activation_only_once` | `PASS` + `XFAIL (G6a)` + `XFAIL (G6b)` | `subscriptions/service.py` `sync_active`(L370–395)；`subscriptions/http.py` | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g6` |
-| `UX5-UC-04-C-E01` | 查原結果仍未知：維持等待來源確認與查詢計畫，查明前禁止另一筆開通或收款 | `test_uc04_c_e01_persistent_unknown_blocks_second_activation_and_preserves_original_event`、`test_uc04_c_e01_gap_g7_unknown_sync_omits_event_id_next_poll_schedule_and_incident_escalation` | DEV-5 `test_unknown_activation_sync_preserves_key_across_reconnect_without_second_submission`、`test_same_request_key_same_content_replays_different_content_rejected` | `PASS` + `XFAIL (G7)` | `subscriptions/service.py` `create`(L183–199)、`progress`(L334)、`sync_active`(L386–392) | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g7` |
-| `UX5-UC-04-C-E02` | 恢復前契約已終止：停止舊重試，不重啟舊約，新訂閱須新申辦 | `test_uc04_c_e02_terminated_contract_before_recovery_blocks_reactivation_and_requires_new_application`、`test_uc04_c_e02_gap_g8_progress_still_reports_unknown_and_locked_after_contract_terminated` | `test_uat_m02_011`、`012`；DEV-5 `test_activation_sync_scope_and_receipt_must_match_the_binding` | `PASS` + `XFAIL (G8)` | `subscriptions/service.py` `create`(L200–203)、`progress`(L332–334)、`_active_ids`(L360–368)、`sync_active`(L370–381) | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g8` |
+| `UX5-UC-04-C-N01` | 步驟 1 內部權益與前台分欄；步驟 2–3 未知先查原結果並回補證據；步驟 4 安全重試；步驟 5 核對可用 | `test_uc04_c_n01_unknown_activation_recovers_original_receipt_without_duplicate_subscription`、`test_uc04_c_n01_recovered_receipt_keeps_provider_and_local_backfill_times`、`test_uc04_c_n01_receipt_returned_by_the_submission_is_not_a_backfill`、`test_uc04_c_n01_gap_g6b_no_authorized_retry_for_unexecuted_activation_with_valid_entitlement` | v4 `test_model_signal_payment_and_receipt[True]`；DEV-5 `test_unknown_activation_sync_preserves_key_across_reconnect_without_second_submission`、`test_two_workers_reserve_and_submit_activation_only_once` | `PASS`（G6a 已修，見第 7 節）+ `XFAIL (G6b)` | `subscriptions/service.py` `sync_active`(L370–395)；`subscriptions/http.py` | `python -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k gap_g6` |
+| `UX5-UC-04-C-E01` | 查原結果仍未知：維持等待來源確認與查詢計畫，查明前禁止另一筆開通或收款 | `test_uc04_c_e01_persistent_unknown_blocks_second_activation_and_preserves_original_event`、`test_uc04_c_e01_unknown_sync_shows_original_event_next_check_and_escalation`、`test_uc04_c_e01_unanswered_lookup_blocks_the_first_submission` | DEV-5 `test_unknown_activation_sync_preserves_key_across_reconnect_without_second_submission`、`test_same_request_key_same_content_replays_different_content_rejected` | `PASS`（G7 已修，見第 7 節） | `subscriptions/service.py` `create`(L183–199)、`progress`(L334)、`sync_active`(L386–392) | 無 |
+| `UX5-UC-04-C-E02` | 恢復前契約已終止：停止舊重試，不重啟舊約，新訂閱須新申辦 | `test_uc04_c_e02_terminated_contract_before_recovery_blocks_reactivation_and_requires_new_application`、`test_uc04_c_e02_progress_stops_activation_after_contract_terminated` | `test_uat_m02_011`、`012`；DEV-5 `test_activation_sync_scope_and_receipt_must_match_the_binding` | `PASS`（G8 已修，見第 7 節） | `subscriptions/service.py` `create`(L200–203)、`progress`(L332–334)、`_active_ids`(L360–368)、`sync_active`(L370–381) | 無 |
 | `UX5-UC-04-D-N01` | 步驟 1–2 並行獨立契約與續約；步驟 3–4 指定終止保留其他契約；步驟 5 停止未履約認列 | `test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_contracts_and_stop_revenue` | `test_uat_m02_005`、`009`、`012`；`test_regression_f4_terminate_contract_records_entitlement_decision`、`test_regression_f6_create_contract_amendment_processes_all_selections_and_bumps_contract_version` | `PASS` | `contracts_entitlements/service.py` `create_contract_amendment`(L536–601)、`terminate_contract`(L603–696)；`finance_control/service.py` `create_invoice`(L226–228)、`run_revenue_recognition`(L803–806) | 無 |
 | `UX5-UC-04-D-E01` | 客戶不同意新價或升級：新申辦拒絕／撤回，原有效契約不變 | `test_uc04_d_e01_customer_declines_upgrade_leaves_original_contract_intact` | v4 `test_fixed_catalog_and_checkout_use_actual_m01` | `PASS` | `customer_identity_application/service.py` `withdraw_application`(L573–614)；`subscriptions/service.py` `progress`(L332、L335) | 無 |
 | `UX5-UC-04-D-E02` | 退費執行待查：契約已終止與退款待查兩條時間線獨立，查明僅更新財務不改終止日 | `test_uc04_d_e02_unknown_refund_preserves_termination_date_and_confirmation_updates_finance_only` | `test_regression_f5_refund_confirmed_enqueues_and_runs_an_entitlement_recheck` | `PASS` | `contracts_entitlements/service.py` `terminate_contract`(L633–637)；`finance_control/service.py` `execute_refund`(L1419–1526)、`receive_refund_webhook`(L1528–1578)、`_finalize_refund_confirmed`(L1580–1644) | 無（`UX5-REFUND` 與 S04.3 跨模組讀模型協調見第 4 節） |
@@ -88,13 +90,13 @@ python scripts/check_public_repository.py
 | --- | --- | --- | --- | --- | --- | --- |
 | **G1** | `A-N01` 步驟 3 | 以 `payment_condition_version="payment-not-required-v1"` 承接並執行 `POST /contracts/{id}/entitlement-evaluations`（無付款） | `contract["state"] == "accepted"`（未生效） | 依契約付款條件判斷，非一律硬寫付款才生效 | `apps/api/src/modules/contracts_entitlements/service.py` `_compute_target`(L1094)；`apps/api/src/modules/subscriptions/service.py` `_active_ids`(L362) | **協調 `UX5-PRICING`**：先定案契約付款條件欄位與 `quote-lifecycle.sql` 交接契約，再改 M02/subscriptions 聚合 |
 | **G2** | `A-E01` | 簽署回呼 `document_sha256` 不符後查 `GET /subscriptions/applications/{id}` 與 `GET /applications/{id}/customer-signature` | `customer_signature.state == "pending"`（且 `id=None`）；GET 端點回 `405 Method Not Allowed` | 簽署狀態須區分待簽／待查／失敗，且可唯讀查原簽署會話 | `apps/api/src/modules/subscriptions/service.py` `progress`(L319–320)；`apps/api/src/modules/contracts_entitlements/http.py` `ROUTES`(L171–184) | `UX5-SUBSCRIPTION` 內（若新增 HTTP 路徑須先經 API steward 審核 OpenAPI） |
-| **G3** | `A-E02` | 未來 `intended_effective_at` 已付款，推進時鐘後僅執行 `world.tick()`（不手動呼叫 `evaluate_entitlements`） | 起始日前 `progress.entitlement.state == "locked"`（M02 實際為 `eligible`）；到期後不會自動生效 | 起始日前顯示「已完成前置／等待起始」，到期由背景工作自動重驗條件並啟用 | `apps/api/src/modules/subscriptions/service.py` `progress`(L332)；`workers/tasks/contracts_entitlements/tasks.py` `EntitlementRecheckWorker`(L223) | `UX5-SUBSCRIPTION` 內 |
+| **G3**（已修，第 7 節） | `A-E02` | 未來 `intended_effective_at` 已付款，推進時鐘後僅執行 `world.tick()`（不手動呼叫 `evaluate_entitlements`） | 起始日前 `progress.entitlement.state == "locked"`（M02 實際為 `eligible`）；到期後不會自動生效 | 起始日前顯示「已完成前置／等待起始」，到期由背景工作自動重驗條件並啟用 | `apps/api/src/modules/subscriptions/service.py` `progress`(L332)；`workers/tasks/contracts_entitlements/tasks.py` `EntitlementRecheckWorker`(L223) | `UX5-SUBSCRIPTION` 內 |
 | **G4** | `B-E01` | `request_changes` 將申辦轉 `review_in_progress` 後，呼叫 `POST /applications/{id}/customer-signature` 重簽 | `409 application_not_signable`；M01 亦無更新原案 `service_selections` 之端點 | 原案版本鏈可補正並產生新版條款、重驗適合度／價格並重新簽署 | `apps/api/src/modules/contracts_entitlements/service.py` `create_customer_signature`(L229–230)；`apps/api/src/modules/customer_identity_application/service.py` | **協調 `UX5-PRICING`**：新報價／條款版本鏈須與 `PRICING` 交接協議對齊，避免兩卡同時改 `subscriptions` |
 | **G5** | `B-E02` | 未承接前經 M14 `POST /finance/payment-intents`（無 `invoice_id`）+ `POST /webhooks/payments` 付款成功，再 `decide_company_acceptance(decision="reject")` | M02 `refund_review` 工作數為 `0`（因 `matches_payment` 在 `contract is None` 回 `False`，投影丟棄款項）；M14 付款雖為 `paid`，但 `invoice_id=None` 且掛在 `_placeholder_customer_id`(L295) 的佔位客戶上，以真實客戶送 `POST /finance/refunds/preview` 得 `422 customer_id does not match the original payment`(L1179–1180)；依讀碼，即使客戶相符仍會因 `payment_invoice_not_found`(L1183–1184) 拒收。此退款拒收由一次性探針觀測，不在 `gap_g5` 斷言內 | 已付款不承接必須保留原款項關聯並建退款追蹤（不另建第二筆應收） | `apps/api/src/modules/subscriptions/service.py` `matches_payment`(L397–416)；`apps/api/src/longhao_platform/synthetic_projections.py` `project_payment_condition`(L242–249)；`apps/api/src/modules/finance_control/service.py` `create_payment_intent`(L295)、`_refund_request`(L1179–1187) | **協調 `UX5-REFUND`**：先對齊無契約預收款之 M14 退款契約與寫入順序，再接回 `matches_payment` 與 M02 投影 |
-| **G6a** | `C-N01` 步驟 3 | 開通 `unknown` 後，外部完成原開通，`lookup()` 查得原回執並由 `world.tick()` 回補 | 狀態轉 `acknowledged`、`receipt.received_at` 保留，但 `progress.legendflow` 只有 `state`、`receipt` 兩欄 | 同時保留外部完成時點與本地回補時點（測試暫以 `backfilled_at` 為欄位名） | `apps/api/src/modules/subscriptions/service.py` `sync_active`(L392)、`progress`(L334) | `UX5-SUBSCRIPTION` 內 |
+| **G6a**（已修，第 7 節） | `C-N01` 步驟 3 | 開通 `unknown` 後，外部完成原開通，`lookup()` 查得原回執並由 `world.tick()` 回補 | 狀態轉 `acknowledged`、`receipt.received_at` 保留，但 `progress.legendflow` 只有 `state`、`receipt` 兩欄 | 同時保留外部完成時點與本地回補時點（測試暫以 `backfilled_at` 為欄位名） | `apps/api/src/modules/subscriptions/service.py` `sync_active`(L392)、`progress`(L334) | `UX5-SUBSCRIPTION` 內 |
 | **G6b** | `C-N01` 步驟 4 | 維持 `unknown`、`lookup()` 為 `None`、契約 `effective` 且權益 `active`，以 `contract-operator` 呼叫 `POST /subscriptions/applications/{id}/activation-sync/retry` | `404`；原命令重送 0 次，狀態仍為 `unknown`；`submissions` 維持 1 筆，契約與付款筆數不變 | 恢復前重驗契約與權益有效後，以同一業務命令重送 1 次並取得回執，不另建訂閱、契約或付款 | `apps/api/src/modules/subscriptions/http.py`；`apps/api/src/modules/subscriptions/service.py` `sync_active`(L386–392) | `UX5-SUBSCRIPTION` 內（新增端點須先經 API steward 審核 OpenAPI） |
-| **G7** | `C-E01` | 開通結果持續 `unknown` 時查詢 `GET /subscriptions/applications/{id}` | `progress.legendflow` 僅 `{"state": "unknown", "receipt": None}` | 顯示原開通事件識別、下次查詢計畫與升級故障狀態 | `apps/api/src/modules/subscriptions/service.py` `progress`(L334)、`sync_active`(L386–392) | `UX5-SUBSCRIPTION` 內；故障升級與 `UX5-OPS` 協調 |
-| **G8** | `C-E02` | 開通 `unknown` 期間終止契約並撤銷權益後查詢 `GET /subscriptions/applications/{id}` | `legendflow.state == "unknown"`、`entitlement.state == "locked"`（M02 實際為 `revoked`） | 顯示「不可恢復：權益已失效／停止舊重試」，不得混淆為待付 `locked` | `apps/api/src/modules/subscriptions/service.py` `progress`(L332–334) | `UX5-SUBSCRIPTION` 內 |
+| **G7**（已修，第 7 節） | `C-E01` | 開通結果持續 `unknown` 時查詢 `GET /subscriptions/applications/{id}` | `progress.legendflow` 僅 `{"state": "unknown", "receipt": None}` | 顯示原開通事件識別、下次查詢計畫與升級故障狀態 | `apps/api/src/modules/subscriptions/service.py` `progress`(L334)、`sync_active`(L386–392) | `UX5-SUBSCRIPTION` 內；故障升級與 `UX5-OPS` 協調 |
+| **G8**（已修，第 7 節） | `C-E02` | 開通 `unknown` 期間終止契約並撤銷權益後查詢 `GET /subscriptions/applications/{id}` | `legendflow.state == "unknown"`、`entitlement.state == "locked"`（M02 實際為 `revoked`） | 顯示「不可恢復：權益已失效／停止舊重試」，不得混淆為待付 `locked` | `apps/api/src/modules/subscriptions/service.py` `progress`(L332–334) | `UX5-SUBSCRIPTION` 內 |
 | **G9** | `D-E03` | `POST /contracts/{id}/amendments` 分別傳入重疊期（`starts_at + 10d`）與空窗期（`ends_at + 10d`） | 兩者皆靜默回傳 `201`（重疊時 `service.py:575` 靜默改寫為 `max(effective_at, predecessor.ends_at)`） | 顯示日期差異與重複價金影響並阻擋未經客戶同意之靜默改期 | `apps/api/src/modules/contracts_entitlements/service.py` `create_contract_amendment`(L575–576) | **協調 `UX5-PRICING`**：續約／換期價金與同意版次須與 `PRICING` 協調後再改 |
 
 G6b 的限制：
@@ -158,3 +160,391 @@ G6b 的限制：
 - DEV-4 [acceptance-host.patch](../../../project/ux-v5-evidence/UX5-SUBSCRIPTION/acceptance-host.patch) 之正式接回與 DEV-5 PostgreSQL repository 替換。
 - G1–G9 的產品修復（須依 §4 由 Supervisor 協調 `UX5-PRICING`、`UX5-REFUND` 與 API steward）。
 - 真實 LegendFlow、電子簽章、金流與 KYC/AML 外部整合契約測試。
+
+## 7. 母卡修復紀錄：G3、G6a、G7、G8 與 Checkout 一般錯誤
+
+基準 `origin/dev@6ab5e3f14b9d442e9295eb003ec03da0298d4741`。修復前先在該版本的獨立匯出目錄以 `--runxfail -k gap_g` 重跑 G1 至 G9：10 案全部停在 `SpecGap`，沒有 fixture 或前置條件錯誤。
+
+### 7.1 逐項結果
+
+| Finding | 修改位置 | 舊版重現 → 修正版結果 | 測試 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| **G8** 契約終止後仍顯示待查與待付 | `subscriptions/service.py` `_entitlement_state`、`_activation`；`ProgressPanel.tsx` `ActivationNotice` | `('unknown', 'locked')`，M02 為 `revoked` → `stopped`、`revoked`，畫面顯示「不可恢復：權益已失效」。遲到的回執與逾時查詢都不會恢復或升級 | `test_uc04_c_e02_progress_stops_activation_after_contract_terminated`；畫面 9、10、11 | 終止後若外部其實已開通，尚無關閉網站權限的命令 |
+| **G6a** 回補沒有本地時點 | `sync_active` | 只有 `receipt`、`state` → 外部完成時點 `receipt.received_at` 與本地 `backfilled_at` 並存，之後重跑不改動。送出當下就取得的回執不算回補 | `test_uc04_c_n01_recovered_receipt_*`、`test_uc04_c_n01_receipt_returned_*`；畫面 12 | 時點存在記憶體，持久化待 DEV-5 儲存結構接回，該提案尚無 `backfilled_at`、`next_check_at`、`escalation_required_at` 欄 |
+| **G7** 待查沒有原事件與查詢計畫 | `sync_active`、`_activation`、`RECHECK_INTERVAL` | `{'state': 'unknown', 'receipt': None}` → 內部人員可見原事件識別、送出、最後查詢、下次查詢與須升級的時點 | `test_uc04_c_e01_unknown_sync_*`、`test_uc04_c_e01_unanswered_lookup_*`；畫面 5 至 8 | 15 分鐘間隔是合成值，正式值 **TBD**。只標示須升級，**不會**自動通知資訊維運或開立事故，須與 `UX5-OPS` 接線 |
+| **G3** 起始日不會自動啟用 | `workers/tasks/contracts_entitlements/tasks.py` `DueStartWorker`；`contracts_entitlements/plugin.py` | `('locked', 'accepted')` → 起始日前為 `eligible`，到期自動重驗並啟用一次。等待期間 AML 被拒則轉 `suspended`，不送出開通 | `test_uc04_a_e02_due_start_*` 兩案；畫面 13 | 續約期間不自動啟用，付款條件待 G1、G9。正式排程未接 |
+| **Checkout** 一般錯誤看不到 | `Checkout.tsx` | 錯誤顯示在方案清單上方，送出後焦點遺失 → 顯示在送出按鈕旁並移入焦點與捲動；使用者已移到區塊外則不搶焦點。斷線或非 JSON 回應說明結果未確認，重送沿用原識別碼。方案清單失敗可原地重載 | 畫面 1 至 4 | jsdom 沒有版面，只驗捲動要求與焦點；1440×900 可視範圍待 Windows 驗收環境 |
+
+「畫面 n」指 [subscription-states.test.mjs](../../../apps/admin/tests/subscription-states.test.mjs) 的第 n 案。同一檔案放進修復前版本執行，13 案全部失敗。
+
+契約 `SubscriptionProgress` 只新增列舉值與選填欄位：`entitlement.state` 加 `eligible`、`suspended`、`expired`、`revoked`，`legendflow.state` 加 `stopped`。原事件、查詢計畫與回補時點只回給內部人員，會員仍只收到 `state` 與 `receipt`。
+
+查詢來源無回應時的行為也一併改變：尚未送出者不會送出，因為無法排除先前已送出；已送出者保留最後一次有回覆的查詢時間並照計畫升級。原本單一查詢例外會中斷其他申辦的同步。
+
+### 7.2 其餘缺口的處理
+
+G1、G2、G5（M02 部分）、G6b、G9、G10 在提交 `f4e4be36` 修復，原 `strict xfail` 改為一般測試。第 3、4 節保留 DEV-6 當時的觀測，現況以第 8 節為準。實跑結果見 8.6。
+
+## 8. 差異表：UC-04 與 S04.1 至 S04.3
+
+對照基準是已合併的 `UX4-SUBSCRIPTION`。「原狀」是 v4 的情形，「現況」是本分支。測試檔縮寫：
+
+- **P**：[test_ux5_subflow_behavior.py](test_ux5_subflow_behavior.py)
+- **Q**：[test_ux_v5_subscriptions.py](../../../qa/test_ux_v5_subscriptions.py)
+- **D**：[subscription-change.test.mjs](../../../apps/admin/tests/subscription-change.test.mjs)
+- **S**：[subscription-states.test.mjs](../../../apps/admin/tests/subscription-states.test.mjs)
+- **L**：[subscription-layout.test.mjs](../../../apps/admin/tests/subscription-layout.test.mjs)，1440×900 與 1280×800 真實 Chrome，只在託管 CI 執行
+
+### 8.1 子流程步驟
+
+| 步驟 | 原狀 | 現況 | 測試 |
+| --- | --- | --- | --- |
+| A-1 驗證簽署、方案、評估與版本 | 已符合 | 沿用 | P `a_n01`、`a_e01` |
+| A-2 自動彙總承接條件，需人工才開 S04.2 | 需修改：唯一可承接的 `company_acceptor` 讀不到申辦（M01 回 404），抽屜無法使用 | 已補：M02 新增唯讀 `get_company_acceptance_review`，提供命令所需的版本與引用 | Q `test_the_acceptor_reads_*`；D 承接案例只用 `company_acceptor` |
+| A-3 收款條件依契約 | 需修改（G1） | 已補 | P `a_n01_payment_is_a_condition_only_*` |
+| A-4 每份契約獨立權益 | 已符合 | 沿用，另列同客戶其他有效契約 | P `a_n01`、`d_n01`；Q |
+| A-5 同步並取得可用回執 | 已符合 | 沿用 | P `a_n01`；Q `test_a_case_always_shows_*` |
+| B-1 定位阻塞項，一般角色只見中性限制 | 需修改：只有分欄，沒有阻塞項與清單，須自行輸入申辦 ID | 已補：`waiting_on`、案件摘要與依下一處理人分類的清單。清單給契約營運與承接人，客戶作業員沿用 M01 申請佇列 | Q；D 案件摘要、清單 |
+| B-2 判斷補正或不承接，列明修正項 | 缺：只有理由代碼 | 已補：退回必須列補正項目，每項有負責人 | Q；D `a return names *` |
+| B-3 確認對客內容與已收款處理 | 缺 | 已補：對客說明預覽、原款項編號與處理原則 | D |
+| B-4 補正後回原案重評，或結束並連原款項 | 需修改（G4、G5、G11） | 已補：更正要求由 M01 向客戶提出，新版核對後在原案承接；條款或簽署退回後可在原案改選、重評並重簽（8.4）。G5 已補 M02 部分 | P `b_n01_*`、`b_e01_*`、`b_e02_*`；D |
+| B-5 回覆結果與未受影響服務 | 缺 | 已補：會員進度頁顯示公司回覆與其他有效契約。**尚無主動通知** | Q；D |
+| C-1 內部權益與前台分欄 | 已符合 | 沿用 | P `c_n01`；S |
+| C-2 查原開通事件 | 需修改（G7） | 已補原事件識別與自動查詢計畫。人工只能經「恢復原開通事件」查來源：有回執就回補，未確認未執行就拒絕重送 | P `c_e01_*`；S |
+| C-3 回補證據，保留兩個時點 | 需修改（G6a） | 已補 | P `c_n01_recovered_*`；S |
+| C-4 確認未執行且仍有效才恢復同一命令 | 缺（G6b） | 已補 | P `c_n01_retry_*`；D |
+| C-5 核對可用並說明服務異常 | 已符合：分開顯示網站可用狀態 | 沿用。補償依 UC-14 原案處理 | P；S |
+| D-1 選定契約與關係 | 需修改：續約、終止沒有關係選擇 | 已補 | D |
+| D-2 核對新條件與客戶同意 | 需修改（G9） | 已補：新價無同意證據不得送出 | P `d_e03_*`；D |
+| D-3 確認生效日與權益影響 | 需修改（G10） | 已補：到約定生效日才截止 | P `d_n01_future_*`；D |
+| D-4 生效日調整並重新彙總權益 | 已符合 | 沿用 | P `d_n01` |
+| D-5 履約截止與退款分別追蹤 | 需修改：退款沒有出現在契約畫面 | 已補兩條時間線與原退款連結 | P `d_e02`；D |
+
+### 8.2 例外
+
+| 例外 | 現況 | 測試 |
+| --- | --- | --- |
+| A-E01 簽署缺失或版本錯誤 | 已符合：區分待簽、待查、未成立，可查原簽署 | P `a_e01_*`；D |
+| A-E02 起始日未到 | 已符合：到期自動重驗後啟用一次 | P `a_e02_*`；S |
+| B-E01 補正期間改服務 | 已符合：原案改版後須重評適合度並重簽；前版簽署、評估、版本與遲到結果都不能用於新版（8.4） | P `b_e01_*`；D `a member chooses other terms *` |
+| B-E02 已付款但不承接 | 已符合 M02 範圍：保留原款項並建立一筆退款評估。無契約款項的 M14 退款仍受 `payment_invoice_not_found` 阻擋，須由 `UX5-REFUND` 處理 | P `b_e02_*`；D |
+| C-E01 查原結果仍未知 | 已符合：查明前不重送。升級故障只標示，未接 `UX5-OPS` | P `c_e01_*`；S；L |
+| C-E02 恢復前契約已終止 | 已符合 | P `c_e02_*`；S |
+| D-E01 客戶不同意新價 | 已符合：可取消新價，原約不變 | P `d_e01`；D |
+| D-E02 退費執行待查 | 已符合：查明只更新財務結果 | P `d_e02`；D |
+| D-E03 空窗或重疊 | 已符合：顯示相差天數並阻擋，不改日期 | P `d_e03_*`；D；L |
+
+### 8.3 畫面狀態
+
+| 畫面／狀態 | 現況 | 測試 |
+| --- | --- | --- |
+| S04.1 正常自動推進 | 已符合：九列條件各有狀態、依據、責任與下一步，只有阻塞項標示 | D；L |
+| S04.1 款項待查 | 已符合：交財會查原交易，沒有自行勾選收款 | D |
+| S04.1 簽署結果未知 | 已符合：顯示原事件與最後查詢時間，不提供重簽 | D |
+| S04.1 前台未開通 | 已符合 | S；L |
+| S04.1 資料載入錯誤 | 已符合：保留最後成功時點，不顯示為待簽或未付款。清單失敗也不顯示為無案件 | [ux5-progress-load-recovery.test.mjs](../contracts_entitlements/ux5-progress-load-recovery.test.mjs)；D |
+| S04.2 待決定 | 已符合：決定對象、待決原因、條件與依據紀錄 | D；L |
+| S04.2 客戶更新條件 | 已符合：版本衝突保留草稿，重看新版後再決定。客戶改版後，原簽署不再可選，待重簽 | P `b_e01_revised_*`；D |
+| S04.2 暫無合格容量 | 已補：沒有可行安排時不可承接。延後起始須附客戶同意證據，由伺服器核對。**容量來源與最早可承接日期未核定（TBD）**，由承接人判斷 | P `b_n01_without_capacity_*`；Q；D |
+| S04.2 無權限 | **部分符合**：顯示待授權承接人處理，財會收款不能替代。現有工作項目沒有承接的轉派命令，其他承接人可由「待公司決定」視圖接手 | Q；D |
+| S04.3 等待客戶同意 | 已符合 | D |
+| S04.3 終止已生效，退款待查 | 已符合：兩行並列 | D |
+| S04.3 續約尚未開始 | 已符合 | D |
+| S04.3 原契約仍並行 | 已符合：分列受影響與保留的權益。**待發內容未列**，須由 `UX5-DELIVERY` 提供讀取介面 | D；L |
+
+S04.1 的 KYC、適合度阻塞項只顯示負責人。這兩項原工作的讀取權限不含可看申辦進度的角色，因此不提供連結。處理期限未核定，一律標示待核定。
+
+### 8.4 G4 與 G11：原案改版、重簽與更正要求（已修）
+
+**修正前重現**，版本 `bb5b18daee5376c152ab99b2c2015006669f40f9`：
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider --runxfail tests/modules/ux5_subscription -k "gap_g4 or customer_data_question"
+```
+
+退出碼 1，2 failed、1 passed，兩項都停在 `SpecGap`：
+
+| 缺口 | 修正前 | 修正後 |
+| --- | --- | --- |
+| G4 | 以 `contract_terms` 退回後重簽：`409 application_not_signable` | `202`。原案可改選、重評、重簽並承接 |
+| G11 | 以 `customer_data` 退回、取消、另開申辦後承接：`200`，成立契約 | `422 gate_not_satisfied`，直到客戶送出資料並經人員核對 |
+
+兩項的 `xfail` 標記已移除，斷言沒有放寬，G11 另加上核對後承接成立。`54554eb6` 時本套件已沒有 `xfail`；之後新增的三例屬 `UX5-MATCH`，見 8.4.4。
+
+#### 更正要求（G11）
+
+| 步驟 | 位置 | 行為 |
+| --- | --- | --- |
+| 讀項目 | M01 `get_company_return_items`；M02 `customer_data.py` `M01CustomerData.at` | 只回代碼與名稱，不含答案。以決定當下的收件版本計算，承接命令與 M01 用同一時點，不會因途中收到新版而對不上 |
+| 分辨三種結果 | `RegistrationItems.state` | `available`、`no_registration`（網站尚無收件）、`unknown`（讀不到）。讀不到一律擋下送出 |
+| 作成決定 | `_check_requested_fields` | 有收件而未選項目回 `422`。沒有收件時送空清單，決定保留 `no_items_reason: no_registration` |
+| 送達 | `CompanyReturnWorker` | 每次先以決定編號查 M01（`get_company_return`），查無才送出，因此回覆遺失或租約逾期都不會重複要求。M01 明確拒絕時停下等人處理 |
+| 送達前 | `_kyc_held` | M01 確認前，同一人（含已合併的客戶紀錄）的新承接視為 KYC 待更新。只影響新承接，不改變已生效的契約 |
+| 顯示 | S04.2「客戶資料更正」 | 待確認、已提出、保留疑點及原因、未被接受 |
+
+M01 讀取入口只給契約服務身分。公司承接人經 S04.2 取得項目，仍讀不到收件內容。
+
+#### 原案改版與重簽（G4）
+
+| 步驟 | 位置 | 行為 |
+| --- | --- | --- |
+| 判斷可否改版或重簽 | M02 `signature_returned` | 只有目前簽署因契約條款或簽署被退回時可以。重簽、改版與承接共用這一條規則 |
+| 會員改選 | `POST /subscriptions/applications/{id}/revision`；`Subscriptions.revise` | 限本人，須帶 `If-Match`。價格與模型由 `_terms` 取自公司目前條款，客戶不能自填價格或改前約。前一版保留於 `replaced` |
+| 原案換新條件 | M01 `revise_application` | 申辦編號、客戶、用途與前約不變，版本加一並回到待簽署。清除簽署與適合度，**保留 KYC 與 AML** |
+| 通知 | 新事件 `application.revised` | M02 更新條件並移除舊適合度 |
+| 內容不變只重簽 | M01 consumer | 新簽署取代被退回的簽署，審查結果沿用 |
+| 前版遲到的評估 | M01 consumer | 不套用，事件不失敗 |
+| 前版簽署頁的遲到回呼 | `SignatureSession.replaced_in` | 保留簽署證據，不成為有效簽署 |
+| 承接 | `decide_company_acceptance` | 只認 M01 記錄的目前簽署，其他回 `409 customer_signature_superseded` |
+
+實作中另發現一項問題並已修正：兩個模型的服務與價格可以完全相同，只比對條件內容會把舊模型的簽署當成新版有效。因此改以「簽署頁於退回後開啟，而申辦已回到待簽署」判斷。
+
+#### 原訂五類案例
+
+| 案例 | 測試（P） |
+| --- | --- |
+| 退回、改選、重評、重簽、承接，只成立一份契約，並走到收款與網站開通 | `b_e01_revised_terms_are_assessed_signed_and_accepted_as_one_contract` |
+| 內容不變只重簽，M01 與 M02 目前簽署一致（已審查與未審查） | `b_e01_unchanged_terms_can_be_signed_again_and_accepted` |
+| 舊簽署、舊評估、舊版本與遲到回呼 | 上述第一案、`b_e01_late_results_of_the_earlier_version_*` |
+| 未退回、已承接、已不承接、已取消、非本人、其他角色 | `b_e01_a_revision_is_refused_without_a_trace`、`b_e01_a_decided_application_cannot_be_revised` |
+| 既有有效契約與權益不變 | 上述第一案逐欄比對 |
+
+更正要求另有：`b_n01_a_corrected_and_checked_version_*`、`b_n01_an_unknown_result_*`（M01 已記錄與未記錄兩種）、`b_n01_a_return_m01_refuses_*`、`b_n01_without_a_website_receipt_*`。M01 端為 `c_e02_the_contract_service_reads_item_names_but_no_answers`、`c_e02_a_return_before_the_first_receipt_needs_no_item`，以及 PostgreSQL 的 `test_revised_terms_and_the_next_signature_are_persistent`。
+
+#### 對照 UX5-PROFILE 退修項 N2
+
+| 案例 | 結果 | 測試 |
+| --- | --- | --- |
+| 更正未結，客戶在原案改版 | 可以改版與重簽，但疑點不解除，承接仍被擋 | `b_e01_a_customer_question_stays_open_while_the_terms_are_revised` |
+| 更正未結，取消後另開申辦 | 新申辦不可承接，核對新版後才可 | `b_n01_customer_data_question_outlives_the_withdrawn_application[customer_data]` |
+| 其他退回原因 | 不擋下一件申辦 | 同上 `[service_capacity]` |
+| 已有有效契約 | 不受影響 | 同上，以及 M01 `c_e02_a_company_return_holds_*` |
+
+#### 尚未涵蓋
+
+- **資料庫限制須由 UX5-PROFILE 的提案放寬**：`database/proposals/ux-v5/profile/registration-review.sql` 的 `customer.company_return.item_codes` 要求 1 至 20 項，與「沒有收件時可留空」不符。該檔不在本卡範圍，未修改。使用 PostgreSQL 時，空清單的退回會被資料庫拒絕，工作重試後停在待處理，新承接維持被擋；記憶體組合不受影響。須改為：只有 `held_reason = 'no_registration'` 時允許 0 項。
+- 改版各版的 PostgreSQL 保存已寫入儲存提案並實跑（[儲存驗證 §7](../../diagnostics/ux5-subscription-persistence.md#7-原案改版)），服務尚未接上。
+
+#### 8.4.1 已退回重簽的原簽署仍可承接（已修）
+
+- **重現**：申辦完成簽署與審查後，承接人以 `contract_terms` 或 `customer_signature` 退回補正，接著用同一份簽署送出承接。`77266e17` 回 `200` 並建立契約，等於略過補正。
+- **原因**：`decide_company_acceptance` 只核對簽署屬於本申辦與契約包版本，沒有核對先前的退回決定。原有 `b_e01` 測試同時更換了報價，因此只驗到條款不符。
+- **修正**：`contracts_entitlements/service.py` 對這兩種退回所指的簽署回 `409 customer_signature_superseded`，之後再以其他項目退回也不會解除。S04.2 顯示「已退回，待重新簽署」並停用承接，退回補正與不承接仍可用。契約檔未變更，`409` 原已列在此命令的回應中。
+- **不受影響**：退回項目不需重簽時（例如服務容量），仍可用原簽署承接。適合度與客戶資料退回後，由承接人依目前審查結果重新判斷。
+- **後續**：客戶可在原案改版或重簽，見 8.4。
+
+#### 8.4.2 公司退回後無法重評適合度（已修）
+
+- **重現**：審查完成後，承接人以 `suitability` 退回，適合度審查人以申辦目前版本重評。`2dc88d3b` 一律回 `412 stale_version`，重新整理也相同，原案無法補正。以 `customer_data` 退回後重評也一樣。
+- **原因**：每次公司決定都使 M01 申辦版本加一，但 M03 保存的申辦版本沒有更新。
+- **修正**：`synthetic_projections.py` 的 `project_company_decision_to_m03` 一併更新 M03 的申辦版本。契約檔未變更。
+- **測試**：P `b_n01_a_suitability_return_is_reassessed_*` 走完退回、重評、拒絕舊評估、以新評估承接並成立契約。
+- **與 G4 的關係**：改版後的重驗適合度也依賴這項修正。
+
+#### 8.4.3 客戶資料退回時帶出更正項目（第一段紀錄）
+
+以下為第一段當時的紀錄。其中「M01 尚未提供讀取入口」與「沒有程式送出這項工作」已由 8.4 取代。
+
+第一段修正，產品碼版本 `2a5772077ecc88ead9d21596d686fa4741251e19`，已合併含 PR #558 的 `origin/dev@8bc15462`。沒有修改 M01。
+
+**修正前重現**（`05ee884c`，正式 API）：
+
+| 送出內容 | 修正前 | 修正後 |
+| --- | --- | --- |
+| `customer_data` 加 `requested_fields` | `422 validation_failed`，`unsupported fields: requested_fields` | `200`，決定與待送要求各一筆 |
+| `customer_data`，不帶項目 | `200`，決定已成立，但沒有項目，也沒有待送要求 | `422 validation_failed`，沒有副作用 |
+| S04.2 選「客戶基本資料」 | 沒有項目可選，直接送出 | 須先選 1 至 20 項 |
+
+- **項目來源**：M02 只透過 `RegistrationItemsPort` 取得代碼與名稱，M02 與前端都沒有寫死清單。M01 尚未提供讀取入口，所以正式組合目前一律是「未知」，**以客戶資料退回會被擋下**，其他退回原因不受影響。測試中的清單由注入點提供，不代表 M01 已接通。
+- **讀不到清單**：S04.2 顯示「可更正的項目未知」並停用送出，可重新讀取，草稿保留。伺服器回 `422 registration_items_unknown`。清單是空的也不能送出。
+- **保存**：決定與 `company_return_correction` 工作在同一交易寫入，工作帶原 `decision_id` 與決定時間。**目前沒有程式送出這項工作**，由第二段接到 M01。
+- **資料庫**：項目存於既有的 `contract.acceptance_decision.evidence_snapshot`（`jsonb`），沒有新增欄位或提案。
+- **重送**：同一命令以目前版本重送，回原結果，之後讀不到項目清單也一樣。以舊版本重送仍回 `412`，沿用既有斷言；[API 文件 §5.2](../../../docs/09-api-events.md) 對同鍵重送沒有這項例外，屬既有差異，本次未改。兩種情況都只有一筆決定與一筆要求。
+- **權限**：項目清單只回給公司承接人，契約營運讀同一份資料時沒有這個欄位。
+
+| 要求 | 案例 |
+| --- | --- |
+| 命令、儲存與讀回 | P `b_n01_a_customer_data_return_names_the_items_to_correct` |
+| 重送只有一筆；同鍵不同內容拒絕 | P `b_n01_sending_the_same_return_again_records_one_request` |
+| 未知、未帶、格式錯誤、不在清單內都拒絕且無副作用 | P `b_n01_a_return_without_checked_items_is_refused_without_a_trace` |
+| 過期版本與越權拒絕 | P `b_n01_a_return_is_refused_for_an_old_version_or_another_role` |
+| 其他退回原因不受影響 | P `b_n01_other_returns_do_not_need_the_items` |
+| S04.2 選擇、切換原因、伺服器拒絕、清單未知／缺漏／空白 | D，6 案 |
+
+
+#### 8.4.4 兩項服務的適合度與承接結果
+
+S04.1、S04.2 與承接命令讀同一個 M02 適合度關卡。S04.2 不會顯示通過、送出後才被拒絕。每例都比對畫面狀態、承接回應與契約數。
+
+| 評估情形（申辦含 `RESEARCH_ACCESS`、`leveraged_fx` 兩項） | S04.2 與承接一致 | 該不該承接 |
+| --- | --- | --- |
+| 兩項都適合 | 一致，承接 | 符合 |
+| 合評否決其中一項 | 一致，拒絕 | 符合 |
+| 先後分別評估，都適合 | 一致，承接 | 符合 |
+| 否決一項後，只重評另一項為適合 | 一致，**但會承接** | **不符合**，strict xfail |
+| 只評估第一項，或只評估第二項 | 一致，**但會承接** | **不符合**，strict xfail 兩例 |
+
+- **不符合的三例**屬 `UX5-MATCH` 退回項 R2 與「從未評估仍可承接」，由 PR #588（`868db241`）修正，本卡不重複修改。修正前，兩項服務的申辦只要最近一次評估適合就能承接。本卡販售的方案都只含一項服務，不受影響。
+- **與 PR #588 合併時須處理**：兩邊都改 `synthetic_projections.py` 的 `project_suitability_gate`，會有衝突。單獨採用 #588 的版本時，原案改版後的舊評估會重新生效：改選新方案後，只要有人評估任一其他服務，S04.2 就顯示前版的「適合」。解法是逐服務計算時略過改版前的評估（M01 `_assessed_before_revision`）。以暫時探針載入 #588 的兩個函式實測：上表六例都符合，但改版案例失敗；加上述處理後，六例、改版與遲到評估案例共 12 項全部通過。探針未提交。#588 尚未推送的後續修正 `b04424f6` 依讀碼已不會因評估其他服務而觸發這個問題，但仍會把改版前的評估算進去，所以合併時要保留本分支「M01 未採用的評估不改關卡」的判斷，並略過改版前的評估；這一版沒有實測。後合併的一方應移除三個 `needs_match` 標記，並確認 `b_e01_assessing_another_service_*` 仍通過。
+- **測試**：P `b_the_decision_sheet_agrees_with_acceptance_for_two_services`、`b_e01_assessing_another_service_does_not_bring_back_the_earlier_assessment`；D `a case whose suitability is *`。暫時讓 S04.2 忽略適合度時，D 的兩案都失敗。
+
+### 8.5 契約變更
+
+| 項目 | 內容 | 相容性 |
+| --- | --- | --- |
+| `list_subscription_applications` | 新增，依下一處理人分類並分頁，限內部角色 | 新增 |
+| `get_company_acceptance_review` | 新增，限公司承接人與契約營運 | 新增 |
+| `CompanyAcceptanceRequest` | 新增 `correction_items`、`service_capacity`、`start_consent_evidence_id`。必填欄位改為與伺服器一致，不承接與補正不再要求三項審查引用 | **`request_changes` 必須帶 `correction_items`**，未帶回 `422` |
+| `CompanyAcceptanceRequest`、`CompanyAcceptance` | 新增 `requested_fields` | **`correction_items` 含 `customer_data` 時必填**，其他情況帶入則回 `422` |
+| `CompanyAcceptanceReview` | 新增 `registration_items`（`available`／`unknown`），只回給公司承接人 | 新增欄位，選填 |
+| `SubscriptionProgress` | 新增阻塞項、公司決定、服務期間、關係、方案名稱與其他有效契約。理由代碼只回內部人員 | 新增欄位 |
+| `revise_subscription_application`、`SubscriptionRevision` | 新增，限會員本人，須帶 `If-Match` | 新增 |
+| `application.revised` | 新增事件，M01 發出、M02 接收 | 新增。M10 原本訂閱 M01 申辦事件的全部，現在是部分訂閱，不要求序號連續 |
+| `RegistrationItems.state` | 新增 `no_registration` | 新增列舉值 |
+| `requested_fields` | 可為空清單，但只限網站尚無收件 | 有收件時仍須 1 至 20 項 |
+| `CompanyAcceptance.no_items_reason`、`CompanyAcceptanceReview.customer_data_return` | 新增 | 新增欄位 |
+| `SubscriptionProgress.can_revise` | 新增，只對會員為真 | 新增欄位 |
+| `SubscriptionProgress.as_of` | 只有 GET 回傳。命令重送必須得到相同內容 | 選填 |
+
+### 8.6 實跑結果
+
+**修改前基準** `7eb38685ec6bafc1673bceec8ed9910829cb653f`（錨點 `071d8ab9` 合併當時的 `origin/dev`）。以 `PYTHONPATH=.:apps/api/src` 執行，避免載入另一個工作樹的套件。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| `pytest tests/modules/ux5_subscription` | 0 | 31 passed、1 xfailed（G4） |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest tests/modules/customer_identity_application` | 0 | 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
+| `pytest tests/modules/finance_control` | 0 | 53 passed |
+| `validate_contracts.py`、`validate_sql.py`、`check_public_repository.py`、`npm run build` | 0 | 通過 |
+| `validate_docs.py` | **1** | `get_customer_signature`、`retry_subscription_activation` 沒有 UAT 對應。本卡造成，已補 `UAT-UX5-SUBSCRIPTION-01`、`-02` |
+| CI 的 DOM 測試命令 | **1** | 3 項失敗都在 `tests/modules/analytics`：`ux5-cost-conservation` 以 SIGABRT 中止，`ux5-improvement-handoff-ui` 兩案失敗。本卡未改該模組，以下方託管結果為準 |
+| `pytest qa` | 未完成 | 主機負載過高，約 55% 時停止。當時的失敗只有 `test_catalog_counts.py`，與 `validate_docs` 同因 |
+
+**修改後，窄範圍**：
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py` | 0 | 8 passed |
+| `pytest tests/modules/ux5_subscription -k "capacity or b_n01 or b_e01"` | 0 | 3 passed、1 xfailed（G4） |
+| `node --test apps/admin/tests/subscription-change.test.mjs` | 0 | 16 passed |
+| `node --test apps/admin/tests/subscription-states.test.mjs` | 0 | 13 passed |
+| `validate_contracts.py`、`validate_docs.py`、`tsc -b` | 0 | 通過 |
+
+`subscription-layout.test.mjs` 在開發機回報 skip，不算通過。
+
+**託管 CI**（以 `workflow_dispatch` 執行既有 `ci.yml`）：
+
+| Run／SHA | 結果 |
+| --- | --- |
+| [51697309387](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51697309387)／`f43097741c7baad051e80372c0872d72468a440b` | DOM 3447 passed、2 failed：S04.3 抽屜在兩種寬度都橫向捲動。`qa` 305 passed、1 failed：`test_ui_registry.py` 的承接狀態介面。兩項都已修正 |
+| [51700107168](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700107168)／`c34a937ce2b7021748e1cbd3d150af63263a6f12` | `ux5-uat`、PG16 與瀏覽器收證 job 通過。DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900 與 1280×800。`qa` 通過。模組套件 3 failed，見下 |
+| [51719362607](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51719362607)／`22dd6d1775d7247804d327b426f38e47473f7745` | 六個 job 全部通過，含 `origin/dev@d273b389`。`ux5-uat` pytest 1182 passed；DOM 3449 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 306 passed；PG16 共 1486 項、0 skipped。模組套件無失敗：`ux5_subscription` 32 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed（屬 `UX5-REFUND`）；`customer_identity_application` 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
+| [51747986570](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51747986570)（attempt 1）／`2dc88d3be7e7212da9de34f2ea5420adb55f23c2` | 六個 job 全部通過，含 `origin/dev@4a331bb4`。`ux5-uat` pytest 1182 passed；DOM 3465 passed、0 failed、0 skipped；`qa` 332 passed；PG16 共 1487 項、0 skipped。模組套件無失敗：`ux5_subscription` 35 passed、1 xfailed（G4）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`customer_identity_application` 219 passed、22 xfailed |
+| [51769670150](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51769670150)（attempt 1）／`3d91f89f608aa4ae29fe0ca84f0a39b584dd0ed5` | 六個 job 全部通過，含 `origin/dev@0f73cebd` 與 8.4.2 的修正。`ux5-uat` pytest 1182 passed；DOM 3480 passed、0 failed、0 skipped，含 S04.1 至 S04.3 的 1440×900；`qa` 341 passed；PG16 共 1492 項、0 skipped。模組套件無失敗：`ux5_subscription` 37 passed、2 xfailed（G4、G11）；`contracts_entitlements` 42 passed；`refund` 19 passed、21 xfailed；`kyc_suitability` 34 passed；`customer_identity_application` 219 passed、22 xfailed |
+| [51785787986](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51785787986)／`15bb8c3e363f7260f0a37e538518873ea9471c20` | 六個 job 全部通過，含 `origin/dev@a52606bf`。**案例數與略過數未讀取**：查詢時 GitHub REST 額度受限，log 無法下載。此版與 `3d91f89f` 之間本卡只改儲存提案、診斷測試與文件，其餘來自合併 `dev`；診斷測試不在此 run 內 |
+| [51829074479](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51829074479)／`54554eb6bbdf5468023551b8abed0ccf625c4bac` | 六個 job 全部通過，涵蓋 G4、G11 的修正，含 PR #558。**案例數與略過數未讀取** |
+
+`c34a937c` 的 3 項模組失敗，都已在 `22dd6d17` 消除：
+
+- `customer_identity_application/test_ui_contract.py::test_application_queue_failure_retry_and_customer_context`：客戶作業員同時看到 M01 佇列與新清單。已改為只給契約營運與承接人，本機重跑 20 passed。
+- `refund/test_ux5_refund_subflow_behavior.py::test_gap_a_e02_the_original_request_time_is_kept`：缺口 G6 已由本卡修復，`strict xfail` 因此回報 XPASS。
+- `refund/test_ux5_refund_subflow_behavior.py::test_gap_a_n01_a_future_end_date_keeps_the_service_until_then`：缺口 G1 已由本卡修復，但前置斷言仍要求登記當下 `terminated_at` 等於未來日期。正確值在 `termination_effective_at`，到期後才寫入 `terminated_at`。
+
+後兩項在寫入範圍補上後，由 `3be43fdb` 改為驗證正確終態，見[退款子流程文件的修復紀錄](../refund/ux5-refund-subflow-behavior.md#修復紀錄g1g6)。
+
+**同步 dev 與 8.4.1 修正後，本機**：`9ce3ca67`，已合併 `origin/dev@4a331bb4`（含 #563、#570）。以 `PYTHONPATH=.:apps/api/src` 執行。同內容的託管結果見上表 51747986570。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| 修正前 `77266e17` 放入新測試，`pytest tests/modules/ux5_subscription -k "returned_for_signing or needs_no_new_signature"` | 1 | 2 failed（承接回 `200`）、1 passed（不需重簽的對照案例） |
+| 修正前 `77266e17` 放入新測試，`node --test apps/admin/tests/subscription-change.test.mjs` | 1 | 16 passed、1 failed（只有新增案例） |
+| `pytest tests/modules/ux5_subscription` | 0 | 35 passed、1 xfailed（G4） |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest tests/modules/refund` | 0 | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py` | 0 | 56 passed |
+| `node --test apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 0 | 43 passed、2 skipped（不算通過） |
+| `validate_contracts.py`、`validate_docs.py`、`validate_sql.py`、`tsc -b` | 0 | 通過 |
+| `check_public_repository.py`（乾淨 clone） | 0 | 通過。工作樹內直接執行會因未追蹤的本機 `apps/admin/node_modules` 連結失敗 |
+
+合併時 `api/openapi.yaml`、`api/schema-index.json` 由產生器重建，`openapi.yaml` 與兩側逐項比對 690 個操作與元件，沒有遺失。`qa/test-catalog.json` 的模組案例數改為合併後實際的 214。
+
+**8.4.2 修正後，本機**：產品與測試為 `ef542f45`，其後只改本文件。以 `PYTHONPATH=.:apps/api/src` 執行，這項修正的託管結果見上表 51769670150。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| 修正前 `2dc88d3b` 放入新測試，`pytest tests/modules/ux5_subscription -k suitability_return` | 1 | 1 failed（重評回 `412 stale_version`） |
+| `pytest tests/modules/ux5_subscription` | 0 | 36 passed、1 xfailed（G4） |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest tests/modules/refund` | 0 | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
+| `pytest tests/modules/kyc_suitability` | 0 | 34 passed |
+| `pytest tests/modules/customer_identity_application` | 0 | 219 passed、22 xfailed（屬 `UX5-PROFILE`） |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py` | 0 | 69 passed |
+| `validate_contracts.py`、`validate_docs.py` | 0 | 通過 |
+
+**8.4.3 客戶資料退回的更正項目，本機**：`c9b7f922968bf634ff9a6df4af9e156a180ba53b`，已合併 `origin/dev@8bc15462`（含 PR #558），其後只改本文件。以 `PYTHONPATH=.:apps/api/src` 執行。這一版**沒有跑託管 CI**，也不是送審候選。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| 修正前 `05ee884c` 的畫面，`node --test apps/admin/tests/subscription-change.test.mjs` | 1 | 17 passed、5 failed（都是新增案例；「伺服器拒絕」一案後來才加，未在舊版執行） |
+| `pytest tests/modules/ux5_subscription` | 0 | 42 passed、2 xfailed（G4、G11） |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py qa/test_synthetic_world.py` | 0 | 112 passed |
+| `node --test apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 0 | 49 passed、2 skipped（需真實 Chrome，不算通過） |
+| `check_contract_generator_parity.py`、`validate_contracts.py`、`validate_docs.py`、`validate_sql.py` | 0 | 通過 |
+| `pytest tests/modules/customer_identity_application`（合併後、修正前的 `05ee884c`） | 1 | **285 passed、2 failed**，見下 |
+
+M01 套件的兩項失敗：
+
+- `c_e02_a_company_return_holds_*`：可重現，由本分支的契約造成，見 8.7。
+- `c_e02_a_supplement_waits_until_the_original_request_is_confirmed`：單獨重跑通過。它的重試間隔以真實時鐘計，自 2 秒起；當時主機負載約 12。推定為時間敏感，沒有進一步證實。M01 檔案與 `origin/dev` 相同。
+
+**G4、G11 修正後，本機全套回歸**：`54554eb6bbdf5468023551b8abed0ccf625c4bac`，以 `PYTHONPATH=.:apps/api/src` 分目錄執行，退出碼都是 0。
+
+| 命令 | 結果 |
+| --- | --- |
+| `pytest tests/modules/ux5_subscription` | 59 passed，沒有 xfail |
+| `pytest tests/modules/customer_identity_application` | 291 passed（8.4.3 所列的兩項失敗都已消除） |
+| `pytest tests/modules/contracts_entitlements` | 42 passed |
+| `pytest tests/modules/kyc_suitability` | 34 passed |
+| `pytest tests/modules/refund` | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
+| `pytest qa/test_ux_v5_subscriptions.py qa/test_ux_v4_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py qa/test_synthetic_world.py qa/test_event_ordering.py` | 123 passed |
+
+**送審前，本機**：`f21e23428fee73b9380eb09ccfaa6e2c09f5f819`，已合併 `origin/dev@998b0ce5`，其後只改本文件。以 `PYTHONPATH=.:apps/api/src` 執行。同版託管 CI 由送審後的 PR 觸發。
+
+| 命令 | 退出碼 | 結果 |
+| --- | ---: | --- |
+| `pytest tests/modules/ux5_subscription` | 0 | 63 passed、3 xfailed（屬 `UX5-MATCH`，8.4.4） |
+| `pytest tests/modules/customer_identity_application` | 0 | 291 passed |
+| `pytest tests/modules/contracts_entitlements` | 0 | 42 passed |
+| `pytest tests/modules/kyc_suitability` | 0 | 34 passed |
+| `pytest tests/modules/refund` | 0 | 19 passed、21 xfailed（屬 `UX5-REFUND`） |
+| 上表 `qa` 八個檔案 | 0 | 123 passed |
+| `node --test apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 0 | 58 passed、2 skipped（1440×900 與 1280×800 需真實 Chrome，不算通過，由託管 CI 執行） |
+| `validate_contracts.py`、`validate_docs.py`、`validate_sql.py`、`check_contract_generator_parity.py`、`tsc -b` | 0 | 通過 |
+| `check_public_repository.py` | **1** | 只有一項：未追蹤的本機 `apps/admin/node_modules` 連結，不在提交內。以託管 CI 結果為準 |
+
+### 8.7 尚未完成
+
+- 兩項服務只有部分適合時仍可承接，屬 `UX5-MATCH`，由 PR #588 修正；兩邊合併時的處理見 8.4.4。
+
+- `customer.company_return.item_codes` 的資料庫限制，見 8.4「尚未涵蓋」。檔案為 `database/proposals/ux-v5/profile/registration-review.sql`，不在本卡範圍。
+- DEV-3 診斷 `ux5-acceptance-command-reentry.test.mjs` 有 21 案失敗，修改前後相同。它仍用 S04.2 改版前的按鈕文字，CI 不執行；防重行為由 D 與 `ux5-acceptance-host-patch.test.mjs` 驗證。
+- 無契約款項的 M14 退款（`UX5-REFUND`）、開通故障升級（`UX5-OPS`）、待發內容（`UX5-DELIVERY`）、主動對客通知。
+- 申辦綁定與開通同步仍在記憶體。SQL 提案已補齊現行狀態（8.7.1），服務尚未接上。
+- 服務容量來源、處理期限、查詢間隔與對客文案均為 TBD。
+- `operational_acceptance_sha`、`ux_v5_acceptance_report` 兩項正式驗收證據為缺件。
+
+#### 8.7.1 DEV-5 儲存提案與現行服務的差異（提案已補齊）
+
+以下依 `3d91f89f` 的 `subscriptions/service.py` 與 `subscription-persistence.sql` 靜態核對列出。五項都已在提案補齊，並在本機 PostgreSQL 16 實跑，證據見[儲存驗證 §6](../../diagnostics/ux5-subscription-persistence.md#6-查詢排程升級補登與重送)。
+
+| 現行服務 | 補齊前的提案 | 當時列出的須補內容 |
+| --- | --- | --- |
+| `next_check_at`、`escalation_required_at` | 沒有欄位 | 兩個時間欄。升級時間寫入後不可清除或改寫 |
+| `backfilled_at` | 沒有欄位，無法分辨回執是送出當下取得還是事後查回 | 一個時間欄，只能隨回執一起寫入 |
+| 先查到回執而從未送出：第一次就補登，沒有 `submitted_at` | 回執相符時可以保存（`submission_count = 0`）。回執內容不符時服務停在 `unknown` 且沒有送出時間，現有 `CHECK` 會拒絕 | 允許這種未送出的 `unknown`，並保留待查 |
+| `retry_activation`：來源提出未執行證據後，以原事件重送 | 沒有 `retried_at`、`not_executed_ref`。契約文件 2.2 也寫明不提供重送 | 兩欄同時有值或同時為空；沒有證據不得寫入重送。`sync_idempotency_key`、送出範圍與首次送出時間維持不可變 |
+| `sync_retries`：重送命令的防重紀錄 | 沒有對應資料表 | 以 `core.idempotency_record` 的 `retry_subscription_activation` 收據綁定申辦 |
+
+實作與上表有一處不同：`retried_at`、`not_executed_ref` 沒有加在同步列，而是與防重紀錄一起放在只能新增的 `contract.subscription_activation_retry`，避免第二次重送覆蓋第一次的證據。`ci.yml` 不執行這份測試，須由 Claude2 在同一 SHA 重跑。G4 的分版保存已加入同一份提案，見[儲存驗證 §7](../../diagnostics/ux5-subscription-persistence.md#7-原案改版)。

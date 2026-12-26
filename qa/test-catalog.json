@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 215,
+  "module_case_count": 218,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -6367,6 +6367,90 @@
       "required_evidence": [
         "同一申辦的簽署、檢核、承接與付款引用",
         "原權益前後及 LegendFlow 合成回執"
+      ]
+    },
+    {
+      "id": "UAT-UX5-SUBSCRIPTION-01",
+      "requirement_id": "UX5-SUBSCRIPTION",
+      "module": "M02",
+      "title": "申辦依阻塞項分派並由授權承接人作成可追溯決定",
+      "given": "合成申辦分別待簽署、待審查、待公司決定與待補正，客戶另有有效契約",
+      "when": "契約營運依視圖開啟原案，授權承接人讀取依據後承接、退回補正或不承接",
+      "expected": "每件申辦都有目前阻塞項與負責人；決定綁定所讀版本；補正必須列項目；延後起始必須有客戶同意；無權角色被拒且零寫入；原有效契約不變",
+      "operation_ids": [
+        "list_subscription_applications",
+        "get_subscription_progress",
+        "get_company_acceptance_review",
+        "decide_company_acceptance"
+      ],
+      "tables": [
+        "contract.acceptance_decision",
+        "contract.company_acceptance"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "qa/test_ux_v5_subscriptions.py 執行結果",
+        "S04.1 與 S04.2 真實瀏覽器驗收（1440×900）"
+      ]
+    },
+    {
+      "id": "UAT-UX5-SUBSCRIPTION-02",
+      "requirement_id": "UX5-SUBSCRIPTION",
+      "module": "M02",
+      "title": "簽署與網站開通結果未知時查原件並安全恢復",
+      "given": "原簽署或原開通事件已送出但沒有結果，契約與權益仍有效",
+      "when": "契約營運查詢原簽署，並在來源確認未執行後恢復原開通事件",
+      "expected": "查明前不可重簽或重送；恢復只重送同一開通事件；契約失效後拒絕恢復；契約、付款與權益不重複",
+      "operation_ids": [
+        "get_customer_signature",
+        "get_subscription_progress",
+        "retry_subscription_activation"
+      ],
+      "tables": [
+        "contract.customer_signature",
+        "contract.entitlement"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "tests/modules/ux5_subscription 執行結果",
+        "S04.1 真實瀏覽器驗收（1440×900）"
+      ]
+    },
+    {
+      "id": "UAT-UX5-SUBSCRIPTION-03",
+      "requirement_id": "UX5-SUBSCRIPTION",
+      "module": "M02",
+      "title": "公司退回後在同一申辦更正資料或改選條件並重新簽署",
+      "given": "合成申辦已簽署並完成審查，公司以客戶資料、契約條款或簽署退回，客戶另有有效契約",
+      "when": "客戶在網站更正資料，或在同一申辦改選模型、重新評估並重新簽署，再由承接人決定",
+      "expected": "申辦編號不變且只成立一份契約；更正要求只建立一筆，結果未知時先查原筆；未核對新版前不可承接；前版簽署、評估與版本不得使用；原有效契約不變",
+      "operation_ids": [
+        "revise_subscription_application",
+        "create_customer_signature",
+        "get_company_acceptance_review",
+        "decide_company_acceptance"
+      ],
+      "tables": [
+        "contract.acceptance_decision",
+        "contract.customer_signature",
+        "customer.application"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "tests/modules/ux5_subscription 執行結果",
+        "S04.1 與 S04.2 真實瀏覽器驗收（1440×900）"
       ]
     }
   ]

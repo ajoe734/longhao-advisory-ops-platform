@@ -35,9 +35,50 @@ export interface Progress {
   contract_state: string | null;
   effective_at: string | null;
   payment: { state: string; id: string | null };
+  termination_effective_at?: string | null;
+  refund?: { state: string; id: string | null; confirmed_at: string | null } | null;
   entitlement: { state: string; active_ids: string[] };
-  legendflow: { state: string; receipt: { receipt_ref: string; received_at: string; portfolio_refs: string[] } | null };
+  legendflow: {
+    state: string;
+    receipt: { receipt_ref: string; received_at: string; portfolio_refs: string[] } | null;
+    // Returned to staff only.
+    event_ref?: string | null;
+    submitted_at?: string | null;
+    last_checked_at?: string | null;
+    next_check_at?: string | null;
+    escalation_required_at?: string | null;
+    backfilled_at?: string | null;
+    retried_at?: string | null;
+  };
   can_withdraw: boolean;
+  /** The company returned the signed terms, so the member may choose others or sign the same ones again. */
+  can_revise?: boolean;
+  as_of?: string;
+  relation?: string;
+  plan_title?: string | null;
+  billing_interval?: string | null;
+  evaluation_version?: number | null;
+  service_period?: { starts_at: string; ends_at: string } | null;
+  other_contracts?: Array<{ contract_id: string; state: string; service_codes: string[]; ends_at: string }>;
+  company_decision?: { decision: "accept" | "reject" | "request_changes"; decided_at: string; correction_items: string[]; reason_code: string | null } | null;
+  waiting_on?: string | null;
+}
+
+export interface WorkPage {
+  items: Array<{ application_id: string; application_version: number; state: string; customer_id: string; plan_title: string | null;
+    relation: string; waiting_on: string | null; service_period: { starts_at: string; ends_at: string } | null; view: string;
+    created_at: string; updated_at: string }>;
+  counts: Record<string, number>;
+  as_of: string;
+  next_cursor: string | null;
+}
+
+export interface SignatureLookup {
+  application_id: string;
+  state: string;
+  session: { provider_session_ref: string; created_at: string; expires_at: string } | null;
+  provider_state: string | null;
+  checked_at: string;
 }
 
 export interface MatchingChoice {

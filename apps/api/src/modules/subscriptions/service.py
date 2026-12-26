@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from decimal import Decimal
 from hashlib import sha256
 from threading import RLock
@@ -45,6 +46,14 @@ PLANS = {
              "72000.00", "year", 1, "dedicated_member_portfolio"),
     )
 }
+# Synthetic polling plan for an unknown activation. The formal interval remains TBD.
+RECHECK_INTERVAL = timedelta(minutes=15)
+# Every blocker belongs to one work view, so no open case is left without someone to act next.
+WORK_VIEWS = {
+    "customer_signature": "customer", "correction": "customer", "signature_result": "external", "payment": "external", "refund": "external",
+    "kyc": "review", "suitability": "review", "business_clearance": "review", "entitlement": "review",
+    "company_acceptance": "company", "service_start": "upcoming", "activation": "technical", "website": "technical", None: "settled",
+}
 RESTRICTED_CODES = {plan.capability for plan in PLANS.values() if plan.capability}
 
 
@@ -76,16 +85,22 @@ class SyntheticLegendFlow:
     def __init__(self) -> None:
         self.receipts: dict[tuple[str, str], dict] = {}
         self.submissions: list[tuple[str, str]] = []
+        self.not_executed: dict[tuple[str, str], str] = {}
         self.mode = "acknowledged"
 
     def lookup(self, tenant_id: str, application_id: str) -> dict | None:
         return self.receipts.get((tenant_id, application_id))
 
+    def not_executed_ref(self, tenant_id: str, application_id: str) -> str | None:
+        """The provider's own statement that it never ran this request. A missing receipt is not one."""
+        return self.not_executed.get((tenant_id, application_id))
+
     def submit(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...],
                portfolio_refs: tuple[str, ...]) -> dict | None:
         key = (tenant_id, application_id)
-        if key not in self.submissions:
-            self.submissions.append(key)
+        if key not in self.submissions or self.not_executed.pop(key, None):
+            if key not in self.submissions:
+                self.submissions.append(key)
             if self.mode == "acknowledged":
                 self.acknowledge(tenant_id, application_id, entitlement_ids, portfolio_refs)
         return self.lookup(*key)
@@ -105,9 +120,12 @@ class Subscriptions:
         self.legendflow = legendflow
         self.matching: MatchingPort | None = None
         self.records: dict[tuple[str, str], Selection] = {}
+        # What the customer chose before each revision, oldest first.
+        self.replaced: dict[tuple[str, str], tuple[Selection, ...]] = {}
         self.requests: dict[tuple[str, str, str, str], tuple[tuple, str]] = {}
         self.handoffs: dict[tuple[str, str, str], str] = {}
         self.sync: dict[tuple[str, str], dict] = {}
+        self.sync_retries: dict[tuple[str, str, str], str] = {}
         self._lock = RLock()
 
     def _read(self, module: str, read):
@@ -227,6 +245,40 @@ class Subscriptions:
                 self.handoffs[(tenant, customer, handoff)] = app_id
             return app_id, False
 
+    def revise(self, tenant: str, customer: str, actor: str, application_id: str, *, plan_id: str, handoff: str | None,
+               expected_version: int | None, key: str, correlation: str) -> bool:
+        """New terms on the same application after the company returned the signed ones. The customer signs again."""
+        fingerprint = ("revise", application_id, plan_id, handoff)
+        request_key = (tenant, actor, customer, key)
+        with self._lock:
+            previous = self.requests.get(request_key)
+            if previous:
+                if previous[0] != fingerprint:
+                    raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的申辦。")
+                return True
+            record = self.records.get((tenant, application_id))
+            if record is None or record.customer_id != customer:
+                raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
+            if not self.world.service("M02", "service").signature_returned(tenant, application_id):
+                raise PlatformError(409, "application_not_revisable", "公司沒有要求重新簽署，此申辦目前不可變更方案。")
+            if handoff and self.handoffs.get((tenant, customer, handoff), application_id) != application_id:
+                raise PlatformError(409, "match_handoff_already_used", "此模型選擇已用於另一項申辦。")
+            # The price and the models come from the company's current terms, never from the customer.
+            package, selections, portfolios, evaluation = self._terms(tenant, customer, PLANS[plan_id], handoff)
+            self.world.service("M01", "service").revise_application(
+                ActorContext(tenant, actor, frozenset(), principal_type="customer", customer_id=customer), application_id,
+                {"package_version_id": package, "service_selections": list(selections)}, expected_version=expected_version,
+                idempotency_key="revision:" + sha256(repr((request_key, fingerprint)).encode()).hexdigest(), correlation_id=correlation,
+            )
+            self.replaced[(tenant, application_id)] = (*self.replaced.get((tenant, application_id), ()), record)
+            self.records[(tenant, application_id)] = replace(
+                record, plan_id=plan_id, package_version_id=package, selections=deepcopy(selections),
+                portfolios=deepcopy(portfolios), handoff_id=handoff, evaluation_version=evaluation)
+            if handoff:
+                self.handoffs[(tenant, customer, handoff)] = application_id
+            self.requests[request_key] = (fingerprint, application_id)
+            return False
+
     def _eligible_after_review(self, record: Selection) -> bool:
         # A fresh M03 assessment closes the pre-signature handoff. Re-evaluate
         # the signed set against that assessment without changing any terms.
@@ -275,7 +327,11 @@ class Subscriptions:
         if permission == "customer_display" and record.handoff_id:
             matching = self.matching or self.world.service("M03", "matching")
             current = matching.subscription_input(app.tenant_id, app.customer_id, record.handoff_id) if matching else None
-            if (not current or tuple(current["portfolios"]) != record.portfolios
+            if current is None:
+                # Signed once and reviewed since, which closed the handoff. The same terms may be signed again.
+                if not app.customer_signature_id or not self._eligible_after_review(record):
+                    return False
+            elif (tuple(current["portfolios"]) != record.portfolios
                     or tuple(current["service_selections"]) != record.selections
                     or current["package_version_id"] != record.package_version_id):
                 return False
@@ -291,6 +347,7 @@ class Subscriptions:
         if app is None:
             raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
         contract, entitlements = self._contract_status(record)
+        contracts = self._customer_contracts(record)
         decision = self._read("M02", lambda state: max(
             (row for (owner, _), row in state.acceptance_decisions.items()
              if owner == tenant and row.application_id == application_id),
@@ -298,17 +355,32 @@ class Subscriptions:
         ))
         m02 = self.world.service("M02", "service")
         now = utc_now()
-        current_payment = m02.payments.condition_ref(tenant, application_id)
-        active = self._active_ids(record, contract, entitlements, current_payment)
+        payment = self._payment(record, contract, decision)
+        active = self._active_ids(record, contract, entitlements)
         sync = self.sync.get((tenant, application_id), {})
+        entitlement_state = self._entitlement_state(app, contract, entitlements, active)
+        resign = contract is None and m02.signature_returned(tenant, application_id)
+        signing = m02.signature_state(tenant, application_id, now=now)
+        signed = app.customer_signature_id is not None and not (resign and signing in {"pending", "unknown"})
         plan = PLANS[record.plan_id]
         can_display = customer is None or self._permits(tenant, plan, "customer_display")
         package = self.package(tenant, plan, record.package_version_id) if can_display else None
         receipt = sync.get("receipt")
         if receipt and not can_display:
             receipt = {**receipt, "portfolio_refs": []}
-        return {
+        result = {
             "application_id": app.id, "state": app.state, "application_version": app.version,
+            "relation": "upgrade" if record.preceding_contract_id else
+                        "parallel" if any(row["created_at"] < app.created_at for row in contracts) else "new",
+            "plan_title": plan.title if can_display else None, "billing_interval": plan.interval if can_display else None,
+            "service_period": {"starts_at": wire_time(min(row.valid_from for row in entitlements)),
+                               "ends_at": wire_time(max(row.valid_until for row in entitlements))} if entitlements else None,
+            "other_contracts": [{key: value for key, value in row.items() if key != "created_at"} for row in contracts],
+            "company_decision": {
+                "decision": decision.decision, "decided_at": wire_time(decision.decided_at),
+                "correction_items": list(decision.evidence_snapshot.get("correction_items", ())),
+                "reason_code": decision.safe_reason_code if customer is None else None,
+            } if decision else None,
             "plan_id": plan.id, "policy_status": "TBD", "package_version_id": record.package_version_id,
             "package_sha256": package.package_sha256 if package else None,
             "fixed_total": {"amount": format(record.total, "f"), "currency": "TWD"} if can_display else None,
@@ -316,24 +388,188 @@ class Subscriptions:
             "shared_model_ref": plan.shared_model_ref if can_display else None,
             "preceding_contract_id": record.preceding_contract_id, "handoff_id": record.handoff_id,
             "evaluation_version": record.evaluation_version,
-            "customer_signature": {"state": "verified" if app.customer_signature_id else "pending",
+            "customer_signature": {"state": "verified" if signed else {"not_started": "pending"}.get(signing, signing),
                                    "id": app.customer_signature_id, "at": wire_time(app.customer_signed_at) if app.customer_signed_at else None},
             "checks": {
-                "kyc": self._check(m02.kyc.current(tenant, application_id), "decision", {"approved"}),
+                "kyc": self._check(m02.kyc_condition(tenant, application_id), "decision", {"approved"}),
                 "suitability": self._check(m02.suitability.current(tenant, application_id), "state", {"suitable", "conditional"}),
                 "business_clearance": self._check(m02.clearance.current(tenant, application_id), "decision", {"approved"}, now=now),
             },
-            "company_acceptance": "accepted" if contract else
-                                  {"reject": "rejected", "request_changes": "changes_requested"}.get(decision.decision, "pending")
-                                  if decision else "pending",
+            # A return of the signed terms ends once the customer has changed or signed them again.
+            "company_acceptance": "accepted" if contract else "pending" if decision is None or (
+                                      decision.decision == "request_changes" and decision.customer_signature_id != app.customer_signature_id
+                                  ) else {"reject": "rejected", "request_changes": "changes_requested"}[decision.decision],
             "contract_id": contract.id if contract else None, "contract_state": contract.status if contract else None,
             "effective_at": wire_time(contract.effective_at) if contract and contract.effective_at else None,
-            "payment": {"state": "confirmed" if current_payment else "pending", "id": current_payment},
-            "entitlement": {"state": "active" if active else "closed" if app.state in {"withdrawn", "rejected"} else "locked",
-                            "active_ids": list(active)},
-            "legendflow": {"state": sync.get("state", "pending"), "receipt": receipt},
+            "termination_effective_at": wire_time(contract.termination_effective_at)
+                                        if contract and contract.termination_effective_at else None,
+            "payment": payment,
+            "refund": self._refund(tenant, contract),
+            "entitlement": {"state": entitlement_state, "active_ids": list(active)},
+            "legendflow": self._activation(application_id, sync, receipt, entitlement_state, staff=customer is None),
+            "can_revise": customer is not None and resign,
             "can_withdraw": customer is not None and app.state not in {"accepted", "withdrawn", "rejected"},
         }
+        # M01 says when the website data of this person has been checked again.
+        unchecked = m02.return_unrecorded(tenant, application_id) or self._read("M01", lambda state: state.registration_unchecked(
+            tenant, state.linked_customers(tenant, app.customer_id)))
+        return {**result, "waiting_on": self._waiting_on(result, unchecked)}
+
+    @staticmethod
+    def _waiting_on(progress: dict, data_unchecked: bool) -> str | None:
+        """The one condition that holds the case now, or None when nothing is left to do."""
+        entitlement, payment = progress["entitlement"]["state"], progress["payment"]["state"]
+        if entitlement == "closed":
+            return "refund" if payment == "refund_review" else None
+        if entitlement in {"revoked", "expired"}:
+            refund = progress["refund"]
+            return "refund" if refund and refund["state"] not in {"confirmed", "accounting_adjusted", "rejected"} else None
+        signature = progress["customer_signature"]["state"]
+        if signature != "verified":
+            return "signature_result" if signature == "unknown" else "customer_signature"
+        if progress["contract_id"] is None:
+            if progress["company_acceptance"] == "changes_requested" and (
+                    data_unchecked or progress["company_decision"]["correction_items"] != ["customer_data"]):
+                return "correction"
+            return next((name for name in ("kyc", "suitability", "business_clearance") if progress["checks"][name] != "passed"),
+                        "company_acceptance")
+        if entitlement == "suspended":
+            return "entitlement"
+        if payment in {"pending", "received"}:
+            return "payment"
+        if entitlement == "eligible":
+            return "service_start"
+        if entitlement != "active":
+            return "activation"
+        return None if progress["legendflow"]["state"] == "acknowledged" else "website"
+
+    def applications(self, tenant: str, *, view: str | None, limit: int, cursor: str | None) -> dict:
+        """Cases by who has to act next. Counts cover every case, not only this page."""
+        rows = []
+        for (owner, app_id), record in tuple(self.records.items()):
+            app = self._read("M01", lambda state: state.applications.get((owner, app_id)))
+            if owner != tenant or app is None:
+                continue
+            progress = self.progress(tenant, app_id)
+            waiting_on, work_view = progress["waiting_on"], WORK_VIEWS[progress["waiting_on"]]
+            if waiting_on == "correction":
+                items = set(progress["company_decision"]["correction_items"])
+                if items <= {"service_capacity", "suitability"}:  # Nothing here is for the customer to correct.
+                    work_view = "company" if "service_capacity" in items else "review"
+            rows.append({
+                **{key: progress[key] for key in ("application_id", "application_version", "state", "plan_title", "relation", "waiting_on",
+                                                  "service_period")},
+                "customer_id": record.customer_id, "view": work_view,
+                "created_at": wire_time(app.created_at), "updated_at": wire_time(app.updated_at),
+            })
+        def place(row):
+            return row["created_at"], row["application_id"]
+
+        rows.sort(key=place)
+        counts = {name: sum(row["view"] == name for row in rows) for name in dict.fromkeys(WORK_VIEWS.values())}
+        selected = [row for row in rows if view is None or row["view"] == view]
+        if cursor is not None:
+            # The case may have left this view since the last page, so resume from its place in the whole list.
+            last = next((row for row in rows if row["application_id"] == cursor), None)
+            if last is None:
+                raise PlatformError(422, "invalid_cursor", "分頁位置無效，請重新載入清單。")
+            selected = [row for row in selected if place(row) > place(last)]
+        page = selected[:limit]
+        return {"items": page, "counts": counts, "as_of": wire_time(utc_now()),
+                "next_cursor": page[-1]["application_id"] if len(selected) > limit else None}
+
+    def _customer_contracts(self, record: Selection) -> list[dict]:
+        """The customer's other contracts that still grant, or will grant, a service."""
+        now = utc_now()
+
+        def query(state):
+            rows = []
+            for (owner, _), contract in state.contracts.items():
+                if (owner != record.tenant_id or contract.customer_id != record.customer_id
+                        or contract.application_id == record.application_id or contract.termination_due(now)):
+                    continue
+                granted = [row for (tenant, _), row in state.entitlements.items() if tenant == owner and row.contract_id == contract.id
+                           and row.status in {"active", "eligible"} and now < row.valid_until]
+                if granted:
+                    rows.append({"contract_id": contract.id, "state": contract.status, "created_at": contract.created_at,
+                                 "service_codes": sorted({row.feature_code for row in granted}),
+                                 "ends_at": wire_time(max(row.valid_until for row in granted))})
+            return sorted(rows, key=lambda row: (row["created_at"], row["contract_id"]))
+        return self._read("M02", query)
+
+    @staticmethod
+    def _entitlement_state(app, contract, entitlements, active) -> str:
+        now = utc_now()
+        if active:
+            return "active"
+        if app.state in {"withdrawn", "rejected"}:
+            return "closed"
+        if contract and (contract.status == "terminated" or contract.termination_due(now)):
+            return "revoked"
+        current = [row for row in entitlements if row.status not in {"revoked", "expired"} and now < row.valid_until]
+        if entitlements and not current:
+            return "revoked" if any(row.status == "revoked" for row in entitlements) else "expired"
+        states = {row.status for row in current}
+        if "suspended" in states:
+            return "suspended"
+        if states == {"eligible"} and all(now < row.valid_from for row in current):
+            return "eligible"
+        return "locked"
+
+    def _payment(self, record: Selection, contract, decision) -> dict:
+        """The original payment and where it is headed. Payment is a condition only if the contract says so."""
+        tenant, app_id = record.tenant_id, record.application_id
+        payments = self.world.service("M02", "payments")
+        condition = payments.condition_ref(tenant, app_id)
+        received = payments.received_refs(tenant, app_id)
+        original = condition or (received[-1] if received else None)
+        app = self._read("M01", lambda state: state.applications.get((tenant, app_id)))
+        if original and contract is None and app.state in {"rejected", "withdrawn"}:
+            from modules.finance_control.traceability import refunded_on_payment
+
+            def returned(state):
+                row = state.payments.get((tenant, original))
+                return row is not None and refunded_on_payment(state, row) >= row.amount
+            return {"state": "refunded" if self._read("M14", returned) else "refund_review", "id": original}
+        if condition:
+            return {"state": "confirmed", "id": condition}
+        if contract:
+            version = self._read("M02", lambda state: state.company_acceptances[(tenant, contract.company_acceptance_id)].payment_condition_version)
+            if not payments.required(tenant, version):
+                return {"state": "not_required", "id": None}
+        return {"state": "received" if original else "pending", "id": original}
+
+    def _refund(self, tenant: str, contract) -> dict | None:
+        """The cash side of a termination. It never changes the contract's own end date."""
+        if contract is None:
+            return None
+        refund = self._read("M14", lambda state: max(
+            (row for (owner, _), row in state.refunds.items() if owner == tenant and row.contract_id == contract.id),
+            key=lambda row: (row.created_at, row.id), default=None))
+        if refund is None:
+            if contract.termination_effective_at is None or not contract.termination_refund_evaluation:
+                return None
+            return {"state": "review_pending", "id": None, "confirmed_at": None}
+        return {"state": refund.status, "id": refund.id, "confirmed_at": wire_time(refund.confirmed_at) if refund.confirmed_at else None}
+
+    @staticmethod
+    def _activation(application_id: str, sync: dict, receipt: dict | None, entitlement_state: str, *, staff: bool) -> dict:
+        state = sync.get("state", "pending")
+        if state != "acknowledged" and entitlement_state in {"revoked", "expired", "closed"}:
+            # The original request stays on record, but nothing may resume it.
+            state = "stopped"
+        result = {"state": state, "receipt": receipt}
+        if staff:
+            def at(field):
+                return wire_time(sync[field]) if sync.get(field) else None
+            result.update(
+                event_ref=f"legendflow-activation:{application_id}" if sync else None,
+                submitted_at=at("submitted_at"), last_checked_at=at("last_checked_at"),
+                next_check_at=at("next_check_at") if state == "unknown" and entitlement_state == "active" else None,
+                escalation_required_at=at("escalation_required_at"), backfilled_at=at("backfilled_at"),
+                retried_at=at("retried_at"),
+            )
+        return result
 
     @staticmethod
     def _check(row, field: str, passed: set[str], *, now=None) -> str:
@@ -357,14 +593,18 @@ class Subscriptions:
             return state.contracts[(tenant, contract_id)], rows
         return self._read("M02", query)
 
-    def _active_ids(self, record: Selection, contract, entitlements, payment) -> tuple[str, ...]:
+    def _active_ids(self, record: Selection, contract, entitlements) -> tuple[str, ...]:
         now = utc_now()
-        if (not contract or contract.status != "effective" or not payment
+        if (not contract or contract.status != "effective" or contract.termination_due(now)
                 or not self._permits(record.tenant_id, PLANS[record.plan_id], "service_activation")
                 or not self.world.service("M02", "service")._gates_satisfied(record.tenant_id, record.application_id, now)):
             return ()
-        active = tuple(sorted(row.id for row in entitlements if row.status == "active"
-                              and row.payment_condition_ref == payment and row.valid_from <= now < row.valid_until))
+        m02 = self.world.service("M02", "service")
+        met = self._read("M02", lambda state: {
+            row.id: m02.payment_ref(state, contract, state.contract_services[(record.tenant_id, row.contract_service_id)])
+            for row in entitlements})
+        active = tuple(sorted(row.id for row in entitlements if row.status == "active" and met[row.id] is not None
+                              and row.payment_condition_ref == met[row.id] and row.valid_from <= now < row.valid_until))
         return active if len(active) == len(record.selections) else ()
 
     def sync_active(self) -> None:
@@ -374,31 +614,135 @@ class Subscriptions:
                 previous = self.sync.get(key, {})
                 if previous.get("state") == "acknowledged":
                     continue
-                payment = self.world.service("M02", "payments").condition_ref(tenant, app_id)
                 contract, entitlements = self._contract_status(record)
-                active = self._active_ids(record, contract, entitlements, payment)
+                active = self._active_ids(record, contract, entitlements)
                 if not active:
                     continue
-                plan = PLANS[record.plan_id]
-                portfolios = tuple(sorted(row["portfolio_ref"] for row in record.portfolios))
-                if plan.shared_model_ref:
-                    portfolios = (plan.shared_model_ref,)
-                receipt = self.legendflow.lookup(tenant, app_id)
-                if receipt is None and previous.get("state") != "unknown":
-                    self.sync[key] = {"state": "unknown"}
-                    receipt = self.legendflow.submit(tenant, app_id, active, portfolios)
-                if (receipt and receipt["application_id"] == app_id and tuple(receipt["entitlement_ids"]) == active
-                        and tuple(receipt["portfolio_refs"]) == portfolios):
-                    self.sync[key] = {"state": "acknowledged", "receipt": receipt}
-                    match_inputs = self.world.service("M03", "matching_inputs")
-                    if match_inputs and record.handoff_id:
-                        match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])
+                portfolios = self._portfolio_refs(record)
+                now = utc_now()
+                try:
+                    receipt = self.legendflow.lookup(tenant, app_id)
+                    checked_at = now
+                except Exception:
+                    if not previous:
+                        continue  # Without an answer, a first submission could repeat an earlier one.
+                    receipt, checked_at = None, previous["last_checked_at"]
+                backfilled_at = now
+                if not previous:
+                    previous = self.sync[key] = {"state": "unknown", "last_checked_at": now, "next_check_at": now + RECHECK_INTERVAL,
+                                                 "command": (active, portfolios)}
+                    if receipt is None:
+                        previous["submitted_at"] = now
+                        receipt = self.legendflow.submit(tenant, app_id, active, portfolios)
+                        backfilled_at = None
+                previous["last_checked_at"] = checked_at
+                if not self._confirm(record, receipt, active, portfolios, backfilled_at) and now >= previous["next_check_at"]:
+                    # Only a scheduled check moves the plan; extra polls must not postpone the escalation.
+                    previous.setdefault("escalation_required_at", now)
+                    previous["next_check_at"] = now + RECHECK_INTERVAL
+
+    @staticmethod
+    def _portfolio_refs(record: Selection) -> tuple[str, ...]:
+        shared = PLANS[record.plan_id].shared_model_ref
+        return (shared,) if shared else tuple(sorted(row["portfolio_ref"] for row in record.portfolios))
+
+    def _confirm(self, record: Selection, receipt: dict | None, active: tuple[str, ...], portfolios: tuple[str, ...], backfilled_at) -> bool:
+        if (not receipt or receipt["application_id"] != record.application_id or tuple(receipt["entitlement_ids"]) != active
+                or tuple(receipt["portfolio_refs"]) != portfolios):
+            return False
+        key = (record.tenant_id, record.application_id)
+        self.sync[key] = {**self.sync[key], "state": "acknowledged", "receipt": receipt, "backfilled_at": backfilled_at}
+        match_inputs = self.world.service("M03", "matching_inputs")
+        if match_inputs and record.handoff_id:
+            match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])
+        return True
+
+    def retry_activation(self, context, application_id: str, *, reason: str, key: str, correlation: str) -> bool:
+        """Resend the original activation once the provider confirms it never ran and the service is still valid."""
+        tenant = context.tenant_id
+        request_key = (tenant, context.actor_id, key)
+        with self._lock:
+            replayed = self.sync_retries.get(request_key)
+            if replayed is not None:
+                if replayed != application_id:
+                    raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的申辦。")
+                return True
+            record = self.records.get((tenant, application_id))
+            if record is None:
+                raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
+            sync = self.sync.get((tenant, application_id))
+            if sync is None:
+                raise PlatformError(409, "activation_not_submitted", "此申辦尚未送出開通，沒有可恢復的原事件。")
+            if sync["state"] == "acknowledged":
+                raise PlatformError(409, "activation_already_confirmed", "網站已確認開通，不需要重送。")
+            contract, entitlements = self._contract_status(record)
+            active, portfolios = self._active_ids(record, contract, entitlements), self._portfolio_refs(record)
+            if not active or (active, portfolios) != sync["command"]:
+                raise PlatformError(409, "activation_not_recoverable", "契約或權益已失效或內容已變更，不可恢復原開通。")
+            now = utc_now()
+            try:
+                receipt = self.legendflow.lookup(tenant, application_id)
+                evidence = None if receipt else self.legendflow.not_executed_ref(tenant, application_id)
+            except Exception as error:
+                raise PlatformError(503, "activation_source_unavailable", "原開通事件暫時無法查詢，尚未重送。", retryable=True) from error
+            sync["last_checked_at"] = now
+            if receipt is None:
+                if evidence is None:
+                    raise PlatformError(409, "activation_result_unknown", "來源尚未確認原開通未執行，請等待查明後再恢復。")
+                sync.update(retried_at=now, not_executed_ref=evidence, next_check_at=now + RECHECK_INTERVAL)
+                self._audit_retry(context, contract, correlation, "resent", reason)
+                try:
+                    receipt = self.legendflow.submit(tenant, application_id, active, portfolios)
+                except Exception:
+                    receipt = None  # The resend itself is now the unknown result; the original key still applies.
+                self._confirm(record, receipt, active, portfolios, None)
+            else:
+                self._audit_retry(context, contract, correlation, "receipt_backfilled", reason)
+                self._confirm(record, receipt, active, portfolios, now)
+            self.sync_retries[request_key] = application_id
+            return False
+
+    def _audit_retry(self, context, contract, correlation: str, result: str, reason: str) -> None:
+        m02 = self.world.service("M02", "service")
+        m02.repository.atomic(lambda state: m02._audit(
+            state, context, "retry_activation_sync", "contract", contract.id, contract.version, correlation, result, reason))
+
+    def renewed_periods_paid(self, tenant: str, app_id: str, payment_id: str) -> tuple[str, ...]:
+        """Renewed periods this payment covers. Every invoice line must match one renewed period and its price."""
+        contract = self._read("M02", lambda state: state.contracts.get(
+            (tenant, state.contract_by_application.get((tenant, app_id)))))
+        if contract is None:
+            return ()
+        periods = self._read("M02", lambda state: {
+            row.id: row for (owner, _), row in state.contract_services.items()
+            if owner == tenant and row.contract_id == contract.id and row.predecessor_service_id is not None})
+
+        def query(state):
+            payment = state.payments.get((tenant, payment_id))
+            invoice = state.invoices.get((tenant, payment.invoice_id)) if payment else None
+            if (invoice is None or payment.status != "paid" or payment.application_id != app_id
+                    or payment.customer_id != contract.customer_id or invoice.contract_id != contract.id
+                    or payment.amount != invoice.total_amount or payment.currency != invoice.currency):
+                return ()
+            for line in invoice.lines:
+                period = periods.get(line.contract_service_id)
+                if (period is None or line.quantity != period.features_snapshot["quantity"]
+                        or line.untaxed_amount + line.tax_amount != Decimal(period.untaxed_contract_amount) * line.quantity):
+                    return ()
+            return tuple(line.contract_service_id for line in invoice.lines)
+        return self._read("M14", query) or ()
 
     def matches_payment(self, tenant: str, app_id: str, payment_id: str) -> bool:
         record = self.records.get((tenant, app_id))
         if record is None:
             return True
         contract, entitlements = self._contract_status(record)
+        if contract is not None:
+            # A renewed period has its own invoice and must not change what the first one needs.
+            first = self._read("M02", lambda state: {
+                row.id for (owner, _), row in state.contract_services.items()
+                if owner == tenant and row.contract_id == contract.id and row.predecessor_service_id is None})
+            entitlements = tuple(row for row in entitlements if row.contract_service_id in first)
         if contract is None:
             return False
         def query(state):

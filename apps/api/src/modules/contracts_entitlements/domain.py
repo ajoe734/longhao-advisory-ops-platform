@@ -136,6 +136,8 @@ class ApplicationSnapshot:
     intent: str
     preceding_contract_id: str | None
     state: str
+    # The one signature M01 holds for these terms. None again once the customer changed them.
+    customer_signature_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -214,11 +216,21 @@ class SignatureSession:
     provider_session_ref: str
     redirect_url: str
     expires_at: datetime
+    # Opened to sign returned terms again, not for a draft.
+    signs_again: bool = False
     version: int = 1
     purpose: str = "customer_application"
     status: str = "pending"
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+
+    def replaced_in(self, application: ApplicationSnapshot) -> bool:
+        """The customer chose other terms after this page was opened. Its result is evidence only.
+
+        Only a change of terms turns a returned application into a draft. The service selections cannot
+        tell the two apart, because two models can have the same service and price.
+        """
+        return self.signs_again and application.state == "draft"
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
@@ -289,6 +301,7 @@ class AcceptanceDecision:
             "decision_evidence_ids": self.evidence_snapshot.get("evidence_asset_ids", [self.customer_signature_id]),
             "intended_effective_at": self.evidence_snapshot.get("intended_effective_at"),
             "contract_id": self.contract_id,
+            **{key: self.evidence_snapshot[key] for key in ("correction_items", "requested_fields", "no_items_reason", "service_capacity") if key in self.evidence_snapshot},
         }
 
 
@@ -331,10 +344,18 @@ class Contract:
     effective_at: datetime | None = None
     terminated_at: datetime | None = None
     obligations_ended_at: datetime | None = None
+    # A registered termination lands only once termination_effective_at arrives.
+    termination_requested_at: datetime | None = None
+    termination_effective_at: datetime | None = None
+    termination_reason_code: str | None = None
+    termination_refund_evaluation: bool = False
     preceding_contract_id: str | None = None
     service_selections: list[dict[str, Any]] = field(default_factory=list)
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+
+    def termination_due(self, now: datetime) -> bool:
+        return self.termination_effective_at is not None and self.termination_effective_at <= now
 
     def to_api(self, allowed_actions: list[str], *, customer_signed_at: datetime, company_accepted_at: datetime) -> dict[str, Any]:
         starts = min((row["starts_at"] for row in self.terms_snapshot.get("service_windows", [])), default=None)
@@ -356,6 +377,8 @@ class Contract:
             "service_starts_at": starts,
             "service_ends_at": ends,
             "terminated_at": wire_time(self.terminated_at) if self.terminated_at else None,
+            "termination_requested_at": wire_time(self.termination_requested_at) if self.termination_requested_at else None,
+            "termination_effective_at": wire_time(self.termination_effective_at) if self.termination_effective_at else None,
             "service_selections": self.service_selections,
             "preceding_contract_id": self.preceding_contract_id,
         }
@@ -608,5 +631,6 @@ class Job:
     next_attempt_at: datetime | None = None
     last_error_code: str | None = None
     redrive_reason: str | None = None
+    result: dict[str, Any] | None = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
