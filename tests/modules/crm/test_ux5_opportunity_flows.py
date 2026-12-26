@@ -771,6 +771,18 @@ def test_d_step1_a_corrected_date_is_the_same_period_and_the_next_one_is_not(des
     assert (row["reason"], row["prior_opportunity"]["opportunity_id"]) == ("assigned", opportunity)
 
 
+def test_d_step1_an_open_case_for_the_service_takes_the_event_before_the_finished_one(desk):
+    signal, opportunity = desk.opened("S05")
+    desk.act(opportunity, "close_failed", outcome="declined")
+    asked = desk.signal("S07", signal.customer_id, occurred_at=desk.now + timedelta(hours=1))
+    desk.now += timedelta(days=1)
+    current = next(row for row in desk.generate("S07") if row["signal_id"] == asked.id)
+    assert current["reason"] == "assigned"
+    row = again(desk, signal)
+    assert (row["reason"], row["linked_opportunity_id"]) == ("duplicate_open_opportunity", current["opportunity_id"])
+    assert row["prior_opportunity"]["opportunity_id"] == opportunity and len(desk.state.opportunities) == 2
+
+
 def test_d_step1_refusing_one_service_leaves_the_others_of_the_contract(desk):
     signal, opportunity = desk.opened("S05")
     desk.act(opportunity, "close_failed", outcome="declined")

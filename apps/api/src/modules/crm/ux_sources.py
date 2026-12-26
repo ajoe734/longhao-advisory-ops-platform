@@ -927,9 +927,12 @@ class SourceCrmService(CrmService):
         check("signal_count", signal.signals < settings.minimum_signals, "threshold_not_met")
         omitted = source if replay else None
         prior, answered = self._finished_target(state, tenant, signal, offer.service_code, omit_source=omitted) if offer else (None, None)
+        unclosed = self._unclosed_target(state, tenant, signal.customer_id, offer.service_code, omit_source=omitted) if offer else None
         linked = answered
         if source == "S05":
             linked, ended = self._renewal_ended(state, tenant, signal, offer, facts["renewal"], now, replay)
+            if unclosed:
+                ended = None  # Someone is working on this service now, so the event joins that case.
             self._renewal_checks(check, signal, settings, facts["renewal"], ended, answered, now)
         check("offer", not offer or offer.status != "approved", "offer_unavailable")
         if offer:
@@ -941,7 +944,6 @@ class SourceCrmService(CrmService):
                 checks.append(("capacity", self._capacity_reason(tenant, offer, now)))
             if source in {"S01", "S02", "S03", "S04"} and settings.contact_cooldown_days is not None:
                 check("contact_cooldown", self._cooling_down(state, tenant, signal, settings, now), "contact_cooldown")
-            unclosed = self._unclosed_target(state, tenant, signal.customer_id, offer.service_code, omit_source=omitted)
             target = (signal.customer_id, offer.service_code)
             check("duplicate", unclosed is not None or (selected is not None and target in selected), "duplicate_open_opportunity")
         if hold:
