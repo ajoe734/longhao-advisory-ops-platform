@@ -466,8 +466,9 @@ function changeFailure(failure: unknown) {
   return describe(failure);
 }
 
-function sameNoticeTime(actual: string | null | undefined, expected: string) {
-  const instant = instantMicros(actual ?? "");
+function sameInstant(actual: string | null | undefined, expected: string | null) {
+  if (typeof actual !== "string" || typeof expected !== "string") return false;
+  const instant = instantMicros(actual);
   return instant !== null && instant === instantMicros(expected);
 }
 
@@ -506,10 +507,13 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
         const asOf = page.as_of;
         const cursors = new Set<string>();
         for (;;) {
+          if (!sameInstant(page.as_of, asOf) || !Array.isArray(page.items)) throw new Error("無法核對權益資料時點。");
           if (page.items.some(row => row.customer_id !== customer_id || row.tenant_id !== tenant_id)) return { kind: "denied" };
           rows.push(...page.items);
-          if (!page.next_cursor) break;
-          if (cursors.has(page.next_cursor)) throw new Error("無法確認完整權益。");
+          if (page.next_cursor === null) break;
+          if (typeof page.next_cursor !== "string" || !page.next_cursor || cursors.has(page.next_cursor)) {
+            throw new Error("無法確認完整權益。");
+          }
           cursors.add(page.next_cursor);
           page = await api.listCustomerEntitlements(customer_id, { cursor: page.next_cursor, asOf });
         }
@@ -529,7 +533,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
         // A lagging projection of the same application can still say refund=null
         // until it has observed this particular termination.
         if (source.state === "terminated" && (value.contract_state !== "terminated"
-          || !sameNoticeTime(value.termination_effective_at, source.terminated_at ?? ""))) return { source };
+          || !sameInstant(value.termination_effective_at, source.terminated_at))) return { source };
         return { source, value: value.refund };
       } catch { /* The contract may already be terminated while finance is unavailable. */ }
       return { source };
@@ -589,8 +593,8 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
         if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
           || receipt.application_id !== value.application_id || receipt.version !== value.version + 1
           || result.etag !== '"' + receipt.version + '"'
-          || !sameNoticeTime(receipt.termination_requested_at, request.requestedAt)
-          || !sameNoticeTime(receipt.termination_effective_at, request.effectiveAt)) {
+          || !sameInstant(receipt.termination_requested_at, request.requestedAt)
+          || !sameInstant(receipt.termination_effective_at, request.effectiveAt)) {
           // Refresh the two timelines even if the response cannot identify the
           // original write. A GET does not release the unknown marker.
           if (session.live) reload();

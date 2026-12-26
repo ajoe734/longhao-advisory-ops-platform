@@ -879,6 +879,43 @@ test("S04.3 a missing second rights page cannot erase the parallel contract", as
   assert.deepEqual(ui.posts, []);
 });
 
+test("S04.3 incomplete rights metadata or a different snapshot cannot establish absence", async t => {
+  const url = "GET /api/v1/customers/" + uuid(5) + "/entitlements";
+  let reads = 0;
+  const ui = openContract(t, { routes: {
+    [url]: () => {
+      if (++reads === 1) return Response.json({ items: [], as_of: at });
+      if (reads === 2) return Response.json({ items: [], next_cursor: null });
+      return Response.json({ items: [entitlement(uuid(31), contractId, "RESEARCH_ACCESS")], next_cursor: uuid(31), as_of: at });
+    },
+    [url + "?cursor=" + uuid(31) + "&as_of=" + encodeURIComponent(at)]: () => Response.json({
+      items: reads === 3 ? [] : [entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")],
+      next_cursor: null, as_of: reads === 3 ? "2026-12-21T06:00:00.000001Z" : "2026-12-21T06:00:00.000000Z",
+    }),
+  } });
+  for (const attempt of [1, 2, 3]) {
+    await until(() => reads === attempt && /重新查詢權益|沒有其他有效契約權益/.test(drawer(ui)), "rights page " + attempt);
+    assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
+    ui.button("重新查詢權益").click();
+  }
+  await until(() => /RESEARCH_ACCESS.*MODEL_SIGNAL/.test(drawer(ui)), "complete snapshot");
+  assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 access withdrawn on preflight prevents both contract writes", async t => {
+  for (const kind of ["termination", "amendments"]) {
+    let reads = 0;
+    const ui = openContract(t, { routes: {
+      ["GET " + contractUrl]: () => Response.json(++reads === 1 ? contract : { ...contract, allowed_actions: [] },
+        { headers: { ETag: '"2"' } }),
+    } });
+    (await prepareChange(ui, kind)).click();
+    await ui.waitFor("無法核對本契約或操作權限，未送出");
+    assert.deepEqual(ui.confirms, []);
+    assert.deepEqual(ui.posts, []);
+  }
+});
+
 test("S04.3 incomplete termination receipt triggers a read without releasing the key", async t => {
   let ended = false;
   const row = () => Response.json(ended ? { ...contract, version: 3, state: "terminated", terminated_at: at, allowed_actions: [] } : contract,

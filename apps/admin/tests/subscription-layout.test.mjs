@@ -170,10 +170,16 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     await drawerFits(drawer);
     await check(change.page, "S04.3-termination");
     assert.equal(change.posts.length, 0);
-    await drawer.getByLabel("客戶請求收到時間").fill("2026-12-12T10:20");
-    await drawer.getByLabel("契約核定終止生效時間").fill("2026-12-21T14:00");
+    const exact = width === 1440;
+    if (exact) {
+      await drawer.getByLabel("貼上原通知時間").check();
+      await drawer.getByLabel("原通知要求財會評估退款").uncheck();
+    }
+    await drawer.getByLabel("客戶請求收到時間").fill(exact ? "2026-12-12T10:20:17.123456+08:00" : "2026-12-12T10:20");
+    await drawer.getByLabel("契約核定終止生效時間").fill(exact ? "2026-12-21T06:00:00Z" : "2026-12-21T14:00");
     await drawer.getByLabel("原因代碼").fill("customer_request");
     await drawer.getByLabel("終止通知證據 ID").fill(uid(61));
+    await drawerFits(drawer);
     change.page.once("dialog", confirmation => confirmation.accept());
     const submit = drawer.getByRole("button", { name: "登記終止生效" });
     await submit.click();
@@ -181,6 +187,8 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     assert.ok(await submit.isDisabled());
     assert.equal(change.posts[0].pathname, `/api/v1/contracts/${contractId}/termination`);
     assert.equal(change.posts[0].body.customer_request_evidence_id, uid(61));
+    assert.equal(change.posts[0].body.requested_at, exact ? "2026-12-12T10:20:17.123456+08:00" : "2026-12-12T02:20:00.000Z");
+    assert.equal(change.posts[0].body.refund_evaluation_required, !exact);
     await drawer.getByRole("button", { name: "查詢原筆" }).focus();
     await drawerFits(drawer);
     await check(change.page, "S04.3-unknown");
