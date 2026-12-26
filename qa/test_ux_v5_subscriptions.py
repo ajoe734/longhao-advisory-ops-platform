@@ -10,7 +10,8 @@ import pytest
 
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso
-from modules.contracts_entitlements.domain import ActorContext, wire_time
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from modules.contracts_entitlements.domain import ActorContext, canonical_hash, wire_time
 from modules.subscriptions.service import RECHECK_INTERVAL
 from qa.test_ux_v4_matching import auth
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
@@ -20,6 +21,48 @@ from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: 
 )
 
 VIEWS = {"company", "external", "customer", "review", "technical", "upcoming", "settled"}
+
+
+def test_contract_change_receipt_confirms_only_the_original_operator_and_contract(harness):
+    h = harness
+    customer, _, contract, renewal = _monthly_renewal(h)
+    path = f"/contracts/{contract}"
+    operator = "contract-operator"
+    key = f"change-{uuid4()}"
+    query = {"X-Contract-Change-Operation": "create_contract_amendment", "X-Contract-Change-Key": key}
+    assert "change_receipt" not in h.call(operator, "GET", path, headers=query).body
+    h.call(operator, "POST", path + "/amendments", renewal, etag='"2"', key=key, expect=(201,))
+    notice = termination_request(h, customer, contract, requested_at=iso(h.now), effective_at=iso(h.now),
+                                 reason_code="customer_request", refund_evaluation_required=True)
+    # The two operations have independent key namespaces. Both original replies may be lost.
+    h.call(operator, "POST", path + "/termination", notice, etag='"3"', key=key, expect=(200,))
+    before = h.m02_state()
+    assert "change_receipt" not in h.call(operator, "GET", path).body
+    for operation, body, version in (("create_contract_amendment", renewal, 3), ("terminate_contract", notice, 4)):
+        headers = {**query, "X-Contract-Change-Operation": operation}
+        result = h.call(operator, "GET", path, headers=headers)
+        assert result.body.get("change_receipt") == {
+            "operation": operation, "key": key, "actor_id": str(PERSONAS_BY_KEY[operator].id),
+            "contract_version": version, "request_sha256": canonical_hash({"contract_id": contract, **body}),
+        }
+        assert result.headers["Cache-Control"] == "no-store"
+        assert result.etag == '"4"' and result.body["state"] == "terminated"
+        response_schema("Contract").validate(result.body)
+        h.call("member-a", "GET", path, headers=headers, expect=(403,))
+        h.call("sales", "GET", path, headers=headers, expect=(403,))
+        assert "change_receipt" not in h.call(operator, "GET", path, headers={
+            **headers, "X-Contract-Change-Key": key + "-other",
+        }).body
+    other = next(row.id for row in before.contracts.values() if row.id != contract and row.customer_id == customer)
+    assert "change_receipt" not in h.call(operator, "GET", f"/contracts/{other}", headers=query).body
+    for invalid in ({"X-Contract-Change-Key": key}, {"X-Contract-Change-Operation": "terminate_contract"},
+                    {**query, "X-Contract-Change-Operation": "decide_company_acceptance"},
+                    {**query, "X-Contract-Change-Key": "bad"}):
+        h.call(operator, "GET", path, headers=invalid, expect=(422,))
+    after = h.m02_state()
+    assert len(after.audit_events) > len(before.audit_events)
+    after.audit_events = before.audit_events
+    assert before == after
 
 
 def cases(s, query="", persona="contract-operator", expect=(200,)):

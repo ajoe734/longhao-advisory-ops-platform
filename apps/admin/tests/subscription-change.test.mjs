@@ -58,6 +58,8 @@ function mount(t, screen, path, template, routes, identity = staff, search) {
     url: "https://synthetic.invalid/admin/#" + path, runScripts: "outside-only", pretendToBeVisual: true,
   });
   const { document } = window;
+  Object.defineProperty(window.crypto, "subtle", { value: crypto.subtle });
+  window.TextEncoder = TextEncoder;
   // jsdom has no modal dialog. Focus trapping and the 1440x900 layout need a real browser.
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.open = false; };
@@ -72,7 +74,7 @@ function mount(t, screen, path, template, routes, identity = staff, search) {
       posts.push({ url, body: JSON.parse(init.body), key: headers.get("Idempotency-Key"), etag: headers.get("If-Match") });
     }
     if (!reply) { unexpected.push(method + " " + url); return problem(404, "not_found"); }
-    return reply(posts.length);
+    return reply(posts.length, new Headers(init.headers));
   };
   window.eval(code);
   t.after(() => { window.unmount(); window.close(); assert.deepEqual(unexpected, []); });
@@ -900,6 +902,50 @@ for (const kind of ["amendments", "termination"]) {
     assert.ok(drawer(ui).includes(ui.posts[0].key));
   });
 }
+
+// M02 canonical_hash of the exact requests from prepareChange, including contract_id.
+for (const [kind, operation, digest] of [
+  ["amendments", "create_contract_amendment", "61beaa15e2cd926bbca83cf00a341a140895d3a83c08972c5d92bad2ae19db21"],
+  ["termination", "terminate_contract", "74951bf5e065e260e036b300fbe12ec7a1a5b7f3ee544d8900a67402a8897974"],
+]) test("S04.3 looks up only the original " + kind + " receipt after a lost response", async t => {
+  const queries = [];
+  let receipt;
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: (writes, headers) => {
+      if (!writes) return Response.json(contract, { headers: { ETag: '"2"' } });
+      queries.push([headers.get("X-Contract-Change-Operation"), headers.get("X-Contract-Change-Key")]);
+      const ended = kind === "termination" ? { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] } : {};
+      return Response.json({ ...contract, ...ended, version: 4, change_receipt: receipt }, { headers: { ETag: '"4"' } });
+    },
+    ["POST " + contractUrl + "/" + kind]: () => { throw new TypeError("lost"); },
+  } });
+  (await prepareChange(ui, kind)).click();
+  await ui.waitFor("結果尚未確認");
+  const key = ui.posts[0].key;
+  const original = { key, operation, actor_id: staff.actor_id, contract_version: 3, request_sha256: digest };
+  const check = async () => {
+    const count = queries.length;
+    ui.button("查詢原筆").click();
+    await until(() => queries.length > count && drawer(ui).includes("版本 4"), "refreshed contract");
+    assert.deepEqual(queries.at(-1), [operation, key]);
+  };
+  for (const mismatch of [undefined, { key: key + "-other" }, { actor_id: uuid(99) }, { contract_version: 4 },
+    { operation: kind === "termination" ? "create_contract_amendment" : "terminate_contract" }, { request_sha256: "a".repeat(64) }]) {
+    receipt = mismatch && { ...original, ...mismatch };
+    await check();
+    assert.ok(drawer(ui).includes(key));
+    assert.ok(ui.button("接續目前期間").disabled);
+  }
+  receipt = original;
+  await check();
+  await ui.waitFor("已核對原操作回執");
+  assert.doesNotMatch(drawer(ui), /結果尚未確認/);
+  assert.ok(!JSON.stringify(ui.window.sessionStorage).includes(key));
+  assert.equal(ui.button("確認變更").disabled, true);
+  if (kind === "amendments") assert.ok(!ui.button("接續目前期間").disabled);
+  else assert.match(drawer(ui), /終止已生效/);
+  assert.equal(ui.posts.length, 1);
+});
 
 test("S04.3 unavailable rights are not empty and both contracts recover on retry", async t => {
   let available = false;

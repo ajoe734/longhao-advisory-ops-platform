@@ -236,6 +236,21 @@ def renewed_monthly_contract(m02):
     return contract_id
 
 
+def test_change_receipt_lookup_is_scoped_to_the_authorized_writer(m02, renewed_monthly_contract):
+    def read(actor):
+        return m02["controller"].handle("get_contract", actor, path={"contract_id": renewed_monthly_contract},
+                                       headers={"X-Contract-Change-Operation": "create_contract_amendment",
+                                                "X-Contract-Change-Key": "amend-0001"})
+
+    writer = operator_ctx()
+    assert read(writer).body["change_receipt"]["contract_version"] == 3
+    colleague = read(ActorContext(TENANT, new_id(), writer.roles))
+    assert colleague.status == 200 and "change_receipt" not in colleague.body
+    assert read(ActorContext(TENANT, writer.actor_id, frozenset())).status == 403
+    assert read(ActorContext(new_id(), writer.actor_id, writer.roles)).status == 404
+    assert read(None).status == 401
+
+
 def test_uat_m02_009_amendment_does_not_grant_early_access(m02, renewed_monthly_contract):
     contract_id = renewed_monthly_contract
     m02["service"].evaluate_entitlements(entitlement_service_ctx(), contract_id, {"cause_event_id": new_id(), "policy_version": "v1"}, expected_version=3, idempotency_key="eval-post-amend")
