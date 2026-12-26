@@ -2,7 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
-本輪以 [#620 組裝與共用契約複驗](#pr620-recheck) 為準。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
+本輪以 [§0.7 合併後退修](#post620) 為準，另保留 [#620 組裝與共用契約複驗](#pr620-recheck)。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -543,3 +543,66 @@ for check in validate_contracts check_contract_generator_parity validate_docs va
 - 正式身分的 scope 發放對象、過期門檻、審查期限均為 TBD。
 - 真實 Pantheon 與 LegendFlow 目錄同步未驗，測試使用合成來源與合成回執。
 - `operational_acceptance_sha`、`ux_v5_acceptance_report` 仍缺件，需合併後補。
+
+<a id="post620"></a>
+
+## §0.7　#620 合併後退修、逐項複驗與交接（2026-12-27）
+
+Antigravity 依驗收請求 `88dd66c514e2424f80482ab4ac83dfe8` 退回兩項新發現。前候選
+`098a9524b0e28f3cacfa93c0d4277c17bf6e6e2c` 與 #620 合併版
+`e72cfeef5146d271e76280a784ae54355ba84c32` 同樹。接回時本機、遠端與 #620 head 相同，只有既有未追蹤的
+`apps/admin/node_modules` 連結。一般合併 `origin/dev` 後，`b1d43a4397e97f8a5945d4d3af779ffd977ff30b`
+與基準 `230d4d6cb833e9ed94761f77fda6626f56f34b09` 零差異，保留 #617 的稽核投影。
+反例先推到 `fa2e1875ced8ec6dafe20208c96e13cce8edcb6f`，其後才修產品碼。交審完整 SHA、PR head、同版 CI 與獨審以新 PR 和 handoff 記錄為準。
+
+### 裁決、重現與修正邊界
+
+以下 A 至 D 的命令見下節。A 在 #620 合併版只換入測試，8 個 HTTP 失敗、4 個 DOM 失敗，兩個命令各退出 1，沒有略過。B 至 D 使用同一套正式路由和元件，外部來源、身分、服務關聯、同步埠與記憶體儲存庫是合成測試環境。QA5 組裝案例經簽章收件與 People 授權。UI 以 JSDOM 掛載建置後的 App，經 TestClient 呼叫正式控制器，沒有開監聽埠。
+
+| 退修觸發與對應步驟 | 正式資料與修改位置 | A 舊版實測 → 修正結果 | 證據及未驗界線 |
+| --- | --- | --- | --- |
+| ① A-E01、A-4/5、C-4/5。v1 暫停，v2 少展示權利，再從 v1 建立說明新版 | `listing.unresolved_quarantine` 只看相同租戶、模型的原始收件。最高來源仍隔離時不受遲到資料遮蔽。另辨識暫停後最後一筆隔離收件。說明版次大於 1 不算來源。核定前與交易內 `review.check_source`、`_compute_resume_readiness`、`project_resume_readiness` 共用此判斷 | 正常風險確認已回 409，舊核定卻回 200，回執後會員讀到 v1。倒序 v2 暫停後收到 v1 亦回 200。兩組現均可編輯並完成產品與研究核對，核定無論預設或逐件恢復都回 409 `catalog_snapshot_quarantined`。查未核定版回 409 `catalog_sync_not_applicable`，整個 store 相等，含審查、版號、冪等收據、稽核及 outbox。會員僅見另一模型 | B、D。QA5 `quarantine_blocks_copy_until_corrected_source_is_reviewed` 兩組，含 `resume-readiness` 原始阻擋 ID、staff GET 可退回與暫停。未改原草稿與來源原件 |
+| ① v3 補完整證據，舊草稿不能代表 v3 | `service._is_routine` 將補證收件交審，`listing.source_change` 要求改審取代暫停版的新來源。`reopening_scope` 和 `resolve_resume_scope` 核對受影響清單 | 舊版已在 v1 錯誤開放。新版 v1 核定 409 `catalog_source_changed`，v3 逐件誤納終止服務 409，僅有效服務可恢復。查原筆未知不寫入，接受回執後才出現 v3。只一筆恢復，保留終止排除與待交付，不補發過時訊號，另一模型完整 GET 不變 | B、D。QA5 同案、UI `a quarantined source`，僅合成回執 |
+| ① S02.1、S02.2，包括核定視窗開著才收到隔離 | `_staff_response` 與 `staff_facts` 回傳 `source_change` 和過濾後的 `allowed_actions`。`CatalogWorkbench` 傳入完整清單，`PortfolioSourceDetails.SourceChangeNotice` 依租戶、模型及指定收件 ID 在兩畫面顯示同一原因。`screens/catalog.tsx` 遇隔離拒絕重查原案 | 舊 DOM 經查回執讀到 `[["model-a",1,"copy-v2"]]`，審查途中亦等不到隔離錯誤。後端修正後的 `24c8831e` 另重現 409 後殘留舊按鈕。現兩畫面顯示隔離 v2、權利缺漏與不能核定，保留退回。途中 409 自動更新原審查，核定 POST 僅一次，沒有恢復或對客 | D。UI `a quarantined source`、`quarantine arriving`。真實瀏覽器另驗 |
+| ② B-E01、C-2/3/5。暫停後連續純修字 | `listing.service_restriction` 以生效決定控制新訂閱，`_existing_services` 沿核定順序回查明確的暫停、處理方案或合法逐件恢復。排除尚未生效的核定、被取代後的操作與核定前草稿限制。兩畫面共用 `modelStatus.serviceStatus` | 舊版首輪丟失責任人，次輪將 `stop_new_advice` 或 `manual_review` 改為 `keep_active`。新版三輪仍保留限制及責任人。只在首次重開新售發出一筆 `keep_paused`，服務恢復清單空、重評 0、其他模型不變。兩輪 S02.2 送出與 S02.1 讀回皆顯示停止特定新建議及責任人 | C、D。QA5 `copy_inherits_restriction_and_owner_across_three_approvals`、UI `two copy approvals`。未據此推論曾實際錯發 |
+| ② C-4/5 直接恢復與合法解除 | `POST /resumes` 的 `resume_scope` 與核定中的 `details.resume` 都納入。明確逐件恢復解除暫停的既有服務限制及原責任人，排除項仍按原事件個別保留 | 舊版直接 `keep_paused` 後修字使限制消失，直接 `resume_verified` 仍顯示舊暫停責任人。現兩種決定在原筆及再修字兩輪均一致，只一筆恢復，逐件清單與原決定一致 | C。SF `c_resume_then_copy_preserves_the_explicit_scope`，QA5 `verified_reopening_and_new_plan_after_copy`。無實際訊號或收費 |
+| ② B-2/3/4、B-E02。重大變更方案、排程生效及再修字 | 依核定記錄的 `effective_at` 與 `treatment_plan.existing_services` 決定，單純修字沿用，不建立新方案 | 舊版修字後人工評估及停止特定新建議都變續行。新版生效前沿用前案，生效後按新方案，再修字不變。單次重大變更只交接原有效服務與待簽申辦一次，兩筆重大變更共兩次 | C、D。SF `b_only_effective_plans_change_inherited_scope`、QA5 `verified_reopening_and_new_plan_after_copy`、UI `correcting a material approval`。M03 生效與去重另見下表 |
+| ① 資料庫對照測試仍用舊版號 | `test_ux5_postgres_recovery._refusals` 也先收到未驗證 v2 才核定 v1。改以未增加的版本 3 暫停，保留重複暫停的負例，另斷言兩次隔離拒絕 | 記憶體路徑用舊版號連得兩次 412，缺少狀態拒絕，斷言退出 1。新測試核定 409、暫停 200 版號 4、再暫停 409 `catalog_state_transition_invalid`，退出 0 | E。只核對本機記憶體參照結果。PG16 必須在代管工作使用正式提案及儲存庫重跑 |
+
+### A 至 E 最小重現命令
+
+在本 repo 根目錄執行。A 的兩個失敗命令分開讀退出碼。B 的來源修正版為
+`5bbfe99f1a4300755a245912d9c2787f96941517`，17 過、148 未選。C 的限制修正版為
+`f229cc8834dc908847a9aa4f204ba410e8e2ed67`，7 過、43 未選。D 的修正版為
+`7596e113f3e5ae294fcabd0875651a994531f235`，4 過。三條均退出 0。E 修正版為
+`066573b68a1ff8c5941e736531b8c68e152b12f9`，測試版號前後對照使用相同產品邏輯。
+上述檢查在各次提交前的相同檔案內容執行。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+old=$(mktemp -d)
+git archive e72cfeef5146d271e76280a784ae54355ba84c32 | tar -x -C "$old"
+git archive 8e369d6897afb4ba74db9804e7b452d0771aa25c qa/test_ux_v5_catalog.py tests/modules/catalog/test_ux5_catalog_subflow_behavior.py apps/admin/tests/catalog-subflows.test.mjs | tar -x -C "$old"
+ln -s "$(realpath apps/admin/node_modules)" "$old/apps/admin/node_modules"
+# A
+(cd "$old" && python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v5_catalog.py tests/modules/catalog/test_ux5_catalog_subflow_behavior.py -k 'quarantine_blocks_copy or inherits_restriction or verified_reopening or resume_then_copy or effective_plans')
+(cd "$old" && node --test --test-reporter=tap --test-name-pattern='lineage' apps/admin/tests/catalog-subflows.test.mjs)
+# B
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v5_catalog.py tests/modules/catalog/test_ux5_resume_{readiness,command}.py tests/modules/catalog/test_ux5_catalog_subflow_behavior.py -k '(quarantine or g01 or g07 or g12 or newer_usable or fenced_receipt) and not postgres'
+# C
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/catalog/test_ux5_catalog_subflow_behavior.py qa/test_ux_v5_catalog.py -k 'resume_then_copy or effective_plans or inherits or verified_reopening or scheduled'
+# D
+node --test --test-reporter=tap --test-name-pattern='lineage' apps/admin/tests/catalog-subflows.test.mjs
+# E
+PYTHONPATH=.:apps/api/src:tests/modules/catalog python3 - <<'PY'
+import test_ux5_postgres_recovery as p
+local = p.PortfolioCatalogService(p.CatalogRepository())
+outcomes = p._refusals(lambda: local)[0]
+print(outcomes[11:16])
+assert ("StaleVersionError", 412, "stale_version", 2) in outcomes
+assert ("ConflictError", 409, "catalog_snapshot_quarantined", None) == outcomes[11]
+assert "catalog_state_transition_invalid" in {o[2] for o in outcomes}
+assert outcomes.count(("ConflictError", 409, "catalog_snapshot_quarantined", None)) == 2
+assert (200, '"4"', "paused", False) in outcomes
+PY
+```
