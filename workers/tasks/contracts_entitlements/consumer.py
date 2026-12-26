@@ -22,6 +22,7 @@ from modules.contracts_entitlements.repository import InMemoryRepository, StoreS
 # producer, aggregate_type, required payload fields, enqueued job kind (None = audit only)
 _CONTRACTS: dict[str, tuple[str, str, set[str], str | None]] = {
     "application.created": ("M01", "application", {"application_id", "customer_id", "package_version_id", "intent"}, None),
+    "application.revised": ("M01", "application", {"application_id", "customer_id", "package_version_id"}, None),
     "kyc.decision_recorded": ("M03", "kyc_submission", {"submission_id", "application_id", "decision", "next_review_due_at"}, "gate_changed_recheck"),
     "suitability.assessed": ("M03", "suitability_assessment", {"assessment_id", "application_id", "state", "rule_version"}, "gate_changed_recheck"),
     "business_clearance.changed": ("M04", "business_clearance", {"clearance_id", "application_id", "decision", "expires_at"}, "gate_changed_recheck"),
@@ -38,6 +39,7 @@ _SCHEMA_FIELDS = {
 
 _AGGREGATE_KEY_FIELD = {
     "application.created": "application_id",
+    "application.revised": "application_id",
     "kyc.decision_recorded": "application_id",
     "suitability.assessed": "application_id",
     "business_clearance.changed": "application_id",
