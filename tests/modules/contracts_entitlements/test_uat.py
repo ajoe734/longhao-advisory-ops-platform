@@ -227,7 +227,7 @@ def test_uat_m02_009_amendment_does_not_grant_early_access(m02):
 
     amendment = m02["service"].create_contract_amendment(
         operator_ctx(), contract_id,
-        {"amendment_type": "renewal", "new_package_version_id": package["id"], "service_selections": [service_selection(billing_interval="month")], "effective_at": wire_time(NOW)},
+        {"amendment_type": "renewal", "new_package_version_id": package["id"], "service_selections": [service_selection(billing_interval="month")], "effective_at": wire_time(NOW + timedelta(days=30))},
         expected_version=2, idempotency_key="amend-0001",
     )
     assert amendment.data["state"] == "draft"
@@ -634,7 +634,7 @@ def test_regression_f6_create_contract_amendment_processes_all_selections_and_bu
 
     m02["service"].create_contract_amendment(
         operator_ctx(), contract_id,
-        {"amendment_type": "renewal", "new_package_version_id": package["id"], "service_selections": selections, "effective_at": wire_time(NOW)},
+        {"amendment_type": "renewal", "new_package_version_id": package["id"], "service_selections": selections, "effective_at": wire_time(NOW + timedelta(days=30))},
         expected_version=contract_before.version, idempotency_key="amend-f6-multi",
     )
 

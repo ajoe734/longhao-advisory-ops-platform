@@ -22,7 +22,8 @@ sys.path[:0] = [str(ROOT / "apps/api/src"), str(ROOT)]
 from modules.finance_control.domain import DependencyUnavailableError
 from modules.finance_control.ports import RefundProviderResult, SettlementLine
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
-    MODEL_SERVICE_CODE, RECOGNITION_POLICY_VERSION, TAX_CODE, TAX_MAPPING_VERSION, _iso as iso, _tax_split as tax_split, harness,
+    MODEL_SERVICE_CODE, RECOGNITION_POLICY_VERSION, TAX_CODE, TAX_MAPPING_VERSION, _advance_clock as advance_clock, _iso as iso,
+    _tax_split as tax_split, harness,
 )
 
 MAKER, CHECKER, PAYER, PSP = "finance-operator", "finance-checker", "refund-service", "payment-adapter"
@@ -223,6 +224,16 @@ class Desk:
         self.world.tick()
         return response
 
+    def ending(self, deal):
+        """What ending this contract left behind: its events, refund reviews and accepted commands."""
+        state, contract = self.harness.m02_state(), deal["contract_id"]
+        events = sorted(row.event_type for row in state.outbox.values() if row.payload.get("contract_id") == contract and (
+            row.event_type in ("contract.terminated", "contract.service_ended") or row.payload.get("state") == "revoked"))
+        reviews = [row for row in state.jobs.values() if row.kind == "refund_review" and row.payload["contract_id"] == contract]
+        audits = [(row.action, row.aggregate_version, row.result) for row in state.audit_events
+                  if row.aggregate_id == contract and "terminat" in row.action]
+        return events, len(reviews), audits
+
     def ended(self, **kwargs):
         """A second contract that the customer has ended, next to the one that goes on."""
         deal = self.second(**kwargs)
@@ -357,13 +368,39 @@ def test_a_e03_a_disputed_amount_delays_neither_the_end_nor_the_revenue_cutoff(d
     cutoff()  # Settling the money changes neither.
 
 
-@product_gap("G1", "a future end date takes the service away at once")
-def test_gap_a_n01_a_future_end_date_keeps_the_service_until_then(desk):
-    deal = desk.second()
+def test_a_n01_a_future_end_date_keeps_the_service_until_then(desk, monkeypatch):
+    """Was gap G1. The end is registered now and takes effect once, on the agreed date."""
+    deal, kept = desk.second(), desk.contract(desk.deal).body
+    ends_at, before = desk.now + timedelta(days=10), desk.contract(deal).body
     ended = desk.end(deal, days=10)
-    assert ended.status == 200 and ended.body["terminated_at"] == iso(desk.now + timedelta(days=10))
-    state = desk.services()[deal["contract_id"]]
-    required(state == "active", (state, ended.body["state"], ended.body["terminated_at"]))
+    assert ended.status == 200 and ended.body["termination_effective_at"] == iso(ends_at)
+    assert (ended.body["state"], ended.body["terminated_at"], ended.body["version"]) == ("effective", None, before["version"] + 1)
+    record = desk.contract(deal).body
+    assert record == ended.body | {"services": record["services"]}
+    registered = [("m02.terminate_contract", ended.body["version"], "succeeded")]
+
+    def still_served():
+        assert desk.services() == {desk.deal["contract_id"]: "active", deal["contract_id"]: "active"}
+        assert desk.contract(deal).body == record
+        assert desk.ending(deal) == ([], 0, registered)
+
+    still_served()
+    with desk.nothing_changes():
+        desk.refused(desk.end(deal), 409, "termination_already_registered")
+    advance_clock(monkeypatch, desk.harness, ends_at - timedelta(seconds=1))
+    desk.world.tick()
+    still_served()
+
+    advance_clock(monkeypatch, desk.harness, ends_at)
+    for _ in range(2):  # The second run finds nothing left to end.
+        desk.world.tick()
+        contract = desk.contract(deal).body
+        assert (contract["state"], contract["terminated_at"], contract["version"]) == ("terminated", iso(ends_at), before["version"] + 2)
+        assert desk.services() == {desk.deal["contract_id"]: "active", deal["contract_id"]: "revoked"}
+        assert desk.ending(deal) == (["contract.service_ended", "contract.terminated", "entitlement.changed"], 1,
+                                     registered + [("m02.complete_due_termination", contract["version"], "succeeded")])
+    assert desk.contract(desk.deal).body == kept
+    assert not desk.harness.m14_state().refunds and not desk.provider.submit_calls
 
 
 @product_gap("G2", "finance has no open item after a termination that needs a refund review")
@@ -399,14 +436,26 @@ def test_gap_a_n01_approval_needs_evidence_and_a_payment_route(desk, missing):
              (decided.status, decided.body.get("state"), shown))
 
 
-@product_gap("G6", "the time of the customer's request is dropped")
-def test_gap_a_e02_the_original_request_time_is_kept(desk):
-    deal = desk.ended()
-    asked, state = desk.now - timedelta(days=3), desk.harness.m02_state()
-    places = {"contract": desk.contract(deal).body, "record": state.contracts[desk.world.tenant_id, deal["contract_id"]],
-              "jobs": state.jobs, "events": state.outbox, "audit": state.audit_events}
-    required([name for name, value in places.items() if iso(asked) in str(value) or repr(asked) in str(value)],
-             f"requested_at is in none of {sorted(places)}")
+def test_a_e02_the_original_request_time_is_kept(desk):
+    """Was gap G6. The request time is separate from the end date and outlives a returned trial."""
+    deal, asked = desk.second(), desk.now - timedelta(days=3)
+    before = desk.contract(deal).body
+    assert before["termination_requested_at"] is None
+    ended = desk.end(deal).body
+    assert (ended["termination_requested_at"], ended["terminated_at"]) == (iso(asked), iso(desk.now))
+    assert (ended["state"], ended["version"]) == ("terminated", before["version"] + 1)
+    record, (events, reviews, audits) = desk.contract(deal).body, desk.ending(deal)
+    assert record == ended | {"services": record["services"]}
+    assert (events, reviews) == (["contract.service_ended", "contract.terminated", "entitlement.changed"], 1)
+    assert audits == [("m02.terminate_contract", ended["version"], "succeeded")]
+
+    assert desk.decide(desk.request(deal, 600), "request_changes").body["state"] == "rejected"
+    assert desk.request(deal, 500).body["state"] == "approval_pending"
+    # Ending it again answers with the original record. Only the repeated command is audited.
+    again = desk.end(deal)
+    assert (again.status, again.body) == (200, ended)
+    assert desk.contract(deal).body == record and desk.ending(deal) == (events, reviews, audits * 2)
+    assert desk.harness.m02_state().contracts[desk.world.tenant_id, deal["contract_id"]].termination_requested_at == asked
 
 
 @product_gap("G7", "the reason for a returned trial is not shown to its preparer")
