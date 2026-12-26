@@ -60,6 +60,7 @@ async function approved(extra = {}) {
   const title = fresh("合成素材");
   let view = await send("marketing", base + "/materials", {
     title, purpose: "advertisement", audience: "prospects", channel: "website", service_scope: "existing_services",
+    valid_from: "2025-01-01T00:00:00Z", valid_until: "2099-12-31T00:00:00Z",
     source_ref: "campaign-synthetic", content_asset_id: await upload("marketing", content), ...extra });
   const path = `${base}/materials/${view.id}`;
   view = await send("marketing", path + "/submissions", exact(view.versions[0]), 1);
@@ -131,6 +132,15 @@ const usage = '[aria-label="實際使用與撤回"]';
 // The field drops whole-minute seconds by itself.
 const taipei = at => new Date(at + 8 * 3_600_000).toISOString().slice(0, 19).replace(/:00$/, "");
 
+// The datetime-local control records whole seconds. Wait for an observable second
+// after the server's fact. Rounding the current second down can predate exposure.
+async function afterObservation(iso) {
+  const first = (Math.floor(Date.parse(iso) / 1000) + 1) * 1000;
+  assert.ok(Number.isFinite(first) && first <= Date.now() + 1000);
+  await delay(Math.max(0, first - Date.now()));
+  return taipei(first);
+}
+
 test("S18.2 withdrawing opens tracked work, and each channel is confirmed for itself", async t => {
   const item = await approved();
   await channel({ kind: "publication", material_id: item.view.id, channel: "website", placement_ref: "home-banner",
@@ -191,9 +201,11 @@ test("S18.2 withdrawing opens tracked work, and each channel is confirmed for it
   await checker.open(item.title);
   await checker.submit("證據不足，轉事故處理", { reason: "合成回執不足" });
   await checker.seen("事故端尚未受理，本案維持未結", usage);
-  await checker.submit(`保存人工核驗：${partner}`, { stopped_at: taipei(Date.now()), reason: "合成人工核驗", evidence: fresh("合成核驗畫面") });
+  await checker.submit(`保存人工核驗：${partner}`, { stopped_at: await afterObservation(second.last_observed_at), reason: "合成人工核驗", evidence: fresh("合成核驗畫面") });
   await checker.seen("待撤回 0 · 結果未知 0 · 已確認停止 2", usage);
   assert.match(checker.text(usage), /人工核驗/);
+  const [manual] = checker.posts("/takedown-verifications");
+  assert.ok(Date.parse(manual.body.stopped_at) > Date.parse(second.last_observed_at));
   assert.equal(checker.button("複驗結案"), undefined);
   await checker.submit("保存申報判斷", { requirement: "required", basis: "合成逐案判斷" });
   await checker.seen("欠申報回執", usage);
@@ -347,16 +359,15 @@ test("a half-filled group is refused before anything is sent, and the rest of th
   const maker = await login(t, "marketing");
   await maker.open(item.title);
   const label = "記錄 v1 合成使用";
-  const held = Date.now() + 1000;
+  const held = await afterObservation(item.view.versions[0].effective_at);
   await maker.submit(label, { placement: "hall-a", evidence: fresh("合成現場照片"), cost: "900", opportunities: "0", conversions: "0",
-    held_at: taipei(held), speaker_0_name: "合成講者" });
+    held_at: held, speaker_0_name: "合成講者" });
   await maker.seen("活動開始與結束時間須一併填寫");
-  await maker.submit(label, { ended_at: taipei(held) });
+  await maker.submit(label, { ended_at: held });
   await maker.seen("出席人數須填寫");
   await maker.submit(label, { attendees: "12" });
   await maker.seen("講者 1 的姓名與資格識別碼須一併填寫");
   assert.deepEqual(maker.writes, []);
-  await delay(1100);
   await maker.submit(label, { speaker_0_ref: "synthetic-license-1" });
   await maker.seen("已保存使用回執");
   await maker.seen("講者 合成講者 · 資格 synthetic-license-1", usage);
