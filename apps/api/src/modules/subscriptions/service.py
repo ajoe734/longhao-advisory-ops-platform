@@ -474,15 +474,15 @@ class Subscriptions:
         # M01 says when the website data of this person has been checked again.
         unchecked = m02.return_unrecorded(tenant, application_id) or self._read("M01", lambda state: state.registration_unchecked(
             tenant, state.linked_customers(tenant, app.customer_id)))
-        return {**result, "waiting_on": self._waiting_on(result, unchecked)}
+        return {**result, "waiting_on": self._waiting_on(result, unchecked, stopped=stopped)}
 
     @staticmethod
-    def _waiting_on(progress: dict, data_unchecked: bool) -> str | None:
+    def _waiting_on(progress: dict, data_unchecked: bool, *, stopped: bool) -> str | None:
         """The one condition that holds the case now, or None when nothing is left to do."""
         entitlement, payment = progress["entitlement"]["state"], progress["payment"]["state"]
         if entitlement == "closed":
             return "refund" if payment == "refund_review" else None
-        if progress["legendflow"]["state"] == "stopped":
+        if stopped:
             refund = progress["refund"]
             return "refund" if refund and refund["state"] not in {"confirmed", "accounting_adjusted", "rejected"} else None
         signature = progress["customer_signature"]["state"]
