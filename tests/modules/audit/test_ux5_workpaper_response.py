@@ -536,26 +536,63 @@ def test_valid_asset_alone_does_not_replace_operating_details(case):
     assert get(client, path, LEAD).json()["findings"][0]["state"] == "submitted"
 
 
-@pytest.mark.parametrize("reason", ["original", "before", "old_period", "unrelated", "masked"])
-def test_original_cannot_close(case, reason):
+@pytest.mark.parametrize("scenario", ["cross_day", "new_subject", "read", "early_period", "future_end"])
+def test_recheck_window(case, scenario):
     client, runtime = case["client"], case["runtime"]
     path = case["plan_path"]
     finding = f"{path}/findings/{case['finding_id']}"
-    early = fresh_event(client, path)
-    proof = operating_proof()
-    if reason == "old_period":
-        proof.update(control_period_start="2025-01-01", control_period_end="2025-01-02")
-    receipt = post(client, finding + "/remediation", {
-        "summary": "修正", "evidence_text": "改善紀錄", **proof,
-        "evidence_asset_ids": [internal_asset(client, OWNER)],
-    }, OWNER, version=6).json()
-    new = fresh_event(client, path)
-    sample_id = {"original": case["sample_id"], "before": early, "old_period": new,
-                 "unrelated": source_event(client)["id"],
-                 "masked": fresh_event(client, path, classification="aml_restricted")}[reason]
-    review = {"decision": "close", "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
-              "recheck_sample_ids": [sample_id]}
-    refused(runtime, lambda: post(client, finding + "/review", review, REVIEWER, version=7),
-            409 if reason == "old_period" else 422,
-            "AUDIT_OPERATING_PROOF_REQUIRED" if reason == "old_period" else "AUDIT_INVALID_REQUEST", plan_path=path)
-    assert get(client, path).json()["findings"][0]["state"] == "submitted"
+    base = utc_now().replace(hour=0, minute=0, second=0, microsecond=0)
+    submit = base + timedelta(days=9)
+    check = base + timedelta(days=10)
+    body = {"summary": "修正", "evidence_text": "改善紀錄", **operating_proof(),
+            "control_period_start": day(2), "control_period_end": day(8),
+            "evidence_asset_ids": [internal_asset(client, OWNER)]}
+    if scenario == "early_period":
+        body["control_period_start"] = day(-1)
+    if scenario == "future_end":
+        body["control_period_end"] = day(11)
+    if scenario in ("read", "new_subject"):
+        body.update(operating_proof())
+        submit = utc_now()
+        check = submit + timedelta(seconds=30)
+    with patch("modules.audit.evidence.utc_now", return_value=submit):
+        if scenario in ("early_period", "future_end"):
+            refused(runtime, lambda: post(client, finding + "/remediation", body, OWNER, version=6),
+                    422, "AUDIT_INVALID_REQUEST", plan_path=path)
+            assert get(client, path).json()["findings"][0]["state"] == "open"
+            return
+        receipt = post(client, finding + "/remediation", body, OWNER, version=6).json()
+    review = {"decision": "close", "note": "異人複查",
+              "submission_sha256": receipt["finding"]["submissions"][0]["sha256"]}
+
+    def close(event_id):
+        return post(client, finding + "/review", {**review, "recheck_sample_ids": [event_id]}, REVIEWER, version=7)
+
+    with patch("modules.audit.evidence.utc_now", return_value=check):
+        if scenario == "read":
+            invalid = [fresh_event(client, path, action="m14." + action) for action in
+                       ("get_accounting_export", "get_revenue_run", "list_accounting_exports")]
+        elif scenario == "cross_day":
+            invalid = [case["sample_id"], case["published"]["samples"][0]["source"]["id"],
+                       *(fresh_event(client, path, occurred_at=t) for t in
+                         (base + timedelta(days=5), submit, check + timedelta(seconds=1))),
+                       fresh_event(client, path, occurred_at=check, classification="aml_restricted"),
+                       fresh_event(client, path, occurred_at=check, tenant_id=str(uuid4())),
+                       fresh_event(client, path, occurred_at=check, aggregate_id=str(uuid4())),
+                       fresh_event(client, path, occurred_at=check, aggregate_type="payment")]
+        else:
+            invalid = []
+        for event_id in invalid:
+            refused(runtime, lambda: close(event_id), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
+            assert get(client, path).json()["findings"][0]["state"] == "submitted"
+        if scenario == "read":
+            return
+        event_id = (source_event(client)["id"] if scenario == "new_subject" else
+                    fresh_event(client, path, occurred_at=submit + timedelta(hours=12)))
+        result = close(event_id)
+        assert result.status_code == 200, result.text
+        closed = result.json()
+        assert closed["findings"][0]["state"] == "closed"
+        assert closed["findings"][0]["reviews"][0]["recheck_sample_ids"] == [event_id]
+        assert closed["evidence_pack"] == case["published"]["evidence_pack"]
+        assert post(client, path + "/reports", {"note": "結案報告"}, LEAD, version=8).status_code == 201
