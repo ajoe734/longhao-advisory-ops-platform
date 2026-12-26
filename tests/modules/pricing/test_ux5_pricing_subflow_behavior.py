@@ -268,8 +268,8 @@ def host(tmp_path_factory):
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator(),
                                         company_approvals=CompanyAuthorityFixture())
     provider, plans = Provider(), PlanStore()
-    plan_authority = SimpleNamespace(allowed=originals.allowed, decision=originals.decision,
-                                     content=lambda *args: originals.content(*args), availability=originals.plan_availability)
+    plan_authority = SimpleNamespace(allowed=originals.allowed, decision=lambda *args: originals.decision(*args),
+                                     content=lambda *args: originals.content(*args), availability=lambda *args: originals.plan_availability(*args))
     services = compose_pricing(runtime, plan_repository=plans, plan_authority=plan_authority, delivery=provider,
                     application_progress=lambda snapshot: originals.progress, quote_authority=originals, quote_repository=SQLiteQuoteRepository(path),
                     assessment_authority=authority, assessment_source=source, clock=lambda: originals.now)
@@ -947,6 +947,7 @@ def test_review_invalid_rights(case):
 
 
 def test_review_other_refusal_blocks_preview_and_application(case):
+    case = Case(case.host, case.originals, str(uuid4()), case.contract)
     case.approved()
     binding = case.originals.binding
     other = Case(case.host, case.originals, case.customer, case.contract)
@@ -969,3 +970,28 @@ def test_review_plan_source_outage(case, monkeypatch):
     monkeypatch.setattr(case.originals, "content", unavailable)
     url = "/pricing/plans/" + str(uuid4()) + "/create_service_plan"
     assert case.send(SALES, "POST", url, {"terms_ref": "draft"}, version=0).status_code == 503
+
+
+def test_review_controls_target_approved_release_under_new_draft(case, monkeypatch):
+    path = "/pricing/plans/" + str(uuid4())
+    case.originals.now = NOW
+
+    def change(actor, operation, version, **payload):
+        return ok(case.send(actor, "POST", path + "/" + operation + "_service_plan", payload, version=version))
+
+    change(SALES, "create", 0, terms_ref="draft")
+    change(SALES, "submit", 1)
+    case.originals.now = NOW + HOUR
+    change(CHECKER, "decide", 2, evidence_id="approve")
+    case.originals.now = LIVE
+    assert change(SALES, "revise", 3, terms_ref="revision")["status"] == "draft"
+
+    def control(actor, plan, ref):
+        options = {"suspension_id": "suspend"} if ref == "resume" else {}
+        return decision(plan, ref, LIVE, number=1, actor_id=str(actor.actor_id), evidence_id=ref, **options)
+
+    monkeypatch.setattr(case.originals, "decision", control)
+    monkeypatch.setattr(case.originals, "plan_availability", lambda plan: reading(plan, LIVE, number=1))
+    assert change(CHECKER, "suspend", 4, evidence_id="suspend")["status"] == "suspended"
+    assert change(CHECKER, "resume", 5, evidence_id="resume")["status"] == "effective"
+    assert ok(case.send(SALES, "GET", path))["status"] == "draft"

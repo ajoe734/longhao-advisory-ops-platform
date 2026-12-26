@@ -1,4 +1,5 @@
 import { useId, useRef, useState, useSyncExternalStore } from "react";
+import { idempotencyKey } from "../../shell/runtime";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
   checkAcceptance, publicDocument, planActions, planStates, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
@@ -421,7 +422,7 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
 
 type PlanProps = { fetcher: typeof fetch; source: PlanSource };
 
-type PlanSession = { id: number; attempted: Set<string> };
+type PlanSession = { id: number; attempted: Map<string, {key: string; sent: string}> };
 const planSessions = new WeakMap<typeof fetch, PlanSession>();
 
 export function ServicePlanWorkbench(props: PlanProps) {
@@ -429,7 +430,7 @@ export function ServicePlanWorkbench(props: PlanProps) {
   if (typeof source?.scope !== "string" || !source.scope.trim() || source.scope.trim() !== source.scope
     || !validId(source.id)) return <StatePanel kind="denied" reference="S13.1" />;
   let session = planSessions.get(fetcher);
-  if (!session) planSessions.set(fetcher, session = {id: ++nextSlot, attempted: new Set()});
+  if (!session) planSessions.set(fetcher, session = {id: ++nextSlot, attempted: new Map()});
   return <ServicePlan key={session.id + JSON.stringify(source)} {...props} session={session} />;
 }
 
@@ -448,19 +449,20 @@ function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSes
   const terms = record?.terms;
   async function request(write: boolean) {
     if (running.current || (write && (!ready || session.attempted.has(token)))) return;
-    if (write && operation) {
+    if (write) {
+      if (!operation) return;
       if (!confirmImpact({subject: source.id + " · " + source.summary, version,
         amount: terms?.amount ? terms.amount + " " + terms.currency : "依方案原件",
         effective: terms?.effective_from ?? "依方案原件",
         consequence: planActions[operation] + "，不變更現有契約。"})) return;
-      session.attempted.add(token);
+      session.attempted.set(token, {key: idempotencyKey(operation), sent: new Date().toISOString()});
     }
     running.current = true;
     pending(true);
     fail(undefined);
     report("");
     try {
-      const result = await planRequest(fetcher, source, write);
+      const result = await planRequest(fetcher, source, write ? session.attempted.get(token)!.key : undefined);
       if (write) report("已登記，請查閱最新方案");
       else {
         show(result);
@@ -493,7 +495,7 @@ function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSes
     {failure === "changed" && <StatePanel kind="changed" viewed={String(version)}
       current={record && record.version !== version ? String(record.version) : "待重查"} differences={source.summary} />}
     {failure === "unknown" && <StatePanel kind="unknown" owner="原承辦人" request={source.id}
-      sent="待核對" last={readAt || "尚未查詢"} guidance="請查詢原件，勿重送" />}
+      sent={session.attempted.get(token)?.sent ?? "待核對"} last={readAt || "尚未查詢"} guidance="請查詢原件，勿重送" />}
     {message && <p role="status">{message}</p>}
     {record && <p>上次查詢 · {readAt}</p>}
     {record && terms && <section className="panel">

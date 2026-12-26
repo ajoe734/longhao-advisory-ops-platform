@@ -301,18 +301,20 @@ export interface PlanReply {
     costs?: {amount: string; currency: string; source_ref: string}[];
   };
 }
-export async function planRequest(fetcher: typeof fetch, source: PlanSource, write = false): Promise<PlanReply> {
+export async function planRequest(fetcher: typeof fetch, source: PlanSource, commandKey?: string): Promise<PlanReply> {
+  const write = commandKey !== undefined;
   const { id, operation, reference: ref, version } = source;
   check(validId(id) && text(source.scope) && (version === 0 || validVersion(version)));
   let url = "/api/v1/pricing/plans/" + id;
   const init: RequestInit = { cache: "no-store", credentials: "same-origin", redirect: "error" };
   if (write) {
     check(operation && Object.hasOwn(planActions, operation) && (operation === "create_service_plan") === (version === 0));
+    check(commandKey.startsWith(operation + ":") && validId(commandKey.slice(operation.length + 1)));
     const submit = operation === "submit_service_plan";
     check(submit || reference(ref ?? ""));
     url += "/" + operation;
     init.method = "POST";
-    init.headers = { "If-Match": `"${version}"`, "Idempotency-Key": idempotencyKey(operation),
+    init.headers = { "If-Match": `"${version}"`, "Idempotency-Key": commandKey,
       "Content-Type": "application/json" };
     init.body = JSON.stringify(submit ? {} : /^(create|edit|revise)_/.test(operation) ? { terms_ref: ref } : { evidence_id: ref });
   }
@@ -330,12 +332,17 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, wri
     check((replayed === "true" || replayed === "false")
       && (value.version === version + 1 || (value.version === version && /^(decide|suspend|resume)_/.test(operation!))));
   } else {
-    check(value.terms && text(value.terms.name) && Array.isArray(value.history)
+    const terms = value.terms;
+    check(terms && text(terms.name) && Array.isArray(value.history)
+      && [terms.service_scope, terms.frequency, terms.amount, terms.currency, terms.capacity_unit,
+        terms.capacity_source_ref, terms.effective_from, terms.valid_until].every(item => item == null || text(item))
+      && (terms.capacity_limit == null || Number.isInteger(terms.capacity_limit))
       && value.history.every((row: PlanReply["history"][number]) => validVersion(row?.aggregate_version)
         && Object.hasOwn(planActions, row.operation) && (row.evidence_id == null || text(row.evidence_id)))
       && (value.changes === undefined || (Array.isArray(value.changes) && value.changes.every(text)))
       && (value.terms.costs === undefined || (Array.isArray(value.terms.costs)
-        && value.terms.costs.every((cost: {source_ref: string}) => text(cost?.source_ref)))));
+        && value.terms.costs.every((cost: {source_ref: string; amount: string; currency: string}) =>
+          text(cost?.source_ref) && text(cost.amount) && text(cost.currency)))));
   }
   return value;
 }

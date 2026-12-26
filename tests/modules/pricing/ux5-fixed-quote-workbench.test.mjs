@@ -968,7 +968,7 @@ for (const invalid of [{delivery_requested:1}, {contract_impact:"invented"}, {pe
   test("reject forged quote field " + Object.keys(invalid)[0], async t => {
     const ui = await mount(t, checker, internal(invalid));
     await ui.click("讀取最新報價");
-    assert.match(ui.text(), /無法確認報價/);
+    assert.match(ui.text(), /報價、版本或回應不符/);
     assert.ok(!ui.button("核准此版"));
   });
 }
