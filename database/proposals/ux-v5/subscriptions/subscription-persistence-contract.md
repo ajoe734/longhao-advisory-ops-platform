@@ -16,8 +16,8 @@
 | `self.replaced` | `(tenant_id, application_id) -> (Selection, ...)`，依序為每次改版前的內容 | `contract.subscription_revision`；所有版本由唯讀檢視 `contract.subscription_terms` 讀取，最大 `revision` 為目前版本 | PK `(tenant_id, application_id, revision)`，`revision` 自 2 起連續 | `contract.subscription_application(tenant_id, application_id)`、`contract.package_version(tenant_id, id)`；`customer.application` 只留目前條件，因此每列另存被取代的契約包與服務選擇 |
 | `self.handoffs` | `(tenant_id, customer_id, handoff_id) -> application_id` | `contract.subscription_handoff` | PK `(tenant_id, handoff_id)`；UNIQUE `(tenant_id, handoff_id, application_id)`。同一申辦的每個版本各有交接，故不以申辦唯一 | `customer.customer(tenant_id, id)`、`contract.subscription_application(tenant_id, application_id)`；`customer_id` 經觸發器核對與 `customer.application.customer_id` 一致 |
 | `self.requests` | `(tenant_id, actor_id, customer_id, key) -> ((plan_id, handoff_id, preceding_contract_id), application_id)` | `contract.subscription_request` | PK `(tenant_id, actor_id, customer_id, idempotency_key)`；UNIQUE `(tenant_id, receipt_id)`；UNIQUE `(tenant_id, actor_id, idempotency_key)` | `core.idempotency_record(tenant_id, id)`（`operation` 為 `create_subscription_application` 或 `revise_subscription_application`）、`core.actor(tenant_id, id)`、`customer.customer(tenant_id, id)`、`contract.subscription_application(tenant_id, application_id)` |
-| `self.sync` | `(tenant_id, application_id) -> {"state", "command", "submitted_at"?, "last_checked_at", "next_check_at", "escalation_required_at"?, "receipt"?, "backfilled_at"?, "retried_at"?, "not_executed_ref"?}` | `contract.subscription_activation_sync`；其中 `retried_at`、`not_executed_ref` 取自 `contract.subscription_activation_retry` | PK `(tenant_id, application_id)`；UNIQUE `(tenant_id, sync_idempotency_key)` | `contract.subscription_application(tenant_id, application_id)`；插入時觸發器核對 `contract.contract` 為 `effective` 且每個 `entitlement_id` 屬該契約且為 `active` |
-| `self.sync_retries` | `(tenant_id, actor_id, key) -> application_id` | `contract.subscription_activation_retry` | PK `(tenant_id, actor_id, idempotency_key)`；UNIQUE `(tenant_id, receipt_id)`；UNIQUE `(tenant_id, application_id, not_executed_ref)` | `core.idempotency_record(tenant_id, id)`（`operation = 'retry_subscription_activation'`）、`core.actor(tenant_id, id)`、`contract.subscription_activation_sync(tenant_id, application_id)` |
+| `self.activations` | `(tenant_id, application_id, entitlement_ids) -> {"state", "command", "submitted_at"?, "last_checked_at", "next_check_at", "escalation_required_at"?, "receipt"?, "backfilled_at"?, "retried_at"?, "not_executed_ref"?}` | `contract.subscription_activation_sync`；其中 `retried_at`、`not_executed_ref` 取自 `contract.subscription_activation_retry` | PK `(tenant_id, application_id, sync_idempotency_key)`；UNIQUE `(tenant_id, application_id, entitlement_ids)` 及 `(tenant_id, sync_idempotency_key)` | `contract.subscription_application(tenant_id, application_id)`；插入時觸發器核對 `contract.contract` 為 `effective` 且每個 `entitlement_id` 屬該契約且為 `active` |
+| `self.sync_retries` | `(tenant_id, actor_id, key) -> (tenant_id, application_id, entitlement_ids)` | `contract.subscription_activation_retry` | PK `(tenant_id, actor_id, idempotency_key)`；UNIQUE `(tenant_id, receipt_id)`；UNIQUE `(tenant_id, application_id, not_executed_ref)` | `core.idempotency_record(tenant_id, id)`（`operation = 'retry_subscription_activation'`）、`core.actor(tenant_id, id)`、`contract.subscription_activation_sync(tenant_id, application_id, sync_idempotency_key)` |
 
 ### 1.2 `Selection` 逐欄對照
 
@@ -42,7 +42,7 @@
 
 | 現行欄位 | 儲存欄位 | 不變條件／資料庫保護 |
 |---|---|---|
-| 鍵 `(tenant_id, application_id)` | PK `(tenant_id, application_id)` | 每筆申辦至多一列；兩個 worker 同時保留送出權時只有一筆成功 |
+| 鍵 `(tenant_id, application_id, entitlement_ids)` | 唯一鍵同左，權益 UUID 一律小寫遞增 | 每筆申辦每組權益至多一列；兩個 worker 同時保留送出權時只有一筆成功 |
 | `state` | `state` | `unknown` 或 `acknowledged`；`pending` 以沒有列表示。`stopped` 是 `_activation` 依權益狀態算出的顯示值，不儲存 |
 | `command[0]`（送出的權益） | `entitlement_ids` | 不重複、屬該生效契約且為 `active`，筆數等於 `service_selections`（同 `_active_ids`，部分啟用不得送出）；寫入後不可變 |
 | `command[1]`（送出的組合） | `portfolio_refs` | `model_signal` 須等於綁定組合依碼位排序的結果；`standard_member` 恰一筆共用模型；`dedicated_member` 為 `[]`；寫入後不可變 |
@@ -111,19 +111,19 @@
 
 ### 2.2 開通同步（`sync_active`）、排程與未知狀態重連
 
-本表故意**不使用** `core.touch_version()`（該共用觸發器要求 `NEW.id`，本表以複合主鍵 `(tenant_id, application_id)` 識別），改用專屬 `contract.guard_subscription_activation_sync_update()`：
+本表故意**不使用** `core.touch_version()`（該共用觸發器要求 `NEW.id`，本表以複合主鍵 `(tenant_id, application_id, sync_idempotency_key)` 識別），改用專屬 `contract.guard_subscription_activation_sync_update()`：
 
 1. **第一次處理**：先以 `lookup()` 查原事件。來源沒有回應時不寫任何列，等下次處理，因為直接送出可能重複先前的請求。
    - **已有相符回執**：以 `submission_count = 0`、`backfilled_at = now` 直接寫入 `acknowledged` 列，不送出。
    - **已有回執但內容不符**：以 `submission_count = 0` 寫入 `unknown` 列並排定下次查詢，不送出，由到期升級交人員查明。
    - **沒有回執**：在交易 A 以 `state = 'unknown'`、`submission_count = 1`、`first_submitted_at = now`、`next_check_at` 與租戶內唯一且不可變之 `sync_idempotency_key` 寫入，commit 成功後才呼叫外部 `submit()`。`INSERT` 收到 `23505` 的 worker 沒有送出權，只能查詢。
-   - 插入觸發器核對 `contract.contract.status = 'effective'`，且每個 `entitlement_id` 為不重複 UUID、屬該契約且 `status = 'active'`。
+   - 插入觸發器核對 `contract.contract.status = 'effective'`，且每個 `entitlement_id` 為不重複 UUID、屬該契約且 `status = 'active'`，資料庫時間在有效期間內。
    - **保留後、送出前中斷**：該列仍為 `unknown`，外部可能從未收到。系統只查詢、不自動重送；到期後升級，由人員依 2.3 取得來源證據後重送。
-2. **後續查詢**：讀回 `unknown` 列，以 CAS `WHERE version = $expected` 更新，只呼叫 `lookup()`。
+2. **後續查詢**：依當期完整權益集合讀回 `unknown` 列，以完整主鍵及 `version = $expected` 更新，只呼叫 `lookup()`。
    - 來源有回應時更新 `last_checked_at` 並遞增 `lookup_count`（不可遞減）；來源失敗時兩者都不動。
    - 未到 `next_check_at`：不動 `next_check_at`。
    - 已到 `next_check_at` 仍未確認（含來源失敗）：同一次 `UPDATE` 寫入下次時間，`escalation_required_at` 為空時一併寫入。資料庫以自己的時鐘判斷是否到期；應用時鐘較快時會收到 `23514`，下一輪再處理即可。
-   - 現行 port 的 `lookup(tenant_id, application_id)` 以這兩個值為鍵，尚無 `sync_idempotency_key` 參數。母卡接入時，該鍵須能對應同一 `(tenant_id, application_id)`；正式 adapter 接受哪一種鍵，待外部契約確認。
+   - 合成來源以 `(tenant_id, application_id, entitlement_ids)` 查詢、送出、確認未執行。事件編號由 `activation_ref` 以申辦及排序後權益摘要產生。正式 adapter 的冪等鍵仍待外部契約確認。續約時保留舊列與原回執，舊期未知也不重送。只將當期同步列投影至 `self.sync` 供既有讀者使用。
    - `sync_idempotency_key`、`submission_count`、`entitlement_ids`、`portfolio_refs`、`first_submitted_at` 不可變：`longhao_m02` 沒有欄位級 `UPDATE`（`42501`），具完整更新權限之主體亦由觸發器拒絕（`23514`）。
 3. **收到回執轉終態（交易 B）**：
    - 核驗回執符合 `application_id`、`receipt_ref`、`adapter`、`entitlement_ids`、`portfolio_refs`、`received_at`（`CHECK` 與觸發器亦驗證鍵值與陣列順序完全一致，缺鍵即拒）後，以 CAS 更新為 `state = 'acknowledged'`。
@@ -135,13 +135,13 @@
 `request_sha256` 為 `{"application_id": "<uuid>"}` 緊湊 JSON 的 SHA-256。與現行程式相同，原因碼不在摘要內：同鍵、同申辦、不同原因仍是重播。
 
 1. 先以 `(tenant_id, actor_id, idempotency_key)` 查 `contract.subscription_activation_retry`。同一申辦回 `replayed = true`；不同申辦回 `409 idempotency_conflict`。
-2. 依現行順序檢查：沒有 `sync` 列回 `activation_not_submitted`、已確認回 `activation_already_confirmed`、契約或權益失效或內容已變更回 `activation_not_recoverable`。
+2. 契約或權益失效回 `activation_not_recoverable`。依當期完整權益集合核對，沒有同步列回 `activation_not_submitted`，相符回執已確認回 `activation_already_confirmed`。
 3. 在交易外呼叫 `lookup()` 與 `not_executed_ref()`。來源失敗回 `503`，不寫任何資料。
    - 沒有回執也沒有證據：回 `409 activation_result_unknown`。只更新 `last_checked_at` 與 `lookup_count` 並先 commit，不留收據或重送列，原鍵之後仍可使用。
    - **有證據**：在同一交易依序寫入 `core.idempotency_record`、`result = 'resent'` 的重送列、`sync` 列的 `last_checked_at` 與 `next_check_at`，以及稽核事件。commit 成功後才呼叫 `submit()`；其回執另以 2.2 步驟 3 保存，`backfilled_at` 留空。
-   - **已有回執**：在同一交易寫入收據、`result = 'receipt_backfilled'` 的列與稽核事件；回執相符時一併轉為 `acknowledged` 並填 `backfilled_at`。
+   - **已有回執**：不符回 `activation_result_unknown`，相符才在同一交易寫入收據、`result = 'receipt_backfilled'` 的列與稽核事件，一併轉為 `acknowledged` 並填 `backfilled_at`。
 4. 資料庫保護：
-   - 重送列插入時鎖住 `sync` 列，因此會等待正在保存的回執或另一個重送；取得鎖後若已是 `acknowledged` 即拒絕（`23514`）。
+   - 重送列以相同租戶、申辦及 `sync_idempotency_key` 鎖住當期同步列，補登、查詢排程與重送證據只看該列，因此會等待正在保存的回執或另一個重送；取得鎖後若已是 `acknowledged` 即拒絕（`23514`）。
    - 原契約須仍為 `effective`，原送出的每項權益須仍為 `active`，否則拒絕（`23514`），重送不會恢復失效權益。
    - 同鍵並行：收據唯一鍵只讓一筆成立。不同鍵並行：`UNIQUE (tenant_id, application_id, not_executed_ref)` 讓同一份證據只能重送一次。落敗者收到 `23505`，**不得**呼叫 `submit()`，應另開交易從步驟 1 重讀。
    - `resent` 列若沒有在同一交易把 `next_check_at` 排到 `retried_at` 之後，`COMMIT` 時由延遲觸發器拒絕。否則下一輪查詢會以舊請求的到期時間誤升級。

@@ -1114,7 +1114,7 @@ def test_unknown_activation_sync_preserves_key_across_reconnect_without_second_s
         assert new_ver == 2
         assert len(provider.submissions) == 1
 
-    # Cannot insert a second sync row for the same application or same key.
+    # Cannot reserve a second sync for the same entitlement set, even with a different key.
     with pytest.raises(UniqueViolation):
         with _worker_tx(pg_env["worker_dsn"], tenant) as db:
             db.execute(
@@ -1543,6 +1543,7 @@ def test_activation_sync_scope_and_receipt_must_match_the_binding(pg_env):
         "adapter": "synthetic",
     }
     rejected = [
+        (app_id, entitlements[::-1], refs, {}),  # no alternate reservation order
         (app_id, entitlements[:1], refs, {}),  # partially active set
         (app_id, entitlements, ["pf-a"], {}),
         (app_id, entitlements, ["pf-b", "pf-a"], {}),  # not in the order sync_active sends
@@ -1742,17 +1743,19 @@ def _retry_digest(app_id) -> str:
     return sha256(json.dumps({"application_id": str(app_id)}, separators=(",", ":")).encode()).hexdigest()
 
 
-def _insert_retry(db, tenant, actor_id, app_id, *, key: str, evidence: str | None, at: datetime, result: str = "resent") -> None:
+def _insert_retry(db, tenant, actor_id, app_id, *, key: str, evidence: str | None, at: datetime, result: str = "resent", scope: str | None = None) -> None:
     digest = _retry_digest(app_id)
     receipt_id = _insert_idempotency(db, tenant, actor_id, key, digest, "retry_subscription_activation")
     db.execute(
         """
         INSERT INTO contract.subscription_activation_retry
           (tenant_id, actor_id, idempotency_key, receipt_id, request_sha256, application_id, result, not_executed_ref, retried_at,
-           created_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, '2099-01-01T00:00:00Z')  -- ignored: the trigger derives it
+           sync_idempotency_key, created_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, (
+            SELECT sync_idempotency_key FROM contract.subscription_activation_sync
+             WHERE tenant_id = %s AND application_id = %s)), '2099-01-01T00:00:00Z')  -- ignored: the trigger derives it
         """,
-        (tenant, actor_id, key, receipt_id, digest, app_id, result, evidence, at),
+        (tenant, actor_id, key, receipt_id, digest, app_id, result, evidence, at, scope, tenant, app_id),
     )
 
 
@@ -1774,14 +1777,15 @@ def _resend(db, tenant, actor_id, app_id, *, key: str, evidence: str, at: dateti
 
 def _store(db, tenant, app_id, sync: dict) -> None:
     """Write one in-memory sync entry: insert it when new, otherwise its plan first and then its receipt."""
+    entitlements, portfolios = sync["command"]
     stored = db.execute(
-        "SELECT state FROM contract.subscription_activation_sync WHERE tenant_id = %s AND application_id = %s",
-        (tenant, app_id),
+        "SELECT sync_idempotency_key FROM contract.subscription_activation_sync "
+        "WHERE tenant_id = %s AND application_id = %s AND entitlement_ids = %s::jsonb",
+        (tenant, app_id, json.dumps(entitlements)),
     ).fetchone()
     receipt = sync.get("receipt")
     saved_receipt = (receipt["receipt_ref"], receipt["received_at"], receipt["adapter"], json.dumps(receipt)) if receipt else (None,) * 4
     if stored is None:
-        entitlements, portfolios = sync["command"]
         db.execute(
             """
             INSERT INTO contract.subscription_activation_sync
@@ -1799,9 +1803,9 @@ def _store(db, tenant, app_id, sync: dict) -> None:
         """
         UPDATE contract.subscription_activation_sync
            SET last_checked_at = %s, next_check_at = %s, escalation_required_at = %s, lookup_count = lookup_count + 1
-         WHERE tenant_id = %s AND application_id = %s
+         WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
         """,
-        (sync["last_checked_at"], sync["next_check_at"], sync.get("escalation_required_at"), tenant, app_id),
+        (sync["last_checked_at"], sync["next_check_at"], sync.get("escalation_required_at"), tenant, app_id, stored[0]),
     )
     if receipt:
         db.execute(
@@ -1809,13 +1813,13 @@ def _store(db, tenant, app_id, sync: dict) -> None:
             UPDATE contract.subscription_activation_sync
                SET state = 'acknowledged', backfilled_at = %s,
                    receipt_ref = %s, receipt_received_at = %s, adapter_name = %s, receipt_payload = %s::jsonb
-             WHERE tenant_id = %s AND application_id = %s
+             WHERE tenant_id = %s AND application_id = %s AND sync_idempotency_key = %s
             """,
-            (sync["backfilled_at"], *saved_receipt, tenant, app_id),
+            (sync["backfilled_at"], *saved_receipt, tenant, app_id, stored[0]),
         )
 
 
-def _load(pg_env, tenant, app_id) -> dict:
+def _load(pg_env, tenant, app_id, active=None) -> dict:
     """Rebuild the in-memory entry on a new connection. Keys without a value are left out."""
     with _worker_tx(pg_env["worker_dsn"], tenant) as db:
         row = db.execute(
@@ -1826,12 +1830,14 @@ def _load(pg_env, tenant, app_id) -> dict:
               LEFT JOIN LATERAL (
                    SELECT x.retried_at, x.not_executed_ref
                      FROM contract.subscription_activation_retry x
-                    WHERE x.tenant_id = s.tenant_id AND x.application_id = s.application_id AND x.result = 'resent'
+                    WHERE x.tenant_id = s.tenant_id AND x.application_id = s.application_id
+                      AND x.sync_idempotency_key = s.sync_idempotency_key AND x.result = 'resent'
                     ORDER BY x.retried_at DESC, x.created_at DESC
                     LIMIT 1) r ON true
              WHERE s.tenant_id = %s AND s.application_id = %s
+               AND s.entitlement_ids = COALESCE(%s::jsonb, s.entitlement_ids)
             """,
-            (tenant, app_id),
+            (tenant, app_id, json.dumps(active) if active else None),
         ).fetchone()
     names = ("submitted_at", "last_checked_at", "next_check_at", "escalation_required_at", "backfilled_at",
              "receipt", "retried_at", "not_executed_ref")
@@ -1969,7 +1975,7 @@ def test_backfilled_receipt_is_kept_apart_from_one_returned_by_the_submission(pg
     mismatch = poll(service, app_id)
     assert mismatch["state"] == "unknown" and mismatch["next_check_at"] and "submitted_at" not in mismatch
     assert service.legendflow.submissions == []
-    receipt = {**service.legendflow.receipts[service.key], "portfolio_refs": list(MODEL_REFS)}
+    receipt = {**service.legendflow.receipts[(*service.key, service.active)], "portfolio_refs": list(MODEL_REFS)}
     # An unknown row has no backfill time, and a receipt for a request never sent must say it was backfilled.
     for assignment, values in (
         ("backfilled_at = %s", (clock.at,)),
@@ -1997,7 +2003,7 @@ def test_resend_history_survives_reconnect_and_cannot_be_rewritten(pg_env, clock
 
     def resend(evidence: str, mode: str):
         clock.at += timedelta(minutes=5)
-        service.legendflow.not_executed[service.key] = evidence
+        service.legendflow.not_executed[(*service.key, service.active)] = evidence
         service.legendflow.mode = mode
         key = f"retry-{uuid4().hex}"
         assert service.retry(key) is False
@@ -2383,6 +2389,67 @@ def test_revised_terms_keep_every_version_and_only_the_latest_is_sent(pg_env):
     refs = [MODEL_PORTFOLIO_1["portfolio_ref"], MODEL_PORTFOLIO_2["portfolio_ref"]]
     with pytest.raises(CheckViolation):
         with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-            _insert_sync(db, tenant, app_id, made["entitlement_ids"], refs[:1])
+            _insert_sync(db, tenant, app_id, sorted(made["entitlement_ids"]), refs[:1])
     with _worker_tx(pg_env["worker_dsn"], tenant) as db:
-        _insert_sync(db, tenant, app_id, made["entitlement_ids"], refs)
+        _insert_sync(db, tenant, app_id, sorted(made["entitlement_ids"]), refs)
+
+
+def test_period_receipts_and_retries_are_isolated_across_reconnect(pg_env, clock):
+    fa = pg_env["a"]
+    tenant = fa["tenant_id"]
+    app, original, contract = _bound_application(pg_env)
+    service = _LiveSync(tenant, fa["customer_1"], app, original)
+    service.sync_active()
+    old = _in_memory(service)
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _store(db, tenant, app, old)
+        old_key = db.execute("SELECT sync_idempotency_key FROM contract.subscription_activation_sync "
+                             "WHERE tenant_id = %s AND application_id = %s", (tenant, app)).fetchone()[0]
+    # M02 has expired the previous service and granted a separate, contiguous period.
+    successor, entitlement = uuid4(), uuid4()
+    clock.at += timedelta(hours=1)
+    with closing(psycopg.connect(pg_env["admin_dsn"])) as admin, admin.transaction():
+        admin.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
+        previous = admin.execute(
+            "UPDATE contract.entitlement SET status = 'expired', valid_until = %s WHERE tenant_id = %s AND id = %s "
+            "RETURNING contract_service_id", (clock.at, tenant, original)).fetchone()[0]
+        admin.execute("UPDATE contract.contract_service SET ends_at = %s WHERE tenant_id = %s AND id = %s",
+                      (clock.at, tenant, previous))
+        admin.execute("""
+            INSERT INTO contract.contract_service
+              (tenant_id, id, contract_id, service_code, service_chain_id, predecessor_service_id, starts_at, ends_at,
+               auto_renew, untaxed_contract_amount, tax_profile_ref, features_snapshot)
+            SELECT tenant_id, %s, contract_id, service_code, service_chain_id, id, ends_at, ends_at + interval '30 days',
+                   false, untaxed_contract_amount, tax_profile_ref, features_snapshot
+              FROM contract.contract_service WHERE tenant_id = %s AND contract_id = %s AND id = %s
+        """, (successor, tenant, contract, previous))
+        admin.execute("""
+            INSERT INTO contract.entitlement
+              (tenant_id, id, customer_id, contract_service_id, feature_code, status, valid_from, valid_until, payment_condition_ref)
+            SELECT tenant_id, %s, customer_id, %s, feature_code, 'active', valid_until, valid_until + interval '30 days', 'new-payment'
+              FROM contract.entitlement WHERE tenant_id = %s AND id = %s
+        """, (entitlement, successor, tenant, original))
+
+    service.active = (str(entitlement),)
+    service.legendflow.mode = "unknown"
+    service.sync_active()
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _store(db, tenant, app, _in_memory(service))
+        new_key = db.execute("SELECT sync_idempotency_key FROM contract.subscription_activation_sync "
+                             "WHERE tenant_id = %s AND application_id = %s AND state = 'unknown'", (tenant, app)).fetchone()[0]
+    assert old_key != new_key
+    assert _load(pg_env, tenant, app, service.active) == _in_memory(service)
+    with pytest.raises(CheckViolation, match="unknown"):
+        with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+            _insert_retry(db, tenant, fa["actor_id"], app, key=f"stale-{uuid4()}", evidence="old", at=clock.at, scope=old_key)
+    clock.at += timedelta(minutes=1)
+    service.legendflow.not_executed[(*service.key, service.active)] = "new"
+    service.legendflow.mode = "acknowledged"
+    key = f"renewed-{uuid4()}"
+    assert not service.retry(key)
+    with _worker_tx(pg_env["worker_dsn"], tenant) as db:
+        _insert_retry(db, tenant, fa["actor_id"], app, key=key, evidence="new", at=clock.at, scope=new_key)
+        _store(db, tenant, app, _in_memory(service))
+    assert _load(pg_env, tenant, app, (original,)) == old
+    assert _load(pg_env, tenant, app, service.active) == _in_memory(service)
+    assert _in_memory(service)["receipt"]["entitlement_ids"] == [str(entitlement)]

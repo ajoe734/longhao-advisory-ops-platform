@@ -391,7 +391,7 @@ COMMENT ON TABLE contract.subscription_request IS 'UC-04 建立申辦與改版�
 COMMENT ON COLUMN contract.subscription_request.receipt_id IS '指向同租戶 core.idempotency_record(tenant_id, id)，operation 須為 create_subscription_application 或 revise_subscription_application。';
 COMMENT ON COLUMN contract.subscription_request.request_sha256 IS '正規化 (plan_id, handoff_id, preceding_contract_id) 之 SHA-256 十六進位小寫摘要；改版為 (application_id, plan_id, handoff_id)。';
 
--- 4. Subscriptions.sync: outbound LegendFlow activation sync state & receipt.
+-- 4. Subscriptions.activations: outbound LegendFlow activation sync state & receipt.
 CREATE TABLE contract.subscription_activation_sync (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
     application_id uuid NOT NULL,
@@ -415,7 +415,8 @@ CREATE TABLE contract.subscription_activation_sync (
     receipt_payload jsonb,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (tenant_id, application_id),
+    PRIMARY KEY (tenant_id, application_id, sync_idempotency_key),
+    UNIQUE (tenant_id, application_id, entitlement_ids),
     UNIQUE (tenant_id, sync_idempotency_key),
     FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_application (tenant_id, application_id),
     -- submission_count = 0: a receipt already existed before anything was sent from here.
@@ -450,6 +451,7 @@ CREATE TABLE contract.subscription_activation_retry (
     receipt_id uuid NOT NULL,
     request_sha256 char(64) NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'),
     application_id uuid NOT NULL,
+    sync_idempotency_key text NOT NULL,
     result text NOT NULL CHECK (result IN ('resent', 'receipt_backfilled')),
     not_executed_ref text CHECK (length(not_executed_ref) <= 256 AND btrim(not_executed_ref) <> ''),
     retried_at timestamptz NOT NULL,
@@ -460,11 +462,12 @@ CREATE TABLE contract.subscription_activation_retry (
     UNIQUE (tenant_id, application_id, not_executed_ref),
     FOREIGN KEY (tenant_id, receipt_id) REFERENCES core.idempotency_record (tenant_id, id),
     FOREIGN KEY (tenant_id, actor_id) REFERENCES core.actor (tenant_id, id),
-    FOREIGN KEY (tenant_id, application_id) REFERENCES contract.subscription_activation_sync (tenant_id, application_id),
+    FOREIGN KEY (tenant_id, application_id, sync_idempotency_key)
+        REFERENCES contract.subscription_activation_sync (tenant_id, application_id, sync_idempotency_key),
     CHECK ((result = 'resent') = (not_executed_ref IS NOT NULL))
 );
 CREATE INDEX ix_subscription_activation_retry_application
-    ON contract.subscription_activation_retry (tenant_id, application_id, retried_at DESC);
+    ON contract.subscription_activation_retry (tenant_id, application_id, sync_idempotency_key, retried_at DESC);
 
 CREATE FUNCTION contract.guard_subscription_activation_sync_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -478,7 +481,7 @@ DECLARE
     v_ent_text text;
     v_ent_id uuid;
     v_seen_count integer := 0;
-    v_distinct_count integer;
+    v_previous_id uuid;
     v_active_match integer;
 BEGIN
     IF NEW.tenant_id IS DISTINCT FROM core.current_tenant_id() THEN
@@ -517,6 +520,12 @@ BEGIN
                 USING ERRCODE = '23514';
         END IF;
         v_ent_id := v_ent_text::uuid;
+        -- Reject alternative spellings and permutations of an already reserved period.
+        IF v_ent_text <> v_ent_id::text OR v_ent_id <= v_previous_id THEN
+            RAISE EXCEPTION 'entitlement_ids must be distinct, canonical and sorted'
+                USING ERRCODE = '23514';
+        END IF;
+        v_previous_id := v_ent_id;
         SELECT pg_catalog.count(*)::integer INTO v_active_match
           FROM contract.entitlement e
           JOIN contract.contract_service cs
@@ -524,7 +533,8 @@ BEGIN
          WHERE e.tenant_id = NEW.tenant_id
            AND e.id = v_ent_id
            AND cs.contract_id = v_contract_id
-           AND e.status = 'active';
+           AND e.status = 'active'
+           AND e.valid_from <= statement_timestamp() AND statement_timestamp() < e.valid_until;
         IF v_active_match <> 1 THEN
             RAISE EXCEPTION 'entitlement_id % is not an active entitlement of this effective contract', v_ent_id
                 USING ERRCODE = '23514';
@@ -532,12 +542,6 @@ BEGIN
         v_seen_count := v_seen_count + 1;
     END LOOP;
 
-    SELECT pg_catalog.count(DISTINCT (e #>> '{}')::uuid)::integer INTO v_distinct_count
-      FROM pg_catalog.jsonb_array_elements(NEW.entitlement_ids) AS t(e);
-    IF v_distinct_count <> v_seen_count THEN
-        RAISE EXCEPTION 'entitlement_ids must be distinct'
-            USING ERRCODE = '23514';
-    END IF;
     -- Same rule as Subscriptions._active_ids: a partially active set is never sent.
     IF v_seen_count <> v_selection_count THEN
         RAISE EXCEPTION 'entitlement_ids must cover every service selection of the application'
@@ -576,7 +580,8 @@ BEGIN
     IF NEW.state = 'acknowledged' AND NEW.submission_count = 0 AND NEW.backfilled_at IS NULL
        AND NOT EXISTS (
            SELECT 1 FROM contract.subscription_activation_retry r
-            WHERE r.tenant_id = NEW.tenant_id AND r.application_id = NEW.application_id AND r.result = 'resent') THEN
+            WHERE r.tenant_id = NEW.tenant_id AND r.application_id = NEW.application_id
+              AND r.sync_idempotency_key = NEW.sync_idempotency_key AND r.result = 'resent') THEN
         RAISE EXCEPTION 'a receipt for a request never sent from here requires backfilled_at'
             USING ERRCODE = '23514';
     END IF;
@@ -587,7 +592,7 @@ BEGIN
     RETURN NEW;
 END $$;
 
--- Dedicated version trigger: this table uses composite PK (tenant_id, application_id) with no id column,
+-- Dedicated version trigger: this table uses composite PK (tenant_id, application_id, sync_idempotency_key) with no id column,
 -- so core.touch_version() cannot be attached directly.
 CREATE FUNCTION contract.guard_subscription_activation_sync_update() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -632,6 +637,7 @@ BEGIN
            AND NOT EXISTS (
                SELECT 1 FROM contract.subscription_activation_retry r
                 WHERE r.tenant_id = NEW.tenant_id AND r.application_id = NEW.application_id
+                  AND r.sync_idempotency_key = NEW.sync_idempotency_key
                   AND r.result = 'resent' AND r.created_at >= pg_catalog.transaction_timestamp())) THEN
         RAISE EXCEPTION 'next_check_at moves forward only after a due lookup that escalates, or with a resend'
             USING ERRCODE = '23514';
@@ -685,6 +691,7 @@ BEGIN
       FROM contract.subscription_activation_sync s
      WHERE s.tenant_id = NEW.tenant_id
        AND s.application_id = NEW.application_id
+       AND s.sync_idempotency_key = NEW.sync_idempotency_key
        FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'subscription_activation_retry requires an existing same-tenant subscription_activation_sync'
@@ -702,7 +709,8 @@ BEGIN
       JOIN contract.contract c ON (c.tenant_id, c.id) = (cs.tenant_id, cs.contract_id)
      WHERE c.application_id = NEW.application_id
        AND c.status = 'effective'
-       AND e.status = 'active';
+       AND e.status = 'active'
+       AND e.valid_from <= statement_timestamp() AND statement_timestamp() < e.valid_until;
     IF v_in_force <> pg_catalog.jsonb_array_length(v_entitlement_ids) THEN
         RAISE EXCEPTION 'the contract or an entitlement of the original activation is no longer in force'
             USING ERRCODE = '23514';
@@ -717,6 +725,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM contract.subscription_activation_sync s
          WHERE s.tenant_id = NEW.tenant_id AND s.application_id = NEW.application_id
+           AND s.sync_idempotency_key = NEW.sync_idempotency_key
            AND s.next_check_at > NEW.retried_at) THEN
         RAISE EXCEPTION 'a resend must plan next_check_at after retried_at in the same transaction'
             USING ERRCODE = '23514';
@@ -736,7 +745,7 @@ CREATE TRIGGER guard_row
     BEFORE UPDATE OR DELETE ON contract.subscription_activation_retry
     FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
 
-COMMENT ON TABLE contract.subscription_activation_sync IS 'UC-04 LegendFlow 開通同步狀態與不可變回執；unknown 重連後保留原 sync_idempotency_key，沒有 subscription_activation_retry 重送列不得再次送出。';
+COMMENT ON TABLE contract.subscription_activation_sync IS 'UC-04 每一申辦依排序後的權益 ID 集合分期保存 LegendFlow 開通狀態與不可變回執；unknown 重連後保留原 sync_idempotency_key，沒有 subscription_activation_retry 重送列不得再次送出。';
 COMMENT ON COLUMN contract.subscription_activation_sync.sync_idempotency_key IS '租戶內唯一且不可變的外送冪等鍵。';
 COMMENT ON COLUMN contract.subscription_activation_sync.submission_count IS '首次送出次數，建立後不可變更；0 表示送出前已查到回執，本系統從未送出。重送次數由 subscription_activation_retry 計算。';
 COMMENT ON COLUMN contract.subscription_activation_sync.last_checked_at IS '來源最近一次有回應的查詢時間；查詢失敗時不更新。';
