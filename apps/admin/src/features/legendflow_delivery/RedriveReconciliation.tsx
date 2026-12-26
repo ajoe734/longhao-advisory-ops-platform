@@ -49,6 +49,8 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
   stale: boolean;
 }) {
   const job = delivery.dead_letter;
+  const notice = delivery.purpose === "withdrawn_notice" || delivery.purpose === "corrected_notice";
+  const version = delivery.report_version_id ?? reportVersion;
   const [reason, setReason] = useDraft(`m09:${recoveryKey(delivery)}:${delivery.version}:${job?.event_id ?? ""}`);
   const action = stale ? null : recoveryAction(delivery, api.actor, attempt);
   const nextAction = !stale && attempt?.phase === "conflict" ? recoveryAction(delivery, api.actor) : null;
@@ -60,8 +62,8 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
     if (!action || !valid) return;
     if (action === "redrive_delivery_event" && !confirmImpact({
       subject: `會員 ${delivery.customer_id}・${delivery.channel}・交付 ${delivery.id}`,
-      version: `發布 ${delivery.publication_id}・報告 ${reportVersion ?? "未提供"}・交付 v${delivery.version}・工作 v${job?.version}`,
-      amount: "不適用", effective: "伺服器重驗權益與內容時效後",
+      version: `發布 ${delivery.publication_id}・報告 ${version ?? "未提供"}・交付 v${delivery.version}・工作 v${job?.version}`,
+      amount: "不適用", effective: notice ? "核對原收件人與通知目的後" : "伺服器重驗權益與內容時效後",
       consequence: "只將這筆明確失敗的交付重新入列，可能再次通知此會員。",
     })) return;
     void api.recover(delivery, reasonCode);
@@ -73,9 +75,13 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
       <header className="m09-panel">
         <p className="m09-eyebrow">逐會員交付與原始證據</p>
         <h3>會員 {delivery.customer_id} · {delivery.channel}</h3>
-        <p>發布 {delivery.publication_id} · 報告版本 {reportVersion ?? "未提供"}</p>
+        <p>發布 {delivery.publication_id} · 報告版本 {version ?? "未提供"}</p>
         <p>交付 {delivery.id} · v{delivery.version} · 內容 SHA-256 {delivery.content_sha256 ?? "未提供"}</p>
-        {delivery.replaces_delivery_id && <p>更正原交付 {delivery.replaces_delivery_id}</p>}
+        {notice && <p>必要通知，只核對原收件人，不開通新建議。</p>}
+        {delivery.replaces_delivery_id && <p>{notice ? "通知所指原交付" : "更正原交付"} {delivery.replaces_delivery_id}</p>}
+        {delivery.publication_state === "withdrawn" && <p>撤回完成，原版僅供查核。</p>}
+        {delivery.correction_publication_id && <p>更正後發布 {delivery.correction_publication_id}</p>}
+        {delivery.last_error_code === "report_not_readable" && <p>報告連結不可讀，請修復原版本後再查核。</p>}
         <p>權益 {delivery.entitlement_id ?? "未提供"} · 快照版本 {delivery.entitlement_version ?? "未提供"}
           ・權益判定 {delivery.last_entitlement_decision_id ?? "未提供"}</p>
         <p role="status">{STATE_LABELS[delivery.state]} · 嘗試紀錄 {delivery.attempt_count} 次（含查詢）

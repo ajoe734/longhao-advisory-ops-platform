@@ -10,6 +10,10 @@ export interface Delivery {
   updated_at: string;
   allowed_actions: string[];
   publication_id: string;
+  purpose?: "service" | "marketing" | "corrected_notice" | "withdrawn_notice";
+  report_version_id?: string;
+  publication_state?: "published" | "withdrawn" | "corrected" | null;
+  correction_publication_id?: string | null;
   entitlement_id?: string;
   entitlement_version?: number | null;
   replaces_delivery_id?: string | null;

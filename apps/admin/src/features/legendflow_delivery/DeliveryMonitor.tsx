@@ -50,6 +50,9 @@ export function DeliveryMonitor({
   if (state.kind === "processing") return <p role="status">背景處理中，收據 {state.receiptId}</p>;
 
   const page = state.value;
+  const notices = page.items.filter(row => row.purpose === "withdrawn_notice" || row.purpose === "corrected_notice");
+  const failures = notices.filter(row => row.state === "failed").length;
+  const unknown = page.items.filter(row => row.state === "unknown").length;
   return (
     <section className="m09-stack">
       {state.kind === "stale" && <StatePanel kind="failed" title="更新失敗，以下為上次載入的交付紀錄"
@@ -58,6 +61,11 @@ export function DeliveryMonitor({
         <button onClick={onReload}>更新回執</button><p className="m09-eyebrow">S08.1</p>
         <h1>發布詳情與逐會員交付工作台</h1>
         <p>快照時間：{formatTime(page.as_of)}・共 {page.total_estimate ?? page.items.length} 筆</p>
+        {state.kind === "ready" && page.items.length > 0 && <div role="status">
+          {page.items.every(row => row.delivered_at) && <p>目前清單全部送達，已讀另計。</p>}
+          {unknown > 0 && <p>有 {unknown} 筆結果未知，請先查原筆。</p>}
+          {failures > 0 && <p>通知失敗 {failures} 筆，請逐筆核對通知回執。</p>}
+        </div>}
       </header>
       <div className="m09-panel">
         <h2 id="delivery-table">逐會員交付與回執</h2>
@@ -86,7 +94,8 @@ export function DeliveryMonitor({
                   const attempt = attempts.get(recoveryKey(delivery));
                   return (
                     <tr key={recoveryKey(delivery)} aria-selected={selected === delivery}>
-                      <td>{delivery.publication_id}<br />交付 {delivery.id} · v{delivery.version}</td>
+                      <td>{delivery.publication_id}<br />{delivery.purpose === "withdrawn_notice" ? "撤回通知" :
+                        delivery.purpose === "corrected_notice" ? "更正通知" : "交付"} {delivery.id} · v{delivery.version}</td>
                       <td>{delivery.customer_id.slice(0, 8)}…{delivery.customer_id.slice(-4)}</td>
                       <td>{delivery.channel}</td>
                       <td>
@@ -105,7 +114,9 @@ export function DeliveryMonitor({
                           : formatTime(delivery.read_at)}
                       </td>
                       <td>{delivery.provider_message_ref ?? "未提供"}</td>
-                      <td>{delivery.last_error_code ?? "—"}</td>
+                      <td>{delivery.last_error_code === "report_not_readable" ? "報告連結不可讀" :
+                        delivery.last_error_code?.startsWith("entitlement_") && delivery.state === "suppressed"
+                          ? "權益不符" : delivery.last_error_code ?? "—"}</td>
                       <td>
                         <button disabled={state.kind !== "ready"}
                           title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳

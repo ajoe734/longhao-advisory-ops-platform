@@ -227,6 +227,7 @@ export class FetchM09Api {
     const generation = ++this.readGeneration;
     this.listed.clear();
     const query = new URLSearchParams({ limit: "50" });
+    if (publication) query.set("publication_id", publication);
     const items: Delivery[] = [];
     let asOf: string | undefined;
     const cursors = new Set<string>();
