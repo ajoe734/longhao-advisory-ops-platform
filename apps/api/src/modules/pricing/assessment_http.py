@@ -13,6 +13,8 @@ from fastapi.responses import JSONResponse
 from longhao_platform.app import Authenticator
 from longhao_platform.types import PlatformError, Request as PlatformRequest
 
+from longhao_platform.store import IDEMPOTENCY_PATTERN
+from .http import _references, _required
 from .assessment import Forecast
 from .assessment_service import AssessmentRead, AssessmentService
 
@@ -88,6 +90,7 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
         except Exception:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE") from None
 
+    @router.post("/{opportunity_id}/assessment", operation_id="save_pricing_assessment")
     @router.get("/{opportunity_id}/assessment", operation_id="read_pricing_assessment")
     async def read(request: Request, opportunity_id: str):
         if len(request.headers.getlist("authorization")) > 1:
@@ -98,9 +101,10 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         if request.query_params:
             raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
-        async for chunk in request.stream():
-            if chunk:
-                raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
+        if request.method == "GET":
+            async for chunk in request.stream():
+                if chunk:
+                    raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
         try:
             case_id = UUID(opportunity_id)
         except ValueError:
@@ -108,6 +112,18 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
         if str(case_id) != opportunity_id:
             raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
         revision = _revision(request)
+
+        if request.method == "POST":
+            key = _required(request, "idempotency-key")
+            payload = await _references(request, {"choice", "version"})
+            if (not IDEMPOTENCY_PATTERN.fullmatch(key)
+                    or not re.fullmatch(r"0|[1-9][0-9]{0,9}", payload["version"])):
+                raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
+            saved, replay = await run_in_threadpool(service.save, actor, case_id, revision, key,
+                                                    int(payload["version"]), payload["choice"],
+                                                    lambda: authenticate(identity))
+            return JSONResponse({"version": saved, "choice": payload["choice"]},
+                                headers={"Cache-Control": "no-store", "Idempotency-Replayed": str(replay).lower()})
 
         def resolve():
             reply = service.read(actor, case_id, expected_revision=revision)

@@ -58,7 +58,7 @@ def compose_pricing(
 
     services = PricingServices(
         QuoteCommands(quote_repository, quote_authority, clock=clock),
-        AssessmentService(assessment_authority, assessment_source),
+        AssessmentService(assessment_authority, assessment_source, repository=quote_repository, clock=clock),
     )
     quotes = create_quote_router(auth, services.quotes)
     assessments = create_assessment_router(auth, services.assessments)

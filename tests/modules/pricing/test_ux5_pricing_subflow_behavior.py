@@ -396,18 +396,38 @@ def test_gap_b_n01_the_same_service_cannot_be_sold_again_as_an_added_one(case):
     assert not response.is_success, (response.status_code, response.json()["status"])
 
 
-@gap("G4: an assessment can only be read; its assumptions and choice are never saved")
 def test_gap_b_n01_an_assessment_can_be_saved(case):
     grant(case)
     ok(assessment(case))
-    response = assessment(case, method="POST")
+    url = f"/pricing/opportunities/{case.opportunity}/assessment"
+    body = {"choice": "proposal", "version": "0"}
+    key = str(uuid4())
+
+    def save(data=body):
+        return case.send(SALES, "POST", url, data, key=key, version="read-7")
+
+    assert save().status_code == 403
+    case.host.authority.grant = replace(case.host.authority.grant, save_allowed=True)
+    response = save()
     assert response.is_success, response.status_code
+    assert save().headers["idempotency-replayed"] == "true"
+    assert save({**body, "choice": "original"}).status_code == 409
+    assert case.send(SALES, "POST", url, body, version="read-7").status_code == 412
+    with closing(sqlite3.connect(case.host.path)) as db:
+        [(document, event)] = db.execute("SELECT document,outbox FROM pricing_journal WHERE resource_id=?",
+                                         (case.opportunity,))
+        saved = json.loads(document)
+        assert saved["choice"] == "proposal" and saved["ref"]["as_of"] == str(REF.as_of)
+        assert saved["proposal"]["assumptions_version"] == SNAPSHOT.proposal.assumptions_version
+        assert json.loads(event)["version"] == 1
 
 
-@gap("G5: a restricted purpose looks exactly like a case that does not exist")
 def test_gap_b_e01_the_owner_learns_that_the_purpose_is_restricted(case):
     grant(case, purpose="other")
+    assert assessment(case).status_code == 404
+    case.host.authority.grant = replace(case.host.authority.grant, disclosure_policy="approved-test-v1")
     restricted = assessment(case)
+    assert restricted.status_code == 403 and restricted.json()["code"] == "ASSESSMENT_PURPOSE_RESTRICTED"
     case.host.authority.grant = None
     hidden = assessment(case)
     if hidden.status_code != 404:
