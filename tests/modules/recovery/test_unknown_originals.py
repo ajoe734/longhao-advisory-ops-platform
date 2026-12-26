@@ -9,12 +9,13 @@ from modules.publication.domain import OutboxEvent, utc_now
 from qa.test_ux_v4_recovery import QUEUE, act, auth, get, platform  # noqa: F401
 
 
-@pytest.mark.parametrize("kind,actor,other", [
+CASES = pytest.mark.parametrize("kind,actor,other", [
     ("publication", "compliance-reviewer", "delivery-operator"),
     ("legendflow_sync", "delivery-operator", "compliance-reviewer"),
 ])
-def test_unknown_original(platform, kind, actor, other):
-    client, world = platform
+
+
+def seed_unknown(world, kind):
     tenant, uid, related = world.tenant_id, str(uuid4()), str(uuid4())
     now = utc_now()
     if kind == "publication":
@@ -44,6 +45,14 @@ def test_unknown_original(platform, kind, actor, other):
         def resolve(s):
             s.correction_requests[tenant, uid].status = "sent"
 
+    return uid, binding, adapter, lookup, send, resolve
+
+
+@CASES
+def test_unknown_original(platform, kind, actor, other):
+    client, world = platform
+    uid, binding, adapter, lookup, send, resolve = seed_unknown(world, kind)
+
     def queue():
         return client.get(QUEUE, params={"kind": kind}, headers=auth(actor)).json()["items"]
     assert [item["id"] for item in queue()] == [uid]
@@ -72,3 +81,37 @@ def test_unknown_original(platform, kind, actor, other):
     binding.repository.atomic(resolve)
     assert not queue()
     assert get(client, kind, uid, actor).status_code == 404
+
+
+@CASES
+def test_unknown_original_changes_during_lookup(platform, kind, actor, other):
+    client, world = platform
+    uid, binding, adapter, lookup, send, _ = seed_unknown(world, kind)
+    if kind == "publication":
+        binding.services["publication_lookup"] = adapter
+
+    def advance(state):
+        if kind == "publication":
+            state.outbox[world.tenant_id, uid].attempt_count += 1
+        else:
+            state.correction_requests[world.tenant_id, uid].version += 1
+
+    def concurrent_retry(original_id):
+        binding.repository.atomic(advance)
+        return "accepted" if kind == "publication" else "synthetic-receipt"
+
+    lookup.side_effect = concurrent_retry
+    first = get(client, kind, uid, actor)
+    assert first.status_code == 200
+    assert act(client, kind, first, other).status_code == 403
+    lookup.assert_not_called()
+    conflict = act(client, kind, first, actor)
+    assert conflict.status_code == 412, conflict.text
+    assert conflict.json()["code"] == "RECOVERY_SOURCE_CHANGED"
+    current = get(client, kind, uid, actor).json()
+    assert current["version"] == first.json()["version"] + 1
+    assert current["last_lookup"] is None and current["timeline"] == []
+    assert current["allowed_actions"] == ["query_original"]
+    assert act(client, kind, first, actor).status_code == 412
+    lookup.assert_called_once_with(uid)
+    send.assert_not_called()
