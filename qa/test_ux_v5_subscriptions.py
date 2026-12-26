@@ -204,6 +204,8 @@ def test_activation_retry_is_bound_to_the_event_the_operator_saw(harness, monkey
     stale = {"reason_code": "provider_confirmed_not_executed", "event_ref": first["event_ref"]}
     latest = {**stale, "event_ref": event}
     key = f"period-retry-{uuid4()}"
+    for invalid in (None, "", "x" * 129):
+        h.call("contract-operator", "POST", retry, {**latest, "event_ref": invalid}, key=key, expect=(422,))
     refused = h.call("contract-operator", "POST", retry, stale, key=key, expect=(409,))
     assert refused.body["code"] == "activation_event_changed"
     assert provider.not_executed[scope] == "not-executed-new" and scope not in provider.receipts
@@ -217,6 +219,81 @@ def test_activation_retry_is_bound_to_the_event_the_operator_saw(harness, monkey
     assert conflict.body["code"] == "idempotency_conflict"
     assert len(h.submissions_for(app)) == 2
     assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_activation_sync"] == ["resent"]
+
+
+def test_activation_retry_needs_a_valid_unused_non_execution_reference(harness, monkeypatch):
+    h = harness
+    app, _, right = _unknown_activation(h)
+    path = f"{APPLICATIONS}/{app}"
+    event = h.call("contract-operator", "GET", path).body["legendflow"]["event_ref"]
+    retry = path + "/activation-sync/retry"
+    body = {"reason_code": "provider_confirmed_not_executed", "event_ref": event}
+    provider = h.service("M02", "legendflow_subscriptions")
+    scope = h.world.tenant_id, app, (right,)
+    sent, submit = [], provider.submit
+    monkeypatch.setattr(provider, "submit", lambda *args: (sent.append(args), submit(*args))[1])
+    key = f"retry-proof-{uuid4()}"
+    for ref in ("x" * 257, 42, ["bad"], "  ", "bad\x00ref", " bad ", "\tbad"):
+        provider.not_executed[scope] = ref
+        refused = h.call("contract-operator", "POST", retry, body, key=key, expect=(409,))
+        assert refused.body["code"] == "activation_result_unknown"
+        assert not sent and provider.not_executed[scope] == ref
+        assert h.call("contract-operator", "GET", path).body["legendflow"]["retried_at"] is None
+    provider.not_executed[scope] = "x" * 256
+    result = h.call("contract-operator", "POST", retry, body, key=key, expect=(202,))
+    assert result.body["legendflow"]["state"] == "unknown"
+    for ref in ("x" * 256, "x" * 255 + " "):
+        provider.not_executed[scope] = ref
+        h.call("contract-operator", "POST", retry, body, expect=(409,))
+    assert sent == [(*scope, ("model-a",))]
+    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_activation_sync"] == ["resent"]
+
+
+@pytest.mark.parametrize("backfill", [False, True], ids=["resend", "backfill"])
+def test_activation_retry_preserves_original_event_when_audit_commit_fails(harness, monkeypatch, backfill):
+    h = harness
+    app, _, right = _unknown_activation(h)
+    tenant = h.world.tenant_id
+    service = h.service("M02", "subscriptions")
+    provider = h.service("M02", "legendflow_subscriptions")
+    scope = tenant, app, (right,)
+    actor = ActorContext(tenant, h.actor_id("contract-operator"), frozenset({"contract_operator"}))
+    request = dict(key=f"audit-retry-{uuid4()}", correlation=str(uuid4()), reason="provider_confirmed_not_executed")
+    original = dict(service.activations[scope])
+    inputs = h.service("M03", "matching_inputs")
+    handoff = service.records[tenant, app].handoff_id
+    if backfill:
+        provider.acknowledge(*scope, ("model-a",))
+    else:
+        provider.not_executed[scope] = "synthetic:not-executed"
+        provider.mode = "acknowledged"
+
+    # Run the real audit write on a working copy, then fail just before the repository commits.
+    repository = h.world.modules["M02"].repository
+    atomic = repository.atomic
+
+    def fail_commit(write):
+        def rollback(state):
+            write(state)
+            assert state.audit_events[-1].action == "m02.retry_activation_sync"
+            raise OSError("synthetic commit failure")
+        return atomic(rollback)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(repository, "atomic", fail_commit)
+        with pytest.raises(OSError, match="synthetic commit failure"):
+            service.retry_activation(actor, app, **request)
+    assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+    assert service.activations[scope] == original == service.sync[tenant, app]
+    assert not inputs.subscribed_portfolios(tenant, handoff)
+    if not backfill:
+        assert provider.not_executed[scope] == "synthetic:not-executed"
+    assert not service.retry_activation(actor, app, **request)
+    assert service.retry_activation(actor, app, **request)
+    assert service.activations[scope]["state"] == "acknowledged"
+    assert inputs.subscribed_portfolios(tenant, handoff) == {"model-a"}
+    assert [row.result for row in h.m02_state().audit_events if row.action == "m02.retry_activation_sync"] == [
+        "receipt_backfilled" if backfill else "resent"]
 
 
 @pytest.mark.parametrize("manual", [False, True], ids=["worker", "operator"])
