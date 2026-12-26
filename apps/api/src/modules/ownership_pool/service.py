@@ -912,31 +912,25 @@ class OwnershipPoolService:
                     if tenant == context.tenant_id and assignment.owner_type == "sales" and assignment.valid_until is None
                 })
 
-            evaluated: list[dict[str, Any]] = []
-            for customer_id in targets:
-                outcome = self._evaluate_customer(state, context.tenant_id, customer_id, as_of, policy)
-                evaluated.append(outcome)
-                if not dry_run and outcome["outcome"] == "eligible":
-                    assignment_id = state.current_assignment.get((context.tenant_id, customer_id))
-                    assignment = state.assignments.get((context.tenant_id, assignment_id)) if assignment_id else None
-                    if assignment and assignment.owner_type == "sales" and assignment.valid_until is None:
-                        lapse_started_at = self._parse_time(outcome["lapse_started_at"], "lapse_started_at")
-                        # MaintenanceAssignment.state has no dedicated "lapsed" value;
-                        # "released" is the closest fit (the relationship ended, just
-                        # automatically rather than by a supervisor's manual release).
-                        # The real reason survives as PoolEntry.entry_reason below. The
-                        # transition timestamp is as_of — what the eligibility check
-                        # above actually validated against ownership.guard_pool_entry()'s
-                        # lapse_days window — not the sweep job's real wall-clock "now",
-                        # which may run later than the evaluation's reference point.
-                        self._close_interval(assignment, as_of, "released", now)
-                        self._emit_assignment_changed(state, context, assignment, correlation_id, now)
-                        self._open_pool_entry(
-                            state, context, assignment, policy, "paid_service_lapse", as_of,
-                            evaluation_snapshot=outcome,
-                            correlation_id=correlation_id,
-                            all_paid_services_ended_at=lapse_started_at,
-                        )
+            evaluated, transitions = self._plan_pool_evaluation(state, context.tenant_id, targets, as_of, policy)
+            if not dry_run:
+                for assignment, outcome, lapse_started_at in transitions:
+                    # MaintenanceAssignment.state has no dedicated "lapsed" value;
+                    # "released" is the closest fit (the relationship ended, just
+                    # automatically rather than by a supervisor's manual release).
+                    # The real reason survives as PoolEntry.entry_reason below. The
+                    # transition timestamp is as_of — what the eligibility check
+                    # above actually validated against ownership.guard_pool_entry()'s
+                    # lapse_days window — not the sweep job's real wall-clock "now",
+                    # which may run later than the evaluation's reference point.
+                    self._close_interval(assignment, as_of, "released", now)
+                    self._emit_assignment_changed(state, context, assignment, correlation_id, now)
+                    self._open_pool_entry(
+                        state, context, assignment, policy, "paid_service_lapse", as_of,
+                        evaluation_snapshot=outcome,
+                        correlation_id=correlation_id,
+                        all_paid_services_ended_at=lapse_started_at,
+                    )
 
             evaluation = PoolEvaluation(
                 id=new_id(),
@@ -998,6 +992,44 @@ class OwnershipPoolService:
             raise
 
     # ---- lapse evaluation ---------------------------------------------------
+
+    @staticmethod
+    def _active_sales_assignment(state: StoreState, tenant_id: str, customer_id: str) -> Assignment | None:
+        assignment_id = state.current_assignment.get((tenant_id, customer_id))
+        assignment = state.assignments.get((tenant_id, assignment_id)) if assignment_id else None
+        if assignment and assignment.owner_type == "sales" and assignment.valid_until is None:
+            return assignment
+        return None
+
+    def _plan_pool_evaluation(
+        self,
+        state: StoreState,
+        tenant_id: str,
+        targets: list[str],
+        as_of: datetime,
+        policy: PolicyVersion,
+    ) -> tuple[list[dict[str, Any]], list[tuple[Assignment, dict[str, Any], datetime]]]:
+        evaluated: list[dict[str, Any]] = []
+        transitions: list[tuple[Assignment, dict[str, Any], datetime]] = []
+        planned_customers: set[str] = set()
+        for customer_id in targets:
+            outcome = self._evaluate_customer(state, tenant_id, customer_id, as_of, policy)
+            evaluated.append(outcome)
+            if outcome["outcome"] == "eligible" and customer_id not in planned_customers:
+                assignment = self._active_sales_assignment(state, tenant_id, customer_id)
+                if assignment is not None:
+                    # Enforce the exact same strict interval check for preview and live
+                    # before mutating any row so a mixed batch never diverges or partially writes.
+                    if as_of <= assignment.valid_from:
+                        raise ValidationError(
+                            "as_of must be after every eligible assignment's valid_from",
+                            code="invalid_interval_order",
+                            field_name="as_of",
+                        )
+                    lapse_started_at = self._parse_time(outcome["lapse_started_at"], "lapse_started_at")
+                    transitions.append((assignment, outcome, lapse_started_at))
+                    planned_customers.add(customer_id)
+        return evaluated, transitions
 
     @staticmethod
     def _paid_service_coverage(state: StoreState, tenant_id: str, customer_id: str, at: datetime) -> tuple[datetime | None, bool]:

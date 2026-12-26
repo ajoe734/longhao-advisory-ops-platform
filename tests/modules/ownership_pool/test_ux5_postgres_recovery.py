@@ -184,6 +184,15 @@ def new_customer(pg, tenant=TENANT) -> str:
     return customer
 
 
+def new_actor(pg, tenant=TENANT) -> str:
+    actor = str(uuid4())
+    pg.db.execute(
+        "INSERT INTO core.actor (tenant_id, id, subject_ref, actor_type, display_label) VALUES (%s,%s,%s,'human','fixture')",
+        (tenant, actor, actor),
+    )
+    return actor
+
+
 def pooled_customer(pg, app):
     """A first contract without an owner puts the customer in the company pool."""
     customer = new_customer(pg)
@@ -697,3 +706,256 @@ def test_database_only_rules_become_safe_domain_errors(pg, supervisor):
         )
     assert str(unstorable.value) == "a value cannot be stored"
     assert len(open_repository(pg).snapshot().assignments) == 1
+
+
+# ---- B1 / B2 / B3 & mixed-batch boundaries (UX5-ATTRIBUTION-DEV-15) ----------
+
+
+def test_pg16_b1_reassigning_suppressed_entry_closes_it_and_prevents_double_ownership(pg, supervisor, sales_a, sales_b):
+    app = start(pg)
+    seed_policy(app.service, supervisor)
+    customer = new_customer(pg)
+    app.restriction.restrict(TENANT, customer, source="compliance")
+    app.consumer.consume(contract_effective_envelope(customer, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30)))
+
+    entry = next(e for e in open_repository(pg).snapshot().pool_entries.values() if e.customer_id == customer)
+    assert (entry.state, entry.suppressed_reason) == ("suppressed", "compliance_hold")
+
+    pg.clock.advance(seconds=1)
+    assigned = app.service.assign_maintenance_owner(
+        supervisor, customer,
+        {"salesperson_id": SALES_B, "effective_from": wire_time(pg.clock()), "reason_code": "assignment"},
+        expected_version=entry.version, idempotency_key="pg16-b1-assign-001",
+    )
+    assert assigned.status == 201
+
+    reloaded = open_repository(pg).snapshot()
+    closed_entry = reloaded.pool_entries[(TENANT, entry.id)]
+    assert closed_entry.state == "claimed"
+    assert closed_entry.suppressed_reason is None
+    assert closed_entry.claimed_by == SALES_B
+
+    app.restriction.clear(TENANT, customer)
+    listed = next(row for row in app.service.list_company_pool(sales_a).data["items"] if row["id"] == entry.id)
+    assert (listed["state"], listed["allowed_actions"]) == ("claimed", [])
+    with pytest.raises(ConflictError) as conflict:
+        claim(app, sales_a, closed_entry, key="pg16-b1-claim-001", version=closed_entry.version)
+    assert conflict.value.code == "pool_entry_not_available"
+
+    open_rows = [a for a in open_repository(pg).snapshot().assignments.values() if a.customer_id == customer and a.valid_until is None]
+    assert len(open_rows) == 1 and open_rows[0].owner_actor_id == SALES_B
+
+
+def test_pg16_b2_departure_boundaries_satisfy_strict_interval_check(pg, supervisor, hr_operator, sales_a, sales_b):
+    app = start(pg)
+    seed_policy(app.service, supervisor)
+
+    # Equal boundary: effective_at == valid_from and now == valid_from.
+    c_equal = new_customer(pg)
+    t_equal = pg.clock()
+    a_equal = app.service.assign_maintenance_owner(
+        supervisor, c_equal,
+        {"salesperson_id": SALES_A, "effective_from": wire_time(t_equal), "reason_code": "assignment"},
+        expected_version=1, idempotency_key="pg16-b2-equal-assign",
+    )
+    with pytest.raises(ValidationError) as eq_err:
+        app.service.assign_maintenance_owner(
+            supervisor, c_equal,
+            {"salesperson_id": SALES_B, "effective_from": wire_time(t_equal), "reason_code": "assignment"},
+            expected_version=1, idempotency_key="pg16-b2-equal-reject",
+        )
+    assert eq_err.value.code == "invalid_interval_order"
+
+    dep_equal = app.service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_A, "effective_at": wire_time(t_equal), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="pg16-b2-equal-dep",
+    )
+    assert dep_equal.status == 202 and dep_equal.data["assignments_closed"] == 1
+    snap_equal = open_repository(pg).snapshot()
+    closed_equal = snap_equal.assignments[(TENANT, a_equal.data["id"])]
+    assert closed_equal.valid_from == t_equal
+    assert closed_equal.valid_until == t_equal + timedelta(microseconds=1)
+    assert closed_equal.end_state == "departure"
+    entry_equal = next(e for e in snap_equal.pool_entries.values() if e.customer_id == c_equal)
+    assert entry_equal.evaluation_snapshot["departure_effective_at"] == wire_time(t_equal)
+    assert snap_equal.departures[(TENANT, dep_equal.data["departure_id"])].effective_at == t_equal
+
+    # Retroactive boundary: effective_at < valid_from and now == valid_from.
+    pg.clock.advance(minutes=1)
+    c_retro = new_customer(pg)
+    t_retro_from = pg.clock()
+    t_retro_eff = t_retro_from - timedelta(hours=1)
+    a_retro = app.service.assign_maintenance_owner(
+        supervisor, c_retro,
+        {"salesperson_id": SALES_B, "effective_from": wire_time(t_retro_from), "reason_code": "assignment"},
+        expected_version=1, idempotency_key="pg16-b2-retro-assign",
+    )
+    dep_retro = app.service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_B, "effective_at": wire_time(t_retro_eff), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="pg16-b2-retro-dep",
+    )
+    assert dep_retro.status == 202 and dep_retro.data["assignments_closed"] == 1
+    snap_retro = open_repository(pg).snapshot()
+    closed_retro = snap_retro.assignments[(TENANT, a_retro.data["id"])]
+    assert closed_retro.valid_from == t_retro_from
+    assert closed_retro.valid_until == t_retro_from + timedelta(microseconds=1)
+    assert closed_retro.end_state == "departure"
+    entry_retro = next(e for e in snap_retro.pool_entries.values() if e.customer_id == c_retro)
+    assert entry_retro.evaluation_snapshot["departure_effective_at"] == wire_time(t_retro_eff)
+    assert snap_retro.departures[(TENANT, dep_retro.data["departure_id"])].effective_at == t_retro_eff
+
+    # Future-dated boundary: valid_from > now and effective_at <= now.
+    pg.clock.advance(minutes=1)
+    sales_c = new_actor(pg)
+    c_future = new_customer(pg)
+    t_future_now = pg.clock()
+    t_future_from = t_future_now + timedelta(days=2)
+    a_future = app.service.assign_maintenance_owner(
+        supervisor, c_future,
+        {"salesperson_id": sales_c, "effective_from": wire_time(t_future_from), "reason_code": "assignment"},
+        expected_version=1, idempotency_key="pg16-b2-future-assign",
+    )
+    dep_future = app.service.record_employee_departure(
+        hr_operator,
+        {"employee_id": sales_c, "effective_at": wire_time(t_future_now), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="pg16-b2-future-dep",
+    )
+    assert dep_future.status == 202 and dep_future.data["assignments_closed"] == 1
+    snap_future = open_repository(pg).snapshot()
+    closed_future = snap_future.assignments[(TENANT, a_future.data["id"])]
+    assert closed_future.valid_from == t_future_from
+    assert closed_future.valid_until == t_future_from + timedelta(microseconds=1)
+    assert closed_future.end_state == "departure"
+    entry_future = next(e for e in snap_future.pool_entries.values() if e.customer_id == c_future)
+    assert entry_future.evaluation_snapshot["departure_effective_at"] == wire_time(t_future_now)
+    assert snap_future.departures[(TENANT, dep_future.data["departure_id"])].effective_at == t_future_now
+
+
+def test_pg16_b3_departure_draft_only_and_retroactive_policy_fallback(
+    pg, supervisor, supervisor_b, hr_operator, sales_a, sales_b
+):
+    app = start(pg)
+    draft = app.service.propose_policy_version(supervisor, lapse_days=7)
+
+    # Case A: draft-only policy still records departure, revokes access, and cites no draft policy.
+    c_draft = new_customer(pg)
+    a_draft = app.service.assign_maintenance_owner(
+        supervisor, c_draft,
+        {"salesperson_id": SALES_A, "effective_from": wire_time(pg.clock()), "reason_code": "assignment"},
+        expected_version=1, idempotency_key="pg16-b3-draft-assign",
+    )
+    dep_draft = app.service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_A, "effective_at": wire_time(pg.clock()), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="pg16-b3-draft-dep",
+    )
+    assert dep_draft.status == 202
+    assert dep_draft.data["assignments_closed"] == 1
+    assert dep_draft.data["pool_entries_created"] == 0
+
+    reloaded_draft = open_repository(pg).snapshot()
+    closed_draft = reloaded_draft.assignments[(TENANT, a_draft.data["id"])]
+    assert closed_draft.valid_until > closed_draft.valid_from
+    assert closed_draft.end_state == "departure"
+    assert (TENANT, c_draft) not in reloaded_draft.current_assignment
+    assert not reloaded_draft.pool_entries
+
+    with pytest.raises(ValidationError) as revoked_err:
+        app.service.assign_maintenance_owner(
+            supervisor, c_draft,
+            {"salesperson_id": SALES_A, "effective_from": wire_time(pg.clock() + timedelta(seconds=1)), "reason_code": "assignment"},
+            expected_version=1, idempotency_key="pg16-b3-revoked-assign",
+        )
+    assert revoked_err.value.code == "salesperson_departed"
+
+    reassigned = app.service.assign_maintenance_owner(
+        supervisor, c_draft,
+        {"salesperson_id": SALES_B, "effective_from": wire_time(pg.clock() + timedelta(seconds=1)), "reason_code": "assignment"},
+        expected_version=1, idempotency_key="pg16-b3-reassign-b",
+    )
+    assert reassigned.status == 201
+
+    # Case B: retroactive departure falls back to approved policy effective at registration time.
+    c_retro = new_customer(pg)
+    sales_c = new_actor(pg)
+    t0 = pg.clock()
+    a_retro = app.service.assign_maintenance_owner(
+        supervisor, c_retro,
+        {"salesperson_id": sales_c, "effective_from": wire_time(t0), "reason_code": "assignment"},
+        expected_version=1, idempotency_key="pg16-b3-retro-assign",
+    )
+    pg.clock.value = t0 + timedelta(days=5)
+    app.service.approve_policy_version(supervisor_b, draft.data["id"], expected_version=1)
+    pg.clock.value = t0 + timedelta(days=10)
+    t_eff = t0 + timedelta(days=2)
+    dep_retro = app.service.record_employee_departure(
+        hr_operator,
+        {"employee_id": sales_c, "effective_at": wire_time(t_eff), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="pg16-b3-retro-dep",
+    )
+    assert dep_retro.status == 202
+    assert dep_retro.data["assignments_closed"] == 1
+    assert dep_retro.data["pool_entries_created"] == 1
+
+    reloaded_retro = open_repository(pg).snapshot()
+    closed_retro = reloaded_retro.assignments[(TENANT, a_retro.data["id"])]
+    assert closed_retro.valid_until == t_eff
+    retro_entry = next(e for e in reloaded_retro.pool_entries.values() if e.customer_id == c_retro)
+    assert retro_entry.policy_version == "company_pool_lapse:1"
+    assert retro_entry.evaluation_snapshot["departure_effective_at"] == wire_time(t_eff)
+
+
+def test_pg16_mixed_batch_evaluation_preview_and_live_agree_with_no_partial_writes(pg, supervisor, ownership_service):
+    app = start(pg)
+    policy = seed_policy(app.service, supervisor)
+    customers = []
+    for index in (1, 2):
+        customer = new_customer(pg)
+        customers.append(customer)
+        app.consumer.consume(contract_effective_envelope(
+            customer, str(uuid4()), starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10),
+        ))
+        pg.clock.advance(seconds=1)
+        app.service.assign_maintenance_owner(
+            supervisor, customer,
+            {"salesperson_id": SALES_A, "effective_from": wire_time(pg.clock()), "reason_code": "assignment"},
+            expected_version=1, idempotency_key=f"pg16-batch-assign-{index}",
+        )
+
+    second_valid_from = pg.clock()
+    pg.clock.advance(seconds=1)
+
+    for offset_us in (-1, 0):
+        cutoff = wire_time(second_valid_from + timedelta(microseconds=offset_us))
+        before = stored(pg)
+        for dry_run in (True, False):
+            with pytest.raises(ValidationError) as err:
+                app.service.evaluate_company_pool(
+                    ownership_service,
+                    {"as_of": cutoff, "policy_version": policy, "dry_run": dry_run, "customer_ids": customers},
+                    idempotency_key=f"pg16-batch-{offset_us}-{int(dry_run)}",
+                )
+            assert err.value.code == "invalid_interval_order"
+            assert err.value.field_name == "as_of"
+        after = stored(pg)
+        audit = "core.audit_event"
+        assert {**after, audit: None} == {**before, audit: None}
+
+    ok_cutoff = wire_time(second_valid_from + timedelta(microseconds=1))
+    preview = app.service.evaluate_company_pool(
+        ownership_service,
+        {"as_of": ok_cutoff, "policy_version": policy, "dry_run": True, "customer_ids": customers},
+        idempotency_key="pg16-batch-ok-dry",
+    )
+    assert preview.status == 202 and preview.data["eligible_count"] == 2
+    assert sum(1 for e in open_repository(pg).snapshot().pool_entries.values() if e.entry_reason == "paid_service_lapse") == 0
+
+    live = app.service.evaluate_company_pool(
+        ownership_service,
+        {"as_of": ok_cutoff, "policy_version": policy, "dry_run": False, "customer_ids": customers},
+        idempotency_key="pg16-batch-ok-live",
+    )
+    assert live.status == 202 and live.data["eligible_count"] == 2
+    assert sum(1 for e in open_repository(pg).snapshot().pool_entries.values() if e.entry_reason == "paid_service_lapse") == 2

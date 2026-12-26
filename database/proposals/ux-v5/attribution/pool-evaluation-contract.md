@@ -153,6 +153,11 @@ add('PoolEvaluationResult', {
 | Tenant 隔離 | 僅限 `context.tenant_id` 擁有的評估紀錄；跨租戶或不存在回 404 |
 | 回應 | `200 PoolEvaluationResult`（含 `candidates` 陣列） |
 
+### 2.4 混合批次評估基準早於或等於現任指派起點之規則提案（未整合／待產品確認）
+
+- **現行已實作行為（預覽與正式執行一致，沿用既有公開契約）**：當評估批次中任一符合資格（`eligible`）且現任仍為 `sales` 維護歸屬的客戶滿足 `as_of <= assignment.valid_from` 時，`OwnershipPoolService._plan_pool_evaluation()` 在任何寫入之前統一拋出 `422 invalid_interval_order`（`field_name: as_of`），`dry_run=true` 與 `dry_run=false` 採完全相同的檢查並整批零部分寫入，不擅自改變業務規則或公開欄位。
+- **尚未整合之替代選項（待產品端確認並經契約 steward 核准）**：若後續產品決議要求在混合批次中略過 `as_of <= assignment.valid_from` 的單筆客戶而繼續處理其他符合客戶，建議在 `PoolEvaluationCandidate.reason` 枚舉新增中性值（例如 `assignment_not_effective_at_as_of`，歸類於 `ineligible` 或 `not_applicable`），並由契約 steward 同步更新正式 OpenAPI 與 `build_contracts.py` 後再實作。本項狀態為**未整合／未核定**。
+
 ## 3. 相容性矩陣與驗證案例
 
 | 生產者 | 消費者 | 預期行為 |

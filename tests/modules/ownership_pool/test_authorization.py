@@ -66,8 +66,9 @@ def test_idempotency_replay_returns_the_same_assignment(m11, supervisor):
     service = m11["service"]
     seed_policy(service, supervisor, supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER, CONTRACT, starts_at=NOW, ends_at=NOW + timedelta(days=365))
+    m11["clock"].advance(seconds=1)
     pool_version = current_version(m11, CUSTOMER)
-    body = {"salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "assignment"}
+    body = {"salesperson_id": SALES_A, "effective_from": wire_time(m11["clock"]()), "reason_code": "assignment"}
     first = service.assign_maintenance_owner(supervisor, CUSTOMER, body, expected_version=pool_version, idempotency_key="assign-replay-001")
     second = service.assign_maintenance_owner(supervisor, CUSTOMER, body, expected_version=pool_version, idempotency_key="assign-replay-001")
     assert first.data["id"] == second.data["id"]
@@ -78,16 +79,17 @@ def test_idempotency_key_reused_with_different_payload_conflicts(m11, supervisor
     service = m11["service"]
     seed_policy(service, supervisor, supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER, CONTRACT, starts_at=NOW, ends_at=NOW + timedelta(days=365))
+    m11["clock"].advance(seconds=1)
     pool_version = current_version(m11, CUSTOMER)
     service.assign_maintenance_owner(
         supervisor, CUSTOMER,
-        {"salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "assignment"},
+        {"salesperson_id": SALES_A, "effective_from": wire_time(m11["clock"]()), "reason_code": "assignment"},
         expected_version=pool_version, idempotency_key="assign-conflict-001",
     )
     with pytest.raises(ConflictError) as excinfo:
         service.assign_maintenance_owner(
             supervisor, CUSTOMER,
-            {"salesperson_id": SALES_B, "effective_from": wire_time(NOW), "reason_code": "assignment"},
+            {"salesperson_id": SALES_B, "effective_from": wire_time(m11["clock"]()), "reason_code": "assignment"},
             expected_version=pool_version, idempotency_key="assign-conflict-001",
         )
     assert excinfo.value.code == "idempotency_conflict"

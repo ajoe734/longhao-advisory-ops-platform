@@ -46,17 +46,9 @@ from conftest import (
     SUPERVISOR,
     SUPERVISOR_B,
     TENANT,
-    contract_effective_envelope,
     current_version,
     seed_customer_with_contract,
     seed_policy,
-)
-from test_ux5_postgres_recovery import (  # noqa: F401 - cluster/pg are pytest fixtures
-    cluster,
-    new_customer,
-    open_repository,
-    pg,
-    start as start_pg,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -1214,59 +1206,97 @@ def test_m3_evaluate_restriction_treats_assertion_error_as_unknown(m11, supervis
     assert "invariant" not in err.value.detail
 
 
-def test_postgres_b2_b3_b1_departure_boundaries_draft_only_and_suppressed_reassignment(
-    pg, supervisor, supervisor_b, hr_operator, sales_a, sales_b
+@pytest.mark.parametrize("offset_us", [-1, 0, 1])
+def test_mixed_batch_evaluation_preview_and_live_share_interval_guard(
+    m11, supervisor, ownership_service, offset_us
 ):
-    app = start_pg(pg)
+    service, clock = m11["service"], m11["clock"]
+    policy = seed_policy(service, supervisor)
+    customers = []
+    for index in (1, 2):
+        customer = str(uuid4())
+        customers.append(customer)
+        seed_customer_with_contract(
+            m11["consumer"], customer, str(uuid4()),
+            starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10),
+        )
+        clock.advance(seconds=1)
+        _assign(service, supervisor, customer, SALES_A, clock(), current_version(m11, customer), key=f"mix-assign-{offset_us}-{index}")
 
-    # B3: draft-only departure persists & revokes cleanly on real PostgreSQL (no draft citation).
-    draft = app.service.propose_policy_version(supervisor, lapse_days=7)
-    c_draft = new_customer(pg)
-    a_draft = _assign(app.service, supervisor, c_draft, SALES_A, pg.clock(), 1, key="pg-b3-assign")
-    dep_draft = app.service.record_employee_departure(
-        hr_operator,
-        {"employee_id": SALES_A, "effective_at": wire_time(pg.clock()), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
-        idempotency_key="pg-b3-dep",
+    cutoff = wire_time(clock() + timedelta(microseconds=offset_us))
+    clock.advance(seconds=1)
+    before = m11["repository"].snapshot()
+
+    if offset_us <= 0:
+        for targets, suffix in ((customers, "explicit"), (None, "all")):
+            for dry_run in (True, False):
+                with pytest.raises(ValidationError) as err:
+                    service.evaluate_company_pool(
+                        ownership_service,
+                        _eval_body(cutoff, policy, dry_run=dry_run, customer_ids=targets),
+                        idempotency_key=f"mix-{offset_us}-{suffix}-{int(dry_run)}",
+                    )
+                assert err.value.code == "invalid_interval_order"
+                assert err.value.field_name == "as_of"
+        with pytest.raises(ValidationError) as sweep_err:
+            run_policy_sweep(
+                service, m11["repository"], TENANT, policy,
+                as_of=cutoff, idempotency_key=f"mix-sweep-{offset_us}", service_actor_id=ownership_service.actor_id,
+            )
+        assert sweep_err.value.code == "invalid_interval_order"
+        after = m11["repository"].snapshot()
+        for field in ("assignments", "current_assignment", "pool_entries", "outbox", "evaluations", "idempotency"):
+            assert getattr(after, field) == getattr(before, field)
+    else:
+        preview = service.evaluate_company_pool(
+            ownership_service,
+            _eval_body(cutoff, policy, dry_run=True, customer_ids=customers),
+            idempotency_key="mix-ok-dry",
+        )
+        assert preview.status == 202 and preview.data["eligible_count"] == 2
+        assert m11["repository"].snapshot().pool_entries == before.pool_entries
+
+        swept = run_policy_sweep(
+            service, m11["repository"], TENANT, policy,
+            as_of=cutoff, idempotency_key="mix-ok-sweep", service_actor_id=ownership_service.actor_id,
+        )
+        assert swept.eligible_count == 2
+        after = m11["repository"].snapshot()
+        lapse_entries = [e for e in after.pool_entries.values() if e.entry_reason == "paid_service_lapse"]
+        assert len(lapse_entries) == 2
+
+
+def test_mixed_batch_allows_ineligible_customer_at_exact_valid_from(m11, supervisor, ownership_service):
+    service, clock = m11["service"], m11["clock"]
+    policy = seed_policy(service, supervisor)
+    c_lapsed, c_active = str(uuid4()), str(uuid4())
+    seed_customer_with_contract(
+        m11["consumer"], c_lapsed, str(uuid4()),
+        starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10),
     )
-    assert dep_draft.status == 202
-    assert dep_draft.data["assignments_closed"] == 1
-    assert dep_draft.data["pool_entries_created"] == 0
-    reloaded = open_repository(pg).snapshot()
-    assert reloaded.assignments[(TENANT, a_draft.data["id"])].valid_until > reloaded.assignments[(TENANT, a_draft.data["id"])].valid_from
-    assert (TENANT, c_draft) not in reloaded.current_assignment
-    assert not reloaded.pool_entries
+    clock.advance(seconds=1)
+    _assign(service, supervisor, c_lapsed, SALES_A, clock(), current_version(m11, c_lapsed), key="mix-elig-assign")
 
-    # Approve policy so remaining checks create real pool entries.
-    pg.clock.advance(minutes=1)
-    app.service.approve_policy_version(supervisor_b, draft.data["id"], expected_version=1)
-
-    # B1: suppressed entry reassigned on real PostgreSQL clears suppressed_reason and satisfies CHECKs.
-    c_sup = new_customer(pg)
-    app.restriction.restrict(TENANT, c_sup, source="compliance")
-    app.consumer.consume(contract_effective_envelope(c_sup, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30)))
-    sup_entry = next(e for e in open_repository(pg).snapshot().pool_entries.values() if e.customer_id == c_sup)
-    assert (sup_entry.state, sup_entry.suppressed_reason) == ("suppressed", "compliance_hold")
-    pg.clock.advance(seconds=1)
-    _assign(app.service, supervisor, c_sup, SALES_B, pg.clock(), 1, key="pg-b1-assign")
-    app.restriction.clear(TENANT, c_sup)
-    after_b1 = open_repository(pg).snapshot()
-    assert after_b1.pool_entries[(TENANT, sup_entry.id)].state == "claimed"
-    assert after_b1.pool_entries[(TENANT, sup_entry.id)].suppressed_reason is None
-    assert sum(1 for a in after_b1.assignments.values() if a.customer_id == c_sup and a.valid_until is None) == 1
-
-    # B2: future-dated valid_from and equal/retroactive departure commit cleanly on real PostgreSQL CHECK(valid_until > valid_from).
-    c_future = new_customer(pg)
-    future_from = pg.clock() + timedelta(days=2)
-    a_future = _assign(app.service, supervisor, c_future, SALES_B, future_from, 1, key="pg-b2-assign")
-    dep_b2 = app.service.record_employee_departure(
-        hr_operator,
-        {"employee_id": SALES_B, "effective_at": wire_time(pg.clock()), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
-        idempotency_key="pg-b2-dep",
+    seed_customer_with_contract(
+        m11["consumer"], c_active, str(uuid4()),
+        starts_at=NOW - timedelta(days=30), ends_at=NOW + timedelta(days=30),
     )
-    assert dep_b2.status == 202
-    assert dep_b2.data["assignments_closed"] >= 1
-    after_b2 = open_repository(pg).snapshot()
-    closed_future = after_b2.assignments[(TENANT, a_future.data["id"])]
-    assert closed_future.valid_from == future_from
-    assert closed_future.valid_until == future_from + timedelta(microseconds=1)
-    assert closed_future.end_state == "departure"
+    clock.advance(seconds=1)
+    as_of = wire_time(clock())
+    _assign(service, supervisor, c_active, SALES_A, clock(), current_version(m11, c_active), key="mix-active-assign")
+    clock.advance(seconds=1)
+
+    preview = service.evaluate_company_pool(
+        ownership_service,
+        _eval_body(as_of, policy, dry_run=True, customer_ids=[c_lapsed, c_active]),
+        idempotency_key="mix-inelig-dry",
+    )
+    assert preview.status == 202 and preview.data["eligible_count"] == 1
+    live = service.evaluate_company_pool(
+        ownership_service,
+        _eval_body(as_of, policy, dry_run=False, customer_ids=[c_lapsed, c_active]),
+        idempotency_key="mix-inelig-live",
+    )
+    assert live.status == 202 and live.data["eligible_count"] == 1
+    lapse_entries = [e for e in m11["repository"].snapshot().pool_entries.values() if e.entry_reason == "paid_service_lapse"]
+    assert [e.customer_id for e in lapse_entries] == [c_lapsed]
