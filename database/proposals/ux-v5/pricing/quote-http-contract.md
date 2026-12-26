@@ -20,10 +20,11 @@
 - POST 僅收 UTF-8 JSON 物件，單一 `application/json` 媒體類型，最多 1024 bytes。欄位恰為上表列出的引用，各值滿足 `[A-Za-z0-9._:-]{1,128}`。重複鍵、缺鍵、多鍵、null、數字、角色、金額、決定、verified 及內嵌原件均拒絕。GET 不收本文。除歷史版外不收查詢參數。
 - 路由固定映射到 `Command(name, "fixed_quote", ...)`，僅呼叫 `QuoteCommands.execute`。伺服器產生追蹤 UUID。租戶內鍵綁定 actor、操作、目標、預期版與引用，追蹤 ID 不入指紋。授權重查在重播之前。原鍵同內容回原結果，回執可已過期，不能憑此啟動申辦。
 - `QuoteAuthority` 注入命令層。正式組裝需查操作用途、機會、客戶、原約、核定文件、現行政策、容量、核決權和回執原件。缺少可用服務端來源時傳 `commands=None`，已認證請求回 503。現行政策查無核定時仍依 DEV-3 僅供試算。不得預設核准或從請求建立 Verified 物件。/receipts 為本平台內部服務操作，外部驗簽、送達文件及本人決定須另由可信 adapter 核對。
+- **DEV-17 補充（G12 期間銜接提示）**：`QuoteScope` 新增選填 `preceding_service_end: date | datetime | None = None`，須由伺服器自可信的 M02 有效契約（`service_windows` 最晚 `ends_at`）提供，拒絕呼叫端於請求本文自報。具時區 `datetime` 正規化為 UTC 日曆日（對齊 `contracts_entitlements` 半開區間 `[starts_at, ends_at)`），naive `datetime` 與非日期型別拒絕。`commands.py` 與 `quotes.py` 統一透過 `assess_period_conflict` 計算，未核定前不新增硬性核准禁令。
 
 ## 回應與錯誤
 
-- 寫入回 `quote_id, version, number, digest, status` 及 `Idempotency-Replayed`。version 是報價狀態版，number 是固定條件版。寫入與內部讀取回傳狀態版 ETag。歷史回 `quote_id, version, number, digest, review, reason, withdrawn, receipts`。review 與 reason 可空，receipts 僅列觀察結果。此內部投影不得用於送客。
+- 寫入回 `quote_id, version, number, digest, status` 及 `Idempotency-Replayed`。version 是報價狀態版，number 是固定條件版。寫入與內部讀取回傳狀態版 ETag。歷史回 `quote_id, version, number, digest, review, reason, withdrawn, receipts`，若為 `replace`／`next_term` 且與原約迄日重疊、留空窗或來源不可得（`status != "aligned"`），另帶選填 `period_conflict` 物件：`{status: "overlap"|"break"|"unknown", relationship: "replace"|"next_term", preceding_service_end: date|null, service_start: date, affected_start: date|null, affected_end: date|null, affected_days: int|null, fee_impact: "pending_approval"}`。`parallel` 與正確銜接（`aligned`）省略該欄以避免誤報。review 與 reason 可空，receipts 僅列觀察結果。此內部投影不得用於送客。
 - 預覽僅回 `QuoteCommands.preview` 的 `quote_id, version, service_code, service_scope, fixed_price, billing_interval, relationship, service_start, service_end, start_condition, withdrawal_condition, valid_from, valid_until`。fixed_price 為十進位字串 amount 及 currency。這裡 version 是條件版，無狀態版 ETag。有效時間沿用領域 UTC ISO 8601（+00:00），正式登錄時需與平台 Z 格式對齊。對客文案仍需上游核定。
 - 接受重查只回 `quote_id, version, accepted`，後者取決於 `accepted_for_application` 是否有當前證據。回應不含核決、回執原件或可消耗憑證。這項查詢不保留權益或費用。
 - 沿用共享 `PlatformError` → Problem，回應 `Cache-Control: no-store`、`X-Correlation-Id`。自報 tenant 由既有認證器拒絕（合成環境 400），未認證或重複 Authorization 401，角色、職責分離或未驗原件 403，不可見 404。鍵衝突、過期／錯版原件、預覽不可用 409，CAS 過時 412，媒體類型不符 415，格式或引用不符 422，缺必要標頭 428。未知回執依既有命令記為 unknown，須查原件。
