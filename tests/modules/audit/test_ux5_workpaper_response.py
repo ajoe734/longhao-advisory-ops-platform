@@ -15,6 +15,7 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.types import Command, PlatformError, Principal, utc_now
 from modules.audit.evidence import audit_schema
+from qa.test_ux_v4_audit import operating_proof
 from qa.test_ux_v4_audit import (
     LEAD, OTHER_OWNER, OWNER, PREFIX, REVIEWER, ExtendedSyntheticAuth, approve_plan, auth, checked, denied, get,
     identity, internal_asset, plan_body, platform, post, schemas, source_event,  # noqa: F401
@@ -189,11 +190,11 @@ def test_owner_appends_explanations_without_rewriting_original_evidence_or_concl
     # Full lifecycle through remediation, close, and board report succeeds; reported plan blocks new responses.
     rem = checked(post(client, f"{finding_path}/remediation", {
         "summary": "已補控制", "evidence_text": "新運作樣本",
-        "evidence_asset_ids": [internal_asset(client, OWNER)],
+        **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)],
     }, OWNER, version=8), 200, schemas, "AuditFindingReceipt")
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     checked(post(client, f"{finding_path}/review", {
-        "decision": "close", "submission_sha256": sub_sha, "note": "獨立結案",
+        "decision": "close", "recheck_sample_ids": [case["sample_id"]], "submission_sha256": sub_sha, "note": "獨立結案",
     }, REVIEWER, version=9), 200, schemas, "AuditPlanDetail")
     reported = checked(post(client, f"{plan_path}/reports", {"note": "董事會報告"}, LEAD, version=10),
                        201, schemas, "AuditPlanDetail")
@@ -337,11 +338,11 @@ def test_closed_findings_block_new_responses_but_keep_read(case, schemas):  # no
     finding_path = f"{plan_path}/findings/{case['finding_id']}"
 
     rem = checked(post(client, f"{finding_path}/remediation", {
-        "summary": "已改善", "evidence_text": "新控制運作樣本", "evidence_asset_ids": [str(uuid4())],
+        "summary": "已改善", "evidence_text": "新控制運作樣本", **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)],
     }, OWNER, version=6), 200, schemas, "AuditFindingReceipt")
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     checked(post(client, f"{finding_path}/review", {
-        "decision": "close", "submission_sha256": sub_sha, "note": "確認有效",
+        "decision": "close", "recheck_sample_ids": [case["sample_id"]], "submission_sha256": sub_sha, "note": "確認有效",
     }, REVIEWER, version=7), 200, schemas, "AuditPlanDetail")
 
     refused(

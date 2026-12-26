@@ -21,6 +21,7 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import Principal, utc_now
 from modules.audit.service import APPROVE, REPORT, SEAL
+from qa.test_ux_v4_audit import operating_proof
 from qa.test_ux_v4_audit import (
     LEAD,
     OTHER_OWNER,
@@ -704,7 +705,7 @@ def test_uc20_b_e02_restricted_evidence_blocked_without_clearance_and_logged_whe
 def test_uc20_c_n01_remediation_enters_submitted_only_and_requires_independent_close(platform, schemas):
     """UX5-UC-20-C-N01 Steps 1-4: owner submission -> submitted (not closed) -> independent close -> board report."""
     client, runtime = platform
-    path, finding_id, _, detail, _, source = build_finding_plan(client, runtime, schemas)
+    path, finding_id, _, detail, sample_id, source = build_finding_plan(client, runtime, schemas)
     finding_path = f"{path}/findings/{finding_id}"
 
     ws = checked(get(client, "/workspace", OWNER), 200, schemas, "AuditWorkspace")
@@ -718,7 +719,7 @@ def test_uc20_c_n01_remediation_enters_submitted_only_and_requires_independent_c
         {
             "summary": "已執行控制修正措施",
             "evidence_text": "已附新樣本執行紀錄",
-            "evidence_asset_ids": [internal_asset(client, OWNER)],
+            **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)],
         },
         OWNER, version=6, schema="AuditFindingReceipt", schemas=schemas,
         expected_action="m14.submit_audit_remediation", expected_version=7,
@@ -738,7 +739,7 @@ def test_uc20_c_n01_remediation_enters_submitted_only_and_requires_independent_c
 
     closed, _ = commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "close", "submission_sha256": sub_sha, "note": "經獨立複查新樣本確認有效"},
+        {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub_sha, "note": "經獨立複查新樣本確認有效"},
         REVIEWER, version=7, schema="AuditPlanDetail", schemas=schemas,
         expected_action="m14.review_audit_finding", expected_version=8,
     )
@@ -759,7 +760,7 @@ def test_uc20_c_n01_remediation_enters_submitted_only_and_requires_independent_c
 def test_uc20_c_e01_insufficient_proof_returns_finding_without_resetting_deadline(platform, schemas, extension_clock):
     """UX5-UC-20-C-E01: returning an announcement-only submission keeps original due_on and never resets overdue clock."""
     client, runtime = platform
-    path, finding_id, due_on, _, _, _ = build_finding_plan(client, runtime, schemas, due_offset=10)
+    path, finding_id, due_on, _, sample_id, _ = build_finding_plan(client, runtime, schemas, due_offset=10)
     finding_path = f"{path}/findings/{finding_id}"
 
     first_sub, _ = commit(
@@ -771,7 +772,7 @@ def test_uc20_c_e01_insufficient_proof_returns_finding_without_resetting_deadlin
 
     returned, _ = commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "return", "submission_sha256": first_sha, "note": "措施僅為宣導且缺運作證明，退回補新樣本"},
+        {"decision": "return", "unmet_conditions": ["缺運作證明"], "submission_sha256": first_sha, "note": "措施僅為宣導且缺運作證明，退回補新樣本"},
         REVIEWER, version=7, schema="AuditPlanDetail", schemas=schemas,
         expected_action="m14.review_audit_finding", expected_version=8,
     )
@@ -804,7 +805,7 @@ def test_uc20_c_e01_insufficient_proof_returns_finding_without_resetting_deadlin
         {
             "summary": "已實施並補齊新樣本",
             "evidence_text": "附雙人核決新控制運作紀錄",
-            "evidence_asset_ids": [internal_asset(client, OWNER)],
+            **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)],
         },
         OWNER, version=8, schema="AuditFindingReceipt", schemas=schemas, expected_version=9,
     )
@@ -822,7 +823,7 @@ def test_uc20_c_e01_insufficient_proof_returns_finding_without_resetting_deadlin
     )
     closed, _ = commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "close", "submission_sha256": second_sha, "note": "新樣本驗證有效"},
+        {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": second_sha, "note": "新樣本驗證有效"},
         REVIEWER, version=9, schema="AuditPlanDetail", schemas=schemas, expected_version=10,
     )
     assert closed["findings"][0]["state"] == "closed"
@@ -834,7 +835,7 @@ def test_uc20_c_e01_insufficient_proof_returns_finding_without_resetting_deadlin
 def test_uc20_c_e02_overdue_extension_keeps_original_deadline_and_overdue_fact(platform, schemas, extension_clock):
     """UX5-UC-20-C-E02: overdue extension approval applies new deadline while preserving original due_on and overdue fact."""
     client, runtime = platform
-    path, finding_id, due_on, initial_detail, _, _ = build_finding_plan(client, runtime, schemas, due_offset=10)
+    path, finding_id, due_on, initial_detail, sample_id, _ = build_finding_plan(client, runtime, schemas, due_offset=10)
     ext_path = f"{path}/findings/{finding_id}/extensions"
     new_due = day(20)
 
@@ -1040,13 +1041,13 @@ def test_negative_idempotent_replay_and_payload_conflict_never_duplicate_records
     rem_body = {
         "summary": "提交改善",
         "evidence_text": "已附證據",
-        "evidence_asset_ids": [internal_asset(client, OWNER)],
+        **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)],
     }
     remediated, saved_key = commit(client, runtime, f"{finding_path}/remediation", rem_body, OWNER, version=7, expected_version=8)
     replay_and_conflict(f"{finding_path}/remediation", rem_body, {**rem_body, "summary": "改寫"}, OWNER, version=7, status=200, expected=remediated)
 
     sub_sha = remediated["finding"]["submissions"][0]["sha256"]
-    review_body = {"decision": "close", "submission_sha256": sub_sha, "note": "獨立結案"}
+    review_body = {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub_sha, "note": "獨立結案"}
     reviewed, saved_key = commit(client, runtime, f"{finding_path}/review", review_body, REVIEWER, version=8, expected_version=9)
     replay_and_conflict(f"{finding_path}/review", review_body, {**review_body, "note": "不同複查備註"}, REVIEWER, version=8, status=200, expected=reviewed)
 
@@ -1337,7 +1338,7 @@ def test_gap_g7_b_e02_plan_member_requests_and_receives_limited_restricted_acces
 def test_gap_g8_c_n01_structured_root_cause_operating_proof_and_recheck_sample(platform, schemas):
     """UC-20-C Steps 1-3: structured root cause, corrective actions, and operating-proof assets are kept."""
     client, runtime = platform
-    path, finding_id, _, _, _, _ = build_finding_plan(client, runtime, schemas)
+    path, finding_id, _, _, sample_id, _ = build_finding_plan(client, runtime, schemas)
     structured = {
         "root_cause": "缺少核決前系統檢核",
         "corrective_actions": ["導入核決前置閘門"],
@@ -1357,17 +1358,17 @@ def test_gap_g8_c_n01_structured_root_cause_operating_proof_and_recheck_sample(p
 def test_gap_g9_c_n01_recurrence_opens_linked_finding_preserving_prior_closure(platform, schemas):
     """UC-20-C Step 4: recurring control failure creates a linked new finding while preserving prior closure basis."""
     client, runtime = platform
-    path, finding_id, _, detail, _, _ = build_finding_plan(client, runtime, schemas)
+    path, finding_id, _, detail, sample_id, _ = build_finding_plan(client, runtime, schemas)
     finding_path = f"{path}/findings/{finding_id}"
     rem, _ = commit(
         client, runtime, f"{finding_path}/remediation",
-        {"summary": "改善", "evidence_text": "新樣本", "evidence_asset_ids": [internal_asset(client, OWNER)]},
+        {"summary": "改善", "evidence_text": "新樣本", **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)]},
         OWNER, version=6, expected_version=7,
     )
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     closed, _ = commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "close", "submission_sha256": sub_sha, "note": "結案"}, REVIEWER, version=7, expected_version=8,
+        {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub_sha, "note": "結案"}, REVIEWER, version=7, expected_version=8,
     )
 
     repeat = {
@@ -1387,7 +1388,7 @@ def test_gap_g9_c_n01_recurrence_opens_linked_finding_preserving_prior_closure(p
 
 def submit_announcement_only(client, runtime, schemas):
     """Leave a finding awaiting review with a remediation that carries no operating proof."""
-    path, finding_id, _, _, _, _ = build_finding_plan(client, runtime, schemas)
+    path, finding_id, _, _, sample_id, _ = build_finding_plan(client, runtime, schemas)
     finding_path = f"{path}/findings/{finding_id}"
     submitted, _ = commit(
         client, runtime, f"{finding_path}/remediation",
@@ -1431,7 +1432,7 @@ def test_gap_g11_c_e02_published_plan_and_board_report_expose_extensions_overdue
 ):
     """UC-20-C E02 & metrics: published plan and board report expose extension/overdue facts and effectiveness rates."""
     client, runtime = platform
-    path, finding_id, _, _, _, _ = build_finding_plan(client, runtime, schemas, due_offset=10)
+    path, finding_id, _, _, sample_id, _ = build_finding_plan(client, runtime, schemas, due_offset=10)
     finding_path = f"{path}/findings/{finding_id}"
     ext_path = f"{finding_path}/extensions"
 
@@ -1444,13 +1445,13 @@ def test_gap_g11_c_e02_published_plan_and_board_report_expose_extensions_overdue
     commit(client, runtime, f"{ext_path}/{ext_id}/decision", EXTENSION_APPROVE, REVIEWER, version=7, expected_version=8)
     rem, _ = commit(
         client, runtime, f"{finding_path}/remediation",
-        {"summary": "展延後改善", "evidence_text": "新運作樣本", "evidence_asset_ids": [internal_asset(client, OWNER)]},
+        {"summary": "展延後改善", "evidence_text": "新運作樣本", **operating_proof(), "evidence_asset_ids": [internal_asset(client, OWNER)]},
         OWNER, version=8, expected_version=9,
     )
     sub_sha = rem["finding"]["submissions"][0]["sha256"]
     commit(
         client, runtime, f"{finding_path}/review",
-        {"decision": "close", "submission_sha256": sub_sha, "note": "獨立結案"}, REVIEWER, version=9, expected_version=10,
+        {"decision": "close", "recheck_sample_ids": [sample_id], "submission_sha256": sub_sha, "note": "獨立結案"}, REVIEWER, version=9, expected_version=10,
     )
     reported, _ = commit(
         client, runtime, f"{path}/reports", {"note": "董事會彙整報告"}, LEAD,
@@ -1492,6 +1493,10 @@ def test_access_beneficiary_cannot_decide(platform):
     requested = post(client, f"{path}/access-requests",
                      {"purpose": "internal_audit", "scope": "restricted_aml", "reason": "查核"},
                      LEAD, version=2).json()
+    inbox = get(client, "/workspace", "dual-auditor").json()
+    assert inbox["access_inbox"][0]["access_requests"] == requested["access_requests"]
+    assert inbox["plans"] == [] and inbox["assignments"] == []
+    assert "access_inbox" not in get(client, "/workspace", "beneficiary").json()
     decision = f"{path}/access-requests/{requested['access_requests'][0]['id']}/decision"
     body = {"decision": "approve", "note": "核准"}
     refuse(client, runtime, lambda: post(client, decision, body, "beneficiary", version=3),

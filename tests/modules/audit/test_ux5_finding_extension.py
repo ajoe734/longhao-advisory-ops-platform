@@ -12,6 +12,7 @@ from longhao_platform.types import Command, PlatformError, Principal, utc_now
 from modules.audit.evidence import M14AuditEvidence, audit_schema, directory
 from modules.audit.postgres_repository import PostgresRepository, Transaction
 from modules.audit.service import FINDING, PLAN, REMEDIATE, REPORT, REVIEW, WORKPAPER, AuditService, digest
+from qa.test_ux_v4_audit import operating_proof
 from qa.test_ux_v4_audit import approve_plan, get, plan_body, platform, post, schemas, source_event  # noqa: F401
 from tests.modules.audit import test_ux5_persistence_recovery as recovery
 from tests.modules.audit.test_ux5_population_lock import (
@@ -77,13 +78,17 @@ class Plan(SampledPlan):
                                  "decision": decision, "note": "已核對暫時控制", **changes}, actor, version, key)
 
     def remediate(self):
+        from longhao_platform.synthetic_world import world_for
+        asset = world_for(self.runtime).register_asset("control evidence")
         return self.run(REMEDIATE, {
             "finding_id": self.finding_id, "summary": "合成改善說明",
-            "evidence_text": "已補上文件", "evidence_asset_ids": [str(uuid4())],
+            "evidence_text": "已補上文件", **operating_proof(), "evidence_asset_ids": [asset.asset_id],
         }, OWNER)
 
     def review(self, decision):
-        return self.run(REVIEW, {"finding_id": self.finding_id, "decision": decision, "note": "異人複查",
+        fields = ({"unmet_conditions": ["缺件"]} if decision == "return" else
+                  {"recheck_sample_ids": [self.state()["samples"][0]["id"]]})
+        return self.run(REVIEW, {**fields, "finding_id": self.finding_id, "decision": decision, "note": "異人複查",
                                  "submission_sha256": self.finding()["submissions"][-1]["sha256"]}, REVIEWER)
 
     def read(self, actor=REVIEWER):
@@ -374,7 +379,7 @@ def test_published_http_shapes_do_not_expose_unapproved_fields(platform, schemas
     assert assigned["version"] == 7 and assigned["due_on"] == day(10) and assigned["effective_due_on"] == day(20)
     receipt = ok(post(client, f"{path}/findings/{finding['id']}/remediation",
                       {"summary": "合成改善", "evidence_text": "已補"}, "audit-finance-owner", version=7), "AuditFindingReceipt")
-    review = {"decision": "return", "note": "請補件", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"]}
+    review = {"decision": "return", "unmet_conditions": ["缺件"], "note": "請補件", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"]}
     ok(post(client, f"{path}/findings/{finding['id']}/review", review, "audit-reviewer", version=8), "AuditPlanDetail")
 
 
@@ -494,10 +499,10 @@ def test_postgres_extension_history_and_transactions(cluster, clock, capsys):
     with recovery.platform(root, Source()) as client:
         target = f"{path}/findings/{finding['id']}"
         receipt = recovery.success(post(client, target + "/remediation", {
-            "summary": "合成改善", "evidence_text": "已補", "evidence_asset_ids": [str(uuid4())],
+            "summary": "合成改善", "evidence_text": "已補", **operating_proof(), "evidence_asset_ids": [recovery.proof_asset(client)],
         }, "audit-finance-owner", version=9))
         recovery.success(post(client, target + "/review", {
-            "decision": "close", "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+            "decision": "close", "recheck_sample_ids": [saved["samples"][0]["id"]], "note": "異人複查", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
         }, "audit-reviewer", version=10))
         report = recovery.success(post(client, path + "/reports", {"note": "合成報告"}, version=11))["report"]
         host = Host(client.app.state.runtime, saved["id"], finding["id"])

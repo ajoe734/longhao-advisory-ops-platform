@@ -20,6 +20,7 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TEN
 from modules.audit.evidence import audit_schema, directory
 from modules.audit.repository import AuditConfig, AuditProviders, ObjectRef
 from tests.modules.audit.verify_population_schema import binaries
+from qa.test_ux_v4_audit import operating_proof
 from qa.test_ux_v4_audit import ExtendedSyntheticAuth, OTHER_OWNER, OWNER, REVIEWER, denied, get, identity, post
 from tests.modules.audit.test_ux5_population_lock import ORIGINALS, PERIOD, POLICY, Source
 from tests.modules.audit.test_ux5_workpaper_response import EXPLANATION, RESPOND, responses_of
@@ -73,6 +74,14 @@ class TestChain:
     def lock_prior_hash(db, tenant):
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (str(tenant),))
         return db.execute("SELECT core.synthetic_prior()").fetchone()[0]
+
+
+def proof_asset(client):
+    from modules.audit.postgres_repository import PostgresRepository
+    runtime = client.app.state.runtime
+    repo = PostgresRepository(runtime.catalog, runtime.config.audit_providers)
+    with repo.transaction(SYNTHETIC_TENANT_ID, write=True) as tx:
+        return str(tx.asset({"synthetic": "control evidence"}))
 
 
 def platform(root, source):
@@ -182,7 +191,7 @@ def test_postgres_restart_and_transactions(cluster):
         assert get(client, evidence, REVIEWER).status_code == 404
         assert success(get(client, path)) == saved
         finding = path + "/findings/" + saved["findings"][0]["id"]
-        edit = {"summary": "合成改善說明", "evidence_text": "已補上文件", "evidence_asset_ids": [str(uuid4())]}
+        edit = {"summary": "合成改善說明", "evidence_text": "已補上文件", **operating_proof(), "evidence_asset_ids": [proof_asset(client)]}
 
         def submit(key):
             return post(client, finding + "/remediation", edit, OWNER, version=7, key=key)
@@ -197,7 +206,7 @@ def test_postgres_restart_and_transactions(cluster):
         assert effects() == [(8, 8, 8, 8)]
         assert post(client, finding + "/remediation", {**edit, "summary": "改動"}, OWNER,
                     version=7, key="same-key").status_code == 409
-        review = {"decision": "close", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+        review = {"decision": "close", "recheck_sample_ids": [saved["samples"][0]["id"]], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
                   "note": "異人複查"}
 
         def close(key, actor=REVIEWER):
