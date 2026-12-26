@@ -2,6 +2,7 @@
 .catalog-header { display: flex; align-items: start; justify-content: space-between; gap: 1rem; }
 .catalog-boundary { border-inline-start: .3rem solid var(--color-warning); background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface)); padding: .75rem; }
 .catalog-table-scroll { overflow-x: auto; }
+.catalog-workbench > .catalog-table-scroll small { display: block; }
 .catalog-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
 .catalog-danger { display: block; color: var(--color-error); font-weight: 700; }
 @media (max-width: 48rem) { .catalog-header { align-items: stretch; flex-direction: column; } }

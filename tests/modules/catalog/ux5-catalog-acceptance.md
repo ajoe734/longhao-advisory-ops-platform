@@ -277,6 +277,33 @@ node --test --test-concurrency=2 --test-reporter=tap apps/admin/tests/{foundatio
 for check in validate_contracts check_contract_generator_parity validate_docs validate_sql check_public_repository; do python3 "scripts/$check.py" || exit 1; done
 ```
 
+### #611 清單來源欄位分行（S02.1／UC-02-A 第 1 步）
+
+檢視 `1c6812256ecb008bd748796157d61ce1174598bd` 的 [Chrome 原件](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51942868629/artifacts/17910168822) 時，`catalog/catalog-list-1440.png` 中的 Agent ID 和 Pool ID 連寫，模型名稱與策略、風險時點與績效補充也未分隔。該版 [CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51942868629) 六項通過，但當時只檢查頁寬與操作。收據 SHA-256 為 `78ea0006b65338a64a5db31e4619577ebc0c590fb57b8142f1b1ed70eac1ccca`，兩份 JSON 及 18 張畫面均與收據雜湊相符。
+
+| 觸發與位置 | 修正邊界 | 前後驗證 | 證據與限制 |
+| --- | --- | --- | --- |
+| `CatalogWorkbench.tsx` 的資料列將主值與次要值放在同一格 | `features/catalog/styles.css` 只對目錄主清單下一層的 `small` 分行。保留資料值與收據核對規則 | `1c681225` 三格均為 inline，以下探針退出 1。修正後三格均為 block，退出 0 | 新增 `apps/admin/tests/catalog-layout.test.mjs` 的 Chrome 斷言，透過 `innerText` 檢查實際分行。最終 SHA、截圖及 CI 結果見 [#611](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/611) |
+
+以下在倉庫根目錄以 Node 22 和 Python 3.12 執行，沿用正式 App 的建置產物與合成資料。此探針只驗證套用的樣式。
+
+```bash
+node --input-type=module <<'JS'
+import test from "node:test"
+import assert from "node:assert/strict"
+import { mount, css } from "./apps/admin/tests/catalog-host.mjs"
+test("S02.1 separates primary text from source details", async t => {
+  const ui = await mount(t, { prepare: 'source("model-a")' })
+  const style = ui.document.createElement("style")
+  style.textContent = css
+  ui.document.head.append(style)
+  const cells = Array.from(ui.row("model-a").cells).slice(0, 3)
+  const displays = cells.map(c => ui.window.getComputedStyle(c.querySelector("small")).display || "inline")
+  assert.deepEqual(displays, ["block", "block", "block"])
+})
+JS
+```
+
 ## 未驗與 TBD
 
 - 組裝後的端到端結果未驗。組裝應用目前對服務影響一律回 403，見 QA5 `composed_host_still_refuses_the_unassigned_scope`，需等上節 `plugin.py` 接線。

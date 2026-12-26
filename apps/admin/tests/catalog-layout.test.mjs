@@ -77,6 +77,11 @@ links("model-c", ("active_service", 3), ("contract_terminated", 4), ("pending_de
 
   // A — after submission the same operator cannot approve. An unknown receipt only permits lookup.
   await open("product");
+  const [model, source, times] = await row("model-a").evaluate(tr =>
+    Array.from(tr.cells).slice(0, 3).map(cell => cell.innerText));
+  assert.match(model, /^平衡模型\nbalanced · TW · model-a$/);
+  assert.match(source, /^pantheon-agent-model-a\npantheon-pool-model-a · /);
+  assert.match(times, /\S\n績效至 /);
   await click(row("model-a"), "核對詳情");
   await read(details, "另一投資公司的資金");
   await capture("S02.1-source", details);
