@@ -199,3 +199,11 @@ sha256sum -c --quiet generated.sha
 python3 scripts/validate_contracts.py
 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/recovery/{test_unknown_originals,probe_ux5_open_gaps}.py qa/test_ux_v5_ops.py -k 'expired_contract or unknown_original or g3_ or g18_'
 ```
+
+工作分支未套提案的對照回歸從 `af49ba1a2ecf83dc12710d1d58dc42ffa778b081`
+啟動，執行期間只新增 Windows 收證工具、瀏覽器案例與本文。
+`PYTHONPATH=.:apps/api/src python3 -m pytest -q qa/test_ux_v5_ops.py qa/test_ux_v4_recovery.py tests/modules/recovery`
+退出 1，1784.57 秒，851 通過、19 略過、2 失敗、2 警告。
+兩例均為 test_unknown_original 的 publication 與 legendflow_sync，
+失敗在 POST 的 operations.recovery_recorded 事件 payload/kind 驗證。
+交接後需在含正式契約產物的新 SHA 重跑。上述 7 例不能取代整體回歸。
