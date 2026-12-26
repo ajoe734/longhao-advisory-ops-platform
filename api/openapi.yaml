@@ -16282,6 +16282,8 @@ paths:
           - delivery
           - refund
           - payment
+          - publication
+          - legendflow_sync
       - name: state
         in: query
         schema: &id162

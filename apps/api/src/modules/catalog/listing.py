@@ -55,13 +55,13 @@ def published_record(rows: Rows, now: datetime) -> PortfolioCatalogRecord | None
     return row if row and row.state in PUBLIC_CATALOG_STATES else None
 
 
-def customer_record(rows: Rows, now: datetime, *, sync_required: bool) -> PortfolioCatalogRecord | None:
+def customer_record(rows: Rows, now: datetime) -> PortfolioCatalogRecord | None:
     """The revision customers may see. A stopped revision never falls back to an older one."""
     for row in approvals(rows):
         if not is_scheduled(row, now):
             if row.state not in PUBLIC_CATALOG_STATES:
                 return None
-            if not sync_required or sync_receipt(row) == "accepted":
+            if sync_receipt(row) == "accepted":
                 return row
         # A normal update may leave its predecessor visible. A pause withdrew
         # the model, so an older receipt cannot establish a new opening.
@@ -182,7 +182,7 @@ def service_restriction(rows: Rows, now: datetime) -> dict[str, Any] | None:
 
 
 def staff_facts(
-    rows: Rows, record: PortfolioCatalogRecord, now: datetime, *, sync_required: bool, sync_connected: bool,
+    rows: Rows, record: PortfolioCatalogRecord, now: datetime, *, sync_connected: bool,
 ) -> dict[str, Any]:
     """Optional contract fields. None means nobody recorded the fact, and the field is left out."""
     base = baseline_of(rows, record)
@@ -191,7 +191,7 @@ def staff_facts(
     published = published_record(rows, now)
     listed = listing_decision(record) is not None
     receipt = sync_receipt(record)
-    visible = customer_record(rows, now, sync_required=sync_required)
+    visible = customer_record(rows, now)
     return {
         "change_classification": classification,
         "changed_fields": fields if classification else None,
@@ -208,5 +208,5 @@ def staff_facts(
         "service_restriction": service_restriction(rows, now),
         "external_sync_status": (receipt or ("pending" if sync_connected else "not_connected")) if listed else None,
         # Only a receipt proves this. Without a connected catalogue the claim stays false.
-        "customer_visible": bool(receipt == "accepted" and visible and visible.id == record.id) if listed else None,
+        "customer_visible": bool(visible and visible.id == record.id) if listed else None,
     }
