@@ -1,0 +1,1801 @@
+{
+  "schema_version": "1.0",
+  "artifact_kind": "progress_review_evidence_not_runtime_state",
+  "reviewed_at": "2026-12-20T23:23:19+08:00",
+  "baseline_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+  "runtime_state": "NOT_OBSERVED",
+  "local_product_tests_executed": false,
+  "new_ci_triggered": false,
+  "counts": {
+    "original_tasks": 24,
+    "original_work_items": 117,
+    "flow_normal": 89,
+    "flow_exceptions": 199,
+    "screen_modes": 60,
+    "end_to_end_journeys": 7,
+    "receipt_rows": 355,
+    "registered_partial_screen_probes": 14,
+    "qa_actual_tests": 224,
+    "qa_actual_module_integration": 210,
+    "qa_actual_end_to_end": 14,
+    "qa_status_NOT_RUN": 224,
+    "qa_declared_module_case_count": 186
+  },
+  "ci": [
+    {
+      "pr": 317,
+      "candidate_sha": "847af4415ebf8c92761e385ad98bf306dcb053df",
+      "merge_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+      "run_id": 50640031213,
+      "ux5_job_id": 156257910906,
+      "read_level": "raw_ux5_logs_and_all_job_steps",
+      "ux5_checkout_sha": "847af4415ebf8c92761e385ad98bf306dcb053df",
+      "offline_pytest": {
+        "passed": 971,
+        "skipped": 0
+      },
+      "node_dom": {
+        "passed": 2186,
+        "failed": 0,
+        "skipped": 0
+      },
+      "jobs": [
+        {
+          "id": 156257910698,
+          "name": "contracts-and-documentation",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50640031213/job/156257910698",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 2
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Run python -m pip install -r requirements-dev.txt",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run python -m pip install -e apps/api",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Run python scripts/validate_docs.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Run python scripts/validate_contracts.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 7
+            },
+            {
+              "name": "Run python scripts/validate_sql.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 8
+            },
+            {
+              "name": "Run python -m pytest -q mocks/test_server.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 9
+            },
+            {
+              "name": "Run PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux4_uat --tb=short",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Run python -m pytest -q qa",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Run npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            },
+            {
+              "name": "Run test -d apps/admin/node_modules/jsdom",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 14
+            },
+            {
+              "name": "Module test suites (each directory separately; test file names repeat across modules)",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 15
+            },
+            {
+              "name": "Run python -m longhao_platform.main --check",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 16
+            },
+            {
+              "name": "Run npm run build --prefix apps/admin",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 17
+            },
+            {
+              "name": "Run python scripts/check_public_repository.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 18
+            },
+            {
+              "name": "Validate fourteen-worktree dispatch plan",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 19
+            },
+            {
+              "name": "Check tracked whitespace",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 20
+            },
+            {
+              "name": "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 38
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 39
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 40
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 41
+            }
+          ]
+        },
+        {
+          "id": 156257910906,
+          "name": "ux5-uat",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50640031213/job/156257910906",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Require a same-repository candidate for the hosted fixture",
+              "status": "completed",
+              "conclusion": "skipped",
+              "number": 2
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Bind the product and tools to this checkout",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Install UX5 Python dependencies",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 7
+            },
+            {
+              "name": "Provide Traditional Chinese glyphs for Chrome screenshots",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 8
+            },
+            {
+              "name": "Run the synthetic Chrome pair (partial Workbench probe only)",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 9
+            },
+            {
+              "name": "Run and verify the S20.1 Chrome population and sample lock probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Run and verify the S21.4 Chrome cost and source drill-down probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Run and verify the S03.1 Chrome matching and reviewer isolation probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Run and verify the S09.1 Chrome member workspace and account isolation probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            },
+            {
+              "name": "Run and verify the S02.1 Chrome catalog source and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 14
+            },
+            {
+              "name": "Run and verify the S14.2 Chrome service case history and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 15
+            },
+            {
+              "name": "Run and verify the S19.1 Chrome staff qualifications and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 16
+            },
+            {
+              "name": "Run and verify the S08.1 Chrome publication and member receipt probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 17
+            },
+            {
+              "name": "Run and verify the S16.2 Chrome unknown refund and read-only reload probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 18
+            },
+            {
+              "name": "Install admin dependencies for mounted App and DOM checks",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 19
+            },
+            {
+              "name": "Check UX5 runner and receipts offline",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 20
+            },
+            {
+              "name": "Run built admin and UX5 module Node and DOM tests",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 21
+            },
+            {
+              "name": "Preserve UX5 diagnostics and available synthetic evidence",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 22
+            },
+            {
+              "name": "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 42
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 43
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 44
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 45
+            }
+          ]
+        },
+        {
+          "id": 156257910922,
+          "name": "database-runtime-and-isolation",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50640031213/job/156257910922",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Initialize containers",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 2
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run python -m pip install -r requirements-dev.txt",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Apply migrations, seed and business/RLS/role assertions on normal PostgreSQL",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Stop containers",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            }
+          ]
+        }
+      ],
+      "run_url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50640031213"
+    },
+    {
+      "pr": 321,
+      "candidate_sha": "71be38ba0e2650fffa1dde9775623a9aae25f06f",
+      "merge_sha": "8785c8f0a44722d51cb43800186da33454c21ae5",
+      "run_id": 50637781499,
+      "ux5_job_id": 156250822341,
+      "read_level": "raw_ux5_logs_and_all_job_steps",
+      "ux5_checkout_sha": "71be38ba0e2650fffa1dde9775623a9aae25f06f",
+      "offline_pytest": {
+        "passed": 971,
+        "skipped": 0
+      },
+      "node_dom": {
+        "passed": 2190,
+        "failed": 0,
+        "skipped": 0
+      },
+      "jobs": [
+        {
+          "id": 156250822147,
+          "name": "contracts-and-documentation",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50637781499/job/156250822147",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 2
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Run python -m pip install -r requirements-dev.txt",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run python -m pip install -e apps/api",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Run python scripts/validate_docs.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Run python scripts/validate_contracts.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 7
+            },
+            {
+              "name": "Run python scripts/validate_sql.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 8
+            },
+            {
+              "name": "Run python -m pytest -q mocks/test_server.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 9
+            },
+            {
+              "name": "Run PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux4_uat --tb=short",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Run python -m pytest -q qa",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Run npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            },
+            {
+              "name": "Run test -d apps/admin/node_modules/jsdom",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 14
+            },
+            {
+              "name": "Module test suites (each directory separately; test file names repeat across modules)",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 15
+            },
+            {
+              "name": "Run python -m longhao_platform.main --check",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 16
+            },
+            {
+              "name": "Run npm run build --prefix apps/admin",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 17
+            },
+            {
+              "name": "Run python scripts/check_public_repository.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 18
+            },
+            {
+              "name": "Validate fourteen-worktree dispatch plan",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 19
+            },
+            {
+              "name": "Check tracked whitespace",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 20
+            },
+            {
+              "name": "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 38
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 39
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 40
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 41
+            }
+          ]
+        },
+        {
+          "id": 156250822341,
+          "name": "ux5-uat",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50637781499/job/156250822341",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Require a same-repository candidate for the hosted fixture",
+              "status": "completed",
+              "conclusion": "skipped",
+              "number": 2
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Bind the product and tools to this checkout",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Install UX5 Python dependencies",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 7
+            },
+            {
+              "name": "Provide Traditional Chinese glyphs for Chrome screenshots",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 8
+            },
+            {
+              "name": "Run the synthetic Chrome pair (partial Workbench probe only)",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 9
+            },
+            {
+              "name": "Run and verify the S20.1 Chrome population and sample lock probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Run and verify the S21.4 Chrome cost and source drill-down probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Run and verify the S03.1 Chrome matching and reviewer isolation probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Run and verify the S09.1 Chrome member workspace and account isolation probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            },
+            {
+              "name": "Run and verify the S02.1 Chrome catalog source and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 14
+            },
+            {
+              "name": "Run and verify the S14.2 Chrome service case history and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 15
+            },
+            {
+              "name": "Run and verify the S19.1 Chrome staff qualifications and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 16
+            },
+            {
+              "name": "Run and verify the S08.1 Chrome publication and member receipt probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 17
+            },
+            {
+              "name": "Run and verify the S16.2 Chrome unknown refund and read-only reload probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 18
+            },
+            {
+              "name": "Install admin dependencies for mounted App and DOM checks",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 19
+            },
+            {
+              "name": "Check UX5 runner and receipts offline",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 20
+            },
+            {
+              "name": "Run built admin and UX5 module Node and DOM tests",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 21
+            },
+            {
+              "name": "Preserve UX5 diagnostics and available synthetic evidence",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 22
+            },
+            {
+              "name": "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 42
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 43
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 44
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 45
+            }
+          ]
+        },
+        {
+          "id": 156250822420,
+          "name": "database-runtime-and-isolation",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50637781499/job/156250822420",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Initialize containers",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 2
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run python -m pip install -r requirements-dev.txt",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Apply migrations, seed and business/RLS/role assertions on normal PostgreSQL",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Stop containers",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            }
+          ]
+        }
+      ],
+      "run_url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50637781499"
+    },
+    {
+      "pr": 316,
+      "candidate_sha": "d4feb81b75aa041a4ff2ac97a61482bb5d986e49",
+      "merge_sha": null,
+      "run_id": 50642665547,
+      "ux5_job_id": 156266130707,
+      "read_level": "run_and_job_steps_at_observation",
+      "status": "in_progress",
+      "jobs": [
+        {
+          "id": 156266130302,
+          "name": "contracts-and-documentation",
+          "status": "in_progress",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50642665547/job/156266130302",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 2
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Run python -m pip install -r requirements-dev.txt",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run python -m pip install -e apps/api",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Run python scripts/validate_docs.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Run python scripts/validate_contracts.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 7
+            },
+            {
+              "name": "Run python scripts/validate_sql.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 8
+            },
+            {
+              "name": "Run python -m pytest -q mocks/test_server.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 9
+            },
+            {
+              "name": "Run PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux4_uat --tb=short",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Run python -m pytest -q qa",
+              "status": "in_progress",
+              "conclusion": null,
+              "number": 11
+            },
+            {
+              "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "pending",
+              "conclusion": null,
+              "number": 12
+            },
+            {
+              "name": "Run npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund",
+              "status": "pending",
+              "conclusion": null,
+              "number": 13
+            },
+            {
+              "name": "Run test -d apps/admin/node_modules/jsdom",
+              "status": "pending",
+              "conclusion": null,
+              "number": 14
+            },
+            {
+              "name": "Module test suites (each directory separately; test file names repeat across modules)",
+              "status": "pending",
+              "conclusion": null,
+              "number": 15
+            },
+            {
+              "name": "Run python -m longhao_platform.main --check",
+              "status": "pending",
+              "conclusion": null,
+              "number": 16
+            },
+            {
+              "name": "Run npm run build --prefix apps/admin",
+              "status": "pending",
+              "conclusion": null,
+              "number": 17
+            },
+            {
+              "name": "Run python scripts/check_public_repository.py",
+              "status": "pending",
+              "conclusion": null,
+              "number": 18
+            },
+            {
+              "name": "Validate fourteen-worktree dispatch plan",
+              "status": "pending",
+              "conclusion": null,
+              "number": 19
+            },
+            {
+              "name": "Check tracked whitespace",
+              "status": "pending",
+              "conclusion": null,
+              "number": 20
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "pending",
+              "conclusion": null,
+              "number": 39
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "pending",
+              "conclusion": null,
+              "number": 40
+            }
+          ]
+        },
+        {
+          "id": 156266130513,
+          "name": "database-runtime-and-isolation",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50642665547/job/156266130513",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Initialize containers",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 2
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run python -m pip install -r requirements-dev.txt",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Apply migrations, seed and business/RLS/role assertions on normal PostgreSQL",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Stop containers",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            }
+          ]
+        },
+        {
+          "id": 156266130707,
+          "name": "ux5-uat",
+          "status": "in_progress",
+          "conclusion": null,
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50642665547/job/156266130707",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Require a same-repository candidate for the hosted fixture",
+              "status": "completed",
+              "conclusion": "skipped",
+              "number": 2
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Bind the product and tools to this checkout",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Install UX5 Python dependencies",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 7
+            },
+            {
+              "name": "Provide Traditional Chinese glyphs for Chrome screenshots",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 8
+            },
+            {
+              "name": "Run the synthetic Chrome pair (partial Workbench probe only)",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 9
+            },
+            {
+              "name": "Run and verify the S20.1 Chrome population and sample lock probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Run and verify the S21.4 Chrome cost and source drill-down probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Run and verify the S03.1 Chrome matching and reviewer isolation probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Run and verify the S09.1 Chrome member workspace and account isolation probe",
+              "status": "in_progress",
+              "conclusion": null,
+              "number": 13
+            },
+            {
+              "name": "Run and verify the S02.1 Chrome catalog source and access probe",
+              "status": "pending",
+              "conclusion": null,
+              "number": 14
+            },
+            {
+              "name": "Run and verify the S14.2 Chrome service case history and access probe",
+              "status": "pending",
+              "conclusion": null,
+              "number": 15
+            },
+            {
+              "name": "Run and verify the S19.1 Chrome staff qualifications and access probe",
+              "status": "pending",
+              "conclusion": null,
+              "number": 16
+            },
+            {
+              "name": "Run and verify the S08.1 Chrome publication and member receipt probe",
+              "status": "pending",
+              "conclusion": null,
+              "number": 17
+            },
+            {
+              "name": "Run and verify the S16.2 Chrome unknown refund and read-only reload probe",
+              "status": "pending",
+              "conclusion": null,
+              "number": 18
+            },
+            {
+              "name": "Install admin dependencies for mounted App and DOM checks",
+              "status": "pending",
+              "conclusion": null,
+              "number": 19
+            },
+            {
+              "name": "Check UX5 runner and receipts offline",
+              "status": "pending",
+              "conclusion": null,
+              "number": 20
+            },
+            {
+              "name": "Run built admin and UX5 module Node and DOM tests",
+              "status": "pending",
+              "conclusion": null,
+              "number": 21
+            },
+            {
+              "name": "Preserve UX5 diagnostics and available synthetic evidence",
+              "status": "pending",
+              "conclusion": null,
+              "number": 22
+            },
+            {
+              "name": "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "pending",
+              "conclusion": null,
+              "number": 42
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "pending",
+              "conclusion": null,
+              "number": 43
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "pending",
+              "conclusion": null,
+              "number": 44
+            }
+          ]
+        }
+      ],
+      "run_url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50642665547"
+    },
+    {
+      "pr": 318,
+      "candidate_sha": "46e79844f5745cce38d200e079c72c6305fb1ecc",
+      "merge_sha": "41d531f62959ae2294787298037381fa9c215176",
+      "run_id": 50633685247,
+      "ux5_job_id": 156237996917,
+      "read_level": "all_job_steps_plus_contracts_and_database_raw_logs",
+      "contracts_job_id": 156237996877,
+      "database_job_id": 156237996632,
+      "contracts_database_checkout_sha": "2be4783ebaafa2d8e9af617cc83257db4d5564fd",
+      "aml_pytest_group_passed": 138,
+      "database_baseline_assertions_passed": 64,
+      "jobs": [
+        {
+          "id": 156237996632,
+          "name": "database-runtime-and-isolation",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50633685247/job/156237996632",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Initialize containers",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 2
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run python -m pip install -r requirements-dev.txt",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Apply migrations, seed and business/RLS/role assertions on normal PostgreSQL",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Stop containers",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            }
+          ]
+        },
+        {
+          "id": 156237996877,
+          "name": "contracts-and-documentation",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50633685247/job/156237996877",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 2
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Run python -m pip install -r requirements-dev.txt",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run python -m pip install -e apps/api",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Run python scripts/validate_docs.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Run python scripts/validate_contracts.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 7
+            },
+            {
+              "name": "Run python scripts/validate_sql.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 8
+            },
+            {
+              "name": "Run python -m pytest -q mocks/test_server.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 9
+            },
+            {
+              "name": "Run PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux4_uat --tb=short",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Run python -m pytest -q qa",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Run npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            },
+            {
+              "name": "Run test -d apps/admin/node_modules/jsdom",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 14
+            },
+            {
+              "name": "Module test suites (each directory separately; test file names repeat across modules)",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 15
+            },
+            {
+              "name": "Run python -m longhao_platform.main --check",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 16
+            },
+            {
+              "name": "Run npm run build --prefix apps/admin",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 17
+            },
+            {
+              "name": "Run python scripts/check_public_repository.py",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 18
+            },
+            {
+              "name": "Validate fourteen-worktree dispatch plan",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 19
+            },
+            {
+              "name": "Check tracked whitespace",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 20
+            },
+            {
+              "name": "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 38
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 39
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 40
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 41
+            }
+          ]
+        },
+        {
+          "id": 156237996917,
+          "name": "ux5-uat",
+          "status": "completed",
+          "conclusion": "success",
+          "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50633685247/job/156237996917",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 1
+            },
+            {
+              "name": "Require a same-repository candidate for the hosted fixture",
+              "status": "completed",
+              "conclusion": "skipped",
+              "number": 2
+            },
+            {
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 3
+            },
+            {
+              "name": "Bind the product and tools to this checkout",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 4
+            },
+            {
+              "name": "Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 5
+            },
+            {
+              "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 6
+            },
+            {
+              "name": "Install UX5 Python dependencies",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 7
+            },
+            {
+              "name": "Provide Traditional Chinese glyphs for Chrome screenshots",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 8
+            },
+            {
+              "name": "Run the synthetic Chrome pair (partial Workbench probe only)",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 9
+            },
+            {
+              "name": "Run and verify the S20.1 Chrome population and sample lock probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 10
+            },
+            {
+              "name": "Run and verify the S21.4 Chrome cost and source drill-down probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 11
+            },
+            {
+              "name": "Run and verify the S03.1 Chrome matching and reviewer isolation probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 12
+            },
+            {
+              "name": "Run and verify the S09.1 Chrome member workspace and account isolation probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 13
+            },
+            {
+              "name": "Run and verify the S02.1 Chrome catalog source and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 14
+            },
+            {
+              "name": "Run and verify the S14.2 Chrome service case history and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 15
+            },
+            {
+              "name": "Run and verify the S19.1 Chrome staff qualifications and access probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 16
+            },
+            {
+              "name": "Run and verify the S08.1 Chrome publication and member receipt probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 17
+            },
+            {
+              "name": "Run and verify the S16.2 Chrome unknown refund and read-only reload probe",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 18
+            },
+            {
+              "name": "Install admin dependencies for mounted App and DOM checks",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 19
+            },
+            {
+              "name": "Check UX5 runner and receipts offline",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 20
+            },
+            {
+              "name": "Run built admin and UX5 module Node and DOM tests",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 21
+            },
+            {
+              "name": "Preserve UX5 diagnostics and available synthetic evidence",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 22
+            },
+            {
+              "name": "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 42
+            },
+            {
+              "name": "Post Run actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 43
+            },
+            {
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 44
+            },
+            {
+              "name": "Complete job",
+              "status": "completed",
+              "conclusion": "success",
+              "number": 45
+            }
+          ]
+        }
+      ],
+      "run_url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50633685247"
+    }
+  ],
+  "probes": [
+    {
+      "case_id": "S00.1",
+      "scope": "workbench_smoke",
+      "observed": "Chrome pair positive/expected-negative observed",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S02.1",
+      "scope": "catalog_source_read",
+      "observed": "dedicated Chrome step success",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S03.1",
+      "scope": "matching_evaluation_reasons",
+      "observed": "dedicated Chrome step success",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S09.1",
+      "scope": "member_workspace_read",
+      "observed": "dedicated Chrome step success",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S20.1",
+      "scope": "audit_population_lock",
+      "observed": "dedicated Chrome step success",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S21.4",
+      "scope": "analytics_cost_sources",
+      "observed": "dedicated Chrome step success; separate 1440x900 hosted module test",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S14.2",
+      "scope": "service_case_read",
+      "observed": "dedicated Chrome step success",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S19.1",
+      "scope": "people_qualification_read",
+      "observed": "dedicated Chrome step success",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S16.2",
+      "scope": "refund_unknown_read",
+      "observed": "dedicated Chrome step success",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S15.1",
+      "scope": "reconciliation_source_read",
+      "observed": "registered; bound runner browser execution not observed in these jobs",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S08.1",
+      "scope": "publication_member_receipt_read",
+      "observed": "dedicated Chrome step success",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S21.2",
+      "scope": "recovery_unknown_read",
+      "observed": "Chrome pair adds own bound run; wrong run ID rejected",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S17.3",
+      "scope": "restricted_filing_read",
+      "observed": "registered; bound runner browser execution not observed; separate hosted 1440x900 module test passed",
+      "full_screen_acceptance": "NOT_PROVEN"
+    },
+    {
+      "case_id": "S07.1",
+      "scope": "research_pre_sign_qualification",
+      "observed": "registered; bound runner browser execution not observed in these jobs",
+      "full_screen_acceptance": "NOT_PROVEN"
+    }
+  ],
+  "findings": [
+    {
+      "id": "EVID20-01",
+      "task_ids": [
+        "UX5-UAT-PREP",
+        "UX5-UAT"
+      ],
+      "work_items": [
+        "UX5-UAT-PREP-W01",
+        "UX5-UAT-PREP-W02",
+        "UX5-UAT-PREP-W03",
+        "UX5-UAT-PREP-W04",
+        "UX5-UAT-W01",
+        "UX5-UAT-W03"
+      ],
+      "status": "PARTIAL_VERIFIED",
+      "finding": "已有14個局部screen probe及候選綁定CI；不得再描述只有S00.1。無normal/exception/journey registered probe，receipt報告刻意維持coverage PARTIAL/acceptance NOT_RUN。",
+      "source": "tests/e2e/ux5_uat/receipt.py:2099-2171",
+      "fix": "各領域將具體操作及權威副作用斷言接回原89流程199例外；PREP擴充receipt validator並維持未執行/失敗/缺證分類，不以檔名或PASS數換算完成。"
+    },
+    {
+      "id": "EVID20-02",
+      "task_ids": [
+        "UX5-UAT"
+      ],
+      "work_items": [
+        "UX5-UAT-W01",
+        "UX5-UAT-W02",
+        "UX5-UAT-W04",
+        "UX5-UAT-W05"
+      ],
+      "status": "ACCEPTANCE_NOT_PROVEN",
+      "finding": "PR317/321同候選CI可證；不能當作整合dev SHA全流程驗收，PR318另有synthetic merge checkout。",
+      "fix": "保留candidate/review/CI實際checkout/merge/operational acceptance六個引用；在固定整合SHA跑7條跨域鏈與DB/恢復/金額驗證，不以局部DEV完成關父卡。"
+    },
+    {
+      "id": "EVID20-03",
+      "task_ids": [
+        "UX5-UAT"
+      ],
+      "work_items": [
+        "UX5-UAT-W01",
+        "UX5-UAT-W03"
+      ],
+      "status": "CATALOG_IS_DEFINITION",
+      "finding": "qa/test-catalog.json實際224條均NOT_RUN，210module+14end_to_end；top-level module_case_count=186是過期數字。",
+      "fix": "QA steward由實際tests陣列核對統計欄位；完整acceptance只按相同SHA的逐條證據記錄，不能把現有部分screen/Node通過批次寫成224 PASS。"
+    },
+    {
+      "id": "EVID20-04",
+      "task_ids": [
+        "UX5-UAT-PREP",
+        "UX5-UAT"
+      ],
+      "work_items": [
+        "UX5-UAT-PREP-W05",
+        "UX5-UAT-W03",
+        "UX5-UAT-W05"
+      ],
+      "status": "NOT_OBSERVED",
+      "finding": "本輪沒有下載artifact逐張目視截圖、沒有Windows Edge/外部provider/真營運驗收；原始log與格式校驗不替代這些證據。",
+      "fix": "依既有runner入口在允許的環境補同版Windows/三寬/鍵盤與正反流程，外部與政策待核定分開。"
+    },
+    {
+      "id": "EVID20-05",
+      "task_ids": [
+        "UX5-UAT"
+      ],
+      "work_items": [
+        "UX5-UAT-W01",
+        "UX5-UAT-W04",
+        "UX5-UAT-W05"
+      ],
+      "status": "RUNTIME_NOT_OBSERVED",
+      "finding": "現場ai-status/active release未觀察，不能說未派工；GitHub review submission空也不證明沒有ReviewBus review。",
+      "fix": "Supervisor沿既有runbook讀live+archive，KEEP/ATTACH_PENDING_SPEC/ADD_MISSING/REVIEW_REQUIRED，保留角色/候選/required_acceptance；不建立另一個任務DB，不無條件重播assign。"
+    }
+  ],
+  "later_pr_observation": {
+    "observed_at_utc": "2026-12-20T15:31:05Z",
+    "number": 316,
+    "state": "open",
+    "merged": false,
+    "head_sha": "e17fc337ce4469ed2d4e0ed3952dcf5d66ab89a7",
+    "run_id": 50644021354,
+    "run_status": "queued",
+    "run_conclusion": null,
+    "code_baseline_unchanged": true
+  }
+}

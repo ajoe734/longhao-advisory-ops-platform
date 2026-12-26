@@ -1,5 +1,9 @@
 # UX v5 工程派工與驗收
 
+## 2026-12-20 現況與修正接續
+
+先讀[本日盤點](reviews/2026-12-20-ux5/README.md)、[具體修正工作](reviews/2026-12-20-ux5/correction-work-items.md)及[Supervisor交接](reviews/2026-12-20-ux5/supervisor-handoff.md)。#317/#321已合併、AML PG及pricing元件有進展；診斷交付不能當作產品修復。原24任務/117 W及全部驗收保留，本文件只更新規劃引用，現場runtime為NOT_OBSERVED。
+
 ## 2026-12-15 接回入口：以 PR #123 原稿補強現況與執行
 
 原有23項任務保留，新增一項 `UX5-UAT-PREP`，合計24項；唯一清單仍是 `project/ux-v5-tasks.json`。PREP先準備測試工具／同輪資料，最終UX5-UAT依賴原22項加PREP；未縮減89條業務子流程或60畫面。
