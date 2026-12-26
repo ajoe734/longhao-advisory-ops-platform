@@ -4,6 +4,7 @@ On Linux development hosts all worktrees share half the available cores (at leas
 GitHub Actions uses all cores. Explicit jobs sets an independent per-run limit.
 
 Directories given as arguments run alongside them: python scripts/run_module_tests.py qa
+``--modules a,b`` runs only those directories. Only the quick check uses it, before review.
 
 Test file names repeat across modules, so the directories cannot share a process. The list
 comes from the file system: a new directory is picked up without editing this file. A group
@@ -12,6 +13,7 @@ fails, crashes or leaves no result fails the run and is named at the end.
 """
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -153,9 +155,23 @@ def counts(xml: Path) -> dict[str, int] | None:
     return found
 
 
-def main(extra: Sequence[str] = ()) -> int:
-    suites = sorted(path for path in Path("tests/modules").iterdir() if path.is_dir() and path.name[0] != ".")
-    groups = [Group(path.name, (f"{path}/",)) for path in suites]
+def module_suites() -> list[str]:
+    return sorted(path.name for path in Path("tests/modules").iterdir() if path.is_dir() and path.name[0] != ".")
+
+
+def main(args: Sequence[str] = ()) -> int:
+    parser = argparse.ArgumentParser(description="Run the module test directories")
+    parser.add_argument("--modules", help="comma-separated names; the default is every directory")
+    parser.add_argument("extra", nargs="*", help="further test directories")
+    options = parser.parse_args(args)
+    suites, extra = module_suites(), options.extra
+    if options.modules is not None:
+        wanted = options.modules.split(",")
+        if unknown := sorted(set(wanted) - set(suites)):
+            print(f"no such directories in tests/modules: {unknown}", file=sys.stderr)
+            return 1
+        suites = [name for name in suites if name in wanted]
+    groups = [Group(name, (f"tests/modules/{name}/",)) for name in suites]
     if not groups:
         print("no directories in tests/modules", file=sys.stderr)
         return 1

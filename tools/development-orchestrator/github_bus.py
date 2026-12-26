@@ -1130,7 +1130,7 @@ def candidate_check_status(repo: str, observation: dict[str, Any]) -> dict[str, 
     if state == "MERGED":
         # Nobody can repair a merged candidate. Without its own complete check it
         # stays unproven for a person to judge.
-        return outcome("success" if full["status"] == "success" else "queued", full)
+        return outcome({"success": "success", "running": "running", "unknown": "running"}.get(full["status"], "queued"), full)
     if full["status"] == "unknown":
         return outcome("running", full)
     # Other workflows on this head keep their existing rule.
@@ -1257,14 +1257,16 @@ def reconcile_candidate_lifecycle(
             message += f" Quick check: {checks['quick']['status']}; full check: {full_check_status}."
         if checks["detail"]:
             message += f" {trim_text(checks['detail'], 600)}"
-        if merge_sha and ci_status != "success":
+        newly_unverified = False
+        if merge_sha and ci_status == "queued":
             # Merged by somebody else. Never infer a pass from the merge itself.
             unverified = {"candidate_sha": candidate_sha, "merge_sha": merge_sha, "full_check": full_check_status}
             message += (
                 f" PR #{number} was merged as {merge_sha[:12]} without a passing full check of the same SHA."
                 " The merge is not recorded; a person must decide."
             )
-            if entry.get("merged_without_full_check") != unverified:
+            newly_unverified = entry.get("merged_without_full_check") != unverified
+            if newly_unverified:
                 entry["merged_without_full_check"] = unverified
                 write_activity_log(
                     config,
@@ -1276,7 +1278,7 @@ def reconcile_candidate_lifecycle(
                         "github_pr": number,
                     },
                 )
-                changed = True
+        if ci_status != "success":
             merge_sha = ""
         env = {
             "CANDIDATE_HEAD_SHA": head_sha,
@@ -1303,7 +1305,7 @@ def reconcile_candidate_lifecycle(
             "merge_sha": merge_sha,
         }
         # An empty value is never written to the board, so it is not a difference.
-        if candidate_sha == head_sha and all(
+        if not newly_unverified and all(
             str(task.get(field) or "") == value
             for field, value in observed_fields.items() if value
         ):
