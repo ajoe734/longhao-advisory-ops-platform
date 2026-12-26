@@ -16,7 +16,7 @@ from qa.test_ux_v4_matching import auth
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
 from tests.modules.contracts_entitlements.termination import termination_request
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (  # noqa: F401
-    STD_SERVICE_CODE, _advance_clock, _monthly_review, _unknown_activation, harness,
+    ReturnCase, STD_SERVICE_CODE, _advance_clock, _monthly_review, _unknown_activation, harness,
 )
 
 VIEWS = {"company", "external", "customer", "review", "technical", "upcoming", "settled"}
@@ -322,6 +322,29 @@ def test_activation_expiring_during_receipt_lookup_cannot_confirm_the_old_period
     assert ended["legendflow"] == {"state": "stopped", "receipt": None}
     assert len(h.submissions_for(app)) == 1
     assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
+
+
+def test_reassessment_due_blocks_the_same_service_in_the_matrix_and_the_decision_sheet(harness):
+    h = harness
+    review = ReturnCase(h, reviewed=True)
+    assert review.progress()["checks"]["suitability"] == "passed"
+    customer = h.call("cms-operator", "GET", f"/customers/{review.customer}")
+    h.call("kyc-reviewer", "POST", f"/customers/{review.customer}/due-diligence-refreshes", {
+        "trigger": "scheduled", "reason_code": "periodic_refresh", "form_version": "m03-kyc-form-v1",
+        "due_at": wire_time(h.now + timedelta(days=30)),
+    }, etag=customer.etag, expect=(201,))
+    h.world.tick()
+    assert review.sheet().body["suitability_status"] == "pending"
+    assert review.accept(expect=422).body["code"] == "gate_not_satisfied"
+    for persona in ("contract-operator", "member-a"):
+        current = review.progress(persona)
+        assert current["checks"]["suitability"] == "pending" and current["waiting_on"] == "suitability"
+        assert current["contract_id"] is None
+    approved = h.reassess(review.customer, review.id, review.gates["kyc_submission_id"])
+    review.gates["suitability_assessment_id"] = approved.body["id"]
+    assert review.progress()["checks"]["suitability"] == "passed"
+    assert review.sheet().body["suitability_status"] == "suitable"
+    assert review.accept().body["contract_id"]
 
 
 def test_the_acceptor_reads_the_exact_case_and_returns_or_declines_it_traceably(platform):
