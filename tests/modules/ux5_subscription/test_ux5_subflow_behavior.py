@@ -2584,6 +2584,34 @@ def test_uc04_d_n01_future_termination_keeps_the_service_until_its_effective_dat
     assert harness.m14_state().refunds == {}  # The end date did not wait for any refund
 
 
+def test_uc04_d_scheduled_cutoff_before_first_start_never_promises_activation(harness, monkeypatch):
+    h = harness
+    start = h.now + timedelta(days=7)
+    app, contract, member, _ = _paid_before_start(h, start)
+    cutoff = start - timedelta(microseconds=1)
+    path = f"/contracts/{contract}"
+    notice = termination_request(
+        h, member["customer_id"], contract, requested_at=wire_time(h.now), effective_at=wire_time(cutoff),
+        reason_code="customer_request", refund_evaluation_required=True,
+    )
+    current = h.call("contract-operator", "GET", path)
+    h.call("contract-operator", "POST", path + "/termination", notice, etag=current.etag)
+    before = h.call("member-a", "GET", f"{SUB_APPS}/{app}").body
+    assert before["contract_state"] == "accepted" and before["service_period"] is None
+    assert (before["entitlement"]["state"], before["legendflow"]["state"], before["waiting_on"]) == (
+        "locked", "stopped", "refund")
+    assert before["refund"]["state"] == "review_pending"
+    upcoming = h.call("contract-operator", "GET", SUB_APPS + "?view=upcoming").body
+    assert app not in {item["application_id"] for item in upcoming["items"]}
+    _advance_clock(monkeypatch, h, start)
+    h.world.tick()
+    after = h.call("member-a", "GET", f"{SUB_APPS}/{app}").body
+    assert after["contract_state"] == "terminated" and after["termination_effective_at"] == wire_time(cutoff)
+    assert after["entitlement"] == {"state": "revoked", "active_ids": []}
+    assert after["refund"] == before["refund"] and h.submissions_for(app) == []
+    assert h.call("member-a", "GET", f"{SUB_APPS}/{member['application_id']}").body["entitlement"]["state"] == "active"
+
+
 def test_uc04_d_scheduled_cutoff_excludes_a_prepared_renewal_from_both_cases(harness, monkeypatch):
     h = harness
     member = h.onboard_active_standard("member-a", "合成會員甲", "+886900000401")

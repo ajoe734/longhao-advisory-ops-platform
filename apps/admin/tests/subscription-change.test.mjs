@@ -698,6 +698,27 @@ test("a termination sends the operator's own dates and names what is not affecte
   assert.match(ui.confirms[0], /其他契約不受影響/);
 });
 
+test("S04.1 and S04.3 a cutoff before first service cannot promise continuing service", async t => {
+  const overview = openCase(t, { value: { ...active, effective_at: null, contract_state: "accepted",
+    service_period: null, termination_effective_at: at, waiting_on: "refund",
+    entitlement: { state: "locked", active_ids: [] }, legendflow: { state: "stopped", receipt: null },
+    refund: { state: "review_pending", id: null, confirmed_at: null } } });
+  const detail = openContract(t, { value: { state: "accepted", effective_at: null, allowed_actions: [],
+    service_starts_at: "2026-12-22T06:00:00Z", termination_effective_at: at,
+    services: [{ ...contract.services[0], status: "locked", service_period_start: "2026-12-22T06:00:00Z" }] },
+    routes: { ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => Response.json({
+      next_cursor: null, as_of: at, items: [{ ...entitlement(uuid(31), contractId, "RESEARCH_ACCESS", "locked"),
+        valid_from: "2026-12-22T06:00:00Z" }],
+    }) } });
+  await overview.waitFor("待財會評估");
+  await detail.waitFor("終止後不啟用");
+  for (const ui of [overview, detail]) {
+    assert.doesNotMatch(ui.text(), /服務至|服務繼續|等待服務起始|到期自動重驗/);
+    assert.match(ui.text(), /本契約不會啟用/);
+    assert.deepEqual(ui.posts, []);
+  }
+});
+
 test("registered, ended and not yet started contracts are told apart", async t => {
   const registered = openContract(t, { value: { termination_effective_at: end, allowed_actions: [] } });
   await registered.waitFor("已登記終止，服務至");
