@@ -26,17 +26,16 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID as TENANT
 from longhao_platform.synthetic_seed import run as seed_world
-from longhao_platform.synthetic_world import existing_world
+from longhao_platform.synthetic_world import SyntheticWorld, existing_world, world_for
 from longhao_platform.types import Command, PlatformError
 from modules.recovery import drill, synthetic_drill
-from modules.recovery.drill import RecoveryDrills
+from modules.recovery.composition import GovernancePorts, compose_recovery, configure_governance, configure_isolated_drills
 from modules.recovery.drill_ports import Targets
 from modules.recovery.drill_postgres_repository import (
     DrillPersistenceConfig,
-    build_persistent_drill_components,
+    PostgresDrillRepository,
 )
 from modules.recovery.postgres_repository import PostgresConfig
-from modules.recovery.synthetic import DRILL_DUTIES, Duties
 
 PROPOSAL_UP = (ROOT / "proposals/ux-v5/ops/drill-persistence.up.sql").read_text(encoding="utf-8")
 SCHEMA = numbered_migrations()
@@ -144,13 +143,8 @@ def pg(cluster, capsys, tmp_path):
 
 
 @contextmanager
-def _mounted(dsn, batch_dir, *, targets=None, seed=False, tenant=TENANT):
-    """Mount persistent drill components.
-
-    Note: composition.py and synthetic.py are currently outside this task's 13-file write_scopes,
-    so the test attaches the components built by build_persistent_drill_components() onto
-    runtime._recovery_services pending Supervisor scope expansion.
-    """
+def _mounted(dsn, batch_dir, *, seed=False, tenant=TENANT):
+    """Mount the normal recovery router with explicitly isolated drill persistence."""
     os.environ["LONGHAO_DECISION_SQLITE_PATH"] = ":memory:"
     os.environ.pop("LONGHAO_SYNTHETIC_PEOPLE_DB", None)
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
@@ -159,10 +153,7 @@ def _mounted(dsn, batch_dir, *, targets=None, seed=False, tenant=TENANT):
         runtime.authenticator.authenticate = lambda req: replace(orig_auth(req), tenant_id=tenant)
     world = existing_world(runtime)
     config = DrillPersistenceConfig(PostgresConfig(dsn, _SyntheticChain()), Path(batch_dir))
-    repo, bus, source, access = build_persistent_drill_components(
-        runtime.catalog, world, config, Duties(DRILL_DUTIES, lambda _uid: True), targets=targets,
-    )
-    drills = RecoveryDrills(bus, source, access)
+    configure_isolated_drills(runtime, config)
     touches = []
 
     def forbidden(*_args, **_kwargs):
@@ -172,17 +163,76 @@ def _mounted(dsn, batch_dir, *, targets=None, seed=False, tenant=TENANT):
     for method in ("aggregate", "receipt", "execute", "record_denial"):
         setattr(runtime.store, method, forbidden)
 
-    from modules.recovery.composition import compose_recovery
-    existing = compose_recovery(runtime, world)
-    runtime._recovery_services = replace(existing, drills=drills)
-
     app = create_app(runtime)
+    services = compose_recovery(runtime, world)
+    source, repo = services.drills.source, services.drills.bus.store
+    assert isinstance(repo, PostgresDrillRepository)
+    assert source._attempt_store is services.drills.access.authority.repository is repo
+    assert services.incidents.bus is services.privacy.bus is services.vendors.bus is runtime.commands
 
     with TestClient(app) as client:
         if seed:
             seed_world(client, world)
         yield client, source, repo
     assert not touches
+
+
+class _NoIssuer:
+    def authenticate(self, request):
+        raise AssertionError("composition must not issue credentials")
+
+
+def _offline_config(tmp_path):
+    dsn = make_conninfo(host=str(tmp_path / "absent"), dbname="unused")
+    return DrillPersistenceConfig(PostgresConfig(dsn, _SyntheticChain()), tmp_path / "batches")
+
+
+@pytest.mark.parametrize("environment, synthetic", [("production", False), ("test", False), ("development", True)])
+def test_isolated_drills_reject_non_test_or_non_synthetic_runtime(tmp_path, environment, synthetic):
+    config = PlatformConfig(environment=environment, synthetic_providers=synthetic, allow_missing_modules=False)
+    runtime = PlatformRuntime.bootstrap(config, authenticator=None if synthetic else _NoIssuer(), discover_modules=False)
+    world_for(runtime)
+    persistence = _offline_config(tmp_path)
+    with pytest.raises(PlatformError, match="GOVERNANCE_RUNTIME_INVALID"):
+        configure_isolated_drills(runtime, persistence)
+    assert not persistence.batch_dir.exists()
+
+
+def test_isolated_drills_require_synthetic_issuer_and_one_explicit_binding(tmp_path, monkeypatch):
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    monkeypatch.delenv("LONGHAO_SYNTHETIC_PEOPLE_DB", raising=False)
+    config = PlatformConfig(environment="test")
+    persistence = _offline_config(tmp_path)
+    other = PlatformRuntime.bootstrap(config, authenticator=_NoIssuer(), discover_modules=False)
+    world_for(other)
+    with pytest.raises(PlatformError, match="GOVERNANCE_RUNTIME_INVALID"):
+        configure_isolated_drills(other, persistence)
+    runtime = PlatformRuntime.bootstrap(config)
+    with pytest.raises(PlatformError, match="GOVERNANCE_PERSISTENCE_INVALID"):
+        configure_isolated_drills(runtime, None)
+    configure_isolated_drills(runtime, persistence)
+    with pytest.raises(PlatformError, match="GOVERNANCE_RUNTIME_INVALID"):
+        compose_recovery(runtime, SyntheticWorld(OTHER_TENANT))
+    with pytest.raises(PlatformError, match="GOVERNANCE_ALREADY_CONFIGURED"):
+        configure_governance(runtime, GovernancePorts())
+    services = compose_recovery(runtime, existing_world(runtime))
+    assert services.drills.source.targets(TENANT) is None
+    assert services.drills.bus.store is services.drills.source._attempt_store
+    assert isinstance(services.drills.bus.store, PostgresDrillRepository)
+    with pytest.raises(PlatformError, match="GOVERNANCE_ALREADY_CONFIGURED"):
+        configure_isolated_drills(runtime, persistence)
+    assert compose_recovery(runtime, existing_world(runtime)) is services
+
+
+def test_isolated_drills_missing_store_never_falls_back_to_memory(tmp_path):
+    config = _offline_config(tmp_path)
+    with _mounted(config.postgres.dsn, config.batch_dir) as (client, _, _):
+        uid = uuid4()
+        for response in (
+            client.get(f"{BASE}/{uid}", headers=_auth(HANDLER)),
+            _send(client, uid, HANDLER, "request", version=0, key="offline-request", point_id=str(uuid4())),
+        ):
+            assert (response.status_code, response.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")
 
 
 def _counts(admin):
