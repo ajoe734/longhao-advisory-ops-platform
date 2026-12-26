@@ -112,13 +112,13 @@ export function assertService(row, work, history) {
   ]);
   const { interactions, responses } = history.http;
   const notes = interactions.body.items.flatMap(note => [
-    [note.channel, note.direction, note.occurred_at].join(" · "), "內部筆記：" + note.summary,
+    [note.channel, note.direction, taipei(note.occurred_at)].join(" · "), "內部筆記：" + note.summary,
   ]);
   const events = responses.body.items.flatMap(item => {
-    if (item.draft) return [item.occurred_at + " · 回覆草稿", "狀態：" + item.draft.state];
-    if (item.approval) return [item.occurred_at + " · 草稿核定",
+    if (item.draft) return [taipei(item.occurred_at) + " · 回覆草稿", "狀態：" + item.draft.state];
+    if (item.approval) return [taipei(item.occurred_at) + " · 草稿核定",
       `${item.approval.decision} · ${item.approval.approval_mode}`];
-    return [`${item.occurred_at} · ${item.response.channel} 回覆`, "送達狀態：" + item.response.state];
+    return [`${taipei(item.occurred_at)} · ${item.response.channel} 回覆`, "送達狀態：" + item.response.state];
   });
   assert.deepEqual(history.notes, notes.length ? notes : ["尚無互動紀錄。"]);
   assert.deepEqual(history.responses, events.length ? events : ["尚無回覆流程紀錄。"]);
@@ -183,7 +183,7 @@ async function service(page, trace, check, actors) {
     assert.equal(await button(screen, "行政客服與申訴").getAttribute("aria-pressed"), "true");
     list.cells = await texts(target, "td");
     assert.deepEqual(list.cells, [row.subject, row.intake_channel, "客戶 …" + row.customer_id.slice(-6),
-      row.category, row.priority, row.resolution_due_at,
+      row.category, row.priority, taipei(row.resolution_due_at),
       row.assignee_id ? "承辦 …" + row.assignee_id.slice(-6) : "未指派", "待受理"]);
     if (phase === "initial") await screenshot(page, check, "queue", open);
     await open.focus();

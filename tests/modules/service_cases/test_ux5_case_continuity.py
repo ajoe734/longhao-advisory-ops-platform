@@ -15,13 +15,15 @@ from longhao_platform.synthetic_seed import _consent, iso, publish_research
 from modules.service_cases.http import M13Controller
 from qa.test_ux_v4_crm import generate
 from qa.test_ux_v4_finance import confirmed_callback, send_callback
+from qa.test_ux_v4_service import schemas, validate  # noqa: F401
 from tests.modules.service_cases.test_ux5_annual_review import completion
 from tests.modules.service_cases.test_ux5_cost_composition import staff_context
 from tests.modules.service_cases.test_ux5_crm_annual_lifecycle import diagnostic  # noqa: F401
 from tests.modules.service_cases.test_ux5_service_subflow_behavior import (  # noqa: F401
     AGENT, ANALYST, MEMBER, REVIEWER, SUPERVISOR, activity_costs, annual, assign, attended_service, closing, complain,
     current_time, delivery_receipt, detail, explained, handoff, interaction, m13, open_case, phone_notice, promises,
-    qualify, refund_in_doubt, refused, resolve, sales_effects, scenario, send_reply, stored, to_adviser,
+    qualify, refund_in_doubt, refused, resolve, sales_effects, scenario, send_reply, stored,
+    termination_request, to_adviser,
 )
 
 
@@ -161,10 +163,8 @@ def test_contract_end_and_unknown_refund_are_two_separate_facts(scenario):  # no
     case_id = complain(s, profile, payment_id=profile["payment_id"])["id"]
     assert context(s, case_id)["contract"] == {"id": profile["contract_id"], "state": "effective", "ended_at": None}
     path = f"/contracts/{profile['contract_id']}"
-    ended = s.call("contract-operator", "POST", path + "/termination", {
-        "requested_at": iso(s.now), "effective_at": iso(s.now), "reason_code": "complaint_termination",
-        "customer_request_evidence_id": s.asset("合成終止聲明").asset_id, "refund_evaluation_required": True,
-    }, etag=s.call("contract-operator", "GET", path).etag).body
+    ended = s.call("contract-operator", "POST", path + "/termination", termination_request(s, profile),
+                   etag=s.call("contract-operator", "GET", path).etag).body
     refund_id, submissions = refund_in_doubt(s, profile, case_id)
     seen = context(s, case_id)
     assert (seen["contract"]["state"], seen["contract"]["ended_at"]) == ("terminated", ended["terminated_at"])
@@ -367,6 +367,57 @@ def test_joining_a_case_that_others_joined_keeps_every_report_on_the_first_one(s
     assert stored(s, third).status == "closed"
 
 
+def test_a_chain_of_reports_through_the_api_ends_on_one_original_and_never_loops(scenario):  # noqa: F811
+    s, profile = scenario
+    contract = {"contract_id": profile["contract_id"]}
+    first, second, third, fourth = (open_case(s, profile["customer_id"], "contract", **contract).body["id"] for _ in range(4))
+
+    def join(case_id, original):
+        body = {"original_case_id": original, "reason_code": "same_problem_confirmed"}
+        return f"/service-cases/{case_id}/original-case", body, detail(s, case_id).etag
+
+    def rejoin(case_id, original, code):
+        path, body, etag = join(case_id, original)
+        refused(s, AGENT, "POST", path, body, etag, 409, code)
+
+    def lineage():
+        return {case_id: {(row["id"], row["relation"]) for row in context(s, case_id)["related_cases"]}
+                for case_id in (first, second, third, fourth)}
+
+    for case_id, original in ((fourth, third), (third, second)):
+        path, body, etag = join(case_id, original)
+        s.call(AGENT, "POST", path, body, etag=etag)
+    # Neither itself, a later report, nor a report that already joined another can be the original.
+    for case_id, original in ((second, second), (second, third), (first, second), (first, fourth)):
+        rejoin(case_id, original, "original_case_mismatch")
+    path, body, etag = join(second, first)
+    s.call(AGENT, "POST", path, body, etag=etag)
+    joined = {(first, "original")}
+    assert lineage() == {first: {(second, "joined"), (third, "joined"), (fourth, "joined")},
+                         second: joined, third: joined, fourth: joined}
+    assert {stored(s, case_id).joined_to_case_id for case_id in (second, third, fourth)} == {first}
+    assert stored(s, first).joined_to_case_id is None and stored(s, first).status != "closed"
+    for case_id in (second, third, fourth):
+        rejoin(first, case_id, "original_case_mismatch")
+    assert not s.world.failures
+
+
+def test_every_confirmed_report_is_listed_however_many_there_are(scenario, schemas):  # noqa: F811
+    s, profile = scenario
+    first = open_case(s, profile["customer_id"], "contract", contract_id=profile["contract_id"]).body["id"]
+    joined = set()
+    for number in range(21):
+        case_id = open_case(s, profile["customer_id"], "contract", contract_id=profile["contract_id"]).body["id"]
+        run(s, AGENT, "link_original_case", case_id=case_id, etag=detail(s, case_id).etag, original_case_id=first, reason_code="same_problem")
+        joined.add(case_id)
+    # A later separate report may be suggested, but never in place of a confirmed one.
+    open_case(s, profile["customer_id"], "contract", contract_id=profile["contract_id"])
+    seen = detail(s, first).body
+    validate(schemas, "ServiceCase", seen)
+    assert {row["id"] for row in seen["context"]["related_cases"] if row["relation"] == "joined"} == joined
+    assert len(seen["context"]["related_cases"]) == 21
+
+
 def test_case_follows_the_original_delivery_and_when_it_broke(scenario):  # noqa: F811
     s, profile = scenario
     research = publish_research(s)
@@ -477,6 +528,20 @@ def test_only_the_performer_is_offered_a_correction_and_only_on_the_current_entr
     assert offered(AGENT) == {work[AGENT]: [], work[other]: [], fixed["id"]: offer}
     # A page kept from before the correction must not offer the replaced entry again.
     assert offered(AGENT, "?as_of=" + earlier) == {work[AGENT]: [], work[other]: []}
+
+
+def test_the_service_desk_reads_an_advisers_time_without_being_able_to_correct_it(scenario):  # noqa: F811
+    s, profile = scenario
+    opened, done = attended_service(s, profile, publish_research(s)["publication_id"])
+    route = f"/service-cases/{opened['id']}/fulfillments"
+    assert done["allowed_actions"] == ["correct_fulfillment_time"]
+    assert s.call(AGENT, "GET", route).body["items"] == [{**done, "allowed_actions": []}]
+    fix = {"minutes_spent": 25, "reason": "扣除等待"}
+    refused(s, AGENT, "POST", f"{route}/{done['id']}/corrections", fix, detail(s, opened["id"]).etag, 403, "case_fulfillment_not_authorized")
+    fixed = s.call(ANALYST, "POST", f"{route}/{done['id']}/corrections", fix, etag=detail(s, opened["id"]).etag).body
+    assert (fixed["corrects_id"], fixed["minutes_spent"], fixed["performed_by"]) == (done["id"], 25, s.actor(ANALYST))
+    rows = {row["id"]: row for row in s.call(AGENT, "GET", route).body["items"]}
+    assert rows == {done["id"]: {**done, "allowed_actions": [], "superseded_by": fixed["id"]}, fixed["id"]: {**fixed, "allowed_actions": []}}
 
 
 @pytest.mark.parametrize("category", ["billing", "research_question"])

@@ -671,7 +671,7 @@ add('ServiceCaseContext',{'description':string(maxlen=12000),'original_content_a
     'contract':nullable(obj({'id':U,'state':OWNER_STATE,'ended_at':nullable(T)})),'payment':nullable(obj({'id':U,'state':OWNER_STATE})),
     'refund':nullable(obj({'id':nullable(U),'state':OWNER_STATE})),
     'delivery':nullable(obj({'id':U,'state':OWNER_STATE,'affected_at':T,'recovered_at':nullable(T)})),
-    'research':nullable(ref('CaseResearch')),'related_cases':arr(ref('RelatedCase'),0,20),'work_sessions':nullable(arr(ref('WorkSession'))),
+    'research':nullable(ref('CaseResearch')),'related_cases':arr(ref('RelatedCase')),'work_sessions':nullable(arr(ref('WorkSession'))),
     'activity':nullable(obj({'id':U,'title':string(maxlen=200),'scheduled_at':T,'state':enum('planned','cancelled')}))},
     d='只在員工讀取單一案件時提供，會員介面不含此欄位。')
 S['ServiceCase']['properties']['context']=ref('ServiceCaseContext')

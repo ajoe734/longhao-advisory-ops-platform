@@ -483,10 +483,12 @@ class CaseContinuityCommands:
                 relation = "possible_duplicate"
             found.append((relation == "possible_duplicate", row, relation))
         found.sort(key=lambda item: (item[0], -item[1].created_at.timestamp(), item[1].id))
+        # Suggestions are capped at 20. A confirmed report is always listed.
+        confirmed = sum(not suggested for suggested, _, _ in found)
         return [
             {"id": row.id, "case_number": row.case_number, "relation": relation, "subject": row.subject, "state": row.status,
              "intake_channel": row.intake_channel, "created_at": wire_time(row.created_at)}
-            for _, row, relation in found[:20]
+            for _, row, relation in found[:max(confirmed, 20)]
         ]
 
     def _session_context(self, state: StoreState, case: ServiceCase, context: ActorContext) -> list[dict[str, Any]] | None:

@@ -1018,7 +1018,7 @@ def service_fields(row, tab, http):
     assignee = row["assignee_id"]
     if tab == "queue":
         return dict(cells=[row["subject"], "web", "客戶 …" + row["customer_id"][-6:], "billing", "normal",
-                           row["resolution_due_at"], "承辦 …" + assignee[-6:] if assignee else "未指派", "待受理"])
+                           taipei_time(row["resolution_due_at"]), "承辦 …" + assignee[-6:] if assignee else "未指派", "待受理"])
     version = f'案件版本 v{row["version"]}'
     contract = row["linked_contract_id"]
     if tab == "work":
@@ -1031,12 +1031,12 @@ def service_fields(row, tab, http):
     responses = ["尚無回覆流程紀錄。"]
     if contract:
         note, = http["interactions"]["body"]["items"]
-        notes = [f'web · internal · {note["occurred_at"]}', "內部筆記：核對合成契約期間"]
+        notes = [f'web · internal · {taipei_time(note["occurred_at"])}', "內部筆記：核對合成契約期間"]
     else:
         draft, approval, dispatch = http["responses"]["body"]["items"]
-        responses = [draft["occurred_at"] + " · 回覆草稿", "狀態：drafted",
-                     approval["occurred_at"] + " · 草稿核定", "approve · human_reviewed",
-                     dispatch["occurred_at"] + " · email 回覆", "送達狀態：accepted"]
+        responses = [taipei_time(draft["occurred_at"]) + " · 回覆草稿", "狀態：drafted",
+                     taipei_time(approval["occurred_at"]) + " · 草稿核定", "approve · human_reviewed",
+                     taipei_time(dispatch["occurred_at"]) + " · email 回覆", "送達狀態：accepted"]
     return dict(header=[row["subject"], f'{row["id"]} · {row["state"]} · normal'], version=version,
                 refs=["契約：" + (contract or "（未揭露或未連結）"), "研究引用：（未揭露或未連結）",
                       "退款：（尚未由 M14 確認）"], notes=notes, responses=responses,

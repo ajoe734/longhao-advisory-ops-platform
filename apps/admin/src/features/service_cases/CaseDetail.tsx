@@ -299,7 +299,7 @@ export function CaseDetail({
       <ol className="m13-timeline">
         {model.interactions.items.map(interaction => (
           <li key={interaction.id} data-direction={"direction" in interaction ? interaction.direction : "customer-visible"}>
-            <span role="status">{interaction.channel} · {"direction" in interaction ? interaction.direction : "客戶可見"} · {interaction.occurred_at}</span>
+            <span role="status">{interaction.channel} · {"direction" in interaction ? interaction.direction : "客戶可見"} · {taipeiTime(interaction.occurred_at)}</span>
             <p>{"direction" in interaction && interaction.direction === "internal" ? `內部筆記：${interaction.summary}` : interaction.summary}</p>
           </li>
         ))}
@@ -326,7 +326,7 @@ function TimelinePager<T>({ label, page, pageNumber, onNextPage, onPreviousPage 
   onPreviousPage: (() => void) | null;
 }) {
   return <nav aria-label={`${label}分頁`}>
-    <p role="status">第 {pageNumber} 頁；資料快照：{page.as_of}{page.total_estimate != null ? `；共 ${page.total_estimate} 筆` : ""}</p>
+    <p role="status">第 {pageNumber} 頁；資料快照：{taipeiTime(page.as_of)}{page.total_estimate != null ? `；共 ${page.total_estimate} 筆` : ""}</p>
     <button disabled={!onPreviousPage} onClick={() => onPreviousPage?.()}>上一頁</button>
     <button disabled={!page.next_cursor} onClick={() => page.next_cursor && onNextPage(page.next_cursor, page.as_of)}>下一頁</button>
   </nav>;
@@ -334,10 +334,10 @@ function TimelinePager<T>({ label, page, pageNumber, onNextPage, onPreviousPage 
 
 function ResponseTimelineEntry({ entry }: { entry: CaseResponseTimelineItem }) {
   if ("record_type" in entry) {
-    if (entry.record_type === "draft" && entry.draft) return <li><span role="status">{entry.occurred_at} · 回覆草稿</span><p>狀態：{entry.draft.state}</p></li>;
-    if (entry.record_type === "approval" && entry.approval) return <li><span role="status">{entry.occurred_at} · 草稿核定</span><p>{entry.approval.decision} · {entry.approval.approval_mode}</p></li>;
-    if (entry.response) return <li><span role="status">{entry.occurred_at} · {entry.response.channel} 回覆</span><p>送達狀態：{entry.response.state}{entry.response.sent_at ? `；已送出 ${entry.response.sent_at}` : ""}{entry.response.delivered_at ? `；已送達 ${entry.response.delivered_at}` : ""}</p></li>;
-    return <li><span role="status">{entry.occurred_at} · 回覆流程紀錄</span></li>;
+    if (entry.record_type === "draft" && entry.draft) return <li><span role="status">{taipeiTime(entry.occurred_at)} · 回覆草稿</span><p>狀態：{entry.draft.state}</p></li>;
+    if (entry.record_type === "approval" && entry.approval) return <li><span role="status">{taipeiTime(entry.occurred_at)} · 草稿核定</span><p>{entry.approval.decision} · {entry.approval.approval_mode}</p></li>;
+    if (entry.response) return <li><span role="status">{taipeiTime(entry.occurred_at)} · {entry.response.channel} 回覆</span><p>送達狀態：{entry.response.state}{entry.response.sent_at ? `；已送出 ${taipeiTime(entry.response.sent_at)}` : ""}{entry.response.delivered_at ? `；已送達 ${taipeiTime(entry.response.delivered_at)}` : ""}</p></li>;
+    return <li><span role="status">{taipeiTime(entry.occurred_at)} · 回覆流程紀錄</span></li>;
   }
-  return <li><span role="status">{entry.occurred_at} · {entry.channel} 回覆 {entry.state}</span><p>{entry.text}</p></li>;
+  return <li><span role="status">{taipeiTime(entry.occurred_at)} · {entry.channel} 回覆 {entry.state}</span><p>{entry.text}</p></li>;
 }

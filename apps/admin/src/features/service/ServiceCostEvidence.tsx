@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { taipeiTime } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { M13ApiError } from "../service_cases/api";
 import type { ServiceCostGap, ServiceCostItem, ServiceCosts } from "../service_cases/types";
@@ -94,9 +95,9 @@ function CostItem({ item }: { item: ServiceCostItem }) {
     <strong>履約原件 {item.fulfillment_id}・版本 {item.version}</strong>
     <p>{item.contract_service_id ? `契約 ${item.contract_id}・服務列 ${item.contract_service_id}・權益 ${item.entitlement_id}`
       : `行政客服投入・契約 ${item.contract_id ?? "未連結"}・不使用契約服務次數`}</p>
-    <p>執行人 {item.performed_by}・{item.minutes_spent} 分鐘・履約 {item.occurred_at}・登錄 {item.recorded_at}</p>
+    <p>執行人 {item.performed_by}・{item.minutes_spent} 分鐘・履約 {taipeiTime(item.occurred_at)}・登錄 {taipeiTime(item.recorded_at)}</p>
     {rate ? <p>每分鐘費率 {rate.per_minute}・來源 {rate.source_id}・版本 {rate.version}・
-      有效期間 {rate.valid_from} 至 {rate.valid_until}（不含）</p> : <p>核定費率未知</p>}
+      有效期間 {taipeiTime(rate.valid_from)} 至 {taipeiTime(rate.valid_until)}（不含）</p> : <p>核定費率未知</p>}
     <p>本案人工費 {item.labor ?? "未知"}</p>
     {item.allocations.length > 0 && <ul>{item.allocations.map(row => <li key={row.activity_id}>
       <p>活動 {row.activity_id}・費用來源 {row.source_id}・版本 {row.version}</p>

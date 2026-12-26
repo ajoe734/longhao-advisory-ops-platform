@@ -23,6 +23,7 @@ import pytest
 from longhao_platform.synthetic_seed import (
     SERVICE_CODE, TAX_CODE, TAX_MAPPING_VERSION, _consent, iso, onboard_customer, publish_research, seed_configuration,
 )
+from modules.contracts_entitlements.domain import wire_time
 from modules.service_cases.fulfillment import INVESTMENT, QualifiedHandler
 from modules.service_cases.http import M13Controller
 from modules.service_cases.ports import ActivityCost, AllocationWeight, FinanceCosts, LaborRate
@@ -695,16 +696,29 @@ def test_d_e02_conflicted_handler_is_replaced_and_cannot_decide(scenario):  # no
     assert not s.world.failures
 
 
+def termination_request(s, profile):
+    """The customer's own notice, naming this contract, the times, the reason and the refund review it asks for."""
+    at = wire_time(s.now)
+    terms = {"requested_at": at, "effective_at": at, "reason_code": "complaint_termination", "refund_evaluation_required": True}
+    notice = s.asset(
+        f"synthetic termination {uuid4()}", customer_id=profile["customer_id"], classification="customer_confidential",
+        content=json.dumps({"purpose": "contract_termination", "contract_id": profile["contract_id"], **terms},
+                           ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return {**terms, "customer_request_evidence_id": notice.asset_id}
+
+
 def test_d_e03_termination_takes_effect_while_the_refund_is_still_unknown(scenario):  # noqa: F811
     s, profile = scenario
     opened = complain(s, profile, payment_id=profile["payment_id"])
     case_id, route = opened["id"], f"/service-cases/{opened['id']}/resolution"
     contract_path, rights_path = f"/contracts/{profile['contract_id']}", f"/customers/{profile['customer_id']}/entitlements"
     handoff(s, case_id, detail(s, case_id).etag, "compliance", s.asset("合成申訴證據").asset_id, target=s.actor(REVIEWER))
-    ended = s.call("contract-operator", "POST", contract_path + "/termination", {
-        "requested_at": iso(s.now), "effective_at": iso(s.now), "reason_code": "complaint_termination",
-        "customer_request_evidence_id": s.asset("合成終止聲明").asset_id, "refund_evaluation_required": True,
-    }, etag=s.call("contract-operator", "GET", contract_path).etag).body
+    unknown = {**termination_request(s, profile), "customer_request_evidence_id": str(uuid4())}
+    unmoved(s, "contract-operator", "POST", contract_path + "/termination", unknown,
+            s.call("contract-operator", "GET", contract_path).etag, 422, "evidence_not_found")
+    assert s.call("contract-operator", "GET", contract_path).body["state"] == "effective"
+    ended = s.call("contract-operator", "POST", contract_path + "/termination", termination_request(s, profile),
+                   etag=s.call("contract-operator", "GET", contract_path).etag).body
     refund_id, submissions = refund_in_doubt(s, profile, case_id)
 
     def axes():

@@ -30457,7 +30457,7 @@ components:
           items:
             $ref: '#/components/schemas/RelatedCase'
           minItems: 0
-          maxItems: 20
+          maxItems: 500
         work_sessions:
           anyOf:
           - type: array

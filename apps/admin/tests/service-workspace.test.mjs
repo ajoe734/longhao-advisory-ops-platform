@@ -31,6 +31,7 @@ const id = n => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const [CASE, CUSTOMER, CONTRACT, ADVISER, PUBLICATION, OLDER, ACTIVITY] = [1, 2, 3, 4, 5, 6, 7].map(id);
 const AT = "2026-12-22T02:00:00.000000Z";
 const SLOT = "2026-12-24T02:00:00.000000Z";
+const RAW_TIME = /\d{4}-\d\d-\d\dT\d/;
 const AGENT = { key: "service-agent", label: "客服", roles: ["service_agent"] };
 const page = (items, extra = {}) => ({ items, next_cursor: null, as_of: AT, total_estimate: items.length, ...extra });
 
@@ -78,6 +79,7 @@ function server(routes) {
   };
   return { fetcher, posts };
 }
+const taipei = at => new Intl.DateTimeFormat("zh-TW", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Taipei" }).format(new Date(at)) + "（臺北）";
 const problem = (status, code) => Response.json({ status, code, detail: "synthetic detail", correlation_id: "trace-1", retryable: false }, { status });
 
 async function mount(t, element) {
@@ -313,6 +315,27 @@ test("S14.2 a case whose history did not load cannot be worked on from memory", 
   assert.ok(button(other, "重新整理"));
 });
 
+test("S14.2 the queue and the case history give every time in Taipei time", async t => {
+  const list = await mount(t, queue(server({ get: { "/service-cases": page([serviceCase()]) } }).fetcher));
+  assert.ok(list.querySelector("table").textContent.includes(taipei(AT)));
+  assert.doesNotMatch(list.textContent, RAW_TIME);
+
+  const base = `/service-cases/${CASE}`;
+  const step = (record_type, value) => ({ id: id(40), record_type, occurred_at: AT, channel: null, draft: null, approval: null, response: null, [record_type]: value });
+  const host = await mount(t, caseScreen(serviceCase(), { get: {
+    [`${base}/interactions`]: page([{ id: id(41), channel: "web", direction: "internal", occurred_at: AT, summary: "核對帳單" }]),
+    [`${base}/responses`]: page([
+      step("draft", { state: "drafted", allowed_actions: [] }), step("approval", { decision: "approve", approval_mode: "human_reviewed" }),
+      step("response", { channel: "email", state: "delivered", sent_at: AT, delivered_at: SLOT }),
+    ]),
+  } }).element);
+  await click(host, "案件歷程");
+  const text = host.textContent;
+  for (const line of [`web · internal · ${taipei(AT)}`, `${taipei(AT)} · 回覆草稿`, `${taipei(AT)} · 草稿核定`, `${taipei(AT)} · email 回覆`,
+    `已送出 ${taipei(AT)}；已送達 ${taipei(SLOT)}`, `資料快照：${taipei(AT)}`]) assert.ok(text.includes(line), line);
+  assert.doesNotMatch(text, RAW_TIME);
+});
+
 test("S14.2 losing the connection while reading explains itself and keeps what was typed", async t => {
   let down = false;
   const ui = caseScreen(serviceCase(), { get: { [`/service-cases/${CASE}/interactions`]: () => {
@@ -486,6 +509,8 @@ test("S14.3 an unsettled activity is shown as an estimate, never as the actual c
   assert.match(text, /暫估成本 1160 TWD（費用未結，非實際成本）/);
   assert.match(text, /預算 900・含人工暫估 1160・\s*實際 未結/);
   assert.doesNotMatch(text, /實際成本 /);
+  assert.ok(text.includes(`履約 ${taipei(AT)}・登錄 ${taipei(AT)}`));
+  assert.doesNotMatch(text, RAW_TIME);
 });
 
 // ---- UC-14-E ----
