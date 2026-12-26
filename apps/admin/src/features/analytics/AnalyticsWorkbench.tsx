@@ -700,8 +700,48 @@ function layoutSettled(period: PeriodResult) {
     (!period.column?.data.can_view_economics || period.economicsResult.kind !== "loading");
 }
 
-function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort }: {
+type ServerFilters = { source?: string; service?: string; rule_version?: string };
+
+function AnalyticsServerFilter({ query, onApply }: {
+  query: Filters; onApply: (next: ServerFilters) => void;
+}) {
+  const [source, setSource] = useState(query.source ?? "");
+  const [service, setService] = useState(query.service ?? "");
+  const [ruleVersion, setRuleVersion] = useState(query.rule_version ?? "");
+  const hasAny = Boolean(
+    source.trim() || service.trim() || ruleVersion.trim() ||
+    query.source || query.service || query.rule_version,
+  );
+  function apply() {
+    onApply({ source, service, rule_version: ruleVersion });
+  }
+  function clear() {
+    setSource("");
+    setService("");
+    setRuleVersion("");
+    onApply({});
+  }
+  function submitOnEnter(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      apply();
+    }
+  }
+  return <div className="analytics-controls" role="group" aria-label="來源與服務鏈查詢條件">
+    <label>查詢來源<input type="text" name="source_filter" placeholder="例如 S01" value={source}
+      onChange={event => setSource(event.target.value)} onKeyDown={submitOnEnter} /></label>
+    <label>服務鏈<input type="text" name="service_filter" placeholder="例如 standard_advisory" value={service}
+      onChange={event => setService(event.target.value)} onKeyDown={submitOnEnter} /></label>
+    <label>規則版本<input type="text" name="rule_version_filter" placeholder="例如 S01@1.1" value={ruleVersion}
+      onChange={event => setRuleVersion(event.target.value)} onKeyDown={submitOnEnter} /></label>
+    <button type="button" onClick={apply}>套用來源篩選</button>
+    <button type="button" disabled={!hasAny} onClick={clear}>清除來源篩選</button>
+  </div>;
+}
+
+function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, onApplyServerFilters }: {
   improvementPort?: ImprovementPort; dataGapPort?: DataGapPort; saved: View; fetcher: typeof fetch; query: Query; reload: () => void;
+  onApplyServerFilters: (next: ServerFilters) => void;
 }) {
   const [filter, setFilter] = useState(saved.filter);
   const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
@@ -738,10 +778,12 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort }
       setFilter(allCohorts);
     }
   }, [analysis.result, baseline.result, current, filter, query, saved, view]);
+  const serverFilters = <AnalyticsServerFilter query={query.analysis} onApply={onApplyServerFilters} />;
   const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} dataGapPort={dataGapPort} />;
   if (!current) return <>
     {gaps}
     {query.baseline && analysis.result.kind === "error" && <p>不可比 · 分析期間無法取得資料。</p>}
+    {analysis.result.kind === "error" && !analysis.result.forbidden && serverFilters}
     <Status result={analysis.result} onRetry={reload} />
   </>;
   return <>
@@ -752,6 +794,7 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort }
       <Status result={baseline.result} onRetry={reload} />
     </>}
     {previous && <PeriodHeading data={previous.data} label="基準期間" />}
+    {serverFilters}
     <AnalyticsCohortFilter view={view} filter={filter} onChange={next => {
       saved.filter = next;
       setFilter(next);
@@ -808,9 +851,30 @@ export function AnalyticsWorkbench({ fetcher, improvementPort, dataGapPort }: {
     saved.returnTo = undefined;
     setGeneration(n => n + 1);
   }
+  function applyServerFilters(next: ServerFilters) {
+    const clean = {
+      ...(next.source?.trim() ? { source: next.source.trim() } : {}),
+      ...(next.service?.trim() ? { service: next.service.trim() } : {}),
+      ...(next.rule_version?.trim() ? { rule_version: next.rule_version.trim() } : {}),
+    };
+    const { source: _as, service: _av, rule_version: _ar, ...analysisBase } = saved.query.analysis;
+    const baseline = saved.query.baseline
+      ? (() => {
+          const { source: _bs, service: _bv, rule_version: _br, ...base } = saved.query.baseline;
+          return { ...base, ...clean };
+        })()
+      : undefined;
+    saved.query = { analysis: { ...analysisBase, ...clean }, baseline };
+    reload();
+  }
   function submit(event: FormEvent) {
     event.preventDefault();
-    const baseline = comparing ? { mode: draft.mode, period_start: baseStart, period_end: baseEnd } : undefined;
+    const dimensionFilters = {
+      ...(draft.source ? { source: draft.source } : {}),
+      ...(draft.service ? { service: draft.service } : {}),
+      ...(draft.rule_version ? { rule_version: draft.rule_version } : {}),
+    };
+    const baseline = comparing ? { mode: draft.mode, period_start: baseStart, period_end: baseEnd, ...dimensionFilters } : undefined;
     if (!validRange(draft) || (baseline && !validRange(baseline))) {
       setError((validRange(draft) ? "基準" : "分析") + "期間請填完整日期，迄日須晚於起日，最長 366 天。");
       return;
@@ -835,18 +899,12 @@ export function AnalyticsWorkbench({ fetcher, improvementPort, dataGapPort }: {
         onChange={event => edit({ baseStart: event.target.value })} /></label>
       <label>基準迄日（不含）<input type="date" value={baseEnd} required={comparing} aria-describedby="analytics-range"
         onChange={event => edit({ baseEnd: event.target.value })} /></label>
-      <label>來源代碼<input type="text" name="source_filter" placeholder="例如 S01" value={draft.source ?? ""}
-        onChange={event => edit({ analysis: { ...draft, source: event.target.value || undefined } })} /></label>
-      <label>服務鏈<input type="text" name="service_filter" placeholder="例如 standard_advisory" value={draft.service ?? ""}
-        onChange={event => edit({ analysis: { ...draft, service: event.target.value || undefined } })} /></label>
-      <label>規則版本<input type="text" name="rule_version_filter" placeholder="例如 S01@1.1" value={draft.rule_version ?? ""}
-        onChange={event => edit({ analysis: { ...draft, rule_version: event.target.value || undefined } })} /></label>
       <button type="submit">{comparing ? "比較同口徑群組" : "套用"}</button>
       {comparing && <button type="button" onClick={() => edit({ baseStart: "", baseEnd: "" })}>清除基準</button>}
     </form>
     <p id="analytics-range" role={error ? "alert" : undefined}>
       {error || "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。"}
     </p>
-    {!edits && <Results improvementPort={improvementPort} dataGapPort={dataGapPort} saved={saved} key={generation} query={saved.query} fetcher={fetcher} reload={reload} />}
+    {!edits && <Results improvementPort={improvementPort} dataGapPort={dataGapPort} saved={saved} key={generation} query={saved.query} fetcher={fetcher} reload={reload} onApplyServerFilters={applyServerFilters} />}
   </section>;
 }

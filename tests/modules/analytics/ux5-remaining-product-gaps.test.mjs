@@ -135,8 +135,12 @@ test("S21.4 renders extended filters, outcomes, context, cost split, customer_re
   setValue(window, window.document.querySelector('input[name="source_filter"]'), "S01");
   setValue(window, window.document.querySelector('input[name="service_filter"]'), "standard_advisory");
   setValue(window, window.document.querySelector('input[name="rule_version_filter"]'), "S01@1.1");
-  [...window.document.querySelectorAll("button")].find(b => b.textContent === "套用").click();
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "套用來源篩選").click();
   await waitFor(() => seenUrls.some(u => u.includes("source=S01") && u.includes("service=standard_advisory") && u.includes("rule_version=S01%401.1")), window.document, "filter query");
+  const beforeClear = seenUrls.length;
+  await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "清除來源篩選" && !b.disabled), window.document, "clear enabled");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "清除來源篩選").click();
+  await waitFor(() => seenUrls.slice(beforeClear).some(u => u.includes("/analytics/metrics?") && !u.includes("source=") && !u.includes("service=") && !u.includes("rule_version=")), window.document, "cleared query");
 });
 
 test("S21.4 data-gap dispatch supports unknown recovery with identical idempotency key", async t => {
@@ -252,4 +256,40 @@ test("S21.4 negative permission 403 clears prior analytics content", async t => 
   window.mount(deniedFetcher);
   await waitFor(() => window.document.body.textContent.includes("目前身分無權查看此資料。"), window.document, "403 alert");
   assert.ok(!window.document.body.textContent.includes("規則整體成功率"));
+  for (const name of ["source_filter", "service_filter", "rule_version_filter"]) {
+    assert.equal(window.document.querySelector(`input[name="${name}"]`), null);
+  }
+  for (const label of ["查詢來源", "服務鏈", "規則版本", "套用來源篩選"]) {
+    assert.ok(!window.document.body.textContent.includes(label), `unexpected leak on 403: ${label}`);
+  }
+});
+
+test("S21.4 non-403 error retains server filters so user can clear invalid filter and recover", async t => {
+  const window = setupDom(t);
+  const seenUrls = [];
+  const fetcher = async url => {
+    const href = String(url);
+    seenUrls.push(href);
+    if (href.includes("source=BAD")) {
+      return Response.json({ detail: "不支援的來源代碼篩選。" }, { status: 400 });
+    }
+    return Response.json({
+      period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: false,
+      metrics: [{
+        id: "rule_conversion_rate", title: "規則整體成功率", source: "M10", formula: "f", denominator_label: "d",
+        unit: "ratio", state: "unavailable", value: null, numerator: null, denominator: null,
+        observations: 0, pending: 0, gaps: [], source_version: "m10-source-generation-v1", can_drill: true, groups: [],
+      }],
+    });
+  };
+  window.mount(fetcher);
+  await waitFor(() => window.document.querySelector('input[name="source_filter"]'), window.document, "filter input");
+  setValue(window, window.document.querySelector('input[name="source_filter"]'), "BAD");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "套用來源篩選").click();
+  await waitFor(() => window.document.body.textContent.includes("不支援的來源代碼篩選。"), window.document, "400 alert");
+  assert.ok(window.document.querySelector('input[name="source_filter"]'));
+  const beforeClear = seenUrls.length;
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "清除來源篩選").click();
+  await waitFor(() => window.document.body.textContent.includes("規則整體成功率"), window.document, "recovered");
+  assert.ok(seenUrls.slice(beforeClear).some(u => u.includes("/analytics/metrics?") && !u.includes("source=")));
 });

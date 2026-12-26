@@ -61,6 +61,23 @@
 | 共享契約提案驗證（非已發布） | 新增 → exit 0 | `git apply --check database/proposals/ux-v5/analytics/remaining-contracts.patch` → OK；暫存副本 `build_contracts.py`（285 ops, 539 schemas, 74 events）+ `validate_contracts.py` → exit 0 | 僅暫存副本驗證，不代表共享契約已整合 |
 | 既有文件／契約／parity／空白檢查 | 通過 | `validate_docs.py`（exit 0）、`validate_contracts.py`（exit 0，281 ops）、`check_contract_generator_parity.py`（exit 0）、`git diff --check`（exit 0） | `check_public_repository.py` 僅回報工作樹既有未追蹤 symlink `apps/admin/node_modules`（未改未 stage）；本卡 20 檔確認無 symlink |
 
+### 3.1 PR #632（`a7ff628c`）CI 退修紀錄
+
+CI run `52005769012` 在 `a7ff628c` 出現兩項可於本卡 `write_scopes` 內根治的失敗（不改 `tests/e2e/ux5_uat/revenue.mjs`、`receipt.py`，不與 PR #589 衝突）：
+
+1. **S15.2 `deniedText` 不符**（`ux5-uat` job `160796267138`：`tests/e2e/ux5_uat/test_revenue.py` 91 errors；`ux5-browser-evidence (ubuntu-latest, chrome, diagnostics)` job `160796267176`：1280/1440/1600 寬度 6 處差異）。
+   - 根因：`AnalyticsWorkbench.tsx` 原先將「來源代碼／服務鏈／規則版本」三個輸入框直接放在頂端無條件渲染的 `<form className="analytics-controls">` 內，導致 `sales` 收到 HTTP 403（`ANALYTICS_ACCESS_DENIED`）時仍洩漏篩選標籤，違反 `design/component-contracts.md` 權限邊界並與 `AnalyticsCohortFilter.tsx` 的「來源代碼」標籤重複。
+   - 修正：頂端 `<form className="analytics-controls">` 恢復原有 5 個控制項並於 `submit` 比較模式保留維度條件；新增 `AnalyticsServerFilter`（`<div role="group">` 非 `<form>`、無 `role="note"`，標籤為「查詢來源／服務鏈／規則版本」，支援 Enter、`套用來源篩選`、`清除來源篩選`）並僅於 `Results` 已取得授權回應或非 403 錯誤恢復時顯示（loading 與 401/403 隱藏）。同步於 `ux5-remaining-product-gaps.test.mjs` 更新套用／清除斷言、補上 403 不洩漏檢查，以及新增 400 錯誤保留篩選並可清除恢復案例。
+2. **空白檢查失敗**（`contracts-and-documentation` 的 `Check tracked whitespace`：`git show --format= --check HEAD`）。
+   - 根因：`database/proposals/ux-v5/analytics/remaining-contracts.patch` 第 126、136 行（`apps/api/src/longhao_platform/http.py` hunk 空白上下文行）含單一尾端空格（`b' \n'`）。
+   - 修正：移除該兩行多餘空格為空行 `""`，保留完整 patch 語意與對 `origin/dev`（`11b71a98`）的乾淨套用。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版（`a7ff628c`）→ 修正版結果 | 命令、退出碼與證據 | 未驗項／限制 |
+| --- | --- | --- | --- | --- |
+| S15.2 `deniedText`（job `160796267138`、`160796267176`） | `AnalyticsWorkbench.tsx:AnalyticsServerFilter/Results/AnalyticsWorkbench`、`ux5-remaining-product-gaps.test.mjs` | `test_revenue.py -k test_mounted_app_and_receipt` exit 1（`deniedText` 含「來源代碼服務鏈規則版本」）→ 全檔 **92 passed, 0 failed, 0 errors, 0 skipped** | `PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: $PY -B -m pytest -p no:cacheprovider -q --tb=short tests/e2e/ux5_uat/test_revenue.py`（exit 0，49.45s）；`test_analytics.py`（exit 0，**54 passed, 0 failed, 0 skipped**，46.33s） | 合成 HTTP 與 jsdom；真機 Chrome／Edge 1280/1440/1600 待 push 後 hosted CI 重跑 |
+| `remaining-contracts.patch` 尾端空白 | `database/proposals/ux-v5/analytics/remaining-contracts.patch:126,136` | `git show --format= --check HEAD` exit 2 → 工作樹 `git diff --check` exit 0 且 commit 後 `git show --format= --check HEAD` exit 0（`git apply --check` 對本分支與 `origin/dev` `11b71a98` 均 exit 0） | `validate_docs.py`（exit 0，281 ops）、`validate_contracts.py`（exit 0，281 ops / 529 schemas / 74 events） | 提案仍為 local proposal，非已發布契約 |
+| 受影響前端與 analytics Python 回歸 | `AnalyticsWorkbench.tsx`、`ux5-remaining-product-gaps.test.mjs` | 通過（無退步） | `tsc --noEmit && npm run build`（exit 0，3.33s）；6 支 DOM 測試（`remaining-product-gaps`、`query-draft`、`cohort-filter`、`navigation-context`、`period-comparison`、`improvement-http-port`）**111 passed, 0 failed, 0 skipped**（56.34s）；`test_ux5_analytics_subflow_behavior.py` + `test_ux5_remaining_product_gaps.py` **31 passed, 13 xfailed, 0 failed, 0 skipped**（498.22s） | 記憶體與合成 ports；母卡 `UX5-KPI` 保留上游、共享整合、PG、Windows Edge 與 `required_acceptance` |
+
 ## 4. 未驗項目與母卡 `UX5-KPI` 接回邊界
 
 本子卡完成所有可離線實作與契約提案，**不代表母卡 `UX5-KPI` 驗收通過**。母卡仍保留：

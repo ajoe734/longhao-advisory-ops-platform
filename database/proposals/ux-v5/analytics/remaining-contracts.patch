@@ -123,7 +123,7 @@ index 196a210..33a73c4 100644
 +++ b/apps/api/src/longhao_platform/http.py
 @@ -160,7 +160,12 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
          }
- 
+
      world = existing_world(runtime)
 -    analytics = AnalyticsService(ModuleFacts(lambda: existing_world(runtime), runtime.store), MockFacts(world.tenant_id if world else None))
 +    from modules.analytics.domain import UX5_EXTENDED_POLICY
@@ -133,7 +133,7 @@ index 196a210..33a73c4 100644
 +        policy=UX5_EXTENDED_POLICY,
 +    )
      app.include_router(analytics_router(analytics, current_principal), prefix="/api/v1")
- 
+
      @app.get("/api/v1/work-items", tags=["shared-workspace"])
 diff --git a/config/rbac-matrix.csv b/config/rbac-matrix.csv
 index f6e880e..599bbcd 100644
