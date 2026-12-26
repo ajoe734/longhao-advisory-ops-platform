@@ -313,3 +313,18 @@ test("no request ever uses a write method across every scenario exercised above"
   assert.ok(allCalls.length > 0);
   for (const call of allCalls) assert.equal(call.method, "GET");
 });
+
+test("S13.2 saves only the decision and version after an authorized read", async t => {
+  const ui = await mount(t, async () => jsonResponse(authorizedBody(), { etag: '"' + REV_1 + '"' }));
+  const calls = [];
+  await ui.update({save: load("host").createAssessmentSave(async (url, init) => {
+    calls.push({url, init});
+    return Response.json({ choice: "proposal", version: 1 });
+  }, 0)});
+  await act(async () => ui.node.querySelectorAll("input")[2].click());
+  await act(async () => ui.button().click());
+  assert.match(ui.text(), /已保存內部試算/);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { version: "0", choice: "proposal" });
+  assert.equal(calls[0].init.headers["If-Match"], '"' + REV_1 + '"');
+  assert.equal(calls.length, 1);
+});

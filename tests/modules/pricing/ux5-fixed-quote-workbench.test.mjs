@@ -851,3 +851,51 @@ test("latest version cannot regress to re-enable a stale grant, even after a his
   assert.match(ui.text(), /重新檢視/);
   assert.equal(ui.posts().length, 0);
 });
+
+test("S13.3 sends only the pinned digest after customer preview and never resends", async t => {
+  const sender = { ...checker, allowed_actions: ["preview_quote", "send_quote"],
+    work: { operation: "send_quote", document: terms, digest: head.digest } };
+  const ui = await mount(t, sender, Response.json(terms), written("delivery_requested"));
+  await ui.render(sender, { onLocateOriginal() {} });
+  assert.ok(!ui.button("送出此版報價"));
+  await ui.click("預覽對客報價");
+  await ui.click("送出此版報價");
+  assert.deepEqual(ui.paths(), ["GET " + url + "/preview", "POST " + url + "/send"]);
+  assert.deepEqual(ui.posts()[0].body, { digest: head.digest });
+  assert.match(ui.text(), /待核對原回執/);
+  assert.ok(!ui.button("送出此版報價"));
+});
+
+test("S13.3 keeps the decision, reason and old consent separate", async t => {
+  const ui = await mount(t, checker, internal({ review: "approve", reason: "核定說明", status: "rejected",
+    customer_reason: "暫無需求", receipts: ["rejected"], changes: ["amount"],
+    clarifications: [{ version: 2, evidence_id: "original-2" }] }));
+  await ui.click("讀取最新報價");
+  for (const label of ["暫無需求", "核定說明", "original-2", "不可移用", "amount"]) assert.ok(ui.text().includes(label));
+  assert.equal(ui.posts().length, 0);
+});
+
+test("S13.1 synthetic 1440×900 DOM requires current version and stops after conflict", async t => {
+  Object.assign(window, { innerWidth: 1440, innerHeight: 900 });
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const calls = [];
+  const fetcher = async (path, init) => {
+    calls.push({path, init});
+    if (init.method === "POST") return problem(412, "STALE_AGGREGATE_VERSION");
+    return Response.json({ plan_id: id, number: 1, version: 2, status: "effective", history: [],
+      terms: { name: "合成服務", amount: "1200", currency: "TWD", capacity_limit: 4, capacity_unit: "戶" } },
+      { headers: { ETag: '"2"' } });
+  };
+  const source = { id, scope: "test", version: 2, operation: "suspend_service_plan", reference: "stop-1", summary: "超載" };
+  await act(async () => root.render(createElement(compiled.ServicePlanWorkbench, { source, fetcher })));
+  assert.equal(main.querySelectorAll("button").length, 1);
+  await act(async () => main.querySelector("button").click());
+  assert.match(main.textContent, /4 戶/);
+  await act(async () => main.querySelectorAll("button")[1].click());
+  assert.match(main.textContent, /版本或條件已變更/);
+  assert.equal(main.querySelectorAll("button").length, 1);
+  assert.equal(calls[1].init.headers["If-Match"], '"2"');
+  assert.deepEqual(JSON.parse(calls[1].init.body), {evidence_id:"stop-1"});
+});
