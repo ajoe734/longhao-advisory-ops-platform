@@ -282,7 +282,7 @@ async function createAndSimulateCrmRule(ctx, source, effectiveFromLocal, expecte
   const draftBody = await draftRes.json();
   ctx.check(`draft_v${expectedNumber}_number`, draftBody.number === expectedNumber, expectedNumber, draftBody.number);
 
-  const ruleRow = ctx.page.locator(".m10-table-scroll tbody tr").filter({ hasText: `v${expectedNumber}` }).first();
+  const ruleRow = ctx.page.locator(".m10-table-scroll tbody tr").filter({ has: ctx.page.locator("td", { hasText: new RegExp(`^v${expectedNumber}$`) }) }).first();
   await ruleRow.waitFor();
   const [simRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/crm/sources/${source}/rules`, "POST")),
@@ -1296,7 +1296,7 @@ async function runUc12Return(ctx) {
 
   const sup2Res = await openCrmSource(ctx, "sales-supervisor-2", "/crm/worklists", "S01");
   ctx.check("sup2_s01_200", sup2Res.status() === 200, 200, sup2Res.status());
-  const sup2V2Row = ctx.page.locator(".m10-table-scroll tbody tr").filter({ hasText: "v2" }).first();
+  const sup2V2Row = ctx.page.locator(".m10-table-scroll tbody tr").filter({ has: ctx.page.locator("td", { hasText: /^v2$/ }) }).first();
   await sup2V2Row.waitFor();
   const [retRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01/rules", "POST")),
@@ -1307,7 +1307,7 @@ async function runUc12Return(ctx) {
   const retBody = await retRes.json();
 
   await sup2V2Row.filter({ hasText: "已退回" }).waitFor();
-  const v1Row = ctx.page.locator(".m10-table-scroll tbody tr").filter({ hasText: "v1" }).first();
+  const v1Row = ctx.page.locator(".m10-table-scroll tbody tr").filter({ has: ctx.page.locator("td", { hasText: /^v1$/ }) }).first();
   const v1Text = normalizeText(await v1Row.innerText());
   ctx.check("v1_remains_active_in_dom", v1Text.includes("生效中"), "生效中", v1Text);
 
@@ -1331,7 +1331,7 @@ async function runUc12Recovered(ctx) {
 
   const sup2Res = await openCrmSource(ctx, "sales-supervisor-2", "/crm/worklists", "S01");
   ctx.check("sup2_s01_200", sup2Res.status() === 200, 200, sup2Res.status());
-  const sup2V3Row = ctx.page.locator(".m10-table-scroll tbody tr").filter({ hasText: "v3" }).first();
+  const sup2V3Row = ctx.page.locator(".m10-table-scroll tbody tr").filter({ has: ctx.page.locator("td", { hasText: /^v3$/ }) }).first();
   await sup2V3Row.waitFor();
   const [appRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01/rules", "POST")),
