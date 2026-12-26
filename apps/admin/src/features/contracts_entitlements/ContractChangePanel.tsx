@@ -21,6 +21,21 @@ function noticeTime(value: string, original: boolean) {
   return fromTaipei(value);
 }
 
+function refundStatus(refund: RefundTimeline | null | undefined) {
+  if (refund === null) return "無退款案件";
+  if (!refund || (refund.id === null ? refund.state !== "review_pending" : typeof refund.id !== "string" || !refund.id)) return;
+  if (refund.state === "confirmed" || refund.state === "accounting_adjusted") {
+    if (!refund.confirmed_at || instantMicros(refund.confirmed_at) === null) return;
+    return "已確認退回 " + taipeiTime(refund.confirmed_at);
+  }
+  if (refund.confirmed_at !== null) return;
+  if (refund.state === "rejected") return "不予退款";
+  if (refund.state === "failed") return "退款失敗";
+  if (["review_pending", "approval_pending", "approved", "submitted", "reconciliation_required"].includes(refund.state)) {
+    return "退款待查，不影響終止日期";
+  }
+}
+
 /** Days between the current period and a requested start; negative means both periods would be charged. */
 export function periodDifference(currentEnd: string, requestedStart: string): number {
   return (Date.parse(requestedStart) - Date.parse(currentEnd)) / 86_400_000;
@@ -69,14 +84,14 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   const canRenew = isAllowed(contract.allowed_actions, "create_contract_amendment") && !!current && terms.length === 1;
   const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract");
   const scheduled = contract.termination_effective_at && contract.state !== "terminated";
+  const refundText = refundStatus(refund);
 
   return <section className="m02-panel" aria-label="契約變更、續期與終止影響">
     <p>作用對象：契約 {contract.id}（版本 {contract.version}）。只影響這一份契約。</p>
     {contract.state === "terminated" && <dl aria-label="終止與退款時間線">
       <dt>權益截止</dt><dd>{taipeiTime(contract.terminated_at)}・終止已生效</dd>
-      <dt>退款狀態</dt><dd>{refund === undefined ? "目前無法確認" : refund === null ? "無退款案件" : refund.state === "accounting_adjusted" || refund.state === "confirmed"
-        ? "已確認退回 " + taipeiTime(refund.confirmed_at) : "退款待查，不影響終止日期"}
-        {refund?.id && <>・原退款 <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a>（由財會處理，本頁不執行退款）</>}
+      <dt>退款狀態</dt><dd>{refundText ?? "目前無法確認"}
+        {refundText && refund?.id && <>・原退款 <a href={"#/finance/refunds/" + refund.id}>{refund.id}</a>（由財會處理，本頁不執行退款）</>}
         <button type="button" disabled={loadingRefund} onClick={onReloadRefund}>重新查詢退款</button></dd>
     </dl>}
     {scheduled && <p role="status">已登記終止，服務至 {taipeiTime(contract.termination_effective_at ?? null)}。退款另行追蹤，不改變終止日期。</p>}

@@ -586,7 +586,8 @@ function openContract(t, { value = {}, routes = {}, refund = null } = {}) {
     ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => Response.json({ next_cursor: null, as_of: at, items: [
       entitlement(uuid(31), contractId, "RESEARCH_ACCESS", row.state === "terminated" ? "revoked" : "active"),
       entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")] }),
-    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, refund }),
+    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, contract_state: row.state,
+      termination_effective_at: row.termination_effective_at, refund }),
     ...routes,
   });
 }
@@ -705,6 +706,7 @@ test("S04.3 termination refreshes the refund separately and can recheck the orig
     ["GET " + progressUrl]: () => {
       reads++;
       return Response.json({ ...progress, ...active, contract_state: ended ? "terminated" : "effective",
+        termination_effective_at: ended ? at : null,
         refund: ended ? { state: reads === 2 ? "review_pending" : "confirmed", id: uuid(30), confirmed_at: reads === 2 ? null : at } : null });
     },
   } });
@@ -755,7 +757,7 @@ test("S04.3 reload drops stale refund data while loading, on 503 and on missing 
   const ui = openContract(t, { value: { state: "terminated", terminated_at: at, allowed_actions: [] }, routes: {
     ["GET " + progressUrl]: () => {
       reads++;
-      const row = { ...progress, ...active, contract_state: "terminated" };
+      const row = { ...progress, ...active, contract_state: "terminated", termination_effective_at: at };
       if (reads === 1) return Response.json({ ...row, refund: { state: "review_pending", id: null, confirmed_at: null } });
       if (reads === 2) return new Promise(resolve => { finish = resolve; });
       if (reads === 3) return Response.json({ ...row, contract_id: uuid(35) });
@@ -884,7 +886,8 @@ test("S04.3 incomplete termination receipt triggers a read without releasing the
   const ui = openContract(t, { routes: {
     ["GET " + contractUrl]: row,
     ["POST " + contractUrl + "/termination"]: () => { ended = true; return row(); },
-    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, refund: ended
+    ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, contract_state: ended ? "terminated" : "effective",
+      termination_effective_at: ended ? at : null, refund: ended
       ? { state: "review_pending", id: null, confirmed_at: null } : null }),
   } });
   (await prepareChange(ui, "termination")).click();
@@ -969,4 +972,19 @@ test("S04.3 a stale progress response cannot clear the refund after termination"
   }
   await ui.waitFor("退款待查");
   assert.deepEqual(ui.posts, []);
+});
+
+test("S04.3 refund rejection and failure stay separate from pending and confirmed cash", async t => {
+  for (const [state, label] of [["rejected", "不予退款"], ["failed", "退款失敗"]]) {
+    const ui = openContract(t, {
+      value: { state: "terminated", terminated_at: at, termination_effective_at: at, allowed_actions: [] },
+      routes: { ["GET " + progressUrl]: () => Response.json({ ...progress, ...active, contract_state: "terminated",
+        termination_effective_at: at, refund: { state, id: uuid(30), confirmed_at: null } }) },
+    });
+    await ui.waitFor("原退款");
+    assert.ok(drawer(ui).includes(label), drawer(ui));
+    assert.match(drawer(ui), /終止已生效/);
+    assert.doesNotMatch(drawer(ui), /退款待查|已確認退回/);
+    assert.deepEqual(ui.posts, []);
+  }
 });

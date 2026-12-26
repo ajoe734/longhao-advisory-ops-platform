@@ -525,8 +525,12 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       const source = currentContract;
       try {
         const { value } = await subscriptionRequest<Progress>(fetcher, `/subscriptions/applications/${encodeURIComponent(source.application_id)}`);
-        if (value.application_id === source.application_id && value.contract_id === source.id &&
-            (value.refund === null || value.refund?.state)) return { source, value: value.refund };
+        if (value.application_id !== source.application_id || value.contract_id !== source.id) return { source };
+        // A lagging projection of the same application can still say refund=null
+        // until it has observed this particular termination.
+        if (source.state === "terminated" && (value.contract_state !== "terminated"
+          || !sameNoticeTime(value.termination_effective_at, source.terminated_at ?? ""))) return { source };
+        return { source, value: value.refund };
       } catch { /* The contract may already be terminated while finance is unavailable. */ }
       return { source };
     }, null, [fetcher, currentContract],
