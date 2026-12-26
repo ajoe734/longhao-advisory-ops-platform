@@ -1584,3 +1584,15 @@ JS
 重現使用 Python 3.12.3、pytest 9.2.0。§10.6 原命令把 `test_gap_f_e04_refusing` 改成 `test_gap_f_e04_` 兼容改名，並使用 `--tb=short`，退出 1，18 passed、5 failed、216 deselected。本卡分析 14、交付 3、會員 1 均通過。G16 另以 `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/matching/test_ux5_matching_subflow_behavior.py::test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again` 退出 1，1 failed。五個 422 均為 `termination_notice_mismatch`。保留 M02 service.py 的 `terminate_contract` 對租戶、本人及指定契約通知摘要的核對，及 `list_customer_entitlements` 經 domain.py 的 `Entitlement.for_read`、`Contract.termination_due` 於截止瞬間撤權。
 
 #613 先合併，本卡在後。已釋放 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 供 MATCH 取用 `9b87d1d0820ab9d6fd2b45591fdc9fd38fb15ea9` 的三項標記移除，與 M02 逐服務修正一併交付。接手未再修改該檔，blob 仍為 `55737aaea88b83d33263c21ade99c58cddc748d7`。G16 是另一個標記。
+
+### 11.28 同步後本卡回歸與未驗項
+
+測試啟動於 §11.27 的 `511b3f260355b1ea2767db5b31e6bdcef5849644`。後續 `e79ca05f` 與本節只補此驗收文件，產品及測試未變。Python 3.12.3、pytest 9.2.0、Node 22.23.5，環境與命令見 §11.23 G–J。
+
+| 檢查 | 結果與邊界 |
+| --- | --- |
+| G、H、另跑 `PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ux5_subscription` | 各退出 0，QA 48、M02 55、申辦 90 passed，無跳過。TestClient 有 httpx 棄用警告。合成供應商，不證明外部串接。跨卡六案另見 §11.27。 |
+| I | 建置退出 0，有 chunk 超過 500 kB 的警告。S04.1–S04.3 JSDOM 共 98 passed、0 failed、0 skipped，退出 0。未啟動 VM 預覽、瀏覽器或資料庫服務。 |
+| J | 各退出 0。文件 241 個驗收案例，281 操作、529 schemas、74 事件、513 正例、533 反例，產生器一致，合成環境載入成功。正式 SQL 14 檔 2819 句語法通過。接手未新增 migration 或修改契約。 |
+| operational_acceptance_sha | 待 #613、#619、#575 整合後同步，核對分支與 PR head，再交 Antigravity2 獨審，取得同版 CI 及合併驗收。 |
+| ux_v5_acceptance_report | 待同版 hosted Chrome 1440×900、1280×800、PG16 與合併版驗證。申辦持久化診斷仍需單驗。§8 差異表、外部回執、授權及制度核定限制沿用。 |
