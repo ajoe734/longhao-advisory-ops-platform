@@ -669,3 +669,77 @@ test("registered, ended and not yet started contracts are told apart", async t =
     service_period_start: end, service_period_end: "2100-01-20T01:02:03.123456Z", status: "locked" }] } });
   await renewed.waitFor("續約尚未開始：RESEARCH_ACCESS");
 });
+
+async function prepareChange(ui, kind) {
+  await until(() => drawer(ui).includes("MODEL_SIGNAL"), "loaded rights");
+  if (!ui.document.querySelector("dialog").open) ui.button("契約變更、續期與終止").click();
+  if (kind === "termination") {
+    ui.pick("單約終止");
+    await ui.waitFor("登記終止生效");
+    ui.type("客戶請求收到時間", "2026-12-20T10:00");
+    ui.type("契約核定終止生效時間", "2026-12-21T14:00");
+    ui.type("原因代碼", "customer_request");
+    ui.type("終止通知證據 ID", uuid(61));
+  } else {
+    ui.button("接續目前期間").click();
+  }
+  const label = kind === "termination" ? "登記終止生效" : "確認變更";
+  await until(() => !ui.button(label).disabled, "valid change");
+  return ui.button(label);
+}
+
+test("S04.3 termination refreshes the refund separately and can recheck the original payment", async t => {
+  let ended = false, reads = 0;
+  const row = () => Response.json(ended ? { ...contract, version: 3, state: "terminated", terminated_at: at,
+    termination_requested_at: "2026-12-20T02:00:00Z", termination_effective_at: at, allowed_actions: [] } : contract,
+    { headers: { ETag: ended ? '"3"' : '"2"' } });
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: row,
+    ["POST " + contractUrl + "/termination"]: () => { ended = true; return row(); },
+    ["GET " + progressUrl]: () => {
+      reads++;
+      return Response.json({ ...progress, ...active, contract_state: ended ? "terminated" : "effective",
+        refund: ended ? { state: reads === 2 ? "review_pending" : "confirmed", id: uuid(30), confirmed_at: reads === 2 ? null : at } : null });
+    },
+  } });
+  (await prepareChange(ui, "termination")).click();
+  await ui.waitFor("終止已生效");
+  await until(() => drawer(ui).includes("退款待查"), "pending refund, reads=" + reads);
+  assert.equal(reads, 2);
+  assert.ok(ui.document.querySelector("dialog").open);
+  ui.button("重新查詢退款").click();
+  await until(() => drawer(ui).includes("已確認退回"), "confirmed refund");
+  assert.equal(reads, 3);
+  assert.equal(ui.posts.length, 1);
+});
+
+for (const kind of ["amendments", "termination"]) {
+  test("S04.3 lost " + kind + " response keeps the original operation locked", async t => {
+    const ui = openContract(t, { routes: { ["POST " + contractUrl + "/" + kind]: () => { throw Error("lost"); } } });
+    const submit = await prepareChange(ui, kind);
+    submit.click();
+    await ui.waitFor("結果尚未確認");
+    submit.click();
+    await delay(60);
+    assert.equal(ui.posts.length, 1);
+    assert.ok(submit.disabled);
+    assert.ok(drawer(ui).includes(ui.posts[0].key));
+  });
+}
+
+test("S04.3 unavailable rights are not empty and both contracts recover on retry", async t => {
+  let available = false;
+  const ui = openContract(t, { routes: {
+    ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => available
+      ? Response.json({ items: [entitlement(uuid(31), contractId, "RESEARCH_ACCESS"), entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")],
+          next_cursor: null, as_of: at })
+      : problem(503, "rights_unavailable"),
+  } });
+  await ui.waitFor("rights_unavailable");
+  assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
+  assert.match(drawer(ui), /目前無法確認.*rights_unavailable/);
+  available = true;
+  ui.button("重新查詢權益").click();
+  await until(() => /RESEARCH_ACCESS.*MODEL_SIGNAL/.test(drawer(ui)), "both rights");
+  assert.deepEqual(ui.posts, []);
+});

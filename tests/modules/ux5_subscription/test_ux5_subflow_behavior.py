@@ -2999,3 +2999,43 @@ def test_review_r1_old_unknown_cannot_resend_or_acknowledge_the_next_period(harn
     assert h.call("contract-operator", "POST", retry, reason, key=key).headers["Idempotency-Replayed"] == "true"
     assert len(h.submissions_for(app)) == 2
     assert counts == (len(h.m02_state().contracts), len(h.m02_state().entitlements), len(h.m14_state().payments))
+
+
+@pytest.mark.parametrize("invalid", ["privacy", "owner", "unowned", "contract", "requested_at", "effective_at",
+                                     "reason_code", "refund_evaluation_required"])
+def test_uc04_d_termination_notice_rejects_unrelated_evidence_without_side_effects(harness, invalid):
+    h = harness
+    member = h.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    contract, owner = member["contract_id"], member["customer_id"]
+    path = f"/contracts/{contract}"
+    progress = f"{SUB_APPS}/{member['application_id']}"
+    request = dict(requested_at=wire_time(h.now), effective_at=wire_time(h.now),
+                   reason_code="customer_request", refund_evaluation_required=True)
+    notice = {"purpose": "contract_termination", "contract_id": contract, **request}
+    if invalid == "privacy":
+        evidence = _consent_asset(h, owner, "privacy")
+    else:
+        if invalid == "owner":
+            owner = h.create_customer("member-b", "合成會員乙", "+886900000402")
+        elif invalid == "unowned":
+            owner = None
+        elif invalid == "contract":
+            notice["contract_id"] = str(uuid4())
+        elif invalid in ("requested_at", "effective_at"):
+            notice[invalid] = wire_time(h.now + timedelta(days=1))
+        elif invalid == "reason_code":
+            notice[invalid] = "other_reason"
+        else:
+            notice[invalid] = False
+        evidence = h.asset("synthetic termination", customer_id=owner,
+                           content=json.dumps(notice, sort_keys=True, separators=(",", ":"))).asset_id
+    h.world.relay()
+    current = h.call("contract-operator", "GET", path)
+    assert h.call("contract-operator", "GET", progress).body["refund"] is None
+    before = _business_state(h)
+    response = h.call("contract-operator", "POST", path + "/termination",
+                      {**request, "customer_request_evidence_id": evidence}, etag=current.etag, expect=ANY_STATUS)
+    assert (response.status, response.body.get("code")) == (422, "termination_notice_mismatch")
+    assert _business_state(h) == before
+    assert h.call("contract-operator", "GET", path).body == current.body
+    assert h.call("contract-operator", "GET", progress).body["refund"] is None
