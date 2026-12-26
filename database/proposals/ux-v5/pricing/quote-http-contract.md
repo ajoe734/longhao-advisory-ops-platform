@@ -66,3 +66,13 @@
   保留原件與去重指紋。PG 同交易寫 core.audit_event 和 core.outbox，事件
   pricing.assessment、pricing.clarification、pricing.delivery 僅含識別、版本與追蹤資訊。
   發送請求沿用 pricing.quote_changed。未登錄正式事件或套用正式 migration。
+
+同一業務授權檢查適用於預覽及接受查詢。sale_rights 只接受布林值與 frozenset 服務代碼，
+cleared_refusals 是 frozenset 原件識別。舊版、已撤回或過期的接受原件經驗證後回 409，
+另存首次核准的狀態版及收到時的報價版，不推進報價。原傳送若已有預約紀錄，
+recover 依該紀錄的狀態版查原 digest，即使之後已有回執也不再次傳送。
+
+PG journal 限正版本、三種事件、64 位小寫十六進位指紋及同租戶 actor。
+零列保留結果重新開啟交易，最多三次。SQLite 合成庫依種類分開版本索引，
+同交易寫入 journal、quote_audit、quote_outbox。需新建本機合成測試庫，
+既有測試檔不會自動變更 schema。此提案不遷移任何正式資料。

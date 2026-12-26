@@ -118,3 +118,8 @@ POST 以原授權修訂的強 If-Match、Idempotency-Key 及
 當次 grant 帶有效的 `disclosure_policy` 版本識別且為本人負責案件，
 用途為 other 時才顯示 403 ASSESSMENT_PURPOSE_RESTRICTED。權限取消、
 身份不符或無案件時維持遮蔽。不回傳來源、數值或成本。尚無正式核定版本。
+
+授權端應提供伺服器端 DisclosurePolicy，限正整數 version、approved 嚴格為 true，
+且有時區的 effective_from ≤ 查核時點 < valid_until。字串、草稿、未生效及到期皆遮蔽。
+提示前再次核對登入者。保存沿用該請求的 correlation_id。宿主只在 GET 有 saved_version
+時提供保存操作，每次採用當次讀取的版本，並核對回應的下一版、選擇與 Idempotency-Replayed。
