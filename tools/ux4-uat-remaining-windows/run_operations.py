@@ -1,0 +1,1670 @@
+"""Run, verify, and reconcile UX4-UAT remaining 89 product operations and the full 390-item matrix.
+
+Uses the pinned UX4-UAT tool checkout (6d0f8743...) and fixed product commit
+M (7253c900...) without modifying any pinned files or DEV-6/7/8 tools.
+Writes its own closed receipt schema (`UX4-UAT-Remaining-Windows/1`), integrates
+draft KPI operations directly into this single entrypoint, and never impersonates
+`UX4-UAT-Edge/2` or grants mother-card UX4-UAT acceptance.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from uuid import UUID, uuid4
+
+SCHEMA = "UX4-UAT-Remaining-Windows/1"
+LEGACY_OPERATIONS_SCHEMA = "UX4-UAT-Operations-Windows/1"
+PROTOTYPE_SCHEMA = "UX4-UAT-Prototype-Windows/1"
+EXPECTED_PRODUCT_SHA = "7253c90065bbc2c5591360c4e25bb14255fe3efa"
+EXPECTED_TOOL_SHA = "6d0f8743eeb086827dec7559f3f8f829a19edeec"
+MATRIX_BASE = "aac0ca10cd5289f4028e986dd6cdf77168df2b08"
+EXPECTED_UAT_PR = 120
+TOTAL_MATRIX_ITEMS = 390
+TOTAL_MANUAL_MATRIX_ITEMS = 159
+TOTAL_PROTOTYPE_NAV_ITEMS = 231
+README_REL_PATH = "tools/ux4-uat-remaining-windows/README.md"
+SIBLING_README_REL_PATHS = ("tools/ux4-uat-prototype-windows/README.md",)
+
+KNOWN_PRODUCT_FAILURES_AT_M: tuple[str, ...] = (
+    "UC-01.return",
+    "UC-02.return",
+    "UC-06.entry",
+    "UC-06.recovered",
+    "UC-08.recovered",
+)
+
+SETUP_COMMANDS = (
+    "node",
+    "npm",
+    "product",
+    "archive",
+    "venv",
+    "dependencies",
+    "admin",
+    "build",
+    "fixture",
+    "browser",
+)
+VALID_STATUSES = ("passed", "failed", "not_run")
+VALID_INTERACTION_TYPES = (
+    "click",
+    "fill",
+    "select",
+    "keyboard",
+    "file_upload",
+    "dialog",
+)
+WRITE_METHODS = frozenset(("POST", "PUT", "PATCH", "DELETE"))
+VALID_DEFECT_CLASSES = ("product", "operation", "environment")
+PNG_HEADER = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\xa0\0\0\x03\x84"
+PNG_FOOTER = b"\0\0\0\0IEND\xaeB\x60\x82"
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+ROLE_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+SAFE_IMAGE_NAME = re.compile(r"^[A-Za-z0-9._-]+\.png$")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+COVERAGE_PATH = REPO_ROOT / "tests/e2e/ux4_uat/windows/coverage.json"
+MANUAL_MATRIX_PATH = REPO_ROOT / "tests/e2e/ux4_uat/windows/manual_matrix.json"
+
+
+def require(ok: object, message: str) -> None:
+    if not ok:
+        raise ValueError(message)
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def unique_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "duplicate JSON key")
+    return obj
+
+
+def decode_json(data: bytes) -> object:
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object_pairs)
+
+
+def write_json(path: Path, obj: object) -> bytes:
+    raw = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(path)
+    return raw
+
+
+def check_loopback(origin: object) -> str:
+    require(isinstance(origin, str), "invalid loopback origin")
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", origin)
+    require(match and 1024 <= int(match[1]) <= 65535, "invalid loopback origin")
+    return origin
+
+
+def check_uuid(value: object, label: str) -> str:
+    require(isinstance(value, str) and value.strip() != "", f"missing/empty {label}")
+    try:
+        parsed = UUID(value)
+    except ValueError as exc:
+        raise ValueError(f"invalid UUID for {label}: {value!r}") from exc
+    require(str(parsed) == value, f"non-canonical UUID for {label}: {value!r}")
+    return value
+
+
+def check_regular_file(path: Path, name: str) -> bytes:
+    is_junction = getattr(path, "is_junction", lambda: False)()
+    require(
+        not path.is_symlink() and not is_junction and path.is_file(),
+        f"missing or unsafe file: {name}",
+    )
+    return path.read_bytes()
+
+
+def check_sha_binding(
+    candidate_sha: str,
+    product_sha: str,
+    uat_pr: int,
+    *,
+    runner_sha: str | None = None,
+    require_runner_sha: bool = False,
+) -> None:
+    require(HEX40.fullmatch(candidate_sha) is not None, "invalid candidate_sha format")
+    require(HEX40.fullmatch(product_sha) is not None, "invalid product_sha format")
+    require(
+        product_sha != MATRIX_BASE,
+        f"product_sha must not be legacy MATRIX_BASE {MATRIX_BASE}",
+    )
+    require(
+        candidate_sha == EXPECTED_TOOL_SHA,
+        f"candidate_sha mismatch: expected {EXPECTED_TOOL_SHA}, got {candidate_sha}",
+    )
+    require(
+        product_sha == EXPECTED_PRODUCT_SHA,
+        f"product_sha mismatch: expected {EXPECTED_PRODUCT_SHA}, got {product_sha}",
+    )
+    require(
+        uat_pr == EXPECTED_UAT_PR and type(uat_pr) is int,
+        f"uat_pr mismatch: expected {EXPECTED_UAT_PR}, got {uat_pr}",
+    )
+    if require_runner_sha or runner_sha is not None:
+        require(
+            isinstance(runner_sha, str) and HEX40.fullmatch(runner_sha) is not None,
+            f"invalid runner_sha format: {runner_sha!r}",
+        )
+        require(
+            runner_sha != MATRIX_BASE,
+            f"runner_sha must not be legacy MATRIX_BASE {MATRIX_BASE}",
+        )
+
+
+def _check_non_empty_str(value: object, label: str) -> str:
+    require(isinstance(value, str) and value.strip() != "", f"missing/empty {label}")
+    return value
+
+
+def _has_original_version(original_ids: dict[str, object]) -> bool:
+    for key, value in original_ids.items():
+        is_version_key = (
+            key == "version"
+            or key.endswith("_version")
+            or key.endswith("_version_number")
+        )
+        if not is_version_key:
+            continue
+        if type(value) is int and value >= 1:
+            return True
+        if isinstance(value, str) and value.strip() != "":
+            return True
+    return False
+
+
+def _has_visible_assertion(assertions: list[dict[str, object]]) -> bool:
+    return any(
+        isinstance(a.get("check"), str)
+        and a["check"].strip() != ""
+        and not a["check"].startswith("api_only_")
+        and a.get("passed") is True
+        for a in assertions
+    )
+
+
+def load_authoritative_matrix(
+    coverage_path: Path = COVERAGE_PATH,
+    manual_matrix_path: Path = MANUAL_MATRIX_PATH,
+) -> tuple[str, dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+    cov_raw = coverage_path.read_bytes()
+    spec = decode_json(cov_raw)
+    require(isinstance(spec, dict), "coverage.json must be an object")
+    require(spec.get("product_sha") == MATRIX_BASE, "wrong coverage.json product_sha baseline")
+    manual = spec["manual"]
+    use_cases = manual["use_cases"]
+    screens = manual["screens"]
+    cross = manual["cross"]
+    flows = manual["flows"]
+    interactions = manual["interactions"]
+    kpi = manual["kpi"]
+    state_order = manual["state_order"]
+    nav_per_uc = manual["navigation_per_uc"]
+
+    require(list(use_cases) == [f"UC-{i:02}" for i in range(1, 22)], "incomplete use_cases")
+    require(list(screens) == [f"F{i:02}" for i in range(1, 22)], "incomplete screens")
+    require(list(cross) == [f"X{i}" for i in range(1, 11)], "incomplete cross")
+    require(len(flows) == 5 and len(interactions) == 5 and len(kpi) == 13, "incomplete matrix groups")
+    require(state_order == ["entry", "normal", "exception", "return", "recovered"], "invalid state_order")
+    require(list(nav_per_uc) == ["index"] + [f"{i:02}" for i in range(1, 11)], "incomplete navigation_per_uc")
+
+    cases: dict[str, dict[str, object]] = {**flows, **screens, **cross, **interactions}
+    for key, screen in screens.items():
+        cases[key] = {**screen, "check": screen["check"] + "。逐驗適用狀態 " + "、".join(manual["screen_states"])}
+    for uc, row in use_cases.items():
+        base = {"frames": row["frames"], "tests": row["tests"]}
+        for state, action in zip(state_order, row["states"], strict=True):
+            cases[f"{uc}.{state}"] = {**base, "check": action}
+        for number, action in nav_per_uc.items():
+            cases[f"{uc}.nav-{number}"] = {**base, "check": action, "prototype": True}
+    for name, row in kpi.items():
+        cases[f"KPI-{name}"] = {
+            **row,
+            "frames": ["F21"],
+            "path": cases["F21"]["path"],
+            "tests": manual["kpi_tests"],
+            "check": manual["kpi_check"] + "。參照 " + row["check"],
+        }
+    require(len(cases) == TOTAL_MATRIX_ITEMS, f"expected {TOTAL_MATRIX_ITEMS} coverage IDs, got {len(cases)}")
+    non_proto = {k for k, v in cases.items() if not v.get("prototype")}
+    proto = {k for k, v in cases.items() if v.get("prototype")}
+    require(len(non_proto) == TOTAL_MANUAL_MATRIX_ITEMS, "non-prototype count mismatch")
+    require(len(proto) == TOTAL_PROTOTYPE_NAV_ITEMS, "prototype count mismatch")
+
+    manual_matrix = decode_json(manual_matrix_path.read_bytes())
+    require(isinstance(manual_matrix, dict), "manual_matrix.json must be an object")
+    require(set(manual_matrix) == non_proto, "manual_matrix.json disagrees with coverage.json non-prototype IDs")
+    return sha256_hex(cov_raw), cases, manual_matrix
+
+
+def build_scopes() -> tuple[dict[str, tuple[str, ...]], dict[str, dict[str, object]], str]:
+    matrix_hash, cases, manual_matrix = load_authoritative_matrix()
+    states = ("entry", "normal", "exception", "return", "recovered")
+    uc15_21 = tuple(f"UC-{uc:02}.{state}" for uc in range(15, 22) for state in states)
+    screens = tuple(f"F{i:02}" for i in range(1, 22))
+    flows = ("flow-model", "flow-standard", "flow-private", "flow-sales", "flow-control")
+    cross = tuple(f"X{i}" for i in range(1, 11))
+    interactions = ("keyboard", "forms", "handoff", "receipts", "midnight")
+    kpi = tuple(k for k in manual_matrix if k.startswith("KPI-"))
+    remaining_all = (*kpi, *interactions, *flows, *screens, *cross, *uc15_21)
+
+    require(len(kpi) == 13, "expected 13 KPI items")
+    require(len(interactions) == 5, "expected 5 interaction items")
+    require(len(flows) == 5, "expected 5 flow items")
+    require(len(screens) == 21, "expected 21 screen items")
+    require(len(cross) == 10, "expected 10 cross items")
+    require(len(uc15_21) == 35, "expected 35 UC-15..UC-21 items")
+    require(len(remaining_all) == 89 and len(set(remaining_all)) == 89, "expected 89 unique remaining items")
+
+    prior_uc01_14 = {f"UC-{uc:02}.{state}" for uc in range(1, 15) for state in states}
+    require(len(prior_uc01_14) == 70, "expected 70 prior UC-01..UC-14 items")
+    require(prior_uc01_14.isdisjoint(remaining_all), "remaining scope overlaps UC-01..UC-14")
+    require(prior_uc01_14 | set(remaining_all) == set(manual_matrix), "70 + 89 must equal all 159 manual matrix IDs")
+
+    scopes: dict[str, tuple[str, ...]] = {
+        "kpi": kpi,
+        "interactions": interactions,
+        "flows": flows,
+        "screens": screens,
+        "cross": cross,
+        "uc15-uc21": uc15_21,
+        "remaining-all": remaining_all,
+    }
+    return scopes, cases, matrix_hash
+
+
+SCOPES, AUTHORITATIVE_CASES, COVERAGE_SHA256 = build_scopes()
+FULL_SCOPE = "remaining-all"
+ITEM_ID_PATTERN = r"(?:UC-(?:1[5-9]|2[01])\.(?:entry|normal|exception|return|recovered)|F(?:0[1-9]|1[0-9]|2[01])|flow-(?:model|standard|private|sales|control)|X(?:[1-9]|10)|keyboard|forms|handoff|receipts|midnight|KPI-[a-z_]+)"
+
+
+def categorize_id(item_id: str) -> str:
+    if item_id.startswith("KPI-"):
+        return "kpi"
+    if re.fullmatch(r"UC-(?:0[1-9]|1[0-4])\.(?:entry|normal|exception|return|recovered)", item_id):
+        return "uc01-uc14"
+    if re.fullmatch(r"UC-(?:1[5-9]|2[01])\.(?:entry|normal|exception|return|recovered)", item_id):
+        return "uc15-uc21"
+    if re.fullmatch(r"F(?:0[1-9]|1[0-9]|2[01])", item_id):
+        return "screens"
+    if item_id.startswith("flow-"):
+        return "flows"
+    if re.fullmatch(r"X(?:[1-9]|10)", item_id):
+        return "cross"
+    if item_id in ("keyboard", "forms", "handoff", "receipts", "midnight"):
+        return "interactions"
+    if re.fullmatch(r"UC-(?:0[1-9]|1[0-9]|2[01])\.nav-(?:index|0[1-9]|10)", item_id):
+        return "prototype"
+    return "unknown"
+
+
+def _check_screenshot_ref(
+    ref: object,
+    label: str,
+    images: dict[str, str],
+    folder: Path | None,
+    seen_images: dict[str, str],
+    item_id: str,
+) -> str:
+    require(isinstance(ref, dict) and set(ref) == {"file", "sha256"}, f"invalid screenshot ref: {label}")
+    name = ref["file"]
+    digest = ref["sha256"]
+    require(isinstance(name, str) and SAFE_IMAGE_NAME.fullmatch(name), f"unsafe screenshot name: {label}")
+    require(isinstance(digest, str) and HEX64.fullmatch(digest), f"invalid screenshot sha256: {label}")
+    require(name in images, f"screenshot missing from images map: {name}")
+    require(images[name] == digest, f"screenshot digest mismatch in images map: {name}")
+    owner = seen_images.get(name)
+    require(owner is None or owner == item_id, f"screenshot reused across items (mixed run): {name} ({owner}, {item_id})")
+    seen_images[name] = item_id
+    if folder is not None:
+        png = check_regular_file(folder / name, name)
+        require(sha256_hex(png) == digest, f"screenshot file sha256 mismatch: {name}")
+    return name
+
+
+def _validate_item(
+    item: object,
+    expected_ids: set[str],
+    images: dict[str, str],
+    folder: Path | None,
+    seen_images: dict[str, str],
+) -> tuple[str, str]:
+    require(isinstance(item, dict), "item must be an object")
+    item_id = _check_non_empty_str(item.get("id"), "item.id")
+    require(item_id in expected_ids, f"unexpected item id: {item_id}")
+    status = item.get("status")
+    require(status in VALID_STATUSES, f"invalid item status for {item_id}: {status!r}")
+
+    for field in ("frame", "role", "action", "expected", "start_ref"):
+        _check_non_empty_str(item.get(field), f"{item_id}.{field}")
+
+    ui_interactions = item.get("ui_interactions")
+    require(isinstance(ui_interactions, list), f"{item_id}.ui_interactions must be a list")
+    for idx, step in enumerate(ui_interactions):
+        require(isinstance(step, dict), f"{item_id}.ui_interactions[{idx}] must be an object")
+        require(
+            step.get("type") in VALID_INTERACTION_TYPES,
+            f"{item_id}.ui_interactions[{idx}].type invalid: {step.get('type')!r}",
+        )
+        _check_non_empty_str(step.get("target"), f"{item_id}.ui_interactions[{idx}].target")
+
+    assertions = item.get("assertions")
+    require(isinstance(assertions, list), f"{item_id}.assertions must be a list")
+    for idx, check in enumerate(assertions):
+        require(isinstance(check, dict), f"{item_id}.assertions[{idx}] must be an object")
+        _check_non_empty_str(check.get("check"), f"{item_id}.assertions[{idx}].check")
+        require(isinstance(check.get("passed"), bool), f"{item_id}.assertions[{idx}].passed must be bool")
+        require("expected" in check and "actual" in check, f"{item_id}.assertions[{idx}] missing expected/actual")
+
+    http_responses = item.get("http_responses")
+    require(isinstance(http_responses, list), f"{item_id}.http_responses must be a list")
+    for idx, resp in enumerate(http_responses):
+        require(isinstance(resp, dict), f"{item_id}.http_responses[{idx}] must be an object")
+        method = _check_non_empty_str(resp.get("method"), f"{item_id}.http_responses[{idx}].method")
+        path = _check_non_empty_str(resp.get("path"), f"{item_id}.http_responses[{idx}].path")
+        require("?" not in path and "#" not in path, f"{item_id}.http_responses[{idx}].path must omit query/fragment")
+        require(type(resp.get("status")) is int and 100 <= resp["status"] <= 599,
+                f"{item_id}.http_responses[{idx}].status invalid")
+        if method in WRITE_METHODS:
+            require(path.startswith("/api/"), f"{item_id}.http_responses[{idx}].path for write must start with /api/")
+        if "expected" in resp:
+            require(isinstance(resp["expected"], bool), f"{item_id}.http_responses[{idx}].expected must be bool")
+        if "if_match" in resp:
+            require(
+                resp["if_match"] is None or isinstance(resp["if_match"], str),
+                f"{item_id}.http_responses[{idx}].if_match must be str or null",
+            )
+
+    original_ids = item.get("original_ids")
+    require(isinstance(original_ids, dict), f"{item_id}.original_ids must be an object")
+
+    screenshots = item.get("screenshots")
+    require(isinstance(screenshots, dict), f"{item_id}.screenshots must be an object")
+    for slot in ("before", "after", "failure"):
+        if screenshots.get(slot) is not None:
+            _check_screenshot_ref(screenshots[slot], f"{item_id}.screenshots.{slot}", images, folder, seen_images, item_id)
+    extras = screenshots.get("extra", [])
+    require(isinstance(extras, list), f"{item_id}.screenshots.extra must be a list")
+    for idx, extra in enumerate(extras):
+        _check_screenshot_ref(extra, f"{item_id}.screenshots.extra[{idx}]", images, folder, seen_images, item_id)
+
+    roles_used = item.get("roles_used")
+    require(
+        isinstance(roles_used, list) and all(isinstance(r, str) and ROLE_RE.fullmatch(r) for r in roles_used),
+        f"{item_id}.roles_used must be list of valid role names",
+    )
+
+    if status == "passed":
+        require(
+            item_id not in KNOWN_PRODUCT_FAILURES_AT_M,
+            f"{item_id}: known M={EXPECTED_PRODUCT_SHA[:8]} product failure must not be marked passed",
+        )
+        require(len(ui_interactions) >= 1, f"{item_id}: passed item requires real UI interaction")
+        require(len(assertions) >= 1, f"{item_id}: passed item requires at least one assertion")
+        require(all(a["passed"] is True for a in assertions), f"{item_id}: passed item has failing assertion")
+        require(
+            _has_visible_assertion(assertions),
+            f"{item_id}: passed item requires at least one visible DOM assertion (api_only_* alone cannot pass)",
+        )
+        require(len(http_responses) >= 1, f"{item_id}: passed item requires observed HTTP status")
+        unexpected_4xx = [
+            r for r in http_responses
+            if 400 <= r["status"] < 500 and r.get("expected") is not True
+        ]
+        require(
+            not unexpected_4xx,
+            f"{item_id}: passed item has unexpected 4xx HTTP response: "
+            f"{unexpected_4xx[0]['method']} {unexpected_4xx[0]['path']} -> {unexpected_4xx[0]['status']}"
+            if unexpected_4xx else "",
+        )
+        require(len(original_ids) >= 1, f"{item_id}: passed item requires original_ids")
+        require(
+            _has_original_version(original_ids),
+            f"{item_id}: passed item original_ids requires a non-empty original version (version / *_version / *_version_number)",
+        )
+        require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
+        require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
+        require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
+    elif status == "failed":
+        _check_non_empty_str(item.get("first_failure_assertion"), f"{item_id}.first_failure_assertion")
+        defect_class = item.get("defect_classification")
+        require(
+            defect_class in VALID_DEFECT_CLASSES,
+            f"{item_id}.defect_classification invalid: {defect_class!r}",
+        )
+        has_shot = any(screenshots.get(slot) is not None for slot in ("before", "after", "failure"))
+        require(has_shot, f"{item_id}: failed item requires at least one screenshot")
+        if defect_class == "product":
+            _check_non_empty_str(item.get("product_card"), f"{item_id}.product_card")
+    elif status == "not_run":
+        _check_non_empty_str(item.get("not_run_reason"), f"{item_id}.not_run_reason")
+        missing = item.get("missing_prerequisites")
+        require(
+            isinstance(missing, list) and len(missing) >= 1 and all(isinstance(m, str) and m.strip() for m in missing),
+            f"{item_id}.missing_prerequisites must be a non-empty list of strings",
+        )
+
+    return item_id, status
+
+
+def validate_operations_data(
+    ops: object,
+    *,
+    expected_ids: tuple[str, ...],
+    candidate_sha: str,
+    product_sha: str,
+    uat_pr: int,
+    runner_sha: str | None = None,
+    folder: Path | None = None,
+) -> dict[str, object]:
+    require(isinstance(ops, dict), "operations.json must be an object")
+    require(ops.get("schema") == SCHEMA, f"unexpected operations schema: {ops.get('schema')!r}")
+    require(ops.get("product_sha") == product_sha, "operations product_sha mismatch")
+    require(ops.get("target") == product_sha, "operations target mismatch")
+    require(ops.get("tool_sha") == candidate_sha, "operations tool_sha mismatch")
+    require(ops.get("uat_pr") == uat_pr, "operations uat_pr mismatch")
+    check_uuid(ops.get("run_id"), "operations.run_id")
+    require(
+        isinstance(ops.get("runner_sha"), str) and HEX40.fullmatch(ops["runner_sha"]) is not None,
+        "invalid operations.runner_sha",
+    )
+    if runner_sha is not None:
+        require(ops["runner_sha"] == runner_sha, "operations runner_sha mismatch")
+    check_loopback(ops.get("origin"))
+    require(ops.get("platform") == "win32", "operations platform must be win32")
+    require(ops.get("channel") == "msedge", "operations channel must be msedge")
+    require(ops.get("viewport") == [1440, 900], "operations viewport must be [1440, 900]")
+    require(
+        isinstance(ops.get("edge"), str) and re.fullmatch(r"[1-9]\d*\.\d+\.\d+\.\d+", ops["edge"]),
+        "invalid Edge version in operations.json",
+    )
+    require(
+        ops.get("ready") == {"environment": "test", "provider_mode": "synthetic", "loaded_modules": 14},
+        "invalid readiness metadata in operations.json",
+    )
+    require(
+        isinstance(ops.get("records_sha256"), str) and HEX64.fullmatch(ops["records_sha256"]),
+        "invalid records_sha256 in operations.json",
+    )
+    require(ops.get("outcome") == "finished", f"operations outcome incomplete: {ops.get('outcome')!r}")
+
+    images = ops.get("images")
+    require(isinstance(images, dict), "operations.images must be an object")
+    for name, digest in images.items():
+        require(isinstance(name, str) and SAFE_IMAGE_NAME.fullmatch(name), f"unsafe image filename: {name!r}")
+        require(isinstance(digest, str) and HEX64.fullmatch(digest), f"invalid image digest for {name}")
+        if folder is not None:
+            png = check_regular_file(folder / name, name)
+            require(sha256_hex(png) == digest, f"image sha256 mismatch: {name}")
+            require(
+                len(png) > 100 and png.startswith(PNG_HEADER) and png.endswith(PNG_FOOTER),
+                f"invalid 1440x900 PNG: {name}",
+            )
+
+    items = ops.get("items")
+    require(isinstance(items, list), "operations.items must be a list")
+    expected_set = set(expected_ids)
+    seen: dict[str, str] = {}
+    seen_images: dict[str, str] = {}
+    for entry in items:
+        item_id, status = _validate_item(entry, expected_set, images, folder, seen_images)
+        require(item_id not in seen, f"duplicate item id: {item_id}")
+        seen[item_id] = status
+
+    missing_ids = [item_id for item_id in expected_ids if item_id not in seen]
+    require(not missing_ids, f"missing item ids: {missing_ids}")
+
+    counts = {
+        "total": len(expected_ids),
+        "passed": sum(1 for s in seen.values() if s == "passed"),
+        "failed": sum(1 for s in seen.values() if s == "failed"),
+        "not_run": sum(1 for s in seen.values() if s == "not_run"),
+        "prior_uc01_uc14_count": 70,
+        "remaining_manual_matrix_not_run": 89 - len(expected_ids),
+        "remaining_prototype_nav_not_run": TOTAL_PROTOTYPE_NAV_ITEMS,
+    }
+    return {
+        "item_statuses": {item_id: seen[item_id] for item_id in expected_ids},
+        "summary": counts,
+        "images": images,
+        "run_id": ops["run_id"],
+        "runner_sha": ops["runner_sha"],
+    }
+
+
+def verify_bundle(
+    folder: Path,
+    receipt_sha256: str,
+    *,
+    candidate_sha: str,
+    product_sha: str,
+    uat_pr: int,
+    scope: str,
+    runner_sha: str | None = None,
+    allow_item_failures: bool = False,
+    reject_not_run: bool = False,
+) -> dict[str, object]:
+    check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha)
+    require(scope in SCOPES, f"unknown scope: {scope}")
+    require(HEX64.fullmatch(receipt_sha256) is not None, "invalid receipt sha256")
+    require(folder.is_dir(), f"evidence folder not found: {folder}")
+
+    receipt_raw = check_regular_file(folder / "operations-receipt.json", "operations-receipt.json")
+    require(sha256_hex(receipt_raw) == receipt_sha256, "operations-receipt.json sha256 mismatch")
+    receipt = decode_json(receipt_raw)
+    require(isinstance(receipt, dict), "operations-receipt.json must be an object")
+
+    expected_keys = {
+        "schema",
+        "run_id",
+        "uat_pr",
+        "product_sha",
+        "target",
+        "tool_sha",
+        "runner_sha",
+        "scope",
+        "expected_ids",
+        "matrix_sha256",
+        "coverage_sha256",
+        "records_sha256",
+        "operations_sha256",
+        "system",
+        "windows",
+        "python",
+        "node",
+        "edge",
+        "origin",
+        "started_utc",
+        "ended_utc",
+        "stage",
+        "commands",
+        "summary",
+        "item_statuses",
+        "visual_review_required",
+        "acceptance",
+    }
+    require(set(receipt) == expected_keys, "unexpected operations-receipt.json fields")
+    require(receipt["schema"] == SCHEMA, f"wrong receipt schema: {receipt['schema']!r}")
+    check_uuid(receipt["run_id"], "receipt.run_id")
+    require(receipt["visual_review_required"] is True, "visual_review_required must be true")
+    require(receipt["acceptance"] == "pending", "acceptance must remain pending")
+    require(receipt["uat_pr"] == uat_pr and type(receipt["uat_pr"]) is int, "uat_pr mismatch")
+    require(receipt["product_sha"] == product_sha, "receipt product_sha mismatch")
+    require(receipt["target"] == product_sha, "receipt target mismatch")
+    require(receipt["tool_sha"] == candidate_sha, "receipt tool_sha mismatch")
+    require(
+        isinstance(receipt["runner_sha"], str) and HEX40.fullmatch(receipt["runner_sha"]) is not None,
+        "invalid receipt runner_sha",
+    )
+    if runner_sha is not None:
+        require(receipt["runner_sha"] == runner_sha, "receipt runner_sha mismatch")
+    require(receipt["scope"] == scope, "receipt scope mismatch")
+
+    expected_ids = SCOPES[scope]
+    require(receipt["expected_ids"] == list(expected_ids), "receipt expected_ids mismatch")
+    require(isinstance(receipt["matrix_sha256"], str) and HEX64.fullmatch(receipt["matrix_sha256"]),
+            "invalid matrix_sha256")
+    require(isinstance(receipt["coverage_sha256"], str) and HEX64.fullmatch(receipt["coverage_sha256"]),
+            "invalid coverage_sha256")
+    require(receipt["coverage_sha256"] == COVERAGE_SHA256, "receipt coverage_sha256 mismatch")
+    require(isinstance(receipt["records_sha256"], str) and HEX64.fullmatch(receipt["records_sha256"]),
+            "invalid records_sha256")
+    require(isinstance(receipt["operations_sha256"], str) and HEX64.fullmatch(receipt["operations_sha256"]),
+            "invalid operations_sha256")
+    require(receipt["system"] == "Windows", "system must be Windows")
+    require(
+        isinstance(receipt["windows"], str) and re.fullmatch(r"[1-9]\d*\.\d+\.\d+(\.\d+)?", receipt["windows"]),
+        "invalid windows version",
+    )
+    require(
+        isinstance(receipt["python"], str) and re.fullmatch(r"3\.12\.\d+", receipt["python"]),
+        "invalid python version",
+    )
+    require(
+        isinstance(receipt["node"], str) and re.fullmatch(r"v\d+\.\d+\.\d+", receipt["node"]),
+        "invalid node version",
+    )
+    require(tuple(map(int, receipt["node"][1:].split("."))) >= (22, 12, 0), "unsupported Node version")
+    require(
+        isinstance(receipt["edge"], str) and re.fullmatch(r"[1-9]\d*\.\d+\.\d+\.\d+", receipt["edge"]),
+        "invalid edge version",
+    )
+    check_loopback(receipt["origin"])
+    start = datetime.fromisoformat(receipt["started_utc"])
+    end = datetime.fromisoformat(receipt["ended_utc"])
+    require(start.utcoffset() == timedelta(0) and end.utcoffset() == timedelta(0) and start < end,
+            "invalid UTC timestamps")
+    require(receipt["stage"] == "closed", f"incomplete run stage: {receipt['stage']!r}")
+    commands = receipt["commands"]
+    setup_only = tuple(k for k in SETUP_COMMANDS if k != "browser")
+    require(
+        isinstance(commands, dict)
+        and set(commands) == set(SETUP_COMMANDS)
+        and all(type(commands[k]) is int and commands[k] == 0 for k in setup_only)
+        and type(commands["browser"]) is int
+        and commands["browser"] in (0, 1),
+        "setup commands incomplete or failed",
+    )
+
+    ops_raw = check_regular_file(folder / "operations.json", "operations.json")
+    require(sha256_hex(ops_raw) == receipt["operations_sha256"], "operations.json sha256 mismatch")
+    ops = decode_json(ops_raw)
+    checked = validate_operations_data(
+        ops,
+        expected_ids=expected_ids,
+        candidate_sha=candidate_sha,
+        product_sha=product_sha,
+        uat_pr=uat_pr,
+        runner_sha=receipt["runner_sha"],
+        folder=folder,
+    )
+    require(ops["run_id"] == receipt["run_id"], "run_id mismatch between receipt and operations (mixed run)")
+    require(ops["origin"] == receipt["origin"], "origin mismatch between receipt and operations (mixed run)")
+    require(ops["records_sha256"] == receipt["records_sha256"], "records_sha256 mismatch (mixed run)")
+    require(ops["edge"] == receipt["edge"], "edge mismatch between receipt and operations (mixed run)")
+    require(ops["scope"] == receipt["scope"], "scope mismatch between receipt and operations")
+    require(receipt["item_statuses"] == checked["item_statuses"], "receipt item_statuses mismatch")
+    require(receipt["summary"] == checked["summary"], "receipt summary mismatch")
+
+    expected_files = {"operations-receipt.json", "operations.json"} | set(checked["images"].keys())
+    actual_files = {p.name for p in folder.iterdir()}
+    require(actual_files == expected_files, f"unexpected or missing files: {sorted(actual_files ^ expected_files)}")
+
+    summary = checked["summary"]
+    require(isinstance(summary, dict), "internal summary error")
+    if commands["browser"] != 0 and summary["failed"] == 0:
+        raise ValueError("browser exited non-zero without recording a failed item")
+    if reject_not_run and summary["not_run"] > 0:
+        raise ValueError(f"bundle contains {summary['not_run']} not_run item(s); required items cannot be skipped")
+    if not allow_item_failures and (summary["failed"] > 0 or commands["browser"] != 0):
+        raise ValueError(f"bundle contains {summary['failed']} failed item(s)")
+
+    browser_pass = bool(summary["failed"] == 0 and summary["not_run"] == 0 and commands["browser"] == 0)
+    return {
+        "schema": SCHEMA,
+        "run_id": receipt["run_id"],
+        "scope": scope,
+        "product_sha": product_sha,
+        "tool_sha": candidate_sha,
+        "runner_sha": receipt["runner_sha"],
+        **summary,
+        "images_verified": len(checked["images"]),
+        "integrity_only": bool(allow_item_failures),
+        "browser_pass": browser_pass and not allow_item_failures,
+        "visual_review_required": True,
+        "acceptance": "pending",
+    }
+
+
+def _load_batch_receipt(path: Path) -> tuple[dict[str, object], str, str, list[dict[str, object]]]:
+    """Load one verified batch (either evidence dir or receipt JSON) for 390-item reconciliation."""
+    if path.is_dir():
+        if (path / "operations-receipt.json").is_file():
+            receipt_file = path / "operations-receipt.json"
+            items_file = path / "operations.json"
+        elif (path / "prototype-receipt.json").is_file():
+            receipt_file = path / "prototype-receipt.json"
+            items_file = path / "prototype.json"
+        else:
+            raise ValueError(f"batch directory has no recognized receipt JSON: {path}")
+        raw_receipt = check_regular_file(receipt_file, receipt_file.name)
+        receipt = decode_json(raw_receipt)
+        require(isinstance(receipt, dict), f"invalid receipt object: {receipt_file}")
+        receipt_digest = sha256_hex(raw_receipt)
+        raw_items = check_regular_file(items_file, items_file.name)
+        expected_items_digest = receipt.get("operations_sha256") or receipt.get("prototype_sha256")
+        require(sha256_hex(raw_items) == expected_items_digest, f"items JSON sha256 mismatch in {path}")
+        items_doc = decode_json(raw_items)
+        require(isinstance(items_doc, dict) and isinstance(items_doc.get("items"), list), f"invalid items doc in {path}")
+        item_details = items_doc["items"]
+    else:
+        raw_receipt = check_regular_file(path, path.name)
+        receipt = decode_json(raw_receipt)
+        require(isinstance(receipt, dict), f"invalid receipt object: {path}")
+        receipt_digest = sha256_hex(raw_receipt)
+        item_details = []
+    return receipt, receipt_digest, str(path), item_details
+
+
+def reconcile_matrix(
+    batch_paths: list[Path],
+    *,
+    product_sha: str = EXPECTED_PRODUCT_SHA,
+    candidate_sha: str = EXPECTED_TOOL_SHA,
+    uat_pr: int = EXPECTED_UAT_PR,
+    require_complete_390: bool = False,
+) -> dict[str, object]:
+    """Reconcile multiple verified batches against the authoritative 390-item coverage.json matrix."""
+    check_sha_binding(candidate_sha, product_sha, uat_pr)
+    require(len(batch_paths) >= 1, "at least one --batch is required")
+    allowed_schemas = {SCHEMA, LEGACY_OPERATIONS_SCHEMA, PROTOTYPE_SCHEMA}
+    _, cases, _ = load_authoritative_matrix()
+    universe = set(cases)
+
+    batches_meta: list[dict[str, object]] = []
+    entries: dict[str, dict[str, object]] = {}
+
+    for batch_path in batch_paths:
+        receipt, receipt_digest, label, item_details = _load_batch_receipt(batch_path.resolve())
+        schema = receipt.get("schema")
+        require(schema in allowed_schemas, f"unsupported batch schema {schema!r} in {label}")
+        require(receipt.get("product_sha") == product_sha, f"batch product_sha mismatch in {label}")
+        if "target" in receipt:
+            require(receipt.get("target") == product_sha, f"batch target mismatch in {label}")
+        require(receipt.get("tool_sha") == candidate_sha, f"batch tool_sha mismatch in {label}")
+        require(receipt.get("uat_pr") == uat_pr, f"batch uat_pr mismatch in {label}")
+        require(receipt.get("visual_review_required") is True, f"visual_review_required must be true in {label}")
+        require(receipt.get("acceptance") == "pending", f"acceptance must remain pending in {label}")
+        runner_sha = receipt.get("runner_sha")
+        if runner_sha is not None:
+            require(isinstance(runner_sha, str) and HEX40.fullmatch(runner_sha) is not None,
+                    f"invalid runner_sha in {label}")
+
+        item_statuses = receipt.get("item_statuses")
+        require(isinstance(item_statuses, dict) and len(item_statuses) > 0, f"missing item_statuses in {label}")
+        detail_map = {d["id"]: d for d in item_details if isinstance(d, dict) and isinstance(d.get("id"), str)}
+
+        for item_id, status in item_statuses.items():
+            require(item_id in universe, f"unknown matrix ID {item_id!r} in {label}")
+            require(status in VALID_STATUSES, f"invalid status {status!r} for {item_id} in {label}")
+            require(item_id not in entries, f"duplicate item ID across batches: {item_id}")
+            if status == "passed" and item_id in KNOWN_PRODUCT_FAILURES_AT_M:
+                raise ValueError(
+                    f"cannot overwrite known M={EXPECTED_PRODUCT_SHA[:8]} product failure {item_id} as passed"
+                )
+            detail = detail_map.get(item_id)
+            record: dict[str, object] = {
+                "id": item_id,
+                "category": categorize_id(item_id),
+                "prototype": bool(cases[item_id].get("prototype")),
+                "status": status,
+                "batch_scope": receipt.get("scope"),
+                "schema": schema,
+                "product_sha": receipt["product_sha"],
+                "tool_sha": receipt["tool_sha"],
+                "runner_sha": runner_sha,
+                "receipt_sha256": receipt_digest,
+            }
+            if detail is not None:
+                record["roles_used"] = detail.get("roles_used", [])
+                record["defect_classification"] = detail.get("defect_classification")
+                record["product_card"] = detail.get("product_card")
+                record["first_failure_assertion"] = detail.get("first_failure_assertion")
+                record["not_run_reason"] = detail.get("not_run_reason")
+                shots = detail.get("screenshots") or {}
+                record["screenshots"] = [
+                    shots[slot]["file"]
+                    for slot in ("before", "after", "failure")
+                    if isinstance(shots.get(slot), dict) and "file" in shots[slot]
+                ] + [
+                    extra["file"]
+                    for extra in (shots.get("extra") or [])
+                    if isinstance(extra, dict) and "file" in extra
+                ]
+            entries[item_id] = record
+
+        batches_meta.append({
+            "source": label,
+            "schema": schema,
+            "scope": receipt.get("scope"),
+            "product_sha": receipt["product_sha"],
+            "tool_sha": receipt["tool_sha"],
+            "runner_sha": runner_sha,
+            "receipt_sha256": receipt_digest,
+            "item_count": len(item_statuses),
+        })
+
+    ordered_ids = sorted(universe)
+    index: list[dict[str, object]] = []
+    missing_ids: list[str] = []
+    by_category: dict[str, Counter[str]] = {}
+    totals: Counter[str] = Counter()
+
+    for item_id in ordered_ids:
+        cat = categorize_id(item_id)
+        by_category.setdefault(cat, Counter())
+        if item_id in entries:
+            rec = entries[item_id]
+            status = str(rec["status"])
+            index.append(rec)
+        else:
+            status = "missing"
+            missing_ids.append(item_id)
+            index.append({
+                "id": item_id,
+                "category": cat,
+                "prototype": bool(cases[item_id].get("prototype")),
+                "status": "missing",
+                "batch_scope": None,
+                "schema": None,
+                "product_sha": product_sha,
+                "tool_sha": candidate_sha,
+                "runner_sha": None,
+                "receipt_sha256": None,
+            })
+        by_category[cat][status] += 1
+        totals[status] += 1
+
+    if require_complete_390 and missing_ids:
+        raise ValueError(f"incomplete 390-item matrix: {len(missing_ids)} missing IDs (first: {missing_ids[:5]})")
+
+    known_failures_present = {
+        fid: entries[fid]["status"] if fid in entries else "missing"
+        for fid in KNOWN_PRODUCT_FAILURES_AT_M
+    }
+    eligible = (
+        len(missing_ids) == 0
+        and totals["failed"] == 0
+        and totals["not_run"] == 0
+        and totals["passed"] == TOTAL_MATRIX_ITEMS
+    )
+    return {
+        "schema": "UX4-UAT-Matrix-Reconciliation/1",
+        "coverage_sha256": COVERAGE_SHA256,
+        "product_sha": product_sha,
+        "tool_sha": candidate_sha,
+        "uat_pr": uat_pr,
+        "total": TOTAL_MATRIX_ITEMS,
+        "passed": totals["passed"],
+        "failed": totals["failed"],
+        "not_run": totals["not_run"],
+        "missing": len(missing_ids),
+        "missing_ids": missing_ids,
+        "by_category": {
+            cat: {
+                "total": sum(cnt.values()),
+                "passed": cnt["passed"],
+                "failed": cnt["failed"],
+                "not_run": cnt["not_run"],
+                "missing": cnt["missing"],
+            }
+            for cat, cnt in sorted(by_category.items())
+        },
+        "known_product_failures_at_m": known_failures_present,
+        "batches": batches_meta,
+        "operational_acceptance_eligible": eligible,
+        "acceptance": "pending",
+        "visual_review_required": True,
+        "items": index,
+    }
+
+
+def format_reconciliation_markdown(report: dict[str, object]) -> str:
+    lines = [
+        "# UX4-UAT 390 項全矩陣對帳報告（合成環境核驗索引）",
+        "",
+        f"- 產品基準 `M`：`{report['product_sha']}`",
+        f"- 工具基準 `C`：`{report['tool_sha']}`（PR #{report['uat_pr']}）",
+        f"- `coverage.json` SHA-256：`{report['coverage_sha256']}`",
+        (
+            f"- 總計 `{report['total']}` 項：**`passed: {report['passed']}`、`failed: {report['failed']}`、"
+            f"`not_run: {report['not_run']}`、`missing: {report['missing']}`**"
+        ),
+        f"- 可登錄 `operational_acceptance_sha`：`{report['operational_acceptance_eligible']}`（未全數通過不得登錄）",
+        "- 驗收狀態：`pending`（仍須人工目視審圖、獨立審查、法遵核定與真實外部接線）",
+        "",
+        "## 分類統計",
+        "",
+        "| 類別 | 總數 | passed | failed | not_run | missing |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    by_cat = report["by_category"]
+    assert isinstance(by_cat, dict)
+    for cat, stats in by_cat.items():
+        lines.append(
+            f"| `{cat}` | {stats['total']} | {stats['passed']} | {stats['failed']} | {stats['not_run']} | {stats['missing']} |"
+        )
+    lines.extend(["", "## 批次來源", "", "| Scope | Schema | Runner SHA | Receipt SHA-256 | 筆數 |", "| --- | --- | --- | --- | ---: |"])
+    batches = report["batches"]
+    assert isinstance(batches, list)
+    for b in batches:
+        lines.append(
+            f"| `{b['scope']}` | `{b['schema']}` | `{b['runner_sha'] or 'n/a'}` | `{b['receipt_sha256']}` | {b['item_count']} |"
+        )
+    lines.extend(["", "## 已知 `M=7253c900` 產品失敗保留狀態", ""])
+    kf = report["known_product_failures_at_m"]
+    assert isinstance(kf, dict)
+    for fid, status in kf.items():
+        lines.append(f"- `{fid}`: `{status}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _load_pinned_modules(tool_root: Path):
+    tool_windows = tool_root.resolve() / "tests/e2e/ux4_uat/windows"
+    require(tool_windows.is_dir(), f"pinned tool windows dir not found: {tool_windows}")
+    sys.path.insert(0, str(tool_windows))
+    import inspect_receipt  # type: ignore[import-not-found]
+    import product_binding  # type: ignore[import-not-found]
+    import run_windows  # type: ignore[import-not-found]
+
+    return tool_windows, inspect_receipt, product_binding, run_windows
+
+
+def _run_capture_command(
+    name: str,
+    args: list[str] | tuple[str, ...],
+    cwd: Path,
+    env: dict[str, str],
+    commands: dict[str, int | None],
+    *,
+    timeout: int = 900,
+    read_stdout: bool = False,
+) -> str | None:
+    print(f"Running {name}", flush=True)
+    proc = subprocess.Popen(
+        [str(a) for a in args],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if read_stdout else None,
+        stderr=None,
+    )
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    finally:
+        if proc.poll() is None:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=20,
+                )
+            else:
+                proc.kill()
+            proc.wait(timeout=10)
+        commands[name] = proc.returncode
+    require(proc.returncode == 0, f"{name} exited {proc.returncode}")
+    return stdout.decode("utf-8").strip() if read_stdout and stdout is not None else None
+
+
+def collect(
+    output: Path,
+    tool_root: Path,
+    *,
+    candidate_sha: str,
+    product_sha: str,
+    uat_pr: int,
+    scope: str,
+    runner_sha: str,
+) -> int:
+    check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha, require_runner_sha=True)
+    require(scope in SCOPES, f"unknown scope: {scope}")
+    output = output.resolve()
+    tool_root = tool_root.resolve()
+    runner_root = Path(__file__).resolve().parents[2]
+    require(not output.exists(), f"output already exists: {output}")
+    require(not output.is_relative_to(tool_root), "output must be outside tool checkout")
+    require(not output.is_relative_to(runner_root), "output must be outside runner checkout")
+
+    expected_ids = SCOPES[scope]
+    run_id = str(uuid4())
+    output.mkdir(parents=True, exist_ok=False)
+    receipt_path = output / "operations-receipt.json"
+    commands: dict[str, int | None] = dict.fromkeys(SETUP_COMMANDS)
+    report: dict[str, object] = {
+        "schema": SCHEMA,
+        "run_id": run_id,
+        "uat_pr": uat_pr,
+        "product_sha": product_sha,
+        "target": product_sha,
+        "tool_sha": None,
+        "runner_sha": runner_sha,
+        "scope": scope,
+        "expected_ids": list(expected_ids),
+        "matrix_sha256": None,
+        "coverage_sha256": COVERAGE_SHA256,
+        "records_sha256": None,
+        "operations_sha256": None,
+        "system": platform.system(),
+        "windows": platform.version(),
+        "python": platform.python_version(),
+        "node": None,
+        "edge": None,
+        "origin": None,
+        "started_utc": now_utc(),
+        "ended_utc": None,
+        "stage": "preflight",
+        "commands": commands,
+        "summary": {
+            "total": len(expected_ids),
+            "passed": 0,
+            "failed": 0,
+            "not_run": len(expected_ids),
+            "prior_uc01_uc14_count": 70,
+            "remaining_manual_matrix_not_run": 89 - len(expected_ids),
+            "remaining_prototype_nav_not_run": TOTAL_PROTOTYPE_NAV_ITEMS,
+        },
+        "item_statuses": dict.fromkeys(expected_ids, "not_run"),
+        "visual_review_required": True,
+        "acceptance": "pending",
+    }
+    write_json(receipt_path, report)
+
+    exit_code = 1
+    try:
+        tool_windows, inspect_receipt, product_binding, run_windows = _load_pinned_modules(tool_root)
+        run_windows.preflight()
+        tool_sha = inspect_receipt.tool_revision()
+        require(tool_sha == EXPECTED_TOOL_SHA, f"pinned tool revision mismatch: {tool_sha}")
+        product_binding.Binding(candidate_sha, product_sha, uat_pr).verify(inspect_receipt.ROOT, tool_sha)
+        run_windows.verify_manual_tools(candidate_sha)
+        report["tool_sha"] = tool_sha
+
+        matrix_hash, cases = inspect_receipt.matrix()
+        guide = run_windows.instructions(cases)
+        require(all(item_id in guide for item_id in expected_ids), "scope ID missing from manual_matrix.json")
+        report["matrix_sha256"] = matrix_hash
+        write_json(receipt_path, report)
+
+        env = run_windows.environment()
+        with tempfile.TemporaryDirectory(prefix="ux4-rem-") as work:
+            repo = Path(work) / "product"
+            repo.mkdir()
+
+            report["stage"] = "node"
+            node_ver = _run_capture_command("node", ("node", "--version"), repo, env, commands, read_stdout=True)
+            assert node_ver is not None
+            report["node"] = node_ver
+            require(tuple(map(int, node_ver.removeprefix("v").split("."))) >= (22, 12, 0), "Node >=22.12.0 required")
+
+            report["stage"] = "npm"
+            _run_capture_command("npm", ("npm.cmd", "--version"), repo, env, commands)
+
+            shim_receipt = Path(work) / "shim-receipt.json"
+            shim_report: dict[str, object] = {
+                "target": product_sha,
+                "product_sha": None,
+                "stage": "product",
+                "commands": commands,
+            }
+            report["stage"] = "product"
+            run_windows.export_product(repo, env, shim_report, shim_receipt)
+            require(shim_report["product_sha"] == product_sha, "exported product SHA mismatch")
+
+            venv = Path(work) / "venv"
+            report["stage"] = "venv"
+            _run_capture_command("venv", (sys.executable, "-m", "venv", venv), repo, env, commands)
+            python_exe = venv / "Scripts/python.exe"
+
+            pyproject = tomllib.loads((repo / "apps/api/pyproject.toml").read_text(encoding="utf-8"))
+            deps = list(pyproject["project"]["dependencies"])
+            deps.append("pytest==9.2.0")
+            report["stage"] = "dependencies"
+            _run_capture_command(
+                "dependencies",
+                (
+                    python_exe,
+                    "-m",
+                    "pip",
+                    "--isolated",
+                    "install",
+                    "--disable-pip-version-check",
+                    *deps,
+                    "PyYAML==6.0.3",
+                    "tzdata==2026.6",
+                ),
+                repo,
+                env,
+                commands,
+                timeout=900,
+            )
+
+            report["stage"] = "admin"
+            _run_capture_command(
+                "admin",
+                ("npm.cmd", "install", "--prefix", "apps/admin", "--ignore-scripts",
+                 "--no-package-lock", "--no-audit", "--no-fund"),
+                repo,
+                env,
+                commands,
+                timeout=900,
+            )
+            report["stage"] = "build"
+            _run_capture_command(
+                "build", ("npm.cmd", "run", "build", "--prefix", "apps/admin"), repo, env, commands, timeout=900
+            )
+            require((repo / "apps/admin/dist/index.html").is_file(), "admin build missing")
+
+            env.update(
+                PYTHONPATH=os.pathsep.join(map(str, (repo / "apps/api/src", repo, tool_windows))),
+                LONGHAO_ADMIN_ROOT=str(repo / "apps/admin/dist"),
+            )
+            report["stage"] = "fixture"
+            write_json(receipt_path, report)
+            server = subprocess.Popen(
+                [
+                    str(python_exe),
+                    "-B",
+                    "-c",
+                    "from run_windows import serve_fixture; import sys; serve_fixture(sys.argv[1])",
+                    "manual",
+                ],
+                cwd=repo,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 600
+                listener = repo / "listener.json"
+                while not listener.exists():
+                    require(server.poll() is None and time.monotonic() < deadline,
+                            "Workbench fixture failed or timed out")
+                    time.sleep(0.2)
+                origin = check_loopback(decode_json(listener.read_bytes()))
+                report["origin"] = origin
+
+                records_bytes = (repo / "records.json").read_bytes()
+                records = decode_json(records_bytes)
+                records_hash = sha256_hex(records_bytes)
+                report["records_sha256"] = records_hash
+                bound_guide = run_windows.bind_instructions(guide, records)
+                write_json(repo / "instructions.json", bound_guide)
+
+                ops_mjs = Path(__file__).resolve().with_name("operations.mjs")
+                require(ops_mjs.is_file(), f"operations script not found: {ops_mjs}")
+                report["stage"] = "browser"
+                write_json(receipt_path, report)
+                browser_cmd = [
+                    "node",
+                    str(ops_mjs),
+                    "--origin", origin,
+                    "--output", str(output),
+                    "--tool-dir", str(tool_windows),
+                    "--repo-dir", str(repo),
+                    "--scope", scope,
+                    "--candidate-sha", candidate_sha,
+                    "--product-sha", product_sha,
+                    "--runner-sha", runner_sha,
+                    "--run-id", run_id,
+                    "--uat-pr", str(uat_pr),
+                    "--records-sha256", records_hash,
+                ]
+                proc = subprocess.Popen(
+                    browser_cmd,
+                    cwd=repo,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=None,
+                    stderr=None,
+                )
+                try:
+                    proc.communicate(timeout=2400)
+                finally:
+                    if proc.poll() is None:
+                        if sys.platform == "win32":
+                            subprocess.run(
+                                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=20,
+                            )
+                        else:
+                            proc.kill()
+                        proc.wait(timeout=10)
+                    commands["browser"] = proc.returncode
+                require(server.poll() is None, "fixture stopped early")
+            finally:
+                if server.stdin is not None:
+                    server.stdin.close()
+                try:
+                    server.wait(timeout=15)
+                finally:
+                    if server.poll() is None:
+                        run_windows.stop_tree(server)
+                    commands["fixture"] = server.returncode
+            require(commands["fixture"] == 0, f"fixture shutdown failed: {commands['fixture']}")
+            require(commands["browser"] in (0, 1), f"browser exited unexpectedly: {commands['browser']}")
+        report["stage"] = "closed"
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f"Stopped at {report['stage']}: {exc}", flush=True)
+    finally:
+        report["ended_utc"] = now_utc()
+        ops_path = output / "operations.json"
+        if ops_path.is_file():
+            try:
+                ops_raw = ops_path.read_bytes()
+                report["operations_sha256"] = sha256_hex(ops_raw)
+                ops = decode_json(ops_raw)
+                if isinstance(ops, dict):
+                    report["edge"] = ops.get("edge")
+                    if report["stage"] == "closed":
+                        checked = validate_operations_data(
+                            ops,
+                            expected_ids=expected_ids,
+                            candidate_sha=candidate_sha,
+                            product_sha=product_sha,
+                            uat_pr=uat_pr,
+                            runner_sha=runner_sha,
+                            folder=output,
+                        )
+                        report["item_statuses"] = checked["item_statuses"]
+                        report["summary"] = checked["summary"]
+            except Exception as exc:
+                print(f"Operations evidence validation error: {exc}", flush=True)
+                report["stage"] = "validation_failed"
+        receipt_bytes = write_json(receipt_path, report)
+        receipt_hash = sha256_hex(receipt_bytes)
+
+    if report["stage"] == "closed":
+        try:
+            verify_summary = verify_bundle(
+                output,
+                receipt_hash,
+                candidate_sha=candidate_sha,
+                product_sha=product_sha,
+                uat_pr=uat_pr,
+                scope=scope,
+                runner_sha=runner_sha,
+                allow_item_failures=False,
+            )
+            exit_code = 0 if verify_summary["failed"] == 0 else 1
+        except Exception as exc:
+            print(f"Receipt verification reported: {exc}", flush=True)
+            exit_code = 1
+    else:
+        exit_code = 1
+
+    print(f"Operations Receipt SHA-256 {receipt_hash}", flush=True)
+    print(
+        json.dumps(
+            {
+                "stage": report["stage"],
+                "run_id": run_id,
+                "commands": commands,
+                "summary": report["summary"],
+                "acceptance": "pending",
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    return exit_code
+
+
+def _run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=60,
+    )
+
+
+def _extract_single_match(pattern: str, text: str, label: str) -> re.Match[str]:
+    matches = list(re.finditer(pattern, text, flags=re.MULTILINE))
+    require(len(matches) == 1, f"expected exactly 1 {label} row in README, found {len(matches)}")
+    return matches[0]
+
+
+def parse_readme_evidence_record(readme_text: str) -> dict[str, object]:
+    tool_sha = _extract_single_match(
+        r"^\|\s*工具基準／PR #120 候選 `C`\s*\|\s*`([0-9a-fA-F]+)`",
+        readme_text,
+        "pinned tool SHA",
+    ).group(1)
+    require(tool_sha == EXPECTED_TOOL_SHA, f"README tool SHA mismatch: {tool_sha}")
+
+    product_sha = _extract_single_match(
+        r"^\|\s*受測產品合併版 `M`\s*\|\s*`([0-9a-fA-F]+)`",
+        readme_text,
+        "pinned product SHA",
+    ).group(1)
+    require(product_sha == EXPECTED_PRODUCT_SHA, f"README product SHA mismatch: {product_sha}")
+
+    evidence_sha = _extract_single_match(
+        r"^\|\s*收證提交（Commit A）\s*\|\s*`([^`]+)`\s*\|$",
+        readme_text,
+        "Commit A SHA",
+    ).group(1)
+
+    run_match = _extract_single_match(
+        r"^\|\s*Run／attempt\s*\|\s*\[(\d+)\]\([^)]+\)／(\d+)\s*\|$",
+        readme_text,
+        "Run/attempt",
+    )
+    run_id = int(run_match.group(1))
+    attempt = int(run_match.group(2))
+    require(run_id > 0 and attempt > 0, "README run_id and attempt must be positive integers")
+
+    receipt_sha256 = _extract_single_match(
+        r"^\|\s*主控台 Operations Receipt SHA-256\s*\|\s*`([0-9a-f]{64})`\s*\|$",
+        readme_text,
+        "receipt SHA-256",
+    ).group(1)
+
+    expected_ids = SCOPES[FULL_SCOPE]
+    summary_match = _extract_single_match(
+        rf"^\|\s*{len(expected_ids)} 項結果統計\s*\|\s*\*\*`passed: (\d+)`、`failed: (\d+)`、`not_run: (\d+)`\*\*\s*\|$",
+        readme_text,
+        f"{len(expected_ids)}-item summary",
+    )
+    passed, failed, not_run = map(int, summary_match.groups())
+    require(passed + failed + not_run == len(expected_ids), "README summary total mismatch")
+
+    collect_exit_code = int(
+        _extract_single_match(
+            r"^\|\s*`collect` 退出碼\s*\|\s*`([01])`（[^）]+）\s*\|$",
+            readme_text,
+            "collect exit code",
+        ).group(1)
+    )
+    expected_exit = 1 if failed > 0 else 0
+    require(collect_exit_code == expected_exit, "README collect exit code mismatch")
+
+    row_pattern = re.compile(
+        rf"^\|[ \t]*`({ITEM_ID_PATTERN})`[ \t]*\|[ \t]*`(passed|failed|not_run)`[ \t]*\|[^\r\n]*\|[ \t]*([^|\r\n]+?)[ \t]*\|$"
+    )
+    item_statuses: dict[str, str] = {}
+    failed_items: list[dict[str, str]] = []
+    for line in readme_text.splitlines():
+        match = row_pattern.match(line)
+        if match is None:
+            continue
+        item_id, status, notes = match.group(1), match.group(2), match.group(3)
+        require(item_id not in item_statuses, f"duplicate item ID in README table: {item_id}")
+        item_statuses[item_id] = status
+        if status == "failed":
+            card_match = re.search(r"產品缺陷（`([^`]+)`）", notes)
+            require(card_match is not None and card_match.group(1).strip() != "",
+                    f"README failed item missing product card: {item_id}")
+            failed_items.append({"id": item_id, "product_card": card_match.group(1).strip()})
+
+    expected_set = set(expected_ids)
+    require(set(item_statuses) == expected_set,
+            f"README {len(expected_ids)}-item table mismatch: missing={sorted(expected_set - set(item_statuses))}, extra={sorted(set(item_statuses) - expected_set)}")
+    require(
+        (
+            sum(1 for s in item_statuses.values() if s == "passed"),
+            sum(1 for s in item_statuses.values() if s == "failed"),
+            sum(1 for s in item_statuses.values() if s == "not_run"),
+        ) == (passed, failed, not_run),
+        "README summary disagrees with item table",
+    )
+    return {
+        "evidence_sha": evidence_sha,
+        "tool_sha": tool_sha,
+        "product_sha": product_sha,
+        "run_id": run_id,
+        "attempt": attempt,
+        "receipt_sha256": receipt_sha256,
+        "collect_exit_code": collect_exit_code,
+        "summary": {"total": len(expected_ids), "passed": passed, "failed": failed, "not_run": not_run},
+        "failed_items": failed_items,
+    }
+
+
+def evaluate_readme_only_skip(
+    repo_root: Path,
+    *,
+    head_sha: str,
+    candidate_sha: str,
+    product_sha: str,
+    uat_pr: int,
+    scope: str = FULL_SCOPE,
+    event_name: str = "pull_request",
+    evidence_sha: str | None = None,
+) -> dict[str, object]:
+    check_sha_binding(candidate_sha, product_sha, uat_pr)
+    require(scope in SCOPES, f"unknown scope: {scope}")
+
+    def _no_skip(reason: str, *, ev_sha: str | None = None, changed: list[str] | None = None, record: dict[str, object] | None = None):
+        return {
+            "skip": False,
+            "reason": reason,
+            "head_sha": head_sha,
+            "evidence_sha": ev_sha,
+            "changed_files": changed if changed is not None else [],
+            "record": record,
+        }
+
+    if event_name != "pull_request":
+        return _no_skip(f"event_name {event_name!r} is not pull_request; never skip")
+    if scope != FULL_SCOPE:
+        return _no_skip(f"scope {scope!r} is not {FULL_SCOPE}; never skip")
+    if HEX40.fullmatch(head_sha) is None:
+        return _no_skip(f"invalid head_sha format: {head_sha!r}")
+
+    shallow_proc = _run_git(repo_root, "rev-parse", "--is-shallow-repository")
+    if shallow_proc.returncode != 0 or shallow_proc.stdout.strip() != b"false":
+        return _no_skip("repository is shallow; full PR head history required")
+    current_head_proc = _run_git(repo_root, "rev-parse", "HEAD")
+    if current_head_proc.returncode != 0 or current_head_proc.stdout.decode("utf-8", "replace").strip() != head_sha:
+        return _no_skip("checked-out HEAD does not match head_sha")
+    if _run_git(repo_root, "cat-file", "-t", head_sha).stdout.strip() != b"commit":
+        return _no_skip(f"head_sha is not a commit: {head_sha}")
+
+    show_proc = _run_git(repo_root, "show", f"{head_sha}:{README_REL_PATH}")
+    if show_proc.returncode != 0:
+        return _no_skip(f"unable to read {README_REL_PATH} at {head_sha}")
+    try:
+        record = parse_readme_evidence_record(show_proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return _no_skip(f"invalid README evidence record: {exc}", ev_sha=evidence_sha)
+
+    target_ev = evidence_sha if evidence_sha is not None else str(record["evidence_sha"])
+    if HEX40.fullmatch(target_ev) is None or target_ev == head_sha:
+        return _no_skip(f"invalid or non-ancestor evidence_sha: {target_ev}", ev_sha=target_ev, record=record)
+    if _run_git(repo_root, "cat-file", "-t", target_ev).stdout.strip() != b"commit":
+        return _no_skip(f"evidence_sha not found: {target_ev}", ev_sha=target_ev, record=record)
+    if _run_git(repo_root, "merge-base", "--is-ancestor", target_ev, head_sha).returncode != 0:
+        return _no_skip(f"evidence_sha {target_ev} is not an ancestor of {head_sha}", ev_sha=target_ev, record=record)
+
+    diff_proc = _run_git(repo_root, "diff", "--name-only", "--no-renames", "-z", target_ev, head_sha)
+    if diff_proc.returncode != 0:
+        return _no_skip("git diff failed", ev_sha=target_ev, record=record)
+    changed_files = [p for p in diff_proc.stdout.decode("utf-8").split("\x00") if p]
+    allowed = {README_REL_PATH, *SIBLING_README_REL_PATHS}
+    if not changed_files:
+        return _no_skip("no changed files", ev_sha=target_ev, changed=changed_files, record=record)
+    non_readme = [p for p in changed_files if p not in allowed]
+    if non_readme:
+        return _no_skip(f"non-README changes: {non_readme}", ev_sha=target_ev, changed=changed_files, record=record)
+    if README_REL_PATH not in changed_files:
+        return _no_skip(f"diff does not include {README_REL_PATH}", ev_sha=target_ev, changed=changed_files, record=record)
+
+    return {
+        "skip": True,
+        "reason": f"evidence_sha {target_ev} is an ancestor of {head_sha} and diff contains only allowed batch README(s): {changed_files}",
+        "head_sha": head_sha,
+        "evidence_sha": target_ev,
+        "changed_files": changed_files,
+        "record": record,
+    }
+
+
+def format_skip_summary(
+    decision: dict[str, object],
+    *,
+    scope: str,
+    uat_pr: int,
+    candidate_sha: str,
+    product_sha: str,
+) -> str:
+    record = decision["record"]
+    require(isinstance(record, dict), "missing record for skip summary")
+    summary = record["summary"]
+    require(isinstance(summary, dict), "missing summary for skip summary")
+    failed_items = record["failed_items"]
+    require(isinstance(failed_items, list), "missing failed_items for skip summary")
+    collect_exit = record["collect_exit_code"]
+    status_label = "失敗／紅燈" if collect_exit != 0 else "無失敗項"
+    changed_desc = "、".join(f"`{p}`" for p in (decision.get("changed_files") or [README_REL_PATH]))
+    lines = [
+        f"### UX4-UAT-DEV-9 remaining operations on hosted Windows Edge ({scope}) — 已略過重複收證",
+        "",
+        "> **本次為略過重複收證（README-only 結果紀錄提交），略過不算通過。**",
+        "",
+        f"- PR head（Commit B）：`{decision['head_sha']}`",
+        f"- 依據收證提交（Commit A）：`{decision['evidence_sha']}`",
+        f"- 差異僅含核准批次 README：{changed_desc}",
+        f"- Commit A Run／attempt：`{record['run_id']}`／`{record['attempt']}`",
+        f"- Commit A Operations Receipt SHA-256：`{record['receipt_sha256']}`",
+        f"- Tool / PR 120 candidate C：`{candidate_sha}`",
+        f"- Product M：`{product_sha}`",
+        f"- UAT PR：#{uat_pr}",
+        f"- Commit A 實際 `collect` 退出碼：`{collect_exit}`（**收證工作{status_label}**）",
+        f"- Commit A {summary['total']} 項統計：`passed: {summary['passed']}`、`failed: {summary['failed']}`、`not_run: {summary['not_run']}`",
+    ]
+    for item in failed_items:
+        lines.append(f"  - `{item['id']}` — `{item['product_card']}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--validate-ops", type=Path, metavar="OPERATIONS_JSON")
+    mode.add_argument("--verify", type=Path)
+    mode.add_argument("--output", type=Path)
+    mode.add_argument("--check-skip", type=Path, metavar="REPO_ROOT")
+    mode.add_argument("--reconcile-matrix", action="store_true")
+
+    parser.add_argument("--tool-root", type=Path)
+    parser.add_argument("--folder", type=Path)
+    parser.add_argument("--candidate-sha", default=EXPECTED_TOOL_SHA)
+    parser.add_argument("--product-sha", default=EXPECTED_PRODUCT_SHA)
+    parser.add_argument("--uat-pr", type=int, default=EXPECTED_UAT_PR)
+    parser.add_argument("--scope", choices=sorted(SCOPES), default=FULL_SCOPE)
+    parser.add_argument("--runner-sha")
+    parser.add_argument("--sha256")
+    parser.add_argument("--allow-item-failures", action="store_true")
+    parser.add_argument("--reject-not-run", action="store_true")
+    parser.add_argument("--head-sha")
+    parser.add_argument("--event-name", default="pull_request")
+    parser.add_argument("--evidence-sha")
+    parser.add_argument("--summary-file", type=Path)
+    parser.add_argument("--batch", action="append", type=Path, default=[])
+    parser.add_argument("--require-complete-390", action="store_true")
+    parser.add_argument("--report-json", type=Path)
+    parser.add_argument("--report-md", type=Path)
+    args = parser.parse_args(argv)
+
+    try:
+        if args.validate_ops is not None:
+            check_sha_binding(args.candidate_sha, args.product_sha, args.uat_pr, runner_sha=args.runner_sha)
+            ops = decode_json(check_regular_file(args.validate_ops.resolve(), args.validate_ops.name))
+            checked = validate_operations_data(
+                ops,
+                expected_ids=SCOPES[args.scope],
+                candidate_sha=args.candidate_sha,
+                product_sha=args.product_sha,
+                uat_pr=args.uat_pr,
+                runner_sha=args.runner_sha,
+                folder=args.folder.resolve() if args.folder is not None else None,
+            )
+            print(json.dumps({
+                "schema": SCHEMA,
+                "scope": args.scope,
+                "run_id": checked["run_id"],
+                "runner_sha": checked["runner_sha"],
+                "summary": checked["summary"],
+                "item_statuses": checked["item_statuses"],
+            }, ensure_ascii=False))
+            return 0
+
+        if args.reconcile_matrix:
+            report = reconcile_matrix(
+                args.batch,
+                product_sha=args.product_sha,
+                candidate_sha=args.candidate_sha,
+                uat_pr=args.uat_pr,
+                require_complete_390=args.require_complete_390,
+            )
+            if args.report_json is not None:
+                write_json(args.report_json.resolve(), report)
+            if args.report_md is not None:
+                args.report_md.resolve().write_text(format_reconciliation_markdown(report), encoding="utf-8")
+            compact = {k: v for k, v in report.items() if k != "items"}
+            compact["item_index_count"] = len(report["items"])  # type: ignore[arg-type]
+            print(json.dumps(compact, ensure_ascii=False))
+            return 0
+
+        if args.check_skip is not None:
+            if not args.head_sha:
+                parser.error("--check-skip requires --head-sha")
+            decision = evaluate_readme_only_skip(
+                args.check_skip.resolve(),
+                head_sha=args.head_sha,
+                candidate_sha=args.candidate_sha,
+                product_sha=args.product_sha,
+                uat_pr=args.uat_pr,
+                scope=args.scope,
+                event_name=args.event_name,
+                evidence_sha=args.evidence_sha,
+            )
+            if decision["skip"] is True and args.summary_file is not None:
+                with args.summary_file.open("a", encoding="utf-8") as fh:
+                    fh.write(format_skip_summary(
+                        decision,
+                        scope=args.scope,
+                        uat_pr=args.uat_pr,
+                        candidate_sha=args.candidate_sha,
+                        product_sha=args.product_sha,
+                    ))
+            print(json.dumps(decision, ensure_ascii=False))
+            return 0
+
+        if args.verify is not None:
+            if not args.sha256:
+                parser.error("--verify requires --sha256")
+            result = verify_bundle(
+                args.verify.resolve(),
+                args.sha256,
+                candidate_sha=args.candidate_sha,
+                product_sha=args.product_sha,
+                uat_pr=args.uat_pr,
+                scope=args.scope,
+                runner_sha=args.runner_sha,
+                allow_item_failures=args.allow_item_failures,
+                reject_not_run=args.reject_not_run,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        if args.tool_root is None or not args.runner_sha:
+            parser.error("capture mode requires --tool-root and --runner-sha")
+        return collect(
+            args.output,
+            args.tool_root,
+            candidate_sha=args.candidate_sha,
+            product_sha=args.product_sha,
+            uat_pr=args.uat_pr,
+            scope=args.scope,
+            runner_sha=args.runner_sha,
+        )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+        print(f"Rejected: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli())
