@@ -1,7 +1,7 @@
 import { useId, useRef, useState, useSyncExternalStore } from "react";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  checkAcceptance, publicDocument, planActions, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
+  checkAcceptance, publicDocument, planActions, planStates, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
   validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
@@ -419,51 +419,83 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
   </section>;
 }
 
-const planStates: Record<string, string> = {
-  draft: "方案草案", pending_approval: "待核准", returned: "已退回", effective: "可承接", scheduled: "尚未生效",
-  suspended: "暫停新承接", capacity_insufficient: "容量不足", expired: "已到期",
-  source_unavailable: "容量來源待確認", superseded: "已有新版",
-};
-
 type PlanProps = { fetcher: typeof fetch; source: PlanSource };
 
+type PlanSession = { id: number; attempted: Set<string> };
+const planSessions = new WeakMap<typeof fetch, PlanSession>();
+
 export function ServicePlanWorkbench(props: PlanProps) {
-  if (!props.source?.scope || !validId(props.source.id)) return <StatePanel kind="denied" reference="S13.1" />;
-  return <ServicePlan key={JSON.stringify(props.source)} {...props} />;
+  const {source, fetcher} = props;
+  if (typeof source?.scope !== "string" || !source.scope.trim() || source.scope.trim() !== source.scope
+    || !validId(source.id)) return <StatePanel kind="denied" reference="S13.1" />;
+  let session = planSessions.get(fetcher);
+  if (!session) planSessions.set(fetcher, session = {id: ++nextSlot, attempted: new Set()});
+  return <ServicePlan key={session.id + JSON.stringify(source)} {...props} session={session} />;
 }
 
-function ServicePlan({ fetcher, source }: PlanProps) {
+function ServicePlan({ fetcher, source, session }: PlanProps & {session: PlanSession}) {
   const [record, show] = useState<Awaited<ReturnType<typeof planRequest>>>();
   const [message, report] = useState("");
   const [busy, pending] = useState(false);
-  const attempted = useRef(false);
+  const [failure, fail] = useState<"failed" | "denied" | "changed" | "unknown">();
+  const [readAt, timestamp] = useState("");
+  const running = useRef(false);
   const { operation, version } = source;
-  const ready = !attempted.current && operation && Object.hasOwn(planActions, operation) && (operation === "create_service_plan"
-    ? version === 0 && !record : record?.version === version);
+  const token = JSON.stringify([source.scope, source.id, version]);
+  const creating = operation === "create_service_plan" && version === 0;
+  const ready = !failure && !busy && !session.attempted.has(token) && operation
+    && Object.hasOwn(planActions, operation) && (creating ? !record : record?.version === version);
+  const terms = record?.terms;
   async function request(write: boolean) {
-    if (busy || (write && !ready)) return;
-    if (write) attempted.current = true;
+    if (running.current || (write && (!ready || session.attempted.has(token)))) return;
+    if (write && operation) {
+      if (!confirmImpact({subject: source.id + " · " + source.summary, version,
+        amount: terms?.amount ? terms.amount + " " + terms.currency : "依方案原件",
+        effective: terms?.effective_from ?? "依方案原件",
+        consequence: planActions[operation] + "，不變更現有契約。"})) return;
+      session.attempted.add(token);
+    }
+    running.current = true;
     pending(true);
-    show(undefined);
-    report("正在核對方案原件");
+    fail(undefined);
+    report("");
     try {
       const result = await planRequest(fetcher, source, write);
-      if (!write) show(result);
-      report(write ? "已登記，請查閱最新方案" : version !== result.version ? "版本已更新，請重新取得授權" : "");
+      if (write) report("已登記，請查閱最新方案");
+      else {
+        show(result);
+        timestamp(new Date().toISOString());
+        if (version !== result.version) fail("changed");
+      }
     } catch (error) {
-      if (error instanceof QuoteError && [401, 403, 404].includes(error.status)) attempted.current = true;
-      report(error instanceof QuoteError && [401, 403, 404].includes(error.status) ? "無權查閱或處理此方案" :
-        error instanceof QuoteError && [409, 412].includes(error.status) ? "方案版本或條件已變更，請重查原件" :
-          "無法確認結果，請查詢原件，勿重送");
+      const status = error instanceof QuoteError ? error.status : 0;
+      if (!write && status === 404 && creating && error instanceof QuoteError && error.code === "PLAN_NOT_FOUND") {
+        show(undefined);
+        report("尚未建立此方案");
+      } else if ([401, 403, 404].includes(status)) {
+        show(undefined);
+        fail("denied");
+      } else if ([409, 412].includes(status)) {
+        fail("changed");
+        report("方案版本或條件已變更，請重查原件" + (error instanceof QuoteError && error.detail ? " · " + error.detail : ""));
+      } else fail(write ? "unknown" : "failed");
     } finally {
+      running.current = false;
       pending(false);
     }
   }
-  const terms = record?.terms;
   return <section className="workbench" aria-label="服務方案及容量版本" aria-busy={busy}>
     <h2>服務方案及容量版本</h2>
     <button type="button" disabled={busy} onClick={() => request(false)}>查詢方案原件</button>
-    <p role="status">{message}</p>
+    {busy && <StatePanel kind="loading" title="正在核對方案原件" />}
+    {failure === "denied" && <StatePanel kind="denied" reference="S13.1" />}
+    {failure === "failed" && <StatePanel kind="failed" title="方案查詢失敗" reference="S13.1" retry={() => request(false)} />}
+    {failure === "changed" && <StatePanel kind="changed" viewed={String(version)}
+      current={record && record.version !== version ? String(record.version) : "待重查"} differences={source.summary} />}
+    {failure === "unknown" && <StatePanel kind="unknown" owner="原承辦人" request={source.id}
+      sent="待核對" last={readAt || "尚未查詢"} guidance="請查詢原件，勿重送" />}
+    {message && <p role="status">{message}</p>}
+    {record && <p>上次查詢 · {readAt}</p>}
     {record && terms && <section className="panel">
       <h3>{terms.name} · 第 {record.number} 版 · {planStates[record.status] ?? "待確認"}</h3>
       <dl>
@@ -478,9 +510,8 @@ function ServicePlan({ fetcher, source }: PlanProps) {
       <ol>{record.history.map((item: {aggregate_version: number; evidence_id?: string; operation: PlanAction}) =>
         <li key={item.aggregate_version}>{item.aggregate_version} · {planActions[item.operation]} · {item.evidence_id}</li>)}</ol>
     </section>}
-    {ready && operation && <div className="work-item">
-      <p>待核對原件 · {source.summary} · 狀態版 {version}</p>
-      <button type="button" disabled={busy} onClick={() => request(true)}>{planActions[operation]}</button>
-    </div>}
+    {ready && <p>待核對原件 · {source.summary} · 狀態版 {version}</p>}
+    <ActionBar primary={ready && operation ? {label: planActions[operation], run: () => request(true)} : undefined}
+      condition="請核對最新方案與授權，原操作不會重送。" />
   </section>;
 }

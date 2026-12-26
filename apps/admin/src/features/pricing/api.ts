@@ -44,7 +44,7 @@ export interface QuoteDocument {
 }
 
 export class QuoteError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly reference = "未提供") {
+  constructor(readonly status: number, readonly code: string, readonly reference = "未提供", readonly detail = "") {
     super(code);
   }
 }
@@ -87,7 +87,20 @@ export async function readQuote(fetcher: typeof fetch, id: string, version?: num
     && (value.reason === null || typeof value.reason === "string")
     && Array.isArray(value.receipts) && value.receipts.every((r: Outcome) => outcomes.includes(r))
     && (!value.receipts.length || value.review === "approve"));
-  check((!value.status || statuses.includes(value.status))
+  const period = value.period_conflict;
+  if (period !== undefined) {
+    check(period && ["replace", "next_term"].includes(period.relationship) && date(period.service_start)
+      && period.fee_impact === "pending_approval");
+    const {service_start: start, preceding_service_end: end, affected_start: a, affected_end: b} = period;
+    check(period.status === "unknown" ? end === null && a === null && b === null && period.affected_days === null
+      : date(end) && date(a) && date(b) && a < b && period.affected_days === (Date.parse(b) - Date.parse(a)) / 86400000
+        && (period.status === "break" ? a === end && b === start
+          : period.status === "overlap" && a === start && b <= end));
+  }
+  check((value.delivery_requested === undefined || typeof value.delivery_requested === "boolean")
+    && (value.contract_impact === undefined ||
+      ["contract_review", "application_review", "no_application", "verify_before_action"].includes(value.contract_impact))
+    && (value.status === undefined || statuses.includes(value.status))
     && (value.customer_reason == null || typeof value.customer_reason === "string")
     && [value.changes, value.application_conditions].every(a => a === undefined ||
       (Array.isArray(a) && a.every(item => typeof item === "string")))
@@ -248,6 +261,12 @@ export async function submitQuote(fetcher: typeof fetch, command: QuoteRequest):
   return { ...result, replayed: replayed === "true" };
 }
 
+export const planStates: Record<string, string> = {
+  draft: "方案草案", pending_approval: "待核准", returned: "已退回", effective: "可承接", scheduled: "尚未生效",
+  suspended: "暫停新承接", capacity_insufficient: "容量不足", expired: "已到期",
+  source_unavailable: "容量來源待確認", superseded: "已有新版",
+};
+
 export const planActions = {
   create_service_plan: "建立方案草案", edit_service_plan: "更新方案草案", revise_service_plan: "建立修訂版",
   submit_service_plan: "送方案核准", decide_service_plan: "登錄核決原件",
@@ -284,11 +303,11 @@ export interface PlanReply {
 }
 export async function planRequest(fetcher: typeof fetch, source: PlanSource, write = false): Promise<PlanReply> {
   const { id, operation, reference: ref, version } = source;
-  check(validId(id) && !!source.scope && (version === 0 || validVersion(version)));
+  check(validId(id) && text(source.scope) && (version === 0 || validVersion(version)));
   let url = "/api/v1/pricing/plans/" + id;
   const init: RequestInit = { cache: "no-store", credentials: "same-origin", redirect: "error" };
   if (write) {
-    check(operation && Object.hasOwn(planActions, operation));
+    check(operation && Object.hasOwn(planActions, operation) && (operation === "create_service_plan") === (version === 0));
     const submit = operation === "submit_service_plan";
     check(submit || reference(ref ?? ""));
     url += "/" + operation;
@@ -298,13 +317,25 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, wri
     init.body = JSON.stringify(submit ? {} : /^(create|edit|revise)_/.test(operation) ? { terms_ref: ref } : { evidence_id: ref });
   }
   const response = await fetcher(url, init);
-  if (!response.ok) throw new QuoteError(response.status, "PLAN_UNAVAILABLE");
-  const value = await response.json();
-  check(value.plan_id === id && validVersion(value.version) && response.headers.get("ETag") === `"${value.version}"`
-    && text(value.status) && validVersion(value.number)
-    && (write ? value.version === version + 1 || value.version === version : (
-      value.terms && Array.isArray(value.history) && text(value.terms.name)
-      && (!value.changes || Array.isArray(value.changes)) && (!value.terms.costs || Array.isArray(value.terms.costs)))));
-
+  const value = await response.json().catch(() => null);
+  if (!response.ok) throw new QuoteError(response.status, text(value?.code) ? value.code : "PLAN_UNAVAILABLE",
+    undefined, value?.code === "PLAN_CHANGE_INVALID" && text(value.detail) ? value.detail : "");
+  check(response.status === (write && operation === "create_service_plan" ? 201 : 200)
+    && value?.plan_id === id && validVersion(value.version) && response.headers.get("ETag") === `"${value.version}"`
+    && text(value.digest) && /^[a-f0-9]{64}$/.test(value.digest)
+    && text(value.status) && Object.hasOwn(planStates, value.status) && validVersion(value.number)
+    && value.number <= value.version);
+  if (write) {
+    const replayed = response.headers.get("Idempotency-Replayed");
+    check((replayed === "true" || replayed === "false")
+      && (value.version === version + 1 || (value.version === version && /^(decide|suspend|resume)_/.test(operation!))));
+  } else {
+    check(value.terms && text(value.terms.name) && Array.isArray(value.history)
+      && value.history.every((row: PlanReply["history"][number]) => validVersion(row?.aggregate_version)
+        && Object.hasOwn(planActions, row.operation) && (row.evidence_id == null || text(row.evidence_id)))
+      && (value.changes === undefined || (Array.isArray(value.changes) && value.changes.every(text)))
+      && (value.terms.costs === undefined || (Array.isArray(value.terms.costs)
+        && value.terms.costs.every((cost: {source_ref: string}) => text(cost?.source_ref)))));
+  }
   return value;
 }

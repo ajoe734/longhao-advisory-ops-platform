@@ -878,6 +878,7 @@ test("S13.3 keeps the decision, reason and old consent separate", async t => {
 });
 
 test("S13.1 synthetic 1440×900 DOM requires current version and stops after conflict", async t => {
+  window.confirm = () => true;
   const main = document.querySelector("main");
   const root = createRoot(main);
   t.after(() => act(() => root.unmount()));
@@ -885,7 +886,7 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
   const fetcher = async (path, init) => {
     calls.push({path, init});
     if (init.method === "POST") return problem(412, "STALE_AGGREGATE_VERSION");
-    return Response.json({ plan_id: id, number: 1, version: 2, status: "effective", history: [],
+    return Response.json({ plan_id: id, number: 1, version: 2, digest: head.digest, status: "effective", history: [],
       terms: { name: "合成服務", amount: "1200", currency: "TWD", capacity_limit: 4, capacity_unit: "戶",
         capacity_source_ref: "capacity-v1", service_scope: "研究說明", frequency: "每月",
         effective_from: "2027-01-01", valid_until: "2028-01-01",
@@ -900,7 +901,7 @@ test("S13.1 synthetic 1440×900 DOM requires current version and stops after con
   if (process.env.PRICING_DOM) console.log("S13.1", main.innerHTML);
   await act(async () => main.querySelectorAll("button")[1].click());
   assert.match(main.textContent, /版本或條件已變更/);
-  assert.equal(main.querySelectorAll("button").length, 1);
+  assert.deepEqual([...main.querySelectorAll("button")].map(b => b.textContent), ["查詢方案原件", "比較差異"]);
   assert.equal(calls[1].init.headers["If-Match"], '"2"');
   assert.deepEqual(JSON.parse(calls[1].init.body), {evidence_id:"stop-1"});
 });
@@ -933,3 +934,41 @@ test("S13.1 clears costs on fetcher change and locks unknown writes through remo
   assert.equal(writes,1);
   assert.doesNotMatch(main.textContent,/送方案核准/);
 });
+
+test("S13.1 create survives GET 404, confirms impact and validates the receipt", async t => {
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const source = {id, scope:"sales", version:0, operation:"create_service_plan", reference:"terms", summary:"服務甲"};
+  const calls = [];
+  const fetcher = async (_, init) => {
+    calls.push(init);
+    if (init.method !== "POST") return problem(404, "PLAN_NOT_FOUND");
+    return Response.json({plan_id:id, digest:head.digest, status:"draft", number:1, version:1},
+      {status:201, headers:{ETag:'"1"', "Idempotency-Replayed":"false"}});
+  };
+  const render = scope => act(async () => root.render(createElement(compiled.ServicePlanWorkbench,
+    {source:{...source,scope},fetcher})));
+  await render("  ");
+  assert.equal(main.querySelector("button"), null);
+  await render("sales");
+  await act(async () => main.querySelector("button").click());
+  const create = () => main.querySelector("footer button").click();
+  window.confirm = () => false;
+  await act(async () => create());
+  assert.equal(calls.length,1);
+  window.confirm = text => text.includes("服務甲");
+  await act(async () => create());
+  assert.match(main.textContent,/已登記/);
+  assert.equal(calls[1].headers["If-Match"],'"0"');
+  assert.ok(calls[1].headers["Idempotency-Key"]);
+});
+
+for (const invalid of [{delivery_requested:1}, {contract_impact:"invented"}, {period_conflict:{status:"break"}}]) {
+  test("reject forged quote field " + Object.keys(invalid)[0], async t => {
+    const ui = await mount(t, checker, internal(invalid));
+    await ui.click("讀取最新報價");
+    assert.match(ui.text(), /無法確認報價/);
+    assert.ok(!ui.button("核准此版"));
+  });
+}

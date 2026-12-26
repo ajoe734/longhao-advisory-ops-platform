@@ -363,3 +363,15 @@ test("read-only grants cannot save even with a write adapter", async t => {
   await ui.update({save: async () => 1});
   assert.doesNotMatch(ui.text(), /保存試算/);
 });
+
+for (const [status, label] of [[403,/需要授權/],[409,/條件衝突/],[412,/版本已更新/]]) {
+  test("S13.2 distinguishes save rejection " + status, async t => {
+    const ui = await mount(t, async () => jsonResponse(authorizedBody({saved_version:0}), {etag:'"read-1"'}));
+    await ui.update({save:load("host").createAssessmentSave(async () => problem(status,"blocked"))});
+    const inputs = [...ui.node.querySelectorAll("input")];
+    assert.ok(inputs[0].name && inputs.every(input => input.name === inputs[0].name));
+    await act(async () => ui.button().click());
+    assert.match(ui.text(),label);
+    if (status === 403) assert.doesNotMatch(ui.text(),/TWD/);
+  });
+}
