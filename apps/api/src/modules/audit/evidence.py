@@ -185,13 +185,13 @@ class M14AuditEvidence:
         submitted = datetime.fromisoformat(latest["at"])
         now = utc_now()
         start, end = latest["control_period_start"], latest["control_period_end"]
-        if not finding["created_at"][:10] <= start <= end <= now.date().isoformat():
+        if not finding["created_at"][:10] <= start <= end <= latest["at"][:10]:
             raise PlatformError(409, "AUDIT_OPERATING_PROOF_REQUIRED", "請退回補正缺失建立後的實際控制運作期間。")
         paper = next(item for item in plan["workpapers"] if item["id"] == finding["workpaper_id"])
         subjects = {(item["source"]["aggregate_type"], item["source"]["aggregate_id"])
                     for item in plan["samples"] if item["id"] in paper["sample_ids"]}
         snapshots = {}
-        for row in self._rows(actor, plan, None, correlation_id, recheck_window=(start, end, now)):
+        for row in self._rows(actor, plan, None, correlation_id, recheck_window=(latest["at"][:10], now.date().isoformat(), now)):
             if row["id"] not in ids or (row["aggregate_type"], row["aggregate_id"]) not in subjects:
                 continue
             occurred = datetime.fromisoformat(row["occurred_at"]).astimezone(UTC)
@@ -200,7 +200,7 @@ class M14AuditEvidence:
                 snapshots[row["id"]] = {"snapshot": snapshot, "source_sha256": digest(snapshot),
                                         "captured_at": wire_time(now), "captured_by": str(actor.actor_id)}
         if set(ids) != snapshots.keys():
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取改善提交後、控制期間內且符合底稿主體的新事件。")
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點、符合底稿主體的新事件。")
         return [snapshots[key] for key in ids]
 
     def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str) -> dict:

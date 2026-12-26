@@ -682,11 +682,10 @@ class AuditService:
             submission["control_period_start"] = raw["control_period_start"]
         if "control_period_end" in raw:
             submission["control_period_end"] = raw["control_period_end"]
-        if (
-            "control_period_start" in submission and "control_period_end" in submission
-            and submission["control_period_start"] > submission["control_period_end"]
-        ):
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        earliest, latest = row["created_at"][:10], submission["at"][:10]
+        if not earliest <= raw.get("control_period_start", earliest) <= raw.get("control_period_end", latest) <= latest:
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST",
+                                "控制運作期間須依序填寫，限缺失建立日至提交當日（UTC）。")
         row["submissions"].append({**submission, "sha256": digest(submission)})
         row["state"] = "submitted"
         return self._complete(record, cmd, actor, "remediate", focus_id=row["id"], finding=row)
