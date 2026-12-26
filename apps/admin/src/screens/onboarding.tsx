@@ -480,12 +480,22 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
       : Promise.resolve({ kind: "loading" }),
     { kind: "loading" }, [api, customerId],
   );
-  const applicationId = contract.kind === "ready" ? contract.value.application_id : null;
-  const [refund] = useViewState<RefundTimeline | null | undefined>(
-    () => applicationId ? subscriptionRequest<Progress>(fetcher, `/subscriptions/applications/${encodeURIComponent(applicationId)}`)
-      .then((result) => result.value.refund ?? null).catch(() => undefined) : Promise.resolve(undefined),
-    undefined, [fetcher, applicationId],
+  // Each successful contract read starts a fresh lookup, even for the same
+  // application. Never show the previous snapshot's refund during that lookup.
+  const currentContract = contract.kind === "ready" ? contract.value : null;
+  const [refund, reloadRefund] = useViewState<{ source: Contract; value?: RefundTimeline | null } | null>(
+    async () => {
+      if (!currentContract?.application_id) return null;
+      const source = currentContract;
+      try {
+        const { value } = await subscriptionRequest<Progress>(fetcher, `/subscriptions/applications/${encodeURIComponent(source.application_id)}`);
+        if (value.application_id === source.application_id && value.contract_id === source.id &&
+            (value.refund === null || value.refund?.state)) return { source, value: value.refund };
+      } catch { /* The contract may already be terminated while finance is unavailable. */ }
+      return { source };
+    }, null, [fetcher, currentContract],
   );
+  const freshRefund = refund?.source === currentContract ? refund : null;
   const [changing, setChanging] = useState(false);
   const [changeError, setChangeError] = useState<string | null>(null);
   if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
@@ -510,7 +520,6 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
         setChangeError("契約已修改，請重新載入並比較後再決定。");
       } else if (await run(current)) {
         reload();
-        reloadEntitlements();
       }
     } catch (failure) { setChangeError(changeFailure(failure)); } finally { setChanging(false); }
   };
@@ -536,14 +545,17 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
     {contract.kind === "ready" && contract.value.state === "terminated" &&
       <StatePanel kind="terminal" status="已終止" effective={contract.value.terminated_at ?? "未提供"}
         impact={`契約 ${id} 的對應服務`} />}
-    {contract.kind === "ready" && <CaseDrawer open="契約變更、續期與終止" title="契約變更、續期與終止影響">
-      {/* A new version starts from its own terms and dates. */}
-      <ContractChangePanel key={contract.value.version} contract={contract.value} entitlements={entitlements.kind === "ready" ? entitlements.value : []}
-        refund={refund} busy={changing} error={changeError} onRenew={renew} onTerminate={terminate} />
-    </CaseDrawer>}
+    <CaseDrawer available={contract.kind === "ready"} open="契約變更、續期與終止" title="契約變更、續期與終止影響">
+      {contract.kind === "ready" ? <ContractChangePanel key={contract.value.version} contract={contract.value}
+        entitlements={entitlements.kind === "ready" ? entitlements.value : []}
+        refund={freshRefund?.value} loadingRefund={!freshRefund && !!contract.value.application_id} onReloadRefund={reloadRefund}
+        busy={changing} error={changeError} onRenew={renew} onTerminate={terminate} />
+        : <p role="status">{contract.kind === "loading" ? "契約載入中…" : "契約目前無法確認。"}</p>}
+      <button type="button" disabled={changing || contract.kind === "loading"} onClick={reload}>重新載入契約</button>
+    </CaseDrawer>
     <ContractEntitlementDetail contractState={contract} entitlementsState={entitlements.kind === "ready"
       ? { ...entitlements, value: entitlements.value.filter((row) => row.contract_id === id) } : entitlements}
-      onSuspend={suspend} onReload={() => { reload(); reloadEntitlements(); }} /></>;
+      onSuspend={suspend} onReload={reload} /></>;
 }
 
 export function EntitlementsScreen(props: ScreenProps) {

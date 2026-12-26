@@ -743,3 +743,32 @@ test("S04.3 unavailable rights are not empty and both contracts recover on retry
   await until(() => /RESEARCH_ACCESS.*MODEL_SIGNAL/.test(drawer(ui)), "both rights");
   assert.deepEqual(ui.posts, []);
 });
+
+test("S04.3 reload drops stale refund data while loading, on 503 and on missing or mismatched data", async t => {
+  let finish, reads = 0;
+  const ui = openContract(t, { value: { state: "terminated", terminated_at: at, allowed_actions: [] }, routes: {
+    ["GET " + progressUrl]: () => {
+      reads++;
+      const row = { ...progress, ...active, contract_state: "terminated" };
+      if (reads === 1) return Response.json({ ...row, refund: { state: "review_pending", id: null, confirmed_at: null } });
+      if (reads === 2) return new Promise(resolve => { finish = resolve; });
+      if (reads === 3) return Response.json({ ...row, contract_id: uuid(35) });
+      if (reads === 4) return Response.json({ ...row, refund: undefined });
+      return Response.json(row);
+    },
+  } });
+  await ui.waitFor("退款待查");
+  ui.button("契約變更、續期與終止").click();
+  ui.button("重新載入契約").click();
+  await until(() => !!finish && drawer(ui).includes("目前無法確認"), "loading refund");
+  assert.doesNotMatch(drawer(ui), /退款待查|無退款案件/);
+  finish(problem(503, "unavailable"));
+  for (const n of [2, 3, 4]) {
+    await until(() => reads === n && !ui.button("重新查詢退款").disabled, "unavailable " + n);
+    assert.match(drawer(ui), /退款狀態目前無法確認/);
+    assert.doesNotMatch(drawer(ui), /退款待查|無退款案件/);
+    ui.button("重新查詢退款").click();
+  }
+  await ui.waitFor("無退款案件");
+  assert.deepEqual(ui.posts, []);
+});
