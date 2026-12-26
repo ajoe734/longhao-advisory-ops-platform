@@ -67,12 +67,14 @@ test("EXECUTION_ORDER preserves all 89 IDs and critical mutation ordering invari
   assert.ok(pos("UC-20.return") < pos("UC-20.recovered"));
   assert.ok(pos("UC-20.recovered") < pos("flow-control"));
   assert.ok(pos("F20") < pos("UC-21.recovered"));
+  assert.ok(pos("UC-21.recovered") < pos("UC-16.normal"));
+  assert.ok(pos("UC-16.return") < pos("UC-21.return"));
   assert.ok(pos("F07") < pos("X10"));
   assert.ok(pos("flow-sales") < pos("X10"));
   assert.ok(pos("F12") < pos("X2"));
   assert.ok(pos("receipts") < pos("X2"));
-  assert.ok(pos("X2") < pos("flow-private"));
-  assert.ok(pos("flow-private") < pos("X6"));
+  assert.ok(pos("flow-private") < pos("X2"));
+  assert.ok(pos("X2") < pos("X6"));
   assert.equal(EXECUTION_ORDER.at(-1), "X6");
 });
 
@@ -297,7 +299,7 @@ test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous ma
   assert.match(source, /\/api\/v1\/member-portfolio-workspaces\/\$\{priv\.contract\}\/authorization/);
   assert.doesNotMatch(source, /\?\?\s*["']seeded["']/);
   assert.match(source, /findUnexpectedHttpErrors\(item\.http_responses\)/);
-  assert.match(source, /\["S01", "S02", "S03", "S04", "S05", "S06", "S07"\]/);
+  assert.match(source, /\["S02", "S03", "S04", "S05", "S06", "S07", "S01"\]/);
   assert.doesNotMatch(source, /analytics_visible.*指標口徑/);
   assert.match(source, /if \(recipients\.size >= 2\)/);
   assert.match(source, /if \(!hasNoMatch\)/);

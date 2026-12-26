@@ -321,7 +321,7 @@ def _build_item_contracts(
     contracts["receipts"]["required_roles"] = {"analyst", "service-agent", "delivery-operator", "internal-auditor"}
     contracts["receipts"]["required_http"] = [
         _rule("GET", r"^/api/v1/report-versions/[^/]+$", (200,)),
-        _rule("GET", r"^/api/v1/publications$", (200,)),
+        _rule("GET", r"^/api/v1/publications/[^/]+$", (200,)),
         _rule("GET", r"^/api/v1/deliveries$", (200,)),
         _rule("GET", r"^/api/v1/audit/plans/[^/]+$", (200,)),
     ]
@@ -334,13 +334,13 @@ def _build_item_contracts(
     contracts["flow-model"]["required_http"] = [
         _rule("GET", r"^/api/v1/subscriptions/applications/[^/]+$", (200,)),
         _rule("GET", r"^/api/v1/report-versions/[^/]+$", (200,)),
-        _rule("GET", r"^/api/v1/publications$", (200,)),
+        _rule("GET", r"^/api/v1/publications/[^/]+$", (200,)),
         _rule("GET", r"^/api/v1/deliveries$", (200,)),
-        _rule("GET", r"^/api/v1/customers/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/customers/[^/]+/360$", (200,)),
     ]
     contracts["flow-standard"]["required_roles"] = {"cms-operator", "analyst-signer", "service-supervisor"}
     contracts["flow-standard"]["required_http"] = [
-        _rule("GET", r"^/api/v1/customers/[^/]+$", (200,)),
+        _rule("GET", r"^/api/v1/customers/[^/]+/360$", (200,)),
         _rule("GET", r"^/api/v1/service-cases/[^/]+$", (200,)),
         _rule("GET", r"^/api/v1/analytics/metrics$", (200,)),
         _rule("GET", r"^/api/v1/analytics/metrics/service_cost_per_customer/records$", (200,)),
@@ -390,7 +390,7 @@ def _build_item_contracts(
         "F10": [_rule("GET", r"^/api/v1/subscriptions/applications/[^/]+$", (200,))],
         "F11": [_rule("GET", r"^/api/v1/deliveries$", (200,))],
         "F12": [_rule("GET", r"^/api/v1/member-portfolio-workspaces/[^/]+$", (200,))],
-        "F13": [_rule("GET", r"^/api/v1/customers/[^/]+$", (200,))],
+        "F13": [_rule("GET", r"^/api/v1/customers/[^/]+/360$", (200,))],
         "F14": [_rule("GET", r"^/api/v1/service-cases(?:/.*)?$", (200,))],
         "F15": [_rule("GET", r"^/api/v1/finance/payments/[^/]+/trace$", (200,))],
         "F16": [_rule("GET", r"^/api/v1/aml/cases$", (200,))],
@@ -526,6 +526,7 @@ def _build_item_contracts(
     ]
     contracts["UC-19.exception"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,))]
     contracts["UC-19.return"]["required_http"] = [_rule("GET", r"^/api/v1/people/.+$", (200,))]
+    contracts["UC-19.recovered"]["required_roles"] = {"hr-supervisor", "compliance-supervisor"}
     contracts["UC-19.recovered"]["required_http"] = [
         _rule("POST", r"^/api/v1/people/changes/[^/]+/decision$", (200,), if_match=True),
     ]
