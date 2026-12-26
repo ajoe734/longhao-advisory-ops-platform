@@ -200,11 +200,23 @@ test("S18.2 withdrawing opens tracked work, and each channel is confirmed for it
   const checker = await login(t, "compliance-reviewer");
   await checker.open(item.title);
   await checker.submit("證據不足，轉事故處理", { reason: "合成回執不足" });
-  await checker.seen("事故端尚未受理，本案維持未結", usage);
+  await checker.seen("尚無事故受理回執，本案維持未結", usage);
+  const transfer = (await review(item.view.id)).deviations[0].escalation;
+  const incident = webcrypto.randomUUID();
+  await channel({ kind: "incident_accepted", material_id: item.view.id, escalation_id: transfer.id, incident_id: incident });
+  await checker.press("查詢事故受理與活動支出");
+  await checker.seen(`UC-21 已受理 · 事故 ${incident}`, usage);
+  assert.equal(checker.posts("/escalations").length, 1);
+  assert.match(checker.text(usage), /待撤回 0 · 結果未知 1 · 已確認停止 1/);
+  assert.equal(checker.button("複驗結案"), undefined);
+  await checker.submit(`保存人工核驗：${partner}`, { stopped_at: taipei(Date.parse(second.last_observed_at) - 1000),
+    reason: "合成無效時間", evidence: fresh("合成核驗畫面") });
+  await checker.seen("停止時間不能早於最後一次看到上線的時間", usage);
   await checker.submit(`保存人工核驗：${partner}`, { stopped_at: await afterObservation(second.last_observed_at), reason: "合成人工核驗", evidence: fresh("合成核驗畫面") });
   await checker.seen("待撤回 0 · 結果未知 0 · 已確認停止 2", usage);
   assert.match(checker.text(usage), /人工核驗/);
-  const [manual] = checker.posts("/takedown-verifications");
+  const [early, manual] = checker.posts("/takedown-verifications");
+  assert.ok(Date.parse(early.body.stopped_at) < Date.parse(second.last_observed_at));
   assert.ok(Date.parse(manual.body.stopped_at) > Date.parse(second.last_observed_at));
   assert.equal(checker.button("複驗結案"), undefined);
   await checker.submit("保存申報判斷", { requirement: "required", basis: "合成逐案判斷" });
@@ -372,6 +384,18 @@ test("a half-filled group is refused before anything is sent, and the rest of th
   await maker.seen("已保存使用回執");
   await maker.seen("講者 合成講者 · 資格 synthetic-license-1", usage);
   assert.match(maker.text(usage), /出席 12 人 · 同意聯絡 0 人/);
+  assert.match(maker.text(usage), /尚無 UC-15 支出憑證/);
+  const [actual] = (await review(item.view.id)).uses;
+  const allocation = { kind: "activity_expense", material_id: item.view.id, use_id: actual.id, source_ref: actual.source_ref,
+    voucher_id: webcrypto.randomUUID(), amount_twd_cents: 780, allocation_version: 1 };
+  await channel(allocation);
+  await maker.press("查詢事故受理與活動支出");
+  await maker.seen("與登錄成本不符", usage);
+  assert.ok(maker.text(usage).includes(allocation.voucher_id));
+  await channel({ ...allocation, allocation_version: 2, amount_twd_cents: 900 });
+  await maker.press("查詢事故受理與活動支出");
+  await maker.seen("分攤版次 v2 · 活動實支 NT$ 9.00 · 與登錄成本相符", usage);
+  assert.equal(maker.posts("/uses").length, 1);
 
   const checked = await approved();
   const editor = await login(t, "marketing");

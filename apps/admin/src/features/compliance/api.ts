@@ -65,6 +65,7 @@ export type Observation = {
   observed_at: string; differences: string[];
 };
 export type ReviewedUse = Use & {
+  expense?: { voucher_id: string; allocation_version: number; amount_twd_cents: number };
   content_status: "matched" | "deviated" | "content_unverified"; deviation_id: string | null; filing: Filing;
   match: { use_id: string; readback_reference: string; observations: Observation[] } | null;
   checks: Array<{ use_id: string; status: ReviewedUse["content_status"]; readback_reference: string | null; actor_id: string; at: string }>;
@@ -148,7 +149,8 @@ const problems: Record<string, string> = {
   COMPLIANCE_TAKEDOWN_ALREADY_REQUESTED: "此位置已有原止用要求，請查原結果。",
   COMPLIANCE_TAKEDOWN_ALREADY_CONFIRMED: "此位置已確認停止。",
   COMPLIANCE_TAKEDOWN_LOOKUP_REQUIRED: "須先查詢原撤回結果，才能改採人工核驗。",
-  COMPLIANCE_TAKEDOWN_TIME_INVALID: "停止時間須晚於最後一次看到上線的時間，且不得為未來。",
+  COMPLIANCE_TAKEDOWN_TIME_INVALID: "停止時間不能早於最後一次看到上線的時間，也不能是未來時間。",
+  COMPLIANCE_HANDOFF_UNAVAILABLE: "無法核對事故受理或活動支出，請稍後查詢原件。",
   COMPLIANCE_TAKEDOWN_INCOMPLETE: "仍有通路待撤或結果未知，不能結案。",
   COMPLIANCE_FILING_INCOMPLETE: "申報判斷或必要回執尚未完成。",
   COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED: "參與製作、使用、止用或核驗的人員不能執行此覆核。",

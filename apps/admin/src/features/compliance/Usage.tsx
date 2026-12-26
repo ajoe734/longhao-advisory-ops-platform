@@ -164,8 +164,9 @@ function Case({ commands, view, item }: Command & { item: UsageCase }) {
     <h5>逐通路止用結果</h5>
     <ul>{item.targets.map(target => <Target key={target.id} commands={commands} view={view} item={item} target={target} />)}</ul>
     <Filing commands={commands} view={view} id={item.id} filing={item.filing} subject={subject} />
-    {item.escalation && <p>已轉事故 · {item.escalation.at} · {item.escalation.reason} · {item.escalation.incident_ref
-      ? <>事故 <code>{item.escalation.incident_ref}</code></> : "事故端尚未受理，本案維持未結。"}</p>}
+    {item.escalation && <p>已轉事故 · 轉出編號 <code>{item.escalation.id}</code> · {item.escalation.at} · {item.escalation.reason} · {item.escalation.incident_ref
+      ? <>UC-21 已受理 · 事故 <code>{item.escalation.incident_ref}</code></>
+      : item.state === "open" ? "尚無事故受理回執，本案維持未結。" : "尚無事故受理回執。"}</p>}
     <UsageForm commands={commands} view={view} operation="escalate_compliance_usage_case" path="escalations" subjectId={item.id}
       label="證據不足，轉事故處理" subject={`${subject} 轉事故`} complete="已記錄轉出。本案維持未結。" fields={["reason"]}
       prepare={async data => {
@@ -200,8 +201,13 @@ function UseRow({ commands, view, use }: Command & { use: ReviewedUse }) {
   const subject = `使用 ${use.placement_ref}`;
   return <details data-use={use.content_status}>
     <summary>v{use.revision} · {place(use)} · {contentStatus[use.content_status]} · {use.confirmation ? "已確認" : "未確認"} · {use.used_at}</summary>
-    <p>登錄 {use.actor_id} · 使用證據 <Asset evidence={use.evidence} /> · 成本 {money(use.cost_twd_cents)}</p>
+    <p>登錄 {use.actor_id} · 使用證據 <Asset evidence={use.evidence} /> · 登錄成本 {money(use.cost_twd_cents)}</p>
     {activity && <>
+      <p>來源碼 <code>{use.source_ref}</code> · 使用編號 <code>{use.id}</code> · 轉換 {use.conversions}／{use.opportunities}</p>
+      {use.expense ? <p>UC-15 支出憑證 <code>{use.expense.voucher_id}</code> · 分攤版次 v{use.expense.allocation_version}
+        {" · "}活動實支 {money(use.expense.amount_twd_cents)} · {use.expense.amount_twd_cents === use.cost_twd_cents
+          ? "與登錄成本相符" : <strong role="alert">與登錄成本不符，請財會核對分攤。</strong>}</p>
+        : <p>尚無 UC-15 支出憑證，登錄成本待財會核對。</p>}
       <p>活動 {activity.held_at} ～ {activity.ended_at} · 出席 {activity.attendees} 人 · 同意聯絡 {activity.consent_refs.length} 人（出席不代表同意）</p>
       <ul>{activity.speakers.map((person, index) => <li key={index}>講者 {person.name} · 資格 {person.qualification_ref} · {
         person.qualification_valid_until ? `有效至 ${person.qualification_valid_until}` : "未載明期限"}</li>)}</ul>
@@ -249,6 +255,8 @@ export function Usage({ api, material, changed, restrict }: {
     {failed && <p role="alert">使用紀錄讀取失敗，屬於缺資料，不代表未上線或已停止。{" "}
       <button type="button" onClick={reload}>重新讀取使用紀錄</button></p>}
     {view && <div key={view.version}>
+      {(view.deviations.some(item => item.escalation) || view.uses.some(item => item.activity)) &&
+        <button type="button" onClick={reload} disabled={!!commands.attempt}>查詢事故受理與活動支出</button>}
       <p>{Object.keys(view.policy_status).map(name => policyNames[name] ?? name).join("、")}：公司尚未核定（TBD），以下不作法定期限判定。</p>
       {view.new_use_blocked && <p role="alert">尚有未結的止用案件，暫停新增使用。內部撤回不等於通路已停止，請逐通路確認。</p>}
       {view.deviations.slice().reverse().map(item => <Case key={item.id} commands={commands} view={view} item={item} />)}
@@ -256,6 +264,7 @@ export function Usage({ api, material, changed, restrict }: {
       {view.uses.length === 0 ? <p>已成功讀取，目前沒有使用紀錄。</p> : view.uses.slice().reverse().map(use =>
         <UseRow key={use.id} commands={commands} view={view} use={use} />)}
       <h4>內容相符使用的來源與成本</h4>
+      {view.uses.some(item => item.activity) && <p>以下統計依登錄成本計算，活動實支以各筆財會分攤憑證為準。</p>}
       {view.matched_metrics_by_source.length ? <SourceMetrics rows={view.matched_metrics_by_source} /> : <p>尚無內容相符的使用可計算。</p>}
     </div>}
   </section>;
