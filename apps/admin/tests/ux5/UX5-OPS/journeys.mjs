@@ -11,7 +11,7 @@ export async function exercise(name, page, origin, delivery, capture) {
   };
   async function open(actor, mode) {
     await page.goto(origin + "/admin/?as=" + actor + "#/operations/jobs");
-    await page.locator(".identity select option:checked").waitFor({ state: "attached" });
+    await page.locator(`.identity select option[value="${actor}"]:checked`).waitFor({ state: "attached" });
     assert.equal(await page.locator(".identity select").inputValue(), actor);
     if (mode) await button(mode).click();
   }
@@ -45,6 +45,7 @@ export async function exercise(name, page, origin, delivery, capture) {
     case "delivery": {
       await open("delivery-operator");
       await row(delivery);
+      await root.locator(".recovery-detail").getByText("結果未知", { exact: false }).first().waitFor();
       await see("結果未知");
       const result = await act("查詢原始結果", "query_original");
       assert.equal(result.id, delivery);

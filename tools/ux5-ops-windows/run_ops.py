@@ -10,7 +10,15 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
-CASES = ("denied", "delivery", "vendor", "incident", "privacy", "returned", "drill")
+CASES = {
+    "denied": (1, []),
+    "delivery": (3, ["query_original", "close"]),
+    "vendor": (4, ["submit", "approve", "begin_exit", "check_exit"]),
+    "incident": (2, ["assess", "contain", "preserve"]),
+    "privacy": (2, ["receive", "refresh"]),
+    "returned": (2, ["request", "return"]),
+    "drill": (9, ["request", "approve", "run", "request", "approve", "run", "verify"]),
+}
 
 
 def verify(folder, product, tool):
@@ -21,9 +29,15 @@ def verify(folder, product, tool):
     if set(receipt["cases"]) != set(CASES):
         raise ValueError("incomplete inventory")
     for name, row in receipt["cases"].items():
-        if row["status"] != "passed" or not row["steps"]:
+        count, actions = CASES[name]
+        writes = row["writes"]
+        if (row["status"] != "passed" or len(row["steps"]) != count
+                or [w["action"] for w in writes] != actions
+                or len({w["id"] for w in writes}) != int(bool(actions))):
             raise ValueError(name)
         for index, step in enumerate(row["steps"]):
+            if not step["label"].strip():
+                raise ValueError("label")
             raw = (folder / f"{name}-{index}.png").read_bytes()
             if (not raw.startswith(b"\x89PNG\r\n\x1a\n") or len(raw) < 1000
                     or struct.unpack(">II", raw[16:24]) != (1440, 900)
@@ -46,10 +60,15 @@ def serve():
             raise RuntimeError("synthetic delivery required")
         messages = world.modules["M09"].repository.read(
             lambda state: [m for m in state.deliveries.values() if m.status == "unknown"])
-        if not messages:
+        if len(messages) != 1:
             raise RuntimeError("missing unknown original")
         target = messages[0]
         channel.seed_accepted(target.provider_idempotency_key, "synthetic-ops-original")
+        # Fail the run even when a product caller catches the unexpected send.
+        def forbidden_send(*args, **kwargs):
+            Path("unexpected-send").touch()
+            raise RuntimeError("delivery replay")
+        channel.send = forbidden_send
         Path("delivery.txt").write_text(target.id, encoding="ascii")
         return app, scenarios, records
 
@@ -94,6 +113,8 @@ def main():
             proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
             run_windows.stop_tree(proc)
+    if (product / "unexpected-send").exists():
+        raise RuntimeError("delivery replay")
     if proc.returncode:
         raise RuntimeError("fixture shutdown")
     verify(output, receipt["product"], receipt["tool"])
