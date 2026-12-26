@@ -933,6 +933,7 @@ def service_digest(exchange):
 
 SERVICE_AGENT = "9bcee7e0-5886-55b0-912b-441d98ff7cb9"
 SERVICE_BASE = "/api/v1/service-cases"
+SERVICE_STAGES = {"review-full", "review-outage", "review-due", "invited", "desk"}
 SERVICE_READS = {"queue": "list_service_cases", "detail": "get_service_case",
                  "interactions": "list_case_interactions", "responses": "list_case_responses",
                  "fulfillments": "list_service_fulfillments"}
@@ -1057,13 +1058,148 @@ def service_timeline(row, source, http):
                 and r["sent_at"] is None and r["delivered_at"] is None, "mixed service response")
 
 
+# One 1440x900 walk through S14.1 to S14.3. Each row is what a person must see at that moment: image, stage, actor,
+# case, words shown, words that must not appear, buttons that must be off. Written from S14_1/2/3.txt and UC_14.txt.
+SERVICE_FLOW = (
+    ("schedule-full", "review-full", "service-agent", None, ["顧問已無可約時段", "原承諾仍保留", "容量已滿"], [], ["安排服務"]),
+    ("schedule-outage", "review-outage", "service-agent", None, ["到期義務清單未完整載入", "實際到期件數未知"],
+     ["目前沒有待安排的到期義務"], []),
+    ("schedule-denied", "review-due", "sales", None, ["目前無權查看履約日程"], ["契約年度回顧", "共0筆"], []),
+    ("schedule-empty", "desk", "service-agent", None, ["目前沒有待安排的到期義務", "沒有義務時不另建例行關懷"], ["未完整載入"], []),
+    ("schedule-due", "review-due", "service-agent", None,
+     ["契約年度回顧・待安排", "（改期不會改寫）", "資格有效", "尚無約定紀錄", "有可約時段"], [], ["安排服務"]),
+    ("schedule-unknown", "review-due", "service-agent", None, ["結果未知", "安排服務只能沿用原請求確認結果，不會重複建立"],
+     ["已約定"], ["安排服務"]),
+    ("schedule-booked", "review-due", "service-agent", None, ["契約年度回顧・已約定", "約定・", "已完成0次"], ["結果未知"],
+     ["調整約定時間", "記錄客戶未回覆"]),
+    ("schedule-unanswered", "invited", "service-agent", None, ["契約年度回顧・客戶未回覆", "已送達，客戶未回覆・", "已完成0次"], [],
+     ["調整約定時間"]),
+    ("schedule-moved", "invited", "service-agent", None, ["契約年度回顧・已改期", "原因：客戶改約次日", "（改期不會改寫）"], [],
+     ["調整約定時間"]),
+    ("case-unknown", "desk", "analyst-signer", "question", ["儲存處理（原案v2）結果尚未確認", "請先重讀原案件"],
+     ["作業已記錄。", "約定下一步："], ["儲存處理", "結案"]),
+    ("case-progress", "desk", "analyst-signer", "question",
+     ["作業已記錄。", "約定下一步：回覆風險假設", "原始問題（不可改寫）", "研究報告・有效"], ["結果尚未確認"], ["結案"]),
+    ("case-load-failed", "desk", "service-agent", "handed", ["原案未完整載入，無法確認原問題與前次承諾"],
+     ["Failedtofetch", "案件版本", "合成登入問題"], []),
+    ("case-waiting", "desk", "service-agent", "handed",
+     ["交接佇列資訊", "轉交至資訊・理由login_provider_check", "仍待技術結果，請資訊人員確認原修復任務"], [], ["結案"]),
+    ("case-conflict", "desk", "service-agent", "handed",
+     ["案件已更新，請核對新版本後再送出。", "約定下一步：等待修復證據"], ["不應覆寫", "作業已記錄。"], ["結案"]),
+    ("case-withdrawn", "desk", "service-agent", "withdrawn",
+     ["研究已撤回，不能用於新的回覆", "撤回原因source_data_error", "原引用會保留"], [], ["結案"]),
+    ("case-restricted", "desk", "service-agent", "restricted", ["此事項由專責人員處理中", "專責處理中"],
+     ["synthetic_sensitive_reason", "合成受限事證"], ["結案"]),
+    ("close-refund", "desk", "compliance-reviewer", "refund", ["退款結果待查，財會查原筆", "仍待退款結果，請財會核對並連結原退款"],
+     ["已確認退款"], ["結案"]),
+    ("close-time", "desk", "service-agent", "done", ["（來源紀錄）", "與來源不同的理由", "尚無履約紀錄"], [], ["結案"]),
+    ("close-ready", "desk", "service-agent", "done",
+     ["15分鐘", "來源紀錄18分鐘・校正理由：扣除等待轉接三分鐘", "本輪通知・已送達", "滿意度未知"], ["本案已結案"], ["結案", "重開案件"]),
+    ("close-unknown", "desk", "service-agent", "done", ["結果未知", "→目前v4（已結案）", "新版已不提供原操作"], ["沿用原請求重試"], ["結案"]),
+    ("closed", "desk", "service-agent", "done", ["本案已結案。", "各次處置結果", "已說明原問題與限制"], ["結果未知"], ["結案", "重開案件"]),
+    ("reopened", "desk", "service-agent", "done",
+     ["行政客服與申訴・已重開", "重開・理由same_problem_recurred", "帳單期間再次顯示錯誤", "已說明原問題與限制"], ["本案已結案。"], ["結案"]),
+    ("close-silent", "desk", "service-agent", "silent", ["本案已結案。", "結案・理由customer_no_response", "滿意度未知"], [], ["結案"]),
+    ("cost-estimated", "desk", "service-supervisor", "served",
+     ["暫估成本1160TWD（費用未結，非實際成本）", "預算900", "實際未結"], ["實際成本1160"], []),
+    ("activity", "desk", "service-agent", None, ["已出席・不同意・依現場簽到", "僅保存履約成果，不派銷售案"], ["可受理活動後聯絡"], []),
+)
+# Every write the server received: stage, actor, operation, target, status, replay of the row before it.
+SERVICE_WRITES = (
+    ("review-due", "service-agent", "update_annual_review", "review", 200, False),
+    ("review-due", "service-agent", "update_annual_review", "review", 200, True),
+    ("invited", "service-agent", "update_annual_review", "invited", 200, False),
+    ("invited", "service-agent", "update_annual_review", "invited", 200, False),
+    ("desk", "analyst-signer", "save_case_progress", "question", 200, False),
+    ("desk", "service-agent", "save_case_progress", "handed", 200, False),
+    ("desk", "service-agent", "save_case_progress", "handed", 412, False),
+    ("desk", "service-agent", "record_service_fulfillment", "done", 201, False),
+    ("desk", "service-agent", "resolve_service_case", "done", 200, False),
+    ("desk", "service-agent", "reopen_service_case", "done", 200, False),
+    ("desk", "service-agent", "resolve_service_case", "silent", 200, False),
+    ("desk", "service-agent", "record_activity_attendance", "activity", 200, False),
+)
+SERVICE_FAULTS = [["lost", "POST", "/annual-review"], ["dropped", "POST", "/progress"],
+                  ["dropped", "GET", "/interactions?limit=25"], ["lost", "POST", "/resolution"]]
+
+
+def service_outcomes():
+    """What M13, M10 and M14 must have stored afterwards. Untouched cases stay exactly as seeded."""
+    def case(state, progress=(), resolutions=(), minutes=(), **extra):
+        return dict(state=state, progress=list(progress), resolutions=list(resolutions), minutes=list(minutes), **extra)
+
+    def review(status, *steps):
+        return dict(cases=1, status=status, due_kept=True, steps=list(map(list, steps)), fulfillments=0, sales_unchanged=True)
+
+    return dict(
+        reviews=dict(review=review("scheduled", ("scheduled", None)),
+                     invited=review("rescheduled", ("scheduled", None), ("no_response", None), ("rescheduled", "客戶改約次日"))),
+        cases=dict(question=case("assigned", ["回覆風險假設"]), handed=case("waiting_internal", ["等待修復證據"]),
+                   restricted=case("waiting_internal"), withdrawn=case("new"),
+                   refund=case("waiting_internal", refund="reconciliation_required"),
+                   done=case("reopened", resolutions=["service_provided"], minutes=[[15, 18, "扣除等待轉接三分鐘"]]),
+                   silent=case("resolved", resolutions=["customer_no_response"]),
+                   activity=dict(attendance="attended", follow_up="declined", revisions=1, sales_unchanged=True)))
+
+
+def service_flow(folder, trace, world, evidence):
+    require(isinstance(trace, dict) and isinstance(world, dict), "missing service flow")
+    if trace["result"] == "FAIL":
+        require(trace["stage"] and trace["failure"] in ("timeout", "interaction"), "invalid service flow failure")
+        return f'1440 flow {trace["stage"]} {trace["failure"]}'
+    start, end = (datetime.fromisoformat(trace[k]) for k in ("started", "finished"))
+    require(set(trace) == {"width", "height", "started", "finished", "shots", "faults", "confirms", "external_requests", "result"}
+            and same([trace["width"], trace["height"], trace["external_requests"], trace["result"]], [1440, 900, 0, "PASS"])
+            and start < end, "invalid service flow")
+    # Two confirmations: the first booking and the move. The repeated request must not ask again.
+    require(same(trace["faults"], SERVICE_FAULTS) and same(trace["confirms"], 2), "missing service interruption or confirmation")
+    ids = world["ids"]
+    require([shot["name"] for shot in trace["shots"]] == [row[0] for row in SERVICE_FLOW], "missing service flow screen")
+    images = set()
+    for shot, (name, stage, actor, case, shown, hidden, off) in zip(trace["shots"], SERVICE_FLOW, strict=True):
+        require(set(shot) == {"name", "text", "enabled", "disabled", "entry", "actor", "overflow", "image"}, f"invalid {name} screen")
+        route = "/support" + ("/" + ids["desk"][case] if case else "")
+        require(shot["actor"] == actor and shot["entry"] == f"/admin/?as={actor}#{route}", f"wrong {name} entry")
+        require(all(words in shot["text"] for words in shown) and not any(words in shot["text"] for words in hidden),
+                f"wrong {name} words")
+        require(set(off) <= set(shot["disabled"]) and not set(off) & set(shot["enabled"]), f"wrong {name} controls")
+        require(same(shot["overflow"], 0), f"{name} is wider than the window")
+        path = f"service-{name}-1440.png"
+        evidence[path] = screenshot(folder, path, 1440)
+        require(shot["image"] == evidence[path] and evidence[path] not in images, f"wrong {name} screenshot")
+        images.add(evidence[path])
+    keys = {}
+    require(len(world["http"]) == len(SERVICE_WRITES), "wrong service flow writes")
+    for i, (row, (stage, actor, operation, target, status, replayed)) in enumerate(zip(world["http"], SERVICE_WRITES)):
+        case = ids["desk" if stage == "desk" else target]["case" if stage != "desk" else target]
+        require([row[k] for k in ("stage", "actor", "method", "operation", "status")] == [stage, actor, "POST", operation, status]
+                and row["replayed"] is replayed and f"/{case}/" in row["path"] and row["key"] and row["etag"]
+                and start <= datetime.fromisoformat(row["at"]) <= end, "wrong service flow write")
+        previous = world["http"][i - 1]
+        require(row["key"] not in keys if not replayed else keys[row["key"]] == i - 1
+                and all(row[k] == previous[k] for k in ("path", "etag", "actor")), "wrong service flow replay")
+        keys[row["key"]] = i
+    conflicting, refused = world["http"][5:7]
+    require(conflicting["etag"] == refused["etag"], "wrong service flow conflict")
+    require(same({k: world[k] for k in ("reviews", "cases")}, service_outcomes()), "wrong service flow outcome")
+    return None
+
+
 def service_evidence(folder, context, trace, code, evidence):
     raw = artifact(folder, "service-world.json")
     evidence["service-world.json"] = digest(raw)
     world = decode(raw)
     require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed service world")
-    failure = screen_evidence(folder, trace, code, evidence, "service",
+    walk = trace.get("flow")
+    interrupted = isinstance(walk, dict) and walk["result"] == "FAIL"
+    require(not interrupted or code == 1, "browser exit mismatch")
+    reads_failed = any(check["result"] == "FAIL" for check in trace["checks"])
+    failure = screen_evidence(folder, {k: v for k, v in trace.items() if k != "flow"},
+                              code if reads_failed or not interrupted else 0, evidence, "service",
                               {"queue", "initial", "switch", "reload", "denied"})
+    if failure:
+        return failure
+    failure = service_flow(folder, walk, world.get("flow"), evidence)
     if failure:
         return failure
     initial, other = service_cases(world)

@@ -226,9 +226,11 @@ function formReader(event: FormEvent<HTMLFormElement>) {
 
 function toUtc(local: string) { return new Date(local).toISOString(); }
 
-function readable(error: unknown) {
+function readable(error: unknown, interrupted = "作業失敗，請重試。") {
   if (error instanceof M13ApiError && error.problem.status === 412) return "案件已更新，請核對新版本後再送出。";
-  return error instanceof Error && error.message ? error.message : "作業失敗，請重試。";
+  // The browser words a lost connection or a cut-off body in its own language.
+  if (error instanceof TypeError || error instanceof SyntaxError) return interrupted;
+  return error instanceof Error && error.message ? error.message : interrupted;
 }
 
 async function hashText(text: string) {
@@ -301,7 +303,9 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
           return;
         }
         setSnapshot({ observed, caseRow, contacts, workflow, fulfillments });
-      }, (error: unknown) => { if (active) setLoadError(readable(error)); });
+      }, (error: unknown) => {
+        if (active) setLoadError(readable(error, "原案未完整載入，無法確認原問題與前次承諾。未送出的內容仍會保留。"));
+      });
     return () => { active = false; };
     // The position objects are stable until their own timeline is changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -597,7 +601,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
       }
       setLookup({ status: "ready", receipt: value });
     } catch (failure) {
-      if (request === latest.current) setLookup({ status: "failed", id, message: readable(failure) });
+      if (request === latest.current) setLookup({ status: "failed", id, message: readable(failure, "回執未能載入，請重新查閱。") });
     }
   }
 

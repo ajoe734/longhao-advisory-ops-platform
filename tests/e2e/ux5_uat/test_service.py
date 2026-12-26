@@ -39,6 +39,35 @@ def offline():
         yield
 
 
+@cache
+def walked():
+    """S14.1 to S14.3 through the mounted App and the real composed API, without a listener or a browser.
+
+    Words, buttons, commands and stored results are real. Images are blank and there is no layout, so this is no UAT credit."""
+    from fastapi.testclient import TestClient
+
+    with offline():
+        flow = run.ServiceFlow()
+        client = TestClient(flow)
+        with subprocess.Popen(["node", "apps/admin/tests/service-flow-dom.mjs"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              cwd=receipt.ROOT, text=True, encoding="utf-8") as page:
+            trace = None
+            for line in page.stdout:
+                request = json.loads(line)
+                if "trace" in request:
+                    trace = request["trace"]
+                    break
+                answer = client.request(request["method"], request["path"], content=request["body"],
+                                        headers={**request["headers"], "host": request["host"]})
+                headers = {k: v for k, v in answer.headers.items() if k != "content-length"}
+                page.stdin.write(json.dumps(dict(id=request["id"], status=answer.status_code, body=answer.text, headers=headers)) + "\n")
+                page.stdin.flush()
+        assert page.returncode == 0 and trace
+    for i, shot in enumerate(trace["shots"]):
+        shot["image"] = receipt.digest(image(1440, 10 + i))
+    return trace, json.loads(json.dumps(flow.evidence()))
+
+
 def test_seed_and_authenticated_reads():
     from fastapi.testclient import TestClient
 
@@ -193,15 +222,24 @@ def observations(tmp_path_factory):
             assert actors["service-agent"]["roles"] == ["service_agent"]
             assert actors["sales"]["roles"] == ["sales"] and actors["sales"]["actor_type"] == "human"
             checks = [exercise(client, actors, world, w) for w in receipt.WIDTHS]
-        originals = world.evidence(context)
+        walk, stored = walked()
+        originals = dict(world.evidence(context), flow=stored)
         trace = dict(binding=context, entry=ENTRY, platform="linux", os_version="offline",
-                     headed=False, checks=checks, result="PASS")
+                     headed=False, checks=checks, result="PASS", flow=walk)
         serialized = json.dumps([originals, trace])
         assert all(a["authorization"] not in serialized for a in actors.values())
     return context, rows, trace, originals, bootstrap
 
 
 def artifacts(folder, trace, world=None):
+    # test_runner replays only the reads. It borrows the same offline walk.
+    if "flow" not in trace:
+        trace["flow"], stored = deepcopy(walked())
+        if world is not None:
+            world["flow"] = stored
+    if trace["flow"]:
+        for i, shot in enumerate(trace["flow"]["shots"]):
+            (folder / f"service-{shot['name']}-1440.png").write_bytes(image(1440, 10 + i))
     write_json(folder / "service.json", trace)
     if world is not None:
         write_json(folder / "service-world.json", world)
@@ -433,6 +471,98 @@ def test_reject_service_context(tmp_path, observations, fault, reason):
     artifacts(tmp_path, trace, world)
     with pytest.raises(ValueError, match=reason):
         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+def refuse_flow(folder, observations, reason, change):
+    context, rows, original, source, _ = observations
+    trace, world = deepcopy((original, source))
+    after = change(trace, world)
+    artifacts(folder, trace, world)
+    if after:
+        after(folder)
+    with pytest.raises(ValueError, match=reason):
+        receipt.report(folder, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("index", range(len(receipt.SERVICE_FLOW)), ids=[row[0] for row in receipt.SERVICE_FLOW])
+def test_reject_flow_screen(tmp_path, observations, index):
+    """Every screen is refused without each of its words, with a forbidden one, or with a control it must keep off."""
+    name, *_, shown, hidden, off = receipt.SERVICE_FLOW[index]
+
+    def lose(words):
+        def change(trace, world):
+            shot = trace["flow"]["shots"][index]
+            shot["text"] = shot["text"].replace(words, "")
+        return change
+
+    def add(words):
+        return lambda trace, world: trace["flow"]["shots"][index].update(text=trace["flow"]["shots"][index]["text"] + words)
+
+    def press(label):
+        def change(trace, world):
+            shot = trace["flow"]["shots"][index]
+            shot.update(enabled=[*shot["enabled"], label], disabled=[x for x in shot["disabled"] if x != label])
+        return change
+
+    faults = [*((lose(w), "words") for w in shown), *((add(w), "words") for w in hidden), *((press(b), "controls") for b in off)]
+    assert faults
+    for i, (change, reason) in enumerate(faults):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        refuse_flow(folder, observations, f"wrong {name} {reason}", change)
+
+
+FLOW_FAULTS = {
+    "absent": ("missing service flow", lambda t, w: t.update(flow=None)),
+    "no_server_copy": ("missing service flow", lambda t, w: w.pop("flow")),
+    "failed_but_passed": ("browser exit mismatch", lambda t, w: t["flow"].update(result="FAIL", stage="closed", failure="timeout")),
+    "width": ("invalid service flow", lambda t, w: t["flow"].update(width=1280)),
+    "external": ("invalid service flow", lambda t, w: t["flow"].update(external_requests=1)),
+    "screen_missing": ("missing service flow screen", lambda t, w: t["flow"]["shots"].pop(10)),
+    "screen_swapped": ("missing service flow screen", lambda t, w: t["flow"]["shots"].insert(0, t["flow"]["shots"].pop(1))),
+    "actor": ("wrong case-unknown entry", lambda t, w: t["flow"]["shots"][9].update(actor="service-agent")),
+    "other_case": ("wrong closed entry", lambda t, w: t["flow"]["shots"][20].update(entry=t["flow"]["shots"][22]["entry"])),
+    "too_wide": ("wider than the window", lambda t, w: t["flow"]["shots"][0].update(overflow=12)),
+    "reused_image": ("wrong schedule-outage screenshot",
+                     lambda t, w: t["flow"]["shots"][1].update(image=t["flow"]["shots"][0]["image"])),
+    "missing_image": ("missing evidence service-closed-1440.png",
+                      lambda t, w: lambda folder: (folder / "service-closed-1440.png").unlink()),
+    "never_interrupted": ("missing service interruption", lambda t, w: t["flow"]["faults"].pop()),
+    "asked_again": ("missing service interruption", lambda t, w: t["flow"].update(confirms=3)),
+    "write_missing": ("wrong service flow writes", lambda t, w: w["flow"]["http"].pop()),
+    "booked_twice": ("wrong service flow write", lambda t, w: w["flow"]["http"][1].update(replayed=False)),
+    "new_key": ("wrong service flow replay|missing", lambda t, w: w["flow"]["http"][1].update(key="other")),
+    "conflict_accepted": ("wrong service flow write", lambda t, w: w["flow"]["http"][6].update(status=200)),
+    "conflict_not_stale": ("wrong service flow conflict", lambda t, w: w["flow"]["http"][6].update(etag='"3"')),
+    "stale_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][0].update(at=t["checks"][0]["started"])),
+    "write_actor": ("wrong service flow write", lambda t, w: w["flow"]["http"][4].update(actor="service-agent")),
+    "wrong_target": ("wrong service flow write", lambda t, w: w["flow"]["http"][8].update(path=w["flow"]["http"][10]["path"])),
+    "due_moved": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(due_kept=False)),
+    "second_duty": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["review"].update(cases=2)),
+    "counted_as_done": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(fulfillments=1)),
+    "sale": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["activity"].update(sales_unchanged=False)),
+    "stale_tab_saved": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["handed"]["progress"].append("不應覆寫")),
+    "refund_closed": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["refund"].update(refund="closed")),
+    "closed_twice": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["done"]["resolutions"].append("resolved")),
+    "time_overwritten": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["done"]["minutes"][0].__setitem__(1, 15)),
+}
+
+
+@pytest.mark.parametrize("fault", FLOW_FAULTS)
+def test_reject_flow_evidence(tmp_path, observations, fault):
+    reason, change = FLOW_FAULTS[fault]
+    refuse_flow(tmp_path, observations, reason, lambda trace, world: after if callable(after := change(trace, world)) else None)
+
+
+def test_interrupted_flow_is_a_failure(tmp_path, observations):
+    context, rows, original, source, _ = observations
+    trace = deepcopy(original)
+    trace["result"] = "FAIL"
+    trace["flow"].update(result="FAIL", stage="schedule-booked", failure="timeout")
+    artifacts(tmp_path, trace, source)
+    report = receipt.report(tmp_path, context, rows, [SCREEN], {**COMMANDS, "service": 1})
+    row, = (r for r in report["cases"] if r["case_id"] == SCREEN)
+    assert (row["result"], row["reason"]) == ("FAIL", "1440 flow schedule-booked timeout")
 
 
 @pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])

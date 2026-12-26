@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const [origin, output] = process.argv.slice(2);
-const operator = "service-agent", denied = "sales";
+const operator = "service-agent", denied = "sales", adviser = "analyst-signer", supervisor = "service-supervisor", reviewer = "compliance-reviewer";
 const base = "/api/v1/service-cases";
 const digest = value => createHash("sha256").update(value).digest("hex");
 const exact = (root, text) => root.getByText(text, { exact: true }).waitFor();
@@ -248,12 +248,258 @@ async function service(page, trace, check, actors) {
   await reject("denied-queue", null, null, back, "此佇列不在你的授權範圍。");
 }
 
+// S14.1 to S14.3 with real commands, at 1440 only. Each stage is a separate synthetic App behind its own
+// *.localhost name (run.py ServiceFlow), so these writes never reach the read-only world above.
+// `ui` is the browser here and an offline DOM in apps/admin/tests/service-flow-dom.mjs: both run this one script.
+const AREA = '[aria-label="服務工作區"]', VIEW = '[aria-label="日程視圖"]', DUTY = '[aria-label="選中義務"]';
+const DECIDE = '[aria-label="結案與重開"]', PLAN = '[aria-label="履約日程與待安排工作"]';
+const PROGRESS = 'form[data-draft="save_case_progress"]', WORK = 'form[data-draft="record_service_fulfillment"]';
+
+export async function serviceFlow(ui) {
+  const schedule = async (stage, actor = operator) => {
+    const ids = await ui.open(stage, actor, "/support");
+    await ui.click(AREA, "履約日程");
+    return ids;
+  };
+  const view = name => ui.click(VIEW, name);
+  const select = () => ui.click(`${PLAN} .m13-table tbody button`);
+  const open = (ids, key, actor = operator, title = `${PROGRESS}, ${DECIDE}`) =>
+    ui.open("desk", actor, "/support/" + ids[key]).then(() => ui.see(title));
+
+  // S14.1. What stops a booking comes first, on the same unbooked duty.
+  await schedule("review-full");
+  await select();
+  await ui.see(DUTY, "尚無約定紀錄");
+  await ui.shot("schedule-full", DUTY);
+  await schedule("review-outage");
+  await ui.see(PLAN, "到期義務清單未完整載入");
+  await ui.shot("schedule-outage", PLAN);
+  await schedule("review-due", denied);
+  await ui.see(".screen", "目前無權查看履約日程");
+  await ui.shot("schedule-denied", ".screen");
+  const desk = await schedule("desk");
+  await ui.see(PLAN, "目前沒有待安排的到期義務");
+  await ui.shot("schedule-empty", PLAN);
+
+  const review = await schedule("review-due");
+  await select();
+  await ui.see(DUTY, "尚無約定紀錄");
+  await ui.shot("schedule-due", DUTY);
+  await ui.fill(DUTY + " select", review.slots[0]);
+  await ui.fault("lost", "/annual-review");
+  await ui.click(DUTY, "安排服務");
+  await ui.see(DUTY, "只能沿用原請求確認結果");
+  await ui.shot("schedule-unknown", DUTY);
+  await ui.click(DUTY, "沿用原請求確認結果");
+  await ui.see(PLAN, "目前沒有待安排的到期義務");
+  await view("到期");
+  await select();
+  await ui.see(DUTY, "・時段 ");
+  await ui.shot("schedule-booked", DUTY);
+
+  const invited = await schedule("invited");
+  await view("到期");
+  await select();
+  await ui.fill(DUTY + " form:nth-of-type(2) input", invited.notice);
+  await ui.click(DUTY, "記錄客戶未回覆");
+  await ui.see(PLAN, "客戶未回覆");
+  await view("待客戶");
+  await select();
+  await ui.see(DUTY, "已送達，客戶未回覆");
+  await ui.shot("schedule-unanswered", DUTY);
+  await ui.fill(DUTY + " select", invited.slots[1]);
+  await ui.fill(DUTY + " form:nth-of-type(1) input", "客戶改約次日");
+  await ui.click(DUTY, "調整約定時間");
+  await ui.see(PLAN, "目前沒有符合條件的工作");
+  await view("到期");
+  await select();
+  await ui.see(DUTY, "原因：客戶改約次日");
+  await ui.shot("schedule-moved", DUTY);
+
+  // S14.2. A request that never arrived is sent again unchanged, only after the case was read again.
+  await open(desk, "question", adviser);
+  await ui.fill(PROGRESS + ' [name="note"]', "已核對客戶收到的正式研究版本");
+  await ui.fill(PROGRESS + ' [name="next"]', "回覆風險假設");
+  await ui.fault("dropped", "/progress");
+  await ui.click(PROGRESS, "儲存處理");
+  await ui.see(".screen", "結果尚未確認");
+  await ui.shot("case-unknown", ".screen aside");
+  await ui.click(".screen", "重讀原案件");
+  await ui.click(".screen", "重送原請求");
+  await ui.see(".screen", "作業已記錄。");
+  await ui.shot("case-progress", '[aria-label="原始問題"]');
+
+  await ui.fault("dropped", "/interactions?limit=25");
+  await open(desk, "handed", operator, '[role="alert"]');
+  await ui.shot("case-load-failed", '.screen [role="alert"]');
+  await ui.click(".screen", "重新整理");
+  await ui.click("details.panel > summary");
+  await ui.see(".screen", "轉交至資訊");
+  await ui.shot("case-waiting", "details.panel");
+  await ui.fill(PROGRESS + ' [name="note"]', "較早開啟的分頁");
+  await ui.fill(PROGRESS + ' [name="next"]', "不應覆寫");
+  await ui.elsewhere(operator, "/service-cases/" + desk.handed, "/progress",
+    { note: "資訊回覆仍在查修", next_step: "等待修復證據" });
+  await ui.click(PROGRESS, "儲存處理");
+  await ui.see(".screen", "案件已更新，請核對新版本後再送出。");
+  await ui.shot("case-conflict", '.screen [role="alert"]');
+  await open(desk, "withdrawn");
+  await ui.shot("case-withdrawn", '[data-state="research-unusable"]');
+  await open(desk, "restricted");
+  await ui.click("details.panel > summary");
+  await ui.shot("case-restricted", "details.panel");
+
+  // S14.3.
+  await open(desk, "refund", reviewer, DECIDE);
+  await ui.shot("close-refund", DECIDE);
+  await open(desk, "done");
+  await ui.fill(WORK + ' [name="source"]', "synthetic-call-1");
+  await ui.fill(WORK + ' [name="minutes"]', "15");
+  await ui.see(WORK, "與來源不同的理由");
+  await ui.shot("close-time", WORK);
+  await ui.fill(WORK + ' [name="correction"]', "扣除等待轉接三分鐘");
+  await ui.fill(WORK + ' [name="summary"]', "已說明帳單期間");
+  await ui.click(WORK, "記錄實際履約");
+  await ui.see(".screen", "校正理由：扣除等待轉接三分鐘");
+  await ui.shot("close-ready", DECIDE);
+  const close = async code => {
+    await ui.fill(DECIDE + ' [aria-label="結案類型"]', code);
+    await ui.fill(DECIDE + ' [aria-label="對客處置摘要"]', "已說明原問題與限制");
+    await ui.click(DECIDE, "結案");
+  };
+  await ui.fault("lost", "/resolution");
+  await close("service_provided");
+  await ui.see(DECIDE, "結果未知");
+  await ui.click(DECIDE, "查詢原案並比較");
+  await ui.see(DECIDE, "核對差異，重讀並重新填寫");
+  await ui.shot("close-unknown", DECIDE);
+  await ui.click(DECIDE, "核對差異，重讀並重新填寫");
+  await ui.see(DECIDE, "本案已結案。");
+  await ui.shot("closed", DECIDE);
+  await ui.fill(DECIDE + ' [aria-label="重開類別"]', "same_problem_recurred");
+  await ui.fill(DECIDE + ' [aria-label="原處置不足的具體原因"]', "帳單期間再次顯示錯誤");
+  await ui.click(DECIDE, "重開案件");
+  await ui.see(".screen", "已重開");
+  await ui.shot("reopened", "details.panel");
+  await open(desk, "silent");
+  await close("customer_no_response");
+  await ui.see(DECIDE, "本案已結案。");
+  await ui.shot("close-silent", DECIDE);
+  await open(desk, "served", supervisor, '[aria-label="原案成本"]');
+  await ui.click('[aria-label="原案成本"]', "查看成本明細");
+  await ui.see('[aria-label="原案成本"]', "暫估成本");
+  await ui.shot("cost-estimated", '[aria-label="原案成本"]');
+
+  // UC-14-E.
+  await ui.open("desk", operator, "/support");
+  await ui.click(AREA, "會員活動");
+  await ui.click('[aria-label="會員活動履約"] .m13-table tbody button');
+  const roll = '[aria-label="選中活動"]';
+  await ui.fill(roll + ' [name="attendance"]', "attended");
+  await ui.fill(roll + " fieldset label:nth-of-type(3) select", "declined");
+  await ui.fill(roll + ' [name="evidence"]', desk.signed_in);
+  await ui.fill(roll + ' [name="reason"]', "依現場簽到");
+  await ui.click(roll, "登錄本次紀錄");
+  await ui.see(roll, "僅保存履約成果，不派銷售案");
+  await ui.see(roll, "依現場簽到");
+  await ui.shot("activity", roll);
+}
+
+/** Runs inside the page. What a person can read and press, and whether the layout fits the window. */
+export function observe() {
+  const root = document.querySelector(".screen");
+  const named = off => [...root.querySelectorAll("button")].filter(b => b.matches(":disabled") === off).map(b => b.textContent.trim());
+  return { text: (root.innerText ?? root.textContent).replace(/\s+/g, ""), enabled: named(false), disabled: named(true),
+    entry: location.pathname + location.search + location.hash, actor: document.querySelector(".identity select").value,
+    overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+}
+
+/** Runs inside the page: the same person saves from another tab, on the version that is current there. */
+export async function saveElsewhere([key, path, suffix, body]) {
+  const people = await fetch("/internal/platform/dev-identities").then(r => r.json());
+  const { authorization: Authorization } = people.items.find(row => row.key === key);
+  const current = await fetch("/api/v1" + path, { headers: { Authorization } });
+  const saved = await fetch("/api/v1" + path + suffix, { method: "POST", body: JSON.stringify(body), headers: { Authorization,
+    "Content-Type": "application/json", "If-Match": current.headers.get("ETag"), "Idempotency-Key": "elsewhere-" + Date.now() } });
+  return saved.status;
+}
+
+async function captureFlow(browser) {
+  const port = new URL(origin).port;
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "zh-TW",
+    timezoneId: "Asia/Taipei", serviceWorkers: "block", acceptDownloads: false });
+  const trace = { width: 1440, height: 900, started: new Date().toISOString(), shots: [], faults: [], confirms: 0, external_requests: 0 };
+  let armed = null, unhealthy = false;
+  await context.route("**/*", async route => {
+    const url = new URL(route.request().url());
+    if (url.port !== port || !url.hostname.endsWith(".localhost")) {
+      trace.external_requests++;
+      return route.abort();
+    }
+    if (!armed || !(url.pathname + url.search).endsWith(armed.suffix)) return route.continue();
+    const fault = armed;
+    armed = null;
+    if (fault.fate === "lost") await route.fetch({ maxRedirects: 0 });
+    trace.faults.push([fault.fate, route.request().method(), fault.suffix]);
+    return route.abort("connectionreset");
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  page.on("pageerror", () => { unhealthy = true; });
+  page.on("dialog", dialog => { trace.confirms++; return dialog.accept(); });
+  const at = scope => page.locator(scope).filter({ visible: true }).first();
+  const ui = {
+    async open(stage, actor, path) {
+      trace.stage = stage + path.replace(/\/[0-9a-f-]{36}$/, "/:id");
+      // A new document each time. A changed hash alone would keep the previous stage's session.
+      await page.goto("about:blank");
+      await page.goto(`http://${stage}.localhost:${port}/admin/?as=${actor}#${path}`);
+      await page.locator(".screen").waitFor();
+      return page.evaluate(() => fetch("/internal/service-flow").then(r => r.json()));
+    },
+    click: (scope, name) => (name ? button(at(scope), name) : at(scope)).click(),
+    async fill(selector, value) {
+      const field = at(selector);
+      await field.waitFor();
+      if (await field.evaluate(el => el.tagName) === "SELECT") await field.selectOption(value);
+      else await field.fill(value);
+    },
+    see: (scope, text) => (text ? page.locator(scope).filter({ hasText: text }) : page.locator(scope)).first().waitFor(),
+    fault: async (fate, suffix) => { armed = { fate, suffix }; },
+    async elsewhere(...args) { assert.equal(await page.evaluate(saveElsewhere, args), 200); },
+    async shot(name, target) {
+      trace.stage = name;
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const node = page.locator(target).first();
+      await node.waitFor();
+      await node.evaluate(el => el.scrollIntoView({ block: "center" }));
+      const image = await page.screenshot({ path: join(output, `service-${name}-1440.png`), timeout: 5000, mask: [page.locator(".identity")] });
+      trace.shots.push({ name, ...await page.evaluate(observe), image: digest(image) });
+    },
+  };
+  try {
+    await withinDeadline(serviceFlow(ui), 150000);
+    assert.ok(!armed && !unhealthy);
+    trace.finished = new Date().toISOString();
+    delete trace.stage;
+    trace.result = "PASS";
+  } catch (error) {
+    trace.result = "FAIL";
+    trace.failure = error.name === "TimeoutError" ? "timeout" : "interaction";
+    await page.screenshot({ path: join(output, "service-flow-failure-1440.png"), timeout: 5000, mask: [page.locator(".identity")] }).catch(() => {});
+    console.error("S14 flow", trace.stage, trace.failure);
+  } finally {
+    await context.close();
+  }
+  return trace;
+}
+
 // Playwright's locator timeout does not cover response bodies. Bound each
 // viewport independently so a stalled exchange still leaves a failure trace.
-async function withinDeadline(operation) {
+async function withinDeadline(operation, limit = 60000) {
   let timer;
   const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new DOMException("viewport deadline", "TimeoutError")), 60000);
+    timer = setTimeout(() => reject(new DOMException("viewport deadline", "TimeoutError")), limit);
   });
   try {
     return await Promise.race([operation, deadline]);
@@ -327,6 +573,10 @@ async function main() {
         await context.close();
       }
     }
+    trace.flow = await captureFlow(browser);
+    if (trace.flow.result !== "PASS") process.exitCode = 1;
+    trace.result = process.exitCode === 1 ? "FAIL" : "PASS";
+    writeFileSync(join(output, "service.json"), JSON.stringify(trace, null, 2));
   } finally {
     await browser.close();
   }

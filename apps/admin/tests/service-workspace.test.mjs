@@ -313,6 +313,25 @@ test("S14.2 a case whose history did not load cannot be worked on from memory", 
   assert.ok(button(other, "重新整理"));
 });
 
+test("S14.2 losing the connection while reading explains itself and keeps what was typed", async t => {
+  let down = false;
+  const ui = caseScreen(serviceCase(), { get: { [`/service-cases/${CASE}/interactions`]: () => {
+    if (down) throw new TypeError("Failed to fetch");
+    return page([]);
+  } } });
+  const host = await mount(t, ui.element);
+  await put(host, "note", "尚未送出的事實");
+  down = true;
+  await click(host, "重讀原案");
+  assert.match(host.textContent, /原案未完整載入，無法確認原問題與前次承諾。未送出的內容仍會保留。/);
+  assert.doesNotMatch(host.textContent, /Failed to fetch/);
+  assert.equal(host.querySelector('[data-draft="save_case_progress"]'), null);
+  down = false;
+  await click(host, "重新整理");
+  assert.equal(host.querySelector('[data-draft="save_case_progress"] [name="note"]').value, "尚未送出的事實");
+  assert.equal(ui.posts.length, 0);
+});
+
 // ---- S14.3 ----
 
 test("S14.3 each unfinished item names its owner and keeps closing disabled", async t => {
