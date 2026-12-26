@@ -2,12 +2,12 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
-**結果：第二段（M02 逐服務適合度關卡、暫停來源與 N1／U1）、G17（資料逾期通知與恢復）均已於分支 `antigravity/ux5-match` 完成實作與本機合成驗證（核心、M02 與 `ux5_subscription` 套件皆 0 failed / 0 xfail）。`origin/dev@e72cfeef` 已以一般合併同步（`adff25a5`）並重建契約與通過 parity；`tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` L1390–1400 三項已失效的 `needs_match` 標記亦已依 `9b87d1d0` 移除（保留全部 6 組參數與斷言），原交審卡點已解除，本候選可送 Claude 獨審。新候選的 hosted CI 狀態為 pending，不沿用舊版 `7742b6ff` 的 CI 結果。**
+**結果：第二段（M02 逐服務適合度關卡、暫停來源與 N1／U1）、G17（資料逾期通知與恢復）均已於分支 `antigravity/ux5-match` 完成實作與本機合成驗證（核心、M02 與 `ux5_subscription` 套件皆 0 failed / 0 xfail）。已以一般合併同步最新 `origin/dev@e72cfeef`（`adff25a5`）及 `origin/dev@230d4d6c`（PR #617 `UX5-AUDIT`，`13818f14`）並重建契約與通過 parity（297 操作、559 schema、75 事件、245 驗收案例）；`tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` L1390–1400 三項已失效的 `needs_match` 標記亦已依 `9b87d1d0` 移除（`75bc5eff`，保留全部 6 組參數與斷言），原交審卡點已解除，本候選可送 Claude 獨審。新候選的 hosted CI 狀態為 pending，不沿用舊版 `7742b6ff` 的 CI 結果。**
 
 **兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）仍不得提交**：待合併後以 merge SHA 重跑受影響驗收，並由既有受控 Windows 流程補齊 1440×900 真實瀏覽器收證、hosted CI 補齊新 SHA 的 PG16 多連線與完整套件驗證。
 
-- 實作起點 `53c664e6`；接回 `claude2/ux5-match@40c58b8b`（`67682f87`），並已用一般合併接入 `origin/dev@bf405c5f`（PR #598 `UX5-SUBSCRIPTION` 與 PR #600，`b414e465`）、`origin/dev@4fe36440`（PR #597 `UX5-PEOPLE`，`85eb1764`）、`origin/dev@bbf3943e`（PR #595 `UX5-AML`、#601、#605、#606 `UX5-PEOPLE`，`e1632e58`）及 `origin/dev@e72cfeef`（含 PR #620 `UX5-CATALOG` 與 #622，`adff25a5`）。
-- 續作修正：`4cf154bb` 補改版前評估過濾（`synthetic_projections.py` 對齊 `M01EventConsumer._assessed_before_revision`）、抽出 `SuitabilityStatus.acceptance_status()`、移除舊測試 `required(...)` 包裝並重寫 `service-suspension-reasons.sql` 與 `test_ux5_matching_migration.py`；`7742b6ff` 將 `trg_guard_entitlement_restriction_source` 改為 `AFTER INSERT OR UPDATE`（確保 RLS `WITH CHECK` 先於跨租戶 FK／觸發檢查）並修正測試之 `DELETE,TRUNCATE,REFERENCES,TRIGGER` 權限斷言、`BEGIN;`/`ROLLBACK;` 包裝、`user="postgres"` 切換角色與 `d_man_bad_policy` 改用 `ent2` 避開唯一索引碰撞；本次合併 `origin/dev@e72cfeef` 後重建契約（283 操作、533 schema、75 事件），並依 `9b87d1d0` 移除 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 三項已失效 `needs_match` 標記（未整包拉入隔離整合 bundle）。
+- 實作起點 `53c664e6`；接回 `claude2/ux5-match@40c58b8b`（`67682f87`），並已用一般合併接入 `origin/dev@bf405c5f`（PR #598 `UX5-SUBSCRIPTION` 與 PR #600，`b414e465`）、`origin/dev@4fe36440`（PR #597 `UX5-PEOPLE`，`85eb1764`）、`origin/dev@bbf3943e`（PR #595 `UX5-AML`、#601、#605、#606 `UX5-PEOPLE`，`e1632e58`）、`origin/dev@e72cfeef`（PR #620 `UX5-CATALOG` 與 #622，`adff25a5`）及 `origin/dev@230d4d6c`（PR #617 `UX5-AUDIT`，`13818f14`）。
+- 續作修正：`4cf154bb` 補改版前評估過濾（`synthetic_projections.py` 對齊 `M01EventConsumer._assessed_before_revision`）、抽出 `SuitabilityStatus.acceptance_status()`、移除舊測試 `required(...)` 包裝並重寫 `service-suspension-reasons.sql` 與 `test_ux5_matching_migration.py`；`7742b6ff` 將 `trg_guard_entitlement_restriction_source` 改為 `AFTER INSERT OR UPDATE`（確保 RLS `WITH CHECK` 先於跨租戶 FK／觸發檢查）並修正測試之 `DELETE,TRUNCATE,REFERENCES,TRIGGER` 權限斷言、`BEGIN;`/`ROLLBACK;` 包裝、`user="postgres"` 切換角色與 `d_man_bad_policy` 改用 `ent2` 避開唯一索引碰撞；`75bc5eff` 依 `9b87d1d0` 移除 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 三項已失效 `needs_match` 標記（未整包拉入隔離整合 bundle）；`13818f14` 同步 `origin/dev@230d4d6c` 並解決 `qa/test-catalog.json`（`module_case_count: 231`）後重建契約（297 操作、559 schema、75 事件、245 驗收案例）。
 - 本輪以 PR #613 標記 Ready 並交 Claude 獨審；舊版 `7742b6ff` 之 hosted CI（run `51947335231`）結果不搬移至新版，新候選 SHA 之 hosted CI 為 pending。
 
 ## 需要先知道的事
@@ -305,7 +305,20 @@ Python 3.12.3、Node 22.23.5。Python 命令都設 `PYTHONPATH=.:apps/api/src`�
 | `operational_acceptance_sha` | 未提交 | 不適用（尚未合併） | 待合併後以 merge SHA 重跑並提交 | 缺 merge SHA 與 Windows 1440×900 瀏覽器收證 |
 | `ux_v5_acceptance_report` | 未提交 | 不適用（尚未合併） | 同上 | 同上 |
 
-### 本輪命令與退出碼（`adff25a5` 合併 `origin/dev@e72cfeef` ＋依 `9b87d1d0` 移除 `needs_match`）
+### 本輪命令與退出碼（`13818f14` 合併 `origin/dev@230d4d6c` 同版檢查）
+
+2026-12-27 於 `antigravity/ux5-match`（`13818f14b6d344ed69846f6db6ea2b9da6c51a8d`，已合併 `origin/dev@230d4d6c` PR #617 `UX5-AUDIT`，無匹配／M02／申辦邏輯交疊）執行。**完整 42 分鐘套件是在緊接前一個 commit `75bc5eff`（尚未合入不重疊之 `UX5-AUDIT` `230d4d6c`）執行**，結果見下一節；新候選完整 33-group 與 PG16 多連線 hosted CI 為 **pending**。
+
+| 命令對象（`13818f14`） | 退出碼 | 結果 |
+|---|---|---|
+| `api/build_contracts.py`、`check_contract_generator_parity.py`、`validate_contracts.py`、`validate_docs.py`、`validate_sql.py`、`longhao_platform.main --check` | 各 0 | 14 SQL 檔／2819 語句、297 操作、559 schema、75 事件、245 驗收案例（`module_case_count: 231`＋14 e2e）、182 追蹤列、14/14 模組載入 |
+| `test_ux5_subflow_behavior.py -k "decision_sheet_agrees_with_acceptance_for_two_services or b_e01_assessing_another_service"` | 0 | 7 passed（雙服務 6 例＋`b_e01_assessing_another_service`） |
+| `tests/modules/contracts_entitlements/` | 0 | 49 passed（含 `test_uat_m02_011` 未改） |
+| `tests/modules/matching/`（`test_ux5_service_scope.py`、`test_ux5_overdue_notice.py`、`test_ux5_matching_migration.py`） | 0 | 35 passed、5 skipped（PG16 多連線僅 hosted 跑）、0 failed、0 xfail |
+| `qa/` 共存檢查（`test_ux_v5_matching.py`、`test_ux_v5_audit.py`、`test_ux_v4_shell.py`、`test_ux_v5_workbench_assignment.py`） | 0 | 37 passed |
+| `apps/admin`：`npx tsc -b --noEmit && npx vite build`、`prepare_worktrees.py --base HEAD`、`git diff --check origin/dev..HEAD` | 各 0 | 通過（`dist` built in 2.45s、無空白錯誤） |
+
+### 合併 `230d4d6c` 前完整套件紀錄（`75bc5eff`＝`adff25a5`＋`9b87d1d0` 移除 `needs_match`）
 
 2026-12-27 於 `antigravity/ux5-match`（合併 `origin/dev@e72cfeef` 為 `adff25a5`，並比對 `9b87d1d0` 移除 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 三項已失效 `needs_match` 標記，保留全部參數與斷言）執行：
 
