@@ -1404,3 +1404,41 @@ node --test --test-reporter=spec --test-name-pattern='unknown customer signature
 # F
 node --test --test-reporter=spec --test-name-pattern='customer signature|unknown signature is looked up|signs the unchanged|chooses other terms' apps/admin/tests/subscription-change.test.mjs
 ```
+
+### 11.23 本機回歸與共用契約核對
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5、npm 10.9.9。本輪產品與測試在 `2adb5b7a040eaff220c9610bebf80c61dc0de3e9`，之後兩次提交只補原證據文件。共同基準 `bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`。原 #598 四項退修對照見 §10.1，本次未改動終止核對規則、命令保留或退款讀回。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+# G
+python3 -m pytest -q --tb=short qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py
+# H
+python3 -m pytest -q --tb=short tests/modules/contracts_entitlements
+# I
+npm run build --prefix apps/admin
+node --test --test-concurrency=1 apps/admin/tests/subscription-{change,states}.test.mjs tests/modules/contracts_entitlements/*.test.mjs
+# J
+python3 scripts/validate_docs.py && python3 scripts/validate_contracts.py && python3 scripts/validate_sql.py
+python3 scripts/check_contract_generator_parity.py && python3 -m longhao_platform.main --check
+git diff --check bf405c5f..HEAD
+# K
+D=$(mktemp -d)
+git clone -q --shared --no-checkout "$PWD" "$D/clean"
+git -C "$D/clean" checkout -q --detach "$(git rev-parse HEAD)"
+python3 "$D/clean/scripts/check_public_repository.py"
+# L
+tree=$(git merge-tree --write-tree 2adb5b7a 45780a12)
+mkdir "$D/combined"
+git archive "$tree" api events mocks scripts/check_contract_generator_parity.py | tar -x -C "$D/combined"
+python3 "$D/combined/scripts/check_contract_generator_parity.py"
+```
+
+| 驗收項 | 版本、結果與限制 |
+| --- | --- |
+| G、H | G 於 `2adb5b7a` 47 passed，TestClient 有 httpx 棄用警告。H 於 `92b1c44fa920b0f367cd2c77dff9521e7475efe4` 54 passed。均退出 0。 |
+| I | 建置通過，Vite 提示有大於 500 kB 的 chunk。96 passed、0 failed、0 skipped，均退出 0。本機只跑 JSDOM，Chrome 兩個尺寸交 hosted。 |
+| J、K | J 退出 0。237 驗收案例、271 操作、500 schemas、69 事件、493 正例、510 反例。正式 SQL 14 檔 2819 句語法通過，契約產生器一致，14 模組載入。工作樹直接執行公開檔檢查因原有未追蹤的 `apps/admin/node_modules` 絕對路徑連結退出 1。保留該連結，不加入提交。K 於 `2adb5b7a` 乾淨副本退出 0，2439 檔。 |
+| L | 與 `dev@45780a121279f1521a0f1c13a322b7e811650ea7` 的隔離合併樹 `8fbfccb95fe6b7ef4d1d773499c9efb83b0a0fb1` 產生器一致，退出 0。未修改任一分支。 |
+| 跨卡通知與 G16 | `MATCH@7742b6ff` 的 C-N01 與 `SERVICE@20ad7a9e` 的 D-E03 仍傳一般文件。歸屬 C-E03、F-E01 及機會 F-E04 見 §11.19，`OPPORTUNITY@c1650baa` 的 F-E04 仍把到期瞬間預期為 active。請各原線依 §10.11、§11.18 修正與整合。保留原失敗。 |
+| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 兩項均待交審、同版 CI、合併與合併後重跑。最新草稿 head、測試合併、各 job 及畫面原件由 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607) 對應。§8.7 和 §11.11 的外部限制及制度待定項保留。 |
