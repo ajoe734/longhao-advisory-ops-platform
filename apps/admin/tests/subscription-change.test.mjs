@@ -903,12 +903,27 @@ for (const kind of ["amendments", "termination"]) {
 
 test("S04.3 unavailable rights are not empty and both contracts recover on retry", async t => {
   let available = false;
+  let finishContract;
   const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: () => new Promise(resolve => { finishContract = resolve; }),
     ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => available
       ? Response.json({ items: [entitlement(uuid(31), contractId, "RESEARCH_ACCESS"), entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")],
           next_cursor: null, as_of: at })
       : problem(503, "rights_unavailable"),
   } });
+  await until(() => finishContract, "pending contract");
+  const opener = ui.button("契約變更、續期與終止");
+  const dialog = ui.document.querySelector("dialog");
+  assert.ok(opener.disabled);
+  opener.click();
+  assert.ok(!dialog.open);
+  finishContract(Response.json(contract, { headers: { ETag: '"2"' } }));
+  await until(() => !opener.disabled, "contract loaded");
+  assert.ok(!dialog.open);
+  opener.focus();
+  assert.equal(ui.document.activeElement, opener);
+  opener.click();
+  assert.ok(dialog.open);
   await ui.waitFor("rights_unavailable");
   assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
   assert.match(drawer(ui), /目前無法確認.*rights_unavailable/);

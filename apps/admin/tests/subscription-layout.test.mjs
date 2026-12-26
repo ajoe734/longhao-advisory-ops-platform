@@ -175,8 +175,11 @@ for (const [width, height] of [[1440, 900], [1280, 800]]) {
     // S04.3: dates in Taipei time, overlap is named and blocked, the other contract stays visible.
     let rightsAvailable = false;
     const change = await visit("contract-operator", "/contracts/" + contractId, unavailable, () => rightsAvailable);
-    await change.page.getByRole("button", { name: "契約變更、續期與終止", exact: true }).press("Enter");
+    // The trigger is already rendered while the contract GET is pending.
+    const changeOpener = change.page.getByRole("button", { name: "契約變更、續期與終止", exact: true });
+    await changeOpener.and(change.page.locator("button:enabled")).press("Enter");
     const drawer = change.page.getByRole("dialog", { name: "契約變更、續期與終止影響" });
+    await drawer.waitFor();
     await drawer.getByText(/目前無法確認本契約與其他契約的權益。rights_unavailable/).waitFor();
     assert.doesNotMatch(await drawer.innerText(), /沒有權益紀錄|沒有其他有效契約權益/);
     await check(change.page, "S04.3-rights-unavailable");
