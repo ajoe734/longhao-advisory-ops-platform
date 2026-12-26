@@ -1,9 +1,10 @@
-"""UC-21-G cross-process PostgreSQL 16 recovery, tx faults, concurrency, and G17 verification."""
+"""UC-21-G cross-process PostgreSQL 16 recovery, tx faults, concurrency, actor checks, and G17."""
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -21,20 +22,21 @@ from fastapi.testclient import TestClient
 
 from database.tools.verify_database import ROOT, numbered_migrations
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.bus import CommandBus
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID as TENANT
 from longhao_platform.synthetic_seed import run as seed_world
 from longhao_platform.synthetic_world import existing_world
-from longhao_platform.types import PlatformError
-from modules.recovery import synthetic_drill
+from longhao_platform.types import Command, PlatformError
+from modules.recovery import drill, synthetic_drill
 from modules.recovery.drill import RecoveryDrills
 from modules.recovery.drill_ports import Targets
-from modules.recovery.drill_postgres_repository import PostgresDrillRepository
+from modules.recovery.drill_postgres_repository import (
+    DrillPersistenceConfig,
+    build_persistent_drill_components,
+)
 from modules.recovery.postgres_repository import PostgresConfig
 from modules.recovery.synthetic import DRILL_DUTIES, Duties
-from modules.recovery.synthetic_drill import SyntheticDrills
 
 PROPOSAL_UP = (ROOT / "proposals/ux-v5/ops/drill-persistence.up.sql").read_text(encoding="utf-8")
 SCHEMA = numbered_migrations()
@@ -125,7 +127,7 @@ def cluster():
 
 
 @pytest.fixture
-def pg(cluster, capsys):
+def pg(cluster, capsys, tmp_path):
     uri, template = cluster
     name = "drill_pg_" + uuid4().hex
     with psycopg.connect(uri, dbname="template1", autocommit=True) as root:
@@ -133,15 +135,22 @@ def pg(cluster, capsys):
     admin_dsn = make_conninfo(uri, dbname=name)
     app_dsn = make_conninfo(uri, user=APP, dbname=name)
     wrong_dsn = make_conninfo(uri, user="drill_other_test", dbname=name)
+    batch_dir = tmp_path / "batches"
     with psycopg.connect(admin_dsn, autocommit=True) as admin:
         assert admin.info.server_version // 10000 == 16
         with capsys.disabled():
             print(f"UX5-OPS-DEV-28 drill_pg PG {admin.info.server_version}")
-        yield admin_dsn, app_dsn, wrong_dsn, admin
+        yield admin_dsn, app_dsn, wrong_dsn, admin, batch_dir
 
 
 @contextmanager
-def _mounted(dsn, *, batch=None, targets=None, seed=False, tenant=TENANT):
+def _mounted(dsn, batch_dir, *, targets=None, seed=False, tenant=TENANT):
+    """Mount persistent drill components.
+
+    Note: composition.py and synthetic.py are currently outside this task's 13-file write_scopes,
+    so the test attaches the components built by build_persistent_drill_components() onto
+    runtime._recovery_services pending Supervisor scope expansion.
+    """
     os.environ["LONGHAO_DECISION_SQLITE_PATH"] = ":memory:"
     os.environ.pop("LONGHAO_SYNTHETIC_PEOPLE_DB", None)
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
@@ -149,11 +158,11 @@ def _mounted(dsn, *, batch=None, targets=None, seed=False, tenant=TENANT):
         orig_auth = runtime.authenticator.authenticate
         runtime.authenticator.authenticate = lambda req: replace(orig_auth(req), tenant_id=tenant)
     world = existing_world(runtime)
-    repo = PostgresDrillRepository(runtime.catalog, PostgresConfig(dsn, _SyntheticChain()))
-    source = SyntheticDrills(world, targets=targets, attempt_store=repo)
-    if batch is not None:
-        source.load_batch(*batch)
-    drills = RecoveryDrills(CommandBus(repo), source, Duties(DRILL_DUTIES, lambda _uid: True))
+    config = DrillPersistenceConfig(PostgresConfig(dsn, _SyntheticChain()), Path(batch_dir))
+    repo, bus, source, access = build_persistent_drill_components(
+        runtime.catalog, world, config, Duties(DRILL_DUTIES, lambda _uid: True), targets=targets,
+    )
+    drills = RecoveryDrills(bus, source, access)
     touches = []
 
     def forbidden(*_args, **_kwargs):
@@ -179,6 +188,7 @@ def _mounted(dsn, *, batch=None, targets=None, seed=False, tenant=TENANT):
 def _counts(admin):
     return admin.execute("""
         SELECT (SELECT count(*) FROM recovery.governance_revision WHERE aggregate_type='recovery_drill'),
+               (SELECT count(*) FROM recovery.drill_batch),
                (SELECT count(*) FROM recovery.drill_attempt),
                (SELECT count(*) FROM recovery.drill_report),
                (SELECT count(*) FROM core.idempotency_record WHERE operation='m14.recovery_drill'),
@@ -187,11 +197,10 @@ def _counts(admin):
     """).fetchone()
 
 
-def _proc_interrupt_and_prepare(dsn):
-    with _mounted(dsn, seed=True) as (client, source, _repo):
+def _proc_interrupt_and_prepare(dsn, batch_dir):
+    with _mounted(dsn, batch_dir, seed=True) as (client, source, _repo):
         point = source.points(TENANT)[1]
-        batch = source.export_batch(point.point_id)
-        before_axes = source.side_effect_counts()
+        before_snap = source.side_effect_snapshot()
         uid = uuid4()
         r1 = _send(client, uid, HANDLER, "request", version=0, key="p1-req-0001", point_id=str(point.point_id))
         assert r1.status_code == 200, r1.text
@@ -209,25 +218,28 @@ def _proc_interrupt_and_prepare(dsn):
             r3 = _send(client, uid, HANDLER, "run", version=2, key="p1-run-0001")
         assert (r3.status_code, r3.json()["code"]) == (409, "DRILL_REPORT_MISSING")
         assert calls == 1
-        assert source.side_effect_counts() == before_axes
-        return os.getpid(), uid, batch, before_axes
+        assert source.side_effect_snapshot() == before_snap
+        # Return only pid and drill uid — NO batch passed across processes!
+        return os.getpid(), uid
 
 
-def _proc_retry_interrupted(dsn, uid, batch):
-    with _mounted(dsn, batch=batch) as (client, source, repo):
+def _proc_retry_interrupted(dsn, batch_dir, uid):
+    with _mounted(dsn, batch_dir) as (client, source, repo):
+        before_snap = source.side_effect_snapshot()
         orig_totals = synthetic_drill._totals
         calls = 0
 
-        def count_totals(states):
+        def count_totals(snapshot):
             nonlocal calls
             calls += 1
-            return orig_totals(states)
+            return orig_totals(snapshot)
 
         with patch.object(synthetic_drill, "_totals", side_effect=count_totals):
             same = _send(client, uid, HANDLER, "run", version=2, key="p1-run-0001")
             new = _send(client, uid, HANDLER, "run", version=2, key="p2-run-0002")
         view = client.get(f"{BASE}/{uid}", headers=_auth(HANDLER)).json()
         attempt = repo.get_attempt(TENANT, uid, 1)
+        assert source.side_effect_snapshot() == before_snap
         return (
             os.getpid(),
             (same.status_code, same.json()["code"]),
@@ -240,11 +252,11 @@ def _proc_retry_interrupted(dsn, uid, batch):
         )
 
 
-def _proc_complete_drill(dsn):
-    with _mounted(dsn, seed=True) as (client, source, _repo):
+def _proc_complete_drill(dsn, batch_dir):
+    with _mounted(dsn, batch_dir, seed=True) as (client, source, _repo):
         point = source.points(TENANT)[1]
-        batch = source.export_batch(point.point_id)
         before_axes = source.side_effect_counts()
+        before_snap = source.side_effect_snapshot()
         assert all(v > 0 for v in before_axes.values()), before_axes
         uid = uuid4()
         r1 = _send(client, uid, HANDLER, "request", version=0, key="g17-req-0001", point_id=str(point.point_id))
@@ -256,26 +268,30 @@ def _proc_complete_drill(dsn):
         assert r3.status_code == 200 and r3.json()["status"] == "verifying", r3.text
         r4 = _send(client, uid, VERIFIER, "verify", version=3, key="g17-ver-0001", accepted=True)
         assert r4.status_code == 200 and r4.json()["status"] == "verified", r4.text
+        assert source.side_effect_snapshot() == before_snap
         after_axes = source.side_effect_counts()
         view = client.get(f"{BASE}/{uid}", headers=_auth(HANDLER)).json()
-        return os.getpid(), uid, batch, before_axes, after_axes, r3.json(), view
+        return os.getpid(), uid, before_axes, after_axes, r3.json(), view
 
 
-def _proc_replay_and_read(dsn, uid, batch):
-    with _mounted(dsn, batch=batch) as (client, _source, _repo):
+def _proc_replay_and_read(dsn, batch_dir, uid):
+    with _mounted(dsn, batch_dir) as (client, source, _repo):
+        before_snap = source.side_effect_snapshot()
         orig_totals = synthetic_drill._totals
         calls = 0
 
-        def count_totals(states):
+        def count_totals(snapshot):
             nonlocal calls
             calls += 1
-            return orig_totals(states)
+            return orig_totals(snapshot)
 
         with patch.object(synthetic_drill, "_totals", side_effect=count_totals):
             view = client.get(f"{BASE}/{uid}", headers=_auth(HANDLER))
             replay = _send(client, uid, HANDLER, "run", version=2, key="g17-run-0001")
             stale = _send(client, uid, VERIFIER, "verify", version=2, key="p2-stale-0001", accepted=True)
             unavail = _send(client, uid, HANDLER, "run", version=4, key="p2-unavail-0001")
+        after_snap = source.side_effect_snapshot()
+        assert after_snap == before_snap
         return (
             os.getpid(),
             view.status_code,
@@ -289,19 +305,30 @@ def _proc_replay_and_read(dsn, uid, batch):
         )
 
 
-def _proc_finish_after_fault(dsn, uid, batch):
-    with _mounted(dsn, batch=batch) as (client, _source, _repo):
+def _proc_finish_after_fault(dsn, batch_dir, uid):
+    with _mounted(dsn, batch_dir) as (client, source, _repo):
+        before_snap = source.side_effect_snapshot()
         orig_totals = synthetic_drill._totals
         calls = 0
 
-        def count_totals(states):
+        def count_totals(snapshot):
             nonlocal calls
             calls += 1
-            return orig_totals(states)
+            return orig_totals(snapshot)
 
         with patch.object(synthetic_drill, "_totals", side_effect=count_totals):
             res = _send(client, uid, HANDLER, "run", version=2, key="fault-run-0001")
+        assert source.side_effect_snapshot() == before_snap
         return os.getpid(), res.status_code, res.json(), calls
+
+
+def _proc_run_damaged_cross_process(dsn, batch_dir, uid):
+    with _mounted(dsn, batch_dir) as (client, source, _repo):
+        before_snap = source.side_effect_snapshot()
+        res = _send(client, uid, HANDLER, "run", version=2, key="dmg-run-0001")
+        view = client.get(f"{BASE}/{uid}", headers=_auth(HANDLER)).json()
+        assert source.side_effect_snapshot() == before_snap
+        return os.getpid(), res.status_code, res.json(), view
 
 
 def _spawn(fn, *args):
@@ -310,29 +337,30 @@ def _spawn(fn, *args):
 
 
 def test_cross_process_interruption_blocks_same_and_new_key_retries(pg):
-    _, app_dsn, _, admin = pg
-    pid1, uid, batch, _before_axes = _spawn(_proc_interrupt_and_prepare, app_dsn)
-    assert _counts(admin) == (2, 1, 0, 2, 2, 2)
+    _, app_dsn, _, admin, batch_dir = pg
+    pid1, uid = _spawn(_proc_interrupt_and_prepare, app_dsn, str(batch_dir))
+    assert _counts(admin) == (2, 2, 1, 0, 2, 2, 2)
 
-    pid2, same, new, calls, status, version, unknown, no_report = _spawn(_proc_retry_interrupted, app_dsn, uid, batch)
+    pid2, same, new, calls, status, version, unknown, no_report = _spawn(
+        _proc_retry_interrupted, app_dsn, str(batch_dir), uid
+    )
     assert pid1 != pid2
     assert same == (409, "DRILL_REPORT_MISSING")
     assert new == (409, "DRILL_REPORT_MISSING")
     assert calls == 0
     assert (status, version) == ("approved", 2)
     assert unknown is True and no_report is True
-    assert _counts(admin) == (2, 1, 0, 2, 2, 2)
+    assert _counts(admin) == (2, 2, 1, 0, 2, 2, 2)
 
 
 def test_cross_process_restart_replay_and_g17_side_effect_conservation(pg):
-    _, app_dsn, _, admin = pg
-    pid1, uid, batch, before_axes, after_axes, run_body, view1 = _spawn(_proc_complete_drill, app_dsn)
+    _, app_dsn, _, admin, batch_dir = pg
+    pid1, uid, before_axes, after_axes, run_body, view1 = _spawn(_proc_complete_drill, app_dsn, str(batch_dir))
     assert before_axes == after_axes
     assert view1["attempts"][-1]["target_result"] == "target_not_approved"
     assert view1["attempts"][-1]["report"]["external_effects"] == 0
-    assert _counts(admin) == (4, 1, 1, 4, 4, 4)
+    assert _counts(admin) == (4, 2, 1, 1, 4, 4, 4)
 
-    # Verify single-transaction atomicity (same xmin) across all 4 tables for the run revision.
     xmin_rows = admin.execute("""
         SELECT g.xmin = a.xmin AND a.xmin = o.xmin AND o.xmin = r.xmin
         FROM recovery.governance_revision g
@@ -344,20 +372,51 @@ def test_cross_process_restart_replay_and_g17_side_effect_conservation(pg):
     assert xmin_rows == [(True,)] * 4
 
     pid2, v_code, view2, r_code, replayed, r_body, stale_code, unavail_code, calls = _spawn(
-        _proc_replay_and_read, app_dsn, uid, batch
+        _proc_replay_and_read, app_dsn, str(batch_dir), uid
     )
     assert pid1 != pid2
     assert (v_code, r_code, replayed) == (200, 200, "true")
     assert view2 == view1 and r_body == run_body
     assert (stale_code, unavail_code, calls) == (412, 409, 0)
-    assert _counts(admin) == (4, 1, 1, 4, 4, 4)
+    assert _counts(admin) == (4, 2, 1, 1, 4, 4, 4)
+
+
+def test_cross_process_damaged_batch_fails_integrity_and_tampered_file_refuses_claim(pg):
+    _, app_dsn, _, admin, batch_dir = pg
+    with _mounted(app_dsn, batch_dir, seed=True) as (client, source, repo):
+        damaged, sound = source.points(TENANT)
+        uid = uuid4()
+        assert _send(client, uid, HANDLER, "request", version=0, key="dmg-req-0001", point_id=str(damaged.point_id)).status_code == 200
+        digest = client.get(f"{BASE}/{uid}", headers=_auth(HANDLER)).json()["attempts"][0]["digest"]
+        assert _send(client, uid, SUPERVISOR, "approve", version=1, key="dmg-app-0001", attempt=1, digest=digest).status_code == 200
+
+        uid_tamper = uuid4()
+        assert _send(client, uid_tamper, HANDLER, "request", version=0, key="tmp-req-0001", point_id=str(sound.point_id)).status_code == 200
+        digest_t = client.get(f"{BASE}/{uid_tamper}", headers=_auth(HANDLER)).json()["attempts"][0]["digest"]
+        assert _send(client, uid_tamper, SUPERVISOR, "approve", version=1, key="tmp-app-0001", attempt=1, digest=digest_t).status_code == 200
+
+    # Damaged batch runs in fresh process without passing batch bytes and records batch_integrity failure.
+    _, code, body, view = _spawn(_proc_run_damaged_cross_process, app_dsn, str(batch_dir), uid)
+    assert code == 200 and body["status"] == "failed"
+    rep = view["attempts"][-1]["report"]
+    assert rep["passed"] is False
+    assert [c["code"] for c in rep["checks"] if not c["passed"]] == ["batch_integrity"]
+
+    # Tampering the stored batch file in batch_dir fails with 412 BEFORE claiming recovery.drill_attempt.
+    sound_file = batch_dir / f"{TENANT}_{sound.point_id}.json"
+    tampered = json.loads(sound_file.read_text(encoding="utf-8"))
+    tampered["expected"] = {}
+    sound_file.write_text(json.dumps(tampered), encoding="utf-8")
+    with _mounted(app_dsn, batch_dir) as (client2, _source2, repo2):
+        res = _send(client2, uid_tamper, HANDLER, "run", version=2, key="tmp-run-0001")
+        assert (res.status_code, res.json()["code"]) == (412, "DRILL_PLAN_CHANGED")
+        assert repo2.get_attempt(TENANT, uid_tamper, 1) is None
 
 
 def test_tx_failure_at_each_write_and_commit_recovers_original_report_without_rerun(pg):
-    _, app_dsn, _, admin = pg
-    with _mounted(app_dsn, seed=True) as (client, source, repo):
+    _, app_dsn, _, admin, batch_dir = pg
+    with _mounted(app_dsn, batch_dir, seed=True) as (client, source, repo):
         point = source.points(TENANT)[1]
-        batch = source.export_batch(point.point_id)
         uid = uuid4()
         assert _send(client, uid, HANDLER, "request", version=0, key="fault-req-0001", point_id=str(point.point_id)).status_code == 200
         digest = client.get(f"{BASE}/{uid}", headers=_auth(HANDLER)).json()["attempts"][0]["digest"]
@@ -366,17 +425,17 @@ def test_tx_failure_at_each_write_and_commit_recovers_original_report_without_re
         orig_totals = synthetic_drill._totals
         calls = 0
 
-        def count_totals(states):
+        def count_totals(snapshot):
             nonlocal calls
             calls += 1
-            return orig_totals(states)
+            return orig_totals(snapshot)
 
         faults = (
             ("core.audit_event", False),
             ("core.outbox", False),
             ("core.idempotency_record", False),
             ("recovery.governance_revision", False),
-            ("recovery.governance_revision", True),  # deferred COMMIT trigger
+            ("recovery.governance_revision", True),
         )
         with patch.object(synthetic_drill, "_totals", side_effect=count_totals):
             for table, deferred in faults:
@@ -394,22 +453,71 @@ def test_tx_failure_at_each_write_and_commit_recovers_original_report_without_re
                 try:
                     res = _send(client, uid, HANDLER, "run", version=2, key="fault-run-0001")
                     assert (res.status_code, res.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE"), res.text
-                    # The restore ran once and its original report is durably preserved; revision rolled back.
                     assert calls == 1
-                    assert _counts(admin) == (2, 1, 1, 2, 2, 2)
+                    assert _counts(admin) == (2, 2, 1, 1, 2, 2, 2)
                     assert repo.get_report(TENANT, uid, 1) is not None
                 finally:
                     admin.execute(sql.SQL("DROP TRIGGER fault ON {}").format(target))
 
-    # Fresh process commits v3 using the persisted original report without re-running restore.
-    _, code, body, p2_calls = _spawn(_proc_finish_after_fault, app_dsn, uid, batch)
+    _, code, body, p2_calls = _spawn(_proc_finish_after_fault, app_dsn, str(batch_dir), uid)
     assert (code, body["status"], body["version"], p2_calls) == (200, "verifying", 3, 0)
-    assert _counts(admin) == (3, 1, 1, 3, 3, 3)
+    assert _counts(admin) == (3, 2, 1, 1, 3, 3, 3)
+
+
+def test_authoritative_actor_disabled_and_departed_rejected_before_read_replay_and_claim(pg):
+    _, app_dsn, _, admin, batch_dir = pg
+    handler_id = PERSONAS_BY_KEY[HANDLER].id
+    with _mounted(app_dsn, batch_dir, seed=True) as (client, source, repo):
+        point = source.points(TENANT)[1]
+        # Drill 1: completed for replay checks.
+        uid_done = uuid4()
+        assert _send(client, uid_done, HANDLER, "request", version=0, key="act-req-done", point_id=str(point.point_id)).status_code == 200
+        d1 = client.get(f"{BASE}/{uid_done}", headers=_auth(HANDLER)).json()["attempts"][0]["digest"]
+        assert _send(client, uid_done, SUPERVISOR, "approve", version=1, key="act-app-done", attempt=1, digest=d1).status_code == 200
+        assert _send(client, uid_done, HANDLER, "run", version=2, key="act-run-done").status_code == 200
+
+        # Drill 2: approved, not yet run (must NOT be claimed when actor is disabled/departed).
+        uid_pend = uuid4()
+        assert _send(client, uid_pend, HANDLER, "request", version=0, key="act-req-pend", point_id=str(point.point_id)).status_code == 200
+        d2 = client.get(f"{BASE}/{uid_pend}", headers=_auth(HANDLER)).json()["attempts"][0]["digest"]
+        assert _send(client, uid_pend, SUPERVISOR, "approve", version=1, key="act-app-pend", attempt=1, digest=d2).status_code == 200
+
+        for label, sql_update in (
+            ("disabled", "UPDATE core.actor SET enabled=false WHERE tenant_id=%s AND id=%s"),
+            ("departed", "UPDATE core.actor SET enabled=true, departed_at=now() WHERE tenant_id=%s AND id=%s"),
+        ):
+            admin.execute(sql_update, (TENANT, handler_id))
+            r_list = client.get(BASE, headers=_auth(HANDLER))
+            assert (r_list.status_code, r_list.json()["code"]) == (403, "DRILL_ACCESS_DENIED"), label
+            r_view = client.get(f"{BASE}/{uid_done}", headers=_auth(HANDLER))
+            assert (r_view.status_code, r_view.json()["code"]) == (403, "DRILL_ACCESS_DENIED"), label
+            r_replay = _send(client, uid_done, HANDLER, "run", version=2, key="act-run-done")
+            assert (r_replay.status_code, r_replay.json()["code"]) == (403, "DRILL_ACCESS_DENIED"), label
+            assert "idempotency-replayed" not in r_replay.headers
+            r_run = _send(client, uid_pend, HANDLER, "run", version=2, key="act-run-pend")
+            assert (r_run.status_code, r_run.json()["code"]) == (403, "DRILL_ACCESS_DENIED"), label
+            assert repo.get_attempt(TENANT, uid_pend, 1) is None, label
+
+            # Repository execute() itself must also refuse replay when core.actor is inactive.
+            principal = PERSONAS_BY_KEY[HANDLER].principal()
+            cmd = Command(drill.COMMAND, drill.AGGREGATE, uid_done, 2, "act-run-done", {"action": "run"})
+            with repo.scope(principal, cmd):
+                with pytest.raises(PlatformError, match="DRILL_ACCESS_DENIED"):
+                    repo.execute(cmd, principal, producer="M14", handler=lambda *_a: None)
+
+        # Restore active actor -> read, replay, and claim/run all work normally.
+        admin.execute("UPDATE core.actor SET enabled=true, departed_at=NULL WHERE tenant_id=%s AND id=%s", (TENANT, handler_id))
+        assert client.get(f"{BASE}/{uid_done}", headers=_auth(HANDLER)).status_code == 200
+        ok_replay = _send(client, uid_done, HANDLER, "run", version=2, key="act-run-done")
+        assert ok_replay.status_code == 200 and ok_replay.headers["idempotency-replayed"] == "true"
+        ok_run = _send(client, uid_pend, HANDLER, "run", version=2, key="act-run-pend")
+        assert ok_run.status_code == 200 and ok_run.json()["status"] == "verifying"
+        assert repo.get_attempt(TENANT, uid_pend, 1) is not None
 
 
 def test_security_boundaries_plan_changes_and_fail_closed(pg):
-    _, app_dsn, wrong_dsn, admin = pg
-    with _mounted(app_dsn, seed=True) as (client, source, repo):
+    _, app_dsn, wrong_dsn, admin, batch_dir = pg
+    with _mounted(app_dsn, batch_dir, seed=True) as (client, source, repo):
         point = source.points(TENANT)[1]
         uid = uuid4()
         assert _send(client, uid, HANDLER, "request", version=0, key="sec-req-0001", point_id=str(point.point_id)).status_code == 200
@@ -435,37 +543,36 @@ def test_security_boundaries_plan_changes_and_fail_closed(pg):
             assert repo.get_attempt(TENANT, uid, 1) is None
 
     # Cross-tenant actor cannot see TENANT's drill.
-    with _mounted(app_dsn, tenant=OTHER_TENANT) as (other_client, _, _):
+    with _mounted(app_dsn, batch_dir, tenant=OTHER_TENANT) as (other_client, _, _):
         assert other_client.get(f"{BASE}/{uid}", headers=_auth(HANDLER)).status_code == 403
 
     # Wrong role, privileged superuser role, and unreachable DSN all fail closed with 503.
     for bad_dsn in (wrong_dsn, admin.info.dsn, "postgresql://nobody@127.0.0.1:1/does-not-exist"):
-        with _mounted(bad_dsn) as (bad_client, _, _):
+        with _mounted(bad_dsn, batch_dir) as (bad_client, _, _):
             res = bad_client.get(f"{BASE}/{uid}", headers=_auth(HANDLER))
             assert (res.status_code, res.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")
 
-    # RLS drift on drill_attempt fails closed with 503.
-    admin.execute("ALTER TABLE recovery.drill_attempt NO FORCE ROW LEVEL SECURITY")
-    try:
-        with _mounted(app_dsn) as (drifted_client, _, _):
-            res = drifted_client.get(f"{BASE}/{uid}", headers=_auth(HANDLER))
-            assert (res.status_code, res.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")
-    finally:
-        admin.execute("ALTER TABLE recovery.drill_attempt FORCE ROW LEVEL SECURITY")
+    # RLS drift on drill_batch or drill_attempt fails closed with 503.
+    for drifted_table in ("recovery.drill_batch", "recovery.drill_attempt"):
+        admin.execute(f"ALTER TABLE {drifted_table} NO FORCE ROW LEVEL SECURITY")
+        try:
+            with _mounted(app_dsn, batch_dir) as (drifted_client, _, _):
+                res = drifted_client.get(f"{BASE}/{uid}", headers=_auth(HANDLER))
+                assert (res.status_code, res.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")
+        finally:
+            admin.execute(f"ALTER TABLE {drifted_table} FORCE ROW LEVEL SECURITY")
 
 
 def test_concurrent_competing_run_commands(pg):
-    _, app_dsn, _, admin = pg
-    with _mounted(app_dsn, seed=True) as (left, source, _repo):
+    _, app_dsn, _, admin, batch_dir = pg
+    with _mounted(app_dsn, batch_dir, seed=True) as (left, source, _repo):
         point = source.points(TENANT)[1]
-        batch = source.export_batch(point.point_id)
         uid = uuid4()
         assert _send(left, uid, HANDLER, "request", version=0, key="race-req-0001", point_id=str(point.point_id)).status_code == 200
         digest = left.get(f"{BASE}/{uid}", headers=_auth(HANDLER)).json()["attempts"][0]["digest"]
         assert _send(left, uid, SUPERVISOR, "approve", version=1, key="race-app-0001", attempt=1, digest=digest).status_code == 200
 
-        with _mounted(app_dsn, batch=batch) as (right, _, _):
-            # Same-key race -> exactly one false, one true.
+        with _mounted(app_dsn, batch_dir) as (right, _, _):
             barrier = Barrier(2, timeout=10)
 
             def submit(client, key):
@@ -477,9 +584,8 @@ def test_concurrent_competing_run_commands(pg):
             assert [r.status_code for r in same] == [200, 200]
             assert {r.headers["idempotency-replayed"] for r in same} == {"false", "true"}
             assert same[0].json() == same[1].json()
-            assert _counts(admin) == (3, 1, 1, 3, 3, 3)
+            assert _counts(admin) == (3, 2, 1, 1, 3, 3, 3)
 
-            # Different-key race on a second approved drill -> one 200, one 412.
             uid2 = uuid4()
             assert _send(left, uid2, HANDLER, "request", version=0, key="race2-req-01", point_id=str(point.point_id)).status_code == 200
             digest2 = left.get(f"{BASE}/{uid2}", headers=_auth(HANDLER)).json()["attempts"][0]["digest"]
@@ -494,4 +600,4 @@ def test_concurrent_competing_run_commands(pg):
             with ThreadPoolExecutor(2) as pool:
                 diff = list(pool.map(lambda pair: submit2(*pair), ((left, "race2-key-a1"), (right, "race2-key-b1"))))
             assert sorted(r.status_code for r in diff) == [200, 412]
-            assert _counts(admin) == (6, 2, 2, 6, 6, 6)
+            assert _counts(admin) == (6, 2, 2, 2, 6, 6, 6)

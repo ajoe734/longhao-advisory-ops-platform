@@ -162,6 +162,32 @@ def _insert_revision(db, tenant, uid, version, *, attempts=(1,), action="run", l
         """, (tenant, uid, version, Jsonb(state), Jsonb(response), receipt, audit, event))
 
 
+VALID_EXPECTED_CHECKS = {
+    "record_counts": "10",
+    "research_versions": "a" * 64,
+    "signature_evidence": "b" * 64,
+    "entitlements": "{'active': 1}",
+    "deliveries": "{'sent': 1}",
+    "payments_paid": "100.00",
+    "refunds": "{}",
+    "journal_balance": "0",
+}
+
+
+def _insert_batch(db, tenant, *, point_id=None, batch_sha=None, stored_sha=None,
+                  expected_checks=None, synthetic=True):
+    pid = point_id or uuid4()
+    b_sha = batch_sha or ("a" * 64)
+    s_sha = stored_sha or b_sha
+    checks = VALID_EXPECTED_CHECKS if expected_checks is None else expected_checks
+    db.execute("""
+        INSERT INTO recovery.drill_batch
+          (tenant_id,point_id,label,datasets,batch_sha256,stored_sha256,expected_checks,taken_at,synthetic)
+        VALUES (%s,%s,'synthetic-batch',ARRAY['M02','M07'],%s,%s,%s,now(),%s)
+    """, (tenant, pid, b_sha, s_sha, Jsonb(checks), synthetic))
+    return pid, b_sha
+
+
 def _insert_attempt(db, tenant, uid, attempt, *, point_id=None, batch_sha=None, synthetic=True):
     pid = point_id or uuid4()
     sha = batch_sha or ("a" * 64)
@@ -208,8 +234,8 @@ def test_prior_cases_and_receipts_survive_both_directions(database, official_con
 
         admin.execute(UP)
         admin.execute(GOVERNANCE_SCHEMA_SQL)
-        assert admin.execute("SELECT to_regclass('recovery.drill_attempt')").fetchone()[0] is not None
-        assert admin.execute("SELECT to_regclass('recovery.drill_report')").fetchone()[0] is not None
+        for tbl in ("recovery.drill_batch", "recovery.drill_attempt", "recovery.drill_report"):
+            assert admin.execute("SELECT to_regclass(%s)", (tbl,)).fetchone()[0] is not None
         for root, uid, name, _, body in cases.cases:
             replay = post(client, f"{root}/{uid}", auth(name), body)
             assert replay.status_code == 200 and replay.headers["idempotency-replayed"] == "true"
@@ -222,7 +248,8 @@ def test_prior_cases_and_receipts_survive_both_directions(database, official_con
             assert replay.status_code == 200 and replay.headers["idempotency-replayed"] == "true"
         assert evidence(admin) == before
 
-        for obj in ("recovery.recovery_drill_run_once", "recovery.drill_attempt", "recovery.drill_report"):
+        for obj in ("recovery.recovery_drill_run_once", "recovery.drill_batch",
+                    "recovery.drill_attempt", "recovery.drill_report"):
             assert admin.execute("SELECT to_regclass(%s)", (obj,)).fetchone() == (None,)
         with pytest.raises(psycopg.errors.CheckViolation) as error:
             _insert_revision(admin, TENANT, uuid4(), 1)
@@ -292,9 +319,41 @@ def test_drill_attempt_and_report_rls_immutability_and_downgrade_protection(data
     admin.execute(UP)
     uid = uuid4()
 
+    # expected_checks CHECK rejects empty, missing key, extra key, non-string value, and synthetic=false.
+    with _writer(app_dsn, TENANT) as session:
+        for bad_checks in (
+            {},
+            {k: v for k, v in VALID_EXPECTED_CHECKS.items() if k != "journal_balance"},
+            {**VALID_EXPECTED_CHECKS, "extra_key": "1"},
+            {**VALID_EXPECTED_CHECKS, "record_counts": 10},
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                with session.transaction():
+                    _insert_batch(session, TENANT, expected_checks=bad_checks)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with session.transaction():
+                _insert_batch(session, TENANT, synthetic=False)
+
+    # Inserting a batch metadata row alone blocks DOWN.
+    with _writer(app_dsn, TENANT) as session:
+        point_id, batch_sha = _insert_batch(session, TENANT)
+    _refuse(admin, DOWN, "preserve existing drill evidence")
+
+    # Cross-tenant isolation on drill_batch.
+    with _writer(app_dsn, OTHER) as session:
+        assert session.execute("SELECT point_id FROM recovery.drill_batch").fetchall() == []
+
+    # FK refuses drill_attempt without a matching drill_batch.
+    with _writer(app_dsn, TENANT) as session:
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            _insert_attempt(session, TENANT, uid, 1, point_id=uuid4(), batch_sha=batch_sha)
+    with _writer(app_dsn, TENANT) as session:
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            _insert_attempt(session, TENANT, uid, 1, point_id=point_id, batch_sha="b" * 64)
+
     # Claiming an interrupted attempt (no report, no governance_revision) blocks DOWN.
     with _writer(app_dsn, TENANT) as session:
-        point_id, batch_sha = _insert_attempt(session, TENANT, uid, 1)
+        _insert_attempt(session, TENANT, uid, 1, point_id=point_id, batch_sha=batch_sha)
 
     _refuse(admin, DOWN, "preserve existing drill evidence")
 
@@ -302,7 +361,7 @@ def test_drill_attempt_and_report_rls_immutability_and_downgrade_protection(data
     with _writer(app_dsn, OTHER) as session:
         assert session.execute("SELECT drill_id FROM recovery.drill_attempt").fetchall() == []
         with pytest.raises(psycopg.errors.CheckViolation):
-            _insert_attempt(session, OTHER, uid, 1, synthetic=False)
+            _insert_attempt(session, OTHER, uid, 1, point_id=point_id, batch_sha=batch_sha, synthetic=False)
 
     # Composite FK binds drill_report to the exact claimed (tenant, drill, attempt, point, sha).
     with _writer(app_dsn, TENANT) as session:
@@ -328,8 +387,8 @@ def test_drill_attempt_and_report_rls_immutability_and_downgrade_protection(data
             VALUES (%s,%s,1,%s,%s,true,%s)
         """, (TENANT, uid, point_id, batch_sha, Jsonb({"ok": True})))
 
-    # Append-only privileges: longhao_m14 cannot UPDATE or DELETE attempts or reports.
-    for table in ("recovery.drill_attempt", "recovery.drill_report"):
+    # Append-only privileges: longhao_m14 cannot UPDATE or DELETE batches, attempts, or reports.
+    for table in ("recovery.drill_batch", "recovery.drill_attempt", "recovery.drill_report"):
         with _writer(app_dsn, TENANT) as session:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 session.execute(f"UPDATE {table} SET batch_sha256 = repeat('c', 64)")
@@ -342,7 +401,7 @@ def test_drill_attempt_and_report_rls_immutability_and_downgrade_protection(data
         assert session.execute("SELECT drill_id FROM recovery.drill_report").fetchall() == []
 
     # Superuser UPDATE/DELETE also blocked by evidence mutation triggers.
-    for table in ("recovery.drill_attempt", "recovery.drill_report"):
+    for table in ("recovery.drill_report", "recovery.drill_attempt", "recovery.drill_batch"):
         with pytest.raises(psycopg.errors.CheckViolation, match="append-only evidence"):
             admin.execute(f"DELETE FROM {table}")
     _refuse(admin, DOWN, "preserve existing drill evidence")

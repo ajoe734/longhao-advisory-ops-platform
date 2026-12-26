@@ -22,14 +22,16 @@ BEGIN
     ) OR NOT EXISTS (
         SELECT FROM pg_index WHERE indexrelid = to_regclass('recovery.recovery_drill_run_once')
           AND indrelid = ledger AND indisunique AND indisvalid AND indpred IS NOT NULL
-    ) OR to_regclass('recovery.drill_attempt') IS NULL
+    ) OR to_regclass('recovery.drill_batch') IS NULL
+      OR to_regclass('recovery.drill_attempt') IS NULL
       OR to_regclass('recovery.drill_report') IS NULL THEN
         RAISE EXCEPTION 'unexpected drill schema' USING ERRCODE = '55000';
     END IF;
 
-    LOCK TABLE recovery.drill_attempt, recovery.drill_report IN ACCESS EXCLUSIVE MODE;
+    LOCK TABLE recovery.drill_batch, recovery.drill_attempt, recovery.drill_report IN ACCESS EXCLUSIVE MODE;
 
     IF EXISTS (SELECT FROM recovery.governance_revision WHERE aggregate_type = 'recovery_drill')
+       OR EXISTS (SELECT FROM recovery.drill_batch)
        OR EXISTS (SELECT FROM recovery.drill_attempt)
        OR EXISTS (SELECT FROM recovery.drill_report) THEN
         RAISE EXCEPTION 'preserve existing drill evidence and repair forward' USING ERRCODE = '55000';
@@ -38,6 +40,7 @@ END $$;
 
 DROP TABLE recovery.drill_report;
 DROP TABLE recovery.drill_attempt;
+DROP TABLE recovery.drill_batch;
 DROP INDEX recovery.recovery_drill_run_once;
 ALTER TABLE recovery.governance_revision
     DROP CONSTRAINT expected_drill_kinds,

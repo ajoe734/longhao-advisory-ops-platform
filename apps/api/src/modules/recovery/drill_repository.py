@@ -10,7 +10,14 @@ from uuid import UUID
 from longhao_platform.types import PlatformError
 
 from .cases import wire
-from .drill_ports import AttemptRecord, Check, RecoveryPoint, Report
+from .drill_ports import (
+    EXPECTED_CHECK_CODES,
+    AttemptRecord,
+    BatchManifest,
+    Check,
+    RecoveryPoint,
+    Report,
+)
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -37,8 +44,36 @@ def validate_recovery_point(tenant_id: UUID, point: RecoveryPoint) -> None:
     if (type(point) is not RecoveryPoint or point.synthetic is not True
             or point.tenant_id != tenant_id or not _is_nonzero_uuid(point.point_id)
             or not _is_hash(point.batch_sha256) or not _is_aware(point.taken_at)
-            or not isinstance(point.datasets, tuple) or not point.datasets):
+            or not isinstance(point.label, str) or not point.label.strip()
+            or not isinstance(point.datasets, tuple) or not point.datasets
+            or any(not isinstance(item, str) or not item for item in point.datasets)):
         raise PlatformError(412, "DRILL_PLAN_CHANGED")
+
+
+def validate_expected_checks(expected: object) -> dict[str, str]:
+    if not isinstance(expected, dict) or set(expected.keys()) != set(EXPECTED_CHECK_CODES):
+        raise PlatformError(412, "DRILL_PLAN_CHANGED")
+    for code in EXPECTED_CHECK_CODES:
+        if not isinstance(expected[code], str):
+            raise PlatformError(412, "DRILL_PLAN_CHANGED")
+    return {code: expected[code] for code in EXPECTED_CHECK_CODES}
+
+
+def validate_batch_manifest(tenant_id: UUID, manifest: BatchManifest) -> dict[str, str]:
+    if (type(manifest) is not BatchManifest or not _is_hash(manifest.stored_sha256)
+            or not isinstance(manifest.expected_checks, tuple)
+            or len(manifest.expected_checks) != len(EXPECTED_CHECK_CODES)):
+        raise PlatformError(412, "DRILL_PLAN_CHANGED")
+    validate_recovery_point(tenant_id, manifest.point)
+    mapping: dict[str, str] = {}
+    for pair in manifest.expected_checks:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise PlatformError(412, "DRILL_PLAN_CHANGED")
+        key, value = pair
+        if not isinstance(key, str) or not isinstance(value, str) or key in mapping:
+            raise PlatformError(412, "DRILL_PLAN_CHANGED")
+        mapping[key] = value
+    return validate_expected_checks(mapping)
 
 
 def report_to_json(report: Report) -> dict[str, Any]:
@@ -143,8 +178,37 @@ class InMemoryDrillAttemptStore:
 
     def __init__(self) -> None:
         self._lock = RLock()
+        self._batches: dict[tuple[UUID, UUID], BatchManifest] = {}
         self._attempts: dict[tuple[UUID, UUID, int], AttemptRecord] = {}
         self._reports: dict[tuple[UUID, UUID, int], Report] = {}
+
+    def save_batch(self, manifest: BatchManifest) -> None:
+        if type(manifest) is not BatchManifest:
+            raise PlatformError(412, "DRILL_PLAN_CHANGED")
+        tenant_id = manifest.point.tenant_id if type(manifest.point) is RecoveryPoint else UUID(int=0)
+        validate_batch_manifest(tenant_id, manifest)
+        key = (manifest.point.tenant_id, manifest.point.point_id)
+        with self._lock:
+            existing = self._batches.get(key)
+            if existing is not None:
+                if existing != manifest:
+                    raise PlatformError(412, "DRILL_PLAN_CHANGED")
+                return
+            self._batches[key] = manifest
+
+    def list_batches(self, tenant_id: UUID) -> tuple[BatchManifest, ...]:
+        if not _is_nonzero_uuid(tenant_id):
+            return ()
+        with self._lock:
+            return tuple(
+                manifest for (t_id, _), manifest in self._batches.items() if t_id == tenant_id
+            )
+
+    def get_batch(self, tenant_id: UUID, point_id: UUID) -> BatchManifest | None:
+        if not _is_nonzero_uuid(tenant_id) or not _is_nonzero_uuid(point_id):
+            return None
+        with self._lock:
+            return self._batches.get((tenant_id, point_id))
 
     def claim_attempt(
         self, tenant_id: UUID, drill_id: UUID, attempt: int, point: RecoveryPoint, started_at: datetime

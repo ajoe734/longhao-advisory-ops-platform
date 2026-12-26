@@ -8,6 +8,18 @@ from uuid import UUID
 
 from longhao_platform.types import Principal
 
+EXPECTED_CHECK_CODES = (
+    "record_counts",
+    "research_versions",
+    "signature_evidence",
+    "entitlements",
+    "deliveries",
+    "payments_paid",
+    "refunds",
+    "journal_balance",
+)
+SIDE_EFFECT_AXES = ("signing", "payout", "delivery", "entitlement")
+
 
 @dataclass(frozen=True)
 class RecoveryPoint:
@@ -19,6 +31,17 @@ class RecoveryPoint:
     batch_sha256: str
     taken_at: datetime
     synthetic: bool
+
+
+@dataclass(frozen=True)
+class BatchManifest:
+    """Immutable metadata binding one synthetic batch to its expected business checks."""
+    point: RecoveryPoint
+    stored_sha256: str
+    expected_checks: tuple[tuple[str, str], ...]
+
+    def expected_map(self) -> dict[str, str]:
+        return dict(self.expected_checks)
 
 
 @dataclass(frozen=True)
@@ -78,6 +101,14 @@ class DrillAccess(Protocol):
 
 
 class DrillAttemptStore(Protocol):
+    def save_batch(self, manifest: BatchManifest) -> None:
+        """Persist immutable metadata and expected business checks for one synthetic batch."""
+        ...
+
+    def list_batches(self, tenant_id: UUID) -> tuple[BatchManifest, ...]: ...
+
+    def get_batch(self, tenant_id: UUID, point_id: UUID) -> BatchManifest | None: ...
+
     def claim_attempt(
         self, tenant_id: UUID, drill_id: UUID, attempt: int, point: RecoveryPoint, started_at: datetime
     ) -> bool:

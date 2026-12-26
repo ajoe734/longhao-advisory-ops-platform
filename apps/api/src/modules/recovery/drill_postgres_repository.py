@@ -1,4 +1,4 @@
-"""UC-21-G authoritative PostgreSQL repository for drill revisions, attempts, and reports."""
+"""UC-21-G authoritative PostgreSQL repository for drill revisions, batches, attempts, and reports."""
 from __future__ import annotations
 
 import json
@@ -7,12 +7,15 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from longhao_platform.bus import CommandBus
 from longhao_platform.contracts import EventCatalog
 from longhao_platform.store import AUDIT_CLASSIFICATIONS, IDEMPOTENCY_PATTERN, Handler, command_fingerprint
 from longhao_platform.types import (
@@ -20,14 +23,26 @@ from longhao_platform.types import (
 )
 
 from . import drill
-from .drill_ports import AttemptRecord, RecoveryPoint, Report
+from .drill_ports import (
+    AttemptRecord,
+    BatchManifest,
+    DrillAccess,
+    RecoveryPoint,
+    Report,
+    Targets,
+)
 from .drill_repository import (
     report_from_json,
     report_to_json,
     validate_attempt_key,
+    validate_batch_manifest,
     validate_recovery_point,
 )
 from .postgres_repository import PostgresConfig
+
+if TYPE_CHECKING:
+    from longhao_platform.synthetic_world import SyntheticWorld
+    from .synthetic_drill import SyntheticDrills
 
 
 def _unavailable() -> PlatformError:
@@ -50,10 +65,31 @@ def _insert(db: psycopg.Connection, table: str, **values: object) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class DrillPersistenceConfig:
+    """Explicit isolated persistence configuration for UC-21-G synthetic recovery drills."""
+    postgres: PostgresConfig
+    batch_dir: Path
+
+
+@dataclass(frozen=True, slots=True)
 class _Session:
     db: psycopg.Connection
     actor: Principal
     command: Command | None
+
+
+def _row_to_manifest(row: tuple) -> BatchManifest:
+    t_id, p_id, label, datasets, batch_sha, stored_sha, expected_checks, taken_at, synthetic = row
+    if not isinstance(expected_checks, dict):
+        raise PlatformError(412, "DRILL_PLAN_CHANGED")
+    point = RecoveryPoint(t_id, p_id, label, tuple(datasets), batch_sha, taken_at, synthetic)
+    manifest = BatchManifest(
+        point=point,
+        stored_sha256=stored_sha,
+        expected_checks=tuple(sorted(expected_checks.items())),
+    )
+    validate_batch_manifest(t_id, manifest)
+    return manifest
 
 
 class PostgresDrillRepository:
@@ -85,22 +121,25 @@ class PostgresDrillRepository:
                 db.execute("SET LOCAL ROLE longhao_m14")
                 db.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
                 if not db.execute("""
-                    SELECT count(*) = 7 AND bool_and(relforcerowsecurity AND row_security_active(oid))
-                      AND (SELECT count(*) = 3 AND bool_and(
+                    SELECT count(*) = 8 AND bool_and(relforcerowsecurity AND row_security_active(oid))
+                      AND (SELECT count(*) = 4 AND bool_and(
                               polname='tenant_isolation' AND polcmd='*' AND polpermissive
                               AND polroles=ARRAY['longhao_m14'::regrole]::oid[]
                               AND pg_get_expr(polqual,polrelid)='(tenant_id = core.current_tenant_id())'
                               AND pg_get_expr(polwithcheck,polrelid)='(tenant_id = core.current_tenant_id())')
                            FROM pg_policy WHERE polrelid IN (
                                'recovery.governance_revision'::regclass,
+                               'recovery.drill_batch'::regclass,
                                'recovery.drill_attempt'::regclass,
                                'recovery.drill_report'::regclass))
-                      AND (SELECT count(*) = 3 FROM pg_policy WHERE polrelid IN (
+                      AND (SELECT count(*) = 4 FROM pg_policy WHERE polrelid IN (
                                'recovery.governance_revision'::regclass,
+                               'recovery.drill_batch'::regclass,
                                'recovery.drill_attempt'::regclass,
                                'recovery.drill_report'::regclass))
                     FROM pg_class WHERE oid IN (
                         'recovery.governance_revision'::regclass,
+                        'recovery.drill_batch'::regclass,
                         'recovery.drill_attempt'::regclass,
                         'recovery.drill_report'::regclass,
                         'core.actor'::regclass,
@@ -138,6 +177,22 @@ class PostgresDrillRepository:
         if current is None or current.actor.tenant_id != tenant:
             raise _unavailable()
         return current
+
+    def actor_active(self, actor: Principal) -> bool:
+        """Check authoritative core.actor status (human, enabled, not departed) on current session."""
+        if (type(actor) is not Principal or actor.actor_type != "human" or actor.enabled is not True
+                or not isinstance(actor.tenant_id, UUID) or not actor.tenant_id.int
+                or not isinstance(actor.actor_id, UUID) or not actor.actor_id.int):
+            return False
+        session = self._current(actor.tenant_id)
+        if session.actor.actor_id != actor.actor_id or session.actor.tenant_id != actor.tenant_id:
+            return False
+        row = session.db.execute("""
+            SELECT 1 FROM core.actor
+            WHERE tenant_id=%s AND id=%s AND actor_type='human' AND enabled AND departed_at IS NULL
+            LIMIT 1
+        """, (actor.tenant_id, actor.actor_id)).fetchone()
+        return row is not None
 
     def committed_version(self, actor: Principal, aggregate: str, uid: UUID) -> int | None:
         session = self._current(actor.tenant_id)
@@ -221,6 +276,8 @@ class PostgresDrillRepository:
                 or session.command != command or session.actor.actor_id != principal.actor_id
                 or producer != "M14" or principal.actor_type != "human" or principal.enabled is not True):
             raise PlatformError(403, "GOVERNANCE_ACCESS_DENIED")
+        if not self.actor_active(principal):
+            raise PlatformError(403, "DRILL_ACCESS_DENIED")
         if type(command.expected_version) is not int or command.expected_version < 0:
             raise PlatformError(422, "INVALID_EXPECTED_VERSION")
         if not isinstance(command.idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key):
@@ -264,6 +321,57 @@ class PostgresDrillRepository:
         return CommandResult(uid, version, result.response, (event_id,))
 
     # ---- DrillAttemptStore (independent short transactions) ---------------
+
+    def save_batch(self, manifest: BatchManifest) -> None:
+        if type(manifest) is not BatchManifest or type(manifest.point) is not RecoveryPoint:
+            raise PlatformError(412, "DRILL_PLAN_CHANGED")
+        expected_map = validate_batch_manifest(manifest.point.tenant_id, manifest)
+        point = manifest.point
+        with self._connection(point.tenant_id, write=True) as db:
+            inserted = db.execute("""
+                INSERT INTO recovery.drill_batch
+                    (tenant_id, point_id, label, datasets, batch_sha256, stored_sha256,
+                     expected_checks, taken_at, synthetic)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true)
+                ON CONFLICT (tenant_id, point_id) DO NOTHING
+                RETURNING point_id
+            """, (point.tenant_id, point.point_id, point.label, list(point.datasets),
+                  point.batch_sha256, manifest.stored_sha256, Jsonb(expected_map), point.taken_at)).fetchone()
+            if inserted is None:
+                row = db.execute("""
+                    SELECT tenant_id, point_id, label, datasets, batch_sha256, stored_sha256,
+                           expected_checks, taken_at, synthetic
+                    FROM recovery.drill_batch
+                    WHERE tenant_id=%s AND point_id=%s
+                """, (point.tenant_id, point.point_id)).fetchone()
+                if row is None or _row_to_manifest(row) != manifest:
+                    raise PlatformError(412, "DRILL_PLAN_CHANGED")
+
+    def list_batches(self, tenant_id: UUID) -> tuple[BatchManifest, ...]:
+        if not isinstance(tenant_id, UUID) or not tenant_id.int:
+            return ()
+        with self._connection(tenant_id, write=False) as db:
+            rows = db.execute("""
+                SELECT tenant_id, point_id, label, datasets, batch_sha256, stored_sha256,
+                       expected_checks, taken_at, synthetic
+                FROM recovery.drill_batch
+                WHERE tenant_id=%s
+                ORDER BY created_at ASC, point_id ASC
+            """, (tenant_id,)).fetchall()
+        return tuple(_row_to_manifest(row) for row in rows)
+
+    def get_batch(self, tenant_id: UUID, point_id: UUID) -> BatchManifest | None:
+        if (not isinstance(tenant_id, UUID) or not tenant_id.int
+                or not isinstance(point_id, UUID) or not point_id.int):
+            return None
+        with self._connection(tenant_id, write=False) as db:
+            row = db.execute("""
+                SELECT tenant_id, point_id, label, datasets, batch_sha256, stored_sha256,
+                       expected_checks, taken_at, synthetic
+                FROM recovery.drill_batch
+                WHERE tenant_id=%s AND point_id=%s
+            """, (tenant_id, point_id)).fetchone()
+        return _row_to_manifest(row) if row is not None else None
 
     def claim_attempt(
         self, tenant_id: UUID, drill_id: UUID, attempt: int, point: RecoveryPoint, started_at: datetime
@@ -325,3 +433,38 @@ class PostgresDrillRepository:
     def get_report(self, tenant_id: UUID, drill_id: UUID, attempt: int) -> Report | None:
         record = self.get_attempt(tenant_id, drill_id, attempt)
         return record.report if record is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class PersistentDrillAccess:
+    """Checks both duty policy and authoritative core.actor enabled/departed state."""
+    duties: DrillAccess
+    repository: PostgresDrillRepository
+
+    def allowed(self, actor: Principal, uid: UUID, action: str) -> bool:
+        if self.duties.allowed(actor, uid, action) is not True:
+            return False
+        return self.repository.actor_active(actor) is True
+
+
+def build_persistent_drill_components(
+    catalog: EventCatalog,
+    world: SyntheticWorld,
+    config: DrillPersistenceConfig,
+    duties: DrillAccess,
+    *,
+    targets: Targets | None = None,
+) -> tuple[PostgresDrillRepository, CommandBus, SyntheticDrills, PersistentDrillAccess]:
+    """Construct one authoritative PG repository wired across bus, source, and actor access."""
+    if (type(config) is not DrillPersistenceConfig or type(config.postgres) is not PostgresConfig
+            or not isinstance(config.batch_dir, Path)):
+        raise PlatformError(500, "GOVERNANCE_PERSISTENCE_INVALID")
+    if config.batch_dir.is_symlink():
+        raise PlatformError(500, "GOVERNANCE_PERSISTENCE_INVALID")
+    config.batch_dir.mkdir(parents=True, exist_ok=True)
+    from .synthetic_drill import SyntheticDrills
+
+    repository = PostgresDrillRepository(catalog, config.postgres)
+    source = SyntheticDrills(world, targets=targets, attempt_store=repository, batch_dir=config.batch_dir)
+    access = PersistentDrillAccess(duties=duties, repository=repository)
+    return repository, CommandBus(repository), source, access
