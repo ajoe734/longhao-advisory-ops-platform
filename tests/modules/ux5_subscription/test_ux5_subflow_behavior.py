@@ -2735,6 +2735,14 @@ def test_uc04_d_e03_overlap_gap_or_new_price_is_blocked_and_the_corrected_renewa
     assert harness.m02_state().contracts[(harness.world.tenant_id, contract_b)].version == 2
 
     consent = harness.asset(f"renewal consent {contract_b}", customer_id=active["customer_id"]).asset_id
+    # Even genuine consent is insufficient before the synthetic company offer is updated.
+    before_change = _business_state(harness)
+    assert renew(original.ends_at, '"2"', (409,), consent=consent, **new_price).body["code"] == "subscription_terms_unavailable"
+    assert _business_state(harness) == before_change
+    source = harness.service("M03", "matching_inputs")
+    inputs = source.read(harness.world.tenant_id, active["customer_id"])
+    source.set_catalog(inputs.listings, [replace(offer, amount="1500.00") for offer in inputs.offers])
+    monkeypatch.setitem(subscriptions_module.PLANS, "model_signal", replace(subscriptions_module.PLANS["model_signal"], amount="1500.00"))
     renew(original.ends_at, '"2"', consent=consent, **new_price)
     renewed = periods()[1]
     assert (renewed.starts_at, renewed.predecessor_service_id) == (original.ends_at, original.id)
@@ -2852,6 +2860,16 @@ def test_review_r2_member_cannot_choose_company_terms(harness):
         result = h.call("member-a", "POST", f"/contracts/{contract}/amendments", invalid, etag='"2"', expect=(409,))
         assert result.body["code"] == "subscription_terms_unavailable"
         assert _business_state(h) == before
+
+    for alternate in ("upgrade", "scope_change"):
+        h.call("member-a", "POST", f"/contracts/{contract}/amendments", {**invalid, "amendment_type": alternate},
+               etag='"2"', expect=(409,))
+    h.call("member-a", "POST", f"/contracts/{contract}/amendments", {**body, "new_package_version_id": h.std_package_id},
+           etag='"2"', expect=(409,))
+    # The accepted snapshot alone cannot authorize a stale model offer.
+    h.service("M03", "matching_inputs").set_catalog(None, None)
+    h.call("member-a", "POST", f"/contracts/{contract}/amendments", body, etag='"2"', expect=(409,))
+    assert _business_state(h) == before
 
 
 @pytest.mark.parametrize("foreign", [True, False])

@@ -10,7 +10,7 @@ from threading import RLock
 from typing import Protocol
 
 from longhao_platform.types import PlatformError, utc_now
-from modules.contracts_entitlements.domain import canonical_hash, wire_time
+from modules.contracts_entitlements.domain import Contract, canonical_hash, wire_time
 from modules.customer_identity_application.domain import ActorContext
 from modules.matching.rules import evaluate
 
@@ -317,6 +317,31 @@ class Subscriptions:
                            ("offer_version", "service_code", "tax_mapping_version", "billing_interval"))):
                 return False
         return True
+
+    def guard_renewal(self, contract: Contract, selections: list[dict]) -> bool:
+        """Recheck the company's fixed offer. A customer consent cannot authorize a price."""
+        tenant = contract.tenant_id
+        record = self.records.get((tenant, contract.application_id))
+        if record is None:
+            # Legacy contracts have no catalog binding. Only their accepted terms can be extended.
+            return selections == contract.service_selections
+        plan = PLANS[record.plan_id]
+        if (contract.customer_id != record.customer_id or contract.package_version_id != record.package_version_id
+                or not self._permits(tenant, plan, "customer_display")
+                or not self._permits(tenant, plan, "service_activation")
+                or not self.package(tenant, plan, contract.package_version_id)):
+            return False
+        fixed = plan.selection()
+        if not record.handoff_id:
+            return selections == [fixed]
+        # The original handoff has closed. Verify each model against its current M03 offer
+        # and the fixed plan, including quantity, tax mapping, currency and billing interval.
+        if len(selections) != len(record.portfolios) or len(selections) > plan.capacity:
+            return False
+        if any(row != {**fixed, "offer_version": model["offer_version"]}
+               for model, row in zip(record.portfolios, selections, strict=True)):
+            return False
+        return self._eligible_after_review(replace(record, selections=tuple(selections)))
 
     def guard_terms(self, app, package_id: str, permission: str) -> bool:
         """Used by the existing M02 signing and company acceptance handlers."""

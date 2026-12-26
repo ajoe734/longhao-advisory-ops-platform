@@ -60,7 +60,6 @@ _AMENDMENT_TYPES = {"upgrade", "renewal", "scope_change"}
 _CORRECTION_ITEMS = {"customer_data", "customer_signature", "suitability", "contract_terms", "service_capacity", "start_date"}
 # Returned for one of these, the application needs a new customer signature.
 _RESIGN_ITEMS = {"customer_signature", "contract_terms"}
-_CONSENT_TERMS = ("offer_version", "quantity", "billing_interval", "quoted_price")
 # Tells M01 about a decision that questioned the customer's own data.
 COMPANY_RETURN = "company_return_correction"
 _RETURN_ROUTES = {"application_progress", "member_contracts"}
@@ -128,6 +127,7 @@ class ContractsEntitlementsService:
         self.registration_items = registration_items
         self._clock = clock
         self.subscription_terms_guard: Callable[[Any, str, str], bool] | None = None
+        self.subscription_renewal_guard: Callable[[Contract, list[dict]], bool] | None = None
         self.service_capabilities = service_capabilities or ServiceCapabilityGate()
 
     def _capabilities_available(self, tenant_id: str, codes: Iterable[str], permission: Permission) -> bool:
@@ -856,6 +856,7 @@ class ContractsEntitlementsService:
                     if tenant == context.tenant_id and row.contract_id == contract_id]
             succeeded = {row.predecessor_service_id for row in rows}
             open_periods = sorted((row for row in rows if row.id not in succeeded), key=lambda row: (row.ends_at, row.id))
+            extensions = []
             for selection in body["service_selections"]:
                 matches = [row for row in open_periods if row.service_code == selection["service_code"]]
                 predecessor = next((row for row in matches if row.features_snapshot.get("offer_version") == selection["offer_version"]),
@@ -866,9 +867,18 @@ class ContractsEntitlementsService:
                 if selection["billing_interval"] not in {"month", "year"}:
                     raise ValidationError("amendments require a recurring billing_interval", field_name="service_selections.billing_interval")
                 self._require_adjacent_period(predecessor, effective_at)
-                if (context.principal_type != "customer" and consent_id is None
-                        and any(predecessor.features_snapshot.get(key) != selection[key] for key in _CONSENT_TERMS)):
+                if context.principal_type != "customer" and not consent_id and predecessor.features_snapshot != selection:
                     raise ConflictError("changed terms need the customer's own confirmation", code="customer_consent_required")
+                extensions.append((predecessor, selection))
+
+            # Every amendment type creates service periods through this command. Verify all
+            # terms before creating any period, including member requests and staff with consent.
+            selections = body["service_selections"]
+            guard = self.subscription_renewal_guard
+            if (new_package_version_id != contract.package_version_id or new_package.effective_from > now
+                    or not (guard(contract, selections) if guard else selections == contract.service_selections)):
+                raise ConflictError("renewal must match the current approved terms", code="subscription_terms_unavailable")
+            for predecessor, selection in extensions:
                 starts_at = predecessor.ends_at
                 ends_at = self._billing_period_end(starts_at, selection["billing_interval"])
                 new_service = ContractService(
@@ -1390,7 +1400,7 @@ class ContractsEntitlementsService:
                 raise ValidationError("service selections must match the published shape", field_name=f"service_selections.{index}")
             if item["billing_interval"] not in {"month", "year", "one_time"}:
                 raise ValidationError("billing_interval is not supported", field_name=f"service_selections.{index}.billing_interval")
-            if not isinstance(item["quantity"], int) or not 1 <= item["quantity"] <= 100:
+            if type(item["quantity"]) is not int or not 1 <= item["quantity"] <= 100:
                 raise ValidationError("quantity must be between 1 and 100", field_name=f"service_selections.{index}.quantity")
             price = item["quoted_price"]
             if not isinstance(price, dict) or set(price) != {"currency", "amount"}:
