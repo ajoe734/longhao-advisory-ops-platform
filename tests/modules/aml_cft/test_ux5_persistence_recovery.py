@@ -23,7 +23,13 @@ from modules.aml_cft.domain import (
     ActorContext, ConflictError, DependencyUnavailableError, FilingReceipt, ForbiddenError,
     NotFoundError, StaleVersionError, SYSTEM_ACTOR_ID, ValidationError, utc_now,
 )
-from modules.aml_cft.ports import FakeApplicationAccess, FakeEvidenceStore, FakeScreeningProvider, OriginalPayment
+from modules.aml_cft.ports import (
+    FakeApplicationAccess,
+    FakeEvidenceStore,
+    FakeOriginalPayments,
+    FakeScreeningProvider,
+    OriginalPayment,
+)
 from modules.aml_cft.postgres_repository import PostgresRepository
 from modules.aml_cft.repository import AssetLocation, InMemoryRepository, Scope
 from modules.aml_cft.service import AmlCftService
@@ -144,7 +150,7 @@ class Channel:
         return FilingReceipt(**json.loads(path.read_bytes())) if path.exists() else None
 
 
-def _service(dsn, folder, crash=None, store=None):
+def _service(dsn, folder, crash=None, store=None, *, original_payments=None, clock=utc_now):
     store = store or PostgresRepository(dsn, Archive(folder))
     evidence = FakeEvidenceStore()
     for asset in (HIT, NOTE):
@@ -153,7 +159,8 @@ def _service(dsn, folder, crash=None, store=None):
     applications.register(T, APP, CUSTOMER)
     applications.register(T, NEW_APP, CUSTOMER)
     return AmlCftService(store, FakeScreeningProvider(), evidence, applications,
-                         filing_provider=Channel(folder, crash), environment="test")
+                         original_payments=original_payments,
+                         filing_provider=Channel(folder, crash), clock=clock, environment="test")
 
 
 @pytest.fixture
@@ -529,7 +536,11 @@ def either(request, tmp_path):
                          SELECT tenant_id,%s,%s,customer_id,1,'submitted',submitted_at
                          FROM kyc.submission WHERE id=%s""", (NEW_KYC, NEW_APP, KYC))
         return SimpleNamespace(
-            service=pg.service, provider=FakeScreeningProvider(),
+            service=pg.service,
+            make_service=lambda *, original_payments=None, clock=utc_now: _service(
+                pg.dsn, pg.folder, original_payments=original_payments, clock=clock,
+            ),
+            provider=FakeScreeningProvider(),
             audits=lambda screening: pg.db.execute(
                 """SELECT action, redacted_changes->>'result', redacted_changes->>'reason_code'
                    FROM core.audit_event WHERE resource_id=%s AND action='m04.screening_provider_timeout'""",
@@ -537,7 +548,11 @@ def either(request, tmp_path):
         )
     store = InMemoryRepository()
     return SimpleNamespace(
-        service=lambda: _service(None, tmp_path, store=store), provider=FakeScreeningProvider(),
+        service=lambda: _service(None, tmp_path, store=store),
+        make_service=lambda *, original_payments=None, clock=utc_now: _service(
+            None, tmp_path, store=store, original_payments=original_payments, clock=clock,
+        ),
+        provider=FakeScreeningProvider(),
         audits=lambda screening: [
             (e.action, e.result, e.reason_code) for e in store.snapshot().audit_events
             if e.aggregate_id == screening and e.action == "m04.screening_provider_timeout"
@@ -866,3 +881,199 @@ def test_decision_not_to_file_is_read_back_and_binds_to_the_drafts_it_judged(eit
     assert history["no_filing_decisions"] == [first.data, second.data] and history["revisions"][0]["state"] == "draft"
     assert _act(either, case, "close_case", due_at=due)["state"] == "closed"
     assert either.service().get_aml_filing(OFFICER, case).data["no_filing_decisions"] == [first.data, second.data]
+
+
+def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either):
+    """Fresh repository/service per read proves persistence across restart on both memory and PG16."""
+    other_payment = "70000000-0000-0000-0000-000000000009"
+    payments = FakeOriginalPayments()
+    payments.register(T, PAYMENT, APP, CUSTOMER)
+    payments.register(T, other_payment, NEW_APP, CUSTOMER)
+
+    finance_op = replace(OFFICER, roles=frozenset({"finance_operator"}))
+    finance_checker = replace(OFFICER, roles=frozenset({"finance_checker"}))
+    refund_svc = ActorContext(
+        T, "20000000-0000-0000-0000-000000000099", frozenset({"refund_service"}), principal_type="service",
+    )
+
+    def fresh(*, pay=payments, clock=utc_now):
+        return either.make_service(original_payments=pay, clock=clock)
+
+    def assert_clean(result, case_id):
+        text = json.dumps(result.to_dict(), ensure_ascii=False)
+        for token in (case_id, REASON, CONTENT[:12], "payment_refund", "合成解除條件", "no_filing", "reason_code"):
+            assert token not in text
+        assert result.policy_status == "TBD"
+
+    # Unlinked payment (same customer, other service) is eligible.
+    unrelated = fresh().refund_payment_eligibility(finance_checker, other_payment)
+    assert (unrelated.linkage, unrelated.status, unrelated.eligible) == ("unlinked", "not_linked", True)
+
+    # Refer PAYMENT -> fresh read returns pending / ineligible.
+    fresh().refer_third_party_payment(finance_op, {"original_payment_id": PAYMENT}, idempotency_key="ref-pay-01")
+    case_id = fresh().list_aml_cases(OFFICER, reference=PAYMENT).data["items"][0]["id"]
+    pending = fresh().refund_payment_eligibility(finance_checker, PAYMENT)
+    assert (pending.linkage, pending.status, pending.eligible) == ("linked", "pending", False)
+    assert_clean(pending, case_id)
+
+    # Deny with restriction details + filing draft/no_filing -> fresh read stays denied and neutral.
+    v = fresh().get_aml_case(REVIEWER, case_id).data["version"]
+    fresh().decide_aml_case(
+        REVIEWER, case_id,
+        dict(decision="deny", risk_level="high", reason_code="deny_code", restricted_evidence_ids=[NOTE],
+             restriction_scope=["payment_refund"], release_conditions=["合成解除條件"]),
+        expected_version=v, idempotency_key="deny-pay-01",
+    )
+    v = fresh().get_aml_case(OFFICER, case_id).data["version"]
+    _command(fresh(), case_id, dict(DRAFT, restricted_evidence_ids=[NOTE]), v, "draft-pay-01")
+    _settle(either, case_id, "nofiling-pay-01", v + 1)
+    denied = fresh().refund_payment_eligibility(finance_checker, PAYMENT)
+    assert (denied.linkage, denied.status, denied.eligible) == ("linked", "denied", False)
+    assert_clean(denied, case_id)
+
+    # Open related review and approve -> two reads across restarts agree.
+    review_id = _act(either, case_id, "open_related_review")["id"]
+    rv = fresh().get_aml_case(REVIEWER, review_id).data["version"]
+    fresh().decide_aml_case(
+        REVIEWER, review_id,
+        dict(decision="approve", risk_level="low", reason_code="clear_code", restricted_evidence_ids=[NOTE]),
+        expected_version=rv, idempotency_key="approve-pay-01",
+    )
+    read1 = fresh().refund_payment_eligibility(finance_checker, PAYMENT)
+    assert (read1.linkage, read1.status, read1.eligible, read1.version_changed) == ("linked", "approved", True, False)
+    assert read1.clearance_id is not None and read1.clearance_version is not None and read1.expires_at is not None
+    read2 = fresh().refund_payment_eligibility(
+        refund_svc, PAYMENT,
+        expected_clearance_version=read1.clearance_version,
+        expected_clearance_id=read1.clearance_id,
+    )
+    assert (read2.linkage, read2.status, read2.eligible, read2.version_changed) == ("linked", "approved", True, False)
+    assert read2.clearance_id == read1.clearance_id and read2.clearance_version == read1.clearance_version
+
+    # Expiry check at boundary after restart.
+    expired = fresh(clock=lambda: read1.expires_at).refund_payment_eligibility(
+        refund_svc, PAYMENT,
+        expected_clearance_version=read1.clearance_version,
+    )
+    assert (expired.linkage, expired.status, expired.eligible) == ("linked", "expired", False)
+
+    # Version changed after a newer clear screening.
+    clear = _start(either)
+    _dispatch(either)
+    _report(either, clear, "clear")
+    stale = fresh().refund_payment_eligibility(
+        refund_svc, PAYMENT,
+        expected_clearance_version=read1.clearance_version,
+    )
+    assert (stale.linkage, stale.status, stale.eligible, stale.version_changed) == (
+        "linked", "version_changed", False, True,
+    )
+    assert stale.clearance_version == read1.clearance_version + 1
+    current = fresh().refund_payment_eligibility(
+        refund_svc, PAYMENT,
+        expected_clearance_version=stale.clearance_version,
+        expected_clearance_id=stale.clearance_id,
+    )
+    assert (current.linkage, current.status, current.eligible, current.version_changed) == (
+        "linked", "approved", True, False,
+    )
+
+    # Revoked after approval -> fresh read returns denied and eligible=False.
+    rev_id = _act(either, review_id, "open_related_review")["id"]
+    rev_v = fresh().get_aml_case(REVIEWER, rev_id).data["version"]
+    fresh().decide_aml_case(
+        REVIEWER, rev_id,
+        dict(decision="deny", risk_level="high", reason_code="revoke_code", restricted_evidence_ids=[NOTE]),
+        expected_version=rev_v, idempotency_key="revoke-pay-01",
+    )
+    revoked = fresh().refund_payment_eligibility(
+        refund_svc, PAYMENT,
+        expected_clearance_version=current.clearance_version,
+    )
+    assert (revoked.linkage, revoked.status, revoked.eligible, revoked.version_changed) == (
+        "linked", "denied", False, True,
+    )
+    assert_clean(revoked, rev_id)
+
+    # Same customer's other service remains unaffected.
+    still_ok = fresh().refund_payment_eligibility(finance_checker, other_payment)
+    assert (still_ok.linkage, still_ok.status, still_ok.eligible) == ("unlinked", "not_linked", True)
+
+    # Wrong tenant and lookup failures fail closed as indeterminate.
+    wrong = fresh().refund_payment_eligibility(replace(finance_checker, tenant_id=OTHER), PAYMENT)
+    assert (wrong.linkage, wrong.status, wrong.eligible) == ("indeterminate", "indeterminate", False)
+    missing_port = fresh(pay=None).refund_payment_eligibility(finance_checker, PAYMENT)
+    assert (missing_port.linkage, missing_port.status, missing_port.eligible) == ("indeterminate", "indeterminate", False)
+    payments.failure_mode = "unavailable"
+    failed = fresh().refund_payment_eligibility(refund_svc, PAYMENT)
+    assert (failed.linkage, failed.status, failed.eligible) == ("indeterminate", "indeterminate", False)
+    payments.failure_mode = None
+
+    # Unauthorized roles rejected.
+    for bad in (
+        replace(OFFICER, roles=frozenset({"sales"})),
+        replace(OFFICER, roles=frozenset({"refund_service"})),
+        replace(refund_svc, roles=frozenset({"finance_checker"})),
+    ):
+        with pytest.raises(ForbiddenError):
+            fresh().refund_payment_eligibility(bad, PAYMENT)
+
+
+def test_refund_payment_eligibility_pg_rls_readonly_and_storage_fault(pg):
+    """PG16 RLS isolation, zero side effects, archive independence and read-fault fail-closed."""
+    payments = FakeOriginalPayments()
+    payments.register(T, PAYMENT, APP, CUSTOMER)
+    finance_op = replace(OFFICER, roles=frozenset({"finance_operator"}))
+    finance_checker = replace(OFFICER, roles=frozenset({"finance_checker"}))
+    service = _service(pg.dsn, pg.folder, original_payments=payments)
+    service.refer_third_party_payment(finance_op, {"original_payment_id": PAYMENT}, idempotency_key="rls-ref-01")
+    case_id = service.list_aml_cases(OFFICER, reference=PAYMENT).data["items"][0]["id"]
+    cv = service.get_aml_case(REVIEWER, case_id).data["version"]
+    service.decide_aml_case(
+        REVIEWER, case_id,
+        dict(decision="deny", risk_level="high", reason_code="deny_rls", restricted_evidence_ids=[NOTE]),
+        expected_version=cv, idempotency_key="rls-deny-01",
+    )
+
+    # RLS isolates referral and clearance rows by app.tenant_id under longhao_m04.
+    with psycopg.connect(pg.dsn) as conn:
+        for tenant, expected in ((T, 1), (OTHER, 0)):
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+            assert conn.execute("SELECT count(*) FROM aml.case_payment_referral").fetchone() == (expected,)
+            assert conn.execute("SELECT count(*) FROM aml.business_clearance").fetchone()[0] >= expected
+            if tenant == OTHER:
+                assert conn.execute("SELECT count(*) FROM aml.business_clearance").fetchone() == (0,)
+
+    def table_counts():
+        return pg.db.execute("""
+            SELECT
+              (SELECT count(*) FROM core.audit_event),
+              (SELECT count(*) FROM core.outbox),
+              (SELECT count(*) FROM aml.business_clearance),
+              (SELECT count(*) FROM aml.case_file)
+        """).fetchone()
+
+    before = table_counts()
+    fresh = _service(pg.dsn, pg.folder, original_payments=payments)
+    res = fresh.refund_payment_eligibility(finance_checker, PAYMENT)
+    assert (res.linkage, res.status, res.eligible) == ("linked", "denied", False)
+    assert table_counts() == before
+
+    # Corrupting the sealed restricted case_action blob breaks get_aml_case, not refund_payment_eligibility.
+    action_id = pg.db.execute("SELECT id FROM aml.case_action WHERE case_id=%s", (case_id,)).fetchone()[0]
+    (pg.folder / f"{T}-{action_id}").write_bytes(b"corrupted-restricted-blob")
+    with pytest.raises(DependencyUnavailableError):
+        _service(pg.dsn, pg.folder, original_payments=payments).get_aml_case(OFFICER, case_id)
+    still_neutral = _service(pg.dsn, pg.folder, original_payments=payments).refund_payment_eligibility(
+        finance_checker, PAYMENT,
+    )
+    assert (still_neutral.linkage, still_neutral.status, still_neutral.eligible) == ("linked", "denied", False)
+
+    # DB read fault after repo init fails closed as indeterminate without leaking DSN/SQL details.
+    fault_service = _service(pg.dsn, pg.folder, original_payments=payments)
+    pg.db.execute("REVOKE SELECT ON aml.case_payment_referral FROM longhao_m04")
+    fault_res = fault_service.refund_payment_eligibility(finance_checker, PAYMENT)
+    assert (fault_res.linkage, fault_res.status, fault_res.eligible) == ("indeterminate", "indeterminate", False)
+    rendered = json.dumps(fault_res.to_dict(), ensure_ascii=False)
+    for secret in ("postgresql://", "SELECT", "case_payment_referral", "permission denied"):
+        assert secret not in rendered

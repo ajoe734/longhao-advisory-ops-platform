@@ -14,6 +14,7 @@
 - 到期複核只看同一關係最新主管核決案登錄的日期。較早案件的日期在後續核決後不再觸發。
 - `application.information_requested` 以每次補證為獨立聚合（`information_request`），不使用 `business_clearance` 的序號。M01、M02 才能在漏收核決事件時發現缺號。目前沒有 consumer。
 - 受限內稽存取採獨立 grant（`grant_case_read`，尚未公開路由，見下）：`internal_auditor` 角色沒有案件瀏覽權，只能用授權人核發、限定案件、有效期內的 grant 讀取單一案件；每次讀取皆落 audit。
+- 退款原付款中性判定（內部唯讀方法 `AmlCftService.refund_payment_eligibility`，回傳 `RefundPaymentEligibility`，不新增公開路由）：僅允許 `staff` 的 `finance_operator`/`finance_checker` 與 `service` 的 `refund_service` 呼叫。依可信任 `tenant_id` 與 `original_payment_id` 驗證原付款與申請歸屬後，純唯讀查詢 `aml.case_payment_referral` 與 `aml.business_clearance`（不鎖列、不讀取／解密受限案情或申報、不寫入 audit/outbox）。回傳中性狀態（`not_linked`、`pending`、`approved`、`denied`、`expired`、`version_changed`、`indeterminate`）與 `eligible`、`linkage`（`unlinked`/`linked`/`indeterminate`）、`clearance_id`/`clearance_version`、`decided_at`/`expires_at`、`checked_at`、`version_changed`、`policy_status="TBD"`；未核定之替代退款政策維持 TBD。只有 `eligible=True`（確認未關聯且未帶預期版本，或關聯且目前仍為有效 `approved` 並與預期版本／ID 一致）可放行；任何查詢失敗、錯誤租戶、過期、版本已變、待驗或拒絕均為 `eligible=False`。
 
 ## 本模組對 OpenAPI／資料字典落差的實作決定
 
