@@ -2771,3 +2771,141 @@ def test_uc04_d_e03_unpaid_renewal_is_not_activated_by_the_original_payment(harn
     rows = {row.contract_service_id: row.status for row in harness.m02_state().entitlements.values() if row.contract_id == contract_id}
     assert rows.pop(original.id) == "expired"
     assert set(rows.values()).isdisjoint({"active"})
+
+# PR 592 review of f8351572. All commands below go through the mounted HTTP handlers.
+def _monthly_review(h):
+    active = h.onboard_active_standard("member-a", "合成會員甲", "+886900000401")
+    customer = active["customer_id"]
+    created, _, _ = h.start_model_subscription("member-a", active, ("model-a",))
+    app = created["application_id"]
+    signature = h.sign_application("member-a", customer, app, h.model_package_id, h.model_package_sha256)
+    gates = h.complete_reviews("member-a", customer, app, signature, service_codes=[MODEL_SERVICE_CODE])
+    return customer, app, signature, gates
+
+
+def _monthly_renewal(h, *, mode="acknowledged"):
+    customer, app, signature, gates = _monthly_review(h)
+    contract = h.accept_app(app, h.model_package_id, signature, gates).body["contract_id"]
+    h.service("M02", "legendflow_subscriptions").mode = mode
+    h.pay_contract(customer, app, contract, total="1200.00")
+    current = next(row for row in h.m02_state().contract_services.values() if row.contract_id == contract)
+    return customer, app, contract, {
+        "amendment_type": "renewal", "new_package_version_id": h.model_package_id,
+        "service_selections": [current.features_snapshot], "effective_at": _iso(current.ends_at),
+    }
+
+
+def _business_state(h):
+    # Rejections have a security audit. They must never commit any business mutation or replay receipt.
+    state = h.m02_state()
+    state.audit_events = [row for row in state.audit_events if row.result != "rejected"]
+    return state, h.m14_state().payments, list(h.service("M02", "legendflow_subscriptions").submissions)
+
+
+@pytest.mark.parametrize("mode", ["unknown", "acknowledged"])
+def test_review_r1_renewal_requires_a_receipt_for_the_new_entitlements(harness, monkeypatch, mode):
+    h = harness
+    customer, app, contract, body = _monthly_renewal(h)
+    path = f"{SUB_APPS}/{app}"
+    before = h.call("contract-operator", "GET", path).body
+    old = before["legendflow"]["receipt"]
+    assert old["entitlement_ids"] == before["entitlement"]["active_ids"]
+    h.call("member-a", "POST", f"/contracts/{contract}/amendments", body, etag='"2"', expect=(201,))
+    next_period = next(row for row in h.m02_state().contract_services.values()
+                       if row.contract_id == contract and row.predecessor_service_id)
+    h.pay_contract(customer, app, contract, total="1200.00", service_ids=(next_period.id,))
+    assert h.call("member-a", "GET", path).body["legendflow"]["receipt"] == old
+    provider = h.service("M02", "legendflow_subscriptions")
+    provider.mode = mode
+    _advance_clock(monkeypatch, h, next_period.starts_at + timedelta(seconds=1))
+    for _ in range(3):
+        h.world.tick()
+    current = h.call("contract-operator", "GET", path).body
+    active = current["entitlement"]["active_ids"]
+    assert active and active != old["entitlement_ids"]
+    assert current["legendflow"]["state"] == mode
+    if mode == "unknown":
+        assert current["legendflow"]["receipt"] is None and current["waiting_on"] == "website"
+        assert h.call("member-a", "GET", path).body["legendflow"] == {"state": "unknown", "receipt": None}
+        assert app in {row["application_id"] for row in h.call("contract-operator", "GET", SUB_APPS + "?view=technical").body["items"]}
+        provider.acknowledge(h.world.tenant_id, app, tuple(active), ("model-a",))
+        h.world.tick()
+        current = h.call("contract-operator", "GET", path).body
+        assert current["legendflow"]["backfilled_at"]
+    assert current["legendflow"]["receipt"]["entitlement_ids"] == active
+    assert current["legendflow"]["receipt"]["receipt_ref"] != old["receipt_ref"]
+    assert current["legendflow"]["event_ref"] != before["legendflow"]["event_ref"]
+    assert current["waiting_on"] is None and len(h.submissions_for(app)) == 2
+
+
+def test_review_r2_member_cannot_choose_company_terms(harness):
+    h = harness
+    _, _, contract, body = _monthly_renewal(h)
+    before = _business_state(h)
+    for change in ({"quoted_price": {"amount": "1.00", "currency": "TWD"}},
+                   {"quoted_price": {"amount": "1200.00", "currency": "USD"}},
+                   {"offer_version": "unapproved"}, {"quantity": 2}, {"billing_interval": "year"},
+                   {"tax_mapping_version": "unapproved"}):
+        invalid = {**body, "service_selections": [{**body["service_selections"][0], **change}]}
+        result = h.call("member-a", "POST", f"/contracts/{contract}/amendments", invalid, etag='"2"', expect=(409,))
+        assert result.body["code"] == "subscription_terms_unavailable"
+        assert _business_state(h) == before
+
+
+@pytest.mark.parametrize("foreign", [True, False])
+@pytest.mark.parametrize("later", [True, False])
+def test_review_r3_other_customer_or_privacy_is_not_consent(harness, foreign, later):
+    h = harness
+    if later:
+        customer, app, signature, gates = _monthly_review(h)
+    else:
+        customer, app, contract, body = _monthly_renewal(h)
+    owner = h.create_customer("member-b", "合成會員乙", "+886900000402") if foreign else customer
+    consent = h.consent(owner, "privacy", "synthetic privacy consent")
+    h.world.relay()
+    before = _business_state(h)
+    if later:
+        result = h.accept_app(app, h.model_package_id, signature, gates, intended_effective_at=h.now + timedelta(days=10),
+                              service_capacity="later_start", start_consent_evidence_id=consent, expect=(422,))
+    else:
+        result = h.call("contract-operator", "POST", f"/contracts/{contract}/amendments",
+                        {**body, "customer_consent_evidence_id": consent}, etag='"2"', expect=(422,))
+    assert result.body["code"] == "customer_consent_mismatch"
+    assert _business_state(h) == before
+
+
+def test_review_r1_old_unknown_cannot_resend_or_acknowledge_the_next_period(harness, monkeypatch):
+    h = harness
+    customer, app, contract, body = _monthly_renewal(h, mode="unknown")
+    path = f"{SUB_APPS}/{app}"
+    before = h.call("contract-operator", "GET", path).body
+    old = tuple(before["entitlement"]["active_ids"])
+    tenant = h.world.tenant_id
+    provider = h.service("M02", "legendflow_subscriptions")
+    provider.not_executed[tenant, app, old] = "not-executed-old"
+    h.call("contract-operator", "POST", f"/contracts/{contract}/amendments", body, etag='"2"')
+    period = next(row for row in h.m02_state().contract_services.values() if row.contract_id == contract and row.predecessor_service_id)
+    h.pay_contract(customer, app, contract, total="1200.00", service_ids=(period.id,))
+    _advance_clock(monkeypatch, h, period.starts_at + timedelta(seconds=1))
+    h.world.tick()
+    current = h.call("contract-operator", "GET", path).body
+    active = tuple(current["entitlement"]["active_ids"])
+    assert active and active != old and current["legendflow"]["state"] == "unknown"
+    assert current["legendflow"]["event_ref"] != before["legendflow"]["event_ref"]
+    assert len(h.submissions_for(app)) == 2
+    counts = len(h.m02_state().contracts), len(h.m02_state().entitlements), len(h.m14_state().payments)
+    retry = path + "/activation-sync/retry"
+    reason = {"reason_code": "provider_confirmed_not_executed"}
+    key = f"new-period-{uuid4()}"
+    assert h.call("contract-operator", "POST", retry, reason, key=key, expect=(409,)).body["code"] == "activation_result_unknown"
+    provider.acknowledge(tenant, app, old, ("model-a",))
+    h.world.tick()
+    assert h.call("member-a", "GET", path).body["legendflow"] == {"state": "unknown", "receipt": None}
+    provider.not_executed[tenant, app, active] = "not-executed-new"
+    provider.mode = "acknowledged"
+    recovered = h.call("contract-operator", "POST", retry, reason, key=key)
+    assert recovered.body["legendflow"]["receipt"]["entitlement_ids"] == list(active)
+    assert recovered.body["legendflow"]["retried_at"]
+    assert h.call("contract-operator", "POST", retry, reason, key=key).headers["Idempotency-Replayed"] == "true"
+    assert len(h.submissions_for(app)) == 2
+    assert counts == (len(h.m02_state().contracts), len(h.m02_state().entitlements), len(h.m14_state().payments))
