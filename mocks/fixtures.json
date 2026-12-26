@@ -580,6 +580,18 @@
       "status": "pending"
     }
   },
+  "get_customer_signature": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "not_started",
+      "session": null,
+      "provider_state": null,
+      "checked_at": "2026-11-22T00:00:00Z"
+    }
+  },
   "receive_customer_signature": {
     "module": "M02",
     "request": {
@@ -603,6 +615,32 @@
       "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295"
     }
   },
+  "get_company_acceptance_review": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "state": "synthetic_state",
+      "customer_signature_id": null,
+      "kyc_status": "pending",
+      "kyc_submission_id": null,
+      "suitability_status": "pending",
+      "suitability_assessment_id": null,
+      "business_clearance": "pending",
+      "business_clearance_id": null,
+      "payment_status": "pending",
+      "payment_id": null,
+      "company_accepted_at": null,
+      "contract_id": null,
+      "decisions": [],
+      "customer_data_return": null
+    }
+  },
   "decide_company_acceptance": {
     "module": "M02",
     "request": {
@@ -614,7 +652,8 @@
       "suitability_assessment_id": "58c2101c-9543-58fb-ab83-06e6d81f6ecc",
       "business_clearance_id": "79f0f74f-2c9e-5f1e-b217-6d5f19d8e613",
       "intended_effective_at": "2026-11-22T00:00:00Z",
-      "payment_condition_version": "synthetic_payment_condition_version"
+      "payment_condition_version": "synthetic_payment_condition_version",
+      "requested_fields": []
     },
     "response_status": 200,
     "response": {
@@ -656,6 +695,8 @@
       "service_starts_at": null,
       "service_ends_at": null,
       "terminated_at": null,
+      "termination_requested_at": null,
+      "termination_effective_at": null,
       "service_selections": [
         {
           "service_code": "synthetic_service_code",
@@ -738,6 +779,8 @@
       "service_starts_at": null,
       "service_ends_at": null,
       "terminated_at": null,
+      "termination_requested_at": null,
+      "termination_effective_at": null,
       "service_selections": [
         {
           "service_code": "synthetic_service_code",
@@ -5319,10 +5362,12 @@
       "contract_id": null,
       "contract_state": null,
       "effective_at": null,
+      "termination_effective_at": null,
       "payment": {
         "state": "pending",
         "id": null
       },
+      "refund": null,
       "entitlement": {
         "state": "locked",
         "active_ids": []
@@ -5331,7 +5376,93 @@
         "state": "pending",
         "receipt": null
       },
-      "can_withdraw": false
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
+    }
+  },
+  "revise_subscription_application": {
+    "module": "M02",
+    "request": {
+      "plan_id": "model_signal"
+    },
+    "response_status": 200,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "synthetic_state",
+      "application_version": 1,
+      "plan_id": "model_signal",
+      "policy_status": "TBD",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "package_sha256": null,
+      "fixed_total": null,
+      "portfolios": [],
+      "shared_model_ref": null,
+      "preceding_contract_id": null,
+      "handoff_id": null,
+      "evaluation_version": null,
+      "customer_signature": {
+        "state": "pending",
+        "id": null,
+        "at": null
+      },
+      "checks": {
+        "kyc": "pending",
+        "suitability": "pending",
+        "business_clearance": "pending"
+      },
+      "company_acceptance": "pending",
+      "contract_id": null,
+      "contract_state": null,
+      "effective_at": null,
+      "termination_effective_at": null,
+      "payment": {
+        "state": "pending",
+        "id": null
+      },
+      "refund": null,
+      "entitlement": {
+        "state": "locked",
+        "active_ids": []
+      },
+      "legendflow": {
+        "state": "pending",
+        "receipt": null
+      },
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
+    }
+  },
+  "list_subscription_applications": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "counts": {
+        "company": 0,
+        "external": 0,
+        "customer": 0,
+        "review": 0,
+        "technical": 0,
+        "upcoming": 0,
+        "settled": 0
+      },
+      "as_of": "2026-11-22T00:00:00Z",
+      "next_cursor": null
     }
   },
   "get_subscription_progress": {
@@ -5366,10 +5497,12 @@
       "contract_id": null,
       "contract_state": null,
       "effective_at": null,
+      "termination_effective_at": null,
       "payment": {
         "state": "pending",
         "id": null
       },
+      "refund": null,
       "entitlement": {
         "state": "locked",
         "active_ids": []
@@ -5378,7 +5511,74 @@
         "state": "pending",
         "receipt": null
       },
-      "can_withdraw": false
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
+    }
+  },
+  "retry_subscription_activation": {
+    "module": "M02",
+    "request": {
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 202,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "synthetic_state",
+      "application_version": 1,
+      "plan_id": "model_signal",
+      "policy_status": "TBD",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "package_sha256": null,
+      "fixed_total": null,
+      "portfolios": [],
+      "shared_model_ref": null,
+      "preceding_contract_id": null,
+      "handoff_id": null,
+      "evaluation_version": null,
+      "customer_signature": {
+        "state": "pending",
+        "id": null,
+        "at": null
+      },
+      "checks": {
+        "kyc": "pending",
+        "suitability": "pending",
+        "business_clearance": "pending"
+      },
+      "company_acceptance": "pending",
+      "contract_id": null,
+      "contract_state": null,
+      "effective_at": null,
+      "termination_effective_at": null,
+      "payment": {
+        "state": "pending",
+        "id": null
+      },
+      "refund": null,
+      "entitlement": {
+        "state": "locked",
+        "active_ids": []
+      },
+      "legendflow": {
+        "state": "pending",
+        "receipt": null
+      },
+      "can_revise": false,
+      "can_withdraw": false,
+      "relation": "new",
+      "plan_title": null,
+      "billing_interval": null,
+      "service_period": null,
+      "other_contracts": [],
+      "company_decision": null,
+      "waiting_on": null
     }
   },
   "list_member_portfolio_withdrawable_authorizations": {

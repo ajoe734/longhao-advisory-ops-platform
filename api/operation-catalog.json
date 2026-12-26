@@ -399,6 +399,23 @@
   },
   {
     "module": "M02",
+    "method": "get",
+    "path": "/applications/{application_id}/customer-signature",
+    "operation_id": "get_customer_signature",
+    "request": null,
+    "response": "CustomerSignatureStatus",
+    "summary": "查詢原簽署事件與結果，不建立新的簽署",
+    "roles": [
+      "contract_operator",
+      "company_acceptor"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
     "method": "post",
     "path": "/webhooks/customer-signatures",
     "operation_id": "receive_customer_signature",
@@ -410,6 +427,23 @@
     ],
     "auth": "integration",
     "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/applications/{application_id}/company-acceptance",
+    "operation_id": "get_company_acceptance_review",
+    "request": null,
+    "response": "CompanyAcceptanceReview",
+    "summary": "讀取承接決定所依據的申辦版本、簽署、審查與收款引用",
+    "roles": [
+      "company_acceptor",
+      "contract_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
     "compare_and_set": false,
     "emits": null
   },
@@ -3420,6 +3454,40 @@
   },
   {
     "module": "M02",
+    "method": "post",
+    "path": "/subscriptions/applications/{application_id}/revision",
+    "operation_id": "revise_subscription_application",
+    "request": "SubscriptionRevision",
+    "response": "SubscriptionProgress",
+    "summary": "公司退回重簽後，由會員本人在同一申辦改選方案或模型，重新評估並重新簽署",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/subscriptions/applications",
+    "operation_id": "list_subscription_applications",
+    "request": null,
+    "response": "SubscriptionWorkPage",
+    "summary": "依目前阻塞項與下一處理人列出申辦案件",
+    "roles": [
+      "contract_operator",
+      "company_acceptor",
+      "cms_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
     "method": "get",
     "path": "/subscriptions/applications/{application_id}",
     "operation_id": "get_subscription_progress",
@@ -3433,6 +3501,22 @@
     ],
     "auth": "customer",
     "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/subscriptions/applications/{application_id}/activation-sync/retry",
+    "operation_id": "retry_subscription_activation",
+    "request": "SubscriptionActivationRetry",
+    "response": "SubscriptionProgress",
+    "summary": "來源確認未執行且權益仍有效時，以原開通事件重送一次",
+    "roles": [
+      "contract_operator"
+    ],
+    "auth": "staff",
+    "status": 202,
     "compare_and_set": false,
     "emits": null
   },
