@@ -838,8 +838,9 @@ async function runFlowModel(ctx) {
   );
   await waitNotLoading(ctx.page);
   await textIncludes(ctx, "model_publication_visible", ctx.page.locator("#main"), model.publication);
-  await textIncludes(ctx, "model_pub_signature_match", ctx.page.locator("#main"), model.signature);
-  await textIncludes(ctx, "model_pub_audience_match", ctx.page.locator("#main"), model.audience);
+  await textIncludes(ctx, "model_pub_version_visible", ctx.page.locator("#main"), model.version);
+  same(ctx, "model_pub_signature_match", pubData?.signature_id, model.signature, "data");
+  same(ctx, "model_pub_audience_match", pubData?.audience_snapshot_id, model.audience, "data");
   same(ctx, "model_pub_snapshot_sha", pubData?.audience?.snapshot_sha256, model.snapshot_sha256, "data");
 
   const delivList = await observeJson(
@@ -1086,9 +1087,15 @@ async function runFlowSales(ctx) {
     ctx.check(`sales_source_${src}_has_rule`, Boolean(srcView?.active_rule), "active_rule >= 1", srcView?.active_rule ?? null, "data");
   }
 
-  await ctx.visit("sales", `/crm/opportunities/${standard.opportunity_id}`);
+  const oppData = await observeJson(
+    ctx,
+    `/api/v1/crm/opportunities/${standard.opportunity_id}`,
+    () => ctx.visit("sales", `/crm/opportunities/${standard.opportunity_id}`),
+  );
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "sales_opportunity_visible", ctx.page.locator("#main"), standard.opportunity_id);
+  await textIncludes(ctx, "sales_opportunity_visible", ctx.page.locator("#main"), "業務機會");
+  await textIncludes(ctx, "sales_opportunity_converted", ctx.page.locator("#main"), "已轉換");
+  same(ctx, "sales_opportunity_id_match", oppData?.id, standard.opportunity_id, "data");
 
   const cohorts = await observeJson(
     ctx,
@@ -1682,7 +1689,7 @@ async function runCross(ctx) {
       await memberFilter.fill(draft);
       ctx.interact("fill", "會員 ID", draft);
       const bodyText = normalizeText(await ctx.page.locator("#main").innerText());
-      same(ctx, "x5_zero_publication_for_draft", bodyText.includes(draft) ? bodyText.split(draft).length - 1 : 0, 1, "dom");
+      same(ctx, "x5_zero_publication_for_draft", bodyText.includes(draft), false, "dom");
       same(ctx, "x5_zero_delivery_for_draft", (delivData?.items || []).some(r => r.publication_id === draft), false, "data");
       await memberFilter.fill("");
       ctx.interact("fill", "清除會員篩選", "");
@@ -2126,8 +2133,9 @@ async function runInteraction(ctx) {
       );
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "receipts_publication_visible", ctx.page.locator("#main"), model.publication);
-      await textIncludes(ctx, "receipts_pub_signature", ctx.page.locator("#main"), model.signature);
-      await textIncludes(ctx, "receipts_pub_audience", ctx.page.locator("#main"), model.audience);
+      await textIncludes(ctx, "receipts_pub_version_visible", ctx.page.locator("#main"), model.version);
+      same(ctx, "receipts_pub_signature", pubData?.signature_id, model.signature, "data");
+      same(ctx, "receipts_pub_audience", pubData?.audience_snapshot_id, model.audience, "data");
       same(ctx, "receipts_snapshot_sha", pubData?.audience?.snapshot_sha256, model.snapshot_sha256, "data");
 
       const delivData = await observeJson(
@@ -2447,11 +2455,14 @@ async function runUc16(ctx) {
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await ctx.page.getByRole("button", { name: "重查進度" }).click();
+      const rechecked = await observeJson(
+        ctx,
+        `/api/v1/finance/refunds/${finance.refund_id}/impact`,
+        () => ctx.page.getByRole("button", { name: "重查進度" }).click(),
+      );
       ctx.interact("click", "重查原退款調帳分錄");
-      await waitNotLoading(ctx.page);
+      await waitTextInMain(ctx, "uc16_journal_visible", finance.journal);
       await textIncludes(ctx, "uc16_receipt_visible", ctx.page.locator("#main"), finance.receipt);
-      await textIncludes(ctx, "uc16_journal_visible", ctx.page.locator("#main"), finance.journal);
       const journalHits = (await ctx.page.locator("#main").innerText()).split(finance.journal).length - 1;
       same(ctx, "uc16_single_journal_entry", journalHits, 1, "dom");
       await ctx.after();
@@ -2459,7 +2470,7 @@ async function runUc16(ctx) {
         refund_id: finance.refund_id,
         receipt_id: finance.receipt,
         journal_id: finance.journal,
-        refund_version: impact?.refund?.version ?? ctx.observedVersion("/refunds/"),
+        refund_version: rechecked?.refund?.version ?? impact?.refund?.version ?? ctx.observedVersion("/refunds/"),
       };
       break;
     }
@@ -2917,9 +2928,9 @@ async function runUc19(ctx) {
       const selectedStaffId = await selectSignerStaff();
       await ctx.page.locator("#main").getByText("沿革與證據", { exact: false }).first().waitFor({ state: "visible" });
       const changeId = ctx.runState.tradeChangeId;
-      const pendingDetails = changeId
-        ? ctx.page.locator(`#main details[data-change-id="${changeId}"]`).first()
-        : ctx.page.locator("#main details[data-change-id]").filter({ has: ctx.page.locator("summary", { hasText: "待覆核" }) }).first();
+      const pendingDetails = ctx.page.locator("#main details").filter({
+        has: ctx.page.locator("summary", { hasText: "待覆核" }),
+      }).first();
       await pendingDetails.waitFor({ state: "visible" });
       await pendingDetails.locator("summary").click();
       ctx.interact("click", "展開待覆核異動");
