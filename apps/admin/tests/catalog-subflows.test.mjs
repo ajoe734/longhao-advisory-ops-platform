@@ -392,3 +392,97 @@ test("unknown result: an unsent-looking draft stays blocked until the original a
   await until(() => !ui.state("unknown") && ui.rows().length === 2);
   assert.equal(await ui.server.run('result = len(h.list_staff().json()["items"])'), 2);
 });
+
+const stopAdvice = {
+  new_subscriptions: "pause", existing_services: "stop_new_advice", follow_up_owner: "合成主管",
+  contract_basis_ref: plan.contract_basis_ref, notification_plan_ref: plan.notification_plan_ref,
+};
+
+async function reviewCopy(ui, number, snapshot = 1) {
+  const count = ui.rows().length;
+  await ui.as("product");
+  await ui.open("model-a", snapshot);
+  await ui.click("建立說明新版", ui.details);
+  await ui.set(ui.revision, { version: "copy-v" + number, text: "只修正錯字第 " + number + " 版" });
+  await ui.click("存成新版草稿", ui.revision);
+  await until(() => ui.rows().length === count + 1 && text(ui.details()).includes("copy-v" + number));
+  await decide(ui, "model-a", "送出上架審查", {}, snapshot);
+  await ui.as("research");
+  await decide(ui, "model-a", "研究核對完成", {}, snapshot);
+  await ui.as("compliance");
+}
+
+test("lineage: a quarantined source blocks approval of a copy until v3 is verified and acknowledged", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await decide(ui, "model-a", "評估暫停影響", stopAdvice);
+  await ui.server.run(`bad = cases._snapshot("model-a", source_version=2)
+del bad["display_rights"]
+assert h.ingest(bad).status_code == 202`);
+  await ui.reload();
+  assert.match(text(ui.row("model-a", 2)), /missing_display_rights/);
+  await reviewCopy(ui, 2);
+  const sent = ui.server.posts("/reviews").length;
+  if (ui.button("核定此版本", ui.row("model-a", 1))) {
+    // Reproduce the original leak all the way through the real sync-check route.
+    await decide(ui, "model-a", "核定此版本", {}, 1);
+    await ui.server.run('h.sync.result = "accepted"');
+    await ui.open("model-a", 1);
+    await ui.click("查原目錄同步", ui.details);
+    await until(() => text(ui.details()).includes("會員可見"));
+  }
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+  assert.equal(ui.server.posts("/reviews").length, sent);
+  await ui.open("model-a", 1);
+  assert.match(text(ui.details()), /來源隔離.*v2.*展示權利.*不能核定/);
+  await ui.click("查看上架審查", ui.details);
+  await until(ui.review);
+  assert.match(text(ui.review()), /來源隔離.*v2.*展示權利.*不能核定/);
+  assert.ok(!ui.state("approvable") && !ui.button("選擇核定此版本", ui.review()));
+  assert.ok(ui.button("選擇退回修正", ui.review()));
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_resumed")'), []);
+
+  await ui.server.run('source("model-a", 3)');
+  await ui.as("product");
+  await decide(ui, "model-a", "送出上架審查", {}, 3);
+  await ui.as("research");
+  await decide(ui, "model-a", "研究核對完成", {}, 3);
+  await ui.as("compliance");
+  assert.ok(!ui.button("核定此版本", ui.row("model-a", 1)));
+  await decide(ui, "model-a", "核定此版本", { resume_existing: "resume_verified", ["service:" + id(1)]: "resume" }, 3);
+  await ui.open("model-a", 3);
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => /結果未知/.test(text(ui.state("sync-unknown"))));
+  assert.deepEqual(await ui.server.run("result = public()"), []);
+  await ui.server.run('h.sync.result = "accepted"');
+  await ui.click("查原目錄同步", ui.details);
+  await until(() => text(ui.details()).includes("對外目錄已接收；會員可見"));
+  assert.match(text(ui.details()), /既有服務：依核定範圍續行/);
+  assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 3, "description-v3"]]);
+  const resumes = await ui.server.run('result = payloads("portfolio.catalog_resumed")');
+  assert.deepEqual(resumes.map(r => [r.resumed_service_refs, r.replay_stale_signals]), [[[id(1)], false]]);
+});
+
+test("lineage: two copy approvals preserve stopped advice and the responsible person on both screens", async t => {
+  const ui = await mount(t, { prepare: affected });
+  await decide(ui, "model-a", "評估暫停影響", stopAdvice);
+  const observed = [];
+  for (const number of [2, 3]) {
+    await reviewCopy(ui, number);
+    await ui.choose("model-a", "核定此版本");
+    if (number === 2) await until(() => ui.review().querySelector('[name="resume_existing"]'));
+    observed.push(text(ui.review()));
+    await confirmed(ui, "確認核定此版本");
+    assert.equal(body(ui.server.posts("/reviews").at(-1)).resume_scope, undefined);
+    await ui.open("model-a");
+    observed.push(text(ui.details()));
+  }
+  const resumes = await ui.server.run('result = payloads("portfolio.catalog_resumed")');
+  assert.deepEqual(resumes.map(r => [r.resume_scope.existing_services, r.resumed_service_refs]), [["keep_paused", []]]);
+  assert.deepEqual(await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")'), []);
+  assert.deepEqual(observed.map(screen => screen.match(/既有服務：(停止特定新建議|依核定範圍續行)/)?.[1]),
+    Array(4).fill("停止特定新建議"));
+  for (const screen of observed) assert.match(screen, /後續責任人 合成主管/);
+  await ui.open("model-b");
+  assert.match(text(ui.details()), /既有服務：依核定範圍續行/);
+  assert.doesNotMatch(text(ui.details()), /合成主管/);
+});
