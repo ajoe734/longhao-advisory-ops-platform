@@ -55,6 +55,7 @@ from qa.test_ux_v4_research import publish_decision
 from qa.test_ux_v4_subscriptions import SubscriptionSeeder
 from qa.test_ux_v4_uat import bind_dedicated, subscribe_model
 from tests.e2e.ux4_uat.test_bound_receipts import bound_event
+from tests.modules.contracts_entitlements.termination import termination_request
 from tests.modules.legendflow_delivery.test_ux5_common_report_access import (
     SyntheticCommonAuthority,
 )
@@ -239,19 +240,16 @@ def _assert_report_denied(
 
 def _terminate_contract(seed: Seeder, contract_id: str) -> None:
     current = seed.call("contract-operator", "GET", f"/contracts/{contract_id}")
-    evidence = seed.asset(f"termination-request-{contract_id}")
-    now = utc_now()
+    now = iso(utc_now())
     resp = seed.call(
         "contract-operator",
         "POST",
         f"/contracts/{contract_id}/termination",
-        {
-            "requested_at": iso(now),
-            "effective_at": iso(now),
-            "reason_code": "customer_requested",
-            "customer_request_evidence_id": evidence.asset_id,
-            "refund_evaluation_required": True,
-        },
+        termination_request(
+            seed, current.body["customer_id"], contract_id,
+            requested_at=now, effective_at=now, reason_code="customer_requested",
+            refund_evaluation_required=True,
+        ),
         etag=current.etag,
     )
     assert resp.body["state"] == "terminated"

@@ -38,6 +38,7 @@ from qa import test_ux_v4_member_portfolio as qa
 from qa.test_ux_v4_decision import CASES, action, event_from, identity, post_event
 from qa.test_ux_v4_member_portfolio import scenario  # noqa: F401
 from qa.test_ux_v4_research import publish_decision
+from tests.modules.contracts_entitlements.termination import termination_request
 from tests.modules.decision.test_ux5_shared_research_support import CustomResearchSeeder, _support_payload
 from test_ux5_execution_outcome_http import case  # noqa: F401
 
@@ -138,11 +139,12 @@ class Portfolio:
     def terminate(self):
         path, now = f"/contracts/{self.entry['contract_id']}", wire_time(utc_now())
         version = self.get("contract-operator", path)["version"]
-        ended = ok(self.post("contract-operator", f"{path}/termination", {
-            "requested_at": now, "effective_at": now, "reason_code": "customer_request",
-            "customer_request_evidence_id": self.seeder.asset("synthetic termination").asset_id,
-            "refund_evaluation_required": False,
-        }, version=version))
+        request = termination_request(
+            self.seeder, self.entry["customer_id"], self.entry["contract_id"],
+            requested_at=now, effective_at=now, reason_code="customer_request",
+            refund_evaluation_required=False,
+        )
+        ended = ok(self.post("contract-operator", f"{path}/termination", request, version=version))
         assert ended.json()["state"] == "terminated"
 
     def binding(self):

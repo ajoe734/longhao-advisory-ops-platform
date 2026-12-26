@@ -613,12 +613,16 @@ def expiry_history(monkeypatch):
         assert read(expiry) == before
         expired = read(clock())
         clock.advance(microseconds=1)
+        now = z.wire_time(clock())
+        terms = dict(requested_at=now, effective_at=now, reason_code="customer_withdrawal",
+                     refund_evaluation_required=True)
         evidence = new_id()
-        m["evidence"].add(tenant, evidence)
+        m["evidence"].add(
+            tenant, evidence, customer_id=z.CUSTOMER_ACTOR,
+            document_sha256=z.canonical_hash({"purpose": "contract_termination", "contract_id": contract, **terms}),
+        )
         m["service"].terminate_contract(
-            z.operator_ctx(), contract,
-            dict(requested_at=z.wire_time(clock()), effective_at=z.wire_time(clock()), reason_code="customer_withdrawal",
-                 customer_request_evidence_id=evidence, refund_evaluation_required=True),
+            z.operator_ctx(), contract, {**terms, "customer_request_evidence_id": evidence},
             expected_version=2, idempotency_key="terminate-contract")
         clock.advance(microseconds=1)
         return before, expired
