@@ -3000,6 +3000,11 @@ def test_uc04_d_e03_unpaid_monthly_renewal_goes_to_finance_and_recovers_once(har
     assert waiting["payment"] == {"state": "pending", "id": None}
     assert waiting["waiting_on"] == "payment" and waiting["entitlement"]["active_ids"] == []
     assert waiting["legendflow"]["receipt"] is None
+    tenant = h.world.tenant_id
+    first_id = renewal.predecessor_service_id
+    assert h.m14_state().contracts[tenant, contract].ended_services == {first_id: renewal.starts_at}
+    assert h.world.modules["M10"].repository.snapshot().contract_service_to_contract[tenant, first_id] == contract
+    assert h.world.modules["M11"].repository.snapshot().service_ends[tenant, first_id] == (contract, renewal.starts_at)
     queue = h.call("contract-operator", "GET", SUB_APPS + "?view=external").body
     assert [(item["application_id"], item["waiting_on"]) for item in queue["items"]] == [(app, "payment")]
 
@@ -3020,6 +3025,10 @@ def test_uc04_d_e03_unpaid_monthly_renewal_goes_to_finance_and_recovers_once(har
     assert {p.id for p in h.m14_state().payments.values() if p.application_id == app} == {first["payment"]["id"], intent}
     assert after["waiting_on"] is None and after["entitlement"]["state"] == "active"
     assert after["legendflow"]["receipt"]["entitlement_ids"] == after["entitlement"]["active_ids"]
+    assert h.m14_state().contracts[tenant, contract].ended_services == {first_id: renewal.starts_at}
+    ended = [event for event in h.m02_state().outbox.values()
+             if event.event_type == "contract.service_ended" and event.payload["contract_id"] == contract]
+    assert [e.aggregate_id for e in ended] == [first_id]
     assert len(h.submissions_for(app)) == 2
     assert not h.call("contract-operator", "GET", SUB_APPS + "?view=external").body["items"]
 
