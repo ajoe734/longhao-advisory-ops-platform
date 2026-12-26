@@ -836,6 +836,10 @@ class Subscriptions:
         # A provider may also return the receipt directly from a slow submission.
         if backfilled_at is None and self._activation_snapshot(record) != snapshot:
             return False
+        self._record_confirmation(record, active, receipt, backfilled_at)
+        return True
+
+    def _record_confirmation(self, record: Selection, active: tuple[str, ...], receipt: dict, backfilled_at) -> None:
         key = (record.tenant_id, record.application_id)
         sync = self.activations[(*key, active)]
         self.activations[(*key, active)] = self.sync[key] = {
@@ -844,7 +848,6 @@ class Subscriptions:
         match_inputs = self.world.service("M03", "matching_inputs")
         if match_inputs and record.handoff_id:
             match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])
-        return True
 
     def retry_activation(self, context, application_id: str, *, reason: str, key: str, correlation: str,
                          event_ref: str | None = None) -> bool:
@@ -876,29 +879,36 @@ class Subscriptions:
                 raise PlatformError(409, "activation_already_confirmed", "網站已確認開通，不需要重送。")
             try:
                 receipt = self.legendflow.lookup(*scope)
-                evidence = None if receipt else self.legendflow.not_executed_ref(*scope)
+                evidence = self.legendflow.not_executed_ref(*scope) if receipt is None else None
             except Exception as error:
                 raise PlatformError(503, "activation_source_unavailable", "原開通事件暫時無法查詢，尚未重送。", retryable=True) from error
             # Revalidate after the provider call, before either backfill or resend.
             if self._activation_snapshot(record) != snapshot:
                 raise PlatformError(409, "activation_not_recoverable", "查詢期間契約或權益已變更，請重新載入本期開通結果。")
             now = utc_now()
-            sync["last_checked_at"] = now
+            # Validate before committing the audit. If that transaction rolls back,
+            # the worker and M03 must still see the original unanswered event.
             if receipt is None:
-                if not evidence or not evidence.strip() or (tenant, application_id, evidence) in self.consumed_non_execution:
+                if (not isinstance(evidence, str) or not 1 <= len(evidence) <= 256
+                        or evidence.strip() != evidence or not evidence.isprintable()
+                        or (tenant, application_id, evidence) in self.consumed_non_execution):
+                    sync["last_checked_at"] = now
                     raise PlatformError(409, "activation_result_unknown", "來源尚未確認原開通未執行，請等待查明後再恢復。")
-                self.consumed_non_execution.add((tenant, application_id, evidence))
-                sync.update(retried_at=now, not_executed_ref=evidence, next_check_at=now + RECHECK_INTERVAL)
                 self._audit_retry(context, contract, correlation, "resent", reason)
+                self.consumed_non_execution.add((tenant, application_id, evidence))
+                sync.update(last_checked_at=now, retried_at=now, not_executed_ref=evidence, next_check_at=now + RECHECK_INTERVAL)
                 try:
                     receipt = self.legendflow.submit(tenant, application_id, active, portfolios)
                 except Exception:
                     receipt = None  # The resend itself is now the unknown result; the original key still applies.
                 self._confirm(record, receipt, snapshot, portfolios, None)
             else:
-                if not self._confirm(record, receipt, snapshot, portfolios, now):
+                if not self._matches_receipt(record, receipt, active, portfolios):
+                    sync["last_checked_at"] = now
                     raise PlatformError(409, "activation_result_unknown", "回執與本期權益不符，請查明原開通結果。")
                 self._audit_retry(context, contract, correlation, "receipt_backfilled", reason)
+                sync["last_checked_at"] = now
+                self._record_confirmation(record, active, receipt, now)
             self.sync_retries[request_key] = scope
             return False
 
