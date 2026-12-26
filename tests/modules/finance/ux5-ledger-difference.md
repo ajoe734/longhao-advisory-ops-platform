@@ -111,9 +111,50 @@
 | `receipt.py` | S15.2 依履約日數重算金額、分錄、預收、摘要與明細 | 取代寫死的舊算法金額 |
 | `receipt.py` | 兩頁拒讀文字加入「支出與應付」 | 財會導覽新增 S15.3 |
 
-確切內容見[附錄](#附錄runpy-與-receiptpy-的確切差異)，以 `git apply` 套用。已用 `patch --dry-run` 確認能套在 `origin/claude2/ux5-catalog` 與 `origin/claude/ux5-service` 目前的兩檔上。
+確切內容見[附錄](#附錄runpy-與-receiptpy-的確切差異)，以 `git apply` 套用。已用 `patch --dry-run` 確認能套在 `a9de0dc4`、`origin/claude2/ux5-catalog`（`601142f7`）與 `origin/claude/ux5-service`（`f37bd10f`）的兩檔上。
 
 [ux5_uat/README.md](../../e2e/ux5_uat/README.md) 的 S15.1、S15.2 段落仍描述舊頁與舊金額，不在本卡範圍，請一併安排更新。
+
+## PR #589 的 CI 失敗定位
+
+對象是 `4910b369d68b35dedc5ae209c78aee38d34d2905`，run 51834479593，attempt 1。只讀到各 job 的步驟結果，沒有讀到 job log。因此下表的 bonus 原因來自同一 SHA 的本機重現，另外兩項依檔案關係判斷。
+
+| Job | 首個失敗步驟 | 原因 | 狀態 |
+| --- | --- | --- | --- |
+| `contracts-and-documentation` | 第 15 步 Module test suites | `tests/modules/bonus` 的 `test_uc15_g_e03_new_policy_version…` 失敗，見下節 | 已重現。修正檔由 UX5-BONUS 持有，未套用 |
+| `ux5-uat` | Check UX5 runner and receipts offline | `run.py`、`receipt.py` 仍是舊頁與舊金額，見上一節 | 待釋出 |
+| `ux5-browser-evidence`（ubuntu、diagnostics） | Verify three widths… | 該組含 S15.1、S15.2，經過同兩檔 | 推定同因，未讀 log |
+
+同一 SHA 本機通過：finance 39、payables 123、finance_control 80、ux5_ledger 42，以及 shell、repository_checks 與 `test_ux5_ledger_source_cutoff.py` 合計 121。bonus 是 1 失敗、7 通過、12 預期失敗。其餘目錄在該 SHA 沒有本機結果，不能排除 CI 另有失敗。
+
+### bonus 失敗：M12 拆分超過獎金池
+
+[calculation.py](../../../apps/api/src/modules/commissions/calculation.py) 的 `compute_split` 把行銷與業務份額各自進位，兩份都進位時合計會超過獎金池，整批回 422 `commission_conservation_violated`。
+
+| 版本 | 認列額 | 費率 | 獎金池 | 行銷 + 業務 | 結果 |
+| --- | --- | --- | --- | --- | --- |
+| 開工時，第一個月認列整年 | 34285.71 | 15% | 5142.86 | 1542.86 + 3600.00 | 通過 |
+| 本卡，按履約日認列 6 天 | 563 | 15% | 84.45 | 25.34 + 59.12 = 84.46 | 422 |
+
+缺陷原本就在 M12，由本卡改成按日認列後觸發。未稅額 34285.71、費率 15%、三七拆分時，當月履約 1 至 15 天及 31 天會失敗，16 至 30 天會通過，所以同一測試會隨執行日期變化。改認列捨入單位只會換一組失敗金額，因此不在財會端繞過。
+
+UX5-BONUS 已登記這項缺陷，但它相依本卡，而本卡的 CI 又需要這個修正。請 Supervisor 決定由誰先交付。所需差異如下，**尚未套用**：
+
+```text
+ calculation.py，compute_split，取代 company_retained 那一行
++    overshoot = marketing_award + sales_award - rounded_base_pool
++    if overshoot > 0:
++        # Two shares can each round up past the pool. Who bears the minor unit is not decided yet.
++        sales_award -= overshoot
++        unapproved.append("rounding_remainder:taken_from_sales")
+     company_retained = rounded_base_pool - marketing_award - sales_award
+```
+
+尾差由誰承擔屬於獎金政策，尚未核定，這裡只標示為未核定假設。在記憶體內套用後，上述失敗案例通過；兩種進位、0 與 2 位小數、兩種遞減方式、兩種費率、認列額 0 至 2999 元共 48,000 組，三份合計都等於獎金池且沒有負數，其中 7,544 組用到尾差調整。原檔沒有改動，也沒有跑 commissions 全套。
+
+### 同步 origin/dev
+
+`a9de0dc4` 合併 `a09d2b27`（含 UX5-OPS #564）。`openapi.yaml` 與 `schema-index.json` 由產生器重建，重跑內容不變。操作數是原有 250、dev 新增 16、本卡 37，共 303，兩邊都沒有遺失。模組驗收案例 226。文件、契約、SQL 檢查與平台啟動檢查通過。
 
 ## 需要公司或其他卡處理
 
@@ -123,7 +164,7 @@
 | 認列捨入單位（BIZ-FIN-01） | 暫以記帳單位累計截位，TWD 到元，其他幣別到百分位。各期加總仍等於原未稅額 |
 | 相似憑證條件 | 暫以同供應商、同額、同期間提示 |
 | 預算分層 | 暫以未稅額計算，剩餘額扣已付款與已核准未付款 |
-| M12 獎金拆分的捨入 | 未修。`commissions/calculation.py` 分別四捨五入行銷與銷售份額，合計可能超過獎金池而讓整批失敗。未稅額 657.534164、費率 10%、三七拆分可重現（19.73 加 46.03 大於 65.75）。請 UX5-BONUS 處理 |
+| M12 獎金拆分的捨入 | 未修，已使 `tests/modules/bonus` 失敗。反例與所需差異見[上文](#bonus-失敗m12-拆分超過獎金池)。由 UX5-BONUS 持有 |
 
 ## 附錄：run.py 與 receipt.py 的確切差異
 
