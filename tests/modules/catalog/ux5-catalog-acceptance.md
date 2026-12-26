@@ -2,6 +2,7 @@
 
 規格依據為 `440793a2:docs/ux-v5/text/` 的 `UC_02.txt`、`S02_1.txt`、`S02_2.txt`，以及 [工作包](../../../project/ux-v5-workpackets/UX5-CATALOG.md)。
 「原狀態」是已合併的 UX4-CATALOG 加 DEV 至 DEV-15 的實作，缺口重現見 [ux5-catalog-subflow-behavior.md](ux5-catalog-subflow-behavior.md)。
+本輪以 [#620 組裝與共用契約複驗](#pr620-recheck) 為準。下表逐步對應原設計，歷次候選與合併版的證據分列。目錄核定只決定服務範圍，不會授權對客建議、分析師簽章或研究發布。
 
 本文的測試縮寫：
 
@@ -20,20 +21,20 @@
 | A-2 送出審查 | S02.1 | 已符合 | 送出後直接開 S02.2 摘要 | UI `UC-02-A-N01`；SF `a_n01_staff_approval_...` |
 | A-3 核對描述、授權與適用服務 | S02.2 | 需修改 | 前後差異表；退回必填具體項目 | UI `UC-02-A-E02` |
 | A-4 核定版本及生效時間 | S02.2 | 缺 | 生效時間可指定未來、不可回填（G03）；來源改變時擋下（G01） | SF `a_n01_g01_...`、`a_n01_g03_...`；UI `source changed` |
-| A-5 回寫對外同步 | S02.1 | 缺 | 核定與同步分開，未知時查原筆（G02） | SF `a_n01_g02_...`；UI `UC-02-A-N01` |
+| A-5 回寫對外同步 | S02.1 | 缺 | 核定後查原決定，展示權、回執及生效條件分開檢查（G02） | SF `a_n01_g02_...`、UI `UC-02-A-N01`、共用 `test_shared_gate_at_candidate_catalog_public_entry` |
 | A 例外 1 缺費用口徑／交易證據 | S02.1 | 缺 | 隔離並標未驗證，補證新版可送審，原問題版保留（G04） | SF `a_e01_g04_...` 兩項；UI `UC-02-A-E01` |
 | A 例外 2 描述退修、來源未變 | S02.1 | 缺 | 只另存說明新版，不重建 Pool（G05） | SF `a_e02_g05_...`；UI `UC-02-A-E02` |
 | B-1 由現行版建立草稿 | S02.1 | 缺 | 說明新版；一般指標快照只留存、不開案（G05、G07） | SF `b_n01_g07_...`；UI `UC-02-B-E01` |
 | B-2 判定是否影響適合度與契約 | S02.2 | 缺 | 系統比對分類，研究主管可調升、不可調降（G08） | SF `b_e01_g08_...`；UI `UC-02-B-N01` |
 | B-3 核定新版及處理方式 | S02.2 | 需修改 | 有受影響對象時必須有處理方案與最新影響摘要（G09） | SF `b_e02_g09_...`；QA5 `uc02_b_material_change_...` |
-| B-4 生效並交重評 | S02.1 | 缺 | 只對受影響的服務與申辦發重評事件（G06） | SF `b_n01_g06_...`；QA5 `uc02_b_material_change_...` |
-| B 例外 1 只改名稱或文字 | S02.2 | 已符合 | 補後端分類，仍不產生客戶工作 | QA5 `uc02_b_text_correction_...`；UI `UC-02-B-E01` |
+| B-4 生效並交重評 | S02.1 | 缺 | M05 轉送核定批次，M03 到生效時間才針對有效服務或待簽申辦重評（G06） | SF `b_n01_g06_...`、QA5 `composed_material_change_reassesses_only_linked_customers_at_effective_time` |
+| B 例外 1 只改名稱或文字 | S02.2 | 已符合 | 補後端分類，仍不產生客戶工作 | QA5 `composed_catalog_relay_preserves_intake_and_does_not_reassess_copy`、UI `UC-02-B-E01` |
 | B 例外 2 處理方案未決 | S02.1／S02.2 | 需修改 | 不能核定；可先限制新推薦，既有服務另行評估 | UI `UC-02-B-E02`；SF `b_e02_...` 兩項 |
-| C-1 評估暫停影響 | S02.1 | 需修改 | 列出申辦、有效服務、待交付與已終止項目（G10、G13） | QA5 `service_impact_lists_only_the_selected_model`；UI `UC-02-C-N01` |
+| C-1 評估暫停影響 | S02.1 | 需修改 | 依當次職務與明確授權列出申辦、有效服務、待交付與已終止項目（G10、G13） | QA5 `service_impact_lists_only_the_selected_model`、`composed_scopes_and_people_revocation`、UI `UC-02-C-N01` |
 | C-2 分別指定新訂閱與既有服務 | S02.2 | 缺 | 兩者分欄；影響未查證時須明示緊急限制（G10） | SF `c_n01_g10_...`；UI `UC-02-C-N01`、`access` |
 | C-3 限制生效並保留歷史 | S02.1 | 已符合 | 顯示限制範圍與後續責任人 | UI `UC-02-C-N01` |
 | C-4 確認新鮮度、風險與展示權利 | S02.2 | 需修改 | 風險確認有正式入口（G11） | SF `c_n01_g11_...`；UI `UC-02-C-E01`；QA5 `uc02_c_resume_...` |
-| C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 核准新版而結束暫停時，也須留恢復範圍與排除名單（G12） | SF `c_e01_g12_...`；QA5 `uc02_c_resume_...` |
+| C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 保留恢復範圍與排除名單，不補發過時訊號，恢復決定另查回執（G12） | SF `c_e01_g12_...`、QA5 `composed_resume` |
 | C 例外 1 來源恢復但風險未釐清 | S02.2 | 已符合 | 無 | SF `c_e01_...`；UI `UC-02-C-E01` |
 | C 例外 2 契約終止或已退訂 | S02.2 | 需修改 | 影響表標示不可恢復，恢復命令拒絕（G13） | SF `c_e02_...` 兩項；QA5 `uc02_c_resume_...` |
 
@@ -59,7 +60,7 @@
 | 編號 | 修正前 | 修正後 | SF 測試 |
 | --- | --- | --- | --- |
 | G01 | 已有較新來源，舊版仍可核准（200） | 409 `catalog_source_changed`，原理由保留 | `a_n01_g01_...` |
-| G02 | 核准即對會員可見，沒有同步狀態 | 有同步埠時，收到對外目錄回執才可見；未知不寫入、不重送 | `a_n01_g02_...` |
+| G02 | 核准即對會員可見，沒有同步狀態 | 所有模式都要有對外目錄接受回執，未接埠也不曝光。未知不寫入、不重送 | `a_n01_g02_...`、`test_disconnected_catalog_never_exposes_an_approval` |
 | G03 | 帶 `effective_at` 回 422 | 記錄生效時間，未到時間由前版續行 | `a_n01_g03_...` |
 | G04 | 缺費用口徑與交易證據仍進入 `pending_product` | 所有環境都隔離；規則之前存入的版本也不能往前送審 | `a_e01_g04_...` 兩項 |
 | G05 | 同來源版本改說明回 409 | 201，另存說明版次，來源與 Pool 不變 | `a_e02_g05_...` |
@@ -454,6 +455,63 @@ with TestClient(create_app(runtime)) as client:
     denied()
     print("403 -> 403 -> 200 [] -> 200 [1] -> 403")
 PY
+```
+
+<a id="pr620-recheck"></a>
+
+## #620 組裝與共用契約複驗（2026-12-27）
+
+沿用退修 `28e1bb6856004afab6ab3e9ea2247dd5` 和前手 `d99b597ff01c9885549181221a3a3ab3ef0809a8`。
+`9f524b588cb674e93d78fbbc6bddaed096ae64c8` 只改共用測試，`33cb39ed2ddcac3e955f57aee6310f6f7ead34c9` 一般合併
+`origin/dev` 的 `45780a121279f1521a0f1c13a322b7e811650ea7`，沒有共用契約衝突。
+以下實作版為 `11e1249a85fb4eb8e199fdc13ae3349feda575ca`。最終文件版 SHA、各組回歸結束碼、同版 CI 及獨審進度見
+[PR #620](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/620)。舊 run 51976930553/1 僅屬 `d99b597f`。
+
+| 觸發與退修項 | 正式入口及本次核對 | 重現與修正版證據 | 未驗範圍 |
+| --- | --- | --- | --- |
+| A-4/5 公司展示核准後立刻期待一筆 | `qa/test_ux_v4_compliance.py::test_shared_gate_at_candidate_catalog_public_entry` 經公司授權閘門與會員 GET。用 QA4 `acknowledge` 對原決定查回執後，另將公司權限縮至僅啟用服務 | `d99b597f` 的 True 因 200 空清單失敗，False 通過，退出 1。相同產品程式僅替換該測試，兩項通過，退出 0。上節獨立探針在實作版另驗授權來源中斷，退出 0。兩種拒絕序列均為 403 → 403 → 200 [] → 200 [1] → 403 | 單獨核准公司展示或核准產品仍不足以展示。公司核准與回執均為合成 |
+| A-4/5 同步與兩端可見性 | `bind_catalog` 分別接合成或設定式 `CatalogSyncPort`，`staff_facts`、`list_public` 共用 `customer_record`。查原筆與傳輸收件分開 | 重跑上方原裁決探針，`ba4395eb` 為 not_connected、false、[1]，實作版為 no_receipt、false、[]。QA4 再讀版本 1，拒絕及恢復情境見 HTTP 契約測試 | 正式 LegendFlow 回執未驗。設定式主機重啟須看同版 hosted PG16 |
+| B-2/3、C-1/4/5 服務影響與撤權 | `PeopleAuthenticator.authenticate` 每次重算現職，`PlatformRuntime.catalog_scopes` 只讀可信簽發端對完整 Principal 的集合。`SyntheticServiceLinks.read` 再核對身分、用途及現職。沒有依角色名稱補 scope | 原探針四角色詳情 200，影響／恢復查詢各四筆 403 → 全部 200。QA5 `composed_scopes_and_people_revocation` 覆蓋無權、字串偽裝、調職、停權及跨租戶。`composed_resume` 覆蓋未確認風險 409、企圖恢復終止服務 409、只恢復有效範圍、無關模型不中斷 | 合成人事與服務關聯。正式授權與服務關聯來源待接 |
+| B-4 轉送、重送與精確重評 | `_M05Repositories` 合併讀取兩個 outbox，`CatalogConsumer` 分流，`_CatalogMatchingInputs` 核對來源後由 M03 `refresh_tracked` 重評 | 原探針 0/4 → 4/4。獨立 QA 庫的另一事件原為 unsupported_event_type（退出 1），現為 retry/catalog_source_unavailable（退出 0），不可算完成。QA5 的同庫正例分別從有效服務與待簽申辦經簽章收件、核准與 relay 到 M03，核對生效前零變更、生效後僅該客戶新增評估、稽核及事件各一筆，重送不重複。純文案另核對 10/10 轉送、零重評 | 限組裝的合成世界，獨立 worker 與正式持久排程仍待整合 |
+| OPS G3 原件查詢寫出事件回 500 | 套用 `bc5864775d31b2204734fa6bf515e1c309d45c33` 的 `database/proposals/ux-v5/ops/recovery-kind.patch`。`api/build_contracts.py` 讓查詢、摘要、詳情與事件 kind 共用 RECOVERY_KIND，保留舊四值並加 publication、legendflow_sync | OPS 隔離副本原 2 敗 2 過，兩類均在 payload/kind 回 500，退出 1。只套入實作版三個契約檔後，原四項及 G3/G9/G18 共 9 過、23 未選、退出 0。含權限拒絕、查詢期間版本競爭、重試不重送 | 此分支只承接契約。現有 `recovery/sources.py::READ_ROLES` 仍為四類，兩種新查詢的處理程式與角色由 UX5-OPS 交付。未向外部送件 |
+| operational_acceptance_sha | 待本輪實際合併版，重驗上列組裝、恢復及 PG16 | 未提交，無實際合併 SHA | 不採用 #611、分支或 GitHub 試合併 |
+| ux_v5_acceptance_report | 同一合併版 Windows 1440×900 zh-TW，S02.1／S02.2 與 A/B/C，含權限拒絕、未知查原筆及恢復 | 未提交。以本檔前述 Windows 命令保留 SHA 目錄與畫面原件，另附組裝結果和未接項 | VM 不跑瀏覽器或服務，離線收據、DOM 及 Linux Chrome 都不能替代 Windows 原件 |
+
+搜尋會員路由、操作識別、`list_public`、`customer_visible` 及 QA4 引用。QA4、QA5、SF、HTTP 契約與
+`apps/admin/tests/catalog-host.mjs` 的正例已使用回執，或斷言待查時不可見。Foundation、分析、Decision、
+UX4 Windows 和 UX5 runner 的共用資料只用於收件、員工查詢或審查。未找到其他需提前交接的相同斷言。
+
+### 可重跑命令
+
+沿用上節環境與兩個探針。以下在最終 checkout 執行。舊版以 `git archive` 隔離，不切換工作樹。
+目錄回歸排除兩個 PG 檔與三個 PG 案例，另跑不開監聽埠的離線收據。復原組不啟動 PG。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+gate=qa/test_ux_v4_compliance.py::test_shared_gate_at_candidate_catalog_public_entry
+old=$(mktemp -d)
+git archive d99b597ff01c9885549181221a3a3ab3ef0809a8 | tar -x -C "$old"
+(cd "$old" && python3 -m pytest -q --tb=short -rs -p no:cacheprovider "$gate")
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider "$gate"
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v{4,5}_catalog.py qa/test_synthetic_world.py tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres'
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v4_compliance.py qa/test_ux_v4_recovery.py qa/test_ux_v5_ops.py tests/modules/recovery/test_ux5_{trusted_governance,governance_composition,governance_restore_drill}.py tests/modules/recovery/test_ux5_governance_persistence.py::test_memory_restart_loses_state_and_receipts tests/modules/recovery/test_ux5_governance_persistence.py::test_configured_store_unavailable_never_uses_memory -k 'not hosted'
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/e2e/ux5_uat/test_catalog.py tests/e2e/ux5_uat/test_runner.py
+npm run build --prefix apps/admin && node --test --test-concurrency=2 --test-reporter=tap apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+```
+
+共用契約在套提案前後均由 `scripts/check_contract_generator_parity.py` 確認。實作版在乾淨副本重建，
+`api/`、`events/` 及 `mocks/` 和工作樹相同。相較基準只有產生器、OpenAPI 與
+`operations.recovery_recorded.v1.schema.json` 改動。三處查詢參數、兩個回應結構及事件驗證均接受六值並拒絕 other。
+契約 281 操作、529 schema、74 事件，正向 513、負向 533。文件、SQL 語法（14 檔 2819 敘述）、
+乾淨副本公開庫掃描（2497 檔）與空白檢查皆退出 0。無 migration、RBAC、事件路由或 fixture 變更。
+
+```bash
+ops=$(mktemp -d)
+git archive bc5864775d31b2204734fa6bf515e1c309d45c33 | tar -x -C "$ops"
+(cd "$ops" && python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/recovery/test_unknown_originals.py)
+git archive HEAD api/build_contracts.py api/openapi.yaml events/schemas/operations.recovery_recorded.v1.schema.json | tar -x -C "$ops"
+(cd "$ops" && python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/recovery/{test_unknown_originals,probe_ux5_open_gaps}.py qa/test_ux_v5_ops.py -k 'expired_contract or unknown_original or g3_ or g18_')
+for check in validate_contracts check_contract_generator_parity validate_docs validate_sql; do python3 "scripts/$check.py" || exit 1; done
 ```
 
 ## 未驗與 TBD
