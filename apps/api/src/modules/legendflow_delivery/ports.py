@@ -315,6 +315,7 @@ class SendOutcome:
     outcome: str  # accepted / rejected / timeout / unknown
     provider_message_id: str | None = None
     error_code: str | None = None
+    idempotency_key: str | None = None
 
 
 class ChannelSendPort(Protocol):
@@ -383,3 +384,37 @@ class FakeIntegrationKeyPort:
         if key is None:
             raise UnauthorizedError("integration key is not recognized", code="integration_key_unknown")
         return key
+
+
+class SendJournal:
+    """Independent of the restored queue. All dispatchers must share this volume.
+
+    Store only opaque hashes and a monotonic generation. Never expire these
+    entries while a backup containing the corresponding job can be restored.
+    """
+
+    def __init__(self):
+        import os
+        from pathlib import Path
+
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        self.path = root / "longhao" / "delivery.sqlite3"
+
+    def claim(self, tenant: str, job: str, key: str, generation: int) -> bool:
+        import sqlite3
+        from contextlib import closing
+
+        try:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("CREATE TABLE IF NOT EXISTS dispatch (identity TEXT PRIMARY KEY, generation INTEGER NOT NULL)")
+                row = db.execute(
+                    "INSERT INTO dispatch VALUES (?, ?) ON CONFLICT(identity) DO UPDATE "
+                    "SET generation=excluded.generation WHERE dispatch.generation < excluded.generation",
+                    (canonical_hash([tenant, job, key]), generation),
+                )
+                return row.rowcount == 1
+        except (sqlite3.Error, OSError):
+            # No proof of a new attempt. The original provider key is still safe to query.
+            return False

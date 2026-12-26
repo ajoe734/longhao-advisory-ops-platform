@@ -53,6 +53,7 @@ from .ports import (
     PublicationSnapshot,
     ReportAccessPort,
     ReportEligibility,
+    SendJournal,
     SendOutcome,
 )
 from .repository import PendingSend, Repository, Scope, StoreState
@@ -125,6 +126,7 @@ class _JobPrep:
     content_sha256: str | None = None
     publication_id: str | None = None
     lookup_only: bool = False
+    generation: int = 0
     message_version: int | None = None
     publication: PublicationSnapshot | None = None
     lease_until: datetime | None = None
@@ -169,6 +171,7 @@ class LegendflowDeliveryService:
         self.report_access = report_access
         self.channel_proof = channel_proof
         self.channel_send = channel_send
+        self.send_journal = SendJournal()
         self.integration_keys = integration_keys
         self._hmac_key = hmac_key
         self._clock = clock
@@ -651,6 +654,13 @@ class LegendflowDeliveryService:
             default_status=202, before_idempotency_check=check_and_burn_nonce, area="webhook",
         )
 
+    def _lookup(self, channel: str, key: str) -> SendOutcome:
+        result = self.channel_send.lookup(channel, key)
+        if (not isinstance(result, SendOutcome) or result.outcome not in {"accepted", "rejected", "timeout", "unknown"}
+                or result.idempotency_key not in (None, key)):
+            return SendOutcome("unknown", error_code="provider_lookup_mismatch")
+        return result
+
     def reconcile_delivery(
         self,
         context: ActorContext,
@@ -693,7 +703,7 @@ class LegendflowDeliveryService:
         snapshot = self.repository.read(fetch, scope=Scope(context.tenant_id, "reconcile", command))
         started_at = self._clock()
         try:
-            outcome = None if snapshot is None else self.channel_send.lookup(snapshot.channel, snapshot.provider_idempotency_key)
+            outcome = None if snapshot is None else self._lookup(snapshot.channel, snapshot.provider_idempotency_key)
         except TimeoutError:
             # No provider evidence was received. Leave the version and
             # command key available for a retry against the same message.
@@ -1067,6 +1077,7 @@ class LegendflowDeliveryService:
                 fingerprint=fingerprint, idempotency_key=message.provider_idempotency_key,
                 content_sha256=message.rendered_sha256, customer_id=message.customer_id, lease_until=job.lease_until,
                 publication=self._publication_snapshot(publication),
+                generation=message.attempt_count if message.status == "failed" else 0,
             )
 
         def claim(state: StoreState) -> _JobPrep:
@@ -1129,6 +1140,12 @@ class LegendflowDeliveryService:
             if done is not None:
                 return done
 
+        # The DB intent alone may have disappeared in a restore. A repeated
+        # generation can only reconcile, even if the restored row says queued.
+        lookup_only = prep.lookup_only or not self.send_journal.claim(
+            tenant_id, job_id, prep.idempotency_key, prep.generation,
+        )
+
         def record(state: StoreState, result: SendOutcome, started_at: datetime, finished_at: datetime,
                    *, awaiting_lookup: bool = False) -> JobOutcome:
             job = state.jobs.get((tenant_id, job_id))
@@ -1142,7 +1159,7 @@ class LegendflowDeliveryService:
                 state.provider_pending.pop((tenant_id, job_id), None)
             # A rejection for another request must never unlock a resend.
             self._remember_reference(message, result.provider_message_id)
-            if (not awaiting_lookup and not prep.lookup_only
+            if (not awaiting_lookup and not lookup_only
                     and result.outcome in {"timeout", "unknown"} and not result.provider_message_id):
                 # The immediate lookup added no evidence to the recorded send.
                 dead = self._fail_job(job, "provider_result_unknown", finished_at)
@@ -1193,7 +1210,7 @@ class LegendflowDeliveryService:
 
         # Timestamp each provider call separately, after the authorization
         # commit and before waiting for the transaction that stores its result.
-        if not prep.lookup_only:
+        if not lookup_only:
             send_started = self._clock()
             try:
                 sent = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
@@ -1212,7 +1229,7 @@ class LegendflowDeliveryService:
 
         lookup_started = self._clock()
         try:
-            lookup = self.channel_send.lookup(prep.channel, prep.idempotency_key)
+            lookup = self._lookup(prep.channel, prep.idempotency_key)
         except (DependencyUnavailableError, TimeoutError):
             lookup = SendOutcome("unknown", error_code="provider_lookup_unavailable")
         lookup_finished = self._clock()
