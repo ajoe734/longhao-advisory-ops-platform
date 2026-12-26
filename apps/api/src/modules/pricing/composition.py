@@ -43,7 +43,7 @@ def _require(port: object, code: str, *methods: str) -> None:
 def compose_pricing(
     runtime: PlatformRuntime, *, quote_authority: QuoteAuthority, quote_repository: QuoteRepository,
     assessment_authority: AssessmentAuthority, assessment_source: AssessmentSource,
-    clock: Callable[[], datetime] = utc_now,
+    clock: Callable[[], datetime] = utc_now, application_progress=None, delivery=None,
 ) -> PricingServices:
     """Install both sets of routes once. Never probe sources or select storage at startup."""
     if not isinstance(runtime, PlatformRuntime) or not _synchronous(clock):
@@ -51,13 +51,13 @@ def compose_pricing(
     auth = getattr(runtime, "authenticator", None)
     _require(auth, "PRICING_AUTHENTICATOR_UNAVAILABLE", "authenticate")
     _require(quote_authority, "QUOTE_AUTHORITY_UNAVAILABLE", "scope", "fixed_terms", "current_policy",
-             "plan", "verified_review", "verified_receipt")
+             "plan", "sale_rights", "verified_review", "verified_receipt")
     _require(quote_repository, "QUOTE_PERSISTENCE_UNAVAILABLE", "read", "write")
     _require(assessment_authority, "ASSESSMENT_AUTHORITY_UNAVAILABLE", "current")
     _require(assessment_source, "ASSESSMENT_AUTHORITY_UNAVAILABLE", "load")
 
     services = PricingServices(
-        QuoteCommands(quote_repository, quote_authority, clock=clock),
+        QuoteCommands(quote_repository, quote_authority, clock=clock, application_progress=application_progress, delivery=delivery),
         AssessmentService(assessment_authority, assessment_source, repository=quote_repository, clock=clock),
     )
     quotes = create_quote_router(auth, services.quotes)

@@ -133,6 +133,7 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
     write("", "create_quote", {"opportunity_id", "terms_ref"})
     write("/revisions", "revise_quote", {"terms_ref"})
     write("/decisions", "decide_quote", {"evidence_id"})
+    write("/send", "send_quote", {"digest"})
     write("/receipts", "receive_quote_receipt", {"evidence_id"})
 
     @router.get("/{quote_id}", operation_id="read_quote")
@@ -149,6 +150,7 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
             "digest": snapshot.digest, "review": quote.review.action if quote.review else None,
             "reason": quote.review.reason if quote.review else None,
             "withdrawn": quote.withdrawal is not None,
+            **service.details(actor, quote),
             "receipts": [receipt.outcome for receipt in quote.receipts],
         }
         if quote.period_conflict is not None and quote.period_conflict.status != "aligned":
@@ -177,6 +179,8 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
                 raise
             # The customer did accept this version. Say why it cannot go on, not that consent is missing.
             return _response({**body, "accepted": False, "blocked": exc.detail})
+        if accepted:
+            body.update(service.application(accepted.snapshot))
         return _response({**body, "accepted": accepted is not None})
 
     return router

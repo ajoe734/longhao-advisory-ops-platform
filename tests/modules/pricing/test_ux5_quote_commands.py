@@ -79,6 +79,9 @@ class Sources:
         if operation not in self.denied and opportunity_id == self.binding.opportunity_id:
             return self.binding
 
+    def sale_rights(self, scope, terms):
+        return True, frozenset()
+
     def fixed_terms(self, scope, terms_ref):
         return self.terms.get(terms_ref)
 

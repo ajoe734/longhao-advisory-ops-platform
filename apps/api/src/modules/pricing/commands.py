@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from hashlib import sha256
 import json
@@ -42,6 +42,10 @@ class QuoteAuthority(Protocol):
         """Check current assignment, purpose, operation grant and customer/contract relationship."""
         ...
 
+    def sale_rights(self, scope: QuoteScope, terms: FixedTerms) -> tuple[bool, frozenset[str]]:
+        """Live CRM contact permission and current contract service codes for the bound customer."""
+        ...
+
     def fixed_terms(self, scope: QuoteScope, terms_ref: str) -> FixedTerms | None:
         """Resolve an immutable, reviewed customer document for this opportunity."""
         ...
@@ -66,12 +70,14 @@ class QuoteAuthority(Protocol):
 
 
 _FIELDS = {
+    "send_quote": {"digest"},
     "create_quote": {"opportunity_id", "terms_ref"},
     "revise_quote": {"terms_ref"},
     "decide_quote": {"evidence_id"},
     "receive_quote_receipt": {"evidence_id"},
 }
 _ROLES = {
+    "send_quote": {"contract_operator"},
     "create_quote": {"sales"},
     "revise_quote": {"sales"},
     "decide_quote": {"sales_supervisor"},
@@ -111,7 +117,9 @@ def _validate(cmd: Command) -> Command:
 
 class QuoteCommands:
     def __init__(self, repository: QuoteRepository, authority: QuoteAuthority,
-                 *, clock: Callable[[], datetime] = utc_now):
+                 *, clock: Callable[[], datetime] = utc_now, application_progress=None, delivery=None):
+        self._progress = application_progress
+        self._delivery = delivery
         self._repository = repository
         self._authority = authority
         self._clock = clock
@@ -169,7 +177,93 @@ class QuoteCommands:
                 raise PlatformError(409, "QUOTE_DECISION_INVALID") from exc
             return tx.save(cmd, fingerprint, quote, maker, status)
 
-        return self._repository.write(principal, cmd.aggregate_id, apply)
+        try:
+            return self._repository.write(principal, cmd.aggregate_id, apply)
+        except PlatformError as exc:
+            if cmd.name == "receive_quote_receipt" and exc.code == "QUOTE_DECISION_INVALID":
+                self._clarify(cmd, principal)
+            raise
+
+    def _clarify(self, cmd, actor):
+        # The refused write rolled back. Recheck identity, head and the exact archived
+        # approval before preserving an original outside the live consent stream.
+        def preserve(tx):
+            row = tx.load()
+            if not row or row[0].version != cmd.expected_version:
+                return
+            current = row[0]
+            self._scope(actor, cmd.name, cmd.aggregate_id, current.snapshot.opportunity_id, current.snapshot)
+            ref = cmd.payload["evidence_id"]
+            for version in range(current.version - 1, 0, -1):
+                old = tx.load(version)[0]
+                if old.snapshot.number == current.snapshot.number or not old.review or old.review.action != "approve":
+                    continue
+                receipt = self._authority.verified_receipt(actor, old.snapshot, old.review, ref)
+                if (type(receipt) is VerifiedReceipt and receipt.evidence_id == ref and receipt.outcome == "accepted"
+                        and receipt.tenant_id == old.snapshot.tenant_id and receipt.customer_id == old.snapshot.customer_id
+                        and receipt.quote_digest == old.snapshot.digest and receipt.approval_id == old.review.evidence_id):
+                    if any(item["receipt"]["evidence_id"] == ref for item in tx.journal.entries("clarification")):
+                        return
+                    tx.journal.append("clarification", cmd.idempotency_key, None,
+                                      {"receipt": json.loads(json.dumps(asdict(receipt), default=str)),
+                                       "version": version, "head": current.version}, self._clock(), cmd.correlation_id)
+                    return
+        self._repository.write(actor, cmd.aggregate_id, preserve)
+
+    def delivery_request(self, actor, quote_id, version, *, recover=False):
+        """Consume a committed outbox request. Recovery is lookup-only, even on timeout."""
+        with self._read(actor, quote_id, "send_quote") as (quote, scope):
+            if not quote.delivery_requested or quote.version != version or self._delivery is None:
+                raise PlatformError(409, "QUOTE_DELIVERY_UNAVAILABLE")
+            key = quote.snapshot.digest
+            if recover:
+                return self._delivery.lookup(key)
+            terms = quote.snapshot.terms
+            plan = self._authority.plan(scope, terms)
+            policy, now = self._policy_and_time(scope, terms)
+            try:
+                self._gate(scope, terms, now, plan)
+                document = quote.customer_preview(now=now, policy=policy)
+            except ValueError as exc:
+                raise PlatformError(409, "QUOTE_DELIVERY_UNAVAILABLE") from exc
+            return self._delivery.send_once(key, scope.customer_id, document)
+
+    def application(self, snapshot):
+        if self._progress is None:
+            return {}
+        unavailable = {"application_conditions": ["unknown"], "contract_impact": "verify_before_action"}
+        try:
+            result = self._progress(snapshot)
+            if result is None:
+                return {"application_conditions": ["application"], "contract_impact": "no_application"}
+            if (result["preceding_contract_id"] != snapshot.preceding_contract_id
+                    or result["package_version_id"] != snapshot.terms.package_version_id):
+                return unavailable
+            checks = {"signature": result["customer_signature"]["state"] == "verified",
+                      **{k: result["checks"][k] == "passed" for k in ("kyc", "suitability", "business_clearance")},
+                      "company": result["company_acceptance"] == "accepted",
+                      "payment": result["payment"]["state"] in ("confirmed", "not_required"),
+                      "contract": result["contract_state"] == "effective" and bool(result["contract_id"])}
+            return {"application_conditions": [key for key, met in checks.items() if not met],
+                    "contract_impact": "contract_review" if result["contract_id"] else "application_review"}
+        except (KeyError, TypeError, PlatformError, TimeoutError):
+            return unavailable
+
+    def details(self, principal, quote):
+        with self._repository.read(principal, UUID(quote.snapshot.quote_id)) as tx:
+            scope = self._scope(principal, "read_quote", UUID(quote.snapshot.quote_id),
+                                quote.snapshot.opportunity_id, quote.snapshot)
+            policy, now = self._policy_and_time(scope, quote.snapshot.terms)
+            details = {"status": quote.status(now=now, policy=policy), "changes": list(quote.changes),
+                       "delivery_requested": quote.delivery_requested,
+                       "clarifications": [{"version": item["version"], "evidence_id": item["receipt"]["evidence_id"]}
+                                          for item in tx.journal.entries("clarification") if item["head"] == quote.version]}
+            if any(r.outcome == "accepted" for r in quote.receipts):
+                details.update(self.application(quote.snapshot))
+            rejected = [r for r in quote.receipts if r.outcome == "rejected"]
+            if rejected:
+                details["customer_reason"] = rejected[-1].customer_reason
+            return details
 
     def _policy_and_time(self, scope: QuoteScope, terms: FixedTerms) -> tuple[VerifiedPolicy | None, datetime]:
         # Sample the clock after resolving originals so a slow lookup cannot extend validity.
@@ -192,6 +286,11 @@ class QuoteCommands:
             if plan.releases[0].snapshot.tenant_id != scope.tenant_id:
                 raise PlanBlocked("not_found")
             offer = plan.offer(terms, now=now, availability=availability)
+            allowed, active = self._authority.sale_rights(scope, terms)
+            if allowed is not True or not isinstance(active, frozenset):
+                raise PlanBlocked("contact_restricted")
+            if terms.relationship == "parallel" and terms.service_code in active:
+                raise PlanBlocked("existing_service")
         except ValueError as exc:
             if isinstance(exc, PlanBlocked) and exc.code != "source_unavailable":
                 raise
@@ -220,6 +319,18 @@ class QuoteCommands:
                 quote, plan=self._gate(scope, terms, now, plan),
                 period_conflict=assess_period_conflict(terms, scope.preceding_service_end),
             )
+        elif cmd.name == "send_quote":
+            if self._delivery is None:
+                raise PlatformError(503, "QUOTE_DELIVERY_UNAVAILABLE")
+            if current.delivery_requested or current.receipts or cmd.payload["digest"] != current.snapshot.digest:
+                raise PlatformError(409, "QUOTE_DELIVERY_CONFLICT")
+            terms = current.snapshot.terms
+            plan = self._authority.plan(scope, terms)
+            policy, now = self._policy_and_time(scope, terms)
+            current.customer_preview(now=now, policy=policy)
+            quote = replace(current, version=current.version + 1, updated_at=now, delivery_requested=True,
+                            plan=self._gate(scope, terms, now, plan))
+            return quote, "delivery_requested"
         elif cmd.name == "decide_quote":
             ref = cmd.payload["evidence_id"]
             review = self._authority.verified_review(actor, current.snapshot, ref)

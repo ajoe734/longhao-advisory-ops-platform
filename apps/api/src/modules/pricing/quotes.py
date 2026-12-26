@@ -194,11 +194,16 @@ class VerifiedReceipt:
     evidence_id: str
     outcome: Literal["sent", "delivered", "read", "unknown", "accepted", "rejected"]
     occurred_at: datetime
+    customer_reason: str | None = None
 
     def __post_init__(self) -> None:
         _labels(self.tenant_id, self.customer_id, self.quote_digest, self.approval_id,
                 self.evidence_id, self.outcome)
         _normalize_times(self, "occurred_at")
+        if self.customer_reason is not None:
+            _labels(self.customer_reason)
+            if self.outcome != "rejected" or len(self.customer_reason) > 500:
+                raise ValueError("unexpected customer reason")
         if self.outcome not in ("sent", "delivered", "read", "unknown", "accepted", "rejected"):
             raise ValueError("invalid receipt outcome")
 
@@ -357,6 +362,8 @@ class Quote:
     review: VerifiedReview | None = None
     withdrawal: VerifiedReview | None = None
     receipts: tuple[VerifiedReceipt, ...] = ()
+    delivery_requested: bool = False
+    changes: tuple[str, ...] = ()
     plan: PlanEvidence | None = None  # None only for rows stored before the plan was checked
     period_conflict: PeriodConflict | None = None  # None for parallel or rows stored before period check
 
@@ -416,7 +423,10 @@ class Quote:
                policy: VerifiedPolicy | None, now: datetime) -> Quote:
         self._check(expected_version, now)
         q = replace(self.snapshot, number=self.snapshot.number + 1, terms=terms, policy=policy, created_at=now)
-        return Quote(snapshot=q, version=self.version + 1, updated_at=now)
+        changes = tuple(k for k, value in asdict(terms).items() if getattr(self.snapshot.terms, k) != value)
+        if self.review and self.review.action == "return" and not changes:
+            raise ValueError("returned terms require a change")
+        return Quote(snapshot=q, version=self.version + 1, updated_at=now, changes=changes)
 
     def _decision(self) -> VerifiedReceipt | None:
         # Do not count a read or delivery as consent. An unresolved lookup blocks

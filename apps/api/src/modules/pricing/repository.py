@@ -47,6 +47,7 @@ def _json(value) -> str:
 
 def _restore(document: str) -> Quote:
     state = json.loads(document)
+    state["changes"] = tuple(state.get("changes", ()))
     snapshot = state.pop("snapshot")
     terms = snapshot.pop("terms")
     for name in ("service_start", "service_end"):
