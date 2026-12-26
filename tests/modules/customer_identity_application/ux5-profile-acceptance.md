@@ -4,9 +4,56 @@
 
 **DEV-11 列出的 24 項缺口都已修正，測試中沒有預期失敗。** 還不能視為正式驗收完成，見[未驗與限制](#未驗與限制)。
 
-## PR #623 退修與本輪驗證
+## PR #623 連結衝突與補件退修
 
-Claude 於 2026-12-26 17:17:27 UTC 退回 `c64fe8486cfce90e3129b367619c99dc49ad9305`。前次 F1、F2 已確認修正，F3 要核實際版面。P1 是退回補件後，改走「連結帳號」仍能用註冊驗證紀錄合併兩人。以下更新取代前輪對該入口的結論。前輪證據保留在下方。
+Claude 於 2026-12-26 20:56:47 UTC 退回 `faf750cf562682b65c3bb1d79391e3de8493eb98`。本輪撤回「連結衝突必須零寫入」的判斷。P1 禁止把單一帳號的註冊或重新驗證紀錄當成本人依據。Q1 要求衝突保留待釐清案件，阻擋新承接。兩個條件須同時成立。
+
+開工核對原生派工、工作樹與 PR。`codex/ux5-profile` 和唯一交付線 `origin/claude2/ux5-profile`、[PR #623](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/623) 同為退修 SHA，`404229b47f9ec678bdf53be5a85f4140c8b22cc4` 與 `f971d4cd55286bafa5a2a366c200562a9ce05e72` 仍在歷史中。`8587d72b9f13af5df8b5fad5bbd8de9d677e96e1` 只加測試，產品仍為退修版。`ca38d993a75d08a94681a551df7eaff47ee1a46b` 普通合併 `origin/dev` 的 `11b71a98245df5eada29bdf0d4fb805ab79a22a2`。
+
+| 退修情境 | 正式入口與修正 | 退修版重現 → 修正後觀察 | 回歸與限制 |
+| --- | --- | --- | --- |
+| Q1 跨客戶連結，原本沒有案件 | `service.py` 的 `link_external_identity` 在驗權、驗證與版本比對後，由 `_identity_hint` 留一案。`_run_command` 同一交易保存拒絕稽核與錯誤收據，提交後回 409 `identity_link_conflict` | 兩筆聯絡資料不同的主檔原本無案，360 的 `pending=false` 且新申辦 201。現在 `pending=true`，操作清單移除 `create_application`，POST 新申辦回 409 `identity_review_pending`。未附獨立依據時核准回 422，提出人自核回 403 | HTTP `d_n01_a_link_conflict_still_needs_identity_evidence`，PG `identity_conflict_error_replay_and_protected_data_failure`，DOM 21。稽核指向案件，錯誤回應不洩露對方或案件編號。沒有目標連結、合併別名、提案陳述或成功連結事件 |
+| P1、Q1 已有提示、退回補件、換方向或重送 | `repository.py` 的 `pending_pairs` 以租戶及無序客戶對查未結案，優先選補件後的新提案。`unresolved_identities` 同時供 360、收件、核對、申辦及動作判斷。反向明示連結以 `merge_link_hold` 追加暫停，原版與陳述不變 | 先前同鍵重送產生多筆拒絕稽核。現在同鍵重播原拒絕，換鍵另留稽核，雙向共一案。原 `evidence_requested` 保持待釐清，原覆核紀錄保留。只有合格補件能建立後續提案，異人決定後解除 | HTTP `d_e01_linking_a_sign_up_proof_after_request_changes_*`、`d_e01_every_proposal_and_review_*`，PG `a_stored_link_conflict_*`，DOM 20、22。單純聯絡重複只停新帳號，原客戶仍可申辦 |
+| Q2 未建檔的帳號與目標或第三人共用電話、信箱 | 建檔、網站收件和連結共用 `_resolve_identity`。先查同租戶已驗證 subject 與保留主檔，再比對全部聯絡索引。疑似重複帳號單獨建檔，與命中者及指定目標各按客戶對留案 | 原本先連結回 201，後續收件進入目標、同人可核對。現在兩種順序均隔離。只把建立與連結事件發給新主檔，指定錯誤歸戶回 409，核對被擋。第三人可判定為不同客戶，補證並由異人核准後新版才進保留主檔 | HTTP `d_n01_staff_link_and_receipt_keep_shared_accounts_separate` 六案。PG `staff_link_shared_contact_is_atomic_and_keeps_submission_separate` 兩案含重新開啟、跨客戶讀取拒絕、不可刪除與末端收據失敗回滾。全部採合成帳號與檔案 |
+| Q2 成功連結與後續聯絡線索 | `_resolve_identity` 維護同一份 HMAC 索引，`postgres_repository.py` 的 `_customers` 只追加該客戶新增的聯絡值及來源驗證引用 | 原本成功連結後，同電話的新帳號沒有提示。現在本人登入、同客戶重送與合成環境無重合的連結仍可用，後續同聯絡資料的其他帳號會立案 | HTTP `d_n01_successful_link_records_contacts_and_replays_on_same_customer`，PG `successful_staff_link_persists_new_contact_for_later_accounts`、`staff_link_without_contact_match_can_require_independent_review`。不回填先前遺漏的歷史聯絡索引 |
+| 舊未結提案混有註冊及獨立依據 | `domain.py` 的 `MergeCase.proposal_evidence` 只計整批合格的提案。`propose_customer_merge` 分開判斷已存的附件和有效提案。`MergeReview.tsx` 提示單獨補入 | 原本 GET 依據空白，單獨重送卻回 409 `evidence_already_recorded`。現在原版仍不可核准，單送合格依據回 201，在原案追加陳述、不重複附件、保留舊作者與原件。補件者不得自核 | HTTP `d_e01_legacy_mixed_proposal_*`，PG `legacy_link_proposal_cannot_supply_identity_evidence`。DOM 26 透過正式抽屜提交後由主管查回。任何新混送仍整批拒絕。本人依據類別與外部歸屬核對未核定 |
+| `operational_acceptance_sha` | 獨審、同版必要 CI 及原生合併後由新 merge SHA 跑正式自動驗收 | 未登錄 | 候選 SHA 不取代合併版 |
+| `ux_v5_acceptance_report` | 同版自動驗收加 14 項 1440×900 繁中瀏覽器分項原件，產品與工具 SHA 分列，保留失敗和未測項 | 未登錄 | Windows 工具由 UX5-PROFILE-DEV-14 處理。未沿用 `8bc15462` 收據 |
+
+### 本輪重現與驗證
+
+正式 HTTP 採 `TestClient(create_app(...))`，不啟動服務。退修版先執行審查人的 `probe_link_variants.py` 與 `probe_legacy_and_link.py`，均退出 0，實際錯誤行為見上表。可在同一產品版的 `git archive` 匯出目錄使用下列已入庫案例重現，不依賴審查人的本機檔案。PG 使用原有 `pgserver` 一次性測試叢集、正式 migrations、合成 seed、M01 與 Profile SQL 提案和 `PostgresRepository`。身分提供者、服務投影、檔案儲存與保護介面為替身。
+
+```bash
+export PYTHONPATH=.:apps/api/src PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+T=tests/modules/customer_identity_application
+http='a_link_conflict or staff_link_and_receipt or successful_link_records or legacy_mixed or linking_a_sign_up or every_proposal_and_review'
+pg='identity_conflict_error or staff_link or stored_link_conflict or legacy_link'
+python3 -m pytest -q -p no:cacheprovider --tb=short "$T/test_ux5_profile_subflow_behavior.py" -k "$http"
+python3 -m pytest -q -p no:cacheprovider --tb=short "$T/test_ux5_postgres_repository.py" -k "$pg"
+```
+
+| 版本與命令 | 通過 / 失敗 / 略過 | 退出碼與說明 |
+| --- | --- | --- |
+| `faf750cf` 產品配 `8587d72b` 測試，以上 HTTP、PG | 1 / 13 / 0、1 / 6 / 0 | 各 1。本人正例、僅含註冊紀錄的舊案各通過。Q1 少案或收據，Q2 直接生效或漏存線索，舊混合案拒絕補件 |
+| `a12252a4aa0a505b95ff17f91207affdeb457364`，兩檔選 `legacy_link or legacy_mixed or every_reason_stays` | 4 / 0 / 0 | 0。含重複有效依據附不同說明仍被拒 |
+| `25129e39442e9b07b92f0dbe387883e22150ca1b`，兩檔合跑上述條件 | 12 / 9 / 0 | 1。修正測試將 360 字典誤作 ServiceResponse、深拷貝錯誤收據時比較例外物件識別的問題。改逐欄核對收據與錯誤，另核對暫停與聯絡索引 |
+| `25129e39` 產品配 `8435c563` HTTP 測試，及 `8435c563235cf16b22a31200e1f441300524a8c2` PG 測試 | 14 / 0 / 0、8 / 0 / 0 | 各 0。PG 另增關閉無重合員工直連的情境 |
+
+產品驗證版 `37d9dc476eb62cdaff792c880a849bc901f130fd` 已在 [PR #623](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/623) 推送。完整命令沿用下方「前輪執行紀錄」命令區塊，個別結果以下表為準。`b66d37180c1748f0d890df1c69d9bfe8df3e2859` 只新增舊混合提案的 DOM 測試與合成歷史資料。
+
+| 檢查範圍 | 通過 / 失敗 / 略過 | 退出碼與說明 |
+| --- | --- | --- |
+| `37d9dc47` 再跑 `probe_link_variants.py` | 探針逐項讀值 | 0。Q1 一案、待釐清且申辦 409。Q2 兩種共用電話都回 409，同人核對 409，後續同電話出現提示 |
+| `37d9dc47`，QA v5 Profile、v4 Profile、v4 AML | 22 / 0 / 0 | 0 |
+| `37d9dc47`，型別檢查、建置、M01 Node、Profile DOM | 81 / 0 / 0、25 / 0 / 0 | 各 0。建置提示有大於 500 kB 的區塊 |
+| `b66d3718`，Profile DOM | 26 / 0 / 0 | 0。新增舊混合提案單獨補件，核對送出內容、覆核人重開同案及按鈕狀態 |
+| `37d9dc47`，公開庫、產生器、文件、契約、SQL 語法、載入、`git diff --check origin/dev..HEAD` | 各通過 | 各 0。2510 檔，555 schemas、295 操作與 fixtures、74 事件，重建零差異。537 正例、553 負例，2819 個 SQL 語句，14 模組載入 |
+| `37d9dc47`，本機 `profile-layout.test.mjs` | 0 / 0 / 1 | 0。VM 略過 Chrome，jsdom 只證明行為。候選版 CI、代管版面及核對版本另見 PR |
+
+## PR #623 前輪退修與驗證
+
+Claude 於 2026-12-26 17:17:27 UTC 退回 `c64fe8486cfce90e3129b367619c99dc49ad9305`。前次 F1、F2 已確認修正，F3 要核實際版面。P1 是退回補件後，改走「連結帳號」仍能用註冊驗證紀錄合併兩人。該輪證據保留如下。涉及「連結衝突不留案」的舊結論已撤回，現行行為見文首 Q1。
 
 交接時 [PR #623](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/623) 與遠端 `claude2/ux5-profile` 均為上述 SHA。原工作樹已移除，無執行中的前任寫入者。本機多出 `404229b47f9ec678bdf53be5a85f4140c8b22cc4` 與 `f971d4cd55286bafa5a2a366c200562a9ce05e72`。在指定的 `codex/ux5-profile` 工作樹以 `33150ac0931252c52b739917c7ca84e98e0412c5` 保留兩側歷史，同步 `origin/dev` 的 `cee8d164daae97ce22281425637b6d55ffc498a4`，普通推送回原 PR 分支。已比對 SUBSCRIPTION #607 和 CATALOG #620 的寫入範圍，未修改兩者的契約區段、接線與測試。
 
@@ -14,15 +61,15 @@ Claude 於 2026-12-26 17:17:27 UTC 退回 `c64fe8486cfce90e3129b367619c99dc49ad9
 
 | 情境 | 實際路徑與修正 | 舊版與本版驗證 | 仍須確認 |
 | --- | --- | --- | --- |
-| P1 同電話立案，主管要求補件，承辦用另一個帳號的註冊紀錄連結 | `link_external_identity` 在交易內以 `MergeEvidencePolicy.require_available_link` 拒絕衝突。原案保持資料庫 `rejected`、API `evidence_requested`，不建第二案，兩個方向都回 409 | 舊版雙向及無共同聯絡資料三案均誤判有依據。前任兩版皆修正採信問題，但仍落案。現在 `d_e01_linking_a_sign_up_proof_after_request_changes_*` 和 `d_n01_a_link_conflict_*` 驗證零業務寫入。原待審案欠依據時核准回 422，已退回的結案再核准回 409 | 本卡依零寫入要求，沒有舊案的衝突也不自動開合併案，須由承辦用獨立依據提案 |
+| P1 同電話立案，主管要求補件，承辦改走帳號連結 | `link_external_identity` 沿用未結案件，維持資料庫 `rejected`、API `evidence_requested`。兩個方向都回 409，不把帳號紀錄寫成提案陳述 | `c64fe848` 雙向及無共同聯絡資料三案均誤判有依據。`404229b4`、`f971d4cd` 阻止直接採信。`faf750cf` 撤掉了應保留的系統提示，Q1 已更正 | 保留拒絕稽核、錯誤收據和必要案件。未補件核准回 422，已退回的舊案再核准回 409 |
 | 初次提案、補件、混送或覆核附件使用帳號紀錄 | `StoreState.sign_up_proofs` 涵蓋同租戶全部帳號，包括曾併入、撤銷或第三人的帳號。`MergeEvidencePolicy.accepts` 另核對身分提供者的本地來源紀錄，`propose_customer_merge` 與 `decide_customer_merge` 均拒絕混有帳號紀錄的一整批 | `d_e01_every_proposal_and_review_rejects_account_proofs` 覆蓋重新驗證、混送、核准、拒絕及要求補件，回 422 `sign_up_proof_not_evidence`。合格提案後可由另一人核准或拒絕 | 客戶重新驗證單一帳號仍只證明該帳號。網站另交的獨立身分釐清資料可交他人核對。法遵尚未核定文件種類 |
 | 舊版已留下 role=proposal 的註冊紀錄 | `MergeCase.identity_evidence_required`、GET、核准採用同一政策。原始理由、提出人、時間與資料庫附件不改，GET 不把該組附件當人員提供的本人依據。`MergeReview.identityEvidence` 不從原始提示推導依據 | PG `legacy_link_proposal_cannot_supply_identity_evidence` 在舊版 GET 誤回 false。修正後核准回 422，補入獨立依據後原提出人與補件人皆不得自核，另一人可核准，原件仍在。畫面用兩個 UC-01-D 案查回 | 已執行的歷史合併不會被自動撤銷 |
-| 重播、過期版本、無權限、跨租戶、事件入口 | `_run_command` 依租戶、行為人、操作及鍵查回原結果，`_cas` 比對版本。網站收件僅由 `_find_or_create_customer_from_verified_identity` 留聯絡線索。`M01EventConsumer._validate_envelope` 不接收合併附件欄位 | 同鍵重播不增寫，同鍵換內容 409，舊版本 412，越權 403，跨租戶物件 404。`no_merge_writes` 比對前後筆數與內容，PG `_no_merge_writes` 比對兩租戶十張表的列版本。consumer 非法欄位重送兩次，整份快照相同 | 命令拒絕保留安全稽核，零業務寫入包含零新增案件、附件、別名、成功收據與 outbox |
-| F1、F2、F3 與其餘 UC-01 | 沿用下方差異表，F1 走正式 M04 篩檢回呼搭配合成資料，F2 檢查確認次數、取消、失聯與草稿，F3 在 1440×900 zh-TW Chrome 核對理由全文及六列內容邊界 | `profile-review.test.mjs` 24 通過，另有 M01 Node 81 通過。Chrome 數據見本輪執行紀錄 | jsdom 不作版面證明。正式 14 項收證待新合併版 |
+| 重播、過期版本、無權限、跨租戶、事件入口 | `_run_command` 依租戶、行為人、操作及鍵讀回，`_cas` 核對版本。`_resolve_identity` 統一比對聯絡線索。`M01EventConsumer._validate_envelope` 排除合併附件 | 同鍵重播不增寫，同鍵換內容 409，過期版本 412，越權 403，跨租戶物件 404。HTTP `no_merge_writes` 與 PG `_no_merge_writes` 比對拒絕前後資料。consumer 非法欄位重送兩次快照相同 | 一般拒絕不寫業務資料。身分連結衝突依 Q1、Q2 原子留案 |
+| F1、F2、F3 與其餘 UC-01 | 沿用下方差異表，F1 走正式 M04 篩檢回呼搭配合成資料，F2 檢查確認次數、取消、失聯與草稿，F3 在 1440×900 zh-TW Chrome 核對理由全文及六列內容邊界 | `profile-review.test.mjs` 24 通過，另有 M01 Node 81 通過。Chrome 數據見前輪執行紀錄 | jsdom 不作版面證明。正式 14 項收證待新合併版 |
 | `operational_acceptance_sha` | 新候選獨審、CI 及合併後，以新 merge SHA 跑自動驗收 | 未登錄 | 須有新合併版 |
 | `ux_v5_acceptance_report` | 使用 UX5-PROFILE-DEV-14 收證工具逐項彙整自動驗收與 14 項瀏覽器證據，分記產品及工具 SHA | 未登錄，不沿用 `8bc15462` 收據 | 須有新合併版與 Windows 環境 |
 
-### 本輪執行紀錄
+### 前輪執行紀錄
 
 以 `git archive` 匯出各版，在該目錄用指定測試版本覆蓋同名測試檔。服務、資料庫結構、repository 和 HTTP 路徑都來自各自的產品版本。下表結果依序為通過、失敗、略過，未選取的案例另列。
 
@@ -104,7 +151,7 @@ npm run build --prefix apps/admin && PROFILE_SCREENSHOTS=<目錄> node --test ap
 | 人員的提案紀錄還須通過來源核對。`contact_hint_only` 已移除 | [domain.py](../../../apps/api/src/modules/customer_identity_application/domain.py) `MergeCase.identity_evidence_required`，核准命令與 GET 共用 | 要求補件後為 `false` | `d_e01_asking_for_evidence_does_not_turn_the_hint_into_evidence`（網站與人員建檔，覆核人有無附件，共四種）；PG `a_stored_request_for_evidence_leaves_the_sign_up_proof_a_hint` |
 | 帳號註冊或連結時的驗證紀錄不能送作依據，回 422 `sign_up_proof_not_evidence`。兩邊帳號與已併入主檔都適用 | [repository.py](../../../apps/api/src/modules/customer_identity_application/repository.py) `StoreState.sign_up_proofs`，[service.py](../../../apps/api/src/modules/customer_identity_application/service.py) `propose_customer_merge` | 送回同一筆線索即可進入覆核 | 同上兩案，以及 `d_e01_a_sign_up_proof_does_not_open_the_way_on_the_first_case` |
 | 抽屜只列人員送出的依據，沒有就顯示「尚未提供」 | [MergeReview.tsx](../../../apps/admin/src/features/customer_identity_application/MergeReview.tsx) `identityEvidence` | 要求補件後列出註冊驗證紀錄的編號 | 畫面「UC-01-D」：要求補件前後、送回線索被拒、合法補入後，以及兼具兩種角色的提出人看不到判定按鈕 |
-| 連結另一客戶帳號的 409 不新增案件或提案，禁止以該紀錄核准合併 | `service.py` `link_external_identity` | 沒有提案紀錄 | `d_n01_a_link_conflict_still_needs_identity_evidence` |
+| 連結另一客戶帳號回 409，保留唯一提示案，沒有提案陳述，不得以註冊紀錄核准合併 | `service.py` 的 `link_external_identity` 與 `_identity_hint` | 缺少合格的提案陳述 | `d_n01_a_link_conflict_still_needs_identity_evidence`、PG `identity_conflict_error_replay_and_protected_data_failure` |
 
 合法補入後，提出人自行核准仍回 403 `maker_checker_violation`，須由另一人核准。同一組新案例在 `504b497e` 的匯出目錄執行，後端 7 案與畫面 1 案全部失敗，修正版全部通過。
 
@@ -238,7 +285,7 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 
 | 項目 | 原狀 | 本卡結果 | 證據 |
 | --- | --- | --- | --- |
-| A 1 收件去重 | 已符合 | 同事件同版本只保留一次，分列來源與接收時間 | `a_n01_one_complete_submission_becomes_one_checked_receipt` |
+| A 1 收件去重 | 需修改 | 同事件同版本一次，分列來源與接收時間。先連結再送件也核對帳號所屬主檔與聲明的客戶編號 | `a_n01_one_complete_submission_becomes_one_checked_receipt`、`d_n01_successful_link_records_contacts_*`、`d_n01_staff_link_and_receipt_*` |
 | A 2 機械檢核 | 已符合 | 驗證清單、來源、問卷與授權 | `a_n01_one_complete_submission_becomes_one_checked_receipt` |
 | A 3 指定人員完成核對 | 缺（G1） | 結論綁定收件版本，保存審查人、時間與檢核規則版本 | `a_n01_a_person_concludes_on_the_version_they_read`、畫面 1、2 |
 | A 4 保存有效 Profile | 缺（G2） | 360 的投資 Profile 列出收件、版本與核對狀態 | `a_n01_the_customer_profile_cites_the_checked_version` |
@@ -257,12 +304,12 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 | C 5 結案或說明不接受 | 缺（G11） | 接受新版時結案；不接受須指定項目與理由，要求維持未結 | `c_n01_accepting_the_corrected_version_closes_the_request` |
 | C-E01 只回覆訊息 | 缺（G13、G14） | 列出要求後的客服案件，可在原要求補充說明 | `c_e01_*` 四案、畫面 11 |
 | C-E02 取消本次申辦 | 需修改（G15、G16） | 沒有其他進行中申辦時停止更正；未釐清的疑點仍阻擋新承接，直到新版完成核對；取消原因與對客回覆可查 | `c_e02_*`、畫面 17、18 |
-| D 1 提示 | 已符合 | 同電話或同信箱保留兩份客戶資料 | `d_n01_a_shared_contact_is_only_a_hint_and_different_people_stay_apart` |
+| D 1 提示 | 需修改 | 先收件或先連結都比對目標及第三人聯絡資料。待釐清帳號獨立建檔，原收件不外露。成功連結的線索供後續比對 | `d_n01_a_shared_contact_*`、`d_n01_staff_link_and_receipt_*`、`d_n01_successful_link_records_*`、PG `staff_link_shared_contact_*` |
 | D 2 身分比對 | 需修改 | 註冊、連結與重新驗證單一帳號的紀錄均不得作合併依據 | `d_e01_every_proposal_and_review_rejects_account_proofs`、畫面 20、21 |
-| D 3 提交判定依據 | 需修改（G20） | 只有聯絡資料相同時，須由覆核人以外的人員先補入本人驗證依據 | `d_e01_an_approval_needs_identity_evidence`、`d_e01_asking_for_evidence_does_not_turn_the_hint_into_evidence`、畫面 20 |
+| D 3 提交判定依據 | 需修改（G20） | 聯絡相同或連結衝突均須由另一人補入獨立依據。舊混合提案可在原案單獨補送合格依據 | `d_e01_an_approval_needs_identity_evidence`、`d_e01_asking_for_evidence_*`、`d_e01_legacy_mixed_proposal_*`、畫面 20、26 |
 | D 4 獨立覆核 | 需修改（G17、G22） | 補入依據的人也不能核准；每人的理由與依據留存可查；列出契約、款項、權益、申辦與授權影響 | `d_n01_the_person_who_added_evidence_cannot_approve_the_pair`、`d_e02_the_review_shows_what_the_merge_affects`、`d_n01_every_reason_stays_readable_*` |
-| D 5 關聯後回原核對 | 需修改（G18、G24） | 新收件歸保留客戶，兩邊契約都看得到，舊編號與原件不改寫 | `d_n01_later_submissions_reach_the_surviving_customer`、`d_e02_the_merged_contract_stays_visible_on_the_surviving_customer` |
-| D-E01 身分待釐清 | 需修改（G21） | 保留原待釐清案並停止新申辦與核對結論。改以連結帳號操作不能另立案 | `d_e01_the_identity_waits_for_the_new_evidence`、`d_e01_linking_a_sign_up_proof_after_request_changes_*`、畫面 21 |
+| D 5 關聯後回原核對 | 需修改（G18、G24） | 異人核准後新收件及同客戶重送歸保留客戶，兩邊契約都看得到，舊編號與原件不改寫 | `d_n01_later_submissions_reach_the_surviving_customer`、`d_n01_staff_link_and_receipt_*`、`d_e02_the_merged_contract_stays_visible_on_the_surviving_customer` |
+| D-E01 身分待釐清 | 需修改（G21） | 連結衝突 409，無案留一筆，既有案含退回補件都沿用。360 顯示待釐清，操作清單與正式命令一致停止新申辦和核對。補合格依據後交異人決定 | `d_n01_a_link_conflict_*`、`d_e01_the_identity_waits_*`、`d_e01_linking_a_sign_up_proof_*`、畫面 20 至 22 |
 | D-E02 契約或資金矛盾 | 已符合（DEV-13） | 不變，影響表標示原因並停用核准 | `d_e02_unassigned_contracts_stop_the_merge` |
 
 ### 畫面狀態
@@ -271,9 +318,9 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 | --- | --- | --- |
 | S00.2 多契約並行 | 已符合 | 每列可依角色開啟原契約 |
 | S00.2 限制處理中 | 需修改（原誤判為已符合） | 原本只看客戶主檔狀態，而沒有任何流程會寫入該狀態。現在由申辦的權責單位結論帶出中性提示 |
-| S00.2 身份疑似重複 | 缺 | 顯示待釐清與覆核案，可直接開啟，不需先找收件編號 |
+| S00.2 身份疑似重複 | 缺 | `identity_review.pending` 與新申辦權限一致。單純同聯絡資料不停止原客戶，明示衝突會停止被要求連結的客戶。營運與主管可由 360 直接開案，其他角色不顯示案號。畫面 20 至 22 |
 | S00.2 資料過期 | 需修改 | 標示逾覆核日的結論；網站最新資料未核對時，標示不可用於新承接 |
-| S01.1 可核對 | 缺 | 核對工作區：檢核項目、逐題原答案、附件、授權、意見與三個操作的啟用條件 |
+| S01.1 可核對 | 缺 | 逐題原答案、附件、授權、意見及操作列。身分待釐清時不提供完成核對，正式命令也阻擋。畫面 1、2，`d_n01_staff_link_and_receipt_*` |
 | S01.1 無待核對項目 | 需修改 | 完成後離開我的工作，清單可切換已完成 |
 | S01.1 文件不可讀 | 需修改 | 區分本地缺檔、校驗不符與源檔損壞，索件前須先查明 |
 | S01.1 資料版本已更新 | 需修改 | 保留未送出的意見，逐題列出差異 |
@@ -281,18 +328,18 @@ python -m pytest -q -p no:cacheprovider $M01 -k "a_person_concludes or later_dou
 | S01.2 待送出 | 需修改 | 對客內容與內部註記分開，註記不送出 |
 | S01.2 已有未結要求 | 需修改 | 可補充原要求；前一則通知未確認時不可再送 |
 | S01.2 客戶回傳新版 | 需修改 | 同 S01.1 的逐題比較 |
-| S01.2 身分仍無法確定 | 缺 | 退回後及連結衝突後仍顯示「身分待釐清」。只顯示獨立補件，提出人不得自核 |
+| S01.2 身分仍無法確定 | 缺 | 顯示聯絡線索、帳號連結衝突或舊混合提案的補件說明。依據不足停用核准，退回後顯示「身分待釐清」。承辦可單獨補入獨立依據，提出人不能自核。畫面 20 至 22、26 |
 | S01.2 通知結果待查 | 已符合 | 不變 |
 
 三個畫面沿用 UX5-FOUNDATION 的 `StatePanel`、`confirmImpact` 與草稿保存。逐題原答案只在按下「開始核對」後讀取，並另留查閱稽核。
 
 ## 契約與資料
 
-相對 `e72cfeef`，#623 僅增 `Customer360.specialist_handling` 中性布林欄位並同步 generator、OpenAPI、fixtures。無事件或資料庫結構變更，SQL 提案只修註解。M01 本地 `IdentityProviderPort.is_account_proof(tenant_id, asset_id)` 須能離線辨識單一帳號的驗證紀錄，含重新驗證與已失效者。正式主機不接受缺少此能力的介面，合成實作僅供測試。以下列出包含已合併前置工作的累計差異。
+相對 `11b71a98`，#623 保留先前 `Customer360.specialist_handling` 中性布林欄位和產生器、OpenAPI、fixtures 增量。Q1、Q2 沿用既有 HTTP 與事件契約。只在 M01 SQL 提案的 `registration-review.sql` 新增 `customer.merge_link_hold`。以租戶及案件為鍵，參照同租戶案件及行為人，強制 RLS、只追加，隨原案結論解除阻擋。既有環境須由 steward 核對增量後再部署。M01 本地 `IdentityProviderPort.is_account_proof(tenant_id, asset_id)` 須能離線辨識單一帳號的驗證紀錄，含重新驗證與已失效者。正式主機不接受缺少此能力的介面，合成實作僅供測試。以下列出包含已合併前置工作的累計差異。
 
 - **新增五個 M01 操作**，已同步產生 OpenAPI、操作目錄、schema 索引、mock、RBAC 與 UAT 對照。收件清單由提案轉為正式契約。既有收件詳情的欄位不變。
 - **事件**：`customer.profile_updated` 的欄位代碼新增 `website_registration`。M03、M04 目前會忽略此代碼。
-- **資料表**：[registration-review.sql](../../../database/proposals/ux-v5/profile/registration-review.sql) 新增六張表與欄位，只提案、未編 migration 號。結論、重新檢核、衝突、承接退回與合併判定理由只能追加。
+- **資料表**：[registration-review.sql](../../../database/proposals/ux-v5/profile/registration-review.sql) 新增七張表與欄位，只提案、未編 migration 號。結論、重新檢核、衝突、承接退回與合併判定理由只能追加。
 - **M02 承接條件**：合成環境的投影採用 `StoreState.kyc_status`，與 M01 申辦回應相同。客戶從未由網站送件，或申辦已結束，都不受影響。
 - **同步調查**：狀態新增 `superseded`，表示新版到達而未作結論。
 - **核對進度**：`review_state` 新增 `doubt_unresolved`，只有契約營運會在清單看到；其他角色顯示 `recheck_required`。工作區新增 `doubts` 與 `company_returns`，提供給可作結論的角色。
@@ -371,6 +418,7 @@ node --test apps/admin/tests/profile-layout.test.mjs
 
 - **核對結論由 `cms_operator` 或 `kyc_reviewer` 作成。** 這不取代 M03 的 KYC 決定。是否須第二人覆核，畫面標示待核定。
 - **「本人驗證依據」** 指系統提示以外、由覆核人以外的人員補入的證據編號。註冊、連結與重新驗證單一帳號的紀錄均不算。其他檔案系統只確認存在，不判斷它屬於哪位客戶，由覆核人核對。哪些文件合格待法遵核定。
+- **無聯絡重合時的員工連結尚待具名決議。** 合成環境假設已有可比對的聯絡資料且全部無重合時允許直接連結。正式 `M01Host.allow_unmatched_staff_link` 預設關閉，未核定前走待覆核。缺少可比對資料時也走待覆核。本人登入僅能對本人主檔操作，不能移用其他主檔已綁帳號。
 - **首次送件也須核對。** 進行中的申辦只要客戶有網站收件，最新版未核對就不能承接，不限於改版。
 - **權責單位已回覆但不是核准，就顯示限制處理中。** 包含待處理、拒絕與逾期，申辦撤回或被拒絕後不再顯示。尚未回覆時不顯示。這是審查人依設計與現有契約採用的假設，畫面不說明原因。
 - **核對新版後恢復適用既有 KYC 決定。** M01 只解除自己的暫停，不代替 M03 重評；M03 要求更新時仍須重做。改版後是否一律重做 KYC 待法遵核定，完成核對的確認視窗已寫明此影響。
