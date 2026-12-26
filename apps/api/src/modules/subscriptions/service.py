@@ -395,6 +395,8 @@ class Subscriptions:
         ))
         m02 = self.world.service("M02", "service")
         now = utc_now()
+        if contract is not None:
+            contract = contract.for_read(now)
         payment = self._payment(record, contract, decision)
         period, active = self._period_and_active_ids(record, contract, entitlements)
         entitlement_state = self._entitlement_state(app, contract, entitlements, active)

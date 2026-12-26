@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -358,6 +358,12 @@ class Contract:
 
     def termination_due(self, now: datetime) -> bool:
         return self.termination_effective_at is not None and self.termination_effective_at <= now
+
+    def for_read(self, now: datetime) -> Contract:
+        """A delayed worker cannot extend service. Only the worker commits the transition."""
+        if self.status != "terminated" and self.termination_due(now):
+            return replace(self, status="terminated", terminated_at=self.termination_effective_at)
+        return self
 
     def to_api(self, allowed_actions: list[str], *, customer_signed_at: datetime, company_accepted_at: datetime) -> dict[str, Any]:
         starts = min((row["starts_at"] for row in self.terms_snapshot.get("service_windows", [])), default=None)

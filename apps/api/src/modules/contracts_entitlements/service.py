@@ -800,6 +800,7 @@ class ContractsEntitlementsService:
         def query(state: StoreState) -> ServiceResponse:
             contract = self._stored_contract(state, context.tenant_id, contract_id)
             self._authorize_customer_resource(context, contract.customer_id, {"contract_operator"})
+            contract = contract.for_read(self._clock())
             signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
             acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
             services = sorted(
@@ -810,7 +811,7 @@ class ContractsEntitlementsService:
                 key=lambda row: (row.starts_at, row.ends_at, row.id),
             )
             service_statuses = {
-                row.contract_service_id: row.status
+                row.contract_service_id: "revoked" if contract.status == "terminated" else row.status
                 for (tenant_id, _), row in state.entitlements.items()
                 if tenant_id == context.tenant_id and row.contract_id == contract.id
             }
@@ -1002,6 +1003,7 @@ class ContractsEntitlementsService:
                 # Service continues until the agreed date; DueTerminationWorker lands it then.
                 contract.version += 1
                 contract.updated_at = now
+                self._limit_scheduled_rights(state, contract, effective_at, correlation_id, now)
             signature = state.signatures[(context.tenant_id, contract.customer_signature_id)]
             acceptance = state.company_acceptances[(context.tenant_id, contract.company_acceptance_id)]
             return _Outcome(
@@ -1010,6 +1012,40 @@ class ContractsEntitlementsService:
             )
 
         return self._run_command(context, "terminate_contract", idempotency_key, {"contract_id": contract_id, **body}, correlation_id, mutate)
+
+    def _limit_scheduled_rights(self, state: StoreState, contract: Contract, cutoff: datetime, correlation_id: str, now: datetime) -> None:
+        # Delivery and publication recheck the half-open entitlement interval directly.
+        # Keep the agreed service periods intact for billing. Periods starting at or
+        # after cutoff cannot activate (evaluate_entitlements checks termination_due).
+        tenant = contract.tenant_id
+        affected = [
+            row for (owner, _), row in state.entitlements.items()
+            if owner == tenant and row.contract_id == contract.id and row.status not in {"revoked", "expired"}
+            and row.valid_from < cutoff < row.valid_until
+        ]
+        if not affected:
+            return
+        decision = EntitlementDecision(
+            id=new_id(), tenant_id=tenant, contract_id=contract.id, decision="keep",
+            policy_version="manual_termination", condition_snapshots=[{
+                "gate": "service_period", "result": "pending", "record_id": contract.id,
+                "record_version": contract.version, "evaluated_at": wire_time(now),
+            }],
+            entitlement_ids=[row.id for row in affected], decided_at=now, created_at=now,
+        )
+        state.entitlement_decisions[tenant, decision.id] = decision
+        for row in affected:
+            row.valid_until = cutoff
+            row.version += 1
+            row.updated_at = now
+            row.last_decision_id = decision.id
+            self._emit(
+                state, event_type="entitlement.changed", tenant_id=tenant, aggregate_type="entitlement",
+                aggregate_id=row.id, aggregate_version=row.version, correlation_id=correlation_id,
+                idempotency_key=f"scheduled-cutoff:{row.id}:{row.version}",
+                payload={"entitlement_id": row.id, "customer_id": row.customer_id, "contract_id": contract.id,
+                         "state": row.status, "decision_id": decision.id, "valid_until": wire_time(cutoff)}, now=now,
+            )
 
     def _land_termination(self, state: StoreState, contract: Contract, key: str, correlation_id: str, now: datetime) -> None:
         tenant_id = contract.tenant_id
@@ -1101,9 +1137,9 @@ class ContractsEntitlementsService:
         if state_filter and state_filter not in {"locked", "eligible", "active", "suspended", "expired", "revoked"}:
             raise ValidationError("state filter is not supported", field_name="state")
         correlation_id = self._correlation(correlation_id)
-        snapshot_at = as_of or self._clock()
-
         def query(state: StoreState) -> ServiceResponse:
+            now = self._clock()
+            snapshot_at = as_of or now
             permissions: dict[tuple[str, Permission], bool] = {}
 
             def permitted(feature_code: str, permission: Permission) -> bool:
@@ -1118,7 +1154,10 @@ class ContractsEntitlementsService:
                     continue
                 if context.principal_type == "customer" and not permitted(row.feature_code, CUSTOMER_DISPLAY):
                     continue
-                if row.status in {"eligible", "active"} and not permitted(row.feature_code, SERVICE_ACTIVATION):
+                # as_of bounds page membership, never the current authorization check.
+                if self._stored_contract(state, tenant, row.contract_id).termination_due(now):
+                    row = replace(row, status="revoked")
+                elif row.status in {"eligible", "active"} and not permitted(row.feature_code, SERVICE_ACTIVATION):
                     # Project the current company gate for reads. The evaluation
                     # command owns durable state transitions and outbox events.
                     row = replace(row, status="locked")
@@ -1277,6 +1316,8 @@ class ContractsEntitlementsService:
         def mutate(state: StoreState) -> _Outcome:
             entitlement = self._stored_entitlement(state, context.tenant_id, entitlement_id)
             self._cas(entitlement.version, expected_version)
+            if self._stored_contract(state, context.tenant_id, entitlement.contract_id).termination_due(now):
+                raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             if entitlement.status == "suspended":
                 return _Outcome(entitlement.to_api(self._entitlement_actions(entitlement, context)), 200, "entitlement", entitlement.id, entitlement.version)
             if entitlement.status in {"expired", "revoked"}:
