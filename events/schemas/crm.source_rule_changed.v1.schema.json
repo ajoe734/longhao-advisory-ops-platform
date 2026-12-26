@@ -113,6 +113,8 @@
           "enum": [
             "draft",
             "simulated",
+            "sample_failed",
+            "submitted",
             "approved",
             "returned"
           ]

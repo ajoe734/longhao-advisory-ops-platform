@@ -1,16 +1,17 @@
-"""UX5-OPPORTUNITY-DEV-3: UC-11 exceptions driven through the composed CRM routes.
+"""UC-11 exceptions driven through the composed CRM routes.
 
 ``test_ok_*`` asserts behaviour that meets the work packet. ``test_gap_*`` pins
 a defect that exists today: a pass there means the gap is REPRODUCED, never that
-the design is met. When the parent card fixes the product, that test should turn
-red and be replaced by the regression named in the companion report.
+the design is met. UX5-OPPORTUNITY fixed the CRM gaps and turned their tests into
+``test_ok_*``. The remaining gaps belong to M01, M02, M13 and M14. The companion
+report lists every old and new assertion.
 
 Only the upstream signal feed, the clock and the external providers are
 synthetic. Cases already covered elsewhere are cited in the report, not copied.
 """
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
@@ -30,11 +31,11 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_seed import Seeder, iso
 from longhao_platform.synthetic_world import existing_world
-from modules.crm.source_policy import SourceSignal
+from modules.crm.source_policy import DemandEvidence
 from modules.crm.synthetic_sources import OFFERS
-from qa.test_ux_v4_crm import actor_for, call, case_path, generate
+from qa.test_ux_v4_crm import actor_for, call, case_path, confirm_need, generate, reassess
 from qa.test_ux_v4_service import handoff, open_case, verified_call
-from tests.modules.pricing.test_ux5_plan_versions import LIVE, TERMS, active, reading
+from tests.modules.pricing.test_ux5_plan_versions import TERMS, bases, decide, draft, reading, submit
 
 
 @pytest.fixture
@@ -124,74 +125,74 @@ def test_ok_a_e01_attendance_stays_and_a_later_request_is_its_own_event(s, monke
     assert len(opportunities(s, attended.customer_id)) == 1
 
 
-def test_gap_a_e01_manual_opportunity_bypasses_the_missing_consent(s, monkeypatch):
+def test_ok_a_e01_a_manual_opportunity_needs_a_contact_basis_too(s, monkeypatch):
     attended = next(row for row in native(s, "S02") if not row.consent_granted)
     feed(s, monkeypatch, attended)
     assert generate(s, "S02").body["decisions"][0]["reason"] == "contact_consent_required"
-    due = iso(s.now + timedelta(days=1))
-    made = call(s, "sales", "POST", "/crm/opportunities", {
+    denied = call(s, "sales", "POST", "/crm/opportunities", {
         "customer_id": attended.customer_id, "type": "new_subscription", "service_code": "RESEARCH_ACCESS",
-        "reason_code": "attended_event", "owner_id": s.actor("sales"), "due_at": due,
-    })
-    call(s, "sales", "POST", f"/crm/opportunities/{made.body['id']}/next-actions", {
-        "owner_id": s.actor("sales"), "action_type": "call", "due_at": due, "reason_code": "attended_event",
-    }, made.etag)
-    # GAP: a sales call is scheduled for someone who only attended. Expected 409 contact_consent_required.
-    todo, = work_items(s, attended.customer_id)
-    assert (todo["action_type"], todo["state"], todo["suppression_applied"]) == ("call", "open", False)
+        "reason_code": "attended_event", "owner_id": s.actor("sales"), "due_at": iso(s.now + timedelta(days=1)),
+    }, expect=(409,))
+    assert denied.body["code"] == "contact_consent_required"
+    assert not opportunities(s, attended.customer_id) and not work_items(s, attended.customer_id)
 
 
-def test_gap_a_e02_second_source_is_not_attached_to_the_original(s):
+def test_ok_a_e02_a_second_source_joins_the_original(s):
     first = generate(s, "S01").body["decisions"]
     second = next(row for row in generate(s, "S02").body["decisions"] if row["reason"] == "duplicate_open_opportunity")
     original = next(row for row in first if row["customer_id"] == second["customer_id"])
-    before = call(s, "sales-supervisor", "GET", case_path(original)).body
-    # Met: a repeated run creates nothing and the customer has one opportunity.
+    joined = call(s, "sales-supervisor", "GET", case_path(original)).body
+    # Each side names the other and each source keeps its own time. The first source stays the source.
+    assert second["opportunity_id"] is None and second["linked_opportunity_id"] == original["opportunity_id"]
+    assert joined["source"] == "S01" and joined["opportunity"]["version"] == 2
+    assert {(row["signal_id"], row["source"], row["occurred_at"], row["original"]) for row in joined["sources"]} == {
+        (original["signal_id"], "S01", original["occurred_at"], True), (second["signal_id"], "S02", second["occurred_at"], False)}
+    # A repeated run creates and changes nothing, and the customer has one opportunity.
     assert generate(s, "S02").body["decisions"] == []
     assert len(opportunities(s, original["customer_id"])) == 1
-    # GAP: neither side names the other. Expected both sources with their own times on the original.
-    assert second["opportunity_id"] is None
-    assert call(s, "sales-supervisor", "GET", case_path(original)).body == before
-    assert before["source"] == "S01" and second["signal_id"] not in str(before)
+    assert call(s, "sales-supervisor", "GET", case_path(original)).body == joined
 
 
 # ---- UC-11-B -----------------------------------------------------------------
 
 
-def test_gap_b_e01_a_count_alone_is_accepted_as_demand(s, monkeypatch):
+def test_ok_b_e01_a_count_alone_is_not_demand(s, monkeypatch):
     member = enrol(s, monkeypatch, "online")
     signal, = native(s, "S03", member["customer_id"])
+    read_only = replace(signal, id=str(uuid4()), signals=99, demand=None)
     low = replace(signal, id=str(uuid4()), signals=1)
-    feed(s, monkeypatch, low)
-    short, = generate(s, "S03").body["decisions"]
-    assert short["reason"] == "threshold_not_met"
-    # Met: refreshed data arrives as a new event and the first snapshot is kept.
-    feed(s, monkeypatch, low, replace(signal, id=str(uuid4()), signals=2))
+    feed(s, monkeypatch, read_only, low)
+    rows = {row["signal_id"]: row for row in generate(s, "S03").body["decisions"]}
+    waiting = rows[read_only.id]
+    assert (waiting["reason"], waiting["demand"], waiting["handler"]) == ("demand_confirmation_required", None, "marketing")
+    assert {row["code"]: row["passed"] for row in waiting["checks"]}["signal_count"] is True
+    assert rows[low.id]["reason"] == "threshold_not_met"
+    assert not opportunities(s, member["customer_id"])
+    # Refreshed data arrives as a new event with the customer's own words. The first snapshots are kept.
+    asked = replace(signal, id=str(uuid4()))
+    feed(s, monkeypatch, read_only, low, asked)
     row, = generate(s, "S03").body["decisions"]
     kept = call(s, "sales-supervisor", "GET", "/crm/sources/S03").body["decisions"]
-    assert short in kept and len(kept) == 2
-    # GAP: the input has no demand evidence, so two of anything is an upgrade candidate.
-    # Expected a separate "demand to be confirmed" result until a question or request is on file.
-    assert row["reason"] == "assigned"
-    assert not {f.name for f in fields(SourceSignal)} & {"demand_evidence_id", "need", "demand", "signal_kind"}
-    assert set(row) == {"signal_id", "customer_id", "segment", "source", "condition", "consent_purpose",
-                        "consent_evidence_id", "rule_number", "evaluated_at", "reason", "offer", "opportunity_id",
-                        "owner_id", "assigned_at", "mature_at", "outcome"}
+    assert all(old in kept for old in rows.values()) and len(kept) == 3
+    assert row["reason"] == "assigned" and row["demand"]["evidence_id"] == asked.demand.id
 
 
-def test_gap_b_e02_closing_the_complaint_reopens_the_sale_without_new_demand(s, monkeypatch):
+def test_ok_b_e02_a_solved_complaint_still_needs_a_confirmed_need(s, monkeypatch):
     member = enrol(s, monkeypatch, "online")
     before = originals(s, member)
     row = next(r for r in generate(s, "S03").body["decisions"] if r["customer_id"] == member["customer_id"])
-    seller, path, current = opened(s, row)
+    seller, path, first = opened(s, row)
+    reassess(s, member, "RESEARCH_ACCESS", "STANDARD_ADVISORY")
+    before = originals(s, member)
+    current = confirm_need(s, seller, path, first.etag)
+    assert "recommend" in current.body["allowed_actions"]
     complaint = open_case(s, member["customer_id"], "complaint", contract_id=member["contract_id"])
-    # Met: the open complaint pauses the upgrade.
+    # The open complaint pauses the upgrade, and the sales case names it.
     denied = call(s, seller, "POST", path, {"action": "recommend"}, current.etag, expect=(409,))
     assert denied.body["code"] == "service_restricted"
     paused = call(s, seller, "GET", path).body
     assert paused["outreach_exclusion"] == "service_restricted" and paused["allowed_actions"] == ["close_failed"]
-    # GAP: the sales case does not say which service case has to be solved first.
-    assert complaint.body["id"] not in str(paused)
+    assert [(row["id"], row["category"], row["open"]) for row in paused["service_cases"]] == [(complaint.body["id"], "complaint", True)]
     case = f"/service-cases/{complaint.body['id']}"
     assigned = handoff(s, complaint.body["id"], complaint.etag, "compliance", s.asset("合成交接").asset_id,
                        target=s.actor("compliance-reviewer"))
@@ -202,8 +203,13 @@ def test_gap_b_e02_closing_the_complaint_reopens_the_sale_without_new_demand(s, 
         "customer_notice_evidence_id": notice,
     }, ready.etag)
     assert solved.body["state"] == "resolved"
-    # GAP: the same pitch is available again at once. Expected a confirmed remaining need first.
-    resumed = call(s, seller, "GET", path)
+    # Solving it does not revive the pitch. The customer has to say the need is still there.
+    waiting = call(s, seller, "GET", path)
+    assert waiting.body["outreach_exclusion"] == "need_reconfirmation_required"
+    assert "recommend" not in waiting.body["allowed_actions"]
+    denied = call(s, seller, "POST", path, {"action": "recommend"}, waiting.etag, expect=(409,))
+    assert denied.body["code"] == "need_reconfirmation_required"
+    resumed = confirm_need(s, seller, path, waiting.etag)
     assert resumed.body["outreach_exclusion"] is None and "recommend" in resumed.body["allowed_actions"]
     assert call(s, seller, "POST", path, {"action": "recommend"}, resumed.etag).body["recommended_at"]
     assert originals(s, member) == before and len(opportunities(s, member["customer_id"])) == 1
@@ -224,11 +230,21 @@ def test_ok_b_e03_declined_upgrade_keeps_service_and_denominator(s, monkeypatch)
     s.world.tick()
     assert generate(s, "S03").body["decisions"] == [] and len(opportunities(s, customer)) == 1
     assert originals(s, member) == before
-    # A new need is a new event and a new cycle. The declined case stays closed.
+    # The question the customer already refused an offer for opens nothing, however often it is delivered.
     later = datetime.now(timezone.utc)
-    feed(s, monkeypatch, signal, replace(signal, id=str(uuid4()), occurred_at=later))
+    repeated = replace(signal, id=str(uuid4()), occurred_at=later)
+    feed(s, monkeypatch, signal, repeated)
+    old, = generate(s, "S03").body["decisions"]
+    assert (old["reason"], old["linked_opportunity_id"], old["opportunity_id"]) == ("need_already_answered", row["opportunity_id"], None)
+    assert len(opportunities(s, customer)) == 1
+    # A new need is a new question and a new cycle. The declined case stays closed and is named on the new one.
+    later = datetime.now(timezone.utc)
+    feed(s, monkeypatch, signal, repeated, replace(
+        signal, id=str(uuid4()), occurred_at=later, demand=DemandEvidence(str(uuid4()), "request", "合成新要求：希望每月說明", later)))
     again, = generate(s, "S03").body["decisions"]
     assert again["reason"] == "assigned" and again["opportunity_id"] != row["opportunity_id"]
+    prior = opened(s, again)[2].body["prior_opportunity"]
+    assert (prior["opportunity_id"], prior["outcome"]) == (row["opportunity_id"], "declined") and prior == again["prior_opportunity"]
     assert sorted(o.status for o in opportunities(s, customer)) == ["lost", "open"]
     at(s, later + timedelta(days=15))
     cohort, = call(s, "sales-supervisor", "GET", "/crm/sources/S03/cohorts").body["cohorts"]
@@ -240,28 +256,49 @@ def test_ok_b_e03_declined_upgrade_keeps_service_and_denominator(s, monkeypatch)
 # ---- UC-11-C -----------------------------------------------------------------
 
 
-def test_gap_c_e01_full_capacity_does_not_stop_the_guided_offer(s, monkeypatch):
+def test_ok_c_e01_full_capacity_waits_and_comes_back_to_the_same_case(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
+    customer, before = member["customer_id"], originals(s, member)
+    # The approved plan rules say whether this service is full, and until when.
+    now = datetime.now(timezone.utc)
+    free_on = (now + timedelta(days=30)).date()
+    terms = replace(TERMS, service_code=OFFERS["guided"].service_code, capacity_limit=1,
+                    effective_from=now - timedelta(hours=1), valid_until=now + timedelta(days=90))
+    basis = tuple(replace(row, effective_from=now - timedelta(days=1), valid_until=now + timedelta(days=120)) for row in bases(terms))
+    plan = decide(submit(draft(terms, basis, now - timedelta(hours=3)), now - timedelta(hours=3)), at=now - timedelta(hours=2))
+    full, free = reading(plan, now, committed=1, next_available_on=free_on), reading(plan, now, committed=0)
+    assert plan.status(1, now=now, availability=full) == "capacity_insufficient"
+    plans = m10(s).source_inputs.plans
+
+    plans[terms.service_code] = (plan, full)
+    row = next(r for r in generate(s, "S04").body["decisions"] if r["customer_id"] == customer)
+    assert (row["reason"], row["handler"], row["opportunity_id"]) == ("capacity_insufficient", "service_supervisor", None)
+    assert row["capacity"] == {"status": "full", "next_available_on": free_on.isoformat()} and not opportunities(s, customer)
+    plans[terms.service_code] = (plan, free)
+    again = next(r for r in generate(s, "S04").body["decisions"] if r["customer_id"] == customer)
+    assert again["signal_id"] == row["signal_id"] and [h["reason"] for h in again["history"]] == ["capacity_insufficient"]
+
+    seller, path, current = opened(s, again)
+    reassess(s, member, "STANDARD_ADVISORY", "GUIDED_ADVISORY")
     before = originals(s, member)
-    # The approved plan rules already know this service is full until a date.
-    plan = active(replace(TERMS, service_code=OFFERS["guided"].service_code, capacity_limit=1))
-    full = reading(plan, committed=1, next_available_on=(LIVE + timedelta(days=30)).date())
-    assert plan.status(1, now=LIVE, availability=full) == "capacity_insufficient"
-    row = next(r for r in generate(s, "S04").body["decisions"] if r["customer_id"] == member["customer_id"])
-    seller, path, current = opened(s, row)
-    # GAP: CRM has no capacity input. It assigns, shows no waitlist date and lets sales recommend now.
-    assert current.body["offer"]["service_code"] == plan.release(1).snapshot.terms.service_code
-    shown = str([row, current.body]).lower()
-    assert not any(word in shown for word in ("capacity", "waitlist", "next_available"))
-    assert not any("capacity" in name for name in dir(m10(s).source_inputs))
-    call(s, seller, "POST", path, {"action": "record_outcome", "outcome": "waitlisted", "next_step": "等候容量"},
-         current.etag, expect=(422,))
-    assert call(s, seller, "POST", path, {"action": "recommend"}, current.etag).body["recommended_at"]
-    # Met: the original service is untouched and nothing was duplicated.
-    assert originals(s, member) == before and len(opportunities(s, member["customer_id"])) == 1
+    ready = confirm_need(s, seller, path, current.etag)
+    waitlist = {"action": "record_outcome", "outcome": "waitlisted", "next_step": "等候容量"}
+    assert call(s, seller, "POST", path, waitlist, ready.etag, expect=(409,)).body["code"] == "capacity_available"
+    # Capacity taken by someone else after the assignment holds the offer. Nobody can promise an immediate start.
+    plans[terms.service_code] = (plan, full)
+    assert call(s, seller, "POST", path, {"action": "recommend"}, ready.etag, expect=(409,)).body["code"] == "capacity_insufficient"
+    held = call(s, seller, "POST", path, waitlist, ready.etag)
+    assert (held.body["outcome"], held.body["capacity"]["next_available_on"]) == ("waitlisted", free_on.isoformat())
+    # A reading nobody can confirm is not free capacity either.
+    plans[terms.service_code] = (plan, replace(full, version_digest="other"))
+    assert call(s, seller, "POST", path, {"action": "recommend"}, held.etag, expect=(409,)).body["code"] == "capacity_unknown"
+    plans[terms.service_code] = (plan, free)
+    assert call(s, seller, "POST", path, {"action": "recommend"}, held.etag).body["recommended_at"]
+    # The original service is untouched and nothing was duplicated.
+    assert originals(s, member) == before and len(opportunities(s, customer)) == 1
 
 
-def test_gap_c_e02_fee_potential_only_has_no_truthful_ending(s, monkeypatch):
+def test_ok_c_e02_fee_potential_only_ends_with_its_own_reason(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
     row = next(r for r in generate(s, "S04").body["decisions"] if r["customer_id"] == customer)
@@ -273,14 +310,16 @@ def test_gap_c_e02_fee_potential_only_has_no_truthful_ending(s, monkeypatch):
         "needs_summary": "只有費用潛力，客戶確認沒有新增服務需求", "next_action": "結束本次升級評估",
         "next_action_due_at": iso(s.now + timedelta(days=1)), "outcome": "contacted",
     }, current.etag)
-    # GAP: after the customer says there is no new need, the guided offer is still recommendable ...
-    assert "recommend" in call(s, seller, "GET", path).body["allowed_actions"]
-    # ... and the real reason cannot be recorded. Expected no_new_service_need as its own ending.
-    for reason in ("no_new_service_need", "no_new_demand", "fee_potential_only"):
+    # A meeting without a stated need opens neither the assessment nor the offer.
+    assert not {"recommend", "request_assessment"} & set(call(s, seller, "GET", path).body["allowed_actions"])
+    denied = call(s, seller, "POST", path, {"action": "recommend"}, met.etag, expect=(409,))
+    assert denied.body["code"] == "need_confirmation_required"
+    # The case ends with the real reason. Free wording is still refused.
+    for reason in ("no_new_demand", "fee_potential_only"):
         call(s, seller, "POST", path, {"action": "close_failed", "outcome": reason}, met.etag, expect=(422,))
-    closed = call(s, seller, "POST", path, {"action": "close_failed", "outcome": "unsuitable"}, met.etag)
-    assert closed.body["opportunity"]["state"] == "lost" and closed.body["failure_reason"] == "unsuitable"
-    # Met: no repricing or renewal case appears by itself and the original service continues.
+    closed = call(s, seller, "POST", path, {"action": "close_failed", "outcome": "no_new_service_need"}, met.etag)
+    assert closed.body["opportunity"]["state"] == "lost" and closed.body["failure_reason"] == "no_new_service_need"
+    # No repricing or renewal case appears by itself and the original service continues.
     s.world.tick()
     for source in ("S03", "S04", "S05", "S07"):
         rows = generate(s, source).body["decisions"]
@@ -290,23 +329,28 @@ def test_gap_c_e02_fee_potential_only_has_no_truthful_ending(s, monkeypatch):
     assert closed.body["original_service_active"] is True and originals(s, member) == before
 
 
-def test_gap_c_e03_missing_data_is_reported_as_unsuitable(s, monkeypatch):
+def test_ok_c_e03_outdated_data_is_not_a_failed_assessment(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     signal, = native(s, "S04", member["customer_id"])
-    missing = replace(signal, id=str(uuid4()), eligible=False)
-    feed(s, monkeypatch, missing)
+    unfit = replace(signal, id=str(uuid4()), eligible=False)
+    feed(s, monkeypatch, unfit, signal)
+    now = datetime.now(timezone.utc)
+    at(s, now + timedelta(days=200))  # The member's own assessment was valid for 180 days.
+    rows = {row["signal_id"]: row for row in generate(s, "S04").body["decisions"]}
+    assert (rows[unfit.id]["reason"], rows[unfit.id]["waiting"]) == ("not_suitable", False)
+    waiting = rows[signal.id]
+    assert (waiting["reason"], waiting["handler"], waiting["waiting"]) == ("data_required", "customer", True)
+    items = {row["item"]: row for row in waiting["data_items"]}
+    assert items["suitability_assessment"]["status"] == "expired" and items["suitability_assessment"]["required"] is True
+    # Holdings nobody provided are shown as missing. They are never assumed.
+    assert items["portfolio_holdings"]["status"] == "missing"
+    assert all(row["purpose"] for row in items.values()) and not opportunities(s, member["customer_id"])
+    # With a valid assessment the same event is evaluated again.
+    at(s, now + timedelta(minutes=5))
     row, = generate(s, "S04").body["decisions"]
-    # GAP: the only negative input is a flag, so absent data and a failed assessment look the same,
-    # and neither the missing item nor its purpose is shown. Expected data_required plus those items.
-    assert row["reason"] == "not_suitable"
-    assert not {f.name for f in fields(SourceSignal)} & {"required_data", "missing_data", "data_purpose"}
-    # GAP: with no portfolio data on file the native signal is assigned without mentioning it.
-    feed(s, monkeypatch, missing, signal)
-    assigned, = generate(s, "S04").body["decisions"]
-    seller, _, current = opened(s, assigned)
-    assert "recommend" in current.body["allowed_actions"]
-    assert not [key for key in current.body if "data" in key or "missing" in key]
-    # Met: sales cannot fill the customer's data in for them.
+    assert (row["signal_id"], row["reason"]) == (signal.id, "assigned")
+    seller, _, _ = opened(s, row)
+    # Sales cannot fill the customer's data in for them.
     application = f"/applications/{member['application_id']}"
     etag = call(s, "cms-operator", "GET", application).etag
     call(s, seller, "POST", application + "/kyc-submissions",
@@ -316,7 +360,7 @@ def test_gap_c_e03_missing_data_is_reported_as_unsuitable(s, monkeypatch):
 # ---- UC-11-D -----------------------------------------------------------------
 
 
-def test_gap_d_e01_renewal_trusts_an_end_date_the_contract_contradicts(s, monkeypatch):
+def test_ok_d_e01_a_contradicted_end_date_waits_for_contract_operations(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     _, items = originals(s, member)
     now = datetime.now(timezone.utc)
@@ -326,21 +370,19 @@ def test_gap_d_e01_renewal_trusts_an_end_date_the_contract_contradicts(s, monkey
     wrong = replace(signal, id=str(uuid4()), occurred_at=now, service_ends_at=claimed)
     feed(s, monkeypatch, wrong)
     row, = generate(s, "S05").body["decisions"]
-    # GAP: a renewal is opened eleven months early. Expected a pause for contract operations to correct.
-    assert row["reason"] == "assigned"
-    assert not [key for key in row if "end" in key or "conflict" in key]
-    # GAP: the corrected event is judged alone. The assigned case keeps no reason for the change.
-    _, _, current = opened(s, row)
+    # The contract disagrees, so nothing is opened and both dates can be compared.
+    assert (row["reason"], row["handler"], row["waiting"]) == ("contract_dates_conflict", "contract_operations", True)
+    assert datetime.fromisoformat(row["renewal"]["ends_at"]) == real and not opportunities(s, member["customer_id"])
+    # The corrected event is judged on the real date and the first result is kept.
     feed(s, monkeypatch, wrong,
          replace(wrong, id=str(uuid4()), occurred_at=datetime.now(timezone.utc), service_ends_at=real))
     fixed, = generate(s, "S05").body["decisions"]
     assert fixed["reason"] == "outside_renewal_window"
-    unchanged = call(s, "sales-supervisor", "GET", case_path(row)).body
-    assert unchanged["opportunity"]["state"] == "open"
-    assert unchanged["opportunity"]["version"] == current.body["opportunity"]["version"]
+    assert row in call(s, "sales-supervisor", "GET", "/crm/sources/S05").body["decisions"]
+    assert not opportunities(s, member["customer_id"])
 
 
-def test_gap_d_e02_declined_renewal_returns_as_a_renewal_to_do(s, monkeypatch):
+def test_ok_d_e02_a_declined_renewal_is_not_offered_again_this_period(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
     ends = ends_at(before[1])
@@ -348,17 +390,16 @@ def test_gap_d_e02_declined_renewal_returns_as_a_renewal_to_do(s, monkeypatch):
     row = next(r for r in generate(s, "S05").body["decisions"] if r["customer_id"] == customer)
     seller, path, current = opened(s, row)
     closed = call(s, seller, "POST", path, {"action": "close_failed", "outcome": "declined"}, current.etag)
-    # Met: the case ends, the contract runs on and the same period opens no second case.
+    # The case ends, the contract runs on and the same period opens no second case.
     assert closed.body["opportunity"]["state"] == "lost" and closed.body["original_service_active"] is True
     assert generate(s, "S05").body["decisions"] == [] and originals(s, member) == before
     s.world.tick()
     assert not [w for w in work_items(s, customer) if w["worklist"] == "renewal"]
-    # GAP: ten days later the sweep asks every salesperson to offer the renewal the customer refused.
-    at(s, ends - timedelta(days=29))
-    s.world.tick()
-    todo, = [w for w in work_items(s, customer) if w["worklist"] == "renewal"]
-    assert (todo["action_type"], todo["state"], todo["owner_id"]) == ("renewal_offer", "open", None)
-    assert todo["reason_codes"] == ["renewal_due"] and todo["suppression_applied"] is False
+    # No later sweep asks anyone to offer the renewal the customer refused.
+    for days in (29, 15, 1):
+        at(s, ends - timedelta(days=days))
+        s.world.tick()
+        assert not [w for w in work_items(s, customer) if w["worklist"] == "renewal"]
     assert originals(s, member) == before and len(opportunities(s, customer)) == 1
 
 
@@ -377,80 +418,95 @@ def request_for(s, member, offer):
     return replace(native(s, "S07")[0], id=str(uuid4()), customer_id=member["customer_id"], offer_code=offer)
 
 
-def test_gap_e_e01_a_right_already_held_is_sold_again(s, monkeypatch):
+def test_ok_e_e01_a_right_already_held_goes_to_service(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
-    before = originals(s, member)
-    assert before[1][0]["service_code"] == OFFERS["standard"].service_code
+    customer, before = member["customer_id"], originals(s, member)
+    held = before[1][0]
+    assert held["service_code"] == OFFERS["standard"].service_code
     feed(s, monkeypatch, request_for(s, member, "standard"))
     row, = generate(s, "S07").body["decisions"]
-    seller, path, current = opened(s, row)
-    # GAP: the member already holds this exact service. Expected the existing right and a UC-14 hand-off.
-    assert current.body["offer"]["service_code"] == before[1][0]["service_code"]
-    assert current.body["opportunity"]["type"] == "new_subscription"
-    assert current.body["current_service"] is current.body["current_entitlement_id"] is None
-    assert call(s, seller, "POST", path, {"action": "recommend"}, current.etag).body["recommended_at"]
+    assert (row["reason"], row["handler"], row["opportunity_id"]) == ("already_entitled", "service", None)
+    assert row["existing_entitlement_id"] == held["id"] and not opportunities(s, customer)
+    # Asking for a different service is still a real request.
+    feed(s, monkeypatch, request_for(s, member, "guided"))
+    other, = generate(s, "S07").body["decisions"]
+    assert other["reason"] == "assigned" and other["offer"]["code"] == "guided"
     assert originals(s, member) == before
 
 
-def test_gap_e_e02_a_misfiled_case_cannot_be_reclassified(s, monkeypatch):
+def test_ok_e_e02_a_misfiled_case_moves_to_service_and_leaves_the_denominator(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     feed(s, monkeypatch, request_for(s, member, "guided"))
     row, = generate(s, "S07").body["decisions"]
     seller, path, current = opened(s, row)
-    # GAP: there is no correction, only a sales failure.
-    for body in ({"action": "reclassify"}, {"action": "close_failed", "outcome": "misclassified"}):
-        call(s, seller, "POST", path, body, current.etag, expect=(422,))
+    # The assignee cannot take their own case out of the denominator, and it is not a sales failure.
+    body = {"action": "reclassify", "classification": "service_request", "reason": "客戶問的是登入問題"}
+    call(s, seller, "POST", path, body, current.etag, expect=(403,))
+    call(s, seller, "POST", path, {"action": "close_failed", "outcome": "misclassified"}, current.etag, expect=(422,))
     call(s, "sales-supervisor", "POST", path, {"action": "close_failed", "outcome": "unsuitable"}, current.etag,
          expect=(403,))
-    call(s, seller, "POST", path, {"action": "close_failed", "outcome": "unsuitable"}, current.etag)
-    # Met: the source record survives. GAP: it stays in the seller's denominator and opens no service case.
+    call(s, "sales-supervisor", "POST", path, {"action": "reclassify"}, current.etag, expect=(422,))
+    moved = call(s, "sales-supervisor", "POST", path, body, current.etag, key="ux5-reclassify-1")
+    assert call(s, "sales-supervisor", "POST", path, body, current.etag, key="ux5-reclassify-1").body == moved.body
+    record = moved.body["reclassified"]
+    assert (record["actor_id"], record["reason"]) == (s.actor("sales-supervisor"), "客戶問的是登入問題")
+    service, = s.service("M13", "service").repository.snapshot().cases.values()
+    assert (service.id, service.customer_id) == (record["service_case_id"], member["customer_id"])
+    # The source record survives. The case is counted as misfiled, not in the seller's denominator.
     assert call(s, "sales-supervisor", "GET", "/crm/sources/S07").body["decisions"][0]["signal_id"] == row["signal_id"]
     at(s, datetime.now(timezone.utc) + timedelta(days=8))
     cohort, = call(s, "sales-supervisor", "GET", "/crm/sources/S07/cohorts").body["cohorts"]
-    assert cohort["denominator"] == 1 and cohort["salespeople"][0]["owner_id"] == s.actor(seller)
-    assert not s.service("M13", "service").repository.snapshot().cases
+    assert (cohort["assigned"], cohort["denominator"], cohort["misclassified"]) == (1, 0, 1)
+    assert [(p["owner_id"], p["denominator"]) for p in cohort["salespeople"]] == [(s.actor(seller), 0)]
 
 
-def test_gap_e_e03_a_withdrawn_request_leaves_its_case_and_to_do_open(s, monkeypatch):
+def test_ok_e_e03_a_withdrawal_ends_that_request_and_keeps_its_time(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
     signal = request_for(s, member, "guided")
     feed(s, monkeypatch, signal)
     row, = generate(s, "S07").body["decisions"]
     seller, path, current = opened(s, row)
-    planned = call(s, seller, "POST", path.removesuffix("/source-case") + "/next-actions", {
+    call(s, seller, "POST", path.removesuffix("/source-case") + "/next-actions", {
         "owner_id": s.actor(seller), "action_type": "call", "due_at": iso(s.now + timedelta(days=1)),
         "reason_code": "customer_request",
     }, current.etag)
     etag = call(s, seller, "GET", path).etag
-    assert planned.etag == etag
-    # GAP: withdrawal has no purpose, action or reason of its own.
+    call(s, seller, "POST", path, {"action": "close_failed", "outcome": "withdrawn"}, etag, expect=(422,))
+    asked = datetime.now(timezone.utc)
+    body = {"action": "close_failed", "outcome": "withdrawn", "withdrawn_at": iso(asked)}
+    closed = call(s, seller, "POST", path, body, etag)
+    assert (closed.body["opportunity"]["state"], closed.body["failure_reason"]) == ("lost", "withdrawn")
+    assert datetime.fromisoformat(closed.body["withdrawn_at"]) == asked
+    todo, = [w for w in work_items(s, customer) if w["opportunity_id"] == row["opportunity_id"]]
+    assert todo["state"] == "completed"
+    # A second withdrawal cannot move the first time, and other sales contact is not stopped by it.
+    call(s, seller, "POST", path, {**body, "withdrawn_at": iso(datetime.now(timezone.utc))}, closed.etag, expect=(409,))
+    assert call(s, seller, "GET", path).body["withdrawn_at"] == closed.body["withdrawn_at"]
+    assert not m10(s).repository.snapshot().suppressions
+    # The same message opens nothing. After a full stop, a new one opens nothing either.
+    assert generate(s, "S07").body["decisions"] == []
+    proof = s.asset("合成停止聯絡要求", customer_id=customer)
+    call(s, "service-agent", "POST", "/crm/suppressions", {
+        "customer_id": customer, "scope": "sales_contact", "reason_category": "customer_request",
+        "reason_ref": proof.asset_id, "expires_at": None,
+    })
+    feed(s, monkeypatch, signal, replace(signal, id=str(uuid4()), occurred_at=datetime.now(timezone.utc)))
+    repeat, = generate(s, "S07").body["decisions"]
+    assert repeat["reason"] == "outreach_suppressed" and repeat["opportunity_id"] is None
+    assert len(opportunities(s, customer)) == 1 and originals(s, member) == before
+
+
+def test_gap_e_e03_the_member_cannot_withdraw_the_request_themselves(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    customer = member["customer_id"]
+    # GAP: M01 has no purpose for a single request, so only the salesperson can record the withdrawal.
     profile = call(s, "cms-operator", "GET", f"/customers/{customer}")
     proof = s.asset("合成撤回要求", customer_id=customer)
     call(s, "member-a", "POST", f"/customers/{customer}/consents", {
         "purpose": "requested_contact", "document_version": "synthetic-withdrawal", "document_sha256": proof.sha256,
         "evidence_asset_id": proof.asset_id, "granted": False,
     }, profile.etag, expect=(422,))
-    call(s, seller, "POST", path, {"action": "close_failed", "outcome": "withdrawn"}, etag, expect=(422,))
-    # The nearest thing is a stop on every sales contact with this customer.
-    call(s, "service-agent", "POST", "/crm/suppressions", {
-        "customer_id": customer, "scope": "sales_contact", "reason_category": "customer_request",
-        "reason_ref": proof.asset_id, "expires_at": None,
-    })
-    denied = call(s, seller, "POST", path, {"action": "recommend"}, etag, expect=(409,))
-    assert denied.body["code"] == "outreach_suppressed"
-    # GAP: the case and its call are only hidden, not ended, and no withdrawal time is on the case.
-    stopped = call(s, seller, "GET", path).body
-    todo, = [w for w in work_items(s, customer) if w["opportunity_id"] == row["opportunity_id"]]
-    assert stopped["opportunity"]["state"] == "open" and todo["state"] == "suppressed"
-    stored = m10(s).repository.snapshot().work_items[s.world.tenant_id, todo["id"]]
-    assert stored.status == "assigned"
-    assert not [key for key in stopped if "withdraw" in key]
-    # Met: a repeated message opens nothing and the original service is untouched.
-    feed(s, monkeypatch, signal, replace(signal, id=str(uuid4()), occurred_at=datetime.now(timezone.utc)))
-    repeat, = generate(s, "S07").body["decisions"]
-    assert repeat["reason"] == "outreach_suppressed" and repeat["opportunity_id"] is None
-    assert len(opportunities(s, customer)) == 1 and originals(s, member) == before
 
 
 # ---- UC-11-F -----------------------------------------------------------------
@@ -509,7 +565,7 @@ def test_gap_f_e01_an_unknown_payment_can_be_charged_again(s, monkeypatch):
     assert not finance.snapshot().reconciliation_items
 
 
-def test_gap_f_e02_a_failed_charge_does_not_say_the_policy_is_undecided(s, monkeypatch):
+def test_gap_f_e02_the_payment_event_still_allows_a_retry_nobody_approved(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     customer, before = member["customer_id"], originals(s, member)
     intent = payment_intent(s, member, renewal_invoice(s, member, before[0]))
@@ -517,12 +573,12 @@ def test_gap_f_e02_a_failed_charge_does_not_say_the_policy_is_undecided(s, monke
     s.world.tick()
     # Met: nothing assumes a grace period. The entitlement is neither extended nor cut, and no sales case opens.
     assert originals(s, member) == before and not opportunities(s, customer)
-    # GAP: retry is declared allowed with no approved policy behind it ...
+    # GAP: the M14 event still declares retry allowed with no approved policy behind it.
     event, = [e for e in s.world.events if e["event_type"] == "finance.payment_failed"]
     assert event["payload"]["retry_allowed"] is True
-    # ... and staff get a document task. Expected a policy_pending reason with no retry or grace implied.
+    # Met in CRM: staff look into the original payment, and the to-do says the policy is undecided.
     todo, = [w for w in work_items(s, customer) if w["worklist"] == "unpaid"]
-    assert (todo["action_type"], todo["reason_codes"]) == ("complete_documents", ["payment_not_authorized"])
+    assert (todo["action_type"], todo["reason_codes"]) == ("resolve_issue", ["payment_not_authorized", "payment_policy_pending"])
 
 
 def test_gap_f_e04_refusing_renewal_can_only_be_filed_as_immediate_termination(s, monkeypatch):

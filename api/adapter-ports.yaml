@@ -74,7 +74,12 @@ ports:
   crm_source_inputs:
     owner: M10
     operations: [get_crm_source, generate_crm_source, get_crm_source_cohorts, get_crm_source_case, change_crm_source_case]
-    capabilities: [list_source_signals, resolve_fixed_offer, list_eligible_salespeople, current_service_active]
+    capabilities: [list_source_signals, resolve_fixed_offer, list_eligible_salespeople, current_service_active,
+      read_contract_renewal, read_held_entitlement, read_customer_data_state, read_service_capacity, read_data_use_approval,
+      open_misfiled_service_case]
+    fact_owners: {contract_renewal: M02 契約與 M14 原付款, held_entitlement: M02, customer_data_state: M03,
+      service_capacity: M02 方案容量, data_use_approval: 治理登錄待定, misfiled_service_case: M13}
+    unavailable_rule: 讀不到容量或資料時不得視為可承接，候選保留等待並以原事件重評
     input_events: [customer.consent_changed, contract.effective, entitlement.changed, support.case_opened]
     provider_selection: pending_approved_source_system_mapping
     staging_evidence: [source_event_identity, consent_and_exclusion, fixed_offer_only, same_source_fair_assignment]

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,58 @@ SOURCE_CONDITIONS = {
     "S05": ("renewable_contract", "renewal", "renewal_contact"),
     "S06": ("annual_review_due", None, "service_review"),
     "S07": ("customer_service_request", "new", "requested_contact"),
+}
+
+
+# Sources whose candidates must show a concrete question or request, usable customer
+# data and capacity. Reading counts and asset size never stand in for these.
+UPGRADE_SOURCES = frozenset({"S03", "S04"})
+# Only a member moves up to this service. The customer's own request needs usable data too.
+GUIDED_SERVICE = "GUIDED_ADVISORY"
+# A member's assessment for the offered service. It may follow the assignment, never the quote.
+TARGET_ASSESSMENT = "target_service_assessment"
+# The event is the customer's own identified request for this service. A lead (S01) is not: it leaves
+# contact details, so its need still has to be in the customer's words or recorded by sales.
+REQUEST_SOURCES = frozenset({"S07"})
+DEMAND_KINDS = frozenset({"question", "request"})
+RETENTION_KINDS = frozenset({"dissatisfaction", "cancellation"})
+
+# Registered data fields a rule of each source has to read.
+SOURCE_FIELDS = {
+    "S01": ("contact_basis", "lead_request"),
+    "S02": ("contact_basis", "event_attendance"),
+    "S03": ("contact_basis", "service_entitlement", "service_demand"),
+    "S04": ("contact_basis", "service_entitlement", "service_demand", "suitability_result"),
+    "S05": ("contact_basis", "service_entitlement", "contract_term"),
+    "S06": ("contract_term", "annual_obligation"),
+    "S07": ("contact_basis", "customer_request"),
+}
+
+# These outcomes wait for a fact owned elsewhere. The same event is evaluated again.
+WAITING_REASONS = frozenset({
+    "data_required", "contract_dates_conflict", "payment_result_unknown", "payment_obstacle",
+    "capacity_insufficient", "capacity_unknown", "contact_cooldown", "data_use_not_approved",
+})
+# The event belongs to a case already on file, open or finished. It opens nothing and is listed there.
+JOINING_REASONS = frozenset({
+    "duplicate_open_opportunity", "need_already_answered", "renewal_period_closed", "already_renewed",
+    "renewal_closed_service_issue",
+})
+
+# Who has to act before the candidate can move. Roles, not people.
+REASON_HANDLERS = {
+    "source_condition_missing": "service", "service_restricted": "service", "already_entitled": "service",
+    "renewal_closed_service_issue": "service",
+    "contact_consent_required": "marketing", "contact_consent_revoked": "marketing", "outreach_suppressed": "marketing",
+    "demand_confirmation_required": "marketing", "threshold_not_met": "marketing",
+    "need_reconfirmation_required": "sales", "duplicate_open_opportunity": "sales",
+    "data_required": "customer", "not_suitable": "suitability",
+    "contract_dates_conflict": "contract_operations", "prior_service_mismatch": "contract_operations",
+    "prior_service_inactive": "contract_operations",
+    "payment_result_unknown": "finance", "payment_obstacle": "finance",
+    "capacity_insufficient": "service_supervisor", "capacity_unknown": "service_supervisor",
+    "offer_unavailable": "sales_supervisor",
+    "data_use_not_approved": "sales_supervisor",
 }
 
 
@@ -56,6 +108,69 @@ class AnnualObligation:
 
 
 @dataclass(frozen=True)
+class DemandEvidence:
+    """What the customer said, with the original record. Never an internal estimate."""
+    id: str
+    kind: str
+    summary: str
+    recorded_at: datetime
+
+    def wire(self) -> dict:
+        return {"evidence_id": self.id, "kind": self.kind, "summary": self.summary, "recorded_at": wire_time(self.recorded_at)}
+
+
+@dataclass(frozen=True)
+class DataItem:
+    """One piece of customer data and what it is used for. Only the customer supplies it."""
+    item: str
+    purpose: str
+    status: str  # valid, missing, expired or unsuitable
+    required: bool = True
+    version: str | None = None
+
+    def wire(self) -> dict:
+        return vars(self).copy()
+
+
+@dataclass(frozen=True)
+class Capacity:
+    """A current reading for one service. An unreadable source is ``unknown``, never available."""
+    status: str  # available, full or unknown
+    next_available_on: date | None = None
+
+    def wire(self) -> dict:
+        return {"status": self.status, "next_available_on": self.next_available_on.isoformat() if self.next_available_on else None}
+
+
+@dataclass(frozen=True)
+class RenewalFacts:
+    """The contract's own end date, its renewal setting and the original renewal payment."""
+    ends_at: datetime
+    mode: str  # manual or automatic
+    payment: str = "none"  # none, unknown, failed or settled
+    payment_id: str | None = None
+    # The accepted contract that already continues this service.
+    successor_contract_id: str | None = None
+
+    def wire(self) -> dict:
+        return {"ends_at": wire_time(self.ends_at), "mode": self.mode, "payment": self.payment, "payment_id": self.payment_id,
+                "successor_contract_id": self.successor_contract_id}
+
+
+@dataclass(frozen=True)
+class DataUse:
+    """Registered permission to use one field for one source."""
+    field: str
+    purpose: str
+    approved: bool
+    version: str
+    reason: str | None = None
+
+    def wire(self) -> dict:
+        return vars(self).copy()
+
+
+@dataclass(frozen=True)
 class SourceSignal:
     id: str
     source: str
@@ -78,14 +193,27 @@ class SourceSignal:
     obligation: AnnualObligation | None = None
     # Optional trusted lineage for a separate, independently qualified demand.
     annual_event_id: str | None = None
+    demand: DemandEvidence | None = None
+
+    @property
+    def said_at(self) -> datetime:
+        """When the customer expressed this, not when the event reached us."""
+        return self.demand.recorded_at if self.demand else self.occurred_at
 
 
 @dataclass(frozen=True)
 class RuleSettings:
+    """Policy parameters of one version. ``None`` means the company has not decided the value."""
     maturity_days: int
     minimum_sample: int
     minimum_signals: int
     renewal_window_days: int | None = None
+    observation_window_days: int | None = None
+    contact_cooldown_days: int | None = None
+
+    @property
+    def undecided(self) -> list[str]:
+        return [name for name in ("observation_window_days", "contact_cooldown_days") if getattr(self, name) is None]
 
 
 @dataclass
@@ -99,6 +227,13 @@ class SourceRule:
     status: str = "approved"
     revision: int = 1
     simulation: dict | None = None
+    data_fields: tuple[str, ...] = ()
+    sample_review: dict | None = None
+    return_reason: str | None = None
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        return self.data_fields or SOURCE_FIELDS[self.source]
 
     def wire(self) -> dict:
         condition, _, purpose = SOURCE_CONDITIONS[self.source]
@@ -109,6 +244,8 @@ class SourceRule:
             "condition": condition, "consent_purpose": purpose,
             "denominator": "mature_valid_assigned",
             "settings": vars(self.settings).copy(), "simulation": self.simulation,
+            "undecided_parameters": self.settings.undecided, "data_fields": list(self.fields),
+            "sample_review": self.sample_review, "return_reason": self.return_reason,
         }
 
 
@@ -126,10 +263,23 @@ class SourceDecision:
     # feed to reconstruct it after recovery.
     generation_id: str | None = None
     annual_receipt: dict | None = None
+    # Every condition of the rule with its own result, and the facts read for it.
+    checks: tuple[tuple[str, str | None], ...] = ()
+    facts: dict | None = None
+    # The case on file this event belongs to instead of opening another.
+    linked_opportunity_id: str | None = None
+    # The latest finished case for the same customer and service. A new cycle continues from it.
+    prior_opportunity_id: str | None = None
+    # Earlier results of the same event, oldest first.
+    history: tuple[tuple[datetime, int, str], ...] = ()
 
     @property
     def retry_annual(self) -> bool:
         return self.signal.source == "S06" and self.reason in {"annual_review_pending", "annual_review_unclassified"}
+
+    @property
+    def waiting(self) -> bool:
+        return self.retry_annual or self.reason in WAITING_REASONS
 
 
 @dataclass(frozen=True)
@@ -153,6 +303,55 @@ class SourceGeneration:
     excluded_count: int
 
 
+@dataclass(frozen=True)
+class ContactRecord:
+    """One contact result. Opening the page is not a contact."""
+    recorded_at: datetime
+    actor_id: str
+    outcome: str
+    next_step: str
+    contacted_at: datetime | None = None
+    channel: str | None = None
+    need_summary: str | None = None
+    next_step_due_at: datetime | None = None
+
+    def wire(self) -> dict:
+        return {
+            "recorded_at": wire_time(self.recorded_at), "actor_id": self.actor_id, "outcome": self.outcome,
+            "next_step": self.next_step, "contacted_at": wire_time(self.contacted_at) if self.contacted_at else None,
+            "channel": self.channel, "need_summary": self.need_summary,
+            "next_step_due_at": wire_time(self.next_step_due_at) if self.next_step_due_at else None,
+        }
+
+
+@dataclass(frozen=True)
+class DateCorrection:
+    """A later event corrected the end date this case was opened with."""
+    signal_id: str
+    before: datetime
+    after: datetime
+    reason: str
+    recorded_at: datetime
+
+    def wire(self) -> dict:
+        return {"signal_id": self.signal_id, "before": wire_time(self.before), "after": wire_time(self.after),
+                "reason": self.reason, "recorded_at": wire_time(self.recorded_at)}
+
+
+@dataclass(frozen=True)
+class Reclassification:
+    """The case was not a sales opportunity. It stays on file, outside the valid denominator."""
+    classification: str
+    reason: str
+    actor_id: str
+    recorded_at: datetime
+    service_case_id: str | None = None
+
+    def wire(self) -> dict:
+        return {"classification": self.classification, "reason": self.reason, "actor_id": self.actor_id,
+                "recorded_at": wire_time(self.recorded_at), "service_case_id": self.service_case_id}
+
+
 @dataclass
 class SourceAssignment:
     source: str
@@ -168,6 +367,18 @@ class SourceAssignment:
     failure_reason: str | None = None
     next_step: str | None = None
     outcome: str = "assigned"
+    contacts: tuple[ContactRecord, ...] = ()
+    next_step_due_at: datetime | None = None
+    need_summary: str | None = None
+    need_confirmed_at: datetime | None = None
+    assessment_requested_at: datetime | None = None
+    corrections: tuple[DateCorrection, ...] = ()
+    withdrawn_at: datetime | None = None
+    reclassified: Reclassification | None = None
+
+    @property
+    def service_ends_at(self) -> datetime | None:
+        return self.corrections[-1].after if self.corrections else self.signal.service_ends_at
 
     @property
     def mature_at(self) -> datetime:
@@ -176,6 +387,10 @@ class SourceAssignment:
     @property
     def cohort(self) -> tuple[str, str, int, str, str, str]:
         return cohort_key(self.source, self.offer, self.rule_number, self.assigned_at, self.signal)
+
+
+def same_day(first: datetime | None, second: datetime | None) -> bool:
+    return bool(first and second) and first.astimezone(CRM_TIMEZONE).date() == second.astimezone(CRM_TIMEZONE).date()
 
 
 def cohort_month(at: datetime) -> str:
@@ -195,6 +410,14 @@ class SourceInputs(Protocol):
     def offer(self, tenant_id: str, code: str, at: datetime) -> FixedOffer | None: ...
     def assignees(self, tenant_id: str, at: datetime) -> tuple[str, ...]: ...
     def current_service_active(self, tenant_id: str, signal: SourceSignal, at: datetime) -> bool: ...
+    def renewal(self, tenant_id: str, contract_id: str | None, entitlement_id: str | None, at: datetime) -> RenewalFacts | None: ...
+    def held_entitlement(self, tenant_id: str, customer_id: str, service_code: str, at: datetime) -> str | None: ...
+    def data_items(self, tenant_id: str, signal: SourceSignal, offer: FixedOffer, at: datetime) -> tuple[DataItem, ...]: ...
+    def capacity(self, tenant_id: str, offer: FixedOffer, at: datetime) -> Capacity: ...
+    def data_uses(self, tenant_id: str, source: str, at: datetime) -> tuple[DataUse, ...]: ...
+    def open_service_case(
+        self, tenant_id: str, opportunity_id: str, signal: SourceSignal, reason: str, at: datetime, correlation_id: str,
+    ) -> str: ...
     def conversion_matches(self, tenant_id: str, assignment: SourceAssignment, conversion: Conversion, at: datetime) -> bool: ...
     def conversion_progress(self, tenant_id: str, assignment: SourceAssignment, conversion: Conversion | None, at: datetime) -> dict[str, bool]: ...
     def commission_recipient(self, tenant_id: str, conversion_id: str) -> str | None: ...
