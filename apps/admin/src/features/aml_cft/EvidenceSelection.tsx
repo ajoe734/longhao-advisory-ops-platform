@@ -9,11 +9,12 @@ export const ACTION_LABEL: Record<string, string> = {
   request_edd: "要求加強審查", request_information: "要求補件", record_investigation: "記錄調查",
   escalate: "移交主管", decision_request_information: "主管退回補正", decision_approve: "核定解除",
   decision_deny: "核定限制", record_filing_reference: "登錄歷史申報引用",
+  open_related_review: "建立關聯複核", close_case: "受限結案",
 };
 
 export interface EvidenceCandidate {
   asset_id: string;
-  source: "screening" | "action_note" | "cited";
+  source: "screening" | "action_note" | "cited" | "submission";
   label: string;
   detail: string;
 }
@@ -21,12 +22,14 @@ export interface EvidenceCandidate {
 const MAX_DECISION_EVIDENCE = 50; // AmlDecisionRequest.restricted_evidence_ids.maxItems
 
 // History alone does not establish current availability. M04 _case_detail
-// projects restricted previews only for references on this case.
+// projects restricted previews only for references on this case and for the
+// customer's latest supplement, which an officer may cite into the case.
 function availableEvidence(item: AmlCaseInvestigation) {
   const cited = new Set(item.restricted_evidence_ids);
-  return new Set(item.evidence_previews
-    .filter(({ asset_id, text }) => typeof asset_id === "string" && asset_id.trim() && cited.has(asset_id)
-      && typeof text === "string" && text.trim())
+  return new Set([
+    ...item.evidence_previews.filter(({ asset_id }) => cited.has(asset_id)),
+    ...item.customer_submission?.documents ?? [],
+  ].filter(({ asset_id, text }) => typeof asset_id === "string" && asset_id.trim() && typeof text === "string" && text.trim())
     .map(({ asset_id }) => asset_id));
 }
 
@@ -59,6 +62,9 @@ export function evidenceCandidates(item: AmlCaseInvestigation): EvidenceCandidat
   }
   for (const preview of item.evidence_previews) {
     add({ asset_id: preview.asset_id, source: "cited", label: "已引用受限證據", detail: preview.text });
+  }
+  for (const row of item.customer_submission?.documents ?? []) {
+    add({ asset_id: row.asset_id, source: "submission", label: "客戶補件，尚未引用", detail: row.text ?? "" });
   }
   return candidates;
 }

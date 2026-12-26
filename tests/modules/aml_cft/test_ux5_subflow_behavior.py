@@ -53,6 +53,11 @@ def cases_for(s, reference):
     return s.call("aml-officer", "GET", f"/aml/cases?reference={reference}").body["items"]
 
 
+def recorded(case):
+    """The case itself. neutral_status is a live view of the application, not part of its history."""
+    return {name: value for name, value in case.body.items() if name != "neutral_status"}
+
+
 def read_case(s, case_id):
     return s.call("aml-supervisor", "GET", f"/aml/cases/{case_id}")
 
@@ -236,7 +241,7 @@ def test_a_e02_periodic_risk_gets_its_own_decision_beside_the_original(scenario,
     first_id = cases_for(s, application)[0]["id"]
     note = restricted(s, "合成首次排除依據")
     decision(s, first_id, case_action(s, first_id, read_case(s, first_id).etag, "record_investigation", note).etag, "approve", note)
-    original, history = read_case(s, first_id).body, clearances(s, application)
+    original, history = recorded(read_case(s, first_id)), clearances(s, application)
     first_screening = state_of(s).screenings[(s.world.tenant_id, entry["screening_id"])]
 
     periodic_id = screen(s, entry, policy="policy-v2")["id"]
@@ -257,7 +262,7 @@ def test_a_e02_periodic_risk_gets_its_own_decision_beside_the_original(scenario,
     decision(s, review_id, edd.etag, outcome, new_note)
     assert check_status(s, "sales", application) == status
 
-    assert read_case(s, first_id).body == original
+    assert recorded(read_case(s, first_id)) == original
     assert state_of(s).screenings[(s.world.tenant_id, entry["screening_id"])] == first_screening
     assert clearances(s, application)[:len(history)] == history
     assert [row.decision for row in clearances(s, application)[len(history):]] == ["pending", "pending", status]
@@ -451,14 +456,14 @@ def test_d_n01_release_is_a_new_effective_event_and_keeps_the_original(scenario)
     assert fresh[-1]["payload"]["clearance_id"] == released.body["id"]
     assert clearances(s, application)[:len(history)] == history
     after = read_case(s, original_id)
-    assert after.body == original.body and after.etag == original.etag
+    assert recorded(after) == recorded(original) and after.etag == original.etag
     assert after.body["state"] == "rejected"
 
     # Releasing the relationship does not release preservation of the original case.
     repository = s.world.modules["M04"].repository
     swept = RetentionSweeper(repository).sweep(s.world.tenant_id)
     assert (swept.skipped_hold, swept.retained) == (1, 1)
-    assert read_case(s, original_id).body == original.body
+    assert recorded(read_case(s, original_id)) == recorded(original)
     assert not s.world.failures
 
 
@@ -499,7 +504,7 @@ def test_d_e01_insufficient_evidence_never_releases_and_business_cannot_override
     noted = case_action(s, review_id, current.etag, "record_investigation", proof)
     decision(s, review_id, noted.etag, "approve", proof)
     assert check_status(s, "sales", application) == "approved"
-    assert read_case(s, original_id).body == original.body
+    assert recorded(read_case(s, original_id)) == recorded(original)
     assert not s.world.failures
 
 

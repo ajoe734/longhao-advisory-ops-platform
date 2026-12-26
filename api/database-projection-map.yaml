@@ -157,6 +157,19 @@ resources:
     authority: [aml.case_file, aml.case_action, aml.case_payment_referral]
     mappings: {assignee_id: owner_actor_id, next_review_due_at: next_review_at}
     visibility: aml_role_only
+  AmlScreeningEntry:
+    owner: M04
+    authority: [aml.screening, core.job_lease]
+    mappings: {kyc_submission_id: submission_id, result_asset_id: restricted_result_asset_id}
+    visibility: aml_role_only
+  AmlFilingWorkItem:
+    owner: M04
+    authority: [aml.filing_revision, aml.filing_decision, aml.filing_intent, aml.filing_receipt, aml.case_file, aml.case_action]
+    visibility: aml_role_only
+  AmlFilingHistory:
+    owner: M04
+    authority: [aml.filing_revision, aml.filing_evidence, aml.filing_decision, aml.filing_intent, aml.filing_receipt, aml.case_action]
+    visibility: aml_role_only
   AmlCheckStatus:
     owner: M04
     authority: [customer.application, aml.business_clearance]

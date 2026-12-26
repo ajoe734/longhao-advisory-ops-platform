@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .domain import (
+    AmlCaseAction,
     AmlCaseFile,
     ConflictError,
     DependencyUnavailableError,
@@ -16,12 +17,14 @@ from .domain import (
     FilingReceipt,
     FilingRevision,
     ForbiddenError,
+    NO_FILING,
     ValidationError,
     new_id,
     require_uuid,
     wire_time,
 )
 from .ports import EvidencePort, FilingProviderPort
+from .reviews import RESOLVED_STATES
 
 
 _FIELDS = {
@@ -30,6 +33,7 @@ _FIELDS = {
     "approve": {"action", "revision", "document_sha256", "reason"},
     "return": {"action", "revision", "document_sha256", "reason"},
     "submit": {"action", "revision", "approval_sha256"},
+    "no_filing": {"action", "reason", "restricted_evidence_ids"},
 }
 
 
@@ -93,6 +97,43 @@ def _draft(
     return FilingRevision(document, case.version + 1)
 
 
+def _independent(history: list[FilingRevision], case: AmlCaseFile, actor_id: str) -> None:
+    if any(row.document.maker_id == actor_id for row in history) or actor_id in case.maker_actor_ids:
+        raise ForbiddenError("independent review required", code="maker_checker_violation")
+
+
+def standing_no_filing(history: list[FilingRevision], decisions: list[AmlCaseAction]) -> AmlCaseAction | None:
+    """The decision not to file, unless a draft was added after it."""
+    return next((row for row in decisions if row.filing_revision == len(history)), None)
+
+
+def decline(
+    history: list[FilingRevision], decisions: list[AmlCaseAction], case: AmlCaseFile, actor_id: str,
+    body: dict[str, Any], now: datetime, evidence: EvidencePort,
+) -> AmlCaseAction:
+    """Decide on the whole case not to file. Drafts and earlier decisions stay as they are.
+
+    Only a decided case qualifies: nothing but a new draft can change its facts afterwards.
+    """
+    _independent(history, case, actor_id)
+    if case.state not in RESOLVED_STATES:
+        raise ConflictError("case is not decided yet", code="case_not_decided")
+    submitted = next((row for row in reversed(history) if row.intent), None)
+    if submitted and submitted.state != "accepted":
+        raise ConflictError("the submitted filing is not settled", code="filing_unresolved")
+    if submitted and submitted is history[-1]:
+        raise ConflictError("the filing already has its receipt", code="filing_already_settled")
+    if standing_no_filing(history, decisions):
+        raise ConflictError("already decided not to file", code="filing_already_settled")
+    refs = [ref for ref, _ in _evidence(case, body["restricted_evidence_ids"], evidence)]
+    return AmlCaseAction(
+        id=new_id(), tenant_id=case.tenant_id, version=1, created_at=now, updated_at=now, case_id=case.id,
+        actor_id=actor_id, action_code=NO_FILING, reason_code="no_filing", restricted_note_asset_id=refs[0],
+        occurred_at=now, restricted_evidence_ids=refs, reason=body["reason"], filing_revision=len(history),
+        case_version=case.version + 1,
+    )
+
+
 def advance(
     history: list[FilingRevision], case: AmlCaseFile, actor_id: str, body: dict[str, Any],
     now: datetime, evidence: EvidencePort, provider: FilingProviderPort | None,
@@ -110,8 +151,7 @@ def advance(
     if current.intent:
         raise ConflictError("submitted revision is locked", code="filing_locked")
     if action in {"approve", "return"}:
-        if any(row.document.maker_id == actor_id for row in history) or actor_id in case.maker_actor_ids:
-            raise ForbiddenError("independent review required", code="maker_checker_violation")
+        _independent(history, case, actor_id)
         if current.decision or body["document_sha256"] != doc.digest or current.case_version != case.version:
             raise ConflictError("review a fresh draft", code="filing_revision_changed")
         decision = FilingDecision(doc.digest, actor_id, now, case.version + 1, action, body["reason"])
@@ -167,6 +207,14 @@ def summary(row: FilingRevision) -> dict[str, Any]:
         "approval_sha256": row.decision.digest if row.decision and row.decision.decision == "approve" else None,
         "submission_id": row.intent.submission_id if row.intent else None,
         "receipt": asdict(row.receipt) if row.receipt else None,
+    }
+
+
+def no_filing_summary(row: AmlCaseAction) -> dict[str, Any]:
+    return {
+        "version": row.case_version, "revision": row.filing_revision or None, "state": "no_filing",
+        "reviewer_id": row.actor_id, "decided_at": wire_time(row.occurred_at), "reason": row.reason,
+        "restricted_evidence_ids": row.restricted_evidence_ids,
     }
 
 

@@ -147,6 +147,12 @@ ports:
     data_classification: aml_restricted
     provider_selection: pending_due_diligence
     staging_evidence: [list_version, possible_match_case, provider_outage_not_clear, restricted_payload, no_llm_clearance]
+  aml_filing_provider:
+    owner: M04
+    operations: [command_aml_filing]
+    data_classification: aml_restricted
+    provider_selection: pending_policy_and_provider_approval
+    staging_evidence: [exact_approved_version, original_submission_lookup, unknown_not_success, correction_chain, no_generic_projection]
   messaging_provider:
     owner: M09
     operations: [receive_message_receipt, reconcile_delivery]

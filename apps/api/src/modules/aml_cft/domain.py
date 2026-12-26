@@ -229,6 +229,20 @@ class AmlCaseAction:
     due_at: datetime | None = None
     evidence_asset_id: str | None = None
     independent_reviewer_id: str | None = None
+    # Restricted detail. Actions recorded before UX5-AML simply have none of it.
+    requested_items: list[str] = field(default_factory=list)
+    recommendation: str | None = None
+    restriction_scope: list[str] = field(default_factory=list)
+    release_conditions: list[str] = field(default_factory=list)
+    related_case_id: str | None = None
+    # Only on NO_FILING: the full reason, the latest filing revision it judged (0 = none) and the case version it made.
+    reason: str = field(default="", repr=False)
+    filing_revision: int | None = None
+    case_version: int | None = None
+
+
+# A supervisor's "do not file, other measures apply" (UC-17-C step 2). The prefix keeps the decider out of the makers.
+NO_FILING = "decision_no_filing"
 
 
 def case_changed_payload(case: AmlCaseFile) -> dict[str, Any]:
