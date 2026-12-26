@@ -452,3 +452,89 @@ test("S18.2 an event use without its session and speakers cannot be confirmed", 
   assert.match(checker.text(usage), /未登錄活動場次與講者，無法核對資格，不能確認使用/);
   assert.equal(checker.button("確認實際使用：活動現場／hall-b"), undefined);
 });
+
+// Same mounted HTTP application as the DOM suite, with the built HTML, CSS and JS.
+// The browser has no direct network access. Only hosted Chrome or an acceptance host runs this case.
+test("UC-18 · 1440×900 繁中 · 核准範圍、權限、撤回未知及原鍵恢復、制度核定", {
+  skip: process.env.GITHUB_ACTIONS === "true" || process.env.COMPLIANCE_SCREENSHOTS
+    ? false : "needs hosted Chrome or Windows acceptance",
+  timeout: 180_000,
+}, async t => {
+  const { chromium } = await import("playwright");
+  const { execFileSync } = await import("node:child_process");
+  const { join } = await import("node:path");
+  const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: admin, encoding: "utf8" }).trim();
+  const origin = "https://uc18.invalid";
+  const viewport = { width: 1440, height: 900 };
+  const item = await approved();
+  await channel({ kind: "publication", material_id: item.view.id, channel: "website", placement_ref: "screen-18",
+    audience: "prospects", purpose: "advertisement", content });
+  await used(item, "screen-18", 850);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport, locale: "zh-TW", timezoneId: "Asia/Taipei" });
+  const writes = [], errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/*", async route => {
+    const request = route.request(), url = new URL(request.url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname.startsWith("/admin/")) {
+      const asset = url.pathname.slice("/admin/".length) || "index.html";
+      return route.fulfill({ path: fileURLToPath(new URL("dist/" + asset, admin)) });
+    }
+    const method = request.method(), path = url.pathname + url.search;
+    if (method !== "GET") writes.push(path);
+    const response = await ask({ method, path, headers: request.headers(), body: request.postData() ?? undefined });
+    // Lose the response after commit. The page must recover by lookup without issuing a second stop.
+    if (path.endsWith("/takedowns") && method === "POST") {
+      assert.equal(response.status, 200);
+      return route.abort("failed");
+    }
+    delete response.headers["content-length"];
+    return route.fulfill(response);
+  });
+  const workspace = page.locator(".compliance-workspace");
+  const button = name => workspace.getByRole("button", { name, exact: true });
+  const seen = text => workspace.getByText(text).first().waitFor();
+  async function open(actor) {
+    await page.goto(origin + "/admin/?as=" + actor + "#/compliance");
+    await workspace.getByRole("button", { name: new RegExp("^" + item.title + " ·") }).click();
+    await workspace.locator(usage + " h4").first().waitFor();
+  }
+  async function capture(label, target) {
+    await target.scrollIntoViewIfNeeded();
+    const sizes = await workspace.evaluate(node => [document.documentElement, node]
+      .map(element => [element.scrollWidth, element.clientWidth]));
+    t.diagnostic(JSON.stringify({ sha, label, viewport, sizes }));
+    for (const [width, available] of sizes) assert.ok(width <= available + 1, label);
+    if (process.env.COMPLIANCE_SCREENSHOTS) {
+      await page.screenshot({ path: join(process.env.COMPLIANCE_SCREENSHOTS, sha, label + ".png") });
+    }
+  }
+  await open("internal-auditor");
+  await seen("目前可用版 v1 · 有效期內");
+  for (const name of ["新增素材", "撤回核准版", "記錄 v1 合成使用", "提交覆核決定"]) {
+    assert.equal(await button(name).count(), 0, name);
+  }
+  assert.deepEqual(writes, []);
+  await capture("S18.1-auditor", workspace.locator("pre").first());
+  await send("compliance-supervisor", item.path + "/decisions", { ...exact(item.view.versions[0]), decision: "withdraw",
+    reason: "合成撤回", evidence_asset_id: await upload("compliance-supervisor", fresh("合成證據")) }, item.view.version);
+  await open("marketing");
+  const stop = button("發起止用：網站／screen-18");
+  await stop.locator("xpath=ancestor::form").locator('[name="reason"]').fill("合成停止曝光");
+  await stop.click();
+  await button("查詢原筆").waitFor();
+  await capture("S18.2-unknown", button("查詢原筆"));
+  await button("查詢原筆").click();
+  await seen("原命令已確認提交");
+  await seen("待撤回 0 · 結果未知 1 · 已確認停止 0");
+  assert.equal(writes.filter(path => path.endsWith("/takedowns")).length, 1);
+  assert.equal(writes.filter(path => path.endsWith("/command-receipts:lookup")).length, 1);
+  await capture("S18.2-recovered", button("查原撤回結果：網站／screen-18"));
+  await button("制度版本").click();
+  await seen("公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉");
+  assert.equal(await button("提交制度覆核").count(), 0);
+  await capture("S18.3-policy", workspace.getByText("制度版本與公司核定", { exact: true }));
+  assert.deepEqual(errors, []);
+});
