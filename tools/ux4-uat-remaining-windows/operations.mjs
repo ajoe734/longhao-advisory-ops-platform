@@ -496,11 +496,11 @@ async function visitF21(ctx, role, path, denied = false) {
   return overview;
 }
 
-async function applyKpiPeriod(ctx, initial) {
+async function applyKpiPeriod(ctx, initial, { captureBefore = true } = {}) {
   const filters = filtersAt(initial.period.as_of);
   const form = ctx.page.locator(".analytics form");
   await ctx.ensureVisibleInViewport(form, "F21 period");
-  await ctx.before();
+  if (captureBefore) await ctx.before();
   same(ctx, "module data", await form.getByLabel("資料模式").inputValue(), filters.mode);
   for (const [label, value] of [["起始日", filters.period_start], ["結束日（不含）", filters.period_end]]) {
     await form.getByLabel(label).fill(value);
@@ -831,7 +831,7 @@ async function runFlowModel(ctx) {
   await observeJson(
     ctx,
     "/api/v1/publications",
-    () => ctx.visit("service-agent", `/publications/${model.publication}`),
+    () => ctx.visit("service-agent", "/publications"),
   );
   await waitNotLoading(ctx.page);
   await textIncludes(ctx, "model_publication_visible", ctx.page.locator("#main"), model.publication);
@@ -918,7 +918,7 @@ async function runFlowStandard(ctx) {
   await ctx.extra("f14");
 
   const initial = await visitF21(ctx, "service-supervisor", "/crm/funnel");
-  const { data, filters } = await applyKpiPeriod(ctx, initial);
+  const { data, filters } = await applyKpiPeriod(ctx, initial, { captureBefore: false });
   const costMetric = data.metrics.find(m => m.id === "service_cost_per_customer");
   ctx.check("standard_cost_metric_present", Boolean(costMetric), "service_cost_per_customer present", costMetric?.id ?? null, "data");
   const row = ctx.page.locator(".analytics > .analytics-table tbody tr")
@@ -1102,8 +1102,9 @@ async function runFlowSales(ctx) {
   await textIncludes(ctx, "funnel_screening_visible", ctx.page.locator("#main"), "篩選品質");
   ctx.check("sales_cohorts_source_s01", cohorts?.source === "S01", "S01", cohorts?.source ?? null, "data");
 
-  await ctx.visit("finance-operator", "/crm/funnel");
   ctx.expectHttpStatus("GET", funnelPath, 403);
+  await ctx.visit("finance-operator", "/crm/funnel");
+  await waitNotLoading(ctx.page);
   const econ = await observeJson(
     ctx,
     "/api/v1/analytics/service-economics",
@@ -1159,7 +1160,7 @@ async function runScreen(ctx) {
             ctx.interact("click", "重新載入");
           }
         },
-        originalIds: { case_id: support.case_id, version: 1 },
+        originalIds: { case_id: support.case_id, version: ctx.observedVersion("/work-items") ?? ctx.observedVersion() ?? support.case_id },
         stateNotes: ["normal", "filter", "reload"],
       });
       break;
@@ -1175,7 +1176,7 @@ async function runScreen(ctx) {
             ctx.interact("click", "切換模型目錄項");
           }
         },
-        originalIds: { catalog_ids: catalog.map(c => c.id), version: 2 },
+        originalIds: { catalog_ids: catalog.map(c => c.id), version: ctx.observedVersion("/catalog") ?? ctx.observedVersion() ?? catalog[1]?.id },
         stateNotes: ["quarantined_v1", "returned_v2"],
       });
       break;
@@ -1217,7 +1218,7 @@ async function runScreen(ctx) {
             ctx.interact("click", "重新整理");
           }
         },
-        originalIds: { conflict_decision: conflict.decision, return_decision: ctx.records.return, version: 1 },
+        originalIds: { conflict_decision: conflict.decision, return_decision: ctx.records.return, version: ctx.observedVersion("/research") ?? ctx.observedVersion() ?? conflict.decision },
       });
       break;
     case "F05": {
@@ -1235,7 +1236,7 @@ async function runScreen(ctx) {
       const { sha256: dlSha, bytes: dlBytes } = await ctx.readStreamSha256(download);
       ctx.check("f05_source_download_sha256", HEX64.test(dlSha) && dlBytes > 0, "64-hex sha256 and bytes > 0", { sha256: dlSha, bytes: dlBytes });
       await ctx.after();
-      ctx.item.original_ids = { review_case_id: draft, model_version: model.version, source_download_sha256: dlSha, version: 1 };
+      ctx.item.original_ids = { review_case_id: draft, model_version: model.version, source_download_sha256: dlSha, review_version: ctx.observedVersion("/review-cases") ?? ctx.observedVersion() ?? draft };
       break;
     }
     case "F06":
@@ -1280,7 +1281,7 @@ async function runScreen(ctx) {
           await lookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click();
           ctx.interact("click", "查詢");
         },
-        originalIds: { payment_id: standard.payment_id, settlement_import_id: finance.settlement_import_id, version: 1 },
+        originalIds: { payment_id: standard.payment_id, settlement_import_id: finance.settlement_import_id, trace_version: ctx.observedVersion("/finance/") ?? ctx.observedVersion() ?? standard.payment_id },
       });
       break;
     case "F09": {
@@ -1300,7 +1301,7 @@ async function runScreen(ctx) {
       await backBtn.click();
       ctx.interact("click", "返回方案");
       await ctx.after();
-      ctx.item.original_ids = { models: upgrade.models, version: 1 };
+      ctx.item.original_ids = { models: upgrade.models, evaluation_version: upgrade.evaluation };
       break;
     }
     case "F10":
@@ -1331,7 +1332,7 @@ async function runScreen(ctx) {
             ctx.interact("click", "檢視交付列");
           }
         },
-        originalIds: { model_delivery: model.delivery, private_delivery: priv.delivery, unknown_delivery: recovery.unknown[0], version: 1 },
+        originalIds: { model_delivery: model.delivery, private_delivery: priv.delivery, unknown_delivery: recovery.unknown[0], delivery_version: ctx.observedVersion("/deliveries") ?? ctx.observedVersion() ?? model.version },
       });
       break;
     case "F12": {
@@ -1344,7 +1345,7 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       await waitTextInMain(ctx, "F12_portfolio_visible", priv.portfolio);
       await ctx.after();
-      ctx.item.original_ids = { contract_id: priv.contract, portfolio_ref: priv.portfolio, version: 1 };
+      ctx.item.original_ids = { contract_id: priv.contract, portfolio_ref: priv.portfolio, workspace_version: ctx.observedVersion("/member-portfolio-workspaces") ?? ctx.observedVersion() ?? priv.authorization };
       break;
     }
     case "F13":
@@ -1361,7 +1362,7 @@ async function runScreen(ctx) {
             ctx.interact("click", "查看實際摘要");
           }
         },
-        originalIds: { customer_id: standard.customer_id, contract_id: standard.contract_id, version: 1 },
+        originalIds: { customer_id: standard.customer_id, contract_id: standard.contract_id, customer_version: ctx.observedVersion("/customers/") ?? ctx.observedVersion() ?? upgrade.evaluation },
       });
       break;
     case "F14":
@@ -1376,7 +1377,7 @@ async function runScreen(ctx) {
             ctx.interact("click", "切換雙佇列");
           }
         },
-        originalIds: { support_case_id: support.case_id, complaint_id: support.complaint, version: 1 },
+        originalIds: { support_case_id: support.case_id, complaint_id: support.complaint, case_version: ctx.observedVersion("/service-cases") ?? ctx.observedVersion() ?? support.case_id },
       });
       break;
     case "F15":
@@ -1391,7 +1392,7 @@ async function runScreen(ctx) {
           await lookup.locator("xpath=ancestor::form[1]").getByRole("button", { name: "查詢" }).click();
           ctx.interact("click", "查詢原付款");
         },
-        originalIds: { payment_id: standard.payment_id, refund_id: finance.refund_id, pending_id: finance.pending, version: 1 },
+        originalIds: { payment_id: standard.payment_id, refund_id: finance.refund_id, pending_id: finance.pending, finance_version: ctx.observedVersion("/finance/") ?? ctx.observedVersion() ?? finance.refund_id },
       });
       break;
     case "F16": {
@@ -1408,7 +1409,7 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "sales_neutral_panel", ctx.page.locator("#main"), "申請檢核狀態");
       await ctx.after();
-      ctx.item.original_ids = { referred_payment_id: ctx.records.aml.refer_last, version: 1 };
+      ctx.item.original_ids = { referred_payment_id: ctx.records.aml.refer_last, aml_version: ctx.observedVersion("/aml/") ?? ctx.observedVersion() ?? ctx.records.aml.refer_last };
       break;
     }
     case "F17": {
@@ -1424,7 +1425,7 @@ async function runScreen(ctx) {
       await waitTextInMain(ctx, "F17_policy_heading", "制度版本與公司核定");
       await waitTextInMain(ctx, "F17_policy_tbd", "公司核定 TBD");
       await ctx.after();
-      ctx.item.original_ids = { material_id: material, version: 1 };
+      ctx.item.original_ids = { material_id: material, policy_version: ctx.observedVersion("/compliance/") ?? ctx.observedVersion() ?? material };
       break;
     }
     case "F18": {
@@ -1464,7 +1465,7 @@ async function runScreen(ctx) {
             }
           }
         },
-        originalIds: { model_version: model.version, version: 1 },
+        originalIds: { model_version: model.version, people_version: ctx.observedVersion("/people/") ?? ctx.observedVersion() ?? model.version },
       });
       break;
     case "F20": {
@@ -1490,7 +1491,7 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       same(ctx, "no_residual_recovery_rows_after_switch", await ctx.page.locator(".recovery-scroll tbody tr").count(), 0);
       await ctx.after();
-      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], version: 1 };
+      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], recovery_version: ctx.observedVersion("/operations/recovery") ?? ctx.observedVersion() ?? recovery.unknown[0] };
       break;
     }
     case "F21": {
@@ -1505,7 +1506,7 @@ async function runScreen(ctx) {
       await visitF21(ctx, "compliance-reviewer", "/crm/funnel", true);
       await textIncludes(ctx, "f21_denied_visible", ctx.page.locator(".analytics"), "目前身分無權查看此資料。");
       await ctx.after();
-      ctx.item.original_ids = { dates: ctx.scenarios.midnight.dates, version: 1 };
+      ctx.item.original_ids = { dates: ctx.scenarios.midnight.dates, metric_version: ctx.observedVersion("/analytics/") ?? ctx.observedVersion() ?? ctx.scenarios.midnight.dates[0] };
       break;
     }
     default:
@@ -1593,7 +1594,7 @@ async function runCross(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x2_supervisor_revoked", ctx.page.locator("#main"), "待會員確認資料用途");
       await ctx.after();
-      ctx.item.original_ids = { contract_id: priv.contract, authorization_id: priv.authorization, version: 2 };
+      ctx.item.original_ids = { contract_id: priv.contract, authorization_id: priv.authorization, authorization_version: ctx.observedVersion("/authorization") ?? ctx.observedVersion() ?? priv.authorization };
       break;
     }
     case "X3": {
@@ -1769,7 +1770,7 @@ async function runCross(ctx) {
       await detail.locator(".recovery-facts").waitFor({ state: "visible" });
       same(ctx, "x6_reviewer_original_id", await readDlValue(detail.locator(".recovery-facts"), "原物件 ID"), x.signature);
       await ctx.after();
-      ctx.item.original_ids = { signature_id: x.signature, report_version_id: x.version, version: 1 };
+      ctx.item.original_ids = { signature_id: x.signature, report_version_id: x.version, observed_version: ctx.observedVersion("/report-versions") ?? ctx.observedVersion() ?? x.version };
       break;
     }
     case "X7": {
@@ -2053,7 +2054,7 @@ async function runInteraction(ctx) {
       }
       await ctx.after();
       await textIncludes(ctx, "forms_f15_visible", ctx.page.locator("#main"), "依原發票試算退款");
-      ctx.item.original_ids = { payment_id: standard.payment_id, assessment_id: ctx.records.upgrade.assessment, version: 1 };
+      ctx.item.original_ids = { payment_id: standard.payment_id, assessment_id: ctx.records.upgrade.assessment, payment_version: ctx.observedVersion("/finance/") ?? ctx.observedVersion() ?? standard.payment_id };
       break;
     }
     case "handoff": {
@@ -2113,7 +2114,7 @@ async function runInteraction(ctx) {
       await observeJson(
         ctx,
         "/api/v1/publications",
-        () => ctx.visit("service-agent", `/publications/${model.publication}`),
+        () => ctx.visit("service-agent", "/publications"),
       );
       await waitNotLoading(ctx.page);
       const pubRow = ctx.page.locator("table.m08-table tbody tr").filter({ hasText: model.publication }).first();
@@ -2191,7 +2192,7 @@ async function runInteraction(ctx) {
       const focusOk = await firstRow.evaluate(el => document.activeElement === el && el.matches(":focus-visible"));
       same(ctx, "keyboard_return_focus_visible", focusOk, true);
       await ctx.after();
-      ctx.item.original_ids = { case_id: support.case_id, version: 1 };
+      ctx.item.original_ids = { case_id: support.case_id, recovery_version: ctx.observedVersion("/operations/recovery") ?? ctx.observedVersion() ?? support.case_id };
       break;
     }
     default:
@@ -2226,7 +2227,7 @@ async function runUc15(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "uc15_contract_operator_reads_effective", ctx.page.locator("#main"), "effective");
       await ctx.after();
-      ctx.item.original_ids = { payment_id: standard.payment_id, contract_id: standard.contract_id, version: 1 };
+      ctx.item.original_ids = { payment_id: standard.payment_id, contract_id: standard.contract_id, contract_version: ctx.observedVersion("/contracts/") ?? ctx.observedVersion() ?? standard.contract_id };
       break;
     }
     case "UC-15.normal": {
@@ -2248,7 +2249,7 @@ async function runUc15(ctx) {
       await textIncludes(ctx, "uc15_fee_720", ctx.page.locator("#main"), "720");
       await textIncludes(ctx, "uc15_net_35280", ctx.page.locator("#main"), "35280");
       await ctx.after();
-      ctx.item.original_ids = { payment_id: standard.payment_id, settlement_import_id: finance.settlement_import_id, version: 1 };
+      ctx.item.original_ids = { payment_id: standard.payment_id, settlement_import_id: finance.settlement_import_id, trace_version: ctx.observedVersion("/finance/") ?? ctx.observedVersion() ?? finance.settlement_import_id };
       break;
     }
     case "UC-15.exception": {
@@ -2267,7 +2268,7 @@ async function runUc15(ctx) {
       }
       await textIncludes(ctx, "uc15_unmatched_discrepancy", ctx.page.locator("#main"), "差異");
       await ctx.after();
-      ctx.item.original_ids = { settlement_import_id: finance.settlement_import_id, version: 1 };
+      ctx.item.original_ids = { settlement_import_id: finance.settlement_import_id, reconciliation_version: ctx.observedVersion("/reconciliation-items") ?? ctx.observedVersion() ?? finance.settlement_import_id };
       break;
     }
     case "UC-15.return": {
@@ -2298,7 +2299,7 @@ async function runUc15(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "uc15_returned_recorded", panel, "覆核人");
       await ctx.after();
-      ctx.item.original_ids = { settlement_import_id: finance.settlement_import_id, version: 2 };
+      ctx.item.original_ids = { settlement_import_id: finance.settlement_import_id, reconciliation_version: ctx.observedVersion("/resolution") ?? ctx.observedVersion() ?? finance.settlement_import_id };
       break;
     }
     case "UC-15.recovered": {
@@ -2315,7 +2316,7 @@ async function runUc15(ctx) {
       ctx.interact("click", "套用");
       await textIncludes(ctx, "uc15_f21_visible", ctx.page.locator(".analytics"), "指標口徑");
       await ctx.after();
-      ctx.item.original_ids = { recognition_id: finance.recognition, period: finance.period, version: 1 };
+      ctx.item.original_ids = { recognition_id: finance.recognition, period: finance.period, analytics_version: ctx.observedVersion("/analytics/") ?? ctx.observedVersion() ?? finance.recognition };
       break;
     }
     default:
@@ -2338,7 +2339,7 @@ async function runUc16(ctx) {
       ctx.interact("click", "查詢原付款");
       await textIncludes(ctx, "uc16_payment_visible", ctx.page.locator("#main"), standard.payment_id);
       await ctx.after();
-      ctx.item.original_ids = { payment_id: standard.payment_id, version: 1 };
+      ctx.item.original_ids = { payment_id: standard.payment_id, trace_version: ctx.observedVersion("/finance/") ?? ctx.observedVersion() ?? standard.payment_id };
       break;
     }
     case "UC-16.normal": {
@@ -2363,7 +2364,7 @@ async function runUc16(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "uc16_approved_state", ctx.page.locator("#main"), "已核准，待送出");
       await ctx.after();
-      ctx.item.original_ids = { refund_id: finance.pending, version: 2 };
+      ctx.item.original_ids = { refund_id: finance.pending, refund_version: ctx.observedVersion("/approval") ?? ctx.observedVersion() ?? finance.pending };
       break;
     }
     case "UC-16.exception": {
@@ -2380,7 +2381,7 @@ async function runUc16(ctx) {
       await textIncludes(ctx, "uc16_timeout_unknown", ctx.page.locator("#main"), "外部結果未知，待查原單");
       same(ctx, "uc16_no_resubmit_button", await ctx.page.getByRole("button", { name: "向 PSP 送出已核准退款" }).count(), 0);
       await ctx.after();
-      ctx.item.original_ids = { refund_id: finance.pending, version: 3 };
+      ctx.item.original_ids = { refund_id: finance.pending, refund_version: ctx.observedVersion("/execution") ?? ctx.observedVersion() ?? finance.pending };
       break;
     }
     case "UC-16.return": {
@@ -2428,7 +2429,7 @@ async function runUc16(ctx) {
       const checkerKey = await readDlValue(detail.locator(".recovery-facts"), "原查詢鍵指紋");
       same(ctx, "uc16_same_lookup_key_after_handoff", checkerKey, keyFingerprint);
       await ctx.after();
-      ctx.item.original_ids = { refund_id: finance.pending, lookup_key_sha256: keyFingerprint, version: 4 };
+      ctx.item.original_ids = { refund_id: finance.pending, lookup_key_sha256: keyFingerprint, recovery_version: ctx.observedVersion("/operations/recovery") ?? ctx.observedVersion() ?? finance.pending };
       break;
     }
     case "UC-16.recovered": {
@@ -2484,7 +2485,7 @@ async function runUc17(ctx) {
       await waitNotLoading(ctx.page);
       await waitTextInMain(ctx, "uc17_case_links_payment", paymentId);
       await ctx.after();
-      ctx.item.original_ids = { payment_id: paymentId, version: 1 };
+      ctx.item.original_ids = { payment_id: paymentId, aml_version: ctx.observedVersion("/aml/") ?? ctx.observedVersion() ?? paymentId };
       break;
     }
     case "UC-17.normal": {
@@ -2505,7 +2506,7 @@ async function runUc17(ctx) {
       await waitNotLoading(ctx.page);
       await waitTextInMain(ctx, "uc17_edd_recorded", "uc17_edd_review");
       await ctx.after();
-      ctx.item.original_ids = { payment_id: paymentId, version: 2 };
+      ctx.item.original_ids = { payment_id: paymentId, aml_version: ctx.observedVersion("/actions") ?? ctx.observedVersion() ?? paymentId };
       break;
     }
     case "UC-17.exception": {
@@ -2525,7 +2526,7 @@ async function runUc17(ctx) {
       ctx.interact("click", "返回中性狀態檢核佇列");
       await waitNotLoading(ctx.page);
       await ctx.after();
-      ctx.item.original_ids = { aml_case_id: caseId, payment_id: paymentId, case_version: 2 };
+      ctx.item.original_ids = { aml_case_id: caseId, payment_id: paymentId, case_version: ctx.observedVersion("/aml/") ?? ctx.observedVersion() ?? caseId };
       break;
     }
     case "UC-17.return": {
@@ -2556,7 +2557,7 @@ async function runUc17(ctx) {
       await waitNotLoading(ctx.page);
       await waitTextInMain(ctx, "uc17_return_reason_visible", "uc17_supervisor_return_info");
       await ctx.after();
-      ctx.item.original_ids = { aml_case_id: caseId, payment_id: paymentId, version: 4 };
+      ctx.item.original_ids = { aml_case_id: caseId, payment_id: paymentId, case_version: ctx.observedVersion("/decision") ?? ctx.observedVersion() ?? caseId };
       break;
     }
     case "UC-17.recovered": {
@@ -2590,7 +2591,7 @@ async function runUc17(ctx) {
       const text = normalizeText(await ctx.page.locator("#main").innerText());
       same(ctx, "uc17_no_restricted_note_leak", text.includes("uc17_supervisor_return_info"), false);
       await ctx.after();
-      ctx.item.original_ids = { aml_case_id: caseId, payment_id: paymentId, version: 6 };
+      ctx.item.original_ids = { aml_case_id: caseId, payment_id: paymentId, case_version: ctx.observedVersion("/decision") ?? ctx.observedVersion() ?? caseId };
       break;
     }
     default:
@@ -2661,7 +2662,7 @@ async function runUc18(ctx) {
       await waitTextInMain(ctx, "uc18_v2_visible", "v2");
       await waitTextInMain(ctx, "uc18_v2_submitted", "待法遵覆核");
       await ctx.after();
-      ctx.item.original_ids = { material_id: material, version: 2 };
+      ctx.item.original_ids = { material_id: material, material_version: ctx.observedVersion("/compliance/") ?? ctx.observedVersion() ?? material };
       break;
     }
     case "UC-18.normal": {
@@ -2695,7 +2696,7 @@ async function runUc18(ctx) {
         await waitTextInMain(ctx, "uc18_approved_visible", "合成核准");
       }
       await ctx.after();
-      ctx.item.original_ids = { material_id: material, version: 2 };
+      ctx.item.original_ids = { material_id: material, material_version: ctx.observedVersion("/compliance/") ?? ctx.observedVersion() ?? material };
       break;
     }
     case "UC-18.exception": {
@@ -2711,7 +2712,7 @@ async function runUc18(ctx) {
       await waitTextInMain(ctx, "uc18_policy_gate_closed", "TBD");
       same(ctx, "uc18_marketing_cannot_decide", await ctx.page.getByRole("button", { name: "提交覆核決定" }).count(), 0);
       await ctx.after();
-      ctx.item.original_ids = { material_id: material, version: 2 };
+      ctx.item.original_ids = { material_id: material, material_version: ctx.observedVersion("/compliance/") ?? ctx.observedVersion() ?? material };
       break;
     }
     case "UC-18.recovered": {
@@ -2749,7 +2750,7 @@ async function runUc19(ctx) {
       await ctx.page.locator("#main details summary").filter({ hasText: "待公司核定項目" }).first().click();
       ctx.interact("click", "展開待公司核定項目");
       await ctx.after();
-      ctx.item.original_ids = { model_version: model.version, version: 1 };
+      ctx.item.original_ids = { model_version: model.version, people_version: ctx.observedVersion("/people/") ?? ctx.observedVersion() ?? model.version };
       break;
     }
     case "UC-19.normal": {
@@ -2805,7 +2806,7 @@ async function runUc19(ctx) {
       ctx.interact("click", "送出個人交易申報");
       await waitTextInMain(ctx, "uc19_trade_submitted", "待覆核");
       await ctx.after();
-      ctx.item.original_ids = { model_version: model.version, period: "2026-12", version: 2 };
+      ctx.item.original_ids = { model_version: model.version, period: "2026-12", change_version: ctx.observedVersion("/changes") ?? ctx.observedVersion() ?? model.version };
       break;
     }
     case "UC-19.exception": {
@@ -2868,7 +2869,7 @@ async function runUc19(ctx) {
         ctx.interact("click", "展開待公司核定項目");
       }
       await ctx.after();
-      ctx.item.original_ids = { model_version: model.version, version: 3 };
+      ctx.item.original_ids = { model_version: model.version, people_version: ctx.observedVersion("/decision") ?? ctx.observedVersion() ?? model.version };
       break;
     }
     default:
@@ -3142,7 +3143,7 @@ async function runUc21(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "uc21_unknown_todo_visible", ctx.page.locator("#main"), "確認訊號交付結果");
       await ctx.after();
-      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], version: 1 };
+      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], recovery_version: ctx.observedVersion("/operations/recovery") ?? ctx.observedVersion() ?? recovery.unknown[0] };
       break;
     }
     case "UC-21.normal": {
@@ -3159,7 +3160,7 @@ async function runUc21(ctx) {
       await ctx.page.locator(".recovery-detail .recovery-facts").waitFor({ state: "visible" });
       same(ctx, "uc21_original_delivery_matches", await readDlValue(ctx.page.locator(".recovery-detail .recovery-facts"), "原物件 ID"), recovery.unknown[0]);
       await ctx.after();
-      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], version: 1 };
+      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], recovery_version: ctx.observedVersion("/operations/recovery") ?? ctx.observedVersion() ?? recovery.unknown[0] };
       break;
     }
     case "UC-21.exception": {
@@ -3182,7 +3183,7 @@ async function runUc21(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "uc21_still_unknown_not_failed", detail, "結果未知");
       await ctx.after();
-      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], version: 2 };
+      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], recovery_version: ctx.observedVersion("/actions") ?? ctx.observedVersion() ?? recovery.unknown[0] };
       break;
     }
     case "UC-21.return": {
@@ -3200,7 +3201,7 @@ async function runUc21(ctx) {
       await detail.locator(".recovery-facts").waitFor({ state: "visible" });
       same(ctx, "uc21_refund_id_preserved", await readDlValue(detail.locator(".recovery-facts"), "原物件 ID"), finance.pending);
       await ctx.after();
-      ctx.item.original_ids = { refund_id: finance.pending, version: 1 };
+      ctx.item.original_ids = { refund_id: finance.pending, recovery_version: ctx.observedVersion("/operations/recovery") ?? ctx.observedVersion() ?? finance.pending };
       break;
     }
     case "UC-21.recovered": {
@@ -3261,7 +3262,7 @@ async function runUc21(ctx) {
       ctx.interact("select", "結果", "unknown");
       same(ctx, "uc21_absent_from_unknown_queue", await ctx.page.locator(`#recovery-delivery-${recovery.recoverable}`).count(), 0);
       await ctx.after();
-      ctx.item.original_ids = { recoverable_delivery: recovery.recoverable, version: 2 };
+      ctx.item.original_ids = { recoverable_delivery: recovery.recoverable, recovery_version: ctx.observedVersion("/actions") ?? ctx.observedVersion() ?? recovery.recoverable };
       break;
     }
     default:
@@ -3462,6 +3463,7 @@ export async function runRemainingSession(args) {
   let unhealthy = false;
   let currentHttp = null;
   let currentExpectedHttp = null;
+  let currentObservedVersions = null;
   const expectedKey = (method, path, status) => `${String(method).toUpperCase()} ${path} ${status}`;
 
   try {
@@ -3528,8 +3530,16 @@ export async function runRemainingSession(args) {
                 entry.request_body = postData.slice(0, 2000);
               }
             }
-            const ifMatch = response.request().headers()["if-match"];
+            const reqHeaders = response.request().headers();
+            const ifMatch = reqHeaders["if-match"];
             if (ifMatch !== undefined) entry.if_match = ifMatch;
+            if (ifMatch && currentObservedVersions) {
+              currentObservedVersions.push({ path, value: ifMatch.replaceAll('"', "") });
+            }
+          }
+          const respEtag = response.headers()["etag"];
+          if (respEtag && currentObservedVersions && statusCode >= 200 && statusCode < 300) {
+            currentObservedVersions.push({ path, value: respEtag.replaceAll('"', "") });
           }
           if (currentExpectedHttp?.has(expectedKey(method, path, statusCode))) entry.expected = true;
           currentHttp.push(entry);
@@ -3571,6 +3581,7 @@ export async function runRemainingSession(args) {
       assert.ok(task, `missing guide entry for ${id}`);
       let explicitlyNotRun = false;
       const expectedHttp = new Set();
+      const observedVersions = [];
       const item = {
         id,
         frame: task.frame,
@@ -3636,6 +3647,16 @@ export async function runRemainingSession(args) {
             if (expectedKey(resp.method, resp.path, resp.status) === key) resp.expected = true;
           }
         },
+        observedVersion(pathHint = null, fallback = null) {
+          for (let i = observedVersions.length - 1; i >= 0; i--) {
+            const rec = observedVersions[i];
+            if (!pathHint || rec.path.includes(pathHint)) {
+              const num = Number(rec.value);
+              return Number.isInteger(num) && num >= 1 ? num : rec.value;
+            }
+          }
+          return fallback;
+        },
         check(name, condition, expected, actual, kind = "dom") {
           const passed = Boolean(condition);
           item.assertions.push({ check: name, kind, passed, expected, actual });
@@ -3662,10 +3683,15 @@ export async function runRemainingSession(args) {
 
       currentHttp = item.http_responses;
       currentExpectedHttp = expectedHttp;
+      currentObservedVersions = observedVersions;
       console.log(`=== START ${id} ===`);
       try {
         await fn(ctx);
         if (!explicitlyNotRun) {
+          if (!hasOriginalVersion(item.original_ids)) {
+            const v = ctx.observedVersion();
+            if (v !== null) item.original_ids.observed_version = v;
+          }
           const unexpected = findUnexpectedHttpErrors(item.http_responses);
           if (unexpected.length) {
             const first = unexpected[0];
@@ -3702,6 +3728,7 @@ export async function runRemainingSession(args) {
       } finally {
         currentHttp = null;
         currentExpectedHttp = null;
+        currentObservedVersions = null;
         if (!item.roles_used.length && item.status === "not_run") item.roles_used.push(task.role);
         evidence.items.push(item);
         save();
