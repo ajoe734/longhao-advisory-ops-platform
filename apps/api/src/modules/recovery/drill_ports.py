@@ -47,6 +47,23 @@ class Report:
 
 
 @dataclass(frozen=True)
+class AttemptRecord:
+    """Persisted claim for one isolated drill attempt. report=None means outcome is unknown."""
+    tenant_id: UUID
+    drill_id: UUID
+    attempt: int
+    point_id: UUID
+    batch_sha256: str
+    started_at: datetime
+    synthetic: bool
+    report: Report | None = None
+
+    @property
+    def outcome_known(self) -> bool:
+        return self.report is not None
+
+
+@dataclass(frozen=True)
 class Targets:
     """Approved recovery targets. None from the port means OPS-01 has not approved any."""
     policy_version: str
@@ -58,6 +75,22 @@ class DrillAccess(Protocol):
     def allowed(self, actor: Principal, drill_id: UUID, action: str) -> bool:
         """Current duty for this drill and action."""
         ...
+
+
+class DrillAttemptStore(Protocol):
+    def claim_attempt(
+        self, tenant_id: UUID, drill_id: UUID, attempt: int, point: RecoveryPoint, started_at: datetime
+    ) -> bool:
+        """Atomically reserve an attempt before restoring. Returns True only for the first claim."""
+        ...
+
+    def save_report(self, report: Report) -> None:
+        """Persist the immutable original report for a claimed attempt."""
+        ...
+
+    def get_attempt(self, tenant_id: UUID, drill_id: UUID, attempt: int) -> AttemptRecord | None: ...
+
+    def get_report(self, tenant_id: UUID, drill_id: UUID, attempt: int) -> Report | None: ...
 
 
 class DrillSource(Protocol):

@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
 from uuid import UUID, uuid4
 
 from longhao_platform.bus import CommandBus, HandlerSpec
+from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
 from .cases import recorded, wire
@@ -191,20 +193,44 @@ class RecoveryDrills:
                 attempt["requested_by"], attempt["approval"]["actor_id"], attempt["run_by"]):
             raise PlatformError(403, "DRILL_INDEPENDENT_VERIFICATION_REQUIRED")
 
+    @contextmanager
+    def _scope(self, actor: Principal, command: Command | None = None):
+        scoper = getattr(self.bus.store, "scope", None)
+        if scoper is None:
+            yield
+        else:
+            with scoper(actor, command):
+                yield
+
+    def _has_prior_receipt(self, command: Command, actor: Principal) -> bool:
+        checker = getattr(self.bus.store, "has_receipt", None)
+        if checker is not None:
+            return checker(command, actor) is True
+        receipts = getattr(self.bus.store, "_receipts", None)
+        if receipts is None:
+            return False
+        key = (actor.tenant_id, actor.actor_id, command.name, command.idempotency_key)
+        return key in receipts
+
     def execute(self, command: Command, actor: Principal) -> CommandResult:
         command = replace(command, payload=dict(command.payload))
         action, uid = _action(command), command.aggregate_id
         try:
-            self._authorize(actor, uid, action)
-            row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
-            if action == "run" and row and row.version == command.expected_version and row.state["status"] == "approved":
-                # Restore outside the store's transaction. The handler reads the original report.
-                attempt = row.state["attempts"][-1]
-                self.source.run(actor.tenant_id, uid, attempt["attempt"], self._current(actor.tenant_id, attempt))
-            result = self.bus.execute(command, replace(actor, roles=actor.roles | {self._dispatch}))
-            if result.replayed:
+            with self._scope(actor, command):
                 self._authorize(actor, uid, action)
-            return result
+                row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+                if (action == "run" and command.expected_version >= 0
+                        and IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key)
+                        and not self._has_prior_receipt(command, actor)
+                        and row and row.version == command.expected_version
+                        and row.state["status"] == "approved"):
+                    # Restore outside the store's transaction. The handler reads the original report.
+                    attempt = row.state["attempts"][-1]
+                    self.source.run(actor.tenant_id, uid, attempt["attempt"], self._current(actor.tenant_id, attempt))
+                result = self.bus.execute(command, replace(actor, roles=actor.roles | {self._dispatch}))
+                if result.replayed:
+                    self._authorize(actor, uid, action)
+                return result
         except PlatformError as exc:
             if exc.status == 403:
                 self.bus.store.record_denial(command, actor, exc.code)
@@ -287,25 +313,27 @@ class RecoveryDrills:
                 "plan_change": change, "allowed_actions": self._allowed_actions(actor, uid, state, change)}
 
     def view(self, actor: Principal, uid: UUID) -> dict:
-        self._authorize(actor, uid, "view")
-        row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
-        if row is None:
-            raise PlatformError(404, "DRILL_NOT_FOUND")
-        value = self._view(actor, uid, row.version, row.state)
-        self._authorize(actor, uid, "view")
-        return value
+        with self._scope(actor):
+            self._authorize(actor, uid, "view")
+            row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+            if row is None:
+                raise PlatformError(404, "DRILL_NOT_FOUND")
+            value = self._view(actor, uid, row.version, row.state)
+            self._authorize(actor, uid, "view")
+            return value
 
     def list(self, actor: Principal, new_id: UUID) -> dict:
         """The approved inventory and every drill this person may read. new_id scopes a first request."""
-        self._authorize(actor, new_id, "view")
-        points = [_point(row) for row in self.source.points(actor.tenant_id) if row.tenant_id == actor.tenant_id]
-        items = []
-        for uid in recorded(self.bus.store, actor.tenant_id, AGGREGATE):
-            if self.access.allowed(actor, uid, "view") is not True:
-                continue
-            row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
-            items.append(self._view(actor, uid, row.version, row.state))
-        items.sort(key=lambda item: item["attempts"][-1]["requested_at"], reverse=True)
-        self._authorize(actor, new_id, "view")
-        return {"items": items, "points": points, "targets": self._targets(actor.tenant_id),
-                "allowed_actions": self._allowed_actions(actor, new_id, None)}
+        with self._scope(actor):
+            self._authorize(actor, new_id, "view")
+            points = [_point(row) for row in self.source.points(actor.tenant_id) if row.tenant_id == actor.tenant_id]
+            items = []
+            for uid in recorded(self.bus.store, actor.tenant_id, AGGREGATE):
+                if self.access.allowed(actor, uid, "view") is not True:
+                    continue
+                row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+                items.append(self._view(actor, uid, row.version, row.state))
+            items.sort(key=lambda item: item["attempts"][-1]["requested_at"], reverse=True)
+            self._authorize(actor, new_id, "view")
+            return {"items": items, "points": points, "targets": self._targets(actor.tenant_id),
+                    "allowed_actions": self._allowed_actions(actor, new_id, None)}
