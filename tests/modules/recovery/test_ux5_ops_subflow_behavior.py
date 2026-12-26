@@ -1544,14 +1544,21 @@ def test_authoritative_actor_disabled_and_departed_rejected_before_read_replay_a
         assert repo.get_attempt(TENANT, uid_pend, 1) is not None
 
 
+def _approve_security_drill(client, source):
+    point = source.points(TENANT)[1]
+    uid = uuid4()
+    request = _send(client, uid, HANDLER, "request", version=0, key="sec-req-0001", point_id=str(point.point_id))
+    assert request.status_code == 200
+    digest = client.get(f"{BASE}/{uid}", headers=auth(HANDLER)).json()["attempts"][0]["digest"]
+    approval = _send(client, uid, SUPERVISOR, "approve", version=1, key="sec-app-0001", attempt=1, digest=digest)
+    assert approval.status_code == 200
+    return uid, point
+
+
 def test_security_boundaries_plan_changes_and_fail_closed(drill_pg):
     _, app_dsn, wrong_dsn, admin, batch_dir = drill_pg
     with _mounted(app_dsn, batch_dir, seed=True) as (client, source, repo):
-        point = source.points(TENANT)[1]
-        uid = uuid4()
-        assert _send(client, uid, HANDLER, "request", version=0, key="sec-req-0001", point_id=str(point.point_id)).status_code == 200
-        digest = client.get(f"{BASE}/{uid}", headers=auth(HANDLER)).json()["attempts"][0]["digest"]
-        assert _send(client, uid, SUPERVISOR, "approve", version=1, key="sec-app-0001", attempt=1, digest=digest).status_code == 200
+        uid, point = _approve_security_drill(client, source)
 
         for who, expected in ((OUTSIDER, 403), (SUPERVISOR, 403)):
             assert _send(client, uid, who, "run", version=2, key="sec-deny-001").status_code == expected
@@ -1589,7 +1596,7 @@ def test_security_boundaries_plan_changes_and_fail_closed(drill_pg):
             res = bad_client.get(f"{BASE}/{uid}", headers=auth(HANDLER))
             assert (res.status_code, res.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")
 
-    # RLS drift on drill_batch or drill_attempt fails closed with 503.
+    # Losing FORCE RLS on any one drill table fails closed.
     for drifted_table in ("recovery.drill_batch", "recovery.drill_attempt", "recovery.drill_report"):
         admin.execute(f"ALTER TABLE {drifted_table} NO FORCE ROW LEVEL SECURITY")
         try:
@@ -1598,6 +1605,45 @@ def test_security_boundaries_plan_changes_and_fail_closed(drill_pg):
                 assert (res.status_code, res.json()["code"]) == (503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")
         finally:
             admin.execute(f"ALTER TABLE {drifted_table} FORCE ROW LEVEL SECURITY")
+
+
+@pytest.mark.parametrize("table", ["drill_batch", "drill_attempt", "drill_report"])
+@pytest.mark.parametrize("missing", ["USING", "WITH CHECK"], ids=["missing-using", "missing-with-check"])
+def test_security_boundaries_incomplete_policy_blocks_reads_and_run_until_repaired(drill_pg, table, missing):
+    _, app_dsn, _, admin, batch_dir = drill_pg
+    with _mounted(app_dsn, batch_dir, seed=True) as (client, source, repo):
+        uid, _ = _approve_security_drill(client, source)
+        before = _counts(admin)
+        assert before == (2, 2, 0, 0, 2, 2, 2)
+        target = sql.Identifier("recovery", table)
+        using = sql.SQL("USING (tenant_id = core.current_tenant_id())")
+        check = sql.SQL("WITH CHECK (tenant_id = core.current_tenant_id())")
+        # Keep FORCE RLS, role, command and the other two policies intact.
+        with admin.transaction():
+            admin.execute(sql.SQL("DROP POLICY tenant_isolation ON {}").format(target))
+            admin.execute(sql.SQL("CREATE POLICY tenant_isolation ON {} FOR ALL TO longhao_m14 {}").format(
+                target, check if missing == "USING" else using))
+        try:
+            responses = (
+                client.get(BASE, headers=auth(HANDLER)),
+                client.get(f"{BASE}/{uid}", headers=auth(HANDLER)),
+                _send(client, uid, HANDLER, "run", version=2, key="sec-run-0001"),
+            )
+            observed = [(r.status_code, r.json().get("code")) for r in responses]
+            after = _counts(admin)
+            assert observed == [(503, "GOVERNANCE_PERSISTENCE_UNAVAILABLE")] * 3, (observed, after)
+            assert after == before
+        finally:
+            admin.execute(sql.SQL("ALTER POLICY tenant_isolation ON {} {} {}").format(target, using, check))
+
+        assert repo.get_attempt(TENANT, uid, 1) is None
+        assert client.get(BASE, headers=auth(HANDLER)).status_code == 200
+        view = client.get(f"{BASE}/{uid}", headers=auth(HANDLER))
+        assert (view.status_code, view.json()["status"], view.json()["version"]) == (200, "approved", 2)
+        run = _send(client, uid, HANDLER, "run", version=2, key="sec-run-0001")
+        assert (run.status_code, run.json()["status"], run.json()["version"]) == (200, "verifying", 3)
+        assert run.headers["idempotency-replayed"] == "false"
+        assert _counts(admin) == (3, 2, 1, 1, 3, 3, 3)
 
 
 def test_concurrent_competing_run_commands(drill_pg):
