@@ -4,7 +4,7 @@
 
 ## PR #621 接回與同版核對
 
-本次從 `codex/ux5-compliance@1c6d6dd108a4f231fa711a631e2ee28bd841762f` 接回，正常合併 `origin/dev@e72cfeef5146d271e76280a784ae54355ba84c32`，得到 `f7d45923f5fb141d0c27dd5190051474a99ecb93`。保留 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f`、DEV-18 `0356efff65ef856c48b0dc6a0b28b4a63ef3ad59`、`79d7af719cc63fdcdc83ea1f9daa879b852dd41e` 及本目錄十八份歷次交付。下方歷史結果仍屬各自版本。產品與測試截至 `796f9e15cba4884cf6179be85ac894a21e273383`。最終候選、逐項驗證結果、實際 checkout 與獨審以 [#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 及原卡同一 generation 為準。
+本次從 `codex/ux5-compliance@1c6d6dd108a4f231fa711a631e2ee28bd841762f` 接回，正常合併 `origin/dev@e72cfeef5146d271e76280a784ae54355ba84c32`，得到 `f7d45923f5fb141d0c27dd5190051474a99ecb93`。保留 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f`、DEV-18 `0356efff65ef856c48b0dc6a0b28b4a63ef3ad59`、`79d7af719cc63fdcdc83ea1f9daa879b852dd41e` 及本目錄十八份歷次交付。下方歷史結果仍屬各自版本。後續修正和同步版本見檢查點表。最終候選、逐項驗證結果、實際 checkout 與獨審以 [#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 及原卡同一 generation 為準。
 
 ### 本次缺陷與回歸
 
@@ -16,6 +16,19 @@
 | G7、G8 有逐項評估卻省略來源 | `f7d45923` 只附一項影響且缺來源，POST 回 201，待補清單為空，退出 1 | `796f9e15` 的 `policy.missing_change_source`、`_propose`、`_policy_decide`、`_activate` 及 `Policies.assessment`。明示適用結論、逐項影響或生效時間須附來源。新送件缺來源回 422，舊待審件可退回、不可核准，補正重審留原收據。保留 UX4 原文件與文字評估。S 的 `structured_assessment…`、`named_impacts…`、`a_change_that_does_not_apply…` 3 過、退出 0 |
 | G3、G6 發布通路兼任費用及事故來源 | `f7d45923` 透過 Host 屬性配置獨立空投影，GET 卻讀入通路宣告的分攤及受理編號，退出 1。首次探測的場次早於核准，校正合成時間後才重現 | `a1bae633` 的 `PlatformRuntime.bootstrap(compliance_handoffs=…)` 與 `compliance.http.register` 只在組裝時選取來源。S 的 `activity_allocation…` 兩種合成來源 2 過、退出 0。錯置或讀取故障回 503，跨租戶 404，GET 無寫入，保留原成本、未結狀態和命令收據。正式來源缺口見[交接契約](../../../database/proposals/ux-v5/compliance/usage-review-http-contract.md) |
 | G1、G4、G5、G9、G11 及歷次退修 | 原始重現、改動及案例見下表與 [DEV-17](ux5-subflow-behavior.md)、[DEV-18](ux5-usage-policy-gap-fix.md) | 重跑同源績效、失去比對、無回執不能結案、多位置撤回、人工核驗錯置、舊契約過渡、歷史重複附件退回、同版事件與跨程序原鍵回查。新 CI 須另核 PG16 每檔 executed、skipped、failures、errors 及實際 checkout |
+
+### #621 檢查點及後續修正
+
+| 項目 | 版本與結果 | 範圍及限制 |
+| --- | --- | --- |
+| 正向草稿與缺期拒絕 | `d28e8536` 下方首組 30 過、41 未選，退出 0 | 含 UX4 合規、manual_scenarios 與期間負例。僅補合成起迄 |
+| 原鍵回執、權限、歷史附件及使用 | 啟動於 `a1bae633` 的本機篩選 119 過、6 略、31 未選，退出 0。期間分支另有提交，完整結果以下方代管紀錄為準 | 含原命令收據 20 例、HTTP 回查 8 例、身分投影 5 例及 DEV-18 9 例。六項跨連線檢查另查 PG16 |
+| 核准後回查使用權 | [`1d3bb9ec` UX5](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52001591418/job/160782874542) 3585 過、1 敗、0 略。唯一失敗為 `ux5-receipt-consumer.test.mjs` 的 `later lifecycle accepts approval with use granted by the authorized GET`。同版 1440×900 Chrome、缺期拒絕及人工核驗均過 | 合成 GET 切換核准狀態卻遺留空白期間。[`0c824047`](https://github.com/ajoe734/longhao-advisory-ops-platform/commit/0c824047bc582c3a91abfa51b2409549b2b3271a) 只補該回應的 `in_period`，保留原斷言及產品授權。正反例 2 過，本機 Node 246 過、0 敗、Chrome 1 略，均退出 0 |
+| 其餘離線測試 | `0c824047` 的 UX4 UAT 其餘 28 過、77 子例過，UX5 合規 42 過，平台組裝 11 過，各退出 0 | 逐項命令見下方，未在本機啟動服務 |
+| [PG16](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52001591418/job/160782874487) | 檢查點測試合併樹 `bfaf01b3badae888aad38cace8e8a53e09f56525` 1551 過，合規六檔 109 過，無失敗、錯誤或略過 | 不沿用於新候選或合併後驗收 |
+| [模組、QA、UX4](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52001591418/job/160782874189) | 同一測試合併樹，合規 157 過、0 略，QA 退出 0。UX4 UAT 42 過、77 子例過，包括原先初始化失敗的 manual_scenarios | 檢查點因前述 Node 正例整體失敗。新候選須重跑全部工作 |
+| 同步 #617 與 #629 | `7468eec21c154a0b2877fa508a6118f6e854d54f` 正常合入 `dev@11b71a98245df5eada29bdf0d4fb805ab79a22a2`。重新產生 `api/openapi.yaml`、`api/schema-index.json` 解決衝突，逐一核對 279 路徑與 596 schema 聯集，合規取自本分支，其餘取自 dev | 兩邊各加三項模組測試，Git 自動合併後宣告 230，實有 233。試合的文件檢查因此失敗。正式合併依不重複的測試 ID 重算 `module_case_count`，兩組案例均保留，QA 草稿仍只差一行 |
+| 合併後本機驗證 | `7468eec2` 的原回執 HTTP 與身分投影 13 過，建置通過，Node 246 過、0 敗、Chrome 1 略。原鍵正例與缺期拒絕均過 | 各退出 0。建置有套件大小警告，Python 有 TestClient 棄用警告。Chrome 及 PG16 以新候選代管工作為準 |
 
 ### 畫面欄位與操作核對
 
@@ -29,14 +42,21 @@
 
 ### 本次可重跑命令
 
-以乾淨候選及已安裝相依套件執行。前後比較使用相同入口。舊版探測於匯出樹只換測試，未重設工作分支。產生器可在候選匯出目錄執行，再逐檔比對 api、events、mocks、config 與 qa。合併樹重建一致，292 操作、570 schema、75 事件、535 正例、556 反例、14 份 SQL 語法及文件檢查退出 0。後續無 API、事件、RBAC 或 migration 差異。新宿主參數為選填，沿用既有回應欄位。
+以乾淨候選及已安裝相依套件執行。舊版探測在匯出樹只換測試，未重設工作分支。第二次合併 `7468eec2` 重建契約後無差異，306 操作、596 schema、75 事件、559 正例、576 反例、14 份 SQL 語法及 247 項驗收案例的文件檢查退出 0。相對接回的合規實作，宿主新增選填參數，沿用既有回應欄位，無新增 migration。與最新 dev 的差異共 55 檔，均在原卡授權內。
 
 ```bash
 export PYTHONPATH=.:apps/api/src:qa PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
 python3 -m pytest -q -rs -p no:cacheprovider --tb=short qa/test_ux_v4_compliance.py tests/e2e/ux4_uat/windows/test_manual_scenarios.py tests/modules/compliance/test_ux5_subflow_behavior.py -k 'test_manual_scenarios or test_ux_v4_compliance or ((undated_draft or approval_includes or an_expired_approval) and not postgres)'
 python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_subflow_behavior.py -k 'activity_allocation or structured_assessment or named_impacts or a_change_that_does_not_apply'
 python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance -k 'not postgres or test_ux5_postgres_recovery or test_ux5_compliance_migration'
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/e2e/ux4_uat --ignore=tests/e2e/ux4_uat/windows/test_manual_scenarios.py
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/e2e/ux5_uat/test_compliance.py
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short qa/test_platform_runtime.py
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_receipt_native_http.py tests/modules/compliance/test_ux5_principal_projection.py
+python3 api/build_contracts.py && git diff --exit-code --stat
+python3 scripts/validate_contracts.py && python3 scripts/validate_docs.py && python3 scripts/validate_sql.py
 npm run build --prefix apps/admin
+node --test --test-name-pattern="approval with use granted|缺核准期間" tests/modules/compliance/ux5-{command-recovery,receipt-consumer}.test.mjs
 node --test --test-name-pattern='缺核准期間' tests/modules/compliance/ux5-command-recovery.test.mjs
 node --test --test-name-pattern='S18.3' apps/admin/tests/compliance-usage.test.mjs
 node --test --test-concurrency=2 apps/admin/tests/compliance-usage.test.mjs tests/modules/compliance/ux5-*.test.mjs
@@ -198,7 +218,7 @@ PYTHONPATH=.:apps/api/src:qa PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_P
 | 項目 | 現況與需要的條件 |
 | --- | --- |
 | 1440×900 真實瀏覽器 | 本 VM 不啟動瀏覽器。U 最後一例使用建置後 App、Chrome、行程內 TestClient，核對內稽唯讀、止用回應遺失、原鍵恢復與制度權限。須在 hosted 或 Windows 驗收環境執行 |
-| 多連線 PostgreSQL | 本輪僅本機離線檢查，跨程序回執及交易競爭須由同版 hosted CI 驗證。舊版逾時與後來的 CI 斷言失敗分開記錄 |
+| 多連線 PostgreSQL | 本機限離線檢查，跨程序回執及交易競爭須由同版 hosted CI 驗證。檢查點數字見上表，新候選依 #621 實際測試合併樹與工作日誌判定 |
 | 轉 UC-21 事故及 UC-15 活動支出 | 已接獨立讀取入口，只有合成驗證，尚無正式來源。使用編號、租戶或來源碼不符會回 503，不能視為沒有支出 |
 | 真實通路與申報 | 只有合成通路。接真實來源前，須先把讀取移出交易，見[持久化契約](../../../database/proposals/ux-v5/compliance/persistence-contract.md#接線前須處理) |
 | v4 正向測資 | [單行補丁](../../../database/proposals/ux-v5/compliance/positive-fixtures.patch) 已套入共用草稿。初始化及期間負例需核對 #621 同版結果 |
@@ -215,7 +235,8 @@ PYTHONPATH=.:apps/api/src:qa PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_P
 | 期限與層級不冒充法定值 | S `an_expired_approval…`，U 第 1、5 例 | 通過 |
 | 每次使用有確切核准版本，異常可止用，同一適用版本 | S `a_n01…`、`b_n01…`、`c_n01…`、`withdrawing_lists…` | 通過 |
 | 負向權限、結果未知與恢復 | U 第 1、2、5 例，S `stale_versions…` | 通過 |
-| `operational_acceptance_sha`、`ux_v5_acceptance_report` | 合併後填寫 | 未到 |
+| `operational_acceptance_sha` | 以實際合併版重驗三畫面，取得具名核定及必要外部使用證據後由原生入口登錄 | 未登錄 |
+| `ux_v5_acceptance_report` | 三畫面、負向權限、結果未知與恢復、對應分項原件與同版實測報告 | 未登錄 |
 
 ## 本輪重現命令與證據
 
