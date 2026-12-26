@@ -907,3 +907,43 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=sh
 | `c35529ef` 的 `npm run build --prefix apps/admin`、`node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 兩者退出 0。建置有 chunk 超過 500 kB 警告，Node 22.23.5 共 84 passed、0 failed、2 skipped。至 `85de3653` 管理端未修改。1440×900 與 1280×800 需要託管 Chrome，本 VM 沒有啟動瀏覽器或任何伺服器。 |
 | `dcb9eee2` 啟動 `python3 scripts/validate_contracts.py && python3 scripts/validate_sql.py && python3 scripts/check_contract_generator_parity.py` | 退出 0，271 個操作、500 個 schema、69 個事件、493 正例與 510 反例。14 檔 2819 條 SQL 僅檢查語法。沿用 `SubscriptionProgress` 的可空期間及原有狀態列舉。API、事件、RBAC 及 migration 未改，未執行 PostgreSQL、RLS 或外部供應商驗收。 |
 | `operational_acceptance_sha`、`ux_v5_acceptance_report` | 兩項待驗。§10.11 原檔失敗尚待修正，無新候選、同版獨審、CI、正式瀏覽器或合併結果。沿用 §8 差異表，待合併後重跑並記錄對應 SHA 及 PR 報告。 |
+
+## 11. #607 接手後的重驗
+
+[草稿 PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607) 沿用 §8 的 UX4 差異表、§9 的 R1–R3 與 §10 的四項退修。共同基準 `bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`，接手時本機與遠端同為 `0892253d27517d7b29e9ad24873db2107de074c2`，含 `85de365330ead60921febad8f9f31c695a198231`。原 worker 已結束，同卡只有本次 owner 租約。工作樹既有的 `apps/admin/node_modules` 是相依套件連結，未納入提交。以下版本為檢查點，未鎖定候選。
+
+### 11.1 七檔原命令與雙服務承接
+
+兩版均於根目錄執行 §10.6 完整命令，直接收集七個原檔。沒有替換測試模組或產品邏輯。§10.11 的記憶體探查不列入結果。
+
+| 觸發與入口 | 原始碼與核對 | 舊版 `0892253d` → `85b3f739ff066d379216e349a7769d372b3e6875` |
+| --- | --- | --- |
+| 分析 `expiry_history.exercise` | 原先只登記 ID。現在以 `z.CUSTOMER_ACTOR`、指定契約、`contract_termination` 與同次讀鐘的四項條件登錄摘要。M02 原 `terminate_contract` 仍檢查版本 2、操作鍵及歸屬。 | 14 failed → 14 passed。含 3 組到期快照和 11 組無法核實歷史的負向斷言。 |
+| 交付 `_terminate_contract` | GET 讀取本約客戶及 ETag，透過 `tests/modules/contracts_entitlements/termination.py` 建本人文件，原因 `customer_requested`，要求評估退款。 | 3 failed → 3 passed。停指定會員送件、保留更正歷史、拒絕終止後閱讀且員工可查紀錄。 |
+| 會員 `terminate` | 同一 `entry` 的本人與契約，沿用 `termination_request`，原因 `customer_request`，不要求評估退款。 | 1 failed → 1 passed。原同意不得重啟服務，新契約可重新開始。 |
+| §10.6 全部 | 三檔的終止呼叫均已核對。HTTP 仍由契約營運以原版本送件。無修改正式授權、版本、付款、退款、歷史或拒絕斷言。 | 退出 1，23 failed、216 deselected → 退出 1，18 passed、5 failed、216 deselected。 |
+| §10.11 其餘四檔 | 機會 F-E04 及歸屬 C-E03、F-E01 由 UX5-OPPORTUNITY 處理，匹配 C-N01 由 UX5-MATCH 處理，客服 D-E03 由 UX5-SERVICE 處理。 | 5 案仍在 HTTP 422 `termination_notice_mismatch`，未到後續斷言。保留 §10.11 的精確輸入、原款查詢與分工。待正式納入 dev 後同步並重跑 §10.6。 |
+
+- `0892253d` 執行 `PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail --tb=short tests/modules/ux5_subscription -k decision_sheet_agrees_with_acceptance_for_two_services`，退出 1，3 passed、3 failed、82 deselected。§8.4.4 的 `one_denied_then_the_other_reassessed`、`second_never_assessed`、`first_never_assessed` 仍回 `suitable`，實際已承接。MATCH 的 `b3df259b5aa38243c38183e1cd2d0c5c6c4c2018` 含逐服務判斷，但未進入本版或當時的 dev。保留三個 `needs_match`，正式整合後須重跑六例和改版前、遲到評估，再轉為一般測試。
+- `a03e6d6b3ff0ba328a2d23b4681ced42d1a3ae6b` 重跑 §10.9 的 F-E04 正式 HTTP 探查，退出 0。按已付期末登記時契約仍有效，前一微秒權益不變，到點 GET 回 revoked，tick 後終止日期為原期末。未發現自動續訂欄位或操作。此探查不取代機會原檔的失敗結果。
+
+### 11.2 S04.1 與 S04.3 退款證據
+
+§10.1 第 2 項重查時發現，S04.1 的 `EndedNotice` 曾把缺欄當作免評估，或直接顯示未附確認時點的成功狀態。S04.3 對任意非空編號都產生原退款連結。兩處現在共用 `features/subscriptions/refund.ts#refundDisplay` 及 `Progress["refund"]`，沿用 OpenAPI `SubscriptionProgress.refund` 的列舉、UUID 和 UTC 時間。只有明示 null 表示沒有案件。缺欄、確認缺時間、錯誤編號或失敗卻附成功時間均顯示無法確認，保留契約截止，待原筆查回後再顯示退款時間與連結。已移除舊的兩份判斷、重複型別及 M02 無呼叫端的 `newIdempotencyKey`。承接與契約變更仍經 `commandReservation.reserve` 及共用 `shell/runtime.idempotencyKey`。
+
+| 版本 | 根目錄命令 | 結果 |
+| --- | --- | --- |
+| `911a72878f2d87dab2d573676f563d26fb175ec7` 僅增測試 | `node --test --test-name-pattern="recover the original refund" apps/admin/tests/subscription-change.test.mjs` | 退出 1，4 failed。正式畫面分別誤報不需評估、已確認退回、可連至錯誤編號及退款失敗附確認日期。 |
+| `bed1cc7c3f0e5b766e220e756ecedef04b5b0f60` | `node --test --test-name-pattern="recover the original refund\|refund rejection\|stale progress\|termination refreshes\|paid case\|reload drops stale" apps/admin/tests/subscription-change.test.mjs` | 退出 0，9 passed。四案均在兩個畫面用原案 GET 恢復，12 月 21 日終止、22 日退回，無 POST。 |
+| `85b3f739`、`a03e6d6b`、`bed1cc7c` | `npm run build --prefix apps/admin`，再執行 `node --test --test-concurrency=1 apps/admin/tests/subscription-*.test.mjs tests/modules/contracts_entitlements/*.test.mjs` | 各退出 0，依序 84、84、88 passed，各 2 skipped，皆為兩個 Chrome 尺寸。建置有 chunk 超過 500 kB 警告。 |
+
+`a03e6d6b` 的 `subscription-layout.test.mjs` 在原有鍵盤、草稿、回覆遺失、重載防重與並行契約案例上增加兩項檢查。契約營運開 S04.2 時只能看到「待授權承接人處理」，沒有決定控制項。S04.3 權益來源回 503 時不得顯示兩個空清單，重查後恢復本契約及指定的另一份契約，無寫入。瀏覽器載入建置後的 App，攔截網路回應使用合成資料。
+
+### 11.3 初次 hosted 與靜態檢查
+
+[Run 51937335603](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937335603) 的 head 為 `a03e6d6b3ff0ba328a2d23b4681ced42d1a3ae6b`。五個工作成功、一個失敗。三個 refund／diagnostics 瀏覽器工作不計入申辦驗收。
+
+- [ux5-uat](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937335603/job/160579780921) 的 expected 及 checkout 均為上述 head。[TAP 證據](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937335603/artifacts/17908895602) 第 217、218 案實際使用 Chrome，1440×900、1280×800 均通過。各十個畫面時點的頁寬等於視窗寬度。全工作 Node 3556 passed、0 failed、0 skipped。這一版尚未包含 §11.2 的退款缺欄修復。
+- [PG16](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937335603/job/160579780934) 與[契約及文件](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937335603/job/160579780933) checkout 為 PR 測試合併 `06737c6fd04cebf352000743453213f04efb8938`，base `bbf3943ec4b0f4f7c337aa195a81c73bf6b945a2`。PG16 通過 56 檔 1524 案，含 M01 組合 11 及 repository 21。契約及文件工作在 `tests/test_run_module_tests.py:121` 找不到 `('end', 'unknown')`，退出 1，13 passed、1 failed，未進入模組測試。本機 `bed1cc7c` 執行 `python3 -m pytest -q tests/test_run_module_tests.py` 退出 0，14 passed。未修改排程器或 CI。
+- `a03e6d6b` 乾淨副本分別執行 `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py`、`python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_contract_generator_parity.py`，各退出 0。237 項驗收定義，公開檢查 2437 檔，271 操作、500 schemas、69 事件、493 正例、510 反例，SQL 14 檔 2819 條語法通過。無 API、事件、權限或 migration 變更。
+- `PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage` 退出 0，1 passed、48 deselected。該檢查及 PG16 工作只覆蓋登錄模組，未執行 `tests/diagnostics/test_ux5_subscription_persistence.py`。已在本卡請 Supervisor 與 CI steward 協調受控入口。申辦與開通同步仍由記憶體服務提供，SQL 提案不等同正式儲存接線。
