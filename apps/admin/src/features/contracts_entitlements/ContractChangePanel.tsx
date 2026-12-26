@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { taipeiTime } from "../../shell/runtime";
-import type { Contract, Entitlement } from "./types";
+import type { Contract, Entitlement, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 export interface RefundTimeline { state: string; id: string | null; confirmed_at: string | null }
@@ -18,10 +18,11 @@ export function periodDifference(currentEnd: string, requestedStart: string): nu
   return (Date.parse(requestedStart) - Date.parse(currentEnd)) / 86_400_000;
 }
 
-export function ContractChangePanel({ contract, entitlements, refund, loadingRefund, onReloadRefund, busy, error, onRenew, onTerminate }: {
+export function ContractChangePanel({ contract, entitlements, onReloadEntitlements, refund, loadingRefund, onReloadRefund, busy, error, onRenew, onTerminate }: {
   contract: Contract;
   /** Every contract of the customer, so the services that stay are visible next to the one that changes. */
-  entitlements: Entitlement[];
+  entitlements: ViewState<Entitlement[]>;
+  onReloadEntitlements: () => void;
   refund: RefundTimeline | null | undefined;
   loadingRefund: boolean;
   onReloadRefund: () => void;
@@ -51,8 +52,6 @@ export function ContractChangePanel({ contract, entitlements, refund, loadingRef
   const [end, setEnd] = useState("");
   const [reason, setReason] = useState("");
   const [evidence, setEvidence] = useState("");
-  const own = entitlements.filter(row => row.contract_id === contract.id);
-  const others = entitlements.filter(row => row.contract_id !== contract.id && ["active", "eligible"].includes(row.state));
   const waiting = services.filter(row => Date.parse(row.service_period_start) > Date.now() && ["locked", "eligible"].includes(row.status));
   const difference = start && current ? periodDifference(current.service_period_end, start) : 0;
   const priceChanged = amount.trim() !== price;
@@ -72,13 +71,7 @@ export function ContractChangePanel({ contract, entitlements, refund, loadingRef
     {scheduled && <p role="status">已登記終止，服務至 {taipeiTime(contract.termination_effective_at ?? null)}。退款另行追蹤，不改變終止日期。</p>}
     {contract.state !== "terminated" && waiting.map(row => <p role="status" key={row.contract_service_id}>
       續約尚未開始：{row.service_code} 於 {taipeiTime(row.service_period_start)} 起，原期間照原日期結束。</p>)}
-    <h3>本契約受影響的權益</h3>
-    {own.length ? <ul>{own.map(row => <li key={row.id}>{row.service_code}・{entitlementLabels[row.state]}・{taipeiTime(row.valid_from)} 至 {taipeiTime(
-      scheduled && Date.parse(contract.termination_effective_at!) < Date.parse(row.valid_until) ? contract.termination_effective_at! : row.valid_until)}</li>)}</ul>
-      : <p>本契約目前沒有權益紀錄。</p>}
-    <h3>變更後仍保留的其他契約權益</h3>
-    {others.length ? <ul>{others.map(row => <li key={row.id}>{row.service_code}・契約 {row.contract_id}・
-      {entitlementLabels[row.state]}・至 {taipeiTime(row.valid_until)}</li>)}</ul> : <p>此客戶沒有其他有效契約權益。</p>}
+    <EntitlementImpact contract={contract} state={entitlements} onReload={onReloadEntitlements} />
 
     <fieldset disabled={busy}>
       <legend>契約關係</legend>
@@ -121,4 +114,32 @@ export function ContractChangePanel({ contract, entitlements, refund, loadingRef
       <button type="submit" disabled={!canTerminate || busy || !requested || !end || !reason.trim() || !evidence.trim()}>登記終止生效</button>
     </form>}
   </section>;
+}
+
+function EntitlementImpact({ contract, state, onReload }: {
+  contract: Contract;
+  state: ViewState<Entitlement[]>;
+  onReload: () => void;
+}) {
+  if (state.kind === "loading") return <p role="status">權益載入中，目前無法確認本契約與其他契約的權益。</p>;
+  if (state.kind !== "ready" && state.kind !== "empty") {
+    const detail = state.kind === "denied" ? "無權限查看此客戶的權益。"
+      : state.kind === "error" ? `${state.problem.code}（${state.problem.correlation_id}）`
+      : state.kind === "processing" ? `處理中，收據 ${state.receiptId}` : state.message;
+    return <p role="alert">目前無法確認本契約與其他契約的權益。{detail}
+      <button type="button" onClick={onReload}>重新查詢權益</button></p>;
+  }
+  const entitlements = state.kind === "ready" ? state.value : [];
+  const cutoff = contract.state !== "terminated" && contract.termination_effective_at;
+  const own = entitlements.filter(row => row.contract_id === contract.id);
+  const others = entitlements.filter(row => row.contract_id !== contract.id && ["active", "eligible"].includes(row.state));
+  return <>
+    <h3>本契約受影響的權益</h3>
+    {own.length ? <ul>{own.map(row => <li key={row.id}>{row.service_code}・{entitlementLabels[row.state]}・{taipeiTime(row.valid_from)} 至 {taipeiTime(
+      cutoff && Date.parse(cutoff) < Date.parse(row.valid_until) ? cutoff : row.valid_until)}</li>)}</ul>
+      : <p>本契約目前沒有權益紀錄。</p>}
+    <h3>變更後仍保留的其他契約權益</h3>
+    {others.length ? <ul>{others.map(row => <li key={row.id}>{row.service_code}・契約 {row.contract_id}・
+      {entitlementLabels[row.state]}・至 {taipeiTime(row.valid_until)}</li>)}</ul> : <p>此客戶沒有其他有效契約權益。</p>}
+  </>;
 }

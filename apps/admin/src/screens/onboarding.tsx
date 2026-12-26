@@ -489,17 +489,30 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
     }).catch((failure) => m02Failed<Contract>(failure)),
     { kind: "loading" }, [session],
   );
-  const customerId = contract.kind === "ready" ? (contract.value as unknown as { customer_id: string }).customer_id : null;
+  const currentContract = contract.kind === "ready" ? contract.value : null;
   const [entitlements, reloadEntitlements] = useViewState<M02View<Entitlement[]>>(
-    () => customerId ? api.listCustomerEntitlements(customerId).then((page) => page.items.length
-      ? { kind: "ready" as const, value: page.items }
-      : { kind: "empty" as const, message: "此契約尚無服務權限。" }).catch((failure) => m02Failed<Entitlement[]>(failure))
-      : Promise.resolve({ kind: "loading" }),
-    { kind: "loading" }, [api, customerId],
+    async () => {
+      if (!currentContract) return { kind: "loading" };
+      try {
+        const rows: Entitlement[] = [];
+        const { customer_id, tenant_id } = currentContract;
+        let page = await api.listCustomerEntitlements(customer_id);
+        const asOf = page.as_of;
+        const cursors = new Set<string>();
+        for (;;) {
+          if (page.items.some(row => row.customer_id !== customer_id || row.tenant_id !== tenant_id)) return { kind: "denied" };
+          rows.push(...page.items);
+          if (!page.next_cursor) break;
+          if (cursors.has(page.next_cursor)) throw new Error("無法確認完整權益。");
+          cursors.add(page.next_cursor);
+          page = await api.listCustomerEntitlements(customer_id, { cursor: page.next_cursor, asOf });
+        }
+        return rows.length ? { kind: "ready", value: rows } : { kind: "empty", message: "此契約尚無服務權限。" };
+      } catch (failure) { return m02Failed<Entitlement[]>(failure); }
+    }, { kind: "loading" }, [api, currentContract],
   );
   // Each successful contract read starts a fresh lookup, even for the same
   // application. Never show the previous snapshot's refund during that lookup.
-  const currentContract = contract.kind === "ready" ? contract.value : null;
   const [refund, reloadRefund] = useViewState<{ source: Contract; value?: RefundTimeline | null } | null>(
     async () => {
       if (!currentContract?.application_id) return null;
@@ -606,7 +619,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       {hold?.kind === "changed" && <p role="alert">契約已修改，請重新載入並比較後再決定。</p>}
       {hold?.kind === "confirmed" && <p role="status">已收到操作回執，請重新載入新版契約。</p>}
       {contract.kind === "ready" ? <ContractChangePanel key={contract.value.version} contract={contract.value}
-        entitlements={entitlements.kind === "ready" ? entitlements.value : []}
+        entitlements={entitlements} onReloadEntitlements={reloadEntitlements}
         refund={freshRefund?.value} loadingRefund={!freshRefund && !!contract.value.application_id} onReloadRefund={reloadRefund}
         busy={!actor || !!hold} error={changeError} onRenew={change} onTerminate={change} />
         : <p role="status">{contract.kind === "loading" ? "契約載入中…" : "契約目前無法確認。"}</p>}

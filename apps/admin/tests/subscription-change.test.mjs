@@ -838,3 +838,36 @@ for (const reply of [() => problem(409, "idempotency_conflict"), () => Response.
     assert.ok(drawer(ui).includes(ui.posts[0].key));
   });
 }
+
+test("S04.3 the rights list only reports empty after an authorized empty response", async t => {
+  let finish, reads = 0;
+  const ui = openContract(t, { routes: {
+    ["GET /api/v1/customers/" + uuid(5) + "/entitlements"]: () => ++reads === 1
+      ? new Promise(resolve => { finish = resolve; }) : Response.json({ items: [], next_cursor: null, as_of: at }),
+  } });
+  await until(() => finish && drawer(ui).includes("權益載入中"), "loading");
+  assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
+  finish(problem(403, "forbidden"));
+  await ui.waitFor("無權限查看此客戶的權益");
+  assert.doesNotMatch(drawer(ui), /沒有權益紀錄|沒有其他有效契約權益/);
+  ui.button("重新查詢權益").click();
+  await until(() => /沒有權益紀錄.*沒有其他有效契約權益/.test(drawer(ui)), "confirmed empty");
+  assert.equal(reads, 2);
+});
+
+test("S04.3 a missing second rights page cannot erase the parallel contract", async t => {
+  let available = false;
+  const url = "GET /api/v1/customers/" + uuid(5) + "/entitlements";
+  const ui = openContract(t, { routes: {
+    [url]: () => Response.json({ items: [entitlement(uuid(31), contractId, "RESEARCH_ACCESS")], next_cursor: uuid(31), as_of: at }),
+    [url + "?cursor=" + uuid(31) + "&as_of=" + encodeURIComponent(at)]: () => available
+      ? Response.json({ items: [entitlement(uuid(32), uuid(40), "MODEL_SIGNAL")], next_cursor: null, as_of: at })
+      : problem(503, "second_page_unavailable"),
+  } });
+  await ui.waitFor("second_page_unavailable");
+  assert.doesNotMatch(drawer(ui), /沒有其他有效契約權益/);
+  available = true;
+  ui.button("重新查詢權益").click();
+  await until(() => /RESEARCH_ACCESS.*MODEL_SIGNAL/.test(drawer(ui)), "complete list");
+  assert.deepEqual(ui.posts, []);
+});
