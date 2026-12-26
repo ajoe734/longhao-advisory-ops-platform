@@ -401,6 +401,57 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
                          bundle_manifest_sha256=report.bundle_manifest_sha256)
 
 
+def recover_signed_publications(world: SyntheticWorld) -> int:
+    """Publish a signed package once whatever stopped it is repaired. The signature is never asked for again.
+
+    M08 keeps one publication per advice, so a package that already published is left alone. A revoked,
+    replaced, expired or ended package stays stopped.
+    """
+    from longhao_platform.types import utc_now
+    from modules.publication.domain import NotFoundError
+    from modules.research.signing import bundle_ready
+
+    binding, now = world.modules.get("M08"), utc_now()
+    if binding is None or "M07" not in world.modules or world.service("M08", "report_bundles") is None:
+        return 0
+
+    def signed(state: Any) -> list[tuple[Any, dict[str, Any]]]:
+        revoked = {row.signature_id for (tenant, _), row in state.revocations.items() if tenant == world.tenant_id}
+        verified = {row.aggregate_id: row.envelope() for (tenant, _), row in state.outbox.items()
+                    if tenant == world.tenant_id and row.event_type == "report.signature_verified"}
+        return [(row, verified[row.id]) for (tenant, _), row in state.versions.items()
+                if tenant == world.tenant_id and row.status == "signed" and row.id in verified
+                and row.signature_id not in revoked and row.valid_until > now
+                and (tenant, row.source_candidate_id) not in state.superseded_candidates]
+
+    def stopped(state: Any) -> list[tuple[Any, dict[str, Any]]]:
+        """Signature received, nothing published and nothing still working on it."""
+        rows = []
+        for version, envelope in versions:
+            mine = [row for key in version.recommendation_version_ids if (row := state.versions.get((world.tenant_id, key)))]
+            working = any(job.status in {"pending", "retry", "leased"} and job.payload.get("recommendation_version_id")
+                          in version.recommendation_version_ids for job in state.jobs.values())
+            if (mine and not working and (world.tenant_id, version.id) in state.verified_reports
+                    and all(row.valid_until > now and (world.tenant_id, row.id) not in state.publications_by_version for row in mine)):
+                rows.append((version, envelope))
+        return rows
+
+    versions = _read(world, "M07", signed) or []
+    repaired = 0
+    for version, envelope in _read(world, "M08", stopped) or []:
+        if not bundle_ready(world, version):
+            try:
+                project_signed_report_to_m08(world, envelope)
+            except NotFoundError:
+                continue
+        if bundle_ready(world, version):
+            binding.repository.atomic(lambda state: binding.services["service"].apply_report_signature_verified(
+                state, world.tenant_id, envelope["payload"], event_id=envelope["event_id"],
+                correlation_id=envelope["correlation_id"]))
+            repaired += 1
+    return repaired
+
+
 def _entitlement_status(world: SyntheticWorld, entitlement_id: str) -> Any:
     from modules.legendflow_delivery.ports import EntitlementStatus
 
@@ -591,6 +642,7 @@ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], .
 
 
 def install(world: SyntheticWorld) -> None:
+    world.add_worker("M08.signed_publication_recovery", lambda: recover_signed_publications(world))
     for event_type, projections in EARLY_PROJECTIONS.items():
         for projection in projections:
             world.on(event_type, projection, before_consumers=True)

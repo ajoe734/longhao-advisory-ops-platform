@@ -49,6 +49,7 @@ from .service import _WEBHOOK_NONCE_TTL_SECONDS
 # OpenAPI operation IDs M06 owns in the shared receipt ledger.
 _OPERATIONS = [
     "assign_review_case", "open_servant_conversation", "request_servant_revision", "receive_servant_revision",
+    "record_research_step", "continue_on_replacement",
 ]
 _NONCE_TTL = timedelta(seconds=_WEBHOOK_NONCE_TTL_SECONDS)
 

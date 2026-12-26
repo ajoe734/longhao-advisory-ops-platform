@@ -15,6 +15,7 @@ from modules.report_signature.domain import (
     utc_now,
 )
 from modules.report_signature.repository import InMemoryRepository, StoreState
+from modules.report_signature.signing import established
 
 
 def _bind_tenant(component: str, repository: Any, tenant_id: str | None) -> str | None:
@@ -255,6 +256,8 @@ class SignatureExpiryReconciler:
                 if (target_tenant is None or key[0] == target_tenant)
                 and request.status == "pending" and request.expires_at <= now
                 and request.manual_review_flagged_at is None
+                # A person already traced this one to a signed session. Only its evidence is awaited.
+                and not established(state, request)
             ][:limit]
             return candidates
 

@@ -7045,7 +7045,30 @@
       "comparison": null,
       "allowed_upload": false,
       "allowed_reviews": [],
-      "allowed_publication_scope": false
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
     }
   },
   "download_research_artifact": {
@@ -7083,7 +7106,379 @@
       "comparison": null,
       "allowed_upload": false,
       "allowed_reviews": [],
-      "allowed_publication_scope": false
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
+    }
+  },
+  "adopt_research_source": {
+    "module": "M07",
+    "request": {
+      "source_digest": "d79829b0afb833487ea52626e213634619a3da1a161cedcd8634bcff47c29d23",
+      "title": "synthetic_title",
+      "instrument": {
+        "market": "synthetic_market",
+        "instrument_code": "synthetic_instrument_code",
+        "instrument_type": "equity"
+      },
+      "signal_text": "synthetic_signal_text",
+      "risks": "synthetic_risks",
+      "audience": "synthetic_audience",
+      "source_confirmed": false,
+      "recommendation_confirmed": false,
+      "risks_confirmed": false,
+      "audience_confirmed": false
+    },
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": [],
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
+    }
+  },
+  "return_to_source_research_case": {
+    "module": "M07",
+    "request": {
+      "issues": [
+        {
+          "category": "source",
+          "description": "synthetic_description",
+          "responsible_role": "analyst"
+        }
+      ]
+    },
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": [],
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
+    }
+  },
+  "respond_issues_research_case": {
+    "module": "M07",
+    "request": {
+      "responses": [
+        {
+          "issue_id": "f5763606-4264-50f7-967a-17d591b24f2a",
+          "response": "synthetic_response"
+        }
+      ]
+    },
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": [],
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
+    }
+  },
+  "resolve_issues_research_case": {
+    "module": "M07",
+    "request": {
+      "issue_ids": [
+        "f7159dbe-71d6-5ecc-acfa-ba49af613c5b"
+      ],
+      "note": "synthetic_note"
+    },
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": [],
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
+    }
+  },
+  "confirm_takeover_research_case": {
+    "module": "M07",
+    "request": {
+      "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+      "note": "synthetic_note"
+    },
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": [],
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
+    }
+  },
+  "not_adopt_research_case": {
+    "module": "M07",
+    "request": {
+      "reason": "synthetic_reason"
+    },
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": [],
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
+    }
+  },
+  "continue_research_on_source": {
+    "module": "M07",
+    "request": {},
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "continued_from": "d14b6c77-25c2-5044-a9c1-9ea736ff14f0"
     }
   },
   "review_research_workbench_version": {
@@ -7119,7 +7514,30 @@
       "comparison": null,
       "allowed_upload": false,
       "allowed_reviews": [],
-      "allowed_publication_scope": false
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
     }
   },
   "set_research_publication_scope": {
@@ -7161,7 +7579,233 @@
       "comparison": null,
       "allowed_upload": false,
       "allowed_reviews": [],
-      "allowed_publication_scope": false
+      "allowed_publication_scope": false,
+      "stage": "original_available",
+      "allowed_actions": [],
+      "due_at": null,
+      "open_issues": [],
+      "resolved_issues": [],
+      "download_scope": [],
+      "source_changes": null,
+      "continued_from": null,
+      "takeover": {
+        "required": false,
+        "previous_author_id": null,
+        "confirmed_at": null
+      },
+      "eligibility": {
+        "checked": false,
+        "own_denial": null,
+        "assignee_state": "unassigned",
+        "awaiting_qualified_analyst": false,
+        "available_analysts": []
+      },
+      "review_requirement": null,
+      "signing": null,
+      "closure": null
+    }
+  },
+  "get_signing_package": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+      "version": 1,
+      "version_number": 1,
+      "report_id": "80bf47c7-aab1-5890-b4da-e5a014ec8652",
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "title": "synthetic_title",
+      "instrument_refs": [
+        {
+          "market": "synthetic_market",
+          "instrument_code": "synthetic_instrument_code",
+          "instrument_type": "equity"
+        }
+      ],
+      "state": "draft",
+      "report_text": null,
+      "decisions": [],
+      "attachments": [
+        {
+          "role": "internal_source",
+          "name": "synthetic_name",
+          "published": false,
+          "artifact": null
+        }
+      ],
+      "common_reading": null,
+      "reviews": [],
+      "missing_reviews": [],
+      "blockers": [],
+      "signing_method": {
+        "kind": "provider_session",
+        "synthetic": false,
+        "policy_status": "pending_approval"
+      }
+    }
+  },
+  "get_signing_outcome": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+      "version_number": 1,
+      "report_id": "80bf47c7-aab1-5890-b4da-e5a014ec8652",
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "title": "synthetic_title",
+      "state": "draft",
+      "report_content_sha256": "5aec1543ae4ba76f586fadc62f300b43244724d14b7b9ea9422c3c680ab88463",
+      "bundle_manifest_sha256": "0b3040ed4ba4f56820730e6e45293e70234638b027ee54046b519f34b777ad4a",
+      "checked_at": "2026-11-22T00:00:00Z",
+      "signature": {
+        "state": "not_requested",
+        "can_query": false,
+        "can_retry": false,
+        "revoked_at": null,
+        "evidence": null,
+        "attempts": []
+      },
+      "reading": {
+        "state": "not_ready",
+        "report_stored": false,
+        "published": false,
+        "readable": false,
+        "recipient_count": 0,
+        "stopped_count": 0,
+        "published_at": null,
+        "publication_ids": [],
+        "failure_code": null
+      },
+      "delivery": {
+        "waiting_count": 0,
+        "items": [
+          {
+            "recommendation_version_id": "66183f6a-4e53-55c8-921d-06c5428a54bf",
+            "publication_id": null,
+            "state": "waiting_basis",
+            "delivered": 0,
+            "unknown": 0,
+            "failed": 0,
+            "stopped": 0,
+            "waiting": 0
+          }
+        ]
+      },
+      "blocker": null,
+      "timeline": []
+    }
+  },
+  "list_signing_candidates": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": []
+    }
+  },
+  "query_original_signature": {
+    "module": "M07",
+    "request": {},
+    "response_status": 200,
+    "response": {
+      "signature_request_id": "2d0e1399-6a63-5950-ac11-360c4cbad1c9",
+      "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+      "result": "waiting",
+      "provider_state": "synthetic_provider_state",
+      "queried_at": "2026-11-22T00:00:00Z",
+      "queried_by": "c21684f2-5468-59bd-9a7d-6c991cc69393"
+    }
+  },
+  "request_signing_batch": {
+    "module": "M07",
+    "request": {
+      "items": [
+        {
+          "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+          "version": 1,
+          "report_content_sha256": "5aec1543ae4ba76f586fadc62f300b43244724d14b7b9ea9422c3c680ab88463",
+          "bundle_manifest_sha256": "0b3040ed4ba4f56820730e6e45293e70234638b027ee54046b519f34b777ad4a",
+          "required_review_ids": [
+            "855323b7-6206-5c42-81e8-b3e8580102bb"
+          ]
+        }
+      ],
+      "exclusions": [],
+      "credential_id": "2a0ba583-a64f-59ab-94db-4ad9884c0120",
+      "signing_intent_confirmed": true
+    },
+    "response_status": 202,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "signer_id": "43807882-9c6f-5f9f-9293-1c7d2d15172d",
+      "confirmed_at": "2026-11-22T00:00:00Z",
+      "exclusions": [],
+      "items": [
+        {
+          "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+          "version": 1,
+          "report_content_sha256": "5aec1543ae4ba76f586fadc62f300b43244724d14b7b9ea9422c3c680ab88463",
+          "bundle_manifest_sha256": "0b3040ed4ba4f56820730e6e45293e70234638b027ee54046b519f34b777ad4a",
+          "required_review_ids": [
+            "855323b7-6206-5c42-81e8-b3e8580102bb"
+          ],
+          "title": "synthetic_title",
+          "decision_scope": null,
+          "state": "not_sent"
+        }
+      ]
+    }
+  },
+  "find_signing_batch": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "signer_id": "43807882-9c6f-5f9f-9293-1c7d2d15172d",
+      "confirmed_at": "2026-11-22T00:00:00Z",
+      "exclusions": [],
+      "items": [
+        {
+          "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+          "version": 1,
+          "report_content_sha256": "5aec1543ae4ba76f586fadc62f300b43244724d14b7b9ea9422c3c680ab88463",
+          "bundle_manifest_sha256": "0b3040ed4ba4f56820730e6e45293e70234638b027ee54046b519f34b777ad4a",
+          "required_review_ids": [
+            "855323b7-6206-5c42-81e8-b3e8580102bb"
+          ],
+          "title": "synthetic_title",
+          "decision_scope": null,
+          "state": "not_sent"
+        }
+      ]
+    }
+  },
+  "get_signing_batch": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "signer_id": "43807882-9c6f-5f9f-9293-1c7d2d15172d",
+      "confirmed_at": "2026-11-22T00:00:00Z",
+      "exclusions": [],
+      "items": [
+        {
+          "report_version_id": "8eb7d765-911a-533b-90c2-30699c0188b8",
+          "version": 1,
+          "report_content_sha256": "5aec1543ae4ba76f586fadc62f300b43244724d14b7b9ea9422c3c680ab88463",
+          "bundle_manifest_sha256": "0b3040ed4ba4f56820730e6e45293e70234638b027ee54046b519f34b777ad4a",
+          "required_review_ids": [
+            "855323b7-6206-5c42-81e8-b3e8580102bb"
+          ],
+          "title": "synthetic_title",
+          "decision_scope": null,
+          "state": "not_sent"
+        }
+      ]
     }
   },
   "list_analytics_metrics": {

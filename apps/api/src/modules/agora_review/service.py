@@ -42,6 +42,15 @@ _REQUESTED_OUTPUTS = {"revised_report", "additional_evidence", "counter_analysis
 _PENDING_REVISION_STATUSES = {"requested", "accepted", "running", "failed"}
 _TERMINAL_REVISION_STATUSES = {"completed", "failed", "cancelled", "stale"}
 _TERMINAL_CASE_STATUSES = {"rejected", "closed", "ready_to_sign"}
+_CLOSED_CASE_STATUSES = {"rejected", "closed"}
+# Steps of the research page: who may take them and the case status they lead to.
+_RESEARCH_STEPS: dict[str, tuple[frozenset[str], str | None]] = {
+    "returned": (frozenset({"analyst"}), "changes_requested"),
+    "responded": (frozenset({"analyst"}), "reviewing"),
+    "issues_resolved": (frozenset({"analyst", "analyst_reviewer", "compliance_reviewer"}), None),
+    "taken_over": (frozenset({"analyst"}), None),
+    "not_adopted": (frozenset({"analyst", "research_supervisor"}), "rejected"),
+}
 _WEBHOOK_NONCE_TTL_SECONDS = 600
 
 
@@ -84,6 +93,7 @@ class AgoraReviewService:
         *,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
+        assignee_denial: Callable[[ReviewCase, str], str | None] | None = None,
     ) -> None:
         if environment == "production" and any(
             getattr(adapter, "is_fake", False) for adapter in (repository, servant, diff_port, webhook_secrets)
@@ -93,6 +103,8 @@ class AgoraReviewService:
         self.servant = servant
         self.diff_port = diff_port
         self.webhook_secrets = webhook_secrets
+        # Why this person cannot take this case now, e.g. a declared conflict of interest.
+        self.assignee_denial = assignee_denial
         self._clock = clock
 
     # ---- commands ---------------------------------------------------------
@@ -118,6 +130,13 @@ class AgoraReviewService:
             self._parse_time(body["effective_at"], "effective_at")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
+        if self.assignee_denial is not None:
+            # The answer comes from other modules, so it is read before this module's lock is taken.
+            target = self.repository.read(lambda state: state.cases.get((context.tenant_id, case_id)))
+            denial = self.assignee_denial(target, assignee_id) if target else None
+            if denial:
+                self._audit_failure(context, "assign_review_case", correlation_id, denial)
+                raise ConflictError("the selected person cannot take this case", code=denial, field_name="assignee_id")
 
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_case(state, context.tenant_id, case_id)
@@ -132,6 +151,98 @@ class AgoraReviewService:
             return self._case_outcome(state, case, context)
 
         return self._run_command(context, "assign_review_case", idempotency_key, {"review_case_id": case_id, **body}, correlation_id, mutate)
+
+    def record_research_step(
+        self,
+        context: ActorContext,
+        case_id: str,
+        step: str,
+        evidence_asset_id: str,
+        *,
+        expected_version: int | None,
+        idempotency_key: str,
+        correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Move the case for a step taken on the research page. The wording stays in the evidence asset."""
+        if step not in _RESEARCH_STEPS:
+            raise ValidationError("research step is not supported", field_name="step")
+        roles, status = _RESEARCH_STEPS[step]
+        self._authorize_staff(context, set(roles))
+        case_id = require_uuid(case_id, "review_case_id")
+        evidence_asset_id = require_uuid(evidence_asset_id, "evidence_asset_id")
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, context.tenant_id, case_id)
+            if context.roles.isdisjoint(set(roles) - {"analyst"}):
+                self._require_assignee(context, case)
+            self._cas(case.version, expected_version)
+            if case.status in _CLOSED_CASE_STATUSES:
+                raise ConflictError("review case is already resolved", code="case_terminal")
+            if case.stale and step != "not_adopted":
+                raise ConflictError("review case source version is stale", code="case_source_stale")
+            case.status = status or case.status
+            case.version += 1
+            case.updated_at = now
+            outcome = self._case_outcome(state, case, context)
+            outcome.audit_reason_code = step
+            return outcome
+
+        return self._run_command(
+            context, "record_research_step", idempotency_key,
+            {"review_case_id": case_id, "step": step, "evidence_asset_id": evidence_asset_id}, correlation_id, mutate,
+        )
+
+    def record_artifact_download(
+        self, context: ActorContext, case_id: str, asset_id: str, *, correlation_id: str | None = None,
+    ) -> None:
+        """Which version left the platform, for whom and when. Nothing about the tool it is edited in."""
+        self._authorize_staff(context, {"analyst", "analyst_reviewer", "compliance_reviewer", "research_supervisor"})
+        correlation_id = self._correlation(correlation_id)
+
+        def record(state: StoreState) -> None:
+            case = self._stored_case(state, context.tenant_id, case_id)
+            self._audit(state, context, "download_research_artifact", "research_artifact", asset_id, case.version,
+                        correlation_id, "succeeded")
+
+        self.repository.atomic(record)
+
+    def continue_on_replacement(
+        self, context: ActorContext, case_id: str, *, idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """The analyst of a case whose source was replaced takes the case opened for the new version.
+
+        The old case stays stale with its history. A case records one fixed candidate."""
+        self._authorize_staff(context, {"analyst"})
+        case_id = require_uuid(case_id, "review_case_id")
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, context.tenant_id, case_id)
+            self._require_assignee(context, case)
+            projection = state.candidates.get((context.tenant_id, case.candidate_id))
+            replacement = projection and state.candidates.get((context.tenant_id, projection.superseded_by))
+            successor = replacement and state.cases.get((context.tenant_id, replacement.review_case_id))
+            if case.status in _CLOSED_CASE_STATUSES:
+                raise ConflictError("review case is already resolved", code="case_terminal")
+            if not case.stale or not successor or successor.stale or successor.status in _CLOSED_CASE_STATUSES:
+                raise ConflictError("the replacement source is not ready for review", code="replacement_not_ready")
+            if successor.assignee_id not in {None, context.actor_id}:
+                raise ConflictError("the replacement is already with another analyst", code="replacement_assigned")
+            if successor.assignee_id is None:
+                successor.assignee_id = context.actor_id
+                successor.professional_reviewer_id = successor.professional_reviewer_id or case.professional_reviewer_id
+                if successor.status == "queued":
+                    successor.status = "assigned"
+                successor.version += 1
+                successor.updated_at = now
+            return self._case_outcome(state, successor, context)
+
+        return self._run_command(
+            context, "continue_on_replacement", idempotency_key, {"review_case_id": case_id}, correlation_id, mutate,
+        )
 
     def open_servant_conversation(
         self,

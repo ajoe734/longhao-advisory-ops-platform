@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from .domain import ActorContext, DomainError, ValidationError, new_id
 from .service import ReportSignatureService, ServiceResponse
+from .signing import SigningBatchChanged, SigningDesk
 from .telemetry import M07Telemetry
 
 
@@ -20,6 +21,7 @@ class ApiResponse:
 _IDEMPOTENT_OPERATIONS = {
     "create_report", "create_report_version", "record_report_review", "freeze_report_version",
     "request_analyst_signature", "receive_analyst_signature", "revoke_signature",
+    "query_original_signature", "request_signing_batch",
 }
 
 
@@ -28,6 +30,7 @@ class M07Controller:
 
     def __init__(self, service: ReportSignatureService, telemetry: M07Telemetry | None = None) -> None:
         self.service = service
+        self.desk = SigningDesk(service)
         self.telemetry = telemetry or M07Telemetry()
 
     def handle(
@@ -68,6 +71,8 @@ class M07Controller:
             field_errors = []
             if exc.field_name:
                 field_errors.append({"field": exc.field_name, "code": exc.code, "message": exc.detail})
+            if isinstance(exc, SigningBatchChanged):
+                field_errors = [{"field": item["report_version_id"], "code": item["code"], "message": exc.detail} for item in exc.items]
             problem = {
                 "type": f"https://problems.example.invalid/m07/{exc.code}",
                 "title": exc.code.replace("_", " ").title(),
@@ -124,6 +129,16 @@ class M07Controller:
             return self.service.preview_signing(context, path["report_version_id"], body, expected_version=version)
         if operation_id == "request_analyst_signature":
             return self.service.request_analyst_signature(context, path["report_version_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "query_original_signature":
+            return self.desk.query_original(context, path["report_version_id"], idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "list_signing_candidates":
+            return ServiceResponse({"items": self.desk.candidates(context, path["report_version_id"])})
+        if operation_id == "request_signing_batch":
+            return self.desk.request_batch(context, body, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "find_signing_batch":
+            return ServiceResponse(self.desk.batch_by_key(context, query.get("request_key")))
+        if operation_id == "get_signing_batch":
+            return ServiceResponse(self.desk.batch(context, path["signing_batch_id"]))
         if operation_id == "receive_analyst_signature":
             return self.service.receive_analyst_signature(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "revoke_signature":
@@ -158,6 +173,11 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/report-versions/{report_version_id}/reviews", "record_report_review"),
     ("POST", "/report-versions/{report_version_id}/freeze", "freeze_report_version"),
     ("POST", "/report-versions/{report_version_id}/signature", "request_analyst_signature"),
+    ("POST", "/report-versions/{report_version_id}/signature-query", "query_original_signature"),
+    ("GET", "/report-versions/{report_version_id}/signing-candidates", "list_signing_candidates"),
+    ("POST", "/signing-batches", "request_signing_batch"),
+    ("GET", "/signing-batches", "find_signing_batch"),
+    ("GET", "/signing-batches/{signing_batch_id}", "get_signing_batch"),
     ("POST", "/webhooks/analyst-signatures", "receive_analyst_signature"),
     ("POST", "/signatures/{signature_id}/revocation", "revoke_signature"),
 )

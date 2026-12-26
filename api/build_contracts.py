@@ -585,6 +585,13 @@ op('M03','get','/suitability-assessments/{assessment_id}','get_suitability_asses
 # GAP-M07-M08-VERSION-LINK
 add('ReportVersionPage',{'items':arr(ref('ReportVersion'),0,200),'next_cursor':nullable(U),'as_of':T,'total_estimate':nullable({'type':'integer','minimum':0})})
 S['ReportVersion']['properties']['recommendation_version_ids']=arr(U,1,50)
+add('ReportCommonReadingRequest',{'source_distribution_ref':{'type':'string','minLength':1,'maxLength':200}},
+    d='開放報告本文供有效會員共同閱讀的來源再散布授權編號。不改變建議的交付對象，會員專屬研究不適用。')
+add('ReportCommonReading',{'classification':{'type':'string','const':'common_research_body'},'audience':{'type':'string','const':'active_members'},
+    'source_distribution_ref':string(maxlen=200),'evidence_sha256':arr(SHA,1,100)})
+S['ReportVersion']['properties']['common_reading']=nullable(ref('ReportCommonReading'))
+S['ReportVersionCreate']['properties']['common_reading']=ref('ReportCommonReadingRequest')
+add('ResearchEmptyCommand',{})
 op('M07','get','/reports/{report_id}','get_report',None,'AdvisoryReport','取得正式投顧報告與目前狀態','analyst,analyst_reviewer,compliance_reviewer',
    codes=[400,401,403,404,422],
    description='僅回傳呼叫者租戶內的報告；platform_admin 不因平台角色取得此研究資料讀取權。')
@@ -1382,10 +1389,13 @@ add('ResearchArtifact',{'id':U,'filename':string(maxlen=120),'sha256':SHA,'media
     'size_bytes':{'type':'integer','minimum':0,'maximum':65536}})
 add('ResearchDecisionOrigin',{'id':U,'event_id':U,'event_sha256':SHA,'portfolio_kind':enum('model','member'),
     'portfolio_ref':string(maxlen=100),'instrument':obj({'market':string(maxlen=100),'instrument_code':string(maxlen=100)}),
-    'data_at':T,'decided_at':T,'conflict_pending':B,'linked_report_version_id':nullable(U)})
+    'data_at':T,'decided_at':T,'decision_type':nullable(string(maxlen=40)),'rationale':nullable(string(maxlen=4000)),
+    'conflict_pending':B,'linked_report_version_id':nullable(U)})
+RESEARCH_TOPICS = arr(enum('figure','direction','source','risk','conclusion'),0,5)
 add('ResearchDiffLine',{'before_line':nullable(POS),'after_line':nullable(POS),'before':nullable(string(maxlen=65536)),
-    'after':nullable(string(maxlen=65536)),'changed_numbers':B,'classification':enum('text','table')})
+    'after':nullable(string(maxlen=65536)),'changed_numbers':B,'classification':enum('text','table'),'topics':RESEARCH_TOPICS})
 add('ResearchComparison',{'before_sha256':SHA,'after_sha256':SHA,'change_count':{'type':'integer','minimum':0},
+    'signal':nullable(obj({'before':nullable(string(maxlen=12000)),'after':string(maxlen=12000),'changed':B,'topics':RESEARCH_TOPICS})),
     'truncated':B,'lines':arr(ref('ResearchDiffLine'),0,200)})
 RESEARCH_HISTORY = {**S['ReviewDecision']['properties'], 'disposition':nullable(RESEARCH_DISPOSITIONS),
                     'note':nullable(string(maxlen=200))}
@@ -1395,27 +1405,88 @@ add('ResearchWorkbenchVersion',{'id':U,'version':POS,'version_number':POS,'state
     'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'publication_scope_pending':B,
     'decision_scope':nullable(ref('DecisionSignatureScope')),'recommendation_version_ids':arr(U,1,50),
     'artifact':nullable(ref('ResearchArtifact')),'channel_texts':arr(ref('ChannelText'),1,8),
-    'reviews':{'type':'array','items':ref('ResearchReviewHistory')}})
+    'reviews':{'type':'array','items':ref('ResearchReviewHistory')},
+    'adoption':obj({'risks':RESEARCH_NONEMPTY,'audience':RESEARCH_NONEMPTY,'confirmed_at':T,'digest':SHA})},
+    ['id','version','version_number','state','created_at','author_id','change_summary','report_content_sha256','bundle_manifest_sha256',
+     'publication_scope_pending','decision_scope','recommendation_version_ids','artifact','channel_texts','reviews'])
+RESEARCH_SIDES = enum('analyst','professional','compliance')
+RESEARCH_ISSUE_CATEGORY = enum('source','assumption','figure','risk','conclusion','other')
+RESEARCH_ISSUE_OWNER = enum('analyst','research_ops')
+add('ResearchIssue',{'id':U,'raised_as':RESEARCH_SIDES,'category':RESEARCH_ISSUE_CATEGORY,'description':RESEARCH_NONEMPTY,
+    'responsible_role':RESEARCH_ISSUE_OWNER,'version_id':nullable(U),'version_number':nullable(POS),
+    'state':enum('open','answered','resolved'),'rounds':arr(obj({'kind':enum('raised','answered','returned','resolved'),
+        'text':RESEARCH_NONEMPTY,'version_number':nullable(POS),'actor_id':U,'at':T}),1,200)},
+    d='退修問題與各回合。新版不會自動解除問題，須由原提出職務確認已解決。')
+RESEARCH_SNAPSHOT = obj({'id':U,'sha256':SHA})
+add('ResearchAdoptionSource',{'case_id':U,'case_version':POS,'assignee_id':U,'candidate_id':U,'candidate_version':POS,'event_id':U,
+    'artifact':ref('ExternalRef'),'asset_id':U,'available_at':T,'created_at':T,'committed_at':nullable(T),'license':string(maxlen=160),
+    'attachments':arr(obj({'id':U,'ref':ref('ExternalRef'),'version':POS,'preview':string(maxlen=65536)}),1,100),
+    'snapshots':arr(RESEARCH_SNAPSHOT,2,2),'decision':nullable(ref('ResearchDecisionOrigin')),'source':ref('ExternalRef'),'digest':SHA})
+add('ResearchDownloadItem',{'role':enum('internal_source','common_research','member_private'),'name':string(maxlen=200),
+    'asset_id':nullable(U),'downloadable':B,'reason':nullable(string(maxlen=200))})
+RESEARCH_CLOSURE = obj({'status':enum('not_adopted','source_ended'),'reason':nullable(string(maxlen=2000)),'actor_id':U,'effective_at':T,
+    'stopped_version_ids':arr(U,0,200),'decision_case_id':nullable(U),'decision_state':nullable(enum('stopped','awaiting_supervisor'))})
+RESEARCH_ACTIONS = enum('return_to_source','respond_issues','resolve_issues','confirm_takeover','continue_on_source','not_adopt','reassign')
+RESEARCH_STAGE = enum('original_available','source_insufficient','review_required','scope_required','ready_to_confirm','ready_to_sign',
+    'signature_pending','signed','source_changed','takeover_required','eligibility_blocked','closed')
 add('ResearchWorkbench',{'review_case_id':U,'candidate_id':U,'assignee_id':nullable(U),'source_ref':ref('ExternalRef'),
     'source_artifact':nullable(ref('ResearchArtifact')),'decision':nullable(ref('ResearchDecisionOrigin')),
     'source_needs_attention':B,'report':nullable(obj({'id':U,'title':string(maxlen=200),'current_version_id':nullable(U)})),
     'versions':{'type':'array','items':ref('ResearchWorkbenchVersion')},'selected_version_id':nullable(U),
     'preview':nullable(string(maxlen=65536)),'comparison_base_asset_id':nullable(U),'comparison':nullable(ref('ResearchComparison')),
-    'allowed_upload':B,'allowed_reviews':arr(RESEARCH_TYPES,0,2),'allowed_publication_scope':B})
+    'allowed_upload':B,'allowed_reviews':arr(RESEARCH_TYPES,0,2),'allowed_publication_scope':B,
+    'stage':RESEARCH_STAGE,'allowed_actions':arr(RESEARCH_ACTIONS,0,7),'due_at':nullable(T),
+    'open_issues':arr(ref('ResearchIssue'),0,200),'resolved_issues':arr(ref('ResearchIssue'),0,200),
+    'download_scope':arr(ref('ResearchDownloadItem'),0,400),
+    'source_changes':nullable(obj({'kind':enum('candidate','decision'),'fields':arr(obj({'field':string(maxlen=40),
+        'before':nullable(string(maxlen=4000)),'after':nullable(string(maxlen=4000))}),0,10),
+        'comparison':nullable(ref('ResearchComparison')),'continue_case_id':nullable(U),'ready':B})),
+    'continued_from':nullable(obj({'review_case_id':U,'candidate_id':U})),
+    'takeover':obj({'required':B,'previous_author_id':nullable(U),'confirmed_at':nullable(T)}),
+    'eligibility':obj({'checked':B,'own_denial':nullable(enum('RESEARCH_INSTRUMENT_CONFLICT','RESEARCH_DUTY_INACTIVE')),
+        'assignee_state':enum('unassigned','blocked','clear'),'awaiting_qualified_analyst':B,
+        'available_analysts':arr(obj({'actor_id':U,'label':string(maxlen=200)}),0,200)}),
+    'review_requirement':nullable(obj({'types':arr(RESEARCH_TYPES,1,2),'missing':arr(RESEARCH_TYPES,0,2),
+        'policy_version':string(maxlen=80),'policy_status':enum('pending_approval')})),
+    'signing':nullable(obj({'report_version_id':U,'state':S['ReportVersion']['properties']['state'],'can_freeze':B,
+        'blocker':nullable(obj({'code':string(maxlen=100),'detail':string(maxlen=500)}))})),
+    'closure':nullable(RESEARCH_CLOSURE),'adoption':ref('ResearchAdoptionSource'),'adoption_blocker':string(maxlen=500)},
+    ['review_case_id','candidate_id','assignee_id','source_ref','source_artifact','decision','source_needs_attention','report','versions',
+     'selected_version_id','preview','comparison_base_asset_id','comparison','allowed_upload','allowed_reviews','allowed_publication_scope',
+     'stage','allowed_actions','due_at','open_issues','resolved_issues','download_scope','source_changes','continued_from','takeover',
+     'eligibility','review_requirement','signing','closure'])
+RESEARCH_ANSWERS = arr(obj({'issue_id':U,'response':RESEARCH_NONEMPTY}),0,50)
+RESEARCH_NEW_ISSUES = arr(ref('ResearchIssueInput'),1,20)
+add('ResearchIssueInput',{'category':RESEARCH_ISSUE_CATEGORY,'description':RESEARCH_NONEMPTY,'responsible_role':RESEARCH_ISSUE_OWNER,
+    'issue_id':nullable(U)},['category','description','responsible_role'],d='issue_id 表示再次退回同一問題，不另開平行問題。')
 add('ResearchWorkbenchUpload',{'filename':{'type':'string','minLength':1,'maxLength':120},
     'content':{'type':'string','minLength':1,'maxLength':65536},'change_summary':RESEARCH_NONEMPTY,
     'signal_text':{'type':'string','minLength':1,'maxLength':12000},'base_version_id':nullable(U),
-    'instrument':nullable(ref('InstrumentRef')),'title':nullable(RESEARCH_NONEMPTY)},
+    'instrument':nullable(ref('InstrumentRef')),'title':nullable(RESEARCH_NONEMPTY),'issue_responses':RESEARCH_ANSWERS},
     ['filename','content','change_summary','signal_text'])
+add('ResearchSourceAdoption',{'source_digest':SHA,'title':RESEARCH_NONEMPTY,'instrument':ref('InstrumentRef'),
+    'signal_text':{'type':'string','minLength':1,'maxLength':12000},'risks':RESEARCH_NONEMPTY,'audience':RESEARCH_NONEMPTY,
+    'source_confirmed':B,'recommendation_confirmed':B,'risks_confirmed':B,'audience_confirmed':B,'resolved_issue_ids':arr(U,0,50)},
+    ['source_digest','title','instrument','signal_text','risks','audience','source_confirmed','recommendation_confirmed',
+     'risks_confirmed','audience_confirmed'])
+add('ResearchReturnToSource',{'issues':RESEARCH_NEW_ISSUES})
+add('ResearchIssueResponses',{'responses':{**RESEARCH_ANSWERS,'minItems':1}})
+add('ResearchIssueResolutions',{'issue_ids':arr(U,1,50),'note':RESEARCH_NONEMPTY})
+add('ResearchTakeoverConfirmation',{'report_version_id':U,'note':RESEARCH_NONEMPTY})
+add('ResearchNotAdopt',{'reason':RESEARCH_NONEMPTY})
+add('ResearchContinuation',{'review_case_id':U,'continued_from':U})
 add('ResearchWorkbenchReview',{'review_type':RESEARCH_TYPES,'disposition':RESEARCH_DISPOSITIONS,'note':RESEARCH_NONEMPTY,
-    'checklist':obj({'source_confirmed':B,'figures_confirmed':B,'risks_confirmed':B})})
+    'checklist':obj({'source_confirmed':B,'figures_confirmed':B,'risks_confirmed':B}),
+    'issues':RESEARCH_NEW_ISSUES,'resolved_issue_ids':arr(U,0,50)},['review_type','disposition','note','checklist'],
+    d='退回時逐項列出問題。核可時以 resolved_issue_ids 確認本職務提出的問題均已解決。未提供者不會解除問題。')
 add('ResearchPublicationAudience',{'policy_id':U,'policy_version':string(maxlen=80),'service_codes':arr(string(maxlen=80),1,30),'restriction_policy_version':string(maxlen=80)})
 add('ResearchPublicationScope',{'action':enum('entry','update','exit','hold','correction'),'rationale':string(maxlen=12000),
     'signal_text':string(maxlen=12000),'template_version':string(maxlen=80),'audience_policy':ref('ResearchPublicationAudience'),
-    'valid_from':T,'valid_until':T,'supersedes_recommendation_version_id':nullable(U)},
+    'valid_from':T,'valid_until':T,'supersedes_recommendation_version_id':nullable(U),
+    'common_reading':ref('ReportCommonReadingRequest')},
     ['action','rationale','signal_text','template_version','audience_policy','valid_from','valid_until'])
 S['ResearchFileContent'] = string(maxlen=65536)
-RESEARCH_READ_ROLES = 'analyst,analyst_reviewer,compliance_reviewer'
+RESEARCH_READ_ROLES = 'analyst,analyst_reviewer,compliance_reviewer,research_supervisor'
 op('M07','get','/review-cases/{review_case_id}/research-workbench','get_research_case_workbench',None,'ResearchWorkbench',
    '讀取研究來源、文件、版本及差異',RESEARCH_READ_ROLES,extra_params=[
      {'name':'version_id','in':'query','schema':U},{'name':'compare_from_asset_id','in':'query','schema':U},
@@ -1424,12 +1495,87 @@ op('M07','get','/review-cases/{review_case_id}/research-artifacts/{asset_id}','d
    '下載授權範圍內的原研究或不可變版次',RESEARCH_READ_ROLES,etag=False,response_media_types=('text/plain','text/markdown','text/csv'))
 op('M07','post','/review-cases/{review_case_id}/research-versions','upload_research_version','ResearchWorkbenchUpload',
    'ResearchWorkbench','上傳外部編修文件及建立新 M07 草案版次','analyst',status=201,cas=True)
+op('M07','post','/review-cases/{review_case_id}/research-versions/adopt-source','adopt_research_source','ResearchSourceAdoption',
+   'ResearchWorkbench','不修改原稿，核對來源後直接採用為可覆核首版','analyst',status=201,cas=True)
+for research_path,research_operation,research_request,research_summary,research_roles in (
+    ('return-to-source','return_to_source_research_case','ResearchReturnToSource','依據不足時逐項退回補充，保留同一研究案','analyst'),
+    ('issue-responses','respond_issues_research_case','ResearchIssueResponses','逐項回覆退修問題並記錄補回的來源','analyst'),
+    ('issue-resolutions','resolve_issues_research_case','ResearchIssueResolutions','由原提出職務確認退修問題已解決','analyst,analyst_reviewer,compliance_reviewer'),
+    ('takeover-confirmation','confirm_takeover_research_case','ResearchTakeoverConfirmation','接手分析師重新確認目前版本','analyst'),
+    ('not-adopt','not_adopt_research_case','ResearchNotAdopt','不採用並結束研究，停止衍生建議','analyst,research_supervisor'),
+):
+    op('M07','post','/review-cases/{review_case_id}/'+research_path,research_operation,research_request,'ResearchWorkbench',
+       research_summary,research_roles,status=201,cas=True)
+op('M07','post','/review-cases/{review_case_id}/source-continuation','continue_research_on_source','ResearchEmptyCommand','ResearchContinuation',
+   '來源已有新版時，由原分析師接續新版的研究案','analyst',status=201,cas=True,etag=False)
 op('M07','post','/review-cases/{review_case_id}/research-versions/{report_version_id}/review','review_research_workbench_version',
    'ResearchWorkbenchReview','ResearchWorkbench','異人對確切版次確認、補證、退回或不予確認',
    'analyst_reviewer,compliance_reviewer',status=201,cas=True)
 op('M07','post','/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope','set_research_publication_scope',
    'ResearchPublicationScope','ResearchWorkbench','以決策事件、Portfolio、對客訊號和受眾規則建立待重新覆核的正式簽章包',
    'analyst',status=201,cas=True)
+
+# UX5-RESEARCH S07.1 and S07.2: the package a signer confirms, a frozen batch, and what became of each signature.
+SIGNING_READ_ROLES = 'analyst,analyst_reviewer,compliance_reviewer'
+SIGNING_OWNER = enum('analyst','analyst_reviewer','compliance_reviewer','research_supervisor','delivery_operator')
+COUNT = {'type':'integer','minimum':0}
+add('SigningPackage',{'report_version_id':U,'version':POS,'version_number':POS,'report_id':U,'review_case_id':U,'title':string(maxlen=200),
+    'instrument_refs':arr(ref('InstrumentRef'),1,50),'state':S['ReportVersion']['properties']['state'],'report_text':nullable(string(maxlen=65536)),
+    'decisions':arr(obj({'recommendation_version_id':U,'action':enum('entry','update','exit','hold','correction'),'rationale':string(maxlen=12000),
+        'valid_from':T,'valid_until':T,'messages':arr(obj({'channel':S['ChannelText']['properties']['channel'],'body':string(maxlen=12000),
+        'template_version':string(maxlen=80)}),0,8)}),0,50),
+    'attachments':arr(obj({'role':enum('internal_source','common_research','member_private'),'name':string(maxlen=300),'published':B,
+        'artifact':nullable(ref('ResearchArtifact'))}),1,400),
+    'common_reading':nullable(ref('ReportCommonReading')),
+    'reviews':arr(obj({'review_type':RESEARCH_TYPES,'decision':enum('approve','request_changes','reject'),'reviewer_id':U,'reviewed_at':T}),0,200),
+    'missing_reviews':arr(RESEARCH_TYPES,0,2),
+    'blockers':arr(obj({'code':string(maxlen=100),'detail':string(maxlen=500),'owner_role':SIGNING_OWNER}),0,20),
+    'signing_method':obj({'kind':enum('provider_session'),'synthetic':B,'policy_status':enum('pending_approval')})})
+SIGNATURE_STATE = enum('not_requested','waiting','unknown','established','verified','failed','cancelled','not_found','expired','mismatch','revoked')
+add('SigningOutcome',{'report_version_id':U,'version_number':POS,'report_id':U,'review_case_id':U,'title':string(maxlen=200),
+    'state':S['ReportVersion']['properties']['state'],'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'checked_at':T,
+    'signature':obj({'state':SIGNATURE_STATE,'can_query':B,'can_retry':B,'revoked_at':nullable(T),
+        'evidence':nullable(obj({'signature_id':U,'signer_id':U,'signed_at':T,'verified_at':T,'content_sha256':SHA,'bundle_sha256':SHA,
+            'signed_file_sha256':SHA,'matches_report':B})),
+        'attempts':arr(obj({'signature_request_id':U,'state':SIGNATURE_STATE,'signer_id':U,'requested_at':T,'expires_at':T,'bundle_sha256':SHA,
+            'provider_ref':nullable(string(maxlen=160)),'reason_code':nullable(string(maxlen=100)),'last_queried_at':nullable(T),
+            'receipts':arr(obj({'kind':enum('query','callback'),'at':T,'result':string(maxlen=40)}),0,200)}),0,200)}),
+    'reading':obj({'state':enum('not_ready','publishing','readable','blocked','withdrawn','corrected'),'report_stored':B,'published':B,'readable':B,
+        'recipient_count':COUNT,'stopped_count':COUNT,'published_at':nullable(T),'publication_ids':arr(U,0,50),'failure_code':nullable(string(maxlen=100))}),
+    'delivery':obj({'waiting_count':COUNT,'items':arr(obj({'recommendation_version_id':U,'publication_id':nullable(U),
+        'state':enum('waiting_basis','in_progress','delivered','exception','stopped','no_recipient'),
+        'delivered':COUNT,'unknown':COUNT,'failed':COUNT,'stopped':COUNT,'waiting':COUNT}),1,50)}),
+    'blocker':nullable(obj({'code':string(maxlen=100),'detail':string(maxlen=500),'owner_role':SIGNING_OWNER,
+        'open':enum('recovery','decision','publication'),'target_id':nullable(U)})),
+    'timeline':arr(obj({'at':T,'event':string(maxlen=80),'ref':nullable(U)}),0,1000)},
+    d='簽署、可讀與交付是三件獨立事實。已發布不等於會員可讀，簽署成功不等於建議已交付。')
+SIGNING_ITEM = {'report_version_id':U,'version':POS,'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'required_review_ids':arr(U,1,10)}
+SIGNING_EXCLUSION = enum('not_reviewed','content_changed','review_incomplete','source_changed','expired','not_applicable','insufficient_data',
+    'signature_pending','not_eligible','research_blocked')
+add('SigningCandidateList',{'items':arr(obj({**S['ReportVersion']['properties'],'title':string(maxlen=200),
+    'blocked_reason':nullable(SIGNING_EXCLUSION)}),0,200)},d='同一研究本文已形成的決策。不含尚未形成的決策，也不揭露無權簽署的案件。')
+add('SigningBatchCreate',{'items':arr(obj(SIGNING_ITEM),1,20),'exclusions':arr(obj({'report_version_id':U,'reason_code':SIGNING_EXCLUSION}),0,20),
+    'credential_id':U,'signing_intent_confirmed':{'type':'boolean','const':True}})
+add('SigningBatch',{'id':U,'signer_id':U,'confirmed_at':T,'exclusions':S['SigningBatchCreate']['properties']['exclusions'],
+    'items':arr(obj({**SIGNING_ITEM,'title':string(maxlen=200),'decision_scope':nullable(ref('DecisionSignatureScope')),
+        'state':enum('not_sent','waiting','unknown','established','verified','failed','cancelled','not_found','expired','mismatch')}),1,20)},
+    d='本次確認的固定清單。各項各有一筆簽署，其中一項變動不影響其他項，簽後新增的決策不會加入。')
+add('SignatureQueryResult',{'signature_request_id':U,'report_version_id':U,'result':enum('waiting','established','failed','cancelled','not_found','unknown'),
+    'provider_state':string(maxlen=80),'queried_at':T,'queried_by':U})
+op('M07','get','/report-versions/{report_version_id}/signing-package','get_signing_package',None,'SigningPackage',
+   '簽署前整包預覽：報告全文、各決策訊息、附件角色與缺項',SIGNING_READ_ROLES,etag=False)
+op('M07','get','/report-versions/{report_version_id}/signing-outcome','get_signing_outcome',None,'SigningOutcome',
+   '分列簽署證據、正式報告可讀與建議交付，並指出阻塞原因與負責人',SIGNING_READ_ROLES,etag=False)
+op('M07','get','/report-versions/{report_version_id}/signing-candidates','list_signing_candidates',None,'SigningCandidateList',
+   '列出同一研究已形成、可逐筆檢視的決策','analyst_signer',etag=False,skip_auto_page=True)
+op('M07','post','/report-versions/{report_version_id}/signature-query','query_original_signature','ResearchEmptyCommand','SignatureQueryResult',
+   '只查詢原簽署請求，不建立第二筆簽署','analyst_signer,compliance_reviewer',etag=False)
+op('M07','post','/signing-batches','request_signing_batch','SigningBatchCreate','SigningBatch','固定本次清單並逐項送簽，任一項變動則整批不送出',
+   'analyst_signer',status=202,etag=False)
+op('M07','get','/signing-batches','find_signing_batch',None,'SigningBatch','以原請求鍵查回本人的批次；查無表示未成立','analyst_signer',etag=False,
+   skip_auto_page=True,extra_params=[{'in':'query','name':'request_key','required':True,'schema':{'type':'string','pattern':'^[A-Za-z0-9._:-]{8,128}$'}}])
+op('M07','get','/signing-batches/{signing_batch_id}','get_signing_batch',None,'SigningBatch','讀取固定清單與各項簽署結果',
+   'analyst_signer,compliance_reviewer',etag=False)
 
 # OpenAPI assembly: every command has auth, explicit resource schema, replay and conflict behavior.
 parameters={

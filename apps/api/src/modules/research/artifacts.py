@@ -16,6 +16,19 @@ MAX_BYTES = 65_536
 MAX_LINES = 1_200
 MAX_CHANGES = 200
 NUMBER = re.compile(r"[-+]?\d+(?:[.,]\d+)*%?")
+# What a reviewer must see first. A line can carry several topics.
+TOPICS = {
+    "direction": re.compile(r"買進|賣出|增持|減持|加碼|減碼|進場|出場|持有|看多|看空|多方|空方|方向"),
+    "source": re.compile(r"來源|出處|資料時點|引用|財報|公告|https?://"),
+    "risk": re.compile(r"風險|波動|下檔|停損|流動性|不確定"),
+    "conclusion": re.compile(r"結論|建議|評等|目標價|估值|假設"),
+}
+# A shared research file must not carry a member's personal data.
+PRIVATE = {
+    "身分證或居留證號": re.compile(r"(?<![A-Za-z0-9])[A-Z][A-D1289]\d{8}(?!\d)"),
+    "手機號碼": re.compile(r"(?<!\d)09\d{2}[- ]?\d{3}[- ]?\d{3}(?!\d)"),
+    "電子郵件": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
+}
 
 
 def check_file(filename: str, content: str) -> str:
@@ -34,6 +47,22 @@ def check_file(filename: str, content: str) -> str:
     ):
         raise PlatformError(422, "RESEARCH_FILE_INVALID", "文件須有內容，且不得超過 64 KiB 或包含非文字控制字元。")
     return media_type
+
+
+def check_private(parts: dict[str, str], members: frozenset[str]) -> None:
+    """Name the place and the kind of data. Never repeat the data itself."""
+    found = []
+    for name, text in parts.items():
+        for number, line in enumerate(text.splitlines(), 1):
+            kinds = [kind for kind, pattern in PRIVATE.items() if pattern.search(line)]
+            if any(member in line for member in members):
+                kinds.append("會員識別碼")
+            if kinds:
+                found.append(f"{name}第 {number} 行：{'、'.join(kinds)}")
+    if found:
+        more = f"，另有 {len(found) - 10} 處" if len(found) > 10 else ""
+        raise PlatformError(422, "RESEARCH_PRIVATE_CONTENT",
+                            f"共用研究不可含會員個人資料。{'；'.join(found[:10])}{more}。請去識別後重新上傳，原稿不受影響。")
 
 
 def save_file(world: SyntheticWorld, filename: str, content: str, customer_id: str | None = None) -> AssetRecord:
@@ -68,29 +97,43 @@ def metadata(asset: AssetRecord, filename: str) -> dict:
     }
 
 
-def compare(before: AssetRecord, after: AssetRecord) -> dict:
+def compare(before: AssetRecord, after: AssetRecord, before_signal: str | None = None, after_signal: str | None = None) -> dict:
     old, new = before.content.splitlines(), after.content.splitlines()
     rows = []
-    changed_count = 0
     csv_document = any(asset.label.lower().endswith(".csv") for asset in (before, after))
     for tag, a, b, c, d in SequenceMatcher(a=old, b=new).get_opcodes():
         if tag == "equal":
             continue
         for offset in range(max(b - a, d - c)):
-            changed_count += 1
-            if len(rows) >= MAX_CHANGES:
-                continue
             before_line = old[a + offset] if a + offset < b else None
             after_line = new[c + offset] if c + offset < d else None
             before_text, after_text = before_line or "", after_line or ""
             changed_numbers = NUMBER.findall(before_text) != NUMBER.findall(after_text)
             table = csv_document or any("|" in text or "\t" in text for text in (before_text, after_text))
-            classification = "table" if table else "text"
             rows.append({
                 "before_line": a + offset + 1 if before_line is not None else None,
                 "after_line": c + offset + 1 if after_line is not None else None,
                 "before": before_line, "after": after_line,
-                "changed_numbers": changed_numbers, "classification": classification,
+                "changed_numbers": changed_numbers, "classification": "table" if table else "text",
+                "topics": [*(["figure"] if changed_numbers else []), *_topics(before_text + "\n" + after_text)],
             })
-    return {"before_sha256": before.sha256, "after_sha256": after.sha256,
-            "change_count": changed_count, "truncated": changed_count > len(rows), "lines": rows}
+    # Over the limit, drop plain wording before a changed figure, direction, source, risk or conclusion.
+    kept = rows
+    if len(rows) > MAX_CHANGES:
+        chosen = sorted(range(len(rows)), key=lambda index: (not rows[index]["topics"], index))[:MAX_CHANGES]
+        kept = [rows[index] for index in sorted(chosen)]
+    signal = None
+    if after_signal is not None:
+        signal = {
+            "before": before_signal, "after": after_signal, "changed": before_signal != after_signal,
+            "topics": [] if before_signal == after_signal else [
+                *(["figure"] if NUMBER.findall(before_signal or "") != NUMBER.findall(after_signal) else []),
+                *_topics(f"{before_signal or ''}\n{after_signal}"),
+            ],
+        }
+    return {"before_sha256": before.sha256, "after_sha256": after.sha256, "signal": signal,
+            "change_count": len(rows), "truncated": len(rows) > len(kept), "lines": kept}
+
+
+def _topics(text: str) -> list[str]:
+    return [name for name, pattern in TOPICS.items() if pattern.search(text)]

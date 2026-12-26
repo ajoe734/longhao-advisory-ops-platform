@@ -4461,7 +4461,8 @@
     "roles": [
       "analyst",
       "analyst_reviewer",
-      "compliance_reviewer"
+      "compliance_reviewer",
+      "research_supervisor"
     ],
     "auth": "staff",
     "status": 200,
@@ -4479,7 +4480,8 @@
     "roles": [
       "analyst",
       "analyst_reviewer",
-      "compliance_reviewer"
+      "compliance_reviewer",
+      "research_supervisor"
     ],
     "auth": "staff",
     "status": 200,
@@ -4494,6 +4496,121 @@
     "request": "ResearchWorkbenchUpload",
     "response": "ResearchWorkbench",
     "summary": "上傳外部編修文件及建立新 M07 草案版次",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/research-versions/adopt-source",
+    "operation_id": "adopt_research_source",
+    "request": "ResearchSourceAdoption",
+    "response": "ResearchWorkbench",
+    "summary": "不修改原稿，核對來源後直接採用為可覆核首版",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/return-to-source",
+    "operation_id": "return_to_source_research_case",
+    "request": "ResearchReturnToSource",
+    "response": "ResearchWorkbench",
+    "summary": "依據不足時逐項退回補充，保留同一研究案",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/issue-responses",
+    "operation_id": "respond_issues_research_case",
+    "request": "ResearchIssueResponses",
+    "response": "ResearchWorkbench",
+    "summary": "逐項回覆退修問題並記錄補回的來源",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/issue-resolutions",
+    "operation_id": "resolve_issues_research_case",
+    "request": "ResearchIssueResolutions",
+    "response": "ResearchWorkbench",
+    "summary": "由原提出職務確認退修問題已解決",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/takeover-confirmation",
+    "operation_id": "confirm_takeover_research_case",
+    "request": "ResearchTakeoverConfirmation",
+    "response": "ResearchWorkbench",
+    "summary": "接手分析師重新確認目前版本",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/not-adopt",
+    "operation_id": "not_adopt_research_case",
+    "request": "ResearchNotAdopt",
+    "response": "ResearchWorkbench",
+    "summary": "不採用並結束研究，停止衍生建議",
+    "roles": [
+      "analyst",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/source-continuation",
+    "operation_id": "continue_research_on_source",
+    "request": "ResearchEmptyCommand",
+    "response": "ResearchContinuation",
+    "summary": "來源已有新版時，由原分析師接續新版的研究案",
     "roles": [
       "analyst"
     ],
@@ -4533,6 +4650,124 @@
     "auth": "staff",
     "status": 201,
     "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/report-versions/{report_version_id}/signing-package",
+    "operation_id": "get_signing_package",
+    "request": null,
+    "response": "SigningPackage",
+    "summary": "簽署前整包預覽：報告全文、各決策訊息、附件角色與缺項",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/report-versions/{report_version_id}/signing-outcome",
+    "operation_id": "get_signing_outcome",
+    "request": null,
+    "response": "SigningOutcome",
+    "summary": "分列簽署證據、正式報告可讀與建議交付，並指出阻塞原因與負責人",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/report-versions/{report_version_id}/signing-candidates",
+    "operation_id": "list_signing_candidates",
+    "request": null,
+    "response": "SigningCandidateList",
+    "summary": "列出同一研究已形成、可逐筆檢視的決策",
+    "roles": [
+      "analyst_signer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/report-versions/{report_version_id}/signature-query",
+    "operation_id": "query_original_signature",
+    "request": "ResearchEmptyCommand",
+    "response": "SignatureQueryResult",
+    "summary": "只查詢原簽署請求，不建立第二筆簽署",
+    "roles": [
+      "analyst_signer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/signing-batches",
+    "operation_id": "request_signing_batch",
+    "request": "SigningBatchCreate",
+    "response": "SigningBatch",
+    "summary": "固定本次清單並逐項送簽，任一項變動則整批不送出",
+    "roles": [
+      "analyst_signer"
+    ],
+    "auth": "staff",
+    "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/signing-batches",
+    "operation_id": "find_signing_batch",
+    "request": null,
+    "response": "SigningBatch",
+    "summary": "以原請求鍵查回本人的批次；查無表示未成立",
+    "roles": [
+      "analyst_signer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/signing-batches/{signing_batch_id}",
+    "operation_id": "get_signing_batch",
+    "request": null,
+    "response": "SigningBatch",
+    "summary": "讀取固定清單與各項簽署結果",
+    "roles": [
+      "analyst_signer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
     "emits": null
   },
   {

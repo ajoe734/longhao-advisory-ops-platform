@@ -1,0 +1,404 @@
+"""S07.1 batches and the S07.2 view of one signature, on the existing M07 commands.
+
+A batch is a frozen list of exact packages. Each package still gets its own signature request, so one
+changed or failed item never carries another. Nothing here signs, verifies or publishes by itself.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+from uuid import NAMESPACE_URL, uuid5
+
+from .domain import (
+    ActorContext, ConflictError, DependencyUnavailableError, DomainError, NotFoundError, PreconditionRequiredError,
+    ReportVersion, SignatureRequest, ValidationError, canonical_hash, require_uuid, wire_time,
+)
+from .repository import StoreState
+from .service import _KEY_RE, _SHA_RE, ReportSignatureService, ServiceResponse, _CommandReceipt
+
+QUERY = "query_original_signature"
+BATCH = "request_signing_batch"
+MAX_ITEMS = 20
+_ITEM_FIELDS = {"report_version_id", "version", "report_content_sha256", "bundle_manifest_sha256", "required_review_ids"}
+# Why a decision stays out of this batch. "not_reviewed" is the signer's own choice, the rest is also checked by the server.
+EXCLUSIONS = {
+    "not_reviewed", "content_changed", "review_incomplete", "source_changed", "expired", "not_applicable",
+    "insufficient_data", "signature_pending", "not_eligible", "research_blocked",
+}
+_ESTABLISHED = {"signed", "verified", "completed"}
+_NOT_ESTABLISHED = {"failed", "rejected", "cancelled"}
+
+
+class SigningBatchChanged(ConflictError):
+    """Nothing was signed. The signer reads the changed items again and confirms a new list."""
+
+    code = "signing_batch_changed"
+
+    def __init__(self, items: list[dict[str, str]]) -> None:
+        super().__init__("some items changed after they were confirmed", code=self.code)
+        self.items = items
+
+
+def established(state: StoreState, request: SignatureRequest) -> bool:
+    """The provider has confirmed this session was signed. Only its evidence is still missing."""
+    return any(row.operation == QUERY and row.tenant_id == request.tenant_id and isinstance(row, _CommandReceipt)
+               and row.aggregate_id == request.id and row.response_value["result"] == "established"
+               for row in state.idempotency.values())
+
+
+class SigningDesk:
+    def __init__(self, service: ReportSignatureService) -> None:
+        self.service = service
+
+    # ---- the original request -------------------------------------------
+
+    def query_original(
+        self, context: ActorContext, report_version_id: str, *, idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Ask the provider about the one request already sent. This never opens a second session."""
+        service = self.service
+        service._authorize_staff(context, {"analyst_signer", "compliance_reviewer"})
+        report_version_id = require_uuid(report_version_id, "report_version_id")
+        if not _KEY_RE.fullmatch(idempotency_key):
+            raise PreconditionRequiredError("Idempotency-Key must match the published contract", code="idempotency_key_required")
+        correlation_id = service._correlation(correlation_id)
+        fingerprint = canonical_hash({"report_version_id": report_version_id})
+        receipt_key = (context.tenant_id, context.actor_id, QUERY, idempotency_key)
+
+        def target(state: StoreState) -> SignatureRequest:
+            rows = self._requests(state, context.tenant_id, report_version_id)
+            if not rows or rows[-1].signer_id != context.actor_id and "compliance_reviewer" not in context.roles:
+                raise NotFoundError("signature request was not found")
+            service._check_access(state, context, "recover_signature", {
+                "signature_request_id": rows[-1].id, "report_version_id": report_version_id})
+            return rows[-1]
+
+        def replay(state: StoreState) -> ServiceResponse | None:
+            receipt = state.idempotency.get(receipt_key)
+            if receipt is None:
+                return None
+            if receipt.request_sha256 != fingerprint:
+                raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
+            return ServiceResponse(receipt.response_value, receipt.response_status, None, True)
+
+        original, prior = service.repository.read(lambda state: (target(state), replay(state)))
+        if prior is not None:
+            return prior
+        if original.status != "pending":
+            raise ConflictError("the original request already has a result", code="signature_already_settled")
+        found, handle = self._ask_provider(original)
+
+        def record(state: StoreState) -> ServiceResponse:
+            again = replay(state)
+            if again is not None:
+                return again
+            request, now = target(state), service._clock()
+            if request.id != original.id or request.status != "pending":
+                raise ConflictError("the original request already has a result", code="signature_already_settled")
+            version = service._stored_version(state, context.tenant_id, report_version_id)
+            if handle is not None and request.provider_transaction_id is None:
+                request.provider, request.provider_transaction_id = handle.provider, handle.provider_transaction_id
+                request.redirect_url, request.expires_at = handle.redirect_url, handle.expires_at
+            overdue = request.manual_review_flagged_at is not None or request.expires_at <= now
+            if found in _ESTABLISHED:
+                result = "established"
+            elif found in _NOT_ESTABLISHED:
+                result = "cancelled" if found == "cancelled" else "failed"
+            elif found == "not_found" and overdue:
+                result = "not_found"  # The provider has no such session, so nothing was signed.
+            else:
+                result = "waiting" if found == "pending" else "unknown"
+            if result in {"failed", "cancelled", "not_found"}:
+                service._reopen_for_retry(request, version, now)
+            elif result != "unknown" and (request.manual_review_flagged_at is not None or request != original):
+                # A person has now traced the original, so the provider's own evidence may settle it.
+                request.manual_review_flagged_at = None
+                request.version += 1
+                request.updated_at = now
+            value = {
+                "signature_request_id": request.id, "report_version_id": report_version_id, "result": result,
+                "provider_state": found, "queried_at": wire_time(now), "queried_by": context.actor_id,
+            }
+            service._record_audit(state, context, QUERY, "signature_request", request.id, request.version,
+                                  correlation_id, "succeeded", result)
+            state.idempotency[receipt_key] = _CommandReceipt(
+                aggregate_id=request.id, tenant_id=context.tenant_id, actor_id=context.actor_id, operation=QUERY,
+                key=idempotency_key, request_sha256=fingerprint, response_status=200, response_value=value,
+                error=None, completed_at=now, aggregate_version=request.version,
+            )
+            return ServiceResponse(value)
+
+        return service.repository.atomic(record)
+
+    def _ask_provider(self, request: SignatureRequest) -> tuple[str, Any]:
+        provider = self.service.signature_provider
+        try:
+            handle = None
+            reference = request.provider_transaction_id
+            if reference is None:
+                finder = getattr(provider, "find_session", None)
+                if finder is None:
+                    return "unavailable", None
+                handle = finder(report_version_id=request.report_version_id, bundle_sha256=request.bundle_sha256)
+                if handle is None:
+                    return "not_found", None
+                reference = handle.provider_transaction_id
+            return provider.lookup(reference), handle
+        except (DependencyUnavailableError, OSError):
+            return "unavailable", None
+
+    @staticmethod
+    def _requests(state: StoreState, tenant_id: str, report_version_id: str) -> list[SignatureRequest]:
+        return sorted((row for (tenant, _), row in state.signature_requests.items()
+                       if tenant == tenant_id and row.report_version_id == report_version_id),
+                      key=lambda row: (row.requested_at, row.id))
+
+    # ---- S07.2 -----------------------------------------------------------
+
+    def signature_status(self, context: ActorContext, report_version_id: str) -> dict[str, Any]:
+        """The evidence on record. A state here is never set by hand."""
+        service = self.service
+        service._authorize_staff(context, {"analyst", "analyst_signer", "analyst_reviewer", "compliance_reviewer"})
+        report_version_id = require_uuid(report_version_id, "report_version_id")
+
+        def read(state: StoreState) -> dict[str, Any]:
+            service._check_access(state, context, "get_report_version", {"report_version_id": report_version_id})
+            version = service._stored_version(state, context.tenant_id, report_version_id)
+            requests = self._requests(state, context.tenant_id, report_version_id)
+            signature = state.signatures.get((context.tenant_id, version.signature_id)) if version.signature_id else None
+            revoked = next((row for (tenant, _), row in state.revocations.items()
+                            if tenant == context.tenant_id and signature and row.signature_id == signature.id), None)
+            attempts = [self._attempt(state, row) for row in requests]
+            latest = attempts[-1] if attempts else None
+            current = "revoked" if revoked else "verified" if signature else latest["state"] if latest else "not_requested"
+            return {
+                "state": current, "attempts": attempts,
+                "evidence": {
+                    "signature_id": signature.id, "signer_id": signature.signer_id, "signed_at": wire_time(signature.signed_at),
+                    "verified_at": wire_time(signature.verified_at), "content_sha256": signature.content_sha256,
+                    "bundle_sha256": signature.bundle_sha256, "signed_file_sha256": signature.signed_file_sha256,
+                    "matches_report": (signature.content_sha256, signature.bundle_sha256)
+                    == (version.report_content_sha256, version.bundle_manifest_sha256),
+                } if signature else None,
+                "revoked_at": wire_time(revoked.effective_at) if revoked else None,
+                "can_query": bool(latest and latest["state"] in {"waiting", "unknown", "established"}
+                                  and (requests[-1].signer_id == context.actor_id and "analyst_signer" in context.roles
+                                       or "compliance_reviewer" in context.roles)),
+                "can_retry": bool(latest and latest["state"] in {"failed", "cancelled", "mismatch", "not_found", "expired"}
+                                  and version.status == "ready_to_sign" and "analyst_signer" in context.roles),
+            }
+
+        return service.repository.read(read)
+
+    def _attempt(self, state: StoreState, request: SignatureRequest) -> dict[str, Any]:
+        receipts = sorted((
+            (row.response_value.get("queried_at") or row.response_value["received_at"], row.operation, row.response_value)
+            for row in state.idempotency.values() if isinstance(row, _CommandReceipt) and row.tenant_id == request.tenant_id
+            and row.aggregate_id == request.id and row.operation in {QUERY, "receive_analyst_signature"}
+            and row.response_value.get("status") != "duplicate"
+        ), key=lambda row: row[0])
+        queries = [value for _, operation, value in receipts if operation == QUERY]
+        last = receipts[-1] if receipts else None
+        reason = next((row.reason_code for row in reversed(state.audit_events)
+                       if row.aggregate_id == request.id and row.action == "m07.receive_analyst_signature" and row.reason_code), None)
+        if request.status in {"verified", "expired"}:
+            shown = request.status
+        elif request.status == "failed":
+            shown = last[2]["result"] if last and last[1] == QUERY else (
+                "mismatch" if last and last[2]["status"] == "quarantined" else "failed")
+        elif established(state, request):
+            shown = "established"
+        elif request.manual_review_flagged_at is not None or request.expires_at <= self.service._clock():
+            shown = "unknown"
+        else:
+            shown = "waiting"
+        return {
+            "signature_request_id": request.id, "state": shown, "signer_id": request.signer_id,
+            "requested_at": wire_time(request.requested_at), "expires_at": wire_time(request.expires_at),
+            "bundle_sha256": request.bundle_sha256, "provider_ref": request.provider_transaction_id, "reason_code": reason,
+            "receipts": [{
+                "kind": "query" if operation == QUERY else "callback", "at": at,
+                "result": value["result"] if operation == QUERY else value["status"],
+            } for at, operation, value in receipts],
+            "last_queried_at": queries[-1]["queried_at"] if queries else None,
+        }
+
+    # ---- batches ---------------------------------------------------------
+
+    def candidates(self, context: ActorContext, report_version_id: str) -> list[dict[str, Any]]:
+        """Decisions already formed on the same research text. Later ones are never added by themselves."""
+        service = self.service
+        service._authorize_staff(context, {"analyst_signer"})
+        report_version_id = require_uuid(report_version_id, "report_version_id")
+
+        def read(state: StoreState) -> list[tuple[ReportVersion, str, str | None]]:
+            service._check_access(state, context, "get_report_version", {"report_version_id": report_version_id})
+            base = service._stored_version(state, context.tenant_id, report_version_id)
+            rows = []
+            for (tenant, _), version in state.versions.items():
+                if (tenant != context.tenant_id or version.report_content_sha256 != base.report_content_sha256
+                        or version.research_intake_only or version.status in {"signed", "superseded", "withdrawn"}
+                        or service._stored_report(state, tenant, version.report_id).current_version_id != version.id):
+                    continue
+                try:
+                    service._check_access(state, context, "request_analyst_signature", {"report_version_id": version.id})
+                    blocked = self._blocked(state, context, version)
+                except NotFoundError:
+                    continue  # Not this signer's research. Its existence is not disclosed.
+                except ConflictError:
+                    blocked = "research_blocked"
+                rows.append((version, state.reports[tenant, version.report_id].title, blocked))
+            return sorted(rows, key=lambda row: (row[0].id != report_version_id, row[0].created_at, row[0].id))
+
+        return [{
+            **version.to_api([]), "title": title, "blocked_reason": blocked,
+        } for version, title, blocked in service.repository.read(read)]
+
+    def _blocked(self, state: StoreState, context: ActorContext, version: ReportVersion) -> str | None:
+        if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
+            return "source_changed"
+        if version.status == "signature_pending":
+            return "signature_pending"
+        if version.status != "ready_to_sign":
+            return "review_incomplete"
+        if version.valid_until <= self.service._clock():
+            return "expired"
+        return None
+
+    def request_batch(
+        self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        service = self.service
+        service._authorize_staff(context, {"analyst_signer"})
+        fields = {"items", "exclusions", "credential_id", "signing_intent_confirmed"}
+        service._body(body, fields, fields)
+        if not _KEY_RE.fullmatch(idempotency_key):
+            raise PreconditionRequiredError("Idempotency-Key must match the published contract", code="idempotency_key_required")
+        if body["signing_intent_confirmed"] is not True:
+            raise ValidationError("signing_intent_confirmed must be true", field_name="signing_intent_confirmed")
+        credential_id = require_uuid(body["credential_id"], "credential_id")
+        items, exclusions = self._items(body["items"]), self._exclusions(body["exclusions"])
+        chosen = [item["report_version_id"] for item in items]
+        excluded = [item["report_version_id"] for item in exclusions]
+        if len(set(chosen + excluded)) != len(chosen + excluded):
+            raise ValidationError("an item appears more than once", code="signing_batch_duplicate_item", field_name="items")
+        if len({item["report_content_sha256"] for item in items}) != 1:
+            raise ValidationError("a batch covers decisions on one research text", code="signing_batch_mixed_research", field_name="items")
+        correlation_id = service._correlation(correlation_id)
+        fingerprint = canonical_hash(body)
+        receipt_key = (context.tenant_id, context.actor_id, BATCH, idempotency_key)
+        batch_id = str(uuid5(NAMESPACE_URL, f"longhao:signing-batch:{context.tenant_id}:{context.actor_id}:{idempotency_key}"))
+
+        def freeze(state: StoreState) -> tuple[dict[str, Any], bool]:
+            receipt = state.idempotency.get(receipt_key)
+            if receipt is not None:
+                if receipt.request_sha256 != fingerprint:
+                    raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
+                return receipt.response_value, True
+            changed = []
+            for item in items:
+                try:
+                    service._check_access(state, context, "request_analyst_signature", {"report_version_id": item["report_version_id"]})
+                    version = service._confirmed_version(
+                        state, context, item["report_version_id"], item["version"], item["report_content_sha256"],
+                        item["bundle_manifest_sha256"], item["required_review_ids"], credential_id)
+                    if version.valid_until <= service._clock():
+                        raise ConflictError("the report has expired", code="expired")
+                except DomainError as exc:
+                    changed.append({"report_version_id": item["report_version_id"], "code": exc.code})
+            for item in exclusions:
+                service._check_access(state, context, "get_report_version", {"report_version_id": item["report_version_id"]})
+            if changed:
+                raise SigningBatchChanged(changed)
+            now = service._clock()
+            value = {"id": batch_id, "signer_id": context.actor_id, "confirmed_at": wire_time(now),
+                     "items": items, "exclusions": exclusions}
+            service._record_audit(state, context, BATCH, "signing_batch", batch_id, 1, correlation_id, "succeeded", None)
+            state.idempotency[receipt_key] = _CommandReceipt(
+                aggregate_id=batch_id, tenant_id=context.tenant_id, actor_id=context.actor_id, operation=BATCH,
+                key=idempotency_key, request_sha256=fingerprint, response_status=202, response_value=value,
+                error=None, completed_at=now, aggregate_version=1,
+            )
+            return value, False
+
+        service._verify_qualification(context, credential_id, correlation_id)
+        try:
+            _, replayed = service.repository.atomic(freeze)
+        except DomainError as exc:
+            service._audit_failure(context, BATCH, correlation_id, exc.code)
+            raise
+        if not replayed:
+            # A repeated command only reads the batch back. An item that was not sent needs a new confirmation.
+            for number, item in enumerate(items, 1):
+                try:
+                    service.request_analyst_signature(context, item["report_version_id"], {
+                        **{name: item[name] for name in ("report_content_sha256", "bundle_manifest_sha256", "required_review_ids")},
+                        "credential_id": credential_id, "signing_intent_confirmed": True,
+                    }, expected_version=item["version"], idempotency_key=f"{batch_id}.{number}", correlation_id=correlation_id)
+                except DomainError:
+                    continue  # Shown on its own item. The others go on.
+        value = self.batch(context, batch_id)
+        return ServiceResponse(value, 202, None, replayed)
+
+    def batch(self, context: ActorContext, batch_id: str) -> dict[str, Any]:
+        """The frozen list with what became of each item."""
+        service = self.service
+        service._authorize_staff(context, {"analyst_signer", "compliance_reviewer"})
+        batch_id = require_uuid(batch_id, "signing_batch_id")
+
+        def read(state: StoreState) -> dict[str, Any]:
+            receipt = next((row for row in state.idempotency.values()
+                            if row.tenant_id == context.tenant_id and row.operation == BATCH
+                            and row.response_value["id"] == batch_id), None)
+            if receipt is None or receipt.actor_id != context.actor_id and "compliance_reviewer" not in context.roles:
+                raise NotFoundError("signing batch was not found")
+            confirmed = datetime.fromisoformat(receipt.response_value["confirmed_at"].replace("Z", "+00:00"))
+            items = []
+            for item in receipt.response_value["items"]:
+                version = service._stored_version(state, context.tenant_id, item["report_version_id"])
+                own = [row for row in self._requests(state, context.tenant_id, version.id)
+                       if row.signer_id == receipt.actor_id and row.requested_at >= confirmed
+                       and row.bundle_sha256 == item["bundle_manifest_sha256"]]
+                items.append({**item, "title": service._stored_report(state, context.tenant_id, version.report_id).title,
+                              "decision_scope": version.decision_scope,
+                              "state": self._attempt(state, own[0])["state"] if own else "not_sent"})
+            return {**receipt.response_value, "items": items}
+
+        return service.repository.read(read)
+
+    def batch_by_key(self, context: ActorContext, idempotency_key: str) -> dict[str, Any]:
+        """Find the original after a lost response. Not found means nothing was confirmed under this key."""
+        if not _KEY_RE.fullmatch(idempotency_key or ""):
+            raise ValidationError("request_key must match the published contract", field_name="request_key")
+        return self.batch(context, str(uuid5(
+            NAMESPACE_URL, f"longhao:signing-batch:{context.tenant_id}:{context.actor_id}:{idempotency_key}")))
+
+    @staticmethod
+    def _items(value: Any) -> list[dict[str, Any]]:
+        if not isinstance(value, list) or not 1 <= len(value) <= MAX_ITEMS:
+            raise ValidationError(f"items must contain 1 to {MAX_ITEMS} entries", field_name="items")
+        items = []
+        for item in value:
+            if not isinstance(item, dict) or set(item) != _ITEM_FIELDS:
+                raise ValidationError("an item has missing or unsupported fields", field_name="items")
+            reviews = item["required_review_ids"]
+            if (type(item["version"]) is not int or item["version"] < 1 or not isinstance(reviews, list) or not 1 <= len(reviews) <= 10
+                    or not all(isinstance(item[name], str) and _SHA_RE.fullmatch(item[name])
+                               for name in ("report_content_sha256", "bundle_manifest_sha256"))):
+                raise ValidationError("an item does not name an exact package", field_name="items")
+            items.append({
+                "report_version_id": require_uuid(item["report_version_id"], "report_version_id"), "version": item["version"],
+                "report_content_sha256": item["report_content_sha256"], "bundle_manifest_sha256": item["bundle_manifest_sha256"],
+                "required_review_ids": sorted(require_uuid(key, "required_review_ids") for key in reviews),
+            })
+        return items
+
+    @staticmethod
+    def _exclusions(value: Any) -> list[dict[str, str]]:
+        if not isinstance(value, list) or len(value) > MAX_ITEMS or not all(
+            isinstance(item, dict) and set(item) == {"report_version_id", "reason_code"} and item["reason_code"] in EXCLUSIONS
+            for item in value
+        ):
+            raise ValidationError("each exclusion needs an item and a supported reason", field_name="exclusions")
+        return [{"report_version_id": require_uuid(item["report_version_id"], "report_version_id"),
+                 "reason_code": item["reason_code"]} for item in value]

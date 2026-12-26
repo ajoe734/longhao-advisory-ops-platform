@@ -1,9 +1,9 @@
-"""Frame 05 over existing M06 assignments and immutable M07 report versions."""
+"""S06.1 and S06.2 over existing M06 assignments and immutable M07 report versions."""
 from __future__ import annotations
 
 import json
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from hashlib import sha256
 from threading import RLock
@@ -12,21 +12,34 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from longhao_platform.synthetic_world import AssetRecord, SyntheticWorld
 from longhao_platform.types import PlatformError, Principal, utc_now
-from modules.report_signature.domain import ActorContext, DomainError, canonical_hash, wire_time
+from modules.agora_review.domain import ActorContext as ReviewActorContext
+from modules.agora_review.domain import DomainError as ReviewDomainError
+from modules.report_signature.domain import ActorContext, ConflictError, DomainError, canonical_hash, wire_time
 from modules.publication.domain import ActorContext as PublicationActorContext
 from modules.publication.domain import DomainError as PublicationDomainError
 
 from modules.pantheon_intake.domain import external_ref_key
 from modules.decision.research import MEMBER_REVIEW_SCOPE, SHARED_DISTRIBUTION_SCOPE
 from modules.report_signature.ports import FakeCandidateLineage, FakeReviewCaseDirectory, ObjectAssetPort
-from .artifacts import check_file, compare, evidence, metadata, save_file, shared_asset
+from . import issues as issue_log
+from .artifacts import check_file, check_private, compare, evidence, metadata, save_file, shared_asset
+from .eligibility import ResearchEligibility, instrument_keys
 
 
 REVIEW_ROLES = {"professional": "analyst_reviewer", "compliance": "compliance_reviewer"}
-READ_ROLES = frozenset({"analyst", *REVIEW_ROLES.values()})
+READ_ROLES = frozenset({"analyst", "research_supervisor", *REVIEW_ROLES.values()})
 REVIEWABLE = {"draft", "in_review", "changes_requested"}
+M06_STEPS = {
+    "return_to_source": "returned", "respond_issues": "responded", "resolve_issues": "issues_resolved",
+    "confirm_takeover": "taken_over", "not_adopt": "not_adopted",
+}
 PROVENANCE = "ux4-research-draft-provenance"
 CHECKLIST = "ux4-research-review-checklist"
+TAKEOVER = "ux5-research-takeover"
+CLOSURE = "ux5-research-closure"
+# M07 commands that must respect what was decided on the research page.
+GATED = frozenset({"create_report_version", "record_report_review", "freeze_report_version", "request_analyst_signature"})
+UNSIGNED = REVIEWABLE | {"ready_to_sign"}
 
 
 class DecisionReadPort(Protocol):
@@ -42,6 +55,12 @@ class Scope:
     decision: dict[str, Any] | None
     source: AssetRecord | None
     customer_id: str | None = None
+    # M05's own case, when this research came from a decision. Its end also ends the research.
+    origin: Any = None
+
+    @property
+    def closed(self) -> bool:
+        return self.case.status in {"closed", "rejected"} or bool(self.origin and self.origin.terminal)
 
 
 @dataclass
@@ -75,8 +94,9 @@ class MemberAssets:
 
 
 class ResearchWorkbench:
-    def __init__(self, world: SyntheticWorld) -> None:
+    def __init__(self, world: SyntheticWorld, eligibility: ResearchEligibility | None = None) -> None:
         self.world = world
+        self.eligibility = eligibility or ResearchEligibility(None)
         self._lock = RLock()
         self._member_assets: dict[tuple[str, str], AssetRecord] = {}
         self._replays: dict[tuple[str, str, str, str], tuple[str, dict[str, Any], int]] = {}
@@ -107,7 +127,8 @@ class ResearchWorkbench:
             raise self._not_found()
         professional = "analyst_reviewer" in roles and case.professional_reviewer_id in (None, actor)
         compliance = "compliance_reviewer" in roles
-        if not (signature or professional or compliance or ("analyst" in roles and case.assignee_id == actor)):
+        if not (signature or professional or compliance or "research_supervisor" in roles
+                or ("analyst" in roles and case.assignee_id == actor)):
             raise self._not_found()
         candidate = self._binding("M05").repository.read(lambda state: state.candidates.get((tenant, case.candidate_id)))
         if (candidate is None or candidate.tenant_id != tenant or case.tenant_id != tenant or case.id != case_id
@@ -138,8 +159,11 @@ class ResearchWorkbench:
                     or not (sha256(source.content.encode()).hexdigest() == source.sha256
                             == case.content_sha256 == candidate.content_sha256)):
                 raise self._not_found()
-            return Scope(case, candidate, decision, source, owner)
+            return Scope(case, candidate, decision, source, owner, self._origin(case))
         raw = port.get_case_for_review(tenant, case.id) if port is not None else None
+        origin = self._origin(case)
+        if raw is None and origin and (origin.terminal or case.status == "rejected"):
+            license_scope = ""  # The decision ended. The research stays readable as history.
         decision = self._decision(tenant, case, license_scope, raw)
         if decision is not None and decision["portfolio_kind"] == "member":
             raise self._not_found()
@@ -147,7 +171,16 @@ class ResearchWorkbench:
             asset for key, asset in tuple(self.world.assets.items())
             if key == asset.asset_id and shared_asset(asset, case.content_sha256)
         ), None)
-        return Scope(case, candidate, decision, source)
+        return Scope(case, candidate, decision, source, None, origin)
+
+    def _origin(self, case):
+        inbox = self.world.service("M05", "delivery_decisions")
+        if inbox is None:
+            return None
+        return inbox.repository.read(lambda store: next((
+            row for row in store.cases.values()
+            if row.source.tenant_id == case.tenant_id and row.review_case_id == case.id
+        ), None))
 
     def authorize_report(self, context, operation, case_id, report, versions, request, signer, store):
         """M07 keeps RBAC and CAS. Resolve confidential lineage even for receipts."""
@@ -172,6 +205,7 @@ class ResearchWorkbench:
                     or any(self.world.assets[key].customer_id for key in ids + [v.report_asset_id for v in versions]
                            if key in self.world.assets)):
                 raise self._not_found()
+            self._gate(operation, case, versions, request)
             return
 
         # A callback retains its authenticated service identity. Only the stored
@@ -209,6 +243,43 @@ class ResearchWorkbench:
         owned = MemberAssets(self.world, scope.customer_id, self._binding("M07").services["service"].assets)
         if any(not owned.exists(tenant, key) for key in ids):
             raise self._not_found()
+        self._gate(operation, scope.case, versions, request)
+
+    def _gate(self, operation: str, case, versions, request: dict) -> None:
+        """The same stops for every M07 entry, not only for the buttons on the research page."""
+        if operation not in GATED or request.get("research_intake_only"):
+            return
+        if case.status == "rejected":
+            raise ConflictError("本研究已不採用，不能再覆核、凍結或簽署。", code="research_not_adopted")
+        target = next((row for row in versions if row.id == request.get("report_version_id", request.get("supersedes_version_id"))), None)
+        if operation == "record_report_review":
+            if target and self._rejected(target):
+                raise ConflictError("此版已不予確認，請由分析師建立新版或不採用。", code="research_version_rejected")
+            return
+        if target and target.research_intake_only and operation == "freeze_report_version":
+            return  # M07 refuses an unscoped draft itself.
+        stop = self.signing_stop(case, target, signing=operation == "request_analyst_signature")
+        if stop:
+            raise ConflictError(stop[1], code=stop[0])
+
+    def signing_stop(self, case, version, *, signing: bool) -> tuple[str, str] | None:
+        """What on the research page still stands between this version and a signature."""
+        open_issues = [row for row in issue_log.unresolved(self._issues(case)) if version is None
+                       or row["version_number"] is None or row["version_number"] <= version.version_number]
+        if open_issues:
+            return "research_issues_open", f"仍有 {len(open_issues)} 項退修問題未解決，請回研究頁處理。"
+        if signing or version is None or case.assignee_id is None:
+            return None
+        if self._takeover(case, version)["required"]:
+            return "research_takeover_unconfirmed", "案件已改派，請由接手分析師先重新確認目前版本。"
+        if self._denial(case, case.assignee_id, self._instruments(case)):
+            return "research_assignee_conflict", "承辦分析師目前不適任本標的，請由研究主管改派。"
+        return None
+
+    def _rejected(self, version) -> bool:
+        return self._binding("M07").repository.read(lambda state: any(
+            row.tenant_id == version.tenant_id and row.report_version_id == version.id and row.decision == "reject"
+            for row in state.reviews.values()))
 
     def _decision(self, tenant: str, case: Any, license_scope: str, raw: dict | None) -> dict[str, Any] | None:
         if raw is None:
@@ -223,6 +294,7 @@ class ResearchWorkbench:
             "id": raw["id"], "event_id": event["event_id"], "event_sha256": event["payload_sha256"],
             "portfolio_kind": portfolio["kind"], "portfolio_ref": portfolio["portfolio_ref"],
             "instrument": event["instrument"], "data_at": event["data_at"], "decided_at": event["decided_at"],
+            "decision_type": event.get("decision_type"), "rationale": event.get("rationale"),
             "conflict_pending": raw["conflict_pending"],
             "linked_report_version_id": linked["report_version_id"] if linked else None,
         }
@@ -307,13 +379,89 @@ class ResearchWorkbench:
     @staticmethod
     def _editable(scope: Scope) -> bool:
         return (
-            scope.case.status not in {"closed", "rejected"} and not scope.case.stale
+            not scope.closed and not scope.case.stale
             and scope.candidate.status == "ready" and not (scope.decision and scope.decision["conflict_pending"])
         )
 
-    def _review_types(self, principal: Principal, scope: Scope, version) -> list[str]:
+    # ---- people, issues and history of one case --------------------------
+
+    def _case_instruments(self, case, report=None) -> list[dict[str, Any]]:
+        if report is None:
+            report = self._binding("M07").repository.read(lambda state: max(
+                (row for row in state.reports.values() if row.tenant_id == case.tenant_id and row.review_case_id == case.id),
+                key=lambda row: (row.created_at, row.id), default=None))
+        origin = self._origin(case)
+        return [*(report.instrument_refs if report else []), *([origin.event["instrument"]] if origin else [])]
+
+    def _instruments(self, case, report=None) -> frozenset[str]:
+        return instrument_keys(self._case_instruments(case, report))
+
+    def _denial(self, case, actor: str, instruments: frozenset[str], *, writer: bool = True) -> str | None:
+        return self.eligibility.denial(case.tenant_id, actor, instruments, utc_now(), writer=writer)
+
+    def assignee_denial(self, case, actor: str) -> str | None:
+        """For M06 assignment. A case without a known instrument is checked again when it gets one."""
+        return self._denial(case, actor, self._instruments(case))
+
+    def _previous_case(self, case):
+        """The case of the source version this one replaced."""
+        def read(state):
+            candidate = state.candidates.get((case.tenant_id, case.candidate_id))
+            return state.candidates.get((case.tenant_id, candidate.supersedes_candidate_id)) if candidate else None
+
+        previous = self._binding("M05").repository.read(read)
+        if previous is None or previous.review_case_id is None:
+            return None
+        return self._binding("M06").repository.read(lambda state: state.cases.get((case.tenant_id, previous.review_case_id)))
+
+    def _issues(self, case) -> list[dict[str, Any]]:
+        chain, current = set(), case
+        while current is not None and current.id not in chain:
+            chain.add(current.id)
+            current = self._previous_case(current)
+        return issue_log.fold(
+            entry for asset in tuple(self.world.assets.values()) if asset.label == issue_log.LABEL
+            for record in [json.loads(asset.content)] if record["case_id"] in chain for entry in record["entries"]
+        )
+
+    def _record_issues(self, scope: Scope, principal: Principal, entries: list[dict[str, Any]], correlation: str) -> None:
+        if entries:
+            self._file(scope, principal, issue_log.LABEL, self._signed_entries(principal, entries), str(uuid4()), correlation)
+
+    @staticmethod
+    def _signed_entries(principal: Principal, entries: list[dict[str, Any]]) -> dict[str, Any]:
+        now = wire_time(utc_now())
+        return {"entries": [{**entry, "actor_id": str(principal.actor_id), "at": now} for entry in entries]}
+
+    def _file(self, scope: Scope, principal: Principal, label: str, record: dict[str, Any], asset_id: str, correlation: str) -> None:
+        """Keep what a step was based on. Members' research stays under the same owner."""
+        self._remember(scope, self.world.register_asset(
+            label, asset_id=asset_id, customer_id=scope.customer_id,
+            classification="customer_confidential" if scope.customer_id else "research_confidential",
+            content=json.dumps({"case_id": scope.case.id, "actor_id": str(principal.actor_id), "correlation_id": correlation,
+                                **record}, ensure_ascii=False, sort_keys=True)))
+
+    def _records(self, label: str, case) -> list[dict[str, Any]]:
+        return [record for asset in tuple(self.world.assets.values()) if asset.label == label
+                for record in [json.loads(asset.content)] if record["case_id"] == case.id]
+
+    def _takeover(self, case, version) -> dict[str, Any]:
+        """A new analyst answers for the version in use only after confirming it. Earlier reviews stay as reference."""
+        mine = version is None or case.assignee_id in (None, version.created_by)
+        confirmed = next((row for row in reversed(self._records(TAKEOVER, case)) if version is not None
+                          and row["actor_id"] == case.assignee_id and row["version_id"] == version.id
+                          and row["bundle_manifest_sha256"] == version.bundle_manifest_sha256), None)
+        return {
+            "required": not mine and confirmed is None and version.status in UNSIGNED,
+            "previous_author_id": None if mine else version.created_by,
+            "confirmed_at": confirmed["confirmed_at"] if confirmed else None,
+        }
+
+    def _review_types(self, principal: Principal, scope: Scope, version, reviews) -> list[str]:
         actor = str(principal.actor_id)
-        if not self._editable(scope) or version.created_by == actor or version.status not in REVIEWABLE:
+        if (not self._editable(scope) or version.created_by == actor or version.status not in REVIEWABLE
+                or any(row.decision == "reject" for row in reviews)
+                or self._denial(scope.case, actor, self._instruments(scope.case), writer=False)):
             return []
         return [kind for kind, role in REVIEW_ROLES.items() if role in principal.roles
                 and (kind != "professional" or scope.case.professional_reviewer_id in (None, actor))]
@@ -348,6 +496,8 @@ class ResearchWorkbench:
         service = self._report_service(scope)
         if not service.review_cases.exists(tenant, case.id) or not service.candidates.exists(tenant, candidate.id):
             raise PlatformError(409, "RESEARCH_REVIEW_NOT_READY", "案件與候選尚未交給正式研究，請回來源核對。")
+        if self._denial(case, case.assignee_id, self._instruments(case)):
+            raise PlatformError(409, "RESEARCH_ASSIGNEE_BLOCKED", "目前不適任本標的，請由研究主管改派合格分析師。")
         now = utc_now()
         committed = candidate.source_committed_at
         if (not candidate.source_available_at or not candidate.source_occurred_at
@@ -418,30 +568,231 @@ class ResearchWorkbench:
         if base_asset_id is not None and base_asset_id not in assets:
             raise self._not_found()
         base = assets.get(base_asset_id)
+        issues = self._issues(scope.case)
+        pending = issue_log.unresolved(issues)
+        takeover = self._takeover(scope.case, current)
+        current_reviews = reviews[current.id] if current else []
         value = {
             "review_case_id": scope.case.id, "candidate_id": scope.case.candidate_id, "assignee_id": scope.case.assignee_id,
             "source_ref": scope.case.current_artifact_ref(),
             "source_artifact": metadata(scope.source, "source-research.txt") if scope.source else None,
-            "decision": scope.decision, "source_needs_attention": not self._editable(scope),
+            "decision": scope.decision, "source_needs_attention": not scope.closed and not self._editable(scope),
             "report": {"id": report.id, "title": report.title, "current_version_id": report.current_version_id} if report else None,
             "versions": [self._version(row, assets, reviews[row.id]) for row in reversed(versions)],
             "selected_version_id": selected.id if selected is not None else None,
             "preview": preview[0].content if preview is not None else None,
             "comparison_base_asset_id": base_asset_id,
-            "comparison": compare(base[0], preview[0]) if base and preview else None,
-            "allowed_upload": self._editable(scope) and scope.case.assignee_id == str(principal.actor_id) and "analyst" in principal.roles,
-            "allowed_reviews": self._review_types(principal, scope, current) if current and selected == current else [],
+            "comparison": compare(base[0], preview[0], *self._signals(versions, base_asset_id, selected)) if base and preview else None,
+            "allowed_upload": self._may_write(principal, scope),
+            "allowed_reviews": self._review_types(principal, scope, current, current_reviews) if current and selected == current else [],
             "allowed_publication_scope": bool(
                 current and selected == current and current.research_intake_only
-                and self._scope_ready_for_publication(principal, scope, current, reviews[current.id])
+                and self._scope_ready_for_publication(principal, scope, current, current_reviews)
             ),
+            "due_at": scope.origin.deadline["due_at"] if scope.origin and scope.origin.deadline else None,
+            "open_issues": pending, "resolved_issues": [row for row in issues if row["state"] == "resolved"],
+            "download_scope": self._download_scope(scope, versions),
+            "source_changes": self._source_changes(scope, current),
+            "continued_from": self._continued_from(scope.case),
+            "takeover": takeover,
+            "eligibility": self._eligibility(principal, scope),
+            "review_requirement": self._requirement(current, current_reviews),
+            "signing": self._signing(principal, scope, current, current_reviews),
+            "closure": self._closure(scope),
         }
+        value["stage"] = self._stage(value, scope, current)
+        value["allowed_actions"] = self._case_actions(principal, scope, current, value, {row.status for row in versions})
         if not report and not scope.customer_id:
             try:
                 value["adoption"] = self._adoption(principal, scope, preview=True)
             except PlatformError as exc:
                 value["adoption_blocker"] = exc.detail
         return value, self._etag(scope, report)
+
+    def _may_write(self, principal: Principal, scope: Scope) -> bool:
+        actor = str(principal.actor_id)
+        return (self._editable(scope) and scope.case.assignee_id == actor and "analyst" in principal.roles
+                and not self._denial(scope.case, actor, self._instruments(scope.case)))
+
+    @staticmethod
+    def _signals(versions: list, base_asset_id: str | None, selected) -> tuple[str | None, str | None]:
+        """The customer wording belongs to the version, not to the file. Two versions can share one file."""
+        if selected is None:
+            return None, None
+        base = next((row for row in reversed(versions) if row.report_asset_id == base_asset_id
+                     and row.version_number < selected.version_number), None)
+        return base.channel_texts[0]["body"] if base else None, selected.channel_texts[0]["body"]
+
+    def _download_scope(self, scope: Scope, versions: list) -> list[dict[str, Any]]:
+        """What may leave the platform for the analyst's own tool, and what stays inside."""
+        def row(role, name, asset_id, reason=None):
+            return {"role": role, "name": name, "asset_id": asset_id, "downloadable": asset_id is not None, "reason": reason}
+
+        own = "member_private" if scope.customer_id else "common_research"
+        shared_source = scope.candidate.customer_distribution_allowed and scope.candidate.license_scope_ref == SHARED_DISTRIBUTION_SCOPE
+        rows = [row(own, name, asset.asset_id) for asset, name in self._available(scope, versions).values()
+                if not scope.source or asset.asset_id != scope.source.asset_id]
+        if scope.source:
+            rows.insert(0, row("common_research" if shared_source else "internal_source", "source-research.txt",
+                               scope.source.asset_id, None if shared_source else "來源收件摘要，僅供核對原件"))
+        attached = scope.origin.event["evidence"] if scope.origin else scope.candidate.raw_evidence_refs
+        rows.extend(row("internal_source", f"來源附件 {number}", None, "僅供內部取證，沒有對外或個人工具的使用授權")
+                    for number, _ in enumerate(attached, 1))
+        linked = scope.decision and scope.decision["linked_report_version_id"]
+        if linked:
+            rows.append(row("common_research", "引用的正式研究", None, "請由正式研究版次開啟"))
+        return rows
+
+    def _source_changes(self, scope: Scope, current) -> dict[str, Any] | None:
+        """What changed under the review, so the analyst compares it instead of only being stopped."""
+        if scope.case.stale:
+            found = self._replacement(scope.case)
+            if found is None:
+                return {"kind": "candidate", "fields": [], "comparison": None, "continue_case_id": None, "ready": False}
+            new, successor = found
+            old = scope.candidate
+            fields = [
+                {"field": name, "before": before, "after": after} for name, before, after in (
+                    ("version", str(old.external_version), str(new.external_version)),
+                    ("content", old.content_sha256, new.content_sha256),
+                    ("data_at", wire_time(old.source_available_at), wire_time(new.source_available_at)),
+                    ("created_at", wire_time(old.source_occurred_at), wire_time(new.source_occurred_at)),
+                    ("license", old.license_scope_ref, new.license_scope_ref),
+                ) if before != after
+            ]
+            files = [next((asset for asset in tuple(self.world.assets.values()) if shared_asset(asset, digest)), None)
+                     for digest in (old.content_sha256, new.content_sha256)]
+            return {
+                "kind": "candidate", "fields": fields,
+                "comparison": compare(*files) if not scope.customer_id and all(files) else None,
+                "continue_case_id": successor.id if successor and successor.assignee_id == scope.case.assignee_id else None,
+                "ready": bool(successor and new.status == "ready" and successor.assignee_id in (None, scope.case.assignee_id)),
+            }
+        noted = next((note for key in (current.evidence_snapshot_asset_ids if current else [])
+                      if (note := self._note(key, PROVENANCE)) is not None), None)
+        before, after = (noted or {}).get("decision"), scope.decision
+        if not before or not after or before["event_sha256"] == after["event_sha256"]:
+            return None
+        return {
+            "kind": "decision", "comparison": None, "continue_case_id": None, "ready": True,
+            "fields": [{"field": name, "before": _text(before.get(name)), "after": _text(after.get(name))}
+                       for name in ("event_sha256", "decision_type", "rationale", "data_at", "decided_at")
+                       if before.get(name) != after.get(name)],
+        }
+
+    def _replacement(self, case):
+        candidate = self._binding("M05").repository.read(lambda state: (
+            lambda old: old and state.candidates.get((case.tenant_id, old.superseded_by_candidate_id))
+        )(state.candidates.get((case.tenant_id, case.candidate_id))))
+        if candidate is None:
+            return None
+        return candidate, self._binding("M06").repository.read(lambda state: state.cases.get((case.tenant_id, candidate.review_case_id)))
+
+    def _continued_from(self, case) -> dict[str, Any] | None:
+        previous = self._previous_case(case)
+        return {"review_case_id": previous.id, "candidate_id": previous.candidate_id} if previous else None
+
+    def _eligibility(self, principal: Principal, scope: Scope) -> dict[str, Any]:
+        case, instruments = scope.case, self._instruments(scope.case)
+        actor = str(principal.actor_id)
+        supervisor = "research_supervisor" in principal.roles
+        denial = self._denial(case, case.assignee_id, instruments) if case.assignee_id else None
+        available = self.eligibility.analysts(case.tenant_id, instruments, utc_now())
+        return {
+            "checked": bool(instruments),
+            # The reader sees only their own reason. Others get a neutral result.
+            "own_denial": self._denial(case, actor, instruments, writer=False),
+            "assignee_state": "unassigned" if case.assignee_id is None else "blocked" if denial else "clear",
+            "awaiting_qualified_analyst": not scope.closed and (case.assignee_id is None or denial is not None) and not available,
+            "available_analysts": available if supervisor else [],
+        }
+
+    @staticmethod
+    def _requirement(version, reviews: list) -> dict[str, Any] | None:
+        if version is None:
+            return None
+        needed = ["professional", *(["compliance"] if version.requires_compliance_review else [])]
+        last = {row.review_type: row.decision for row in reviews}
+        return {
+            "types": needed, "missing": [kind for kind in needed if last.get(kind) != "approve"],
+            "policy_version": version.review_policy_version,
+            # BIZ-RES-01 is pending. Until it is decided every report needs both reviews.
+            "policy_status": "pending_approval",
+        }
+
+    def _signing(self, principal: Principal, scope: Scope, current, reviews: list) -> dict[str, Any] | None:
+        if current is None or current.research_intake_only:
+            return None
+        stop = self.signing_stop(scope.case, current, signing=False)
+        ready = (current.status == "in_review" and self._editable(scope) and not stop
+                 and not self._requirement(current, reviews)["missing"])
+        return {
+            "report_version_id": current.id, "state": current.status,
+            "blocker": {"code": stop[0], "detail": stop[1]} if stop else None,
+            "can_freeze": ready and scope.case.assignee_id == str(principal.actor_id) and "analyst" in principal.roles,
+        }
+
+    def _closure(self, scope: Scope) -> dict[str, Any] | None:
+        records = self._records(CLOSURE, scope.case)
+        origin = scope.origin
+        if records:
+            record = records[-1]
+            return {
+                "status": "not_adopted", "reason": record["reason"], "actor_id": record["actor_id"],
+                "effective_at": record["closed_at"], "stopped_version_ids": record["stopped_version_ids"],
+                "decision_case_id": origin.id if origin else None,
+                "decision_state": None if origin is None else "stopped" if origin.terminal else "awaiting_supervisor",
+            }
+        if origin is None or not origin.terminal:
+            return None
+        last = origin.timeline[-1]
+        return {
+            "status": "not_adopted" if origin.state == "declined" else "source_ended", "reason": last["reason"],
+            "actor_id": last["actor_id"], "effective_at": last["recorded_at"], "stopped_version_ids": [],
+            "decision_case_id": origin.id, "decision_state": "stopped",
+        }
+
+    @staticmethod
+    def _stage(value: dict[str, Any], scope: Scope, current) -> str:
+        """The one state S06.1 shows first. A stop outranks progress."""
+        if scope.closed:
+            return "closed"
+        if value["eligibility"]["assignee_state"] == "blocked" or value["eligibility"]["awaiting_qualified_analyst"]:
+            return "eligibility_blocked"
+        if value["source_needs_attention"] or value["source_changes"]:
+            return "source_changed"
+        if current is not None and current.status in {"signature_pending", "signed"}:
+            return current.status
+        if value["takeover"]["required"]:
+            return "takeover_required"
+        if value["open_issues"]:
+            return "source_insufficient"
+        if current is None:
+            return "original_available"
+        if current.status == "ready_to_sign":
+            return "ready_to_sign"
+        if value["review_requirement"]["missing"]:
+            return "review_required"
+        return "scope_required" if current.research_intake_only else "ready_to_confirm"
+
+    def _case_actions(self, principal: Principal, scope: Scope, current, value: dict[str, Any], states: set[str]) -> list[str]:
+        if scope.closed or current is not None and current.status not in UNSIGNED:
+            return []
+        actor = str(principal.actor_id)
+        assigned = "analyst" in principal.roles and scope.case.assignee_id == actor
+        writer, raised = value["allowed_upload"], {row["raised_as"] for row in value["open_issues"] if row["state"] == "answered"}
+        side = {"analyst"} if writer else {kind for kind, role in REVIEW_ROLES.items() if role in principal.roles}
+        return [name for name, allowed in (
+            ("return_to_source", writer),
+            ("respond_issues", writer and any(row["state"] == "open" for row in value["open_issues"])),
+            ("resolve_issues", bool(raised & side) and self._editable(scope)
+             and (writer or not value["eligibility"]["own_denial"])),
+            ("confirm_takeover", writer and value["takeover"]["required"]),
+            ("continue_on_source", assigned and scope.case.stale and value["source_changes"]["ready"]),
+            # Signed or possibly signed research is withdrawn or corrected from its publication instead.
+            ("not_adopt", (assigned or "research_supervisor" in principal.roles) and states.isdisjoint({"signature_pending", "signed"})),
+            ("reassign", "research_supervisor" in principal.roles),
+        ) if allowed]
 
     def _version(self, version, assets, reviews):
         file = assets.get(version.report_asset_id)
@@ -476,41 +827,35 @@ class ResearchWorkbench:
         return json.loads(asset.content) if asset and asset.label == label else None
 
     def _scope_ready_for_publication(self, principal: Principal, scope: Scope, version, reviews: list) -> bool:
-        if (
-            "analyst" not in principal.roles or scope.case.assignee_id != str(principal.actor_id)
-            or not self._editable(scope) or version.status != "in_review"
-        ):
-            return False
-        approved = {
-            row.review_type for row in reviews
-            if row.decision == "approve"
-            and row.report_content_sha256 == version.report_content_sha256
-            and row.bundle_manifest_sha256 == version.bundle_manifest_sha256
-        }
-        if not {"professional", "compliance"}.issubset(approved):
-            return False
-        # A prior return/rejection is material unless a later approval by the
-        # same review discipline re-verified this exact draft and manifest.
-        for index, row in enumerate(reviews):
-            if row.decision not in {"request_changes", "reject"}:
-                continue
-            if not any(
-                later.review_type == row.review_type and later.decision == "approve"
-                and later.report_content_sha256 == version.report_content_sha256
-                and later.bundle_manifest_sha256 == version.bundle_manifest_sha256
-                for later in reviews[index + 1:]
-            ):
-                return False
-        return True
+        # The last word of each review discipline counts, on this exact draft and manifest.
+        last = {row.review_type: row.decision for row in reviews
+                if row.report_content_sha256 == version.report_content_sha256
+                and row.bundle_manifest_sha256 == version.bundle_manifest_sha256}
+        return (
+            self._may_write(principal, scope) and version.status == "in_review"
+            and not self._requirement(version, reviews)["missing"] and set(last.values()) == {"approve"}
+            and self.signing_stop(scope.case, version, signing=False) is None
+            # A replaced decision needs a version written for it.
+            and self._source_changes(scope, version) is None
+        )
 
-    def download(self, principal: Principal, case_id: str, asset_id: str):
+    def download(self, principal: Principal, case_id: str, asset_id: str, correlation: str):
         with self._lock:
             scope = self._scope(principal, case_id)
             _report, versions, _reviews = self._report(scope)
             file = self._available(scope, versions).get(asset_id)
             if file is None:
                 raise self._not_found()
+            self._review_service().record_artifact_download(self._review_context(principal), case_id, asset_id,
+                                                            correlation_id=correlation)
             return file
+
+    def _review_service(self):
+        return self._binding("M06").services["service"]
+
+    @staticmethod
+    def _review_context(principal: Principal) -> ReviewActorContext:
+        return ReviewActorContext(str(principal.tenant_id), str(principal.actor_id), principal.roles, purpose="research_workbench")
 
     @staticmethod
     def _context(principal: Principal) -> ActorContext:
@@ -555,8 +900,14 @@ class ResearchWorkbench:
                 return deepcopy(receipt), prior[2], True
             if expected != self._etag(scope, report):
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
+            if scope.closed:
+                raise PlatformError(409, "RESEARCH_CASE_CLOSED", "本研究已結束。新事實請由來源建立新事件，並引用原案。")
             if not self._editable(scope):
                 raise PlatformError(409, "RESEARCH_SOURCE_CHANGED", "請先核對來源版本或決策隔離。")
+            known = self._case_instruments(case, report) + ([body["instrument"]] if body.get("instrument") else [])
+            if self._denial(case, str(principal.actor_id), instrument_keys(known)):
+                raise PlatformError(409, "RESEARCH_ASSIGNEE_BLOCKED", "目前不適任本標的，請由研究主管改派合格分析師。")
+            issues = self._issues(case)
             if adoption:
                 if report:
                     raise PlatformError(409, "RESEARCH_REPORT_EXISTS", "已有報告，請檢視目前版本。")
@@ -564,6 +915,12 @@ class ResearchWorkbench:
                         "change_summary": "直接採用原稿"}
             filename, content = body["filename"], body["content"]
             check_file(filename, content)
+            if not scope.customer_id:
+                check_private({"文件": content, "對客訊號": body["signal_text"], "修改摘要": body["change_summary"],
+                               "標題": body.get("title") or ""}, frozenset(self.world.customer_links.values()))
+            closing = issue_log.resolved(issues, body.get("resolved_issue_ids", []), "analyst", "採用原稿時確認已解決", None,
+                                         all_required=True) if adoption else []
+            answers = issue_log.answered(issues, body.get("issue_responses", []), None)
             current_id = report.current_version_id if report else None
             if current_id != body.get("base_version_id") or current_id and not any(v.id == current_id for v in versions):
                 raise PlatformError(409, "RESEARCH_BASE_MISMATCH", "修訂必須基於同一來源的目前版本。")
@@ -578,6 +935,8 @@ class ResearchWorkbench:
                    v.channel_texts[0]["body"] == body["signal_text"] for v in versions):
                 raise PlatformError(409, "RESEARCH_UNCHANGED", "文件與訊號未改變。")
             report_id, version = self._create_version(principal, scope, report, body, fingerprint, correlation, adoption)
+            made = {"version_id": version["id"], "version_number": version["version_number"]}
+            self._record_issues(scope, principal, [{**entry, **made} for entry in (*closing, *answers)], correlation)
             value, etag = self._view(principal, scope, version["id"])
             assert value["report"]["id"] == report_id
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
@@ -609,7 +968,7 @@ class ResearchWorkbench:
                 "source": scope.case.current_artifact_ref(), "decision": scope.decision,
                 "base_version_id": body.get("base_version_id"), "summary": body["change_summary"],
                 **({"adoption": adoption, "confirmed_at": wire_time(now),
-                    "confirmation": {k: v for k, v in body.items() if k not in {"filename", "content"}}} if adoption else {}),
+                    "confirmation": {k: v for k, v in body.items() if k not in {"filename", "content", "resolved_issue_ids"}}} if adoption else {}),
                 "actor_id": str(principal.actor_id), "correlation_id": correlation,
             }, scope.customer_id)
             self._remember(scope, asset, evidence_record)
@@ -647,7 +1006,7 @@ class ResearchWorkbench:
             kind = body["review_type"]
             if REVIEW_ROLES[kind] not in principal.roles:
                 raise PlatformError(403, "RESEARCH_REVIEW_ROLE_REQUIRED", "請切換到該覆核職務。")
-            report, versions, _reviews = self._report(scope)
+            report, versions, reviews = self._report(scope)
             version = next((row for row in versions if row.id == version_id), None)
             if version is None:
                 raise self._not_found()
@@ -660,10 +1019,11 @@ class ResearchWorkbench:
                 return deepcopy(prior[1]), prior[2], True
             if version.version != expected or report.current_version_id != version.id:
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "報告或覆核版本已更新，請重新載入。")
-            if kind not in self._review_types(principal, scope, version):
-                raise PlatformError(409, "RESEARCH_REVIEW_UNAVAILABLE", "目前來源或報告狀態不可覆核。")
+            if kind not in self._review_types(principal, scope, version, reviews[version.id]):
+                raise PlatformError(409, "RESEARCH_REVIEW_UNAVAILABLE", "目前來源、報告狀態或覆核人資格不可覆核。")
             if body["disposition"] == "approve" and not all(body["checklist"].values()):
                 raise PlatformError(422, "RESEARCH_CHECKLIST_REQUIRED", "核可前須確認來源、數值和風險。")
+            entries = self._review_entries(self._issues(scope.case), body, kind, version)
             checklist = evidence(self.world, CHECKLIST, {
                 "case_id": case_id, "version_id": version.id, "manifest_sha256": version.bundle_manifest_sha256,
                 "checklist": body["checklist"], "disposition": body["disposition"], "note": body["note"],
@@ -682,9 +1042,110 @@ class ResearchWorkbench:
                 }, expected_version=version.version, idempotency_key=f"research-review:{fingerprint}", correlation_id=correlation)
             except DomainError as exc:
                 raise PlatformError(exc.status, exc.code, "M07 未接受此覆核。") from exc
+            self._record_issues(scope, principal, entries, correlation)
             value, etag = self._view(principal, scope, version.id)
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
             return value, etag, False
+
+    @staticmethod
+    def _review_entries(issues: list[dict[str, Any]], body: dict, kind: str, version) -> list[dict[str, Any]]:
+        if body["disposition"] == "approve":
+            if body.get("issues"):
+                raise PlatformError(422, "RESEARCH_ISSUES_OPEN", "核可時不可同時提出退修問題。")
+            # A client that does not name the issues cannot close them. They stay open and block the next step.
+            return [] if body.get("resolved_issue_ids") is None else issue_log.resolved(
+                issues, body["resolved_issue_ids"], kind, body["note"], version, all_required=True)
+        if body.get("resolved_issue_ids"):
+            raise PlatformError(422, "RESEARCH_ISSUES_OPEN", "退回時請改以新的退修問題或原問題說明。")
+        asked = body.get("issues") or [{"category": "other", "description": body["note"], "responsible_role": "analyst"}]
+        return issue_log.raised(issues, asked, kind, version)
+
+    # ---- steps that move the case without a new report version ------------
+
+    def step(self, principal: Principal, case_id: str, name: str, body: dict, expected: int, key: str, correlation: str):
+        """One return, answer, resolution, takeover or end, with the same receipt rules as every other command."""
+        with self._lock:
+            scope = self._scope(principal, case_id)
+            replay_key, fingerprint, prior = self._replay(principal, name, key, {"case_id": case_id, **body})
+            if prior:
+                return deepcopy(prior[1]), prior[2], True
+            report, versions, _reviews = self._report(scope)
+            if expected != self._etag(scope, report):
+                raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
+            current = next((row for row in versions if report and row.id == report.current_version_id), None)
+            view, _ = self._view(principal, scope)
+            if name not in view["allowed_actions"]:
+                raise self._refusal(principal, scope, current)
+            issues, now = self._issues(scope.case), wire_time(utc_now())
+            entries, label = [], issue_log.LABEL
+            if name == "return_to_source":
+                entries = issue_log.raised(issues, body["issues"], "analyst", current)
+            elif name == "respond_issues":
+                entries = issue_log.answered(issues, body["responses"], None)
+            elif name == "resolve_issues":
+                side = "analyst" if view["allowed_upload"] else next(
+                    kind for kind, role in REVIEW_ROLES.items() if role in principal.roles)
+                entries = issue_log.resolved(issues, body["issue_ids"], side, body["note"], current, all_required=False)
+            elif name == "confirm_takeover":
+                if body["report_version_id"] != current.id:
+                    raise PlatformError(412, "RESEARCH_VERSION_STALE", "目前版本已更新，請重新檢視後確認。")
+                label, record = TAKEOVER, {"version_id": current.id, "bundle_manifest_sha256": current.bundle_manifest_sha256,
+                                           "note": body["note"], "confirmed_at": now}
+            else:
+                label, record = CLOSURE, {"reason": body["reason"], "closed_at": now,
+                                          "stopped_version_ids": [row.id for row in versions if row.status in UNSIGNED]}
+            if label == issue_log.LABEL:
+                record = self._signed_entries(principal, entries)
+            asset_id = str(uuid4())
+            try:
+                if name == "not_adopt":
+                    # The decision ends first. Should the second write fail, repeating this command completes it.
+                    self._stop_decision(principal, scope, body["reason"], fingerprint, correlation)
+                self._review_service().record_research_step(
+                    self._review_context(principal), case_id, M06_STEPS[name], asset_id,
+                    expected_version=scope.case.version, idempotency_key=f"research-step:{fingerprint}", correlation_id=correlation)
+            except ReviewDomainError as exc:
+                raise PlatformError(exc.status, exc.code, "研究案件未接受此操作，請重新載入。") from exc
+            self._file(scope, principal, label, record, asset_id, correlation)
+            case = self._binding("M06").repository.read(lambda state: state.cases[scope.case.tenant_id, case_id])
+            value, etag = self._view(principal, replace(scope, case=case, origin=self._origin(case)))
+            self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
+            return value, etag, False
+
+    def _refusal(self, principal: Principal, scope: Scope, current) -> PlatformError:
+        if scope.closed:
+            return PlatformError(409, "RESEARCH_CASE_CLOSED", "本研究已結束。新事實請由來源建立新事件，並引用原案。")
+        if current is not None and current.status == "signature_pending":
+            return PlatformError(409, "RESEARCH_SIGNATURE_PENDING", "簽署結果待查，請先查詢原簽署。")
+        if current is not None and current.status not in UNSIGNED:
+            return PlatformError(409, "RESEARCH_ALREADY_SIGNED", "本版已簽署。需要更正時請上傳新版，或由發布頁辦理撤回與更正。")
+        if self._editable(scope) and scope.case.assignee_id != str(principal.actor_id) and "analyst" in principal.roles:
+            return PlatformError(403, "RESEARCH_AUTHOR_REQUIRED", "請由案件指派的分析師操作。")
+        return PlatformError(409, "RESEARCH_ACTION_UNAVAILABLE", "目前案件狀態或職務不能執行此操作，請重新載入。")
+
+    def _stop_decision(self, principal: Principal, scope: Scope, reason: str, key: str, correlation: str) -> None:
+        """End the decision with the research. M05 decides who may do that."""
+        inbox = self.world.service("M05", "delivery_decisions")
+        origin = scope.origin
+        if inbox is None or origin is None or origin.terminal or "research_supervisor" not in principal.roles:
+            return
+        inbox.act(principal, origin.id, {"action": "decline", "reason": reason}, origin.version,
+                  f"research-decline:{key}", correlation)
+
+    def continue_on_source(self, principal: Principal, case_id: str, expected: int, key: str, correlation: str) -> dict[str, Any]:
+        """Go on with the replacement in the case M06 opened for it. The old case keeps its own history."""
+        with self._lock:
+            scope = self._scope(principal, case_id)
+            report, _versions, _reviews = self._report(scope)
+            try:
+                done = self._review_service().continue_on_replacement(
+                    self._review_context(principal), case_id, idempotency_key=f"research-continue:{key}", correlation_id=correlation,
+                ) if expected == self._etag(scope, report) else None
+            except ReviewDomainError as exc:
+                raise PlatformError(exc.status, exc.code, "新版來源尚未可接續，請重新核對來源。") from exc
+            if done is None:
+                raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
+            return {"review_case_id": done.data["id"], "continued_from": case_id}
 
     def set_publication_scope(
         self, principal: Principal, case_id: str, version_id: str, body: dict,
@@ -719,6 +1180,11 @@ class ResearchWorkbench:
                 raise PlatformError(409, "RESEARCH_SUBSTANTIVE_REVIEW_REQUIRED", "需完成來源、數值與風險的獨立實質覆核。")
             if scope.decision is None:
                 raise PlatformError(409, "RESEARCH_DECISION_SCOPE_REQUIRED", "沒有可確認的決策事件與投組範圍。")
+            if body.get("common_reading") and scope.customer_id:
+                raise PlatformError(422, "RESEARCH_COMMON_READING_PRIVATE", "會員專屬研究不可開放共同閱讀。")
+            if not scope.customer_id:
+                check_private({"對客訊號": body["signal_text"], "建議理由": body["rationale"]},
+                              frozenset(self.world.customer_links.values()))
             if body["action"] != "entry" and not body.get("supersedes_recommendation_version_id"):
                 raise PlatformError(422, "RESEARCH_RECOMMENDATION_LINEAGE_REQUIRED", "更新、出場、持有或更正須指定被延續的建議版本。")
 
@@ -790,6 +1256,7 @@ class ResearchWorkbench:
                         "recommendation_version_ids": [reserved_recommendation_id],
                     }],
                     "audience_policy": {**policy_base, "audience_policy_sha256": canonical_hash(policy_base)},
+                    **({"common_reading": body["common_reading"]} if body.get("common_reading") else {}),
                     "valid_from": body["valid_from"], "valid_until": body["valid_until"],
                     "supersedes_version_id": version.id,
                 }, expected_version=report.version, idempotency_key=f"research-publication-report:{fingerprint}",
@@ -817,3 +1284,7 @@ class ResearchWorkbench:
     @staticmethod
     def _report_instrument_type(report) -> str:
         return report.instrument_refs[0]["instrument_type"]
+
+
+def _text(value: Any) -> str | None:
+    return None if value is None else str(value)

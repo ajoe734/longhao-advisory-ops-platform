@@ -124,6 +124,7 @@ class ReportSignatureService:
         environment: str = "test",
         eligibility: SigningEligibilityPort | None = None,
         report_access: Callable[..., None] | None = None,
+        requires_compliance_review: Callable[[AdvisoryReport, dict[str, Any] | None], bool] | None = None,
     ) -> None:
         required_adapters = (repository, signature_provider, qualifications, assets, review_cases, candidates)
         if environment == "production" and (
@@ -136,6 +137,8 @@ class ReportSignatureService:
         self.qualifications = qualifications
         self.eligibility = eligibility
         self.report_access = report_access
+        # BIZ-RES-01 is pending. Until a policy is approved every report needs the second review.
+        self.requires_compliance_review = requires_compliance_review or (lambda report, decision_scope: True)
         self.assets = assets
         self.review_cases = review_cases
         self.candidates = candidates
@@ -255,9 +258,9 @@ class ReportSignatureService:
         allowed = {
             "source_candidate_id", "source_artifact_ref", "report_asset_id", "report_content_sha256",
             "evidence_snapshot_asset_ids", "recommendation_version_ids", "channel_texts", "audience_policy",
-            "valid_from", "valid_until", "supersedes_version_id", "decision_scope",
+            "valid_from", "valid_until", "supersedes_version_id", "decision_scope", "common_reading",
         }
-        required = allowed - {"supersedes_version_id", "decision_scope"}
+        required = allowed - {"supersedes_version_id", "decision_scope", "common_reading"}
         self._body(body, allowed, required)
         source_candidate_id = require_uuid(body["source_candidate_id"], "source_candidate_id")
         decision_scope = self._validate_decision_scope(body.get("decision_scope"))
@@ -293,6 +296,7 @@ class ReportSignatureService:
             raise ValidationError("channel_texts must contain 1 to 8 items", field_name="channel_texts")
         channel_texts = [self._validate_channel_text(item, index) for index, item in enumerate(channel_texts_in)]
         audience_policy = self._validate_audience_policy(body["audience_policy"])
+        common_reading = self._validate_common_reading(context.tenant_id, body.get("common_reading"), decision_scope, evidence_ids)
         valid_from = self._parse_time(body["valid_from"], "valid_from")
         valid_until = self._parse_time(body["valid_until"], "valid_until")
         if valid_until <= valid_from:
@@ -319,6 +323,7 @@ class ReportSignatureService:
             # portfolio part of the same immutable package as the report,
             # client text and audience rule.
             **({"decision_scope": decision_scope} if decision_scope is not None else {}),
+            **({"common_reading": common_reading} if common_reading is not None else {}),
         }
 
         def mutate(state: StoreState) -> _Outcome:
@@ -345,6 +350,7 @@ class ReportSignatureService:
                 supersedes_version_id=supersedes_version_id, created_at=now, updated_at=now,
                 research_intake_only=research_intake_only,
                 decision_scope=decision_scope,
+                requires_compliance_review=self.requires_compliance_review(report, decision_scope) is not False,
             )
             state.versions[(context.tenant_id, version.id)] = version
             report.current_version_id = version.id
@@ -530,6 +536,21 @@ class ReportSignatureService:
             raise ConflictError("report version is not ready to sign", code="report_version_not_ready_to_sign")
         return version
 
+    def _confirmed_version(
+        self, state: StoreState, context: ActorContext, report_version_id: str, expected_version: int | None,
+        report_content_sha256: str, bundle_manifest_sha256: str, required_review_ids: list[str], credential_id: str,
+    ) -> ReportVersion:
+        """Exactly the package the signer confirmed, still theirs to sign."""
+        version = self._signable_version(state, context, report_version_id, expected_version)
+        if version.report_content_sha256 != report_content_sha256 or version.bundle_manifest_sha256 != bundle_manifest_sha256:
+            raise ConflictError("content has changed since freeze", code="content_changed_since_freeze")
+        if sorted(version.required_review_ids) != required_review_ids:
+            raise ValidationError("required_review_ids does not match the frozen review set", code="required_reviews_mismatch")
+        denial = self._signing_denial(state, version, context.actor_id, credential_id, self._clock())
+        if denial:
+            raise ForbiddenError("current staff policy does not authorize this signing work", code=denial)
+        return version
+
     def preview_signing(
         self, context: ActorContext, report_version_id: str, body: dict[str, Any], *, expected_version: int | None,
     ) -> ServiceResponse:
@@ -638,15 +659,10 @@ class ReportSignatureService:
             return replay
 
         def check_signable(state: StoreState) -> ReportVersion:
-            version = self._signable_version(state, context, report_version_id, expected_version)
-            if version.report_content_sha256 != report_content_sha256 or version.bundle_manifest_sha256 != bundle_manifest_sha256:
-                raise ConflictError("content has changed since freeze", code="content_changed_since_freeze")
-            if sorted(version.required_review_ids) != required_review_ids:
-                raise ValidationError("required_review_ids does not match the frozen review set", code="required_reviews_mismatch")
-            denial = self._signing_denial(state, version, context.actor_id, credential_id, self._clock())
-            if denial:
-                raise ForbiddenError("current staff policy does not authorize this signing work", code=denial)
-            return version
+            return self._confirmed_version(
+                state, context, report_version_id, expected_version, report_content_sha256, bundle_manifest_sha256,
+                required_review_ids, credential_id,
+            )
 
         try:
             self.repository.read(check_signable)
@@ -1404,6 +1420,25 @@ class ReportSignatureService:
             "channel": item["channel"], "locale": item["locale"], "body": body, "body_sha256": item["body_sha256"],
             "template_version": template_version, "recommendation_version_ids": recommendation_version_ids,
         }
+
+    def _validate_common_reading(
+        self, tenant_id: str, item: Any, decision_scope: dict[str, Any] | None, evidence_ids: list[str],
+    ) -> dict[str, Any] | None:
+        """Reading the report body is separate from receiving the advice, and is reviewed and signed with it."""
+        if item is None:
+            return None
+        if not isinstance(item, dict) or set(item) != {"source_distribution_ref"}:
+            raise ValidationError("common_reading must name the source distribution authorization", field_name="common_reading")
+        reference = item["source_distribution_ref"]
+        if not isinstance(reference, str) or not 1 <= len(reference.strip()) <= 200:
+            raise ValidationError("source_distribution_ref must contain 1 to 200 characters", field_name="common_reading.source_distribution_ref")
+        if decision_scope is not None and decision_scope["portfolio_kind"] == "member":
+            raise ValidationError("member research cannot be opened for common reading", code="common_reading_private", field_name="common_reading")
+        digests = [self.assets.sha256_of(tenant_id, key) for key in sorted(set(evidence_ids))]
+        if any(digest is None for digest in digests):
+            raise ValidationError("common reading needs a digest for every attachment", code="evidence_not_found", field_name="evidence_snapshot_asset_ids")
+        return {"classification": "common_research_body", "audience": "active_members",
+                "source_distribution_ref": reference.strip(), "evidence_sha256": digests}
 
     def _validate_audience_policy(self, item: Any) -> dict[str, Any]:
         self._body(item, {"policy_id", "policy_version", "service_codes", "required_entitlement_state", "restriction_policy_version", "audience_policy_sha256"},
