@@ -56,7 +56,7 @@ const review = id => send("internal-auditor", `${base}/materials/${id}/usage-rev
 const exact = row => ({ revision: row.revision, revision_sha256: row.revision_sha256 });
 
 const content = "合成素材內文。模擬績效不代表未來表現。";
-async function approved(extra = {}) {
+async function submitted(extra = {}) {
   const title = fresh("合成素材");
   let view = await send("marketing", base + "/materials", {
     title, purpose: "advertisement", audience: "prospects", channel: "website", service_scope: "existing_services",
@@ -64,6 +64,10 @@ async function approved(extra = {}) {
     source_ref: "campaign-synthetic", content_asset_id: await upload("marketing", content), ...extra });
   const path = `${base}/materials/${view.id}`;
   view = await send("marketing", path + "/submissions", exact(view.versions[0]), 1);
+  return { title, view, path };
+}
+async function approved(extra = {}) {
+  let { title, view, path } = await submitted(extra);
   view = await send("compliance-reviewer", path + "/decisions", { ...exact(view.versions[0]), decision: "approve", reason: "合成核准",
     evidence_asset_id: await upload("compliance-reviewer", fresh("合成核准依據")) }, 2);
   return { title, view, path };
@@ -92,6 +96,11 @@ async function login(t, actor) {
     if (method !== "GET") writes.push({ url: String(url), headers, body: JSON.parse(init.body) });
     const reply = await ask({ method, path: String(url), headers, body: init.body });
     if (hooks.lose?.(String(url), method)) { hooks.lose = undefined; throw new TypeError("connection lost"); }
+    if (method === "GET" && hooks.missingPreview === String(url)) {
+      const material = JSON.parse(reply.body);
+      material.versions.at(-1).content = "";
+      reply.body = JSON.stringify(material);
+    }
     return new Response(reply.body, { status: reply.status, headers: reply.headers });
   };
   t.after(() => window.close());
@@ -455,6 +464,29 @@ test("S18.2 an event use without its session and speakers cannot be confirmed", 
 
 // Same mounted HTTP application as the DOM suite, with the built HTML, CSS and JS.
 // The browser has no direct network access. Only hosted Chrome or an acceptance host runs this case.
+test("S18.1 missing preview blocks approval until reload and future approval grants no use", async t => {
+  const item = await submitted({ valid_from: "2099-01-01T00:00:00Z" });
+  const checker = await login(t, "compliance-reviewer");
+  checker.hooks.missingPreview = item.path;
+  await checker.open(item.title);
+  await checker.seen("內容未載入，請重新取得檔案。不能只憑標題核准。");
+  const options = () => [...checker.button("提交覆核決定").form.elements.namedItem("decision").options].map(o => o.value);
+  assert.deepEqual(options(), ["return"]);
+  assert.deepEqual(checker.writes, []);
+  checker.hooks.missingPreview = undefined;
+  await checker.press("重新載入");
+  await checker.seen(content, ".compliance-workspace pre");
+  assert.deepEqual(options(), ["return", "approve"]);
+  await checker.submit("提交覆核決定", { decision: "approve", reason: "覆核完整內文", evidence: fresh("合成核准依據") });
+  await checker.seen("目前可用版 無 · 尚未開始");
+  assert.equal(checker.posts("/decisions").length, 1);
+  const maker = await login(t, "marketing");
+  await maker.open(item.title);
+  assert.match(maker.button(new RegExp("^" + item.title + " ·")).textContent, /核准 v1 · 尚未開始/);
+  assert.equal(maker.button("記錄 v1 合成使用"), undefined);
+  assert.deepEqual(maker.writes, []);
+});
+
 test("UC-18 · 1440×900 繁中 · 核准範圍、權限、撤回未知及原鍵恢復、制度核定", {
   skip: process.env.GITHUB_ACTIONS === "true" || process.env.COMPLIANCE_SCREENSHOTS
     ? false : "needs hosted Chrome or Windows acceptance",
