@@ -1,0 +1,116 @@
+"""M09 synthetic confirmations, necessary notices, entitlement and list boundaries."""
+from datetime import timedelta
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+from conftest import (
+    ENTITLEMENT_A1, MEMBER_A, MEMBER_B, NOW, PUBLICATION_X, REPORT_VERSION_X, TENANT,
+    dispatch, seed_publication, send_receipt, set_entitlement,
+)
+from modules.legendflow_delivery.domain import ForbiddenError, ValidationError, wire_time
+from modules.legendflow_delivery.ports import SendOutcome
+from test_contract_worker_http import _envelope
+from workers.tasks.legendflow_delivery.consumer import M09EventConsumer
+from workers.tasks.legendflow_delivery.tasks import DispatchWorker
+
+
+def confirm(env, message):
+    return send_receipt(env, {
+        "event_id": str(uuid4()), "provider_message_ref": message.provider_message_ref,
+        "delivery_id": message.id, "provider_status": "delivered",
+        "provider_occurred_at": wire_time(env["clock"]()), "provider_receipt_asset_id": str(uuid4()),
+    }, idempotency_key=str(uuid4()), nonce=str(uuid4()))
+
+
+def decision(kind, notify=True):
+    payload = {"publication_id": PUBLICATION_X}
+    if kind == "withdrawn":
+        payload.update(withdrawal_record_id=str(uuid4()), effective_at=wire_time(NOW), notify_recipients=notify)
+    else:
+        payload.update(replacement_publication_id=str(uuid4()), replacement_report_version_id=str(uuid4()))
+    return _envelope("publication." + kind, "publication", PUBLICATION_X, payload)
+
+
+@pytest.mark.parametrize("kind", ["withdrawn", "corrected"])
+@pytest.mark.parametrize("late", [False, True])
+def test_original_and_necessary_notice_have_separate_receipts(m09, operator, member_a, kind, late):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    repo, service = m09["repository"], m09["service"]
+    worker = DispatchWorker(service)
+    assert worker.run_once("initial", TENANT).accepted == 1
+    original, = repo.snapshot().deliveries.values()
+    if not late:
+        confirm(m09, original)
+    set_entitlement(m09, state="terminated")
+    consumer = M09EventConsumer(repo, service)
+    event = decision(kind)
+    assert consumer.consume(event).status == "applied"
+    assert consumer.consume(event).status == "duplicate"
+    if late:
+        confirm(m09, original)
+    notice, = [m for m in repo.snapshot().deliveries.values() if m.is_notice]
+    assert notice.replaces_delivery_id == original.id
+    assert notice.rendered_sha256 != original.rendered_sha256
+    port = m09["channel_send"]
+    port.send = Mock(wraps=port.send)
+    port.queue(notice.provider_idempotency_key, SendOutcome("timeout"))
+    assert worker.run_once("notice", TENANT).unknown == 1
+    port.seed_accepted(notice.provider_idempotency_key, "notice-ref")
+    m09["clock"].advance(60)
+    assert worker.run_once("lookup", TENANT).accepted == 1
+    port.send.assert_called_once()
+    confirm(m09, repo.snapshot().deliveries[TENANT, notice.id])
+    rows = service.list_deliveries(operator, publication_id=PUBLICATION_X, customer_id=MEMBER_A).data["items"]
+    assert [r["purpose"] for r in rows] == [kind + "_notice", "service"]
+    assert {r["report_version_id"] for r in rows} == {REPORT_VERSION_X}
+    assert {r["state"] for r in rows} == {"delivered"}
+    assert len({r["receipts"][0]["id"] for r in rows}) == 2
+    assert not service.get_member_feed(member_a).data["items"]
+    assert not service.list_deliveries(operator, customer_id=MEMBER_B).data["items"]
+    assert not service.list_deliveries(operator, publication_id=str(uuid4())).data["items"]
+    with pytest.raises(ForbiddenError):
+        service.list_deliveries(member_a, customer_id=MEMBER_A)
+    with pytest.raises(ValidationError):
+        service.list_deliveries(operator, publication_id="bad")
+
+
+def test_no_notice_after_opt_out_or_unconfirmed_send(m09):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service = m09["service"]
+    DispatchWorker(service).run_once("initial", TENANT)
+    consumer = M09EventConsumer(service.repository, service)
+    consumer.consume(decision("withdrawn", False))
+    message, = service.repository.snapshot().deliveries.values()
+    confirm(m09, message)
+    assert len(service.repository.snapshot().deliveries) == 1
+
+
+def test_resume_rechecks_live_report_before_sending(m09):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service = m09["service"]
+    consumer = M09EventConsumer(service.repository, service)
+    contract = str(uuid4())
+
+    def change(state, seq):
+        return consumer.consume(_envelope("entitlement.changed", "entitlement", ENTITLEMENT_A1, {
+            "entitlement_id": ENTITLEMENT_A1, "contract_id": contract, "customer_id": MEMBER_A,
+            "decision_id": str(uuid4()), "state": state, "valid_until": wire_time(NOW + timedelta(days=1)),
+        }, sequence_no=seq, producer="M02", event_id=str(uuid4())))
+
+    assert change("suspended", 1).status == "applied"
+    worker = DispatchWorker(service)
+    assert worker.run_once("held", TENANT).suppressed == 1
+    service.publications.guard_report(TENANT, PUBLICATION_X, lambda *_: False)
+    assert change("active", 2).status == "applied"
+    assert worker.run_once("resumed", TENANT).suppressed == 1
+    message, = service.repository.snapshot().deliveries.values()
+    assert message.suppression_reason == "report_not_readable"
+    assert message.attempt_count == 2
