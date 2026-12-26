@@ -77,6 +77,17 @@ def test_a_bad_group_fails_the_run_and_is_named(tmp_path, fault):
         assert f"{name} exit=0 tests=1 passed=1" in output
 
 
+def test_empty_junit_fails_even_with_successful_exit(tmp_path):
+    suites(tmp_path, empty="")
+    (tmp_path / "tests/modules/empty/conftest.py").write_text(
+        "def pytest_sessionfinish(session, exitstatus):\n"
+        "    if exitstatus == 5: session.exitstatus = 0\n", encoding="utf-8")
+    code, output = run(tmp_path)
+    assert code == 1, output
+    line, = errors(output)
+    assert line.startswith("::error::Module tests failed: empty exit=0 tests=0 "), output
+
+
 def test_every_bad_group_is_listed(tmp_path):
     suites(tmp_path, alpha=PASS, **{name.replace(" ", "_"): text for name, (text, _) in FAULTS.items()})
     code, output = run(tmp_path)
