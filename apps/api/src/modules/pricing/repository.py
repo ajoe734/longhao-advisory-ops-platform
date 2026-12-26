@@ -23,12 +23,12 @@ class QuoteReader(Protocol):
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None: ...
 
 
+    def other_refusals(self, customer: str, service: str, maker: UUID) -> set[str]: ...
+
 class QuoteTransaction(QuoteReader, Protocol):
     """After live authorization, reserve the tenant key or return its completed result."""
 
     def bind_receipt(self, ref: str, digest: str) -> None: ...
-
-    def other_refusals(self, customer: str, service: str, maker: UUID) -> set[str]: ...
 
     def replay(self, cmd: Command, fingerprint: str) -> CommandResult | None: ...
 
@@ -125,16 +125,24 @@ class SQLiteQuoteRepository:
                 CREATE TABLE IF NOT EXISTS quote_audit (
                     sequence INTEGER PRIMARY KEY, tenant TEXT NOT NULL, quote_id TEXT NOT NULL,
                     version INTEGER NOT NULL, record TEXT NOT NULL CHECK (json_valid(record)),
-                    event_hash TEXT NOT NULL, UNIQUE (tenant, quote_id, version),
-                    FOREIGN KEY (tenant, quote_id, version) REFERENCES quote_history
+                    event_hash TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'quote',
+                    history_id TEXT AS (CASE WHEN kind='quote' THEN quote_id END),
+                    journal_id TEXT AS (CASE WHEN kind!='quote' THEN quote_id END),
+                    UNIQUE (tenant, quote_id, kind, version),
+                    FOREIGN KEY (tenant, history_id, version) REFERENCES quote_history,
+                    FOREIGN KEY (tenant, journal_id, kind, version) REFERENCES pricing_journal
                 );
                 CREATE TABLE IF NOT EXISTS quote_outbox (
                     tenant TEXT NOT NULL, event_id TEXT NOT NULL, quote_id TEXT NOT NULL,
                     version INTEGER NOT NULL, event_type TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
                     correlation_id TEXT NOT NULL, causation_id TEXT, occurred_at TEXT NOT NULL,
                     payload TEXT NOT NULL CHECK (json_valid(payload)), payload_sha256 TEXT NOT NULL,
-                    PRIMARY KEY (tenant, event_id), UNIQUE (tenant, quote_id, version),
-                    FOREIGN KEY (tenant, quote_id, version) REFERENCES quote_history
+                    PRIMARY KEY (tenant, event_id), kind TEXT NOT NULL DEFAULT 'quote',
+                    history_id TEXT AS (CASE WHEN kind='quote' THEN quote_id END),
+                    journal_id TEXT AS (CASE WHEN kind!='quote' THEN quote_id END),
+                    UNIQUE (tenant, quote_id, kind, version),
+                    FOREIGN KEY (tenant, history_id, version) REFERENCES quote_history,
+                    FOREIGN KEY (tenant, journal_id, kind, version) REFERENCES pricing_journal
                 );
             """)
 
@@ -160,7 +168,7 @@ class _Transaction:
         self.actor = str(principal.actor_id)
         self.tenant = str(principal.tenant_id)
         self.key = (self.tenant, str(quote_id))
-        self.journal = PricingJournal(db, self.tenant, self.actor, quote_id)
+        self.journal = PricingJournal(db, self.tenant, self.actor, quote_id, emit=self._emit_journal)
 
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None:
         row = self.db.execute(
@@ -246,39 +254,51 @@ class _Transaction:
         )
 
     def _record(self, cmd: Command, quote: Quote, event_id: UUID, response: dict) -> None:
+        self._emit(cmd, quote.version, quote.updated_at, event_id, response, "quote", "pricing.quote_changed")
+
+    def _emit_journal(self, kind, key, version, now, correlation, event):
+        cmd = Command("record_" + kind, "pricing_" + kind, UUID(self.key[1]), version - 1, key, {},
+                      correlation_id=correlation)
+        self._emit(cmd, version, now, UUID(event["id"]), event, kind, event["type"])
+
+    def _emit(self, cmd, version, now, event_id, response, kind, event_type):
         previous = self.db.execute(
             "SELECT event_hash FROM quote_audit WHERE tenant=? ORDER BY sequence DESC LIMIT 1", (self.tenant,),
         ).fetchone()
         audit = _json({
             "tenant_id": self.tenant, "event_id": str(uuid4()), "actor_id": self.actor, "action": cmd.name,
-            "resource_type": cmd.aggregate_type, "resource_id": self.key[1], "version": quote.version,
+            "resource_type": cmd.aggregate_type, "resource_id": self.key[1], "version": version,
             "correlation_id": str(cmd.correlation_id), "outcome": "success", "classification": "personal",
-            "redacted_changes": {"quote": "changed"}, "occurred_at": quote.updated_at,
+            "redacted_changes": {kind: "changed"}, "occurred_at": now,
             "prior_hash": previous[0] if previous else None,
         })
         self.db.execute(
-            "INSERT INTO quote_audit (tenant, quote_id, version, record, event_hash) VALUES (?,?,?,?,?)",
-            (*self.key, quote.version, audit, sha256(audit.encode()).hexdigest()),
+            "INSERT INTO quote_audit (tenant, quote_id, version, record, event_hash, kind) VALUES (?,?,?,?,?,?)",
+            (*self.key, version, audit, sha256(audit.encode()).hexdigest(), kind),
         )
         payload = _json(response)
         self.db.execute(
             "INSERT INTO quote_outbox (tenant, event_id, quote_id, version, event_type, correlation_id, "
-            "causation_id, occurred_at, payload, payload_sha256) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (self.tenant, str(event_id), self.key[1], quote.version, "pricing.quote_changed",
+            "causation_id, occurred_at, payload, payload_sha256, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (self.tenant, str(event_id), self.key[1], version, event_type,
              str(cmd.correlation_id), str(cmd.causation_id) if cmd.causation_id else None,
-             quote.updated_at.isoformat(), payload, sha256(payload.encode()).hexdigest()),
+             now.isoformat(), payload, sha256(payload.encode()).hexdigest(), kind),
         )
+
+
+class _StaleSnapshot(Exception):
+    """Retry a reservation conflict in a fresh serializable transaction."""
 
 
 class PricingJournal:
     """Append-only assessments and consent exceptions. Each row is its own audit and outbox entry."""
 
-    def __init__(self, db, tenant, actor, resource, *, emit=None):
+    def __init__(self, db, tenant, actor, resource, *, emit, postgres=False):
         self.db, self.tenant, self.actor, self.resource = db, str(tenant), str(actor), str(resource)
-        self.emit = emit
+        self.emit, self.postgres = emit, postgres
 
     def query(self, statement, params):
-        if self.emit:
+        if self.postgres:
             statement = statement.replace("pricing_journal", "contract.pricing_journal").replace("?", "%s")
         return self.db.execute(statement, params)
 
@@ -309,7 +329,6 @@ class PricingJournal:
             VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
         """, (self.tenant, self.resource, kind, version + 1, self.actor, key, fingerprint, data,
               now.isoformat(), event)).rowcount != 1:
-            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
-        if self.emit:
-            self.emit(kind, key, version + 1, now, correlation, json.loads(event))
+            raise _StaleSnapshot()
+        self.emit(kind, key, version + 1, now, correlation, json.loads(event))
         return version + 1, False

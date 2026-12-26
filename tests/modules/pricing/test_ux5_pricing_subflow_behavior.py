@@ -260,7 +260,7 @@ def host(tmp_path_factory):
                                         company_approvals=CompanyAuthorityFixture())
     provider, plans = Provider(), PlanStore()
     plan_authority = SimpleNamespace(allowed=originals.allowed, decision=originals.decision,
-                                     content=originals.content, availability=originals.plan_availability)
+                                     content=lambda *args: originals.content(*args), availability=originals.plan_availability)
     services = compose_pricing(runtime, plan_repository=plans, plan_authority=plan_authority, delivery=provider,
                     application_progress=lambda snapshot: originals.progress, quote_authority=originals, quote_repository=SQLiteQuoteRepository(path),
                     assessment_authority=authority, assessment_source=source, clock=lambda: originals.now)
@@ -274,6 +274,7 @@ def host(tmp_path_factory):
 
 @pytest.fixture
 def case(host):
+    host.plans.plan = None
     vars(host.originals).update(vars(Originals()))
     vars(host.authority).update(vars(FakeAuthority()))
     vars(host.source).update(vars(FakeSource()))
@@ -510,6 +511,8 @@ def test_gap_b_n01_an_assessment_can_be_saved(case):
         assert saved["choice"] == "proposal" and saved["ref"]["as_of"] == str(REF.as_of)
         assert saved["proposal"]["assumptions_version"] == SNAPSHOT.proposal.assumptions_version
         assert json.loads(event)["version"] == 1
+        for table in ("quote_audit", "quote_outbox"):
+            assert db.execute(f"SELECT count(*) FROM {table} WHERE quote_id=?", (case.opportunity,)).fetchone()[0] == 1
 
 
 def test_gap_b_e01_the_owner_learns_that_the_purpose_is_restricted(case):
@@ -618,6 +621,7 @@ def test_gap_c_n01_an_approved_quote_can_be_sent(host, case):
     assert deliver(*args) == "sent"  # redelivery of the outbox event is lookup-only
     assert host.provider.sent[case.digest] == (case.customer, ok(case.preview()))
     ok(case.receipt("sent"))
+    assert deliver(*args, recover=True) == "sent"
     assert not case.accepted()
     writes = {path.removeprefix(QUOTES + "/{quote_id}") for method, path in pricing_operations(host)
               if method == "POST" and path.startswith(QUOTES)}
@@ -875,3 +879,52 @@ def test_assessment_source_change_and_rollback(case):
     case.host.authority.grant = replace(case.host.authority.grant, save_allowed=False)
     assert case.send(SALES, "POST", url, data, version="read-7", key=key).status_code == 403
     assert "saved_choice" not in ok(assessment(case))
+
+
+def test_review_plan_missing_and_get_body(case):
+    path = "/pricing/plans/" + str(uuid4())
+    assert case.send(SALES, "POST", path + "/submit_service_plan", {}, version=1).status_code == 404
+    assert case.send(SALES, "GET", path, {"bad": "body"}).status_code == 422
+
+
+def test_review_plan_incomplete(case, monkeypatch):
+    path = "/pricing/plans/" + str(uuid4())
+    case.originals.now = NOW
+    monkeypatch.setattr(case.originals, "content", lambda *args: (PLAN_TERMS, ()))
+    response = case.send(SALES, "POST", path + "/create_service_plan", {"terms_ref": "draft"}, version=0)
+    assert response.status_code == 201
+    blocked = case.send(SALES, "POST", path + "/submit_service_plan", {}, version=1)
+    assert blocked.status_code == 409 and "approval." in blocked.json()["detail"]
+
+
+def test_review_unapproved_disclosure(case):
+    grant(case, purpose="other")
+    case.host.authority.grant = replace(case.host.authority.grant, disclosure_policy="draft-unapproved")
+    assert assessment(case).status_code == 404
+
+
+@pytest.mark.parametrize("revise", [False, True])
+def test_review_withdrawn_consent(case, revise, monkeypatch):
+    case.approved()
+    first = {"quote_digest": case.digest, "approval_id": case.approval}
+    ok(case.review("withdraw", "撤回"))
+    if revise:
+        ok(case.revise())
+        ok(case.review())
+    def strict(actor, snapshot, review, ref):
+        receipt = case.originals.receipts[ref]
+        return receipt if receipt.quote_digest == snapshot.digest else None
+    monkeypatch.setattr(case.originals, "verified_receipt", strict)
+    assert case.receipt("accepted", **first).status_code == 409
+    assert case.read()["clarifications"][0]["version"] == 2
+    assert not case.accepted()
+
+
+def test_review_invalid_rights(case):
+    case.originals.contact_allowed = 1
+    assert case.create().status_code == 503
+    case.originals.contact_allowed = True
+    case.originals.active_codes = set()
+    assert case.create().status_code == 503
+    with pytest.raises(ValueError):
+        replace(case.originals.binding, cleared_refusals=set())

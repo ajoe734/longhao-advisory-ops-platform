@@ -15,7 +15,7 @@ from psycopg.errors import DeadlockDetected, SerializationFailure
 from longhao_platform.types import Command, CommandResult, PlatformError, Principal
 
 from .quotes import Quote
-from .repository import PricingJournal, QuoteReader, QuoteTransaction, _json, _restore
+from .repository import PricingJournal, _StaleSnapshot, QuoteReader, QuoteTransaction, _json, _restore
 
 
 class AuditChain(Protocol):
@@ -30,10 +30,6 @@ class AuditChain(Protocol):
 
 def _unavailable() -> PlatformError:
     return PlatformError(503, "QUOTE_PERSISTENCE_UNAVAILABLE", retryable=True)
-
-
-class _StaleSnapshot(Exception):
-    """The key was not reserved and no matching receipt is visible."""
 
 
 class PostgresQuoteRepository:
@@ -103,7 +99,7 @@ class _Transaction:
         self.tenant = principal.tenant_id
         self.actor = principal.actor_id
         self.quote_id = quote_id
-        self.journal = PricingJournal(db, self.tenant, self.actor, quote_id, emit=self._emit_journal)
+        self.journal = PricingJournal(db, self.tenant, self.actor, quote_id, emit=self._emit_journal, postgres=True)
         self.audit_chain = audit_chain
 
     def load(self, version: int | None = None) -> tuple[Quote, UUID] | None:

@@ -90,9 +90,11 @@ CREATE UNIQUE INDEX uq_pricing_command_key
     WHERE operation IN ('create_quote', 'revise_quote', 'send_quote', 'decide_quote', 'receive_quote_receipt');
 
 CREATE TABLE contract.pricing_journal (
-    tenant_id uuid NOT NULL, resource_id uuid NOT NULL, kind TEXT NOT NULL,
-    version INTEGER NOT NULL, actor_id uuid NOT NULL, command_key TEXT NOT NULL,
-    fingerprint TEXT NOT NULL, document TEXT NOT NULL, recorded_at timestamptz NOT NULL, outbox TEXT NOT NULL,
+    tenant_id uuid NOT NULL REFERENCES core.tenant(id), resource_id uuid NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('assessment','clarification','delivery')),
+    version INTEGER NOT NULL CHECK (version > 0), actor_id uuid NOT NULL, command_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL CHECK (fingerprint ~ '^[0-9a-f]{64}$'), document TEXT NOT NULL, recorded_at timestamptz NOT NULL, outbox TEXT NOT NULL,
+    FOREIGN KEY (tenant_id,actor_id) REFERENCES core.actor (tenant_id,id),
     PRIMARY KEY (tenant_id,resource_id,kind,version), UNIQUE (tenant_id,command_key)
 );
 ALTER TABLE contract.pricing_journal ENABLE ROW LEVEL SECURITY;

@@ -646,3 +646,30 @@ def test_journal_is_atomic_with_core_audit_and_outbox(pg):
     for table in ("audit_event", "outbox"):
         assert pg.db.execute(f"SELECT count(*) FROM core.{table} WHERE correlation_id=%s",
                              (correlation,)).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("mode", ["replay", "conflict", "append"])
+def test_journal_race(pg, mode):
+    repo = PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain)
+    barrier, key = Barrier(2), str(uuid4())
+
+    def run(index):
+        first = True
+        def save(tx):
+            nonlocal first
+            if first:
+                first = False
+                tx.journal.entries("assessment")
+                barrier.wait(timeout=10)
+            return tx.journal.append("assessment", str(uuid4()) if mode == "append" else key,
+                                     None if mode == "append" else 0,
+                                     {"item": index if mode != "replay" else 0}, START, uuid4())
+        try:
+            return repo.write(SALES, QUOTE, save)
+        except PlatformError as exc:
+            return exc.status, exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(run, range(2)))
+    assert results == [(1, False), {"replay": (1, True), "append": (2, False),
+                                    "conflict": (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")}[mode]]
