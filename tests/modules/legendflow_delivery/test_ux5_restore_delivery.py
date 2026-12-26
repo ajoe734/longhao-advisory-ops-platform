@@ -65,3 +65,27 @@ def test_restore_contradictory_rejection_cannot_unlock_send(m09, operator):
     m09["clock"].advance(60)
     assert worker.run_once("retry", TENANT).unknown == 1
     port.send.assert_called_once()
+
+
+def test_lookup_error_cannot_fabricate_original_send_timeout(m09, operator):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    message, = service.repository.snapshot().deliveries.values()
+    port.queue(message.provider_idempotency_key, SendOutcome("unknown"))
+    port.send = Mock(wraps=port.send)
+    worker = DispatchWorker(service)
+    assert worker.run_once("first", TENANT).unknown == 1
+    port.lookup = Mock(side_effect=[
+        SendOutcome("unknown", error_code="provider_send_timeout"),
+        SendOutcome("accepted", "unbound"),
+        SendOutcome("rejected", "foreign"),
+    ])
+    for index in range(3):
+        row, = service.repository.snapshot().deliveries.values()
+        response = service.reconcile_delivery(operator, row.id, {"reason_code": "verify"},
+                                              expected_version=row.version, idempotency_key=f"verify-error-{index}")
+        assert response.data["state"] == "unknown"
+        assert response.data["provider_message_ref"] is None
+    port.send.assert_called_once()

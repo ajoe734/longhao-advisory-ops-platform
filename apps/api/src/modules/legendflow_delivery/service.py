@@ -795,6 +795,7 @@ class LegendflowDeliveryService:
         result = self.channel_send.lookup(channel, key)
         if (not isinstance(result, SendOutcome) or result.outcome not in {"accepted", "rejected", "timeout", "unknown"}
                 or result.idempotency_key not in (None, key)
+                or result.error_code == "provider_send_timeout"  # reserved for local send evidence
                 or (result.provider_message_id and not known_reference and not result.idempotency_key
                     and not (sent_timeout and result.outcome == "accepted"))
                 or not self.send_journal.agrees(tenant, message_id, key, result)):
