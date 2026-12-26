@@ -143,7 +143,19 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 `dd8e855a` 的 run 51990480744：`ux5-uat`、資料庫與 browser evidence 工作通過。`contracts-and-documentation` 的 461 項 QA 有 2 項失敗，即上述第 207 行的兩項；此數字取自 Supervisor 的根因核驗，本輪未自行查詢 GitHub。
 
+`43402cdd` 的 run 51999221442：`ux5-uat`、資料庫與三項 browser evidence 工作通過；本輪只讀了工作結論，沒有另外讀回 S14.2 收據內容。`contracts-and-documentation` 失敗：QA 465 項中 463 項通過、2 項失敗，log 顯示兩項都停在 `qa/test_ux_v4_service.py:207`，唯一差異是 `allowed_actions`。其餘 32 個模組套件都是 0 失敗，其中 `service_cases` 371 項通過。失敗後的步驟（組合入口檢查、畫面建置、公開庫檢查、worktree 計畫、空白檢查）沒有執行。
+
 ## 本機結果與未驗項
+
+`04a4cebd`（`43402cdd` 合併 dev `230d4d6c`）解決三個檔案的衝突：`api/openapi.yaml`、`api/schema-index.json` 由合併後的產生器重建，連跑兩次一致；`qa/test-catalog.json` 按 ID 三方合併，沒有兩邊都改過的條目，模組案例 235、端到端 14。產品碼沒有其他修改。重跑：
+
+| 檢查 | 結果 |
+| --- | --- |
+| `tests/modules/service_cases` | 371 項通過，退出碼 0 |
+| `qa/test_ux_v5_service.py`、`qa/test_ux_v4_service.py`、`qa/test_ux_v4_audit.py`、`qa/test_ux_v5_audit.py` | 26 項通過、1 項失敗，退出碼 1；失敗即第 207 行 |
+| `tests/e2e/ux5_uat` 的 `test_service.py`、`test_audit.py`、`test_runner.py` | 244 項通過，退出碼 0 |
+| 服務畫面的 Node 與 DOM 測試 | 135 項通過，退出碼 0 |
+| 型別、文件、契約、SQL、產生器一致性檢查 | 通過 |
 
 `6e487974`（`dd8e855a` 合併 dev `e72cfeef`，無衝突，產品碼沒有其他修改）重跑：
 
