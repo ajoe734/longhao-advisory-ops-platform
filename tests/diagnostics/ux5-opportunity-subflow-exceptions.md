@@ -11,7 +11,7 @@ UX5-OPPORTUNITY-DEV-3 在 `0fe98c8ed090fa89f0d7fda04e8b879a8842a472` 重現原�
 | 缺口 | 後果 | 負責 |
 |---|---|---|
 | F-E01 付款未知時可再次收款 | 同一張 24,000 元續約帳單收到 48,000 元，且沒有對帳差異 | `UX5-LEDGER` |
-| F-E04 不續約只能登記成終止 | 終止日填到期日，權益仍當場撤銷，客戶少用約一年 | `UX5-SUBSCRIPTION` |
+| F-E04 不續約只能登記成終止 | 登記後保留已付期間。到期未跑排程時仍可讀到 active，沒有取消自動續訂的操作 | `UX5-SUBSCRIPTION` |
 | F-E02 付款事件宣告可重扣 | M14 事件固定寫 `retry_allowed: true`。CRM 待辦已改為待核定 | `UX5-LEDGER` |
 | D-E03 回顧改約沒有 HTTP 路由 | S14.1 無法記錄未回覆與改約，只能由程式呼叫 | `UX5-SERVICE` |
 | E-E03 會員端不能只撤回一次要求 | M01 沒有這個用途，只能由承辦業務登記撤回 | `UX5-PROFILE` |
@@ -41,7 +41,7 @@ UX5-OPPORTUNITY-DEV-3 在 `0fe98c8ed090fa89f0d7fda04e8b879a8842a472` 重現原�
 | F-E01 付款結果未知 | **缺口仍在** | 未變更 | `test_gap_f_e01_an_unknown_payment_can_be_charged_again`。CRM 顯示待查並交財會見 `qa/test_ux_v5_opportunity.py::test_f_n01_an_ordinary_automatic_renewal_never_reaches_sales` |
 | F-E02 寬限或重扣政策未核定 | **M14 缺口仍在** | 事件允許重扣，CRM 待辦為 `complete_documents`（`test_gap_f_e02_a_failed_charge_does_not_say_the_policy_is_undecided`） | 事件斷言不變。CRM 待辦改為 `resolve_issue`，原因加上 `payment_policy_pending`（`test_gap_f_e02_the_payment_event_still_allows_a_retry_nobody_approved`） |
 | F-E03 自動續約遭搶歸因 | 已符合 | 未變更 | `tests/modules/crm/test_crm_uat.py` 的 `test_uat_002`、`004`、`009`、`010`，HTTP 組合見 `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py::test_f_e05_a_claim_without_prior_influence_earns_nothing` |
-| F-E04 明示不續約、原約有效 | **缺口仍在** | 未變更 | `test_gap_f_e04_refusing_renewal_can_only_be_filed_as_immediate_termination` |
+| F-E04 明示不續約、原約有效 | **缺口仍在** | 改驗已付期末前後及排程後 | `test_gap_f_e04_no_auto_renewal_control_and_cutoff_requires_tick` |
 
 ## 其他模組待修內容
 
@@ -76,9 +76,9 @@ UX5-OPPORTUNITY-DEV-3 在 `0fe98c8ed090fa89f0d7fda04e8b879a8842a472` 重現原�
 
 **F-E04**
 - 重現：以契約到期日送 `POST /contracts/{contract_id}/termination`。
-- 實際：契約立即 `terminated`，權益立即 `revoked`。契約回應與公開路由都沒有自動續訂設定。
+- 實際：dev 63967ad1 登記後仍有效，期末前一微秒權益不變。期末讀取仍為 `active`，排程後才是 `terminated`／`revoked`。契約回應與公開路由都沒有自動續訂設定。
 - 預期：取消下期續訂，服務保留至到期日。
-- 修改：`apps/api/src/modules/contracts_entitlements/service.py` 的 `terminate_contract`，另需取消自動續訂的命令。兩處建立服務列時 `auto_renew` 都固定為否。
+- 修改：`apps/api/src/modules/contracts_entitlements/service.py` 的 `list_customer_entitlements` 應在到期時即反映撤權，另需取消自動續訂的命令。兩處建立服務列時 `auto_renew` 都固定為否。
 - 回歸：登記不續約後權益到期前有效、到期後停止，重複登記不改變結果，立即終止仍可使用。
 
 ## 重跑

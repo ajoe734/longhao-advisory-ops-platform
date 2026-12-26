@@ -30,6 +30,7 @@ from longhao_platform.synthetic_world import existing_world
 from modules.crm.synthetic_sources import OFFERS, WINDOWS, synthetic_id
 from modules.customer_identity_application.ports import VerifiedIdentity
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
+from tests.modules.crm.termination import termination_request
 from tests.modules.ownership_pool.conftest import contract_effective_envelope
 
 SALES = ("sales", "sales-2")
@@ -208,10 +209,12 @@ class Desk(Seeder):
     def terminate(self, deal):
         path = f"/contracts/{deal['contract_id']}"
         contract = self.call("contract-operator", "GET", path)
-        self.call("contract-operator", "POST", path + "/termination", {
-            "requested_at": iso(self.now), "effective_at": iso(datetime.now(timezone.utc)), "reason_code": "customer_withdrawal",
-            "customer_request_evidence_id": self.asset(f"合成撤約 {deal['contract_id']}").asset_id,
-            "refund_evaluation_required": True}, etag=contract.etag)
+        notice = termination_request(
+            self, contract.body["customer_id"], deal["contract_id"], requested_at=iso(self.now),
+            effective_at=iso(datetime.now(timezone.utc)), reason_code="customer_withdrawal",
+            refund_evaluation_required=True,
+        )
+        self.call("contract-operator", "POST", path + "/termination", notice, etag=contract.etag)
 
     def month_close(self, business):
         closed = synthetic_seed.close_month(self, business)

@@ -35,6 +35,7 @@ from modules.crm.source_policy import DemandEvidence
 from modules.crm.synthetic_sources import OFFERS
 from qa.test_ux_v4_crm import actor_for, call, case_path, confirm_need, generate, reassess
 from qa.test_ux_v4_service import handoff, open_case, verified_call
+from tests.modules.crm.termination import termination_request
 from tests.modules.pricing.test_ux5_plan_versions import TERMS, bases, decide, draft, reading, submit
 
 
@@ -581,20 +582,34 @@ def test_gap_f_e02_the_payment_event_still_allows_a_retry_nobody_approved(s, mon
     assert (todo["action_type"], todo["reason_codes"]) == ("resolve_issue", ["payment_not_authorized", "payment_policy_pending"])
 
 
-def test_gap_f_e04_refusing_renewal_can_only_be_filed_as_immediate_termination(s, monkeypatch):
+def test_gap_f_e04_no_auto_renewal_control_and_cutoff_requires_tick(s, monkeypatch):
     member = enrol(s, monkeypatch, "standard")
     contract, items = originals(s, member)
     # GAP: neither the contract nor any published route knows about automatic renewal.
     assert "auto_renew" not in str(contract)
     assert not [name for name in published(s) if "renew" in name]
-    # GAP: ending at the paid-up date takes the service away now. Expected it to stay active until then.
-    evidence = s.asset("合成不續約聲明", customer_id=member["customer_id"]).asset_id
-    etag = call(s, "contract-operator", "GET", f"/contracts/{member['contract_id']}").etag
-    ended = call(s, "contract-operator", "POST", f"/contracts/{member['contract_id']}/termination", {
-        "requested_at": iso(s.now), "effective_at": contract["service_ends_at"], "reason_code": "customer_no_renewal",
-        "customer_request_evidence_id": evidence, "refund_evaluation_required": False,
-    }, etag).body
+    end = ends_at(items)
+    assert end > datetime.now(timezone.utc) + timedelta(days=300)
+    path = f"/contracts/{member['contract_id']}"
+    rights = f"/customers/{member['customer_id']}/entitlements"
+    notice = termination_request(
+        s, member["customer_id"], member["contract_id"], requested_at=iso(s.now),
+        effective_at=contract["service_ends_at"], reason_code="customer_no_renewal",
+        refund_evaluation_required=False,
+    )
+    etag = call(s, "contract-operator", "GET", path).etag
+    registered = call(s, "contract-operator", "POST", path + "/termination", notice, etag).body
+    assert registered["termination_effective_at"] == contract["service_ends_at"]
+    assert registered["state"] == "effective" and registered["terminated_at"] is None
+    now = end - timedelta(microseconds=1)
+    monkeypatch.setattr(s.service("M02", "service"), "_clock", lambda: now)
+    s.world.tick()
+    assert originals(s, member)[1] == items
+    now = end
+    # GAP on dev: the read still shows active until the due termination worker runs.
+    assert [row["state"] for row in call(s, "contract-operator", "GET", rights).body["items"]] == ["active"]
+    s.world.tick()
+    ended = call(s, "contract-operator", "GET", path).body
     assert ended["state"] == "terminated" and ended["terminated_at"] == contract["service_ends_at"]
-    assert ends_at(items) > datetime.now(timezone.utc) + timedelta(days=300)
-    after = call(s, "contract-operator", "GET", f"/customers/{member['customer_id']}/entitlements").body["items"]
+    after = call(s, "contract-operator", "GET", rights).body["items"]
     assert [row["state"] for row in after] == ["revoked"]
