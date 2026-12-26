@@ -3371,6 +3371,9 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     candidate_sha = str(task.get("candidate_sha") or "").strip()
     if not candidate_sha or candidate_sha == "not_applicable":
         return
+    expected_generation = os.environ.get("EXPECTED_CANDIDATE_GENERATION", "").strip()
+    if expected_generation and str(task.get("candidate_generation") or "").strip() != expected_generation:
+        return
     head_sha = os.environ.get("CANDIDATE_HEAD_SHA", "").strip()
     ci_status = os.environ.get("CANDIDATE_CI_STATUS", "").strip().lower()
     merge_sha = os.environ.get("MERGE_SHA", "").strip()
@@ -3482,6 +3485,27 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
     full_check = observed_checks["full_check_status"] or same_sha_full
     if ci_status == "success" and full_check != "success":
         raise SystemExit(f"CI cannot be recorded as success while the full check is {full_check or 'missing'}")
+
+    already_confirmed_same_sha_success = (
+        task.get("ci_sha") == candidate_sha
+        and task.get("ci_status") == "success"
+        and task.get("full_check_status") == "success"
+    )
+    recording_success = (
+        ci_status == "success"
+        or observed_checks["full_check_status"] == "success"
+    )
+    if recording_success and not already_confirmed_same_sha_success:
+        if not head_sha:
+            raise SystemExit(
+                "CANDIDATE_HEAD_SHA is required to record first-time CI or full-check success for the candidate"
+            )
+        resolved_candidate = resolve_full_commit_sha(candidate_sha) or candidate_sha
+        resolved_head = resolve_full_commit_sha(head_sha) or head_sha
+        if resolved_head.lower() != resolved_candidate.lower():
+            raise SystemExit(
+                "CANDIDATE_HEAD_SHA must match candidate_sha to record CI or full-check success"
+            )
 
     observed_branch = os.environ.get("CANDIDATE_BRANCH", "").strip()
     if observed_branch and task.get("candidate_branch") and task["candidate_branch"] != observed_branch:

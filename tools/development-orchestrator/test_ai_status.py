@@ -790,6 +790,80 @@ class CandidateLifecycleTest(unittest.TestCase):
             self.assertNotIn(field, task)
 
     @mock.patch.object(ai_status, "append_log")
+    def test_first_time_success_requires_matching_head_and_respects_expected_generation(self, _log: mock.Mock) -> None:
+        full_sha = "a" * 40
+        state = self.state()
+        task = self.task(state)
+        task.update(
+            status="integrating",
+            candidate_sha=full_sha,
+            candidate_branch="codex/task-001",
+            reviewed_sha=full_sha,
+            candidate_generation="new-gen",
+        )
+        # Missing CANDIDATE_HEAD_SHA rejected for either CI success or full-check success.
+        for env in (
+            {"CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"},
+            {"CANDIDATE_FULL_CHECK_STATUS": "success"},
+        ):
+            before = copy.deepcopy(task)
+            with self.subTest(env=env), mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", **env}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "CANDIDATE_HEAD_SHA is required"):
+                    ai_status.command_reconcile_candidate(state, ["TASK-001"])
+            self.assertEqual(task, before)
+
+        # Ambiguous/short prefix head is also rejected for first-time success.
+        before = copy.deepcopy(task)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AI_NAME": "Supervisor",
+                "CANDIDATE_HEAD_SHA": "a",
+                "CANDIDATE_CI_STATUS": "success",
+                "CANDIDATE_FULL_CHECK_STATUS": "success",
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(SystemExit, "must match candidate_sha"):
+                ai_status.command_reconcile_candidate(state, ["TASK-001"])
+        self.assertEqual(task, before)
+
+        # Stale EXPECTED_CANDIDATE_GENERATION with a different head is a no-op.
+        before = copy.deepcopy(task)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AI_NAME": "Supervisor",
+                "EXPECTED_CANDIDATE_GENERATION": "old-gen",
+                "CANDIDATE_HEAD_SHA": "b" * 40,
+            },
+            clear=True,
+        ):
+            ai_status.command_reconcile_candidate(state, ["TASK-001"])
+        self.assertEqual(task, before)
+
+        # Positive control: explicit matching head succeeds, then MERGE_SHA reuses confirmed success.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AI_NAME": "Supervisor",
+                "CANDIDATE_HEAD_SHA": full_sha,
+                "CANDIDATE_CI_STATUS": "success",
+                "CANDIDATE_FULL_CHECK_STATUS": "success",
+            },
+            clear=True,
+        ):
+            ai_status.command_reconcile_candidate(state, ["TASK-001"])
+        self.assertEqual((task["ci_sha"], task["ci_status"], task["full_check_status"]), (full_sha, "success", "success"))
+        with mock.patch.dict(
+            os.environ,
+            {"AI_NAME": "Supervisor", "MERGE_SHA": "e" * 40},
+            clear=True,
+        ):
+            ai_status.command_reconcile_candidate(state, ["TASK-001"])
+        self.assertEqual((task["status"], task["merge_sha"]), ("done", "e" * 40))
+
+    @mock.patch.object(ai_status, "append_log")
     def test_merge_waits_for_required_acceptance_before_done(self, _log: mock.Mock) -> None:
         state = self.state(required_acceptance=["staging_signoff"])
         task = self.task(state)

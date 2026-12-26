@@ -1197,6 +1197,105 @@ def candidate_pr_for_task(
     return int(found["number"])
 
 
+def approved_candidate_still_current(
+    config: dict[str, Any],
+    task: dict[str, Any],
+    *,
+    ci_statuses: set[str] | frozenset[str] | None = None,
+    full_check_statuses: set[str] | frozenset[str] | None = None,
+) -> tuple[bool, str]:
+    """Re-read the board to verify an approved candidate is still current."""
+    if not (config.get("paths") or {}).get("status_file"):
+        return True, ""
+    candidate_sha = str(task.get("candidate_sha") or "")
+    candidate_generation = str(task.get("candidate_generation") or "")
+    try:
+        fresh_status = load_status(config)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return False, f"Cannot re-read task board for candidate {candidate_sha[:12]}: {exc}"
+    if not isinstance(fresh_status, dict):
+        return False, f"Task board returned invalid state for candidate {candidate_sha[:12]}; stopping."
+    fresh_task = next(
+        (row for row in fresh_status.get("tasks", []) if row.get("id") == task.get("id")),
+        None,
+    )
+    if (
+        not isinstance(fresh_task, dict)
+        or fresh_task.get("status") != "integrating"
+        or str(fresh_task.get("candidate_sha") or "") != candidate_sha
+        or str(fresh_task.get("reviewed_sha") or "") != candidate_sha
+        or str(fresh_task.get("candidate_generation") or "") != candidate_generation
+        or (
+            ci_statuses is not None
+            and (
+                str(fresh_task.get("ci_sha") or "") != candidate_sha
+                or str(fresh_task.get("ci_status") or "") not in ci_statuses
+            )
+        )
+        or (
+            full_check_statuses is not None
+            and str(fresh_task.get("full_check_status") or "") not in full_check_statuses
+        )
+    ):
+        return False, f"Candidate {candidate_sha[:12]} approval, generation, or CI changed on the board; stopping."
+    return True, ""
+
+
+def trusted_new_candidate_head(task: dict[str, Any], observation: dict[str, Any]) -> str:
+    """Return the observed PR head SHA if it is a trustworthy replacement for an approved candidate."""
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    head_sha = str(observation.get("headRefOid") or "").strip()
+    branch = str(task.get("candidate_branch") or "").strip()
+    obs_branch = str(observation.get("headRefName") or "").strip()
+    obs_state = str(observation.get("state") or "").upper()
+    if (
+        candidate_sha
+        and head_sha != candidate_sha
+        and task.get("reviewed_sha") == candidate_sha
+        and bool(re.fullmatch(r"[0-9a-f]{40}", head_sha))
+        and obs_state in {"OPEN", "MERGED"}
+        and (not branch or obs_branch == branch)
+    ):
+        return head_sha
+    return ""
+
+
+def invalidate_approved_candidate_on_head_change(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    number: int,
+    observation: dict[str, Any],
+) -> bool:
+    """Invalidate the exact approved generation when its PR branch moves to a trustworthy new head."""
+    head_sha = trusted_new_candidate_head(task, observation)
+    if not head_sha:
+        return False
+    still_current, _ = approved_candidate_still_current(config, task)
+    if not still_current:
+        return False
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    candidate_generation = str(task.get("candidate_generation") or "").strip()
+    extra_env = {"CANDIDATE_HEAD_SHA": head_sha}
+    if candidate_generation:
+        extra_env["EXPECTED_CANDIDATE_GENERATION"] = candidate_generation
+    run_ai_status(
+        config,
+        "reconcile-candidate",
+        str(task["id"]),
+        (
+            f"PR #{number} head moved from approved candidate {candidate_sha[:12]} "
+            f"to {head_sha[:12]}; previous review and CI evidence were invalidated."
+        ),
+        actor="Supervisor",
+        extra_env=extra_env,
+    )
+    entry = task_bus_entry(bus_state, str(task["id"]))
+    entry.pop("candidate_head_mismatch", None)
+    entry["review_pr"] = None
+    return True
+
+
 def reconcile_candidate_lifecycle(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1221,32 +1320,15 @@ def reconcile_candidate_lifecycle(
         head_sha = str(observation.get("headRefOid") or "").strip()
         if head_sha != candidate_sha:
             entry = task_bus_entry(bus_state, str(task["id"]))
-            branch = str(task.get("candidate_branch") or "").strip()
-            obs_branch = str(observation.get("headRefName") or "").strip()
-            obs_state = str(observation.get("state") or "").upper()
-            trusted_new_head = (
-                bool(re.fullmatch(r"[0-9a-f]{40}", head_sha))
-                and obs_state in {"OPEN", "MERGED"}
-                and (not branch or obs_branch == branch)
-            )
-            if task.get("reviewed_sha") == candidate_sha and trusted_new_head:
+            if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
                 # Approved candidate moved to a trustworthy new commit on its PR branch:
                 # invalidate old approval and checks and return to owner without adopting
                 # the new head as a handed-off candidate.
-                run_ai_status(
-                    config,
-                    "reconcile-candidate",
-                    str(task["id"]),
-                    (
-                        f"PR #{number} head moved from approved candidate {candidate_sha[:12]} "
-                        f"to {head_sha[:12]}; previous review and CI evidence were invalidated."
-                    ),
-                    actor="Supervisor",
-                    extra_env={"CANDIDATE_HEAD_SHA": head_sha},
-                )
-                entry.pop("candidate_head_mismatch", None)
-                entry["review_pr"] = None
                 changed = True
+                continue
+            if trusted_new_candidate_head(task, observation):
+                # The board already moved past that approved generation; do not record a
+                # stale mismatch against the superseded generation.
                 continue
             # A PR branch remains mutable after handoff.  Its next ordinary
             # push is an owner checkpoint, not a new candidate: candidate
@@ -1500,9 +1582,13 @@ def request_full_checks(
             })
             continue
         branch = str(task.get("candidate_branch") or "")
+        head_sha = str(observation.get("headRefOid") or "").strip()
+        if head_sha != candidate_sha:
+            if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
+                changed = True
+            continue
         if (
             str(observation.get("state") or "").upper() != "OPEN"
-            or observation.get("headRefOid") != candidate_sha
             or not branch
             or observation.get("headRefName") != branch
         ):
@@ -1514,6 +1600,24 @@ def request_full_checks(
             or full["status"] not in RETRYABLE_FULL_CHECKS
             or checks["quick"]["status"] == "running"
         ):
+            continue
+        # Re-read the board after GitHub queries so a withdrawn approval or
+        # generation change neither consumes retry budget nor dispatches a run.
+        still_current, stale_reason = approved_candidate_still_current(
+            config,
+            task,
+            ci_statuses={"queued", "running"},
+            full_check_statuses={*RETRYABLE_FULL_CHECKS, "requested"},
+        )
+        if not still_current:
+            write_activity_log(
+                config,
+                {
+                    **log,
+                    "type": "candidate_full_check_deferred",
+                    "message": trim_text(stale_reason, 600),
+                },
+            )
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         requests = full_check_requests(entry, task)
@@ -1635,15 +1739,22 @@ def request_candidate_auto_merge(
                 },
             )
 
-        candidate_generation = str(task.get("candidate_generation") or "")
-
         def live_check_ok() -> bool:
+            nonlocal changed
             try:
                 observation = candidate_pr_observation(repo, number)
             except GitHubBusError as exc:
                 defer(trim_text(f"Cannot verify PR head: {exc}", 600))
                 return False
-            if str(observation.get("headRefOid") or "") != candidate_sha:
+            head_sha = str(observation.get("headRefOid") or "").strip()
+            if head_sha != candidate_sha:
+                if invalidate_approved_candidate_on_head_change(config, bus_state, task, number, observation):
+                    changed = True
+                    defer(
+                        f"PR #{number} head moved from approved candidate {candidate_sha[:12]} "
+                        f"to {head_sha[:12]}; previous review and CI evidence were invalidated."
+                    )
+                    return False
                 defer(
                     f"PR #{number} head no longer matches reviewed candidate "
                     f"{candidate_sha[:12]}; awaiting a fresh handoff."
@@ -1660,6 +1771,18 @@ def request_candidate_auto_merge(
                 defer(trim_text(
                     f"PR #{number} is not mergeable now: ci={checks['ci_status']} "
                     f"full check={checks['full']['status'] or '-'} {checks['detail']}", 600))
+                return False
+            return True
+
+        def board_still_mergeable() -> bool:
+            still_current, stale_reason = approved_candidate_still_current(
+                config,
+                task,
+                ci_statuses={"success"},
+                full_check_statuses={"success"},
+            )
+            if not still_current:
+                defer(trim_text(stale_reason, 600))
                 return False
             return True
 
@@ -1683,30 +1806,13 @@ def request_candidate_auto_merge(
                 )
             continue
         entry.pop("premerge_blocked_sha", None)
-        # Re-read the board and live GitHub checks after the pre-merge suite,
-        # because approval or the full check may have changed while it ran.
-        if (config.get("paths") or {}).get("status_file"):
-            try:
-                fresh_status = load_status(config)
-            except (OSError, ValueError, KeyError) as exc:
-                defer(trim_text(f"Cannot re-read task board before merge: {exc}", 600))
-                continue
-            fresh_task = next(
-                (row for row in fresh_status.get("tasks", []) if row.get("id") == task.get("id")),
-                None,
-            )
-            if (
-                not isinstance(fresh_task, dict)
-                or fresh_task.get("status") != "integrating"
-                or str(fresh_task.get("candidate_sha") or "") != candidate_sha
-                or str(fresh_task.get("reviewed_sha") or "") != candidate_sha
-                or str(fresh_task.get("candidate_generation") or "") != candidate_generation
-            ):
-                defer(
-                    f"Candidate {candidate_sha[:12]} approval or generation changed on the board before merge; stopping."
-                )
-                continue
+        # Re-read the board, then live GitHub checks, then the board again right
+        # before merge because approval or CI may change during either check.
+        if not board_still_mergeable():
+            continue
         if not live_check_ok():
+            continue
+        if not board_still_mergeable():
             continue
         try:
             # Merge this SHA or nothing. A deferred `--auto` merge would also

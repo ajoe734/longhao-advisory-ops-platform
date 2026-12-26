@@ -1823,8 +1823,12 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
             "failure": {**full, FULL[0]: "failure"}, "other SHA": full, "runs": full, "jobs": full, "pr": full,
         }
         self.approved_after_quick()
+        self.call(
+            "reconcile-candidate", "stale green", actor="Supervisor",
+            CANDIDATE_HEAD_SHA=self.sha, CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS="success",
+        )
         github_bus.candidate_pr_for_task(self.config, state := {"tasks": {}}, FakeGitHub.REPO, self.task())
-        stale = {**self.task(), "ci_status": "success", "ci_sha": self.sha, "full_check_status": "success"}
+        stale = self.task()
         for name, jobs in cases.items():
             with self.subTest(name):
                 github_bus._FINISHED_RUN_JOBS.clear()
@@ -1973,37 +1977,49 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.approved_after_quick()
         self.sync()
         self.hub.finish(self.hub.runs[-1])
+        self.call(
+            "reconcile-candidate", "green", actor="Supervisor",
+            CANDIDATE_HEAD_SHA=self.sha, CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS="success",
+        )
 
         def push(*_):
             self.hub.pr["headRefOid"] = "d" * 40
             return True, "suite passed"
         self.premerge.side_effect = push
         github_bus.request_candidate_auto_merge(
-            self.config, {"tasks": {}}, {"tasks": [{**self.task(), "ci_status": "success", "ci_sha": self.sha}]},
-            FakeGitHub.REPO)
-        self.assertEqual((self.hub.merges, self.hub.pr["state"]), (0, "OPEN"))
+            self.config, {"tasks": {}}, {"tasks": [self.task()]}, FakeGitHub.REPO)
+        self.assertEqual((self.hub.merges, self.hub.pr["state"], self.task()["status"]), (0, "OPEN", "in_progress"))
+        self.assertNotIn("reviewed_sha", self.task())
 
         # Even if the head moves in the narrow window after the post-premerge
         # GitHub read, `--match-head-commit` still rejects the merge.
-        self.hub.pr["headRefOid"] = self.sha
-        self.premerge.side_effect = None
-        seen_obs = {"count": 0}
-        real_obs = github_bus.candidate_pr_observation
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.approved_after_quick()
+            t.sync()
+            t.hub.finish(t.hub.runs[-1])
+            t.call(
+                "reconcile-candidate", "green", actor="Supervisor",
+                CANDIDATE_HEAD_SHA=t.sha, CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS="success",
+            )
+            seen_obs = {"count": 0}
+            real_obs = github_bus.candidate_pr_observation
 
-        def late_push(repo, number):
-            obs = real_obs(repo, number)
-            seen_obs["count"] += 1
-            if seen_obs["count"] == 2:
-                self.hub.pr["headRefOid"] = "d" * 40
-            return obs
+            def late_push(repo, number):
+                obs = real_obs(repo, number)
+                seen_obs["count"] += 1
+                if seen_obs["count"] == 2:
+                    t.hub.pr["headRefOid"] = "d" * 40
+                return obs
 
-        with mock.patch.object(github_bus, "candidate_pr_observation", side_effect=late_push):
-            with self.assertRaises(AssertionError):
-                github_bus.request_candidate_auto_merge(
-                    self.config, {"tasks": {}},
-                    {"tasks": [{**self.task(), "ci_status": "success", "ci_sha": self.sha}]},
-                    FakeGitHub.REPO)
-        self.assertEqual(self.hub.pr["state"], "OPEN")
+            with mock.patch.object(github_bus, "candidate_pr_observation", side_effect=late_push):
+                with self.assertRaises(AssertionError):
+                    github_bus.request_candidate_auto_merge(
+                        t.config, {"tasks": {}}, {"tasks": [t.task()]}, FakeGitHub.REPO)
+            self.assertEqual(t.hub.pr["state"], "OPEN")
+        finally:
+            t.doCleanups()
 
     def test_auto_merge_stops_if_rerun_starts_during_premerge(self):
         self.approved_after_quick()
@@ -2218,6 +2234,229 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         before = self.board.read_bytes()
         self.sync()
         self.assertEqual(self.board.read_bytes(), before)
+
+    def test_auto_merge_stops_if_review_withdrawn_during_final_github_lookup(self):
+        self.approved_after_quick()
+        self.sync()
+        self.hub.finish(self.hub.runs[-1])
+
+        def gh(args, **kw):
+            if args[:2] == ["pr", "view"] and self.premerge.called and self.task()["status"] == "integrating":
+                self.call("reopen", "withdraw", actor="Codex2", REVIEWED_SHA=self.sha)
+            return self.hub.gh(args, **kw)
+
+        github_bus.run_gh.side_effect = gh
+        self.sync()
+        self.assertEqual((self.task()["status"], self.hub.merges, self.hub.pr["state"]), ("in_progress", 0, "OPEN"))
+        self.assertTrue(self.events("candidate_auto_merge_deferred"))
+
+        # Board read failure right before merge must also stop without merging.
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.approved_after_quick()
+            t.sync()
+            t.hub.finish(t.hub.runs[-1])
+            real_load_status = github_bus.load_status
+            seen_pr_after_premerge = {"flag": False}
+
+            def gh_mark(args, **kw):
+                if args[:2] == ["pr", "view"] and t.premerge.called:
+                    seen_pr_after_premerge["flag"] = True
+                return t.hub.gh(args, **kw)
+
+            def flaky_load(cfg):
+                if seen_pr_after_premerge["flag"]:
+                    raise OSError("board unavailable")
+                return real_load_status(cfg)
+
+            github_bus.run_gh.side_effect = gh_mark
+            with mock.patch.object(github_bus, "load_status", side_effect=flaky_load):
+                t.call(
+                    "reconcile-candidate", "green", actor="Supervisor",
+                    CANDIDATE_HEAD_SHA=t.sha, CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS="success",
+                )
+                github_bus.request_candidate_auto_merge(
+                    t.config, {"tasks": {}}, {"tasks": [t.task()]}, FakeGitHub.REPO)
+            self.assertEqual((t.hub.merges, t.hub.pr["state"]), (0, "OPEN"))
+        finally:
+            t.doCleanups()
+
+    def test_full_check_dispatch_stops_if_review_withdrawn_during_github_lookup(self):
+        self.approved_after_quick()
+        start = self.hub.count("pr", "view")
+
+        def gh(args, **kw):
+            if args[:2] == ["pr", "view"] and self.hub.count("pr", "view") - start == 3:
+                self.call("reopen", "withdraw", actor="Codex2", REVIEWED_SHA=self.sha)
+            return self.hub.gh(args, **kw)
+
+        github_bus.run_gh.side_effect = gh
+        self.sync()
+        self.assertEqual((self.task()["status"], self.hub.dispatches), ("in_progress", 0))
+        self.assertEqual(self.bus().get("full_check", {}).get("requests", []), [])
+        self.assertTrue(self.events("candidate_full_check_deferred"))
+
+        # Re-handoff and re-approve still gets the full dispatch budget.
+        github_bus.run_gh.side_effect = self.hub.gh
+        self.handoff()
+        self.sync()
+        self.approve()
+        self.sync()
+        self.assertEqual(self.hub.dispatches, 1)
+        self.assertEqual(len(self.bus()["full_check"]["requests"]), 1)
+
+    def test_trusted_head_change_during_merge_or_dispatch_invalidates_old_generation_only(self):
+        # Subtest A: head moves during premerge; restoring the old head must not merge.
+        self.approved_after_quick()
+        self.sync()
+        self.hub.finish(self.hub.runs[-1])
+
+        def during_merge(*_):
+            self.hub.pr["headRefOid"] = "b" * 40
+            self.hub.quick_run()
+            return True, "ok"
+
+        self.premerge.side_effect = during_merge
+        task = self.sync()
+        self.assertEqual((task["status"], self.hub.merges, self.hub.pr["state"]), ("in_progress", 0, "OPEN"))
+        for field in ("reviewed_sha", "candidate_sha", "full_check_status"):
+            self.assertNotIn(field, task)
+        self.hub.pr["headRefOid"] = self.sha
+        self.premerge.side_effect = None
+        self.sync()
+        self.assertEqual((self.hub.merges, self.hub.pr["state"]), (0, "OPEN"))
+
+        # Subtest B: head moves just before full-check dispatch; restoring old head must not dispatch.
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.approved_after_quick()
+            start = t.hub.count("pr", "view")
+
+            def gh_move(args, **kw):
+                if args[:2] == ["pr", "view"] and t.hub.count("pr", "view") - start == 3:
+                    t.hub.pr["headRefOid"] = "b" * 40
+                return t.hub.gh(args, **kw)
+
+            github_bus.run_gh.side_effect = gh_move
+            task = t.sync()
+            self.assertEqual((task["status"], t.hub.dispatches), ("in_progress", 0))
+            self.assertNotIn("reviewed_sha", task)
+            github_bus.run_gh.side_effect = t.hub.gh
+            t.hub.pr["headRefOid"] = t.sha
+            t.sync()
+            self.assertEqual(t.hub.dispatches, 0)
+        finally:
+            t.doCleanups()
+
+        # Subtest C: stale approved observation must not clobber a newer unapproved handoff.
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.approved_after_quick()
+            t.sync()
+            t.hub.finish(t.hub.runs[-1])
+            old_approved_task = t.task()
+            new_sha = t.commit()
+
+            def handoff_new(*_):
+                t.call("reopen", "new version", actor="Codex", REVIEWED_SHA=t.sha)
+                t.sha = t.hub.pr["headRefOid"] = new_sha
+                t.handoff()
+                return True, "ok"
+
+            t.premerge.side_effect = handoff_new
+            t.sync()
+            self.assertEqual((t.task()["status"], t.task()["candidate_sha"], t.hub.merges), ("review", new_sha, 0))
+            # Direct stale-generation invalidation call must also leave the new handoff untouched.
+            self.assertFalse(
+                github_bus.invalidate_approved_candidate_on_head_change(
+                    t.config,
+                    {"tasks": {}},
+                    old_approved_task,
+                    int(t.hub.pr["url"].rsplit("/", 1)[-1]),
+                    {"headRefOid": "b" * 40, "headRefName": t.BRANCH, "state": "OPEN"},
+                )
+            )
+            self.assertEqual((t.task()["status"], t.task()["candidate_sha"]), ("review", new_sha))
+            # Unapproved checkpoint push still preserves the handoff instead of invalidating it.
+            t.hub.pr["headRefOid"] = "c" * 40
+            t.sync()
+            self.assertEqual((t.task()["status"], t.task()["candidate_sha"]), ("review", new_sha))
+        finally:
+            t.doCleanups()
+
+    def test_reconcile_candidate_rejects_first_time_success_without_matching_head(self):
+        # 4a: missing CANDIDATE_HEAD_SHA before first poll.
+        self.hub.quick_run()
+        self.handoff()
+        self.approve()
+        res = run_task_board_command(
+            self.config,
+            "reconcile-candidate",
+            ["CARD", "missing head"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "CANDIDATE_CI_STATUS": "success",
+                "CANDIDATE_FULL_CHECK_STATUS": "success",
+                "MERGE_SHA": "e" * 40,
+                "PR_URL": self.hub.pr["url"],
+            },
+        )
+        self.assertFalse(res.ok)
+        self.assertIn("CANDIDATE_HEAD_SHA is required", res.error)
+        self.assertEqual(self.task()["status"], "integrating")
+        self.assertNotIn("ci_sha", self.task())
+        self.assertNotIn("merge_sha", self.task())
+
+        # 4b: stale run URL after pushing a new SHA, re-handoff, and approve without head.
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.approved_after_quick()
+            t.sync()
+            t.hub.finish(t.hub.runs[-1])
+            t.premerge.return_value = (False, "hold")
+            t.sync()
+            old_run_url = t.task().get("full_check_run_url", "")
+            t.sha = t.hub.pr["headRefOid"] = t.commit()
+            t.sync()
+            t.handoff()
+            t.approve()
+            res = run_task_board_command(
+                t.config,
+                "reconcile-candidate",
+                ["CARD", "stale run without head"],
+                environ={
+                    "AI_NAME": "Supervisor",
+                    "CANDIDATE_CI_STATUS": "success",
+                    "CANDIDATE_FULL_CHECK_STATUS": "success",
+                    "CANDIDATE_FULL_CHECK_URL": old_run_url,
+                    "MERGE_SHA": "e" * 40,
+                    "PR_URL": t.hub.pr["url"],
+                },
+            )
+            self.assertFalse(res.ok)
+            self.assertIn("CANDIDATE_HEAD_SHA is required", res.error)
+            self.assertEqual(t.task()["status"], "integrating")
+            self.assertNotIn("ci_sha", t.task())
+            self.assertNotIn("merge_sha", t.task())
+
+            # Positive control: explicit matching head succeeds, then MERGE_SHA reuses it.
+            t.call(
+                "reconcile-candidate", "confirmed", actor="Supervisor",
+                CANDIDATE_HEAD_SHA=t.sha, CANDIDATE_CI_STATUS="success",
+                CANDIDATE_FULL_CHECK_STATUS="success", PR_URL=t.hub.pr["url"],
+            )
+            self.assertEqual((t.task()["ci_sha"], t.task()["ci_status"]), (t.sha, "success"))
+            t.call(
+                "reconcile-candidate", "merge-reuse", actor="Supervisor",
+                MERGE_SHA="e" * 40, PR_URL=t.hub.pr["url"],
+            )
+            self.assertEqual((t.task()["status"], t.task()["merge_sha"]), ("acceptance", "e" * 40))
+        finally:
+            t.doCleanups()
 
     def test_the_switch_stops_requests_but_not_the_gate(self):
         self.config["github_bus"]["full_check"] = {"enabled": False}
