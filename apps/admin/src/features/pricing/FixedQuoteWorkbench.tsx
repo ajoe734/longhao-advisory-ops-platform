@@ -30,7 +30,7 @@ const outcomeText: Record<Outcome, string> = {
   sent: "已送出", delivered: "已送達", read: "已讀", unknown: "回執未知", accepted: "接受回執", rejected: "拒絕回執",
 };
 const statusText: Record<QuoteStatus, string> = {
-  pending_approval: "待核准", scheduled: "核准後尚未到報價起始日", awaiting_customer: "待客戶決定",
+  delivery_requested: "已登記送出，待核對原回執", pending_approval: "待核准", scheduled: "核准後尚未到報價起始日", awaiting_customer: "待客戶決定",
   internal_simulation: "政策未核定，僅供內部試算", policy_unavailable: "政策已失效，請重新確認核定版本",
   returned: "已退回，請修訂新版本", withdrawn: "報價已撤回", expired: "報價已過期",
   conflict: "決定衝突，請核對原件", accepted: "收到接受回執，仍須重查當前同意", rejected: "客戶已拒絕", unknown: "回執未知",
@@ -38,6 +38,7 @@ const statusText: Record<QuoteStatus, string> = {
 const decisions = { approve: "核准此版", return: "退回修訂", withdraw: "撤回此版" };
 function label(work: QuoteWork) {
   switch (work.operation) {
+    case "send_quote": return "送出此版報價";
     case "create_quote": return "建立固定報價";
     case "revise_quote": return "建立修訂版";
     case "decide_quote": return decisions[work.action];
@@ -71,6 +72,14 @@ function observation(read: QuoteRead) {
   return read.receipts.findLast(r => r === "accepted" || r === "unknown");
 }
 
+const conditionLabels: Record<string, string> = {
+  application: "申辦", signature: "客戶簽署", company: "公司承接", payment: "付款條件",
+  contract: "契約生效", kyc: "客戶審查", suitability: "適合度", business_clearance: "業務放行", unknown: "待查原申辦",
+};
+function Conditions({ items }: { items?: string[] }) {
+  return items?.length ? <p>尚待確認 · {items.map(key => conditionLabels[key] ?? "待查").join("、")}</p> : null;
+}
+
 function History({ read, archived }: { read: QuoteRead; archived: boolean }) {
   const outcome = observation(read);
   return <section className="panel" aria-label="內部報價紀錄">
@@ -79,6 +88,17 @@ function History({ read, archived }: { read: QuoteRead; archived: boolean }) {
     <p>條件摘要 <code>{read.digest}</code></p>
     <p>{outcome ? statusText[outcome] : read.review === "approve" ? "有核准紀錄，尚無接受回執" : "尚無核決紀錄"}
       {" · 有效期與現行政策須另行核對"}</p>
+    {!archived && read.status && <p>{statusText[read.status]}</p>}
+    {read.delivery_requested && !read.receipts.length && <p>送出結果待查，請勿重送。</p>}
+    {!!read.changes?.length && <p>修訂欄位 · {read.changes.join("、")}</p>}
+    {read.period_conflict && <p>原約期間{read.period_conflict.status === "overlap" ? "重疊" :
+      read.period_conflict.status === "break" ? "空窗" : "待查"} {Number.isInteger(read.period_conflict.affected_days)
+        ? read.period_conflict.affected_days + " 天" : ""}，費用影響待核定。</p>}
+    {read.clarifications?.map(item => <p key={item.evidence_id}>舊版同意待澄清 · 狀態版 {item.version} · 原件 {item.evidence_id}，不可移用。</p>)}
+    <Conditions items={read.application_conditions} />
+    {read.contract_impact && <p>{read.contract_impact === "contract_review" ? "已有契約，請核對撤回影響" :
+      read.contract_impact === "no_application" ? "尚無申辦" : "撤回前請查原申辦與契約"}，撤回不終止原約。</p>}
+    {read.receipts.includes("rejected") && <p>客戶拒絕理由：{read.customer_reason ?? "未提供"}</p>}
     {read.reason && <p>內部核決理由：{read.reason}</p>}
     {read.receipts.length > 0 && <p>回執順序：{read.receipts.map(r => outcomeText[r]).join(" → ")}</p>}
   </section>;
@@ -168,7 +188,7 @@ type CaseProps = FixedQuoteWorkbenchProps & { source: QuoteSource; slot: Slot; r
 type QueryResult =
   | { kind: "read"; read: QuoteRead; archived: boolean; at: string }
   | { kind: "preview"; doc: QuoteDocument }
-  | { kind: "acceptance"; accepted: boolean };
+  | { kind: "acceptance"; accepted: boolean; conditions: string[]; blocked: string };
 type View = QueryResult | { kind: "failed"; query?: QueryResult["kind"]; error: QuoteError; previous?: string };
 
 function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewApplication }: CaseProps) {
@@ -278,6 +298,13 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     if (!locate) return "缺少原報價查詢入口，請由授權人員接回。";
     if (submitted || (attempt && !retry) || error || mismatch || unknown) return "請查詢原報價並取得最新授權，原操作不會重送。";
     if (view?.kind === "read" && view.archived) return "歷史版本不能執行命令。";
+    if (work.operation === "send_quote") {
+      if (view?.kind !== "preview" || !current ||
+          !matchesTerms(prepareQuote(id, work, current), { ...work, document: view.doc }, current)) {
+        return "請先核對同版對客預覽。";
+      }
+      return null;
+    }
     if (human && current && !latest) return "請先讀取最新報價，核對狀態版與條件版。";
     if (work.operation === "create_quote" && latest) return "已有報價，請重新檢視版本。";
     if (work.operation === "decide_quote" && latest && (latest.withdrawn || latest.review === "return"
@@ -358,13 +385,15 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
       {grants.includes("preview_quote") && <button type="button" disabled={busy}
         onClick={() => query("preview", async () => ({ kind: "preview", doc: await previewQuote(fetcher, pinned) }))}>預覽對客報價</button>}
       {grants.includes("check_accepted_quote") && <button type="button" disabled={busy}
-        onClick={() => query("acceptance", async () => ({ kind: "acceptance", accepted: await checkAcceptance(fetcher, pinned) }))}>重查接受證據</button>}
+        onClick={() => query("acceptance", async () => ({ kind: "acceptance", ...await checkAcceptance(fetcher, pinned) }))}>重查接受證據</button>}
     </div>}
     {view?.kind === "preview" && <section className="work-item" aria-label="對客報價預覽">
       <h3>對客報價預覽</h3><Terms doc={view.doc} />
     </section>}
     {view?.kind === "acceptance" && <section className="panel" role="status">
       <h3>{view.accepted ? "同版接受證據有效，待 UC-04 重驗" : "目前沒有有效的同版接受證據"}</h3>
+      <Conditions items={view.conditions} />
+      {view.blocked && <p>方案暫不可承接，請查容量與停售狀態。</p>}
       <p>此查詢不會建立申辦。契約生效、付款與權益狀態請查原案。</p>
       {view.accepted && onViewApplication &&
         <button type="button" onClick={() => onViewApplication(id)}>查看申辦</button>}

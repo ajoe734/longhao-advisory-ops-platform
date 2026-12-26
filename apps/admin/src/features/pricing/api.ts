@@ -16,6 +16,14 @@ export interface QuoteRead extends QuoteHead {
   reason: string | null;
   withdrawn: boolean;
   receipts: Outcome[];
+  status?: QuoteStatus;
+  changes?: string[];
+  delivery_requested?: boolean;
+  customer_reason?: string | null;
+  clarifications?: {version: number; evidence_id: string}[];
+  application_conditions?: string[];
+  contract_impact?: string;
+  period_conflict?: {status: string; affected_days?: number};
 }
 
 export interface QuoteDocument {
@@ -78,6 +86,13 @@ export async function readQuote(fetcher: typeof fetch, id: string, version?: num
     && (value.reason === null || typeof value.reason === "string")
     && Array.isArray(value.receipts) && value.receipts.every((r: Outcome) => outcomes.includes(r))
     && (!value.receipts.length || value.review === "approve"));
+  check((!value.status || statuses.includes(value.status))
+    && (value.customer_reason == null || typeof value.customer_reason === "string")
+    && [value.changes, value.application_conditions].every(a => a === undefined ||
+      (Array.isArray(a) && a.every(item => typeof item === "string")))
+    && (value.clarifications === undefined || (Array.isArray(value.clarifications)
+      && value.clarifications.every((c: {version: number; evidence_id: string}) =>
+        validVersion(c?.version) && typeof c.evidence_id === "string"))));
   return head;
 }
 
@@ -121,24 +136,27 @@ export async function previewQuote(fetcher: typeof fetch, current: QuoteHead): P
   return publicDocument(value);
 }
 
-export async function checkAcceptance(fetcher: typeof fetch, current: QuoteHead): Promise<boolean> {
+export async function checkAcceptance(fetcher: typeof fetch, current: QuoteHead) {
   const { quote_id, version, etag } = current;
   check(validHead(current, quote_id));
   const { value, headers } = await request(fetcher, quote_id, "/acceptance", { headers: { "If-Match": etag } });
   check(value.version === version && headers.get("ETag") === etag && typeof value.accepted === "boolean");
-  return value.accepted;
+  const conditions: string[] = value.application_conditions ?? [];
+  check(Array.isArray(conditions) && conditions.every(item => typeof item === "string"));
+  return { accepted: Boolean(value.accepted), conditions, blocked: typeof value.blocked === "string" ? value.blocked : "" };
 }
 
 // Host-provided originals. None of the document, actor, action or outcome is writable in the HTTP body.
 export type QuoteWork = { document: QuoteDocument } & (
   | { operation: "create_quote"; opportunity_id: string; terms_ref: string }
+  | { operation: "send_quote"; digest: string }
   | { operation: "revise_quote"; terms_ref: string }
   | { operation: "decide_quote"; digest: string; evidence_id: string; action: "approve" | "return" | "withdraw"; reason?: string }
   | { operation: "receive_quote_receipt"; digest: string; evidence_id: string }
 );
 
-const suffixes = { create_quote: "", revise_quote: "/revisions", decide_quote: "/decisions", receive_quote_receipt: "/receipts" };
-const statuses = ["pending_approval", "scheduled", "awaiting_customer", "internal_simulation", "policy_unavailable",
+const suffixes = { send_quote: "/send", create_quote: "", revise_quote: "/revisions", decide_quote: "/decisions", receive_quote_receipt: "/receipts" };
+const statuses = ["delivery_requested", "pending_approval", "scheduled", "awaiting_customer", "internal_simulation", "policy_unavailable",
   "returned", "withdrawn", "expired", "conflict", "accepted", "rejected", "unknown"] as const;
 export type QuoteStatus = typeof statuses[number];
 export interface QuoteResult extends QuoteHead {
@@ -155,6 +173,9 @@ export function validWork(id: string, work: QuoteWork, current?: QuoteHead) {
   if (work.operation === "revise_quote") {
     return reference(work.terms_ref) && validDocument(work.document, id, current.number + 1);
   }
+  if (work.operation === "send_quote") {
+    return work.digest === current.digest && validDocument(work.document, id, current.number);
+  }
   return reference(work.evidence_id) && work.digest === current.digest && validDocument(work.document, id, current.number)
     && (work.operation === "receive_quote_receipt" || (work.operation === "decide_quote"
       && (work.action === "approve" ? work.reason === undefined || text(work.reason)
@@ -163,6 +184,7 @@ export function validWork(id: string, work: QuoteWork, current?: QuoteHead) {
 
 function references(work: QuoteWork) {
   return JSON.stringify(work.operation === "create_quote" ? { opportunity_id: work.opportunity_id, terms_ref: work.terms_ref }
+    : work.operation === "send_quote" ? { digest: work.digest }
     : work.operation === "revise_quote" ? { terms_ref: work.terms_ref } : { evidence_id: work.evidence_id });
 }
 
@@ -199,6 +221,7 @@ function matchesResult(command: QuoteRequest, result: QuoteResult) {
       && (result.status === "pending_approval" || result.status === "internal_simulation");
   }
   if (result.digest !== digest) return false;
+  if (operation === "send_quote") return result.version === version + 1 && result.status === "delivery_requested";
   // Duplicate evidence can return the same version with the current time-dependent status.
   if (result.version === version) return true;
   if (result.version !== version + 1) return false;
