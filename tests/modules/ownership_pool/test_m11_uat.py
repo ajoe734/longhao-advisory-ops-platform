@@ -162,16 +162,40 @@ def test_uat_m11_006_only_full_168_hour_interruption_is_a_candidate(m11, supervi
     )
     assert at_threshold.data["eligible_count"] == 1
 
-    live = service.evaluate_company_pool(
-        ownership_service,
-        {"as_of": _t(ends_at + timedelta(hours=168)), "policy_version": wire_code, "dry_run": False, "customer_ids": [CUSTOMER_A]},
-        idempotency_key="evaluate-006c",
-    )
+    # Previewing the threshold does not grant permission to release early.
+    threshold = ends_at + timedelta(hours=168)
+    request = {"as_of": _t(threshold), "policy_version": wire_code, "dry_run": False, "customer_ids": [CUSTOMER_A]}
+    m11["clock"].value = threshold - timedelta(seconds=1)
+    baseline = m11["repository"].snapshot()
+    sales_id = baseline.current_assignment[(TENANT, CUSTOMER_A)]
+    assert baseline.assignments[(TENANT, sales_id)].owner_actor_id == SALES_A
+    with pytest.raises(ValidationError) as early:
+        service.evaluate_company_pool(ownership_service, request, idempotency_key="evaluate-006c")
+    assert early.value.code == "future_as_of_not_allowed"
+    assert early.value.field_name == "as_of"
+    rejected = m11["repository"].snapshot()
+    assert rejected.current_assignment == baseline.current_assignment
+    assert rejected.assignments == baseline.assignments
+    assert rejected.pool_entries == baseline.pool_entries
+    assert rejected.evaluations == baseline.evaluations
+    assert rejected.outbox == baseline.outbox
+    assert rejected.idempotency == baseline.idempotency
+
+    # The rejected request must still be usable at the exact 168-hour boundary.
+    m11["clock"].advance(seconds=1)
+    live = service.evaluate_company_pool(ownership_service, request, idempotency_key="evaluate-006c")
     assert live.data["rule_status"] == "approved"
     assert live.data["eligible_count"] == 1
     snapshot = m11["repository"].snapshot()
     current_id = snapshot.current_assignment[(TENANT, CUSTOMER_A)]
-    assert snapshot.assignments[(TENANT, current_id)].owner_type == "company_pool"
+    previous = snapshot.assignments[(TENANT, sales_id)]
+    current = snapshot.assignments[(TENANT, current_id)]
+    assert previous.wire_state == "released" and previous.valid_until == threshold
+    assert current.owner_type == "company_pool" and current.predecessor_id == sales_id
+    assert current.valid_from == threshold
+    entry, = (e for e in snapshot.pool_entries.values() if e.entry_reason == "paid_service_lapse")
+    assert entry.assignment_id == current_id and entry.policy_version == wire_code
+    assert entry.all_paid_services_ended_at == ends_at and entry.entered_at == threshold
 
 
 def test_uat_m11_007_one_lapsed_monthly_service_does_not_offset_an_active_annual_service(m11, supervisor, ownership_service):
@@ -191,10 +215,13 @@ def test_uat_m11_007_one_lapsed_monthly_service_does_not_offset_an_active_annual
     assert row.get("all_paid_services_lapsed") is False
 
 
-def test_uat_m11_008_unapproved_policy_blocks_live_recovery_but_allows_preview(m11, supervisor, ownership_service):
+def test_uat_m11_008_unapproved_policy_blocks_live_recovery_but_allows_preview(m11, supervisor, supervisor_b, ownership_service):
     service = m11["service"]
     wire_code = seed_policy(service, supervisor, supervisor, approve=False)
     seed_customer_with_contract(m11["consumer"], CUSTOMER_A, CONTRACT_A, starts_at=NOW - timedelta(days=30), ends_at=NOW - timedelta(days=10))
+    baseline = m11["repository"].snapshot()
+    assert (TENANT, CUSTOMER_A) not in baseline.current_assignment
+    assert not baseline.assignments and not baseline.pool_entries
 
     preview = service.evaluate_company_pool(
         ownership_service,
@@ -212,8 +239,25 @@ def test_uat_m11_008_unapproved_policy_blocks_live_recovery_but_allows_preview(m
         )
     assert excinfo.value.code == "policy_not_approved"
     snapshot = m11["repository"].snapshot()
-    current_id = snapshot.current_assignment[(TENANT, CUSTOMER_A)]
-    assert snapshot.assignments[(TENANT, current_id)].owner_type == "company_pool"  # unchanged from baseline
+    assert snapshot.current_assignment == baseline.current_assignment
+    assert snapshot.assignments == baseline.assignments
+    assert snapshot.pool_entries == baseline.pool_entries
+
+    # A new contract event can establish a baseline only after independent approval.
+    # A newer draft must not hide the approved version or backfill the first customer.
+    policy_id = snapshot.policy_by_code[(TENANT, wire_code)]
+    m11["clock"].advance(seconds=1)
+    service.approve_policy_version(supervisor_b, policy_id, expected_version=1)
+    service.propose_policy_version(supervisor, lapse_days=30)
+    seed_customer_with_contract(m11["consumer"], CUSTOMER_B, CONTRACT_B, starts_at=NOW - timedelta(days=30), ends_at=NOW - timedelta(days=10))
+    effective = m11["repository"].snapshot()
+    assert (TENANT, CUSTOMER_A) not in effective.current_assignment
+    current_id = effective.current_assignment[(TENANT, CUSTOMER_B)]
+    current = effective.assignments[(TENANT, current_id)]
+    assert current.owner_type == "company_pool" and current.policy_version_id == policy_id
+    entry, = effective.pool_entries.values()
+    assert entry.customer_id == CUSTOMER_B and entry.assignment_id == current_id
+    assert entry.policy_version == wire_code and entry.policy_version_id == policy_id
 
 
 def test_uat_m11_009_compliance_restricted_customer_is_never_a_sales_worklist_candidate(m11, supervisor, ownership_service):
