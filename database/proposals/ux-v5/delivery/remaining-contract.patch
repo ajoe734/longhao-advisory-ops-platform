@@ -187,7 +187,7 @@ diff --git a/tests/modules/publication/ux5-correction-state.test.mjs b/tests/mod
  const conflict = failedState(new M08ApiError({
 @@ -82,4 +82,12 @@
  }
- 
+
 +test("replacement cannot reuse the original signature", t => {
 +  const { render, calls } = mount(t);
 +  render(ready(original), ready({ ...replacement, signature_id: original.signature_id }));

@@ -16,7 +16,7 @@ recipient/channel 的第二筆通知。兩個部分唯一索引保留原服務�
 禁止單獨上線新版 consumer。notice 只送 LegendFlow 已驗證本人帳戶，外部 adapter
 需以通知摘要解析必要通知文案，不得提供原報告內容或以通知取得下載權。
 使用相同的 provider key 查詢須回傳原鍵或可比對的既有 reference。
-派送程序必須共同使用可持久化、支援 SQLite 鎖的 XDG_STATE_HOME，與還原範圍隔離，
+派送、事件消費、回執與人工對帳程序必須共同使用可持久化、支援 SQLite 鎖的 XDG_STATE_HOME，與還原範圍隔離，
 保留 longhao/delivery.sqlite3 直到所有可能重播的備份退役。缺少舊紀錄的資料移轉、
 跨主機共用與真實通路契約均待 OPS／供應者驗證。
 
@@ -24,14 +24,17 @@ recipient/channel 的第二筆通知。兩個部分唯一索引保留原服務�
 
 下列指令僅在暫存副本驗證提案。前端相依已裝，Node 22，工作目錄為 repo 根。
 DOM 案例將視窗設為 1440×900，查原版連結、拒讀、重驗、撤回、通知失敗與未知，
-並檢查所有請求只讀。實際瀏覽器排版及焦點仍待 Windows Edge。
+從帶 publication 的網址進入，核對清單及查核皆傳 publication_id，並檢查所有請求只讀。
+無篩選的一般清單沿用舊欄位。另以真實 CorrectionWorkspace 驗證不允許沿用原簽章。實際瀏覽器排版及焦點仍待 Windows Edge。
 
 ```bash
 R=$(mktemp -d)
-git archive HEAD api/build_contracts.py config/rbac-matrix.csv apps/admin/src/screens/research.tsx apps/api/src/modules/legendflow_delivery/composition.py | tar -x -C "$R"
+git archive HEAD api/build_contracts.py config/rbac-matrix.csv apps/admin tests/modules/publication apps/api/src/modules/legendflow_delivery/composition.py | tar -x -C "$R"
+ln -s "$(realpath apps/admin/node_modules)" "$R/apps/admin/node_modules"
 cp database/proposals/ux-v5/delivery/remaining-contract.patch "$R"
 (cd "$R" && git apply remaining-contract.patch && mkdir -p events/{schemas,examples} mocks && "$PY" api/build_contracts.py)
-(cd apps/admin && npm run build && node --test "$R/apps/admin/tests/ux5-delivery-history.mjs")
+(cd "$R" && node --test tests/modules/publication/ux5-correction-state.test.mjs)
+(cd "$R/apps/admin" && npm run build && node --test tests/ux5-delivery-history.mjs)
 ```
 
 ## 可拋棄 PG 測試

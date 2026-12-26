@@ -187,3 +187,50 @@ def test_immediate_lookup_validation(m09, sent, expected):
     result = DispatchWorker(m09["service"]).run_once("first", TENANT)
     assert getattr(result, expected) == 1
     port.send.assert_called_once()
+
+
+def test_dead_letter_redrive_cannot_reuse_rejection_after_restore(m09, operator, supervisor):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    worker = DispatchWorker(service)
+    repo = service.repository
+    port.send = Mock(side_effect=[SendOutcome("rejected")] * 5 + [SendOutcome("timeout"), SendOutcome("accepted")])
+    for _ in range(5):
+        worker.run_once("rejected", TENANT)
+        m09["clock"].advance(60)
+    backup = repo.snapshot()
+    job, = backup.jobs.values()
+    row, = backup.deliveries.values()
+    assert job.status == "dead_letter"
+
+    def redrive():
+        service.redrive_delivery_event(supervisor, job.id, {
+            "approved_by": supervisor.actor_id, "expected_event_id": job.dead_letter_event_id,
+            "revalidate_entitlement": True, "revalidate_content_expiry": True, "reason_code": "verified",
+        }, expected_version=job.version, idempotency_key="redrive-original")
+        worker.run_once("redrive", TENANT)
+
+    redrive()
+    assert port.send.call_count == 6
+    repo.replace_for_test(backup)
+    service.reconcile_delivery(operator, row.id, {"reason_code": "verify"},
+                               expected_version=row.version, idempotency_key="verify-before-redrive")
+    redrive()
+    assert port.send.call_count == 6
+
+
+def test_unavailable_journal_cannot_suppress_or_send(m09, tmp_path):
+    from test_ux5_remaining_delivery_flows import decision, M09EventConsumer
+
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    service.send_journal.path = tmp_path  # a directory cannot be opened as SQLite
+    port.send, port.lookup = Mock(wraps=port.send), Mock(wraps=port.lookup)
+    M09EventConsumer(service.repository, service).consume(decision("withdrawn"))
+    assert DispatchWorker(service).run_once("restore", TENANT).unknown == 1
+    port.lookup.assert_called_once()
+    port.send.assert_not_called()

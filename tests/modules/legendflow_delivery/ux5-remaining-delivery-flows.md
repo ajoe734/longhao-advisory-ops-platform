@@ -93,8 +93,8 @@ R=$(mktemp -d)
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' "$L/ux5-delivery-subflow-behavior.md" > "$R/test_gaps.py"
 "$PY" -m pytest -q --import-mode=importlib --tb=short -p no:cacheprovider --rootdir=. "$R/test_gaps.py"
 git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch
-(cd "$R" && git apply --include=apps/admin/tests/ux5-delivery-history.mjs - < "$OLDPWD/database/proposals/ux-v5/delivery/remaining-contract.patch")
-(cd apps/admin && npm run build && node --test "$R/apps/admin/tests/ux5-delivery-history.mjs" ../../tests/modules/{legendflow_delivery,publication}/*.test.mjs)
+# 提案 DOM 要使用套用提案的宿主建置，另按 remaining-contract.md 執行。
+(cd apps/admin && npm run build && node --test ../../tests/modules/{legendflow_delivery,publication}/*.test.mjs)
 ```
 
 提案 PG 及暫存重產命令另見 remaining-contract.md。暫存重產 513 schemas、252 paths、275 operations、70 events、275 fixtures，核對三參數、七欄位及兩角色。Node 22.23.5 建置通過，有大於 500 kB 的既有分塊警告。含提案 jsdom 一案共 60 過、零略過。快速組 95 過，儲存測試選案檢查 1 過 48 未選。G18 1 過 3 未選。新 Python 案位於兩模組 test_*.py。
