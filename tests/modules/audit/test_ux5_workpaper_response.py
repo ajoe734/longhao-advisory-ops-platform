@@ -66,7 +66,7 @@ def refused(runtime, call, status: int, code: str, *, plan_path: str, recorded: 
 
 
 @pytest.fixture
-def case(platform, schemas):  # noqa: F811
+def case(platform, schemas, request):  # noqa: F811
     """A sealed plan at version 6 with one sample, one workpaper, and one finding owned by OWNER."""
     client, runtime = platform
     source = source_event(client)
@@ -85,11 +85,20 @@ def case(platform, schemas):  # noqa: F811
         "missing_evidence": [{"kind": "signature", "status": "not_found"}],
     }, LEAD, version=4), 201, schemas, "AuditPlanDetail")
     workpaper_id = paper["workpapers"][0]["id"]
+    version = 5
+    if getattr(request, "param", None) == "gap":
+        paper = checked(post(client, plan_path + "/workpapers", {
+            "title": "簽署缺件", "procedure": "核對原件", "conclusion": "無法驗證",
+            "sample_ids": [], "limitations": "缺原件", "control_precedence_verified": False,
+            "missing_evidence": [{"kind": "research_signature", "status": "not_found"}],
+        }, version=version), 201, schemas, "AuditPlanDetail")
+        workpaper_id = paper["workpapers"][-1]["id"]
+        version += 1
     found = checked(post(client, f"{plan_path}/findings", {
         "title": "需補說明與改善", "description": "請說明當時缺口原因", "severity": "high",
         "due_on": day(10), "workpaper_id": workpaper_id, "responsible_unit": "finance",
         "owner_id": identity(client, OWNER),
-    }, LEAD, version=5), 201, schemas, "AuditPlanDetail")
+    }, LEAD, version=version), 201, schemas, "AuditPlanDetail")
     finding_id = found["findings"][0]["id"]
 
     authenticate = runtime.authenticator.authenticate
@@ -669,3 +678,58 @@ def test_read_sample(platform, schemas):
     assert closed["findings"][0]["reviews"][0]["recheck_sample_ids"] == valid
     assert closed["evidence_pack"] == sealed["evidence_pack"]
     checked(post(client, path + "/reports", {"note": "結案報告"}, version=11), 201, schemas)
+
+
+@pytest.mark.parametrize("case", ["gap", "write", "restricted"], indirect=True)
+def test_independent_write_candidates(case, request, schemas):
+    from tests.modules.audit.test_ux5_evidence_isolation import grant_sample_access
+
+    mode = request.node.callspec.params["case"]
+    client, runtime = case["client"], case["runtime"]
+    path, plan = case["plan_path"], case["published"]
+    version = plan["version"]
+    finding = f"{path}/findings/{case['finding_id']}"
+    early = fresh_event(client, path)
+    receipt = checked(post(client, finding + "/remediation", {
+        "summary": "改善", "evidence_text": "運作紀錄", **operating_proof(),
+        "evidence_asset_ids": [internal_asset(client, OWNER)],
+    }, OWNER, version=version), 200, schemas)
+    version += 1
+
+    def close(event):
+        return post(client, finding + "/review", {
+            "decision": "close", "note": "獨立驗證",
+            "submission_sha256": receipt["finding"]["submissions"][-1]["sha256"],
+            "recheck_sample_ids": [event],
+        }, REVIEWER, version=version)
+
+    restricted = fresh_event(client, path, classification="aml_restricted")
+    for invalid in (early, plan["samples"][0]["source"]["id"], restricted,
+                    fresh_event(client, path, tenant_id=str(uuid4())),
+                    fresh_event(client, path, action="m14.get_evidence_export"),
+                    fresh_event(client, path, aggregate_id=str(uuid4()))):
+        refused(runtime, lambda: close(invalid), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
+    if mode == "restricted":
+        grant_sample_access(client, path, LEAD, version)
+        version += 2
+        outside = fresh_event(client, path, classification="aml_restricted", aggregate_id=str(uuid4()))
+        refused(runtime, lambda: close(outside), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
+        params = {"recheck_finding_id": case["finding_id"]}
+        route = path + "/source-events"
+        items = checked(get(client, route, REVIEWER, **params), 200, schemas, "AuditScopedSourceList")["items"]
+        assert [item["id"] for item in items] == [restricted]
+        assert "actor_id" not in items[0]
+        denied(get(client, route, LEAD, **params), 403, "AUDIT_INDEPENDENT_REVIEW_REQUIRED")
+        assert restricted not in get(client, route, REVIEWER).text
+        assert all(row["action"] == "restricted" for row in get(client, "/events", REVIEWER, limit=200).json()["items"]
+                   if row["id"] == restricted)
+        valid = restricted
+    else:
+        own = fresh_event(client, path, actor_id=identity(client, REVIEWER).upper())
+        refused(runtime, lambda: close(own), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
+        valid = fresh_event(client, path)
+    closed = checked(close(valid), 200, schemas, "AuditPlanDetail")
+    assert closed["findings"][0]["state"] == "closed"
+    assert closed["workpapers"] == plan["workpapers"]
+    assert closed["evidence_pack"] == plan["evidence_pack"]
+    checked(post(client, path + "/reports", {"note": "正式報告"}, version=version + 1), 201, schemas)

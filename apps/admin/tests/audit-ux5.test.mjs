@@ -582,7 +582,8 @@ test("S20.1 selects an authorized subject without copying a UUID and excludes ma
   } finally { await view.unmount(); }
 });
 
-for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other actor reads" : "writes"} and sends the M14 ID`, async () => {
+for (const mode of ["read", "write", "gap", "restricted"]) test(`S20.3 selects fresh ${mode} and sends the M14 ID`, async () => {
+  const read = mode === "read";
   const source = read ? { ...sample.source, aggregate_type: "evidence_export", action: "m14.get_evidence_export" } : sample.source;
   const latest = { id: id(81), actor_id: id(5), at: "2028-03-11T00:00:00.000001Z", sha256: hashB, summary: "完成改善", evidence_text: "新控制",
     control_period_start: "2028-03-04", control_period_end: "2028-03-10" };
@@ -592,6 +593,8 @@ for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other acto
   const plan = makePlan({ state: "evidence_ready", version: 7, samples: [{ ...sample, source }], findings: [finding],
     workpapers: [{ id: id(11), title: "底稿", sample_ids: [sample.id], procedure: "核對", conclusion: "失效" }],
     allowed_actions: ["review_audit_finding"] });
+  if (mode === "gap") Object.assign(plan.workpapers[0], { sample_ids: [], missing_evidence: [{ kind: "signature", status: "not_found" }] });
+  if (mode === "restricted") plan.access_requests = [{ purpose: "internal_audit", scope: "restricted_aml", state: "approve" }];
   const fresh = { ...source, actor_id: id(2), id: id(90), aggregate_id: id(92), occurred_at: "2028-03-11T12:00:00Z" };
   const hint = "請選取最新改善提交後至複查時點的事件，限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。";
   let submitted;
@@ -605,7 +608,11 @@ for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other acto
       return jsonResponse({ ...plan, version: 8, findings: [{ ...finding, state: "closed", reviews: [submitted] }] });
     }
     const same = { ...fresh, aggregate_id: sample.source.aggregate_id };
-    return jsonResponse({ items: [source,
+    if (mode === "restricted") {
+      assert.equal(path, `/api/v1/audit/plans/${plan.id}/source-events?limit=50&recheck_finding_id=${finding.id}`);
+      return jsonResponse({ items: [{ ...source, classification: "aml_restricted", occurred_at: fresh.occurred_at, id: fresh.id }], next_cursor: null });
+    }
+    return jsonResponse({ items: [source, { ...same, id: id(106), actor_id: plan.reviewer_id },
       ...(read ? [{ ...fresh, id: id(101), actor_id: plan.reviewer_id },
         { ...same, id: id(102), actor_id: plan.reviewer_id }, { ...same, id: id(103), actor_id: null },
         { ...same, id: id(104), action: "m14.create_evidence_export" }, { ...same, id: id(105), occurred_at: time }] : []),
@@ -622,9 +629,9 @@ for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other acto
   });
   const view = await mount(createElement(PlanDetail, { api, plan, owners, onSave() {} }));
   try {
-    await click(findButton(view.container, "查詢複查新事件"));
+    await click(findButton(view.container, mode === "restricted" ? "查詢受限複查新事件" : "查詢複查新事件"));
     const choice = view.container.querySelector('select[aria-label="選取授權來源"]');
-    assert.deepEqual([...choice.options].map(option => option.value), ["", fresh.id, id(100)]);
+    assert.deepEqual([...choice.options].map(option => option.value), mode === "gap" ? ["", id(100)] : mode === "restricted" ? ["", fresh.id] : ["", fresh.id, id(100)]);
     assert.ok(view.text().includes(hint));
     choice.selectedIndex = 1;
     await act(async () => choice.dispatchEvent(new window.Event("change", { bubbles: true })));
@@ -639,6 +646,6 @@ for (const read of [false, true]) test(`S20.3 selects fresh ${read ? "other acto
       input.value = fresh.id;
     }
     await click(submit);
-    assert.deepEqual(submitted, { decision: "close", note: "已驗證", submission_sha256: hashB, recheck_sample_ids: [fresh.id] });
+    assert.deepEqual(submitted, { decision: "close", note: "已驗證", submission_sha256: hashB, recheck_sample_ids: [mode === "gap" ? id(100) : fresh.id] });
   } finally { await view.unmount(); }
 });
