@@ -495,3 +495,29 @@ test("returned draft can replace its subject and reviewer", async () => {
     assert.equal(calls[0].reviewer_id, id(55));
   } finally { await view.unmount(); }
 });
+
+test("S20.3 separates board dispatch from receipt and binds the report digest", async () => {
+  const report = { id: id(12), report_sha256: hashA, issued_at: time, note: "期中風險",
+    finding_ids: [], interim: true, residual_high_risk_count: 1, on_time_rate: null };
+  const plan = makePlan({ state: "evidence_ready", allowed_actions: ["record_audit_report_delivery"],
+    report_history: [report], report_deliveries: [{ id: id(13), report_id: report.id, channel: "board",
+      stage: "sent", at: time, reference: "送件單", actor_id: id(2), asset_id: id(15) }] });
+  const calls = [];
+  const api = new AuditApi(async (url, init) => {
+    if (init.method === "POST") calls.push([url, JSON.parse(init.body)]);
+    return jsonResponse({ code: "STALE_AGGREGATE_VERSION" }, 412);
+  });
+  const view = await mount(createElement(PlanDetail, { api, plan, owners, onSave() {} }));
+  try {
+    assert.match(view.text(), /殘餘高風險 1/);
+    assert.equal(findButton(view.container, "董事會登錄送件"), undefined);
+    assert.equal(findButton(view.container, "申報登錄收件"), undefined);
+    const button = findButton(view.container, "董事會登錄收件");
+    button.form.elements.reference.value = "收件單";
+    button.form.elements.asset_id.value = id(16);
+    await click(button);
+    assert.ok(calls[0][0].endsWith('/plans/' + plan.id + '/report-deliveries'));
+    assert.deepEqual(calls[0][1], { report_id: report.id, report_sha256: hashA, stage: "received",
+      channel: "board", reference: "收件單", asset_id: id(16) });
+  } finally { await view.unmount(); }
+});
