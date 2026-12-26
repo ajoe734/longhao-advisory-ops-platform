@@ -4,7 +4,7 @@ import { assessmentView } from "./assessmentView";
 
 type Scope = { caseId: string; identityScope: string; revision: string };
 type Reply = { kind: "restricted" | "denied" | "failed" | "unknown" }
-  | ({ kind: "authorized"; result: unknown; sourceVersion: string | null } & Scope);
+  | ({ kind: "authorized"; result: unknown; sourceVersion: string | null; savedChoice?: string; savedVersion?: number } & Scope);
 
 // identityScope binds tenant, principal and session. Rotate revision on access or snapshot change.
 export type AssessmentHost = Scope & {
@@ -14,7 +14,7 @@ export type AssessmentHost = Scope & {
 };
 
 type View = ReturnType<typeof assessmentView>;
-type State = "restricted" | "loading" | "failed" | "unknown" | "denied" | { view: View; version: string };
+type State = "restricted" | "loading" | "failed" | "unknown" | "denied" | { view: View; version: string; savedChoice?: string; savedVersion?: number };
 
 function Scenario({ title, data }: { title: string; data: View["original"] }) {
   const amount = (value: string | null) => value === null ? "未知" : value + " " + data.currency;
@@ -69,7 +69,7 @@ function Request({ caseId, identityScope, revision, read, save }: AssessmentHost
       if (response.kind !== "authorized" || response.caseId !== caseId
         || response.identityScope !== identityScope || response.revision !== revision) return "denied";
       if (response.result == null) return "unknown";
-      return { view: assessmentView(response.result), version: response.sourceVersion?.trim() || "未知" };
+      return { view: assessmentView(response.result), savedChoice: response.savedChoice, savedVersion: response.savedVersion, version: response.sourceVersion?.trim() || "未知" };
     }
     void load().then(result => { if (!signal.aborted) setState(result); },
       () => { if (!signal.aborted) setState("failed"); });
@@ -81,7 +81,11 @@ function Request({ caseId, identityScope, revision, read, save }: AssessmentHost
   if (state === "unknown") return <p role="status">內部價值評估來源未知，無可用試算。</p>;
   if (state === "failed") return <StatePanel kind="failed" reference="S13.2"
     title="內部價值評估載入失敗" retry={() => retry(n => n + 1)} />;
-  return <><Details {...state} />{save && <SaveTrial save={save} scope={{caseId, identityScope, revision}} />}</>;
+  return <><Details {...state} />
+    {state.savedChoice && <p>已保存版本 {state.savedVersion} · {state.savedChoice}</p>}
+    {save && <SaveTrial save={save} scope={{caseId, identityScope, revision}} />}
+    {save && <button type="button" onClick={() => retry(n => n + 1)}>重查評估原件</button>}
+  </>;
 }
 
 function SaveTrial({ save, scope }: { save: NonNullable<AssessmentHost["save"]>; scope: Scope }) {

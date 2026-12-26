@@ -328,3 +328,10 @@ test("S13.2 saves only the decision and version after an authorized read", async
   assert.equal(calls[0].init.headers["If-Match"], '"' + REV_1 + '"');
   assert.equal(calls.length, 1);
 });
+
+test("a versioned disclosure hint gives no figures and offers no save action", async t => {
+  const ui = await mount(t, async () => Response.json({code: "ASSESSMENT_PURPOSE_RESTRICTED"}, {status: 403}));
+  assert.match(ui.text(), /用途受限/);
+  assert.doesNotMatch(ui.text(), /TWD|留存機率/);
+  assert.equal(ui.button(), null);
+});

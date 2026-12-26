@@ -120,7 +120,7 @@ export function validDocument(doc: QuoteDocument, id: string, number: number) {
 }
 
 // Keep a fixed field order for comparisons and exclude internal fields from the preview.
-function publicDocument(value: QuoteDocument): QuoteDocument {
+export function publicDocument(value: QuoteDocument): QuoteDocument {
   const { quote_id, version, service_code, service_scope, billing_interval, relationship, service_start,
     service_end, start_condition, withdrawal_condition, valid_from, valid_until } = value;
   const { amount, currency } = value.fixed_price;
@@ -258,7 +258,27 @@ export interface PlanSource {
   reference?: string;
   summary: string;
 }
-export async function planRequest(fetcher: typeof fetch, source: PlanSource, write = false) {
+export interface PlanReply {
+  version: number;
+  number: number;
+  status: string;
+  changes?: string[];
+  history: {aggregate_version: number; evidence_id?: string; operation: PlanAction}[];
+  terms: {
+    name: string;
+    service_scope: string | null;
+    frequency: string | null;
+    amount: string | null;
+    currency: string | null;
+    capacity_limit: number | null;
+    capacity_unit: string | null;
+    capacity_source_ref: string | null;
+    effective_from: string | null;
+    valid_until: string | null;
+    costs?: {amount: string; currency: string; source_ref: string}[];
+  };
+}
+export async function planRequest(fetcher: typeof fetch, source: PlanSource, write = false): Promise<PlanReply> {
   const { id, operation, reference: ref, version } = source;
   check(validId(id) && !!source.scope && (version === 0 || validVersion(version)));
   let url = "/api/v1/pricing/plans/" + id;
@@ -277,6 +297,10 @@ export async function planRequest(fetcher: typeof fetch, source: PlanSource, wri
   if (!response.ok) throw new QuoteError(response.status, "PLAN_UNAVAILABLE");
   const value = await response.json();
   check(value.plan_id === id && validVersion(value.version) && response.headers.get("ETag") === `"${value.version}"`
-    && text(value.status) && (write || (value.terms && validVersion(value.number) && Array.isArray(value.history))));
+    && text(value.status) && validVersion(value.number)
+    && (write ? value.version === version + 1 || value.version === version : (
+      value.terms && Array.isArray(value.history) && text(value.terms.name)
+      && (!value.changes || Array.isArray(value.changes)) && (!value.terms.costs || Array.isArray(value.terms.costs)))));
+
   return value;
 }

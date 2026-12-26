@@ -1,7 +1,7 @@
 import { useId, useRef, useState, useSyncExternalStore } from "react";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import {
-  checkAcceptance, planActions, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
+  checkAcceptance, publicDocument, planActions, planRequest, type PlanSource, type PlanAction, matchesRequest, matchesTerms, prepareQuote, previewQuote, QuoteError, readQuote, submitQuote,
   validHead, validId, validVersion, validWork,
   type Outcome, type QuoteDocument, type QuoteHead, type QuoteRead, type QuoteRequest, type QuoteResult,
   type QuoteStatus, type QuoteWork,
@@ -300,13 +300,17 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     if (view?.kind === "read" && view.archived) return "歷史版本不能執行命令。";
     if (work.operation === "send_quote") {
       if (view?.kind !== "preview" || !current ||
-          !matchesTerms(prepareQuote(id, work, current), { ...work, document: view.doc }, current)) {
+          JSON.stringify(publicDocument(work.document)) !== JSON.stringify(view.doc)) {
         return "請先核對同版對客預覽。";
       }
       return null;
     }
     if (human && current && !latest) return "請先讀取最新報價，核對狀態版與條件版。";
     if (work.operation === "create_quote" && latest) return "已有報價，請重新檢視版本。";
+    if (work.operation === "decide_quote" && latest?.status &&
+        ["expired", "conflict", "rejected", "withdrawn", "returned"].includes(latest.status)) {
+      return "報價已結束或有衝突，請核對原件。";
+    }
     if (work.operation === "decide_quote" && latest && (latest.withdrawn || latest.review === "return"
       || latest.receipts.includes("rejected") || (latest.review && work.action !== "withdraw"))) {
       return "此版已有核決或終止紀錄，請重新檢視。";
@@ -325,6 +329,7 @@ function Case({ fetcher, source, slot, renderedSource, onLocateOriginal, onViewA
     const command = retry ?? prepareQuote(id, work, current);
     const doc = work.document;
     const consequence = work.operation === "receive_quote_receipt" ? "由服務查驗原回執，不代客決定。"
+      : work.operation === "send_quote" ? "將此版提交對客傳送，結果未知時請查原件。"
       : "只登錄此版原件，不改原約、不扣款。";
     if (!confirmImpact({ subject: id + " · " + doc.service_scope,
       version: "狀態版 " + command.version + " · 條件版 " + command.number,
@@ -431,7 +436,7 @@ function ServicePlan({ fetcher, source }: PlanProps) {
   const [busy, pending] = useState(false);
   const attempted = useRef(false);
   const { operation, version } = source;
-  const ready = !attempted.current && operation && (operation === "create_service_plan"
+  const ready = !attempted.current && operation && Object.hasOwn(planActions, operation) && (operation === "create_service_plan"
     ? version === 0 && !record : record?.version === version);
   async function request(write: boolean) {
     if (busy || (write && !ready)) return;
@@ -444,6 +449,7 @@ function ServicePlan({ fetcher, source }: PlanProps) {
       if (!write) show(result);
       report(write ? "已登記，請查閱最新方案" : version !== result.version ? "版本已更新，請重新取得授權" : "");
     } catch (error) {
+      if (error instanceof QuoteError && [401, 403, 404].includes(error.status)) attempted.current = true;
       report(error instanceof QuoteError && [401, 403, 404].includes(error.status) ? "無權查閱或處理此方案" :
         error instanceof QuoteError && [409, 412].includes(error.status) ? "方案版本或條件已變更，請重查原件" :
           "無法確認結果，請查詢原件，勿重送");
@@ -456,7 +462,7 @@ function ServicePlan({ fetcher, source }: PlanProps) {
     <h2>服務方案及容量版本</h2>
     <button type="button" disabled={busy} onClick={() => request(false)}>查詢方案原件</button>
     <p role="status">{message}</p>
-    {terms && <section className="panel">
+    {record && terms && <section className="panel">
       <h3>{terms.name} · 第 {record.number} 版 · {planStates[record.status] ?? "待確認"}</h3>
       <dl>
         <dt>服務與頻率</dt><dd>{terms.service_scope} · {terms.frequency ?? "未定"}</dd>

@@ -21,7 +21,13 @@ function authorized(body: Record<string, unknown>, etag: string | null): Authori
   // The grant's revision is the single source of truth; the header must echo the same value.
   if (etag !== `"${revision}"`) return null;
   if (result == null || typeof result !== "object" || Array.isArray(result)) return null;
+  const saved = body.saved_choice;
+  const version = body.saved_version;
+  if (version !== undefined && (typeof version !== "number" || !Number.isInteger(version) || version < 0)) return null;
+  if (saved != null && (!version || !["trial", "original", "proposal"].includes(String(saved)))) return null;
   return {
+    ...(version !== undefined ? { savedVersion: version,
+      savedChoice: saved === "original" ? "保留原方案" : saved === "proposal" ? "提案" : saved === "trial" ? "僅試算" : undefined } : {}),
     kind: "authorized", caseId: case_id, identityScope: identity_scope, revision,
     sourceVersion: source_version ?? null, result,
   };
