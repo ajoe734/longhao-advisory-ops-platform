@@ -1932,7 +1932,8 @@ def test_d_n01_a_link_conflict_still_needs_identity_evidence(desk, dual_role, mo
         refused(desk.decide(case["id"], "approve", actor=OPERATOR), 403, "maker_checker_violation")
         refused(desk.decide(case["id"], "approve", evidence=False), 422, "identity_evidence_required")
         refused(desk.decide(case["id"], "approve", evidence=True), 422, "identity_evidence_required")
-    assert desk.repo.snapshot().aliases == {}
+    assert desk.customer(old.customer)["id"] == old.customer
+    assert desk.customer(new.customer)["id"] == new.customer
     assert desk.customer(new.customer)["status"] == "prospect"
 
     for site in (old, new):
