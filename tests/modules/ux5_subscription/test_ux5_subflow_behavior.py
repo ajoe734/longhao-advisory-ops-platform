@@ -185,7 +185,7 @@ class SubscriptionHarness:
     def m14_state(self):
         return self.world.modules["M14"].repository.snapshot()
 
-    def submissions_for(self, application_id: str) -> list[tuple[str, str]]:
+    def submissions_for(self, application_id: str) -> list[subscriptions_module.ActivationKey]:
         provider = self.service("M02", "legendflow_subscriptions")
         return [entry for entry in provider.submissions if entry[1] == application_id]
 
@@ -1057,7 +1057,7 @@ def test_uc04_a_e02_future_start_date_holds_eligible_without_early_activation_an
     rev_ents = [row for row in harness.m02_state().entitlements.values() if row.contract_id == contract_rev]
     assert [row.status for row in rev_ents] == ["suspended"]
     assert harness.m02_state().contracts[(harness.world.tenant_id, contract_rev)].status == "accepted"
-    assert harness.submissions_for(app_id) == [(harness.world.tenant_id, app_id)]
+    assert harness.submissions_for(app_id) == [(harness.world.tenant_id, app_id, tuple(prog_ok["entitlement"]["active_ids"]))]
     assert harness.submissions_for(app_rev) == []
 
 
@@ -2133,7 +2133,7 @@ def test_uc04_c_n01_retry_resends_the_original_event_only_after_the_provider_con
     refused = harness.call("contract-operator", "POST", path, reason, expect=(409,))
     assert refused.body["code"] == "activation_result_unknown" and sent == []
 
-    provider.not_executed[(tenant, app_id)] = "synthetic-legendflow:not-executed-01"
+    provider.not_executed[tenant, app_id, (ent_id,)] = "synthetic-legendflow:not-executed-01"
     for persona in ("member-a", "sales", "company-acceptor"):
         harness.call(persona, "POST", path, reason, expect=(403,))
     assert sent == []
@@ -2149,7 +2149,7 @@ def test_uc04_c_n01_retry_resends_the_original_event_only_after_the_provider_con
     again = harness.call("contract-operator", "POST", path, reason, expect=(409,))
     assert again.body["code"] == "activation_already_confirmed" and len(sent) == 1
 
-    assert harness.submissions_for(app_id) == [(tenant, app_id)]
+    assert harness.submissions_for(app_id) == [(tenant, app_id, (ent_id,))]
     assert len(harness.m02_state().contracts) == contracts_before
     assert len(harness.m14_state().payments) == payments_before
     assert done.body["contract_id"] == contract_id and done.body["entitlement"]["active_ids"] == [ent_id]
@@ -2158,9 +2158,9 @@ def test_uc04_c_n01_retry_resends_the_original_event_only_after_the_provider_con
 
 
 def test_uc04_c_n01_retry_whose_own_result_is_unknown_needs_new_evidence(harness):
-    app_id, _, _ = _unknown_activation(harness)
+    app_id, _, ent_id = _unknown_activation(harness)
     provider = harness.service("M02", "legendflow_subscriptions")
-    provider.not_executed[(harness.world.tenant_id, app_id)] = "synthetic-legendflow:not-executed-01"
+    provider.not_executed[harness.world.tenant_id, app_id, (ent_id,)] = "synthetic-legendflow:not-executed-01"
     path, reason = f"{SUB_APPS}/{app_id}/activation-sync/retry", {"reason_code": "provider_confirmed_not_executed"}
     assert harness.call("contract-operator", "POST", path, reason).body["legendflow"]["state"] == "unknown"
     refused = harness.call("contract-operator", "POST", path, reason, expect=(409,))
@@ -2168,9 +2168,9 @@ def test_uc04_c_n01_retry_whose_own_result_is_unknown_needs_new_evidence(harness
 
 
 def test_uc04_c_e02_retry_is_refused_once_the_contract_has_ended(harness):
-    app_id, contract_id, _ = _unknown_activation(harness)
+    app_id, contract_id, ent_id = _unknown_activation(harness)
     provider = harness.service("M02", "legendflow_subscriptions")
-    provider.not_executed[(harness.world.tenant_id, app_id)] = "synthetic-legendflow:not-executed-01"
+    provider.not_executed[harness.world.tenant_id, app_id, (ent_id,)] = "synthetic-legendflow:not-executed-01"
     provider.mode = "acknowledged"
     harness.call("contract-operator", "POST", f"/contracts/{contract_id}/termination", {
         "requested_at": _iso(harness.now),
@@ -2230,7 +2230,7 @@ def test_uc04_c_e01_unknown_sync_shows_original_event_next_check_and_escalation(
     app_id, _, _ = _unknown_activation(harness)
     path = f"{SUB_APPS}/{app_id}"
     first = harness.call("contract-operator", "GET", path).body["legendflow"]
-    assert first["event_ref"] == f"legendflow-activation:{app_id}"
+    assert first["event_ref"].startswith(f"legendflow-activation:{app_id}:") and len(first["event_ref"]) <= 128
     planned = datetime.fromisoformat(first["next_check_at"])
     assert planned - datetime.fromisoformat(first["submitted_at"]) == subscriptions_module.RECHECK_INTERVAL
     assert first["escalation_required_at"] is None
@@ -2836,6 +2836,8 @@ def test_review_r1_renewal_requires_a_receipt_for_the_new_entitlements(harness, 
     assert current["legendflow"]["receipt"]["receipt_ref"] != old["receipt_ref"]
     assert current["legendflow"]["event_ref"] != before["legendflow"]["event_ref"]
     assert current["waiting_on"] is None and len(h.submissions_for(app)) == 2
+    history = h.service("M02", "subscriptions").activations
+    assert history[h.world.tenant_id, app, tuple(old["entitlement_ids"])]["receipt"] == old
 
 
 def test_review_r2_member_cannot_choose_company_terms(harness):

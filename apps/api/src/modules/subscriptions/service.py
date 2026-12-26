@@ -10,7 +10,7 @@ from threading import RLock
 from typing import Protocol
 
 from longhao_platform.types import PlatformError, utc_now
-from modules.contracts_entitlements.domain import wire_time
+from modules.contracts_entitlements.domain import canonical_hash, wire_time
 from modules.customer_identity_application.domain import ActorContext
 from modules.matching.rules import evaluate
 
@@ -79,25 +79,37 @@ class Selection:
         return sum((Decimal(row["quoted_price"]["amount"]) * row["quantity"] for row in self.selections), Decimal(0))
 
 
+# Sorted entitlement IDs identify one activation period within an application.
+ActivationKey = tuple[str, str, tuple[str, ...]]
+
+
+def activation_ref(application_id: str, entitlement_ids: tuple[str, ...]) -> str:
+    return f"legendflow-activation:{application_id}:{canonical_hash(entitlement_ids)}"
+
+
 class SyntheticLegendFlow:
     """Idempotent fake. An unknown send can later be found by its original key."""
 
     def __init__(self) -> None:
-        self.receipts: dict[tuple[str, str], dict] = {}
-        self.submissions: list[tuple[str, str]] = []
-        self.not_executed: dict[tuple[str, str], str] = {}
+        self.receipts: dict[ActivationKey, dict] = {}
+        self.submissions: list[ActivationKey] = []
+        self.not_executed: dict[ActivationKey, str] = {}
         self.mode = "acknowledged"
 
-    def lookup(self, tenant_id: str, application_id: str) -> dict | None:
-        return self.receipts.get((tenant_id, application_id))
+    def lookup(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...] | None = None) -> dict | None:
+        if entitlement_ids is None:
+            # Older single-period delivery fixtures have no period argument. Never guess across periods.
+            keys = {k for k in (*self.receipts, *self.submissions) if k[:2] == (tenant_id, application_id)}
+            return self.receipts.get(keys.pop()) if len(keys) == 1 else None
+        return self.receipts.get((tenant_id, application_id, entitlement_ids))
 
-    def not_executed_ref(self, tenant_id: str, application_id: str) -> str | None:
-        """The provider's own statement that it never ran this request. A missing receipt is not one."""
-        return self.not_executed.get((tenant_id, application_id))
+    def not_executed_ref(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...]) -> str | None:
+        """A missing receipt alone is never evidence of non-execution."""
+        return self.not_executed.get((tenant_id, application_id, entitlement_ids))
 
     def submit(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...],
                portfolio_refs: tuple[str, ...]) -> dict | None:
-        key = (tenant_id, application_id)
+        key = (tenant_id, application_id, entitlement_ids)
         if key not in self.submissions or self.not_executed.pop(key, None):
             if key not in self.submissions:
                 self.submissions.append(key)
@@ -107,8 +119,8 @@ class SyntheticLegendFlow:
 
     def acknowledge(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...],
                     portfolio_refs: tuple[str, ...]) -> None:
-        self.receipts.setdefault((tenant_id, application_id), {
-            "application_id": application_id, "receipt_ref": f"synthetic-legendflow:{application_id}",
+        self.receipts.setdefault((tenant_id, application_id, entitlement_ids), {
+            "application_id": application_id, "receipt_ref": f"synthetic-legendflow:{application_id}:{canonical_hash(entitlement_ids)}",
             "entitlement_ids": list(entitlement_ids), "portfolio_refs": list(portfolio_refs), "received_at": wire_time(utc_now()), "adapter": "synthetic",
         })
 
@@ -124,8 +136,10 @@ class Subscriptions:
         self.replaced: dict[tuple[str, str], tuple[Selection, ...]] = {}
         self.requests: dict[tuple[str, str, str, str], tuple[tuple, str]] = {}
         self.handoffs: dict[tuple[str, str, str], str] = {}
+        self.activations: dict[ActivationKey, dict] = {}
+        # Current row for publication/analytics readers, referencing the same period record.
         self.sync: dict[tuple[str, str], dict] = {}
-        self.sync_retries: dict[tuple[str, str, str], str] = {}
+        self.sync_retries: dict[tuple[str, str, str], ActivationKey] = {}
         self._lock = RLock()
 
     def _read(self, module: str, read):
@@ -357,7 +371,6 @@ class Subscriptions:
         now = utc_now()
         payment = self._payment(record, contract, decision)
         active = self._active_ids(record, contract, entitlements)
-        sync = self.sync.get((tenant, application_id), {})
         entitlement_state = self._entitlement_state(app, contract, entitlements, active)
         resign = contract is None and m02.signature_returned(tenant, application_id)
         signing = m02.signature_state(tenant, application_id, now=now)
@@ -365,7 +378,11 @@ class Subscriptions:
         plan = PLANS[record.plan_id]
         can_display = customer is None or self._permits(tenant, plan, "customer_display")
         package = self.package(tenant, plan, record.package_version_id) if can_display else None
+        sync = self._period_sync(record, active)
         receipt = sync.get("receipt")
+        if entitlement_state in {"revoked", "expired", "closed"}:
+            # Keep the stopped event reference for staff, never its historical availability.
+            sync = self.sync.get((tenant, application_id), {})
         if receipt and not can_display:
             receipt = {**receipt, "portfolio_refs": []}
         result = {
@@ -555,7 +572,7 @@ class Subscriptions:
     @staticmethod
     def _activation(application_id: str, sync: dict, receipt: dict | None, entitlement_state: str, *, staff: bool) -> dict:
         state = sync.get("state", "pending")
-        if state != "acknowledged" and entitlement_state in {"revoked", "expired", "closed"}:
+        if entitlement_state in {"revoked", "expired", "closed"}:
             # The original request stays on record, but nothing may resume it.
             state = "stopped"
         result = {"state": state, "receipt": receipt}
@@ -563,7 +580,7 @@ class Subscriptions:
             def at(field):
                 return wire_time(sync[field]) if sync.get(field) else None
             result.update(
-                event_ref=f"legendflow-activation:{application_id}" if sync else None,
+                event_ref=activation_ref(application_id, sync["command"][0]) if sync else None,
                 submitted_at=at("submitted_at"), last_checked_at=at("last_checked_at"),
                 next_check_at=at("next_check_at") if state == "unknown" and entitlement_state == "active" else None,
                 escalation_required_at=at("escalation_required_at"), backfilled_at=at("backfilled_at"),
@@ -607,21 +624,42 @@ class Subscriptions:
                               and row.payment_condition_ref == met[row.id] and row.valid_from <= now < row.valid_until))
         return active if len(active) == len(record.selections) else ()
 
+    @staticmethod
+    def _matches_receipt(record: Selection, receipt: dict | None, active: tuple[str, ...], portfolios: tuple[str, ...]) -> bool:
+        return bool(active and receipt and receipt.get("application_id") == record.application_id
+                    and receipt.get("entitlement_ids") == list(active) and receipt.get("portfolio_refs") == list(portfolios)
+                    and receipt.get("receipt_ref") and receipt.get("received_at") and receipt.get("adapter"))
+
+    def _period_sync(self, record: Selection, active: tuple[str, ...]) -> dict:
+        """Progress, automatic polling and operator recovery resolve the exact same command."""
+        sync = self.activations.get((record.tenant_id, record.application_id, active))
+        portfolios = self._portfolio_refs(record)
+        if not active or not sync or sync["command"] != (active, portfolios):
+            return {}
+        if sync["state"] == "acknowledged" and not self._matches_receipt(record, sync.get("receipt"), active, portfolios):
+            return {**sync, "state": "unknown", "receipt": None}
+        return sync
+
     def sync_active(self) -> None:
         with self._lock:
             for key, record in tuple(self.records.items()):
                 tenant, app_id = key
-                previous = self.sync.get(key, {})
-                if previous.get("state") == "acknowledged":
-                    continue
                 contract, entitlements = self._contract_status(record)
                 active = self._active_ids(record, contract, entitlements)
                 if not active:
                     continue
+                scope = (tenant, app_id, active)
+                previous = self._period_sync(record, active)
+                if previous:
+                    self.sync[key] = previous
+                    if previous["state"] == "acknowledged":
+                        continue
+                else:
+                    self.sync.pop(key, None)
                 portfolios = self._portfolio_refs(record)
                 now = utc_now()
                 try:
-                    receipt = self.legendflow.lookup(tenant, app_id)
+                    receipt = self.legendflow.lookup(*scope)
                     checked_at = now
                 except Exception:
                     if not previous:
@@ -629,11 +667,16 @@ class Subscriptions:
                     receipt, checked_at = None, previous["last_checked_at"]
                 backfilled_at = now
                 if not previous:
-                    previous = self.sync[key] = {"state": "unknown", "last_checked_at": now, "next_check_at": now + RECHECK_INTERVAL,
-                                                 "command": (active, portfolios)}
+                    previous = self.activations[scope] = self.sync[key] = {
+                        "state": "unknown", "last_checked_at": now, "next_check_at": now + RECHECK_INTERVAL,
+                        "command": (active, portfolios),
+                    }
                     if receipt is None:
                         previous["submitted_at"] = now
-                        receipt = self.legendflow.submit(tenant, app_id, active, portfolios)
+                        try:
+                            receipt = self.legendflow.submit(*scope, portfolios)
+                        except Exception:
+                            receipt = None  # A lost response is queried under this same period key.
                         backfilled_at = None
                 previous["last_checked_at"] = checked_at
                 if not self._confirm(record, receipt, active, portfolios, backfilled_at) and now >= previous["next_check_at"]:
@@ -647,11 +690,13 @@ class Subscriptions:
         return (shared,) if shared else tuple(sorted(row["portfolio_ref"] for row in record.portfolios))
 
     def _confirm(self, record: Selection, receipt: dict | None, active: tuple[str, ...], portfolios: tuple[str, ...], backfilled_at) -> bool:
-        if (not receipt or receipt["application_id"] != record.application_id or tuple(receipt["entitlement_ids"]) != active
-                or tuple(receipt["portfolio_refs"]) != portfolios):
+        if not self._matches_receipt(record, receipt, active, portfolios):
             return False
         key = (record.tenant_id, record.application_id)
-        self.sync[key] = {**self.sync[key], "state": "acknowledged", "receipt": receipt, "backfilled_at": backfilled_at}
+        sync = self.activations[(*key, active)]
+        self.activations[(*key, active)] = self.sync[key] = {
+            **sync, "state": "acknowledged", "receipt": deepcopy(receipt), "backfilled_at": backfilled_at,
+        }
         match_inputs = self.world.service("M03", "matching_inputs")
         if match_inputs and record.handoff_id:
             match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])
@@ -664,30 +709,31 @@ class Subscriptions:
         with self._lock:
             replayed = self.sync_retries.get(request_key)
             if replayed is not None:
-                if replayed != application_id:
+                if replayed[1] != application_id:
                     raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的申辦。")
                 return True
             record = self.records.get((tenant, application_id))
             if record is None:
                 raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
-            sync = self.sync.get((tenant, application_id))
-            if sync is None:
-                raise PlatformError(409, "activation_not_submitted", "此申辦尚未送出開通，沒有可恢復的原事件。")
-            if sync["state"] == "acknowledged":
-                raise PlatformError(409, "activation_already_confirmed", "網站已確認開通，不需要重送。")
             contract, entitlements = self._contract_status(record)
             active, portfolios = self._active_ids(record, contract, entitlements), self._portfolio_refs(record)
-            if not active or (active, portfolios) != sync["command"]:
-                raise PlatformError(409, "activation_not_recoverable", "契約或權益已失效或內容已變更，不可恢復原開通。")
+            if not active:
+                raise PlatformError(409, "activation_not_recoverable", "契約或權益已失效，不可恢復原開通。")
+            scope = (tenant, application_id, active)
+            sync = self._period_sync(record, active)
+            if not sync:
+                raise PlatformError(409, "activation_not_submitted", "本期尚未送出開通，沒有可恢復的原事件。")
+            if sync["state"] == "acknowledged":
+                raise PlatformError(409, "activation_already_confirmed", "網站已確認開通，不需要重送。")
             now = utc_now()
             try:
-                receipt = self.legendflow.lookup(tenant, application_id)
-                evidence = None if receipt else self.legendflow.not_executed_ref(tenant, application_id)
+                receipt = self.legendflow.lookup(*scope)
+                evidence = None if receipt else self.legendflow.not_executed_ref(*scope)
             except Exception as error:
                 raise PlatformError(503, "activation_source_unavailable", "原開通事件暫時無法查詢，尚未重送。", retryable=True) from error
             sync["last_checked_at"] = now
             if receipt is None:
-                if evidence is None:
+                if not evidence or evidence == sync.get("not_executed_ref"):
                     raise PlatformError(409, "activation_result_unknown", "來源尚未確認原開通未執行，請等待查明後再恢復。")
                 sync.update(retried_at=now, not_executed_ref=evidence, next_check_at=now + RECHECK_INTERVAL)
                 self._audit_retry(context, contract, correlation, "resent", reason)
@@ -697,9 +743,10 @@ class Subscriptions:
                     receipt = None  # The resend itself is now the unknown result; the original key still applies.
                 self._confirm(record, receipt, active, portfolios, None)
             else:
+                if not self._confirm(record, receipt, active, portfolios, now):
+                    raise PlatformError(409, "activation_result_unknown", "回執與本期權益不符，請查明原開通結果。")
                 self._audit_retry(context, contract, correlation, "receipt_backfilled", reason)
-                self._confirm(record, receipt, active, portfolios, now)
-            self.sync_retries[request_key] = application_id
+            self.sync_retries[request_key] = scope
             return False
 
     def _audit_retry(self, context, contract, correlation: str, result: str, reason: str) -> None:
