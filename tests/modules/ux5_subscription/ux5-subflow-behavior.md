@@ -614,3 +614,25 @@ Python 測試均以 `PYTHONPATH=.:apps/api/src` 執行。產品與測試版本�
 | `python3 -m pytest -q --tb=short tests/modules/kyc_suitability` | 0 | 34 passed |
 | `python3 -m pytest -v --tb=short tests/modules/ux5_subscription qa/test_ux_v4_subscriptions.py -k 'review_r1 or unknown_sync_shows_original_event or retry_resends_the_original_event or recovered_receipt_keeps_provider or test_model_signal_payment_and_receipt'` | 0 | 8 passed，涵蓋 §9.3 的兩個撤權案例、R1 三案、未知回執升級、核實後重送及回補時間。 |
 | `python3 scripts/validate_docs.py`、`python3 scripts/validate_sql.py`、`python3 scripts/validate_contracts.py`、`python3 scripts/check_contract_generator_parity.py`、`python3 scripts/check_public_repository.py` | 各 0 | `ebd952f9c12ad024325f4f1755e730f95f28df89` 相對產品版只補本文件。255 個操作、455 個 schema、65 個事件契約，重建一致。公開檔案檢查在乾淨的本地 clone 執行，涵蓋 2401 個檔案，未提交工作樹的依賴連結。 |
+| `python3 -m pytest -v --tb=short tests/modules/ux5_subscription` | 0 | `c93be9135ec37496aa6df93fe144f98ff9b53d4e`，71 passed、3 xfailed，見 §8.4.4 的 MATCH #588。此輪尚未加入查詢途中到期案例。 |
+| `python3 -m pytest -v --tb=short qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py qa/test_ux_v5_decision.py qa/test_ux_v4_profile.py qa/test_synthetic_world.py qa/test_event_ordering.py` | 0 | `c93be913`，123 passed，涵蓋原本回執為空的兩案。 |
+| `python3 -m pytest -q --tb=short tests/modules/customer_identity_application` | 1 | 290 passed、1 failed。更正草稿測試的 Node 子程序超過 30 秒。加上 `-p no:cacheprovider` 並指定 `tests/modules/customer_identity_application/test_ui_contract.py::test_correction_draft_validation_cancel_and_technical_checksum_block` 單跑，1 passed，退出碼 0。 |
+| `python3 -m pytest -q --tb=short tests/modules/refund` | 0 | 19 passed、21 xfailed，見[退款驗收文件](../refund/ux5-refund-subflow-behavior.md)。 |
+
+### 9.5 同步 dev 後的複驗
+
+`60202b05b3e6eaf5995a919682ed0e08a209e9b1` 合併 `8815e257ea053930a862af3d7ef9deb4ea9855a1` 與 `dev@a09d2b272a502c25292be47d94101ee0f60a0622`。此為工作分支同步，對 dev 的正式合併仍待審查。#564 的 OPS 新契約與本分支在 OpenAPI、schema 索引及測試清單產生衝突。使用合併版 `python3 api/build_contracts.py` 產生前兩檔，按 `level` 重算清單，保留 223 個模組及 14 個端到端案例。以共同基準 `3bd10f83` 逐鍵比對兩側的操作、schema、事件、fixtures 和案例內容，合併結果完整保留兩邊新增及修改的項目。M01、M02 與訂閱程式及對應測試未因同步而更動。
+
+以下 Python 測試使用 `PYTHONPATH=.:apps/api/src`。候選 SHA 由 PR 及 handoff 鎖定，提交驗收紀錄後沿用本節的產品與測試內容。
+
+| 命令 | 退出碼 | 實際結果 |
+| --- | ---: | --- |
+| `python3 scripts/validate_docs.py`、`python3 scripts/validate_sql.py`、`python3 scripts/validate_contracts.py`、`python3 scripts/check_contract_generator_parity.py` | 各 0 | 271 個操作、500 個 schema、69 個事件契約，493 個正例、510 個反例。產生器一致。 |
+| `python3 -m pytest -q --tb=short tests/diagnostics/test_ux5_subscription_persistence.py` | 0 | 24 passed，0 skipped，範圍同 §9.4。 |
+| `npm run build --prefix apps/admin`、§9.4 的 Node 測試 | 各 0 | 建置通過，58 passed、2 skipped，未在本 VM 執行瀏覽器。 |
+| `python3 -m pytest -q --tb=short tests/modules/customer_identity_application/test_ui_contract.py` | 1 | 19 passed、1 failed。這次是 `test_queued_request_is_not_delivery_or_resubmitted_on_return` 的 Node 子程序超過 30 秒。 |
+| `python3 -m pytest -v --tb=short --durations=4 tests/modules/customer_identity_application/test_ui_contract.py` | 0 | 同檔重跑 20 passed，含上述兩次逾時的案例。保留 30 秒限制，最慢的測試本體為 16.00 秒。未改 M01 畫面測試，也未在此版重跑全部 291 項。 |
+| `python3 -m pytest -v --tb=short tests/modules/ux5_subscription -k 'review_r or period_ends_during_the_first_activation_lookup or unanswered_lookup_blocks_the_first_submission or b_n01_without_capacity or d_e03_overlap_gap'` | 0 | 12 passed，含 R1 至 R3、查詢途中到期與正常恢復、容量及價金同意正反例。 |
+| `python3 -m pytest -v --tb=short qa/test_ux_v4_subscriptions.py::test_model_signal_payment_and_receipt qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py` | 0 | 18 passed，含直接回執與延後補登的撤權案例、申辦工作與案件存取、測試清單計數。 |
+
+§8.7 及 §9.2 的依賴和兩個合併後驗收鍵仍保留。託管 PR 檢查、合併 SHA、實際瀏覽器及外部供應商驗證各依其原始結果判定。
