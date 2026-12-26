@@ -673,7 +673,7 @@ class Subscriptions:
             result.update(
                 event_ref=activation_ref(application_id, sync["command"][0]) if sync else None,
                 submitted_at=at("submitted_at"), last_checked_at=at("last_checked_at"),
-                next_check_at=at("next_check_at") if state == "unknown" and entitlement_state == "active" else None,
+                next_check_at=at("next_check_at") if state in {"pending", "unknown"} and entitlement_state == "active" else None,
                 escalation_required_at=at("escalation_required_at"), backfilled_at=at("backfilled_at"),
                 retried_at=at("retried_at"),
             )
@@ -758,9 +758,9 @@ class Subscriptions:
                     receipt = self.legendflow.lookup(*scope)
                     checked_at = utc_now()
                 except Exception:
-                    if not previous:
-                        continue  # Without an answer, a first submission could repeat an earlier one.
-                    receipt, checked_at = None, previous["last_checked_at"]
+                    # An outage is not a negative lookup. Keep the last answered
+                    # check and schedule follow-up even before the first send.
+                    receipt, checked_at = None, None
                 # Both initial and recovery lookups can cross a period boundary.
                 # A late receipt must not mark an expired selection as subscribed.
                 if self._active_ids(record, *self._contract_status(record)) != active:
@@ -769,17 +769,21 @@ class Subscriptions:
                 backfilled_at = now
                 if not previous:
                     previous = self.activations[scope] = self.sync[key] = {
-                        "state": "unknown", "last_checked_at": checked_at, "next_check_at": now + RECHECK_INTERVAL,
+                        "state": "pending", "next_check_at": now + RECHECK_INTERVAL,
                         "command": (active, portfolios),
                     }
+                if checked_at is not None:
+                    previous["last_checked_at"] = checked_at
+                if previous["state"] == "pending" and checked_at is not None:
+                    previous["state"] = "unknown"
                     if receipt is None:
                         previous["submitted_at"] = now
+                        previous["next_check_at"] = now + RECHECK_INTERVAL
                         try:
                             receipt = self.legendflow.submit(*scope, portfolios)
                         except Exception:
                             receipt = None  # A lost response is queried under this same period key.
                         backfilled_at = None
-                previous["last_checked_at"] = checked_at
                 if not self._confirm(record, receipt, active, portfolios, backfilled_at) and now >= previous["next_check_at"]:
                     # Only a scheduled check moves the plan; extra polls must not postpone the escalation.
                     previous.setdefault("escalation_required_at", now)
@@ -825,7 +829,7 @@ class Subscriptions:
                 raise PlatformError(409, "activation_not_recoverable", "契約或權益已失效，不可恢復原開通。")
             scope = (tenant, application_id, active)
             sync = self._period_sync(record, active)
-            if not sync:
+            if not sync or sync["state"] == "pending":
                 raise PlatformError(409, "activation_not_submitted", "本期尚未送出開通，沒有可恢復的原事件。")
             if sync["state"] == "acknowledged":
                 raise PlatformError(409, "activation_already_confirmed", "網站已確認開通，不需要重送。")

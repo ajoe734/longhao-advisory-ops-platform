@@ -120,7 +120,8 @@ function ActivationNotice({ progress, member }: { progress: Progress; member: bo
   if (legendflow.state === "stopped") return <p role="status">{entitlement.state === "closed"
     ? "本次申辦已結束，不會送出網站開通。"
     : "不可恢復：權益已失效。原開通事件已停止恢復，如需服務請建立新申辦。"}</p>;
-  if (legendflow.state !== "unknown") return null;
+  const firstLookup = legendflow.state === "pending" && entitlement.state === "active";
+  if (legendflow.state !== "unknown" && !firstLookup) return null;
   const available = entitlement.state === "active"
     ? "內部權益有效，網站可用性待確認。不需再次付款或簽署。" : "網站可用性待確認。";
   if (member || !legendflow.event_ref) return <p role="status">{available}</p>;
@@ -128,6 +129,8 @@ function ActivationNotice({ progress, member }: { progress: Progress; member: bo
     ? `下一次自動查詢 ${taipei(legendflow.next_check_at)}（間隔待核定）。` : "權益目前未啟用，自動查詢暫停。";
   const escalation = legendflow.escalation_required_at
     ? `排定查詢後仍無結果（${taipei(legendflow.escalation_required_at)} 起），請資訊維運向來源確認。` : "";
+  if (firstLookup) return <p role="status">{available}首次查詢尚未取得回應，本系統尚未送出開通。
+    查詢識別 {legendflow.event_ref}。{plan}{escalation}</p>;
   return <StatePanel kind="unknown" request={legendflow.event_ref} sent={taipei(legendflow.submitted_at)} owner="資訊維運"
     last={taipei(legendflow.last_checked_at)} guidance={available + plan + escalation} />;
 }
@@ -146,6 +149,7 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
   const contract = label(progress.contract_state ?? "pending");
   const finance = roles.some(role => ["finance_operator", "finance_checker"].includes(role));
   const awaitingReceipt = payment.state === "pending" && !!payment.id;
+  const awaitingWebsite = legendflow.state === "unknown" || (legendflow.state === "pending" && entitlement.state === "active");
   const unmatched = accepted && payment.state === "received" && progress.waiting_on === "payment";
   const period = progress.service_period;
   return [
@@ -178,8 +182,8 @@ function conditions(progress: Progress, member: boolean, roles: readonly string[
     { name: "LegendFlow 同步", state: label(legendflow.state), owner: member ? "系統" : "資訊維運",
       basis: legendflow.receipt ? <>{legendflow.receipt.receipt_ref}<span> · {legendflow.receipt.received_at}</span>
         {legendflow.backfilled_at && <span> · 本地回補 {taipei(legendflow.backfilled_at)}</span>}</> : "網站可用回執",
-      blocking: legendflow.state === "unknown",
-      next: legendflow.state !== "unknown" ? undefined : member ? "等待網站確認" : "查原開通事件" },
+      blocking: awaitingWebsite,
+      next: !awaitingWebsite ? undefined : member ? "等待網站確認" : "查原開通事件" },
   ];
 }
 

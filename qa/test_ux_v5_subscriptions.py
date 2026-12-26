@@ -10,6 +10,7 @@ import pytest
 
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso
+from modules.contracts_entitlements.domain import wire_time
 from modules.subscriptions.service import RECHECK_INTERVAL
 from qa.test_ux_v4_matching import auth
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
@@ -162,7 +163,7 @@ def test_first_activation_lookup_outage_is_scheduled_without_a_premature_send(ha
     _advance_clock(monkeypatch, h, planned)
     h.world.tick()
     due = h.call("contract-operator", "GET", path).body["legendflow"]
-    assert due == {**first, "escalation_required_at": iso(planned), "next_check_at": iso(planned + RECHECK_INTERVAL)}
+    assert due == {**first, "escalation_required_at": first["next_check_at"], "next_check_at": wire_time(planned + RECHECK_INTERVAL)}
     assert not h.submissions_for(app)
 
     if already_completed:
