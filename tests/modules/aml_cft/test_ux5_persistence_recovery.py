@@ -790,7 +790,17 @@ def test_review_date_follows_the_latest_supervisor_decision(either, monkeypatch,
     second = _act(either, first, "open_related_review")["id"]
     if later == "decided_after_the_date":
         assert due_at(passed) == ([], 0)
+        # Advance the command clock too. Keep a fresh repository on every PG read.
+        original = either.service
+
+        def after_due():
+            service = original()
+            service._clock = lambda: passed
+            return service
+
+        monkeypatch.setattr(either, "service", after_due)
     _decide(either, "approve")
+    assert (_clearances(either)[0][-1].decided_at > due) == (later == "decided_after_the_date")
     if later == "closed_with_a_later_date":
         _settle(either, second)
         _act(either, second, "close_case", due_at=next_due.isoformat())
@@ -839,6 +849,15 @@ def test_decision_not_to_file_is_read_back_and_binds_to_the_drafts_it_judged(eit
     # A new draft reopens the question. The earlier decision stays on record and still replays.
     _command(either.service(), case, DRAFT, version(), "draft-after")
     refused("filing_unresolved")
+    handler = replace(OFFICER, roles=OFFICER.roles | REVIEWER.roles)
+    with pytest.raises(ForbiddenError) as self_review:
+        _command(either.service(), case, dict(action="no_filing", reason=REASON, restricted_evidence_ids=[NOTE]),
+                 version(), str(uuid4()), handler)
+    assert self_review.value.code == "maker_checker_violation"
+    sales = replace(OFFICER, roles=frozenset({"sales"}))
+    with pytest.raises(ForbiddenError) as denied:
+        either.service().get_aml_filing(sales, case)
+    assert REASON not in str(denied.value) and "no_filing" not in str(denied.value)
     assert listed() == [(1, "draft")]
     assert _settle(either, case, "no-filing-01", asked).data == first.data
     second = _settle(either, case)

@@ -493,7 +493,9 @@ def test_d_a_later_decision_replaces_the_earlier_review_date(scenario, monkeypat
     if later == "decided_after_the_date":
         tick(passed)
         assert cases() == {first, second}
+        monkeypatch.setattr(s.service("M04", "service"), "_clock", lambda: passed)
     decide(s, second, "approve")
+    assert (clearances(s, application)[-1].decided_at > due) == (later == "decided_after_the_date")
     if later == "closed_with_a_later_date":
         close(s, second, next_due)
     history = clearances(s, application)
