@@ -635,3 +635,29 @@ test("the queue separates finished work from an outage", async t => {
   await ui.seen("目前沒有待核對資料");
   assert.ok(!ui.find('[data-state="failed"]'));
 });
+
+test("UC-01-D: a legacy mixed proposal accepts the independent evidence alone on the same case", async t => {
+  const known = await website("submit", ["prior"], { horizon: "三年" });
+  const row = await website("submit", ["mixed"], { shares: "prior", horizon: "五年" });
+  const { id, asset, proof } = await website("legacy_mixed_case", ["mixed"]);
+  const path = "/customers/" + row.customer;
+  const label = "核對身分案 " + id;
+  const operator = await login(t, "cms-operator", path);
+  await operator.press(label);
+  await operator.seen("尚無合格依據。請單獨補入本人驗證依據");
+  assert.ok(!operator.text().includes(proof) && !operator.text().includes(asset));
+  await operator.change('input[name="identity_evidence"]', asset);
+  await operator.change('input[name="identity_reason"]', "本人驗證原件");
+  await operator.press("送交覆核");
+  await operator.until(() => operator.writes.length === 1 && !operator.find("dialog[open]"), "evidence submitted");
+  assert.deepEqual(operator.writes[0].body, {
+    source_customer_id: row.customer, target_customer_id: known.customer,
+    evidence_asset_ids: [asset], reason_code: "本人驗證原件",
+  });
+  const reviewer = await login(t, "cms-supervisor", path);
+  await reviewer.press(label);
+  await reviewer.seen("本人驗證原件");
+  const field = [...reviewer.document.querySelectorAll("dt")].find(item => item.textContent === "本人驗證依據");
+  assert.equal(field.nextElementSibling.textContent, asset);
+  assert.ok(!reviewer.text().includes(proof) && !reviewer.find('input[value="approve"]').disabled);
+});

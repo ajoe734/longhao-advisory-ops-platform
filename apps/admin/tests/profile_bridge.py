@@ -4,12 +4,14 @@ The React App sends its real requests to the composed application. The named
 actions only stand in for LegendFlow, the object store and the member's website.
 """
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/modules/customer_identity_application"))
 
+from modules.customer_identity_application.domain import MergeStatement  # noqa: E402
 from test_ux5_profile_subflow_behavior import ADAPTER, INGRESS, Desk, _asset, auth, missing, post_callback, settle_aml_case  # noqa: E402
 
 
@@ -59,6 +61,20 @@ class Website(Desk):
         """The stored proof the account was created with. It is all M01 had when it saw the shared phone."""
         self.world.register_asset("合成註冊驗證", asset_id=self.sites[name].proof, content="合成註冊驗證")
         return self.sites[name].proof
+
+    def legacy_mixed_case(self, name):
+        """Seed the invalid historical shape only. All recovery goes through the mounted routes."""
+        site = self.sites[name]
+        [case_id] = self.receipt(site.rid)["duplicate_review_case_ids"]
+        asset = self.evidence(name)["asset_id"]
+        state = self.repo.snapshot()
+        case = state.merge_cases[self.tenant, case_id]
+        case.evidence_asset_ids.append(asset)
+        case.statements.append(MergeStatement("proposal", case.proposer_id, "舊提案", None,
+                                              [site.proof, asset], datetime.now(timezone.utc)))
+        case.version += 1
+        self.repo.replace_for_test(state)
+        return {"id": case_id, "asset": asset, "proof": site.proof}
 
     def link_account(self, target, source, actor="cms-operator"):
         response = self.send(actor, f"/customers/{self.sites[target].customer}/identity-links",
