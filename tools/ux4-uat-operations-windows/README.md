@@ -15,22 +15,24 @@
 ## 執行紀錄（Commit A 正式收證）
 
 > 本卡將「收證版本」與「結果紀錄」拆分為兩個提交：
-> - **Commit A（`ff055e5a3573f5cf0f85d899da61beb8a3ca6118`）**：含 `operations.mjs` 與 `test_operations.mjs` 的獨審退修修正（G1、G2 與兩項畫面核對補強），並實際在代管 Windows Edge 重新完整執行 UC-01 至 UC-07 共 35 項。因 4 項已確認產品缺陷 `failed`，Commit A 的收證工作維持 **失敗／紅燈（`collect` 退出碼 `1`）** 並上傳完整原件。
-> - **Commit B（本 README-only 紀錄提交）**：僅修改本檔 `tools/ux4-uat-operations-windows/README.md`，記錄 Commit A 的完整 SHA、run、attempt、收據摘要、35 項結果、G1／G2 舊新斷言與失敗項對應原產品卡。workflow 先以 PR head 完整歷史核對「A 為 head 祖先」且「`A..head` 差異僅含本檔」，兩者都成立才略過重複收證並在執行摘要明示 Commit A 失敗結果；**略過不算通過**。
+> - **Commit A（`b9e3e1184ed798f195ece16304d10ebaf4d21675`）**：因 `UX4-UAT-DEV-8`（PR `#594`）共用重構 `tools/ux4-uat-operations-windows/{operations.mjs,run_operations.py,test_operations.mjs}`，於代管 Windows Edge 重新完整執行 UC-01 至 UC-07 共 35 項（Run `51887142393`／attempt 1）。結果與 DEV-7 基準（`ff055e5a` / Run `51824306556`）完全一致，工具回歸 `0` 項；因受測固定產品版 `7253c900` 的 4 項已知產品缺陷 `failed`，Commit A 的收證工作維持 **失敗／紅燈（`collect` 退出碼 `1`）** 並上傳完整原件（68 張 PNG）。
+> - **Commit B（本 README-only 紀錄提交）**：僅修改本檔 `tools/ux4-uat-operations-windows/README.md`，記錄 Commit A 的完整 SHA、run、attempt、收據摘要、records／operations 摘要、產物資訊、35 項結果與 DEV-7 歷史對照。workflow 先以 PR head 完整歷史核對「A 為 head 祖先」且「`A..head` 差異僅含本檔」，兩者都成立才略過重複收證並在執行摘要明示 Commit A 失敗結果；**這是略過重複收證，略過不算通過**。
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `ff055e5a3573f5cf0f85d899da61beb8a3ca6118` |
-| Run／attempt | [51824306556](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51824306556)／1 |
-| 主控台 Operations Receipt SHA-256 | `f9330dc2fb9d4d63f28f53781a0c0b9fb74b7649a1ac99b0ba8ae34ecf98e472` |
-| `records.json` SHA-256 | `6d27673c64bf0870fb003f059cf08e3c49fc462f6d7a251b14cbd93adbf7d707` |
-| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`e17f47b9d73e3130dd0d0b1a9ea30ad765a1bae925264bbc6fe43146140ec0fd` |
-| 產物 | `ux4-uat-operations-windows-51824306556-1`（ID `17865125367`，大小 `4767268` bytes，保留至 `2027-03-25T17:47:42Z`，壓縮檔 SHA-256 `9454c02b20939eb2d9993cef68770dad98ed0dbb517e04c7ce05ff01e1122f0f`，共 68 張 PNG） |
+| 收證提交（Commit A） | `b9e3e1184ed798f195ece16304d10ebaf4d21675` |
+| Run／attempt | [51887142393](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51887142393)／1 |
+| 主控台 Operations Receipt SHA-256 | `9337ce0b84717b79416d5e85e8e23e96ec70b0a417d2b3b0cca4688f724ed397` |
+| `records.json` SHA-256 | `b9909d83091d67916bdebdee5f6a0e6582cbfcce3f06bc792a55cfc64f5d1240` |
+| `matrix_sha256`／`operations_sha256` | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`／`d61408e7aa4d95f71769b12fe26c4bed9d3fa6a2d48d6ed62bb7ac9ba3d446d8` |
+| 產物 | `ux4-uat-operations-windows-51887142393-1`（ID `17887952699`，大小 `4744865` bytes，保留至 `2027-03-26T02:57:45Z`，壓縮檔 SHA-256 `aeb8874d9d370fecc44ef787acce6527b4909b336a3983157cc0e6859778e8b8`，共 68 張 PNG） |
 | 35 項結果統計 | **`passed: 25`、`failed: 4`、`not_run: 6`** |
 | 離線核驗（代管與本機） | `--verify --allow-item-failures` 退出 `0`；不加旗標嚴格 `--verify` 退出 `1`；`images_verified: 68`、`visual_review_required: true`、`acceptance: "pending"` |
 | `collect` 退出碼 | `1`（因 4 項產品缺陷 `failed`，依規工作失敗但仍上傳全部原件並續跑不受影響項目） |
 
-> 前序基準：上一輪 Commit A（`58f66970` / Run [`51796869132`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51796869132)／1，收據 `7ecd51ac4aa4023404ab698bf76e09d8d04b037bd770a9454ce97960d6aad74e`）已由獨審確認 F1–F6 全數消除，僅退回 G1／G2。本輪 `ff055e5a`（Run `51824306556`）修改 `operations.mjs` 後重新完整執行 35 項，未拼接舊收據。
+> DEV-7 歷史對照（PR `#582` 合併版 `f0afa814c3c126582f1f51cd5dd8f828d31e45b4`）：原正式收證提交 `ff055e5a3573f5cf0f85d899da61beb8a3ca6118`、Run [`51824306556`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51824306556)／1、主控台收據 SHA-256 `f9330dc2fb9d4d63f28f53781a0c0b9fb74b7649a1ac99b0ba8ae34ecf98e472`、`records.json` SHA-256 `6d27673c64bf0870fb003f059cf08e3c49fc462f6d7a251b14cbd93adbf7d707`、`operations.json` SHA-256 `e17f47b9d73e3130dd0d0b1a9ea30ad765a1bae925264bbc6fe43146140ec0fd`、產物 `ux4-uat-operations-windows-51824306556-1`（ID `17865125367`、`4767268` bytes、壓縮檔 SHA-256 `9454c02b20939eb2d9993cef68770dad98ed0dbb517e04c7ce05ff01e1122f0f`、68 張 PNG）、統計 `passed: 25`、`failed: 4`、`not_run: 6`。與本輪 `b9e3e118` / Run `51887142393` 逐項比對：35 項狀態差異 `0` 項、缺陷分類／產品卡差異 `0` 項、工具回歸 `0` 項。
+
+> 前序基準：上一輪 Commit A（`58f66970` / Run [`51796869132`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51796869132)／1，收據 `7ecd51ac4aa4023404ab698bf76e09d8d04b037bd770a9454ce97960d6aad74e`）已由獨審確認 F1–F6 全數消除，僅退回 G1／G2。DEV-7 之 `ff055e5a`（Run `51824306556`）修改 `operations.mjs` 後重新完整執行 35 項，未拼接舊收據；本輪 `b9e3e118`（Run `51887142393`）亦重新完整執行 35 項，未拼接舊收據。
 
 ## 獨審退修 G1–G2 與同次補強對照（`5092f5fd` / `58f66970` → 新 Commit A `ff055e5a` / Run `51824306556`）
 
@@ -68,7 +70,7 @@
 | `UC-02.exception` | `passed` | `product-operator` | `GET 200` | `UC-02.exception-before.png`, `UC-02.exception-after.png` | 快照 v1 為 `來源／績效隔離`、`performance_not_verified`、`尚未上架`、無操作鈕 |
 | `UC-02.return` | `failed` | `compliance-reviewer` | `GET 200, POST 200` | `UC-02.return-before.png`, `UC-02.return-after.png` | **產品缺陷（`UX4-CATALOG`）**：詳見下節 |
 | `UC-02.recovered` | `not_run` | `product-operator` | — | — | 同一合成環境僅預置 v1（隔離）與 v2（已退修），F02 無 Pantheon 新版 snapshot（v3）intake 入口，亦無前版已上架基準驗證暫停不回舊版 |
-| `UC-03.entry` | `passed` | `suitability-reviewer` | `GET 200` | `UC-03.entry-before.png`, `UC-03.entry-after.png` | 評估為 `適合`，畫面 `適合度評估 <id> ·` 等於 `start_ref` `records.upgrade.assessment`（`fa72a8db-a8ab-470a-8048-d1e868a1f1b9`，含 `evaluation_version`、`rule_version`） |
+| `UC-03.entry` | `passed` | `suitability-reviewer` | `GET 200` | `UC-03.entry-before.png`, `UC-03.entry-after.png` | 評估為 `適合`，畫面 `適合度評估 <id> ·` 等於 `start_ref` `records.upgrade.assessment`（`85683e2b-69ac-4de1-8613-7ecc83240597`，含 `evaluation_version`、`rule_version`） |
 | `UC-03.normal` | `passed` | `suitability-reviewer, member-a` | `GET 200` | `UC-03.normal-before.png`, `UC-03.normal-reviewer-compare.png`, `UC-03.normal-after.png` | F03 兩筆合格模型無勾選框；F10 由 `member-a` 勾選兩筆合計 `2400.00 TWD` |
 | `UC-03.exception` | `not_run` | `suitability-reviewer` | `GET 200` | `UC-03.exception-before.png`, `UC-03.exception-after.png` | 已核對目前第 7 次跨境排除與歷次評估第 5 次「無匹配」（`no_eligible_listing`／「目前沒有可推薦的組合」，0 候選列）；但該會員當前第 7 次為「符合資格」，F10 僅讀當前匹配狀態，同環境無當前 `no_match / suitability_denied` 會員可驗「全拒時不得申辦」 |
 | `UC-03.return` | `passed` | `suitability-reviewer` | `GET 200, POST 200` | `UC-03.return-before.png`, `UC-03.return-after.png` | 請求釐清後顯示 `已登記釐清，補齊來源後可重新評估。`、按鈕停用，並核對表格 `需釐清 · 固定方案或上架版本待確認` 原因文字 |
@@ -136,12 +138,12 @@ python3 -B scripts/check_public_repository.py
 
 > 備註：工作樹預存未追蹤軟連結 `apps/admin/node_modules`（指向 canonical worktree 絕對路徑），非本卡變更；本卡 5 個核准檔案皆單獨通過 `check_public_repository.py` 規則檢查。
 
-獨立審查者 `Claude2` 核驗 Commit A（`ff055e5a3573f5cf0f85d899da61beb8a3ca6118` / Run `51824306556`）下載原件：
+獨立審查者 `Claude2` 核驗 Commit A（`b9e3e1184ed798f195ece16304d10ebaf4d21675` / Run `51887142393`）下載原件：
 
 ```sh
 python3 -B tools/ux4-uat-operations-windows/run_operations.py \
   --verify <下載目錄>/evidence \
-  --sha256 f9330dc2fb9d4d63f28f53781a0c0b9fb74b7649a1ac99b0ba8ae34ecf98e472 \
+  --sha256 9337ce0b84717b79416d5e85e8e23e96ec70b0a417d2b3b0cca4688f724ed397 \
   --candidate-sha 6d0f8743eeb086827dec7559f3f8f829a19edeec \
   --product-sha 7253c90065bbc2c5591360c4e25bb14255fe3efa \
   --uat-pr 120 \
@@ -152,7 +154,7 @@ python3 -B tools/ux4-uat-operations-windows/run_operations.py \
 核對 `A..B` 差異僅含本檔：
 
 ```sh
-git diff --name-only ff055e5a3573f5cf0f85d899da61beb8a3ca6118 HEAD
+git diff --name-only b9e3e1184ed798f195ece16304d10ebaf4d21675 HEAD
 ```
 
 測試負例（A 非祖先、SHA 格式錯誤、另有工具／workflow 變更、shallow clone、不一致紀錄等皆不得略過）：
