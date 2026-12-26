@@ -274,7 +274,7 @@ def _verified_reviewer_seat_chain(
         seat = entry.get("seat")
         if not isinstance(seat, str) or not seat.strip() or seat != seat.strip():
             return False
-        if seat == "owner":
+        if seat in {"owner", "waiting_for"}:
             continue
         if seat != "reviewer":
             return False

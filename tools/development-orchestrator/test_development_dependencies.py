@@ -356,10 +356,17 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
         owner_hop = entry("Codex2", "Antigravity2", seat="owner")
         hop1 = entry("Antigravity", "Claude", at="2026-12-23T18:03:33Z")
         hop2 = entry("Claude", "Claude2", at="2026-12-24T04:24:26Z")
+        waiting_for_hop1 = entry("Antigravity", "Claude", seat="waiting_for", at="2026-12-23T18:03:33Z")
+        waiting_for_hop2 = entry("Claude", "Claude2", seat="waiting_for", at="2026-12-24T04:24:26Z")
 
-        # Valid 2-hop chain with leading or interleaved owner record.
-        for label, chain in (("leading_owner", [owner_hop, hop1, hop2]),
-                             ("interleaved_owner", [hop1, owner_hop, hop2])):
+        # Valid 2-hop chain with leading or interleaved owner / waiting_for records.
+        for label, chain in (
+            ("leading_owner", [owner_hop, hop1, hop2]),
+            ("interleaved_owner", [hop1, owner_hop, hop2]),
+            ("interleaved_waiting_for", [hop1, waiting_for_hop1, hop2]),
+            ("owner_and_waiting_for", [owner_hop, hop1, waiting_for_hop1, hop2, waiting_for_hop2]),
+            ("leading_waiting_for", [waiting_for_hop1, hop1, hop2]),
+        ):
             with self.subTest(valid=label):
                 candidate = {**card, "seat_fallbacks": chain}
                 self.assertFalse(review_allows_current_merge(candidate))
@@ -391,6 +398,10 @@ class DevelopmentDependencyTests(DispatchEnvironmentIsolation, unittest.TestCase
             "wrong_candidate": [hop1, {**hop2, "candidate_sha": "c" * 40}],
             "by_worker": [hop1, {**hop2, "by": "Claude2"}],
             "owner_seat": [hop1, {**hop2, "seat": "owner"}],
+            "waiting_for_seat": [hop1, {**hop2, "seat": "waiting_for"}],
+            "only_waiting_for_hop": [waiting_for_hop1],
+            "owner_and_waiting_for_only": [owner_hop, waiting_for_hop2],
+            "waiting_for_trailing_space": [hop1, {**waiting_for_hop1, "seat": "waiting_for "}, hop2],
             "missing_by": [hop1, {k: v for k, v in hop2.items() if k != "by"}],
             "bad_time": [hop1, {**hop2, "at": "not-a-time"}],
             "last_not_current": [hop1],
@@ -645,6 +656,101 @@ class ReopenedPrerequisiteCommandTests(DispatchEnvironmentIsolation, unittest.Te
         self.run_ok(
             "Supervisor", "resume-blocked", "A", "acceptance",
             "Runtime acceptance environment ready after seat rotation", **resume_env,
+        )
+        after = self.task("A")
+        self.assertEqual(after["status"], "acceptance")
+        self.assertEqual(after["merge_sha"], merge)
+        for key in ("owner", "reviewer", "candidate_sha", "candidate_generation", "candidate_branch",
+                    "reviewed_sha", "ci_sha", "ci_status", "merge_sha",
+                    "candidate_review_handoff", "acceptance_review_request", "seat_fallbacks"):
+            self.assertEqual(after[key], before[key])
+        self.assertEqual(after["required_acceptance"], ["operational_acceptance_sha", "windows"])
+        self.assertFalse(after.get("acceptance_evidence"))
+        self.assertFalse(api.acceptance_complete(after))
+        updated_board = json.loads(self.path.read_text())
+        self.assertEqual([b["status"] for b in updated_board["blockers"] if b["task_id"] == "A"], ["resolved"])
+
+    def test_resume_blocked_restores_acceptance_when_seat_fallbacks_include_waiting_for(self):
+        self.deliver(1)
+        observed = json.dumps(acceptance_review_snapshot(self.task("A")))
+        self.run_ok("Supervisor", "request-acceptance-review", "A", "Interface incomplete", "report.md",
+                    ACCEPTANCE_REVIEW_SNAPSHOT_JSON=observed)
+        request_id = self.task("A")["acceptance_review_request"]["request_id"]
+        self.run_ok("Codex", "reopen", "A", "Deliver the missing interface",
+                    ACCEPTANCE_REVIEW_REQUEST_ID=request_id, ACCEPTANCE_REVIEW_SNAPSHOT_JSON=observed)
+        merge = self.deliver(2)
+        self.run_ok("Claude2", "blocker", "A", "Waiting for runtime acceptance desktop", "Codex")
+
+        board = json.loads(self.path.read_text())
+        task_a = next(t for t in board["tasks"] if t["id"] == "A")
+        self.assertEqual(task_a["status"], "blocked")
+        self.assertEqual(task_a["waiting_for"], "Codex")
+        reopened_at = parse_timestamp(task_a["acceptance_review_request"]["resolved_at"])
+        self.assertIsNotNone(reopened_at)
+        hop_at = (reopened_at + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+        sha = task_a["candidate_sha"]
+        fingerprint, count = open_blocker_fingerprint(board["blockers"], "A")
+        self.assertEqual(count, 1)
+
+        # Only a waiting_for fallback without a reviewer fallback must fail closed.
+        waiting_only_chain = [
+            dict(at=hop_at, by="Supervisor", seat="waiting_for", previous="Codex",
+                 current="Codex2", cause="quota", candidate_sha=sha),
+        ]
+        self.run_ok(
+            "Supervisor", "assign", "A", "Claude2", "Codex2",
+            TASK_METADATA_JSON=json.dumps({"seat_fallbacks": waiting_only_chain}),
+        )
+        self.assertIsNone(merged_acceptance_resume_identity(self.task("A")))
+        waiting_only_identity = {
+            "task_id": "A",
+            "owner": "Claude2",
+            "reviewer": "Codex2",
+            "candidate_sha": sha,
+            "candidate_generation": task_a["candidate_generation"],
+            "candidate_branch": task_a["candidate_branch"],
+            "reviewed_sha": sha,
+            "ci_sha": sha,
+            "ci_status": "success",
+            "merge_sha": merge,
+        }
+        rejected = self.command(
+            "Supervisor", "resume-blocked", "A", "acceptance",
+            "Should reject waiting_for-only fallback",
+            TASK_RESUME_BASIS=MERGED_RUNTIME_ACCEPTANCE_READY,
+            TASK_RESUME_ACCEPTANCE_IDENTITY_JSON=json.dumps(waiting_only_identity),
+            TASK_RESUME_DEPENDS_ON_JSON=json.dumps([]),
+            TASK_RESUME_DEPENDENCY_DONE_STATUSES=json.dumps(["done"]),
+            TASK_RESUME_BLOCKER_FINGERPRINT=fingerprint,
+            TASK_RESUME_OPEN_BLOCKER_COUNT=str(count),
+        )
+        self.assertFalse(rejected.ok)
+        self.assertEqual(self.task("A")["status"], "blocked")
+
+        # Co-recorded reviewer and waiting_for fallbacks (as written by Supervisor) must resume.
+        both_chain = [
+            dict(at=hop_at, by="Supervisor", seat="reviewer", previous="Codex",
+                 current="Codex2", cause="quota", candidate_sha=sha),
+            dict(at=hop_at, by="Supervisor", seat="waiting_for", previous="Codex",
+                 current="Codex2", cause="quota", candidate_sha=sha),
+        ]
+        self.run_ok(
+            "Supervisor", "assign", "A", "Claude2", "Codex2",
+            TASK_METADATA_JSON=json.dumps({"seat_fallbacks": both_chain}),
+        )
+        before = self.task("A")
+        identity = merged_acceptance_resume_identity(before)
+        self.assertIsNotNone(identity)
+        self.assertIsNone(development_receipt({**before, "status": "acceptance"}))
+        self.run_ok(
+            "Supervisor", "resume-blocked", "A", "acceptance",
+            "Runtime acceptance environment ready after reviewer and waiting_for rotation",
+            TASK_RESUME_BASIS=MERGED_RUNTIME_ACCEPTANCE_READY,
+            TASK_RESUME_ACCEPTANCE_IDENTITY_JSON=json.dumps(identity),
+            TASK_RESUME_DEPENDS_ON_JSON=json.dumps([]),
+            TASK_RESUME_DEPENDENCY_DONE_STATUSES=json.dumps(["done"]),
+            TASK_RESUME_BLOCKER_FINGERPRINT=fingerprint,
+            TASK_RESUME_OPEN_BLOCKER_COUNT=str(count),
         )
         after = self.task("A")
         self.assertEqual(after["status"], "acceptance")
