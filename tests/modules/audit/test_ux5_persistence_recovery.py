@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -19,7 +20,7 @@ from database.tools.verify_database import numbered_migrations
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
-from modules.audit.evidence import audit_schema, directory
+from modules.audit.evidence import audit_schema, directory, wire_time
 from modules.audit.repository import AuditConfig, AuditProviders, ObjectRef
 from tests.modules.audit.verify_population_schema import binaries
 from qa.test_ux_v4_audit import operating_proof
@@ -158,7 +159,7 @@ def parallel(send, keys):
         return list(pool.map(call, keys))
 
 
-def test_postgres_restart_and_transactions(cluster):
+def test_postgres_restart_and_transactions(cluster, monkeypatch):
     root, db = cluster
 
     def process(mode, *args):
@@ -197,6 +198,16 @@ def test_postgres_restart_and_transactions(cluster):
         finding = path + "/findings/" + saved["findings"][0]["id"]
         edit = {"summary": "合成改善說明", "evidence_text": "已補上文件", **operating_proof(), "evidence_asset_ids": [proof_asset(client)]}
 
+        base = datetime.fromisoformat(saved["findings"][0]["created_at"]).replace(hour=0, minute=0)
+        monkeypatch.setattr("modules.audit.evidence.utc_now", lambda: base + timedelta(days=9))
+        edit.update(control_period_start=(base + timedelta(days=2)).date().isoformat(),
+                    control_period_end=(base + timedelta(days=8)).date().isoformat())
+        for changes in ({"control_period_end": (base + timedelta(days=10)).date().isoformat()},
+                        {"control_period_start": (base - timedelta(days=1)).date().isoformat()}):
+            denied(post(client, finding + "/remediation", {**edit, **changes}, OWNER, version=7),
+                   422, "AUDIT_INVALID_REQUEST")
+            assert effects() == [(7, 7, 7, 7)] and success(get(client, path)) == saved
+
         foreign = {**edit, "evidence_asset_ids": [proof_asset(client, UUID(int=93))]}
         denied(post(client, finding + "/remediation", foreign, OWNER, version=7), 422, "AUDIT_INVALID_REQUEST")
         assert effects() == [(7, 7, 7, 7)] and success(get(client, path)) == saved
@@ -214,11 +225,25 @@ def test_postgres_restart_and_transactions(cluster):
         assert effects() == [(8, 8, 8, 8)]
         assert post(client, finding + "/remediation", {**edit, "summary": "改動"}, OWNER,
                     version=7, key="same-key").status_code == 409
-        review = {"decision": "close", "recheck_sample_ids": [source.fresh_event()], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
+        monkeypatch.setattr("modules.audit.evidence.utc_now", lambda: base + timedelta(days=10))
+        new_subject = str(uuid4())
+        fresh_id = source.fresh_event()
+        source.rows[-1].update(aggregate_id=new_subject, occurred_at=wire_time(base + timedelta(days=9, hours=12)))
+        review = {"decision": "close", "recheck_sample_ids": [fresh_id], "submission_sha256": receipt["finding"]["submissions"][0]["sha256"],
                   "note": "異人複查"}
 
         def close(key, actor=REVIEWER):
             return post(client, finding + "/review", review, actor, version=8, key=key)
+
+        before_review = success(get(client, path))
+        early = source.fresh_event()
+        source.rows[-1].update(occurred_at=wire_time(base + timedelta(days=5)))
+        read = source.fresh_event()
+        source.rows[-1].update(action="m14.get_revenue_run", occurred_at=wire_time(base + timedelta(days=10)))
+        for invalid in (saved["samples"][0]["id"], early, read):
+            denied(post(client, finding + "/review", {**review, "recheck_sample_ids": [invalid]}, REVIEWER,
+                        version=8), 422, "AUDIT_INVALID_REQUEST")
+            assert effects() == [(8, 8, 8, 8)] and success(get(client, path)) == before_review
 
         assert close("owner-review", OWNER).status_code == 403
         assert close("lead-review", "internal-auditor").status_code == 403
@@ -233,6 +258,7 @@ def test_postgres_restart_and_transactions(cluster):
         repo = PostgresRepository(runtime.catalog, runtime.config.audit_providers)
         restored = repo.load(SYNTHETIC_TENANT_ID, UUID(saved["id"]))
         captured, = restored["findings"][0]["reviews"][0]["recheck_originals"]
+        assert captured["snapshot"]["aggregate_id"] == new_subject
         assert captured["snapshot"]["id"] == review["recheck_sample_ids"][0]
         assert db.execute("SELECT count(*) FROM internal_audit.sample_capture").fetchone() == (2,)
         assert success(submit("same-key")) == receipt
