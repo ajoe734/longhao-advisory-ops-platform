@@ -15,8 +15,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-from typing import Any
+from typing import Any, Iterable
 from uuid import UUID, uuid4
+
+
+DEFAULT_POLICY_CODE = "company_pool_lapse"
 
 
 def utc_now() -> datetime:
@@ -159,6 +162,38 @@ class PolicyVersion:
     @property
     def wire_code(self) -> str:
         return f"{self.policy_code}:{self.policy_version}"
+
+
+def is_policy_effective(policy: PolicyVersion, at: datetime) -> bool:
+    """Return True only when ``policy`` is approved and effective at ``at``."""
+    return (
+        policy.approval_status == "approved"
+        and policy.approved_at is not None
+        and policy.approved_at <= at
+    )
+
+
+def select_effective_policy(
+    policies: Iterable[PolicyVersion],
+    tenant_id: str,
+    at: datetime,
+    *,
+    policy_code: str = DEFAULT_POLICY_CODE,
+) -> PolicyVersion | None:
+    """Single source of truth for picking the active approved policy at ``at``.
+
+    Draft versions and approved versions whose ``approved_at`` is after ``at``
+    are never selected.
+    """
+    candidates = [
+        policy for policy in policies
+        if policy.tenant_id == tenant_id
+        and policy.policy_code == policy_code
+        and is_policy_effective(policy, at)
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda policy: policy.policy_version)
 
 
 @dataclass
@@ -311,10 +346,27 @@ class PoolEvaluation:
     evaluated: list[dict[str, Any]] = field(default_factory=list)
     evidence_export_asset_id: str = field(default_factory=new_id)
 
-    def to_api(self) -> dict[str, Any]:
+    def candidate_rows(self) -> list[dict[str, Any]]:
+        """Normalized neutral candidate records for domain reads and proposals."""
+        rows: list[dict[str, Any]] = []
+        for row in self.evaluated:
+            outcome = row["outcome"]
+            reason = row.get("reason") or (
+                "all_paid_services_lapsed" if outcome == "eligible" else "unknown"
+            )
+            rows.append({
+                "customer_id": row["customer_id"],
+                "outcome": outcome,
+                "reason": reason,
+                "all_paid_services_lapsed": row.get("all_paid_services_lapsed"),
+                "lapse_started_at": row.get("lapse_started_at"),
+            })
+        return rows
+
+    def to_api(self, *, include_candidates: bool = False) -> dict[str, Any]:
         eligible = sum(1 for row in self.evaluated if row["outcome"] == "eligible")
         blocked = sum(1 for row in self.evaluated if row["outcome"] == "blocked")
-        return {
+        payload: dict[str, Any] = {
             "evaluation_id": self.id,
             "policy_version": self.policy_version,
             "dry_run": self.dry_run,
@@ -324,6 +376,9 @@ class PoolEvaluation:
             "blocked_count": blocked,
             "evidence_export_asset_id": self.evidence_export_asset_id,
         }
+        if include_candidates:
+            payload["candidates"] = self.candidate_rows()
+        return payload
 
 
 @dataclass

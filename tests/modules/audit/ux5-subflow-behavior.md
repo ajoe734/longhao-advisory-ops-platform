@@ -1,5 +1,7 @@
 # UX5-AUDIT-DEV-21　UC-20 稽核三條子流程逐案行為驗證與缺口對照
 
+> **結案更新（`UX5-AUDIT`）：** 本文件保留 `DEV-21` 歷史盤點紀錄。原列之 **G1–G12（15 項 strict xfail）已於 `UX5-AUDIT` 全數關閉（0 xfailed）**；最新 UX4→UX5 差異表、缺口關閉對照、`TEST_SHA` 與 §0.7 驗收結果請見 [ux5-audit-acceptance.md](ux5-audit-acceptance.md)。
+
 接回 [UX5-AUDIT 工作包](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 第 4 節的 UC-20-A、UC-20-B、UC-20-C（對應 W01 至 W04）。規格以 [UC_20.txt](../../../docs/ux-v5/text/UC_20.txt) 為準。
 
 **原卡邊界聲明：** 原卡 `UX5-AUDIT` 保留原交付、`UX5-FOUNDATION` 相依、正式 migration、S20.1–S20.3 前端畫面與瀏覽器 UAT 及全部外部驗收。本卡只新增 `tests/modules/audit/test_ux5_subflow_behavior.py` 與本說明文件，未修改產品程式、OpenAPI 契約、資料庫 migration 或 `.github/workflows/ci.yml`。
