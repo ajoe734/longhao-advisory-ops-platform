@@ -939,13 +939,17 @@ class SourceCrmService(CrmService):
             if source != "S05":
                 check("existing_entitlement", facts["existing_entitlement_id"] is not None, "already_entitled")
                 check("new_need", answered is not None, "need_already_answered")
+            # Capacity, data readiness and cooldown gate new assignments only.
+            if unclosed:
+                check("duplicate", True, "duplicate_open_opportunity")
             if source in UPGRADE_SOURCES:
                 checks.append(("customer_data", self._data_reason(self._data_items(tenant, signal, offer, now))))
                 checks.append(("capacity", self._capacity_reason(tenant, offer, now)))
             if source in {"S01", "S02", "S03", "S04"} and settings.contact_cooldown_days is not None:
                 check("contact_cooldown", self._cooling_down(state, tenant, signal, settings, now), "contact_cooldown")
             target = (signal.customer_id, offer.service_code)
-            check("duplicate", unclosed is not None or (selected is not None and target in selected), "duplicate_open_opportunity")
+            if not unclosed:
+                check("duplicate", selected is not None and target in selected, "duplicate_open_opportunity")
         if hold:
             check("rule_approval", True, hold)
         reason = next((failed for _, failed in checks if failed), "eligible")

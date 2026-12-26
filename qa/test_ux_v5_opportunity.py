@@ -459,3 +459,37 @@ def test_the_offer_stays_the_approved_one(s, contract):
     ready = confirm_need(s, seller, path, current.etag)
     offered = act(s, contract, seller, path, ready.etag, "recommend")
     assert offered.body["offer"] == OFFERS["online"].wire() == row["offer"]
+
+
+def test_g1_contacted_lead_joins_activity_only_with_consent(s, monkeypatch):
+    leads = {r["customer_id"]: r for r in generate(s, "S01").body["decisions"]}
+    event = next(r for r in native(s, "S02") if r.customer_id in leads)
+    lead = leads[event.customer_id]
+    seller, path, current = opened(s, lead)
+    confirm_need(s, seller, path, current.etag)
+    denied = replace(event, id=str(uuid4()), consent_granted=False, consent_evidence_id=None)
+    feed(s, monkeypatch, denied, event)
+    rows = {r["signal_id"]: r for r in generate(s, "S02").body["decisions"]}
+    assert rows[denied.id]["linked_opportunity_id"] is None
+    assert rows[event.id]["linked_opportunity_id"] == lead["opportunity_id"]
+    assert {r["source"] for r in call(s, seller, "GET", path).body["sources"]} == {"S01", "S02"}
+    visible = call(s, seller, "GET", "/crm/sources/S02").body["decisions"]
+    assert [r["signal_id"] for r in visible] == [event.id]
+
+
+def test_g1_full_capacity_joins_open_case(s, monkeypatch):
+    from modules.crm.source_policy import Capacity
+
+    member = enrol(s, monkeypatch, "standard")
+    signal, = native(s, "S04", member["customer_id"])
+    feed(s, monkeypatch, signal)
+    row, = generate(s, "S04").body["decisions"]
+    seller, path, _ = opened(s, row)
+    monkeypatch.setattr(m10(s).source_inputs, "capacity", lambda t, o, a: Capacity("full"))
+    now = datetime.now(timezone.utc)
+    later = replace(signal, id=str(uuid4()), occurred_at=now,
+                    demand=DemandEvidence(str(uuid4()), "request", "合成再次要求", now))
+    feed(s, monkeypatch, signal, later)
+    again, = generate(s, "S04").body["decisions"]
+    assert again["linked_opportunity_id"] == row["opportunity_id"]
+    assert len(call(s, seller, "GET", path).body["sources"]) == 2
