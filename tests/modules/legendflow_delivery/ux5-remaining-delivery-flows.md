@@ -111,3 +111,23 @@ git apply --check database/proposals/ux-v5/delivery/remaining-contract.patch
 |operational_acceptance_sha、ux_v5_acceptance_report|保留 UX5-DELIVERY，由原流程記錄同版候選、CI、獨審與合併證據。|真實供應者、瀏覽器及跨模組 E2E 均未列通過。|
 
 請 Antigravity2 一輪列出所有問題與同類反例，後續退修沿本檔補證。此交付只申請模組開發獨審。
+
+## PR #608 首次 CI 退修
+
+基準仍為 2e94ae10e62dfd48aa2bf3ff6a0bf4be040c53d3。前候選 6c98d4ef3ec6a3481bb274824bce83b1d8a2300f 的 [CI 51938297645](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51938297645) 觸發退修。末版程式及測試 d4c97e5822f5e24fbc509dc0e68b9be7a5ab2ca1，之後僅增本節，候選與 generation 見 handoff。
+
+|觸發及來源|正式入口與修正|重現與結果|
+|---|---|---|
+|160582791159 恢復對帳兩次確認同一效果|legendflow_delivery/service.py 的 process_job 記錄實際送出逾時，reconcile_delivery 以同租戶同訊息的 attempt 供 _lookup 判斷。僅原送出逾時且無供應者錯誤碼時允許舊介面不回傳鍵的成功確認。異鍵、已知異筆、還原後只有查詢紀錄及拒絕回覆均無此例外。|前候選本地 looking_up_an_accepted 退出 1，accepted 為 0 而非 2。e9a1e277 復測 1 過，末版與 G18 合跑 2 過，31 未選。|
+|供應者自稱本地送出逾時|_lookup 拒絕外來保留錯誤碼。test_ux5_restore_delivery.py 的 test_lookup_error_cannot_fabricate_original_send_timeout 驗證未綁定成功與異筆拒絕皆維持未知，send 僅一次。|4dc73cb1caef458ab3182044c4f3247752e72fc0 加同一測例退出 1，誤判 accepted。末版還原檔 10 過。|
+|160582791478 S08.1 清單及拒讀契約|list_deliveries 維持無篩選一般交付欄位與 403 文案。通知、指定發布、會員或查核仍有明細。features/legendflow_delivery/api.ts 的 listDeliveries 保留現行二參數宿主請求及本地篩選，提案宿主第三參數明示範圍時使用伺服器篩選。|前候選 read_boundary 在 test_delivery.py:68 退出 1。e9a1e277 清單已符，拒讀比對仍失敗。4dc73cb1 離線 83 過，含掛載與共用測資。末版僅另改供應者查詢及其負例。|
+
+沿用上文環境與命令。補跑如下，修後各退出 0。
+
+```sh
+python3 -m pytest -q -p no:cacheprovider tests/modules/recovery/test_ux5_resolution.py tests/modules/recovery/probe_ux5_open_gaps.py -k 'looking_up_an_accepted or test_g18' --tb=short
+python3 -m pytest -q -p no:cacheprovider tests/e2e/ux5_uat/test_delivery.py tests/e2e/ux5_uat/test_runner.py::test_all_selected_share_member_fixture --tb=short -x
+python3 -m pytest -q -p no:cacheprovider tests/modules/legendflow_delivery/test_ux5_restore_delivery.py --tb=short
+```
+
+M09 早輪 e9a1e277 起跑 365 過，末版 366 過，M08 108 過，均零略過。末版 build 通過，既有分塊警告，Node 59 過及提案 jsdom 1 過，git apply --check 通過。無新增 migration。共用宿主、PG 通知提案、舊 G 探針限制及母卡驗收如上。新 CI、Antigravity2 獨審與合併未計通過。
