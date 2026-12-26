@@ -264,8 +264,8 @@ assert.equal(SCOPES["remaining-all"].length, 89, "expected 89 remaining product 
 
 // Non-polluting deterministic execution order:
 // 1) Read-only KPI (13) + midnight + non-destructive flows + screens + non-destructive cross cases + interactions
-// 2) UC-15 reconciliation
-// 3) UC-21 recovery (entry/normal/exception) -> F20 -> UC-21.recovered (BEFORE any non-recovery POST triggers world.tick())
+// 2) UC-21 recovery (entry/normal/exception) -> F20 -> UC-21.recovered (BEFORE any non-recovery POST triggers world.tick())
+// 3) UC-15 reconciliation (UC-15.return performs POST /resolution)
 // 4) UC-16 refund lifecycle -> UC-21.return (inspects finance.pending) -> F15 -> X8
 // 5) UC-18 compliance (return before normal) -> F17
 // 6) UC-20 audit -> F18
@@ -286,8 +286,8 @@ export const EXECUTION_ORDER = Object.freeze([
   "handoff",
   "receipts",
   "keyboard",
-  "UC-15.entry", "UC-15.normal", "UC-15.exception", "UC-15.return", "UC-15.recovered",
   "UC-21.entry", "UC-21.normal", "UC-21.exception", "F20", "UC-21.recovered",
+  "UC-15.entry", "UC-15.normal", "UC-15.exception", "UC-15.return", "UC-15.recovered",
   "UC-16.entry", "UC-16.normal", "UC-16.exception", "UC-16.return", "UC-21.return", "UC-16.recovered", "F15", "X8",
   "UC-18.entry", "UC-18.return", "UC-18.normal", "UC-18.exception", "UC-18.recovered", "F17",
   "UC-20.entry", "UC-20.normal", "UC-20.exception", "UC-20.return", "UC-20.recovered", "F18",
