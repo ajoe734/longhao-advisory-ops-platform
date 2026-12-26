@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   type AccessRequestEntry, type AccessRequestList, type AuditApi, type DirectoryActor, type Finding,
-  type FindingExtensions, type Plan, type PopulationBasis, type Sample, type Snapshot,
+  type FindingExtensions, type Plan, type PopulationBasis, type Sample, type Snapshot, type SourcePage,
   accessRequestStates, findingStates, kinds, missingEvidenceStatuses, outcomes, planStates, recheckHint, severities, sources, units,
 } from "./api";
 import type { AuditEventRow, Page } from "../finance_control/types";
@@ -76,19 +76,26 @@ function matchesControl(source: Sample["source"], row: AuditEventRow): boolean {
 
 function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
   recheck?: { plan: Plan; finding: Plan["findings"][number] } }) {
-  const [page, setPage] = useState<Page<AuditEventRow>>();
+  const [page, setPage] = useState<Page<AuditEventRow> | SourcePage>();
+  const granted = recheck?.plan.access_requests?.some(entry => entry.state === "approve"
+    && entry.scope === "restricted_aml" && entry.purpose === "internal_audit");
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
-  async function load(next = false) {
+  async function load(next = false, restricted = false) {
     setLoading(true);
     setFailed(false);
     const params = new URLSearchParams({ limit: "50" });
     if (next && page?.next_cursor) {
       params.set("cursor", page.next_cursor);
-      params.set("as_of", page.as_of);
+      if ("as_of" in page) params.set("as_of", page.as_of);
     }
     try {
-      setPage(await api.get<Page<AuditEventRow>>(`/events?${params}`));
+      if (restricted && recheck && granted) {
+        params.set("recheck_finding_id", recheck.finding.id);
+        setPage(await api.get<SourcePage>(`/plans/${recheck.plan.id}/source-events?${params}`));
+      } else {
+        setPage(await api.get<Page<AuditEventRow>>(`/events?${params}`));
+      }
     } catch {
       setPage(undefined);
       setFailed(true);
@@ -99,7 +106,11 @@ function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
   // M14 substitutes the event ID for a masked target. It cannot identify a subject.
   const latest = recheck?.finding.submissions.at(-1);
   const paper = recheck?.plan.workpapers.find(item => item.id === recheck.finding.workpaper_id);
-  const rows = page?.items.filter(row => row.action !== "restricted" && row.classification !== "aml_restricted"
+  // Restricted pages contain only server-validated candidates and omit actor identifiers.
+  const rows = !page ? [] : !("as_of" in page)
+    ? page.items.filter(row => granted && row.classification === "aml_restricted" && row.action !== "restricted"
+      && recheck?.plan.scopes.some(s => s.aggregate_type === row.aggregate_type && s.aggregate_id === row.aggregate_id))
+    : page.items.filter(row => row.action !== "restricted" && row.classification !== "aml_restricted"
     && row.aggregate_id && Object.hasOwn(sources, row.aggregate_type)
     && (!recheck || (latest && row.classification === "internal"
       && compareEventTime(row.occurred_at, latest.at) > 0
@@ -110,9 +121,10 @@ function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
         ? !readAction.test(row.action) && recheck.plan.scopes.some(s =>
           s.aggregate_type === row.aggregate_type && s.aggregate_id === row.aggregate_id)
         : recheck.plan.samples.some(item => paper?.sample_ids.includes(item.id)
-          && matchesControl(item.source, row)))))) ?? [];
+          && matchesControl(item.source, row))))));
   return <div>
     <button type="button" disabled={loading} onClick={() => load()}>{recheck ? "查詢複查新事件" : "查詢授權來源"}</button>
+    {granted && <button type="button" disabled={loading} onClick={() => load(false, true)}>查詢受限複查新事件</button>}
     {loading && <span role="status">查詢中…</span>}
     {failed && <span role="alert">無法取得來源，請確認權限後重試。</span>}
     {page && !loading && <>
@@ -133,7 +145,7 @@ function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
           {sources[row.aggregate_type as keyof typeof sources]} · {row.action} · {row.occurred_at} · {row.aggregate_id}{recheck && ` · ${outcomes[row.outcome]} · ${row.id}`}
         </option>)}
       </select> : <span>本頁無可選主體。</span>}
-      {page.next_cursor && <button type="button" onClick={() => load(true)}>下一頁來源</button>}
+      {page.next_cursor && <button type="button" onClick={() => load(true, !("as_of" in page))}>下一頁來源</button>}
     </>}
   </div>;
 }
@@ -416,7 +428,7 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
         <Note label="複查依據或補正要求" />
         <fieldset><legend>複查樣本（結案必選）</legend>
           <p>{recheckHint}結案時另存快照，不變更原封存包。</p>
-          <SubjectPicker api={api} recheck={{ plan, finding: row }} />
+          <SubjectPicker key={`${plan.id}:${plan.version}:${row.id}`} api={api} recheck={{ plan, finding: row }} />
           <Note name="recheck_sample_ids" label="複查事件識別碼（每行一筆，可手填）" required={false} />
         </fieldset>
         <Note name="unmet_conditions" label="未滿足條件（退回時必填，每行一項）" required={false} />
