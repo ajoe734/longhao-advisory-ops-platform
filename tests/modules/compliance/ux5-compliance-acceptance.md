@@ -2,7 +2,7 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-18、S18.1、S18.2 與 S18.3。對照基準是已合併的 UX4-COMPLIANCE 與 DEV-6 至 DEV-18。
 
-**[#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 尚未交審。** 本輪從 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f` 接回，保留原分支和[失敗的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394)。共同基線為 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪產品改動截至 `codex/ux5-compliance@12b8de1ba9fc42cbbc4fdc7bd41f8c48152e9c10`。合成案件、跨程序持久化、瀏覽器畫面和正式來源分開驗證。
+**[#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 尚未交審。** 本輪從 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f` 接回，保留原分支和[失敗的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51937323394)。共同基線為 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪產品改動截至 `codex/ux5-compliance@10e1946beeabd1189cb17f8835e42f4f844fce89`。合成案件、跨程序持久化、瀏覽器畫面和正式來源分開驗證。
 
 從 `#/compliance` 進入「廣告與活動素材」、「制度版本」或「實際使用與撤回」。素材與實際使用兩個視圖共用選取的素材、原請求及未送出表單。實際使用視圖先列止用案件，可篩活動場次及核對結果。篩選只影響使用明細，未結案件仍可見。所有通路、檔案、身分與跨模組回執均為合成資料。
 
@@ -25,7 +25,7 @@
 | B 步驟 1 回存使用與活動 | 缺（G3） | 已符合 | 講者、資格、場次、出席與同意聯絡分開保存。回應失真時查原鍵，核對同意原件 | S `an_event_keeps…`，U 第 10 例 |
 | B 步驟 2 核對內容與申報 | 需修改（G4、G11） | 已符合 | 比對通路實際內容，逐案記錄申報判斷與回執，由他人確認使用 | U 第 3、7 例，S `an_event_without…` |
 | B 步驟 3 逐通路撤回 | 缺（G5） | 已符合 | 撤回核准後列出每個仍在線的位置，分列待撤、未知、已停止 | S `withdrawing_lists…`、`each_channel_answers…`，U 第 1 例 |
-| B 步驟 4 歸集成本與同意 | 需修改（G3） | 已符合合成流程 | 同意者去重，出席不算商機。依使用編號和來源碼核對 UC-15 分攤，保留原登錄成本與轉換 | S `an_event_keeps…`、`activity_allocation…`，U 第 6 例 |
+| B 步驟 4 歸集成本與同意 | 需修改（G3） | 已符合合成流程 | 同場次拒絕去除首尾空白後的重複識別碼，跨場次依來源去重。出席不算商機。依使用編號和來源碼核對 UC-15 分攤，保留原登錄成本與轉換 | S `consent_refs_stay_unique…`、`an_event_keeps…`、`activity_allocation…`，U 第 6、10 例 |
 | B-E01 通路擅改內容 | 需修改（G11） | 已符合 | 預設合成環境也能發現並保存偏離 | S `b_e01…`，U 第 2 例 |
 | B-E02 回執或申報缺失 | 缺（G4、G6） | 已符合合成流程 | 未知時查原要求，再由未參與者人工核驗。缺申報回執不能結案。轉出後可查受理編號，受理本身不結案 | S `each_channel_answers…`、`stop_receipt_belongs…`、`activity_allocation…`，U 第 1 例 |
 | C 步驟 1 適用判斷與來源 | 缺（G7） | 已符合 | 記錄變更來源。不適用也留理由，且不影響現行版 | S `a_change_that_does_not_apply…` |
@@ -115,6 +115,21 @@ git archive fffecd6f07359afbcadc19900c6e2c2f67e04c2e | tar -x -C "$fixture"
   patch --batch -p1 < database/proposals/ux-v5/compliance/positive-fixtures.patch || exit 1
   python3 -m pytest -q -rs -p no:cacheprovider --tb=short qa/test_ux_v4_compliance.py tests/e2e/ux4_uat tests/modules/compliance -k 'not postgres or test_ux5_postgres_recovery or test_ux5_compliance_migration'
 )
+```
+
+## S18.2 同場次同意識別碼與 UX4 共用測資
+
+| 觸發情境 | 原始碼與修正邊界 | 舊版重現與修正版結果 | 驗證範圍 |
+| --- | --- | --- | --- |
+| 同一場次送出 `"contact A"` 和 `" contact A "` | `ComplianceActivity.consent_refs` 的 `uniqueItems` 檢查發生在 `service.command_payload` 去除首尾空白之前。`ComplianceService._activity` 現在也檢查實際要保存的識別碼。沿用 422 `COMPLIANCE_INVALID_REQUEST`。未更動 API、事件、前端或資料表 | `7f356b118ab2e9df5f73f5385154158f1711ece9` 的正式 POST 回 201。GET 有兩筆同意，來源統計一人，`$.uses[0].activity.consent_refs` 違反契約。新案例套在舊版有 1 敗，退出 1。`10e1946b` 有 1 過，退出 0。拒絕時沒有通路查詢、成功稽核、收據或 outbox。第二筆改成 `" contactA "` 後可沿用原版次及附件，讀回兩人並查得原收據 | 下列合規回歸 7 過、37 未選、退出 0。行程內 TestClient 與合成通路。PostgreSQL 另由同版 CI 執行 |
+| UX4 多個案例在同一草稿送審失敗 | `qa/test_ux_v4_compliance.py:draft` 第 82 行後缺起迄，`manual_scenarios.py:91–96` 共用此處。保留 `_submit` 拒絕缺期的 409。[單行補丁](../../../database/proposals/ux-v5/compliance/positive-fixtures.patch) 限合成正向測資 | [7f356b11 的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51972619107/job/160690749181) 有 11 個初始化錯誤。該版匯出副本只補起迄，172 過、77 個子測試過、6 略、30 未選，退出 0。命令和其他工作見 [#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) | [#620 的 9f524b58](https://github.com/ajoe734/longhao-advisory-ops-platform/commit/9f524b588cb674e93d78fbbc6bddaed096ae64c8) 只改此檔第 485–487 行的型錄展示案例。補丁在本卡、`dev@45780a12`、`codex/ux5-catalog@f3fb5462` 的檔案各自執行 `git apply --check` 均退出 0，待 Supervisor 協調原卡範圍 |
+
+重現舊版時在匯出目錄只換入新版的 S 測試檔，保留舊版服務。以下兩個命令在 `10e1946b` 依序驗證單一缺陷及活動、有效期間、未載明期間的拒絕與恢復。
+
+```bash
+export PYTHONPATH=.:apps/api/src:qa PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_subflow_behavior.py -k 'consent_refs_stay_unique and memory'
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance/test_ux5_subflow_behavior.py -k 'not postgres and (consent_refs_stay_unique or an_event or activity_allocation or undated_draft or approval_includes or an_expired_approval)'
 ```
 
 ## 仍缺
