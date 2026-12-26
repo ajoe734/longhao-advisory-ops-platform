@@ -75,6 +75,9 @@ class StoreState:
     registration_conflicts: MutableMapping[tuple[str, str], RegistrationConflict] = field(default_factory=dict)
     sync_investigations: MutableMapping[tuple[str, str], SyncInvestigation] = field(default_factory=dict)
     merge_cases: MutableMapping[tuple[str, str], MergeCase] = field(default_factory=dict)
+    # An explicit attempt to link to the other side also holds that customer.
+    # Retain the original case, including a review that already requested evidence.
+    link_holds: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
     aliases: MutableMapping[tuple[str, str], str] = field(default_factory=dict)
     audit_events: list[AuditEvent] = field(default_factory=list)
     outbox: MutableMapping[tuple[str, str], OutboxEvent] = field(default_factory=dict)
@@ -239,12 +242,23 @@ class StoreState:
         return frozenset(row.proof_ref for (tenant, _), row in self.identities.items() if tenant == tenant_id)
 
     def unresolved_identities(self, tenant_id: str) -> set[str]:
-        """Customers proposed as a duplicate whose pair has no conclusion yet.
+        """A contact match alone holds only the new account. An explicit link
+        conflict also holds the requested customer, even on an existing case."""
+        cases = self.unresolved_merges(tenant_id)
+        waiting = {case.source_customer_id for case in cases}
+        held = {case_id for tenant, case_id in self.link_holds if tenant == tenant_id}
+        waiting.update(case.target_customer_id for case in cases if case.id in held)
+        return waiting
 
-        Only the proposed duplicate waits. The known customer must not be stopped
-        by an account that shares a phone number.
-        """
-        return {case.source_customer_id for case in self.unresolved_merges(tenant_id)}
+    def pending_pairs(self, tenant_id: str) -> dict[frozenset[str], MergeCase]:
+        """Use the same case for the drawer, links and supplements in either direction."""
+        latest = {}
+        for case in self.unresolved_merges(tenant_id):
+            pair = frozenset((case.source_customer_id, case.target_customer_id))
+            known = latest.get(pair)
+            if known is None or (case.status == "proposed", case.updated_at) > (known.status == "proposed", known.updated_at):
+                latest[pair] = case
+        return latest
 
     def unresolved_merges(self, tenant_id: str) -> list[MergeCase]:
         """Cases without a conclusion. A request for evidence closes its case, but only a

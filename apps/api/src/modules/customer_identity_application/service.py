@@ -136,6 +136,7 @@ class CustomerIdentityApplicationService:
         hmac_key: bytes,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
+        allow_unmatched_staff_link: bool | None = None,
     ) -> None:
         if not isinstance(hmac_key, bytes) or len(hmac_key) < 32:
             raise ValueError("M01 HMAC key must contain at least 32 bytes")
@@ -153,6 +154,12 @@ class CustomerIdentityApplicationService:
         self.customer_sources = customer_sources
         self._hmac_key = hmac_key
         self._clock = clock
+        # Synthetic scenarios preserve the existing no-match path. Production
+        # requires an explicit host decision before a staff member can use it.
+        self._allow_unmatched_staff_link = (
+            environment in {"development", "test"} and repository.synthetic_only
+            if allow_unmatched_staff_link is None else allow_unmatched_staff_link is True
+        )
 
     # ---- public commands -------------------------------------------------
 
@@ -191,7 +198,7 @@ class CustomerIdentityApplicationService:
         correlation_id = self._correlation(correlation_id)
 
         def mutate(state: StoreState) -> _Outcome:
-            customer = self._find_or_create_customer_from_verified_identity(
+            customer, _ = self._resolve_identity(
                 state,
                 context=context,
                 identity=identity,
@@ -292,53 +299,29 @@ class CustomerIdentityApplicationService:
         requested_expiry = self._parse_time(body.get("proof_expires_at"), "proof_expires_at") if body.get("proof_expires_at") else identity.expires_at
         if min(identity.expires_at, requested_expiry) <= now:
             raise UnauthorizedError("identity proof has expired", code="identity_proof_expired")
-        subject_hmac = self._hmac(f"{identity.provider}:{identity.subject}")
         correlation_id = self._correlation(correlation_id)
 
         def mutate(state: StoreState) -> _Outcome:
             customer = self._stored_customer(state, context.tenant_id, customer_id)
             self._cas(customer.version, expected_version)
-            existing_id = state.identity_index.get((context.tenant_id, identity.provider, subject_hmac))
-            if existing_id:
-                existing = state.identities[(context.tenant_id, existing_id)]
-                if existing.customer_id == customer_id:
-                    if existing.status != "verified":
-                        raise ConflictError("revoked identity cannot be silently relinked", code="identity_revoked")
-                    return _Outcome(existing.to_api([]), 201, "customer", customer_id, customer.version)
-            # A link authenticates one subject. Never create or supplement a merge from
-            # a rejected link, even if a previous review has already requested evidence.
-            self._merge_evidence(state, context.tenant_id).require_available_link(
-                proof_ref, subject_linked=existing_id is not None,
+            if customer.status == "merged":
+                raise ConflictError("use the surviving customer", code="customer_merged")
+            owner, linked = self._resolve_identity(
+                state, context=context, identity=identity, proof_ref=proof_ref, link_to=customer,
+                now=now, correlation_id=correlation_id, idempotency_key=idempotency_key,
             )
-            linked = ExternalIdentity(
-                id=new_id(),
-                tenant_id=context.tenant_id,
-                customer_id=customer_id,
-                provider=identity.provider,
-                subject_hash=subject_hmac,
-                verified_at=identity.verified_at,
-                proof_ref=proof_ref,
-                created_at=now,
-                updated_at=now,
-            )
-            state.assurance_levels[(context.tenant_id, linked.id)] = identity.assurance_level
-            state.identities[(context.tenant_id, linked.id)] = linked
-            state.identity_index[(context.tenant_id, identity.provider, subject_hmac)] = linked.id
-            customer.version += 1
-            customer.updated_at = now
-            self._emit(
-                state,
-                event_type="customer.identity_linked",
-                tenant_id=context.tenant_id,
-                aggregate_type="customer",
-                aggregate_id=customer_id,
-                aggregate_version=customer.version,
-                correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:identity-linked",
-                payload={"customer_id": customer_id, "identity_id": linked.id, "provider": linked.provider},
-                now=now,
-            )
-            return _Outcome(linked.to_api([]), 201, "customer", customer_id, customer.version)
+            if owner.id == customer.id:
+                return _Outcome(linked.to_api([]), 201, "customer", customer_id, customer.version)
+
+            # Preserve the direction of an existing contact hint. A new account
+            # awaiting review with a third person must also stay separate here.
+            source, target = (owner, customer) if owner.id in state.unresolved_identities(context.tenant_id) else (customer, owner)
+            case = self._identity_hint(state, context, source.id, target.id, linked.proof_ref, "external_subject_conflict", now)
+            if case.target_customer_id == customer_id:
+                state.link_holds.setdefault((context.tenant_id, case.id), context.actor_id)
+            # Return the refusal after the hint, denial audit and replay receipt commit.
+            error = ConflictError("身分待釐清，連結未生效", code="identity_link_conflict")
+            return _Outcome({}, error.status, "merge_case", case.id, case.version, error)
 
         return self._run_command(context, "link_external_identity", idempotency_key, {"customer_id": customer_id, **body}, correlation_id, mutate)
 
@@ -433,13 +416,8 @@ class CustomerIdentityApplicationService:
             self._stored_customer(state, context.tenant_id, target_id)
             policy = self._merge_evidence(state, context.tenant_id)
             policy.validate(evidence_ids)
-            if self._open_merge_exists(state, context.tenant_id, source_id, target_id):
-                existing = next(
-                    case for (tenant, _), case in state.merge_cases.items()
-                    if tenant == context.tenant_id
-                    and case.status == "proposed"
-                    and {case.source_customer_id, case.target_customer_id} == {source_id, target_id}
-                )
+            existing = state.pending_pairs(context.tenant_id).get(frozenset((source_id, target_id)))
+            if existing and existing.status == "proposed":
                 # An asset in a rejected mixed statement is stored, but has never been
                 # proposed on its own. Keep the original and append a clean statement.
                 fresh = [value for value in dict.fromkeys(evidence_ids) if value not in existing.evidence_asset_ids]
@@ -979,7 +957,7 @@ class CustomerIdentityApplicationService:
                     raise ConflictError("registration event_id was replayed with a different payload", code="registration_event_payload_mismatch")
                 return self._receipt_again(state, context, prior_id, now)
 
-            customer = self._registration_customer(
+            customer, _ = self._resolve_identity(
                 state,
                 context=context,
                 identity=identity,
@@ -2374,7 +2352,7 @@ class CustomerIdentityApplicationService:
                 outcome.aggregate_id,
                 outcome.aggregate_version,
                 correlation_id,
-                outcome.error.code if outcome.error else "succeeded",
+                "rejected" if outcome.error else "succeeded",
                 outcome.error.code if outcome.error else None,
             )
             state.idempotency[receipt_key] = CommandReceipt(
@@ -2593,163 +2571,116 @@ class CustomerIdentityApplicationService:
             values[self._hmac(f"phone:{normalized}")] = "phone"
         return values
 
-    def _find_or_create_customer_from_verified_identity(
+    @staticmethod
+    def _identity_hint(
+        state: StoreState, context: ActorContext, source: str, target: str, proof_ref: str, reason: str, now: datetime,
+    ) -> MergeCase:
+        """A hint cites the account record but never creates a human proposal statement."""
+        existing = state.pending_pairs(context.tenant_id).get(frozenset((source, target)))
+        if existing:
+            return existing
+        case = MergeCase(
+            id=new_id(), tenant_id=context.tenant_id, source_customer_id=source, target_customer_id=target,
+            proposer_id=context.actor_id, evidence_asset_ids=[proof_ref], reason_code=reason,
+            created_at=now, updated_at=now,
+        )
+        state.merge_cases[(context.tenant_id, case.id)] = case
+        return case
+
+    def _resolve_identity(
         self,
         state: StoreState,
         *,
         context: ActorContext,
         identity: VerifiedIdentity,
         proof_ref: str,
-        display_name: str,
-        marketing_source_ref: str | None,
         now: datetime,
         correlation_id: str,
         idempotency_key: str,
-    ) -> Customer:
-        """Use M01's verified-identity creation/deduplication path atomically.
+        display_name: str | None = None,
+        marketing_source_ref: str | None = None,
+        declared_customer_id: str | None = None,
+        link_to: Customer | None = None,
+    ) -> tuple[Customer, ExternalIdentity]:
+        """Resolve one account for creation, website intake and authenticated linking.
 
-        Both the normal M01 command and the trusted LegendFlow ingress call this
-        helper.  A contact match *only* opens a maker/checker merge case; it can
-        never silently merge customers or reassign existing histories.
+        A website declaration can only confirm a known subject. An unknown
+        subject that conflicts with an assisted link gets the same isolated
+        master and contact hints it would have received on first submission.
         """
+        tenant = context.tenant_id
         subject_hmac = self._hmac(f"{identity.provider}:{identity.subject}")
-        existing_id = state.identity_index.get((context.tenant_id, identity.provider, subject_hmac))
+        key = (tenant, identity.provider, subject_hmac)
+        existing_id = state.identity_index.get(key)
         if existing_id:
-            linked = state.identities[(context.tenant_id, existing_id)]
+            linked = state.identities[(tenant, existing_id)]
             if linked.status != "verified":
                 raise ConflictError("revoked identity requires an authorized correction review", code="identity_revoked")
-            return self._stored_customer(state, context.tenant_id, linked.customer_id, resolve_alias=True)
-
-        contacts = self._contact_hmacs(identity)
-        customer_id = new_id()
-        attribution_id = self._attribution_id(context.tenant_id, marketing_source_ref) if marketing_source_ref else None
-        customer = Customer(
-            id=customer_id,
-            tenant_id=context.tenant_id,
-            version=1,
-            created_at=now,
-            updated_at=now,
-            status="prospect",
-            display_name=display_name,
-            masked_email=self._mask_email(identity.email),
-            masked_phone=self._mask_phone(identity.phone),
-            original_marketing_attribution_id=attribution_id,
-            original_marketing_source_ref=marketing_source_ref,
-            contact_lookup_hmacs=set(contacts),
-            acquisition_touches=[marketing_source_ref] if marketing_source_ref else [],
-        )
-        state.customers[(context.tenant_id, customer_id)] = customer
-
-        external_identity = ExternalIdentity(
-            id=new_id(),
-            tenant_id=context.tenant_id,
-            customer_id=customer_id,
-            provider=identity.provider,
-            subject_hash=subject_hmac,
-            verified_at=identity.verified_at,
-            proof_ref=proof_ref,
-            created_at=now,
-            updated_at=now,
-        )
-        state.assurance_levels[(context.tenant_id, external_identity.id)] = identity.assurance_level
-        state.identities[(context.tenant_id, external_identity.id)] = external_identity
-        state.identity_index[(context.tenant_id, identity.provider, subject_hmac)] = external_identity.id
-
-        possible_matches: set[str] = set()
-        for contact_hash, kind in contacts.items():
-            state.contact_types[(context.tenant_id, contact_hash)] = kind
-            possible_matches.update(state.contact_index.get((context.tenant_id, contact_hash), set()))
-            state.contact_index.setdefault((context.tenant_id, contact_hash), set()).add(customer_id)
-        possible_matches.discard(customer_id)
-        for possible_customer_id in sorted(possible_matches):
-            if not self._open_merge_exists(state, context.tenant_id, customer_id, possible_customer_id):
-                merge_case = MergeCase(
-                    id=new_id(),
-                    tenant_id=context.tenant_id,
-                    source_customer_id=customer_id,
-                    target_customer_id=possible_customer_id,
-                    proposer_id=context.actor_id,
-                    evidence_asset_ids=[proof_ref],
-                    reason_code=CONTACT_MATCH,
-                    created_at=now,
-                    updated_at=now,
-                )
-                state.merge_cases[(context.tenant_id, merge_case.id)] = merge_case
-
-        self._emit(
-            state,
-            event_type="customer.created",
-            tenant_id=context.tenant_id,
-            aggregate_type="customer",
-            aggregate_id=customer_id,
-            aggregate_version=1,
-            correlation_id=correlation_id,
-            idempotency_key=f"{idempotency_key}:customer-created",
-            payload={"customer_id": customer_id, "marketing_attribution_id": attribution_id},
-            now=now,
-        )
-        self._emit(
-            state,
-            event_type="customer.identity_linked",
-            tenant_id=context.tenant_id,
-            aggregate_type="customer",
-            aggregate_id=customer_id,
-            aggregate_version=1,
-            correlation_id=correlation_id,
-            idempotency_key=f"{idempotency_key}:identity-linked",
-            payload={"customer_id": customer_id, "identity_id": external_identity.id, "provider": identity.provider},
-            now=now,
-        )
-        return customer
-
-    def _registration_customer(
-        self,
-        state: StoreState,
-        *,
-        context: ActorContext,
-        identity: VerifiedIdentity,
-        proof_ref: str,
-        declared_customer_id: str | None,
-        now: datetime,
-        correlation_id: str,
-        idempotency_key: str,
-    ) -> Customer:
-        """Resolve the authoritative customer from a verified LegendFlow proof.
-
-        An adapter must not use a submitted ``customer_id`` to attach an unknown
-        external subject to an arbitrary existing customer.  It either resolves
-        the subject's established M01 link, or creates a new master and raises a
-        human review case for possible duplicate contact data.
-        """
-        subject_hmac = self._hmac(f"{identity.provider}:{identity.subject}")
-        existing_id = state.identity_index.get((context.tenant_id, identity.provider, subject_hmac))
-        if existing_id:
-            linked = state.identities[(context.tenant_id, existing_id)]
-            if linked.status != "verified":
-                raise ConflictError("revoked identity requires an authorized correction review", code="identity_revoked")
-            customer = self._stored_customer(state, context.tenant_id, linked.customer_id, resolve_alias=True)
-            if declared_customer_id is not None and state.survivor(context.tenant_id, declared_customer_id) != customer.id:
+            customer = self._stored_customer(state, tenant, linked.customer_id, resolve_alias=True)
+            if declared_customer_id is not None and state.survivor(tenant, declared_customer_id) != customer.id:
                 raise ConflictError(
                     "registration customer_id does not match the verified external identity",
                     code="registration_identity_customer_mismatch",
                 )
-            return customer
+            return customer, replace(linked, customer_id=customer.id)
+
         if declared_customer_id is not None:
             raise ConflictError(
                 "an unknown verified external identity cannot be attached to a declared customer",
                 code="registration_identity_not_linked",
             )
-        return self._find_or_create_customer_from_verified_identity(
-            state,
-            context=context,
-            identity=identity,
-            proof_ref=proof_ref,
-            display_name=identity.display_name or "未命名客戶",
-            marketing_source_ref=None,
-            now=now,
-            correlation_id=correlation_id,
-            idempotency_key=idempotency_key,
+        if proof_ref in state.sign_up_proofs(tenant):
+            raise ConflictError("proof already identifies another account", code="identity_link_conflict")
+
+        contacts = self._contact_hmacs(identity)
+        matches = {state.survivor(tenant, found) for digest in contacts
+                   for found in state.contact_index.get((tenant, digest), set())}
+        if link_to is not None and (
+            context.principal_type == "customer" or (contacts and not matches and self._allow_unmatched_staff_link)
+        ):
+            customer = link_to
+            customer.version += 1
+            customer.updated_at = now
+        else:
+            customer = Customer(
+                id=new_id(), tenant_id=tenant, version=1, created_at=now, updated_at=now, status="prospect",
+                display_name=display_name or identity.display_name or "未命名客戶",
+                masked_email=self._mask_email(identity.email), masked_phone=self._mask_phone(identity.phone),
+                original_marketing_attribution_id=self._attribution_id(tenant, marketing_source_ref) if marketing_source_ref else None,
+                original_marketing_source_ref=marketing_source_ref,
+                acquisition_touches=[marketing_source_ref] if marketing_source_ref else [],
+            )
+            state.customers[(tenant, customer.id)] = customer
+            for match in sorted(matches):
+                self._identity_hint(state, context, customer.id, match, proof_ref, CONTACT_MATCH, now)
+            self._emit(
+                state, event_type="customer.created", tenant_id=tenant, aggregate_type="customer",
+                aggregate_id=customer.id, aggregate_version=customer.version, correlation_id=correlation_id,
+                idempotency_key=f"{idempotency_key}:customer-created",
+                payload={"customer_id": customer.id, "marketing_attribution_id": customer.original_marketing_attribution_id},
+                now=now,
+            )
+
+        linked = ExternalIdentity(
+            id=new_id(), tenant_id=tenant, customer_id=customer.id, provider=identity.provider,
+            subject_hash=subject_hmac, verified_at=identity.verified_at, proof_ref=proof_ref,
+            created_at=now, updated_at=now,
         )
+        state.assurance_levels[(tenant, linked.id)] = identity.assurance_level
+        state.identities[(tenant, linked.id)] = linked
+        state.identity_index[key] = linked.id
+        for digest, kind in contacts.items():
+            state.contact_types[(tenant, digest)] = kind
+            state.contact_index.setdefault((tenant, digest), set()).add(customer.id)
+            customer.contact_lookup_hmacs.add(digest)
+        self._emit(
+            state, event_type="customer.identity_linked", tenant_id=tenant, aggregate_type="customer",
+            aggregate_id=customer.id, aggregate_version=customer.version, correlation_id=correlation_id,
+            idempotency_key=f"{idempotency_key}:identity-linked",
+            payload={"customer_id": customer.id, "identity_id": linked.id, "provider": linked.provider},
+            now=now,
+        )
+        return customer, linked
 
     @staticmethod
     def _mask_email(value: str | None) -> str | None:
@@ -2799,13 +2730,6 @@ class CustomerIdentityApplicationService:
             raise NotFoundError("merge case was not found")
         return case
 
-    @staticmethod
-    def _open_merge_exists(state: StoreState, tenant_id: str, first: str, second: str) -> bool:
-        return any(
-            tenant == tenant_id and case.status == "proposed" and {case.source_customer_id, case.target_customer_id} == {first, second}
-            for (tenant, _), case in state.merge_cases.items()
-        )
-
     def _customer_actions(self, customer: Customer, context: ActorContext, waiting: set[str]) -> list[str]:
         if customer.status == "merged":
             return []
@@ -2851,13 +2775,7 @@ class CustomerIdentityApplicationService:
         """The case to continue for each pair without a conclusion, including one that waits for evidence."""
         if not (context.principal_type == "staff" and context.roles & {"cms_operator", "cms_supervisor"}):
             return []
-        latest: dict[frozenset[str], MergeCase] = {}
-        for case in state.unresolved_merges(context.tenant_id):
-            pair = frozenset((case.source_customer_id, case.target_customer_id))
-            known = latest.get(pair)
-            if customer_id in pair and (known is None or known.status != "proposed"):
-                latest[pair] = case
-        return sorted(case.id for case in latest.values())
+        return sorted(case.id for pair, case in state.pending_pairs(context.tenant_id).items() if customer_id in pair)
 
     def _customer_outcome(self, state: StoreState, customer: Customer, context: ActorContext, status: int) -> _Outcome:
         waiting = state.unresolved_identities(context.tenant_id)

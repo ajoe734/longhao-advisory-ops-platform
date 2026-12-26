@@ -51,6 +51,7 @@ class M01Host:
     corrections: LegendFlowCorrectionPort
     publisher: EventPublisherPort
     hmac_key: bytes = field(repr=False)
+    allow_unmatched_staff_link: bool = False
 
     def _validate(self) -> None:
         if type(self.repository) is not PostgresRepository or self.repository.synthetic_only:
@@ -71,7 +72,7 @@ class M01Host:
         self._validate()
         return CustomerIdentityApplicationService(
             self.repository, self.identity_provider, self.evidence, self.customer_sources,
-            hmac_key=self.hmac_key, environment="production",
+            hmac_key=self.hmac_key, environment="production", allow_unmatched_staff_link=self.allow_unmatched_staff_link,
         )
 
     def workers_for(self, tenant_id: str, actor_id: str) -> Workers:
