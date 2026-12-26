@@ -130,18 +130,45 @@ def change_of(rows: Rows, record: PortfolioCatalogRecord) -> tuple[str | None, l
     return classification, fields
 
 
+def unresolved_quarantine(rows: Rows, holder: PortfolioCatalogRecord | None) -> PortfolioCatalogRecord | None:
+    """Only a source receipt can resolve a quarantine. Staff text is never a receipt."""
+    receipts = [row for row in rows if row.description_revision == 1]
+    latest = max(receipts, key=source_order)
+    if latest.integrity_codes:
+        return latest
+    # Even an older fenced receipt needs investigation if it arrived after
+    # the pause and the supplier has not sent a usable snapshot since.
+    last = receipts[-1]
+    if last.integrity_codes and holder and holder.state == "paused":
+        pause = next((r for r in reversed(holder.reviews) if r.action == "pause"), None)
+        if pause is None or last.received_at >= pause.decided_at:
+            return last
+    return None
+
+
 def source_change(rows: Rows, record: PortfolioCatalogRecord) -> PortfolioCatalogRecord | None:
-    """The newer revision that invalidates a decision on ``record``, if any.
+    """Source evidence blocking the next decision on this revision.
 
     A daily metrics receipt or newer supplier text does not. A material source
     change does, and so does a staff rewrite of the text under review.
     """
+    holder = latest_approval(rows)
+    if record.state == "pending_compliance":
+        blocked = unresolved_quarantine(rows, holder)
+        if blocked:
+            return blocked
     newer = sorted(
         (row for row in rows if not row.integrity_codes and source_order(row) > source_order(record)),
         key=source_order, reverse=True,
     )
     if newer and compare(rows, record, newer[0].snapshot)[0] == MATERIAL:
         return newer[0]
+    # Review the repaired source itself, even when its risk and wording did
+    # not change. A copy of the paused snapshot cannot stand in for it.
+    if holder and holder.state == "paused":
+        replacement = next((row for row in newer if row.state != "snapshot_retained"), None)
+        if replacement:
+            return replacement
     return next((row for row in newer if row.description_revision > 1), None)
 
 
@@ -183,11 +210,11 @@ def service_restriction(rows: Rows, now: datetime) -> dict[str, Any] | None:
 
 def staff_facts(
     rows: Rows, record: PortfolioCatalogRecord, now: datetime, *, sync_connected: bool,
+    source_blocker: PortfolioCatalogRecord | None,
 ) -> dict[str, Any]:
     """Optional contract fields. None means nobody recorded the fact, and the field is left out."""
     base = baseline_of(rows, record)
     classification, fields = change_of(rows, record)
-    newer = source_change(rows, record) if record.state.startswith("pending_") else None
     published = published_record(rows, now)
     listed = listing_decision(record) is not None
     receipt = sync_receipt(record)
@@ -201,9 +228,9 @@ def staff_facts(
             "risk_level": base.snapshot["risk_snapshot"]["risk_level"],
         } if base else None,
         "source_change": {
-            "record_id": newer.id, "snapshot_version": newer.snapshot_version,
-            "description_revision": newer.description_revision, "received_at": wire_time(newer.received_at),
-        } if newer else None,
+            "record_id": source_blocker.id, "snapshot_version": source_blocker.snapshot_version,
+            "description_revision": source_blocker.description_revision, "received_at": wire_time(source_blocker.received_at),
+        } if source_blocker else None,
         "published_record_id": published.id if published else None,
         "service_restriction": service_restriction(rows, now),
         "external_sync_status": (receipt or ("pending" if sync_connected else "not_connected")) if listed else None,
