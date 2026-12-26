@@ -15,7 +15,7 @@ import {
   SCHEMA,
   SCOPES,
   parseDeliveryDetailHeader,
-  parsePublicationSnapshotBlock,
+  parsePublicationOriginalCard,
   selectExecutionPlan,
   validateEvidenceBundle,
   verifyPublicationMatchesDelivery,
@@ -261,14 +261,12 @@ test("EXECUTION_ORDER is exact 35-item permutation with UC-09.return after UC-10
 });
 
 test("UC-08.entry DOM parsers and matcher accept matching values and reject mismatches", () => {
-  const snapHash = "a".repeat(64);
   const pubText = [
-    "pub-1111 簽署與受眾快照",
-    "報告版本 ver-2222",
-    "簽署 sig-3333",
-    "快照 aud-4444",
-    `audience-rule-v1 · ${snapHash}`,
-    "符合 1 人 · 停止 0",
+    "原內容",
+    "狀態：published",
+    "受眾人數：1",
+    "報告版本：ver-2222",
+    "有效期限：2026/12/31 23:59:59",
   ].join("\n");
   const delText = [
     "重驅與收件對帳",
@@ -278,21 +276,21 @@ test("UC-08.entry DOM parsers and matcher accept matching values and reject mism
     "權益 ent-7777 · 快照版本 3",
   ].join("\n");
 
-  const pubParsed = parsePublicationSnapshotBlock(pubText);
+  const pubParsed = parsePublicationOriginalCard(pubText);
   const delParsed = parseDeliveryDetailHeader(delText);
   const model = {
+    publication: "pub-1111",
     version: "ver-2222",
-    signature: "sig-3333",
-    audience: "aud-4444",
-    snapshot_sha256: snapHash,
     customer: "cust-5555",
     delivery: "del-6666",
     entitlement: "ent-7777",
   };
   assert.equal(verifyPublicationMatchesDelivery(pubParsed, delParsed, model).allMatched, true);
 
-  assert.equal(verifyPublicationMatchesDelivery({ ...pubParsed, signatureId: "sig-WRONG" }, delParsed, model).allMatched, false);
-  assert.equal(verifyPublicationMatchesDelivery({ ...pubParsed, snapshotSha256: "b".repeat(64) }, delParsed, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery({ ...pubParsed, state: "draft" }, delParsed, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery({ ...pubParsed, reportVersionId: "ver-WRONG" }, delParsed, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery({ ...pubParsed, recipientCount: 2 }, delParsed, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery(pubParsed, { ...delParsed, publicationId: "pub-WRONG" }, model).allMatched, false);
   assert.equal(verifyPublicationMatchesDelivery(pubParsed, { ...delParsed, entitlementId: "ent-WRONG" }, model).allMatched, false);
   assert.equal(verifyPublicationMatchesDelivery(pubParsed, { ...delParsed, customerId: "cust-WRONG" }, model).allMatched, false);
   const missingVersion = parseDeliveryDetailHeader(delText.replace("快照版本 3", "快照版本 未提供"));

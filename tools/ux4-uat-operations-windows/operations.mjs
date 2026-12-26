@@ -704,6 +704,7 @@ export async function runOperationsSession(args, { scopes, executionOrder = null
       records,
       guide,
       handoffMap,
+      manualTarget,
       page,
       context,
       origin,
@@ -750,6 +751,8 @@ async function runUc01To07(session) {
   const {
     scope,
     records,
+    guide,
+    manualTarget,
     context,
     uploadDir,
     attachHttpListener,

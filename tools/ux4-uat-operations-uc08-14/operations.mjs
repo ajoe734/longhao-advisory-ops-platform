@@ -80,21 +80,19 @@ export const EXECUTION_ORDER = [
   "UC-09.recovered",
 ];
 
-// Parse <details> and audience summary text from PublicationMonitor.tsx (at 7253c900).
-export function parsePublicationSnapshotBlock(text) {
+// Parse original card text from CorrectionWorkspace.tsx (/publications/:id at 7253c900).
+// Note: UI-17 at 7253c900 only mounts /publications/:id (no /publications list route);
+// CorrectionWorkspace renders state, recipient_count, and report_version_id in DOM,
+// while signature_id, audience_snapshot_id, rule_version, and snapshot_sha256 are unrendered.
+export function parsePublicationOriginalCard(text) {
   const normalized = normalizeText(text);
-  const reportMatch = normalized.match(/(?:^|\s)報告版本\s+([^\s]+)/);
-  const sigMatch = normalized.match(/(?:^|\s)簽署\s+([^\s]+)/);
-  const snapMatch = normalized.match(/(?:^|\s)快照\s+([^\s]+)/);
-  const ruleDigestMatch = normalized.match(/([^\s·]+)\s*·\s*([0-9a-f]{64})/);
-  const recipientMatch = normalized.match(/符合\s+(\d+)\s*人/);
+  const stateMatch = normalized.match(/狀態：([^\s]+)/);
+  const recipientMatch = normalized.match(/受眾人數：(\d+)/);
+  const reportMatch = normalized.match(/報告版本：([^\s]+)/);
   return {
-    reportVersionId: reportMatch ? reportMatch[1] : null,
-    signatureId: sigMatch ? sigMatch[1] : null,
-    audienceSnapshotId: snapMatch ? snapMatch[1] : null,
-    ruleVersion: ruleDigestMatch ? ruleDigestMatch[1] : null,
-    snapshotSha256: ruleDigestMatch ? ruleDigestMatch[2] : null,
+    state: stateMatch ? stateMatch[1] : null,
     recipientCount: recipientMatch ? Number(recipientMatch[1]) : null,
+    reportVersionId: reportMatch ? reportMatch[1] : null,
   };
 }
 
@@ -117,18 +115,13 @@ export function parseDeliveryDetailHeader(text) {
 export function verifyPublicationMatchesDelivery(pubParsed, deliveryParsed, expectedModel) {
   const exp = expectedModel || {};
   const checks = {
+    publicationStatePublished: pubParsed?.state === "published",
     reportVersionMatches:
       Boolean(exp.version) && pubParsed?.reportVersionId === exp.version,
-    signatureMatches:
-      Boolean(exp.signature) && pubParsed?.signatureId === exp.signature,
-    audienceSnapshotMatches:
-      Boolean(exp.audience) && pubParsed?.audienceSnapshotId === exp.audience,
-    snapshotSha256Matches:
-      Boolean(exp.snapshot_sha256) && pubParsed?.snapshotSha256 === exp.snapshot_sha256,
-    ruleVersionPresent:
-      typeof pubParsed?.ruleVersion === "string" && pubParsed.ruleVersion.trim().length > 0,
-    recipientCountPositive:
-      typeof pubParsed?.recipientCount === "number" && pubParsed.recipientCount >= 1,
+    recipientCountOne:
+      typeof pubParsed?.recipientCount === "number" && pubParsed.recipientCount === 1,
+    publicationMatches:
+      Boolean(exp.publication) && deliveryParsed?.publicationId === exp.publication,
     customerMatches:
       Boolean(exp.customer) && deliveryParsed?.customerId === exp.customer,
     deliveryMatches:
@@ -147,69 +140,75 @@ export function verifyPublicationMatchesDelivery(pubParsed, deliveryParsed, expe
 }
 
 // UC-08.entry (F11, service-agent -> delivery-operator):
-// Compare publication signed audience snapshot in DOM against per-member delivery & entitlement snapshot.
+// Open scenario audience (/publications/:id, CorrectionWorkspace) and cross-check
+// against scenario model (/deliveries?publication=..., RedriveReconciliation).
 export async function runUc08Entry(ctx) {
   const model = ctx.records.model;
   const pubPath = `/api/v1/publications/${model.publication}`;
-  const pubListPath = "/api/v1/publications";
   const deliveriesPath = "/api/v1/deliveries";
 
-  const [pubListRes] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth(pubListPath, "GET")),
-    ctx.visit("service-agent", "/publications"),
-  ]);
-  ctx.check("publications_list_200", pubListRes.status() === 200, 200, pubListRes.status());
-  const pubListBody = await pubListRes.json();
-  const pubApi = (pubListBody.items || []).find(item => item.id === model.publication) || null;
-  ctx.check("publication_present_in_api", Boolean(pubApi), model.publication, pubApi?.id ?? null);
-
-  const table = ctx.page.locator('table[aria-label="發布清單"]');
-  await table.waitFor();
-  await ctx.before();
-
-  const row = table.locator("tbody tr").filter({ hasText: model.publication }).first();
-  await row.waitFor();
-  await row.locator("details summary", { hasText: "簽署與受眾快照" }).click();
-  ctx.interact("click", "簽署與受眾快照", model.publication);
-  const rowText = await row.innerText();
-  const pubParsed = parsePublicationSnapshotBlock(rowText);
-
-  ctx.check("pub_report_version_in_dom", pubParsed.reportVersionId === model.version, model.version, pubParsed.reportVersionId);
-  ctx.check("pub_signature_in_dom", pubParsed.signatureId === model.signature, model.signature, pubParsed.signatureId);
-  ctx.check("pub_audience_snapshot_in_dom", pubParsed.audienceSnapshotId === model.audience, model.audience, pubParsed.audienceSnapshotId);
-  ctx.check("pub_snapshot_sha256_in_dom", pubParsed.snapshotSha256 === model.snapshot_sha256, model.snapshot_sha256, pubParsed.snapshotSha256);
-  ctx.check("pub_rule_version_in_dom", Boolean(pubParsed.ruleVersion), "non-empty rule_version", pubParsed.ruleVersion);
-  ctx.check("pub_recipient_count_in_dom", typeof pubParsed.recipientCount === "number" && pubParsed.recipientCount >= 1, ">= 1", pubParsed.recipientCount);
-
-  await ctx.ensureVisibleInViewport(row, "UC-08.entry publication snapshot row", "center");
-  await ctx.extra("publication");
-
-  // Follow the row action to /deliveries?publication=... as service-agent, and read original publication handoff.
+  const [audRole, audHashPath] = ctx.handoff("audience");
   const [audienceRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(pubPath, "GET")),
-    ctx.visit(...ctx.handoff("audience")),
+    ctx.visit(audRole, audHashPath),
   ]);
   ctx.check("publication_detail_200", audienceRes.status() === 200, 200, audienceRes.status());
-  const audienceBody = await audienceRes.json();
+  const pubApi = await audienceRes.json();
 
-  // Switch to delivery-operator using handoff("model") -> /deliveries?delivery=<id>.
+  await ctx.page.getByRole("heading", { name: `原發布 ${model.publication}`, exact: true }).waitFor();
+  const origArticle = ctx.page.locator('article[aria-labelledby="original-heading"]');
+  await origArticle.waitFor();
+  await ctx.ensureVisibleInViewport(origArticle, "UC-08.entry publication original card", "start");
+  await ctx.before();
+
+  const origText = await origArticle.innerText();
+  const pubParsed = parsePublicationOriginalCard(origText);
+  ctx.check("pub_state_in_dom", pubParsed.state === "published", "published", pubParsed.state);
+  ctx.check("pub_recipient_count_in_dom", pubParsed.recipientCount === 1, 1, pubParsed.recipientCount);
+  ctx.check("pub_report_version_in_dom", pubParsed.reportVersionId === model.version, model.version, pubParsed.reportVersionId);
+
+  // Explicit note: UI-17 at 7253c900 only mounts /publications/:id (CorrectionWorkspace),
+  // which does not render signature_id, audience_snapshot_id, rule_version, or snapshot_sha256 in DOM.
+  ctx.check("api_only_pub_signature_matches", pubApi.signature_id === model.signature, model.signature, pubApi.signature_id);
+  ctx.check("api_only_pub_audience_snapshot_matches", pubApi.audience_snapshot_id === model.audience, model.audience, pubApi.audience_snapshot_id);
+  ctx.check("api_only_pub_snapshot_sha256_matches", pubApi.audience?.snapshot_sha256 === model.snapshot_sha256, model.snapshot_sha256, pubApi.audience?.snapshot_sha256 ?? null);
+  ctx.check("api_only_pub_rule_version_present", Boolean(pubApi.audience?.rule_version), "non-empty rule_version", pubApi.audience?.rule_version ?? null);
+
+  // Switch to delivery-operator on /deliveries?publication=<id> and filter by member customer ID.
   const [delRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(deliveriesPath, "GET")),
-    ctx.visit(...ctx.handoff("model")),
+    ctx.visit("delivery-operator", `/deliveries?publication=${encodeURIComponent(model.publication)}`),
   ]);
   ctx.check("deliveries_get_200", delRes.status() === 200, 200, delRes.status());
   const delBody = await delRes.json();
   const delApi = (delBody.items || []).find(item => item.id === model.delivery) || null;
   ctx.check("delivery_present_in_api", Boolean(delApi), model.delivery, delApi?.id ?? null);
 
+  const memberFilter = ctx.page.getByLabel("會員 ID");
+  await memberFilter.waitFor();
+  await memberFilter.fill(model.customer);
+  ctx.interact("fill", "會員 ID", model.customer);
+
+  const summaryPanel = ctx.page.locator("section.panel").filter({ hasText: `發布 ${model.publication}` }).first();
+  await summaryPanel.waitFor();
+  const summaryText = normalizeText(await summaryPanel.innerText());
+  ctx.check("filtered_deliveries_count_one", summaryText.includes("共 1 筆"), "共 1 筆", summaryText);
+
+  const delRow = ctx.page.locator(".m09-table-scroll tbody tr").filter({ hasText: model.delivery }).first();
+  await delRow.waitFor();
+  await ctx.ensureVisibleInViewport(delRow, "UC-08.entry filtered delivery row", "center");
+  await ctx.extra("deliveries-list");
+
+  await delRow.getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
+  ctx.interact("click", "查看原始回執與對帳", model.delivery);
+
   const detailHeader = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" }).first();
   await detailHeader.waitFor();
-  ctx.interact("click", "開啟交付明細（handoff model）", model.delivery);
   const headerText = await detailHeader.innerText();
   const deliveryParsed = parseDeliveryDetailHeader(headerText);
   const matched = verifyPublicationMatchesDelivery(pubParsed, deliveryParsed, model);
 
-  ctx.check("delivery_publication_in_dom", deliveryParsed.publicationId === model.publication, model.publication, deliveryParsed.publicationId);
+  ctx.check("delivery_publication_in_dom", matched.publicationMatches, model.publication, deliveryParsed.publicationId);
   ctx.check("delivery_customer_in_dom", matched.customerMatches, model.customer, deliveryParsed.customerId);
   ctx.check("delivery_id_in_dom", matched.deliveryMatches, model.delivery, deliveryParsed.deliveryId);
   ctx.check("delivery_entitlement_in_dom", matched.entitlementMatches, model.entitlement, deliveryParsed.entitlementId);
@@ -218,17 +217,23 @@ export async function runUc08Entry(ctx) {
 
   ctx.item.original_ids = {
     publication_id: model.publication,
-    publication_version: audienceBody.version ?? pubApi?.version ?? null,
+    publication_version: pubApi.version ?? null,
     report_version_id: model.version,
-    signature_id: model.signature,
-    audience_snapshot_id: model.audience,
-    snapshot_sha256: model.snapshot_sha256,
-    rule_version: pubParsed.ruleVersion,
+    signature_id: pubApi.signature_id,
+    audience_snapshot_id: pubApi.audience_snapshot_id,
+    snapshot_sha256: pubApi.audience?.snapshot_sha256 ?? null,
+    rule_version: pubApi.audience?.rule_version ?? null,
     delivery_id: model.delivery,
     delivery_version: delApi?.version ?? null,
     customer_id: model.customer,
     entitlement_id: model.entitlement,
     entitlement_version: deliveryParsed.entitlementVersion,
+    ui_unrendered_fields_checked_via_api: [
+      "signature_id",
+      "audience_snapshot_id",
+      "audience.snapshot_sha256",
+      "audience.rule_version",
+    ],
   };
 
   await ctx.ensureVisibleInViewport(detailHeader, "UC-08.entry delivery detail header", "center");
