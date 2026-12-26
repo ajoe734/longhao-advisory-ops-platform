@@ -313,6 +313,70 @@ class FailedEvidencePolicyTests(FailedEvidenceBoard, unittest.TestCase):
             with self.subTest(bad_task=task_change):
                 self.assertIsNone(dispatch_policy.invalidated_failed_evidence_snapshot({**url_task, **task_change}))
 
+    def test_unsettled_failed_evidence_history_entry_and_dispatch_guard(self) -> None:
+        self.request()
+        base = self.task()
+        gen = base["candidate_generation"]
+        declined = {
+            **base["acceptance_review_request"],
+            "state": "declined",
+            "resolved_by": "Codex2",
+            "resolved_at": "2026-12-26T12:00:00Z",
+            "resolution": "Findings.",
+        }
+        pending = {**base["acceptance_review_request"], "state": "pending"}
+        for entry in (declined, pending):
+            with self.subTest(entry_state=entry["state"]):
+                task = {
+                    k: v for k, v in base.items() if k != "acceptance_review_request"
+                }
+                task["acceptance_review_history"] = [entry]
+                self.assertEqual(dispatch_policy.unsettled_failed_evidence_history_entry(task), entry)
+                # Defense-in-depth blocks owner dispatch across in_progress/todo/backlog
+                for status in ("in_progress", "todo", "backlog"):
+                    self.assertIsNone(
+                        resolve_dispatch_target({**task, "status": status}, {"TOOL": task}, ReadyDispatchPolicy())
+                    )
+                # Restored review still dispatches the independent reviewer
+                review_decision = resolve_dispatch_target(
+                    {**task, "status": "review"}, {"TOOL": task}, ReadyDispatchPolicy()
+                )
+                self.assertIsNotNone(review_decision)
+                self.assertEqual(review_decision.target_agent, "Codex2")
+                self.assertEqual(review_decision.reason, DispatchReason.REVIEW_READY)
+
+                # Settled entry or rotated generation unlocks dispatch
+                settled = {**task, "acceptance_review_history": [{**entry, "settled_at": "2026-12-26T13:00:00Z"}]}
+                self.assertIsNone(dispatch_policy.unsettled_failed_evidence_history_entry(settled))
+                self.assertEqual(
+                    resolve_dispatch_target(settled, {"TOOL": settled}, ReadyDispatchPolicy()).target_agent, "Codex"
+                )
+                rotated = {**task, "candidate_generation": gen + "-next"}
+                self.assertIsNone(dispatch_policy.unsettled_failed_evidence_history_entry(rotated))
+                self.assertEqual(
+                    resolve_dispatch_target(rotated, {"TOOL": rotated}, ReadyDispatchPolicy()).target_agent, "Codex"
+                )
+
+        # Latest entry on the same generation being settled prevents scanning back to an earlier unsettled one
+        mixed = {
+            k: v for k, v in base.items() if k != "acceptance_review_request"
+        }
+        mixed["acceptance_review_history"] = [
+            {**declined, "request_id": "older"},
+            {**declined, "request_id": "newer", "settled_at": "2026-12-26T14:00:00Z"},
+        ]
+        self.assertIsNone(dispatch_policy.unsettled_failed_evidence_history_entry(mixed))
+        self.assertEqual(
+            resolve_dispatch_target(mixed, {"TOOL": mixed}, ReadyDispatchPolicy()).target_agent, "Codex"
+        )
+
+        # Malformed history fails closed
+        malformed = {
+            **{k: v for k, v in base.items() if k != "acceptance_review_request"},
+            "acceptance_review_history": "bad",
+        }
+        self.assertIsNone(resolve_dispatch_target(malformed, {"TOOL": malformed}, ReadyDispatchPolicy()))
+
 
 class CandidateDispatchPolicyTest(unittest.TestCase):
     def setUp(self) -> None:

@@ -450,6 +450,26 @@ def failed_evidence_continuation_snapshot(
     return None
 
 
+def unsettled_failed_evidence_history_entry(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Return the latest unsettled failed_evidence history entry bound to the current generation."""
+    history = task.get("acceptance_review_history")
+    if not isinstance(history, list) or not history:
+        return None
+    generation = task.get("candidate_generation")
+    if not _is_trimmed_non_empty(generation):
+        return None
+    for entry in reversed(history):
+        if not isinstance(entry, Mapping):
+            continue
+        if is_failed_evidence_request(entry) and entry.get("candidate_generation") == generation:
+            if entry.get("settled_at"):
+                return None
+            if entry.get("state") in ("declined", "pending"):
+                return entry
+            return None
+    return None
+
+
 def _candidate_review_authority(task: Mapping[str, Any]) -> str | None:
     """Resolve the independent reviewer bound to the current candidate."""
     owner, reviewer = task.get("owner"), task.get("reviewer")
@@ -724,6 +744,9 @@ def resolve_dispatch_target(
     record = _task(task)
     if any(record.raw.get(k) for k in TASK_DISPATCH_HOLD_FIELDS):
         return None
+    history = record.raw.get("acceptance_review_history")
+    if history is not None and not isinstance(history, list):
+        return None
     request = record.raw.get("acceptance_review_request")
     if record.status == "acceptance" or is_failed_evidence_request(request):
         if isinstance(request, Mapping) and request.get("state") == "pending":
@@ -750,6 +773,9 @@ def resolve_dispatch_target(
         if record.raw.get("external_gate"):
             return None
         return DispatchDecision(record.id, record.owner, DispatchReason.ACCEPTANCE_READY)
+    if record.status in policy.in_progress_statuses or record.status in policy.owned_statuses:
+        if unsettled_failed_evidence_history_entry(record.raw) is not None:
+            return None
     if record.status in policy.in_progress_statuses and record.owner:
         return DispatchDecision(record.id, record.owner, DispatchReason.OWNED_IN_PROGRESS)
     if record.status in policy.owned_statuses and record.owner:

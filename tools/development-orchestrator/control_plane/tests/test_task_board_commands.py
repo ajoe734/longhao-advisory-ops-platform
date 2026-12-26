@@ -1008,6 +1008,87 @@ class PendingFailedEvidenceDriftCommandTests(FailedEvidenceBoard, unittest.TestC
         self.assertEqual(self.task()["acceptance_review_request"]["ci_run_url"], url9)
         self.assertEqual(self.decision().target_agent, "Codex2")
 
+    def test_pending_review_restoration_then_failure_or_head_change_blocks_author_dispatch(self):
+        initial = self.board()
+        for label, second_env, expected_reason in (
+            ("failure", {**self.ci, "CANDIDATE_CI_STATUS": "failure"}, "ci_observation_changed"),
+            ("head_change", {**self.ci, "CANDIDATE_HEAD_SHA": self.product}, "candidate_head_changed"),
+        ):
+            with self.subTest(case=label):
+                self.path.write_text(json.dumps(initial))
+                old_gen = self.task()["candidate_generation"]
+                self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "running"})
+                self.assertEqual(self.task()["status"], "review")
+                self.assertNotIn("acceptance_review_request", self.task())
+                self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+
+                self.call("reconcile-candidate", actor="Supervisor", **second_env)
+                task = self.task()
+                self.assertEqual(task["status"], "in_progress")
+                self.assertEqual(task["acceptance_review_request"]["state"], "invalidated")
+                self.assertEqual(task["acceptance_review_request"]["previous_state"], "pending")
+                self.assertEqual(task["acceptance_review_request"]["invalidated_reason"], expected_reason)
+                self.assertEqual(task["acceptance_review_request"]["observation_seq"], 2)
+                self.assertEqual(len(task["acceptance_review_history"]), 1)
+                self.assertIsNone(self.decision())
+
+                inv_snap = invalidated_failed_evidence_snapshot(task)
+                self.assertIsNotNone(inv_snap)
+                self.call(
+                    "reassign", "Codex", "Codex2", f"Continue after pending restore -> {label}", actor="Supervisor",
+                    TASK_EXPECTED_OWNER="Codex", TASK_EXPECTED_REVIEWER="Codex2",
+                    TASK_HANDOFF_FROM="Codex2", TASK_HANDOFF_TO="Codex",
+                    ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(inv_snap),
+                )
+                self.assertNotEqual(self.task()["candidate_generation"], old_gen)
+                self.assertEqual(len(self.task()["acceptance_review_history"]), 1)
+                self.assertEqual(self.decision().target_agent, "Codex")
+
+    def test_request_acceptance_review_rejects_declined_history_even_when_request_is_absent(self):
+        self.call(
+            "decline-acceptance-review",
+            self.task()["acceptance_review_request"]["request_id"],
+            "Declined findings",
+            actor="Codex2",
+            ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot),
+            ORCH_RUN_ID="ev-1",
+            ORCH_DISPATCH_ROLE="reviewer",
+            ORCH_DISPATCH_AGENT="Codex2",
+            ORCH_DISPATCH_TASK_ID="TOOL",
+            ORCH_DISPATCH_CANDIDATE_SHA=self.sha,
+            ORCH_DISPATCH_CANDIDATE_GENERATION=(
+                "failed_evidence:" + json.dumps([self.task()["candidate_generation"],
+                                                  self.task()["acceptance_review_request"]["request_id"]])
+            ),
+        )
+        board = self.board()
+        declined = board["tasks"][0].pop("acceptance_review_request")
+        board["tasks"][0]["acceptance_review_history"] = [declined]
+        self.path.write_text(json.dumps(board))
+        self.request(actor="Supervisor", reject=True)
+
+    def test_reassign_rejects_reviewer_rotation_during_restored_review_with_unsettled_history(self):
+        self.call(
+            "decline-acceptance-review",
+            self.task()["acceptance_review_request"]["request_id"],
+            "Declined findings",
+            actor="Codex2",
+            ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot),
+            ORCH_RUN_ID="ev-1",
+            ORCH_DISPATCH_ROLE="reviewer",
+            ORCH_DISPATCH_AGENT="Codex2",
+            ORCH_DISPATCH_TASK_ID="TOOL",
+            ORCH_DISPATCH_CANDIDATE_SHA=self.sha,
+            ORCH_DISPATCH_CANDIDATE_GENERATION=(
+                "failed_evidence:" + json.dumps([self.task()["candidate_generation"],
+                                                  self.task()["acceptance_review_request"]["request_id"]])
+            ),
+        )
+        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.assertEqual(self.task()["status"], "review")
+        self.assertNotIn("acceptance_review_request", self.task())
+        self.call("reassign", "Codex", "Claude", "Rotate reviewer", actor="Supervisor", reject=True)
+
 
 class AssignSeatRotationCommandTests(DispatchEnvironmentIsolation, unittest.TestCase):
     """Verify assign rejects unauthorized seat/metadata writes without dispatch env."""
