@@ -5687,6 +5687,54 @@
       "policy_status": "TBD"
     }
   },
+  "revise_audit_plan": {
+    "module": "M14",
+    "request": {
+      "kind": "annual",
+      "title": "synthetic_title",
+      "objective": "synthetic_objective",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "scopes": [
+        {
+          "aggregate_type": "invoice",
+          "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c"
+        }
+      ],
+      "reviewer_id": "971b8651-7f00-5d50-8258-8c145a53d9e5"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "kind": "annual",
+      "title": "synthetic_title",
+      "objective": "synthetic_objective",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "scopes": [
+        {
+          "aggregate_type": "invoice",
+          "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c"
+        }
+      ],
+      "reviewer_id": "971b8651-7f00-5d50-8258-8c145a53d9e5",
+      "state": "draft",
+      "lead_id": "6344b61a-20fd-5fe4-9b9a-1c21d37c2b3a",
+      "scope_sha256": "42fc0156b4b68002039b59d5904164f3b9fbd5039344107df51cf0d1b81b649a",
+      "approval": null,
+      "samples": [],
+      "workpapers": [],
+      "findings": [],
+      "evidence_pack": null,
+      "report": null,
+      "policy_status": "TBD"
+    }
+  },
   "approve_audit_plan": {
     "module": "M14",
     "request": {
@@ -5722,6 +5770,156 @@
       "evidence_pack": null,
       "report": null,
       "policy_status": "TBD"
+    }
+  },
+  "amend_audit_plan": {
+    "module": "M14",
+    "request": {
+      "resource_impact": "synthetic_resource_impact"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "kind": "annual",
+      "title": "synthetic_title",
+      "objective": "synthetic_objective",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "scopes": [
+        {
+          "aggregate_type": "invoice",
+          "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c"
+        }
+      ],
+      "reviewer_id": "971b8651-7f00-5d50-8258-8c145a53d9e5",
+      "state": "draft",
+      "lead_id": "6344b61a-20fd-5fe4-9b9a-1c21d37c2b3a",
+      "scope_sha256": "42fc0156b4b68002039b59d5904164f3b9fbd5039344107df51cf0d1b81b649a",
+      "approval": null,
+      "samples": [],
+      "workpapers": [],
+      "findings": [],
+      "evidence_pack": null,
+      "report": null,
+      "policy_status": "TBD"
+    }
+  },
+  "get_audit_plan_population": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
+      "version": 1,
+      "state": "draft",
+      "policy_status": "TBD",
+      "population": null,
+      "sample_lock": null,
+      "population_gaps": []
+    }
+  },
+  "record_audit_population_gap": {
+    "module": "M14",
+    "request": {
+      "note": "synthetic_note"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "kind": "annual",
+      "title": "synthetic_title",
+      "objective": "synthetic_objective",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "scopes": [
+        {
+          "aggregate_type": "invoice",
+          "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c"
+        }
+      ],
+      "reviewer_id": "971b8651-7f00-5d50-8258-8c145a53d9e5",
+      "state": "draft",
+      "lead_id": "6344b61a-20fd-5fe4-9b9a-1c21d37c2b3a",
+      "scope_sha256": "42fc0156b4b68002039b59d5904164f3b9fbd5039344107df51cf0d1b81b649a",
+      "approval": null,
+      "samples": [],
+      "workpapers": [],
+      "findings": [],
+      "evidence_pack": null,
+      "report": null,
+      "policy_status": "TBD"
+    }
+  },
+  "request_audit_access": {
+    "module": "M14",
+    "request": {
+      "purpose": "internal_audit",
+      "scope": "restricted_aml",
+      "reason": "synthetic_reason"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "kind": "annual",
+      "title": "synthetic_title",
+      "objective": "synthetic_objective",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "scopes": [
+        {
+          "aggregate_type": "invoice",
+          "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c"
+        }
+      ],
+      "reviewer_id": "971b8651-7f00-5d50-8258-8c145a53d9e5",
+      "state": "draft",
+      "lead_id": "6344b61a-20fd-5fe4-9b9a-1c21d37c2b3a",
+      "scope_sha256": "42fc0156b4b68002039b59d5904164f3b9fbd5039344107df51cf0d1b81b649a",
+      "approval": null,
+      "samples": [],
+      "workpapers": [],
+      "findings": [],
+      "evidence_pack": null,
+      "report": null,
+      "policy_status": "TBD"
+    }
+  },
+  "list_audit_access_requests": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
+      "version": 1,
+      "access_requests": []
+    }
+  },
+  "decide_audit_access": {
+    "module": "M14",
+    "request": {
+      "decision": "approve",
+      "note": "synthetic_note"
+    },
+    "response_status": 200,
+    "response": {
+      "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
+      "version": 1,
+      "access_requests": []
     }
   },
   "list_audit_plan_source_events": {
@@ -5836,9 +6034,7 @@
       "title": "synthetic_title",
       "procedure": "synthetic_procedure",
       "conclusion": "synthetic_conclusion",
-      "sample_ids": [
-        "13eb4dc6-2742-512a-9af8-0273811df080"
-      ]
+      "sample_ids": []
     },
     "response_status": 201,
     "response": {
@@ -5872,7 +6068,78 @@
       "policy_status": "TBD"
     }
   },
+  "list_audit_workpaper_responses": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
+      "version": 1,
+      "workpaper_id": "d883ff46-49a4-5d4e-8176-74696da74921",
+      "plan_state": "draft",
+      "responses": []
+    }
+  },
+  "respond_audit_workpaper": {
+    "module": "M14",
+    "request": {
+      "explanation": "synthetic_explanation"
+    },
+    "response_status": 201,
+    "response": {
+      "workpaper_responses": {
+        "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
+        "version": 1,
+        "workpaper_id": "d883ff46-49a4-5d4e-8176-74696da74921",
+        "plan_state": "draft",
+        "responses": []
+      }
+    }
+  },
   "create_audit_finding": {
+    "module": "M14",
+    "request": {
+      "title": "synthetic_title",
+      "description": "synthetic_description",
+      "severity": "low",
+      "due_on": "2026-11-22",
+      "workpaper_id": "d883ff46-49a4-5d4e-8176-74696da74921",
+      "responsible_unit": "finance",
+      "owner_id": "fff95a62-0757-5c23-b0c2-8f7448282439"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "kind": "annual",
+      "title": "synthetic_title",
+      "objective": "synthetic_objective",
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22",
+      "scopes": [
+        {
+          "aggregate_type": "invoice",
+          "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c"
+        }
+      ],
+      "reviewer_id": "971b8651-7f00-5d50-8258-8c145a53d9e5",
+      "state": "draft",
+      "lead_id": "6344b61a-20fd-5fe4-9b9a-1c21d37c2b3a",
+      "scope_sha256": "42fc0156b4b68002039b59d5904164f3b9fbd5039344107df51cf0d1b81b649a",
+      "approval": null,
+      "samples": [],
+      "workpapers": [],
+      "findings": [],
+      "evidence_pack": null,
+      "report": null,
+      "policy_status": "TBD"
+    }
+  },
+  "create_audit_recurrence_finding": {
     "module": "M14",
     "request": {
       "title": "synthetic_title",
@@ -5976,6 +6243,72 @@
       "evidence_pack": null,
       "report": null,
       "policy_status": "TBD"
+    }
+  },
+  "list_audit_finding_extensions": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
+      "version": 1,
+      "finding_id": "731404ba-6000-56e9-9281-a239fa15e1b6",
+      "state": "open",
+      "due_on": "2026-11-22",
+      "effective_due_on": "2026-11-22",
+      "original_overdue": false,
+      "effective_overdue": false,
+      "pending_id": null,
+      "extensions": [],
+      "policy_status": "TBD"
+    }
+  },
+  "request_audit_finding_extension": {
+    "module": "M14",
+    "request": {
+      "reason": "synthetic_reason",
+      "interim_controls": "synthetic_interim_controls",
+      "residual_risk": "synthetic_residual_risk",
+      "requested_due_on": "2026-11-22"
+    },
+    "response_status": 201,
+    "response": {
+      "extension": {
+        "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
+        "version": 1,
+        "finding_id": "731404ba-6000-56e9-9281-a239fa15e1b6",
+        "state": "open",
+        "due_on": "2026-11-22",
+        "effective_due_on": "2026-11-22",
+        "original_overdue": false,
+        "effective_overdue": false,
+        "pending_id": null,
+        "extensions": [],
+        "policy_status": "TBD"
+      }
+    }
+  },
+  "decide_audit_finding_extension": {
+    "module": "M14",
+    "request": {
+      "decision": "approve",
+      "note": "synthetic_note"
+    },
+    "response_status": 200,
+    "response": {
+      "extension": {
+        "plan_id": "429fb481-99af-5c49-b8f3-bc38b47ad93b",
+        "version": 1,
+        "finding_id": "731404ba-6000-56e9-9281-a239fa15e1b6",
+        "state": "open",
+        "due_on": "2026-11-22",
+        "effective_due_on": "2026-11-22",
+        "original_overdue": false,
+        "effective_overdue": false,
+        "pending_id": null,
+        "extensions": [],
+        "policy_status": "TBD"
+      }
     }
   },
   "issue_audit_report": {
