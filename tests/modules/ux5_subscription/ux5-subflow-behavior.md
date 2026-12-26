@@ -1335,3 +1335,72 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=sh
 - [完整模組](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51963546532/job/160662042984) 於同一測試合併執行 `python scripts/run_module_tests.py qa` 退出 1。M02 47 passed、QA 457 passed、P 87 passed 與 §8.4.4 三項 failed。另有 MATCH C-N01、歸屬 C-E03 與 F-E01、SERVICE D-E03 的四項通知失敗。診斷 F-E04 另跑，詳見 §11.19。
 
 本輪提交的實際 head、CI checkout、失敗及原件連結記在 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607)。兩項驗收仍待獨立審查及合併後執行。
+
+### 11.21 S04.1 跨期恢復、未執行證據與稽核回滾
+
+接續 [PR #607](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/607) 的 `e2f451c0a8135305f9ef6c9a38968f0b8e888e44`。該版 [run 51970316225](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51970316225) 五個工作成功、一個失敗。head 的 UAT 1185 passed，Node／Chrome 3564 passed、0 skipped，含兩個尺寸的繁中鍵盤操作，[原件](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51970316225/artifacts/17921711951)。測試合併 `ace84c7243ca4576d356ca9ae6e30f74a03766da` 的 PG16 共 56 檔 1524 passed，未含申辦診斷。[完整模組](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51970316225/job/160683474136) 退出 1，申辦 90 passed、M02 54 passed、QA 462 passed。§11.18 雙服務三項已清除，§10.11 的四項通知及 MATCH G16 的 XPASS(strict) 留待整合。本輪沒有改動這些其他工作線的測試與標記。
+
+**重現舊頁跨期**。在 `e2f451c0` 執行下列原畫面送出的請求。以正式 HTTP 建立兩期、付款、進入新期。新一期已有獨立的未執行證據，操作人仍看首期。結果 `response 202 retried_new_period True evidence_intact False`，退出 1。合成來源按各期分開查詢，錯在畫面未表明使用者所見的期別。
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 - <<'PY'
+import contextlib, pytest
+from datetime import timedelta
+import tests.modules.ux5_subscription.test_ux5_subflow_behavior as t
+with pytest.MonkeyPatch.context() as m, contextlib.contextmanager(t.harness.__wrapped__)(m) as h:
+    customer, app, contract, body = t._monthly_renewal(h, mode="unknown")
+    path = f"{t.SUB_APPS}/{app}"
+    before = h.call("contract-operator", "GET", path).body
+    h.call("contract-operator", "POST", f"/contracts/{contract}/amendments", body, etag='"2"')
+    period = next(row for row in h.m02_state().contract_services.values() if row.contract_id == contract and row.predecessor_service_id)
+    h.pay_contract(customer, app, contract, total="1200.00", service_ids=(period.id,))
+    t._advance_clock(m, h, period.starts_at + timedelta(seconds=1))
+    h.world.tick()
+    current = h.call("contract-operator", "GET", path).body
+    assert current["legendflow"]["event_ref"] != before["legendflow"]["event_ref"]
+    scope = (h.world.tenant_id, app, tuple(current["entitlement"]["active_ids"]))
+    provider = h.service("M02", "legendflow_subscriptions")
+    provider.not_executed[scope] = "not-executed-new"
+    provider.mode = "acknowledged"
+    response = h.call("contract-operator", "POST", path + "/activation-sync/retry",
+                      {"reason_code":"provider_confirmed_not_executed"}, expect=(409, 202))
+    print("response", response.status, "retried_new_period", response.body.get("legendflow",{}).get("event_ref") == current["legendflow"]["event_ref"], "evidence_intact", scope in provider.not_executed)
+    assert response.status == 409 and scope in provider.not_executed
+PY
+```
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與退出碼 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| UC-04-C 步驟 2、4，舊頁恢復新期 | `apps/admin/src/features/subscriptions/ProgressPanel.tsx` 的 `LoadedProgress` 回送進度的 `legendflow.event_ref`。缺值僅可重查。`apps/api/src/modules/subscriptions/http.py` 的 `ActivationRetry` 接收，`service.py` 的 `retry_activation` 在鎖內核對申辦與排序後當期權益。 | 上述舊 UI 送出 202。加上識別後舊 API 回 422。修正後回 409 `activation_event_changed`，保留新期證據。重看新期再送一次 202，原鍵重播不重送，換事件沿用已消耗鍵回 409，會員無權操作。 | A、B 在 `2cf4cc292f1af0ef142af568e96ca04c700c1109` 退出 1，API 1 failed、DOM 2 failed。在 `37c0900f7d1c15cd4c99928a9e7ac68474274adc` 分別 1、2 passed，退出 0。 | 給 API steward 的相容增補見 `api/build_contracts.py` 與所產生的 `api/openapi.yaml`。舊呼叫端省略識別仍依執行當下的權益處理，無法還原操作者曾看哪一期。S04.1 一律帶入。 |
+| UC-04-C-E01 原事件未取得有效未執行證據 | 依儲存提案 `contract.subscription_activation_retry.not_executed_ref` 上限 256 與同申辦唯一條件，`retry_activation` 拒絕非字串、空白、不可列印字元、首尾空白、過長與重複證據。 | 257 字舊版會送出並回 202 → 新版 409。256 字可送出一次。重用、附空白都不重送，核對 provider.submit 實際次數及稽核。 | C 在 `3ca2bdbda5e2a86cc4c5ee7d3381f65e02f612f2` 退出 1，三項皆失敗。於 `b3a90074d287df2402462dc28366f5a14c121c00` 3 passed，退出 0。 | 合成 LegendFlow。正式來源引用格式、重查間隔與升級時限待核定。 |
+| UC-04-C 步驟 3、4，稽核提交失敗 | 同檔 `_audit_retry` 先於消耗證據、重送、`_record_confirmation` 及 M03 訂閱投影。C 用 M02 真正的 `InMemoryRepository.atomic`，在寫入稽核後、提交工作副本前注入 I/O 失敗。 | 舊版已改動排程或記為 acknowledged。新版原排程、證據、M03 與稽核保持原狀，恢復後同鍵可執行並重播，僅一筆成功稽核。 | 同 C，分別測重送和查回已完成。 | 驗證程序內回滾。跨程序中斷、PG 持久化及真實外送仍未驗，§11.13 的首次未答排程限制保留。 |
+
+B 第一次因 Node 展開整個 DOM 物件耗用大量記憶體，已停止該子程序。改為只比較有無按鈕後重跑舊產品，取得表內兩項完整失敗。A 後續另覆蓋明傳 null、空字串及超長識別的 422。沿用原 `reason_code`、角色與路由，事件、原 fixtures、RBAC、正式 migration 無異動。
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+# A
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py -k activation_retry_is_bound
+# B
+node --test --test-reporter=spec --test-name-pattern='recovery is offered|missing original activation' apps/admin/tests/subscription-change.test.mjs
+# C
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py -k 'non_execution_reference or audit_commit_fails'
+```
+
+### 11.22 UC-04-A-E01、B-E01 原簽署待查與退回重簽
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、版本與退出碼 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 客戶補簽失敗仍顯示已核驗 | `Subscriptions.progress` 區分 M01 留存的退回簽署與 M02 本次重簽結果。 | 回呼 failed 時仍見前一份 ID、日期與 verified → 會員和營運均見 failed，不帶舊簽署 ID 或時間，原件保留，拒絕承接。原案補簽成功後可承接。 | D 於 `2f790f4eee73515f572a9aac50631b15e39acee5` 退出 1，2 failed。於 `a0af9c52956103360218404c552f038fff92e2e3` 退出 0，2 passed。 | 使用正式 webhook 路徑與合成簽署來源。 |
+| 來源已確認未簽仍顯示未知 | `apps/api/src/modules/contracts_entitlements/service.py` 的 `get_customer_signature` 以 `SignatureProviderPort.lookup` 結果區分 failed、expired 與待查。 | 未答、只稱 signed 仍須等核驗。失敗或已逾期可重新簽署。三角色查詢均未建立或修改 session，建立命令會再查原件。 | 同 D。 | 沒有連線外部簽署系統。核定簽署方式仍待公司確認。 |
+| 首次、退回畫面在簽署待查時仍提供重簽 | `ProgressPanel.tsx` 的 `matchesSignature`、`LoadedProgress` 讓本人與具查詢權員工核對原案、事件與查詢時點。 | 舊版兩種會員狀態仍可按簽署。新版拒絕他案讀回，待查與仍處理中不提供第二次送出，查明逾期後才恢復。另測建立回覆遺失。 | E 在 `2f790f4e` 退出 1，3 passed、2 failed。F 在 `2adb5b7a040eaff220c9610bebf80c61dc0de3e9` 退出 0，6 passed。 | JSDOM 掛載正式畫面，以合成 HTTP 回覆核對送出內容。原 session 是否結束仍由伺服器判斷。 |
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src
+# D
+python3 -m pytest -q --tb=short qa/test_ux_v5_subscriptions.py -k 'failed_replacement_signature or signature_lookup_reports'
+# E
+node --test --test-reporter=spec --test-name-pattern='unknown customer signature|unknown signature is looked up|signs the unchanged|chooses other terms' apps/admin/tests/subscription-change.test.mjs
+# F
+node --test --test-reporter=spec --test-name-pattern='customer signature|unknown signature is looked up|signs the unchanged|chooses other terms' apps/admin/tests/subscription-change.test.mjs
+```
