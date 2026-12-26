@@ -669,3 +669,36 @@ node --test --test-reporter=tap apps/admin/tests/catalog-layout.test.mjs | Tee-O
 if ($LASTEXITCODE -ne 0) { throw "Catalog screen test failed" }
 Get-ChildItem -File $target | Get-FileHash -Algorithm SHA256
 ```
+
+### 追加反例與本輪回歸結果
+
+A-4／C-4 再檢查首次上架前的暫停。以 v2 待審案暫停、遲到的 v1 因 `source_version_stale` 隔離，再修訂 v2 的說明。原本 `_select_paused_holder` 可找出未曾核定的暫停案，核定檢查卻只找已核定版本。恢復查詢已回 `latest_source_quarantined`，核定仍回 200。現在兩者使用 `listing.paused_holder`，核定回 409 `catalog_snapshot_quarantined`，整個儲存庫不變。v3 沿用 v2 文案仍能進入產品核對，舊稿改回 409 `catalog_source_changed`，核定 v3 成功。
+
+將 SF 同一測試放入 `9b92c87a3b001755fc9f9f1dcf9edb3a1bc28a87` 的乾淨副本，1 敗、32 未選、退出 1。
+`463525d43830401b0a27d9c6a309780d5e29d456` 為下表「修正版」，1 過、32 未選、退出 0。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+old=$(mktemp -d)
+git archive 9b92c87a3b001755fc9f9f1dcf9edb3a1bc28a87 | tar -x -C "$old"
+git archive 463525d43830401b0a27d9c6a309780d5e29d456 tests/modules/catalog/test_ux5_catalog_subflow_behavior.py | tar -x -C "$old"
+(cd "$old" && python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/catalog/test_ux5_catalog_subflow_behavior.py -k prelisting_pause)
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/catalog/test_ux5_catalog_subflow_behavior.py -k prelisting_pause
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider tests/modules/catalog/test_ux5_catalog_subflow_behavior.py tests/modules/catalog/test_ux5_resume_{readiness,command}.py -k 'not postgres'
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v5_catalog.py tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres'
+```
+
+下表各批次有重複案例，不相加。其餘全組的命令見前節 [#620 組裝與共用契約複驗](#pr620-recheck)，結果在本輪重新取得。通過各列均退出 0，失敗 0、跳過 0。排除的 PostgreSQL 與代管測試留給本候選 CI。
+
+| 執行時的檔案版本 | 本輪檢查 | 結果 |
+| --- | --- | --- |
+| `24c8831e367cf00946455adcfd12f1a3803d57b1`，追加首次上架前反例之前 | QA4、QA5、`qa/test_synthetic_world.py` 與目錄非 PG 全組 | 378 過、3 未選 |
+| `f229cc8834dc908847a9aa4f204ba410e8e2ed67` 的後端 | QA4 法遵、復原、QA5 OPS 和治理回歸 | 99 過、8 未選 |
+| 修正版 | 離線收據 `tests/e2e/ux5_uat/{test_catalog,test_runner}.py` | 111 過 |
+| `7596e113f3e5ae294fcabd0875651a994531f235` 所含前端 | `npm run build --prefix apps/admin` | 成功，Vite 提示部分檔案大於 500 kB |
+| `58322f2102113be0588e4191a2d17f2777ef1cdc` 所含前端和測試 | `catalog-subflows.test.mjs` 及模組 `ux5-*.test.mjs` | 130 過 |
+| 修正版 | 上述 SF 與恢復二檔，另跑 QA5 與目錄非 PG 全組、D 和 E | 148 過、3 未選。全組 354 過、3 未選。D 的 DOM 4 過。E 的記憶體斷言通過 |
+| 修正版 | `scripts/{validate_contracts,check_contract_generator_parity,validate_docs,validate_sql}.py`、`git diff --check` | 14 模組、295 操作、555 schema、74 事件，正向 537、負向 553。產物一致，文件通過，SQL 14 檔 2819 敘述 |
+
+pytest 有 Starlette TestClient 的 httpx 棄用提示，法遵組另提示具建構式的測試輔助類別 `TestAuthenticator` 不參與收集。
+`node --check apps/admin/tests/catalog-layout.test.mjs` 只驗語法。Chrome 與 Windows 的畫面實測、螢幕尺寸和原件仍須依前節流程另取。
