@@ -761,9 +761,9 @@ class Subscriptions:
                     if not previous:
                         continue  # Without an answer, a first submission could repeat an earlier one.
                     receipt, checked_at = None, previous["last_checked_at"]
-                # The first lookup can span expiry, termination or a change of period.
-                # Re-read the live rights before reserving or sending this command.
-                if not previous and self._active_ids(record, *self._contract_status(record)) != active:
+                # Both initial and recovery lookups can cross a period boundary.
+                # A late receipt must not mark an expired selection as subscribed.
+                if self._active_ids(record, *self._contract_status(record)) != active:
                     continue
                 now = utc_now()
                 backfilled_at = now
@@ -792,6 +792,9 @@ class Subscriptions:
 
     def _confirm(self, record: Selection, receipt: dict | None, active: tuple[str, ...], portfolios: tuple[str, ...], backfilled_at) -> bool:
         if not self._matches_receipt(record, receipt, active, portfolios):
+            return False
+        # A provider may also return the receipt directly from a slow submission.
+        if backfilled_at is None and self._active_ids(record, *self._contract_status(record)) != active:
             return False
         key = (record.tenant_id, record.application_id)
         sync = self.activations[(*key, active)]
@@ -826,20 +829,20 @@ class Subscriptions:
                 raise PlatformError(409, "activation_not_submitted", "本期尚未送出開通，沒有可恢復的原事件。")
             if sync["state"] == "acknowledged":
                 raise PlatformError(409, "activation_already_confirmed", "網站已確認開通，不需要重送。")
-            now = utc_now()
             try:
                 receipt = self.legendflow.lookup(*scope)
                 evidence = None if receipt else self.legendflow.not_executed_ref(*scope)
             except Exception as error:
                 raise PlatformError(503, "activation_source_unavailable", "原開通事件暫時無法查詢，尚未重送。", retryable=True) from error
+            # Revalidate after the provider call, before either backfill or resend.
+            contract, entitlements = self._contract_status(record)
+            if self._active_ids(record, contract, entitlements) != active:
+                raise PlatformError(409, "activation_not_recoverable", "查詢期間權益已變更，請重新載入本期開通結果。")
+            now = utc_now()
             sync["last_checked_at"] = now
             if receipt is None:
                 if not evidence or not evidence.strip() or (tenant, application_id, evidence) in self.consumed_non_execution:
                     raise PlatformError(409, "activation_result_unknown", "來源尚未確認原開通未執行，請等待查明後再恢復。")
-                # The lookup can cross a period boundary or a termination. Never resend a stale command.
-                contract, entitlements = self._contract_status(record)
-                if self._active_ids(record, contract, entitlements) != active:
-                    raise PlatformError(409, "activation_not_recoverable", "查詢期間權益已變更，請重新載入本期開通結果。")
                 self.consumed_non_execution.add((tenant, application_id, evidence))
                 sync.update(retried_at=now, not_executed_ref=evidence, next_check_at=now + RECHECK_INTERVAL)
                 self._audit_retry(context, contract, correlation, "resent", reason)
