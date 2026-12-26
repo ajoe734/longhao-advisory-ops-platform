@@ -65,9 +65,13 @@ def _deadlines(finding: dict, on: str) -> dict:
     approved = [row["requested_due_on"] for row in finding.get("extensions", ())
                 if row["decision"] and row["decision"]["decision"] == "approve"]
     current = approved[-1] if approved else finding["due_on"]
+    ever_overdue = any(
+        row.get("original_overdue") or (row.get("decision") and row["decision"].get("original_overdue"))
+        for row in finding.get("extensions", ())
+    )
     return {
         "due_on": finding["due_on"], "effective_due_on": current,
-        "original_overdue": on > finding["due_on"], "effective_overdue": on > current,
+        "original_overdue": ever_overdue or on > finding["due_on"], "effective_overdue": on > current,
     }
 
 
@@ -109,6 +113,17 @@ def decide(finding: dict, body: dict, *, actor_id: str) -> None:
         "decision": body["decision"], "note": body["note"], "actor_id": actor_id, "at": wire_time(now),
         "request_sha256": row["sha256"], **_deadlines(finding, today),
     }
+
+
+def summary(finding: dict) -> dict:
+    """Return deadline, overdue and extension facts without mutating the finding."""
+    closed = finding["state"] == "closed"
+    at = datetime.fromisoformat(finding["reviews"][-1]["at"]) if closed else utc_now()
+    rows = finding.get("extensions", [])
+    result = {**_deadlines(finding, at.date().isoformat())}
+    if rows:
+        result["extensions"] = rows
+    return result
 
 
 def view(plan: dict, finding: dict) -> dict:
