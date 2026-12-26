@@ -1,7 +1,7 @@
-// S20.1 in run.py's exported product and synthetic world. Only the upstream
+// UC-20 in run.py's exported product and synthetic world. Only the upstream
 // provider's supplemental rows are switched here. Every command goes through the UI.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { release } from "node:os";
@@ -14,6 +14,8 @@ const timeout = 15000;
 const api = "/api/v1/audit/plans";
 const lead = "internal-auditor";
 const reviewer = "audit-reviewer";
+const supervisor = "compliance-supervisor";
+const owner = "audit-finance-owner";
 const gap = "母體筆數不足以按規則抽樣。請核對來源範圍與抽樣數量。確認後請按「重新載入」核對計畫。";
 const button = (root, name) => root.getByRole("button", { name, exact: true });
 const form = (page, name) => page.locator("form").filter({ has: button(page, name) });
@@ -37,9 +39,11 @@ async function ready(binding) {
     assert.equal(status.loaded_modules, 14);
     const { tenant_id, items } = await read("/internal/platform/dev-identities");
     assert.equal(tenant_id, binding.tenant_id);
-    return Object.fromEntries([lead, reviewer].map(key => {
+    return Object.fromEntries([lead, reviewer, supervisor, owner].map(key => {
       const actor = items.find(item => item.key === key);
-      assert.ok(actor.roles.includes("internal_auditor") && actor.actor_type === "human");
+      const role = key === supervisor ? "compliance_supervisor" :
+        key === owner ? "control_remediation_owner" : "internal_auditor";
+      assert.ok(actor.roles.includes(role) && actor.actor_type === "human");
       return [key, actor];
     }));
   }
@@ -54,7 +58,9 @@ async function screenshot(page, check, state) {
 
 // A response event only means headers arrived. An earlier GET may reach that
 // point during the click, or be aborted while its body is still in flight.
-export async function observe(page, url, method, trigger, { check = {}, autoRead } = {}) {
+/** @param {{check?: {http?: number}, autoRead?: string}} [options] */
+export async function observe(page, url, method, trigger, options = {}) {
+  const { check = {}, autoRead } = options;
   const received = Promise.withResolvers();
   const automatic = Promise.withResolvers();
   const failure = Promise.withResolvers();
@@ -63,13 +69,13 @@ export async function observe(page, url, method, trigger, { check = {}, autoRead
     if (!request && req.url() === url && req.method() === method) request = req;
     // savedPlan starts a read of its own. See its start before arming reload,
     // without waiting for its body or consuming it as the manual read.
-    if (response && req.url() === autoRead && req.method() === "GET") automatic.resolve();
+    if (response && req.url() === autoRead && req.method() === "GET") automatic.resolve(undefined);
   }
   function receive(res) {
     if (!request || res.request() !== request) return;
     response = res;
     check.http = res.status();
-    received.resolve();
+    received.resolve(undefined);
   }
   function failed(req) {
     if (req === request) failure.reject(new Error("Audit request failed"));
@@ -103,10 +109,13 @@ export function verifyReload(locked, read) {
   assert.deepEqual(read.body.evidence_pack.sample_ids, read.body.samples.map(s => s.id));
 }
 
-async function audit(page, trace, check, actors) {
+async function audit(page, trace, check, actors, followUp = false) {
   const { width, steps } = check;
   const scope = JSON.parse(readFileSync("audit-scope.json", "utf8"));
-  const title = `合成抽樣 ${trace.binding.run_id} ${width}`;
+  // Use a separate missing-original case. The S20.1 receipt requires all three
+  // sampled plans to remain locked at version 6 with exactly five proofs each.
+  if (followUp) scope.scopes[0].aggregate_id = randomUUID();
+  const title = `${followUp ? "合成缺件" : "合成抽樣"} ${trace.binding.run_id} ${width}`;
   const identity = page.locator(".identity select");
   const workspace = page.locator(".audit-workspace");
   const sampleButton = "選樣並保存取證工時";
@@ -119,11 +128,12 @@ async function audit(page, trace, check, actors) {
     if (key !== actor) await identity.selectOption(key);
     actor = await identity.inputValue();
     assert.equal(actor, key);
+    if (key === supervisor) await page.getByRole("link", { name: "內部稽核", exact: true }).click();
     const plans = button(page, "稽核計畫與改善");
     if (await plans.getAttribute("aria-pressed") !== "true") await plans.click();
     await workspace.getByRole("heading", { name: "年度／專案稽核", exact: true }).waitFor();
     assert.equal(page.url(), origin + trace.entry);
-    if (planId) await workspace.getByRole("button", { name: title }).click();
+    if (planId && [lead, reviewer].includes(key)) await workspace.getByRole("button", { name: title }).click();
   }
 
   // Observe the actual request/response pair without retaining any headers or credentials.
@@ -143,16 +153,22 @@ async function audit(page, trace, check, actors) {
       assert.ok(headers["idempotency-key"]);
       assert.equal(headers["if-match"], expectedVersion ? `"${expectedVersion}"` : undefined);
       if (status !== 409) {
-        assert.equal(body.version, expectedVersion + 1);
-        assert.equal(body.tenant_id, trace.binding.tenant_id);
-        if (planId) assert.equal(body.id, planId);
+        const saved = body.workpaper_responses ?? body.finding ?? body;
+        assert.equal(saved.version, expectedVersion + 1);
+        if (saved.plan_id) {
+          assert.equal(saved.plan_id, planId);
+        } else {
+          assert.equal(body.tenant_id, trace.binding.tenant_id);
+          if (planId) assert.equal(body.id, planId);
+        }
       }
     }
     const step = { action, actor, status: response.status() };
     if (expectedVersion !== undefined) step.expected_version = expectedVersion;
-    if (body.version !== undefined) step.version = body.version;
+    const savedVersion = body.workpaper_responses?.version ?? body.finding?.version ?? body.version;
+    if (savedVersion !== undefined) step.version = savedVersion;
     steps.push(step);
-    return { body, step, request: method === "POST" ? req.postDataJSON() : null };
+    return { body, step, headers, response, request: method === "POST" ? req.postDataJSON() : null };
   }
 
   check.stage = "entry";
@@ -163,7 +179,7 @@ async function audit(page, trace, check, actors) {
   const info = await page.evaluate(async brand => ({
     width: innerWidth, height: innerHeight, locale: navigator.language,
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, brand,
-    version: (await navigator.userAgentData.getHighEntropyValues(["fullVersionList"]))
+    version: (await Reflect.get(navigator, "userAgentData").getHighEntropyValues(["fullVersionList"]))
       .fullVersionList.find(item => item.brand === brand)?.version,
   }), brand);
   assert.equal(info.width, width);
@@ -180,8 +196,15 @@ async function audit(page, trace, check, actors) {
   await create.getByLabel("獨立內稽複查員").selectOption(actors[reviewer].actor_id);
   await create.getByLabel("來源主體類型").selectOption(scope.scopes[0].aggregate_type);
   await create.getByLabel("來源主體 UUID").fill(scope.scopes[0].aggregate_id);
+  const planning = {
+    legal_entity: "合成法人", sampling_method: "依核定排序抽樣", resources: "合成查核組",
+    schedule: "按計畫分期執行", exclusion_reason: "無排除項目",
+  };
+  for (const [key, value] of Object.entries(planning)) {
+    await create.locator(`textarea[name="${key}"]`).fill(value);
+  }
   const draft = await exchange("create", api, () => button(create, "建立計畫並送核定").click(), 201, 0);
-  assert.deepEqual(draft.request, { ...scope, kind: "annual", title, objective: "合成稽核",
+  assert.deepEqual(draft.request, { ...scope, ...planning, kind: "annual", title, objective: "合成稽核",
     reviewer_id: actors[reviewer].actor_id });
   assert.equal(draft.body.state, "draft");
   check.plan_id = planId = draft.body.id;
@@ -194,11 +217,18 @@ async function audit(page, trace, check, actors) {
   await approval.getByLabel("核定依據").fill("合成核定");
   const approved = await exchange("approve", base + "/approval",
     () => button(approval, "核定期間與主體").click(), 200, 1);
+  assert.deepEqual(approved.request, { note: "合成核定" });
   assert.equal(approved.body.approval.actor_id, actors[reviewer].actor_id);
   assert.equal(approved.body.approval.scope_sha256, draft.body.scope_sha256);
   await version(2);
 
   const refresh = () => button(workspace, "重新載入").click();
+  if (followUp) {
+    await fieldwork(page, check, { enter, exchange, base, workspace, version, refresh, actors, scope });
+    delete check.stage;
+    delete check.http;
+    return;
+  }
   async function sources(action, trigger, expected) {
     const { body, step } = await exchange(action, base + "/source-events", trigger, 200);
     assert.equal(body.next_cursor, null);
@@ -289,6 +319,134 @@ async function audit(page, trace, check, actors) {
   delete check.stage;
 }
 
+async function fieldwork(page, check, { enter, exchange, base, workspace, version, refresh, actors, scope }) {
+  const tab = id => workspace.getByRole("tab", { name: id }).click();
+  async function fill(label, payload) {
+    const target = form(page, label);
+    for (const [name, value] of Object.entries(payload)) {
+      const control = target.locator(`[name="${name}"]`);
+      if (await control.evaluate(el => el.tagName) === "SELECT") await control.selectOption(value);
+      else await control.fill(value);
+    }
+    return target;
+  }
+  async function send(label, path, status, prior, payload) {
+    const target = await fill(label, payload);
+    return exchange(label, base + path, () => button(target, label).click(), status, prior);
+  }
+  const capture = async (name, target) => {
+    await target.evaluate(el => el.scrollIntoView({ block: "center" }));
+    await screenshot(page, check, name);
+  };
+  await enter(lead);
+  await tab("S20.2");
+  const grant = await send("申請限目的調閱權限", "/access-requests", 201, 2, { reason: "核對合成控制" });
+  const pending = grant.body.access_requests.at(-1);
+  assert.equal(pending.state, "pending");
+  await version(3);
+  await capture("limited", workspace.getByText("S20.2：調閱權限不足", { exact: true }));
+  await enter(supervisor);
+  await form(page, "核定調閱申請").waitFor();
+  assert.equal(await workspace.getByRole("tab").count(), 0);
+  assert.equal(await button(workspace, "新增稽核計畫").count(), 0);
+  await capture("supervisor", form(page, "核定調閱申請"));
+  const decision = await send("核定調閱申請", `/access-requests/${pending.id}/decision`, 200, 3,
+    { decision: "approve", note: "限本次查核" });
+  const approved = decision.body.access_requests.at(-1).decision;
+  assert.equal(approved.actor_id, actors[supervisor].actor_id);
+  assert.equal(approved.request_sha256, pending.sha256);
+  await button(workspace, "核定調閱申請").waitFor({ state: "detached" });
+
+  await enter(lead);
+  await tab("S20.2");
+  const paper = { title: "查核原件", procedure: "比對原始簽署", conclusion: "缺原件，無法確認",
+    missing_kind: "signature", requested_owner_id: actors[owner].actor_id };
+  // Lose only the response after the real commit. Read back, then replay the
+  // original version, key and bytes through the form and check for duplicates.
+  check.stage = "unknown";
+  const url = origin + base + "/workpapers";
+  let lost;
+  await page.route(url, async route => {
+    const req = route.request();
+    if (req.method() !== "POST") return route.abort();
+    const result = await route.fetch({ maxRedirects: 0 });
+    lost = { status: result.status(), body: await result.json(), key: req.headers()["idempotency-key"],
+      data: req.postDataJSON() };
+    await route.abort("failed");
+  }, { times: 1 });
+  await fill("新增底稿", paper);
+  await button(workspace, "新增底稿").click();
+  const unknown = workspace.locator('[data-state="unknown"]');
+  await unknown.waitFor();
+  assert.equal(lost.status, 201);
+  assert.deepEqual(lost.data, { title: paper.title, procedure: paper.procedure, conclusion: paper.conclusion,
+    sample_ids: [], requested_owner_id: paper.requested_owner_id,
+    missing_evidence: [{ kind: paper.missing_kind, status: "not_found" }] });
+  check.steps.push({ action: "lost-response", actor: lead, status: lost.status, version: lost.body.version });
+  await capture("unknown", unknown);
+  const restored = await exchange("read-back", base, refresh, 200);
+  assert.deepEqual(restored.body.workpapers, lost.body.workpapers);
+  assert.equal(restored.body.workpapers.length, 1);
+  await version(5);
+  await tab("S20.2");
+  await fill("新增底稿", paper);
+  const replay = await exchange("replay", base + "/workpapers", () => button(workspace, "新增底稿").click(), 201, 4);
+  assert.equal(replay.headers["idempotency-key"], lost.key);
+  assert.deepEqual(replay.request, lost.data);
+  assert.equal(await replay.response.headerValue("idempotency-replayed"), "true");
+  assert.deepEqual(replay.body.workpapers, restored.body.workpapers);
+  const paperId = replay.body.workpapers[0].id;
+  await unknown.waitFor({ state: "detached" });
+  await workspace.getByText("已核對原請求回執", { exact: false }).waitFor();
+  await capture("recovered", workspace.getByText("S20.2：原證據缺失", { exact: true }));
+
+  await enter(owner);
+  await capture("reply", form(page, "回覆底稿"));
+  const reply = await send("回覆底稿", `/workpapers/${paperId}/responses`, 201, 5,
+    { evidence_status: "original_not_found", explanation: "原件未保存" });
+  assert.equal(reply.body.workpaper_responses.responses[0].actor_id, actors[owner].actor_id);
+  await button(workspace, "回覆底稿").waitFor({ state: "detached" });
+  await enter(lead);
+  await tab("S20.3");
+  const title = "合成簽署缺件";
+  const assigned = await send("指派分級缺失", "/findings", 201, 6, {
+    title, description: "補充控制證明", severity: "high", due: scope.period_end,
+    paper: paperId, owner: actors[owner].actor_id,
+  });
+  const finding = assigned.body.findings[0];
+  assert.equal(finding.workpaper_id, paperId);
+  await version(7);
+  await enter(owner);
+  await workspace.locator("summary").filter({ hasText: title }).click();
+  assert.equal(await button(workspace, "提交獨立複查").count(), 0);
+  const path = "/findings/" + finding.id;
+  const sent = await send("提交改善證據", path + "/remediation", 200, 7,
+    { summary: "已宣導", evidence: "待補運作證明" });
+  assert.equal(sent.body.finding.state, "submitted");
+  await workspace.getByText("已提交改善證據，等候指定內稽複查。").waitFor();
+  await enter(reviewer);
+  await tab("S20.3");
+  const panel = workspace.locator("#audit-finding-" + finding.id);
+  await panel.locator("summary").click();
+  await capture("review", form(page, "提交獨立複查"));
+  const review = await send("提交獨立複查", path + "/review", 200, 8,
+    { decision: "return", note: "無運作證明", unmet_conditions: "補交新控制期間與附件" });
+  assert.equal(review.request.submission_sha256, sent.body.finding.submissions[0].sha256);
+  await version(9);
+  const final = await exchange("returned", base, refresh, 200);
+  assert.equal(final.body.version, 9);
+  assert.equal(final.body.workpapers.length, 1);
+  assert.equal(final.body.findings[0].state, "returned");
+  assert.equal(final.body.findings[0].reviews[0].actor_id, actors[reviewer].actor_id);
+  assert.deepEqual(final.body.findings[0].reviews[0].unmet_conditions, ["補交新控制期間與附件"]);
+  await tab("S20.3");
+  await panel.locator("summary").click();
+  await capture("returned", panel);
+  await enter(owner);
+  await workspace.locator("summary").filter({ hasText: title }).click();
+  await capture("resubmit", form(page, "重新提送補正"));
+}
+
 async function main() {
   const load = createRequire(resolve("apps/admin/package.json"));
   assert.equal(load("playwright/package.json").version, load("./package.json").devDependencies.playwright);
@@ -308,14 +466,16 @@ async function main() {
         timezoneId: "Asia/Taipei", serviceWorkers: "block", acceptDownloads: false });
       let unhealthy = false;
       let sealSent = false;
+      let followUp = false;
       await context.routeWebSocket("**/*", socket => socket.close());
       await context.route("**/*", route => {
         const request = route.request();
         const url = new URL(request.url());
         if (url.origin === origin && !url.username && !url.password) {
           if (request.method() === "GET") return route.continue();
-          if (!sealSent && request.method() === "POST" && url.pathname.startsWith(api)) {
-            sealSent = url.pathname.endsWith("/evidence-pack");
+          if (request.method() === "POST" && (url.pathname === api || url.pathname.startsWith(api + "/"))
+              && (!sealSent || (followUp && !url.pathname.endsWith("/evidence-pack")))) {
+            sealSent ||= url.pathname.endsWith("/evidence-pack");
             return route.continue();
           }
         }
@@ -330,6 +490,23 @@ async function main() {
       trace.checks.push(check);
       try {
         await audit(page, trace, check, actors);
+        if (width === 1440) {
+          followUp = true;
+          const extra = { width, steps: [], screenshots: {} };
+          try {
+            await audit(page, trace, extra, actors, true);
+            assert.ok(!unhealthy);
+            extra.result = "PASS";
+          } finally {
+            if (!extra.result) {
+              check.stage = extra.stage ?? "fieldwork";
+              extra.result = "FAIL";
+            }
+            // Hosted CI retains audit.log and audit-*.png. Keep the closed S20.1
+            // receipt schema intact and emit only non-secret supplemental evidence.
+            console.log("UC-20-B/C", JSON.stringify({ sha: binding.product_sha, run: binding.run_id, ...extra }));
+          }
+        }
         assert.ok(!unhealthy);
         check.result = "PASS";
       } catch (error) {

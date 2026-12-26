@@ -136,23 +136,26 @@ def test_policy_sweep_is_idempotent_per_key(m11, supervisor, ownership_service):
     service = m11["service"]
     wire_code = seed_policy(service, supervisor, supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER, CONTRACT, starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10))
+    m11["clock"].advance(seconds=1)
     pool_version = current_version(m11, CUSTOMER)
 
     service.assign_maintenance_owner(
         # The company-pool baseline always starts at consumer processing time
         # (NOW under the fixed test clock), not the historical contract start.
         supervisor, CUSTOMER,
-        {"salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "assignment"},
+        {"salesperson_id": SALES_A, "effective_from": wire_time(m11["clock"]()), "reason_code": "assignment"},
         expected_version=pool_version, idempotency_key="assign-sweep",
     )
 
+    m11["clock"].advance(seconds=1)
+    as_of = wire_time(m11["clock"]())
     first = run_policy_sweep(
         service, m11["repository"], TENANT, wire_code,
-        as_of=wire_time(NOW), idempotency_key="sweep-2026-11-23", service_actor_id=ownership_service.actor_id,
+        as_of=as_of, idempotency_key="sweep-2026-11-23", service_actor_id=ownership_service.actor_id,
     )
     second = run_policy_sweep(
         service, m11["repository"], TENANT, wire_code,
-        as_of=wire_time(NOW), idempotency_key="sweep-2026-11-23", service_actor_id=ownership_service.actor_id,
+        as_of=as_of, idempotency_key="sweep-2026-11-23", service_actor_id=ownership_service.actor_id,
     )
     assert first.eligible_count == second.eligible_count == 1
     snapshot = m11["repository"].snapshot()

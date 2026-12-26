@@ -62,6 +62,24 @@ export interface DepartureReceipt {
   access_revocation_event_id: string;
 }
 
+export type PoolEvaluationCandidateOutcome = "eligible" | "ineligible" | "blocked" | "not_applicable";
+export type PoolEvaluationCandidateReason =
+  | "all_paid_services_lapsed"
+  | "active_paid_service_present"
+  | "lapse_window_not_elapsed"
+  | "compliance_hold"
+  | "restriction_status_unknown"
+  | "no_known_paid_service"
+  | "unknown";
+
+export interface PoolEvaluationCandidate {
+  customer_id: string;
+  outcome: PoolEvaluationCandidateOutcome;
+  reason: PoolEvaluationCandidateReason;
+  all_paid_services_lapsed: boolean | null;
+  lapse_started_at: string | null;
+}
+
 export interface PoolEvaluationResult {
   evaluation_id: string;
   policy_version: string;
@@ -71,6 +89,8 @@ export interface PoolEvaluationResult {
   eligible_count: number;
   blocked_count: number;
   evidence_export_asset_id: string;
+  /** Optional proposed G23 extension; omitted by the current published POST wire contract. */
+  candidates?: PoolEvaluationCandidate[];
 }
 
 export interface Page<T> {
