@@ -281,7 +281,9 @@ class LegendflowDeliveryService:
                         detail = "原版本已撤回，請查閱撤回通知。"
                     elif projection and projection.state == "corrected":
                         detail = "原版本已更正，請查閱更正通知。"
-                    elif self._entitlement_denial(state, tenant, message.customer_id, message.entitlement_id, now):
+                    else:
+                        # A retained receipt is a fact even before the entitlement
+                        # event arrives. It never grants historical read access.
                         detail = "原交付紀錄仍保留，歷史版本須另核對閱讀權益。"
                     break
                 raise ForbiddenError(detail, code="report_access_not_entitled")
@@ -531,6 +533,7 @@ class LegendflowDeliveryService:
         # require a scoped, server-issued grant on every page, never a URL alone.
         grant = None
         adoption = None
+        covered = None
         if not self._has_role(context, {"service_agent", "delivery_operator"}):
             self._authorize_staff(context, {"sales", "delivery_supervisor"})
             if self.history_authority is None:
@@ -543,13 +546,15 @@ class LegendflowDeliveryService:
                     or (grant.tenant_id, grant.actor_id, grant.customer_id)
                     != (context.tenant_id, context.actor_id, customer_id)):
                 raise ForbiddenError("delivery history grant mismatch")
-            if grant.role == "sales":
-                if not customer_id:
-                    raise ForbiddenError("assigned customer required")
-                adoption = {(pub, version): status for pub, version, status in grant.publications
-                            if status in {"unknown", "adopted", "not_adopted"}}
-                if len(adoption) != len(grant.publications):
+            if grant.role == "sales" and not customer_id:
+                raise ForbiddenError("assigned customer required")
+            if grant.role == "sales" or grant.publications:
+                covered = {(pub, version): status for pub, version, status in grant.publications
+                           if status in {"unknown", "adopted", "not_adopted"}}
+                if len(covered) != len(grant.publications):
                     raise ForbiddenError("ambiguous adoption history")
+                if grant.role == "sales":
+                    adoption = covered
         if publication_id is not None:
             publication_id = require_uuid(publication_id, "publication_id")
         if customer_id is not None and grant is None:
@@ -561,6 +566,15 @@ class LegendflowDeliveryService:
         correlation_id = self._correlation(correlation_id)
         snapshot_at = as_of or self._clock()
 
+        def matches(item: Delivery) -> bool:
+            return (item.created_at <= snapshot_at
+                    and (not state_filter or item.status == state_filter)
+                    and (check_delivery_id is None or item.id == check_delivery_id)
+                    and (covered is None or (item.publication_id, item.rendered_asset_id) in covered)
+                    and (adoption is None or not item.is_notice)
+                    and (publication_id is None or item.publication_id == publication_id)
+                    and (customer_id is None or item.customer_id == customer_id))
+
         scope = Scope(context.tenant_id, area="staff_list")
         checked = None
         if check_delivery_id is not None:
@@ -569,7 +583,7 @@ class LegendflowDeliveryService:
             checked = self.repository.read(
                 lambda state: state.deliveries.get((context.tenant_id, check_delivery_id)), scope=scope,
             )
-            if checked and not checked.is_notice:
+            if checked and not checked.is_notice and matches(checked):
                 # Check the original link without issuing a member's download ticket.
                 link_status = self._check_original_link(checked)
 
@@ -585,13 +599,7 @@ class LegendflowDeliveryService:
                 (
                     item for (tenant, _), item in state.deliveries.items()
                     if tenant == context.tenant_id
-                    and item.created_at <= snapshot_at
-                    and (not state_filter or item.status == state_filter)
-                    and (check_delivery_id is None or item.id == check_delivery_id)
-                    and (adoption is None or (not item.is_notice
-                         and (item.publication_id, item.rendered_asset_id) in adoption))
-                    and (publication_id is None or item.publication_id == publication_id)
-                    and (customer_id is None or item.customer_id == customer_id)
+                    and matches(item)
                     and (not cursor or order(item) > (order(previous) if previous else (True, cursor)))
                 ),
                 key=order,
@@ -602,7 +610,8 @@ class LegendflowDeliveryService:
                 actions = self._delivery_actions(state, message, context)
                 item = message.to_api(actions)
                 if adoption is not None:
-                    item.update(allowed_actions=[], provider_message_ref=None, last_entitlement_decision_id=None,
+                    item.update(allowed_actions=[], report_version_id=message.rendered_asset_id,
+                                provider_message_ref=None, last_entitlement_decision_id=None,
                                 last_error_code=None, adoption_status=adoption[message.publication_id, message.rendered_asset_id])
                     items[message.id] = item
                     continue

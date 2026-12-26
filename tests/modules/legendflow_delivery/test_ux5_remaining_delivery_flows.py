@@ -236,3 +236,67 @@ def test_only_failed_notice_redriven_for_former_recipient(m09, operator, supervi
     assert keys.count(failed_key) == 6 and keys.count(notices[MEMBER_B].provider_idempotency_key) == 1
     assert len(keys) == 7
     assert all(m.status == "delivered" for m in service.repository.snapshot().deliveries.values() if not m.is_notice)
+
+
+@pytest.mark.parametrize("role", ["sales", "delivery_supervisor"])
+def test_history_authority_limits_each_page_and_exact_version(m09, operator, role):
+    from dataclasses import replace
+    from modules.legendflow_delivery.http import M09Controller
+    from modules.legendflow_delivery.ports import HistoryGrant
+
+    set_entitlement(m09)
+    other = str(uuid4())
+    for pub in (PUBLICATION_X, other):
+        seed_publication(m09, publication_id=pub, recipient_id=str(uuid4()), report_version_id=str(uuid4()))
+        dispatch(m09, pub)
+    service = m09["service"]
+    authority = service.history_authority = Mock(is_fake=True)
+    actor = replace(operator, roles=frozenset({role}))
+    versions = tuple((row.publication_id, row.rendered_asset_id, "unknown")
+                     for row in service.repository.snapshot().deliveries.values())
+    grant = HistoryGrant(tenant_id=TENANT, actor_id=actor.actor_id, role=role, customer_id=MEMBER_A,
+                         valid_until=NOW + timedelta(minutes=1), publications=versions)
+    authority.resolve.return_value = grant
+    controller = M09Controller(service)
+    query = {"customer_id": MEMBER_A, "limit": "1"}
+    page = controller.handle("list_deliveries", actor, query=query)
+    assert page.status == 200 and page.body["next_cursor"]
+    first, = page.body["items"]
+    if role == "sales":
+        assert first["adoption_status"] == "unknown"
+        assert first["report_version_id"] in {version for _, version, _ in versions}
+    authority.resolve.return_value = replace(grant, publications=tuple(
+        entry for entry in versions if entry[0] == first["publication_id"]))
+    next_page = controller.handle("list_deliveries", actor, query=dict(query, cursor=page.body["next_cursor"]))
+    assert next_page.status == 200 and not next_page.body["items"]
+    authority.resolve.return_value = None
+    assert controller.handle("list_deliveries", actor, query=query).status == 403
+    assert authority.resolve.call_count == 3
+
+
+def test_link_check_does_not_probe_mismatched_scope(m09, operator):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service = m09["service"]
+    row, = service.list_deliveries(operator).data["items"]
+    service.publications.report_readable = Mock(wraps=service.publications.report_readable)
+    for mismatch in ({"customer_id": MEMBER_B}, {"publication_id": str(uuid4())}):
+        assert not service.list_deliveries(operator, check_delivery_id=row["id"], **mismatch).data["items"]
+    service.publications.report_readable.assert_not_called()
+
+
+def test_retained_history_detail_is_visible_only_to_former_recipient(m09, member_a, member_b):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service = m09["service"]
+    assert DispatchWorker(service).run_once("send", TENANT).accepted == 1
+    set_entitlement(m09, state="terminated")
+    service.report_access.sign = Mock(side_effect=AssertionError("no historical ticket"))
+    for actor in (member_a, member_b):
+        with pytest.raises(ForbiddenError) as exc:
+            service.request_member_report_access(actor, REPORT_VERSION_X)
+        assert exc.value.status == 403 and exc.value.code == "report_access_not_entitled"
+        assert ("紀錄仍保留" in exc.value.detail) == (actor == member_a)
+    service.report_access.sign.assert_not_called()
