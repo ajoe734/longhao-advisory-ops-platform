@@ -2,6 +2,49 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md)。設計來源為 `440793a2:docs/ux-v5/` 的 UC-18、S18.1、S18.2 與 S18.3。對照基準是已合併的 UX4-COMPLIANCE 與 DEV-6 至 DEV-18。
 
+## PR #621 首輪退修紀錄
+
+[Antigravity 首輪審查](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621#issuecomment-8104803484) 的候選是 `2fbacb1a84f531b3843c0eea5f9fe6a3584e7681`。基線為 `dev@11b71a98245df5eada29bdf0d4fb805ab79a22a2`。F1 修正於 `d1be4e07b063bda6782f84b69a10a18c4589ca6b`，生效收據修正於 `a6a698571024b20b446b1b0331002abf86817bb1`。以下以後者執行完整的退修測試，最後只更新本表。交審 SHA 和該版的 CI 原件見 [PR #621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 與原卡 handoff。
+
+[HTTP 入口](../../../apps/api/src/modules/compliance/http.py) 的 `mutate`、`lookup_receipt` 使用合成 issuer 和 People 的有效身分。[服務](../../../apps/api/src/modules/compliance/service.py) 再以 `_current_principal`、`_prepares` 與 [DOCUMENTS](../../../apps/api/src/modules/compliance/policy.py) 判斷該文件權責。[回歸案例](test_ux5_subflow_behavior.py) 走 TestClient，保留原本的角色解析、命令、收據、版本、稽核及 outbox。附件與身分均為合成測資，職務異動只替換測試 issuer 中同一帳號的角色。沒有改動 API、事件、RBAC、UI 或 migration。沿用 [0006](../../../database/migrations/0006_compliance.sql) 的租戶制度板與 JSONB 歷史，公開版本為命令版本加一。
+
+| Finding／驗收項 | 判斷位置 | 同一測試在退修版與修正版的結果 | 命令及證據 | 尚待驗證 |
+| --- | --- | --- | --- | --- |
+| F1 提案與補件，原鍵重播或新鍵帶舊版 | `execute` 在交易範圍內重查職務後、呼叫 `bus.execute` 前執行 `_require_preparer`。保留 `_propose`、`_supplement` 的檢查 | 同一人送出營業計畫及訓練補件後僅剩契約主管。舊版重播 201／200，舊版次 412。新版兩命令的重播、舊版次及目前版次均為 403 `COMPLIANCE_POLICY_DOCUMENT_ROLE_REQUIRED`。每次只多一筆拒絕稽核。復權後原鍵可取回原回應，無重複寫入 | A、B 的 `test_document_role_change_precedes_replay_lookup_and_version_checks` 與 `effects` | 同一案例的 `[postgres]` 由 PG16 工作執行 |
+| F1 原收據查詢 | `lookup_command_receipt` 在操作角色檢查後驗文件類型、列舉及現職權責 | 舊版降權後仍回 200 accepted。新版兩筆皆為同碼 403，無收據內容或寫入。直接呼叫缺文件、類型錯誤、未列文件均回 unknown。復權後可查回原件 | A、B 同上，核對版本、收據、稽核及 outbox | 同上 |
+| 生效查詢的補件人隔離 | `matches_object` 對當前制度板及原收據分別驗 `_preparers`，與 `_activate`、管理端 `completeActivation` 一致 | 在合成記憶體資料各自置入生效人兼補件人或補件人 ID 缺失。舊版四例回 accepted，新版四例均回 unknown，無寫入。還原後同鍵可查回原件 | A、B 的 `test_c_e02_missing_training_or_approval_keeps_the_new_rules_unapplied` | 只對記憶體快照注入異常，未改資料庫紀錄 |
+| `operational_acceptance_sha` | UC-18-A／B／C 與六項例外見下方差異表 | 未登錄 | C、D 與 PR 的同版原件 | 合併後用實際 merge SHA 重驗。正式通路、申報、同意名單、UC-15 實支、UC-21 受理及具名法遵核定仍待補 |
+| `ux_v5_acceptance_report` | S18.1 至 S18.3 各畫面及負向權限、結果未知與恢復 | 未登錄 | D 與 PR 的同版瀏覽器紀錄 | 合併後須保留 1440×900 繁中畫面與各步驟原件。此 VM 不啟動瀏覽器或服務 |
+
+### 首輪退修重跑方式
+
+使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5。從修正提交或只更新此表的候選執行。A 在暫存目錄匯出舊版，僅換入 B 的測試檔。
+
+```bash
+export PYTHONPATH=.:apps/api/src:qa PYTHONDONTWRITEBYTECODE=1 LONGHAO_DECISION_SQLITE_PATH=:memory:
+suite=tests/modules/compliance/test_ux5_subflow_behavior.py
+cases='(document_role_change and memory) or test_c_e02'
+# A
+prior=$(mktemp -d)
+git archive 2fbacb1a84f531b3843c0eea5f9fe6a3584e7681 | tar -x -C "$prior"
+git show a6a698571024b20b446b1b0331002abf86817bb1:"$suite" > "$prior/$suite"
+(cd "$prior" && python3 -m pytest -q -rs -p no:cacheprovider --tb=short "$suite" -k "$cases")
+# B
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short "$suite" -k "$cases"
+# C
+python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/compliance qa/test_ux_v4_compliance.py tests/e2e/ux5_uat/test_compliance.py -k 'not postgres or test_ux5_postgres_recovery or test_ux5_compliance_migration'
+# D
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 apps/admin/tests/compliance-usage.test.mjs tests/modules/compliance/ux5-*.test.mjs
+# E
+python3 scripts/validate_contracts.py && python3 scripts/validate_docs.py && python3 scripts/validate_sql.py
+```
+
+- A 退出 1。兩個測試各有 6、4 個子例失敗，另有 2 個子例通過。pytest 將父項和失敗子例一併計為 12 failed。B 退出 0，2 過、12 子例過。兩次均有 TestClient 棄用警告。
+- C 退出 0。合規模組、UX4 合規 QA 與 UX5 合規 UAT 共 176 過、12 子例過。包含離線 migration。6 個多連線 PostgreSQL 案例依環境略過，另 32 個未選取，含新增的角色異動 PostgreSQL 參數。警告 3 則為 TestClient 棄用及兩處 TestAuthenticator 收集警告。
+- D 建置與 Node 皆退出 0，建置有套件大小警告。246 過、0 敗，略過 1 個需代管 Chrome 或 Windows 的瀏覽器案例。
+- E 皆退出 0。306 操作、596 schema、75 事件、559 正例、576 反例，文件 247 案與 182 追蹤列，SQL 語法 14 檔與 2819 敘述。相對基線的 55 檔均在原卡範圍。
+
 ## PR #621 接回與同版核對
 
 本次從 `codex/ux5-compliance@1c6d6dd108a4f231fa711a631e2ee28bd841762f` 接回，正常合併 `origin/dev@e72cfeef5146d271e76280a784ae54355ba84c32`，得到 `f7d45923f5fb141d0c27dd5190051474a99ecb93`。保留 [#604](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/604) 的 `bc065e36a6995c23311464c013cc40ddd422fa1f`、DEV-18 `0356efff65ef856c48b0dc6a0b28b4a63ef3ad59`、`79d7af719cc63fdcdc83ea1f9daa879b852dd41e` 及本目錄十八份歷次交付。下方歷史結果仍屬各自版本。後續修正和同步版本見檢查點表。最終候選、逐項驗證結果、實際 checkout 與獨審以 [#621](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/621) 及原卡同一 generation 為準。
