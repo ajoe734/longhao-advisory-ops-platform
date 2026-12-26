@@ -31354,6 +31354,10 @@ components:
             additionalProperties: false
             properties:
               role: *id109
+              resource_id:
+                anyOf:
+                - *id001
+                - type: 'null'
             required:
             - role
           effective_at: *id017
@@ -31516,6 +31520,33 @@ components:
       required:
       - decision
       - reason
+    PeopleAccessRule:
+      type: object
+      additionalProperties: false
+      properties:
+        role: *id109
+        purpose:
+          type: string
+          maxLength: 80
+        classification:
+          type: string
+          enum:
+          - internal
+          - customer_confidential
+          - research_confidential
+          - aml_restricted
+        resource:
+          type: string
+          maxLength: 80
+        max_seconds: *id018
+        delegable: *id002
+      required:
+      - role
+      - purpose
+      - classification
+      - resource
+      - max_seconds
+      - delegable
     PeoplePolicy:
       type: object
       additionalProperties: false
@@ -31538,6 +31569,12 @@ components:
             maxLength: 160
           minItems: 0
           maxItems: 20
+        access_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/PeopleAccessRule'
+          minItems: 0
+          maxItems: 200
       required:
       - status
       - mode
@@ -31705,6 +31742,15 @@ components:
           minItems: 0
           maxItems: 12
         can_review: *id002
+        effective_access:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 10000
+        active_conflict_count:
+          type: integer
+          minimum: 0
+        disclosures_redacted: *id002
       required:
       - staff
       - history
@@ -31811,6 +31857,11 @@ components:
           - type: string
             maxLength: 100
           - type: 'null'
+        assignee_signing_block:
+          anyOf:
+          - type: string
+            maxLength: 100
+          - type: 'null'
         allowed_actions:
           type: array
           items:
@@ -31851,6 +31902,7 @@ components:
       - state
       - expires_at
       - signing_block
+      - assignee_signing_block
       - allowed_actions
       - eligible_assignees
       - history

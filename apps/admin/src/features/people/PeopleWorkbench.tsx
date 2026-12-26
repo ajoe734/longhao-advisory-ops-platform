@@ -28,6 +28,7 @@ const BLOCKS: Record<string, string> = {
   PEOPLE_TRAINING_EXPIRED_OR_MISSING: "未完成有效訓練",
   PEOPLE_INSTRUMENT_CONFLICT: "有未解除的標的利益衝突",
   PEOPLE_DISCLOSURE_NOT_RESOLVED: "原申報尚未核定或完成補正核定",
+  PEOPLE_SOD_CONFLICT: "職務組合違反職責分離規則",
   PEOPLE_WORK_RECUSED: "本人已迴避",
   PEOPLE_WORK_ASSIGNED_ELSEWHERE: "已由其他人承辦",
 };
@@ -134,7 +135,10 @@ function ChangeFields({ kind, rules }: { kind: ChangeKind; rules: AccessRule[] }
     {Object.entries(ROLE_LABELS).map(([code, title]) => <label key={code}><input name="roles" type="checkbox" value={code} /> {title}</label>)}
   </fieldset>;
   if (kind === "departure") return <p>生效後撤除職務與代理，歷史紀錄保留。</p>;
-  if (kind === "revoke") return <label>撤除的職務 <RoleSelect name="role" /></label>;
+  if (kind === "revoke") return <>
+    <label>撤除的職務 <RoleSelect name="role" /></label>
+    <label>限撤回指定資源 ID（留空則撤除全部）<input name="resource_id" /></label>
+  </>;
   if (kind === "review") return <label>下一次複核期限（台北時間）<input required name="review_due_at" type="datetime-local" /></label>;
   if (kind === "clear_conflict") return <label>原申報 ID <input required name="disclosure_id" /></label>;
   if (kind === "trade_declaration" || kind === "conflict_disclosure") return <>
@@ -159,7 +163,10 @@ function changeDetails(kind: ChangeKind, fields: FormData, rule?: AccessRule): R
     case "departure": return {};
     case "qualification": return { credential_id: value("credential_id"), valid_until: taipeiDate(value("valid_until")) };
     case "training": return { course_code: value("course_code"), valid_until: taipeiDate(value("valid_until")) };
-    case "revoke": return { role: value("role") };
+    case "revoke": {
+      const resourceId = value("resource_id");
+      return resourceId ? { role: value("role"), resource_id: resourceId } : { role: value("role") };
+    }
     case "review": return { review_due_at: taipeiDate(value("review_due_at")) };
     case "clear_conflict": return { disclosure_id: value("disclosure_id") };
     case "trade_declaration":
@@ -461,7 +468,7 @@ function StaffDetail({ id, session, identity, drafts, mode, workItems, onSelectM
   const visibleHistory = hideSensitiveDisclosures
     ? view.history.filter(item => item.kind !== "trade_declaration" && item.kind !== "conflict_disclosure")
     : view.history;
-  const hasHiddenDisclosures = visibleHistory.length < view.history.length;
+  const hasHiddenDisclosures = visibleHistory.length < view.history.length || Boolean(view.disclosures_redacted);
 
   return <section className="panel people-stack">
     <h3>{view.staff.name}・{STAFF_STATES[view.staff.employment]}</h3>
@@ -614,7 +621,7 @@ function WorkRow({ work, command, fetcher, drafts, draftId }: {
     <h4>{work.title}</h4>
     <CommandFeedback command={command} resource={work.report_version_id} />
     <p>{work.instruments.join("、")}・{WORK_STATES[work.state]}・{formatTime(work.expires_at)}</p>
-    <p>承辦 {work.assignee_id ?? "待安排"}{work.signing_block ? `・本人簽署狀態：${BLOCKS[work.signing_block] ?? work.signing_block}` : ""}</p>
+    <p>承辦 {work.assignee_id ?? "待安排"}{work.signing_block ? `・本人簽署狀態：${BLOCKS[work.signing_block] ?? work.signing_block}` : ""}{work.assignee_signing_block ? `・承辦人受阻：${BLOCKS[work.assignee_signing_block] ?? work.assignee_signing_block}` : ""}</p>
     {!work.signing_block && work.state === "ready_to_sign" && <a href={`#/report-versions/${work.report_version_id}/sign`}>開啟簽署</a>}
     {attempt?.state !== "changed" && work.allowed_actions.length > 0 && <details open={!!initial.reason}>
       <summary>記錄迴避或改派</summary>

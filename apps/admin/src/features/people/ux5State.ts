@@ -94,6 +94,12 @@ export function activeConflicts(history: Change[], nowMs: number): Change[] {
   });
 }
 
+export function activeConflictCount(view: StaffView, nowMs: number): number {
+  return typeof view.active_conflict_count === "number"
+    ? view.active_conflict_count
+    : activeConflicts(view.history, nowMs).length;
+}
+
 export function canViewPersonalTrades(view: StaffView, identity: DevIdentity): boolean {
   return identity.actor_id === view.staff.staff_id
     || identity.roles.includes("compliance_reviewer")
@@ -190,8 +196,12 @@ function replayEmploymentState(view: StaffView, nowMs: number): EmploymentReplay
       liveAccess.set(change.id, change);
     } else if (change.kind === "revoke") {
       const role = String(details.role ?? "");
+      const targetResource = typeof details.resource_id === "string" && details.resource_id
+        ? details.resource_id
+        : null;
       for (const [id, item] of liveAccess) {
-        if (String(item.details.role ?? "") === role) {
+        if (String(item.details.role ?? "") === role
+          && (targetResource === null || item.details.resource_id === targetResource)) {
           liveAccess.delete(id);
         }
       }
@@ -252,7 +262,7 @@ export function deriveS191State(view: StaffView, nowMs = Date.now()): ScreenDeri
     && isAfterBoundary(row, idx, replay.lastEmploymentBoundary));
   const delegations = view.history.filter((row) => row.kind === "delegate" && row.state === "approved"
     && (view.effective_access ?? []).includes(row.id));
-  const conflicts = activeConflicts(view.history, nowMs);
+  const conflictCount = activeConflictCount(view, nowMs);
 
   let state: string;
   let summary: string;
@@ -300,7 +310,7 @@ export function deriveS191State(view: StaffView, nowMs = Date.now()): ScreenDeri
       { label: "允許專業操作", value: allowedOps, note: "研究簽署與行政編輯分開" },
       { label: "待補證據／核驗人", value: pendingCheckText, note: "人資維護與獨立核驗；上傳不等於核驗" },
       // Restricted necessary summary only — never leak personal trade symbols or periods here.
-      { label: "利益衝突狀態", value: conflicts.length ? `有 ${conflicts.length} 筆未解除限制（具體案情分權，影響工作時須迴避）` : "目前無未解除限制", note: "受限必要摘要，不含個人交易細節" },
+      { label: "利益衝突狀態", value: conflictCount ? `有 ${conflictCount} 筆未解除限制（具體案情分權，影響工作時須迴避）` : "目前無未解除限制", note: "受限必要摘要，不含個人交易細節" },
     ],
   };
 }
@@ -374,6 +384,7 @@ export function deriveS192State(view: StaffView, nowMs = Date.now()): ScreenDeri
 
 export function deriveS193State(view: StaffView, identity: DevIdentity, nowMs = Date.now()): ScreenDerivation {
   const conflicts = activeConflicts(view.history, nowMs);
+  const conflictCount = activeConflictCount(view, nowMs);
   if (!canViewPersonalTrades(view, identity)) {
     return {
       screen: "S19.3",
@@ -382,7 +393,7 @@ export function deriveS193State(view: StaffView, identity: DevIdentity, nowMs = 
       recovery: "一般主管僅見必要職務限制；請洽本人或法遵權責人員處理。",
       restricted: true,
       fields: [
-        { label: "必要職務限制摘要", value: conflicts.length ? `此人員目前有 ${conflicts.length} 筆受限標的限制（明細已遮罩）` : "目前無未解除限制", note: "僅呈現職務影響，不揭露交易明細" },
+        { label: "必要職務限制摘要", value: conflictCount ? `此人員目前有 ${conflictCount} 筆受限標的限制（明細已遮罩）` : "目前無未解除限制", note: "僅呈現職務影響，不揭露交易明細" },
         { label: "替代承辦／恢復條件", value: "受影響研究須由主管改派合格且無衝突人員", note: "涉及利害衝突者不得自行解除限制" },
       ],
     };

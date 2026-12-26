@@ -19,12 +19,15 @@ FIELDS = {
     "qualification": {"credential_id", "valid_until"},
     "training": {"course_code", "valid_until"},
     "grant": {"role", "purpose", "classification", "resource_id", "valid_until"},
-    "revoke": {"role"},
+    "revoke": {"role", "resource_id"},
     "delegate": {"role", "delegator_id", "purpose", "classification", "resource_id", "valid_until"},
     "review": {"review_due_at"},
     "trade_declaration": {"period", "instruments"},
     "conflict_disclosure": {"instruments"},
     "clear_conflict": {"disclosure_id"},
+}
+OPTIONAL_FIELDS = {
+    "revoke": {"resource_id"},
 }
 
 
@@ -80,7 +83,7 @@ def cas(value: int, expected: int | None):
 
 
 def parse_details(kind: str, body, at: datetime, policy: AccessPolicy) -> dict:
-    details = object_fields(body, FIELDS[kind]).copy()
+    details = object_fields(body, FIELDS[kind], OPTIONAL_FIELDS.get(kind, frozenset())).copy()
     if kind in {"hire", "transfer"}:
         roles = details["roles"]
         if not isinstance(roles, list) or any(not isinstance(role, str) or role not in MANAGED_ROLES for role in roles):
@@ -89,6 +92,8 @@ def parse_details(kind: str, body, at: datetime, policy: AccessPolicy) -> dict:
     if "role" in details and (not isinstance(details["role"], str) or details["role"] not in MANAGED_ROLES):
         raise invalid("職務超出可管理範圍")
     if kind in ACCESS_KINDS and details["resource_id"] is not None:
+        details["resource_id"] = uuid(details["resource_id"], "resource_id")
+    if kind == "revoke" and details.get("resource_id") is not None:
         details["resource_id"] = uuid(details["resource_id"], "resource_id")
     if "course_code" in details:
         details["course_code"] = text(details["course_code"], "course_code", 80)
