@@ -119,12 +119,7 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 履約列現在依讀取者帶不同的 `allowed_actions`，因此「執行人的寫入回應等於他人讀到的清單」不再成立。這類斷言改為他人讀到的 `allowed_actions` 必須是空清單，其餘欄位仍須完全相同：`test_ux5_annual_review.py` 1 處、`test_ux5_service_subflow_behavior.py` 4 處、`qa/test_ux_v4_service.py` 1 處（第 207 行）。
 
-前兩檔已改，`qa/test_ux_v4_service.py` 不在本卡 `write_scopes`，尚未改。在取得範圍前，下列兩項會失敗，原因都是第 207 行：
-
-- `qa/test_ux_v4_service.py::test_qualified_analyst_and_published_standard_member_fulfillment`
-- `qa/test_ux_v4_analytics.py::test_fulfillment_is_evidence_without_inventing_labor_rate`，它直接呼叫上一項，本身不用改。
-
-需要的修改只有這一行：
+三個檔案都已改。第 207 行在 `96d1e01a` 改為比對完整物件，其餘 schema、跨租戶、冪等與欄位斷言不變：
 
 ```diff
 -    assert page["items"] == [logged.body]
@@ -133,7 +128,28 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 ### 年度測試檔的交接
 
-`test_ux5_crm_annual_lifecycle.py` 可單檔交接給 UX5-OPPORTUNITY。本分支沒有修改過它，內容與 dev `e72cfeef` 相同，也沒有其他本卡工作樹在改它。其他測試只引用它的 `diagnostic` fixture，請保留該名稱：`test_ux5_case_continuity.py`、`test_ux5_service_subflow_behavior.py`、`qa/test_ux_v5_service.py`，以及分析模組的 `test_ux5_analytics_subflow_behavior.py`。
+`test_ux5_crm_annual_lifecycle.py` 可單檔交接給 UX5-OPPORTUNITY。本分支沒有修改過它，內容與 dev `11b71a98` 相同，也沒有其他本卡工作樹在改它。其他測試只引用它的 `diagnostic` fixture，請保留該名稱：`test_ux5_case_continuity.py`、`test_ux5_service_subflow_behavior.py`、`qa/test_ux_v5_service.py`，以及分析模組的 `test_ux5_analytics_subflow_behavior.py`。
+
+## `4ba4e0a3` 接回後的核銷
+
+產品修正與測試在 `96d1e01a`，已合併 dev `11b71a98`（只改 `ownership_pool`，無衝突）。「舊版」指 `4ba4e0a3` 的檔案；併案遺漏一列只把該行改回舊寫法。
+
+| 觸發情境 | 位置 | 舊版 → 修正後 | 測試 |
+| --- | --- | --- | --- |
+| 客服讀取顧問的履約 | `qa/test_ux_v4_service.py:207` | 兩項 QA 失敗，唯一差異是 `allowed_actions` → 兩項通過。產品授權沒有放寬 | `test_qualified_analyst_and_published_standard_member_fulfillment`、`test_fulfillment_is_evidence_without_inventing_labor_rate`；C `the_service_desk_reads…`（客服讀到空權限且校正回 403，顧問本人校正成功） |
+| 併入同一原案的案件超過 20 筆 | `case_context.py::_related_cases`、`build_contracts.py`（`related_cases` 上限改用共用的 500） | 只列 20 筆，其餘無聲漏列 → 已確認併入的全部列出，只有同案建議限 20 筆 | C `every_confirmed_report…`（21 筆，舊寫法失敗） |
+| 多層併案 | 沿用 `link_original_case` | 行為原本正確，補正式 HTTP 入口的證據：四案逐層併入後都指向最早原案；併入自己、較晚的案件或已併入他案的案件，都回 409 且資料不變 | C `a_chain_of_reports…` |
+| 終止契約時的原件 | `test_ux5_service_subflow_behavior.py::termination_request` | 原件沒有綁定本人與契約 → 綁定本人、指定契約、用途、時間、原因與退款評估。原件不存在時回 422，契約不變 | B `d_e03`；C `contract_end…`。後者是同類問題，不在原退修清單內 |
+| 查看佇列、案件歷程與成本明細 | `ServiceCaseQueue.tsx`、`CaseDetail.tsx`、`ServiceCostEvidence.tsx` | 顯示 UTC 原字串 → 臺北時間；`service.mjs` 與 `receipt.py` 同步改為獨立計算比對 | U「the queue and the case history…」；`ux5-cost-workbench.test.mjs`、`ux5-cost-render-validation.test.mjs` |
+
+### 終止原件在 PR 607 的核對
+
+目前的 dev 只檢查原件是否存在；內容核對在 PR 607（`af189c7a`），尚未合併。因此另在獨立 clone 合併兩者（無衝突）驗證：
+
+- 本次的兩例都通過；`4ba4e0a3` 的兩例都以 `termination_notice_mismatch` 失敗。
+- 暫時 probe 逐一改動持有人、契約、時間、原因與用途，5 例都回 422 且契約仍有效；同一請求換回正確原件後才終止。probe 沒有提交，因為在目前的 dev 上，這些不符原件仍會被接受。
+
+只採用 `575-independent.patch` 的做法，沒有套用 `575-termination.patch`。
 
 ## Hosted 結果
 
@@ -145,7 +161,23 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 
 `43402cdd` 的 run 51999221442：`ux5-uat`、資料庫與三項 browser evidence 工作通過；本輪只讀了工作結論，沒有另外讀回 S14.2 收據內容。`contracts-and-documentation` 失敗：QA 465 項中 463 項通過、2 項失敗，log 顯示兩項都停在 `qa/test_ux_v4_service.py:207`，唯一差異是 `allowed_actions`。其餘 32 個模組套件都是 0 失敗，其中 `service_cases` 371 項通過。失敗後的步驟（組合入口檢查、畫面建置、公開庫檢查、worktree 計畫、空白檢查）沒有執行。
 
+`4ba4e0a3` 的 run 52009414681：`ux5-uat`、資料庫與三項 browser evidence 工作通過，`contracts-and-documentation` 失敗。本輪只讀到工作結論，沒有讀取失敗步驟；本機在同一 SHA 重現的是第 207 行的兩項。這個 run 不是新候選的證據。
+
 ## 本機結果與未驗項
+
+`96d1e01a` 的結果：
+
+| 檢查 | 結果 |
+| --- | --- |
+| `tests/modules/service_cases` | 374 項通過，退出碼 0 |
+| `qa/test_ux_v4_service.py`、`qa/test_ux_v5_service.py`、`qa/test_ux_v4_analytics.py` | 37 項通過，退出碼 0 |
+| `qa` 其餘 37 檔 | 執行中，尚無結果 |
+| `tests/e2e/ux5_uat` 的 `test_service.py`、`test_runner.py` | 208 項通過，退出碼 0；含 jsdom 掛載正式畫面的完整流程 |
+| 乾淨 clone 建置畫面後，CI 的完整 Node 與 DOM 清單 | 3618 項通過、0 失敗、8 略過（需要 hosted Chrome） |
+| 乾淨 clone 的公開庫檢查、畫面建置 | 通過 |
+| 型別、文件、契約、SQL、組合入口、產生器一致性檢查 | 通過；產生器重跑後無差異 |
+
+其他模組套件與 PostgreSQL 測試本輪沒有在本機重跑，由新候選的 hosted CI 執行。
 
 `04a4cebd`（`43402cdd` 合併 dev `230d4d6c`）解決三個檔案的衝突：`api/openapi.yaml`、`api/schema-index.json` 由合併後的產生器重建，連跑兩次一致；`qa/test-catalog.json` 按 ID 三方合併，沒有兩邊都改過的條目，模組案例 235、端到端 14。產品碼沒有其他修改。重跑：
 
@@ -188,7 +220,6 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 第一次的 163 項中，161 項是因為建置輸出放在別處，或上述記憶體中止。另兩項在 `ux5-improvement-handoff-ui.test.mjs`，重跑通過，當時主機負載偏高，未進一步定位；該檔與 dev 相同。
 
 - 本 VM 沒有啟動瀏覽器或伺服器。`apps/admin/tests/service-flow-dom.mjs` 以 jsdom 掛載正式畫面，接真正的組合 API，執行同一支 `serviceFlow`。它證明操作、文字、請求與儲存結果，不證明版面、欄位重疊、焦點或截圖；測試中的圖片是空白替身。
-- 案件歷程分頁與成本明細仍顯示原始 UTC 時間，本次未改。
 - 真實 Chrome 由 `ux5-uat` 執行，以 PR 該 SHA 的 run 為準。
 - Windows Edge 尚未執行。`ux5-uat-edge-windows.yml` 的 `TESTED_SHA` 是合併後才更新的 dev SHA。流程以 `*.localhost` 區分三個 App，其中兩處回應遺失的模擬會經 Node 解析該名稱；Windows 的解析結果未驗。
 
