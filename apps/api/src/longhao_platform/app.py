@@ -29,6 +29,21 @@ class Authenticator(Protocol):
     def authenticate(self, request: Request) -> Principal: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ScopedPrincipal(Principal):
+    """Explicit issuer grants tied to an appointment. People can narrow them on every request."""
+
+    scopes: frozenset[str] = frozenset()
+    scope_roles: frozenset[str] = frozenset()
+
+    def __post_init__(self):
+        # PeopleService.access_principal uses dataclasses.replace. A transfer to
+        # a different role cannot carry over a grant issued for this appointment.
+        if (not self.enabled or self.actor_type != "human" or not isinstance(self.scopes, frozenset)
+                or not isinstance(self.scope_roles, frozenset) or self.roles.isdisjoint(self.scope_roles)):
+            object.__setattr__(self, "scopes", frozenset())
+
+
 class SyntheticAuthenticator:
     """Exact local markers; claims are never decoded from arbitrary bearer text."""
 

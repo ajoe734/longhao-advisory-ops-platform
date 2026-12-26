@@ -484,7 +484,8 @@ def test_configured_receipt_and_impact_use_the_verified_grant_and_survive_restar
 
     from longhao_platform.types import utc_now
     from modules.catalog.external_sync import CatalogSyncReceipt
-    from modules.catalog.identity import CatalogPrincipal, IMPACT_SCOPE
+    from longhao_platform.app import ScopedPrincipal
+    from modules.catalog.identity import IMPACT_SCOPE
     from modules.catalog.service_impact import ServiceLinkSnapshot
     from modules.catalog.synthetic import SyntheticCatalogSync
 
@@ -513,8 +514,8 @@ def test_configured_receipt_and_impact_use_the_verified_grant_and_survive_restar
     receipts = runtime.catalog_external_sync = Receipts()
     links = runtime.catalog_service_links = Links()
     plugin.register(runtime)
-    grant = CatalogPrincipal(UUID(PRODUCT), UUID(TENANT), "synthetic", frozenset({"product_operator"}),
-                             scopes=frozenset({IMPACT_SCOPE}))
+    grant = ScopedPrincipal(UUID(PRODUCT), UUID(TENANT), "synthetic", frozenset({"product_operator"}),
+                            scopes=frozenset({IMPACT_SCOPE}), scope_roles=frozenset({"product_operator"}))
     with TestClient(create_app(runtime)) as client:
         listing = _post_signed(client, _source(), "configured-source").json()["id"]
         for version, step in enumerate(STEPS[:3], 1):

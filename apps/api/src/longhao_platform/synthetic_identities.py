@@ -47,11 +47,12 @@ class SyntheticPersona:
 
     def principal(self) -> Principal:
         if self.catalog_impact:
-            from modules.catalog.identity import CatalogPrincipal, IMPACT_SCOPE
+            from longhao_platform.app import ScopedPrincipal
 
-            return CatalogPrincipal(
+            return ScopedPrincipal(
                 self.id, SYNTHETIC_TENANT_ID, self.subject or f"{self.key}@synthetic.invalid",
-                self.roles, actor_type=self.actor_type, scopes=frozenset({IMPACT_SCOPE}),
+                self.roles, actor_type=self.actor_type, scope_roles=self.roles,
+                scopes=frozenset({"catalog:service_impact:read"}),
             )
         return Principal(
             self.id,
