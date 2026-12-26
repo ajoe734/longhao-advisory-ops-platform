@@ -137,21 +137,27 @@ def _synthetic(runtime):
 
     world.add_worker("M03.portfolio_matching", refresh_matching)
     world.add_worker("M03.overdue_notice_delivery", lambda: overdue_worker.run_once())
-    return service, matching, lambda principal: world.customer_for(str(principal.actor_id))
+    return service, matching, overdue_worker, lambda principal: world.customer_for(str(principal.actor_id))
 
 
 def register(runtime: Any) -> None:
+    from modules.matching.overdue_notice import OverdueNoticeWorker
+
     env = getattr(runtime.config, "environment", None)
     synthetic = getattr(runtime.config, "synthetic_providers", None)
     host = getattr(runtime, "m03_host", None)
     if synthetic is True and env in {"test", "development"} and host is None:
-        service, matching, customer_for = _synthetic(runtime)
+        service, matching, overdue_worker, customer_for = _synthetic(runtime)
     elif synthetic is False and env in {"test", "development", "production"} and type(host) is M03Host:
         host.validate(runtime)
         service = KycSuitabilityService(host.repository, host.applications, host.customers, environment=env)
         matching = MatchingService(
             host.repository, host.matching_inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
             contract_links=host.contract_links,
+        )
+        overdue_worker = (
+            OverdueNoticeWorker(host.repository, matching, host.overdue_notice_provider, catalog=runtime.catalog)
+            if host.overdue_notice_provider is not None else None
         )
         customer_for = host.bindings.customer_for
     else:
@@ -164,3 +170,4 @@ def register(runtime: Any) -> None:
     runtime.register_work_item_source(MATCHING_SOURCE)
     # Same service for the scheduler and UC04's server-side handoff recheck.
     runtime.m03_matching = matching
+    runtime.m03_overdue_notice_worker = overdue_worker

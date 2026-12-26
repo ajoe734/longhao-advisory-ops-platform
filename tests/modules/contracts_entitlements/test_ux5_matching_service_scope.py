@@ -212,3 +212,38 @@ def test_acceptance_review_and_refusal_distinguish_denied_unassessed_and_due(m02
     with pytest.raises(ValidationError) as exc:
         accept_application(m02, APPLICATION_A, package, signature, **ids)
     assert "(not suitable: leveraged_fx; not assessed: RESEARCH_ACCESS)" in exc.value.detail
+
+    # Suitable top-level state with denied_services -> review is not_suitable.
+    m02["gates"].set_suitability(
+        TENANT,
+        APPLICATION_A,
+        SuitabilityStatus(
+            ids["suitability_id"],
+            "suitable",
+            5,
+            denied_services=frozenset({"leveraged_fx"}),
+        ),
+    )
+    assert m02["service"].get_company_acceptance_review(acceptor_ctx(), APPLICATION_A).data["suitability_status"] == "not_suitable"
+
+    # Suitable top-level state with unassessed_services -> review is pending.
+    m02["gates"].set_suitability(
+        TENANT,
+        APPLICATION_A,
+        SuitabilityStatus(
+            ids["suitability_id"],
+            "suitable",
+            6,
+            denied_services=frozenset(),
+            unassessed_services=frozenset({"leveraged_fx"}),
+        ),
+    )
+    assert m02["service"].get_company_acceptance_review(acceptor_ctx(), APPLICATION_A).data["suitability_status"] == "pending"
+
+
+def test_unattributed_denial_with_empty_denied_services_suspends_all_services(active_single):
+    evaluate, ids = active_single
+    status = SuitabilityStatus(ids["suitability_id"], "not_suitable", 2, denied_services=frozenset())
+    assert status.allows("RESEARCH_ACCESS") is False
+    row = evaluate(status)
+    assert (row.status, row.restriction_codes) == ("suspended", [CONDITION_SUSPENSION])

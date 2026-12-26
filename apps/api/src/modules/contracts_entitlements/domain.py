@@ -161,6 +161,8 @@ class SuitabilityStatus:
     def allows(self, service_code: str) -> bool:
         if self.denied_services is None:
             return self.state in {"suitable", "conditional"}
+        if self.state == "not_suitable" and not self.denied_services:
+            return False
         return service_code.strip().lower() not in (self.denied_services | self.unassessed_services)
 
     def ready_for_acceptance(self) -> bool:

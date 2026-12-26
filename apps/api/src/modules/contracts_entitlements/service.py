@@ -495,9 +495,12 @@ class ContractsEntitlementsService:
                 "suitability_status": (
                     "pending"
                     if suitability is None
-                    or (suitability.state in {"suitable", "conditional"} and suitability.reassessment_due_services)
+                    else "not_suitable"
+                    if suitability.state == "not_suitable" or suitability.denied_services
+                    else "pending"
+                    if suitability.unassessed_services or suitability.reassessment_due_services
                     else suitability.state
-                    if suitability.state in {"pending", "suitable", "conditional", "not_suitable"}
+                    if suitability.state in {"pending", "suitable", "conditional"}
                     else "pending"
                 ),
                 "suitability_assessment_id": suitability.assessment_id if suitability else None,

@@ -243,16 +243,14 @@ class OverdueNoticeWorker:
             except _DISPATCH_ERRORS:
                 continue
             now = self.clock()
+            recovered = False
             if inputs.exists:
                 live = evaluate(inputs, now)
-                if (
+                recovered = (
                     live.profile_valid_until is not None
                     and live.profile_valid_until > notice.profile_valid_until
                     and live.reason != "profile_expired_or_incomplete"
-                ):
-                    if self._update(subject, notice.notice_id, state="superseded", last_error_code=None, now=now):
-                        processed += 1
-                    continue
+                )
 
             if notice.state == "unknown":
                 try:
@@ -266,6 +264,10 @@ class OverdueNoticeWorker:
                     ):
                         processed += 1
                     continue
+                if recovered:
+                    if self._update(subject, notice.notice_id, state="superseded", last_error_code=None, now=now):
+                        processed += 1
+                    continue
                 if notice.attempts >= MAX_DISPATCH_ATTEMPTS:
                     if self._update(
                         subject, notice.notice_id, state="failed",
@@ -273,6 +275,10 @@ class OverdueNoticeWorker:
                     ):
                         processed += 1
                     continue
+            elif recovered:
+                if self._update(subject, notice.notice_id, state="superseded", last_error_code=None, now=now):
+                    processed += 1
+                continue
 
             attempts = notice.attempts + 1
             try:

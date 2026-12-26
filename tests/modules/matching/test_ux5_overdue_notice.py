@@ -162,6 +162,47 @@ def test_recovered_profile_before_dispatch_supersedes_without_sending(overdue_de
     assert len(desk.notifier.sent) == 0
 
 
+def test_unknown_outcome_already_sent_adopts_receipt_even_if_profile_recovered(overdue_desk):
+    desk = overdue_desk
+    _make_overdue(desk, dispatch=False)
+    desk.notifier.record_before_timeout = True
+    desk.notifier.next_send_error = TimeoutError("lost response")
+    desk.worker.run_once(desk.world.tenant_id)
+
+    mid = desk.read(desk.path + "/overdue-notices")["notices"][0]
+    assert mid["state"] == "unknown" and len(desk.notifier.sent) == 1
+    receipt = desk.notifier.sent[0]["receipt_ref"]
+
+    desk.matching.clock = lambda: desk.now
+    desk.assess([RESEARCH], days=300)
+    desk.facts()
+    desk.worker.run_once(desk.world.tenant_id)
+
+    done = desk.read(desk.path + "/overdue-notices")["notices"][0]
+    assert done["state"] == "sent"
+    assert done["provider_receipt_ref"] == receipt
+    assert len(desk.notifier.sent) == 1
+
+
+def test_unknown_outcome_not_sent_supersedes_when_profile_recovered(overdue_desk):
+    desk = overdue_desk
+    _make_overdue(desk, dispatch=False)
+    desk.notifier.next_send_error = TimeoutError("dropped before provider")
+    desk.worker.run_once(desk.world.tenant_id)
+
+    mid = desk.read(desk.path + "/overdue-notices")["notices"][0]
+    assert mid["state"] == "unknown" and len(desk.notifier.sent) == 0
+
+    desk.matching.clock = lambda: desk.now
+    desk.assess([RESEARCH], days=300)
+    desk.facts()
+    desk.worker.run_once(desk.world.tenant_id)
+
+    done = desk.read(desk.path + "/overdue-notices")["notices"][0]
+    assert done["state"] == "superseded"
+    assert len(desk.notifier.sent) == 0
+
+
 def test_continuing_services_unavailable_marks_scope_unknown(overdue_desk, monkeypatch):
     desk = overdue_desk
 

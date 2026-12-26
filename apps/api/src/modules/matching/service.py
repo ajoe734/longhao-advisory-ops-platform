@@ -518,8 +518,8 @@ class MatchingService:
                     changed = self._update(subject[0], workspace, fresh_live, now)
                     if changed:
                         self._record(state, subject, workspace, "worker", _SYSTEM_ACTOR_ID, "refresh", new_id(), now)
-                    if self._is_overdue(fresh_live, now):
-                        self._queue_overdue_notice(state, subject, workspace, fresh_live, now, continuing, bumped=changed)
+                    if needs_notice and self._is_overdue(fresh_live, now) and fresh_live.profile_valid_until == live.profile_valid_until:
+                        self._queue_overdue_notice(state, subject, workspace, fresh_live, now, continuing)
 
                 store.atomic(update)
             except PlatformError as exc:
@@ -679,13 +679,11 @@ class MatchingService:
         services, contract_ids = result
         return tuple(sorted(set(services))), tuple(sorted(set(contract_ids)))
 
-    def _queue_overdue_notice(self, state, subject, workspace, decision, now, continuing, *, bumped: bool = False) -> None:
+    def _queue_overdue_notice(self, state, subject, workspace, decision, now, continuing) -> None:
         if any(row.profile_valid_until == decision.profile_valid_until for row in workspace.overdue_notices):
             return
         if not workspace.runs:
             return
-        if not bumped:
-            workspace.version += 1
         notice = OverdueNotice(
             notice_id=new_id(),
             evaluation_version=workspace.runs[-1].version,
