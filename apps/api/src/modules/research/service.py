@@ -217,8 +217,9 @@ class ResearchWorkbench:
             # must possess their own current member research authorization.
             signature = "analyst_signer" in context.roles and signer == context.actor_id
         elif operation == "get_report_version" and "analyst_signer" in context.roles:
-            # A signer reads the fixed version they answer for (S07.1, S07.2), and none of the drafts.
-            signature = any(row.id == request["report_version_id"] and row.status not in REVIEWABLE for row in versions)
+            # A signer reads a member report only while it waits for a signature (S07.1), never a draft.
+            # Once it is sent they follow their own request through its outcome (S07.2), not the report.
+            signature = any(row.id == request["report_version_id"] and row.status == "ready_to_sign" for row in versions)
         actor = f"m07:{signer or context.actor_id}" if signature else context.actor_id
         scope = self._case_scope(tenant, actor, context.roles, case_id, signature=signature)
         if not scope.customer_id or scope.case.id != case_id:

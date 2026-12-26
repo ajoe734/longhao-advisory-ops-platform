@@ -10,7 +10,7 @@ import { querySigningQualification, type SigningQualification } from "./signingQ
 import type { ReportVersion, SigningBatch, SigningCandidate, SigningPackage as Package, ViewState } from "./types";
 import { failedState } from "./viewState";
 
-type SignPage = { view: ViewState<ReportVersion>; reviewed?: Versioned<ReportVersion> };
+type SignPage = { view: ViewState<ReportVersion>; reviewed?: Versioned<ReportVersion>; outcomeOnly?: boolean };
 type Preview = { value: Package; others: SigningCandidate[] };
 type SigningCheck = SigningQualification | { kind: "none" } | { kind: "loading" };
 
@@ -44,9 +44,14 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
   const [batch, setBatch] = useState<SigningBatch | null>(null);
   const store = useMemo(() => batchStore(id), [id]);
   const [lostBatch, setLostBatch] = useState(() => store.read());
-  const [{ view, reviewed }, reread, setPage] = useViewState<SignPage>(
+  const [{ view, reviewed, outcomeOnly }, reread, setPage] = useViewState<SignPage>(
     () => api.getReportVersion(id).then((result) => ({ view: { kind: "ready" as const, value: result.value }, reviewed: result }))
-      .catch((failure) => ({ view: failedState<ReportVersion>(failure) })),
+      .catch(async (failure) => {
+        const view = failedState<ReportVersion>(failure);
+        // A member report closes to its signer once it is sent. They still follow their own request (S07.2).
+        const own = view.kind === "denied" && !!identity?.roles.includes("analyst_signer");
+        return { view, outcomeOnly: own && await api.getSigningOutcome(id).then(() => true, () => false) };
+      }),
     { view: { kind: "loading" } }, [api, id],
   );
   // Replies to a superseded attempt are dropped, and a superseded signature stops before dispatch.
@@ -257,6 +262,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
       setError("原筆簽署尚待確認，請稍後再查。");
     } catch (failure) {
       if (current !== attempt.current) return;
+      if (failedState(failure).kind === "denied") return reload(); // The request went out, so the outcome page answers.
       setError(describe(failure));
     }
     setPending(false);
@@ -270,7 +276,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
     blockingReason: lostBatch ? "批次簽署結果待查，請先查詢原批次" : unknown ? "簽署結果待查，請先查詢原筆" : check.kind === "loading" ? "正在查詢本人簽署資格，暫不能簽署"
       : check.kind === "blocked" ? check.reason : reviewMissing ? "缺任一必要覆核，暫不能簽署" : blocker,
   };
-  const sent = view.kind === "ready" && (outcome || SENT.includes(view.value.state));
+  const sent = outcomeOnly || view.kind === "ready" && (outcome || SENT.includes(view.value.state));
   // Leaving before sending changes nothing. The research keeps its versions and conclusions.
   const research = preview ? `/reviews/${encodeURIComponent(preview.value.review_case_id)}`
     : view.kind === "ready" ? `/reports/${encodeURIComponent(view.value.report_id)}/versions` : "/reviews";
@@ -283,7 +289,7 @@ export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: 
         <ActionError error={error} />
         <SigningOutcome api={api} reportVersionId={id} onChanged={() => { setOutcome(true); refresh(); }} onRetry={() => { setOutcome(false); reload(); }} />
         {/* The exact package that was sent. Its button stays off. */}
-        <SignatureConfirmation state={view} signer={signer} onConfirmSign={() => undefined} onReload={reload} />
+        {!outcomeOnly && <SignatureConfirmation state={view} signer={signer} onConfirmSign={() => undefined} onReload={reload} />}
       </> : <>
         <section className="panel">
           <label>資格憑證 ID<input value={credentialId} disabled={pending || unknown || !!lostBatch} onChange={(event) => {

@@ -72,14 +72,16 @@ class SigningView:
             raise PlatformError(503, "RESEARCH_DEPENDENCY_UNAVAILABLE", "資料來源目前無法讀取。", retryable=True)
         return binding.repository.read(reader)
 
-    def _load(self, principal: Principal, version_id: str):
+    def _load(self, principal: Principal, version_id: str, *, outcome: bool = False):
         service = self.world.service("M07", "service")
         if service is None:
             raise PlatformError(503, "RESEARCH_DEPENDENCY_UNAVAILABLE", "簽署資料目前無法讀取。", retryable=True)
         context = ActorContext(str(principal.tenant_id), str(principal.actor_id), principal.roles, purpose="signing_view")
         try:
-            service.get_report_version(context, version_id)  # M07 decides who may read this version.
-            status = SigningDesk(service).signature_status(context, version_id)
+            # M07 decides who may read this version, and who may only follow the signature they gave.
+            status = SigningDesk(service).signature_status(context, version_id) if outcome else None
+            if not outcome:
+                service.get_report_version(context, version_id)
         except DomainError as exc:
             raise PlatformError(exc.status, exc.code, "無權限或找不到報告版本。") from exc
         tenant = context.tenant_id
@@ -191,7 +193,7 @@ class SigningView:
     # ---- S07.2 -----------------------------------------------------------
 
     def outcome(self, principal: Principal, version_id: str) -> dict[str, Any]:
-        version, report, _, case, signature = self._load(principal, version_id)
+        version, report, _, case, signature = self._load(principal, version_id, outcome=True)
         now = utc_now()
         reading = self._reading(version, signature, now)
         delivery = self._delivery(version, reading)

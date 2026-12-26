@@ -160,11 +160,13 @@ class SigningDesk:
         service = self.service
         service._authorize_staff(context, {"analyst", "analyst_signer", "analyst_reviewer", "compliance_reviewer"})
         report_version_id = require_uuid(report_version_id, "report_version_id")
+        correlation_id = service._correlation(None)
 
         def read(state: StoreState) -> dict[str, Any]:
-            service._check_access(state, context, "get_report_version", {"report_version_id": report_version_id})
-            version = service._stored_version(state, context.tenant_id, report_version_id)
             requests = self._requests(state, context.tenant_id, report_version_id)
+            self._check_outcome_access(state, context, report_version_id, requests)
+            version = service._stored_version(state, context.tenant_id, report_version_id)
+            service._audit(state, context, "get_signing_outcome", "report_version", version.id, version.version, correlation_id, "succeeded")
             signature = state.signatures.get((context.tenant_id, version.signature_id)) if version.signature_id else None
             revoked = next((row for (tenant, _), row in state.revocations.items()
                             if tenant == context.tenant_id and signature and row.signature_id == signature.id), None)
@@ -188,7 +190,23 @@ class SigningDesk:
                                   and version.status == "ready_to_sign" and "analyst_signer" in context.roles),
             }
 
-        return service.repository.read(read)
+        try:
+            return service.repository.atomic(read)
+        except DomainError as exc:
+            service._audit_failure(context, "get_signing_outcome", correlation_id, exc.code, report_version_id)
+            raise
+
+    def _check_outcome_access(
+        self, state: StoreState, context: ActorContext, report_version_id: str, requests: list[SignatureRequest],
+    ) -> None:
+        """Whoever reads the version, or the signer of the latest request when the version is closed to them."""
+        try:
+            self.service._check_access(state, context, "get_report_version", {"report_version_id": report_version_id})
+        except NotFoundError:
+            if not requests or requests[-1].signer_id != context.actor_id:
+                raise
+            self.service._check_access(state, context, "recover_signature", {
+                "signature_request_id": requests[-1].id, "report_version_id": report_version_id})
 
     def _attempt(self, state: StoreState, request: SignatureRequest) -> dict[str, Any]:
         receipts = sorted((
@@ -307,7 +325,10 @@ class SigningDesk:
                 except DomainError as exc:
                     changed.append({"report_version_id": item["report_version_id"], "code": exc.code})
             for item in exclusions:
-                service._check_access(state, context, "get_report_version", {"report_version_id": item["report_version_id"]})
+                try:  # The same rule as the list the signer chose from. A stopped item may still be left out.
+                    service._check_access(state, context, "request_analyst_signature", {"report_version_id": item["report_version_id"]})
+                except ConflictError:
+                    continue
             if changed:
                 raise SigningBatchChanged(changed)
             now = service._clock()

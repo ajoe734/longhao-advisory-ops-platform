@@ -112,9 +112,10 @@ class Desk:
     def sign(self, version, *, key=None):
         return self.post(f"/report-versions/{version['id']}/signature", self.body(version), etag=f'"{version["version"]}"', key=key)
 
-    def answer(self, version, request, result="verified", **change):
-        """The provider's signed callback for one session."""
-        evidence = {name: self.world.register_asset(f"{name} {uuid4()}", classification="research_confidential", asset_id=str(uuid4()))
+    def answer(self, version, request, result="verified", customer=None, **change):
+        """The provider's signed callback for one session. Evidence on a member report belongs to that member."""
+        evidence = {name: self.world.register_asset(f"{name} {uuid4()}", asset_id=str(uuid4()), customer_id=customer,
+                                                    classification="customer_confidential" if customer else "research_confidential")
                     for name in ("signed", "verification")}
         body = {
             "event_id": str(uuid4()), "signature_request_id": request["id"], "provider_session_ref": request["provider_session_ref"],
@@ -572,7 +573,39 @@ def test_member_research_is_private_from_download_to_signature(desk):
     assert client.get(f"{API}/report-versions/{draft['id']}", headers=auth("analyst-signer")).status_code == 404
     request = desk.sign(frozen)
     assert request.status_code == 202, request.text
+
+    # Once sent, the member's report is closed to the signer again. They follow only the request they made.
+    def closed():
+        for name in ("", "/signing-package", "/signing-candidates"):
+            desk.get(f"/report-versions/{frozen['id']}{name}", status=404)
+
+    closed()
     assert desk.outcome(frozen)["signature"]["state"] == "waiting"
+    desk.get(f"/report-versions/{frozen['id']}/signing-outcome", "analyst-2", status=404)
+    reads = desk.world.modules["M07"].repository.read(lambda state: [
+        (row.action, row.result) for row in state.audit_events if row.actor_id == SIGNER and row.aggregate_id == frozen["id"]])
+    assert ("m07.get_signing_outcome", "succeeded") in reads and ("m07.get_report_version", "rejected") in reads
+
+    # A sent item can still be left out of a batch by name. An unknown one cannot.
+    _, other = desk.ready(decision_handoff(client))
+    batch = {"items": [item(other)], "credential_id": desk.credential, "signing_intent_confirmed": True}
+    left_out = [{"report_version_id": frozen["id"], "reason_code": "signature_pending"}]
+    unknown = [{"report_version_id": str(uuid4()), "reason_code": "signature_pending"}]
+    assert desk.post("/signing-batches", {**batch, "exclusions": unknown}).status_code == 404
+    assert desk.post("/signing-batches", {**batch, "exclusions": left_out}).status_code == 202
+
+    # Confirmed as not signed, the same package is read again before a new confirmation (UC-07-B step 4).
+    desk.provider.settle(request.json()["provider_session_ref"], "failed")
+    assert desk.ask(frozen).json()["result"] == "failed"
+    assert desk.get(f"/report-versions/{frozen['id']}/signing-package")["report_text"] == "會員專屬合成研究。"
+    again = desk.sign(desk.get(f"/report-versions/{frozen['id']}"))
+    assert again.status_code == 202, again.text
+    closed()
+    member = desk.world.assets[frozen["report_asset_id"]].customer_id
+    assert member and desk.answer(frozen, again.json(), customer=member) == "accepted"
+    closed()
+    done = desk.outcome(frozen)
+    assert done["signature"]["state"] == "verified" and len(done["signature"]["attempts"]) == 2
 
 
 def test_uc06_d_an_adopted_decision_version_is_compared_before_any_new_confirmation(desk):

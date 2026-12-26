@@ -88,13 +88,14 @@ async function mount(t, options = {}) {
       if (path === base + "/signature-query") return server.query(post);
       throw new Error("unexpected POST " + path);
     }
+    if (path === base && server.closed) return problem(404, "resource_not_found");
     if (path === base) return Response.json(server.row, { headers: { ETag: `"${server.row.version}"` } });
     if (path.startsWith("/people/work-items")) return Response.json({ items: [], policy: {}, signing_qualification: {
       qualified: true, blocking_reason: null, tenant_id: id(11), actor_id: id(1), report_version_id: server.row.id, report_revision: server.row.version,
       credential_id: credential, valid_until: until, service_scope: { role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential", resource_id: server.row.id } } });
     if (path === base + "/signing-package") return server.package ? Response.json(server.package) : problem(503, "UNAVAILABLE");
     if (path === base + "/signing-candidates") return Response.json({ items: [{ ...server.row, title: "主報告", blocked_reason: null }, ...server.others] });
-    if (path === base + "/signing-outcome") return Response.json(server.outcome());
+    if (path === base + "/signing-outcome") return server.outcome ? Response.json(server.outcome()) : problem(404, "resource_not_found");
     if (path.startsWith("/signing-batches/by-request/")) return server.find(path);
     throw new Error("unexpected GET " + path);
   };
@@ -311,4 +312,28 @@ test("S07.2 a mismatched answer is isolated and offers no way to call it a succe
   assert.equal(link("檢視發布阻塞"), "#/operations/jobs");
   assert.ok(!button("查詢原簽署") && !button("返回簽署重試"));
   assert.equal(server.posts.length, 0);
+});
+
+test("S07.2 a member report closed after sending still shows its signer the outcome, and reopens for a retry", async t => {
+  const server = await mount(t, { closed: true, query: () => {
+    server.closed = false;
+    server.outcome = () => outcome(server.row, { state: "failed", can_query: false, can_retry: true });
+    return Response.json({ result: "failed" });
+  } });
+  assert.match(page(), /簽署結果與發布/);
+  assert.match(fact("signature"), /結果未知/);
+  assert.doesNotMatch(page(), /對客訊息|確認簽署/);
+  await click(button("查詢原簽署"));
+  assert.match(fact("signature"), /明確失敗/);
+  await click(button("返回簽署重試"));
+  await click(button("查詢本人簽署資格"));
+  assert.match(page(), /合成報告全文與風險揭露/);
+  assert.deepEqual(server.posts.map(row => row.path), [`/report-versions/${main.id}/signature-query`]);
+});
+
+test("S07.2 a report the signer never sent stays closed", async t => {
+  await mount(t, { closed: true, outcome: null });
+  assert.equal(document.querySelector("#outcome-title"), null);
+  assert.match(page(), /無權限或版本不存在。/);
+  assert.equal(button("確認簽署"), undefined);
 });
