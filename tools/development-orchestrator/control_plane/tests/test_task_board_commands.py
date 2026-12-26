@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from orchestrator_test_support import DispatchEnvironmentIsolation
+from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, resolve_dispatch_target
 
 from control_plane.usecases.task_board_commands import (
     TaskBoardCommandExecutor,
@@ -223,6 +226,108 @@ class DispatchedWorkerAcceptanceTests(DispatchEnvironmentIsolation, unittest.Tes
         self.assertFalse(result.ok)
         self.assertIn("Acceptance evidence is not required for TASK-001: unrequired_gate", result.error)
         self.assert_board_unchanged()
+
+
+class FailedEvidenceBoard(DispatchEnvironmentIsolation):
+    """Real Git candidate and board transactions. Only the lane roster is synthetic."""
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+            cwd=self.root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def setUp(self):
+        super().setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = {
+            "paths": {key: str(self.root / filename) for key, filename in (
+                ("status_file", "ai-status.json"), ("event_queue", "events.jsonl"),
+                ("activity_log", "activity.jsonl"), ("approval_queue", "approvals.json"),
+                ("task_briefs_dir", "briefs"), ("state_file", "state.json"),
+            )},
+            "agents": {name.lower(): {"id": name.lower(), "display_name": name,
+                                      "provider": name.lower(), "adapter": "codex"}
+                       for name in ("Codex", "Codex2")},
+            "providers": {}, "branch_strategy": {"worker_worktrees": {"enabled": True}},
+        }
+        roster = mock.patch("control_plane.infra.review_source.load_config", return_value=self.config)
+        roster.start()
+        self.addCleanup(roster.stop)
+        self.git("init", "-b", "dev")
+        self.git("commit", "--allow-empty", "-m", "Pinned product")
+        self.product = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/dev", self.product)
+        self.git("switch", "-c", "codex/tool")
+        self.git("commit", "--allow-empty", "-m", "Collect results", "-m", "LLM-Agent: Codex")
+        self.sha = self.git("rev-parse", "HEAD")
+        self.path = Path(self.config["paths"]["status_file"])
+        self.path.write_text(json.dumps({
+            "sprint": "test", "objective": "Evidence", "tasks": [{
+                "id": "TOOL", "owner": "Codex", "reviewer": "Codex2", "status": "in_progress",
+                "title": "Evidence tool", "phase": "test", "task_class": "implementation",
+                "candidate_lifecycle_version": 1, "mutates_canonical": True, "development_for": "PRODUCT",
+                "eligible_agents": {"owner": ["Codex"], "reviewer": ["Codex2"]},
+                "acceptance": [f"Keep product {self.product} fixed"], "required_acceptance": ["external"],
+            }],
+        }))
+        self.ci = dict(CANDIDATE_HEAD_SHA=self.sha, CANDIDATE_BRANCH="codex/tool",
+                       PR_URL="https://github.com/example/project/pull/5",
+                       CI_RUN_URL="https://github.com/example/project/actions/runs/7/job/8",
+                       CANDIDATE_CI_STATUS="failure", MERGE_SHA="")
+        self.call("handoff", "Codex2", "Review the evidence", CANDIDATE_SHA=self.sha,
+                  CANDIDATE_BRANCH=self.ci["CANDIDATE_BRANCH"], PR_URL=self.ci["PR_URL"])
+        self.assertEqual(self.decision().target_agent, "Codex2")
+        self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+        self.assertEqual(self.board()["handoffs"][-1]["status"], "done")
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.snapshot = {
+            "task_id": "TOOL", "kind": "failed_evidence", "product_sha": self.product,
+            **{k: self.task()[k] for k in ("owner", "reviewer", "candidate_sha", "candidate_generation",
+                                          "candidate_branch", "ci_status", "ci_sha", "ci_run_url",
+                                          "pr_url", "development_for")},
+        }
+
+    def board(self):
+        return json.loads(self.path.read_text())
+
+    def task(self):
+        return self.board()["tasks"][0]
+
+    def decision(self):
+        task = self.task()
+        return resolve_dispatch_target(task, {"TOOL": task}, ReadyDispatchPolicy())
+
+    def call(self, command, *args, actor="Codex", reject=False, **env):
+        before = self.path.read_bytes()
+        result = run_task_board_command(self.config, command, ["TOOL", *args], environ={"AI_NAME": actor, **env})
+        if reject:
+            self.assertFalse(result.ok, command)
+            self.assertEqual(self.path.read_bytes(), before)
+        else:
+            self.assertTrue(result.ok, result.error)
+
+    def request(self, **kwargs):
+        self.call("request-acceptance-review", "Review failed assertions", "receipt-7",
+                  ACCEPTANCE_REVIEW_SNAPSHOT_JSON=json.dumps(self.snapshot), **kwargs)
+
+
+class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
+    def test_frozen_handoff_survives_failure_and_explicit_reviewer_block(self):
+        self.call("blocker", "Evidence needs independent assessment", "Codex2")
+        self.assertIsNone(self.decision())
+        before = self.board()
+        self.request(actor="Supervisor")
+        self.assertEqual(self.decision().target_agent, "Codex2")
+        self.call("reconcile-candidate", actor="Supervisor", **self.ci)
+        self.assertEqual(self.decision().target_agent, "Codex2")
+        self.assertEqual(self.board()["blockers"], before["blockers"])
+        task = self.task()
+        request = task.pop("acceptance_review_request")
+        self.assertEqual(request["product_sha"], self.product)
+        self.assertEqual(task, before["tasks"][0])
 
 
 if __name__ == "__main__":
