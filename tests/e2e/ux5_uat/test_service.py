@@ -531,7 +531,7 @@ FLOW_FAULTS = {
     "asked_again": ("missing service interruption", lambda t, w: t["flow"].update(confirms=3)),
     "write_missing": ("wrong service flow writes", lambda t, w: w["flow"]["http"].pop()),
     "booked_twice": ("wrong service flow write", lambda t, w: w["flow"]["http"][1].update(replayed=False)),
-    "new_key": ("wrong service flow replay|missing", lambda t, w: w["flow"]["http"][1].update(key="other")),
+    "new_key": ("wrong service flow replay", lambda t, w: w["flow"]["http"][1].update(key="other")),
     "conflict_accepted": ("wrong service flow write", lambda t, w: w["flow"]["http"][6].update(status=200)),
     "conflict_not_stale": ("wrong service flow conflict", lambda t, w: w["flow"]["http"][6].update(etag='"3"')),
     "stale_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][0].update(at=t["checks"][0]["started"])),
@@ -615,7 +615,7 @@ def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
     if code == 1:
         assert row["reason"] == "1440 reload interaction" and "service-failure-1440.png" in row["evidence"]
     if code == 0:
-        assert len(row["evidence"]) == 2 + len(IMAGES) * len(receipt.WIDTHS)
+        assert len(row["evidence"]) == 2 + len(IMAGES) * len(receipt.WIDTHS) + len(receipt.SERVICE_FLOW)
         assert invoke([*verify, "--require-full"]).returncode == 2
         for change in (dict(executed=0), dict(skipped=1), dict(evidence={})):
             with pytest.raises(ValueError, match="receipt differs"):

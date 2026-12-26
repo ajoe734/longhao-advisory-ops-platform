@@ -1176,7 +1176,7 @@ def service_flow(folder, trace, world, evidence):
                 and row["replayed"] is replayed and f"/{case}/" in row["path"] and row["key"] and row["etag"]
                 and start <= datetime.fromisoformat(row["at"]) <= end, "wrong service flow write")
         previous = world["http"][i - 1]
-        require(row["key"] not in keys if not replayed else keys[row["key"]] == i - 1
+        require(row["key"] not in keys if not replayed else keys.get(row["key"]) == i - 1
                 and all(row[k] == previous[k] for k in ("path", "etag", "actor")), "wrong service flow replay")
         keys[row["key"]] = i
     conflicting, refused = world["http"][5:7]
