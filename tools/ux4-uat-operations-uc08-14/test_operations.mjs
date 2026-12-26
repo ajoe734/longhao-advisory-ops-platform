@@ -1,0 +1,649 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  EXECUTION_ORDER,
+  EXPECTED_PRODUCT_SHA,
+  EXPECTED_TOOL_SHA,
+  EXPECTED_UAT_PR,
+  HANDLERS,
+  SCHEMA,
+  SCOPES,
+  findEditablePriceInputs,
+  parseDeliveryDetailHeader,
+  parseMemberWorkspaceStatus,
+  parsePublicationOriginalCard,
+  selectExecutionPlan,
+  validateEvidenceBundle,
+  verifyPublicationMatchesDelivery,
+} from "./operations.mjs";
+import { SCOPES as DEV7_SCOPES } from "../ux4-uat-operations-windows/operations.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, "../..");
+const RUN_OPERATIONS = join(HERE, "run_operations.py");
+const MANUAL_MATRIX = join(REPO_ROOT, "tests/e2e/ux4_uat/windows/manual_matrix.json");
+
+const SETUP_COMMANDS = [
+  "node", "npm", "product", "archive", "venv",
+  "dependencies", "admin", "build", "fixture", "browser",
+];
+
+const FAKE_PNG = Buffer.concat([
+  Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x05, 0xa0, 0x00, 0x00, 0x03, 0x84,
+  ]),
+  Buffer.alloc(96, 0x41),
+  Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]),
+]);
+
+function sha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function makePassedItem(id, images, dir) {
+  const beforeName = `${id}-before.png`;
+  const afterName = `${id}-after.png`;
+  const pngBefore = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from(id + "B"), FAKE_PNG.subarray(40 + id.length + 1)]);
+  const pngAfter = Buffer.concat([FAKE_PNG.subarray(0, 40), Buffer.from(id + "A"), FAKE_PNG.subarray(40 + id.length + 1)]);
+  const beforeHash = sha256(pngBefore);
+  const afterHash = sha256(pngAfter);
+  images[beforeName] = beforeHash;
+  images[afterName] = afterHash;
+  if (dir) {
+    writeFileSync(join(dir, beforeName), pngBefore);
+    writeFileSync(join(dir, afterName), pngAfter);
+  }
+  return {
+    id,
+    frame: "F11",
+    role: "service-agent",
+    roles_used: ["service-agent"],
+    action: "synthetic action",
+    expected: "synthetic expected",
+    start_ref: "model.delivery",
+    status: "passed",
+    ui_interactions: [{ type: "click", target: "簽署與受眾快照" }],
+    assertions: [{ check: "dom_ok", passed: true, expected: "ok", actual: "ok" }],
+    http_responses: [{ method: "GET", path: "/api/v1/publications", status: 200 }],
+    original_ids: {
+      publication_id: "00000000-0000-0000-0000-000000000001",
+      publication_version: 1,
+      entitlement_version: "1",
+    },
+    screenshots: {
+      before: { file: beforeName, sha256: beforeHash },
+      after: { file: afterName, sha256: afterHash },
+      failure: null,
+      extra: [],
+    },
+    not_run_reason: null,
+    missing_prerequisites: [],
+    first_failure_assertion: null,
+    defect_classification: null,
+    product_card: null,
+    product_file: null,
+    dev_fix_commit: null,
+  };
+}
+
+function buildBundle(dir, scope, mutator) {
+  const images = {};
+  const ids = SCOPES[scope];
+  const items = ids.map(id => makePassedItem(id, images, dir));
+  const ops = {
+    schema: SCHEMA,
+    origin: "http://127.0.0.1:45678",
+    platform: "win32",
+    channel: "msedge",
+    edge: "159.0.4402.55",
+    viewport: [1440, 900],
+    ready: { environment: "test", provider_mode: "synthetic", loaded_modules: 14 },
+    product_sha: EXPECTED_PRODUCT_SHA,
+    tool_sha: EXPECTED_TOOL_SHA,
+    uat_pr: EXPECTED_UAT_PR,
+    scope,
+    records_sha256: "a".repeat(64),
+    outcome: "finished",
+    images,
+    items,
+  };
+  const statusMap = Object.fromEntries(items.map(i => [i.id, i.status]));
+  const receipt = {
+    schema: SCHEMA,
+    uat_pr: EXPECTED_UAT_PR,
+    product_sha: EXPECTED_PRODUCT_SHA,
+    tool_sha: EXPECTED_TOOL_SHA,
+    runner_sha: "b".repeat(40),
+    scope,
+    expected_ids: ids,
+    matrix_sha256: "c".repeat(64),
+    records_sha256: ops.records_sha256,
+    operations_sha256: "",
+    system: "Windows",
+    windows: "10.0.26100",
+    python: "3.12.10",
+    node: "v24.24.0",
+    edge: ops.edge,
+    origin: ops.origin,
+    started_utc: "2026-12-26T01:00:00+00:00",
+    ended_utc: "2026-12-26T01:05:00+00:00",
+    stage: "closed",
+    commands: Object.fromEntries(SETUP_COMMANDS.map(c => [c, 0])),
+    summary: {
+      total: ids.length,
+      passed: ids.length,
+      failed: 0,
+      not_run: 0,
+      remaining_manual_matrix_not_run: 159 - ids.length,
+      remaining_prototype_nav_not_run: 231,
+    },
+    item_statuses: statusMap,
+    visual_review_required: true,
+    acceptance: "pending",
+  };
+  if (mutator) mutator({ ops, receipt, dir });
+  const opsRaw = Buffer.from(JSON.stringify(ops, null, 2), "utf8");
+  const opsPath = join(dir, "operations.json");
+  writeFileSync(opsPath, opsRaw);
+  if (!receipt.operations_sha256) receipt.operations_sha256 = sha256(opsRaw);
+  const receiptRaw = Buffer.from(JSON.stringify(receipt, null, 2), "utf8");
+  writeFileSync(join(dir, "operations-receipt.json"), receiptRaw);
+  return { ops, opsPath, receipt, receiptHash: sha256(receiptRaw) };
+}
+
+function runPyValidate(opsPath, scope, extraArgs = []) {
+  return spawnSync(
+    "python3",
+    [
+      "-B", RUN_OPERATIONS,
+      "--validate-ops", opsPath,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", scope,
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+}
+
+function runVerify(dir, receiptHash, scope, extraArgs = []) {
+  return spawnSync(
+    "python3",
+    [
+      "-B", RUN_OPERATIONS,
+      "--verify", dir,
+      "--sha256", receiptHash,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", scope,
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+}
+
+function withTemp(fn) {
+  const dir = mkdtempSync(join(tmpdir(), "ux4-uc08-14-test-"));
+  try {
+    fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("scopes cover UC-08.entry (1) and UC-08..UC-14 (35) with zero DEV-7 overlap and strict selection", () => {
+  assert.deepEqual(SCOPES["uc08-entry"], ["UC-08.entry"]);
+  assert.equal(SCOPES["uc08-uc14"].length, 35);
+  assert.equal(new Set(SCOPES["uc08-uc14"]).size, 35);
+  const dev7Set = new Set(DEV7_SCOPES["uc01-uc07"]);
+  for (const id of SCOPES["uc08-uc14"]) {
+    assert.match(id, /^UC-(0[89]|1[0-4])\.(entry|normal|exception|return|recovered)$/);
+    assert.equal(dev7Set.has(id), false, `${id} must not overlap DEV-7`);
+  }
+  assert.deepEqual(selectExecutionPlan("uc08-entry", SCOPES, EXECUTION_ORDER), ["UC-08.entry"]);
+  assert.deepEqual(selectExecutionPlan("uc08-uc14", SCOPES, EXECUTION_ORDER), EXECUTION_ORDER);
+  assert.throws(() => selectExecutionPlan("uc01-uc07", SCOPES, EXECUTION_ORDER), /unknown scope/);
+  assert.throws(() => selectExecutionPlan("uc08-uc14", DEV7_SCOPES), /unknown scope/);
+});
+
+test("all 35 IDs exist in read-only manual_matrix.json and UC-09.return mentions UC10/X2", () => {
+  const matrix = JSON.parse(readFileSync(MANUAL_MATRIX, "utf8"));
+  for (const id of SCOPES["uc08-uc14"]) {
+    const entry = matrix[id];
+    assert.ok(entry, `missing manual_matrix.json entry for ${id}`);
+    for (const field of ["frame", "role", "action", "expected", "start_ref", "gap"]) {
+      assert.equal(typeof entry[field], "string");
+      assert.ok(entry[field].trim().length > 0, `${id}.${field} is empty`);
+    }
+  }
+  assert.match(matrix["UC-09.return"].gap, /UC10/);
+  assert.match(matrix["UC-09.return"].gap, /X2/);
+});
+
+test("EXECUTION_ORDER is exact 35-item permutation with UC-09.return after UC-10 and matches Python", () => {
+  assert.equal(EXECUTION_ORDER.length, 35);
+  assert.deepEqual([...EXECUTION_ORDER].sort(), [...SCOPES["uc08-uc14"]].sort());
+
+  const idx = id => EXECUTION_ORDER.indexOf(id);
+  const revokeIdx = idx("UC-09.return");
+  for (const prereq of [
+    "UC-09.entry", "UC-09.normal", "UC-09.exception",
+    "UC-10.entry", "UC-10.normal", "UC-10.exception", "UC-10.return", "UC-10.recovered",
+  ]) {
+    assert.ok(idx(prereq) < revokeIdx, `${prereq} must run before UC-09.return`);
+  }
+  assert.ok(revokeIdx < idx("UC-09.recovered"), "UC-09.return must run before UC-09.recovered");
+
+  const pyRes = spawnSync(
+    "python3",
+    [
+      "-B", "-c",
+      [
+        "import importlib.util, json",
+        `spec = importlib.util.spec_from_file_location('m', ${JSON.stringify(RUN_OPERATIONS)})`,
+        "m = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(m)",
+        "print(json.dumps(list(m.EXECUTION_ORDER)))",
+      ].join("; "),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(pyRes.status, 0, pyRes.stderr);
+  assert.deepEqual(JSON.parse(pyRes.stdout), EXECUTION_ORDER);
+});
+
+test("UC-08.entry DOM parsers and matcher accept matching values and reject mismatches", () => {
+  const pubText = [
+    "原內容",
+    "狀態：published",
+    "受眾人數：1",
+    "報告版本：ver-2222",
+    "有效期限：2026/12/31 23:59:59",
+  ].join("\n");
+  const delText = [
+    "重驅與收件對帳",
+    "pub-1111",
+    "目前狀態：delivered・已嘗試 1 次・上次 provider ref：msg-9",
+    "會員 cust-5555 · 交付 del-6666",
+    "權益 ent-7777 · 快照版本 3",
+  ].join("\n");
+
+  const pubParsed = parsePublicationOriginalCard(pubText);
+  const delParsed = parseDeliveryDetailHeader(delText);
+  const model = {
+    publication: "pub-1111",
+    version: "ver-2222",
+    customer: "cust-5555",
+    delivery: "del-6666",
+    entitlement: "ent-7777",
+  };
+  assert.equal(verifyPublicationMatchesDelivery(pubParsed, delParsed, model).allMatched, true);
+
+  assert.equal(verifyPublicationMatchesDelivery({ ...pubParsed, state: "draft" }, delParsed, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery({ ...pubParsed, reportVersionId: "ver-WRONG" }, delParsed, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery({ ...pubParsed, recipientCount: 2 }, delParsed, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery(pubParsed, { ...delParsed, publicationId: "pub-WRONG" }, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery(pubParsed, { ...delParsed, entitlementId: "ent-WRONG" }, model).allMatched, false);
+  assert.equal(verifyPublicationMatchesDelivery(pubParsed, { ...delParsed, customerId: "cust-WRONG" }, model).allMatched, false);
+  const missingVersion = parseDeliveryDetailHeader(delText.replace("快照版本 3", "快照版本 未提供"));
+  assert.equal(missingVersion.entitlementVersion, null);
+  assert.equal(verifyPublicationMatchesDelivery(pubParsed, missingVersion, model).allMatched, false);
+});
+
+test("HANDLERS covers all 35 UC-08..UC-14 items and helper parsers enforce strict contracts", () => {
+  assert.deepEqual(Object.keys(HANDLERS).sort(), [...SCOPES["uc08-uc14"]].sort());
+  assert.deepEqual(parseMemberWorkspaceStatus("專屬投組可使用・工作區版本 4"), {
+    statusLabel: "專屬投組可使用",
+    version: 4,
+  });
+  assert.deepEqual(parseMemberWorkspaceStatus("待會員確認資料用途・工作區版本 5"), {
+    statusLabel: "待會員確認資料用途",
+    version: 5,
+  });
+  assert.deepEqual(parseMemberWorkspaceStatus("invalid"), { statusLabel: null, version: null });
+
+  const safeControls = [
+    { name: "", id: "", type: "text", disabled: false, readOnly: false, label: "原契約 ID（僅升級填寫）" },
+    { name: "", id: "", type: "checkbox", disabled: false, readOnly: false, label: "模型 1200.00 TWD" },
+  ];
+  assert.deepEqual(findEditablePriceInputs(safeControls), []);
+  const badControls = [
+    { name: "custom_price", id: "price", type: "number", disabled: false, readOnly: false, label: "自訂售價" },
+  ];
+  assert.equal(findEditablePriceInputs(badControls).length, 1);
+});
+
+test("valid uc08-entry and uc08-uc14 bundles pass shared JS and Python validation and --verify", () => {
+  for (const scope of ["uc08-entry", "uc08-uc14"]) {
+    withTemp(dir => {
+      const { ops, opsPath, receiptHash } = buildBundle(dir, scope);
+      assert.deepEqual(validateEvidenceBundle(ops, scope, SCOPES), []);
+
+      const valRes = runPyValidate(opsPath, scope, ["--folder", dir]);
+      assert.equal(valRes.status, 0, valRes.stderr || valRes.stdout);
+      const valOut = JSON.parse(valRes.stdout);
+      assert.equal(valOut.summary.total, SCOPES[scope].length);
+      assert.equal(valOut.summary.passed, SCOPES[scope].length);
+      assert.equal(valOut.summary.remaining_manual_matrix_not_run, 159 - SCOPES[scope].length);
+      assert.equal(valOut.summary.remaining_prototype_nav_not_run, 231);
+
+      const verRes = runVerify(dir, receiptHash, scope);
+      assert.equal(verRes.status, 0, verRes.stderr || verRes.stdout);
+      const verOut = JSON.parse(verRes.stdout);
+      assert.equal(verOut.schema, SCHEMA);
+      assert.equal(verOut.passed, SCOPES[scope].length);
+      assert.equal(verOut.images_verified, SCOPES[scope].length * 2);
+      assert.equal(verOut.acceptance, "pending");
+    });
+  }
+});
+
+test("rejects missing item, duplicate item, wrong SHA, tampered PNG, and unexpected 4xx", () => {
+  withTemp(dir => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-uc14", ({ ops, dir }) => {
+      const removed = ops.items.pop();
+      delete ops.images[removed.screenshots.before.file];
+      delete ops.images[removed.screenshots.after.file];
+      rmSync(join(dir, removed.screenshots.before.file));
+      rmSync(join(dir, removed.screenshots.after.file));
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-uc14", SCOPES).some(e => e.includes("missing id")));
+    assert.match(runPyValidate(opsPath, "uc08-uc14", ["--folder", dir]).stderr, /missing item ids/);
+    assert.match(runVerify(dir, receiptHash, "uc08-uc14").stderr, /missing item ids/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items.push({ ...ops.items[0] });
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("duplicate id")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /duplicate item id/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /duplicate item id/);
+  });
+
+  const wrongSha = "0".repeat(40);
+  withTemp(dir => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops, receipt }) => {
+      ops.product_sha = wrongSha;
+      receipt.product_sha = wrongSha;
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("product_sha")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /product_sha mismatch/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /product_sha mismatch/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops, receipt }) => {
+      ops.tool_sha = wrongSha;
+      receipt.tool_sha = wrongSha;
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("tool_sha")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /tool_sha mismatch/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /tool_sha mismatch/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops, receipt }) => {
+      ops.uat_pr = 999;
+      receipt.uat_pr = 999;
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("uat_pr")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /uat_pr mismatch/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /uat_pr mismatch/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry");
+    const targetPng = join(dir, ops.items[0].screenshots.after.file);
+    const bytes = Buffer.from(FAKE_PNG);
+    bytes[50] ^= 0xff;
+    writeFileSync(targetPng, bytes);
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /sha256 mismatch/);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /sha256 mismatch/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].http_responses.push({
+        method: "POST",
+        path: "/api/v1/deliveries/reconcile",
+        status: 422,
+        request_body: { reason_code: "bad" },
+      });
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("unexpected 4xx")));
+    assert.match(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).stderr, /unexpected 4xx/i);
+    assert.match(runVerify(dir, receiptHash, "uc08-entry").stderr, /unexpected 4xx/i);
+  });
+
+  withTemp(dir => {
+    const { ops, receiptHash } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].http_responses.push({
+        method: "POST",
+        path: "/api/v1/member-portfolios/x/portfolio",
+        status: 404,
+        expected: true,
+        if_match: '"2"',
+        request_body: { source_snapshot_id: "00000000-0000-0000-0000-000000000099" },
+      });
+    });
+    assert.deepEqual(validateEvidenceBundle(ops, "uc08-entry", SCOPES), []);
+    const res = runVerify(dir, receiptHash, "uc08-entry");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
+});
+
+test("rejects passed item without UI interaction, missing screenshot, or missing original version", () => {
+  withTemp(dir => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].ui_interactions = [];
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("UI interaction")));
+    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /real UI interaction/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].screenshots.before = null;
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("before and after")));
+    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /missing before screenshot/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].screenshots.after = null;
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("before and after")));
+    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /missing after screenshot/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].original_ids = { report_version_id: "00000000-0000-0000-0000-000000000002" };
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => /original version/i.test(e)));
+    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /original version/i);
+  });
+});
+
+test("rejects invalid status, incomplete not_run, and incomplete failed records", () => {
+  withTemp(dir => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].status = "captured";
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("invalid status")));
+    assert.notEqual(runPyValidate(opsPath, "uc08-entry", ["--folder", dir]).status, 0);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].status = "not_run";
+      ops.items[0].not_run_reason = "";
+      ops.items[0].missing_prerequisites = [];
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("not_run_reason")));
+    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /not_run_reason/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].status = "failed";
+      ops.items[0].first_failure_assertion = "";
+      ops.items[0].defect_classification = "product";
+      ops.items[0].product_card = "";
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("first_failure_assertion")));
+    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /first_failure_assertion/);
+  });
+
+  withTemp(dir => {
+    const { ops, opsPath } = buildBundle(dir, "uc08-entry", ({ ops }) => {
+      ops.items[0].status = "failed";
+      ops.items[0].first_failure_assertion = "dom mismatch";
+      ops.items[0].defect_classification = "product";
+      ops.items[0].product_card = "";
+    });
+    assert.ok(validateEvidenceBundle(ops, "uc08-entry", SCOPES).some(e => e.includes("product_card")));
+    const res = runPyValidate(opsPath, "uc08-entry", ["--folder", dir]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /product_card/);
+  });
+});
+
+const README_REL = "tools/ux4-uat-operations-uc08-14/README.md";
+const WORKFLOW_REL = ".github/workflows/ux4-uat-operations-uc08-14-windows.yml";
+const OPS_MJS_REL = "tools/ux4-uat-operations-uc08-14/operations.mjs";
+const RUN_PY_REL = "tools/ux4-uat-operations-uc08-14/run_operations.py";
+
+function git(cwd, ...args) {
+  const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(res.status, 0, `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+  return res.stdout.trim();
+}
+
+function writeRepoFile(repoDir, relPath, content) {
+  const full = join(repoDir, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content, "utf8");
+}
+
+function makeDev8ReadmeFixture({ evidenceSha, failedId = "UC-10.return", collectExit = 1 }) {
+  const rows = SCOPES["uc08-uc14"].map(id => {
+    if (failedId && id === failedId) {
+      return `| \`${id}\` | \`failed\` | \`tester\` | \`POST 422\` | \`${id}.png\` | **產品缺陷（\`UX4-MEMBER\`）**：詳見下節 |`;
+    }
+    return `| \`${id}\` | \`passed\` | \`tester\` | \`GET 200\` | \`${id}.png\` | synthetic ok |`;
+  });
+  const passed = failedId ? 34 : 35;
+  const failed = failedId ? 1 : 0;
+  return [
+    "# Fixture DEV-8 README",
+    "",
+    "| 項目 | 值 |",
+    "| --- | --- |",
+    `| 工具基準／PR #120 候選 \`C\` | \`${EXPECTED_TOOL_SHA}\`（\`refs/pull/120/head\`） |`,
+    `| 受測產品合併版 \`M\` | \`${EXPECTED_PRODUCT_SHA}\`（PR \`#120\`） |`,
+    "",
+    "## 執行紀錄",
+    "",
+    "| 項目 | 結果 |",
+    "| --- | --- |",
+    `| 收證提交（Commit A） | \`${evidenceSha}\` |`,
+    "| Run／attempt | [51900000000](https://example.invalid/runs/51900000000)／1 |",
+    `| 主控台 Operations Receipt SHA-256 | \`${"5".repeat(64)}\` |`,
+    `| 35 項結果統計 | **\`passed: ${passed}\`、\`failed: ${failed}\`、\`not_run: 0\`** |`,
+    `| \`collect\` 退出碼 | \`${collectExit}\`（synthetic status） |`,
+    "",
+    "## 35 項逐項結果",
+    "",
+    "| ID | 狀態 | 角色 | HTTP 狀態 | 截圖原件 | 說明／缺件／產品缺陷 |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    "",
+  ].join("\n");
+}
+
+function runCheckSkip(repoDir, headSha, scope = "uc08-uc14", extraArgs = []) {
+  const res = spawnSync(
+    "python3",
+    [
+      "-B", RUN_OPERATIONS,
+      "--check-skip", repoDir,
+      "--head-sha", headSha,
+      "--candidate-sha", EXPECTED_TOOL_SHA,
+      "--product-sha", EXPECTED_PRODUCT_SHA,
+      "--uat-pr", String(EXPECTED_UAT_PR),
+      "--scope", scope,
+      ...extraArgs,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
+test("check-skip via shared BatchConfig handles DEV-8 README-only Commit B and rejects non-README changes", () => {
+  withTemp(repoDir => {
+    git(repoDir, "init");
+    git(repoDir, "config", "user.name", "Test User");
+    git(repoDir, "config", "user.email", "test@example.invalid");
+    git(repoDir, "config", "core.autocrlf", "false");
+    writeRepoFile(repoDir, WORKFLOW_REL, "name: dev8\n");
+    writeRepoFile(repoDir, OPS_MJS_REL, "// ops v1\n");
+    writeRepoFile(repoDir, RUN_PY_REL, "# py v1\n");
+    writeRepoFile(repoDir, README_REL, "# initial\n");
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "Commit A");
+    const shaA = git(repoDir, "rev-parse", "HEAD");
+
+    writeRepoFile(repoDir, README_REL, makeDev8ReadmeFixture({ evidenceSha: shaA }));
+    git(repoDir, "add", README_REL);
+    git(repoDir, "commit", "-m", "Commit B README only");
+    const shaB = git(repoDir, "rev-parse", "HEAD");
+
+    const summaryPath = join(repoDir, "summary.md");
+    const ok = runCheckSkip(repoDir, shaB, "uc08-uc14", ["--summary-file", summaryPath]);
+    assert.equal(ok.skip, true, ok.reason);
+    const summary = readFileSync(summaryPath, "utf8");
+    assert.ok(summary.includes("UX4-UAT-DEV-8"));
+    assert.ok(summary.includes("UC-10.return"));
+    assert.ok(summary.includes("UX4-MEMBER"));
+    assert.ok(summary.includes(README_REL));
+
+    const partial = runCheckSkip(repoDir, shaB, "uc08-entry");
+    assert.equal(partial.skip, false);
+    assert.match(partial.reason, /uc08-uc14/i);
+
+    writeRepoFile(repoDir, OPS_MJS_REL, "// ops v2\n");
+    git(repoDir, "add", OPS_MJS_REL);
+    git(repoDir, "commit", "-m", "Touch ops");
+    const shaC = git(repoDir, "rev-parse", "HEAD");
+    const bad = runCheckSkip(repoDir, shaC);
+    assert.equal(bad.skip, false);
+    assert.match(bad.reason, /non-README changes/i);
+  });
+});
