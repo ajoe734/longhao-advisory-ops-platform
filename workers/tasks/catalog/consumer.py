@@ -48,5 +48,7 @@ class CatalogConsumer:
                     raise PlatformError(409, "CATALOG_EVENT_REPLAY_MISMATCH")
                 return Result("duplicate", existing[1])
             code = self.apply(envelope)
+            if code is None:
+                return Result("retry", "catalog_source_unavailable")
             self._inbox[key] = (digest, code)
             return Result("applied", code)

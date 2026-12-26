@@ -375,3 +375,61 @@ def test_composed_catalog_relay_preserves_intake_and_does_not_reassess_copy(asse
     assert not world.modules["M05"].repository.snapshot().jobs
     assert world.relay() == 0
     assert world.modules["M05"].consumer.consume(events[-1]).status == "duplicate"
+
+
+def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(assembled, monkeypatch):
+    from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_configuration
+    from qa.test_ux_v4_matching import catalog, matching_snapshot, ready_profile
+
+    world = existing_world(assembled.http.app.state.runtime)
+    seed = Seeder(assembled.http, world)
+    config = seed_configuration(seed)
+    first = onboard_customer(seed, config, "member-a", "合成甲", "+886900000101")
+    second = onboard_customer(seed, config, "member-b", "合成乙", "+886900000102", stop_after="screening")
+    for customer in (first, second):
+        ready_profile(assembled.http, world, customer)
+    now = datetime.now(timezone.utc)
+    listings, offers = catalog({"configuration": config}, now)
+    world.service("M03", "matching_inputs").set_catalog(
+        [replace(listings[0], portfolio_ref=MODEL)], [replace(offers[0], portfolio_ref=MODEL)])
+    assembled.advance(assembled.receive())
+    before = matching_snapshot(world, first)
+    unaffected = matching_snapshot(world, second)
+    assert before[0].runs[-1].decision.eligible[MODEL].listing.listing_version == 1
+
+    # The provider links a real synthetic M02 service, not a customer ID supplied by staff.
+    assembled.links.replace(MODEL, [
+        ServiceLink(TENANT, MODEL, "active_service", UUID(first["contract_service_id"]), 1),
+        ServiceLink(TENANT, MODEL, "contract_terminated", UUID(ENDED), 1),
+    ])
+    body = catalog_snapshot(str(uuid4()), source_version=2)
+    body["source_occurred_at"] = body["performance_snapshot"]["as_of"] = iso(now)
+    body["risk_snapshot"].update(risk_level="high", as_of=iso(now))
+    waiting = assembled.advance(signed_ingest(assembled.http, body, uuid4().hex).json(), STEPS[:2])
+    effective = now + timedelta(hours=1)
+    response = assembled.review(waiting, "compliance-reviewer", "compliance_approved", effective_at=iso(effective),
+                                **treatment(assembled.impact(waiting)))
+    assert response.status_code == 200, response.text
+    decision = response.json()
+    event, = [e for e in world.events if e["event_type"] == "portfolio.catalog_reassessment_required"]
+    assert event["payload"]["affected_service_refs"] == [first["contract_service_id"]]
+    delivery, = [d for d in world.deliveries if d.event_id == event["event_id"]]
+    assert (delivery.target, delivery.status) == ("M03", "applied"), world.failures
+    assembled.sync.acknowledge(decision["id"], decision["reviews"][-1]["id"])
+    checked = assembled.call("product-operator", "POST", f"{BASE}/{decision['id']}/sync-checks",
+                             version=decision["version"], json={})
+    assert checked.json()["sync_check"]["result"] == "accepted" and not checked.json()["customer_visible"]
+    assert matching_snapshot(world, first) == before and matching_snapshot(world, second) == unaffected
+    monkeypatch.setattr(world.service("M03", "matching"), "clock", lambda: effective)
+    monkeypatch.setattr(world.service("M05", "catalog"), "_clock", lambda: effective)
+    world.tick()
+    after = matching_snapshot(world, first)
+    assert [len(after[i]) - len(before[i]) for i in (1, 2)] == [1, 1]
+    assert after[0].runs[:-1] == before[0].runs
+    candidate, = after[0].runs[-1].decision.candidates
+    assert (candidate.listing.listing_version, candidate.reason) == (2, "risk_outside_profile")
+    assert world.modules["M03"].consumer.consume(event).status == "duplicate"
+    world.tick()
+    assert matching_snapshot(world, first) == after
+    assert matching_snapshot(world, second) == unaffected
+    assert not world.failures

@@ -181,6 +181,10 @@ class PlatformRuntime:
             except Exception:
                 statuses.append(ModuleStatus(module_id, slug, title, "broken", "MODULE_REGISTRATION_FAILED"))
         self.module_statuses = statuses
+        if self.config.synthetic_providers:
+            from longhao_platform.synthetic_projections import bind_catalog_matching
+
+            bind_catalog_matching(self)
         for status in statuses:
             source = DEFAULT_SOURCES.get(status.module_id)
             if (status.status == "loaded" and source is not None
