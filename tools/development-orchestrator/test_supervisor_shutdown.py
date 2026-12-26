@@ -143,6 +143,30 @@ class RealSupervisorSigtermTests(unittest.TestCase):
             paths[key] = str(target)
         config["paths"] = paths
         config.setdefault("supervisor", {})["poll_interval_seconds"] = 0.5
+        # Keep the real-process shutdown test isolated from host CLI logins and
+        # external GitHub calls; tick 1 probes every configured CLI provider via
+        # `load_provider_report -> provider_capabilities`.
+        inbox_path = root / ".llm-inbox" / "test-worker.md"
+        inbox_path.parent.mkdir(parents=True, exist_ok=True)
+        config["agents"] = {
+            "test_worker": {
+                "display_name": "TestWorker",
+                "provider": "test_worker",
+                "adapter": "file_inbox",
+                "wake_template": "tools/development-orchestrator/templates/wakeup.txt",
+                "file_inbox_path": str(inbox_path),
+            }
+        }
+        config["providers"] = {
+            "test_worker": {
+                "delivery_mode": "file_inbox",
+                "file_inbox": {
+                    "path": str(inbox_path),
+                    "open_in_vscode": False,
+                },
+            }
+        }
+        config.setdefault("github_bus", {})["enabled"] = False
 
         Path(paths["status_file"]).write_text('{"tasks": []}\n', encoding="utf-8")
         Path(paths["approval_queue"]).write_text(
@@ -160,6 +184,13 @@ class RealSupervisorSigtermTests(unittest.TestCase):
             state_path = Path(json.loads(config_path.read_text())["paths"]["state_file"])
             pid_path = state_path.parent / "supervisor.pid"
 
+            # Point status-root resolution at tmpdir so `common.load_config`
+            # does not deep-merge the host's `.orchestrator/config.local.json`.
+            child_env = {
+                **os.environ,
+                "ORCH_STATUS_ROOT": str(root),
+                "AI_STATUS_ROOT": str(root),
+            }
             proc = subprocess.Popen(
                 [
                     sys.executable,
@@ -170,6 +201,7 @@ class RealSupervisorSigtermTests(unittest.TestCase):
                     "--quiet",
                 ],
                 cwd=str(TOOL_DIR),
+                env=child_env,
                 start_new_session=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
