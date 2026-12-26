@@ -158,6 +158,7 @@ G6[credential_expiry] assignee_matches=True sup.signing_block=PEOPLE_ROLE_OUT_OF
 | S19.1–S19.3、S21.1 模式、專屬狀態與遮罩 | `ux5State.ts`、`Ux5ScreenPanel.tsx`、`PeopleWorkbench.tsx`、`styles.css` | UX4 無模式／無遮罩 → UX5 四畫面專屬狀態、TBD 註記、三狀態分離、外部撤權未知、模式切換草稿保護 | `npm run build --prefix apps/admin`（0）；既有 93/93（0）＋新增 6/6（0） | 1440×900 實機瀏覽器截圖待 Windows Edge 環境（本 VM 禁止 playwright／dev server） |
 | G6 三案例重現與共用契約提案 | 第 5 節；`api/build_contracts.py` `PeopleWorkItem`（未動） | 三案例皆回 `sup.signing_block=PEOPLE_ROLE_OUT_OF_SCOPE` | G6 三案例腳本（0） | 待共用寫入順序釋放後實作 |
 | `validate_docs`／`check_public_repository`／`validate_contracts` | repo scripts | docs PASS；contracts PASS；8 個任務檔 hygiene check clean；`check_public_repository.py` 僅報既有環境 symlink `apps/admin/node_modules` | 見下表（docs 0、contracts 0） | 環境 symlink 不可提交或刪除 |
+| CI `ux5-uat` S19.1 `denied` interaction（`20b3d2a0`） | `apps/admin/src/features/people/PeopleWorkbench.tsx::PeopleContent`（`.people-tabs` 改為 `staff.result.kind === "ready"` 才渲染）；`tests/modules/people/ux5-people-screens.test.mjs` | `20b3d2a0` 拒權時殘留 5 顆 `.people-tabs` 按鈕，CI run `51895309707` job `160445994791` 回 `S19.1 1280/1440/1600 denied interaction`（exit 1）→ 修正後拒權與途中撤權皆 `0` 個殘留控制項 | 見下方 `20b3d2a0` 退修驗證表；`test_people.py` 68／0／0（0）、`tests/modules/people/*.test.mjs` 100／0／0（0）、CI 同款 DOM 指令 295／0／3（0，3 筆皆 `# needs hosted Chrome`） | 實機 Chrome S19.1 probe（`people.mjs`）待新候選 hosted CI `ux5-uat` 執行（本 VM 禁止 dev server／playwright） |
 
 ### 完整命令結果
 
@@ -176,6 +177,24 @@ G6[credential_expiry] assignee_matches=True sup.signing_block=PEOPLE_ROLE_OUT_OF
 | pytest Batch B（`command_recovery` / `effective_authority` / `http_idempotency_headers` / `http_preconditions` / `scoped_access` / `signing_qualification` / `qa/test_ux_v4_people.py`） | 102／0／0（2676.77s） | 0 | — |
 | pytest Batch C（`postgres_recovery` / `postgres_composition`） | 46／0／0（1440.62s） | 0 | PostgreSQL（`pgserver`）實測通過 |
 | **後端測試合計（`tests/modules/people` 全套＋`qa/test_ux_v4_people.py`）** | **182／0／0** | 0 | 0 失敗、0 略過 |
+
+### `20b3d2a0` CI `ux5-uat` S19.1 `denied` 修復驗證紀錄
+
+- **根因**：`20b3d2a0` 中 `PeopleWorkbench.tsx::PeopleContent` 無條件渲染 `<nav className="people-tabs">`（5 顆 `<button role="tab">`），使 `403 PEOPLE_STAFF_REQUIRED` 拒權與 `staff.restrict` 途中撤權畫面殘留模式分頁按鈕，違反 `tests/e2e/ux5_uat/people.mjs` L173 與 `test_people.py::test_mounted_people_app` L179 的隔離斷言。
+- **修正前重現（`20b3d2a0`）**：
+  - Hosted CI run `51895309707` job `160445994791`：`S19.1 1280/1440/1600 denied interaction`（exit 1）；同版 `contracts-and-documentation`（job `160445994837`）已確認 **success**。
+  - 本機 JSDOM probe 建置 `apps/admin/dist` 後以 `member-a` 接 `403 PEOPLE_STAFF_REQUIRED`：`BEFORE_FIX_HITS_COUNT=5`、`BEFORE_FIX_HITS=["BUTTON.active:全部總覽","BUTTON.:S19.1 資格與職務","BUTTON.:S19.2 訓練與缺口","BUTTON.:S19.3 衝突與交易","BUTTON.:S21.1 存取與離職"]`。
+- **修正後命令與結果（僅改 `PeopleWorkbench.tsx`、`ux5-people-screens.test.mjs`、`ux5-people-acceptance.md`）**：
+
+| 命令 | 結果（pass／fail／skip） | 退出碼 | 備註 |
+| --- | --- | --- | --- |
+| `npm run build --prefix apps/admin` | PASS（3.09s） | 0 | 保留既有 chunk > 500 kB 警告 |
+| `node --test tests/modules/people/ux5-people-screens.test.mjs` | 7／0／0（17.16s） | 0 | 新增初始 403 與途中撤權 `staff.restrict` 回歸測試 |
+| `node --test --test-concurrency=2 tests/modules/people/*.test.mjs` | 100／0／0（215.19s） | 0 | 既有 93＋UX5 7，0 失敗、0 略過 |
+| `PYTHONPATH=.:apps/api/src .venv/bin/python -m pytest -q tests/e2e/ux5_uat/test_people.py --tb=short` | 68／0／0（295.20s） | 0 | 含 `test_mounted_people_app`，使用 canonical `.venv/bin/python`；純離線 `TestClient`＋`JSDOM` |
+| `node --test --test-concurrency=2 apps/admin/tests/*.test.mjs apps/admin/tests/workbench-return-focus.mjs apps/admin/tests/recovery-return-focus.mjs apps/admin/tests/research-revision-validation.mjs tests/modules/people/ux5-*.test.mjs` | 295／0／3（502.54s） | 0 | 3 筆略過皆為既定 `# needs hosted Chrome`（`apps/admin/tests/` 未更動） |
+| `PYTHONPATH=.:apps/api/src .venv/bin/python scripts/validate_docs.py` | PASS（14 modules / 250 ops / 229 cases / 182 trace rows） | 0 | 使用 canonical `.venv/bin/python` |
+| `PYTHONPATH=.:apps/api/src .venv/bin/python scripts/validate_contracts.py` | PASS（14 modules / 250 ops / 448 schemas / 64 event contracts / 461 pos / 483 neg） | 0 | 使用 canonical `.venv/bin/python` |
 
 ## 7. 未驗項與具體限制
 

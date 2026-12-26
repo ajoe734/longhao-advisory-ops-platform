@@ -26,11 +26,15 @@ const complianceReviewer = {
   key: "comp-rev", actor_id: id(3), actor_type: "human", group: "合成", label: "法遵審查",
   roles: ["compliance_reviewer"], authorization: "synthetic-comp-rev",
 };
+const memberDenied = {
+  key: "member-a", actor_id: id(99), actor_type: "customer", group: "合成", label: "會員（無權限）",
+  roles: ["member"], authorization: "synthetic-member-a",
+};
 const signerStaff = {
   staff_id: id(10), name: "合成簽署分析師", employment: "active", roles: ["analyst_signer"],
   revision: 4, qualification_required: true, review_due_at: isoOffset(30),
 };
-const roster = [hrMaker, complianceSupervisor, complianceReviewer];
+const roster = [hrMaker, complianceSupervisor, complianceReviewer, memberDenied];
 const basePolicy = {
   status: "TBD", mode: "synthetic", version: "ux4-people-synthetic-v1",
   pending_company_decisions: ["職務資格對照、訓練時數與有效期", "職責互斥表"],
@@ -67,8 +71,11 @@ async function mount(t, {
   allowed_changes = ["qualification", "training", "delegate", "grant", "departure", "revoke"],
   can_review = false,
   effective_access = [],
+  listStatus = 200,
+  listError = null,
   staffStatus = 200,
   staffError = null,
+  expectDenied = false,
   confirmResult = true,
 } = {}) {
   const requests = [];
@@ -106,11 +113,20 @@ async function mount(t, {
       }, { status: 200, headers: { "Idempotency-Replayed": "false" } });
     }
     if (url === "/api/v1/people/staff") {
+      if (listStatus !== 200) {
+        return Response.json(
+          listError ?? { code: "PEOPLE_STAFF_REQUIRED", detail: "人員存取權限不足", correlation_id: "corr-denied" },
+          { status: listStatus, headers: { "X-Correlation-Id": "corr-denied" } },
+        );
+      }
       return Response.json({ items: [staff], policy: basePolicy });
     }
     if (url === `/api/v1/people/staff/${staff.staff_id}`) {
       if (staffStatus !== 200) {
-        return Response.json(staffError ?? { code: "PEOPLE_SIGNING_UNAVAILABLE", detail: "簽署資格暫時無法確認" }, { status: staffStatus });
+        return Response.json(
+          staffError ?? { code: "PEOPLE_SIGNING_UNAVAILABLE", detail: "簽署資格暫時無法確認" },
+          { status: staffStatus, ...(staffStatus === 403 ? { headers: { "X-Correlation-Id": "corr-revoked" } } : {}) },
+        );
       }
       return Response.json({
         staff, policy: basePolicy, history, allowed_changes, can_review, effective_access,
@@ -123,9 +139,13 @@ async function mount(t, {
   };
   window.eval(script);
   const doc = window.document;
-  await until(() => doc.querySelector(".people-tabs") && (
-    doc.querySelector("[data-ux5-screen]") || doc.querySelector("[data-ux5-summary]")
-  ));
+  if (expectDenied) {
+    await until(() => doc.querySelector('[aria-label="人員資格與權限"] [data-state="denied"]'));
+  } else {
+    await until(() => doc.querySelector(".people-tabs") && (
+      doc.querySelector("[data-ux5-screen]") || doc.querySelector("[data-ux5-summary]")
+    ));
+  }
   return { window, doc, requests, posts, confirms };
 }
 
@@ -382,4 +402,33 @@ test("switching S19/S21 mode tabs protects unsent proposal drafts", async (t) =>
   assert.equal(confirms.length, 1);
   assert.equal(tab191.getAttribute("aria-selected"), "false");
   assert.equal(reason.value, "尚未送出的草稿");
+});
+
+test("denied and revoked sessions hide mode tabs and leave zero interactive workbench controls", async (t) => {
+  // 1. Denied customer receives 403 PEOPLE_STAFF_REQUIRED on /api/v1/people/staff
+  const deniedList = await mount(t, {
+    identity: memberDenied,
+    listStatus: 403,
+    expectDenied: true,
+  });
+  const deniedRoot = deniedList.doc.querySelector('.screen [aria-label="人員資格與權限"]');
+  assert.ok(deniedRoot.querySelector('[data-state="denied"][role="alert"]'));
+  assert.equal(deniedRoot.querySelector(".people-tabs"), null);
+  assert.equal(deniedRoot.querySelector("form, button, details, select, .people-stack"), null);
+  assert.equal(deniedRoot.textContent.includes(signerStaff.name), false);
+  assert.equal(deniedRoot.textContent.includes(signerStaff.staff_id), false);
+
+  // 2. Authorized HR user whose /api/v1/people/staff/{id} returns 403 (mid-session revocation)
+  const revoked = await mount(t, {
+    identity: hrMaker,
+    staffStatus: 403,
+    staffError: { code: "PEOPLE_STAFF_REQUIRED", detail: "人員存取權限不足", correlation_id: "corr-revoked" },
+    expectDenied: true,
+  });
+  const revokedRoot = revoked.doc.querySelector('.screen [aria-label="人員資格與權限"]');
+  assert.ok(revokedRoot.querySelector('[data-state="denied"][role="alert"]'));
+  assert.equal(revokedRoot.querySelector(".people-tabs"), null);
+  assert.equal(revokedRoot.querySelector("form, button, details, select, .people-stack"), null);
+  assert.equal(revokedRoot.textContent.includes(signerStaff.name), false);
+  assert.equal(revokedRoot.textContent.includes(signerStaff.staff_id), false);
 });

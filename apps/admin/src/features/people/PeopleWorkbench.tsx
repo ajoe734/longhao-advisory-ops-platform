@@ -703,11 +703,11 @@ function PeopleContent({ session, identity }: { session: PeopleSession; identity
   }
   return <section className="people-stack" aria-label="人員資格與權限">
     <h2>人員資格與權限</h2>
-    <nav className="people-tabs" role="tablist" aria-label="人員與權限檢視模式">
+    {staff.result.kind === "ready" && <nav className="people-tabs" role="tablist" aria-label="人員與權限檢視模式">
       {PEOPLE_SCREEN_MODES.map(tab => <button key={tab.id} type="button" role="tab"
         aria-selected={mode === tab.id} className={mode === tab.id ? "active" : undefined}
         onClick={() => selectMode(tab.id)}>{tab.shortLabel}</button>)}
-    </nav>
+    </nav>}
     {staff.result.kind === "loading" && <p role="status">載入人員名錄…</p>}
     {staff.result.kind === "error" && <Failure error={staff.result.error} refresh={staff.refresh} />}
     {staff.result.kind === "ready" && <>
