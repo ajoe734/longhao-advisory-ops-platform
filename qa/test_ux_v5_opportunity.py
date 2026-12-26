@@ -532,7 +532,8 @@ def test_g2_failed_signup_attempt_does_not_block_renewal(s, monkeypatch, automat
     assert (failed["reason"], failed["handler"], failed["renewal"]["payment_id"]) == ("payment_obstacle", "finance", intent["id"])
 
 
-def test_g3_approve_same_contract_extension_after_intervention(s, monkeypatch):
+@pytest.mark.parametrize("assisted", [True, False])
+def test_g3_same_contract_extension_requires_intervention(s, monkeypatch, assisted):
     member = enrol(s, monkeypatch, "standard")
     cid, customer = member["contract_id"], member["customer_id"]
     contract, items = originals(s, member)
@@ -552,14 +553,15 @@ def test_g3_approve_same_contract_extension_after_intervention(s, monkeypatch):
     feed(s, monkeypatch, signal)
     row, = generate(s, "S05").body["decisions"]
     seller, path, current = opened(s, row)
-    current = confirm_need(s, seller, path, current.etag)
-    current = call(s, seller, "POST", path, {"action": "recommend"}, current.etag)
     opp = path.removesuffix("/source-case")
-    activity = call(s, seller, "POST", opp + "/activities", {
-        "activity_type": "meeting", "occurred_at": iso(s.now), "activity_evidence_asset_id": s.asset("CRM meeting").asset_id,
-        "customer_response_evidence_id": s.asset("CRM reply").asset_id, "needs_summary": "合成續約需求",
-        "next_action": "客戶自行續約", "next_action_due_at": iso(s.now + timedelta(days=1)), "outcome": "proposal_requested",
-    }, current.etag)
+    if assisted:
+        current = confirm_need(s, seller, path, current.etag)
+        current = call(s, seller, "POST", path, {"action": "recommend"}, current.etag)
+        activity = call(s, seller, "POST", opp + "/activities", {
+            "activity_type": "meeting", "occurred_at": iso(s.now), "activity_evidence_asset_id": s.asset("CRM meeting").asset_id,
+            "customer_response_evidence_id": s.asset("CRM reply").asset_id, "needs_summary": "合成續約需求",
+            "next_action": "客戶自行續約", "next_action_due_at": iso(s.now + timedelta(days=1)), "outcome": "proposal_requested",
+        }, current.etag)
 
     advance(s.now + timedelta(hours=1))
     repo = s.world.modules["M02"].repository
@@ -584,12 +586,16 @@ def test_g3_approve_same_contract_extension_after_intervention(s, monkeypatch):
     s.world.tick()
     second, = [e for e in repo.snapshot().entitlements.values() if e.contract_service_id == period.id]
     assert (second.status, second.payment_condition_ref) == ("active", intent["id"])
-    ids = [activity.body["id"]]
+    ids = [activity.body["id"]] if assisted else [str(uuid4())]
     claim = call(s, seller, "POST", opp + "/conversion-claims", {
         "application_id": member["application_id"], "contract_id": period.id, "finance_transaction_ref": intent["id"],
         "sales_activity_ids": ids, "conversion_type": "renewal", "claimed_salesperson_id": s.actor(seller),
         "reason_code": "synthetic_converted",
-    }, call(s, seller, "GET", path).etag)
+    }, call(s, seller, "GET", path).etag, expect=(200, 201) if assisted else (409,))
+    if not assisted:
+        assert claim.body["code"] == "recommendation_required"
+        assert not m10(s).repository.snapshot().conversions
+        return
     decision = call(s, SUPERVISOR, "POST", f"/crm/conversions/{claim.body['id']}/decision", {
         "decision": "approve", "reason_code": "verified", "approved_salesperson_id": s.actor(seller),
         "qualifying_activity_ids": ids, "causality_evidence_asset_id": s.asset("合成因果").asset_id,
