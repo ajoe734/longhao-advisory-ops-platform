@@ -171,13 +171,17 @@ M14 只有一筆退款，由客服在「帳單與服務期間」案上提出，�
 | --- | --- |
 | `tests/modules/service_cases` | 374 項通過，退出碼 0 |
 | `qa/test_ux_v4_service.py`、`qa/test_ux_v5_service.py`、`qa/test_ux_v4_analytics.py` | 37 項通過，退出碼 0 |
-| `qa` 其餘 37 檔 | 執行中，尚無結果 |
+| `qa` 其餘 37 檔 | 434 項通過、0 略過，退出碼 0（分兩組各 217 項）；連同上一列，`qa` 共 471 項全部通過 |
 | `tests/e2e/ux5_uat` 的 `test_service.py`、`test_runner.py` | 208 項通過，退出碼 0；含 jsdom 掛載正式畫面的完整流程 |
 | 乾淨 clone 建置畫面後，CI 的完整 Node 與 DOM 清單 | 3618 項通過、0 失敗、8 略過（需要 hosted Chrome） |
 | 乾淨 clone 的公開庫檢查、畫面建置 | 通過 |
 | 型別、文件、契約、SQL、組合入口、產生器一致性檢查 | 通過；產生器重跑後無差異 |
 
-其他模組套件與 PostgreSQL 測試本輪沒有在本機重跑，由新候選的 hosted CI 執行。
+以上都載入 `96d1e01a` 的產品與測試碼；其後的提交只改本文件與差異表。`qa` 其餘 37 檔和 Node 清單在凍結於該 SHA 的乾淨 clone 執行。先前一次完整 `qa` 中途停止，沒有採計。
+
+dev 之後前進到 `841b6465`（#636），只改 `aml_cft`，與本分支沒有共同檔案，試併無衝突，因此沒有再同步。
+
+其他模組套件與 PostgreSQL 測試本輪沒有在本機重跑，由新候選的 hosted CI 執行。真實 Chrome 的臺北時間畫面也以該 run 為準。
 
 `04a4cebd`（`43402cdd` 合併 dev `230d4d6c`）解決三個檔案的衝突：`api/openapi.yaml`、`api/schema-index.json` 由合併後的產生器重建，連跑兩次一致；`qa/test-catalog.json` 按 ID 三方合併，沒有兩邊都改過的條目，模組案例 235、端到端 14。產品碼沒有其他修改。重跑：
 
