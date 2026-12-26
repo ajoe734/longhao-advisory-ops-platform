@@ -14,12 +14,19 @@ import {
 const externalNotice = "內部撤回不會停止通路。撤回後系統會為仍在線的使用位置開立止用案件，並逐通路記錄待撤、未知與已停止。";
 const active = (view: Material) => view.versions.find(row => row.revision === view.effective_revision);
 const hasPeriod = (row: Variant) => !!row.valid_from && !!row.valid_until;
-const available = (view: Material) => view.approval_period === "in_period" ? view.effective_revision : null;
 const materialState = (state: Variant["state"]) => state === "withdrawn" ? "內部核准已撤回" : states[state];
+
+// A version can be in date while a deviation or a missing policy blocks new use.
+function approvalSummary(material: Material) {
+  if (!material.effective_revision) return "目前無核准版";
+  const period = material.approval_period;
+  const available = period === "in_period" && material.allowed_actions.includes("record_compliance_material_use");
+  return `目前${available ? "可用" : "核准"}版 v${material.effective_revision} · ${period && Object.hasOwn(periods, period) ? periods[period] : "有效期待核對"}`;
+}
 
 function describe(material: Material) {
   const row = material.versions.at(-1)!;
-  return `v${row.revision} · ${materialState(row.state)} · ${row.title} · ${row.revision_sha256} · 可用版 ${available(material) ?? "無"} · 全版本使用 ${material.uses.length} 筆`;
+  return `v${row.revision} · ${materialState(row.state)} · ${row.title} · ${row.revision_sha256} · ${approvalSummary(material)}`;
 }
 
 function sameRevision(row: Pick<Variant, "revision" | "revision_sha256"> | undefined, original: Variant) {
@@ -309,8 +316,9 @@ function MaterialDetail({ commands, material, canCreate }: {
   }
   return <section className="panel">
     <h3>{latest.title}</h3>
-    <p>最新版 v{latest.revision} · {materialState(latest.state)} · 目前可用版 {available(material) ? `v${available(material)}` : "無"}
-      {effective && material.approval_period && ` · ${periods[material.approval_period]}`}</p>
+    <p>最新版 v{latest.revision} · {materialState(latest.state)} · {approvalSummary(material)}
+      {canCreate && effective && material.approval_period === "in_period" && !allowed("record_compliance_material_use")
+        && " · 暫停新增使用，請核對止用案件與適用制度。"}</p>
     {effective && material.approval_period === "expired" && <p role="alert">核准有效期已過，不可用於新發布。請另立新版重新評估，舊核准不會沿用。</p>}
     {effective && material.approval_period === "undeclared" && <p role="alert">原核准未載明有效期間，不能新增使用。請另立新版重審。</p>}
     {material.versions.slice().reverse().map((row) => {
@@ -388,12 +396,10 @@ function MaterialDetail({ commands, material, canCreate }: {
         <label>轉換數<input name="conversions" type="number" min="0" max="1000000000" step="1" required /></label>
         {(effective.channel === "event" || effective.purpose === "event") && <ActivityFields />}
       </ActionForm>}
-    {canCreate && effective && effective.service_scope !== "existing_services" && !allowed("record_compliance_material_use") &&
-      <p>此服務受制度覆核限制，請查閱制度版本。</p>}
     <h4>歷史使用、來源與成本（全部版本）</h4>
     {material.versions.filter(row => row.state === "withdrawn").map(row =>
       <p key={row.revision}>v{row.revision} 內部核准已撤回。各通路是否停止，以「實際使用、活動證據與撤回」的逐通路結果為準。</p>)}
-    {material.metrics_by_source.length === 0 && <p>尚無使用證據。</p>}
+    {material.metrics_by_source.length === 0 && <p>目前沒有可計入統計的使用。實際曝光與止用案件請查閱「實際使用與撤回」。</p>}
     <SourceMetrics rows={material.metrics_by_source} />
     {material.uses.slice().reverse().map((use) => <details key={use.id}>
       <summary>v{use.revision} · {use.placement_ref} · {use.used_at}</summary>
@@ -472,7 +478,6 @@ const inView = (row: QueueView["items"][number], view: string) => {
 
 function queueApproval(row: QueueView["items"][number]) {
   if (!row.effective_revision) return "";
-  if (row.approval_period === "in_period") return ` · 可用 v${row.effective_revision}`;
   const status = row.approval_period && Object.hasOwn(periods, row.approval_period)
     ? periods[row.approval_period as keyof typeof periods] : "有效期待核對";
   return ` · 核准 v${row.effective_revision} · ${status}`;

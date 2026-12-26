@@ -259,21 +259,32 @@ test("S18.2 a rewritten page is not a qualified use, and an outage is not zero u
   const maker = await login(t, "marketing");
   await maker.open(item.title);
   assert.match(maker.text(usage), /已成功讀取，目前沒有使用紀錄/);
+  assert.match(maker.text(), /目前可用版 v1 · 有效期內/);
   await maker.submit("記錄 v1 合成使用", { placement: "rewritten", evidence: fresh("合成快照"), cost: "500", opportunities: "0", conversions: "0" });
   await maker.seen("通路實際內容與核准版不符。已保存為止用案件", ".compliance-workspace");
   await maker.seen("差異：內容改文、受眾", usage);
   assert.match(maker.text(usage), /保證獲利/);
   assert.equal(maker.button("記錄 v1 合成使用"), undefined);
   assert.match(maker.text(usage), /尚無內容相符的使用可計算/);
+  const blocked = () => {
+    assert.doesNotMatch(maker.text(), /可用(?:版)? v1|尚無使用證據|目前沒有使用紀錄/);
+    assert.match(maker.button(new RegExp("^" + item.title + " ·")).textContent, /核准 v1 · 有效期內/);
+    assert.match(maker.text(), /目前核准版 v1 · 有效期內 · 暫停新增使用/);
+  };
+  blocked();
 
   maker.hooks.fail = url => url.endsWith("/usage-review");
   await maker.press("重新載入");
   await maker.seen("屬於缺資料，不代表未上線或已停止", usage);
   assert.doesNotMatch(maker.text(usage), /目前沒有使用紀錄|已確認停止/);
+  await maker.until(() => maker.find(".compliance-workspace pre") && maker.button(new RegExp("^" + item.title + " ·")));
+  blocked();
   maker.hooks.fail = undefined;
   await maker.press("重新讀取使用紀錄");
   await maker.seen("差異：內容改文、受眾", usage);
   assert.doesNotMatch(maker.text(usage), /缺資料/);
+  blocked();
+  assert.equal(maker.posts("/uses").length, 1);
 });
 
 test("S18.2 a matching use is confirmed by someone else after its filing judgement", async t => {
@@ -334,7 +345,8 @@ test("S18.1 a claim without a source cannot be approved and the return names it"
   assert.equal(checker.find(".compliance-workspace del"), null);
   await checker.submit("提交覆核決定", { decision: "approve", reason: "合成核准", evidence: fresh("合成核准依據"),
     filing: "not_required", filing_basis: "合成逐案判斷" });
-  await checker.seen("目前可用版 v2 · 有效期內");
+  await checker.seen("目前核准版 v2 · 有效期內");
+  assert.equal(checker.button("記錄 v2 合成使用"), undefined);
   assert.match(checker.text(), /送件／備查判斷：不需要 · 合成逐案判斷/);
 });
 
@@ -505,7 +517,7 @@ test("S18.1 missing preview blocks approval until reload and future approval gra
   await checker.seen(content, ".compliance-workspace pre");
   assert.deepEqual(options(), ["return", "approve"]);
   await checker.submit("提交覆核決定", { decision: "approve", reason: "覆核完整內文", evidence: fresh("合成核准依據") });
-  await checker.seen("目前可用版 無 · 尚未開始");
+  await checker.seen("目前核准版 v1 · 尚未開始");
   assert.equal(checker.posts("/decisions").length, 1);
   const maker = await login(t, "marketing");
   await maker.open(item.title);
@@ -572,7 +584,7 @@ test("UC-18 · 1440×900 繁中 · 核准範圍、權限、撤回未知及原鍵
     }
   }
   await open("internal-auditor");
-  await seen("目前可用版 v1 · 有效期內");
+  await seen("目前核准版 v1 · 有效期內");
   for (const name of ["新增素材", "撤回核准版", "記錄 v1 合成使用", "提交覆核決定"]) {
     assert.equal(await button(name).count(), 0, name);
   }
