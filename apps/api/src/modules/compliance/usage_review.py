@@ -526,6 +526,10 @@ def record_check(state: dict, use: Mapping, comparison: Comparison, *, actor_id:
 def content_status(state: Mapping, use_id: str) -> str:
     if any(use["id"] == use_id for use in _case_uses(state)):
         return DEVIATED
+    # Preserve past captures for audit, but require the latest check to support confirmation.
+    latest = next((item for item in reversed(state.get(CHECKS, ())) if item["use_id"] == use_id), None)
+    if latest and latest["status"] != MATCHED:
+        return UNVERIFIED
     return MATCHED if any(item["use_id"] == use_id for item in state.get(MATCHES, ())) else UNVERIFIED
 
 

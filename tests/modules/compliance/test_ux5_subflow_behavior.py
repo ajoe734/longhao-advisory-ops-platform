@@ -589,6 +589,17 @@ def test_a_pool_result_cannot_come_back_as_the_customers_own(desk):
     assert view["effective_revision"] is None and view["versions"][0]["claims"][0] == pool
 
 
+def test_same_revision_cannot_label_one_source_as_model_and_customer(desk):
+    model = claim("模型報酬", "model", "research:synthetic-model")
+    customer = claim("客戶實績", "customer_actual", model["source_ref"])
+    view, row = submitted(desk, claims=[customer, model])
+    path = f"/materials/{view['id']}/decisions"
+    refuse(desk, path, ruling(desk, row, "approve", "同一數據"), REVIEWER, 2, 409, "COMPLIANCE_CLAIM_UNSUPPORTED")
+    assert view["claim_gaps"] == [{"claim_index": 0, "code": "performance_basis_changed"}]
+    clean, row = submitted(desk, claims=[{**customer, "source_ref": "research:synthetic-account"}, model])
+    assert approve(desk, clean, row)["effective_revision"] == 1
+
+
 def test_an_expired_approval_covers_no_new_use_and_is_not_inherited(desk, monkeypatch):
     period = {"valid_from": stamp(NOW - timedelta(days=1)), "valid_until": stamp(NOW + timedelta(days=30))}
     refuse(desk, "/materials", material(desk, valid_from=period["valid_until"], valid_until=period["valid_from"]), MARKETING,
@@ -732,6 +743,33 @@ def test_a_page_still_live_after_expiry_becomes_tracked_work(desk, monkeypatch):
     review, _ = commit(desk, f"/materials/{view['id']}/usage-review/use-checks", {"use_id": used_id}, MARKETING, view["version"])
     [case] = review["deviations"]
     assert case["use"]["id"] == used_id and case["targets"][0]["differences"] == ["period"] and review["new_use_blocked"]
+
+
+def test_unverified_recheck_retains_prior_capture_without_allowing_confirmation(desk):
+    view = desk.approved()
+    desk.publish(view, page(placement=PLACEMENT))
+    view, sent = usage(desk, view, view["versions"][0])
+    path = f"/materials/{view['id']}/usage-review"
+    [entry] = desk.review(view["id"])["uses"]
+    assert entry["content_status"] == "matched"
+    filing = {"subject_id": entry["id"], "requirement": "not_required", "basis": "合成判斷", "receipt_asset_id": None}
+    review, _ = commit(desk, path + "/filings", filing, REVIEWER, view["version"])
+    desk.source.pages.clear()
+    body = {"use_id": entry["id"]}
+    unknown, _ = commit(desk, path + "/use-checks", body, REVIEWER, review["version"])
+    [shown] = unknown["uses"]
+    assert shown["content_status"] == "content_unverified" and shown["match"] == entry["match"]
+    assert not unknown["matched_metrics_by_source"] and usage_review.CONFIRM not in desk.offered(view["id"], REVIEWER)
+    decision = {**body, "reason": "合成比對", "evidence_asset_id": asset(desk.client, "合成確認", REVIEWER)["asset_id"]}
+    refuse(desk, path + "/confirmations", decision, REVIEWER, unknown["version"], 409,
+           "COMPLIANCE_USAGE_CONTENT_UNVERIFIED")
+    desk.publish(view, page(placement=PLACEMENT))
+    verified, _ = commit(desk, path + "/use-checks", body, REVIEWER, unknown["version"])
+    assert [check["status"] for check in verified["uses"][0]["checks"]] == ["content_unverified", "matched"]
+    assert verified["matched_metrics_by_source"] and usage_review.CONFIRM in desk.offered(view["id"], REVIEWER)
+    confirmed, _ = commit(desk, path + "/confirmations", decision, REVIEWER, verified["version"])
+    assert confirmed["uses"][0]["confirmation"]["reason"] == decision["reason"]
+    original(desk, USE, view["id"], *sent)
 
 
 SOURCE = {"type": "product_decision", "ref": "decision-synthetic"}

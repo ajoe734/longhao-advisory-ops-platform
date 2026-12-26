@@ -214,8 +214,9 @@ function UseRow({ commands, view, use }: Command & { use: ReviewedUse }) {
       {use.consent_evidence && <p>同意證據 <Asset evidence={use.consent_evidence} /></p>}
     </>}
     {use.channel === "event" && !activity && <p>未登錄活動場次與講者，無法核對資格，不能確認使用。</p>}
-    {use.match ? <><p>通路讀取 <code>{use.match.readback_reference}</code></p><ul>{use.match.observations.map((item, index) =>
-      <Seen key={index} item={item} />)}</ul></> : use.content_status === "content_unverified" && <p>通路尚未提供可核對的內容，不能視為相符，也不能視為未上線。</p>}
+    {use.content_status === "content_unverified" && <p>通路尚未提供可核對的內容，不能視為相符，也不能視為未上線。</p>}
+    {use.match && <><p>{use.content_status === "matched" ? "通路讀取" : "歷史相符紀錄"} <code>{use.match.readback_reference}</code></p>
+      <ul>{use.match.observations.map((item, index) => <Seen key={index} item={item} />)}</ul></>}
     {use.checks.map((item, index) => <p key={index}>核對 {item.at} · {item.actor_id} · {contentStatus[item.status]}</p>)}
     <UsageForm commands={commands} view={view} operation="recheck_compliance_material_use" path="use-checks" subjectId={use.id}
       label={`重新核對實際內容：${place(use)}`} subject={`${subject} 核對`} complete="已重新讀取通路內容。結果請見該筆使用。"

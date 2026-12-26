@@ -138,7 +138,7 @@ def _claims_complete(claims: list[dict]) -> None:
 
 def claim_gaps(versions: list[dict], row: Mapping) -> list[dict]:
     """Named claims that cannot be approved. Rewording a pool result does not make it a customer's."""
-    other = {claim["source_ref"] for item in versions if item["revision"] < row["revision"]
+    other = {claim["source_ref"] for item in versions if item["revision"] <= row["revision"]
              for claim in item.get("claims", ()) if claim["performance_basis"] in ("pool", "model")}
     gaps = []
     for index, claim in enumerate(row.get("claims", ())):
