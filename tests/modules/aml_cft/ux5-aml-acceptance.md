@@ -112,6 +112,17 @@ R2 的規則：
 - 決定只出現在受限申報查詢與清單，不寫入一般案件明細、內稽調閱、事件或業務角色回應。稽核紀錄只留動作代碼。
 - 已核決但沒有申報判斷的案件列入「待核決」，直到結案。上線前已核決而未結案的案件也會出現在此清單。
 
+## Codex2 接續驗證
+
+以 dev `3bd10f83811dbc146a53e1306f5d64f53e6737c3` 合入 `b246c9f2983ad32e95bb4a96a11d8d57c1c1e4f4`。相較 dev，`modules/compliance/usage_review.py` 無異動。保留上列退修與原始重現，沿用原有結案命令。測試提交為 `8706bd6d5fd455cfc3e9b59856f41b658664517b`。
+
+| 退修 | 本輪追加查核 | P 記憶體 | P PostgreSQL 16 以上 |
+| --- | --- | --- | --- |
+| R1 | Q 與 P 同步推進 worker 與核決時鐘，檢查持久化的核決時間確實在原到期日之後。另驗未結案、較晚結案與沒有後續核決的對照 | 4 通過，0 略過 | 4 通過，0 略過 |
+| R2 | P 透過正式服務與 repository 驗證無判斷拒絕、讀回與重播、新稿重判、雙角色撰稿人拒絕自核、業務拒讀及重新核決後結案 | 1 通過，0 略過 | 1 通過，0 略過 |
+
+P 使用正式 migrations、合成 seed、受限角色及合成外部通路。重跑雙儲存子集可用 `PYTHONPATH=.:apps/api/src python3 -m pytest -v -rs tests/modules/aml_cft/test_ux5_persistence_recovery.py -k 'review_date or decision_not_to_file'`。Q 另經正式 HTTP 驗證清單、中性狀態與業務回應。最終候選 SHA、整套結果、退出碼及代管檢查連結隨接續 PR 記錄。G1 由 UX5-REFUND 接回，`operational_acceptance_sha` 與 `ux_v5_acceptance_report` 均待正式驗收。
+
 ## 前次交審前修正與驗證
 
 | 觸發情境 | 修改位置 | `18f57ad1` 的結果 | 修正後 |
@@ -127,7 +138,7 @@ python3 scripts/check_contract_generator_parity.py
 python3 -m pytest -q qa/test_ux_v5_aml.py qa/test_ux_v4_aml.py qa/test_event_ordering.py
 python3 -m pytest -q tests/modules/aml_cft
 npm run build --prefix apps/admin
-node --test apps/admin/tests/aml-workspace.test.mjs tests/modules/aml_cft/ux5-*.test.mjs
+node --test apps/admin/tests/aml-*.test.mjs tests/modules/aml_cft/ux5-*.test.mjs
 ```
 
-P 需要 `pgserver` 或本機的 PostgreSQL 16 執行檔，測試會自行建立並移除拋棄式資料庫。C 需要 Chrome，在開發 VM 列為略過，由 hosted CI 執行。候選 SHA、各 job 結果與連結記在 [PR #583](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/583)。
+P 需要 `pgserver` 或本機的 PostgreSQL 16 執行檔，測試會自行建立並移除拋棄式資料庫。C 需要 Chrome，在開發 VM 列為略過，由 hosted CI 執行。候選 SHA、各 job 結果與連結以接續 PR 為準。原分支歷史見 [PR #583](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/583)。
