@@ -1,6 +1,6 @@
 import { ImprovementSession } from "./AnalyticsImprovementSession";
 import { useRef, useState, useSyncExternalStore } from "react";
-import { isAmount } from "./AnalyticsComparison";
+import { amount, isAmount } from "./AnalyticsComparison";
 import { validDay } from "./AnalyticsTime";
 import type { PeriodResult, RecordPage } from "./AnalyticsWorkbench";
 
@@ -232,7 +232,9 @@ function Proposal({ source, port, session, close }: Connection & { source: Sourc
     <button type="button" onClick={() => void runCompare()}>比較觀察期結果</button>
     {compareError && <p role="alert">{compareError}</p>}
     {comparison && <>
-      <p>{comparison.comparable ? `可比較 · 基期 ${comparison.baseline_value} → 觀察期 ${comparison.followup_value} · 差額 ${comparison.delta}` : `不可比較 · ${comparison.reasons.join("；")}`}</p>
+      <p>{comparison.comparable
+        ? `可比較 · 基期 ${amount(comparison.baseline_value, (comparison.unit ?? undefined) as "ratio" | "minutes" | "TWD" | undefined)} → 觀察期 ${amount(comparison.followup_value, (comparison.unit ?? undefined) as "ratio" | "minutes" | "TWD" | undefined)} · 差額 ${amount(comparison.delta, (comparison.unit ?? undefined) as "ratio" | "minutes" | "TWD" | undefined)}${comparison.target_met === null ? "" : comparison.target_met ? " · 已達標" : " · 未達標"}`
+        : `不可比較 · ${comparison.reasons.join("；")}`}</p>
     </>}
   </section>}</>;
 }

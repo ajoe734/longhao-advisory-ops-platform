@@ -37,12 +37,14 @@ from modules.analytics.domain import (
     CostInput,
     CostStatement,
     CustomerResultSnapshot,
+    Dataset,
     Evidence,
     ForecastSnapshot,
     Period,
+    Sample,
     utc_now,
 )
-from modules.analytics.http import data_gap_ports, improvement_ports, improvement_work_port
+from modules.analytics.http import analytics_router, data_gap_ports, improvement_ports, improvement_work_port
 from modules.analytics.improvement_handoff import (
     DataGapHandoff,
     ImprovementHandoff,
@@ -53,7 +55,8 @@ from modules.analytics.improvement_handoff import (
 from modules.analytics.mock_facts import MockFacts
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
-from modules.contracts_entitlements.domain import Contract, Entitlement
+from modules.contracts_entitlements.domain import Contract, Entitlement, EntitlementDecision
+from modules.contracts_entitlements.domain import OutboxEvent as M02OutboxEvent
 from modules.crm.synthetic_sources import SyntheticSourceInputs
 from modules.finance_control.domain import canonical_hash
 from qa.test_ux_v4_analytics import PATH, QUERY, auth, index, live_period
@@ -292,7 +295,7 @@ def test_g2_customer_results_unavailable_never_uses_pool_and_validates_purpose(m
     econ_wrong = svc_wrong.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
     assert econ_wrong["customer_results"]["state"] == "unavailable"
 
-    # Valid authorized customer statement accepted
+    # Valid authorized customer statement accepted (preserves currency TWD and USD)
     valid_snap = replace(wrong_purpose, purpose="internal_business_analysis", value=Decimal("12500.50"))
     port = _FakeCustomerResultPort(valid_snap)
     svc_ok = _extended_service(runtime, world, customer_result_port=port)
@@ -300,7 +303,38 @@ def test_g2_customer_results_unavailable_never_uses_pool_and_validates_purpose(m
     assert port.purposes == ["internal_business_analysis"]
     assert econ_ok["customer_results"]["state"] == "complete"
     assert econ_ok["customer_results"]["value"] == "12500.5"
+    assert econ_ok["customer_results"]["currency"] == "TWD"
     assert econ_ok["customer_results"]["sources"][0]["id"] == "stmt-1"
+
+    # Reject customer_self_report and unverified sources (even with valid USD currency)
+    self_report = replace(
+        valid_snap, value=Decimal("55"), currency="USD",
+        sources=(Evidence("M02", "customer_self_report", "self", now, "1"),),
+    )
+    econ_self = _extended_service(runtime, world, customer_result_port=_FakeCustomerResultPort(self_report)).economics(
+        finance, period["period_start"], period["period_end"], period["mode"], None,
+    )
+    assert econ_self["customer_results"]["state"] == "unavailable"
+    assert econ_self["customer_results"]["value"] is None
+    assert econ_self["customer_results"]["currency"] is None
+    assert econ_self["customer_results"]["sources"] == []
+
+    # Reject missing/invalid currency
+    bad_ccy = replace(valid_snap, currency="tw")
+    econ_bad_ccy = _extended_service(runtime, world, customer_result_port=_FakeCustomerResultPort(bad_ccy)).economics(
+        finance, period["period_start"], period["period_end"], period["mode"], None,
+    )
+    assert econ_bad_ccy["customer_results"]["state"] == "unavailable"
+    assert econ_bad_ccy["customer_results"]["currency"] is None
+
+    # Verified USD customer statement preserves USD (never coerced to TWD)
+    usd_ok = replace(valid_snap, value=Decimal("55"), currency="USD")
+    econ_usd = _extended_service(runtime, world, customer_result_port=_FakeCustomerResultPort(usd_ok)).economics(
+        finance, period["period_start"], period["period_end"], period["mode"], None,
+    )
+    assert econ_usd["customer_results"]["state"] == "complete"
+    assert econ_usd["customer_results"]["value"] == "55"
+    assert econ_usd["customer_results"]["currency"] == "USD"
 
 
 # ---------------------------------------------------------------------------
@@ -329,12 +363,29 @@ def test_g3_forecast_changes_never_alter_realized_and_reject_ledger_reuse(monkey
         econ = svc.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
         assert econ["forecast"]["state"] == "complete"
         assert econ["forecast"]["expected_contribution"] == str(amount)
+        assert econ["forecast"]["currency"] == "TWD"
         results.append((econ["consolidated"]["recognized"], econ["contribution"], {c["id"]: c["contribution"] for c in econ["chains"]}))
     assert results[0] == results[1] == (
         "104000",
         "103099.99",
         {"online_model": "842.85", "standard_advisory": "33985.71", "guided_member": "68271.43"},
     )
+
+    # Forecast in USD preserves currency; invalid currency rejected
+    fc_usd = ForecastSnapshot(
+        world.tenant_id, p_obj.start, p_obj.end, now, "complete", Decimal("88"), "USD",
+        (Evidence("M02_PRICING", "pricing_forecast", "fc-usd", now, "v1"),),
+    )
+    econ_fc_usd = _extended_service(runtime, world, cost_port=cost_port, forecast_port=_FakeForecastPort(fc_usd)).economics(
+        finance, period["period_start"], period["period_end"], period["mode"], None,
+    )
+    assert econ_fc_usd["forecast"]["state"] == "complete"
+    assert econ_fc_usd["forecast"]["currency"] == "USD"
+    econ_fc_bad = _extended_service(
+        runtime, world, cost_port=cost_port, forecast_port=_FakeForecastPort(replace(fc_usd, currency="invalid")),
+    ).economics(finance, period["period_start"], period["period_end"], period["mode"], None)
+    assert econ_fc_bad["forecast"]["state"] == "unavailable"
+    assert econ_fc_bad["forecast"]["currency"] is None
 
     # Reject forecast reusing a posted M14 ledger entry
     sample_econ = _extended_service(runtime, world, cost_port=cost_port).economics(
@@ -401,12 +452,26 @@ def test_g4_data_gap_dispatch_idempotent_unknown_recovery_and_guards(monkeypatch
     finally:
         app.dependency_overrides.clear()
 
-    # Reject dispatch when economics is already complete
+    # Recovery MUST succeed even AFTER the gap is closed (economics complete)!
     _seed_cost_statement(world, services, period, posted_at, "synthetic-g4-ok-v1")
     complete_svc = _extended_service(runtime, world, cost_port=SyntheticWorldCostStatementPort(lambda: existing_world(runtime)))
     finance = PERSONAS_BY_KEY["finance-operator"].principal()
     complete_econ = complete_svc.economics(finance, period["period_start"], period["period_end"], period["mode"], None)
     assert complete_econ["state"] == "complete"
+    recovered_after_fix = DataGapHandoff(complete_svc, {"M14": port}).dispatch(
+        finance, {**payload, "idempotency_key": "ux5-kpi-gap-001"},
+    )
+    assert recovered_after_fix.state == "confirmed" and recovered_after_fix.work_id == "gap-work-1"
+    assert port.calls == ["lookup", "execute", "lookup", "lookup"]
+
+    # Unauthorized role denied before port lookup even for an existing key
+    with pytest.raises(PlatformError) as denied_err:
+        DataGapHandoff(complete_svc, {"M14": port}).dispatch(
+            PERSONAS_BY_KEY["marketing"].principal(), {**payload, "idempotency_key": "ux5-kpi-gap-001"},
+        )
+    assert denied_err.value.status == 403
+
+    # New key when economics is already complete is rejected with 409
     with pytest.raises(PlatformError) as err:
         DataGapHandoff(complete_svc, {"M14": port}).dispatch(
             finance, {**payload, "as_of": complete_econ["period"]["as_of"], "idempotency_key": "ux5-kpi-gap-002"},
@@ -474,6 +539,28 @@ def test_g6_g7_g9_extended_outcomes_context_and_timezone_equivalence(monkeypatch
         assert any(ref["link"] == f"/crm/opportunities/{row['id']}" for ref in row["sources"])
         assert set(row["context"]) == {"owner_id", "signal_id", "condition", "segment"}
         assert all(row["context"][k] for k in row["context"])
+        if row["outcome"] == "refunded":
+            assert any(ref["resource"] == "reversed_conversion" for ref in row["sources"])
+            assert any(ref["resource"] == "conversion_reversal_event" for ref in row["sources"])
+
+    # Verify interested/deferred/applying/unsuitable are preserved and future outcomes respect as_of
+    opp_ids = [row["id"] for row in post_detail["records"] if row["outcome"] == "uncontacted"]
+    if opp_ids:
+        target_opp = opp_ids[0]
+        def mutate_outcomes(st):
+            a = st.source_assignments[(world.tenant_id, target_opp)]
+            opp = st.opportunities[(world.tenant_id, target_opp)]
+            a.outcome = "interested"
+            opp.updated_at = ctx["query_clock"] + timedelta(minutes=1)
+        world.modules["M10"].repository.atomic(mutate_outcomes)
+        before_cut = svc.records(sales, "rule_conversion_rate", period["period_start"], period["period_end"], period["mode"], iso(ctx["query_clock"]), None, 0, 20)
+        assert next(r for r in before_cut["records"] if r["id"] == target_opp)["outcome"] == "uncontacted"
+        after_clock = ctx["query_clock"] + timedelta(minutes=5)
+        svc_after = _extended_service(runtime, world, clock=lambda: after_clock)
+        for crm_outcome in ("interested", "deferred", "applying", "unsuitable"):
+            world.modules["M10"].repository.atomic(lambda st, o=crm_outcome: setattr(st.source_assignments[(world.tenant_id, target_opp)], "outcome", o))
+            res_o = svc_after.records(sales, "rule_conversion_rate", period["period_start"], period["period_end"], period["mode"], iso(after_clock), None, 0, 20)
+            assert next(r for r in res_o["records"] if r["id"] == target_opp)["outcome"] == crm_outcome
 
     # Cross-role & cross-tenant isolation
     marketing = PERSONAS_BY_KEY["marketing"].principal()
@@ -486,6 +573,9 @@ def test_g6_g7_g9_extended_outcomes_context_and_timezone_equivalence(monkeypatch
 
 
 def test_g6b_g6c_renewal_lost_and_list_price_context(monkeypatch):
+    from modules.crm.domain import ClaimRecord, Conversion
+    from modules.crm.synthetic_sources import OFFERS
+
     runtime, world, period, after_expiry, ent_id = _one_expired_s05_world(monkeypatch)
     sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
     svc = _extended_service(runtime, world, clock=lambda: after_expiry)
@@ -494,6 +584,124 @@ def test_g6b_g6c_renewal_lost_and_list_price_context(monkeypatch):
     assert row["outcome"] == "lost"
     assert row["denominator"] == "1"
     assert "price_basis" in row["context"] and "offer_version" in row["context"]
+
+    # Attach a synthetic approved renewal conversion and verify list-price / discounted / missing actual price
+    s05_dec = next(
+        d for (t, _), d in world.modules["M10"].repository.snapshot().source_decisions.items()
+        if t == world.tenant_id and d.signal.source == "S05"
+    )
+    list_amount = Decimal(OFFERS["standard"].amount)
+    pay_id = str(uuid4())
+    cs_id = str(uuid4())
+    win_id = str(uuid4())
+    decided_at = s05_dec.evaluated_at + timedelta(days=1)
+
+    def add_renewal_win(st):
+        opp_id = s05_dec.opportunity_id or str(uuid4())
+        if s05_dec.opportunity_id is None:
+            key = (world.tenant_id, s05_dec.signal.id)
+            st.source_decisions[key] = replace(s05_dec, opportunity_id=opp_id)
+        st.conversions[(world.tenant_id, win_id)] = Conversion(
+            id=win_id, tenant_id=world.tenant_id, version=2,
+            created_at=decided_at, updated_at=decided_at,
+            customer_id=s05_dec.signal.customer_id, opportunity_id=opp_id,
+            contract_service_id=cs_id, application_id=str(uuid4()),
+            conversion_kind="renewal", finance_transaction_ref=pay_id,
+            claimed_salesperson_id=str(sales.actor_id),
+            claim_history=(ClaimRecord(str(sales.actor_id), ("act-1",), decided_at, "renewal"),),
+            evidence_activity_ids=("act-1",), decision_status="approved",
+            sales_actor_id=str(sales.actor_id), decided_by=str(sales.actor_id), decision_at=decided_at,
+        )
+    world.modules["M10"].repository.atomic(add_renewal_win)
+
+    # Missing actual price -> MUST NOT assert renewed_at_list_price
+    r_missing, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_missing["outcome"] == "renewed"
+    assert r_missing["context"]["price_basis"] == "actual_price_missing"
+
+    # Inject matching list price -> renewed_at_list_price
+    from modules.finance_control.domain import Payment
+    world.modules["M14"].repository.atomic(lambda st: st.payments.update({
+        (world.tenant_id, pay_id): Payment(
+            id=pay_id, tenant_id=world.tenant_id, customer_id=s05_dec.signal.customer_id,
+            application_id="app-r", invoice_id="inv-r", amount=list_amount, currency="TWD",
+            method="card", return_route="/return", provider="mock_psp",
+            provider_transaction_id=f"tx-{pay_id}", checkout_url="https://example.invalid/pay",
+            expires_at=decided_at + timedelta(hours=1), status="paid", paid_at=decided_at,
+            version=1, created_at=decided_at, updated_at=decided_at,
+        ),
+    }))
+    r_list, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_list["outcome"] == "renewed_at_list_price"
+    assert r_list["context"]["actual_price_amount"] == str(int(list_amount))
+
+    # Inject discounted actual price -> renewed_discounted
+    world.modules["M14"].repository.atomic(lambda st: setattr(st.payments[(world.tenant_id, pay_id)], "amount", list_amount - Decimal("1000")))
+    r_disc, = svc.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_disc["outcome"] == "renewed_discounted"
+    assert r_disc["context"]["actual_price_amount"] == str(int(list_amount - Decimal("1000")))
+
+    # Unconfigured list-price basis -> MUST NOT assert renewed_at_list_price even at matching price
+    world.modules["M14"].repository.atomic(lambda st: setattr(st.payments[(world.tenant_id, pay_id)], "amount", list_amount))
+    svc_none_basis = _extended_service(
+        runtime, world,
+        policy=replace(UX5_EXTENDED_POLICY, renewal_list_price_reference="none"),
+        clock=lambda: after_expiry,
+    )
+    r_none_basis, = svc_none_basis.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], None, None, 0, 20)["records"]
+    assert r_none_basis["outcome"] == "renewed"
+    assert r_none_basis["context"]["price_basis"] == "unconfigured"
+
+    # Historical pre-refund vs post-refund reversal evidence
+    from modules.crm.domain import Opportunity, OutboxEvent as M10OutboxEvent
+    world.modules["M14"].repository.atomic(lambda st: setattr(st.payments[(world.tenant_id, pay_id)], "amount", list_amount - Decimal("1000")))
+    rev_at = after_expiry + timedelta(hours=1)
+    opp_id_used = world.modules["M10"].repository.snapshot().conversions[(world.tenant_id, win_id)].opportunity_id
+    def reverse_renewal(st):
+        conv = st.conversions[(world.tenant_id, win_id)]
+        conv.decision_status = "reversed"
+        conv.version = 3
+        conv.updated_at = rev_at
+        st.conversion_by_contract_service[(world.tenant_id, cs_id)] = win_id
+        st.opportunities.setdefault(
+            (world.tenant_id, opp_id_used),
+            Opportunity(
+                id=opp_id_used, tenant_id=world.tenant_id, version=2,
+                created_at=decided_at - timedelta(days=1), updated_at=decided_at,
+                customer_id=s05_dec.signal.customer_id, kind="renewal",
+                target_service_code="STANDARD_ADVISORY", due_at=after_expiry,
+                status="converted", converted_at=decided_at,
+            ),
+        )
+        opp_obj = st.opportunities[(world.tenant_id, opp_id_used)]
+        opp_obj.kind = "renewal"
+        opp_obj.status = "converted"
+        opp_obj.converted_at = decided_at
+        ev_app_id, ev_rev_id = str(uuid4()), str(uuid4())
+        st.outbox[(world.tenant_id, ev_app_id)] = M10OutboxEvent(
+            event_id=ev_app_id, event_type="crm.conversion_decided", tenant_id=world.tenant_id,
+            aggregate_type="conversion", aggregate_id=win_id, aggregate_version=2, sequence_no=1,
+            correlation_id=str(uuid4()), causation_id=None, idempotency_key=ev_app_id,
+            classification="customer_confidential",
+            payload={"conversion_id": win_id, "contract_id": cs_id, "decision": "approved"},
+            occurred_at=decided_at, emitted_at=decided_at,
+        )
+        st.outbox[(world.tenant_id, ev_rev_id)] = M10OutboxEvent(
+            event_id=ev_rev_id, event_type="crm.conversion_decided", tenant_id=world.tenant_id,
+            aggregate_type="conversion", aggregate_id=win_id, aggregate_version=3, sequence_no=2,
+            correlation_id=str(uuid4()), causation_id=None, idempotency_key=ev_rev_id,
+            classification="customer_confidential",
+            payload={"conversion_id": win_id, "contract_id": cs_id, "decision": "reversed"},
+            occurred_at=rev_at, emitted_at=rev_at,
+        )
+    world.modules["M10"].repository.atomic(reverse_renewal)
+    svc_post_rev = _extended_service(runtime, world, clock=lambda: rev_at + timedelta(minutes=10))
+    pre_rev_row, = svc_post_rev.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], iso(after_expiry), None, 0, 20)["records"]
+    assert pre_rev_row["numerator"] == "1" and pre_rev_row["outcome"] == "renewed_discounted"
+    post_rev_row, = svc_post_rev.records(sales, "renewal_rate", period["period_start"], period["period_end"], period["mode"], iso(rev_at + timedelta(minutes=5)), None, 0, 20)["records"]
+    assert post_rev_row["numerator"] == "0" and post_rev_row["outcome"] == "refunded"
+    assert any(ref["resource"] == "reversed_conversion" for ref in post_rev_row["sources"])
+    assert any(ref["resource"] == "conversion_reversal_event" for ref in post_rev_row["sources"])
 
 
 # ---------------------------------------------------------------------------
@@ -624,9 +832,21 @@ def test_g12_service_quality_and_reopen_history(monkeypatch):
 
         fcr_before = index(svc.view(supervisor, period["period_start"], period["period_end"], period["mode"], before_reopen))["first_contact_resolution_rate"]
         assert (fcr_before["numerator"], fcr_before["denominator"]) == ("2", "2")
+        before_recs = {r["id"]: r for r in svc.records(supervisor, "first_contact_resolution_rate", period["period_start"], period["period_end"], period["mode"], before_reopen, None, 0, 20)["records"]}
+        assert before_recs[reopened]["outcome"] == "first_contact_resolved"
+        assert before_recs[reopened]["context"]["case_state"] == "resolved"
+        before_ver = next(ref["version"] for ref in before_recs[reopened]["sources"] if ref["resource"] == "service_case")
 
         fcr_after = index(svc.view(supervisor, period["period_start"], period["period_end"], period["mode"], after_reresolve))["first_contact_resolution_rate"]
         assert (fcr_after["numerator"], fcr_after["denominator"]) == ("1", "2")
+        after_recs = {r["id"]: r for r in svc.records(supervisor, "first_contact_resolution_rate", period["period_start"], period["period_end"], period["mode"], after_reresolve, None, 0, 20)["records"]}
+        assert after_recs[reopened]["outcome"] == "reopened"
+        after_ver = next(ref["version"] for ref in after_recs[reopened]["sources"] if ref["resource"] == "service_case")
+        assert int(after_ver) > int(before_ver)
+
+        # Complaints view at before_reopen also preserves earlier status/version
+        comp_before = {r["id"]: r for r in svc.records(supervisor, "complaint_rate", period["period_start"], period["period_end"], period["mode"], before_reopen, None, 0, 20)["records"]}
+        assert comp_before[reopened]["context"]["case_state"] == "resolved"
 
         # Sales supervisor cannot read service quality metrics
         sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
@@ -641,53 +861,114 @@ def test_g12c_obligation_completion_pre_and_post_fulfillment(annual):  # noqa: F
     slot = annual.now + timedelta(days=1)
     annual.book("scheduled", slot)
     annual.move_to(slot)
-    done = s.call(ANALYST, "POST", f"/service-cases/{case_id}/fulfillments", completion(slot), etag=detail(s, case_id).etag).body
+    # First record follow_up_required — MUST remain owed (0/1)!
+    follow_up_body = {**completion(slot), "outcome": "follow_up_required"}
+    fu = s.call(ANALYST, "POST", f"/service-cases/{case_id}/fulfillments", follow_up_body, etag=detail(s, case_id).etag).body
+    after_fu = slot + timedelta(minutes=30)
+    annual.move_to(after_fu)
+    # Then record review_completed — NOW fulfilled (1/1) citing completion record!
+    done = s.call(ANALYST, "POST", f"/service-cases/{case_id}/fulfillments", completion(after_fu), etag=detail(s, case_id).etag).body
 
     runtime = s.client.app.state.runtime
     world = existing_world(runtime)
-    svc = _extended_service(runtime, world, clock=lambda: slot + timedelta(hours=1))
+    svc = _extended_service(runtime, world, clock=lambda: after_fu + timedelta(hours=1))
     supervisor = PERSONAS_BY_KEY["service-supervisor"].principal()
     first = annual.now.astimezone(TAIPEI).date() - timedelta(days=60)
     last = first + timedelta(days=90)
 
     owed = index(svc.view(supervisor, first.isoformat(), last.isoformat(), "module_data", iso(slot - timedelta(hours=1))))["obligation_completion_rate"]
-    held = index(svc.view(supervisor, first.isoformat(), last.isoformat(), "module_data", iso(slot + timedelta(hours=1))))["obligation_completion_rate"]
+    after_fu_metric = index(svc.view(supervisor, first.isoformat(), last.isoformat(), "module_data", iso(slot + timedelta(minutes=10))))["obligation_completion_rate"]
+    after_fu_rec, = svc.records(supervisor, "obligation_completion_rate", first.isoformat(), last.isoformat(), "module_data", iso(slot + timedelta(minutes=10)), None, 0, 20)["records"]
+    held = index(svc.view(supervisor, first.isoformat(), last.isoformat(), "module_data", iso(after_fu + timedelta(hours=1))))["obligation_completion_rate"]
     assert (owed["numerator"], owed["denominator"]) == ("0", "1")
+    assert (after_fu_metric["numerator"], after_fu_metric["denominator"]) == ("0", "1")
+    assert after_fu_rec["outcome"] == "owed"
+    assert not any(ref["id"] == fu["id"] for ref in after_fu_rec["sources"])
     assert (held["numerator"], held["denominator"]) == ("1", "1")
-    held_rec, = svc.records(supervisor, "obligation_completion_rate", first.isoformat(), last.isoformat(), "module_data", iso(slot + timedelta(hours=1)), None, 0, 20)["records"]
+    held_rec, = svc.records(supervisor, "obligation_completion_rate", first.isoformat(), last.isoformat(), "module_data", iso(after_fu + timedelta(hours=1)), None, 0, 20)["records"]
     assert held_rec["outcome"] == "fulfilled"
     assert any(ref["id"] == done["id"] for ref in held_rec["sources"])
+    assert not any(ref["id"] == fu["id"] for ref in held_rec["sources"])
 
 
 def test_g12d_retention_rate_both_policy_sides(monkeypatch):
+    from modules.contracts_entitlements.domain import wire_time
+
     runtime, _app, _client, world, _s = subflow._make_runtime_and_seeder(monkeypatch)
     base_time = datetime(2026, 9, 1, 9, 0, tzinfo=TAIPEI)
+    term_time = base_time + timedelta(days=30)
     milestone = base_time + timedelta(days=90)
     query_now = milestone + timedelta(days=10)
     c1, c2 = str(uuid4()), str(uuid4())
+    d1, d2, d2_rev = str(uuid4()), str(uuid4()), str(uuid4())
+    e1_until = base_time + timedelta(days=365)
+
+    def mk_event(eid, ent_id, cid, cust_id, state_name, dec_id, seq, ver, at):
+        return M02OutboxEvent(
+            event_id=eid, event_type="entitlement.changed", tenant_id=world.tenant_id,
+            aggregate_type="entitlement", aggregate_id=ent_id, aggregate_version=ver,
+            sequence_no=seq, correlation_id=str(uuid4()), causation_id=None,
+            idempotency_key=eid, classification="internal",
+            payload={"entitlement_id": ent_id, "customer_id": cust_id, "contract_id": cid,
+                     "state": state_name, "decision_id": dec_id, "valid_until": wire_time(e1_until)},
+            occurred_at=at, emitted_at=at,
+        )
+
+    # First verify fail-closed: paid + locked + missing contract MUST NOT count as retained!
+    world.modules["M02"].repository.atomic(lambda st: st.entitlements.update({
+        (world.tenant_id, "ret-locked"): Entitlement(
+            "ret-locked", world.tenant_id, "cust-x", "missing-c", "svc-x", "STANDARD_ADVISORY",
+            base_time, e1_until, status="locked", payment_condition_ref="paid",
+            version=1, created_at=base_time, updated_at=base_time,
+        ),
+    }))
+    sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
+    p_start, p_end = "2026-11-01", "2026-12-15"
+    bad_svc = _extended_service(runtime, world, policy=replace(UX5_EXTENDED_POLICY, retention_policy_approved=True), clock=lambda: query_now)
+    bad_metric = index(bad_svc.view(sales, p_start, p_end, "module_data", iso(query_now)))["retention_rate"]
+    assert bad_metric["state"] == "unavailable" and bad_metric["gaps"]
+
+    # Replace with properly activated entitlements, contracts, decisions and outbox events
     world.modules["M02"].repository.atomic(lambda st: (
+        st.entitlements.clear(),
         st.contracts.update({
             (world.tenant_id, c1): Contract(
                 c1, world.tenant_id, "app-1", "cust-1", "sig-1", "acc-1", "pkg-1",
                 "C-001", "TWD", {}, base_time,
-                status="active", effective_at=base_time,
+                version=2, status="effective", effective_at=base_time,
                 created_at=base_time, updated_at=base_time,
             ),
             (world.tenant_id, c2): Contract(
                 c2, world.tenant_id, "app-2", "cust-2", "sig-2", "acc-2", "pkg-1",
                 "C-002", "TWD", {}, base_time,
-                status="terminated", effective_at=base_time,
-                terminated_at=base_time + timedelta(days=30),
-                created_at=base_time, updated_at=base_time + timedelta(days=30),
+                version=3, status="terminated", effective_at=base_time,
+                terminated_at=term_time,
+                created_at=base_time, updated_at=term_time,
             ),
         }),
         st.entitlements.update({
-            (world.tenant_id, "ret-1"): Entitlement("ret-1", world.tenant_id, "cust-1", c1, "svc-1", "STANDARD_ADVISORY", base_time, base_time + timedelta(days=365), status="active", payment_condition_ref="paid", created_at=base_time, updated_at=base_time),
-            (world.tenant_id, "ret-2"): Entitlement("ret-2", world.tenant_id, "cust-2", c2, "svc-2", "STANDARD_ADVISORY", base_time, base_time + timedelta(days=365), status="active", payment_condition_ref="paid", created_at=base_time, updated_at=base_time),
+            (world.tenant_id, "ret-1"): Entitlement(
+                "ret-1", world.tenant_id, "cust-1", c1, "svc-1", "STANDARD_ADVISORY",
+                base_time, e1_until, status="active", payment_condition_ref="paid",
+                last_decision_id=d1, version=2, created_at=base_time, updated_at=base_time,
+            ),
+            (world.tenant_id, "ret-2"): Entitlement(
+                "ret-2", world.tenant_id, "cust-2", c2, "svc-2", "STANDARD_ADVISORY",
+                base_time, e1_until, status="revoked", payment_condition_ref="paid",
+                last_decision_id=d2_rev, version=3, created_at=base_time, updated_at=term_time,
+            ),
+        }),
+        st.entitlement_decisions.update({
+            (world.tenant_id, d1): EntitlementDecision(d1, world.tenant_id, c1, "grant", "v1", [], ["ret-1"], base_time, created_at=base_time),
+            (world.tenant_id, d2): EntitlementDecision(d2, world.tenant_id, c2, "grant", "v1", [], ["ret-2"], base_time, created_at=base_time),
+            (world.tenant_id, d2_rev): EntitlementDecision(d2_rev, world.tenant_id, c2, "revoke", "v1", [], ["ret-2"], term_time, created_at=term_time),
+        }),
+        st.outbox.update({
+            (world.tenant_id, "ev-ret-1"): mk_event("ev-ret-1", "ret-1", c1, "cust-1", "active", d1, 1, 2, base_time),
+            (world.tenant_id, "ev-ret-2a"): mk_event("ev-ret-2a", "ret-2", c2, "cust-2", "active", d2, 1, 2, base_time),
+            (world.tenant_id, "ev-ret-2b"): mk_event("ev-ret-2b", "ret-2", c2, "cust-2", "revoked", d2_rev, 2, 3, term_time),
         }),
     ))
-    sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
-    p_start, p_end = "2026-11-01", "2026-12-15"
 
     # Unapproved policy -> unavailable with governance gap
     draft_svc = _extended_service(runtime, world, policy=replace(UX5_EXTENDED_POLICY, retention_policy_approved=False), clock=lambda: query_now)
@@ -758,3 +1039,212 @@ def test_g13a_improvement_compare_immature_not_connected_and_comparable(monkeypa
         assert not_found.status_code == 404
     finally:
         app.dependency_overrides.clear()
+
+
+def test_g13a_complaint_rate_direction_tamper_guards_and_policy_version():
+    """F1: inverse direction (complaint_rate), tampered work guards, and policy version isolation."""
+    from longhao_platform.types import Principal
+
+    tid, aid = uuid4(), uuid4()
+    sup = Principal(aid, tid, "sup", frozenset({"service_supervisor"}))
+    now = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+
+    class _ComplaintFacts:
+        def __init__(self, march_num: int, source_ver: str = "m13-service-cases-v1"):
+            self.march_num = march_num
+            self.source_ver = source_ver
+
+        def metric(self, tenant, mid, period, principal):
+            if mid != "complaint_rate":
+                return Dataset("empty")
+            num = 1 if period.start.month == 1 else self.march_num
+            rows = tuple(
+                Sample(
+                    f"c-{period.start.month}-{i}",
+                    datetime(2026, period.start.month, 10, tzinfo=UTC),
+                    Decimal(1 if i < num else 0),
+                    Decimal(1),
+                    (Evidence("M13", "service_case", f"c-{period.start.month}-{i}", datetime(2026, period.start.month, 10, tzinfo=UTC), "1"),),
+                )
+                for i in range(5)
+            )
+            return Dataset(self.source_ver, rows)
+
+        def economy(self, tenant, period):
+            raise NotImplementedError
+
+    svc = AnalyticsService(_ComplaintFacts(4), _ComplaintFacts(4), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    mv = UX5_EXTENDED_POLICY.metric_version()
+    assert mv != "ux4-kpi-v2"
+    sel = Selection(metric="complaint_rate", group=None, start="2026-01-01", end="2026-02-01", as_of="2026-02-01T00:00:00Z", record_id="c-1-0")
+    work = ImprovementWorkRecord(
+        work_id="w-comp", tenant_id=str(tid), module="M13", owner_id=str(aid), selection=sel,
+        baseline_value="0.2", baseline_numerator="1", baseline_denominator="5", unit="ratio",
+        metric_version=mv, source_version="m13-service-cases-v1", rule_versions=(mv,),
+        target="0.1", observe_from="2026-03-01", observe_until="2026-04-01",
+    )
+
+    # Worse complaint_rate (0.2 -> 0.8 vs target 0.1) MUST report target_met=False!
+    worse = ImprovementHandoff(svc, work_port=_FakeWorkPort(work)).compare(sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"})
+    assert worse.comparable is True and worse.delta == "0.6" and worse.target_met is False
+
+    # Improved complaint_rate (0.2 -> 0 vs target 0.1) MUST report target_met=True!
+    svc_good = AnalyticsService(_ComplaintFacts(0), _ComplaintFacts(0), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    better = ImprovementHandoff(svc_good, work_port=_FakeWorkPort(work)).compare(sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"})
+    assert better.comparable is True and better.delta == "-0.2" and better.target_met is True
+
+    # Tampered baseline_value, source_version, rule_versions, unit, or changed policy version MUST be not_comparable
+    for label, patch in (
+        ("baseline_value", {"baseline_value": "0.9"}),
+        ("baseline_numerator", {"baseline_numerator": "2"}),
+        ("baseline_denominator", {"baseline_denominator": "10"}),
+        ("source_version", {"source_version": "obsolete"}),
+        ("rule_versions", {"rule_versions": ("obsolete",)}),
+        ("metric_version", {"metric_version": "ux4-kpi-v2"}),
+        ("unit", {"unit": "minutes"}),
+    ):
+        bad = work.model_copy(update=patch)
+        res = ImprovementHandoff(svc, work_port=_FakeWorkPort(bad)).compare(sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"})
+        assert res.state == "not_comparable" and res.comparable is False, label
+
+    # Changing AnalyticsPolicy.version produces a distinct metric_version and blocks cross-policy comparison
+    alt_policy = replace(UX5_EXTENDED_POLICY, version="ux5-analytics-policy-v2")
+    assert alt_policy.metric_version() != mv
+    svc_alt = AnalyticsService(_ComplaintFacts(0), _ComplaintFacts(0), clock=lambda: now, policy=alt_policy)
+    res_alt = ImprovementHandoff(svc_alt, work_port=_FakeWorkPort(work)).compare(sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"})
+    assert res_alt.state == "not_comparable" and res_alt.comparable is False
+
+
+def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():
+    """F1: M10 cohorts include month in cohort_key; compare pairs by comparable dimensions without mixing."""
+    from longhao_platform.types import Principal
+
+    tid, aid = uuid4(), uuid4()
+    sales = Principal(aid, tid, "sales", frozenset({"sales_supervisor"}))
+    now = datetime(2027, 2, 1, 0, 0, tzinfo=UTC)
+    nov_key = "S01／online@v1／1／2026-11／seg／cmp"
+    dec_key = "S01／online@v1／1／2026-12／seg／cmp"
+
+    class _M10Facts:
+        def __init__(self, ambiguous: bool = False):
+            self.ambiguous = ambiguous
+
+        def metric(self, tenant, mid, period, principal):
+            if mid != "rule_conversion_rate":
+                return Dataset("empty")
+            if period.start.month == 11:
+                rows = (
+                    Sample("n1", datetime(2026, 11, 10, tzinfo=UTC), Decimal(0), Decimal(1),
+                           (Evidence("M10", "source_generation", "g1", datetime(2026, 11, 10, tzinfo=UTC), "S01@1.1"),), nov_key),
+                    Sample("n2", datetime(2026, 11, 11, tzinfo=UTC), Decimal(1), Decimal(1),
+                           (Evidence("M10", "source_generation", "g1", datetime(2026, 11, 11, tzinfo=UTC), "S01@1.1"),), nov_key),
+                )
+            else:
+                rows = [
+                    Sample("d1", datetime(2026, 12, 10, tzinfo=UTC), Decimal(1), Decimal(1),
+                           (Evidence("M10", "source_generation", "g2", datetime(2026, 12, 10, tzinfo=UTC), "S01@1.1"),), dec_key),
+                    Sample("d2", datetime(2026, 12, 11, tzinfo=UTC), Decimal(1), Decimal(1),
+                           (Evidence("M10", "source_generation", "g2", datetime(2026, 12, 11, tzinfo=UTC), "S01@1.1"),), dec_key),
+                ]
+                if self.ambiguous:
+                    other_key = "S01／online@v1／1／2027-01／seg／cmp"
+                    rows.append(Sample("j1", datetime(2027, 1, 5, tzinfo=UTC), Decimal(0), Decimal(1),
+                                       (Evidence("M10", "source_generation", "g3", datetime(2027, 1, 5, tzinfo=UTC), "S01@1.1"),), other_key))
+            return Dataset("m10-source-generation-v1", tuple(rows))
+
+        def economy(self, tenant, period):
+            raise NotImplementedError
+
+    mv = UX5_EXTENDED_POLICY.metric_version()
+    sel = Selection(metric="rule_conversion_rate", group=nov_key, start="2026-11-01", end="2026-12-01", as_of="2026-12-01T00:00:00Z", record_id="n1")
+    work = ImprovementWorkRecord(
+        work_id="w-m10", tenant_id=str(tid), module="M10", owner_id=str(aid), selection=sel,
+        baseline_value="0.5", baseline_numerator="1", baseline_denominator="2", unit="ratio",
+        metric_version=mv, source_version="m10-source-generation-v1", rule_versions=("S01@1.1",),
+        target="0.8", observe_from="2026-12-01", observe_until="2027-01-01",
+    )
+    ok_svc = AnalyticsService(_M10Facts(False), _M10Facts(False), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    ok = ImprovementHandoff(ok_svc, work_port=_FakeWorkPort(work)).compare(sales, {"work_id": "w-m10", "as_of": "2027-02-01T00:00:00Z"})
+    assert ok.state == "comparable" and ok.comparable is True and ok.delta == "0.5" and ok.target_met is True
+
+    # Two distinct months in observation window matching same comparable dims -> refuse mixing!
+    amb_work = work.model_copy(update={"observe_until": "2027-02-01"})
+    amb_svc = AnalyticsService(_M10Facts(True), _M10Facts(True), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    amb = ImprovementHandoff(amb_svc, work_port=_FakeWorkPort(amb_work)).compare(sales, {"work_id": "w-m10", "as_of": "2027-02-01T00:00:00Z"})
+    assert amb.state == "not_comparable" and amb.comparable is False
+
+
+def test_g11_submit_lookup_first_and_idempotency_key_header_alignment():
+    """F4/F6: UX5_EXTENDED_POLICY recovers accepted submit even after preview changes and enforces Idempotency-Key header."""
+    from fastapi import FastAPI
+    from longhao_platform.types import Principal
+
+    tid, aid = uuid4(), uuid4()
+    sup = Principal(aid, tid, "sup", frozenset({"service_supervisor"}))
+    now = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+
+    class _MutableFacts:
+        def __init__(self):
+            self.ver = "m13-service-cases-v1"
+
+        def metric(self, tenant, mid, period, principal):
+            if mid != "complaint_rate":
+                return Dataset("empty")
+            return Dataset(self.ver, (Sample("c1", datetime(2026, 1, 10, tzinfo=UTC), Decimal(0), Decimal(1),
+                (Evidence("M13", "service_case", "c1", datetime(2026, 1, 10, tzinfo=UTC), "1"),)),))
+
+        def economy(self, tenant, period):
+            raise NotImplementedError
+
+    facts = _MutableFacts()
+    svc = AnalyticsService(facts, facts, clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    handoff = ImprovementHandoff(svc)
+    sel = {"metric": "complaint_rate", "group": None, "start": "2026-01-01", "end": "2026-02-01", "as_of": "2026-02-01T00:00:00Z", "record_id": "c1"}
+    snap = handoff.preview(sup, sel)
+    writes = {}
+    calls = []
+
+    class _Port:
+        def lookup(self, p, cmd):
+            calls.append("lookup")
+            return writes.get(cmd.request.idempotency_key)
+
+        def execute(self, p, cmd):
+            calls.append("execute")
+            r = Receipt(digest=cmd.digest, work_id="m13-w1")
+            writes[cmd.request.idempotency_key] = r
+            raise TimeoutError("lost")
+
+    payload = {
+        "selection": sel, "fingerprint": snap.fingerprint, "module": "M13", "owner_id": str(aid),
+        "problem": "客訴", "measure": "改善", "target": "0.1", "observe_from": "2026-03-01", "observe_until": "2026-04-01",
+        "expected_version": 0, "idempotency_key": "ux5-ext-sub-01",
+    }
+    first = ImprovementHandoff(svc, {"M13": _Port()}).submit(sup, payload)
+    assert first.state == "unknown"
+    # Mutate source version AFTER initial timed-out write; replay MUST still recover receipt!
+    facts.ver = "m13-service-cases-v2"
+    recovered = ImprovementHandoff(svc, {"M13": _Port()}).submit(sup, payload)
+    assert recovered.state == "confirmed" and recovered.work_id == "m13-w1"
+    assert calls == ["lookup", "execute", "lookup"]
+
+    # HTTP Idempotency-Key enforcement under UX5_EXTENDED_POLICY
+    app = FastAPI()
+    @app.exception_handler(PlatformError)
+    async def _err(_req, exc):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=exc.status, content={"code": exc.code, "detail": exc.detail})
+    app.include_router(analytics_router(svc, lambda: sup), prefix="/api/v1")
+    app.dependency_overrides[improvement_ports] = lambda: {"M13": _Port()}
+    with TestClient(app) as c:
+        # Missing header -> 422
+        assert c.post("/api/v1/analytics/improvements/preview", json=sel).status_code == 422
+        # Mismatched header vs body -> 422
+        assert c.post("/api/v1/analytics/improvements/submit", json=payload, headers={"Idempotency-Key": "different-key-1"}).status_code == 422
+        # Matching header + body recovers confirmed receipt
+        ok = c.post("/api/v1/analytics/improvements/submit", json=payload, headers={"Idempotency-Key": "ux5-ext-sub-01"})
+        assert ok.status_code == 200 and ok.json() == {"state": "confirmed", "work_id": "m13-w1"}
+        # Header-only without body idempotency_key succeeds too
+        no_body_key = {k: v for k, v in payload.items() if k != "idempotency_key"}
+        ok2 = c.post("/api/v1/analytics/improvements/submit", json=no_body_key, headers={"Idempotency-Key": "ux5-ext-sub-01"})
+        assert ok2.status_code == 200 and ok2.json() == {"state": "confirmed", "work_id": "m13-w1"}

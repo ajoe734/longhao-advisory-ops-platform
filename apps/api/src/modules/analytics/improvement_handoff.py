@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Literal, Protocol
 from uuid import UUID
 
@@ -12,7 +13,7 @@ from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import PlatformError, Principal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .domain import ALL_BY_ID, CHAINS, TAIPEI, decimal_wire
+from .domain import ALL_BY_ID, CHAINS, ECON_ROLES, TAIPEI, Period, decimal_wire, local_date_time, wire
 from .service import AnalyticsService
 
 OWNERS = {
@@ -92,7 +93,7 @@ class Request(Model):
 
 class Command(Model):
     request: Request
-    source: Snapshot
+    source: Snapshot | None = None
     digest: str
 
 
@@ -203,6 +204,52 @@ def _stale():
     return PlatformError(409, "IMPROVEMENT_SOURCE_CHANGED", "請重新核對來源與成熟樣本。")
 
 
+_MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
+
+
+def _comparable_group_signature(metric_id: str, group_key: str) -> tuple[str, ...] | None:
+    if not isinstance(group_key, str) or not group_key.strip():
+        return None
+    if metric_id in {"same_source_upgrade_rate", "rule_conversion_rate"}:
+        parts = group_key.split("／")
+        if len(parts) == 6 and all(p.strip() for p in parts) and _MONTH_RE.fullmatch(parts[3]):
+            return (parts[0], parts[1], parts[2], parts[4], parts[5])
+        return None
+    if metric_id == "renewal_rate":
+        parts = group_key.split("／")
+        if len(parts) == 3 and all(p.strip() for p in parts) and _MONTH_RE.fullmatch(parts[1]) and parts[2].startswith("S05@"):
+            return (parts[0], parts[2])
+        return None
+    if metric_id == "retention_rate":
+        parts = group_key.split("／")
+        if len(parts) == 3 and all(p.strip() for p in parts) and _MONTH_RE.fullmatch(parts[1]) and parts[2].startswith("retention-"):
+            return (parts[0], parts[2])
+        return None
+    if metric_id == "service_cost_per_customer":
+        return (group_key,) if group_key in CHAINS else None
+    return (group_key,)
+
+
+def _periods_comparable(b_start: date, b_end: date, f_start: date, f_end: date) -> bool:
+    if (b_end - b_start) == (f_end - f_start):
+        return True
+    if all(d.day == 1 for d in (b_start, b_end, f_start, f_end)):
+        b_months = (b_end.year * 12 + b_end.month) - (b_start.year * 12 + b_start.month)
+        f_months = (f_end.year * 12 + f_end.month) - (f_start.year * 12 + f_start.month)
+        return b_months == f_months
+    return False
+
+
+def _parse_decimal(value: str | None) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        dec = Decimal(value)
+    except (InvalidOperation, TypeError):
+        return None
+    return dec if dec.is_finite() else None
+
+
 class ImprovementHandoff:
     def __init__(
         self,
@@ -214,6 +261,46 @@ class ImprovementHandoff:
         self.analytics = analytics
         self.ports = dict(ports or {})
         self.work_port = work_port
+
+    def _collect_records_and_rules(
+        self,
+        principal: Principal,
+        metric_id: str,
+        start: str,
+        end: str,
+        as_of: str,
+        group: str | None,
+        expected_source_version: str,
+        overview: dict,
+    ) -> tuple[dict[str, dict], tuple[str, ...], list[str]]:
+        args = (start, end, "module_data", as_of)
+        rows: dict[str, dict] = {}
+        offset = 0
+        while True:
+            page = self.analytics.records(principal, metric_id, *args, group, offset, 100)
+            if (page["gaps"] or page["source_version"] != expected_source_version
+                    or any(page[k] != overview[k] for k in ("period", "mode", "metric_version"))):
+                return {}, (), ["明細來源或快照不一致。"]
+            for row in page["records"]:
+                if (row["state"] != "observed" or row["group"] != group
+                        or not row["id"].strip() or row["id"] in rows):
+                    return {}, (), ["明細含未完成或重複樣本。"]
+                rows[row["id"]] = row
+            offset = page["next_offset"]
+            if offset is None:
+                break
+        if metric_id in M10_COHORT_METRICS:
+            rules: set[str] = set()
+            for row in rows.values():
+                versions = {ref["version"] for ref in row["sources"]
+                            if ref["module"] == "M10" and ref["resource"] == "source_generation"}
+                if len(versions) != 1:
+                    return rows, (), ["無法確認唯一來源規則版本。"]
+                rules.update(versions)
+            if len(rules) != 1:
+                return rows, (), ["同一分層存在多個規則版本。"]
+            return rows, tuple(sorted(rules)), []
+        return rows, (overview["metric_version"],), []
 
     def preview(self, principal: Principal, selection: dict) -> Snapshot:
         try:
@@ -326,24 +413,58 @@ class ImprovementHandoff:
             request = Request.model_validate(payload)
             start, end = date.fromisoformat(request.observe_from), date.fromisoformat(request.observe_until)
             owner = UUID(request.owner_id)
+            cutoff = datetime.fromisoformat(request.selection.as_of.replace("Z", "+00:00")).astimezone(TAIPEI).date()
         except ValueError as exc:
             raise _invalid() from exc
-        if (OWNERS[request.selection.metric] != request.module or not owner.int or str(owner) != request.owner_id
+        definition = ALL_BY_ID.get(request.selection.metric)
+        if (definition is None or OWNERS[request.selection.metric] != request.module
+                or not owner.int or str(owner) != request.owner_id
                 or not request.problem.strip() or not request.measure.strip()
                 or not IDEMPOTENCY_PATTERN.fullmatch(request.idempotency_key)
                 or start.isoformat() != request.observe_from or end.isoformat() != request.observe_until
-                or start >= end or request.observe_from < request.selection.end):
+                or start >= end or request.observe_from < request.selection.end
+                or start <= cutoff or (definition.unit == "ratio" and Decimal(request.target) > 1)):
             raise _invalid()
+        if (not principal.enabled or principal.actor_type != "human"
+                or not (principal.roles & definition.detail_roles)):
+            raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
+        port = self.ports.get(request.module)
+        digest = _digest(request.model_dump())
+        lookup_first = port is not None and (
+            self.analytics.policy.contract_profile == "ux5_extended" or hasattr(port, "lookup_receipt")
+        )
+        if lookup_first:
+            # Authorize first, then recover an already-accepted receipt by key/digest
+            # before checking current snapshot freshness so a changed preview never blocks recovery.
+            try:
+                if hasattr(port, "lookup_receipt"):
+                    receipt = port.lookup_receipt(principal, request, digest)
+                else:
+                    receipt = port.lookup(principal, Command(request=request, source=None, digest=digest))
+            except (TimeoutError, ConnectionError):
+                return Result(state="unknown")
+            if receipt is not None:
+                if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
+                    return Result(state="unknown")
+                return Result(state="confirmed", work_id=receipt.work_id)
+            source = self.preview(principal, request.selection.model_dump())
+            if source.fingerprint != request.fingerprint:
+                raise _stale()
+            command = Command(request=request, source=source, digest=digest)
+            try:
+                receipt = port.execute(principal, command)
+            except (TimeoutError, ConnectionError):
+                return Result(state="unknown")
+            if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():
+                return Result(state="unknown")
+            return Result(state="confirmed", work_id=receipt.work_id)
+
         source = self.preview(principal, request.selection.model_dump())
         if source.fingerprint != request.fingerprint:
             raise _stale()
-        cutoff = datetime.fromisoformat(source.selection.as_of).astimezone(TAIPEI).date()
-        if start <= cutoff or (source.unit == "ratio" and Decimal(request.target) > 1):
-            raise _invalid()
-        port = self.ports.get(request.module)
         if port is None:
             return Result(state="not_connected")
-        command = Command(request=request, source=source, digest=_digest(request.model_dump()))
+        command = Command(request=request, source=source, digest=digest)
         try:
             receipt = port.lookup(principal, command)
             if receipt is None:
@@ -370,63 +491,169 @@ class ImprovementHandoff:
         if work is None or work.tenant_id != str(principal.tenant_id):
             raise PlatformError(404, "IMPROVEMENT_WORK_NOT_FOUND", "找不到指定的改善工作。")
         definition = ALL_BY_ID.get(work.selection.metric)
-        if definition is None or not principal.roles & definition.detail_roles:
+        if definition is None or not (principal.roles & definition.detail_roles):
             raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED", "目前身分無權比較此改善工作。")
 
-        observe_until = date.fromisoformat(work.observe_until)
-        baseline_overview = self.analytics.view(
-            principal, work.selection.start, work.selection.end, "module_data", req.as_of,
-        )
-        as_of_str = baseline_overview["period"]["as_of"]
-        as_of_day = datetime.fromisoformat(as_of_str.replace("Z", "+00:00")).astimezone(TAIPEI).date()
-        if as_of_day < observe_until:
+        try:
+            base_start = date.fromisoformat(work.selection.start)
+            base_end = date.fromisoformat(work.selection.end)
+            obs_from = date.fromisoformat(work.observe_from)
+            obs_until = date.fromisoformat(work.observe_until)
+            work_as_of_dt = datetime.fromisoformat(work.selection.as_of.replace("Z", "+00:00"))
+            if work_as_of_dt.tzinfo is None:
+                raise ValueError("naive work as_of")
+        except ValueError:
             return ComparisonResult(
-                state="immature", comparable=False, work_id=work.work_id,
+                state="not_comparable", comparable=False, work_id=req.work_id,
+                metric=work.selection.metric, unit=work.unit, as_of=req.as_of,
+                baseline_value=work.baseline_value, target=work.target,
+                reasons=("改善工作期間或快照時間格式無效，不可比較。",),
+            )
+
+        period = Period.parse(work.observe_from, work.observe_until, req.as_of, self.analytics.clock())
+        as_of_dt = period.as_of
+        as_of_str = wire(as_of_dt)
+        if as_of_dt < local_date_time(obs_until):
+            return ComparisonResult(
+                state="immature", comparable=False, work_id=req.work_id,
                 metric=work.selection.metric, unit=work.unit, as_of=as_of_str,
                 baseline_value=work.baseline_value, target=work.target,
                 reasons=("改善觀察期尚未結束，僅供觀察、不可比較。",),
             )
 
+        reasons: list[str] = []
+        policy_state: str | None = None
+        if work.work_id != req.work_id or OWNERS.get(work.selection.metric) != work.module:
+            reasons.append("改善工作識別碼或責任模組不符，不可比較。")
+        if (obs_from >= obs_until or obs_from < base_end
+                or work_as_of_dt < local_date_time(base_end) or as_of_dt < work_as_of_dt):
+            reasons.append("基準期或觀察期期間與快照時間無效或未結束，不可比較。")
+        if not _periods_comparable(base_start, base_end, obs_from, obs_until):
+            reasons.append("基準期與觀察期長度或整月口徑不同，不可比較。")
+        if work.unit != definition.unit:
+            reasons.append("指標單位與改善工作記錄不符，不可比較。")
+
+        work_base_val = _parse_decimal(work.baseline_value)
+        work_base_num = _parse_decimal(work.baseline_numerator)
+        work_base_den = _parse_decimal(work.baseline_denominator)
+        target_dec = _parse_decimal(work.target)
+        if None in (work_base_val, work_base_num, work_base_den, target_dec):
+            reasons.append("改善工作缺少有效的基準數值、分子、分母或目標值。")
+
+        baseline_overview = self.analytics.view(
+            principal, work.selection.start, work.selection.end, "module_data", work.selection.as_of,
+        )
         followup_overview = self.analytics.view(
             principal, work.observe_from, work.observe_until, "module_data", as_of_str,
         )
         base_metric = next((m for m in baseline_overview["metrics"] if m["id"] == work.selection.metric), None)
         follow_metric = next((m for m in followup_overview["metrics"] if m["id"] == work.selection.metric), None)
-        reasons: list[str] = []
-        policy_state: str | None = None
+        base_node = None
+        follow_node = None
+        follow_group_key: str | None = None
+
         if base_metric is None or follow_metric is None:
             reasons.append("目前口徑未涵蓋此指標。")
         else:
-            if baseline_overview["metric_version"] != work.metric_version or followup_overview["metric_version"] != work.metric_version:
-                reasons.append("指標口徑版本已變更，不可直接比較。")
-            if not base_metric["source_version"] or not follow_metric["source_version"]:
-                reasons.append("缺少來源版本，不可比較。")
+            if (baseline_overview["metric_version"] != work.metric_version
+                    or followup_overview["metric_version"] != work.metric_version):
+                reasons.append("指標或政策口徑版本已變更，不可直接比較。")
+            if (not base_metric["source_version"] or not follow_metric["source_version"]
+                    or base_metric["source_version"] != work.source_version
+                    or follow_metric["source_version"] != work.source_version):
+                reasons.append("來源版本與原改善工作不符或缺失，不可比較。")
+            if base_metric["unit"] != work.unit or follow_metric["unit"] != work.unit:
+                reasons.append("指標單位不一致，不可比較。")
+
             if definition.grouped:
-                base_node = next((g for g in base_metric["groups"] if g["key"] == work.selection.group), None)
-                follow_node = next((g for g in follow_metric["groups"] if g["key"] == work.selection.group), None)
+                if not work.selection.group or not work.selection.group.strip():
+                    reasons.append("分層指標缺少基準分層鍵，不可比較。")
+                else:
+                    base_node = next((g for g in base_metric["groups"] if g["key"] == work.selection.group), None)
+                    exact = [g for g in follow_metric["groups"] if g["key"] == work.selection.group]
+                    if len(exact) == 1:
+                        follow_node = exact[0]
+                        follow_group_key = follow_node["key"]
+                    elif len(exact) > 1:
+                        reasons.append("觀察期存在多個相同分層鍵，避免混組，不可比較。")
+                    else:
+                        sig = _comparable_group_signature(work.selection.metric, work.selection.group)
+                        matches = (
+                            [g for g in follow_metric["groups"]
+                             if _comparable_group_signature(work.selection.metric, g["key"]) == sig]
+                            if sig is not None else []
+                        )
+                        if len(matches) == 1:
+                            follow_node = matches[0]
+                            follow_group_key = follow_node["key"]
+                        elif len(matches) > 1:
+                            reasons.append("觀察期存在多個相同維度分層，避免混組，不可比較。")
+                        else:
+                            reasons.append("觀察期缺少相同可比維度分層，不可比較。")
             else:
-                base_node, follow_node = base_metric, follow_metric
-            if not base_node or base_node["state"] != "complete" or base_node["gaps"]:
+                if work.selection.group is not None or base_metric["groups"] or follow_metric["groups"]:
+                    reasons.append("未分組指標不得混入分層比較。")
+                else:
+                    base_node, follow_node = base_metric, follow_metric
+                    follow_group_key = None
+
+            if not base_node or base_node["state"] != "complete" or base_node["pending"] != 0 or base_node["gaps"]:
                 reasons.append("基準期資料不完整或尚未成熟，不可比較。")
-            if not follow_node or follow_node["state"] != "complete" or follow_node["gaps"]:
+            if not follow_node or follow_node["state"] != "complete" or follow_node["pending"] != 0 or follow_node["gaps"]:
                 reasons.append("觀察期資料不完整或尚未成熟，不可比較。")
+
+            if (base_node and base_node["state"] == "complete" and base_node["pending"] == 0
+                    and not base_node["gaps"] and base_metric["source_version"]):
+                actual_b_val = _parse_decimal(base_node["value"])
+                actual_b_num = _parse_decimal(base_node["numerator"])
+                actual_b_den = _parse_decimal(base_node["denominator"])
+                if (actual_b_val is None or actual_b_num is None or actual_b_den is None
+                        or work_base_val != actual_b_val
+                        or work_base_num != actual_b_num
+                        or work_base_den != actual_b_den):
+                    reasons.append("原基準快照數值、分子或分母與改善工作記錄不符，不可比較。")
+                base_rows, base_rules, base_issues = self._collect_records_and_rules(
+                    principal, work.selection.metric, work.selection.start, work.selection.end,
+                    work.selection.as_of, work.selection.group, base_metric["source_version"], baseline_overview,
+                )
+                if (base_issues or work.selection.record_id not in base_rows
+                        or len(base_rows) != base_node["observations"]
+                        or decimal_wire(sum((Decimal(r["numerator"]) for r in base_rows.values()), Decimal(0))) != base_node["numerator"]
+                        or decimal_wire(sum((Decimal(r["denominator"]) for r in base_rows.values()), Decimal(0))) != base_node["denominator"]
+                        or base_rules != tuple(sorted(work.rule_versions))):
+                    reasons.append("基準快照紀錄或規則版本與改善工作不符，不可比較。")
+
+            if (follow_node and follow_node["state"] == "complete" and follow_node["pending"] == 0
+                    and not follow_node["gaps"] and follow_metric["source_version"]):
+                follow_rows, follow_rules, follow_issues = self._collect_records_and_rules(
+                    principal, work.selection.metric, work.observe_from, work.observe_until,
+                    as_of_str, follow_group_key, follow_metric["source_version"], followup_overview,
+                )
+                if (follow_issues or len(follow_rows) != follow_node["observations"]
+                        or decimal_wire(sum((Decimal(r["numerator"]) for r in follow_rows.values()), Decimal(0))) != follow_node["numerator"]
+                        or decimal_wire(sum((Decimal(r["denominator"]) for r in follow_rows.values()), Decimal(0))) != follow_node["denominator"]
+                        or follow_rules != tuple(sorted(work.rule_versions))):
+                    reasons.append("觀察期規則版本或明細與原改善工作不符，不可比較。")
+
             if work.selection.metric == "service_cost_per_customer":
-                econ = self.analytics.economics(principal, work.observe_from, work.observe_until, "module_data", as_of_str)
-                policy_state = econ["policy_state"]
-                if policy_state != "approved":
+                base_econ = self.analytics.economics(principal, work.selection.start, work.selection.end, "module_data", work.selection.as_of)
+                follow_econ = self.analytics.economics(principal, work.observe_from, work.observe_until, "module_data", as_of_str)
+                policy_state = follow_econ["policy_state"]
+                if base_econ["policy_state"] != "approved" or follow_econ["policy_state"] != "approved":
                     reasons.append("成本分攤政策尚未核定，不可比較。")
+
         if reasons:
             return ComparisonResult(
-                state="not_comparable", comparable=False, work_id=work.work_id,
+                state="not_comparable", comparable=False, work_id=req.work_id,
                 metric=work.selection.metric, unit=work.unit, as_of=as_of_str,
                 baseline_value=work.baseline_value, target=work.target,
-                policy_state=policy_state, reasons=tuple(reasons),
+                policy_state=policy_state, reasons=tuple(dict.fromkeys(reasons)),
             )
-        base_val = Decimal(base_node["value"])
+
+        base_val = work_base_val
         follow_val = Decimal(follow_node["value"])
         delta = follow_val - base_val
-        target_dec = Decimal(work.target)
-        target_met = follow_val >= target_dec if work.unit == "ratio" else follow_val <= target_dec
+        target_met = follow_val >= target_dec if definition.direction == "higher" else follow_val <= target_dec
         return ComparisonResult(
             state="comparable", comparable=True, work_id=work.work_id,
             metric=work.selection.metric, unit=work.unit, as_of=as_of_str,
@@ -456,6 +683,30 @@ class DataGapHandoff:
         if request.scope == "metric":
             if not request.metric or request.metric not in ALL_BY_ID:
                 raise PlatformError(422, "DATA_GAP_INVALID", "請指定有效的缺口指標。")
+            definition = ALL_BY_ID[request.metric]
+            self.analytics._context(principal, definition.roles, request.start, request.end, "module_data", request.as_of)
+        else:
+            if request.metric is not None:
+                raise PlatformError(422, "DATA_GAP_INVALID", "成本缺口派工不得指定單一指標。")
+            self.analytics._context(principal, ECON_ROLES, request.start, request.end, "module_data", request.as_of)
+
+        digest = _digest(request.model_dump())
+        port = self.ports.get(request.module)
+        if port is not None:
+            # Recover any already-accepted receipt by key/digest before checking live gap presence.
+            lookup_command = DataGapCommand(
+                request=request, gaps=(), metric_version=self.analytics.policy.metric_version(), digest=digest,
+            )
+            try:
+                receipt = port.lookup(principal, lookup_command)
+            except (TimeoutError, ConnectionError):
+                return Result(state="unknown")
+            if receipt is not None:
+                if not isinstance(receipt, Receipt) or receipt.digest != digest or not receipt.work_id.strip():
+                    return Result(state="unknown")
+                return Result(state="confirmed", work_id=receipt.work_id)
+
+        if request.scope == "metric":
             overview = self.analytics.view(principal, request.start, request.end, "module_data", request.as_of)
             metric = next((m for m in overview["metrics"] if m["id"] == request.metric), None)
             if metric is None or metric["state"] == "restricted":
@@ -467,24 +718,19 @@ class DataGapHandoff:
                 raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前指標沒有待補資料缺口。")
             metric_version = overview["metric_version"]
         else:
-            if request.metric is not None:
-                raise PlatformError(422, "DATA_GAP_INVALID", "成本缺口派工不得指定單一指標。")
             econ = self.analytics.economics(principal, request.start, request.end, "module_data", request.as_of)
             gaps = list(econ["gaps"])
             if econ["state"] == "complete" and not gaps:
                 raise PlatformError(409, "DATA_GAP_NOT_PRESENT", "目前期間沒有待補財務或成本缺口。")
             metric_version = econ["metric_version"]
-        port = self.ports.get(request.module)
+
         if port is None:
             return Result(state="not_connected")
         command = DataGapCommand(
-            request=request, gaps=tuple(gaps), metric_version=metric_version,
-            digest=_digest(request.model_dump()),
+            request=request, gaps=tuple(gaps), metric_version=metric_version, digest=digest,
         )
         try:
-            receipt = port.lookup(principal, command)
-            if receipt is None:
-                receipt = port.execute(principal, command)
+            receipt = port.execute(principal, command)
         except (TimeoutError, ConnectionError):
             return Result(state="unknown")
         if not isinstance(receipt, Receipt) or receipt.digest != command.digest or not receipt.work_id.strip():

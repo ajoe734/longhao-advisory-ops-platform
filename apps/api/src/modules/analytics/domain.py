@@ -1,6 +1,8 @@
 """Frame 21 metric dictionary and source contracts."""
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -36,6 +38,7 @@ class Definition:
     roles: frozenset[str]
     detail_roles: frozenset[str]
     grouped: bool = False
+    direction: Literal["higher", "lower"] = "higher"
 
 
 DEFINITIONS = (
@@ -44,7 +47,7 @@ DEFINITIONS = (
     Definition("recommendation_acceptance_rate", "推薦接受率", "匹配建議與實際訂閱",
                "實際訂閱組合 ÷ 有效推薦組合", "有效推薦組合", "ratio", MATCHING, MATCHING, True),
     Definition("signal_processing_time", "訊號處理時間", "Decision Event／分析師確認或簽署",
-               "事件到確認或簽署的總分鐘 ÷ 已完成處理事件", "已處理事件", "minutes", RESEARCH, RESEARCH),
+               "事件到確認或簽署的總分鐘 ÷ 已完成處理事件", "已處理事件", "minutes", RESEARCH, RESEARCH, direction="lower"),
     Definition("research_basis_completeness", "研究依據完整率", "正式對客決策與研究版本",
                "已關聯適用正式研究的對客決策 ÷ 正式對客決策", "正式對客決策", "ratio", RESEARCH, RESEARCH),
     Definition("valid_delivery_rate", "有效交付率", "M08 受眾快照／M09 權益核對與交付回執",
@@ -58,19 +61,19 @@ DEFINITIONS = (
     Definition("automatic_reconciliation_rate", "對帳自動匹配率", "M14 結算匯入匹配結果",
                "自動匹配交易 ÷ 需對帳交易", "已處理的待對帳交易", "ratio", FINANCE, FINANCE),
     Definition("refund_completion_time", "退款完成時間", "M14 退款請求／外部確認",
-               "退款請求至確認的總分鐘 ÷ 有成功回執退款", "有成功回執的退款", "minutes", FINANCE, FINANCE),
+               "退款請求至確認的總分鐘 ÷ 有成功回執退款", "有成功回執的退款", "minutes", FINANCE, FINANCE, direction="lower"),
     Definition("service_cost_per_customer", "每戶服務成本", "M13 履約／服務成本與期間有效服務戶",
-               "已歸集分攤的服務成本 ÷ 同期有效服務戶", "各服務鏈的同期有效服務戶", "TWD", SERVICE | FINANCE, frozenset({"service_supervisor"}) | FINANCE, True),
+               "已歸集分攤的服務成本 ÷ 同期有效服務戶", "各服務鏈的同期有效服務戶", "TWD", SERVICE | FINANCE, frozenset({"service_supervisor"}) | FINANCE, True, direction="lower"),
     Definition("audit_evidence_time", "查核取證時間", "稽核範圍與證據包就緒紀錄",
-               "請求至授權可用的總分鐘 ÷ 完成取證案件", "完成取證案件", "minutes", AUDIT, AUDIT),
+               "請求至授權可用的總分鐘 ÷ 完成取證案件", "完成取證案件", "minutes", AUDIT, AUDIT, direction="lower"),
     Definition("unknown_resolution_time", "Unknown 未解時間", "M07 簽署、M09 交付、M14 退款／原筆一致性核對",
-               "結果變成未知至一致性核對的總分鐘 ÷ 已查明案件", "查明且完成核對案件", "minutes", OPS, OPS),
+               "結果變成未知至一致性核對的總分鐘 ÷ 已查明案件", "查明且完成核對案件", "minutes", OPS, OPS, direction="lower"),
 )
 BY_ID = {definition.id: definition for definition in DEFINITIONS}
 
 EXTENDED_DEFINITIONS = (
     Definition("complaint_rate", "客訴率", "M13 服務案件", "客訴案件 ÷ 期間受理服務案件",
-               "期間受理服務案件", "ratio", SERVICE, frozenset({"service_supervisor"})),
+               "期間受理服務案件", "ratio", SERVICE, frozenset({"service_supervisor"}), direction="lower"),
     Definition("first_contact_resolution_rate", "一次解決率", "M13 已結案服務案件與重開紀錄",
                "未重開結案數 ÷ 期間已結案服務案件", "期間已結案服務案件", "ratio", SERVICE, frozenset({"service_supervisor"})),
     Definition("obligation_completion_rate", "服務義務完成率", "M13 年度回顧義務與履約紀錄",
@@ -129,9 +132,53 @@ class AnalyticsPolicy:
         if self.retention_window_days <= 0:
             raise ValueError("retention_window_days must be positive")
 
+    def metric_version(self) -> str:
+        """Deterministic <=80-char version reflecting policy and cost classification."""
+        if self == DEFAULT_POLICY:
+            return "ux4-kpi-v2"
+        payload = {
+            "version": self.version,
+            "contract_profile": self.contract_profile,
+            "renewal_minimum_sample_scope": self.renewal_minimum_sample_scope,
+            "renewal_missing_rule_behavior": self.renewal_missing_rule_behavior,
+            "renewal_list_price_reference": self.renewal_list_price_reference,
+            "economics_policy_state": self.economics_policy_state,
+            "retention_window_days": self.retention_window_days,
+            "retention_policy_approved": self.retention_policy_approved,
+            "cost_classification": {
+                "version": self.cost_classification.version,
+                "approved": self.cost_classification.approved,
+                "direct_categories": sorted(self.cost_classification.direct_categories),
+                "shared_categories": sorted(self.cost_classification.shared_categories),
+            },
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:8]
+        prefix = f"{self.version}+{self.cost_classification.version}"
+        return f"{prefix[:71]}:{digest}"
+
 
 DEFAULT_POLICY = AnalyticsPolicy()
-UX5_EXTENDED_POLICY = AnalyticsPolicy(contract_profile="ux5_extended")
+UX5_EXTENDED_POLICY = AnalyticsPolicy(version="ux5-analytics-policy-draft-v1", contract_profile="ux5_extended")
+
+FORBIDDEN_CUSTOMER_RESULT_MODULES = frozenset({"PANTHEON", "CATALOG", "MODEL_POOL"})
+FORBIDDEN_CUSTOMER_RESULT_RESOURCES = frozenset({"model_pool", "pool_performance", "catalog_snapshot"})
+VERIFIED_CUSTOMER_RESULT_MODULES = frozenset({"M02", "M14", "M02_MEMBER", "CUSTODIAN"})
+VERIFIED_CUSTOMER_RESULT_RESOURCES = frozenset({
+    "verified_member_statement",
+    "verified_customer_performance",
+    "authorized_customer_result",
+    "custodian_realized_statement",
+})
+
+
+def is_valid_currency(value: str | None) -> bool:
+    return isinstance(value, str) and len(value) == 3 and value.isascii() and value.isalpha() and value == value.upper()
+
+
+def is_valid_evidence_version(value: str | None) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.strip().upper() not in {"TBD", "UNKNOWN", "N/A"}
 
 
 def utc_now() -> datetime:

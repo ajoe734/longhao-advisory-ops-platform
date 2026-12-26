@@ -21,7 +21,10 @@ const [bundle] = await require("vite").build({
       if (id.endsWith("/harness.tsx")) return `
         import { createRoot } from "react-dom/client";
         import { AnalyticsWorkbench } from "./features/analytics/AnalyticsWorkbench";
+        import { createDataGapHttpPort, createImprovementHttpPort } from "./features/analytics/AnalyticsImprovementHttpPort";
         const root = createRoot(document.querySelector("#root"));
+        window.createDataGapHttpPort = createDataGapHttpPort;
+        window.createImprovementHttpPort = createImprovementHttpPort;
         window.mount = (fetcher, improvementPort, dataGapPort) =>
           root.render(<AnalyticsWorkbench fetcher={fetcher} improvementPort={improvementPort} dataGapPort={dataGapPort} />);`;
     },
@@ -91,8 +94,8 @@ test("S21.4 renders extended filters, outcomes, context, cost split, customer_re
         ],
         cost_totals: { shared_research: "10", ai: "5", data: "5", labor: "10", fulfilment: "10" },
         total_cost: "40", direct_cost: "20", shared_cost: "20", contribution: "60",
-        customer_results: { state: "unavailable", value: null, gaps: ["尚未接通授權客戶實績"], sources: [] },
-        forecast: { state: "complete", expected_contribution: "999", gaps: [], sources: [{ module: "M02_PRICING", resource: "forecast", id: "fc-1", at: "2026-12-10T00:00:00Z", version: "v1", link: null }] },
+        customer_results: { state: "unavailable", value: null, currency: null, gaps: ["尚未接通授權客戶實績"], sources: [] },
+        forecast: { state: "complete", expected_contribution: "999", currency: "TWD", gaps: [], sources: [{ module: "M02_PRICING", resource: "forecast", id: "fc-1", at: "2026-12-10T00:00:00Z", version: "v1", link: null }] },
         entries: [
           { kind: "recognized", chain: "online_model", amount: "100", currency: "TWD", source: { module: "M14", resource: "posted_revenue", id: "r1", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
           { kind: "recognized", chain: "standard_advisory", amount: "0", currency: "TWD", source: { module: "M14", resource: "posted_revenue", id: "r2", at: "2026-12-10T00:00:00Z", version: "v1", link: null } },
@@ -131,26 +134,53 @@ test("S21.4 renders extended filters, outcomes, context, cost split, customer_re
   assert.match(window.document.body.textContent, /負責人: sales-1/);
   assert.ok(window.document.querySelector('a[href="#/crm/opportunities/opp-1"]'));
 
-  // Applying server filters adds query params
+  // Applying server filters adds query params to /metrics & /records ONLY — NEVER to /service-economics
+  const econBefore = seenUrls.filter(u => u.includes("/service-economics")).length;
   setValue(window, window.document.querySelector('input[name="source_filter"]'), "S01");
   setValue(window, window.document.querySelector('input[name="service_filter"]'), "standard_advisory");
   setValue(window, window.document.querySelector('input[name="rule_version_filter"]'), "S01@1.1");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "套用來源篩選").click();
   await waitFor(() => seenUrls.some(u => u.includes("source=S01") && u.includes("service=standard_advisory") && u.includes("rule_version=S01%401.1")), window.document, "filter query");
+  await waitFor(() => seenUrls.filter(u => u.includes("/service-economics")).length > econBefore, window.document, "economics reload");
+  await waitFor(() => window.document.body.textContent.includes("三條服務鏈財務與成本表維持全期間完整母體"), window.document, "economics scope notice");
+  for (const econUrl of seenUrls.filter(u => u.includes("/service-economics"))) {
+    assert.ok(!econUrl.includes("source=") && !econUrl.includes("service=") && !econUrl.includes("rule_version="), `economics leaked filter: ${econUrl}`);
+  }
   const beforeClear = seenUrls.length;
   await waitFor(() => [...window.document.querySelectorAll("button")].some(b => b.textContent === "清除來源篩選" && !b.disabled), window.document, "clear enabled");
   [...window.document.querySelectorAll("button")].find(b => b.textContent === "清除來源篩選").click();
   await waitFor(() => seenUrls.slice(beforeClear).some(u => u.includes("/analytics/metrics?") && !u.includes("source=") && !u.includes("service=") && !u.includes("rule_version=")), window.document, "cleared query");
 });
 
-test("S21.4 data-gap dispatch supports unknown recovery with identical idempotency key", async t => {
+test("S21.4 customer_results and forecast preserve non-TWD currency and never mislabel as TWD", async t => {
+  const window = setupDom(t);
+  const fetcher = async url => {
+    if (String(url).includes("/service-economics")) {
+      return Response.json({
+        period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2",
+        currency: "TWD", close_state: "synthetic_cost_statement", policy_state: "TBD", state: "unavailable", gaps: ["gap"],
+        consolidated: {}, chains: [], cost_totals: {}, total_cost: null, contribution: null,
+        customer_results: { state: "complete", value: "55", currency: "USD", gaps: [], sources: [{ module: "M02", resource: "verified_member_statement", id: "s1", at: "2026-12-10T00:00:00Z", version: "v1", link: null }] },
+        forecast: { state: "complete", expected_contribution: "99", currency: null, gaps: [], sources: [{ module: "M02_PRICING", resource: "pricing_forecast", id: "f1", at: "2026-12-10T00:00:00Z", version: "v1", link: null }] },
+        entries: [], allocations: [],
+      });
+    }
+    return Response.json({ period: basePeriod, mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: true, metrics: [] });
+  };
+  window.mount(fetcher);
+  await waitFor(() => window.document.body.textContent.includes("55 USD"), window.document, "USD customer result");
+  assert.doesNotMatch(window.document.body.textContent, /55 元/);
+  assert.match(window.document.body.textContent, /不可計算（未知或幣別缺漏）/);
+});
+
+test("S21.4 data-gap dispatch respects metric scope, blocks mock, and recovers same key across network error and reopen", async t => {
   const window = setupDom(t);
   const calls = [];
   const dataGapPort = {
     expected_version: 1,
     async dispatch(req) {
       calls.push(req);
-      if (calls.length === 1) return { state: "unknown" };
+      if (calls.length === 1) throw new TypeError("Failed to fetch");
       return { state: "confirmed", work_id: "gap-42" };
     },
   };
@@ -173,11 +203,124 @@ test("S21.4 data-gap dispatch supports unknown recovery with identical idempoten
     return btn && !btn.disabled;
   }, window.document, "dispatch enabled");
   [...window.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "派補資料來源").click();
-  await waitFor(() => window.document.body.textContent.includes("派工結果未知"), window.document, "unknown state");
+  await waitFor(() => window.document.body.textContent.includes("派工結果未知"), window.document, "unknown state after network error");
+  // Close and reopen panel — MUST preserve original request and idempotency key!
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "關閉資料缺口").click();
+  await waitFor(() => !window.document.querySelector('input[name="gap_owner_id"]'), window.document, "panel closed");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => [...window.document.querySelectorAll(".analytics-gap-dispatch button")].some(b => b.textContent === "以原鍵查回"), window.document, "reopened unknown recovery");
   [...window.document.querySelectorAll(".analytics-gap-dispatch button")].find(b => b.textContent === "以原鍵查回").click();
   await waitFor(() => window.document.body.textContent.includes("gap-42"), window.document, "confirmed recovery");
   assert.equal(calls.length, 2);
+  assert.equal(calls[0].scope, "metric");
+  assert.equal(calls[0].metric, "service_cost_per_customer");
   assert.equal(calls[0].idempotency_key, calls[1].idempotency_key);
+  assert.deepEqual(calls[0], calls[1]);
+
+  // Mock mode blocks data-gap dispatch completely
+  const mockWin = setupDom(t);
+  const mockFetcher = async () => Response.json({
+    period: basePeriod, mode: "mock_reconciliation", metric_version: "ux4-kpi-v2", can_view_economics: false,
+    metrics: [{
+      id: "service_cost_per_customer", title: "每戶服務成本", source: "M13", formula: "f", denominator_label: "d",
+      unit: "TWD", state: "unavailable", value: null, numerator: null, denominator: null,
+      observations: 0, pending: 0, gaps: ["gap"], source_version: "mock-v1", can_drill: true, groups: [],
+    }],
+  });
+  mockWin.mount(mockFetcher, undefined, dataGapPort);
+  await waitFor(() => mockWin.document.querySelector("select"), mockWin.document, "mode select");
+  setValue(mockWin, mockWin.document.querySelector("select"), "mock_reconciliation");
+  [...mockWin.document.querySelectorAll("button")].find(b => b.textContent === "套用").click();
+  await waitFor(() => mockWin.document.body.textContent.includes("合成對帳情境 · 固定測試資料"), mockWin.document, "mock mode");
+  [...mockWin.document.querySelectorAll("button")].find(b => b.textContent === "查資料缺口").click();
+  await waitFor(() => mockWin.document.body.textContent.includes("不可派補正式資料來源"), mockWin.document, "mock dispatch blocked");
+  assert.equal(mockWin.document.querySelector(".analytics-gap-dispatch"), null);
+});
+
+test("S21.4 comparison formats approved TWD deltas in 元 (not 分鐘) and HTTP ports send Idempotency-Key", async t => {
+  const window = setupDom(t);
+  const fetcher = async url => {
+    const u = String(url);
+    const isBase = u.includes("period_start=2026-11-01");
+    const total = isBase ? "40" : "90";
+    const fulf = isBase ? "10" : "60";
+    const contrib = isBase ? "60" : "10";
+    const recAt = isBase ? "2026-11-10T00:00:00Z" : "2026-12-10T00:00:00Z";
+    if (u.includes("/service-economics")) {
+      return Response.json({
+        period: { start: isBase ? "2026-11-01" : "2026-12-01", end: isBase ? "2026-12-01" : "2027-01-01", timezone: "Asia/Taipei", as_of: basePeriod.as_of },
+        mode: "module_data", metric_version: "ux4-kpi-v2", currency: "TWD", close_state: "closed", policy_state: "approved", state: "complete", gaps: [],
+        consolidated: { recognized: "100" }, chains: [
+          { id: "online_model", flows: { recognized: "100" }, costs: { shared_research: "10", ai: "5", data: "5", labor: "10", fulfilment: fulf }, total_cost: total, contribution: contrib },
+          { id: "standard_advisory", flows: { recognized: "0" }, costs: { shared_research: "0", ai: "0", data: "0", labor: "0", fulfilment: "0" }, total_cost: "0", contribution: "0" },
+          { id: "guided_member", flows: { recognized: "0" }, costs: { shared_research: "0", ai: "0", data: "0", labor: "0", fulfilment: "0" }, total_cost: "0", contribution: "0" },
+        ],
+        cost_totals: { shared_research: "10", ai: "5", data: "5", labor: "10", fulfilment: fulf }, total_cost: total, contribution: contrib,
+        entries: [
+          { kind: "recognized", chain: "online_model", amount: "100", currency: "TWD", source: { module: "M14", resource: "r", id: "r1", at: recAt, version: "v1", link: null } },
+          { kind: "recognized", chain: "standard_advisory", amount: "0", currency: "TWD", source: { module: "M14", resource: "r", id: "r2", at: recAt, version: "v1", link: null } },
+          { kind: "recognized", chain: "guided_member", amount: "0", currency: "TWD", source: { module: "M14", resource: "r", id: "r3", at: recAt, version: "v1", link: null } },
+        ],
+        allocations: [
+          { category: "shared_research", source_cost: "10", currency: "TWD", shares: [{ chain: "online_model", amount: "10", weight: 1 }], source: { module: "M14", resource: "c", id: "c1", at: recAt, version: "v1", link: null } },
+          { category: "ai", source_cost: "5", currency: "TWD", shares: [{ chain: "online_model", amount: "5", weight: 1 }], source: { module: "M14", resource: "c", id: "c2", at: recAt, version: "v1", link: null } },
+          { category: "data", source_cost: "5", currency: "TWD", shares: [{ chain: "online_model", amount: "5", weight: 1 }], source: { module: "M14", resource: "c", id: "c3", at: recAt, version: "v1", link: null } },
+          { category: "labor", source_cost: "10", currency: "TWD", shares: [{ chain: "online_model", amount: "10", weight: 1 }], source: { module: "M14", resource: "c", id: "c4", at: recAt, version: "v1", link: null } },
+          { category: "fulfilment", source_cost: fulf, currency: "TWD", shares: [{ chain: "online_model", amount: fulf, weight: 1 }], source: { module: "M14", resource: "c", id: "c5", at: recAt, version: "v1", link: null } },
+        ],
+      });
+    }
+    return Response.json({
+      period: { start: isBase ? "2026-11-01" : "2026-12-01", end: isBase ? "2026-12-01" : "2027-01-01", timezone: "Asia/Taipei", as_of: basePeriod.as_of },
+      mode: "module_data", metric_version: "ux4-kpi-v2", can_view_economics: true,
+      metrics: [{
+        id: "service_cost_per_customer", title: "每戶服務成本", source: "M13", formula: "f", denominator_label: "d",
+        unit: "TWD", state: "complete", value: total, numerator: total, denominator: "1",
+        observations: 1, pending: 0, gaps: [], source_version: "m14-cost-v1", can_drill: true, groups: [],
+      }],
+    });
+  };
+  window.mount(fetcher);
+  await waitFor(() => window.document.querySelectorAll('input[type="date"]').length >= 4, window.document, "date inputs");
+  const dates = [...window.document.querySelectorAll('input[type="date"]')];
+  setValue(window, dates[0], "2026-12-01");
+  setValue(window, dates[1], "2027-01-01");
+  setValue(window, dates[2], "2026-11-01");
+  setValue(window, dates[3], "2026-12-01");
+  [...window.document.querySelectorAll("button")].find(b => b.textContent === "比較同口徑群組").click();
+  await waitFor(() => {
+    const tr = window.document.querySelector(".analytics-comparison tbody tr");
+    return tr && !tr.cells[3].textContent.includes("成本待核對");
+  }, window.document, "comparison economics settled");
+  const cell = window.document.querySelector(".analytics-comparison tbody tr").cells[3].textContent;
+  assert.equal(cell, "+50 元");
+  assert.doesNotMatch(cell, /分鐘/);
+
+  // Verify createImprovementHttpPort(..., { sendIdempotencyHeader: true }) & createDataGapHttpPort send Idempotency-Key
+  const sent = [];
+  const fakeFetch = async (url, init) => {
+    sent.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+    return Response.json({ state: "confirmed", work_id: "w-9" });
+  };
+  const impPort = window.createImprovementHttpPort(fakeFetch, { expected_version: 3 }, { sendIdempotencyHeader: true });
+  await impPort.submit({
+    selection: { metric: "complaint_rate", group: null, record_id: "c1", start: "2026-12-01", end: "2027-01-01", as_of: basePeriod.as_of },
+    module: "M13", fingerprint: "a".repeat(64), owner_id: "11111111-1111-1111-1111-111111111111",
+    problem: "p", measure: "m", target: "0.1", observe_from: "2027-01-02", observe_until: "2027-02-01",
+    expected_version: 3, idempotency_key: "imp-hdr-01",
+  });
+  assert.equal(sent[0].headers["Idempotency-Key"], "imp-hdr-01");
+  assert.equal(sent[0].body.idempotency_key, "imp-hdr-01");
+
+  const gapPort = window.createDataGapHttpPort(fakeFetch, { expected_version: 2 });
+  await gapPort.dispatch({
+    scope: "metric", metric: "complaint_rate", start: "2026-12-01", end: "2027-01-01", as_of: basePeriod.as_of,
+    module: "M13", owner_id: "11111111-1111-1111-1111-111111111111", gap_summary: "g",
+    expected_version: 2, idempotency_key: "gap-hdr-01",
+  });
+  assert.equal(sent[1].url, "/api/v1/analytics/data-gaps/dispatch");
+  assert.equal(sent[1].headers["Idempotency-Key"], "gap-hdr-01");
+  assert.equal(window.createDataGapHttpPort(fakeFetch, { expected_version: -1 }), undefined);
 });
 
 test("S21.4 ungrouped research improvement handoff submits M06 with null group and compares outcome", async t => {

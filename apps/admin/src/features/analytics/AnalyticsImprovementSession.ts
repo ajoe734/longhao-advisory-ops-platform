@@ -81,3 +81,108 @@ class Attempt {
     }
   }
 }
+
+export type DataGapRequestLike = {
+  scope: "metric" | "economics";
+  metric: string | null;
+  start: string;
+  end: string;
+  as_of: string;
+  module: "M02" | "M06" | "M10" | "M13" | "M14";
+  owner_id: string;
+  gap_summary: string;
+  expected_version: number;
+  idempotency_key: string;
+};
+export type DataGapDispatchPortLike = {
+  expected_version: number;
+  dispatch(request: DataGapRequestLike): Promise<{ state: "not_connected" | "unknown" | "confirmed"; work_id?: string | null }>;
+};
+type DataGapOutcome = "pending" | "unknown" | "confirmed" | "denied" | "conflict" | "rejected" | "not_connected";
+type DataGapSnapshot = { request: DataGapRequestLike; state: DataGapOutcome; work?: string };
+
+const gapSessions = new WeakMap<typeof fetch, DataGapSession>();
+
+export function dataGapSession(fetcher: typeof fetch) {
+  let session = gapSessions.get(fetcher);
+  if (!session) {
+    session = new DataGapSession();
+    gapSessions.set(fetcher, session);
+  }
+  return session;
+}
+
+export class DataGapSession {
+  private attempts = new Map<string, DataGapAttempt>();
+
+  open(key: string) {
+    return this.attempts.get(key) ?? new DataGapAttempt(this.attempts, key);
+  }
+
+  activeAttempt(prefix: string) {
+    for (const [key, attempt] of this.attempts.entries()) {
+      const snap = attempt.read();
+      if (key.startsWith(prefix) && snap && (snap.state === "unknown" || snap.state === "pending")) {
+        return attempt;
+      }
+    }
+    return undefined;
+  }
+
+  revoke() {
+    for (const attempt of this.attempts.values()) {
+      attempt.finish("denied");
+    }
+  }
+}
+
+class DataGapAttempt {
+  private snapshot?: DataGapSnapshot;
+  private listeners = new Set<() => void>();
+
+  constructor(private attempts: Map<string, DataGapAttempt>, private key: string) {}
+
+  read = () => this.snapshot;
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  reset() {
+    if (this.attempts.get(this.key) === this) return;
+    this.snapshot = undefined;
+    this.listeners.forEach(listener => listener());
+  }
+
+  release() {
+    if (this.attempts.get(this.key) === this) this.attempts.delete(this.key);
+  }
+
+  finish(state: DataGapOutcome, work?: string) {
+    if (!this.snapshot || this.attempts.get(this.key) !== this) return;
+    this.snapshot = { request: this.snapshot.request, state, work };
+    if (state !== "unknown" && state !== "confirmed") this.release();
+    this.listeners.forEach(listener => listener());
+  }
+
+  async dispatch(port: DataGapDispatchPortLike, request: DataGapRequestLike) {
+    const current = this.attempts.get(this.key);
+    if (current && (current !== this || this.snapshot?.state !== "unknown" || this.snapshot.request !== request)) return;
+    const replay = !!current;
+    this.attempts.set(this.key, this);
+    this.snapshot = { request, state: "pending" };
+    this.listeners.forEach(listener => listener());
+    try {
+      const res = await port.dispatch({ ...request });
+      if (res.state === "confirmed" && res.work_id?.trim()) this.finish("confirmed", res.work_id);
+      else if (res.state === "not_connected" && !replay) this.finish("not_connected");
+      else this.finish("unknown");
+    } catch (failure) {
+      const status = (failure as { status?: number } | null)?.status;
+      if (status === 401 || status === 403) this.finish("denied");
+      else if (status === 409 || status === 412) this.finish("conflict");
+      else if (status === 400 || status === 422) this.finish("rejected");
+      else this.finish("unknown");
+    }
+  }
+}

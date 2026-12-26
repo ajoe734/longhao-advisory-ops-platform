@@ -244,7 +244,9 @@ function difference(analysis: Column, baseline: Column, periodIssue: string | nu
   const current = (a.group ?? left).value, base = (b.group ?? right).value;
   if (!isAmount(current) || !isAmount(base)) return "不可比 · 缺少數值";
   const delta = units(current) - units(base);
-  return (delta > 0n ? "+" : "") + (left.unit === "ratio" ? formatUnits(delta * 100n) + " 個百分點" : formatUnits(delta) + " 分鐘");
+  const suffix = left.unit === "ratio" ? " 個百分點" : left.unit === "minutes" ? " 分鐘" : left.unit === "TWD" ? " 元" : "";
+  if (!suffix) return "不可比 · 無法確認單位";
+  return (delta > 0n ? "+" : "") + (left.unit === "ratio" ? formatUnits(delta * 100n) : formatUnits(delta)) + suffix;
 }
 
 function Cell({ column, entry, period }: { column: Column; entry?: Entry; period: string }) {

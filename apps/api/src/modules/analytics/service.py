@@ -10,8 +10,11 @@ from typing import Callable, TypeVar
 from longhao_platform.types import PlatformError, Principal
 
 from .domain import (
-    ALL_BY_ID, ALL_DEFINITIONS, BY_ID, CHAINS, DEFAULT_POLICY, DEFINITIONS, ECON_ROLES, EVIDENCE_ROLES, SCENARIOS, ZERO,
-    AnalyticsPolicy, CostInput, Dataset, Evidence, Facts, LedgerRow, Period, Sample, decimal_wire, utc_now, wire,
+    ALL_BY_ID, ALL_DEFINITIONS, BY_ID, CHAINS, DEFAULT_POLICY, DEFINITIONS, ECON_ROLES, EVIDENCE_ROLES,
+    FORBIDDEN_CUSTOMER_RESULT_MODULES, FORBIDDEN_CUSTOMER_RESULT_RESOURCES, SCENARIOS,
+    VERIFIED_CUSTOMER_RESULT_MODULES, VERIFIED_CUSTOMER_RESULT_RESOURCES, ZERO,
+    AnalyticsPolicy, CostInput, Dataset, Evidence, Facts, LedgerRow, Period, Sample,
+    decimal_wire, is_valid_currency, is_valid_evidence_version, utc_now, wire,
 )
 
 VERSION = "ux4-kpi-v2"
@@ -360,37 +363,82 @@ class AnalyticsService:
             response["direct_cost"] = decimal_wire(top_direct) if complete else None
             response["shared_cost"] = decimal_wire(top_shared) if complete else None
             cr = inputs.customer_results
+            cr_gaps = list(cr.gaps) if cr and cr.gaps else ["尚未接通獲授權的客戶實績來源，不得以模型池績效代替。"]
             if cr is not None and cr.state == "complete" and cr.value is not None and cr.sources:
-                response["customer_results"] = {
-                    "state": "complete",
-                    "value": decimal_wire(cr.value),
-                    "gaps": list(cr.gaps),
-                    "sources": [ref.view(principal.roles) for ref in cr.sources],
-                }
+                if any(
+                    ref.module.upper() in FORBIDDEN_CUSTOMER_RESULT_MODULES
+                    or ref.resource in FORBIDDEN_CUSTOMER_RESULT_RESOURCES
+                    for ref in cr.sources
+                ):
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["不得以模型池績效充當客戶已實現實績。"], "sources": [],
+                    }
+                elif any(
+                    ref.module.upper() not in VERIFIED_CUSTOMER_RESULT_MODULES
+                    or ref.resource not in VERIFIED_CUSTOMER_RESULT_RESOURCES
+                    for ref in cr.sources
+                ):
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["客戶實績來源未經驗證或屬自述資料，不可採計。"], "sources": [],
+                    }
+                elif not is_valid_currency(cr.currency):
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["客戶實績幣別無效或缺少幣別。"], "sources": [],
+                    }
+                elif any(
+                    _source_key(ref) is None or not is_valid_evidence_version(ref.version) or not _valid_revision(ref, period)
+                    for ref in cr.sources
+                ):
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["客戶實績缺少數值、幣別或截止前有效證據。"], "sources": [],
+                    }
+                else:
+                    response["customer_results"] = {
+                        "state": "complete",
+                        "value": decimal_wire(cr.value),
+                        "currency": cr.currency,
+                        "gaps": list(cr.gaps),
+                        "sources": [ref.view(principal.roles) for ref in cr.sources],
+                    }
             else:
-                cr_gaps = list(cr.gaps) if cr and cr.gaps else ["尚未接通獲授權的客戶實績來源，不得以模型池績效代替。"]
-                response["customer_results"] = {"state": "unavailable", "value": None, "gaps": cr_gaps, "sources": []}
+                response["customer_results"] = {"state": "unavailable", "value": None, "currency": None, "gaps": cr_gaps, "sources": []}
             fc = inputs.forecast
             posted_refs = {(row.evidence.resource, row.evidence.id) for row in ledger}
             fc_refs = [(ref.resource, ref.id) for ref in fc.sources] if fc is not None else []
+            fc_gaps = list(fc.gaps) if fc and fc.gaps else ["尚未接通獨立預測來源，已實現數字不受影響。"]
             if fc is not None and fc.state == "complete" and fc.expected_contribution is not None and fc.sources:
                 if not posted_refs.isdisjoint(fc_refs):
                     response["forecast"] = {
-                        "state": "unavailable",
-                        "expected_contribution": None,
-                        "gaps": ["預測來源不得引用已認列帳務紀錄。"],
-                        "sources": [],
+                        "state": "unavailable", "expected_contribution": None, "currency": None,
+                        "gaps": ["預測來源不得引用已認列帳務紀錄。"], "sources": [],
+                    }
+                elif not is_valid_currency(fc.currency):
+                    response["forecast"] = {
+                        "state": "unavailable", "expected_contribution": None, "currency": None,
+                        "gaps": ["預測來源缺少有效幣別。"], "sources": [],
+                    }
+                elif any(
+                    _source_key(ref) is None or not is_valid_evidence_version(ref.version) or not _valid_revision(ref, period)
+                    for ref in fc.sources
+                ):
+                    response["forecast"] = {
+                        "state": "unavailable", "expected_contribution": None, "currency": None,
+                        "gaps": ["預測來源缺少數值、幣別或截止前有效證據。"], "sources": [],
                     }
                 else:
                     response["forecast"] = {
                         "state": "complete",
                         "expected_contribution": decimal_wire(fc.expected_contribution),
+                        "currency": fc.currency,
                         "gaps": list(fc.gaps),
                         "sources": [ref.view(principal.roles) for ref in fc.sources],
                     }
             else:
-                fc_gaps = list(fc.gaps) if fc and fc.gaps else ["尚未接通獨立預測來源，已實現數字不受影響。"]
-                response["forecast"] = {"state": "unavailable", "expected_contribution": None, "gaps": fc_gaps, "sources": []}
+                response["forecast"] = {"state": "unavailable", "expected_contribution": None, "currency": None, "gaps": fc_gaps, "sources": []}
         return response
 
     def _context(self, principal, roles, start, end, mode, as_of):
@@ -399,7 +447,7 @@ class AnalyticsService:
         if mode not in self.adapters:
             raise PlatformError(422, "ANALYTICS_SOURCE_INVALID", "資料模式無效。")
         period = Period.parse(start, end, as_of, self.clock())
-        return self.adapters[mode], period, {"period": period.view(), "mode": mode, "metric_version": VERSION}
+        return self.adapters[mode], period, {"period": period.view(), "mode": mode, "metric_version": self.policy.metric_version()}
 
     @staticmethod
     def _description(definition) -> dict:

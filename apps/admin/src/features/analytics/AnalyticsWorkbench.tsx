@@ -1,4 +1,4 @@
-import { improvementSession } from "./AnalyticsImprovementSession";
+import { dataGapSession, improvementSession } from "./AnalyticsImprovementSession";
 import { AnalyticsImprovementHandoff, type ImprovementPort } from "./AnalyticsImprovementHandoff";
 import { useCostEvidence } from "./AnalyticsCostEvidence";
 import { instantMicros, validDay } from "./AnalyticsTime";
@@ -40,8 +40,8 @@ type Economics = Envelope & {
   consolidated: Record<string, Amount>; chains: Chain[];
   cost_totals: Record<string, Amount>; total_cost: Amount; contribution: Amount;
   direct_cost?: Amount; shared_cost?: Amount;
-  customer_results?: { state: string; value: Amount; gaps: string[]; sources: Source[] };
-  forecast?: { state: string; expected_contribution: Amount; gaps: string[]; sources: Source[] };
+  customer_results?: { state: string; value: Amount; currency?: string | null; gaps: string[]; sources: Source[] };
+  forecast?: { state: string; expected_contribution: Amount; currency?: string | null; gaps: string[]; sources: Source[] };
   entries: { currency: string; kind: string; chain: string | null; amount: string; source: Source }[];
   allocations: { currency: string; category: string; source_cost: string; shares: { chain: string; amount: string; weight: number }[]; source: Source }[];
 };
@@ -381,8 +381,9 @@ function initialFilters(): Filters {
 }
 
 const outcomeLabels: Record<string, string> = {
-  converted: "已轉換", refunded: "核准後退款", declined: "拒絕", unreachable: "未接通",
+  converted: "已轉換", refunded: "核准後退款", declined: "拒絕", unsuitable: "不適合", unreachable: "未接通",
   application_failed: "申辦失敗", uncontacted: "未接觸", contacted: "已聯絡",
+  interested: "有意願", deferred: "暫緩跟進", applying: "申辦中",
   lost: "到期未續約流失", renewed: "已續約", renewed_at_list_price: "原價續約", renewed_discounted: "折價續約",
   complaint: "客訴案件", non_complaint: "非客訴案件",
   first_contact_resolved: "一次解決", reopened: "已重開",
@@ -391,16 +392,25 @@ const outcomeLabels: Record<string, string> = {
 };
 const contextLabels: Record<string, string> = {
   owner_id: "負責人", signal_id: "需求訊號", condition: "條件", segment: "客群",
-  offer_version: "報價版本", list_price_amount: "原價", price_basis: "價格基準",
+  offer_version: "報價版本", list_price_amount: "原價", actual_price_amount: "成交價",
+  actual_price_currency: "成交幣別", price_basis: "價格基準",
   category: "類別", case_state: "案件狀態", obligation_id: "義務識別碼", cycle_id: "週期",
   window_days: "觀察天數", feature_code: "服務代碼",
 };
 
-function apiPath(path: string, filters: Filters, options: Record<string, string> = {}) {
+function formatCurrencyAmount(value: Amount, currency: string | null | undefined): string | null {
+  if (!isAmount(value) || !currency || !/^[A-Z]{3}$/.test(currency)) return null;
+  if (currency === "TWD") return amount(value, "TWD");
+  return `${amount(value)} ${currency}`;
+}
+
+function apiPath(path: string, filters: Filters, options: Record<string, string> = {}, includeDimensionFilters = true) {
   const params = new URLSearchParams({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode, ...options });
-  if (filters.source?.trim()) params.set("source", filters.source.trim());
-  if (filters.service?.trim()) params.set("service", filters.service.trim());
-  if (filters.rule_version?.trim()) params.set("rule_version", filters.rule_version.trim());
+  if (includeDimensionFilters) {
+    if (filters.source?.trim()) params.set("source", filters.source.trim());
+    if (filters.service?.trim()) params.set("service", filters.service.trim());
+    if (filters.rule_version?.trim()) params.set("rule_version", filters.rule_version.trim());
+  }
   return "/api/v1/analytics/" + path + "?" + params;
 }
 
@@ -539,7 +549,7 @@ function summarizeEconomics(data: Economics, costs: CostCheck, mismatch?: string
   return { state, contributions, status, gap };
 }
 
-function ServiceEconomics({ view }: { view: PeriodResult }) {
+function ServiceEconomics({ view, hasDimensionFilters }: { view: PeriodResult; hasDimensionFilters: boolean }) {
   const { economicsResult: result, economics, retryEconomics } = view;
   if (result.kind !== "ready" || !economics) return <Status result={result} onRetry={retryEconomics} />;
   const data = result.value;
@@ -548,6 +558,7 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
   const hasSplit = data.direct_cost !== undefined || data.shared_cost !== undefined;
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
+    {hasDimensionFilters && <p>三條服務鏈財務與成本表維持全期間完整母體，不受來源／服務鏈／規則版本篩選影響。</p>}
     <p>幣別 {data.currency?.trim() || "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state === "approved" ? "已核定" : data.policy_state} · {status}</p>
     <Gaps gaps={data.gaps} />
     <div className="analytics-table"><table>
@@ -576,13 +587,17 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
     </table></div>
     {data.customer_results && <section className="analytics-subsection" aria-label="客戶授權實績">
       <h4>客戶授權實績（不得以模型池績效代替）</h4>
-      <p>{data.customer_results.state === "complete" ? amount(data.customer_results.value, "TWD") : "不可計算（未知）"}</p>
+      <p>{data.customer_results.state === "complete"
+        ? (formatCurrencyAmount(data.customer_results.value, data.customer_results.currency) ?? "不可計算（未知或幣別缺漏）")
+        : "不可計算（未知）"}</p>
       <Gaps gaps={data.customer_results.gaps} />
       {data.customer_results.sources.length > 0 && <ul>{data.customer_results.sources.map(src => <li key={sourceKey(src)}><SourceRef source={src} /></li>)}</ul>}
     </section>}
     {data.forecast && <section className="analytics-subsection" aria-label="獨立預測">
       <h4>獨立預測（與已實現分開）</h4>
-      <p>{data.forecast.state === "complete" ? amount(data.forecast.expected_contribution, "TWD") : "不可計算（未知）"}</p>
+      <p>{data.forecast.state === "complete"
+        ? (formatCurrencyAmount(data.forecast.expected_contribution, data.forecast.currency) ?? "不可計算（未知或幣別缺漏）")
+        : "不可計算（未知）"}</p>
       <Gaps gaps={data.forecast.gaps} />
       {data.forecast.sources.length > 0 && <ul>{data.forecast.sources.map(src => <li key={sourceKey(src)}><SourceRef source={src} /></li>)}</ul>}
     </section>}
@@ -624,7 +639,7 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   // Each parsed summary is a new request scope, even if its URL, version and as_of repeat.
   const summary = result.kind === "ready" ? result.value : undefined;
   const economicsPath = summary?.can_view_economics
-    ? apiPath("service-economics", filters, { as_of: summary.period.as_of }) : null;
+    ? apiPath("service-economics", filters, { as_of: summary.period.as_of }, false) : null;
   const economicsResult = useAnalytics<Economics>(fetcher, economicsPath, econRetry, value =>
     snapshotMismatch({ ...filters, metric_version: summary?.metric_version, as_of: summary?.period.as_of }, value)
     ?? ([...value.entries, ...value.allocations].some(row => !notAfterSnapshot(row.source.at, value.period.as_of))
@@ -668,9 +683,10 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   };
   const policyState = economicsResult.kind === "ready" ? economicsResult.value.policy_state : undefined;
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
+  const hasDimensionFilters = Boolean(filters.source?.trim() || filters.service?.trim() || filters.rule_version?.trim());
   return {
     economics, result, column: display && { data: display, costs, policyState, onSelect: setSelection },
-    selection: showDrill, setSelection, drill, conflict, costs, economicsResult,
+    selection: showDrill, setSelection, drill, conflict, costs, economicsResult, hasDimensionFilters,
     retryEconomics: () => setEconRetry(n => n + 1),
   };
 }
@@ -690,7 +706,7 @@ function PeriodDetails({ view, reload, label, children }: {
     {selection &&
       <DrillRecords {...drill} selected={selection} onSelect={setSelection} />}
     {children}
-    {column.data.can_view_economics && <ServiceEconomics view={view} />}
+    {column.data.can_view_economics && <ServiceEconomics view={view} hasDimensionFilters={view.hasDimensionFilters} />}
   </div>;
 }
 
@@ -747,15 +763,17 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, 
   const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
   const current = analysis.column;
   const session = improvementSession(fetcher);
+  const gapSession = dataGapSession(fetcher);
   useLayoutEffect(() => {
     if ([analysis.result, analysis.drill.result].some(result => result.kind === "error" && result.forbidden)) {
       session.revoke();
+      gapSession.revoke();
     } else if (current) {
       for (const metric of current.data.metrics) {
         if (!metric.can_drill || metric.state === "restricted") session.revoke(metric.id);
       }
     }
-  }, [session, analysis.result, analysis.drill.result, current]);
+  }, [session, gapSession, analysis.result, analysis.drill.result, current]);
   // Only the first overview chooses the server cutoff. Every other GET is pinned
   // to it, even when the response uses an equivalent timezone offset.
   const anchor = analysis.result.kind === "ready" ? analysis.result.value : undefined;
@@ -779,7 +797,7 @@ function Results({ fetcher, query, reload, saved, improvementPort, dataGapPort, 
     }
   }, [analysis.result, baseline.result, current, filter, query, saved, view]);
   const serverFilters = <AnalyticsServerFilter query={query.analysis} onApply={onApplyServerFilters} />;
-  const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} dataGapPort={dataGapPort} />;
+  const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} dataGapPort={dataGapPort} dataGapSession={gapSession} />;
   if (!current) return <>
     {gaps}
     {query.baseline && analysis.result.kind === "error" && <p>不可比 · 分析期間無法取得資料。</p>}

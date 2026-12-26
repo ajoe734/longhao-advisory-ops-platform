@@ -1,5 +1,5 @@
 diff --git a/api/build_contracts.py b/api/build_contracts.py
-index e5ee5ec..9f2190a 100644
+index e5ee5ec..7e4f90d 100644
 --- a/api/build_contracts.py
 +++ b/api/build_contracts.py
 @@ -1648,7 +1648,8 @@ for code,description in error_descriptions.items():
@@ -12,7 +12,7 @@ index e5ee5ec..9f2190a 100644
  ANALYTIC_MODE = enum('module_data','mock_reconciliation')
  ANALYTIC_GROUP = string(maxlen=200)
  ANALYTIC_AMOUNT = string(maxlen=120)
-@@ -1658,23 +1659,36 @@ ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','rec
+@@ -1658,23 +1659,40 @@ ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','rec
  ANALYTIC_CATEGORY = enum('shared_research','ai','data','labor','fulfilment')
  ANALYTIC_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,marketing,delivery_operator,service_agent,service_supervisor,internal_auditor,platform_admin'
  ANALYTIC_DETAIL_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,delivery_operator,service_agent,service_supervisor,internal_auditor'
@@ -42,17 +42,21 @@ index e5ee5ec..9f2190a 100644
  op('M14','get','/analytics/service-economics','get_analytics_service_economics',None,'AnalyticsEconomics','查詢三條服務鏈的收現、認列、成本及貢獻',
     'finance_operator,finance_checker',etag=False,extra_params=ANALYTIC_PARAMS)
 +op('M14','post','/analytics/improvements/preview','preview_analytics_improvement','AnalyticsImprovementSelection','AnalyticsImprovementSnapshot','預覽並鎖定改善交辦來源快照',
-+   ANALYTIC_DETAIL_ROLES,etag=False,status=200)
++   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
++   description='須帶合法 Idempotency-Key 標頭（依 tenant+principal+operation+key 驗證）。僅回傳授權範圍與完整成熟快照。')
 +op('M14','post','/analytics/improvements/submit','submit_analytics_improvement','AnalyticsImprovementRequest','AnalyticsHandoffResult','委派建立改善工作（防重與未知查回）',
-+   ANALYTIC_DETAIL_ROLES,etag=False,status=200)
++   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
++   description='須帶合法 Idempotency-Key 標頭；若本文亦提供 idempotency_key，必須與標頭完全一致（不一致回 422）。已受理命令先以原鍵與摘要查回。')
 +op('M14','post','/analytics/improvements/compare','compare_analytics_improvement','AnalyticsImprovementCompareRequest','AnalyticsImprovementComparison','比較改善工作觀察期前後結果',
-+   ANALYTIC_DETAIL_ROLES,etag=False,status=200)
++   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
++   description='須帶合法 Idempotency-Key 標頭。嚴格核對工作 ID、原快照、分子分母、來源/規則/政策版本、兩期成熟度與單位，並按指標方向判斷達標。')
 +op('M14','post','/analytics/data-gaps/dispatch','dispatch_analytics_data_gap','AnalyticsDataGapRequest','AnalyticsHandoffResult','派工資料責任人補齊缺口來源',
-+   ANALYTIC_DETAIL_ROLES,etag=False,status=200)
++   ANALYTIC_DETAIL_ROLES,etag=False,status=200,
++   description='須帶合法 Idempotency-Key 標頭；若本文亦提供 idempotency_key，必須與標頭完全一致（不一致回 422）。已受理命令先以原鍵與摘要查回。')
  add('AnalyticsPeriod',{'start':D,'end':D,'timezone':enum('Asia/Taipei'),'as_of':T})
  analytic_request={'period':ref('AnalyticsPeriod'),'mode':ANALYTIC_MODE,'metric_version':string(maxlen=80)}
  analytic_summary={
-@@ -1686,11 +1700,12 @@ add('AnalyticsGroup',{'key':ANALYTIC_GROUP,**analytic_summary})
+@@ -1686,11 +1704,12 @@ add('AnalyticsGroup',{'key':ANALYTIC_GROUP,**analytic_summary})
  add('AnalyticsMetric',{'id':METRIC_ID,'title':string(maxlen=160),'source':string(maxlen=200),'formula':string(maxlen=250),
      'denominator_label':string(maxlen=160),'unit':enum('ratio','minutes','TWD'),**analytic_summary,
      'source_version':nullable(string(maxlen=1000)),'groups':arr(ref('AnalyticsGroup'),0,100000),'can_drill':B})
@@ -66,7 +70,7 @@ index e5ee5ec..9f2190a 100644
      'sources':arr(ref('AnalyticsSource'),0,100000)})
  add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_version':string(maxlen=1000),
      'records':arr(ref('AnalyticsRecord'),0,100),'gaps':arr(string(maxlen=400),0,100),
-@@ -1698,16 +1713,48 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
+@@ -1698,16 +1717,49 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
  analytic_flows=obj({kind:nullable(ANALYTIC_AMOUNT) for kind in ANALYTIC_KIND['enum']})
  analytic_costs=obj({category:nullable(ANALYTIC_AMOUNT) for category in ANALYTIC_CATEGORY['enum']})
  add('AnalyticsChainEconomics',{'id':ANALYTIC_CHAIN,'flows':analytic_flows,'costs':analytic_costs,
@@ -77,9 +81,9 @@ index e5ee5ec..9f2190a 100644
  add('AnalyticsAllocation',{'category':ANALYTIC_CATEGORY,'source_cost':ANALYTIC_AMOUNT,'currency':string(maxlen=3),
      'shares':arr(obj({'chain':ANALYTIC_CHAIN,'amount':ANALYTIC_AMOUNT,'weight':POS}),0,3),'source':ref('AnalyticsSource')})
 +add('AnalyticsCustomerResults',{'state':enum('complete','unavailable'),'value':nullable(ANALYTIC_AMOUNT),
-+    'gaps':arr(string(maxlen=400),0,100),'sources':arr(ref('AnalyticsSource'),0,1000)})
++    'currency':nullable(string(maxlen=3)),'gaps':arr(string(maxlen=400),0,100),'sources':arr(ref('AnalyticsSource'),0,1000)})
 +add('AnalyticsForecast',{'state':enum('complete','unavailable'),'expected_contribution':nullable(ANALYTIC_AMOUNT),
-+    'gaps':arr(string(maxlen=400),0,100),'sources':arr(ref('AnalyticsSource'),0,1000)})
++    'currency':nullable(string(maxlen=3)),'gaps':arr(string(maxlen=400),0,100),'sources':arr(ref('AnalyticsSource'),0,1000)})
  add('AnalyticsEconomics',{**analytic_request,'currency':nullable(string(maxlen=3)),'close_state':nullable(string(maxlen=80)),
 -    'policy_state':enum('TBD'),'state':enum('complete','unavailable'),'gaps':arr(string(maxlen=400),0,100),
 +    'policy_state':enum('TBD','approved'),'state':enum('complete','unavailable'),'gaps':arr(string(maxlen=400),0,100),
@@ -100,9 +104,10 @@ index e5ee5ec..9f2190a 100644
 +    'source_version':string(maxlen=1000),'rule_versions':arr(string(maxlen=160),1,20),
 +    'value':ANALYTIC_AMOUNT,'unit':enum('ratio','minutes','TWD'),'numerator':ANALYTIC_AMOUNT,'denominator':ANALYTIC_AMOUNT,
 +    'evidence':arr(ref('AnalyticsImprovementRef'),0,1000),'fingerprint':SHA})
-+add('AnalyticsImprovementRequest',{'selection':ref('AnalyticsImprovementSelection'),'fingerprint':SHA,
++S['AnalyticsImprovementRequest']=obj({'selection':ref('AnalyticsImprovementSelection'),'fingerprint':SHA,
 +    'module':enum('M10','M13','M06','M14'),'owner_id':U,'problem':string(maxlen=1000),'measure':string(maxlen=1000),
-+    'target':string(maxlen=40),'observe_from':D,'observe_until':D,'expected_version':ANALYTIC_COUNT,'idempotency_key':string(maxlen=160)})
++    'target':string(maxlen=40),'observe_from':D,'observe_until':D,'expected_version':ANALYTIC_COUNT,'idempotency_key':string(maxlen=128)},
++    ['selection','fingerprint','module','owner_id','problem','measure','target','observe_from','observe_until','expected_version'])
 +add('AnalyticsHandoffResult',{'state':enum('not_connected','unknown','confirmed'),'work_id':nullable(string(maxlen=200))})
 +S['AnalyticsImprovementCompareRequest']=obj({'work_id':string(maxlen=200),'as_of':nullable(T)},['work_id'])
 +add('AnalyticsImprovementComparison',{'state':enum('not_connected','comparable','immature','not_comparable'),'comparable':B,
@@ -112,8 +117,8 @@ index e5ee5ec..9f2190a 100644
 +    'policy_state':nullable(enum('TBD','approved')),'reasons':arr(string(maxlen=400),0,50)})
 +S['AnalyticsDataGapRequest']=obj({'scope':enum('metric','economics'),'metric':nullable(METRIC_ID),
 +    'start':D,'end':D,'as_of':T,'module':enum('M02','M06','M10','M13','M14'),'owner_id':U,
-+    'gap_summary':string(maxlen=1000),'expected_version':ANALYTIC_COUNT,'idempotency_key':string(maxlen=160)},
-+    ['scope','start','end','as_of','module','owner_id','gap_summary','expected_version','idempotency_key'])
++    'gap_summary':string(maxlen=1000),'expected_version':ANALYTIC_COUNT,'idempotency_key':string(maxlen=128)},
++    ['scope','start','end','as_of','module','owner_id','gap_summary','expected_version'])
  paths={}
  for row in OPS:
   oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
