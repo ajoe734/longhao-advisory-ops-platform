@@ -809,18 +809,23 @@ class LegendflowDeliveryService:
             default_status=202, before_idempotency_check=check_and_burn_nonce, area="webhook",
         )
 
+    @staticmethod
+    def _valid_outcome(result: SendOutcome, key: str, known_reference: str | None = None) -> bool:
+        if (not isinstance(result, SendOutcome) or result.outcome not in ("accepted", "rejected", "timeout", "unknown")
+                or result.idempotency_key not in (None, key) or result.error_code == "provider_send_timeout"):
+            return False
+        reference = result.provider_message_id
+        if reference is None:
+            return result.outcome != "accepted" or bool(known_reference)
+        return isinstance(reference, str) and bool(reference.strip()) and len(reference) <= 200
+
     def _lookup(self, tenant: str, message_id: str, channel: str, key: str, known_reference: str | None,
                 *, sent_timeout: bool = False) -> SendOutcome:
         journal_available = self.send_journal.before_lookup(tenant, message_id, key)
         result = self.channel_send.lookup(channel, key)
         if not journal_available:
             return SendOutcome("unknown", error_code="send_journal_unavailable")
-        if (not isinstance(result, SendOutcome) or result.outcome not in ("accepted", "rejected", "timeout", "unknown")
-                or (result.provider_message_id is not None and (not isinstance(result.provider_message_id, str)
-                    or not result.provider_message_id.strip() or len(result.provider_message_id) > 200))
-                or (result.outcome == "accepted" and not known_reference and not result.provider_message_id)
-                or result.idempotency_key not in (None, key)
-                or result.error_code == "provider_send_timeout"  # reserved for local send evidence
+        if (not self._valid_outcome(result, key, known_reference)
                 or (result.provider_message_id and not known_reference and not result.idempotency_key
                     and not (sent_timeout and result.outcome == "accepted"))
                 or not self.send_journal.agrees(tenant, message_id, key, result)):
@@ -1430,17 +1435,15 @@ class LegendflowDeliveryService:
                 sent = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
             except (DependencyUnavailableError, TimeoutError, ConnectionError):
                 sent = SendOutcome("unknown", error_code="provider_send_unavailable")
-            if (not isinstance(sent, SendOutcome) or sent.outcome not in ("accepted", "rejected", "timeout", "unknown")
-                    or sent.idempotency_key not in (None, prep.idempotency_key)
-                    or sent.error_code == "provider_send_timeout"):
+            if isinstance(sent, SendOutcome) and sent.outcome == "accepted":
+                # Even malformed acceptance or a failed commit must veto resend.
+                # Bind a reference only after validation and a successful commit.
+                self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, None)
+            if not self._valid_outcome(sent, prep.idempotency_key):
                 sent = SendOutcome("unknown", error_code="provider_send_mismatch")
             reference = sent.provider_message_id
             send_finished = self._clock()
             awaiting_lookup = sent.outcome in {"timeout", "unknown"}
-            if sent.outcome == "accepted":
-                # Even a failed outbox commit must veto re-sending. Until the
-                # reference commits, a keyed lookup can supply the final one.
-                self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, None)
             # Keep the lease and intent. A crash during the next round trip
             # must not lose a provider reference already returned by send().
             outcome = self.repository.atomic(
