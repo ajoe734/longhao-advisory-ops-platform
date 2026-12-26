@@ -251,6 +251,39 @@ h.sync.result = None`);
   const reopened = await server.run('result = [p for p in payloads("portfolio.catalog_resumed") if p["portfolio_ref"] == "model-a"]');
   assert.deepEqual(reopened.map(p => [p.resume_scope.existing_services, p.resumed_service_refs]),
     [["resume_verified", [id(6)]], ["keep_paused", []]]);
+
+  // All contracts end during the pause. A scheduled release must not reopen any contract.
+  await stopAdvice(3);
+  await server.run('links("model-a", ("member_unsubscribed", 6), ("contract_terminated", 7))');
+  await toCompliance(3, "release-ended");
+  await click(latest(3), "核定此版本");
+  await read(review, "既有服務 0 件");
+  await field(review, "resume_existing").selectOption("resume_verified");
+  assert.equal(await review.locator('[name^="service:"]').count(), 0);
+  const start = "2099-01-02T09:11";
+  await field(review, "effective_at").fill(start);
+  await capture("S02.2-no-active-services", review);
+  await click(review, "確認核定此版本");
+  await read(latest(3), "尚未生效");
+  const release = await server.run('result = payloads("portfolio.catalog_resumed")[-1]');
+  assert.equal(release.resume_scope.existing_services, "resume_verified");
+  assert.deepEqual(release.resumed_service_refs, []);
+  assert.deepEqual(release.non_resumable_services.map(s => s.service_ref), [id(6), id(7)]);
+  assert.equal(Date.parse(release.effective_at), Date.parse(start + "+08:00"));
+
+  await open("product");
+  await toCompliance(3, "scheduled-copy");
+  await click(latest(3), "核定此版本");
+  const sent = server.posts("/reviews").length;
+  await click(review, "確認核定此版本");
+  await read(review, "不得早於前一版的生效時間");
+  assert.equal(server.posts("/reviews").length, sent);
+  await capture("S02.2-scheduled-correction", review);
+  await field(review, "effective_at").fill(start);
+  await click(review, "確認核定此版本");
+  await read(latest(3), "尚未生效");
+  await click(latest(3), "核對詳情");
+  await read(details, "既有服務：停止特定新建議；後續責任人 合成主管");
   assert.deepEqual(await server.run('result = payloads("portfolio.catalog_reassessment_required")'), handoffs);
   assert.deepEqual(failures, []);
 });
