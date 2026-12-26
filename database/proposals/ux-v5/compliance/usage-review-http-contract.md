@@ -2,7 +2,7 @@
 
 UX5-COMPLIANCE-DEV-16 接回 [UX5-COMPLIANCE](../../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md) 的 S18.2。路由在 [http.py](../../../../apps/api/src/modules/compliance/http.py)，領域規則見[使用比對契約](usage-review-contract.md)，保存與事件見[持久化契約](persistence-contract.md)，實測見[驗收紀錄](../../../../tests/modules/compliance/ux5-usage-review-http.md)。
 
-**路由已掛載並列入 `api/openapi.yaml`，S18.2 畫面已接線。** 欄位以 OpenAPI 為準。角色沿用現有名稱，待 RBAC 權責人核定。
+**路由已掛載並列入 `api/openapi.yaml`，S18.2 畫面已接線。** 活動支出欄位尚待套用下方的契約提案。角色沿用現有名稱，待 RBAC 權責人核定。
 
 ## 1. 路徑與角色
 
@@ -42,6 +42,21 @@ GET 與八個命令回傳同一結構，欄位由 `usage_review.view` 決定：
 | `policy_status` | 申報類型、保存期限、有效期，固定為 `TBD` |
 
 核准原文不在投影內，由 `GET /materials/{material_id}` 的 `versions[]` 取得，兩邊以 `revision_sha256` 對應。
+
+### 最新查詢與原命令結果
+
+同一筆使用的 `match` 保存最近一次相符的內容。若最新一次重查無足夠資料，`content_status` 回到 `content_unverified`。S18.2 顯示歷史相符紀錄，暫停確認，並從 `matched_metrics_by_source` 排除該筆。再次讀到相符內容後才恢復。已發現的偏離仍走止用流程。來源故障回 503，不能據此改寫核對結論。
+
+GET 通過原角色、租戶與素材可見性檢查，離開儲存交易後，才由 [HandoffPort](../../../../apps/api/src/modules/compliance/handoffs.py) 讀取以下結果。這些讀取不改寫素材版本、使用成本、申報、事故轉出或原命令收據。要核對最新結果，須重新讀取 GET。
+
+| 資料 | 歸屬與顯示條件 | 未收到資料 |
+| --- | --- | --- |
+| UC-21 事故受理 | `accepted_incident` 依租戶、素材及轉出編號取得受理。時間須在轉出與查詢之間。顯示既有 `escalation.incident_ref`，不自動結案 | 保留空值與轉出紀錄 |
+| UC-15 活動分攤 | `activity_expense` 依租戶、素材、使用編號取得該活動分攤，再比對來源碼。`uses[].expense` 包含 `voucher_id`、正整數 `allocation_version` 與非負整數 `amount_twd_cents`。與登錄成本不同時提示財會核對 | 省略 `expense`，不把缺憑證算作實支零元 |
+
+錯置、時間不符、金額越界或讀取故障回 503 `COMPLIANCE_HANDOFF_UNAVAILABLE`。僅合成環境以 `SyntheticChannel` 提供資料，限平台管理者透過既有開發入口宣告。尚無 UC-15、UC-21 正式來源驗證。
+
+[usage-expense.patch](usage-expense.patch) 只提議在本卡新增的 `ComplianceReviewedUse` 加入選填的 `expense` 及回應驗證案例。消費端是 S18.2。舊回應仍合法，但現行封閉 schema 會拒絕含此欄位的合成 GET。共用契約整合時須同步產生器與 OpenAPI，再做再生成比對。命令輸入、事件、資料表與權限不變。
 
 ## 3. 標頭
 
@@ -96,3 +111,5 @@ GET 與八個命令回傳同一結構，欄位由 `usage_review.view` 決定：
 ## 7. 待核定
 
 申報類型、保存期限、有效期及核決層級由法遵核定，本契約不設數值。止用命令的角色與其他未決事項見[使用比對契約](usage-review-contract.md#6-待核定)。
+
+申請人在版本上填 `valid_from` 與 `valid_until`，時間採 UTC，起點必須早於終點。兩者都省略只允許保留草稿，須另立新版才能送審。既有缺期間的送審件可退回，不能核准。舊核准仍可供稽核或撤回，不能新增使用或補作確認。核准可早於起點，只有在含起迄兩端的申請期間內才能登錄合格使用。逾期仍在線的通路若有來源證據，按偏離案件追蹤。合成正向案例的日期不作為系統預設。
