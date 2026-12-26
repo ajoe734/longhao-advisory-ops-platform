@@ -234,3 +234,37 @@ def test_unavailable_journal_cannot_suppress_or_send(m09, tmp_path):
     assert DispatchWorker(service).run_once("restore", TENANT).unknown == 1
     port.lookup.assert_called_once()
     port.send.assert_not_called()
+
+
+def test_acceptance_veto_precedes_outbox_commit(m09, monkeypatch):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    repo = service.repository
+    job, = service.lease_jobs("lost", TENANT)
+    row, = repo.snapshot().deliveries.values()
+    port.send = Mock(wraps=port.send)
+    atomic = repo.atomic
+
+    def interrupt_commit(callback, *, scope):
+        def interrupt(state):
+            result = callback(state)
+            if state.deliveries[TENANT, row.id].status == "accepted":
+                raise RuntimeError("commit interrupted")
+            return result
+        return atomic(interrupt, scope=scope)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "atomic", interrupt_commit)
+        with pytest.raises(RuntimeError, match="commit interrupted"):
+            service.process_job("lost", TENANT, job.id)
+    assert not repo.snapshot().attempts
+    port.lookup = Mock(return_value=SendOutcome("rejected", idempotency_key=row.provider_idempotency_key))
+    m09["clock"].advance(60)
+    worker = DispatchWorker(service)
+    assert worker.run_once("restore", TENANT).unknown == 1
+    port.lookup.return_value = SendOutcome("accepted", "final-ref", idempotency_key=row.provider_idempotency_key)
+    m09["clock"].advance(60)
+    assert worker.run_once("retry", TENANT).accepted == 1
+    port.send.assert_called_once()

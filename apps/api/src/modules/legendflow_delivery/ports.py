@@ -463,7 +463,8 @@ class SendJournal:
     def confirm(self, tenant: str, message: str, key: str, reference: str | None) -> None:
         # A confirmation is a veto only. Recovery always queries the provider.
         with self._transaction() as db:
-            db.execute("INSERT OR IGNORE INTO accepted VALUES (?, ?)",
+            db.execute("INSERT INTO accepted VALUES (?, ?) ON CONFLICT(identity) DO UPDATE "
+                       "SET reference_hash=excluded.reference_hash WHERE accepted.reference_hash IS NULL",
                        (canonical_hash([tenant, message, key]), canonical_hash(reference) if reference else None))
 
     def agrees(self, tenant: str, message: str, key: str, result: SendOutcome) -> bool:

@@ -1417,7 +1417,9 @@ class LegendflowDeliveryService:
             send_finished = self._clock()
             awaiting_lookup = sent.outcome in {"timeout", "unknown"}
             if sent.outcome == "accepted":
-                self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, reference)
+                # Even a failed outbox commit must veto re-sending. Until the
+                # reference commits, a keyed lookup can supply the final one.
+                self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, None)
             # Keep the lease and intent. A crash during the next round trip
             # must not lose a provider reference already returned by send().
             outcome = self.repository.atomic(
@@ -1425,6 +1427,8 @@ class LegendflowDeliveryService:
                 scope=scope,
             )
             if not awaiting_lookup:
+                if sent.outcome == "accepted" and reference:
+                    self.send_journal.confirm(tenant_id, prep.message_id, prep.idempotency_key, reference)
                 return outcome
 
         lookup_started = self._clock()
