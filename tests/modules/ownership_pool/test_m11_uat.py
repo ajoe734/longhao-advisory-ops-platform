@@ -46,16 +46,18 @@ def test_uat_m11_002_departure_returns_to_pool_immediately(m11, supervisor, hr_o
     seed_policy(service, supervisor, supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER_A, CONTRACT_A, starts_at=NOW, ends_at=NOW + timedelta(days=365))
     pool_version = current_version(m11, CUSTOMER_A)
+    m11["clock"].advance(seconds=1)
     assigned = service.assign_maintenance_owner(
         supervisor, CUSTOMER_A,
-        {"salesperson_id": SALES_A, "effective_from": _t(NOW), "reason_code": "assignment"},
+        {"salesperson_id": SALES_A, "effective_from": _t(m11["clock"]()), "reason_code": "assignment"},
         expected_version=pool_version, idempotency_key="assign-001",
     )
     assert assigned.data["state"] == "active"
 
+    m11["clock"].advance(seconds=1)
     departure = service.record_employee_departure(
         hr_operator,
-        {"employee_id": SALES_A, "effective_at": _t(NOW), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        {"employee_id": SALES_A, "effective_at": _t(m11["clock"]()), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
         idempotency_key="departure-001",
     )
     assert departure.status == 202
@@ -88,9 +90,10 @@ def test_uat_m11_003_direct_assignment_grants_no_commission(m11, supervisor, sal
     seed_policy(service, supervisor, supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER_A, CONTRACT_A, starts_at=NOW, ends_at=NOW + timedelta(days=365))
     pool_version = current_version(m11, CUSTOMER_A)
+    m11["clock"].advance(seconds=1)
     assigned = service.assign_maintenance_owner(
         supervisor, CUSTOMER_A,
-        {"salesperson_id": SALES_A, "effective_from": _t(NOW), "reason_code": "assignment"},
+        {"salesperson_id": SALES_A, "effective_from": _t(m11["clock"]()), "reason_code": "assignment"},
         expected_version=pool_version, idempotency_key="assign-002",
     )
     assert assigned.status == 201
@@ -139,12 +142,13 @@ def test_uat_m11_006_only_full_168_hour_interruption_is_a_candidate(m11, supervi
     ends_at = NOW
     seed_customer_with_contract(m11["consumer"], CUSTOMER_A, CONTRACT_A, starts_at=NOW - timedelta(days=30), ends_at=ends_at)
     pool_version = current_version(m11, CUSTOMER_A)
+    m11["clock"].advance(seconds=1)
     service.assign_maintenance_owner(
         # The company-pool baseline (_ensure_pool_baseline) always starts at
         # consumer processing time (NOW under the fixed test clock), not the
-        # historical contract start — effective_from must not precede it.
+        # historical contract start — effective_from must be strictly after it.
         supervisor, CUSTOMER_A,
-        {"salesperson_id": SALES_A, "effective_from": _t(NOW), "reason_code": "assignment"},
+        {"salesperson_id": SALES_A, "effective_from": _t(m11["clock"]()), "reason_code": "assignment"},
         expected_version=pool_version, idempotency_key="assign-006",
     )
 
@@ -316,16 +320,17 @@ def test_uat_m11_009c_restricted_customer_with_still_active_service_is_blocked_n
     # without ever consulting RestrictionPort in this branch at all.
     seed_customer_with_contract(m11["consumer"], CUSTOMER_A, CONTRACT_A, starts_at=NOW, ends_at=NOW + timedelta(days=365))
     pool_version = current_version(m11, CUSTOMER_A)
+    m11["clock"].advance(seconds=1)
     service.assign_maintenance_owner(
         supervisor, CUSTOMER_A,
-        {"salesperson_id": SALES_A, "effective_from": _t(NOW), "reason_code": "assignment"},
+        {"salesperson_id": SALES_A, "effective_from": _t(m11["clock"]()), "reason_code": "assignment"},
         expected_version=pool_version, idempotency_key="assign-009c",
     )
     m11["restriction"].restrict(TENANT, CUSTOMER_A)
 
     service.evaluate_company_pool(
         ownership_service,
-        {"as_of": _t(NOW), "policy_version": wire_code, "dry_run": True, "customer_ids": [CUSTOMER_A]},
+        {"as_of": _t(m11["clock"]()), "policy_version": wire_code, "dry_run": True, "customer_ids": [CUSTOMER_A]},
         idempotency_key="evaluate-009c",
     )
     evaluation = next(iter(m11["repository"].snapshot().evaluations.values()))
@@ -366,9 +371,10 @@ def test_uat_m11_011_handoff_never_rewrites_history(m11, supervisor, sales_a):
     seed_policy(service, supervisor, supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER_A, CONTRACT_A, starts_at=NOW, ends_at=NOW + timedelta(days=365))
     pool_version = current_version(m11, CUSTOMER_A)
+    m11["clock"].advance(seconds=1)
     first = service.assign_maintenance_owner(
         supervisor, CUSTOMER_A,
-        {"salesperson_id": SALES_A, "effective_from": _t(NOW), "reason_code": "assignment"},
+        {"salesperson_id": SALES_A, "effective_from": _t(m11["clock"]()), "reason_code": "assignment"},
         expected_version=pool_version, idempotency_key="assign-011-a",
     )
 

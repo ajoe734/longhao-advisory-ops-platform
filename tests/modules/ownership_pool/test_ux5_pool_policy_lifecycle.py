@@ -7,6 +7,7 @@ test configuration, NOT an approved production policy.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -20,17 +21,21 @@ import yaml
 
 from modules.ownership_pool.domain import (
     ActorContext,
+    Assignment,
     ConflictError,
     DependencyUnavailableError,
     ForbiddenError,
     NotFoundError,
+    PoolEntry,
     PreconditionRequiredError,
     StaleVersionError,
     ValidationError,
+    new_id,
     wire_time,
 )
 from modules.ownership_pool.http import M11Controller
 from modules.ownership_pool.ports import FakeRestrictionPort, evaluate_restriction
+from workers.tasks.ownership_pool.tasks import run_policy_sweep
 
 from conftest import (
     HR_EVIDENCE,
@@ -45,6 +50,13 @@ from conftest import (
     current_version,
     seed_customer_with_contract,
     seed_policy,
+)
+from test_ux5_postgres_recovery import (  # noqa: F401 - cluster/pg are pytest fixtures
+    cluster,
+    new_customer,
+    open_repository,
+    pg,
+    start as start_pg,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -155,10 +167,12 @@ def test_g03b_late_departure_closes_active_assignments_preserves_history_and_rev
     m11, supervisor, hr_operator, sales_a, sales_b
 ):
     service, clock = m11["service"], m11["clock"]
+    clock.value = NOW - timedelta(seconds=1)
     seed_policy(service, supervisor)
     c1, c2 = str(uuid4()), str(uuid4())
     seed_customer_with_contract(m11["consumer"], c1, str(uuid4()), starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10))
     seed_customer_with_contract(m11["consumer"], c2, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=365))
+    clock.value = NOW
     a1 = _assign(service, supervisor, c1, SALES_A, NOW, current_version(m11, c1))
     a2 = _assign(service, supervisor, c2, SALES_A, NOW, current_version(m11, c2))
 
@@ -193,18 +207,21 @@ def test_g03b_late_departure_closes_active_assignments_preserves_history_and_rev
         )
     assert conflict.value.code == "idempotency_conflict"
 
-    # Historical valid_from preserved; intervals closed at max(now, valid_from) without inversion.
+    # Historical valid_from preserved; intervals closed strictly after valid_from
+    # (NOW + 1us when now == valid_from) to satisfy CHECK(valid_until > valid_from).
+    expected_close = NOW + timedelta(microseconds=1)
     snap = after_replay
     for aid, cid in ((a1.data["id"], c1), (a2.data["id"], c2)):
         closed = snap.assignments[(TENANT, aid)]
         assert closed.valid_from == NOW
-        assert closed.valid_until == NOW
+        assert closed.valid_until == expected_close
+        assert closed.valid_until > closed.valid_from
         assert closed.end_state == "departure"
         current_id = snap.current_assignment[(TENANT, cid)]
         assert snap.assignments[(TENANT, current_id)].owner_type == "company_pool"
         entry = next(e for e in snap.pool_entries.values() if e.assignment_id == current_id)
         assert entry.evaluation_snapshot["departure_effective_at"] == wire_time(effective_at)
-        assert entry.entered_at == NOW
+        assert entry.entered_at == expected_close
 
     # Outbox carries authoritative HR effective_at on ownership.employee_departed.
     dep_event = next(e for e in snap.outbox.values() if e.event_id == receipt.data["access_revocation_event_id"])
@@ -227,7 +244,8 @@ def test_g03b_late_departure_closes_active_assignments_preserves_history_and_rev
         _assign(service, supervisor, c1, SALES_A, NOW, current_version(m11, c1), key="dep-revoked-assign-001")
     assert assign_err.value.code == "salesperson_departed"
 
-    # Active colleague can still claim safely; exactly one active owner.
+    # Active colleague can still claim safely once entry is effective; exactly one active owner.
+    clock.value = expected_close
     claimed = service.claim_pool_customer(
         sales_b,
         entry_c1.id,
@@ -238,8 +256,7 @@ def test_g03b_late_departure_closes_active_assignments_preserves_history_and_rev
     assert claimed.status == 201
     assert claimed.data["salesperson_id"] == SALES_B
     assert claimed.data["commission_entitlement_granted"] is False
-    # Verify clock still consistent.
-    assert clock() == NOW
+    assert clock() == expected_close
 
 
 def test_g03b_departure_time_boundary_before_at_after(m11, supervisor, hr_operator, sales_a):
@@ -295,10 +312,12 @@ def test_g03b_departure_time_boundary_before_at_after(m11, supervisor, hr_operat
 def test_g21_live_evaluation_rejects_future_as_of_and_preserves_active_contract(
     m11, supervisor, ownership_service, offset_fn, use_taipei
 ):
-    service = m11["service"]
+    service, clock = m11["service"], m11["clock"]
+    clock.value = NOW - timedelta(seconds=1)
     policy_ver = seed_policy(service, supervisor)
     customer = str(uuid4())
     seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW - timedelta(days=30), ends_at=NOW + timedelta(days=365))
+    clock.value = NOW
     assigned = _assign(service, supervisor, customer, SALES_A, NOW, current_version(m11, customer))
 
     before = m11["repository"].snapshot()
@@ -341,6 +360,7 @@ def test_g21_live_evaluation_rejects_future_as_of_and_preserves_active_contract(
 
 def test_g21_exact_168h_boundary_timezone_equivalence_and_multi_contract_union(m11, supervisor, ownership_service):
     service, clock = m11["service"], m11["clock"]
+    clock.value = NOW - timedelta(seconds=1)
     policy_ver = seed_policy(service, supervisor)
     customer = str(uuid4())
     # Monthly expired 10 days ago, annual ends at NOW + 1 day.
@@ -348,6 +368,7 @@ def test_g21_exact_168h_boundary_timezone_equivalence_and_multi_contract_union(m
     annual_end = NOW + timedelta(days=1)
     seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW - timedelta(days=40), ends_at=monthly_end)
     seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW - timedelta(days=100), ends_at=annual_end)
+    clock.value = NOW
     _assign(service, supervisor, customer, SALES_A, NOW, current_version(m11, customer))
 
     # While annual is active, live eval at exact now (via Taipei +08:00) keeps assignment active.
@@ -384,7 +405,8 @@ def test_g22_all_entries_select_effective_approved_policy_and_keep_history(
 ):
     service, clock, consumer = m11["service"], m11["clock"], m11["consumer"]
 
-    # T0: only draft v1 exists -> consumer skips baseline, release & departure reject, live eval rejects.
+    # T0: only draft v1 exists -> consumer skips baseline, release rejects, live eval rejects,
+    # while employee departure MUST still record & revoke immediately without citing the draft (B3).
     v1_draft = service.propose_policy_version(supervisor, lapse_days=7)
     c_draft = str(uuid4())
     seed_customer_with_contract(consumer, c_draft, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
@@ -397,13 +419,21 @@ def test_g22_all_entries_select_effective_approved_policy_and_keep_history(
         )
     assert rel_err.value.code == "pool_policy_not_approved"
 
-    with pytest.raises(ValidationError) as dep_err:
-        service.record_employee_departure(
-            hr_operator,
-            {"employee_id": SALES_A, "effective_at": wire_time(NOW), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
-            idempotency_key="g22-draft-dep",
-        )
-    assert dep_err.value.code == "pool_policy_not_approved"
+    # Separate customer verifies draft-only departure saves & revokes without citing draft policy.
+    c_draft_dep = str(uuid4())
+    seed_customer_with_contract(consumer, c_draft_dep, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    _assign(service, supervisor, c_draft_dep, SALES_B, NOW, 1, key="g22-draft-dep-assign")
+    draft_dep = service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_B, "effective_at": wire_time(NOW), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="g22-draft-dep",
+    )
+    assert draft_dep.status == 202
+    assert draft_dep.data["assignments_closed"] == 1
+    assert draft_dep.data["pool_entries_created"] == 0
+    draft_snap = m11["repository"].snapshot()
+    assert not draft_snap.pool_entries
+    assert (TENANT, c_draft_dep) not in draft_snap.current_assignment
 
     # T1: approve v1.
     t1 = NOW + timedelta(minutes=10)
@@ -430,10 +460,12 @@ def test_g22_all_entries_select_effective_approved_policy_and_keep_history(
 
     c_dep = str(uuid4())
     seed_customer_with_contract(consumer, c_dep, str(uuid4()), starts_at=t2, ends_at=t2 + timedelta(days=30))
-    _assign(service, supervisor, c_dep, SALES_A, t2, current_version(m11, c_dep), key="g22-dep-assign")
+    clock.value = t2 + timedelta(seconds=1)
+    _assign(service, supervisor, c_dep, SALES_A, clock(), current_version(m11, c_dep), key="g22-dep-assign")
+    clock.value = t2 + timedelta(seconds=2)
     service.record_employee_departure(
         hr_operator,
-        {"employee_id": SALES_A, "effective_at": wire_time(t2), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        {"employee_id": SALES_A, "effective_at": wire_time(clock()), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
         idempotency_key="g22-v1-dep",
     )
     dep_entry = next(e for e in m11["repository"].snapshot().pool_entries.values() if e.customer_id == c_dep and e.entry_reason == "employee_departure")
@@ -726,10 +758,13 @@ def test_g25_regression_clearing_restriction_never_reopens_lapse_entry_with_acti
     m11, supervisor, sales_a, ownership_service
 ):
     service, restriction, clock = m11["service"], m11["restriction"], m11["clock"]
+    clock.value = NOW - timedelta(seconds=2)
     policy_ver = seed_policy(service, supervisor)
     customer = str(uuid4())
     seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10))
-    _assign(service, supervisor, customer, SALES_A, NOW, current_version(m11, customer))
+    clock.value = NOW - timedelta(seconds=1)
+    _assign(service, supervisor, customer, SALES_A, clock(), current_version(m11, customer))
+    clock.value = NOW
 
     # Formally release into pool via paid_service_lapse.
     eval_res = service.evaluate_company_pool(
@@ -762,3 +797,476 @@ def test_g25_regression_clearing_restriction_never_reopens_lapse_entry_with_acti
     clock.value = resumed_end
     shown_after = next(r for r in service.list_company_pool(sales_a).data["items"] if r["id"] == entry.id)
     assert (shown_after["state"], shown_after["allowed_actions"]) == ("available", ["claim_pool_customer"])
+
+
+# ============================================================ Review ad9f8f62 regressions (B1-B5, M1, M3)
+
+
+def test_b1_reassigning_suppressed_entry_closes_it_and_prevents_double_ownership(
+    m11, supervisor, sales_a, sales_b
+):
+    service, restriction, clock = m11["service"], m11["restriction"], m11["clock"]
+    seed_policy(service, supervisor)
+    customer = str(uuid4())
+    restriction.restrict(TENANT, customer, source="compliance")
+    seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+
+    entry = next(e for e in m11["repository"].snapshot().pool_entries.values() if e.customer_id == customer)
+    assert (entry.state, entry.suppressed_reason) == ("suppressed", "compliance_hold")
+
+    # Supervisor reassigns to SALES_A while customer is still restricted.
+    clock.advance(seconds=1)
+    assigned = _assign(service, supervisor, customer, SALES_A, clock(), entry.version, key="b1-assign-sales-a")
+    assert assigned.status == 201
+    after_assign = m11["repository"].snapshot()
+    closed_pool_assignment = after_assign.assignments[(TENANT, entry.assignment_id)]
+    closed_entry = after_assign.pool_entries[(TENANT, entry.id)]
+    assert closed_entry.state == "claimed"
+    assert closed_entry.suppressed_reason is None
+    assert closed_entry.claimed_by == SALES_A
+    assert closed_pool_assignment.valid_until == clock()
+    original_pool_valid_until = closed_pool_assignment.valid_until
+
+    # Clear restriction: entry must remain claimed (not available) and SALES_B cannot claim it.
+    restriction.clear(TENANT, customer)
+    listed = next(r for r in service.list_company_pool(sales_b).data["items"] if r["id"] == entry.id)
+    assert (listed["state"], listed["allowed_actions"]) == ("claimed", [])
+
+    with pytest.raises(StaleVersionError):
+        service.claim_pool_customer(
+            sales_b,
+            entry.id,
+            {"salesperson_id": SALES_B, "first_contact_due_at": wire_time(clock() + timedelta(days=1)), "reason_code": "pool_claim"},
+            expected_version=entry.version,
+            idempotency_key="b1-claim-stale",
+        )
+    with pytest.raises(ConflictError) as conflict:
+        service.claim_pool_customer(
+            sales_b,
+            entry.id,
+            {"salesperson_id": SALES_B, "first_contact_due_at": wire_time(clock() + timedelta(days=1)), "reason_code": "pool_claim"},
+            expected_version=closed_entry.version,
+            idempotency_key="b1-claim-current",
+        )
+    assert conflict.value.code == "pool_entry_not_available"
+
+    final = m11["repository"].snapshot()
+    open_sales = [a for a in final.assignments.values() if a.customer_id == customer and a.owner_type == "sales" and a.valid_until is None]
+    assert len(open_sales) == 1 and open_sales[0].owner_actor_id == SALES_A
+    assert final.assignments[(TENANT, entry.assignment_id)].valid_until == original_pool_valid_until
+
+
+def test_b1_preexisting_dangling_suppressed_entry_is_never_claimable(m11, supervisor, sales_a, sales_b):
+    service, restriction, clock = m11["service"], m11["restriction"], m11["clock"]
+    seed_policy(service, supervisor)
+    customer = str(uuid4())
+    restriction.restrict(TENANT, customer)
+    seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    entry = next(e for e in m11["repository"].snapshot().pool_entries.values() if e.customer_id == customer)
+
+    clock.advance(seconds=1)
+    _assign(service, supervisor, customer, SALES_A, clock(), entry.version, key="b1-dangling-assign")
+
+    # Simulate legacy persisted state where the pool entry remained "suppressed" after reassignment.
+    corrupted = m11["repository"].snapshot()
+    original_pool_valid_until = corrupted.assignments[(TENANT, entry.assignment_id)].valid_until
+    corrupted.pool_entries[(TENANT, entry.id)].state = "suppressed"
+    corrupted.pool_entries[(TENANT, entry.id)].suppressed_reason = "compliance_hold"
+    corrupted.pool_entries[(TENANT, entry.id)].claimed_by = None
+    corrupted.pool_entries[(TENANT, entry.id)].claimed_at = None
+    dangling_version = corrupted.pool_entries[(TENANT, entry.id)].version
+    m11["repository"].replace_for_test(corrupted)
+
+    restriction.clear(TENANT, customer)
+    listed = next(r for r in service.list_company_pool(sales_b).data["items"] if r["id"] == entry.id)
+    assert (listed["state"], listed["allowed_actions"]) == ("suppressed", [])
+
+    with pytest.raises(ConflictError) as conflict:
+        service.claim_pool_customer(
+            sales_b,
+            entry.id,
+            {"salesperson_id": SALES_B, "first_contact_due_at": wire_time(clock() + timedelta(days=1)), "reason_code": "pool_claim"},
+            expected_version=dangling_version,
+            idempotency_key="b1-dangling-claim",
+        )
+    assert conflict.value.code == "pool_entry_not_available"
+
+    final = m11["repository"].snapshot()
+    open_sales = [a for a in final.assignments.values() if a.customer_id == customer and a.owner_type == "sales" and a.valid_until is None]
+    assert len(open_sales) == 1 and open_sales[0].owner_actor_id == SALES_A
+    assert final.assignments[(TENANT, entry.assignment_id)].valid_until == original_pool_valid_until
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["equal_at_now", "equal_after_now", "retro_now_equal", "future_valid_from"],
+)
+def test_b2_departure_boundaries_always_produce_strictly_positive_intervals(
+    m11, supervisor, hr_operator, sales_a, case
+):
+    service, clock = m11["service"], m11["clock"]
+    seed_policy(service, supervisor)
+    customer = str(uuid4())
+    seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    clock.advance(seconds=1)
+    if case == "future_valid_from":
+        assign_from = clock() + timedelta(days=2)
+    else:
+        assign_from = clock()
+    assigned = _assign(service, supervisor, customer, SALES_A, assign_from, current_version(m11, customer))
+
+    if case == "equal_at_now":
+        effective_at = assign_from
+        dep_now = assign_from
+    elif case == "equal_after_now":
+        effective_at = assign_from
+        dep_now = assign_from + timedelta(minutes=5)
+    elif case == "retro_now_equal":
+        effective_at = assign_from - timedelta(hours=1)
+        dep_now = assign_from
+    else:  # future_valid_from
+        effective_at = assign_from - timedelta(days=1)
+        dep_now = NOW + timedelta(seconds=1)
+
+    clock.value = dep_now
+    receipt = service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_A, "effective_at": wire_time(effective_at), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key=f"b2-dep-{case}",
+    )
+    assert receipt.status == 202
+    assert receipt.data["assignments_closed"] == 1
+    assert receipt.data["pool_entries_created"] == 1
+    assert receipt.data["effective_at"] == wire_time(effective_at)
+
+    snap = m11["repository"].snapshot()
+    closed = snap.assignments[(TENANT, assigned.data["id"])]
+    assert closed.valid_from == assign_from
+    assert closed.valid_until > closed.valid_from
+    assert closed.end_state == "departure"
+    expected_close = max(dep_now, assign_from + timedelta(microseconds=1))
+    assert closed.valid_until == expected_close
+
+    # Assigning at exact equal valid_from must be rejected by strict _close_interval.
+    c2 = str(uuid4())
+    seed_customer_with_contract(m11["consumer"], c2, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    baseline_from = m11["repository"].snapshot().assignments[(TENANT, m11["repository"].snapshot().current_assignment[(TENANT, c2)])].valid_from
+    with pytest.raises(ValidationError) as eq_err:
+        _assign(service, supervisor, c2, SALES_B, baseline_from, current_version(m11, c2), key=f"b2-eq-{case}")
+    assert eq_err.value.code == "invalid_interval_order"
+
+
+def test_b3_departure_retroactive_fallback_and_draft_only_revocation(
+    m11, supervisor, supervisor_b, hr_operator, sales_a, sales_b
+):
+    service, clock = m11["service"], m11["clock"]
+
+    # Case A: draft-only policy at departure time -> still records departure, revokes, cites no draft.
+    draft_v1 = service.propose_policy_version(supervisor, lapse_days=7)
+    c_draft = str(uuid4())
+    seed_customer_with_contract(m11["consumer"], c_draft, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    a_draft = _assign(service, supervisor, c_draft, SALES_A, NOW, 1, key="b3-draft-assign")
+
+    dep_draft = service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_A, "effective_at": wire_time(NOW), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="b3-draft-dep",
+    )
+    assert dep_draft.status == 202
+    assert dep_draft.data["assignments_closed"] == 1
+    assert dep_draft.data["pool_entries_created"] == 0
+    snap = m11["repository"].snapshot()
+    assert len(snap.departures) == 1
+    closed_draft = snap.assignments[(TENANT, a_draft.data["id"])]
+    assert closed_draft.valid_until > closed_draft.valid_from
+    assert closed_draft.end_state == "departure"
+    assert (TENANT, c_draft) not in snap.current_assignment
+    assert not snap.pool_entries
+
+    # Departed actor is immediately revoked; supervisor can assign replacement cleanly at expected_version=1.
+    with pytest.raises(ValidationError) as revoked_err:
+        _assign(service, supervisor, c_draft, SALES_A, clock() + timedelta(seconds=1), 1, key="b3-revoked-assign")
+    assert revoked_err.value.code == "salesperson_departed"
+    reassigned = _assign(service, supervisor, c_draft, SALES_B, clock() + timedelta(seconds=1), 1, key="b3-reassign-b")
+    assert reassigned.status == 201
+
+    # Case B: retroactive departure (assign NOW, approve v1 at +5d, record at +10d with effective_at=+2d)
+    # falls back to approved policy effective at registration time (now) instead of failing 422.
+    sales_c = str(uuid4())
+    c_retro = str(uuid4())
+    seed_customer_with_contract(m11["consumer"], c_retro, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    a_retro = _assign(service, supervisor, c_retro, sales_c, NOW, 1, key="b3-retro-assign")
+    clock.value = NOW + timedelta(days=5)
+    service.approve_policy_version(supervisor_b, draft_v1.data["id"], expected_version=1)
+    clock.value = NOW + timedelta(days=10)
+    dep_retro = service.record_employee_departure(
+        hr_operator,
+        {"employee_id": sales_c, "effective_at": wire_time(NOW + timedelta(days=2)), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="b3-retro-dep",
+    )
+    assert dep_retro.status == 202
+    assert dep_retro.data["assignments_closed"] == 1
+    assert dep_retro.data["pool_entries_created"] == 1
+    snap_retro = m11["repository"].snapshot()
+    closed_retro = snap_retro.assignments[(TENANT, a_retro.data["id"])]
+    assert closed_retro.valid_until == NOW + timedelta(days=2)
+    retro_entry = next(e for e in snap_retro.pool_entries.values() if e.customer_id == c_retro)
+    assert retro_entry.policy_version == "company_pool_lapse:1"
+    assert retro_entry.evaluation_snapshot["departure_effective_at"] == wire_time(NOW + timedelta(days=2))
+
+
+def test_b4_live_evaluation_requires_policy_effective_at_both_as_of_and_now(
+    m11, supervisor, supervisor_b, ownership_service
+):
+    service, clock = m11["service"], m11["clock"]
+    t_approve = NOW + timedelta(days=5)
+    draft = service.propose_policy_version(supervisor, lapse_days=7)
+    policy_ver = draft.data["policy_version"]
+    customer = str(uuid4())
+    seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10))
+    clock.value = NOW + timedelta(seconds=1)
+    _assign(service, supervisor, customer, SALES_A, clock(), 1, key="b4-assign")
+
+    clock.value = t_approve
+    service.approve_policy_version(supervisor_b, draft.data["id"], expected_version=1)
+    clock.value = t_approve + timedelta(days=1)
+
+    early_as_of = t_approve - timedelta(days=4)
+    before = m11["repository"].snapshot()
+    with pytest.raises(ValidationError) as err:
+        service.evaluate_company_pool(
+            ownership_service,
+            _eval_body(wire_time(early_as_of), policy_ver, dry_run=False, customer_ids=[customer]),
+            idempotency_key="b4-live-before-approval",
+        )
+    assert err.value.code == "policy_not_approved"
+    assert m11["repository"].snapshot().assignments == before.assignments
+    assert m11["repository"].snapshot().pool_entries == before.pool_entries
+
+    # dry_run at early_as_of is permitted.
+    sim = service.evaluate_company_pool(
+        ownership_service,
+        _eval_body(wire_time(early_as_of), policy_ver, dry_run=True, customer_ids=[customer]),
+        idempotency_key="b4-sim-before-approval",
+    )
+    assert sim.status == 202 and sim.data["eligible_count"] == 1
+
+    # live at exact approval time succeeds.
+    ok = service.evaluate_company_pool(
+        ownership_service,
+        _eval_body(wire_time(t_approve), policy_ver, dry_run=False, customer_ids=[customer]),
+        idempotency_key="b4-live-at-approval",
+    )
+    assert ok.status == 202 and ok.data["eligible_count"] == 1
+
+
+def test_b5_live_evaluation_and_sweep_reject_superseded_policy_version(
+    m11, supervisor, supervisor_b, ownership_service
+):
+    service, clock = m11["service"], m11["clock"]
+    v1 = service.propose_policy_version(supervisor, lapse_days=7)
+    service.approve_policy_version(supervisor_b, v1.data["id"], expected_version=1)
+    clock.advance(minutes=1)
+    v2 = service.propose_policy_version(supervisor, lapse_days=30)
+    service.approve_policy_version(supervisor_b, v2.data["id"], expected_version=1)
+    clock.advance(minutes=1)
+
+    customer = str(uuid4())
+    seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10))
+    clock.advance(seconds=1)
+    _assign(service, supervisor, customer, SALES_A, clock(), current_version(m11, customer), key="b5-assign")
+    clock.advance(seconds=1)
+
+    before = m11["repository"].snapshot()
+    # Direct live evaluate_company_pool with superseded v1 is rejected.
+    with pytest.raises(ValidationError) as eval_err:
+        service.evaluate_company_pool(
+            ownership_service,
+            _eval_body(wire_time(clock()), v1.data["policy_version"], dry_run=False, customer_ids=[customer]),
+            idempotency_key="b5-eval-v1-live",
+        )
+    assert eval_err.value.code == "policy_version_superseded"
+    # Scheduled run_policy_sweep with superseded v1 is rejected.
+    with pytest.raises(ValidationError) as sweep_err:
+        run_policy_sweep(
+            service,
+            m11["repository"],
+            TENANT,
+            v1.data["policy_version"],
+            as_of=wire_time(clock()),
+            idempotency_key="b5-sweep-v1-live",
+            service_actor_id=ownership_service.actor_id,
+        )
+    assert sweep_err.value.code == "policy_version_superseded"
+    assert m11["repository"].snapshot().assignments == before.assignments
+    assert m11["repository"].snapshot().pool_entries == before.pool_entries
+
+    # dry_run comparison with superseded v1 remains permitted.
+    sim_v1 = service.evaluate_company_pool(
+        ownership_service,
+        _eval_body(wire_time(clock()), v1.data["policy_version"], dry_run=True, customer_ids=[customer]),
+        idempotency_key="b5-eval-v1-dry",
+    )
+    assert sim_v1.status == 202 and sim_v1.data["eligible_count"] == 1
+
+    # Current v2 sweep succeeds after 30 days elapsed.
+    clock.advance(days=25)
+    sweep_v2 = run_policy_sweep(
+        service,
+        m11["repository"],
+        TENANT,
+        v2.data["policy_version"],
+        as_of=wire_time(clock()),
+        idempotency_key="b5-sweep-v2-live",
+        service_actor_id=ownership_service.actor_id,
+    )
+    assert sweep_v2.policy_version == v2.data["policy_version"]
+    assert sweep_v2.eligible_count == 1
+
+
+def test_m1_future_departure_entry_not_claimable_until_effective_at(
+    m11, supervisor, hr_operator, sales_a, sales_b
+):
+    service, clock = m11["service"], m11["clock"]
+    seed_policy(service, supervisor)
+    c_at, c_after = str(uuid4()), str(uuid4())
+    seed_customer_with_contract(m11["consumer"], c_at, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    seed_customer_with_contract(m11["consumer"], c_after, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    clock.advance(seconds=1)
+    _assign(service, supervisor, c_at, SALES_A, clock(), current_version(m11, c_at), key="m1-assign-at")
+    _assign(service, supervisor, c_after, SALES_A, clock(), current_version(m11, c_after), key="m1-assign-after")
+
+    effective_at = NOW + timedelta(days=3)
+    service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_A, "effective_at": wire_time(effective_at), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="m1-future-dep",
+    )
+    entry_at = next(e for e in m11["repository"].snapshot().pool_entries.values() if e.customer_id == c_at and e.entry_reason == "employee_departure")
+    entry_after = next(e for e in m11["repository"].snapshot().pool_entries.values() if e.customer_id == c_after and e.entry_reason == "employee_departure")
+
+    # Before effective_at (immediately and 1us prior): NOT claimable, returns 409 not 422.
+    for probe_time in (clock(), effective_at - timedelta(microseconds=1)):
+        clock.value = probe_time
+        shown = next(r for r in service.list_company_pool(sales_b).data["items"] if r["id"] == entry_at.id)
+        assert (shown["state"], shown["allowed_actions"]) == ("suppressed", [])
+        with pytest.raises(ConflictError) as early_claim:
+            service.claim_pool_customer(
+                sales_b,
+                entry_at.id,
+                {"salesperson_id": SALES_B, "first_contact_due_at": wire_time(effective_at + timedelta(days=1)), "reason_code": "pool_claim"},
+                expected_version=entry_at.version,
+                idempotency_key=f"m1-early-{probe_time.microsecond}",
+            )
+        assert early_claim.value.code == "pool_entry_not_available"
+
+    # At exact effective_at: becomes available and claimable (strictly positive interval).
+    clock.value = effective_at
+    shown_at = next(r for r in service.list_company_pool(sales_b).data["items"] if r["id"] == entry_at.id)
+    assert (shown_at["state"], shown_at["allowed_actions"]) == ("available", ["claim_pool_customer"])
+    claimed_at = service.claim_pool_customer(
+        sales_b,
+        entry_at.id,
+        {"salesperson_id": SALES_B, "first_contact_due_at": wire_time(effective_at + timedelta(days=1)), "reason_code": "pool_claim"},
+        expected_version=entry_at.version,
+        idempotency_key="m1-claim-at",
+    )
+    assert claimed_at.status == 201
+    pool_row_at = m11["repository"].snapshot().assignments[(TENANT, entry_at.assignment_id)]
+    assert pool_row_at.valid_until > pool_row_at.valid_from
+
+    # After effective_at: available and closes exactly at now.
+    clock.value = effective_at + timedelta(seconds=1)
+    shown_after = next(r for r in service.list_company_pool(sales_b).data["items"] if r["id"] == entry_after.id)
+    assert (shown_after["state"], shown_after["allowed_actions"]) == ("available", ["claim_pool_customer"])
+    claimed_after = service.claim_pool_customer(
+        sales_b,
+        entry_after.id,
+        {"salesperson_id": SALES_B, "first_contact_due_at": wire_time(effective_at + timedelta(days=2)), "reason_code": "pool_claim"},
+        expected_version=entry_after.version,
+        idempotency_key="m1-claim-after",
+    )
+    assert claimed_after.status == 201
+    pool_row_after = m11["repository"].snapshot().assignments[(TENANT, entry_after.assignment_id)]
+    assert pool_row_after.valid_until == clock()
+
+
+def test_m3_evaluate_restriction_treats_assertion_error_as_unknown(m11, supervisor, sales_a):
+    service, restriction = m11["service"], m11["restriction"]
+    seed_policy(service, supervisor)
+    customer = str(uuid4())
+    seed_customer_with_contract(m11["consumer"], customer, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30))
+    entry = next(e for e in m11["repository"].snapshot().pool_entries.values() if e.customer_id == customer)
+
+    restriction.fail_for(TENANT, customer, AssertionError("internal invariant failed"))
+    assert evaluate_restriction(restriction, TENANT, customer) == "unknown"
+    shown = next(r for r in service.list_company_pool(sales_a).data["items"] if r["id"] == entry.id)
+    assert (shown["state"], shown["allowed_actions"]) == ("suppressed", [])
+    with pytest.raises(DependencyUnavailableError) as err:
+        service.claim_pool_customer(
+            sales_a,
+            entry.id,
+            {"salesperson_id": SALES_A, "first_contact_due_at": wire_time(NOW + timedelta(days=1)), "reason_code": "pool_claim"},
+            expected_version=entry.version,
+            idempotency_key="m3-assertion-claim",
+        )
+    assert err.value.code == "restriction_unavailable"
+    assert "invariant" not in err.value.detail
+
+
+def test_postgres_b2_b3_b1_departure_boundaries_draft_only_and_suppressed_reassignment(
+    pg, supervisor, supervisor_b, hr_operator, sales_a, sales_b
+):
+    app = start_pg(pg)
+
+    # B3: draft-only departure persists & revokes cleanly on real PostgreSQL (no draft citation).
+    draft = app.service.propose_policy_version(supervisor, lapse_days=7)
+    c_draft = new_customer(pg)
+    a_draft = _assign(app.service, supervisor, c_draft, SALES_A, pg.clock(), 1, key="pg-b3-assign")
+    dep_draft = app.service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_A, "effective_at": wire_time(pg.clock()), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="pg-b3-dep",
+    )
+    assert dep_draft.status == 202
+    assert dep_draft.data["assignments_closed"] == 1
+    assert dep_draft.data["pool_entries_created"] == 0
+    reloaded = open_repository(pg).snapshot()
+    assert reloaded.assignments[(TENANT, a_draft.data["id"])].valid_until > reloaded.assignments[(TENANT, a_draft.data["id"])].valid_from
+    assert (TENANT, c_draft) not in reloaded.current_assignment
+    assert not reloaded.pool_entries
+
+    # Approve policy so remaining checks create real pool entries.
+    pg.clock.advance(minutes=1)
+    app.service.approve_policy_version(supervisor_b, draft.data["id"], expected_version=1)
+
+    # B1: suppressed entry reassigned on real PostgreSQL clears suppressed_reason and satisfies CHECKs.
+    c_sup = new_customer(pg)
+    app.restriction.restrict(TENANT, c_sup, source="compliance")
+    app.consumer.consume(contract_effective_envelope(c_sup, str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=30)))
+    sup_entry = next(e for e in open_repository(pg).snapshot().pool_entries.values() if e.customer_id == c_sup)
+    assert (sup_entry.state, sup_entry.suppressed_reason) == ("suppressed", "compliance_hold")
+    pg.clock.advance(seconds=1)
+    _assign(app.service, supervisor, c_sup, SALES_B, pg.clock(), 1, key="pg-b1-assign")
+    app.restriction.clear(TENANT, c_sup)
+    after_b1 = open_repository(pg).snapshot()
+    assert after_b1.pool_entries[(TENANT, sup_entry.id)].state == "claimed"
+    assert after_b1.pool_entries[(TENANT, sup_entry.id)].suppressed_reason is None
+    assert sum(1 for a in after_b1.assignments.values() if a.customer_id == c_sup and a.valid_until is None) == 1
+
+    # B2: future-dated valid_from and equal/retroactive departure commit cleanly on real PostgreSQL CHECK(valid_until > valid_from).
+    c_future = new_customer(pg)
+    future_from = pg.clock() + timedelta(days=2)
+    a_future = _assign(app.service, supervisor, c_future, SALES_B, future_from, 1, key="pg-b2-assign")
+    dep_b2 = app.service.record_employee_departure(
+        hr_operator,
+        {"employee_id": SALES_B, "effective_at": wire_time(pg.clock()), "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="pg-b2-dep",
+    )
+    assert dep_b2.status == 202
+    assert dep_b2.data["assignments_closed"] >= 1
+    after_b2 = open_repository(pg).snapshot()
+    closed_future = after_b2.assignments[(TENANT, a_future.data["id"])]
+    assert closed_future.valid_from == future_from
+    assert closed_future.valid_until == future_from + timedelta(microseconds=1)
+    assert closed_future.end_state == "departure"

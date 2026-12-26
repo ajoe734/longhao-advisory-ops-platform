@@ -65,8 +65,6 @@ def evaluate_restriction(port: RestrictionPort, tenant_id: str, customer_id: str
     """
     try:
         result = port.is_restricted(tenant_id, customer_id)
-    except AssertionError:
-        raise
     except Exception:
         return "unknown"
     if result is True:

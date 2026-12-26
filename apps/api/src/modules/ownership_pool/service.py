@@ -562,8 +562,11 @@ class OwnershipPoolService:
                 )
             if live_state != "available":
                 raise ConflictError("pool entry is not available (suppressed)", code="pool_entry_not_available")
-            predecessor = state.assignments[(context.tenant_id, entry.assignment_id)]
-            self._close_interval(predecessor, now, "superseded", now)
+            predecessor = self._pool_entry_is_current_open(state, context.tenant_id, entry)
+            if predecessor is None:
+                raise ConflictError("pool entry is not available (suppressed)", code="pool_entry_not_available")
+            claim_at = now if now > predecessor.valid_from else predecessor.valid_from + timedelta(microseconds=1)
+            self._close_interval(predecessor, claim_at, "superseded", now)
 
             assignment = Assignment(
                 id=new_id(),
@@ -573,7 +576,7 @@ class OwnershipPoolService:
                 customer_id=entry.customer_id,
                 owner_type="sales",
                 owner_actor_id=salesperson_id,
-                valid_from=now,
+                valid_from=claim_at,
                 reason_code=reason_code,
                 policy_version_id=entry.policy_version_id,
                 assigned_by=context.actor_id,
@@ -773,23 +776,38 @@ class OwnershipPoolService:
             ]
             pool_entries_created = 0
             for assignment in sorted(affected, key=lambda item: item.id):
-                # Retroactive departure still revokes access immediately without rewriting
-                # valid_from or creating an inverted/empty interval; authoritative HR
+                # valid_until is always strictly greater than valid_from (at least +1us,
+                # lossless in PostgreSQL timestamptz) so retroactive, simultaneous, or
+                # future-dated assignments still revoke access without creating an inverted
+                # or empty interval. Immutable valid_from stays intact and authoritative HR
                 # effective_at is preserved on the receipt, event, and snapshot.
-                close_at = effective_at if effective_at >= assignment.valid_from else max(now, assignment.valid_from)
-                policy = self._require_effective_policy(state, context.tenant_id, close_at)
+                close_at = (
+                    effective_at
+                    if effective_at > assignment.valid_from
+                    else max(now, assignment.valid_from + timedelta(microseconds=1))
+                )
+                policy = (
+                    select_effective_policy(state.policies.values(), context.tenant_id, close_at)
+                    or select_effective_policy(state.policies.values(), context.tenant_id, now)
+                )
                 self._close_interval(assignment, close_at, "departure", now)
                 self._emit_assignment_changed(state, context, assignment, correlation_id, now)
-                self._open_pool_entry(
-                    state, context, assignment, policy, "employee_departure", close_at,
-                    evaluation_snapshot={
-                        "departed_employee_id": employee_id,
-                        "reason_code": reason_code,
-                        "departure_effective_at": wire_time(effective_at),
-                    },
-                    correlation_id=correlation_id,
-                )
-                pool_entries_created += 1
+                if policy is not None:
+                    self._open_pool_entry(
+                        state, context, assignment, policy, "employee_departure", close_at,
+                        evaluation_snapshot={
+                            "departed_employee_id": employee_id,
+                            "reason_code": reason_code,
+                            "departure_effective_at": wire_time(effective_at),
+                        },
+                        correlation_id=correlation_id,
+                    )
+                    pool_entries_created += 1
+                elif state.current_assignment.get((context.tenant_id, assignment.customer_id)) == assignment.id:
+                    # No approved effective policy exists (e.g., draft-only). Close and
+                    # revoke access immediately without citing a draft policy or leaving
+                    # current_assignment pointing at the closed row.
+                    del state.current_assignment[(context.tenant_id, assignment.customer_id)]
 
             departure_event = self._emit(
                 state,
@@ -859,10 +877,33 @@ class OwnershipPoolService:
             policy = state.policies.get((context.tenant_id, policy_id)) if policy_id else None
             if not policy:
                 raise NotFoundError("policy version was not found")
-            effective = is_policy_effective(policy, now)
-            if not dry_run and not effective:
-                raise ValidationError("live evaluation requires an approved effective policy", code="policy_not_approved")
-            rule_status = "approved" if effective else "proposed"
+            effective_now = is_policy_effective(policy, now)
+            effective_at_as_of = is_policy_effective(policy, as_of)
+            if not dry_run:
+                if not (effective_now and effective_at_as_of):
+                    raise ValidationError(
+                        "live evaluation requires an approved policy effective at both as_of and now",
+                        code="policy_not_approved",
+                        field_name="policy_version",
+                    )
+                current_at_now = select_effective_policy(
+                    state.policies.values(), context.tenant_id, now, policy_code=policy.policy_code
+                )
+                current_at_as_of = select_effective_policy(
+                    state.policies.values(), context.tenant_id, as_of, policy_code=policy.policy_code
+                )
+                if (
+                    current_at_now is None
+                    or current_at_as_of is None
+                    or policy.id != current_at_now.id
+                    or policy.id != current_at_as_of.id
+                ):
+                    raise ValidationError(
+                        "live evaluation must use the current effective approved policy version",
+                        code="policy_version_superseded",
+                        field_name="policy_version",
+                    )
+            rule_status = "approved" if effective_now else "proposed"
 
             targets = customer_ids
             if targets is None:
@@ -1088,9 +1129,9 @@ class OwnershipPoolService:
         (``ownership.assignment.end_state`` is NOT NULL whenever ``valid_until`` is
         set — see ``database/proposals/M11/001_...sql``'s ``assignment_end_state_check``).
         """
-        if valid_until < assignment.valid_from:
+        if valid_until <= assignment.valid_from:
             raise ValidationError(
-                "effective time cannot precede the interval's valid_from",
+                "effective time must be after the interval's valid_from",
                 code="invalid_interval_order", field_name="effective_from",
             )
         assignment.valid_until = valid_until
@@ -1110,18 +1151,35 @@ class OwnershipPoolService:
         if self._employee_departed(state, context.tenant_id, context.actor_id, now):
             raise ForbiddenError("actor has departed and may not perform ownership operations", code="actor_departed")
 
+    def _pool_entry_is_current_open(self, state: StoreState, tenant_id: str, entry: PoolEntry) -> Assignment | None:
+        assignment = state.assignments.get((tenant_id, entry.assignment_id))
+        if (
+            assignment is None
+            or assignment.owner_type != "company_pool"
+            or assignment.valid_until is not None
+            or state.current_assignment.get((tenant_id, entry.customer_id)) != entry.assignment_id
+        ):
+            return None
+        return assignment
+
     def _pool_entry_availability(
         self, state: StoreState, tenant_id: str, entry: PoolEntry
     ) -> tuple[str, RestrictionStatus | None]:
         if entry.state == "claimed":
             return "claimed", None
+        assignment = self._pool_entry_is_current_open(state, tenant_id, entry)
+        if assignment is None:
+            return "suppressed", None
+        now = self._clock()
+        if now < entry.entered_at or now < assignment.valid_from:
+            return "suppressed", None
         restriction = evaluate_restriction(self.restriction, tenant_id, entry.customer_id)
         if restriction != "clear":
             return "suppressed", restriction
         # Only a lapse entry rests on every paid service having ended. A departure,
         # a manual release or a self-service customer may still have one in force.
         if entry.entry_reason == "paid_service_lapse":
-            _, active = self._paid_service_coverage(state, tenant_id, entry.customer_id, self._clock())
+            _, active = self._paid_service_coverage(state, tenant_id, entry.customer_id, now)
             if active:
                 return "suppressed", restriction
         return "available", restriction
@@ -1141,8 +1199,9 @@ class OwnershipPoolService:
         if not entry_id:
             return
         entry = state.pool_entries[(tenant_id, entry_id)]
-        if entry.state == "available":
+        if entry.state != "claimed":
             entry.state = "claimed"
+            entry.suppressed_reason = None
             entry.claimed_by = claimed_by
             entry.claimed_at = claimed_at
             entry.updated_at = claimed_at
