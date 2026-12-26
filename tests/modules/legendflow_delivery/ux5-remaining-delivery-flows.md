@@ -213,3 +213,26 @@ python3 -m pytest -q -p no:cacheprovider --tb=short "$L"/test_ux5_{restore_deliv
 |不採用／撤回／終止|不採用不等於未讀，終止停新訊號|撤回留史，保留必要通知證據|
 
 以上為核對點。候選工程證據是合成 DOM 及後端測試，非逐格實機通過。原稿 e6860703a5c3fa1743d0031928b95c8d03653df6 為設計參照。此版 1440×900 jsdom 不量測佈局，未取得同版 Chromium 或 Windows Edge 畫面原件。VM 禁止啟動預覽與瀏覽器服務。母卡仍須實機核對 1280、1440、1600 寬度、繁中、焦點、鍵盤、截圖、送出請求、清單重讀及回原件。
+
+### DEV-18 執行記錄
+
+使用專案 venv，PYTHONPATH=.:apps/api/src，LONGHAO_DECISION_SQLITE_PATH=:memory:，每組獨立 mktemp -d 設為 XDG_RUNTIME_DIR、XDG_STATE_HOME，pytest 均使用 python -B -m pytest -p no:cacheprovider -q --tb=short。L=tests/modules/legendflow_delivery。下列組別重疊，不加總，未選與略過分列。
+
+|執行版及命令（pytest 只列參數）|結果與限制|
+|---|---|
+|11b71a98 → e75cadf6 → 4f7c2654，附件三探針|原件、兩個重送、202、順序與併發重啟見 [G18](ux5-journal-recovery.md)。各腳本自身斷言退出 0。|
+|4f7c2654，$L/test_ux5_{journal_loss,restore_delivery,remaining_delivery_flows,partial_recovery,redrive_preflight}.py|82 過，退出 0。新增跨租戶用例後 db629080 同內容另跑前三檔 66 過，退出 0，兩租戶同通路鍵各查 1 送 1。|
+|4f7c2654，tests/modules/recovery/test_ux5_resolution.py tests/modules/recovery/probe_ux5_open_gaps.py -k 'looking_up_an_accepted or test_g18'|2 過，31 未選，退出 0。|
+|4f7c2654，tests/e2e/ux5_uat/test_ci_integration.py -k covers_all_storage|1 過，48 未選，退出 0。|
+|87524f8c 工作期間及 bdbe90c1，依上文 awk 原樣抽出 DEV-15 的 test_gaps.py 後以 --import-mode=importlib --rootdir=. 執行|兩次各 5 過 6 敗，退出 1。G4b、G4c、G5、G6、G7 過。G1 缺 M07 授權，G2、G3 正式宿主未注入，G4a 未提供逕行復權動作，G8、G9 仍為既有 403。舊探針預期與權責差異沿上表，未改斷言。|
+|4f7c2654，remaining-contract.md 可拋棄 PG 指令|4 過，退出 0。舊通知提案一案與新增原 schema 三案。M09Host 使用原角色，分別在排隊前、排隊後備份，空白卷、同鍵新 ID、雙重遺失後受控重建各 3 查 3 送。|
+|e75cadf6，cd apps/admin 後 npm run build 及 node --test ../../tests/modules/{legendflow_delivery,publication}/*.test.mjs|59 過，零略過，退出 0。現役 UI 至候選無變更。|
+|bb9fbdf1 加候選 patch，remaining-contract.md 暫存重產與 DOM 命令|git apply --check、建置與產生器退出 0，555 schemas、268 paths、295 operations、74 events、295 fixtures。更正 12 過，1440×900 查核 1 過，零略過，退出 0。建置仍有大分塊提示。|
+|e75cadf6 與 bdbe90c1，$L/test_ux5_{host_composition,persistent_composition,postgres_recovery,postgres_repository}.py -rs|PG 各 174 過，零略過，退出 0，後者 622.93 秒。兩輪均使用隔離 pgserver 及模組 fixture，非正式環境。|
+|e75cadf6 起跑，$L -rs 並以 --ignore 排除上列四個 PG 檔|非 PG 227 過，零略過，退出 0，1300.91 秒。開發期間長測，不當成末版全量。後續修改的程式及測試按上述 82、66 項重跑。|
+|bdbe90c1，tests/e2e/ux5_uat/test_delivery.py tests/e2e/ux5_uat/test_runner.py::test_all_selected_share_member_fixture -x|離線 83 過，零略過，退出 0。未呼叫真實服務。|
+
+Python 警告為 FastAPI／Starlette 相依棄用提醒。未啟動產品、預覽或 Docker Compose。現有 apps/admin/node_modules 連結不納入提交。原 OPS、供應者與母卡候選未改。
+
+- operational_acceptance_sha 由 UX5-DELIVERY 在正式合併版收證。交 OPS 依 G18 手冊在隔離環境驗證還原、外部副作用與原件。子卡不代填。
+- ux_v5_acceptance_report 由母卡整合 RESEARCH、SUBSCRIPTION、CRM、共用 host 與 SQL、歷史政策、通路契約、實機原件及 E2E-02／04／07，分列本次舊探針失敗及未驗條件。請 Claude 依同一候選一次列全問題與同類反例。獨審、必要 CI、合併與正式驗收均待原流程登錄。
