@@ -700,3 +700,50 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short \
 `ce257095` 的 `python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_contract_generator_parity.py` 均退出 0。271 個操作、500 個 schema、69 個事件契約，493 正例及 510 反例。SQL 僅檢查 14 檔 2819 條語法，未執行資料庫遷移或 RLS。
 
 在 `1c547fbb0b62feda5c7defea1096c61ed937af02` 的乾淨本地 clone 執行 `python3 scripts/validate_docs.py` 和 `python3 scripts/check_public_repository.py` 各退出 0，涵蓋 14 模組、237 個驗收案例與 2437 個檔案。隔離工作樹原有的 `apps/admin/node_modules` 外部依賴連結未納入提交。
+
+### 10.5 S04.3 終止通知、退款與權益的追加回歸
+
+延續 §10.1 同一組退修。前次檢查點 `959944c746a16c6f6f9332778a25ba009b7cc824` 可重現以下邊界情境。產品及測試檢查點為 `0abc341ec6fc033d4256c56449c7d3b581126e8e`，仍待原卡協調 §10.6。這兩版之間沒有變更後端產品碼、API、事件、SQL、RBAC 或供應商介面。採用既有 `AnalyticsTime.instantMicros` 純函式解析時區與小數秒，不讀分析資料。
+
+| 對應 finding | 原始碼依據與本輪修改 | 舊版重現 → 修正版結果 | 檢查與未驗事項 |
+| --- | --- | --- | --- |
+| 1、3　通知時間和回執精度 | M02 `wire_time` 保留六位小數秒。`ContractChangePanel` 可選臺北時間至秒或貼上含時區的原通知時間。`ContractCase.change` 用 `sameInstant` 核對兩個時間。 | 客戶請求時間含秒時出現 `Invalid time value`，一微秒之差卻判為已收回執 → 跨日換算正確，保留原通知六位精度，七位禁止送出。等值 UTC 回執可確認，差一微秒仍鎖定原操作。 | J 的三項 `notice time`。舊版缺少貼上模式，該項僅證明缺少控制項。K 另驗 M02。 |
+| 1　原通知不要求退款評估 | `TerminationRequest.refund_evaluation_required` 為必要布林值。原畫面固定送 true。現在沿用預設勾選，依原通知取消勾選會清掉舊證據並更新確認內容。 | 原本無法提交 false → 送出 false 並攜新證據。後端拒絕變造旗標或相差一微秒的時間，正確通知可終止且無評估工作。 | J 的 `a notice without` 模擬 HTTP 422，驗拒絕後可補正。K 以正式服務驗證 false 和 true。此欄不核准或執行退款。 |
+| 2　同一申辦的舊退款資料 | `Subscriptions.progress` 回傳 `contract_state`、`termination_effective_at`。`ContractCase` 對照 M02 的 `terminated_at`，`ContractChangePanel.refundStatus` 依 `SubscriptionProgress` 與 M14 確認紀錄顯示。 | 舊進度誤顯示無退款案件，拒絕也標成待查 → 同案未終止、終止時點不符或缺確認時間均顯示目前無法確認，可重查。拒絕及失敗分別顯示不予退款、退款失敗。 | J 的 `a stale progress`、`refund rejection`，另由 L 重跑 503、重查與退款確認。M14 仍為合成環境。 |
+| 4　不完整權益分頁 | `api/openapi.yaml` 的 `EntitlementPage` 必填 `items`、`as_of`、`next_cursor`。`ContractCase` 逐頁驗證相同時點，終頁必須明確回 null。 | 缺游標誤報兩份權益均空 → 缺欄、次頁時點不同均保留重查，恢復後列出兩份契約權益。 | J 的 `incomplete rights metadata`。送出前權限收回的 `access withdrawn` 兩版皆通過，續期、終止均無確認框與 POST。 |
+
+**J　同一套測試比對。** 用 `git archive 959944c7 apps/admin` 解至獨立暫存目錄，連結相同版本的本機管理端依賴，只用 `git show 0abc341e:apps/admin/tests/subscription-change.test.mjs` 取代其中的測試。兩版分別在各自根目錄執行以下命令。舊版退出 1，1 passed、7 failed。新版退出 0，8 passed。首次重現時間與退款三案的提交為 `bc2bdc9f8a1a2078253247b72486b7307113110a`，該版產品與舊檢查點一致。
+
+```bash
+node --test --test-name-pattern='S04.3 (notice time|a notice without|a stale progress|refund rejection|incomplete rights metadata|access withdrawn)' apps/admin/tests/subscription-change.test.mjs
+```
+
+**K　正式服務。** `aefd28a9b79800b102fca4656e552e2e6d4ab064` 依 §10.2 B 執行，退出 0，42 passed。`test_regression_f4_terminate_contract_records_entitlement_decision` 以 UTC+08:00 送出含小數秒的通知，核對 UTC 回執、撤銷決策、事件及沒有退款評估工作。`test_uat_m02_012_termination_preserves_contract_and_signature_evidence` 仍驗證需評估時只有一筆工作。與 `0abc341e` 的 M02 測試及後端無差異。
+
+**L　建置及管理端回歸。** `0abc341e` 以 Node v22.23.5 重跑 §10.2 H 兩條命令，均退出 0。建置有超過 500 kB 的 chunk 警告。81 項中 79 passed、0 failed、2 skipped。託管 Chrome 的 1440×900 案例增加含時區及六位小數秒的原通知和 false 的實際 POST 檢查，1280×800 保留臺北時間與 true。兩個尺寸在本 VM 均未執行，待同一候選託管檢查。未使用真實客戶、外部網站或金流。兩項合併後驗收仍按 §10.1 辦理。
+
+### 10.6 七份跨模組檔案的完整呼叫端
+
+在 `a4a5630e1daedcdb5d5b6730bf0fb5c955bb5040` 擴大 §10.4 的選跑，退出 1，23 failed、216 deselected。這些是同一批七處呼叫的參數組和不同使用場景。與 `0abc341e` 比對，七檔及 M02 後端均無差異。以下列出需由 Supervisor 核對並加入原卡的檔案，均未更動。只有傳入 M02 的正向合成通知需更新，保留原核對、歸屬隔離、金流與歷史斷言。舊缺口 F-E04 的斷言另見 §10.4。
+
+| 檔案 | 失敗項數 | 受影響入口與通知歸屬 |
+| --- | ---: | --- |
+| `tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py` | 1 | `test_gap_f_e04_*` 依 `member` 的客戶、指定契約與已付期間結束日，旗標 false。到期前後分開核對並保留自動續訂功能缺口。 |
+| `tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py` | 14 | `expiry_history.exercise` 包括 3 組到期歷史與 11 組無法核實的歷史。以 `z.CUSTOMER_ACTOR` 及當下兩個時間的文件摘要登記 `m["evidence"]`，保留事件損壞的負向測試。 |
+| `tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py` | 3 | `_terminate_contract` 從 `current.body` 取得客戶，保留原版 ETag、送達阻擋及歷史閱讀檢查。 |
+| `tests/modules/matching/test_ux5_matching_subflow_behavior.py` | 1 | `test_c_n01_a_terminated_contract_cannot_be_continued` 使用 `desk.seeder`、`desk.customer`、原有效契約與 false。 |
+| `tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py` | 1 | `terminate` 取 `self.entry` 的客戶與契約，維持 false，原服務不可重開。 |
+| `tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py` | 2 | `Desk.terminate` 依所讀契約客戶核對，生效時間只取一次，保留歸因調整及年度契約到期檢查。 |
+| `tests/modules/service_cases/test_ux5_service_subflow_behavior.py` | 1 | `test_d_e03_*` 取 `profile` 的客戶與契約，保留同一原款退款查詢與截止日。 |
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=line \
+  tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py \
+  tests/modules/analytics/test_ux5_renewal_cohort_conflicts.py \
+  tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py \
+  tests/modules/matching/test_ux5_matching_subflow_behavior.py \
+  tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py \
+  tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py \
+  tests/modules/service_cases/test_ux5_service_subflow_behavior.py \
+  -k 'test_gap_f_e04_refusing or test_m02_expiry_history or test_m02_unverified_history or terminated_member or test_c_n01_a_terminated or test_uc09_c_e02_consent or test_c_e03_refund_and_termination or test_f_e01_an_active_annual or test_d_e03_termination'
+```
