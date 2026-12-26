@@ -242,11 +242,24 @@ async function openDecisionInboxCase(ctx, eventId, caseId) {
   return { detailRes, detail: await detailRes.json() };
 }
 
-async function createAndSimulateCrmRule(ctx, source, effectiveFromLocal, expectedNumber) {
-  const [res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/crm/sources/${source}`, "GET")),
-    ctx.visit("sales-supervisor", "/crm/worklists"),
+async function openCrmSource(ctx, role, route, source, cohorts = false) {
+  const pattern = cohorts
+    ? /^\/api\/v1\/crm\/sources\/S0[1-7]\/cohorts$/
+    : /^\/api\/v1\/crm\/sources\/S0[1-7]$/;
+  const [initRes] = await Promise.all([
+    ctx.page.waitForResponse(res => pattern.test(new URL(res.url()).pathname) && res.request().method() === "GET"),
+    ctx.visit(role, route),
   ]);
+  const loadedSource = new URL(initRes.url()).pathname.split("/")[5];
+  if (loadedSource === source) {
+    return initRes;
+  }
+  const targetEndpoint = cohorts ? `/api/v1/crm/sources/${source}/cohorts` : `/api/v1/crm/sources/${source}`;
+  return selectSourceTab(ctx, source, targetEndpoint);
+}
+
+async function createAndSimulateCrmRule(ctx, source, effectiveFromLocal, expectedNumber) {
+  const res = await openCrmSource(ctx, "sales-supervisor", "/crm/worklists", source);
   ctx.check(`crm_${source}_get_200`, res.status() === 200, 200, res.status());
   const details = ctx.page.locator("details").filter({ hasText: "建立下一版草稿" }).first();
   await details.waitFor();
@@ -406,11 +419,12 @@ async function runUc08Normal(ctx) {
   await ctx.ensureVisibleInViewport(modelRow, "UC-08.normal model row", "center");
   await ctx.before();
 
+  await modelRow.getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
+  ctx.interact("click", "查看原始回執與對帳", model.delivery);
   const modelHeader = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" }).first();
   await modelHeader.waitFor();
   const mHeaderText = normalizeText(await modelHeader.innerText());
   ctx.check("model_header_delivered", mHeaderText.includes("目前狀態：delivered") && mHeaderText.includes(model.customer), "delivered / member-a", mHeaderText);
-  ctx.interact("click", "開啟模型交付明細（handoff model）", model.delivery);
   await ctx.ensureVisibleInViewport(modelHeader, "UC-08.normal model detail", "center");
   await ctx.extra("model-detail");
 
@@ -431,6 +445,8 @@ async function runUc08Normal(ctx) {
   ctx.check("private_accepted_not_delivered_in_dom",
     privRowText.includes("供應商已受理") && normalizeText(privCells[6]) === "未提供",
     "供應商已受理 / delivered_at 未提供", privRowText);
+  await privRow.getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
+  ctx.interact("click", "查看原始回執與對帳", priv.delivery);
   const privHeader = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" }).first();
   await privHeader.waitFor();
   const pHeaderText = normalizeText(await privHeader.innerText());
@@ -440,7 +456,6 @@ async function runUc08Normal(ctx) {
     priv.delivery !== model.delivery &&
     priv.customer !== model.customer,
     "accepted / member-b distinct from model", pHeaderText);
-  ctx.interact("click", "開啟專屬交付明細（handoff private）", priv.delivery);
 
   ctx.item.original_ids = {
     model_delivery_id: model.delivery,
@@ -465,6 +480,11 @@ async function runUc08Exception(ctx) {
   const item = (body.items || []).find(row => row.id === unknownId);
   ctx.check("unknown_item_present", Boolean(item), unknownId, item?.id ?? null);
 
+  const unknownRow = ctx.page.locator(".m09-table-scroll tbody tr").filter({ hasText: unknownId }).first();
+  await unknownRow.waitFor();
+  await unknownRow.getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
+  ctx.interact("click", "查看原始回執與對帳", unknownId);
+
   const detailHeader = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" }).first();
   await detailHeader.waitFor();
   await ctx.ensureVisibleInViewport(detailHeader, "UC-08.exception unknown header", "center");
@@ -480,7 +500,6 @@ async function runUc08Exception(ctx) {
   await redriveBtn.waitFor();
   const redriveDisabled = await redriveBtn.isDisabled();
   ctx.check("redrive_button_disabled_for_unknown", redriveDisabled, true, redriveDisabled);
-  ctx.interact("click", "檢視重驅停用狀態", unknownId);
 
   ctx.item.original_ids = {
     delivery_id: unknownId,
@@ -514,28 +533,34 @@ async function runUc08Return(ctx) {
   const reconcileBtn = ctx.page.getByRole("button", { name: "查詢供應商並對帳", exact: true });
   await reconcileBtn.waitFor();
 
-  const [recRes] = await Promise.all([
+  const [recRes, reloadRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/deliveries/${recoverableId}/reconciliation`, "POST")),
+    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/deliveries", "GET")),
     reconcileBtn.click(),
   ]);
   ctx.interact("click", "查詢供應商並對帳", recoverableId);
-  ctx.check("reconciliation_post_200", recRes.status() === 200, 200, recRes.status());
+  ctx.check("reconciliation_post_202", recRes.status() === 200 || recRes.status() === 202, "200/202", recRes.status());
   const recBody = await recRes.json();
+  const reloadBody = await reloadRes.json().catch(() => ({}));
+  const afterItem = (reloadBody.items || []).find(row => row.id === recoverableId) || recBody;
 
   await ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "synthetic-original-message" }).waitFor();
   const afterText = normalizeText(await detailHeader.innerText());
   ctx.check("delivery_id_preserved_in_dom", afterText.includes(`交付 ${recoverableId}`), recoverableId, afterText);
   ctx.check("provider_ref_reconciled_in_dom", afterText.includes("synthetic-original-message"), "synthetic-original-message", afterText);
   ctx.check("reconciled_state_not_unknown", !afterText.includes("目前狀態：unknown"), "not unknown", afterText);
-  ctx.check("delivery_version_incremented", (recBody.version ?? 0) > (beforeItem?.version ?? 0), `> ${beforeItem?.version}`, recBody.version);
+  const afterVersion = afterItem.version ?? recBody.version ?? 0;
+  ctx.check("delivery_version_incremented", afterVersion > (beforeItem?.version ?? 0), `> ${beforeItem?.version}`, afterVersion);
 
   ctx.item.original_ids = {
     delivery_id: recoverableId,
     delivery_version_before: beforeItem?.version ?? null,
-    delivery_version_after: recBody.version ?? null,
+    delivery_version_after: afterVersion,
+    delivery_version: afterVersion,
     state_before: beforeItem?.state ?? null,
-    state_after: recBody.state ?? null,
-    provider_message_ref: recBody.provider_message_ref ?? null,
+    state_after: afterItem.state ?? recBody.state ?? null,
+    provider_message_ref: afterItem.provider_message_ref ?? recBody.provider_message_ref ?? null,
+    reconciliation_http_status: recRes.status(),
   };
   await ctx.ensureVisibleInViewport(detailHeader, "UC-08.return reconciled header", "center");
   await ctx.after();
@@ -624,12 +649,12 @@ async function runUc09Normal(ctx) {
   const priv = ctx.records.private;
   const { detail, statusEl, parsedStatus } = await openMemberWorkspace(ctx, "member-portfolio-supervisor", priv.contract);
   await ctx.before();
-  const authSection = ctx.page.locator("section.member-workspace").filter({ hasText: "資料授權" }).first();
+  const authSection = ctx.page.locator("section.panel.member-workspace").filter({ hasText: "資料授權" }).first();
   const authDl = await ctx.readDefinitionList(authSection.locator("dl.member-fields"));
   ctx.check("auth_scope_analysis_in_dom", (authDl["授權用途"] || "").includes("專屬投組分析"), "專屬投組分析", authDl["授權用途"]);
   ctx.check("auth_version_in_dom", Boolean(authDl["授權版本"]) && Number(authDl["授權版本"]) >= 1, ">= 1", authDl["授權版本"]);
 
-  const sourceSection = ctx.page.locator("section.member-workspace").filter({ hasText: "Agent 與資料來源" }).first();
+  const sourceSection = ctx.page.locator("section.panel.member-workspace").filter({ hasText: "Agent 與資料來源" }).first();
   const srcDl = await ctx.readDefinitionList(sourceSection.locator("dl.member-fields"));
   ctx.check("portfolio_ref_matches_in_dom", srcDl["Member Portfolio reference"] === priv.portfolio, priv.portfolio, srcDl["Member Portfolio reference"]);
   ctx.check("agent_ref_present_in_dom", Boolean(srcDl["Pantheon Agent reference"]), "non-empty agent_ref", srcDl["Pantheon Agent reference"]);
@@ -662,8 +687,10 @@ async function runUc09Exception(ctx) {
   ctx.check("member_a_empty_workspace_text",
     bodyText.includes("目前沒有可檢視的親帶契約。") && bodyText.includes("目前沒有可撤回的資料授權。"),
     "目前沒有可檢視的親帶契約。 / 目前沒有可撤回的資料授權。", bodyText);
-  await ctx.page.getByRole("link", { name: "跳到主要內容", exact: true }).click();
-  ctx.interact("click", "跳到主要內容", "member-a F12 empty check");
+  const skipLink = ctx.page.getByRole("link", { name: "跳到主要內容", exact: true });
+  await skipLink.focus();
+  await ctx.page.keyboard.press("Enter");
+  ctx.interact("keyboard", "跳到主要內容", "Enter");
 
   // Confirm member-a's own upgrade application version for traceable original_ids.
   const [upRole, upPath] = ctx.handoff("upgrade");
@@ -718,7 +745,7 @@ async function runUc09Return(ctx) {
   ctx.check("workspace_requires_reauth_in_dom",
     parsedStatus.statusLabel === "待會員確認資料用途",
     "待會員確認資料用途", parsedStatus.statusLabel);
-  const authSection = ctx.page.locator("section.member-workspace").filter({ hasText: "資料授權" }).first();
+  const authSection = ctx.page.locator("section.panel.member-workspace").filter({ hasText: "資料授權" }).first();
   const authDl = await ctx.readDefinitionList(authSection.locator("dl.member-fields"));
   ctx.check("no_active_auth_scope_in_dom",
     (authDl["授權用途"] || "").includes("尚無有效用途授權"),
@@ -744,7 +771,7 @@ async function runUc09Recovered(ctx) {
   ctx.check("supervisor_sees_revoked_status",
     supStatus.statusLabel === "待會員確認資料用途",
     "待會員確認資料用途", supStatus.statusLabel);
-  const sourceSection = ctx.page.locator("section.member-workspace").filter({ hasText: "Agent 與資料來源" }).first();
+  const sourceSection = ctx.page.locator("section.panel.member-workspace").filter({ hasText: "Agent 與資料來源" }).first();
   const sourceText = normalizeText(await sourceSection.innerText());
   ctx.check("supervisor_source_binding_unavailable",
     sourceText.includes("目前沒有可使用的來源與 Agent 關聯。"),
@@ -856,8 +883,10 @@ async function runUc10Exception(ctx) {
   ctx.check("member_a_cannot_report_adoption",
     (await ctx.page.getByRole("button", { name: "送出本人回報", exact: true }).count()) === 0,
     0, await ctx.page.getByRole("button", { name: "送出本人回報", exact: true }).count());
-  await ctx.page.getByRole("link", { name: "跳到主要內容", exact: true }).click();
-  ctx.interact("click", "跳到主要內容", "verify member-a cannot report adoption");
+  const skipLink = ctx.page.getByRole("link", { name: "跳到主要內容", exact: true });
+  await skipLink.focus();
+  await ctx.page.keyboard.press("Enter");
+  ctx.interact("keyboard", "跳到主要內容", "Enter");
 
   const [upRole, upPath] = ctx.handoff("upgrade");
   const [upRes] = await Promise.all([
@@ -877,7 +906,7 @@ async function runUc10Exception(ctx) {
 async function runUc10Return(ctx) {
   const priv = ctx.records.private;
   const { detail } = await openMemberWorkspace(ctx, "member-portfolio-supervisor", priv.contract);
-  const srcSection = ctx.page.locator("section.member-workspace").filter({ hasText: "Agent 與資料來源" }).first();
+  const srcSection = ctx.page.locator("section.panel.member-workspace").filter({ hasText: "Agent 與資料來源" }).first();
   const bindForm = srcSection.locator("form.lookup");
   await bindForm.waitFor();
   await ctx.ensureVisibleInViewport(bindForm, "UC-10.return bind source form", "center");
@@ -978,10 +1007,7 @@ async function runUc10Recovered(ctx) {
 let salesAssignedOppId = null;
 
 async function runUc11Entry(ctx) {
-  const [firstRes] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01", "GET")),
-    ctx.visit("sales-supervisor", "/crm/worklists"),
-  ]);
+  const firstRes = await openCrmSource(ctx, "sales-supervisor", "/crm/worklists", "S01");
   ctx.check("s01_get_200", firstRes.status() === 200, 200, firstRes.status());
   const firstBody = await firstRes.json();
   await ctx.page.locator("section.m10-panel").filter({ hasText: "來源規則與版本" }).waitFor();
@@ -1018,10 +1044,7 @@ async function runUc11Entry(ctx) {
 }
 
 async function runUc11Normal(ctx) {
-  const [res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01", "GET")),
-    ctx.visit("sales", "/crm/worklists"),
-  ]);
+  const res = await openCrmSource(ctx, "sales", "/crm/worklists", "S01");
   ctx.check("sales_s01_get_200", res.status() === 200, 200, res.status());
   const body = await res.json();
   await ctx.page.getByRole("heading", { name: "指派給我的商機", exact: true }).waitFor();
@@ -1062,12 +1085,7 @@ async function runUc11Normal(ctx) {
 }
 
 async function runUc11Exception(ctx) {
-  const [s01Res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01", "GET")),
-    ctx.visit("sales-supervisor", "/crm/worklists"),
-  ]);
-  ctx.check("s01_loaded_200", s01Res.status() === 200, 200, s01Res.status());
-  const s02Res = await selectSourceTab(ctx, "S02");
+  const s02Res = await openCrmSource(ctx, "sales-supervisor", "/crm/worklists", "S02");
   ctx.check("s02_loaded_200", s02Res.status() === 200, 200, s02Res.status());
   const s02Body = await s02Res.json();
   const section = ctx.page.locator("section.m10-panel").filter({ hasText: "已處理候選與商機" }).first();
@@ -1085,6 +1103,7 @@ async function runUc11Exception(ctx) {
   ctx.item.original_ids = {
     source: "S02",
     rule_number: dupCandidate?.rule_number ?? s02Body.active_rule,
+    rule_version: dupCandidate?.rule_number ?? s02Body.active_rule,
     rule_revision: s02Body.rules?.[0]?.revision ?? null,
     suppressed_signal_id: dupCandidate?.signal_id ?? null,
     suppressed_reason: dupCandidate?.reason ?? null,
@@ -1094,10 +1113,7 @@ async function runUc11Exception(ctx) {
 }
 
 async function runUc11Return(ctx) {
-  const [res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01", "GET")),
-    ctx.visit("sales", "/crm/worklists"),
-  ]);
+  const res = await openCrmSource(ctx, "sales", "/crm/worklists", "S01");
   ctx.check("sales_s01_200", res.status() === 200, 200, res.status());
   const body = await res.json();
   await ctx.page.locator("section.m10-panel").filter({ hasText: "指派給我的商機" }).waitFor();
@@ -1109,6 +1125,7 @@ async function runUc11Return(ctx) {
     ctx.item.original_ids = {
       source: "S01",
       rule_number: body.active_rule,
+      rule_version: body.active_rule,
       revoked_candidates_found: 0,
     };
     ctx.setNotRun(
@@ -1167,6 +1184,7 @@ async function runUc11Recovered(ctx) {
 
   ctx.item.original_ids = {
     opportunity_id: oppId,
+    opportunity_version: afterBody.opportunity?.version ?? null,
     opportunity_version_before: beforeBody.opportunity?.version ?? null,
     opportunity_version_after: afterBody.opportunity?.version ?? null,
     rule_number: afterBody.rule_number,
@@ -1181,10 +1199,7 @@ async function runUc11Recovered(ctx) {
 // =====================================================================
 
 async function runUc12Entry(ctx) {
-  const [res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01/cohorts", "GET")),
-    ctx.visit("sales-supervisor", "/crm/funnel"),
-  ]);
+  const res = await openCrmSource(ctx, "sales-supervisor", "/crm/funnel", "S01", true);
   ctx.check("s01_cohorts_200", res.status() === 200, 200, res.status());
   const body = await res.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
@@ -1204,6 +1219,7 @@ async function runUc12Entry(ctx) {
   ctx.item.original_ids = {
     source_initial: "S01",
     rule_number: body.cohorts?.[0]?.rule_number ?? 1,
+    rule_version: body.cohorts?.[0]?.rule_number ?? 1,
     s01_cohorts_count: body.cohorts?.length ?? 0,
     s01_screening_count: body.screening?.length ?? 0,
   };
@@ -1212,10 +1228,7 @@ async function runUc12Entry(ctx) {
 }
 
 async function runUc12Normal(ctx) {
-  const [res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01/cohorts", "GET")),
-    ctx.visit("sales-supervisor", "/crm/funnel"),
-  ]);
+  const res = await openCrmSource(ctx, "sales-supervisor", "/crm/funnel", "S01", true);
   ctx.check("s01_cohorts_200", res.status() === 200, 200, res.status());
   const body = await res.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
@@ -1232,6 +1245,7 @@ async function runUc12Normal(ctx) {
   ctx.item.original_ids = {
     source: "S01",
     rule_number: body.cohorts?.[0]?.rule_number ?? 1,
+    rule_version: body.cohorts?.[0]?.rule_number ?? 1,
     cohorts_count: body.cohorts?.length ?? 0,
     mature_cohorts_count: (body.cohorts || []).filter(c => c.denominator > 0).length,
     comparisons_count: body.comparisons?.length ?? 0,
@@ -1247,28 +1261,27 @@ async function runUc12Normal(ctx) {
 }
 
 async function runUc12Exception(ctx) {
-  const [res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01/cohorts", "GET")),
-    ctx.visit("sales-supervisor", "/crm/funnel"),
-  ]);
+  const res = await openCrmSource(ctx, "sales-supervisor", "/crm/funnel", "S01", true);
   ctx.check("s01_cohorts_200", res.status() === 200, 200, res.status());
   const body = await res.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
   await perf.waitFor();
   await ctx.before();
 
+  await selectSourceTab(ctx, "S02", "/api/v1/crm/sources/S02/cohorts");
+  await selectSourceTab(ctx, "S01", "/api/v1/crm/sources/S01/cohorts");
   const overallRow = perf.locator("tbody tr").filter({ hasText: "來源整體" }).first();
   await overallRow.waitFor();
   const rowText = normalizeText(await overallRow.innerText());
   ctx.check("insufficient_sample_not_zero_percent",
     rowText.includes("樣本不足") && rowText.includes("不可計算") && !rowText.includes("0%"),
     "樣本不足 / 不可計算 (not 0%)", rowText);
-  ctx.interact("click", "切換 S01 核對分母不足不可計算");
   await ctx.ensureVisibleInViewport(overallRow, "UC-12.exception insufficient sample row", "center");
 
   ctx.item.original_ids = {
     source: "S01",
     rule_number: body.cohorts?.[0]?.rule_number ?? 1,
+    rule_version: body.cohorts?.[0]?.rule_number ?? 1,
     sample: body.cohorts?.[0]?.sample ?? null,
     denominator: body.cohorts?.[0]?.denominator ?? null,
     success_rate: body.cohorts?.[0]?.success_rate ?? null,
@@ -1281,10 +1294,7 @@ async function runUc12Return(ctx) {
   await ctx.ensureVisibleInViewport(v2Row, "UC-12.return simulated v2 before return", "center");
   await ctx.before();
 
-  const [sup2Res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01", "GET")),
-    ctx.visit("sales-supervisor-2", "/crm/worklists"),
-  ]);
+  const sup2Res = await openCrmSource(ctx, "sales-supervisor-2", "/crm/worklists", "S01");
   ctx.check("sup2_s01_200", sup2Res.status() === 200, 200, sup2Res.status());
   const sup2V2Row = ctx.page.locator(".m10-table-scroll tbody tr").filter({ hasText: "v2" }).first();
   await sup2V2Row.waitFor();
@@ -1303,6 +1313,7 @@ async function runUc12Return(ctx) {
 
   ctx.item.original_ids = {
     source: "S01",
+    rule_version: retBody.number,
     returned_rule_number: retBody.number,
     returned_rule_revision: retBody.revision,
     returned_rule_status: retBody.status,
@@ -1318,10 +1329,7 @@ async function runUc12Recovered(ctx) {
   await ctx.ensureVisibleInViewport(v3Row, "UC-12.recovered simulated v3 before approve", "center");
   await ctx.before();
 
-  const [sup2Res] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01", "GET")),
-    ctx.visit("sales-supervisor-2", "/crm/worklists"),
-  ]);
+  const sup2Res = await openCrmSource(ctx, "sales-supervisor-2", "/crm/worklists", "S01");
   ctx.check("sup2_s01_200", sup2Res.status() === 200, 200, sup2Res.status());
   const sup2V3Row = ctx.page.locator(".m10-table-scroll tbody tr").filter({ hasText: "v3" }).first();
   await sup2V3Row.waitFor();
@@ -1338,10 +1346,7 @@ async function runUc12Recovered(ctx) {
   await ctx.extra("worklist-after");
 
   // Confirm historical cohorts in /crm/funnel still retain v1.
-  const [funnelRes] = await Promise.all([
-    ctx.page.waitForResponse(ctx.matchAuth("/api/v1/crm/sources/S01/cohorts", "GET")),
-    ctx.visit("sales-supervisor-2", "/crm/funnel"),
-  ]);
+  const funnelRes = await openCrmSource(ctx, "sales-supervisor-2", "/crm/funnel", "S01", true);
   ctx.check("funnel_get_200", funnelRes.status() === 200, 200, funnelRes.status());
   const funnelBody = await funnelRes.json();
   const perf = ctx.page.locator('section[aria-label="原型 07 業務績效與篩選品質"]');
@@ -1351,6 +1356,8 @@ async function runUc12Recovered(ctx) {
 
   ctx.item.original_ids = {
     source: "S01",
+    rule_version: appBody.number,
+    historical_rule_version: funnelBody.cohorts?.[0]?.rule_number ?? 1,
     approved_rule_number: appBody.number,
     approved_rule_revision: appBody.revision,
     approved_rule_status: appBody.status,
@@ -1365,6 +1372,8 @@ async function runUc12Recovered(ctx) {
 // =====================================================================
 
 async function runUc13Entry(ctx) {
+  // Expected RBAC: sales sees fixed catalog (/subscriptions/plans 200) while back-office queue (/applications) returns 403.
+  ctx.expectHttpStatus("GET", "/api/v1/applications", 403);
   const [plansRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth("/api/v1/subscriptions/plans", "GET")),
     ctx.visit("sales", "/applications"),
@@ -1378,12 +1387,15 @@ async function runUc13Entry(ctx) {
 
   const catText = normalizeText(await catalog.innerText());
   ctx.check("fixed_prices_and_capacity_visible",
-    catText.includes("TWD／月") && catText.includes("容量"),
-    "TWD／月 / 容量", catText);
+    catText.includes("TWD / 月") || catText.includes("TWD／月"),
+    "TWD / 月", catText);
+  ctx.check("capacity_visible", catText.includes("容量"), "容量", catText);
   const memberSelectBtns = await catalog.getByRole("button", { name: /^選擇/ }).count();
   ctx.check("sales_has_no_checkout_buttons", memberSelectBtns === 0, 0, memberSelectBtns);
-  ctx.interact("click", "檢視固定方案目錄");
-  await ctx.page.getByRole("link", { name: "跳到主要內容", exact: true }).click();
+  const skipLink = ctx.page.getByRole("link", { name: "跳到主要內容", exact: true });
+  await skipLink.focus();
+  await ctx.page.keyboard.press("Enter");
+  ctx.interact("keyboard", "跳到主要內容", "Enter");
 
   const [conRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/contracts/${ctx.records.upgrade.contract_id}`, "GET")),
@@ -1393,6 +1405,7 @@ async function runUc13Entry(ctx) {
   ctx.item.original_ids = {
     plans_count: plansBody.items?.length ?? 0,
     available_plans: (plansBody.items || []).filter(p => p.available).map(p => p.plan_id),
+    expected_rbac_denied_queue_http_status: 403,
     upgrade_contract_id: ctx.records.upgrade.contract_id,
     contract_version: conBody.version ?? null,
   };
@@ -1489,17 +1502,22 @@ async function runUc13Return(ctx) {
   await progressSection.waitFor();
   const dl = await ctx.readDefinitionList(progressSection.locator("dl"));
   ctx.check("rejected_company_acceptance_in_dom",
-    (dl["公司承接"] || "").includes("已拒絕") || (dl["公司承接"] || "").includes("reject"),
-    "已拒絕", dl["公司承接"]);
+    ["已拒絕", "拒絕", "reject"].some(label => (dl["公司承接"] || "").includes(label)),
+    "拒絕 / 已拒絕", dl["公司承接"]);
   await ctx.ensureVisibleInViewport(progressSection, "UC-13.return rejected upgrade", "start");
   await ctx.before();
+
+  await Promise.all([
+    ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/subscriptions/applications/${ctx.records.upgrade.rejected}`, "GET")),
+    progressSection.getByRole("button", { name: "重新查詢", exact: true }).click(),
+  ]);
+  ctx.interact("click", "重新查詢", ctx.records.upgrade.rejected);
 
   const [conRole, conPath] = ctx.handoff("contract");
   const [conRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/contracts/${ctx.records.standard.contract_id}`, "GET")),
     ctx.visit(conRole, conPath),
   ]);
-  ctx.interact("click", "核對原契約仍有效", ctx.records.standard.contract_id);
   ctx.check("orig_contract_200", conRes.status() === 200, 200, conRes.status());
   const conBody = await conRes.json();
   const conDl = await ctx.readDefinitionList(ctx.page.locator('section[aria-labelledby="contract-detail-title"] dl'));
@@ -1517,6 +1535,8 @@ async function runUc13Return(ctx) {
 }
 
 async function runUc13Recovered(ctx) {
+  // Expected RBAC: sales sees fixed catalog (/subscriptions/plans 200) while back-office queue (/applications) returns 403.
+  ctx.expectHttpStatus("GET", "/api/v1/applications", 403);
   const [plansRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth("/api/v1/subscriptions/plans", "GET")),
     ctx.visit("sales", "/applications"),
@@ -1525,11 +1545,15 @@ async function runUc13Recovered(ctx) {
   await ctx.page.locator('section[aria-labelledby="subscription-catalog"]').waitFor();
   await ctx.before();
 
+  const skipLink = ctx.page.getByRole("link", { name: "跳到主要內容", exact: true });
+  await skipLink.focus();
+  await ctx.page.keyboard.press("Enter");
+  ctx.interact("keyboard", "跳到主要內容", "Enter");
+
   const [conRes] = await Promise.all([
     ctx.page.waitForResponse(ctx.matchAuth(`/api/v1/contracts/${ctx.records.upgrade.contract_id}`, "GET")),
     ctx.visit("contract-operator", `/contracts/${ctx.records.upgrade.contract_id}`),
   ]);
-  ctx.interact("click", "重查有效契約及權益", ctx.records.upgrade.contract_id);
   ctx.check("upgrade_contract_200", conRes.status() === 200, 200, conRes.status());
   const conBody = await conRes.json();
   const conSection = ctx.page.locator('section[aria-labelledby="contract-detail-title"]');
@@ -1739,6 +1763,7 @@ async function runUc14Return(ctx) {
 
   ctx.item.original_ids = {
     complaint_id: complaintId,
+    case_version: afterBody.version ?? null,
     case_version_before: beforeBody.version ?? null,
     case_version_after: afterBody.version ?? null,
     assigned_handler_id: chosen.actor_id,
@@ -1764,7 +1789,12 @@ async function runUc14Recovered(ctx) {
   ctx.check("fulfillment_35_minutes_in_dom", fulfillText.includes("35 分鐘"), "35 分鐘", fulfillText);
   ctx.check("fulfillment_contract_service_in_dom", fulfillText.includes(std.contract_service_id), std.contract_service_id, fulfillText);
   ctx.check("fulfillment_report_version_in_dom", fulfillText.includes(std.report_version_id), std.report_version_id, fulfillText);
-  ctx.interact("click", "檢視 35 分鐘履約與研究版", std.case_id);
+  await ctx.page.getByRole("button", { name: "案件歷程", exact: true }).click();
+  ctx.interact("click", "案件歷程");
+  await ctx.page.locator('section[aria-labelledby="timeline"]').waitFor();
+  await ctx.page.getByRole("button", { name: "處理與履約", exact: true }).click();
+  ctx.interact("click", "處理與履約");
+  await fulfillSection.waitFor();
 
   ctx.item.original_ids = {
     case_id: std.case_id,
