@@ -10,6 +10,13 @@ export interface Delivery {
   updated_at: string;
   allowed_actions: string[];
   publication_id: string;
+  purpose?: "service" | "marketing" | "corrected_notice" | "withdrawn_notice";
+  report_version_id?: string;
+  link_check_available?: boolean;
+  adoption_status?: "unknown" | "adopted" | "not_adopted";
+  link_status?: "readable" | "unreadable" | "not_entitled" | "withdrawn" | "corrected" | "revoked" | "changed" | "unavailable";
+  publication_state?: "published" | "withdrawn" | "corrected" | null;
+  correction_publication_id?: string | null;
   entitlement_id?: string;
   entitlement_version?: number | null;
   replaces_delivery_id?: string | null;

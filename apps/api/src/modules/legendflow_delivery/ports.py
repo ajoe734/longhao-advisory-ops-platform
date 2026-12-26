@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
+import os
+from pathlib import Path
+import sqlite3
 from datetime import datetime
 from typing import Callable, Protocol
 
@@ -42,6 +46,25 @@ class CommonReportGrant:
         # M02's standard membership and the company-gated model/dedicated
         # services (including the legacy member_portfolio alias).
         return code == PLANS["standard_member"].service_code or capability_for_service_code(code) is not None
+
+
+@dataclass(frozen=True, kw_only=True)
+class HistoryGrant:
+    """One scoped staff read. A missing adoption report is not a negative answer."""
+
+    tenant_id: str
+    actor_id: str
+    role: str
+    customer_id: str | None
+    valid_until: datetime
+    # Exact publication and report version covered by the CRM assignment.
+    publications: tuple[tuple[str, str, str], ...] = ()
+
+
+class HistoryAuthority(Protocol):
+    is_fake: bool
+
+    def resolve(self, context: ActorContext, customer_id: str | None) -> HistoryGrant | None: ...
 
 
 class CommonReportAuthority(Protocol):
@@ -315,6 +338,7 @@ class SendOutcome:
     outcome: str  # accepted / rejected / timeout / unknown
     provider_message_id: str | None = None
     error_code: str | None = None
+    idempotency_key: str | None = None
 
 
 class ChannelSendPort(Protocol):
@@ -349,7 +373,8 @@ class FakeChannelSendPort:
         return outcome
 
     def lookup(self, channel: str, idempotency_key: str) -> SendOutcome:
-        return self._results.get(idempotency_key, SendOutcome("unknown"))
+        result = self._results.get(idempotency_key, SendOutcome("unknown"))
+        return replace(result, idempotency_key=idempotency_key) if result.idempotency_key is None else result
 
 
 # ---- webhook integration key resolution (tenant comes from the key, never
@@ -383,3 +408,56 @@ class FakeIntegrationKeyPort:
         if key is None:
             raise UnauthorizedError("integration key is not recognized", code="integration_key_unknown")
         return key
+
+
+class SendJournal:
+    """Independent of the restored queue. All dispatchers must share this volume.
+
+    Store only opaque hashes and a monotonic generation. Never expire these
+    entries while a backup containing the corresponding job can be restored.
+    """
+
+    def __init__(self):
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        self.path = root / "longhao" / "delivery.sqlite3"
+
+    @contextmanager
+    def _transaction(self):
+        try:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("CREATE TABLE IF NOT EXISTS dispatch (identity TEXT PRIMARY KEY, generation INTEGER NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS accepted (identity TEXT PRIMARY KEY, reference_hash TEXT)")
+                yield db
+        except (sqlite3.Error, OSError) as exc:
+            raise DependencyUnavailableError("send journal unavailable", code="send_journal_unavailable") from exc
+
+    def claim(self, tenant: str, message: str, key: str, generation: int) -> bool:
+        identity = canonical_hash([tenant, message, key])
+        try:
+            with self._transaction() as db:
+                row = db.execute(
+                    "INSERT INTO dispatch SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM accepted WHERE identity=?) "
+                    "ON CONFLICT(identity) DO UPDATE SET generation=excluded.generation "
+                    "WHERE dispatch.generation < excluded.generation",
+                    (identity, generation, identity),
+                )
+                return row.rowcount == 1
+        except DependencyUnavailableError:
+            return False
+
+    def confirm(self, tenant: str, message: str, key: str, reference: str | None) -> None:
+        # A confirmation is a veto only. Recovery always queries the provider.
+        with self._transaction() as db:
+            db.execute("INSERT OR IGNORE INTO accepted VALUES (?, ?)",
+                       (canonical_hash([tenant, message, key]), canonical_hash(reference) if reference else None))
+
+    def agrees(self, tenant: str, message: str, key: str, result: SendOutcome) -> bool:
+        with self._transaction() as db:
+            row = db.execute("SELECT reference_hash FROM accepted WHERE identity=?",
+                             (canonical_hash([tenant, message, key]),)).fetchone()
+        if row is None:
+            return True
+        return (result.outcome == "accepted"
+                and (row[0] is None or row[0] == canonical_hash(result.provider_message_id)))

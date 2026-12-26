@@ -76,6 +76,9 @@ export function CorrectionWorkspace({
   const replacementMatchesInput = replacementPublication !== null
     && replacementPublication.state === "published"
     && replacementPublication.id !== originalPublication.id
+    && replacementPublication.report_version_id !== originalPublication.report_version_id
+    && (!originalPublication.published_at || !replacementPublication.published_at ||
+      Date.parse(replacementPublication.published_at) >= Date.parse(originalPublication.published_at))
     && replacementPublicationId.trim() === replacementPublication.id;
 
   async function submitCorrection(event: React.FormEvent<HTMLFormElement>) {
@@ -109,7 +112,7 @@ export function CorrectionWorkspace({
       )}
       {original.kind === "stale" && <aside role="status"><strong>部分資料已過期</strong><p>{original.message}</p><button onClick={onReload}>重新載入</button></aside>}
       <header className="m08-panel">
-        <p className="m08-eyebrow">更正工作頁</p>
+        <p className="m08-eyebrow">S08.2 更正工作頁</p>
         <h1>原發布 {originalPublication.id}</h1>
         <p>已送內容永久可稽核；更正不會覆寫原訊息，只會新增關聯。</p>
       </header>
@@ -117,12 +120,16 @@ export function CorrectionWorkspace({
         <article aria-labelledby="original-heading" className="m08-panel">
           <h2 id="original-heading">原內容</h2>
           <p>狀態：{originalPublication.state}</p>
+          {originalPublication.state === "withdrawn" && <p role="status">撤回完成，舊連結已停止。請至逐會員交付核對通知回執。</p>}
+          {originalPublication.correction_publication_id && <p>更正後發布 {originalPublication.correction_publication_id}</p>}
           <p>受眾人數：{originalPublication.recipient_count}</p>
+          <p>受眾快照 {originalPublication.audience_snapshot_id} · 簽章 {originalPublication.signature_id}</p>
           <p>報告版本：{originalPublication.report_version_id}</p>
           <p>有效期限：{new Date(originalPublication.valid_until).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}</p>
         </article>
         <article aria-labelledby="replacement-heading" className="m08-panel">
           <h2 id="replacement-heading">更正內容（需為已發布的新版本）</h2>
+          {authorized && !replacementMatchesInput && <p>修訂待簽時請回研究覆核。簽署核驗並發布後，再核對新版與原受眾。</p>}
           {replacementPublication ? (
             <>
               <p>狀態：{replacementPublication.state}</p>

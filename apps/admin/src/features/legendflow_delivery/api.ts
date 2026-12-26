@@ -223,10 +223,12 @@ export class FetchM09Api {
     return row;
   }
 
-  async listDeliveries(publication: string | null, original: string | null): Promise<Page<Delivery>> {
+  async listDeliveries(publication: string | null, original: string | null, customer?: string | null): Promise<Page<Delivery>> {
     const generation = ++this.readGeneration;
     this.listed.clear();
     const query = new URLSearchParams({ limit: "50" });
+    if (publication) query.set("publication_id", publication);
+    if (customer) query.set("customer_id", customer);
     const items: Delivery[] = [];
     let asOf: string | undefined;
     const cursors = new Set<string>();
@@ -236,7 +238,8 @@ export class FetchM09Api {
       asOf ??= page.as_of;
       if (asOf !== page.as_of) throw new Error("delivery_snapshot_changed");
       for (const row of page.items) {
-        if ((publication && row.publication_id !== publication) || (original && row.id !== original)) continue;
+        if ((publication && row.publication_id !== publication) || (original && row.id !== original) ||
+            (customer && row.customer_id !== customer)) continue;
         items.push(row);
       }
       if (!page.next_cursor || (original && items.length)) break;
@@ -249,6 +252,20 @@ export class FetchM09Api {
     const visible = items.map(row => this.authorize(row));
     this.notify();
     return { items: visible, as_of: asOf, next_cursor: null, total_estimate: visible.length };
+  }
+
+  async checkReport(row: Delivery) {
+    const key = recoveryKey(row);
+    if (this.listed.get(key) !== row) throw new Error("delivery_not_current");
+    const query = new URLSearchParams({ check_delivery_id: row.id, publication_id: row.publication_id });
+    const response = await this.fetcher(`${this.baseUrl}/deliveries?${query}`, { credentials: "same-origin", cache: "no-store" });
+    const page = await this.read<Page<Delivery>>(response);
+    const result = page.items[0];
+    if (this.listed.get(key) !== row || page.items.length !== 1 || !result || !sameDelivery(row, result)
+        || row.version !== result.version || result.report_version_id !== row.report_version_id || !result.link_status) {
+      return "changed" as const;
+    }
+    return result.link_status;
   }
 
   releaseConflict(row: Delivery, attempt: Recovery) {

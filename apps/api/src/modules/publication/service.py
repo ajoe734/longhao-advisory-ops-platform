@@ -360,6 +360,12 @@ class PublicationService:
                     raise ConflictError("exclusive owner changed", code="correction_scope_mismatch")
             if replacement.state != "published":
                 raise ConflictError("replacement publication must itself be published", code="replacement_not_published")
+            if (not replacement.published_at or not original.published_at
+                    or replacement.published_at < original.published_at
+                    or replacement.report_version_id == original.report_version_id
+                    or replacement.signature_id == original.signature_id):
+                raise ConflictError("a correction requires a newer independently signed report",
+                                    code="correction_version_invalid")
             if any(
                 item.correction_publication_id == replacement_publication_id
                 for (tenant, _), item in state.publications.items()
