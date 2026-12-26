@@ -320,6 +320,7 @@ def assembled(client):
 
 def test_composed_scopes_and_people_revocation(assembled, monkeypatch):
     from longhao_platform.synthetic_seed import Seeder
+    from longhao_platform.types import Principal
     from qa.test_ux_v4_people import approved
 
     runtime = assembled.http.app.state.runtime
@@ -331,18 +332,25 @@ def test_composed_scopes_and_people_revocation(assembled, monkeypatch):
     issuer = runtime.base_authenticator
     marker = PERSONAS_BY_KEY["product-operator"].authorization
     principal = issuer._principals[marker]
-    for denied in (replace(principal, scopes=frozenset()), replace(principal, tenant_id=uuid4()),
-                   replace(principal, scopes=SCOPE), replace(principal, enabled=False)):
+    assert type(principal) is Principal
+    for denied, scopes in (
+        (principal, frozenset()), (principal, SCOPE),
+        (replace(principal, roles=frozenset({"compliance_reviewer"})), frozenset({SCOPE})),
+        (replace(principal, tenant_id=uuid4()), frozenset({SCOPE})),
+        (replace(principal, enabled=False), frozenset({SCOPE})),
+    ):
+        monkeypatch.setitem(issuer._catalog_grants, principal, scopes)
         monkeypatch.setitem(issuer._principals, marker, denied)
         for name in ("service-impact", "resume-readiness"):
             refused = assembled.bound(paused, name, "product-operator")
             assert refused.status_code == 403 and SERVICE not in refused.text
     monkeypatch.setitem(issuer._principals, marker, principal)
+    monkeypatch.setitem(issuer._catalog_grants, principal, frozenset({SCOPE}))
     request = Request("GET", BASE, {"authorization": marker})
-    assert runtime.authenticator.authenticate(request).scopes == frozenset({SCOPE})
+    assert runtime.catalog_scopes(runtime.authenticator.authenticate(request)) == frozenset({SCOPE})
     seed = Seeder(assembled.http, existing_world(runtime))
     approved(seed, "transfer", {"roles": ["sales"]}, subject="product-operator")
-    assert not runtime.authenticator.authenticate(request).scopes
+    assert not runtime.catalog_scopes(runtime.authenticator.authenticate(request))
     assert assembled.bound(paused, "service-impact", "product-operator").status_code == 403
     assert assembled.bound(paused, "resume-readiness", "product-operator").status_code == 403
 

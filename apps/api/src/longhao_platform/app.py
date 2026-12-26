@@ -29,25 +29,21 @@ class Authenticator(Protocol):
     def authenticate(self, request: Request) -> Principal: ...
 
 
-@dataclass(frozen=True, slots=True)
-class ScopedPrincipal(Principal):
-    """Explicit issuer grants tied to an appointment. People can narrow them on every request."""
-
-    scopes: frozenset[str] = frozenset()
-    scope_roles: frozenset[str] = frozenset()
-
-    def __post_init__(self):
-        # PeopleService.access_principal uses dataclasses.replace. A transfer to
-        # a different role cannot carry over a grant issued for this appointment.
-        if (not self.enabled or self.actor_type != "human" or not isinstance(self.scopes, frozenset)
-                or not isinstance(self.scope_roles, frozenset) or self.roles.isdisjoint(self.scope_roles)):
-            object.__setattr__(self, "scopes", frozenset())
-
-
 class SyntheticAuthenticator:
     """Exact local markers; claims are never decoded from arbitrary bearer text."""
 
     _principals = {persona.authorization: persona.principal() for persona in PERSONAS}
+
+    def __init__(self):
+        # The complete appointment, including tenant and current roles, must match.
+        # Keep Principal unchanged for consumers with strict identity contracts.
+        self._catalog_grants = {
+            persona.principal(): frozenset({"catalog:service_impact:read"})
+            for persona in PERSONAS if persona.catalog_impact
+        }
+
+    def catalog_scopes(self, principal: Principal) -> frozenset[str]:
+        return self._catalog_grants.get(principal, frozenset())
 
     @staticmethod
     def tenant_id() -> UUID:
@@ -129,6 +125,14 @@ class PlatformRuntime:
             # available even when production adapters are not configured.
             register_compliance(runtime)
         return runtime
+
+    def catalog_scopes(self, principal: Principal) -> frozenset[str]:
+        """Ask the trusted issuer about the appointment resolved by People on this request."""
+        lookup = getattr(self.base_authenticator, "catalog_scopes", None)
+        if not callable(lookup) or not principal.enabled or principal.actor_type != "human":
+            return frozenset()
+        grants = lookup(principal)
+        return grants if isinstance(grants, frozenset) else frozenset()
 
     @property
     def catalog_external_sync(self):

@@ -54,9 +54,10 @@ class SyntheticServiceLinks:
 
     is_fake = True
 
-    def __init__(self, tenant_id, people, *, clock=utc_now):
+    def __init__(self, tenant_id, people, scopes_for, *, clock=utc_now):
         self.tenant_id = tenant_id
         self.people = people
+        self.scopes_for = scopes_for
         self.clock = clock
         self._lock = RLock()
         self._rows = {}
@@ -82,7 +83,7 @@ class SyntheticServiceLinks:
             raise ForbiddenError("service links outside caller scope")
         current = self.people.access_principal(identity.principal)
         if (not current.enabled or current.roles != actor.roles
-                or IMPACT_SCOPE not in getattr(current, "scopes", frozenset())):
+                or IMPACT_SCOPE not in self.scopes_for(current)):
             raise ForbiddenError("service links grant revoked")
         with self._lock:
             snapshot = self._rows.get(request.portfolio_ref)

@@ -16,7 +16,7 @@ def bind_catalog(runtime, service: PortfolioCatalogService) -> PortfolioCatalogS
         if env not in {"test", "development"} or world is None or "M05" not in world.modules:
             raise RuntimeError("catalogue requires the synthetic M05 host")
         sync = SyntheticCatalogSync(world.tenant_id)
-        links = SyntheticServiceLinks(world.tenant_id, runtime.people)
+        links = SyntheticServiceLinks(world.tenant_id, runtime.people, runtime.catalog_scopes)
         catalog = PortfolioCatalogService(service.repository, environment=env, external_sync=sync, service_links=links)
         world.modules["M05"].services.update(catalog=catalog, catalog_sync=sync, catalog_service_links=links)
         bind_catalog_events(world, runtime.catalog)
@@ -47,7 +47,7 @@ def platform_context(runtime):
         return ActorContext(
             tenant_id=tenant_id, actor_id=str(principal.actor_id), roles=principal.roles,
             principal_type="staff" if principal.actor_type == "human" else principal.actor_type,
-            scopes=getattr(principal, "scopes", frozenset()),
+            scopes=runtime.catalog_scopes(principal),
         )
 
     return resolve
