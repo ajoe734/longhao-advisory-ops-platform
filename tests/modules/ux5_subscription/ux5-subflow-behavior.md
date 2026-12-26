@@ -747,3 +747,19 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=line \
   tests/modules/service_cases/test_ux5_service_subflow_behavior.py \
   -k 'test_gap_f_e04_refusing or test_m02_expiry_history or test_m02_unverified_history or terminated_member or test_c_n01_a_terminated or test_uc09_c_e02_consent or test_c_e03_refund_and_termination or test_f_e01_an_active_annual or test_d_e03_termination'
 ```
+
+### 10.7 範圍內完整套件結果與待驗項
+
+分支的共同基準為 `bf405c5ffa9b996b7b4e6fa66f24799bd566fd07`。本輪檢查時遠端 dev 前進至 `01f62376173121fdb15d0e66d9116bfbe045e28f`，中間的 #597、#595 未改到本次 17 檔或 §10.6 七檔。以下結果只涵蓋本分支的受測版本。此時尚無新 PR 或已鎖定候選。
+
+第一次將所有路徑交給同一個 pytest 程序，因 M02 的 `from conftest import APPLICATION_A` 讀到 `qa/conftest.py` 而在收集時退出 2。改依模組分開啟動，無收集失敗。執行時設 `export PYTHONPATH=.:apps/api/src`。從 `a4a5630e` 開始跑，期間只改管理端、M02 UAT 及本文件。M02 UAT 修改後已於 `aefd28a9` 重跑。其餘 Python 套件及產品碼至 `c2ce9f89ae852d617cc47a3cebf2b0f2fd69f513` 均無差異。
+
+| 命令 | 結果 | 範圍 |
+| --- | --- | --- |
+| `python3 -m pytest -q --tb=short tests/modules/contracts_entitlements` | 退出 0，42 passed | 包含 K 的正向與拒絕情境 |
+| `python3 -m pytest -q --tb=short tests/modules/ux5_subscription` | 退出 0，80 passed、3 xfailed | UC-04-A 至 D 與前輪退修。3 項為 §8.4.4 的多服務適合度缺口 |
+| `python3 -m pytest -q --tb=short tests/modules/refund` | 退出 0，19 passed、21 xfailed | 既有退款缺口見[退款驗收](../refund/ux5-refund-subflow-behavior.md)，未把預期失敗列為通過 |
+| `python3 -m pytest -q --tb=short tests/modules/customer_identity_application/test_ux5_followup_gap_fix.py` | 退出 0，38 passed | 包含 §10.2 C 的原案結清 |
+| `python3 -m pytest -q --tb=short qa/test_ux_v4_subscriptions.py qa/test_ux_v5_subscriptions.py qa/test_catalog_counts.py qa/test_ui_registry.py` | 退出 0，30 passed | 申辦條件、承接、清單及註冊資料檢查 |
+
+以上合計 209 passed、24 xfailed，另有 Starlette TestClient 使用 httpx 的棄用警告。與 §10.6 的 23 failed 分列。在 `c2ce9f89` 的乾淨本地 clone 依序執行 `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py`、`python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_contract_generator_parity.py`，均退出 0。文件 237 項驗收案例、公開檢查 2437 檔，其他計數同 §10.4。未執行 PG、實際瀏覽器或外部整合。§10.6 修正、同版獨審及 CI、合併與兩項合併後驗收仍待辦。
