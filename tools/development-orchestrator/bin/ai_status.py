@@ -3478,9 +3478,10 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         )
         return
 
-    full_check = observed_checks["full_check_status"] or task.get("full_check_status")
-    if ci_status == "success" and full_check and full_check != "success":
-        raise SystemExit(f"CI cannot be recorded as success while the full check is {full_check}")
+    same_sha_full = task.get("full_check_status") if task.get("ci_sha") == candidate_sha else ""
+    full_check = observed_checks["full_check_status"] or same_sha_full
+    if ci_status == "success" and full_check != "success":
+        raise SystemExit(f"CI cannot be recorded as success while the full check is {full_check or 'missing'}")
 
     observed_branch = os.environ.get("CANDIDATE_BRANCH", "").strip()
     if observed_branch and task.get("candidate_branch") and task["candidate_branch"] != observed_branch:
@@ -3497,6 +3498,8 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         effective_ci_sha = candidate_sha if ci_status else task.get("ci_sha")
         if effective_ci_sha != candidate_sha or (ci_status or task.get("ci_status")) != "success":
             raise SystemExit("Cannot record merge without successful CI for the same candidate SHA")
+        if full_check != "success":
+            raise SystemExit("Cannot record merge without successful full check for the same candidate SHA")
         validate_completion_handoffs(
             state, task,
             args[1] if len(args) > 1 else f"Candidate {candidate_sha[:12]} merged as {merge_sha[:12]}.",
@@ -3701,6 +3704,8 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
             return
         if task.get("ci_sha") != candidate_sha or task.get("ci_status") != "success":
             raise SystemExit("Cannot record merge without successful CI for the same candidate SHA")
+        if task.get("full_check_status") != "success":
+            raise SystemExit("Cannot record merge without successful full check for the same candidate SHA")
         task["merge_sha"] = merge_sha
         transition_after_merge(
             state,

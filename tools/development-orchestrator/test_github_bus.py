@@ -1631,6 +1631,24 @@ class CheckEvidenceTests(unittest.TestCase):
         checks = self.read()
         self.assertEqual((checks["ci_status"], checks["detail"]), ("failure", f"{FULL[0]}=missing"))
 
+    def test_older_failed_quick_only_run_does_not_mask_newer_passing_quick_run(self):
+        self.hub.quick_run(conclusion="failure")
+        self.hub.now += timedelta(minutes=1)
+        self.hub.quick_run(conclusion="success")
+        checks = self.read()
+        self.assertEqual((checks["ci_status"], checks["quick"]["status"], checks["full"]["status"]),
+                         ("queued", "success", "not_started"))
+
+    def test_quick_only_run_with_failed_unlisted_job_is_reported_as_failure(self):
+        self.hub.add_run(
+            "pull_request",
+            {**dict.fromkeys(QUICK, "success"), **dict.fromkeys(FULL, "skipped"), "other": "failure"},
+            conclusion="failure",
+        )
+        checks = self.read()
+        self.assertEqual((checks["ci_status"], checks["quick"]["status"], checks["full"]["status"]),
+                         ("failure", "success", "failure"))
+
     def test_failed_lookups_and_an_unusable_policy_prove_nothing(self):
         self.hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
         for broken in ("runs", "jobs"):
@@ -1960,12 +1978,212 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
             self.hub.pr["headRefOid"] = "d" * 40
             return True, "suite passed"
         self.premerge.side_effect = push
-        # The double enforces --match-head-commit the way GitHub does.
-        with self.assertRaises(AssertionError):
-            github_bus.request_candidate_auto_merge(
-                self.config, {"tasks": {}}, {"tasks": [{**self.task(), "ci_status": "success", "ci_sha": self.sha}]},
-                FakeGitHub.REPO)
+        github_bus.request_candidate_auto_merge(
+            self.config, {"tasks": {}}, {"tasks": [{**self.task(), "ci_status": "success", "ci_sha": self.sha}]},
+            FakeGitHub.REPO)
+        self.assertEqual((self.hub.merges, self.hub.pr["state"]), (0, "OPEN"))
+
+        # Even if the head moves in the narrow window after the post-premerge
+        # GitHub read, `--match-head-commit` still rejects the merge.
+        self.hub.pr["headRefOid"] = self.sha
+        self.premerge.side_effect = None
+        seen_obs = {"count": 0}
+        real_obs = github_bus.candidate_pr_observation
+
+        def late_push(repo, number):
+            obs = real_obs(repo, number)
+            seen_obs["count"] += 1
+            if seen_obs["count"] == 2:
+                self.hub.pr["headRefOid"] = "d" * 40
+            return obs
+
+        with mock.patch.object(github_bus, "candidate_pr_observation", side_effect=late_push):
+            with self.assertRaises(AssertionError):
+                github_bus.request_candidate_auto_merge(
+                    self.config, {"tasks": {}},
+                    {"tasks": [{**self.task(), "ci_status": "success", "ci_sha": self.sha}]},
+                    FakeGitHub.REPO)
         self.assertEqual(self.hub.pr["state"], "OPEN")
+
+    def test_auto_merge_stops_if_rerun_starts_during_premerge(self):
+        self.approved_after_quick()
+        self.sync()
+        run = self.hub.runs[-1]
+        self.hub.finish(run)
+
+        def during(*_):
+            self.hub.set_jobs(run, dict.fromkeys(FULL), status="in_progress", conclusion=None, run_attempt=2)
+            return True, "ok"
+
+        self.premerge.side_effect = during
+        self.sync()
+        self.assertEqual((self.hub.merges, self.hub.pr["state"]), (0, "OPEN"))
+        self.assertTrue(self.events("candidate_auto_merge_deferred"))
+
+    def test_auto_merge_stops_if_review_reopened_during_premerge(self):
+        self.approved_after_quick()
+        self.sync()
+        self.hub.finish(self.hub.runs[-1])
+
+        def during(*_):
+            self.call("reopen", "withdraw", actor="Codex2", REVIEWED_SHA=self.sha)
+            return True, "ok"
+
+        self.premerge.side_effect = during
+        self.sync()
+        self.assertEqual((self.hub.merges, self.hub.pr["state"], self.task()["status"]), (0, "OPEN", "in_progress"))
+        self.assertTrue(self.events("candidate_auto_merge_deferred"))
+
+    def test_auto_merge_stops_if_post_premerge_github_lookup_fails(self):
+        for broken in ("pr", "runs", "jobs"):
+            with self.subTest(broken=broken):
+                t = FullCheckAfterApprovalTests()
+                t.setUp()
+                try:
+                    t.approved_after_quick()
+                    t.sync()
+                    t.hub.finish(t.hub.runs[-1])
+
+                    def during(*_, hub=t.hub, target=broken):
+                        github_bus._FINISHED_RUN_JOBS.clear()
+                        hub.broken = target
+                        return True, "ok"
+
+                    t.premerge.side_effect = during
+                    t.sync()
+                    self.assertEqual((t.hub.merges, t.hub.pr["state"]), (0, "OPEN"))
+                finally:
+                    t.doCleanups()
+
+    def test_approved_candidate_head_change_invalidates_review_and_returns_to_owner(self):
+        self.approved_after_quick()
+        self.sync()
+        self.hub.finish(self.hub.runs[-1])
+        self.premerge.return_value = (False, "hold")
+        self.sync()
+        original = self.hub.pr["headRefOid"]
+        self.hub.pr["headRefOid"] = "b" * 40
+        self.hub.quick_run()
+        task = self.sync()
+        self.assertEqual(task["status"], "in_progress")
+        self.assertNotIn("reviewed_sha", task)
+        self.assertNotIn("candidate_sha", task)
+        self.assertNotIn("full_check_status", task)
+        self.assertEqual(self.next_agent(), ("Codex", "owned_in_progress_dispatch"))
+        # Restoring the old head after invalidation must not merge.
+        self.hub.pr["headRefOid"] = original
+        self.premerge.return_value = (True, "ok")
+        self.sync()
+        self.assertEqual(self.hub.merges, 0)
+
+    def test_a_bound_run_that_disappears_is_timed_retried_and_bounded(self):
+        self.approved_after_quick()
+        self.sync()
+        self.sync()
+        bound_id = self.bus()["full_check"]["requests"][0]["run_id"]
+        self.assertEqual(bound_id, self.hub.runs[-1]["id"])
+        # Healthy long-running bound run must not be treated as disappeared.
+        self.sync(3600)
+        self.sync(86400)
+        self.assertEqual((self.hub.dispatches, len(self.events("candidate_full_check_missing"))), (1, 0))
+        # API failure must not start the disappearance timer.
+        self.hub.runs.pop()
+        self.hub.broken = "runs"
+        self.sync(31)
+        self.assertNotIn("missing_since", self.bus()["full_check"]["requests"][0])
+        self.assertEqual(self.hub.dispatches, 1)
+        # Successful lookup missing the bound run starts timing, logs, ends, and retries.
+        self.hub.broken = None
+        self.sync(31)
+        self.assertIn("missing_since", self.bus()["full_check"]["requests"][0])
+        self.assertEqual(len(self.events("candidate_full_check_missing")), 1)
+        self.assertEqual((self.hub.dispatches, len(self.events("candidate_full_check_ended"))), (1, 0))
+        self.sync(301)
+        self.assertEqual(len(self.events("candidate_full_check_ended")), 1)
+        self.assertIn("disappeared", self.bus()["full_check"]["requests"][0]["ended_reason"])
+        self.assertEqual(self.hub.dispatches, 1)
+        self.sync(61)
+        self.assertEqual(self.hub.dispatches, 2)
+        # Repeated disappearances hit max_attempts and leave integrating.
+        for _ in range(12):
+            if self.hub.runs and self.hub.runs[-1]["event"] == "workflow_dispatch":
+                self.hub.runs.pop()
+            self.sync(1801)
+        self.assertEqual(self.hub.dispatches, github_bus.FULL_CHECK_DEFAULTS["max_attempts"])
+        self.assertEqual((self.task()["status"], self.task()["ci_status"]), ("in_progress", "failure"))
+        self.assertEqual(len(self.events("candidate_full_check_exhausted")), 1)
+
+    def test_same_sha_rehandoff_preserves_pending_full_check_dedup(self):
+        self.approved_after_quick()
+        self.hub.on_dispatch = "accept but lose"
+        self.sync()
+        self.call("reopen", "withdraw", actor="Codex2", REVIEWED_SHA=self.sha)
+        self.handoff()
+        self.sync()
+        self.assertNotIn("reviewed_sha", self.task())
+        self.approve()
+        self.sync()
+        self.assertEqual(self.hub.dispatches, 1)
+        self.assertEqual(len(self.bus()["full_check"]["requests"]), 1)
+        # After the appear timeout and retry backoff, attempt 2 fires.
+        self.sync(301)
+        self.assertEqual(self.hub.dispatches, 1)
+        self.sync(61)
+        self.assertEqual(self.hub.dispatches, 2)
+
+    def test_legacy_reconcile_without_full_check_is_rejected_before_first_poll(self):
+        self.hub.quick_run()
+        self.handoff()
+        self.approve()
+        result = run_task_board_command(
+            self.config,
+            "reconcile-candidate",
+            ["CARD", "legacy"],
+            environ={
+                "AI_NAME": "Supervisor",
+                "CANDIDATE_HEAD_SHA": self.sha,
+                "CANDIDATE_CI_STATUS": "success",
+                "MERGE_SHA": "e" * 40,
+                "PR_URL": self.hub.pr["url"],
+            },
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("full check is missing", result.error)
+        task = self.task()
+        self.assertEqual(task["status"], "integrating")
+        self.assertNotIn("merge_sha", task)
+        self.assertNotEqual(task.get("ci_status"), "success")
+        # Positive control with explicit same-SHA full check succeeds.
+        self.call(
+            "reconcile-candidate", "with-full", actor="Supervisor",
+            CANDIDATE_HEAD_SHA=self.sha, CANDIDATE_CI_STATUS="success",
+            CANDIDATE_FULL_CHECK_STATUS="success", MERGE_SHA="e" * 40, PR_URL=self.hub.pr["url"],
+        )
+        self.assertEqual((self.task()["status"], self.task()["merge_sha"]), ("acceptance", "e" * 40))
+
+    def test_pr_workflow_startup_failure_without_quick_job_returns_to_owner(self):
+        self.handoff()
+        self.approve()
+        self.hub.add_run("pull_request", {}, conclusion="failure")
+        task = self.sync()
+        self.assertEqual((task["status"], task["ci_status"], task["full_check_status"]),
+                         ("in_progress", "failure", "failure"))
+        self.assertEqual(self.hub.dispatches, 0)
+
+        t = FullCheckAfterApprovalTests()
+        t.setUp()
+        try:
+            t.handoff()
+            t.approve()
+            t.hub.add_run("workflow_dispatch", dict.fromkeys(FULL, "success"))
+            t.hub.now += timedelta(minutes=1)
+            t.hub.add_run("pull_request", {}, conclusion="failure")
+            task = t.sync()
+            self.assertEqual(t.hub.merges, 0)
+            self.assertEqual((task["status"], task["ci_status"], task["full_check_status"]),
+                             ("in_progress", "failure", "failure"))
+        finally:
+            t.doCleanups()
 
     def test_a_merge_without_its_full_check_is_left_for_a_person(self):
         self.hub.quick_run()
