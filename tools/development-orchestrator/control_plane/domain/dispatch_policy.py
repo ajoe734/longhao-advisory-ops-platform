@@ -109,13 +109,16 @@ def is_failed_evidence_request(request: Any) -> bool:
     return isinstance(request, Mapping) and request.get("kind") == "failed_evidence"
 
 
+FAILED_EVIDENCE_DISPATCH_PREFIX = "failed_evidence:"
+
+
 def failed_evidence_dispatch_generation(request: Mapping[str, Any]) -> str:
     """Scope the worker generation to one assessment, leaving the handoff intact.
 
     All launch, resume and result-recovery paths carry the dispatch generation.
     A plain candidate generation must never match this narrower assignment.
     """
-    return "failed_evidence:" + json.dumps([request["candidate_generation"], request["request_id"]])
+    return FAILED_EVIDENCE_DISPATCH_PREFIX + json.dumps([request["candidate_generation"], request["request_id"]])
 
 
 def _same_repository_ci(links: Mapping[str, Any]) -> bool:

@@ -6718,8 +6718,10 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
     reason = str(event.get("reason") or "")
     if reason not in TASK_DISPATCH_REASONS:
         task = task_map.get(event.get("task_id")) or {}
-        if _legacy_task_wakeup(reason) and _legacy_wakeup_held(task, (event.get("metadata") or {}).get("task") or event.get("task")):
-            return "A blocked task or evidence review cannot dispatch via a watcher event."
+        if _legacy_task_wakeup(reason):
+            queued = (event.get("metadata") or {}).get("task") or event.get("task")
+            if _legacy_wakeup_held(task, queued):
+                return "A blocked task or evidence review cannot dispatch via a watcher event."
         return orphaned_queue_event_skip_message(event, task_map)
 
     expected_key = current_dispatch_event_key(config, event, task_map)

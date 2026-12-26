@@ -40,6 +40,7 @@ from control_plane.infra.review_source import _source_independent, task_is_dispa
 from control_plane.domain.task_records import validate_task_eligibility
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
+    FAILED_EVIDENCE_DISPATCH_PREFIX,
     development_receipt,
     dependencies_satisfied,
     failed_evidence_dispatch_generation,
@@ -3150,7 +3151,7 @@ class _StatusCommandExecutor(TaskBoardCommandExecutor):
         # the embedded handoff generation for the ordinary reviewer checks.
         key = "ORCH_DISPATCH_CANDIDATE_GENERATION"
         generation = os.environ.get(key, "")
-        if generation.startswith("failed_evidence:"):
+        if generation.startswith(FAILED_EVIDENCE_DISPATCH_PREFIX):
             if (not os.environ.get("ORCH_RUN_ID") or os.environ.get("ORCH_DISPATCH_ROLE") != "reviewer"
                     or command != "decline-acceptance-review" or len(args) != 3):
                 raise SystemExit("Evidence workers may only report findings on their assigned request")

@@ -346,6 +346,17 @@ class FailedEvidenceTransactions(FailedEvidenceBoard, unittest.TestCase):
         self.assertEqual(self.task()["ci_status"], "failure")
         self.assertEqual(self.board()["blockers"], before["blockers"])
 
+    def test_retired_request_does_not_prevent_explicit_resumption(self):
+        self.call("blocker", "Await assessment", "Codex2")
+        self.request(actor="Supervisor")
+        self.call("reconcile-candidate", actor="Supervisor", CI_RUN_URL=self.ci["CI_RUN_URL"] + "9")
+        self.assertIsNone(self.decision())
+        self.assertEqual(self.task()["ci_status"], "failure")
+        self.assertEqual(self.board()["blockers"][0]["status"], "open")
+        self.call("resume-blocked", "in_progress", "Repair now authorized", actor="Supervisor")
+        self.assertEqual(self.decision().target_agent, "Codex")
+        self.assertEqual(self.board()["blockers"][0]["status"], "resolved")
+
     def test_changed_head_revokes_review_without_releasing_the_blocker(self):
         self.call("blocker", "Await assessment", "Codex2")
         self.request(actor="Supervisor")

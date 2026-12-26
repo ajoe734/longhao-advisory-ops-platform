@@ -21,7 +21,6 @@ def _ago_iso(**delta) -> str:
     return moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-
 class FailedEvidenceDispatchBoard(FailedEvidenceBoard):
     """Exercise the real queue, admission, worktree and receipts, without launching a provider."""
 
@@ -66,8 +65,11 @@ class FailedEvidenceRecoveryTests(FailedEvidenceDispatchBoard, unittest.TestCase
         self.assertNotIn("acceptance_review_request", self.task())
         self.call("approve", "Stale approval", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
         self.call("reopen", "Stale return", actor="Codex2", REVIEWED_SHA=self.sha, reject=True, **old)
+        self.assertFalse(supervisor.apply_worker_reported_block(
+            self.config, self.state["workers"]["r1"], {"blocker": "Stale blocker"}))
         self.assertTrue(supervisor.poll_workers(self.config, self.state, provider_report={}))
         fresh = self.dispatch_env("r2", evidence=False)
+        self.assertEqual(fresh["ORCH_DISPATCH_CANDIDATE_GENERATION"], self.task()["candidate_generation"])
         self.call("approve", "Fresh approval", actor="Codex2", REVIEWED_SHA=self.sha, **fresh)
         self.assertEqual(self.task()["status"], "integrating")
         self.assertEqual(self.task()["reviewed_sha"], self.sha)
