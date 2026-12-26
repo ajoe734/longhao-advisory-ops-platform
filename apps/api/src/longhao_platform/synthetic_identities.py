@@ -35,6 +35,7 @@ class SyntheticPersona:
     actor_type: str = "human"
     actor_id: UUID | None = None
     subject: str | None = None
+    catalog_impact: bool = False
 
     @property
     def id(self) -> UUID:
@@ -45,6 +46,13 @@ class SyntheticPersona:
         return f"{_MARKER_PREFIX}{self.key}"
 
     def principal(self) -> Principal:
+        if self.catalog_impact:
+            from modules.catalog.identity import CatalogPrincipal, IMPACT_SCOPE
+
+            return CatalogPrincipal(
+                self.id, SYNTHETIC_TENANT_ID, self.subject or f"{self.key}@synthetic.invalid",
+                self.roles, actor_type=self.actor_type, scopes=frozenset({IMPACT_SCOPE}),
+            )
         return Principal(
             self.id,
             SYNTHETIC_TENANT_ID,
@@ -73,8 +81,9 @@ def _p(
     actor_type: str = "human",
     actor_id: UUID | None = None,
     subject: str | None = None,
+    catalog_impact: bool = False,
 ) -> SyntheticPersona:
-    return SyntheticPersona(key, label, group, frozenset(roles), actor_type, actor_id, subject)
+    return SyntheticPersona(key, label, group, frozenset(roles), actor_type, actor_id, subject, catalog_impact)
 
 
 PERSONAS: tuple[SyntheticPersona, ...] = (
@@ -100,10 +109,10 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("analyst-2", "分析師乙", "研究與交付", "analyst"),
     _p("analyst-reviewer", "研究覆核員", "研究與交付", "analyst_reviewer"),
     _p("analyst-signer", "簽章分析師", "研究與交付", "analyst", "analyst_signer"),
-    _p("research-supervisor", "研究主管", "研究與交付", "research_supervisor"),
-    _p("product-operator", "產品營運", "研究與交付", "product_operator"),
-    _p("compliance-reviewer", "法遵審查員", "研究與交付", "compliance_reviewer"),
-    _p("compliance-supervisor", "法遵主管", "研究與交付", "compliance_supervisor"),
+    _p("research-supervisor", "研究主管", "研究與交付", "research_supervisor", catalog_impact=True),
+    _p("product-operator", "產品營運", "研究與交付", "product_operator", catalog_impact=True),
+    _p("compliance-reviewer", "法遵審查員", "研究與交付", "compliance_reviewer", catalog_impact=True),
+    _p("compliance-supervisor", "法遵主管", "研究與交付", "compliance_supervisor", catalog_impact=True),
     _p("delivery-operator", "交付作業員", "研究與交付", "delivery_operator"),
     _p("delivery-supervisor", "交付主管", "研究與交付", "delivery_supervisor"),
     _p("member-portfolio-advisor", "親帶會員顧問甲", "研究與交付", "member_portfolio_advisor"),

@@ -89,7 +89,10 @@ def test_http_rechecks_known_then_expired_and_distinguishes_empty(catalog, http)
     assert service.repository.snapshot() == before
 
 
-def test_composed_resolver_does_not_grant_scope_to_staff(client):
+def test_composed_issuer_without_scope_rejects_header(client, monkeypatch):
+    issuer = client.app.state.runtime.base_authenticator
+    marker = "Bearer synthetic-research-supervisor"
+    monkeypatch.setitem(issuer._principals, marker, replace(issuer._principals[marker], scopes=frozenset()))
     result = signed_ingest(client, catalog_snapshot(str(uuid4()), source_version=1), "impact-source")
     assert result.status_code == 202
     record = result.json()

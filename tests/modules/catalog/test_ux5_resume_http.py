@@ -500,8 +500,10 @@ def test_compliance_reviewer_resumes_with_the_digest_they_read_themselves(http, 
     assert response.json()["reviews"][-1]["role"] == "compliance_reviewer"
 
 
-def test_composed_application_does_not_grant_the_scope_yet(client):
-    """The host resolver supplies no scope, so request headers cannot open either route."""
+def test_composed_revoked_grant_cannot_be_replaced_by_a_header(client, monkeypatch):
+    issuer = client.app.state.runtime.base_authenticator
+    marker = "Bearer synthetic-compliance-supervisor"
+    monkeypatch.setitem(issuer._principals, marker, replace(issuer._principals[marker], scopes=frozenset()))
     result = signed_ingest(client, catalog_snapshot(str(uuid4()), source_version=1), "resume-source")
     assert result.status_code == 202
     record = result.json()

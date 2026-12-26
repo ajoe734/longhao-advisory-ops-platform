@@ -1,21 +1,22 @@
 """UX5-CATALOG acceptance through the catalogue's own HTTP routes (UC-02-A, UC-02-B, UC-02-C).
 
-``adapter`` mounts the production router and service with an injected identity resolver and
-synthetic service links, because the composed M05 host supplies neither
-``catalog:service_impact:read`` nor service links yet (UX5-DECISION owns that wiring).
-``client`` is the composed application. It proves that the missing scope is refused there.
-Who receives the scope in production is still to be decided (TBD).
+The composed client exercises signed M05 ingress, People, the catalogue and local providers.
+The isolated adapter also covers missing grants and audience changes without a platform.
+Production grant policy and live provider contracts are still TBD.
 
 The S02.1 and S02.2 screens are covered by ``apps/admin/tests/catalog-subflows.test.mjs``.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
 
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
+from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import Request
 from modules.catalog import CatalogRepository, PortfolioCatalogService
 from modules.catalog.synthetic import SyntheticCatalogSync
 from modules.catalog.service_impact import ServiceLink, ServiceLinkSnapshot
@@ -288,10 +289,63 @@ def test_material_approval_without_the_scope_changes_nothing(adapter):
     assert adapter.events("portfolio.catalog_reassessment_required") == []
 
 
-def test_composed_host_still_refuses_the_unassigned_scope(client):
-    """The composed resolver grants nobody the scope. Remove this once UX5-DECISION wires it."""
-    record = signed_ingest(client, catalog_snapshot(str(uuid4()), source_version=1), uuid4().hex).json()
+class Assembled(Adapter):
+    """Use the same scenarios through the signed host with its actual issuer and providers."""
+
+    def call(self, who, method, path, *, version=None, key=None, **options):
+        if who == "pantheon":
+            return signed_ingest(self.http, options["json"], uuid4().hex)
+        headers = {"Authorization": PERSONAS_BY_KEY[who].authorization}
+        if method == "POST":
+            headers["Idempotency-Key"] = key or uuid4().hex
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        return self.http.request(method, path, headers=headers, **options)
+
+
+@pytest.fixture
+def assembled(client):
+    world = existing_world(client.app.state.runtime)
+    services = world.modules["M05"].services
+    links = services["catalog_service_links"]
+    links.replace(MODEL, [
+        ServiceLink(TENANT, MODEL, kind, UUID(ref), 1) for kind, ref in (
+            ("active_service", SERVICE), ("pending_signature", APPLICATION),
+            ("pending_delivery", DELIVERY), ("contract_terminated", ENDED),
+        )
+    ])
+    links.replace(OTHER_MODEL, [ServiceLink(TENANT, OTHER_MODEL, "active_service", UUID(OTHER_SERVICE), 1)])
+    return Assembled(client, links, services["catalog"].repository, None, services["catalog_sync"])
+
+
+def test_composed_scopes_and_people_revocation(assembled, monkeypatch):
+    from longhao_platform.synthetic_seed import Seeder
+    from qa.test_ux_v4_people import approved
+
+    runtime = assembled.http.app.state.runtime
+    paused = pause(assembled, assembled.advance(assembled.receive()))
     for who in STAFF:
-        refused = client.get(f"{BASE}/{record['id']}/service-impact", params={
-            "expected_version": record["version"], **binding(record)}, headers={"Authorization": f"Bearer synthetic-{who}"})
-        assert (refused.status_code, refused.json()["code"]) == (403, "forbidden")
+        assert assembled.impact(paused, who)["active_services"]["items"] == [{"id": SERVICE, "version": 1}]
+        ready = assembled.bound(paused, "resume-readiness", who)
+        assert ready.status_code == 200 and ready.json()["restriction_retained"] is True
+    issuer = runtime.base_authenticator
+    marker = PERSONAS_BY_KEY["product-operator"].authorization
+    principal = issuer._principals[marker]
+    for denied in (replace(principal, scopes=frozenset()), replace(principal, tenant_id=uuid4()),
+                   replace(principal, scopes=SCOPE), replace(principal, enabled=False)):
+        monkeypatch.setitem(issuer._principals, marker, denied)
+        for name in ("service-impact", "resume-readiness"):
+            refused = assembled.bound(paused, name, "product-operator")
+            assert refused.status_code == 403 and SERVICE not in refused.text
+    monkeypatch.setitem(issuer._principals, marker, principal)
+    request = Request("GET", BASE, {"authorization": marker})
+    assert runtime.authenticator.authenticate(request).scopes == frozenset({SCOPE})
+    seed = Seeder(assembled.http, existing_world(runtime))
+    approved(seed, "transfer", {"roles": ["sales"]}, subject="product-operator")
+    assert not runtime.authenticator.authenticate(request).scopes
+    assert assembled.bound(paused, "service-impact", "product-operator").status_code == 403
+    assert assembled.bound(paused, "resume-readiness", "product-operator").status_code == 403
+
+
+def test_composed_resume(assembled):
+    test_uc02_c_resume_needs_research_and_restores_only_valid_services(assembled)

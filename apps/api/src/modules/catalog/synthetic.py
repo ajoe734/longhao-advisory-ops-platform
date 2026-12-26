@@ -36,3 +36,46 @@ class SyntheticCatalogSync:
             return None
         result, recorded_at = receipt
         return CatalogSyncReceipt(request, result, f"synthetic://catalog-receipt/{request.sync_key}", recorded_at)
+
+
+class SyntheticServiceLinks:
+    """Authoritative synthetic link snapshots per model, updated by the fixture provider."""
+
+    is_fake = True
+
+    def __init__(self, tenant_id, people, *, clock=utc_now):
+        self.tenant_id = tenant_id
+        self.people = people
+        self.clock = clock
+        self._lock = RLock()
+        self._rows = {}
+
+    def replace(self, portfolio_ref, links):
+        """One complete provider revision. Missing and confirmed empty are distinct."""
+        with self._lock:
+            previous = self._rows.get(portfolio_ref)
+            revision = previous[0] + 1 if previous else 1
+            self._rows[portfolio_ref] = (revision, self.clock(), tuple(links))
+
+    def read(self, request):
+        from datetime import timedelta
+
+        from .identity import IMPACT_SCOPE, STAFF_ROLES
+        from .service_impact import ServiceLinkSnapshot
+
+        actor = request.context
+        identity = self.people.identities.get((actor.tenant_id, actor.actor_id))
+        if (actor.tenant_id != self.tenant_id or actor.principal_type != "staff" or actor.purpose != "operations"
+                or not isinstance(actor.scopes, frozenset) or IMPACT_SCOPE not in actor.scopes
+                or actor.roles.isdisjoint(STAFF_ROLES) or identity is None or not request.portfolio_ref):
+            raise ForbiddenError("service links outside caller scope")
+        current = self.people.access_principal(identity.principal)
+        if (not current.enabled or current.roles != actor.roles
+                or IMPACT_SCOPE not in getattr(current, "scopes", frozenset())):
+            raise ForbiddenError("service links grant revoked")
+        with self._lock:
+            snapshot = self._rows.get(request.portfolio_ref)
+        if snapshot is None:
+            return None
+        revision, observed_at, links = snapshot
+        return ServiceLinkSnapshot(request, revision, observed_at, observed_at + timedelta(hours=1), True, links)

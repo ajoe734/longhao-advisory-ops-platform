@@ -58,13 +58,13 @@ from .listing import (
     staff_facts,
     sync_receipt,
 )
+from .identity import IMPACT_SCOPE, STAFF_ROLES as _STAFF_READ_ROLES
 from .repository import CatalogRepository, CatalogStore
 from .resume_readiness import evaluate_resume_command, project_resume_readiness
 from .revisions import MATERIAL, ROUTINE, missing_evidence
 from .service_impact import ServiceImpactRequest, ServiceLinkPort, ServiceLinkSnapshot, project_service_impact
 
 
-_STAFF_READ_ROLES = frozenset({"product_operator", "research_supervisor", "compliance_reviewer", "compliance_supervisor"})
 _ROLE_FOR_ACTION = {
     "product_verified": "product_operator",
     "research_verified": "research_supervisor",
@@ -1261,7 +1261,7 @@ class PortfolioCatalogService:
         self._require_staff(context, operation)
         # Local port precondition only. Existing catalog roles alone cannot grant
         # access to service records, and a string is not a set of exact grants.
-        if not isinstance(context.scopes, frozenset) or "catalog:service_impact:read" not in context.scopes:
+        if not isinstance(context.scopes, frozenset) or IMPACT_SCOPE not in context.scopes:
             self._deny(context, operation)
 
     def _require_resume(self, context: ActorContext, operation: str) -> None:
@@ -1269,7 +1269,7 @@ class PortfolioCatalogService:
             context.principal_type != "staff"
             or context.roles.isdisjoint(_RESUME_ROLES)
             or not isinstance(context.scopes, frozenset)
-            or "catalog:service_impact:read" not in context.scopes
+            or IMPACT_SCOPE not in context.scopes
         ):
             self._deny(context, operation)
 
