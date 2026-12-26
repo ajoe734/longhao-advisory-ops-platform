@@ -228,28 +228,55 @@ def project_kyc_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     ))
 
 
+def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[dict[str, Any], set[str]]:
+    """The latest assessment that decides each service this application sells, and the services never assessed.
+
+    An assessment of other services decides nothing here. Nor does a combined denial that the rule ties to
+    other services, though it did assess these. A denial it cannot tie to a service covers every service it
+    assessed.
+    """
+    sold = {row["service_code"].strip().lower() for row in application.service_selections}
+    assessments = _read(world, "M03", lambda state: sorted(
+        (row for (tenant, _), row in state.assessments.items()
+         if tenant == world.tenant_id and row.application_id == application.id),
+        key=lambda row: row.version,
+    ))
+    decided, unassessed = {}, set(sold)
+    for row in assessments:
+        covered = row.service_codes if row.denied_services is None else row.denied_services
+        decided.update(dict.fromkeys(sold & {code.strip().lower() for code in covered}, row))
+        unassessed -= {code.strip().lower() for code in row.service_codes}
+    return decided, unassessed
+
+
 def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """M02 holds one state per application, so a denial stands until that same service is assessed again.
+
+    A combined denial of other services never lifts it, even if the rule found this service suitable. Without a
+    denial, a service nobody has assessed leaves the application ``pending``, never ``not_suitable``. An
+    assessment that decides none of the services sold here changes nothing, even if theirs are due again.
+    """
     payload = envelope["payload"]
     gates = world.service("M02", "gates")
     if gates is None:
         return
     from modules.contracts_entitlements.ports import SuitabilityStatus
 
-    # An assessment of other services decides nothing about the services this application sells. Nor does a
-    # combined denial that the rule ties to other services. A denial it cannot tie to a service stops them all.
-    assessment = _read(world, "M03", lambda state: state.assessments.get((world.tenant_id, payload["assessment_id"])))
+    assessment_id, state = payload["assessment_id"], payload["state"]
     application = _m01_application(world, payload["application_id"])
-    if assessment is not None and application is not None:
-        assessed = {code.strip().lower() for code in assessment.service_codes}
-        sold = {row["service_code"].strip().lower() for row in application.service_selections}
-        if payload["state"] == "not_suitable" and assessment.denied_services is not None:
-            assessed = {code.strip().lower() for code in assessment.denied_services}
-        if sold and assessed.isdisjoint(sold):
+    if application is not None and application.service_selections:
+        decided, unassessed = _suitability_by_service(world, application)
+        if all(row.id != assessment_id for row in decided.values()):
             return
+        denials = [row for row in decided.values() if row.status == "not_suitable"]
+        if denials:
+            assessment_id, state = max(denials, key=lambda row: row.version).id, "not_suitable"
+        elif unassessed:
+            state = "pending"
     gates.set_suitability(world.tenant_id, payload["application_id"], SuitabilityStatus(
-        assessment_id=payload["assessment_id"],
-        state=payload["state"],
-        version=_version_of(world, "M03", "assessments", payload["assessment_id"]),
+        assessment_id=assessment_id,
+        state=state,
+        version=_version_of(world, "M03", "assessments", assessment_id),
     ))
 
 
