@@ -18,10 +18,32 @@ export type Revision = {
     disposition: Disposition | null; note: string | null; checklist_result_asset_id: string;
   }>;
 };
+export type IssueSide = "analyst" | ReviewType;
+export type IssueCategory = "source" | "assumption" | "figure" | "risk" | "conclusion" | "other";
+export type IssueOwner = "analyst" | "research_ops";
+export type Issue = {
+  id: string; raised_as: IssueSide; category: IssueCategory; description: string; responsible_role: IssueOwner;
+  version_id: string | null; version_number: number | null; state: "open" | "answered" | "resolved";
+  rounds: Array<{ kind: "raised" | "answered" | "returned" | "resolved"; text: string; version_number: number | null; actor_id: string; at: string }>;
+};
+export type IssueInput = { category: IssueCategory; description: string; responsible_role: IssueOwner; issue_id?: string };
+export type Topic = "figure" | "direction" | "source" | "risk" | "conclusion";
+export type Comparison = {
+  before_sha256: string; after_sha256: string; change_count: number; truncated: boolean;
+  signal?: { before: string | null; after: string; changed: boolean; topics: Topic[] } | null;
+  lines: Array<{ before_line: number | null; after_line: number | null; before: string | null; after: string | null;
+    changed_numbers: boolean; classification: "text" | "table"; topics?: Topic[] }>;
+};
+export type Stage = "original_available" | "source_insufficient" | "review_required" | "scope_required" | "ready_to_confirm"
+  | "ready_to_sign" | "signature_pending" | "signed" | "source_changed" | "takeover_required" | "eligibility_blocked" | "closed";
+export type CaseAction = "return_to_source" | "respond_issues" | "resolve_issues" | "confirm_takeover" | "continue_on_source"
+  | "not_adopt" | "reassign";
 export type Adoption = {
   source_digest: string; title: string; instrument: Instrument; signal_text: string; risks: string; audience: string;
   source_confirmed: boolean; recommendation_confirmed: boolean; risks_confirmed: boolean; audience_confirmed: boolean;
+  resolved_issue_ids?: string[];
 };
+export type AttachmentRole = "internal_source" | "common_research" | "member_private";
 export type Workspace = {
   adoption_blocker?: string;
   adoption?: {
@@ -33,18 +55,33 @@ export type Workspace = {
   decision: {
     id: string; event_id: string; event_sha256: string; portfolio_kind: "model" | "member"; portfolio_ref: string;
     instrument: Pick<Instrument, "market" | "instrument_code">; data_at: string; decided_at: string;
-    linked_report_version_id: string | null;
+    decision_type?: string | null; rationale?: string | null; linked_report_version_id: string | null;
   } | null;
   source_needs_attention: boolean;
   report: { id: string; title: string; current_version_id: string | null } | null;
   versions: Revision[]; preview: string | null; selected_version_id: string | null;
   comparison_base_asset_id: string | null;
-  comparison: {
-    before_sha256: string; after_sha256: string; change_count: number; truncated: boolean;
-    lines: Array<{ before_line: number | null; after_line: number | null; before: string | null; after: string | null;
-      changed_numbers: boolean; classification: "text" | "table" }>;
-  } | null;
+  comparison: Comparison | null;
   allowed_upload: boolean; allowed_reviews: ReviewType[]; allowed_publication_scope: boolean;
+  stage?: Stage; case_version?: number; allowed_actions?: CaseAction[]; due_at?: string | null;
+  open_issues?: Issue[]; resolved_issues?: Issue[];
+  download_scope?: Array<{ role: AttachmentRole; name: string; asset_id: string | null; downloadable: boolean; reason: string | null }>;
+  source_changes?: {
+    kind: "candidate" | "decision"; fields: Array<{ field: string; before: string | null; after: string | null }>;
+    comparison: Comparison | null; continue_case_id: string | null; ready: boolean;
+  } | null;
+  continued_from?: { review_case_id: string; candidate_id: string } | null;
+  takeover?: { required: boolean; previous_author_id: string | null; confirmed_at: string | null };
+  eligibility?: {
+    checked: boolean; own_denial: string | null; assignee_state: "unassigned" | "blocked" | "clear";
+    awaiting_qualified_analyst: boolean; available_analysts: Array<{ actor_id: string; label: string }>;
+  };
+  review_requirement?: { types: ReviewType[]; missing: ReviewType[]; policy_version: string; policy_status: string } | null;
+  signing?: { report_version_id: string; state: string; can_freeze: boolean; blocker: { code: string; detail: string } | null } | null;
+  closure?: {
+    status: "not_adopted" | "source_ended"; reason: string | null; actor_id: string; effective_at: string;
+    stopped_version_ids: string[]; decision_case_id: string | null; decision_state: "stopped" | "awaiting_supervisor" | null;
+  } | null;
 };
 export type Upload = {
   filename: string; content: string; change_summary: string; signal_text: string;
@@ -53,12 +90,19 @@ export type Upload = {
 export type Review = {
   review_type: ReviewType; disposition: Disposition; note: string;
   checklist: { source_confirmed: boolean; figures_confirmed: boolean; risks_confirmed: boolean };
+  issues?: IssueInput[]; resolved_issue_ids?: string[];
 };
+/** Commands that move the case without a new report version. */
+export type StepBody =
+  | { issues: IssueInput[] } | { responses: Array<{ issue_id: string; response: string }> }
+  | { issue_ids: string[]; note: string } | { report_version_id: string; note: string } | { reason: string };
+export type StepName = "return-to-source" | "issue-responses" | "issue-resolutions" | "takeover-confirmation" | "not-adopt";
 export type PublicationScope = {
   action: "entry" | "update" | "exit" | "hold" | "correction";
   rationale: string; signal_text: string; template_version: string;
   audience_policy: { policy_id: string; policy_version: string; service_codes: string[]; restriction_policy_version: string };
   valid_from: string; valid_until: string; supersedes_recommendation_version_id?: string;
+  common_reading?: { source_distribution_ref: string };
 };
 export type Snapshot = { value: Workspace; etag: string };
 
@@ -66,6 +110,23 @@ export class ResearchProblem extends Error {
   constructor(public readonly status: number, detail: string, public readonly correlationId?: string,
     public readonly code?: string) { super(detail); }
 }
+
+/** The latest approval of each review discipline. A freeze names exactly those. */
+function approvals(version: Revision): string[] {
+  const last = new Map(version.reviews.map((row) => [row.review_type, row]));
+  return [...last.values()].filter((row) => row.decision === "approve").map((row) => row.id);
+}
+
+// M06 and M07 answer these in English. The rest already names the next step.
+const problemTexts: Record<string, string> = {
+  RESEARCH_INSTRUMENT_CONFLICT: "此人與本標的有未解除的利益衝突，請選擇其他分析師。",
+  RESEARCH_DUTY_INACTIVE: "此人目前沒有有效的分析師職務，請選擇其他分析師。",
+  stale_version: "版本已更新，請重新載入並核對後再送出。",
+  report_version_not_ready: "內容狀態已變更，請重新載入。",
+  missing_review: "必要覆核不足或已失效，請重新載入核對。",
+  source_candidate_superseded: "來源已有新版，請先比較變動。",
+  replacement_not_ready: "新版來源尚未完成驗證，請稍後再試。",
+};
 
 export class ResearchApi {
   private readonly path: string;
@@ -102,11 +163,39 @@ export class ResearchApi {
     return this.command(`/research-versions/${encodeURIComponent(id)}/publication-scope`, body, etag, key);
   }
 
-  private async command(path: string, body: Adoption | Upload | Review | PublicationScope, etag: string, key: string) {
-    return this.snapshot(await this.fetcher(this.path + path, {
+  step(name: StepName, body: StepBody, etag: string, key: string) {
+    return this.command(`/${name}`, body, etag, key);
+  }
+
+  async continueOnSource(etag: string, key: string): Promise<{ review_case_id: string }> {
+    const response = await this.post(`${this.path}/source-continuation`, {}, etag, key);
+    await this.check(response);
+    return await response.json() as { review_case_id: string };
+  }
+
+  /** Fix the exact content for signing. M07 refuses it when the reviews, issues or people no longer allow it. */
+  async freeze(version: Revision, key: string): Promise<void> {
+    await this.check(await this.post(`/api/v1/report-versions/${encodeURIComponent(version.id)}/freeze`, {
+      report_content_sha256: version.report_content_sha256, bundle_manifest_sha256: version.bundle_manifest_sha256,
+      required_review_ids: approvals(version), canonicalization: "RFC8785",
+    }, `"${version.version}"`, key));
+  }
+
+  /** Reassign the case exactly as the supervisor saw it. */
+  async reassign(caseVersion: number, to: string, key: string): Promise<void> {
+    await this.check(await this.post(`${this.path}/assignment`, { assignee_id: to, reason_code: "qualification_reassignment" },
+      `"${caseVersion}"`, key));
+  }
+
+  private async command(path: string, body: Adoption | Upload | Review | PublicationScope | StepBody, etag: string, key: string) {
+    return this.snapshot(await this.post(this.path + path, body, etag, key));
+  }
+
+  private post(path: string, body: object, etag: string, key: string) {
+    return this.fetcher(path, {
       method: "POST", headers: { "Content-Type": "application/json", "If-Match": etag, "Idempotency-Key": key },
       body: JSON.stringify(body),
-    }));
+    });
   }
 
   private async snapshot(response: Response): Promise<Snapshot> {
@@ -119,7 +208,7 @@ export class ResearchApi {
     const problem = await response.json().catch(() => null) as {
       detail?: string; correlation_id?: string; code?: string;
     } | null;
-    throw new ResearchProblem(response.status, problem?.detail ?? "暫時無法取得研究資料。",
+    throw new ResearchProblem(response.status, problemTexts[problem?.code ?? ""] ?? problem?.detail ?? "暫時無法取得研究資料。",
       problem?.correlation_id, problem?.code);
   }
 }

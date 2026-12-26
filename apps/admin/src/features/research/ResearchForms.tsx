@@ -1,57 +1,18 @@
-import { useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import type { FormEvent } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
-import { ResearchApi, ResearchProblem } from "./api";
-import type { Adoption, Disposition, PublicationScope, Review, ReviewType, Revision, Snapshot, Upload, Workspace } from "./api";
-import { dispositionLabels, errorText, reviewLabels, time } from "./view";
+import type { ResearchApi } from "./api";
+import type { Adoption, Disposition, Issue, IssueInput, PublicationScope, Review, ReviewType, Revision, Snapshot, Upload, Workspace } from "./api";
+import { useCommand } from "./command";
+import { IssueFields, newIssue } from "./ResearchPanels";
+import { dispositionLabels, errorText, issueStates, reviewLabels, time } from "./view";
 
 const reviewChecklist: Record<keyof Review["checklist"], string> = {
   source_confirmed: "核對來源、決策與適用範圍",
   figures_confirmed: "核對表格、關鍵數字與結論",
   risks_confirmed: "核對風險揭露及證據依據",
 };
-
-type Attempt = { run: () => Promise<unknown>; success: string };
-
-function useCommand<T>(submit: (body: T, key: string) => Promise<unknown>, onChanged: (text: string) => void,
-  onRejected?: (problem: ResearchProblem) => void) {
-  const sending = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<ResearchProblem | null>(null);
-  const [pending, setPending] = useState<Attempt | null>(null);
-  async function execute(attempt: Attempt) {
-    if (sending.current) return;
-    sending.current = true;
-    setBusy(true);
-    setProblem(null);
-    try {
-      await attempt.run();
-      setPending(null);
-      onChanged(attempt.success);
-    } catch (failure) {
-      setProblem(failure instanceof ResearchProblem ? failure : null);
-      if (!(failure instanceof ResearchProblem) || failure.status === 408 || failure.status >= 500) {
-        setPending(attempt);
-      } else {
-        setPending(null);
-        if (onRejected) onRejected(failure);
-        else if (failure.status === 412) onChanged("版次已更新，請重新核對後送出。");
-      }
-    } finally {
-      sending.current = false;
-      setBusy(false);
-    }
-  }
-  function send(body: T, key: string, success: string) {
-    // Capture this render's API, target and If-Match along with the exact payload and key.
-    if (!pending) return execute({ run: () => submit(body, key), success });
-  }
-  const error = pending ? ["結果未知，請以原操作確認結果。", problem?.correlationId].filter(Boolean).join(" · ")
-    : problem ? errorText(problem) : "";
-  return { busy, problem, clear: () => setProblem(null), send, error,
-    retry: pending ? () => void execute(pending) : null };
-}
 
 function signalOf(version?: Revision) {
   return version?.channel_texts.find((row) => row.channel === "legendflow")?.body ?? "";
@@ -83,17 +44,20 @@ function ReportFields({ decision, adopting = false }: { decision: Workspace["dec
   </div>;
 }
 
-export function AdoptSourceForm({ api, source, decision, etag, onChanged, onLock }: {
-  api: ResearchApi; source: NonNullable<Workspace["adoption"]>; decision: Workspace["decision"];
+export function AdoptSourceForm({ api, source, decision, issues = [], etag, onChanged, onLock }: {
+  api: ResearchApi; source: NonNullable<Workspace["adoption"]>; decision: Workspace["decision"]; issues?: Issue[];
   etag: string; onChanged: (text: string) => void; onLock: (locked: boolean) => void;
 }) {
+  // Only answered issues can be closed. An unanswered one keeps the source from being adopted.
+  const own = issues.filter((row) => row.raised_as === "analyst");
+  const unanswered = own.some((row) => row.state === "open");
   const command = useCommand((body: Adoption, key: string) => api.adopt(body, etag, key), onChanged, (error) => {
     onLock(false);
     if ([401, 403, 404, 409, 412].includes(error.status)) onChanged(errorText(error));
   });
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (command.busy || command.retry) return;
+    if (command.busy || command.retry || unanswered) return;
     const data = new FormData(event.currentTarget);
     onLock(true);
     void command.send({
@@ -102,10 +66,12 @@ export function AdoptSourceForm({ api, source, decision, etag, onChanged, onLock
       risks: String(data.get("risks") ?? "").trim(), audience: String(data.get("audience") ?? "").trim(),
       source_confirmed: data.has("source_confirmed"), recommendation_confirmed: data.has("recommendation_confirmed"),
       risks_confirmed: data.has("risks_confirmed"), audience_confirmed: data.has("audience_confirmed"),
+      ...(own.length ? { resolved_issue_ids: own.map((row) => row.id) } : {}),
     }, idempotencyKey("research-adopt"), "已採用原稿建立首版，請交由另一位人員覆核。");
   }
   return <section className="panel">
     <h3>直接採用原稿</h3>
+    <p>原稿未修改也可直接確認，不需要下載或重新上傳。</p>
     <p>{source.artifact.external_id} · v{source.artifact.version} · 資料可用於 {time(source.available_at)}
       {" · "}原稿建立於 {time(source.created_at)} · 授權 {source.license}</p>
     <details><summary>來源附件（{source.attachments.length}）</summary>
@@ -131,7 +97,9 @@ export function AdoptSourceForm({ api, source, decision, etag, onChanged, onLock
         <label><input type="checkbox" name="recommendation_confirmed" required />原稿支持本次建議</label>
         <label><input type="checkbox" name="risks_confirmed" required />我已核對風險揭露</label>
         <label><input type="checkbox" name="audience_confirmed" required />我已確認受眾範圍</label>
-        <button type="submit">採用此來源版本</button>
+        {own.map((row) => <label key={row.id}><input type="checkbox" required disabled={row.state === "open"} />
+          退修問題已解決：{row.description}{row.state === "open" && "（尚未回覆）"}</label>)}
+        <button type="submit" className="research-primary" disabled={unanswered}>採用此來源版本</button>
       </fieldset>
     </form>
     {command.error && <p role="alert">{command.error}</p>}
@@ -247,33 +215,60 @@ export function UploadForm({ api, workspace, etag, onChanged, comparison, discar
   </section>;
 }
 
-export function ReviewForm({ api, version, types, onChanged }: {
-  api: ResearchApi; version: Revision; types: ReviewType[]; onChanged: (text: string) => void;
+export type ReviewDraft = { target: string; label: string; disposition: Disposition | ""; note: string; issues: IssueInput[] };
+
+export function ReviewForm({ api, version, types, issues = [], draft, onDraft, onChanged }: {
+  api: ResearchApi; version: Revision; types: ReviewType[]; issues?: Issue[]; onChanged: (text: string) => void;
+  draft?: ReviewDraft | null; onDraft?: (draft: ReviewDraft | null) => void;
 }) {
-  const command = useCommand((body: Review, key: string) => api.review(version.id, body, version.version, key), onChanged);
-  const [disposition, setDisposition] = useState<Disposition | "">("");
+  // Someone else may review or replace the version meanwhile. The opinion stays, the decision is made again.
+  const target = `${version.id}:${version.version}`, label = `v${version.version_number}（覆核版次 ${version.version}）`;
+  const [stale, setStale] = useState(!!draft && draft.target !== target);
+  const [kind, setKind] = useState<ReviewType>(types[0]!);
+  const [disposition, setDisposition] = useState<Disposition | "">(stale ? "" : draft?.disposition ?? "");
+  const [note, setNote] = useState(draft?.note ?? "");
+  const [rows, setRows] = useState<IssueInput[]>(draft?.issues ?? [newIssue()]);
+  const [solved, setSolved] = useState<string[]>([]);
+  const own = issues.filter((row) => row.raised_as === kind);
+  const known = rows.map((row) => !row.issue_id || own.some((item) => item.id === row.issue_id) ? row : newIssue());
+  const command = useCommand((body: Review, key: string) => api.review(version.id, body, version.version, key), (text) => {
+    onDraft?.(null);
+    onChanged(text);
+  }, (problem) => {
+    onDraft?.({ target, label, disposition, note, issues: rows });
+    if (problem.status === 412 || problem.code === "RESEARCH_REVIEW_UNAVAILABLE" || problem.code === "RESEARCH_ISSUE_UNAVAILABLE") {
+      onChanged("版次已更新。您的意見已保留，請閱讀差異後重新判斷。");
+    }
+  });
+  const returning = disposition === "request_evidence" || disposition === "return";
+  const unsolved = disposition === "approve" && own.some((row) => row.state !== "answered" || !solved.includes(row.id));
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!disposition || command.busy || command.retry) return;
+    if (!disposition || unsolved || command.busy || command.retry) return;
     const data = new FormData(event.currentTarget);
+    const asked = known.map((row) => ({ ...row, description: row.description.trim() })).filter((row) => row.description);
     const body: Review = {
-      review_type: String(data.get("review_type")) as ReviewType, disposition,
-      note: String(data.get("note") ?? "").trim(),
+      review_type: kind, disposition, note: note.trim(),
       checklist: {
         source_confirmed: data.has("source_confirmed"),
         figures_confirmed: data.has("figures_confirmed"),
         risks_confirmed: data.has("risks_confirmed"),
       },
+      ...(disposition === "approve" && own.length ? { resolved_issue_ids: own.map((row) => row.id) } : {}),
+      ...(returning ? { issues: asked.length ? asked : [{ ...known[0]!, description: note.trim() }] } : {}),
     };
     void command.send(body, idempotencyKey("research-review"), `已記錄 v${version.version_number} 的${dispositionLabels[disposition]}。`);
   }
   return <section className="panel">
     <h3>覆核確切版本</h3>
+    {stale && <StatePanel kind="changed" viewed={draft!.label} current={label}
+      differences={<p>請核對上方目前版本、比較結果與他人的覆核。原先填寫的意見與問題已帶回，覆核結果須重新選擇。</p>}
+      reapplyValid={() => setStale(false)} />}
     <form onSubmit={onSubmit}>
-      <fieldset className="research-form" disabled={command.busy || !!command.retry}>
+      <fieldset className="research-form" disabled={command.busy || !!command.retry || stale}>
         <legend>v{version.version_number} · {version.report_content_sha256}</legend>
-        <label>覆核職務<select name="review_type">
-          {types.map((kind) => <option key={kind} value={kind}>{reviewLabels[kind]}</option>)}
+        <label>覆核職務<select name="review_type" value={kind} onChange={(event) => { setKind(event.target.value as ReviewType); setSolved([]); }}>
+          {types.map((type) => <option key={type} value={type}>{reviewLabels[type]}</option>)}
         </select></label>
         <label>覆核結果<select required value={disposition} onChange={(event) => setDisposition(event.target.value as Disposition | "")}>
           <option value="">選擇結果</option>
@@ -282,8 +277,18 @@ export function ReviewForm({ api, version, types, onChanged }: {
         {Object.entries(reviewChecklist).map(([key, label]) =>
           <label className="research-check" key={key}><input name={key} type="checkbox" required={disposition === "approve"} />{label}</label>,
         )}
-        <label>覆核原因<textarea name="note" required maxLength={200} rows={3} /></label>
-        <button type="submit" disabled={!disposition}>送出覆核</button>
+        {disposition === "approve" && own.length > 0 && <fieldset className="research-form">
+          <legend>逐項確認退修問題已解決，並核對新版的其他影響</legend>
+          {own.map((row) => <label className="research-check" key={row.id}>
+            <input type="checkbox" disabled={row.state !== "answered"} checked={solved.includes(row.id)}
+              onChange={(event) => setSolved((now) => event.target.checked ? [...now, row.id] : now.filter((id) => id !== row.id))} />
+            {row.description}（{issueStates[row.state]}）</label>)}
+          {unsolved && <p role="status">問題未逐項解決前不能確認。補回內容無關時，請再次退回同一問題。</p>}
+        </fieldset>}
+        {returning && <IssueFields rows={known} setRows={setRows} open={own} optional />}
+        {disposition === "reject" && <p role="status">不予確認後，此版不再接受覆核。承辦分析師可建立新版，或不採用本研究。</p>}
+        <label>覆核原因<textarea name="note" required maxLength={200} rows={3} value={note} onChange={(event) => setNote(event.target.value)} /></label>
+        <button type="submit" disabled={!disposition || unsolved}>送出覆核</button>
       </fieldset>
     </form>
     {command.error && <p role="alert">{command.error}</p>}
@@ -292,9 +297,10 @@ export function ReviewForm({ api, version, types, onChanged }: {
   </section>;
 }
 
-export function PublicationScopeForm({ api, version, etag, onChanged }: {
-  api: ResearchApi; version: Revision; etag: string; onChanged: (text: string) => void;
+export function PublicationScopeForm({ api, version, etag, shared = true, onChanged }: {
+  api: ResearchApi; version: Revision; etag: string; shared?: boolean; onChanged: (text: string) => void;
 }) {
+  const [common, setCommon] = useState(false);
   const command = useCommand((body: PublicationScope, key: string) => api.scope(version.id, body, etag, key), onChanged);
   const signal = version.channel_texts.find((row) => row.channel === "legendflow")?.body ?? "";
   const now = new Date();
@@ -319,6 +325,7 @@ export function PublicationScopeForm({ api, version, etag, onChanged }: {
       valid_from: String(data.get("valid_from") ?? "").trim(),
       valid_until: String(data.get("valid_until") ?? "").trim(),
       ...(continued ? { supersedes_recommendation_version_id: continued } : {}),
+      ...(common ? { common_reading: { source_distribution_ref: String(data.get("source_distribution_ref") ?? "").trim() } } : {}),
     };
     void command.send(body, idempotencyKey("research-publication-scope"), "已建立含決策與對客範圍的正式版次；請重新完成正式覆核。 ");
   }
@@ -339,6 +346,11 @@ export function PublicationScopeForm({ api, version, etag, onChanged }: {
         <label>限制政策版本<input name="restriction_policy_version" required maxLength={80} /></label>
         <label>有效起日（RFC3339）<input name="valid_from" required defaultValue={now.toISOString()} /></label>
         <label>有效迄日（RFC3339）<input name="valid_until" required defaultValue={validUntil.toISOString()} /></label>
+        {shared ? <>
+          <label className="research-check"><input type="checkbox" checked={common} onChange={(event) => setCommon(event.target.checked)} />
+            開放報告本文供有效會員共同閱讀。建議訊息仍只交付上列受眾，附件不對外</label>
+          {common && <label>來源再散布授權編號<input name="source_distribution_ref" required maxLength={200} /></label>}
+        </> : <p>會員專屬研究只供本人閱讀，不能開放共同閱讀。</p>}
         <button type="submit">建立正式簽章包</button>
       </fieldset>
     </form>

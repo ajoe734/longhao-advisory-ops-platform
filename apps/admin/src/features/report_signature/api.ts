@@ -1,4 +1,5 @@
 import type { ApiProblem, AdvisoryReport, Page, ReportVersion, SigningPreview, ReviewDecision, SignatureSession, SignatureRevocation } from "./types";
+import type { SigningBatch, SigningCandidate, SigningOutcomeModel, SigningPackage } from "./types";
 import type { Summary } from "../recovery/api";
 import { recoverSignatureRequest, requestSignature } from "./signatureRequestRecovery";
 export { SignatureRequestUnknown } from "./signatureRequestRecovery";
@@ -26,6 +27,12 @@ export interface M07Api {
   freezeReportVersion(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReportVersion>>;
   requestSignature(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureSession>>;
   recoverSignatureRequest(reportVersionId: string, requestId?: string): Promise<Summary | null>;
+  getSigningPackage(reportVersionId: string): Promise<SigningPackage>;
+  getSigningOutcome(reportVersionId: string): Promise<SigningOutcomeModel>;
+  listSigningCandidates(reportVersionId: string): Promise<SigningCandidate[]>;
+  queryOriginalSignature(reportVersionId: string, key: string): Promise<{ result: string }>;
+  requestSigningBatch(body: Record<string, unknown>, key: string): Promise<SigningBatch>;
+  findSigningBatch(key: string): Promise<SigningBatch>;
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureRevocation>>;
 }
 
@@ -87,8 +94,29 @@ export class FetchM07Api implements M07Api {
   recoverSignatureRequest(reportVersionId: string, requestId?: string) {
     return recoverSignatureRequest(id => this.getReportVersion(id), this.fetcher, reportVersionId, requestId);
   }
+  getSigningPackage(reportVersionId: string) {
+    return this.fresh<SigningPackage>(`/report-versions/${encodeURIComponent(reportVersionId)}/signing-package`);
+  }
+  getSigningOutcome(reportVersionId: string) {
+    return this.fresh<SigningOutcomeModel>(`/report-versions/${encodeURIComponent(reportVersionId)}/signing-outcome`);
+  }
+  async listSigningCandidates(reportVersionId: string) {
+    return (await this.fresh<{ items: SigningCandidate[] }>(`/report-versions/${encodeURIComponent(reportVersionId)}/signing-candidates`)).items;
+  }
+  /** Asks about the request already sent. It never opens another signing session. */
+  async queryOriginalSignature(reportVersionId: string, key: string) {
+    return (await this.command<{ result: string }>("POST", `/report-versions/${encodeURIComponent(reportVersionId)}/signature-query`, {}, key)).value;
+  }
+  async requestSigningBatch(body: Record<string, unknown>, key: string) {
+    return (await this.command<SigningBatch>("POST", "/signing-batches", body, key)).value;
+  }
+  findSigningBatch(key: string) { return this.fresh<SigningBatch>(`/signing-batches?request_key=${encodeURIComponent(key)}`); }
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<SignatureRevocation>("POST", `/signatures/${encodeURIComponent(signatureId)}/revocation`, body, key, etag);
+  }
+
+  private async fresh<T>(path: string): Promise<T> {
+    return this.read<T>(await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin", cache: "no-store" }));
   }
 
   private async versioned<T>(path: string): Promise<Versioned<T>> {

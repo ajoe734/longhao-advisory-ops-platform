@@ -14,20 +14,24 @@ export interface SigningCredential {
 
 // Snapshot the JSON contract by value, including nested channel, audience and
 // review data. The caller may update an existing object between renders.
-function previewKey(state: ViewState<ReportVersion>, signer: SigningCredential) {
-  return JSON.stringify([state, signer.credentialId, signer.qualificationStatus, signer.signerDisplayName]);
+function previewKey(state: ViewState<ReportVersion>, signer: SigningCredential, scope: string) {
+  return JSON.stringify([state, scope, signer.credentialId, signer.qualificationStatus, signer.signerDisplayName]);
 }
 
-export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }: {
+export function SignatureConfirmation({ state, signer, scope = "", children, onConfirmSign, onReload }: {
   state: ViewState<ReportVersion>;
   signer: SigningCredential;
+  /** What else the signer confirms, as text. Any change to it needs a new confirmation. */
+  scope?: string;
+  /** The package and the list of decisions, shown before the confirmation. */
+  children?: React.ReactNode;
   onConfirmSign: () => void | Promise<void>;
   onReload: () => void;
 }) {
   const [recheck, setRecheck] = React.useState<{
     tenantId: string; reportId: string; versionId: string; minimumVersion: number;
   }>();
-  const preview = previewKey(state, signer);
+  const preview = previewKey(state, signer, scope);
   const [reviewedPreview, setReviewedPreview] = React.useState<string>();
   const reviewed = reviewedPreview === preview;
   const [submission, setSubmission] = React.useState<"idle" | "pending" | "error">("idle");
@@ -84,7 +88,7 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
 
   async function confirmSign() {
     // A second activation can arrive before React commits the disabled button.
-    if (!allowed || activeRequest.current || previewKey(state, signer) !== reviewedPreview) return;
+    if (!allowed || activeRequest.current || previewKey(state, signer, scope) !== reviewedPreview) return;
     const request = { previewChanged: false };
     activeRequest.current = request;
     setSubmission("pending");
@@ -136,6 +140,7 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
       </ul>
       <p>受眾服務範圍：{version.audience_policy.service_codes.join("、")}（需 entitlement 狀態：{version.audience_policy.required_entitlement_state}）</p>
     </section>
+    {children}
     <p role="status" className="m07-auto-publish-notice">簽署後自動發布；成功驗證簽章後系統會自動依上列通路與受眾規則發布，沒有另外的人工發布步驟。</p>
     {showReview && <label>
       <input type="checkbox" disabled={pending} checked={reviewed} onChange={event => setReviewedPreview(event.target.checked ? preview : undefined)} />

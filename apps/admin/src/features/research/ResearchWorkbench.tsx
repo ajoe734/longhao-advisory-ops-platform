@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ResearchApi, ResearchProblem } from "./api";
 import type { Artifact, Revision, Snapshot, Workspace } from "./api";
+import { Difference } from "./Difference";
 import { AdoptSourceForm, PublicationScopeForm, ReviewForm, UploadForm } from "./ResearchForms";
+import type { ReviewDraft } from "./ResearchForms";
+import { CaseChoices, ConfirmContent, DownloadScope, IssueList, StopPanels, WorkSummary } from "./ResearchPanels";
 import { dispositionLabels, errorText, reviewLabels, stateLabels, time, useWorkspace } from "./view";
 import "./styles.css";
 
@@ -10,6 +13,7 @@ type UploadBase = Snapshot & { downloadedVersion?: string | null; editing?: bool
 export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; caseId: string }) {
   const api = useMemo(() => new ResearchApi(fetcher, caseId), [fetcher, caseId]);
   const [adopting, setAdopting] = useState(false);
+  const [reviewDraft, setReviewDraft] = useState<ReviewDraft | null>(null);
   const [version, setVersion] = useState("");
   const [base, setBase] = useState("");
   const [tick, setTick] = useState(0);
@@ -74,7 +78,9 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
       const sources = [workspace.source_artifact, ...workspace.versions.map((row) => row.artifact)]
         .filter((file): file is Artifact => !!file && file.id !== displayedFile?.id);
       return <>
-        {workspace.source_needs_attention && <p className="panel error" role="alert">來源已有變更或待確認，暫停編修與覆核。</p>}
+        <WorkSummary workspace={workspace} selected={selected} />
+        <StopPanels api={api} snapshot={snapshot!} onChanged={reload} />
+        {workspace.source_needs_attention && !workspace.source_changes && <p className="panel error" role="alert">來源已有變更或待確認，暫停編修與覆核。</p>}
         <div className="research-columns">
           <section className="panel">
             <h3>決策與研究依據</h3>
@@ -109,6 +115,7 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
           </label>}
           <Difference comparison={workspace.comparison} />
         </section>}
+        {snapshot && <IssueList key={`issues:${snapshot.etag}`} api={api} snapshot={snapshot} onChanged={reload} />}
       </>;
     })()}
     {workspace?.adoption_blocker && <section className="panel">
@@ -118,29 +125,38 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
     </section>}
     {snapshot && workspace?.adoption && !workspace.report && !uploadBase?.editing &&
       <AdoptSourceForm key={workspace.adoption.digest} api={api} source={workspace.adoption}
-        decision={workspace.decision} etag={snapshot.etag} onLock={setAdopting}
+        decision={workspace.decision} issues={workspace.open_issues} etag={snapshot.etag} onLock={setAdopting}
         onChanged={(message) => { setAdopting(false); setUploadBase(null); reload(message); }} />}
-    {canKeepDraft && uploadBase && <div hidden={!current || adopting}
+    {canKeepDraft && uploadBase && <details className="research-revise" hidden={!current || adopting}
+      open={!workspace?.adoption || uploadBase.editing || !!uploadBase.downloadedVersion || undefined}
       onChangeCapture={() => { if (!uploadBase.editing) setUploadBase({ ...uploadBase, editing: true }); }}>
+      <summary>外部編修、上傳新版本與差異（選用）</summary>
+      {workspace && <DownloadScope workspace={workspace} />}
       <UploadForm api={api} workspace={uploadBase.value} etag={uploadBase.etag} baseId={uploadBase.downloadedVersion}
         discard={workspace?.adoption && uploadBase.editing ? () => { setUploadBase(null); reload(""); } : undefined}
         comparison={{ current, reload: (assetId) => reload("", assetId),
           accept: (next) => setUploadBase({ ...next, editing: true }) }}
         onChanged={(message) => { setUploadBase(null); reload(message); }} />
-    </div>}
+    </details>}
     {selected && workspace && workspace.allowed_reviews.length > 0 &&
       <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
-        types={workspace.allowed_reviews} onChanged={reload} />}
+        types={workspace.allowed_reviews} issues={workspace.open_issues} draft={reviewDraft} onDraft={setReviewDraft} onChanged={reload} />}
     {selected && snapshot && workspace?.allowed_publication_scope &&
       <PublicationScopeForm key={`scope:${selected.id}:${snapshot.etag}`} api={api} version={selected}
-        etag={snapshot.etag} onChanged={reload} />}
+        etag={snapshot.etag} shared={workspace.decision?.portfolio_kind !== "member"} onChanged={reload} />}
+    {snapshot && selected?.id === workspace?.report?.current_version_id &&
+      <ConfirmContent key={`confirm:${snapshot.etag}:${selected?.version}`} api={api} snapshot={snapshot} onChanged={reload} />}
+    {snapshot && <CaseChoices key={`choices:${snapshot.etag}`} api={api} snapshot={snapshot} onChanged={reload} />}
   </section>;
 }
+
+const directions: Record<string, string> = { entry: "進場", increase: "增持", exit: "出場", decrease: "減持", rebalance: "再平衡" };
 
 function Origin({ workspace }: { workspace: Workspace }) {
   const { decision, source_ref } = workspace;
   return <dl className="research-facts">
     {decision && <>
+      {decision.rationale && <><dt>方向與理由</dt><dd>{directions[decision.decision_type ?? ""] ?? "未提供方向"} · {decision.rationale}</dd></>}
       <dt>決策事件</dt><dd>{decision.event_id} · {time(decision.decided_at)}</dd>
       <dt>Portfolio</dt><dd>{decision.portfolio_ref} · {decision.instrument.market} {decision.instrument.instrument_code}</dd>
       <dt>資料時點</dt><dd>{time(decision.data_at)}</dd>
@@ -185,23 +201,5 @@ function VersionEvidence({ version }: { version: Revision }) {
         <small>覆核證據 {review.checklist_result_asset_id}</small>
       </li>)}</ul>}
     </details>
-  </>;
-}
-
-function Difference({ comparison }: { comparison: Workspace["comparison"] }) {
-  if (!comparison) return <p>目前沒有可比較的文件。</p>;
-  if (!comparison.change_count) return <p>文字內容無差異。</p>;
-  return <>
-    <p>共 {comparison.change_count} 列有變更{comparison.truncated && "，顯示前 200 列"}。</p>
-    <div className="research-diff">
-      <table className="data">
-        <thead><tr><th scope="col">變更前</th><th scope="col">變更後</th><th scope="col">檢查提示</th></tr></thead>
-        <tbody>{comparison.lines.map((row) => <tr key={`${row.before_line}:${row.after_line}`}>
-          <td>{row.before_line === null ? "—" : `${row.before_line}：${row.before}`}</td>
-          <td>{row.after_line === null ? "—" : `${row.after_line}：${row.after}`}</td>
-          <td>{row.classification === "table" ? "表格" : "文字"}{row.changed_numbers && " · 數值有變"}</td>
-        </tr>)}</tbody>
-      </table>
-    </div>
   </>;
 }

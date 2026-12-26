@@ -4,9 +4,8 @@ All business mutations go through the mounted FastAPI application routers (and `
 for event relay). Repository snapshots are read-only for assertions. Identities, decision/source
 feeds, credentials and signature providers use the existing synthetic environment.
 
-A ``product_gap`` test states what the UX-v5 UC-06 specification requires and fails today.
-Only ``SpecGap`` (an ``AssertionError`` subclass) counts as a product gap, so fixture breakage
-or unexpected passes fail the suite.
+UX5-RESEARCH-DEV-17 recorded the ``gap_g1`` to ``gap_g11`` cases as open product gaps. UX5-RESEARCH closed
+them, so each now states the required behavior as an ordinary test under its original number.
 """
 from __future__ import annotations
 
@@ -16,8 +15,6 @@ import json
 import time
 from datetime import timedelta
 from uuid import uuid4
-
-import pytest
 
 from qa.test_ux_v4_research import (
     API,
@@ -42,17 +39,46 @@ from tests.modules.research.test_ux5_adopt_source import (
 )
 
 
-class SpecGap(AssertionError):
-    """The product does not yet satisfy the UC-06 specification."""
+def rows(value: dict, name: str) -> list[dict]:
+    """Issues without their history, for comparing what is open."""
+    return [{key: row[key] for key in ("id", "raised_as", "category", "description", "state")} for row in value[name]]
 
 
-def product_gap(code: str, reason: str):
-    return pytest.mark.xfail(strict=True, raises=SpecGap, reason=f"{code}: {reason}")
+def answers(value: dict, text: str = "已於本版補入並註明來源") -> list[dict]:
+    return [{"issue_id": row["id"], "response": text} for row in value["open_issues"]]
 
 
-def require_spec(condition: bool, actual: str) -> None:
-    if not condition:
-        raise SpecGap(actual)
+def revise(client, path, snapshot, content, *, base, key, responses=None, actor="analyst"):
+    """The same upload the page sends, with an answer to each open issue."""
+    return client.post(f"{path}/research-versions", headers={
+        **auth(actor), "If-Match": snapshot.headers["etag"], "Idempotency-Key": key,
+    }, json={
+        "filename": "研究修訂.md", "content": content, "change_summary": "補入估值假設與風險來源",
+        "signal_text": "合成草案：待覆核後再確認適用範圍", "base_version_id": base,
+        "issue_responses": answers(snapshot.json()) if responses is None else responses,
+    })
+
+
+def judge(client, path, version, disposition, *, key, resolved=None, issues=None, actor="analyst-reviewer", kind="professional"):
+    ready = disposition == "approve"
+    body = {
+        "disposition": disposition, "review_type": kind, "note": "合成覆核：已逐項核對文件及研究依據",
+        "checklist": {"source_confirmed": ready, "figures_confirmed": ready, "risks_confirmed": ready},
+    }
+    if resolved is not None:
+        body["resolved_issue_ids"] = resolved
+    if issues is not None:
+        body["issues"] = issues
+    return client.post(f"{path}/research-versions/{version['id']}/review", json=body, headers={
+        **auth(actor), "Idempotency-Key": key, "If-Match": f'"{version["version"]}"',
+    })
+
+
+def step(client, path, name, body, *, key=None, actor="analyst", snapshot=None):
+    snapshot = snapshot or workspace(client, path, actor=actor)
+    return client.post(f"{path}/{name}", json=body, headers={
+        **auth(actor), "If-Match": snapshot.headers.get("etag", '"1"'), "Idempotency-Key": key or f"{name}-{uuid4()}",
+    })
 
 
 def audit_tuples(world, module_id: str) -> list[tuple[str, str | None, int | None, str]]:
@@ -98,9 +124,13 @@ def freeze_version(client, version: dict, *, actor: str = "analyst", key: str | 
 
 
 def approve_both_reviews(client, path: str, version: dict, *, key_prefix: str):
-    pro = review(client, path, version, "approve", key=f"{key_prefix}-pro")
+    """Each discipline confirms the version and that the issues it raised are resolved."""
+    def own(actor, kind):
+        return [row["id"] for row in workspace(client, path, actor=actor).json()["open_issues"] if row["raised_as"] == kind]
+
+    pro = judge(client, path, version, "approve", key=f"{key_prefix}-pro", resolved=own("analyst-reviewer", "professional"))
     assert pro.status_code == 201, pro.text
-    comp = review(
+    comp = judge(
         client,
         path,
         pro.json()["versions"][0],
@@ -108,6 +138,7 @@ def approve_both_reviews(client, path: str, version: dict, *, key_prefix: str):
         actor="compliance-reviewer",
         kind="compliance",
         key=f"{key_prefix}-comp",
+        resolved=own("compliance-reviewer", "compliance"),
     )
     assert comp.status_code == 201, comp.text
     return comp
@@ -284,13 +315,8 @@ def test_uc06_c_n01_return_supplement_rereview_and_negative_guards(platform):
     assert after_return_ws.json()["versions"][0]["reviews"][0]["disposition"] == "request_evidence"
     assert after_return_ws.json()["versions"][0]["reviews"][0]["note"]
 
-    supplemented = upload(
-        client,
-        path,
-        after_return_ws,
-        "補充研究稿：已補齊毛利率敏感度來源與風險假設。",
-        base=v1_after["id"],
-        key="uc06-c-n01-v2",
+    supplemented = revise(
+        client, path, after_return_ws, "補充研究稿：已補齊毛利率敏感度來源與風險假設。", base=v1_after["id"], key="uc06-c-n01-v2",
     )
     assert supplemented.status_code == 201, supplemented.text
     assert supplemented.json()["review_case_id"] == decision["review_case_id"]
@@ -357,12 +383,23 @@ def test_uc06_c_e01_unrelated_supplement_stays_blocked_across_rounds(platform):
     assert unrelated.status_code == 201, unrelated.text
     v2 = unrelated.json()["versions"][0]
 
-    # Reviewer returns v2 again; no parallel report or case is created and scope/freeze remain blocked.
-    returned_v2 = review(client, path, v2, "return", ready=False, key="uc06-c-e01-r2")
+    # The issue is still open, so this version cannot be confirmed as resolved.
+    issue, = unrelated.json()["open_issues"]
+    assert issue["state"] == "open" and issue["version_number"] == 1
+    refused = judge(client, path, v2, "approve", key="uc06-c-e01-refused", resolved=[])
+    assert refused.status_code == 422 and refused.json()["code"] == "RESEARCH_ISSUES_OPEN"
+    unanswered = judge(client, path, v2, "approve", key="uc06-c-e01-unanswered", resolved=[issue["id"]])
+    assert unanswered.status_code == 422 and unanswered.json()["code"] == "RESEARCH_ISSUE_UNANSWERED"
+
+    # Reviewer returns the same issue again; no parallel report, case or issue is created and scope/freeze remain blocked.
+    returned_v2 = judge(client, path, v2, "return", key="uc06-c-e01-r2", issues=[{
+        "issue_id": issue["id"], "category": "source", "description": "補回內容與現金流依據無關", "responsible_role": "analyst"}])
     assert returned_v2.status_code == 201, returned_v2.text
     v2_state = returned_v2.json()["versions"][0]
     assert v2_state["state"] == "changes_requested"
     assert len(world.modules["M07"].repository.snapshot().reports) == 1
+    same, = returned_v2.json()["open_issues"]
+    assert same["id"] == issue["id"] and [row["kind"] for row in same["rounds"]] == ["raised", "returned"]
 
     scope_blocked = client.post(
         f"{path}/research-versions/{v2_state['id']}/publication-scope",
@@ -377,14 +414,7 @@ def test_uc06_c_e01_unrelated_supplement_stays_blocked_across_rounds(platform):
     assert freeze_version(client, v2_state, key="uc06-c-e01-freeze-blocked").status_code == 409
 
     # Round 3 actually addresses the issue; both reviews approve and all three rounds stay preserved.
-    fixed = upload(
-        client,
-        path,
-        returned_v2,
-        "第三版研究：已補入自由現金流依據與來源。",
-        base=v2_state["id"],
-        key="uc06-c-e01-v3",
-    )
+    fixed = revise(client, path, returned_v2, "第三版研究：已補入自由現金流依據與來源。", base=v2_state["id"], key="uc06-c-e01-v3")
     assert fixed.status_code == 201, fixed.text
     v3 = fixed.json()["versions"][0]
     reviewed_v3 = approve_both_reviews(client, path, v3, key_prefix="uc06-c-e01-v3")
@@ -397,6 +427,10 @@ def test_uc06_c_e01_unrelated_supplement_stays_blocked_across_rounds(platform):
     assert versions[1]["reviews"][0]["disposition"] == "return"
     assert versions[2]["reviews"][0]["disposition"] == "request_evidence"
     assert len(world.modules["M07"].repository.snapshot().reviews) == 4
+    closed, = analyst_ws["resolved_issues"]
+    assert analyst_ws["open_issues"] == [] and closed["id"] == issue["id"]
+    assert [(row["kind"], row["version_number"]) for row in closed["rounds"]] == [
+        ("raised", 1), ("returned", 2), ("answered", 3), ("resolved", 3)]
 
 
 def test_uc06_c_e02_reject_blocks_scope_freeze_and_preserves_evidence(platform):
@@ -433,25 +467,24 @@ def test_uc06_c_e02_reject_blocks_scope_freeze_and_preserves_evidence(platform):
     assert replay.status_code == 201 and replay.headers["idempotency-replayed"] == "true"
     assert len(world.modules["M07"].repository.snapshot().reviews) == 1
 
-    # Even if compliance later approves, the unresolved professional rejection blocks scope & freeze.
-    comp = review(
-        client,
-        path,
-        v1_rejected,
-        "approve",
-        actor="compliance-reviewer",
-        kind="compliance",
-        key="uc06-c-e02-comp",
-    )
-    assert comp.status_code == 201, comp.text
-    assert comp.json()["allowed_publication_scope"] is False
-    v1_after_comp = comp.json()["versions"][0]
+    # The refused version takes no further review through the page or through M07 itself.
+    comp = judge(client, path, v1_rejected, "approve", actor="compliance-reviewer", kind="compliance", key="uc06-c-e02-comp")
+    assert comp.status_code == 409 and comp.json()["code"] == "RESEARCH_REVIEW_UNAVAILABLE"
+    direct = client.post(f"{API}/report-versions/{v1['id']}/reviews", headers={
+        **auth("compliance-reviewer"), "If-Match": f'"{v1_rejected["version"]}"', "Idempotency-Key": "uc06-c-e02-direct",
+    }, json={
+        "review_type": "compliance", "decision": "approve", "reason_code": "bypass", "review_policy_version": "m07-review-policy-v1",
+        "report_content_sha256": v1["report_content_sha256"], "bundle_manifest_sha256": v1["bundle_manifest_sha256"],
+        "checklist_result_asset_id": stored_review.checklist_result_asset_id,
+    })
+    assert direct.status_code == 409 and direct.json()["code"] == "research_version_rejected"
+    v1_after_comp = v1_rejected
 
     scope_blocked = client.post(
         f"{path}/research-versions/{v1_after_comp['id']}/publication-scope",
         headers={
             **auth("analyst"),
-            "If-Match": comp.headers["etag"],
+            "If-Match": rejected.headers["etag"],
             "Idempotency-Key": "uc06-c-e02-scope-blocked",
         },
         json=scope_payload("不應成立的對客訊號"),
@@ -467,42 +500,52 @@ def test_uc06_c_e02_reject_blocks_scope_freeze_and_preserves_evidence(platform):
         assert dl.status_code == 200 and dl.content
 
 
-@product_gap("G5", "退修介面不接受結構化問題清單與負責對象")
 def test_uc06_c_n01_gap_g5_return_requires_structured_issues_and_owner(platform):
-    client, _world = platform
+    client, world = platform
     decision = decision_handoff(client)
     instrument = decision["event"]["instrument"]["instrument_code"]
     path = f"{API}/review-cases/{decision['review_case_id']}"
     v1 = upload(client, path, workspace(client, path), "研究稿待退修。", instrument=instrument).json()["versions"][0]
 
-    structured = client.post(
-        f"{path}/research-versions/{v1['id']}/review",
-        headers={
-            **auth("analyst-reviewer"),
-            "If-Match": f'"{v1["version"]}"',
-            "Idempotency-Key": "uc06-c-g5-structured",
-        },
-        json={
-            "disposition": "request_evidence",
-            "review_type": "professional",
-            "note": "請補回毛利率假設來源",
-            "checklist": {"source_confirmed": False, "figures_confirmed": False, "risks_confirmed": False},
-            "issues": [
-                {
-                    "category": "assumption",
-                    "description": "缺少毛利率假設",
-                    "responsible_role": "research_ops",
-                }
-            ],
-        },
-    )
-    require_spec(
-        structured.status_code == 201,
-        f"structured return issues rejected: status={structured.status_code} code={structured.json().get('code')}",
-    )
+    asked = [
+        {"category": "assumption", "description": "缺少毛利率假設", "responsible_role": "research_ops"},
+        {"category": "conclusion", "description": "結論未說明下檔情境", "responsible_role": "analyst"},
+    ]
+    structured = judge(client, path, v1, "request_evidence", key="uc06-c-g5-structured", issues=asked)
+    assert structured.status_code == 201, structured.text
+    found = structured.json()["open_issues"]
+    assert [{key: row[key] for key in asked[0]} for row in found] == asked
+    assert {row["raised_as"] for row in found} == {"professional"} and {row["version_number"] for row in found} == {1}
+    assert structured.json()["stage"] == "source_insufficient"
+
+    # The same command again adds nothing. An issue without a description is refused.
+    replay = judge(client, path, v1, "request_evidence", key="uc06-c-g5-structured", issues=asked)
+    assert replay.headers["idempotency-replayed"] == "true" and replay.json() == structured.json()
+    current = structured.json()["versions"][0]
+    vague = judge(client, path, current, "return", key="uc06-c-g5-vague", issues=[{**asked[0], "description": " "}])
+    assert vague.status_code == 422 and len(workspace(client, path).json()["open_issues"]) == 2
+
+    # The analyst answers one of them with a source and no new file. Only the raising side can close it.
+    answered = step(client, path, "issue-responses", {"responses": [
+        {"issue_id": found[0]["id"], "response": "已補回公司年報第 12 頁"}]})
+    assert answered.status_code == 201, answered.text
+    assert [row["state"] for row in answered.json()["open_issues"]] == ["answered", "open"]
+    body = {"issue_ids": [found[0]["id"]], "note": "已核對年報出處"}
+    for actor in ("analyst", "compliance-reviewer"):
+        refused = step(client, path, "issue-resolutions", body, actor=actor)
+        assert refused.status_code == 409, refused.text
+    assert step(client, path, "issue-resolutions", body, actor="analyst-2").status_code == 404
+    early = step(client, path, "issue-resolutions", {"issue_ids": [found[1]["id"]], "note": "尚無回覆"}, actor="analyst-reviewer")
+    assert early.status_code == 422 and early.json()["code"] == "RESEARCH_ISSUE_UNANSWERED"
+    closed = step(client, path, "issue-resolutions", body, actor="analyst-reviewer")
+    assert closed.status_code == 201, closed.text
+    assert [row["id"] for row in closed.json()["resolved_issues"]] == [found[0]["id"]]
+    assert [row["id"] for row in closed.json()["open_issues"]] == [found[1]["id"]]
+    steps = [row.reason_code for row in world.modules["M06"].repository.snapshot().audit_events
+             if row.action == "m06.record_research_step" and row.result == "succeeded"]
+    assert steps == ["responded", "issues_resolved"]
 
 
-@product_gap("G6", "補回無關內容後新版本未保留跨版未解問題追蹤")
 def test_uc06_c_e01_gap_g6_unrelated_upload_keeps_unresolved_issue_open(platform):
     client, _world = platform
     decision = decision_handoff(client)
@@ -515,17 +558,19 @@ def test_uc06_c_e01_gap_g6_unrelated_upload_keeps_unresolved_issue_open(platform
     v2_resp = upload(client, path, returned, "無關修改：僅調整標題。", base=v1["id"])
     assert v2_resp.status_code == 201, v2_resp.text
 
-    ws = workspace(client, path).json()
-    v2 = ws["versions"][0]
-    has_open_issue_tracker = bool(ws.get("open_issues") or ws.get("unresolved_issues") or v2.get("unresolved_issues"))
-    require_spec(
-        has_open_issue_tracker,
-        f"v2 state={v2['state']} reviews={v2['reviews']} keys={sorted(ws.keys())} without carried-over unresolved issues",
-    )
+    # An older client gives no issue list. Its reason becomes the issue, and its plain approval closes nothing.
+    issue, = workspace(client, path).json()["open_issues"]
+    assert issue["state"] == "open" and issue["version_number"] == 1
+    plain = review(client, path, v2_resp.json()["versions"][0], "approve")
+    assert plain.status_code == 201
+    second = review(client, path, plain.json()["versions"][0], "approve", actor="compliance-reviewer", kind="compliance")
+    assert second.status_code == 201
+    after = workspace(client, path).json()
+    assert rows(after, "open_issues") == rows({"open_issues": [issue]}, "open_issues")
+    assert after["review_requirement"]["missing"] == [] and after["allowed_publication_scope"] is False
 
 
-@product_gap("G7", "reject 未成為終態，版本仍為 changes_requested 且案件仍可繼續上傳與覆核")
-def test_uc06_c_e02_gap_g7_reject_is_terminal_and_blocks_further_edits_or_approvals(platform):
+def test_uc06_c_e02_gap_g7_a_refused_version_ends_and_only_a_new_version_continues(platform):
     client, _world = platform
     decision = decision_handoff(client)
     instrument = decision["event"]["instrument"]["instrument_code"]
@@ -534,48 +579,54 @@ def test_uc06_c_e02_gap_g7_reject_is_terminal_and_blocks_further_edits_or_approv
     v1 = upload(client, path, workspace(client, path), "不應採用的研究稿。", instrument=instrument).json()["versions"][0]
     rejected = review(client, path, v1, "reject", ready=False)
     assert rejected.status_code == 201, rejected.text
+    for actor in ("analyst-reviewer", "compliance-reviewer"):
+        assert workspace(client, path, actor=actor).json()["allowed_reviews"] == []
 
-    ws = workspace(client, path).json()
-    reviewer_ws = workspace(client, path, actor="analyst-reviewer").json()
-    case = client.get(path, headers=auth("analyst")).json()
-    v1_after = ws["versions"][0]
-    require_spec(
-        v1_after["state"] == "rejected"
-        and case["state"] == "rejected"
-        and ws["allowed_upload"] is False
-        and reviewer_ws["allowed_reviews"] == [],
-        (
-            f"version.state={v1_after['state']} case.state={case['state']} "
-            f"allowed_upload={ws['allowed_upload']} reviewer_allowed_reviews={reviewer_ws['allowed_reviews']}"
-        ),
-    )
+    # The step table of UC-06-C leaves the end of the case to the analyst, who may revise or not adopt.
+    choices = workspace(client, path).json()
+    assert choices["allowed_upload"] is True and "not_adopt" in choices["allowed_actions"]
+    revised = revise(client, path, rejected, "重寫後的研究稿，已補齊依據。", base=v1["id"], key="uc06-c-g7-v2")
+    assert revised.status_code == 201, revised.text
+    assert workspace(client, path, actor="analyst-reviewer").json()["allowed_reviews"] == ["professional"]
 
 
-@product_gap("G8", "缺少分析師主動不採用入口且退修拒絕後未同步停止決策案（須與 UX5-DECISION 協調）")
-def test_uc06_c_e02_gap_g8_analyst_not_adopt_closes_case_and_stops_decision(platform):
-    client, _world = platform
+def test_uc06_c_e02_gap_g8_not_adopt_ends_the_research_and_its_decision(platform):
+    client, world = platform
     decision = decision_handoff(client)
     instrument = decision["event"]["instrument"]["instrument_code"]
     path = f"{API}/review-cases/{decision['review_case_id']}"
-
     v1 = upload(client, path, workspace(client, path), "待判斷是否不採用之研究稿。", instrument=instrument).json()["versions"][0]
-    rejected = review(client, path, v1, "reject", ready=False)
-    assert rejected.status_code == 201, rejected.text
+    body = {"reason": "決策已失效，不採用此研究"}
 
-    not_adopt = client.post(
-        f"{path}/not-adopt",
-        headers={
-            **auth("analyst"),
-            "If-Match": rejected.headers["etag"],
-            "Idempotency-Key": "uc06-c-g8-not-adopt",
-        },
-        json={"reason": "決策已失效，不採用此研究"},
-    )
-    decision_after = client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("analyst")).json()
-    require_spec(
-        not_adopt.status_code in (200, 201) or decision_after["state"] != "handed_off",
-        f"not_adopt.status={not_adopt.status_code} decision.state={decision_after['state']}",
-    )
+    assert step(client, path, "not-adopt", body, actor="analyst-reviewer").status_code == 409
+    assert step(client, path, "not-adopt", {"reason": ""}).status_code == 422
+    stale = client.post(f"{path}/not-adopt", json=body, headers={**auth("analyst"), "If-Match": '"1"', "Idempotency-Key": "not-adopt-stale"})
+    assert stale.status_code == 412
+    before = workspace(client, path, actor="research-supervisor")
+    ended = step(client, path, "not-adopt", body, key="uc06-c-g8-not-adopt", actor="research-supervisor", snapshot=before)
+    assert ended.status_code == 201, ended.text
+    value = ended.json()
+    assert value["stage"] == "closed" and value["allowed_actions"] == []
+    assert value["closure"]["reason"] == body["reason"] and value["closure"]["stopped_version_ids"] == [v1["id"]]
+    assert value["closure"]["decision_state"] == "stopped"
+    replay = step(client, path, "not-adopt", body, key="uc06-c-g8-not-adopt", actor="research-supervisor", snapshot=before)
+    assert replay.headers["idempotency-replayed"] == "true" and replay.json() == value
+
+    # Both cases ended once. Nothing asks for more work and no command brings either back.
+    after = client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()
+    assert after["state"] == "declined" and after["next_step"] == "closed"
+    assert [row["action"] for row in after["timeline"]].count("decline") == 1
+    case = client.get(path, headers=auth("analyst")).json()
+    assert case["state"] == "rejected"
+    history = workspace(client, path)
+    assert history.status_code == 200 and history.json()["closure"] == value["closure"]
+    assert history.json()["preview"] and history.json()["source_needs_attention"] is False
+    late = revise(client, path, history, "結束後的補稿", base=v1["id"], key="uc06-c-g8-late")
+    assert late.status_code == 409 and late.json()["code"] == "RESEARCH_CASE_CLOSED"
+    assert review(client, path, v1, "approve").status_code == 409
+    assert freeze_version(client, {**v1, "reviews": [{"id": str(uuid4())}]}).status_code == 409
+    assert not world.modules["M07"].repository.snapshot().signature_requests
+    assert not world.modules["M08"].repository.snapshot().publications
 
 
 # ---------------------------------------------------------------------------
@@ -619,14 +670,7 @@ def test_uc06_a_e01_insufficient_evidence_return_voids_prior_approval_until_fres
     assert freeze_version(client, v1_ret, key="uc06-a-e01-freeze-blocked").status_code == 409
 
     # New evidence version does not inherit v1's prior approval.
-    v2_resp = upload(
-        client,
-        path,
-        returned,
-        "補齊新證據之修訂版：支持本次建議方向。",
-        base=v1_ret["id"],
-        key="uc06-a-e01-v2",
-    )
+    v2_resp = revise(client, path, returned, "補齊新證據之修訂版：支持本次建議方向。", base=v1_ret["id"], key="uc06-a-e01-v2")
     assert v2_resp.status_code == 201, v2_resp.text
     v2 = v2_resp.json()["versions"][0]
     assert v2["reviews"] == [] and v2["state"] == "draft"
@@ -650,36 +694,34 @@ def test_uc06_a_e01_insufficient_evidence_return_voids_prior_approval_until_fres
     )
 
 
-@product_gap("G1", "尚未採用原稿前缺少非 Servant 的退回來源入口")
-def test_uc06_a_e01_gap_g1_analyst_can_return_unadopted_source_to_source_from_s061(platform):
+def test_uc06_a_e01_gap_g1_analyst_returns_an_unadopted_source_and_confirms_again(platform):
     client, world = platform
     path, case_id, candidate_id, _ = make_case(client, world)
     decision_mock(world, case_id, candidate_id)
     before = workspace(client, path)
-    assert before.status_code == 200 and before.json()["report"] is None
+    assert before.status_code == 200 and before.json()["stage"] == "original_available"
 
-    return_source = client.post(
-        f"{path}/return-to-source",
-        headers={
-            **auth("analyst"),
-            "If-Match": before.headers["etag"],
-            "Idempotency-Key": "uc06-a-e01-g1-return",
-        },
-        json={"reason": "現有依據不足以支持本次方向"},
-    )
-    rev_without_conv = client.post(
-        f"{path}/revision-requests",
-        headers={
-            **auth("analyst"),
-            "If-Match": before.headers["etag"],
-            "Idempotency-Key": "uc06-a-e01-g1-rev",
-        },
-        json={"instructions": "請補齊依據", "required_evidence_refs": [], "requested_output": "additional_evidence"},
-    )
-    require_spec(
-        return_source.status_code in (200, 201, 202) or rev_without_conv.status_code in (200, 201, 202),
-        f"return_to_source.status={return_source.status_code} revision_without_conv.status={rev_without_conv.status_code}",
-    )
+    body = {"issues": [{"category": "source", "description": "缺少營收來源，現有依據不足以支持本次方向", "responsible_role": "research_ops"}]}
+    assert step(client, path, "return-to-source", body, actor="analyst-reviewer").status_code == 409
+    returned = step(client, path, "return-to-source", body, key="uc06-a-e01-g1", snapshot=before)
+    assert returned.status_code == 201, returned.text
+    issue, = returned.json()["open_issues"]
+    assert returned.json()["stage"] == "source_insufficient" and issue["raised_as"] == "analyst"
+    assert client.get(path, headers=auth("analyst")).json()["state"] == "revision_requested"
+
+    # Ticking every box does not replace the missing basis.
+    ticked = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(returned), json=adopt_body(returned))
+    assert ticked.status_code == 422 and ticked.json()["code"] == "RESEARCH_ISSUES_OPEN"
+    answered = step(client, path, "issue-responses", {"responses": [{"issue_id": issue["id"], "response": "已補回營收公告"}]})
+    assert answered.status_code == 201, answered.text
+    old = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adopt_body(before))
+    assert old.status_code in {409, 412}
+    adopted = client.post(f"{path}/research-versions/adopt-source",
+                          headers={**adopt_headers(answered), "Idempotency-Key": "uc06-a-e01-g1-adopt"},
+                          json={**adopt_body(answered), "resolved_issue_ids": [issue["id"]]})
+    assert adopted.status_code == 201, adopted.text
+    assert adopted.json()["open_issues"] == [] and adopted.json()["resolved_issues"][0]["id"] == issue["id"]
+    assert adopted.json()["preview"] == before.json()["preview"]
 
 
 # ---------------------------------------------------------------------------
@@ -1022,100 +1064,135 @@ def test_uc06_d_e01_no_qualified_signer_blocks_signing_until_recovery_without_ba
     assert stored_version.signed_at is not None and stored_version.signed_at >= stored_version.frozen_at
 
 
-@product_gap("G9", "來源被新版取代後工作區未列變更明細或提供同案重綁恢復動作")
-def test_uc06_d_n01_gap_g9_superseded_source_lists_changes_and_recovers_on_same_case(platform):
+def accept_replacement(client, world, candidate_id: str) -> str:
+    """The intake service checks the replacement as it checked the original. M06 then opens its case."""
+    candidate = world.modules["M05"].repository.snapshot().candidates[world.tenant_id, candidate_id]
+    accepted = client.post(f"{API}/research-candidates/{candidate_id}/validation", headers={
+        **auth("research-intake-service"), "If-Match": f'"{candidate.version}"', "Idempotency-Key": f"accept-{candidate_id}",
+    }, json={
+        "observed_content_sha256": candidate.content_sha256, "evidence_access_confirmed": True,
+        "license_scope_confirmed": True, "source_snapshot_asset_id": candidate.snapshot_asset_id,
+    })
+    assert accepted.status_code == 202, accepted.text
+    world.tick()
+    return accepted.json()["review_case_id"]
+
+
+def test_uc06_d_n01_gap_g9_superseded_source_lists_changes_and_the_same_analyst_continues(platform):
     client, world = platform
-    path, _case_id, _cand_id, _ = make_case(client, world, instrument="2330")
+    path, case_id, cand_id, _ = make_case(client, world, instrument="2330")
     before = workspace(client, path)
     adopted = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adopt_body(before))
     assert adopted.status_code == 201, adopted.text
-    supersede_candidate_via_webhook(client, world, instrument="2330")
+    v1 = adopted.json()["versions"][0]
+    returned = judge(client, path, v1, "request_evidence", key="uc06-d-g9-return", issues=[
+        {"category": "risk", "description": "缺少匯率風險", "responsible_role": "analyst"}])
+    assert returned.status_code == 201, returned.text
+    _, replacement = supersede_candidate_via_webhook(client, world, instrument="2330")
 
-    ws = workspace(client, path).json()
-    has_replacement_info = bool(ws.get("source_changes") or ws.get("replacement_candidate_id"))
-    require_spec(
-        has_replacement_info,
-        f"stale workbench keys={sorted(ws.keys())} source_needs_attention={ws['source_needs_attention']} without replacement/diff details",
-    )
+    # The change is named at once. The case waits until the new source has passed intake.
+    waiting = workspace(client, path)
+    assert waiting.json()["stage"] == "source_changed" and waiting.json()["source_changes"]["ready"] is False
+    assert {row["field"] for row in waiting.json()["source_changes"]["fields"]} >= {"version", "content"}
+    assert "continue_on_source" not in waiting.json()["allowed_actions"]
+    early = step(client, path, "source-continuation", {})
+    assert early.status_code == 409 and early.json()["code"] == "replacement_not_ready"
+
+    successor = accept_replacement(client, world, replacement)
+    changed = workspace(client, path)
+    assert changed.json()["source_changes"]["ready"] is True
+    lines = changed.json()["source_changes"]["comparison"]["lines"]
+    assert any("修正關鍵假設" in (row["after"] or "") and "conclusion" in row["topics"] for row in lines)
+    for actor in ("analyst-2", "analyst-reviewer"):
+        assert step(client, path, "source-continuation", {}, actor=actor, snapshot=changed).status_code in {403, 404}
+    moved = step(client, path, "source-continuation", {}, key="uc06-d-g9-continue", snapshot=changed)
+    assert moved.status_code == 201, moved.text
+    assert moved.json() == {"review_case_id": successor, "continued_from": case_id}
+    assert step(client, path, "source-continuation", {}, key="uc06-d-g9-continue", snapshot=changed).json() == moved.json()
+
+    # The new case starts from the new source. The open issue comes along, the old confirmation does not.
+    new_path = f"{API}/review-cases/{successor}"
+    current = workspace(client, new_path)
+    assert current.status_code == 200, current.text
+    assert current.json()["assignee_id"] == str(PERSONAS_BY_KEY["analyst"].id)
+    assert current.json()["continued_from"] == {"review_case_id": case_id, "candidate_id": cand_id}
+    assert current.json()["report"] is None and "修正關鍵假設" in current.json()["preview"]
+    assert rows(current.json(), "open_issues") == rows(returned.json(), "open_issues")
+    old = workspace(client, path).json()
+    assert old["versions"][0]["id"] == v1["id"] and old["source_changes"]["continue_case_id"] == successor
 
 
-@product_gap("G10", "研究工作區未顯示本人資格/衝突阻擋，且改派接手後未清除前手確認狀態")
-def test_uc06_d_n01_gap_g10_workbench_surfaces_qualification_conflict_and_clears_prior_confirmation_on_takeover(platform):
+def test_uc06_d_n01_gap_g10_conflict_blocks_the_analyst_and_a_takeover_confirms_again(platform):
     client, world = platform
     path, case_id, _cand_id, _ = make_case(client, world, instrument="2330")
     before = workspace(client, path)
     adopted = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adopt_body(before))
     assert adopted.status_code == 201, adopted.text
-    v1 = adopted.json()["versions"][0]
-    approve_both_reviews(client, path, v1, key_prefix="uc06-d-g10")
+    v1 = approve_both_reviews(client, path, adopted.json()["versions"][0], key_prefix="uc06-d-g10").json()["versions"][0]
+    assert workspace(client, path).json()["allowed_publication_scope"] is True
 
-    # Sub-check 1: reassign to conflicted analyst-signer; workbench should surface qualification/conflict state.
-    propose_people_conflict(client, world, persona="analyst-signer", instrument="TWSE:2330")
-    case_get = client.get(path, headers=auth("analyst"))
-    assert case_get.status_code == 200, case_get.text
-    reassigned_signer = client.post(
-        f"{path}/assignment",
-        headers={
-            **auth("research-supervisor"),
-            "If-Match": case_get.headers["etag"],
-            "Idempotency-Key": "uc06-d-g10-assign-signer",
-        },
-        json={"assignee_id": str(PERSONAS_BY_KEY["analyst-signer"].id), "reason_code": "conflict_probe"},
-    )
-    assert reassigned_signer.status_code == 200, reassigned_signer.text
-    signer_ws = workspace(client, path, actor="analyst-signer").json()
+    # The assigned analyst declares an interest during the review.
+    propose_people_conflict(client, world, persona="analyst", instrument="TWSE:2330")
+    blocked = workspace(client, path)
+    value = blocked.json()
+    assert value["stage"] == "eligibility_blocked" and value["eligibility"]["own_denial"] == "RESEARCH_INSTRUMENT_CONFLICT"
+    assert not (value["allowed_upload"] or value["allowed_publication_scope"] or value["allowed_reviews"])
+    refused = upload(client, path, blocked, "衝突後續寫", base=v1["id"])
+    assert refused.status_code == 409 and refused.json()["code"] == "RESEARCH_ASSIGNEE_BLOCKED"
+    # Another reader learns that someone else must take over, not why.
+    reviewer = workspace(client, path, actor="analyst-reviewer").json()["eligibility"]
+    assert reviewer["assignee_state"] == "blocked" and reviewer["own_denial"] is None and reviewer["available_analysts"] == []
 
-    # Sub-check 2: reassign to analyst-2; prior confirmation should not immediately unlock publication scope.
-    case_get2 = client.get(path, headers=auth("analyst-signer"))
-    assert case_get2.status_code == 200, case_get2.text
-    reassigned_2 = client.post(
-        f"{path}/assignment",
-        headers={
-            **auth("research-supervisor"),
-            "If-Match": case_get2.headers["etag"],
-            "Idempotency-Key": "uc06-d-g10-assign-2",
-        },
-        json={"assignee_id": str(PERSONAS_BY_KEY["analyst-2"].id), "reason_code": "takeover_probe"},
-    )
-    assert reassigned_2.status_code == 200, reassigned_2.text
-    ws_2 = workspace(client, path, actor="analyst-2").json()
+    # The supervisor reads the case here and assigns exactly that version.
+    supervisor = workspace(client, path, actor="research-supervisor").json()
+    available = {row["actor_id"] for row in supervisor["eligibility"]["available_analysts"]}
+    taker = str(PERSONAS_BY_KEY["analyst-2"].id)
+    assert taker in available and str(PERSONAS_BY_KEY["analyst"].id) not in available
+    moved = client.post(f"{path}/assignment", headers={
+        **auth("research-supervisor"), "If-Match": f'"{supervisor["case_version"]}"', "Idempotency-Key": "uc06-d-g10-assign",
+    }, json={"assignee_id": taker, "reason_code": "conflict_reassignment"})
+    assert moved.status_code == 200, moved.text
 
-    conflict_surfaced = bool(
-        signer_ws.get("source_needs_attention") is True or signer_ws.get("qualification_status") == "invalid"
-    )
-    takeover_requires_reconfirm = ws_2.get("allowed_publication_scope") is False
-    require_spec(
-        conflict_surfaced and takeover_requires_reconfirm,
-        (
-            f"conflict_surfaced={conflict_surfaced} "
-            f"(signer source_needs_attention={signer_ws.get('source_needs_attention')}, "
-            f"qualification_status={signer_ws.get('qualification_status')}) "
-            f"takeover_allowed_publication_scope={ws_2.get('allowed_publication_scope')}"
-        ),
-    )
+    # The case, its versions and both reviews stay. The new analyst answers for them only after confirming.
+    taken = workspace(client, path, actor="analyst-2")
+    assert taken.json()["review_case_id"] == case_id and len(taken.json()["versions"][0]["reviews"]) == 2
+    assert taken.json()["stage"] == "takeover_required" and taken.json()["allowed_publication_scope"] is False
+    assert taken.json()["takeover"]["previous_author_id"] == str(PERSONAS_BY_KEY["analyst"].id)
+    wrong = step(client, path, "takeover-confirmation", {"report_version_id": str(uuid4()), "note": "已閱"}, actor="analyst-2")
+    assert wrong.status_code == 412
+    confirmed = step(client, path, "takeover-confirmation", {"report_version_id": v1["id"], "note": "已重新核對來源、數字與風險"},
+                     actor="analyst-2")
+    assert confirmed.status_code == 201, confirmed.text
+    assert confirmed.json()["takeover"]["confirmed_at"] and confirmed.json()["allowed_publication_scope"] is True
+    assert workspace(client, path, actor="analyst").status_code == 404
 
 
-@product_gap("G11", "指派研究案未檢查分析師利益衝突或資格，且缺少待合格人員阻塞狀態")
-def test_uc06_d_e01_gap_g11_assignment_rejects_conflicted_staff_and_exposes_pending_qualified_state(platform):
+def test_uc06_d_e01_gap_g11_a_conflicted_person_is_refused_and_no_one_left_is_shown_as_waiting(platform):
     client, world = platform
     path, _case_id, _cand_id, _ = make_case(client, world, instrument="2330")
-    propose_people_conflict(client, world, persona="analyst-signer", instrument="TWSE:2330")
-    case_get = client.get(path, headers=auth("analyst"))
-    assert case_get.status_code == 200, case_get.text
+    before = workspace(client, path)
+    adopted = client.post(f"{path}/research-versions/adopt-source", headers=adopt_headers(before), json=adopt_body(before))
+    assert adopted.status_code == 201, adopted.text
 
-    assigned = client.post(
-        f"{path}/assignment",
-        headers={
-            **auth("research-supervisor"),
-            "If-Match": case_get.headers["etag"],
-            "Idempotency-Key": "uc06-d-g11-assign",
-        },
-        json={"assignee_id": str(PERSONAS_BY_KEY["analyst-signer"].id), "reason_code": "test_conflict_guard"},
-    )
-    require_spec(
-        assigned.status_code in (403, 409, 422) or assigned.json().get("state") == "awaiting_qualified_analyst",
-        f"conflicted analyst assignment accepted: status={assigned.status_code} state={assigned.json().get('state')}",
-    )
+    def assign(actor, key):
+        current = workspace(client, path, actor="research-supervisor")
+        return current, client.post(f"{path}/assignment", headers={
+            **auth("research-supervisor"), "If-Match": f'"{current.json()["case_version"]}"', "Idempotency-Key": key,
+        }, json={"assignee_id": str(PERSONAS_BY_KEY[actor].id), "reason_code": "test_conflict_guard"})
+
+    propose_people_conflict(client, world, persona="analyst-signer", instrument="TWSE:2330")
+    current, refused = assign("analyst-signer", "uc06-d-g11-assign")
+    assert refused.status_code == 409 and refused.json()["code"] == "RESEARCH_INSTRUMENT_CONFLICT"
+    assert workspace(client, path, actor="research-supervisor").json() == current.json()
+
+    # Everyone who could write is out. The case waits for a person, and nothing goes to a customer.
+    for persona in ("analyst", "analyst-2"):
+        propose_people_conflict(client, world, persona=persona, instrument="TWSE:2330")
+    waiting = workspace(client, path, actor="research-supervisor").json()
+    assert waiting["stage"] == "eligibility_blocked"
+    assert waiting["eligibility"]["awaiting_qualified_analyst"] is True and waiting["eligibility"]["available_analysts"] == []
+    assert not world.modules["M07"].repository.snapshot().signature_requests
+    assert not world.modules["M08"].repository.snapshot().publications
 
 
 # ---------------------------------------------------------------------------
@@ -1205,33 +1282,28 @@ def test_uc06_b_e02_stale_base_conflict_compare_then_merge_creates_fresh_unrevie
     assert ("m07.create_report_version", versions[0]["id"], 1, "succeeded") in audit_tuples(world, "M07")
 
 
-@product_gap("G2", "下載原稿未寫入稽核紀錄且工作區未揭露可下載範圍分類")
 def test_uc06_b_n01_gap_g2_download_records_audit_and_exposes_downloadable_scope(platform):
     client, world = platform
     path, _case_id, _cand_id, _ = make_case(client, world)
-    ws = workspace(client, path).json()
-    source_id = ws["source_artifact"]["id"]
-    m06_before = len(audit_tuples(world, "M06"))
-    m07_before = len(audit_tuples(world, "M07"))
+    ws = workspace(client, path)
+    source = ws.json()["source_artifact"]
+    scope = ws.json()["download_scope"]
+    assert [(row["role"], row["asset_id"], row["downloadable"]) for row in scope] == [
+        ("common_research", source["id"], True), ("internal_source", None, False)]
+    assert "內部取證" in scope[1]["reason"]
 
-    downloaded = client.get(f"{path}/research-artifacts/{source_id}", headers=auth("analyst"))
+    downloaded = client.get(f"{path}/research-artifacts/{source['id']}", headers=auth("analyst"))
     assert downloaded.status_code == 200, downloaded.text
-
-    m06_after = len(audit_tuples(world, "M06"))
-    m07_after = len(audit_tuples(world, "M07"))
-    scope_exposed = bool(ws.get("downloadable_scope") or ws.get("download_scope"))
-    audit_recorded = m06_after > m06_before or m07_after > m07_before
-    require_spec(
-        audit_recorded and scope_exposed,
-        (
-            f"download audit_recorded={audit_recorded} "
-            f"(m06 {m06_before}->{m06_after}, m07 {m07_before}->{m07_after}) "
-            f"scope_exposed={scope_exposed} keys={sorted(ws.keys())}"
-        ),
-    )
+    record, = [row for row in world.modules["M06"].repository.snapshot().audit_events
+               if row.action == "m06.download_research_artifact"]
+    assert (record.aggregate_id, record.actor_id) == (source["id"], str(PERSONAS_BY_KEY["analyst"].id))
+    # A download leaves the version and the page as they were, and a refused one is not a download.
+    assert workspace(client, path).headers["etag"] == ws.headers["etag"]
+    assert client.get(f"{path}/research-artifacts/{uuid4()}", headers=auth("analyst")).status_code == 404
+    assert len([row for row in world.modules["M06"].repository.snapshot().audit_events
+                if row.action == "m06.download_research_artifact"]) == 1
 
 
-@product_gap("G3", "僅變更對客訊號方向或風險文字時差異比較仍顯示零變更")
 def test_uc06_b_n01_gap_g3_comparison_surfaces_signal_and_direction_risk_changes(platform):
     client, world = platform
     path, _case_id, _cand_id, _ = make_case(client, world)
@@ -1257,22 +1329,43 @@ def test_uc06_b_n01_gap_g3_comparison_surfaces_signal_and_direction_risk_changes
     )
     assert changed_signal.status_code == 201, changed_signal.text
     comparison = changed_signal.json()["comparison"]
-    has_signal_diff = bool(
-        comparison["change_count"] > 0 or comparison.get("signal_changed") or comparison.get("signal_diff")
-    )
-    require_spec(
-        has_signal_diff,
-        f"signal-only revision comparison={comparison}",
-    )
+    assert comparison["change_count"] == 0 and comparison["signal"]["changed"] is True
+    assert comparison["signal"]["before"] == v1["channel_texts"][0]["body"]
+    assert "減持" in comparison["signal"]["after"] and set(comparison["signal"]["topics"]) >= {"direction", "risk", "conclusion"}
+
+    figures = client.post(f"{path}/research-versions", headers={
+        **auth("analyst"), "If-Match": changed_signal.headers["etag"], "Idempotency-Key": "uc06-b-g3-v3",
+    }, json={
+        "filename": "figures.md", "content": "研究內文固定不變。\n目標價 120 元，下檔風險 8%。\n",
+        "base_version_id": changed_signal.json()["versions"][0]["id"], "change_summary": "補入目標價與下檔風險",
+        "signal_text": comparison["signal"]["after"],
+    })
+    assert figures.status_code == 201, figures.text
+    row, = figures.json()["comparison"]["lines"]
+    assert row["changed_numbers"] is True and set(row["topics"]) == {"figure", "risk", "conclusion"}
+    assert figures.json()["comparison"]["signal"]["changed"] is False
 
 
-@product_gap("G4", "共用研究庫上傳未偵測或攔截未去識別之客戶個資")
 def test_uc06_b_e01_gap_g4_shared_upload_blocks_unredacted_customer_pii(platform):
     client, world = platform
     path, _case_id, _cand_id, _ = make_case(client, world)
-    pii_draft = "合成研究稿件含未去識別個資：客戶身分證 A123456789，手機 0912-345-678，信箱 member@synthetic.invalid。"
-    uploaded = upload(client, path, workspace(client, path), pii_draft, key="uc06-b-g4-pii")
-    require_spec(
-        uploaded.status_code == 422,
-        f"shared upload with synthetic PII accepted: status={uploaded.status_code}",
-    )
+    secret = ("A123456789", "0912-345-678", "member@synthetic.invalid")
+    initial = workspace(client, path)
+    draft = f"研究正文。\n客戶身分證 {secret[0]}，手機 {secret[1]}，信箱 {secret[2]}。"
+    refused = upload(client, path, initial, draft, key="uc06-b-g4-pii")
+    assert refused.status_code == 422 and refused.json()["code"] == "RESEARCH_PRIVATE_CONTENT"
+    detail = refused.json()["detail"]
+    assert "文件第 2 行：身分證或居留證號、手機號碼、電子郵件" in detail and not any(value in detail for value in secret)
+
+    # The wording for customers is held to the same rule. Nothing was kept and the original is untouched.
+    body = {"filename": "修訂.md", "content": "研究正文。", "change_summary": "調整", "signal_text": f"請洽 {secret[1]}",
+            "title": "合成研究", "instrument": {"market": "TWSE", "instrument_code": "2330", "instrument_type": "equity"}}
+    headers = {**auth("analyst"), "If-Match": initial.headers["etag"]}
+    message = client.post(f"{path}/research-versions", json=body, headers={**headers, "Idempotency-Key": "uc06-b-g4-signal"})
+    assert message.status_code == 422 and "對客訊號第 1 行" in message.json()["detail"]
+    assert not world.modules["M07"].repository.snapshot().versions
+    assert not any(secret[0] in asset.content for asset in world.assets.values())
+    assert workspace(client, path).json()["preview"] == initial.json()["preview"]
+    clean = client.post(f"{path}/research-versions", json={**body, "signal_text": "去識別後的對客訊號"},
+                        headers={**headers, "Idempotency-Key": "uc06-b-g4-clean"})
+    assert clean.status_code == 201, clean.text

@@ -87,6 +87,55 @@ export interface ReportVersion {
   signed_at: string | null;
   signature_id: string | null;
   required_review_ids: string[];
+  /** Absent on versions created before common reading existed. */
+  common_reading?: { source_distribution_ref: string } | null;
+}
+
+export type AttachmentRole = "internal_source" | "common_research" | "member_private";
+export interface SigningPackage {
+  report_version_id: string; version: number; version_number: number; report_id: string; review_case_id: string;
+  title: string; instrument_refs: InstrumentRef[]; state: ReportVersionState; report_text: string | null;
+  decisions: Array<{
+    recommendation_version_id: string; action: string; rationale: string; valid_from: string; valid_until: string;
+    messages: Array<{ channel: string; body: string; template_version: string }>;
+  }>;
+  attachments: Array<{ role: AttachmentRole; name: string; published: boolean; artifact: { id: string; filename: string } | null }>;
+  common_reading: { source_distribution_ref: string } | null;
+  reviews: Array<{ review_type: string; decision: string; reviewer_id: string; reviewed_at: string }>;
+  missing_reviews: string[];
+  blockers: Array<{ code: string; detail: string; owner_role: string }>;
+  signing_method: { kind: string; synthetic: boolean; policy_status: string };
+}
+
+export type ExclusionReason = "not_reviewed" | "content_changed" | "review_incomplete" | "source_changed" | "expired"
+  | "not_applicable" | "insufficient_data" | "signature_pending" | "not_eligible" | "research_blocked";
+/** One decision already formed on the same research text. */
+export type SigningCandidate = ReportVersion & { title: string; blocked_reason: ExclusionReason | null };
+export interface SigningBatch {
+  id: string; signer_id: string; confirmed_at: string;
+  items: Array<{ report_version_id: string; title: string; state: SignatureOutcomeState | "not_sent"; decision_scope: ReportVersion["decision_scope"] }>;
+  exclusions: Array<{ report_version_id: string; reason_code: ExclusionReason }>;
+}
+
+export type SignatureOutcomeState = "not_requested" | "waiting" | "unknown" | "established" | "verified" | "failed"
+  | "cancelled" | "not_found" | "expired" | "mismatch" | "revoked";
+export interface SigningOutcomeModel {
+  report_version_id: string; version_number: number; report_id: string; review_case_id: string; title: string; state: ReportVersionState;
+  report_content_sha256: string; bundle_manifest_sha256: string; checked_at: string;
+  signature: {
+    state: SignatureOutcomeState; can_query: boolean; can_retry: boolean; revoked_at: string | null;
+    evidence: { signature_id: string; signer_id: string; signed_at: string; verified_at: string; content_sha256: string;
+      bundle_sha256: string; signed_file_sha256: string; matches_report: boolean } | null;
+    attempts: Array<{ signature_request_id: string; state: SignatureOutcomeState; signer_id: string; requested_at: string; expires_at: string;
+      reason_code: string | null; last_queried_at: string | null; receipts: Array<{ kind: "query" | "callback"; at: string; result: string }> }>;
+  };
+  reading: { state: "not_ready" | "publishing" | "readable" | "blocked" | "withdrawn" | "corrected"; report_stored: boolean; published: boolean;
+    readable: boolean; recipient_count: number; stopped_count: number; published_at: string | null; publication_ids: string[]; failure_code: string | null };
+  delivery: { waiting_count: number; items: Array<{ recommendation_version_id: string; publication_id: string | null;
+    state: "waiting_basis" | "in_progress" | "delivered" | "exception" | "stopped" | "no_recipient";
+    delivered: number; unknown: number; failed: number; stopped: number; waiting: number }> };
+  blocker: { code: string; detail: string; owner_role: string; open: "recovery" | "decision" | "publication"; target_id: string | null } | null;
+  timeline: Array<{ at: string; event: string; ref: string | null }>;
 }
 
 export interface SigningPreview extends Pick<ReportVersion,
@@ -167,6 +216,7 @@ export interface ApiProblem {
   correlation_id: string;
   retryable: boolean;
   current_version?: number | null;
+  field_errors?: Array<{ field: string; code: string; message: string }>;
 }
 
 export type ViewState<T> =

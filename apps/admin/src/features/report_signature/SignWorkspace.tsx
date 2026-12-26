@@ -1,0 +1,322 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { idempotencyKey, navigate, useViewState, type DevIdentity } from "../../shell/runtime";
+import { ActionError, describe } from "../../screens/common";
+import { RecoveryLink } from "../recovery/RecoveryWorkbench";
+import { FetchM07Api, M07ApiError, SignatureRequestUnknown, type Versioned } from "./api";
+import { SignatureConfirmation, type SigningCredential } from "./SignatureConfirmation";
+import { signatureStates, SigningOutcome } from "./SigningOutcome";
+import { BatchList, SigningPackage, exclusionLabels, type Selection } from "./SigningPackage";
+import { querySigningQualification, type SigningQualification } from "./signingQualification";
+import type { ReportVersion, SigningBatch, SigningCandidate, SigningPackage as Package, ViewState } from "./types";
+import { failedState } from "./viewState";
+
+type SignPage = { view: ViewState<ReportVersion>; reviewed?: Versioned<ReportVersion> };
+type Preview = { value: Package; others: SigningCandidate[] };
+type SigningCheck = SigningQualification | { kind: "none" } | { kind: "loading" };
+
+// Once a version has been sent, the page shows what became of it (S07.2) instead of the confirmation (S07.1).
+const SENT = ["signature_pending", "signed", "superseded", "withdrawn"];
+
+/** The batch request stays in this tab until its answer is known, so a lost reply is looked up and never sent twice. */
+function batchStore(id: string) {
+  const name = `longhao.admin.m07.batch.v1:${id}`;
+  return {
+    read: () => { try { return window.sessionStorage.getItem(name); } catch { return null; } },
+    write: (key: string | null) => {
+      if (key === null) window.sessionStorage.removeItem(name);
+      else window.sessionStorage.setItem(name, key);
+    },
+  };
+}
+
+export function SignWorkspace({ id, fetcher, identity }: { id: string; fetcher: typeof fetch; identity: DevIdentity | null }) {
+  const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
+  const actorId = identity?.actor_id;
+  const [credentialId, setCredentialId] = useState("");
+  const [check, setCheck] = useState<SigningCheck>({ kind: "none" });
+  const [pending, setPending] = useState(false);
+  const [unknown, setUnknown] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [selection, setSelection] = useState<Selection>({});
+  const [changed, setChanged] = useState<string[]>([]);
+  const [outcome, setOutcome] = useState(false);
+  const [batch, setBatch] = useState<SigningBatch | null>(null);
+  const store = useMemo(() => batchStore(id), [id]);
+  const [lostBatch, setLostBatch] = useState(() => store.read());
+  const [{ view, reviewed }, reread, setPage] = useViewState<SignPage>(
+    () => api.getReportVersion(id).then((result) => ({ view: { kind: "ready" as const, value: result.value }, reviewed: result }))
+      .catch((failure) => ({ view: failedState<ReportVersion>(failure) })),
+    { view: { kind: "loading" } }, [api, id],
+  );
+  // Replies to a superseded attempt are dropped, and a superseded signature stops before dispatch.
+  const attempt = useRef(0);
+  useLayoutEffect(() => {
+    setCheck({ kind: "none" });
+    setPending(false);
+    return () => { attempt.current++; };
+  }, [api]);
+
+  const drop = (next: SigningCheck = { kind: "none" }) => {
+    attempt.current++;
+    setCheck(next);
+    setCredentialId("");
+    setPending(false);
+  };
+  const reload = () => {
+    drop();
+    setPreview(null);
+    setUnknown(false);
+    setError(null);
+    reread();
+  };
+  /** Read the version again without taking the S07.2 page away. */
+  const refresh = () => void api.getReportVersion(id).then((result) =>
+    setPage({ view: { kind: "ready", value: result.value }, reviewed: result })).catch(() => undefined);
+
+  const approved = check.kind === "qualified" ? check : null;
+  const deadline = approved && reviewed
+    ? Math.min(Date.parse(approved.validUntil), Date.parse(reviewed.value.valid_until)) : null;
+  const expired: SigningCheck = { kind: "blocked", reason: "簽署資格或報告期限已到，請重新查詢" };
+  useEffect(() => {
+    if (deadline === null || pending) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const wait = () => {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) timer = setTimeout(wait, Math.min(remaining, 2_147_483_647));
+      else drop(expired);
+    };
+    wait();
+    return () => clearTimeout(timer);
+  }, [deadline, pending]);
+
+  const reviewMissing = view.kind === "ready" && !view.value.required_review_ids.length;
+  const signable = view.kind === "ready" && view.value.state === "ready_to_sign" && !reviewMissing &&
+    view.value.allowed_actions.includes("request_analyst_signature");
+  const query = async () => {
+    if (!reviewed || !actorId) return;
+    // Repeating the lookup takes the credential from the new answer, not from the previous one.
+    const entered = approved ? "" : credentialId.trim();
+    drop({ kind: "loading" });
+    setCredentialId(entered);
+    setError(null);
+    const current = attempt.current;
+    const result = await querySigningQualification(fetcher, reviewed, actorId);
+    if (current !== attempt.current) return;
+    const opened = await open(reviewed);
+    if (current !== attempt.current) return;
+    if (result.kind === "qualified" && entered && entered.toLowerCase() !== result.credentialId.toLowerCase()) {
+      setCheck({ kind: "blocked", reason: "輸入的憑證未經核定。請清空後重新查詢，以帶入本人核定憑證" });
+      return;
+    }
+    setPreview(typeof opened === "string" ? null : opened);
+    // A person confirms what they can read. Without the package there is nothing to confirm.
+    if (result.kind === "qualified" && typeof opened === "string") return setCheck({ kind: "blocked", reason: opened });
+    setCheck(result);
+    if (result.kind === "qualified") setCredentialId(result.credentialId);
+  };
+  const open = async ({ value }: Versioned<ReportVersion>): Promise<Preview | string> => {
+    try {
+      const [found, rows] = await Promise.all([api.getSigningPackage(value.id), api.listSigningCandidates(value.id)]);
+      if (found.report_version_id !== value.id || found.version !== value.version) return "整包預覽與目前版本不符，請重載版本";
+      return { value: found, others: rows.filter((row) => row.id !== value.id) };
+    } catch { return "整包預覽暫時無法載入，請重新查詢"; }
+  };
+  // A version that cannot be signed yet still shows what is missing and who handles it.
+  const waiting = view.kind === "ready" && ["draft", "in_review", "changes_requested"].includes(view.value.state) ? reviewed : undefined;
+  useEffect(() => {
+    let live = true;
+    if (waiting) void api.getSigningPackage(waiting.value.id).then((value) => { if (live) setPreview({ value, others: [] }); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [api, waiting]);
+
+  const chosen = preview?.others.filter((row) => !row.blocked_reason && selection[row.id]?.include) ?? [];
+  const blocker = preview?.value.blockers[0]?.detail ?? (preview && preview.value.report_text === null ? "無法讀取報告原件" : undefined);
+
+  const sign = async () => {
+    if (!approved || !reviewed || !actorId || deadline === null) return;
+    if (Date.now() >= deadline) return drop(expired);
+    const { value, etag } = reviewed;
+    const current = ++attempt.current;
+    setPending(true);
+    setError(null);
+    try {
+      const latest = await api.getReportVersion(id);
+      if (current !== attempt.current) return;
+      if (JSON.stringify([latest.etag, latest.value]) !== JSON.stringify([etag, value])) {
+        drop();
+        setPage({ view: { kind: "conflict", value, currentVersion: latest.value.version, message: "報告內容或版本已變更，請重載並重新檢視後再確認。" } });
+        return;
+      }
+      const again = await querySigningQualification(fetcher, reviewed, actorId);
+      if (current !== attempt.current) return;
+      if (again.kind !== "qualified" || again.credentialId !== approved.credentialId) {
+        drop(again.kind === "blocked" ? again : { kind: "blocked", reason: "核定憑證已變更，請重新查詢並確認" });
+        return;
+      }
+      if (chosen.length) return await signBatch([value, ...chosen], approved.credentialId, current);
+      // Always the package the signer reviewed. A later version is rejected, never substituted.
+      await api.requestSignature(id, etag, {
+        report_content_sha256: value.report_content_sha256, bundle_manifest_sha256: value.bundle_manifest_sha256,
+        credential_id: approved.credentialId, required_review_ids: value.required_review_ids, signing_intent_confirmed: true,
+      }, idempotencyKey("request_analyst_signature"));
+      if (current === attempt.current) reload();
+    } catch (failure) {
+      if (current !== attempt.current) return;
+      drop();
+      const failed = failedState(failure, value);
+      if (failed.kind === "conflict") return setPage({ view: failed });
+      setError(describe(failure));
+      if (failure instanceof SignatureRequestUnknown) setUnknown(true);
+      else if (!(failure instanceof M07ApiError) || failure.problem.status === 412) {
+        setPage({ view: { kind: "stale", value, message: "請重載並重新檢視後再確認。" } });
+      }
+    }
+  };
+  /** One confirmation, one frozen list. Nothing is sent when any item differs from what was read. */
+  const signBatch = async (items: ReportVersion[], credential: string, current: number) => {
+    const others = await api.listSigningCandidates(id);
+    if (current !== attempt.current) return;
+    const latest = new Map(others.map((row) => [row.id, JSON.stringify(row)]));
+    markChanged(chosen.filter((row) => latest.get(row.id) !== JSON.stringify(row)).map((row) => row.id), others);
+    if (chosen.some((row) => latest.get(row.id) !== JSON.stringify(row))) return;
+    const key = idempotencyKey("request_signing_batch");
+    store.write(key);
+    try {
+      const sent = await api.requestSigningBatch({
+        credential_id: credential, signing_intent_confirmed: true,
+        items: items.map((row) => ({
+          report_version_id: row.id, version: row.version, report_content_sha256: row.report_content_sha256,
+          bundle_manifest_sha256: row.bundle_manifest_sha256, required_review_ids: row.required_review_ids,
+        })),
+        exclusions: preview!.others.filter((row) => !chosen.includes(row)).map((row) => ({
+          report_version_id: row.id, reason_code: row.blocked_reason ?? selection[row.id]?.reason ?? "not_reviewed" })),
+      }, key);
+      store.write(null);
+      if (current !== attempt.current) return;
+      setBatch(sent);
+      reload();
+    } catch (failure) {
+      const refused = failure instanceof M07ApiError && failure.problem.status >= 400 && failure.problem.status < 500 && failure.problem.status !== 408;
+      if (refused) store.write(null);
+      if (current !== attempt.current) return;
+      if (!refused) {
+        drop();
+        setLostBatch(key);
+        return setError("批次簽署結果未知。請先查詢原批次，勿重新簽署。");
+      }
+      if (failure.problem.code !== "signing_batch_changed") throw failure;
+      markChanged(failure.problem.field_errors?.map((row) => row.field) ?? [], await api.listSigningCandidates(id));
+    }
+  };
+  /** Only the changed items lose their confirmation. The others stay chosen, and the new list is confirmed again. */
+  const markChanged = (ids: string[], rows: SigningCandidate[]) => {
+    if (!ids.length) return;
+    drop();
+    setChanged(ids);
+    setSelection((now) => Object.fromEntries(Object.entries(now).map(([key, row]) =>
+      [key, ids.includes(key) ? { include: false, reason: "content_changed" as const } : row])));
+    setPreview((now) => now && { ...now, others: rows.filter((row) => row.id !== id) });
+    setError(ids.includes(id) ? "主報告在確認後已有變動，整批未送出。請重載版本後重新檢視。"
+      : "部分項目在確認後已有變動，整批未送出。請重新檢視變動項目，再查詢資格並確認新的清單。");
+  };
+  const findBatch = async () => {
+    if (!lostBatch) return;
+    const current = ++attempt.current;
+    setPending(true);
+    setError(null);
+    try {
+      const found = await api.findSigningBatch(lostBatch);
+      if (current !== attempt.current) return;
+      store.write(null);
+      setLostBatch(null);
+      setBatch(found);
+      reload();
+    } catch (failure) {
+      if (current !== attempt.current) return;
+      setPending(false);
+      if (failure instanceof M07ApiError && failure.problem.status === 404) {
+        store.write(null);
+        setLostBatch(null);
+        setError("查無原批次，確認沒有送出任何簽署。請重新查詢資格並確認清單。");
+      } else setError("原批次仍待查，請稍後再查詢。");
+    }
+  };
+  const recover = async () => {
+    const current = ++attempt.current;
+    setPending(true);
+    setError(null);
+    try {
+      const original = await api.recoverSignatureRequest(id);
+      if (current !== attempt.current) return;
+      if (!original || (original.state !== "waiting" && original.state !== "unknown")) return reload();
+      setError("原筆簽署尚待確認，請稍後再查。");
+    } catch (failure) {
+      if (current !== attempt.current) return;
+      setError(describe(failure));
+    }
+    setPending(false);
+  };
+
+  const signer: SigningCredential = {
+    signerDisplayName: identity?.label ?? "未登入",
+    credentialId: approved?.credentialId ?? (credentialId || "（請輸入資格憑證 ID）"),
+    qualificationStatus: approved && !blocker && !lostBatch ? "qualified" : "unknown",
+    validUntil: approved?.validUntil,
+    blockingReason: lostBatch ? "批次簽署結果待查，請先查詢原批次" : unknown ? "簽署結果待查，請先查詢原筆" : check.kind === "loading" ? "正在查詢本人簽署資格，暫不能簽署"
+      : check.kind === "blocked" ? check.reason : reviewMissing ? "缺任一必要覆核，暫不能簽署" : blocker,
+  };
+  const sent = view.kind === "ready" && (outcome || SENT.includes(view.value.state));
+  // Leaving before sending changes nothing. The research keeps its versions and conclusions.
+  const research = preview ? `/reviews/${encodeURIComponent(preview.value.review_case_id)}`
+    : view.kind === "ready" ? `/reports/${encodeURIComponent(view.value.report_id)}/versions` : "/reviews";
+  return (
+    <>
+      <RecoveryLink kind="signature" roles={identity?.roles} />
+      {view.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(view.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
+      {batch && <BatchResult batch={batch} current={id} />}
+      {sent ? <>
+        <ActionError error={error} />
+        <SigningOutcome api={api} reportVersionId={id} onChanged={refresh} onRetry={() => { setOutcome(false); reload(); }} />
+      </> : <>
+        <section className="panel">
+          <label>資格憑證 ID<input value={credentialId} disabled={pending || unknown || !!lostBatch} onChange={(event) => {
+            drop();
+            setCredentialId(event.target.value);
+          }} /></label>
+          {unknown ? <button type="button" disabled={pending} onClick={recover}>查詢原筆簽署</button>
+            : lostBatch ? <button type="button" disabled={pending} onClick={() => void findBatch()}>查詢原批次</button>
+              : <button type="button" disabled={!signable || !actorId || pending} onClick={query}>
+                {check.kind === "none" ? "查詢本人簽署資格" : "重新查詢簽署資格"}</button>}
+          <p>查詢後會核對本人資格並展開整包預覽。</p>
+        </section>
+        <ActionError error={error} />
+        <SignatureConfirmation state={view} signer={signer} onConfirmSign={sign} onReload={reload}
+          scope={JSON.stringify([preview?.value, chosen, selection])}>
+          {preview && <>
+            <SigningPackage value={preview.value} />
+            <BatchList rows={preview.others} selection={selection} changed={changed} disabled={pending} onChange={setSelection} />
+          </>}
+        </SignatureConfirmation>
+        {view.kind === "ready" && !pending && !unknown && !lostBatch && <p className="m07-actions">
+          <button type="button" onClick={() => navigate(research)}>返回研究修改</button>
+          <button type="button" onClick={() => navigate(research)}>取消</button>
+          <button type="button" onClick={() => setOutcome(true)}>檢視先前簽署紀錄</button>
+        </p>}
+      </>}
+    </>
+  );
+}
+
+/** What became of every item of the batch just confirmed. */
+function BatchResult({ batch, current }: { batch: SigningBatch; current: string }) {
+  return <section className="m07-panel" aria-labelledby="batch-result-title">
+    <h2 id="batch-result-title">本次批次（{batch.items.length} 件）</h2>
+    <ul>{batch.items.map((row) => <li key={row.report_version_id}>
+      {row.report_version_id === current ? row.title : <a href={`#/report-versions/${row.report_version_id}/sign`}>{row.title}</a>}
+      {row.decision_scope && ` · ${row.decision_scope.portfolio_ref}`}：{row.state === "not_sent" ? "未送出，須重新確認" : signatureStates[row.state]}</li>)}</ul>
+    {batch.exclusions.length > 0 && <p>排除 {batch.exclusions.length} 件，回原研究案處理：
+      {batch.exclusions.map((row) => exclusionLabels[row.reason_code]).join("、")}。</p>}
+    <p>批次編號 {batch.id}。只有列出的項目會在各自簽署成功後發布。</p>
+  </section>;
+}

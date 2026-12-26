@@ -589,6 +589,8 @@ class ResearchWorkbench:
                 current and selected == current and current.research_intake_only
                 and self._scope_ready_for_publication(principal, scope, current, current_reviews)
             ),
+            # For an assignment by a supervisor, who reads the case only here.
+            "case_version": scope.case.version,
             "due_at": scope.origin.deadline["due_at"] if scope.origin and scope.origin.deadline else None,
             "open_issues": pending, "resolved_issues": [row for row in issues if row["state"] == "resolved"],
             "download_scope": self._download_scope(scope, versions),
@@ -1176,6 +1178,8 @@ class ResearchWorkbench:
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
             if report.current_version_id != version.id or not version.research_intake_only:
                 raise PlatformError(409, "RESEARCH_SCOPE_VERSION_INVALID", "僅能確認目前的研究草稿發布範圍。")
+            if self._source_changes(scope, version):
+                raise PlatformError(409, "decision_version_changed", "決策來源已採用新版，請以新版重新覆核。")
             if not self._scope_ready_for_publication(principal, scope, version, reviews[version.id]):
                 raise PlatformError(409, "RESEARCH_SUBSTANTIVE_REVIEW_REQUIRED", "需完成來源、數值與風險的獨立實質覆核。")
             if scope.decision is None:
