@@ -1,5 +1,6 @@
 # UX5-PRICING-DEV-15　UC-13 五條子流程逐案行為驗證
 
+> DEV-18 的最新逐項結果及實跑版本見本文末節。以下保留歷史基線。
 > **後續更新**：
 > - **DEV-16（`b6e802fe55aaae57e93d9c9aae2c5d161d998947`）** 已修復 **G2**（5 例），詳見 [ux5-recorded-gap-fix.md](ux5-recorded-gap-fix.md)。
 > - **DEV-17** 已修復 **G12** 報價端（`overlap`、`break` 2 例，詳見 [ux5-quote-period-gap.md](ux5-quote-period-gap.md)），契約端仍保留於 UC-04 G9。本檔其餘內容保留 DEV-15 基準紀錄（現況為 19 通過、15 xfail）。
@@ -160,3 +161,60 @@ python3 -m pytest -q --runxfail --tb=line -p no:cacheprovider $T
 - 未驗：方案單位預期貢獻、報價轉換率等效益指標，S13.1 至 S13.3 桌面畫面，真實 LegendFlow 與金流。
 - UX5-FOUNDATION 與 UX5-SUBSCRIPTION 相依、桌面驗收及兩項驗收紀錄都保留在原卡。
 - 合併後由 Supervisor 安排修正。G9 與 G11 會動到 `subscriptions/`，須與 UX5-SUBSCRIPTION 指定單一寫入者。G10 屬 UX5-LEDGER 的檔案，G15、G16 涉及 CRM。
+
+## UX5-PRICING-DEV-18 逐案接回與驗證
+
+本節更新上方 DEV-15 至 DEV-17 盤點。原卡 [UX5-PRICING](../../../project/ux-v5-workpackets/UX5-PRICING.md)
+接回 W01–W05、UC-13-A–E 與 S13.1–S13.3。母卡、其候選和外部驗收未變更。
+
+### operational_acceptance_sha
+
+- 分支 `codex2/ux5-pricing-dev-18`。基準 `origin/dev@11b71a98245df5eada29bdf0d4fb805ab79a22a2`，
+  已含 DEV-17 `78ecd95b1d504d820845e678e7fc4b9d40a0febf`。
+- 回溯 DEV-1 至 DEV-17 依次為 `b52f5acd`、`2315035d`、`4de886ba`、`2d305970`、`9df8aa97`、
+  `8b5056e8`、`2730a11c`、`0d85634a`、`d2ebc218`、`f4abbcfe`、`c5543a84`、`aef7042f`、
+  `441ac1e8`、`5859b66c`、`2cf11015`、`b6e802fe`、`78ecd95b`。
+- 本機受測程式、提案及測試版 `efb7149f22920613571012844ce2a0b6c73df465`。
+  後續僅追加本節與 DOM 證據。完整候選 SHA 以 PR head 與 Supervisor handoff 同值為準。
+  尚無 merge SHA 或正式驗收 SHA。合併後須以實際受測合併版另行登錄，禁止沿用本機 SHA。
+
+### ux_v5_acceptance_report
+
+以下 HTTP 測試指 [test_ux5_pricing_subflow_behavior.py](test_ux5_pricing_subflow_behavior.py)。
+測試經 `compose_pricing`、平台 TestClient、正式權限與領域邏輯。合成身份與來源、時鐘、
+方案儲存替身、SQLite 報價資料庫、fake provider 與申辦快照的驗證範圍各自獨立。
+實際 PG 交易及外部供應商通過與否另判。
+
+| 缺口 | 基準重現與修正位置 | 本次驗證及未接線 |
+| --- | --- | --- |
+| G1 | 原無入口。API `http.create_plan_router` 使用既有 Plan 與 PlanRepository | A-N01 由建立、送核、拒絕非主管、核准、生效到容量不足、暫停，報價重查同一方案。PG 重播及重啟案例待 hosted |
+| G2 | DEV-16 已通過。保留 `QuoteCommands._gate`，送出時再查 | 原 A-E03、D-E03、E-E01 與 `test_ux5_recorded_gap_fix.py` 保留歷史、撤回及已接受證據 |
+| G3 | 原同服務並行 201。以 `sale_rights` 的契約服務代碼比對 | B-N01 阻擋重售。期間測試的合法並行改用不同服務代碼，保留原期間斷言 |
+| G4 | POST 405。新增 `AssessmentService.save/saved` 與 `PricingJournal` | B-N01 驗證拒絕、授權、原件時點與假設、重播、換內容 409、版本 412、撤權。僅保存內部選擇 |
+| G5 | 受限與隱藏皆 404。grant 預設不揭露 | B-E01 分別測無政策、本人核定測試版 403、隱藏案件 404。未知用途維持遮蔽 |
+| G6 | 原無送出。新增 /send 與 `delivery_request` | C-N01 驗證固定摘要、角色、同鍵重播、重送拒絕。fake 首送逾時，恢復與重複消費只 lookup，sent 不當同意 |
+| G7 | 退回可原樣重提。Quote.revise 保留差異及舊原件 | C-E01 不變更即拒絕，`test_returned_terms_diff_and_original_can_be_traced` 檢查前後金額與退回理由 |
+| G8 | 舊同意只回 409。另存已查驗原件並綁原摘要 | C-E02 核對舊版號、重複原件、改綁拒絕、當前無同意，舊原件不得開申辦 |
+| G9 | UC-04 拒收報價參照 | strict xfail 保留，待 SUBSCRIPTION。不得用接受查詢自行建立申辦 |
+| G10 | 發票入口仍可能用報價編號成立應收 | strict xfail 保留，待 LEDGER。定價不開票 |
+| G11 | 原只有 accepted，撤回不顯示契約影響 | `subscription_progress` 以伺服器版次綁定呼叫 UC-04 progress。D-E01、E-E02 驗證缺申辦、錯契約、未過條件與已成立影響，G9 正式對照尚缺 |
+| G12 | DEV-17 期間重疊與空窗已通過 | 保留 `test_ux5_quote_period_gap.py`，UI 顯示日期衝突類型、天數與費用待核定 |
+| G13 | 截止時讀取原無變化。最新讀取計算狀態 | E-N01 截止時即 expired，預覽 409，歷史不可當同意 |
+| G14 | 原無客戶理由。VerifiedReceipt.customer_reason 與內部 reason 分開 | E-N01 同測未提供及實際合成理由，對客預覽不含內部欄位 |
+| G15 | 原機會拒絕後仍開啟 | strict xfail 保留，待 OPPORTUNITY 實接結果與跨渠道抑制 |
+| G16 | 換業務後再次建立原為 201 | E-E03 從同租戶報價歷程查同客戶同服務拒絕，另測 CRM 聯絡限制拒絕預覽及送出。未寫其他模組 |
+
+### 接線、畫面與回復
+
+- [S13.1–S13.3 合成 DOM](ux5-fixed-quote-workbench.md) 使用既有元件與工作台樣式。
+  方案內容、核決與授權動作由宿主提供原件。授權不足、競爭、結果未知不自動重送。
+  S13.2 可查回已保存版本。S13.3 操作送出前須比對對客預覽。真實瀏覽器與桌面截圖待授權環境。
+- [方案](../../../database/proposals/ux-v5/pricing/plan-persistence-contract.md)、
+  [評估](../../../database/proposals/ux-v5/pricing/assessment-read-contract.md)、
+  [固定報價](../../../database/proposals/ux-v5/pricing/quote-http-contract.md)
+  及 [SQL](../../../database/proposals/ux-v5/pricing/quote-lifecycle.sql) 均為提案。
+  未動共用產物或正式 migration。正式角色、政策、容量、條件原件、申辦關聯、傳送及回執驗證需由宿主與 steward 串接。
+  回復先停新指令與新傳送，保留所有報價、方案、journal、稽核、待送事件與重播鍵，
+  先查未決原件再恢復。未執行正式異動或復原演練。
+- 未啟動產品服務、瀏覽器伺服器、Docker 或真實外部程序。未修改其他卡、外部專案或核准任何正式政策。
+  G9、G10、G15、共用 API/Event、PG16、必要 CI、Antigravity 獨審、合併及原卡外部驗收仍在交付門檻內。
