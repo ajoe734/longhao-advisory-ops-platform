@@ -245,7 +245,8 @@
       "identity_review": {
         "pending": false,
         "case_ids": []
-      }
+      },
+      "specialist_handling": false
     }
   },
   "receive_legendflow_registration": {

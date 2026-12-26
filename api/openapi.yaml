@@ -18787,10 +18787,14 @@ components:
           required:
           - pending
           - case_ids
+        specialist_handling:
+          type: boolean
+          description: 部分申辦事項由專責單位處理中。只提供是否，不含結論、原因、案件或申辦編號。
       required:
       - customer
       - sources
       - identity_review
+      - specialist_handling
     PackageCreate:
       type: object
       additionalProperties: false
