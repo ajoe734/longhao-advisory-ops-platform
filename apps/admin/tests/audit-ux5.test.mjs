@@ -569,3 +569,37 @@ test("S20.1 selects an authorized subject without copying a UUID and excludes ma
     assert.deepEqual(submitted.scopes, makePlan().scopes);
   } finally { await view.unmount(); }
 });
+
+test("S20.3 selects a fresh event for the workpaper subject and sends only its M14 ID", async () => {
+  const latest = { id: id(81), actor_id: id(5), at: time, sha256: hashB, summary: "完成改善", evidence_text: "新控制",
+    control_period_start: "2028-03-02", control_period_end: "2028-03-02" };
+  const finding = { id: id(82), workpaper_id: id(11), title: "缺失", description: "說明", severity: "high",
+    due_on: "2028-04-01", responsible_unit: "finance", owner_id: id(5), state: "submitted", submissions: [latest],
+    reviews: [], created_at: time, created_by: id(2) };
+  const plan = makePlan({ state: "evidence_ready", version: 7, samples: [sample], findings: [finding],
+    workpapers: [{ id: id(11), title: "底稿", sample_ids: [sample.id], procedure: "核對", conclusion: "失效" }],
+    allowed_actions: ["review_audit_finding"] });
+  const fresh = { ...sample.source, id: id(90), occurred_at: "2028-03-02T02:00:00Z" };
+  let submitted;
+  const api = new AuditApi(async (path, init) => {
+    if (init.method === "POST") {
+      submitted = JSON.parse(init.body);
+      return jsonResponse({ ...plan, version: 8, findings: [{ ...finding, state: "closed", reviews: [submitted] }] });
+    }
+    return jsonResponse({ items: [sample.source, { ...fresh, id: id(91), aggregate_id: id(92) },
+      { ...fresh, id: id(93), occurred_at: "2028-03-01T00:00:00Z" }, fresh], next_cursor: null, as_of: fresh.occurred_at });
+  });
+  const view = await mount(createElement(PlanDetail, { api, plan, owners, onSave() {} }));
+  try {
+    await click(findButton(view.container, "查詢複查新事件"));
+    const choice = view.container.querySelector('select[aria-label="選取授權來源"]');
+    assert.deepEqual([...choice.options].map(option => option.value), ["", fresh.id]);
+    choice.selectedIndex = 1;
+    await act(async () => choice.dispatchEvent(new window.Event("change", { bubbles: true })));
+    const submit = findButton(view.container, "提交獨立複查");
+    submit.form.elements.namedItem("decision").value = "close";
+    submit.form.elements.namedItem("note").value = "已驗證";
+    await click(submit);
+    assert.deepEqual(submitted, { decision: "close", note: "已驗證", submission_sha256: hashB, recheck_sample_ids: [fresh.id] });
+  } finally { await view.unmount(); }
+});

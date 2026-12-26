@@ -396,7 +396,8 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
   }
   if (action === "review") {
     const review = saved.findings.find(row => row.id === findingId)?.reviews.at(-1);
-    return review?.submission_sha256 === data.submission_sha256 && review?.decision === data.decision && review?.note === data.note;
+    return review?.submission_sha256 === data.submission_sha256 && review?.decision === data.decision && review?.note === data.note
+      && JSON.stringify(review?.recheck_sample_ids) === JSON.stringify(data.recheck_sample_ids);
   }
   return true;
 }

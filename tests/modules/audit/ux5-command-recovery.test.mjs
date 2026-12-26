@@ -69,7 +69,7 @@ const finding = {
   due_on: assignment.due_on, owner_id: assignment.owner_id, responsible_unit: "finance", workpaper_id: paper.id,
   created_by: plan.lead_id, created_at: time, state: "submitted", submissions: [submission], reviews: [],
 };
-const review = { decision: "close", submission_sha256: hash, note: "已獨立查核", recheck_sample_ids: [sample.id] };
+const review = { decision: "close", submission_sha256: hash, note: "已獨立查核", recheck_sample_ids: [id(88)] };
 const reviewPlan = { ...plan, version: 8, findings: [finding], allowed_actions: ["review_audit_finding"] };
 const reviewed = {
   ...reviewPlan, version: 9, allowed_actions: [],
@@ -112,7 +112,7 @@ async function submit(command, fields = command.fields) {
   const details = form.closest("details");
   if (details && !details.open) await act(async () => details.querySelector("summary").click());
   for (const [name, value] of Object.entries(fields)) form.elements.namedItem(name).value = value;
-  if (command.body.recheck_sample_ids) form.elements.namedItem("recheck_sample_ids").checked = true;
+  if (command.body.recheck_sample_ids) form.elements.namedItem("recheck_sample_ids").value = command.body.recheck_sample_ids.join("\n");
   await click(command.label);
   return form;
 }

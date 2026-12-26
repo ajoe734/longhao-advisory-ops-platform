@@ -55,7 +55,8 @@ function readScopes(form: FormData) {
   }));
 }
 
-function SubjectPicker({ api, scope }: { api: AuditApi; scope: number }) {
+function SubjectPicker({ api, scope, recheck }: { api: AuditApi; scope?: number;
+  recheck?: { plan: Plan; finding: Plan["findings"][number] } }) {
   const [page, setPage] = useState<Page<AuditEventRow>>();
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -77,25 +78,35 @@ function SubjectPicker({ api, scope }: { api: AuditApi; scope: number }) {
     }
   }
   // M14 substitutes the event ID for a masked target. It cannot identify a subject.
+  const latest = recheck?.finding.submissions.at(-1);
+  const paper = recheck?.plan.workpapers.find(item => item.id === recheck.finding.workpaper_id);
   const rows = page?.items.filter(row => row.action !== "restricted" && row.classification !== "aml_restricted"
-    && row.aggregate_id && Object.hasOwn(sources, row.aggregate_type)) ?? [];
+    && row.aggregate_id && Object.hasOwn(sources, row.aggregate_type)
+    && (!recheck || (latest && row.classification === "internal"
+      && Date.parse(row.occurred_at) >= Date.parse(latest.at)
+      && !recheck.plan.samples.some(item => item.source.id === row.id)
+      && recheck.plan.samples.some(item => paper?.sample_ids.includes(item.id)
+        && item.source.aggregate_type === row.aggregate_type && item.source.aggregate_id === row.aggregate_id)))) ?? [];
   return <div>
-    <button type="button" disabled={loading} onClick={() => load()}>查詢授權來源</button>
+    <button type="button" disabled={loading} onClick={() => load()}>{recheck ? "查詢複查新事件" : "查詢授權來源"}</button>
     {loading && <span role="status">查詢中…</span>}
     {failed && <span role="alert">無法取得來源，請確認權限後重試。</span>}
     {page && !loading && <>
-      <p>依可見事件帶入主體，請核對期間。完整母體於核定後查驗。</p>
+      {!recheck && <p>依可見事件帶入主體，請核對期間。完整母體於核定後查驗。</p>}
       {rows.length ? <select aria-label="選取授權來源" value="" onChange={event => {
         const row = rows.find(item => item.id === event.currentTarget.value);
         const fields = event.currentTarget.form?.elements;
-        if (fields && row?.aggregate_id) {
+        if (fields && row && recheck) {
+          const input = fields.namedItem("recheck_sample_ids") as HTMLTextAreaElement;
+          input.value = [...new Set([...lines(input.value), row.id])].join("\n");
+        } else if (fields && row?.aggregate_id) {
           (fields.namedItem(`type-${scope}`) as HTMLSelectElement).value = row.aggregate_type;
           (fields.namedItem(`id-${scope}`) as HTMLInputElement).value = row.aggregate_id;
         }
       }}>
         <option value="">選取授權來源</option>
         {rows.map(row => <option key={row.id} value={row.id}>
-          {sources[row.aggregate_type as keyof typeof sources]} · {row.action} · {row.occurred_at} · {row.aggregate_id}
+          {sources[row.aggregate_type as keyof typeof sources]} · {row.action} · {row.occurred_at} · {row.aggregate_id}{recheck && ` · ${outcomes[row.outcome]} · ${row.id}`}
         </option>)}
       </select> : <span>本頁無可選主體。</span>}
       {page.next_cursor && <button type="button" onClick={() => load(true)}>下一頁來源</button>}
@@ -171,6 +182,7 @@ export function FindingHistory({ finding, extension }: { finding: Finding; exten
     {finding.reviews?.map((review) => <p key={review.submission_sha256}>
       {review.decision === "close" ? "複查結案" : review.decision === "return" ? "退回補正" : "複查結果未知"}
       {" · "}{review.at} · {review.actor_id} · {review.note}
+      {review.recheck_sample_ids?.length ? <><br />複查樣本：{review.recheck_sample_ids.join("、")}</> : null}
       {review.unmet_conditions && review.unmet_conditions.length > 0 && <><br />未滿足條件：{review.unmet_conditions.join("；")}</>}
       <br />證據 SHA-256 <code>{review.submission_sha256}</code>
     </p>)}
@@ -370,7 +382,7 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
           if (!unmet.length) throw new Error("退回須列出未滿足條件。");
           payload.unmet_conditions = unmet;
         } else {
-          const samples = form.getAll("recheck_sample_ids");
+          const samples = lines(field(form, "recheck_sample_ids"));
           if (!samples.length) throw new Error("結案須選擇複查樣本。");
           payload.recheck_sample_ids = samples;
         }
@@ -379,10 +391,9 @@ function PlanFindingItem({ api, plan, owners, row, ownerLabel, paperLinks, canRe
         <Choice name="decision" label="複查結果" options={{ return: "退回補正", close: "確認結案" }} />
         <Note label="複查依據或補正要求" />
         <fieldset><legend>複查樣本（結案必選）</legend>
-          {plan.samples.map((sample) => <label key={sample.id}>
-            <input type="checkbox" name="recheck_sample_ids" value={sample.id} />
-            {sample.source.action} · {sample.id}
-          </label>)}
+          <p>請選取最新改善提交後、控制運作期間內的同主體事件。結案時另存快照，不變更原封存包。</p>
+          <SubjectPicker api={api} recheck={{ plan, finding: row }} />
+          <Note name="recheck_sample_ids" label="複查事件識別碼（每行一筆，可手填）" required={false} />
         </fieldset>
         <Note name="unmet_conditions" label="未滿足條件（退回時必填，每行一項）" required={false} />
       </Action>}
