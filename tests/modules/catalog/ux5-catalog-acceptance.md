@@ -186,7 +186,9 @@ S02.1 的 Chrome 收據（SHA-256 `d7a8a1d94f2260c165dc75750efddbf4da5b1f5e56ff2
 
 先前 `56fcfab3`（[51694261753](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51694261753)）、`720e50ad`（[51700799474](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51700799474)）的 `ux5-uat` 都失敗：離線收據 38 項失敗，S02.1 收據因 `different catalog intake` 為 `BLOCKED`。這些舊結果只作修正前對照。
 
-## 需要其他卡配合
+## 需要其他卡配合（#569 時的狀況）
+
+#620 已由組裝入口接入兩個埠與授權。以下保留當時的介面缺口供追溯，現況見文末的組裝退修與未驗範圍。
 
 | 對象 | 內容 |
 | --- | --- |
@@ -304,9 +306,105 @@ test("S02.1 separates primary text from source details", async t => {
 JS
 ```
 
+## #611 合併後組裝退修與 [#620](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/620) 回歸
+
+Antigravity 的驗收退回 `28e1bb6856004afab6ab3e9ea2247dd5` 對照候選 `bb06bbfcff996f4eeb6e54e231bb05d95074bd86` 和合併版 `ba4395ebee7faac5c295f98ecfe0f125a1219f93`。以下重跑使用後者的隔離副本。#620 共同基準為 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`，實作檢查版為 `7d894a23055549ea3ca0e21fecc071aecaed9a07`。完整交審 SHA、同版 CI 和獨審結果依 #620 及任務卡的候選紀錄。前文 #569 與 #611 的結果保留為歷史對照。
+
+| 觸發情境 | 原始碼與修正邊界 | 重現與驗證 | 限制 |
+| --- | --- | --- | --- |
+| A-4/5 核定但外部狀態未知 | `catalog/listing.py::customer_record` 同時供員工與會員查詢使用。所有模式都須有該次決定的有效回執。組裝入口為 `PlatformRuntime.include_router`、`catalog/http.py::bind_runtime` 與 `catalog/composition.py::bind_catalog` | 原探針在合併版得到 `unknown/not_connected`、員工 false、會員 [1]。修正後為 `unknown/no_receipt`、false、[]。QA4 `catalog_full_http_review_history_and_pause_flow` 再確認收到回執才看見 v1。未接埠、暫停後恢復待查及拒絕見 `test_ux5_catalog_contract.py` | 僅測查原筆。傳輸成功不建立外部接受回執，不簽署或發布研究 |
+| B-2/3、C-1/4/5 影響與恢復入口 | `app.py::ScopedPrincipal` 綁定簽發時職務。合成四人各有明確授權，`PeopleAuthenticator` 每次重算職務。`platform_context` 固定租戶並傳遞精確集合，原 M05 簽章入口不變。`SyntheticServiceLinks.read` 另查現職與查詢目的 | 原探針四角色的兩個查詢全為 403，修正後均 200。QA5 `composed_scopes_and_people_revocation` 驗證真實人員調職、缺 scope、字串、停權與異租戶拒絕。`composed_resume` 驗證風險確認、終止排除、未同步不重開與不補發 | 未提供關聯快照時顯示未知。正式角色授權政策 TBD |
+| B-4 M05 事件未收集、轉送後可能錯送研究驗證 | `synthetic_projections.py::_M05Repositories` 合併唯讀 outbox，保留兩個獨立命令庫。`workers/tasks/catalog/consumer.py::CatalogConsumer` 依登錄的收件模組、租戶、schema、雜湊與物件檢查目錄事件，其他彙總交原消費者 | 4 筆上架事件原轉送 0 筆，修正後 4 筆。QA5 `composed_catalog_relay_preserves_intake_and_does_not_reassess_copy` 在 `f0bbc6ab757a76d9a1f9ac334daec100deac012d` 為 0/10，退出 1。在 `c921bd90988529e7ce886ef281a6cab2117fd5fd` 加恢復共 2 過，退出 0。文案 10/10、零重評、零研究驗證工作 | 合成世界的收件去重只在該程序內有效 |
+| B-4 合法重大變更被 M03 拒收 | `bind_catalog_matching` 把目錄事件接到 M03 的 `_CatalogMatchingInputs`。先核對原始 M05 outbox，再由 M02 契約服務或 M01 待簽申辦取得同租戶客戶。到生效時間才向該客戶提供新版輸入。原 `MatchingService.refresh_tracked` 負責評估、歷史、稽核及 outbox | 在 `c921bd90` 經正式 HTTP 核定後，M03 回 failed，退出 1。`1af47f8cb4dbf22c926dc57e0b1e8c5168a5d6d1` 有效服務 1 過。`58c5a1eb89f4e1da035215c7e22caa9565ce9dcc` 的 `composed_material_change_reassesses_only_linked_customers_at_effective_time` 兩種關聯均過，退出 0。生效前零變更，生效後原評估保留，該客戶新增一版與各一筆稽核和事件。另一客戶完全不變。重送不重複，改租戶、物件、雜湊或原信封遭拒 | 原探針最後一筆來自另一個獨立的 QA 庫，沒有同庫來源和可查客戶，從 `unsupported_event_type` 變為 `retry/catalog_source_unavailable`。不列入成功重評。正例使用同一組裝世界的簽章收件與真實申辦流程 |
+| 獨立載入目錄時的循環匯入 | 把帶 scope 的身分類型移至 `longhao_platform/app.py`，讓目錄服務的常數無須匯入平台 | `58c5a1eb` 單獨匯入退出 1，Node 87 過、39 失敗。`7d894a23` 匯入退出 0 | 首輪 Node 的錯誤摘要管線提前關閉，shell 退出 141。依 TAP 結尾計算失敗項目 |
+| `operational_acceptance_sha` | 需使用本輪實際合併 SHA 複驗組裝 | 待合併 | #611 已退回，#620 的測試合併不可替代實際合併 |
+| `ux_v5_acceptance_report` | 需於 #620 附同一合併版報告，含 Windows 1440×900 繁中行為 | 待合併及驗收 | DOM、舊版畫面與局部瀏覽器收據均不能替代 |
+
+### 重現與命令
+
+原裁決探針只在最後一行加印回傳值。於修復版根目錄執行，使用相同探針讀兩版正式路由和組裝物件。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+d=$(mktemp -d)
+mkdir "$d/old"
+git archive ba4395ebee7faac5c295f98ecfe0f125a1219f93 | tar -x -C "$d/old"
+cat > "$d/probe.py" <<'PY'
+from contextlib import closing
+from uuid import uuid4
+from inspect import getclosurevars
+import qa.test_ux_v5_catalog as q
+from qa.test_ux_v4_catalog import review
+from longhao_platform.synthetic_world import existing_world
+def auth(who):
+    return {"Authorization":"Bearer synthetic-"+who}
+def probe(row,endpoint):
+    path=q.BASE+"/"+row["id"]
+    for who in q.STAFF:
+        h=auth(who)
+        res=c.get(path+"/"+endpoint,headers=h,params={"expected_version":row["version"],**q.binding(row)})
+        print(who,c.get(path,headers=h).status_code,endpoint,res.status_code)
+with closing(q.client.__wrapped__()) as f:
+    c=next(f)
+    rt=c.app.state.runtime
+    world=existing_world(rt)
+    ep,=[r.endpoint for t in rt.routers for r in t.routes if r.name=="list_portfolio_catalog"]
+    svc=getclosurevars(ep).nonlocals["controller"].service
+    x=q.signed_ingest(c,q.catalog_snapshot(str(uuid4()),source_version=1),uuid4().hex).json()
+    for who,action in q.STEPS:
+        x=review(c,x["id"],x["version"],who,action,uuid4().hex).json()
+    probe(x,"service-impact")
+    ids={e.event_id for e in svc.repository.snapshot().outbox.values()}
+    world.relay()
+    print("outbox/relay",len(ids),len(ids & {e["event_id"] for e in world.events}))
+    h={**auth(q.STAFF[0]),"If-Match":'"%s"'%x["version"],"Idempotency-Key":uuid4().hex}
+    sync=c.post(q.BASE+"/"+x["id"]+"/sync-checks",json={},headers=h).json()
+    print(sync["sync_check"],sync["customer_visible"],[i["listing_version"] for i in c.get("/api/v1/member/catalog/portfolios",headers=auth("member-a")).json()["items"]])
+    x=review(c,x["id"],x["version"],q.STAFF[3],"pause",uuid4().hex).json()
+    probe(x,"resume-readiness")
+with closing(q.adapter.__wrapped__()) as f:
+    a=next(f)
+    q.test_uc02_b_material_change_needs_a_current_plan_and_hands_over_affected_customers(a)
+    event,=[e.envelope() for e in a.repository.snapshot().outbox.values() if e.event_type=="portfolio.catalog_reassessment_required"]
+    rt.catalog.validate(event)
+    print("services/apps",len(event["payload"]["affected_service_refs"]),len(event["payload"]["affected_application_refs"]))
+    print(world.modules["M03"].consumer.consume(event))
+PY
+(cd "$d/old" && python3 -u "$d/probe.py")
+python3 -u "$d/probe.py"
+```
+
+舊版退出 1，`7d894a23` 退出 0。以下命令沿用同一組環境變數。Python 3.12 與 Node 22.23.5。
+
+```bash
+python3 -c 'from modules.catalog import PortfolioCatalogService'
+python3 -m pytest -q --tb=short -rs -p no:cacheprovider qa/test_ux_v{4,5}_catalog.py qa/test_synthetic_world.py tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py -k 'not postgres'
+python3 -m pytest -q -p no:cacheprovider --tb=short tests/e2e/ux5_uat/test_catalog.py tests/e2e/ux5_uat/test_runner.py tests/modules/catalog/test_ux5_receipt_evidence_fields.py
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 --test-reporter=tap apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+for check in validate_contracts check_contract_generator_parity validate_docs validate_sql; do python3 "scripts/$check.py" || exit 1; done
+copy=$(mktemp -d)
+git archive HEAD | tar -x -C "$copy"
+git init -q "$copy"
+(cd "$copy" && python3 scripts/check_public_repository.py)
+```
+
+### 回歸結果與版本
+
+| 位置與版本 | 實際結果 | 範圍與未執行項 |
+| --- | --- | --- |
+| VM，`7d894a23` | QA4、QA5、合成世界和目錄 370 過，3 項未選，1 則 Starlette 棄用警告。離線收據、執行器及欄位 118 過。兩組退出 0 | 第二組含第一組的收據欄位案例，數量不合計。兩個 PG 檔排除，另 3 項 PG 測試由 `-k` 排除。接手時 `f0bbc6ab` 的較窄回歸 243 過，當中一項 fixture 自動暫啟 PG，後續 PG 證據以 hosted 為準 |
+| VM，`58c5a1eb` 建置、`7d894a23` DOM | 管理端建置退出 0，有 chunk 大小警告。修正循環匯入後 Node 126 過，0 失敗、0 跳過，退出 0 | 兩版間未變更前端。瀏覽器由 hosted 執行 |
+| VM，`7d894a23` | 契約與產生器一致，281 個操作、529 個 schema、74 種事件。文件、SQL 語法（14 檔 2819 敘述）、空白與公開倉庫掃描（2492 檔）均過，退出 0 | 首次以無 Git metadata 的 archive 掃描退出 1，補暫存副本的 `git init` 後重跑。沿用 API、事件、RBAC 和資料表，沒有 migration 變更 |
+| [Hosted PG16](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51966419935/job/160671194496)，試合併 `dfb6ea698fad0d765343578e55e656dabb943fe0` | checkout 與 `7d894a23` 同一 tree `aeed69cf75287295878082806b9a47beb2445a49`。56 檔 1525 項執行。目錄 host 11、recovery 27、resume command 74、HTTP 97、readiness 44，共 253 過、0 跳過、0 失敗、0 錯誤 | `pg16-module-storage-51966419935-1`。新增 `test_configured_receipt_and_impact_use_the_verified_grant_and_survive_restart` 用正式 schema、repository 和組裝路由。測試替身只提供身分與外部埠。偽造 header 仍 403，可信身分可查，接受回執重新啟動後仍可讀 |
+| [Hosted UX5](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51966419935/job/160671194139)，`7d894a23` | 離線 1185 過，Node 3572 過、0 失敗、0 跳過。Chrome `catalog-layout.test.mjs` 於 1440×900 zh-TW 核對來源、拒絕、同步未知、風險、限制與恢復六態，頁面 1440/1440、畫面 1160/1160 | Linux，合成來源。獨立 S02.1 收據 `ux5-uat-51966419935-1/catalog/receipt.json` 雜湊 `d2f289506fc86ff509dbeb8995a00f3db9605540ab5a9d6fd183c216d15af88e`。1 PASS、354 NOT_RUN、PARTIAL、acceptance NOT_RUN。人工檢視 `catalog-initial-1440.png` 的來源、說明與風險版本。S02.2 的行為由上述 Node 瀏覽器測試覆蓋，無獨立整體驗收收據 |
+
+`58c5a1eb` 的 [51966172128](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/51966172128) 於下一版推送時取消。上表只列已跑完的檢查，交審版本的完整 CI 見 #620。四項員工授權限合成身分，目錄核定不給予任何對客建議、簽章或發布權。
+
 ## 未驗與 TBD
 
-- 組裝後的端到端結果未驗。組裝應用目前對服務影響一律回 403，見 QA5 `composed_host_still_refuses_the_unassigned_scope`，需等上節 `plugin.py` 接線。
+- 組裝後的合成流程已通過 QA4、QA5。透過既有 `PlatformRuntime` 和 `synthetic_projections` 接線，沿用 M05 的簽章驗證、M03 的匹配規則和 People 的職務檢查。未改 `pantheon_intake/plugin.py`、`types.py`、`synthetic_world.py` 或跨卡的 People、M03、M05 收件程式。
+- 目錄事件由組裝後的 M03、M05 收件入口分流。直接呼叫獨立的 `M03EventConsumer` 和 `PantheonIntakeEventConsumer` 仍不支援目錄事件。正式佇列、跨程序去重與重評排程未接入或驗收。若需擴充獨立 worker，須由 Supervisor 協調 UX5-MATCH 與修改範圍。
 - 合成來源的 Hosted Chrome 結果如上。合併版 Windows 驗收需另跑。
 - 正式身分的 scope 發放對象、過期門檻、審查期限均為 TBD。
 - 真實 Pantheon 與 LegendFlow 目錄同步未驗，測試使用合成來源與合成回執。
