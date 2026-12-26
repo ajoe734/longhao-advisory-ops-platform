@@ -84,6 +84,14 @@ class Selection:
 ActivationKey = tuple[str, str, tuple[str, ...]]
 
 
+@dataclass(frozen=True)
+class ActivationSnapshot:
+    """A future termination can shorten rights without changing the event key."""
+    contract: Contract | None
+    active: tuple[str, ...]
+    right_versions: tuple[tuple[str, int], ...]
+
+
 def activation_ref(application_id: str, entitlement_ids: tuple[str, ...]) -> str:
     return f"legendflow-activation:{application_id}:{canonical_hash(entitlement_ids)}"
 
@@ -705,6 +713,12 @@ class Subscriptions:
     def _active_ids(self, record: Selection, contract, entitlements) -> tuple[str, ...]:
         return self._period_and_active_ids(record, contract, entitlements)[1]
 
+    def _activation_snapshot(self, record: Selection) -> ActivationSnapshot:
+        contract, rights = self._contract_status(record)
+        active = self._active_ids(record, contract, rights)
+        versions = tuple(sorted((row.id, row.version) for row in rights if row.id in active))
+        return ActivationSnapshot(contract, active, versions)
+
     def _period_and_active_ids(self, record: Selection, contract, entitlements) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Identify the paid, current rights separately from permission to activate them."""
         now = utc_now()
@@ -756,8 +770,8 @@ class Subscriptions:
         with self._lock:
             for key, record in tuple(self.records.items()):
                 tenant, app_id = key
-                contract, entitlements = self._contract_status(record)
-                active = self._active_ids(record, contract, entitlements)
+                snapshot = self._activation_snapshot(record)
+                active = snapshot.active
                 if not active:
                     continue
                 scope = (tenant, app_id, active)
@@ -778,7 +792,7 @@ class Subscriptions:
                     receipt, checked_at = None, None
                 # Both initial and recovery lookups can cross a period boundary.
                 # A late receipt must not mark an expired selection as subscribed.
-                if self._active_ids(record, *self._contract_status(record)) != active:
+                if self._activation_snapshot(record) != snapshot:
                     continue
                 now = utc_now()
                 backfilled_at = now
@@ -799,7 +813,7 @@ class Subscriptions:
                         except Exception:
                             receipt = None  # A lost response is queried under this same period key.
                         backfilled_at = None
-                if not self._confirm(record, receipt, active, portfolios, backfilled_at) and now >= previous["next_check_at"]:
+                if not self._confirm(record, receipt, snapshot, portfolios, backfilled_at) and now >= previous["next_check_at"]:
                     # Only a scheduled check moves the plan; extra polls must not postpone the escalation.
                     previous.setdefault("escalation_required_at", now)
                     previous["next_check_at"] = now + RECHECK_INTERVAL
@@ -809,11 +823,13 @@ class Subscriptions:
         shared = PLANS[record.plan_id].shared_model_ref
         return (shared,) if shared else tuple(sorted(row["portfolio_ref"] for row in record.portfolios))
 
-    def _confirm(self, record: Selection, receipt: dict | None, active: tuple[str, ...], portfolios: tuple[str, ...], backfilled_at) -> bool:
+    def _confirm(self, record: Selection, receipt: dict | None, snapshot: ActivationSnapshot,
+                 portfolios: tuple[str, ...], backfilled_at) -> bool:
+        active = snapshot.active
         if not self._matches_receipt(record, receipt, active, portfolios):
             return False
         # A provider may also return the receipt directly from a slow submission.
-        if backfilled_at is None and self._active_ids(record, *self._contract_status(record)) != active:
+        if backfilled_at is None and self._activation_snapshot(record) != snapshot:
             return False
         key = (record.tenant_id, record.application_id)
         sync = self.activations[(*key, active)]
@@ -838,9 +854,9 @@ class Subscriptions:
             record = self.records.get((tenant, application_id))
             if record is None:
                 raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
-            contract, entitlements = self._contract_status(record)
-            active, portfolios = self._active_ids(record, contract, entitlements), self._portfolio_refs(record)
-            if not active:
+            snapshot = self._activation_snapshot(record)
+            contract, active, portfolios = snapshot.contract, snapshot.active, self._portfolio_refs(record)
+            if not active or not contract:
                 raise PlatformError(409, "activation_not_recoverable", "契約或權益已失效，不可恢復原開通。")
             scope = (tenant, application_id, active)
             sync = self._period_sync(record, active)
@@ -854,9 +870,8 @@ class Subscriptions:
             except Exception as error:
                 raise PlatformError(503, "activation_source_unavailable", "原開通事件暫時無法查詢，尚未重送。", retryable=True) from error
             # Revalidate after the provider call, before either backfill or resend.
-            contract, entitlements = self._contract_status(record)
-            if self._active_ids(record, contract, entitlements) != active:
-                raise PlatformError(409, "activation_not_recoverable", "查詢期間權益已變更，請重新載入本期開通結果。")
+            if self._activation_snapshot(record) != snapshot:
+                raise PlatformError(409, "activation_not_recoverable", "查詢期間契約或權益已變更，請重新載入本期開通結果。")
             now = utc_now()
             sync["last_checked_at"] = now
             if receipt is None:
@@ -869,9 +884,9 @@ class Subscriptions:
                     receipt = self.legendflow.submit(tenant, application_id, active, portfolios)
                 except Exception:
                     receipt = None  # The resend itself is now the unknown result; the original key still applies.
-                self._confirm(record, receipt, active, portfolios, None)
+                self._confirm(record, receipt, snapshot, portfolios, None)
             else:
-                if not self._confirm(record, receipt, active, portfolios, now):
+                if not self._confirm(record, receipt, snapshot, portfolios, now):
                     raise PlatformError(409, "activation_result_unknown", "回執與本期權益不符，請查明原開通結果。")
                 self._audit_retry(context, contract, correlation, "receipt_backfilled", reason)
             self.sync_retries[request_key] = scope

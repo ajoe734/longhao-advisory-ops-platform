@@ -270,7 +270,13 @@ def test_activation_lookup_rechecks_contract_version_even_when_right_ids_stay_ac
     changed = h.call("contract-operator", "GET", path).body
     assert changed["entitlement"] == before["entitlement"] == {"state": "active", "active_ids": [right]}
     assert changed["termination_effective_at"] == notice["effective_at"]
-    assert sends == [] and changed["legendflow"] == before["legendflow"]
+    assert sends == []
+    expected = before["legendflow"].copy()
+    if manual:
+        # The HTTP middleware ticks the worker after the refusal. Only a fresh lookup may advance.
+        assert changed["legendflow"]["last_checked_at"] >= expected["last_checked_at"]
+        expected["last_checked_at"] = changed["legendflow"]["last_checked_at"]
+    assert changed["legendflow"] == expected
     assert not any(row.action == "m02.retry_activation_sync" for row in h.m02_state().audit_events)
     if manual:
         assert (response.status, response.body["code"]) == (409, "activation_not_recoverable")
