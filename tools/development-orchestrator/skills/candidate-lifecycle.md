@@ -13,12 +13,42 @@ Keep finding-level verification evidence in the existing task artifact and
 reference it at handoff; use the lifecycle below without extra transitions.
 
 1. The owner works on its task branch and may push checkpoint commits. Checkpoints are recoverability evidence, not review candidates.
-2. The owner runs scoped verification, pushes the final branch head, then records `CANDIDATE_SHA` and `CANDIDATE_BRANCH` with `ai-status.sh handoff`.
+2. The owner runs scoped verification, pushes the final branch head, then records `CANDIDATE_SHA` and `CANDIDATE_BRANCH` with `ai-status.sh handoff`. A passing quick check on the pull request is enough to hand off. Do not wait for the full check: it starts only after approval, so waiting for it would never end.
 3. The reviewer checks that exact SHA. Reviewers do not edit, commit, push, amend, rebase, or change the candidate branch. Approval records `REVIEWED_SHA`, which must exactly equal `CANDIDATE_SHA`.
-4. The GitHub bus records CI and merge only when the PR head is the same candidate SHA. A later push invalidates review/CI evidence and returns the task to `in_progress`.
+4. After approval the GitHub bus starts the full check once for that SHA and merges only when it passed (see below). It records CI and merge only when the PR head is the same candidate SHA. A later push needs a fresh handoff, a new review and a new full check.
 5. A merged task with `required_acceptance` enters `acceptance`; record each required key through `record-acceptance`. Tasks with no outstanding acceptance evidence become `done` automatically after the same-SHA merge.
 
 Never call `done` directly. Never use branch-only, a merged commit message, or a stale CI run as a substitute for candidate evidence.
+
+## Quick check and full check
+
+| | Quick check | Full check |
+| --- | --- | --- |
+| When | every push to the pull request | once per approved SHA |
+| Started by | GitHub | the GitHub bus, or a person with `workflow_dispatch` |
+| Decides | whether the candidate is worth reviewing | whether it may merge |
+| Board fields | `quick_check_status` | `full_check_status`, `full_check_run_url` |
+
+Until `ci.yml` has a `quick-checks` job, a pull request run is itself the full check and
+`quick_check_status` stays `not_run`. Hand off after scoped local verification then; do not
+wait for that run.
+
+`ci_status` is the merge gate. It is `success` only when every job in the
+`full_checks` list of `config/ci-check-policy.json` completed with `success` in one
+workflow run of the candidate SHA. A job that is missing, SKIPPED, NEUTRAL, CANCELLED
+or still running, a run of another SHA and a failed GitHub query are not a pass.
+`queued` means that nothing failed and the full check has not passed yet.
+
+- A full check that already passed for the SHA is used as it is, also when a person
+  started it before approval or when the pull request run contained the full jobs.
+  Start one early for a high-risk change.
+- A request that GitHub refuses, a run that does not appear and a cancelled run are
+  tried again with a growing delay. Each request and its reason are in the activity
+  log (`candidate_full_check_*`) and under `full_check` in the bus state. After six
+  requests the task returns to `in_progress` with the last reason.
+- A failed full check returns the task to the owner.
+- A pull request that somebody merged without a passing full check of its SHA is not
+  recorded as merged. A person decides.
 
 During `acceptance` or after `done`, owner `progress` reports behave as `note`:
 they update the message while preserving the candidate, review, CI, merge,
