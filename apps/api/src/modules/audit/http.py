@@ -296,10 +296,11 @@ def register(runtime) -> None:
         )
 
     @router.get("/plans/{plan_id}/source-events", operation_id="list_audit_plan_source_events")
-    def sources(request: Request, plan_id: UUID, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
+    def sources(request: Request, plan_id: UUID, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200),
+                recheck_finding_id: UUID | None = None):
         principal = actor(request)
         return audit.list_sources(principal, plan_id, str(cursor) if cursor is not None else None,
-                                  limit, request.state.correlation_id)
+                                  limit, request.state.correlation_id, recheck_finding_id)
 
     @router.post("/plans/{plan_id}/samples", status_code=201, operation_id=SAMPLE)
     async def sample(request: Request, plan_id: UUID):

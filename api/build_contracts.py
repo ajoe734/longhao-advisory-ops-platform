@@ -904,7 +904,9 @@ op('M14','post','/audit/plans/{plan_id}/population-gaps','record_audit_populatio
 op('M14','post','/audit/plans/{plan_id}/access-requests','request_audit_access','AuditAccessRequestCreate','AuditPlanDetail','計畫主查申請限目的及範圍之受限證據調閱權限',audit_roles,cas=True,status=201,event=audit_event)
 op('M14','get','/audit/plans/{plan_id}/access-requests','list_audit_access_requests',None,'AuditAccessRequestList','查閱受限證據調閱申請與核定歷程',f'{audit_roles},compliance_supervisor')
 op('M14','post','/audit/plans/{plan_id}/access-requests/{request_id}/decision','decide_audit_access','AuditAccessRequestDecision','AuditAccessRequestList','具權限且非申請人之主管核定或駁回限目的調閱申請','compliance_supervisor',cas=True,event=audit_event)
-op('M14','get','/audit/plans/{plan_id}/source-events','list_audit_plan_source_events',None,'AuditScopedSourceList','在核准主體及期間內找可抽樣的原始稽核事件',audit_roles,etag=False,extra_params=audit_cursor)
+op('M14','get','/audit/plans/{plan_id}/source-events','list_audit_plan_source_events',None,'AuditScopedSourceList','在核准主體及期間內找可抽樣的原始稽核事件',audit_roles,etag=False,
+   extra_params=audit_cursor+[{'name':'recheck_finding_id','in':'query','required':False,'schema':U,
+      'description':'指定待複查缺失時，僅供已獲計畫授權的獨立複查員查詢最新改善提交後同主體的受限事件。'}])
 op('M14','post','/audit/plans/{plan_id}/samples','sample_audit_evidence','AuditSamplingRequest','AuditPlanDetail','選樣並保存原始事件快照與實際工時',audit_roles,cas=True,status=201,event=audit_event)
 op('M14','get','/audit/plans/{plan_id}/samples/{sample_id}/evidence','read_audit_sample_evidence',None,'AuditSourceSnapshot','唯讀查閱核准範圍內的精確版本證據',audit_roles,etag=False)
 op('M14','post','/audit/plans/{plan_id}/evidence-pack','seal_audit_evidence_pack','AuditReason','AuditPlanDetail','封存證據索引、工時與查核範圍',audit_roles,cas=True,event=audit_event)

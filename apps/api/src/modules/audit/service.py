@@ -277,11 +277,15 @@ class AuditService:
             "next_cursor": str(page[-1][0]) if start + limit < len(visible) else None,
         }
 
-    def list_sources(self, actor: Principal, plan_id: UUID, cursor: str | None, limit: int, correlation: str) -> dict:
+    def list_sources(self, actor: Principal, plan_id: UUID, cursor: str | None, limit: int, correlation: str,
+                     recheck_finding_id: UUID | None = None) -> dict:
         record = self._record(actor, plan_id)
         _plan_visibility(record, actor)
         if record["approval"] is None:
             raise PlatformError(409, "AUDIT_SCOPE_APPROVAL_REQUIRED")
+        if recheck_finding_id is not None:
+            finding = self._review_target(record, actor, str(recheck_finding_id))
+            return self.evidence.page(actor, record, cursor, limit, correlation, restricted_review=finding)
         return self.evidence.page(actor, record, cursor, limit, correlation)
 
     def read_evidence(self, actor: Principal, plan_id: UUID, sample_id: UUID, correlation: str | None = None) -> dict:
@@ -690,13 +694,17 @@ class AuditService:
         row["state"] = "submitted"
         return self._complete(record, cmd, actor, "remediate", focus_id=row["id"], finding=row)
 
-    def _review(self, record, cmd: Command, actor: Principal) -> HandlerResult:
+    def _review_target(self, record: dict, actor: Principal, finding_id: str) -> dict:
         self._reviewer(record, actor)
-        row = _item(record["findings"], cmd.payload["finding_id"], "AUDIT_FINDING_NOT_FOUND")
+        row = _item(record["findings"], finding_id, "AUDIT_FINDING_NOT_FOUND")
         if str(actor.actor_id) == row["owner_id"]:
             raise PlatformError(403, "AUDIT_INDEPENDENT_REVIEW_REQUIRED")
         if record["state"] not in {"fieldwork", "evidence_ready"} or row["state"] != "submitted":
             raise PlatformError(409, "AUDIT_FINDING_STATE_CONFLICT")
+        return row
+
+    def _review(self, record, cmd: Command, actor: Principal) -> HandlerResult:
+        row = self._review_target(record, actor, cmd.payload["finding_id"])
         body = {key: value for key, value in cmd.payload.items() if key != "finding_id"}
         if not audit_schema("AuditFindingReview").is_valid(body) or not body["note"].strip():
             raise PlatformError(422, "AUDIT_INVALID_REQUEST")

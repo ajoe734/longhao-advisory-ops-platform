@@ -240,8 +240,17 @@ class M14AuditEvidence:
             raise PlatformError(422, "AUDIT_INVALID_REQUEST", "請選取最新改善提交後至複查時點的事件，排除複查員本人產生的事件。無樣本缺件底稿只接受核定主體的非讀取事件。有樣本時限原主體或同類型、同動作的內部新案件。讀取樣本只接受可識別的他人同動作讀取，寫入樣本只接受非讀取事件。")
         return [snapshots[key] for key in ids]
 
-    def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str) -> dict:
-        visible = list(islice(self._rows(actor, plan, cursor, correlation_id), limit + 1))
+    def page(self, actor: Principal, plan: dict, cursor: str | None, limit: int, correlation_id: str,
+             *, restricted_review: dict | None = None) -> dict:
+        if restricted_review is None:
+            rows = self._rows(actor, plan, cursor, correlation_id)
+        else:
+            if not _restricted_granted(plan, actor):
+                raise PlatformError(409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
+            scope = self._recheck_scope(actor, plan, restricted_review)
+            candidates = self._rows(actor, plan, cursor, correlation_id, recheck=scope)
+            rows = (row for row in candidates if row["classification"] == "aml_restricted")
+        visible = list(islice(rows, limit + 1))
         # A continuation token references only a row the caller is allowed to see.
         return {
             "items": [{field: row[field] for field in _SAFE_FIELDS} for row in visible[:limit]],

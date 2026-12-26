@@ -13860,6 +13860,11 @@ paths:
         schema: *id001
       - *id006
       - *id007
+      - name: recheck_finding_id
+        in: query
+        required: false
+        schema: *id001
+        description: 指定待複查缺失時，僅供已獲計畫授權的獨立複查員查詢最新改善提交後同主體的受限事件。
       x-module: M14
       x-allowed-roles:
       - internal_auditor

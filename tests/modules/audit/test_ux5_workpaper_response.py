@@ -710,12 +710,14 @@ def test_independent_write_candidates(case, request, schemas):
                     fresh_event(client, path, aggregate_id=str(uuid4()))):
         refused(runtime, lambda: close(invalid), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
     if mode == "restricted":
+        params = {"recheck_finding_id": case["finding_id"]}
+        route = path + "/source-events"
+        denied(get(client, route, REVIEWER, **params), 409, "AUDIT_RESTRICTED_ACCESS_REQUIRED")
         grant_sample_access(client, path, LEAD, version)
         version += 2
         outside = fresh_event(client, path, classification="aml_restricted", aggregate_id=str(uuid4()))
         refused(runtime, lambda: close(outside), 422, "AUDIT_INVALID_REQUEST", plan_path=path)
-        params = {"recheck_finding_id": case["finding_id"]}
-        route = path + "/source-events"
+        fresh_event(client, path, classification="aml_restricted", actor_id=identity(client, REVIEWER))
         items = checked(get(client, route, REVIEWER, **params), 200, schemas, "AuditScopedSourceList")["items"]
         assert [item["id"] for item in items] == [restricted]
         assert "actor_id" not in items[0]
@@ -730,6 +732,8 @@ def test_independent_write_candidates(case, request, schemas):
         valid = fresh_event(client, path)
     closed = checked(close(valid), 200, schemas, "AuditPlanDetail")
     assert closed["findings"][0]["state"] == "closed"
+    if mode == "restricted":
+        denied(get(client, route, REVIEWER, **params), 409, "AUDIT_FINDING_STATE_CONFLICT")
     assert closed["workpapers"] == plan["workpapers"]
     assert closed["evidence_pack"] == plan["evidence_pack"]
     checked(post(client, path + "/reports", {"note": "正式報告"}, version=version + 1), 201, schemas)
