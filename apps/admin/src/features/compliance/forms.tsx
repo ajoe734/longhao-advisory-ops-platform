@@ -1,9 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
-import { ComplianceApi, ComplianceError, denied, type AcceptedReceipt, type Decision, type Evidence, type Material, type Operation, type PolicyBoard, type PolicyLine } from "./api";
+import { ComplianceApi, ComplianceError, denied, type AcceptedReceipt, findingCategories, type Decision, type Evidence, type Filing, type Material, type Metrics, type Operation, type PolicyLine, type RecordView, type UsageReview } from "./api";
 
-type RecordView = Material | PolicyBoard;
 type Prepared<T> = { body: object; verifyResult: (saved: T, actor?: string) => boolean };
 type Intent<T> = {
   operation: Operation;
@@ -31,6 +30,7 @@ type Result<T> = { saved: T; message: string } | { denied: ComplianceError };
 type DraftFields = Record<string, string>;
 type DraftTarget =
   | { action: string; row: Material["versions"][number] }
+  | { usage: string; row?: undefined }
   | { policy: Pick<PolicyLine, "service_scope" | "document">; actorId?: string; row?: PolicyLine["versions"][number] };
 type Editor = () => { dirty: boolean; save: () => void };
 
@@ -42,6 +42,10 @@ function draftKey(view: RecordView, target: DraftTarget, operation: Operation, p
     const { service_scope, document } = target.policy;
     if (!principal || principal.actor !== target.actorId) return;
     return JSON.stringify([principal.tenant, principal.actor, service_scope, document, operation, ...version]);
+  }
+  if ("usage" in target) {
+    return "material_id" in view && principal
+      ? JSON.stringify([principal.actor, principal.tenant, view.material_id, operation, target.usage, view.version]) : undefined;
   }
   if ("id" in view) return JSON.stringify([principal?.actor, view.tenant_id, view.id, view.created_by, target.action, ...version]);
 }
@@ -71,14 +75,16 @@ function slotFor<T>(api: ComplianceApi, resource: string): Slot<T> {
 // Sample the mounted controls only when leaving. Cancellation changes neither
 // the selection nor the controls, including evidence and the chosen decision.
 export function leaveMaterial(api: ComplianceApi, id: string) {
-  return leaveEditors(slotFor<Material>(api, `/materials/${id}`), "此素材");
+  return leaveEditors([slotFor<Material>(api, `/materials/${id}`), slotFor<UsageReview>(api, reviewPath(id))], "此素材");
 }
 
-export function leaveEditors<T>(slot: Slot<T>, subject: string) {
-  if (!slot.editors) return true;
-  const edits = Array.from(slot.editors.keys(), read => read());
+export const reviewPath = (id: string) => `/materials/${id}/usage-review`;
+
+export function leaveEditors(slots: Array<{ editors?: Map<Editor, string | undefined> }>, subject: string) {
+  const editors = slots.flatMap(slot => Array.from(slot.editors ?? []));
+  const edits = editors.map(([read]) => read());
   if (edits.some(edit => edit.dirty)) {
-    const notice = Array.from(slot.editors.values()).includes(undefined)
+    const notice = editors.some(([, key]) => key === undefined)
       ? "無法核對登入身分，離開後須重新填寫。"
       : "同版文字將暫存，選項與證據須重新填寫。";
     if (!window.confirm(`有尚未送出的變更，確定離開${subject}？${notice}`)) return false;
@@ -112,7 +118,11 @@ const labelKey = (value: string) => textField(value) && !Object.hasOwn(Object.pr
 const validEvidence = (asset: Evidence) => objectRow(asset)
   && [asset.asset_id, asset.sha256, asset.label].every(textField);
 const validDecision = (record: Decision) => objectRow(record) && labelKey(record.decision)
-  && textField(record.actor_id) && textField(record.reason) && optionalText(record.at) && validEvidence(record.evidence);
+  && textField(record.actor_id) && textField(record.reason) && optionalText(record.at) && validEvidence(record.evidence)
+  && (record.findings === undefined || (Array.isArray(record.findings) && record.findings.every(item => objectRow(item)
+    && labelKey(item.category) && [item.location, item.comment].every(textField)
+    && (item.claim_index === null || Number.isSafeInteger(item.claim_index)))))
+  && (record.filing === undefined || (objectRow(record.filing) && [record.filing.requirement, record.filing.basis].every(textField)));
 const validRevision = (row: PolicyLine["versions"][number] | Material["versions"][number]) =>
   objectRow(row) && Number.isSafeInteger(row.revision) && textField(row.revision_sha256)
   && labelKey(row.state) && textField(row.created_by) && labelKey(row.service_scope)
@@ -126,9 +136,14 @@ function validPolicyLine(line: PolicyLine) {
   return line.versions === null || (Array.isArray(line.versions) && line.versions.every(row =>
     validRevision(row) && labelKey(row.document) && textField(row.change_summary)
     && [row.applicability, row.system_impact, row.filing_note].every(optionalText)
-    && validEvidence(row.document_evidence) && validEvidence(row.training_evidence)
+    && validEvidence(row.document_evidence) && (row.training_evidence === null || validEvidence(row.training_evidence))
     && (row.filing_receipt === null || validEvidence(row.filing_receipt))
-    && (row.decision === null || validDecision(row.decision))));
+    && (row.decision === null || validDecision(row.decision))
+    && [row.change_source, row.transition, row.activation].every(item => item === undefined || objectRow(item))
+    && [row.impacts, row.supplements].every(list => list === undefined || (Array.isArray(list) && list.every(objectRow)))
+    && (!row.activation || validEvidence(row.activation.evidence))
+    && (row.supplements ?? []).every(item => [item.training_evidence, item.filing_receipt]
+      .every(asset => asset === null || validEvidence(asset)))));
 }
 
 function validUse(use: Material["uses"][number]) {
@@ -137,12 +152,60 @@ function validUse(use: Material["uses"][number]) {
     && [use.revision, use.cost_twd_cents, use.opportunities, use.conversions].every(Number.isSafeInteger)
     && validEvidence(use.evidence) && validEvidence(use.approval_evidence)
     && Array.isArray(use.policy_versions) && use.policy_versions.every(ref => objectRow(ref)
-      && labelKey(ref.document) && Number.isSafeInteger(ref.revision) && textField(ref.revision_sha256));
+      && labelKey(ref.document) && Number.isSafeInteger(ref.revision) && textField(ref.revision_sha256))
+    && (use.activity === undefined || (objectRow(use.activity) && Array.isArray(use.activity.speakers)
+      && use.activity.speakers.every(objectRow) && Array.isArray(use.activity.consent_refs)));
+}
+
+const validMetrics = (list: Metrics[]) => Array.isArray(list) && list.every(metrics => objectRow(metrics)
+  && [metrics.source_ref, metrics.first_used_at, metrics.last_used_at].every(textField)
+  && [metrics.uses, metrics.cost_twd_cents, metrics.opportunities, metrics.conversions].every(Number.isFinite)
+  && [metrics.conversion_rate_bps, metrics.cost_per_conversion_twd_cents].every(n => n === null || Number.isFinite(n)));
+
+const validFiling = (filing: Filing) => objectRow(filing) && labelKey(filing.status)
+  && Array.isArray(filing.history) && filing.history.every(item => objectRow(item)
+    && [item.requirement, item.basis, item.actor_id, item.at].every(textField)
+    && (item.receipt === null || validEvidence(item.receipt)));
+
+// An incomplete review must not read as "nothing live" or "everything stopped".
+function validReview(view: UsageReview, path: string) {
+  const observed = (list: UsageReview["deviations"][number]["observations"]) => Array.isArray(list) && list.every(item =>
+    objectRow(item) && [item.channel, item.placement_ref, item.content, item.content_sha256, item.observed_at].every(textField)
+    && Array.isArray(item.differences) && item.differences.every(labelKey));
+  return textField(view.material_id) && path === reviewPath(view.material_id) && typeof view.new_use_blocked === "boolean"
+    && view.allowed_actions.every(item => objectRow(item) && [item.action, item.subject_id].every(textField)
+      && (item.target_id === null || textField(item.target_id)))
+    && objectRow(view.policy_status) && validMetrics(view.matched_metrics_by_source)
+    && Array.isArray(view.uses) && view.uses.every(use => validUse(use) && labelKey(use.content_status) && validFiling(use.filing)
+      && Array.isArray(use.checks) && use.checks.every(objectRow)
+      && (use.match === null || (objectRow(use.match) && observed(use.match.observations)))
+      && (use.confirmation === null || (objectRow(use.confirmation) && validEvidence(use.confirmation.evidence))))
+    && Array.isArray(view.deviations) && view.deviations.every(item => objectRow(item) && textField(item.id) && textField(item.opened_at)
+      && ["deviation", "withdrawal"].includes(item.kind) && ["open", "closed"].includes(item.state)
+      && objectRow(item.approval) && (item.use === null || validUse(item.use)) && observed(item.observations) && validFiling(item.filing)
+      && (item.withdrawal === null || validDecision(item.withdrawal))
+      && (item.escalation === null || objectRow(item.escalation))
+      && (item.closure === null || (objectRow(item.closure) && validEvidence(item.closure.evidence)))
+      && Array.isArray(item.targets) && item.targets.every(validTarget));
+}
+
+function validTarget(target: UsageReview["deviations"][number]["targets"][number]) {
+  if (!objectRow(target) || ![target.id, target.channel, target.placement_ref, target.last_observed_at].every(textField)
+      || !Array.isArray(target.differences) || !target.differences.every(labelKey)) return false;
+  const { takedown, status } = target;
+  if (takedown === null) return status === "pending";
+  return objectRow(takedown) && [takedown.request_id, takedown.requested_by, takedown.requested_at, takedown.reason].every(textField)
+    && Array.isArray(takedown.lookups) && takedown.lookups.every(item => objectRow(item) && textField(item.at))
+    && (takedown.receipt === null ? status === "unknown" : status === "stopped" && objectRow(takedown.receipt)
+      && [takedown.receipt.reference, takedown.receipt.stopped_at].every(textField)
+      && (takedown.receipt.evidence === undefined || validEvidence(takedown.receipt.evidence)));
 }
 
 function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
   if (!objectRow(view) || !Number.isSafeInteger(view.version) || view.version < 1
-      || !Array.isArray(view.allowed_actions) || !view.allowed_actions.every(textField)) return false;
+      || !Array.isArray(view.allowed_actions)) return false;
+  if ("material_id" in view || path.endsWith("/usage-review")) return "material_id" in view && validReview(view, path);
+  if (!view.allowed_actions.every(textField)) return false;
   if (path === "/policies") {
     return "lines" in view && Array.isArray(view.lines) && view.lines.every(validPolicyLine)
       && objectRow(view.service_gates) && Array.isArray(view.service_gates.items)
@@ -160,10 +223,10 @@ function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
       && [row.purpose, row.audience, row.channel].every(labelKey) && optionalText(row.submitted_at)
       && validEvidence(row.content_evidence) && Array.isArray(row.decisions) && row.decisions.every(validDecision))
     && Array.isArray(view.uses) && view.uses.every(validUse)
-    && Array.isArray(view.metrics_by_source) && view.metrics_by_source.every(metrics => objectRow(metrics)
-      && [metrics.source_ref, metrics.first_used_at, metrics.last_used_at].every(textField)
-      && [metrics.uses, metrics.cost_twd_cents, metrics.opportunities, metrics.conversions].every(Number.isFinite)
-      && [metrics.conversion_rate_bps, metrics.cost_per_conversion_twd_cents].every(n => n === null || Number.isFinite(n)));
+    && view.versions.every(row => row.claims === undefined || (Array.isArray(row.claims) && row.claims.every(claim =>
+      objectRow(claim) && textField(claim.text) && labelKey(claim.kind))))
+    && (view.claim_gaps === undefined || (Array.isArray(view.claim_gaps) && view.claim_gaps.every(objectRow)))
+    && validMetrics(view.metrics_by_source);
 }
 
 export function useCommands<T extends RecordView>(api: ComplianceApi, resource: string, options: {
@@ -178,6 +241,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   const [restricted, setRestricted] = useState(false);
   const [notice, setNotice] = useState("");
   const [last, setLast] = useState("尚未查詢");
+  const materialId = /^\/materials\/([^/]+)/.exec(resource)?.[1];
   const [reading, setReading] = useState(!create);
   const [read, setRead] = useState(() => create ? undefined : { lookup: false });
   const startRead = (lookup: boolean) => {
@@ -236,7 +300,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
         const { body, principal, verifyResult } = original.request;
         const proof = await api.lookupReceipt({
           operation: original.operation, key: original.key, version: original.version,
-          materialId: original.owner?.id, body, principal,
+          materialId: original.owner?.id ?? materialId, body, principal,
         }, (result, actor) => validRecord(result, resource, original.owner) && verifyResult(result as T, actor), abort.signal);
         if (stale() || proof.kind !== "accepted") return;
         accepted = proof;
@@ -291,7 +355,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
         : <p role="alert">版本衝突，尚未取得新版。<button type="button" onClick={reload}>查詢原筆</button></p>
     )}
   </>;
-  return { current: restricted ? undefined : current, commands, panel, reload };
+  return { current: restricted ? undefined : current, commands, panel, reload, failed: !!error || restricted };
 }
 
 function applyFields(form: HTMLFormElement, fields: DraftFields) {
@@ -339,7 +403,7 @@ function Conflict<T extends RecordView>({ attempt, current, conflictForm, finish
 
 export function ActionForm<T extends RecordView>({ commands, prepare, complete, children, draft, ...intent }: Intent<T> & {
   commands: Commands<T>; prepare: (data: FormData) => Promise<Prepared<T>>;
-  complete: string; children?: ReactNode;
+  complete: string | ((saved: T) => string); children?: ReactNode;
   draft?: DraftTarget;
 }) {
   const { api, slot, current, attempt } = commands;
@@ -409,7 +473,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
           || !prepared.verifyResult(saved, original.request.principal?.actor)) throw new Error();
       observeVersion(api, commands.resource, saved);
       delete slot.attempt;
-      slot.notify?.({ saved, message: complete });
+      slot.notify?.({ saved, message: typeof complete === "string" ? complete : complete(saved) });
     } catch (failure) {
       if (slot.attempt !== original) return;
       const http = failure instanceof ComplianceError ? failure : undefined;
@@ -444,8 +508,21 @@ export function sameEvidence(left: Evidence, right: Evidence) {
 export function value(data: FormData, key: string): string {
   return String(data.get(key) ?? "").trim();
 }
-export function Text({ name, label, initial, maxLength = 160 }: { name: string; label: string; initial?: string; maxLength?: number }) {
-  return <label>{label}<input name={name} required maxLength={maxLength} defaultValue={initial} /></label>;
+export function Text({ name, label, initial, maxLength = 160, required = true }: {
+  name: string; label: string; initial?: string; maxLength?: number; required?: boolean;
+}) {
+  return <label>{label}<input name={name} required={required} maxLength={maxLength} defaultValue={initial} /></label>;
+}
+export function When({ name, label, initial, required = false }: { name: string; label: string; initial?: string; required?: boolean }) {
+  return <label>{label}（臺北時間）<input name={name} type="datetime-local" step="1" required={required}
+    defaultValue={initial && taipei(initial)} /></label>;
+}
+// Written the way the field itself normalizes it, or an untouched form would look edited.
+const taipei = (at: string) => new Date(Date.parse(at) + 8 * 3_600_000).toISOString().slice(0, 19).replace(/:00$/, "");
+// The field has no zone of its own. Every date on these pages is Taipei time, whatever the browser's zone is.
+export function moment(data: FormData, key: string) {
+  const text = value(data, key);
+  return text ? new Date(`${text.length === 16 ? text + ":00" : text}+08:00`).toISOString() : undefined;
 }
 export function Notes({ name, label, initial, maxLength = 2000, required = true }: {
   name: string; label: string; initial?: string; maxLength?: number; required?: boolean;
@@ -465,5 +542,9 @@ export function Asset({ evidence }: { evidence: Evidence }) {
 export function DecisionRecord({ decision }: { decision: Decision }) {
   const labels = { approve: "核准", return: "退修", withdraw: "撤回" };
   return <p>{labels[decision.decision]} · {decision.at} · {decision.actor_id}<br />
-    {decision.reason}<br /><Asset evidence={decision.evidence} /></p>;
+    {decision.reason}<br /><Asset evidence={decision.evidence} />
+    {decision.findings?.map((item, index) => <span key={index}><br />
+      {item.claim_index === null ? "" : `宣稱 ${item.claim_index + 1} · `}{item.location} · {findingCategories[item.category]} · {item.comment}</span>)}
+    {decision.filing && <><br />送件／備查判斷：{decision.filing.requirement === "required" ? "需要" : "不需要"} · {decision.filing.basis}</>}
+  </p>;
 }
