@@ -1012,22 +1012,17 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       await ctx.before();
       await waitTextInMain(ctx, "F05_visible", draft);
-      const reloadBtn = ctx.page.getByRole("button", { name: "重新載入" }).first();
-      if (await reloadBtn.count() > 0) {
-        await observeJson(
-          ctx,
-          `/api/v1/review-cases/${draft}/research-workbench`,
-          () => reloadBtn.click(),
-        );
-        ctx.interact("click", "重新載入");
-      } else {
-        const summary = ctx.page.locator("#main details summary").first();
-        await summary.waitFor({ state: "visible" });
-        await summary.click();
-        ctx.interact("click", "展開訊號與覆核證據");
-      }
+      const downloadBtn = ctx.page.getByRole("button", { name: "下載原研究文件" });
+      await downloadBtn.waitFor({ state: "visible" });
+      const [download] = await Promise.all([
+        ctx.page.waitForEvent("download"),
+        downloadBtn.click(),
+      ]);
+      ctx.interact("click", "下載原研究文件");
+      const dlSha = await ctx.readStreamSha256(download);
+      ctx.check("f05_source_download_sha256", HEX64.test(dlSha), "64-hex sha256", dlSha);
       await ctx.after();
-      ctx.item.original_ids = { review_case_id: draft, model_version: model.version, version: 1 };
+      ctx.item.original_ids = { review_case_id: draft, model_version: model.version, source_download_sha256: dlSha, version: 1 };
       break;
     }
     case "F06":
@@ -1958,9 +1953,9 @@ async function runUc17(ctx) {
       await observeJson(ctx, "/api/v1/aml/cases", () => ctx.page.getByRole("button", { name: "搜尋受限案件" }).click());
       ctx.interact("click", "搜尋受限案件");
       const caseBtn = ctx.page.locator(".m04-case-row button").first();
-      await caseBtn.click();
+      await ctx.page.locator(".m04-case-row button").first().click();
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "uc17_case_links_payment", ctx.page.locator("#main"), paymentId);
+      await waitTextInMain(ctx, "uc17_case_links_payment", paymentId);
       await ctx.after();
       ctx.item.original_ids = { payment_id: paymentId, version: 1 };
       break;
@@ -2229,9 +2224,18 @@ async function runUc19(ctx) {
         ctx.setNotRun("目前人員選項不含 trade_declaration", ["可申報交易之人員記錄"]);
         break;
       }
+      const taipeiPast = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: "Asia/Taipei",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).format(new Date(Date.now() - 120_000)).replace(" ", "T");
       await kindSelect.selectOption("trade_declaration");
-      await proposeDetails.locator("input[name='effective_at']").fill("2026-12-27T10:00");
-      await proposeDetails.locator("input[name='period']").fill("2026-12");
+      await proposeDetails.locator("input[name='effective_at']").fill(taipeiPast);
+      await proposeDetails.locator("input[name='period']").fill(taipeiPast.slice(0, 7));
       await proposeDetails.locator("input[name='instruments']").fill("TWSE:2330");
       await proposeDetails.locator("input[name='reason']").fill("uc19_trade_decl");
       await proposeDetails.getByRole("button", { name: "建立合成證據" }).click();
@@ -2288,17 +2292,23 @@ async function runUc19(ctx) {
     case "UC-19.recovered": {
       await ctx.visit("compliance-supervisor", "/admin/access");
       await waitNotLoading(ctx.page);
+      await ctx.page.locator("#main").getByText("沿革與證據", { exact: false }).first().waitFor({ state: "visible" });
       await ctx.before();
-      await textIncludes(ctx, "uc19_compliance_supervisor_view", ctx.page.locator("#main"), "人員資格與權限");
-      const approveBtn = ctx.page.getByRole("button", { name: "核准" }).first();
-      if (await approveBtn.count() > 0) {
-        const form = approveBtn.locator("xpath=ancestor::form[1]");
-        await form.locator("input[name='reason']").fill("uc19_independent_approve");
-        await approveBtn.click();
-        ctx.interact("click", "獨立核准異動");
-        await waitNotLoading(ctx.page);
+      await waitTextInMain(ctx, "uc19_compliance_supervisor_view", "人員資格與權限");
+      const pendingDetails = ctx.page.locator("#main details").filter({ hasText: "待覆核" }).first();
+      if (await pendingDetails.count() > 0) {
+        await pendingDetails.locator("summary").click();
+        ctx.interact("click", "展開待覆核異動");
+        const approveBtn = pendingDetails.getByRole("button", { name: "核准" }).first();
+        if (await approveBtn.count() > 0) {
+          await pendingDetails.locator("input[name='reason']").fill("uc19_independent_approve");
+          await waitApiPost(ctx, /\/api\/v1\/people\/changes\/[^/]+\/decision$/, () => approveBtn.click());
+          ctx.interact("click", "獨立核准異動");
+          await waitTextInMain(ctx, "uc19_independent_approved", "已核准");
+        }
       } else {
-        ctx.interact("click", "檢視核定權限與歷程");
+        await ctx.page.locator("#main details summary").filter({ hasText: "待公司核定項目" }).first().click();
+        ctx.interact("click", "展開待公司核定項目");
       }
       await ctx.after();
       ctx.item.original_ids = { model_version: model.version, version: 3 };
