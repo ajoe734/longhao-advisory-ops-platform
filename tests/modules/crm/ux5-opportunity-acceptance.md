@@ -234,3 +234,26 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --tb=short tests/modules/ownershi
 ```
 
 本 VM 禁止啟動預覽與瀏覽器測試服務。1440×900 繁中畫面、正式資料庫行為、同版 CI 及合併後兩項驗收均未在本機認定通過。
+
+## PR #619 退修 G1–G3（Claude 審查 402a370c）
+
+舊候選 `402a370c7debd48a35bab03221cf2400bd7ccb8c`，與 dev 的共同基點 `63967ad1e6b3ffa1c912bcd569de1517384bf50f`。本輪實作與測試版 `093d302f58050c3ac27d865431462303a4202659`。沿用上面的 UC-11-A 至 F 與 S11.1–S11.3 差異表。本輪只調整 M10 判斷、合成來源與回歸，沒有變更 API、事件、權限或 migration。
+
+| 觸發與驗收 | 正式路徑與修正邊界 | 修正前 → 修正後 | 命令與限制 |
+|---|---|---|---|
+| G1，已聯絡 S01 再收 S02、S04 開案後容量額滿 | `apps/api/src/modules/crm/ux_sources.py` 的 `_evaluate` 先檢查用途、授權、聯絡限制與有效需求，再將同目的未結案優先於新案資料、容量及冷卻檢查。保留各項檢查結果。 | 兩案原先都沒有連結，退出 1。c19a1531 兩案通過，退出 0。S11.2 原案列兩筆來源，承辦可見合格事件，缺同意的事件仍不可見。 | 下方 QA 選 `-k g1`。S01/S02 用內建事件並另送無授權事件，S04 以合成容量讀值模擬額滿。 |
+| G2，首期付款失敗重試及次期未有新付款 | `apps/api/src/modules/crm/synthetic_sources.py` 的 `renewal` 以 M02 前後期及 M14 InvoiceLine 的服務、期初、客戶、契約匹配。容許修約前用原服務編號請款。 | dc675486 人工與自動皆誤報 payment_obstacle，第二期誤報 settled，3 failed 退出 1。a5ee35e1 三案通過，退出 0。下期未知及失敗仍交財會，保留原付款 ID。 | 下方選 `-k 'g2 or paid_extension'`。自動旗標由合成 M02 設置。第二期另見 `tests/modules/crm/test_ux5_paid_renewal.py`。 |
+| G3，S05 提案與會談後同約續期 | 同檔 `signals`、`offer`、`_continues`、`conversion_progress`。簽約種子版 offer-2026.11 依 M02 guard_renewal 只能原條件續期，為標準及親帶設專用合成續期方案，保留固定版本、價格、幣別、數量與週期核對。續期以直接後繼服務建立時間、起日及實際啟用權益綁定的付款判定。 | aafe9ae8 新期權益已 active 且對應同筆付款，主管仍得 409 source_conversion_not_effective，退出 1。e78b52e9 主管核准且 state=approved，退出 0。保留 service.py 的事前雙向證據及主管審查。 | 下方 QA 選 `-k g3`。同步 M02、M10、M14 及訂閱時鐘，合成上游 clearance 有效至次期開始後 30 天。真實 HTTP 路由用行程內 TestClient，未接外部供應商。 |
+
+**拒絕結案的非阻擋判定**　維持現行聯絡證據口徑。S01 只記 declined 結案時，`_answered_by` 排除已處理的舊事件，`_cooling_down` 只讀實際活動與聯絡時間。因此翌日新 S02 若有適用授權且無其他限制，仍可能派案。有記聯絡則依版本化冷卻天數抑制推送。拒絕本次方案、撤回聯絡同意及停止行銷是不同紀錄。未獲核定前不從結案時間推定聯絡時間，也不把此口徑視為正式政策。
+
+以下命令從 repo 根目錄執行，以同一批測試重放舊版 M10，保留原工作樹。QA 檔為 `qa/test_ux_v5_opportunity.py`。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+old=$(mktemp -d)
+git archive 402a370c apps/api/src/modules/crm | tar -x -C "$old"
+export OLD_CRM="$old/apps/api/src/modules/crm"
+python3 -c 'import os,modules.crm,pytest; modules.crm.__path__=[os.environ["OLD_CRM"]]; raise SystemExit(pytest.main(["-q","--tb=short","qa/test_ux_v5_opportunity.py","tests/modules/crm/test_ux5_paid_renewal.py","-k","g1 or g2 or g3 or paid_extension"]))'
+python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py tests/modules/crm/test_ux5_paid_renewal.py -k 'g1 or g2 or g3 or paid_extension'
+```
