@@ -3,13 +3,14 @@
 The step-by-step UC-04 cases are in tests/modules/ux5_subscription. The 1440x900 screens are in
 apps/admin/tests/subscription-layout.test.mjs.
 """
-from datetime import timedelta
+from datetime import date, timedelta
 from uuid import uuid4
 
 from longhao_platform import synthetic_seed
 from longhao_platform.synthetic_seed import iso
 from qa.test_ux_v4_matching import auth
 from qa.test_ux_v4_subscriptions import APPLICATIONS, check_and_accept, model_checkout, pay, platform, response_schema, sign  # noqa: F401
+from tests.modules.ux5_subscription.test_ux5_subflow_behavior import STD_SERVICE_CODE, _monthly_review, harness  # noqa: F401
 
 VIEWS = {"company", "external", "customer", "review", "technical", "upcoming", "settled"}
 
@@ -61,6 +62,33 @@ def test_a_case_always_shows_who_acts_next_until_the_website_confirms(platform):
     s.world.tick()
     assert now() == ("settled", None)
     assert len(provider.submissions) == 1
+
+
+def test_first_payment_requires_the_invoiced_service_and_period_to_match(harness):
+    h = harness
+    customer, app, signature, gates = _monthly_review(h)
+    contract = h.accept_app(app, h.model_package_id, signature, gates).body["contract_id"]
+    path = f"{APPLICATIONS}/{app}"
+    period, = h.call("contract-operator", "GET", f"/contracts/{contract}").body["services"]
+    # The payer, amount and service ID match. The line itself is for different terms.
+    end = date.fromisoformat(period["service_period_end"][:10])
+    for mismatch in ({"service_period_end": (end + timedelta(days=1)).isoformat()},
+                     {"service_code": STD_SERVICE_CODE}):
+        intent = h.prepare_payment(customer, app, contract, total="1200.00", line_changes=mismatch)["payment_intent_id"]
+        h.confirm_payment(intent, "1200.00")
+        progress = h.call("contract-operator", "GET", path).body
+        assert progress["payment"] == {"state": "received", "id": intent}
+        assert progress["contract_state"] == "accepted" and progress["waiting_on"] == "payment"
+        assert not progress["entitlement"]["active_ids"] and h.submissions_for(app) == []
+        assert h.call("finance-operator", "GET", f"/finance/payments/{intent}/trace").body["payment_state"] == "paid"
+
+    paid = h.pay_contract(customer, app, contract, total="1200.00")
+    h.world.tick()
+    activated = h.call("member-a", "GET", path).body
+    assert activated["payment"] == {"state": "confirmed", "id": paid["payment_id"]}
+    assert activated["contract_id"] == contract and activated["service_period"]["ends_at"] == period["service_period_end"]
+    assert activated["entitlement"]["state"] == "active" and activated["waiting_on"] is None
+    assert len(h.submissions_for(app)) == 1
 
 
 def test_the_acceptor_reads_the_exact_case_and_returns_or_declines_it_traceably(platform):

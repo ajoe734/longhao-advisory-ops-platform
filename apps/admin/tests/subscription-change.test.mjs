@@ -176,6 +176,19 @@ test("S04.1 tracks the same unanswered renewal payment through confirmation with
   assert.deepEqual(ui.posts, []);
 });
 
+test("S04.1 keeps an unmatched receipt with finance after company acceptance", async t => {
+  const value = { ...progress, state: "accepted", company_acceptance: "accepted", contract_id: contractId,
+    contract_state: "accepted", payment: { state: "received", id: uuid(20) }, waiting_on: "payment" };
+  const ui = openCase(t, { value });
+  await ui.waitFor("原款項 " + uuid(20));
+  const row = matrix(ui, "財會收款");
+  assert.equal(row.dataset.blocking, "true");
+  assert.match(row.textContent, /已收款.*核對契約.*查核原交易.*請勿再次付款/);
+  assert.doesNotMatch(row.textContent, /必須承接/);
+  assert.equal(row.querySelector("a"), null);
+  assert.deepEqual(ui.posts, []);
+});
+
 test("recovery is offered to contract operators and a refusal keeps the same request key", async t => {
   const legendflow = { state: "unknown", receipt: null, event_ref: "legendflow-activation:1", submitted_at: at, last_checked_at: at,
     next_check_at: at, escalation_required_at: null, backfilled_at: null };
