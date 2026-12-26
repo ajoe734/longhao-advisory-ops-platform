@@ -115,3 +115,15 @@ def test_catalog_exchanges_and_events_match_the_registered_contract(synced):
         assert event.event_type.startswith("portfolio.catalog_")
         schema = ROOT / f"events/schemas/{event.event_type}.v1.schema.json"
         Draft202012Validator(json.loads(schema.read_text())).validate(event.envelope())
+
+
+def test_disconnected_catalog_never_exposes_an_approval():
+    from test_ux5_catalog_subflow_behavior import CatalogHarness
+
+    offline = CatalogHarness(sync=False)
+    with offline.client:
+        row = offline.approve_through_http(offline.ingest(_snapshot()).json())
+        result = offline.check_sync(row).json()
+        assert result["sync_check"] == {"result": "unknown", "reason": "not_connected"}
+        assert result["customer_visible"] is False
+        assert offline.list_public().json()["items"] == []

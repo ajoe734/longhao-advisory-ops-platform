@@ -112,8 +112,6 @@ class PortfolioCatalogService:
         self._clock = clock
         self._service_links = service_links
         self._external_sync = external_sync
-        # Production never shows a listing the external catalogue has not accepted.
-        self._sync_required = external_sync is not None or environment == "production"
 
     # --------------------------------------------------------------- commands
     def ingest_snapshot(
@@ -797,7 +795,7 @@ class PortfolioCatalogService:
                 if tenant != context.tenant_id:
                     continue
                 rows = [state.records[(tenant, row_id)] for row_id in ids]
-                visible = customer_record(rows, now, sync_required=self._sync_required)
+                visible = customer_record(rows, now)
                 if visible is not None:
                     latest_approved.append(visible)
             latest_approved.sort(key=lambda row: row.snapshot["portfolio"]["display_name"])
@@ -1214,7 +1212,7 @@ class PortfolioCatalogService:
             allowed_actions=actions,
             published_listing_version=published.snapshot_version if published else None,
             facts=staff_facts(
-                rows, record, now, sync_required=self._sync_required, sync_connected=self._external_sync is not None,
+                rows, record, now, sync_connected=self._external_sync is not None,
             ),
         )
 
