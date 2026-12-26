@@ -172,6 +172,34 @@ UX5-BONUS 已登記這項缺陷，但它相依本卡，而本卡的 CI 又需要
 
 `91794516` 的全套執行到 76 分鐘時停止，不算通過。當時 compliance 有 1 案在 60 秒內沒等到兩個 PostgreSQL 連線，上表的重跑已通過，判斷是本機負載造成。
 
+### 8bfe62cf：compliance 與 member_portfolio 的失敗沒有重現
+
+`8bfe62cf` 合併 `bbf3943e`（含 UX5-PEOPLE #606）。契約、產生器一致性、文件、SQL 與平台啟動檢查通過：操作 312、schema 582、事件 76。
+
+`ac7403b9` 的全套執行中途停止，compliance 與 member_portfolio 各以失敗結束。當時的 pytest 輸出隨暫存目錄清掉，**失敗案例與原因已無從確認**。兩個 SHA 之間沒有改動這兩組的測試或模組。在負載相近的同一台主機重跑，兩組都通過，因此只能記為「未重現」，不能判定是負載造成或已修正。
+
+| 套件 | `8bfe62cf` 結果 |
+| --- | --- |
+| compliance | 124 通過、7 略過，全部是保留給 hosted workflow 的 PostgreSQL 多連線案例 |
+| member_portfolio | 128 通過、22 預期失敗 |
+| finance、payables、finance_control、ux5_ledger | 39、123、80、42 通過 |
+| `qa/` 的 ledger、people、subscriptions 三檔 | 36 通過 |
+| people | 170 通過 |
+| bonus | 1 失敗、7 通過、12 預期失敗，同一個 M12 拆分案例 |
+| refund | 1 失敗、18 通過、21 預期失敗，見下節 |
+| ux5_subscription | 1 失敗、71 通過、3 預期失敗，見下節 |
+
+另在暫存 clone 對 `8bfe62cf` 套用本文件的待釋出差異，不含 M12，沒有推送：
+
+| 檢查 | 套用後 |
+| --- | --- |
+| `tests/e2e/ux5_uat` 離線全套，命令同 CI | 1194 通過、0 略過 |
+| refund、ux5_subscription 的兩個整年認列案例 | 通過 |
+
+同一份差異以 `patch --dry-run` 也能套在 `bb06bbfc`（UX5-CATALOG）、`65b91884`（UX5-SUBSCRIPTION）、`f37bd10f`（UX5-SERVICE）與 `fd6ec34f`（dev）。這只證明套得上，不代表在那些版本通過。
+
+未執行：其餘模組目錄與 `qa/` 全部檔案在 `8bfe62cf` 的結果、1440×900 真實瀏覽器。hosted CI 由推送後的執行提供。
+
 ### 兩個跨模組期望值仍是整年認列
 
 這兩案由本卡改成按日認列後失敗。終止契約仍排除在外，筆數與例外數都正確，只有金額期望沿用「第一個月認列整年」。
