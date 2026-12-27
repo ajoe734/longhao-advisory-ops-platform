@@ -308,3 +308,26 @@ python scripts/validate_docs.py
 ```
 
 raw.log 5 過。cross.log 26 過、1 略過（舊 host 專用，已在 raw 跑），含 PG 重啟、M13 開案、歷史口徑、畫面離線收據。types.log 通過、ui.log 146 過。check_contract_generator_parity.log、validate_contracts.log、validate_docs.log 通過，335 operations、657 schemas、76 events、607 正例、614 負例、257 驗收案例。未重跑全庫或完整會員套件。後續提交僅補本檔。最終候選 SHA、組裝 tree 與同版 hosted Chrome 收據由交接引用，前輪圖片不代替本輪。保留 UX5-MEMBER 的 UX5-RESEARCH 相依、operational_acceptance_sha、ux_v5_acceptance_report 及供應商驗收。
+
+## 第七輪 S · 台北凌晨的指標期間
+
+Claude 在 PR #668 退修 `107f594da165bb241ae62789c3c57b267c7e01d7`（基準 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`）。`3c800a4237e17e1c9a3312b58ecae37e3ff9df05` 僅修 tests/modules/member_portfolio/test_ux5_recorded_gap_fix.py。台北 00:00 至 08:00 前，UTC 日期的次日正是台北當日，作為排他終點會排除剛生效的契約。round3 的 metric、round4 的 current、round6 的 coverage 均依查詢時點 `at.astimezone(TAIPEI).date()` 建立前一天至次日的半開期間。沿用 analytics.domain 的 TAIPEI、Period 及 ModuleFacts._dedicated_member_metric，保留 as_of、原斷言與所有篩選。未改產品、接合包、契約或 migration。
+
+在兩版隔離複本的倉庫根目錄套用相同 complete-flow.patch，Python 3.12，沿用上文 run13 與 PYTHONPATH。一般時段另用隔離安裝的 time-machine 3.6.0，在 run13 的 pytest.main 前執行下列 Python 行，讓時鐘繼續前進。正式指標查詢照常執行。
+
+```python
+import time_machine
+time_machine.travel("2026-12-27T06:00:00+00:00", tick=True).start()
+```
+
+```bash
+run13 -p no:cacheprovider -q --tb=short "$F" -k 'round6_coverage_period or round4_profile_coverage or round3_assembled_history'
+```
+
+| 組裝版本與台北時間 | 三案結果 | 工作樹 .artifacts/round7 |
+| --- | --- | --- |
+| 107f594d，12/28 00:18 實時 | round3、round4 取樣 StopIteration，round6 終止前為空，3 敗，exit 1 | old.log |
+| 3c800a42，12/28 00:18 實時 | 3 過、0 略過，exit 0 | night.log |
+| 3c800a42，12/27 14:00 模擬 | 3 過、0 略過，exit 0 | day.log |
+
+R 待業務核定並請 steward 接回決策登記。期間內終止目前列 0/1（round6 已驗）。期間結束後、as_of 前才終止時，依現行 as_of 判斷推定也列 0/1，未另跑此情境。兩種口徑均未核定。其餘驗收沿用上輪範圍，未重跑全庫。新候選的 Chrome 收據與審查另由交接記錄，母卡相依與正式驗收維持原狀。
