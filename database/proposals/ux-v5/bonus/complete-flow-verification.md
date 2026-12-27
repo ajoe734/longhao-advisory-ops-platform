@@ -2,13 +2,13 @@
 
 ## 交付邊界及版本
 
-本卡交付一份可重現的同庫修補，供 [UX5-BONUS](../../../../project/ux-v5-workpackets/UX5-BONUS.md) W01–W05 接回。工作分支 `codex2/ux5-bonus-dev-8` 起點 `a4067f57fa163117ccca4e13b54d7f279c756455`。完整修補與入口的提交為 `b4b5f5876de36a085c78a9a5b6bfb9c8e607290f`，後續證據提交的 SHA 以同一 PR head 和原生 handoff 為準。
+本卡交付一份可重現的同庫修補，供 [UX5-BONUS](../../../../project/ux-v5-workpackets/UX5-BONUS.md) W01–W05 接回。工作分支 `codex2/ux5-bonus-dev-8` 起點 `a4067f57fa163117ccca4e13b54d7f279c756455`。完整修補與入口的提交為 `057bd1f535cee3390ed08a16fc2864a1e9309dcd`，後續證據提交的 SHA 以同一 PR head 和原生 handoff 為準。
 
 | 校驗項 | 記錄 |
 |---|---|
 | 套用基準 | `8da16ff86ff1bacd72d298b10f28f764b8e021fe`，原正式分支 `claude/ux5-bonus-dev-8` 同版 |
-| [完整修補](complete-flow.patch) | SHA-256 `bd508bbc6fa72d20574f71cb439cc5dcb9eb98f444402cd6d217f6bc0bed5d3d`，44 檔，+9213 / −4424 |
-| 套用後 Git tree | `fe64aff943c7077b3a8003af03f01ec3bb1ed75e`。以獨立 index 執行 `git read-tree`、`git apply --cached --whitespace=error`、`git write-tree`。與隔離副本的 44 個修補路徑逐檔比對無差異 |
+| [完整修補](complete-flow.patch) | SHA-256 `0dfd4653839dbab3a1b6e1f6963587ab747042954c1ad0d460aae3491d6835dd`，45 檔，+9282 / −4491 |
+| 套用後 Git tree | `89dc95330b3e7c40a50236d0abc975d1dc2f5d89`。以獨立 index 執行 `git read-tree`、`git apply --cached --whitespace=error`、`git write-tree`。與隔離副本的 45 個修補路徑逐檔比對無差異 |
 | dev 相容性 | 另對 `fdf453d0aaa6e8f1ef8df690ddaa90c6aa851c3c` 獨立 index 執行 `git apply --cached --check` 退出 0。新版 2aa55ba7 的五檔衝突及接回對帳見下節。行為實跑依上列固定基準 |
 | 隔離入口 | [test_ux5_bonus_complete_flow.py](../../../../tests/diagnostics/test_ux5_bonus_complete_flow.py) 使用 git archive 後套用、反向檢查、分程序跑測試。僅需本庫完整基準、Python 開發環境、Node 22 和已安裝的 admin 依賴 |
 
@@ -79,6 +79,13 @@ Antigravity 首輪鎖定 `44e25f35a4762a0639b61675a6eac31a27234aba`，舊 patch 
 | F5 · complete-flow.sql | 舊提案 20 條，缺兩表稽核授權，沿用 M12/001 的兩個函式未涵蓋新增條件 | GRANT SELECT 給 longhao_audit。guard_live_run 補品質、週年、追回三項未決阻擋，guard_policy_version_terms 禁止 returned 改狀態。pglast.parse_sql 解析 23 條，parse_plpgsql 逐一解析三個函式，退出 0。未執行 PG |
 
 窄範圍 HTTP 使用下節的安全 C loader 與 `pytest -q --tb=short tests/modules/bonus -k 'gap_g1_unknown or gap_g2_ or gap_g4_ or unknown_lookup_control'`，舊版退出 1，修後退出 0，5 passed、17 deselected。畫面使用 `node --test tests/modules/commissions/*.test.mjs`，舊版退出 1，5 敗 8 過，修後退出 0，13 passed、0 skipped。F5 修前依既有函式及提案差異核對，僅為靜態證據。
+
+### 診斷掛載與契約接回
+
+- 修補中間版 `b4b5f5876de36a085c78a9a5b6bfb9c8e607290f` 已含 F1–F5。原診斷 `python tests/diagnostics/ux5-bonus-policy-basis.py --control` 及 `--compare` 均退出 4（control.log、compare.log）。實測合成平台冷啟動到首次就緒 GET 花 80,973 ms，超過舊診斷的 30 秒 DOM 等待。只先經同一行程內橋接器等候 /health/ready，便能從 #/work 點「財會與獎金」進 #/commissions，單版試算退出 0（timing.log）。UI-24 的 FinanceCommissionsScreen 會載入 CommissionsScreen。
+- 最終版在掛載前等候就緒，保留單版核對。原診斷用兩次單版查詢推測是否共用基礎，現由正式 A/B 按鈕送一次 CommissionPreviewRequest，按 CommissionPreviewResult 驗證雙版、歸因、收入、摘要、延遲回應、失敗復原和零正式副作用。第一次測試錯把同客戶同截止時間的兩筆收入當成兩次 cohort 讀取（abtest，退出 4），改按 service._freeze_basis 的客戶與時間快取核對，仍逐列核對轉換。重跑退出 0（abtest2）。
+- 最新核對的 `origin/dev` 為 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`。直接 `git apply --cached --check` 退出 1，受 #575 影響的五檔為 api/build_contracts.py、api/openapi.yaml、api/schema-index.json、config/rbac-matrix.csv、qa/test-catalog.json。母卡 steward 接回時，在此版匯出樹先排除這五檔套修補，以 8da16ff8 為共同祖先，對產生器、RBAC 和 QA 執行 `git merge-file`。QA 無衝突，前兩項保留新增 M12 lookup_commission_payout，緊接 dev 版 M13 get_service_response_draft 與其擴充角色。兩項衍生 schema 由產生器重建。
+- 隔離接回副本 `compat/` 依上述程序實跑 `python api/build_contracts.py`、`python scripts/check_contract_generator_parity.py`、`python scripts/validate_contracts.py` 皆退出 0，328 operations、638 schemas、75 events、593 正例與 600 反例（generate、cparity、ccontracts）。此對帳用中間版，最終版只增加診斷調整，契約相同。未移動母卡、修改 dev 或宣稱接回副本通過產品套件。
 
 ## 首輪送審前執行紀錄（44e25f35）
 
