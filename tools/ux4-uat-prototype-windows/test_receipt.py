@@ -547,20 +547,25 @@ class PrototypeReceiptTests(unittest.TestCase):
         folder = self.tmp / "all231"
         folder.mkdir()
         _, _, digest = _build_bundle(folder, scope="prototype-all", session_mode="unauthenticated_probe", status="not_run")
-        res = rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="prototype-all")
+        for runner in (None, "1" * 40, rp.EXPECTED_TOOL_SHA, rp.EXPECTED_PRODUCT_SHA):
+            with self.subTest(runner=runner), self.assertRaisesRegex(ValueError, "runner_sha"):
+                rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA,
+                                 product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="prototype-all",
+                                 runner_sha=runner)
+        res = rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="prototype-all")
         self.assertEqual(res["total"], 231)
         self.assertEqual(res["not_run"], 231)
         self.assertFalse(res["browser_pass"])
         self.assertEqual(res["acceptance"], "pending")
 
         with self.assertRaisesRegex(ValueError, "required items cannot be skipped"):
-            rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="prototype-all", reject_not_run=True)
+            rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="prototype-all", reject_not_run=True)
 
     def test_valid_authorized_cdp_passed_bundle(self) -> None:
         folder = self.tmp / "cdp_pass"
         folder.mkdir()
         _, _, digest = _build_bundle(folder, scope="uc01-nav", session_mode="existing_authorized_cdp", status="passed")
-        res = rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
+        res = rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav")
         self.assertEqual(res["passed"], 11)
         self.assertTrue(res["browser_pass"])
 
@@ -623,7 +628,7 @@ class PrototypeReceiptTests(unittest.TestCase):
                 folder.mkdir()
                 _, _, digest = _build_bundle(folder, scope="uc01-nav", session_mode="existing_authorized_cdp", status="passed", mutator=mutate)
                 with self.assertRaisesRegex(ValueError, pattern):
-                    rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
+                    rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav")
 
         # Codex2 R2 Finding 1 exact combined probe MUST be rejected
         fp = self.tmp / "f1_r2_probe"
@@ -639,7 +644,7 @@ class PrototypeReceiptTests(unittest.TestCase):
 
         _, _, dp = _build_bundle(fp, scope="uc01-nav", session_mode="existing_authorized_cdp", status="passed", mutator=mut_r2)
         with self.assertRaises(ValueError):
-            rp.verify_bundle(fp, dp, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
+            rp.verify_bundle(fp, dp, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav")
 
         # R5 Finding 4 (R4-4): UC-21.nav-06 bad destination expected and positive exact-frame/role checks
         imgs21: dict[str, str] = {}
@@ -690,7 +695,7 @@ class PrototypeReceiptTests(unittest.TestCase):
                 folder.mkdir()
                 _, _, digest = _build_bundle(folder, scope=scope, session_mode=mode, status=status, mutator=mutate)
                 with self.assertRaisesRegex(ValueError, pattern):
-                    rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope=scope)
+                    rp.verify_bundle(folder, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope=scope)
 
     def test_mock_cdp_authorized_wrong_dest_wrong_page_and_auth_gate(self) -> None:
         figma_url = f"https://www.figma.com/design/{rp.EXPECTED_PROTOTYPE_FILE_KEY}"
@@ -709,7 +714,7 @@ class PrototypeReceiptTests(unittest.TestCase):
             res = rp.verify_bundle(
                 out_ok, digest,
                 candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA,
-                uat_pr=120, scope="uc01-nav", reject_not_run=True,
+                uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav", reject_not_run=True,
             )
             self.assertEqual(res["passed"], 11)
             self.assertTrue(res["browser_pass"])
@@ -727,8 +732,8 @@ class PrototypeReceiptTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             digest = _wrap_receipt(out_bad, "uc01-nav", proc.returncode)
             with self.assertRaisesRegex(ValueError, "1 failed item"):
-                rp.verify_bundle(out_bad, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
-            integ = rp.verify_bundle(out_bad, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav", allow_item_failures=True)
+                rp.verify_bundle(out_bad, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav")
+            integ = rp.verify_bundle(out_bad, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav", allow_item_failures=True)
             self.assertEqual(integ["failed"], 1)
             self.assertEqual(integ["passed"], 10)
             self.assertFalse(integ["browser_pass"])
@@ -744,7 +749,7 @@ class PrototypeReceiptTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
             self.assertEqual(len(srv_wrong.clicks), 0)
             digest = _wrap_receipt(out_wrong, "uc01-nav", proc.returncode)
-            res = rp.verify_bundle(out_wrong, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
+            res = rp.verify_bundle(out_wrong, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav")
             self.assertEqual(res["not_run"], 11)
             self.assertFalse(res["browser_pass"])
         finally:
@@ -759,7 +764,7 @@ class PrototypeReceiptTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
             self.assertEqual(len(srv_auth.clicks), 0)
             digest = _wrap_receipt(out_auth, "uc01-nav", proc.returncode)
-            res = rp.verify_bundle(out_auth, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
+            res = rp.verify_bundle(out_auth, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav")
             self.assertEqual(res["not_run"], 11)
             self.assertFalse(res["browser_pass"])
         finally:
@@ -828,8 +833,8 @@ class PrototypeReceiptTests(unittest.TestCase):
         f_fail.mkdir()
         _, _, digest = _build_bundle(f_fail, scope="uc01-nav", session_mode="existing_authorized_cdp", status="failed")
         with self.assertRaisesRegex(ValueError, "failed item"):
-            rp.verify_bundle(f_fail, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
-        integ = rp.verify_bundle(f_fail, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav", allow_item_failures=True)
+            rp.verify_bundle(f_fail, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav")
+        integ = rp.verify_bundle(f_fail, digest, candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav", allow_item_failures=True)
         self.assertTrue(integ["integrity_only"])
         self.assertFalse(integ["browser_pass"])
 
@@ -867,7 +872,7 @@ class PrototypeReceiptTests(unittest.TestCase):
         self.assertTrue((out_dir / "prototype.json").is_file())
         rbytes = (out_dir / "prototype-receipt.json").read_bytes()
         with self.assertRaises(ValueError):
-            rp.verify_bundle(out_dir, _sha(rbytes), candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="uc01-nav")
+            rp.verify_bundle(out_dir, _sha(rbytes), candidate_sha=rp.EXPECTED_TOOL_SHA, product_sha=rp.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="uc01-nav")
 
 
 if __name__ == "__main__":

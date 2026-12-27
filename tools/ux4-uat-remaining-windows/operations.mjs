@@ -5826,6 +5826,7 @@ export async function runRemainingSession(args) {
   assert.equal(candidateSha, EXPECTED_TOOL_SHA, "tool SHA mismatch");
   assert.equal(productSha, EXPECTED_PRODUCT_SHA, "product SHA mismatch");
   assert.ok(HEX40.test(runnerSha), "invalid runner SHA");
+  assert.ok(runnerSha !== candidateSha && runnerSha !== productSha, "runner SHA must differ from C and M");
   assert.ok(UUID_RE.test(runId), "invalid run_id");
   assert.equal(uatPr, EXPECTED_UAT_PR, "UAT PR mismatch");
 

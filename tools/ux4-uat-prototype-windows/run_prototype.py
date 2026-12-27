@@ -246,6 +246,7 @@ def check_sha_binding(
     require(product_sha == EXPECTED_PRODUCT_SHA, f"product_sha mismatch: expected {EXPECTED_PRODUCT_SHA}, got {product_sha}")
     require(uat_pr == EXPECTED_UAT_PR and type(uat_pr) is int, f"uat_pr mismatch: expected {EXPECTED_UAT_PR}, got {uat_pr}")
     if require_runner_sha or runner_sha is not None:
+        require(runner_sha not in (candidate_sha, product_sha), "runner_sha must identify the independent DEV-9 runner")
         require(isinstance(runner_sha, str) and HEX40.fullmatch(runner_sha) is not None, f"invalid runner_sha: {runner_sha!r}")
         require(runner_sha != MATRIX_BASE, f"runner_sha must not be legacy MATRIX_BASE {MATRIX_BASE}")
 
@@ -548,6 +549,7 @@ def validate_prototype_data(
     runner_sha: str | None = None,
     folder: Path | None = None,
 ) -> dict[str, object]:
+    check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha, require_runner_sha=True)
     require(isinstance(proto, dict), "prototype.json must be an object")
     require(proto.get("schema") == SCHEMA, f"unexpected prototype schema: {proto.get('schema')!r}")
     require(proto.get("product_sha") == product_sha, "prototype product_sha mismatch")
@@ -558,8 +560,7 @@ def validate_prototype_data(
     check_uuid(proto.get("run_id"), "prototype.run_id")
     require(isinstance(proto.get("runner_sha"), str) and HEX40.fullmatch(proto["runner_sha"]) is not None,
             "invalid prototype.runner_sha")
-    if runner_sha is not None:
-        require(proto["runner_sha"] == runner_sha, "prototype runner_sha mismatch")
+    require(proto["runner_sha"] == runner_sha, "prototype runner_sha mismatch")
     session_mode = proto.get("session_mode")
     require(session_mode in VALID_SESSION_MODES, f"invalid session_mode: {session_mode!r}")
     require(proto.get("credentials_read") is False, "credentials_read must be false")
@@ -670,7 +671,7 @@ def verify_bundle(
     allow_item_failures: bool = False,
     reject_not_run: bool = False,
 ) -> dict[str, object]:
-    check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha)
+    check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha, require_runner_sha=True)
     require(scope in SCOPES, f"unknown scope: {scope}")
     require(HEX64.fullmatch(receipt_sha256) is not None, "invalid receipt sha256")
     require(folder.is_dir(), f"evidence folder not found: {folder}")
@@ -727,8 +728,7 @@ def verify_bundle(
     require(receipt["tool_sha"] == candidate_sha, "receipt tool_sha mismatch")
     require(isinstance(receipt["runner_sha"], str) and HEX40.fullmatch(receipt["runner_sha"]) is not None,
             "invalid receipt runner_sha")
-    if runner_sha is not None:
-        require(receipt["runner_sha"] == runner_sha, "receipt runner_sha mismatch")
+    require(receipt["runner_sha"] == runner_sha, "receipt runner_sha mismatch")
     require(receipt["scope"] == scope, "receipt scope mismatch")
     require(receipt["expected_ids"] == list(SCOPES[scope]), "receipt expected_ids mismatch")
     require(receipt["coverage_sha256"] == COVERAGE_SHA256, "receipt coverage_sha256 mismatch")
@@ -764,7 +764,7 @@ def verify_bundle(
         candidate_sha=candidate_sha,
         product_sha=product_sha,
         uat_pr=uat_pr,
-        runner_sha=receipt["runner_sha"],
+        runner_sha=runner_sha,
         folder=folder,
     )
     require(proto["run_id"] == receipt["run_id"], "run_id mismatch (mixed run)")

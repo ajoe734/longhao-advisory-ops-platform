@@ -950,6 +950,11 @@ class RemainingReceiptTests(unittest.TestCase):
         folder = self.tmp / "all89"
         folder.mkdir()
         _, _, digest = _build_bundle(folder, "remaining-all")
+        for runner in (None, "1" * 40, ro.EXPECTED_TOOL_SHA, ro.EXPECTED_PRODUCT_SHA):
+            with self.subTest(runner=runner), self.assertRaisesRegex(ValueError, "runner_sha"):
+                ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA,
+                                 product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all",
+                                 runner_sha=runner)
         res = ro.verify_bundle(
             folder,
             digest,
@@ -979,7 +984,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
         _, _, d_null = _build_bundle(f_null, "remaining-all", mut_null_dom)
         with self.assertRaisesRegex(ValueError, "has null expected"):
-            ro.verify_bundle(f_null, d_null, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+            ro.verify_bundle(f_null, d_null, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="remaining-all")
 
         # 2. Whitespace / empty string / type mismatch rejected; legitimate 0 and False preserved
         type_cases = [
@@ -1042,7 +1047,7 @@ class RemainingReceiptTests(unittest.TestCase):
                 folder.mkdir()
                 _, _, digest = _build_bundle(folder, scope, mutate)
                 with self.assertRaisesRegex(ValueError, pattern):
-                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope=scope)
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope=scope)
 
         # 3. Legitimate 0 and False and scenario-approved expected 4xx MUST remain accepted
         f_ok = self.tmp / "r3_legit_zero_false_4xx"
@@ -1057,7 +1062,7 @@ class RemainingReceiptTests(unittest.TestCase):
             })
 
         _, _, d_ok = _build_bundle(f_ok, "remaining-all", mut_legit)
-        res_ok = ro.verify_bundle(f_ok, d_ok, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+        res_ok = ro.verify_bundle(f_ok, d_ok, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="remaining-all")
         self.assertEqual(res_ok["passed"], 89)
         self.assertTrue(res_ok["browser_pass"])
 
@@ -1075,7 +1080,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
         _, _, d_repro = _build_bundle(f_repro, "remaining-all", mut_repro)
         with self.assertRaisesRegex(ValueError, "matrix_sha256 mismatch"):
-            ro.verify_bundle(f_repro, d_repro, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+            ro.verify_bundle(f_repro, d_repro, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="remaining-all")
 
         # Individual contract negative cases
         cases = [
@@ -1126,7 +1131,7 @@ class RemainingReceiptTests(unittest.TestCase):
                 folder.mkdir()
                 _, _, digest = _build_bundle(folder, scope, mutate)
                 with self.assertRaisesRegex(ValueError, pattern):
-                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope=scope)
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope=scope)
 
     def test_rejects_missing_and_duplicate_ids(self) -> None:
         f1 = self.tmp / "missing"
@@ -1141,13 +1146,13 @@ class RemainingReceiptTests(unittest.TestCase):
 
         _, _, d1 = _build_bundle(f1, "interactions", drop_last)
         with self.assertRaisesRegex(ValueError, "missing item ids"):
-            ro.verify_bundle(f1, d1, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+            ro.verify_bundle(f1, d1, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions")
 
         f2 = self.tmp / "dup"
         f2.mkdir()
         _, _, d2 = _build_bundle(f2, "interactions", lambda ops, _r, _f: ops["items"].append(dict(ops["items"][0])))
         with self.assertRaisesRegex(ValueError, "duplicate item id"):
-            ro.verify_bundle(f2, d2, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+            ro.verify_bundle(f2, d2, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions")
 
     def test_rejects_wrong_version_target_and_mixed_runs(self) -> None:
         wrong_sha = "0" * 40
@@ -1169,7 +1174,7 @@ class RemainingReceiptTests(unittest.TestCase):
                 folder.mkdir()
                 _, _, digest = _build_bundle(folder, "interactions", mutate)
                 with self.assertRaisesRegex(ValueError, pattern):
-                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions")
 
     def test_rejects_api_only_missing_ui_missing_role_and_bad_skip(self) -> None:
         cases = [
@@ -1187,7 +1192,7 @@ class RemainingReceiptTests(unittest.TestCase):
                 folder.mkdir()
                 _, _, digest = _build_bundle(folder, "interactions", mutate)
                 with self.assertRaisesRegex(ValueError, pattern):
-                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+                    ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions")
 
     def test_f3_r2_combined_probe_rejected_and_valid_non_numeric_versions_accepted(self) -> None:
         # Exact Codex2 R2 Finding 3 probe MUST be rejected
@@ -1206,7 +1211,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
         _, _, d_r2 = _build_bundle(f_r2, "remaining-all", mut_r2)
         with self.assertRaises(ValueError):
-            ro.verify_bundle(f_r2, d_r2, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="remaining-all")
+            ro.verify_bundle(f_r2, d_r2, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="remaining-all")
 
         # Valid non-numeric versions must remain accepted
         for idx, ver in enumerate(("v1", "v2", "synthetic-v1", "ux4-kpi-v2", "m08/m09:subscription:v1", "5f8aa0e9-7f65-47d4-b8ed-ad1953cb225c", "1.2.3")):
@@ -1214,7 +1219,7 @@ class RemainingReceiptTests(unittest.TestCase):
                 folder = self.tmp / f"valid_ver_{idx}"
                 folder.mkdir()
                 _, _, digest = _build_bundle(folder, "interactions", lambda o, _r, _f, v=ver: o["items"][0]["original_ids"].__setitem__("version", v))
-                res = ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+                res = ro.verify_bundle(folder, digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions")
                 self.assertEqual(res["passed"], 5)
                 self.assertTrue(res["browser_pass"])
 
@@ -1230,7 +1235,7 @@ class RemainingReceiptTests(unittest.TestCase):
 
         _, _, nr_digest = _build_bundle(nr_folder, "interactions", set_nr)
         with self.assertRaisesRegex(ValueError, "required items cannot be skipped"):
-            ro.verify_bundle(nr_folder, nr_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions", reject_not_run=True)
+            ro.verify_bundle(nr_folder, nr_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions", reject_not_run=True)
 
         fail_folder = self.tmp / "failed"
         fail_folder.mkdir()
@@ -1244,9 +1249,9 @@ class RemainingReceiptTests(unittest.TestCase):
 
         _, _, fail_digest = _build_bundle(fail_folder, "interactions", set_fail)
         with self.assertRaisesRegex(ValueError, "failed item"):
-            ro.verify_bundle(fail_folder, fail_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+            ro.verify_bundle(fail_folder, fail_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions")
 
-        integ = ro.verify_bundle(fail_folder, fail_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions", allow_item_failures=True)
+        integ = ro.verify_bundle(fail_folder, fail_digest, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions", allow_item_failures=True)
         self.assertTrue(integ["integrity_only"])
         self.assertFalse(integ["browser_pass"])
         self.assertEqual(integ["acceptance"], "pending")
@@ -1284,9 +1289,9 @@ class RemainingReceiptTests(unittest.TestCase):
                 mf.mkdir()
                 _, _, md = _build_bundle(mf, "interactions", mutate)
                 with self.assertRaisesRegex(ValueError, pattern):
-                    ro.verify_bundle(mf, md, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+                    ro.verify_bundle(mf, md, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions")
                 with self.assertRaisesRegex(ValueError, pattern):
-                    ro.verify_bundle(mf, md, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions", allow_item_failures=True)
+                    ro.verify_bundle(mf, md, candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions", allow_item_failures=True)
 
     def test_interrupted_collect_preserves_original_evidence_and_fails_verify(self) -> None:
         out_dir = self.tmp / "interrupted"
@@ -1397,7 +1402,7 @@ class RemainingReceiptTests(unittest.TestCase):
         receipt = json.loads(receipt_bytes.decode("utf-8"))
         self.assertNotEqual(receipt["stage"], "closed")
         with self.assertRaises(ValueError):
-            ro.verify_bundle(out_dir, _sha(receipt_bytes), candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, scope="interactions")
+            ro.verify_bundle(out_dir, _sha(receipt_bytes), candidate_sha=ro.EXPECTED_TOOL_SHA, product_sha=ro.EXPECTED_PRODUCT_SHA, uat_pr=120, runner_sha=RUNNER_SHA, scope="interactions")
 
     def test_reconcile_matrix_strict_bundles_and_rejects_bare_or_forged(self) -> None:
         states = ("entry", "normal", "exception", "return", "recovered")
@@ -1414,11 +1419,11 @@ class RemainingReceiptTests(unittest.TestCase):
         # Build 4 real complete bundle directories
         d7 = self.tmp / "dev7"
         d7.mkdir()
-        sha7 = _build_legacy_bundle(d7, "uc01-uc07", dev7_ids, runner_sha="1" * 40)
+        sha7 = _build_legacy_bundle(d7, "uc01-uc07", dev7_ids, runner_sha=ro.HISTORICAL_RUNNER_SHA)
 
         d8 = self.tmp / "dev8"
         d8.mkdir()
-        sha8 = _build_legacy_bundle(d8, "uc08-uc14", dev8_ids, runner_sha="2" * 40)
+        sha8 = _build_legacy_bundle(d8, "uc08-uc14", dev8_ids, runner_sha=ro.HISTORICAL_RUNNER_SHA)
 
         drem = self.tmp / "rem"
         drem.mkdir()
@@ -1446,7 +1451,7 @@ class RemainingReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runner_sha mismatch"):
             ro.reconcile_matrix([(b_int, sha_int)], runner_sha="9" * 40)
 
-        # Full 4-batch reconciliation with distinct historical DEV-7/DEV-8 runner_sha and pinned DEV-9 runner_sha
+        # Full 4-batch reconciliation with the published historical DEV-7/DEV-8 runner_sha and pinned DEV-9 runner_sha
         report = ro.reconcile_matrix(
             [(d7, sha7), (d8, sha8), (drem, sha_rem), (dproto, sha_proto)],
             runner_sha="3" * 40,
@@ -1458,8 +1463,8 @@ class RemainingReceiptTests(unittest.TestCase):
         self.assertEqual(report["passed"], 154)
         self.assertEqual(report["missing"], 0)
         self.assertEqual(report["runner_sha"], "3" * 40)
-        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc01-uc07"], "1" * 40)
-        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc08-uc14"], "2" * 40)
+        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc01-uc07"], ro.HISTORICAL_RUNNER_SHA)
+        self.assertEqual({b["scope"]: b["runner_sha"] for b in report["batches"]}["uc08-uc14"], ro.HISTORICAL_RUNNER_SHA)
         self.assertFalse(report["operational_acceptance_eligible"])
         self.assertEqual(report["acceptance"], "pending")
 
@@ -1494,10 +1499,16 @@ class RemainingReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate run_id across batches"):
             ro.reconcile_matrix([(drem, sha_rem), (ddup_run, sha_dup_run)], runner_sha="3" * 40)
 
+        wrong = self.tmp / "wrong-legacy"
+        wrong.mkdir()
+        forged = _build_legacy_bundle(wrong, "uc01-uc07", dev7_ids, runner_sha="6" * 40)
+        with self.assertRaisesRegex(ValueError, "legacy runner_sha mismatch"):
+            ro.reconcile_matrix([(wrong, forged)])
+
         # Changing a known M failure from failed -> not_run MUST be rejected
         d_nr_fail = self.tmp / "nr_known_fail"
         d_nr_fail.mkdir()
-        sha_nr_fail = _build_legacy_bundle(d_nr_fail, "uc01-uc07", dev7_ids, runner_sha="6" * 40)
+        sha_nr_fail = _build_legacy_bundle(d_nr_fail, "uc01-uc07", dev7_ids, runner_sha=ro.HISTORICAL_RUNNER_SHA)
         ops_p = d_nr_fail / "operations.json"
         rec_p = d_nr_fail / "operations-receipt.json"
         ops_doc = json.loads(ops_p.read_text(encoding="utf-8"))
@@ -1699,10 +1710,10 @@ class RemainingReceiptTests(unittest.TestCase):
             ro.validate_operations_data(
                 raw,
                 expected_ids=ro.SCOPES["remaining-all"],
-                candidate_sha=str(raw["tool_sha"]),
-                product_sha=str(raw["product_sha"]),
-                uat_pr=int(raw["uat_pr"]),
-                runner_sha=str(raw["runner_sha"]),
+                candidate_sha=ro.EXPECTED_TOOL_SHA,
+                product_sha=ro.EXPECTED_PRODUCT_SHA,
+                uat_pr=120,
+                runner_sha="8522d1256cf66eaec225e2149b11992428abd7b0",
             )
         expected_ids = set(ro.SCOPES["remaining-all"])
         images = raw["images"]

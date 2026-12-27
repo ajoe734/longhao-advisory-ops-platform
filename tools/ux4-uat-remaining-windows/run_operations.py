@@ -203,6 +203,7 @@ def check_sha_binding(
         f"uat_pr mismatch: expected {EXPECTED_UAT_PR}, got {uat_pr}",
     )
     if require_runner_sha or runner_sha is not None:
+        require(runner_sha not in (candidate_sha, product_sha), "runner_sha must identify the independent DEV-9 runner")
         require(
             isinstance(runner_sha, str) and HEX40.fullmatch(runner_sha) is not None,
             f"invalid runner_sha format: {runner_sha!r}",
@@ -2435,6 +2436,7 @@ def validate_operations_data(
     runner_sha: str | None = None,
     folder: Path | None = None,
 ) -> dict[str, object]:
+    check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha, require_runner_sha=True)
     require(isinstance(ops, dict), "operations.json must be an object")
     require(ops.get("schema") == SCHEMA, f"unexpected operations schema: {ops.get('schema')!r}")
     require(ops.get("product_sha") == product_sha, "operations product_sha mismatch")
@@ -2446,8 +2448,7 @@ def validate_operations_data(
         isinstance(ops.get("runner_sha"), str) and HEX40.fullmatch(ops["runner_sha"]) is not None,
         "invalid operations.runner_sha",
     )
-    if runner_sha is not None:
-        require(ops["runner_sha"] == runner_sha, "operations runner_sha mismatch")
+    require(ops["runner_sha"] == runner_sha, "operations runner_sha mismatch")
     check_loopback(ops.get("origin"))
     require(ops.get("platform") == "win32", "operations platform must be win32")
     require(ops.get("channel") == "msedge", "operations channel must be msedge")
@@ -2522,7 +2523,7 @@ def verify_bundle(
     allow_item_failures: bool = False,
     reject_not_run: bool = False,
 ) -> dict[str, object]:
-    check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha)
+    check_sha_binding(candidate_sha, product_sha, uat_pr, runner_sha=runner_sha, require_runner_sha=True)
     require(scope in SCOPES, f"unknown scope: {scope}")
     require(HEX64.fullmatch(receipt_sha256) is not None, "invalid receipt sha256")
     require(folder.is_dir(), f"evidence folder not found: {folder}")
@@ -2574,8 +2575,7 @@ def verify_bundle(
         isinstance(receipt["runner_sha"], str) and HEX40.fullmatch(receipt["runner_sha"]) is not None,
         "invalid receipt runner_sha",
     )
-    if runner_sha is not None:
-        require(receipt["runner_sha"] == runner_sha, "receipt runner_sha mismatch")
+    require(receipt["runner_sha"] == runner_sha, "receipt runner_sha mismatch")
     require(receipt["scope"] == scope, "receipt scope mismatch")
 
     expected_ids = SCOPES[scope]
@@ -2637,7 +2637,7 @@ def verify_bundle(
         candidate_sha=candidate_sha,
         product_sha=product_sha,
         uat_pr=uat_pr,
-        runner_sha=receipt["runner_sha"],
+        runner_sha=runner_sha,
         folder=folder,
     )
     require(ops["run_id"] == receipt["run_id"], "run_id mismatch between receipt and operations (mixed run)")
@@ -2699,6 +2699,10 @@ def parse_batch_spec(raw: str) -> tuple[Path, str]:
     return Path(path_str), digest
 
 
+# Published DEV-7/DEV-8 runs 51960658094/1 and 51960658096/1.
+HISTORICAL_RUNNER_SHA = "b3dd6ad6681ef79c7e10c53e2c7d1eb083fc3e9a"
+
+
 def _verify_batch_bundle(
     folder: Path,
     trusted_receipt_sha256: str,
@@ -2707,7 +2711,6 @@ def _verify_batch_bundle(
     candidate_sha: str,
     uat_pr: int,
     expected_runner_sha: str | None = None,
-    legacy_runner_shas: dict[str, str] | None = None,
 ) -> tuple[dict[str, object], str, str, list[dict[str, object]], tuple[str, ...]]:
     """Verify one complete evidence bundle directory against its schema verifier, trusted SHA-256, and trusted runner SHA."""
     require(HEX64.fullmatch(trusted_receipt_sha256) is not None, f"invalid trusted receipt sha256: {trusted_receipt_sha256!r}")
@@ -2777,16 +2780,8 @@ def _verify_batch_bundle(
             cfg = dev8.DEV8_CONFIG
         else:
             raise ValueError(f"unknown legacy operations scope {scope!r} in {folder}")
-        pinned_legacy = (legacy_runner_shas or {}).get(scope)
-        if pinned_legacy is not None:
-            require(
-                HEX40.fullmatch(pinned_legacy) is not None and pinned_legacy != MATRIX_BASE,
-                f"invalid pinned legacy runner_sha for {scope}: {pinned_legacy!r}",
-            )
-            require(
-                reported_runner_sha == pinned_legacy,
-                f"legacy runner_sha mismatch for {scope}: expected {pinned_legacy}, got {reported_runner_sha}",
-            )
+        require(reported_runner_sha == HISTORICAL_RUNNER_SHA,
+                f"legacy runner_sha mismatch for {scope}: {reported_runner_sha}")
         dev7.verify_bundle(
             folder,
             trusted_receipt_sha256,
@@ -2817,7 +2812,6 @@ def reconcile_matrix(
     candidate_sha: str = EXPECTED_TOOL_SHA,
     uat_pr: int = EXPECTED_UAT_PR,
     runner_sha: str | None = None,
-    legacy_runner_shas: dict[str, str] | None = None,
     require_complete_390: bool = False,
 ) -> dict[str, object]:
     """Reconcile multiple fully verified evidence bundles against the authoritative 390-item matrix."""
@@ -2845,7 +2839,6 @@ def reconcile_matrix(
             candidate_sha=candidate_sha,
             uat_pr=uat_pr,
             expected_runner_sha=runner_sha,
-            legacy_runner_shas=legacy_runner_shas,
         )
         schema = str(receipt["schema"])
         scope = str(receipt["scope"])
@@ -2982,7 +2975,11 @@ def reconcile_matrix(
         fid: entries[fid]["status"] if fid in entries else "missing"
         for fid in KNOWN_PRODUCT_FAILURES_AT_M
     }
-    if require_complete_390 and product_sha == EXPECTED_PRODUCT_SHA:
+    if require_complete_390:
+        require(seen_batch_keys == {
+            (LEGACY_OPERATIONS_SCHEMA, "uc01-uc07"), (LEGACY_OPERATIONS_SCHEMA, "uc08-uc14"),
+            (SCHEMA, FULL_SCOPE), (PROTOTYPE_SCHEMA, "prototype-all"),
+        }, "complete matrix requires the four full, independently verified batches")
         for fid, st in known_failures_present.items():
             require(
                 st == "failed",
