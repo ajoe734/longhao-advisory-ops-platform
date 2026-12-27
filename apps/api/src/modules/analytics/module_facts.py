@@ -231,24 +231,26 @@ def _extract_annual_obligation(obj: Any) -> dict[str, Any] | None:
 
 
 def _rfc3339_variants_for_instant(cur: datetime) -> tuple[str, ...]:
-    variants: list[str] = []
+    """Return RFC3339 variants matching the exact instant across 0..9 fractional-second digits."""
+    date_time = cur.replace(microsecond=0, tzinfo=None).isoformat(timespec="seconds")
+    tz_suffix = cur.isoformat(timespec="seconds")[len(date_time):]
     is_utc = cur.utcoffset() == timedelta(0)
-    iso_us = cur.isoformat(timespec="microseconds")
-    if is_utc:
-        variants.append(iso_us.replace("+00:00", "Z"))
-    variants.append(iso_us)
-    variants.append(cur.isoformat())
-    if cur.microsecond == 0:
-        iso_s = cur.isoformat(timespec="seconds")
-        variants.append(iso_s)
-        if is_utc:
-            variants.append(iso_s.replace("+00:00", "Z"))
-    if cur.microsecond % 1000 == 0:
-        iso_ms = cur.isoformat(timespec="milliseconds")
-        variants.append(iso_ms)
-        if is_utc:
-            variants.append(iso_ms.replace("+00:00", "Z"))
-    return tuple(variants)
+    suffixes = ("Z", "+00:00", "-00:00") if is_utc else (tz_suffix,)
+    us_str = f"{cur.microsecond:06d}"
+    min_digits = len(us_str.rstrip("0"))
+    # Order common precisions first for fast early hits in digest matching.
+    digit_order = (6, 0, 3, 1, 2, 4, 5, 7, 8, 9)
+    fracs: list[str] = []
+    for digits in digit_order:
+        if digits == 0:
+            if min_digits == 0:
+                fracs.append("")
+        elif digits >= min_digits:
+            if digits <= 6:
+                fracs.append("." + us_str[:digits])
+            else:
+                fracs.append("." + us_str + ("0" * (digits - 6)))
+    return tuple(f"{date_time}{frac}{suf}" for frac in fracs for suf in suffixes)
 
 
 def _obligation_digest_matches(digest: Any, event_id: str, fields: dict[str, Any]) -> bool:
@@ -404,25 +406,133 @@ def _inspect_annual_review_corrections(
         seen_versions.add(corr_fields["version"])
         entries.append((corr_event_id, corr_fact, corr_fields))
 
+    # Build tenant-scoped per-version timeline maps for cross-checking correction applied_at.
+    version_ts_min: dict[int, datetime] = {}
+    version_ts_max: dict[int, datetime] = {}
+    other_mutating_versions: set[int] = set()
+    receive_audit_by_ver: dict[int, list[datetime]] = defaultdict(list)
+
+    def _note_ver_ts(ver: Any, ts: Any) -> None:
+        if type(ver) is not int or not (1 <= ver <= case.version):
+            return
+        if not isinstance(ts, datetime) or ts.utcoffset() is None:
+            return
+        prev_min = version_ts_min.get(ver)
+        if prev_min is None or ts < prev_min:
+            version_ts_min[ver] = ts
+        prev_max = version_ts_max.get(ver)
+        if prev_max is None or ts > prev_max:
+            version_ts_max[ver] = ts
+
+    _note_ver_ts(1, case.created_at)
+    _note_ver_ts(case.version, case.updated_at)
+
+    for ev in getattr(state, "audit_events", ()):
+        if (getattr(ev, "tenant_id", None) != tenant
+                or getattr(ev, "aggregate_type", None) != "service_case"
+                or getattr(ev, "aggregate_id", None) != case.id
+                or getattr(ev, "result", None) != "succeeded"):
+            continue
+        ev_ver = getattr(ev, "aggregate_version", None)
+        ev_ts = getattr(ev, "recorded_at", None)
+        _note_ver_ts(ev_ver, ev_ts)
+        if type(ev_ver) is not int or not (1 <= ev_ver <= case.version):
+            continue
+        op = _m13_action_name(getattr(ev, "action", ""))
+        if op == "receive_annual_review_due":
+            if isinstance(ev_ts, datetime) and ev_ts.utcoffset() is not None:
+                receive_audit_by_ver[ev_ver].append(ev_ts)
+        elif op not in M13_READ_ONLY_AUDIT_ACTIONS and ev_ver >= 2:
+            other_mutating_versions.add(ev_ver)
+
+    raw_idem_all = getattr(state, "idempotency", None)
+    if isinstance(raw_idem_all, dict):
+        for k, rec in raw_idem_all.items():
+            if isinstance(k, tuple) and k and k[0] != tenant:
+                continue
+            if (getattr(rec, "tenant_id", None) != tenant
+                    or getattr(rec, "error", None) is not None
+                    or getattr(rec, "response_status", None) not in {200, 201}):
+                continue
+            val = getattr(rec, "response_value", None)
+            if not isinstance(val, dict):
+                continue
+            rec_op = getattr(rec, "operation", None)
+            if rec_op in M13_RECEIPT_CASE_OPS:
+                if val.get("id") != case.id or val.get("tenant_id") != tenant:
+                    continue
+                v = val.get("version")
+                _note_ver_ts(v, _parse_m13_iso(val.get("updated_at")))
+                _note_ver_ts(v, getattr(rec, "completed_at", None))
+                if type(v) is int and 2 <= v <= case.version:
+                    other_mutating_versions.add(v)
+            elif rec_op == "update_annual_review":
+                if val.get("case_id") != case.id:
+                    continue
+                v = val.get("version")
+                hist = val.get("history")
+                last_recorded = (
+                    _parse_m13_iso(hist[-1].get("recorded_at"))
+                    if isinstance(hist, list) and hist and isinstance(hist[-1], dict)
+                    else None
+                )
+                _note_ver_ts(v, last_recorded)
+                _note_ver_ts(v, getattr(rec, "completed_at", None))
+                if type(v) is int and 2 <= v <= case.version:
+                    other_mutating_versions.add(v)
+            elif rec_op == "receive_annual_review_due":
+                if val.get("case_id") != case.id:
+                    continue
+                _note_ver_ts(val.get("version"), getattr(rec, "completed_at", None))
+
+    for ev in scoped(getattr(state, "outbox", {}), tenant):
+        if ev.aggregate_type != "service_case" or ev.aggregate_id != case.id:
+            continue
+        _note_ver_ts(ev.aggregate_version, ev.occurred_at)
+        if type(ev.aggregate_version) is int and 2 <= ev.aggregate_version <= case.version:
+            other_mutating_versions.add(ev.aggregate_version)
+
     entries.sort(key=lambda triple: triple[2]["version"])
+    corr_audit_vers = sorted(
+        v for v in receive_audit_by_ver
+        if 2 <= v <= case.version and v not in other_mutating_versions
+    )
     verified: list[tuple[datetime, int, str, Any]] = []
     verified_by_event_id: dict[str, dict[str, Any]] = {}
     verified_by_version: dict[int, dict[str, Any]] = {}
     timing_ok = (orig_receipt_ok if raw_corrections else True)
     prev_applied_at = case.created_at
+    prev_corr_ver = 1
 
-    for corr_event_id, corr_fact, corr_fields in entries:
+    for idx, (corr_event_id, corr_fact, corr_fields) in enumerate(entries):
         corr_idem = idem_by_event_id.get(corr_event_id, ())
         idem_digest_ok = False
         for rec, val in corr_idem:
-            _note_ts(getattr(rec, "completed_at", None))
+            rec_completed = getattr(rec, "completed_at", None)
+            _note_ts(rec_completed)
+            v_rec = val.get("version")
             if (val.get("case_id") != case.id
                     or val.get("obligation_id") != orig_fields["obligation_id"]
                     or val.get("cycle_id") != orig_fields["cycle_id"]
                     or val.get("source_version") != corr_fields["version"]
+                    or type(v_rec) is not int
+                    or not (2 <= v_rec <= case.version)
+                    or not isinstance(rec_completed, datetime)
+                    or rec_completed.utcoffset() is None
                     or not _obligation_digest_matches(getattr(rec, "request_sha256", None), corr_event_id, corr_fields)):
                 return None, True, _max_ts()
             idem_digest_ok = True
+
+        if corr_idem:
+            min_idem_ver = min(val["version"] for _, val in corr_idem)
+            if min_idem_ver not in other_mutating_versions:
+                v_corr: int | None = min_idem_ver
+            elif len(corr_audit_vers) == len(entries) and corr_audit_vers[idx] < min_idem_ver:
+                v_corr = corr_audit_vers[idx]
+            else:
+                v_corr = None
+        else:
+            v_corr = corr_audit_vers[idx] if len(corr_audit_vers) == len(entries) else None
 
         receipt = inbox.get((tenant, "M13", "M02", corr_event_id))
         if receipt is not None:
@@ -445,8 +555,41 @@ def _inspect_annual_review_corrections(
                 and prev_applied_at <= r_applied <= case.updated_at
             )
             if r_ok:
-                prev_applied_at = r_applied
-                verified.append((r_applied, corr_fields["version"], corr_event_id, corr_fact))
+                cross_ok = (
+                    v_corr is not None
+                    and prev_corr_ver < v_corr <= case.version
+                    and v_corr not in other_mutating_versions
+                    and (len(corr_audit_vers) != len(entries) or v_corr == corr_audit_vers[idx])
+                )
+                if cross_ok:
+                    assert v_corr is not None
+                    if any(version_ts_max[ver] > r_applied for ver in version_ts_max if ver < v_corr):
+                        cross_ok = False
+                    if any(version_ts_min[ver] < r_applied for ver in version_ts_min if ver > v_corr):
+                        cross_ok = False
+                    if v_corr == case.version and r_applied != case.updated_at:
+                        cross_ok = False
+                    if any(r_applied > rec.completed_at or val["version"] < v_corr for rec, val in corr_idem):
+                        cross_ok = False
+                    if cross_ok and v_corr in receive_audit_by_ver:
+                        t_aud = min(receive_audit_by_ver[v_corr])
+                        if r_applied > t_aud:
+                            cross_ok = False
+                        else:
+                            idem_at_v = [rec.completed_at for rec, val in corr_idem if val["version"] == v_corr]
+                            if idem_at_v:
+                                t_idem_v = min(idem_at_v)
+                                if (t_aud - r_applied) > max(timedelta(seconds=5), max(timedelta(0), t_idem_v - t_aud) * 4):
+                                    cross_ok = False
+                            elif (t_aud - r_applied) > timedelta(seconds=5):
+                                cross_ok = False
+                if cross_ok:
+                    assert v_corr is not None
+                    prev_corr_ver = v_corr
+                    prev_applied_at = r_applied
+                    verified.append((r_applied, corr_fields["version"], corr_event_id, corr_fact))
+                else:
+                    timing_ok = False
             else:
                 timing_ok = False
         else:
@@ -2057,6 +2200,100 @@ class ModuleFacts:
                 if prior is None or ts < prior:
                     first_resolved[case_id] = ts
 
+        # Correlated full-timeline resolution/reopen tracking (pre + post cutoff).
+        # `outbox`/`idempotency` carry the authoritative `mutate` timestamp (`now`), while
+        # `audit_events.recorded_at` is stamped slightly later by `_run_command` (`>= now`).
+        res_ver_auth_ts_all: dict[str, dict[int, datetime]] = defaultdict(dict)
+        res_ver_audit_ts_all: dict[str, dict[int, datetime]] = defaultdict(dict)
+        res_case_ts_all: dict[str, list[datetime]] = defaultdict(list)
+        res_sla_ts_all: dict[str, list[datetime]] = defaultdict(list)
+        reopen_ver_auth_ts_all: dict[str, dict[int, datetime]] = defaultdict(dict)
+        reopen_ver_audit_ts_all: dict[str, dict[int, datetime]] = defaultdict(dict)
+        reopen_sla_all: dict[str, list[tuple[datetime, str]]] = defaultdict(list)
+        round_artifacts_post: dict[str, list[tuple[datetime, str, Evidence]]] = defaultdict(list)
+        round_ids_all: dict[str, set[str]] = defaultdict(set)
+
+        def _record_res_ver(case_id: str, ver: int, ts: datetime, *, authoritative: bool) -> None:
+            if authoritative:
+                prior = res_ver_auth_ts_all[case_id].get(ver)
+                if prior is None:
+                    res_ver_auth_ts_all[case_id][ver] = ts
+                elif prior != ts:
+                    corrupt_history[case_id] = True
+                audit_ts = res_ver_audit_ts_all[case_id].get(ver)
+                if audit_ts is not None and audit_ts < ts:
+                    corrupt_history[case_id] = True
+            else:
+                prior_audit = res_ver_audit_ts_all[case_id].get(ver)
+                if prior_audit is None or ts < prior_audit:
+                    res_ver_audit_ts_all[case_id][ver] = ts
+                auth_ts = res_ver_auth_ts_all[case_id].get(ver)
+                if auth_ts is not None and ts < auth_ts:
+                    corrupt_history[case_id] = True
+
+        def _record_reopen_ver(case_id: str, ver: int, ts: datetime, *, authoritative: bool) -> None:
+            item = cases_by_id[case_id]
+            if not (item.created_at <= ts <= item.updated_at):
+                corrupt_history[case_id] = True
+                return
+            if authoritative:
+                prior = reopen_ver_auth_ts_all[case_id].get(ver)
+                if prior is None:
+                    reopen_ver_auth_ts_all[case_id][ver] = ts
+                elif prior != ts:
+                    corrupt_history[case_id] = True
+                audit_ts = reopen_ver_audit_ts_all[case_id].get(ver)
+                if audit_ts is not None and audit_ts < ts:
+                    corrupt_history[case_id] = True
+            else:
+                prior_audit = reopen_ver_audit_ts_all[case_id].get(ver)
+                if prior_audit is None or ts < prior_audit:
+                    reopen_ver_audit_ts_all[case_id][ver] = ts
+                auth_ts = reopen_ver_auth_ts_all[case_id].get(ver)
+                if auth_ts is not None and ts < auth_ts:
+                    corrupt_history[case_id] = True
+
+        def _build_res_episodes(case_id: str) -> list[tuple[datetime, int | None]]:
+            merged = dict(res_ver_audit_ts_all[case_id])
+            merged.update(res_ver_auth_ts_all[case_id])
+            eps: list[list[Any]] = [[ts, ver] for ver, ts in merged.items()]
+            matched_ver_count = len(eps)
+            used_ver = [False] * matched_ver_count
+            for ts in res_case_ts_all[case_id]:
+                hit = next((i for i in range(matched_ver_count) if not used_ver[i] and eps[i][0] == ts), None)
+                if hit is not None:
+                    used_ver[hit] = True
+                else:
+                    eps.append([ts, None])
+            used_all = [False] * len(eps)
+            for ts in res_sla_ts_all[case_id]:
+                hit = next((i for i in range(len(eps)) if not used_all[i] and eps[i][0] == ts), None)
+                if hit is not None:
+                    used_all[hit] = True
+                else:
+                    eps.append([ts, None])
+            return sorted(((ts, ver) for ts, ver in eps), key=lambda pair: (pair[0], -1 if pair[1] is None else pair[1]))
+
+        def _build_reopen_episodes(case_id: str) -> list[tuple[datetime, int | None, str | None]]:
+            merged = dict(reopen_ver_audit_ts_all[case_id])
+            merged.update(reopen_ver_auth_ts_all[case_id])
+            eps: list[list[Any]] = [[ts, ver, None] for ver, ts in merged.items()]
+            used = [False] * len(eps)
+            for ts, rid in reopen_sla_all[case_id]:
+                hit = next((i for i in range(len(eps)) if not used[i] and eps[i][0] == ts), None)
+                if hit is not None:
+                    used[hit] = True
+                    eps[hit][2] = rid
+                else:
+                    eps.append([ts, None, rid])
+            return sorted(
+                ((ts, ver, rid) for ts, ver, rid in eps),
+                key=lambda row: (row[0], -1 if row[1] is None else row[1], row[2] or ""),
+            )
+
+        def _overlaps_period(start_dt: datetime, end_dt: datetime) -> bool:
+            return start_dt < local_date_time(period.end) and end_dt >= local_date_time(period.start)
+
         for res in scoped(getattr(state, "case_resolutions", {}), tenant):
             if res.case_id not in cases_by_id:
                 continue
@@ -2065,6 +2302,7 @@ class ModuleFacts:
                 corrupt_history[res.case_id] = True
                 continue
             res_ids_all[res.case_id].add(res.id)
+            res_case_ts_all[res.case_id].append(r_ts)
             if r_ts <= period.as_of:
                 res_ids_pre[res.case_id].add(res.id)
                 _note_resolved(res.case_id, r_ts)
@@ -2096,12 +2334,20 @@ class ModuleFacts:
                 corrupt_history[ev.case_id] = True
                 continue
             if ev.action == "reopened":
+                item = cases_by_id[ev.case_id]
+                if not (item.created_at <= e_ts <= item.updated_at):
+                    corrupt_history[ev.case_id] = True
+                else:
+                    reopen_sla_all[ev.case_id].append((e_ts, str(ev.round_id or ev.id)))
+                    if ev.round_id:
+                        round_ids_all[ev.case_id].add(str(ev.round_id))
                 _add_reopen(
                     ev.case_id, e_ts, 0, ev.id,
                     Evidence("M13", "service_case_reopen", ev.id, e_ts, str(ev.version)),
                 )
             elif ev.action in {"met", "breached"}:
                 sla_res_all[ev.case_id].add(ev.id)
+                res_sla_ts_all[ev.case_id].append(e_ts)
                 if e_ts <= period.as_of:
                     sla_res_pre[ev.case_id].add(ev.id)
                     _note_resolved(ev.case_id, e_ts)
@@ -2109,11 +2355,16 @@ class ModuleFacts:
                         e_ts, 1, ev.id,
                         Evidence("M13", "service_case_sla_resolution", ev.id, e_ts, str(ev.version)),
                     ))
-            if e_ts <= period.as_of and ev.round_id and ev.action != "reopened":
-                round_artifacts_pre[ev.case_id].append((
+            if ev.round_id and ev.action != "reopened":
+                round_ids_all[ev.case_id].add(str(ev.round_id))
+                art = (
                     e_ts, ev.id,
                     Evidence("M13", "service_case_reopen_round", str(ev.round_id), e_ts, str(ev.version)),
-                ))
+                )
+                if e_ts <= period.as_of:
+                    round_artifacts_pre[ev.case_id].append(art)
+                else:
+                    round_artifacts_post[ev.case_id].append(art)
 
         for ev in scoped(getattr(state, "outbox", {}), tenant):
             if ev.aggregate_type != "service_case" or ev.aggregate_id not in cases_by_id:
@@ -2126,6 +2377,7 @@ class ModuleFacts:
                 corrupt_history[ev.aggregate_id] = True
                 continue
             outbox_res_all[ev.aggregate_id].add(o_ver)
+            _record_res_ver(ev.aggregate_id, o_ver, o_ts, authoritative=True)
             if o_ts <= period.as_of:
                 outbox_res_pre[ev.aggregate_id].add(o_ver)
                 _note_resolved(ev.aggregate_id, o_ts)
@@ -2153,12 +2405,14 @@ class ModuleFacts:
             item = cases_by_id[cid]
             if op == "reopen_service_case":
                 if 1 <= a_ver <= item.version:
+                    _record_reopen_ver(cid, a_ver, a_ts, authoritative=False)
                     _add_reopen(
                         cid, a_ts, 2, ev.id,
                         Evidence("M13", "service_case_reopen_audit", ev.id, a_ts, str(a_ver)),
                     )
             else:
                 audit_res_all[cid].add(a_ver)
+                _record_res_ver(cid, a_ver, a_ts, authoritative=False)
                 if a_ts <= period.as_of:
                     audit_res_pre[cid].add(a_ver)
                     _note_resolved(cid, a_ts)
@@ -2195,6 +2449,7 @@ class ModuleFacts:
                     continue
                 if op == "reopen_service_case":
                     if val.get("state") == "reopened":
+                        _record_reopen_ver(cid, ver, r_ts, authoritative=True)
                         _add_reopen(
                             cid, r_ts, 1, f"{rec.actor_id}:{rec.key}",
                             Evidence("M13", "service_case_reopen_receipt", rec.key, r_ts, str(ver)),
@@ -2202,6 +2457,7 @@ class ModuleFacts:
                 else:
                     if val.get("state") == "resolved":
                         idem_res_all[cid].add(ver)
+                        _record_res_ver(cid, ver, r_ts, authoritative=True)
                         if r_ts <= period.as_of:
                             idem_res_pre[cid].add(ver)
                             _note_resolved(cid, r_ts)
@@ -2211,17 +2467,27 @@ class ModuleFacts:
                             ))
 
         for row in scoped(getattr(state, "interactions", {}), tenant):
-            if row.case_id in cases_by_id and row.round_id and row.created_at <= period.as_of:
-                round_artifacts_pre[row.case_id].append((
+            if row.case_id in cases_by_id and row.round_id:
+                round_ids_all[row.case_id].add(str(row.round_id))
+                art = (
                     row.created_at, row.id,
                     Evidence("M13", "service_case_reopen_round", str(row.round_id), row.created_at, str(row.version)),
-                ))
+                )
+                if row.created_at <= period.as_of:
+                    round_artifacts_pre[row.case_id].append(art)
+                else:
+                    round_artifacts_post[row.case_id].append(art)
         for row in scoped(getattr(state, "response_dispatches", {}), tenant):
-            if row.case_id in cases_by_id and row.round_id and row.created_at <= period.as_of:
-                round_artifacts_pre[row.case_id].append((
+            if row.case_id in cases_by_id and row.round_id:
+                round_ids_all[row.case_id].add(str(row.round_id))
+                art = (
                     row.created_at, row.id,
                     Evidence("M13", "service_case_reopen_round", str(row.round_id), row.created_at, str(row.version)),
-                ))
+                )
+                if row.created_at <= period.as_of:
+                    round_artifacts_pre[row.case_id].append(art)
+                else:
+                    round_artifacts_post[row.case_id].append(art)
 
         rows = []
         gaps: set[str] = set()
@@ -2239,14 +2505,50 @@ class ModuleFacts:
                 resolved_at = item.resolved_at
 
             pre_reopens = sorted(reopens_pre.get(item.id, ()), key=lambda row: (row[0], row[1], row[2]))
-            post_reopens = sorted(reopens_post.get(item.id, ()), key=lambda row: (row[0], row[1], row[2]))
+            res_episodes = _build_res_episodes(item.id)
+            all_reopen_eps = _build_reopen_episodes(item.id)
+            pre_reopen_eps = [ep for ep in all_reopen_eps if ep[0] <= period.as_of]
+            post_reopen_eps = [ep for ep in all_reopen_eps if ep[0] > period.as_of]
+            pre_res_vers = [ver for ts, ver in res_episodes if ts <= period.as_of and ver is not None]
+            first_res_ver_pre = min(pre_res_vers) if pre_res_vers else None
+            pre_round_arts = sorted(round_artifacts_pre.get(item.id, ()), key=lambda row: (row[0], row[1]))
+            post_round_arts = sorted(round_artifacts_post.get(item.id, ()), key=lambda row: (row[0], row[1]))
 
-            # Guard: a pre-cutoff reopen strictly earlier than the earliest known resolution
-            # means the initial resolution record is missing.
-            if (resolved_at is not None and pre_reopens and pre_reopens[0][0] < resolved_at):
-                if period.contains(resolved_at) or any(period.contains(r[0]) for r in pre_reopens):
+            # Guard: a known reopen without an earlier initial resolution means initial resolution is missing.
+            if pre_reopen_eps and (
+                resolved_at is None
+                or pre_reopen_eps[0][0] < resolved_at
+                or (pre_reopen_eps[0][1] is not None and first_res_ver_pre is not None
+                    and pre_reopen_eps[0][1] < first_res_ver_pre)
+            ):
+                if (_overlaps_period(item.created_at, pre_reopen_eps[0][0])
+                        or (resolved_at is not None and period.contains(resolved_at))):
                     gaps.add(FCR_REOPEN_HISTORY_GAP)
                 continue
+
+            if all_reopen_eps and (
+                not res_episodes
+                or all_reopen_eps[0][0] < res_episodes[0][0]
+                or (all_reopen_eps[0][1] is not None and res_episodes[0][1] is not None
+                    and all_reopen_eps[0][1] < res_episodes[0][1])
+            ):
+                upper = min(all_reopen_eps[0][0], period.as_of)
+                if (_overlaps_period(item.created_at, upper)
+                        or (resolved_at is not None and period.contains(resolved_at))):
+                    gaps.add(FCR_REOPEN_HISTORY_GAP)
+                continue
+
+            if resolved_at is None:
+                if pre_round_arts:
+                    if _overlaps_period(item.created_at, pre_round_arts[0][0]):
+                        gaps.add(FCR_REOPEN_HISTORY_GAP)
+                    continue
+                if item.round_id is not None or item.status == "reopened":
+                    _v, st_cut = _m13_case_at_cutoff(state, tenant, item, period.as_of)
+                    if st_cut == "reopened":
+                        if _overlaps_period(item.created_at, period.as_of):
+                            gaps.add(FCR_REOPEN_HISTORY_GAP)
+                        continue
 
             if not resolved_at or not period.contains(resolved_at):
                 if corrupt_history[item.id]:
@@ -2273,7 +2575,6 @@ class ModuleFacts:
                 len(audit_res_all[item.id]),
                 len(idem_res_all[item.id]),
             )
-            pre_round_arts = sorted(round_artifacts_pre.get(item.id, ()), key=lambda row: (row[0], row[1]))
 
             ver, status = _m13_case_at_cutoff(state, tenant, item, period.as_of)
             reopen_ref: Evidence | None = None
@@ -2295,14 +2596,80 @@ class ModuleFacts:
                 reopen_ref = pre_round_arts[0][2]
             else:
                 reopened = False
-                # Fail closed if state is unknown or case definitely reopened/re-resolved
-                # without a dated reopen proof showing the reopen happened strictly after cutoff.
-                if (status is None
-                        or (item.round_id is not None and not post_reopens)
-                        or (total_resolutions_all >= 2 and not post_reopens)
-                        or (item.status == "reopened" and not post_reopens)):
+                if status is None:
                     gaps.add(FCR_REOPEN_HISTORY_GAP)
                     continue
+                distinct_round_ids_all = set(round_ids_all[item.id])
+                if item.round_id is not None:
+                    distinct_round_ids_all.add(str(item.round_id))
+                has_later_reopen_indicator = (
+                    item.round_id is not None
+                    or total_resolutions_all >= 2
+                    or item.status == "reopened"
+                    or bool(post_reopen_eps)
+                    or bool(post_round_arts)
+                )
+                if has_later_reopen_indicator:
+                    min_required_reopens = max(
+                        len(res_episodes) - 1 + (1 if item.status == "reopened" else 0),
+                        len(distinct_round_ids_all),
+                        1,
+                    )
+                    proof_ok = len(post_reopen_eps) >= min_required_reopens
+                    if proof_ok:
+                        for i in range(len(res_episodes) - 1):
+                            t_i, v_i = res_episodes[i]
+                            t_next, v_next = res_episodes[i + 1]
+                            o_ts, o_ver, _o_rid = post_reopen_eps[i]
+                            if not (period.as_of < o_ts <= t_next and t_i <= o_ts):
+                                proof_ok = False
+                                break
+                            if v_i is not None and o_ver is not None and not (v_i < o_ver):
+                                proof_ok = False
+                                break
+                            if v_next is not None and o_ver is not None and not (o_ver < v_next):
+                                proof_ok = False
+                                break
+                    if proof_ok and item.status == "reopened" and res_episodes:
+                        t_last, v_last = res_episodes[-1]
+                        o_ts, o_ver, o_rid = post_reopen_eps[-1]
+                        if not (o_ts >= t_last and o_ts > period.as_of):
+                            proof_ok = False
+                        elif v_last is not None and o_ver is not None and not (o_ver > v_last):
+                            proof_ok = False
+                        elif item.round_id is not None and o_rid is not None and o_rid != str(item.round_id):
+                            proof_ok = False
+                    if proof_ok and post_round_arts:
+                        first_art_ts_by_rid: dict[str, datetime] = {}
+                        for a_ts, _a_id, a_ref in post_round_arts:
+                            rid = str(a_ref.id)
+                            prev_ts = first_art_ts_by_rid.get(rid)
+                            if prev_ts is None or a_ts < prev_ts:
+                                first_art_ts_by_rid[rid] = a_ts
+                        sla_ts_by_rid = {
+                            rid: ts for ts, _ver, rid in post_reopen_eps if rid is not None
+                        }
+                        unmatched_non_sla_ts = sorted(
+                            ts for ts, _ver, rid in post_reopen_eps if rid is None
+                        )
+                        for rid, art_ts in sorted(first_art_ts_by_rid.items(), key=lambda pair: (pair[1], pair[0])):
+                            if rid in sla_ts_by_rid:
+                                if not (period.as_of < sla_ts_by_rid[rid] <= art_ts):
+                                    proof_ok = False
+                                    break
+                            else:
+                                hit_idx = next(
+                                    (idx for idx, ts in enumerate(unmatched_non_sla_ts)
+                                     if period.as_of < ts <= art_ts),
+                                    None,
+                                )
+                                if hit_idx is None:
+                                    proof_ok = False
+                                    break
+                                unmatched_non_sla_ts.pop(hit_idx)
+                    if not proof_ok:
+                        gaps.add(FCR_REOPEN_HISTORY_GAP)
+                        continue
 
             refs = [Evidence(
                 "M13", "service_case", item.id, item.created_at, str(ver),
@@ -2324,13 +2691,113 @@ class ModuleFacts:
             if (item.outcome == "review_completed"
                     and item.occurred_at <= period.as_of and item.recorded_at <= period.as_of):
                 fulfillments[item.case_id].append(item)
+
+        # Pre-index tenant-scoped proofs that a case definitely carries an M02 annual obligation,
+        # so a missing `case.annual_review` (or missing case row) fails closed without affecting ordinary cases.
+        all_tenant_cases = {c.id: c for c in scoped(state.cases, tenant)}
+        known_annual_case_ids: set[str] = set()
+        case_proof_due_candidates: dict[str, list[datetime]] = defaultdict(list)
+        case_proof_max_ts: dict[str, list[datetime]] = defaultdict(list)
+        case_proof_min_ts: dict[str, list[datetime]] = defaultdict(list)
+        case_obligation_ids: dict[str, set[str]] = defaultdict(set)
+        accounted_event_ids: set[str] = set()
+
+        for c in all_tenant_cases.values():
+            rev = getattr(c, "annual_review", None)
+            if rev is None:
+                continue
+            ev_id = getattr(rev, "event_id", None)
+            if isinstance(ev_id, str) and ev_id.strip():
+                accounted_event_ids.add(ev_id)
+            corrs = getattr(rev, "corrections", None)
+            if isinstance(corrs, (list, tuple)):
+                for entry in corrs:
+                    if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str) and entry[0].strip():
+                        accounted_event_ids.add(entry[0])
+
+        raw_arc = getattr(state, "annual_review_cases", None)
+        if isinstance(raw_arc, dict):
+            for k, cid in raw_arc.items():
+                if isinstance(k, tuple) and len(k) == 4 and k[0] == tenant and isinstance(cid, str) and cid:
+                    known_annual_case_ids.add(cid)
+                    if isinstance(k[2], str) and k[2]:
+                        case_obligation_ids[cid].add(k[2])
+
+        for rec, val in _m13_receive_idempotency_receipts(state, tenant):
+            cid = val.get("case_id")
+            if not isinstance(cid, str) or not cid:
+                continue
+            known_annual_case_ids.add(cid)
+            comp_ts = getattr(rec, "completed_at", None)
+            if isinstance(comp_ts, datetime) and comp_ts.utcoffset() is not None:
+                case_proof_max_ts[cid].append(comp_ts)
+                case_proof_min_ts[cid].append(comp_ts)
+            init_due = _parse_m13_iso(val.get("initial_due_at"))
+            if init_due is not None:
+                case_proof_due_candidates[cid].append(init_due)
+            ob_id = val.get("obligation_id")
+            if isinstance(ob_id, str) and ob_id:
+                case_obligation_ids[cid].add(ob_id)
+
+        for ev in getattr(state, "audit_events", ()):
+            if (getattr(ev, "tenant_id", None) != tenant
+                    or getattr(ev, "aggregate_type", None) != "service_case"
+                    or getattr(ev, "result", None) != "succeeded"
+                    or _m13_action_name(getattr(ev, "action", "")) != "receive_annual_review_due"):
+                continue
+            cid = getattr(ev, "aggregate_id", None)
+            if not isinstance(cid, str) or not cid:
+                continue
+            known_annual_case_ids.add(cid)
+            a_ts = getattr(ev, "recorded_at", None)
+            if isinstance(a_ts, datetime) and a_ts.utcoffset() is not None:
+                case_proof_max_ts[cid].append(a_ts)
+                case_proof_min_ts[cid].append(a_ts)
+
+        inbox_ts_by_obligation: dict[str, list[datetime]] = defaultdict(list)
+        raw_inbox = getattr(state, "inbox", None)
+        if isinstance(raw_inbox, dict):
+            for k, r in raw_inbox.items():
+                if not (isinstance(k, tuple) and len(k) == 4
+                        and k[0] == tenant and k[1] == "M13" and k[2] == "M02"):
+                    continue
+                if (getattr(r, "tenant_id", None) != tenant
+                        or getattr(r, "event_type", None) != "contract.annual_review_due"
+                        or getattr(r, "status", None) != "applied"
+                        or getattr(r, "result_code", None) not in {"opened", "corrected"}):
+                    continue
+                ob_id = getattr(r, "aggregate_id", None)
+                applied = getattr(r, "applied_at", None)
+                if isinstance(ob_id, str) and ob_id and isinstance(applied, datetime) and applied.utcoffset() is not None:
+                    inbox_ts_by_obligation[ob_id].append(applied)
+
+        known_obligation_ids: set[str] = set()
+        for ob_ids in case_obligation_ids.values():
+            known_obligation_ids.update(ob_ids)
+
         rows = []
         gaps: set[str] = set()
-        for case in scoped(state.cases, tenant):
+        for case in all_tenant_cases.values():
             if case.created_at > period.as_of:
                 continue
             review = getattr(case, "annual_review", None)
             if review is None:
+                if case.id in known_annual_case_ids:
+                    candidates = case_proof_due_candidates.get(case.id, ())
+                    upper_candidates = [
+                        dt for dt in (
+                            getattr(case, "updated_at", None),
+                            *case_proof_max_ts.get(case.id, ()),
+                            *(ts for ob_id in case_obligation_ids.get(case.id, ())
+                              for ts in inbox_ts_by_obligation.get(ob_id, ())),
+                        )
+                        if isinstance(dt, datetime) and dt.utcoffset() is not None
+                    ]
+                    upper = max(upper_candidates) if upper_candidates else None
+                    if (any(period.contains(dt) for dt in candidates)
+                            or upper is None
+                            or local_date_time(period.start) <= upper):
+                        gaps.add(OBLIGATION_CORRECTION_GAP)
                 continue
             verified, unknown_due, max_applied_at = _inspect_annual_review_corrections(state, tenant, case)
             if verified is None:
@@ -2410,6 +2877,52 @@ class ModuleFacts:
                     outcome="owed",
                     context={"obligation_id": effective.obligation_id, "cycle_id": effective.cycle_id},
                 ))
+
+        # Guard deleted ServiceCase rows still referenced by tenant-scoped obligation index/receipts.
+        for cid in known_annual_case_ids:
+            if cid in all_tenant_cases:
+                continue
+            min_ts_list = case_proof_min_ts.get(cid, ())
+            if min_ts_list and min(min_ts_list) > period.as_of:
+                continue
+            upper_candidates = [
+                dt for dt in (
+                    *case_proof_max_ts.get(cid, ()),
+                    *(ts for ob_id in case_obligation_ids.get(cid, ())
+                      for ts in inbox_ts_by_obligation.get(ob_id, ())),
+                )
+                if isinstance(dt, datetime) and dt.utcoffset() is not None
+            ]
+            upper = max(upper_candidates) if upper_candidates else None
+            if (any(period.contains(dt) for dt in case_proof_due_candidates.get(cid, ()))
+                    or upper is None
+                    or local_date_time(period.start) <= upper):
+                gaps.add(OBLIGATION_CORRECTION_GAP)
+
+        # Guard orphan applied opened/corrected inbox receipts not accounted for by any case row.
+        if isinstance(raw_inbox, dict):
+            for k, r in raw_inbox.items():
+                if not (isinstance(k, tuple) and len(k) == 4
+                        and k[0] == tenant and k[1] == "M13" and k[2] == "M02"):
+                    continue
+                if (getattr(r, "tenant_id", None) != tenant
+                        or getattr(r, "event_type", None) != "contract.annual_review_due"
+                        or getattr(r, "status", None) != "applied"
+                        or getattr(r, "result_code", None) not in {"opened", "corrected"}):
+                    continue
+                ev_id = getattr(r, "event_id", None)
+                ob_id = getattr(r, "aggregate_id", None)
+                if (isinstance(ev_id, str) and ev_id in accounted_event_ids) or (
+                    isinstance(ob_id, str) and ob_id in known_obligation_ids
+                ):
+                    continue
+                applied = getattr(r, "applied_at", None)
+                if applied is None or (
+                    isinstance(applied, datetime) and applied.utcoffset() is not None
+                    and applied <= period.as_of and local_date_time(period.start) <= applied
+                ):
+                    gaps.add(OBLIGATION_CORRECTION_GAP)
+
         return Dataset("m13-annual-obligations-v1", tuple(rows), tuple(sorted(gaps)))
 
     @staticmethod
