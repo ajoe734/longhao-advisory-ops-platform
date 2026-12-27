@@ -159,6 +159,7 @@ test("verifyReplayContract enforces 0 revoked POSTs, exact equality, and writes 
     key: "portfolio-matching:abc",
     body: '{"action":"confirm_no_match","reason":"合成理由"}',
     upstream_status: 200,
+    upstream_replayed: "false",
     failure: "net::ERR_FAILED",
   };
   const replay = {
@@ -175,6 +176,8 @@ test("verifyReplayContract enforces 0 revoked POSTs, exact equality, and writes 
   ];
   verifyReplayContract({ auth_revoked_post_count: 0, lost, replay }, goodWrites);
   assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 1, lost, replay }, goodWrites));
+  assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 0, lost: { ...lost, upstream_replayed: "true" }, replay }, goodWrites));
+  assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 0, lost: { ...lost, upstream_replayed: null }, replay }, goodWrites));
   assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 0, lost, replay: { ...replay, replayed: "false" } }, goodWrites));
   for (const field of ["url", "match", "key", "body"]) {
     assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 0, lost, replay: { ...replay, [field]: "changed" } }, goodWrites));

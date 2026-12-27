@@ -142,10 +142,19 @@ class ReceiptVerificationTests(unittest.TestCase):
             writes = []
             requests = [{"method": "GET", "url": base_url, "status": 200}]
             for w_idx, (suffix, action, outcome) in enumerate(rm.EXPECTED_PHASE_WRITES_FULL[phase_id]):
+                if phase_id == "phase_5_impact" and action == "propose_service_handling":
+                    body_payload = {
+                        "action": action,
+                        "reason": "合成續行原服務建議",
+                        "contract_id": "contract-b",
+                        "handling": "continue",
+                    }
+                else:
+                    body_payload = {"action": action, "reason": "合成"}
                 w = {
                     "method": "POST",
                     "url": f"{base_url}{suffix}",
-                    "body": json.dumps({"action": action, "reason": "合成"}, ensure_ascii=False),
+                    "body": json.dumps(body_payload, ensure_ascii=False),
                     "match": '"2"',
                     "key": "portfolio-matching:replay-1" if phase_id == "phase_8_recovery_unknown" else f"portfolio-matching:{phase_id}-{w_idx}",
                 }
@@ -158,33 +167,43 @@ class ReceiptVerificationTests(unittest.TestCase):
                 writes.append(w)
 
             if phase_id == "phase_1_eligible":
-                requests.extend(writes)
+                requests.extend(dict(w) for w in writes)
                 requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/customers/c1/available-services", "status": 200})
                 requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/suitability-assessments/a1", "status": 403})
             elif phase_id == "phase_4_source_failure":
-                requests.append(writes[0])
+                requests.append(dict(writes[0]))
                 requests.append({"method": "GET", "url": base_url, "status": 503})
                 requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append(writes[1])
+                requests.append(dict(writes[1]))
             elif phase_id == "phase_5_impact":
-                requests.append(writes[0])
+                requests.append(dict(writes[0]))
                 requests.append({"method": "GET", "url": f"{base_url}/contract-impact?previous_version=1&current_version=2", "status": 200})
-                requests.append(writes[1])
+                requests.append(dict(writes[1]))
                 requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/work-items", "status": 200})
             elif phase_id == "phase_6_upgrade_denied":
                 requests.append({"method": "GET", "url": f"{base_url}/clarification", "status": 200})
                 requests.append({"method": "GET", "url": f"{base_url}/contract-impact?previous_version=3&current_version=4", "status": 200})
             elif phase_id == "phase_8_recovery_unknown":
-                requests.append(writes[0])
+                requests.append(dict(writes[0]))
                 requests.append({"method": "GET", "url": base_url, "status": 200})
                 requests.append({"method": "GET", "url": base_url, "status": 403})
                 requests.append({"method": "GET", "url": base_url, "status": 200})
-                requests.append(writes[1])
+                requests.append({"method": "GET", "url": base_url, "status": 200})
+                requests.append(dict(writes[1]))
             else:
-                requests.extend(writes)
+                requests.extend(dict(w) for w in writes)
 
+            subject = {
+                "id": "a1",
+                "customer_id": "c1",
+                "tenant_id": rm.TENANT_ID,
+                "version": 2,
+                "questionnaire_version": "m03-suitability-questionnaire-v1",
+                "rule_version": "m03-suitability-rule-v1",
+            }
             phase = {
                 "id": phase_id,
+                "subject": dict(subject),
                 "result": "passed",
                 "readiness_checked": True,
                 "writes": writes,
@@ -202,6 +221,7 @@ class ReceiptVerificationTests(unittest.TestCase):
                         "key": w_lost["key"],
                         "body": w_lost["body"],
                         "upstream_status": 200,
+                        "upstream_replayed": "false",
                         "failure": w_lost["failure"],
                     },
                     "replay": {
@@ -218,17 +238,29 @@ class ReceiptVerificationTests(unittest.TestCase):
         self.limitations = [dict(item) for item in rm.KNOWN_LIMITATIONS]
 
     def _make_world_phase(self, phase_id: str) -> dict[str, object]:
-        base_contracts = [{"contract_id": "contract-b", "version": 2, "status": "effective"}]
+        subject = {
+            "id": "a1",
+            "customer_id": "c1",
+            "tenant_id": rm.TENANT_ID,
+            "version": 2,
+            "questionnaire_version": "m03-suitability-questionnaire-v1",
+            "rule_version": "m03-suitability-rule-v1",
+        }
+        base_contracts = [
+            {"contract_id": "contract-a", "version": 2, "status": "effective"},
+            {"contract_id": "contract-b", "version": 2, "status": "effective"},
+        ]
         base_entitlements = [
             {"contract_id": "contract-a", "service_code": "RESEARCH_ACCESS", "state": "active", "version": 1},
             {"contract_id": "contract-b", "service_code": "model_signal_subscription", "state": "active", "version": 1},
         ]
         wp: dict[str, object] = {
             "phase_id": phase_id,
+            "subject": dict(subject),
             "extra": {},
             "counts": {"runs": 2, "clarifications": 1, "judgements": 3, "receipts": 1, "overdue_notices": 0},
-            "contracts": base_contracts,
-            "entitlements": base_entitlements,
+            "contracts": [dict(c) for c in base_contracts],
+            "entitlements": [dict(e) for e in base_entitlements],
             "contract_work_items": [],
             "non_contract_operator_handling_items": [],
             "overdue_notices": [],
@@ -251,10 +283,10 @@ class ReceiptVerificationTests(unittest.TestCase):
         elif phase_id == "phase_5_impact":
             wp["extra"] = {
                 "model_b_contract_id": "contract-b",
-                "contracts_before_proposal": list(base_contracts),
-                "contracts_after_proposal": list(base_contracts),
-                "entitlements_before_proposal": list(base_entitlements),
-                "entitlements_after_proposal": list(base_entitlements),
+                "contracts_before_proposal": [dict(c) for c in base_contracts],
+                "contracts_after_proposal": [dict(c) for c in base_contracts],
+                "entitlements_before_proposal": [dict(e) for e in base_entitlements],
+                "entitlements_after_proposal": [dict(e) for e in base_entitlements],
             }
             wp["contract_work_items"] = [
                 {
@@ -282,12 +314,19 @@ class ReceiptVerificationTests(unittest.TestCase):
                     "member_overdue_notices_status": 200,
                     "overdue_notice_count": 1,
                     "notice_state": "sent",
+                    "suspended_scope": "new_matching_recommendations",
+                    "continuing_services": ["RESEARCH_ACCESS"],
+                    "policy_status": "TBD",
                     "member_handoff_id": None,
                     "old_handoff_checkout_status": 409,
                     "old_handoff_checkout_code": "match_handoff_unavailable",
+                    "select_paused_status": 409,
+                    "select_paused_code": "matching_selection_ineligible",
                 },
                 "post_renewal_handoff_check": {
+                    "old_handoff_id": "handoff-ov-1",
                     "member_handoff_id": None,
+                    "member_candidates": ["model-a", "model-b"],
                     "checkout_status": 409,
                     "checkout_code": "match_handoff_unavailable",
                 },
@@ -557,20 +596,254 @@ class ReceiptVerificationTests(unittest.TestCase):
             self._write_and_verify()
         del p1["requests"][0]["authorization"]
 
+    def test_rejects_f4_phase8_target_order_steps_and_upstream_replayed(self):
+        p8 = self.phases[-1]
+        orig_reqs8 = json.loads(json.dumps(p8["requests"]))
+        orig_lost = dict(p8["replay_check"]["lost"])
+
+        # First lookup GET (index 2) customer_id changed c1 -> c2
+        p8["requests"] = json.loads(json.dumps(orig_reqs8))
+        p8["requests"][2]["url"] = p8["requests"][2]["url"].replace("/c1/", "/c2/")
+        with self.subTest(case="p8_lookup_wrong_customer"), self.assertRaises(ValueError):
+            self._write_and_verify()
+
+        # Revoked GET 403 (index 3) customer_id changed c1 -> c2
+        p8["requests"] = json.loads(json.dumps(orig_reqs8))
+        p8["requests"][3]["url"] = p8["requests"][3]["url"].replace("/c1/", "/c2/")
+        with self.subTest(case="p8_revoked_wrong_customer"), self.assertRaises(ValueError):
+            self._write_and_verify()
+
+        # Restored GET (index 4) status changed 200 -> 500
+        p8["requests"] = json.loads(json.dumps(orig_reqs8))
+        p8["requests"][4]["status"] = 500
+        with self.subTest(case="p8_restored_status_500"), self.assertRaises(ValueError):
+            self._write_and_verify()
+
+        # Restored GET (index 4) deleted (leaving only [200, 403, 200])
+        p8["requests"] = json.loads(json.dumps(orig_reqs8))
+        p8["requests"].pop(4)
+        with self.subTest(case="p8_restored_deleted"), self.assertRaises(ValueError):
+            self._write_and_verify()
+
+        # Swap revoked GET 403 and restored GET 200 (wrong order)
+        p8["requests"] = json.loads(json.dumps(orig_reqs8))
+        p8["requests"][3], p8["requests"][4] = p8["requests"][4], p8["requests"][3]
+        with self.subTest(case="p8_wrong_order"), self.assertRaises(ValueError):
+            self._write_and_verify()
+
+        p8["requests"] = orig_reqs8
+
+        # upstream_replayed changed to "true" or deleted
+        p8["replay_check"]["lost"] = {**orig_lost, "upstream_replayed": "true"}
+        with self.subTest(case="p8_upstream_replayed_true"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        del p8["replay_check"]["lost"]["upstream_replayed"]
+        with self.subTest(case="p8_upstream_replayed_missing"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        p8["replay_check"]["lost"] = orig_lost
+
+        # Cross-phase GET target mismatches
+        p1 = self.phases[0]
+        orig_reqs1 = json.loads(json.dumps(p1["requests"]))
+        for idx, old_tok, new_tok, label in (
+            (4, "/a1", "/a2", "p1_auth_denied_wrong_assessment"),
+            (3, "/c1/", "/c2/", "p1_available_services_wrong_customer"),
+        ):
+            p1["requests"] = json.loads(json.dumps(orig_reqs1))
+            p1["requests"][idx]["url"] = p1["requests"][idx]["url"].replace(old_tok, new_tok)
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                self._write_and_verify()
+        p1["requests"] = orig_reqs1
+
+        p4 = next(p for p in self.phases if p["id"] == "phase_4_source_failure")
+        orig_reqs4 = json.loads(json.dumps(p4["requests"]))
+        p4["requests"][2]["url"] = p4["requests"][2]["url"].replace("/c1/", "/c2/")
+        with self.subTest(case="p4_503_wrong_customer"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        p4["requests"] = orig_reqs4
+
+        p5 = next(p for p in self.phases if p["id"] == "phase_5_impact")
+        orig_reqs5 = json.loads(json.dumps(p5["requests"]))
+        p5["requests"][2]["url"] = p5["requests"][2]["url"].replace("/c1/", "/c2/")
+        with self.subTest(case="p5_contract_impact_wrong_customer"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        p5["requests"] = orig_reqs5
+
+        p6 = next(p for p in self.phases if p["id"] == "phase_6_upgrade_denied")
+        orig_reqs6 = json.loads(json.dumps(p6["requests"]))
+        p6["requests"][1]["url"] = p6["requests"][1]["url"].replace("/c1/", "/c2/")
+        with self.subTest(case="p6_clarification_wrong_customer"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        p6["requests"] = orig_reqs6
+
+    def test_rejects_f2_write_request_reconciliation(self):
+        # Replace phase_1.writes[1] with copy of writes[0], leaving requests unchanged
+        p1 = self.phases[0]
+        orig_w1 = dict(p1["writes"][1])
+        p1["writes"][1] = dict(p1["writes"][0])
+        with self.subTest(case="p1_write1_dup_writes_only"), self.assertRaises(ValueError):
+            self._write_and_verify()
+
+        # Replace BOTH phase_1.writes[1] and its matching requests entry with copy of writes[0]
+        orig_r2 = dict(p1["requests"][2])
+        p1["requests"][2] = dict(p1["writes"][0])
+        with self.subTest(case="p1_write1_dup_both"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        p1["writes"][1] = orig_w1
+        p1["requests"][2] = orig_r2
+
+        # Append extra POST with different key and status=500 to phase_5.requests
+        p5 = next(p for p in self.phases if p["id"] == "phase_5_impact")
+        p5["requests"].append({
+            "method": "POST",
+            "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching/evaluations",
+            "body": json.dumps({"action": "evaluate"}, ensure_ascii=False),
+            "match": '"3"',
+            "key": "portfolio-matching:extra-500",
+            "status": 500,
+        })
+        with self.subTest(case="p5_extra_500_post_in_requests"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        p5["requests"].pop()
+
+        # Insert PATCH request before phase_8 restored GET (inside revoked window)
+        p8 = self.phases[-1]
+        p8["requests"].insert(4, {
+            "method": "PATCH",
+            "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching",
+            "body": json.dumps({"action": "noop"}, ensure_ascii=False),
+            "match": '"2"',
+            "key": "portfolio-matching:sneaky-patch",
+            "status": 200,
+        })
+        with self.subTest(case="p8_patch_in_revoked_window"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        p8["requests"].pop(4)
+
+    def test_rejects_f1c_overdue_and_phase1_handoff_terminal_fields(self):
+        wp7 = self.world_phases["phase_7_overdue"]
+        orig_ov = json.loads(json.dumps(wp7["extra"]["overdue_verification"]))
+        orig_post = json.loads(json.dumps(wp7["extra"]["post_renewal_handoff_check"]))
+        orig_notices = json.loads(json.dumps(wp7["overdue_notices"]))
+        orig_counts7 = dict(wp7["counts"])
+
+        for key, val in (
+            ("member_overdue_notices_status", 500),
+            ("overdue_notice_count", 2),
+            ("policy_status", "approved"),
+            ("suspended_scope", "other"),
+            ("continuing_services", []),
+        ):
+            wp7["extra"]["overdue_verification"] = {**orig_ov, key: val}
+            with self.subTest(case=f"p7_ov_{key}"), self.assertRaises(ValueError):
+                self._write_and_verify()
+
+        # Delete member_handoff_id from overdue_verification
+        wp7["extra"]["overdue_verification"] = {k: v for k, v in orig_ov.items() if k != "member_handoff_id"}
+        with self.subTest(case="p7_ov_missing_member_handoff_id"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp7["extra"]["overdue_verification"] = orig_ov
+
+        # post_renewal_handoff_check.old_handoff_id changed
+        wp7["extra"]["post_renewal_handoff_check"] = {**orig_post, "old_handoff_id": "other-handoff"}
+        with self.subTest(case="p7_post_wrong_old_handoff_id"), self.assertRaises(ValueError):
+            self._write_and_verify()
+
+        # Delete member_handoff_id from post_renewal_handoff_check
+        wp7["extra"]["post_renewal_handoff_check"] = {k: v for k, v in orig_post.items() if k != "member_handoff_id"}
+        with self.subTest(case="p7_post_missing_member_handoff_id"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp7["extra"]["post_renewal_handoff_check"] = orig_post
+
+        # Duplicate overdue_notices (count 2)
+        wp7["overdue_notices"] = orig_notices + [dict(orig_notices[0])]
+        wp7["counts"] = {**orig_counts7, "overdue_notices": 2}
+        with self.subTest(case="p7_duplicate_overdue_notices"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp7["overdue_notices"] = orig_notices
+        wp7["counts"] = orig_counts7
+
+        # phase_1 old_handoff_check missing member_handoff_id or wrong old_handoff_id
+        wp1 = self.world_phases["phase_1_eligible"]
+        orig_chk1 = json.loads(json.dumps(wp1["extra"]["old_handoff_check"]))
+        wp1["extra"]["old_handoff_check"] = {k: v for k, v in orig_chk1.items() if k != "member_handoff_id"}
+        with self.subTest(case="p1_missing_member_handoff_id"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp1["extra"]["old_handoff_check"] = {**orig_chk1, "old_handoff_id": "other-old-handoff"}
+        with self.subTest(case="p1_wrong_old_handoff_id"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp1["extra"]["old_handoff_check"] = orig_chk1
+
+    def test_rejects_f1d_phase5_contract_target_binding(self):
+        wp5 = self.world_phases["phase_5_impact"]
+        orig_before_c = json.loads(json.dumps(wp5["extra"]["contracts_before_proposal"]))
+        orig_after_c = json.loads(json.dumps(wp5["extra"]["contracts_after_proposal"]))
+        orig_final_c = json.loads(json.dumps(wp5["contracts"]))
+        orig_before_e = json.loads(json.dumps(wp5["extra"]["entitlements_before_proposal"]))
+        orig_after_e = json.loads(json.dumps(wp5["extra"]["entitlements_after_proposal"]))
+        orig_final_e = json.loads(json.dumps(wp5["entitlements"]))
+
+        # Remove contract-b from BOTH contracts_before_proposal and contracts_after_proposal
+        without_b = [c for c in orig_before_c if c["contract_id"] != "contract-b"]
+        wp5["extra"]["contracts_before_proposal"] = without_b
+        wp5["extra"]["contracts_after_proposal"] = list(without_b)
+        with self.subTest(case="p5_contracts_missing_model_b"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp5["extra"]["contracts_before_proposal"] = orig_before_c
+        wp5["extra"]["contracts_after_proposal"] = orig_after_c
+        wp5["contracts"] = orig_final_c
+
+        # Mutate propose_service_handling body in BOTH writes[1] and matching requests[3]
+        p5 = next(p for p in self.phases if p["id"] == "phase_5_impact")
+        orig_w1_body = p5["writes"][1]["body"]
+        for label, patch in (
+            ("both_other", {"contract_id": "other", "handling": "other"}),
+            ("handling_suspend", {"handling": "suspend"}),
+            ("contract_wrong", {"contract_id": "contract-a"}),
+        ):
+            base_body = json.loads(orig_w1_body)
+            new_body = json.dumps({**base_body, **patch}, ensure_ascii=False)
+            p5["writes"][1]["body"] = new_body
+            p5["requests"][3]["body"] = new_body
+            with self.subTest(case=f"p5_handling_{label}"), self.assertRaises(ValueError):
+                self._write_and_verify()
+        p5["writes"][1]["body"] = orig_w1_body
+        p5["requests"][3]["body"] = orig_w1_body
+
+        # Rebind model_signal_subscription entitlement contract_id -> contract-a everywhere
+        rebound = [
+            {**e, "contract_id": "contract-a"} if e["service_code"] == "model_signal_subscription" else dict(e)
+            for e in orig_before_e
+        ]
+        wp5["extra"]["entitlements_before_proposal"] = json.loads(json.dumps(rebound))
+        wp5["extra"]["entitlements_after_proposal"] = json.loads(json.dumps(rebound))
+        wp5["entitlements"] = json.loads(json.dumps(rebound))
+        with self.subTest(case="p5_entitlement_wrong_contract"), self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp5["extra"]["entitlements_before_proposal"] = orig_before_e
+        wp5["extra"]["entitlements_after_proposal"] = orig_after_e
+        wp5["entitlements"] = orig_final_e
+
     def test_pilot_scope_positive_and_negative(self):
         p1 = json.loads(json.dumps(self.phases[0]))
         p1["shots"] = [s for s in p1["shots"] if s["row_id"] == "S03.1-eligible"]
         p1["writes"] = p1["writes"][:1]
         p1["requests"] = [
             {"method": "GET", "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching", "status": 200},
-            p1["writes"][0],
+            dict(p1["writes"][0]),
         ]
-        wp1 = {"phase_id": "phase_1_eligible", "extra": {}, "counts": {"runs": 1}, "entitlements": []}
+        wp1 = {
+            "phase_id": "phase_1_eligible",
+            "subject": dict(p1["subject"]),
+            "extra": {},
+            "counts": {"runs": 1},
+            "entitlements": [],
+        }
         self._write_and_verify(phases=[p1], world_phases={"phase_1_eligible": wp1}, scope="pilot")
 
         # Extra write in pilot must fail.
         p1["writes"].append(dict(p1["writes"][0], key="portfolio-matching:extra"))
-        p1["requests"].append(p1["writes"][-1])
+        p1["requests"].append(dict(p1["writes"][-1]))
         with self.assertRaises(ValueError):
             self._write_and_verify(phases=[p1], world_phases={"phase_1_eligible": wp1}, scope="pilot")
 

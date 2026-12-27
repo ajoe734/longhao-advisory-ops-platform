@@ -111,6 +111,7 @@ export function verifyReplayContract(replayCheck, writes = null) {
   assert.ok(lost && replay, "missing lost or replay write");
   assert.ok(lost.failure, "lost write must record network failure");
   assert.equal(lost.upstream_status, 200, "lost write must have committed upstream with 200");
+  assert.equal(lost.upstream_replayed, "false", "lost write must be fresh upstream commit (Idempotency-Replayed: false)");
   assert.equal(replay.status, 200, "replay must return 200");
   assert.equal(replay.replayed, "true", "replay must include Idempotency-Replayed: true");
   for (const field of ["url", "match", "key", "body"]) {

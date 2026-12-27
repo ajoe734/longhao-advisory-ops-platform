@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 import zlib
@@ -34,6 +35,7 @@ VALID_CHANNELS = {"chrome": "Google Chrome", "msedge": "Microsoft Edge"}
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_FILE_RE = re.compile(r"^[A-Za-z0-9._-]+\.png$")
+ORIGIN_RE = re.compile(r"^http://127\.0\.0\.1:[1-9]\d{3,4}$")
 
 ROWS = [
     "S03.1-eligible",
@@ -1393,23 +1395,63 @@ def verify_shot(output: Path, shot: dict[str, object], width: int = 1440, height
         require(shot.get("root_inert") is True, f"drawer open without inert root: {file_name}")
 
 
-def verify_writes_for_phase(phase: dict[str, object], scope: str = "full") -> None:
+def _split_api_url(url: object) -> tuple[str, str]:
+    text = str(url or "")
+    parts = urlsplit(text)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    require(bool(ORIGIN_RE.match(origin)), f"unexpected origin in url: {text}")
+    require(parts.path.startswith("/api/v1/"), f"unexpected api path in url: {text}")
+    return origin, parts.path
+
+
+def _is_exact_int(val: object, expected: int) -> bool:
+    return type(val) is int and val == expected
+
+
+def _require_explicit_null(mapping: dict[str, object], key: str, msg: str) -> None:
+    require(key in mapping and mapping[key] is None, msg)
+
+
+def _require_subject(phase: dict[str, object], world_phase: dict[str, object] | None = None) -> tuple[str, str]:
+    subject = phase.get("subject")
+    require(isinstance(subject, dict), f"{phase.get('id')} missing subject object")
+    if world_phase is not None:
+        w_subject = world_phase.get("subject")
+        require(isinstance(w_subject, dict), f"world {phase.get('id')} missing subject object")
+        require(subject == w_subject, f"{phase.get('id')} subject mismatch between receipt and world")
+    require(subject.get("tenant_id") == TENANT_ID, f"{phase.get('id')} subject tenant_id mismatch")
+    customer_id = subject.get("customer_id")
+    assessment_id = subject.get("id")
+    require(isinstance(customer_id, str) and bool(customer_id.strip()), f"{phase.get('id')} missing subject customer_id")
+    require(isinstance(assessment_id, str) and bool(assessment_id.strip()), f"{phase.get('id')} missing subject assessment id")
+    return customer_id, assessment_id
+
+
+def verify_writes_for_phase(
+    phase: dict[str, object],
+    scope: str = "full",
+    world_phase: dict[str, object] | None = None,
+) -> None:
     writes = phase.get("writes", [])
     require(isinstance(writes, list), "writes must be list")
     for idx, req in enumerate(writes):
         require(isinstance(req, dict), f"{phase['id']} write[{idx}] must be object")
         require("authorization" not in req, f"{phase['id']} write[{idx}] must not contain authorization")
         require(req.get("method") == "POST", f"{phase['id']} write[{idx}] must be POST")
+        _split_api_url(req.get("url"))
         require(bool(req.get("key")), f"{phase['id']} write[{idx}] missing Idempotency-Key")
         require(bool(req.get("match")), f"{phase['id']} write[{idx}] missing If-Match")
         require(bool(req.get("body")), f"{phase['id']} write[{idx}] missing body")
         parsed = json.loads(str(req["body"]))
         require(isinstance(parsed, dict) and bool(parsed), f"{phase['id']} write[{idx}] invalid JSON body")
         if "failure" not in req:
-            require(isinstance(req.get("status"), int), f"{phase['id']} write[{idx}] missing HTTP status")
+            require(type(req.get("status")) is int, f"{phase['id']} write[{idx}] missing HTTP status")
 
     if phase.get("result") != "passed":
         return
+
+    customer_id, _ = _require_subject(phase, world_phase)
+    staff_path = f"/api/v1/customers/{customer_id}/portfolio-matching"
 
     expected_map = EXPECTED_PHASE_WRITES_PILOT if scope == "pilot" else EXPECTED_PHASE_WRITES_FULL
     expected = expected_map[str(phase["id"])]
@@ -1418,34 +1460,71 @@ def verify_writes_for_phase(phase: dict[str, object], scope: str = "full") -> No
         f"{phase['id']} write count mismatch: got {len(writes)}, expected {len(expected)}",
     )
     for idx, (req, (suffix, exp_action, exp_outcome)) in enumerate(zip(writes, expected, strict=True)):
+        _, path = _split_api_url(req.get("url"))
         require(
-            str(req.get("url", "")).endswith(suffix),
-            f"{phase['id']} write[{idx}] url must end with {suffix}: {req.get('url')}",
+            path == f"{staff_path}{suffix}",
+            f"{phase['id']} write[{idx}] path must be {staff_path}{suffix}: {req.get('url')}",
         )
-        action = json.loads(str(req["body"])).get("action")
+        parsed = json.loads(str(req["body"]))
+        action = parsed.get("action")
         require(
             action == exp_action,
             f"{phase['id']} write[{idx}] action mismatch: got {action}, expected {exp_action}",
         )
+        if phase["id"] == "phase_5_impact" and exp_action == "propose_service_handling":
+            require(isinstance(world_phase, dict), "phase_5_impact requires world_phase for handling contract binding")
+            model_b_contract_id = (world_phase.get("extra") or {}).get("model_b_contract_id")
+            require(isinstance(model_b_contract_id, str) and bool(model_b_contract_id.strip()), "phase_5_impact missing model_b_contract_id")
+            require(
+                parsed.get("contract_id") == model_b_contract_id,
+                f"phase_5_impact write[{idx}] contract_id mismatch: {parsed.get('contract_id')} != {model_b_contract_id}",
+            )
+            require(
+                parsed.get("handling") == "continue",
+                f"phase_5_impact write[{idx}] handling mismatch: {parsed.get('handling')}",
+            )
+            require(
+                parsed.get("reason") == "合成續行原服務建議",
+                f"phase_5_impact write[{idx}] reason mismatch: {parsed.get('reason')}",
+            )
         if exp_outcome == "FAILED":
             require(bool(str(req.get("failure", "")).strip()), f"{phase['id']} write[{idx}] must record failure")
             require("status" not in req, f"{phase['id']} write[{idx}] failed request must not have HTTP status")
         else:
             require("failure" not in req, f"{phase['id']} write[{idx}] must not record failure")
             require(
-                req.get("status") == exp_outcome,
+                _is_exact_int(req.get("status"), int(exp_outcome)),
                 f"{phase['id']} write[{idx}] status mismatch: got {req.get('status')}, expected {exp_outcome}",
             )
+
+    if phase["id"] != "phase_8_recovery_unknown":
+        keys = [str(w["key"]) for w in writes]
+        require(len(keys) == len(set(keys)), f"{phase['id']} writes must use distinct Idempotency-Keys")
+        require(all(w.get("replayed") != "true" for w in writes), f"{phase['id']} non-replay write must not be replayed=true")
 
     if phase["id"] == "phase_8_recovery_unknown":
         replay = phase.get("replay_check")
         require(isinstance(replay, dict), "phase_8_recovery_unknown missing replay_check")
-        require(replay.get("auth_revoked_post_count") == 0, "POST sent while reviewer permission revoked")
+        require(_is_exact_int(replay.get("auth_revoked_post_count"), 0), "POST sent while reviewer permission revoked")
         lost = replay.get("lost")
         retried = replay.get("replay")
         require(isinstance(lost, dict) and isinstance(retried, dict), "missing lost/replay records")
-        require(bool(str(lost.get("failure", "")).strip()) and lost.get("upstream_status") == 200, "lost request must commit upstream")
-        require(retried.get("status") == 200 and retried.get("replayed") == "true", "replay must return 200 replayed=true")
+        require(
+            bool(str(lost.get("failure", "")).strip()) and _is_exact_int(lost.get("upstream_status"), 200),
+            "lost request must commit upstream",
+        )
+        require(
+            lost.get("upstream_replayed") == "false",
+            "lost request must be fresh upstream commit (upstream_replayed=false)",
+        )
+        require(
+            _split_api_url(lost.get("url"))[1] == f"{staff_path}/clarification",
+            "replay_check.lost.url must target subject clarification endpoint",
+        )
+        require(
+            _is_exact_int(retried.get("status"), 200) and retried.get("replayed") == "true",
+            "replay must return 200 replayed=true",
+        )
         for field in ("url", "match", "key", "body"):
             require(bool(lost.get(field)) and lost.get(field) == retried.get(field), f"replay mismatch on {field}")
         w_lost, w_replay = writes[0], writes[1]
@@ -1455,7 +1534,11 @@ def verify_writes_for_phase(phase: dict[str, object], scope: str = "full") -> No
             require(retried.get(field) == w_replay.get(field), f"replay_check.replay.{field} mismatches writes[1]")
 
 
-def verify_requests_for_phase(phase: dict[str, object], scope: str = "full") -> None:
+def verify_requests_for_phase(
+    phase: dict[str, object],
+    scope: str = "full",
+    world_phase: dict[str, object] | None = None,
+) -> None:
     reqs = phase.get("requests")
     require(isinstance(reqs, list), f"{phase['id']} requests must be list")
     for idx, req in enumerate(reqs):
@@ -1465,135 +1548,185 @@ def verify_requests_for_phase(phase: dict[str, object], scope: str = "full") -> 
             req.get("method") in {"GET", "POST", "PUT", "PATCH", "DELETE"},
             f"{phase['id']} request[{idx}] invalid method: {req.get('method')}",
         )
-        require("/api/v1/" in str(req.get("url", "")), f"{phase['id']} request[{idx}] unexpected url: {req.get('url')}")
-        has_status = isinstance(req.get("status"), int)
+        _split_api_url(req.get("url"))
+        has_status = type(req.get("status")) is int
         has_failure = bool(str(req.get("failure", "")).strip())
         require(has_status or has_failure, f"{phase['id']} request[{idx}] missing status and failure")
+
+    writes = phase.get("writes", [])
+    non_get_reqs = [r for r in reqs if r.get("method") != "GET"]
+    require(
+        len(non_get_reqs) == len(writes),
+        f"{phase['id']} non-GET request count ({len(non_get_reqs)}) != writes count ({len(writes)})",
+    )
+    for idx, (r, w) in enumerate(zip(non_get_reqs, writes, strict=True)):
+        require(r == w, f"{phase['id']} non-GET request[{idx}] mismatches write[{idx}]")
 
     if phase.get("result") != "passed":
         return
 
     require(bool(reqs), f"{phase['id']} passed phase missing requests")
-    writes = phase.get("writes", [])
-    for w_idx, w in enumerate(writes):
-        matched = any(
-            r.get("method") == w.get("method")
-            and r.get("url") == w.get("url")
-            and r.get("key") == w.get("key")
-            and r.get("match") == w.get("match")
-            and r.get("body") == w.get("body")
-            and r.get("status") == w.get("status")
-            and r.get("failure") == w.get("failure")
-            and r.get("replayed") == w.get("replayed")
-            for r in reqs
-        )
-        require(matched, f"{phase['id']} write[{w_idx}] missing from requests")
+    origins = {_split_api_url(r.get("url"))[0] for r in reqs}
+    require(len(origins) == 1, f"{phase['id']} requests must share one origin: {origins}")
+    origin = next(iter(origins))
 
+    customer_id, assessment_id = _require_subject(phase, world_phase)
+    for idx, req in enumerate(reqs):
+        _, path = _split_api_url(req.get("url"))
+        if path.startswith("/api/v1/customers/"):
+            parts = path.split("/")
+            require(
+                len(parts) >= 5 and parts[4] == customer_id,
+                f"{phase['id']} request[{idx}] targets wrong customer: {req.get('url')}",
+            )
+        elif path.startswith("/api/v1/suitability-assessments/"):
+            parts = path.split("/")
+            require(
+                len(parts) >= 5 and parts[4] == assessment_id,
+                f"{phase['id']} request[{idx}] targets wrong assessment: {req.get('url')}",
+            )
+
+    staff_path = f"/api/v1/customers/{customer_id}/portfolio-matching"
+    staff_url = f"{origin}{staff_path}"
+    clarification_path = f"{staff_path}/clarification"
+    clarification_url = f"{origin}{clarification_path}"
+    contract_impact_path = f"{staff_path}/contract-impact"
+    available_services_path = f"/api/v1/customers/{customer_id}/available-services"
+    assessment_path = f"/api/v1/suitability-assessments/{assessment_id}"
+
+    require(
+        any(
+            r.get("method") == "GET"
+            and r.get("url") == staff_url
+            and _is_exact_int(r.get("status"), 200)
+            and not r.get("failure")
+            for r in reqs
+        ),
+        f"{phase['id']} missing subject portfolio-matching GET 200",
+    )
+
+    non_get_indices = [i for i, r in enumerate(reqs) if r.get("method") != "GET"]
     pid = str(phase["id"])
     if pid == "phase_1_eligible" and scope == "full":
         require(
-            any(r.get("method") == "GET" and "/api/v1/suitability-assessments/" in str(r.get("url", "")) and r.get("status") == 403 for r in reqs),
-            "phase_1_eligible missing AUTH-DENIED GET 403",
+            any(
+                r.get("method") == "GET"
+                and _split_api_url(r.get("url"))[1] == assessment_path
+                and _is_exact_int(r.get("status"), 403)
+                for r in reqs
+            ),
+            "phase_1_eligible missing subject AUTH-DENIED GET 403",
         )
-        require(
-            any(r.get("method") == "GET" and "/available-services" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
-            "phase_1_eligible missing available-services GET 200",
-        )
-    elif pid == "phase_4_source_failure":
-        idx_503 = next(
-            (i for i, r in enumerate(reqs) if r.get("method") == "GET" and str(r.get("url", "")).endswith("/portfolio-matching") and r.get("status") == 503),
-            None,
-        )
-        require(idx_503 is not None, "phase_4_source_failure missing source GET 503")
         require(
             any(
-                r.get("method") == "GET" and str(r.get("url", "")).endswith("/portfolio-matching") and r.get("status") == 200
-                for r in reqs[idx_503 + 1 :]
+                r.get("method") == "GET"
+                and _split_api_url(r.get("url"))[1] == available_services_path
+                and _is_exact_int(r.get("status"), 200)
+                and not r.get("failure")
+                for r in reqs
             ),
-            "phase_4_source_failure missing recovery GET 200 after 503",
+            "phase_1_eligible missing subject available-services GET 200",
+        )
+    elif pid == "phase_4_source_failure":
+        idx_w0, idx_w1 = non_get_indices
+        idx_503 = next(
+            (
+                i for i in range(idx_w0 + 1, idx_w1)
+                if reqs[i].get("method") == "GET"
+                and reqs[i].get("url") == staff_url
+                and _is_exact_int(reqs[i].get("status"), 503)
+            ),
+            None,
+        )
+        require(idx_503 is not None, "phase_4_source_failure missing subject source GET 503")
+        require(
+            any(
+                reqs[i].get("method") == "GET"
+                and reqs[i].get("url") == staff_url
+                and _is_exact_int(reqs[i].get("status"), 200)
+                and not reqs[i].get("failure")
+                for i in range(idx_503 + 1, idx_w1)
+            ),
+            "phase_4_source_failure missing subject recovery GET 200 after 503",
         )
     elif pid == "phase_5_impact":
+        idx_w0, idx_w1 = non_get_indices
         require(
-            any(r.get("method") == "GET" and "/contract-impact" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
-            "phase_5_impact missing contract-impact GET 200",
+            any(
+                reqs[i].get("method") == "GET"
+                and _split_api_url(reqs[i].get("url"))[1] == contract_impact_path
+                and _is_exact_int(reqs[i].get("status"), 200)
+                and not reqs[i].get("failure")
+                for i in range(idx_w0 + 1, idx_w1)
+            ),
+            "phase_5_impact missing subject contract-impact GET 200",
         )
         require(
-            any(r.get("method") == "GET" and "/api/v1/work-items" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
+            any(
+                reqs[i].get("method") == "GET"
+                and _split_api_url(reqs[i].get("url"))[1] == "/api/v1/work-items"
+                and _is_exact_int(reqs[i].get("status"), 200)
+                and not reqs[i].get("failure")
+                for i in range(idx_w1 + 1, len(reqs))
+            ),
             "phase_5_impact missing contract-operator work-items GET 200",
         )
     elif pid == "phase_6_upgrade_denied":
         require(
-            any(r.get("method") == "GET" and "/clarification" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
-            "phase_6_upgrade_denied missing clarification GET 200",
+            any(
+                r.get("method") == "GET"
+                and _split_api_url(r.get("url"))[1] == clarification_path
+                and _is_exact_int(r.get("status"), 200)
+                and not r.get("failure")
+                for r in reqs
+            ),
+            "phase_6_upgrade_denied missing subject clarification GET 200",
         )
         require(
-            any(r.get("method") == "GET" and "/contract-impact" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
-            "phase_6_upgrade_denied missing contract-impact GET 200",
+            any(
+                r.get("method") == "GET"
+                and _split_api_url(r.get("url"))[1] == contract_impact_path
+                and _is_exact_int(r.get("status"), 200)
+                and not r.get("failure")
+                for r in reqs
+            ),
+            "phase_6_upgrade_denied missing subject contract-impact GET 200",
         )
     elif pid == "phase_8_recovery_unknown":
-        replay = phase["replay_check"]
-        lost = replay["lost"]
-        idx_lost = next(
-            (
-                i for i, r in enumerate(reqs)
-                if r.get("method") == "POST"
-                and str(r.get("url", "")).endswith("/clarification")
-                and r.get("failure") == lost.get("failure")
-                and r.get("key") == lost.get("key")
-            ),
-            None,
-        )
-        require(idx_lost is not None, "phase_8_recovery_unknown missing lost POST request")
-        idx_lookup = next(
-            (
-                i for i in range(idx_lost + 1, len(reqs))
-                if reqs[i].get("method") == "GET"
-                and str(reqs[i].get("url", "")).endswith("/portfolio-matching")
-                and reqs[i].get("status") == 200
-            ),
-            None,
-        )
-        require(idx_lookup is not None, "phase_8_recovery_unknown missing lookup GET 200")
-        idx_revoked = next(
-            (
-                i for i in range(idx_lookup + 1, len(reqs))
-                if reqs[i].get("method") == "GET"
-                and str(reqs[i].get("url", "")).endswith("/portfolio-matching")
-                and reqs[i].get("status") == 403
-            ),
-            None,
-        )
-        require(idx_revoked is not None, "phase_8_recovery_unknown missing revoked GET 403")
-        idx_restored = next(
-            (
-                i for i in range(idx_revoked + 1, len(reqs))
-                if reqs[i].get("method") == "GET"
-                and str(reqs[i].get("url", "")).endswith("/portfolio-matching")
-                and reqs[i].get("status") == 200
-            ),
-            None,
-        )
-        require(idx_restored is not None, "phase_8_recovery_unknown missing restored GET 200")
-        idx_replay = next(
-            (
-                i for i in range(idx_restored + 1, len(reqs))
-                if reqs[i].get("method") == "POST"
-                and str(reqs[i].get("url", "")).endswith("/clarification")
-                and reqs[i].get("status") == 200
-                and reqs[i].get("replayed") == "true"
-                and reqs[i].get("key") == lost.get("key")
-            ),
-            None,
-        )
-        require(idx_replay is not None, "phase_8_recovery_unknown missing replayed POST 200")
+        idx_lost, idx_replay = non_get_indices
+        lost = phase["replay_check"]["lost"]
+        require(lost.get("url") == clarification_url, "phase_8_recovery_unknown replay_check.lost.url mismatch")
+        require(reqs[idx_lost].get("url") == clarification_url, "phase_8_recovery_unknown lost POST url mismatch")
+        require(reqs[idx_replay].get("url") == clarification_url, "phase_8_recovery_unknown replay POST url mismatch")
+        pm_gets = [
+            (i, reqs[i])
+            for i in range(idx_lost + 1, idx_replay)
+            if reqs[i].get("method") == "GET"
+            and _split_api_url(reqs[i].get("url"))[1].endswith("/portfolio-matching")
+        ]
         require(
-            not any(reqs[i].get("method") == "POST" for i in range(idx_revoked, idx_restored)),
-            "phase_8_recovery_unknown sent POST while revoked",
+            len(pm_gets) == 4,
+            f"phase_8_recovery_unknown requires exactly 4 portfolio-matching GETs (lookup, revoked, restored, pre-replay), got {len(pm_gets)}",
         )
-        require(
-            sum(1 for r in reqs if r.get("method") == "POST") == 2,
-            "phase_8_recovery_unknown must contain exactly 2 POST requests",
-        )
+        (idx_lookup, r_lookup), (idx_revoked, r_revoked), (idx_restored, r_restored), (idx_pre_replay, r_pre_replay) = pm_gets
+        for label, rec in (
+            ("lookup", r_lookup),
+            ("revoked", r_revoked),
+            ("restored", r_restored),
+            ("pre_replay", r_pre_replay),
+        ):
+            require(rec.get("url") == staff_url, f"phase_8_recovery_unknown {label} GET url mismatch: {rec.get('url')}")
+        require(_is_exact_int(r_lookup.get("status"), 200) and not r_lookup.get("failure"), "phase_8_recovery_unknown lookup GET must be 200 without failure")
+        require(_is_exact_int(r_revoked.get("status"), 403), "phase_8_recovery_unknown revoked GET must be 403")
+        require(_is_exact_int(r_restored.get("status"), 200) and not r_restored.get("failure"), "phase_8_recovery_unknown restored GET must be 200 without failure")
+        require(_is_exact_int(r_pre_replay.get("status"), 200) and not r_pre_replay.get("failure"), "phase_8_recovery_unknown pre-replay GET must be 200 without failure")
+        for i in range(idx_lost + 1, idx_replay):
+            require(reqs[i].get("method") == "GET", f"phase_8_recovery_unknown unexpected non-GET request[{i}] in recovery window")
+            if i != idx_revoked:
+                require(
+                    _is_exact_int(reqs[i].get("status"), 200) and not reqs[i].get("failure"),
+                    f"phase_8_recovery_unknown request[{i}] in recovery window must be 200 without failure",
+                )
 
 
 def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "full") -> None:
@@ -1605,14 +1738,15 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
 
     if phase_id == "phase_1_eligible" and scope == "full":
         old_handoff_id = extra.get("old_handoff_id")
-        require(bool(old_handoff_id), "phase_1_eligible missing old_handoff_id")
-        chk = extra.get("old_handoff_check") or {}
+        require(isinstance(old_handoff_id, str) and bool(old_handoff_id.strip()), "phase_1_eligible missing old_handoff_id")
+        chk = extra.get("old_handoff_check")
+        require(isinstance(chk, dict), "phase_1_eligible missing old_handoff_check")
         require(chk.get("old_handoff_id") == old_handoff_id, "phase_1_eligible old_handoff_check id mismatch")
-        require(chk.get("member_handoff_id") is None, "phase_1_eligible old handoff must be cleared")
+        _require_explicit_null(chk, "member_handoff_id", "phase_1_eligible old handoff must be explicitly null")
         require(chk.get("member_candidates") == ["model-b"], "phase_1_eligible must keep only model-b candidate")
-        require(chk.get("checkout_status") == 409, "phase_1_eligible old handoff checkout must return 409")
+        require(_is_exact_int(chk.get("checkout_status"), 409), "phase_1_eligible old handoff checkout must return 409")
         require(chk.get("checkout_code") == "match_handoff_unavailable", "phase_1_eligible old handoff code mismatch")
-        require(chk.get("select_paused_status") == 409, "phase_1_eligible paused selection must return 409")
+        require(_is_exact_int(chk.get("select_paused_status"), 409), "phase_1_eligible paused selection must return 409")
         require(chk.get("select_paused_code") == "matching_selection_ineligible", "phase_1_eligible paused selection code mismatch")
     elif phase_id == "phase_2_missing_data":
         require(int(counts.get("runs", 0)) >= 2, "phase_2_missing_data requires >= 2 runs")
@@ -1624,7 +1758,7 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
         require(int(counts.get("judgements", 0)) >= 1, "phase_4_source_failure requires >= 1 judgement")
     elif phase_id == "phase_5_impact":
         model_b_contract_id = extra.get("model_b_contract_id")
-        require(bool(model_b_contract_id), "phase_5_impact missing model_b_contract_id")
+        require(isinstance(model_b_contract_id, str) and bool(model_b_contract_id.strip()), "phase_5_impact missing model_b_contract_id")
         work_items = world_phase.get("contract_work_items") or []
         target_wid = f"matching-handling:{model_b_contract_id}"
         require(
@@ -1641,47 +1775,86 @@ def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "ful
             world_phase.get("non_contract_operator_handling_items") == [],
             "phase_5_impact handling item leaked to non-contract operator",
         )
-        require(isinstance(entitlements, list) and bool(entitlements), "phase_5_impact missing entitlements")
-        codes = {row.get("service_code"): row.get("state") for row in entitlements if isinstance(row, dict)}
-        require(
-            any(r.get("service_code") == "RESEARCH_ACCESS" and r.get("state") == "active" for r in entitlements),
-            f"phase_5_impact RESEARCH_ACCESS must be active: {codes}",
-        )
-        require(
-            any(r.get("service_code") == "model_signal_subscription" and r.get("state") == "active" for r in entitlements),
-            f"phase_5_impact model_signal_subscription must be active: {codes}",
-        )
         before_c = extra.get("contracts_before_proposal")
         after_c = extra.get("contracts_after_proposal")
+        final_c = world_phase.get("contracts")
         require(isinstance(before_c, list) and bool(before_c) and before_c == after_c, "phase_5_impact contracts changed or missing")
+        require(isinstance(final_c, list) and final_c == after_c, "phase_5_impact final contracts differ from after_proposal snapshot")
+        require(
+            any(
+                isinstance(c, dict)
+                and c.get("contract_id") == model_b_contract_id
+                and c.get("status") == "effective"
+                for c in before_c
+            ),
+            "phase_5_impact contracts snapshot missing effective model_b_contract_id",
+        )
         before_e = extra.get("entitlements_before_proposal")
         after_e = extra.get("entitlements_after_proposal")
         require(isinstance(before_e, list) and bool(before_e) and before_e == after_e, "phase_5_impact entitlements changed or missing")
+        require(isinstance(entitlements, list) and entitlements == after_e, "phase_5_impact final entitlements differ from after_proposal snapshot")
+        codes = {row.get("service_code"): row.get("state") for row in entitlements if isinstance(row, dict)}
+        require(
+            any(isinstance(r, dict) and r.get("service_code") == "RESEARCH_ACCESS" and r.get("state") == "active" for r in entitlements),
+            f"phase_5_impact RESEARCH_ACCESS must be active: {codes}",
+        )
+        require(
+            any(
+                isinstance(r, dict)
+                and r.get("contract_id") == model_b_contract_id
+                and r.get("service_code") == "model_signal_subscription"
+                and r.get("state") == "active"
+                for r in entitlements
+            ),
+            f"phase_5_impact model_signal_subscription must be active on {model_b_contract_id}: {codes}",
+        )
     elif phase_id == "phase_6_upgrade_denied":
         require(bool(extra.get("upgrade_application_id")), "phase_6_upgrade_denied missing upgrade_application_id")
         require(isinstance(entitlements, list) and bool(entitlements), "phase_6_upgrade_denied missing entitlements")
         research_rows = [r for r in entitlements if isinstance(r, dict) and r.get("service_code") == "RESEARCH_ACCESS"]
         require(bool(research_rows) and all(r.get("state") == "active" for r in research_rows), "phase_6_upgrade_denied RESEARCH_ACCESS must remain active")
     elif phase_id == "phase_7_overdue":
-        require(bool(extra.get("old_handoff_id")), "phase_7_overdue missing old_handoff_id")
-        notices = world_phase.get("overdue_notices") or []
-        require(isinstance(notices, list) and len(notices) >= 1, "phase_7_overdue missing overdue_notices")
+        old_handoff_id = extra.get("old_handoff_id")
+        require(isinstance(old_handoff_id, str) and bool(old_handoff_id.strip()), "phase_7_overdue missing old_handoff_id")
+        require(_is_exact_int(counts.get("overdue_notices"), 1), "phase_7_overdue counts.overdue_notices must be 1")
+        notices = world_phase.get("overdue_notices")
+        require(isinstance(notices, list) and len(notices) == 1 and isinstance(notices[0], dict), "phase_7_overdue requires exactly 1 overdue notice")
         first = notices[0]
         require(first.get("state") == "sent", "phase_7_overdue notice state must be sent")
         require(first.get("suspended_scope") == "new_matching_recommendations", "phase_7_overdue notice suspended_scope mismatch")
-        require("RESEARCH_ACCESS" in (first.get("continuing_services") or []), "phase_7_overdue notice missing RESEARCH_ACCESS")
+        first_services = first.get("continuing_services")
+        require(isinstance(first_services, list) and "RESEARCH_ACCESS" in first_services, "phase_7_overdue notice missing RESEARCH_ACCESS")
         require(first.get("policy_status") == "TBD", "phase_7_overdue notice policy_status must be TBD")
-        ov = extra.get("overdue_verification") or {}
-        require(ov.get("overdue_notices_status") == 200, "phase_7_overdue notices endpoint status must be 200")
-        require(int(ov.get("overdue_notice_count", 0)) >= 1, "phase_7_overdue notice count must be >= 1")
-        require(ov.get("notice_state") == "sent", "phase_7_overdue verification notice_state must be sent")
-        require(ov.get("member_handoff_id") is None, "phase_7_overdue old handoff must be cleared")
-        require(ov.get("old_handoff_checkout_status") == 409, "phase_7_overdue old handoff checkout must return 409")
+        ov = extra.get("overdue_verification")
+        require(isinstance(ov, dict), "phase_7_overdue missing overdue_verification")
+        require(_is_exact_int(ov.get("overdue_notices_status"), 200), "phase_7_overdue notices endpoint status must be 200")
+        require(_is_exact_int(ov.get("member_overdue_notices_status"), 200), "phase_7_overdue member notices endpoint status must be 200")
+        require(_is_exact_int(ov.get("overdue_notice_count"), 1), "phase_7_overdue notice count must be 1")
+        require(ov.get("notice_state") == "sent" and ov.get("notice_state") == first.get("state"), "phase_7_overdue verification notice_state mismatch")
+        require(ov.get("suspended_scope") == "new_matching_recommendations" and ov.get("suspended_scope") == first.get("suspended_scope"), "phase_7_overdue verification suspended_scope mismatch")
+        require(
+            isinstance(ov.get("continuing_services"), list)
+            and ov.get("continuing_services") == first_services
+            and "RESEARCH_ACCESS" in ov.get("continuing_services"),
+            "phase_7_overdue verification continuing_services mismatch",
+        )
+        require(ov.get("policy_status") == "TBD" and ov.get("policy_status") == first.get("policy_status"), "phase_7_overdue verification policy_status mismatch")
+        _require_explicit_null(ov, "member_handoff_id", "phase_7_overdue old handoff must be explicitly null")
+        require(_is_exact_int(ov.get("old_handoff_checkout_status"), 409), "phase_7_overdue old handoff checkout must return 409")
         require(ov.get("old_handoff_checkout_code") == "match_handoff_unavailable", "phase_7_overdue old handoff code mismatch")
-        post = extra.get("post_renewal_handoff_check") or {}
-        require(post.get("member_handoff_id") is None, "phase_7_overdue post-renewal handoff must remain cleared")
-        require(post.get("checkout_status") == 409, "phase_7_overdue post-renewal checkout must return 409")
+        require(_is_exact_int(ov.get("select_paused_status"), 409), "phase_7_overdue select_paused_status must return 409")
+        require(ov.get("select_paused_code") == "matching_selection_ineligible", "phase_7_overdue select_paused_code mismatch")
+        post = extra.get("post_renewal_handoff_check")
+        require(isinstance(post, dict), "phase_7_overdue missing post_renewal_handoff_check")
+        require(post.get("old_handoff_id") == old_handoff_id, "phase_7_overdue post-renewal old_handoff_id mismatch")
+        _require_explicit_null(post, "member_handoff_id", "phase_7_overdue post-renewal handoff must be explicitly null")
+        require(_is_exact_int(post.get("checkout_status"), 409), "phase_7_overdue post-renewal checkout must return 409")
         require(post.get("checkout_code") == "match_handoff_unavailable", "phase_7_overdue post-renewal checkout code mismatch")
+        post_candidates = post.get("member_candidates")
+        require(
+            isinstance(post_candidates, list) and "model-a" in post_candidates and "model-b" in post_candidates,
+            "phase_7_overdue post-renewal member_candidates missing model-a/model-b",
+        )
         require(
             any(isinstance(r, dict) and r.get("service_code") == "RESEARCH_ACCESS" and r.get("state") == "active" for r in entitlements),
             "phase_7_overdue RESEARCH_ACCESS must remain active",
@@ -1796,9 +1969,10 @@ def verify_receipt(
             require(phase.get("readiness_checked") is True, f"passed phase missing readiness_checked: {pid}")
             errors = phase.get("errors")
             require(isinstance(errors, list) and len(errors) == 0, f"passed phase has page errors: {pid}: {errors}")
+            _require_subject(phase, world_phases[pid])
             verify_world_for_phase(pid, world_phases[pid], scope=scope)
-        verify_writes_for_phase(phase, scope=scope)
-        verify_requests_for_phase(phase, scope=scope)
+        verify_writes_for_phase(phase, scope=scope, world_phase=world_phases[pid])
+        verify_requests_for_phase(phase, scope=scope, world_phase=world_phases[pid])
         for shot in phase.get("shots", []):
             verify_shot(output, shot)
         if phase.get("result") == "passed":
