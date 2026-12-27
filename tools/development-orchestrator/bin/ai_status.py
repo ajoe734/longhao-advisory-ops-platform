@@ -2204,6 +2204,10 @@ def _settle_failed_evidence_request(
     return archived, previous_generation, new_generation
 
 
+def _message_names_identifier(message: str, identifier: str) -> bool:
+    return bool(identifier and re.search(rf"(?<![A-Za-z0-9_]){re.escape(identifier)}(?![A-Za-z0-9_])", message))
+
+
 def _validate_failed_evidence_continuation(
     state: dict[str, Any],
     task: dict[str, Any],
@@ -2242,8 +2246,8 @@ def _validate_failed_evidence_continuation(
         # Only a current decline can be identified by the message alone.
         if expected_snapshot["state"] != "declined":
             raise SystemExit("Invalidated evidence requires an explicit continuation snapshot")
-        tokens = set(re.findall(r"[A-Za-z0-9_]+", reassign_message))
-        if not {expected_snapshot["request_id"], expected_snapshot["candidate_sha"]} <= tokens:
+        if not all(_message_names_identifier(reassign_message, expected_snapshot[key])
+                   for key in ("request_id", "candidate_sha")):
             raise SystemExit("Reassign message requires the full current request_id and candidate_sha")
         handoff_from, handoff_to = ruling_reviewer, owner
     else:
@@ -2375,10 +2379,13 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
         )
     else:
         # A replay after settlement must not fall through to ordinary reassignment.
-        for entry in task.get("acceptance_review_history") or []:
-            if (is_failed_evidence_request(entry) and entry.get("settled_at")
-                    and entry.get("request_id") in re.findall(r"[A-Za-z0-9_]+", message)):
-                raise SystemExit("Cannot reassign using a settled failed_evidence request")
+        history = task.get("acceptance_review_history")
+        if isinstance(history, list) and any(
+            is_failed_evidence_request(entry) and entry.get("settled_at")
+            and _message_names_identifier(message, str(entry.get("request_id") or ""))
+            for entry in history
+        ):
+            raise SystemExit("Cannot reassign using a settled failed_evidence request")
         handoff_to_raw = os.environ.get("TASK_HANDOFF_TO", "").strip()
         handoff_to = canonical_agent_name(handoff_to_raw) if handoff_to_raw else ""
         if handoff_to:
