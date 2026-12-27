@@ -36,7 +36,7 @@ export function renewalPeriod(contract: Contract) {
   const group = latestServices(contract);
   if (!end || !group) return null;
   const first = group[0];
-  if (typeof first.auto_renew !== "boolean") return null;
+  if (!first || typeof first.auto_renew !== "boolean") return null;
   const decision = first.renewal_instruction ?? null;
   if (decision !== null && decision !== (first.auto_renew ? "authorized" : "declined")) return null;
   if (!group.every(row => row.auto_renew === first.auto_renew
