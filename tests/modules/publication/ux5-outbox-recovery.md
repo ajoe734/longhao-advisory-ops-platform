@@ -390,3 +390,32 @@ PG 使用 pgserver 的 PostgreSQL 16.2，正式 database/migrations 加上 M08/0
 專案 .venv 啟用後執行 `PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/recovery/test_unknown_originals.py`。733c46d9 加 --tb=short，exit 1，1 敗 3 過 0 略，原第 81 行預期 succeeded 卻得到 unknown。seed_unknown 的 publication 分支給出 accepted，沒有可供比對的原信封。704b9952 使用 `Mock(is_fake=True, envelopes={uid: event.envelope()})` 後 exit 0，9 過 0 略，2 個依賴棄用警告。新測試經正式 HTTP query_original，分別移除原件或改變 tenant_id、aggregate_id、aggregate_version、event_type。五例的案件與查詢皆維持 unknown，無 provider_ref，查 1 送 0。
 
 全庫搜尋 `git grep -n publication_lookup -- '*.py' '*.mjs'` 及直接 return、return_value、lambda 回 accepted 的替身。recovery 的 test_recovery_workers、probe_ux5_open_gaps、ux5-governance-queues 使用 LocalEventBus。test_unknown_originals 的併發回覆也共用 seed_unknown。publication 的 test_ux5_outbox_recovery、test_ux5_postgres_recovery 直接受理屬 publish 回覆，無佐證的查原只用於拒絕案例。LegendFlow 的 publication_lookup_failed 是快照錯誤碼。未發現其他把無原件的 accepted 當成 M08 查原成功的替身。tasks.py 仍只有首送及確認未送後換票兩處 publisher.publish。
+
+### 本輪依序回歸
+
+704b9952 啟動窄測與 recovery，執行期間 230767a11c67493a390f99872bc32cdb961cfd5f 僅補本文件。後續 probe、publication 與 JSDOM 在 230767a1 執行。使用專案 .venv 的 Python 3.12.3、pytest 9.2.0，完整命令如下。R 指向主工作區，只使用既有依賴和離線前端腳本。
+
+```bash
+export PATH="$R/.venv/bin:$PATH" LONGHAO_ENV=test LONGHAO_SYNTHETIC_PROVIDERS=true LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=.:apps/api/src
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/modules/recovery/test_unknown_originals.py
+run_regression() {
+  python3 -c 'import yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; raise SystemExit(pytest.main())' -v -rs --tb=short "$@"
+}
+run_regression tests/modules/recovery
+run_regression tests/modules/recovery/probe_ux5_open_gaps.py
+run_regression tests/modules/publication
+PYTHON=$(which python3) bash "$R/.artifacts/ux5-delivery-1227-26/frontend.sh" build ops
+git diff --check origin/dev...HEAD
+```
+
+| 輸出 | 通過 | 失敗 | 略過 | 退出碼 | 範圍 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| .artifacts/rev/unknown.log | 9 | 0 | 0 | 0 | 含於下一列，不重複加總 |
+| .artifacts/rev/recovery.log | 877 | 0 | 19 | 0 | 896 項。僅限 hosted 的治理 migration 1、持久化 10、還原演練 8 略過，M08 目標零略過 |
+| .artifacts/rev/probe.log | 26 | 0 | 0 | 0 | 另指定非預設檔名，含 G3、19 碼調查交接 |
+| .artifacts/rev/publication.log | 240 | 0 | 0 | 0 | 含 PG16、實體檔、跨程序、撤回、更正、簽章撤銷及前述 F1–F5、R1 |
+| .artifacts/verify/build.txt、ops.txt | 11 | 0 | 0 | 0 | 建置成功，node --test --test-concurrency=1 tests/modules/recovery/ux5-governance-queues.test.mjs，含 S21.2 |
+
+四組 pytest 各有 2 個依賴棄用警告。上表僅為本機結果。最終文件提交後的 SHA、推送後 PG16 與跨程序重跑結果及 PR #655 的 CI 連結由本卡交接記錄追蹤。733c46d9 的 72 項不計入新版。候選提交的 LLM-Agent 為 Antigravity2、Codex2，Claude 兩筆本卡紀錄均為 reviewer 退修。第 26 輪 worker 與 OPS 補丁沒有單獨署名，未見 Claude 實作紀錄。以 release 原生來源檢查複核送審資格。
+
+此處只交 UX5-DELIVERY-DEV-19 的 M08 開發成果。合併後由 UX5-DELIVERY 接回 UC-08-B，保留 UX5-FOUNDATION、UX5-RESEARCH 相依、正式 broker 終局查原及 event_id 去重、M09 G18 還原複驗與母卡外部驗收。未登錄母卡驗收。
