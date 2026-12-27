@@ -32,6 +32,8 @@
 
 診斷版 `2f1f0789e4bf00ab6e398bf6c650cd401cd99dff` 的 [52055339684/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52055339684) 通過 8 項測試。原件 `17954014814` 的 ZIP SHA-256 為 `c209f4c2dec61fb2087d93945f1c1f7ea85a48c4f8f45b01aea35b37190a7121`，主控台收據為 `436436ff044d2f1699f3fa830e4ed0f34b7fc111f7595677aff54c9f90cc53ac`。無登入探測有 231 個唯一 ID，均為未執行，0 張圖。完整性退出 0，嚴格檢查退出 1。同版產品收證中斷，此批不得與另一提交的產品原件合併。
 
+診斷版 `707eaa67f18900bc9a515afeeea66286c02e995d` 的 [52063595947/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52063595947) 通過 8 項測試。原件 `17959262172` 的 ZIP SHA-256 為 `ac2ee184aca456dabde2721dfca63ffab767923dbaf3ed005b7025b64e490bd1`，主控台收據為 `69bdbee24070c2a3c5bb1bd234ba27056dd5acd7b2849cb76a6213c21953289c`。231 項未執行，0 張圖，完整性退出 0、嚴格核驗退出 1。四批對帳及反例見[產品紀錄](../ux4-uat-remaining-windows/README.md)。
+
 ## R4 歷史執行紀錄（Commit A 正式探測與 Commit B README-only 紀錄）
 
 | 項目 | 結果 |

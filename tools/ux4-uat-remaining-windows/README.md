@@ -52,6 +52,17 @@ F01 已有前圖、返回圖及 5 個通過斷言，第二次移焦後的截圖�
 | `068355ce` 執行 `node --test --test-name-pattern='stop after the first unhealthy' tools/ux4-uat-remaining-windows/test_operations.mjs`，第一項失效仍繼續後兩項。以 `python3 -B -m unittest discover -s tools/ux4-uat-remaining-windows -k f01_rejects` 刪除第二次返回或載入中移焦，兩個反例誤收。兩命令皆退出 1。 | `fa16a75e` 先等同案工作區就緒，再以 `observeReturnFocus` 在載入標題可見時移焦，保留原網路路徑，核對第二次讀取及完成後焦點。固定 M 的 Workbench 在離線 jsdom 搭配合成清單與模擬元素尺寸，正常、載入時移焦、標題不可見分別落在 ARTICLE、SELECT、ARTICLE。此測試無法判定 Edge 的原始錯誤。 |
 | 無法還原第一個錯誤的動作位置，失效後仍可能繼續同項寫入。 | `db0dcdc4313ba5beba468d9e8a0561eada5d1d0d` 的 `browserGuard` 在所有配對視窗共用首次失效狀態，只記分類、項目、互動及斷言數。後續請求在 fetch 前阻擋，保存當前證據即停止。測試涵蓋正常、來源、fetch、重導、回傳、頁面錯誤、崩潰與越界。下方離線命令提供兩批舊 ZIP 時，Node 53、Python 33 與原型無監聽測試 7 項通過，皆退出 0。 |
 
+### 第二次返回與原件切換
+
+在 `707eaa67f18900bc9a515afeeea66286c02e995d` 實跑 [52063595961/1](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52063595961)。F01 及 X5 通過，89 項均有分類，57 通過、7 失敗、25 未執行。原件 `17960030241` 的 ZIP SHA-256 為 `e16fa6f53587c09f16ce8d9bda46362d93d7881810ecc2f79875d02225083889`，主控台收據為 `67e6b9674015d7786a7350dc46c18755e241e06fe7cc8989abbed37c33e522e8`，284 張圖。完整性退出 0、嚴格核驗退出 1。合併同版原型及既有兩批得到 390 個唯一 ID，113 通過、12 失敗、265 未執行、缺 0。逐次移除原型、重複產品批次及指定錯版執行器，三次皆退出 1。
+
+| 原件與重現 | 修正及回歸 |
+| --- | --- |
+| UC-21.entry 開未知交付後又 reload，UC-18.return 退修後前角色重讀的清單搶先命中行銷查詢。兩項均失去原頁回應本文。UC-18.exception、normal、recovered 及 flow-control 缺同版 v2，F17 未執行。`b14c7f1d` 用 `node --test --test-name-pattern='previous reviewer\|listens before' tools/ux4-uat-remaining-windows/test_operations.mjs` 重現兩項時序錯誤，`python3 -B -m unittest discover -s tools/ux4-uat-remaining-windows -k role_transition` 重現三項漏驗，均退出 1。 | `b488d8ba` 先監聽再開原交付，核對畫面上的交付 ID、unknown 及回應版本。素材退回與核准均等覆核者清單重新讀取，再由行銷角色開同一份素材。收據核對雙方與原件順序，未另發 API 代替畫面操作。 |
+| F13 在 `F13-fail.png` 的訊號摘要為 14 筆，`operations.json` 中 `F13_rows_signals` 實測 15 列。以 M 的 `Customer360.tsx` 和 jsdom 依序切換 2 筆契約、4 筆 Profile、3 筆 Portfolio、14 筆訊號。三筆權益的契約為 A、A、B 時，React 使用重複的 contract_id 當 key，第一筆權益殘留，訊號顯示 15 列。改為 A、C、B 則為 14 列。 | `71ed1738` 核對六個摘要、切頁後表格列數、遮罩及跨戶拒讀，記錄產品失敗並指向 `UX4-PROFILE`。以同一離線案例核對後續 [#127](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/127) 的 `2dadb61e3369e38799bd83a56ffae95be15f2ca6`，兩例均為 14 列。M 的失敗仍須保留。 |
+
+在 `71ed173867207a8f888eb6ccdafb592af647cfb3` 依下表離線回歸，Node 56、Python 34、原型無監聽測試 7 項通過，均退出 0。jsdom 僅供定位，不計入受控 Windows 驗收。
+
 ### 離線檢查與資料範圍
 
 固定 M 的封存副本與 C 的 Git tree 均為 `5011e4f20f1a42369fd8ef283aafc88058bb8ebd`。下表命令均退出 0。Python 模組測試使用 `PYTHONPATH=.:apps/api/src`。TestClient 直接呼叫本機合成宿主，不監聽連線。三個 adapter 測試只涵蓋本庫模擬供應端，未接線或改動任何外部專案。
