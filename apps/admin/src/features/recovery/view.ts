@@ -4,6 +4,14 @@ import { RecoveryApi, RecoveryProblem } from "./api";
 import type { CaseDetail, Command, FollowUp, Input, Kind, Plan, Reason, RootCause, State, Summary, Versioned } from "./api";
 
 export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款", payment: "付款", publication: "發布", legendflow_sync: "LegendFlow 同步" };
+export function originalLabel(row: Summary) {
+  if (row.kind === "publication") {
+    if (row.domain_state.startsWith("publication.withdrawn:")) return "撤回";
+    if (row.domain_state.startsWith("publication.corrected:")) return "更正";
+  }
+  return kindLabel[row.kind];
+}
+
 export const stateLabel: Record<State, string> = {
   waiting: "等待回執", unknown: "結果未知", failed: "已失敗", succeeded: "已成功", closed: "已關閉",
 };
