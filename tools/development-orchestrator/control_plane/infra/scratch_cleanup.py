@@ -26,6 +26,7 @@ import getpass
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -44,7 +45,7 @@ from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 RUN_DIR_PREFIX = "orch-"
 RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
 
-_PG_VERSION_RE = re.compile(r"^\d+(\.\d+)?$")
+_PG_VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 _PG_DATA_TOP_DIRS: frozenset[str] = frozenset({
     "base",
     "global",
@@ -93,48 +94,135 @@ _PG_DATA_TOP_FILES: frozenset[str] = frozenset({
     ".handle_pids.json",
     ".handle_pids.json.lock",
 })
-_PG_SOCKET_LOCK_RE = re.compile(r"^\.s\.PGSQL\.\d+\.lock$")
-_PG_SOCKET_RE = re.compile(r"^\.s\.PGSQL\.\d+$")
-_PG_FORBIDDEN_NESTED_SUFFIXES: frozenset[str] = frozenset({
-    ".json", ".jsonl", ".diff", ".patch",
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif",
-    ".mp4", ".webm", ".mov",
-    ".md", ".markdown", ".txt", ".html", ".htm", ".pdf", ".xml",
-    ".yaml", ".yml", ".toml", ".csv", ".tsv", ".docx", ".xlsx",
-    ".tar", ".gz", ".tgz", ".zip", ".bz2", ".xz", ".7z", ".bundle",
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".sh", ".bash", ".sql", ".ipynb",
-})
-_PG_EVIDENCE_NAME_TOKENS: tuple[str, ...] = (
-    "receipt",
-    "patch",
-    "diff",
-    "screenshot",
-    "report",
-    "evidence",
-    "artifact",
-    "handoff",
-    "review",
-    "junit",
+_PG_SOCKET_LOCK_RE = re.compile(r"^\.s\.PGSQL\.[0-9]+\.lock$")
+_PG_SOCKET_RE = re.compile(r"^\.s\.PGSQL\.[0-9]+$")
+_PG_OID_RE = re.compile(r"^[0-9]+$")
+_PG_REL_FILE_RE = re.compile(r"^(?:t[0-9]+_)?[0-9]+(?:_(?:fsm|vm|init))?(?:\.[0-9]+)?$")
+_PG_INTERNAL_INIT_RE = re.compile(r"^pg_internal\.init(?:\.[0-9]+)?$")
+_PG_TMP_FILE_RE = re.compile(r"^pgsql_tmp[0-9]+\.[0-9]+$")
+_PG_HEX_FILE_RE = re.compile(r"^[0-9A-F]{4,16}$")
+_PG_WAL_SEG_RE = re.compile(r"^[0-9A-F]{24}(?:\.partial)?$")
+_PG_WAL_BACKUP_RE = re.compile(r"^[0-9A-F]{24}\.[0-9A-F]{8}\.backup$")
+_PG_WAL_HISTORY_RE = re.compile(r"^[0-9A-F]{8}\.history$")
+_PG_WAL_TMP_RE = re.compile(r"^xlogtemp\.[0-9]+$")
+_PG_WAL_ARCHIVE_STATUS_RE = re.compile(
+    r"^(?:[0-9A-F]{24}(?:\.partial)?|[0-9A-F]{24}\.[0-9A-F]{8}\.backup|[0-9A-F]{8}\.history)\.(?:ready|done)$"
 )
+_PG_WAL_SUMMARY_RE = re.compile(r"^[0-9A-F]{40}\.summary$")
+_PG_STAT_FILE_RE = re.compile(r"^(?:pgstat\.stat|pgstat\.tmp|global\.stat|db_[0-9]+\.stat)$")
+_PG_DYNSHMEM_FILE_RE = re.compile(r"^mmap\.[0-9]+$")
+_PG_SNAPSHOT_FILE_RE = re.compile(r"^[0-9A-F]+-[0-9A-F]+-[0-9]+$")
+_PG_LOGICAL_MAPPING_RE = re.compile(r"^map-[0-9A-F]+-[0-9A-F]+$")
+_PG_LOGICAL_SNAPSHOT_RE = re.compile(r"^[0-9A-F]+-[0-9A-F]+\.snap$")
+_PG_REPLSLOT_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+_PG_LOG_FILE_RE = re.compile(r"^postgresql-[0-9A-Za-z._-]+\.(?:log|csv)$")
+
+_OPEN_PATH_TOKEN_RE = re.compile(
+    r"[^\s\"'`:,;=\(\)\[\]\{\}<>\\\x00!?\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+"
+)
+_OPEN_QUOTED_SPAN_RE = re.compile(r'"([^"\r\n]+)"|\'([^\'\r\n]+)\'|`([^`\r\n]+)`')
 
 
-def _is_allowed_pg_top_entry(name: str, mode: int) -> bool:
-    if stat.S_ISLNK(mode):
+def _is_allowed_pg_entry(rel_parts: tuple[str, ...], mode: int) -> bool:
+    if not rel_parts or stat.S_ISLNK(mode):
         return False
-    if stat.S_ISDIR(mode):
-        return name in _PG_DATA_TOP_DIRS
-    if stat.S_ISREG(mode):
-        return name in _PG_DATA_TOP_FILES or bool(_PG_SOCKET_LOCK_RE.fullmatch(name))
-    if stat.S_ISSOCK(mode):
-        return bool(_PG_SOCKET_RE.fullmatch(name))
+    if len(rel_parts) == 1:
+        name = rel_parts[0]
+        if stat.S_ISDIR(mode):
+            return name in _PG_DATA_TOP_DIRS
+        if stat.S_ISREG(mode):
+            return name in _PG_DATA_TOP_FILES or bool(_PG_SOCKET_LOCK_RE.fullmatch(name))
+        if stat.S_ISSOCK(mode):
+            return bool(_PG_SOCKET_RE.fullmatch(name))
+        return False
+    is_dir = stat.S_ISDIR(mode)
+    is_reg = stat.S_ISREG(mode)
+    if not (is_dir or is_reg):
+        return False
+    top = rel_parts[0]
+    depth = len(rel_parts)
+    if top == "base":
+        p1 = rel_parts[1]
+        if depth == 2:
+            return is_dir and (bool(_PG_OID_RE.fullmatch(p1)) or p1 == "pgsql_tmp")
+        if depth == 3:
+            p2 = rel_parts[2]
+            if not is_reg:
+                return False
+            if p1 == "pgsql_tmp":
+                return bool(_PG_TMP_FILE_RE.fullmatch(p2))
+            if _PG_OID_RE.fullmatch(p1):
+                return (
+                    p2 in {"PG_VERSION", "pg_filenode.map", "pg_filenode.map.tmp"}
+                    or bool(_PG_INTERNAL_INIT_RE.fullmatch(p2))
+                    or bool(_PG_REL_FILE_RE.fullmatch(p2))
+                )
+        return False
+    if top == "global":
+        if depth == 2 and is_reg:
+            p1 = rel_parts[1]
+            return (
+                p1 in {"pg_control", "pg_filenode.map", "pg_filenode.map.tmp"}
+                or bool(_PG_INTERNAL_INIT_RE.fullmatch(p1))
+                or bool(_PG_REL_FILE_RE.fullmatch(p1))
+            )
+        return False
+    if top in {"pg_wal", "pg_xlog"}:
+        p1 = rel_parts[1]
+        if depth == 2:
+            if is_dir:
+                return p1 in {"archive_status", "summaries"}
+            return bool(
+                _PG_WAL_SEG_RE.fullmatch(p1)
+                or _PG_WAL_BACKUP_RE.fullmatch(p1)
+                or _PG_WAL_HISTORY_RE.fullmatch(p1)
+                or _PG_WAL_TMP_RE.fullmatch(p1)
+            )
+        if depth == 3 and is_reg:
+            p2 = rel_parts[2]
+            if p1 == "archive_status":
+                return bool(_PG_WAL_ARCHIVE_STATUS_RE.fullmatch(p2))
+            if p1 == "summaries":
+                return bool(_PG_WAL_SUMMARY_RE.fullmatch(p2))
+        return False
+    if top in {"pg_xact", "pg_clog", "pg_subtrans", "pg_commit_ts", "pg_serial", "pg_notify", "pg_twophase"}:
+        return depth == 2 and is_reg and bool(_PG_HEX_FILE_RE.fullmatch(rel_parts[1]))
+    if top == "pg_multixact":
+        p1 = rel_parts[1]
+        if depth == 2:
+            return is_dir and p1 in {"members", "offsets"}
+        if depth == 3:
+            return is_reg and p1 in {"members", "offsets"} and bool(_PG_HEX_FILE_RE.fullmatch(rel_parts[2]))
+        return False
+    if top == "pg_logical":
+        p1 = rel_parts[1]
+        if depth == 2:
+            if is_dir:
+                return p1 in {"mappings", "snapshots"}
+            return p1 in {"replorigin_checkpoint", "replorigin_checkpoint.tmp"}
+        if depth == 3 and is_reg:
+            p2 = rel_parts[2]
+            if p1 == "mappings":
+                return bool(_PG_LOGICAL_MAPPING_RE.fullmatch(p2))
+            if p1 == "snapshots":
+                return bool(_PG_LOGICAL_SNAPSHOT_RE.fullmatch(p2))
+        return False
+    if top in {"pg_stat", "pg_stat_tmp"}:
+        return depth == 2 and is_reg and bool(_PG_STAT_FILE_RE.fullmatch(rel_parts[1]))
+    if top == "pg_dynshmem":
+        return depth == 2 and is_reg and bool(_PG_DYNSHMEM_FILE_RE.fullmatch(rel_parts[1]))
+    if top == "pg_snapshots":
+        return depth == 2 and is_reg and bool(_PG_SNAPSHOT_FILE_RE.fullmatch(rel_parts[1]))
+    if top == "pg_replslot":
+        p1 = rel_parts[1]
+        if depth == 2:
+            return is_dir and bool(_PG_REPLSLOT_NAME_RE.fullmatch(p1))
+        if depth == 3:
+            return is_reg and bool(_PG_REPLSLOT_NAME_RE.fullmatch(p1)) and rel_parts[2] in {"state", "state.tmp"}
+        return False
+    if top in {"log", "pg_log"}:
+        return depth == 2 and is_reg and bool(_PG_LOG_FILE_RE.fullmatch(rel_parts[1]))
     return False
-
-
-def _is_forbidden_pg_nested_name(name: str) -> bool:
-    lower = name.lower()
-    if any(suffix.lower() in _PG_FORBIDDEN_NESTED_SUFFIXES for suffix in Path(name).suffixes):
-        return True
-    return any(token in lower for token in _PG_EVIDENCE_NAME_TOKENS)
 
 # Owned by something else: the desktop, the login session, an agent CLI's live
 # session store, or the worktree maintenance in this package.
@@ -706,6 +794,13 @@ class Sweep:
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
+        raw_root_norm = posixpath.normpath(str(settings["root"]))
+        aliases: list[str] = []
+        for candidate in (str(self.root), raw_root_norm):
+            if candidate.startswith("/") and candidate != "/" and candidate not in aliases:
+                aliases.append(candidate)
+        self._root_aliases: tuple[str, ...] = tuple(aliases)
+        self._open_doc_paths_cache: dict[str, frozenset[PurePosixPath]] = {}
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
@@ -941,6 +1036,107 @@ class Sweep:
         names = self.busy(refresh=refresh)
         return self._busy_unreadable or name in names
 
+    @staticmethod
+    def _parse_proc_maps_paths(maps_text: str) -> list[str]:
+        paths: list[str] = []
+        for line in maps_text.splitlines():
+            parts = line.rstrip("\r\n").split(None, 5)
+            if len(parts) < 6:
+                continue
+            pathname = parts[5]
+            if not pathname.startswith("/"):
+                continue
+            paths.append(pathname.removesuffix(" (deleted)"))
+        return paths
+
+    def _normalize_scratch_rel_path(self, raw_path: str) -> PurePosixPath | None:
+        if not raw_path or "\x00" in raw_path:
+            return None
+        if raw_path.startswith("/"):
+            collapsed = re.sub(r"^/+", "/", raw_path)
+            norm = posixpath.normpath(collapsed)
+            for alias in self._root_aliases:
+                prefix = f"{alias}/"
+                if norm.startswith(prefix):
+                    rel = norm[len(prefix):]
+                    if rel and rel not in (".", "..") and not rel.startswith("../"):
+                        return PurePosixPath(rel)
+            return None
+        norm = posixpath.normpath(raw_path)
+        if not norm or norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+            return None
+        return PurePosixPath(norm)
+
+    def _extract_open_mentioned_paths(self, text: str) -> frozenset[PurePosixPath]:
+        cached = self._open_doc_paths_cache.get(text)
+        if cached is not None:
+            return cached
+        if RUN_DIR_PREFIX not in text:
+            empty: frozenset[PurePosixPath] = frozenset()
+            self._open_doc_paths_cache[text] = empty
+            return empty
+        chunks: list[str] = []
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            chunks.append(text)
+        else:
+            stack: list[Any] = [parsed]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, str):
+                    chunks.append(item)
+                elif isinstance(item, dict):
+                    stack.extend(item.keys())
+                    stack.extend(item.values())
+                elif isinstance(item, list):
+                    stack.extend(item)
+        ws_aliases = [alias for alias in self._root_aliases if any(ch.isspace() for ch in alias)]
+        found: set[PurePosixPath] = set()
+        for chunk in chunks:
+            if RUN_DIR_PREFIX not in chunk:
+                continue
+            candidates: list[str] = []
+            stripped = chunk.strip()
+            if stripped:
+                candidates.append(stripped)
+                candidates.append(stripped.rstrip("."))
+            for match in _OPEN_QUOTED_SPAN_RE.finditer(chunk):
+                span = match.group(1) or match.group(2) or match.group(3)
+                if span:
+                    s = span.strip()
+                    candidates.append(s)
+                    candidates.append(s.rstrip("."))
+            for match in _OPEN_PATH_TOKEN_RE.finditer(chunk):
+                tok = match.group(0)
+                candidates.append(tok)
+                candidates.append(tok.rstrip("."))
+            for alias in ws_aliases:
+                needle = f"{alias}/"
+                if needle not in chunk:
+                    continue
+                for match in re.finditer(
+                    re.escape(needle)
+                    + r"[^\r\n\"'`:,;=\(\)\[\]\{\}<>\\\x00!?\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+",
+                    chunk,
+                ):
+                    seg = match.group(0).strip()
+                    candidates.append(seg)
+                    candidates.append(seg.rstrip("."))
+                    first_tok = seg.split()[0] if seg else ""
+                    if first_tok and first_tok != seg:
+                        candidates.append(first_tok)
+                        candidates.append(first_tok.rstrip("."))
+            for cand in candidates:
+                if RUN_DIR_PREFIX not in cand:
+                    continue
+                rel = self._normalize_scratch_rel_path(cand)
+                if rel is not None and rel.parts and RUN_DIR_PATTERN.fullmatch(rel.parts[0]):
+                    found.add(rel)
+        result = frozenset(found)
+        self._open_doc_paths_cache[text] = result
+        return result
+
     def busy(self, *, refresh: bool = False) -> set[str]:
         """Names under the root that a live process refers to, at most 30s old."""
         taken, names, cached_unreadable = self._busy
@@ -950,6 +1146,7 @@ class Sweep:
         names = set()
         unreadable = False
         own = str(os.getpid())
+        root_prefix = f"{self.root}/"
         try:
             processes = list(self.proc.iterdir())
         except OSError:
@@ -998,10 +1195,24 @@ class Sweep:
                     ):
                         unreadable = True
                     continue
-                texts.append(target_path)
-                if target_path.startswith(f"{self.root}/"):
+                cleaned_target = target_path.removesuffix(" (deleted)")
+                texts.append(cleaned_target)
+                if cleaned_target.startswith(root_prefix):
                     # A real path, so unlike free text it may contain spaces.
-                    names.add(target_path[len(str(self.root)) + 1:].split("/", 1)[0])
+                    names.add(cleaned_target[len(root_prefix):].split("/", 1)[0])
+            maps_file = process / "maps"
+            try:
+                maps_text = maps_file.read_bytes().decode("utf-8", "replace")
+            except OSError as exc:
+                if same_user and self._is_unreadable_same_user_proc_entry(
+                    process, maps_file, exc, cmdline_hint=cmdline_hint
+                ):
+                    unreadable = True
+            else:
+                for mapped_path in self._parse_proc_maps_paths(maps_text):
+                    texts.append(mapped_path)
+                    if mapped_path.startswith(root_prefix):
+                        names.add(mapped_path[len(root_prefix):].split("/", 1)[0])
             for text in texts:
                 names.update(self._extract_names(text))
                 names.update(self._run_name.findall(text))
@@ -1305,27 +1516,27 @@ class Sweep:
         return newest_ns, False
 
     def _is_pg_dir_open_mentioned(self, pg_dir: Path, run_dir: Path) -> bool:
-        if run_dir.name in self.open_mentioned:
-            return True
         if not self._open_documents:
             return False
-        refs: list[str] = []
-        anc = pg_dir
-        while True:
-            refs.append(str(anc))
-            refs.append(anc.relative_to(self.root).as_posix())
-            if anc == run_dir:
-                break
-            anc = anc.parent
-        patterns = [
-            re.compile(
-                r"(?<![A-Za-z0-9._/-])"
-                + re.escape(ref)
-                + r"(?=$|[/\s\"'`:,;(\[\{<)\]}>\\\x00\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026])"
-            )
-            for ref in refs
-        ]
-        return any(pattern.search(text) for text in self._open_documents for pattern in patterns)
+        pg_rel = self._normalize_scratch_rel_path(str(pg_dir))
+        run_rel = self._normalize_scratch_rel_path(str(run_dir))
+        if pg_rel is None or run_rel is None:
+            return True
+        pg_parts = pg_rel.parts
+        run_parts = run_rel.parts
+        if len(pg_parts) < len(run_parts) or pg_parts[:len(run_parts)] != run_parts:
+            return True
+        for text in self._open_documents:
+            for ref in self._extract_open_mentioned_paths(text):
+                ref_parts = ref.parts
+                ref_len = len(ref_parts)
+                if len(run_parts) <= ref_len <= len(pg_parts):
+                    if pg_parts[:ref_len] == ref_parts:
+                        return True
+                elif ref_len > len(pg_parts):
+                    if ref_parts[:len(pg_parts)] == pg_parts:
+                        return True
+        return False
 
     def _pid_alive_or_unknown(self, pid: int) -> bool:
         if pid <= 0 or not self.proc.is_dir():
@@ -1468,9 +1679,9 @@ class Sweep:
             pg_info = pg_dir.lstat()
             pg_newest = max(pg_info.st_mtime, pg_info.st_ctime)
             pg_size = pg_info.st_blocks * 512
-            stack = [pg_dir]
+            stack: list[tuple[Path, tuple[str, ...]]] = [(pg_dir, ())]
             while stack:
-                directory = stack.pop()
+                directory, rel_parts = stack.pop()
                 with os.scandir(directory) as it:
                     for child in it:
                         child_info = child.stat(follow_symlinks=False)
@@ -1482,29 +1693,23 @@ class Sweep:
                             return False, pg_newest, pg_size, "contains_git"
                         if stat.S_ISLNK(child_info.st_mode):
                             return False, pg_newest, pg_size, "symlink"
-                        if directory == pg_dir:
-                            if not _is_allowed_pg_top_entry(child.name, child_info.st_mode):
-                                return False, pg_newest, pg_size, "unexpected_entry"
-                        else:
-                            if not (
-                                stat.S_ISDIR(child_info.st_mode)
-                                or stat.S_ISREG(child_info.st_mode)
-                            ):
-                                return False, pg_newest, pg_size, "unexpected_entry"
-                            if _is_forbidden_pg_nested_name(child.name):
-                                return False, pg_newest, pg_size, "unexpected_entry"
+                        child_rel = (*rel_parts, child.name)
+                        if not _is_allowed_pg_entry(child_rel, child_info.st_mode):
+                            return False, pg_newest, pg_size, "unexpected_entry"
                         pg_newest = max(pg_newest, child_info.st_mtime, child_info.st_ctime)
                         pg_size += child_info.st_blocks * 512
                         if stat.S_ISDIR(child_info.st_mode):
-                            stack.append(Path(child.path))
+                            stack.append((Path(child.path), child_rel))
             if pg_newest > cutoff:
                 return False, pg_newest, pg_size, "recent"
             if self._postmaster_alive_or_unknown(pg_dir):
                 return False, pg_newest, pg_size, "postmaster"
             if self._is_busy_or_unknown(run_name, refresh=refresh_busy):
                 return False, pg_newest, pg_size, "in_use"
-            if refresh_busy and (self._holds_mount(run_dir) or self._holds_mount(pg_dir)):
-                return False, pg_newest, pg_size, "mount"
+            if refresh_busy:
+                self._mounts = self._read_mounts(strict=True)
+                if self._holds_mount(run_dir) or self._holds_mount(pg_dir):
+                    return False, pg_newest, pg_size, "mount"
             return True, pg_newest, pg_size, None
         except (OSError, ValueError, TypeError):
             return False, 0.0, 0, "unreadable"
