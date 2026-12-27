@@ -58,7 +58,7 @@ _ERRORS = {cls.__name__: cls for cls in (
 _ADDED = {
     "SuitabilityAssessment": {
         "investment_horizon_months": None, "liquidity_need": None, "preferred_risk": None, "risk_tolerance": None,
-        "service_decisions": None, "reassessment_due_services": frozenset(),
+        "service_decisions": None, "kyc_refresh_at": None,
     },
     "Decision": {"profile": None},
     "Listing": {"min_horizon_months": None, "liquidity_needs": None},

@@ -5,7 +5,9 @@ from types import SimpleNamespace
 
 from longhao_platform.synthetic_projections import project_kyc_refresh_to_suitability_gate, project_suitability_gate
 from modules.contracts_entitlements.ports import FakeGateDirectory
-from modules.kyc_suitability.domain import SuitabilityAssessment, mark_standing_assessments_reassessment_due
+from modules.kyc_suitability.domain import (
+    SuitabilityAssessment, mark_standing_assessments_reassessment_due, standing_assessments_by_service,
+)
 
 
 SOLD = ("research_access", "leveraged_fx")
@@ -43,6 +45,17 @@ def project(steps):
     covered = set()
     for index, step in enumerate(steps):
         now = START + timedelta(days=index)
+        if step == "re-sign":
+            # M01 keeps the old assessments but only projects those after the second signature.
+            inbox = world.modules["M01"].repository.read(lambda state: state.inbox)
+            for when in (START - timedelta(days=1), now):
+                inbox[when] = SimpleNamespace(
+                    tenant_id="t", event_type="application.customer_signed", aggregate_id="a",
+                    result_code="customer_signature_applied", applied_at=when,
+                )
+            gates.clear_suitability("t", "a")
+            covered.clear()
+            continue
         if step == "refresh":
             covered.clear()
             mark_standing_assessments_reassessment_due(list(rows.values()), now)
@@ -76,7 +89,8 @@ def test_every_sold_service_requires_reassessment_after_refresh():
     for steps in histories():
         total += 1
         gate, missing = project(steps)
-        if gate is None:  # No assessment of a sold service yet. M02 refuses a missing gate.
+        if gate is None:  # M02 refuses a missing gate. Only histories without sold services may lack one.
+            assert all(step == "refresh" or set(SOLD).isdisjoint(step[0]) for step in steps), steps
             continue
         denied = gate.denied_services or frozenset()
         due, unseen = gate.reassessment_due_services, gate.unassessed_services
@@ -104,15 +118,28 @@ def test_joint_denial_preserves_original_decisions_across_refresh_and_revision_r
     )
     key = ("t", row.id)
     original = _encode(key, row)
-    assert b'"reassessment_due_services"' not in original
+    assert b'"kyc_refresh_at"' not in original
     restored = _unpack(json.loads(original))
     assert _encode(*restored) == original
 
     mark_standing_assessments_reassessment_due([restored[1]], START + timedelta(days=1))
     saved = _encode(*restored)
     _, refreshed = _unpack(json.loads(saved))
-    assert refreshed.reassessment_due_services == frozenset({"research_access", "third"})
+    assert refreshed.kyc_refresh_at == START + timedelta(days=1)
+    assert {code: item.status for code, item in standing_assessments_by_service([refreshed]).items()} == {
+        "research_access": "reassessment_due", "leveraged_fx": "not_suitable", "third": "reassessment_due",
+    }
     assert refreshed.status == "not_suitable" and refreshed.denied_services == {"leveraged_fx"}
     assert refreshed.service_decisions == decisions and refreshed.version == row.version + 1
     assert not mark_standing_assessments_reassessment_due([refreshed], START + timedelta(days=2))
     assert _encode(key, refreshed) == saved
+
+
+def test_re_signed_terms_do_not_lose_the_refresh_of_a_partially_denied_assessment():
+    research, fx = SOLD
+    gate, missing = project([
+        ((research,), ()), "re-sign", (SOLD, (fx,)), "refresh", ((fx,), ()),
+    ])
+    assert missing == {research}
+    assert not gate.ready_for_acceptance()
+    assert gate.reassessment_due_services == missing

@@ -257,8 +257,8 @@ class SuitabilityAssessment:
     risk_tolerance: str | None = None
     # The rule applied to each service alone. None when an authorizer replaced the rule's decision.
     service_decisions: dict[str, str] | None = None
-    # A joint denial keeps its verdict when the other services it assessed fall due.
-    reassessment_due_services: frozenset[str] = frozenset()
+    # Set on the last assessment at refresh time. Version order survives CAS bumps and clock ties.
+    kyc_refresh_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.status not in _SUITABILITY_STATES:
@@ -305,6 +305,9 @@ def standing_assessments_by_service(ordered: list[SuitabilityAssessment]) -> dic
     assessment. It cannot clear an earlier denial or an outstanding reassessment.
     A denial without service attribution applies to every code on that assessment.
     """
+    # A revised application can exclude older decisions after re-signing. The refresh
+    # still applies to every remaining assessment up to and including this version.
+    boundary = next((row.version for row in reversed(ordered) if row.kyc_refresh_at is not None), 0)
     standing: dict[str, ServiceAssessment] = {}
     for row in ordered:
         denied = row.denied_services
@@ -316,8 +319,8 @@ def standing_assessments_by_service(ordered: list[SuitabilityAssessment]) -> dic
                     continue
                 # Missing attribution cannot supply a positive decision.
                 status = (row.service_decisions or {}).get(raw, "not_suitable")
-                if code in row.reassessment_due_services:
-                    status = "reassessment_due"
+            if row.version <= boundary and status in {"suitable", "conditional"}:
+                status = "reassessment_due"
             standing[code] = ServiceAssessment(row, status)
     return standing
 
@@ -332,32 +335,25 @@ def mark_standing_assessments_reassessment_due(
     and maintains strictly increasing unique ``version`` values in original order.
     """
     ordered = sorted(assessments, key=lambda row: row.version)
-    if not ordered:
+    if not ordered or ordered[-1].kyc_refresh_at is not None:
         return []
+    latest = ordered[-1]
     standing = standing_assessments_by_service(ordered)
-    targets: dict[str, set[str]] = {}
-    for code, decision in standing.items():
-        if decision.status in {"suitable", "conditional"}:
-            targets.setdefault(decision.assessment.id, set()).add(code)
-    if not standing and ordered[-1].status in {"suitable", "conditional"}:
-        targets[ordered[-1].id] = set()
-    if not targets:
-        return []
-
+    targets = {item.assessment.id for item in standing.values()
+               if item.assessment.status in {"suitable", "conditional"}}
+    # Record the boundary even when the last assessment is a denial. Its own
+    # verdict and the original per-service rule outcomes must stay intact.
+    latest.kyc_refresh_at = now
     updated: list[SuitabilityAssessment] = []
     prev_version = 0
-    shifting = False
     for row in ordered:
-        if row.id in targets:
-            shifting = True
-            if row.status == "not_suitable":
-                row.reassessment_due_services |= targets[row.id]
-            else:
+        if row.id in targets or row is latest:
+            if row.status in {"suitable", "conditional"}:
                 row.status = "reassessment_due"
             row.version = max(row.version + 1, prev_version + 1)
             row.updated_at = now
             updated.append(row)
-        elif shifting and row.version <= prev_version:
+        elif row.version <= prev_version:
             row.version = prev_version + 1
         prev_version = row.version
     return updated
