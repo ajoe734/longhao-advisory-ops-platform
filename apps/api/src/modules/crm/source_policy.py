@@ -312,13 +312,9 @@ class SourceDecision:
     def retry_annual(self) -> bool:
         return self.signal.source == "S06" and self.reason in {"annual_review_pending", "annual_review_unclassified"}
 
-    def activation_due(self, now: datetime) -> bool:
-        """Revisit a prepaid term even if the original entitlement left the active feed."""
-        ends = self.signal.service_ends_at
-        renewal = (self.facts or {}).get("renewal")
-        return (self.signal.source == "S05" and self.reason in {"automatic_renewal", "already_renewed"}
-                and ends is not None and self.evaluated_at < ends <= now
-                and renewal is not None and renewal["payment"] == "settled")
+    @property
+    def renewal_snapshot(self) -> dict | None:
+        return (self.facts or {}).get("renewal")
 
     @property
     def waiting(self) -> bool:

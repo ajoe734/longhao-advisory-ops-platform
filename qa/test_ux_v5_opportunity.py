@@ -339,12 +339,18 @@ def test_f_n01_an_ordinary_automatic_renewal_never_reaches_sales(s, contract, mo
     intent = payment_intent(s, member, renewal_invoice(s, member, before[0]))
     asked = replace(signal, id=str(uuid4()), occurred_at=m10(s)._clock())
     feed(s, monkeypatch, signal, asked)
-    unknown = one(s, contract, "S05", customer)
+    def both_events():
+        rows = contract("CrmSourceGeneration", generate(s, "S05").body)["decisions"]
+        assert {r["signal_id"] for r in rows} == {signal.id, asked.id}
+        assert len(rows) == 2 and len({r["reason"] for r in rows}) == 1
+        return next(r for r in rows if r["signal_id"] == asked.id)
+
+    unknown = both_events()
     assert (unknown["reason"], unknown["handler"], unknown["waiting"]) == ("payment_result_unknown", "finance", True)
     assert unknown["renewal"]["payment_id"] == intent["id"] and not opportunities(s, customer)
     # Once it is paid, the same event goes back to the ordinary path.
     payment_result(s, intent, "paid")
-    settled = one(s, contract, "S05", customer)
+    settled = both_events()
     assert settled["signal_id"] == asked.id and settled["reason"] == "automatic_renewal"
     assert [item["reason"] for item in settled["history"]] == ["payment_result_unknown"]
 

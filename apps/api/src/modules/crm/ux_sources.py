@@ -305,7 +305,8 @@ class SourceCrmService(CrmService):
                     continue
                 decision = self._evaluate(state, tenant, signal, applicable, now, hold=self._rule_hold(tenant, applicable, now))
                 existing = state.source_decisions.get((tenant, signal.id))
-                if existing and source != "S06" and decision.reason == existing.reason:
+                if (existing and source != "S06" and decision.reason == existing.reason
+                        and decision.renewal_snapshot == existing.renewal_snapshot):
                     continue  # Still waiting for the same fact. Keep the first result and its time.
                 if source == "S06":
                     # After a lost response, recover the original M13 receipt even
@@ -815,10 +816,26 @@ class SourceCrmService(CrmService):
     def _source_rows(state, tenant, source):
         return [row for (t, _), row in state.source_decisions.items() if t == tenant and row.signal.source == source]
 
+    def _renewal_changed(self, tenant, row, now):
+        # A fixed entitlement event can outlive the feed. Payment and activation
+        # progress independently of the customer's permission to receive offers.
+        signal = row.signal
+        if signal.source != "S05" or row.opportunity_id or not row.renewal_snapshot:
+            return False
+        current = self._source_provider().renewal(
+            tenant, signal.current_contract_id, signal.current_entitlement_id, now)
+        if not current or current.payment == "none":
+            return False
+        if current.wire() != row.renewal_snapshot:
+            return True
+        # Term start can change the route without changing the receipt.
+        return (row.evaluated_at < current.ends_at <= now
+                and current.settled_route(now, retention=False) == "paid_pending_activation")
+
     def _pending(self, state, tenant, source, now):
         # Retain the exact event across upstream feed rotation and lost responses.
         pending = {row.signal.id: row.signal for row in self._source_rows(state, tenant, source)
-                   if row.waiting or row.activation_due(now)}
+                   if row.waiting or self._renewal_changed(tenant, row, now)}
         for row in self._source_provider().signals(tenant, source):
             if row.source != source or row.occurred_at > now:
                 continue
