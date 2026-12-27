@@ -1122,3 +1122,47 @@ def test_d_step1_late_payment_closes_the_reminder_only_once(desk):
     assert item["state"] == "completed"
     assert desk.service.sweep_worklists(tenant).updated == 0
     assert desk.todos(signal.customer_id) == [item]
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("failed", "payment_obstacle"), ("expiry", "outside_renewal_window"),
+    ("automatic", "automatic_renewal"), ("inactive", "prior_service_inactive"),
+])
+def test_f_recheck_assigned_renewal_before_outreach(desk, change, reason):
+    signal, opportunity = desk.opened("S05")
+    desk.contact(opportunity)
+    original = desk.feed.renewals[signal.current_contract_id]
+    if change == "expiry":
+        desk.now = signal.service_ends_at
+    elif change == "inactive":
+        desk.feed.current_service_active = lambda tenant, signal, at: False
+    else:
+        update = {"mode": change} if change == "automatic" else {"payment": change, "payment_id": new_id()}
+        desk.feed.renewals[signal.current_contract_id] = replace(original, **update)
+    assert desk.case(opportunity)["outreach_exclusion"] == reason
+    desk.refused(reason, opportunity, "recommend")
+    desk.refused(reason, opportunity, "record_outcome", outcome="contacted", next_step="確認")
+    if change == "failed":
+        desk.feed.renewals[signal.current_contract_id] = original
+        assert desk.act(opportunity, "recommend").data["recommended_at"]
+
+
+@pytest.mark.parametrize("change", ["failed", "unknown", "expiry", "terminated"])
+def test_f_retire_unowned_reminder_once(desk, change):
+    signal = desk.signal("S05", service_ends_at=NOW + timedelta(days=5))
+    contracted(desk, signal)
+    tenant = desk.actors.tenant_id
+    assert desk.service.sweep_worklists(tenant).created == 1
+    if change == "expiry":
+        desk.now = signal.service_ends_at
+    elif change == "terminated":
+        desk.service.repository.atomic(lambda state: desk.service.record_contract_terminated(
+            state, tenant, signal.current_contract_id, signal.customer_id, desk.now))
+    else:
+        desk.feed.renewals[signal.current_contract_id] = RenewalFacts(
+            signal.service_ends_at, "manual", change, new_id())
+    desk.service.sweep_worklists(tenant)
+    item, = desk.todos(signal.customer_id)
+    assert item["state"] == "completed"
+    assert desk.service.sweep_worklists(tenant).updated == 0
+    assert desk.todos(signal.customer_id) == [item]
