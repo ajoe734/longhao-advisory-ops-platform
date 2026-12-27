@@ -1,5 +1,80 @@
 # UX5-MEMBER-DEV-13 完整接合與跨模組驗證紀錄
 
+## 第三輪接續交付 · PR #658
+
+本輪依 08:05:52、10:06:04 UTC 兩次退修原文續修。原始基準 `5be3f5a444ff74f5df0a9fc0d9a275f8443db629`，退修版 `4a56076f6ff419c0ce003356f7912a2ffc4bb609`、`a37af71e1045ecd7e3d70e1611232346012f459f`。交接時前任程序與工作樹已退出，無待保存修改。指定工作樹由 `0e49e6dcca755b2a976b2686511a961b0ecb9663` 快轉後合入原分支，保留完整歷史，未重設。再同步 origin/dev 至下列基準。Codex2 實作，Claude 獨審。指定分支 codex2/ux5-member-dev-13 與原 PR 分支 antigravity2/ux5-member-dev-13 須指向同一候選。含證據的最終 SHA 以 PR 與交接紀錄為準。
+
+- 實際 base `9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6`
+- 程式與接合包 head `df90543ec56a2ba0f942537780eb33963a5ba799`，相對 base 35 檔均在指定範圍內。其後僅修訂三份驗證紀錄。
+- [共用接合包](complete-flow.patch) SHA-256 `57187e337819294df7a31cd82aff983e4baa04342560c7554314842aed57b252`，21 檔，組裝 tree `9cedbedafa02c7de511d0067d02a0a165c587c1d`，保留上述程式 head 內全部文件。
+- [30 步與 14 例外、G1–G23](../../../../tests/modules/member_portfolio/ux5-member-subflow-behavior.md) 和[兩輪 1–10 差異及失敗輸出](../../../../tests/modules/member_portfolio/ux5-recorded-gap-fix.md) 見各檔末節。
+
+### 從已記錄版本重新組裝
+
+只在一次性複本套包。下列命令假設使用專案 Python 3.12 虛擬環境和預裝管理端依賴；測試使用合成身分和隔離 DB。
+
+```bash
+set -e
+base=9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6
+code=df90543ec56a2ba0f942537780eb33963a5ba799
+dest=$(mktemp -d)
+deps=$(realpath apps/admin/node_modules)
+git clone --no-local --no-checkout . "$dest"
+cd "$dest"
+git checkout --detach "$code"
+git diff --check "$base" "$code"
+python scripts/check_public_repository.py
+pkg=database/proposals/ux-v5/member/complete-flow.patch
+sha256sum "$pkg"
+git apply --check "$pkg"
+git apply --index "$pkg"
+git diff --cached --check
+git diff --cached --name-only | wc -l
+git write-tree
+ln -s "$deps" apps/admin/node_modules
+export PYTHONPATH=.:apps/api/src
+M=tests/modules/member_portfolio
+F=$M/test_ux5_recorded_gap_fix.py
+P=$M/test_ux5_member_postgres_store.py
+H=$M/test_ux5_member_subflow_behavior.py
+E=$M/test_ux5_execution_outcome_http.py
+run13(){ python -c 'import yaml,pytest,sys; yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' "$@"; }
+run13 -q "$M"/test_ux5*.py qa/test_ux_v4_member_{portfolio,research}.py --tb=short
+run13 -q "$F" "$P" "$E" -k 'round3 or finding3' --tb=short
+run13 -q tests/modules/service_cases/test_m13_security_automation.py tests/modules/analytics/test_ux5_dataset_version.py "$F" -k 'm13_security or dataset_version or round3_assembled' --tb=short
+apps/admin/node_modules/.bin/tsc --project apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null
+node --test "$M"/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs
+python scripts/check_contract_generator_parity.py
+python scripts/validate_contracts.py
+```
+
+### 實跑分層
+
+下列各列使用上方命令或所列選擇器。沒有將中途整批結果算作最終版本整批重跑，也沒有加總重疊測試。修前實測另見退修對照。
+
+| 執行版本與範圍 | 結果與退出碼 |
+|---|---|
+| 4aca81034de44d74ad458842e601fe9d496a17c8 未組裝整批 Python | 190 通過、2 略過（限組裝的案件和 KPI）、11 預期失敗（10 個共用缺口，G7 兩例），exit 0 |
+| ed59df94d6f97bf0f68e4bde8f0bc786a35a4ab5 組裝整批 Python | 203 通過、0 略過、0 預期失敗，exit 0。未使用 --runxfail |
+| e8f7b356cd2a20e7998779e406b50eb86e6eb0fe 未組裝 `run13 -q "$P" "$F" -k 'postgres_store or finding3 or pending_across or between_commits or finding5 or g21_external' --tb=short` | 80 通過、38 未選、0 略過，exit 0。含 PostgreSQL 建表、舊版升級、拒絕缺少必要歷史、重啟、重播與雙 worker |
+| 同版隔離組裝 `run13 -q "$F" "$H" "$E" -k 'round3 or finding or gap or workers_project or g21_external' --tb=short` | 68 通過、35 未選、0 略過、0 預期失敗，exit 0。含 G1–G23 共 24 例 |
+| df90543e 乾淨組裝的 round3 / finding3 | 61 通過、75 未選、0 略過，exit 0。含兩種儲存 17×2 列 |
+| df90543e 組裝的 M13、分析與兩項組裝情境 | 先前 12 通過 4 失敗，修正指標數量後含兩項組裝情境 18 通過、41 未選、0 略過，exit 0 |
+| df90543e 組裝與 380d574b031182d88cf0aafbf73a06cb322ef995 未組裝的 tsc、node | 兩邊 tsc exit 0，Node 各 142 通過、0 略過，exit 0 |
+| 380d574b 未組裝 `run13 -q tests/e2e/ux5_uat/test_member.py --tb=short` | 舊版 15 失敗 40 通過，修復稀疏歷史相容性後 55 通過、0 略過，exit 0。僅離線 fixture |
+| df90543e 公開倉庫檢查、組裝契約再生與驗證 | 2619 檔定向檢查、parity、validate_contracts 皆 exit 0。14 模組，334 操作、654 schemas、76 事件，605 正例、612 負例 |
+
+### 仍需取證與接回
+
+- 只有提案 SQL 和接合包。六張新增表為 agent_claim、reference_request、data_request、discrepancy、privacy_request、remaining_review。PG 測試使用隔離合成資料，未改主 migration 或部署至正式庫。共用畫面、投影、契約產物與他域由 steward 在上述基準復核後接回。
+- S09.1 限制與恢復、S09.2 參照未知和補件、S10.1 引用與阻擋、S10.2 交付、差異及更正，均需受控 1440×900 繁中原件。VM 禁止啟動服務或瀏覽器。現有 tests/e2e/ux5_uat/receipt.py 的會員 probe 只列 S09.1，尚缺其他三頁受控入口。此處沒有實機通過證據。
+- 正式資料來源、用途、範圍、時效與報酬口徑須核定，未核定維持限制。無供應商時成交未知。外部參照由本地替身驗證，未動 Pantheon、LegendFlow 或 Agora/Servant。外部查詢、去重與回執仍需供應商契約驗證。
+- 保留 UX5-MEMBER → UX5-RESEARCH 的決策來源與不適用原因接合，以及母卡 operational_acceptance_sha、ux_v5_acceptance_report。Claude 須獨立核對本候選並一輪列全問題與同類反例，必要 CI 須由流程對同 SHA 取證。此處未登錄驗收或宣告合併。
+
+---
+
+## 以下保留第二輪歷史，當時的雜湊、命令與結論僅供追溯
+
 本文件記錄 [UX5-MEMBER](../../../../project/ux-v5-workpackets/UX5-MEMBER.md) 獨立開發分支 `antigravity2/ux5-member-dev-13` 之交付內容、共用接合包 [`complete-flow.patch`](complete-flow.patch)（21 檔，待 steward 接入）、Round 2 退修閉環（回應 Codex #658），以及可重現之隔離重建驗證結果。
 
 > [!IMPORTANT]
