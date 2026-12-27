@@ -516,7 +516,7 @@ index 68c7e7bd7d2ec8d52aaf87bdc5b01bf1aec47c85..a55c88699b17010b8debc593b1af388b
              source = DEFAULT_SOURCES.get(status.module_id)
              if (status.status == "loaded" and source is not None
 diff --git a/apps/api/src/longhao_platform/synthetic_projections.py b/apps/api/src/longhao_platform/synthetic_projections.py
-index da5d1b47cbab0cc27c434f819b220dd5c058e947..e7930f1f7baf9ad4dd0f219c49e5551bb29ceba4 100644
+index da5d1b47cbab0cc27c434f819b220dd5c058e947..7ef697dab8fda23a252e2f29baf401d5f38c42bf 100644
 --- a/apps/api/src/longhao_platform/synthetic_projections.py
 +++ b/apps/api/src/longhao_platform/synthetic_projections.py
 @@ -394,7 +394,7 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
@@ -524,29 +524,38 @@ index da5d1b47cbab0cc27c434f819b220dd5c058e947..e7930f1f7baf9ad4dd0f219c49e5551b
          return
      from modules.commissions.ports import ConfirmedRefundBasis
 -    from modules.finance_control.traceability import refunded_on_payment
-+    from modules.finance_control.traceability import refunded_on_payment, retained_invoice_payment
++    from modules.finance_control.traceability import capture_rank, refunded_on_payment, retained_invoice_payment
 
      commission_basis = world.service("M12", "revenue")
      if commission_basis is not None:
-@@ -414,15 +414,22 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
+@@ -413,16 +413,28 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
+         return
      def fully_returned(state):
          payment = state.payments.get((world.tenant_id, refund.original_payment_id))
-         if payment is not None and refunded_on_payment(state, payment) >= payment.amount:
+-        if payment is not None and refunded_on_payment(state, payment) >= payment.amount:
 -            return payment
-+            return payment, retained_invoice_payment(state, refund)
-         return None
-
+-        return None
+-
 -    payment = _read(world, "M14", fully_returned)
 -    if (payment is not None and payment.application_id
 -            and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id):
 -        payments.set_condition(world.tenant_id, payment.application_id, None)
 -    if payment is not None:
 -        payments.clear_periods(world.tenant_id, payment.id)
++        if payment is None or refunded_on_payment(state, payment) < payment.amount:
++            return None
++        # A different receipt may have lost a dispute since service was activated.
++        linked = payment.application_id and payments.condition_ref(world.tenant_id, payment.application_id)
++        current = state.payments.get((world.tenant_id, linked)) if linked else None
++        rebind = linked == payment.id or (current is not None and (
++            capture_rank(current) is None or refunded_on_payment(state, current) >= current.amount))
++        return payment, rebind, retained_invoice_payment(state, refund) if rebind else None
++
 +    returned = _read(world, "M14", fully_returned)
 +    if returned is None:
 +        return
-+    payment, retained = returned
-+    if payment.application_id and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id:
++    payment, rebind, retained = returned
++    if payment.application_id and rebind:
 +        replacement = None
 +        subscriptions = world.service("M02", "subscriptions")
 +        if (retained is not None and retained.id in payments.received_refs(world.tenant_id, payment.application_id)
@@ -558,7 +567,7 @@ index da5d1b47cbab0cc27c434f819b220dd5c058e947..e7930f1f7baf9ad4dd0f219c49e5551b
 
 
  # ------------------------------------------------- research -> publication
-@@ -920,6 +927,38 @@ class _CatalogMatchingInputs:
+@@ -920,6 +932,38 @@ class _CatalogMatchingInputs:
          return replace(inputs, listings=tuple(updated(item) for item in inputs.listings))
 
 
@@ -1829,7 +1838,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..6db2217ad951cd6e58f7bad946296831
              actions.append("approve_refund")
          if refund.status in {"approved", "submitted", "reconciliation_required"} and REFUND_SERVICE in context.roles and context.principal_type == "service":
 diff --git a/apps/api/src/modules/finance_control/traceability.py b/apps/api/src/modules/finance_control/traceability.py
-index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..0de72da280da81e33dbd7a71c366e93b6aff912b 100644
+index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..83d428c1a5e69d28a77febc0d62380ac8a39dbd8 100644
 --- a/apps/api/src/modules/finance_control/traceability.py
 +++ b/apps/api/src/modules/finance_control/traceability.py
 @@ -3,7 +3,7 @@ from __future__ import annotations
@@ -1906,7 +1915,7 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..0de72da280da81e33dbd7a71c366e93b
 +                or refunded_on_payment(state, other) >= other.amount):
 +            continue
 +        reserved = other.status != "paid" or any(
-+            r.original_payment_id == key and r.tenant_id == tenant and r.consumes_balance
++            r.original_payment_id == key and r.tenant_id == tenant and r.confirmed_at is None and r.consumes_balance
 +            for r in state.refunds.values())
 +        candidates.append((rank, reserved, key, other))
 +    if not candidates:
@@ -3697,6 +3706,103 @@ index 0000000000000000000000000000000000000000..19182981ada5b531e7c31bf019821875
 +    assert datetime.fromisoformat(supplement["reply_due_at"]) == datetime.fromisoformat(body["reply_due_at"])
 +    assert desk.notify(payment, "disputed", body=body)[1].body["status"] == "duplicate"
 +    assert disputes(desk) == [case]
+diff --git a/tests/modules/refund/test_rev808_regression.py b/tests/modules/refund/test_rev808_regression.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..edeb7da674a57ecf859d99c062944adf730ac7a4
+--- /dev/null
++++ b/tests/modules/refund/test_rev808_regression.py
+@@ -0,0 +1,91 @@
++"""UC-16 regression cases from the independent review of 808786de."""
++import pytest
++
++from tests.modules.refund.test_rev682_regression import TAX, lose, pay, remaining
++from tests.modules.refund.test_ux5_refund_subflow_behavior import ANY, MAKER, REFUNDS, desk, harness  # noqa: F401
++
++
++def bound(desk, deal):
++    return desk.world.service("M02", "payments").condition_ref(desk.world.tenant_id, deal["application_id"])
++
++
++@pytest.mark.parametrize("split", [False, True])
++@pytest.mark.parametrize("lost_is_bound", [False, True])
++def test_s1_returning_the_last_good_receipt_ends_the_service_in_either_order(desk, lost_is_bound, split):
++    deal = desk.second(charges=2)
++    linked = bound(desk, deal)
++    other = next(p for p in deal["payments"] if p != linked)
++    lost, good = (linked, other) if lost_is_bound else (other, linked)  # False 為對照
++    lose(desk, lost)
++    if split:
++        pay(desk, deal, good, 100, "s1a")
++    pay(desk, deal, good, 1100 if split else 1200, "s1b", tax=TAX)
++    assert (desk.services()[deal["contract_id"]], remaining(desk, good)) == ("eligible", "0")
++
++
++def test_s1_a_third_good_receipt_takes_over_from_the_lost_one(desk):
++    deal = desk.second(charges=3)
++    linked = bound(desk, deal)
++    returned, kept = [p for p in deal["payments"] if p != linked]
++    lose(desk, linked)
++    pay(desk, deal, returned, 1200, "s1c", tax=TAX, reason_code="duplicate_charge")
++    assert (desk.services()[deal["contract_id"]], bound(desk, deal)) == ("active", kept)
++
++
++def test_s1_control_a_single_lost_receipt_is_left_to_policy(desk):
++    deal = desk.second()
++    lose(desk, deal["payment_id"])
++    assert desk.services()[deal["contract_id"]] == "active"
++
++
++@pytest.mark.parametrize("kept_part_first", [False, True])
++def test_s2_a_duplicate_can_go_back_after_a_part_of_the_kept_receipt(desk, kept_part_first):
++    deal = desk.second(charges=2)
++    kept, returned = deal["payments"]
++    if kept_part_first:
++        pay(desk, deal, kept, 100, "s2a")
++    draft = desk.draft(deal | {"payment_id": returned}, 1200, tax=TAX, reason_code="duplicate_charge")
++    preview = desk.preview(draft)
++    assert preview.status == 200, preview.body
++    pay(desk, deal, returned, 1200, "s2b", tax=TAX, reason_code="duplicate_charge")
++    if not kept_part_first:
++        pay(desk, deal, kept, 100, "s2a")
++    assert (desk.services()[deal["contract_id"]], remaining(desk, kept)) == ("active", "1042.86")
++
++
++@pytest.mark.parametrize("stage", ["approval", "execution"])
++@pytest.mark.parametrize("change", ["pending", "open", "lost"])
++def test_s2_retained_receipt_must_still_be_available(desk, stage, change):
++    deal = desk.second(charges=2)
++    kept, returned = deal["payments"]
++    refund = desk.request(deal | {"payment_id": returned}, 1200, tax=TAX, reason_code="duplicate_charge")
++    if stage == "execution":
++        refund = desk.decide(refund)
++        assert refund.status == 200
++    if change == "pending":
++        draft = desk.draft(deal | {"payment_id": kept}, 100)
++        assert desk.call(MAKER, "POST", REFUNDS, draft, expect=ANY).status == 201
++    elif change == "open":
++        desk.notify(kept, "disputed")
++    else:
++        lose(desk, kept)
++    result = desk.decide(refund) if stage == "approval" else desk.pay_out(refund)
++    assert result.status == 409, result.body
++    assert not desk.provider.submit_calls
++
++
++def test_s1_open_dispute_on_bound_receipt_preserves_the_binding(desk):
++    deal = desk.second(charges=3)
++    linked = bound(desk, deal)
++    returned = next(p for p in deal["payments"] if p != linked)
++    desk.notify(linked, "disputed")
++    pay(desk, deal, returned, 1200, "s1-open", tax=TAX, reason_code="duplicate_charge")
++    assert (desk.services()[deal["contract_id"]], bound(desk, deal)) == ("active", linked)
++
++
++def test_s1_loss_after_duplicate_refund_is_left_to_policy(desk):
++    deal = desk.second(charges=2)
++    kept, returned = deal["payments"]
++    pay(desk, deal, returned, 1200, "s1-late", tax=TAX, reason_code="duplicate_charge")
++    lose(desk, kept)
++    assert (desk.services()[deal["contract_id"]], bound(desk, deal)) == ("active", kept)
 diff --git a/tests/modules/refund/test_ux5_refund_subflow_behavior.py b/tests/modules/refund/test_ux5_refund_subflow_behavior.py
 index 322ed3b13b62ec5baad880002f70b50200728aaa..1bc7e3a089229194ec7ac705a1405a0d617456b0 100644
 --- a/tests/modules/refund/test_ux5_refund_subflow_behavior.py
