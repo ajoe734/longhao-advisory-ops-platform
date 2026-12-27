@@ -33,7 +33,7 @@ const AT = "2026-12-22T02:00:00.000000Z";
 const SLOT = "2026-12-24T02:00:00.000000Z";
 const RAW_TIME = /\d{4}-\d\d-\d\dT\d/;
 // A stored code such as service_provided or web, as staff would see it. IDs, times and LINE are not codes.
-const CODE = /[a-z]+_[a-z]+|\b(?:web|email|sms|billing|normal|new|assigned|internal|inbound|outbound|drafted|approve|reject|accepted|delivered|queued|failed)\b/;
+const CODE = /[a-z]+_[a-z]+|\b(?:web|line|phone|onsite|email|sms|access|technical|contract|application|refund|complaint|other|high|urgent|triaged|resolved|closed|reopened|blocked|sent|unknown|cancelled|expired|pending|open|unscheduled|scheduled|rescheduled|exceeded|unassigned|unqualified|unavailable|complete|ended|incomplete|declined|completed|support|compliance|finance|analyst|billing|normal|new|assigned|internal|inbound|outbound|drafted|approve|reject|accepted|delivered|queued|failed)\b/;
 const AGENT = { key: "service-agent", label: "客服", roles: ["service_agent"] };
 const page = (items, extra = {}) => ({ items, next_cursor: null, as_of: AT, total_estimate: items.length, ...extra });
 
@@ -135,6 +135,7 @@ test("S14.1 a due duty shows its source, original due date and bookable times, t
   assert.match(ui.host.textContent, /契約年度回顧/);
   await click(ui.host, "義務 …000005");
   const text = ui.host.textContent;
+  assert.doesNotMatch(text, CODE);
   assert.match(text, /obligation-000005/);
   assert.match(text, /改期不會改寫/);
   assert.match(text, /缺少正式研究引用，不假設已知持倉/);
@@ -314,10 +315,20 @@ test("S14.2 every fixed reason in the history is worded, and a typed reason is s
     event("escalated", { target_queue: "service_supervisor", reason_code: "needs_supervisor" }), event("assigned", { reason_code: "客戶指定原承辦" }),
   ];
   const text = (await mount(t, caseScreen(serviceCase({}, { events })).element)).textContent;
+  assert.doesNotMatch(text, CODE);
   for (const line of ["退回補正・理由 缺少證據", "併入原案・理由 已核對為同一問題", "送研究確認・理由 客戶提出新的個別建議需求", "結案・理由 已提供服務",
     "逾期結案・理由 已送達，客戶無回覆（滿意度未知）", "重開・理由 同一問題再次發生", "轉交至客服主管・理由 需客服主管處理", "指派・理由 客戶指定原承辦"])
     assert.ok(text.includes(line), line);
-  assert.doesNotMatch(text, CODE);
+});
+
+test("S14.2 handoff and assignment preserve staff wording, including identifiers", async t => {
+  const events = [
+    event("assigned", { reason_code: "保留原承辦 A_team" }),
+    event("escalated", { target_queue: "technical", reason_code: "查 login_provider_check" }),
+  ];
+  const host = await mount(t, caseScreen(serviceCase({ handoff_queue: "technical" }, { events })).element);
+  assert.match(host.textContent, /指派・理由 保留原承辦 A_team/);
+  assert.match(host.textContent, /轉交至資訊・理由 查 login_provider_check/);
 });
 
 test("S14.2 a possible duplicate is only joined after staff confirm the person and the problem", async t => {
@@ -346,8 +357,8 @@ test("S14.2 a case whose history did not load cannot be worked on from memory", 
 test("S14.2 the queue and the case history are worded in Chinese, with every time in Taipei time", async t => {
   const list = await mount(t, queue(server({ get: { "/service-cases": page([serviceCase()]) } }).fetcher));
   assert.ok(list.querySelector("table").textContent.includes(taipei(AT)));
+  assert.doesNotMatch(list.textContent, CODE);
   assert.deepEqual([...list.querySelectorAll("tbody td")].slice(1, 5).map(cell => cell.textContent), ["網站", `客戶 …${CUSTOMER.slice(-6)}`, "帳務", "一般"]);
-  assert.doesNotMatch(list.querySelector("table").textContent, CODE);
   assert.doesNotMatch(list.textContent, RAW_TIME);
 
   const base = `/service-cases/${CASE}`;
@@ -360,12 +371,12 @@ test("S14.2 the queue and the case history are worded in Chinese, with every tim
     ]),
   } }).element);
   await click(host, "案件歷程");
+  assert.doesNotMatch(host.textContent, CODE);
   const text = host.textContent;
   for (const line of [`${CASE} · 已指派 · 優先 一般`, `網站 · 內部筆記 · ${taipei(AT)}`, `${taipei(AT)} · 回覆草稿`, "狀態：已起草，待覆核", `${taipei(AT)} · 草稿核定`,
     "核准 · 人工覆核", `${taipei(AT)} · 電子郵件回覆`, "送達狀態：已送達", "分類：帳務 · 優先：一般", "草稿狀態：已起草，待覆核", "已確認送達",
     `已送出 ${taipei(AT)}；已送達 ${taipei(SLOT)}`, `資料快照：${taipei(AT)}`]) assert.ok(text.includes(line), line);
   assert.doesNotMatch(text, RAW_TIME);
-  assert.doesNotMatch(text, CODE);
 });
 
 test("S14.2 losing the connection while reading explains itself and keeps what was typed", async t => {
@@ -398,6 +409,7 @@ test("S14.3 each unfinished item names its owner and keeps closing disabled", as
     const host = await mount(t, caseScreen(base, { get: {
       [`/service-cases/${CASE}`]: () => Response.json(base, { headers: { ETag: '"3"', "X-Service-Closure-Block": block } }) } }).element);
     assert.match(host.textContent, words);
+    assert.doesNotMatch(host.textContent, CODE);
     assert.ok(host.querySelector(".m13-resolution").disabled);
   }
 });
