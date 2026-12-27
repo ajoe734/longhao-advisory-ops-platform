@@ -91,23 +91,105 @@ UX4_R4_OPERATIONS_ZIP="$R4_ZIP" python3 -B -m unittest discover -s tools/ux4-uat
 ## 本輪正式執行紀錄（Commit A 正式收證與 Commit B README-only 紀錄）
 
 > 本卡將「收證版本」與「結果紀錄」拆分為兩個提交：
-> - **Commit A（本輪 Commit A2：`4d7323fe1dff27e94b4bc9dff60ca22c20a150af`）**：於 GitHub 代管 `windows-latest`（有畫面 Microsoft Edge Stable `159.0.4402.55`、`1440x900`、`zh-TW`、Windows `10.0.26100`、Python `3.12.10`、Node `v24.24.0`）完整實跑剩餘 89 項產品操作（`remaining-all`）。結果 **`passed: 63`、`failed: 1`、`not_run: 25`**（Claude PR #625 審查退修 1–6 全數關閉：`F08` 與 `UC-15.recovered` 皆由付款追溯表綁定同認列批次 `dea945d2-a1bb-4a85-a91c-f77a3aa8da21`、`F03` 比較表逐列綁定修正通過、`UC-15.exception`/`flow-model`/`UC-16.entry`/`UC-21.recovered` 通過、89 項 `required_dom_checks` 全掃與 306/306 DOM 突變必拒回歸完成、`F08` 與 `UC-15.recovered` 目標截圖經人工目視確認；`F13` 保留固定 `M=7253c900` 產品缺陷 `UX4-PROFILE`），驗證 **`293`** 張 PNG、`755/755` 筆 HTTP 回應皆帶實際 `role`，`stage: closed`，`collect` 退出碼 **`1`**；`browser_pass: false`、`acceptance: "pending"`。
-> - **Commit B（本雙批次 README-only 紀錄提交）**：僅修改 `tools/ux4-uat-remaining-windows/README.md` 與 `tools/ux4-uat-prototype-windows/README.md`，記錄同一 Commit A2（`4d7323fe1dff27e94b4bc9dff60ca22c20a150af`）兩支工作流之 SHA、run、attempt、收據摘要、89/231 逐項結果、§0.7 退修核對與 390 項全矩陣對帳。**略過重複收證不算通過。**
+> - **Commit A（本輪 `6c7b9be8e22263d3b045683f8bf7c0c5b065d3f3`）**：於 GitHub 代管 `windows-latest`（有畫面 Microsoft Edge Stable `159.0.4402.55`、`1440x900`、`zh-TW`、Windows `10.0.26100`、Python `3.12.10`、Node `v24.24.0`）完整實跑剩餘 89 項產品操作（`remaining-all`）。結果 **`passed: 63`、`failed: 1`、`not_run: 25`**（Claude PR #625 第二輪退修 Findings 1–4 全數關閉：`UC-19.entry` 實機改選 `analyst_signer` 並展開已核准 `資格登錄` 驗起迄、`UC-17.normal` 展開 `受限證據引用（1）` 驗證據 ID 與預覽並補 `UC-17.normal-evidence.png`、`UC-21.return`/`UC-20.return`/`UC-20.entry`/`F10`/`F15`/`UC-16.recovered`/`UC-20.recovered`/`UC-18.entry` 補齊業務結果斷言、Finding 4 必要鍵 `0` 未綁定；`F13` 保留固定 `M=7253c900` 產品缺陷 `UX4-PROFILE`），驗證 **`294`** 張 PNG、`758/758` 筆 HTTP 回應皆帶實際 `role`，`stage: closed`，`collect` 退出碼 **`1`**；`browser_pass: false`、`acceptance: "pending"`。
+> - **Commit B（本雙批次 README-only 紀錄提交）**：僅修改 `tools/ux4-uat-remaining-windows/README.md` 與 `tools/ux4-uat-prototype-windows/README.md`，記錄同一 Commit A（`6c7b9be8e22263d3b045683f8bf7c0c5b065d3f3`）兩支工作流之 SHA、run、attempt、收據摘要、89/231 逐項結果、§0.7 第二輪退修核對、63 項 passed 矩陣對照表與 390 項全矩陣對帳。**略過重複收證不算通過。**
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `4d7323fe1dff27e94b4bc9dff60ca22c20a150af` |
-| Run／attempt | [52098270278](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52098270278)／1 |
-| `run_id` | `a22f4ddc-1b6e-4cb0-83d3-9678aa30bfdc` |
-| 執行視窗 | `2026-12-27T11:43:36.087157+00:00` → `2026-12-27T11:46:09.017101+00:00`（job `3m31s`，`11:42:46Z`–`11:46:17Z`） |
-| 主控台 Operations Receipt SHA-256 | `54c1cc502f70de2fe19dea1f55b876f7f398474de24d088ca7ce5800d17a5ca4` |
-| `records.json` SHA-256 | `46c6327e88e92090122e0c991e89e3379ef5a628626063a437c2819895c05e63` |
+| 收證提交（Commit A） | `6c7b9be8e22263d3b045683f8bf7c0c5b065d3f3` |
+| Run／attempt | [52108078495](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52108078495)／1 |
+| `run_id` | `dc4b76d6-2a6c-4ff7-8226-3e4b987a8190` |
+| 執行視窗 | `2026-12-27T12:27:44.291873+00:00` → `2026-12-27T12:30:54.128431+00:00`（job `4m24s`，`12:26:39Z`–`12:31:03Z`） |
+| 主控台 Operations Receipt SHA-256 | `8978adc0fa435674680672ceeee384b654596bffa011a3943b59b0ab4c9f3819` |
+| `records.json` SHA-256 | `2c01d067c0132d1e2293209b795081710fb0aaaa2aa1de4aa2b9210afc2fcb0c` |
 | `matrix_sha256`／`coverage.json` SHA-256 | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497` |
-| `operations.json` SHA-256 | `64d2982126a9bd11481bbde3fc9d20c49c266185f038411c90a944e1ecc27d31` |
-| 產物 | `ux4-uat-remaining-windows-52098270278-1`（ID `17974170752`，大小 `21206618` bytes，ZIP SHA-256 `418e9891ddd93e2de5bbe66fe50bd335c6bb352e8a0719e1964af4a7d7989784`，`293` 張 PNG，`755/755` HTTP 帶 `role`） |
+| `operations.json` SHA-256 | `adb4fac2925e0c4c6ea0f0f203d216ed770cd9b10327a31eb0f55dee00cd4871` |
+| 產物 | `ux4-uat-remaining-windows-52108078495-1`（ID `17974839658`，大小 `21167135` bytes，ZIP SHA-256 `dbaf261bff194c556d50fdf9d1c2387b4e2c630dc6569099cbf1c7459b6604a8`，`294` 張 PNG，`758/758` HTTP 帶 `role`） |
 | 89 項結果統計 | **`passed: 63`、`failed: 1`、`not_run: 25`** |
-| 離線核驗 | `--verify --sha256 54c1cc502f70de2fe19dea1f55b876f7f398474de24d088ca7ce5800d17a5ca4 --runner-sha 4d7323fe1dff27e94b4bc9dff60ca22c20a150af --allow-item-failures` 退出 **`0`**（無 `--allow-item-failures` 退出 **`1`**，`--reject-not-run` 退出 **`1`**）；`images_verified: 293`、`integrity_only: true`、`browser_pass: false`、`visual_review_required: true`、`acceptance: "pending"` |
+| 離線核驗 | `--verify --sha256 8978adc0fa435674680672ceeee384b654596bffa011a3943b59b0ab4c9f3819 --runner-sha 6c7b9be8e22263d3b045683f8bf7c0c5b065d3f3 --allow-item-failures` 退出 **`0`**（無 `--allow-item-failures` 退出 **`1`**，`--reject-not-run` 退出 **`1`**）；`images_verified: 294`、`integrity_only: true`、`browser_pass: false`、`visual_review_required: true`、`acceptance: "pending"` |
 | `collect` 退出碼 | `1`（產品失敗 `F13` 保留原件） |
+
+### §0.7 Claude PR #625 第二輪審查退修逐項核對（舊版 `915277d8`/`4d7323fe` → 新版 `6c7b9be8`）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `915277d8`/`4d7323fe` 重現 → 修正版 `6c7b9be8` 結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **R2-Claude-1 (P1)** `UC-19.entry` 實機假通過（誤取 `staffList.items[0]` `cms_operator`、期限 `—`） | `operations.mjs`: `hr-operator` 在 `選擇人員` 選取含 `analyst_signer` 之簽署人，監聽 `GET /api/v1/people/staff/<staff_id>` 並驗非空 `review_due_at`、展開已核准 `資格登錄` 驗 `預定生效` 與 `有效期限`（`effective_at < valid_until`，缺則 `not_run`）；`run_operations.py`: 新增 `uc19_signer_id_visible`/`uc19_signer_roles_visible`/`uc19_review_due_visible`/`uc19_qual_effective_visible`/`uc19_qual_valid_until`，並於 `_validate_handoffs` 綁定 `UC-19.entry.staff_id == UC-19.normal.staff_id` | 舊版 `4d7323fe` 實機誤選 `cms_operator`、期限 `—` 仍判 `passed` → 新 verifier 拒收舊 `4d7323fe`；實機 `6c7b9be8`（`52108078495`）選取 `0fac437b-eb5f-59aa-9d16-a77b3dc73c55`（`analyst、analyst_signer`，`複核期限 2027/1/26 下午8:28:58`，展開 `b05a2a81-aac2-4b31-9356-51b33dea40dc` `預定生效 2026/12/27 下午8:28:16`／`有效期限 2027-01-26T12:28:16.302859Z`）`passed` | `node --test` `67/67`、`unittest` `38/38`、`read_file` 目視 `UC-19.entry-before.png`（原預設 `cms_operator`）與 `UC-19.entry-after.png`（已展開 `資格登錄` 起迄）；單鍵突變 `staff_id`/`roles_cms_operator`/`review_due_blank` 全拒 | `UC-19.entry-after.png` 上半部摘要（`人員 ID`/`analyst_signer`/`複核期限`）捲出視窗外，已由 DOM 斷言與 `UC-19.normal-before.png` 核對 |
+| **R2-Claude-2 (P1)** `UC-17.normal` 未展開 `受限證據引用（N）` | `operations.mjs`: `POST .../actions` 後同步擷取重整 `GET /api/v1/aml/cases/<id>`，若 `evidence_previews` 空則 `not_run`；否則展開 `受限證據引用` 驗資產 ID 與 `pre.m04-evidence-preview`，捲動至目標並補 `UC-17.normal-evidence.png`；`run_operations.py`: 新增 `uc17_restricted_evidence_id`/`uc17_restricted_evidence_preview` 與必要鍵綁定 | 舊版僅重讀自填 `uc17_edd_review` → 新 verifier 拒收舊 `4d7323fe`；實機 `6c7b9be8` 展開顯示 `99241c20-4861-5d26-ad4b-9d25d648bea7` 與 `synthetic asset: AML 合成作業證據 by aml-officer@synthetic.invalid 140f2604-b383-4cfb-9cc8-62fc0dc1e6c6` | `node --test` + `unittest` + `read_file` 目視 `UC-17.normal-evidence.png` 與 `UC-17.normal-after.png`；`preview_empty` 突變拒收 | - |
+| **R2-Claude-3a (P2)** `UC-21.return` 未驗交接角色與時間軸 | `operations.mjs`: 驗 `交接角色 = 財務覆核員`、展開 `查詢與交接紀錄（2 筆）` 驗 `查原筆：` 與 `交接 財務覆核員`、斷言 `0` 筆重送按鈕並捲動入鏡；`run_operations.py`: 新增 `uc21_handoff_role`/`uc21_lookup_timeline_entry`/`uc21_handoff_timeline_entry`/`uc21_return_no_resubmit` | 舊版只驗退款 ID → 新 verifier 拒收舊 `4d7323fe`；實機 `6c7b9be8` `passed` | `read_file` 目視 `UC-21.return-after.png`（交接角色與 2 筆紀錄可見，無重送鈕，敏感欄位以洋紅遮罩）；`wrong_role`/`resubmit_present` 突變全拒 | - |
+| **R2-Claude-3b (P2)** `UC-20.return` 未驗改善責任人 | `operations.mjs`: 移除純標題 `uc20_reviewer_workspace`，展開退回缺失驗 `責任人 財會改善責任人`；`run_operations.py`: 綁定 `uc20_finding_owner` | 舊版未驗責任人 → 新 verifier 拒收舊 `4d7323fe`；實機 `6c7b9be8` `passed` | `read_file` 目視 `UC-20.return-after.png`（`退回補正` 與 `責任人 財會改善責任人` 可見）；`wrong_owner` 突變拒收 | - |
+| **R2-Claude-3c (P2)** `UC-20.entry` 只驗欄名「證據包封存」 | `operations.mjs`: 驗 64-hex `scope_sha256`、`核定 ...` 核定列、範圍目標 UUID，展開樣本點「唯讀查看原始證據」驗 `原始主體／動作` 位於核定範圍內；移除 `uc20_plan_selected`；`run_operations.py`: 綁定 `uc20_scope_sha256`/`uc20_scope_approved`/`uc20_scope_target`/`uc20_sample_in_scope` 與 `UC-20.entry -> F18 sample_id` 交接 | 舊版未驗範圍與選樣 → 新 verifier 拒收舊 `4d7323fe`；實機 `6c7b9be8` `passed`（`scope_sha256: a4c69aeb...`、`69ee7a86...`） | `read_file` 目視 `UC-20.entry-after.png`（範圍 SHA-256、核定列、樣本 `原始主體／動作` 完整可見）；`scope_sha256`/`sample_out_of_scope` 突變全拒 | - |
+| **R2-Claude-3d (P2)** `F10` 只找申辦 ID | `operations.mjs`: 逐欄驗 `方案成交總額 = 2400.00 TWD`、2 個相異模型、`契約生效 = 已生效` + `#/contracts/<upgrade_contract_id>`、`LegendFlow 同步` 含 `已收到合成回執 synthetic-legendflow:<app_id>` 且不含 `失敗`、`原契約 = standard.contract_id`；`run_operations.py`: 綁定全部 7 項新 check | 舊版改 `9999.00`/`尚未生效`/`失敗` 仍收 → 新 verifier 全拒且拒收舊 `4d7323fe`；實機 `6c7b9be8` `passed` | `read_file` 目視 `F10-after.png`（`2400.00 TWD`、`已生效`、`已收到合成回執`、兩模型與原契約全可見）；`total_9999`/`contract_not_effective`/`legendflow_failed` 全拒 | - |
+| **R2-Claude-3e (P2)** `F15` 與 `UC-16.recovered` 未驗「目前進度」 | `operations.mjs` + `run_operations.py`: 驗 `state === "accounting_adjusted"` 且 DOM `目前進度 = 外部成功，已調帳`（`F15_confirmed_state`/`uc16_confirmed_state`） | 舊版改 `外部失敗` 仍收 → 新 verifier 全拒且拒收舊 `4d7323fe`；實機 `6c7b9be8` 兩項皆 `passed` | `read_file` 目視 `F15-after.png` 與 `UC-16.recovered-after.png`（皆顯示 `目前進度 外部成功，已調帳`）；`external_failed` 突變全拒 | - |
+| **R2-Claude-3f (P2)** `UC-20.recovered` 未驗「已結案」與「報告已留存」 | `operations.mjs` + `run_operations.py`: 驗 `uc20_finding_closed = "UX4 合成缺失項目 · 中 · 已結案"`、`uc20_plan_report_issued` 含 `報告已留存` 且不含 `證據已封存`、精確 64-hex `uc20_board_report_sha` | 舊版 `證據已封存` 仍收 → 新 verifier 全拒且拒收舊 `4d7323fe`；實機 `6c7b9be8` `passed` | `read_file` 目視 `UC-20.recovered-after.png`（`已結案` 與 `報告 SHA-256 3ae38dd9...` 可見）；`still_sealed`/`finding_open` 突變全拒 | 計畫狀態列 `專案 · 報告已留存` 捲出 `-after.png` 視窗外，已由 DOM 斷言 `uc20_plan_report_issued` 核驗 |
+| **R2-Claude-4 (P3)** 必要鍵宣稱「逐鍵綁定」與原件不符 | `operations.mjs` + `run_operations.py`: 補綁 `F01.approval_id`、`F02.isolated_id`、`F04.event_id`/`review_case_id`、`forms`/`F15` `preview_sha256`、`UC-20.entry.scope_sha256`、`midnight.payment_ids`、`UC-19.entry.staff_id`；移除 `forms.assessment_id` 必要鍵；另補 `UC-18.entry` `uc18_entry_scope` 檢查 | 實機 `6c7b9be8` `operations.json` 單鍵突變：**Finding 4 全部 9 鍵 `0` 未綁定**（`F01`/`F02`/`F04`/`forms`/`F15`/`UC-20.entry`/`midnight`/`UC-19.entry` 全數拋 `ValueError`）；23/23 第二輪單鍵與結果突變全拒 | `python3` 實機 `operations.json` 突變掃描：334/370 跨鍵綁定，另 36 鍵為唯讀版本／期間／中繼欄位 | **誠實聲明**：其餘 36 個唯讀版本／期間／中繼鍵（`period`、`dates`、`*_version`、`report_version_number`、`flow-standard.contract_id`、`F09.models`）僅檢核格式／存在，未宣稱跨鍵等值綁定 |
+
+#### 63 項 `passed` 矩陣 `expected` → 對應 check 對照表（`6c7b9be8`／Run `52108078495`）
+
+| ID | 矩陣 `expected` | DOM checks（`ITEM_CONTRACTS.required_dom_checks`） | 關鍵 HTTP／`original_ids` 核驗 |
+| --- | --- | --- | --- |
+| `KPI-valid_delivery_rate` | 同事件回執僅計一次，依本輪期間重算分母 | `metric`, `denominator`, `completeness`, `source version`, `drill heading`, `destination heading`, `return to F21`, `no metrics or records after denial` | 3 筆角色＋路徑契約；鍵：`metric`, `metric_version`, `source_version`, `period` |
+| `KPI-automatic_reconciliation_rate` | 指標與當輪明細可互查。T 的對照條件為原結算批號 | `metric`, `denominator`, `completeness`, `source version`, `drill heading`, `destination heading`, `return to F21`, `no metrics or records after denial` | 3 筆角色＋路徑契約；鍵：`metric`, `metric_version`, `source_version`, `period` |
+| `KPI-refund_completion_time` | 指標與當輪明細可互查。T 的對照條件為原退款 ID | `metric`, `denominator`, `completeness`, `source version`, `drill heading`, `destination heading`, `return to F21`, `no metrics or records after denial` | 3 筆角色＋路徑契約；鍵：`metric`, `metric_version`, `source_version`, `period` |
+| `KPI-service_cost_per_customer` | 指標與當輪明細可互查。T 的對照條件為含履約來源，缺核定成本 | `metric`, `denominator`, `completeness`, `source version`, `drill heading`, `destination heading`, `return to F21`, `no metrics or records after denial` | 3 筆角色＋路徑契約；鍵：`metric`, `metric_version`, `source_version`, `period` |
+| `midnight` | 排他迄日與三筆收款相符 | `midnight:before:total`, `midnight:after:total`, `midnight:midnight:total`, `midnight:midnight:payment_ids`, `cost:sum`, `revenue:posted:3:total` | 3 筆角色＋路徑契約；鍵：`dates`, `approved_run_id`, `payment_ids`, `revenue_run_version` |
+| `UC-21.entry` | 待辦只見授權原件 | `uc21_unknown_todo_visible`, `uc21_selected_delivery`, `uc21_selected_unknown` | 2 筆角色＋路徑契約；鍵：`unknown_delivery`, `delivery_version` |
+| `UC-21.normal` | 交付 ID 與原件相符 | `uc21_original_delivery_matches`, `snapshot`, `uc21_kpi_unknown_resolution_receipt`, `uc21_kpi_refund_source_visible` | 3 筆角色＋路徑契約；鍵：`unknown_delivery`, `recovery_version`, `metric_version`, `kpi_refund_source_id` |
+| `UC-21.exception` | unknown 查原仍未知 | `uc21_still_unknown_not_failed` | 1 筆角色＋路徑契約；鍵：`unknown_delivery`, `before_version`, `recovery_version` |
+| `F20` | 查原及交接不重送，切角色不殘留 | `F20_original`, `F20_query_receipt`, `F20_handoff_receipt`, `F20_same_focus`, `F20_dual_scroll_restored`, `no_residual_recovery_rows_after_switch` | 5 筆角色＋路徑契約；鍵：`before_version`, `after_query_version`, `unknown_delivery`, `recovery_version` |
+| `UC-21.recovered` | 查同一原鍵成功，不重送。另列退款 KPI，不能代替原交付。 | `uc21_return_same_row`, `uc21_return_focus_visible`, `uc21_return_scroll_restored`, `uc21_recoverable_original_id`, `uc21_recoverable_succeeded_state`, `uc21_recoverable_original_id_after`, `uc21_absent_from_unknown_queue`, `uc21_live_access_denied_zero_rows`, `uc21_kpi_unknown_resolution_receipt`, `uc21_kpi_refund_source_visible` | 3 筆角色＋路徑契約；鍵：`recoverable_delivery`, `before_version`, `recovery_version`, `metric_version`, `kpi_refund_source_id` |
+| `flow-model` | 同甲原約接新約，模型事件到唯一受理 | `f03_suitability_detail`, `upgrade_effective`, `upgrade_contract_href`, `legendflow_sync`, `model_decision_inbox_visible`, `model_version_visible`, `model_bundle_visible`, `model_publication_visible`, `model_delivery_visible`, `customer_360_visible` | 8 筆角色＋路徑契約；鍵：`customer_id`, `customer_version`, `assessment_id`, `application_id`, `contract_id`, `decision_id` 等 14 鍵 |
+| `flow-standard` | 甲同服務履約 35 分鐘 | `standard_customer`, `fulfillment_35_min`, `fulfillment_contract_service`, `cost_unavailable_no_invented_rate`, `standard_cost_drill_visible` | 4 筆角色＋路徑契約；鍵：`customer_id`, `customer_version`, `contract_id`, `case_id`, `case_version`, `contract_service_id` 等 8 鍵 |
+| `F01` | service-agent-2 退回 support.draft，service-supervisor 指派 complaint，返回不搶焦點 | `F01_visible`, `F01_filter_preserved`, `F01_return_focus_scroll`, `F01_focus_during_loading`, `F01_user_focus`, `F01_draft`, `F01_returned`, `F01_assigned` | 11 筆角色＋路徑契約；鍵：`case_id`, `case_version`, `support_case_id`, `draft_id`, `draft_version`, `returned_version` 等 12 鍵 |
+| `F02` | 隔離版無上架動作，新版待產品驗證 | `F02_visible`, `F02_quarantined`, `F02_v1_digest`, `F02_v2_digest`, `F02_v1_risk`, `F02_v2_risk`, `F02_v1_disclosure`, `F02_v2_disclosure`, `F02_pending_research`, `F02_pending_compliance`, `F02_approved`, `F02_paused`, `F02_listing_pending_research`, `F02_listing_pending_compliance`, `F02_listing_approved`, `F02_listing_paused` | 13 筆角色＋路徑契約；鍵：`catalog_id`, `isolated_id`, `version`, `F02_v1_sha256`, `F02_v2_sha256`, `F02_v1_disclosure` 等 15 鍵 |
+| `F03` | 輸入甲 customer_id 後符合、排除及待確認分列 | `F03_visible`, `F03_eligible_visible`, `F03_exclusion_visible`, `F03_needs_review_visible` | 2 筆角色＋路徑契約；鍵：`assessment_id`, `customer_id`, `evaluation_version`, `eligible_model`, `excluded_model`, `needs_review_model` |
+| `F04` | 衝突無法接手，補證案可退來源 | `F04_visible`, `F04_source`, `F04_cannot_take`, `F04_before`, `F04_after`, `F04_received_once`, `F04_event_visible`, `F04_assigned`, `F04_review`, `F04_review_href`, `F04_history` | 9 筆角色＋路徑契約；鍵：`conflict_decision`, `return_decision`, `version`, `conflict_sha256`, `event_id`, `before_pct` 等 12 鍵 |
+| `X5` | 未凍結不可發布 | `x5_draft_visible`, `x5_v1_returned_visible`, `x5_stale_review_412_visible`, `x5_current_version`, `x5_freeze_label`, `x5_scope_pending_visible`, `x5_control_publication`, `x5_control_delivery`, `x5_draft_cannot_freeze`, `x5_zero_publication_for_draft`, `x5_zero_delivery_for_draft` | 9 筆角色＋路徑契約；鍵：`review_case_id`, `report_id`, `v1_version_id`, `v2_version_id`, `publication_id`, `delivery_id` 等 13 鍵 |
+| `F09` | 模型月費 1200 且無改價權 | `F09_sales_plan_visible`, `F09_sales_queue_denied`, `F09_capacity`, `F09_sales_cannot_order`, `F09_no_disabled_purchase` | 4 筆角色＋路徑契約；鍵：`models`, `matching_version` |
+| `F10` | 兩模型 2400，拒絕另案不影響原契約 | `F10_error_preserved`, `F10_input_kept`, `F10_new_app_progress_visible`, `F10_withdrawn_visible`, `F10_visible`, `F10_total_amount`, `F10_models_count`, `F10_models_visible`, `F10_contract_effective`, `F10_contract_href`, `F10_legendflow_sync`, `F10_preceding_contract` | 5 筆角色＋路徑契約；鍵：`application_id`, `withdrawn_application_id`, `contract_id`, `upgrade_contract_id`, `models`, `before_version` 等 9 鍵 |
+| `F12` | 投組只綁乙，採納非成交 | `F12_contract_visible`, `F12_portfolio_visible`, `F12_member_report_visible`, `F12_history`, `F12_withdraw` | 2 筆角色＋路徑契約；鍵：`contract_id`, `portfolio_ref`, `workspace_version`, `authorization_version` |
+| `F14` | 顧問履約與行政案件分開，投訴待獨立人 | `F14_visible`, `F14_internal_note_separated`, `F14_timeline_internal_separated`, `F14_inbound_visible`, `F14_response_draft`, `F14_handoff_visible` | 9 筆角色＋路徑契約；鍵：`evidence_id`, `source_id`, `response_draft_id`, `draft_version`, `after_note_version`, `support_case_id` 等 9 鍵 |
+| `F21` | 同期間同版可回查，缺值不補零 | `snapshot`, `metric`, `source version`, `denominator`, `drill heading`, `destination heading`, `source route`, `return to F21`, `f21_denied_visible`, `no metrics or records after denial` | 5 筆角色＋路徑契約；鍵：`metric`, `metric_version`, `source_version`, `period` |
+| `X4` | 拒絕案保留有效原約 | `x4_rejected_status`, `x4_original_effective`, `x4_service`, `x4_right`, `x4_decision`, `x4_not_terminated` | 3 筆角色＋路徑契約；鍵：`rejected_application_id`, `original_contract_id`, `application_version`, `contract_version`, `customer_id`, `entitlement_version` 等 7 鍵 |
+| `forms` | 拒絕保留輸入，改正才可送 | `forms_blank_error`, `forms_format_error_preserved`, `forms_format_input_kept`, `forms_missing_recognition`, `forms_cross_field_input_kept`, `forms_corrected_preview_receipt`, `forms_f15_visible` | 4 筆角色＋路徑契約；鍵：`payment_id`, `preview_sha256`, `invoice_version`, `matching_version`, `handoff_id`, `invoice_line_id` 等 7 鍵 |
+| `handoff` | 自核或失效皆拒絕 | `maker_cannot_self_approve_refund`, `checker_sees_approval_control`, `handoff_unauthorized_denied`, `handoff_stale_version_412_visible`, `handoff_complaint_section`, `handoff_complaint_queue` | 6 筆角色＋路徑契約；鍵：`pending_refund_id`, `refund_version`, `stale_recovery_id`, `stale_before_version`, `complaint_id`, `complaint_version` |
+| `keyboard` | 焦點可見且不搶回 | `keyboard_tab_order_recorded`, `keyboard_after_query_return_ok`, `keyboard_return_focus_visible` | 4 筆角色＋路徑契約；鍵：`case_id`, `before_version`, `after_query_version`, `recovery_version` |
+| `UC-15.entry` | 原發票連到原約 | `uc15_contract_link_visible`, `uc15_contract_operator_reads_effective` | 3 筆角色＋路徑契約；鍵：`payment_id`, `contract_id`, `contract_version` |
+| `UC-15.normal` | 36000 減費 720 等於 35280 | `uc15_gross_36000`, `uc15_fee_720`, `uc15_net_35280` | 1 筆角色＋路徑契約；鍵：`payment_id`, `invoice_version` |
+| `UC-15.exception` | 未配對 1200 留待處理 | `uc15_unmatched_discrepancy`, `uc15_unmatched_source_id`, `uc15_unmatched_source_state` | 1 筆角色＋路徑契約；鍵：`reconciliation_id`, `reconciliation_version` |
+| `UC-15.return` | 退回保留原批次 | `uc15_original_source`, `uc15_returned_recorded`, `uc15_returned_evidence` | 2 筆角色＋路徑契約；鍵：`reconciliation_id`, `before_version`, `reconciliation_version`, `review_evidence_id` |
+| `UC-15.recovered` | 查得到原認列與結帳期間 | `uc15_trace_recognition_run`, `uc15_revenue_run_posted`, `uc15_revenue_run_manifest_sha`, `uc15_period_close_visible`, `uc15_accounting_export_id`, `uc15_accounting_export_balanced`, `uc15_accounting_export_sha`, `uc15_f21_reconciliation_detail_visible`, `uc15_f21_settlement_source_visible` | 7 筆角色＋路徑契約；鍵：`payment_id`, `recognition_id`, `settlement_import_id`, `revenue_run_id`, `revenue_run_version`, `revenue_manifest_sha256` 等 10 鍵 |
+| `F08` | 原款扣費後與入帳相符，未配對獨立列 | `F08_visible`, `F08_trace_recognition_run`, `F08_trace_amounts`, `uc15_original_source`, `uc15_returned_recorded`, `uc15_returned_evidence`, `F08_revenue_visible` | 7 筆角色＋路徑契約；鍵：`reconciliation_id`, `review_evidence_id`, `checker_id`, `before_version`, `reconciliation_version`, `payment_id` 等 10 鍵 |
+| `UC-16.entry` | 原付款與服務一致 | `uc16_payment_visible`, `uc16_contract_visible`, `uc16_service_line_visible` | 1 筆角色＋路徑契約；鍵：`payment_id`, `contract_id`, `invoice_line_id`, `invoice_version` |
+| `UC-16.normal` | 試算摘要綁待核案且不可自核 | `uc16_maker_cannot_self_approve`, `uc16_approved_state` | 2 筆角色＋路徑契約；鍵：`refund_id`, `before_version`, `refund_version` |
+| `UC-16.exception` | 原案只送一次 | `uc16_timeout_unknown`, `uc16_no_resubmit_button` | 3 筆角色＋路徑契約；鍵：`payment_id`, `refund_id`, `before_version`, `refund_version` |
+| `UC-16.return` | 交接沿用同一查詢鍵 | `uc16_same_lookup_key_after_handoff` | 3 筆角色＋路徑契約；鍵：`refund_id`, `lookup_key_sha256`, `before_version`, `after_query_version`, `recovery_version` |
+| `UC-21.return` | 交接有責任人且不重送 | `uc21_refund_id_preserved`, `uc21_handoff_role`, `uc21_lookup_timeline_entry`, `uc21_handoff_timeline_entry`, `uc21_return_no_resubmit` | 1 筆角色＋路徑契約；鍵：`refund_id`, `recovery_version` |
+| `UC-16.recovered` | 同筆確認只入帳一次 | `uc16_confirmed_state`, `uc16_journal_visible`, `uc16_receipt_visible`, `uc16_single_journal_entry` | 1 筆角色＋路徑契約；鍵：`refund_id`, `journal_id`, `receipt_id`, `refund_version` |
+| `F15` | 原案已確認，待核案僅異人可核決 | `F15_visible`, `F15_confirmed_state`, `F15_journal_visible`, `forms_corrected_preview_receipt` | 3 筆角色＋路徑契約；鍵：`payment_id`, `refund_id`, `journal_id`, `pending_id`, `invoice_version`, `refund_version` 等 9 鍵 |
+| `UC-18.entry` | 送審版與用途可查 | `uc18_material_submitted`, `uc18_sha_visible`, `uc18_entry_scope` | 1 筆角色＋路徑契約；鍵：`material_id`, `version`, `revision_sha256` |
+| `UC-18.return` | 修訂建立新摘要 | `uc18_returned_state`, `uc18_v2_visible`, `uc18_v2_submitted` | 6 筆角色＋路徑契約；鍵：`material_id`, `before_version`, `after_return_version`, `after_revise_version`, `material_version`, `revised_revision` 等 8 鍵 |
+| `UC-18.exception` | 越用途被拒 | `uc18_pending_status`, `uc18_pending_scope`, `uc18_pending_sha`, `uc18_no_usage`, `uc18_marketing_cannot_decide`, `uc18_no_receipt` | 1 筆角色＋路徑契約；鍵：`material_id`, `version`, `revision_sha256` |
+| `UC-18.normal` | 僅核准用途可留回執 | `uc18_approved_saved`, `uc18_use_recorded` | 5 筆角色＋路徑契約；鍵：`material_id`, `before_version`, `after_approve_version`, `material_version`, `approved_revision`, `approved_revision_sha256` 等 9 鍵 |
+| `UC-18.recovered` | 獨立再核且重放不重計 | `uc18_recovered_history`, `uc18_replay_denied`, `uc18_use_id`, `uc18_use_sha`, `uc18_use_scope` | 3 筆角色＋路徑契約；鍵：`material_id`, `version`, `approved_revision_sha256`, `use_id`, `reviewer_id`, `creator_id` |
+| `UC-20.entry` | 核定範圍內才可選樣 | `audit_plans_heading`, `uc20_scope_sha256`, `uc20_scope_approved`, `uc20_scope_target`, `uc20_sample_in_scope` | 2 筆角色＋路徑契約；鍵：`audit_plan_id`, `scope_sha256`, `scope_aggregate_id`, `approval_actor_id`, `approval_at`, `approval_note` 等 8 鍵 |
+| `UC-20.normal` | 封包摘要固定 | `audit_plans_heading`, `uc20_evidence_pack_sha` | 2 筆角色＋路徑契約；鍵：`audit_plan_id`, `finding_id`, `evidence_pack_sha256`, `before_version`, `after_workpaper_version`, `version` |
+| `UC-20.exception` | 受查人不能核結 | `uc20_owner_cannot_close_finding`, `uc20_remediation_submitted` | 1 筆角色＋路徑契約；鍵：`audit_plan_id`, `finding_id`, `before_version`, `version` |
+| `UC-20.return` | 改善有責任人 | `audit_plans_heading`, `uc20_finding_returned`, `uc20_finding_owner` | 1 筆角色＋路徑契約；鍵：`audit_plan_id`, `finding_id`, `before_version`, `version` |
+| `UC-20.recovered` | 獨立複核後可查報告 | `audit_plans_heading`, `uc20_finding_closed`, `uc20_plan_report_issued`, `uc20_board_report_sha` | 3 筆角色＋路徑契約；鍵：`audit_plan_id`, `finding_id`, `before_version`, `after_remediation_version`, `after_review_version`, `report_sha256` 等 8 鍵 |
+| `F18` | 封包可查，受查人不得核結 | `audit_plans_heading`, `F18_event`, `F18_paper`, `F18_report`, `F18_reviewed_report` | 3 筆角色＋路徑契約；鍵：`audit_plan_id`, `version`, `sample_id`, `event_id`, `report_sha256`, `evidence_pack_sha256` |
+| `UC-19.entry` | 簽署人資格有起迄 | `uc19_people_visible`, `uc19_signer_id_visible`, `uc19_signer_roles_visible`, `uc19_review_due_visible`, `uc19_qual_effective_visible`, `uc19_qual_valid_until` | 2 筆角色＋路徑契約；鍵：`staff_id`, `qualification_change_id`, `qualification_effective_at`, `qualification_valid_until`, `review_due_at`, `policy_version` 等 7 鍵 |
+| `UC-19.normal` | 交易申報可追溯 | `uc19_trade_submitted` | 3 筆角色＋路徑契約；鍵：`staff_id`, `change_id`, `period`, `before_staff_revision`, `people_version`, `change_version` 等 7 鍵 |
+| `UC-19.recovered` | 異人核准後依現權讀取 | `uc19_compliance_supervisor_view`, `uc19_independent_approved`, `uc19_hr_supervisor_view`, `uc19_hr_sees_approved` | 3 筆角色＋路徑契約；鍵：`staff_id`, `change_id`, `before_staff_revision`, `before_change_revision`, `change_version`, `people_version` |
+| `UC-17.entry` | 轉介連原付款 | `uc17_referral_received`, `uc17_case_links_payment` | 3 筆角色＋路徑契約；鍵：`aml_case_id`, `payment_id`, `aml_version` |
+| `UC-17.normal` | 專責可查附件 | `uc17_edd_recorded`, `uc17_restricted_evidence_id`, `uc17_restricted_evidence_preview` | 1 筆角色＋路徑契約；鍵：`aml_case_id`, `payment_id`, `before_version`, `aml_version`, `restricted_evidence_id`, `restricted_evidence_preview` |
+| `UC-17.exception` | 一般人不可讀內文 | `uc17_sales_denied_case` | 3 筆角色＋路徑契約；鍵：`aml_case_id`, `payment_id`, `case_version` |
+| `UC-17.return` | 補調查留主管理由 | `uc17_escalate_recorded`, `uc17_return_reason_visible` | 2 筆角色＋路徑契約；鍵：`aml_case_id`, `payment_id`, `before_version`, `after_escalate_version`, `case_version` |
+| `UC-17.recovered` | 一般介面只有中性結果 | `uc17_re_escalate_recorded`, `uc17_neutral_status_only`, `uc17_no_restricted_note_leak` | 3 筆角色＋路徑契約；鍵：`aml_case_id`, `payment_id`, `before_version`, `after_escalate_version`, `case_version` |
+| `F16` | 付款轉介只向專責揭露 | `aml_restricted_heading`, `F16_payment`, `F16_supervisor_case`, `sales_neutral_panel`, `F16_no_attachments` | 4 筆角色＋路徑契約；鍵：`referred_payment_id`, `aml_case_id`, `aml_version` |
+| `flow-private` | 乙原授權連同一事件及收件人 | `advisor_sees_portfolio`, `supervisor_sees_portfolio`, `private_auth_history_visible`, `private_adoption_not_execution`, `member_a_isolated`, `private_version_visible`, `private_bundle_visible`, `private_delivery_visible` | 6 筆角色＋路徑契約；鍵：`contract_id`, `portfolio_ref`, `authorization_id`, `authorization_version`, `workspace_version`, `report_version_id` 等 10 鍵 |
+| `X2` | 甲及撤權後原受派人無權 | `x2_member_a_empty`, `x2_member_b_has_contract`, `x2_withdrawal_confirmed`, `x2_advisor_revoked`, `x2_supervisor_revoked` | 4 筆角色＋路徑契約；鍵：`contract_id`, `authorization_id`, `before_version`, `workspace_version`, `policy_sha256` |
+| `F17` | 送審中不可套用未核用途 | `F17_policy_heading`, `F17_policy_tbd`, `F17_dedicated_member_portfolio`, `F17_reviewed_policy`, `F17_maker`, `F17_checker` | 2 筆角色＋路徑契約；鍵：`material_id`, `policy_version`, `policy_revision_sha256`, `material_version`, `use_id`, `policy_revision` 等 9 鍵 |
+| `X6` | 查原時撤權不得殘留 | `x6_sign_disabled`, `x6_return_same_row`, `x6_revoked_alert`, `x6_original_id`, `x6_return_focus_visible`, `x6_return_collapsed`, `x6_single_lookup_post`, `x6_no_residual_actions`, `x6_no_m07_panels`, `x6_kpi_no_drill`, `x6_no_residual_rows`, `x6_no_residual_facts`, `x6_version_denied`, `x6_kpi_denied`, `x6_reviewer_sees_pending`, `x6_reviewer_original_id` | 5 筆角色＋路徑契約；鍵：`before_version`, `signature_id`, `report_version_id`, `report_version_number` |
 
 ### §0.7 Claude PR #625 審查退修逐項核對（舊版 `9107f67f`/`a8570091` → 新版 `4d7323fe`）
 
@@ -123,6 +205,10 @@ UX4_R4_OPERATIONS_ZIP="$R4_ZIP" python3 -B -m unittest discover -s tools/ux4-uat
 | **Claude-6 (P3)** `remaining README` 執行視窗空白（及 prototype `coverage_sha256` `None`） | `tools/ux4-uat-remaining-windows/README.md` 與 `tools/ux4-uat-prototype-windows/README.md`: 補齊 `started_utc` → `ended_utc`（本輪 `4d7323fe` 及歷史 `a8570091`）與正確 `coverage_sha256` | 舊版 `remaining README` 顯示空白 `→`、`prototype README` 顯示 `None` → 新版皆為實測完整值 | 兩份 README 與對應 receipt JSON 逐欄位核對 | - |
 
 ### 既有歷史證據保留（不得覆寫或回填）
+
+- **前輪 DEV-9 `4d7323fe1dff27e94b4bc9dff60ca22c20a150af`（README-only `915277d8322036cd4baa2da23e6bacfeda0ef626`，Claude PR #625 第二輪退修前版）**：
+  - `remaining-all` Run [`52098270278`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52098270278)／1，產物 `17974170752`（`21206618` bytes，ZIP SHA-256 `418e9891ddd93e2de5bbe66fe50bd335c6bb352e8a0719e1964af4a7d7989784`，`run_id` `a22f4ddc-1b6e-4cb0-83d3-9678aa30bfdc`，視窗 `2026-12-27T11:43:36.087157+00:00` → `2026-12-27T11:46:09.017101+00:00`，收據 `54c1cc502f70de2fe19dea1f55b876f7f398474de24d088ca7ce5800d17a5ca4`，`operations.json` `64d2982126a9bd11481bbde3fc9d20c49c266185f038411c90a944e1ecc27d31`）：原記 `passed: 63`、`failed: 1`、`not_run: 25`（293 PNG，755/755 HTTP 帶 `role`；`UC-19.entry`/`UC-17.normal`/`UC-21.return`/`UC-20.*`/`F10`/`F15`/`UC-16.recovered`/`UC-18.entry` 等 10 項皆已被本輪新 verifier 拒收）。
+  - `prototype-all` Run [`52098270134`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52098270134)／1，產物 `17972298744`（`6466` bytes，ZIP SHA-256 `9500180d58fa77258b2084f301fff7d3b791e196c2fb802157448471e1493598`，`run_id` `a474619f-970d-44ad-9b2b-86df220d788b`，收據 `766dcd5c2e9da5f34c1d311a531ff857b1ec72fbe41160618387e7323670e5c2`，`coverage_sha256` `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`）：`passed: 0`、`failed: 0`、`not_run: 231`。
 
 - **前輪 DEV-9 過渡版 `a7f90b69e640bf3964220a4a22a2f35bcab7b04c`（PR #625 審查退修初版，僅供診斷不併入對帳）**：
   - `remaining-all` Run [`52092207613`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52092207613)／1，產物 `17970878479`（`21113240` bytes，ZIP SHA-256 `00189abcd801d28aa69e80b3b0eded827d9d7e1cf0d41c3d686a1bb4247c8094`，`run_id` `67e23326-c80f-4240-9f29-c8e0bd8686d1`，視窗 `2026-12-27T10:49:41.811216+00:00` → `2026-12-27T10:52:06.987045+00:00`）：`stage: validation_failed`（`F03` `caption` selector 與 `run_operations.py` 多筆同名／次要識別碼檢查問題，已於 `4d7323fe` 修正）。
@@ -192,10 +278,10 @@ UX4_R4_OPERATIONS_ZIP="$R4_ZIP" python3 -B -m unittest discover -s tools/ux4-uat
 
 | 驗收條件 | 證據 |
 | --- | --- |
-| 89 項剩餘產品操作與 231 項原型導覽逐 ID 有正式收證路徑 | `remaining-all` (`52098270278`, 89 項) + `prototype-all` (`52098270134`, 231 項) + CDP 實作與 MockCdpServer 測試 |
-| 390 項矩陣逐項對帳且缺項與重複項不得算通過 | 下方 `--reconcile-matrix --runner-sha 4d7323fe... --require-complete-390`：`total=390, missing=0`；負例拒缺項、重複、裸 JSON 與錯版拼接 |
-| 產品 SHA 與工具 SHA 分列且混輪與錯版收據必須拒絕 | `product_sha: 7253c900...`、`tool_sha: 6d0f8743...`、`runner_sha: 4d7323fe...`；混輪／錯版／未綁定 `runner_sha` 負例全數拒收 |
-| 通過項目有可見畫面斷言與角色及版本及請求結果及截圖摘要 | 嚴格核驗強制顯式 `kind="dom"`、斷言一致性、全 89 項 `required_dom_checks` 固定／`original_ids` 綁定（`306/306` 突變全拒）、逐回應角色與業務值、`F08`/`UC-15.recovered` 同追溯批次、`X9` 第二租戶與 `X10` 雙控、合法版本與 `If-Match`、實體綁定寫入、`roles_used` 及 293 張唯一 PNG 雜湊 |
+| 89 項剩餘產品操作與 231 項原型導覽逐 ID 有正式收證路徑 | `remaining-all` (`52108078495`, 89 項) + `prototype-all` (`52108078302`, 231 項) + CDP 實作與 MockCdpServer 測試 |
+| 390 項矩陣逐項對帳且缺項與重複項不得算通過 | 下方 `--reconcile-matrix --runner-sha 6c7b9be8... --require-complete-390`：`total=390, missing=0`；負例拒缺項、重複、裸 JSON 與錯版拼接 |
+| 產品 SHA 與工具 SHA 分列且混輪與錯版收據必須拒絕 | `product_sha: 7253c900...`、`tool_sha: 6d0f8743...`、`runner_sha: 6c7b9be8...`；混輪／錯版／未綁定 `runner_sha` 負例全數拒收 |
+| 通過項目有可見畫面斷言與角色及版本及請求結果及截圖摘要 | 嚴格核驗強制顯式 `kind="dom"`、斷言一致性、全 89 項 `required_dom_checks` 固定／`original_ids` 綁定（`306/306` 突變全拒）、逐回應角色與業務值、`F08`/`UC-15.recovered` 同追溯批次、`X9` 第二租戶與 `X10` 雙控、合法版本與 `If-Match`、實體綁定寫入、`roles_used` 及 294 張唯一 PNG 雜湊 |
 | 產品失敗仍以失敗結束並保存完整原件 | `finalizeItemOutcome` 於略過前處理錯誤；`not_run` 遮蔽 5xx/4xx/失敗斷言皆拒收；5 項已知 `M` 失敗保留 `failed` |
 | 必要略過與純 API 檢查及完整性驗證不得代替瀏覽器通過 | `browser_pass: false`、`--reject-not-run` 退出 `1`、`integrity_only` 不得作通過；`response_json`/純 HTTP 斷言皆拒收 |
 | 工作流只讀權限且限同庫並固定 actions SHA 且不使用 secrets | `.github/workflows/ux4-uat-remaining-windows.yml`、`ux4-uat-prototype-windows.yml` 皆未變更且符合 |
@@ -219,17 +305,17 @@ UX4_R4_OPERATIONS_ZIP="$R4_ZIP" python3 -B -m unittest discover -s tools/ux4-uat
 # 1. 下載四批 GitHub Actions 原件並解壓至獨立目錄：
 #    DEV-7: run 51960658094 / artifact ux4-uat-operations-windows-51960658094-1 (ID 17916857906)
 #    DEV-8: run 51960658096 / artifact ux4-uat-operations-uc08-14-windows-51960658096-1 (ID 17917620979)
-#    Remaining (Commit A2): run 52098270278 / artifact ux4-uat-remaining-windows-52098270278-1 (ID 17974170752)
-#    Prototype (Commit A2): run 52098270134 / artifact ux4-uat-prototype-windows-52098270134-1 (ID 17972298744)
+#    Remaining (Commit A): run 52108078495 / artifact ux4-uat-remaining-windows-52108078495-1 (ID 17974839658)
+#    Prototype (Commit A): run 52108078302 / artifact ux4-uat-prototype-windows-52108078302-1 (ID 17975729541)
 python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
   --reconcile-matrix --require-complete-390 \
-  --runner-sha 4d7323fe1dff27e94b4bc9dff60ca22c20a150af \
+  --runner-sha 6c7b9be8e22263d3b045683f8bf7c0c5b065d3f3 \
   --batch <DEV7_EVIDENCE_DIR>=28788a2f533604ad202432e4693ab598c4ddeb10bc961ac25a0352e571724551 \
   --batch <DEV8_EVIDENCE_DIR>=f1cf4a81386c440c39518eb579b43e3c8fe8268889546113bac0b9bb51781065 \
-  --batch <REMAINING_EVIDENCE_DIR>=54c1cc502f70de2fe19dea1f55b876f7f398474de24d088ca7ce5800d17a5ca4 \
-  --batch <PROTOTYPE_EVIDENCE_DIR>=766dcd5c2e9da5f34c1d311a531ff857b1ec72fbe41160618387e7323670e5c2 \
-  --report-json /tmp/ux4-dev9-antigravity-4d7323fe/reconcile-390.json \
-  --report-md /tmp/ux4-dev9-antigravity-4d7323fe/reconcile-390.md
+  --batch <REMAINING_EVIDENCE_DIR>=8978adc0fa435674680672ceeee384b654596bffa011a3943b59b0ab4c9f3819 \
+  --batch <PROTOTYPE_EVIDENCE_DIR>=bcfbf3f98bead6162361b1ef34a6acd790dfd84ce3a9b3ecf263b82e828fe406 \
+  --report-json /tmp/ux4-dev9-antigravity-6c7b9be8/reconcile-390.json \
+  --report-md /tmp/ux4-dev9-antigravity-6c7b9be8/reconcile-390.md
 ```
 
 ## 390 項全矩陣對帳結果（`--require-complete-390`，退出碼 `0`）
@@ -251,7 +337,7 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 - `acceptance`: **`pending`**（母卡 `UX4-UAT` 之 `operational_acceptance_sha` 與 `ux_v4_acceptance_report` 均維持 `pending`）
 - 6 項保留 `failed`：5 項歷史固定 `M` 產品失敗（`UC-01.return`, `UC-02.return`, `UC-06.entry`, `UC-06.recovered`, `UC-08.recovered`）＋ `F13`（`UX4-PROFILE`）。
 
-## 89 項逐 ID 原件索引（`remaining-all`，run `52098270278`）
+## 89 項逐 ID 原件索引（`remaining-all`，run `52108078495`）
 
 | ID | 狀態 | 畫面 | 角色 | before / after 截圖 | 說明／略過原因 |
 | --- | --- | --- | --- | --- | --- |
@@ -289,7 +375,7 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | `F10` | `passed` | `F10` | `member-a` | `F10-before.png` / `F10-after.png` | - |
 | `F11` | `not_run` | `F11` | `delivery-operator,service-agent` | `F11-before.png` / `F11-after.png` (+`F11-delivered.png`, `F11-accepted.png`) | 已分查送達、受理及未知原件，尚缺同筆更正與撤回依據 |
 | `F12` | `passed` | `F12` | `member-portfolio-advisor,member-b` | `F12-before.png` / `F12-after.png` | - |
-| `F13` | `failed` | `F13` | `cms-operator,member-b` | `F13-before.png` / `F13-after.png` (+`F13-contracts.png`, `F13-profile.png`, `F13-portfolios.png`, `F13-signals.png`, `F13-opportunities.png`, `F13-services.png`) | 產品缺陷（`UX4-PROFILE`）：Customer 360 signals: summary has 14 records but the detail renders 15 rows |
+| `F13` | `failed` | `F13` | `cms-operator,member-b` | `F13-before.png` / `F13-after.png` (+`F13-contracts.png`, `F13-profile.png`, `F13-portfolios.png`, `F13-signals.png`, `F13-opportunities.png`, `F13-services.png`) | 產品缺陷（`UX4-PROFILE`）：Customer 360 signals: summary has 14 records but the detail renders 15 rows（opportunities 2→3、services 16→17） |
 | `F14` | `passed` | `F14` | `service-agent,service-supervisor` | `F14-before.png` / `F14-after.png` (+`F14-draft.png`, `F14-timeline.png`) | - |
 | `F21` | `passed` | `F21` | `finance-operator,compliance-reviewer` | `F21-before.png` / `F21-after.png` (+`F21-period.png`, `F21-summary.png`, `F21-cohort-0-0.png`, `F21-source-id.png`, `F21-destination.png`, `F21-returned.png`) | - |
 | `X1` | `not_run` | `F04` | `service-agent,delivery-operator` | `X1-before.png` / `X1-after.png` | manual_workbench 合成環境 model.publication 僅預置 1 位有效模型訂戶，無法於同版驗證多名訂戶逐戶回執（另跑 A） |
@@ -332,7 +418,7 @@ python3 -B tools/ux4-uat-remaining-windows/run_operations.py \
 | `UC-19.recovered` | `passed` | `F19` | `compliance-supervisor,hr-supervisor` | `UC-19.recovered-before.png` / `UC-19.recovered-after.png` | - |
 | `F19` | `not_run` | `F19` | `hr-operator` | `F19-before.png` / `F19-after.png` | 本輪未完成迴避改派，已查原人員與交易申報 |
 | `UC-17.entry` | `passed` | `F16` | `finance-operator,aml-officer` | `UC-17.entry-before.png` / `UC-17.entry-after.png` | - |
-| `UC-17.normal` | `passed` | `F16` | `aml-officer` | `UC-17.normal-before.png` / `UC-17.normal-after.png` | - |
+| `UC-17.normal` | `passed` | `F16` | `aml-officer` | `UC-17.normal-before.png` / `UC-17.normal-after.png` (+`UC-17.normal-evidence.png`) | - |
 | `UC-17.exception` | `passed` | `F16` | `aml-officer,sales` | `UC-17.exception-before.png` / `UC-17.exception-after.png` | - |
 | `UC-17.return` | `passed` | `F16` | `aml-officer,aml-supervisor` | `UC-17.return-before.png` / `UC-17.return-after.png` | - |
 | `UC-17.recovered` | `passed` | `F16` | `aml-officer,aml-supervisor,sales` | `UC-17.recovered-before.png` / `UC-17.recovered-after.png` | - |
