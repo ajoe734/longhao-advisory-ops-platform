@@ -1123,6 +1123,10 @@ def test_round4_remaining_review(portfolio):
     path = "/member-portfolio-remaining-reviews"
     p.get("sales", path, status=403)
     row, = p.get("contract-operator", path)["items"]
+    detail = p.view("contract-operator")
+    assert "resolve_member_remaining_review" in detail["allowed_actions"]
+    assert detail["remaining_reviews"][0]["review_id"] == row["review_id"]
+    assert "remaining_reviews" not in p.view(MEMBER)
     route = p.route + "/remaining-review-resolutions"
     body = dict(review_id=row["review_id"], resolution_note="保留獨立訂閱")
     assert p.post("sales", route, body, version=row["version"]).status_code == 403
@@ -1178,3 +1182,55 @@ def test_member_event_routes_have_one_receiver():
         assert entry["producer"] == "M08"
         assert "M02" not in entry["consumers"]
         assert EARLY_PROJECTIONS[event].count(project_publication_to_member_portfolio) == 1
+
+
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
+@pytest.mark.parametrize("change", ["profile", "withdraw", "reporting", "correction", "publication"])
+def test_round5_restricted_closure_without_execution_access(portfolio, change):
+    from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+    p = portfolio
+    binding = p.activate()
+    record = p.receive(p.event(binding))
+    formal, pub = p.publish(record)
+    path = p.workspace_decision(record, formal, pub, binding)
+    case = ok(p.post(ADVISOR, path + "/discrepancies", {"reason": "核對成本"},
+                     version=p.version())).json()["adoption_report_id"]
+    if change in {"profile", "withdraw", "reporting"}:
+        if change == "profile":
+            p.change_profile()
+        else:
+            ok(p.consent(ANALYSIS) if change == "reporting" else p.consent())
+        ok(p.consent(ANALYSIS, REPORTING))
+        if change != "reporting":
+            p.refresh()
+    else:
+        current = p.get("analyst", f"/publications/{pub['id']}")
+        if change == "correction":
+            replacement, publication = p.publish(p.receive(p.event(binding)))
+            reviewer = next(k for k, v in PERSONAS_BY_KEY.items() if "analyst_reviewer" in v.principal().roles)
+            ok(p.post(reviewer, f"/publications/{pub['id']}/correction-links", dict(
+                replacement_publication_id=publication["id"], replacement_report_version_id=replacement["id"],
+                reason_code="material_correction"), version=current["version"]))
+        else:
+            evidence = p.seeder.asset("withdraw", classification="customer_confidential",
+                                      customer_id=str(binding.customer_id)).asset_id
+            ok(p.post("compliance-supervisor", f"/publications/{pub['id']}/withdrawal", dict(
+                reason_code="material_error", evidence_asset_id=evidence, notify_recipients=True,
+                notice_template_version="notice-v1"), version=current["version"]))
+        p.world.tick()
+        assert not p.world.failures
+        assert p.view(MEMBER)["decision_history"][0]["publication_id"] == pub["id"]
+        p.get(ADVISOR, path + "/execution-outcome", status=404)
+    p.patch.setattr(_service(p).executions, "access", lambda *args: pytest.fail("restricted evidence read"))
+    view = p.view()
+    assert view["discrepancies"][-1]["closure_mode"] == "administrative"
+    assert "resolve_member_execution_discrepancy" in view["allowed_actions"]
+    route = f"{p.route}/discrepancies/{case}/resolve"
+    assert p.post(SUPERVISOR, route, dict(resolution="resolved_corrected", corrected_evidence_version=2,
+                  resolution_note="拒絕"), version=p.version()).status_code == 409
+    ok(p.post(SUPERVISOR, route, dict(resolution="resolved_no_change", resolution_note="限制使用"),
+              version=p.version()))
+    closed = p.view()["discrepancies"][-1]
+    assert closed["status"] == "closed_administratively" and closed["resolved_by"]
+    assert closed["resolution_note"] == "限制使用"
+    assert "resolve_member_execution_discrepancy" not in p.view()["allowed_actions"]
