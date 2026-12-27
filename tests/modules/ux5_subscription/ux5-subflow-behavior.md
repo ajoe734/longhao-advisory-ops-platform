@@ -2298,3 +2298,27 @@ sed '/^def test_g14_/,/^def test_g15_/s/500/1/g' gaps.py > small.py
 subscription_tests gaps.py -k g14
 subscription_tests small.py -k g14
 ```
+
+### 11.45 S04.3 手動續約送出前再次核對
+
+Owner 自查 UC-04-D 步驟 2、例外 3。分支共同基底 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6，前版 bfa62ff40eb8786b10f9464ae828ef54605eeba4，修正 27d363001a66628abac871c1b9fe306eecc9b7cf，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480。Node 22.23.5、TypeScript 7.0.2。無 API、事件或 migration 差異。
+
+| 觸發與依據 | 修改與證據 | 待驗 |
+|---|---|---|
+| apps/admin/src/screens/onboarding.tsx 的 ContractCase.change 以重讀的 package_version_id 和 ServiceSelection 組成 AmendmentRequest。相同 ETag 下，方案、計費週期、最新費用、服務 ID、不續訂意願或終止時間任一變動，舊版仍跳出確認。api/build_contracts.py 定義契約，M02 service.py 仍負責服務期與同意證據判定。 | apps/admin/src/features/contracts_entitlements/renewalInstruction.ts 的 matchesManualRenewal 核對指定單項服務與完整方案欄位。條件不同要求重新載入，沒有確認及 POST。apps/admin/tests/subscription-change.test.mjs 掛載正式 ContractScreen，以合成 HTTP 模擬讀值不同，未假設正式 DB 會產生相同版本差異。舊 6 敗退出 1，新 6 過退出 0，dev 合成樹 03f29d18dec8426ccfee67ee338a9b46a8349795 亦 6 過退出 0。 | 尚無瀏覽器結果。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | 實作版 tsc 退出 0，兩檔 117 過、0 跳過退出 0，包括原價、變價同意後送單、終止及續訂意願。 | §11.44 跨範圍接回尚缺，#678、#665 仍 OPEN。本卡無 PR，gh run list 遭 HTTP 403 流量限制。待 PG16、Windows、1440×900、完整 CI 與合併驗收。 |
+
+在修正版根目錄執行以下命令。
+
+```bash
+set -eo pipefail
+f=apps/admin/tests/subscription-change.test.mjs
+for rev in bfa62ff40eb8786b10f9464ae828ef54605eeba4 27d363001a66628abac871c1b9fe306eecc9b7cf $(git merge-tree --write-tree 27d36300 b922c77e); do
+  d=$(mktemp -d)
+  git archive "$rev" apps/admin | tar -xC "$d"
+  cp "$f" "$d/$f"
+  ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+  node --test --test-name-pattern='manual renewal rechecks' "$d/$f" || echo "exit=$?"
+done
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+```
