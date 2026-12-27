@@ -38,18 +38,18 @@
 
 | 項目 | 結果 |
 | --- | --- |
-| 收證提交（Commit A） | `a85700919c8aac0dc1518b9589859e2e9f8946c0` |
-| Run／attempt | [52080771201](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52080771201)／1（`2026-12-27T08:50:34Z` → `2026-12-27T08:51:05Z`，job `31s`） |
-| `run_id` | `c3dc6bb2-d08a-4492-aad0-b180f5f1b5d1` |
-| 主控台 Prototype Receipt SHA-256 | `eff5f1b8d00402e7b554540b3b680063f03e8ea790672c3f1f544f00df729026` |
-| `coverage.json` SHA-256 | `None` |
-| `prototype.json` SHA-256 | `76591132bcd5c2ec86179ee7258042986ae2234a9bb3d49d411d1d9156999713` |
-| 產物 | `ux4-uat-prototype-windows-52080771201-1`（ID `17965348448`，大小 `6464` bytes，ZIP SHA-256 `6c3078c8b5a008c7cf5e6ad7d34959ea4eeb741ecad4c6fbe3f7e5b813bc44c9`） |
+| 收證提交（Commit A） | `4d7323fe1dff27e94b4bc9dff60ca22c20a150af` |
+| Run／attempt | [52098270134](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52098270134)／1（`2026-12-27T11:17:36.743664+00:00` → `2026-12-27T11:17:41.998845+00:00`，job `37s`，`11:17:09Z`–`11:17:46Z`） |
+| `run_id` | `a474619f-970d-44ad-9b2b-86df220d788b` |
+| 主控台 Prototype Receipt SHA-256 | `766dcd5c2e9da5f34c1d311a531ff857b1ec72fbe41160618387e7323670e5c2` |
+| `coverage.json` SHA-256 | `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497` |
+| `prototype.json` SHA-256 | `38ea29ceb349bb73c8c8b97442a03958ab6db76d0cf35ddab6122a9359cac932` |
+| 產物 | `ux4-uat-prototype-windows-52098270134-1`（ID `17972298744`，大小 `6466` bytes，ZIP SHA-256 `9500180d58fa77258b2084f301fff7d3b791e196c2fb802157448471e1493598`） |
 | 執行模式 | `unauthenticated_probe`（Windows `10.0.26100`、Edge `159.0.4402.55`、Python `3.12.10`、Node `v24.24.0`、`credentials_read: false`、`paid_action_attempted: false`） |
 | 231 項結果統計 | **`passed: 0`、`failed: 0`、`not_run: 231`**（未登入、未繞過驗證、未新增付費；`browser_pass: false`、`acceptance: "pending"`） |
-| 離線嚴格核驗 | `run_prototype.py --verify --runner-sha a85700919c8aac0dc1518b9589859e2e9f8946c0 --allow-item-failures` 退出 **`0`**；加上 `--reject-not-run` 依規拒絕並退出 **`1`** |
+| 離線嚴格核驗 | `run_prototype.py --verify --sha256 766dcd5c2e9da5f34c1d311a531ff857b1ec72fbe41160618387e7323670e5c2 --runner-sha 4d7323fe1dff27e94b4bc9dff60ca22c20a150af --allow-item-failures` 退出 **`0`**；加上 `--reject-not-run` 依規拒絕並退出 **`1`** |
 
-> 歷史紀錄保留：前輪 `908204b7`（Run [`52074165497`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52074165497)／1，產物 `17962792946`，收據 `2b84790911b06a1fd7339b469ebfef840bea949b33de047ae69a614b39c3a715`，`231 not_run`）；R4 `8522d1256cf66eaec225e2149b11992428abd7b0`（Run [`52023099913`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52023099913)／1，產物 `17942042485`，收據 `7118a5a6839b5bda93bc7083fa824aafa615a3c5e117543a0d8039d1aab90681`，`231 not_run`；README-only `f8b1bb6b`）；前輪 R3 `a6b3a8ebec74b0d95537b202e8866f13a80a713a`（Run [`52011656214`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52011656214)／1，產物 `17937415772`，收據 `27061d8540cbf91f0a7f76dfc5313949de45a727a859cb9962e13d4401e8e322`，`231 not_run`；README-only `905cd9c6`）；過渡 Commit A1 `df51a637a2f273a1b84788a84416fa245ba0522e`（Run [`52020446786`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52020446786)／1，產物 `17940769475`，`6460` bytes）；更早 R2 `d1f9dcf2b4dd1fbb6f2ec32a8600db8ae230dba5`（Run [`52007232188`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52007232188)／1，產物 `17934812405`，收據 `f2a0a13824d92c65f47d7fbcc6b90ff0583d684e8ede292f38525ad780781efb`，`231 not_run`，README-only `60947e02` skip run `52008920839`）；最早 `c9662dbcce65aa3f31cdd781d85fac3b1bab38bc`（Run [`52001664828`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52001664828)／1，產物 `17931769594`，收據 `c46771ec47daa7f9bcefeb97153b493e8c483a06bbc392f364bea49fb0c63b07`，`231 not_run`）與 README-only skip run `52003690867`（`27s`, `success`）。
+> 歷史紀錄保留：前輪過渡版 `a7f90b69e640bf3964220a4a22a2f35bcab7b04c`（Run [`52092207572`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52092207572)／1，產物 `17971498415`，`6459` bytes，ZIP SHA-256 `0a99a1085d51f8d3a79a5061a505b328fee380cd8fa16c106bee0f0591f4359b`，`231 not_run`）；前輪 `a85700919c8aac0dc1518b9589859e2e9f8946c0`（Run [`52080771201`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52080771201)／1，產物 `17965348448`，視窗 `2026-12-27T08:50:57.919246+00:00` → `2026-12-27T08:51:00.455330+00:00`，`coverage_sha256` `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`，收據 `eff5f1b8d00402e7b554540b3b680063f03e8ea790672c3f1f544f00df729026`，`231 not_run`；README-only `9107f67f`）；更早 `908204b7`（Run [`52074165497`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52074165497)／1，產物 `17962792946`，收據 `2b84790911b06a1fd7339b469ebfef840bea949b33de047ae69a614b39c3a715`，`231 not_run`）；R4 `8522d1256cf66eaec225e2149b11992428abd7b0`（Run [`52023099913`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52023099913)／1，產物 `17942042485`，收據 `7118a5a6839b5bda93bc7083fa824aafa615a3c5e117543a0d8039d1aab90681`，`231 not_run`；README-only `f8b1bb6b`）；前輪 R3 `a6b3a8ebec74b0d95537b202e8866f13a80a713a`（Run [`52011656214`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52011656214)／1，產物 `17937415772`，收據 `27061d8540cbf91f0a7f76dfc5313949de45a727a859cb9962e13d4401e8e322`，`231 not_run`；README-only `905cd9c6`）；過渡 Commit A1 `df51a637a2f273a1b84788a84416fa245ba0522e`（Run [`52020446786`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52020446786)／1，產物 `17940769475`，`6460` bytes）；更早 R2 `d1f9dcf2b4dd1fbb6f2ec32a8600db8ae230dba5`（Run [`52007232188`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52007232188)／1，產物 `17934812405`，收據 `f2a0a13824d92c65f47d7fbcc6b90ff0583d684e8ede292f38525ad780781efb`，`231 not_run`，README-only `60947e02` skip run `52008920839`）；最早 `c9662dbcce65aa3f31cdd781d85fac3b1bab38bc`（Run [`52001664828`](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52001664828)／1，產物 `17931769594`，收據 `c46771ec47daa7f9bcefeb97153b493e8c483a06bbc392f364bea49fb0c63b07`，`231 not_run`）與 README-only skip run `52003690867`（`27s`, `success`）。
 
 ## §0.7 Codex2 R4 原型斷言 `expected` 綁定補修
 
@@ -88,7 +88,7 @@ python3 -B -m py_compile tools/ux4-uat-prototype-windows/run_prototype.py tools/
 python3 -B -m unittest discover -s tools/ux4-uat-prototype-windows -p 'test_*.py' -v
 ```
 
-## 231 項逐 ID 原件索引（`prototype-all`，run `52080771201`）
+## 231 項逐 ID 原件索引（`prototype-all`，run `52098270134`）
 
 | ID | 狀態 | UC | 動作 | 節點 | 略過原因 |
 | --- | --- | --- | --- | --- | --- |
