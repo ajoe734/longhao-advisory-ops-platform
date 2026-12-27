@@ -237,3 +237,33 @@ M02 路由及事件需由共用 steward 套用接合包，新增契約角色結�
 | 共用產物 | 組裝 `python scripts/check_contract_generator_parity.py` 和 `python scripts/validate_contracts.py` exit 0，14 模組、335 operations、655 schemas、76 events、607 正例、614 負例，parity.log、contracts.log。原工作樹已有未追蹤的管理端絕對依賴連結，公開檢查拒絕該連結，未動它。e9dc8888 乾淨複本 `python scripts/check_public_repository.py` 2622 files，exit 0。 |
 
 本輪未重跑 analytics、service_cases、compliance、contracts、recovery 全目錄。Claude 前輪在組裝前後皆觀察到 analytics 的 test_g6_g9_historical_crm 失敗，未在本卡宣告修復。VM 未啟動產品、瀏覽器或 Docker Compose。依 candidate-lifecycle，當前 ci.yml 無 quick-checks 工作，交審後由同版 PR 執行完整檢查。
+
+## UX5-MEMBER-DEV-13 第五輪 · PR #668
+
+接續 Claude 對 #658 的 5ad4249200ac19b5034cfcd12791d3af84b2708a 退修，基準與測試定位保留於 .artifacts/ux5-member-dev-13-review-5ad42492/review.md。複驗紀錄與輸出在 .artifacts/ux5-member-dev-13-codex2/。本輪以 b922c77ee17be4fad2eca39dbaf1cd60c9a6e480 為 base。程式 a9c68a97f411311990bcbd716feaf2bd771b2a66，42 檔見 paths10。原查證基準 5be3f5a444ff74f5df0a9fc0d9a275f8443db629。沿用 complete-flow-verification.md 第三輪的一次性複本命令替換 base 與 code。git apply --index、git diff --cached --check、git write-tree 均 exit 0。接合包 SHA256 97dbe87e9f641c44945d210b1b2b7730f7967624cd22b35940ff237bcfcfc01c，23 檔，tree de5236c4108a5abedcc636f89a868c24ecfcde86。合成身分及本庫假供應商，未修改外部專案或其他工作樹。
+
+| 退修 | 舊版行為、修補與複驗入口 |
+|---|---|
+| N1、B | M02 原有 consumer 不接受 publication.withdrawn。接合包只經 EARLY_PROJECTIONS 一次處理，移除重複登錄。test_member_event_routes_have_one_receiver、test_round4_publication 同驗撤回後無投遞失敗、採納與追蹤受限。test_b_e01_withdrawn_research_is_refused_until_valid_research_replaces_it 原組裝三次失敗，本輪在客服全套通過。 |
+| N2 | test_same_report_four_sources_keep_public_response_and_store_unchanged 自建 service 的動作旗標與 host 不同。改從實際 host 取值，e078cd95 修正原版 service 名稱。保留原本回應及儲存比較。 |
+| C、O | 舊探針 test_zz_probe4.py 的 M2、M2b、M2c、M3、M4 為 404 或 409。service._closure_path 共用詳情與命令判斷，test_round5_restricted_closure_without_execution_access 涵蓋 Profile 更新、撤權重授、回報關閉再開、撤回與更正。行政結案留理由，不讀原成交。正常換來源以 _decision_binding 連回原快照，test_round4_publication[refresh] 核對會員採納及顧問實績。原發布失效僅顯示歷史。 |
+| H | 同一 as_of 在後續 Profile 變更及終止後原由 1/1 變 0/1。接合包 ModuleFacts._dedicated_member_metric 依 M01、M02 可證版本歷史回推，缺歷程列 gap。test_round4_profile_coverage 核對舊時點仍 1，現在為 0。服務日數、三段時間與越權件數仍待核定。 |
+| L | 原契約人員沒有結案表單。detail 限契約角色提供 remaining_reviews，MemberPortfolioScreen 的 CaseResponse 送出核定。test_round4_remaining_review 及 ux5-authorization-recovery.test.mjs 核對角色、If-Match、冪等鍵、送出內容與消除待辦。 |
+| I | 71996707 / 52119522990 及 8bc07e25 / 52120253838 均在採納後等待錯誤的無來源文案而逾時。pre9 以正式 HTTP 重現已採納、執行未知、未取得成交查閱授權，見 host1.log、host2.log。a9c68a97 改由 member.mjs 驗 access_denied、空成交與空報酬，逐項比對 UI。 |
+
+使用第三輪 run13 函式，另加 PYTHONPATH 的 tests/modules/member_portfolio。下列檢查均 exit 0。
+
+- 組裝 run13 -q --tb=short tools/ux5-member-browser/test_receipt.py tests/modules/service_cases，376 passed、無略過，services10.log。未設定 MEMBER_CAPTURE。
+- 原版及組裝 npm run typecheck --prefix apps/admin、node --test tests/modules/member_portfolio/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs tools/ux5-member-browser/test_member.mjs，兩側各 145 passed、0 skipped，raw-ts10.log、asm-ts10.log、raw-ui10.log、asm-ui10.log。
+- 乾淨原版 python scripts/check_public_repository.py 2632 files。組裝 python scripts/check_contract_generator_parity.py、python scripts/validate_contracts.py（335 operations、657 schemas、76 events、607 正例、614 負例）、python scripts/validate_docs.py（257 acceptance cases）、python scripts/validate_sql.py（14 files）。SQL 語法檢查與 PG 行為分列。
+- a9c68a97 的 Chrome run 52121969397、artifact 17982050088，screens10/receipt.json 對應上列 tree，四畫面及換戶拒絕、恢復共六張 1440×900。重跑與保留方式見 tools/ux5-member-browser/README.md。
+
+### 第五輪補驗來源到期邊界
+
+a9c68a97 的 raw-9.log、asm-9.log、assembled10.log 中斷，沒有完整結果。依收集順序定位第 203 案，在原樹執行 `run13 -q --tb=short "$F" -k a_new_source_restores`，舊斷言第 288 行預期空陣列卻取得已採納決策，1 failed，exit 1。O 的正常換來源修補也納入了到期後重新綁定的舊決策。
+
+程式 aa9f9030eaa77bee9e3c007e21b6585acf5acbe2，組裝 tree e125a64aaa1c864e16d2674a6e10f1d3254eedc4。MemberPortfolioService._decision_binding 從最新快照回查，後繼綁定時間達到前一份到期時間就停止。沿用原測試並再換一次新來源，確認兩次都不重現舊決策、實績仍為 404。組裝版另核對連續換來源仍可讀原交付、撤回及撤權後限制使用。未變更 API、事件或 migration。
+
+`run13 -q --tb=short "$F" -k 'a_new_source_restores or round4_publication'` 原樹 1 passed、3 skipped（需組裝），組裝 4 passed，兩者 exit 0，narrow11.log、asm-narrow11.log。整套使用 `run13 -v -rs --tb=short -p no:cacheprovider "$M"/test_ux5*.py qa/test_ux_v4_member_{portfolio,research}.py`，結果與最終同版 Chrome 收據以交接引用的 review10.md、raw-11.log、asm-11.log 為準。
+
+接合包由各共用檔 steward 接回。維持母卡 UX5-MEMBER 對 UX5-RESEARCH 的相依、operational_acceptance_sha 與 ux_v5_acceptance_report。合成測試不代表外部供應商、正式政策或營運驗收通過。
