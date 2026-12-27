@@ -34,7 +34,7 @@ from modules.compliance.service import (
 )
 from qa.test_ux_v4_compliance import (
     AUDITOR, MARKETING, PREFIX, REVIEWER, SUPERVISOR, TestAuthenticator as SyntheticIssuer,
-    asset, decision, draft, problem, read, target, use, write,
+    asset, decision, draft, policy_assessment, problem, read, target, use, write,
 )
 from tests.modules.compliance.material_fixtures import PERIOD
 from tests.modules.audit.verify_population_schema import binaries
@@ -284,7 +284,7 @@ def _issue(client):
     assert board["version"] == 1
     for document in ("business_plan_v25", "internal_control", "contract", "disclosure", "contract"):
         selector = dict(service_scope=SCOPE, document=document)
-        proposal = dict(**selector, change_summary="合成條文更新", applicability="新訂閱", system_impact="追蹤舊約",
+        proposal = dict(**selector, **policy_assessment(), change_summary="合成條文更新", applicability="新訂閱", system_impact="追蹤舊約",
                         filing_note="合成申報", document_asset_id=asset(client, document, REVIEWER)["asset_id"],
                         training_asset_id=asset(client, "合成訓練", REVIEWER)["asset_id"],
                         transition=dict(existing_contracts="合成過渡：舊約沿用原版。", in_flight_cases="合成過渡：依送件時版本。"),
@@ -455,7 +455,7 @@ def test_postgres_current_authority_and_isolation(cluster):
         assert counts(db) == (5,) * 4
 
         selector = {"service_scope": SCOPE, "document": "contract"}
-        proposal = dict(**selector, change_summary="合成條文", applicability="新訂閱", system_impact="保留舊約",
+        proposal = dict(**selector, **policy_assessment(), change_summary="合成條文", applicability="新訂閱", system_impact="保留舊約",
                         filing_note="合成送件", document_asset_id=asset(client, "文件")["asset_id"],
                         training_asset_id=asset(client, "訓練")["asset_id"],
                         filing_receipt_asset_id=asset(client, "合成送件回執")["asset_id"])

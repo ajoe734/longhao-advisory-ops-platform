@@ -383,6 +383,10 @@ test("S18.3 an approval waits for its prerequisites and names who owes them", as
     ...Object.fromEntries(["policy", "contract", "disclosure", "permission", "rule", "training"].flatMap(area => [
       [`${area}_affected`, area === "contract" ? "yes" : "no"], [`${area}_reference`, "UC-18"], [`${area}_detail`, "合成逐項判斷"]])) });
   await owner.until(() => /前置未完成.*必要訓練證據 · 責任 法遵審查員.*申報回執/.test(line(owner).textContent));
+  const [{ body }] = owner.posts("/policies/versions");
+  assert.deepEqual(body.change_source, { type: "product_decision", ref: "decision-synthetic" });
+  assert.equal(body.applies, true);
+  assert.deepEqual(body.impacts.map(item => item.area), ["policy", "contract", "disclosure", "permission", "rule", "training"]);
 
   const boss = await enter("compliance-supervisor");
   await boss.submit("提交制度覆核", { decision: "approve", reason: "合成核定", evidence: fresh("合成核定依據") });
@@ -656,6 +660,68 @@ test("S18.3 缺負責文件範圍時只讀，重取後只開放本人負責的�
   await owner.until(() => editors().length === 2);
   for (const editor of editors()) assert.match(editor.closest("details").textContent, /^服務契約/);
   assert.deepEqual(owner.writes, []);
+});
+
+test("S18.3 F2 空白來源和預設適用不得送出附件或提案", async t => {
+  const owner = await login(t, "contract-supervisor");
+  await owner.press("制度版本");
+  const label = "建立制度版本並送審";
+  const emptyImpacts = Object.fromEntries(["policy", "contract", "disclosure", "permission", "rule", "training"]
+    .flatMap(area => ["affected", "reference", "detail"].map(key => [`${area}_${key}`, ""])));
+  await owner.submit(label, { summary: "合成修訂", applicability: "合成適用", impact: "合成影響", filing_note: "合成送件",
+    document: fresh("合成契約"), source_type: "", source_ref: "", ...emptyImpacts });
+  await owner.until(() => owner.writes.length || owner.text().includes("請先指定變更來源與來源識別碼"));
+  assert.equal(owner.writes.length, 0);
+  assert.equal(owner.button(label).form.elements.summary.value, "合成修訂");
+  await owner.submit(label, { source_type: "regulation", source_ref: "synthetic-rule" });
+  await owner.seen("請逐項確認六類影響");
+  assert.equal(owner.writes.length, 0);
+  await owner.submit(label, { applies: "no", applicability: "   " });
+  await owner.seen("請填寫適用判斷與理由");
+  assert.equal(owner.writes.length, 0);
+  const reason = "合成通知僅涉未提供之服務";
+  await owner.submit(label, { applicability: reason });
+  await owner.seen("已送交法遵主管。");
+  const [{ body }] = owner.posts("/policies/versions");
+  assert.deepEqual(body.change_source, { type: "regulation", ref: "synthetic-rule" });
+  assert.equal(body.applies, false);
+  assert.equal(body.applicability, reason);
+  assert.equal(body.impacts, undefined);
+  const boss = await login(t, "compliance-supervisor");
+  await boss.press("制度版本");
+  await boss.submit("提交制度覆核", { decision: "approve", reason: "確認不適用", evidence: fresh("合成核定") });
+  await boss.seen("不適用（留存理由）");
+  assert.ok(boss.text().includes(reason));
+});
+
+test("S18.3 F2 缺六項退回後移除來源仍只能退修，保留兩版與原收據", async t => {
+  const owner = "contract-supervisor", supervisor = "compliance-supervisor";
+  const path = base + "/policies";
+  const selector = { service_scope: "dedicated_member_portfolio", document: "contract" };
+  const body = { ...selector, change_summary: "合成退修契約", applicability: "合成適用", system_impact: "合成評估",
+    filing_note: "合成送件", document_asset_id: await upload(owner, fresh("合成契約")),
+    training_asset_id: await upload(owner, fresh("合成訓練")), filing_receipt_asset_id: await upload(owner, fresh("合成回執")) };
+  for (const proposal of [{ ...body, change_source: { type: "product_decision", ref: "synthetic-18" }, applies: true }, body]) {
+    const board = await send(owner, path);
+    await send(owner, path + "/versions", proposal, board.version);
+    const boss = await login(t, supervisor);
+    await boss.press("制度版本");
+    const label = "提交制度覆核";
+    const form = (await boss.until(() => boss.button(label))).form;
+    const line = form.closest("details");
+    line.open = true;
+    assert.deepEqual([...form.elements.decision.options].map(option => option.value), ["return"]);
+    if (!proposal.change_source) assert.match(line.textContent, /缺少變更來源，請退回補正/);
+    for (const area of ["制度", "契約", "揭露", "權限", "規則", "訓練"]) assert.ok(line.textContent.includes(area + "影響尚未判斷"), area);
+    boss.hooks.lose = url => url.endsWith("/decisions");
+    await boss.submit(label, { decision: "return", reason: "請補來源與影響", evidence: fresh("合成退回") });
+    await boss.press("查詢原筆");
+    await boss.seen("原命令已確認提交");
+    assert.equal(boss.posts("/decisions").length, 1);
+    assert.equal(boss.posts("/decisions")[0].body.decision, "return");
+  }
+  const line = (await send(owner, path)).lines.find(item => item.document === selector.document && item.service_scope === selector.service_scope);
+  assert.deepEqual(line.versions.map(row => [row.state, row.effective_at]), [["returned", null], ["returned", null]]);
 });
 
 // Built HTML, CSS and JS with the same in-process HTTP application as the DOM suite.

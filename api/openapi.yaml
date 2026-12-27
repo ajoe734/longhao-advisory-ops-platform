@@ -40674,6 +40674,7 @@ components:
         code:
           type: string
           enum:
+          - change_source
           - transition
           - training_evidence
           - filing_receipt
