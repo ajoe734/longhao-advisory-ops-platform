@@ -2124,6 +2124,30 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.hub.history = [[pr]]
         return previous, current, pr
 
+    def _earlier_pr(self, pr, number=575):
+        return dict(pr, number=number, html_url=f"https://github.com/{self.hub.REPO}/pull/{number}",
+                    created_at="2026-12-26T14:00:00Z", closed_at="2026-12-27T00:59:59Z",
+                    merged_at="2026-12-27T00:59:59Z", merge_commit_sha="d" * 40,
+                    head=dict(pr["head"], sha=f"{number:040x}"))
+
+    def test_deleted_link_recovers_after_earlier_pr_on_reused_branch(self):
+        _, current, pr = self._closed_run_without_links()
+        self.hub.history = [[pr, self._earlier_pr(pr)]]
+        original = copy.deepcopy((self.hub.runs, self.hub.history))
+        binding = self.task()["candidate_review_handoff"]
+        self.hub.broken = "history"
+        self.assertEqual(self.shown(self.sync()), ("integrating", "running", "unknown", "unknown"))
+        self.hub.broken = None
+        accepted = self.sync()
+        self.assertEqual(self.shown(accepted), ("acceptance", "success", "not_run", "success"))
+        self.assertEqual(accepted["merge_sha"], pr["merge_commit_sha"])
+        self.assertEqual(accepted["candidate_review_handoff"], binding)
+        self.assertEqual((accepted["ci_run_url"], accepted["full_check_run_url"]), (current["html_url"],) * 2)
+        for _ in range(3):
+            self.assertEqual(self.sync(), accepted)
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
+        self.assertEqual((self.hub.runs, self.hub.history), original)
+
     def test_deleted_link_rechecks_the_exact_auto_merged_run(self):
         previous, current, _ = self._closed_run_without_links()
         self.hub.broken = "history"
