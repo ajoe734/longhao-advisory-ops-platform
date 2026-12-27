@@ -348,7 +348,97 @@ UX5-BONUS 已登記這項缺陷，但它相依本卡，而本卡的 CI 又需要
 | refund 與 ux5_subscription 的整年認列期望 | 未修，各使 1 案失敗。所需差異見[上文](#兩個跨模組期望值仍是整年認列)。由 UX5-SUBSCRIPTION 持有 |
 | M12 獎金拆分的捨入 | 未修，已使 `tests/modules/bonus` 失敗。反例與所需差異見[上文](#bonus-失敗m12-拆分超過獎金池)。由 UX5-BONUS 持有 |
 
-## 附錄：run.py 與 receipt.py 的確切差異
+## 2026-12-27 接手與複驗
+
+PR #589 的原分支 `claude/ux5-ledger` 與 PR 原頭均為 `5679d01be47430a2658ec6679391d8aebd8d4de6`。指定的 Codex2 工作樹從 `313f3a1fdd0eb69b8635773cbe96caff33ff767c` 正常合併原頭，合併點為 `7283ae40be764e723de407cb8b2e825d64dd5a38`。未變動產品認列、退款上限、核准、付款、政策或資料表。
+
+以下對應前表的步驟與例外。五檔修補在 `ac013606f18806a43dc8c6e4019fc5925900daca`，跨月及補件案例在 `10e606b9d37142bca432bc5aaace745e0b2d3ed1`，執行器獨立產生控制批次截止時間在 `2a8c21fa6592d9240ed74b69836073c14ea58b67`。驗證使用記憶體、合成身分與替身。測試輸出位於本機 `.artifacts/ux5-ledger-c2-1227/`，重跑命令見下。
+
+| 步驟與例外 | 重跑依據 | 已確認與限制 |
+| --- | --- | --- |
+| A-1 至 A-4、A-E01/E02 | S 的 a 系列、Q4 的 settlement_control_totals、D 的 differences | 應收、付款、銀行、費用、責任人、重匯、異人核准、退回與轉介。S15.1 收據另列 |
+| B-1 至 B-4、B-E01/E02 | S 的 b 系列，含 forty_days、same_batch_is_recalculated | G10 同截止時間由 0 筆／1 例外轉為 1 筆／0 例外，補件前批次保留，再查只得到同一新批次。年度未稅 34285.71，1 月 2911 加 2 月 9 日止 846，共 3757，預收餘額 30528.71，兩筆分錄。憑證僅核對已有發票 |
+| C-1 至 C-4、C-E01/E02 | Q 的 c 系列、D 的 payment、應付 DOM | 目的、驗收、版本、異人核准、改帳戶、未知查原指令、銀行明細與重播。未測真實付款 |
+| E-1 至 E-4、E-E01/E02 | Q 的 e 系列、D 的 cost 及 deposit | 缺用量先不分攤，分攤合計、成本唯一性、預算層次、資產與保證金核准證明。折舊政策待定 |
+| F-1 至 F-4、F-E01/E02 | S 的 f 系列、b_e02、Q 的 f 系列、D 的 close | 未決項目、關帳版本、拒收重送、未知查原批次與更正保留舊帳。會計端為替身 |
+
+### 月底與跨卡消費端
+
+- 原頭在 2026-12-27 至 2027-01-01 認列 469，沖回 500 時 M14 預覽回 409、`refund_allocation_exceeds_source`，100 回 200。見 probe、red。Q4 為 `qa/test_ux_v4_finance.py`，其 `earned_refund_window` 將認列測資設為四週。`tests/e2e/ux4_uat/windows/manual_scenarios.py` 僅套在 close_month，`tests/e2e/ux5_uat/run.py` 僅供退款與恢復的共用準備階段，獨立認列畫面仍按曆月。
+- `tests/modules/bonus/test_ux5_bonus_subflow_behavior.py` 以五天驗證 500 與超額一元 470 均回 409、退款集合不變、送出零次。六天足以沖回 500，政策比較使用 28 天，避免 15% 試算池分拆進位誤差。`tests/diagnostics/test_ux5_bonus_refund_chain.py` 已付與未付各驗 500、失敗 100、300 及 30/70 追調。bonus 共 11 過、12 預期失敗，退出 0。G2 原付款批次連結與獎金 G10 跨批結算仍為預期失敗，與帳務 B-E01 的 G10 分列。
+- 全庫查 earned、earned_reversal_amount、confirm_earned_refund、recognized_untaxed_total、34285.71、_month 及 close_month。`qa/test_ux_v5_foundation.py` 為 90，單日 93 仍足額。`tests/modules/analytics/test_ux5_analytics_subflow_behavior.py` 的 100 採完整指定期間，`tests/modules/finance_control/test_m14_uat.py` 的 300 為固定期間。`tests/e2e/ux5_uat/test_revenue.py` 的全年值用於拒絕錯誤證據。其他未認列退款、原始收款及模擬佣金金額不套此修正。
+- **跨卡，未納入分支**。下列三例在合併基線副本均失敗（cross-red，退出 1），獨立副本 `bd14a32c340f035994a87447e0a6e4aa8d273dc7` 三例均通過（cross-fixed，退出 0）。`tests/modules/refund/test_ux5_refund_subflow_behavior.py::test_a_e03_a_disputed_amount_delays_neither_the_end_nor_the_revenue_cutoff` 與 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py::test_uc04_d_n01_parallel_addon_renewal_and_targeted_termination_isolate_contracts_and_stop_revenue` 都把 40 天當整年，實得 3757。由 UX5-SUBSCRIPTION 協調 current/refund-40d.patch 與 current/subscription-40d.patch。`tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py::test_c_e03_refund_and_termination_only_add_an_adjustment` 預覽 500 得 409，需使用 earned_refund_window。
+- 獨立副本以 `.artifacts/ux5-handoff-1227-13/current/` 上述兩份補丁及 `.artifacts/ux5-ci-refund-1227-27/ledger.patch` 的 ownership_pool、receipt.py 兩個檔案重建。一次目錄建立失敗使四檔短暫套入指定工作樹，已反向移除並核對零差異，受影響檢查作廢，改以獨立 Git 副本重跑。下方舊附錄僅供歷史比對，不得再次整份套用。
+
+### 逐狀態證據
+
+D 以下用 `apps/admin/tests/expenditure.test.mjs` 的測試名稱，W 用 `tests/modules/payables/ux5-payable-workbench.test.mjs`。沒有同版瀏覽器截圖的狀態仍須 Chrome、Edge 在 1440×900 繁中環境複驗。
+
+| 畫面 | 狀態 | 此輪證據與尚缺部分 |
+| --- | --- | --- |
+| S15.1 | 待處理 | D three sources side by side 與 Q4 查三方及費用。正式收據工具仍拒絕新版原件 |
+| S15.1 | 無差異／載入失敗 | D an outage is not shown as zero，另核對 Differences 的 empty 與 error 分支 |
+| S15.1 | 結果未知 | S a_e01 與 D a lost answer 驗未結算及原鍵查回。佇列未提供獨立未知分類 |
+| S15.1 | 版本衝突 | D a competing decision 保留草稿並先比較 |
+| S15.2 | 可覆核 | D close 兩例，含原發票、終止日、過帳前分錄及獨立覆核 |
+| S15.2 | 政策待核定 | S an_unknown_policy、same_batch_is_recalculated。NewRun 告知未核定不入帳，未測實機 |
+| S15.2 | 關帳後更正 | S b_e02、Q4 original_receivable，PeriodClose 顯示原期與更正版本。缺同版畫面原件 |
+| S15.2 | 外部入帳未知 | S f_e02 只查原批次，另核對 PeriodClose 的 export_pending 提示。缺同版畫面原件 |
+| S15.3 | 待補憑證 | D a received voucher、W missing blocks、existing draft |
+| S15.3 | 超預算／帳戶變更 | Q budget_keeps、a_changed_account，W budget_cleared、account_verified |
+| S15.3 | 出款未知 | D an unknown result can only be looked up，Q unknown_payment、never_ran |
+| S15.3 | 已付款／重複憑證 | D the bank line is shown，Q a_lookalike_claim、paid_once |
+| 共用 | 無權限、恢復 | D without a finance role、during a restore，W 403、lost reply、role withdrawal |
+
+### 複驗命令與交付邊界
+
+Python 3.12、Node 22.23.5。各模組分行程，避免 conftest 或同名 test_receipt 相互覆蓋。下列離線執行器使用 PyYAML 的 C SafeLoader。初次混跑的載入錯誤及不含 Git 版本資訊的副本結果不採計。
+
+```bash
+export PYTHONPATH=apps/api/src:. LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+check_offline() {
+  python3 -B -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider --tb=short --show-capture=no -v "$@"
+}
+for m in finance_control finance payables ux5_ledger; do
+  check_offline tests/modules/"$m" --ignore-glob='*postgres*' --ignore-glob='*test_payables_migration.py' --ignore-glob='*test_persistent_composition.py'
+done
+check_offline tests/modules/bonus tests/diagnostics/test_ux5_bonus_refund_chain.py
+check_offline tests/modules/refund
+check_offline qa/test_ux_v4_finance.py qa/test_ux_v5_ledger.py tests/e2e/ux4_uat/windows/test_manual_scenarios.py
+check_offline tests/e2e/ux4_uat --ignore=tests/e2e/ux4_uat/windows/test_manual_scenarios.py
+check_offline tests/e2e/ux5_uat --ignore=tests/e2e/ux5_uat/test_reconciliation.py --ignore=tests/e2e/ux5_uat/test_revenue.py
+check_offline tests/e2e/ux5_uat/test_reconciliation.py::test_read_boundary
+check_offline tests/e2e/ux5_uat/test_revenue.py -x
+node --test apps/admin/tests/expenditure.test.mjs tests/modules/payables/ux5-payable-workbench.test.mjs
+```
+
+- modules、g10 均退出 0。finance_control 53 過、finance 48 過、payables 54 過、ux5_ledger 43 過（含 40 天及 G10）。refund 18 過、21 預期失敗、上述 40 天 1 敗，退出 1。退款 G10 保留款收入與獎金 G10 均為跨卡預期失敗，不能列為通過。
+- qa、ux4 均退出 0。Q4 原 6、Q 23、manual 14、其餘 UX4 28 過。追加月末、閏日、中斷還原與超額預覽後，`cf881dbee007630a9a7da7581a4ce88d121aa85a` 的 Q4 共 11 過，另以交接 test_source.py 驗兩例，limits 退出 0。實測認列 2630，2631 回 409、送出 0，500 結果未知、送出 1。原版 before-run 及 old-uat 均在預覽 500 回 409，兩代工具分開驗證。
+- on-branch 的 test_refund_chain、test_unknown_refund_and_isolation、恢復 test_read_boundary、test_ledger_and_http_boundary 通過，S15.1 test_read_boundary 回報 wrong reconciliation original, version or settlement line。revenue-current 的 test_mounted_app_and_receipt 回報 wrong revenue journal lines。兩組退出 1。**待協調 tests/e2e/ux5_uat/receipt.py** 的 reconciliation_original、revenue_originals、revenue_detail、畫面還原與控制批次綁定。在隔離副本接上該檔的驗證邏輯，獨立副本 `81439c56e6a5c890365a50cdd1116c2aec32a9a1` 跑 `check_offline tests/e2e/ux5_uat/test_{reconciliation,revenue}.py` 206 過，control 退出 0。僅作合併前相容性證據。
+- dom 40 過，TypeScript 兩個專案與 Vite build 均退出 0，主 JS 超過 500 kB 警示。contracts 中的 `python3 scripts/validate_contracts.py`、`validate_sql.py`、`validate_docs.py`、`check_contract_generator_parity.py`、`python3 -m longhao_platform.main --check` 均退出 0。358 操作、695 schema、82 事件、14 模組載入。SQL 14 檔 2819 敘述只驗語法，未跑 PostgreSQL、RLS 或正式遷移。
+- 原 run 52069546315 的 contracts-and-documentation 第 11 步、ux5-uat、Chrome refund、Edge refund、Chrome diagnostics 都須以新 SHA 判定。舊收據 5 BLOCKED、執行 0。VM 不啟動瀏覽器或伺服器。未完成原生同版收證、獨審與合併，保留 operational_acceptance_sha 與 ux_v5_acceptance_report 待合併版重驗。核決額、認列、分攤、獎金、付款日程及會計科目均待核定。
+
+### 分支複核與待協調範圍
+
+本輪基準為 `313f3a1fdd0eb69b8635773cbe96caff33ff767c`，已推送的測試版本為 `codex2/ux5-ledger` 的 `cf881dbee007630a9a7da7581a4ce88d121aa85a`。查核時 origin/dev 為 `b6992408679d51a9e47a35047500277d441da1b7`，新增兩筆沒有更動上述四檔。PR #589 仍指向舊分支，不能採用其 CI 作為本版證據。
+
+- `git diff --name-only 7283ae40..cf881dbe` 僅有 Q4、UX4 manual_scenarios、UX5 run、兩份獎金測試和 S。接手後未再修改 API、事件、RBAC 或遷移。
+- 交接補丁位於本機 `.artifacts/ux5-ledger-c2-1227/four-consumers.patch`，SHA-256 為 `22781ce02288963e362905b4048864e254667dc1322c73b7fcec2fdd47444ada`。從同目錄 isolated 的 ac013606 到 81439c56 取 receipt.py 及三份跨模組測試。排除已落地的 run.py。工作樹執行 `git apply --check ../../../ux5-ledger-c2-1227/four-consumers.patch` 退出 0，僅檢查相容性。四檔仍待 Supervisor 協調。
+- `operational_acceptance_sha` 尚缺同版合併與執行證據。`ux_v5_acceptance_report` 尚缺同版 1440×900 繁中瀏覽器收據及跨模組驗收。離線測試與隔離副本都不能取代。
+
+### 離線 UAT 中斷後複驗
+
+上輪 offline 收集 1120 例，在 98% 中斷，留下 1098 過、4 敗和 18 例未得結果。沒有最終退出碼。以下在 cf881dbe 重跑 4 個失敗及 18 個未完成案例。使用上方 check_offline 函式，無瀏覽器、無監聽服務。
+
+```bash
+check_offline tests/e2e/ux5_uat/test_catalog.py::test_catalog_dispatch_and_cli tests/e2e/ux5_uat/test_service.py::test_reject_flow_write tests/e2e/ux5_uat/test_runner.py::test_all_selected_share_member_fixture
+check_offline tests/e2e/ux5_uat/test_service.py::{test_interrupted_flow_is_a_failure,test_service_dispatch_and_cli,test_mounted_service_app}
+```
+
+- resume 退出 1，目錄 3 例與服務寫入 13 例通過。共用測資 1 敗，經 `reconciliation_evidence` 到 `receipt.py:1868 reconciliation_original` 拒絕原件，與 S15.1 單案同一錯誤。隔離版 81439c56 的 combined 單案 1 過，僅供定位。
+- service-tail 退出 0，服務中斷、命令列分派與掛載共 5 過。兩組各有 2 項相依套件棄用警告。以上結果分開計算，未取得完整套件通過證據。
+
+## 歷史附錄：舊版 run.py 與 receipt.py 差異
 
 ```diff
 diff --git a/tests/e2e/ux5_uat/receipt.py b/tests/e2e/ux5_uat/receipt.py
