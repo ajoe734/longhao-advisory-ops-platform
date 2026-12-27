@@ -125,13 +125,21 @@ class M10EventConsumer:
         if existing:
             if existing.payload_sha256 != envelope["payload_sha256"]:
                 raise ConflictError("event_id was replayed with a different payload", code="inbox_payload_mismatch")
+            if (existing.event_type, existing.aggregate_id, existing.sequence_no) != (
+                    envelope["event_type"], envelope["aggregate_id"], envelope["sequence_no"]):
+                raise ConflictError("event stream changed", code="inbox_envelope_mismatch")
             if existing.status != "retry":
                 return "duplicate", existing.result_code
         tenant_id = envelope["tenant_id"]
+        if any(row.tenant_id == tenant_id and row.consumer == "M10" and row.event_id == envelope["event_id"]
+               and row.producer != envelope["producer"] for row in state.inbox.values()):
+            raise ConflictError("event producer changed", code="inbox_envelope_mismatch")
         last_sequence = max(
             (
                 receipt.sequence_no for receipt in state.inbox.values()
                 if receipt.tenant_id == tenant_id
+                and receipt.consumer == "M10" and receipt.event_type in _CONTRACTS
+                and _CONTRACTS[receipt.event_type][1] == envelope["aggregate_type"]
                 and receipt.producer == envelope["producer"]
                 and receipt.aggregate_id == envelope["aggregate_id"]
                 and receipt.status == "applied"

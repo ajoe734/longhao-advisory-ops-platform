@@ -289,6 +289,20 @@ def test_outbox_publisher_resolves_unknown_result_via_lookup(repository, service
     assert result.dead_lettered == 0
 
 
+def _confirmed_transaction(service, actors, claim_id):
+    from types import SimpleNamespace
+
+    row = service.repository.snapshot().conversions[actors.tenant_id, claim_id]
+    confirmed = (actors.tenant_id, row.application_id, row.contract_service_id, row.finance_transaction_ref)
+    at = _now()
+
+    def transaction_at(tenant, conversion, code, now):
+        actual = (tenant, conversion.application_id, conversion.contract_service_id, conversion.finance_transaction_ref)
+        return (at, at) if actual == confirmed and code == "advisory-basic" and at <= now else None
+
+    service.source_inputs = SimpleNamespace(transaction_at=transaction_at)
+
+
 def test_refund_confirmed_reverses_an_approved_conversion(consumer, service, actors, evidence):
     opp = service.create_opportunity(
         actors.sales(), {
@@ -313,6 +327,7 @@ def test_refund_confirmed_reverses_an_approved_conversion(consumer, service, act
             "claimed_salesperson_id": actors.sales_id, "reason_code": "x",
         }, expected_version=2, idempotency_key="refund-claim-00000001",
     )
+    _confirmed_transaction(service, actors, claim.data["id"])
     decision = service.decide_conversion(
         actors.supervisor(), claim.data["id"], {
             "decision": "approve", "reason_code": "x", "approved_salesperson_id": actors.sales_id,
@@ -450,6 +465,7 @@ def test_converted_opportunity_completes_its_follow_up_item(service, actors, evi
         "sales_activity_ids": [activity["id"]], "conversion_type": "new_subscription",
         "claimed_salesperson_id": actors.sales_id, "reason_code": "closed",
     }, expected_version=version, idempotency_key=f"conv-item-claim-{uuid4()}").data
+    _confirmed_transaction(service, actors, claim["id"])
     service.decide_conversion(actors.supervisor(), claim["id"], {
         "decision": "approve", "reason_code": "evidence_sufficient", "approved_salesperson_id": actors.sales_id,
         "qualifying_activity_ids": [activity["id"]], "causality_evidence_asset_id": causality,

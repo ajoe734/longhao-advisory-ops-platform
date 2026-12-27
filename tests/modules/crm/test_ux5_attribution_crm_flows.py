@@ -1,9 +1,15 @@
 from datetime import datetime, timedelta, timezone
-from longhao_platform.synthetic_seed import iso
+from uuid import uuid4
+
+from longhao_platform import synthetic_seed
+from longhao_platform.synthetic_seed import iso, onboard_customer, seed_business_configuration, seed_configuration
 from qa.test_ux_v4_finance import approve_and_send, confirmed_callback, refund_body, send_callback
 from tests.modules.ownership_pool.test_ux5_attribution_subflow_behavior import (
     WINDOWS, CHECKER, S01, SUPERVISOR, clock, claimed, desk, rule, rule_step, source_deal,
 )
+
+ANNUAL = ("member-a", "合成客戶甲", "+886900000101")
+
 
 def now():
     return datetime.now(timezone.utc)
@@ -49,3 +55,62 @@ def test_g19_a_returned_draft_does_not_delay_the_corrected_one(desk, clock):
         "action": "draft", "number": 3, "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": 1, **WINDOWS},
         "effective_from": iso(clock.now + timedelta(days=1))}, returned.etag)
     assert response.status_code == 200, code(response)
+
+
+def lapsed(desk):
+    """公司名單中的客戶，唯一的月費已於十天前結束"""
+    desk.policy()
+    customer = desk.customer()
+    desk.contract_event(customer, now() - timedelta(days=40), now() - timedelta(days=10))
+    return customer
+
+
+def followed(desk, monkeypatch):
+    """業務甲已面談並成交，尚未提出歸因"""
+    configuration, business = seed_configuration(desk), seed_business_configuration(desk)
+    monkeypatch.setattr(synthetic_seed, "_claim_conversion", lambda *args: {})
+    deal = onboard_customer(desk, configuration, *ANNUAL, salesperson="sales")
+    return deal, business, f"/crm/opportunities/{deal['opportunity_id']}"
+
+
+def claim(desk, actor, deal, path):
+    return desk.send(actor, path + "/conversion-claims", desk.claim_body(actor, deal, deal["sales_activity_id"]),
+                     desk.call("sales", "GET", path).etag)
+
+
+def decide(desk, response, body):
+    return desk.send(SUPERVISOR, f"/crm/conversions/{response.json()['id']}/decision", body, response.headers["ETag"])
+
+
+def test_g10_nobody_is_credited_with_a_colleagues_evidence(desk, monkeypatch):
+    deal, _business, path = followed(desk, monkeypatch)
+    response = decide(desk, claim(desk, "sales-2", deal, path), desk.ruling("approve", "sales-2"))
+    assert code(response) == (422, "evidence_insufficient")
+
+
+def test_g11_a_conversion_needs_a_real_transaction(desk, monkeypatch):
+    deal, _business, path = followed(desk, monkeypatch)
+    invented = {**deal, "application_id": str(uuid4()), "contract_service_id": str(uuid4()), "payment_id": str(uuid4())}
+    response = decide(desk, claim(desk, "sales", invented, path), desk.ruling("approve", "sales"))
+    assert code(response) == (409, "conversion_not_effective")
+
+
+def test_g26a_the_opportunity_keeps_its_pool_claim(desk):
+    customer = lapsed(desk)
+    entry, path, etag = desk.available(customer)
+    desk.call("sales", "POST", path, desk.pool_claim("sales"), etag=etag)
+    response = desk.send("sales", "/crm/opportunities", {
+        "customer_id": customer, "type": "reactivation", "service_code": "RESEARCH_ACCESS", "reason_code": "pool_redevelopment",
+        "owner_id": desk.actor("sales"), "due_at": iso(now()), "source_pool_entry_id": entry["id"]})
+    assert response.status_code == 201, code(response)
+    assert response.json()["source_pool_entry_id"] == entry["id"]
+
+
+def test_g26b_someone_who_lost_the_claim_cannot_open_a_second_sales_case(desk):
+    customer = lapsed(desk)
+    _entry, path, etag = desk.available(customer)
+    desk.call("sales", "POST", path, desk.pool_claim("sales"), etag=etag)
+    opened = [desk.send(actor, "/crm/opportunities", {
+        "customer_id": customer, "type": "reactivation", "service_code": "RESEARCH_ACCESS", "reason_code": "pool_redevelopment",
+        "owner_id": desk.actor(actor), "due_at": iso(now())}).status_code for actor in ("sales", "sales-2")]
+    assert opened == [201, 409]

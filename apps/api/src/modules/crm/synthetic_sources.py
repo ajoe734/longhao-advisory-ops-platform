@@ -205,7 +205,13 @@ class SyntheticSourceInputs:
     def assignees(self, tenant_id, at):
         if tenant_id != self.world.tenant_id:
             return ()
-        return tuple(str(PERSONAS_BY_KEY[key].id) for key in ("sales", "sales-2"))
+        return tuple(str(PERSONAS_BY_KEY[key].id) for key in ("sales", "sales-2")
+                     if not self.departed(tenant_id, str(PERSONAS_BY_KEY[key].id), at))
+
+    def departed(self, tenant_id, actor_id, at):
+        return bool(self._read("M11", lambda state: any(
+            row.tenant_id == tenant_id and row.employee_id == actor_id and row.effective_at <= at
+            for row in state.departures.values())))
 
     def current_service_active(self, tenant_id, signal, at):
         if tenant_id != self.world.tenant_id:
@@ -292,7 +298,7 @@ class SyntheticSourceInputs:
                     status = payment.status
                     if status == "paid" and invoice.paid_amount < invoice.total_amount:
                         status = "partial"
-                    rows.append((payment.created_at, payment.id, status))
+                    rows.append((payment.created_at, payment.id, status, invoice.id))
             return sorted(rows)
 
         rows = self._read("M14", payments) or []
@@ -303,7 +309,13 @@ class SyntheticSourceInputs:
         mode = "automatic" if automatic else "manual"
         if open_rows:
             return RenewalFacts(entitlement.valid_until, mode, "unknown", open_rows[-1][1], successor, stopping)
-        for period_id in extensions:
+        # A paid sibling invoice does not clear another invoice's balance.
+        partial = {invoice for _, _, status, invoice in rows if status == "partial"}
+        if partial:
+            outstanding = [row for row in rows if row[3] in partial and row[2] in {"partial", "failed"}]
+            failed = [row for row in outstanding if row[2] == "failed"]
+            return RenewalFacts(entitlement.valid_until, mode, "failed", (failed or outstanding)[-1][1], successor, stopping)
+        for period_id in sorted(extensions, key=lambda key: (key in activated, key)):
             receipt = self.world.service("M02", "service").payments.period_ref(tenant_id, period_id)
             if receipt:
                 return RenewalFacts(entitlement.valid_until, mode, "settled", receipt, contract_id, stopping,
@@ -442,6 +454,39 @@ class SyntheticSourceInputs:
 
         progress["accepted"], progress["active"] = self._read("M02", read) or (False, False)
         return progress
+
+    def current_claim(self, tenant_id, customer_id, at):
+        def read(state):
+            return next(((row.owner_actor_id, row.id, row.source_pool_entry_id)
+                         for (tenant, _), row in state.assignments.items()
+                         if tenant == tenant_id and row.customer_id == customer_id and row.source_pool_entry_id
+                         and row.valid_from <= at and (row.valid_until is None or row.valid_until > at)), None)
+        return self._read("M11", read)
+
+    def transaction_at(self, tenant_id, conversion, service_code, at):
+        payment = self._read("M14", lambda state: state.payments.get((tenant_id, conversion.finance_transaction_ref)))
+        if not (payment and payment.status == "paid" and payment.customer_id == conversion.customer_id
+                and payment.application_id == conversion.application_id and payment.paid_at and payment.paid_at <= at):
+            return None
+
+        def read(state):
+            service = state.contract_services.get((tenant_id, conversion.contract_service_id))
+            if not service or service.service_code != service_code:
+                return None
+            contract = state.contracts.get((tenant_id, service.contract_id))
+            if not (contract and contract.customer_id == conversion.customer_id and contract.company_acceptance_id
+                    and contract.application_id == conversion.application_id and contract.status == "effective"
+                    and contract.effective_at and contract.effective_at <= at):
+                return None
+            if any(t == tenant_id and row.contract_service_id == service.id and row.customer_id == contract.customer_id
+                   and row.status == "active" and row.payment_condition_ref == payment.id and row.valid_from <= at < row.valid_until
+                   for (t, _), row in state.entitlements.items()):
+                # Provider business time can predate the creation of the payment intent.
+                # Independently bound the activity and the server-side evidence receipt.
+                return min(contract.effective_at, payment.paid_at), payment.created_at
+            return None
+
+        return self._read("M02", read)
 
     def conversion_matches(self, tenant_id, assignment, conversion, at):
         return all(self.conversion_progress(tenant_id, assignment, conversion, at).values())
