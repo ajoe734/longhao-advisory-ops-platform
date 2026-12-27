@@ -822,6 +822,8 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
     )
     if not isinstance(data, dict):
         raise GitHubBusError(f"GitHub did not return PR #{number} metadata")
+    if data.get("url") and data["url"] != f"https://github.com/{repo}/pull/{number}":
+        raise GitHubBusError(f"GitHub returned a different PR for #{number}")
     checks = data.get("statusCheckRollup") or []
     if str(data.get("state") or "").upper() == "OPEN" and isinstance(checks, list) and any(
         isinstance(check, dict) and action_run_id(check) is not None for check in checks
@@ -895,42 +897,95 @@ def _workflow_run_order_key(run: dict[str, Any]) -> tuple[datetime, int, int]:
     return (effective_at, attempt, raw_id)
 
 
-def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list[dict[str, Any]]]:
-    """Discard an older run only with matching head and workflow context."""
-    checks = observation.get("statusCheckRollup") or []
-    if observation.get("workflowRunLookupFailed"):
-        raise ValueError("Workflow run provenance unavailable")
-    if "workflowRuns" not in observation:
-        return checks, []
-    rows = observation["workflowRuns"]
+def _runs_by_id(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
     if not isinstance(rows, list):
         raise ValueError("Invalid workflow run provenance")
-    observed_ids = {action_run_id(check) for check in checks if isinstance(check, dict)} - {None}
     by_id: dict[int, dict[str, Any]] = {}
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+        if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0:
             raise ValueError("Invalid workflow run identity")
         if row["id"] in by_id and row != by_id[row["id"]]:
             raise ValueError("Conflicting workflow run snapshots")
         by_id[row["id"]] = row
+    return by_id
+
+
+def _pr_identity(observation: dict[str, Any]) -> tuple[str, int]:
+    match = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9]\d*)", str(observation.get("url")))
+    if not match:
+        raise ValueError("Missing pull-request identity")
+    return match[1], int(match[2])
+
+
+def _run_pr_number(run: dict[str, Any]) -> int:
+    prs = run.get("pull_requests")
+    if not isinstance(prs, list) or len(prs) != 1 or not isinstance(prs[0], dict):
+        raise ValueError("Ambiguous pull-request context")
+    number = prs[0].get("number")
+    if type(number) is not int or number <= 0:
+        raise ValueError("Invalid pull-request number")
+    return number
+
+
+def _successful_pr_jobs(repo: str, observation: dict[str, Any], run: dict[str, Any]) -> set[str]:
+    """Match every successful rollup row to a job of this run's latest attempt."""
+    url = f"https://github.com/{repo}/actions/runs/{run['id']}"
+    if (run.get("event") != "pull_request" or run.get("html_url") != url
+            or run.get("status") != "completed" or run.get("conclusion") != "success"):
+        raise ValueError("Unverified PR run")
+    jobs = workflow_run_jobs(repo, run, observation)
+    expected = {}
+    for job in jobs:
+        name = job.get("name")
+        link = job.get("html_url")
+        if (not isinstance(name, str) or not name.strip() or name in expected
+                or job.get("status") != "completed" or job.get("conclusion") != "success"
+                or job.get("head_sha") != observation["headRefOid"]
+                or job.get("run_id", run["id"]) != run["id"]
+                or ("run_attempt" in job and job["run_attempt"] != run.get("run_attempt", 1))
+                or not re.fullmatch(rf"{re.escape(url)}/job/[1-9]\d*", str(link))):
+            raise ValueError("Unverified PR job")
+        expected[name] = link
+    checks = [c for c in observation["statusCheckRollup"] if isinstance(c, dict) and action_run_id(c) == run["id"]]
+    if (not expected or len(checks) != len(expected) or len(set(expected.values())) != len(expected)
+            or any(c.get("status") != "COMPLETED" or c.get("conclusion") != "SUCCESS" for c in checks)
+            or {c.get("name"): c.get("detailsUrl") for c in checks} != expected):
+        raise ValueError("Rollup does not match successful PR jobs")
+    return set(expected)
+
+
+def latest_workflow_checks(
+    observation: dict[str, Any], *, full: dict[str, Any] | None = None
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Keep the latest run per context, excluding only proven duplicate PR successes."""
+    checks = observation.get("statusCheckRollup") or []
+    if observation.get("workflowRunLookupFailed") or not isinstance(checks, list):
+        raise ValueError("Workflow run provenance unavailable")
+    observed_ids = {action_run_id(check) for check in checks if isinstance(check, dict)} - {None}
+    if "workflowRuns" not in observation and not observed_ids:
+        return checks, []
+    by_id = _runs_by_id(observation.get("workflowRuns", []))
+    foreign = set()
     contexts: dict[int, tuple[Any, ...]] = {}
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
     for run_id in observed_ids:
         run = by_id.get(run_id)
         if not run or run.get("head_sha") != observation.get("headRefOid"):
             raise ValueError("Missing or foreign-head workflow run")
-        if observation.get("headRefName") and run.get("head_branch") != observation["headRefName"]:
-            raise ValueError("Foreign-branch workflow run")
+        if run.get("head_branch") != observation.get("headRefName"):
+            foreign.add(run_id)
         created = _parse_iso(run.get("created_at"))
         prs = run.get("pull_requests")
-        if not created or not run.get("workflow_id") or not run.get("event") or not run.get("head_branch") or not isinstance(prs, list):
+        if (not created or not run.get("workflow_id") or not run.get("event") or not isinstance(prs, list)
+                or not isinstance(run.get("head_branch"), str) or not run["head_branch"].strip()):
             raise ValueError("Incomplete workflow context")
         if any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
             raise ValueError("Incomplete pull-request context")
         context = (run["workflow_id"], run["event"], run["head_branch"], tuple(sorted(pr["number"] for pr in prs)))
         contexts[run_id] = context
         previous = latest.get(context)
-        if previous is None or _workflow_run_order_key(run) > _workflow_run_order_key(previous):
+        order = _workflow_run_order_key(run)
+        if previous is None or order > _workflow_run_order_key(previous):
             latest[context] = run
     # A rerun may have been created before any of its CheckRuns appear.
     # Include equivalent newer runs from the head-specific API response too.
@@ -947,12 +1002,31 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
         previous = latest.get(context)
         if previous is not None and _workflow_run_order_key(run) > _workflow_run_order_key(previous):
             latest[context] = run
+    if foreign:
+        # The rollup is commit-wide. Only this PR's own independent full pass
+        # permits us to remove matching successes from another PR on that SHA.
+        repo, number = _pr_identity(observation)
+        if full is None:
+            _, full, _ = candidate_check_evidence(repo, observation, load_ci_check_policy())
+        own_id = full.get("run_id")
+        if (full["status"] != "success" or own_id not in observed_ids or own_id in foreign
+                or latest[contexts[own_id]]["id"] != own_id or _run_pr_number(by_id[own_id]) != number):
+            raise ValueError("Missing current PR full check")
+        own = by_id[own_id]
+        names = _successful_pr_jobs(repo, observation, own)
+        for run_id in foreign:
+            run = by_id[run_id]
+            if (latest[contexts[run_id]]["id"] != run_id or _run_pr_number(run) == number
+                    or run["workflow_id"] != own["workflow_id"] or run.get("path") != own.get("path")
+                    or _successful_pr_jobs(repo, observation, run) != names):
+                raise ValueError("Unverified cross-branch workflow run")
+    runs = [run for run in latest.values() if run["id"] not in foreign]
+    retained_ids = {run["id"] for run in runs}
     retained = [
         check for check in checks
-        if not isinstance(check, dict) or action_run_id(check) is None
-        or latest[contexts[action_run_id(check)]]["id"] == action_run_id(check)
+        if not isinstance(check, dict) or action_run_id(check) is None or action_run_id(check) in retained_ids
     ]
-    return retained, list(latest.values())
+    return retained, runs
 
 
 def latest_check_runs(checks: list[Any], *, separate_runs: bool = False) -> list[dict[str, Any]]:
@@ -993,12 +1067,22 @@ def candidate_ci_status(observation: dict[str, Any]) -> tuple[str, str]:
     checks = observation.get("statusCheckRollup") or []
     if not isinstance(checks, list) or not checks:
         return "queued", ""
+    return _rollup_status(observation)
+
+
+def _rollup_status(
+    observation: dict[str, Any], *, full: dict[str, Any] | None = None, own_runs: set[int] | None = None
+) -> tuple[str, str]:
+    """Resolve provenance before removing the runs already judged by the CI policy."""
+    try:
+        checks, workflow_runs = latest_workflow_checks(observation, full=full)
+    except (GitHubBusError, ValueError, TypeError):
+        return "running", ""
+    if own_runs:
+        checks = [check for check in checks if not isinstance(check, dict) or action_run_id(check) not in own_runs]
+        workflow_runs = [run for run in workflow_runs if run["id"] not in own_runs]
     details_url = ""
     pending = False
-    try:
-        checks, workflow_runs = latest_workflow_checks(observation)
-    except (ValueError, TypeError):
-        return "running", ""
     for check in latest_check_runs(checks, separate_runs=bool(workflow_runs)):
         conclusion = str(check.get("conclusion") or "").upper()
         status = str(check.get("status") or "").upper()
@@ -1120,17 +1204,15 @@ def candidate_check_evidence(
     try:
         rows = observation["workflowRuns"] if "workflowRuns" in observation else workflow_runs_for_head(repo, head)
         by_id: dict[int, dict[str, Any]] = {}
-        for run in rows:
+        for run in _runs_by_id(rows).values():
             if str(run.get("path") or "").split("@")[0] != policy["workflow"]:
                 continue
-            if isinstance(run.get("id"), bool) or not isinstance(run.get("id"), int):
-                raise ValueError("Invalid workflow run identity")
-            if run["id"] in by_id and by_id[run["id"]] != run:
-                raise ValueError("Conflicting workflow run snapshots")
             if run.get("head_sha") != head or run.get("head_branch") != observation.get("headRefName"):
                 continue
-            if _parse_iso(run.get("created_at")) is None or not run.get("event"):
+            if not run.get("head_branch") or not run.get("event"):
                 raise ValueError("Incomplete workflow run")
+            if run["event"] == "pull_request" and _pr_identity(observation) != (repo, _run_pr_number(run)):
+                raise ValueError("Workflow run belongs to another PR")
             by_id[run["id"]] = run
         runs = sorted(by_id.values(), key=_workflow_run_order_key, reverse=True)
         quick: dict[str, Any] = {"status": "not_run", "url": "", "detail": ""}
@@ -1200,14 +1282,7 @@ def candidate_check_status(repo: str, observation: dict[str, Any]) -> dict[str, 
         return outcome({"success": "success", "running": "running", "unknown": "running"}.get(full["status"], "queued"), full)
     if full["status"] == "unknown":
         return outcome("running", full)
-    # Other workflows on this head keep their existing rule.
-    others = {**observation, "statusCheckRollup": [
-        check for check in observation.get("statusCheckRollup") or []
-        if not isinstance(check, dict) or action_run_id(check) not in own_runs
-    ]}
-    if "workflowRuns" in observation:
-        others["workflowRuns"] = [run for run in observation["workflowRuns"] if run.get("id") not in own_runs]
-    other_status, other_url = candidate_ci_status(others) if others["statusCheckRollup"] else ("success", "")
+    other_status, other_url = _rollup_status(observation, full=full, own_runs=own_runs)
     other = {"url": other_url, "detail": "another workflow on this head"}
     if other_status == "failure":
         return outcome("failure", other)
