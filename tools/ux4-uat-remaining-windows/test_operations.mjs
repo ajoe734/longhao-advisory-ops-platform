@@ -164,14 +164,29 @@ test("UC-21.entry listens before opening the original work item and never reload
   const locator = {
     count: async () => 1, waitFor: async () => {}, selectOption: async () => {},
     innerText: async () => "確認訊號交付結果", getByRole: () => locator,
+    filter: () => ({ count: async () => 0 }),
     click: async () => { assert.ok(subscribed, "missed navigation"); throw new Error("observed click"); },
   };
   const ctx = {
-    item: { id: "UC-21.entry" }, records: { recovery: { unknown: ["known"] } },
-    check() {}, visit() {}, interact() {}, before() {},
+    item: { id: "UC-21.entry", assertions: [], original_ids: {}, roles_used: [], ui_interactions: [], http_responses: [] },
+    records: { recovery: { unknown: ["known"] } },
+    check(name, ok, expected, actual, kind = "dom") {
+      ctx.item.assertions.push({ check: name, kind, passed: Boolean(ok), expected, actual });
+      assert.ok(ok, `${name}: expected=${expected} actual=${actual}`);
+    },
+    visit() {}, interact() {}, before() {},
     page: {
       locator: () => locator, getByRole: () => locator, waitForFunction: async () => {},
-      waitForResponse: async () => { subscribed = true; },
+      waitForResponse: async pred => {
+        const workRes = {
+          request: () => ({ method: () => "GET", headers: () => ({ authorization: "Bearer synthetic-delivery-operator" }) }),
+          url: () => "http://127.0.0.1:8000/api/v1/work-items",
+          status: () => 200,
+          json: async () => ({ items: [{ work_item_id: "delivery:known", workspace: "發布與交付" }] }),
+        };
+        if (pred(workRes)) return workRes;
+        subscribed = true;
+      },
       reload: async () => assert.fail("unexpected reload"),
     },
   };
@@ -2093,22 +2108,35 @@ test("dispatchItem for F03 checks current comparison table rows rather than hist
 });
 
 test("dispatchItem for flow-model verifies contract state value and decision event detail", async () => {
+  const stdContractId = "11111111-1111-4111-8111-111111111111";
   const contractId = "ed7242ed-face-467f-850b-979ea94c1213";
   const decisionId = "bcb5eb70-fd67-42d3-957e-aab81e6e327e";
   const eventId = "3ac6bdcb-08cc-4e3e-9099-940e6ff49be0";
-  const mkCtx = ({ contractLabel, decisionEventId }) => {
+  const delivId = "22222222-2222-4222-8222-222222222222";
+  const pubId = "33333333-3333-4333-8333-333333333333";
+  const rcptId = "44444444-4444-4444-8444-444444444444";
+  const rcptEvId = "55555555-5555-4555-8555-555555555555";
+  const mkCtx = ({
+    contractLabel = "已生效",
+    decisionEventId = eventId,
+    delivState = "delivered",
+    delivItems = null,
+    receipts = [{ id: rcptId, event_id: rcptEvId, applied: true }],
+    pubRowCount = 1,
+  } = {}) => {
     const mkTextLoc = val => ({ waitFor: async () => {}, innerText: async () => val, first: function () { return this; } });
     const contractLink = {
       waitFor: async () => {},
       innerText: async () => contractLabel,
       getAttribute: async () => `#/contracts/${contractId}`,
     };
+    const defaultItems = [{ id: delivId, publication_id: pubId, state: delivState, content_sha256: "c".repeat(64), receipts }];
     const ctx = {
       item: { id: "flow-model", assertions: [], original_ids: {}, roles_used: [], ui_interactions: [] },
       records: {
-        standard: { customer_id: "cust-1" },
+        standard: { customer_id: "cust-1", contract_id: stdContractId },
         upgrade: { assessment: "ass-1", application_id: "app-1", contract_id: contractId, payment: "pay-1", signature: "sig-1" },
-        model: { decision: decisionId, event: eventId, version: "ver-1", bundle: "b".repeat(64), report_sha256: "r".repeat(64), signature: "sig-m", signed_sha256: "s".repeat(64), publication: "pub-1", audience: "aud-1", snapshot_sha256: "p".repeat(64), delivery: "del-1", receipt: "rec-1", content: "c".repeat(64) },
+        model: { decision: decisionId, event: eventId, version: "ver-1", bundle: "b".repeat(64), report_sha256: "r".repeat(64), signature: "sig-m", signed_sha256: "s".repeat(64), publication: pubId, audience: "aud-1", snapshot_sha256: "p".repeat(64), delivery: delivId, receipt: rcptId, receipt_event: rcptEvId, content: "c".repeat(64) },
       },
       page: {
         locator: sel => {
@@ -2116,8 +2144,37 @@ test("dispatchItem for flow-model verifies contract state value and decision eve
           if (sel === "#main .m03-panel") return { first: () => mkTextLoc("") };
           if (sel === "#main button[aria-pressed]") return { first: () => ({ count: async () => 0 }) };
           if (sel === ".decision-detail") return mkTextLoc(decisionEventId);
-          return mkTextLoc(`適合度詳情 synthetic-legendflow:app-1 ${eventId} ver-1 ${"b".repeat(64)} ${"r".repeat(64)} pub-1 del-1 cust-1`);
+          if (sel === ".m09-table-scroll tbody tr") {
+            return {
+              filter: () => ({
+                count: async () => pubRowCount,
+                first: () => ({ getByRole: () => ({ click: async () => {} }) }),
+              }),
+            };
+          }
+          if (sel === "main.m09-stack header.m09-panel") {
+            const hdr = {
+              waitFor: async () => {},
+              innerText: async () => `交付 ${delivId} 目前狀態：${delivState}`,
+              filter: () => hdr,
+            };
+            return { filter: () => hdr };
+          }
+          if (sel === "#main") {
+            return {
+              waitFor: async () => {},
+              innerText: async () => `適合度詳情 synthetic-legendflow:app-1 ${eventId} ver-1 ${"b".repeat(64)} ${"r".repeat(64)} ${pubId} ${delivId} cust-1`,
+              locator: () => ({
+                filter: () => ({
+                  waitFor: async () => {},
+                  locator: () => mkTextLoc(stdContractId),
+                }),
+              }),
+            };
+          }
+          return mkTextLoc(`適合度詳情 synthetic-legendflow:app-1 ${eventId} ver-1 ${"b".repeat(64)} ${"r".repeat(64)} ${pubId} ${delivId} cust-1`);
         },
+        getByText: txt => mkTextLoc(txt),
         getByRole: (_role, opts) => ({
           waitFor: async () => {},
           click: async () => {},
@@ -2129,8 +2186,8 @@ test("dispatchItem for flow-model verifies contract state value and decision eve
           if (pred(url("/api/v1/subscriptions/applications/app-1"))) return { status: () => 200, json: async () => ({ contract_state: "effective", contract_id: contractId, payment: { id: "pay-1" }, customer_signature: { id: "sig-1" }, evaluation_version: 2, application_version: 6 }) };
           if (pred(url(`/api/v1/decision-cases/${decisionId}`))) return { status: () => 200, json: async () => ({ id: decisionId, event: { event_id: decisionEventId } }) };
           if (pred(url("/api/v1/report-versions/ver-1"))) return { status: () => 200, json: async () => ({ version_number: 2, signature_id: "sig-m", signed_file_sha256: "s".repeat(64) }) };
-          if (pred(url("/api/v1/publications/pub-1"))) return { status: () => 200, json: async () => ({ signature_id: "sig-m", audience_snapshot_id: "aud-1", audience: { snapshot_sha256: "p".repeat(64) } }) };
-          if (pred(url("/api/v1/deliveries"))) return { status: () => 200, json: async () => ({ items: [{ id: "del-1", content_sha256: "c".repeat(64) }] }) };
+          if (pred(url(`/api/v1/publications/${pubId}`))) return { status: () => 200, json: async () => ({ signature_id: "sig-m", audience_snapshot_id: "aud-1", audience: { snapshot_sha256: "p".repeat(64) } }) };
+          if (pred(url("/api/v1/deliveries"))) return { status: () => 200, json: async () => ({ items: delivItems ?? defaultItems }) };
           return { status: () => 200, json: async () => ({ customer: { version: 12 } }) };
         },
         waitForFunction: async () => {},
@@ -2149,17 +2206,38 @@ test("dispatchItem for flow-model verifies contract state value and decision eve
     return ctx;
   };
 
-  const okCtx = mkCtx({ contractLabel: "已生效", decisionEventId: eventId });
+  const okCtx = mkCtx();
   await dispatchItem(okCtx);
   assert.equal(okCtx.item.original_ids.decision_event_id, eventId);
+  assert.equal(okCtx.item.original_ids.receipt_id, rcptId);
+  assert.equal(okCtx.item.original_ids.preceding_contract_id, stdContractId);
 
   await assert.rejects(
-    () => dispatchItem(mkCtx({ contractLabel: "尚未開始", decisionEventId: eventId })),
+    () => dispatchItem(mkCtx({ contractLabel: "尚未開始" })),
     /upgrade_effective: expected=已生效 actual=尚未開始/,
   );
   await assert.rejects(
-    () => dispatchItem(mkCtx({ contractLabel: "已生效", decisionEventId: "other-event" })),
+    () => dispatchItem(mkCtx({ decisionEventId: "other-event" })),
     /decision event ID mismatch/,
+  );
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ delivState: "accepted" })),
+    /expected delivered state/,
+  );
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ receipts: [] })),
+    /missing applied receipt/,
+  );
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ delivItems: [
+      { id: delivId, publication_id: pubId, state: "delivered", content_sha256: "c".repeat(64), receipts: [{ id: rcptId, event_id: rcptEvId, applied: true }] },
+      { id: "66666666-6666-4666-8666-666666666666", publication_id: pubId, state: "delivered", content_sha256: "c".repeat(64), receipts: [] },
+    ] })),
+    /expected single delivery/,
+  );
+  await assert.rejects(
+    () => dispatchItem(mkCtx({ pubRowCount: 2 })),
+    /model_pub_single_delivery/,
   );
 });
 
@@ -2420,7 +2498,16 @@ test("PR625-R2 dispatchItem UC-17.normal expands restricted evidence preview and
   const runCase = async ({ previews = [{ asset_id: evId, text: "AML 合成作業證據" }], domPreview = "AML 合成作業證據" } = {}) => {
     const page = {
       getByLabel: () => simpleLoc(""),
-      getByRole: () => simpleLoc(""),
+      getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => opts?.name === "送出覆核決定" ? 0 : 1,
+      }),
       waitForFunction: async () => {},
       locator: sel => {
         if (sel === ".m04-case-row button") return simpleLoc(caseId);
@@ -2545,7 +2632,16 @@ test("PR625-R2 dispatchItem UC-20.entry / UC-20.return / UC-20.recovered verify 
             locator: s2 => s2 === "dt"
               ? { filter: () => simpleLoc(domSampleSource) }
               : simpleLoc(""),
-            getByRole: () => simpleLoc(""),
+            getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => opts?.name === "送出覆核決定" ? 0 : 1,
+      }),
             waitFor: async () => {},
           };
         }
@@ -2625,10 +2721,20 @@ test("PR625-R2 dispatchItem UC-20.entry / UC-20.return / UC-20.recovered verify 
 test("PR625-R2 dispatchItem F10, F15, and UC-16.recovered verify business outcomes", async () => {
   const appId = "dac65c28-434c-4edc-bb69-a6f30aaece1e";
   const newAppId = "423c3c6f-8099-4280-87bd-25c2492b7ddb";
+  const rejAppId = "533c3c6f-8099-4280-87bd-25c2492b7ddc";
   const stdContract = "6c9e825e-27c1-4427-98bf-eeec577f2da9";
   const upgContract = "6530cd5f-f8b6-489e-a1c6-896968ee425e";
 
-  const runF10 = async ({ total = "2400.00 TWD", models = ["MODEL-SYN-01 · 上架 v1", "model-b · 上架 v1"], contractLabel = "已生效", syncText = `已收到合成回執 synthetic-legendflow:${appId} · 2026Z` } = {}) => {
+  const runF10 = async ({
+    total = "2400.00 TWD",
+    models = ["MODEL-SYN-01 · 上架 v1", "model-b · 上架 v1"],
+    contractLabel = "已生效",
+    syncText = `已收到合成回執 synthetic-legendflow:${appId} · 2026Z`,
+    rejectedId = rejAppId,
+    rejectedStatus = "拒絕",
+    origStatus = "effective",
+    origTerminated = "未終止",
+  } = {}) => {
     const main = {
       waitFor: async () => {},
       innerText: async () => `${appId} ${total}`,
@@ -2643,6 +2749,8 @@ test("PR625-R2 dispatchItem F10, F15, and UC-16.recovered verify business outcom
               if (rx.test("契約生效")) return { locator: () => ({ locator: () => simpleLoc(contractLabel, { attrs: { href: `#/contracts/${upgContract}` } }) }) };
               if (rx.test("LegendFlow 同步")) return simpleLoc(syncText);
               if (rx.test("原契約")) return simpleLoc(stdContract);
+              if (rx.test("申辦狀態")) return simpleLoc(rejectedStatus);
+              if (rx.test("終止時間")) return simpleLoc(origTerminated);
               return simpleLoc("訂閱進度");
             },
           };
@@ -2653,11 +2761,36 @@ test("PR625-R2 dispatchItem F10, F15, and UC-16.recovered verify business outcom
     const page = {
       locator: sel => {
         if (sel === "#main") return main;
+        if (sel === "#main dt") {
+          return {
+            filter: opts => {
+              const rx = opts?.hasText;
+              if (rx.test("狀態")) return simpleLoc(origStatus);
+              return simpleLoc(rejectedStatus);
+            },
+          };
+        }
+        if (sel === "#main dl") {
+          return {
+            locator: () => ({
+              filter: opts => simpleLoc(opts?.hasText?.test("終止時間") ? origTerminated : origStatus),
+            }),
+          };
+        }
         if (sel === "#preceding-contract-error[role='alert']") return simpleLoc("原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。");
         if (sel === "fieldset input[type='text'], fieldset input:not([type])") return simpleLoc("", { value: "bad-contract" });
         return simpleLoc("訂閱進度");
       },
-      getByRole: () => simpleLoc(""),
+      getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => opts?.name === "送出覆核決定" ? 0 : 1,
+      }),
       waitForURL: async () => {},
       waitForFunction: async () => {},
       waitForResponse: (() => {
@@ -2671,6 +2804,12 @@ test("PR625-R2 dispatchItem F10, F15, and UC-16.recovered verify business outcom
               contract_id: upgContract,
               portfolios: [{ portfolio_ref: "MODEL-SYN-01" }, { portfolio_ref: "model-b" }],
             }, { role: "member-a" }),
+            fakeResponse(`/api/v1/subscriptions/applications/${rejectedId}`, {
+              application_version: 3,
+              preceding_contract_id: stdContract,
+              company_acceptance: "rejected",
+            }, { role: "member-a" }),
+            fakeResponse(`/api/v1/contracts/${stdContract}`, { version: 4, state: origStatus }, { role: "contract-operator", etag: '"4"' }),
           ];
           const app422 = fakeResponse("/api/v1/subscriptions/applications", { application_id: newAppId }, { method: "POST", role: "member-a", status: 422 });
           const app201 = fakeResponse("/api/v1/subscriptions/applications", { application_id: newAppId, version: 1 }, { method: "POST", role: "member-a", status: 201, etag: '"1"' });
@@ -2684,7 +2823,7 @@ test("PR625-R2 dispatchItem F10, F15, and UC-16.recovered verify business outcom
         };
       })(),
     };
-    const ctx = makeR2Ctx("F10", { records: { standard: { contract_id: stdContract }, upgrade: { application_id: appId } }, page });
+    const ctx = makeR2Ctx("F10", { records: { standard: { contract_id: stdContract }, upgrade: { application_id: appId, rejected: rejectedId } }, page });
     await dispatchItem(ctx);
     return ctx;
   };
@@ -2693,20 +2832,39 @@ test("PR625-R2 dispatchItem F10, F15, and UC-16.recovered verify business outcom
   await assert.rejects(() => runF10({ contractLabel: "尚未生效" }), /F10_contract_effective/);
   await assert.rejects(() => runF10({ syncText: `失敗 synthetic-legendflow:${appId}` }), /F10_legendflow_sync/);
   await assert.rejects(() => runF10({ models: ["MODEL-SYN-01 · 上架 v1"] }), /F10_models_count/);
+  await assert.rejects(() => runF10({ rejectedId: "" }), /missing upgrade\.rejected/);
+  await assert.rejects(() => runF10({ rejectedStatus: "已核准" }), /F10_rejected_status/);
+  await assert.rejects(() => runF10({ origStatus: "terminated" }), /F10_original_contract_effective/);
+  await assert.rejects(() => runF10({ origTerminated: "2026-12-27" }), /F10_original_not_terminated/);
 
   // F15 & UC-16.recovered
   const refundId = "a5b43aa7-93cc-43fe-a170-bfb2f5b5afba";
+  const pendingId = "8ad64bb5-7ca7-4d87-9771-2cafdbc25a27";
+  const makerId = "11111111-2222-4333-8444-555555555501";
+  const approverId = "11111111-2222-4333-8444-555555555502";
   const journalId = "e77a274e-a383-49e7-92a5-78631f24c041";
   const receiptId = "96f30625-34cd-5711-b59a-d77c314ff59b";
   const paymentId = "7e6dc4a2-3a2d-40ef-bd1d-178b8b72e36b";
   const lineId = "6afca648-aa8e-48f8-afa5-9784484ab91b";
   const recId = "b409b00b-0439-480a-b3fe-9d074b66fd95";
-  const mkRefundPage = stateLabel => ({
+  const mkRefundPage = (stateLabel, { pendingMaker = makerId, pendingApprover = approverId, approveBtnCount = 0, omitPending = false } = {}) => ({
     getByLabel: () => simpleLoc("", { value: "" }),
-    getByRole: () => simpleLoc(""),
+    getByRole: (_r, opts) => ({
+      waitFor: async () => {},
+      click: async () => {},
+      count: async () => opts?.name === "送出覆核決定" ? approveBtnCount : 0,
+    }),
     waitForFunction: async () => {},
     locator: sel => {
-      if (sel === "#main dl") return { first: () => ({ locator: () => ({ filter: () => simpleLoc(stateLabel) }) }) };
+      if (sel === "#main dl") {
+        return {
+          first: () => ({
+            locator: () => ({
+              filter: opts => simpleLoc(opts?.hasText?.test("製作／核准人") ? `${pendingMaker} ／ ${pendingApprover}` : stateLabel),
+            }),
+          }),
+        };
+      }
       if (sel === "section[aria-label='退款試算結果']") return simpleLoc("退款 100 TWD · 可退餘額 36000 TWD");
       return simpleLoc(`退款工作佇列 依原發票試算退款 ${journalId} ${receiptId}`);
     },
@@ -2721,16 +2879,640 @@ test("PR625-R2 dispatchItem F10, F15, and UC-16.recovered verify business outcom
         preview_sha256: "e".repeat(64),
       }, { method: "POST", role: "finance-operator" });
       const r3 = fakeResponse(`/api/v1/finance/refunds/${refundId}/impact`, { refund: { version: 5, state: "accounting_adjusted" } }, { role: "finance-operator" });
-      for (const r of [r1, r2, r3]) if (pred(r)) return r;
+      const r4 = fakeResponse(`/api/v1/finance/refunds/${pendingId}/impact`, {
+        refund: omitPending ? null : { id: pendingId, version: 3, prepared_by: pendingMaker, approved_by: pendingApprover },
+      }, { role: "finance-operator" });
+      for (const r of [r1, r2, r3, r4]) if (pred(r)) return r;
       throw new Error("unexpected waitForResponse predicate");
     },
   });
   const records = {
     standard: { payment_id: paymentId, invoice_line_id: lineId },
-    finance: { refund_id: refundId, pending: "8ad64bb5-7ca7-4d87-9771-2cafdbc25a27", request_evidence: "63feaa2a-e39d-57fb-92bf-5d528398c00c", recognition: recId, journal: journalId, receipt: receiptId },
+    finance: { refund_id: refundId, pending: pendingId, request_evidence: "63feaa2a-e39d-57fb-92bf-5d528398c00c", recognition: recId, journal: journalId, receipt: receiptId },
   };
   await dispatchItem(makeR2Ctx("F15", { records, page: mkRefundPage("外部成功，已調帳") }));
   await assert.rejects(() => dispatchItem(makeR2Ctx("F15", { records, page: mkRefundPage("外部失敗") })), /F15_confirmed_state/);
+  await assert.rejects(() => dispatchItem(makeR2Ctx("F15", { records, page: mkRefundPage("外部成功，已調帳", { omitPending: true }) })), /distinct maker\/approver/);
+  await assert.rejects(() => dispatchItem(makeR2Ctx("F15", { records, page: mkRefundPage("外部成功，已調帳", { pendingApprover: makerId }) })), /distinct maker\/approver/);
+  await assert.rejects(() => dispatchItem(makeR2Ctx("F15", { records, page: mkRefundPage("外部成功，已調帳", { approveBtnCount: 1 }) })), /F15_pending_maker_cannot_approve/);
   await dispatchItem(makeR2Ctx("UC-16.recovered", { records, page: mkRefundPage("外部成功，已調帳") }));
   await assert.rejects(() => dispatchItem(makeR2Ctx("UC-16.recovered", { records, page: mkRefundPage("外部失敗") })), /uc16_confirmed_state/);
+});
+
+test("PR625-R3 A2 F18 verifies owner cannot close and remediation/close actors differ", async () => {
+  const planId = "10101010-1010-4010-8010-101010101010";
+  const sampleId = "20202020-2020-4020-8020-202020202020";
+  const paperId = "30303030-3030-4030-8030-303030303030";
+  const findingId = "40404040-4040-4040-8040-404040404040";
+  const remActor = "50505050-5050-4050-8050-505050505001";
+  const closeActor = "50505050-5050-4050-8050-505050505002";
+  const evId = "60606060-6060-4060-8060-606060606060";
+  const packSha = "a".repeat(64);
+  const reportSha = "b".repeat(64);
+
+  const runF18 = async ({ ownerCloseBtn = 0, sameActor = false, ownerSummary = "UX4 合成缺失項目 · 已結案" } = {}) => {
+    const closeId = sameActor ? remActor : closeActor;
+    const planData = {
+      id: planId,
+      version: 8,
+      samples: [{ id: sampleId }],
+      workpapers: [{ id: paperId, title: "UX4 合成查核底稿" }],
+      evidence_pack: { sha256: packSha },
+      report: { report_sha256: reportSha, evidence_pack_sha256: packSha },
+      findings: [{
+        id: findingId,
+        title: "UX4 合成缺失項目",
+        state: "closed",
+        submissions: [{ at: "2026-12-27T00:00:00Z", actor_id: remActor, summary: "已補正" }],
+        reviews: [{ decision: "close", at: "2026-12-27T00:01:00Z", actor_id: closeId, note: "同意結案" }],
+      }],
+    };
+    const remTxt = `補正 2026-12-27T00:00:00Z · ${remActor} · 已補正`;
+    const closeTxt = `複查結案 · 2026-12-27T00:01:00Z · ${closeId} · 同意結案`;
+    const page = {
+      waitForFunction: async () => {},
+      getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        count: async () => opts?.name === "提交獨立複查" ? ownerCloseBtn : 0,
+      }),
+      locator: sel => {
+        if (sel === "#audit-sample-" + sampleId) {
+          return {
+            locator: () => simpleLoc(""),
+            getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => opts?.name === "送出覆核決定" ? 0 : 1,
+      }),
+            waitFor: async () => {},
+            innerText: async () => evId,
+          };
+        }
+        if (sel === `#audit-paper-${paperId} summary`) return { first: () => simpleLoc("UX4 合成查核底稿") };
+        if (sel === `#audit-finding-${findingId}`) {
+          return {
+            waitFor: async () => {},
+            evaluate: async () => true,
+            locator: s => {
+              if (s === "p") {
+                return {
+                  filter: opts => ({
+                    last: () => simpleLoc(opts?.hasText?.test("補正 ") ? remTxt : closeTxt),
+                  }),
+                };
+              }
+              return simpleLoc("");
+            },
+          };
+        }
+        if (sel === "section[aria-label='我的缺失改善'] details") {
+          return {
+            filter: () => ({
+              first: () => ({
+                waitFor: async () => {},
+                locator: () => simpleLoc(ownerSummary),
+              }),
+            }),
+          };
+        }
+        if (sel === "#main .audit-workspace ul button[aria-pressed]") return { first: () => simpleLoc("") };
+        return simpleLoc(`年度／專案稽核 ${packSha} ${reportSha} ${evId}`);
+      },
+      waitForResponse: async pred => {
+        const r1 = fakeResponse(`/api/v1/audit/plans/${planId}`, planData, { role: "internal-auditor" });
+        const r2 = fakeResponse(`/api/v1/audit/plans/${planId}/samples/${sampleId}/evidence`, { id: evId }, { role: "internal-auditor" });
+        const r3 = fakeResponse(`/api/v1/audit/plans/${planId}`, planData, { role: "audit-reviewer" });
+        const r4 = fakeResponse("/api/v1/audit/workspace", { plans: [], assignments: [{ id: findingId }] }, { role: "audit-finance-owner" });
+        for (const r of [r1, r2, r3, r4]) if (pred(r)) return r;
+        throw new Error("unexpected F18 response");
+      },
+    };
+    const ctx = makeR2Ctx("F18", { records: { audit: { plan_id: planId } }, page });
+    await dispatchItem(ctx);
+    return ctx;
+  };
+  const ok = await runF18();
+  assert.equal(ok.item.original_ids.remediation_actor_id, remActor);
+  assert.equal(ok.item.original_ids.close_reviewer_actor_id, closeActor);
+  await assert.rejects(() => runF18({ sameActor: true }), /distinct remediation and close reviewer/);
+  await assert.rejects(() => runF18({ ownerCloseBtn: 1 }), /F18_owner_cannot_close/);
+  await assert.rejects(() => runF18({ ownerSummary: "UX4 合成缺失項目 · 退回補正" }), /F18_owner_sees_closed_finding/);
+});
+
+test("PR625-R3 B5 UC-16.normal verifies pending 500 TWD summary, allocation row, and distinct actors", async () => {
+  const pendingId = "70707070-7070-4070-8070-707070707070";
+  const paymentId = "71717171-7171-4071-8071-717171717171";
+  const lineId = "72727272-7272-4072-8072-727272727272";
+  const recId = "73737373-7373-4073-8073-737373737373";
+  const makerId = "74747474-7474-4074-8074-747474747401";
+  const approverId = "74747474-7474-4074-8074-747474747402";
+  const evId = "75757575-7575-4075-8075-757575757575";
+
+  const runUc16Normal = async ({ amt = "500", allocText = `${lineId} ${recId} 0 TWD 500 TWD 0 TWD`, sameActor = false, omitAlloc = false } = {}) => {
+    const appBy = sameActor ? makerId : approverId;
+    let roleIdx = 0;
+    const refund = {
+      id: pendingId,
+      version: 1,
+      original_payment_id: paymentId,
+      prepared_by: makerId,
+      approved_by: null,
+      requested_amount: { amount: amt, currency: "TWD" },
+      allocations: omitAlloc ? [] : [{ invoice_line_ref: lineId, recognition_id: recId }],
+    };
+    const page = {
+      waitForFunction: async () => {},
+      getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => opts?.name === "送出覆核決定" ? 0 : 1,
+      }),
+      locator: sel => {
+        if (sel === "#main dl") {
+          return {
+            first: () => ({
+              locator: () => ({
+                filter: opts => {
+                  const rx = opts?.hasText;
+                  if (rx.test("申請／核准金額")) return simpleLoc(`${amt} TWD ／ —`);
+                  if (rx.test("製作／核准人")) return simpleLoc(roleIdx === 0 ? `${makerId} ／ 待核准` : `${makerId} ／ ${appBy}`);
+                  if (rx.test("原付款")) return simpleLoc(paymentId);
+                  return simpleLoc("已核准，待送出");
+                },
+              }),
+            }),
+          };
+        }
+        if (sel === "#main dt") return { filter: () => ({ locator: () => simpleLoc("已核准，待送出") }) };
+        if (sel === "table.m14-table-scroll") {
+          return { filter: () => ({ locator: () => ({ first: () => simpleLoc(allocText) }) }) };
+        }
+        if (sel === "select[name='decision']") return { selectOption: async () => {} };
+        if (sel === "input[name='reason']" || sel === "input[name='evidence']") return { fill: async () => {} };
+        return simpleLoc("");
+      },
+      waitForResponse: async pred => {
+        const before = fakeResponse(`/api/v1/finance/refunds/${pendingId}/impact`, { refund }, { role: "finance-operator" });
+        const approved = fakeResponse(`/api/v1/finance/refunds/${pendingId}/approval`, { ...refund, version: 2, approved_by: appBy }, { method: "POST", role: "finance-checker", etag: '"2"' });
+        const reloaded = fakeResponse(`/api/v1/finance/refunds/${pendingId}/impact`, { refund: { ...refund, version: 2, approved_by: appBy } }, { role: "finance-checker" });
+        if (pred(before)) return before;
+        if (pred(approved)) return approved;
+        if (pred(reloaded)) return reloaded;
+        throw new Error("unexpected UC-16.normal response");
+      },
+    };
+    const ctx = makeR2Ctx("UC-16.normal", {
+      records: { standard: { payment_id: paymentId }, finance: { pending: pendingId, review_evidence: evId } },
+      page,
+    });
+    const origVisit = ctx.visit;
+    ctx.visit = async (role, path) => { roleIdx = role === "finance-checker" ? 1 : 0; return origVisit(role, path); };
+    await dispatchItem(ctx);
+    return ctx;
+  };
+  const ok = await runUc16Normal();
+  assert.equal(ok.item.original_ids.prepared_by, makerId);
+  assert.equal(ok.item.original_ids.approved_by, approverId);
+  await assert.rejects(() => runUc16Normal({ amt: "999" }), /expected 500 TWD/);
+  await assert.rejects(() => runUc16Normal({ omitAlloc: true }), /missing allocation/);
+  await assert.rejects(() => runUc16Normal({ allocText: "other-row 100 TWD" }), /uc16_pending_allocation_row/);
+  await assert.rejects(() => runUc16Normal({ sameActor: true }), /distinct approved_by/);
+});
+
+test("PR625-R3 B8 F02 verifies quarantined and pending_product labels before review", async () => {
+  const cat1 = "80808080-8080-4080-8080-808080808001";
+  const cat2 = "80808080-8080-4080-8080-808080808002";
+  const sha1 = "1".repeat(64);
+  const sha2 = "2".repeat(64);
+  const runF02 = async ({ qLabel = "來源／績效隔離", pLabel = "待產品核對", pListing = "尚未上架" } = {}) => {
+    let cur = {
+      id: cat2, snapshot_version: 2, listing_state: "pending_product", version: 1,
+      source_snapshot_sha256: sha2, description_version: "d2", risk_disclosure_version: "r2",
+      risk_level: "moderate", published_listing_version: null, reviews: [],
+    };
+    const prior = {
+      id: cat1, snapshot_version: 1, listing_state: "quarantined", version: 1,
+      source_snapshot_sha256: sha1, description_version: "d1", risk_disclosure_version: "r1",
+      risk_level: "moderate", published_listing_version: null, reviews: [],
+    };
+    const stateMap = { "產品核對完成": ["pending_research", "待研究核對"], "研究核對完成": ["pending_compliance", "待法遵核准"], "法遵核准上架": ["approved", "已核准上架"], "暫停上架": ["paused", "已暫停"] };
+    let lastState = ["待產品核對", "尚未上架"];
+    const page = {
+      once: () => {},
+      waitForFunction: async () => {},
+      locator: sel => {
+        if (sel === "#portfolio-catalog-title") return simpleLoc("模型 Portfolio Catalog");
+        if (sel === ".catalog-workbench tbody tr") {
+          return {
+            filter: opts => {
+              const isV1 = opts?.hasText?.test("快照 v1");
+              return {
+                getByRole: (_r, ropts) => ({
+                  count: async () => 0,
+                  click: async () => {
+                    const [st, lbl] = stateMap[ropts.name];
+                    cur = { ...cur, version: cur.version + 1, listing_state: st, published_listing_version: st === "approved" ? 2 : null, reviews: [{ evidence_ref: "ev-" + st }] };
+                    lastState = [lbl, st === "approved" ? "v2" : "尚未上架"];
+                  },
+                }),
+                locator: s => {
+                  if (s === "strong") return simpleLoc(isV1 ? qLabel : (cur.version === 1 ? pLabel : lastState[0]));
+                  if (s === "td") return { nth: () => simpleLoc(cur.version === 1 ? pListing : lastState[1]) };
+                  return {
+                    locator: () => ({
+                      locator: s2 => {
+                        if (s2 === "code") return simpleLoc(isV1 ? sha1 : sha2);
+                        if (s2 === "dt") {
+                          return {
+                            filter: fopts => ({
+                              waitFor: async () => {},
+                              locator: () => simpleLoc(String(fopts?.hasText).includes("說明") ? (isV1 ? "d1・r1" : "d2・r2") : "中・1"),
+                            }),
+                          };
+                        }
+                        return simpleLoc("");
+                      },
+                    }),
+                  };
+                },
+              };
+            },
+          };
+        }
+        return simpleLoc("");
+      },
+      waitForResponse: async pred => {
+        const listRes = {
+          request: () => ({ method: () => "GET", headers: () => ({ authorization: "Bearer synthetic-research-supervisor" }) }),
+          url: () => "http://127.0.0.1:8000/api/v1/catalog/portfolios",
+          status: () => 200,
+          headers: () => ({}),
+          json: async () => ({ items: [prior, cur] }),
+        };
+        const revRes = fakeResponse(`/api/v1/catalog/portfolios/${cat2}/reviews`, { ok: true }, { method: "POST", status: 200 });
+        if (pred(listRes)) return listRes;
+        if (pred(revRes)) return revRes;
+        throw new Error("unexpected F02 response");
+      },
+    };
+    const ctx = makeR2Ctx("F02", { records: { catalog: [{ id: cat1 }, { id: cat2 }] }, page });
+    await dispatchItem(ctx);
+  };
+  await runF02();
+  await assert.rejects(() => runF02({ qLabel: "正常" }), /F02_quarantined_state/);
+  await assert.rejects(() => runF02({ pLabel: "已核准上架" }), /F02_pending_product/);
+  await assert.rejects(() => runF02({ pListing: "v2" }), /F02_listing_pending_product/);
+});
+
+test("PR625-R3 C UC-21.entry and F12 negative checks fail on unauthorized visibility", async () => {
+  const unknownDel = "90909090-9090-4090-8090-909090909090";
+  const runUc21 = async ({ items = [{ work_item_id: `delivery:${unknownDel}`, workspace: "發布與交付" }], memberStatus = 403, memberItemsCount = 0 } = {}) => {
+    let curRole = "delivery-operator";
+    let workCalls = 0;
+    const page = {
+      waitForFunction: async () => {},
+      getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => opts?.name === "送出覆核決定" ? 0 : 1,
+      }),
+      locator: sel => {
+        if (sel === ".work-item") return { count: async () => curRole === "member-a" ? memberItemsCount : 0, filter: () => ({ count: async () => 0 }) };
+        if (sel === "#main .worklist-state h3") return simpleLoc(memberStatus === 403 ? "沒有工作台權限" : "我的工作");
+        if (sel === `[id="delivery:${unknownDel}"]`) return { getByRole: () => simpleLoc("") };
+        if (sel === "main.m09-stack header.m09-panel") return { filter: () => simpleLoc(`交付 ${unknownDel} 目前狀態：unknown`) };
+        return simpleLoc("確認訊號交付結果");
+      },
+      waitForResponse: async pred => {
+        const w1 = fakeResponse("/api/v1/work-items", { items }, { role: "delivery-operator" });
+        const d1 = fakeResponse("/api/v1/deliveries", { items: [{ id: unknownDel, state: "unknown", version: 1 }] }, { role: "delivery-operator" });
+        const w2 = fakeResponse("/api/v1/work-items", { code: "FORBIDDEN" }, { role: "member-a", status: memberStatus });
+        if (pred(w1)) {
+          workCalls += 1;
+          return workCalls === 1 ? w1 : w2;
+        }
+        if (pred(d1)) return d1;
+        throw new Error("unexpected UC-21.entry response");
+      },
+    };
+    const ctx = makeR2Ctx("UC-21.entry", { records: { recovery: { unknown: [unknownDel] } }, page });
+    const origVisit = ctx.visit;
+    ctx.visit = async (role, path) => { curRole = role; return origVisit(role, path); };
+    await dispatchItem(ctx);
+  };
+  await runUc21();
+  await assert.rejects(() => runUc21({ items: [{ work_item_id: "refund:123", workspace: "退款覆核" }] }), /發布與交付/);
+  await assert.rejects(() => runUc21({ memberStatus: 200 }), /GET \/api\/v1\/work-items/);
+  await assert.rejects(() => runUc21({ memberItemsCount: 1 }), /uc21_unauthorized_zero_work_items/);
+
+  const privContract = "91919191-9191-4091-8091-919191919191";
+  const runF12 = async ({ memberAItems = [], memberAText = "目前沒有可檢視的親帶契約", bBtnCount = 0 } = {}) => {
+    let curRole = "member-portfolio-advisor";
+    const page = {
+      waitForFunction: async () => {},
+      getByRole: () => simpleLoc("撤回資料授權"),
+      locator: sel => {
+        if (sel === `button[data-contract="${privContract}"]`) return { click: async () => {}, count: async () => curRole === "member-a" ? bBtnCount : 1 };
+        if (sel === "details") return { filter: () => ({ first: () => ({ locator: () => simpleLoc(""), waitFor: async () => {}, innerText: async () => "版本 1" }) }) };
+        return simpleLoc(curRole === "member-a" ? memberAText : `${privContract} PORTFOLIO-1 執行狀態未知`);
+      },
+      waitForResponse: async pred => {
+        const adv = fakeResponse(`/api/v1/member-portfolio-workspaces/${privContract}`, { version: 2, authorization: { version: 1 } }, { role: "member-portfolio-advisor" });
+        const mb = fakeResponse(`/api/v1/member-portfolio-workspaces/${privContract}`, { version: 2, authorization: { version: 1 } }, { role: "member-b" });
+        const ma = fakeResponse("/api/v1/member-portfolio-workspaces", { items: memberAItems }, { role: "member-a" });
+        for (const r of [adv, mb, ma]) if (pred(r)) return r;
+        throw new Error("unexpected F12 response");
+      },
+    };
+    const ctx = makeR2Ctx("F12", { records: { private: { contract: privContract, portfolio: "PORTFOLIO-1" } }, page });
+    const origVisit = ctx.visit;
+    ctx.visit = async (role, path) => { curRole = role; return origVisit(role, path); };
+    await dispatchItem(ctx);
+  };
+  await runF12();
+  await assert.rejects(() => runF12({ memberAItems: [{ contract_id: privContract }] }), /empty workspace list/);
+  await assert.rejects(() => runF12({ memberAText: privContract }), /F12_member_a_isolated/);
+  await assert.rejects(() => runF12({ bBtnCount: 1 }), /F12_member_a_no_b_contract/);
+});
+
+test("PR625-R3 B6 KPIs and A4 F21 fail when bound sources, unavailable label, or midnight periods are wrong", async () => {
+  const refundId = "92929292-9292-4092-8092-929292929201";
+  const importId = "92929292-9292-4092-8092-929292929202";
+  const receiptId = "92929292-9292-4092-8092-929292929203";
+  const receiptEventId = "92929292-9292-4092-8092-929292929204";
+  const pubId = "92929292-9292-4092-8092-929292929205";
+  const delId = "92929292-9292-4092-8092-929292929206";
+  const otherDelId = "92929292-9292-4092-8092-929292929207";
+  const unkDelId = "92929292-9292-4092-8092-929292929208";
+  const asOf = "2026-12-27T08:00:00+08:00";
+  const p = { start: "2026-12-25", end: "2026-12-29", timezone: "Asia/Taipei", as_of: asOf };
+  const tzClock = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", dateStyle: "short", timeStyle: "medium" }).format(new Date(asOf));
+
+  const runKpiTest = async (itemId, { metricId, title, unit, source, denomLabel, srcModule, srcResource, srcId, link = null, dupReceipt = false, unavailLabel = "不可計算", beforeTotal = "1200", afterTotal = "108000", omitSource = false } = {}) => {
+    const isF21 = itemId === "F21";
+    const isUnavailCheck = isF21;
+    const fmtVal = unit === "ratio" ? "100%" : unit === "minutes" ? "1 分鐘" : "1 元";
+    const srcItems = omitSource ? [{ module: "M14", resource: "other", id: "other-1", at: asOf, version: "v1" }] : [
+      ...(metricId === "valid_delivery_rate" ? [
+        { module: "M08", resource: "audience_recipient", id: "ar-1", at: asOf, version: "v1" },
+        { module: "M02", resource: "delivery_entitlement_check", id: "ec-1", at: asOf, version: "v1" },
+        { module: "M09", resource: "delivery", id: delId, at: asOf, version: "v1", link: "/deliveries" },
+        { module: "M09", resource: "delivery_attempt", id: "da-1", at: asOf, version: "v1" },
+      ] : []),
+      { module: srcModule, resource: srcResource, id: srcId, at: asOf, version: "v1", ...(link ? { link } : {}) },
+    ];
+    const recordsList = [
+      { id: "r-1", at: asOf, state: "observed", numerator: "1", denominator: "1", group: null, sources: srcItems },
+      ...(metricId === "valid_delivery_rate" ? [
+        { id: "r-2", at: asOf, state: "pending", numerator: "0", denominator: "1", group: null, sources: [{ module: "M09", resource: "delivery", id: otherDelId, at: asOf, version: "v1" }] },
+        { id: "r-3", at: asOf, state: "pending", numerator: "0", denominator: "1", group: null, sources: [{ module: "M09", resource: "delivery", id: unkDelId, at: asOf, version: "v1" }] },
+      ] : []),
+    ];
+    const metricObj = {
+      id: metricId, title, unit, source, denominator_label: denomLabel, source_version: "sv1",
+      can_drill: true, state: metricId === "valid_delivery_rate" ? "partial" : "complete",
+      value: metricId === "valid_delivery_rate" ? "0.333333" : "1",
+      numerator: "1", denominator: metricId === "valid_delivery_rate" ? "3" : "1",
+      observations: recordsList.length, pending: metricId === "valid_delivery_rate" ? 2 : 0,
+      gaps: [], groups: [],
+    };
+    const unavailMetricObj = {
+      id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", source: "M13", denominator_label: "有效戶",
+      source_version: "sv1", can_drill: false, state: "unavailable", value: null, numerator: null, denominator: null,
+      observations: 0, pending: 0, gaps: [], groups: [],
+    };
+    const overview = { mode: "module_data", period: p, metric_version: "mv1", metrics: isUnavailCheck ? [metricObj, unavailMetricObj] : [metricObj] };
+    const snapText = `${p.start} 至 ${p.end}（不含） · Asia/Taipei · 快照 ${tzClock} · 指標口徑 mv1`;
+    let curRole = isF21 ? "finance-operator" : (metricId === "valid_delivery_rate" ? "delivery-operator" : "finance-operator");
+    let phase = 0;
+    let metricsCalls = 0;
+    let curUrl = "http://127.0.0.1:8000/admin/#/crm/funnel";
+    const mkRow = isU => ({
+      locator: s => {
+        if (s === "th strong") return simpleLoc(isU ? "每戶服務成本" : title);
+        if (s === "td") {
+          return {
+            nth: idx => ({
+              locator: s2 => s2 === "strong"
+                ? simpleLoc(isU ? unavailLabel : (idx === 0 ? (metricId === "valid_delivery_rate" ? "33.33%" : fmtVal) : (metricId === "valid_delivery_rate" ? "含未完成樣本" : "完整")))
+                : (s2 === "li"
+                    ? { allTextContents: async () => [] }
+                    : simpleLoc(idx === 0 ? `分母：${denomLabel} ${metricId === "valid_delivery_rate" ? "3" : "1"} · 觀測 ${recordsList.length} · 待結果 ${metricId === "valid_delivery_rate" ? 2 : 0}` : `${source} · sv1`)),
+              allTextContents: async () => [],
+            }),
+          };
+        }
+        if (s === "td:first-of-type > ul > li") return { count: async () => 0 };
+        return simpleLoc("");
+      },
+      getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => opts?.name === "送出覆核決定" ? 0 : 1,
+      }),
+      first: function () { return this; },
+    });
+    const drillText = `${srcModule} ${srcResource} ${srcId}${dupReceipt ? ` ${srcId}` : ""} · ${tzClock} · v1`;
+    const drillLoc = {
+      waitFor: async () => {},
+      innerText: async () => drillText,
+      getByText: () => simpleLoc(""),
+      getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {
+          if (opts?.name === srcId || opts?.name === delId) curUrl = `http://127.0.0.1:8000/admin/#${link || "/deliveries"}`;
+        },
+        getAttribute: async attr => attr === "href" ? `#${link || "/deliveries"}` : null,
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => 1,
+      }),
+      locator: s => {
+        if (s === "h4") return simpleLoc(`${title}來源紀錄`);
+        if (s === ".analytics-controls span") return simpleLoc(`共 ${recordsList.length} 筆授權紀錄`);
+        if (s === "tbody tr") {
+          return {
+            first: () => simpleLoc(""),
+            count: async () => recordsList.length,
+            nth: i => {
+              const rec = recordsList[i];
+              return {
+                locator: () => ({
+                  nth: cIdx => {
+                    if (cIdx === 0) return simpleLoc(tzClock);
+                    if (cIdx === 1) return simpleLoc(rec.state === "pending" ? "待結果" : "已納入");
+                    if (cIdx === 2) return simpleLoc(`${rec.numerator} / ${rec.denominator}`);
+                    return {
+                      locator: () => ({
+                        count: async () => rec.sources.length,
+                        nth: j => {
+                          const sr = rec.sources[j];
+                          return {
+                            waitFor: async () => {},
+                            innerText: async () => `${sr.module} ${sr.resource} ${sr.id} · ${tzClock} · ${sr.version}`,
+                            locator: () => simpleLoc(sr.id, { attrs: { href: sr.link ? `#${sr.link}` : undefined } }),
+                          };
+                        },
+                      }),
+                    };
+                  },
+                }),
+              };
+            },
+          };
+        }
+        return simpleLoc("");
+      },
+    };
+    const page = {
+      url: () => curUrl,
+      goBack: async () => { curUrl = "http://127.0.0.1:8000/admin/#/crm/funnel"; },
+      waitForFunction: async () => {},
+      getByText: txt => ({ ...simpleLoc(txt), text: txt }),
+      getByRole: (_r, opts) => ({
+        waitFor: async () => {},
+        click: async () => {},
+        selectOption: async () => {},
+        fill: async () => {},
+        press: async () => {},
+        innerText: async () => opts?.name ?? "",
+        first: function () { return this; },
+        count: async () => opts?.name === "送出覆核決定" ? 0 : 1,
+      }),
+      locator: sel => {
+        if (sel === ".analytics form") {
+          return {
+            getByLabel: lbl => ({ inputValue: async () => lbl === "資料模式" ? "module_data" : "", fill: async () => {} }),
+            getByRole: () => ({ press: async () => {} }),
+          };
+        }
+        if (sel === ".analytics-controls") {
+          return {
+            getByLabel: () => ({ fill: async () => {} }),
+            getByRole: () => ({ click: async () => { phase += 1; } }),
+          };
+        }
+        if (sel === ".analytics > p:not([role])") {
+          return {
+            waitFor: async () => {},
+            innerText: async () => snapText,
+            filter: opts => simpleLoc(opts?.hasText?.includes("2026-12-26") ? "2026-12-26 至 2026-12-27（不含） · Asia/Taipei" : "2026-12-27 至 2026-12-28（不含） · Asia/Taipei"),
+          };
+        }
+        if (sel === ".analytics > .analytics-table tbody tr") {
+          return {
+            filter: opts => mkRow(opts?.has?.text === "每戶服務成本"),
+          };
+        }
+        if (sel === ".analytics > .analytics-table") return simpleLoc("");
+        if (sel === ".analytics-drill") return drillLoc;
+        if (sel === ".analytics-economics") {
+          return {
+            locator: () => ({ click: async () => {}, first: () => simpleLoc("") }),
+            getByRole: () => ({ locator: () => ({ locator: () => ({ first: () => simpleLoc(phase === 1 ? beforeTotal : afterTotal) }) }) }),
+          };
+        }
+        if (sel === ".analytics") {
+          return {
+            getByText: () => simpleLoc("目前身分無權查看此資料。"),
+            locator: () => ({ count: async () => 0 }),
+          };
+        }
+        if (sel === ".page-heading h2") return simpleLoc(metricId === "valid_delivery_rate" ? "通路交付" : (link?.startsWith("/finance/refunds/") ? "退款核決" : "財務對帳"));
+        return simpleLoc("");
+      },
+      waitForResponse: async pred => {
+        const deniedMetrics = fakeResponse("/api/v1/analytics/metrics", overview, { role: "compliance-reviewer", status: 403 });
+        const okMetrics = fakeResponse("/api/v1/analytics/metrics?period_start=2026-12-25&period_end=2026-12-29&mode=module_data", overview, { role: curRole, status: 200 });
+        const recQs = new URLSearchParams({ period_start: "2026-12-25", period_end: "2026-12-29", mode: "module_data", as_of: asOf, offset: "0" });
+        if (pred(okMetrics)) {
+          metricsCalls += 1;
+          const denyAt = isF21 ? 6 : 4;
+          return metricsCalls >= denyAt ? deniedMetrics : okMetrics;
+        }
+        const resps = [
+          fakeResponse("/api/v1/crm/funnel-metrics", {}, { role: curRole, status: 403 }),
+          fakeResponse(`/api/v1/analytics/metrics/${metricId}/records?${recQs}`, {
+            mode: "module_data", metric: metricId, period: p, metric_version: "mv1", source_version: "sv1",
+            total: recordsList.length, next_offset: null, records: recordsList,
+          }, { role: curRole, status: 200 }),
+          fakeResponse("/api/v1/analytics/service-economics", { state: "complete" }, { role: "finance-operator", status: 200 }),
+          fakeResponse("/api/v1/deliveries", { items: [{ id: delId, receipts: [{ id: receiptId, event_id: receiptEventId, applied: true }] }] }, { role: "delivery-operator", status: 200 }),
+          fakeResponse(`/api/v1/finance/refunds/${refundId}/impact`, { refund: { id: refundId } }, { role: "finance-operator", status: 200 }),
+          fakeResponse("/api/v1/finance/reconciliation-items", { items: [] }, { role: "finance-operator", status: 200 }),
+        ];
+        for (const r of resps) if (pred(r)) return r;
+        throw new Error(`unexpected response pred for ${itemId} role=${curRole}`);
+      },
+    };
+    const ctx = makeR2Ctx(itemId, {
+      records: {
+        finance: { refund_id: refundId, settlement_import_id: importId },
+        model: { delivery: delId, receipt: receiptId, receipt_event: receiptEventId },
+        private: { delivery: otherDelId },
+        recovery: { unknown: [unkDelId] },
+      },
+      scenarios: { midnight: { dates: ["2026-12-26", "2026-12-27", "2026-12-28"] } },
+      page,
+    });
+    ctx.target = () => [isF21 ? "finance-operator" : (metricId === "valid_delivery_rate" ? "delivery-operator" : "finance-operator"), "/crm/funnel"];
+    ctx.scenarios = { midnight: { dates: ["2026-12-26", "2026-12-27", "2026-12-28"] } };
+    const origVisit = ctx.visit;
+    ctx.visit = async (role, path) => { curRole = role; return origVisit(role, path); };
+    await dispatchItem(ctx);
+    return ctx;
+  };
+
+  // KPI-valid_delivery_rate positive + missing source + duplicate receipt DOM count
+  const vdrOpts = { metricId: "valid_delivery_rate", title: "有效交付率", unit: "ratio", source: "M09", denomLabel: "應交付", srcModule: "M09", srcResource: "delivery_receipt", srcId: receiptId };
+  const vdrOk = await runKpiTest("KPI-valid_delivery_rate", vdrOpts);
+  assert.equal(vdrOk.item.original_ids.receipt_id, receiptId);
+  await assert.rejects(() => runKpiTest("KPI-valid_delivery_rate", { ...vdrOpts, omitSource: true }), /missing bound live source/);
+  await assert.rejects(() => runKpiTest("KPI-valid_delivery_rate", { ...vdrOpts, dupReceipt: true }), /kpi_receipt_dom_count/);
+
+  // KPI-refund_completion_time positive + missing bound refund_id fails
+  const rctOpts = { metricId: "refund_completion_time", title: "退款完成時間", unit: "minutes", source: "M14", denomLabel: "已確認退款", srcModule: "M14", srcResource: "refund_request", srcId: refundId, link: `/finance/refunds/${refundId}` };
+  const rctOk = await runKpiTest("KPI-refund_completion_time", rctOpts);
+  assert.equal(rctOk.item.original_ids.refund_id, refundId);
+  await assert.rejects(() => runKpiTest("KPI-refund_completion_time", { ...rctOpts, omitSource: true }), /missing bound live source/);
+
+  // KPI-automatic_reconciliation_rate positive + missing bound settlement_import_id fails
+  const arrOpts = { metricId: "automatic_reconciliation_rate", title: "對帳自動匹配率", unit: "ratio", source: "M14", denomLabel: "結算列", srcModule: "M14", srcResource: "settlement_import", srcId: importId, link: "/finance/reconciliation" };
+  const arrOk = await runKpiTest("KPI-automatic_reconciliation_rate", arrOpts);
+  assert.equal(arrOk.item.original_ids.settlement_import_id, importId);
+  await assert.rejects(() => runKpiTest("KPI-automatic_reconciliation_rate", { ...arrOpts, omitSource: true }), /missing bound live source/);
+
+  // F21 positive + unavailable shows 0 + wrong midnight before/after totals
+  const f21Opts = arrOpts;
+  const f21Ok = await runKpiTest("F21", f21Opts);
+  assert.equal(f21Ok.item.original_ids.settlement_import_id, importId);
+  assert.equal(f21Ok.item.original_ids.unavailable_metric, "service_cost_per_customer");
+  await assert.rejects(() => runKpiTest("F21", { ...f21Opts, omitSource: true }), /missing bound live source/);
+  await assert.rejects(() => runKpiTest("F21", { ...f21Opts, unavailLabel: "0" }), /F21_unavailable_metric/);
+  await assert.rejects(() => runKpiTest("F21", { ...f21Opts, beforeTotal: "999" }), /F21_midnight_before_total/);
+  await assert.rejects(() => runKpiTest("F21", { ...f21Opts, afterTotal: "999" }), /F21_midnight_after_total/);
 });

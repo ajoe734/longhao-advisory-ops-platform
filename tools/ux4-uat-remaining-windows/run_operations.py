@@ -267,6 +267,9 @@ INT_VERSION_KEYS: frozenset[str] = frozenset((
     "customer_version",
     "contract_version",
     "application_version",
+    "pending_version",
+    "rejected_application_version",
+    "original_contract_version",
     "report_version_number",
     "v1_version_number",
     "v2_version_number",
@@ -469,6 +472,12 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "x6_kpi_no_drill",
     "x7_member_a_feed_data_empty",
     "uc21_return_no_resubmit",
+    "F15_pending_maker_cannot_approve",
+    "F18_owner_cannot_close",
+    "uc21_no_unauthorized_work_items",
+    "uc21_unauthorized_zero_work_items",
+    "F12_member_a_no_b_contract",
+    "F09_no_price_edit_input",
 ))
 COUNT_ONE_CHECKS: frozenset[str] = frozenset((
     "F04_received_once", "checker_sees_approval_control",
@@ -477,6 +486,8 @@ COUNT_ONE_CHECKS: frozenset[str] = frozenset((
     "x8_single_posting_after_replay",
     "x8_data_single_submission_after_replay",
     "x8_data_single_posting_after_replay",
+    "kpi_receipt_dom_count",
+    "model_pub_single_delivery",
 ))
 COUNT_POS_INT_CHECKS: frozenset[str] = frozenset((
     "rendered rows",
@@ -493,7 +504,7 @@ COUNT_NONNEG_INT_CHECKS: frozenset[str] = frozenset((
 MIDNIGHT_COUNT_RE = re.compile(r"^midnight:(?:before|after|midnight):count$")
 REVENUE_JOURNALS_RE = re.compile(r"^revenue:(?:calculated|posted):\d+:journals$")
 POSITIVE_NUMERIC_RE = re.compile(
-    r"^(?:midnight:(?:before|after|midnight):total|cost:(?:shared_research|ai|data|labor|fulfilment|sum))$"
+    r"^(?:midnight:(?:before|after|midnight):total|F21_midnight_(?:before|after)_total|cost:(?:shared_research|ai|data|labor|fulfilment|sum))$"
 )
 BOOL_TRUE_CHECKS: frozenset[str] = frozenset((
     "keyboard_tab_order_recorded",
@@ -954,20 +965,34 @@ def _build_item_contracts(
     for item_id in remaining_ids:
         if item_id.startswith("KPI-"):
             role = str(manual_matrix[item_id]["role"])
+            metric_id = item_id[4:]
             contracts[item_id]["required_roles"] = {role, "compliance-reviewer"}
-            contracts[item_id]["required_http"] = [
+            req_http = [
                 _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role=role),
-                _rule("GET", rf"^/api/v1/analytics/metrics/{re.escape(item_id[4:])}/records$", (200,), role=role),
-                _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"),
+                _rule("GET", rf"^/api/v1/analytics/metrics/{re.escape(metric_id)}/records$", (200,), role=role),
             ]
-            contracts[item_id]["required_dom_checks"] = (
+            req_dom = [
                 "metric", "denominator", "completeness", "source version",
                 "drill heading", "destination heading", "return to F21",
                 "no metrics or records after denial",
-            )
-            contracts[item_id]["required_original_id_keys"] = (
-                "metric", "metric_version", "source_version", "period",
-            )
+            ]
+            req_ids = ["metric", "metric_version", "source_version", "period"]
+            if metric_id == "refund_completion_time":
+                req_http.append(_rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"))
+                req_dom.append("kpi_bound_source_visible")
+                req_ids.append("refund_id")
+            elif metric_id == "automatic_reconciliation_rate":
+                req_dom.append("kpi_bound_source_visible")
+                req_ids.append("settlement_import_id")
+            elif metric_id == "valid_delivery_rate":
+                req_dom.extend(["kpi_bound_source_visible", "kpi_receipt_dom_count"])
+                req_ids.extend(["receipt_id", "receipt_event_id"])
+            elif metric_id == "service_cost_per_customer":
+                req_dom.append("kpi_bound_source_visible")
+            req_http.append(_rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"))
+            contracts[item_id]["required_http"] = req_http
+            contracts[item_id]["required_dom_checks"] = tuple(req_dom)
+            contracts[item_id]["required_original_id_keys"] = tuple(req_ids)
 
     # Interactions (5 items)
     contracts["midnight"]["required_http"] = [
@@ -1061,14 +1086,15 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/customers/([^/]+)/360$", (200,), bind_id_key="customer_id", role="cms-operator"),
     ]
     contracts["flow-model"]["required_dom_checks"] = (
-        "f03_suitability_detail", "upgrade_effective", "upgrade_contract_href", "legendflow_sync",
+        "f03_suitability_detail", "upgrade_effective", "upgrade_contract_href", "model_preceding_contract", "legendflow_sync",
         "model_decision_inbox_visible", "model_version_visible", "model_bundle_visible",
-        "model_publication_visible", "model_delivery_visible", "customer_360_visible",
+        "model_publication_visible", "model_pub_single_delivery", "model_delivery_visible",
+        "model_delivery_state", "model_delivery_receipt", "customer_360_visible",
     )
     contracts["flow-model"]["required_original_id_keys"] = (
         "customer_id", "customer_version", "assessment_id", "application_id",
-        "contract_id", "decision_id", "decision_event_id", "report_version_id", "report_version_number",
-        "bundle_manifest_sha256", "publication_id", "delivery_id",
+        "contract_id", "preceding_contract_id", "decision_id", "decision_event_id", "report_version_id", "report_version_number",
+        "bundle_manifest_sha256", "publication_id", "delivery_id", "receipt_id", "receipt_event_id",
         "evaluation_version", "application_version",
     )
     contracts["flow-standard"]["required_roles"] = {"cms-operator", "analyst-signer", "service-supervisor"}
@@ -1252,6 +1278,8 @@ def _build_item_contracts(
             _rule("POST", r"^/api/v1/subscriptions/applications$", (201,), role="member-a", body_fields={"preceding_contract_id": None, "plan_id": "model_signal"}, body_id_keys={"handoff_id": "handoff_id"}),
             _rule("POST", r"^/api/v1/applications/([^/]+)/withdrawal$", (200,), if_match_from_id_key="before_version", bind_id_key="withdrawn_application_id", role="member-a", body_fields={"reason_code": "member_declined_subscription"}),
             _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="application_id", role="member-a"),
+            _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="rejected_application_id", role="member-a"),
+            _rule("GET", r"^/api/v1/contracts/([^/]+)$", (200,), bind_id_key="contract_id", role="contract-operator"),
         ],
         "F11": [
             _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
@@ -1260,6 +1288,7 @@ def _build_item_contracts(
         "F12": [
             _rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id", role="member-portfolio-advisor"),
             _rule("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", (200,), bind_id_key="contract_id", role="member-b"),
+            _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-a"),
         ],
         "F13": [
             _rule("GET", r"^/api/v1/customers$", (200,), role="cms-operator"),
@@ -1283,6 +1312,7 @@ def _build_item_contracts(
                   body_fields={"requested_amount": {"amount": "100", "currency": "TWD"}},
                   body_id_keys={"original_payment_id": "payment_id"}),
             _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
+            _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="pending_id", role="finance-operator"),
         ],
         "F16": [
             _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
@@ -1299,6 +1329,7 @@ def _build_item_contracts(
             _rule("GET", r"^/api/v1/audit/plans/([^/]+)/samples/([^/]+)/evidence$", (200,),
                   bind_id_keys=("audit_plan_id", "sample_id"), role="internal-auditor"),
             _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="audit-reviewer"),
+            _rule("GET", r"^/api/v1/audit/workspace$", (200,), role="audit-finance-owner"),
         ],
         "F19": [_rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role=str(manual_matrix["F19"]["role"]))],
         "F20": [
@@ -1313,6 +1344,10 @@ def _build_item_contracts(
             _rule("GET", r"^/api/v1/analytics/metrics/automatic_reconciliation_rate/records$", (200,), role="finance-operator"),
             _rule("GET", r"^/api/v1/finance/reconciliation-items$", (200,), role="finance-operator"),
             _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
             _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"),
         ],
     }
@@ -1323,18 +1358,20 @@ def _build_item_contracts(
         "F05": {"analyst", "analyst-reviewer", "compliance-reviewer", "analyst-signer"},
         "F08": {"finance-operator", "finance-checker"},
         "F09": {"sales", "member-a"},
-        "F12": {"member-portfolio-advisor", "member-b"},
+        "F10": {"member-a", "contract-operator"},
+        "F12": {"member-portfolio-advisor", "member-b", "member-a"},
         "F13": {"cms-operator", "member-b"},
         "F14": {"service-agent", "service-supervisor"},
         "F16": {"aml-officer", "aml-supervisor", "sales"},
-        "F18": {"internal-auditor", "audit-reviewer"},
+        "F18": {"internal-auditor", "audit-reviewer", "audit-finance-owner"},
         "F20": {"delivery-operator", "member-a"},
         "F21": {"finance-operator", "compliance-reviewer"},
     }
     screen_dom_checks: dict[str, tuple[str, ...]] = {
         "F01": ("F01_visible", "F01_filter_preserved", "F01_return_focus_scroll", "F01_focus_during_loading", "F01_user_focus",
                 "F01_draft", "F01_returned", "F01_assigned"),
-        "F02": ("F02_visible", "F02_quarantined", "F02_v1_digest", "F02_v2_digest",
+        "F02": ("F02_visible", "F02_quarantined", "F02_quarantined_state", "F02_pending_product", "F02_listing_pending_product",
+                "F02_v1_digest", "F02_v2_digest",
                 "F02_v1_risk", "F02_v2_risk", "F02_v1_disclosure", "F02_v2_disclosure",
                 "F02_pending_research", "F02_pending_compliance", "F02_approved", "F02_paused",
                 "F02_listing_pending_research", "F02_listing_pending_compliance", "F02_listing_approved", "F02_listing_paused"),
@@ -1346,25 +1383,34 @@ def _build_item_contracts(
         "F06": ("F06_visible", "F06_consent", "F06_before", "F06_claimed"),
         "F07": ("F07_visible", "F07_cohort", "F07_sample"),
         "F08": ("F08_visible", "F08_trace_recognition_run", "F08_trace_amounts", "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence", "F08_revenue_visible"),
-        "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied", "F09_capacity", "F09_sales_cannot_order", "F09_no_disabled_purchase"),
+        "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied", "F09_capacity", "F09_sales_cannot_order", "F09_no_disabled_purchase", "F09_no_price_edit_input"),
         "F10": ("F10_error_preserved", "F10_input_kept", "F10_new_app_progress_visible", "F10_withdrawn_visible", "F10_visible",
                 "F10_total_amount", "F10_models_count", "F10_models_visible", "F10_contract_effective", "F10_contract_href",
-                "F10_legendflow_sync", "F10_preceding_contract"),
+                "F10_legendflow_sync", "F10_preceding_contract",
+                "F10_rejected_status", "F10_rejected_preceding_contract", "F10_original_contract_effective", "F10_original_not_terminated"),
         "F11": ("F11_visible", "F11_unknown_notice", "F11_delivered_id", "F11_delivered",
                 "F11_accepted_id", "F11_accepted", "F11_unknown_id", "F11_unknown", "F11_receipt", "F11_entitlement",
                 "F11_publication", "F11_revoked", "F11_replacement_id", "F11_correction"),
-        "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible", "F12_history", "F12_withdraw"),
+        "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible", "F12_history", "F12_withdraw",
+                "F12_member_a_isolated", "F12_member_a_no_b_contract"),
         "F13": ("F13_visible", "F13_contract", "F13_sources", "F13_cross_customer_denied", "F13_no_residual",
                 *(prefix + key for key in CUSTOMER_TABS for prefix in ("F13_", "F13_status_", "F13_summary_", "F13_restricted_", "F13_rows_"))),
         "F14": ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_inbound_visible", "F14_response_draft", "F14_handoff_visible"),
-        "F15": ("F15_visible", "F15_confirmed_state", "F15_journal_visible", "forms_corrected_preview_receipt"),
+        "F15": ("F15_visible", "F15_confirmed_state", "F15_journal_visible", "forms_corrected_preview_receipt",
+                "F15_pending_actors", "F15_pending_maker_cannot_approve"),
         "F16": ("aml_restricted_heading", "F16_payment", "F16_supervisor_case", "sales_neutral_panel", "F16_no_attachments"),
         "F17": ("F17_policy_heading", "F17_policy_tbd", "F17_dedicated_member_portfolio",
                 "F17_reviewed_policy", "F17_maker", "F17_checker"),
-        "F18": ("audit_plans_heading", "F18_event", "F18_paper", "F18_report", "F18_reviewed_report"),
+        "F18": ("audit_plans_heading", "F18_event", "F18_evidence_pack", "F18_paper", "F18_report", "F18_reviewed_report",
+                "F18_remediation_actor", "F18_close_review_actor", "F18_owner_cannot_close", "F18_owner_sees_closed_finding"),
         "F19": ("F19_visible", "F19_person", "F19_approved", "F19_change"),
         "F20": ("F20_original", "F20_query_receipt", "F20_handoff_receipt", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
-        "F21": ("snapshot", "metric", "source version", "denominator", "drill heading", "destination heading", "source route", "return to F21", "f21_denied_visible", "no metrics or records after denial"),
+        "F21": ("snapshot", "metric", "source version", "denominator", "drill heading", "kpi_bound_source_visible",
+                "destination heading", "source route", "return to F21",
+                "F21_unavailable_metric", "F21_unavailable_completeness",
+                "F21_midnight_before_snapshot", "F21_midnight_before_total",
+                "F21_midnight_after_snapshot", "F21_midnight_after_total",
+                "f21_denied_visible", "no metrics or records after denial"),
     }
     screen_id_keys: dict[str, tuple[str, ...]] = {
         "F01": ("case_id", "case_version", "support_case_id", "draft_id", "draft_version", "returned_version",
@@ -1381,20 +1427,24 @@ def _build_item_contracts(
         "F07": ("sales_s01", "rule_version", "offer", "month", "sample", "denominator"),
         "F08": ("reconciliation_id", "review_evidence_id", "checker_id", "before_version", "reconciliation_version", "payment_id", "recognition_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
         "F09": ("models", "matching_version"),
-        "F10": ("application_id", "withdrawn_application_id", "contract_id", "upgrade_contract_id", "models", "before_version", "application_version", "matching_version", "handoff_id"),
+        "F10": ("application_id", "withdrawn_application_id", "rejected_application_id", "contract_id", "upgrade_contract_id",
+                "models", "before_version", "application_version", "rejected_application_version", "original_contract_version",
+                "matching_version", "handoff_id"),
         "F11": ("model_delivery", "private_delivery", "unknown_delivery", "delivery_version", "publication_id",
                 "receipt_id", "event_id", "entitlement_id", "entitlement_version", "correction_id"),
         "F12": ("contract_id", "portfolio_ref", "workspace_version", "authorization_version"),
         "F13": ("customer_id", "contract_id", "customer_version"),
         "F14": ("evidence_id", "source_id", "response_draft_id", "draft_version", "after_note_version", "support_case_id", "complaint_id", "before_version", "case_version"),
-        "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "invoice_version", "refund_version", "preview_sha256", "invoice_line_id", "recognition_id"),
+        "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "pending_prepared_by", "pending_approved_by",
+                "pending_version", "invoice_version", "refund_version", "preview_sha256", "invoice_line_id", "recognition_id"),
         "F16": ("referred_payment_id", "aml_case_id", "aml_version"),
         "F17": ("material_id", "policy_version", "policy_revision_sha256", "material_version", "use_id",
                 "policy_revision", "policy_maker", "policy_checker", "policy_returned_at"),
-        "F18": ("audit_plan_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256"),
+        "F18": ("audit_plan_id", "finding_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256",
+                "remediation_actor_id", "close_reviewer_actor_id"),
         "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id"),
         "F20": ("before_version", "after_query_version", "unknown_delivery", "recovery_version"),
-        "F21": ("metric", "metric_version", "source_version", "period"),
+        "F21": ("metric", "metric_version", "source_version", "period", "settlement_import_id", "unavailable_metric", "midnight_dates"),
     }
     for sid, rules in screen_http.items():
         contracts[sid]["required_http"] = rules
@@ -1580,7 +1630,7 @@ def _build_item_contracts(
         "uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence",
     )
     contracts["UC-15.return"]["required_original_id_keys"] = (
-        "reconciliation_id", "before_version", "reconciliation_version", "review_evidence_id",
+        "settlement_import_id", "reconciliation_id", "before_version", "reconciliation_version", "review_evidence_id",
     )
     contracts["UC-15.recovered"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
@@ -1623,8 +1673,15 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
         _rule("POST", r"^/api/v1/finance/refunds/([^/]+)/approval$", (200,), if_match_from_id_key="before_version", bind_id_key="refund_id", role="finance-checker", body_fields={"decision": "approve"}),
     ]
-    contracts["UC-16.normal"]["required_dom_checks"] = ("uc16_maker_cannot_self_approve", "uc16_approved_state")
-    contracts["UC-16.normal"]["required_original_id_keys"] = ("refund_id", "before_version", "refund_version")
+    contracts["UC-16.normal"]["required_dom_checks"] = (
+        "uc16_pending_amount", "uc16_pending_maker", "uc16_pending_payment",
+        "uc16_pending_allocation_row", "uc16_maker_cannot_self_approve",
+        "uc16_approved_state", "uc16_approved_actors",
+    )
+    contracts["UC-16.normal"]["required_original_id_keys"] = (
+        "refund_id", "payment_id", "invoice_line_id", "recognition_id",
+        "prepared_by", "approved_by", "before_version", "refund_version",
+    )
     contracts["UC-16.exception"]["required_roles"] = {"refund-service", "finance-operator"}
     contracts["UC-16.exception"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)$", (200,), bind_id_key="refund_id", role="refund-service"),
@@ -1823,11 +1880,17 @@ def _build_item_contracts(
     contracts["UC-20.recovered"]["required_dom_checks"] = ("audit_plans_heading", "uc20_finding_closed", "uc20_plan_report_issued", "uc20_board_report_sha")
     contracts["UC-20.recovered"]["required_original_id_keys"] = ("audit_plan_id", "finding_id", "before_version", "after_remediation_version", "after_review_version", "report_sha256", "evidence_pack_sha256", "version")
 
+    contracts["UC-21.entry"]["required_roles"] = {"delivery-operator", "member-a"}
     contracts["UC-21.entry"]["required_http"] = [
         _rule("GET", r"^/api/v1/work-items$", (200,), role="delivery-operator"),
         _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
+        _rule("GET", r"^/api/v1/work-items$", (403,), expected=True, role="member-a"),
     ]
-    contracts["UC-21.entry"]["required_dom_checks"] = ("uc21_unknown_todo_visible", "uc21_selected_delivery", "uc21_selected_unknown")
+    contracts["UC-21.entry"]["required_dom_checks"] = (
+        "uc21_no_unauthorized_work_items", "uc21_unknown_todo_visible",
+        "uc21_selected_delivery", "uc21_selected_unknown",
+        "uc21_unauthorized_role_denied", "uc21_unauthorized_zero_work_items",
+    )
     contracts["UC-21.entry"]["required_original_id_keys"] = ("unknown_delivery", "delivery_version")
     contracts["UC-21.normal"]["required_roles"] = {"delivery-operator", "finance-operator"}
     contracts["UC-21.normal"]["required_http"] = [
@@ -2401,6 +2464,15 @@ EXACT_DOM_FIELDS = {
     "uc16_confirmed_state": "外部成功，已調帳",
     "uc20_finding_closed": "UX4 合成缺失項目 · 中 · 已結案",
     "uc18_entry_scope": "活動／潛在客戶／活動現場 · 既有服務 · 來源 campaign:synthetic-ux18",
+    "F02_quarantined_state": "來源／績效隔離",
+    "F02_pending_product": "待產品核對",
+    "F02_listing_pending_product": "尚未上架",
+    "F10_rejected_status": "拒絕",
+    "F10_original_contract_effective": "effective",
+    "F10_original_not_terminated": "未終止",
+    "F21_unavailable_metric": "不可計算",
+    "F21_unavailable_completeness": "不可計算",
+    "uc21_unauthorized_role_denied": "沒有工作台權限",
 }
 
 MATCHING_REASON_LABELS: frozenset[str] = frozenset((
@@ -2627,7 +2699,36 @@ def _validate_business_dom_values(
             require_exact_str(name, EXACT_DOM_FIELDS[name])
 
     if item_id.startswith("KPI-"):
-        _validate_kpi_dom_checks(item_id, item_id[4:], original_ids, get_dom, get_dom_all, require_exact_str)
+        metric_id = item_id[4:]
+        _validate_kpi_dom_checks(item_id, metric_id, original_ids, get_dom, get_dom_all, require_exact_str)
+        if metric_id == "refund_completion_time":
+            rid = str(original_ids["refund_id"])
+            require(UUID_RE.fullmatch(rid) is not None, f"{item_id}: invalid refund_id {rid!r}")
+            require_contains("kpi_bound_source_visible", f"M14 refund_request {rid}")
+            recs = original_ids.get("records")
+            require(
+                isinstance(recs, list) and any(isinstance(r, dict) and rid in [str(s) for s in (r.get("sources") or [])] for r in recs),
+                f"{item_id}: original_ids.records missing bound refund_id {rid!r}",
+            )
+            require_exact_str("destination", f"#/finance/refunds/{rid}")
+            require_exact_str("source route", f"#/finance/refunds/{rid}")
+        elif metric_id == "automatic_reconciliation_rate":
+            sid = str(original_ids["settlement_import_id"])
+            require(UUID_RE.fullmatch(sid) is not None, f"{item_id}: invalid settlement_import_id {sid!r}")
+            require_contains("kpi_bound_source_visible", f"M14 settlement_import {sid}")
+            recs = original_ids.get("records")
+            require(
+                isinstance(recs, list) and any(isinstance(r, dict) and sid in [str(s) for s in (r.get("sources") or [])] for r in recs),
+                f"{item_id}: original_ids.records missing bound settlement_import_id {sid!r}",
+            )
+        elif metric_id == "valid_delivery_rate":
+            rcpt_id = str(original_ids["receipt_id"])
+            ev_id = str(original_ids["receipt_event_id"])
+            require(UUID_RE.fullmatch(rcpt_id) is not None, f"{item_id}: invalid receipt_id {rcpt_id!r}")
+            require(UUID_RE.fullmatch(ev_id) is not None, f"{item_id}: invalid receipt_event_id {ev_id!r}")
+            require_contains("kpi_bound_source_visible", f"M09 delivery_receipt {rcpt_id}")
+        elif metric_id == "service_cost_per_customer":
+            require_contains("kpi_bound_source_visible", "M13 ")
     elif item_id == "X5":
         require_contains("x5_control_publication", str(original_ids["publication_id"]))
         require_contains("x5_control_delivery", str(original_ids["delivery_id"]))
@@ -2657,15 +2758,47 @@ def _validate_business_dom_values(
         require_exact_str("uc16_contract_visible", str(original_ids["contract_id"]))
         require_contains("uc16_service_line_visible", str(original_ids["invoice_line_id"]))
         require_actual_contains("uc16_service_line_visible", "34285.71 TWD")
+    elif item_id == "UC-16.normal":
+        maker = str(original_ids["prepared_by"])
+        approver = str(original_ids["approved_by"])
+        require(UUID_RE.fullmatch(maker) is not None, f"UC-16.normal: invalid prepared_by {maker!r}")
+        require(UUID_RE.fullmatch(approver) is not None, f"UC-16.normal: invalid approved_by {approver!r}")
+        require(maker != approver, "UC-16.normal: prepared_by and approved_by must be distinct actors")
+        amt_row = get_dom("uc16_pending_amount")
+        amt_val = str(amt_row["actual"])
+        require(
+            amt_row["expected"] == amt_val and re.fullmatch(r"500(?:\.00)? TWD ／ —", amt_val) is not None,
+            f"UC-16.normal: uc16_pending_amount must match 500 TWD ／ —, got {amt_row!r}",
+        )
+        require_exact_str("uc16_pending_maker", f"{maker} ／ 待核准")
+        require_exact_str("uc16_pending_payment", str(original_ids["payment_id"]))
+        alloc_row = get_dom("uc16_pending_allocation_row")
+        alloc_txt = str(alloc_row["actual"])
+        require(
+            _contains_field(alloc_txt, str(original_ids["invoice_line_id"]))
+            and _contains_field(alloc_txt, str(original_ids["recognition_id"]))
+            and re.search(r"500(?:\.00)? TWD", alloc_txt) is not None,
+            f"UC-16.normal: uc16_pending_allocation_row missing invoice_line_id/recognition_id/500 TWD: {alloc_row!r}",
+        )
+        require_exact_str("uc16_approved_actors", f"{maker} ／ {approver}")
     elif item_id == "flow-model":
         require_contains("f03_suitability_detail", "適合度詳情")
         require_exact_str("upgrade_contract_href", f"#/contracts/{original_ids['contract_id']}")
+        require_exact_str("model_preceding_contract", str(original_ids["preceding_contract_id"]))
+        require(str(original_ids["preceding_contract_id"]) != str(original_ids["contract_id"]),
+                "flow-model: preceding_contract_id must differ from upgrade contract_id")
         require_contains("legendflow_sync", f"synthetic-legendflow:{original_ids['application_id']}")
         require_contains("model_decision_inbox_visible", str(original_ids["decision_event_id"]))
         require_contains("model_version_visible", str(original_ids["report_version_id"]))
         require_contains("model_bundle_visible", str(original_ids["bundle_manifest_sha256"]))
         require_contains("model_publication_visible", str(original_ids["publication_id"]))
         require_contains("model_delivery_visible", str(original_ids["delivery_id"]))
+        require_contains("model_delivery_state", "目前狀態：delivered")
+        rcpt_id = str(original_ids["receipt_id"])
+        ev_id = str(original_ids["receipt_event_id"])
+        require(UUID_RE.fullmatch(rcpt_id) is not None, f"flow-model: invalid receipt_id {rcpt_id!r}")
+        require(UUID_RE.fullmatch(ev_id) is not None, f"flow-model: invalid receipt_event_id {ev_id!r}")
+        require_exact_str("model_delivery_receipt", f"回執 {rcpt_id} · 事件 {ev_id}")
         require_contains("customer_360_visible", str(original_ids["customer_id"]))
     elif item_id == "flow-standard":
         require_contains("standard_customer", str(original_ids["customer_id"]))
@@ -2790,6 +2923,7 @@ def _validate_business_dom_values(
         require_contains("F12_portfolio_visible", str(original_ids["portfolio_ref"]))
         require_contains("F12_history", "版本 " + str(original_ids["authorization_version"]))
         require_contains("F12_member_report_visible", "執行狀態未知")
+        require_contains("F12_member_a_isolated", "目前沒有可檢視的親帶契約")
     elif item_id == "F13":
         require_contains("F13_visible", str(original_ids["customer_id"]))
         require_exact_str("F13_contract", str(original_ids["contract_id"]))
@@ -2868,6 +3002,13 @@ def _validate_business_dom_values(
     elif item_id == "F15":
         require_contains("F15_visible", "退款工作佇列")
         require_contains("F15_journal_visible", str(original_ids["journal_id"]))
+        require(str(original_ids["pending_id"]) != str(original_ids["refund_id"]), "F15: pending_id must differ from refund_id")
+        maker = str(original_ids["pending_prepared_by"])
+        approver = str(original_ids["pending_approved_by"])
+        require(UUID_RE.fullmatch(maker) is not None, f"F15: invalid pending_prepared_by {maker!r}")
+        require(UUID_RE.fullmatch(approver) is not None, f"F15: invalid pending_approved_by {approver!r}")
+        require(maker != approver, "F15: pending_prepared_by and pending_approved_by must be distinct actors")
+        require_exact_str("F15_pending_actors", f"{maker} ／ {approver}")
         prev_rows = [a for a in assertions if a["kind"] == "data" and a["check"] == "refund_preview_sha256"]
         require(len(prev_rows) == 1 and prev_rows[0]["actual"] == str(original_ids["preview_sha256"]), "F15: missing/mismatched refund_preview_sha256 data assertion")
     elif item_id == "F16":
@@ -2889,8 +3030,25 @@ def _validate_business_dom_values(
     elif item_id == "F18":
         require_all_contains("audit_plans_heading", "年度／專案稽核")
         require_contains("F18_event", str(original_ids["event_id"]))
+        pack_sha = str(original_ids["evidence_pack_sha256"])
+        require(HEX64.fullmatch(pack_sha) is not None, f"F18: invalid evidence_pack_sha256 {pack_sha!r}")
+        require_contains("F18_evidence_pack", pack_sha)
         for name in ("F18_report", "F18_reviewed_report"):
             require_contains(name, str(original_ids["report_sha256"]))
+        rem_actor = str(original_ids["remediation_actor_id"])
+        close_actor = str(original_ids["close_reviewer_actor_id"])
+        require(UUID_RE.fullmatch(rem_actor) is not None, f"F18: invalid remediation_actor_id {rem_actor!r}")
+        require(UUID_RE.fullmatch(close_actor) is not None, f"F18: invalid close_reviewer_actor_id {close_actor!r}")
+        require(rem_actor != close_actor, "F18: remediation_actor_id and close_reviewer_actor_id must differ")
+        rem_row = get_dom("F18_remediation_actor")
+        rem_txt = str(rem_row["actual"])
+        require(rem_txt.startswith("補正 ") and _contains_field(rem_txt, rem_actor),
+                f"F18: F18_remediation_actor must start with '補正 ' and include {rem_actor!r}, got {rem_row!r}")
+        close_row = get_dom("F18_close_review_actor")
+        close_txt = str(close_row["actual"])
+        require(close_txt.startswith("複查結案 · ") and _contains_field(close_txt, close_actor),
+                f"F18: F18_close_review_actor must start with '複查結案 · ' and include {close_actor!r}, got {close_row!r}")
+        require_contains("F18_owner_sees_closed_finding", "已結案")
     elif item_id == "F19":
         require_contains("F19_visible", "人員資格與權限")
         require_exact_str("F19_person", f"人員 ID {original_ids['staff_id']}・版本 {original_ids['people_version']}")
@@ -2980,6 +3138,37 @@ def _validate_business_dom_values(
         require_exact_str("source route", "#/finance/reconciliation")
         require_contains("snapshot", "Asia/Taipei")
         require_contains("snapshot", str(original_ids["metric_version"]))
+        sid = str(original_ids["settlement_import_id"])
+        require(UUID_RE.fullmatch(sid) is not None, f"F21: invalid settlement_import_id {sid!r}")
+        require_contains("kpi_bound_source_visible", f"M14 settlement_import {sid}")
+        recs = original_ids.get("records")
+        require(
+            isinstance(recs, list) and any(isinstance(r, dict) and sid in [str(s) for s in (r.get("sources") or [])] for r in recs),
+            f"F21: original_ids.records missing bound settlement_import_id {sid!r}",
+        )
+        unavail = str(original_ids["unavailable_metric"])
+        require(unavail in KPI_SPECS and unavail != str(original_ids["metric"]),
+                f"F21: invalid unavailable_metric {unavail!r}")
+        mdates = original_ids["midnight_dates"]
+        require(
+            isinstance(mdates, list) and len(mdates) == 3
+            and all(isinstance(d, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) for d in mdates)
+            and mdates[0] < mdates[1] < mdates[2],
+            f"F21: invalid midnight_dates {mdates!r}",
+        )
+        a_date, b_date, c_date = mdates
+        bef_snap = get_dom("F21_midnight_before_snapshot")
+        aft_snap = get_dom("F21_midnight_after_snapshot")
+        require(f"{a_date} 至 {b_date}（不含）" in str(bef_snap["actual"]) and "Asia/Taipei" in str(bef_snap["actual"]),
+                f"F21: F21_midnight_before_snapshot mismatch: {bef_snap!r}")
+        require(f"{b_date} 至 {c_date}（不含）" in str(aft_snap["actual"]) and "Asia/Taipei" in str(aft_snap["actual"]),
+                f"F21: F21_midnight_after_snapshot mismatch: {aft_snap!r}")
+        bef_tot = get_dom("F21_midnight_before_total")
+        aft_tot = get_dom("F21_midnight_after_total")
+        require(bef_tot["expected"] == 1200 and bef_tot["actual"] == 1200,
+                f"F21: F21_midnight_before_total must be 1200, got {bef_tot!r}")
+        require(aft_tot["expected"] == 108000 and aft_tot["actual"] == 108000,
+                f"F21: F21_midnight_after_total must be 108000, got {aft_tot!r}")
     elif item_id == "F20":
         require_exact_str("F20_original", str(original_ids["unknown_delivery"]))
     elif item_id == "X6":
@@ -3012,6 +3201,14 @@ def _validate_business_dom_values(
             f"F10: F10_legendflow_sync must confirm receipt for {sync_expected_ref!r} without failure, got {sync_row!r}",
         )
         require_exact_str("F10_preceding_contract", str(original_ids["contract_id"]))
+        rej_id = str(original_ids["rejected_application_id"])
+        require(
+            UUID_RE.fullmatch(rej_id) is not None
+            and rej_id != str(original_ids["application_id"])
+            and rej_id != str(original_ids["withdrawn_application_id"]),
+            f"F10: invalid/non-distinct rejected_application_id {rej_id!r}",
+        )
+        require_exact_str("F10_rejected_preceding_contract", str(original_ids["contract_id"]))
     elif item_id == "UC-18.exception":
         require_exact_str("uc18_pending_sha", str(original_ids["revision_sha256"]))
     elif item_id == "UC-18.normal":
@@ -3036,6 +3233,10 @@ def _validate_business_dom_values(
         require_contains("uc16_journal_visible", str(original_ids["journal_id"]))
         require_contains("uc16_receipt_visible", str(original_ids["receipt_id"]))
     elif item_id == "UC-18.return":
+        require(
+            str(original_ids["returned_sha256"]) != str(original_ids["revised_revision_sha256"]),
+            "UC-18.return: revised_revision_sha256 must differ from returned_sha256",
+        )
         v2_row = get_dom("uc18_v2_visible")
         require(
             _has_version_token(str(v2_row["expected"]), "v2")
@@ -3450,6 +3651,7 @@ def _validate_item(
             )
 
         _validate_stateful_writes(item_id, original_ids, http_responses, contract)
+        _validate_expected_clauses(item_id, item, assertions, http_responses, roles_used)
         require(len(roles_used) >= 1, f"{item_id}: passed item requires roles_used")
         invalid_roles = [r for r in roles_used if r not in allowed_roles]
         require(not invalid_roles, f"{item_id}: invalid synthetic role(s) in roles_used: {invalid_roles}")
@@ -3513,35 +3715,863 @@ def _validate_item(
                 f"X9: invalid cross_tenant_identity {cross_id!r} on not_run item",
             )
 
+    _validate_screen_state_coverage(item_id, item, status, assertions)
     return item_id, status
+
+
+HANDOFF_LINKS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
+    ("flow-private", "F12", (("contract_id", "contract_id"), ("portfolio_ref", "portfolio_ref"), ("workspace_version", "workspace_version"), ("authorization_version", "authorization_version"))),
+    ("flow-private", "X2", (("contract_id", "contract_id"), ("authorization_id", "authorization_id"), ("workspace_version", "before_version"))),
+    ("F01", "F14", (("support_case_id", "support_case_id"), ("complaint_id", "complaint_id"))),
+    ("flow-standard", "flow-model", (("contract_id", "preceding_contract_id"),)),
+    ("flow-model", "F05", (("report_version_id", "report_version_id"), ("bundle_manifest_sha256", "bundle_manifest_sha256"))),
+    ("flow-model", "F10", (("application_id", "application_id"), ("contract_id", "upgrade_contract_id"))),
+    ("flow-model", "KPI-valid_delivery_rate", (("receipt_id", "receipt_id"),)),
+    ("flow-standard", "F13", (("customer_id", "customer_id"), ("contract_id", "contract_id"), ("customer_version", "customer_version"))),
+    ("F13", "X4", (("customer_id", "customer_id"), ("contract_id", "original_contract_id"))),
+    ("F10", "X4", (("rejected_application_id", "rejected_application_id"), ("contract_id", "original_contract_id"))),
+    ("forms", "F15", (("payment_id", "payment_id"), ("invoice_line_id", "invoice_line_id"), ("invoice_version", "invoice_version"), ("recognition_id", "recognition_id"))),
+    ("F08", "UC-15.recovered", (("payment_id", "payment_id"), ("recognition_id", "recognition_id"), ("revenue_run_id", "revenue_run_id"))),
+    ("forms", "UC-15.recovered", (("payment_id", "payment_id"), ("recognition_id", "recognition_id"))),
+    ("UC-15.return", "UC-15.recovered", (("settlement_import_id", "settlement_import_id"),)),
+    ("UC-15.recovered", "F15", (("payment_id", "payment_id"), ("recognition_id", "recognition_id"))),
+    ("UC-15.recovered", "UC-16.normal", (("payment_id", "payment_id"), ("recognition_id", "recognition_id"))),
+    ("UC-15.recovered", "KPI-automatic_reconciliation_rate", (("settlement_import_id", "settlement_import_id"),)),
+    ("UC-15.recovered", "F21", (("settlement_import_id", "settlement_import_id"),)),
+    ("midnight", "F21", (("dates", "midnight_dates"),)),
+    ("UC-16.entry", "F15", (("payment_id", "payment_id"), ("invoice_line_id", "invoice_line_id"), ("invoice_version", "invoice_version"))),
+    ("UC-16.entry", "UC-16.normal", (("payment_id", "payment_id"), ("invoice_line_id", "invoice_line_id"))),
+    ("UC-21.normal", "UC-16.recovered", (("kpi_refund_source_id", "refund_id"),)),
+    ("UC-21.recovered", "UC-16.recovered", (("kpi_refund_source_id", "refund_id"),)),
+    ("UC-16.return", "UC-21.return", (("refund_id", "refund_id"), ("recovery_version", "recovery_version"))),
+    ("UC-16.normal", "F15", (("refund_id", "pending_id"), ("prepared_by", "pending_prepared_by"), ("approved_by", "pending_approved_by"))),
+    ("UC-16.recovered", "F15", (("refund_id", "refund_id"), ("refund_version", "refund_version"), ("journal_id", "journal_id"))),
+    ("UC-16.recovered", "KPI-refund_completion_time", (("refund_id", "refund_id"),)),
+    ("UC-17.recovered", "F16", (("aml_case_id", "aml_case_id"), ("case_version", "aml_version"), ("payment_id", "referred_payment_id"))),
+    ("UC-20.recovered", "F18", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "version"), ("report_sha256", "report_sha256"), ("evidence_pack_sha256", "evidence_pack_sha256"))),
+    ("UC-16.entry", "UC-16.exception", (("payment_id", "payment_id"),)),
+    ("UC-16.normal", "UC-16.exception", (("refund_id", "refund_id"), ("refund_version", "before_version"))),
+    ("UC-16.exception", "UC-16.return", (("refund_id", "refund_id"),)),
+    ("UC-17.entry", "UC-17.normal", (("aml_case_id", "aml_case_id"), ("payment_id", "payment_id"), ("aml_version", "before_version"))),
+    ("UC-17.normal", "UC-17.exception", (("aml_case_id", "aml_case_id"), ("payment_id", "payment_id"), ("aml_version", "case_version"))),
+    ("UC-17.exception", "UC-17.return", (("aml_case_id", "aml_case_id"), ("payment_id", "payment_id"), ("case_version", "before_version"))),
+    ("UC-17.return", "UC-17.recovered", (("aml_case_id", "aml_case_id"), ("payment_id", "payment_id"), ("case_version", "before_version"))),
+    ("UC-18.entry", "UC-18.return", (("material_id", "material_id"), ("version", "before_version"), ("revision_sha256", "returned_sha256"))),
+    ("UC-18.return", "UC-18.exception", (("material_id", "material_id"), ("material_version", "version"), ("revised_revision_sha256", "revision_sha256"))),
+    ("UC-18.exception", "UC-18.normal", (("material_id", "material_id"), ("version", "before_version"), ("revision_sha256", "approved_revision_sha256"))),
+    ("UC-18.exception", "F17", (("material_id", "material_id"),)),
+    ("UC-18.return", "UC-18.normal", (("material_id", "material_id"), ("material_version", "before_version"), ("revised_revision_sha256", "approved_revision_sha256"))),
+    ("UC-18.normal", "UC-18.recovered", (("material_id", "material_id"), ("use_id", "use_id"), ("approved_revision_sha256", "approved_revision_sha256"), ("creator_id", "creator_id"), ("reviewer_id", "reviewer_id"), ("material_version", "version"))),
+    ("UC-18.recovered", "F17", (("material_id", "material_id"), ("use_id", "use_id"), ("version", "material_version"))),
+    ("UC-19.entry", "UC-19.normal", (("staff_id", "staff_id"),)),
+    ("UC-19.normal", "UC-19.exception", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "change_version"), ("people_version", "people_version"))),
+    ("UC-19.normal", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("change_version", "before_change_revision"))),
+    ("UC-19.exception", "UC-19.recovered", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "before_staff_revision"))),
+    ("UC-19.recovered", "F19", (("staff_id", "staff_id"), ("change_id", "change_id"), ("people_version", "people_version"), ("change_version", "change_version"))),
+    ("UC-19.return", "F19", (("report_version_id", "report_version_id"),)),
+    ("UC-20.entry", "UC-20.normal", (("audit_plan_id", "audit_plan_id"), ("version", "before_version"))),
+    ("UC-20.entry", "F18", (("sample_id", "sample_id"),)),
+    ("UC-20.normal", "UC-20.exception", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
+    ("UC-20.exception", "UC-20.return", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
+    ("UC-20.return", "UC-20.recovered", (("audit_plan_id", "audit_plan_id"), ("finding_id", "finding_id"), ("version", "before_version"))),
+    ("UC-20.normal", "UC-20.recovered", (("evidence_pack_sha256", "evidence_pack_sha256"),)),
+    ("UC-21.entry", "UC-21.normal", (("unknown_delivery", "unknown_delivery"),)),
+    ("UC-21.normal", "UC-21.exception", (("unknown_delivery", "unknown_delivery"), ("recovery_version", "before_version"))),
+)
+
+
+def _has_handoff_link(item_id: str, other_id: str, key_a: str, key_b: str) -> bool:
+    for src, dst, pairs in HANDOFF_LINKS:
+        if src == item_id and dst == other_id and (key_a, key_b) in pairs:
+            return True
+        if dst == item_id and src == other_id and (key_b, key_a) in pairs:
+            return True
+    return False
+
+
+SEVEN_SCREEN_STATES: tuple[str, ...] = ("正常", "空清單", "載入中", "權限不足", "例外", "結果未知", "恢復")
+
+SCREEN_STATE_COVERAGE: dict[str, dict[str, object]] = {
+    "F02": {
+        "verified": {
+            "正常": {"checks": ("F02_visible", "F02_v1_digest", "F02_v2_digest", "F02_pending_product", "F02_approved"), "summary": "兩版型錄快照、待產品核對與三方依序核准上架"},
+            "例外": {"checks": ("F02_quarantined", "F02_quarantined_state"), "summary": "異常來源快照顯示來源／績效隔離且無上架按鈕"},
+            "恢復": {"checks": ("F02_paused", "F02_listing_paused"), "summary": "核准後暫停上架，不回退舊版"},
+        },
+        "unverified": {
+            "空清單": "合成環境預置兩筆型錄快照，未提供清空後空清單狀態",
+            "載入中": "未於受控 Windows Edge 凍結網路觀測載入中過渡文字",
+            "權限不足": "未切換無型錄權限角色驗證拒讀畫面",
+            "結果未知": "型錄審查為同步模擬寫入，未觸發外部結果未知",
+        },
+    },
+    "F04": {
+        "verified": {
+            "正常": {"checks": ("F04_visible", "F04_event_visible", "F04_assigned", "F04_review"), "summary": "決策來源、補證與指派研究覆核"},
+            "例外": {"checks": ("F04_source", "F04_cannot_take"), "summary": "異雜湊衝突隔離且不可接手"},
+            "恢復": {"checks": ("F04_received_once", "F04_history"), "summary": "補證案重啟、補件並留存歷史"},
+        },
+        "unverified": {
+            "空清單": "合成環境含預置衝突／退件決策，未驗空佇列",
+            "載入中": "未於實機凍結網路觀測載入中過渡狀態",
+            "權限不足": "未切換非研究角色驗證拒讀畫面",
+            "結果未知": "決策案件為內部狀態機，無外部逾時未知結果",
+        },
+    },
+    "F06": {
+        "verified": {
+            "正常": {"checks": ("F06_visible", "F06_consent", "F06_claimed"), "summary": "業務檢視同意證據並接手所派商機"},
+        },
+        "unverified": {
+            "空清單": "合成環境預置商機，未驗空清單畫面",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "權限不足": "未另切換無 CRM 權限角色驗拒讀（亦未於目前條件驗雙業務互隔離）",
+            "例外": "未於本畫面注入重複抑制／撤回同意例外",
+            "結果未知": "商機接手為同步 API，無外部結果未知狀態",
+            "恢復": "未於本畫面觸發錯誤後重試恢復",
+        },
+    },
+    "F07": {
+        "verified": {
+            "正常": {"checks": ("F07_visible", "F07_cohort", "F07_sample"), "summary": "切換來源／規則版本檢視成熟 cohort 樣本與分母"},
+        },
+        "unverified": {
+            "空清單": "未切至無樣本來源驗證空清單畫面",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "權限不足": "未於本畫面切換無績效權限角色驗證拒讀",
+            "例外": "合成環境缺雙版成熟分母比較與分母不足顯示測試",
+            "結果未知": "績效查詢為唯讀聚合，無外部結果未知狀態",
+            "恢復": "未於本畫面觸發載入失敗後重試恢復",
+        },
+    },
+    "F08": {
+        "verified": {
+            "正常": {"checks": ("F08_visible", "F08_trace_recognition_run", "F08_trace_amounts", "F08_revenue_visible"), "summary": "對帳原款扣費與入帳認列批次查詢"},
+            "例外": {"checks": ("uc15_original_source",), "summary": "未配對 1200 TWD 差異獨立列示"},
+            "恢復": {"checks": ("uc15_returned_recorded", "uc15_returned_evidence"), "summary": "覆核員採認時差並重讀同差異證據"},
+        },
+        "unverified": {
+            "空清單": "合成環境含預置對帳差異，未驗空清單畫面",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "權限不足": "未於本項切換非財會角色驗證拒讀（另見 UC-15.entry 財務讀契約 403）",
+            "結果未知": "對帳覆核為同步命令，無外部結果未知狀態",
+        },
+    },
+    "F09": {
+        "verified": {
+            "正常": {"checks": ("F09_sales_plan_visible", "F09_capacity"), "summary": "模型月費 1200.00 TWD 與容量 10 個模型"},
+            "權限不足": {"checks": ("F09_sales_queue_denied", "F09_sales_cannot_order", "F09_no_price_edit_input"), "summary": "業務無申辦佇列權限、無下單鈕且無改價輸入欄"},
+            "例外": {"checks": ("F09_no_disabled_purchase",), "summary": "未核定停用方案無購買按鈕"},
+        },
+        "unverified": {
+            "空清單": "合成目錄含有效與停用方案，未驗空清單狀態",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "結果未知": "方案目錄為唯讀查詢，無外部結果未知狀態",
+            "恢復": "未於本畫面觸發錯誤後重試恢復",
+        },
+    },
+    "F11": {
+        "verified": {
+            "正常": {"checks": ("F11_visible", "F11_delivered_id", "F11_delivered", "F11_accepted_id", "F11_accepted", "F11_receipt", "F11_entitlement"), "summary": "分別檢視已送達與已受理原件、回執及權益快照"},
+            "結果未知": {"checks": ("F11_unknown_id", "F11_unknown", "F11_unknown_notice"), "summary": "結果未知原件顯示僅查詢不重送提示"},
+            "恢復": {"checks": ("F11_replacement_id", "F11_correction", "F11_publication", "F11_revoked"), "summary": "核對更正連結與撤回原發布"},
+        },
+        "unverified": {
+            "空清單": "合成環境含預置交付列，未驗空清單畫面",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "權限不足": "未於本項切換非授權角色驗拒讀（另見 X7）",
+            "例外": "未於本項單獨檢視 expired/failed 失敗交付列",
+        },
+    },
+    "F12": {
+        "verified": {
+            "正常": {"checks": ("F12_contract_visible", "F12_portfolio_visible", "F12_history", "F12_withdraw"), "summary": "顧問與乙檢視親帶契約、投組、授權履歷與撤回鈕"},
+            "空清單": {"checks": ("F12_member_a_isolated", "F12_member_a_no_b_contract"), "summary": "會員甲看到「目前沒有可檢視的親帶契約」且無乙契約"},
+            "權限不足": {"checks": ("F12_member_a_no_b_contract",), "summary": "會員甲不可見會員乙之專屬投組契約"},
+            "結果未知": {"checks": ("F12_member_report_visible",), "summary": "回報區明確顯示「執行狀態未知」區別採納與成交"},
+        },
+        "unverified": {
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "例外": "未於本項觸發授權政策過期或錯誤碼（撤權見 X2）",
+            "恢復": "未於本項觸發讀取失敗後重試恢復",
+        },
+    },
+    "F13": {
+        "verified": {
+            "正常": {"checks": ("F13_visible", "F13_contract", "F13_sources"), "summary": "搜尋合成客戶甲並展開六來源安全摘要"},
+            "權限不足": {"checks": ("F13_cross_customer_denied", "F13_no_residual"), "summary": "會員乙跨戶讀取顯示無權限且無殘留資料"},
+        },
+        "unverified": {
+            "空清單": "合成環境含客戶甲與六來源資料，未驗無結果搜尋",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "例外": "F13 目前於固定 M=7253c900 保留已知產品缺陷 UX4-PROFILE（訊號 15 列 vs 14 筆）",
+            "結果未知": "Customer 360 為內部唯讀彙總，無外部結果未知狀態",
+            "恢復": "未於本項觸發來源異常後重試恢復",
+        },
+    },
+    "F14": {
+        "verified": {
+            "正常": {"checks": ("F14_visible", "F14_inbound_visible", "F14_response_draft"), "summary": "切換顧問與行政佇列、附加來訊並建立回覆草稿"},
+            "例外": {"checks": ("F14_internal_note_separated", "F14_timeline_internal_separated", "F14_handoff_visible"), "summary": "內部筆記與對客時間軸隔離，投訴移交獨立處理"},
+        },
+        "unverified": {
+            "空清單": "合成環境預置客服案與申訴案，未驗空佇列",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "權限不足": "未切換無客服權限角色驗拒讀",
+            "結果未知": "未觸發外寄訊息結果未知（不實際對客寄送）",
+            "恢復": "未於本項觸發錯誤後重試恢復",
+        },
+    },
+    "F16": {
+        "verified": {
+            "正常": {"checks": ("aml_restricted_heading", "F16_payment", "F16_supervisor_case"), "summary": "專責與主管依原付款查閱同版 AML 受限案"},
+            "權限不足": {"checks": ("sales_neutral_panel", "F16_no_attachments"), "summary": "業務僅見申請檢核狀態中性面板且無附件連結"},
+        },
+        "unverified": {
+            "空清單": "合成環境已執行轉介，未驗空清單狀態",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "例外": "未於本畫面單獨注入讀取失敗錯誤狀態（亦未驗名單命中）",
+            "結果未知": "AML 案件查詢為內部受限 API，無外部結果未知狀態",
+            "恢復": "未於本畫面觸發錯誤後重試恢復",
+        },
+    },
+    "F17": {
+        "verified": {
+            "正常": {"checks": ("F17_policy_heading", "F17_dedicated_member_portfolio"), "summary": "已核定之親帶服務閘門維持允許顯示與啟用"},
+            "例外": {"checks": ("F17_policy_tbd", "F17_reviewed_policy", "F17_maker", "F17_checker"), "summary": "送審中／退回制度顯示公司核定 TBD 並關閉顯示與啟用"},
+        },
+        "unverified": {
+            "空清單": "合成環境含預置素材與制度版次，未驗空清單",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "權限不足": "未於本項切換非合規角色驗拒讀（見 UC-18.exception）",
+            "結果未知": "制度與素材覆核為同步命令，無外部結果未知狀態",
+            "恢復": "未於本項驗證退修後重新核定開放閘門",
+        },
+    },
+    "F18": {
+        "verified": {
+            "正常": {"checks": ("audit_plans_heading", "F18_event", "F18_evidence_pack", "F18_paper", "F18_report", "F18_reviewed_report"), "summary": "內稽與複查員查閱抽樣原證據、證據包、底稿與董事會報告"},
+            "權限不足": {"checks": ("F18_owner_cannot_close",), "summary": "受查責任人畫面無「提交獨立複查」按鈕"},
+            "恢復": {"checks": ("F18_remediation_actor", "F18_close_review_actor", "F18_owner_sees_closed_finding"), "summary": "驗證補正與複查結案 actor_id 相異且受查人可見已結案"},
+        },
+        "unverified": {
+            "空清單": "合成環境含預置稽核計畫與缺失，未驗空工作區",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "例外": "未於本項注入讀取失敗或逾時錯誤",
+            "結果未知": "稽核證據包為內部封存，無外部結果未知狀態",
+        },
+    },
+    "F19": {
+        "verified": {
+            "正常": {"checks": ("F19_visible", "F19_person", "F19_approved", "F19_change"), "summary": "人資檢視人員版次與已核准交易申報紀錄"},
+        },
+        "unverified": {
+            "空清單": "合成環境含預置人員清單，未驗空清單狀態",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "權限不足": "未於本項切換非授權角色驗拒讀",
+            "例外": "固定 M 未預置利衝／到期 ready_to_sign 簽署件（UC-19.exception 為 not_run）",
+            "結果未知": "人員異動為同步命令，無外部結果未知狀態",
+            "恢復": "固定 M 缺可改派第二位合資格人員待簽件（UC-19.return 為 not_run）",
+        },
+    },
+    "F21": {
+        "verified": {
+            "正常": {"checks": ("snapshot", "metric", "source version", "denominator", "drill heading", "kpi_bound_source_visible", "destination heading", "source route", "return to F21", "F21_midnight_before_snapshot", "F21_midnight_before_total", "F21_midnight_after_snapshot", "F21_midnight_after_total"), "summary": "套用期間、下鑽回跳並切換台北午夜前後期間"},
+            "權限不足": {"checks": ("f21_denied_visible", "no metrics or records after denial"), "summary": "合規覆核員遭拒讀且零指標與明細殘留"},
+            "例外": {"checks": ("F21_unavailable_metric", "F21_unavailable_completeness"), "summary": "缺值指標顯示「不可計算」而非 0"},
+        },
+        "unverified": {
+            "空清單": "未於本項查詢無任何來源紀錄之空白日期區間",
+            "載入中": "未於實機凍結網路觀測載入中狀態",
+            "結果未知": "KPI 為唯讀查詢，無外部結果未知狀態",
+            "恢復": "未於本項觸發 API 失敗後重試恢復",
+        },
+    },
+}
+
+
+def _strip_clause_punct(text: str) -> str:
+    return re.sub(r"[，。；、：\s]+", "", text)
+
+
+def _clause(
+    clause: str,
+    checks: tuple[str, ...],
+    source: str,
+    roles: tuple[str, ...],
+    http: tuple[tuple[str, str, str | None], ...] = (),
+    handoff_proof: tuple[str, tuple[str, str]] | None = None,
+) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "clause": clause,
+        "checks": checks,
+        "source": source,
+        "roles": roles,
+        "http": http,
+    }
+    if handoff_proof is not None:
+        entry["handoff_proof"] = handoff_proof
+    return entry
+
+
+def _build_expected_clauses(
+    remaining_ids: tuple[str, ...],
+    manual_matrix: dict[str, dict[str, object]],
+) -> dict[str, dict[str, object]]:
+    clauses_map: dict[str, tuple[dict[str, object], ...]] = {}
+
+    # 13 KPI items
+    for item_id in remaining_ids:
+        if not item_id.startswith("KPI-"):
+            continue
+        metric_id = item_id[4:]
+        role = str(manual_matrix[item_id]["role"])
+        exp = str(manual_matrix[item_id]["expected"])
+        if metric_id == "valid_delivery_rate":
+            clauses_map[item_id] = (
+                _clause(
+                    "同事件回執僅計一次",
+                    ("kpi_bound_source_visible", "kpi_receipt_dom_count"),
+                    "F21 下鑽 .analytics-drill M09 delivery_receipt 與實機回執數",
+                    (role,),
+                    (("GET", rf"^/api/v1/analytics/metrics/{re.escape(metric_id)}/records$", role),),
+                    ("flow-model", ("receipt_id", "receipt_id")),
+                ),
+                _clause(
+                    "依本輪期間重算分母",
+                    ("metric", "denominator", "completeness", "source version", "drill heading", "destination heading", "return to F21", "no metrics or records after denial"),
+                    "F21 指標列、來源明細與越權拒絕",
+                    (role, "compliance-reviewer"),
+                    (("GET", r"^/api/v1/analytics/metrics$", role), ("GET", r"^/api/v1/analytics/metrics$", "compliance-reviewer")),
+                ),
+            )
+        else:
+            tail = exp.split("。", 1)[1]
+            tail_checks: tuple[str, ...] = ("drill heading", "source version", "denominator")
+            tail_http: tuple[tuple[str, str, str | None], ...] = (
+                ("GET", rf"^/api/v1/analytics/metrics/{re.escape(metric_id)}/records$", role),
+            )
+            tail_proof: tuple[str, tuple[str, str]] | None = None
+            tail_source = "F21 下鑽 .analytics-drill 來源明細"
+            if metric_id == "refund_completion_time":
+                tail_checks = ("kpi_bound_source_visible", "destination", "source route")
+                tail_http = (
+                    ("GET", rf"^/api/v1/analytics/metrics/{re.escape(metric_id)}/records$", role),
+                    ("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"),
+                )
+                tail_proof = ("UC-16.recovered", ("refund_id", "refund_id"))
+                tail_source = "F21 下鑽 M14 refund_request 與原退款 impact"
+            elif metric_id == "automatic_reconciliation_rate":
+                tail_checks = ("kpi_bound_source_visible", "drill heading")
+                tail_proof = ("UC-15.recovered", ("settlement_import_id", "settlement_import_id"))
+                tail_source = "F21 下鑽 M14 settlement_import 原結算批號"
+            elif metric_id == "service_cost_per_customer":
+                tail_checks = ("kpi_bound_source_visible", "metric", "completeness")
+                tail_source = "F21 下鑽 M13 履約來源與「不可計算」缺值呈現"
+            clauses_map[item_id] = (
+                _clause(
+                    "指標與當輪明細可互查",
+                    ("metric", "denominator", "completeness", "source version", "drill heading", "destination heading", "return to F21", "no metrics or records after denial"),
+                    "F21 指標列、來源下鑽、回跳與越權拒絕",
+                    (role, "compliance-reviewer"),
+                    (("GET", r"^/api/v1/analytics/metrics$", role), ("GET", r"^/api/v1/analytics/metrics$", "compliance-reviewer")),
+                ),
+                _clause(tail, tail_checks, tail_source, (role,), tail_http, tail_proof),
+            )
+
+    # 5 Interactions
+    clauses_map["keyboard"] = (
+        _clause("焦點可見且不搶回", ("keyboard_tab_order_recorded", "keyboard_after_query_return_ok", "keyboard_return_focus_visible"), "F01/F20 鍵盤 Tab 序與返回焦點", ("service-agent", "delivery-operator"), (("GET", r"^/api/v1/operations/recovery$", "delivery-operator"), ("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "delivery-operator"))),
+    )
+    clauses_map["forms"] = (
+        _clause("拒絕保留輸入", ("forms_blank_error", "forms_format_error_preserved", "forms_format_input_kept", "forms_missing_recognition", "forms_cross_field_input_kept"), "F03/F10/F15 欄位錯誤提示與保留原輸入值", ("member-a", "finance-operator"), (("POST", r"^/api/v1/subscriptions/applications$", "member-a"), ("POST", r"^/api/v1/finance/refunds/preview$", "finance-operator"))),
+        _clause("改正才可送", ("forms_corrected_preview_receipt", "forms_f15_visible", "refund_preview_sha256"), "F15 修正認列後退款試算回執與 preview_sha256", ("finance-operator",), (("POST", r"^/api/v1/finance/refunds/preview$", "finance-operator"),)),
+    )
+    clauses_map["handoff"] = (
+        _clause("自核或失效皆拒絕", ("maker_cannot_self_approve_refund", "checker_sees_approval_control", "handoff_unauthorized_denied", "handoff_stale_version_412_visible", "handoff_complaint_section", "handoff_complaint_queue"), "退款自核/越權 403、恢復 412 與申訴交接佇列", ("finance-operator", "finance-checker", "sales", "delivery-operator", "service-supervisor"), (("GET", r"^/api/v1/finance/refunds/([^/]+)(?:/impact)?$", "sales"), ("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "delivery-operator"))),
+    )
+    clauses_map["receipts"] = (
+        _clause("精確簽版與逐人回執一致", ("receipts_model_version", "receipts_bundle_sha", "receipts_publication_visible", "receipts_model_delivery", "audit_plans_heading", "receipts_audit_pack_sha", "receipts_audit_events_visible", "receipts_outbox", "receipts_audit_pack_sha_valid"), "F05 簽版、發布、交付、稽核封包重算 SHA-256 與 outbox", ("analyst", "service-agent", "delivery-operator", "internal-auditor"), (("GET", r"^/api/v1/report-versions/([^/]+)$", "analyst"), ("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"), ("GET", r"^/api/v1/audit/plans/([^/]+)$", "internal-auditor"), ("GET", r"^/api/v1/audit/events$", "internal-auditor"))),
+    )
+    clauses_map["midnight"] = (
+        _clause("排他迄日與三筆收款相符", ("midnight:before:total", "midnight:after:total", "midnight:midnight:total", "midnight:midnight:payment_ids", "cost:sum", "revenue:posted:3:total"), "F21 台北午夜前後/跨日實收與 M14 已過帳批次", ("finance-operator",), (("GET", r"^/api/v1/analytics/metrics$", "finance-operator"), ("GET", r"^/api/v1/analytics/service-economics$", "finance-operator"), ("GET", r"^/api/v1/finance/revenue-runs/([^/]+)$", "finance-operator"))),
+    )
+
+    # 5 Flows
+    clauses_map["flow-model"] = (
+        _clause("同甲原約接新約", ("f03_suitability_detail", "upgrade_effective", "upgrade_contract_href", "model_preceding_contract", "legendflow_sync", "customer_360_visible"), "F03 評估、升級申辦原約/新約連結與 Customer 360", ("suitability-reviewer", "member-a", "cms-operator"), (("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", "member-a"), ("GET", r"^/api/v1/customers/([^/]+)/360$", "cms-operator")), ("flow-standard", ("preceding_contract_id", "contract_id"))),
+        _clause("模型事件到唯一受理", ("model_decision_inbox_visible", "model_version_visible", "model_bundle_visible", "model_publication_visible", "model_pub_single_delivery", "model_delivery_visible", "model_delivery_state", "model_delivery_receipt"), "決策事件、簽章版、發布、唯一交付數=1、delivered 狀態與回執/事件", ("research-supervisor", "analyst", "service-agent", "delivery-operator"), (("GET", r"^/api/v1/decision-cases/([^/]+)$", "research-supervisor"), ("GET", r"^/api/v1/report-versions/([^/]+)$", "analyst"), ("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"))),
+    )
+    clauses_map["flow-standard"] = (
+        _clause("甲同服務履約 35 分鐘", ("standard_customer", "fulfillment_35_min", "fulfillment_contract_service", "cost_unavailable_no_invented_rate", "standard_cost_drill_visible"), "Customer 360、F14 35 分鐘工時與 F21 每戶成本不可計算來源", ("cms-operator", "analyst-signer", "service-supervisor"), (("GET", r"^/api/v1/customers/([^/]+)/360$", "cms-operator"), ("GET", r"^/api/v1/service-cases/([^/]+)$", "analyst-signer"), ("GET", r"^/api/v1/analytics/metrics/service_cost_per_customer/records$", "service-supervisor"))),
+    )
+    clauses_map["flow-private"] = (
+        _clause("乙原授權連同一事件及收件人", ("advisor_sees_portfolio", "supervisor_sees_portfolio", "private_auth_history_visible", "private_adoption_not_execution", "member_a_isolated", "private_version_visible", "private_bundle_visible", "private_delivery_visible"), "F12 授權履歷、甲隔離、補研簽版與乙單筆交付", ("member-portfolio-advisor", "member-portfolio-supervisor", "member-b", "member-a", "analyst", "delivery-operator"), (("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", "member-b"), ("GET", r"^/api/v1/member-portfolio-workspaces$", "member-a"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"))),
+    )
+    clauses_map["flow-sales"] = (
+        _clause("分派本身不計獎金", ("worklist_s01_visible", "funnel_screening_visible", "sales_cohort_version", "sales_mature_cohort_visible"), "S01-S07 工作清單、篩選品質與成熟 cohort 分母", ("sales-supervisor",), (("GET", r"^/api/v1/crm/sources/S01/cohorts$", "sales-supervisor"),)),
+        _clause("原商機另追成交", ("sales_opportunity_visible", "sales_opportunity_converted", "sales_upgrade_denominator_visible", "sales_renewal_denominator_visible", "sales_economics_visible", "sales_contribution_visible"), "業務機會已轉換、升級/續約分母與收入貢獻", ("sales", "sales-supervisor", "finance-operator"), (("GET", r"^/api/v1/crm/opportunities/([^/]+)$", "sales"), ("GET", r"^/api/v1/analytics/service-economics$", "finance-operator"))),
+    )
+    clauses_map["flow-control"] = (
+        _clause("原付款連退款及 AML 轉介", ("flow_control_payment", "flow_control_economics", "flow_control_refund", "flow_control_commission_trace", "flow_control_commission_reversal_visible", "flow_control_commission_run_visible", "flow_control_commission_recipient_visible", "flow_control_commission_reversal_amount_visible", "flow_control_aml_case", "flow_control_sales_neutral_aml"), "付款追溯、退款分錄、獎金沖回與 AML 受限/中性視圖", ("finance-operator", "aml-officer", "sales"), (("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", "finance-operator"), ("GET", r"^/api/v1/commissions/refunds/([^/]+)/trace$", "finance-operator"), ("GET", r"^/api/v1/aml/cases$", "aml-officer"), ("GET", r"^/api/v1/aml/check-statuses$", "sales"))),
+        _clause("封包有獨立覆核", ("flow_control_material_visible", "flow_control_audit_pack_sha", "flow_control_people_visible", "flow_control_recovery_visible"), "素材 v2、稽核證據包 SHA-256、資格與恢復清單", ("compliance-reviewer", "internal-auditor", "compliance-supervisor", "finance-checker"), (("GET", r"^/api/v1/audit/plans/([^/]+)$", "internal-auditor"), ("GET", r"^/api/v1/people/staff$", "compliance-supervisor"))),
+    )
+
+    # 21 Screens
+    clauses_map["F01"] = (
+        _clause("service-agent-2 退回 support.draft", ("F01_draft", "F01_returned", "F01_approval_id"), "F14 回覆草稿核定退回紀錄與 approval_id", ("service-agent-2",), (("POST", r"^/api/v1/service-response-drafts/([^/]+)/approval$", "service-agent-2"),)),
+        _clause("service-supervisor 指派 complaint", ("F01_assigned",), "F14 申訴指派獨立承辦 header", ("service-supervisor",), (("POST", r"^/api/v1/service-cases/([^/]+)/assignment$", "service-supervisor"),)),
+        _clause("返回不搶焦點", ("F01_visible", "F01_filter_preserved", "F01_return_focus_scroll", "F01_focus_during_loading", "F01_user_focus"), "F01 工作清單篩選、捲動與載入中移焦結果", ("service-agent",), (("GET", r"^/api/v1/work-items$", "service-agent"),)),
+    )
+    clauses_map["F02"] = (
+        _clause("隔離版無上架動作", ("F02_quarantined", "F02_quarantined_state", "F02_isolated_id"), "F02 快照 v1 狀態「來源／績效隔離」與按鈕數=0", ("research-supervisor",), (("GET", r"^/api/v1/catalog/portfolios$", "research-supervisor"),)),
+        _clause("新版待產品驗證", ("F02_pending_product", "F02_listing_pending_product", "F02_pending_research", "F02_pending_compliance", "F02_approved", "F02_paused"), "F02 快照 v2 初始「待產品核對／尚未上架」與三方審查流程", ("product-operator", "research-supervisor", "compliance-reviewer"), (("POST", r"^/api/v1/catalog/portfolios/([^/]+)/reviews$", "product-operator"), ("POST", r"^/api/v1/catalog/portfolios/([^/]+)/reviews$", "research-supervisor"), ("POST", r"^/api/v1/catalog/portfolios/([^/]+)/reviews$", "compliance-reviewer"))),
+    )
+    clauses_map["F03"] = (
+        _clause("輸入甲 customer_id 後符合", ("F03_visible", "F03_eligible_visible"), "F03 查詢客戶甲後「符合資格」模型列", ("suitability-reviewer",), (("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", "suitability-reviewer"),)),
+        _clause("排除及待確認分列", ("F03_exclusion_visible", "F03_needs_review_visible"), "F03「已排除」與「需釐清」相異模型列", ("suitability-reviewer",), (("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", "suitability-reviewer"),)),
+    )
+    clauses_map["F04"] = (
+        _clause("衝突無法接手", ("F04_visible", "F04_source", "F04_cannot_take"), "F04 異 hash 隔離中與接手按鈕數=0", ("research-supervisor",), (("GET", r"^/api/v1/decision-cases/([^/]+)$", "research-supervisor"),)),
+        _clause("補證案可退來源", ("F04_before", "F04_after", "F04_received_once", "F04_event_visible", "F04_assigned", "F04_review", "F04_review_href", "F04_history"), "F04 補證案重啟、補研、指派與研究覆核連結", ("research-supervisor",), (("POST", r"^/api/v1/decision-cases/([^/]+)/actions$", "research-supervisor"),)),
+    )
+    clauses_map["F05"] = (
+        _clause("異人審查及簽驗對應精確版本", ("F05_visible", "f05_source_download_sha256", "f05_diff_visible", "f05_signer_preview_visible", "f05_signed_version", "f05_signed_bundle", "f05_signed_report"), "F05 草稿編修、專業/法遵覆核、簽署預覽與既簽包摘要", ("analyst", "analyst-reviewer", "compliance-reviewer", "analyst-signer"), (("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", "analyst-reviewer"), ("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", "compliance-reviewer"), ("GET", r"^/api/v1/report-versions/([^/]+)$", "analyst-signer"))),
+    )
+    clauses_map["F06"] = (
+        _clause("每個人只見自己商機", ("F06_visible", "F06_consent", "F06_before", "F06_claimed"), "F06 來源清單同意證據與業務接手後 owner", ("sales",), (("GET", r"^/api/v1/crm/opportunities/([^/]+)$", "sales"), ("POST", r"^/api/v1/crm/opportunities/([^/]+)/next-actions$", "sales"))),
+    )
+    clauses_map["F07"] = (
+        _clause("未成熟分母不併入成熟樣本", ("F07_visible", "F07_cohort", "F07_sample"), "F07 成熟 cohort 標籤與樣本／分母", ("sales-supervisor",), (("GET", r"^/api/v1/crm/sources/S01/cohorts$", "sales-supervisor"),)),
+    )
+    clauses_map["F08"] = (
+        _clause("原款扣費後與入帳相符", ("F08_visible", "F08_trace_amounts", "F08_trace_recognition_run", "F08_revenue_visible"), "F08 付款追溯總額/費用/淨額與同批認列", ("finance-operator",), (("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", "finance-operator"), ("GET", r"^/api/v1/finance/revenue-runs/([^/]+)$", "finance-operator"))),
+        _clause("未配對獨立列", ("uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence"), "F08 差異來源、覆核證據與採認狀態", ("finance-checker",), (("POST", r"^/api/v1/finance/reconciliation-items/([^/]+)/resolution$", "finance-checker"),)),
+    )
+    clauses_map["F09"] = (
+        _clause("模型月費 1200", ("F09_sales_plan_visible", "F09_capacity"), "F09 模型訊號訂閱價格 1200.00 TWD／月與容量", ("sales",), (("GET", r"^/api/v1/subscriptions/plans$", "sales"),)),
+        _clause("且無改價權", ("F09_sales_queue_denied", "F09_sales_cannot_order", "F09_no_disabled_purchase", "F09_no_price_edit_input"), "F09 業務無權佇列、無下單鈕、無停用方案鈕與無改價輸入", ("sales", "member-a"), (("GET", r"^/api/v1/applications$", "sales"), ("GET", r"^/api/v1/subscriptions/plans$", "member-a"))),
+    )
+    clauses_map["F10"] = (
+        _clause("兩模型 2400", ("F10_error_preserved", "F10_input_kept", "F10_new_app_progress_visible", "F10_withdrawn_visible", "F10_visible", "F10_total_amount", "F10_models_count", "F10_models_visible", "F10_contract_effective", "F10_contract_href", "F10_legendflow_sync", "F10_preceding_contract"), "F10 格式錯保值、新稿撤回、升級案 2400.00 TWD／兩模型／已生效／回執", ("member-a",), (("POST", r"^/api/v1/subscriptions/applications$", "member-a"), ("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", "member-a"))),
+        _clause("拒絕另案不影響原契約", ("F10_rejected_status", "F10_rejected_preceding_contract", "F10_original_contract_effective", "F10_original_not_terminated"), "F10 開啟 upgrade.rejected 驗拒絕，再由 contract-operator 驗原約仍 effective/未終止", ("member-a", "contract-operator"), (("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", "member-a"), ("GET", r"^/api/v1/contracts/([^/]+)$", "contract-operator")), ("X4", ("rejected_application_id", "rejected_application_id"))),
+    )
+    clauses_map["F11"] = (
+        _clause("受理未必送達", ("F11_visible", "F11_delivered_id", "F11_delivered", "F11_accepted_id", "F11_accepted", "F11_receipt", "F11_entitlement"), "F11 分列 delivered 與 accepted 原件、回執與權益快照", ("delivery-operator",), (("GET", r"^/api/v1/deliveries$", "delivery-operator"),)),
+        _clause("結果未知只查原件", ("F11_unknown_id", "F11_unknown", "F11_unknown_notice", "F11_publication", "F11_revoked", "F11_replacement_id", "F11_correction"), "F11 結果未知提示僅查原件、更正連結與原發布狀態", ("delivery-operator", "service-agent"), (("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"),)),
+    )
+    clauses_map["F12"] = (
+        _clause("投組只綁乙", ("F12_contract_visible", "F12_portfolio_visible", "F12_history", "F12_withdraw", "F12_member_a_isolated", "F12_member_a_no_b_contract"), "F12 顧問/乙檢視原授權，並切換甲驗證無乙契約", ("member-portfolio-advisor", "member-b", "member-a"), (("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", "member-b"), ("GET", r"^/api/v1/member-portfolio-workspaces$", "member-a")), ("flow-private", ("contract_id", "contract_id"))),
+        _clause("採納非成交", ("F12_member_report_visible",), "F12 會員乙回報區顯示「執行狀態未知」", ("member-b",), (("GET", r"^/api/v1/member-portfolio-workspaces/([^/]+)$", "member-b"),)),
+    )
+    clauses_map["F13"] = (
+        _clause("客戶來源可追", ("F13_visible", "F13_contract", "F13_sources", *(prefix + key for key in CUSTOMER_TABS for prefix in ("F13_", "F13_status_", "F13_summary_", "F13_rows_"))), "F13 六來源狀態、摘要筆數與列數一致（已知 M 缺陷 UX4-PROFILE）", ("cms-operator",), (("GET", r"^/api/v1/customers/([^/]+)/360$", "cms-operator"),)),
+        _clause("且依職權遮罩", ("F13_cross_customer_denied", "F13_no_residual", *("F13_restricted_" + key for key in CUSTOMER_TABS)), "F13 無敏感欄位表頭且會員乙跨戶拒讀無殘留", ("member-b",), (("GET", r"^/api/v1/customers/([^/]+)/360$", "member-b"),)),
+    )
+    clauses_map["F14"] = (
+        _clause("顧問履約與行政案件分開", ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_inbound_visible", "F14_response_draft"), "F14 雙佇列切換、內部筆記與對客來訊分離、回覆草稿", ("service-agent",), (("POST", r"^/api/v1/service-cases/([^/]+)/interactions$", "service-agent"), ("POST", r"^/api/v1/service-cases/([^/]+)/response-drafts$", "service-agent"))),
+        _clause("投訴待獨立人", ("F14_handoff_visible",), "F14 申訴案件顯示「獨立法遵／申訴」", ("service-supervisor",), (("GET", r"^/api/v1/service-cases/([^/]+)$", "service-supervisor"),)),
+    )
+    clauses_map["F15"] = (
+        _clause("原案已確認", ("F15_visible", "F15_confirmed_state", "F15_journal_visible", "forms_corrected_preview_receipt", "refund_preview_sha256"), "F15 試算回執、原退款「外部成功，已調帳」與調帳分錄", ("finance-operator",), (("POST", r"^/api/v1/finance/refunds/preview$", "finance-operator"), ("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"))),
+        _clause("待核案僅異人可核決", ("F15_pending_actors", "F15_pending_maker_cannot_approve"), "F15 開 pending impact 驗製作/核准人 ID 相異，製作人無「送出覆核決定」鈕", ("finance-operator",), (("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"),), ("UC-16.normal", ("pending_id", "refund_id"))),
+    )
+    clauses_map["F16"] = (
+        _clause("付款轉介只向專責揭露", ("aml_restricted_heading", "F16_payment", "F16_supervisor_case", "sales_neutral_panel", "F16_no_attachments"), "F16 專責/主管受限視圖與業務中性面板無附件", ("aml-officer", "aml-supervisor", "sales"), (("GET", r"^/api/v1/aml/cases/([^/]+)$", "aml-officer"), ("GET", r"^/api/v1/aml/cases/([^/]+)$", "aml-supervisor"), ("GET", r"^/api/v1/aml/check-statuses$", "sales"))),
+    )
+    clauses_map["F17"] = (
+        _clause("送審中不可套用未核用途", ("F17_policy_heading", "F17_policy_tbd", "F17_dedicated_member_portfolio", "F17_reviewed_policy", "F17_maker", "F17_checker"), "F17 制度異人退回紀錄、模型 TBD 關閉與親帶仍允許", ("compliance-reviewer",), (("GET", r"^/api/v1/compliance/policies$", "compliance-reviewer"),), ("UC-18.exception", ("material_id", "material_id"))),
+    )
+    clauses_map["F18"] = (
+        _clause("封包可查", ("audit_plans_heading", "F18_event", "F18_evidence_pack", "F18_paper", "F18_report", "F18_reviewed_report"), "F18 稽核樣本、證據包 SHA-256、底稿與董事會報告", ("internal-auditor", "audit-reviewer"), (("GET", r"^/api/v1/audit/plans/([^/]+)/samples/([^/]+)/evidence$", "internal-auditor"), ("GET", r"^/api/v1/audit/plans/([^/]+)$", "audit-reviewer"))),
+        _clause("受查人不得核結", ("F18_remediation_actor", "F18_close_review_actor", "F18_owner_cannot_close", "F18_owner_sees_closed_finding"), "F18 補正與複查結案 actor_id 相異，audit-finance-owner 無「提交獨立複查」鈕", ("audit-finance-owner", "audit-reviewer"), (("GET", r"^/api/v1/audit/workspace$", "audit-finance-owner"),), ("UC-20.recovered", ("finding_id", "finding_id"))),
+    )
+    clauses_map["F19"] = (
+        _clause("資格具期限", ("F19_visible", "F19_person"), "F19 人員資格與權限頁面之人員 ID 與版次", ("hr-operator",), (("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-operator"),)),
+        _clause("迴避後不可繼續處理", ("F19_approved", "F19_change"), "F19 已核准交易申報與異動紀錄（需 UC-19.return 改派前提）", ("hr-operator",), (("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-operator"),), ("UC-19.return", ("report_version_id", "report_version_id"))),
+    )
+    clauses_map["F20"] = (
+        _clause("查原及交接不重送", ("F20_original", "F20_query_receipt", "F20_handoff_receipt", "F20_same_focus", "F20_dual_scroll_restored"), "F20 查原/交接回執、同列焦點與雙容器捲動還原", ("delivery-operator",), (("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "delivery-operator"),)),
+        _clause("切角色不殘留", ("no_residual_recovery_rows_after_switch",), "F20 切換 member-a 後佇列零列殘留", ("member-a",), (("GET", r"^/api/v1/operations/recovery$", "member-a"),)),
+    )
+    clauses_map["F21"] = (
+        _clause("同期間同版可回查", ("snapshot", "metric", "source version", "denominator", "drill heading", "kpi_bound_source_visible", "destination heading", "source route", "return to F21", "F21_midnight_before_snapshot", "F21_midnight_before_total", "F21_midnight_after_snapshot", "F21_midnight_after_total", "f21_denied_visible", "no metrics or records after denial"), "F21 同版下鑽綁原批號、切換 midnight.dates 台北午夜前後期間及拒讀", ("finance-operator", "compliance-reviewer"), (("GET", r"^/api/v1/analytics/metrics/automatic_reconciliation_rate/records$", "finance-operator"), ("GET", r"^/api/v1/analytics/service-economics$", "finance-operator"), ("GET", r"^/api/v1/analytics/metrics$", "compliance-reviewer")), ("UC-15.recovered", ("settlement_import_id", "settlement_import_id"))),
+        _clause("缺值不補零", ("F21_unavailable_metric", "F21_unavailable_completeness"), "F21 有權角色下缺值指標顯示「不可計算」且非 0", ("finance-operator",), (("GET", r"^/api/v1/analytics/metrics$", "finance-operator"),)),
+    )
+
+    # 10 Cross
+    clauses_map["X1"] = (
+        _clause("同版多名各有回執", ("x1_model_delivery_visible", "x1_multi_recipient_deliveries_visible", "x1_multi_recipient_content_match", "x1_distinct_acceptance_ids", "x1_delivery_not_presumed"), "F11 同發布多名訂戶內容雜湊與相異受理 ID", ("service-agent", "delivery-operator"), (("GET", r"^/api/v1/publications/([^/]+)$", "service-agent"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"))),
+    )
+    clauses_map["X2"] = (
+        _clause("甲及撤權後原受派人無權", ("x2_member_a_empty", "x2_member_b_has_contract", "x2_withdrawal_confirmed", "x2_advisor_revoked", "x2_supervisor_revoked"), "F12 甲空清單、乙撤權、顧問與主管皆無權", ("member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"), (("GET", r"^/api/v1/member-portfolio-workspaces$", "member-a"), ("POST", r"^/api/v1/member-portfolio-workspaces/([^/]+)/authorization$", "member-b"), ("GET", r"^/api/v1/member-portfolio-workspaces$", "member-portfolio-advisor"))),
+    )
+    clauses_map["X3"] = (
+        _clause("不適合不得推薦", ("x3_assessment_visible", "x3_no_match_empty_candidates", "x3_no_choices", "x3_empty_table"), "F03 無匹配、無選擇鈕與空表", ("suitability-reviewer",), (("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", "suitability-reviewer"),)),
+    )
+    clauses_map["X4"] = (
+        _clause("拒絕案保留有效原約", ("x4_rejected_status", "x4_original_effective", "x4_service", "x4_right", "x4_decision", "x4_not_terminated"), "F10 拒絕申辦與契約作業員檢視原約 effective/active/未終止", ("member-a", "contract-operator"), (("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", "member-a"), ("GET", r"^/api/v1/contracts/([^/]+)$", "contract-operator"))),
+    )
+    clauses_map["X5"] = (
+        _clause("未凍結不可發布", ("x5_draft_visible", "x5_v1_returned_visible", "x5_stale_review_412_visible", "x5_current_version", "x5_freeze_label", "x5_scope_pending_visible", "x5_control_publication", "x5_control_delivery", "x5_draft_cannot_freeze", "x5_zero_publication_for_draft", "x5_zero_delivery_for_draft"), "F05 退回、舊版 412、範圍未定凍結禁用與發布/交付零筆", ("analyst", "analyst-reviewer", "service-agent", "delivery-operator"), (("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", "analyst-reviewer"), ("GET", r"^/api/v1/publications$", "service-agent"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"))),
+    )
+    clauses_map["X6"] = (
+        _clause("查原時撤權不得殘留", ("x6_sign_disabled", "x6_return_same_row", "x6_revoked_alert", "x6_original_id", "x6_return_focus_visible", "x6_return_collapsed", "x6_single_lookup_post", "x6_no_residual_actions", "x6_no_m07_panels", "x6_kpi_no_drill", "x6_no_residual_rows", "x6_no_residual_facts", "x6_version_denied", "x6_kpi_denied", "x6_reviewer_sees_pending", "x6_reviewer_original_id"), "F20 查中撤權、焦點還原、無殘留與 KPI 拒讀", ("compliance-reviewer", "analyst-reviewer"), (("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "compliance-reviewer"), ("GET", r"^/api/v1/report-versions/([^/]+)$", "compliance-reviewer"), ("GET", r"^/api/v1/analytics/metrics$", "compliance-reviewer"))),
+    )
+    clauses_map["X7"] = (
+        _clause("失權後僅該戶拒讀", ("x7_delivery_visible", "x7_revoke_effective", "x7_member_a_denied", "x7_member_a_feed_empty", "x7_member_b_still_readable"), "F11 撤甲權益、甲拒讀與 feed 空、乙仍可讀", ("delivery-operator", "member-a", "member-b"), (("POST", r"^/api/v1/(?:entitlements|deliveries)/([^/]+)/(?:revoke|revocations)$", "delivery-operator"), ("GET", r"^/api/v1/deliveries/([^/]+)$", "member-a"), ("GET", r"^/api/v1/deliveries/([^/]+)$", "member-b"))),
+    )
+    clauses_map["X8"] = (
+        _clause("重放不重複出款或入帳", ("x8_same_lookup_key", "x8_pending_unknown", "x8_no_resubmit_button", "x8_confirmed_single_journal", "x8_single_submission_after_replay", "x8_single_posting_after_replay"), "F15 同鍵查原、回調重放與單次提交/入帳", ("finance-operator",), (("POST", r"^/api/v1/finance/refunds/([^/]+)/(?:callback|webhook|replay)$", "finance-operator"), ("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"))),
+    )
+    clauses_map["X9"] = (
+        _clause("非專責不得讀取", ("x9_officer_sees_case", "x9_supervisor_sees_case", "x9_sales_denied_aml_case", "x9_sales_no_restricted_attachment", "x9_sales_neutral_panel", "x9_cross_tenant_not_found"), "F16 專責/主管可讀、業務拒讀與第二租戶 404", ("aml-officer", "aml-supervisor", "sales"), (("GET", r"^/api/v1/aml/cases/([^/]+)$", "aml-officer"), ("GET", r"^/api/v1/aml/cases/([^/]+)$", "sales"))),
+    )
+    clauses_map["X10"] = (
+        _clause("改規則不改舊分母", ("x10_v2_approved_visible", "x10_funnel_v1", "x10_v1_mature_denominator_visible", "x10_v2_mature_denominator_visible", "x10_marketing_no_drill_link"), "F07 雙控核准 v2、保留 v1 與兩版成熟分母、行銷無下鑽", ("sales-supervisor", "sales-supervisor-2", "marketing"), (("POST", r"^/api/v1/crm/sources/S01/rules$", "sales-supervisor-2"), ("GET", r"^/api/v1/crm/sources/S01/cohorts$", "marketing"))),
+    )
+
+    # 35 UC-15..21
+    clauses_map["UC-15.entry"] = (
+        _clause("原發票連到原約", ("uc15_contract_link_visible", "uc15_contract_operator_reads_effective"), "F08 付款追溯契約連結、財務拒讀 403 與契約作業員讀 effective", ("finance-operator", "contract-operator"), (("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", "finance-operator"), ("GET", r"^/api/v1/contracts/([^/]+)$", "finance-operator"), ("GET", r"^/api/v1/contracts/([^/]+)$", "contract-operator"))),
+    )
+    clauses_map["UC-15.normal"] = (
+        _clause("36000 減費 720 等於 35280", ("uc15_gross_36000", "uc15_fee_720", "uc15_net_35280"), "F08 付款追溯清算總額、費用與淨額", ("finance-operator",), (("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", "finance-operator"),)),
+    )
+    clauses_map["UC-15.exception"] = (
+        _clause("未配對 1200 留待處理", ("uc15_unmatched_discrepancy", "uc15_unmatched_source_id", "uc15_unmatched_source_state"), "F08 差異清單 1200 TWD 與 open 狀態", ("finance-operator",), (("GET", r"^/api/v1/finance/reconciliation-items/([^/]+)/source$", "finance-operator"),)),
+    )
+    clauses_map["UC-15.return"] = (
+        _clause("退回保留原批次", ("uc15_original_source", "uc15_returned_recorded", "uc15_returned_evidence"), "F08 覆核退回並重讀同 settlement_import_id 差異來源", ("finance-checker",), (("POST", r"^/api/v1/finance/reconciliation-items/([^/]+)/resolution$", "finance-checker"),), ("UC-15.recovered", ("settlement_import_id", "settlement_import_id"))),
+    )
+    clauses_map["UC-15.recovered"] = (
+        _clause("查得到原認列與結帳期間", ("uc15_trace_recognition_run", "uc15_revenue_run_posted", "uc15_revenue_run_manifest_sha", "uc15_period_close_visible", "uc15_accounting_export_id", "uc15_accounting_export_balanced", "uc15_accounting_export_sha", "uc15_f21_reconciliation_detail_visible", "uc15_f21_settlement_source_visible"), "F08/F21 認列批次、結帳期間、借貸平衡匯出與來源批號", ("finance-operator",), (("GET", r"^/api/v1/finance/revenue-runs/([^/]+)$", "finance-operator"), ("GET", r"^/api/v1/finance/period-closes$", "finance-operator"), ("GET", r"^/api/v1/finance/accounting-exports/([^/]+)$", "finance-operator"), ("GET", r"^/api/v1/analytics/metrics/automatic_reconciliation_rate/records$", "finance-operator"))),
+    )
+    clauses_map["UC-16.entry"] = (
+        _clause("原付款與服務一致", ("uc16_payment_visible", "uc16_contract_visible", "uc16_service_line_visible"), "F15 原付款 Trace、原契約與原發票服務明細列", ("finance-operator",), (("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", "finance-operator"),)),
+    )
+    clauses_map["UC-16.normal"] = (
+        _clause("試算摘要綁待核案", ("uc16_pending_amount", "uc16_pending_maker", "uc16_pending_payment", "uc16_pending_allocation_row"), "F15 待核案 500 TWD、製作人、原付款與原發票/認列分配列（M 無 preview_sha256）", ("finance-operator",), (("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"),), ("UC-16.entry", ("invoice_line_id", "invoice_line_id"))),
+        _clause("且不可自核", ("uc16_maker_cannot_self_approve", "uc16_approved_state", "uc16_approved_actors"), "F15 製作人無覆核鈕、覆核員核准後顯示相異製作/核准人 ID", ("finance-operator", "finance-checker"), (("POST", r"^/api/v1/finance/refunds/([^/]+)/approval$", "finance-checker"),)),
+    )
+    clauses_map["UC-16.exception"] = (
+        _clause("原案只送一次", ("uc16_timeout_unknown", "uc16_no_resubmit_button"), "F15 送出逾時後進度未知且無重送按鈕", ("refund-service", "finance-operator"), (("POST", r"^/api/v1/finance/refunds/([^/]+)/execution$", "refund-service"), ("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"))),
+    )
+    clauses_map["UC-16.return"] = (
+        _clause("交接沿用同一查詢鍵", ("uc16_same_lookup_key_after_handoff",), "F20 查原、交接並由覆核員核對原查詢鍵指紋", ("finance-operator", "finance-checker"), (("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "finance-operator"), ("GET", r"^/api/v1/operations/recovery/([^/]+)$", "finance-checker"))),
+    )
+    clauses_map["UC-16.recovered"] = (
+        _clause("同筆確認只入帳一次", ("uc16_confirmed_state", "uc16_journal_visible", "uc16_receipt_visible", "uc16_single_journal_entry"), "F15 已確認退款狀態、分錄 ID、回執 ID 與單一分錄計數=1", ("finance-operator",), (("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", "finance-operator"),)),
+    )
+    clauses_map["UC-17.entry"] = (
+        _clause("轉介連原付款", ("uc17_referral_received", "uc17_case_links_payment"), "F16 轉介收件與專責依原付款查案", ("finance-operator", "aml-officer"), (("POST", r"^/api/v1/aml/payment-referrals$", "finance-operator"), ("GET", r"^/api/v1/aml/cases/([^/]+)$", "aml-officer"))),
+    )
+    clauses_map["UC-17.normal"] = (
+        _clause("專責可查附件", ("uc17_edd_recorded", "uc17_restricted_evidence_id", "uc17_restricted_evidence_preview"), "F16 展開受限證據引用驗資產 ID 與預覽文字", ("aml-officer",), (("POST", r"^/api/v1/aml/cases/([^/]+)/actions$", "aml-officer"),)),
+    )
+    clauses_map["UC-17.exception"] = (
+        _clause("一般人不可讀內文", ("uc17_sales_denied_case",), "F16 業務讀受限案遭拒 403/404 且無內文洩露", ("aml-officer", "sales"), (("GET", r"^/api/v1/aml/cases/([^/]+)$", "sales"),)),
+    )
+    clauses_map["UC-17.return"] = (
+        _clause("補調查留主管理由", ("uc17_escalate_recorded", "uc17_return_reason_visible"), "F16 專責上呈與主管退補理由紀錄", ("aml-officer", "aml-supervisor"), (("POST", r"^/api/v1/aml/cases/([^/]+)/decision$", "aml-supervisor"),)),
+    )
+    clauses_map["UC-17.recovered"] = (
+        _clause("一般介面只有中性結果", ("uc17_re_escalate_recorded", "uc17_neutral_status_only", "uc17_no_restricted_note_leak"), "F16 覆核後業務中性狀態面板無受限文字/ID 洩露", ("aml-officer", "aml-supervisor", "sales"), (("GET", r"^/api/v1/aml/check-statuses$", "sales"),)),
+    )
+    clauses_map["UC-18.entry"] = (
+        _clause("送審版與用途可查", ("uc18_material_submitted", "uc18_sha_visible", "uc18_entry_scope"), "F17 待覆核素材 v1、SHA-256 與用途範圍", ("compliance-reviewer",), (("GET", r"^/api/v1/compliance/materials/([^/]+)$", "compliance-reviewer"),)),
+    )
+    clauses_map["UC-18.normal"] = (
+        _clause("僅核准用途可留回執", ("uc18_approved_saved", "uc18_use_recorded"), "F17 異人核准後記錄核准用途使用回執", ("compliance-reviewer", "marketing"), (("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", "compliance-reviewer"), ("POST", r"^/api/v1/compliance/materials/([^/]+)/uses$", "marketing"))),
+    )
+    clauses_map["UC-18.exception"] = (
+        _clause("越用途被拒", ("uc18_pending_status", "uc18_pending_scope", "uc18_pending_sha", "uc18_no_usage", "uc18_marketing_cannot_decide", "uc18_no_receipt"), "F17 送審中不可登記使用、行銷無覆核權且零使用回執", ("marketing",), (("GET", r"^/api/v1/compliance/materials/([^/]+)$", "marketing"),)),
+    )
+    clauses_map["UC-18.return"] = (
+        _clause("修訂建立新摘要", ("uc18_returned_state", "uc18_v2_visible", "uc18_v2_submitted"), "F17 退修後建 v2 並驗新舊 revision SHA-256 相異", ("compliance-reviewer", "marketing"), (("POST", r"^/api/v1/compliance/materials/([^/]+)/versions$", "marketing"), ("POST", r"^/api/v1/compliance/materials/([^/]+)/submissions$", "marketing"))),
+    )
+    clauses_map["UC-18.recovered"] = (
+        _clause("獨立再核且重放不重計", ("uc18_recovered_history", "uc18_replay_denied", "uc18_use_id", "uc18_use_sha", "uc18_use_scope"), "F17 同用途重送 409、維持 1 筆使用紀錄與覆核者再查", ("marketing", "compliance-reviewer"), (("POST", r"^/api/v1/compliance/materials/([^/]+)/uses$", "marketing"), ("GET", r"^/api/v1/compliance/materials/([^/]+)$", "compliance-reviewer"))),
+    )
+    clauses_map["UC-19.entry"] = (
+        _clause("簽署人資格有起迄", ("uc19_people_visible", "uc19_signer_id_visible", "uc19_signer_roles_visible", "uc19_review_due_visible", "uc19_qual_effective_visible", "uc19_qual_valid_until"), "F19 選 analyst_signer 驗複核期限與已核准資格起迄", ("hr-operator",), (("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-operator"),)),
+    )
+    clauses_map["UC-19.normal"] = (
+        _clause("交易申報可追溯", ("uc19_trade_submitted",), "F19 本人提交個人交易申報並重讀版次 +1", ("analyst-signer",), (("POST", r"^/api/v1/people/staff/([^/]+)/changes$", "analyst-signer"),)),
+    )
+    clauses_map["UC-19.exception"] = (
+        _clause("到期或利衝不可簽", ("uc19_hr_people_visible", "uc19_self_pending", "uc19_self_cannot_approve_own_change", "uc19_blocked_title", "uc19_signing_block", "uc19_no_sign_link"), "F19 無法自核且利衝/到期件無簽署連結", ("hr-operator", "analyst-signer"), (("GET", r"^/api/v1/people/staff/([^/]+)$", "analyst-signer"),)),
+    )
+    clauses_map["UC-19.return"] = (
+        _clause("原承辦不再可處理", ("uc19_recuse_recorded", "uc19_reassign_recorded", "uc19_reassigned_assignee_visible"), "F19 迴避並改派給相異合資格承辦人", ("analyst-signer", "research-supervisor"), (("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", "analyst-signer"), ("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", "research-supervisor"))),
+    )
+    clauses_map["UC-19.recovered"] = (
+        _clause("異人核准後依現權讀取", ("uc19_compliance_supervisor_view", "uc19_independent_approved", "uc19_hr_supervisor_view", "uc19_hr_sees_approved"), "F19 合規主管核准後由人資主管重查已核准申報", ("compliance-supervisor", "hr-supervisor"), (("POST", r"^/api/v1/people/changes/([^/]+)/decision$", "compliance-supervisor"), ("GET", r"^/api/v1/people/staff/([^/]+)$", "hr-supervisor"))),
+    )
+    clauses_map["UC-20.entry"] = (
+        _clause("核定範圍內才可選樣", ("audit_plans_heading", "uc20_scope_sha256", "uc20_scope_approved", "uc20_scope_target", "uc20_sample_in_scope"), "F18 範圍 SHA-256、核定紀錄與樣本主體吻合核定範圍", ("internal-auditor",), (("GET", r"^/api/v1/audit/plans/([^/]+)/samples/([^/]+)/evidence$", "internal-auditor"),)),
+    )
+    clauses_map["UC-20.normal"] = (
+        _clause("封包摘要固定", ("audit_plans_heading", "uc20_evidence_pack_sha"), "F18 證據包 SHA-256、底稿與缺失建立", ("internal-auditor",), (("POST", r"^/api/v1/audit/plans/([^/]+)/workpapers$", "internal-auditor"), ("POST", r"^/api/v1/audit/plans/([^/]+)/findings$", "internal-auditor"))),
+    )
+    clauses_map["UC-20.exception"] = (
+        _clause("受查人不能核結", ("uc20_owner_cannot_close_finding", "uc20_remediation_submitted"), "F18 audit-finance-owner 無「提交獨立複查」鈕並僅能送改善", ("audit-finance-owner",), (("POST", r"^/api/v1/audit/plans/([^/]+)/findings/([^/]+)/remediation$", "audit-finance-owner"),)),
+    )
+    clauses_map["UC-20.return"] = (
+        _clause("改善有責任人", ("audit_plans_heading", "uc20_finding_returned", "uc20_finding_owner"), "F18 退回補正缺失顯示責任人", ("audit-reviewer",), (("POST", r"^/api/v1/audit/plans/([^/]+)/findings/([^/]+)/review$", "audit-reviewer"),)),
+    )
+    clauses_map["UC-20.recovered"] = (
+        _clause("獨立複核後可查報告", ("audit_plans_heading", "uc20_finding_closed", "uc20_plan_report_issued", "uc20_board_report_sha"), "F18 獨立複查結案後報告已留存與 64-hex 報告 SHA-256", ("audit-finance-owner", "audit-reviewer", "internal-auditor"), (("POST", r"^/api/v1/audit/plans/([^/]+)/findings/([^/]+)/review$", "audit-reviewer"), ("POST", r"^/api/v1/audit/plans/([^/]+)/reports$", "internal-auditor"))),
+    )
+    clauses_map["UC-21.entry"] = (
+        _clause("待辦只見授權原件", ("uc21_no_unauthorized_work_items", "uc21_unknown_todo_visible", "uc21_selected_delivery", "uc21_selected_unknown", "uc21_unauthorized_role_denied", "uc21_unauthorized_zero_work_items"), "F01 交付員待辦全屬發布與交付並開原交付，member-a 查 work-items 遭 403 且零列", ("delivery-operator", "member-a"), (("GET", r"^/api/v1/work-items$", "delivery-operator"), ("GET", r"^/api/v1/deliveries$", "delivery-operator"), ("GET", r"^/api/v1/work-items$", "member-a"))),
+    )
+    clauses_map["UC-21.normal"] = (
+        _clause("交付 ID 與原件相符", ("uc21_original_delivery_matches", "snapshot", "uc21_kpi_unknown_resolution_receipt", "uc21_kpi_refund_source_visible"), "F20 原物件 ID 與 F21 Unknown 未解時間來源", ("delivery-operator", "finance-operator"), (("GET", r"^/api/v1/operations/recovery/([^/]+)$", "delivery-operator"), ("GET", r"^/api/v1/analytics/metrics/unknown_resolution_time/records$", "finance-operator"))),
+    )
+    clauses_map["UC-21.exception"] = (
+        _clause("unknown 查原仍未知", ("uc21_still_unknown_not_failed",), "F20 查原後仍顯示結果未知", ("delivery-operator",), (("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "delivery-operator"),)),
+    )
+    clauses_map["UC-21.return"] = (
+        _clause("交接有責任人且不重送", ("uc21_refund_id_preserved", "uc21_handoff_role", "uc21_lookup_timeline_entry", "uc21_handoff_timeline_entry", "uc21_return_no_resubmit"), "F20 交接角色財務覆核員、查原/交接時間軸與無重送鈕", ("finance-checker",), (("GET", r"^/api/v1/operations/recovery/([^/]+)$", "finance-checker"),)),
+    )
+    clauses_map["UC-21.recovered"] = (
+        _clause("查同一原鍵成功", ("uc21_return_same_row", "uc21_return_focus_visible", "uc21_return_scroll_restored", "uc21_recoverable_original_id", "uc21_recoverable_succeeded_state", "uc21_recoverable_original_id_after"), "F20 返回焦點捲動、同原鍵查詢成功狀態", ("delivery-operator",), (("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", "delivery-operator"),)),
+        _clause("不重送", ("uc21_absent_from_unknown_queue", "uc21_live_access_denied_zero_rows"), "F20 原列離開未知佇列且無權角色零列", ("delivery-operator", "member-a"), (("GET", r"^/api/v1/operations/recovery$", "member-a"),)),
+        _clause("另列退款 KPI", ("uc21_kpi_unknown_resolution_receipt", "uc21_kpi_refund_source_visible"), "F21 Unknown 未解時間來源紀錄", ("finance-operator",), (("GET", r"^/api/v1/analytics/metrics/unknown_resolution_time/records$", "finance-operator"),)),
+        _clause("不能代替原交付", ("uc21_recoverable_original_id_after", "uc21_kpi_refund_source_visible"), "退款來源 ID 與已恢復原交付 ID 相異", ("delivery-operator", "finance-operator"), (), ("UC-16.recovered", ("kpi_refund_source_id", "refund_id"))),
+    )
+
+    result: dict[str, dict[str, object]] = {}
+    for item_id in remaining_ids:
+        require(item_id in clauses_map, f"EXPECTED_CLAUSES missing item: {item_id}")
+        result[item_id] = {
+            "expected": str(manual_matrix[item_id]["expected"]),
+            "clauses": clauses_map[item_id],
+        }
+    return result
+
+
+EXPECTED_CLAUSES = _build_expected_clauses(SCOPES["remaining-all"], _MANUAL_MATRIX_CACHE)  # type: ignore[arg-type]
+
+
+def _verify_expected_clauses_definition() -> None:
+    require(set(EXPECTED_CLAUSES) == set(SCOPES["remaining-all"]), "EXPECTED_CLAUSES must cover exact 89 remaining items")
+    for item_id, entry in EXPECTED_CLAUSES.items():
+        matrix_expected = str(_MANUAL_MATRIX_CACHE[item_id]["expected"])
+        require(entry["expected"] == matrix_expected, f"EXPECTED_CLAUSES[{item_id}].expected disagrees with manual_matrix.json")
+        clauses = entry["clauses"]
+        require(isinstance(clauses, tuple) and len(clauses) >= 1, f"EXPECTED_CLAUSES[{item_id}] has empty clauses")
+        joined = _strip_clause_punct("".join(str(c["clause"]) for c in clauses))
+        expected_norm = _strip_clause_punct(matrix_expected)
+        require(
+            joined == expected_norm,
+            f"EXPECTED_CLAUSES[{item_id}] clauses do not cover exact expected text: joined={joined!r} expected={expected_norm!r}",
+        )
+        contract = ITEM_CONTRACTS[item_id]
+        for c in clauses:
+            require(isinstance(c["checks"], tuple) and len(c["checks"]) >= 1, f"{item_id}: clause missing checks: {c!r}")
+            require(isinstance(c["roles"], tuple) and len(c["roles"]) >= 1, f"{item_id}: clause missing roles: {c!r}")
+            require(isinstance(c["source"], str) and c["source"].strip() != "", f"{item_id}: clause missing source: {c!r}")
+            for role in c["roles"]:
+                require(role in contract["required_roles"], f"{item_id}: clause role {role!r} not in required_roles")
+            for http_spec in c["http"]:
+                method, path_desc, role = http_spec
+                require(
+                    any(
+                        r["method"] == method and r["path_desc"] == path_desc and (role is None or r.get("role") == role)
+                        for r in contract["required_http"]
+                    ),
+                    f"{item_id}: clause http {http_spec!r} not backed by required_http",
+                )
+            proof = c.get("handoff_proof")
+            if proof is not None:
+                other_id, (key_a, key_b) = proof
+                require(
+                    _has_handoff_link(item_id, other_id, key_a, key_b),
+                    f"{item_id}: clause handoff_proof {proof!r} not bound in HANDOFF_LINKS",
+                )
+
+
+def _verify_screen_state_coverage_definition() -> None:
+    expected_seven = {k for k in SCOPES["remaining-all"] if "逐驗適用狀態" in str(_MANUAL_MATRIX_CACHE[k]["action"])}
+    require(set(SCREEN_STATE_COVERAGE) == expected_seven, "SCREEN_STATE_COVERAGE must match exact 7-state F items")
+    state_set = set(SEVEN_SCREEN_STATES)
+    for item_id, spec in SCREEN_STATE_COVERAGE.items():
+        verified = spec["verified"]
+        unverified = spec["unverified"]
+        require(set(verified) & set(unverified) == set(), f"{item_id}: overlapping verified/unverified states")
+        require(set(verified) | set(unverified) == state_set, f"{item_id}: verified+unverified must cover all 7 states")
+        req_dom = set(ITEM_CONTRACTS[item_id]["required_dom_checks"])
+        for st, meta in verified.items():
+            require(meta["checks"] and all(chk in req_dom for chk in meta["checks"]),
+                    f"{item_id}: state {st!r} cites non-required check(s): {meta['checks']!r}")
+        for st, reason in unverified.items():
+            require(isinstance(reason, str) and reason.strip() != "",
+                    f"{item_id}: unverified state {st!r} missing reason")
+
+
+_verify_expected_clauses_definition()
+_verify_screen_state_coverage_definition()
+
+
+def _validate_expected_clauses(
+    item_id: str,
+    item: dict[str, object],
+    assertions: list[dict[str, object]],
+    http_responses: list[dict[str, object]],
+    roles_used: list[str],
+) -> None:
+    spec = EXPECTED_CLAUSES[item_id]
+    require(
+        item.get("expected") == spec["expected"],
+        f"{item_id}: expected text mismatch against manual_matrix.json: got {item.get('expected')!r}",
+    )
+    req_dom = set(ITEM_CONTRACTS[item_id]["required_dom_checks"])
+    by_check: dict[str, list[dict[str, object]]] = {}
+    for a in assertions:
+        by_check.setdefault(str(a["check"]), []).append(a)
+    role_set = set(roles_used)
+    for clause in spec["clauses"]:  # type: ignore[union-attr]
+        label = str(clause["clause"])
+        for chk in clause["checks"]:
+            rows = by_check.get(chk, [])
+            require(
+                len(rows) >= 1 and all(r.get("passed") is True for r in rows),
+                f"{item_id}: clause {label!r} missing passing check {chk!r}",
+            )
+            if chk in req_dom:
+                require(
+                    all(_is_visible_dom_assertion(r) for r in rows),
+                    f"{item_id}: clause {label!r} check {chk!r} must be visible DOM assertion",
+                )
+            for r in rows:
+                _check_non_null_non_empty_value(item_id, chk, "expected", r.get("expected"))
+                _check_non_null_non_empty_value(item_id, chk, "actual", r.get("actual"))
+        for role in clause["roles"]:
+            require(
+                role in role_set,
+                f"{item_id}: clause {label!r} missing required role {role!r} in roles_used={roles_used}",
+            )
+        for method, path_desc, role in clause["http"]:
+            path_re = re.compile(path_desc)
+            require(
+                any(
+                    resp.get("method") == method
+                    and path_re.fullmatch(str(resp.get("path", ""))) is not None
+                    and (role is None or resp.get("role") == role)
+                    for resp in http_responses
+                ),
+                f"{item_id}: clause {label!r} missing matching HTTP {method} {path_desc} role={role!r}",
+            )
+
+
+def _validate_screen_state_coverage(
+    item_id: str,
+    item: dict[str, object],
+    status: str,
+    assertions: list[dict[str, object]],
+) -> None:
+    if item_id not in SCREEN_STATE_COVERAGE:
+        return
+    cov = item.get("screen_state_coverage")
+    require(
+        isinstance(cov, dict) and set(cov) == {"verified", "unverified", "not_claimed_full"},
+        f"{item_id}: missing or invalid screen_state_coverage (must declare verified/unverified/not_claimed_full)",
+    )
+    verified = cov["verified"]
+    unverified = cov["unverified"]
+    require(isinstance(verified, dict) and isinstance(unverified, dict),
+            f"{item_id}: screen_state_coverage verified/unverified must be objects")
+    require(set(verified) & set(unverified) == set(),
+            f"{item_id}: screen_state_coverage verified/unverified overlap")
+    require(set(verified) | set(unverified) == set(SEVEN_SCREEN_STATES),
+            f"{item_id}: screen_state_coverage must account for all 7 states")
+    require(isinstance(cov["not_claimed_full"], bool),
+            f"{item_id}: screen_state_coverage.not_claimed_full must be bool")
+    if unverified:
+        require(cov["not_claimed_full"] is True,
+                f"{item_id}: screen_state_coverage.not_claimed_full must be True when unverified states exist")
+    spec = SCREEN_STATE_COVERAGE[item_id]
+    if status == "passed":
+        require(set(verified) == set(spec["verified"]),
+                f"{item_id}: passed screen_state_coverage.verified mismatch: expected {sorted(spec['verified'])}, got {sorted(verified)}")
+        require(set(unverified) == set(spec["unverified"]),
+                f"{item_id}: passed screen_state_coverage.unverified mismatch: expected {sorted(spec['unverified'])}, got {sorted(unverified)}")
+    else:
+        require(set(verified) <= set(spec["verified"]),
+                f"{item_id}: cannot claim unverified state(s) as verified: {sorted(set(verified) - set(spec['verified']))}")
+        passing_dom = {str(a["check"]) for a in assertions if _is_visible_dom_assertion(a)}
+        for st in verified:
+            req_checks = spec["verified"][st]["checks"]
+            require(all(chk in passing_dom for chk in req_checks),
+                    f"{item_id}: claimed verified state {st!r} lacks passing DOM checks")
+
+
+def _build_default_screen_state_coverage(item_id: str, status: str, assertions: list[dict[str, object]]) -> dict[str, object]:
+    spec = SCREEN_STATE_COVERAGE[item_id]
+    passing_dom = {str(a["check"]) for a in assertions if _is_visible_dom_assertion(a)}
+    verified: dict[str, str] = {}
+    unverified: dict[str, str] = {}
+    for st in SEVEN_SCREEN_STATES:
+        if st in spec["verified"]:
+            meta = spec["verified"][st]
+            if status == "passed" or all(chk in passing_dom for chk in meta["checks"]):
+                verified[st] = str(meta["summary"])
+            else:
+                unverified[st] = f"本輪項目狀態為 {status}，未完成該狀態斷言"
+        else:
+            unverified[st] = str(spec["unverified"][st])
+    return {"verified": verified, "unverified": unverified, "not_claimed_full": bool(unverified)}
+
+
+def format_expected_clauses_markdown(item_statuses: dict[str, str] | None = None) -> str:
+    lines = [
+        "| ID | 狀態 | 子句原文 | 必要 check | 實機值來源 | 角色 | HTTP / 交接綁定 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for item_id in SCOPES["remaining-all"]:
+        st = f"`{item_statuses[item_id]}`" if item_statuses and item_id in item_statuses else "-"
+        for c in EXPECTED_CLAUSES[item_id]["clauses"]:  # type: ignore[union-attr]
+            checks_txt = ", ".join(f"`{chk}`" for chk in c["checks"])
+            roles_txt = ", ".join(f"`{r}`" for r in c["roles"])
+            parts = [f"{m} `{p}` ({r or 'any'})" for m, p, r in c["http"]]
+            if c.get("handoff_proof"):
+                other_id, (ka, kb) = c["handoff_proof"]
+                parts.append(f"handoff `{item_id}.{ka}=={other_id}.{kb}`")
+            http_txt = "; ".join(parts) or "-"
+            lines.append(
+                f"| `{item_id}` | {st} | {c['clause']} | {checks_txt} | {c['source']} | {roles_txt} | {http_txt} |"
+            )
+    return "\n".join(lines)
+
+
+def format_screen_state_coverage_markdown(item_statuses: dict[str, str] | None = None) -> str:
+    lines = [
+        "> 以下 15 個 F 項的 `action` 要求「逐驗適用狀態 正常、空清單、載入中、權限不足、例外、結果未知、恢復」。**未驗狀態均寫入收據與本表，不得宣稱已完整涵蓋 7 種狀態。**",
+        "",
+        "| 畫面 | 項目狀態 | 已驗狀態 | 未驗狀態與具體原因 |",
+        "| --- | --- | --- | --- |",
+    ]
+    for item_id in sorted(SCREEN_STATE_COVERAGE):
+        spec = SCREEN_STATE_COVERAGE[item_id]
+        st = f"`{item_statuses[item_id]}`" if item_statuses and item_id in item_statuses else "-"
+        ver_txt = "；".join(f"**{k}**（{v['summary']}）" for k, v in spec["verified"].items()) or "無"
+        unv_txt = "；".join(f"**{k}**（{v}）" for k, v in spec["unverified"].items()) or "無"
+        lines.append(f"| `{item_id}` | {st} | {ver_txt} | {unv_txt} |")
+    return "\n".join(lines)
 
 
 def _validate_handoffs(items: list[dict[str, object]]) -> None:
     """Compare independent screen observations on either side of each handoff."""
     observed = {row["id"]: row["original_ids"] for row in items if row["status"] == "passed"}
-
-    def link(source: str, target: str, *keys: str, **versions: str) -> None:
+    for source, target, pairs in HANDOFF_LINKS:
         if source not in observed or target not in observed:
-            return  # Partial scopes and prerequisites are accounted for separately.
-        for left, right in {**dict(zip(keys, keys)), **versions}.items():
+            continue  # Partial scopes and prerequisites are accounted for separately.
+        for left, right in pairs:
             a, b = observed[source].get(left), observed[target].get(right)
             require(a is not None and _exact_equal(a, b),
                     f"{target}: inconsistent {right} received from {source}.{left}")
-
-    # UC-16.recovered is the separately confirmed refund, not the unknown one.
-    link("flow-private", "F12", "contract_id", "portfolio_ref", "workspace_version", "authorization_version")
-    link("flow-private", "X2", "contract_id", "authorization_id", workspace_version="before_version")
-    link("F01", "F14", "support_case_id", "complaint_id")
-    link("flow-model", "F05", "report_version_id", "bundle_manifest_sha256")
-    link("flow-standard", "F13", "customer_id", "contract_id", "customer_version")
-    link("F13", "X4", "customer_id", contract_id="original_contract_id")
-    link("forms", "F15", "payment_id", "invoice_line_id", "invoice_version", "recognition_id")
-    link("F08", "UC-15.recovered", "payment_id", "recognition_id", "revenue_run_id")
-    link("forms", "UC-15.recovered", "payment_id", "recognition_id")
-    link("UC-15.recovered", "F15", "payment_id", "recognition_id")
-    link("UC-16.entry", "F15", "payment_id", "invoice_line_id", "invoice_version")
-    link("UC-21.normal", "UC-16.recovered", kpi_refund_source_id="refund_id")
-    link("UC-21.recovered", "UC-16.recovered", kpi_refund_source_id="refund_id")
     if "midnight" in observed and "F08" in observed:
         require(
             observed["F08"]["revenue_run_id"] != observed["midnight"]["approved_run_id"],
@@ -3552,39 +4582,6 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
             observed["UC-15.recovered"]["revenue_run_id"] != observed["midnight"]["approved_run_id"],
             "UC-15.recovered: revenue_run_id must not equal midnight approved_run_id",
         )
-    link("UC-16.return", "UC-21.return", "refund_id", "recovery_version")
-    link("UC-16.normal", "F15", refund_id="pending_id")
-    link("UC-16.recovered", "F15", "refund_id", "refund_version", "journal_id")
-    link("UC-17.recovered", "F16", "aml_case_id", case_version="aml_version", payment_id="referred_payment_id")
-    link("UC-20.recovered", "F18", "audit_plan_id", "version", "report_sha256", "evidence_pack_sha256")
-    link("UC-16.entry", "UC-16.exception", "payment_id")
-    link("UC-16.normal", "UC-16.exception", "refund_id", refund_version="before_version")
-    link("UC-16.exception", "UC-16.return", "refund_id")
-    link("UC-17.entry", "UC-17.normal", "aml_case_id", "payment_id", aml_version="before_version")
-    link("UC-17.normal", "UC-17.exception", "aml_case_id", "payment_id", aml_version="case_version")
-    link("UC-17.exception", "UC-17.return", "aml_case_id", "payment_id", case_version="before_version")
-    link("UC-17.return", "UC-17.recovered", "aml_case_id", "payment_id", case_version="before_version")
-    link("UC-18.entry", "UC-18.return", "material_id", version="before_version", revision_sha256="returned_sha256")
-    link("UC-18.return", "UC-18.exception", "material_id", material_version="version", revised_revision_sha256="revision_sha256")
-    link("UC-18.exception", "UC-18.normal", "material_id", version="before_version", revision_sha256="approved_revision_sha256")
-    link("UC-18.return", "UC-18.normal", "material_id", material_version="before_version",
-         revised_revision_sha256="approved_revision_sha256")
-    link("UC-18.normal", "UC-18.recovered", "material_id", "use_id", "approved_revision_sha256",
-         "creator_id", "reviewer_id", material_version="version")
-    link("UC-18.recovered", "F17", "material_id", "use_id", version="material_version")
-    link("UC-19.entry", "UC-19.normal", "staff_id")
-    link("UC-19.normal", "UC-19.exception", "staff_id", "change_id", "change_version", "people_version")
-    link("UC-19.normal", "UC-19.recovered", "staff_id", "change_id", change_version="before_change_revision")
-    link("UC-19.exception", "UC-19.recovered", "staff_id", "change_id", people_version="before_staff_revision")
-    link("UC-19.recovered", "F19", "staff_id", "change_id", "people_version", "change_version")
-    link("UC-19.return", "F19", "report_version_id")
-    link("UC-20.entry", "UC-20.normal", "audit_plan_id", version="before_version")
-    link("UC-20.entry", "F18", "sample_id")
-    for left, right in (("normal", "exception"), ("exception", "return"), ("return", "recovered")):
-        link("UC-20." + left, "UC-20." + right, "audit_plan_id", "finding_id", version="before_version")
-    link("UC-20.normal", "UC-20.recovered", "evidence_pack_sha256")
-    link("UC-21.entry", "UC-21.normal", "unknown_delivery")
-    link("UC-21.normal", "UC-21.exception", "unknown_delivery", recovery_version="before_version")
 
 
 def validate_operations_data(
@@ -3664,9 +4661,20 @@ def validate_operations_data(
         "remaining_manual_matrix_not_run": 89 - len(expected_ids),
         "remaining_prototype_nav_not_run": TOTAL_PROTOTYPE_NAV_ITEMS,
     }
+    screen_state_summary = {
+        entry["id"]: {
+            "status": entry["status"],
+            "verified": entry["screen_state_coverage"]["verified"],
+            "unverified": entry["screen_state_coverage"]["unverified"],
+            "not_claimed_full": entry["screen_state_coverage"]["not_claimed_full"],
+        }
+        for entry in items
+        if entry["id"] in SCREEN_STATE_COVERAGE
+    }
     return {
         "item_statuses": {item_id: seen[item_id] for item_id in expected_ids},
         "summary": counts,
+        "screen_state_coverage": screen_state_summary,
         "images": images,
         "run_id": ops["run_id"],
         "runner_sha": ops["runner_sha"],
@@ -3721,6 +4729,7 @@ def verify_bundle(
         "commands",
         "summary",
         "item_statuses",
+        "screen_state_coverage",
         "visual_review_required",
         "acceptance",
     }
@@ -3809,6 +4818,7 @@ def verify_bundle(
     require(ops["scope"] == receipt["scope"], "scope mismatch between receipt and operations")
     require(receipt["item_statuses"] == checked["item_statuses"], "receipt item_statuses mismatch")
     require(receipt["summary"] == checked["summary"], "receipt summary mismatch")
+    require(receipt["screen_state_coverage"] == checked["screen_state_coverage"], "receipt screen_state_coverage mismatch")
 
     expected_files = {"operations-receipt.json", "operations.json"} | set(checked["images"].keys())
     actual_files = {p.name for p in folder.iterdir()}
@@ -4408,6 +5418,7 @@ def collect(
             "remaining_prototype_nav_not_run": TOTAL_PROTOTYPE_NAV_ITEMS,
         },
         "item_statuses": dict.fromkeys(expected_ids, "not_run"),
+        "screen_state_coverage": {},
         "visual_review_required": True,
         "acceptance": "pending",
     }
@@ -4614,6 +5625,7 @@ def collect(
                         )
                         report["item_statuses"] = checked["item_statuses"]
                         report["summary"] = checked["summary"]
+                        report["screen_state_coverage"] = checked["screen_state_coverage"]
             except Exception as exc:
                 print(f"Operations evidence validation error: {exc}", flush=True)
                 report["stage"] = "validation_failed"
@@ -4895,7 +5907,10 @@ def run_cli(argv: list[str] | None = None) -> int:
     mode.add_argument("--output", type=Path)
     mode.add_argument("--check-skip", type=Path, metavar="REPO_ROOT")
     mode.add_argument("--reconcile-matrix", action="store_true")
+    mode.add_argument("--render-clause-table", action="store_true")
+    mode.add_argument("--render-screen-states", action="store_true")
 
+    parser.add_argument("--ops-json", type=Path, help="Optional operations.json for status column in rendered markdown tables")
     parser.add_argument("--tool-root", type=Path)
     parser.add_argument("--folder", type=Path)
     parser.add_argument("--candidate-sha", default=EXPECTED_TOOL_SHA)
@@ -4917,6 +5932,22 @@ def run_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.render_clause_table or args.render_screen_states:
+            statuses = None
+            if args.ops_json is not None:
+                ops_raw = decode_json(check_regular_file(args.ops_json.resolve(), args.ops_json.name))
+                items = ops_raw.get("items") if isinstance(ops_raw, dict) else None
+                if isinstance(items, list):
+                    statuses = {
+                        str(it["id"]): str(it["status"])
+                        for it in items
+                        if isinstance(it, dict) and "id" in it and "status" in it
+                    }
+            if args.render_clause_table:
+                print(format_expected_clauses_markdown(statuses))
+            else:
+                print(format_screen_state_coverage_markdown(statuses))
+            return 0
         if args.validate_ops is not None:
             check_sha_binding(args.candidate_sha, args.product_sha, args.uat_pr, runner_sha=args.runner_sha)
             ops = decode_json(check_regular_file(args.validate_ops.resolve(), args.validate_ops.name))

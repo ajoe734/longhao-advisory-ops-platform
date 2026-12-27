@@ -55,6 +55,484 @@ export const KNOWN_PRODUCT_FAILURES_AT_M = Object.freeze([
   "UC-08.recovered",
 ]);
 
+export const SEVEN_SCREEN_STATES = Object.freeze(["正常", "空清單", "載入中", "權限不足", "例外", "結果未知", "恢復"]);
+export const SCREEN_STATE_COVERAGE = Object.freeze({
+  "F02": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F02_visible",
+          "F02_v1_digest",
+          "F02_v2_digest",
+          "F02_pending_product",
+          "F02_approved"
+        ],
+        "summary": "兩版型錄快照、待產品核對與三方依序核准上架"
+      },
+      "例外": {
+        "checks": [
+          "F02_quarantined",
+          "F02_quarantined_state"
+        ],
+        "summary": "異常來源快照顯示來源／績效隔離且無上架按鈕"
+      },
+      "恢復": {
+        "checks": [
+          "F02_paused",
+          "F02_listing_paused"
+        ],
+        "summary": "核准後暫停上架，不回退舊版"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境預置兩筆型錄快照，未提供清空後空清單狀態",
+      "載入中": "未於受控 Windows Edge 凍結網路觀測載入中過渡文字",
+      "權限不足": "未切換無型錄權限角色驗證拒讀畫面",
+      "結果未知": "型錄審查為同步模擬寫入，未觸發外部結果未知"
+    }
+  },
+  "F04": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F04_visible",
+          "F04_event_visible",
+          "F04_assigned",
+          "F04_review"
+        ],
+        "summary": "決策來源、補證與指派研究覆核"
+      },
+      "例外": {
+        "checks": [
+          "F04_source",
+          "F04_cannot_take"
+        ],
+        "summary": "異雜湊衝突隔離且不可接手"
+      },
+      "恢復": {
+        "checks": [
+          "F04_received_once",
+          "F04_history"
+        ],
+        "summary": "補證案重啟、補件並留存歷史"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境含預置衝突／退件決策，未驗空佇列",
+      "載入中": "未於實機凍結網路觀測載入中過渡狀態",
+      "權限不足": "未切換非研究角色驗證拒讀畫面",
+      "結果未知": "決策案件為內部狀態機，無外部逾時未知結果"
+    }
+  },
+  "F06": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F06_visible",
+          "F06_consent",
+          "F06_claimed"
+        ],
+        "summary": "業務檢視同意證據並接手所派商機"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境預置商機，未驗空清單畫面",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "權限不足": "未另切換無 CRM 權限角色驗拒讀（亦未於目前條件驗雙業務互隔離）",
+      "例外": "未於本畫面注入重複抑制／撤回同意例外",
+      "結果未知": "商機接手為同步 API，無外部結果未知狀態",
+      "恢復": "未於本畫面觸發錯誤後重試恢復"
+    }
+  },
+  "F07": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F07_visible",
+          "F07_cohort",
+          "F07_sample"
+        ],
+        "summary": "切換來源／規則版本檢視成熟 cohort 樣本與分母"
+      }
+    },
+    "unverified": {
+      "空清單": "未切至無樣本來源驗證空清單畫面",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "權限不足": "未於本畫面切換無績效權限角色驗證拒讀",
+      "例外": "合成環境缺雙版成熟分母比較與分母不足顯示測試",
+      "結果未知": "績效查詢為唯讀聚合，無外部結果未知狀態",
+      "恢復": "未於本畫面觸發載入失敗後重試恢復"
+    }
+  },
+  "F08": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F08_visible",
+          "F08_trace_recognition_run",
+          "F08_trace_amounts",
+          "F08_revenue_visible"
+        ],
+        "summary": "對帳原款扣費與入帳認列批次查詢"
+      },
+      "例外": {
+        "checks": [
+          "uc15_original_source"
+        ],
+        "summary": "未配對 1200 TWD 差異獨立列示"
+      },
+      "恢復": {
+        "checks": [
+          "uc15_returned_recorded",
+          "uc15_returned_evidence"
+        ],
+        "summary": "覆核員採認時差並重讀同差異證據"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境含預置對帳差異，未驗空清單畫面",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "權限不足": "未於本項切換非財會角色驗證拒讀（另見 UC-15.entry 財務讀契約 403）",
+      "結果未知": "對帳覆核為同步命令，無外部結果未知狀態"
+    }
+  },
+  "F09": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F09_sales_plan_visible",
+          "F09_capacity"
+        ],
+        "summary": "模型月費 1200.00 TWD 與容量 10 個模型"
+      },
+      "權限不足": {
+        "checks": [
+          "F09_sales_queue_denied",
+          "F09_sales_cannot_order",
+          "F09_no_price_edit_input"
+        ],
+        "summary": "業務無申辦佇列權限、無下單鈕且無改價輸入欄"
+      },
+      "例外": {
+        "checks": [
+          "F09_no_disabled_purchase"
+        ],
+        "summary": "未核定停用方案無購買按鈕"
+      }
+    },
+    "unverified": {
+      "空清單": "合成目錄含有效與停用方案，未驗空清單狀態",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "結果未知": "方案目錄為唯讀查詢，無外部結果未知狀態",
+      "恢復": "未於本畫面觸發錯誤後重試恢復"
+    }
+  },
+  "F11": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F11_visible",
+          "F11_delivered_id",
+          "F11_delivered",
+          "F11_accepted_id",
+          "F11_accepted",
+          "F11_receipt",
+          "F11_entitlement"
+        ],
+        "summary": "分別檢視已送達與已受理原件、回執及權益快照"
+      },
+      "結果未知": {
+        "checks": [
+          "F11_unknown_id",
+          "F11_unknown",
+          "F11_unknown_notice"
+        ],
+        "summary": "結果未知原件顯示僅查詢不重送提示"
+      },
+      "恢復": {
+        "checks": [
+          "F11_replacement_id",
+          "F11_correction",
+          "F11_publication",
+          "F11_revoked"
+        ],
+        "summary": "核對更正連結與撤回原發布"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境含預置交付列，未驗空清單畫面",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "權限不足": "未於本項切換非授權角色驗拒讀（另見 X7）",
+      "例外": "未於本項單獨檢視 expired/failed 失敗交付列"
+    }
+  },
+  "F12": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F12_contract_visible",
+          "F12_portfolio_visible",
+          "F12_history",
+          "F12_withdraw"
+        ],
+        "summary": "顧問與乙檢視親帶契約、投組、授權履歷與撤回鈕"
+      },
+      "空清單": {
+        "checks": [
+          "F12_member_a_isolated",
+          "F12_member_a_no_b_contract"
+        ],
+        "summary": "會員甲看到「目前沒有可檢視的親帶契約」且無乙契約"
+      },
+      "權限不足": {
+        "checks": [
+          "F12_member_a_no_b_contract"
+        ],
+        "summary": "會員甲不可見會員乙之專屬投組契約"
+      },
+      "結果未知": {
+        "checks": [
+          "F12_member_report_visible"
+        ],
+        "summary": "回報區明確顯示「執行狀態未知」區別採納與成交"
+      }
+    },
+    "unverified": {
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "例外": "未於本項觸發授權政策過期或錯誤碼（撤權見 X2）",
+      "恢復": "未於本項觸發讀取失敗後重試恢復"
+    }
+  },
+  "F13": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F13_visible",
+          "F13_contract",
+          "F13_sources"
+        ],
+        "summary": "搜尋合成客戶甲並展開六來源安全摘要"
+      },
+      "權限不足": {
+        "checks": [
+          "F13_cross_customer_denied",
+          "F13_no_residual"
+        ],
+        "summary": "會員乙跨戶讀取顯示無權限且無殘留資料"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境含客戶甲與六來源資料，未驗無結果搜尋",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "例外": "F13 目前於固定 M=7253c900 保留已知產品缺陷 UX4-PROFILE（訊號 15 列 vs 14 筆）",
+      "結果未知": "Customer 360 為內部唯讀彙總，無外部結果未知狀態",
+      "恢復": "未於本項觸發來源異常後重試恢復"
+    }
+  },
+  "F14": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F14_visible",
+          "F14_inbound_visible",
+          "F14_response_draft"
+        ],
+        "summary": "切換顧問與行政佇列、附加來訊並建立回覆草稿"
+      },
+      "例外": {
+        "checks": [
+          "F14_internal_note_separated",
+          "F14_timeline_internal_separated",
+          "F14_handoff_visible"
+        ],
+        "summary": "內部筆記與對客時間軸隔離，投訴移交獨立處理"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境預置客服案與申訴案，未驗空佇列",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "權限不足": "未切換無客服權限角色驗拒讀",
+      "結果未知": "未觸發外寄訊息結果未知（不實際對客寄送）",
+      "恢復": "未於本項觸發錯誤後重試恢復"
+    }
+  },
+  "F16": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "aml_restricted_heading",
+          "F16_payment",
+          "F16_supervisor_case"
+        ],
+        "summary": "專責與主管依原付款查閱同版 AML 受限案"
+      },
+      "權限不足": {
+        "checks": [
+          "sales_neutral_panel",
+          "F16_no_attachments"
+        ],
+        "summary": "業務僅見申請檢核狀態中性面板且無附件連結"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境已執行轉介，未驗空清單狀態",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "例外": "未於本畫面單獨注入讀取失敗錯誤狀態（亦未驗名單命中）",
+      "結果未知": "AML 案件查詢為內部受限 API，無外部結果未知狀態",
+      "恢復": "未於本畫面觸發錯誤後重試恢復"
+    }
+  },
+  "F17": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F17_policy_heading",
+          "F17_dedicated_member_portfolio"
+        ],
+        "summary": "已核定之親帶服務閘門維持允許顯示與啟用"
+      },
+      "例外": {
+        "checks": [
+          "F17_policy_tbd",
+          "F17_reviewed_policy",
+          "F17_maker",
+          "F17_checker"
+        ],
+        "summary": "送審中／退回制度顯示公司核定 TBD 並關閉顯示與啟用"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境含預置素材與制度版次，未驗空清單",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "權限不足": "未於本項切換非合規角色驗拒讀（見 UC-18.exception）",
+      "結果未知": "制度與素材覆核為同步命令，無外部結果未知狀態",
+      "恢復": "未於本項驗證退修後重新核定開放閘門"
+    }
+  },
+  "F18": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "audit_plans_heading",
+          "F18_event",
+          "F18_evidence_pack",
+          "F18_paper",
+          "F18_report",
+          "F18_reviewed_report"
+        ],
+        "summary": "內稽與複查員查閱抽樣原證據、證據包、底稿與董事會報告"
+      },
+      "權限不足": {
+        "checks": [
+          "F18_owner_cannot_close"
+        ],
+        "summary": "受查責任人畫面無「提交獨立複查」按鈕"
+      },
+      "恢復": {
+        "checks": [
+          "F18_remediation_actor",
+          "F18_close_review_actor",
+          "F18_owner_sees_closed_finding"
+        ],
+        "summary": "驗證補正與複查結案 actor_id 相異且受查人可見已結案"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境含預置稽核計畫與缺失，未驗空工作區",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "例外": "未於本項注入讀取失敗或逾時錯誤",
+      "結果未知": "稽核證據包為內部封存，無外部結果未知狀態"
+    }
+  },
+  "F19": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "F19_visible",
+          "F19_person",
+          "F19_approved",
+          "F19_change"
+        ],
+        "summary": "人資檢視人員版次與已核准交易申報紀錄"
+      }
+    },
+    "unverified": {
+      "空清單": "合成環境含預置人員清單，未驗空清單狀態",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "權限不足": "未於本項切換非授權角色驗拒讀",
+      "例外": "固定 M 未預置利衝／到期 ready_to_sign 簽署件（UC-19.exception 為 not_run）",
+      "結果未知": "人員異動為同步命令，無外部結果未知狀態",
+      "恢復": "固定 M 缺可改派第二位合資格人員待簽件（UC-19.return 為 not_run）"
+    }
+  },
+  "F21": {
+    "verified": {
+      "正常": {
+        "checks": [
+          "snapshot",
+          "metric",
+          "source version",
+          "denominator",
+          "drill heading",
+          "kpi_bound_source_visible",
+          "destination heading",
+          "source route",
+          "return to F21",
+          "F21_midnight_before_snapshot",
+          "F21_midnight_before_total",
+          "F21_midnight_after_snapshot",
+          "F21_midnight_after_total"
+        ],
+        "summary": "套用期間、下鑽回跳並切換台北午夜前後期間"
+      },
+      "權限不足": {
+        "checks": [
+          "f21_denied_visible",
+          "no metrics or records after denial"
+        ],
+        "summary": "合規覆核員遭拒讀且零指標與明細殘留"
+      },
+      "例外": {
+        "checks": [
+          "F21_unavailable_metric",
+          "F21_unavailable_completeness"
+        ],
+        "summary": "缺值指標顯示「不可計算」而非 0"
+      }
+    },
+    "unverified": {
+      "空清單": "未於本項查詢無任何來源紀錄之空白日期區間",
+      "載入中": "未於實機凍結網路觀測載入中狀態",
+      "結果未知": "KPI 為唯讀查詢，無外部結果未知狀態",
+      "恢復": "未於本項觸發 API 失敗後重試恢復"
+    }
+  }
+});
+export function buildScreenStateCoverage(itemId, status, assertions) {
+  const spec = SCREEN_STATE_COVERAGE[itemId];
+  if (!spec) return null;
+  const passingDom = new Set(
+    (assertions || [])
+      .filter(a => a && a.kind === "dom" && a.passed === true)
+      .map(a => String(a.check)),
+  );
+  const verified = {};
+  const unverified = {};
+  for (const st of SEVEN_SCREEN_STATES) {
+    if (Object.hasOwn(spec.verified, st)) {
+      const meta = spec.verified[st];
+      if (status === "passed" || meta.checks.every(chk => passingDom.has(chk))) {
+        verified[st] = String(meta.summary);
+      } else {
+        unverified[st] = `本輪項目狀態為 ${status}，未完成該狀態斷言`;
+      }
+    } else {
+      unverified[st] = String(spec.unverified[st]);
+    }
+  }
+  return { verified, unverified, not_claimed_full: Object.keys(unverified).length > 0 };
+}
+
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const SECOND_TENANT_IDENTITY_RE = /^tenant-(?:[2-9]|[1-9]\d+)(?:-[a-z][a-z0-9-]{0,40})?$/;
 const AUTH_SYNTHETIC_ROLE_RE = /^Bearer synthetic-([a-z][a-z0-9-]{0,63})$/;
@@ -1152,6 +1630,9 @@ async function drillKpiAll(ctx, data, filters, metric, row) {
   const drill = ctx.page.locator(".analytics-drill");
   const all = [];
   let target = null;
+  let boundSourceSeen = false;
+  const financeIds = ctx.records?.finance;
+  const modelIds = ctx.records?.model;
   for (let i = 0; i < Math.max(1, metric.groups.length); i++) {
     const group = metric.groups[i];
     const cohort = [];
@@ -1159,6 +1640,44 @@ async function drillKpiAll(ctx, data, filters, metric, row) {
     do {
       const page = await drillKpiPage(ctx, data, filters, metric, row, i, offset);
       const source = await checkKpiRows(ctx, drill, page.records);
+      if (!boundSourceSeen) {
+        if (metric.id === "refund_completion_time") {
+          const rid = financeIds?.refund_id;
+          assert.ok(rid && UUID_RE.test(rid), "KPI-refund_completion_time missing seeded finance.refund_id");
+          if (page.records.some(r => r.sources.some(s => s.module === "M14" && s.resource === "refund_request" && s.id === rid))) {
+            await textIncludes(ctx, "kpi_bound_source_visible", drill, `M14 refund_request ${rid}`);
+            ctx.item.original_ids.refund_id = rid;
+            boundSourceSeen = true;
+          }
+        } else if (metric.id === "automatic_reconciliation_rate") {
+          const sid = financeIds?.settlement_import_id;
+          assert.ok(sid && UUID_RE.test(sid), `${ctx.item.id} missing seeded finance.settlement_import_id`);
+          if (page.records.some(r => r.sources.some(s => s.module === "M14" && s.resource === "settlement_import" && s.id === sid))) {
+            await textIncludes(ctx, "kpi_bound_source_visible", drill, `M14 settlement_import ${sid}`);
+            ctx.item.original_ids.settlement_import_id = sid;
+            boundSourceSeen = true;
+          }
+        } else if (metric.id === "valid_delivery_rate") {
+          const rcptId = modelIds?.receipt;
+          const evId = modelIds?.receipt_event;
+          assert.ok(rcptId && UUID_RE.test(rcptId) && evId && UUID_RE.test(evId), "KPI-valid_delivery_rate missing seeded model.receipt/receipt_event");
+          if (page.records.some(r => r.sources.some(s => s.module === "M09" && s.resource === "delivery_receipt" && s.id === rcptId))) {
+            await textIncludes(ctx, "kpi_bound_source_visible", drill, `M09 delivery_receipt ${rcptId}`);
+            const drillTxt = normalizeText(await drill.innerText());
+            const hits = drillTxt.split(rcptId).length - 1;
+            same(ctx, "kpi_receipt_dom_count", hits, 1, "dom");
+            ctx.item.original_ids.receipt_id = rcptId;
+            ctx.item.original_ids.receipt_event_id = evId;
+            boundSourceSeen = true;
+          }
+        } else if (metric.id === "service_cost_per_customer") {
+          if (page.records.some(r => r.sources.some(s => s.module === "M13"))) {
+            const drillTxt = normalizeText(await drill.innerText());
+            ctx.check("kpi_bound_source_visible", containsField(drillTxt, "M13 "), "includes M13 ", drillTxt, "dom");
+            boundSourceSeen = true;
+          }
+        }
+      }
       if (source && (!target || source.id === ctx.item.start_value)) target = { source, index: i, offset };
       await ctx.ensureVisibleInViewport(drill.locator("h4"), "drill title");
       await ctx.extra(`cohort-${i}-${offset}`);
@@ -1173,6 +1692,9 @@ async function drillKpiAll(ctx, data, filters, metric, row) {
     await drill.waitFor({ state: "detached" });
   }
   validateTotals(metric, all);
+  if (["refund_completion_time", "automatic_reconciliation_rate", "valid_delivery_rate", "service_cost_per_customer"].includes(metric.id)) {
+    assert.ok(boundSourceSeen, `${ctx.item.id} drill records missing bound live source`);
+  }
   ctx.item.original_ids.records = all.map(r => ({ id: r.id, sources: r.sources.map(s => s.id) }));
   return { target, all };
 }
@@ -1198,12 +1720,13 @@ async function followKpiSource(ctx, data, filters, metric, row, target, all) {
     ctx.item.original_ids.receipt_event = ctx.records.model.receipt_event;
   }
   await ctx.extra("destination");
-  await observeJson(ctx, metricsPath, () => ctx.page.goBack());
+  const returnedData = await observeJson(ctx, metricsPath, () => ctx.page.goBack());
   await ctx.page.locator(".analytics > .analytics-table").waitFor();
   same(ctx, "return to F21", new URL(ctx.page.url()).hash, `#${ctx.target()[1]}`);
+  return returnedData;
 }
 
-async function runKpiMetric(ctx, id = ctx.item.id.slice(4)) {
+async function runKpiMetric(ctx, id = ctx.item.id.slice(4), { onReturned = null } = {}) {
   const [role, path] = ctx.target();
   const initial = await visitF21(ctx, role, path);
   const { data, filters } = await applyKpiPeriod(ctx, initial);
@@ -1217,9 +1740,10 @@ async function runKpiMetric(ctx, id = ctx.item.id.slice(4)) {
   });
   const row = await readKpiSummary(ctx, metric);
   const { target, all } = await drillKpiAll(ctx, data, filters, metric, row);
-  if (target) await followKpiSource(ctx, data, filters, metric, row, target, all);
+  const returnedData = target ? await followKpiSource(ctx, data, filters, metric, row, target, all) : null;
   await ctx.ensureVisibleInViewport(row.locator("th strong"), "returned metric", "center");
   await ctx.extra("returned");
+  if (onReturned) await onReturned({ data: returnedData ?? data, filters, metric, row, all });
   await visitF21(ctx, "compliance-reviewer", path, true);
   const section = ctx.page.locator(".analytics");
   await ctx.ensureVisibleInViewport(section.getByText("目前身分無權查看此資料。", { exact: true }), "denied");
@@ -1231,6 +1755,55 @@ async function runKpiMetric(ctx, id = ctx.item.id.slice(4)) {
     const reason = all.length ? "當輪明細只顯示來源識別碼，無可回跳連結" : "當輪無授權來源明細";
     ctx.setNotRun(reason, ["可核對並回跳的 module_data 來源"]);
   }
+}
+
+async function runF21(ctx) {
+  await runKpiMetric(ctx, "automatic_reconciliation_rate", {
+    onReturned: async ({ data }) => {
+      const unavail = data.metrics.find(
+        m => m.id !== "automatic_reconciliation_rate" && m.state === "unavailable" && m.value === null,
+      );
+      assert.ok(unavail, "F21 missing unavailable metric for no-zero check");
+      const unavailRow = ctx.page.locator(".analytics > .analytics-table tbody tr")
+        .filter({ has: ctx.page.getByText(unavail.title, { exact: true }) });
+      await ctx.ensureVisibleInViewport(unavailRow.locator("th strong"), unavail.title, "center");
+      await textEq(ctx, "F21_unavailable_metric", unavailRow.locator("td").nth(0).locator("strong"), "不可計算");
+      await textEq(ctx, "F21_unavailable_completeness", unavailRow.locator("td").nth(1).locator("strong"), "不可計算");
+      ctx.item.original_ids.unavailable_metric = unavail.id;
+      await ctx.extra("unavailable");
+
+      const ledger = ctx.scenarios?.midnight;
+      assert.ok(Array.isArray(ledger?.dates) && ledger.dates.length === 3, "F21 missing midnight.dates");
+      const [a, b, c] = ledger.dates;
+      const controls = ctx.page.locator(".analytics-controls");
+      const book = ctx.page.locator(".analytics-economics");
+      for (const [key, start, end, expectedTotal] of [["before", a, b, 1200], ["after", b, c, 108000]]) {
+        await controls.getByLabel("起始日").fill(start);
+        await controls.getByLabel("結束日（不含）").fill(end);
+        ctx.interact("fill", "期間", `${start}..${end}`);
+        const [metricsRes, econRes] = await Promise.all([
+          ctx.page.waitForResponse(matchAuthPath(metricsPath, "GET", "finance-operator")),
+          ctx.page.waitForResponse(matchAuthPath("/api/v1/analytics/service-economics", "GET", "finance-operator")),
+          controls.getByRole("button", { name: "套用" }).click(),
+        ]);
+        same(ctx, `GET ${metricsPath}`, metricsRes.status(), 200, "http");
+        same(ctx, "GET /api/v1/analytics/service-economics", econRes.status(), 200, "http");
+        ctx.interact("click", "套用");
+        const snapshot = ctx.page.locator(".analytics > p:not([role])").filter({ hasText: `${start} 至 ${end}（不含）` });
+        await snapshot.waitFor({ state: "visible" });
+        await textIncludes(ctx, `F21_midnight_${key}_snapshot`, snapshot, `${start} 至 ${end}（不含）`);
+        await book.locator("summary").click();
+        ctx.interact("click", "展開財務紀錄與分攤依據");
+        await book.locator("details[open] > ul > li").first().waitFor({ state: "visible" });
+        const collected = book.getByRole("rowheader", { name: "實收", exact: true });
+        const totalStr = await collected.locator("..").locator("td").first().innerText();
+        same(ctx, `F21_midnight_${key}_total`, parseMoney(totalStr), expectedTotal, "dom");
+        if (key === "after") await ctx.extra("midnight-after");
+        await book.locator("summary").click();
+      }
+      ctx.item.original_ids.midnight_dates = [a, b, c];
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,6 +1925,7 @@ async function runFlowModel(ctx) {
   const contractLink = contractDd.locator("a").first();
   await textEq(ctx, "upgrade_effective", contractLink, "已生效");
   same(ctx, "upgrade_contract_href", await contractLink.getAttribute("href"), `#/contracts/${upgrade.contract_id}`, "dom");
+  same(ctx, "model_preceding_contract", await readDlValue(ctx.page.locator("#main"), "原契約"), standard.contract_id, "dom");
   await textIncludes(ctx, "legendflow_sync", ctx.page.locator("#main"), `synthetic-legendflow:${upgrade.application_id}`);
   same(ctx, "model_upgrade_contract_state", appData?.contract_state, "effective", "data");
   same(ctx, "model_upgrade_contract_id", appData?.contract_id, upgrade.contract_id, "data");
@@ -1403,8 +1977,26 @@ async function runFlowModel(ctx) {
     () => ctx.visit("delivery-operator", `/deliveries?delivery=${model.delivery}`),
   );
   await waitNotLoading(ctx.page);
-  await textIncludes(ctx, "model_delivery_visible", ctx.page.locator("#main"), model.delivery);
-  const delivRow = (delivList?.items || []).find(r => r.id === model.delivery);
+  const samePub = (delivList?.items || []).filter(r => r.publication_id === model.publication);
+  assert.ok(samePub.length === 1 && samePub[0].id === model.delivery, `flow-model expected single delivery ${model.delivery} for publication ${model.publication}, got ${samePub.length}`);
+  const delivRow = samePub[0];
+  assert.equal(delivRow.state, "delivered", `flow-model expected delivered state, got ${delivRow.state}`);
+  const liveReceipt = (delivRow.receipts || []).find(r => r?.applied === true && r?.id === model.receipt)
+    ?? (delivRow.receipts || []).find(r => r?.applied === true);
+  assert.ok(liveReceipt && UUID_RE.test(liveReceipt.id) && UUID_RE.test(liveReceipt.event_id), "flow-model missing applied receipt/event UUID");
+  const pubRows = ctx.page.locator(".m09-table-scroll tbody tr").filter({ hasText: model.publication });
+  same(ctx, "model_pub_single_delivery", await pubRows.count(), 1, "dom");
+  await pubRows.first().getByRole("button", { name: "查看原始回執與對帳", exact: true }).click();
+  ctx.interact("click", "查看原始回執與對帳", model.delivery);
+  const delivHeader = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" });
+  await textIncludes(ctx, "model_delivery_visible", delivHeader.filter({ hasText: model.delivery }), `交付 ${model.delivery}`);
+  await textIncludes(ctx, "model_delivery_state", delivHeader, "目前狀態：delivered");
+  await textEq(
+    ctx,
+    "model_delivery_receipt",
+    ctx.page.getByText(`回執 ${liveReceipt.id} · 事件 ${liveReceipt.event_id}`, { exact: true }),
+    `回執 ${liveReceipt.id} · 事件 ${liveReceipt.event_id}`,
+  );
   ctx.check("model_delivery_content_sha", delivRow?.content_sha256 === model.content, model.content, delivRow?.content_sha256 ?? null, "data");
 
   const customerData = await observeJson(
@@ -1425,6 +2017,7 @@ async function runFlowModel(ctx) {
     customer_version: customerData.customer.version,
     assessment_id: upgrade.assessment,
     application_id: upgrade.application_id,
+    preceding_contract_id: standard.contract_id,
     contract_id: upgrade.contract_id,
     decision_id: model.decision,
     decision_event_id: model.event,
@@ -1434,7 +2027,8 @@ async function runFlowModel(ctx) {
     bundle_manifest_sha256: model.bundle,
     publication_id: model.publication,
     delivery_id: model.delivery,
-    receipt_id: model.receipt,
+    receipt_id: liveReceipt.id,
+    receipt_event_id: liveReceipt.event_id,
     content_sha256: model.content,
     evaluation_version: appData.evaluation_version,
     application_version: appData.application_version,
@@ -2053,6 +2647,9 @@ async function runScreen(ctx) {
         await ctx.extra("snapshot-" + v);
       }
       same(ctx, "F02_quarantined", await row(1).getByRole("button").count(), 0);
+      await textEq(ctx, "F02_quarantined_state", row(1).locator("strong"), "來源／績效隔離");
+      await textEq(ctx, "F02_pending_product", row(2).locator("strong"), "待產品核對");
+      await textEq(ctx, "F02_listing_pending_product", row(2).locator("td").nth(3), "尚未上架");
       let last = current;
       for (const [role, action, button, state, label] of [
         ["product-operator", "product_verified", "產品核對完成", "pending_research", "待研究核對"],
@@ -2512,6 +3109,7 @@ async function runScreen(ctx) {
       assert.equal(activePlan.fixed_price.currency, "TWD");
       assert.equal(Number(activePlan.fixed_price.amount), 1200);
       same(ctx, "F09_sales_cannot_order", await ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).count(), 0, "dom");
+      same(ctx, "F09_no_price_edit_input", await modelPlan.locator("input, textarea, select").count(), 0, "dom");
       const memberPlans = await observeJson(ctx, "/api/v1/subscriptions/plans", () => ctx.visit("member-a", "/applications"));
       await waitNotLoading(ctx.page);
       const unavailable = memberPlans.items.filter(p => !p.available);
@@ -2611,11 +3209,34 @@ async function runScreen(ctx) {
         "dom",
       );
       same(ctx, "F10_preceding_contract", await readDlValue(main, "原契約"), standard.contract_id, "dom");
+      // Also verify rejected upgrade application does not affect original contract (same pattern as X4)
+      assert.ok(upgrade.rejected && UUID_RE.test(upgrade.rejected), "F10 missing upgrade.rejected UUID");
+      const rejData = await observeJson(
+        ctx,
+        `/api/v1/subscriptions/applications/${upgrade.rejected}`,
+        () => ctx.visit("member-a", `/applications/${upgrade.rejected}`),
+      );
+      await waitNotLoading(ctx.page);
+      const rejMain = ctx.page.locator("#main");
+      await textEq(ctx, "F10_rejected_status", rejMain.locator("dt").filter({ hasText: /^申辦狀態$/ }).locator("xpath=following-sibling::dd[1]"), "拒絕");
+      same(ctx, "F10_rejected_preceding_contract", await readDlValue(rejMain, "原契約"), standard.contract_id, "dom");
+      const origContract = await observeJsonWithEtag(
+        ctx,
+        `/api/v1/contracts/${standard.contract_id}`,
+        () => ctx.visit("contract-operator", `/contracts/${standard.contract_id}`),
+      );
+      await waitNotLoading(ctx.page);
+      await textEq(ctx, "F10_original_contract_effective", ctx.page.locator("#main dt").filter({ hasText: /^狀態$/ }).locator("xpath=following-sibling::dd[1]"), "effective");
+      same(ctx, "F10_original_not_terminated", await readDlValue(ctx.page.locator("#main dl"), "終止時間"), "未終止", "dom");
+      await ctx.extra("rejected-and-original");
       await ctx.after();
       ctx.item.original_ids = {
         application_id: upgrade.application_id,
         withdrawn_application_id: newAppId,
+        rejected_application_id: upgrade.rejected,
+        rejected_application_version: rejData?.application_version ?? rejData?.version ?? null,
         contract_id: standard.contract_id,
+        original_contract_version: origContract.etagVersion ?? origContract.body?.version ?? null,
         upgrade_contract_id: appData.contract_id,
         models: modelRefs,
         before_version: created.etagVersion ?? created.body?.application_version ?? created.body?.version ?? null,
@@ -2707,6 +3328,14 @@ async function runScreen(ctx) {
       await textIncludes(ctx, "F12_history", authHist, "版本 " + memberWs.authorization.version);
       await textEq(ctx, "F12_withdraw", ctx.page.getByRole("button", { name: "撤回資料授權", exact: true }), "撤回資料授權");
       await textIncludes(ctx, "F12_member_report_visible", ctx.page.locator("#main"), "執行狀態未知");
+      await ctx.extra("member-b");
+      const aWsList = await observeJson(ctx, "/api/v1/member-portfolio-workspaces", () => ctx.visit("member-a", "/entitlements"));
+      await waitNotLoading(ctx.page);
+      assert.ok(Array.isArray(aWsList?.items) && aWsList.items.length === 0, `F12 expected member-a empty workspace list, got ${aWsList?.items?.length}`);
+      await textIncludes(ctx, "F12_member_a_isolated", ctx.page.locator("#main"), "目前沒有可檢視的親帶契約");
+      const bContractHits = (await ctx.page.locator(`button[data-contract="${priv.contract}"]`).count())
+        + ((await ctx.page.locator("#main").innerText()).includes(priv.contract) ? 1 : 0);
+      same(ctx, "F12_member_a_no_b_contract", bContractHits, 0, "dom");
       await ctx.after();
       ctx.item.original_ids = {
         contract_id: priv.contract,
@@ -2879,11 +3508,32 @@ async function runScreen(ctx) {
       assert.equal(impact?.refund?.state, "accounting_adjusted", `F15 expected accounting_adjusted, got ${impact?.refund?.state}`);
       same(ctx, "F15_confirmed_state", await readDlValue(ctx.page.locator("#main dl").first(), "目前進度"), "外部成功，已調帳", "dom");
       await textIncludes(ctx, "F15_journal_visible", ctx.page.locator("#main"), finance.journal);
+      assert.ok(finance.pending && UUID_RE.test(finance.pending), "F15 missing seeded finance.pending UUID");
+      const pendingImpact = await observeJson(
+        ctx,
+        `/api/v1/finance/refunds/${finance.pending}/impact`,
+        () => ctx.visit("finance-operator", `/finance/refunds/${finance.pending}`),
+      );
+      await waitNotLoading(ctx.page);
+      const pendingRefund = pendingImpact?.refund;
+      assert.ok(
+        pendingRefund?.id === finance.pending
+          && UUID_RE.test(String(pendingRefund?.prepared_by || ""))
+          && UUID_RE.test(String(pendingRefund?.approved_by || ""))
+          && pendingRefund.prepared_by !== pendingRefund.approved_by,
+        `F15 pending refund requires distinct maker/approver UUIDs, got prepared_by=${pendingRefund?.prepared_by} approved_by=${pendingRefund?.approved_by}`,
+      );
+      same(ctx, "F15_pending_actors", await readDlValue(ctx.page.locator("#main dl").first(), "製作／核准人"), `${pendingRefund.prepared_by} ／ ${pendingRefund.approved_by}`, "dom");
+      same(ctx, "F15_pending_maker_cannot_approve", await ctx.page.getByRole("button", { name: "送出覆核決定" }).count(), 0, "dom");
+      await ctx.extra("pending");
       await ctx.after();
       ctx.item.original_ids = {
         payment_id: standard.payment_id,
         refund_id: finance.refund_id,
         pending_id: finance.pending,
+        pending_prepared_by: pendingRefund.prepared_by,
+        pending_approved_by: pendingRefund.approved_by,
+        pending_version: pendingRefund.version ?? null,
         preview_sha256: preview.preview_sha256, recognition_id: finance.recognition, invoice_line_id: standard.invoice_line_id,
         journal_id: finance.journal,
         invoice_version: trace?.invoice?.version ?? null,
@@ -3002,6 +3652,7 @@ async function runScreen(ctx) {
       const paper = planData.workpapers.find(row => row.title === "UX4 合成查核底稿");
       assert.ok(paper?.id);
       await textEq(ctx, "F18_paper", ctx.page.locator("#audit-paper-" + paper.id + " summary").first(), paper.title);
+      await textIncludes(ctx, "F18_evidence_pack", ctx.page.locator("#main"), planData.evidence_pack.sha256);
       await textIncludes(ctx, "F18_report", ctx.page.locator("#main"), planData.report.report_sha256);
       assert.equal(planData.report.evidence_pack_sha256, planData.evidence_pack.sha256);
       await ctx.extra("report");
@@ -3014,9 +3665,43 @@ async function runScreen(ctx) {
       assert.equal(reviewed.version, planData.version);
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "F18_reviewed_report", ctx.page.locator("#main"), planData.report.report_sha256);
+      const closedFinding = (reviewed.findings || []).find(f => f.state === "closed" && f.title === "UX4 合成缺失項目")
+        ?? (reviewed.findings || []).find(f => f.state === "closed");
+      assert.ok(closedFinding?.id, "F18 missing closed finding");
+      const submission = closedFinding.submissions?.at(-1);
+      const closeReview = [...(closedFinding.reviews || [])].reverse().find(r => r.decision === "close");
+      assert.ok(
+        submission && closeReview
+          && UUID_RE.test(String(submission.actor_id || ""))
+          && UUID_RE.test(String(closeReview.actor_id || ""))
+          && submission.actor_id !== closeReview.actor_id,
+        "F18 closed finding requires distinct remediation and close reviewer actor_ids",
+      );
+      const findingEl = ctx.page.locator(`#audit-finding-${closedFinding.id}`);
+      await findingEl.waitFor({ state: "visible" });
+      if (!(await findingEl.evaluate(el => el.open))) await findingEl.locator("summary").click();
+      ctx.interact("click", "展開已結案缺失核對異人複查", closedFinding.id);
+      const remEl = findingEl.locator("p").filter({ hasText: /^補正 / }).last();
+      await remEl.waitFor({ state: "visible" });
+      const remTxt = normalizeText(await remEl.innerText());
+      ctx.check("F18_remediation_actor", remTxt.startsWith("補正 ") && containsField(remTxt, submission.actor_id), remTxt, remTxt, "dom");
+      const closeEl = findingEl.locator("p").filter({ hasText: /^複查結案 · / }).last();
+      await closeEl.waitFor({ state: "visible" });
+      const closeTxt = normalizeText(await closeEl.innerText());
+      ctx.check("F18_close_review_actor", closeTxt.startsWith("複查結案 · ") && containsField(closeTxt, closeReview.actor_id), closeTxt, closeTxt, "dom");
+      await observeJson(ctx, "/api/v1/audit/workspace", () => ctx.visit("audit-finance-owner", "/audit/evidence"));
+      await waitNotLoading(ctx.page);
+      same(ctx, "F18_owner_cannot_close", await ctx.page.getByRole("button", { name: "提交獨立複查" }).count(), 0, "dom");
+      const ownerAssignment = ctx.page.locator("section[aria-label='我的缺失改善'] details").filter({ hasText: closedFinding.title }).first();
+      await ownerAssignment.waitFor({ state: "visible" });
+      await textIncludes(ctx, "F18_owner_sees_closed_finding", ownerAssignment.locator("summary"), "已結案");
+      await ctx.extra("owner");
       await ctx.after();
       ctx.item.original_ids = {
         audit_plan_id: planId, version: planData.version, sample_id: sampleId, event_id: snapshot.id,
+        finding_id: closedFinding.id,
+        remediation_actor_id: submission.actor_id,
+        close_reviewer_actor_id: closeReview.actor_id,
         report_sha256: planData.report.report_sha256, evidence_pack_sha256: planData.evidence_pack.sha256,
       };
       break;
@@ -3108,7 +3793,7 @@ async function runScreen(ctx) {
       break;
     }
     case "F21":
-      await runKpiMetric(ctx, "automatic_reconciliation_rate");
+      await runF21(ctx);
       break;
     default:
       throw new Error(`Unhandled screen ID: ${ctx.item.id}`);
@@ -4958,27 +5643,67 @@ async function runUc16(ctx) {
       );
       await waitNotLoading(ctx.page);
       await ctx.before();
+      const pendingRefund = beforeImpact?.refund;
+      assert.ok(pendingRefund?.id === finance.pending, "UC-16.normal missing pending refund");
+      const preparedBy = pendingRefund.prepared_by;
+      assert.ok(UUID_RE.test(String(preparedBy || "")), `UC-16.normal invalid prepared_by: ${preparedBy}`);
+      assert.equal(pendingRefund.original_payment_id, standard.payment_id, "UC-16.normal original_payment_id mismatch");
+      assert.ok(
+        pendingRefund.requested_amount?.currency === "TWD" && /^500(?:\.00)?$/.test(String(pendingRefund.requested_amount?.amount || "")),
+        `UC-16.normal expected 500 TWD requested_amount, got ${JSON.stringify(pendingRefund.requested_amount)}`,
+      );
+      const alloc = pendingRefund.allocations?.[0];
+      assert.ok(alloc?.invoice_line_ref && alloc?.recognition_id, "UC-16.normal missing allocation invoice_line_ref/recognition_id");
+      const mainDl = ctx.page.locator("#main dl").first();
+      same(ctx, "uc16_pending_amount", await readDlValue(mainDl, "申請／核准金額"), `${pendingRefund.requested_amount.amount} TWD ／ —`, "dom");
+      same(ctx, "uc16_pending_maker", await readDlValue(mainDl, "製作／核准人"), `${preparedBy} ／ 待核准`, "dom");
+      same(ctx, "uc16_pending_payment", await readDlValue(mainDl, "原付款"), standard.payment_id, "dom");
+      const allocRow = ctx.page.locator("table.m14-table-scroll")
+        .filter({ has: ctx.page.locator("caption", { hasText: "原發票與認列分配" }) })
+        .locator("tbody tr").first();
+      await allocRow.waitFor({ state: "visible" });
+      const allocTxt = normalizeText(await allocRow.innerText());
+      ctx.check(
+        "uc16_pending_allocation_row",
+        containsField(allocTxt, alloc.invoice_line_ref) && containsField(allocTxt, alloc.recognition_id) && /500(?:\.00)? TWD/.test(allocTxt),
+        `includes ${alloc.invoice_line_ref} ${alloc.recognition_id} 500 TWD`,
+        allocTxt,
+        "dom",
+      );
       same(ctx, "uc16_maker_cannot_self_approve", await ctx.page.getByRole("button", { name: "送出覆核決定" }).count(), 0);
       await ctx.visit("finance-checker", `/finance/refunds/${finance.pending}`);
       await waitNotLoading(ctx.page);
       await ctx.page.locator("select[name='decision']").selectOption("approve");
       await ctx.page.locator("input[name='reason']").fill("uc16_independent_approve");
       await ctx.page.locator("input[name='evidence']").fill(finance.review_evidence);
-      const approved = await observeJsonWithEtag(
-        ctx,
-        `/api/v1/finance/refunds/${finance.pending}/approval`,
-        () => ctx.page.getByRole("button", { name: "送出覆核決定" }).click(),
-        null,
-        200,
-        "POST",
-      );
+      const [reloadRes, approved] = await Promise.all([
+        ctx.page.waitForResponse(matchAuthPath(`/api/v1/finance/refunds/${finance.pending}/impact`, "GET", "finance-checker")),
+        observeJsonWithEtag(
+          ctx,
+          `/api/v1/finance/refunds/${finance.pending}/approval`,
+          () => ctx.page.getByRole("button", { name: "送出覆核決定" }).click(),
+          null,
+          200,
+          "POST",
+        ),
+      ]);
+      same(ctx, `GET /api/v1/finance/refunds/${finance.pending}/impact`, reloadRes.status(), 200, "http");
+      const reloadedImpact = await reloadRes.json();
       ctx.interact("click", "送出覆核決定");
       await waitNotLoading(ctx.page);
+      const approvedBy = reloadedImpact?.refund?.approved_by ?? approved.body?.approved_by;
+      assert.ok(UUID_RE.test(String(approvedBy || "")) && approvedBy !== preparedBy, "UC-16.normal requires distinct approved_by UUID");
       await textEq(ctx, "uc16_approved_state", ctx.page.locator("#main dt").filter({ hasText: /^目前進度$/ }).locator("xpath=following-sibling::dd[1]"), "已核准，待送出");
+      same(ctx, "uc16_approved_actors", await readDlValue(ctx.page.locator("#main dl").first(), "製作／核准人"), `${preparedBy} ／ ${approvedBy}`, "dom");
       await ctx.after();
       ctx.item.original_ids = {
         refund_id: finance.pending,
-        before_version: beforeImpact?.refund?.version ?? null,
+        payment_id: standard.payment_id,
+        invoice_line_id: alloc.invoice_line_ref,
+        recognition_id: alloc.recognition_id,
+        prepared_by: preparedBy,
+        approved_by: approvedBy,
+        before_version: pendingRefund.version ?? null,
         refund_version: approved.etagVersion ?? approved.body?.version ?? null,
       };
       break;
@@ -6330,9 +7055,16 @@ async function runUc21(ctx) {
   const { recovery, finance } = ctx.records;
   switch (ctx.item.id) {
     case "UC-21.entry": {
-      await ctx.visit("delivery-operator", "/work");
+      const workList = await observeJson(ctx, "/api/v1/work-items", () => ctx.visit("delivery-operator", "/work"));
       await waitNotLoading(ctx.page);
       await ctx.before();
+      assert.ok(
+        Array.isArray(workList?.items)
+          && workList.items.length > 0
+          && workList.items.every(it => it.workspace === "發布與交付" && String(it.work_item_id || "").startsWith("delivery:")),
+        "UC-21.entry delivery-operator must only see 發布與交付 delivery: work items",
+      );
+      same(ctx, "uc21_no_unauthorized_work_items", await ctx.page.locator(".work-item").filter({ hasNotText: "發布與交付" }).count(), 0, "dom");
       const filter = ctx.page.getByRole("combobox", { name: "顯示狀態" });
       await filter.selectOption("unknown_external_result");
       ctx.interact("select", "顯示狀態", "unknown_external_result");
@@ -6347,6 +7079,12 @@ async function runUc21(ctx) {
       const selected = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" });
       await textIncludes(ctx, "uc21_selected_delivery", selected, "交付 " + record.id);
       await textIncludes(ctx, "uc21_selected_unknown", selected, "目前狀態：unknown");
+      await ctx.extra("delivery");
+      ctx.expectHttpStatus("GET", "/api/v1/work-items", 403);
+      await observeJson(ctx, "/api/v1/work-items", () => ctx.visit("member-a", "/work"), null, 403);
+      await waitNotLoading(ctx.page);
+      await textEq(ctx, "uc21_unauthorized_role_denied", ctx.page.locator("#main .worklist-state h3"), "沒有工作台權限");
+      same(ctx, "uc21_unauthorized_zero_work_items", await ctx.page.locator(".work-item").count(), 0, "dom");
       await ctx.after();
       ctx.item.original_ids = {
         unknown_delivery: recovery.unknown[0],
@@ -7104,6 +7842,8 @@ export async function runRemainingSession(args) {
         }
         console.error(`=== FAILED ${id} (${item.defect_classification}): ${message} ===`);
       } finally {
+        const cov = buildScreenStateCoverage(id, item.status, item.assertions);
+        if (cov) item.screen_state_coverage = cov;
         currentHttp = null;
         currentExpectedHttp = null;
         evidence.items.push(item);

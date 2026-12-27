@@ -71,7 +71,7 @@ def _sample_value_for_id_key(key: str) -> object:
         ]
     if key == "models":
         return ["MODEL-SYN-01", "model-b"]
-    if key in ("dates", "catalog_ids", "sales_s01"):
+    if key in ("catalog_ids", "sales_s01"):
         return [sample_uuid]
     if key == "qualification_effective_at":
         return "2026-12-27T00:00:00+00:00"
@@ -123,6 +123,20 @@ def _sample_value_for_id_key(key: str) -> object:
         return "00000000-0000-4000-8000-0000000000aa"
     if key == "rule_version":
         return "v1"
+    if key in ("pending_prepared_by", "prepared_by", "remediation_actor_id"):
+        return "00000000-0000-4000-8000-0000000000a1"
+    if key in ("pending_approved_by", "approved_by", "close_reviewer_actor_id"):
+        return "00000000-0000-4000-8000-0000000000a2"
+    if key == "rejected_application_id":
+        return "00000000-0000-4000-8000-0000000000b1"
+    if key == "receipt_event_id":
+        return "00000000-0000-4000-8000-0000000000d1"
+    if key == "unavailable_metric":
+        return "service_cost_per_customer"
+    if key in ("dates", "midnight_dates"):
+        return ["2026-12-26", "2026-12-27", "2026-12-28"]
+    if key in ("pending_version", "rejected_application_version", "original_contract_version"):
+        return 1
     return sample_uuid
 
 
@@ -174,8 +188,15 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "F16_payment": str(original_ids.get("referred_payment_id")),
         "F16_supervisor_case": str(original_ids.get("aml_case_id")),
         "F18_event": str(original_ids.get("event_id")),
+        "F18_evidence_pack": str(original_ids.get("evidence_pack_sha256")),
         "F18_report": str(original_ids.get("report_sha256")),
         "F18_reviewed_report": str(original_ids.get("report_sha256")),
+        "F18_owner_sees_closed_finding": "已結案",
+        "F12_member_a_isolated": "目前沒有可檢視的親帶契約",
+        "model_delivery_state": "目前狀態：delivered",
+        "uc16_pending_allocation_row": f"{original_ids.get('invoice_line_id')} {original_ids.get('recognition_id')} 500 TWD",
+        "F21_midnight_before_snapshot": f"{(original_ids.get('midnight_dates') or ['2026-12-26', '2026-12-27', '2026-12-28'])[0]} 至 {(original_ids.get('midnight_dates') or ['2026-12-26', '2026-12-27', '2026-12-28'])[1]}（不含） · Asia/Taipei",
+        "F21_midnight_after_snapshot": f"{(original_ids.get('midnight_dates') or ['2026-12-26', '2026-12-27', '2026-12-28'])[1]} 至 {(original_ids.get('midnight_dates') or ['2026-12-26', '2026-12-27', '2026-12-28'])[2]}（不含） · Asia/Taipei",
         "F19_approved": "個人交易申報・已核准・",
         "F19_change": str(original_ids.get("change_id")),
         "receipts_publication_visible": str(original_ids.get("publication_id")),
@@ -197,6 +218,16 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     exact = {
         **ro.EXACT_DOM_FIELDS,
         "F01_draft": "草稿 " + str(original_ids.get("draft_id")),
+        "F15_pending_actors": f"{original_ids.get('pending_prepared_by')} ／ {original_ids.get('pending_approved_by')}",
+        "F18_remediation_actor": f"補正 2026-12-27T00:00:00Z · {original_ids.get('remediation_actor_id')} · 補正說明",
+        "F18_close_review_actor": f"複查結案 · 2026-12-27T00:01:00Z · {original_ids.get('close_reviewer_actor_id')} · 獨立結案",
+        "F10_rejected_preceding_contract": str(original_ids.get("contract_id")),
+        "uc16_pending_amount": "500 TWD ／ —",
+        "uc16_pending_maker": f"{original_ids.get('prepared_by')} ／ 待核准",
+        "uc16_pending_payment": str(original_ids.get("payment_id")),
+        "uc16_approved_actors": f"{original_ids.get('prepared_by')} ／ {original_ids.get('approved_by')}",
+        "model_preceding_contract": str(original_ids.get("preceding_contract_id")),
+        "model_delivery_receipt": f"回執 {original_ids.get('receipt_id')} · 事件 {original_ids.get('receipt_event_id')}",
         **{"F02_v" + n + "_digest": original_ids.get("F02_v" + n + "_sha256") for n in "12"},
         **{"F02_v" + n + "_disclosure": original_ids.get("F02_v" + n + "_disclosure") for n in "12"},
         "F04_source": original_ids.get("conflict_sha256"),
@@ -396,6 +427,21 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         return {"check": chk, "kind": "dom", "passed": True, "expected": "已成功 or 供應商已回報成功", "actual": f"訊號投遞 · 已成功 · 原物件 ID {rid}"}
     if item_id == "midnight" and chk == "cost:sum":
         return {"check": chk, "kind": "dom", "passed": True, "expected": 900.01, "actual": 900.01}
+    if item_id == "F21" and chk == "F21_midnight_before_total":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 1200, "actual": 1200}
+    if item_id == "F21" and chk == "F21_midnight_after_total":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": 108000, "actual": 108000}
+    if item_id == "KPI-refund_completion_time" and chk == "kpi_bound_source_visible":
+        rid = str(original_ids["refund_id"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes M14 refund_request {rid}", "actual": f"M14 refund_request {rid} · 2026/12/27 · 1"}
+    if item_id in ("KPI-automatic_reconciliation_rate", "F21") and chk == "kpi_bound_source_visible":
+        sid = str(original_ids["settlement_import_id"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes M14 settlement_import {sid}", "actual": f"M14 settlement_import {sid} · 2026/12/27 · 1"}
+    if item_id == "KPI-valid_delivery_rate" and chk == "kpi_bound_source_visible":
+        rcpt = str(original_ids["receipt_id"])
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes M09 delivery_receipt {rcpt}", "actual": f"M09 delivery_receipt {rcpt} · 2026/12/27 · 1"}
+    if item_id == "KPI-service_cost_per_customer" and chk == "kpi_bound_source_visible":
+        return {"check": chk, "kind": "dom", "passed": True, "expected": "includes M13 ", "actual": "M13 fulfilment 00000000-0000-4000-8000-000000000001"}
     if item_id == "midnight" and chk == "revenue:posted:3:total":
         return {"check": chk, "kind": "dom", "passed": True, "expected": "104000", "actual": "104000"}
     if item_id == "F10" and chk == "F10_legendflow_sync":
@@ -605,13 +651,24 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
 
     if item_id.startswith("KPI-"):
         original_ids["metric"] = item_id[4:]
+        if item_id == "KPI-refund_completion_time":
+            original_ids["records"] = [{"id": "rec-1", "sources": [str(original_ids["refund_id"])]}]
+        elif item_id == "KPI-automatic_reconciliation_rate":
+            original_ids["records"] = [{"id": "rec-1", "sources": [str(original_ids["settlement_import_id"])]}]
     # Apply realistic R5 version increments & distinct entity IDs per scenario
-    if item_id == "UC-16.normal":
-        original_ids.update(before_version=1, refund_version=2)
+    if item_id == "flow-model":
+        original_ids.update(
+            preceding_contract_id="00000000-0000-4000-8000-000000000001",
+            contract_id="00000000-0000-4000-8000-0000000000c2",
+        )
+    elif item_id == "F15":
+        original_ids.update(pending_id="00000000-0000-4000-8000-0000000000f1")
+    elif item_id == "UC-16.normal":
+        original_ids.update(refund_id="00000000-0000-4000-8000-0000000000f1", before_version=1, refund_version=2)
     elif item_id == "UC-16.exception":
-        original_ids.update(before_version=2, refund_version=4)
+        original_ids.update(refund_id="00000000-0000-4000-8000-0000000000f1", before_version=2, refund_version=4)
     elif item_id == "UC-16.return":
-        original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
+        original_ids.update(refund_id="00000000-0000-4000-8000-0000000000f1", before_version=1, after_query_version=2, recovery_version=3)
     elif item_id == "UC-17.normal":
         original_ids.update(before_version=1, aml_version=2)
     elif item_id == "UC-17.exception":
@@ -640,7 +697,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "UC-19.exception":
         original_ids.update(people_version=6, signing_block="PEOPLE_INSTRUMENT_CONFLICT")
     elif item_id == "UC-21.return":
-        original_ids.update(recovery_version=3)
+        original_ids.update(refund_id="00000000-0000-4000-8000-0000000000f1", recovery_version=3)
     elif item_id == "F16":
         original_ids.update(aml_version=6)
     elif item_id == "F18":
@@ -671,17 +728,25 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "UC-21.recovered":
         original_ids.update(before_version=1, recovery_version=2, kpi_refund_source_id="00000000-0000-4000-8000-000000000001", recoverable_delivery="00000000-0000-4000-8000-000000000007")
     elif item_id == "F10":
-        original_ids.update(before_version=1, application_version=2)
+        original_ids.update(
+            before_version=1,
+            application_version=2,
+            upgrade_contract_id="00000000-0000-4000-8000-0000000000c2",
+            withdrawn_application_id="00000000-0000-4000-8000-0000000000b2",
+        )
     elif item_id == "F14":
         original_ids.update(before_version=1, after_note_version=2, case_version=3)
     elif item_id == "F08":
         original_ids.update(before_version=2, reconciliation_version=3)
     elif item_id == "F21":
-        original_ids.update(metric="automatic_reconciliation_rate")
+        original_ids.update(
+            metric="automatic_reconciliation_rate",
+            records=[{"id": "rec-1", "sources": [str(original_ids["settlement_import_id"])]}],
+        )
     elif item_id in ("keyboard", "F20"):
         original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
     elif item_id == "handoff":
-        original_ids.update(stale_before_version=1, stale_recovery_id="00000000-0000-4000-8000-000000000041")
+        original_ids.update(pending_refund_id="00000000-0000-4000-8000-0000000000f1", stale_before_version=1, stale_recovery_id="00000000-0000-4000-8000-000000000041")
     elif item_id == "X5":
         original_ids.update(
             upload_version=2, reupload_version=4, v1_revision=1, returned_revision=2,
@@ -800,6 +865,12 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     if item_id == "F02":
         iid = str(original_ids["isolated_id"])
         assertions.append({"check": "F02_isolated_id", "kind": "data", "passed": True, "expected": "distinct quarantined catalog UUID", "actual": iid})
+    if item_id == "KPI-refund_completion_time":
+        rid = str(original_ids["refund_id"])
+        assertions.append({"check": "destination", "kind": "dom", "passed": True, "expected": f"#/finance/refunds/{rid}", "actual": f"#/finance/refunds/{rid}"})
+        assertions.append({"check": "source route", "kind": "dom", "passed": True, "expected": f"#/finance/refunds/{rid}", "actual": f"#/finance/refunds/{rid}"})
+    if item_id == "receipts":
+        assertions.append({"check": "receipts_audit_pack_sha_valid", "kind": "data", "passed": True, "expected": True, "actual": True})
     roles_used = sorted(contract["required_roles"])  # type: ignore[arg-type]
     if item_id == "X9":
         roles_used.append(str(original_ids["cross_tenant_identity"]))
@@ -810,7 +881,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         "role": contract["role"],
         "roles_used": roles_used,
         "action": "synthetic action",
-        "expected": "synthetic expected",
+        "expected": ro.EXPECTED_CLAUSES[item_id]["expected"],
         "start_ref": contract["start_ref"],
         "status": status,
         "ui_interactions": [{"type": "click", "target": "套用"}],
@@ -838,6 +909,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif status == "not_run":
         item["not_run_reason"] = "missing prerequisite"
         item["missing_prerequisites"] = ["synthetic fixture precondition"]
+    if item_id in ro.SCREEN_STATE_COVERAGE:
+        item["screen_state_coverage"] = ro._build_default_screen_state_coverage(item_id, status, assertions)
     return item
 
 
@@ -906,6 +979,16 @@ def _build_bundle(
             "remaining_prototype_nav_not_run": 231,
         },
         "item_statuses": dict.fromkeys(ids, "passed"),
+        "screen_state_coverage": {
+            str(it["id"]): {
+                "status": str(it["status"]),
+                "verified": it["screen_state_coverage"]["verified"],  # type: ignore[index]
+                "unverified": it["screen_state_coverage"]["unverified"],  # type: ignore[index]
+                "not_claimed_full": it["screen_state_coverage"]["not_claimed_full"],  # type: ignore[index]
+            }
+            for it in items
+            if str(it["id"]) in ro.SCREEN_STATE_COVERAGE
+        },
         "visual_review_required": True,
         "acceptance": "pending",
     }
@@ -1390,6 +1473,7 @@ class RemainingReceiptTests(unittest.TestCase):
         self.assertEqual([f["id"] for f in emitted], ["X9", "UC-15.normal", "X10", "flow-sales", "flow-control"], proc.stderr)
         for item in emitted:
             item_id = item["id"]
+            item["expected"] = ro.EXPECTED_CLAUSES[item_id]["expected"]
             images: dict[str, str] = {}
             for slot in ("before", "after"):
                 ref = item["screenshots"][slot]
@@ -1759,14 +1843,14 @@ class RemainingReceiptTests(unittest.TestCase):
             ("http_500", "interactions", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 500}), "5xx HTTP response"),
             ("http_503_even_expected", "interactions", lambda o, _r, _f: o["items"][0]["http_responses"].append({"method": "GET", "path": "/api/v1/x", "status": 503, "expected": True}), "5xx HTTP response"),
             ("unknown_role", "interactions", lambda o, _r, _f: o["items"][0]["roles_used"].append("wrong-role"), "invalid synthetic role"),
-            ("missing_checker_role", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("roles_used", ["finance-operator"]), "missing required roles_used"),
+            ("missing_checker_role", "uc15-uc21", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "UC-16.normal").__setitem__("roles_used", ["finance-operator"]), "missing required role"),
             ("http_status_only", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "http_status", "kind": "http", "passed": True, "expected": 200, "actual": 200}]), "visible DOM assertion"),
             ("kind_http_only", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "dom_ok", "kind": "http", "passed": True, "expected": "ok", "actual": "ok"}]), "visible DOM assertion"),
             ("missing_kind", "interactions", lambda o, _r, _f: o["items"][0]["assertions"][0].pop("kind"), "kind missing or invalid"),
             ("response_json_as_dom", "interactions", lambda o, _r, _f: o["items"][0].__setitem__("assertions", [{"check": "response_json", "kind": "dom", "passed": True, "expected": "OK", "actual": "OK"}]), "cannot claim kind='dom'"),
             ("contradictory_expected_actual", "interactions", lambda o, _r, _f: o["items"][0]["assertions"][0].update(expected="OK", actual="ERROR"), "expected=True|inconsistent expected='OK' vs actual='ERROR'"),
-            ("missing_required_dom_check", "interactions", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "midnight")["assertions"].pop(0), "missing required visible DOM assertion"),
-            ("missing_required_oid_key", "interactions", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "midnight")["original_ids"].pop("approved_run_id"), "missing required original_ids key"),
+            ("missing_required_dom_check", "interactions", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "midnight")["assertions"].pop(0), "missing passing check|missing required visible DOM assertion"),
+            ("missing_required_oid_key", "interactions", lambda o, _r, _f: next(x for x in o["items"] if x["id"] == "midnight")["original_ids"].pop("approved_run_id"), "missing passing check|missing required original_ids key"),
             ("negative_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "-1"), "invalid original version"),
             ("zero_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "0"), "invalid original version"),
             ("unrelated_version_str", "interactions", lambda o, _r, _f: o["items"][0]["original_ids"].__setitem__("version", "unrelated"), "invalid original version"),
@@ -2791,6 +2875,192 @@ class RemainingReceiptTests(unittest.TestCase):
                     uat_pr=120,
                     runner_sha="4d7323fe1dff27e94b4bc9dff60ca22c20a150af",
                 )
+
+    def test_pr625_r3_screen_state_parity_with_operations_mjs(self) -> None:
+        script = (
+            "import { SEVEN_SCREEN_STATES, SCREEN_STATE_COVERAGE } from './operations.mjs';"
+            "console.log(JSON.stringify({ states: SEVEN_SCREEN_STATES, coverage: SCREEN_STATE_COVERAGE }));"
+        )
+        proc = subprocess.run(["node", "--input-type=module", "-e", script], cwd=HERE, capture_output=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["states"], list(ro.SEVEN_SCREEN_STATES))
+        self.assertEqual(data["coverage"], json.loads(json.dumps(ro.SCREEN_STATE_COVERAGE)))
+
+    def test_pr625_r3_expected_clauses_and_screen_state_coverage_integrity(self) -> None:
+        # 1. Clause definition self-verification catches missing/altered verbatim text and unlinked handoff proof
+        matrix_path = REPO_ROOT / "tests/e2e/ux4_uat/windows/manual_matrix.json"
+        matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(ro.EXPECTED_CLAUSES), set(ro.SCOPES["remaining-all"]))
+        for iid in ro.SCOPES["remaining-all"]:
+            self.assertEqual(ro.EXPECTED_CLAUSES[iid]["expected"], matrix[iid]["expected"])
+
+        orig_f15 = ro.EXPECTED_CLAUSES["F15"]
+        try:
+            # Altered expected character
+            ro.EXPECTED_CLAUSES["F15"] = {**orig_f15, "expected": orig_f15["expected"] + "。"}
+            with self.assertRaises(ValueError):
+                ro._verify_expected_clauses_definition()
+            # Dropped clause
+            ro.EXPECTED_CLAUSES["F15"] = {**orig_f15, "clauses": orig_f15["clauses"][:-1]}
+            with self.assertRaises(ValueError):
+                ro._verify_expected_clauses_definition()
+            # Unlinked handoff_proof
+            bad_clause = {**orig_f15["clauses"][0], "handoff_proof": ("F01", ("nonexistent_a", "nonexistent_b"))}
+            ro.EXPECTED_CLAUSES["F15"] = {**orig_f15, "clauses": (bad_clause, *orig_f15["clauses"][1:])}
+            with self.assertRaises(ValueError):
+                ro._verify_expected_clauses_definition()
+        finally:
+            ro.EXPECTED_CLAUSES["F15"] = orig_f15
+        ro._verify_expected_clauses_definition()
+
+        # 2. Missing clause check / role / HTTP rejected at runtime validation
+        def _item(iid: str, mut=None):
+            imgs: dict[str, str] = {}
+            it = _make_item(iid, imgs, None)
+            if mut:
+                mut(it)
+            return it, imgs
+
+        it, imgs = _item("F15", lambda x: x.update(assertions=[a for a in x["assertions"] if a["check"] != "F15_pending_actors"]))
+        with self.assertRaisesRegex(ValueError, "missing passing check|F15_pending_actors"):
+            ro._validate_item(it, {"F15"}, imgs, None, {})
+        it, imgs = _item("F15", lambda x: x.update(expected=x["expected"][:-1]))
+        with self.assertRaisesRegex(ValueError, "expected text mismatch"):
+            ro._validate_item(it, {"F15"}, imgs, None, {})
+
+        # 3. 7-state SCREEN_STATE_COVERAGE validation rejects missing / omitted / overlapping / false-full / fake-verified
+        for desc, mut in [
+            ("missing", lambda x: x.pop("screen_state_coverage")),
+            ("omit_unverified", lambda x: x["screen_state_coverage"]["unverified"].pop("載入中")),
+            ("overlap", lambda x: x["screen_state_coverage"]["verified"].update({"載入中": "fake"})),
+            ("false_full", lambda x: x["screen_state_coverage"].update(not_claimed_full=False)),
+            ("fake_verified", lambda x: (x["screen_state_coverage"]["unverified"].pop("載入中"), x["screen_state_coverage"]["verified"].update({"載入中": "fake"}))),
+        ]:
+            it, imgs = _item("F02", mut)
+            with self.subTest(desc=desc), self.assertRaises(ValueError):
+                ro._validate_item(it, {"F02"}, imgs, None, {})
+
+        # 4. Rendered markdown tables contain all 89 items and all 15 7-state F items
+        clause_md = ro.format_expected_clauses_markdown({"F15": "passed"})
+        for iid in ro.SCOPES["remaining-all"]:
+            self.assertIn(f"`{iid}`", clause_md)
+        self.assertIn("`passed`", clause_md)
+        state_md = ro.format_screen_state_coverage_markdown({"F02": "passed"})
+        for iid in ro.SCREEN_STATE_COVERAGE:
+            self.assertIn(f"`{iid}`", state_md)
+        self.assertIn("不得宣稱已完整涵蓋 7 種狀態", state_md)
+
+    def test_pr625_r3_abc_verifier_negatives_and_kpi_uuid_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            ops, _receipt, _sha = _build_bundle(folder, scope="remaining-all")
+            expected_ids = set(ro.SCOPES["remaining-all"])
+            images = ops["images"]
+
+            def _item(iid: str, mut=None):
+                base_it = next(x for x in ops["items"] if x["id"] == iid)
+                it = deepcopy(base_it)
+                if mut:
+                    mut(it)
+                return it
+
+            def _assert_rejected(iid: str, desc: str, mut, pattern: str | None = None):
+                it = _item(iid, mut)
+                if pattern:
+                    with self.subTest(item=iid, case=desc), self.assertRaisesRegex(ValueError, pattern):
+                        ro._validate_item(it, expected_ids, images, folder, {})
+                else:
+                    with self.subTest(item=iid, case=desc), self.assertRaises(ValueError):
+                        ro._validate_item(it, expected_ids, images, folder, {})
+
+            # A1 F15
+            _assert_rejected("F15", "same_actor", lambda it: it["original_ids"].update(pending_approved_by=it["original_ids"]["pending_prepared_by"]))
+            _assert_rejected("F15", "maker_sees_approve", lambda it: next(a for a in it["assertions"] if a["check"] == "F15_pending_maker_cannot_approve").update(actual=1))
+            _assert_rejected("F15", "missing_pending_actors", lambda it: it.update(assertions=[a for a in it["assertions"] if a["check"] != "F15_pending_actors"]))
+
+            # A2 F18
+            _assert_rejected("F18", "owner_can_close", lambda it: next(a for a in it["assertions"] if a["check"] == "F18_owner_cannot_close").update(actual=1))
+            _assert_rejected("F18", "same_rem_close_actor", lambda it: it["original_ids"].update(close_reviewer_actor_id=it["original_ids"]["remediation_actor_id"]))
+            _assert_rejected("F18", "missing_evidence_pack", lambda it: it.update(assertions=[a for a in it["assertions"] if a["check"] != "F18_evidence_pack"]))
+
+            # A3 F10
+            _assert_rejected("F10", "bad_rejected_status", lambda it: next(a for a in it["assertions"] if a["check"] == "F10_rejected_status").update(actual="核准"))
+            _assert_rejected("F10", "orig_not_effective", lambda it: next(a for a in it["assertions"] if a["check"] == "F10_original_contract_effective").update(actual="terminated"))
+            _assert_rejected("F10", "orig_terminated", lambda it: next(a for a in it["assertions"] if a["check"] == "F10_original_not_terminated").update(actual="2026-12-27"))
+
+            # A4 F21
+            _assert_rejected("F21", "unavail_zero", lambda it: next(a for a in it["assertions"] if a["check"] == "F21_unavailable_metric").update(expected="0", actual="0"))
+            _assert_rejected("F21", "bad_midnight_before_total", lambda it: next(a for a in it["assertions"] if a["check"] == "F21_midnight_before_total").update(expected=0, actual=0))
+            _assert_rejected("F21", "bad_midnight_after_total", lambda it: next(a for a in it["assertions"] if a["check"] == "F21_midnight_after_total").update(expected=999, actual=999))
+
+            # B5 UC-16.normal
+            _assert_rejected("UC-16.normal", "bad_amount", lambda it: next(a for a in it["assertions"] if a["check"] == "uc16_pending_amount").update(expected="999 TWD ／ —", actual="999 TWD ／ —"))
+            _assert_rejected("UC-16.normal", "missing_alloc", lambda it: next(a for a in it["assertions"] if a["check"] == "uc16_pending_allocation_row").update(actual="other row"))
+            _assert_rejected("UC-16.normal", "same_actor", lambda it: it["original_ids"].update(approved_by=it["original_ids"]["prepared_by"]))
+
+            # B6 KPIs: fake UUID swap on all UUIDs must fail both _validate_item (records binding) and _validate_handoffs
+            fake_uuid = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+            for iid, key in [
+                ("KPI-refund_completion_time", "refund_id"),
+                ("KPI-automatic_reconciliation_rate", "settlement_import_id"),
+                ("F21", "settlement_import_id"),
+            ]:
+                bad_ops = deepcopy(ops)
+                target = next(x for x in bad_ops["items"] if x["id"] == iid)
+                old_id = str(target["original_ids"][key])
+                target["original_ids"][key] = fake_uuid
+                target["original_ids"]["records"] = [{"id": "rec-1", "sources": [fake_uuid]}]
+                for a in target["assertions"]:
+                    if isinstance(a.get("expected"), str):
+                        a["expected"] = a["expected"].replace(old_id, fake_uuid)
+                    if isinstance(a.get("actual"), str):
+                        a["actual"] = a["actual"].replace(old_id, fake_uuid)
+                for h in target["http_responses"]:
+                    if isinstance(h.get("path"), str):
+                        h["path"] = h["path"].replace(old_id, fake_uuid)
+                with self.subTest(item=iid, case="fake_uuid_swap"), self.assertRaises(ValueError):
+                    ro.validate_operations_data(
+                        bad_ops,
+                        expected_ids=ro.SCOPES["remaining-all"],
+                        candidate_sha=ro.EXPECTED_TOOL_SHA,
+                        product_sha=ro.EXPECTED_PRODUCT_SHA,
+                        uat_pr=ro.EXPECTED_UAT_PR,
+                        runner_sha=RUNNER_SHA,
+                        folder=folder,
+                    )
+            _assert_rejected("KPI-valid_delivery_rate", "dup_receipt_count", lambda it: next(a for a in it["assertions"] if a["check"] == "kpi_receipt_dom_count").update(actual=2))
+            _assert_rejected("KPI-valid_delivery_rate", "missing_receipt_source", lambda it: it.update(assertions=[a for a in it["assertions"] if a["check"] != "kpi_bound_source_visible"]))
+
+            # B7 flow-model
+            _assert_rejected("flow-model", "missing_receipt_id", lambda it: it["original_ids"].pop("receipt_id"))
+            _assert_rejected("flow-model", "not_delivered", lambda it: next(a for a in it["assertions"] if a["check"] == "model_delivery_state").update(actual="目前狀態：accepted"))
+            _assert_rejected("flow-model", "multi_delivery", lambda it: next(a for a in it["assertions"] if a["check"] == "model_pub_single_delivery").update(actual=2))
+            _assert_rejected("flow-model", "same_preceding_contract", lambda it: it["original_ids"].update(preceding_contract_id=it["original_ids"]["contract_id"]))
+
+            # B8 F02
+            _assert_rejected("F02", "missing_pending_product", lambda it: it.update(assertions=[a for a in it["assertions"] if a["check"] != "F02_pending_product"]))
+            _assert_rejected("F02", "wrong_quarantined_state", lambda it: next(a for a in it["assertions"] if a["check"] == "F02_quarantined_state").update(actual="正常"))
+
+            # C UC-21.entry & F12
+            _assert_rejected("UC-21.entry", "unauth_item_visible", lambda it: next(a for a in it["assertions"] if a["check"] == "uc21_no_unauthorized_work_items").update(actual=1))
+            _assert_rejected("UC-21.entry", "member_a_not_denied", lambda it: next(a for a in it["assertions"] if a["check"] == "uc21_unauthorized_role_denied").update(actual="我的工作"))
+            _assert_rejected("UC-21.entry", "member_a_nonzero_items", lambda it: next(a for a in it["assertions"] if a["check"] == "uc21_unauthorized_zero_work_items").update(actual=1))
+            _assert_rejected("F12", "member_a_sees_b_contract", lambda it: next(a for a in it["assertions"] if a["check"] == "F12_member_a_no_b_contract").update(actual=1))
+            _assert_rejected("F12", "missing_member_a_isolated", lambda it: it.update(assertions=[a for a in it["assertions"] if a["check"] != "F12_member_a_isolated"]))
+
+            # Full 89-item bundle passes strict validation
+            res = ro.validate_operations_data(
+                ops,
+                expected_ids=ro.SCOPES["remaining-all"],
+                candidate_sha=ro.EXPECTED_TOOL_SHA,
+                product_sha=ro.EXPECTED_PRODUCT_SHA,
+                uat_pr=ro.EXPECTED_UAT_PR,
+                runner_sha=RUNNER_SHA,
+                folder=folder,
+            )
+            self.assertEqual(res["summary"]["passed"], 89)
+            self.assertEqual(len(res["screen_state_coverage"]), 15)
 
 
 if __name__ == "__main__":
