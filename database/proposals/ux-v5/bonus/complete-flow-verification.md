@@ -1,0 +1,85 @@
+# UX5-BONUS-DEV-8 獎金結算與政策試算驗證
+
+## 交付邊界及版本
+
+本卡交付一份可重現的同庫修補，供 [UX5-BONUS](../../../../project/ux-v5-workpackets/UX5-BONUS.md) W01–W05 接回。工作分支 `codex2/ux5-bonus-dev-8` 起點 `a4067f57fa163117ccca4e13b54d7f279c756455`。完整修補與入口的提交為 `a8b0e2ec5d51e845468eda222cf4fcf9341384b3`，後續證據提交的 SHA 以同一 PR head 和原生 handoff 為準。
+
+| 校驗項 | 記錄 |
+|---|---|
+| 套用基準 | `8da16ff86ff1bacd72d298b10f28f764b8e021fe`，原正式分支 `claude/ux5-bonus-dev-8` 同版 |
+| [完整修補](complete-flow.patch) | SHA-256 `87e4fe5280cb99ba1f4eaf9283fdd796bebee093122ebd18b74eb28a838f244d`，44 檔，+8998 / −4405 |
+| 套用後 Git tree | `11068050dc9a1a6e5e47a300d21237aca7f1e479`。以獨立 index 執行 `git read-tree`、`git apply --cached --whitespace=error`、`git write-tree`。和已套用實跑副本逐檔比對，唯一後續差異為 M12 README 的說明更新 |
+| dev 相容性 | 另對 `fdf453d0aaa6e8f1ef8df690ddaa90c6aa851c3c` 獨立 index 執行 `git apply --cached --check` 退出 0。此版修改 synthetic_projections.py 的其他段落。行為實跑依上列固定基準 |
+| 隔離入口 | [test_ux5_bonus_complete_flow.py](../../../../tests/diagnostics/test_ux5_bonus_complete_flow.py) 使用 git archive 後套用、反向檢查、分程序跑測試。僅需本庫完整基準、Python 開發環境、Node 22 和已安裝的 admin 依賴 |
+
+```bash
+python -m pytest -q tests/diagnostics/test_ux5_bonus_complete_flow.py
+python tests/diagnostics/test_ux5_bonus_complete_flow.py
+git apply --stat database/proposals/ux-v5/bonus/complete-flow.patch
+```
+
+第一行是入口及四項正式行為的快速檢查。第二行可重跑完整離線組合。實跑使用同一基準分程序執行下列命令，未啟動服務或使用真實資料。第三行列出接回的全部檔案。不能再疊加舊 UI、拆分或 DEV-5 補丁。
+
+## 原稿保全與來源
+
+原生派工及 progress 指向 Codex2。接手時 `/tmp/ux5b8/work` 的 HEAD 為 `a16bec458b578537da80991f0236bd574e55bb70`，父版 `293340f4e6b65f7b8eef6b16cb58e4a0bd293549`。先以 `cp -a` 保全含 Git 的副本至同機 `/tmp/b8.rLxG/save`，`diff -qr` 無差異，另從保全副本接續開發。原庫 `git diff --binary` 前後雜湊均為 `b880a1d99775e1e7ff857a59a3f2bf29dab17c62cb0fca2f37c2e7ad713ea759`。原生封存位於 `/tmp/orchestrator-cee8d164daae97ce22281425637b6d55ffc498a4-worktree-archive/20261227T014044Z-claude-ux5-bonus-dev-8-1798335644796955470`，git-status.txt 只列未追蹤的 apps/admin/node_modules。暫存路徑供本機追溯，重跑不依賴它們。
+
+原稿未提交共 15 檔，+5988 / −3822。
+
+- `api/build_contracts.py`
+- `api/openapi.yaml`
+- `api/operation-catalog.json`
+- `api/schema-index.json`
+- `apps/api/src/longhao_platform/synthetic_projections.py`
+- `apps/api/src/longhao_platform/synthetic_seed.py`
+- `apps/api/src/modules/crm/domain.py`
+- `apps/api/src/modules/crm/service.py`
+- `config/rbac-matrix.csv`
+- `mocks/fixtures.json`
+- `qa/test-catalog.json`
+- `tests/modules/bonus/test_ux5_bonus_subflow_behavior.py`
+- `tests/modules/commissions/conftest.py`
+- `tests/modules/commissions/test_ledger_split_controls.py`
+- `tests/modules/commissions/test_rounding_conservation.py`
+
+- 主線已有 DEV 至 DEV-7，依序為 `dfcfe92c`、`5231007c`、`99e319ce`、`7fa6fd08`、`1e18ee78`、`62d4b0df`、`bd7d1ab3`。沿用比較快照、退款鏈、批次綁定、持久化提案及 [DEV-7 缺口](../../../../tests/modules/bonus/ux5-bonus-subflow-behavior.md)。
+- 原庫可讀 `316ef426bc766fa562e91a6dc8197962b41f75bb`，與 UX5-BONUS.bundle HEAD 相符。相對 293340f4 的 M12 差異在 README、automation、calculation、service。依序讀取 589-230d-merge、joint、bonus-ui 三個 bundle 取得 `30400df75e71d2a24fa91d153b9bd9f035d352be`，比對 293340f4 的前端差異只有 PayoutPanel。
+- 未取到 `4069c9ba` 原提交物件。以 `.artifacts/ux5-verification-1227-07` 的 SHA256SUMS 核對 bonus/ 四檔，均 OK。將 combined-589.patch 套到 `70687df249b8922415ba3be91dfcc75a88c1a921` 獨立 index，重建 `91b3610e022f8daca03e2fd190d0b664b0098c26`，符合 trees.json 的整份及分段記錄。和 293340f4 的 M12 後端無差異，模組測試只差 UI 測試 ux5-rounding-guard.test.mjs。兩份歷史說明留在原庫，不匯入產品補丁。
+- 前任 20 例 374 秒只有原生進度摘要，沒有當作本次通過證據。原始 8da16ff8 另跑 `python -m pytest -q --runxfail --tb=line -k _gap_ tests/modules/bonus`，退出 1，12 個 SpecGap、8 未選，330.98 秒。無 xfail 計入通過。
+
+## 修前反例與接回對照
+
+以下 M12 指 `apps/api/src/modules/commissions`，工作台指 `apps/admin/src/features/commissions`。HTTP 驗證由 FastAPI TestClient 走正式路由、角色和 worker，僅用合成身分、記憶體 repository 及假外部提供者。測試名稱沿用舊缺陷描述，判準依實際斷言。
+
+| 項目 | 8da16ff8 反例 | 修補位置與斷言 |
+|---|---|---|
+| G1、D-E02 | unknown 回 422、無查原筆 | service.lookup_commission_payout、ports.PayrollStatusPort、PayoutPanel。兩列 unknown，錯誤外部識別不呼叫提供者，重建回 409，只有拒絕稽核，批次、列、job、outbox、冪等資料不變。同鍵查詢只讀外部一次，後續成功及再查維持一批兩回執 |
+| G2、W04 | 追調遺失原批號 | get_refund_commission_trace、create_commission_adjustment、AdjustmentPanel 帶回原批、認列、政策、受領人與調整。核對兩次部分退款、未付抵銷及已付人工追收 |
+| G3–G4、D-E03 | 拒付列誤列 exported，重編回 409 | create_commission_payout_batch 在受理時占用。組裝後只有拒付 entry，原批號、總額、待獨立核准及總批數 2 均核對，成功及結果未知列不能再入批 |
+| G5、W01 | 無品質條件 | calculation.BasisLine、quality_hold_rule。合成 hold_until_cleared 缺裁定時預覽標記且整批拒核，外部 clear 才可重算成功 |
+| G6–G7、D-E01 | 爭議批零例外仍核准，裁定後業務仍為零 | CRM decision、synthetic_projections、return_commission_attribution、RunPanel。爭議列保留，核定另一列後由主管裁定，僅新認列重算三分錄，已結算列比對不變 |
+| G8–G9、G-E01 | 未決年期仍 approved，退補回 422 | submit_commission_policy、approve_commission_policy、PolicyPanel。完整參數、明確送核、異人、原摘要及 CAS。缺率可退補，補正以 revises_policy_id 建新版 |
+| G10、G-E02 | 同認列兩批六分錄 | _settling_runs 排除已占用認列，原三分錄不重建。排隊後新增外幣收入不進入既有名單，原名單輸入漂移則拒算 |
+| G11–G12、G-E03 | 未來政策回 202，追溯重疊回 200 | _require_applicable、_policy_impact、_guard_retroactive。期間按起含迄不含，讀原批差額，無授權拒送核，政策、原分錄、付款、outbox 不變 |
+| UC-15-G、S15.5 | 舊畫面無退補查回，新歸因型別使舊 probe 回 409 | PreviewPanel、PolicyPanel、viewState、ux5-bonus-policy-basis.py。單一狀態型別取代布林呼叫，兩版共用快照，查回顯示漂移。錯誤、過期回應、切換身分、退補及讀取差額後核定均走工作台 |
+| UC-15-D、S15.4 | 舊批次無未知與重編操作 | BatchBrowser、RunPanel、EntriesView、AdjustmentPanel、PayoutPanel。查詢及核定綁版本，逾時提示查原批，拒付帶回對映更正。jsdom 驅動真實 React 與 FetchM12Api，攔截 fetch 核對路徑、內容、版本與鍵。A/B 樣本由行程內 HTTP 產生 |
+| USER-11、W05 | 84.45 可被拆為 25.34 與 59.12 | compute_split 由試算與 worker 共用，超額一個最小單位由業務負擔。合成 563 × 15% 得 25.34、59.11、0。48,000 組守恆檢查。BIZ-COM-05 待財務確認，例外批只准退回。正式 finance_confirmations 預設空，依租戶與政策摘要限制核定、組批及付款核准 |
+| 退款守恆 | 原稿進行已付追調後把 1028.57 讀成 1013.57 | _payable_entry_amount 對已付列保留回執。33.33、33.33、33.34 三筆全退尚餘 0.01，BIZ-COM-06 保留未決，拒絕組批且不得自行重扣。未另定費率或套用 USER-11 |
+
+## 執行紀錄
+
+Python 3.12，Node 22.23.5。套用後 Python 工作目錄為匯出的根，`PYTHONPATH=.:apps/api/src`。下表的模組及 QA 套件各自用獨立程序，與入口相同的 pytest 參數，實跑另選用 PyYAML 的安全 C loader。
+
+```bash
+python -c 'import yaml,pytest,sys; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q --runxfail --tb=short -rA "$suite"
+```
+
+| 命令或 suite | 結果 | 本機原件 |
+|---|---|---|
+| `tests/modules/commissions` | 退出 0，63 passed | v-commissions |
+| `tests/modules/crm` | 退出 0，77 passed | v-crm |
+| `tests/diagnostics/test_ux5_bonus_refund_chain.py` | 退出 0，2 passed | v-test_ux5_bonus_refund_chain.py |
+| `qa/test_ux_v4_finance.py` | 退出 0，6 passed | v-test_ux_v4_finance.py |
+| `python scripts/validate_contracts.py` | 退出 0，315 operations、611 schemas、75 events、571 正例、582 反例。契約檔與最後套用版相同 | final-contracts |
+| `python -m pytest -q tests/diagnostics/test_ux5_bonus_complete_flow.py` | 退出 0，1 passed，含子程序 smoke，未重複加總 | runner |
+| `pglast.parse_sql` 讀完整 complete-flow.sql | 退出 0，20 statements。僅解析提案 | 見隔離入口 |
