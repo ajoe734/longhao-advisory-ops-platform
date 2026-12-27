@@ -11,11 +11,20 @@ from uuid import uuid4
 import pytest
 
 from modules.legendflow_delivery.ports import SendOutcome
-from modules.publication.domain import OutboxEvent, utc_now
+from modules.publication.domain import ActorContext, canonical_hash, utc_now
+from modules.publication.ports import (
+    AudienceCandidate,
+    FakeContentAssetStore,
+    FakeEntitlementAudienceRegistry,
+    FakeEvidenceStore,
+    FakeReportBundleRegistry,
+)
 from modules.publication.repository import InMemoryRepository
+from modules.publication.service import PublicationService
 from qa.test_ux_v4_recovery import QUEUE, auth, platform  # noqa: F401
 from workers.tasks.legendflow_delivery.tasks import DispatchWorker
-from workers.tasks.publication.tasks import LocalEventBus, OutboxPublisher, UnknownExternalResult
+from workers.tasks.publication.consumer import M08EventConsumer
+from workers.tasks.publication.tasks import LocalEventBus, OutboxPublisher, PublicationWorker, UnknownExternalResult
 
 _path = Path(__file__).parents[1] / "legendflow_delivery/conftest.py"
 _spec = importlib.util.spec_from_file_location("m09_open_gap_fixtures", _path)
@@ -76,18 +85,103 @@ def test_g3_an_unknown_result_has_a_recovery_list(platform, kind, persona):  # n
     assert response.status_code == 200, (response.status_code, response.json()["code"])
 
 
+def _create_formal_publication_outbox_event(repository: InMemoryRepository):
+    now = utc_now()
+    tenant = fixtures.TENANT
+    analyst = ActorContext(tenant, str(uuid4()), frozenset({"analyst"}))
+    instrument = {"market": "TWSE", "instrument_code": "2330", "instrument_type": "equity"}
+    report_bundles = FakeReportBundleRegistry()
+    entitlements = FakeEntitlementAudienceRegistry()
+    service = PublicationService(
+        repository, FakeContentAssetStore(), FakeEvidenceStore(), report_bundles, entitlements, clock=lambda: now,
+    )
+    series = service.create_recommendation_series(
+        analyst,
+        {
+            "instrument_ref": instrument,
+            "strategy_scope_ref": "probe-g3-strategy",
+            "research_origin_ref": {"system": "pantheon", "external_id": "probe-g3", "kind": "research_candidate"},
+        },
+        idempotency_key="probe-g3-series",
+    ).data
+    report_version_id = str(uuid4())
+    version = service.create_recommendation_version(
+        analyst,
+        series["id"],
+        {
+            "action": "entry",
+            "rationale": "synthetic probe g3",
+            "supporting_report_version_ids": [report_version_id],
+            "valid_from": now.isoformat().replace("+00:00", "Z"),
+            "valid_until": (now + timedelta(hours=6)).isoformat().replace("+00:00", "Z"),
+            "source_candidate_id": str(uuid4()),
+        },
+        expected_version=1,
+        idempotency_key="probe-g3-version",
+    ).data
+    stored_version = repository.snapshot().versions[(tenant, version["id"])]
+    report_content_sha256 = "a" * 64
+    bundle_manifest_sha256 = "b" * 64
+    report_bundles.register(
+        tenant, report_version_id, version["id"],
+        content_sha256=stored_version.content_sha256,
+        report_content_sha256=report_content_sha256,
+        bundle_manifest_sha256=bundle_manifest_sha256,
+    )
+    entitlements.set_candidates(tenant, instrument, (
+        AudienceCandidate(
+            customer_id=str(uuid4()),
+            entitlement_id=str(uuid4()),
+            contract_id=str(uuid4()),
+            entitlement_version=1,
+            eligible=True,
+            reason_code="active_entitlement",
+        ),
+    ))
+    verified_at = now.isoformat().replace("+00:00", "Z")
+    valid_until = (now + timedelta(hours=6)).isoformat().replace("+00:00", "Z")
+    payload = {
+        "report_version_id": report_version_id,
+        "signature_id": str(uuid4()),
+        "report_content_sha256": report_content_sha256,
+        "bundle_manifest_sha256": bundle_manifest_sha256,
+        "signed_file_sha256": "c" * 64,
+        "verified_at": verified_at,
+        "valid_until": valid_until,
+    }
+    M08EventConsumer(service).consume({
+        "event_id": str(uuid4()),
+        "event_type": "report.signature_verified",
+        "schema_version": "1.0.0",
+        "tenant_id": tenant,
+        "producer": "M07",
+        "aggregate_type": "report_version",
+        "aggregate_id": report_version_id,
+        "aggregate_version": 1,
+        "sequence_no": 1,
+        "occurred_at": verified_at,
+        "emitted_at": verified_at,
+        "correlation_id": str(uuid4()),
+        "causation_id": None,
+        "idempotency_key": "probe-g3-sig-0001",
+        "classification": "research_confidential",
+        "payload_sha256": canonical_hash(payload),
+        "payload": payload,
+    })
+    assert PublicationWorker(service).run_once("probe-g3-worker").processed == 1
+    (event,) = repository.snapshot().outbox.values()
+    return event
+
+
 def test_g3_the_publication_outbox_already_keeps_an_unknown_result():
     """Passes today: the source fact exists, so G3 needs a reader and not a new outbox state."""
-    now, repository, bus = utc_now(), InMemoryRepository(), LocalEventBus()
-    event = OutboxEvent(
-        event_id=str(uuid4()), event_type="publication.created", tenant_id=fixtures.TENANT,
-        aggregate_type="publication", aggregate_id=str(uuid4()), aggregate_version=1, sequence_no=1,
-        correlation_id=str(uuid4()), causation_id=None, idempotency_key="synthetic-publication",
-        classification="internal", payload={}, occurred_at=now, emitted_at=now - timedelta(seconds=1),
-    )
-    repository.atomic(lambda state: state.outbox.update({(event.tenant_id, event.event_id): event}))
+    repository, bus = InMemoryRepository(), LocalEventBus()
+    event = _create_formal_publication_outbox_event(repository)
     bus.publish = Mock(side_effect=UnknownExternalResult(event.event_id))
+    bus.lookup = Mock(wraps=bus.lookup)
     assert OutboxPublisher(repository, bus).run_once("worker").retried == 1
     kept = repository.read(lambda state: state.outbox[event.tenant_id, event.event_id])
     assert (kept.status, kept.last_error_code) == ("retry", "publisher_unknown")
+    assert bus.publish.call_count == 1
+    assert bus.lookup.call_count == 1
     assert bus.lookup(event.event_id) == "not_found"
