@@ -537,25 +537,47 @@ class ModuleFacts:
                 return entitlements, m02_services
 
             def _read_m14_renewal_payments(state):
-                confirmations: dict[str, Any] = {}
+                all_payment_confirmations: dict[str, Any] = {}
+                refund_confirmations: dict[str, Any] = {}
                 for ev in scoped(state.outbox, tenant):
-                    if (ev.event_type == "finance.payment_confirmed"
-                            and ev.aggregate_type == "payment"
-                            and ev.occurred_at <= period.as_of):
+                    if ev.event_type == "finance.payment_confirmed" and ev.aggregate_type == "payment":
                         if ev.payload.get("payment_id", ev.aggregate_id) != ev.aggregate_id:
                             continue
-                        prev = confirmations.get(ev.aggregate_id)
+                        prev = all_payment_confirmations.get(ev.aggregate_id)
                         if prev is None or (ev.occurred_at, ev.aggregate_version, ev.event_id) < (
                             prev.occurred_at, prev.aggregate_version, prev.event_id
                         ):
-                            confirmations[ev.aggregate_id] = ev
-                refunded_payment_ids = {
-                    r.original_payment_id
-                    for r in scoped(getattr(state, "refunds", {}), tenant)
-                    if (r.status in {"confirmed", "accounting_adjusted", "closed"}
-                        and r.confirmed_at is not None
-                        and r.confirmed_at <= period.as_of)
-                }
+                            all_payment_confirmations[ev.aggregate_id] = ev
+                    elif ev.event_type == "finance.refund_confirmed" and ev.aggregate_type == "refund":
+                        if ev.payload.get("refund_id", ev.aggregate_id) != ev.aggregate_id:
+                            continue
+                        prev = refund_confirmations.get(ev.aggregate_id)
+                        if prev is None or (ev.occurred_at, ev.aggregate_version, ev.event_id) < (
+                            prev.occurred_at, prev.aggregate_version, prev.event_id
+                        ):
+                            refund_confirmations[ev.aggregate_id] = ev
+                refunded_payment_ids: set[str] = set()
+                future_refunded_payment_ids: set[str] = set()
+                for ev in refund_confirmations.values():
+                    orig_pid = ev.payload.get("original_payment_id")
+                    if isinstance(orig_pid, str) and orig_pid:
+                        if ev.occurred_at <= period.as_of:
+                            refunded_payment_ids.add(orig_pid)
+                        else:
+                            future_refunded_payment_ids.add(orig_pid)
+                for r in scoped(getattr(state, "refunds", {}), tenant):
+                    if r.status not in {"confirmed", "accounting_adjusted", "closed"}:
+                        continue
+                    rev = refund_confirmations.get(r.id)
+                    if rev is not None:
+                        if rev.occurred_at <= period.as_of:
+                            refunded_payment_ids.add(r.original_payment_id)
+                        else:
+                            future_refunded_payment_ids.add(r.original_payment_id)
+                    elif r.confirmed_at is not None and r.confirmed_at <= period.as_of and r.updated_at <= period.as_of:
+                        refunded_payment_ids.add(r.original_payment_id)
+                    elif r.updated_at > period.as_of:
+                        future_refunded_payment_ids.add(r.original_payment_id)
                 invoice_records: dict[str, dict[str, Any]] = {}
                 invoices_by_service: dict[str, set[str]] = defaultdict(set)
                 for inv in scoped(state.invoices, tenant):
@@ -590,20 +612,38 @@ class ModuleFacts:
                 for p in scoped(state.payments, tenant):
                     if p.created_at > period.as_of:
                         continue
+                    ev = all_payment_confirmations.get(p.id)
+                    if ev is not None and ev.occurred_at > period.as_of:
+                        continue
                     if p.status == "disputed" and p.updated_at <= period.as_of:
                         if p.invoice_id:
                             dirty_invoices.add(p.invoice_id)
                         continue
-                    ev = confirmations.get(p.id)
                     if ev is None:
                         if (p.status in {"paid", "refund_pending", "refunded"}
-                                and p.paid_at is not None and p.paid_at <= period.as_of and p.invoice_id):
+                                and p.paid_at is not None and p.paid_at <= period.as_of
+                                and p.updated_at <= period.as_of and p.invoice_id):
                             dirty_invoices.add(p.invoice_id)
                         continue
                     ev_inv = ev.payload.get("invoice_id")
                     ev_app = ev.payload.get("application_id")
+                    status_ok_at_cutoff = (
+                        p.status in {"paid", "refund_pending"}
+                        or (
+                            p.status == "disputed"
+                            and p.updated_at > period.as_of
+                            and p.version > (ev.aggregate_version or 0)
+                        )
+                        or (
+                            p.status == "refunded"
+                            and p.id not in refunded_payment_ids
+                            and p.updated_at > period.as_of
+                            and p.version > (ev.aggregate_version or 0)
+                            and p.id in future_refunded_payment_ids
+                        )
+                    )
                     valid = (
-                        p.status in {"paid", "refund_pending", "refunded"}
+                        status_ok_at_cutoff
                         and p.paid_at is not None
                         and p.paid_at <= period.as_of
                         and is_valid_currency(p.currency)

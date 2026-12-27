@@ -1906,3 +1906,463 @@ def test_g10_g13a_submit_observe_window_366_limit_and_recovery():
         recovered = handoff.submit(actor, legacy_payload)
         assert recovered.state == "confirmed" and recovered.work_id == "legacy-w1"
         assert calls == ["lookup"]
+
+
+# ---------------------------------------------------------------------------
+# PR #632 Fourth Review Regressions (G6c/G9, G13a)
+# ---------------------------------------------------------------------------
+
+
+def test_g6c_g9_renewal_price_late_dispute_refund_and_late_payment_confirmation(monkeypatch):
+    """PR #632 R4-1: Reconstruct renewal price from cutoff-known evidence without retroactive rewrite."""
+    from modules.contracts_entitlements.domain import ContractService
+    from modules.crm.domain import ClaimRecord, Conversion
+    from modules.crm.synthetic_sources import OFFERS
+    from modules.finance_control.domain import (
+        Invoice,
+        InvoiceLine,
+        OutboxEvent as M14OutboxEvent,
+        Payment,
+        Refund,
+        RefundAllocation,
+    )
+
+    runtime, world, period, after_expiry, _ent_id = _one_expired_s05_world(monkeypatch)
+    sales = PERSONAS_BY_KEY["sales-supervisor"].principal()
+    s05_dec = next(
+        d for (t, _), d in world.modules["M10"].repository.snapshot().source_decisions.items()
+        if t == world.tenant_id and d.signal.source == "S05"
+    )
+    list_amount = Decimal(OFFERS["standard"].amount)  # 24000
+    decided_at = s05_dec.evaluated_at + timedelta(days=1)
+    t1 = after_expiry + timedelta(hours=1)
+    t2 = t1 + timedelta(hours=2)
+    t3 = t2 + timedelta(hours=2)
+    query_clock = t3 + timedelta(hours=2)
+    svc = _extended_service(runtime, world, clock=lambda: query_clock)
+
+    cs_id, app_id, contract_id_new, win_id = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
+    inv_id = str(uuid4())
+    pay1_id, pay2_id, pay3_id = str(uuid4()), str(uuid4()), str(uuid4())
+    ev1_id, ev2_id, ev3_id = str(uuid4()), str(uuid4()), str(uuid4())
+
+    def seed_crm_and_m02(st_m10, st_m02):
+        opp_id = s05_dec.opportunity_id or str(uuid4())
+        if s05_dec.opportunity_id is None:
+            st_m10.source_decisions[(world.tenant_id, s05_dec.signal.id)] = replace(s05_dec, opportunity_id=opp_id)
+        st_m10.conversions[(world.tenant_id, win_id)] = Conversion(
+            id=win_id, tenant_id=world.tenant_id, version=2,
+            created_at=decided_at, updated_at=decided_at,
+            customer_id=s05_dec.signal.customer_id, opportunity_id=opp_id,
+            contract_service_id=cs_id, application_id=app_id,
+            conversion_kind="renewal", finance_transaction_ref=pay1_id,
+            claimed_salesperson_id=str(sales.actor_id),
+            claim_history=(ClaimRecord(str(sales.actor_id), ("act-1",), decided_at, "renewal"),),
+            evidence_activity_ids=("act-1",), decision_status="approved",
+            sales_actor_id=str(sales.actor_id), decided_by=str(sales.actor_id), decision_at=decided_at,
+        )
+        st_m02.contracts[(world.tenant_id, contract_id_new)] = Contract(
+            contract_id_new, world.tenant_id, app_id, s05_dec.signal.customer_id, "sig-r4", "acc-r4", "pkg-r4",
+            "C-REN-R4", "TWD", {}, decided_at, version=2, status="effective", effective_at=decided_at,
+            created_at=decided_at, updated_at=decided_at,
+        )
+        st_m02.contract_services[(world.tenant_id, cs_id)] = ContractService(
+            id=cs_id, tenant_id=world.tenant_id, contract_id=contract_id_new,
+            service_code="STANDARD_ADVISORY", service_chain_id="standard_advisory",
+            starts_at=decided_at, ends_at=decided_at + timedelta(days=365),
+            untaxed_contract_amount=str(int(list_amount)), tax_profile_ref="tax-2026",
+            features_snapshot={"quoted_price": {"amount": str(int(list_amount)), "currency": "TWD"}},
+            created_at=decided_at, updated_at=decided_at,
+        )
+
+    world.modules["M10"].repository.atomic(
+        lambda st: world.modules["M02"].repository.atomic(lambda st2: seed_crm_and_m02(st, st2))
+    )
+
+    def mk_invoice(paid_amount, status="paid"):
+        return Invoice(
+            id=inv_id, tenant_id=world.tenant_id, customer_id=s05_dec.signal.customer_id,
+            contract_id=contract_id_new, invoice_number="INV-R4-1",
+            invoice_date=decided_at.date(), due_date=decided_at.date(),
+            invoice_type="service", currency="TWD",
+            lines=[InvoiceLine(
+                id=f"line-{inv_id}", line_no=1, contract_service_id=cs_id,
+                service_code="STANDARD_ADVISORY", service_period_start=decided_at.date(),
+                service_period_end=(decided_at + timedelta(days=365)).date(), quantity=1,
+                untaxed_amount=list_amount, tax_amount=Decimal("0"), tax_code="taxable", tax_mapping_version="tax-2026",
+            )],
+            status=status, paid_amount=paid_amount, version=1, created_at=decided_at, updated_at=decided_at,
+        )
+
+    def mk_payment(pid, amount, paid_at, *, created_at=None, updated_at=None):
+        return Payment(
+            id=pid, tenant_id=world.tenant_id, customer_id=s05_dec.signal.customer_id,
+            application_id=app_id, invoice_id=inv_id, amount=amount, currency="TWD",
+            method="card", return_route="/return", provider="mock_psp",
+            provider_transaction_id=f"tx-{pid}", checkout_url="https://example.invalid/pay",
+            expires_at=paid_at + timedelta(hours=1), status="paid", paid_at=paid_at,
+            version=2, created_at=created_at or paid_at, updated_at=updated_at or paid_at,
+        )
+
+    def mk_ev(eid, pid, occurred_at):
+        return M14OutboxEvent(
+            event_id=eid, event_type="finance.payment_confirmed", tenant_id=world.tenant_id,
+            aggregate_type="payment", aggregate_id=pid, aggregate_version=2, sequence_no=1,
+            correlation_id=str(uuid4()), causation_id=None, idempotency_key=eid,
+            classification="customer_confidential",
+            payload={"payment_id": pid, "application_id": app_id, "invoice_id": inv_id, "confirmed_at": iso(occurred_at)},
+            occurred_at=occurred_at, emitted_at=occurred_at,
+        )
+
+    def read_row(as_of: datetime | None = None, *, tz=UTC):
+        as_of_str = None
+        if as_of is not None:
+            as_of_str = iso(as_of) if tz is UTC else as_of.astimezone(tz).isoformat()
+        row, = svc.records(
+            sales, "renewal_rate", period["period_start"], period["period_end"],
+            period["mode"], as_of_str, None, 0, 20,
+        )["records"]
+        return row
+
+    def reset_m14(invoices, payments, events):
+        def _apply(st):
+            st.invoices.clear()
+            st.payments.clear()
+            st.outbox.clear()
+            st.refunds.clear()
+            for inv in invoices:
+                st.invoices[(world.tenant_id, inv.id)] = inv
+            for p in payments:
+                st.payments[(world.tenant_id, p.id)] = p
+            for ev in events:
+                st.outbox[(world.tenant_id, ev.event_id)] = ev
+        world.modules["M14"].repository.atomic(_apply)
+
+    def assert_unverified(row):
+        assert row["outcome"] == "renewed"
+        assert row["context"]["actual_price_amount"] is None
+        assert row["context"]["actual_price_currency"] is None
+        assert row["context"]["price_basis"] == "actual_price_unverified"
+        assert not any(ref["module"] == "M14" for ref in row["sources"])
+
+    # Establish #2 base: 23000 at t1 + 1000 at t2 = 24000
+    def seed_base():
+        reset_m14(
+            [mk_invoice(list_amount, "paid")],
+            [mk_payment(pay1_id, Decimal("23000"), t1), mk_payment(pay2_id, Decimal("1000"), t2)],
+            [mk_ev(ev1_id, pay1_id, t1), mk_ev(ev2_id, pay2_id, t2)],
+        )
+
+    seed_base()
+    post_topup = read_row(t2 + timedelta(minutes=30))
+    assert post_topup["outcome"] == "renewed_at_list_price"
+    assert post_topup["context"]["actual_price_amount"] == "24000"
+    assert any(
+        r["module"] == "M14" and r["resource"] == "confirmed_payment" and r["id"] == pay2_id and r["version"] == "2"
+        for r in post_topup["sources"]
+    )
+
+    # Subcase A: Subsequent dispute on pay2 at t3 MUST preserve t2+30min snapshot; t3 onward unverified
+    def apply_dispute(st):
+        pay2 = st.payments[(world.tenant_id, pay2_id)]
+        pay2.version += 1
+        pay2.updated_at = t3
+        pay2.status = "disputed"
+
+    world.modules["M14"].repository.atomic(apply_dispute)
+    assert read_row(t2 + timedelta(minutes=30)) == post_topup
+    assert read_row(t2 + timedelta(minutes=30), tz=TAIPEI) == post_topup
+    assert_unverified(read_row(t3))
+    assert_unverified(read_row(t3 + timedelta(minutes=30)))
+    assert_unverified(read_row(t3 + timedelta(minutes=30), tz=TAIPEI))
+    world.modules["M14"].repository.atomic(lambda st: (
+        setattr(st, "payments", dict(reversed(list(st.payments.items())))),
+        setattr(st, "outbox", dict(reversed(list(st.outbox.items())))),
+        setattr(st, "invoices", dict(reversed(list(st.invoices.items())))),
+    ))
+    assert read_row(t2 + timedelta(minutes=30)) == post_topup
+    assert_unverified(read_row(t3 + timedelta(minutes=30)))
+
+    # Subcase B: Late-arriving refund at t3 with backdated confirmed_at=t2+15min MUST preserve t2+30min snapshot
+    seed_base()
+    ref_id, ref_ev_id = str(uuid4()), str(uuid4())
+
+    def apply_refund(st):
+        pay2 = st.payments[(world.tenant_id, pay2_id)]
+        pay2.version += 1
+        pay2.updated_at = t3
+        pay2.status = "refunded"
+        st.refunds[(world.tenant_id, ref_id)] = Refund(
+            id=ref_id, tenant_id=world.tenant_id, customer_id=s05_dec.signal.customer_id,
+            contract_id=contract_id_new, original_payment_id=pay2_id, reason_code="customer_request",
+            requested_amount=Decimal("1000"), approved_amount=Decimal("1000"), currency="TWD",
+            allocations=[RefundAllocation(f"line-{inv_id}", Decimal("1000"), Decimal("0"), Decimal("0"), "TWD")],
+            calculation_policy_version="v1", customer_request_evidence_id=str(uuid4()),
+            idempotency_key=f"ref-{ref_id[:8]}", prepared_by=str(sales.actor_id),
+            status="accounting_adjusted", confirmed_at=t2 + timedelta(minutes=15),
+            version=2, created_at=t2 + timedelta(minutes=10), updated_at=t3,
+        )
+        st.outbox[(world.tenant_id, ref_ev_id)] = M14OutboxEvent(
+            event_id=ref_ev_id, event_type="finance.refund_confirmed", tenant_id=world.tenant_id,
+            aggregate_type="refund", aggregate_id=ref_id, aggregate_version=2, sequence_no=1,
+            correlation_id=str(uuid4()), causation_id=None, idempotency_key=ref_ev_id,
+            classification="customer_confidential",
+            payload={
+                "refund_id": ref_id,
+                "contract_id": contract_id_new,
+                "original_payment_id": pay2_id,
+                "confirmed_at": iso(t2 + timedelta(minutes=15)),
+            },
+            occurred_at=t3, emitted_at=t3,
+        )
+
+    world.modules["M14"].repository.atomic(apply_refund)
+    assert read_row(t2 + timedelta(minutes=30)) == post_topup
+    assert read_row(t2 + timedelta(minutes=30), tz=TAIPEI) == post_topup
+    assert_unverified(read_row(t3))
+    assert_unverified(read_row(t3 + timedelta(minutes=30)))
+    assert_unverified(read_row(t3 + timedelta(minutes=30), tz=TAIPEI))
+    world.modules["M14"].repository.atomic(lambda st: (
+        setattr(st, "payments", dict(reversed(list(st.payments.items())))),
+        setattr(st, "outbox", dict(reversed(list(st.outbox.items())))),
+        setattr(st, "refunds", dict(reversed(list(st.refunds.items())))),
+        setattr(st, "invoices", dict(reversed(list(st.invoices.items())))),
+    ))
+    assert read_row(t2 + timedelta(minutes=30)) == post_topup
+    assert_unverified(read_row(t3 + timedelta(minutes=30)))
+
+    # Subcase C1: Late-arriving overpayment confirmation (paid_at=t2+15min, event occurred_at=t3)
+    reset_m14(
+        [mk_invoice(Decimal("24500"), "paid")],
+        [
+            mk_payment(pay1_id, Decimal("23000"), t1),
+            mk_payment(pay2_id, Decimal("1000"), t2),
+            mk_payment(pay3_id, Decimal("500"), t2 + timedelta(minutes=15),
+                       created_at=t2 + timedelta(minutes=10), updated_at=t3),
+        ],
+        [
+            mk_ev(ev1_id, pay1_id, t1),
+            mk_ev(ev2_id, pay2_id, t2),
+            mk_ev(ev3_id, pay3_id, t3),
+        ],
+    )
+    assert read_row(t2 + timedelta(minutes=30)) == post_topup
+    assert read_row(t2 + timedelta(minutes=30), tz=TAIPEI) == post_topup
+    assert_unverified(read_row(t3))
+    assert_unverified(read_row(t3 + timedelta(minutes=30)))
+    world.modules["M14"].repository.atomic(lambda st: (
+        setattr(st, "payments", dict(reversed(list(st.payments.items())))),
+        setattr(st, "outbox", dict(reversed(list(st.outbox.items())))),
+        setattr(st, "invoices", dict(reversed(list(st.invoices.items())))),
+    ))
+    assert read_row(t2 + timedelta(minutes=30)) == post_topup
+    assert_unverified(read_row(t3 + timedelta(minutes=30)))
+
+    # Subcase C2: Late-arriving confirmation of pay2 top-up itself (paid_at=t2+15min, event occurred_at=t3)
+    reset_m14(
+        [mk_invoice(list_amount, "paid")],
+        [
+            mk_payment(pay1_id, Decimal("23000"), t1),
+            mk_payment(pay2_id, Decimal("1000"), t2 + timedelta(minutes=15),
+                       created_at=t2, updated_at=t3),
+        ],
+        [
+            mk_ev(ev1_id, pay1_id, t1),
+            mk_ev(ev2_id, pay2_id, t3),
+        ],
+    )
+    assert_unverified(read_row(t2 + timedelta(minutes=30)))
+    settled_late_utc = read_row(t3 + timedelta(minutes=30))
+    settled_late_tpe = read_row(t3 + timedelta(minutes=30), tz=TAIPEI)
+    assert settled_late_utc == settled_late_tpe
+    assert settled_late_utc["outcome"] == "renewed_at_list_price"
+    assert settled_late_utc["context"]["actual_price_amount"] == "24000"
+
+
+def test_g13a_compare_target_cancelled_and_wrong_work_id_guards():
+    """PR #632 R4-2 & R4-3: Validate target & cancelled status and reject mismatched work_id/tenant before reading."""
+    from longhao_platform.types import Principal
+    from modules.analytics.domain import EconomyInput, LedgerRow
+
+    tid, aid = uuid4(), uuid4()
+    sup = Principal(aid, tid, "sup", frozenset({"service_supervisor"}))
+    sales = Principal(aid, tid, "sales", frozenset({"sales_supervisor"}))
+    fin = Principal(aid, tid, "fin", frozenset({"finance_operator"}))
+    now = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+    approved_policy = replace(
+        UX5_EXTENDED_POLICY,
+        economics_policy_state="approved",
+        cost_classification=CostClassificationPolicy(version="approved-v1", approved=True),
+    )
+    mv = approved_policy.metric_version()
+    m10_jan_key = "S01／online@v1／1／2026-01／seg／cmp"
+    m10_mar_key = "S01／online@v1／1／2026-03／seg／cmp"
+
+    class _RawWorkPort:
+        def __init__(self, record):
+            self.record = record
+
+        def read(self, _principal, _work_id):
+            return self.record
+
+    class _MultiFacts:
+        policy_approved = True
+
+        def __init__(self, complaint_mar_num: int = 4):
+            self.complaint_mar_num = complaint_mar_num
+
+        def metric(self, _tenant, mid, period, _principal):
+            at = datetime(2026, period.start.month, 10, tzinfo=UTC)
+            if mid == "complaint_rate":
+                num = 1 if period.start.month == 1 else self.complaint_mar_num
+                rows = tuple(
+                    Sample(
+                        f"c-{period.start.month}-{i}", at,
+                        Decimal(1 if i < num else 0), Decimal(1),
+                        (Evidence("M13", "service_case", f"c-{period.start.month}-{i}", at, "1"),),
+                    )
+                    for i in range(5)
+                )
+                return Dataset("m13-service-cases-v1", rows)
+            if mid == "rule_conversion_rate":
+                if period.start.month == 1:
+                    return Dataset("m10-source-generation-v1", (
+                        Sample("m1", at, Decimal(1), Decimal(1), (Evidence("M10", "source_generation", "g1", at, "S01@1.1"),), m10_jan_key),
+                        Sample("m2", at, Decimal(0), Decimal(1), (Evidence("M10", "source_generation", "g1", at, "S01@1.1"),), m10_jan_key),
+                    ))
+                return Dataset("m10-source-generation-v1", (
+                    Sample("m3", at, Decimal(1), Decimal(1), (Evidence("M10", "source_generation", "g2", at, "S01@1.1"),), m10_mar_key),
+                    Sample("m4", at, Decimal(1), Decimal(1), (Evidence("M10", "source_generation", "g2", at, "S01@1.1"),), m10_mar_key),
+                ))
+            if mid == "service_cost_per_customer":
+                amt = Decimal("1000") if period.start.month == 1 else Decimal("750")
+                return Dataset("cost-v1", (
+                    Sample(
+                        "standard_advisory", at, amt, Decimal(1),
+                        (Evidence("M14", "active_contract_service", "svc-1", at, "cost-v1"),),
+                        "standard_advisory", service_chain="standard_advisory",
+                    ),
+                ))
+            return Dataset("empty")
+
+        def economy(self, _tenant, period):
+            at = datetime(2026, period.start.month, 10, tzinfo=UTC)
+            ev = Evidence("M14", "posted_revenue", f"rev-{period.start.month}", at, "1")
+            ledger = tuple(
+                LedgerRow("recognized", f"r-{period.start.month}-{chain}", at, Decimal("2000"), "TWD", ev, chain)
+                for chain in CHAINS
+            )
+            weights = (("online_model", 1), ("standard_advisory", 1), ("guided_member", 1))
+            costs = tuple(
+                CostInput(f"{cat}-{period.start.month}", at, cat, Decimal("150"), "TWD", weights, ev)
+                for cat in ("shared_research", "ai", "data", "labor", "fulfilment")
+            )
+            return EconomyInput(ledger, costs, (), frozenset({"recognized"}), "synthetic_cost_statement")
+
+    svc_bad = AnalyticsService(_MultiFacts(4), _MultiFacts(4), clock=lambda: now, policy=approved_policy)
+    svc_good = AnalyticsService(_MultiFacts(0), _MultiFacts(0), clock=lambda: now, policy=approved_policy)
+    sel_comp = Selection(
+        metric="complaint_rate", group=None,
+        start="2026-01-01", end="2026-02-01", as_of="2026-02-01T00:00:00Z", record_id="c-1-0",
+    )
+    work_comp = ImprovementWorkRecord(
+        work_id="w-comp", tenant_id=str(tid), module="M13", owner_id=str(aid), selection=sel_comp,
+        baseline_value="0.2", baseline_numerator="1", baseline_denominator="5", unit="ratio",
+        metric_version=mv, source_version="m13-service-cases-v1", rule_versions=(mv,),
+        target="0.1", observe_from="2026-03-01", observe_until="2026-04-01",
+    )
+
+    # Finding 2a: invalid ratio targets (including target="2") rejected as not_comparable
+    for bad_target in ("2", "1.000001", "-0.1", "+0.1", "0.1234567", "1e-1", "NaN", " 0.1"):
+        tampered = ImprovementWorkRecord.model_validate({**work_comp.model_dump(), "target": bad_target})
+        res = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(tampered)).compare(
+            sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"},
+        )
+        assert res.state == "not_comparable" and res.comparable is False, bad_target
+        assert res.target_met is None and res.followup_value is None and res.delta is None, bad_target
+
+    # Valid ratio targets preserved on lower direction (complaint_rate)
+    for svc_use, target, expected_met in (
+        (svc_bad, "0.1", False),
+        (svc_good, "0.1", True),
+        (svc_bad, "1", True),
+        (svc_good, "0", True),
+    ):
+        w = ImprovementWorkRecord.model_validate({**work_comp.model_dump(), "target": target})
+        res = ImprovementHandoff(svc_use, work_port=_RawWorkPort(w)).compare(
+            sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"},
+        )
+        assert res.state == "comparable" and res.comparable is True and res.target_met is expected_met
+
+    # Valid & invalid ratio targets on higher direction (rule_conversion_rate)
+    sel_m10 = Selection(
+        metric="rule_conversion_rate", group=m10_jan_key,
+        start="2026-01-01", end="2026-02-01", as_of="2026-02-01T00:00:00Z", record_id="m1",
+    )
+    work_m10 = ImprovementWorkRecord(
+        work_id="w-m10", tenant_id=str(tid), module="M10", owner_id=str(aid), selection=sel_m10,
+        baseline_value="0.5", baseline_numerator="1", baseline_denominator="2", unit="ratio",
+        metric_version=mv, source_version="m10-source-generation-v1", rule_versions=("S01@1.1",),
+        target="0.8", observe_from="2026-03-01", observe_until="2026-04-01",
+    )
+    ok_m10 = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(work_m10)).compare(
+        sales, {"work_id": "w-m10", "as_of": "2026-05-01T00:00:00Z"},
+    )
+    assert ok_m10.state == "comparable" and ok_m10.comparable is True and ok_m10.target_met is True
+    bad_m10 = ImprovementWorkRecord.model_validate({**work_m10.model_dump(), "target": "1.5"})
+    res_bad_m10 = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(bad_m10)).compare(
+        sales, {"work_id": "w-m10", "as_of": "2026-05-01T00:00:00Z"},
+    )
+    assert res_bad_m10.state == "not_comparable" and res_bad_m10.comparable is False and res_bad_m10.target_met is None
+
+    # Non-ratio metric (TWD): target > 1 allowed; negative/invalid rejected
+    sel_cost = Selection(
+        metric="service_cost_per_customer", group="standard_advisory",
+        start="2026-01-01", end="2026-02-01", as_of="2026-02-01T00:00:00Z", record_id="standard_advisory",
+    )
+    work_cost = ImprovementWorkRecord(
+        work_id="w-cost", tenant_id=str(tid), module="M13", owner_id=str(aid), selection=sel_cost,
+        baseline_value="1000", baseline_numerator="1000", baseline_denominator="1", unit="TWD",
+        metric_version=mv, source_version="cost-v1", rule_versions=(mv,),
+        target="800", observe_from="2026-03-01", observe_until="2026-04-01",
+    )
+    ok_cost = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(work_cost)).compare(
+        fin, {"work_id": "w-cost", "as_of": "2026-05-01T00:00:00Z"},
+    )
+    assert ok_cost.state == "comparable" and ok_cost.comparable is True and ok_cost.target_met is True
+    for bad_cost_target in ("-10", "800.1234567", "8e2"):
+        wc = ImprovementWorkRecord.model_validate({**work_cost.model_dump(), "target": bad_cost_target})
+        rc = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(wc)).compare(
+            fin, {"work_id": "w-cost", "as_of": "2026-05-01T00:00:00Z"},
+        )
+        assert rc.state == "not_comparable" and rc.comparable is False and rc.target_met is None, bad_cost_target
+
+    # Finding 2b: cancelled work cannot claim improvement success/failure (mature or immature)
+    cancelled = ImprovementWorkRecord.model_validate({**work_comp.model_dump(), "status": "cancelled"})
+    for as_of_val in ("2026-05-01T00:00:00Z", "2026-03-15T00:00:00Z"):
+        rc = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(cancelled)).compare(
+            sup, {"work_id": "w-comp", "as_of": as_of_val},
+        )
+        assert rc.state == "not_comparable" and rc.comparable is False
+        assert rc.target_met is None and rc.followup_value is None and rc.delta is None
+    for st_name in ("open", "in_progress", "completed"):
+        ws = ImprovementWorkRecord.model_validate({**work_comp.model_dump(), "status": st_name})
+        r_mat = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(ws)).compare(
+            sup, {"work_id": "w-comp", "as_of": "2026-05-01T00:00:00Z"},
+        )
+        assert r_mat.state == "comparable" and r_mat.comparable is True
+        r_imm = ImprovementHandoff(svc_bad, work_port=_RawWorkPort(ws)).compare(
+            sup, {"work_id": "w-comp", "as_of": "2026-03-15T00:00:00Z"},
+        )
+        assert r_imm.state == "immature" and r_imm.comparable is False
+
+    # Finding 3: mismatched work_id or foreign tenant_id rejected with 404 before reading any field
+    wrong_id = ImprovementWorkRecord.model_validate({**work_comp.model_dump(), "work_id": "wrong", "target": "0.33"})
+    foreign_tenant = ImprovementWorkRecord.model_validate({**work_comp.model_dump(), "tenant_id": str(uuid4()), "target": "0.33"})
+    for bad_record in (wrong_id, foreign_tenant):
+        for as_of_val in ("2026-05-01T00:00:00Z", "2026-03-15T00:00:00Z"):
+            with pytest.raises(PlatformError) as err:
+                ImprovementHandoff(svc_bad, work_port=_RawWorkPort(bad_record)).compare(
+                    sup, {"work_id": "w-comp", "as_of": as_of_val},
+                )
+            assert err.value.status == 404 and err.value.code == "IMPROVEMENT_WORK_NOT_FOUND"

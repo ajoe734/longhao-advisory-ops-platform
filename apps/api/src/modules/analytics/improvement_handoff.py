@@ -254,6 +254,20 @@ def _parse_decimal(value: str | None) -> Decimal | None:
     return dec if dec.is_finite() else None
 
 
+_TARGET_PATTERN = re.compile(r"^[0-9]{1,18}(\.[0-9]{1,6})?$")
+
+
+def _parse_valid_target(value: str | None, unit: str) -> Decimal | None:
+    if not isinstance(value, str) or not _TARGET_PATTERN.fullmatch(value):
+        return None
+    dec = _parse_decimal(value)
+    if dec is None or dec < 0:
+        return None
+    if unit == "ratio" and dec > 1:
+        return None
+    return dec
+
+
 class ImprovementHandoff:
     def __init__(
         self,
@@ -508,7 +522,11 @@ class ImprovementHandoff:
                 reasons=("改善工作讀取介面尚未接通。",),
             )
         work = self.work_port.read(principal, req.work_id)
-        if work is None or work.tenant_id != str(principal.tenant_id):
+        if (
+            not isinstance(work, ImprovementWorkRecord)
+            or work.tenant_id != str(principal.tenant_id)
+            or work.work_id != req.work_id
+        ):
             raise PlatformError(404, "IMPROVEMENT_WORK_NOT_FOUND", "找不到指定的改善工作。")
         definition = ALL_BY_ID.get(work.selection.metric)
         if definition is None or not (principal.roles & definition.detail_roles):
@@ -533,18 +551,31 @@ class ImprovementHandoff:
         period = Period.parse(work.observe_from, work.observe_until, req.as_of, self.analytics.clock())
         as_of_dt = period.as_of
         as_of_str = wire(as_of_dt)
+        early_reasons: list[str] = []
+        if work.status == "cancelled":
+            early_reasons.append("改善工作已取消，不可宣告改善成敗。")
+        target_dec = _parse_valid_target(work.target, definition.unit)
+        if target_dec is None:
+            early_reasons.append("改善工作目標值格式無效或超出指標合理範圍，不可比較。")
         if as_of_dt < local_date_time(obs_until):
+            if early_reasons:
+                return ComparisonResult(
+                    state="not_comparable", comparable=False, work_id=work.work_id,
+                    metric=work.selection.metric, unit=work.unit, as_of=as_of_str,
+                    baseline_value=work.baseline_value, target=work.target,
+                    reasons=tuple(early_reasons),
+                )
             return ComparisonResult(
-                state="immature", comparable=False, work_id=req.work_id,
+                state="immature", comparable=False, work_id=work.work_id,
                 metric=work.selection.metric, unit=work.unit, as_of=as_of_str,
                 baseline_value=work.baseline_value, target=work.target,
                 reasons=("改善觀察期尚未結束，僅供觀察、不可比較。",),
             )
 
-        reasons: list[str] = []
+        reasons: list[str] = list(early_reasons)
         policy_state: str | None = None
-        if work.work_id != req.work_id or OWNERS.get(work.selection.metric) != work.module:
-            reasons.append("改善工作識別碼或責任模組不符，不可比較。")
+        if OWNERS.get(work.selection.metric) != work.module:
+            reasons.append("改善工作責任模組不符，不可比較。")
         if (obs_from >= obs_until or obs_from < base_end
                 or work_as_of_dt < local_date_time(base_end) or as_of_dt < work_as_of_dt):
             reasons.append("基準期或觀察期期間與快照時間無效或未結束，不可比較。")
@@ -556,9 +587,8 @@ class ImprovementHandoff:
         work_base_val = _parse_decimal(work.baseline_value)
         work_base_num = _parse_decimal(work.baseline_numerator)
         work_base_den = _parse_decimal(work.baseline_denominator)
-        target_dec = _parse_decimal(work.target)
-        if None in (work_base_val, work_base_num, work_base_den, target_dec):
-            reasons.append("改善工作缺少有效的基準數值、分子、分母或目標值。")
+        if None in (work_base_val, work_base_num, work_base_den):
+            reasons.append("改善工作缺少有效的基準數值、分子或分母。")
 
         baseline_overview = self.analytics.view(
             principal, work.selection.start, work.selection.end, "module_data", work.selection.as_of,
