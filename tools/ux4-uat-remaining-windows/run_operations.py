@@ -261,6 +261,7 @@ INT_VERSION_KEYS: frozenset[str] = frozenset((
     "audit_plan_version",
     "review_version",
     "delivery_version",
+    "opportunity_version",
     "workspace_version",
     "authorization_version",
     "customer_version",
@@ -442,6 +443,7 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "uc21_absent_from_unknown_queue",
     "uc21_live_access_denied_zero_rows",
     "uc16_maker_cannot_self_approve",
+    "F09_no_disabled_purchase", "F09_sales_cannot_order", "x3_no_choices", "x3_empty_table",
     "uc16_no_resubmit_button",
     "x8_no_resubmit_button",
     "uc18_marketing_cannot_decide",
@@ -495,6 +497,7 @@ BOOL_TRUE_CHECKS: frozenset[str] = frozenset((
     "uc21_return_scroll_restored",
     "keyboard_after_query_return_ok",
     "F01_return_focus_scroll",
+    "F20_same_focus",
     "F20_dual_scroll_restored",
 ))
 BOOL_FALSE_CHECKS: frozenset[str] = frozenset((
@@ -919,13 +922,13 @@ def _build_item_contracts(
     contracts["midnight"]["required_http"] = [
         _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
         _rule("GET", r"^/api/v1/analytics/service-economics$", (200,), role="finance-operator"),
-        _rule("GET", r"^/api/v1/finance/revenue-runs/[^/]+$", (200,), role="finance-operator"),
+        _rule("GET", r"^/api/v1/finance/revenue-runs/([^/]+)$", (200,), bind_id_key="approved_run_id", role="finance-operator"),
     ]
     contracts["midnight"]["required_dom_checks"] = (
         "midnight:before:total", "midnight:after:total", "midnight:midnight:total",
         "cost:sum", "revenue:posted:3:total",
     )
-    contracts["midnight"]["required_original_id_keys"] = ("dates", "approved_run_id", "payment_ids", "version")
+    contracts["midnight"]["required_original_id_keys"] = ("dates", "approved_run_id", "payment_ids", "revenue_run_version")
     contracts["keyboard"]["required_roles"] = {"service-agent", "delivery-operator"}
     contracts["keyboard"]["required_http"] = [
         _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
@@ -1121,16 +1124,30 @@ def _build_item_contracts(
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions$", (201,), if_match_from_id_key="upload_version", bind_id_key="review_case_id", role="analyst", body_fields={"filename": "f05-revision.md"}),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="review_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="analyst-reviewer", body_fields={"review_type": "professional", "disposition": "approve"}),
             _rule("POST", r"^/api/v1/review-cases/([^/]+)/research-versions/([^/]+)/review$", (201,), if_match_from_id_key="professional_version", bind_id_keys=("review_case_id", "uploaded_version_id"), role="compliance-reviewer", body_fields={"review_type": "compliance", "disposition": "approve"}),
+            _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (200,), role="analyst-signer", bind_id_key="uploaded_version_id"),
         ],
-        "F06": [_rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role=str(manual_matrix["F06"]["role"]))],
-        "F07": [_rule("GET", r"^/api/v1/crm/sources/S01/cohorts$", (200,), role=str(manual_matrix["F07"]["role"]))],
+        "F06": [
+            _rule("GET", r"^/api/v1/crm/sources/S01$", (200,), role="sales"),
+            _rule("GET", r"^/api/v1/crm/opportunities/([^/]+)$", (200,), bind_id_key="opportunity_id", role="sales"),
+            _rule("POST", r"^/api/v1/crm/opportunities/([^/]+)/next-actions$", (201,), bind_id_key="opportunity_id",
+                  role="sales", if_match_from_id_key="before_version", body_fields={"reason_code": "claimed_from_workbench"},
+                  body_id_keys={"owner_id": "owner_id"}),
+            _rule("GET", r"^/api/v1/crm/worklists$", (200,), role="sales"),
+        ],
+        "F07": [
+            _rule("GET", rf"^/api/v1/crm/sources/{source}/cohorts$", (200,), role="sales-supervisor")
+            for source in ("S01", "S02", "S01")
+        ],
         "F08": [
             _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
+            _rule("GET", r"^/api/v1/finance/reconciliation-items$", (200,), role="finance-checker"),
             _rule("GET", r"^/api/v1/finance/revenue-runs$", (200,), role="finance-operator"),
+            _rule("GET", r"^/api/v1/finance/revenue-runs/([^/]+)$", (200,), role="finance-operator", bind_id_key="revenue_run_id"),
         ],
         "F09": [
             _rule("GET", r"^/api/v1/applications$", (403,), expected=True, role="sales"),
             _rule("GET", r"^/api/v1/subscriptions/plans$", (200,), role="sales"),
+            _rule("GET", r"^/api/v1/subscriptions/plans$", (200,), role="member-a"),
             _rule("GET", r"^/api/v1/member/portfolio-matching$", (200,), role="member-a"),
         ],
         "F10": [
@@ -1168,6 +1185,7 @@ def _build_item_contracts(
         "F19": [_rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role=str(manual_matrix["F19"]["role"]))],
         "F20": [
             _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
+            _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), role="delivery-operator", bind_id_key="unknown_delivery"),
             _rule("GET", r"^/api/v1/operations/recovery$", (403,), expected=True, role="member-a"),
         ],
         "F21": [
@@ -1194,10 +1212,10 @@ def _build_item_contracts(
         "F03": ("F03_visible", "F03_eligible_visible", "F03_exclusion_visible", "F03_needs_review_visible"),
         "F04": ("F04_visible",),
         "F05": ("F05_visible", "f05_source_download_sha256", "f05_diff_visible", "f05_signer_preview_visible"),
-        "F06": ("F06_visible",),
-        "F07": ("F07_visible",),
+        "F06": ("F06_visible", "F06_consent", "F06_before", "F06_claimed"),
+        "F07": ("F07_visible", "F07_cohort", "F07_sample"),
         "F08": ("F08_visible", "F08_trace_amounts", "F08_revenue_visible"),
-        "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied"),
+        "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied", "F09_capacity", "F09_sales_cannot_order", "F09_no_disabled_purchase"),
         "F10": ("F10_error_preserved", "F10_input_kept", "F10_new_app_progress_visible", "F10_withdrawn_visible", "F10_visible", "F10_receipts_visible"),
         "F11": ("F11_visible", "F11_unknown_notice"),
         "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible"),
@@ -1208,7 +1226,7 @@ def _build_item_contracts(
         "F17": ("F17_policy_heading", "F17_policy_tbd"),
         "F18": ("audit_plans_heading",),
         "F19": ("F19_visible",),
-        "F20": ("F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
+        "F20": ("F20_original", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
         "F21": ("f21_snapshot_visible", "f21_taipei_zone_visible", "f21_denied_visible"),
     }
     screen_id_keys: dict[str, tuple[str, ...]] = {
@@ -1217,9 +1235,9 @@ def _build_item_contracts(
         "F03": ("assessment_id", "customer_id", "evaluation_version"),
         "F04": ("conflict_decision", "return_decision", "version"),
         "F05": ("review_case_id", "uploaded_version_id", "report_version_number", "source_download_sha256", "review_version", "upload_version", "professional_version"),
-        "F06": ("opportunity_id", "rule_version"),
-        "F07": ("sales_s01", "rule_version"),
-        "F08": ("payment_id", "invoice_version", "revenue_run_version"),
+        "F06": ("opportunity_id", "rule_version", "consent_evidence_id", "owner_id", "before_version", "opportunity_version"),
+        "F07": ("sales_s01", "rule_version", "offer", "month", "sample", "denominator"),
+        "F08": ("payment_id", "invoice_version", "revenue_run_id", "revenue_run_version"),
         "F09": ("models", "matching_version"),
         "F10": ("application_id", "withdrawn_application_id", "contract_id", "before_version", "application_version", "matching_version", "handoff_id"),
         "F11": ("model_delivery", "delivery_version"),
@@ -1256,7 +1274,7 @@ def _build_item_contracts(
     contracts["X2"]["required_roles"] = {"member-a", "member-b", "member-portfolio-advisor", "member-portfolio-supervisor"}
     contracts["X2"]["required_http"] = [
         _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-a"),
-        _rule("POST", r"^/api/v1/member-portfolio-workspaces/([^/]+)/authorization$", (200,), if_match_from_id_key="before_version", bind_id_key="contract_id", role="member-b", body_fields={"scopes": [], "policy_version": "synthetic-member-portfolio-v1"}),
+        _rule("POST", r"^/api/v1/member-portfolio-workspaces/([^/]+)/authorization$", (200,), if_match_from_id_key="before_version", bind_id_key="contract_id", role="member-b", body_fields={"scopes": [], "policy_version": "synthetic-member-portfolio-v1"}, body_id_keys={"policy_sha256": "policy_sha256"}),
         _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-portfolio-advisor"),
         _rule("GET", r"^/api/v1/member-portfolio-workspaces$", (200,), role="member-portfolio-supervisor"),
     ]
@@ -1264,10 +1282,13 @@ def _build_item_contracts(
         "x2_member_a_empty", "x2_member_b_has_contract",
         "x2_withdrawal_confirmed", "x2_advisor_revoked", "x2_supervisor_revoked",
     )
-    contracts["X2"]["required_original_id_keys"] = ("contract_id", "authorization_id", "before_version", "workspace_version")
-    contracts["X3"]["required_http"] = [_rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role="suitability-reviewer")]
-    contracts["X3"]["required_dom_checks"] = ("x3_assessment_visible", "x3_no_match_empty_candidates")
-    contracts["X3"]["required_original_id_keys"] = ("assessment_id", "version")
+    contracts["X2"]["required_original_id_keys"] = ("contract_id", "authorization_id", "before_version", "workspace_version", "policy_sha256")
+    contracts["X3"]["required_http"] = [
+        _rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role="suitability-reviewer"),
+        _rule("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", (200,), bind_id_key="customer_id", role="suitability-reviewer"),
+    ]
+    contracts["X3"]["required_dom_checks"] = ("x3_assessment_visible", "x3_no_match_empty_candidates", "x3_no_choices", "x3_empty_table")
+    contracts["X3"]["required_original_id_keys"] = ("assessment_id", "customer_id", "version")
     contracts["X4"]["required_roles"] = {"member-a", "contract-operator"}
     contracts["X4"]["required_http"] = [
         _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="rejected_application_id", role="member-a"),
@@ -1296,13 +1317,15 @@ def _build_item_contracts(
     )
     contracts["X6"]["required_roles"] = {"compliance-reviewer", "analyst-reviewer"}
     contracts["X6"]["required_http"] = [
+        _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="signature_id", role="compliance-reviewer"),
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (404,), expected=True, bind_id_key="signature_id", role="compliance-reviewer", if_match_from_id_key="before_version", body_fields={"action": "query_original"}),
         _rule("GET", r"^/api/v1/report-versions/([^/]+)$", (404,), expected=True, bind_id_key="report_version_id", role="compliance-reviewer"),
         _rule("GET", r"^/api/v1/analytics/metrics$", (403,), expected=True, role="compliance-reviewer"),
         _rule("GET", r"^/api/v1/analytics/metrics/unknown_resolution_time/records$", (200,), role="analyst-reviewer"),
     ]
     contracts["X6"]["required_dom_checks"] = (
-        "x6_sign_disabled", "x6_return_same_row", "x6_revoked_alert",
+        "x6_sign_disabled", "x6_return_same_row", "x6_revoked_alert", "x6_original_id", "x6_return_focus_visible",
+        "x6_return_collapsed", "x6_single_lookup_post", "x6_no_residual_actions", "x6_no_m07_panels", "x6_kpi_no_drill",
         "x6_no_residual_rows", "x6_no_residual_facts", "x6_version_denied",
         "x6_kpi_denied", "x6_reviewer_sees_pending", "x6_reviewer_original_id",
     )
@@ -1588,9 +1611,12 @@ def _build_item_contracts(
     contracts["UC-20.recovered"]["required_dom_checks"] = ("audit_plans_heading", "uc20_board_report_sha")
     contracts["UC-20.recovered"]["required_original_id_keys"] = ("audit_plan_id", "finding_id", "before_version", "after_remediation_version", "after_review_version", "report_sha256", "evidence_pack_sha256", "version")
 
-    contracts["UC-21.entry"]["required_http"] = [_rule("GET", r"^/api/v1/work-items$", (200,), role="delivery-operator")]
+    contracts["UC-21.entry"]["required_http"] = [
+        _rule("GET", r"^/api/v1/work-items$", (200,), role="delivery-operator"),
+        _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
+    ]
     contracts["UC-21.entry"]["required_dom_checks"] = ("uc21_unknown_todo_visible",)
-    contracts["UC-21.entry"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version")
+    contracts["UC-21.entry"]["required_original_id_keys"] = ("unknown_delivery", "delivery_version")
     contracts["UC-21.normal"]["required_http"] = [_rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="unknown_delivery", role="delivery-operator")]
     contracts["UC-21.normal"]["required_dom_checks"] = ("uc21_original_delivery_matches",)
     contracts["UC-21.normal"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version")
@@ -1966,6 +1992,8 @@ def _validate_stateful_writes(
 
     if item_id == "X2":
         require_inc("before_version", "workspace_version")
+    elif item_id == "F06":
+        require_inc("before_version", "opportunity_version")
     elif item_id == "F05":
         require_inc("review_version", "professional_version")
     elif item_id == "X10":
@@ -2072,6 +2100,11 @@ def _validate_stateful_writes(
 
 
 EXACT_DOM_FIELDS = {
+    "x3_no_match_empty_candidates": "無匹配",
+    "F06_before": "未指派",
+    "F08_trace_amounts": "36000 TWD ／ 720 TWD ／ 35280 TWD",
+    "F09_capacity": "容量 10 個模型",
+    "F09_sales_plan_visible": "1200.00 TWD／月",
     "x5_v1_returned_visible": "已記錄 v1 的退回修訂。",
     "x5_scope_pending_visible": "發布範圍待整合驗證，此版可編修及覆核。",
     "uc18_returned_state": "最新版 v1 · 退回補正 · 目前可用版 無",
@@ -2133,8 +2166,24 @@ def _validate_business_dom_values(
         require_contains("forms_f15_visible", "依原發票試算退款")
     elif item_id == "UC-15.entry":
         require_contains("uc15_contract_link_visible", str(original_ids["contract_id"]))
-    elif item_id == "F09":
-        require_contains("F09_sales_plan_visible", "1200.00 TWD／月")
+    elif item_id == "F05":
+        require_contains("f05_signer_preview_visible", str(original_ids["uploaded_version_id"]))
+    elif item_id == "F06":
+        require_contains("F06_visible", "新客有效留資／行銷聯絡")
+        require_exact_str("F06_consent", str(original_ids["consent_evidence_id"])[:8])
+        require_exact_str("F06_claimed", str(original_ids["owner_id"])[:8] + "…")
+    elif item_id == "F07":
+        sample, denominator = original_ids["sample"], original_ids["denominator"]
+        require(all(type(v) is int and v > 0 for v in (sample, denominator)), "F07: invalid mature cohort")
+        require_exact_str("F07_cohort", f"{original_ids['offer']}・{original_ids['rule_version']}・{original_ids['month']}")
+        require_exact_str("F07_sample", f"{sample}／{denominator}")
+    elif item_id == "F08":
+        require_exact_str("F08_revenue_visible", "批次 " + str(original_ids["revenue_run_id"]))
+    elif item_id == "F20":
+        require_exact_str("F20_original", str(original_ids["unknown_delivery"]))
+    elif item_id == "X6":
+        for check in ("x6_original_id", "x6_reviewer_original_id"):
+            require_exact_str(check, str(original_ids["signature_id"]))
     elif item_id == "F10":
         require_contains("F10_visible", str(original_ids["application_id"]))
     elif item_id == "UC-18.entry":

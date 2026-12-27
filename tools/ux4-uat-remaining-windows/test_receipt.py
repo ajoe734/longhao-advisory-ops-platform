@@ -96,7 +96,8 @@ def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
 
 def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
     labels = {
-        "F09_sales_plan_visible": "1200.00 TWD／月",
+        "f05_signer_preview_visible": str(original_ids.get("uploaded_version_id")),
+        "F06_visible": "新客有效留資／行銷聯絡",
         "F10_visible": str(original_ids.get("application_id")),
         "uc19_trade_submitted": "個人交易申報・待覆核・",
         "x10_funnel_v1": "v1",
@@ -111,6 +112,13 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     }
     exact = {
         **ro.EXACT_DOM_FIELDS,
+        "F06_consent": str(original_ids.get("consent_evidence_id"))[:8],
+        "F06_claimed": str(original_ids.get("owner_id"))[:8] + "…",
+        "F07_cohort": "方案・v1・2026-12", "F07_sample": "5／4",
+        "F08_revenue_visible": "批次 " + str(original_ids.get("revenue_run_id")),
+        "F20_original": str(original_ids.get("unknown_delivery")),
+        "x6_original_id": str(original_ids.get("signature_id")),
+        "x6_reviewer_original_id": str(original_ids.get("signature_id")),
         "uc18_sha_visible": str(original_ids.get("revision_sha256")),
         "x5_stale_review_412_visible": "版次已更新，請重新核對後送出。",
         "forms_format_input_kept": "bad-contract",
@@ -305,6 +313,10 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(baseline_revision=1, draft_revision=1, simulated_revision=2)
     if item_id == "X2":
         original_ids.update(before_version=1, workspace_version=2)
+    if item_id == "F06":
+        original_ids.update(rule_version="v1", opportunity_version=2)
+    if item_id == "F07":
+        original_ids.update(rule_version="v1", offer="方案", month="2026-12", sample=5, denominator=4)
     if item_id == "F05":
         original_ids.update(review_version=1, professional_version=2)
     http_responses: list[dict[str, object]] = []
@@ -1754,7 +1766,7 @@ class RemainingReceiptTests(unittest.TestCase):
         for item_id, extra_ids in (
             ("UC-15.normal", {"recognition_id": sample_uuid, "analytics_version": sample_uuid}),
             ("UC-16.entry", {"settlement_import_id": sample_uuid, "trace_version": sample_uuid}),
-            ("UC-21.entry", {"unknown_delivery": sample_uuid, "recovery_version": sample_uuid}),
+            ("UC-21.entry", {"unknown_delivery": sample_uuid, "delivery_version": sample_uuid}),
             ("UC-17.exception", {"aml_case_id": sample_uuid, "case_version": sample_uuid}),
         ):
             images: dict[str, str] = {}

@@ -423,7 +423,6 @@ test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous ma
   assert.doesNotMatch(source, /analytics_visible.*指標口徑/);
   assert.match(source, /verifyX1MultiRecipientDeliveries\(samePub, model\.publication, model\.content\)/);
   assert.doesNotMatch(source, /planData\?\.evidence_pack\?\.sha256 \?\? "SHA-256"/);
-  assert.match(source, /if \(!hasNoMatch\)/);
   assert.match(source, /if \(await submittedDetails\.count\(\) === 0\)/);
   assert.match(source, /if \(await returnedAssign\.count\(\) === 0\)/);
 });
@@ -1477,4 +1476,46 @@ test("unknown refund binds execution ETag, body and impact to one two-phase refu
     assert.throws(() => evidence(before, done, {...done, ...change}), /UC-16/);
   }
   for (const etag of [null, 3, "4"]) assert.throws(() => evidence(before, done, done, etag), /versions/);
+});
+
+test("X3 observes the current customer's matching result before admitting a no-match", async () => {
+  const run = async (state, candidates, label = "無匹配") => {
+    const fake = makeFakeCtx("X3", {
+      records: { upgrade: { assessment: "assessment" }, standard: { customer_id: "client" } },
+      routeHandler(event) {
+        if (event === "visit") return { text: "適合度詳情" };
+        return { text: label, responses: [{
+          url: "/api/v1/customers/client/portfolio-matching", status: 200,
+          body: { state, version: 4, candidates, assessment_ref: "assessment" },
+        }] };
+      },
+    });
+    await dispatchItem(fake.ctx);
+    return fake;
+  };
+  assert.equal((await run("eligible", [{}])).isNotRun(), true);
+  assert.equal((await run("no_match", [])).item.original_ids.version, 4);
+  await assert.rejects(run("no_match", [{}]));
+  await assert.rejects(run("no_match", [], "非無匹配"), /x3_no_match_empty_candidates/);
+});
+
+test("F06 cannot claim a disabled or unrelated opportunity without linked consent", async () => {
+  const fake = makeFakeCtx("F06", {
+    records: {},
+    routeHandler(event) {
+      assert.equal(event, "visit");
+      return { text: "新客有效留資／行銷聯絡", responses: [
+        { url: "/api/v1/crm/sources/S01", status: 200, body: { active_rule: 1, decisions: [
+          { opportunity_id: "a", customer_id: "customer", consent_evidence_id: "consent", rule_number: 1 },
+        ] } },
+        { url: "/api/v1/crm/worklists", status: 200, body: { items: [
+          { opportunity_id: "a", customer_id: "customer", allowed_actions: [] },
+          { opportunity_id: "b", customer_id: "customer", allowed_actions: ["set_next_action"] },
+        ] } },
+      ] };
+    },
+  });
+  await dispatchItem(fake.ctx);
+  assert.equal(fake.isNotRun(), true);
+  assert.equal(fake.item.http_responses.some(row => row.method === "POST"), false);
 });

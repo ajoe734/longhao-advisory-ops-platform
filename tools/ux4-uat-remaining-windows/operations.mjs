@@ -1281,10 +1281,14 @@ async function runMidnight(ctx) {
   await ctx.visit("finance-operator", "/finance/revenue");
   const panel = ctx.page.locator("section.panel").filter({ has: ctx.page.getByLabel("認列批次 ID") });
   const runs = [...ledger.trials.map(row => ({ ...row, state: "calculated", journals: 0 })), { id: ledger.approved, count: 3, total: "104000", state: "posted", journals: 1 }];
+  let approvedVersion;
   for (const run of runs) {
     await panel.getByLabel("認列批次 ID").fill(run.id);
     ctx.interact("fill", "認列批次 ID", run.id);
-    await observeJson(ctx, `/api/v1/finance/revenue-runs/${run.id}`, () => panel.getByRole("button", { name: "查詢", exact: true }).click());
+    const detail = await observeJson(ctx, `/api/v1/finance/revenue-runs/${run.id}`, () => panel.getByRole("button", { name: "查詢", exact: true }).click());
+    assert.equal(detail.id, run.id);
+    assert.equal(detail.state, run.state);
+    if (run.id === ledger.approved) approvedVersion = detail.version;
     ctx.interact("click", "查詢");
     const title = panel.getByRole("heading", { name: `批次 ${run.id}`, exact: true });
     await title.waitFor({ state: "visible" });
@@ -1301,7 +1305,7 @@ async function runMidnight(ctx) {
     approved_run_id: ledger.approved,
     trial_ids: ledger.trials.map(t => t.id),
     payment_ids: ledger.payments.map(p => p.id),
-    version: "synthetic-v1",
+    revenue_run_version: approvedVersion,
   };
   await ctx.after();
 }
@@ -1991,56 +1995,78 @@ async function runScreen(ctx) {
       ctx.interact("click", "送出獨立法遵覆核");
       await waitNotLoading(ctx.page);
 
-      // Qualified signer previews the exact formal signed version
+      // Observe the simulated signer's preview for this upload only. The
+      // runner never exercises a professional's signature authority.
       const signedVer = await observeJson(
         ctx,
-        `/api/v1/report-versions/${model.version}`,
-        () => ctx.visit("analyst-signer", `/report-versions/${model.version}/sign`),
+        `/api/v1/report-versions/${latestVerId}`,
+        () => ctx.visit("analyst-signer", `/report-versions/${latestVerId}/sign`),
       );
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "f05_signer_preview_visible", ctx.page.locator("#main"), model.version);
+      await textIncludes(ctx, "f05_signer_preview_visible", ctx.page.locator("#main"), latestVerId);
       await ctx.after();
       ctx.item.original_ids = {
         review_case_id: draft,
         uploaded_version_id: latestVerId,
         upload_version: uploadVersion,
         professional_version: currentUpload(profRes.body).version,
-        model_version: model.version,
         report_version_number: signedVer.version_number,
         source_download_sha256: dlSha,
         review_version: latestVer.version,
       };
       // Simulated signing on the newly revised draft requires formal publication scope + registered credential ID.
       ctx.setNotRun(
-        "已完成 F05 下載、修改、上傳、版本比較、雙重異人覆核及正式版次預覽；惟合成環境未於畫面提供待簽草稿之合資格憑證 ID 以完成模擬簽署",
+        "已預覽本次修訂版，仍缺合資格人員對該版的模擬簽署回執",
         ["待簽草稿之正式範圍凍結與合資格模擬簽署憑證"],
       );
       break;
     }
     case "F06": {
-      const s01 = await observeJson(ctx, "/api/v1/crm/sources/S01", () => ctx.visit("sales", "/crm/worklists"));
+      let work;
+      const source = await observeJson(ctx, "/api/v1/crm/sources/S01", async () => {
+        work = await observeJson(ctx, "/api/v1/crm/worklists", () => ctx.visit("sales", "/crm/worklists"));
+      });
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "F06_visible", ctx.page.locator("#main"), "商機");
-      const tab = ctx.page.getByRole("button", { name: /^S02\b/ }).first();
-      if (await tab.count() > 0) {
-        await observeJson(ctx, "/api/v1/crm/sources/S02", () => tab.click());
-        ctx.interact("click", "選取 S02 來源頁籤");
-        await waitNotLoading(ctx.page);
+      const rule = source.active_rule;
+      assert.ok(Number.isInteger(rule) && rule > 0);
+      await ctx.page.getByLabel("篩選已處理結果的規則版本").selectOption(String(rule));
+      ctx.interact("select", "S01 規則版本", String(rule));
+      await textIncludes(ctx, "F06_visible", ctx.page.locator("#main"), "新客有效留資／行銷聯絡");
+      const matches = source.decisions.filter(row => row.rule_number === rule && row.consent_evidence_id && row.opportunity_id);
+      const index = work.items.findIndex(item => !item.owner_id && item.allowed_actions.includes("set_next_action")
+        && matches.some(row => row.opportunity_id === item.opportunity_id && row.customer_id === item.customer_id));
+      if (index < 0) {
+        await ctx.after();
+        ctx.setNotRun("無具同意證據、連結 S01 商機且允許認領的未指派待辦", ["可認領的 S01 商機及同意證據"]);
+        break;
       }
-      const hasClaimBtn = (await ctx.page.locator("#main button").filter({ hasText: /接手|認領/ }).count()) > 0;
-      await ctx.after();
+      const target = work.items[index];
+      const id = target.opportunity_id;
+      const consent = matches.find(row => row.opportunity_id === id).consent_evidence_id;
+      const candidate = ctx.page.locator("tr").filter({ has: ctx.page.locator(`a[href="#/crm/opportunities/${id}"]`) });
+      await textEq(ctx, "F06_consent", candidate.locator("td").nth(4), consent.slice(0, 8));
+      const row = ctx.page.locator("section[aria-labelledby='worklist-table'] tbody tr").nth(index);
+      await textEq(ctx, "F06_before", row.locator("td").nth(5), "未指派");
+      const path = "/api/v1/crm/opportunities/" + id;
+      let original, assigned;
+      const refreshed = await observeJson(ctx, "/api/v1/crm/worklists", async () => {
+        original = await observeJsonWithEtag(ctx, path, async () => {
+          assigned = await waitApiPostWithEtag(ctx, path + "/next-actions",
+            () => row.getByRole("button", { name: "認領", exact: true }).click(), 201);
+        });
+      });
+      ctx.interact("click", "認領同意聯絡商機", id);
+      const owner = assigned.body.owner_id;
+      const claimed = refreshed.items.findIndex(item => item.opportunity_id === id && item.owner_id === owner);
+      assert.ok(owner && claimed >= 0);
+      const ownerCell = ctx.page.locator("section[aria-labelledby='worklist-table'] tbody tr").nth(claimed).locator("td").nth(5);
+      await textEq(ctx, "F06_claimed", ownerCell, owner.slice(0, 8) + "…");
       ctx.item.original_ids = {
-        opportunity_id: standard.opportunity_id,
-        sales_s01: sales.S01,
-        rule_version: s01?.active_rule ? `v${s01.active_rule}` : null,
+        opportunity_id: id, consent_evidence_id: consent, owner_id: owner, rule_version: `v${rule}`,
+        before_version: original.etagVersion, opportunity_version: assigned.etagVersion,
       };
-      if (!hasClaimBtn) {
-        ctx.setNotRun(
-          "已完成 F06 業務機會來源搜尋與入選／同意欄位檢視；惟當前合成商機均已指派，無可操作之個人接手按鈕",
-          ["待個人接手之未指派合成商機"],
-        );
-      }
+      await ctx.after();
       break;
     }
     case "F07": {
@@ -2053,17 +2079,35 @@ async function runScreen(ctx) {
       await textIncludes(ctx, "F07_visible", ctx.page.locator("#main"), "績效");
       const perfSection = ctx.page.locator("section[aria-label='原型 07 業務績效與篩選品質']");
       const s02Tab = perfSection.getByRole("button", { name: /^S02\b/ }).first();
+      let restored;
       if (await s02Tab.count() > 0) {
         await observeJson(ctx, "/api/v1/crm/sources/S02/cohorts", () => s02Tab.click());
         ctx.interact("click", "切換 S02 績效");
         await waitNotLoading(ctx.page);
-        await observeJson(ctx, "/api/v1/crm/sources/S01/cohorts", () => perfSection.getByRole("button", { name: /^S01\b/ }).first().click());
+        restored = await observeJson(ctx, "/api/v1/crm/sources/S01/cohorts", () => perfSection.getByRole("button", { name: /^S01\b/ }).first().click());
         ctx.interact("click", "切回 S01 績效");
         await waitNotLoading(ctx.page);
       }
-      const ruleNum = s01?.cohorts?.[0]?.rule_number ?? s01?.screening?.[0]?.rule_number ?? s01?.active_rule ?? null;
+      const i = restored?.cohorts.findIndex(row => row.denominator > 0 && row.success_rate !== null) ?? -1;
+      if (i < 0) {
+        await ctx.after();
+        ctx.setNotRun("缺可切回的 S01 成熟群組", ["同方案、版本與月份的成熟樣本"]);
+        break;
+      }
+      const cohort = restored.cohorts[i];
+      const previous = s01.cohorts.find(row => ["offer", "month", "rule_number", "segment", "campaign"]
+        .every(key => row[key] === cohort[key]));
+      assert.equal(previous.sample, cohort.sample);
+      assert.equal(previous.denominator, cohort.denominator);
+      const panel = perfSection.locator("section.m10-panel").nth(i);
+      const heading = cohort.offer + "・v" + cohort.rule_number + "・" + cohort.month;
+      await textEq(ctx, "F07_cohort", panel.locator("h3"), heading);
+      await textEq(ctx, "F07_sample", panel.locator("tbody tr").first().locator("td").nth(1), cohortCounts(cohort));
       await ctx.after();
-      ctx.item.original_ids = { sales_s01: sales.S01, rule_version: ruleNum ? `v${ruleNum}` : null };
+      ctx.item.original_ids = {
+        sales_s01: sales.S01, rule_version: "v" + cohort.rule_number, offer: cohort.offer, month: cohort.month,
+        sample: cohort.sample, denominator: cohort.denominator,
+      };
       break;
     }
     case "F08": {
@@ -2080,18 +2124,30 @@ async function runScreen(ctx) {
       );
       ctx.interact("click", "查詢");
       await textIncludes(ctx, "F08_visible", ctx.page.locator("#main"), "PSP 與銀行差異");
-      await textIncludes(ctx, "F08_trace_amounts", ctx.page.locator("#main"), "36000 TWD");
-      await ctx.visit("finance-checker", "/finance/reconciliation");
+      const settlement = ctx.page.locator("section[aria-label='原付款及履約'] details").filter({ hasText: "清算" }).first();
+      await settlement.locator("summary").click();
+      ctx.interact("click", "開啟清算明細");
+      same(ctx, "F08_trace_amounts", await readDlValue(settlement, "清算總額／費用／淨額"),
+        "36000 TWD ／ 720 TWD ／ 35280 TWD", "dom");
+      await observeJson(ctx, "/api/v1/finance/reconciliation-items", () => ctx.visit("finance-checker", "/finance/reconciliation"));
       await waitNotLoading(ctx.page);
       const reconList = await observeJson(ctx, "/api/v1/finance/revenue-runs", () => ctx.visit("finance-operator", "/finance/revenue"));
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "F08_revenue_visible", ctx.page.locator("#main"), "期間收入認列");
+      const posted = reconList.items.find(row => row.state === "posted");
+      assert.ok(posted?.id);
+      const panel = ctx.page.locator("section.panel").filter({ has: ctx.page.getByLabel("認列批次 ID") });
+      await panel.getByLabel("認列批次 ID").fill(posted.id);
+      const detail = await observeJson(ctx, `/api/v1/finance/revenue-runs/${posted.id}`,
+        () => panel.getByRole("button", { name: "查詢", exact: true }).click());
+      ctx.interact("click", "查詢已過帳批次", posted.id);
+      assert.equal(detail.state, "posted");
+      await textEq(ctx, "F08_revenue_visible", panel.getByRole("heading", { name: `批次 ${posted.id}`, exact: true }), `批次 ${posted.id}`);
       await ctx.after();
       ctx.item.original_ids = {
         payment_id: standard.payment_id,
         settlement_import_id: finance.settlement_import_id,
         invoice_version: trace?.invoice?.version ?? null,
-        revenue_run_version: reconList?.items?.[0]?.version ?? null,
+        revenue_run_id: posted.id, revenue_run_version: detail.version,
       };
       break;
     }
@@ -2100,7 +2156,9 @@ async function runScreen(ctx) {
       const plansData = await observeJson(ctx, "/api/v1/subscriptions/plans", () => ctx.visit("sales", "/applications"));
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await textIncludes(ctx, "F09_sales_plan_visible", ctx.page.locator("#main"), "1200.00 TWD／月");
+      const modelPlan = ctx.page.locator(".data-grid section").filter({ has: ctx.page.getByRole("heading", { name: "模型訊號訂閱", exact: true }) });
+      await textEq(ctx, "F09_sales_plan_visible", modelPlan.getByText("1200.00 TWD／月", { exact: true }), "1200.00 TWD／月");
+      await textEq(ctx, "F09_capacity", modelPlan.getByText("容量 10 個模型", { exact: true }), "容量 10 個模型");
       await textIncludes(ctx, "F09_sales_queue_denied", ctx.page.locator("#main"), "無權限");
       const activePlan = plansData.items.find(p => p.plan_id === "model_signal");
       assert.equal(activePlan.available, true);
@@ -2109,8 +2167,17 @@ async function runScreen(ctx) {
       assert.equal(activePlan.fixed_price.currency, "TWD");
       assert.equal(Number(activePlan.fixed_price.amount), 1200);
       same(ctx, "F09_sales_cannot_order", await ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).count(), 0, "dom");
-      await ctx.visit("member-a", "/applications");
+      const memberPlans = await observeJson(ctx, "/api/v1/subscriptions/plans", () => ctx.visit("member-a", "/applications"));
       await waitNotLoading(ctx.page);
+      const unavailable = memberPlans.items.filter(p => !p.available);
+      assert.ok(unavailable.length > 0, "F09 missing unavailable plan");
+      same(ctx, "F09_disabled_hidden", await ctx.page.locator(".data-grid button").count(),
+        memberPlans.items.filter(p => p.available).length, "data");
+      for (const plan of unavailable) {
+        const card = ctx.page.locator(".data-grid section").filter({ has: ctx.page.getByRole("heading", { name: plan.title ?? "公司核定中", exact: true }) });
+        await card.first().waitFor({ state: "visible" });
+        same(ctx, "F09_no_disabled_purchase", await card.locator("button").count(), 0, "dom");
+      }
       const pickBtn = ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first();
       const matching = await observeJsonWithEtag(ctx, "/api/v1/member/portfolio-matching", () => pickBtn.click());
       ctx.interact("click", "選擇模型訊號訂閱");
@@ -2313,7 +2380,7 @@ async function runScreen(ctx) {
       );
       await waitNotLoading(ctx.page);
       const beforeVer = caseBefore.etagVersion ?? caseBefore.body?.version ?? null;
-      let afterVer = beforeVer;
+      let afterVer;
       const scopeSel = ctx.page.getByLabel("摘要可見範圍");
       if (await scopeSel.count() > 0) {
         await scopeSel.selectOption("internal");
@@ -2335,8 +2402,8 @@ async function runScreen(ctx) {
         void added;
         ctx.interact("click", "附加內部筆記");
         await waitNotLoading(ctx.page);
-        const refreshedBody = await refreshedRes.json().catch(() => null);
-        afterVer = parseIntHeader(refreshedRes.headers()["etag"]) ?? refreshedBody?.version ?? afterVer;
+        const refreshedBody = await refreshedRes.json();
+        afterVer = parseIntHeader(refreshedRes.headers()["etag"]) ?? refreshedBody.version;
         await waitTextInMain(ctx, "F14_internal_note_separated", "內部筆記");
       }
       await ctx.page.getByRole("button", { name: "案件歷程" }).first().click();
@@ -2501,15 +2568,17 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       const lastRow = ctx.page.locator(".recovery-scroll tbody button.recovery-link").last();
       await lastRow.waitFor({ state: "visible" });
-      let recVer = recList?.items?.[0]?.version ?? null;
+      const deliveryId = (await lastRow.getAttribute("id")).match(/^recovery-delivery-([0-9a-f-]{36})$/)?.[1];
+      assert.ok(deliveryId && recList.items.length > 0, "F20 expected delivery recovery row");
       await lastRow.scrollIntoViewIfNeeded();
       const savedScroll = await ctx.page.evaluate(() => ({
         y: window.scrollY,
         top: document.querySelector(".recovery-scroll")?.scrollTop ?? 0,
       }));
-      const detailRes = await observeJson(ctx, /\/api\/v1\/operations\/recovery\/[^/]+$/, () => lastRow.press("Enter"));
+      const detailRes = await observeJsonWithEtag(ctx, `/api/v1/operations/recovery/${deliveryId}`, () => lastRow.press("Enter"));
       ctx.interact("keyboard", "開啟未知列", "Enter");
-      recVer = detailRes?.version ?? recVer;
+      const recVer = detailRes.etagVersion ?? detailRes.body.version;
+      same(ctx, "F20_original", await readDlValue(ctx.page.locator(".recovery-detail .recovery-facts"), "原物件 ID"), deliveryId);
       await ctx.page.locator(".recovery-detail").waitFor({ state: "visible" });
       await ctx.page.locator(".recovery-detail").getByRole("button", { name: "返回佇列" }).press("Enter");
       ctx.interact("keyboard", "返回佇列", "Enter");
@@ -2518,13 +2587,14 @@ async function runScreen(ctx) {
         y: window.scrollY,
         top: document.querySelector(".recovery-scroll")?.scrollTop ?? 0,
       }));
+      same(ctx, "F20_same_focus", await lastRow.evaluate(el => document.activeElement === el && el.matches(":focus-visible")), true, "dom");
       same(ctx, "F20_dual_scroll_restored", Math.abs(restoredScroll.y - savedScroll.y) <= 2 && Math.abs(restoredScroll.top - savedScroll.top) <= 2, true, "dom");
       ctx.expectHttpStatus("GET", "/api/v1/operations/recovery", 403);
       await ctx.visit("member-a", "/operations/jobs");
       await waitNotLoading(ctx.page);
       same(ctx, "no_residual_recovery_rows_after_switch", await ctx.page.locator(".recovery-scroll tbody tr").count(), 0);
       await ctx.after();
-      ctx.item.original_ids = { unknown_delivery: recovery.unknown[0], recovery_version: recVer };
+      ctx.item.original_ids = { unknown_delivery: deliveryId, recovery_version: recVer };
       break;
     }
     case "F21": {
@@ -2680,7 +2750,7 @@ async function runCross(ctx) {
       await ctx.after();
       ctx.item.original_ids = {
         contract_id: priv.contract,
-        authorization_id: priv.authorization,
+        authorization_id: priv.authorization, policy_sha256: authorizations.policy_sha256,
         before_version: authorizations.items.find(row => row.contract_id === priv.contract).version,
         workspace_version: authResp.etagVersion,
       };
@@ -2691,21 +2761,13 @@ async function runCross(ctx) {
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "x3_assessment_visible", ctx.page.locator("#main"), "適合度詳情");
-      const mainText = normalizeText(await ctx.page.locator("#main").innerText());
-      const hasNoMatch = Boolean(ctx.records.no_match_assessment) || (mainText.includes("No Match") && !mainText.includes("Eligible"));
-      const lookupInput = ctx.page.locator("#main input").first();
-      if (await lookupInput.count() > 0) {
-        await lookupInput.fill(standard.customer_id);
-        ctx.interact("fill", "客戶 ID", standard.customer_id);
-        const btn = ctx.page.getByRole("button", { name: /查詢|篩選/ }).first();
-        if (await btn.count() > 0) {
-          await btn.click();
-          ctx.interact("click", "查詢評估");
-          await waitNotLoading(ctx.page);
-        }
-      }
-      ctx.item.original_ids = { assessment_id: upgrade.assessment, version: upgrade.evaluation };
-      if (!hasNoMatch) {
+      const section = ctx.page.locator("section[aria-labelledby='matching-title']");
+      await section.getByLabel("客戶 ID").fill(standard.customer_id);
+      const matching = await observeJson(ctx, `/api/v1/customers/${standard.customer_id}/portfolio-matching`,
+        () => section.getByRole("button", { name: "查詢", exact: true }).click());
+      ctx.interact("click", "查詢目前客戶的匹配結果", standard.customer_id);
+      ctx.item.original_ids = { customer_id: standard.customer_id, assessment_id: upgrade.assessment, version: matching.version };
+      if (matching.state !== "no_match") {
         await ctx.after();
         ctx.setNotRun(
           "當前合成會員甲狀態仍符合資格，缺乏當前 no_match / suitability_denied 會員以驗證全拒禁止申辦（另跑 matching）",
@@ -2713,7 +2775,11 @@ async function runCross(ctx) {
         );
         break;
       }
-      await textIncludes(ctx, "x3_no_match_empty_candidates", ctx.page.locator("#main"), "No Match");
+      assert.deepEqual(matching.candidates, []);
+      assert.equal(matching.assessment_ref, upgrade.assessment);
+      await textEq(ctx, "x3_no_match_empty_candidates", section.locator("h4").first(), "無匹配");
+      same(ctx, "x3_no_choices", await section.locator("tbody tr, input[type=checkbox], button:enabled").filter({ hasText: /選擇|申辦|成交/ }).count(), 0, "dom");
+      same(ctx, "x3_empty_table", await section.locator("tbody tr").count(), 0, "dom");
       await ctx.after();
       break;
     }
@@ -5257,7 +5323,7 @@ async function runUc21(ctx) {
       await ctx.after();
       ctx.item.original_ids = {
         unknown_delivery: recovery.unknown[0],
-        recovery_version: recVer,
+        delivery_version: recVer,
       };
       break;
     }
