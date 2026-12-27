@@ -5020,3 +5020,314 @@ def test_g12c_obligation_correction_timeline_missing_review_and_fractional_secon
     ef_us.repo.replace_for_test(st_tamper_us2)
     rt2, vt2 = _query(ef_us.analytics, ef_us.sup, d23, d24, t5_us.isoformat())
     assert rt2["gaps"] and rt2["total"] == 0 and vt2["state"] == "unavailable" and vt2["denominator"] is None
+
+
+def test_g12c_obligation_term_change_missing_corrections_and_bounds():
+    """PR #632 R10 (b47f3699): unknown_due must not use original.valid_from/valid_until as cross-version bounds."""
+    from copy import deepcopy
+    from modules.analytics.module_facts import OBLIGATION_CORRECTION_GAP
+    from modules.service_cases.annual_review import AnnualReview
+    from modules.service_cases.domain import IdempotencyReceipt, InboxReceipt, canonical_hash
+    from tests.modules.service_cases.conftest import CUSTOMER_ID, OTHER_TENANT
+    from tests.modules.service_cases.test_ux5_annual_review import event, new_fact, receive, register
+
+    def _query(svc, sup, start: str, end: str, as_of: str):
+        recs = svc.records(sup, "obligation_completion_rate", start, end, "module_data", as_of, None, 0, 100)
+        view_m = index(svc.view(sup, start, end, "module_data", as_of))["obligation_completion_rate"]
+        if not recs["gaps"]:
+            assert view_m["observations"] == recs["total"]
+            assert view_m["denominator"] == str(recs["total"])
+        else:
+            assert view_m["state"] == "unavailable"
+            assert view_m["denominator"] is None
+        return recs, view_m
+
+    # --- Case 1: Moved-earlier valid_from & due_at (Codex2 exact repro), single & mixed ---
+    e = _make_m13_annual_env()
+    e.clock.advance(300)
+    f = replace(
+        e.fact,
+        valid_from=e.NOW - timedelta(days=340),
+        due_at=e.NOW - timedelta(days=320),
+        version=4,
+        correction_reason="term corrected",
+    )
+    register(e.s, f)
+    resp = receive(e.s, e.caller, event(f), "term-correction-4", 4)
+    assert resp.status == 200
+    as_of_dt = e.clock()
+    as_of_utc = as_of_dt.isoformat()
+    as_of_tpe = as_of_dt.astimezone(TAIPEI).isoformat()
+    d_early_s, d_early_e = "2026-01-07", "2026-01-08"
+    d_fut_s, d_fut_e = "2026-11-26", "2026-11-27"
+
+    for as_of in (as_of_utc, as_of_tpe):
+        r, v = _query(e.analytics, e.sup, d_early_s, d_early_e, as_of)
+        assert r["total"] == 1 and r["gaps"] == []
+        assert v["state"] == "complete" and v["denominator"] == "1"
+
+    single_valid = deepcopy(e.repo.snapshot())
+
+    # Single cleared corrections (with idempotency intact)
+    st_clear = deepcopy(single_valid)
+    st_clear.cases[(e.TENANT, e.case_id)].annual_review.corrections.clear()
+    e.repo.replace_for_test(st_clear)
+    for as_of in (as_of_utc, as_of_tpe):
+        r, v = _query(e.analytics, e.sup, d_early_s, d_early_e, as_of)
+        assert r["total"] == 0 and r["gaps"] == [OBLIGATION_CORRECTION_GAP]
+        assert v["state"] == "unavailable" and v["denominator"] is None
+
+    # Reorder invariance on cleared corrections
+    before_rev = (
+        _query(e.analytics, e.sup, d_early_s, d_early_e, as_of_utc),
+        _query(e.analytics, e.sup, d_early_s, d_early_e, as_of_tpe),
+    )
+    _reverse_m13_state(e.repo)
+    assert (
+        _query(e.analytics, e.sup, d_early_s, d_early_e, as_of_utc),
+        _query(e.analytics, e.sup, d_early_s, d_early_e, as_of_tpe),
+    ) == before_rev
+
+    # Unrelated future period at as_of and after advancing clock past 2026-11-28
+    rf, vf = _query(e.analytics, e.sup, d_fut_s, d_fut_e, as_of_utc)
+    assert rf["total"] == 0 and rf["gaps"] == [] and vf["denominator"] == "0"
+    e.clock.advance(5 * 86400)
+    rf2, vf2 = _query(e.analytics, e.sup, d_fut_s, d_fut_e, (e.NOW + timedelta(days=5)).isoformat())
+    assert rf2["total"] == 0 and rf2["gaps"] == [] and vf2["denominator"] == "0"
+    e.clock.value = as_of_dt
+
+    # Inbox-only variant (corrections + idempotency cleared)
+    st_inbox_only = deepcopy(single_valid)
+    st_inbox_only.cases[(e.TENANT, e.case_id)].annual_review.corrections.clear()
+    st_inbox_only.idempotency.clear()
+    e.repo.replace_for_test(st_inbox_only)
+    for as_of in (as_of_utc, as_of_tpe):
+        r, v = _query(e.analytics, e.sup, d_early_s, d_early_e, as_of)
+        assert r["total"] == 0 and r["gaps"] == [OBLIGATION_CORRECTION_GAP]
+        assert v["state"] == "unavailable" and v["denominator"] is None
+
+    # Mixed case: healthy second obligation + cleared term-changed first obligation
+    e.repo.replace_for_test(deepcopy(single_valid))
+    f_other = replace(new_fact(), valid_from=f.valid_from, due_at=f.due_at)
+    register(e.s, f_other)
+    assert receive(e.s, e.caller, event(f_other), "other-open-3", 3).status == 201
+    mixed_valid = deepcopy(e.repo.snapshot())
+    for as_of in (as_of_utc, as_of_tpe):
+        r, v = _query(e.analytics, e.sup, d_early_s, d_early_e, as_of)
+        assert r["total"] == 2 and r["gaps"] == []
+        assert v["state"] == "complete" and v["denominator"] == "2"
+
+    st_mixed_clear = deepcopy(mixed_valid)
+    st_mixed_clear.cases[(e.TENANT, e.case_id)].annual_review.corrections.clear()
+    e.repo.replace_for_test(st_mixed_clear)
+    for as_of in (as_of_utc, as_of_tpe):
+        r, v = _query(e.analytics, e.sup, d_early_s, d_early_e, as_of)
+        assert r["total"] == 1 and r["gaps"] == [OBLIGATION_CORRECTION_GAP]
+        assert v["state"] == "unavailable" and v["denominator"] is None
+    rfm, vfm = _query(e.analytics, e.sup, d_fut_s, d_fut_e, as_of_utc)
+    assert rfm["total"] == 0 and rfm["gaps"] == [] and vfm["denominator"] == "0"
+
+    # --- Case 2: Extended valid_until & due_at > original.valid_until, single, mixed & multi-correction ---
+    e_ext = _make_m13_annual_env()
+    e_ext.clock.advance(45 * 86400)  # 2027-01-07T01:02:03Z, past orig.valid_until (2026-12-23)
+    f_ext = replace(
+        e_ext.fact,
+        valid_until=e_ext.NOW + timedelta(days=120),
+        due_at=e_ext.NOW + timedelta(days=40),  # 2027-01-02T01:02:03Z
+        version=4,
+        correction_reason="term extended",
+    )
+    register(e_ext.s, f_ext)
+    assert receive(e_ext.s, e_ext.caller, event(f_ext), "term-ext-4", 4).status == 200
+    ext_dt = e_ext.clock()
+    ext_utc = ext_dt.isoformat()
+    ext_tpe = ext_dt.astimezone(TAIPEI).isoformat()
+    d_ext_s, d_ext_e = "2027-01-02", "2027-01-03"
+    d_ext_fut_s, d_ext_fut_e = "2027-01-10", "2027-01-11"
+
+    for as_of in (ext_utc, ext_tpe):
+        r, v = _query(e_ext.analytics, e_ext.sup, d_ext_s, d_ext_e, as_of)
+        assert r["total"] == 1 and r["gaps"] == []
+        assert v["state"] == "complete" and v["denominator"] == "1"
+
+    ext_valid = deepcopy(e_ext.repo.snapshot())
+    for clear_idem in (False, True):
+        st_ext = deepcopy(ext_valid)
+        st_ext.cases[(e_ext.TENANT, e_ext.case_id)].annual_review.corrections.clear()
+        if clear_idem:
+            st_ext.idempotency.clear()
+        e_ext.repo.replace_for_test(st_ext)
+        for as_of in (ext_utc, ext_tpe):
+            r, v = _query(e_ext.analytics, e_ext.sup, d_ext_s, d_ext_e, as_of)
+            assert r["total"] == 0 and r["gaps"] == [OBLIGATION_CORRECTION_GAP]
+            assert v["state"] == "unavailable" and v["denominator"] is None
+        before_ext_rev = _query(e_ext.analytics, e_ext.sup, d_ext_s, d_ext_e, ext_utc)
+        _reverse_m13_state(e_ext.repo)
+        assert _query(e_ext.analytics, e_ext.sup, d_ext_s, d_ext_e, ext_utc) == before_ext_rev
+        rf_e, vf_e = _query(e_ext.analytics, e_ext.sup, d_ext_fut_s, d_ext_fut_e, ext_utc)
+        assert rf_e["total"] == 0 and rf_e["gaps"] == [] and vf_e["denominator"] == "0"
+        e_ext.clock.value = datetime(2027, 1, 20, 1, 2, 3, tzinfo=UTC)
+        rf_e2, vf_e2 = _query(e_ext.analytics, e_ext.sup, d_ext_fut_s, d_ext_fut_e, e_ext.clock().isoformat())
+        assert rf_e2["total"] == 0 and rf_e2["gaps"] == [] and vf_e2["denominator"] == "0"
+        e_ext.clock.value = ext_dt
+
+    # Mixed extended case
+    e_ext.repo.replace_for_test(deepcopy(ext_valid))
+    f_other_ext = replace(new_fact(), valid_until=f_ext.valid_until, due_at=f_ext.due_at)
+    register(e_ext.s, f_other_ext)
+    assert receive(e_ext.s, e_ext.caller, event(f_other_ext), "other-ext-open-3", 3).status == 201
+    for as_of in (ext_utc, ext_tpe):
+        r, v = _query(e_ext.analytics, e_ext.sup, d_ext_s, d_ext_e, as_of)
+        assert r["total"] == 2 and r["gaps"] == []
+        assert v["state"] == "complete" and v["denominator"] == "2"
+    st_ext_mix = deepcopy(e_ext.repo.snapshot())
+    st_ext_mix.cases[(e_ext.TENANT, e_ext.case_id)].annual_review.corrections.clear()
+    e_ext.repo.replace_for_test(st_ext_mix)
+    for as_of in (ext_utc, ext_tpe):
+        r, v = _query(e_ext.analytics, e_ext.sup, d_ext_s, d_ext_e, as_of)
+        assert r["total"] == 1 and r["gaps"] == [OBLIGATION_CORRECTION_GAP]
+        assert v["state"] == "unavailable" and v["denominator"] is None
+
+    # Multi-correction missing list with idempotency cleared & reorder invariance
+    e_mc = _make_m13_annual_env()
+    e_mc.clock.advance(35 * 86400)
+    f_mc4 = replace(
+        e_mc.fact,
+        valid_until=e_mc.NOW + timedelta(days=90),
+        due_at=e_mc.NOW + timedelta(days=34),
+        version=4,
+        correction_reason="term ext v4",
+    )
+    register(e_mc.s, f_mc4)
+    assert receive(e_mc.s, e_mc.caller, event(f_mc4), "mc-ext-4", 4).status == 200
+    e_mc.clock.advance(10 * 86400)
+    f_mc5 = replace(
+        e_mc.fact,
+        valid_until=e_mc.NOW + timedelta(days=120),
+        due_at=e_mc.NOW + timedelta(days=40),
+        version=5,
+        correction_reason="term ext v5",
+    )
+    register(e_mc.s, f_mc5)
+    assert receive(e_mc.s, e_mc.caller, event(f_mc5), "mc-ext-5", 5).status == 200
+    mc_utc = e_mc.clock().isoformat()
+    st_mc = deepcopy(e_mc.repo.snapshot())
+    st_mc.cases[(e_mc.TENANT, e_mc.case_id)].annual_review.corrections.clear()
+    st_mc.idempotency.clear()
+    e_mc.repo.replace_for_test(st_mc)
+    r_mc, v_mc = _query(e_mc.analytics, e_mc.sup, d_ext_s, d_ext_e, mc_utc)
+    assert r_mc["total"] == 0 and r_mc["gaps"] == [OBLIGATION_CORRECTION_GAP]
+    assert v_mc["state"] == "unavailable" and v_mc["denominator"] is None
+    _reverse_m13_state(e_mc.repo)
+    assert _query(e_mc.analytics, e_mc.sup, d_ext_s, d_ext_e, mc_utc) == (r_mc, v_mc)
+    rf_mc, vf_mc = _query(e_mc.analytics, e_mc.sup, d_ext_fut_s, d_ext_fut_e, mc_utc)
+    assert rf_mc["total"] == 0 and rf_mc["gaps"] == [] and vf_mc["denominator"] == "0"
+
+    # --- Case 3: Cross-tenant isolation ---
+    e_xt = _make_m13_annual_env()
+    f_xt_early = replace(
+        new_fact(),
+        valid_from=e_xt.NOW - timedelta(days=340),
+        due_at=e_xt.NOW - timedelta(days=320),
+        version=3,
+    )
+    f_xt_ext = replace(
+        new_fact(),
+        valid_until=e_xt.NOW + timedelta(days=120),
+        due_at=e_xt.NOW + timedelta(days=40),
+        version=3,
+    )
+    register(e_xt.s, f_xt_early)
+    assert receive(e_xt.s, e_xt.caller, event(f_xt_early), "xt-own-early", 3).status == 201
+    e_xt.clock.advance(45 * 86400)
+    register(e_xt.s, f_xt_ext)
+    assert receive(e_xt.s, e_xt.caller, event(f_xt_ext), "xt-own-ext", 3).status == 201
+    xt_dt = e_xt.clock()
+    xt_utc = xt_dt.isoformat()
+    xt_tpe = xt_dt.astimezone(TAIPEI).isoformat()
+
+    st_xt = deepcopy(e_xt.repo.snapshot())
+    other_cid = str(uuid4())
+    other_orig = replace(new_fact(tenant=OTHER_TENANT), valid_from=e_xt.fact.valid_from, valid_until=e_xt.fact.valid_until, due_at=e_xt.fact.due_at)
+    other_corr_ev = str(uuid4())
+    other_corr_req = {
+        "contract_id": other_orig.contract_id,
+        "obligation_id": other_orig.obligation_id,
+        "cycle_id": other_orig.cycle_id,
+        "due_at": e_xt.wire_time(f_xt_early.due_at),
+        "event_id": other_corr_ev,
+        "source_version": 4,
+    }
+    other_digest = canonical_hash(other_corr_req)
+    other_case = replace(
+        st_xt.cases[(e_xt.TENANT, e_xt.case_id)],
+        id=other_cid,
+        tenant_id=OTHER_TENANT,
+        customer_id=CUSTOMER_ID,
+        subject="other-tenant-term-corr",
+        description="synthetic",
+        status="new",
+        assignee_id=None,
+        contract_id=other_orig.contract_id,
+        contract_service_id=other_orig.contract_service_id,
+        service_origin="annual_review",
+        version=2,
+        created_at=e_xt.NOW,
+        updated_at=xt_dt,
+        annual_review=AnnualReview(other_orig, str(uuid4()), corrections=[]),
+    )
+    st_xt.cases[(OTHER_TENANT, other_cid)] = other_case
+    st_xt.inbox[(OTHER_TENANT, "M13", "M02", other_corr_ev)] = InboxReceipt(
+        OTHER_TENANT, "M13", "M02", other_corr_ev, "contract.annual_review_due",
+        other_digest, other_orig.obligation_id, 4, "applied", "corrected", xt_dt,
+    )
+    st_xt.idempotency[(OTHER_TENANT, str(uuid4()), "receive_annual_review_due", "other-term-corr")] = IdempotencyReceipt(
+        OTHER_TENANT, str(uuid4()), "receive_annual_review_due", "other-term-corr",
+        other_digest, 200,
+        {
+            "case_id": other_cid, "event_id": other_corr_ev,
+            "obligation_id": other_orig.obligation_id, "cycle_id": other_orig.cycle_id,
+            "source_version": 4, "initial_due_at": e_xt.wire_time(other_orig.due_at), "version": 2,
+        },
+        None, xt_dt,
+    )
+    e_xt.repo.replace_for_test(st_xt)
+    for start, end in ((d_early_s, d_early_e), (d_ext_s, d_ext_e)):
+        for as_of in (xt_utc, xt_tpe):
+            r, v = _query(e_xt.analytics, e_xt.sup, start, end, as_of)
+            assert r["total"] == 1 and r["gaps"] == []
+            assert v["state"] == "complete" and v["denominator"] == "1"
+
+    # --- Case 4: Preserve legitimate term-changed correction with slow audit (+6s) ---
+    e_slow = _make_m13_annual_env()
+    t0_s = e_slow.NOW
+    s_299 = t0_s + timedelta(seconds=299)
+    s_300 = t0_s + timedelta(seconds=300)
+    s_306 = t0_s + timedelta(seconds=306)
+    s_500 = t0_s + timedelta(seconds=500)
+    orig_s_clock = e_slow.s._clock
+    slow_iter = iter((s_300, s_306, s_306))
+    e_slow.s._clock = lambda: next(slow_iter)
+    f_slow = replace(
+        e_slow.fact,
+        valid_from=t0_s - timedelta(days=340),
+        due_at=t0_s - timedelta(days=320),
+        version=4,
+        correction_reason="term corrected slow audit",
+    )
+    register(e_slow.s, f_slow)
+    assert receive(e_slow.s, e_slow.caller, event(f_slow), "term-corr-slow-4", 4).status == 200
+    e_slow.s._clock = orig_s_clock
+    e_slow.clock.value = s_500
+
+    for tz_dt in (s_299, s_299.astimezone(TAIPEI)):
+        re_pre, _ = _query(e_slow.analytics, e_slow.sup, d_early_s, d_early_e, tz_dt.isoformat())
+        ro_pre, vo_pre = _query(e_slow.analytics, e_slow.sup, "2026-11-22", "2026-11-23", tz_dt.isoformat())
+        assert re_pre["total"] == 0 and re_pre["gaps"] == []
+        assert ro_pre["total"] == 1 and ro_pre["gaps"] == [] and vo_pre["state"] == "complete"
+    for at_dt in (s_300, s_500):
+        for tz_dt in (at_dt, at_dt.astimezone(TAIPEI)):
+            re_ok, ve_ok = _query(e_slow.analytics, e_slow.sup, d_early_s, d_early_e, tz_dt.isoformat())
+            ro_ok, _ = _query(e_slow.analytics, e_slow.sup, "2026-11-22", "2026-11-23", tz_dt.isoformat())
+            assert re_ok["total"] == 1 and re_ok["gaps"] == [] and ve_ok["state"] == "complete" and ve_ok["denominator"] == "1"
+            assert ro_ok["total"] == 0 and ro_ok["gaps"] == []

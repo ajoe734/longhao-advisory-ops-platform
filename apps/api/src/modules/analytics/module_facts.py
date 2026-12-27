@@ -357,6 +357,10 @@ def _inspect_annual_review_corrections(
         if val.get("case_id") == case.id:
             case_idem.append((rec, val))
             _note_ts(getattr(rec, "completed_at", None))
+            if isinstance(ev_id, str) and ev_id.strip():
+                r_match = inbox.get((tenant, "M13", "M02", ev_id))
+                if r_match is not None:
+                    _note_ts(getattr(r_match, "applied_at", None))
 
     orig_receipt = inbox.get((tenant, "M13", "M02", orig_event_id))
     orig_receipt_ok = False
@@ -653,6 +657,7 @@ def _inspect_annual_review_corrections(
 
     # Direction 2B: scan tenant inbox for any "corrected" receipt on the same obligation_id
     # not accounted for by this case and not provably owned by another case in the same tenant.
+    unaccounted_inbox = False
     for k, r in inbox.items():
         if not (isinstance(k, tuple) and len(k) == 4
                 and k[0] == tenant and k[1] == "M13" and k[2] == "M02"):
@@ -707,7 +712,9 @@ def _inspect_annual_review_corrections(
                     break
         if not owned_by_other:
             _note_ts(getattr(r, "applied_at", None))
-            return None, True, _max_ts()
+            unaccounted_inbox = True
+    if unaccounted_inbox:
+        return None, True, _max_ts()
 
     if not timing_ok:
         return None, False, _max_ts()
@@ -2793,25 +2800,30 @@ class ModuleFacts:
             if review is None:
                 if case.id in known_annual_case_ids:
                     candidates = case_proof_due_candidates.get(case.id, ())
+                    case_updated = getattr(case, "updated_at", None)
+                    updated_valid = (
+                        isinstance(case_updated, datetime)
+                        and case_updated.utcoffset() is not None
+                        and case_updated >= case.created_at
+                    )
                     upper_candidates = [
                         dt for dt in (
-                            getattr(case, "updated_at", None),
+                            case_updated if updated_valid else None,
                             *case_proof_max_ts.get(case.id, ()),
                             *(ts for ob_id in case_obligation_ids.get(case.id, ())
                               for ts in inbox_ts_by_obligation.get(ob_id, ())),
                         )
                         if isinstance(dt, datetime) and dt.utcoffset() is not None
                     ]
-                    upper = max(upper_candidates) if upper_candidates else None
+                    upper = max(upper_candidates) if (updated_valid and upper_candidates) else None
+                    effective_upper = min(upper, period.as_of) if upper is not None else period.as_of
                     if (any(period.contains(dt) for dt in candidates)
-                            or upper is None
-                            or local_date_time(period.start) <= upper):
+                            or local_date_time(period.start) <= effective_upper):
                         gaps.add(OBLIGATION_CORRECTION_GAP)
                 continue
             verified, unknown_due, max_applied_at = _inspect_annual_review_corrections(state, tenant, case)
             if verified is None:
                 orig_obj = getattr(review, "original", None)
-                orig_fields = _extract_annual_obligation(orig_obj)
                 candidates: list[datetime] = []
                 orig_due = getattr(orig_obj, "due_at", None)
                 if isinstance(orig_due, datetime) and orig_due.utcoffset() is not None:
@@ -2829,19 +2841,23 @@ class ModuleFacts:
                         for dt in candidates
                     )
                 else:
-                    lower = orig_fields["valid_from"] if orig_fields and orig_fields["valid_from"] is not None else None
+                    case_updated = getattr(case, "updated_at", None)
+                    updated_valid = (
+                        isinstance(case_updated, datetime)
+                        and case_updated.utcoffset() is not None
+                        and case_updated >= case.created_at
+                    )
                     upper_candidates = [
-                        dt for dt in (getattr(case, "updated_at", None), max_applied_at)
+                        dt for dt in (
+                            case_updated if updated_valid else None,
+                            max_applied_at,
+                            *case_proof_max_ts.get(case.id, ()),
+                        )
                         if isinstance(dt, datetime) and dt.utcoffset() is not None
                     ]
-                    upper = max(upper_candidates) if upper_candidates else None
-                    if orig_fields and orig_fields["valid_until"] is not None and upper is not None:
-                        if orig_fields["valid_until"] < upper:
-                            upper = orig_fields["valid_until"]
-                    overlaps = (
-                        (upper is None or local_date_time(period.start) <= upper)
-                        and (lower is None or local_date_time(period.end) > lower)
-                    )
+                    upper = max(upper_candidates) if (updated_valid and upper_candidates) else None
+                    effective_upper = min(upper, period.as_of) if upper is not None else period.as_of
+                    overlaps = local_date_time(period.start) <= effective_upper
                     affected = any(period.contains(dt) for dt in candidates) or overlaps
                 if affected:
                     gaps.add(OBLIGATION_CORRECTION_GAP)
@@ -2915,9 +2931,9 @@ class ModuleFacts:
                 if isinstance(dt, datetime) and dt.utcoffset() is not None
             ]
             upper = max(upper_candidates) if upper_candidates else None
+            effective_upper = min(upper, period.as_of) if upper is not None else period.as_of
             if (any(period.contains(dt) for dt in case_proof_due_candidates.get(cid, ()))
-                    or upper is None
-                    or local_date_time(period.start) <= upper):
+                    or local_date_time(period.start) <= effective_upper):
                 gaps.add(OBLIGATION_CORRECTION_GAP)
 
         # Guard orphan applied opened/corrected inbox receipts not accounted for by any case row.
@@ -2938,7 +2954,7 @@ class ModuleFacts:
                 ):
                     continue
                 applied = getattr(r, "applied_at", None)
-                if applied is None or (
+                if (applied is None and local_date_time(period.start) <= period.as_of) or (
                     isinstance(applied, datetime) and applied.utcoffset() is not None
                     and applied <= period.as_of and local_date_time(period.start) <= applied
                 ):
