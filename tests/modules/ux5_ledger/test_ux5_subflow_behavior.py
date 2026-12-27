@@ -523,6 +523,24 @@ def test_fixed_b_n01_an_annual_prepayment_is_not_earned_in_its_first_month(desk)
     assert Decimal(run["recognized_untaxed_total"]["amount"]) < 12000, run["recognized_untaxed_total"]
 
 
+def test_b_n01_forty_days_across_two_closes_reconcile_to_the_payment(desk):
+    deal = desk.paid(("2026-01-01", "2027-01-01"), untaxed="34285.71", tax="1714.29")
+    january = desk.posted(JAN)
+    desk.terminated(deal, "2026-02-10T00:00:00Z")
+    february = desk.posted(FEB)
+    # 31 days plus 9 days. Round the cumulative amount, not each month separately.
+    assert january["recognized_untaxed_total"] == money("2911")
+    assert february["recognized_untaxed_total"] == money("846")
+    trace = desk.trace(deal)
+    assert sum(Decimal(row["original_untaxed"]["amount"]) for row in trace["recognitions"]) == 3757
+    assert trace["prepayment_remaining"] == february["deferred_remaining"] == money("30528.71")
+    [line] = desk.get(f"{RUNS}/{february['id']}")["entries"]
+    assert (line["recognized_from"], line["recognized_to"]) == ("2026-02-01", "2026-02-10")
+    assert line["invoice_id"] == deal.invoice["id"]
+    assert ok(desk.calculate(FEB), 202)["id"] == february["id"]
+    assert len(desk.state.journals) == len(desk.state.revenue_recognitions) == 2
+
+
 def test_fixed_b_n01_service_given_before_a_mid_period_termination_is_recognized(desk):
     deal = desk.paid()
     desk.terminated(deal, "2026-01-16T00:00:00Z")
@@ -569,11 +587,16 @@ def test_fixed_b_e01_an_unknown_policy_is_refused(desk):
 
 def test_fixed_b_e01_the_same_batch_is_recalculated_once_the_basis_arrives(desk):
     deal = desk.paid(effective=False)
-    ok(desk.calculate(), 202)
+    blocked = ok(desk.calculate(), 202)
+    assert (blocked["entry_count"], blocked["exception_count"]) == (0, 1)
     desk.effective(deal)
     run = ok(desk.calculate(), 202)
-    seen = run["entry_count"], run["exception_count"]
-    assert seen == (1, 0), seen
+    assert run["id"] != blocked["id"]
+    assert (run["entry_count"], run["exception_count"]) == (1, 0)
+    assert ok(desk.calculate(), 202)["id"] == run["id"]
+    assert ok(desk.review(run), 200)["state"] == "posted"
+    assert desk.get(f"{RUNS}/{blocked['id']}")["exception_count"] == 1
+    assert len(desk.state.journals) == len(desk.state.revenue_recognitions) == 1
 
 
 def test_fixed_b_e02_a_closed_period_refuses_a_late_posting(desk):
