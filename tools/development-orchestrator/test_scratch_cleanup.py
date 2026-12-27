@@ -1642,8 +1642,19 @@ class RunPgDataCleanupTests(ScratchCase):
             "late_mount",
             "late_write",
             "late_symlink",
+            "late_run_receipt_mtime",
+            "late_run_external_file",
+            "late_active_run_state_file",
+            "late_open_task_status_file",
+            "late_corrupt_state_file",
+            "late_corrupt_status_file",
+            "late_unreadable_same_user_fd",
         )
         real_eval = scratch.Sweep._evaluate_pg_dir
+        real_readlink = os.readlink
+        orch_dir = self.repo / ".orchestrator"
+        state_file = orch_dir / "state.json"
+        status_file = self.repo / "ai-status.json"
 
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
@@ -1651,7 +1662,20 @@ class RunPgDataCleanupTests(ScratchCase):
                 pg = self._make_pg_dir(run_dir / "m05-race" / "data")
                 backup = self.repo.parent / f"backup-{scenario}"
                 proc_dir = self.proc / "9595"
+                unreadable_fd = self.proc / "7171" / "fd" / "3"
                 self_proc = self.proc / "self"
+                fail_fd_readlink = False
+
+                if scenario in ("late_active_run_state_file", "late_corrupt_state_file"):
+                    orch_dir.mkdir(exist_ok=True)
+                    state_file.write_text(json.dumps(state), encoding="utf-8")
+                if scenario in ("late_open_task_status_file", "late_corrupt_status_file"):
+                    status_file.write_text("{}", encoding="utf-8")
+
+                def hooked_readlink(path, *args, **kwargs):
+                    if fail_fd_readlink and Path(path) == unreadable_fd:
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real_readlink(path, *args, **kwargs)
 
                 def hooked_eval(
                     sweep_self,
@@ -1663,6 +1687,7 @@ class RunPgDataCleanupTests(ScratchCase):
                     *,
                     refresh_busy: bool,
                 ):
+                    nonlocal fail_fd_readlink
                     result = real_eval(
                         sweep_self, pg_dir, r_dir, r_name, r_dev, cutoff, refresh_busy=refresh_busy
                     )
@@ -1683,17 +1708,44 @@ class RunPgDataCleanupTests(ScratchCase):
                             )
                         elif scenario == "late_write":
                             time.sleep(0.05)
-                            (pg_dir / "late.wal").write_text("late write\n", encoding="utf-8")
+                            (pg_dir / "postgresql.auto.conf").write_text("# late write\n", encoding="utf-8")
                         elif scenario == "late_symlink":
                             pg_dir.rename(backup)
                             pg_dir.symlink_to(backup)
+                        elif scenario == "late_run_receipt_mtime":
+                            now = scratch.time.time()
+                            os.utime(r_dir / "receipt.json", (now, now))
+                        elif scenario == "late_run_external_file":
+                            time.sleep(0.05)
+                            (r_dir / "late-note.txt").write_text("late external activity\n", encoding="utf-8")
+                        elif scenario == "late_active_run_state_file":
+                            active_state = {"workers": {f"run-pg-race-{scenario}": {"status": "running"}}}
+                            state_file.write_text(json.dumps(active_state), encoding="utf-8")
+                        elif scenario == "late_open_task_status_file":
+                            open_status = {
+                                "tasks": [
+                                    {"id": "OPEN-LATE", "status": "in_progress", "next": f"check {pg_dir}"}
+                                ]
+                            }
+                            status_file.write_text(json.dumps(open_status), encoding="utf-8")
+                        elif scenario == "late_corrupt_state_file":
+                            state_file.write_text("{corrupt", encoding="utf-8")
+                        elif scenario == "late_corrupt_status_file":
+                            status_file.write_text("{corrupt", encoding="utf-8")
+                        elif scenario == "late_unreadable_same_user_fd":
+                            unreadable_fd.parent.mkdir(parents=True, exist_ok=True)
+                            unreadable_fd.symlink_to(pg_dir / "PG_VERSION")
+                            fail_fd_readlink = True
                     return result
 
-                with mock.patch.object(scratch.Sweep, "_evaluate_pg_dir", hooked_eval):
+                with mock.patch.object(scratch.Sweep, "_evaluate_pg_dir", hooked_eval), mock.patch.object(
+                    scratch.os, "readlink", hooked_readlink
+                ):
                     report = self.sweep(hours=7, state=state, apply=True)
 
                 self.assertEqual(report["removed"], 0, f"expected 0 removed for {scenario}")
                 self.assertEqual(report["bytes"], 0)
+                self.assertEqual(report["errors"], [])
                 self.assertEqual(report["kept"], {"unsaved_git": 1})
                 if scenario == "late_symlink":
                     self.assertTrue(pg.is_symlink())
@@ -1702,12 +1754,257 @@ class RunPgDataCleanupTests(ScratchCase):
                 else:
                     self.assertTrue((pg / "PG_VERSION").exists())
                 if scenario == "late_write":
-                    self.assertEqual((pg / "late.wal").read_text(encoding="utf-8"), "late write\n")
+                    self.assertEqual(
+                        (pg / "postgresql.auto.conf").read_text(encoding="utf-8"),
+                        "# late write\n",
+                    )
+                if scenario == "late_run_external_file":
+                    self.assertEqual(
+                        (run_dir / "late-note.txt").read_text(encoding="utf-8"),
+                        "late external activity\n",
+                    )
                 if proc_dir.exists():
                     scratch.Sweep._remove(proc_dir)
+                if (self.proc / "7171").exists():
+                    scratch.Sweep._remove(self.proc / "7171")
                 if (self_proc / "mountinfo").exists():
                     (self_proc / "mountinfo").unlink()
+                if state_file.exists():
+                    state_file.unlink()
+                if status_file.exists():
+                    status_file.unlink()
                 scratch.Sweep._remove(run_dir)
+
+    def test_negative_evidence_and_unexpected_files_inside_pg_dir_keeps_pg_dir(self) -> None:
+        # Exact Codex2 repro #1: receipt.json and patch.diff directly inside PG dir.
+        run1, state1 = self._make_ended_run("run-pg-evidence-direct")
+        pg1 = self._make_pg_dir(run1 / "m05-a" / "data")
+        (pg1 / "receipt.json").write_text('{"ok": true}\n', encoding="utf-8")
+        (pg1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+        before1 = self._tree_digest(run1)
+        r1 = self.sweep(hours=7, state=state1, apply=True)
+        self.assertEqual(r1["removed"], 0)
+        self.assertEqual(r1["errors"], [])
+        self.assertEqual(r1["kept"], {"unsaved_git": 1})
+        self.assertTrue(pg1.exists())
+        self.assertEqual(self._tree_digest(run1), before1)
+        scratch.Sweep._remove(run1)
+
+        # Top-level and nested evidence/unexpected entries must all be preserved.
+        cases = (
+            ("top-screenshot", "screenshot.png", b"png-bytes"),
+            ("top-report", "report.md", b"# report\n"),
+            ("top-notes", "notes.txt", b"notes\n"),
+            ("top-evidence-dir", "evidence/proof.txt", b"proof\n"),
+            ("nested-base-receipt", "base/receipt.json", b'{"r":1}\n'),
+            ("nested-global-patch", "global/patch.diff", b"diff\n"),
+            ("nested-base5-shot", "base/5/screenshot.png", b"shot"),
+            ("nested-wal-html", "pg_wal/report.html", b"<html></html>"),
+            ("nested-base-symlink", "base/sym-link", None),
+        )
+        outside = self.repo.parent / "nested-sym-target.bin"
+        outside.write_bytes(b"keep-me")
+        for label, rel, payload in cases:
+            with self.subTest(case=label):
+                run_c, state_c = self._make_ended_run(f"run-pg-ev-{label}")
+                pg_c = self._make_pg_dir(run_c / "m05-a" / "data")
+                target = pg_c / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if payload is None:
+                    target.symlink_to(outside)
+                else:
+                    target.write_bytes(payload)
+                before_c = self._tree_digest(run_c)
+                report_c = self.sweep(hours=7, state=state_c, apply=True)
+                self.assertEqual(report_c["removed"], 0, f"expected keep for {label}")
+                self.assertEqual(report_c["errors"], [])
+                self.assertTrue(pg_c.exists())
+                self.assertEqual(self._tree_digest(run_c), before_c)
+                scratch.Sweep._remove(run_c)
+        self.assertEqual(outside.read_bytes(), b"keep-me")
+
+    def test_realistic_pgdata_with_pgserver_files_is_reclaimed_and_multiple_pg_dirs_handle_external_activity(self) -> None:
+        # Realistic PGDATA (matching real pgserver/initdb output) is reclaimed cleanly.
+        run_real, state_real = self._make_ended_run("run-pg-realistic")
+        pg_real = self._make_pg_dir(run_real / "m05-real" / "data")
+        for fname, content in (
+            ("postgresql.conf", "# conf\n"),
+            ("postgresql.auto.conf", "# auto\n"),
+            ("pg_hba.conf", "local all all trust\n"),
+            ("pg_ident.conf", ""),
+            ("postmaster.opts", "/usr/bin/postgres\n"),
+            ("log", "received smart shutdown request\n"),
+            (".handle_pids.json", "[]"),
+        ):
+            (pg_real / fname).write_text(content, encoding="utf-8")
+        (pg_real / "pg_wal").mkdir(exist_ok=True)
+        (pg_real / "pg_wal" / "000000010000000000000001").write_bytes(b"w" * 512)
+        (pg_real / "pg_stat").mkdir(exist_ok=True)
+        (pg_real / "pg_stat" / "pgstat.stat").write_bytes(b"s" * 64)
+        (pg_real / "base" / "5" / "1259_fsm").write_bytes(b"f" * 64)
+        (pg_real / "global" / "pg_filenode.map").write_bytes(b"m" * 64)
+        before_real_tree = self._tree_digest(run_real, exclude=(pg_real,))
+        before_real_git = self._git_state(run_real / "repo")
+        r_real = self.sweep(hours=7, state=state_real, apply=True)
+        self.assertEqual(r_real["removed"], 1)
+        self.assertEqual(r_real["errors"], [])
+        self.assertFalse(pg_real.exists())
+        self.assertEqual(self._tree_digest(run_real), before_real_tree)
+        self.assertEqual(self._git_state(run_real / "repo"), before_real_git)
+        scratch.Sweep._remove(run_real)
+
+        # Multiple PG dirs sharing the same parent AND separate parents are all reclaimed.
+        run_multi, state_multi = self._make_ended_run("run-pg-multi-shared")
+        pg_a = self._make_pg_dir(run_multi / "shared" / "data-1")
+        pg_b = self._make_pg_dir(run_multi / "shared" / "data-2")
+        pg_c = self._make_pg_dir(run_multi / "separate" / "data-3")
+        before_multi_tree = self._tree_digest(run_multi, exclude=(pg_a, pg_b, pg_c))
+        r_multi = self.sweep(hours=7, state=state_multi, apply=True)
+        self.assertEqual(r_multi["removed"], 3)
+        self.assertEqual(r_multi["errors"], [])
+        self.assertFalse(pg_a.exists() or pg_b.exists() or pg_c.exists())
+        self.assertEqual(self._tree_digest(run_multi), before_multi_tree)
+        scratch.Sweep._remove(run_multi)
+
+        # External write to run_dir/receipt.json after deleting pg1 stops pg2 deletion.
+        run_ext, state_ext = self._make_ended_run("run-pg-multi-ext")
+        pg1 = self._make_pg_dir(run_ext / "a-first" / "data")
+        pg2 = self._make_pg_dir(run_ext / "z-second" / "data")
+        real_remove = scratch.Sweep._remove
+        removed_targets: list[Path] = []
+
+        def hooked_remove(path: Path) -> None:
+            real_remove(path)
+            removed_targets.append(path)
+            if len(removed_targets) == 1:
+                now = scratch.time.time()
+                os.utime(run_ext / "receipt.json", (now, now))
+
+        with mock.patch.object(scratch.Sweep, "_remove", staticmethod(hooked_remove)):
+            r_ext = self.sweep(hours=7, state=state_ext, apply=True)
+        self.assertEqual(r_ext["removed"], 1)
+        self.assertEqual(r_ext["errors"], [])
+        self.assertFalse(pg1.exists())
+        self.assertTrue(pg2.exists())
+        scratch.Sweep._remove(run_ext)
+
+    def test_negative_unreadable_same_user_process_keeps_pg_dir(self) -> None:
+        # Exact Codex2 repro #3: proc/7171/fd/3 -> pg/PG_VERSION raises PermissionError.
+        run1, state1 = self._make_ended_run("run-pg-unreadable-fd3")
+        pg1 = self._make_pg_dir(run1 / "m05-a" / "data")
+        fd3 = self.proc / "7171" / "fd" / "3"
+        fd3.parent.mkdir(parents=True)
+        fd3.symlink_to(pg1 / "PG_VERSION")
+        real_readlink = os.readlink
+
+        def bad_readlink(path, *args, **kwargs):
+            if Path(path) == fd3:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_readlink(path, *args, **kwargs)
+
+        with mock.patch.object(scratch.os, "readlink", bad_readlink):
+            r1 = self.sweep(hours=7, state=state1, apply=True)
+        self.assertEqual(r1["removed"], 0)
+        self.assertEqual(r1["errors"], [])
+        self.assertTrue(pg1.exists())
+        scratch.Sweep._remove(self.proc / "7171")
+        scratch.Sweep._remove(run1)
+
+        # Same-user live proc with unreadable fd directory (chmod 0o000) and environ (chmod 0o000).
+        if os.geteuid() != 0:
+            run2, state2 = self._make_ended_run("run-pg-unreadable-chmod-fd")
+            pg2 = self._make_pg_dir(run2 / "m05-a" / "data")
+            fd_dir = self.proc / "7172" / "fd"
+            fd_dir.mkdir(parents=True)
+            fd_dir.chmod(0o000)
+            self.addCleanup(lambda p=fd_dir: p.chmod(0o700) if p.exists() else None)
+            r2 = self.sweep(hours=7, state=state2, apply=True)
+            fd_dir.chmod(0o700)
+            self.assertEqual(r2["removed"], 0)
+            self.assertEqual(r2["errors"], [])
+            self.assertTrue(pg2.exists())
+            scratch.Sweep._remove(self.proc / "7172")
+            scratch.Sweep._remove(run2)
+
+            run3, state3 = self._make_ended_run("run-pg-unreadable-chmod-env")
+            pg3 = self._make_pg_dir(run3 / "m05-a" / "data")
+            env_file = self.proc / "7173" / "environ"
+            env_file.parent.mkdir(parents=True)
+            env_file.write_bytes(b"PGDATA=/tmp/x\0")
+            env_file.chmod(0o000)
+            self.addCleanup(lambda p=env_file: p.chmod(0o600) if p.exists() else None)
+            r3 = self.sweep(hours=7, state=state3, apply=True)
+            env_file.chmod(0o600)
+            self.assertEqual(r3["removed"], 0)
+            self.assertEqual(r3["errors"], [])
+            self.assertTrue(pg3.exists())
+            scratch.Sweep._remove(self.proc / "7173")
+            scratch.Sweep._remove(run3)
+
+        # Real /proc positive test: non-dumpable session daemons do not block valid reclamation.
+        run_real_proc, state_real_proc = self._make_ended_run("run-pg-real-proc-ok")
+        pg_ok = self._make_pg_dir(run_real_proc / "m05-a" / "data", dead_pid=999999)
+        orig_proc = self.proc
+        self.proc = Path("/proc")
+        try:
+            r_ok = self.sweep(hours=7, state=state_real_proc, apply=True)
+        finally:
+            self.proc = orig_proc
+        self.assertEqual(r_ok["removed"], 1)
+        self.assertEqual(r_ok["errors"], [])
+        self.assertFalse(pg_ok.exists())
+        scratch.Sweep._remove(run_real_proc)
+
+    def test_cli_resolves_state_and_status_files_for_live_refresh(self) -> None:
+        custom_state = self.repo.parent / "custom-state.json"
+        custom_status = self.repo.parent / "custom-status.json"
+        custom_state.write_text("{}", encoding="utf-8")
+        custom_status.write_text("{}", encoding="utf-8")
+
+        fake_argv = [
+            str(scratch.LAUNCHER),
+            "--state-file", str(custom_state),
+            f"--status-file={custom_status}",
+        ]
+        with mock.patch.object(scratch.sys, "argv", fake_argv):
+            resolved_state, resolved_status = scratch.Sweep._cli_file_paths()
+        self.assertEqual(resolved_state, custom_state)
+        self.assertEqual(resolved_status, custom_status)
+
+        # End-to-end CLI --apply refreshes state/status files and reclaims valid PG dir.
+        run_dir, state = self._make_ended_run("run-pg-cli-apply")
+        pg = self._make_pg_dir(run_dir / "m05-cli" / "data")
+        custom_state.write_text(json.dumps(state), encoding="utf-8")
+        cli_report_dir = self.repo.parent / "cli-report"
+        settings = dict(
+            scratch.scratch_cleanup_settings(self.config),
+            run_dir_idle_hours=0,
+            protected_idle_hours=720,
+        )
+        cli = subprocess.run(
+            [
+                sys.executable,
+                str(scratch.LAUNCHER),
+                "--settings", json.dumps(settings),
+                "--repo-root", str(self.repo),
+                "--state-file", str(custom_state),
+                "--status-file", str(custom_status),
+                "--report-dir", str(cli_report_dir),
+                "--apply",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        report_out = json.loads((cli_report_dir / "last-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(report_out["applied"])
+        self.assertEqual(report_out["removed"], 1)
+        self.assertEqual(report_out["errors"], [])
+        self.assertFalse(pg.exists())
+        self.assertTrue((run_dir / "receipt.json").exists())
+        self.assertTrue((run_dir / "patch.diff").exists())
 
 
 if __name__ == "__main__":
