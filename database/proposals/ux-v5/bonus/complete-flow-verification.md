@@ -2,13 +2,13 @@
 
 ## 交付邊界及版本
 
-本卡交付一份可重現的同庫修補，供 [UX5-BONUS](../../../../project/ux-v5-workpackets/UX5-BONUS.md) W01–W05 接回。工作分支 `codex2/ux5-bonus-dev-8` 起點 `a4067f57fa163117ccca4e13b54d7f279c756455`。完整修補與入口的提交為 `a8b0e2ec5d51e845468eda222cf4fcf9341384b3`，後續證據提交的 SHA 以同一 PR head 和原生 handoff 為準。
+本卡交付一份可重現的同庫修補，供 [UX5-BONUS](../../../../project/ux-v5-workpackets/UX5-BONUS.md) W01–W05 接回。工作分支 `codex2/ux5-bonus-dev-8` 起點 `a4067f57fa163117ccca4e13b54d7f279c756455`。完整修補與入口的提交為 `851eec8007b6fe2f4c00394eb02da56a0e0a9596`，後續證據提交的 SHA 以同一 PR head 和原生 handoff 為準。
 
 | 校驗項 | 記錄 |
 |---|---|
 | 套用基準 | `8da16ff86ff1bacd72d298b10f28f764b8e021fe`，原正式分支 `claude/ux5-bonus-dev-8` 同版 |
-| [完整修補](complete-flow.patch) | SHA-256 `87e4fe5280cb99ba1f4eaf9283fdd796bebee093122ebd18b74eb28a838f244d`，44 檔，+8998 / −4405 |
-| 套用後 Git tree | `11068050dc9a1a6e5e47a300d21237aca7f1e479`。以獨立 index 執行 `git read-tree`、`git apply --cached --whitespace=error`、`git write-tree`。和已套用實跑副本逐檔比對，唯一後續差異為 M12 README 的說明更新 |
+| [完整修補](complete-flow.patch) | SHA-256 `e6236d43f334c06af7a15f4b7afcc379c54194091f9754a39a37eb33ece025a5`，44 檔，+9013 / −4405 |
+| 套用後 Git tree | `96629adbd2593f6f1a83e30c2c5a7a24c68e10fb`。以獨立 index 執行 `git read-tree`、`git apply --cached --whitespace=error`、`git write-tree`。和 Python 實跑副本逐檔比對，後續差異只有 M12 README 和畫面測試的等待條件。畫面另以本版重新套用實跑 |
 | dev 相容性 | 另對 `fdf453d0aaa6e8f1ef8df690ddaa90c6aa851c3c` 獨立 index 執行 `git apply --cached --check` 退出 0。此版修改 synthetic_projections.py 的其他段落。行為實跑依上列固定基準 |
 | 隔離入口 | [test_ux5_bonus_complete_flow.py](../../../../tests/diagnostics/test_ux5_bonus_complete_flow.py) 使用 git archive 後套用、反向檢查、分程序跑測試。僅需本庫完整基準、Python 開發環境、Node 22 和已安裝的 admin 依賴 |
 
@@ -81,5 +81,18 @@ python -c 'import yaml,pytest,sys; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(py
 | `tests/diagnostics/test_ux5_bonus_refund_chain.py` | 退出 0，2 passed | v-test_ux5_bonus_refund_chain.py |
 | `qa/test_ux_v4_finance.py` | 退出 0，6 passed | v-test_ux_v4_finance.py |
 | `python scripts/validate_contracts.py` | 退出 0，315 operations、611 schemas、75 events、571 正例、582 反例。契約檔與最後套用版相同 | final-contracts |
-| `python -m pytest -q tests/diagnostics/test_ux5_bonus_complete_flow.py` | 退出 0，1 passed，含子程序 smoke，未重複加總 | runner |
+| `python -m pytest -q tests/diagnostics/test_ux5_bonus_complete_flow.py` | 退出 0，1 passed，含子程序 smoke，未重複加總 | lastsmoke |
 | `pglast.parse_sql` 讀完整 complete-flow.sql | 退出 0，20 statements。僅解析提案 | 見隔離入口 |
+| `tests/modules/bonus` | 退出 0，20 passed，含 G1–G12，314.11 秒 | v-bonus |
+| admin 下 `node_modules/.bin/tsc -b` | 退出 0 | v-ts |
+| `node --test tests/modules/commissions/*.test.mjs` | 退出 0，9 passed，0 skipped | lastdom |
+| `git diff --check a4067f57`、`python scripts/check_public_repository.py` | 差異檢查退出 0。工作樹檢查退出 1，唯一原因為預先存在的未追蹤絕對連結 apps/admin/node_modules。乾淨副本重驗退出 0，2541 檔 | public、clean |
+
+上述原件保留在同機 `/tmp/b8.rLxG/`，可透過入口另產生新結果。通過列無 skip、xfail 或 xpass。HTTP 有 Starlette TestClient 及 OpenTelemetry 既有棄用警告。修前反例見同目錄 old。曾把 QA 和 M12 在單一 pytest 程序收集，因同名 conftest 匯入失敗，後改為分開執行。初次 M12 59 過 2 敗，已改為對照正式 catalog 及驗證固定成員與漂移。初次 HTTP 19 過 1 敗，拒絕後多一筆合規稽核，現明確斷言稽核數和業務資料不變。已付追調修前退款 1 過 1 敗。首次畫面 6 過 2 敗，已修正舊型別和欄位選擇。後來合跑 7 過 2 敗，已改等 React 真正顯示結果，保留原驗收斷言。
+
+## 接回、遷移與審查
+
+1. 原卡保持 FOUNDATION、ATTRIBUTION、LEDGER 相依和 E2E-03、E2E-05。由 steward 同步 M10 裁定、M14 財會投影、合成組合、M12、worker、admin、API 生成器及衍生檔、RBAC 和 fixtures。此 PR 只包含三件交付，不直接修改任何現役模組或外部庫。
+2. SQL 在正式 migrations、M12/001_commissions.sql 和 DEV-6 commission-persistence.sql 之後提案。涵蓋跨租戶複合鍵、不可變證據、認列占用、原批回執、未知及拒付重編、部分唯一索引。需於授權 PostgreSQL 核實約束名稱、歷史資料回填、並行占用、強制 RLS、最小權限和回復。部署前應先保存資料庫快照，暫停寫入再驗證。已產生拒付重編資料後不得直接恢復舊單列唯一鍵。本機沒有執行 migration、PG repository 或災復演練。
+3. 未核定項包括具名財務確認、BIZ-COM-01 費率、生效日、品質、年三自訂規則、追溯授權與退款餘額處理。僅以假提供者驗證，未接真實薪資、PSP 或客戶。VM 未啟動伺服器，未執行實體瀏覽器、Playwright 或 Compose。
+4. 指定 Antigravity 由原生流程進行來源、帳號資格與同 SHA 獨審，首輪請列全同類發現。未代行審查。正式接回、CI、merge、合併後 operational_acceptance_sha 和 ux_v5_acceptance_report 由母卡及候選流程追蹤，本卡不填外部驗收。
