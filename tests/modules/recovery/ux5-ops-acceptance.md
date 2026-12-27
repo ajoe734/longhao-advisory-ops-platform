@@ -317,3 +317,40 @@ git merge-tree --write-tree HEAD 432dddcad0b3a369e2374fd427ff7284d66e6311
 - A 舊候選 4 敗，退出 1。程式版 4 過，退出 0。
 - B 只選 test_recovery_workers.py，純測試版 f9ebdb94 加 `-k 'investigation and leased'` 兩例清單都缺原筆，退出 1。e0e63571 加 `-k 'correction_investigation and not leased'` 兩例通過，退出 0。
 - 程式版 B 共 14 過、0 敗、0 略過，退出 0，含舊版本 412、職務隔離與異人結案。A、B 均有 Starlette TestClient 棄用警告。契約檢查 306 操作、596 schemas、75 事件，退出 0。空白檢查及試併均退出 0。
+
+## 2026-12-27　UC-21-C 步驟 2 查原與步驟 4 防誤結案
+
+本輪退修來自收件 `61628faa30d14336a5fa095464e2b510`，原候選 `6bc12abd310001f98d2b6986190f0f1a6a1d885c`（#644 合併 `5be3f5a444ff74f5df0a9fc0d9a275f8443db629`）。原審查重現異租戶、版本、本文仍查得成功，worker 二送且異人可結案。
+
+本輪基底 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480` 已含 #655（`33f6414aef08e5eddf109443161a2f0ce262981f`）。同步後檔案樹與基底一致。沿用該版 M08 的 `EventLookupResult`、`receipt_matches` 及完整遲到回執 fixture（含 S21.2）。純測試版 `e20a28d171cc8052fda7a1f5f23f72243791f95c`，程式版 `e212bbab700abe7ba32ebf5bbea0f035a2875e76`，交審版僅再更新本表，完整 SHA 見 PR 與 handoff。
+
+| 項目 | 依據與變更 | 驗證範圍與限制 |
+| --- | --- | --- |
+| C-2、E01 同 ID 不同信封 | `sources.py` 的 `_publication_lookup` 以 M08 的 `OutboxEvent.envelope()` 為準。供應商回執及本地副本均須與完整信封相符。 | A 覆蓋無信封、空物件、租戶、事件 ID／類型、聚合類型／ID／版本、序號、payload 及其摘要。錯配保持 unknown、無 provider_ref、零發布。保留正例、403、同鍵單查。 |
+| C-2、E02 查詢間來源變更 | `Original.envelope_digest` 保留原信封摘要。`_publication_lookup` 在 adapter I/O 前後重讀同租戶原件，以 `_integration_rows` 比較原投影，包含重試版本與信封摘要。 | B 在正式 API 讀取目標後、查原前修改 M08 合成資料。舊版租戶變更 404、重試版次變更仍查 provider、聚合版本及本文變更回 200。新版應先回 412 RECOVERY_SOURCE_CHANGED，零查詢、零發布。 |
+| C-4 異人結案 | `test_recovery_workers.py` 使用正式 OutboxPublisher、合成 LocalEventBus、查原及交接 API。 | D 正例完整遲到回執全程只發布一次，異人結案 effects=1。四種錯配須只發布一次，轉 dead_letter，異人結案 409。E 驗 S21.2 合成畫面。 |
+| 3b、G17 | M08 dead_letter 與 M01 manual_recovery 補寫回執仍待模組命令。G17 持久還原不重複出款待 UX5-LEDGER。 | C-3、C-4 仍為部分。未修改他模組、API、事件、畫面或 migration。 |
+| operational_acceptance_sha | 未登錄 | 尚缺同合併 SHA 的 PG16 零略過與 Windows Edge 1440×900 七組截圖收據。 |
+| ux_v5_acceptance_report | 未登錄 | 尚缺上述實機證據、演練正式 migration、政策核定及跨模組缺項。合成端點無外部驗收效力。 |
+
+Python 3.12.3、Node 22.23.5。從倉庫根目錄執行，A 使用獨立匯出副本，B 在純測試版執行，C 至 E 在程式版執行。
+
+```bash
+export PYTHONPATH=.:apps/api/src:workers
+old=$(mktemp -d)
+git archive 6bc12abd | tar -x -C "$old"
+cp tests/modules/recovery/test_unknown_originals.py "$old/tests/modules/recovery/"
+(cd "$old" && python3 -m pytest -q tests/modules/recovery/test_unknown_originals.py -k accepted_without_matching --tb=short)
+python3 -m pytest -q tests/modules/recovery/test_unknown_originals.py -k source_changed_before --tb=short
+python3 -m pytest -q tests/modules/recovery/test_unknown_originals.py --tb=short
+python3 -m pytest -q tests/modules/recovery/test_recovery_workers.py --tb=short
+npm --prefix apps/admin run build
+node --test --test-name-pattern='distinguishes publication' tests/modules/recovery/ux5-governance-queues.test.mjs
+python3 scripts/validate_contracts.py
+git diff --check b922c77e HEAD
+```
+
+- A 退出 1，11 敗，8 未選。全部實得 succeeded，預期 unknown。B 退出 1，4 敗，15 未選。
+- C 19 過、D 21 過，均退出 0，零失敗、零略過，含 A、B 全部反例及 worker 全程驗證。Starlette TestClient 有棄用警告。
+- E 建置退出 0（有大於 500 kB 的產物警告），JSDOM 指定案例 1 過、0 略過，退出 0。未啟動伺服器。
+- 契約檢查退出 0，321 操作、634 schemas、76 事件。空白檢查退出 0。此基底 ci.yml 無 quick-checks，依 candidate-lifecycle 以本地驗證交審，完整 CI 另計。
