@@ -503,41 +503,41 @@ test("lineage: pre-pause research on a copy must be repeated before reopening", 
 });
 
 for (const stop of ["none", "pause", "request_changes"]) {
-test(`lineage: a scheduled baseline sets the earliest approval time for a correction in Taipei (${stop})`, async t => {
-  const ui = await mount(t, { prepare: affected + riskier });
-  await decide(ui, "model-a", "送出上架審查", {}, 2);
-  await ui.as("research");
-  await decide(ui, "model-a", "研究核對完成", {}, 2);
-  await ui.as("compliance");
-  const start = "2099-01-02T09:11";
-  await decide(ui, "model-a", "核定此版本", { ...plan, effective_at: start }, 2);
-  assert.match(text(ui.row("model-a", 2)), /尚未生效/);
-  if (stop !== "none") {
-    await ui.as("supervisor");
-    if (stop === "pause") await decide(ui, "model-a", "評估暫停影響", stopAdvice, 2);
-    else await decide(ui, "model-a", "退回修正", { note: "風險揭露修字" }, 2);
-    assert.deepEqual(await ui.server.run("result = public()"), []);
-  }
-  await reviewCopy(ui, 3, 2);
-  await ui.choose("model-a", "核定此版本", 2);
-  const earliest = new Date("2099-01-02T01:11:00Z").toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
-  assert.ok(text(ui.review()).includes("最早為 " + earliest));
-  const before = ui.server.posts("/reviews").length;
-  for (const effective_at of ["", "2099-01-02T09:10"]) {
-    await ui.set(ui.review, { effective_at });
-    await ui.click("確認核定此版本", ui.review);
-    assert.match(text(ui.state("invalid")), /不得早於前一版的生效時間/);
-    assert.equal(ui.server.posts("/reviews").length, before);
-  }
-  const later = stop === "request_changes";
-  await ui.set(ui.review, { effective_at: later ? "2099-01-02T09:12" : start });
-  await confirmed(ui, "確認核定此版本");
-  assert.equal(body(ui.server.posts("/reviews").at(-1)).effective_at,
-    later ? "2099-01-02T01:12:00.000Z" : "2099-01-02T01:11:00.000Z");
-  if (stop === "none") assert.match(text(ui.row("model-a", 1)), /已核准上架/);
-  else assert.deepEqual(await ui.server.run("result = public()"), []);
-  assert.equal((await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")')).length, 1);
-});
+  test(`lineage: a scheduled baseline sets the earliest approval time for a correction in Taipei (${stop})`, async t => {
+    const ui = await mount(t, { prepare: affected + riskier });
+    await decide(ui, "model-a", "送出上架審查", {}, 2);
+    await ui.as("research");
+    await decide(ui, "model-a", "研究核對完成", {}, 2);
+    await ui.as("compliance");
+    const start = "2099-01-02T09:11";
+    await decide(ui, "model-a", "核定此版本", { ...plan, effective_at: start }, 2);
+    assert.match(text(ui.row("model-a", 2)), /尚未生效/);
+    if (stop !== "none") {
+      await ui.as("supervisor");
+      if (stop === "pause") await decide(ui, "model-a", "評估暫停影響", stopAdvice, 2);
+      else await decide(ui, "model-a", "退回修正", { note: "風險揭露修字" }, 2);
+      assert.deepEqual(await ui.server.run("result = public()"), []);
+    }
+    await reviewCopy(ui, 3, 2);
+    await ui.choose("model-a", "核定此版本", 2);
+    const earliest = new Date("2099-01-02T01:11:00Z").toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+    assert.ok(text(ui.review()).includes("最早為 " + earliest));
+    const before = ui.server.posts("/reviews").length;
+    for (const effective_at of ["", "2099-01-02T09:10"]) {
+      await ui.set(ui.review, { effective_at });
+      await ui.click("確認核定此版本", ui.review);
+      assert.match(text(ui.state("invalid")), /不得早於前一版的生效時間/);
+      assert.equal(ui.server.posts("/reviews").length, before);
+    }
+    const later = stop === "request_changes";
+    await ui.set(ui.review, { effective_at: later ? "2099-01-02T09:12" : start });
+    await confirmed(ui, "確認核定此版本");
+    assert.equal(body(ui.server.posts("/reviews").at(-1)).effective_at,
+      later ? "2099-01-02T01:12:00.000Z" : "2099-01-02T01:11:00.000Z");
+    if (stop === "none") assert.match(text(ui.row("model-a", 1)), /已核准上架/);
+    else assert.deepEqual(await ui.server.run("result = public()"), []);
+    assert.equal((await ui.server.run('result = payloads("portfolio.catalog_reassessment_required")')).length, 1);
+  });
 }
 
 test("lineage: zero active services can release the pause without restarting ended contracts", async t => {

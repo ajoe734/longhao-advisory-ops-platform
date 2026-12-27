@@ -49,7 +49,6 @@ from .listing import (
     compare,
     customer_record,
     deciding_revision,
-    is_scheduled,
     latest_approval,
     listing_decision,
     paused_holder,
@@ -286,7 +285,8 @@ class PortfolioCatalogService:
                     raise ConflictError("a newer Pantheon revision already reached approval", code="catalog_source_version_stale")
                 details = approval_details(
                     decision, change[0], impact, now, current_version=record.version,
-                    scheduled_start=current.effective_at() if current and is_scheduled(current, now) else None,
+                    # Pausing or returning an approval stops sales now but preserves its start time.
+                    scheduled_start=current.effective_at() if current else None,
                 )
                 if current is not None and current.state == "paused":
                     reopened = reopening_scope(decision, current, record, impact)
