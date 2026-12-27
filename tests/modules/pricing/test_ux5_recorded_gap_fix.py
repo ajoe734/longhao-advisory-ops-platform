@@ -174,7 +174,8 @@ def test_an_accepted_quote_keeps_the_answer_and_shows_the_plan_is_blocked(host, 
             else:
                 assert (reply.status_code, reply.json()["code"], reply.json()["detail"]) == (status, code, detail)
         sale.originals.service_plan, sale.originals.availability = plan_for(host.world.tenant_id), {}
-        assert ok(acceptance()) == {**plain, "accepted": True}
+        assert ok(acceptance()) == {**plain, "accepted": True, "application_conditions": ["application"],
+                                    "contract_impact": "no_application"}
         assert sale.stored() == stored and sale.read()["receipts"] == ["accepted"]
 
 
@@ -290,7 +291,7 @@ def test_an_expired_quote_is_still_refused_as_expired(sale):
     sale.originals.now = END
     with refuses(sale, 409, "QUOTE_PREVIEW_UNAVAILABLE", "") as answer:
         answer(sale.preview())
-    with sale.refuses(409, "QUOTE_DECISION_INVALID") as answer:
+    with sale.refuses(409, "QUOTE_DECISION_INVALID", clarification=True) as answer:
         answer(sale.receipt("accepted"))
     assert not sale.accepted()
 
@@ -350,6 +351,8 @@ class StandInConnection:
     def execute(self, query, values=()):
         text, row, count = " ".join(query.split()), None, 1
         rows = self.rows
+        if text.startswith("SELECT DISTINCT r->>"):
+            return []  # These synthetic histories contain no refusals.
         if text.startswith("SELECT NOT"):
             row = (True,)
         elif text.startswith("SELECT h.state::text"):
@@ -390,7 +393,7 @@ class StandInConnection:
         elif text.startswith("INSERT INTO core.audit_event"):
             rows["audit"].append((values[3], str(values[2])))
         elif text.startswith("INSERT INTO core.outbox"):
-            rows["outbox"].append(json.loads(values[8]))
+            rows["outbox"].append(json.loads(values[9]))
         else:
             assert text.startswith(("SET ", "SELECT set_config")), text
         return SimpleNamespace(rowcount=count, fetchone=lambda: row)
