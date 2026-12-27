@@ -1,0 +1,1899 @@
+diff --git a/apps/api/src/longhao_platform/app.py b/apps/api/src/longhao_platform/app.py
+index 68c7e7bd7d2ec8d52aaf87bdc5b01bf1aec47c85..a55c88699b17010b8debc593b1af388b2171918f 100644
+--- a/apps/api/src/longhao_platform/app.py
++++ b/apps/api/src/longhao_platform/app.py
+@@ -214,9 +214,10 @@ class PlatformRuntime:
+                 statuses.append(ModuleStatus(module_id, slug, title, "broken", "MODULE_REGISTRATION_FAILED"))
+         self.module_statuses = statuses
+         if self.config.synthetic_providers:
+-            from longhao_platform.synthetic_projections import bind_catalog_matching
++            from longhao_platform.synthetic_projections import bind_catalog_matching, bind_refund_eligibility
+ 
+             bind_catalog_matching(self)
++            bind_refund_eligibility(self)
+         for status in statuses:
+             source = DEFAULT_SOURCES.get(status.module_id)
+             if (status.status == "loaded" and source is not None
+diff --git a/apps/api/src/longhao_platform/synthetic_projections.py b/apps/api/src/longhao_platform/synthetic_projections.py
+index da5d1b47cbab0cc27c434f819b220dd5c058e947..f767dcf8b9ee84d691823446930e991ec11e50a1 100644
+--- a/apps/api/src/longhao_platform/synthetic_projections.py
++++ b/apps/api/src/longhao_platform/synthetic_projections.py
+@@ -394,7 +394,7 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
+             or (refund.allocation_snapshot_id is not None and refund.allocation_snapshot_id != payload["allocation_snapshot_id"])):
+         return
+     from modules.commissions.ports import ConfirmedRefundBasis
+-    from modules.finance_control.traceability import refunded_on_payment
++    from modules.finance_control.traceability import refunded_on_payment, retained_invoice_payment
+ 
+     commission_basis = world.service("M12", "revenue")
+     if commission_basis is not None:
+@@ -414,15 +414,22 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
+     def fully_returned(state):
+         payment = state.payments.get((world.tenant_id, refund.original_payment_id))
+         if payment is not None and refunded_on_payment(state, payment) >= payment.amount:
+-            return payment
++            return payment, retained_invoice_payment(state, refund)
+         return None
+ 
+-    payment = _read(world, "M14", fully_returned)
+-    if (payment is not None and payment.application_id
+-            and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id):
+-        payments.set_condition(world.tenant_id, payment.application_id, None)
+-    if payment is not None:
+-        payments.clear_periods(world.tenant_id, payment.id)
++    returned = _read(world, "M14", fully_returned)
++    if returned is None:
++        return
++    payment, retained = returned
++    if payment.application_id and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id:
++        replacement = None
++        subscriptions = world.service("M02", "subscriptions")
++        if (retained is not None and retained.id in payments.received_refs(world.tenant_id, payment.application_id)
++                and (subscriptions is None or subscriptions.matches_payment(
++                    world.tenant_id, payment.application_id, retained.id))):
++            replacement = retained.id
++        payments.set_condition(world.tenant_id, payment.application_id, replacement)
++    payments.clear_periods(world.tenant_id, payment.id)
+ 
+ 
+ # ------------------------------------------------- research -> publication
+@@ -920,6 +927,30 @@ class _CatalogMatchingInputs:
+         return replace(inputs, listings=tuple(updated(item) for item in inputs.listings))
+ 
+ 
++def bind_refund_eligibility(runtime):
++    """Connect synthetic services after discovery without depending on registration order."""
++    from longhao_platform.synthetic_world import existing_world
++    from modules.aml_cft.domain import ActorContext as ReviewActor
++
++    world = existing_world(runtime)
++    if world is None:
++        return
++    finance = world.service("M14", "service")
++    review = world.service("M04", "service")
++    if finance is None or review is None:
++        return
++
++    def eligibility(context, original_payment_id, *, expected_clearance_version=None, expected_clearance_id=None):
++        actor = ReviewActor(tenant_id=context.tenant_id, actor_id=context.actor_id,
++                            roles=context.roles, principal_type=context.principal_type)
++        return review.refund_payment_eligibility(
++            actor, original_payment_id,
++            expected_clearance_version=expected_clearance_version, expected_clearance_id=expected_clearance_id,
++        )
++
++    finance.refund_eligibility = eligibility
++
++
+ def bind_catalog_matching(runtime):
+     """Bind after discovery, independent of M03/M05 registration order."""
+     from longhao_platform.synthetic_world import existing_world
+diff --git a/apps/api/src/modules/aml_cft/postgres_repository.py b/apps/api/src/modules/aml_cft/postgres_repository.py
+index e814cd758294e1756ad726b574ecae0b7a97a6e1..a21ab175aa0e839237ae149490b6778fe6ecadf9 100644
+--- a/apps/api/src/modules/aml_cft/postgres_repository.py
++++ b/apps/api/src/modules/aml_cft/postgres_repository.py
+@@ -228,6 +228,17 @@ class _Unit:
+             self.load_command(state)
+         return state
+ 
++    def has_review_origins(self) -> bool:
++        """Allow a staged schema rollout without treating unknown links as approvals."""
++        row = self.db.execute("""
++            SELECT relforcerowsecurity AND row_security_active(oid) AS isolated
++              FROM pg_class WHERE oid=to_regclass('aml.case_review_origin')
++        """).fetchone()
++        if row is None:
++            return False
++        _require(row["isolated"])
++        return True
++
+     def load_payment_eligibility(self, state):
+         """Pure read-only load of payment referral links and business clearances.
+ 
+@@ -267,6 +278,16 @@ class _Unit:
+             case.payment_refs[payment_id] = row["policy_version"]
+             state.case_id_by_payment[(self.tenant, payment_id)] = case_id
+             application_ids.add(row["application_id"])
++        state.payment_origins = {}
++        if application_ids and self.has_review_origins():
++            for case in state.cases.values():
++                for row in self.rows("""
++                    SELECT p.case_id, p.parent_case_id
++                    FROM aml.case_review_origin p
++                    JOIN aml.case_file c ON (c.tenant_id, c.id) = (p.tenant_id, p.case_id)
++                    WHERE p.tenant_id=%s AND c.application_id=%s AND c.customer_id=%s
++                """, case.application_id, case.customer_id):
++                    state.payment_origins[self.tenant, row["case_id"]] = row["parent_case_id"]
+         for app_id in sorted(application_ids):
+             for row in self.rows("""SELECT * FROM aml.business_clearance WHERE tenant_id=%s AND application_id=%s
+                                     ORDER BY version,created_at,id""", app_id):
+@@ -755,6 +776,13 @@ class _Unit:
+                 self.insert("aml.case_file", tenant_id=case.tenant_id, id=case.id, customer_id=case.customer_id,
+                             application_id=case.application_id, screening_id=case.screening_ids[0] if case.screening_ids else None,
+                             created_at=case.created_at, updated_at=case.updated_at, **data)
++                if self.has_review_origins():
++                    parents = [action.related_case_id for (tenant, _), action in state.case_actions.items()
++                               if tenant == action.tenant_id == self.tenant and action.case_id == case.id
++                               and action.action_code == "open_related_review"]
++                    _require(not parents or (len(parents) == 1 and parents[0]))
++                    self.insert("aml.case_review_origin", case_id=case.id,
++                                parent_case_id=parents[0] if parents else None)
+             actor = state.audit_events[-1].actor_id
+             for sid in case.screening_ids:
+                 if not old or sid not in old.screening_ids:
+diff --git a/apps/api/src/modules/aml_cft/repository.py b/apps/api/src/modules/aml_cft/repository.py
+index b6d4daa8c70649691dd4ae98370fd149fa921756..b8a74a7cb31bed8abd347cc5e59972cf837a250f 100644
+--- a/apps/api/src/modules/aml_cft/repository.py
++++ b/apps/api/src/modules/aml_cft/repository.py
+@@ -31,6 +31,8 @@ class StoreState:
+     cases: dict[tuple[str, str], AmlCaseFile] = field(default_factory=dict)
+     case_id_by_payment: dict[tuple[str, str], str] = field(default_factory=dict)
+     case_actions: dict[tuple[str, str], AmlCaseAction] = field(default_factory=dict)
++    # Set only for the restricted-free payment projection. A missing row is not a root.
++    payment_origins: dict[tuple[str, str], str | None] | None = None
+     filings: dict[tuple[str, str], list[FilingRevision]] = field(default_factory=dict)
+     filing_receipts: dict[tuple[str, str, str], str] = field(default_factory=dict)
+     # Latest (revision, state) per case where the full history is not loaded.
+diff --git a/apps/api/src/modules/aml_cft/reviews.py b/apps/api/src/modules/aml_cft/reviews.py
+index 2c8dec433d27c8ad86d4830f1ad884a3a79ad2aa..96f91e1de944cde0c3c5f7df74349a51f6b82d3f 100644
+--- a/apps/api/src/modules/aml_cft/reviews.py
++++ b/apps/api/src/modules/aml_cft/reviews.py
+@@ -4,7 +4,7 @@ from __future__ import annotations
+ from datetime import datetime
+ from typing import Any
+ 
+-from .domain import SYSTEM_ACTOR_ID, AmlCaseAction, AmlCaseFile, ConflictError, new_id, wire_time
++from .domain import SYSTEM_ACTOR_ID, AmlCaseAction, AmlCaseFile, BusinessClearance, ConflictError, new_id, wire_time
+ from .repository import StoreState
+ 
+ 
+@@ -26,6 +26,51 @@ def standing_decision_case(state: StoreState, tenant_id: str, application_id: st
+     return next((row.case_id for row in rows if row.case_id and row.decision in {"approved", "denied"}), None)
+ 
+ 
++def payment_decision(state: StoreState, original: AmlCaseFile) -> BusinessClearance | None:
++    """Only the referred case or an explicit review of it can release its payment restriction."""
++    tenant = original.tenant_id
++    origins = state.payment_origins
++    if origins is None:
++        # The memory store has the complete cases and actions. SQL projects just
++        # the case identifiers of this customer and application, without decryption.
++        origins = {(owner, key): None for (owner, key), case in state.cases.items()
++                   if owner == case.tenant_id == tenant and key == case.id
++                   and case.application_id == original.application_id and case.customer_id == original.customer_id}
++        for (owner, _), action in state.case_actions.items():
++            key = owner, action.case_id
++            if key in origins and action.action_code == "open_related_review":
++                if action.tenant_id != owner or origins[key] is not None or not action.related_case_id:
++                    return None
++                origins[key] = action.related_case_id
++
++    for ref in reversed(state.clearance_by_application.get((tenant, original.application_id), [])):
++        row = state.clearances.get((tenant, ref))
++        if (row is None or row.id != ref or row.tenant_id != tenant
++                or row.application_id != original.application_id or row.customer_id != original.customer_id):
++            return None
++        case_id = row.case_id
++        seen = set()
++        covers_payment = False
++        while case_id is not None:
++            if case_id in seen:
++                return None
++            if case_id == original.id:
++                # Check the rest of the known ancestry as well. A cycle may
++                # pass through the original payment case itself.
++                covers_payment = True
++            if (tenant, case_id) not in origins:
++                # An explicit review can refer directly to a legacy payment
++                # case. Unknown links before that case still block release.
++                if covers_payment:
++                    break
++                return None
++            seen.add(case_id)
++            case_id = origins[tenant, case_id]
++        if covers_payment:
++            return row
++    return None
++
++
+ def review_is_due(state: StoreState, case: AmlCaseFile, now: datetime) -> bool:
+     """The recorded date has passed on the case whose decision stands, and no review is open.
+ 
+diff --git a/apps/api/src/modules/aml_cft/service.py b/apps/api/src/modules/aml_cft/service.py
+index 17d4fcda94b7cd60e736f9484540f5f21b1754ed..36678e6fe6944ae083ac38af35943393dc595b89 100644
+--- a/apps/api/src/modules/aml_cft/service.py
++++ b/apps/api/src/modules/aml_cft/service.py
+@@ -983,6 +983,7 @@ class AmlCftService:
+             if case is None or case.application_id != payment_application_id or case.customer_id != payment_customer_id:
+                 return indeterminate()
+             clearance = self._latest_clearance(state, tenant_id, case.application_id)
++            payment_review = reviews.payment_decision(state, case) if clearance and clearance.decision == "approved" else None
+             checked_at = self._clock()
+             if clearance is None:
+                 version_changed = expected_clearance_version is not None or expected_clearance_id is not None
+@@ -999,8 +1000,20 @@ class AmlCftService:
+             effective = clearance.decision
+             if effective == "approved" and clearance.valid_until <= checked_at:
+                 effective = "expired"
+-            if effective == "approved" and case.state not in _CASE_RESOLVED:
+-                effective = "pending"
++            # A global stop still wins. A positive application status is insufficient
++            # unless the latest decision covering this particular payment is valid too.
++            expires_at = clearance.valid_until
++            if effective == "approved":
++                if case.state not in _CASE_RESOLVED or payment_review is None:
++                    effective = "pending"
++                elif payment_review.decision != "approved":
++                    effective = payment_review.decision
++                elif payment_review.decided_by == _SYSTEM_ACTOR_ID or payment_review.decided_at > checked_at:
++                    effective = "pending"
++                else:
++                    expires_at = min(expires_at, payment_review.valid_until)
++                    if expires_at <= checked_at:
++                        effective = "expired"
+             if effective not in {"pending", "approved", "denied", "expired"}:
+                 return indeterminate(checked_at)
+             version_changed = (
+@@ -1022,7 +1035,7 @@ class AmlCftService:
+                 clearance_id=clearance.id,
+                 clearance_version=clearance.version,
+                 decided_at=clearance.decided_at,
+-                expires_at=clearance.valid_until,
++                expires_at=expires_at,
+                 checked_at=checked_at,
+                 version_changed=version_changed,
+                 policy_status="TBD",
+diff --git a/apps/api/src/modules/finance_control/domain.py b/apps/api/src/modules/finance_control/domain.py
+index db8afe3e43052d2387d02270b667b4e817df7136..cc0a4f0b790b592ca87aaeb3217b85a998bb38e0 100644
+--- a/apps/api/src/modules/finance_control/domain.py
++++ b/apps/api/src/modules/finance_control/domain.py
+@@ -574,6 +574,9 @@ class Refund:
+     allocation_snapshot_id: str | None = None
+     approval_evidence_asset_ids: list[str] = field(default_factory=list)
+     provider_receipt_asset_id: str | None = None
++    # Internal optimistic fence. Legacy approvals must be rechecked, never assumed exempt.
++    approval_eligibility_version: int | None = None
++    approval_history: list[dict[str, Any]] = field(default_factory=list)
+ 
+     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
+         return {
+diff --git a/apps/api/src/modules/finance_control/ports.py b/apps/api/src/modules/finance_control/ports.py
+index 2aea737fb1b1a64f01149acfe0c343300ef34e36..b05d9339438d3f4238adcb268a0a533d9c348e5d 100644
+--- a/apps/api/src/modules/finance_control/ports.py
++++ b/apps/api/src/modules/finance_control/ports.py
+@@ -5,7 +5,43 @@ from datetime import datetime
+ from decimal import Decimal
+ from typing import Protocol
+ 
+-from .domain import DependencyUnavailableError
++from .domain import ActorContext, DependencyUnavailableError
++
++
++class RefundEligibilityResult(Protocol):
++    @property
++    def status(self) -> str: ...
++
++    @property
++    def tenant_id(self) -> str: ...
++
++    @property
++    def original_payment_id(self) -> str: ...
++
++    @property
++    def linkage(self) -> str: ...
++
++    @property
++    def eligible(self) -> bool: ...
++
++    @property
++    def clearance_version(self) -> int | None: ...
++
++    @property
++    def clearance_id(self) -> str | None: ...
++
++    @property
++    def expires_at(self) -> datetime | None: ...
++
++    @property
++    def version_changed(self) -> bool: ...
++
++
++class RefundEligibilityPort(Protocol):
++    def __call__(self, context: ActorContext, original_payment_id: str, *,
++                 expected_clearance_version: int | None = None,
++                 expected_clearance_id: str | None = None) -> RefundEligibilityResult: ...
++
+ 
+ 
+ @dataclass(frozen=True)
+@@ -22,6 +58,10 @@ class RefundProviderPort(Protocol):
+ 
+     def query(self, idempotency_key: str) -> RefundProviderResult | None: ...
+ 
++    def confirms_no_submission(self, idempotency_key: str) -> bool:
++        """Require a definitive answer for this exact key. A missing result alone is insufficient."""
++        ...
++
+ 
+ class FakeRefundProvider:
+     """Deterministic refund provider stand-in; outcomes are injected by tests.
+@@ -38,6 +78,10 @@ class FakeRefundProvider:
+         self._submitted: set[str] = set()
+         self.submit_calls: list[str] = []
+ 
++    def confirms_no_submission(self, idempotency_key: str) -> bool:
++        # The synthetic provider owns its complete, process-local submission history.
++        return idempotency_key not in self._submitted
++
+     def register(self, idempotency_key: str, outcome: RefundProviderResult | str) -> None:
+         self._outcomes[idempotency_key] = outcome
+ 
+diff --git a/apps/api/src/modules/finance_control/service.py b/apps/api/src/modules/finance_control/service.py
+index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..49049f0c8cd6b470ecde85b32666f4ac15261855 100644
+--- a/apps/api/src/modules/finance_control/service.py
++++ b/apps/api/src/modules/finance_control/service.py
+@@ -6,6 +6,7 @@ from dataclasses import dataclass
+ from datetime import date, datetime, timedelta
+ from decimal import Decimal
+ import json
++from threading import Lock
+ from typing import Any, Callable
+ import re
+ 
+@@ -64,7 +65,7 @@ from .domain import (
+     wire_date,
+     wire_time,
+ )
+-from .ports import EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
++from .ports import RefundEligibilityPort, EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
+ from .repository import ContractSnapshot, InMemoryRepository, StoreState
+ from .traceability import (
+     journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
+@@ -117,6 +118,12 @@ class _Outcome:
+     error: DomainError | None = None
+ 
+ 
++# Coordinate in-process calls, including separate instances over the same repository.
++# A configured host also needs cross-process serialization and provider idempotency.
++_ACTIVE_REFUND_LOCK = Lock()
++_ACTIVE_REFUNDS: set[tuple[str, str]] = set()
++
++
+ class FinanceControlService:
+     """M14 command/query application service for billing, reconciliation,
+     revenue recognition, refunds, accounting export and control evidence.
+@@ -136,15 +143,17 @@ class FinanceControlService:
+         evidence: EvidenceAssetPort,
+         tax_mappings: TaxMappingPort,
+         *,
++        refund_eligibility: RefundEligibilityPort | None = None,
+         clock: Callable[[], datetime] = utc_now,
+         environment: str = "test",
+     ) -> None:
+         if environment == "production" and any(
+             getattr(adapter, "is_fake", False)
+-            for adapter in (repository, refund_provider, settlement_statements, evidence, tax_mappings)
++            for adapter in (repository, refund_provider, settlement_statements, evidence, tax_mappings, refund_eligibility)
+         ):
+             raise RuntimeError("fake M14 adapters are forbidden in production")
+         self.repository = repository
++        self.refund_eligibility = refund_eligibility
+         self.refund_provider = refund_provider
+         self.settlement_statements = settlement_statements
+         self.evidence = evidence
+@@ -1137,6 +1146,26 @@ class FinanceControlService:
+             self._audit_failure(context, "get_refund_intent", correlation_id, exc.code)
+             raise
+ 
++    @staticmethod
++    def _refundable_payment(state: StoreState, tenant_id: str, payment_id: str) -> Payment:
++        payment = state.payments.get((tenant_id, payment_id))
++        if payment is None:
++            raise NotFoundError("original payment was not found")
++        if payment.status not in {"paid", "refund_pending"}:
++            raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
++        return payment
++
++    @staticmethod
++    def _check_refund_hold(state: StoreState, payment: Payment, amount: Decimal, *, exclude: str | None = None) -> None:
++        # A partial payout can still be in flight even if the unreserved balance
++        # would cover another request. A replay is handled by its original receipt.
++        if any(
++            tenant == payment.tenant_id and ref != exclude and row.original_payment_id == payment.id
++            and row.status in {"submitted", "reconciliation_required"} and row.requested_amount == amount
++            for (tenant, ref), row in state.refunds.items()
++        ):
++            raise ConflictError("an equal refund is awaiting confirmation", code="refund_confirmation_pending")
++
+     def _refund_request(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str,
+                         correlation_id: str | None, preview: bool, intent_key: str | None = None,
+                         intent_digest: str | None = None, wire_body: bytes | None = None) -> ServiceResponse:
+@@ -1171,11 +1200,7 @@ class FinanceControlService:
+         now = self._clock()
+ 
+         def mutate(state: StoreState) -> _Outcome:
+-            payment = state.payments.get((context.tenant_id, original_payment_id))
+-            if payment is None:
+-                raise NotFoundError("original payment was not found")
+-            if payment.status not in {"paid", "refund_pending"}:
+-                raise ConflictError("payment is not eligible for refund", code="payment_not_refundable")
++            payment = self._refundable_payment(state, context.tenant_id, original_payment_id)
+             if payment.customer_id != customer_id:
+                 raise ValidationError("customer_id does not match the original payment", field_name="customer_id")
+             if currency != payment.currency:
+@@ -1194,6 +1219,7 @@ class FinanceControlService:
+             )
+             if already_requested + requested_amount > payment.amount:
+                 raise ConflictError("requested_amount exceeds the original payment amount", code="refund_amount_exceeds_payment")
++            self._check_refund_hold(state, payment, requested_amount)
+             if invoice.contract_id != contract_id or invoice.customer_id != customer_id:
+                 raise ValidationError("contract or customer does not match the original invoice",
+                                       code="refund_contract_mismatch", field_name="contract_id")
+@@ -1384,6 +1410,66 @@ class FinanceControlService:
+ 
+         return self.repository.atomic(query)
+ 
++    def _refund_clearance(
++        self, context: ActorContext, payment_id: str, *, approval: Refund | None = None,
++    ) -> tuple[int, str | None]:
++        # Read outside the M14 lock. The original-payment adapter itself reads M14.
++        unavailable = DependencyUnavailableError("refund verification unavailable")
++        blocked = ConflictError("refund requires a new review", code="refund_review_required")
++        expected_version = expected_id = None
++        if approval is not None:
++            version = approval.approval_eligibility_version
++            last = approval.approval_history[-1] if approval.approval_history else None
++            if (type(version) is not int or version < 0 or not isinstance(last, dict)
++                    or type(last.get("eligibility_version")) is not int
++                    or last["eligibility_version"] != version or "clearance_id" not in last):
++                raise blocked
++            # Zero is only M14's local marker for a verified unlinked payment.
++            # M04 accepts a positive version and ID, or neither for an unlinked payment.
++            expected_id = last["clearance_id"]
++            if version:
++                if not isinstance(expected_id, str) or not expected_id:
++                    raise blocked
++                expected_version = version
++            elif expected_id is not None:
++                raise blocked
++        if self.refund_eligibility is None:
++            raise unavailable
++        try:
++            result = self.refund_eligibility(
++                context, payment_id, expected_clearance_version=expected_version, expected_clearance_id=expected_id,
++            )
++            if result.tenant_id != context.tenant_id or result.original_payment_id != payment_id:
++                raise unavailable
++            status, linkage = result.status, result.linkage
++            eligible, changed = result.eligible, result.version_changed
++            version, identifier, expires_at = result.clearance_version, result.clearance_id, result.expires_at
++            if identifier is not None and require_uuid(identifier, "clearance_id") != identifier:
++                raise unavailable
++        except Exception:
++            raise unavailable from None
++        if status in ("pending", "denied", "expired", "version_changed") or changed is True:
++            raise blocked
++        if eligible is not True or changed is not False:
++            raise unavailable
++        if (linkage, status) == ("unlinked", "not_linked"):
++            if version is not None or identifier is not None or expires_at is not None:
++                raise unavailable
++            version = 0
++        elif (linkage, status) == ("linked", "approved"):
++            if (type(version) is not int or version <= 0 or identifier is None
++                    or not isinstance(expires_at, datetime) or expires_at.utcoffset() is None):
++                raise unavailable
++            # Check again on receipt. The provider call may have spanned the expiry boundary.
++            if expires_at <= self._clock():
++                raise blocked
++        else:
++            raise unavailable
++        # A newly linked, already approved payment still requires another checker review.
++        if approval is not None and (version, identifier) != (approval.approval_eligibility_version, expected_id):
++            raise blocked
++        return version, identifier
++
+     def approve_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
+         refund_id = require_uuid(refund_id, "refund_id")
+         self._authorize(context, {FINANCE_CHECKER})
+@@ -1396,6 +1482,26 @@ class FinanceControlService:
+         correlation_id = self._correlation(correlation_id)
+         now = self._clock()
+ 
++        def pending_payment(state: StoreState) -> str | None:
++            if (context.tenant_id, context.actor_id, "approve_refund", idempotency_key) in state.idempotency:
++                return None
++            row = state.refunds.get((context.tenant_id, refund_id))
++            if (row is None or row.version != expected_version or row.status != "approval_pending"
++                    or row.prepared_by == context.actor_id):
++                return None
++            return row.original_payment_id
++
++        payment_id = None
++        approval_version = clearance_id = None
++        failure = None
++        if body["decision"] == "approve":
++            payment_id = self.repository.read(pending_payment)
++            if payment_id is not None:
++                try:
++                    approval_version, clearance_id = self._refund_clearance(context, payment_id)
++                except DomainError as exc:
++                    failure = exc
++
+         def mutate(state: StoreState) -> _Outcome:
+             refund = self._stored_refund(state, context.tenant_id, refund_id)
+             self._cas(refund.version, expected_version)
+@@ -1403,6 +1509,14 @@ class FinanceControlService:
+                 raise ForbiddenError("the approver must differ from the preparer", code="maker_checker_violation")
+             if refund.status != "approval_pending":
+                 raise ConflictError("refund is not awaiting approval", code="refund_not_pending")
++            if body["decision"] == "approve":
++                payment = self._refundable_payment(state, context.tenant_id, refund.original_payment_id)
++                self._check_refund_hold(state, payment, refund.requested_amount, exclude=refund.id)
++                if failure is not None:
++                    raise failure
++                if approval_version is None or payment_id != refund.original_payment_id:
++                    raise ConflictError("refund changed", code="refund_review_required")
++                refund.approval_eligibility_version = approval_version
+             refund.version += 1
+             refund.updated_at = now
+             if body["decision"] == "approve":
+@@ -1410,6 +1524,12 @@ class FinanceControlService:
+                 refund.approved_by = context.actor_id
+                 refund.approved_amount = refund.requested_amount
+                 refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
++                refund.approval_history.append({
++                    "refund_version": refund.version, "eligibility_version": approval_version,
++                    "clearance_id": clearance_id,
++                    "checker_id": context.actor_id, "approved_at": wire_time(now),
++                    "evidence_asset_ids": list(refund.approval_evidence_asset_ids),
++                })
+             else:
+                 refund.status = "rejected"
+             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 200, "refund", refund.id, refund.version, classification="customer_confidential")
+@@ -1419,6 +1539,25 @@ class FinanceControlService:
+     def execute_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
+         refund_id = require_uuid(refund_id, "refund_id")
+         self._authorize(context, {REFUND_SERVICE}, require_service=True)
++        flight = context.tenant_id, refund_id
++        with _ACTIVE_REFUND_LOCK:
++            busy = flight in _ACTIVE_REFUNDS
++            if not busy:
++                _ACTIVE_REFUNDS.add(flight)
++        if busy:
++            self._audit_failure(context, "execute_refund", correlation_id, "refund_confirmation_pending")
++            raise ConflictError("refund is awaiting confirmation", code="refund_confirmation_pending")
++        try:
++            return self._execute_refund_once(context, refund_id, body, expected_version=expected_version,
++                                             idempotency_key=idempotency_key, correlation_id=correlation_id)
++        finally:
++            with _ACTIVE_REFUND_LOCK:
++                _ACTIVE_REFUNDS.remove(flight)
++
++    def _execute_refund_once(
++        self, context: ActorContext, refund_id: str, body: dict[str, Any], *,
++        expected_version: int | None, idempotency_key: str, correlation_id: str | None,
++    ) -> ServiceResponse:
+         self._body(body, {"approval_record_id", "original_payment_id", "provider_idempotency_key", "last_provider_status"}, {"approval_record_id", "original_payment_id", "provider_idempotency_key", "last_provider_status"})
+         approval_record_id = require_uuid(body["approval_record_id"], "approval_record_id")
+         original_payment_id = require_uuid(body["original_payment_id"], "original_payment_id")
+@@ -1448,12 +1587,9 @@ class FinanceControlService:
+                 raise replay.error
+             return ServiceResponse(replay.response_value, replay.response_status, None, True)
+ 
+-        # Phase 1: durably commit the provider idempotency key and a "submitted" marker
+-        # *before* calling the refund provider. If the process crashes or the call times
+-        # out after this point, the key survives (unlike inside repository.atomic(), which
+-        # rolls back entirely on exception) so a retry is forced through the same key
+-        # instead of minting a new one and double-submitting to the provider (UAT-M14-006).
+-        def prepare(state: StoreState) -> Refund:
++        # Phase 1: check before lookup, then repeat under the write lock before
++        # dispatch. A failed lookup must not mark an unsent refund as submitted.
++        def check(state: StoreState) -> tuple[Refund, bool]:
+             refund = self._stored_refund(state, context.tenant_id, refund_id)
+             self._cas(refund.version, expected_version)
+             if refund.approved_by == context.actor_id:
+@@ -1464,40 +1600,102 @@ class FinanceControlService:
+                 raise ValidationError("original_payment_id does not match this refund", field_name="original_payment_id")
+             if refund.status not in {"approved", "submitted", "reconciliation_required"}:
+                 raise ConflictError("refund is not in an executable state", code="refund_not_executable")
+-            if refund.provider_idempotency_key is None:
+-                refund.provider_idempotency_key = provider_key
+-            elif refund.provider_idempotency_key != provider_key:
++            if refund.provider_idempotency_key is not None and refund.provider_idempotency_key != provider_key:
+                 raise ConflictError("provider_idempotency_key must stay constant across retries", code="provider_idempotency_key_mismatch")
++            if refund.provider_idempotency_key is None and any(
++                tenant == context.tenant_id and row.provider_idempotency_key == provider_key
++                for (tenant, _), row in state.refunds.items()
++            ):
++                raise ConflictError("provider key already in use", code="provider_idempotency_key_mismatch")
++            # After an unknown provider result this endpoint is query-only.
++            # A caller's 'confirmed_absent' cannot override a recorded unknown.
++            can_submit = refund.status == "approved" or (
++                refund.status == "submitted" and body["last_provider_status"] == "confirmed_absent"
++            )
++            if can_submit:
++                payment = self._refundable_payment(state, context.tenant_id, original_payment_id)
++                self._check_refund_hold(state, payment, refund.requested_amount, exclude=refund.id)
++            return refund, can_submit
++
++        def prepare(state: StoreState) -> Refund:
++            # A dispute or a terminal webhook can arrive during query(). Commit
++            # the key and marker before submit so a timeout cannot lose the key.
++            refund, can_submit = check(state)
++            if not can_submit:
++                raise ConflictError("refund is awaiting confirmation", code="refund_confirmation_pending")
++            refund.provider_idempotency_key = provider_key
+             refund.version += 1
+             refund.updated_at = now
+-            if refund.status == "approved":
+-                refund.status = "submitted"
++            refund.status = "submitted"
+             return refund
+ 
++        def invalidate_approval(state: StoreState) -> None:
++            refund, _ = check(state)
++            if refund.status not in {"approved", "submitted"}:
++                return
++            # This path requires no prior dispatch or authoritative non-submission.
++            # Never remove an existing provider key. Keep legacy evidence as history.
++            if not refund.approval_history:
++                refund.approval_history.append({
++                    "refund_version": None, "eligibility_version": refund.approval_eligibility_version,
++                    "checker_id": refund.approved_by, "approved_at": None,
++                    "evidence_asset_ids": list(refund.approval_evidence_asset_ids),
++                })
++            refund.approval_evidence_asset_ids = []
++            refund.status = "approval_pending"
++            refund.approved_by = None
++            refund.approved_amount = None
++            refund.approval_eligibility_version = None
++            refund.version += 1
++            refund.updated_at = self._clock()
++            self._audit(state, context, "return_refund_for_review", "refund", refund.id,
++                        correlation_id, "success", "customer_confidential")
++
++        def verify_for_submission(original: Refund) -> None:
++            try:
++                self._refund_clearance(context, original.original_payment_id, approval=original)
++            except ConflictError:
++                self.repository.atomic(invalidate_approval)
++                raise
++
++        # Phase 2: no provider or eligibility lookup holds a finance transaction.
+         try:
+-            prepared = self.repository.atomic(prepare)
++            original, can_submit = self.repository.read(check)
++            if original.provider_idempotency_key is None:
++                verify_for_submission(original)
++            result = self.refund_provider.query(provider_key)
++            if result is None:
++                if can_submit and original.provider_idempotency_key is not None:
++                    # A caller flag and an empty lookup are insufficient to retry.
++                    verify_absence = getattr(self.refund_provider, "confirms_no_submission", None)
++                    try:
++                        absent = verify_absence is not None and verify_absence(provider_key) is True
++                    except Exception:
++                        raise DependencyUnavailableError("refund verification unavailable") from None
++                    if not absent:
++                        raise ConflictError("refund is awaiting confirmation", code="refund_confirmation_pending")
++                if can_submit:
++                    # Eligibility may have changed during the provider lookup.
++                    verify_for_submission(original)
++                prepared = self.repository.atomic(prepare)
++                # A late change during the commit must also stop the outbound call.
++                # Keep the key for reconciliation if this final check fails.
++                self._refund_clearance(context, prepared.original_payment_id, approval=prepared)
++                result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount, prepared.currency, prepared.original_payment_id)
++            elif original.provider_idempotency_key is None:
++                # No receipt links an already-used provider key to this refund.
++                raise ConflictError("unexpected provider record", code="provider_idempotency_key_mismatch")
+         except DomainError as exc:
+             self._audit_failure(context, "execute_refund", correlation_id, exc.code)
+             raise
+ 
+-        # Phase 2: the provider call itself happens with no open transaction.
+-        known = self.refund_provider.query(provider_key)
+-        if known is None:
+-            try:
+-                result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount, prepared.currency, prepared.original_payment_id)
+-            except DependencyUnavailableError as exc:
+-                self._audit_failure(context, "execute_refund", correlation_id, exc.code)
+-                raise
+-        else:
+-            result = known
+-
+         # Phase 3: commit the provider result.
+         def finalize(state: StoreState) -> _Outcome:
+             refund = self._stored_refund(state, context.tenant_id, refund_id)
+             # a concurrent receive_refund_webhook may already have finalized this
+             # refund while the provider call above was in flight (Phase 2 holds no
+             # lock); do not re-finalize or double-emit in that case.
+-            if refund.status not in {"confirmed", "accounting_adjusted", "closed", "rejected"}:
++            if refund.status not in {"confirmed", "accounting_adjusted", "closed", "rejected", "failed"}:
+                 refund.version += 1
+                 refund.updated_at = now
+                 if result.status == "confirmed":
+@@ -1621,7 +1819,9 @@ class FinanceControlService:
+         if payment is not None:
+             payment.version += 1
+             payment.updated_at = now
+-            payment.status = "refunded" if refunded_on_payment(state, payment) >= payment.amount else "paid"
++            # The provider receipt settles the refund, not the payment dispute.
++            if payment.status != "disputed":
++                payment.status = "refunded" if refunded_on_payment(state, payment) >= payment.amount else "paid"
+ 
+         self._emit(
+             state,
+diff --git a/apps/api/src/modules/finance_control/traceability.py b/apps/api/src/modules/finance_control/traceability.py
+index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..a23933372c068963c690fe214b29112641232123 100644
+--- a/apps/api/src/modules/finance_control/traceability.py
++++ b/apps/api/src/modules/finance_control/traceability.py
+@@ -3,7 +3,7 @@ from __future__ import annotations
+ 
+ from decimal import Decimal
+ 
+-from .domain import ConflictError, Invoice, NotFoundError, Payment, RefundAllocation, ValidationError, money_to_api, wire_date, wire_time
++from .domain import ConflictError, Invoice, NotFoundError, Payment, Refund, RefundAllocation, ValidationError, money_to_api, wire_date, wire_time
+ from .ports import SettlementLine
+ from .repository import StoreState
+ 
+@@ -43,12 +43,49 @@ def invoice_allocations(state: StoreState, invoice: Invoice, *, confirmed_only:
+             yield from refund.allocations
+ 
+ 
++def retained_invoice_payment(state: StoreState, refund: Refund) -> Payment | None:
++    """A full confirmed return of one of two captures must not consume the other receipt.
++
++    This is a read of existing receipts, not permission to refund. A reason code
++    alone, a partial return or a second receipt under review establishes nothing.
++    """
++    tenant = refund.tenant_id
++    original = state.payments.get((tenant, refund.original_payment_id))
++    if (refund.confirmed_at is None or original is None or original.tenant_id != tenant
++            or original.status != "refunded" or original.paid_at is None or original.paid_at > refund.confirmed_at
++            or not original.application_id or not original.invoice_id or not original.provider_transaction_id):
++        return None
++    invoice = state.invoices.get((tenant, original.invoice_id))
++    if (invoice is None or invoice.tenant_id != tenant or invoice.contract_id != refund.contract_id
++            or not (invoice.customer_id == original.customer_id == refund.customer_id)
++            or not (invoice.currency == original.currency == refund.currency)
++            or not (invoice.total_amount == original.amount == refund.approved_amount == refund.requested_amount)
++            or invoice.status != "paid" or invoice.paid_amount != 2 * invoice.total_amount
++            or any(row.earned_reversal_amount or row.currency != invoice.currency for row in refund.allocations)
++            or sum((row.unearned_amount for row in refund.allocations), ZERO) != invoice.untaxed_amount
++            or sum((row.tax_adjustment_amount for row in refund.allocations), ZERO) != invoice.tax_amount):
++        return None
++    held = {row.original_payment_id for row in invoice_refunds(state, invoice)}
++    for (owner, _), other in state.payments.items():
++        if (owner == other.tenant_id == tenant and other.id != original.id and other.id not in held
++                and other.invoice_id == invoice.id and other.customer_id == invoice.customer_id
++                and other.application_id == original.application_id and other.currency == invoice.currency
++                and other.status == "paid" and other.amount == invoice.total_amount
++                and other.paid_at is not None and other.paid_at <= refund.confirmed_at
++                and other.provider_transaction_id and (other.provider, other.provider_transaction_id)
++                != (original.provider, original.provider_transaction_id)):
++            return other
++    return None
++
++
+ def prepaid_remaining(state: StoreState, invoice: Invoice) -> Decimal:
+     # Amounts are untaxed for recognition. Apply only unearned reversals to the
+     # prepayment bucket; a reversal of earned revenue does not replenish it.
+     paid_untaxed = min(invoice.untaxed_amount, max(invoice.paid_amount - invoice.tax_amount, ZERO))
+     recognized = sum((row.untaxed_amount for row, _ in recognition_rows(state, invoice.tenant_id, invoice.id)), ZERO)
+-    unearned = sum((row.unearned_amount for row in invoice_allocations(state, invoice, confirmed_only=True)), ZERO)
++    unearned = sum((row.unearned_amount for refund in invoice_refunds(state, invoice)
++                    if refund.confirmed_at is not None and retained_invoice_payment(state, refund) is None
++                    for row in refund.allocations), ZERO)
+     return max(paid_untaxed - recognized - unearned, ZERO)
+ 
+ 
+diff --git a/qa/test_ux_v5_refund.py b/qa/test_ux_v5_refund.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c26b2fa43a9ed9dcf179f220d4c8edd220893d78
+--- /dev/null
++++ b/qa/test_ux_v5_refund.py
+@@ -0,0 +1,441 @@
++"""UC-16 payout races through the assembled application, using synthetic providers."""
++from uuid import uuid4
++
++import pytest
++
++from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
++from modules.aml_cft.domain import ActorContext as ReviewActor
++from modules.finance_control.domain import ActorContext, ConflictError, DependencyUnavailableError
++from modules.finance_control.ports import RefundProviderResult
++from longhao_platform.synthetic_seed import onboard_customer
++from qa.test_ux_v4_aml import scenario  # noqa: F401
++from qa.test_ux_v4_finance import refund_body
++from qa.test_ux_v5_aml import act, decide
++from tests.modules.aml_cft.test_ux5_subflow_behavior import cases_for, refer
++from tests.modules.refund.test_ux5_refund_subflow_behavior import desk, harness, iso, money  # noqa: F401
++
++
++def test_payment_dispute_allows_rejection_but_prevents_approval(desk):
++    pending = desk.request(desk.deal, 1000)
++    assert desk.notify(desk.deal["payment_id"], "disputed")[1].body["status"] == "accepted"
++    with desk.nothing_changes():
++        desk.refused(desk.decide(pending), 409, "payment_not_refundable")
++    rejected = desk.decide(pending, decision="reject")
++    assert rejected.status == 200 and rejected.body["state"] == "rejected"
++    assert not desk.provider.submit_calls
++
++
++def test_payment_dispute_during_provider_lookup_stops_submission(desk, monkeypatch):
++    approved = desk.decide(desk.request(desk.deal, 1000))
++    payment = desk.deal["payment_id"]
++    provider = PERSONAS_BY_KEY["payment-adapter"]
++    context = ActorContext(desk.world.tenant_id, str(provider.id), provider.roles, principal_type="service")
++    payment_service = desk.harness.service("M14", "service")
++    notice = {
++        "event_id": str(uuid4()), "provider_transaction_ref": f"ptx-{payment}",
++        "payment_intent_id": payment, "status": "disputed", "provider_occurred_at": iso(desk.now),
++        "amount": money(desk.harness.m14_state().payments[desk.world.tenant_id, payment].amount),
++        "evidence_asset_id": desk.evidence("payment notice"),
++    }
++
++    def dispute_during_lookup(_key):
++        # The refund HTTP command is already on the ASGI loop. Enter the real
++        # payment command directly here without nesting a second TestClient.
++        receipt = payment_service.receive_payment_webhook(context, notice, idempotency_key=str(uuid4()))
++        assert receipt.data["status"] == "accepted"
++        return None
++
++    monkeypatch.setattr(desk.provider, "query", dispute_during_lookup)
++    desk.refused(desk.pay_out(approved), 409, "payment_not_refundable")
++    assert desk.trace(payment)["payment_state"] == "disputed"
++    assert desk.read(approved).etag == approved.etag
++    assert not desk.provider.submit_calls and not desk.journals(approved)
++
++
++def test_lookup_failure_never_records_a_submission_or_accepts_an_unrelated_result(desk, monkeypatch):
++    approved = desk.decide(desk.request(desk.deal, 1000))
++
++    def offline(_key):
++        raise DependencyUnavailableError("synthetic lookup failed", code="refund_provider_timeout")
++
++    with desk.nothing_changes():
++        monkeypatch.setattr(desk.provider, "query", offline)
++        desk.refused(desk.pay_out(approved), 503, "refund_provider_timeout")
++        unrelated = RefundProviderResult("confirmed", "other-refund", desk.now)
++        monkeypatch.setattr(desk.provider, "query", lambda _key: unrelated)
++        desk.refused(desk.pay_out(approved), 409, "provider_idempotency_key_mismatch")
++
++
++def test_second_refund_cannot_reuse_a_paid_refunds_provider_key(desk):
++    first = desk.decide(desk.request(desk.deal, 1000))
++    paid = desk.pay_out(first, outcome=RefundProviderResult("confirmed", "first-paid", desk.now))
++    assert paid.body["state"] == "accounting_adjusted"
++    second = desk.decide(desk.request(desk.deal, 500))
++    with desk.nothing_changes():
++        desk.refused(desk.pay_out(second, key=desk.provider.submit_calls[0]), 409, "provider_idempotency_key_mismatch")
++    assert len(desk.provider.submit_calls) == len(desk.journals(paid)) == 1
++
++
++def test_unknown_partial_amount_protects_already_approved_sibling(desk):
++    first = desk.decide(desk.request(desk.deal, 1000))
++    second = desk.decide(desk.request(desk.deal, 1000))
++    sent = desk.pay_out(first, outcome="timeout")
++    assert sent.body["state"] == "reconciliation_required"
++    with desk.nothing_changes():
++        desk.refused(desk.pay_out(second), 409, "refund_confirmation_pending")
++        desk.refused(desk.preview(desk.draft(desk.deal, 1000)), 409, "refund_confirmation_pending")
++    assert desk.preview(desk.draft(desk.deal, 500)).status == 200
++    assert desk.answer(sent)[1].body["status"] == "accepted"
++    assert desk.preview(desk.draft(desk.deal, 1000)).status == 200
++    assert len(desk.provider.submit_calls) == len(desk.journals(sent)) == 1
++
++
++@pytest.mark.parametrize("reported", ["not_submitted", "confirmed_absent"])
++def test_unknown_result_survives_empty_lookup_and_untrusted_retry_status(desk, monkeypatch, reported):
++    sent = desk.unknown(desk.deal, 1000)
++    monkeypatch.setattr(desk.provider, "query", lambda _key: None)
++    with desk.nothing_changes():
++        desk.refused(desk.pay_out(sent, status=reported), 409, "refund_confirmation_pending")
++    assert desk.read(sent).body["state"] == "reconciliation_required"
++    assert len(desk.provider.submit_calls) == 1 and not desk.journals(sent)
++
++
++class PaymentReview:
++    """Drive both services through their published routes in a fresh synthetic world."""
++
++    def __init__(self, scenario):
++        self.s, config = scenario
++        customer = onboard_customer(self.s, config, "member-a", "合成退款覆核", "+886900000101")
++        self.payment = customer["payment_id"]
++        self.rights = f"/customers/{customer['customer_id']}/entitlements"
++        self.before = self.s.call("contract-operator", "GET", self.rights).body
++        body = refund_body(self.s, customer, 100, unearned=100)
++        preview = self.s.call("finance-operator", "POST", "/finance/refunds/preview", body)
++        assert preview.body["policy_status"] == "TBD"
++        self.pending = self.s.call("finance-operator", "POST", "/finance/refunds",
++                                   {**body, "preview_sha256": preview.body["preview_sha256"]})
++        self.identifier = self.pending.body["id"]
++        self.path = f"/finance/refunds/{self.identifier}"
++        self.provider = self.s.service("M14", "refund_provider")
++        self.key = f"refund-review-{self.identifier}"
++        self.provider.register(self.key, "timeout")
++        self.evidence = self.s.asset("synthetic independent review").asset_id
++
++    def referral(self):
++        refer(self.s, self.payment)
++        case, = cases_for(self.s, self.payment)
++        return case["id"]
++
++    def read(self):
++        return self.s.call("finance-checker", "GET", self.path)
++
++    def approve(self, row, key, status=200):
++        return self.s.call("finance-checker", "POST", self.path + "/approval", {
++            "decision": "approve", "reason_code": "synthetic_checker_review", "evidence_asset_ids": [self.evidence],
++        }, etag=row.etag, expect=(status,), headers={"Idempotency-Key": key})
++
++    def execute(self, row, key, status=202):
++        return self.s.call("refund-service", "POST", self.path + "/execution", {
++            "approval_record_id": self.identifier, "original_payment_id": self.payment,
++            "provider_idempotency_key": self.key, "last_provider_status": "not_submitted",
++        }, etag=row.etag, expect=(status,), headers={"Idempotency-Key": key})
++
++    def check_private(self, *rows):
++        state = self.s.world.modules["M14"].repository.snapshot()
++        assert len(state.refunds) == 1
++        assert self.read().body["id"] == self.identifier
++        # The existing M04 decision may suspend its own application. Check
++        # that the refund never removes, replaces or extends the service.
++        after = self.s.call("contract-operator", "GET", self.rights).body
++        before_item, = self.before["items"]
++        after_item, = after["items"]
++        assert after_item["state"] in {"active", "suspended"}
++        for field in ("id", "contract_id", "service_code", "valid_from", "valid_until"):
++            assert before_item[field] == after_item[field]
++        public = str(([row.body for row in rows], self.read().body, state.audit_events))
++        for word in ("aml_restricted", "eligibility_version", "clearance_id", "synthetic_deny", "payment_refund", "private_note"):
++            assert word not in public
++
++    def complete(self, row):
++        # Drain the existing clearance projection before comparing the refund's effects.
++        self.s.world.tick()
++        assert not self.s.world.failures
++        rights = self.s.call("contract-operator", "GET", self.rights).body
++        approved = self.approve(row, "fresh-checker")
++        assert approved.body["state"] == "approved" and approved.body["id"] == self.identifier
++        submitted = self.execute(approved, "fresh-execution")
++        assert submitted.body["state"] == "reconciliation_required"
++        assert self.execute(approved, "fresh-execution").body == submitted.body
++        assert self.execute(submitted, "query-original").body["id"] == self.identifier
++        assert self.provider.submit_calls == [self.key]
++        after = self.s.call("contract-operator", "GET", self.rights).body
++        # Each GET has its own as_of timestamp. Compare every other field.
++        assert after["as_of"] >= rights["as_of"]
++        assert after == {**rights, "as_of": after["as_of"]}
++        self.check_private(approved, submitted)
++        return submitted
++
++
++@pytest.mark.parametrize("denied", [False, True])
++def test_payment_review_must_be_complete_at_approval(scenario, denied):
++    flow = PaymentReview(scenario)
++    case = flow.referral()
++    if denied:
++        decide(flow.s, case, "deny", restriction_scope=["payment_refund"])
++    blocked = flow.approve(flow.pending, "first-checker", 409)
++    assert blocked.body["code"] == "refund_review_required"
++    refused = flow.execute(flow.pending, "early-execution", 409)
++    assert flow.provider.submit_calls == [] and flow.read().etag == flow.pending.etag
++    flow.check_private(blocked, refused)
++    if denied:
++        case = act(flow.s, case, "open_related_review").body["id"]
++    decide(flow.s, case, "approve")
++    flow.complete(flow.pending)
++
++
++@pytest.mark.parametrize("when", ["before_execution", "during_lookup", "newer_approval"])
++def test_new_payment_review_invalidates_only_an_unsent_approval(scenario, monkeypatch, when):
++    flow = PaymentReview(scenario)
++    approved = flow.approve(flow.pending, "first-checker")
++    if when == "during_lookup":
++        original_query = flow.provider.query
++        invoked = []
++
++        def during_lookup(key):
++            if not invoked:
++                # The HTTP request already runs on the ASGI event loop. Invoke
++                # the actual M04 command without nesting a second TestClient.
++                checker = PERSONAS_BY_KEY["finance-checker"]
++                actor = ReviewActor(flow.s.world.tenant_id, str(checker.id), checker.roles)
++                receipt = flow.s.service("M04", "service").refer_third_party_payment(
++                    actor, {"original_payment_id": flow.payment}, idempotency_key=str(uuid4()),
++                )
++                assert receipt.data["status"] == "received"
++                invoked.append(key)
++            return original_query(key)
++
++        monkeypatch.setattr(flow.provider, "query", during_lookup)
++    else:
++        case = flow.referral()
++        if when == "newer_approval":
++            decide(flow.s, case, "approve")
++    blocked = flow.execute(approved, "first-execution", 409)
++    assert blocked.body["code"] == "refund_review_required" and not flow.provider.submit_calls
++    pending = flow.read()
++    assert pending.body["state"] == "approval_pending" and pending.body["id"] == flow.identifier
++    assert "approve_refund" in pending.body["allowed_actions"] and pending.etag != approved.etag
++    # Replaying an old receipt cannot restore its approval.
++    assert flow.approve(flow.pending, "first-checker").body == approved.body
++    assert flow.read().etag == pending.etag
++    if when != "newer_approval":
++        if when == "during_lookup":
++            assert invoked == [flow.key]
++            case = cases_for(flow.s, flow.payment)[0]["id"]
++        decide(flow.s, case, "approve")
++    flow.complete(pending)
++
++
++def test_missing_or_unavailable_verification_does_not_disclose_or_dispatch(scenario, monkeypatch):
++    flow = PaymentReview(scenario)
++    service = flow.s.service("M14", "service")
++    with monkeypatch.context() as patch:
++        patch.setattr(service, "refund_eligibility", None)
++        missing = flow.approve(flow.pending, "missing-port", 503)
++        assert flow.read().etag == flow.pending.etag
++    approved = flow.approve(flow.pending, "first-checker")
++
++    def interrupted(*args, **kwargs):
++        raise RuntimeError("private_note")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(service, "refund_eligibility", interrupted)
++        unavailable = flow.execute(approved, "lookup-interrupted", 503)
++        assert flow.read().etag == approved.etag and flow.provider.submit_calls == []
++        flow.check_private(missing, unavailable)
++    submitted = flow.execute(approved, "recovered")
++    # An already-sent refund can still be reconciled after a later restriction.
++    flow.referral()
++    result = flow.execute(submitted, "reconcile-original")
++    assert result.body["state"] == "reconciliation_required"
++    assert flow.provider.submit_calls == [flow.key]
++
++
++def test_restriction_on_one_payment_leaves_the_same_customers_other_contract_usable(desk):
++    sibling = desk.second()
++    pending = desk.request(desk.deal, 100)
++    assert desk.call("finance-operator", "POST", "/aml/payment-referrals",
++                     {"original_payment_id": desk.deal["payment_id"]}).status == 202
++    assert desk.services()[sibling["contract_id"]] == "active"
++    desk.refused(desk.decide(pending), 409, "refund_review_required")
++    assert desk.provider.submit_calls == []
++    assert desk.services()[sibling["contract_id"]] == "active"
++    sibling_pending = desk.request(sibling, 100)
++    approved = desk.decide(sibling_pending)
++    assert approved.body["id"] == sibling_pending.body["id"] and approved.body["state"] == "approved"
++    assert desk.pay_out(approved, outcome="timeout").status == 202
++    assert desk.services()[sibling["contract_id"]] == "active"
++    assert desk.provider.submit_calls == [f"synthetic-{sibling_pending.body['id']}"]
++
++
++def test_interrupted_submission_requires_provider_proof_and_checker_reapproval(scenario, monkeypatch):
++    flow = PaymentReview(scenario)
++    approved = flow.approve(flow.pending, "first-checker")
++
++    def offline(*args):
++        raise DependencyUnavailableError("interrupted before submission")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(flow.provider, "submit", offline)
++        flow.execute(approved, "interrupted-execution", 503)
++    stuck = flow.read()
++    assert stuck.body["state"] == "submitted" and not flow.provider.submit_calls
++
++    def retry(command):
++        return flow.s.call("refund-service", "POST", flow.path + "/execution", {
++            "approval_record_id": flow.identifier, "original_payment_id": flow.payment,
++            "provider_idempotency_key": flow.key, "last_provider_status": "confirmed_absent",
++        }, etag=stuck.etag, expect=(409,), headers={"Idempotency-Key": command})
++
++    with monkeypatch.context() as patch:
++        patch.setattr(flow.provider, "confirms_no_submission", lambda key: False, raising=False)
++        assert retry("without-confirmation").body["code"] == "refund_confirmation_pending"
++        assert flow.read().etag == stuck.etag
++    case = flow.referral()
++    decide(flow.s, case, "approve")
++    assert retry("with-confirmation").body["code"] == "refund_review_required"
++    pending = flow.read()
++    assert pending.body["state"] == "approval_pending"
++    stored = flow.s.world.modules["M14"].repository.snapshot().refunds[flow.s.world.tenant_id, flow.identifier]
++    assert stored.provider_idempotency_key == flow.key
++    assert not flow.provider.submit_calls
++    flow.evidence = flow.s.asset("synthetic second review").asset_id
++    flow.complete(pending)
++    impact = flow.s.call("finance-checker", "GET", flow.path + "/impact").body
++    assert impact["approval_evidence_asset_ids"] == [flow.evidence]
++    assert "approval_history" not in str(impact)
++
++
++def test_overlap_with_the_first_dispatch_does_not_contact_the_provider_twice(desk, monkeypatch):
++    approved = desk.decide(desk.request(desk.deal, 100))
++    key = "synthetic-inflight-guard"
++    executor = PERSONAS_BY_KEY["refund-service"]
++    context = ActorContext(desk.world.tenant_id, str(executor.id), executor.roles, principal_type="service")
++    service = desk.harness.service("M14", "service")
++    submit = desk.provider.submit
++    overlaps = []
++
++    def simultaneous(*args):
++        if not overlaps:
++            current = desk.harness.m14_state().refunds[desk.world.tenant_id, approved.body["id"]]
++            assert current.status == "submitted"
++            overlaps.append(current.version)
++            with pytest.raises(ConflictError) as blocked:
++                service.execute_refund(context, current.id, {
++                    "approval_record_id": current.id, "original_payment_id": current.original_payment_id,
++                    "provider_idempotency_key": key, "last_provider_status": "confirmed_absent",
++                }, expected_version=current.version, idempotency_key="overlapping-command")
++            assert blocked.value.code == "refund_confirmation_pending"
++        return submit(*args)
++
++    monkeypatch.setattr(desk.provider, "submit", simultaneous)
++    result = desk.pay_out(approved, key=key, outcome="timeout")
++    assert result.status == 202 and len(overlaps) == 1
++    assert desk.provider.submit_calls == [key]
++
++
++def test_review_history_does_not_overflow_the_current_evidence_list(scenario):
++    flow = PaymentReview(scenario)
++    current = flow.pending
++    prior = None
++    batches = []
++    for index in range(4):
++        evidence = [flow.s.asset(f"synthetic review {index}-{item}").asset_id for item in range(30)]
++        batches.append(evidence)
++        approved = flow.s.call("finance-checker", "POST", flow.path + "/approval", {
++            "decision": "approve", "reason_code": "synthetic_checker_review", "evidence_asset_ids": evidence,
++        }, etag=current.etag)
++        impact = flow.s.call("finance-checker", "GET", flow.path + "/impact").body
++        assert impact["approval_evidence_asset_ids"] == evidence
++        if index < 3:
++            prior = flow.referral() if prior is None else act(flow.s, prior, "open_related_review").body["id"]
++            decide(flow.s, prior, "approve")
++            assert flow.execute(approved, f"review-exec-{index}", 409).body["code"] == "refund_review_required"
++            current = flow.read()
++            assert current.body["state"] == "approval_pending"
++    stored = flow.s.world.modules["M14"].repository.snapshot().refunds[flow.s.world.tenant_id, flow.identifier]
++    assert [row["evidence_asset_ids"] for row in stored.approval_history] == batches
++    assert len({row["eligibility_version"] for row in stored.approval_history}) == 4
++    assert not flow.provider.submit_calls
++    assert flow.execute(approved, "accepted-once").status == 202
++    assert flow.provider.submit_calls == [flow.key]
++
++
++def test_payment_review_after_reservation_stops_before_provider_submit(scenario, monkeypatch):
++    flow = PaymentReview(scenario)
++    approved = flow.approve(flow.pending, "first-checker")
++    finance = flow.s.service("M14", "service")
++    review = flow.s.service("M04", "service")
++    check = finance.refund_eligibility
++    seen = []
++
++    def restrict_once_reserved(context, payment_id, **expected):
++        row = finance.repository.snapshot().refunds[context.tenant_id, flow.identifier]
++        if row.status == "submitted" and not seen:
++            checker = PERSONAS_BY_KEY["finance-checker"]
++            actor = ReviewActor(context.tenant_id, str(checker.id), checker.roles)
++            receipt = review.refer_third_party_payment(
++                actor, {"original_payment_id": payment_id}, idempotency_key=str(uuid4()),
++            )
++            assert receipt.data["status"] == "received"
++            seen.append(row.provider_idempotency_key)
++        return check(context, payment_id, **expected)
++
++    with monkeypatch.context() as patch:
++        patch.setattr(finance, "refund_eligibility", restrict_once_reserved)
++        assert flow.execute(approved, "after-reservation", 409).body["code"] == "refund_review_required"
++    assert seen == [flow.key] and not flow.provider.submit_calls
++    stuck = flow.read()
++    assert stuck.body["state"] == "submitted"
++    flow.s.call("refund-service", "POST", flow.path + "/execution", {
++        "approval_record_id": flow.identifier, "original_payment_id": flow.payment,
++        "provider_idempotency_key": flow.key, "last_provider_status": "confirmed_absent",
++    }, etag=stuck.etag, expect=(409,))
++    pending = flow.read()
++    assert pending.body["state"] == "approval_pending" and not flow.provider.submit_calls
++    case, = cases_for(flow.s, flow.payment)
++    decide(flow.s, case["id"], "approve")
++    flow.complete(pending)
++
++
++def test_linked_review_uses_its_id_and_expiry_at_the_end_of_each_read(scenario, monkeypatch):
++    """A valid M04 response can expire before M14 receives it."""
++    flow = PaymentReview(scenario)
++    decide(flow.s, flow.referral(), "approve")
++    finance = flow.s.service("M14", "service")
++    check = finance.refund_eligibility
++    seen = []
++
++    def expires_on_return(context, payment_id, **expected):
++        result = check(context, payment_id, **expected)
++        assert result.eligible and result.checked_at < result.expires_at
++        seen.append((expected, result.clearance_id, result.clearance_version))
++        # Advance only M14's synthetic clock after M04 finished reading.
++        patch.setattr(finance, "_clock", lambda: result.expires_at)
++        return result
++
++    with monkeypatch.context() as patch:
++        patch.setattr(finance, "refund_eligibility", expires_on_return)
++        refused = flow.approve(flow.pending, "expired-during-approval", 409)
++        assert flow.read().etag == flow.pending.etag
++    approved = flow.approve(flow.pending, "fresh-review")
++    with monkeypatch.context() as patch:
++        patch.setattr(finance, "refund_eligibility", expires_on_return)
++        blocked = flow.execute(approved, "expired-before-submission", 409)
++    assert refused.body["code"] == blocked.body["code"] == "refund_review_required"
++    assert flow.read().body["state"] == "approval_pending"
++    assert not flow.provider.submit_calls
++    assert len(seen) == 2
++    assert seen[0][0] == {"expected_clearance_id": None, "expected_clearance_version": None}
++    assert seen[1][0] == {"expected_clearance_id": seen[0][1], "expected_clearance_version": seen[0][2]}
++    assert seen[0][1] and seen[0][2] > 0
++    flow.check_private(refused, approved, blocked)
+diff --git a/tests/modules/aml_cft/test_ux5_persistence_recovery.py b/tests/modules/aml_cft/test_ux5_persistence_recovery.py
+index 4b6da8107f296feedef3e3c0f3ef2510e39591d1..9c1c94206d98aba294d5a8e89174d8f9c0336a41 100644
+--- a/tests/modules/aml_cft/test_ux5_persistence_recovery.py
++++ b/tests/modules/aml_cft/test_ux5_persistence_recovery.py
+@@ -1,7 +1,7 @@
+ """DEV-9. Synthetic identities, synthetic immutable originals and disposable PG only."""
+ from __future__ import annotations
+ 
+-from contextlib import contextmanager
++from contextlib import contextmanager, nullcontext
+ from dataclasses import asdict, replace
+ from datetime import timedelta
+ from hashlib import sha256
+@@ -13,6 +13,7 @@ import subprocess
+ from tempfile import TemporaryDirectory
+ from types import SimpleNamespace
+ from uuid import UUID, uuid4
++from unittest.mock import patch
+ 
+ import psycopg
+ from psycopg.conninfo import make_conninfo
+@@ -66,9 +67,11 @@ def test_production_requires_explicit_postgres(monkeypatch):
+ 
+ 
+ @contextmanager
+-def _cluster():
++def _cluster(*, reopen_root=None):
+     # No external database URL is read. Hosted runners may have native PG instead of pgserver.
+-    with TemporaryDirectory(prefix="m04-") as root:
++    # A caller-owned disposable directory allows a full stop, then a new postmaster.
++    data_root = TemporaryDirectory(prefix="m04-") if reopen_root is None else nullcontext(reopen_root)
++    with data_root as root:
+         try:
+             import pgserver
+         except ImportError:
+@@ -77,7 +80,8 @@ def _cluster():
+                 pytest.skip("disposable PG16+ or pgserver required")
+             pg = bins[0].parent
+             data = Path(root) / "data"
+-            subprocess.run([pg / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8"], check=True)
++            if not (data / "PG_VERSION").exists():
++                subprocess.run([pg / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8"], check=True)
+             ctl = [pg / "pg_ctl", "-D", data, "-w"]
+             subprocess.run([*ctl, "-o", f"-h '' -k {root}", "-l", str(data / "log"), "start"], check=True)
+             try:
+@@ -85,7 +89,8 @@ def _cluster():
+             finally:
+                 subprocess.run([*ctl, "-m", "fast", "stop"], check=True)
+         else:
+-            with pgserver.get_server(str(Path(root) / "data"), cleanup_mode="delete") as server:
++            cleanup = "delete" if reopen_root is None else "stop"
++            with pgserver.get_server(str(Path(root) / "data"), cleanup_mode=cleanup) as server:
+                 yield server.get_uri()
+ 
+ 
+@@ -165,7 +170,13 @@ def _service(dsn, folder, crash=None, store=None, *, original_payments=None, clo
+ 
+ @pytest.fixture
+ def pg(tmp_path):
+-    with _cluster() as uri, psycopg.connect(uri, autocommit=True) as db:
++    with _cluster() as uri, seeded_database(uri, tmp_path) as fixture:
++        yield fixture
++
++
++@contextmanager
++def seeded_database(uri, tmp_path):
++    with psycopg.connect(uri, autocommit=True) as db:
+         assert db.info.server_version >= 160000
+         for migration in sorted((DB / "migrations").glob("*.sql")):
+             db.execute(migration.read_text())
+@@ -188,6 +199,12 @@ def pg(tmp_path):
+         yield SimpleNamespace(db=db, dsn=dsn, folder=tmp_path, service=lambda: _service(dsn, tmp_path))
+ 
+ 
++def install_review_origins(db):
++    """Only the proposed review-link tests opt into DDL outside the migration set."""
++    if db.execute("SELECT to_regclass('aml.case_review_origin')").fetchone() == (None,):
++        db.execute((DB / "proposals/M04/003_review_origin.sql").read_text())
++
++
+ def _screen(pg, result, age=0):
+     service = pg.service()
+     request = dict(application_id=APP, customer_id=CUSTOMER, kyc_submission_id=KYC, screening_policy_version="test-v1",
+@@ -537,6 +554,7 @@ def either(request, tmp_path):
+                          FROM kyc.submission WHERE id=%s""", (NEW_KYC, NEW_APP, KYC))
+         return SimpleNamespace(
+             service=pg.service,
++            db=pg.db,
+             make_service=lambda *, original_payments=None, clock=utc_now: _service(
+                 pg.dsn, pg.folder, original_payments=original_payments, clock=clock,
+             ),
+@@ -885,6 +903,8 @@ def test_decision_not_to_file_is_read_back_and_binds_to_the_drafts_it_judged(eit
+ 
+ def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either):
+     """Fresh repository/service per read proves persistence across restart on both memory and PG16."""
++    if hasattr(either, "db"):
++        install_review_origins(either.db)
+     other_payment = "70000000-0000-0000-0000-000000000009"
+     payments = FakeOriginalPayments()
+     payments.register(T, PAYMENT, APP, CUSTOMER)
+@@ -1169,3 +1189,240 @@ def test_refund_payment_eligibility_pg_rls_readonly_and_storage_fault(pg):
+     rendered = json.dumps(fault_res.to_dict(), ensure_ascii=False)
+     for secret in ("postgresql://", "SELECT", "case_payment_referral", "permission denied"):
+         assert secret not in rendered
++
++
++def test_payment_reviews_remain_scoped_after_repository_restart(pg):
++    install_review_origins(pg.db)
++    # Seed only the second payment required by the referral FK. M04 still resolves
++    # the original payment through its synthetic port. No refund or payout is issued.
++    other = str(uuid4())
++    seeded = pg.db.execute("""
++        INSERT INTO finance.payment (tenant_id, id, customer_id, invoice_id, application_id, provider,
++                                     provider_transaction_id, amount, currency, status, paid_at)
++        SELECT tenant_id, %s, customer_id, invoice_id, application_id, provider,
++               'fixture-pay-scope-b', amount, currency, status, paid_at
++        FROM finance.payment
++        WHERE tenant_id=%s AND id=%s AND customer_id=%s AND application_id=%s AND status='paid'
++    """, (other, T, PAYMENT, CUSTOMER, APP))
++    assert seeded.rowcount == 1
++
++    payments = FakeOriginalPayments()
++    for payment_id in (PAYMENT, other):
++        payments.register(T, payment_id, APP, CUSTOMER)
++    operator = replace(OFFICER, roles=frozenset({"finance_operator"}))
++    checker = replace(OFFICER, roles=frozenset({"finance_checker"}))
++    executor = ActorContext(T, str(uuid4()), frozenset({"refund_service"}), principal_type="service")
++
++    def fresh():
++        return _service(pg.dsn, pg.folder, original_payments=payments)
++
++    def read(payment_id, expected=None):
++        result = fresh().refund_payment_eligibility(
++            checker if expected is None else executor, payment_id,
++            expected_clearance_id=expected.clearance_id if expected else None,
++            expected_clearance_version=expected.clearance_version if expected else None,
++        )
++        assert (result.tenant_id, result.original_payment_id, result.linkage) == (T, payment_id, "linked")
++        assert result.policy_status == "TBD"
++        return result
++
++    def refer(payment_id):
++        fresh().refer_third_party_payment(
++            operator, {"original_payment_id": payment_id}, idempotency_key=str(uuid4()),
++        )
++        case, = fresh().list_aml_cases(OFFICER, reference=payment_id).data["items"]
++        return case["id"]
++
++    def decide(case_id, decision):
++        current = fresh().get_aml_case(REVIEWER, case_id).data
++        fresh().decide_aml_case(
++            REVIEWER, case_id,
++            {"decision": decision, "risk_level": "standard", "reason_code": "synthetic_review",
++             "restricted_evidence_ids": [NOTE],
++             **({"restriction_scope": ["payment_refund"]} if decision == "deny" else {})},
++            expected_version=current["version"], idempotency_key=str(uuid4()),
++        )
++
++    def review(original, decision):
++        child = _act(pg, original, "open_related_review")["id"]
++        assert child != original
++        decide(child, decision)
++        return child
++
++    def approved(payment_id):
++        approval = read(payment_id)
++        assert (approval.status, approval.eligible) == ("approved", True)
++        assert approval.clearance_id and approval.clearance_version > 0
++        checked = read(payment_id, approval)
++        assert (checked.status, checked.eligible, checked.version_changed) == ("approved", True, False)
++        assert (checked.clearance_id, checked.clearance_version) == (approval.clearance_id, approval.clearance_version)
++        return approval
++
++    case_a = refer(PAYMENT)
++    decide(case_a, "deny")
++    denied = read(PAYMENT)
++    assert (denied.status, denied.eligible) == ("denied", False)
++    case_b = refer(other)
++    assert case_b != case_a
++    decide(case_b, "approve")
++    approved(other)
++    assert not read(PAYMENT).eligible
++    stale = read(PAYMENT, denied)
++    assert not stale.eligible and stale.version_changed
++
++    # A's explicit review releases A. Another decision on B cannot later lift
++    # the restriction imposed by a review of that review.
++    first = review(case_a, "approve")
++    released = approved(PAYMENT)
++    approved(other)
++    second = review(first, "deny")
++    assert not read(PAYMENT, released).eligible
++    b_review = review(case_b, "approve")
++    approved(other)
++    still_denied = read(PAYMENT)
++    assert (still_denied.status, still_denied.eligible) == ("denied", False)
++
++    # A third review must reach the original A through both intermediate cases.
++    review(second, "approve")
++    current = approved(PAYMENT)
++    assert current.clearance_version > released.clearance_version
++    outdated = read(PAYMENT, released)
++    assert (outdated.status, outdated.eligible, outdated.version_changed) == ("version_changed", False, True)
++    review(b_review, "deny")
++    blocked = read(PAYMENT, current)
++    assert (blocked.status, blocked.eligible, blocked.version_changed) == ("denied", False, True)
++    assert not read(PAYMENT).eligible and not read(other).eligible
++
++
++ORIGIN_OPERATOR = replace(OFFICER, roles=frozenset({"finance_operator"}))
++ORIGIN_CHECKER = replace(OFFICER, roles=frozenset({"finance_checker"}))
++
++
++def _origin_fresh(dsn, folder):
++    payments = FakeOriginalPayments()
++    payments.register(T, PAYMENT, APP, CUSTOMER)
++    return _service(dsn, folder, original_payments=payments)
++
++
++def _origin_decide(db, case, decision):
++    service = db.service()
++    v = service.get_aml_case(REVIEWER, case).data["version"]
++    service.decide_aml_case(
++        REVIEWER, case,
++        dict(decision=decision, risk_level="standard", reason_code="synthetic_review",
++             restricted_evidence_ids=[NOTE]), expected_version=v, idempotency_key=str(uuid4()),
++    )
++
++
++def _origin_referral(db):
++    service = _origin_fresh(db.dsn, db.folder)
++    service.refer_third_party_payment(ORIGIN_OPERATOR, {"original_payment_id": PAYMENT}, idempotency_key="origin-refer")
++    return service.list_aml_cases(OFFICER, reference=PAYMENT).data["items"][0]["id"]
++
++
++def _origin_read(db):
++    return _origin_fresh(db.dsn, db.folder).refund_payment_eligibility(ORIGIN_CHECKER, PAYMENT)
++
++
++def _origin_approved_review(db):
++    original = _origin_referral(db)
++    _origin_decide(db, original, "deny")
++    child = _act(db, original, "open_related_review")["id"]
++    _origin_decide(db, child, "approve")
++    return original, child
++
++
++def test_proposed_links_survive_database_stop_and_reopen(tmp_path):
++    with TemporaryDirectory(prefix="m04-review-") as root:
++        data = Path(root) / "data"
++        with _cluster(reopen_root=root) as first:
++            with seeded_database(first, tmp_path) as db:
++                install_review_origins(db.db)
++                original, child = _origin_approved_review(db)
++                result = _origin_read(db)
++                assert result.eligible
++                started = db.db.execute("SELECT pg_postmaster_start_time()").fetchone()
++        assert not (data / "postmaster.pid").exists()
++        with _cluster(reopen_root=root) as second:
++            dsn = make_conninfo(second, user="fixture_m04")
++            with psycopg.connect(dsn) as conn:
++                assert conn.execute("SELECT pg_postmaster_start_time()").fetchone() != started
++                for tenant, count in ((OTHER, 0), (T, 2)):
++                    conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
++                    assert conn.execute("SELECT count(*) FROM aml.case_review_origin").fetchone() == (count,)
++                linked = conn.execute("SELECT parent_case_id FROM aml.case_review_origin WHERE case_id=%s",
++                                      (child,)).fetchone()
++                assert str(linked[0]) == original
++            with patch.object(Archive, "unseal", side_effect=AssertionError("restricted read")):
++                restored = _origin_fresh(dsn, tmp_path).refund_payment_eligibility(
++                    ORIGIN_CHECKER, PAYMENT, expected_clearance_id=result.clearance_id,
++                    expected_clearance_version=result.clearance_version,
++                )
++            assert (restored.status, restored.eligible, restored.version_changed) == ("approved", True, False)
++            assert (restored.clearance_id, restored.clearance_version) == (result.clearance_id, result.clearance_version)
++            assert all(ref not in str(restored.to_dict()) for ref in (original, child, NOTE))
++
++
++def test_upgrade_does_not_invent_historical_relationships(pg):
++    assert pg.db.execute("SELECT to_regclass('aml.case_review_origin')").fetchone() == (None,)
++    original, _ = _origin_approved_review(pg)
++    assert not _origin_read(pg).eligible
++    install_review_origins(pg.db)
++    assert pg.db.execute("SELECT count(*) FROM aml.case_review_origin").fetchone() == (0,)
++    assert not _origin_read(pg).eligible
++    # A later explicit decision on the original is positive proof, even for a legacy referral.
++    new = _act(pg, original, "open_related_review")["id"]
++    _origin_decide(pg, new, "approve")
++    assert _origin_read(pg).eligible
++
++
++def test_origin_write_failure_rolls_back_and_command_retries_once(pg):
++    install_review_origins(pg.db)
++
++    def counts():
++        return pg.db.execute("""
++            SELECT (SELECT count(*) FROM aml.case_file), (SELECT count(*) FROM aml.case_review_origin),
++                (SELECT count(*) FROM aml.case_payment_referral), (SELECT count(*) FROM core.audit_event),
++                (SELECT count(*) FROM core.outbox), (SELECT count(*) FROM core.idempotency_record)
++        """).fetchone()
++
++    initial = counts()
++    pg.db.execute("REVOKE INSERT ON aml.case_review_origin FROM longhao_m04")
++    with pytest.raises(DependencyUnavailableError):
++        _origin_referral(pg)
++    # The domain transaction rolls back. The independent rejection audit must remain.
++    rejected = counts()
++    assert rejected == (*initial[:3], initial[3] + 1, *initial[4:])
++    assert pg.db.execute("""
++        SELECT outcome, redacted_changes->>'result' FROM core.audit_event
++        WHERE tenant_id=%s AND action='m04.refer_third_party_payment'
++    """, (T,)).fetchall() == [("denied", "rejected")]
++    pg.db.execute("GRANT INSERT ON aml.case_review_origin TO longhao_m04")
++    _origin_referral(pg)
++    after = counts()
++    assert after[:3] == tuple(i + 1 for i in initial[:3])
++    replay = _origin_fresh(pg.dsn, pg.folder).refer_third_party_payment(
++        ORIGIN_OPERATOR, {"original_payment_id": PAYMENT}, idempotency_key="origin-refer",
++    )
++    assert replay.idempotency_replayed
++    assert counts() == after
++    assert not _origin_read(pg).eligible
++
++
++def test_missing_isolation_and_permissions_prevent_approval(pg):
++    install_review_origins(pg.db)
++    _origin_approved_review(pg)
++    assert _origin_read(pg).eligible
++    assert pg.db.execute("""
++        SELECT has_table_privilege('longhao_m04','aml.case_review_origin','UPDATE'),
++               has_table_privilege('longhao_m04','aml.case_review_origin','DELETE'),
++               has_table_privilege('longhao_m10','aml.case_review_origin','SELECT')
++    """).fetchone() == (False, False, False)
++    pg.db.execute("ALTER TABLE aml.case_review_origin NO FORCE ROW LEVEL SECURITY")
++    assert not _origin_read(pg).eligible
++    pg.db.execute("ALTER TABLE aml.case_review_origin FORCE ROW LEVEL SECURITY")
++    assert _origin_read(pg).eligible
++    pg.db.execute("REVOKE SELECT ON aml.case_review_origin FROM longhao_m04")
++    result = _origin_read(pg)
++    assert not result.eligible and result.status == "indeterminate"
++    assert "case_review_origin" not in str(result.to_dict())
+diff --git a/tests/modules/aml_cft/test_ux5_refund_payment_scope.py b/tests/modules/aml_cft/test_ux5_refund_payment_scope.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e651920cb1b70a35a5f4ad42375c17be6a4c9f9c
+--- /dev/null
++++ b/tests/modules/aml_cft/test_ux5_refund_payment_scope.py
+@@ -0,0 +1,147 @@
++"""UC-17-B/E02. Payment restrictions survive decisions on unrelated referrals."""
++from dataclasses import replace
++from uuid import uuid4
++
++import pytest
++
++from test_ux5_refund_payment_eligibility import (
++    _approve_payment_for_expiry_check, env, PAYMENT_A1, PAYMENT_A1_UNLINKED, EVIDENCE_1, _refer,  # noqa: F401
++)
++
++
++def test_approving_another_payment_does_not_release_the_denied_one(env):
++    service = env["service"]
++    authorize = env["supervisor"]
++    checker = env["finance_checker"]
++
++    def decide(case, decision):
++        service.decide_aml_case(
++            authorize, case,
++            {"decision": decision, "risk_level": "standard", "restricted_evidence_ids": [EVIDENCE_1],
++             "reason_code": "synthetic_review",
++             **({"restriction_scope": ["payment_refund"]} if decision == "deny" else {})},
++            expected_version=service.get_aml_case(authorize, case).data["version"],
++            idempotency_key=str(uuid4()),
++        )
++        return case
++
++    a = decide(_refer(env, PAYMENT_A1), "deny")
++    before = service.refund_payment_eligibility(checker, PAYMENT_A1)
++    assert before.status == "denied" and not before.eligible
++    b = decide(_refer(env, PAYMENT_A1_UNLINKED), "approve")
++    assert a != b
++    snapshot = env["repo"].snapshot()
++    assert snapshot.cases[checker.tenant_id, a].state == "rejected"
++    assert snapshot.cases[checker.tenant_id, b].state == "cleared"
++    one = service.refund_payment_eligibility(checker, PAYMENT_A1)
++    two = service.refund_payment_eligibility(checker, PAYMENT_A1_UNLINKED)
++    assert two.eligible
++    stale = service.refund_payment_eligibility(
++        env["refund_service"], PAYMENT_A1, expected_clearance_id=before.clearance_id,
++        expected_clearance_version=before.clearance_version,
++    )
++    assert not stale.eligible and stale.version_changed
++    assert not one.eligible and one.status == "denied"
++    assert env["repo"].snapshot() == snapshot
++
++    def review(original):
++        return service.add_aml_case_action(
++            env["officer"], original,
++            {"action": "open_related_review", "reason_code": "synthetic_review",
++             "restricted_note_asset_id": EVIDENCE_1},
++            expected_version=service.get_aml_case(authorize, original).data["version"],
++            idempotency_key=str(uuid4()),
++        ).data["id"]
++
++    # An affirmative review *of A* can lift A's restriction. A later application
++    # denial must still block A, even when issued on a review of B.
++    decide(review(a), "approve")
++    approved = service.refund_payment_eligibility(checker, PAYMENT_A1)
++    assert approved.eligible and approved.status == "approved"
++    assert service.refund_payment_eligibility(checker, PAYMENT_A1_UNLINKED).eligible
++    decide(review(b), "deny")
++    stopped = service.refund_payment_eligibility(
++        env["refund_service"], PAYMENT_A1, expected_clearance_id=approved.clearance_id,
++        expected_clearance_version=approved.clearance_version,
++    )
++    assert (stopped.status, stopped.eligible, stopped.version_changed) == ("denied", False, True)
++
++
++def _review_with_prior_approval(env):
++    original, prior = _approve_payment_for_expiry_check(env)
++    svc = env["service"]
++    supervisor = env["supervisor"]
++    child = svc.add_aml_case_action(
++        env["officer"], original,
++        {"action": "open_related_review", "reason_code": "review", "restricted_note_asset_id": EVIDENCE_1},
++        expected_version=svc.get_aml_case(supervisor, original).data["version"], idempotency_key=str(uuid4()),
++    ).data["id"]
++    svc.decide_aml_case(
++        supervisor, child,
++        {"decision": "approve", "risk_level": "standard", "reason_code": "synthetic_review",
++         "restricted_evidence_ids": [EVIDENCE_1]},
++        expected_version=svc.get_aml_case(supervisor, child).data["version"], idempotency_key=str(uuid4()),
++    )
++    result = svc.refund_payment_eligibility(env["finance_checker"], PAYMENT_A1)
++    assert result.eligible and result.clearance_version > prior.clearance_version
++    return original, child, result
++
++
++@pytest.mark.parametrize("fault", [
++    "missing", "cycle", "wrong_tenant", "other_customer", "two_parents", "missing_middle",
++    "cycle_through_payment", "self_referencing_payment",
++])
++def test_ambiguous_review_must_not_fall_back_to_prior_approval(env, fault):
++    original, child, result = _review_with_prior_approval(env)
++    tenant = result.tenant_id
++    state = env["repo"].snapshot()
++    if fault == "missing":
++        state.payment_origins = {}
++    elif fault == "cycle":
++        middle = str(uuid4())
++        state.payment_origins = {(tenant, child): middle, (tenant, middle): child}
++    elif fault == "cycle_through_payment":
++        state.payment_origins = {(tenant, child): original, (tenant, original): child}
++    elif fault == "self_referencing_payment":
++        state.payment_origins = {(tenant, child): original, (tenant, original): original}
++    elif fault == "wrong_tenant":
++        state.payment_origins = {(str(uuid4()), child): original}
++    elif fault == "other_customer":
++        state.cases[tenant, child].customer_id = str(uuid4())
++    elif fault == "two_parents":
++        first = next(a for a in state.case_actions.values()
++                     if a.case_id == child and a.action_code == "open_related_review")
++        key = str(uuid4())
++        state.case_actions[tenant, key] = replace(first, id=key, related_case_id=str(uuid4()))
++    elif fault == "missing_middle":
++        state.payment_origins = {(tenant, child): str(uuid4())}
++    env["repo"].replace_for_test(state)
++    denied = env["service"].refund_payment_eligibility(
++        env["refund_service"], PAYMENT_A1, expected_clearance_id=result.clearance_id,
++        expected_clearance_version=result.clearance_version,
++    )
++    assert not denied.eligible and denied.status in {"pending", "indeterminate"}
++    assert original not in str(denied.to_dict()) and child not in str(denied.to_dict())
++    assert env["repo"].snapshot() == state
++
++
++@pytest.mark.parametrize("provenance", ["legacy_root", "explicit_root", "two_levels"])
++def test_neutral_parent_chain_needs_no_case_actions(env, provenance):
++    original, child, result = _review_with_prior_approval(env)
++    state = env["repo"].snapshot()
++    tenant = result.tenant_id
++    state.payment_origins = {(tenant, child): original}
++    if provenance == "explicit_root":
++        state.payment_origins[tenant, original] = None
++    elif provenance == "two_levels":
++        middle = str(uuid4())
++        state.payment_origins = {(tenant, child): middle, (tenant, middle): original, (tenant, original): None}
++    state.cases = {(tenant, original): state.cases[tenant, original]}
++    state.case_actions.clear()
++    env["repo"].replace_for_test(state)
++    restored = env["service"].refund_payment_eligibility(
++        env["refund_service"], PAYMENT_A1, expected_clearance_id=result.clearance_id,
++        expected_clearance_version=result.clearance_version,
++    )
++    assert restored.eligible and not restored.version_changed
++    assert env["repo"].snapshot() == state
+diff --git a/tests/modules/finance_control/conftest.py b/tests/modules/finance_control/conftest.py
+index 4f99adbce374555aa1eb8a72d89dc231287066ab..d0a9e039a1b2ef3f2895e5b7a2ba9d6cd9b8439c 100644
+--- a/tests/modules/finance_control/conftest.py
++++ b/tests/modules/finance_control/conftest.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ from datetime import datetime, timedelta, timezone
+ from decimal import Decimal
+ from pathlib import Path
++from types import SimpleNamespace
+ from uuid import uuid4
+ import sys
+ 
+@@ -67,7 +68,20 @@ def m14(clock):
+     evidence = FakeEvidenceAssets()
+     tax_mappings = FakeTaxMappings()
+     tax_mappings.approve(TENANT, TAX_CODE, TAX_MAPPING_VERSION)
+-    service = FinanceControlService(repository, refund_provider, statements, evidence, tax_mappings, clock=clock)
++
++    def no_referral(context, original_payment_id, *, expected_clearance_version=None, expected_clearance_id=None):
++        # These M14-only fixtures have confirmed original payments and no M04 cases.
++        payment = repository.snapshot().payments.get((context.tenant_id, original_payment_id))
++        known = payment is not None and payment.paid_at is not None
++        changed = expected_clearance_version is not None or expected_clearance_id is not None
++        return SimpleNamespace(
++            tenant_id=context.tenant_id, original_payment_id=original_payment_id,
++            linkage="unlinked" if known else "indeterminate", status="not_linked" if known else "indeterminate",
++            eligible=known and not changed, clearance_version=None, clearance_id=None, version_changed=changed, expires_at=None,
++        )
++
++    service = FinanceControlService(repository, refund_provider, statements, evidence, tax_mappings,
++                                    refund_eligibility=no_referral, clock=clock)
+     return {
+         "service": service,
+         "repository": repository,
+@@ -216,6 +230,7 @@ def seed_paid_payment(repository: InMemoryRepository, *, tenant: str, payment_id
+             checkout_url="https://payments.example.invalid/checkout/seed",
+             expires_at=utc_now() + timedelta(minutes=30),
+             status="paid",
++            paid_at=utc_now(),
+         )
+         state.payment_provider_index[(tenant, provider, provider_transaction_id)] = payment_id
+ 
+diff --git a/tests/modules/finance_control/test_ux5_retained_payment.py b/tests/modules/finance_control/test_ux5_retained_payment.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..06fdb188f1b71eac3045da44765653a1c9e795e2
+--- /dev/null
++++ b/tests/modules/finance_control/test_ux5_retained_payment.py
+@@ -0,0 +1,99 @@
++"""Synthetic UC-16-B. Only a separately captured full receipt can cover the same invoice."""
++
++from dataclasses import replace
++from datetime import timedelta
++from decimal import Decimal
++
++import pytest
++
++from conftest import NOW, OTHER_TENANT, TENANT, seed_paid_payment
++from modules.finance_control.domain import Refund, RefundAllocation
++from modules.finance_control.traceability import (
++    prepaid_after_refund_hold, prepaid_remaining, retained_invoice_payment,
++)
++
++
++@pytest.fixture
++def double_capture(m14):
++    repository = m14["repository"]
++    for payment_id in ("first", "second"):
++        seed_paid_payment(repository, tenant=TENANT, payment_id=payment_id, customer_id="member",
++                          amount=Decimal("105"), application_id="application", contract_id="contract",
++                          invoice_id=None if payment_id == "first" else "first", provider_transaction_id=payment_id)
++    state = repository.snapshot()
++    invoice = state.invoices[TENANT, "first"]
++    invoice.lines[0].untaxed_amount = Decimal("100")
++    invoice.lines[0].tax_amount = Decimal("5")
++    invoice.paid_amount = Decimal("210")
++    invoice.status = "paid"
++    original, retained = (state.payments[TENANT, key] for key in ("first", "second"))
++    original.paid_at = retained.paid_at = NOW
++    original.status = "refunded"
++    refund = Refund(
++        id="return", tenant_id=TENANT, customer_id="member", contract_id="contract",
++        original_payment_id=original.id, reason_code="synthetic", currency="TWD",
++        requested_amount=original.amount, approved_amount=original.amount, confirmed_at=NOW,
++        status="accounting_adjusted", customer_request_evidence_id="synthetic", idempotency_key="synthetic",
++        calculation_policy_version="synthetic-TBD", prepared_by="maker",
++        allocations=[RefundAllocation("first", Decimal("100"), Decimal("0"), Decimal("5"), "TWD")],
++    )
++    state.refunds[TENANT, refund.id] = refund
++    return state, invoice, refund, retained
++
++
++def test_only_the_original_invoice_untaxed_amount_remains(double_capture):
++    state, invoice, refund, retained = double_capture
++    assert retained_invoice_payment(state, refund) is retained
++    assert prepaid_remaining(state, invoice) == prepaid_after_refund_hold(state, invoice) == Decimal("100")
++
++
++@pytest.mark.parametrize("change", [
++    {"tenant_id": OTHER_TENANT}, {"invoice_id": "other"}, {"customer_id": "other"},
++    {"application_id": "other"}, {"currency": "USD"}, {"provider_transaction_id": "first"},
++    {"amount": Decimal("104")}, {"paid_at": None}, {"paid_at": NOW + timedelta(days=1)},
++    {"status": "disputed"}, {"status": "refunded"}, {"status": "pending"},
++])
++def test_an_unrelated_or_ineligible_receipt_cannot_restore_service_or_revenue(double_capture, change):
++    state, invoice, refund, retained = double_capture
++    state.payments[TENANT, retained.id] = replace(retained, **change)
++    assert retained_invoice_payment(state, refund) is None
++    assert prepaid_remaining(state, invoice) == prepaid_after_refund_hold(state, invoice) == 0
++
++
++def test_a_hold_on_the_other_receipt_cannot_be_spent_twice(double_capture):
++    state, invoice, refund, retained = double_capture
++    other = replace(refund, id="pending", original_payment_id=retained.id, status="reconciliation_required",
++                    confirmed_at=None, preview_sha256="0" * 64)
++    state.refunds[TENANT, other.id] = other
++    assert retained_invoice_payment(state, refund) is None
++    assert prepaid_after_refund_hold(state, invoice) == 0
++    other.status = "rejected"
++    assert retained_invoice_payment(state, refund) is retained
++    assert prepaid_after_refund_hold(state, invoice) == Decimal("100")
++
++
++def test_the_reason_alone_does_not_replace_a_single_capture(double_capture):
++    state, invoice, refund, retained = double_capture
++    refund.reason_code = "duplicate_charge"
++    invoice.paid_amount = Decimal("105")
++    del state.payments[TENANT, retained.id]
++    assert retained_invoice_payment(state, refund) is None
++    assert prepaid_remaining(state, invoice) == 0
++
++
++def test_an_unknown_full_refund_keeps_the_existing_hold(double_capture):
++    state, invoice, refund, _ = double_capture
++    refund.status, refund.confirmed_at, refund.preview_sha256 = "reconciliation_required", None, "0" * 64
++    state.payments[TENANT, refund.original_payment_id].status = "refund_pending"
++    assert retained_invoice_payment(state, refund) is None
++    assert prepaid_remaining(state, invoice) == Decimal("100")
++    assert prepaid_after_refund_hold(state, invoice) == 0
++
++
++def test_a_partial_reversal_keeps_the_existing_allocation(double_capture):
++    state, invoice, refund, _ = double_capture
++    refund.requested_amount = refund.approved_amount = Decimal("25")
++    refund.allocations = [RefundAllocation("first", Decimal("25"), Decimal("0"), Decimal("0"), "TWD")]
++    state.payments[TENANT, refund.original_payment_id].status = "paid"
++    assert retained_invoice_payment(state, refund) is None
++    assert prepaid_remaining(state, invoice) == prepaid_after_refund_hold(state, invoice) == Decimal("75")
