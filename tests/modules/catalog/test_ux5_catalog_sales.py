@@ -49,6 +49,31 @@ def _prepare_catalog_checkout(platform, *, include_model=True, include_other=Fal
     return catalog, original, view, key, request, handoff, inputs.listings[1].portfolio_ref
 
 
+def test_sale_lookup_tracks_only_the_tenants_published_versions_without_reassessment(platform):
+    s, _, _, customer = platform
+    catalog, original, _, _, _, _, other = _prepare_catalog_checkout(platform)
+    tenant, subject = s.world.tenant_id, customer["customer_id"]
+    source = s.service("M03", "matching_inputs")
+    inputs = source.read(tenant, subject)
+    before = matching_snapshot(s.world, customer)
+    selected = {row.portfolio_ref: (row.listing_version, row.description_version) for row in inputs.listings}
+    assert set(selected) == {MODEL, other}
+    assert not source.blocked_for_sale(tenant, selected)
+    assert source.blocked_for_sale(tenant, {MODEL: (2, "description-v1")}) == {MODEL}
+
+    copy = catalog.advance(copy_for_approval(catalog, original, 2), steps=STEPS[2:])
+    assert source.blocked_for_sale(tenant, selected) == {MODEL}
+    current = {**selected, MODEL: (1, "copy-v2")}
+    assert not source.blocked_for_sale(tenant, current)
+    pause(catalog, copy)
+    assert source.blocked_for_sale(tenant, current) == {MODEL}
+    assert not source.blocked_for_sale(str(uuid4()), current)
+    assert source.read(tenant, subject) == inputs
+    s.world.tick()
+    assert matching_snapshot(s.world, customer) == before
+    assert not catalog.events("portfolio.catalog_reassessment_required")
+
+
 @pytest.mark.parametrize("change", ["pause", "description", "source", "unrelated"])
 def test_checkout_checks_every_selected_version_without_reassessing(platform, change):
     s, _, _, customer = platform
@@ -106,6 +131,11 @@ def test_catalog_pause_prevents_new_subscription_after_selection(platform):
     assert result.body["code"] == "match_handoff_unavailable"
     current = s.call("member-a", "GET", path)
     sales = s.call("sales", "GET", f"/customers/{subject}/available-services").body
+    # A changed request must conflict even when it includes the paused model.
+    for refs in ([MODEL, other], [other]):
+        conflict = s.call("member-a", "POST", path + "/selection", {**request, "portfolio_refs": refs},
+                          headers=key, etag=view.etag, expect=(409,))
+        assert conflict.body["code"] == "matching_idempotency_conflict"
     observed = {
         "handoff_available": m03.subscription_input(tenant, subject, handoff) is not None,
         "member_handoff": current.body["handoff_id"] is not None,
