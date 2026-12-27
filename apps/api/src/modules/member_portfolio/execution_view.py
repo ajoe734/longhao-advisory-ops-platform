@@ -12,6 +12,7 @@ from typing import Any
 from uuid import UUID
 
 from .outcomes import ExecutionOutcome
+from .ports import BenchmarkReference
 
 # The computation only ever reconciles a single-currency TWD account period
 # (outcomes.py's _period_result flags any other value as a "valuation" gap).
@@ -54,17 +55,39 @@ def _correction_kind(revisions: tuple) -> str | None:
     return "other"
 
 
+def _benchmark(ref: BenchmarkReference | None) -> dict[str, Any] | None:
+    if ref is None:
+        return None
+    return {
+        "kind": ref.kind,
+        "reference_id": ref.reference_id,
+        "label": ref.label,
+        "period_start": ref.period_start,
+        "period_end": ref.period_end,
+        "return_bps": ref.return_bps,
+        "policy_status": ref.policy_status,
+    }
+
+
 def project(decision_id: UUID, outcome: ExecutionOutcome) -> dict[str, Any]:
     """Self-reported adoption/execution and provider-verified dealing stay in
     disjoint fields; no caller can combine them into a single disclosed value.
 
     Omits `target`, `access` and raw `fills`/`revisions` evidence. `evidence_ref`
     exposes only the current revision's existing content hash, never the
-    underlying statement.
+    underlying statement. Original and previous revision figures stay beside
+    the corrected revision even when the period changed (G19). Model and pool
+    references sit in disjoint comparison fields and never substitute for
+    member returns (G17).
     """
     current = outcome.current
     period = current.evidence.period if current else None
     version = current.evidence.version if current else None
+    has_prior = len(outcome.revisions) >= 2
+    original = outcome.revisions[0] if has_prior else None
+    original_period = original.evidence.period if original else None
+    previous = outcome.revisions[-2] if has_prior else None
+    previous_period = previous.evidence.period if previous else None
     return {
         "decision_id": str(decision_id),
         "purpose": outcome.purpose,
@@ -90,4 +113,19 @@ def project(decision_id: UUID, outcome: ExecutionOutcome) -> dict[str, Any]:
         "previous_version": version - 1 if version and version > 1 else None,
         "correction_reason": _correction_kind(outcome.revisions) if current else None,
         "evidence_ref": current.evidence.evidence_sha256 if current else None,
+        # G17: member return rate beside separate model / pool references (policy status reflects approval).
+        "member_return_bps": current.member_return_bps if current else None,
+        "return_method_status": current.return_method_status if current else None,
+        "model_reference": _benchmark(outcome.model_reference) if current else None,
+        "pool_reference": _benchmark(outcome.pool_reference) if current else None,
+        # G19: keep original and previous figures (with their own currencies) beside the corrected version.
+        "original_version": original.evidence.version if original else None,
+        "original_net_profit_minor": original.net_profit_minor if original else None,
+        "original_currency": original_period.currency if original_period and original_period.currency in _LEGAL_CURRENCY_CODES else None,
+        "original_period_start": _iso(original_period.start) if original_period else None,
+        "original_period_end": _iso(original_period.end) if original_period else None,
+        "previous_net_profit_minor": previous.net_profit_minor if previous else None,
+        "previous_currency": previous_period.currency if previous_period and previous_period.currency in _LEGAL_CURRENCY_CODES else None,
+        "previous_period_start": _iso(previous_period.start) if previous_period else None,
+        "previous_period_end": _iso(previous_period.end) if previous_period else None,
     }

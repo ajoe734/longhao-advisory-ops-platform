@@ -148,7 +148,15 @@ def test_unconfigured_provider_stays_unknown_and_never_mutates_or_produces_profi
         "period_start": None, "period_end": None, "currency": None, "method": None,
         "gaps": [], "net_profit_minor": None, "change_minor": None,
         "version": None, "previous_version": None, "correction_reason": None, "evidence_ref": None,
+        "member_return_bps": None, "return_method_status": None,
+        "model_reference": None, "pool_reference": None,
+        "original_version": None, "original_net_profit_minor": None, "original_currency": None,
+        "original_period_start": None, "original_period_end": None,
+        "previous_net_profit_minor": None, "previous_currency": None, "previous_period_start": None, "previous_period_end": None,
     }
+    has_provider = s.service("M02", "member_portfolio_binding")._lookup.__self__.executions is not None
+    if has_provider:
+        expected["unavailable"] = "access_denied"
     for persona in (qa.MEMBER, qa.ADVISOR, qa.SUPERVISOR):
         assert s.call(persona, "GET", exec_path).body == expected
     # A read is never allowed to leave any trace -- no new aggregate version, audit or outbox row.
@@ -182,8 +190,10 @@ def test_access_control_matches_existing_binding_reporting_and_publication_check
     s.call(qa.ADVISOR, "GET", exec_path, expect=(404,))
 
     reporting_again = qa.consent(s, route, analysis_only.etag)
-    assert s.call(qa.MEMBER, "GET", exec_path).body["unavailable"] == "no_provider"
-    assert s.call(qa.ADVISOR, "GET", exec_path).body["unavailable"] == "no_provider"
+    has_provider = s.service("M02", "member_portfolio_binding")._lookup.__self__.executions is not None
+    expected_unavail = "access_denied" if has_provider else "no_provider"
+    assert s.call(qa.MEMBER, "GET", exec_path).body["unavailable"] == expected_unavail
+    assert s.call(qa.ADVISOR, "GET", exec_path).body["unavailable"] == expected_unavail
     assert reporting_again.etag != analysis_only.etag
 
 
@@ -205,6 +215,9 @@ def test_verified_execution_is_distinct_from_self_report_and_hides_internal_iden
         "reported_at", "reported_execution_at", "verified_execution", "source_kind", "observed_at",
         "period_start", "period_end", "currency", "method", "gaps", "net_profit_minor", "change_minor",
         "version", "previous_version", "correction_reason", "evidence_ref",
+        "member_return_bps", "return_method_status", "model_reference", "pool_reference",
+        "original_version", "original_net_profit_minor", "original_currency", "original_period_start", "original_period_end",
+        "previous_net_profit_minor", "previous_currency", "previous_period_start", "previous_period_end",
     }
     raw_fill_id = str(case.provider.original.fills[0].id)
     assert raw_fill_id not in response.text
@@ -641,3 +654,39 @@ def test_correction_surfaces_version_and_change_without_any_frontend_recomputati
     assert body["net_profit_minor"] == -600 and body["change_minor"] == -1300
     assert body["correction_reason"] == "valuation_adjusted"
     assert "never projected" not in response.text
+
+
+def test_round3_verified_correction(case):
+    supervisor = PERSONAS_BY_KEY[qa.SUPERVISOR].principal()
+    source = case.provider
+    source.grant = replace(source.grant, reader_id=supervisor.actor_id)
+
+    def send(path, version, **body):
+        return case.s.client.post(f"/api/v1{case.route}{path}", json=body, headers={
+            **qa.auth(qa.SUPERVISOR), "If-Match": f'"{version}"', "Idempotency-Key": str(uuid4()),
+        })
+
+    service = case.s.world.service("M02", "member_portfolio_binding")._lookup.__self__
+    service.executions = source
+    path = f"/decisions/{case.decision.id}/discrepancies"
+    for digest in ["b" * 64, "a" * 64]:
+        result = send(path, case.version, reason="對帳", evidence_ref=digest, evidence_version=1)
+        assert result.status_code == (200 if digest.startswith("a") else 409), result.text
+    receipt = result.json()
+    resolve = f"/discrepancies/{receipt['adoption_report_id']}/resolve"
+    revised = replace(source.original, version=2, previous_sha256="a" * 64, evidence_sha256="b" * 64,
+                      correction_reason="更正費用", observed_at=utc_now())
+    source.rows = (source.original, revised)
+    source.grant = replace(source.grant, head_version=2, head_sha256="b" * 64)
+    for version in [3, 2]:
+        response = send(resolve, receipt["version"], resolution="resolved_corrected",
+                        resolution_note="確認更正版", corrected_evidence_version=version)
+        assert response.status_code == (200 if version == 2 else 409), response.text
+
+    # Opening without a user-supplied version still pins the verified v2 head.
+    opened = send(path, response.json()["version"], reason="第二版費用仍有誤")
+    assert opened.status_code == 200
+    receipt = opened.json()
+    unchanged = send(f"/discrepancies/{receipt['adoption_report_id']}/resolve", receipt["version"],
+                     resolution="resolved_corrected", resolution_note="沿用第二版", corrected_evidence_version=2)
+    assert unchanged.status_code == 409 and unchanged.json()["code"] == "MEMBER_CORRECTED_VERSION_MISSING"

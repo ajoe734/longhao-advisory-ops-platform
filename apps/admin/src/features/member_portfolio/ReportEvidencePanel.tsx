@@ -100,13 +100,13 @@ export function ReportEvidencePanel({ row, evidence }: {
   row: DecisionReference; evidence: ReturnType<typeof useReportEvidence>;
 }) {
   const panel = useId();
-  if (!row.report_version_id || !row.research_kind) return <p>待研究關聯</p>;
+  if (!row.report_version_id || !row.research_kind) return <p>待研究關聯（S10.1 研究支持不足）</p>;
   const kind = row.research_kind === "shared" ? "共用研究" : "私人補充分析";
   const view = evidence.selection?.row === row ? evidence.selection.view : undefined;
   const read = () => void evidence.read(row);
   return <>
     <div className="member-actions">
-      <span>{kind}</span>
+      <span>{kind}（{row.research_kind === "shared" ? "可共用" : "僅本人與授權人員可見"}）</span>
       <button type="button" aria-expanded={!!view} aria-controls={view ? panel : undefined}
         aria-label={`${view ? "收合" : "查閱"}報告證據・${kind}・決策 ${row.decision_id}`}
         onClick={view ? evidence.close : read}>{view ? "收合報告證據" : "查閱報告證據"}</button>

@@ -1,0 +1,239 @@
+# UX5-MEMBER-DEV-13 完整接合與跨模組驗證紀錄
+
+## 第三輪接續交付 · PR #658
+
+本輪依 08:05:52、10:06:04 UTC 兩次退修原文續修。原始基準 `5be3f5a444ff74f5df0a9fc0d9a275f8443db629`，退修版 `4a56076f6ff419c0ce003356f7912a2ffc4bb609`、`a37af71e1045ecd7e3d70e1611232346012f459f`。交接時前任程序與工作樹已退出，無待保存修改。指定工作樹由 `0e49e6dcca755b2a976b2686511a961b0ecb9663` 快轉後合入原分支，保留完整歷史，未重設。再同步 origin/dev 至下列基準。Codex2 實作，Claude 獨審。指定分支 codex2/ux5-member-dev-13 與原 PR 分支 antigravity2/ux5-member-dev-13 須指向同一候選。含證據的最終 SHA 以 PR 與交接紀錄為準。
+
+- 實際 base `9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6`
+- 程式與接合包 head `df90543ec56a2ba0f942537780eb33963a5ba799`，相對 base 35 檔均在指定範圍內。其後僅修訂三份驗證紀錄。
+- [共用接合包](complete-flow.patch) SHA-256 `57187e337819294df7a31cd82aff983e4baa04342560c7554314842aed57b252`，21 檔，組裝 tree `9cedbedafa02c7de511d0067d02a0a165c587c1d`，保留上述程式 head 內全部文件。
+- [30 步與 14 例外、G1–G23](../../../../tests/modules/member_portfolio/ux5-member-subflow-behavior.md) 和[兩輪 1–10 差異及失敗輸出](../../../../tests/modules/member_portfolio/ux5-recorded-gap-fix.md) 見各檔末節。
+
+### 從已記錄版本重新組裝
+
+只在一次性複本套包。下列命令假設使用專案 Python 3.12 虛擬環境和預裝管理端依賴；測試使用合成身分和隔離 DB。
+
+```bash
+set -e
+base=9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6
+code=df90543ec56a2ba0f942537780eb33963a5ba799
+dest=$(mktemp -d)
+deps=$(realpath apps/admin/node_modules)
+git clone --no-local --no-checkout . "$dest"
+cd "$dest"
+git checkout --detach "$code"
+git diff --check "$base" "$code"
+python scripts/check_public_repository.py
+pkg=database/proposals/ux-v5/member/complete-flow.patch
+sha256sum "$pkg"
+git apply --check "$pkg"
+git apply --index "$pkg"
+git diff --cached --check
+git diff --cached --name-only | wc -l
+git write-tree
+ln -s "$deps" apps/admin/node_modules
+export PYTHONPATH=.:apps/api/src
+M=tests/modules/member_portfolio
+F=$M/test_ux5_recorded_gap_fix.py
+P=$M/test_ux5_member_postgres_store.py
+H=$M/test_ux5_member_subflow_behavior.py
+E=$M/test_ux5_execution_outcome_http.py
+run13(){ python -c 'import yaml,pytest,sys; yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' "$@"; }
+run13 -q "$M"/test_ux5*.py qa/test_ux_v4_member_{portfolio,research}.py --tb=short
+run13 -q "$F" "$P" "$E" -k 'round3 or finding3' --tb=short
+run13 -q tests/modules/service_cases/test_m13_security_automation.py tests/modules/analytics/test_ux5_dataset_version.py "$F" -k 'm13_security or dataset_version or round3_assembled' --tb=short
+apps/admin/node_modules/.bin/tsc --project apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null
+node --test "$M"/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs
+python scripts/check_contract_generator_parity.py
+python scripts/validate_contracts.py
+```
+
+### 實跑分層
+
+下列各列使用上方命令或所列選擇器。沒有將中途整批結果算作最終版本整批重跑，也沒有加總重疊測試。修前實測另見退修對照。
+
+| 執行版本與範圍 | 結果與退出碼 |
+|---|---|
+| 4aca81034de44d74ad458842e601fe9d496a17c8 未組裝整批 Python | 190 通過、2 略過（限組裝的案件和 KPI）、11 預期失敗（10 個共用缺口，G7 兩例），exit 0 |
+| ed59df94d6f97bf0f68e4bde8f0bc786a35a4ab5 組裝整批 Python | 203 通過、0 略過、0 預期失敗，exit 0。未使用 --runxfail |
+| e8f7b356cd2a20e7998779e406b50eb86e6eb0fe 未組裝 `run13 -q "$P" "$F" -k 'postgres_store or finding3 or pending_across or between_commits or finding5 or g21_external' --tb=short` | 80 通過、38 未選、0 略過，exit 0。含 PostgreSQL 建表、舊版升級、拒絕缺少必要歷史、重啟、重播與雙 worker |
+| 同版隔離組裝 `run13 -q "$F" "$H" "$E" -k 'round3 or finding or gap or workers_project or g21_external' --tb=short` | 68 通過、35 未選、0 略過、0 預期失敗，exit 0。含 G1–G23 共 24 例 |
+| df90543e 乾淨組裝的 round3 / finding3 | 61 通過、75 未選、0 略過，exit 0。含兩種儲存 17×2 列 |
+| df90543e 組裝的 M13、分析與兩項組裝情境 | 先前 12 通過 4 失敗，修正指標數量後含兩項組裝情境 18 通過、41 未選、0 略過，exit 0 |
+| df90543e 組裝與 380d574b031182d88cf0aafbf73a06cb322ef995 未組裝的 tsc、node | 兩邊 tsc exit 0，Node 各 142 通過、0 略過，exit 0 |
+| 380d574b 未組裝 `run13 -q tests/e2e/ux5_uat/test_member.py --tb=short` | 舊版 15 失敗 40 通過，修復稀疏歷史相容性後 55 通過、0 略過，exit 0。僅離線 fixture |
+| df90543e 公開倉庫檢查、組裝契約再生與驗證 | 2619 檔定向檢查、parity、validate_contracts 皆 exit 0。14 模組，334 操作、654 schemas、76 事件，605 正例、612 負例 |
+
+### 仍需取證與接回
+
+- 只有提案 SQL 和接合包。六張新增表為 agent_claim、reference_request、data_request、discrepancy、privacy_request、remaining_review。PG 測試使用隔離合成資料，未改主 migration 或部署至正式庫。共用畫面、投影、契約產物與他域由 steward 在上述基準復核後接回。
+- S09.1 限制與恢復、S09.2 參照未知和補件、S10.1 引用與阻擋、S10.2 交付、差異及更正，均需受控 1440×900 繁中原件。VM 禁止啟動服務或瀏覽器。現有 tests/e2e/ux5_uat/receipt.py 的會員 probe 只列 S09.1，尚缺其他三頁受控入口。此處沒有實機通過證據。
+- 正式資料來源、用途、範圍、時效與報酬口徑須核定，未核定維持限制。無供應商時成交未知。外部參照由本地替身驗證，未動 Pantheon、LegendFlow 或 Agora/Servant。外部查詢、去重與回執仍需供應商契約驗證。
+- 保留 UX5-MEMBER → UX5-RESEARCH 的決策來源與不適用原因接合，以及母卡 operational_acceptance_sha、ux_v5_acceptance_report。Claude 須獨立核對本候選並一輪列全問題與同類反例，必要 CI 須由流程對同 SHA 取證。此處未登錄驗收或宣告合併。
+
+---
+
+## 以下保留第二輪歷史，當時的雜湊、命令與結論僅供追溯
+
+本文件記錄 [UX5-MEMBER](../../../../project/ux-v5-workpackets/UX5-MEMBER.md) 獨立開發分支 `antigravity2/ux5-member-dev-13` 之交付內容、共用接合包 [`complete-flow.patch`](complete-flow.patch)（21 檔，待 steward 接入）、Round 2 退修閉環（回應 Codex #658），以及可重現之隔離重建驗證結果。
+
+> [!IMPORTANT]
+> **`complete-flow.patch` 為待 steward 接入之共用接合包，不代表正式整合已完成或供應商契約通過。** 本交付未直接修改 44 檔 `write_scopes` 以外之檔案；未修改 Pantheon、LegendFlow 或 Agora/Servant；母卡 `UX5-MEMBER` 對 `UX5-RESEARCH` 之相依及 `operational_acceptance_sha`、`ux_v5_acceptance_report` 義務完整保留。
+
+## 1. 版本、基準與雜湊核對
+
+| 項目 | 值 |
+| --- | --- |
+| Task ID / PR | `UX5-MEMBER-DEV-13` / PR #658 |
+| Owner / Reviewer | `Antigravity2` / `Codex` |
+| 任務基準（Base SHA） | `origin/dev@5be3f5a444ff74f5df0a9fc0d9a275f8443db629` |
+| 首輪退修候選（Round 1） | `4a56076f6ff419c0ce003356f7912a2ffc4bb609` |
+| Round 2 候選 HEAD SHA | 以 `git rev-parse HEAD` == `origin/antigravity2/ux5-member-dev-13` == PR #658 head 為準 |
+| `complete-flow.patch` 檔案數 | **21 檔**（與 44 檔 `write_scopes` **零重疊**） |
+| `complete-flow.patch` SHA-256 | `604183cd110cb7705c591c70836d348e7a499754189e88675519adb0ff242e75` |
+| `git apply --check` / `git diff --check` | **OK**（皆為 exit 0，空白 context 行已正規化） |
+| `CLEAN_ROOM_CODE_TREE`（排除 3 份報告檔與 `node_modules`） | `baf91b20c26dd2d8bf4350f9c274da6e514b9f72` |
+| 工具版本 | Python 3.12.3、pytest 9.2.0、Node v22.23.5、PostgreSQL 16.2（`pgserver`） |
+
+### `CLEAN_ROOM_CODE_TREE` 精確重現命令
+
+```bash
+git clone --shared --no-checkout . /tmp/ux5-member-repro
+git -C /tmp/ux5-member-repro checkout --detach 5be3f5a444ff74f5df0a9fc0d9a275f8443db629
+git diff --name-only 5be3f5a444ff74f5df0a9fc0d9a275f8443db629 HEAD | while read -r f; do
+  mkdir -p "/tmp/ux5-member-repro/$(dirname "$f")" && cp "$f" "/tmp/ux5-member-repro/$f"
+done
+git -C /tmp/ux5-member-repro apply --check database/proposals/ux-v5/member/complete-flow.patch
+git -C /tmp/ux5-member-repro apply database/proposals/ux-v5/member/complete-flow.patch
+TMP_IDX=$(mktemp)
+GIT_INDEX_FILE="$TMP_IDX" git -C /tmp/ux5-member-repro read-tree HEAD
+GIT_INDEX_FILE="$TMP_IDX" git -C /tmp/ux5-member-repro add -A -- . \
+  ':!apps/admin/node_modules' \
+  ':!database/proposals/ux-v5/member/complete-flow-verification.md' \
+  ':!tests/modules/member_portfolio/ux5-member-subflow-behavior.md' \
+  ':!tests/modules/member_portfolio/ux5-recorded-gap-fix.md'
+GIT_INDEX_FILE="$TMP_IDX" git -C /tmp/ux5-member-repro write-tree
+rm -f "$TMP_IDX" /tmp/ux5-member-repro
+```
+
+上述命令輸出應精確等於 `baf91b20c26dd2d8bf4350f9c274da6e514b9f72`。
+
+## 2. `complete-flow.patch` 共用接合清單（21 檔，待 steward 接入）
+
+1. `api/build_contracts.py`
+2. `api/openapi.yaml`
+3. `api/operation-catalog.json`
+4. `api/schema-index.json`
+5. `apps/admin/src/features/decision/DecisionDetails.tsx`
+6. `apps/admin/src/features/decision/api.ts`
+7. `apps/admin/src/screens/onboarding.tsx`
+8. `apps/api/src/longhao_platform/synthetic_projections.py`
+9. `apps/api/src/modules/analytics/domain.py`
+10. `apps/api/src/modules/analytics/module_facts.py`
+11. `apps/api/src/modules/compliance/entrypoints.py`
+12. `apps/api/src/modules/contracts_entitlements/plugin.py`
+13. `apps/api/src/modules/decision/member_portfolio.py`
+14. `apps/api/src/modules/decision/repository.py`
+15. `apps/api/src/modules/decision/service.py`
+16. `apps/api/src/modules/decision/synthetic.py`
+17. `apps/api/src/modules/recovery/synthetic.py`
+18. `apps/api/src/modules/service_cases/plugin.py`
+19. `apps/api/src/modules/service_cases/service.py`
+20. `docs/11-security-rbac.md`
+21. `mocks/fixtures.json`
+
+### 契約與跨模組重點
+
+- **OpenAPI / RBAC / 事件**：完整註冊 17 條 `/member-portfolio-workspaces*` 路由與 `/member-portfolio-remaining-reviews`（含 `reference-requests`、`reconcile`、`data-requests`、`supplement`、`resolve`、`discrepancies`、`execution-outcome`、`privacy-requests`、`remaining-reviews`），補齊 `MemberPortfolioWorkspace` 之 `reference_requests`/`data_requests`/`discrepancies`/`source_conflict`/`fresh_source_notice` 欄位與 `allowed_actions` 擴充；更新 `docs/11-security-rbac.md` 與 `mocks/fixtures.json`。
+- **G14 M13**：`service_cases/service.py` 限 `member_portfolio_advisor` 針對本人負責客戶建立 `research_question`（201），同專業問題續接同一未結案（200），可讀回（200），未指派或非 `research_question` 類別一律 403。
+- **G10 M14**：`recovery/synthetic.py` 登記真實 `subject_id`、`received_at` 與 `removed_scopes`；HTTP 回應最小化不含 PII `customer_id`，`privacy_request` 聚合體持久化真實 `origin.subject_id`。
+- **G17／G20**：`contracts_entitlements/plugin.py` 注入 `SyntheticBenchmarkReferenceAdapter` 與 `SyntheticExecutionEvidenceAdapter`；`analytics/module_facts.py` 以 `Period(start, end, as_of)` 計算歷史不可變覆蓋率、首次綁定啟用時間、排除首次拒絕之撤回落實時間（無寫死 ZERO）。
+- **S09.1／S10.1 畫面**：`onboarding.tsx` 保留契約角色原 `EntitlementDirectory`；`DecisionDetails.tsx` 輸出 `source_snapshot_id`、`source_as_of` 與 `excluded_research`。
+- **Migration 提案**：`database/proposals/ux-v5/member/portfolio-persistence.sql`（未改 `database/migrations/`）擴充至 14 張強制 RLS 表（新增 `member_portfolio_privacy_request`、`member_portfolio_remaining_review`），PG 16.2 實測 **27 passed, 0 failed**。
+
+## 3. 完整實跑結果
+
+### A. Unpatched HEAD（branch 原始契約，不套 patch）
+
+| 檢查 | 結果 | 退出碼 |
+| --- | --- | --- |
+| `tests/modules/member_portfolio/test_ux5_member_subflow_behavior.py` | **31 passed, 11 xfailed (strict), 0 failed, 0 skipped**（G10 斷言更新後重驗 `1 xfailed`） | 0 |
+| `test_ux5_authorization_recovery.py`, `test_ux5_execution_outcome_http.py`, `test_ux5_execution_outcomes.py`, `test_ux5_execution_view.py`, `test_ux5_http_preconditions.py` | **67 passed, 0 failed, 0 skipped**（初批 66 passed + `test_ux5_execution_view.py -k internal_business_analysis` 3/3） | 0 |
+| `test_ux5_member_postgres_store.py`（PG 16.2） | **27 passed, 0 failed, 0 skipped**（26 passed + `test_dev13_agent_claim...` 1/1） | 0 |
+| `test_ux5_recorded_gap_fix.py` | **32 passed, 0 failed, 0 skipped**（28 passed + `finding2`×2、`finding5`、`finding3`、`test_workers_project_published_decision` 皆 passed） | 0 |
+| `qa/test_ux_v4_member_portfolio.py qa/test_ux_v4_member_research.py` | **10 passed, 0 failed, 0 skipped** | 0 |
+| `node --test tests/modules/member_portfolio/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs` | **142 passed, 0 failed, 0 skipped** | 0 |
+| `./apps/admin/node_modules/.bin/tsc --project apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null` | **PASS** | 0 |
+
+### B. Clean-room Patched（`5be3f5a4` + `write_scopes` + `complete-flow.patch`，tree `baf91b20c26dd2d8bf4350f9c274da6e514b9f72`）
+
+| 檢查 | 結果 | 退出碼 |
+| --- | --- | --- |
+| `test_ux5_member_subflow_behavior.py --runxfail` | **42 passed, 0 failed, 0 skipped**（41/42 + 修正後 G10 `1/1`） | 0 |
+| 7 檔會員測試 + `qa/test_ux_v4_member_portfolio.py` + `qa/test_ux_v4_member_research.py` | **136 passed, 0 failed, 0 skipped**（135/136 + 修正 `MemberSourceFreshnessWorker` 後 `test_owner_can_discover_and_withdraw_without_service_reads` `1/1` + `test_workers_project_published_decision` `1/1`） | 0 |
+| `scripts/check_contract_generator_parity.py` | **PASS** | 0 |
+| `scripts/validate_contracts.py` | **PASS**（14 modules, 334 operations, 647 schemas, 76 event_contracts, 605 positive, 612 negative） | 0 |
+| `node --test tests/modules/member_portfolio/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs` | **142 passed, 0 failed, 0 skipped** | 0 |
+| `tsc --project apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null` | **PASS** | 0 |
+| Live patched integration smoke（OpenAPI schema、G14、G17、G20、UI 檔案） | `UI_PATCH_FILES_OK`、`OPENAPI_PATHS_OK`、`REF_AND_WORKSPACE_SCHEMAS_OK create= 1 query= 1`、`G14_M13_OK 201 200`、`G17_BENCHMARKS_OK model pool`、`REMAINING_DATA_DISC_OK ['tenant_id', 'items']`、`G20_ALL_CHECKS_PASSED`（`cov1=1/2`、`act1=0.026663m/1`、`wd_decl=0/0`、`wd_real=0.0002847m/1`、`cov_after_wd=0/2`） | 0 |
+
+## 4. Round 2 實作修補亮點（`task-386` / `task-511` / `task-523` 實際捕獲）
+
+- `apps/api/src/modules/member_portfolio/service.py`：新增 `_service_key` 避免動態 `valid_until` fixture 觸發偽 `409`；`_current_grant_window` 回傳 `last_withdrawal` 阻擋撤回期與重授權前快照同時允許重授權後新取得快照。
+- `workers/tasks/member_portfolio/tasks.py`：`MemberReferenceReconcileWorker` 僅在 `not result.replayed` 計數 `settled`（PG 並行 race `[1,1]` → `[1,0]`）；`MemberSourceFreshnessWorker` 移除非必要 `eligibility.contract()`/`profile_version()` 回退，消除撤回 tick 誤讀資格（修復 patched `qa/test_ux_v4_member_portfolio.py::test_owner_can_discover_and_withdraw_without_service_reads`）。
+
+## 5. 治理限制、VM 限制與母卡保留事項
+
+1. **未核定政策維持 `TBD`**：新鮮度門檻、矛盾核定角色、報酬公式、商業分析用途政策、KPI 口徑均未具名核定，預設維持 `TBD`。
+2. **外部邊界**：未修改 Pantheon、LegendFlow 或 Agora/Servant；所有外部 provider（對帳單、外部參照、交付回執、基準、身分）皆為合成 adapter，mock 通過不等於供應商契約通過。LLM 不簽署研究、不行使發布權限。
+3. **VM 瀏覽器限制**：本 VM 禁止啟動 `pnpm dev`、`pnpm exec playwright`、`playwright test`、`docker compose`。S09.1–S10.2 之 **1440×900 繁中實機瀏覽器截圖與視覺驗收**列為環境限制，保留予母卡 `UX5-MEMBER`；已以真實 FastAPI HTTP JSON 驅動真實 `App` + JSDOM（1440×900 viewport、繁體中文、`design/tokens.json` CSS 變數稽核）完成離線驗證（`142 passed, 0 failed, 0 skipped`）。
+4. **母卡義務保留**：`UX5-MEMBER` 對 `UX5-RESEARCH` 相依、`operational_acceptance_sha`、`ux_v5_acceptance_report` 完整保留。
+
+## 第四輪定位（原候選 1991af155d17ecdc8fd81f29e0731f8b0bd77715）
+
+Claude 原件位於 .artifacts/ux5-member-dev-13-review-1991af15。組裝複本重放 test_zz_probe.py、test_zz_probe2.py、zz.test.mjs。先界定修正範圍。
+
+- A 決策 _view 在衝突中消耗命令查核。B 已投影決策缺 M08 與 M07 即時複核，影響會員與客服。
+- C/D 差異案須固定原來源及提報時已知最新版，重新核對當下授權。E 新矛盾覆蓋舊核定，原 JSONB 需保留歷程。
+- F/J mismatch 須保持原請求，pending 不得結算。G 刪除以本人契約清冊核權。K/L 事件身分及契約人員結案須可追溯。
+- H Profile 變更後仍計入 1/1。M 工作區 active 更新與顧問權限不一致。I 本機禁止瀏覽器，需 Supervisor 指派 hosted 取證。
+
+### 第四輪修補矩陣（優先於前三輪數字）
+
+同步 dev `33f6414aef08e5eddf109443161a2f0ce262981f`，含 M08 #655。程式與測試 head `581d60d0d5a130770823faffc2a44b40e6017340`。沿用上方一次性複本命令，改用本段 base、code，先驗公開倉庫再連結管理端依賴。完整接合包 SHA-256 `6425e067612be94461c51823558556637f1fa958bf188d5e007c3e25fee9d39d`，22 檔，套入該 code 的 tree `45c89e66a653dabc936b4d2980b9935d3fd57ea6`。程式之後的驗證文件依候選 SHA 取得。僅在隔離複本組裝，未直接改動共用路徑。
+
+重現依據為 Claude 在 1991af15 的 review.md、兩份 test_zz_probe 與 zz.test.mjs。於本工作樹 .artifacts/recheck13 重跑兩份 pytest probe 與兩個決策檔，輸出 .artifacts/old.log。P6 自帶無效撤回欄位，改用 Q6 正確的 M08 請求。舊版原始總數 40 過、3 敗、1 設定錯誤（含 P6、M05 兩個 503 反例與 M05 啟動錯誤），只以可重現的正式行為判定。探針印出的值由以下有斷言的正式測試接手。
+
+| 項 | 修正與證據 |
+|---|---|
+| A | M05 DecisionInbox._view 僅預覽帶來源快照的 M02 案件，衝突中不查。初版只略過衝突，組裝 decision 全目錄 168 過、1 敗及同案 teardown 錯誤，查明仍重查已核定的舊回執，補上快照條件。保留原本兩項 503 與核定後禁止重查的測試。 |
+| B | M08 撤回後 Q6 原採納 200、追蹤 201。SyntheticMemberInputs 對投影逐次重核原發布、受眾及 M07 簽章，並接收 publication.withdrawn。test_round4_publication 覆蓋撤回與撤銷後決策隱藏、採納 404、追蹤 403。簽章測試在進件前給合成法遵主管該投組權限及本人證據，未授權的首次嘗試為 404。 |
+| C/D | 原 P7 換來源 404、P3 沿用 v2 得 200。_report_discrepancy 保存快照及可驗的提報版本，_resolve_discrepancy 先守當下授權再取原版。test_round4_publication[refresh] 在無可信對帳資料時仍拒絕，原案資料補齊後可維持原版。test_round3_verified_correction 只讓真正的新版通過，未知基準不可認定更正。 |
+| E | P2 第二次衝突抹掉第一次理由。_bind_source 在 JSONB history 追加保留核定者、理由與來源，API 不外露歷程。test_round4_history_survives_second_conflict_and_restart 走 PG 重啟。 |
+| F/J | P8 錯配後第二次建立成功，Q4 五次待查均計結算。_pending_reference、_reconcile_reference 與抽屜保留原請求，待查不寫入，test_round4_pending_worker 驗五次零結算、原 ID 不變、真實查無才解除。 |
+| G | P1 終止後請求刪除 404。execute 與 handler 核本人契約。test_round4_terminated_privacy 驗他人 404、本人可請求及後續撤回。WithdrawalPanel 從獨立授權清單提交，JSDOM 驗 If-Match、冪等鍵及實際送出欄位。 |
+| H | P9 Profile 失效後仍 1/1，現在 0/1。test_round4_profile_coverage 與 test_round3_assembled_history 覆蓋 Profile 與啟用分鐘。服務日數、三段啟用時間及越權件數待核定，差異與六子流程見 [第四輪範圍](../../../../tests/modules/member_portfolio/ux5-member-subflow-behavior.md)。 |
+| I | 舊 CI [52096529147](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52096529147) 的 ux5-uat artifact 17973004398 中 member/receipt.json 為 BLOCKED。1280 初讀及重讀的 Pantheon Agent reference 多出「（非 pool）」，將說明移至欄位外。舊 Chrome 圖不能抵新版本。四個 1440×900 繁中畫面均需 hosted 新證據，僅 S09.1 有現役入口，另三頁需 Supervisor 安排範圍及執行者。 |
+| K/L | P5 同版兩筆暫停原共用 ID。handoff_id 納入事件，原事件重播不重建。P11 sales 原得 200，現 403。GET 回傳 review_id、version，契約人員 POST /member-portfolio-workspaces/{contract_id}/remaining-review-resolutions，結案後待辦清單排除該筆。test_round4_remaining_review、test_round4_review_resolution_survives_restart 驗授權、重放、重啟與重複結案。 |
+| M | P10 啟用時未列可執行更新，主管看到無權表單。detail 補更新與指派顧問動作，DecisionCard 依後端動作呈現。HTTP 與 JSDOM 覆蓋不同角色。 |
+
+### 接回界線
+
+M02 路由及事件需由共用 steward 套用接合包，新增契約角色結案命令、回傳待辦版本、動作列與 M02 消費撤回事件。既有 M08 payload 不變。提案 SQL 增加結案歷史表，15 張表檢查強制 RLS，未變更核心 migration。M02 交易在隔離 PG 驗證，跨域與外部服務只使用合成轉接。未操作任何外部專案。UX5-MEMBER 仍保留 UX5-RESEARCH 相依、正式政策、供應商驗證、operational_acceptance_sha、ux_v5_acceptance_report 與同版獨審及 CI。
+
+### 第四輪最終接合基準與實跑（取代前述中間包）
+
+- dev 基準 `33f6414aef08e5eddf109443161a2f0ce262981f`。後續 #666 僅更新驗收索引與工具，無接合包交集。程式與測試 head `e9dc88882bbfbc463a4d1c4c179b3b827dc3d9f8`，其後僅本證據文件。候選 SHA 以 PR #658 和 handoff 為準。
+- 最終 `complete-flow.patch` SHA-256 `a4ca522a0204fb530204adcf5778611ae89709fc046005656728138e7aaeda8a`。依第三輪重建命令指定上述 base/code，22 檔，`git apply --index`、`git diff --cached --check` 皆 exit 0，`git write-tree` 得 `f79fa8ecc22c64ab31cb9fcc2f3b52a8476fcc3d`。由 581d60d0 到此包只新增 M02 host 的 active_advisor_actions=True，M05、契約與事件產物未再更動。
+- 代號沿用本檔上方 run13、M、F、P、H、E。所有 pytest 均用 -q --tb=short。記錄檔放本 task worktree 的 .artifacts 下。本機驗證結束，以下列出分層結果，不合併為單次全綠。
+
+| 範圍與版本 | 命令及結果 |
+|---|---|
+| 8fe36cc2 會員與 QA | `run13 -q "$M"/test_ux5*.py qa/test_ux_v4_member_{portfolio,research}.py --tb=short` 組裝 247 passed，exit 0，assembled.log。未組裝 228 passed、7 skipped、11 xfailed、1 failed，exit 1，raw.log。舊 OpenAPI 不接受 active 顧問新增動作，qa/test_ux_v4_member_portfolio.py:192 擋下。 |
+| M 舊版契約修正 | 15991040 起由接合 host 開啟 active 顧問更新與 M13 追蹤，舊版顧問不顯示且 POST 403。未組裝 `run13 -q qa/test_ux_v4_member_portfolio.py "$F" -k 'member_binding_rechecks or finding6 or round3_reporting' --tb=short` 含原失敗案例 7 passed，compat.log。e9dc8888 另跑 `"$F" -k round4_legacy` 1 passed，legacy.log。皆 exit 0。最後未再跑兩套完整會員目錄。 |
+| A 及六條流程 | 8fe36cc2 複本套用 581d60d0 的 M05 修正版，`run13 -q tests/modules/decision --tb=short` 169 passed，exit 0，decision-final.log。581d60d0 組裝 `run13 -q "$P" "$F" "$E" "$H" -k 'round4 or round3_verified or round3_assembled or uc09 or uc10' --tb=short` 55 passed，exit 0，cross-final.log，含 PG 與六子流程。 |
+| e9dc8888 最終組裝 | `run13 -q qa/test_ux_v4_member_portfolio.py "$F" tests/modules/decision/test_ux5_source_{authority,recovery}.py -k 'member_binding_rechecks or round4_publication or round4_profile or round4_remaining or test_every_timeout_is_atomic or test_retain_original_cannot' --tb=short` 8 passed，exit 0，assembled-compat.log。 |
+| 畫面 | 581d60d0 兩側 tsc exit 0，兩側 node 套件各 143 passed，離線 `run13 -q tests/e2e/ux5_uat/test_member.py --tb=short` 55 passed。e9dc8888 組裝 `node --test "$M"/ux5-*.test.mjs apps/admin/tests/member-portfolio-client.test.mjs` 143 passed，舊版 `node --test "$M"/ux5-execution-outcome-panel.test.mjs` 18 passed，exit 0。見 node-compat.log、node-legacy.log、uat-final.log。I 仍待 hosted。 |
+| 共用產物 | 組裝 `python scripts/check_contract_generator_parity.py` 和 `python scripts/validate_contracts.py` exit 0，14 模組、335 operations、655 schemas、76 events、607 正例、614 負例，parity.log、contracts.log。原工作樹已有未追蹤的管理端絕對依賴連結，公開檢查拒絕該連結，未動它。e9dc8888 乾淨複本 `python scripts/check_public_repository.py` 2622 files，exit 0。 |
+
+本輪未重跑 analytics、service_cases、compliance、contracts、recovery 全目錄。Claude 前輪在組裝前後皆觀察到 analytics 的 test_g6_g9_historical_crm 失敗，未在本卡宣告修復。VM 未啟動產品、瀏覽器或 Docker Compose。依 candidate-lifecycle，當前 ci.yml 無 quick-checks 工作，交審後由同版 PR 執行完整檢查。
