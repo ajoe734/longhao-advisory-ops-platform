@@ -1480,6 +1480,16 @@ class FakeGitHub:
         return self.add_run("pull_request", {**dict.fromkeys(QUICK, conclusion), **dict.fromkeys(FULL, "skipped")},
                             conclusion=conclusion)
 
+    def profile_runs(self):
+        """Reconstruct the two six-job PRs (#623 and #638) on a single fixture commit."""
+        self.pr["url"] = f"https://github.com/{self.REPO}/pull/638"
+        jobs = dict.fromkeys(FULL, "success")
+        previous = self.add_run("pull_request", jobs, head_branch="claude2/ux5-profile",
+                                pull_requests=[{"number": 623}])
+        self.now += timedelta(minutes=55)
+        current = self.add_run("pull_request", jobs, pull_requests=[{"number": 638}])
+        return previous, current
+
     def gh(self, args, **_):
         self.calls.append(args)
         ok = lambda data="": subprocess.CompletedProcess(["gh", *args], 0, json.dumps(data) if data != "" else "", "")
@@ -1552,6 +1562,23 @@ class CheckEvidenceTests(unittest.TestCase):
     def read(self):
         observation = github_bus.candidate_pr_observation(self.hub.REPO, 5)
         return github_bus.candidate_check_status(self.hub.REPO, observation)
+
+    def test_same_sha_pr_rollup_keeps_only_the_current_pr_after_its_own_full_pass(self):
+        self.hub = FakeGitHub("d078df9baa3fadc5781067c8426b54ebf5cdaf04", "codex/ux5-profile")
+        previous, current = self.hub.profile_runs()
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+        self.assertEqual(len(observation["statusCheckRollup"]), 12)
+        for first in (previous, current):
+            with self.subTest(first=first["head_branch"]):
+                observation["statusCheckRollup"].sort(key=lambda c: github_bus.action_run_id(c) != first["id"])
+                result = github_bus.candidate_check_status(self.hub.REPO, observation)
+                self.assertEqual((result["ci_status"], result["ci_run_url"]), ("success", current["html_url"]))
+                self.assertEqual(result["full"]["run_id"], current["id"])
+                rows, runs = github_bus.latest_workflow_checks(observation)
+                self.assertEqual(runs, [current])
+                self.assertCountEqual([row["name"] for row in rows], FULL)
+                self.assertEqual({github_bus.action_run_id(row) for row in rows}, {current["id"]})
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
 
     def test_every_required_job_must_succeed_on_this_sha(self):
         for event in ("workflow_dispatch", "pull_request"):
@@ -1895,6 +1922,26 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.handoff()
         self.sync()
         self.approve()
+
+    def test_same_sha_two_prs_sync_only_the_approved_generation_once(self):
+        _, current = self.hub.profile_runs()
+        self.handoff()
+        binding = self.task()["candidate_review_handoff"]
+        for _ in range(2):
+            self.assertEqual(self.shown(self.sync()), ("review", "success", "not_run", "success"))
+        self.assertEqual(self.hub.merges, 0)
+        self.approve()
+        self.assertEqual(self.sync()["status"], "integrating")
+        accepted = self.sync()
+        self.assertEqual((accepted["status"], accepted["merge_sha"]), ("acceptance", "e" * 40))
+        self.assertEqual(accepted["candidate_review_handoff"], binding)
+        self.assertEqual({key: accepted[key] for key in binding}, binding)
+        self.assertEqual((accepted["reviewed_sha"], accepted["ci_sha"]), (self.sha, self.sha))
+        self.assertEqual((accepted["ci_run_url"], accepted["full_check_run_url"]), (current["html_url"],) * 2)
+        for _ in range(3):
+            self.assertEqual(self.sync(), accepted)
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
+        self.assertEqual(len(self.events("candidate_auto_merge_requested")), 1)
 
     def test_quick_pass_review_one_full_check_then_merge(self):
         self.hub.quick_run()
