@@ -1,5 +1,11 @@
 """UC-11-D/F. A self-service extension pays for one specific period."""
 from datetime import timedelta
+from longhao_platform.synthetic_seed import iso
+from qa.test_ux_v4_crm import call, generate
+from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import (
+    at, ends_at, enrol, feed, native, opportunities, originals, s, work_items,
+)
+from tests.modules.crm.termination import termination_request
 
 from tests.modules.ux5_subscription.test_ux5_subflow_behavior import (
     _advance_clock, _monthly_renewal, harness,
@@ -36,3 +42,24 @@ def test_paid_extension_retires_only_the_previous_period(harness, monkeypatch):
     second = next(e for e in h.m02_state().entitlements.values() if e.contract_service_id == period.id)
     next_term = crm.source_inputs.renewal(tenant, cid, second.id, h.now)
     assert (next_term.successor_contract_id, next_term.payment, next_term.payment_id) == (None, "none", None)
+
+
+def test_registered_nonrenewal_stops_sales_before_paid_service_ends(s, monkeypatch):
+    member = enrol(s, monkeypatch, "standard")
+    customer, cid = member["customer_id"], member["contract_id"]
+    original, rights = originals(s, member)
+    at(s, ends_at(rights) - timedelta(days=20))
+    signal, = native(s, "S05", customer)
+    feed(s, monkeypatch, signal)
+    path = f"/contracts/{cid}"
+    notice = termination_request(
+        s, customer, cid, requested_at=iso(s.now), effective_at=original["service_ends_at"],
+        reason_code="customer_no_renewal", refund_evaluation_required=False,
+    )
+    etag = call(s, "contract-operator", "GET", path).etag
+    call(s, "contract-operator", "POST", path + "/termination", notice, etag)
+    row, = generate(s, "S05").body["decisions"]
+    assert (row["reason"], row["handler"]) == ("non_renewal_registered", "contract_operations")
+    assert not opportunities(s, customer)
+    assert all(item["state"] == "completed" for item in work_items(s, customer) if item["worklist"] == "renewal")
+    assert originals(s, member)[1] == rights

@@ -798,7 +798,7 @@ def test_d_step1_a_contract_already_renewed_opens_nothing_and_needs_no_offer(des
     case = desk.case(opportunity)
     assert case["renewal"]["successor_contract_id"] == successor
     assert case["assessment_blockers"] == ["already_renewed", "need_confirmation_required"]
-    desk.contact(opportunity)
+    desk.refused("already_renewed", opportunity, "record_outcome", outcome="contacted", next_step="確認")
     desk.refused("already_renewed", opportunity, "recommend")
     # Nobody had opened a case for this one.
     fresh = desk.signal("S05", service_ends_at=NOW + timedelta(days=20))
@@ -1166,3 +1166,39 @@ def test_f_retire_unowned_reminder_once(desk, change):
     assert item["state"] == "completed"
     assert desk.service.sweep_worklists(tenant).updated == 0
     assert desk.todos(signal.customer_id) == [item]
+
+
+def test_f_registered_termination_overrides_retention_and_manual_reminders(desk):
+    signal = desk.signal("S05", service_ends_at=NOW + timedelta(days=14),
+                         demand=DemandEvidence(new_id(), "cancellation", "合成取消要求", NOW))
+    contracted(desk, signal)
+    desk.feed.renewals[signal.current_contract_id] = RenewalFacts(
+        signal.service_ends_at, "manual", termination_registered=True)
+    desk.service.sweep_worklists(desk.actors.tenant_id)
+    assert not desk.todos(signal.customer_id)
+    row, = desk.generate("S05")
+    assert (row["reason"], row["handler"]) == ("non_renewal_registered", "contract_operations")
+    assert not desk.state.opportunities
+
+
+def test_f_retention_requires_fresh_interest_before_an_offer(desk):
+    signal = desk.signal("S05", demand=DemandEvidence(new_id(), "dissatisfaction", "合成服務不滿", NOW))
+    desk.feed.renewals[signal.current_contract_id] = RenewalFacts(signal.service_ends_at, "automatic")
+    decision, = desk.generate("S05")
+    opportunity = decision["opportunity_id"]
+    desk.refused("need_confirmation_required", opportunity, "recommend")
+    desk.contact(opportunity)
+    assert desk.act(opportunity, "recommend").data["recommended_at"]
+    desk.feed.renewals[signal.current_contract_id] = RenewalFacts(
+        signal.service_ends_at, "automatic", termination_registered=True)
+    assert desk.case(opportunity)["outreach_exclusion"] == "non_renewal_registered"
+
+
+def test_f_finance_hold_prevents_reconfirmation_after_complaint(desk):
+    signal, opportunity = desk.opened("S05")
+    complaint = desk.complaint(signal.customer_id)
+    desk.now += timedelta(hours=1)
+    desk.complaint(signal.customer_id, solved=True, case_id=complaint)
+    desk.feed.renewals[signal.current_contract_id] = RenewalFacts(signal.service_ends_at, "manual", "unknown", new_id())
+    assert desk.case(opportunity)["allowed_actions"] == ["close_failed"]
+    desk.refused("payment_result_unknown", opportunity, "record_outcome", outcome="contacted", next_step="確認")
