@@ -2128,3 +2128,32 @@ git archive "$tree" apps/admin | tar -xC "$d"
 ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
 node --test --test-name-pattern="$pattern" "$d/$f"
 ```
+
+### 11.40 UC-04-D S04.1 原契約查閱權
+
+起點 92b3f9553f3c1af5eab692a67dd89ef245d5adc5，修正 a04e621cef4ca69b2adb452b02d4b35b18096684，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480，共同基準 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6。
+
+- subscriptions/http.py 的進度查詢允許 company_acceptor、cms_operator。依 config/rbac-matrix.csv 與 contracts_entitlements/service.py 的 get_contract，契約另限本人或 contract_operator。SubscriptionApplicationScreen 傳入會員身分與角色，ProgressPanel.tsx 的 LoadedProgress 原先無條件連到 preceding_contract_id。原契約、conditions 目前契約與 CaseSummary 並行契約現共用 canReadContract，無權者仍看得到原案號。未更動 API、事件、授權服務或 migration。
+- Node v22.23.5。apps/admin/tests/subscription-change.test.mjs 在 JSDOM 掛載正式畫面，模擬進度及承接 HTTP 回覆。舊版僅加測試，2 過 2 敗，退出 1，承接與 CMS 人員多出原契約 href。修後 4 過，會員與契約營運可開啟三種連結，四者均無寫入。兩組回歸 103 過，tsc 通過，dev 合成樹 d8e9af810ce9405fca96f2934f54c3c66ec4c68a 定向 4 過。修後均退出 0，無略過。
+- §11.34–36 財務與歸屬跨卡修補、G14 仍待接回。未鎖候選，operational_acceptance_sha、ux_v5_acceptance_report 待正式 PG16、Windows、1440×900 瀏覽器、完整 CI 及合併後驗收。未啟動服務。
+
+在修正提交根目錄重跑，首個 node 指令預期失敗。
+
+```bash
+f=apps/admin/tests/subscription-change.test.mjs
+old=$(mktemp -d)
+git archive HEAD^ apps/admin | tar -xC "$old"
+cp "$f" "$old/$f"
+ln -s "$(realpath apps/admin/node_modules)" "$old/apps/admin/node_modules"
+node --test --test-name-pattern='S04.1 contract navigation' "$old/$f"
+node --test --test-name-pattern='S04.1 contract navigation' "$f"
+(cd apps/admin && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false)
+set -eo pipefail
+tree=$(git merge-tree --write-tree HEAD b922c77ee17be4fad2eca39dbaf1cd60c9a6e480)
+echo "$tree"
+d=$(mktemp -d)
+git archive "$tree" apps/admin | tar -xC "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+node --test --test-name-pattern='S04.1 contract navigation' "$d/apps/admin/tests/subscription-change.test.mjs" | tail -10
+```
