@@ -259,3 +259,28 @@ Python 3.12.3、pytest 9.2.0、Node 22.23.5。程式與測試版本為 `4adf9262
 - **外部邊界**：所有外部 provider（Pantheon、對帳單、交付回執、身分）均為合成 adapter；未修改 Pantheon、LegendFlow 或 Agora/Servant；mock 通過不等於供應商契約通過。
 - **業務政策**：新鮮度門檻、報酬公式、商業用途與 KPI 口徑維持 `TBD` 可配置預設值。
 - **母卡保留**：`UX5-MEMBER` 對 `UX5-RESEARCH` 相依、`operational_acceptance_sha`、`ux_v5_acceptance_report` 維持保留。
+
+## DEV-13 第三輪逐項回覆（保留第二輪編號）
+
+對應 08:05:52 與 10:06:04 UTC 兩次退修。舊版依上表保留，以下為接續 a37af71e1045ecd7e3d70e1611232346012f459f 的增量。執行版本、命令與退出碼見[接合驗證](../../../database/proposals/ux-v5/member/complete-flow-verification.md)。[流程與 G 項對照](ux5-member-subflow-behavior.md)逐行列出重現選擇器。這裡的編號沿用退修原文。
+
+重現點為 2db1692f237eaa5680385b92baac32ff5dc5654d。舊包套在 0fdd0d1f 時 analytics/domain.py 的 DEFINITIONS 已新增 direction，僅將舊包的三項指標插入新清單末端以解決 context 衝突。隔離組裝後使用 Portfolio 的 activate、receive、publish、workspace_decision 與當次版本、獨立鍵。重播測試另刻意沿用原鍵。先跑以下兩項才改服務，第一項 exit 1，輸出 `19 failed, 6 passed, 58 deselected`，第二項 exit 1，無交付查詢權仍有按鈕。後續另補重啟、競爭及缺少必要欄位案例。
+
+```bash
+M=tests/modules/member_portfolio
+python -m pytest -q "$M"/test_ux5_{recorded_gap_fix,member_postgres_store}.py -k 'round3 or finding3' --tb=short
+node --test --test-name-pattern='DEV-13' "$M/ux5-execution-outcome-panel.test.mjs"
+```
+
+| 編號 | 修正前實測 | 修改位置與界線 | 修正後回歸（測試名稱片段） |
+|---|---|---|---|
+| 1 | 已綁定再申請仍成功，過期、矛盾也能建立 | member_portfolio/service.py 的 _request_reference 與 detail 同步拒絕已有組合，先提交唯一請求 | round3_matrix、competing_mapping、dev13_agent_claim。兩庫先綁、先申請、同時競爭保留單一結果，衝突 409 或過期版本 412，提交失敗無外送 |
+| 2 | 即時結算 ETag 3 對 GET 4，兩階段間撤回得到 (1, 412) | _dispatch_reference_creation 重核授權與主體，回傳已結算版本，未知只查原請求 | reference_receipt、withdraw_between_commits 得 (0, 409)，subject_change_before_dispatch、pending_across_withdrawal、g21_external 及 PG 重啟雙 worker。重新授權後原主體才可查詢 |
+| 3 | 無指派的 advisor 加契約角色可見 authorization | detail 用與 portfolio 相同的可讀條件 | finding3 使用 member_portfolio_advisor，覆蓋 operator、supervisor、單角色、撤回與讀取中變更。G4、G5 保留已指派者可見過期來源的對照 |
+| 4 | 首次通知失敗後再執行兩次回 [0, 0] | workers/tasks/member_portfolio/tasks.py 成功回呼後才記版本 | retry_restriction 得 [1, 0]，finding4 及 UC09-B 保留矛盾與恢復後禁止補送 |
+| 5 | grant、withdraw 被判成 delete，同版兩筆刪除共用 ID，兩個 consumer 皆執行 | consumer.py 依事件工作區版本和授權版關聯請求，handoff_id 含請求 ID。共用 store 鎖或 PG 交易 advisory lock，插件以 tenant 讀 outbox | event_replay 正逆序、retry_after_review_commit、finding5。跨程序外部成功但本機未記錄時，仍需接收端依固定 ID 去重 |
+| 6 | 不存在的證據得 (200, 4)；移除 REPORTING 後仍可見；撤回或無 provider 可結案 | service.py 列表、詳情與命令重驗本人、決策、目的及證據鏈 | round3_reporting 得 (409, 3)，撤權後清空、列表 403。verified_correction 拒錯摘要與 v3，接受連接 v1 的 v2。dev13_agent_claim 驗拒絕不耗版及重啟後歷史 |
+| 7 | 續案無旗標、異題併案、撤回後仍可讀寫 | 接合包 service_cases 的 plugin.py 與 service.py 依有效指派、客戶、契約、出版與問題判定 | assembled_cases 得 201、200 continued、異題 201，撤回後寫 403 讀 404。合規歷史保留 |
+| 8 | 政策過期仍計 1，第二次矛盾與同版刪除改寫歷史 | 接合包 analytics/module_facts.py 按 as_of 重播、套用有效窗、只取撤回回執 | assembled_history 兩段覆蓋均 0，刪除不改撤回。新增三指標後原上限 13 另造成四例失敗，產生器及產物改為 16，跨模組 18 過 |
+| 9 | 補件固定文案、恢復後無結案、差異無更正、交付固定 v1 | MemberPortfolioScreen.tsx 和 types.ts 用獨立動作、實填補件與更正、實際 delivery_version，區分續案 | DEV-13 以 JSDOM 操作與 FastAPI 驗傳值及權限。S09.1、S09.2、S10.1、S10.2 均缺 1440×900 繁中實機原件 |
+| 10 | 舊接合包套新基準衝突，組裝需強制忽略預期失敗 | complete-flow.patch 重新產生，product_gap 只在未接合時標記，移除手動重投影 | 組裝用正常 pytest，另驗契約與 21 檔重建。供應商、受控瀏覽器與獨審、同版 CI 仍各自取證 |
