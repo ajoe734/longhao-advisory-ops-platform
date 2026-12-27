@@ -392,3 +392,8 @@ run_cases tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py
 node --test apps/admin/tests/source-opportunity.test.mjs
 python3 scripts/validate_contracts.py
 ```
+
+- d19a1856 上述六組 pytest 依序退出 0。CRM、v4 與年度 206 passed，排除 1 項重複的 Node 封裝。v5 QA 四組互斥篩選依序 16、16、26、24 passed（各 deselected 66、66、56、58），涵蓋全部 82 項。例外 20 passed，包含 4 項 test_gap 重現既有跨模組缺口。合計 308 passed，無 skip 或 xfail。每組均有 TestClient 使用 httpx 的棄用警告。
+- K1、K2 及後繼契約的 16 組與付款對照 16 組全部通過。結果含原因、處理者、續期資料一致，重跑歷程不增加，零新機會。跨期一小時至七天未扣款保持異常，補扣後待同步再已續。G3 另驗期初後補扣直接開通。人工到期對照通過。
+- Node 22.23.5 jsdom S11.1–3 與契約驗證於 d8a590ac 啟動，均退出 0。14 passed、0 skipped，含權限、結果未知與恢復。契約 321 operations、634 schemas、76 events、584 正例、597 負例。本輪無前端、契約或遷移變更。git merge-tree --write-tree HEAD origin/dev 對 423b9079a68d6175e3a73fc34d47acb5d93732ae 無衝突。
+- 最終候選見 PR #619 與 handoff。ci.yml 無 quick-checks，按 candidate-lifecycle 以本機檢查交審。operational_acceptance_sha、ux_v5_acceptance_report 待合併後取證。VM 未跑 hosted 1440×900 瀏覽器、PG、完整 CI 或外部供應商驗收。畫面命令沿用上文 hosted Chrome 流程。未變更正式政策、核准設定或供應商。
