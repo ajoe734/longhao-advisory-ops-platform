@@ -1102,7 +1102,9 @@ def _m13_fulfillment_evidence_index(state, tenant: str):
 
     receipts_by_id: dict[str, list[Any]] = defaultdict(list)
     receipts_by_case: dict[str, list[Any]] = defaultdict(list)
-    for rec in getattr(state, "idempotency", {}).values():
+    for key, rec in getattr(state, "idempotency", {}).items():
+        if isinstance(key, tuple) and key and key[0] != tenant:
+            continue
         if (rec.tenant_id != tenant or rec.error is not None
                 or rec.response_status not in {200, 201}
                 or rec.operation not in {"record_service_fulfillment", "correct_fulfillment_time"}
@@ -1167,11 +1169,11 @@ def _verify_m13_case_fulfillments(
         fid = val.get("id")
         if not isinstance(fid, str) or fid not in case_row_ids:
             valid = False
-            if rec.operation == "correct_fulfillment_time":
-                rec_ts = _parse_m13_iso(val.get("recorded_at"))
-                corr_target = val.get("corrects_id")
-                if isinstance(corr_target, str) and corr_target and (rec_ts is None or rec_ts <= cutoff):
-                    tainted_target_ids.add(corr_target)
+            if isinstance(fid, str) and fid:
+                tainted_target_ids.add(fid)
+            corr_target = val.get("corrects_id")
+            if isinstance(corr_target, str) and corr_target:
+                tainted_target_ids.add(corr_target)
 
     row_valid: dict[str, bool] = {}
     children_by_parent: dict[str, list[str]] = defaultdict(list)
@@ -1277,9 +1279,26 @@ def _verify_m13_case_fulfillments(
 
     adjacency: dict[str, set[str]] = defaultdict(set)
     for r in case_rows:
-        if isinstance(r.corrects_id, str) and r.corrects_id in case_row_ids:
-            adjacency[r.id].add(r.corrects_id)
-            adjacency[r.corrects_id].add(r.id)
+        if isinstance(r.corrects_id, str) and r.corrects_id:
+            if r.corrects_id in case_row_ids or r.corrects_id in tainted_target_ids:
+                adjacency[r.id].add(r.corrects_id)
+                adjacency[r.corrects_id].add(r.id)
+        for rec in receipts_by_id.get(r.id, ()):
+            val = rec.response_value
+            corr_target = val.get("corrects_id")
+            if isinstance(corr_target, str) and corr_target and (
+                corr_target in case_row_ids or corr_target in tainted_target_ids
+            ):
+                adjacency[r.id].add(corr_target)
+                adjacency[corr_target].add(r.id)
+    for rec in case_receipts:
+        val = rec.response_value
+        fid = val.get("id")
+        corr_target = val.get("corrects_id")
+        if isinstance(fid, str) and fid and isinstance(corr_target, str) and corr_target:
+            if fid in case_row_ids or corr_target in case_row_ids or fid in tainted_target_ids:
+                adjacency[fid].add(corr_target)
+                adjacency[corr_target].add(fid)
 
     tainted_seeds = set(tainted_target_ids) | {
         r.id for r in case_rows
@@ -1333,11 +1352,9 @@ def _reconstruct_m13_case_at_cutoff(
             or updated_at < created_at):
         return (max(1, ver_cur) if type(ver_cur) is int else 1, None, None, None)
 
-    if updated_at <= cutoff:
-        cat = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
-        return ver_cur, ver_cur, item.status, cat
-
-    if ver_cur <= 1:
+    if ver_cur == 1 and updated_at != created_at:
+        return 1, None, None, None
+    if updated_at > cutoff and ver_cur <= 1:
         return 1, None, None, None
 
     ver_info: dict[int, dict[str, Any]] = {}
@@ -1370,7 +1387,9 @@ def _reconstruct_m13_case_at_cutoff(
     unverified_corr_audit_vers: set[int] = set()
 
     # 1. Idempotency receipts (full timeline).
-    for rec in getattr(state, "idempotency", {}).values():
+    for key, rec in getattr(state, "idempotency", {}).items():
+        if isinstance(key, tuple) and key and key[0] != tenant:
+            continue
         if (rec.tenant_id != tenant or rec.error is not None
                 or rec.response_status not in {200, 201}
                 or not isinstance(rec.response_value, dict)):
@@ -1387,6 +1406,13 @@ def _reconstruct_m13_case_at_cutoff(
             if type(ver) is not int or not (1 <= ver <= ver_cur) or st not in M13_CASE_STATES:
                 continue
             info = _entry(ver)
+            if ver == ver_cur and (
+                st != item.status
+                or ("category" in val and val.get("category") != item.category)
+            ):
+                info["conflict"] = True
+                timeline_conflict = True
+                continue
             raw_updated = val.get("updated_at")
             u_ts = _parse_m13_iso(raw_updated)
             c_ts = rec.completed_at if _is_aware_dt(rec.completed_at) else None
@@ -1425,6 +1451,10 @@ def _reconstruct_m13_case_at_cutoff(
             if type(ver) is not int or not (2 <= ver <= ver_cur) or st not in {"assigned", "waiting_customer"}:
                 continue
             info = _entry(ver)
+            if ver == ver_cur and st != item.status:
+                info["conflict"] = True
+                timeline_conflict = True
+                continue
             hist = val.get("history")
             raw_last = (
                 hist[-1].get("recorded_at")
@@ -1457,6 +1487,9 @@ def _reconstruct_m13_case_at_cutoff(
             if val.get("case_id") != item.id:
                 continue
             ver = val.get("version")
+            if type(ver) is int and ver > ver_cur:
+                timeline_conflict = True
+                continue
             if (type(ver) is int and 1 <= ver < ver_cur
                     and _is_aware_dt(rec.completed_at)
                     and created_at <= rec.completed_at <= updated_at
@@ -1486,6 +1519,10 @@ def _reconstruct_m13_case_at_cutoff(
             info["states"].add("new")
             if isinstance(ev.payload, dict) and "category" in ev.payload:
                 ev_cat = ev.payload.get("category")
+                if ver == ver_cur == 1 and ev_cat != item.category:
+                    info["conflict"] = True
+                    timeline_conflict = True
+                    continue
                 info["categories"].add(ev_cat if isinstance(ev_cat, str) and ev_cat in CASE_CATEGORIES else None)
         elif ev.event_type == "support.case_resolved":
             info["auth_ts"].append(ev.occurred_at)
@@ -1825,6 +1862,8 @@ def _reconstruct_m13_case_at_cutoff(
     dispatches_pre, dispatches_post, disp_valid, disp_post_at_updated = _split_store(
         scoped(getattr(state, "response_dispatches", {}), tenant), "created_at",
     )
+    if fulfillment_index is None:
+        fulfillment_index = _m13_fulfillment_evidence_index(state, tenant)
     pre_fulfs, post_fulfs, _active_fulfs, fulf_valid, fulf_post_at_updated = _verify_m13_case_fulfillments(
         state, tenant, item, cutoff, index=fulfillment_index,
     )
@@ -1856,6 +1895,41 @@ def _reconstruct_m13_case_at_cutoff(
             corrs_pre = min(raw_len, len(unverified_corr_audit_vers - ({1} | pre_vers)))
 
     stores_valid = int_valid and disp_valid and fulf_valid and corrs_valid
+
+    has_side_conflict = any(side.get(v) == "conflict" for v in ver_info if v >= 2)
+    if updated_at <= cutoff:
+        rows_by_case, _rows_by_id, receipts_by_id, receipts_by_case, _audit_by_id, _outbox_by_id = fulfillment_index
+        case_fulf_rows = rows_by_case.get(item.id, ())
+        case_fulf_receipts = list(receipts_by_case.get(item.id, ()))
+        for r in case_fulf_rows:
+            case_fulf_receipts.extend(receipts_by_id.get(r.id, ()))
+        fulf_ts_conflict = any(
+            not _is_aware_dt(r.recorded_at) or not (created_at <= r.recorded_at <= updated_at)
+            for r in case_fulf_rows
+        ) or any(
+            rec_ts is None
+            or not (created_at <= rec_ts <= updated_at)
+            or not _is_aware_dt(rec.completed_at)
+            or rec.completed_at < rec_ts
+            for rec in case_fulf_receipts
+            for rec_ts in (_parse_m13_iso(rec.response_value.get("recorded_at")),)
+        )
+        has_state_conflict = any(info["state_conflict"] for info in ver_info.values())
+        updated_at_contradicted = (
+            timeline_conflict
+            or v1["conflict"]
+            or has_side_conflict
+            or has_state_conflict
+            or not int_valid
+            or not disp_valid
+            or fulf_ts_conflict
+            or not corrs_valid
+        )
+        if updated_at_contradicted:
+            return 1, None, None, None
+        cat = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
+        proven = ver_cur if stores_valid else None
+        return ver_cur, proven, item.status, cat
 
     # 10. Compute ver_at_cutoff and proven_version.
     pre_unversioned = [e for e in unversioned_events if e[0] <= cutoff]
@@ -1893,7 +1967,6 @@ def _reconstruct_m13_case_at_cutoff(
         proven_version = ver_at_cutoff
 
     # 11. Reconstruct category at cutoff (fail closed on conflict or unproven unsafe ops).
-    has_side_conflict = any(side.get(v) == "conflict" for v in ver_info if v >= 2)
     first_post_ver = min(post_vers | {ver_cur})
     occupied_before_first_post = (
         1
@@ -2086,6 +2159,7 @@ def _m13_case_at_cutoff(
     cutoff: datetime,
     *,
     receipt_source: AnnualReviewReceiptPort | None = None,
+    fulfillment_index=None,
 ) -> tuple[int, str | None, str | None]:
     """Reconstruct an M13 ServiceCase's (version, status, category) as of cutoff without leaking later mutations.
 
@@ -2094,7 +2168,7 @@ def _m13_case_at_cutoff(
     unaccounted version gap).
     """
     ver_at_cutoff, _proven_version, status, category = _reconstruct_m13_case_at_cutoff(
-        state, tenant, item, cutoff, receipt_source=receipt_source,
+        state, tenant, item, cutoff, receipt_source=receipt_source, fulfillment_index=fulfillment_index,
     )
     return ver_at_cutoff, status, category
 
@@ -3300,11 +3374,13 @@ class ModuleFacts:
     @staticmethod
     def _complaints(state, tenant, period, receipt_source: AnnualReviewReceiptPort | None = None):
         rows = []
+        fulf_index = _m13_fulfillment_evidence_index(state, tenant)
         for item in scoped(state.cases, tenant):
             if item.created_at > period.as_of or not period.contains(item.created_at):
                 continue
             ver, status, category = _m13_case_at_cutoff(
-                state, tenant, item, period.as_of, receipt_source=receipt_source,
+                state, tenant, item, period.as_of,
+                receipt_source=receipt_source, fulfillment_index=fulf_index,
             )
             is_complaint = category == "complaint"
             ref = Evidence(
