@@ -172,7 +172,6 @@ def onboard_customer(s: Seeder, config: dict[str, Any], member: str, display_nam
     out["application_id"] = application
     if salesperson:
         out.update(_follow_up(s, customer, salesperson))
-        s.now = datetime.now(timezone.utc)
 
     # customer signs the contract package (M02 signing session + provider callback)
     esign = _consent(s, customer, "electronic_signing", "electronic signing consent")
@@ -327,6 +326,8 @@ def _follow_up(s: Seeder, customer: str, salesperson: str) -> dict[str, Any]:
         "needs_summary": "客戶想訂閱年度研究服務，詢問報告頻率與通知方式", "next_action": "協助完成申辦",
         "next_action_due_at": iso(s.now + timedelta(days=1)), "outcome": "proposal_requested",
     }, etag=opportunity.etag)
+    # Direct callers also use the seed clock for the next payment webhook.
+    s.now = datetime.now(timezone.utc)
     return {"opportunity_id": opportunity.body["id"], "sales_activity_id": activity.body["id"]}
 
 
