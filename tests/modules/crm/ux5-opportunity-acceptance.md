@@ -343,3 +343,13 @@ python3 -m pytest -q --tb=short --rootdir=. "$probe"
 | --- | --- |
 | 9fd28bfb 僅新增測試，產品為 5b142ea7 | `python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py -k 'j1 or j2'` 退出 1，10 failed、2 passed、35 deselected。J1 三種結果均無新增決策，來源移除後清單仍為 automatic_renewal，缺同意者跨期無決策。J2 三種未收足情形誤判 paid_pending_activation，合計付清及未決對照通過。 |
 | J1 3aa8f16e22bb6657277a8791b7c81198cb64c792 | `python3 -m pytest -q --tb=short -x qa/test_ux_v5_opportunity.py -k 'j1 or f_n01'` 退出 0，8 passed、39 deselected。ux_sources._renewal_changed 讀現況，生成時比對 SourceDecision.renewal_snapshot，保留同原因不同付款的更新與原事件歷程。 |
+| J2 c0d755d3f722e2f9dfd4e0f96823f0e928d62d58、回歸 86ecb0102d9587860412cf7d4f92d719b1de1625 | synthetic_sources.SyntheticSourceInputs.renewal 核對同帳單 paid_amount 與 total_amount。qa/test_ux_v5_opportunity.py 使用 tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py 的可指定金額付款輔助函式，涵蓋部分成功、成功與失敗兩種順序、兩筆收足、部分加未決。J1 同時核對固定來源事件與移出清單後的原事件，另驗同約修約的 M02 tick。 |
+| S11.2 與 S11.1–3 回歸 | apps/admin/src/features/crm/sourceLabels.ts 區分款項未收足與已付款。apps/admin/tests/opportunity_bridge.py 提供兩種合成付款金額。Node 22.23.5 執行 `node --test apps/admin/tests/source-opportunity.test.mjs` 退出 0，14 passed、0 skipped。第 13、14 項確認兩種處理指示、原付款 ID 與禁止報價。 |
+| 契約與整合 | `python3 scripts/validate_contracts.py` 退出 0，321 operations、634 schemas、76 events、584 正例、597 負例。dev 基點 991d0cf8cdb4fe0717008e928b6dc0a28cfb1599，`git merge-tree --write-tree HEAD origin/dev` 對 5be3f5a444ff74f5df0a9fc0d9a275f8443db629 無衝突。 |
+
+本輪整體驗證版本為 dc97dc5e7e8dc6156df45b6717318eafb260b618，後續僅補本文。兩組 pytest 首次用預設 Python YAML 解析器時耗時過長，手動中止（各退出 2），以下改用 PyYAML CSafeLoader 從頭執行相同案例。沿用上述環境變數。
+
+```bash
+python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short qa/test_ux_v4_crm.py qa/test_ux_v5_opportunity.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py tests/modules/crm tests/modules/service_cases/test_ux5_crm_annual_lifecycle.py -k 'not test_opportunity_screens'
+python3 -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short qa/test_ux_v5_subscriptions.py qa/test_ux_v4_finance.py tests/modules/ux5_subscription tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py tests/modules/analytics/test_ux5_analytics_subflow_behavior.py
+```
