@@ -281,3 +281,27 @@ node --check "$W/ux5-governance-queues.test.mjs"
 - b4de7a6c phase-full.log 為 238 過、0 略過、2 警告，490.71 秒，exit 0。含 14 項 test_pg16_*、跨程序、撤回、更正、簽章撤銷與隔離。僅合成 provider，未變更 migration、API 或事件契約。
 
 R2 請 Supervisor 核對 UX5-OPS 後將 apps/api/src/modules/recovery/sources.py 加入本卡，或安排 OPS 同步。該檔物件仍為 a6f2287b7346d46575a8a719a360df4c91cc6f5b。上列來源包的 ops/all.patch 於 b4de7a6c 執行 git apply --check 成功，尚未套用。接續須同時覆核結構化查原回覆、信封歸屬、拒收不開新調查與原碼顯示。此版未交審，保留同版 CI、獨審、母卡 UC-08-B、M09 還原與外部驗收。
+
+## 12/27 R2 追查人工查原信封與交接
+
+Claude 退修版 fc09f01d，前一版 7349de8ddb3603796945738da72f80cc170f1040。本次反例版 76e57e7df78a79a85d86f461656e1564c566e189，與 PR #655 及遠端分支核對一致。共同基準 a301d025fe2fdd580435f43d5635fa2fc9989b36，核對 origin/dev 423b9079a68d6175e3a73fc34d47acb5d93732ae。
+
+- 僅接回第 26 輪 ops/all.patch 的 test_recovery_workers.py，另加跨租戶信封。透過正式撤回事件的 worker、授權 API、查原與交接檢查，broker 為合成替身。
+- 分支上的 RecoverySources.lookup 僅比對字串 accepted。測試第 186 行證實不同租戶、不同版本及本機回執遺失均誤報 succeeded。結構化 unavailable 漏標不可用。另六例在第 328 行清單查 ID 時 KeyError，含內部碼碰撞與舊自由文字。_integration_rows 未標 prior_anomaly，_history_only 因無既有調查而隱藏。
+- 下列隔離對照只在無遠端的暫存副本載入 OPS 來源檔。補丁 SHA256 為 4eafe3d5cbc665f37ceb239e871b8542a88b8d65248add3875896d39606fc9b4。分支、#644 與上述 dev 的來源檔物件均為 a6f2287b7346d46575a8a719a360df4c91cc6f5b，隔離副本為 d1c408e8ac7f0056d0e8ec95856a5101192ba6c9。接回時只需來源檔，避免重套測試。
+
+```bash
+export PYTHON="$R/.venv/bin/python"
+D="$R/.artifacts/ux5-delivery-1227-26"
+W=tests/modules/recovery
+bash "$R/.artifacts/ux5-recovery-1227-22/test.sh" "$W/test_recovery_workers.py" -k 'publication_receipt or withdrawal_lookup_stop'
+tmp=$(mktemp -d)
+git archive 76e57e7d | tar -x -C "$tmp"
+(cd "$tmp" && git init -q &&
+ git apply --include=apps/api/src/modules/recovery/sources.py "$D/ops/all.patch" &&
+ bash "$D/test.sh" "$W/test_recovery_workers.py" "$W/probe_ux5_open_gaps.py" qa/test_ux_v4_recovery.py)
+```
+
+- 分支 .artifacts/rev/r2-new-red.log 為 7 敗、10 未選、2 警告，exit 1。git diff --check origin/dev...HEAD 通過。
+- 隔離副本 .artifacts/rev/r2-isolated.log 為 59 過、0 略過、2 警告，322.40 秒，exit 0。含 19 碼清單、查原及交接，新 7 例及既有拒收、授權異動、退款和交付復原。此結果只適用於含 OPS 單檔的副本。
+- 本輪沒有變更正式產品、契約或 migration，未重跑 PG16 與前端。分支仍缺 sources.py 授權及實作，需 Supervisor 協調 UX5-OPS，並確認草稿與 Claude 獨審無衝突。待正式接回再跑同版回歸、獨審與 CI。保留 UX5-DELIVERY UC-08-B、M09 還原及外部驗收。
