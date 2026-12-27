@@ -359,3 +359,18 @@ flow(){ python -m pytest -q tests/modules/member_portfolio/test_ux5_member_subfl
 | G21 | `flow uc09_a_e02_gap_an_external_reference_request_can_be_traced` | 通過 | 通過 |
 | G22 | `flow uc09_b_e02_gap_staff_see_fresh_data_that_may_not_be_used` | 通過 | 通過 |
 | G23 | `flow uc10_a_n01_gap_the_analyst_sees_the_member_snapshot_behind_the_decision` | 預期失敗 | 通過 |
+
+### 第四輪複驗範圍（接續上述 30 步、14 例外及 G1–G23）
+
+| 子流程 | 本輪差異及回歸入口 |
+|---|---|
+| UC-09-A | G2、G21 的建立錯配鎖定與原請求查詢見 `test_round4_pending_worker`。S09.2 在錯配時只提供查原請求。 |
+| UC-09-B | G4、G5 過期與撤權回歸保留。G6 啟用中可請求更新，G8 第二次矛盾仍保留首筆核定，見 `test_round4_history_survives_second_conflict_and_restart`。 |
+| UC-09-C | G9、G10 終止後本人申請、契約人員結案與交接隔離見 `test_round4_terminated_privacy`、`test_round4_remaining_review`、`test_round4_review_resolution_survives_restart`。 |
+| UC-10-A | G11、G12 的預覽僅讀具 M02 快照的非衝突案件。M05 既有 503、歷史回放及原始證據回歸均保留。 |
+| UC-10-B | G12–G14 的發布撤回、簽章撤銷、採納與專業追蹤共用當下發布權威。見 `test_round4_publication`。 |
+| UC-10-C | G18 以原始快照和當時可驗版次處理，見 `test_round3_verified_correction` 及 `test_round4_publication[refresh]`。G20 只完成下述暫行口徑。 |
+
+**G20 待核定差異**　依 UX5-MEMBER 工作包，服務日數覆蓋率需要逐日有效權益、Profile 及授權歷史、業務日界與部分日計算規則。現有轉接只提供即時 Profile 及權益，因此顯示期末契約快照，當下授權失效不得計入可用，不能還原過往逐日覆蓋率。啟用時間目前計契約生效至首次綁定的總分鐘，契約完成、資料可用、mapping 可用三段仍缺獨立事件時間與核定歸因。撤回目前量到停止使用交接的延遲，撤回後越權使用件數仍缺跨模組使用紀錄與去重口徑。資料缺口不得填成零。三項均保留待政策核定與上游歷史接合。完整覆蓋表的 G20 通過欄只表示原有指標測試通過。
+
+詳細命令、版本、實跑結果與未驗項見 [本輪接合紀錄](../../../database/proposals/ux-v5/member/complete-flow-verification.md)。
