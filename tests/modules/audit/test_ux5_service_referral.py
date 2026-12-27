@@ -1,0 +1,1461 @@
+"""UC-14-D step 6 -> UC-20-B/C service-case major-deficiency referral tests.
+
+Uses the real M13 ``ServiceCaseService`` and the real M14 ``AuditService`` (with
+``ServiceReferralService`` on the same command bus/store), replacing only the
+clock and external providers. Zero mocks of business logic, zero skipped tests,
+zero xfails. Synthetic identities and fake providers only.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import threading
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
+from longhao_platform.types import Command, PlatformError, Principal, utc_now
+from modules.audit.service import (
+    FINDING,
+    PLAN,
+    REMEDIATE,
+    REVIEW,
+    WORKPAPER,
+    AuditService,
+)
+from modules.audit.service_referral import (
+    ACCEPT,
+    LINKED_FINDING,
+    PENDING_TRIAGE,
+    POLICY_METADATA,
+    POLICY_STATUS,
+    RECEIVE,
+    REJECT,
+    REJECTED,
+    M13ServiceCaseQueryAdapter,
+    ServiceReferralService,
+    ServiceReferralSourceEvent,
+    m13_staff_read_context,
+    referral_id_for,
+)
+from modules.service_cases.automation import LocalDraftingAssistant
+from modules.service_cases.domain import (
+    ActorContext,
+    DependencyUnavailableError,
+    ForbiddenError,
+    wire_time as m13_wire_time,
+)
+from modules.service_cases.fulfillment import COMPLAINT, QualifiedHandler
+from modules.service_cases.ports import (
+    FakeChannelBindings,
+    FakeContactEvidence,
+    FakeIntegrationKeys,
+    FakeKnowledgeBase,
+    FakeObjectAssetStore,
+    FakeRefundOutcomes,
+    FakeSuppressionRequests,
+    FakeTechnicalResults,
+    FakeWorkTimes,
+)
+from modules.service_cases.repository import InMemoryRepository
+from modules.service_cases.service import ServiceCaseService
+from modules.service_cases.synthetic_fulfillment import FakeServiceQualifications
+from qa.test_ux_v4_audit import operating_proof
+from tests.modules.audit.test_ux5_finding_extension import DECIDE, REQUEST
+from tests.modules.audit.test_ux5_population_lock import (
+    LEAD,
+    PLAN_ID,
+    REVIEWER,
+    Plan as SampledPlan,
+    selected,
+)
+from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender
+
+OWNER = PERSONAS_BY_KEY["audit-service-owner"].principal()
+OTHER_AUDITOR = Principal(
+    UUID("71d4e3f2-0b55-4b7b-9a0b-7f05e1e0f123"),
+    SYNTHETIC_TENANT_ID,
+    "unassigned-auditor@synthetic.invalid",
+    frozenset({"internal_auditor"}),
+)
+CROSS_TENANT_AUDITOR = Principal(
+    LEAD.actor_id,
+    UUID("00000000-0000-0000-0000-0000000000aa"),
+    "other-tenant-auditor@synthetic.invalid",
+    frozenset({"internal_auditor"}),
+)
+AGENT = PERSONAS_BY_KEY["service-agent"].principal()
+SUPERVISOR = PERSONAS_BY_KEY["service-supervisor"].principal()
+SALES = PERSONAS_BY_KEY["sales"].principal()
+MEMBER = PERSONAS_BY_KEY["member-a"].principal()
+PROVIDER_KEY_ID = "fake-msg-key"
+PROVIDER_SECRET = b"synthetic-webhook-secret-0123456789"
+
+
+def _day(offset: int) -> str:
+    return (utc_now().date() + timedelta(days=offset)).isoformat()
+
+
+def _ctx(principal: Principal, *, principal_type: str = "staff", customer_id: str | None = None) -> ActorContext:
+    return ActorContext(
+        tenant_id=str(principal.tenant_id),
+        actor_id=str(principal.actor_id),
+        roles=principal.roles,
+        principal_type=principal_type,
+        customer_id=customer_id,
+    )
+
+
+def _webhook_signature(secret: bytes, ts: str, nonce: str, raw_body: bytes) -> str:
+    body_hash = hashlib.sha256(raw_body).hexdigest()
+    message = f"{ts}\n{nonce}\nPOST\n/webhooks/service-response-receipts\n{body_hash}".encode("utf-8")
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+class RealM13Fixture:
+    """Real M13 ``ServiceCaseService`` with fake clock and external ports only."""
+
+    def __init__(self) -> None:
+        self.tenant = str(SYNTHETIC_TENANT_ID)
+        self.now = datetime(2026, 12, 27, 8, 0, 0, tzinfo=timezone.utc)
+        self.repo = InMemoryRepository()
+        self.assets = FakeObjectAssetStore()
+        self.kb = FakeKnowledgeBase()
+        self.kb_source = self.assets.store(self.tenant, "synthetic approved kb")
+        self.kb.approve(self.tenant, "kb-v1", self.kb_source)
+        self.bindings = FakeChannelBindings()
+        self.channel_binding_id = str(uuid4())
+        self.bindings.add(self.tenant, self.channel_binding_id, str(MEMBER.actor_id), "email")
+        self.keys = FakeIntegrationKeys()
+        self.keys.add(self.tenant, PROVIDER_KEY_ID, PROVIDER_SECRET)
+        self.quals = FakeServiceQualifications()
+        self.quals.register(
+            self.tenant,
+            QualifiedHandler(
+                str(SUPERVISOR.actor_id),
+                "客服主管",
+                COMPLAINT,
+                "synthetic-cred-supervisor-v1",
+                self.now + timedelta(days=30),
+            ),
+        )
+        self.service = ServiceCaseService(
+            self.repo,
+            self.assets,
+            self.kb,
+            self.bindings,
+            FakeSuppressionRequests(),
+            LocalDraftingAssistant(),
+            self.keys,
+            environment="test",
+            clock=lambda: self.now,
+            refund_outcomes=FakeRefundOutcomes(),
+            technical_results=FakeTechnicalResults(),
+            contact_evidence=FakeContactEvidence(),
+            qualifications=self.quals,
+            work_times=FakeWorkTimes(),
+        )
+        self.agent_ctx = _ctx(AGENT)
+        self.supervisor_ctx = _ctx(SUPERVISOR)
+        self.adapter_ctx = ActorContext(
+            tenant_id=self.tenant,
+            actor_id=str(uuid4()),
+            roles=frozenset({"service_messaging_adapter"}),
+            principal_type="service",
+        )
+
+    def asset(self, label: str) -> str:
+        return self.assets.store(self.tenant, label)
+
+    def create_case(self, category: str = "complaint", *, priority: str = "urgent") -> dict:
+        resp = self.service.create_service_case(
+            self.agent_ctx,
+            {
+                "customer_id": str(MEMBER.actor_id),
+                "intake_channel": "email",
+                "category": category,
+                "subject": f"合成{category}案件",
+                "description": "客戶對處置提出合成申訴內容",
+                "original_content_asset_id": self.asset("original complaint"),
+                "priority": priority,
+            },
+            idempotency_key=f"m13-create-{uuid4()}",
+        )
+        assert resp.status == 201, resp.data
+        return resp.data
+
+    def escalate_complaint(
+        self,
+        case_id: str,
+        version: int,
+        reason_code: str = "major_deficiency_check",
+        *,
+        target_queue: str = "service_supervisor",
+    ) -> tuple[dict, str]:
+        self.now += timedelta(minutes=5)
+        asset_id = self.asset("escalation evidence")
+        resp = self.service.escalate_service_case(
+            self.agent_ctx,
+            case_id,
+            {
+                "target_queue": target_queue,
+                "reason_code": reason_code,
+                "due_at": m13_wire_time(self.now + timedelta(days=1)),
+                "minimum_necessary_context_asset_id": asset_id,
+                "target_actor_id": str(SUPERVISOR.actor_id),
+            },
+            expected_version=version,
+            idempotency_key=f"m13-esc-{uuid4()}",
+        )
+        assert resp.status == 200, resp.data
+        return resp.data, asset_id
+
+    def escalate_restricted(self, case_id: str, version: int, sensitive_reason: str) -> tuple[dict, str]:
+        self.now += timedelta(minutes=5)
+        asset_id = self.asset("restricted sensitive context")
+        resp = self.service.escalate_service_case(
+            self.agent_ctx,
+            case_id,
+            {
+                "target_queue": "compliance",
+                "reason_code": sensitive_reason,
+                "due_at": m13_wire_time(self.now + timedelta(days=1)),
+                "minimum_necessary_context_asset_id": asset_id,
+            },
+            expected_version=version,
+            idempotency_key=f"m13-restr-{uuid4()}",
+        )
+        assert resp.status == 200, resp.data
+        return resp.data, asset_id
+
+    def resolve_and_reopen(
+        self,
+        case_id: str,
+        *,
+        reopen_reason: str = "same_problem_recurred",
+        reopen_note: str = "客戶不認同處置結果",
+    ) -> tuple[dict, list[str]]:
+        """Resolve through formal M13 draft->approve->send->worker->receipt->resolve, then reopen."""
+        self.now += timedelta(minutes=5)
+        ver = self.service.get_service_case(self.supervisor_ctx, case_id).data["version"]
+        draft = self.service.draft_service_response(
+            self.supervisor_ctx,
+            case_id,
+            {
+                "knowledge_version": "kb-v1",
+                "approved_source_refs": [self.kb_source],
+                "intent": "status",
+                "requested_tone": "professional",
+                "model_policy_version": "policy-v1",
+                "text": "已完成申訴案件初步處置，特此通知客戶。",
+            },
+            expected_version=ver,
+            idempotency_key=f"m13-draft-{uuid4()}",
+        ).data
+        sha = hashlib.sha256(draft["text"].encode("utf-8")).hexdigest()
+        approval = self.service.approve_service_response_draft(
+            self.agent_ctx,
+            draft["id"],
+            {
+                "draft_content_sha256": sha,
+                "decision": "approve",
+                "approval_mode": "human_reviewed",
+                "template_version": "manual",
+                "policy_version": "policy-v1",
+                "reason_code": "complaint_reply_approved",
+                "publication_reference_ids": [],
+                "valid_until": m13_wire_time(self.now + timedelta(days=2)),
+            },
+            expected_version=draft["version"],
+            idempotency_key=f"m13-approve-{uuid4()}",
+        ).data
+        ver = self.service.get_service_case(self.supervisor_ctx, case_id).data["version"]
+        sent = self.service.send_service_response(
+            self.supervisor_ctx,
+            case_id,
+            {
+                "draft_id": draft["id"],
+                "draft_content_sha256": sha,
+                "channel_binding_id": self.channel_binding_id,
+                "channel": "email",
+                "approval_mode": "human_reviewed",
+                "approval_id": approval["id"],
+                "template_version": "manual",
+                "publication_reference_ids": [],
+                "valid_until": m13_wire_time(self.now + timedelta(days=2)),
+            },
+            expected_version=ver,
+            idempotency_key=f"m13-send-{uuid4()}",
+        ).data
+        sender = ResponseDispatchSender(self.repo, LocalMessagingProvider(), max_attempts=1)
+        assert sender.run_once("m13-worker").processed == 1
+        attempt = next(
+            a for (tenant, _), a in self.repo.snapshot().response_attempts.items()
+            if tenant == self.tenant and a.response_id == sent["id"]
+        )
+        receipt_asset = self.asset("delivery receipt")
+        receipt_body = {
+            "event_id": str(uuid4()),
+            "response_id": sent["id"],
+            "provider_message_ref": attempt.provider_request_id,
+            "provider_status": "delivered",
+            "provider_occurred_at": m13_wire_time(self.now),
+            "provider_receipt_asset_id": receipt_asset,
+        }
+        raw = json.dumps(receipt_body, separators=(",", ":")).encode("utf-8")
+        ts = str(int(self.now.timestamp()))
+        nonce = f"nonce-{uuid4().hex}"
+        sig = _webhook_signature(PROVIDER_SECRET, ts, nonce, raw)
+        receipt = self.service.receive_service_response_receipt(
+            self.adapter_ctx,
+            receipt_body,
+            provider=PROVIDER_KEY_ID,
+            idempotency_key=f"m13-rcpt-{uuid4()}",
+            webhook_timestamp=ts,
+            webhook_nonce=nonce,
+            signature=sig,
+            raw_body=raw,
+        )
+        assert receipt.status == 202, receipt.data
+        ver = self.service.get_service_case(self.supervisor_ctx, case_id).data["version"]
+        resolved = self.service.resolve_service_case(
+            self.supervisor_ctx,
+            case_id,
+            {
+                "resolution_code": "resolved_for_customer",
+                "resolution_summary": "已回覆客戶處置結果",
+                "customer_notice_evidence_id": receipt_asset,
+            },
+            expected_version=ver,
+            idempotency_key=f"m13-res-{uuid4()}",
+        )
+        assert resolved.status == 200, resolved.data
+        self.now += timedelta(minutes=10)
+        reopen_asset = self.asset("reopen supporting evidence")
+        reopened = self.service.reopen_service_case(
+            self.agent_ctx,
+            case_id,
+            {
+                "reason_code": reopen_reason,
+                "note": reopen_note,
+                "evidence_asset_ids": [reopen_asset],
+            },
+            expected_version=resolved.data["version"],
+            idempotency_key=f"m13-reopen-{uuid4()}",
+        )
+        assert reopened.status == 200, reopened.data
+        return reopened.data, [reopen_asset]
+
+    def m13_snapshot(self):
+        return self.repo.snapshot()
+
+
+class ReferralPlan(SampledPlan):
+    """Real M14 ``AuditService`` sealed plan with one UC-20-C finding + ``ServiceReferralService``."""
+
+    def __init__(self, source) -> None:
+        super().__init__()
+        for version, source_id in enumerate(selected(), 2):
+            self.sample(source_id, version)
+        self.seal()
+        self.run(WORKPAPER, {
+            "title": "合成申訴查核底稿",
+            "procedure": "核對服務案重大缺失改善控制",
+            "conclusion": "待改善驗證",
+            "sample_ids": [row["id"] for row in self.state()["samples"]],
+        })
+        self.run(FINDING, {
+            "title": "申訴重大缺失改善",
+            "description": "來自服務案件檢視之內控缺失",
+            "severity": "high",
+            "due_on": _day(10),
+            "workpaper_id": self.state()["workpapers"][0]["id"],
+            "responsible_unit": "customer_service",
+            "owner_id": str(OWNER.actor_id),
+        })
+        self.finding_id = self.state()["findings"][0]["id"]
+        self.referrals = ServiceReferralService(self.service, source)
+
+    def run(self, name: str, payload: dict, actor: Principal = LEAD, version: int | None = None, key: str | None = None):
+        return self.execute(name, version or self.state()["version"], payload, actor, key)
+
+    def finding(self) -> dict:
+        return self.state()["findings"][0]
+
+    def request_extension(self, offset: int = 20):
+        return self.run(REQUEST, {
+            "finding_id": self.finding_id,
+            "reason": "需延長收集獨立樣本期間",
+            "interim_controls": "每日主管人工覆核",
+            "residual_risk": "人工覆核仍有漏件風險",
+            "requested_due_on": _day(offset),
+        }, actor=OWNER)
+
+    def decide_extension(self, decision: str = "approve"):
+        ext_id = self.finding()["extensions"][-1]["id"]
+        return self.run(DECIDE, {
+            "finding_id": self.finding_id,
+            "extension_id": ext_id,
+            "decision": decision,
+            "note": "已覆核暫時控制",
+        }, actor=REVIEWER)
+
+    def remediate(self, summary: str = "改善措施已實施"):
+        from longhao_platform.synthetic_world import world_for
+
+        asset = world_for(self.runtime).register_asset("remediation operating proof")
+        return self.run(REMEDIATE, {
+            "finding_id": self.finding_id,
+            "summary": summary,
+            "evidence_text": "已檢附新控制運作佐證",
+            **operating_proof(),
+            "evidence_asset_ids": [asset.asset_id],
+        }, actor=OWNER)
+
+    def review(self, decision: str):
+        fields = (
+            {"unmet_conditions": ["缺少新運作期間之抽樣佐證"]}
+            if decision == "return"
+            else {"recheck_sample_ids": [self.source.fresh_event()]}
+        )
+        return self.run(REVIEW, {
+            **fields,
+            "finding_id": self.finding_id,
+            "decision": decision,
+            "note": "獨立複查紀錄",
+            "submission_sha256": self.finding()["submissions"][-1]["sha256"],
+        }, actor=REVIEWER)
+
+    def store_snapshot(self):
+        return (
+            {k: v.state for k, v in self.runtime.store._aggregates.items()},
+            list(self.runtime.store.outbox()),
+            list(self.runtime.store.audits()),
+            dict(self.runtime.store._receipts),
+        )
+
+
+class ControlledSourcePort:
+    """In-memory test double for the external/proposed M13 read-only source port."""
+
+    def __init__(self, events: list[ServiceReferralSourceEvent] | None = None) -> None:
+        self.events = list(events or [])
+        self.error: BaseException | None = None
+        self.calls: list[tuple[UUID, UUID | None]] = []
+
+    def list_case_events(self, actor: Principal, case_id: UUID, *, correlation_id: UUID):
+        self.calls.append((case_id, None))
+        if self.error is not None:
+            raise self.error
+        return tuple(e for e in self.events if e.case_id == str(case_id))
+
+    def get_source_event(self, actor: Principal, case_id: UUID, source_event_id: UUID, *, correlation_id: UUID):
+        self.calls.append((case_id, source_event_id))
+        if self.error is not None:
+            raise self.error
+        for e in self.events:
+            if e.case_id == str(case_id) and e.source_event_id == str(source_event_id):
+                return e
+        return None
+
+
+def _source_event(
+    case_id: str,
+    *,
+    case_version: int = 2,
+    source_event_id: str | None = None,
+    action: str = "escalated",
+    reason_code: str | None = "major_deficiency_review",
+    occurred_at: str = "2026-12-27T08:05:00Z",
+    evidence_asset_ids: tuple[str, ...] = (),
+    restricted: bool = False,
+) -> ServiceReferralSourceEvent:
+    return ServiceReferralSourceEvent(
+        case_id=case_id,
+        case_version=case_version,
+        source_event_id=source_event_id or str(uuid4()),
+        action=action,
+        reason_code=reason_code,
+        occurred_at=occurred_at,
+        evidence_asset_ids=evidence_asset_ids,
+        restricted=restricted,
+    )
+
+
+# ---- 1. Gap reproduction ---------------------------------------------------
+
+
+def test_gap_reproduction_m13_escalation_and_reopen_have_no_existing_m14_entry():
+    m13 = RealM13Fixture()
+    case = m13.create_case("complaint")
+    esc, esc_asset = m13.escalate_complaint(case["id"], case["version"])
+    reopened, reopen_assets = m13.resolve_and_reopen(case["id"])
+    assert esc["state"] == "assigned"
+    assert reopened["state"] == "reopened"
+
+    # Base AuditService has zero referral command or read entry.
+    public_methods = {m for m in dir(AuditService) if not m.startswith("_")}
+    assert not any("referral" in m for m in public_methods)
+
+    # Event registry has no M14 consumer for support.case_escalated and no reopen/referral events.
+    registry = json.loads(Path("events/registry.json").read_text(encoding="utf-8"))
+    by_type = {row["event_type"]: row for row in registry}
+    assert by_type["support.case_escalated"]["consumers"] == ["M13"]
+    assert "support.case_reopened" not in by_type
+    assert "audit.service_referral_changed" not in by_type
+
+    # Bare internal_auditor is rejected by M13's official get_service_case.
+    with pytest.raises(ForbiddenError):
+        m13.service.get_service_case(_ctx(LEAD), case["id"])
+
+    # Default adapter exposes the same refusal as AUDIT_SERVICE_SOURCE_FORBIDDEN.
+    bare_adapter = M13ServiceCaseQueryAdapter(m13.service)
+    with pytest.raises(PlatformError) as exc:
+        bare_adapter.list_case_events(LEAD, UUID(case["id"]), correlation_id=uuid4())
+    assert (exc.value.status, exc.value.code) == (403, "AUDIT_SERVICE_SOURCE_FORBIDDEN")
+
+    # Even authorized M13 supervisor read omits SlaEvent.id and reopen evidence_asset_ids.
+    sup_view = m13.service.get_service_case(m13.supervisor_ctx, case["id"]).data
+    esc_row = next(e for e in sup_view["context"]["events"] if e["action"] == "escalated")
+    reopen_row = next(e for e in sup_view["context"]["events"] if e["action"] == "reopened")
+    assert "id" not in esc_row and "evidence_asset_ids" not in esc_row
+    assert "id" not in reopen_row and "evidence_asset_ids" not in reopen_row
+    assert sup_view["handoff_context_asset_id"] == esc_asset
+    assert reopen_assets[0] not in str(reopen_row)
+
+
+# ---- 2. Normal intake from real M13 escalation & reopen --------------------
+
+
+def test_receive_referral_from_real_m13_escalation_and_reopen():
+    m13 = RealM13Fixture()
+    case = m13.create_case("complaint")
+    _, esc_asset = m13.escalate_complaint(case["id"], case["version"], reason_code="complaint_major_review")
+    reopened, _ = m13.resolve_and_reopen(case["id"], reopen_reason="customer_disputes_resolution")
+
+    adapter = M13ServiceCaseQueryAdapter(
+        m13.service,
+        context_factory=m13_staff_read_context(frozenset({"service_supervisor"})),
+    )
+    plan = ReferralPlan(adapter)
+    inspection = plan.referrals.inspect_case_referrals(LEAD, case["id"])
+    assert inspection["source_status"] == "available"
+    assert inspection["no_finding_confirmed"] is False
+    assert inspection["policy_status"] == POLICY_STATUS
+    by_action = {row["action"]: row for row in inspection["candidates"]}
+    assert set(by_action) == {"escalated", "reopened"}
+
+    outbox_before = list(plan.runtime.store.outbox())
+    audits_before = list(plan.runtime.store.audits())
+
+    esc_cand = by_action["escalated"]
+    assert esc_cand["source_event_id_origin"] == "derived_query_shim"
+    reopen_cand = by_action["reopened"]
+
+    esc_res = plan.referrals.receive_referral(
+        LEAD,
+        case_id=case["id"],
+        source_event_id=esc_cand["source_event_id"],
+        idempotency_key="ref-recv-esc-0001",
+    )
+    reopen_res = plan.referrals.receive_referral(
+        LEAD,
+        case_id=case["id"],
+        source_event_id=reopen_cand["source_event_id"],
+        idempotency_key="ref-recv-reopen-0001",
+    )
+    assert esc_res.replayed is False and reopen_res.replayed is False
+    assert esc_res.event_ids == () and reopen_res.event_ids == ()
+
+    esc_ref = esc_res.response["referral"]
+    assert esc_ref["state"] == PENDING_TRIAGE
+    assert esc_ref["source"]["case_id"] == case["id"]
+    assert esc_ref["source"]["case_version"] == reopened["version"]
+    assert esc_ref["source"]["source_event_id"] == esc_cand["source_event_id"]
+    assert esc_ref["source"]["action"] == "escalated"
+    assert esc_ref["source"]["reason_code"] == "complaint_major_review"
+    assert esc_ref["source"]["occurred_at"].endswith("Z")
+    # Without being the assigned specialist, M13 get_service_case omits handoff_context_asset_id.
+    assert esc_ref["source"]["evidence_asset_ids"] == []
+    assert esc_ref["policy_status"] == "TBD"
+    assert esc_ref["policy"] == POLICY_METADATA
+
+    # Reopen event also has no evidence_asset_ids on current M13 get_service_case.
+    reopen_ref = reopen_res.response["referral"]
+    assert reopen_ref["state"] == PENDING_TRIAGE
+    assert reopen_ref["source"]["action"] == "reopened"
+    assert reopen_ref["source"]["reason_code"] == "customer_disputes_resolution"
+    assert reopen_ref["source"]["evidence_asset_ids"] == []
+
+    # When the source port supplies the proposed full 7-field projection (including asset IDs),
+    # both escalation and reopen evidence asset IDs are preserved verbatim.
+    full_ev = _source_event(
+        case["id"],
+        case_version=reopened["version"],
+        source_event_id=str(uuid4()),
+        action="escalated",
+        reason_code="complaint_major_review",
+        evidence_asset_ids=(esc_asset,),
+    )
+    full_plan = ReferralPlan(ControlledSourcePort([full_ev]))
+    full_ref = full_plan.referrals.receive_referral(
+        LEAD,
+        case_id=case["id"],
+        source_event_id=full_ev.source_event_id,
+        idempotency_key="ref-recv-full-0001",
+    ).response["referral"]
+    assert full_ref["source"]["evidence_asset_ids"] == [esc_asset]
+
+    # Unregistered event MUST NOT be emitted to outbox; audit log records fixed tokens only.
+    assert list(plan.runtime.store.outbox()) == outbox_before
+    added_audits = list(plan.runtime.store.audits())[len(audits_before):]
+    assert [a.action for a in added_audits] == [f"m14.{RECEIVE}", f"m14.{RECEIVE}"]
+    assert [a.redacted_changes for a in added_audits] == [
+        {"service_referral_received": "changed"},
+        {"service_referral_received": "changed"},
+    ]
+    assert "complaint_major_review" not in str(added_audits)
+    assert "customer_disputes_resolution" not in str(added_audits)
+
+
+# ---- 3. Dedup, replay, payload conflict & concurrency ----------------------
+
+
+def test_dedup_replay_payload_conflict_and_concurrent_intake():
+    case_id = str(uuid4())
+    event_id = str(uuid4())
+    asset_a = str(uuid4())
+    ev = _source_event(case_id, case_version=2, source_event_id=event_id, evidence_asset_ids=(asset_a,))
+    src = ControlledSourcePort([ev])
+    plan = ReferralPlan(src)
+
+    first = plan.referrals.receive_referral(
+        LEAD, case_id=case_id, source_event_id=event_id, idempotency_key="dedup-key-0001",
+    )
+    snap_after_first = plan.store_snapshot()
+
+    # Exact replay with same key.
+    replay_same_key = plan.referrals.receive_referral(
+        LEAD, case_id=case_id, source_event_id=event_id, idempotency_key="dedup-key-0001",
+    )
+    assert replay_same_key.replayed is True
+    assert replay_same_key.aggregate_id == first.aggregate_id
+    assert replay_same_key.response["referral"]["id"] == first.response["referral"]["id"]
+    assert plan.store_snapshot() == snap_after_first
+
+    # Same (tenant_id, source_event_id) with a DIFFERENT key or DIFFERENT auditor returns original.
+    replay_new_key = plan.referrals.receive_referral(
+        REVIEWER, case_id=case_id, source_event_id=event_id, idempotency_key="dedup-key-0002",
+    )
+    assert replay_new_key.replayed is True
+    assert replay_new_key.aggregate_id == first.aggregate_id
+    assert plan.store_snapshot() == snap_after_first
+
+    # Same idempotency_key used for a DIFFERENT source_event_id -> 409 IDEMPOTENCY_PAYLOAD_CONFLICT.
+    other_ev = _source_event(case_id, source_event_id=str(uuid4()), reason_code="other_reason")
+    src.events.append(other_ev)
+    with pytest.raises(PlatformError) as key_err:
+        plan.referrals.receive_referral(
+            LEAD, case_id=case_id, source_event_id=other_ev.source_event_id, idempotency_key="dedup-key-0001",
+        )
+    assert (key_err.value.status, key_err.value.code) == (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_first
+
+    # Same (tenant_id, source_event_id) with mutated payload fields -> 409 AUDIT_REFERRAL_PAYLOAD_CONFLICT.
+    for changed in (
+        replace(ev, case_version=3),
+        replace(ev, reason_code="tampered_reason"),
+        replace(ev, action="reopened"),
+        replace(ev, evidence_asset_ids=(str(uuid4()),)),
+        replace(ev, restricted=True),
+    ):
+        src.events = [changed]
+        with pytest.raises(PlatformError) as conflict:
+            plan.referrals.receive_referral(
+                LEAD, case_id=case_id, source_event_id=event_id, idempotency_key="dedup-conflict-01",
+            )
+        assert (conflict.value.status, conflict.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+        assert plan.store_snapshot() == snap_after_first
+
+    # 6-thread concurrent intake for a fresh event -> exactly 1 aggregate & 1 audit entry.
+    race_ev = _source_event(case_id, source_event_id=str(uuid4()), evidence_asset_ids=(asset_a,))
+    src.events = [ev, race_ev]
+    audits_before = len(plan.runtime.store.audits())
+    barrier = threading.Barrier(6)
+    results = []
+    errors = []
+    lock = threading.Lock()
+
+    def worker(idx: int) -> None:
+        barrier.wait()
+        try:
+            res = plan.referrals.receive_referral(
+                LEAD if idx % 2 == 0 else REVIEWER,
+                case_id=case_id,
+                source_event_id=race_ev.source_event_id,
+                idempotency_key=f"race-intake-000{idx}",
+            )
+            with lock:
+                results.append(res)
+        except BaseException as exc:  # pragma: no cover
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert len(results) == 6
+    expected_id = referral_id_for(LEAD.tenant_id, UUID(race_ev.source_event_id))
+    assert all(r.aggregate_id == expected_id for r in results)
+    assert sum(1 for r in results if not r.replayed) == 1
+    assert sum(1 for r in results if r.replayed) == 5
+    new_audits = list(plan.runtime.store.audits())[audits_before:]
+    assert len(new_audits) == 1
+    assert new_audits[0].action == f"m14.{RECEIVE}"
+
+    # Concurrent accept vs reject at version 1 -> exactly 1 succeeds, 1 gets 412 STALE_AGGREGATE_VERSION.
+    triage_barrier = threading.Barrier(2)
+    triage_outcomes: list[tuple[str, object]] = []
+
+    def do_accept() -> None:
+        triage_barrier.wait()
+        try:
+            res = plan.referrals.accept_referral(
+                LEAD,
+                expected_id,
+                plan_id=PLAN_ID,
+                finding_id=plan.finding_id,
+                materiality_rationale="核定連到既有缺失",
+                expected_version=1,
+                idempotency_key="race-accept-0001",
+            )
+            with lock:
+                triage_outcomes.append(("accept", res))
+        except PlatformError as exc:
+            with lock:
+                triage_outcomes.append(("accept_err", exc))
+
+    def do_reject() -> None:
+        triage_barrier.wait()
+        try:
+            res = plan.referrals.reject_referral(
+                REVIEWER,
+                expected_id,
+                rejection_reason="重複反映非屬重大缺失",
+                expected_version=1,
+                idempotency_key="race-reject-0001",
+            )
+            with lock:
+                triage_outcomes.append(("reject", res))
+        except PlatformError as exc:
+            with lock:
+                triage_outcomes.append(("reject_err", exc))
+
+    ta = threading.Thread(target=do_accept)
+    tr = threading.Thread(target=do_reject)
+    ta.start()
+    tr.start()
+    ta.join()
+    tr.join()
+
+    ok = [item for item in triage_outcomes if not item[0].endswith("_err")]
+    err = [item for item in triage_outcomes if item[0].endswith("_err")]
+    assert len(ok) == 1 and len(err) == 1
+    assert (err[0][1].status, err[0][1].code) == (412, "STALE_AGGREGATE_VERSION")
+    final_ref = plan.referrals.read_referral(LEAD, expected_id)
+    assert final_ref["version"] == 2
+    assert final_ref["state"] in {LINKED_FINDING, REJECTED}
+
+
+# ---- 4. Source timeout & outage --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_status"),
+    [
+        (TimeoutError("upstream timed out"), 504),
+        (OSError("connection refused"), 503),
+        (DependencyUnavailableError("m13 unavailable"), 503),
+    ],
+)
+def test_source_timeout_and_failure_keep_pending_without_creating_referral_or_claiming_no_findings(
+    exc, expected_status,
+):
+    case_id = str(uuid4())
+    event_id = str(uuid4())
+    src = ControlledSourcePort([])
+    src.error = exc
+    plan = ReferralPlan(src)
+    before = plan.store_snapshot()
+
+    with pytest.raises(PlatformError) as error:
+        plan.referrals.receive_referral(
+            LEAD,
+            case_id=case_id,
+            source_event_id=event_id,
+            idempotency_key="timeout-recv-0001",
+        )
+    assert error.value.status == expected_status
+    assert error.value.code == "AUDIT_SERVICE_SOURCE_UNAVAILABLE"
+    assert error.value.retryable is True
+    assert plan.store_snapshot() == before
+
+    inspect = plan.referrals.inspect_case_referrals(LEAD, case_id)
+    assert inspect["source_status"] == "pending_verification"
+    assert inspect["no_finding_confirmed"] is False
+    assert inspect["candidates"] is None
+    assert inspect["error_code"] == "AUDIT_SERVICE_SOURCE_UNAVAILABLE"
+    assert inspect["retryable"] is True
+    assert inspect["referrals"] == []
+    assert inspect["policy_status"] == "TBD"
+    assert plan.store_snapshot() == before
+
+
+# ---- 5. Policy TBD & human materiality judgment ----------------------------
+
+
+def test_policy_tbd_and_human_materiality_judgment_required():
+    m13 = RealM13Fixture()
+    case = m13.create_case("complaint", priority="urgent")
+    m13.escalate_complaint(case["id"], case["version"])
+    m13.resolve_and_reopen(case["id"])
+    adapter = M13ServiceCaseQueryAdapter(m13.service, context_factory=m13_staff_read_context())
+    plan = ReferralPlan(adapter)
+
+    # No second closure/remediation/extension/review commands exist on ServiceReferralService.
+    assert set(plan.referrals.commands) == {RECEIVE, ACCEPT, REJECT}
+
+    cands = plan.referrals.inspect_case_referrals(LEAD, case["id"])["candidates"]
+    assert len(cands) == 2
+    # Urgent complaint + reopen stays pending_triage; never auto-accepted or auto-closed.
+    res = plan.referrals.receive_referral(
+        LEAD,
+        case_id=case["id"],
+        source_event_id=cands[0]["source_event_id"],
+        idempotency_key="tbd-recv-0001",
+    )
+    ref = res.response["referral"]
+    assert ref["state"] == PENDING_TRIAGE
+    assert ref["policy_status"] == "TBD"
+    assert ref["policy"] == POLICY_METADATA
+
+    before = plan.store_snapshot()
+    for bad_rationale in ("", "   \n"):
+        with pytest.raises(PlatformError) as err:
+            plan.referrals.accept_referral(
+                LEAD,
+                ref["id"],
+                plan_id=PLAN_ID,
+                finding_id=plan.finding_id,
+                materiality_rationale=bad_rationale,
+                expected_version=1,
+                idempotency_key="tbd-bad-accept-01",
+            )
+        assert (err.value.status, err.value.code) == (422, "AUDIT_INVALID_REQUEST")
+    assert plan.store_snapshot() == before
+
+
+# ---- 6. Accept -> live UC-20-C lifecycle readback --------------------------
+
+
+def test_accept_links_existing_finding_and_reads_live_uc20c_extension_return_remediate_and_close():
+    m13 = RealM13Fixture()
+    case = m13.create_case("complaint")
+    m13.escalate_complaint(case["id"], case["version"])
+    adapter = M13ServiceCaseQueryAdapter(m13.service, context_factory=m13_staff_read_context())
+    plan = ReferralPlan(adapter)
+
+    cand = plan.referrals.inspect_case_referrals(LEAD, case["id"])["candidates"][0]
+    received = plan.referrals.receive_referral(
+        LEAD,
+        case_id=case["id"],
+        source_event_id=cand["source_event_id"],
+        idempotency_key="life-recv-0001",
+    )
+    ref_id = received.response["referral"]["id"]
+
+    # Unassigned auditor cannot link to a plan they cannot view.
+    before = plan.store_snapshot()
+    with pytest.raises(PlatformError) as unassigned_err:
+        plan.referrals.accept_referral(
+            OTHER_AUDITOR,
+            ref_id,
+            plan_id=PLAN_ID,
+            finding_id=plan.finding_id,
+            materiality_rationale="無計畫權限嘗試連結",
+            expected_version=1,
+            idempotency_key="life-unassigned-01",
+        )
+    assert (unassigned_err.value.status, unassigned_err.value.code) == (404, "AUDIT_PLAN_NOT_FOUND")
+    assert plan.store_snapshot() == before
+
+    # Missing finding -> 404 AUDIT_FINDING_NOT_FOUND.
+    with pytest.raises(PlatformError) as missing_finding:
+        plan.referrals.accept_referral(
+            LEAD,
+            ref_id,
+            plan_id=PLAN_ID,
+            finding_id=uuid4(),
+            materiality_rationale="連結不存在之缺失",
+            expected_version=1,
+            idempotency_key="life-missing-find1",
+        )
+    assert (missing_finding.value.status, missing_finding.value.code) == (404, "AUDIT_FINDING_NOT_FOUND")
+    assert plan.store_snapshot() == before
+
+    # Accept links to existing UC-20-C finding (open).
+    accepted = plan.referrals.accept_referral(
+        LEAD,
+        ref_id,
+        plan_id=PLAN_ID,
+        finding_id=plan.finding_id,
+        materiality_rationale="申訴反映核心控管失效，由內稽納管於原計畫缺失",
+        expected_version=1,
+        idempotency_key="life-accept-0001",
+    ).response["referral"]
+    assert accepted["state"] == LINKED_FINDING
+    assert accepted["version"] == 2
+    assert accepted["finding_status"]["finding_state"] == "open"
+    assert accepted["finding_status"]["due_on"] == _day(10)
+
+    # Re-accepting or rejecting an already-linked referral fails with 409 AUDIT_REFERRAL_STATE_CONFLICT.
+    with pytest.raises(PlatformError) as dup_state:
+        plan.referrals.reject_referral(
+            LEAD, ref_id, rejection_reason="改判不接受", expected_version=2, idempotency_key="life-re-reject-01",
+        )
+    assert (dup_state.value.status, dup_state.value.code) == (409, "AUDIT_REFERRAL_STATE_CONFLICT")
+
+    # Unassigned auditor reading the referral cannot see linked plan/finding IDs or rationale.
+    hidden_view = plan.referrals.read_referral(OTHER_AUDITOR, ref_id)
+    assert hidden_view["finding_status"] == {
+        "visibility": "not_assigned_to_plan",
+        "finding_state": None,
+        "policy_status": "TBD",
+    }
+    assert hidden_view["linked_plan_id"] is None
+    assert hidden_view["linked_finding_id"] is None
+    assert str(PLAN_ID) not in str(hidden_view)
+    assert plan.finding_id not in str(hidden_view)
+    assert "申訴反映核心控管失效" not in str(hidden_view)
+    hidden_list = plan.referrals.list_referrals(OTHER_AUDITOR)
+    assert str(PLAN_ID) not in str(hidden_list)
+    assert plan.finding_id not in str(hidden_list)
+
+    # Drive REAL UC-20-C lifecycle on AuditService: extension -> remediate -> return -> remediate -> close.
+    plan.request_extension(offset=20)
+    plan.decide_extension("approve")
+    after_ext = plan.referrals.read_referral(LEAD, ref_id)
+    assert after_ext["version"] == 2
+    assert after_ext["finding_status"]["due_on"] == _day(10)
+    assert after_ext["finding_status"]["effective_due_on"] == _day(20)
+    assert after_ext["finding_status"]["extension_count"] == 1
+
+    plan.remediate("第一輪改善")
+    assert plan.referrals.read_referral(LEAD, ref_id)["finding_status"]["finding_state"] == "submitted"
+
+    plan.review("return")
+    after_return = plan.referrals.read_referral(LEAD, ref_id)
+    assert after_return["version"] == 2
+    assert after_return["finding_status"]["finding_state"] == "returned"
+    assert after_return["finding_status"]["latest_review_decision"] == "return"
+    assert after_return["finding_status"]["submission_count"] == 1
+    assert after_return["finding_status"]["review_count"] == 1
+
+    plan.remediate("第二輪改善補齊運作樣本")
+    plan.review("close")
+    after_close = plan.referrals.read_referral(REVIEWER, ref_id)
+    assert after_close["version"] == 2
+    assert after_close["finding_status"]["finding_state"] == "closed"
+    assert after_close["finding_status"]["latest_review_decision"] == "close"
+    assert after_close["finding_status"]["submission_count"] == 2
+    assert after_close["finding_status"]["review_count"] == 2
+    assert after_close["finding_status"]["closed_at"] is not None
+
+    # Cannot link a NEW referral to an already-closed finding.
+    ev2 = _source_event(case["id"], source_event_id=str(uuid4()), reason_code="late_referral")
+    plan.referrals.source = ControlledSourcePort([ev2])
+    r2 = plan.referrals.receive_referral(
+        LEAD, case_id=case["id"], source_event_id=ev2.source_event_id, idempotency_key="life-recv-0002",
+    ).response["referral"]
+    with pytest.raises(PlatformError) as closed_err:
+        plan.referrals.accept_referral(
+            LEAD,
+            r2["id"],
+            plan_id=PLAN_ID,
+            finding_id=plan.finding_id,
+            materiality_rationale="嘗試連到已結案缺失",
+            expected_version=1,
+            idempotency_key="life-closed-link-1",
+        )
+    assert (closed_err.value.status, closed_err.value.code) == (409, "AUDIT_FINDING_STATE_CONFLICT")
+
+
+# ---- 7. Multiple source cases linked to the same finding -------------------
+
+
+def test_multiple_source_cases_linked_to_same_finding():
+    m13 = RealM13Fixture()
+    case1 = m13.create_case("complaint")
+    m13.escalate_complaint(case1["id"], case1["version"], reason_code="pattern_case_1")
+    case2 = m13.create_case("complaint")
+    m13.escalate_complaint(case2["id"], case2["version"], reason_code="pattern_case_2")
+    m13.resolve_and_reopen(case2["id"], reopen_reason="pattern_case_2_reopen")
+
+    adapter = M13ServiceCaseQueryAdapter(m13.service, context_factory=m13_staff_read_context())
+    plan = ReferralPlan(adapter)
+
+    linked_ids = []
+    for idx, cid in enumerate((case1["id"], case2["id"]), start=1):
+        for j, cand in enumerate(plan.referrals.inspect_case_referrals(LEAD, cid)["candidates"], start=1):
+            rec = plan.referrals.receive_referral(
+                LEAD,
+                case_id=cid,
+                source_event_id=cand["source_event_id"],
+                idempotency_key=f"multi-recv-{idx}-{j}-001",
+            ).response["referral"]
+            plan.referrals.accept_referral(
+                LEAD,
+                rec["id"],
+                plan_id=PLAN_ID,
+                finding_id=plan.finding_id,
+                materiality_rationale=f"同類系統性缺失案件 {idx}",
+                expected_version=1,
+                idempotency_key=f"multi-acc-{idx}-{j}-001",
+            )
+            linked_ids.append(rec["id"])
+
+    assert len(linked_ids) == 3
+    by_finding = plan.referrals.list_referrals_for_finding(LEAD, PLAN_ID, plan.finding_id)
+    assert [row["id"] for row in by_finding["referrals"]] == linked_ids
+    assert by_finding["finding_status"]["finding_state"] == "open"
+
+    plan.remediate()
+    plan.review("return")
+    assert all(
+        row["finding_status"]["finding_state"] == "returned"
+        for row in plan.referrals.list_referrals_for_finding(REVIEWER, PLAN_ID, plan.finding_id)["referrals"]
+    )
+
+    plan.remediate("補齊第二輪佐證")
+    plan.review("close")
+    after_close = plan.referrals.list_referrals_for_finding(LEAD, PLAN_ID, plan.finding_id)
+    assert after_close["finding_status"]["finding_state"] == "closed"
+    assert all(row["finding_status"]["finding_state"] == "closed" for row in after_close["referrals"])
+
+
+# ---- 8. Reject requires reason & preserves history -------------------------
+
+
+def test_reject_requires_reason_and_preserves_original_referral_and_history():
+    case_id = str(uuid4())
+    ev = _source_event(case_id, reason_code="minor_service_delay", evidence_asset_ids=(str(uuid4()),))
+    plan = ReferralPlan(ControlledSourcePort([ev]))
+    received = plan.referrals.receive_referral(
+        LEAD, case_id=case_id, source_event_id=ev.source_event_id, idempotency_key="rej-recv-0001",
+    ).response["referral"]
+    before = plan.store_snapshot()
+
+    for bad_reason in ("", "  \t  "):
+        with pytest.raises(PlatformError) as err:
+            plan.referrals.reject_referral(
+                LEAD,
+                received["id"],
+                rejection_reason=bad_reason,
+                expected_version=1,
+                idempotency_key="rej-bad-0001",
+            )
+        assert (err.value.status, err.value.code) == (422, "AUDIT_INVALID_REQUEST")
+    assert plan.store_snapshot() == before
+
+    rejected = plan.referrals.reject_referral(
+        LEAD,
+        received["id"],
+        rejection_reason="經人工判斷屬單一行政作業延誤，無內控重大缺失",
+        expected_version=1,
+        idempotency_key="rej-ok-0001",
+    ).response["referral"]
+    assert rejected["state"] == REJECTED
+    assert rejected["version"] == 2
+    assert rejected["linked_plan_id"] is None
+    assert rejected["linked_finding_id"] is None
+    assert rejected["finding_status"] is None
+    assert rejected["source"] == received["source"]
+    assert rejected["decision"]["rejection_reason"] == "經人工判斷屬單一行政作業延誤，無內控重大缺失"
+    assert rejected["decision"]["policy_status"] == "TBD"
+    assert [h["event"] for h in rejected["history"]] == ["received", "rejected"]
+    assert plan.referrals.read_referral(REVIEWER, received["id"]) == rejected
+    assert [r["id"] for r in plan.referrals.list_referrals(LEAD, state=REJECTED)["items"]] == [received["id"]]
+
+
+# ---- 9. Restricted SlaEvent neutral redaction ------------------------------
+
+
+def test_restricted_sla_event_exposes_only_neutral_status_and_redacts_reason_and_evidence():
+    sensitive_reason = "SECRET_AML_INVESTIGATION_TOKEN"
+    m13 = RealM13Fixture()
+    # Non-complaint escalated to compliance sets SlaEvent.restricted = True in M13.
+    billing_case = m13.create_case("billing")
+    _, restricted_asset = m13.escalate_restricted(billing_case["id"], billing_case["version"], sensitive_reason)
+
+    adapter = M13ServiceCaseQueryAdapter(m13.service, context_factory=m13_staff_read_context())
+    plan = ReferralPlan(adapter)
+    inspection = plan.referrals.inspect_case_referrals(LEAD, billing_case["id"])
+    cand = inspection["candidates"][0]
+    assert cand["restricted"] is True
+    assert cand["visibility"] == "restricted_neutral"
+    assert cand["reason_code"] is None
+    assert cand["evidence_asset_ids"] == []
+    assert cand["target_queue"] is None
+    assert sensitive_reason not in str(inspection)
+    assert restricted_asset not in str(inspection)
+
+    rec = plan.referrals.receive_referral(
+        LEAD,
+        case_id=billing_case["id"],
+        source_event_id=cand["source_event_id"],
+        idempotency_key="restr-recv-0001",
+    ).response["referral"]
+    assert rec["visibility"] == "restricted_neutral"
+    assert rec["neutral_status"] == "restricted_pending_triage"
+    assert rec["source"]["restricted"] is True
+    assert rec["source"]["reason_code"] is None
+    assert rec["source"]["evidence_asset_ids"] == []
+    assert sensitive_reason not in str(rec)
+    assert restricted_asset not in str(rec)
+
+    # Defense-in-depth: even if a source port mistakenly sends reason_code & evidence_asset_ids
+    # alongside restricted=True, intake/store/view/audit strip everything.
+    leaked_asset = str(uuid4())
+    leaked_reason = "LEAKED_INTERNAL_INVESTIGATION"
+    dirty_ev = _source_event(
+        str(uuid4()),
+        source_event_id=str(uuid4()),
+        reason_code=leaked_reason,
+        evidence_asset_ids=(leaked_asset,),
+        restricted=True,
+    )
+    dirty_plan = ReferralPlan(ControlledSourcePort([dirty_ev]))
+    dirty_res = dirty_plan.referrals.receive_referral(
+        LEAD,
+        case_id=dirty_ev.case_id,
+        source_event_id=dirty_ev.source_event_id,
+        idempotency_key="restr-dirty-0001",
+    ).response["referral"]
+    stored_agg = dirty_plan.runtime.store.aggregate(LEAD.tenant_id, "audit_service_referral", UUID(dirty_res["id"]))
+    all_text = (
+        str(dirty_res)
+        + str(dirty_plan.referrals.read_referral(LEAD, dirty_res["id"]))
+        + str(dirty_plan.referrals.list_referrals(LEAD))
+        + str(stored_agg.state)
+        + str(list(dirty_plan.runtime.store.audits()))
+    )
+    assert leaked_reason not in all_text
+    assert leaked_asset not in all_text
+    assert dirty_res["source"]["reason_code"] is None
+    assert dirty_res["source"]["evidence_asset_ids"] == []
+
+
+# ---- 10. Stale version & invalid idempotency key ---------------------------
+
+
+def test_stale_version_and_invalid_idempotency_key_rejected_with_zero_mutation():
+    case_id = str(uuid4())
+    ev = _source_event(case_id)
+    plan = ReferralPlan(ControlledSourcePort([ev]))
+    received = plan.referrals.receive_referral(
+        LEAD, case_id=case_id, source_event_id=ev.source_event_id, idempotency_key="ver-recv-0001",
+    ).response["referral"]
+    before = plan.store_snapshot()
+
+    for bad_ver in (0, 2, 99):
+        with pytest.raises(PlatformError) as err:
+            plan.referrals.accept_referral(
+                LEAD,
+                received["id"],
+                plan_id=PLAN_ID,
+                finding_id=plan.finding_id,
+                materiality_rationale="版本測試",
+                expected_version=bad_ver,
+                idempotency_key="ver-stale-0001",
+            )
+        assert (err.value.status, err.value.code) == (412, "STALE_AGGREGATE_VERSION")
+
+    for bad_type_ver in (-1, True):
+        with pytest.raises(PlatformError) as err:
+            plan.referrals.reject_referral(
+                LEAD,
+                received["id"],
+                rejection_reason="非法版本",
+                expected_version=bad_type_ver,
+                idempotency_key="ver-invalid-0001",
+            )
+        assert (err.value.status, err.value.code) == (422, "INVALID_EXPECTED_VERSION")
+
+    for bad_key in ("", "short", "bad key spaces"):
+        with pytest.raises(PlatformError) as err:
+            plan.referrals.receive_referral(
+                LEAD,
+                case_id=case_id,
+                source_event_id=ev.source_event_id,
+                idempotency_key=bad_key,
+            )
+        assert (err.value.status, err.value.code) == (428, "IDEMPOTENCY_KEY_REQUIRED")
+
+    assert plan.store_snapshot() == before
+
+
+# ---- 11. Cross-tenant, unauthorized roles, service principal & disabled ----
+
+
+@pytest.mark.parametrize(
+    ("actor", "expected_code"),
+    [
+        (AGENT, "AUTHORIZATION_DENIED"),
+        (SUPERVISOR, "AUTHORIZATION_DENIED"),
+        (OWNER, "AUTHORIZATION_DENIED"),
+        (SALES, "AUTHORIZATION_DENIED"),
+        (MEMBER, "AUDIT_STAFF_REQUIRED"),
+        (replace(LEAD, actor_type="service"), "AUDIT_STAFF_REQUIRED"),
+        (replace(LEAD, enabled=False), "ACTOR_DISABLED"),
+    ],
+)
+def test_unauthorized_roles_service_principal_and_disabled_actor_rejected_with_zero_mutation(actor, expected_code):
+    m13 = RealM13Fixture()
+    case = m13.create_case("complaint")
+    m13.escalate_complaint(case["id"], case["version"])
+
+    adapter = M13ServiceCaseQueryAdapter(m13.service, context_factory=m13_staff_read_context())
+    plan = ReferralPlan(adapter)
+    cand = plan.referrals.inspect_case_referrals(LEAD, case["id"])["candidates"][0]
+    rec = plan.referrals.receive_referral(
+        LEAD,
+        case_id=case["id"],
+        source_event_id=cand["source_event_id"],
+        idempotency_key="authz-recv-0001",
+    ).response["referral"]
+    before = plan.store_snapshot()
+    m13_before = m13.m13_snapshot()
+
+    calls = [
+        lambda: plan.referrals.receive_referral(
+            actor, case_id=case["id"], source_event_id=cand["source_event_id"], idempotency_key="authz-try-recv-01",
+        ),
+        lambda: plan.referrals.accept_referral(
+            actor, rec["id"], plan_id=PLAN_ID, finding_id=plan.finding_id,
+            materiality_rationale="無權嘗試", expected_version=1, idempotency_key="authz-try-acc-01",
+        ),
+        lambda: plan.referrals.reject_referral(
+            actor, rec["id"], rejection_reason="無權嘗試", expected_version=1, idempotency_key="authz-try-rej-01",
+        ),
+        lambda: plan.referrals.read_referral(actor, rec["id"]),
+        lambda: plan.referrals.list_referrals(actor),
+        lambda: plan.referrals.list_referrals_for_finding(actor, PLAN_ID, plan.finding_id),
+        lambda: plan.referrals.inspect_case_referrals(actor, case["id"]),
+    ]
+    for call in calls:
+        with pytest.raises(PlatformError) as err:
+            call()
+        assert err.value.status == 403
+        assert err.value.code == expected_code
+
+    assert plan.store_snapshot() == before
+    assert m13.m13_snapshot() == m13_before
+
+
+def test_cross_tenant_auditor_isolated_with_zero_mutation():
+    case_id = str(uuid4())
+    ev = _source_event(case_id)
+    plan = ReferralPlan(ControlledSourcePort([ev]))
+    rec = plan.referrals.receive_referral(
+        LEAD, case_id=case_id, source_event_id=ev.source_event_id, idempotency_key="xtenant-recv-0001",
+    ).response["referral"]
+    before = plan.store_snapshot()
+
+    with pytest.raises(PlatformError) as read_err:
+        plan.referrals.read_referral(CROSS_TENANT_AUDITOR, rec["id"])
+    assert (read_err.value.status, read_err.value.code) == (404, "AUDIT_SERVICE_REFERRAL_NOT_FOUND")
+
+    assert plan.referrals.list_referrals(CROSS_TENANT_AUDITOR)["items"] == []
+
+    with pytest.raises(PlatformError) as find_err:
+        plan.referrals.list_referrals_for_finding(CROSS_TENANT_AUDITOR, PLAN_ID, plan.finding_id)
+    assert (find_err.value.status, find_err.value.code) == (404, "AUDIT_PLAN_NOT_FOUND")
+
+    with pytest.raises(PlatformError) as acc_err:
+        plan.referrals.accept_referral(
+            CROSS_TENANT_AUDITOR,
+            rec["id"],
+            plan_id=PLAN_ID,
+            finding_id=plan.finding_id,
+            materiality_rationale="跨租戶嘗試",
+            expected_version=1,
+            idempotency_key="xtenant-acc-0001",
+        )
+    assert (acc_err.value.status, acc_err.value.code) == (412, "STALE_AGGREGATE_VERSION")
+
+    with pytest.raises(PlatformError) as rej_err:
+        plan.referrals.reject_referral(
+            CROSS_TENANT_AUDITOR,
+            rec["id"],
+            rejection_reason="跨租戶嘗試",
+            expected_version=1,
+            idempotency_key="xtenant-rej-0001",
+        )
+    assert (rej_err.value.status, rej_err.value.code) == (412, "STALE_AGGREGATE_VERSION")
+
+    # Tenant-mismatch guard inside M13ServiceCaseQueryAdapter.
+    m13 = RealM13Fixture()
+    wrong_tenant_adapter = M13ServiceCaseQueryAdapter(
+        m13.service,
+        context_factory=lambda _actor: ActorContext(
+            tenant_id=str(SYNTHETIC_TENANT_ID),
+            actor_id=str(CROSS_TENANT_AUDITOR.actor_id),
+            roles=frozenset({"service_supervisor"}),
+            principal_type="staff",
+        ),
+    )
+    with pytest.raises(PlatformError) as mismatch:
+        wrong_tenant_adapter.list_case_events(CROSS_TENANT_AUDITOR, UUID(case_id), correlation_id=uuid4())
+    assert (mismatch.value.status, mismatch.value.code) == (403, "AUDIT_TENANT_MISMATCH")
+
+    # Direct bus call with forged aggregate_id cannot bypass handler checks.
+    bad_cmd = Command(
+        f"m14.{RECEIVE}",
+        "audit_service_referral",
+        uuid4(),
+        0,
+        "xtenant-bus-0001",
+        {"source": rec["source"], "source_fingerprint": "0" * 64},
+    )
+    with pytest.raises(PlatformError):
+        plan.referrals.bus.execute(bad_cmd, LEAD)
+
+    assert plan.store_snapshot() == before
+
+
+def test_direct_bus_validation_and_malformed_m13_event_id_and_real_m13_cross_tenant():
+    from modules.audit.population import digest
+
+    case_id = str(uuid4())
+    ev = _source_event(case_id)
+    plan = ReferralPlan(ControlledSourcePort([ev]))
+    before = plan.store_snapshot()
+
+    # 1. Direct bus call with restricted=False and reason_code=None / blank / invalid UUID -> 422 AUDIT_INVALID_REQUEST.
+    for bad_source in (
+        {
+            "case_id": case_id,
+            "case_version": 2,
+            "source_event_id": str(uuid4()),
+            "action": "escalated",
+            "reason_code": None,
+            "occurred_at": "2026-12-27T08:05:00Z",
+            "evidence_asset_ids": [],
+            "restricted": False,
+        },
+        {
+            "case_id": case_id,
+            "case_version": 2,
+            "source_event_id": str(uuid4()),
+            "action": "escalated",
+            "reason_code": "   ",
+            "occurred_at": "2026-12-27T08:05:00Z",
+            "evidence_asset_ids": [],
+            "restricted": False,
+        },
+        {
+            "case_id": case_id,
+            "case_version": 2,
+            "source_event_id": "not-a-uuid",
+            "action": "escalated",
+            "reason_code": "valid_reason",
+            "occurred_at": "2026-12-27T08:05:00Z",
+            "evidence_asset_ids": [],
+            "restricted": False,
+        },
+    ):
+        cmd = Command(
+            f"m14.{RECEIVE}",
+            "audit_service_referral",
+            referral_id_for(LEAD.tenant_id, uuid4()),
+            0,
+            f"bus-bad-{uuid4().hex[:8]}",
+            {"source": bad_source, "source_fingerprint": digest(bad_source)},
+        )
+        with pytest.raises(PlatformError) as err:
+            plan.referrals.bus.execute(cmd, LEAD)
+        assert (err.value.status, err.value.code) == (422, "AUDIT_INVALID_REQUEST")
+
+    assert plan.store_snapshot() == before
+
+    # 2. Cross-tenant auditor reading a REAL M13 case fails with 404 and zero M13/M14 mutations.
+    m13 = RealM13Fixture()
+    case = m13.create_case("complaint")
+    m13.escalate_complaint(case["id"], case["version"])
+    m13_before = m13.m13_snapshot()
+    real_adapter = M13ServiceCaseQueryAdapter(m13.service, context_factory=m13_staff_read_context())
+    real_plan = ReferralPlan(real_adapter)
+    real_before = real_plan.store_snapshot()
+
+    with pytest.raises(PlatformError) as xt_real:
+        real_plan.referrals.receive_referral(
+            CROSS_TENANT_AUDITOR,
+            case_id=case["id"],
+            source_event_id=str(uuid4()),
+            idempotency_key="xtenant-real-m13-1",
+        )
+    assert (xt_real.value.status, xt_real.value.code) == (404, "AUDIT_SERVICE_REFERRAL_SOURCE_NOT_FOUND")
+    assert m13.m13_snapshot() == m13_before
+    assert real_plan.store_snapshot() == real_before
+
+    # Tenant B referral attempting accept_referral against Tenant A's PLAN_ID -> 404 AUDIT_PLAN_NOT_FOUND.
+    b_ev = _source_event(case_id, source_event_id=str(uuid4()))
+    b_plan = ReferralPlan(ControlledSourcePort([b_ev]))
+    b_rec = b_plan.referrals.receive_referral(
+        CROSS_TENANT_AUDITOR,
+        case_id=case_id,
+        source_event_id=b_ev.source_event_id,
+        idempotency_key="xtenant-b-recv-01",
+    ).response["referral"]
+    b_before = b_plan.store_snapshot()
+    with pytest.raises(PlatformError) as b_accept:
+        b_plan.referrals.accept_referral(
+            CROSS_TENANT_AUDITOR,
+            b_rec["id"],
+            plan_id=PLAN_ID,
+            finding_id=b_plan.finding_id,
+            materiality_rationale="跨租戶連結嘗試",
+            expected_version=1,
+            idempotency_key="xtenant-b-acc-01",
+        )
+    assert (b_accept.value.status, b_accept.value.code) == (404, "AUDIT_PLAN_NOT_FOUND")
+    assert b_plan.store_snapshot() == b_before
+
+    # 3. Malformed row id / occurred_at / non-dict row from M13 adapter -> 502 AUDIT_SERVICE_SOURCE_INVALID.
+    class _BadM13Stub:
+        def __init__(self, events):
+            self._events = events
+
+        def get_service_case(self, _ctx, cid, *, correlation_id=None):
+            return type("Resp", (), {
+                "data": {"id": cid, "version": 2, "context": {"events": self._events}},
+            })()
+
+    for bad_events in (
+        [{"id": "not-a-uuid", "action": "escalated", "occurred_at": "2026-12-27T08:05:00Z"}],
+        [{"action": "reopened", "occurred_at": None}],
+        ["not-a-dict"],
+    ):
+        bad_adapter = M13ServiceCaseQueryAdapter(_BadM13Stub(bad_events), context_factory=m13_staff_read_context())
+        with pytest.raises(PlatformError) as bad_err:
+            bad_adapter.list_case_events(LEAD, UUID(case_id), correlation_id=uuid4())
+        assert (bad_err.value.status, bad_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
