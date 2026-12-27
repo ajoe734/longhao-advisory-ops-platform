@@ -1977,3 +1977,18 @@ python3 scripts/validate_docs.py
 - 只套 attribution.patch 與 renewal-regressions.patch，重建後執行機會例外診斷加 `-k f_e04 --tb=short`。b670f88c 第 707 行 assert not failures，M14 拒收，1 敗 1 過 19 未選。最初機會全檔開發副本 18 過 3 敗，分別為 B-E02 操作列、試改暫時誤插 F-E01 的區塊造成 NameError（提交前已清除）、F-E04 誤把拒絕稽核當成業務寫入。修正後全檔 21 過。
 - 最初 M02、M14、subscriptions 與 QA 共用一個 pytest 行程，qa/conftest.py 遮蔽模組同名檔，收集 8 錯，分行重跑。PG 舊診斷修正關帳後首輪 5 過 23 敗 48 錯，主要為 revenue_run.entries 欄位映射。修正後以 -x 定位分錄轉移，45 過 1 敗。再跑 74 過 2 敗，舊斷言期待有效排程碰撞與重送匯入兩次。改驗合法路徑及刻意碰撞後，兩項定向測試通過，完整 PG 診斷 76 過。
 - 待 CRM 與財務釋出、合入後同步 dev、重建與正式候選獨審。Antigravity2 首輪請一次列完所有問題。暫存 PG16.2 只證明所列 M14 路徑，正式 PG16 驗收、Windows、1440×900 繁中 Chrome、完整 CI、真實外部整合、operational_acceptance_sha 與 ux_v5_acceptance_report 均待驗。沒有啟動產品、預覽或瀏覽器伺服器。
+
+### 11.35 UC-04-D 指定契約終止與 #655 發布復原相容性
+
+分支 4d31a2ef59c8d907f6c8c2e18155aac28e24682d 與 dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480 的共同基準為 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6。dev 新增 #655 的 M08 發布與復原變更，故在無衝突合成樹單驗 M02 終止對 M08、M09 的影響。未合入 dev、#665 或 §11.34 六份補丁。
+
+```bash
+tree=$(git merge-tree --write-tree 4d31a2ef59c8d907f6c8c2e18155aac28e24682d b922c77ee17be4fad2eca39dbaf1cd60c9a6e480)
+test "$tree" = 785797b7999b97ae28fec91f8491fd7252788f8f || exit 1
+d=$(mktemp -d)
+git archive "$tree" | tar -xC "$d"
+cd "$d" || exit 1
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest -q tests/modules/legendflow_delivery/test_ux5_delivery_subflow_behavior.py -k terminated_member --tb=short
+```
+
+Python 3.12，退出 0，3 過、0 敗、0 略過、11 未選，1 項 Starlette TestClient 的 httpx 棄用警告。由 delivery_host 啟動行程內 TestClient，_terminate_contract 以客戶原件及 ETag 呼叫正式終止端點。UC-08-A-E01 驗證排隊後終止只阻擋該會員，另一有效會員仍可收件及讀取。C-E03 驗證更正保留歷史且不恢復投遞。D-E01 驗證終止後拒絕讀取，客服仍可查原回執和發布證據。合成通路未接真實 LegendFlow。無產品碼、契約或 migration 變動。§11.34 的財務與 CRM 接回、正式候選、operational_acceptance_sha 和 ux_v5_acceptance_report 仍待完成。
