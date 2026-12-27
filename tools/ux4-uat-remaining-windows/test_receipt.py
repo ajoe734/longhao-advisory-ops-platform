@@ -287,6 +287,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(stale_before_version=1, stale_recovery_id="00000000-0000-4000-8000-000000000041")
     elif item_id == "X5":
         original_ids.update(
+            upload_version=2, reupload_version=4, v1_revision=1, returned_revision=2,
             v1_version_id="00000000-0000-4000-8000-000000000011",
             v2_version_id="00000000-0000-4000-8000-000000000012",
             v1_version_number=1, v2_version_number=2,
@@ -294,6 +295,12 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "receipts":
         original_ids.update(recomputed_pack_sha256=original_ids["audit_pack_sha256"])
 
+    if item_id == "X10":
+        original_ids.update(baseline_revision=1, draft_revision=1, simulated_revision=2)
+    if item_id == "X2":
+        original_ids.update(before_version=1, workspace_version=2)
+    if item_id == "F05":
+        original_ids.update(review_version=1, professional_version=2)
     http_responses: list[dict[str, object]] = []
     for rule in contract["required_http"]:  # type: ignore[union-attr]
         sample_path = _sample_path_for_regex(str(rule["path_desc"])).replace("(", "").replace(")", "")
@@ -337,6 +344,16 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             req_body["evidence_id"] = "00000000-0000-4000-8000-000000000099"
         if item_id == "X10" and req_body:
             req_body["number"] = 2
+        if item_id == "forms" and sample_path.endswith("/preview"):
+            req_body.update(original_payment_id=original_ids["payment_id"], allocations=[{
+                "invoice_line_ref": original_ids["invoice_line_id"],
+                "recognition_id": None if entry["status"] == 422 else original_ids["recognition_id"],
+                "earned_reversal_amount": {"amount": "100", "currency": "TWD"},
+            }])
+        if item_id == "UC-16.exception" and rule["method"] == "POST":
+            req_body["provider_idempotency_key"] = "refund:" + str(original_ids["refund_id"])
+        if item_id in ("X7", "X8") and rule["method"] == "POST" and not req_body:
+            req_body["reason"] = "synthetic"
         if req_body:
             entry["request_body"] = req_body
         http_responses.append(entry)
@@ -592,6 +609,36 @@ def _write_simple_batch(path: Path, schema: str, scope: str, statuses: dict[str,
 
 
 class RemainingReceiptTests(unittest.TestCase):
+    def test_every_required_http_step_has_order_role_identity_and_write_evidence(self) -> None:
+        for iid in ro.SCOPES["remaining-all"]:
+            images = {}
+            item = _make_item(iid, images, None)
+            validate = lambda row: ro._validate_item(row, {iid}, images, None, {})
+            self.assertEqual(validate(item), (iid, "passed"))
+            for index, req in enumerate(item["http_responses"]):
+                corruptions = {"role": "unobserved", "path": "/api/v1/other", "status": 299}
+                if req["method"] in ro.WRITE_METHODS:
+                    corruptions.update(request_body=None, if_match='"987654321"')
+                    with self.subTest(iid=iid, index=index, error="duplicate"), self.assertRaises(ValueError):
+                        bad = deepcopy(item)
+                        bad["http_responses"].append(req)
+                        validate(bad)
+                for key, invalid in corruptions.items():
+                    with self.subTest(iid=iid, index=index, error=key), self.assertRaises(ValueError):
+                        bad = deepcopy(item)
+                        row = bad["http_responses"][index]
+                        if invalid is None:
+                            del row[key]
+                        else:
+                            row[key] = invalid
+                        validate(bad)
+                if index and req != item["http_responses"][index - 1]:
+                    with self.subTest(iid=iid, index=index, error="out of order"), self.assertRaises(ValueError):
+                        bad = deepcopy(item)
+                        seq = bad["http_responses"]
+                        seq[index - 1], seq[index] = seq[index], seq[index - 1]
+                        validate(bad)
+
     def test_x5_and_forms_require_real_visible_values_and_ordered_previews(self) -> None:
         for iid in ("X5", "forms"):
             images = {}
@@ -891,7 +938,7 @@ class RemainingReceiptTests(unittest.TestCase):
         if path:
             # Historical R3 artifact 17936393794 has the pre-fix UC-16.exception
             # role race, literal SHA-256 checks on UC-20, and R4/R5 missing DOM checks.
-            with self.assertRaisesRegex(ValueError, "UC-16.exception|UC-20|F01"):
+            with self.assertRaisesRegex(ValueError, "KPI-service_cost_per_customer.*cohort summary|UC-16.exception|UC-20|F01"):
                 validate(original)
             item_ok = deepcopy(next(i for i in original["items"] if i["id"] == "UC-15.normal"))
             # R5 also rejects the historical R3 trace_version == entity_id collision;
@@ -1058,6 +1105,7 @@ class RemainingReceiptTests(unittest.TestCase):
                 "method": "GET",
                 "path": "/api/v1/crm/opportunities/00000000-0000-4000-8000-000000000001/source-case",
                 "status": 404,
+                "role": "sales",
                 "expected": True,
             })
 

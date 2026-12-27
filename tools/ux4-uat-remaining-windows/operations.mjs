@@ -14,13 +14,9 @@ import {
   EXPECTED_TOOL_SHA,
   EXPECTED_UAT_PR,
   ProductDefectError,
-  VALID_DEFECT_CLASSES,
-  VALID_INTERACTION_TYPES,
-  VALID_STATUSES,
   assertInViewport,
   ensureVisibleInViewport,
   findUnexpected4xx,
-  hasOriginalVersion,
   matchAuth,
   normalizeText,
   parseCliArgs,
@@ -39,7 +35,6 @@ export {
   assertInViewport,
   ensureVisibleInViewport,
   findUnexpected4xx,
-  hasOriginalVersion,
   matchAuth,
   normalizeText,
   parseCliArgs,
@@ -61,7 +56,6 @@ export const KNOWN_PRODUCT_FAILURES_AT_M = Object.freeze([
 ]);
 
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
-const ROLE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 const SECOND_TENANT_IDENTITY_RE = /^tenant-(?:[2-9]|[1-9]\d+)(?:-[a-z][a-z0-9-]{0,40})?$/;
 const AUTH_SYNTHETIC_ROLE_RE = /^Bearer synthetic-([a-z][a-z0-9-]{0,63})$/;
 const VALID_SYNTHETIC_ROLES = new Set([
@@ -85,27 +79,6 @@ const VALID_SYNTHETIC_ROLES = new Set([
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/;
-const NON_DOM_CHECK_RE = /^(?:api_only_|http_status$|status_code$|response_json$|response_body$|api_|http_|json_|(?:GET|POST|PUT|PATCH|DELETE)\s+\/|^query:)/i;
-const PLACEHOLDER_VALUES = new Set(["seeded", "placeholder", "unknown", "n/a", "tbd", "todo"]);
-const INVALID_VERSION_TOKENS = new Set([...PLACEHOLDER_VALUES, "null", "none", "error", "invalid", "unrelated", "fake", "bogus", "nan", "true", "false", "wrong"]);
-const POSITIVE_INT_STR_RE = /^[1-9]\d*$/;
-const VALID_VERSION_TOKEN_RE = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,70}[-:/_.])?v[1-9]\d*(?:\.\d+)*$/;
-const VALID_SEMVER_RE = /^[1-9]\d*\.\d+(?:\.\d+)?$/;
-const VALID_IF_MATCH_RE = /^(?:W\/)?"?(?:[1-9]\d*|v[1-9]\d*(?:\.\d+)*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?$/;
-
-export function isValidOriginalVersion(value) {
-  if (typeof value === "number") return Number.isInteger(value) && value >= 1;
-  if (typeof value === "string") {
-    if (!value || value !== value.trim()) return false;
-    if (INVALID_VERSION_TOKENS.has(value.toLowerCase())) return false;
-    return POSITIVE_INT_STR_RE.test(value)
-      || UUID_RE.test(value)
-      || VALID_VERSION_TOKEN_RE.test(value)
-      || VALID_SEMVER_RE.test(value);
-  }
-  return false;
-}
-
 function isVersionKey(key) {
   return key === "version" || key.endsWith("_version") || key.endsWith("_version_number");
 }
@@ -116,7 +89,7 @@ function escapeRegExp(value) {
 
 export function hasVersionToken(text, token) {
   if (typeof text !== "string" || typeof token !== "string" || !token.trim()) return false;
-  const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(token.trim())}(?![0-9])`);
+  const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(token.trim())}(?![A-Za-z0-9_.-])`);
   return re.test(text);
 }
 
@@ -152,55 +125,6 @@ function canonicalJsonSha256(value) {
   return sha256Hex(Buffer.from(canonicalJsonString(value), "utf8"));
 }
 
-export function isPassedAssertionConsistent(a) {
-  const { kind, expected, actual } = a;
-  if (expected === null || expected === undefined || actual === null || actual === undefined) return false;
-  if (typeof expected === "string" && !expected.trim()) return false;
-  if (typeof actual === "string" && !actual.trim()) return false;
-  if (typeof expected === "number" && !Number.isFinite(expected)) return false;
-  if (typeof actual === "number" && !Number.isFinite(actual)) return false;
-  if (Array.isArray(expected) && !expected.length) return false;
-  if (Array.isArray(actual) && !actual.length) return false;
-  if (typeof expected === "object" && expected && !Array.isArray(expected) && !Object.keys(expected).length) return false;
-  if (typeof actual === "object" && actual && !Array.isArray(actual) && !Object.keys(actual).length) return false;
-  if (expected === actual) return true;
-  if (kind === "http") {
-    if (expected === "2xx") return typeof actual === "number" && Number.isInteger(actual) && actual >= 200 && actual < 300;
-    if (expected === "200 or 204") return actual === 200 || actual === 204;
-    if (expected === "403 or 404") return actual === 403 || actual === 404;
-    return false;
-  }
-  if (kind === "dom") {
-    if (typeof expected === "string" && expected.startsWith("token ") && expected.length > 6) {
-      return typeof actual === "string" && hasVersionToken(actual, expected.slice(6));
-    }
-    if (typeof expected === "string" && expected.startsWith("includes ") && expected.length > 9) {
-      return typeof actual === "string" && actual.includes(expected.slice(9));
-    }
-    if (typeof expected === "string" && expected.includes(" or ")) {
-      return typeof actual === "string" && expected.split(" or ").some(p => p.trim() && actual.includes(p.trim()));
-    }
-    if (expected === "64-hex sha256 and bytes > 0") {
-      return Boolean(actual && typeof actual === "object" && HEX64.test(String(actual.sha256 || "")) && Number.isInteger(actual.bytes) && actual.bytes > 0);
-    }
-    return typeof expected === "string" && expected.trim() !== "" && typeof actual === "string" && actual.includes(expected);
-  }
-  if (kind === "data") {
-    if (typeof expected === "string" && expected.startsWith("includes ") && expected.length > 9) {
-      return typeof actual === "string" && actual.includes(expected.slice(9));
-    }
-    if (typeof expected === "string") {
-      const m = expected.trim().match(/^(?:[a-z0-9_]+\s+)?>=\s*(\d+(?:\.\d+)?)(?:\s+\w+)?$/i);
-      if (m && typeof actual === "number") return actual >= Number(m[1]);
-      if (expected.trim() === "< 0" && typeof actual === "number") return Number.isFinite(actual) && actual < 0;
-      if (expected === "service_cost_per_customer present") return actual === "service_cost_per_customer";
-      if (expected === "M13 fulfilment source") return Array.isArray(actual) && actual.length > 0;
-      return expected.trim() !== "" && typeof actual === "string" && actual.includes(expected);
-    }
-  }
-  return false;
-}
-
 export function findUnexpectedHttpErrors(httpResponses) {
   return (httpResponses || []).filter(resp => {
     const status = resp?.status;
@@ -211,7 +135,7 @@ export function findUnexpectedHttpErrors(httpResponses) {
   });
 }
 
-export function finalizeItemOutcome(item, { explicitlyNotRun = false, observedVersionFn = null } = {}) {
+export function finalizeItemOutcome(item, { explicitlyNotRun = false } = {}) {
   const unexpected = findUnexpectedHttpErrors(item.http_responses);
   if (unexpected.length) {
     const first = unexpected[0];
@@ -248,20 +172,10 @@ export function finalizeItemOutcome(item, { explicitlyNotRun = false, observedVe
     item.status = "not_run";
     return { failed: false };
   }
+  const collision = hasVersionEqualsEntityCollision(item.original_ids);
+  assert.ok(!collision, `version equals entity ID: ${collision}`);
   item.status = "passed";
   return { failed: false };
-}
-
-function findPlaceholderValue(obj) {
-  if (!obj || typeof obj !== "object") return null;
-  for (const [k, v] of Object.entries(obj)) {
-    if (k === "version" || k.endsWith("_version") || k.endsWith("_version_number") || k.endsWith("_id")) {
-      if (typeof v === "string" && PLACEHOLDER_VALUES.has(v.trim().toLowerCase())) {
-        return `${k}=${v}`;
-      }
-    }
-  }
-  return null;
 }
 
 function resolveAuditPlanId(audit) {
@@ -610,15 +524,15 @@ export function verifyX8SingleSubmissionAndPosting({
   const subCount = afterImpact?.submission_count
     ?? (Array.isArray(afterImpact?.executions) ? afterImpact.executions.length : null)
     ?? (Array.isArray(afterImpact?.submissions) ? afterImpact.submissions.length : null);
-  if (subCount !== null && subCount !== 1) {
+  if (subCount !== 1) {
     return { ok: false, reason: `duplicate or missing submission after replay: count=${String(subCount)}` };
   }
   const journalCount = afterImpact?.posting_count
     ?? (Array.isArray(afterImpact?.journals) ? afterImpact.journals.length : null);
-  if (journalCount !== null && journalCount !== 1) {
+  if (journalCount !== 1) {
     return { ok: false, reason: `duplicate or missing accounting posting after replay: count=${String(journalCount)}` };
   }
-  return { ok: true, submissionCount: subCount ?? 1, postingCount: journalCount ?? 1 };
+  return { ok: true, submissionCount: subCount, postingCount: journalCount };
 }
 
 export function verifyX9CrossTenantIsolation({
@@ -954,135 +868,6 @@ export function verifyFlowControlCommissionAndAudit({ commTrace, refundId, planD
   return proof ?? unverified;
 }
 
-export function validateRemainingBundle(bundle, scope, scopes = SCOPES) {
-  const errors = [];
-  const expected = scopes && Object.hasOwn(scopes, scope) ? scopes[scope] : null;
-  if (!expected) return [`unknown scope: ${scope}`];
-  if (bundle?.schema !== SCHEMA) errors.push(`unexpected schema: ${String(bundle?.schema)}`);
-  if (bundle?.product_sha !== EXPECTED_PRODUCT_SHA) errors.push("wrong product_sha");
-  if (bundle?.target !== EXPECTED_PRODUCT_SHA) errors.push("wrong target");
-  if (bundle?.tool_sha !== EXPECTED_TOOL_SHA) errors.push("wrong tool_sha");
-  if (!HEX40.test(String(bundle?.runner_sha ?? ""))) errors.push("invalid runner_sha");
-  if (!UUID_RE.test(String(bundle?.run_id ?? ""))) errors.push("invalid run_id");
-  if (bundle?.uat_pr !== EXPECTED_UAT_PR) errors.push("wrong uat_pr");
-  const expectedSet = new Set(expected);
-  const seen = new Set();
-  const seenShots = new Map();
-  const images = bundle?.images || {};
-  for (const item of bundle?.items || []) {
-    if (!item || typeof item !== "object") {
-      errors.push("item must be object");
-      continue;
-    }
-    const id = item.id;
-    if (!expectedSet.has(id)) {
-      errors.push(`unexpected id: ${String(id)}`);
-      continue;
-    }
-    if (seen.has(id)) errors.push(`duplicate id: ${id}`);
-    seen.add(id);
-    if (!VALID_STATUSES.has(item.status)) errors.push(`${id}: invalid status ${String(item.status)}`);
-    const shots = item.screenshots || {};
-    const refs = [shots.before, shots.after, shots.failure, ...(shots.extra || [])].filter(Boolean);
-    for (const ref of refs) {
-      if (!HEX64.test(String(ref.sha256 ?? "")) || images[ref.file] !== ref.sha256) {
-        errors.push(`${id}: invalid screenshot ${String(ref.file)}`);
-      }
-      const prev = seenShots.get(ref.file);
-      if (prev && prev !== id) errors.push(`${id}: screenshot reused from ${prev}: ${ref.file}`);
-      seenShots.set(ref.file, id);
-    }
-    if (item.status === "passed") {
-      if (KNOWN_PRODUCT_FAILURES_AT_M.includes(id)) errors.push(`${id}: known M product failure marked passed`);
-      if (!item.ui_interactions?.length || item.ui_interactions.some(s => !VALID_INTERACTION_TYPES.has(s?.type))) {
-        errors.push(`${id}: passed requires real UI interaction`);
-      }
-      const hasInvalidKind = !Array.isArray(item.assertions)
-        || item.assertions.some(a => !["dom", "http", "data"].includes(a?.kind));
-      if (hasInvalidKind) errors.push(`${id}: passed assertions require explicit kind (dom|http|data)`);
-      const hasInconsistent = Array.isArray(item.assertions)
-        && item.assertions.some(a => a?.passed === true && !isPassedAssertionConsistent(a));
-      if (hasInconsistent) errors.push(`${id}: passed assertion has inconsistent expected/actual`);
-      const hasVisible = Array.isArray(item.assertions)
-        && item.assertions.length > 0
-        && item.assertions.every(a => a?.passed === true)
-        && item.assertions.some(a =>
-          typeof a?.check === "string"
-          && !NON_DOM_CHECK_RE.test(a.check.trim())
-          && a.kind === "dom",
-        );
-      if (!hasVisible) errors.push(`${id}: passed requires visible passing assertion`);
-      if (!item.http_responses?.length || findUnexpectedHttpErrors(item.http_responses).length) {
-        errors.push(`${id}: passed requires clean HTTP responses (no 5xx or unexpected 4xx)`);
-      }
-      if ((item.http_responses || []).some(r => r?.if_match != null && (typeof r.if_match !== "string" || !VALID_IF_MATCH_RE.test(r.if_match)))) {
-        errors.push(`${id}: passed contains invalid if_match header`);
-      }
-      const oidEntries = Object.entries(item.original_ids || {});
-      const versionEntries = oidEntries.filter(([k]) => isVersionKey(k));
-      if (!versionEntries.length || versionEntries.some(([, v]) => !isValidOriginalVersion(v))) {
-        errors.push(`${id}: passed requires valid original version`);
-      }
-      const verCollision = hasVersionEqualsEntityCollision(item.original_ids);
-      if (verCollision) {
-        errors.push(`${id}: passed version equals entity ID (${verCollision})`);
-      }
-      if (findPlaceholderValue(item.original_ids)) errors.push(`${id}: passed contains placeholder original_ids`);
-      if (!item.roles_used?.length || item.roles_used.some(r => !ROLE_RE.test(r))) {
-        errors.push(`${id}: passed requires valid roles_used`);
-      } else if (id === "X9") {
-        const crossId = item.original_ids?.cross_tenant_identity;
-        if (typeof crossId !== "string" || !SECOND_TENANT_IDENTITY_RE.test(crossId) || VALID_SYNTHETIC_ROLES.has(crossId)) {
-          errors.push("X9: passed requires distinct authorized synthetic cross_tenant_identity");
-        } else {
-          if (!item.roles_used.includes(crossId)) {
-            errors.push(`X9: cross_tenant_identity ${crossId} missing from roles_used`);
-          }
-          const allowedX9 = new Set([...VALID_SYNTHETIC_ROLES, crossId]);
-          if (item.roles_used.some(r => !allowedX9.has(r))) {
-            errors.push("X9: invalid synthetic role in roles_used");
-          }
-          const casePath = `/api/v1/aml/cases/${item.original_ids?.aml_case_id}`;
-          const salesIdx = item.http_responses.findIndex(r =>
-            r.method === "GET" && r.path === casePath && [403, 404].includes(r.status) && r.expected === true && r.role === "sales"
-          );
-          const crossIdx = item.http_responses.findIndex((r, idx) =>
-            idx !== salesIdx && r.method === "GET" && r.path === casePath && r.status === 404 && r.expected === true && r.role === crossId
-          );
-          if (salesIdx < 0 || crossIdx < 0) {
-            errors.push("X9: requires distinct sales 403/404 and second-tenant 404 HTTP responses");
-          }
-        }
-      } else if (item.roles_used.some(r => !VALID_SYNTHETIC_ROLES.has(r))) {
-        errors.push(`${id}: invalid synthetic role in roles_used`);
-      }
-      if (!shots.before || !shots.after) errors.push(`${id}: passed requires before and after screenshots`);
-    } else if (item.status === "failed") {
-      if (!item.first_failure_assertion || !VALID_DEFECT_CLASSES.has(item.defect_classification)) {
-        errors.push(`${id}: failed requires assertion and defect_classification`);
-      }
-      if (item.defect_classification === "product" && !item.product_card) {
-        errors.push(`${id}: product defect requires product_card`);
-      }
-      if (!refs.length) errors.push(`${id}: failed requires screenshot`);
-    } else if (item.status === "not_run") {
-      if (!item.not_run_reason || !Array.isArray(item.missing_prerequisites) || !item.missing_prerequisites.length) {
-        errors.push(`${id}: not_run requires reason and missing_prerequisites`);
-      }
-      if (findUnexpectedHttpErrors(item.http_responses || []).length) {
-        errors.push(`${id}: not_run item masked observed HTTP error`);
-      }
-      if ((item.assertions || []).some(a => a?.passed === false)) {
-        errors.push(`${id}: not_run item masked failing assertion`);
-      }
-    }
-  }
-  for (const id of expected) {
-    if (!seen.has(id)) errors.push(`missing id: ${id}`);
-  }
-  return errors;
-}
-
 // ---------------------------------------------------------------------------
 // Shared browser action helpers
 // ---------------------------------------------------------------------------
@@ -1135,7 +920,7 @@ async function waitApiPost(ctx, pathOrRegex, trigger) {
   const status = response.status();
   ctx.check(label, status >= 200 && status < 300, "2xx", status, "http");
   const ct = response.headers()["content-type"] || "";
-  return ct.includes("application/json") ? response.json().catch(() => null) : null;
+  return ct.includes("application/json") ? response.json() : null;
 }
 
 async function waitTextInMain(ctx, label, needle, timeout = 15000) {
@@ -1153,7 +938,7 @@ async function textVersionToken(ctx, label, locator, token) {
 }
 
 async function waitVersionTokenInMain(ctx, label, token, timeout = 15000) {
-  const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(token)}(?![0-9])`);
+  const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(token)}(?![A-Za-z0-9_.-])`);
   const target = ctx.page.locator("#main").getByText(re).first();
   await target.waitFor({ state: "visible", timeout });
   const actual = normalizeText(await target.innerText());
@@ -1162,9 +947,9 @@ async function waitVersionTokenInMain(ctx, label, token, timeout = 15000) {
 
 function parseIntHeader(val) {
   if (val == null) return null;
-  const cleaned = String(val).replaceAll('"', "").trim();
-  if (!/^[1-9]\d*$/.test(cleaned)) return null;
-  return Number(cleaned);
+  const match = /^"([1-9]\d*)"$/.exec(val);
+  assert.ok(match && Number.isSafeInteger(Number(match[1])), "invalid integer ETag");
+  return Number(match[1]);
 }
 
 async function observeJsonWithEtag(ctx, path, trigger, query = null, status = 200, method = "GET") {
@@ -1195,7 +980,7 @@ async function waitApiPostWithEtag(ctx, pathOrRegex, trigger, expectedStatus = n
     ctx.check(label, status >= 200 && status < 300, "2xx", status, "http");
   }
   const ct = response.headers()["content-type"] || "";
-  const body = ct.includes("application/json") ? await response.json().catch(() => null) : null;
+  const body = ct.includes("application/json") ? await response.json() : null;
   const etagVersion = parseIntHeader(response.headers()["etag"]);
   return { body, etagVersion, status };
 }
@@ -1279,8 +1064,9 @@ async function readKpiSummary(ctx, metric) {
   for (const [i, group] of metric.groups.entries()) {
     const li = groups.nth(i);
     const expected = `${group.key} · ${display(group)} · 分母 ${amount(group.denominator)}`;
-    const actual = normalizeText(await li.innerText());
-    ctx.check("cohort summary", actual.startsWith(`${normalizeText(expected)} `), expected, actual);
+    const actual = await li.evaluate(el => Array.from(el.childNodes)
+      .filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join(""));
+    same(ctx, "cohort summary", normalizeText(actual), normalizeText(expected), "dom");
     assert.deepEqual(await li.locator("li").allTextContents(), group.gaps);
   }
   await ctx.extra("summary");
@@ -1519,7 +1305,8 @@ async function runMidnight(ctx) {
 // ---------------------------------------------------------------------------
 async function runFlowModel(ctx) {
   const { standard, upgrade, model } = ctx.records;
-  await ctx.visit("suitability-reviewer", `/suitability/assessments/${upgrade.assessment}`);
+  await observeJson(ctx, `/api/v1/suitability-assessments/${upgrade.assessment}`,
+    () => ctx.visit("suitability-reviewer", `/suitability/assessments/${upgrade.assessment}`));
   await waitNotLoading(ctx.page);
   await ctx.before();
   await textIncludes(ctx, "f03_suitability_detail", ctx.page.locator("#main"), "適合度詳情");
@@ -1600,20 +1387,21 @@ async function runFlowModel(ctx) {
   await ctx.after();
   ctx.item.original_ids = {
     customer_id: standard.customer_id,
-    customer_version: customerData?.version ?? appData?.evaluation_version ?? upgrade.evaluation,
+    customer_version: customerData.customer.version,
     assessment_id: upgrade.assessment,
     application_id: upgrade.application_id,
     contract_id: upgrade.contract_id,
     decision_id: model.decision,
     report_version_id: model.version,
-    report_version_number: versionData?.version_number ?? versionData?.version ?? null,
+    report_version_number: versionData.version_number,
     signature_id: model.signature,
     bundle_manifest_sha256: model.bundle,
     publication_id: model.publication,
     delivery_id: model.delivery,
     receipt_id: model.receipt,
     content_sha256: model.content,
-    evaluation_version: appData?.evaluation_version ?? upgrade.evaluation,
+    evaluation_version: appData.evaluation_version,
+    application_version: appData.application_version,
   };
 }
 
@@ -1675,10 +1463,10 @@ async function runFlowStandard(ctx) {
   await ctx.after();
   ctx.item.original_ids = {
     customer_id: standard.customer_id,
-    customer_version: custData?.version ?? ctx.observedVersion("/customers/"),
+    customer_version: custData.customer.version,
     contract_id: standard.contract_id,
     case_id: standard.case_id,
-    case_version: caseData?.version ?? ctx.observedVersion("/service-cases/"),
+    case_version: caseData?.version,
     contract_service_id: standard.contract_service_id,
     report_version_id: standard.report_version_id,
     metric_version: data.metric_version,
@@ -1734,8 +1522,8 @@ async function runFlowPrivate(ctx) {
   );
   ctx.interact("click", "會員乙開啟親帶契約詳情");
   await waitNotLoading(ctx.page);
-  wsVersion = memberWs?.version ?? wsVersion;
-  authVersion = memberWs?.authorization?.version ?? authVersion;
+  wsVersion = memberWs.version;
+  authVersion = memberWs.authorization.version;
   const authHist = ctx.page.locator("details").filter({ hasText: "授權履歷" }).first();
   if (await authHist.count() > 0) {
     await authHist.locator("summary").click();
@@ -1780,11 +1568,11 @@ async function runFlowPrivate(ctx) {
     contract_id: priv.contract,
     portfolio_ref: priv.portfolio,
     authorization_id: priv.authorization,
-    authorization_version: authVersion ?? wsVersion,
+    authorization_version: authVersion,
     workspace_version: wsVersion,
     decision_id: priv.decision,
     report_version_id: priv.version,
-    report_version_number: privVerData?.version_number ?? privVerData?.version ?? null,
+    report_version_number: privVerData.version_number,
     signature_id: priv.signature,
     publication_id: priv.publication,
     delivery_id: priv.delivery,
@@ -1904,7 +1692,7 @@ async function runFlowSales(ctx) {
     opportunity_id: standard.opportunity_id,
     sales_s01: sales.S01,
     application_id: upgrade.application_id,
-    rule_version: observedRuleVersion ?? ctx.observedVersion("/crm/sources/S01"),
+    rule_version: observedRuleVersion,
     currency: econ?.currency ?? null,
     economics_state: econ?.state ?? null,
     mature_cohort_denominator: salesCheck.matureCohortDenominator ?? null,
@@ -1933,15 +1721,14 @@ async function runFlowSales(ctx) {
 // ---------------------------------------------------------------------------
 // 4. Individual screens (F01..F21)
 // ---------------------------------------------------------------------------
-async function runGenericScreenCheck(ctx, { role, hash, expectedText, interactFn, originalIds, stateNotes = [] }) {
-  await ctx.visit(role, hash);
-  await waitNotLoading(ctx.page);
-  await ctx.before();
-  if (interactFn) await interactFn();
-  await waitNotLoading(ctx.page);
-  await textIncludes(ctx, `${ctx.item.id}_visible`, ctx.page.locator("#main"), expectedText);
-  await ctx.after();
-  ctx.item.original_ids = { ...originalIds, state_notes: stateNotes };
+function currentUpload(result, number) {
+  const currentId = result?.report?.current_version_id;
+  const versions = result?.versions?.filter(row => row.id === currentId);
+  assert.ok(currentId && versions?.length === 1, "X5 missing unique current version");
+  const [current] = versions;
+  if (number !== undefined) assert.equal(current.version_number, number, "X5 unexpected upload number");
+  assert.ok(Number.isSafeInteger(current.version) && current.version > 0, "X5 missing revision");
+  return current;
 }
 
 async function runScreen(ctx) {
@@ -1979,7 +1766,7 @@ async function runScreen(ctx) {
           `/api/v1/service-cases/${openedCaseId}`,
           () => openBtn.press("Enter"),
         );
-        caseVersion = detailResp?.version ?? ctx.observedVersion(`/service-cases/${openedCaseId}`);
+        caseVersion = detailResp?.version;
       } else {
         await openBtn.press("Enter");
       }
@@ -2064,7 +1851,7 @@ async function runScreen(ctx) {
       ctx.item.original_ids = {
         assessment_id: upgrade.assessment,
         customer_id: standard.customer_id,
-        evaluation_version: matchView?.evaluation_version ?? assess?.evaluation_version ?? upgrade.evaluation,
+        evaluation_version: matchView.evaluation_version,
       };
       break;
     }
@@ -2091,12 +1878,11 @@ async function runScreen(ctx) {
         caseVersion = detail?.version ?? null;
         canAssign = Array.isArray(detail?.allowed_actions) && detail.allowed_actions.includes("assign_research");
       }
-      const conflictRow = (inbox?.items || []).find(r => r.id === conflict.decision);
       await ctx.after();
       ctx.item.original_ids = {
         conflict_decision: conflict.decision,
         return_decision: ctx.records.return,
-        version: caseVersion ?? conflictRow?.version ?? null,
+        version: caseVersion,
       };
       if (!canAssign) {
         ctx.setNotRun(
@@ -2107,7 +1893,7 @@ async function runScreen(ctx) {
       break;
     }
     case "F05": {
-      const reviewCase = await observeJson(
+      await observeJson(
         ctx,
         `/api/v1/review-cases/${draft}`,
         () => ctx.visit("analyst", `/reviews/${draft}`),
@@ -2125,7 +1911,7 @@ async function runScreen(ctx) {
       const { sha256: dlSha, bytes: dlBytes } = await ctx.readStreamSha256(download);
       ctx.check("f05_source_download_sha256", HEX64.test(dlSha) && dlBytes > 0, "64-hex sha256 and bytes > 0", { sha256: dlSha, bytes: dlBytes });
 
-      const wbInit = await observeJson(
+      const { body: wbInit, etagVersion: uploadVersion } = await observeJsonWithEtag(
         ctx,
         `/api/v1/review-cases/${draft}/research-workbench`,
         () => ctx.page.reload(),
@@ -2153,9 +1939,8 @@ async function runScreen(ctx) {
       );
       ctx.interact("file_upload", "上傳修訂版本");
       await waitNotLoading(ctx.page);
-      const latestVer = uploaded.body?.versions?.find(v => v.id === uploaded.body?.report?.current_version_id) ?? uploaded.body?.versions?.[0] ?? null;
-      const latestVerId = latestVer?.id ?? null;
-      const reviewVersion = latestVer?.version ?? uploaded.etagVersion ?? reviewCase?.version ?? null;
+      const latestVer = currentUpload(uploaded.body);
+      const latestVerId = latestVer.id;
       await waitTextInMain(ctx, "f05_diff_visible", "版本比較");
 
       // Independent professional review
@@ -2212,10 +1997,12 @@ async function runScreen(ctx) {
       ctx.item.original_ids = {
         review_case_id: draft,
         uploaded_version_id: latestVerId,
+        upload_version: uploadVersion,
+        professional_version: currentUpload(profRes.body).version,
         model_version: model.version,
-        report_version_number: signedVer?.version_number ?? signedVer?.version ?? null,
+        report_version_number: signedVer.version_number,
         source_download_sha256: dlSha,
-        review_version: profRes.etagVersion ?? reviewVersion,
+        review_version: latestVer.version,
       };
       // Simulated signing on the newly revised draft requires formal publication scope + registered credential ID.
       ctx.setNotRun(
@@ -2314,21 +2101,22 @@ async function runScreen(ctx) {
       await ctx.visit("member-a", "/applications");
       await waitNotLoading(ctx.page);
       const pickBtn = ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first();
-      await pickBtn.click();
+      const matching = await observeJsonWithEtag(ctx, "/api/v1/member/portfolio-matching", () => pickBtn.click());
       ctx.interact("click", "選擇模型訊號訂閱");
       const backBtn = ctx.page.getByRole("button", { name: "返回方案" });
       await backBtn.waitFor({ state: "visible" });
       await backBtn.click();
       ctx.interact("click", "返回方案");
       await ctx.after();
-      ctx.item.original_ids = { models: upgrade.models, evaluation_version: upgrade.evaluation };
+      ctx.item.original_ids = { models: matching.body.candidates.map(c => c.portfolio_ref), matching_version: matching.etagVersion };
       break;
     }
     case "F10": {
       await ctx.visit("member-a", "/applications");
       await waitNotLoading(ctx.page);
       await ctx.before();
-      await ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first().click();
+      const matching = await observeJsonWithEtag(ctx, "/api/v1/member/portfolio-matching",
+        () => ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first().click());
       ctx.interact("click", "選擇模型訊號訂閱");
       const checks = ctx.page.locator("input[type='checkbox']");
       await checks.nth(1).waitFor({ state: "visible" });
@@ -2338,14 +2126,11 @@ async function runScreen(ctx) {
       const preceding = ctx.page.locator("fieldset input[type='text'], fieldset input:not([type])").first();
       await preceding.fill("bad-contract");
       ctx.expectHttpStatus("POST", "/api/v1/subscriptions/applications", 422);
-      await waitApiPostWithEtag(
-        ctx,
-        "/api/v1/subscriptions/applications",
-        () => ctx.page.getByRole("button", { name: "建立申辦" }).click(),
-        422,
-      );
+      const selection = await observeJson(ctx, "/api/v1/member/portfolio-matching/selection",
+        async () => { await waitApiPostWithEtag(ctx, "/api/v1/subscriptions/applications",
+          () => ctx.page.getByRole("button", { name: "建立申辦" }).click(), 422); }, null, 200, "POST");
       ctx.interact("click", "送出格式錯誤原契約 ID");
-      await waitTextInMain(ctx, "F10_error_preserved", "原契約 ID");
+      await textIncludes(ctx, "F10_error_preserved", ctx.page.locator("#preceding-contract-error[role='alert']"), "原契約 ID 請填寫有效的 UUID");
       same(ctx, "F10_input_kept", await preceding.inputValue(), "bad-contract", "dom");
 
       // Fix preceding contract, submit valid application, then withdraw it
@@ -2389,7 +2174,8 @@ async function runScreen(ctx) {
         contract_id: standard.contract_id,
         before_version: created.etagVersion ?? created.body?.application_version ?? created.body?.version ?? null,
         application_version: withdrawn.etagVersion ?? withdrawn.body?.version ?? withdrawn.body?.application_version ?? null,
-        evaluation_version: appData?.evaluation_version ?? upgrade.evaluation,
+        matching_version: matching.etagVersion,
+        handoff_id: selection.handoff_id,
       };
       break;
     }
@@ -2455,7 +2241,7 @@ async function runScreen(ctx) {
       ctx.item.original_ids = {
         contract_id: priv.contract,
         portfolio_ref: priv.portfolio,
-        workspace_version: memberWs?.version ?? advisorWs?.version ?? null,
+        workspace_version: memberWs.version,
       };
       break;
     }
@@ -2489,7 +2275,7 @@ async function runScreen(ctx) {
       ctx.item.original_ids = {
         customer_id: standard.customer_id,
         contract_id: standard.contract_id,
-        customer_version: custData?.customer?.version ?? custData?.version ?? null,
+        customer_version: custData.customer.version,
       };
       break;
     }
@@ -2620,12 +2406,9 @@ async function runScreen(ctx) {
       break;
     }
     case "F17": {
-      const matDetail = await observeJson(
-        ctx,
-        `/api/v1/compliance/materials/${material}`,
-        () => ctx.visit("compliance-reviewer", "/compliance"),
-      ).catch(() => null);
-      void matDetail;
+      const materials = await observeJson(ctx, "/api/v1/compliance/materials",
+        () => ctx.visit("compliance-reviewer", "/compliance"));
+      assert.ok(materials.items.some(row => row.id === material), "F17 missing material");
       await waitNotLoading(ctx.page);
       await ctx.before();
       const policiesData = await observeJson(
@@ -2636,7 +2419,7 @@ async function runScreen(ctx) {
       ctx.interact("click", "制度版本");
       await waitTextInMain(ctx, "F17_policy_heading", "制度版本與公司核定");
       await waitTextInMain(ctx, "F17_policy_tbd", "公司核定 TBD");
-      const firstPolicyVer = policiesData?.items?.[0]?.revision ?? policiesData?.items?.[0]?.version ?? policiesData?.version ?? null;
+      const firstPolicyVer = policiesData.version;
       await ctx.after();
       ctx.item.original_ids = { material_id: material, policy_version: firstPolicyVer };
       break;
@@ -2675,7 +2458,7 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "F19_visible", ctx.page.locator("#main"), "人員資格與權限");
-      const firstStaff = staffList?.items?.[0] ?? null;
+      const firstStaff = staffList.items[0];
       let staffRev = null;
       if (firstStaff?.staff_id) {
         const detail = await observeJson(ctx, `/api/v1/people/staff/${firstStaff.staff_id}`, () =>
@@ -2852,7 +2635,8 @@ async function runCross(ctx) {
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "x2_member_a_empty", ctx.page.locator("#main"), "目前沒有可檢視的親帶契約");
-      await ctx.visit("member-b", "/entitlements");
+      const authorizations = await observeJson(ctx, "/api/v1/member-portfolio-workspaces/withdrawable-authorizations",
+        () => ctx.visit("member-b", "/entitlements"));
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x2_member_b_has_contract", ctx.page.locator("#main"), priv.contract);
       const startWithdraw = ctx.page.getByRole("button", { name: "撤回這筆授權" }).first();
@@ -2886,7 +2670,8 @@ async function runCross(ctx) {
       ctx.item.original_ids = {
         contract_id: priv.contract,
         authorization_id: priv.authorization,
-        authorization_version: authResp.etagVersion ?? authResp.body?.authorization?.version ?? authResp.body?.version ?? null,
+        before_version: authorizations.items.find(row => row.contract_id === priv.contract).version,
+        workspace_version: authResp.etagVersion,
       };
       break;
     }
@@ -2947,21 +2732,12 @@ async function runCross(ctx) {
       ctx.item.original_ids = {
         rejected_application_id: upgrade.rejected,
         original_contract_id: standard.contract_id,
-        application_version: appData?.version ?? upgrade.evaluation,
-        contract_version: origContract?.version ?? upgrade.evaluation,
+        application_version: appData.application_version,
+        contract_version: origContract.version,
       };
       break;
     }
     case "X5": {
-      const currentUpload = (result, number) => {
-        const currentId = result?.report?.current_version_id;
-        const versions = result?.versions?.filter(row => row.id === currentId);
-        assert.ok(currentId && versions?.length === 1, "X5 missing unique current version");
-        const [current] = versions;
-        assert.equal(current.version_number, number, "X5 unexpected upload number");
-        assert.ok(Number.isSafeInteger(current.version) && current.version > 0, "X5 missing revision");
-        return current;
-      };
       await observeJson(
         ctx,
         `/api/v1/review-cases/${draft}`,
@@ -2970,7 +2746,7 @@ async function runCross(ctx) {
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "x5_draft_visible", ctx.page.locator("#main"), draft);
-      const wbInit = await observeJson(
+      const { body: wbInit, etagVersion: uploadVersion } = await observeJsonWithEtag(
         ctx,
         `/api/v1/review-cases/${draft}/research-workbench`,
         () => ctx.page.reload(),
@@ -3007,7 +2783,7 @@ async function runCross(ctx) {
       await revForm.waitFor({ state: "visible" });
       await revForm.getByLabel("覆核結果").selectOption("return");
       await revForm.locator("textarea[name='note']").fill("X5 退回補正");
-      await waitApiPostWithEtag(
+      const returned = await waitApiPostWithEtag(
         ctx,
         `/api/v1/review-cases/${draft}/research-versions/${v1.id}/review`,
         () => revForm.getByRole("button", { name: "送出覆核" }).click(),
@@ -3023,7 +2799,7 @@ async function runCross(ctx) {
       const staleForm = ctx.page.locator("form").filter({ has: ctx.page.getByRole("button", { name: "送出覆核" }) }).first();
       await staleForm.waitFor({ state: "visible" });
 
-      const { context: ctx2, page: page2 } = await ctx.openIsolatedPage("analyst");
+      const { context: ctx2, page: page2 } = await ctx.openIsolatedPage();
       let v2 = null;
       try {
         if (!ctx.item.roles_used.includes("analyst")) ctx.item.roles_used.push("analyst");
@@ -3104,6 +2880,10 @@ async function runCross(ctx) {
       ctx.runState.draftV2Id = v2.id;
       ctx.item.original_ids = {
         review_case_id: draft,
+        upload_version: uploadVersion,
+        v1_revision: v1.version,
+        returned_revision: currentUpload(returned.body, 1).version,
+        reupload_version: returned.etagVersion,
         v1_version_id: v1.id,
         v2_version_id: v2.id,
         v1_version_number: v1.version_number,
@@ -3145,7 +2925,7 @@ async function runCross(ctx) {
       same(ctx, "x6_return_focus_visible", backState.focusVisible, true);
       same(ctx, "x6_return_collapsed", backState.collapsed, true);
 
-      await ctx.page.keyboard.press("Enter");
+      const reopened = await observeJsonWithEtag(ctx, `${recoveryPath}/${x.signature}`, () => ctx.page.keyboard.press("Enter"));
       ctx.interact("keyboard", "重新展開原筆簽章列", "Enter");
       await detail.locator(".recovery-facts").waitFor({ state: "visible" });
       const original = await readDlValue(detail.locator(".recovery-facts"), "原物件 ID");
@@ -3200,8 +2980,9 @@ async function runCross(ctx) {
       await ctx.after();
       ctx.item.original_ids = {
         signature_id: x.signature,
+        before_version: reopened.etagVersion ?? reopened.body.version,
         report_version_id: x.version,
-        report_version_number: statusSign?.version_number ?? statusSign?.version ?? null,
+        report_version_number: statusSign.version_number,
       };
       break;
     }
@@ -3224,11 +3005,11 @@ async function runCross(ctx) {
       ctx.item.original_ids = {
         model_delivery: model.delivery,
         member_b_delivery: memberBDelivery,
-        revocation_target_id: model.delivery,
+        before_version: memberARow?.version,
         private_delivery: priv.delivery,
         model_publication: model.publication,
         recipient_count: distinctRecipients.size,
-        version: model.version,
+        version: memberARow?.version,
       };
       if (distinctRecipients.size < 2 || !memberBDelivery || (await revokeBtn.count()) === 0) {
         await ctx.after();
@@ -3254,6 +3035,10 @@ async function runCross(ctx) {
       }
       if (revokeMatch[1] === "deliveries" && revokeMatch[2] !== model.delivery) {
         throw new Error(`X7 revocation targeted wrong delivery: ${revokeMatch[2]} !== ${model.delivery}`);
+      }
+      if (revokeMatch[1] === "entitlements") {
+        assert.equal(revokeMatch[2], memberARow.entitlement_id);
+        ctx.item.original_ids.before_version = memberARow.entitlement_version;
       }
       ctx.item.original_ids.revocation_target_id = revokeMatch[2];
       ctx.check("x7_revoke_http", [200, 204].includes(revokeResp.status()), "200 or 204", revokeResp.status(), "http");
@@ -3327,7 +3112,7 @@ async function runCross(ctx) {
         await ctx.page.locator(".recovery-filters").getByRole("button", { name: "搜尋" }).click();
         await waitNotLoading(ctx.page);
       }
-      await row.click();
+      const opened = await observeJsonWithEtag(ctx, `/api/v1/operations/recovery/${finance.pending}`, () => row.click());
       ctx.interact("click", "開啟待查原退款列");
       const detail = ctx.page.locator(".recovery-detail");
       await detail.locator(".recovery-facts").waitFor({ state: "visible" });
@@ -3359,12 +3144,13 @@ async function runCross(ctx) {
       await textIncludes(ctx, "x8_confirmed_single_journal", ctx.page.locator("#main"), finance.journal);
       const replayBtn = ctx.page.getByRole("button", { name: /重放回調|重送回調|webhook/i });
       ctx.item.original_ids = {
+        before_version: opened.etagVersion ?? opened.body.version,
         pending_refund_id: finance.pending,
         confirmed_refund_id: finance.refund_id,
         journal_id: finance.journal,
         receipt_id: finance.receipt,
         lookup_key_sha256: keyAfter,
-        refund_version: impact?.refund?.version ?? ctx.observedVersion("/refunds/"),
+        refund_version: impact?.refund?.version,
       };
       if ((await replayBtn.count()) === 0) {
         await ctx.after();
@@ -3465,7 +3251,7 @@ async function runCross(ctx) {
       ctx.item.original_ids = {
         aml_case_id: caseId,
         payment_id: paymentId,
-        case_version: supCase?.version ?? officerCase?.version ?? ctx.observedVersion("/aml/cases/"),
+        case_version: supCase.version,
         cross_tenant_identity: validSecondTenant,
       };
       if (!validSecondTenant) {
@@ -3512,7 +3298,8 @@ async function runCross(ctx) {
       break;
     }
     case "X10": {
-      await ctx.visit("sales-supervisor", "/crm/worklists");
+      const baseline = await observeJson(ctx, "/api/v1/crm/sources/S01",
+        () => ctx.visit("sales-supervisor", "/crm/worklists"));
       await waitNotLoading(ctx.page);
       await ctx.before();
       const s01Tab = ctx.page.getByRole("button", { name: /^S01\b/ }).first();
@@ -3523,7 +3310,6 @@ async function runCross(ctx) {
       if (await draftDetails.count() === 0) {
         ctx.item.original_ids = {
           sales_s01: sales.S01,
-          rule_version: ctx.observedVersion("/crm/sources/S01/rules"),
           baseline_rule_version: "v1",
           v1_mature_denominator: 0,
           v2_mature_denominator: 0,
@@ -3535,7 +3321,7 @@ async function runCross(ctx) {
         );
         break;
       }
-      let v2RuleVersion = null;
+      const baselineRule = baseline.rules.find(rule => rule.number === 1);
       await draftDetails.locator("summary").click();
       ctx.interact("click", "展開建立下一版草稿");
       const futureTaipei = new Intl.DateTimeFormat("sv-SE", {
@@ -3553,10 +3339,12 @@ async function runCross(ctx) {
       );
       ctx.interact("click", "儲存 v2 草稿");
       await waitNotLoading(ctx.page);
-      v2RuleVersion = drafted?.number ?? null;
+      const v2RuleVersion = drafted.number;
+      assert.equal(v2RuleVersion, 2);
       const simBtn = ctx.page.getByRole("button", { name: "模擬" }).first();
       await simBtn.waitFor({ state: "visible" });
-      await waitApiPost(ctx, "/api/v1/crm/sources/S01/rules", () => simBtn.click());
+      const simulated = await waitApiPost(ctx, "/api/v1/crm/sources/S01/rules", () => simBtn.click());
+      assert.equal(simulated.number, v2RuleVersion);
       ctx.interact("click", "模擬 v2 規則");
       await waitNotLoading(ctx.page);
 
@@ -3569,8 +3357,7 @@ async function runCross(ctx) {
       const approved = await waitApiPost(ctx, "/api/v1/crm/sources/S01/rules", () => approveBtn.click());
       ctx.interact("click", "異人核准 v2 生效排程");
       await waitNotLoading(ctx.page);
-      v2RuleVersion = approved?.number ?? v2RuleVersion;
-      assert.ok(Number.isInteger(v2RuleVersion) && v2RuleVersion >= 2, `X10 expected rule version >= 2, got ${String(v2RuleVersion)}`);
+      assert.equal(approved.number, v2RuleVersion);
       const ruleRow = ctx.page.locator(".m10-table-scroll tbody tr").filter({
         has: ctx.page.locator("td:first-child", { hasText: new RegExp(`^v${v2RuleVersion}$`) }),
       }).first();
@@ -3600,7 +3387,7 @@ async function runCross(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "x10_funnel_v1", ctx.page.locator("#main"), "v1");
       // The supervisor's matching panels disappear after switching to marketing.
-      const pair = compareMatureCohorts(supCohorts, 1, v2RuleVersion ?? 2);
+      const pair = compareMatureCohorts(supCohorts, 1, v2RuleVersion);
       if (pair.outcome === "passed") {
         const panels = ctx.page.locator("section[aria-label='原型 07 業務績效與篩選品質']").locator("section.m10-panel");
         for (const [version, row] of [["v1", pair.baseline], ["v2", pair.current]]) {
@@ -3625,7 +3412,10 @@ async function runCross(ctx) {
       const x10Res = checkMarketingCohorts(mktCohorts) ?? pair;
       ctx.item.original_ids = {
         sales_s01: sales.S01,
-        rule_version: pair.current ? "v" + pair.current.rule_number : ctx.observedVersion("/crm/sources/S01/rules"),
+        baseline_revision: baselineRule.revision,
+        draft_revision: drafted.revision,
+        simulated_revision: simulated.revision,
+        rule_version: `v${v2RuleVersion}`,
         baseline_rule_version: "v1",
         v1_mature_denominator: x10Res.v1MatureDenominator ?? 0,
         v2_mature_denominator: x10Res.v2MatureDenominator ?? 0,
@@ -3675,11 +3465,15 @@ async function runInteraction(ctx) {
       // Checkout renders the form before the matching request chooses its controls.
       const matchingPath = "/api/v1/member/portfolio-matching";
       const form = ctx.page.locator("form.panel").filter({ has: ctx.page.getByRole("heading", { name: /訂閱申辦 · 模型訊號訂閱/ }) });
-      let matching = await observeJson(ctx, matchingPath,
+      const matched = await observeJsonWithEtag(ctx, matchingPath,
         () => ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first().click());
+      let matching = matched.body;
+      let resumedVersion;
       if (matching.declined) {
-        matching = await observeJson(ctx, matchingPath + "/selection",
+        const resumed = await observeJsonWithEtag(ctx, matchingPath + "/selection",
           () => form.getByRole("button", { name: "重新選擇模型" }).click(), null, 200, "POST");
+        matching = resumed.body;
+        resumedVersion = resumed.etagVersion;
       }
       if (matching.handoff_id) {
         await textEq(ctx, "forms_confirmed_handoff", form.locator("section p"), `模型選擇已確認 · ${matching.handoff_id}`);
@@ -3692,12 +3486,13 @@ async function runInteraction(ctx) {
       const preceding = form.getByLabel("原契約 ID（僅升級填寫）");
       await preceding.fill("bad-contract");
       ctx.expectHttpStatus("POST", "/api/v1/subscriptions/applications", 422);
-      await waitApiPostWithEtag(
-        ctx,
-        "/api/v1/subscriptions/applications",
-        () => ctx.page.getByRole("button", { name: "建立申辦" }).click(),
-        422,
-      );
+      const submitInvalid = async () => {
+        await waitApiPostWithEtag(ctx, "/api/v1/subscriptions/applications",
+          () => ctx.page.getByRole("button", { name: "建立申辦" }).click(), 422);
+      };
+      if (matching.handoff_id) await submitInvalid();
+      else matching = await observeJson(ctx, matchingPath + "/selection", submitInvalid, null, 200, "POST");
+      assert.ok(matching.handoff_id, "forms missing confirmed handoff");
       ctx.interact("click", "送出格式錯誤原契約 ID");
       await textIncludes(ctx, "forms_format_error_preserved", form.locator("#preceding-contract-error[role='alert']"), "原契約 ID 請填寫有效的 UUID");
       same(ctx, "forms_format_input_kept", await preceding.inputValue(), "bad-contract", "dom");
@@ -3765,7 +3560,11 @@ async function runInteraction(ctx) {
         assessment_id: ctx.records.upgrade.assessment,
         preview_sha256: previewRes.body?.preview_sha256 ?? null,
         invoice_version: trace?.invoice?.version ?? null,
-        evaluation_version: ctx.records.upgrade.evaluation,
+        matching_version: matched.etagVersion,
+        resumed_version: resumedVersion,
+        handoff_id: matching.handoff_id,
+        invoice_line_id: standard.invoice_line_id,
+        recognition_id: finance.recognition,
       };
       break;
     }
@@ -3809,7 +3608,7 @@ async function runInteraction(ctx) {
       await staleDetail.locator(".recovery-facts").waitFor({ state: "visible" });
       const staleBeforeVer = initialRec.etagVersion ?? initialRec.body?.version ?? null;
 
-      const { context: ctx2, page: page2 } = await ctx.openIsolatedPage("delivery-operator");
+      const { context: ctx2, page: page2 } = await ctx.openIsolatedPage();
       try {
         if (!ctx.item.roles_used.includes("delivery-operator")) ctx.item.roles_used.push("delivery-operator");
         await ctx.visitOn(page2, "delivery-operator", "/operations/jobs");
@@ -3943,7 +3742,7 @@ async function runInteraction(ctx) {
       ctx.item.original_ids = {
         signature_id: model.signature,
         report_version_id: model.version,
-        report_version_number: verData?.version_number ?? verData?.version ?? null,
+        report_version_number: verData.version_number,
         bundle_manifest_sha256: model.bundle,
         policy_sha256: model.policy_sha256,
         snapshot_sha256: model.snapshot_sha256,
@@ -4170,8 +3969,8 @@ async function runUc15(ctx) {
       await ctx.after();
       ctx.item.original_ids = {
         settlement_import_id: finance.settlement_import_id,
-        reconciliation_id: reconId ?? reconList?.items?.[0]?.id ?? null,
-        reconciliation_version: reconVer ?? reconList?.items?.[0]?.version ?? null,
+        reconciliation_id: reconId,
+        reconciliation_version: reconVer,
       };
       break;
     }
@@ -4183,7 +3982,7 @@ async function runUc15(ctx) {
       const runsList = await observeJson(ctx, "/api/v1/finance/revenue-runs", () => ctx.visit("finance-operator", "/finance/revenue"));
       await waitNotLoading(ctx.page);
       await ctx.before();
-      const postedRun = (runsList?.items || []).find(r => r.state === "posted") ?? (runsList?.items || [])[0] ?? null;
+      const postedRun = (runsList?.items || []).find(r => r.state === "posted");
       assert.ok(postedRun?.id, "UC-15.recovered missing revenue run");
       const revSection = ctx.page.locator("section.panel").filter({ has: ctx.page.getByRole("heading", { name: "期間收入認列" }) });
       const runBtn = revSection.locator("ul button").filter({ hasText: `${postedRun.period_start} 至 ${postedRun.period_end}` }).first();
@@ -4235,7 +4034,7 @@ async function runUc15(ctx) {
       ctx.item.original_ids = {
         recognition_id: finance.recognition,
         revenue_run_id: postedRun.id,
-        revenue_run_version: runDetail?.version ?? postedRun.version ?? null,
+        revenue_run_version: runDetail.version,
         export_id: exportDetail?.id ?? firstExport?.id ?? null,
         period_close_count: Array.isArray(closes?.items) ? closes.items.length : 0,
         period: finance.period,
@@ -4345,6 +4144,8 @@ async function runUc16(ctx) {
       same(ctx, "uc16_no_resubmit_button", await ctx.page.getByRole("button", { name: "向 PSP 送出已核准退款" }).count(), 0);
       await ctx.after();
       ctx.item.original_ids = unknownRefundEvidence(finance.pending, beforeRefund, execRes, afterImpact);
+      assert.equal(beforeRefund.original_payment_id, ctx.records.standard.payment_id);
+      ctx.item.original_ids.payment_id = beforeRefund.original_payment_id;
       break;
     }
     case "UC-16.return": {
@@ -4411,7 +4212,7 @@ async function runUc16(ctx) {
         lookup_key_sha256: keyFingerprint,
         before_version: beforeVer,
         after_query_version: afterQueryVer,
-        recovery_version: checkerRec.etagVersion ?? checkerRec.body?.version ?? afterHandoffVer,
+        recovery_version: checkerRec.etagVersion ?? checkerRec.body.version,
       };
       break;
     }
@@ -4438,7 +4239,7 @@ async function runUc16(ctx) {
         refund_id: finance.refund_id,
         receipt_id: finance.receipt,
         journal_id: finance.journal,
-        refund_version: rechecked?.refund?.version ?? impact?.refund?.version ?? ctx.observedVersion("/refunds/"),
+        refund_version: rechecked.refund.version,
       };
       break;
     }
@@ -4667,7 +4468,7 @@ async function runUc18(ctx) {
       await textIncludes(ctx, "uc18_material_submitted", ctx.page.locator("#main"), "待法遵覆核");
       await textIncludes(ctx, "uc18_sha_visible", ctx.page.locator("#main"), "版次 SHA-256");
       await ctx.after();
-      ctx.item.original_ids = { material_id: material, version: matDetail?.version ?? mat?.version ?? null };
+      ctx.item.original_ids = { material_id: material, version: matDetail.version };
       break;
     }
     case "UC-18.return": {
@@ -4675,10 +4476,7 @@ async function runUc18(ctx) {
         ctx,
         `/api/v1/compliance/materials/${material}`,
         async () => { await openMaterial(ctx, "compliance-reviewer", material); },
-      ).catch(async () => {
-        await openMaterial(ctx, "compliance-reviewer", material);
-        return { body: null, etagVersion: null };
-      });
+      );
       await ctx.before();
       await ctx.page.locator("select[name='decision']").selectOption("return");
       await ctx.page.locator("textarea[name='reason']").fill("uc18_return_for_revision");
@@ -4711,7 +4509,7 @@ async function runUc18(ctx) {
       const v2Rev = submitted.body?.versions?.find(v => v.revision === 2) ?? revised.body?.versions?.find(v => v.revision === 2) ?? null;
       ctx.item.original_ids = {
         material_id: material,
-        before_version: initDetail.etagVersion ?? initDetail.body?.version ?? (returned.etagVersion ? returned.etagVersion - 1 : null),
+        before_version: initDetail.etagVersion ?? initDetail.body.version,
         after_return_version: returned.etagVersion ?? returned.body?.version ?? null,
         after_revise_version: revised.etagVersion ?? revised.body?.version ?? null,
         material_version: submitted.etagVersion ?? submitted.body?.version ?? null,
@@ -4725,10 +4523,7 @@ async function runUc18(ctx) {
         ctx,
         `/api/v1/compliance/materials/${material}`,
         async () => { await openMaterial(ctx, "compliance-reviewer", material); },
-      ).catch(async () => {
-        await openMaterial(ctx, "compliance-reviewer", material);
-        return { body: null, etagVersion: null };
-      });
+      );
       await ctx.before();
       const decisionSelect = ctx.page.locator("select[name='decision']");
       await decisionSelect.waitFor({ state: "visible" });
@@ -4768,7 +4563,7 @@ async function runUc18(ctx) {
       await ctx.after();
       ctx.item.original_ids = {
         material_id: material,
-        before_version: initDetail.etagVersion ?? initDetail.body?.version ?? (approved.etagVersion ? approved.etagVersion - 1 : null),
+        before_version: initDetail.etagVersion ?? initDetail.body.version,
         after_approve_version: approved.etagVersion ?? approved.body?.version ?? null,
         material_version: usedRes.etagVersion ?? usedRes.body?.version ?? null,
         approved_revision: approvedRev,
@@ -4789,7 +4584,7 @@ async function runUc18(ctx) {
       await waitTextInMain(ctx, "uc18_policy_gate_closed", "TBD");
       same(ctx, "uc18_marketing_cannot_decide", await ctx.page.getByRole("button", { name: "提交覆核決定" }).count(), 0);
       await ctx.after();
-      const polVer = polData?.items?.[0]?.revision ?? polData?.items?.[0]?.version ?? polData?.version ?? null;
+      const polVer = polData.version;
       ctx.item.original_ids = { material_id: material, policy_version: polVer };
       break;
     }
@@ -4816,7 +4611,7 @@ async function runUc18(ctx) {
       await ctx.before();
       await textIncludes(ctx, "uc18_recovered_history", ctx.page.locator("#main"), "來源與成本");
       await ctx.after();
-      ctx.item.original_ids = { material_id: material, version: matDetail?.version ?? mat?.version ?? null };
+      ctx.item.original_ids = { material_id: material, version: matDetail.version };
       break;
     }
     default:
@@ -4834,17 +4629,18 @@ async function runUc19(ctx) {
       await waitTextInMain(ctx, "uc19_review_due_visible", "複核期限");
       await ctx.page.locator("#main details summary").filter({ hasText: "待公司核定項目" }).first().click();
       ctx.interact("click", "展開待公司核定項目");
-      const firstStaff = staffList?.items?.[0] ?? null;
+      const firstStaff = staffList.items[0];
       await ctx.after();
       ctx.item.original_ids = {
         staff_id: firstStaff?.staff_id ?? null,
         policy_version: staffList?.policy?.version ?? null,
-        people_version: firstStaff?.revision ?? ctx.observedVersion("/people/staff/"),
+        people_version: firstStaff?.revision,
       };
       break;
     }
     case "UC-19.normal": {
-      await ctx.visit("analyst-signer", "/admin/access");
+      const initialStaff = await observeJsonWithEtag(ctx, /^\/api\/v1\/people\/staff\/[^/]+$/,
+        () => ctx.visit("analyst-signer", "/admin/access"));
       await waitNotLoading(ctx.page);
       await ctx.page.locator("#main").getByText("沿革與證據", { exact: false }).first().waitFor({ state: "visible" });
       await ctx.before();
@@ -4873,6 +4669,7 @@ async function runUc19(ctx) {
         hour12: false,
       }).format(new Date(Date.now() - 120_000)).replace(" ", "T");
       const period = taipeiPast.slice(0, 7);
+      ctx.runState.tradePeriod = period;
       await kindSelect.selectOption("trade_declaration");
       await proposeDetails.locator("input[name='effective_at']").fill(taipeiPast);
       await proposeDetails.locator("input[name='period']").fill(period);
@@ -4884,21 +4681,21 @@ async function runUc19(ctx) {
         return Boolean(el && el.value && el.value.trim().length > 0);
       }, null, { timeout: 15000 });
       const staffSelect = ctx.page.getByLabel("選擇人員");
-      const selectedStaff = (await staffSelect.count()) > 0 ? await staffSelect.inputValue() : null;
-      if (selectedStaff) ctx.runState.analystSignerStaffId = selectedStaff;
-      const beforeStaffRev = ctx.observedVersion(selectedStaff ? `/people/staff/${selectedStaff}` : "/people/staff/");
-      const staffRefreshed = ctx.page.waitForResponse(res =>
-        res.request().method() === "GET"
-        && /^\/api\/v1\/people\/staff\/[^/]+$/.test(new URL(res.url()).pathname)
-        && res.status() === 200,
-      );
-      const [created] = await Promise.all([
-        waitApiPostWithEtag(ctx, /\/api\/v1\/people\/staff\/[^/]+\/changes$/, () =>
-          proposeDetails.getByRole("button", { name: "送出異動" }).click(),
-          201,
-        ),
-        staffRefreshed,
+      const selectedStaff = initialStaff.body.staff.staff_id;
+      assert.ok(selectedStaff && initialStaff.etagVersion === initialStaff.body.staff.revision);
+      if (await staffSelect.count()) assert.equal(await staffSelect.inputValue(), selectedStaff);
+      const beforeStaffRev = initialStaff.etagVersion;
+      const staffPath = `/api/v1/people/staff/${selectedStaff}`;
+      const [created, refreshed] = await Promise.all([
+        waitApiPostWithEtag(ctx, staffPath + "/changes", () =>
+          proposeDetails.getByRole("button", { name: "送出異動" }).click(), 201),
+        ctx.page.waitForResponse(matchAuthPath(staffPath)),
       ]);
+      assert.equal(refreshed.status(), 200);
+      assert.equal((await refreshed.json()).staff.revision, beforeStaffRev + 1);
+      assert.equal(created.body.staff_id, selectedStaff);
+      assert.equal(created.body.kind, "trade_declaration");
+      assert.equal(created.body.revision, created.etagVersion);
       const createdChange = created.body;
       if (createdChange?.staff_id) ctx.runState.analystSignerStaffId = createdChange.staff_id;
       if (createdChange?.id) ctx.runState.tradeChangeId = createdChange.id;
@@ -4919,21 +4716,18 @@ async function runUc19(ctx) {
       await waitNotLoading(ctx.page);
       await ctx.before();
       const hrSelect = ctx.page.getByLabel("選擇人員");
-      let staffRev = null;
-      if (await hrSelect.count() > 0) {
-        const targetId = ctx.runState.analystSignerStaffId;
-        const opt = targetId
-          ? hrSelect.locator(`option[value="${targetId}"]`)
-          : hrSelect.locator("option").filter({ hasText: /簽章分析師|分析師甲/ }).first();
-        if (await opt.count() > 0) {
-          const val = await opt.getAttribute("value");
-          if (val && (await hrSelect.inputValue()) !== val) {
-            const detail = await observeJsonWithEtag(ctx, `/api/v1/people/staff/${val}`, () => hrSelect.selectOption(val));
-            staffRev = detail.etagVersion ?? detail.body?.revision ?? null;
-            ctx.interact("select", "選擇人員", val);
-            await waitNotLoading(ctx.page);
-          }
-        }
+      const targetId = ctx.runState.analystSignerStaffId;
+      const staff = staffList.items.find(row => row.staff_id === targetId);
+      if (!staff) {
+        ctx.setNotRun("缺本輪申報人員", ["UC-19.normal 同人申報"]);
+        break;
+      }
+      const staffRev = staff.revision;
+      if (await hrSelect.inputValue() !== targetId) {
+        const detail = await observeJsonWithEtag(ctx, `/api/v1/people/staff/${targetId}`, () => hrSelect.selectOption(targetId));
+        assert.equal(detail.body.staff.staff_id, targetId);
+        assert.equal(detail.etagVersion, staffRev);
+        ctx.interact("select", "選擇人員", targetId);
       }
       await waitTextInMain(ctx, "uc19_hr_people_visible", "人員資格與權限");
       const pendingPolicy = ctx.page.locator("#main details summary").filter({ hasText: "待公司核定項目" }).first();
@@ -4945,9 +4739,10 @@ async function runUc19(ctx) {
       same(ctx, "uc19_self_cannot_approve_own_change", await ctx.page.getByRole("button", { name: "核准" }).count(), 0, "dom");
       await ctx.after();
       ctx.item.original_ids = {
-        period: "2026-12",
+        period: ctx.runState.tradePeriod,
         policy_version: staffList?.policy?.version ?? null,
-        people_version: staffRev ?? ctx.observedVersion("/people/staff/"),
+        people_version: staffRev,
+        staff_id: ctx.runState.analystSignerStaffId,
       };
       break;
     }
@@ -5166,7 +4961,7 @@ async function runUc20(ctx) {
       ctx.item.original_ids = {
         audit_plan_id: planId,
         scope_sha256: planData?.scope_sha256 ?? null,
-        version: planData?.version ?? ctx.observedVersion("/audit/plans/"),
+        version: planData?.version,
       };
       break;
     }
@@ -5194,7 +4989,7 @@ async function runUc20(ctx) {
       assert.ok(HEX64.test(String(packSha || "")), `UC-20.normal missing 64-hex evidence_pack sha256: ${String(packSha)}`);
       await textIncludes(ctx, "uc20_evidence_pack_sha", ctx.page.locator("#main"), packSha);
 
-      let latestVersion = planData?.version ?? null;
+      let latestVersion;
       let afterWorkpaperVersion = null;
       const wpForm = ctx.page.locator("form.audit-form").filter({ has: ctx.page.getByRole("button", { name: "新增底稿" }) }).first();
       if (await wpForm.count() > 0) {
@@ -5211,7 +5006,7 @@ async function runUc20(ctx) {
         ctx.interact("click", "新增底稿");
         await waitNotLoading(ctx.page);
         afterWorkpaperVersion = savedWp.etagVersion ?? savedWp.body?.version ?? null;
-        latestVersion = afterWorkpaperVersion ?? latestVersion;
+        latestVersion = afterWorkpaperVersion;
       }
 
       const findForm = ctx.page.locator("form.audit-form").filter({ has: ctx.page.getByRole("button", { name: "指派分級缺失" }) }).first();
@@ -5234,7 +5029,7 @@ async function runUc20(ctx) {
         );
         ctx.interact("click", "指派分級缺失");
         await waitNotLoading(ctx.page);
-        latestVersion = savedFinding.etagVersion ?? savedFinding.body?.version ?? latestVersion;
+        latestVersion = savedFinding.etagVersion ?? savedFinding.body.version;
         findingId = savedFinding.body?.findings?.at(-1)?.id ?? null;
       }
       await ctx.after();
@@ -5441,7 +5236,7 @@ async function runUc21(ctx) {
         await unknownCard.getByRole("button", { name: "開啟工作" }).click();
         ctx.interact("click", "開啟未知交付工作");
         await waitNotLoading(ctx.page);
-        const delivList = await observeJson(ctx, "/api/v1/deliveries", () => ctx.page.reload()).catch(() => null);
+        const delivList = await observeJson(ctx, "/api/v1/deliveries", () => ctx.page.reload());
         recVer = (delivList?.items || []).find(r => r.id === recovery.unknown[0])?.version ?? null;
       }
       await ctx.after();
@@ -5750,7 +5545,7 @@ async function runFlowControl(ctx) {
   ctx.item.original_ids = {
     payment_id: standard.payment_id,
     refund_id: finance.refund_id,
-    refund_version: impact?.refund?.version ?? ctx.observedVersion("/refunds/"),
+    refund_version: impact?.refund?.version,
     journal_id: finance.journal,
     commission_entry_id: fcCheck.commissionEntryId ?? null,
     commission_run_id: fcCheck.commissionRunId ?? null,
@@ -5761,9 +5556,9 @@ async function runFlowControl(ctx) {
     reversal_amount: fcCheck.reversalAmount ?? null,
     referred_payment_id: ctx.records.aml.refer_last,
     material_id: material,
-    material_version: mat?.version ?? mat?.current_version ?? (Array.isArray(mat?.versions) && mat.versions.length ? mat.versions.length : ctx.observedVersion("/compliance/")),
+    material_version: mat?.version,
     audit_plan_id: planId,
-    audit_plan_version: planData?.version ?? ctx.observedVersion("/audit/plans/"),
+    audit_plan_version: planData?.version,
     evidence_pack_sha256: fcCheck.evidencePackSha256 ?? packSha,
   };
   if (fcCheck.outcome === "failed") {
@@ -5874,8 +5669,6 @@ export async function runRemainingSession(args) {
   let unhealthy = false;
   let currentHttp = null;
   let currentExpectedHttp = null;
-  let currentObservedVersions = null;
-  let currentRole = null;
   const expectedKey = (method, path, status) => `${String(method).toUpperCase()} ${path} ${status}`;
 
   try {
@@ -5925,7 +5718,7 @@ export async function runRemainingSession(args) {
       return hints.fullVersionList?.find(entry => entry.brand === "Microsoft Edge")?.version;
     });
     assert.match(evidence.edge, /^\d+\.\d+\.\d+\.\d+$/);
-    const attachPageListener = (targetPage, fixedRole = null) => {
+    const attachPageListener = targetPage => {
       targetPage.on("pageerror", () => { unhealthy = true; });
       targetPage.on("crash", () => { unhealthy = true; });
       targetPage.on("response", response => {
@@ -5940,7 +5733,7 @@ export async function runRemainingSession(args) {
             const reqHeaders = response.request().headers();
             const authHeader = reqHeaders["authorization"] || "";
             const authRoleMatch = AUTH_SYNTHETIC_ROLE_RE.exec(authHeader);
-            const observedRole = authRoleMatch ? authRoleMatch[1] : (fixedRole ?? currentRole);
+            const observedRole = authRoleMatch?.[1];
             if (observedRole) entry.role = observedRole;
             if (WRITE_METHODS.has(method)) {
               const postData = response.request().postData();
@@ -5953,13 +5746,6 @@ export async function runRemainingSession(args) {
               }
               const ifMatch = reqHeaders["if-match"];
               if (ifMatch !== undefined) entry.if_match = ifMatch;
-              if (ifMatch && currentObservedVersions) {
-                currentObservedVersions.push({ path, value: ifMatch.replaceAll('"', "") });
-              }
-            }
-            const respEtag = response.headers()["etag"];
-            if (respEtag && currentObservedVersions && statusCode >= 200 && statusCode < 300) {
-              currentObservedVersions.push({ path, value: respEtag.replaceAll('"', "") });
             }
             if (currentExpectedHttp?.has(expectedKey(method, path, statusCode))) entry.expected = true;
             currentHttp.push(entry);
@@ -6003,7 +5789,6 @@ export async function runRemainingSession(args) {
       assert.ok(task, `missing guide entry for ${id}`);
       let explicitlyNotRun = false;
       const expectedHttp = new Set();
-      const observedVersions = [];
       const item = {
         id,
         frame: task.frame,
@@ -6046,7 +5831,7 @@ export async function runRemainingSession(args) {
         readStreamSha256,
         visitOn,
         attachPage: attachPageListener,
-        async openIsolatedPage(fixedRole) {
+        async openIsolatedPage() {
           const isoContext = await browser.newContext({
             viewport: { width: 1440, height: 900 },
             locale: "zh-TW",
@@ -6056,7 +5841,7 @@ export async function runRemainingSession(args) {
           await attachOriginGuard(isoContext);
           const isoPage = await isoContext.newPage();
           isoPage.setDefaultTimeout(15000);
-          attachPageListener(isoPage, fixedRole);
+          attachPageListener(isoPage);
           return { context: isoContext, page: isoPage };
         },
         target(param) {
@@ -6070,7 +5855,6 @@ export async function runRemainingSession(args) {
           return resolved;
         },
         async visit(role, hashPath, targetPage = page) {
-          currentRole = role;
           if (!item.roles_used.includes(role)) item.roles_used.push(role);
           await visitOn(targetPage, role, hashPath);
         },
@@ -6085,17 +5869,6 @@ export async function runRemainingSession(args) {
           for (const resp of item.http_responses) {
             if (expectedKey(resp.method, resp.path, resp.status) === key) resp.expected = true;
           }
-        },
-        observedVersion(pathHint = null, fallback = null) {
-          if (!pathHint) return fallback;
-          for (let i = observedVersions.length - 1; i >= 0; i--) {
-            const rec = observedVersions[i];
-            if (rec.path.includes(pathHint)) {
-              const num = Number(rec.value);
-              return Number.isInteger(num) && num >= 1 ? num : rec.value;
-            }
-          }
-          return fallback;
         },
         check(name, condition, expected, actual, kind = "dom") {
           const passed = Boolean(condition);
@@ -6123,7 +5896,6 @@ export async function runRemainingSession(args) {
 
       currentHttp = item.http_responses;
       currentExpectedHttp = expectedHttp;
-      currentObservedVersions = observedVersions;
       console.log(`=== START ${id} ===`);
       try {
         await fn(ctx);
@@ -6162,9 +5934,6 @@ export async function runRemainingSession(args) {
       } finally {
         currentHttp = null;
         currentExpectedHttp = null;
-        currentObservedVersions = null;
-        currentRole = null;
-        if (!item.roles_used.length && item.status === "not_run") item.roles_used.push(task.role);
         evidence.items.push(item);
         save();
         console.log(`=== END ${id} -> ${item.status} ===`);

@@ -8,8 +8,6 @@ import {
   EXPECTED_PRODUCT_SHA,
   EXPECTED_TOOL_SHA,
   EXPECTED_UAT_PR,
-  KNOWN_PRODUCT_FAILURES_AT_M,
-  SCHEMA,
   SCOPES,
   amount,
   filtersAt,
@@ -17,8 +15,6 @@ import {
   findUnexpectedHttpErrors,
   hasVersionEqualsEntityCollision,
   hasVersionToken,
-  isPassedAssertionConsistent,
-  isValidOriginalVersion,
   linkTarget,
   parseCostHeadings,
   parseMidnightPeriod,
@@ -28,7 +24,6 @@ import {
   runRemainingItems,
   validateDelivery,
   validatePage,
-  validateRemainingBundle,
   validateTotals,
   returnReconciliation,
   verifyFlowControlCommissionAndAudit,
@@ -291,103 +286,12 @@ test("midnight, cost headings and revenue run parsers validate exact totals", ()
   assert.deepEqual(rev, { id: rid, state: "posted", count: 3, total: "104000", journals: 1 });
 });
 
-test("validateRemainingBundle rejects missing, duplicate, wrong target, 5xx, api-only, placeholder, reused screenshot and known failures", () => {
-  const mkItem = id => ({
-    id,
-    status: "passed",
-    ui_interactions: [{ type: "click", target: "套用" }],
-    assertions: [{ check: "dom_heading", kind: "dom", passed: true, expected: "ok", actual: "ok" }],
-    http_responses: [{ method: "GET", path: "/api/v1/analytics/metrics", status: 200 }],
-    original_ids: { version: 1 },
-    roles_used: ["finance-operator"],
-    screenshots: {
-      before: { file: `${id}-b.png`, sha256: "1".repeat(64) },
-      after: { file: `${id}-a.png`, sha256: "2".repeat(64) },
-      failure: null,
-      extra: [],
-    },
-  });
-  const makeBundle = scope => {
-    const items = SCOPES[scope].map(mkItem);
-    const images = {};
-    for (const it of items) {
-      images[it.screenshots.before.file] = it.screenshots.before.sha256;
-      images[it.screenshots.after.file] = it.screenshots.after.sha256;
-    }
-    return {
-      schema: SCHEMA,
-      product_sha: EXPECTED_PRODUCT_SHA,
-      target: EXPECTED_PRODUCT_SHA,
-      tool_sha: EXPECTED_TOOL_SHA,
-      runner_sha: "a".repeat(40),
-      run_id: "00000000-0000-4000-8000-000000000010",
-      uat_pr: EXPECTED_UAT_PR,
-      images,
-      items,
-    };
-  };
-
-  assert.deepEqual(validateRemainingBundle(makeBundle("interactions"), "interactions"), []);
-
-  const missing = makeBundle("interactions");
-  missing.items.pop();
-  assert.ok(validateRemainingBundle(missing, "interactions").some(e => e.includes("missing id")));
-
-  const dup = makeBundle("interactions");
-  dup.items.push(structuredClone(dup.items[0]));
-  assert.ok(validateRemainingBundle(dup, "interactions").some(e => e.includes("duplicate id")));
-
-  const wrongTarget = makeBundle("interactions");
-  wrongTarget.target = "0".repeat(40);
-  assert.ok(validateRemainingBundle(wrongTarget, "interactions").some(e => e.includes("wrong target")));
-
-  const apiOnly = makeBundle("interactions");
-  apiOnly.items[0].assertions = [{ check: "http_status", kind: "http", passed: true, expected: 200, actual: 200 }];
-  assert.ok(validateRemainingBundle(apiOnly, "interactions").some(e => e.includes("visible passing assertion")));
-
-  const server5xx = makeBundle("interactions");
-  server5xx.items[0].http_responses = [{ method: "GET", path: "/api/v1/x", status: 500 }];
-  assert.ok(validateRemainingBundle(server5xx, "interactions").some(e => e.includes("5xx")));
-
-  const placeholder = makeBundle("interactions");
-  placeholder.items[0].original_ids = { audit_plan_id: "seeded", version: 1 };
-  assert.ok(validateRemainingBundle(placeholder, "interactions").some(e => e.includes("placeholder")));
-
-  const reused = makeBundle("interactions");
-  reused.items[1].screenshots.before = reused.items[0].screenshots.before;
-  assert.ok(validateRemainingBundle(reused, "interactions").some(e => e.includes("reused")));
-
-  const missingKind = makeBundle("interactions");
-  delete missingKind.items[0].assertions[0].kind;
-  assert.ok(validateRemainingBundle(missingKind, "interactions").some(e => e.includes("explicit kind")));
-
-  const badVer = makeBundle("interactions");
-  badVer.items[0].original_ids = { version: "-1" };
-  assert.ok(validateRemainingBundle(badVer, "interactions").some(e => e.includes("valid original version")));
-
-  const badExpectedActual = makeBundle("interactions");
-  badExpectedActual.items[0].assertions = [{ check: "dom_heading", kind: "dom", passed: true, expected: "OK", actual: "ERROR" }];
-  assert.ok(validateRemainingBundle(badExpectedActual, "interactions").some(e => e.includes("inconsistent")));
-
-  const badIfMatch = makeBundle("interactions");
-  badIfMatch.items[0].http_responses.push({ method: "POST", path: "/api/v1/x", status: 200, if_match: "unrelated" });
-  assert.ok(validateRemainingBundle(badIfMatch, "interactions").some(e => e.includes("if_match")));
-
-  const masked500 = makeBundle("interactions");
-  masked500.items[0].status = "not_run";
-  masked500.items[0].not_run_reason = "missing fixture";
-  masked500.items[0].missing_prerequisites = ["fixture"];
-  masked500.items[0].http_responses.push({ method: "GET", path: "/api/v1/deliveries", status: 500 });
-  assert.ok(validateRemainingBundle(masked500, "interactions").some(e => e.includes("masked observed HTTP error")));
-
-  for (const v of [1, "v1", "synthetic-v1", "ux4-kpi-v2", "m08/m09:subscription:v1", "5f8aa0e9-7f65-47d4-b8ed-ad1953cb225c"]) {
-    assert.equal(isValidOriginalVersion(v), true, `expected valid version: ${String(v)}`);
+test("X8 cannot infer missing submission or posting counts", () => {
+  const impact = { refund: { state: "accounting_adjusted" }, journal: { id: "j1" } };
+  for (const counts of [{}, { submission_count: 1 }, { posting_count: 1 }]) {
+    assert.equal(verifyX8SingleSubmissionAndPosting({ replayStatus: 200, beforeImpact: impact,
+      afterImpact: { ...impact, ...counts }, expectedJournalId: "j1" }).ok, false);
   }
-  for (const v of [0, -1, "-1", "0", "", "unrelated", "seeded", null, false]) {
-    assert.equal(isValidOriginalVersion(v), false, `expected invalid version: ${String(v)}`);
-  }
-
-  assert.equal(KNOWN_PRODUCT_FAILURES_AT_M.length, 5);
 });
 
 test("F2 business verifiers enforce X1, X7, X8, X9, X10, flow-sales and flow-control invariants", () => {
@@ -687,7 +591,6 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByR
       }
     },
     async ensureVisibleInViewport(loc) { await loc.waitFor({ state: "visible" }); },
-    observedVersion() { return 1; },
     check(name, condition, expected, actual, kind = "dom") {
       const passed = Boolean(condition);
       item.assertions.push({ check: name, kind, passed, expected, actual });
@@ -731,7 +634,9 @@ test("X5 requires the stale review 412 and the workbench notice, before checking
           if (missing === id + "_revision") delete body.versions[0].version;
           return response(path + "/research-versions", body, "POST", 201);
         }
-        if (target.endsWith(":送出覆核")) return response(path + "/research-versions/v1/review", {}, "POST", ++reviews === 1 ? 201 : status);
+        if (target.endsWith(":送出覆核")) return response(path + "/research-versions/v1/review", {
+          report: { current_version_id: "v1" }, versions: [{ id: "v1", version_number: 1, version: 2 }],
+        }, "POST", ++reviews === 1 ? 201 : status);
         assert.fail("unexpected X5 action");
       },
       cellText: (sel, text) => sel.startsWith("section.research-workbench > p[role='status']") ? notice : text,
@@ -781,7 +686,13 @@ test("forms waits for the matching response before choosing controls and correct
           resumed++;
           return response(matching + "/selection", { declined: false, handoff_id: null }, 200, "POST");
         }
-        if (target.endsWith(":建立申辦")) return response("/api/v1/subscriptions/applications", {}, 422, "POST");
+        if (target.endsWith(":建立申辦")) {
+          const result = response("/api/v1/subscriptions/applications", {}, 422, "POST");
+          if (state !== "confirmed") result.responses.unshift({
+            url: matching + "/selection", body: { handoff_id: "handoff-a" }, method: "POST", status: 200,
+          });
+          return result;
+        }
         if (target.endsWith(":查詢")) return response("/api/v1/finance/payments/payment/trace", {
           payment_id: "payment", invoice: { version: 2, lines: [{ invoice_line_id: "line" }] },
           recognitions: [{ recognition_id: "earning-a", invoice_line_id: "line" }],
@@ -1068,7 +979,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
           text: "S01 v2 草稿",
           responses: [{
             method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
-            request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft" },
+            request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft", revision: 1 },
           }],
         };
       }
@@ -1077,7 +988,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
           text: "S01 v2 已模擬",
           responses: [{
             method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"',
-            request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated" },
+            request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated", revision: 2 },
           }],
         };
       }
@@ -1086,7 +997,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
           text: "S01 v2 已核准",
           responses: [{
             method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"',
-            request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved" },
+            request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved", revision: 3 },
           }],
         };
       }
@@ -1096,7 +1007,7 @@ test("R3 formal caller tests: business DOM visibility checks fail when API succe
       if (op === "visit" && info.role === "marketing" && info.route === "/crm/funnel") {
         return { text: "marketing", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { cohorts: [], comparisons: [] } }] };
       }
-      return { text: "S01", responses: [] };
+      return { text: "S01", responses: [{ url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }] } }] };
     },
   });
   await valid(makeX10("v1 分母 5 / v2 分母 6"));
@@ -1491,9 +1402,6 @@ test("R5 version token, entity-ID-as-version collision, and assertion token help
   assert.equal(hasVersionToken("rev2", "v2"), false);
   assert.equal(hasVersionToken("v2 · v20", "v2"), true);
 
-  assert.equal(isPassedAssertionConsistent({ kind: "dom", expected: "token v2", actual: "v2 · 已核准" }), true);
-  assert.equal(isPassedAssertionConsistent({ kind: "dom", expected: "token v2", actual: "v20 · 已核准" }), false);
-  assert.equal(isPassedAssertionConsistent({ kind: "dom", expected: "token v2", actual: "v21" }), false);
 
   const uuid = "8a4f469f-16bb-455a-a59e-167ccb4792dd";
   assert.ok(hasVersionEqualsEntityCollision({ recognition_id: uuid, analytics_version: uuid }));
@@ -1529,13 +1437,13 @@ test("R5 X10 rejects substring v20 or missing approved status in RuleTable row",
     routeHandler: (op, info) => {
       const target = String(info.target ?? "");
       if (op === "click" && target.includes("儲存草稿")) {
-        return { text: "S01 v2 草稿", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"', request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft" } }] };
+        return { text: "S01 v2 草稿", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"', request_body: { action: "draft", number: 2 }, body: { number: 2, status: "draft", revision: 1 } }] };
       }
       if (op === "click" && target.includes("模擬")) {
-        return { text: "S01 v2 已模擬", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"', request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated" } }] };
+        return { text: "S01 v2 已模擬", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"1"', request_body: { action: "simulate", number: 2 }, body: { number: 2, status: "simulated", revision: 2 } }] };
       }
       if (op === "click" && target.includes("核准生效排程")) {
-        return { text: "S01 v2 已核准", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"', request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved" } }] };
+        return { text: "S01 v2 已核准", responses: [{ method: "POST", url: "/api/v1/crm/sources/S01/rules", status: 200, if_match: '"2"', request_body: { action: "approve", number: 2 }, body: { number: 2, status: "approved", revision: 3 } }] };
       }
       if (op === "visit" && info.role === "sales-supervisor" && info.route === "/crm/funnel") {
         return { text: "v1 分母 5 / v2 分母 6", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: supCohorts }] };
@@ -1543,7 +1451,7 @@ test("R5 X10 rejects substring v20 or missing approved status in RuleTable row",
       if (op === "visit" && info.role === "marketing" && info.route === "/crm/funnel") {
         return { text: "marketing", responses: [{ url: "/api/v1/crm/sources/S01/cohorts", status: 200, body: { cohorts: [], comparisons: [] } }] };
       }
-      return { text: "S01", responses: [] };
+      return { text: "S01", responses: [{ url: "/api/v1/crm/sources/S01", status: 200, body: { rules: [{ number: 1, revision: 1 }] } }] };
     },
   });
   await assert.rejects(() => dispatchItem(makeBadX10("v20", "已核准").ctx), /x10_v2_approved_visible/);
