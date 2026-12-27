@@ -45,6 +45,8 @@ runtime.m03_host = M03Host(
 
 **UX5-MATCH 新增的欄位。** `Workspace.judgements`、`Workspace.overdue_notices`（`OverdueNotice`）、`Decision.profile`（該次評估使用的完整 Profile）、`Listing.min_horizon_months`、`Listing.liquidity_needs`，以及 `SuitabilityAssessment` 的投資期限、流動需求、偏好風險、風險承受與逐項服務結論。欄位為預設值時不寫入，舊修訂因此可照常讀取，重新編碼後的位元組也相同，不需要 migration 或回填。寫入新欄位後，舊版程式會拒絕讀取該筆修訂。需要回復時請採前向修補，不要退回舊程式。
 
+排程與風險變動要求 KYC 更新時，M03 在同租戶、同申辦當時最後一筆評估記下 `SuitabilityAssessment.kyc_refresh_at`。先依評估版本排序，以最近一次帶記號的版本為界，當時及以前的適合或附條件結果只能列為待重評。部分否決合評保留原始逐項決定及整筆否決。重簽後排除原條款評估，仍保留新條款生效後的更新界線。無新評估時再次更新不重複升版。舊修訂未載此欄時依 `_ADDED` 還原為 `None`，不從可能因其他作業變更的 `updated_at` 推測更新時間。此記號留在 M03 修訂內，不改 HTTP 或事件格式。
+
 保護介面 `seal(tenant, purpose, plaintext) -> (key_ref, ciphertext)` 及 `unseal(tenant, purpose, key_ref, ciphertext) -> plaintext` 必須由宿主以已驗證加密實作，綁定 tenant 與 `m03:v1:{collection}:{key_digest}:{revision}`。保護動作不另存業務事實。測試只模擬介面與用途核對，沒有驗證 KMS。禁止將 DSN、原答、收據或解封內容寫入日誌。
 
 1. 每次 callback 以獨立交易讀取同一租戶各鍵的最新修訂。寫入使用 READ COMMITTED，先按租戶取得交易級 advisory lock，再讀狀態。即使第一筆評估尚無可鎖資料列，等待中的命令仍能讀取前一筆已提交結果。

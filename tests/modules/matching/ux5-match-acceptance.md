@@ -2,9 +2,27 @@
 
 規格為 [UX5-MATCH](../../../project/ux-v5-workpackets/UX5-MATCH.md)，設計為 `440793a2:docs/ux-v5/` 的 UC-03、S03.1、S03.2。本檔對照已合併的 UX4-MATCH 與 MATCH-DEV-2 至 DEV-21，只補剩餘差異。首輪候選 `d7614a04` 獨審退回 5 項，處理結果見[第二輪退修](#第二輪退修)。
 
-**結果：第二段（M02 逐服務適合度關卡、暫停來源與 N1／U1）、G17（資料逾期通知與恢復）均已於分支 `antigravity/ux5-match` 完成實作與本機合成驗證（核心、M02 與 `ux5_subscription` 套件皆 0 failed / 0 xfail）。已以一般合併同步最新 `origin/dev@e72cfeef`（`adff25a5`）及 `origin/dev@230d4d6c`（PR #617 `UX5-AUDIT`，`13818f14`）並重建契約與通過 parity（297 操作、559 schema、75 事件、245 驗收案例）；`tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` L1390–1400 三項已失效的 `needs_match` 標記亦已依 `9b87d1d0` 移除（`75bc5eff`，保留全部 6 組參數與斷言），原交審卡點已解除，本候選可送 Claude 獨審。新候選的 hosted CI 狀態為 pending，不沿用舊版 `7742b6ff` 的 CI 結果。**
+## PR #613 本輪退修與交付範圍
 
-**兩項 `required_acceptance`（`operational_acceptance_sha`、`ux_v5_acceptance_report`）仍不得提交**：待合併後以 merge SHA 重跑受影響驗收，並由既有受控 Windows 流程補齊 1440×900 真實瀏覽器收證、hosted CI 補齊新 SHA 的 PG16 多連線與完整套件驗證。
+接手分支 `antigravity/ux5-match` 的候選 `103edda250f7da65a978784f17a519ecac02f65e`。Claude 在前一版 `bc9d31a79fe8d7e425e22d23d7ed4e4e1657dfcd` 與這一版均確認 N1 漏擋，詳見本機 `.orchestrator/evidence/ux5-match-103edda250f7/review.md` 及同目錄 `enumerate.py`。普通合併 `dev@8da16ff86ff1bacd72d298b10f28f764b8e021fe` 得 `8d61c5beec5959e7a206c2dd5bdad175aa805516`。契約依兩方合併後的產生器重建，保留兩方全部測試編號。以下證據以實作版 `2d8c286d6ea3aa86b4035f0d094edc760206a631` 為準，候選完整 SHA 另見 PR 與看板。歷次結果保留供比較。
+
+**UC-03-C 不變式**　KYC 更新後，尚未重新評估的每項已售服務都必須列為否決、待重評或未評估。缺任何一項的有效依據，公司承接須拒絕。待重評本身不暫停已生效服務。只有同一服務的新非否決評估能解除原否決。
+
+| 驗收項與觸發 | 呼叫路徑與調整 | 重現與驗證 | 證據或限制 |
+|---|---|---|---|
+| N1／P6 合評只否決外匯 | M03 `request_due_diligence_refresh` 和 `customer.profile_updated` 都呼叫 `mark_standing_assessments_reassessment_due`。它和 `_suitability_by_service` 共用 `standing_assessments_by_service`，逐項保留合評涵蓋的服務 | 舊版更新後漏列研究服務，僅重評 `leveraged_fx` 就能承接 200。新版先列外匯否決、研究待重評，外匯轉適合後 S04.2 仍為 `pending`，承接 422 指明 `RESEARCH_ACCESS`。補評後才能承接 | [HTTP 回歸](test_ux5_service_scope.py) `n1_p6` 三例，含先單獨補評再更新及風險變動。每次拒絕比對契約、權益、工作、承接、發票、付款及退款資料 |
+| N1 全部短序列 | [列舉測試](test_ux5_reassessment_invariant.py) 以兩項已售、一項未售、適合、各子集否決及無法歸屬否決排列。獨立記錄最後更新後的覆蓋範圍 | 四步內含更新的 12,870 種組合，舊版 50 種漏擋，新版 0。檢查分類互斥、無遺漏、評估版本唯一且順序不變 | 使用 M03 標記函式、兩個正式投影與 M02 `ready_for_acceptance()`，僅儲存與外部來源為合成。HTTP 結果另驗 |
+| 重簽後舊評估遮蔽新條款合評 | M01 投影排除重簽前的評估，M03 仍保存歷史。改在更新時的最後一筆記下 `kyc_refresh_at`，按版本判斷哪些結果已過期 | `7935a629` 對重簽前評研究、重簽後合評部分否決、更新後只補外匯仍會放行。修正版列研究待重評。連續更新、附條件、否決及編碼回讀另驗 | `test_re_signed_terms_do_not_lose_the_refresh_of_a_partially_denied_assessment`。M03 `postgres_repository._ADDED` 兼容舊位元組，[儲存契約](../../../database/proposals/ux-v5/matching/persistence-contract.md) |
+| P1 雙序、P2、P4、N2、F6、U1 | 合評中其他服務的肯定判斷可補足從未評估的服務，不覆蓋既有否決或待重評。未售服務不替代已售服務 | [雙服務](test_ux5_service_scope.py) 的 `n1_p1`、`n1_p2`、`n1_p4`、`joint_denial`、`u1` 及 [C-N01](test_ux5_matching_subflow_behavior.py) 升級、延遲投影、已生效服務 | 公司承接用 `ready_for_acceptance`，權益另用 `allows`，人工暫停不自動解除 |
+| C-N01 與雙服務終止 | 對照 `.artifacts/ux5-subscription-103e-1227-09/613-notices.patch`，`Desk.terminate_active_contract` 建立本人、契約、精確時點、理由、退款評估旗標相符的合成原件 | 接合版 `853228fc` 的舊測試因通知不符收到 422。改後終止 200、提議續行 409、重評後兩項仍撤權。另在 [訂閱行為](../ux5_subscription/test_ux5_subflow_behavior.py) 加入付款前終止雙服務的原件及撤權驗證 | 原 6 組雙服務承接斷言全保留。單獨的 #613 只驗原件存在，內容不符拒絕由 UX5-SUBSCRIPTION 的 M02 接合版驗證 |
+| G16、Q1、R1、R2、G17 | 沿用 M02 暫停原因與逐服務判斷，通知 worker 對 queued 和 unknown 先查收據，provider 依租戶和冪等鍵去重 | [M02](../contracts_entitlements/test_ux5_matching_service_scope.py)、[雙服務](test_ux5_service_scope.py)、[通知查詢及重送](test_ux5_overdue_notice.py) | 正式通知通道尚未接入，未寄送真實訊息 |
+| P5 由 UX5-SUBSCRIPTION 處理 | `subscriptions/service.py:442` 以原 `state` 判斷 S04.1。此處不改訂閱產品碼 | 雙服務皆適合，排程更新 KYC 並跑 worker，尚未補評時比較 `Subscriptions._check`、S04.2 和公司承接，依序為 `passed`、`pending`、422 | `ux5-match-bc9d31a79fe8/test_review_probe.py::test_p5_s04_1_check_while_a_service_is_due`，只比較 S04.1 讀值函式，未實測該畫面 |
+| `operational_acceptance_sha` | 待 PR 合併後重跑同一 merge SHA | 尚未登錄 | 不以候選代替 |
+| `ux_v5_acceptance_report` | 待同一合併版的行為測試與 Windows 1440×900 繁中瀏覽器紀錄 | 尚未登錄 | S03.1、S03.2 的專屬狀態、負向權限、未知與恢復都要收證 |
+
+[子流程差異表](#子流程差異表) · [畫面狀態](#畫面狀態差異表) · [欄位與操作](#畫面欄位與操作差異表)。門檻、重評週期與人工覆核範圍維持 TBD，待具名業務與法遵核定。
+
+## 前輪整合紀錄
 
 - 實作起點 `53c664e6`；接回 `claude2/ux5-match@40c58b8b`（`67682f87`），並已用一般合併接入 `origin/dev@bf405c5f`（PR #598 `UX5-SUBSCRIPTION` 與 PR #600，`b414e465`）、`origin/dev@4fe36440`（PR #597 `UX5-PEOPLE`，`85eb1764`）、`origin/dev@bbf3943e`（PR #595 `UX5-AML`、#601、#605、#606 `UX5-PEOPLE`，`e1632e58`）、`origin/dev@e72cfeef`（PR #620 `UX5-CATALOG` 與 #622，`adff25a5`）及 `origin/dev@230d4d6c`（PR #617 `UX5-AUDIT`，`13818f14`）。
 - 續作修正：`4cf154bb` 補改版前評估過濾（`synthetic_projections.py` 對齊 `M01EventConsumer._assessed_before_revision`）、抽出 `SuitabilityStatus.acceptance_status()`、移除舊測試 `required(...)` 包裝並重寫 `service-suspension-reasons.sql` 與 `test_ux5_matching_migration.py`；`7742b6ff` 將 `trg_guard_entitlement_restriction_source` 改為 `AFTER INSERT OR UPDATE`（確保 RLS `WITH CHECK` 先於跨租戶 FK／觸發檢查）並修正測試之 `DELETE,TRUNCATE,REFERENCES,TRIGGER` 權限斷言、`BEGIN;`/`ROLLBACK;` 包裝、`user="postgres"` 切換角色與 `d_man_bad_policy` 改用 `ent2` 避開唯一索引碰撞；`75bc5eff` 依 `9b87d1d0` 移除 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` 三項已失效 `needs_match` 標記（未整包拉入隔離整合 bundle）；`13818f14` 同步 `origin/dev@230d4d6c` 並解決 `qa/test-catalog.json`（`module_case_count: 231`）後重建契約（297 操作、559 schema、75 事件、245 驗收案例）。
@@ -12,7 +30,7 @@
 
 ## 需要先知道的事
 
-1. **G16、Q1、R1、U1、N1 已於 M02 實作完成（`b0510616` 及本輪邊界補強）。** 權益改逐服務判斷適合度，只有 `condition_not_met` 單一原因的自動暫停會隨條件恢復；主管人工暫停禁止使用 `condition_not_met`，且已暫停時仍會保存新原因與新版本。正式資料庫須由 migration owner 套用提案 [service-suspension-reasons.sql](../../../database/proposals/ux-v5/matching/service-suspension-reasons.sql)（尚未套用正式庫）。
+1. **G16、Q1、R1、U1 沿用 M02 的逐服務判斷，N1 以本輪退修結果為準。** 權益改逐服務判斷適合度，只有 `condition_not_met` 單一原因的自動暫停會隨條件恢復；主管人工暫停禁止使用 `condition_not_met`，且已暫停時仍會保存新原因與新版本。正式資料庫須由 migration owner 套用提案 [service-suspension-reasons.sql](../../../database/proposals/ux-v5/matching/service-suspension-reasons.sql)（尚未套用正式庫）。
 2. **G17 已實作合成通知記錄、查詢端點與重試／查詢先於重送 worker（`a3776957` 及本輪補強）。** 新增 `GET /customers/{customer_id}/portfolio-matching/overdue-notices`、`GET /member/portfolio-matching/overdue-notices` 與事件 `portfolio_matching.overdue_notice_recorded`；對客範本文字與通知期限仍為 **TBD**，正式外部通道尚未介接。背景排入通知不再遞增 `workspace.version`，避免覆蓋 `POST .../evaluations` 的 ETag。
 3. **「重新評估」仍可在沒有新資料時按下。** 設計只在有新資料、新規則或核定事件時啟用。`tests/e2e/ux5_uat/matching.mjs` 的第二個視窗會在沒有新資料時按這個按鈕，該檔不在本卡範圍。重按只留稽核，不會產生新評估。
 4. **瀏覽器畫面未實測。** 本機不得啟動瀏覽器。抽屜與表單的行為以 JSDOM 掛載正式 App 驗證，1440×900 的版面須由 hosted 或 Windows 驗收環境補跑。
@@ -36,7 +54,7 @@
 | R1 沒有留下原因 | 已因適合度暫停時再人工暫停，回 200 但沒有原因 | **已修（合成驗證）。** 保留原因、決定與新版本；禁止主管使用保留碼 `condition_not_met` | `r1_a_manual_suspension_after_the_denial_keeps_its_reason_and_is_not_lifted`、`r1_supervisor_cannot_manually_suspend_with_reserved_condition_code` |
 | 從未評估仍可承接 | 兩項服務只評估一項為適合，**公司承接成功並成立契約** | **已修（合成驗證）。** 缺任一項評估時整份申辦為 `pending`，承接回 422，補評後可承接 | `company_acceptance_refuses_until_every_service_has_been_assessed`、`a_denial_and_a_missing_assessment_are_told_apart`、`a_joint_assessment_that_denies_one_service_has_assessed_the_other` |
 | U1 沒有指出缺哪一項 | 422 只說適合度未滿足 | **已修（合成驗證）。** `_suitability_refusal` 分列 `not suitable`、`not assessed`、`reassessment due` | `u1_the_refusal_names_the_service_that_was_never_assessed` |
-| N1 仍有服務待重評也能承接 | KYC 更新後只重評一項也能承接 | **已修（合成驗證）。** `kyc.refresh_required` 更新 `reassessment_due_services`，承接回 422 並擋下，但不停掉已生效契約 | `n1_company_acceptance_refuses_while_a_service_is_due_for_reassessment` |
+| N1 仍有服務待重評也能承接 | KYC 更新後只重評一項也能承接 | 舊版只驗單筆合評。P6 修正後依 KYC 更新界線逐服務投影，承接 422，已生效契約續行 | `n1_company_acceptance_refuses_while_a_service_is_due_for_reassessment` |
 | 不得恢復的情況 | 先人工後條件、契約終止、服務到期 | 通過，加上無來源紀錄之既有暫停與空 `denied_services` 之無法歸屬否決皆不得恢復／允許 | `a_manual_suspension_before_the_denial`、`a_terminated_contract`、`an_ended_service_period`、`suspension_without_recorded_source_never_resumes`、`unattributed_denial_with_empty_denied_services_suspends_all_services` |
 | G17 沒有通知客戶 | 只有內部事件 | **已修（合成驗證）。** 新增 `overdue_notice.py`、查詢端點、事件與 lookup-before-resend worker；正式通道與範本文字 TBD | `c_e01_gap_the_member_is_told_when_the_profile_is_overdue`、`tests/modules/matching/test_ux5_overdue_notice.py` |
 
@@ -151,27 +169,29 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | B-4 有新事實才重評 | 已符合 | 已符合 | 未修改。行為 `b_n01_no_match_stays` |
 | B-E01 強行推銷 | 需修改（G9） | 已符合 | 可提規則檢討，結論不變。行為 `an_explanation_cannot_lift`、`a_rule_review` |
 | B-E02 同步失敗 | 需修改（G11） | 已符合 | 回報後移出分母，原評估保留。行為 `caused_by_a_failed_sync` |
-| C-1 只重評受影響項 | 需修改（G15） | **部分符合**，限合成環境 | 規則能歸屬的否決不影響其他服務。無法歸屬時仍停掉全部受評服務，見第 7 點。行為 `a_denial_for_another_service`、`a_denial_that_no_rule_ties` |
+| C-1 只重評受影響項 | 需修改（G15） | **部分符合**，限合成環境 | KYC 更新後逐項確認已售服務是否補評，保留原否決。規則能歸屬的否決不影響其他服務。無法歸屬時仍停掉全部受評服務，見第 7 點。行為 `a_denial_for_another_service`、`a_denial_that_no_rule_ties` |
 | C-2 比較服務影響 | 缺（G13） | 已符合，限合成環境 | 接上契約來源，未使用模型的契約另列。升級不合適時原契約依自己的條件判斷。行為 `the_contract_source`、`an_open_upgrade`，契約影響 `a_denied_upgrade_service` |
 | C-3 提出處理建議 | 缺（G14） | **部分符合** | 只接受仍有效的本人契約，建議送到契約作業員，不改契約與權益。UC-04 沒有結案，見第 9 點。行為 `a_handling_can_be_proposed`、`a_terminated_contract` |
-| C-4 保存新版結論 | 已符合 | 已符合 | 未修改。行為 `c_n01_a_model_risk_change` |
+| C-4 保存新版結論 | 已符合 | 已符合 | 新版判斷保留歷史原件，重簽後只採新條款的有效依據。行為 `c_n01_a_model_risk_change`、`n1_p6`、重簽回歸 |
 | C-5 恢復有效服務 | 缺（G16） | **已符合（合成驗證）** | M02 逐服務適合度關卡與暫停來源（`condition_not_met`），僅條件暫停且條件恢復後才自動恢復 `active`。正式 DB 待套用 [service-suspension-reasons.sql](../../../database/proposals/ux-v5/matching/service-suspension-reasons.sql) |
 | C-E01 逾期未更新 | 缺（G17、G18） | **已符合（合成驗證）** | 統計已顯示到期、完成與逾期件數；新增 G17 通知紀錄、查詢端點與 lookup-before-resend worker。正式通道與範本文字 **TBD** |
 | C-E02 升級不符 | 已符合 | 已符合 | 未修改。行為 `c_e02` |
 
 ## 畫面狀態差異表
 
+本輪 [桌面測試](../../../apps/admin/tests/matching-desktop.test.mjs) 與 [釐清抽屜](ux5-clarification-case.test.mjs)、[重評恢復](ux5-evaluation-recovery.test.mjs) 共用 [正式 App 掛載程式](../../../apps/admin/tests/matching-host.mjs)。先前只用了 jsdom 預設視窗，現在讀取 `apps/admin/index.html` 的 `zh-Hant` 文件並設定 1440×900。以合成 HTTP 回應核對操作與送出的命令，尚無真實排版、捲動及截圖證據。
+
 | 畫面狀態 | 補前 | 現況 |
 |---|---|---|
 | S03.1 有合資格組合 | 需修改 | 新增「查看可申辦服務」，只列合資格組合。逐條原因、期限與資料時點在抽屜 |
 | S03.1 沒有合適組合 | 需修改 | 「請求釐清」可用，確認結論後可重讀 |
-| S03.1 資料無法取得 | 已符合 | DEV-9、DEV-10、DEV-21。回報傳輸失敗後也顯示此狀態 |
-| S03.1 結果已過期 | 已符合 | DEV-14、DEV-15 |
+| S03.1 資料無法取得 | 已符合 | 顯示暫時無法評估，來源恢復後重讀。回歸 `only a current, successful no_match` |
+| S03.1 結果已過期 | 已符合 | 舊結果和來源失敗分開，過期結果不可供新申辦。回歸 `only a current, successful no_match` |
 | S03.2 可釐清 | 缺 | 已補，規則、模型要求與客戶答案並列，可寫結論，不能修改客戶原答案 |
 | S03.2 等待客戶 | 缺 | 已補，分開待建立更正案、等待客戶與已回覆待重評，只計相關更正案，列出最後回覆 |
 | S03.2 判斷與規則衝突 | 缺 | 已補，只能提規則檢討，沒有放行單一客戶的操作 |
 | S03.2 既有服務待決 | 缺 | 已補，在契約影響區塊逐件提出建議，契約作業員在「我的工作」收到 |
-| 共用狀態 | 已符合 | 載入、失敗、無權限、結果未知與版本衝突沿用共用 `StatePanel` 與原有恢復流程，沒有第二套狀態機 |
+| 共用狀態 | 已符合 | 載入、失敗、無權限、結果未知與版本衝突沿用共用 `StatePanel` 與原有恢復流程，重播前讀取被拒時隱藏客戶資料且不送出，恢復授權後以原鍵、版本及內容重播 |
 
 ## 畫面欄位與操作差異表
 
@@ -210,7 +230,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q --runxfail \
 | 會員取得附理由的清單，選擇由會員決定 | qa v4 `comparison_is_deterministic`、行為 `a_e01` |
 | 真正不適合者停止推薦 | 行為 `confirm_that_nothing_is_suitable`、`an_explanation_cannot_lift` |
 | 資料錯誤能更正並重評 | 行為 `a_requested_correction_reaches`、`b_n01_no_match_stays` |
-| 新結論影響正確範圍並保留歷史 | 行為 `c_n01_*`，每案重讀舊評估。例外為 G16，以及無法歸屬的否決 |
+| 新結論影響正確範圍並保留歷史 | 行為 `c_n01_*`，每案重讀舊評估。G16、Q1、R1、R2 另見雙服務回歸。無法歸屬的否決仍以全部受評項為限 |
 | 負向權限 | 行為 `not_authorized`、契約 `another_tenant_and_a_withdrawn_approval` |
 | 結果未知與恢復 | 畫面 `an unknown judgement`：先查詢，再以原鍵與原內容重播 |
 
@@ -389,12 +409,12 @@ Python 3.12.3、Node 22.23.5。Python 命令都設 `PYTHONPATH=.:apps/api/src`�
 
 未跑（本輪）：`apps/admin` build（未修改前端檔案）、`tests/e2e/ux5_uat`、PG16 多連線（13 項略過，待新候選 hosted CI）、真實瀏覽器。
 
-## 未驗與接回
+## 前輪未驗與本輪接回
 
 - **原 `needs_match` 交審卡點已解除：** 已比對 `9b87d1d0` 移除 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py` L1390–1400 三項已失效 `needs_match` 標記，保留全部參數與斷言，`ux5_subscription` 全套 **75 passed, 0 failed, 0 xfail**。本新候選交由 Claude 獨審，hosted CI 為 **pending**（不沿用舊版 `7742b6ff` 或 `bc9d31a7` 的結果）。
 - **缺件：1440×900 真實瀏覽器實跑。** 本機不得啟動瀏覽器，合併後須由既有受控 Windows 流程補跑（涵蓋 S03.1 沒有合適組合／資料無法取得與 S03.2 判斷、更正與契約處理）。
 - PostgreSQL 16 多連線案例（13 項略過，含 `test_service_suspension_reasons_proposal_rls_and_grants`）待新候選 SHA 的 hosted `database-runtime-and-isolation` CI 驗證。
 - M02 正式 DB 需套用提案 `database/proposals/ux-v5/matching/service-suspension-reasons.sql`（單機 PG16 離線驗證已過，尚未套用正式庫）。
 - G17 正式外部通知通道與對客範本文字／通知期限仍為 **TBD**。
-- P5（`apps/api/src/modules/subscriptions/service.py:442` S04.1 與承接不一致）不在本卡 `write_scopes`，交 Supervisor 指派處理。
+- P5（`apps/api/src/modules/subscriptions/service.py:442` S04.1 與承接不一致）由 UX5-SUBSCRIPTION 處理。
 - `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 須在合併後以 merge SHA 重跑並補齊 Windows 真實瀏覽器證據後再提交，目前均未登錄。
