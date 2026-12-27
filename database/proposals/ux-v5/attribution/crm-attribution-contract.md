@@ -25,3 +25,7 @@ UX5-ATTRIBUTION-DEV-16 交回 UX5-ATTRIBUTION，由契約負責人整合至 api/
 - GET source-case 保留原 conversion、facilitator_id，另列 refund_adjustment {refund_id,conversion_id,at,state: reversed}。底層沖回事件仍送給下游。此投影只記首筆觸發沖回的調整，完整金流以財會為準。
 - 沿用 crm.opportunity_changed（轉交、更正、聯絡、承諾送審、開案）、crm.source_generation_recorded（只計已處理項目）、crm.source_rule_changed（revision 遞增）、crm.conversion_decided（含沖回）。不把承諾內容或客訴明細放進事件。既有規則事件只有狀態與版次等摘要，停止時須重讀規則，不能由 approved 推知仍可派案。若要跨模組通知承諾待審、停止理由或更正前後值，須另核事件版本與接收端。
 - 接收 ownership.assignment_changed 比對 assignment_id、effective_at，finance.refund_confirmed 取 refund_id。高優先客訴依 M13 投影阻擋開案及聯絡，正式限制來源由 UX5-SERVICE 接回。M11、M02、M14 讀取目前限 SyntheticSourceInputs，正式唯讀介面、持久化與跨模組契約測試待接。
+
+## 離職生效時的權限與派案
+
+M10 對已驗證的員工以目前伺服器時間查同租戶的 M11 離職紀錄。生效當下起拒絕員工讀寫，回 403 forbidden。查歷史清單的 as_of 不改變權限檢查時間，重送命令也要先通過身分與權限檢查。在職者新建商機或設定下一步時，指定已離職承辦回 409 owner_departed。來源批次與轉交沿用合格人員清單。沒有新增請求欄位或事件。這項檢查依賴 SourceInputs.departed，尚未供應該埠的環境無法據此證明已撤權。
