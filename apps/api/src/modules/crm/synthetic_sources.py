@@ -254,8 +254,8 @@ class SyntheticSourceInputs:
                               and later.customer_id == row.customer_id
                               and later.status in {"accepted", "effective", "terminated", "expired"}
                               and any(item["service_code"] == row.feature_code for item in later.service_selections)), None)
-            extensions = {period.id for (tenant, _), period in state.contract_services.items()
-                          if tenant == tenant_id and self._continues(period, row)}
+            extensions = [period.id for (tenant, _), period in state.contract_services.items()
+                          if tenant == tenant_id and self._continues(period, row)]
             contract = state.contracts.get((tenant_id, contract_id))
             # A notice belongs to the ending term even after the worker revokes its rights.
             stopping = bool(contract and contract.termination_effective_at
