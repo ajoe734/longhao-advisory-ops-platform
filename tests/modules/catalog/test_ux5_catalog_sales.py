@@ -77,7 +77,7 @@ def test_sale_lookup_tracks_only_the_tenants_published_versions_without_reassess
 @pytest.mark.parametrize("change", ["pause", "description", "source", "unrelated"])
 def test_checkout_checks_every_selected_version_without_reassessing(platform, change):
     s, _, _, customer = platform
-    catalog, original, _, _, _, handoff, other = _prepare_catalog_checkout(
+    catalog, original, view, key, request, handoff, other = _prepare_catalog_checkout(
         platform, include_model=change != "unrelated", include_other=True,
     )
     before = matching_snapshot(s.world, customer)
@@ -109,6 +109,15 @@ def test_checkout_checks_every_selected_version_without_reassessing(platform, ch
         assert result.status == 409 and result.body["code"] == "match_handoff_unavailable"
         assert s.world.modules["M01"].repository.snapshot().applications == applications
         assert subscriptions.requests == requests
+    # A mixed selection is indivisible. An unrelated selection can still be
+    # recovered, but its saved response must no longer advertise the old version.
+    replay = s.call("member-a", "POST", "/member/portfolio-matching/selection", request,
+                    headers=key, etag=view.etag, expect=(200,) if change == "unrelated" else (409,))
+    if change == "unrelated":
+        assert replay.body["handoff_id"] == handoff
+        assert [row["portfolio_ref"] for row in replay.body["candidates"]] == [other]
+    else:
+        assert replay.body["code"] == "matching_selection_ineligible"
     s.world.tick()
     assert matching_snapshot(s.world, customer) == before
 
@@ -355,6 +364,29 @@ def test_reviewed_but_not_accepted(harness):
     assert response.body["code"] == "subscription_terms_unavailable"
     assert sessions == h.m02_state().sessions and case.others() == old and not case.contracts()
     assert not eligible_after_pause
+
+
+def test_returned_application_can_replace_a_stopped_choice_without_losing_the_original(harness):
+    catalog, original = _listed(harness)
+    case = RevisionCase(harness)
+    handoff = case.choose("model-a")
+    before = case.m01()
+    terms = harness.service("M02", "subscriptions")
+    binding_key = harness.world.tenant_id, case.id
+    selected = terms.records[binding_key]
+    requests = dict(terms.requests)
+    pause(catalog, original)
+
+    member = harness.call("member-a", "GET", "/member/portfolio-matching").body
+    assert (member["state"], member["candidates"], member["handoff_id"]) == ("no_match", [], None)
+    assert case.revise(handoff, expect=409, version=before.version).body["code"] == "match_handoff_unavailable"
+    assert case.m01() == before and terms.requests == requests
+    assert terms.records[binding_key] == selected and binding_key not in terms.replaced
+
+    replacement = case.choose("model-b")
+    revised = case.revise(replacement, version=before.version).body
+    assert [row["portfolio_ref"] for row in revised["portfolios"]] == ["model-b"]
+    assert terms.replaced[binding_key] == (selected,)
 
 
 def test_revised_draft_cannot_replay_stale_terms(harness):
