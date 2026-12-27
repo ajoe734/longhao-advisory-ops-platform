@@ -8,7 +8,7 @@ A ``product_gap`` test states what the design requires and fails today. Only ``S
 gap, so a broken setup or an unexpected pass fails the suite.
 """
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 import sys
@@ -353,7 +353,9 @@ def test_a_e03_a_disputed_amount_delays_neither_the_end_nor_the_revenue_cutoff(d
     def cutoff():
         run = desk.revenue().body
         assert (run["entry_count"], run["exception_count"]) == (1, 1)
-        assert amount(run["recognized_untaxed_total"]) == Decimal(desk.deal["untaxed"])
+        # The books cover the first 40 service days, booked in whole dollars.
+        start, end = (date.fromisoformat(desk.deal[f"service_period_{side}"][:10]) for side in ("start", "end"))
+        assert amount(run["recognized_untaxed_total"]) == Decimal(desk.deal["untaxed"]) * 40 // (end - start).days
         bill = desk.bill(deal)
         assert (bill.status, bill.body["code"]) == (409, "contract_terminated")
         assert desk.contract(deal).body["terminated_at"] == ended["terminated_at"]
