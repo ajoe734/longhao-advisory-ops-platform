@@ -272,12 +272,9 @@ def _obligation_digest_matches_cached(
     dt_utc_parts: tuple[int, int, int, int, int, int, int],
     own_tz_spec: tuple[str, str] | None,
 ) -> bool:
-    if len(digest) != 64 or digest != digest.lower():
+    if not _is_lower_sha256_hex(digest):
         return False
-    try:
-        target = bytes.fromhex(digest)
-    except ValueError:
-        return False
+    target = bytes.fromhex(digest)
 
     # Matches modules.service_cases.domain.canonical_hash (sort_keys=True, separators=(",", ":"), ensure_ascii=False).
     prefix = (
@@ -333,12 +330,15 @@ def _obligation_digest_matches_cached(
 
 def _obligation_digest_matches(digest: Any, event_id: str, fields: dict[str, Any]) -> bool:
     """Verify M13's canonical_hash of a receive_annual_review_due request payload."""
-    if not isinstance(digest, str) or len(digest) != 64 or not isinstance(event_id, str):
+    if not _is_lower_sha256_hex(digest) or not isinstance(event_id, str):
         return False
     dt = fields.get("due_at")
     if not isinstance(dt, datetime) or dt.utcoffset() is None:
         return False
-    dt_utc = dt.astimezone(timezone.utc)
+    try:
+        dt_utc = dt.astimezone(timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return False
     own_offset = dt.utcoffset()
     own_tz_spec: tuple[str, str] | None = None
     if own_offset is not None and int(own_offset.total_seconds()) % 60 != 0:
@@ -364,14 +364,11 @@ _RAW_ANNUAL_REVIEW_KEYS = frozenset({
 _MAX_EVIDENCE_VERSION_LENGTH = 160
 
 
+_LOWER_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+
+
 def _is_lower_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
+    return isinstance(value, str) and _LOWER_SHA256_HEX_RE.fullmatch(value) is not None
 
 
 def _parse_exact_raw_due_at(raw_due: Any) -> datetime | None:
@@ -389,7 +386,10 @@ def _parse_exact_raw_due_at(raw_due: Any) -> datetime | None:
         return None
     if parsed.utcoffset() is None:
         return None
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _raw_annual_review_request_matches(
@@ -414,7 +414,11 @@ def _raw_annual_review_request_matches(
         except (ValueError, TypeError, AttributeError):
             return False
     parsed_due = _parse_exact_raw_due_at(raw_request["due_at"])
-    if parsed_due is None or parsed_due != fields["due_at"].astimezone(timezone.utc):
+    try:
+        expected_due_utc = fields["due_at"].astimezone(timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return False
+    if parsed_due is None or parsed_due != expected_due_utc:
         return False
     try:
         encoded = json.dumps(raw_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -442,10 +446,23 @@ def _verify_annual_review_receipt_evidence(
         return False
     if not isinstance(evidence.recorded_at, datetime) or evidence.recorded_at.utcoffset() is None:
         return False
+    try:
+        recorded_at_utc = evidence.recorded_at.astimezone(timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return False
     if as_of is not None:
-        receipt_ts_valid = isinstance(receipt_ts, datetime) and receipt_ts.utcoffset() is not None
-        if not receipt_ts_valid or receipt_ts <= as_of:
-            if evidence.recorded_at > as_of:
+        try:
+            as_of_utc = as_of.astimezone(timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return False
+        receipt_ts_utc: datetime | None = None
+        if isinstance(receipt_ts, datetime) and receipt_ts.utcoffset() is not None:
+            try:
+                receipt_ts_utc = receipt_ts.astimezone(timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                receipt_ts_utc = None
+        if receipt_ts_utc is None or receipt_ts_utc <= as_of_utc:
+            if recorded_at_utc > as_of_utc:
                 return False
     if not _is_lower_sha256_hex(evidence.raw_payload_sha256) or evidence.raw_payload_sha256 != digest:
         return False
@@ -468,7 +485,7 @@ def _verify_annual_review_receipt_evidence(
                 due_at=fields["due_at"],
                 source_version=fields["version"],
             )
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return False
         if evidence.canonical_sha256 != expected_canon:
             return False
@@ -521,6 +538,25 @@ def _m13_receive_idempotency_receipts(state, tenant: str) -> list[tuple[Any, dic
             continue
         out.append((rec, val))
     return out
+
+
+def _same_event_digests_consistent(
+    inbox_receipt: Any,
+    idem_receipts: list[tuple[Any, dict[str, Any]]] | tuple[tuple[Any, dict[str, Any]], ...],
+) -> bool:
+    """Verify inbox and all successful idempotency digests for one (tenant, event_id) match strictly."""
+    digests: set[str] = set()
+    if inbox_receipt is not None:
+        digest = getattr(inbox_receipt, "payload_sha256", None)
+        if not _is_lower_sha256_hex(digest):
+            return False
+        digests.add(digest)
+    for rec, _ in idem_receipts:
+        digest = getattr(rec, "request_sha256", None)
+        if not _is_lower_sha256_hex(digest):
+            return False
+        digests.add(digest)
+    return len(digests) <= 1
 
 
 def _inspect_annual_review_corrections(
@@ -585,9 +621,25 @@ def _inspect_annual_review_corrections(
                     _note_ts(getattr(r_match, "applied_at", None))
 
     orig_receipt = inbox.get((tenant, "M13", "M02", orig_event_id))
+    orig_idem = idem_by_event_id.get(orig_event_id, ())
+    for rec, _ in orig_idem:
+        _note_ts(getattr(rec, "completed_at", None))
     orig_receipt_ok = False
     if orig_receipt is not None:
         _note_ts(getattr(orig_receipt, "applied_at", None))
+    if not _same_event_digests_consistent(orig_receipt, orig_idem):
+        return None, True, _max_ts()
+    for rec, val in orig_idem:
+        if (val.get("case_id") != case.id
+                or val.get("obligation_id") != orig_fields["obligation_id"]
+                or val.get("cycle_id") != orig_fields["cycle_id"]
+                or val.get("source_version") != orig_fields["version"]
+                or not _verify_obligation_digest(
+                    getattr(rec, "request_sha256", None), tenant, orig_event_id, orig_fields,
+                    receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(rec, "completed_at", None),
+                )):
+            return None, True, _max_ts()
+    if orig_receipt is not None:
         if not _verify_obligation_digest(
             getattr(orig_receipt, "payload_sha256", None), tenant, orig_event_id, orig_fields,
             receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(orig_receipt, "applied_at", None),
@@ -739,10 +791,16 @@ def _inspect_annual_review_corrections(
 
     for idx, (corr_event_id, corr_fact, corr_fields) in enumerate(entries):
         corr_idem = idem_by_event_id.get(corr_event_id, ())
+        receipt = inbox.get((tenant, "M13", "M02", corr_event_id))
+        if receipt is not None:
+            _note_ts(getattr(receipt, "applied_at", None))
+        for rec, _ in corr_idem:
+            _note_ts(getattr(rec, "completed_at", None))
+        if not _same_event_digests_consistent(receipt, corr_idem):
+            return None, True, _max_ts()
         idem_digest_ok = False
         for rec, val in corr_idem:
             rec_completed = getattr(rec, "completed_at", None)
-            _note_ts(rec_completed)
             v_rec = val.get("version")
             if (val.get("case_id") != case.id
                     or val.get("obligation_id") != orig_fields["obligation_id"]
@@ -770,9 +828,7 @@ def _inspect_annual_review_corrections(
         else:
             v_corr = corr_audit_vers[idx] if len(corr_audit_vers) == len(entries) else None
 
-        receipt = inbox.get((tenant, "M13", "M02", corr_event_id))
         if receipt is not None:
-            _note_ts(getattr(receipt, "applied_at", None))
             if not _verify_obligation_digest(
                 getattr(receipt, "payload_sha256", None), tenant, corr_event_id, corr_fields,
                 receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(receipt, "applied_at", None),
@@ -876,8 +932,14 @@ def _inspect_annual_review_corrections(
             else:
                 return None, True, _max_ts()
             r_ex = inbox.get((tenant, "M13", "M02", ev_id))
+            ex_idem = idem_by_event_id.get(ev_id, ())
             if r_ex is not None:
                 _note_ts(getattr(r_ex, "applied_at", None))
+            for ex_rec, _ in ex_idem:
+                _note_ts(getattr(ex_rec, "completed_at", None))
+            if (not _same_event_digests_consistent(r_ex, ex_idem)
+                    or any(ex_val.get("case_id") != case.id for _, ex_val in ex_idem)):
+                return None, True, _max_ts()
             if (r_ex is None
                     or getattr(r_ex, "tenant_id", None) != tenant
                     or getattr(r_ex, "consumer", None) != "M13"
@@ -914,45 +976,47 @@ def _inspect_annual_review_corrections(
         r_digest = getattr(r, "payload_sha256", None)
         r_idem = idem_by_event_id.get(r_ev_id, ())
         owned_by_other = False
-        if r_idem:
-            other_cids = {val.get("case_id") for _, val in r_idem}
-            if len(other_cids) == 1:
-                other_cid = next(iter(other_cids))
-                if (isinstance(other_cid, str) and other_cid != case.id
-                        and all(getattr(rec, "request_sha256", None) == r_digest for rec, _ in r_idem)):
-                    other_case = getattr(state, "cases", {}).get((tenant, other_cid))
-                    other_review = getattr(other_case, "annual_review", None) if other_case is not None else None
-                    other_orig = _extract_annual_obligation(getattr(other_review, "original", None)) if other_review is not None else None
-                    if (other_orig is not None
-                            and other_orig["tenant_id"] == tenant
-                            and other_orig["obligation_id"] == orig_fields["obligation_id"]
-                            and (other_orig["contract_id"], other_orig["cycle_id"])
-                            != (orig_fields["contract_id"], orig_fields["cycle_id"])):
-                        owned_by_other = True
-        if not owned_by_other:
-            for other_case in scoped(getattr(state, "cases", {}), tenant):
-                if other_case.id == case.id:
-                    continue
-                other_review = getattr(other_case, "annual_review", None)
-                other_orig = _extract_annual_obligation(getattr(other_review, "original", None)) if other_review is not None else None
-                other_corrs = getattr(other_review, "corrections", None) if other_review is not None else None
-                if (other_orig is None
-                        or other_orig["obligation_id"] != orig_fields["obligation_id"]
-                        or other_orig["key"] == orig_fields["key"]
-                        or not isinstance(other_corrs, (list, tuple))):
-                    continue
-                for o_entry in other_corrs:
-                    if not isinstance(o_entry, tuple) or len(o_entry) != 2 or o_entry[0] != r_ev_id:
+        if _is_lower_sha256_hex(r_digest) and _same_event_digests_consistent(r, r_idem):
+            if r_idem:
+                other_cids = {val.get("case_id") for _, val in r_idem}
+                if len(other_cids) == 1:
+                    other_cid = next(iter(other_cids))
+                    if isinstance(other_cid, str) and other_cid != case.id:
+                        other_case = getattr(state, "cases", {}).get((tenant, other_cid))
+                        other_review = getattr(other_case, "annual_review", None) if other_case is not None else None
+                        other_orig = _extract_annual_obligation(getattr(other_review, "original", None)) if other_review is not None else None
+                        if (other_orig is not None
+                                and other_orig["tenant_id"] == tenant
+                                and other_orig["obligation_id"] == orig_fields["obligation_id"]
+                                and (other_orig["contract_id"], other_orig["cycle_id"])
+                                != (orig_fields["contract_id"], orig_fields["cycle_id"])):
+                            owned_by_other = True
+            if not owned_by_other:
+                for other_case in scoped(getattr(state, "cases", {}), tenant):
+                    if other_case.id == case.id:
                         continue
-                    o_fields = _extract_annual_obligation(o_entry[1])
-                    if o_fields is not None and _verify_obligation_digest(
-                        r_digest, tenant, r_ev_id, o_fields,
-                        receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(r, "applied_at", None),
-                    ):
-                        owned_by_other = True
+                    if r_idem and not all(val.get("case_id") == other_case.id for _, val in r_idem):
+                        continue
+                    other_review = getattr(other_case, "annual_review", None)
+                    other_orig = _extract_annual_obligation(getattr(other_review, "original", None)) if other_review is not None else None
+                    other_corrs = getattr(other_review, "corrections", None) if other_review is not None else None
+                    if (other_orig is None
+                            or other_orig["obligation_id"] != orig_fields["obligation_id"]
+                            or other_orig["key"] == orig_fields["key"]
+                            or not isinstance(other_corrs, (list, tuple))):
+                        continue
+                    for o_entry in other_corrs:
+                        if not isinstance(o_entry, tuple) or len(o_entry) != 2 or o_entry[0] != r_ev_id:
+                            continue
+                        o_fields = _extract_annual_obligation(o_entry[1])
+                        if o_fields is not None and _verify_obligation_digest(
+                            r_digest, tenant, r_ev_id, o_fields,
+                            receipt_source=receipt_source, as_of=as_of, receipt_ts=getattr(r, "applied_at", None),
+                        ):
+                            owned_by_other = True
+                            break
+                    if owned_by_other:
                         break
-                if owned_by_other:
-                    break
         if not owned_by_other:
             _note_ts(getattr(r, "applied_at", None))
             unaccounted_inbox = True
