@@ -589,3 +589,27 @@ exit 0。分析檔兩側 blob 均為 `2dd31fb525e30d876d02ac7eae2989afebd5bae1`�
 本輪未改產品、契約、migration 或正式設定，未測真實供應端。
 UX5-KPI-DEV-27 尚未合入 dev，待合入後同步、重跑回歸與快檢，再交 Antigravity2 獨審。
 `operational_acceptance_sha` 與 `ux_v5_acceptance_report` 均未完成。
+
+### #681 完整檢查退回｜CRM 歷史快照的對照試驗
+
+基底 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`，候選 `4392779ecab8ccaaf7913ca142753fb4842d9db5`。
+[完整檢查](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/52162569827/job/161298689696)
+的 33 組中只有 analytics 失敗（379 passed、13 xfailed、1 failed，exit 1）。
+agora_review 158、research 58、report_signature 131、qa 627 均全數通過。
+同 run 的 ux5-uat、database-runtime-and-isolation 及三個 refund／diagnostics 瀏覽器工作成功，
+未據此認定四個研究畫面已驗收。
+
+重跑方式：以 `git archive 4392779ecab8ccaaf7913ca142753fb4842d9db5` 解至空白暫存目錄。
+設 `f=tests/modules/analytics/test_ux5_remaining_product_gaps.py`，在副本內執行
+`PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src python3 -m pytest -p no:cacheprovider -q --tb=short "$f::test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering"`。
+再從原庫以 `git show "7ec3b57d55bb0f90eb610549975642b4067d397a:$f"` 只替換副本的同名測試檔，重跑相同命令。
+
+| 版本 | 正式呼叫與結果 |
+| --- | --- |
+| #681 原檔 | 第 1396 行 interested → M10 `ux_sources.py::_record_contact` 拒絕缺 contacted_at，HTTP 422，1 failed，exit 1。 |
+| #681 產品碼搭配 #684 測試檔 | interested 帶時間、電話管道與需求，deferred 帶下次聯絡期限。原快照與反序斷言通過，1 passed，exit 0。兩次各 1 個 Starlette 棄用警告。 |
+
+`git diff --exit-code b922c77e 4392779e -- tests/modules/analytics/test_ux5_remaining_product_gaps.py apps/api/src/modules/crm/ux_sources.py apps/api/src/modules/analytics/module_facts.py`
+exit 0。沿用 UX5-KPI-DEV-27 修復，未移入其程式或變更驗證、契約、migration、正式設定。
+本次只記錄證據。待 #684 修正合入 dev 後同步、回歸、快檢及重新交審。
+`operational_acceptance_sha`、`ux_v5_acceptance_report` 仍待驗收，未執行真實外部整合。
