@@ -1234,3 +1234,85 @@ b=$(git merge-tree --write-tree -Xtheirs "$v" "$f")
 )
 (cd "$tmp/tree" && PYTHON="$PYTHON" bash "$P/test.sh" "$sales" qa/test_ux_v4_matching.py -k 'sales or decline_survives')
 ```
+
+### 受影響回歸與審查範圍
+
+`af7cef76` 以後兩個服務均未再修改。`edfccdf3edfc2b4bbd8cbbc280f1c07f27b0a9ce` 和 `1296ead1217b86c348e38d635d0d87000bf01b6d` 只更新本文件。以下在上節環境分組執行。各組列出起跑 SHA，重複選測不加總。
+
+```bash
+# 目錄
+catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
+  --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py --ignore="$sales" -k 'not postgres' -v
+catalog_pytest qa/test_ux_v{4,5}_catalog.py -v
+catalog_pytest "$sales" qa/test_ux_v4_matching.py -k 'sales or decline_survives' -vv
+# 匹配
+catalog_pytest tests/modules/matching --ignore=tests/modules/matching/test_ux5_postgres_recovery.py \
+  --ignore=tests/modules/matching/test_ux5_matching_migration.py \
+  -k 'not configured_postgres_host and not rebuilt_postgres_repository' -v
+catalog_pytest qa/test_ux_v{4,5}_matching.py -v
+# 申辦與退補
+catalog_pytest tests/modules/ux5_subscription/ -v
+catalog_pytest tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k an_unknown_result_is_looked_up -vv --durations=2
+catalog_pytest qa/test_ux_v{4,5}_subscriptions.py -v
+catalog_pytest tests/modules/ux5_subscription/ -vv --durations=3
+# 離線收據與法遵
+catalog_pytest tests/e2e/ux5_uat/test_catalog.py qa/test_ux_v4_compliance.py -v
+catalog_pytest tests/e2e/ux5_uat/test_catalog.py -vv
+# 管理端與契約
+node --test --test-concurrency=2 apps/admin/tests/catalog-subflows.test.mjs tests/modules/catalog/ux5-*.test.mjs
+node --check apps/admin/tests/catalog-layout.test.mjs
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 apps/admin/tests/matching-desktop.test.mjs tests/modules/matching/ux5-*.test.mjs
+node --test --test-concurrency=1 apps/admin/tests/subscription-{change,states}.test.mjs
+python3 -m longhao_platform.main --check
+for check in validate_sql validate_contracts check_contract_generator_parity validate_docs; do
+  python3 "scripts/$check.py"
+done
+git diff --check 5be3f5a4...HEAD
+```
+
+| 項目 | 實際結果 |
+| --- | --- |
+| 目錄 | `af7cef76` 364 過、3 項 PG 未選。另排除兩份 PG 檔及單獨執行的停售檔。`7923ec19` QA4/5 共 44 過。`1296ead1` 全部停售 14 項與非 M05 拒絕收據 1 項同跑，15 過、7 未選。皆退出 0 |
+| UI 與建置 | `af7cef76` 目錄 App/JSDOM 138 過，含 S02.1、S02.2、兩種排程恢復、權限、版本衝突、同步未知與查原筆。`edfccdf3` 匹配 181 過、畫面腳本語法、TypeScript 和 Vite 建置成功。`1296ead1` 申辦 45 過。均退出 0，三組行為測試均 0 跳過 |
+| 組裝及契約 | `7923ec19` 載入 14 模組。`edfccdf3` SQL 語法 14 檔、2819 敘述，契約 321 操作、627 schema、76 事件、584 正例、597 反例。`1296ead1` 產生器一致，文件 253 個驗收案例、182 列追蹤，均退出 0 |
+| 法遵與離線收據 | `7923ec19` 起跑，期間 HEAD 前進到 `edfccdf3`，85 過 3 敗，退出 1。法遵 13 過，離線 `test_catalog_dispatch_and_cli` 三例均因 `wrong tool checkout` 拒收。固定 `edfccdf3` 原樣重跑整份收據，75 過、退出 0。沒有鬆綁版本檢查，也未執行瀏覽器 |
+| 匹配 | `af7cef76` 模組 364 過、2 個 PG 案例未選，另排除 PG 復原及 migration 檔。`1296ead1` QA4/5 共 17 過。兩組退出 0 |
+| 申辦 | `af7cef76` 首跑 75 過、1 敗，退出 1。下節記錄時間差及同版對照。`1296ead1` 全套重新執行 76 過，QA4/5 共 8 過，兩組退出 0。未改原測試或延長重試時間 |
+
+### UC-04 退補計數的時間差
+
+`af7cef76` 首跑第 30 例 `an_unknown_result_is_looked_up_before_the_return_is_sent_again[False]` 在 `tests/modules/ux5_subscription/test_ux5_subflow_behavior.py:1630` 回報工作已完成但計數 1，預期 2。單獨重跑兩種情境在 `edfccdf3` 均通過，74 未選、退出 0。
+
+在 `1a4c7d5c` 及 `1296ead1` 的乾淨副本各執行下列診斷，皆在原第 1630 行退出 1。兩版同樣觀察到 `retry 1` → `gate_not_satisfied done correction_requested [1, 1]`。第一次超時後，`TaskRunner.fail` 排定兩秒後再試。測試在裝上第二個計數器前先以 POST 嘗試承接。若到達重試時間，`correlation_middleware` 的 `world.tick()` 已讓 `CompanyReturnWorker` 查原筆並完成更正請求。M02 先因 KYC 擋下承接，未走到本次服務條款檢查。各一筆退回及更正請求，沒有重複送出。本卡未改 UC-04 測試、計時器或重試邏輯。建議 SUBSCRIPTION 在首次退補前固定測試時鐘，以免重試早於計數。
+
+```bash
+python3 - <<'PY'
+from contextlib import closing
+from datetime import datetime, timezone
+from time import sleep
+import pytest, yaml
+yaml.SafeLoader = yaml.CSafeLoader
+from tests.modules.ux5_subscription import test_ux5_subflow_behavior as u
+with pytest.MonkeyPatch.context() as m, closing(u.harness.__wrapped__(m)) as fixture:
+    h = next(fixture)
+    accept = u.ReturnCase.accept
+    def after_deadline(case, *args, **kwargs):
+        job, = case.recorded()[1]
+        print("before", job.status, job.attempt_count, flush=True)
+        sleep(max(0, (job.next_attempt_at - datetime.now(timezone.utc)).total_seconds()) + .1)
+        result = accept(case, *args, **kwargs)
+        job, = case.recorded()[1]
+        print("after", result.body["code"], job.status, job.result["state"], [len(rows) for rows in case.asked()], flush=True)
+        return result
+    m.setattr(u.ReturnCase, "accept", after_deadline)
+    u.test_uc04_b_n01_an_unknown_result_is_looked_up_before_the_return_is_sent_again(h, u.m01.__wrapped__(h), m, False)
+PY
+```
+
+### 契約、上線限制與兩項正式驗收
+
+- 沿用 `PortfolioCatalogReviewRequest`、`PortfolioResumeRequest`、`SubscriptionCreate`、`SubscriptionRevision`、版本標頭及冪等鍵。M05 依租戶、模型讀現有來源版與說明版。未更動 API、事件、權限矩陣、fixture、資料表或 migration，無歷史回填。SQL 檢查不含 PostgreSQL 實跑及 RLS。
+- 本次 dispatch 由 `1a4c7d5c` 接續，除正常同步 dev 外，僅新增兩個服務的停售判斷、停售測試與本文件。共用投影、HTTP、畫面均沿用前輪內容。合成環境透過 `bind_catalog_matching`、`bind_catalog_subscriptions` 組裝。正式 host 需由可信來源提供 M05 的即時可售查詢，未綁目錄的來源沿用其原規則。外部供應商、跨程序一致性、正式新鮮度政策與公司授權仍待核對。
+- `operational_acceptance_sha` 待 Antigravity 獨審、同一候選必要 CI、合併及新合併 SHA 的營運複驗。此版 `ci.yml` 無獨立 `quick-checks` 工作，依 candidate lifecycle 在本機驗證後交審。完整 CI 結果以同一 SHA 實際工作紀錄為準。
+- `ux_v5_acceptance_report` 待同一合併 SHA 的 Windows 1440×900 繁中 S02.1、S02.2 原圖與 TAP。依[本檔 Windows 取證命令](#歷次退修與本輪驗收責任)保存來源、權限不足、未知查原筆、限制、恢復與排程畫面。VM 未啟動伺服器、瀏覽器或容器。既有 Edge S02.1 唯讀探測與 Linux 行為測試均無法涵蓋兩畫面正式驗收。
