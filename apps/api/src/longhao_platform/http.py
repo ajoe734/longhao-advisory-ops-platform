@@ -191,10 +191,11 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
 
         if getattr(runtime, "decision_inbox", None) is not None:
             world.modules["M05"].services["delivery_decisions"] = runtime.decision_inbox
+            from modules.decision.research_port import DecisionResearchPort, WorldResearchState
+
+            runtime.decision_inbox.research_state = WorldResearchState(world)
             signing = world.service("M07", "service")
             if signing is not None:
-                from modules.decision.research_port import DecisionResearchPort
-
                 signing.report_access = DecisionResearchPort(runtime.decision_inbox).guard(signing.report_access)
         app.include_router(create_research_router(runtime, world), prefix="/api/v1")
 

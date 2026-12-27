@@ -13,6 +13,10 @@ PostgresAgoraReviewRepository(dsn, tenant_id, receipt_retention=timedelta(...))
 - DSN、租戶與保留期間由受信啟動端提供，不可取自 HTTP 請求。保留期間必填，測試用的七天不是營運政策。
 - 登入帳號須可切換至 `longhao_m06`，且不得為 superuser、具 BYPASSRLS、可建庫或建角色、擁有資料表或資料庫。每次連線都重驗角色、表權限與強制 RLS。
 
+## UX5-RESEARCH 新增的命令
+
+`record_research_step`（退回、回覆、確認解決、接手、不採用）與 `continue_on_replacement`（接續新版來源的案件）沿用既有 `review.case_file` 可變欄位與命令回執，沒有新增資料表或欄位。問題內容與理由存於不可變證據資產，本模組只留資產編號與稽核。一個案件固定對應一個候選，所以新版來源使用另一個案件並互相連結，不改寫原案。
+
 ## StoreState 對照
 
 「001」指 M06/001，「本案」指本提案新增。未列出的欄位與資料表欄位同名。

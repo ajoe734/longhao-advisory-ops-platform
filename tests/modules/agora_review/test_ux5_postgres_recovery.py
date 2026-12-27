@@ -493,6 +493,40 @@ def test_rework_supersede_and_draft_records_survive_restart(pg):
     assert _repository(pg.dsn).snapshot().cases.keys() == {(TENANT, CASE_A), (TENANT, CASE_B)}
 
 
+def test_research_steps_and_the_continued_case_survive_restart(pg):
+    """UC-06-C and UC-06-D: returns, takeover, the replacement case and the end are read back by a new process."""
+    app = _app(pg.dsn)
+    assert app.consumer.consume(candidate_validated_envelope()).result_code == "case_created"
+    _assign(app)
+
+    def step(local, name, version, key=None, actor=ME, case=CASE_A):
+        return local.service.record_research_step(actor, case, name, ASSET, expected_version=version, idempotency_key=key or f"step:{name}")
+
+    assert step(app, "returned", 2).data["state"] == "revision_requested"
+    assert step(app, "responded", 3).data["state"] == "under_review"
+    with pytest.raises(ForbiddenError):
+        step(app, "returned", 4, "step:other-analyst", actor=_actor("analyst", ANALYST_2))
+    with pytest.raises(ConflictError) as early:
+        app.service.continue_on_replacement(ME, CASE_A, idempotency_key="continue:early")
+    assert early.value.code == "replacement_not_ready"
+    assert app.consumer.consume(candidate_superseded_envelope(CANDIDATE_A, CANDIDATE_B, sequence=2)).result_code == "case_marked_stale"
+    assert app.consumer.consume(candidate_validated_envelope(CANDIDATE_B, CASE_B)).result_code == "case_created"
+
+    restarted = _app(pg.dsn)
+    moved = restarted.service.continue_on_replacement(ME, CASE_A, idempotency_key="continue:key-1")
+    assert (moved.data["id"], moved.data["assignee_id"], moved.data["state"]) == (CASE_B, ANALYST, "assigned")
+    replay = _app(pg.dsn).service.continue_on_replacement(ME, CASE_A, idempotency_key="continue:key-1")
+    assert replay.idempotency_replayed and replay.data == moved.data
+    ended = step(_app(pg.dsn), "not_adopted", 2, case=CASE_B)
+    assert ended.data["state"] == "rejected" and ended.data["allowed_actions"] == []
+    with pytest.raises(ConflictError) as closed:
+        step(_app(pg.dsn), "returned", 3, "step:late", case=CASE_B)
+    assert closed.value.code == "case_terminal"
+    cases = _repository(pg.dsn).snapshot().cases
+    # The old case keeps its own candidate, state and history.
+    assert (cases[TENANT, CASE_A].stale, cases[TENANT, CASE_A].status, cases[TENANT, CASE_A].candidate_id) == (True, "reviewing", CANDIDATE_A)
+
+
 def test_terminal_cases_and_closed_conversations_stay_closed_after_restart(pg):
     conversation, _ = _requested(_app(pg.dsn))
     for version, status in ((5, "closed"), (6, "ready_to_sign")):

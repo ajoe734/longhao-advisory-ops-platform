@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -18,6 +19,32 @@ MAX_BYTES = 65_536
 MAX_LINES = 1_200
 MAX_CHANGES = 200
 NUMBER = re.compile(r"[-+]?\d+(?:[.,]\d+)*%?")
+# What a reviewer must see first. A line can carry several topics.
+TOPICS = {
+    "direction": re.compile(r"買進|賣出|增持|減持|加碼|減碼|進場|出場|持有|看多|看空|多方|空方|方向"),
+    "source": re.compile(r"來源|出處|資料時點|引用|財報|公告|https?://"),
+    "risk": re.compile(r"風險|波動|下檔|停損|流動性|不確定"),
+    "conclusion": re.compile(r"結論|建議|評等|目標價|估值|假設"),
+}
+# Synthetic formats a shared research file must not carry.
+PRIVATE = {
+    "身分證或居留證號": re.compile(r"(?<![A-Za-z0-9])[A-Z][A-D1289]\d{8}(?!\d)"),
+    "手機號碼": re.compile(r"(?<!\d)09\d{2}[- ]?\d{3}[- ]?\d{3}(?!\d)"),
+    "電子郵件": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
+}
+MEMBER_ID = "會員識別碼"
+
+
+@dataclass(frozen=True)
+class PrivacyRules:
+    """What stops a shared research file. The de-identification policy is not decided, so a host replaces
+    these formats without a code change. A known member identifier always stops the file."""
+
+    version: str = "synthetic-format-1"
+    kinds: Mapping[str, re.Pattern[str]] = field(default_factory=lambda: dict(PRIVATE))
+
+    def to_api(self) -> dict[str, Any]:
+        return {"kinds": [*self.kinds, MEMBER_ID], "policy_version": self.version, "policy_status": "pending_approval"}
 
 
 def check_file(filename: str, content: str) -> str:
@@ -36,6 +63,22 @@ def check_file(filename: str, content: str) -> str:
     ):
         raise PlatformError(422, "RESEARCH_FILE_INVALID", "文件須有內容，且不得超過 64 KiB 或包含非文字控制字元。")
     return media_type
+
+
+def check_private(rules: PrivacyRules, parts: dict[str, str], members: frozenset[str]) -> None:
+    """Name the place and the kind of data. Never repeat the data itself."""
+    found = []
+    for name, text in parts.items():
+        for number, line in enumerate(text.splitlines(), 1):
+            kinds = [kind for kind, pattern in rules.kinds.items() if pattern.search(line)]
+            if any(member in line for member in members):
+                kinds.append(MEMBER_ID)
+            if kinds:
+                found.append(f"{name}第 {number} 行：{'、'.join(kinds)}")
+    if found:
+        more = f"，另有 {len(found) - 10} 處" if len(found) > 10 else ""
+        raise PlatformError(422, "RESEARCH_PRIVATE_CONTENT",
+                            f"共用研究不可含會員個人資料。{'；'.join(found[:10])}{more}。請去識別後重新上傳，原稿不受影響。")
 
 
 def save_file(world: SyntheticWorld, filename: str, content: str, customer_id: str | None = None) -> AssetRecord:
@@ -70,6 +113,10 @@ def metadata(asset: AssetRecord, filename: str) -> dict:
     }
 
 
+def _topics(text: str) -> list[str]:
+    return [name for name, pattern in TOPICS.items() if pattern.search(text)]
+
+
 def _channel_lines(channel_texts: Sequence[dict[str, Any]]) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for item in sorted(channel_texts, key=lambda entry: (str(entry.get("channel", "")), str(entry.get("locale", "")))):
@@ -86,18 +133,15 @@ def _diff_section(
     *,
     before_offset: int,
     after_offset: int,
+    part: str,
     csv_document: bool,
-) -> int:
-    changed_count = 0
+) -> None:
     old_rendered = [rendered for rendered, _ in old_pairs]
     new_rendered = [rendered for rendered, _ in new_pairs]
     for tag, a, b, c, d in SequenceMatcher(a=old_rendered, b=new_rendered).get_opcodes():
         if tag == "equal":
             continue
         for offset in range(max(b - a, d - c)):
-            changed_count += 1
-            if len(rows) >= MAX_CHANGES:
-                continue
             before_pair = old_pairs[a + offset] if a + offset < b else None
             after_pair = new_pairs[c + offset] if c + offset < d else None
             before_rendered, before_raw = before_pair if before_pair is not None else (None, "")
@@ -111,8 +155,9 @@ def _diff_section(
                 "after": after_rendered,
                 "changed_numbers": changed_numbers,
                 "classification": "table" if table else "text",
+                "part": part,
+                "topics": [*(["figure"] if changed_numbers else []), *_topics(before_raw + "\n" + after_raw)],
             })
-    return changed_count
 
 
 def compare(
@@ -127,24 +172,30 @@ def compare(
     old_channels = _channel_lines(before_channel_texts)
     new_channels = _channel_lines(after_channel_texts)
     rows: list[dict[str, Any]] = []
-    changed_count = 0
     # Emit channel_texts (client signal/direction/risk) diffs first so they are
     # prioritized and never lost when body diffs exceed MAX_CHANGES (200).
     # Number channel lines strictly after body lines so body line numbers remain
     # 1-based file lines and (before_line, after_line) pairs are disjoint and unique.
-    changed_count += _diff_section(
+    _diff_section(
         old_channels, new_channels, rows,
-        before_offset=len(old_body), after_offset=len(new_body), csv_document=False,
+        before_offset=len(old_body), after_offset=len(new_body), part="signal", csv_document=False,
     )
     csv_document = any(asset.label.lower().endswith(".csv") for asset in (before, after))
-    changed_count += _diff_section(
+    _diff_section(
         old_body, new_body, rows,
-        before_offset=0, after_offset=0, csv_document=csv_document,
+        before_offset=0, after_offset=0, part="report", csv_document=csv_document,
     )
+    # Over the limit, drop plain wording before the client signal or a changed
+    # figure, direction, source, risk or conclusion.
+    kept = rows
+    if len(rows) > MAX_CHANGES:
+        chosen = sorted(range(len(rows)), key=lambda index: (
+            rows[index]["part"] != "signal", not rows[index]["topics"], index))[:MAX_CHANGES]
+        kept = [rows[index] for index in sorted(chosen)]
     return {
         "before_sha256": before.sha256,
         "after_sha256": after.sha256,
-        "change_count": changed_count,
-        "truncated": changed_count > len(rows),
-        "lines": rows,
+        "change_count": len(rows),
+        "truncated": len(rows) > len(kept),
+        "lines": kept,
     }

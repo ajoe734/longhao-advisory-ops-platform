@@ -221,6 +221,8 @@ class ReportVersion:
             "signed_at": wire_time(self.signed_at) if self.signed_at else None,
             "signature_id": self.signature_id,
             "required_review_ids": self.required_review_ids,
+            # Signed with the package. Without it only the frozen audience may read the report.
+            "common_reading": self.bundle_manifest.get("common_reading"),
         }
 
 

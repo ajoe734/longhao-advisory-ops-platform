@@ -14,20 +14,25 @@ export interface SigningCredential {
 
 // Snapshot the JSON contract by value, including nested channel, audience and
 // review data. The caller may update an existing object between renders.
-function previewKey(state: ViewState<ReportVersion>, signer: SigningCredential) {
-  return JSON.stringify([state, signer.credentialId, signer.qualificationStatus, signer.signerDisplayName]);
+function previewKey(state: ViewState<ReportVersion>, signer: SigningCredential, scope: string) {
+  return JSON.stringify([state, scope, signer.credentialId, signer.qualificationStatus, signer.signerDisplayName]);
 }
 
-export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }: {
+export function SignatureConfirmation({ state, signer, scope = "", children, onConfirmSign, onReload }: {
   state: ViewState<ReportVersion>;
   signer: SigningCredential;
-  onConfirmSign: () => void | Promise<void>;
+  /** What else the signer confirms, as text. Any change to it needs a new confirmation. */
+  scope?: string;
+  /** The package and the list of decisions, shown before the confirmation. */
+  children?: React.ReactNode;
+  /** Left out where the version is only shown (S07.2). Nothing can then be ticked or signed, whatever the signer's qualification. */
+  onConfirmSign?: () => void | Promise<void>;
   onReload: () => void;
 }) {
   const [recheck, setRecheck] = React.useState<{
     tenantId: string; reportId: string; versionId: string; minimumVersion: number;
   }>();
-  const preview = previewKey(state, signer);
+  const preview = previewKey(state, signer, scope);
   const [reviewedPreview, setReviewedPreview] = React.useState<string>();
   const reviewed = reviewedPreview === preview;
   const [submission, setSubmission] = React.useState<"idle" | "pending" | "error">("idle");
@@ -70,6 +75,10 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
     blockedReason = state.kind === "stale"
       ? "顯示資料可能已過期，請重載並重新檢視後再簽署"
       : "版本衝突，請重載並重新檢視後再簽署";
+  } else if (["signature_pending", "signed", "superseded", "withdrawn"].includes(version.state)) {
+    blockedReason = "此版本已送簽，不能重複簽署。結果請看簽署結果與發布";
+  } else if (!onConfirmSign) {
+    blockedReason = "這裡只供查看先前的簽署紀錄，不能簽署。要簽署時，請返回簽署頁重新查詢資格並確認整包內容";
   } else if (version.state !== "ready_to_sign") {
     blockedReason = "缺任一必要覆核或凍結尚未完成，暫不能簽署";
   } else if (!isAllowed(version.allowed_actions, "request_analyst_signature")) {
@@ -84,7 +93,7 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
 
   async function confirmSign() {
     // A second activation can arrive before React commits the disabled button.
-    if (!allowed || activeRequest.current || previewKey(state, signer) !== reviewedPreview) return;
+    if (!onConfirmSign || !allowed || activeRequest.current || previewKey(state, signer, scope) !== reviewedPreview) return;
     const request = { previewChanged: false };
     activeRequest.current = request;
     setSubmission("pending");
@@ -136,6 +145,7 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
       </ul>
       <p>受眾服務範圍：{version.audience_policy.service_codes.join("、")}（需 entitlement 狀態：{version.audience_policy.required_entitlement_state}）</p>
     </section>
+    {children}
     <p role="status" className="m07-auto-publish-notice">簽署後自動發布；成功驗證簽章後系統會自動依上列通路與受眾規則發布，沒有另外的人工發布步驟。</p>
     {showReview && <label>
       <input type="checkbox" disabled={pending} checked={reviewed} onChange={event => setReviewedPreview(event.target.checked ? preview : undefined)} />
