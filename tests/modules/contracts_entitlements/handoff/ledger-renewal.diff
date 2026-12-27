@@ -1,0 +1,234 @@
+--- a/apps/api/src/modules/finance_control/postgres_repository.py
++++ b/apps/api/src/modules/finance_control/postgres_repository.py
+@@ -65,7 +65,7 @@
+     require_uuid,
+     wire_time,
+ )
+-from .repository import ContractSnapshot, StoreState, T
++from .repository import ContractSnapshot, RenewalInstructionNotice, StoreState, T
+
+ _SCALE = Decimal("0.000001")
+ _AMOUNT_LIMIT = Decimal(10) ** 14
+@@ -85,6 +85,7 @@
+     "core.outbox", "core.inbox",
+ )
+ _READ_INSERT = (
++    "finance.renewal_notice",
+     "finance.invoice_line", "finance.settlement", "finance.service_schedule", "finance.revenue_recognition",
+     "finance.refund_allocation", "finance.journal_line", "finance.provider_callback_receipt",
+     "finance.legal_hold_subject", "finance.command_response", "finance.reconciliation_automation_run",
+@@ -478,6 +479,19 @@
+         for row in self.rows("SELECT * FROM core.inbox WHERE tenant_id=%s AND consumer='M14' ORDER BY received_at, id"):
+             state.inbox[self.tenant, "M14", row["producer"], row["event_id"]] = _build(InboxReceipt, row)
+
++        for row in self.rows("SELECT * FROM finance.renewal_notice WHERE tenant_id=%s ORDER BY event_id"):
++            state.renewal_notices[self.tenant, row["event_id"]] = _build(
++                RenewalInstructionNotice, row, contract_service_ids=tuple(row["contract_service_ids"]))
++        self._check_renewals(state)
++
++    def _check_renewals(self, state: StoreState) -> None:
++        applied = {(self.tenant, row.event_id): (row.aggregate_id, row.aggregate_version)
++                   for row in state.inbox.values()
++                   if row.producer == "M02" and row.event_type == "contract.renewal_instruction_recorded"
++                   and row.status == "applied" and row.result_code == "applied"}
++        _require(applied == {key: (notice.contract_id, notice.aggregate_version)
++                             for key, notice in state.renewal_notices.items()})
++
+     def _load_receipts(self, state: StoreState) -> None:
+         for row in self.rows("SELECT * FROM finance.provider_callback_receipt WHERE tenant_id=%s ORDER BY recorded_at, event_id"):
+             kind = row["callback_type"]
+@@ -693,6 +707,11 @@
+                     raise ConflictError("inbox aggregate version changed", code="source_event_mismatch")
+                 self.update("core.inbox", {"consumer": "M14", "producer": row.producer, "event_id": row.event_id}, _columns(old), _columns(row))
+
++        self._check_renewals(after)
++        for (_, event_id), old, notice in self._changes(before.renewal_notices, after.renewal_notices):
++            _require(old is None)
++            self.insert("finance.renewal_notice", event_id=event_id, **_columns(notice))
++
+     def _source_event(self, row: InboxReceipt) -> dict[str, Any]:
+         """Use the producer’s original metadata after checking the consumer receipt."""
+         source = next(self.rows("""
+--- a/database/proposals/ux-v5/ledger/finance-control-persistence.sql
++++ b/database/proposals/ux-v5/ledger/finance-control-persistence.sql
+@@ -519,6 +519,26 @@
+   CHECK ((status = 'leased') = (lease_owner IS NOT NULL AND lease_until IS NOT NULL))
+ );
+
++-- A decision may precede the contract snapshot. Keep each applied instruction with its receipt.
++CREATE TABLE finance.renewal_notice (
++  tenant_id uuid NOT NULL,
++  consumer text NOT NULL DEFAULT 'M14' CHECK (consumer = 'M14'),
++  producer text NOT NULL DEFAULT 'M02' CHECK (producer = 'M02'),
++  event_id uuid NOT NULL,
++  contract_id uuid NOT NULL,
++  customer_id uuid NOT NULL,
++  contract_service_ids jsonb NOT NULL CHECK (
++    jsonb_typeof(contract_service_ids) = 'array' AND jsonb_array_length(contract_service_ids) > 0),
++  decision text NOT NULL CHECK (decision IN ('authorized', 'declined')),
++  service_ends_at timestamptz NOT NULL,
++  recorded_at timestamptz NOT NULL CHECK (recorded_at < service_ends_at),
++  aggregate_version integer NOT NULL CHECK (aggregate_version > 0),
++  PRIMARY KEY (tenant_id, event_id),
++  UNIQUE (tenant_id, contract_id, aggregate_version),
++  FOREIGN KEY (tenant_id, consumer, producer, event_id)
++    REFERENCES core.inbox (tenant_id, consumer, producer, event_id)
++);
++
+ -- ---- isolation and grants ---------------------------------------------------
+ DO $$
+ DECLARE table_name text;
+@@ -526,14 +546,14 @@
+   FOREACH table_name IN ARRAY ARRAY[
+     'refund_intent', 'provider_callback_receipt', 'settlement_import', 'contract_snapshot', 'commission_notice',
+     'accounting_export_journal', 'evidence_export', 'legal_hold_case', 'legal_hold_subject', 'command_response',
+-    'control_job', 'period_close', 'period_correction'
++    'control_job', 'period_close', 'period_correction', 'renewal_notice'
+   ] LOOP
+     EXECUTE format('ALTER TABLE finance.%I ENABLE ROW LEVEL SECURITY', table_name);
+     EXECUTE format('ALTER TABLE finance.%I FORCE ROW LEVEL SECURITY', table_name);
+     EXECUTE format('CREATE POLICY tenant_isolation ON finance.%I USING (tenant_id = core.current_tenant_id()) '
+       'WITH CHECK (tenant_id = core.current_tenant_id())', table_name);
+     EXECUTE format('GRANT SELECT, INSERT ON finance.%I TO longhao_m14', table_name);
+-    IF table_name IN ('provider_callback_receipt', 'legal_hold_subject', 'command_response', 'period_close') THEN
++    IF table_name IN ('provider_callback_receipt', 'legal_hold_subject', 'command_response', 'period_close', 'renewal_notice') THEN
+       EXECUTE format('CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON finance.%I '
+         'FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation()', table_name);
+     ELSE
+--- a/tests/modules/finance_control/test_ux5_postgres_persistence.py
++++ b/tests/modules/finance_control/test_ux5_postgres_persistence.py
+@@ -32,7 +32,7 @@
+ from longhao_platform.types import PlatformError, Principal
+ from modules.finance_control.automation import LocalReconciliationAssistant, ReconciliationNarrationService
+ from modules.finance_control.domain import (
+-    ConflictError, DependencyUnavailableError, Job, NotFoundError, StaleVersionError, ValidationError, canonical_hash,
++    ConflictError, DependencyUnavailableError, Job, NotFoundError, StaleVersionError, ValidationError, canonical_hash, wire_time,
+ )
+ from modules.finance_control.plugin import M14Host
+ from modules.finance_control.ports import (
+@@ -802,3 +802,35 @@
+     assert start(complete, environment="test", authenticator=SyntheticAuthenticator())[1] == "broken"
+     assert start(None)[1] == "broken"  # production without a host never uses the in-memory fakes
+     assert start(complete, environment="test")[1] == "loaded"
++
++
++def test_renewal_notice_survives_restart_before_contract_activation(desk):
++    def instruction(sequence, decision, customer=CUSTOMER):
++        payload = {"contract_id": CONTRACT_ID, "customer_id": customer, "contract_service_ids": [SERVICE],
++                   "decision": decision, "recorded_at": wire_time(NOW),
++                   "service_ends_at": wire_time(NOW + timedelta(days=30))}
++        event, apply = desk.event("apply_renewal_instruction_recorded", "contract.renewal_instruction_recorded",
++                                  "M02", "contract", payload, aggregate=CONTRACT_ID, sequence=sequence, stored=False)
++        event.update(classification="customer_confidential", causation_id=None)
++        desk.publish(event)
++        event.update(payload_sha256=canonical_hash(payload), occurred_at=wire_time(NOW), emitted_at=wire_time(NOW))
++        return event["event_id"], apply
++
++    first, authorize = instruction(1, "authorized")
++    assert authorize()["status"] == "applied"
++    desk.restart()
++    assert authorize()["status"] == "duplicate"
++    second, decline = instruction(2, "declined")
++    assert decline()["status"] == "applied"
++    state = desk.restart().state
++    assert state.renewal_notices[TENANT, first].decision == "authorized"
++    notice = state.renewal_notices[TENANT, second]
++    assert (notice.decision, notice.contract_service_ids, notice.aggregate_version) == ("declined", (SERVICE,), 2)
++    assert (TENANT, CONTRACT_ID) not in state.contracts
++    wrong, apply = instruction(3, "authorized", str(uuid4()))
++    with pytest.raises(ConflictError) as error:
++        apply()
++    assert error.value.code == "renewal_customer_mismatch"
++    restored = desk.restart().state
++    assert (TENANT, "M14", "M02", wrong) not in restored.inbox
++    assert restored.renewal_notices == state.renewal_notices
+--- a/tests/diagnostics/test_ux5_finance_control_persistence.py
++++ b/tests/diagnostics/test_ux5_finance_control_persistence.py
+@@ -53,7 +53,7 @@
+ NEW_TABLES = [
+     "refund_intent", "provider_callback_receipt", "settlement_import", "contract_snapshot", "commission_notice",
+     "accounting_export_journal", "evidence_export", "legal_hold_case", "legal_hold_subject", "command_response",
+-    "control_job",
++    "control_job", "renewal_notice",
+ ]
+
+ # Rows of database/seeds/001_synthetic.sql.
+@@ -198,7 +198,13 @@
+             "aggregate_version": sequence, "sequence_no": sequence, "correlation_id": str(uuid4()),
+             "idempotency_key": f"source-{len(self.envelopes)}", "classification": "internal", "payload": payload,
+         }
+-        self.envelopes.append(envelope)
++        if event_type == "contract.renewal_instruction_recorded":
++            envelope.update(classification="customer_confidential", causation_id=None)
++            self.envelopes.append(envelope.copy())
++            envelope.update(payload_sha256=canonical_hash(payload), occurred_at=domain.wire_time(NOW),
++                            emitted_at=domain.wire_time(NOW))
++        else:
++            self.envelopes.append(envelope)
+         return getattr(self.service, handler)(envelope)
+
+     def paid(self, lines, currency, ref):
+@@ -277,6 +283,11 @@
+         "contract_id": CONTRACT_ID, "customer_id": CUSTOMER, "terminated_at": "2026-12-31T16:00:00Z",
+         "refund_evaluation_required": True}, aggregate=CONTRACT_ID, sequence=3)
+     assert gap["status"] == "retry"
++    other_contract = str(uuid4())
++    s.event("apply_renewal_instruction_recorded", "contract.renewal_instruction_recorded", "M02", "contract", {
++        "contract_id": other_contract, "customer_id": CUSTOMER, "contract_service_ids": [str(uuid4())],
++        "decision": "declined", "recorded_at": domain.wire_time(NOW),
++        "service_ends_at": domain.wire_time(NOW + timedelta(days=30))}, aggregate=other_contract)
+
+     twd, twd_payment = s.paid([(1, "1000.123456", "50.000001"), (2, "2000.5", "100.25")], "TWD", "psp-twd")
+     usd, usd_payment = s.paid([(5, "300.000001", "0")], "USD", "psp-usd")
+@@ -436,7 +447,7 @@
+ SEPARATE = {
+     # StoreState collections without their own dataclass table, or shared core tables.
+     "webhook_receipts", "approved_commission_runs", "commission_adjustment_receipts", "audit_events", "outbox", "inbox",
+-    "idempotency",
++    "idempotency", "renewal_notices",
+ }
+ INDEXES = {
+     "invoice_number_index": "SELECT tenant_id, invoice_number, id FROM finance.invoice",
+@@ -616,14 +627,17 @@
+     for kind, rows in (("run_approved", state.approved_commission_runs), ("adjustment_recorded", state.commission_adjustment_receipts)):
+         for (_, reference), payload in rows.items():
+             insert(db, "finance.commission_notice", tenant_id=TENANT, notice_type=kind, reference_id=reference, payload=payload)
+-    # Producers write their own events. The receipt has no schema or aggregate version, so those come from here.
++    # Producers write their own events. The receipt has no schema version or aggregate type, so those come from here.
+     sources = {envelope["event_id"]: envelope for envelope in s.envelopes}
+     for envelope in s.envelopes:
+         insert(db, "core.outbox", **envelope, payload_sha256=canonical_hash(envelope["payload"]), occurred_at=NOW, emitted_at=NOW)
+     for row in state.inbox.values():
+         origin = sources[row.event_id]
++        assert row.aggregate_version == origin["aggregate_version"]
+         insert(db, "core.inbox", **vars(row), received_at=NOW,
+-               **{key: origin[key] for key in ("schema_version", "aggregate_type", "aggregate_version")})
++               **{key: origin[key] for key in ("schema_version", "aggregate_type")})
++    for (tenant, event), notice in state.renewal_notices.items():
++        insert(db, "finance.renewal_notice", tenant_id=tenant, event_id=event, **vars(notice))
+     for row in state.audit_events:
+         put_audit(db, row)
+     for row in state.outbox.values():
+@@ -746,6 +760,10 @@
+         for tenant, kind, reference, payload in rows(db, "SELECT tenant_id, notice_type, reference_id, payload FROM finance.commission_notice"):
+             notices[kind][tenant, reference] = payload
+         assert notices == {"run_approved": state.approved_commission_runs, "adjustment_recorded": state.commission_adjustment_receipts}
++        assert {(tenant, event): values for tenant, event, *values in rows(db, """
++            SELECT tenant_id, event_id, contract_id, customer_id, contract_service_ids, decision, service_ends_at,
++                   recorded_at, aggregate_version FROM finance.renewal_notice
++        """)} == {key: [plain(v) for v in vars(row).values()] for key, row in state.renewal_notices.items()}
+         for collection, table, renamed in ((state.outbox, "core.outbox", OUTBOX), (state.inbox, "core.inbox", {})):
+             for row in collection.values():
+                 names = [renamed.get(name, name) for name in vars(row)]
+--- a/database/proposals/ux-v5/ledger/finance-control-persistence-contract.md
++++ b/database/proposals/ux-v5/ledger/finance-control-persistence-contract.md
+@@ -48,7 +48,8 @@
+ | 集合 | 狀態 | 資料表 | 說明 |
+ | --- | --- | --- | --- |
+ | `webhook_receipts` | 補充 | `finance.provider_callback_receipt` | `core.inbox` 必填 schema 版本、aggregate 版本與序號，供應商回呼沒有這些值。 |
+-| `inbox` | 沿用 | `core.inbox` | `InboxReceipt` 缺少的 `schema_version`、`aggregate_type`、`aggregate_version` 取自同租戶 `core.outbox` 的原事件。 |
++| `inbox` | 沿用 | `core.inbox` | 從同租戶原事件補齊 schema 與聚合類型，核對聚合版本。 |
++| `renewal_notices` | 補充 | `finance.renewal_notice` | 每筆已套用的 M02 意願與收件紀錄一起追加。允許先於契約生效，不觸發扣款。缺件或契約版本不符時阻擋讀取，既有收件須先依原事件補齊。 |
+ | `outbox` | 沿用 | `core.outbox` | `next_attempt_at` 對應 `available_at`。 |
+ | `idempotency` | 沿用＋補充 | `core.idempotency_record`、`finance.command_response` | 共用表所有模組都可讀，只存定位資訊與狀態碼。原回應與原錯誤存 M14 私有表，用 `json` 保留欄位順序。`expires_at` 必填，保存期限待核定。 |
+ | `audit_events` | 沿用 | `core.audit_event` | M14 只能新增，不能讀取。`failed` 對應 `error`。分級對應待核定。 |
