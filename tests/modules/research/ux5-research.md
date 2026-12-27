@@ -118,6 +118,7 @@
 - **第二覆核的適用條件**（BIZ-RES-01）未核定。目前每份報告都要專業與法遵覆核，畫面標示待核定。
 - **正式簽署方法**（BIZ-SIG-01）未核定。畫面顯示實際使用的供應商程序，並註明不代表 CA 數位簽章效力。代理不得代簽或行使發布權限。
 - **私密資料偵測門檻**未核定。預設規則 `synthetic-format-1` 是格式比對，只涵蓋證號、手機、信箱與已知會員識別碼，不能取代人工去識別。研究聯絡信箱也會被擋。
+- **整合事故復原與會員簽署查核**仍有一組 `origin/dev` 原有的反向取鎖（平台儲存與 M07）。修正點在 `modules/recovery`，不在本卡 `write_scopes`，內容與建議見 `decision-decline-contract.md`。
 - **重要變更標示是關鍵字提示**，圖表與表格仍須人工對照。
 - **簽章供應商查原筆**需要供應商支援以報告版本查詢。不支援時會一直顯示未知，等待供應商回呼。
 - **研究營運不是系統角色**。負責對象標為研究營運的問題，由承辦分析師登錄補回結果。
@@ -151,12 +152,51 @@
 | `a28486e3` 退修：M05 與 M07 反向取鎖，讀取並行逾時 | `decision/service.py` `list_cases`、`get_case`、`act`、`ResearchState`；`decision/research_port.py` `hold_research`、`WorldResearchState`；`longhao_platform/http.py` 移除兩個綁定函式，只留一處組裝 | `a28486e3`：Barrier 交錯下，會員簽署包讀取對單案、會員與模型送簽對單案共 3 例 `TimeoutError: M07 held while waiting for M05`。決策清單沒有逾時，但持有 M05 時取 M06，同樣違反順序 → 修正後 6 例兩筆皆成功，無反向取鎖 | LOCK `test_decision_reads_do_not_block_the_signing_page` | 模型案的簽署包讀取在持有 M07 時不查 M05，沒有可交錯的點，故只測送簽 |
 | 不採用與送簽互斥，兩種先後 | 同上；`research/service.py` `step` | 交錯點固定在「決策寫入前」與「簽署請求提交前」。先不採用：不採用成立，送簽回 404 或 409，請求 0、發布 0。先送簽：送簽 202，不採用回 409，M05、M06 稽核 0 筆，原簽署仍可完成 | LOCK `test_not_adopting_first_refuses_the_signature`、`test_signing_first_refuses_not_adopting`，各 4 例（模型／會員 × 決策頁／研究頁） | 無 |
 | 本輪自查：沒有決策事件的研究，不採用與送簽可以同時成功 | `research/service.py` `step` | `a28486e3`：不採用 201、送簽 202 同時成立 → 修正後送簽 409，請求 0 | LOCK `test_research_without_a_decision_ends_or_signs_but_never_both` | 無 |
-| 本輪自查：同類反向取鎖 | `decision/service.py` `act`（交接時持有 M05 又取事件轉送與 M08）；`research/service.py` `_create_version`、`set_publication_scope`（會員版持有 M07 又取事件轉送） | 以追蹤器記錄全部測試的「持有誰時取誰」：`a28486e3` 有 9 條邊構成迴圈 → 修正後 0 條 | LOCK `test_every_research_step_takes_the_modules_in_one_order`；追蹤結果見下方 | 追蹤只涵蓋測試走到的路徑 |
+| 本輪自查：同類反向取鎖 | `decision/service.py` `act`（交接時持有 M05 又取事件轉送與 M08）；`research/service.py` `_create_version`、`set_publication_scope`（會員版持有 M07 又取事件轉送） | 以追蹤器記錄全部測試的「持有誰時取誰」：`a28486e3` 在研究與決策測試有 9 對取鎖構成迴圈 → 修正後同組測試 0 對 | LOCK `test_every_research_step_takes_the_modules_in_one_order`；追蹤結果見下方 | 追蹤只涵蓋測試走到的路徑；復原模組另有一組原有迴圈，見「限制」 |
 | 本輪自查：G4 規則寫死，沒有標示待核定 | `research/artifacts.py` `PrivacyRules`；`research/service.py`；`api/build_contracts.py` `ResearchWorkbench.privacy_check`；`ResearchForms.tsx` | 修正前規則是模組常數，畫面沒有標示 → 主機可替換格式，畫面列出規則版本與「待核定」 | SUB `g4`；PAGE 15 | 正式門檻待去識別政策核定 |
 
 ## 驗證紀錄
 
 PG 案例使用本機 `pgserver` 與正式 schema。簽章供應商、Pantheon 與 LegendFlow 都是合成替身。
+
+### `a28486e3` 退修修復驗證（程式版本 `a5c6aef4`，已同步 `origin/dev@b922c77e`）
+
+候選提交只在 `a5c6aef4` 之後更新本檔與 `decision-decline-contract.md`。
+
+**修正前（`a28486e3`，未改產品碼，加入 LOCK 測試檔）**：18 failed。其中 2 例（模型案簽署包讀取）是案例沒有可交錯的點，已移除，不算重現。其餘 16 例：
+
+- 單案讀取 3 例逾時：`TimeoutError: M07 held while waiting for M05`（會員簽署包、會員送簽、模型送簽）。
+- 清單讀取 3 例沒有逾時，因持有 M05 時取 M06 而不合順序。
+- 先不採用 4 例：送簽搶先成立，不採用回 409，沒有同時成功。
+- 先送簽 4 例與全流程 1 例：結果正確，但持有 M05 時取 M06、M07。
+- 沒有決策事件 1 例：不採用 201 與送簽 202 同時成功。
+
+**修正後**，環境變數均為 `PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:`，pytest 參數均為 `-p no:cacheprovider -p tests.modules.research.lock_trace -q --tb=short`：
+
+| 範圍 | 退出碼 | 通過 / 失敗 / 略過 | 取鎖配對 / 構成迴圈 |
+| --- | --- | --- | --- |
+| `tests/modules/research`（含 LOCK 16 例） | 0 | 58 / 0 / 0 | 97 / 0 |
+| `qa/test_ux_v5_research.py qa/test_ux_v4_research.py` | 0 | 31 / 0 / 0 | 97 / 0 |
+| `qa/test_ux_v5_decision.py qa/test_ux_v5_workbench_assignment.py` | 0 | 66 / 0 / 0 | 106 / 0 |
+| `tests/modules/decision`（含 PostgreSQL 160002） | 0 | 169 / 0 / 0 | 105 / 0 |
+| `tests/modules/report_signature` | 0 | 130 / 0 / 0 | 27 / 0 |
+| `tests/modules/agora_review` | 0 | 158 / 0 / 0 | 2 / 0 |
+| `tests/modules/publication` | 0 | 240 / 0 / 0 | 22 / 0 |
+| `tests/e2e/ux4_uat` | 0 | 42 / 0 / 0（另 77 subtests） | 147 / 9，全部經平台儲存與 M07，見「限制」 |
+
+| 其他檢查 | 結果 |
+| --- | --- |
+| Node：`tests/modules/research/ux5-*`、`tests/modules/report_signature/ux5-*`、`tests/diagnostics/ux5-sign-screen-preview`、`research-layout` | exit 0，289 通過、0 失敗、2 略過（1440×900 與 1280×800 需 hosted Chrome） |
+| Node：`tests/modules/decision/ux5-*`、`research-revision-validation` | exit 0，46 通過、0 失敗、0 略過 |
+| `validate_contracts`、`validate_docs`、`validate_sql`、`check_contract_generator_parity`、`main --check`、`git diff --check` | 全部 exit 0（335 操作、654 schema、76 事件、14/14 模組載入） |
+| `apps/admin` typecheck、build | exit 0 |
+| `write_scopes`（對 `origin/dev`） | 70 檔，0 個越界 |
+
+另於較早的 `c541f9c8` 跑過 `legendflow_delivery` 419、`people` 170、`member_portfolio` 128（另 22 個既有 xfail），均 0 失敗。
+
+重現交錯時請用兩個 `TestClient(app)`。簽署頁讀取已改在事件迴圈執行，同一個 client 只會依序處理，不會並行。
+
+未跑：本機 Chrome、Windows 瀏覽器、外部簽署供應商。hosted CI 以候選 SHA 的結果為準。
 
 ### PR #656 項 7 延伸第二輪退修修復驗證（於 `0606ab59` 之後）
 
@@ -299,6 +339,7 @@ PG 案例使用本機 `pgserver` 與正式 schema。簽章供應商、Pantheon �
 
 ```bash
 export PYTHONPATH=.:apps/api/src
+python3 -m pytest -q -p tests.modules.research.lock_trace tests/modules/research/test_ux5_lock_order.py --tb=short
 python3 -m pytest -q tests/e2e/ux4_uat --tb=short
 python3 -m pytest -q qa/test_ux_v5_research.py qa/test_synthetic_identities.py qa/test_ux_v4_research.py qa/test_catalog_counts.py --tb=short
 for m in research report_signature agora_review decision publication pantheon_intake legendflow_delivery; do
