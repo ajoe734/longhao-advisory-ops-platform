@@ -173,6 +173,9 @@ async function audit(page, trace, check, actors, inputs) {
   check.plan_id = planId = draft.body.id;
   const base = api + "/" + planId;
   await version(1);
+  // Workbench.createdPlan renders the detail before the refreshed list.
+  // Wait for the new selected row above it before measuring either draft.
+  await workspace.getByRole("button", { name: title, pressed: true }).waitFor();
 
   if (phase === "UC-20-A-E01") await show(page, check, workspace, "S20.1：計畫待核定");
   if (phase === "change") await show(page, check, workspace, "資源影響：增派一組查核人員");
