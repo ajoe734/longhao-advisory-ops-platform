@@ -412,7 +412,8 @@ from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID as TENANT
 from longhao_platform.types import PlatformError
 from modules.member_portfolio.http import create_router
-from modules.member_portfolio.ports import MemberDecisionReference, MemberService, MemberSourceSnapshot, ExternalReferenceReceipt
+from dataclasses import replace
+from modules.member_portfolio.ports import DeliveryStageSnapshot, MemberDecisionReference, MemberService, MemberSourceSnapshot, ExternalReferenceReceipt
 from modules.member_portfolio.service import MemberPortfolioService, ANALYSIS, REPORTING, POLICY_VERSION, POLICY_SHA256, portfolio_ref
 from modules.member_portfolio.synthetic import SyntheticMemberInputs, SyntheticExternalReferenceAdapter
 
@@ -428,7 +429,10 @@ class Auth:
         tok = req.headers.get("authorization") or req.headers.get("Authorization")
         for p in (MEMBER, SUPERVISOR, ADVISOR):
             if tok == p.authorization:
-                return p.principal()
+                principal = p.principal()
+                if p is SUPERVISOR:
+                    return replace(principal, roles=principal.roles | {"delivery_operator"})
+                return principal
         raise PlatformError(401, "AUTH")
 
 class Elig:
@@ -444,7 +448,9 @@ def make_app(provider=None):
     store = InMemoryAtomicStore(EventCatalog.load(Path("events/registry.json")))
     rt = SimpleNamespace(store=store, commands=CommandBus(store), authenticator=Auth())
     inputs = SyntheticMemberInputs()
-    svc = MemberPortfolioService(rt, Elig(), inputs, reference_provider=provider or SyntheticExternalReferenceAdapter())
+    stage = DeliveryStageSnapshot(str(uuid4()), "unknown", None, None, None, 8)
+    svc = MemberPortfolioService(rt, Elig(), inputs, reference_provider=provider or SyntheticExternalReferenceAdapter(),
+                                 delivery_stages=SimpleNamespace(stage_for=lambda *_: stage))
     app = FastAPI()
     @app.middleware("http")
     async def cid(req, nxt):
@@ -475,10 +481,13 @@ dec = MemberDecisionReference(uuid4(), TENANT, ref, CUSTOMER, "agent-1", UUID(c1
 i1.register_decision(dec)
 assert c1.post(f"{base}/data-requests", json={"reason":"更新持倉"}, headers=h(SUPERVISOR, 3)).status_code == 200
 active_advisor = c1.get(base, headers=h(ADVISOR)).json()
+active_member = c1.get(base, headers=h(MEMBER)).json()
+assert c1.post(f"{base}/decisions/{dec.id}/discrepancies", json={"reason":"核對資料"}, headers=h(ADVISOR, 4)).status_code == 200
+active_supervisor = c1.get(base, headers=h(SUPERVISOR)).json()
 
 s2 = MemberSourceSnapshot(uuid4(), TENANT, CUSTOMER, 1, "agent-1", "ref-2", "member_self_report", now, now, now + timedelta(days=1), sha256(b"b").hexdigest(), "cond-v2", holdings_digest="d2")
 i1.register_source(s2)
-c1.post(f"{base}/portfolio", json={"source_snapshot_id": str(s2.id), "advisor_id": str(ADVISOR.id)}, headers=h(SUPERVISOR, 4))
+c1.post(f"{base}/portfolio", json={"source_snapshot_id": str(s2.id), "advisor_id": str(ADVISOR.id)}, headers=h(SUPERVISOR, 5))
 conflict_advisor = c1.get(base, headers=h(ADVISOR)).json()
 
 # Scenario 2: pending_unknown -> confirmed
@@ -501,7 +510,7 @@ not_found_ws = c3.get(base, headers=h(SUPERVISOR)).json()
 
 print(json.dumps({
     "contract": str(CONTRACT),
-    "active_advisor": active_advisor,
+    "active_advisor": active_advisor, "active_member": active_member, "active_supervisor": active_supervisor,
     "conflict_advisor": conflict_advisor,
     "confirmed_ws": confirmed_ws,
     "not_found_ws": not_found_ws,
@@ -515,15 +524,12 @@ print(json.dumps({
   assert.ok(fixtures.active_advisor.allowed_actions.includes("report_member_execution_discrepancy"));
 
   const cid = fixtures.contract;
-  const activeWithUnknownDelivery = {
-    ...fixtures.active_advisor,
-    decisions: fixtures.active_advisor.decisions.map(d => ({
-      ...d, delivery_id: id(901), delivery_state: "unknown", accepted_at: null, delivered_at: null, read_at: null,
-    })),
-  };
+  const posts = [];
   const datasets = {
     conflict: fixtures.conflict_advisor,
-    active: activeWithUnknownDelivery,
+    active: fixtures.active_advisor,
+    member: fixtures.active_member,
+    supervisor: fixtures.active_supervisor,
     confirmed: fixtures.confirmed_ws,
     not_found: fixtures.not_found_ws,
   };
@@ -539,7 +545,8 @@ print(json.dumps({
   const originalFetch = globalThis.fetch;
   const identities = [
     { key: "advisor", roles: ["member_portfolio_advisor"] },
-    { key: "supervisor", roles: ["member_portfolio_supervisor"] },
+    { key: "supervisor", roles: ["member_portfolio_supervisor", "delivery_operator"] },
+    { key: "member", roles: ["member"] },
   ].map(person => ({ ...person, label: person.key, authorization: "synthetic-" + person.key }));
   t.after(() => {
     act(() => root.unmount());
@@ -548,6 +555,12 @@ print(json.dumps({
   });
   globalThis.fetch = async (url, init = {}) => {
     const activeWs = datasets[mode];
+    if (init.method === "POST") {
+      const headers = new Headers(init.headers);
+      posts.push({ url, match: headers.get("If-Match"), key: headers.get("Idempotency-Key"), body: JSON.parse(init.body) });
+      return Response.json({ code: "MEMBER_STATEMENT_EVIDENCE_MISSING" }, { status: 409 });
+    }
+    if (url.includes("withdrawable-authorizations")) return Response.json({ items: [], next_cursor: null });
     if ((init.method ?? "GET") === "GET") {
       if (url === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M02", status: "loaded" }] });
       if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
@@ -586,7 +599,20 @@ print(json.dumps({
   assert.match(screen().textContent, /原版與更正版對照/);
   assert.match(screen().textContent, /TWD 7\.00/);
 
-  // 2) Advance forward to real HTTP source_conflict (version 5) -> request_member_data_update.
+  const fill = async (control, value) => {
+    const prototype = Object.getPrototypeOf(control);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(prototype, "value").set.call(control, value);
+      control.dispatchEvent(new control.ownerDocument.defaultView.Event(control.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+    });
+  };
+  await fill(button("結案更新請求").form.querySelector("input"), "核對新資料");
+  await click("結案更新請求");
+  assert.deepEqual(posts.at(-1).body, { resolution_note: "核對新資料" });
+  assert.equal(posts.at(-1).match, '"4"');
+  assert.ok(posts.at(-1).url.endsWith("/" + fixtures.active_advisor.data_requests[0].id + "/resolve"));
+
+  // 2) Advance forward to real HTTP source_conflict (version 6) -> request_member_data_update.
   mode = "conflict";
   await click("返回契約清單");
   await click(cid);
@@ -594,9 +620,9 @@ print(json.dumps({
   assert.ok(button("請求資料更新"));
 
   // 3) Switch identity to supervisor (fresh fetcher session via separate mount check) for confirmed & not_found.
-  const checkSupervisorWs = async (wsKey, expectedText, expectCreate, expectReconcile) => {
+  const checkWorkspace = async (wsKey, expectedText, expectCreate, expectReconcile) => {
     mode = wsKey;
-    const w2 = new JSDOM("<main></main>", { url: "https://example.invalid/admin/?as=supervisor#/entitlements" });
+    const w2 = new JSDOM("<main></main>", { url: "https://example.invalid/admin/?as=" + (wsKey === "member" ? "member" : "supervisor") + "#/entitlements" });
     Object.assign(globalThis, { window: w2.window, document: w2.window.document, IS_REACT_ACT_ENVIRONMENT: true });
     const r2 = createRoot(w2.window.document.querySelector("main"));
     const prevFetch = globalThis.fetch;
@@ -604,18 +630,40 @@ print(json.dumps({
     await act(async () => r2.render(createElement(App)));
     await flush();
     await click(cid);
-    await click("檢視啟用條件");
-    assert.match(screen().textContent, expectedText);
-    if (expectCreate) assert.ok(button("確認資料並申請參照"));
-    else assert.equal(button("確認資料並申請參照"), undefined);
-    if (expectReconcile) assert.ok(button("查原建立結果"));
-    else assert.equal(button("查原建立結果"), undefined);
+    if (wsKey === "supervisor") {
+      await click("查原交付");
+      assert.equal(posts.at(-1).match, '"8"');
+      assert.equal(posts.at(-1).url, "/api/v1/deliveries/" + fixtures.active_supervisor.decisions[0].delivery_id + "/reconciliation");
+      const form = button("結案差異").form;
+      await fill(form.querySelector("input"), "核對更正版");
+      await fill(form.querySelector("select"), "correct");
+      await fill(form.querySelector('input[type="number"]'), "3");
+      await click("結案差異");
+      assert.deepEqual(posts.at(-1).body, { resolution: "resolved_corrected", resolution_note: "核對更正版", corrected_evidence_version: 3 });
+      assert.equal(posts.at(-1).match, '"5"');
+    } else if (wsKey === "member") {
+      await fill(button("回報補件完成").form.querySelector("input"), "補件原文");
+      await click("回報補件完成");
+      assert.deepEqual(posts.at(-1).body, { note: "補件原文" });
+      assert.ok(posts.at(-1).url.endsWith("/" + fixtures.active_member.data_requests[0].id + "/supplement"));
+    } else {
+      await click("檢視啟用條件");
+      assert.match(screen().textContent, expectedText);
+      if (expectCreate) assert.ok(button("確認資料並申請參照"));
+      else assert.equal(button("確認資料並申請參照"), undefined);
+      if (expectReconcile) assert.ok(button("查原建立結果"));
+      else assert.equal(button("查原建立結果"), undefined);
+    }
     act(() => r2.unmount());
     w2.window.close();
     globalThis.fetch = prevFetch;
   };
-  await checkSupervisorWs("confirmed", /外部參照已確認，待關聯來源並確認啟用/, false, false);
-  await checkSupervisorWs("not_found", /原請求查無建立結果，可重新申請參照/, true, false);
+  await checkWorkspace("member");
+  await checkWorkspace("supervisor");
+  assert.equal(new Set(posts.map(post => post.key)).size, 4);
+  assert.ok(posts.every(post => post.key));
+  await checkWorkspace("confirmed", /外部參照已確認，待關聯來源並確認啟用/, false, false);
+  await checkWorkspace("not_found", /原請求查無建立結果，可重新申請參照/, true, false);
   Object.assign(globalThis, { window, document: window.document });
 });
 
