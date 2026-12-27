@@ -2349,3 +2349,39 @@ for rev in a6f63d8e 284bd435 $(git merge-tree --write-tree 284bd435 b922c77e); d
 done
 (cd apps/admin && node_modules/.bin/tsc -b --pretty false && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
 ```
+
+### 11.47 UC-04-D 先終止再部分退款，保留 500 元已認列沖回
+
+Owner 續查 §11.44。共同基底 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480，前版 7a0bc6f224a6ccded7241242de985858fcbb019a，交接提案 fb3bc7ab66ba728df6c5972f9f6f180f793728b7。未更動產品、API、事件或 migration。
+
+| 情境與依據 | 證據 | 接回限制 |
+|---|---|---|
+| #678 的 tests/modules/crm/test_ux5_attribution_crm_flows.py 正式 G14 以 desk.month_close 取當月認列。§11.44 的歷史示例另印 entries[0]["calculation"]["basis"] 得 TWD 156。M14 traceability.validate_refund_allocations 拒絕對原認列沖回 500。 | 合成樹的正式 G14 在 approve_and_send 預覽回 409 refund_allocation_exceeds_source，1 敗 21 未選，退出 1。歷史示例另試已認列 1、預收 499 與 C-E03，2 過 49 未選，退出 0。拆分僅供定位。 | 不修改財務餘額檢查。原曆月可認列金額隨日期變化，月底可重現。 |
+| tests/modules/contracts_entitlements/handoff/attribution-ledger-g14.patch 僅在 G14 月結套用 #665 qa.test_ux_v4_finance.earned_refund_window 的四週合成期間，沿用 C-E03 作法。保留原 500 已認列、500 回呼、裁決、促成人、成功數、追調 ID 與淨成功數斷言。 | G14、相反順序 C-E03、五種日期的期間復原共 7 過 48 未選，退出 0。另驗兩例 40 天認列，2 過 127 未選，退出 0，#665 已含 0d7bdc7365cf11ba975e06502cb3aac5e9ed5154。 | #678 單獨缺該 helper。由 Supervisor 在 #665 與 #678 同時具備後協調套用，勿單套至 #678。僅提交提案，未修改他卡檔案。 |
+
+Python 3.12.3，合成資料、TestClient 與假金流。沿用 §11.44 的 subscription_tests 及合成方式。A 為 be2847dcfece899f4e1ab2437b96e9521ffb378d，B 為 3646a6d92833a25365aa867e8599ab40a9a74f9a。B 的 merge-tree 退出 1，api/schema-index.json 重建，qa/test-catalog.json 仍待聯集。重跑時在提案版根目錄執行。
+
+```bash
+d=$(mktemp -d)
+h=tests/modules/contracts_entitlements/handoff
+p=$PWD/$h/attribution-ledger-g14.patch
+a=$(git merge-tree --write-tree 7a0bc6f2 580fe6a5c5964ddc82082c5283398b519593c382)
+b=$(git merge-tree --write-tree 7a0bc6f2 c1fe12e65abaefa108af65c4320450ae910574b8 | head -1)
+git archive "$b" | tar -xC "$d"
+git archive "$a" apps/api/src/modules/crm workers/tasks/crm tests/modules/crm apps/api/src/longhao_platform/synthetic_seed.py | tar -xC "$d"
+cd "$d" || exit 1
+for file in finance.patch ledger-inbox.diff ledger-renewal.diff renewal-regressions.patch attribution-dev16.patch; do git apply "$h/$file" || exit 1; done
+python3 api/build_contracts.py
+f=tests/modules/crm/test_ux5_attribution_crm_flows.py
+o=tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py
+subscription_tests "$f" -k g14
+sed -n '175,484p' tests/modules/ownership_pool/ux5-attribution-subflow-behavior.md > gaps.py
+sed '/^def test_g14_/,/^def test_g15_/s/earned=500/earned=1, unearned=499/' gaps.py > split.py
+subscription_tests split.py "$o" -k 'g14 or c_e03'
+git apply "$p" || exit 1
+subscription_tests "$f" "$o" qa/test_ux_v4_finance.py -k 'g14 or c_e03 or earned_refund_window'
+subscription_tests "$f" -x
+subscription_tests tests/modules/ux5_subscription/test_ux5_subflow_behavior.py tests/modules/refund/test_ux5_refund_subflow_behavior.py -k 'uc04_d_n01_parallel or a_e03_a_disputed'
+```
+
+正式 CRM 歸屬測試整檔 22 過，退出 0。上述各組無跳過，各有一項 httpx 棄用警告。operational_acceptance_sha 與 ux_v5_acceptance_report 尚待跨卡接回、trace.patch、契約與案例聯集、PR 快檢及獨審、完整 CI、合併後 PG16、Windows 與 1440×900 繁中瀏覽器驗收。合成測試不代表外部提供者已通過。
