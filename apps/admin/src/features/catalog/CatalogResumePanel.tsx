@@ -30,6 +30,7 @@ const reasonLabels = new Map([
   ["unavailable", "暫時無法取得"], ["expired", "已過期"], ["incomplete", "資料不完整"], ["unverified", "無法驗證"],
   ["pending_approval", "待核定"], ["source_freshness_window_missing", "缺少有效期限"],
   ["source_freshness_expired", "有效期限已過"], ["source_freshness_window_invalid", "有效期限早於來源資料時間"],
+  ["source_freshness_not_valid_at_resume", "資料有效期限須晚於恢復生效時間"],
 ]);
 const roleLabels = new Map([
   ["product_operator", "產品營運"], ["research_supervisor", "研究主管"], ["compliance_reviewer", "法遵審查"],
@@ -247,7 +248,12 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
     found.push(...undecidedServices(services, value));
     for (const [name, label] of evidenceFields) {
       if (!value(name)) found.push({ name, message: `請填寫${label}` });
-      else if (name === "source_freshness_valid_until" && !(until > Date.now())) found.push({ name, message: `${label}須晚於現在` });
+      else if (name === "source_freshness_valid_until") {
+        if (!(until > Date.now())) found.push({ name, message: `${label}須晚於現在` });
+        else if (record.effective_at && until <= Date.parse(record.effective_at)) {
+          found.push({ name, message: `${label}須晚於恢復生效時間` });
+        }
+      }
     }
     setIssues(found);
     if (found.length) return;

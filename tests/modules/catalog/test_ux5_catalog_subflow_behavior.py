@@ -1553,6 +1553,7 @@ def test_uc02_c_n01_resuming_before_the_approved_start_keeps_that_start(harness:
     resumed = harness.resume(record, _resume_payload(
         record, harness.clock, service_impact_sha256=readiness["service_impact"]["preview_sha256"],
         resumed_service_refs=[],
+        source_freshness_valid_until=(starts + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
     ))
     _ensure(resumed.status_code == 200, f"resume failed: {resumed.text}")
 

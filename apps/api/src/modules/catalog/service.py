@@ -714,8 +714,7 @@ class PortfolioCatalogService:
                 "pause_review_id": parsed["pause_review_id"],
                 "research_review_id": parsed["research_review_id"],
                 "resume_review_id": resume_review.id,
-                # A listing paused before its approved start still opens at that start.
-                "effective_at": wire_time(max(now, record.effective_at() or now)),
+                "effective_at": wire_time(verdict["effective_at"]),
                 "service_impact_sha256": service_impact["preview_sha256"],
                 "resume_scope": dict(parsed["resume_scope"]),
                 "resumed_service_refs": scope_result["resumed_service_refs"],
