@@ -94,6 +94,14 @@ class Receipt(unittest.TestCase):
         for check in trace["checks"]:
             audit.verify_check(self.folder, trace, world, brand, check)
 
+    def test_manifest_table(self):
+        doc = (audit.HERE / "README.md").read_text(encoding="utf8")
+        self.assertEqual(list(audit.parse_manifest(doc + "\n|S20.3 備註|結果|\n")), audit.ROWS)
+        line = next(line for line in doc.splitlines() if line.startswith("|UC-20-A-N01|"))
+        for replacement in ["", line + "\n" + line]:
+            with self.assertRaises(ValueError):
+                audit.parse_manifest(doc.replace(line, replacement))
+
     def test_positive(self):
         self.verify()
 

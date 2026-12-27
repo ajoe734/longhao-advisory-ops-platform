@@ -18,8 +18,16 @@ WIDTHS = [1280, 1440, 1600]
 
 
 def manifest():
-    return {row[0]: row[4].split(",") for line in (HERE / "README.md").read_text(encoding="utf8").splitlines()
-            if line.startswith(("|UC-", "|S20.")) for row in [line.strip("|").split("|")]}
+    return parse_manifest((HERE / "README.md").read_text(encoding="utf8"))
+
+
+def parse_manifest(markdown):
+    header = "|列|角色|入口|終態|畫面斷言|"
+    table = markdown.split(header, 1)[1].strip().split("\n\n", 1)[0]
+    rows = [line.strip("|").split("|") for line in table.splitlines()[1:]]
+    require([r[0] for r in rows] == ROWS and all(len(r) == 5 and all(r) for r in rows),
+            "missing, duplicate or malformed manifest row")
+    return {row[0]: row[4].split(",") for row in rows}
 
 
 def serve():
