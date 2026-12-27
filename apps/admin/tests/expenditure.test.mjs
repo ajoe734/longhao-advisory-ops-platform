@@ -11,6 +11,9 @@ import { fileURLToPath } from "node:url";
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const require = createRequire(new URL("../package.json", import.meta.url));
 const { window } = new (require("jsdom").JSDOM)("<main></main>", { url: "https://synthetic.invalid/admin/" });
+// Match the desktop environment for interaction tests. jsdom does not verify layout.
+Object.assign(window, { innerWidth: 1440, innerHeight: 900 });
+window.document.documentElement.lang = "zh-TW";
 Object.assign(globalThis, { window, document: window.document, FormData: window.FormData, IS_REACT_ACT_ENVIRONMENT: true });
 const { act, createElement } = require("react");
 const { createRoot } = require("react-dom/client");
@@ -371,6 +374,31 @@ test("differences: three sources side by side, and only the checker decides", as
   await ui.click("提交處理決定");
   assert.match(ui.main.querySelector('[role="alert"]').textContent, /reconciliation_payment_mismatch/);
   assert.equal((await ui.list("reconciliation-items"))[0].version, row.version);
+});
+
+test("differences: a lost resolution reply can only recover the original decision", async t => {
+  const ui = await mount(t);
+  await rpc({ receipt: "1100" });
+  const [row] = await ui.list("reconciliation-items");
+  await ui.open("finance-checker", "item=" + row.id, s151);
+  await ui.fill({ decision: "reject", reason: "verify_original" });
+  await ui.click("登錄合成附件");
+  const path = root + "reconciliation-items/" + row.id + "/resolution";
+  ui.drop(url => url === path);
+  await ui.click("提交處理決定");
+  const panel = ui.main.querySelector('[data-state="unknown"]');
+  assert.match(panel.textContent, /結果未知.*不可重送/);
+  assert.ok(ui.button("提交處理決定").matches(":disabled"));
+  const [saved] = await ui.list("reconciliation-items");
+  assert.deepEqual([saved.id, saved.version, saved.reason_code], [row.id, row.version + 1, "verify_original"]);
+  await ui.click("查詢原筆", panel);
+  const attempts = ui.posts().filter(call => call.path === path);
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].key);
+  assert.equal(attempts[1].key, attempts[0].key);
+  assert.equal(attempts[1].body, attempts[0].body);
+  assert.deepEqual(await ui.list("reconciliation-items"), [saved]);
+  assert.equal(ui.main.querySelector('[data-state="unknown"]'), null);
 });
 
 test("differences: a competing decision keeps the draft and must be compared first", async t => {
