@@ -31,6 +31,7 @@ from modules.publication.ports import (
     FakeContentAssetStore, FakeEntitlementAudienceRegistry, FakeEvidenceStore, FakeReportBundleRegistry,
 )
 from modules.publication.repository import InMemoryRepository
+from modules.publication.send_journal import SendJournal
 from test_ux5_postgres_composition import API, _audit_and_outbox, _bare_runtime, _headers, _host, _HostAuthenticator
 from test_ux5_postgres_recovery import (
     OTHER, _content_sha, _counts, _repository, _sign_report, _spawn, _withdraw_body, cluster, pg,  # noqa: F401 (fixtures)
@@ -132,6 +133,18 @@ def test_discovery_serves_m08_only_with_a_complete_host(pg, environment):  # noq
         runtime.m08_host = candidate
         runtime.discover_modules()
         assert existing_world(runtime) is None
+        _assert_not_served(runtime)
+
+    # A Postgres repository without a persistent SendJournal (or with a synthetic one) is refused.
+    with pytest.raises(RuntimeError, match="persistent SendJournal"):
+        _repository(pg.dsn, send_journal_path=None, send_journal=SendJournal(synthetic=True))
+    unconfigured = _repository(pg.dsn, send_journal_path=None)
+    patched = _repository(pg.dsn)
+    patched.send_journal = SendJournal(synthetic=True)
+    for bad_repo in (unconfigured, patched):
+        runtime = _bare_runtime(environment="production")
+        runtime.m08_host = replace(host, repository=bad_repo)
+        runtime.discover_modules()
         _assert_not_served(runtime)
 
     # The same discovery with the complete host, so the refusals above are about the host.
