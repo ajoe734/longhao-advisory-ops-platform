@@ -45,6 +45,7 @@ class SourceCrmService(CrmService):
             return data
         case = self._published(data, "original_owner_id", "transfers", "contact_attempts", "attempt_limit",
                                "attempt_cooldown_days", "attempt_policy", "refund_adjustment")
+        case["opportunity"] = self._opportunity_data(case["opportunity"])
         case["allowed_actions"] = [action for action in case["allowed_actions"] if action != "transfer"]
         case["activities"] = [self._command_data("record_sales_activity", row) for row in case["activities"]]
         if case["reclassified"] and case["reclassified"]["classification"] == "confirmed_duplicate":
@@ -154,7 +155,10 @@ class SourceCrmService(CrmService):
         required = {"action", "number"} | (
             {"settings", "effective_from"} if writes else {"note", "sample"} if action == "submit"
             else {"reason"} if action == "return" else set())
-        self._body(body, required | ({"data_fields"} | ({"hypothesis"} if self._attribution_preview else set()) if writes else {"reason"} if action == "stop" else set()), required)
+        optional = {"data_fields"} if writes else {"reason"} if action == "stop" else set()
+        if writes and self._attribution_preview:
+            optional.add("hypothesis")
+        self._body(body, required | optional, required)
         hypothesis = None
         if writes and "hypothesis" in body:
             hypothesis = self._text(body["hypothesis"], "hypothesis", 500).strip()

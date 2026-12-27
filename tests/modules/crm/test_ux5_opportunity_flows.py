@@ -1314,6 +1314,7 @@ def test_g02_g05_transfer_and_correct_without_rewriting_history(desk, actors):
 
 
 def test_g08_g09_missed_calls_and_unapproved_promise(desk, actors):
+    public = desk.service
     desk.service = desk.service.attribution_preview()
     _, case = desk.opened("S01")
     for version in range(1, 4):
@@ -1326,14 +1327,19 @@ def test_g08_g09_missed_calls_and_unapproved_promise(desk, actors):
     body = {"activity_type": "meeting", "occurred_at": wire_time(desk.now), "activity_evidence_asset_id": asset,
             "customer_response_evidence_id": asset, "needs_summary": "超出報價的承諾", "next_action": "覆核",
             "next_action_due_at": wire_time(desk.now), "outcome": "proposal_requested", "promise_review": "compliance"}
+    with pytest.raises(ValidationError):
+        public.record_sales_activity(actors.sales(), case, body, expected_version=4, idempotency_key=new_id())
     result = _guarded(desk, actors.sales(), 4, lambda who, expected, key: desk.service.record_sales_activity(
         who, case, body, expected_version=expected, idempotency_key=key))
     assert result["review_role"] == "TBD" and result["review_state"] == "pending"
     assert not result["qualifies_for_attribution"] and result["renewed_consent_required"]
     desk.refused("promise_review_pending", case, "recommend")
+    activity = public.get_source_case(actors.sales(), case, correlation_id=new_id()).data["activities"][0]
+    assert {"promise_review", "review_state", "review_role", "renewed_consent_required"}.isdisjoint(activity)
 
 
 def test_g17_g20_stop_preserves_the_batch_and_trial(desk, actors):
+    public = desk.service
     desk.service = desk.service.attribution_preview()
     desk.signal("S01")
     desk.generate("S01")
@@ -1354,6 +1360,10 @@ def test_g17_g20_stop_preserves_the_batch_and_trial(desk, actors):
     assert draft["hypothesis"] == "減少誤派"
     trial = change(2, 1, action="simulate")
     assert trial["simulation"]["examples"]
+    page = public.list_source(actors.supervisor(), "S01", correlation_id=new_id()).data
+    assert "workloads" not in page and not page["assignable"]
+    assert all({"hypothesis", "stop"}.isdisjoint(rule) for rule in page["rules"])
+    assert all("examples" not in (rule["simulation"] or {}) for rule in page["rules"])
     assert before == desk.state.source_assignments
 
 

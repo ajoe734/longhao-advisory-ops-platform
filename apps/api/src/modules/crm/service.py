@@ -133,12 +133,15 @@ class CrmService:
             return data
         return {key: value for key, value in data.items() if key not in proposal_fields}
 
+    def _opportunity_data(self, data):
+        return self._published(data, "source_pool_entry_id", "claim_assignment_id")
+
     def _command_data(self, operation, data):
         # Project after receipt lookup too, including receipts from earlier releases.
         if operation == "record_sales_activity":
             return self._published(data, "promise_review", "review_state", "review_role", "renewed_consent_required")
         if operation in {"create_opportunity", "set_next_action"}:
-            return self._published(data, "source_pool_entry_id", "claim_assignment_id")
+            return self._opportunity_data(data)
         return data
 
     # ---- create_opportunity ----------------------------------------------
@@ -147,7 +150,9 @@ class CrmService:
         self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
     ) -> ServiceResponse:
         self._authorize(context, {"sales"}, operation="create_opportunity", correlation_id=correlation_id)
-        self._body(body, {"customer_id", "type", "service_code", "contract_id", "reason_code", "owner_id", "due_at"} | ({"source_pool_entry_id"} if self._attribution_preview else set()), {"customer_id", "type", "service_code", "reason_code", "owner_id", "due_at"})
+        required = {"customer_id", "type", "service_code", "reason_code", "owner_id", "due_at"}
+        optional = {"contract_id", "source_pool_entry_id"} if self._attribution_preview else {"contract_id"}
+        self._body(body, required | optional, required)
         customer_id = require_uuid(body["customer_id"], "customer_id")
         if body["type"] not in OPPORTUNITY_KIND_TO_DB:
             raise ValidationError("type is not supported", field_name="type")
@@ -252,7 +257,7 @@ class CrmService:
             self._audit(state, context, "list_opportunities", "opportunity", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [self._published(item.to_api(self._opportunity_actions(item, context, state)), "source_pool_entry_id", "claim_assignment_id") for item in page],
+                    "items": [self._opportunity_data(item.to_api(self._opportunity_actions(item, context, state))) for item in page],
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -270,7 +275,7 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._authorize_opportunity_owner(context, opportunity)
             self._audit(state, context, "get_opportunity", "opportunity", opportunity.id, opportunity.version, correlation_id, "succeeded")
-            return ServiceResponse(self._published(opportunity.to_api(self._opportunity_actions(opportunity, context, state)), "source_pool_entry_id", "claim_assignment_id"), etag=self._etag(opportunity.version))
+            return ServiceResponse(self._opportunity_data(opportunity.to_api(self._opportunity_actions(opportunity, context, state))), etag=self._etag(opportunity.version))
 
         try:
             return self.repository.atomic(query)
