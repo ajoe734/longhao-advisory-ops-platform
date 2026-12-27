@@ -952,7 +952,7 @@ def test_round3_assembled_cases(portfolio):
 
 @pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
 def test_round3_assembled_history(portfolio):
-    from modules.analytics.domain import Period
+    from modules.analytics.domain import Period, TAIPEI
     from modules.analytics.module_facts import ModuleFacts
     from modules.member_portfolio.ports import MemberPortfolioPolicy
     p = portfolio
@@ -965,7 +965,8 @@ def test_round3_assembled_history(portfolio):
     ok(p.bind(src))
 
     def metric(at, name="dedicated_data_coverage_rate"):
-        period = Period(now.date() - timedelta(days=1), now.date() + timedelta(days=1), at)
+        day = at.astimezone(TAIPEI).date()
+        period = Period(day - timedelta(days=1), day + timedelta(days=1), at)
         return facts._dedicated_member_metric(p.world.tenant_id, name, period).samples
 
     def coverage(at):
@@ -1150,15 +1151,16 @@ def test_round4_remaining_review(portfolio):
 
 @pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
 def test_round4_profile_coverage(portfolio):
-    from modules.analytics.domain import Period
+    from modules.analytics.domain import Period, TAIPEI
     from modules.analytics.module_facts import ModuleFacts
     p = portfolio
     p.activate()
     assert "request_member_data_update" in p.view(ADVISOR)["allowed_actions"]
 
-    def current(now=None):
-        now = now or utc_now()
-        period = Period(now.date() - timedelta(days=1), now.date() + timedelta(days=1), now)
+    def current(at=None):
+        at = at or utc_now()
+        day = at.astimezone(TAIPEI).date()
+        period = Period(day - timedelta(days=1), day + timedelta(days=1), at)
         facts = ModuleFacts(lambda: p.world)
         result = facts._dedicated_member_metric(p.world.tenant_id, "dedicated_data_coverage_rate", period)
         return next(x.numerator for x in result.samples if x.id == p.entry["contract_id"])
@@ -1300,7 +1302,7 @@ def test_round6_delivered_decision(portfolio, interruption):
 
 @pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
 def test_round6_coverage_period(portfolio):
-    from modules.analytics.domain import Period
+    from modules.analytics.domain import Period, TAIPEI
     from modules.analytics.module_facts import ModuleFacts
     p = portfolio
     p.activate()
@@ -1309,7 +1311,8 @@ def test_round6_coverage_period(portfolio):
     facts = ModuleFacts(lambda: p.world)
 
     def coverage(at):
-        period = Period(at.date() - timedelta(days=1), at.date() + timedelta(days=1), at)
+        day = at.astimezone(TAIPEI).date()
+        period = Period(day - timedelta(days=1), day + timedelta(days=1), at)
         result = facts._dedicated_member_metric(p.world.tenant_id, "dedicated_data_coverage_rate", period)
         assert not result.gaps
         return [(x.numerator, x.denominator) for x in result.samples if x.id == p.entry["contract_id"]]
