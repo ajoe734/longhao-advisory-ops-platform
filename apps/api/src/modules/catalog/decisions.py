@@ -14,6 +14,7 @@ from modules.pantheon_intake.domain import ConflictError, StaleVersionError, Val
 
 from .domain import PortfolioCatalogRecord, wire_time
 from .listing import DEFAULT_PAUSE_SCOPE
+from .resume_readiness import reopening_reviews
 from .revisions import DESCRIPTION, MATERIAL
 
 # What each decision may fix besides its reason. Anything else is refused, not ignored.
@@ -290,17 +291,24 @@ def approval_details(
 
 
 def reopening_scope(
-    decision: dict[str, Any], paused: PortfolioCatalogRecord, research_review_id: str, impact: dict[str, Any] | None,
+    decision: dict[str, Any], paused: PortfolioCatalogRecord, successor: PortfolioCatalogRecord,
+    impact: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Approving a newer revision ends the pause of the old one, so it must say what reopens.
 
     New sales reopen with the approval. Existing services stay as the pause left
     them unless the approver names the verified ones.
     """
-    pause = next(review for review in reversed(paused.reviews) if review.action == "pause")
+    reviews = reopening_reviews(paused, successor)
+    if reviews is None:
+        raise ConflictError(
+            "a research supervisor must verify this revision after the pause",
+            code="catalog_resume_conditions_unmet",
+        )
+    pause, research = reviews
     retained = ((pause.details or {}).get("pause_scope") or DEFAULT_PAUSE_SCOPE)["existing_services"]
     base = {
-        "pause_review_id": pause.id, "research_review_id": research_review_id, "retained_existing_services": retained,
+        "pause_review_id": pause.id, "research_review_id": research.id, "retained_existing_services": retained,
         "service_impact_sha256": decision["service_impact_sha256"], "replay_stale_signals": False,
     }
     if decision["resume_scope"] is None:
