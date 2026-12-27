@@ -814,6 +814,43 @@ IMPACTS = [{"area": area, "affected": area == "contract", "reference": "UC-18", 
            for area in ("policy", "contract", "disclosure", "permission", "rule", "training")]
 
 
+@pytest.mark.parametrize("returned_first", [False, True], ids=["new", "resubmitted"])
+def test_f2_omitting_the_entire_assessment_never_permits_approval(desk, schemas, returned_first):
+    owner = "contract-supervisor"
+    board = board_of(desk)
+    bare = {k: v for k, v in policy(desk, "contract", actor=owner, transition=None).items()
+            if k not in ("change_source", "applies", "impacts")}
+    impacts = [f"impact:{item['area']}" for item in IMPACTS]
+
+    def reject_approval(submitted, code):
+        row = versions(submitted)[-1]
+        decision = ruling(desk, row, "approve", "合成核定", SUPERVISOR, service_scope=SCOPE, document="contract")
+        refuse(desk, "/policies/decisions", decision, SUPERVISOR, submitted["version"], 409, code)
+        assert board_of(desk)["lines"] == submitted["lines"] and gates_closed(desk)
+
+    if returned_first:
+        first, _ = propose(desk, board, {**bare, "change_source": SOURCE, "applies": True}, owner)
+        assert [item["code"] for item in first["open_items"]] == impacts
+        reject_approval(first, "COMPLIANCE_POLICY_IMPACT_INCOMPLETE")
+        board = judged(desk, first, "contract", "return", "請補六類影響")[0]
+
+    submitted, key = propose(desk, board, bare, owner)
+    reject_approval(submitted, "COMPLIANCE_CHANGE_SOURCE_REQUIRED")
+    visible = checked(read(desk.client, "/policies", SUPERVISOR), 200, schemas, "CompliancePolicyBoard")
+    assert POLICY_DECIDE in visible["allowed_actions"] and ACTIVATE not in visible["allowed_actions"]
+    assert visible["open_items"] == submitted["open_items"] == [
+        {"service_scope": SCOPE, "document": "contract", "revision": len(versions(submitted)),
+         "code": code, "responsible_role": "contract_supervisor"} for code in ["change_source", *impacts]]
+    returned, return_key, body = judged(desk, submitted, "contract", "return", "請補來源與六類影響")
+    corrected, _ = propose(desk, returned, {**bare, "change_source": SOURCE, "applies": True, "impacts": IMPACTS}, owner)
+    final = judged(desk, corrected, "contract", "approve")[0]
+    *history, current = versions(final)
+    assert history == versions(returned) and all(row["state"] == "returned" and not row["effective_at"] for row in history)
+    assert current["state"] == "approved" and current["effective_at"] and not final["open_items"]
+    original(desk, PROPOSE, TENANT, board["version"] - 1, bare, owner, submitted, key)
+    original(desk, POLICY_DECIDE, TENANT, submitted["version"] - 1, body, SUPERVISOR, returned, return_key)
+
+
 def test_a_change_that_does_not_apply_keeps_its_reason_and_the_version_in_force(desk):
     board = enacted(desk, ("contract",))
     [first] = versions(board)
