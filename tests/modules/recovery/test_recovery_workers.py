@@ -8,6 +8,7 @@ import pytest
 from modules.customer_identity_application.domain import Job, RegistrationCorrectionRequest
 from modules.publication.domain import OutboxEvent, utc_now
 from qa.test_ux_v4_recovery import QUEUE, act, auth, get, platform  # noqa: F401
+from tests.modules.customer_identity_application.test_ux5_profile_subflow_behavior import Desk
 from workers.tasks.publication.tasks import LocalEventBus, OutboxPublisher
 from workers.tasks.customer_identity_application import tasks as correction
 
@@ -112,3 +113,93 @@ def test_worker_recovery(platform, monkeypatch, kind, actor):
     assert result["closure"]["effects"] == 1 and result["closure"]["current"]
     assert result["allowed_actions"] == []
     assert send.call_count == sent
+
+
+def investigate(client, kind, uid, actor):
+    assert act(client, kind, get(client, kind, uid, actor), actor).status_code == 200
+    response = act(client, kind, get(client, kind, uid, actor), actor, "handoff", reason="domain_follow_up")
+    assert response.status_code == 200
+    return response.json()
+
+
+def assert_unresolved(client, kind, uid, actor, previous):
+    reviewer = actor + "-2"
+    row = queue(client, kind, reviewer)[uid]
+    detail = get(client, kind, uid, reviewer)
+    assert detail.status_code == 200
+    data = detail.json()
+    assert data["state"] == row["state"] == "unknown"
+    assert data["timeline"] == previous["timeline"]
+    assert data["last_lookup"] == previous["last_lookup"]
+    assert data["responsible_role"] == previous["responsible_role"]
+    assert data["resolution"]["allowed_actions"] == row["resolution"]["allowed_actions"] == []
+    assert act(client, kind, detail, reviewer, "close", root_cause="callback_lost", follow_up="none").status_code == 409
+
+
+@pytest.mark.parametrize("outcome", ["resolved", "application_withdrawn", "leased"])
+def test_correction_investigation(monkeypatch, outcome):
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    desk = Desk()
+    client, kind, actor = desk.client, "legendflow_sync", "delivery-operator"
+    site = desk.signup()
+    desk.deliver(desk.event(site))
+    if outcome == "application_withdrawn":
+        application = desk.apply(site.customer)
+        assert application.status_code in (200, 201)
+    adapter = desk.world.service("M01", "correction_adapter")
+    adapter.failure_mode = "unknown"
+    clock = [utc_now()]
+    monkeypatch.setattr(correction, "utc_now", lambda: clock[0])
+    response = desk.correct(site.rid, 1)
+    assert response.status_code == 202
+    uid = response.json()["id"]
+    desk.world.tick()
+    previous = investigate(client, kind, uid, actor)
+    clock[0] += timedelta(minutes=10)
+    if outcome == "leased":
+        jobs = desk.repo.atomic(lambda state: correction.LegendFlowCorrectionWorker._lease(state, "crashed", 1))
+        assert jobs[0].payload["correction_request_id"] == uid and jobs[0].status == "leased"
+        assert_unresolved(client, kind, uid, actor, previous)
+        return
+
+    adapter.failure_mode = None
+    desk.world.tick()
+    reviewer = actor + "-2"
+    closed = act(client, kind, get(client, kind, uid, reviewer), reviewer, "close",
+                 root_cause="callback_lost", follow_up="none")
+    assert closed.status_code == 200
+    before = closed.json()
+    assert before["resolution"]["closure"]["current"]
+    if outcome == "resolved":
+        desk.deliver(desk.event(site, 2))
+        assert desk.conclude(site.rid, 2).status_code == 201
+    else:
+        assert desk.withdraw(application.json()["id"], application.json()["version"]).status_code == 200
+    after = get(client, kind, uid, reviewer).json()
+    assert after["version"] == before["version"] + 1
+    assert after["domain_state"] == before["domain_state"] == "sent"
+    assert after["resolution"]["closure"] == before["resolution"]["closure"]
+    assert after["resolution"]["allowed_actions"] == []
+
+
+@pytest.mark.parametrize("outcome", ["leased", "rejected"])
+def test_publication_investigation(platform, outcome):
+    client, world = platform
+    kind, actor = "publication", "compliance-reviewer"
+    binding = world.modules["M08"]
+    uid = publication(world, "publication.withdrawn")
+    bus = binding.services["publication_lookup"] = LocalEventBus()
+    bus.failure_mode = "timeout"
+    clock = [utc_now()]
+    worker = OutboxPublisher(binding.repository, bus, clock=lambda: clock[0])
+    worker.run_once("worker")
+    previous = investigate(client, kind, uid, actor)
+    clock[0] += timedelta(minutes=10)
+    if outcome == "leased":
+        assert (world.tenant_id, uid) in worker._lease("crashed", 50)
+    else:
+        bus.publish = Mock(return_value="rejected")
+        worker.run_once("worker")
+        event = binding.repository.read(lambda state: state.outbox[world.tenant_id, uid])
+        assert event.last_error_code == "publisher_not_accepted"
+    assert_unresolved(client, kind, uid, actor, previous)
