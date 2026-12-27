@@ -116,7 +116,9 @@ op('M05','post','/catalog/portfolios/{portfolio_id}/description-revisions','revi
 op('M05','post','/catalog/portfolios/{portfolio_id}/sync-checks','check_portfolio_catalog_sync','PortfolioSyncCheckRequest','PortfolioSyncCheckResult','以原上架決定查詢對外目錄同步結果，不重送核定','product_operator,research_supervisor,compliance_reviewer,compliance_supervisor',cas=True)
 op('M05','get','/member/catalog/portfolios','list_member_portfolio_catalog',None,'MemberPortfolioCatalogPage','會員端只讀取仍在上架的已核准模型 Portfolio 版本','member','customer')
 # M06
-op('M06','get','/review-cases','list_review_cases',None,'ReviewCasePage','研究覆核工作佇列','analyst,analyst_reviewer')
+op('M06','get','/review-cases','list_review_cases',None,'ReviewCasePage','研究覆核工作佇列','analyst,analyst_reviewer',
+   extra_params=[{'in':'query','name':'assigned_to_me','required':False,'schema':{'type':'boolean'},
+                  'description':'為 true 時僅回傳指派給目前分析師本人的覆核案件。'}])
 op('M06','get','/review-cases/{review_case_id}','get_review_case',None,'ReviewCase','最新候選、修改請求及審查狀態','analyst,analyst_reviewer')
 op('M06','post','/review-cases/{review_case_id}/assignment','assign_review_case','AssignmentRequest','ReviewCase','分派具資格覆核人員','research_supervisor',cas=True)
 op('M06','post','/review-cases/{review_case_id}/conversations','open_servant_conversation','ConversationRequest','Conversation','啟動或續接 scoped Agora Servant 對話','analyst',status=201,cas=True)
@@ -2039,7 +2041,7 @@ add('SigningPackage',{'report_version_id':U,'version':POS,'version_number':POS,'
     'attachments':arr(obj({'role':enum('internal_source','common_research','member_private'),'name':string(maxlen=300),'published':B,
         'artifact':nullable(ref('ResearchArtifact'))}),1,400),
     'common_reading':nullable(ref('ReportCommonReading')),
-    'reviews':arr(obj({'review_type':RESEARCH_TYPES,'decision':enum('approve','request_changes','reject'),'reviewer_id':U,'reviewed_at':T}),0,200),
+    'reviews':arr(obj({'id':U,'review_type':RESEARCH_TYPES,'decision':enum('approve','request_changes','reject'),'reviewer_id':U,'reviewed_at':T}),0,200),
     'missing_reviews':arr(RESEARCH_TYPES,0,2),
     'blockers':arr(obj({'code':string(maxlen=100),'detail':string(maxlen=500),'owner_role':SIGNING_OWNER}),0,20),
     'signing_method':obj({'kind':enum('provider_session'),'synthetic':B,'policy_status':enum('pending_approval')})})

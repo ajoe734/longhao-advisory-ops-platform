@@ -118,7 +118,7 @@ class SigningView:
             } for row in recommendations],
             "attachments": self._attachments(version, case, text, private),
             "common_reading": version.bundle_manifest.get("common_reading"),
-            "reviews": [{"review_type": row.review_type, "decision": row.decision, "reviewer_id": row.reviewer_id,
+            "reviews": [{"id": row.id, "review_type": row.review_type, "decision": row.decision, "reviewer_id": row.reviewer_id,
                          "reviewed_at": wire_time(row.reviewed_at)} for row in reviews],
             "missing_reviews": [kind for kind in needed if last.get(kind) != "approve"],
             "blockers": self._blockers(version, report, case, last, needed),

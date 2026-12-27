@@ -101,7 +101,7 @@ export interface SigningPackage {
   }>;
   attachments: Array<{ role: AttachmentRole; name: string; published: boolean; artifact: { id: string; filename: string } | null }>;
   common_reading: { source_distribution_ref: string } | null;
-  reviews: Array<{ review_type: string; decision: string; reviewer_id: string; reviewed_at: string }>;
+  reviews: Array<{ id?: string; review_type: string; decision: string; reviewer_id: string; reviewed_at: string }>;
   missing_reviews: string[];
   blockers: Array<{ code: string; detail: string; owner_role: string }>;
   signing_method: { kind: string; synthetic: boolean; policy_status: string };

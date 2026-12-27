@@ -2,7 +2,7 @@
 
 對應 [工作包](../../../project/ux-v5-workpackets/UX5-RESEARCH.md) 全部 6 個工作單元、UC-06 與 UC-07 共 8 條子流程、S06.1、S06.2、S07.1、S07.2。設計原文為 `440793a2:docs/ux-v5/`。
 
-差異以 `origin/dev@a09d2b27` 為基準，其中已含 UX5-RESEARCH-DEV-1 至 DEV-17。分支已同步至 `origin/dev@5be3f5a4`（含 DEV-18 #612、UX5-OPS #644）；DEV-18 已把對客訊號納入差異清單，本卡改用同一份清單並以 `part` 標示。本卡只補差異，沒有重寫上傳、覆核、凍結、簽章、資格查詢或 PostgreSQL 儲存。
+差異以 `origin/dev@a09d2b27` 為基準，其中已含 UX5-RESEARCH-DEV-1 至 DEV-17。分支已同步至 `origin/dev@b6992408`（merge commit `8f372913`，含 DEV-18 #612、UX5-OPS #644、UX5-CATALOG #654、UX5-SERVICE #652 等；`synthetic_projections.py` 保留雙方必要增量）。DEV-18 已把對客訊號納入差異清單，本卡改用同一份清單並以 `part` 標示。本卡只補差異，沒有重寫上傳、覆核、凍結、簽章、資格查詢或 PostgreSQL 儲存。
 
 ## 審查時請先看的行為變更
 
@@ -32,9 +32,9 @@
 | UC-06-B-E01 私密資料 | 缺（G4） | 共用研究擋下證號、手機、信箱與會員識別碼，只指出位置與種類，不重述內容 | SUB `g4`；PAGE 15 |
 | UC-06-B-E02 基底過舊 | 已符合 | | SUB `b_e02` |
 | UC-06-C 1–4 退修與重驗 | 缺（G5、G6） | 逐項問題、逐項回覆、原提出職務確認 | SUB `g5`、`g6`、`c_n01`；PAGE 3、4 |
-| UC-06-C 5 不採用 | 缺（G8） | 不可復原的終態，顯示理由、影響與停止的版本 | SUB `g8`；PAGE 7 |
+| UC-06-C 5 不採用 | 缺（G8） | 不可復原的終態，顯示理由、影響與停止的版本；主管與受派分析師皆經單一 `M05` `_actions`／`act` `decline` 路徑同步結束決策案 | SUB `g8`、`c_e02`、`step5_direct_http_decline`；PAGE 7 |
 | UC-06-C-E01 補回內容無關 | 需修改 | 再次退回同一問題，不另開問題或案件 | SUB `c_e01`；PAGE 5 |
-| UC-06-C-E02 決策失效 | 需修改 | 同 C-5。**分析師路徑尚有一項未完成**，見「未完成」 | SUB `g7`、`g8` |
+| UC-06-C-E02 決策失效 | 需修改 | 同 C-5。主管與承辦分析師不採用後兩案同步終止為 `declined`／`next_step=closed`／不再催辦 | SUB `g7`、`c_e02`、`step5_direct_http_decline` |
 | UC-06-D 1–2 變更提示與比較 | 需修改（G9） | 列出變動欄位與本文差異；新版來源由原分析師在互相連結的案件接續；決策換版留在原案 | SUB `g9`；E2E `uc06_d_an_adopted`；PAGE 6、11 |
 | UC-06-D 3 改派 | 需修改（G11） | 只列可接手者；衝突者拒絕 | SUB `g10`、`g11`；PAGE 8 |
 | UC-06-D 4 接手確認 | 缺（G10） | 確認確切版本後才能繼續；舊覆核保留供參考 | SUB `g10`；PAGE 10 |
@@ -89,7 +89,7 @@
 | 原稿未改仍可簽署 | E2E `uc06_a_n01`：簽署的全文與 Pantheon 原稿相同，下載紀錄 0 筆 |
 | 產生可比較的新草稿，完整留存舊版本 | SUB `b_e02`、`g3` |
 | 退修有具體可解除條件 | SUB `g5`、`c_e01` |
-| 不採用不被永遠催辦 | SUB `g8`：研究案與決策案皆為終態，可用操作為空（研究主管執行時） |
+| 不採用不被永遠催辦 | SUB `g8`、`c_e02`、`step5_direct_http_decline`：研究主管與受派分析師不採用後，研究案與決策案皆同步為終態（`declined`／`next_step=closed`／`allowed_actions=[]`） |
 | 由具資格且無未解衝突的人確認，未完成前無對客訊號 | SUB `g10`、`g11`、`d_n01` |
 | 簽署證據、正式報告與建議唯一可追溯 | E2E `uc07_a_n01` 逐一比對四個識別碼 |
 | 不因逾時重複簽署或錯誤發布 | E2E `uc07_b_n01`：請求 1、簽章 1、發布 1 |
@@ -98,18 +98,13 @@
 
 ## 未完成與原生範圍擴充資訊
 
-目前實作與差異皆在 `antigravity/ux5-research`（57 個差異檔全數位於 `UX5-RESEARCH` 的 `write_scopes` 內，0 個越界修改）。
+目前實作與差異皆在 `antigravity/ux5-research`（64 個差異檔全數位於 `UX5-RESEARCH` 的 `write_scopes` 內，0 個越界修改）。
 
 - **原工作區**：`/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.artifacts/worktrees/auto/antigravity-ux5-research`
 - **Git 共用目錄**：`/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.git`
 - **分支**：`antigravity/ux5-research`（不依 `claude/ux5-research` 舊候選重做；PR #609 保持原狀與原 CI 失敗紀錄）
 
-以下兩項因目標檔案不在現行 `write_scopes` 內，**維持未完成狀態，未越界修改**：
-
-1. **`apps/api/src/modules/decision/service.py`（UC-06-C 步驟 5：分析師不採用後決策案未同步結案）**
-   目前由研究主管執行時兩案同時結束。由承辦分析師執行時，研究立即停止，之後不能再覆核、凍結、簽署或發布，但決策案仍待研究主管結案，畫面會說明並連到原決策。原因是 M05 規定交付研究後只有研究主管能結案。建議介面、唯一呼叫端與驗收條件見 [decision-decline-contract.md](../../../database/proposals/ux-v5/research/decision-decline-contract.md)（`DecisionInbox.close_from_research`）。
-2. **`tests/diagnostics/ux5-sign-screen-preview.test.mjs`（診斷假伺服器不相容）**
-   不在 CI。其假伺服器不認得整包預覽查詢（`/signing-package`、`/signing-candidates`、`/signing-outcome`），目前會失敗。原六項缺陷由 `tests/modules/report_signature/ux5-sign-screen-qualification.test.mjs` 持續驗證。
+前輪阻擋的兩項（**第 7 項 `apps/api/src/modules/decision/service.py` UC-06-C 步驟 5** 與 **`tests/diagnostics/ux5-sign-screen-preview.test.mjs`**）以及 UX4-UAT `45780a12` 記錄的兩項缺口（**`UC-06.entry` 覆核佇列**與 **`UC-06.recovered` 凍結 `required_review_ids`**）均已於擴充後的 `write_scopes` 內完成並通過本機測試。本機尚未完成項目僅限環境／合併後階段（hosted CI、真實 Chrome 1440×900 與 1280×800 實跑、完整 PG16 CI、合併後 `operational_acceptance_sha` 與 `ux_v5_acceptance_report`），以及外部決策待核定項目（BIZ-SIG-01 具體簽署方法維持 TBD）。
 
 ## 限制與待核定
 
@@ -143,14 +138,49 @@
 | PR #656 項 `6①`（UC-07-D `BatchList` 未顯示副件實際閱讀範圍與具體方向） | `api/build_contracts.py`、`api/openapi.yaml`（`SigningCandidateList` 補 `recommendation_actions`）；`report_signature/service.py`、`signing.py`、`research/http.py`；`types.ts`、`SigningPackage.tsx`（逐項渲染具體方向與實際閱讀範圍／再散布授權） | `3a8a7664`：`UC-07-D batch preview shows each item's own reading scope and direction` 未含 `開放有效會員共同閱讀.*SYN-REDISTRIBUTION-01` → 修正後逐項顯示具體方向與實際閱讀範圍 | `build_contracts.py`、`validate_contracts.py`（exit 0，335 ops / 647 schemas / 76 events）；`node --test --test-concurrency=1 ...`（exit 0，104 passed / 0 failed / 2 skipped） | 本 VM 禁跑 Playwright/Chrome |
 | PR #656 項 `6②`（UC-07-D 只留主件時走單筆 `/signature` 丟失 `exclusions`） | `apps/admin/src/features/report_signature/SignWorkspace.tsx`（改 `if (preview?.others.length)`） | `3a8a7664`：`UC-07-D keeps exclusions when only the main item is confirmed` 送往 `/report-versions/.../signature` → 修正後送往 `/signing-batches` 並完整保存 `exclusions: [{ reason_code: "insufficient_data" }]` | `node --test --test-concurrency=1 ...`（exit 0，104 passed / 0 failed / 2 skipped） | 本 VM 禁跑 Playwright/Chrome |
 | PR #656 項 `6③`（UC-07-D 主件已 `signature_pending` 時重載消失「查詢原批次」） | `apps/admin/src/features/report_signature/SignWorkspace.tsx`（在 `sent` 畫面保留 `lostBatch` 提示與「查詢原批次」按鈕） | `3a8a7664`：`a lost batch reply survives a reload and is looked up by its original key` 找不到「查詢原批次」按鈕 → 修正後保留 `sessionStorage`、依原鍵查回全批且不重送 | `node --test --test-concurrency=1 ...`（exit 0，104 passed / 0 failed / 2 skipped） | 本 VM 禁跑 Playwright/Chrome |
-| PR #656 項 `7`（UC-06-C 步驟 5 分析師不採用後決策案未同步結案） | 僅於 `write_scopes` 內先接好呼叫端 `apps/api/src/modules/research/service.py`（`_stop_decision` 呼叫 `close_from_research`）；`apps/api/src/modules/decision/service.py` **不在 `write_scopes` 未修改** | **阻擋中（未越界修改）**：研究端停止，決策案仍 `handed_off`；提案詳見 `database/proposals/ux-v5/research/decision-decline-contract.md` | 不適用（待 Supervisor 擴充 `write_scopes`） | 須擴充 `write_scopes` 加入 `apps/api/src/modules/decision/service.py` 後實作 `close_from_research` 並補測 |
-| PR #656 範圍外診斷測試 `tests/diagnostics/ux5-sign-screen-preview.test.mjs` | **不在 `write_scopes` 未修改** | **阻擋中（未越界修改）**：2 passed / 13 failed（假伺服器未支援新增 GET） | 不適用（原 6 項缺陷由 `ux5-sign-screen-qualification.test.mjs` 驗證通過） | 待 Supervisor 擴充 `write_scopes` 或另派維護任務 |
+| PR #656 項 `7`（UC-06-C 步驟 5 分析師不採用後決策案未同步結案） | `apps/api/src/modules/decision/service.py`（單一 `_actions` 與 `act` 路徑放行 `handed_off` 且 `assigned_analyst_id == actor` 之 `decline`，不另建第二條結案路徑）；`apps/api/src/modules/research/service.py`（`_stop_decision` 統一經 `inbox.act` 結案）；測試 `tests/modules/research/test_ux5_review_subflow_behavior.py`（`test_uc06_c_e02_*`、`test_uc06_c_step5_direct_http_decline_on_handed_off_decision`、`test_expired_decision_source_closes_reads_even_after_analyst_not_adopt`） | 修前（`a8756912`）：`POST /not-adopt` 201、`stage=closed`、`closure.decision_state=awaiting_supervisor`、決策 `state=handed_off`、`next_step=continue_research`、`analyst_allowed_actions=["query_source"]`、`decline_timeline_count=0`，直打 `POST /decision-cases/{id}/actions` `decline` 回 `409 DECISION_ACTION_UNAVAILABLE` → 修後：同步結案 `declined`／`next_step=closed`／`allowed_actions=[]`、同鍵重送回同一結果、舊版 412、非負責人 403、業務 403、未接手／未派案 409、結案後不可再凍結／發布且保留原稿歷史與稽核；`qa/test_ux_v5_decision.py` 斷言未改全數通過 | `tests/modules/research`（exit 0，36 passed）；`qa/test_ux_v5_decision.py`（exit 0，53 passed）；`tests/modules/decision`（exit 0，169 passed，含 PG160002 20 cases） | 本機合成身分，外部簽署方法維持 TBD |
+| S07.1 簽署前預覽診斷測試 `tests/diagnostics/ux5-sign-screen-preview.test.mjs` | 僅更新 `mount` 內假 HTTP 處理器補上 `/signing-package`、`/signing-candidates`、`/signing-outcome` 與 `/operations/recovery`；**零斷言放寬**（舊版本阻擋、確切文件與本人確認斷言全數保留） | 修前：2 passed / 13 failed（假伺服器不認得新增 GET） → 修後：15 passed / 0 failed | `node --test --test-concurrency=1 tests/diagnostics/ux5-sign-screen-preview.test.mjs`（exit 0，15 passed, 0 failed） | 本 VM 禁跑真實 Chrome |
+| UX4-UAT `UC-06.entry`（`45780a12`：覆核清單顯示非本人受派案件） | `api/build_contracts.py`、`api/openapi.yaml`（`list_review_cases` 新增選用 query `assigned_to_me`）；`apps/api/src/modules/agora_review/http.py`（`_bool_query`）；`service.py`（`assigned_to_me` 只回本人受派，且未篩選時 `plain_analyst` 隱藏他人受派、保留未指派以相容 `work_items`／`qa/test_ux_v5_workbench_assignment.py`）；`apps/admin/src/features/agora_review/api.ts`、`apps/admin/src/screens/research.tsx`（`ReviewQueueScreen`）；測試 `tests/modules/agora_review/test_uat.py`（含 PG 重放）、`tests/modules/research/ux5-research-screens.test.mjs` | 修前（`45780a12`）：`/reviews` 顯示 17 筆含 13 筆非本人受派 → 修後：一般分析師開 `/reviews` 送 `assigned_to_me=true` 僅見本人受派案件，後端亦隱藏他人受派；覆核員仍見全租戶案件；非法布林值回 422 | `tests/modules/agora_review`（exit 0，158 passed，含 PG 重放）；`qa/test_ux_v5_workbench_assignment.py`（exit 0，13 passed）；Node `ux5-research-screens.test.mjs`（exit 0，2 passed） | 真實 Windows Edge 複驗待合併後 hosted 執行 |
+| UX4-UAT `UC-06.recovered`（`45780a12`：`ReportVersionsScreen.freeze` 送出 `required_review_ids: []` 回 422） | `api/build_contracts.py`、`api/openapi.yaml`（`SigningPackage.reviews[]` 補 `id`）；`apps/api/src/modules/research/signing.py`（輸出 `row.id`）；`apps/admin/src/features/report_signature/types.ts`；`apps/admin/src/screens/research.tsx`（`ReportVersionsScreen.freeze` 在 `required_review_ids` 為空時讀 `/signing-package` 取各覆核類型最新核准 ID，若無核准紀錄則顯示錯誤並阻擋 POST）；測試 `test_uc06_recovered_signing_package_exposes_review_ids_for_freeze`、`ux5-research-screens.test.mjs` | 修前（`45780a12`）：雙覆核核准後點「凍結此版本」送 `required_review_ids: []` 回 422 → 修後：送出各類最新核准 ID 成功凍結為 `ready_to_sign`；無核准時 0 POST 並提示錯誤 | `tests/modules/research`（exit 0，36 passed）；Node `ux5-research-screens.test.mjs`（exit 0，2 passed） | 真實 Windows Edge 複驗待合併後 hosted 執行 |
 
 ## 驗證紀錄
 
 PG 案例使用本機 `pgserver` 與正式 schema。簽章供應商、Pantheon 與 LegendFlow 都是合成替身。
 
-### PR #656 退修修復輪驗證（於 `3a8a7664` 之後修復項 1–6；項 7 與診斷檔仍阻擋）
+### PR #656 項 7、UX4-UAT 兩項與診斷測試補齊輪驗證（已同步 `origin/dev@b6992408`，merge commit `8f372913`）
+
+- **修正前重現（`a8756912` 未改產品碼，經 `TestClient` 正式 HTTP 入口）**：
+  - `POST /api/v1/review-cases/{id}/not-adopt`：`not_adopt_status=201`、`research_stage="closed"`、`closure_decision_state="awaiting_supervisor"`、`decision_state_after_not_adopt="handed_off"`、`decision_next_step="continue_research"`、`analyst_allowed_actions=["query_source"]`、`supervisor_allowed_actions=["query_source","decline","set_deadline"]`、`decline_timeline_count=0`。
+  - 直打 `POST /api/v1/decision-cases/{id}/actions`（`action="decline"`，受派分析師）：`direct_analyst_decline_status=409`、`direct_analyst_decline_code="DECISION_ACTION_UNAVAILABLE"`。
+  - `tests/diagnostics/ux5-sign-screen-preview.test.mjs`：2 passed / 13 failed（假伺服器未支援 `/signing-package`、`/signing-candidates`、`/signing-outcome`）。
+  - UX4-UAT `45780a12` 記錄：`UC-06.entry` `/reviews` 顯示 17 筆含 13 筆非本人受派；`UC-06.recovered` 凍結送出 `required_review_ids: []` 回 422。
+- **修正後驗證**：
+
+| 檢查／命令 | 退出碼 | 結果（pass / fail / skip） |
+| --- | --- | --- |
+| `python3 api/build_contracts.py && python3 scripts/validate_contracts.py && python3 scripts/validate_docs.py && python3 scripts/validate_sql.py` | 0 | PASS（335 ops / 647 schemas / 76 events / 14 SQL files / 2819 statements） |
+| `git diff --check && PYTHONPATH=.:apps/api/src python3 -m longhao_platform.main --check` | 0 | PASS（14/14 loaded, `release_gate_passed=true`） |
+| `npm run typecheck --prefix apps/admin && npm run build --prefix apps/admin` | 0 | PASS（820ms） |
+| `node --test --test-concurrency=1 tests/diagnostics/ux5-sign-screen-preview.test.mjs` | 0 | 15 passed, 0 failed, 0 skipped（僅補假伺服器路由，零斷言放寬） |
+| `node --test --test-concurrency=1 tests/modules/research/ux5-*.test.mjs tests/modules/report_signature/ux5-*.test.mjs apps/admin/tests/research-layout.test.mjs` | 0 | 274 passed, 0 failed, 2 skipped（`# needs hosted Chrome`，含新增 `ux5-research-screens.test.mjs` 2 passed） |
+| `node --test --test-concurrency=1 tests/modules/decision/ux5-*.test.mjs` | 0 | 45 passed, 0 failed, 0 skipped |
+| `node --test --test-concurrency=1 apps/admin/tests/research-revision-validation.mjs` | 0 | 1 passed, 0 failed, 0 skipped |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py qa/test_ux_v4_research.py` | 0 | 31 passed, 0 failed, 0 skipped（376.74s；涵蓋退修項 1–6 單筆、批次與送出至回呼間版本更新反例） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_decision.py` | 0 | 53 passed, 0 failed, 0 skipped（487.94s；斷言未改） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_workbench_assignment.py` | 0 | 13 passed, 0 failed, 0 skipped（75.48s；斷言未改） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/research` | 0 | 36 passed, 0 failed, 0 skipped（309.00s；含 `test_uc06_c_e02_*`、`test_uc06_c_step5_direct_http_decline_on_handed_off_decision`、`test_uc06_recovered_*`） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/agora_review` | 0 | 158 passed, 0 failed, 0 skipped（189.44s；含 `test_list_review_cases_filters_assigned_to_me_and_hides_colleague_cases` 記憶體與 PG 重放） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/report_signature` | 0 | 130 passed, 0 failed, 0 skipped（193.99s） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/decision` | 0 | 169 passed, 0 failed, 0 skipped（1374.46s；含 PostgreSQL 160002 20 cases） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/modules/people/test_ux5_subflow_behavior.py::test_departure_during_signing_hands_over_open_work_and_keeps_signed_history` | 0 | 1 passed, 0 failed, 0 skipped（16.70s） |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short tests/e2e/ux4_uat/windows/test_scenario_fixture.py::test_revocation_after_lookup tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_manual_preserves_replay_scenarios` | 0 | 2 passed, 0 failed, 0 skipped（260.86s） |
+
+首輪失敗與修正紀錄（均已重跑通過）：
+- `tests/modules/agora_review` 首輪 156 passed / 2 failed（新增測試誤寫 `assignee=` 而非 `conftest.assign` 之 `assignee_id=`）→ 修正後全量 158 passed。
+- `tests/modules/research` 首輪 35 passed / 1 failed（`test_expired_decision_source_closes_reads_even_after_analyst_not_adopt` 原先依賴分析師 `not-adopt` 不結束決策案；現改由 `research-supervisor` 僅改派 M06 後由 `analyst-2` 執行 `not-adopt`，維持 M05 `handed_off` 再由 `apply_source_notices` 轉 `source_expired`，驗證 `rejected` + `source_expired` 仍回 404，不破壞 `declined` 終態不可覆寫）→ 修正後全量 36 passed。
+- `tests/modules/research/ux5-research-screens.test.mjs` 首輪按鈕參考於重繪後失效 → 重新查詢按鈕元素後重跑全套 Node 274 passed / 2 skipped。
+
+### PR #656 退修修復輪驗證（於 `3a8a7664` 之後修復項 1–6；項 7 與診斷檔當時阻擋）
 
 - **修正前重現（`3a8a7664` 未改產品碼）**：
   - `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q --tb=short qa/test_ux_v5_research.py`：exit 1，8 failed / 18 passed（精確重現項 `1①` 兩例、`1②`、`2`、`3`、`4A`、`4B`、`5`）。

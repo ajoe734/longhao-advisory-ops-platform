@@ -5131,6 +5131,12 @@ paths:
           type: string
           maxLength: 80
         description: 只允許該資源已定義state；不允許任意SQL語法。
+      - in: query
+        name: assigned_to_me
+        required: false
+        schema:
+          type: boolean
+        description: 為 true 時僅回傳指派給目前分析師本人的覆核案件。
       x-module: M06
       x-allowed-roles:
       - analyst
@@ -46591,6 +46597,7 @@ components:
             type: object
             additionalProperties: false
             properties:
+              id: *id001
               review_type: *id258
               decision:
                 type: string
@@ -46601,6 +46608,7 @@ components:
               reviewer_id: *id001
               reviewed_at: *id017
             required:
+            - id
             - review_type
             - decision
             - reviewer_id

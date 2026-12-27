@@ -1176,18 +1176,9 @@ class ResearchWorkbench:
         origin = scope.origin
         if inbox is None or origin is None or origin.terminal:
             return
-        if "research_supervisor" in principal.roles:
-            try:
-                inbox.act(principal, origin.id, {"action": "decline", "reason": reason}, origin.version,
-                          f"research-decline:{key}", correlation)
-            except PlatformError:
-                return
-            return
-        close = getattr(inbox, "close_from_research", None)
-        if close is None:
-            return
         try:
-            close(scope.case.tenant_id, scope.case.id, str(principal.actor_id), reason, correlation)
+            inbox.act(principal, origin.id, {"action": "decline", "reason": reason}, origin.version,
+                      f"research-decline:{key}", correlation)
         except PlatformError:
             return
 

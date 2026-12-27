@@ -13,7 +13,7 @@ export interface Versioned<T> {
 }
 
 export interface M06Api {
-  listReviewCases(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<ReviewCase>>;
+  listReviewCases(params?: { state?: string; cursor?: string; limit?: number; asOf?: string; assignedToMe?: boolean }): Promise<Page<ReviewCase>>;
   getReviewCase(reviewCaseId: string): Promise<Versioned<ReviewCase>>;
   assignReviewCase(reviewCaseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReviewCase>>;
   openServantConversation(reviewCaseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Conversation>>;
@@ -24,7 +24,7 @@ export interface M06Api {
 export class FetchM06Api implements M06Api {
   constructor(private readonly baseUrl = "/api/v1", private readonly fetcher: typeof fetch = fetch) {}
 
-  listReviewCases(params: { state?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
+  listReviewCases(params: { state?: string; cursor?: string; limit?: number; asOf?: string; assignedToMe?: boolean } = {}) {
     return this.query<Page<ReviewCase>>("/review-cases", params);
   }
   getReviewCase(reviewCaseId: string) {
@@ -45,7 +45,11 @@ export class FetchM06Api implements M06Api {
 
   private async query<T>(path: string, values: Record<string, unknown>): Promise<T> {
     const query = new URLSearchParams();
-    Object.entries(values).forEach(([name, value]) => value !== undefined && query.set(name === "asOf" ? "as_of" : name, String(value)));
+    Object.entries(values).forEach(([name, value]) => {
+      if (value === undefined) return;
+      const key = name === "asOf" ? "as_of" : name === "assignedToMe" ? "assigned_to_me" : name;
+      query.set(key, String(value));
+    });
     const response = await this.fetcher(`${this.baseUrl}${path}${query.size ? `?${query}` : ""}`, { credentials: "same-origin" });
     return this.read<T>(response);
   }

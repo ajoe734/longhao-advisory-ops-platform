@@ -614,6 +614,7 @@ class AgoraReviewService:
         cursor: str | None = None,
         limit: int = 50,
         as_of: datetime | None = None,
+        assigned_to_me: bool = False,
         correlation_id: str | None = None,
     ) -> ServiceResponse:
         self._authorize_staff(context, {"analyst", "analyst_reviewer"})
@@ -628,6 +629,9 @@ class AgoraReviewService:
                 raise ValidationError("state filter is not supported", field_name="state") from exc
         correlation_id = self._correlation(correlation_id)
         snapshot_at = as_of or self._clock()
+        plain_analyst = "analyst" in context.roles and not (
+            context.roles & {"analyst_reviewer", "research_supervisor", "compliance_reviewer"}
+        )
 
         def query(state: StoreState) -> ServiceResponse:
             rows = sorted(
@@ -637,6 +641,10 @@ class AgoraReviewService:
                     and item.created_at <= snapshot_at
                     and (not cursor or item.id > cursor)
                     and (not state_filter or (item.stale if want_stale else (not item.stale and item.status == wanted_status)))
+                    and (
+                        item.assignee_id == context.actor_id if assigned_to_me
+                        else (item.assignee_id in (None, context.actor_id) if plain_analyst else True)
+                    )
                 ),
                 key=lambda item: item.id,
             )

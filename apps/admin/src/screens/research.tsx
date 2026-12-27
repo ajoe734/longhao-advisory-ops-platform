@@ -179,14 +179,20 @@ function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M06
-export function ReviewQueueScreen({ fetcher }: ScreenProps) {
+export function ReviewQueueScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM06Api("/api/v1", fetcher), [fetcher]);
   const [filter, setFilter] = useState("");
+  const plainAnalyst = Boolean(
+    identity?.roles.includes("analyst")
+    && !identity.roles.includes("analyst_reviewer")
+    && !identity.roles.includes("research_supervisor")
+    && !identity.roles.includes("compliance_reviewer"),
+  );
   const [state] = useViewState<M06View<ReviewCase[]>>(
-    () => api.listReviewCases({ state: filter || undefined, limit: 50 }).then((page) => page.items.length
+    () => api.listReviewCases({ state: filter || undefined, limit: 50, assignedToMe: plainAnalyst ? true : undefined }).then((page) => page.items.length
       ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "沒有覆核案件。" })
       .catch((failure) => m06Failed<ReviewCase[]>(failure)),
-    { kind: "loading" }, [api, filter],
+    { kind: "loading" }, [api, filter, plainAnalyst],
   );
   return <ReviewQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/reviews/${id}`)} />;
 }
@@ -290,10 +296,22 @@ export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
   const freeze = async (versionId: string) => {
     try {
       const current = await api.getReportVersion(versionId);
+      let requiredReviewIds = current.value.required_review_ids;
+      if (!requiredReviewIds.length) {
+        const pkg = await api.getSigningPackage(versionId);
+        const latest = new Map(pkg.reviews.map((row) => [row.review_type, row]));
+        requiredReviewIds = [...latest.values()]
+          .filter((row) => row.decision === "approve" && typeof row.id === "string" && row.id.length > 0)
+          .map((row) => row.id as string);
+      }
+      if (!requiredReviewIds.length) {
+        setError("尚未取得核准的必要覆核紀錄，無法凍結此版本。");
+        return;
+      }
       await api.freezeReportVersion(versionId, current.etag, {
         report_content_sha256: current.value.report_content_sha256,
         bundle_manifest_sha256: current.value.bundle_manifest_sha256,
-        required_review_ids: current.value.required_review_ids,
+        required_review_ids: requiredReviewIds,
         canonicalization: "RFC8785",
       }, idempotencyKey("freeze_report_version"));
       setError(null);

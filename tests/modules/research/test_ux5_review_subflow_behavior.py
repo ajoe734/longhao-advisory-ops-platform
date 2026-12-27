@@ -552,26 +552,184 @@ def test_uc06_c_n01_gap_g5_return_requires_structured_issues_and_owner(platform)
 
 
 def test_uc06_c_e02_the_assigned_analyst_can_end_the_research_and_nothing_goes_on(platform):
-    """M05 lets only a supervisor close a decision in research, so its state is shown and nothing is signed."""
+    """The assigned analyst ends both the research and its handed-off decision through the single decline path."""
     client, world = platform
     decision = decision_handoff(client)
     instrument = decision["event"]["instrument"]["instrument_code"]
     path = f"{API}/review-cases/{decision['review_case_id']}"
     v1 = upload(client, path, workspace(client, path), "分析師不採用的研究稿。", instrument=instrument).json()["versions"][0]
     approve_both_reviews(client, path, v1, key_prefix="uc06-c-analyst")
-    ended = step(client, path, "not-adopt", {"reason": "不值得再補"})
+    ended = step(client, path, "not-adopt", {"reason": "不值得再補"}, key="uc06-c-analyst-not-adopt")
     assert ended.status_code == 201, ended.text
-    assert ended.json()["stage"] == "closed" and ended.json()["closure"]["decision_state"] == "awaiting_supervisor"
+    assert ended.json()["stage"] == "closed" and ended.json()["closure"]["decision_state"] == "stopped"
+    assert [row["id"] for row in ended.json()["versions"]] == [v1["id"]]
+
+    closed = client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()
+    assert (closed["state"], closed["next_step"], closed["allowed_actions"]) == ("declined", "closed", [])
+    declines = [row for row in closed["timeline"] if row["action"] == "decline"]
+    assert len(declines) == 1
+    assert (declines[0]["actor_role"], declines[0]["next_role"], declines[0]["reason"]) == ("analyst", None, "不值得再補")
+
+    # Replaying the same command returns the exact same result without bumping versions or duplicating timeline entries.
+    replayed = step(client, path, "not-adopt", {"reason": "不值得再補"}, key="uc06-c-analyst-not-adopt")
+    assert replayed.status_code == 201 and replayed.headers["idempotency-replayed"] == "true"
+    assert replayed.json() == ended.json()
+    after_replay = client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()
+    assert after_replay["version"] == closed["version"]
+    assert sum(1 for row in after_replay["timeline"] if row["action"] == "decline") == 1
+
+    # Once closed, the candidate cannot be scoped, frozen, signed or published, while history and audits remain intact.
     scoped = client.post(f"{path}/research-versions/{v1['id']}/publication-scope", headers={
         **auth("analyst"), "If-Match": ended.headers["etag"], "Idempotency-Key": "uc06-c-analyst-scope"}, json=scope_payload("不應建立"))
     assert scoped.status_code == 409
-    assert client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()["state"] == "handed_off"
-    record = client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor"))
-    declined = client.post(f"{API}/decision-cases/{decision['id']}/actions", json={"action": "decline", "reason": "研究不採用"}, headers={
-        **auth("research-supervisor"), "If-Match": record.headers["etag"], "Idempotency-Key": "uc06-c-analyst-decline"})
-    assert declined.status_code == 200, declined.text
-    assert workspace(client, path).json()["closure"]["decision_state"] == "stopped"
+    ver = client.get(f"{API}/report-versions/{v1['id']}", headers=auth("analyst"))
+    frozen = client.post(f"{API}/report-versions/{v1['id']}/freeze", headers={
+        **auth("analyst"), "If-Match": ver.headers["etag"], "Idempotency-Key": "uc06-c-analyst-freeze"}, json={
+            "report_content_sha256": v1["report_content_sha256"],
+            "bundle_manifest_sha256": v1["bundle_manifest_sha256"],
+            "required_review_ids": [row["id"] for row in v1["reviews"] if row["decision"] == "approve"],
+            "canonicalization": "RFC8785",
+        })
+    assert frozen.status_code in {409, 422}
     assert not world.modules["M08"].repository.snapshot().publications
+    assert any(row["action"] == "decline" for row in world.service("M05", "delivery_decisions").repository.snapshot().audit_events)
+
+
+def test_uc06_c_step5_direct_http_decline_on_handed_off_decision(platform):
+    """Direct POST /decision-cases/{id}/actions decline enforces role, ownership, CAS and idempotency."""
+    from modules.pantheon_intake.domain import canonical_hash, wire_time
+
+    client, world = platform
+    inbox = client.app.state.runtime.decision_inbox
+    seed_case = next(row for row in inbox.repository.read(lambda store: list(store.cases.values())) if row.source.kind == "model")
+
+    def ingest_model_case(minutes_ago: int) -> str:
+        event = {
+            **{name: value for name, value in seed_case.event.items() if name != "payload_sha256"},
+            "event_id": str(uuid4()),
+            "rationale": "UC-06-C 步驟 5 決策停止測試（合成）。",
+            "decided_at": wire_time(utc_now() - timedelta(minutes=minutes_ago)),
+            "executed_at": None,
+        }
+        event["payload_sha256"] = canonical_hash(event)
+        inbox.ingest(world.tenant_id, seed_case.source.integration_actor_id, event, f"uc06c-{event['event_id']}", str(uuid4()))
+        listed = client.get(f"{API}/decision-cases", headers=auth("analyst")).json()["items"]
+        return next(row["id"] for row in listed if row["event_id"] == event["event_id"])
+
+    # 1) Unclaimed decision cannot be declined.
+    unclaimed_id = ingest_model_case(40)
+    unclaimed = client.get(f"{API}/decision-cases/{unclaimed_id}", headers=auth("analyst"))
+    assert "decline" not in unclaimed.json()["allowed_actions"]
+    r_unclaimed = client.post(f"{API}/decision-cases/{unclaimed_id}/actions", json={"action": "decline", "reason": "未接手"},
+                              headers={**auth("analyst"), "If-Match": unclaimed.headers["etag"], "Idempotency-Key": "uc06-d-unclaimed"})
+    assert (r_unclaimed.status_code, r_unclaimed.json()["code"]) == (409, "DECISION_ACTION_UNAVAILABLE")
+
+    # 2) Handed-off but unassigned decision cannot be declined by an analyst.
+    taken_id = ingest_model_case(35)
+    taken = client.get(f"{API}/decision-cases/{taken_id}", headers=auth("analyst"))
+    opened = client.post(f"{API}/decision-cases/{taken_id}/actions", json={"action": "take", "reason": "接手"},
+                         headers={**auth("analyst"), "If-Match": taken.headers["etag"], "Idempotency-Key": "uc06-d-take-unassigned"})
+    handed = client.post(f"{API}/decision-cases/{taken_id}/actions", json={"action": "supplement", "reason": "送研究"},
+                         headers={**auth("analyst"), "If-Match": opened.headers["etag"], "Idempotency-Key": "uc06-d-hand-unassigned"})
+    assert handed.status_code == 200 and handed.json()["assigned_analyst_id"] is None
+    assert "decline" not in handed.json()["allowed_actions"]
+    r_unassigned = client.post(f"{API}/decision-cases/{taken_id}/actions", json={"action": "decline", "reason": "尚未派案"},
+                               headers={**auth("analyst"), "If-Match": handed.headers["etag"], "Idempotency-Key": "uc06-d-unassigned"})
+    assert (r_unassigned.status_code, r_unassigned.json()["code"]) == (409, "DECISION_ACTION_UNAVAILABLE")
+
+    # 3) Supervisor hands off and assigns analyst (owner_actor_id != assigned_analyst_id): assigned analyst can decline,
+    #    non-owner analyst and sales are rejected, stale If-Match returns 412, same key replays identically.
+    sup_id = ingest_model_case(30)
+    sup_case = client.get(f"{API}/decision-cases/{sup_id}", headers=auth("research-supervisor"))
+    sup_open = client.post(f"{API}/decision-cases/{sup_id}/actions", json={"action": "take", "reason": "主管接手"},
+                           headers={**auth("research-supervisor"), "If-Match": sup_case.headers["etag"], "Idempotency-Key": "uc06-d-sup-take"})
+    sup_hand = client.post(f"{API}/decision-cases/{sup_id}/actions", json={"action": "supplement", "reason": "送研究"},
+                           headers={**auth("research-supervisor"), "If-Match": sup_open.headers["etag"], "Idempotency-Key": "uc06-d-sup-hand"})
+    sup_assign = client.post(
+        f"{API}/decision-cases/{sup_id}/actions",
+        json={"action": "assign_research", "reason": "派案分析師", "analyst_id": str(PERSONAS_BY_KEY["analyst"].id)},
+        headers={**auth("research-supervisor"), "If-Match": sup_hand.headers["etag"], "Idempotency-Key": "uc06-d-sup-assign"},
+    )
+    assert sup_assign.status_code == 200, sup_assign.text
+    decision = sup_assign.json()
+    case_path = f"{API}/decision-cases/{decision['id']}"
+    review_path = f"{API}/review-cases/{decision['review_case_id']}"
+    v1 = upload(client, review_path, workspace(client, review_path), "待決策停止的研究稿。",
+                instrument=decision["event"]["instrument"]["instrument_code"]).json()["versions"][0]
+    current = client.get(case_path, headers=auth("analyst"))
+    assert current.json()["state"] == "handed_off"
+    assert current.json()["owner_actor_id"] != current.json()["assigned_analyst_id"]
+    assert current.json()["allowed_actions"] == ["decline"]
+    etag = current.headers["etag"]
+
+    r_other = client.post(f"{case_path}/actions", json={"action": "decline", "reason": "越權"},
+                          headers={**auth("analyst-2"), "If-Match": etag, "Idempotency-Key": "uc06-d-other-01"})
+    assert (r_other.status_code, r_other.json()["code"]) == (403, "DECISION_CASE_OWNER_REQUIRED")
+    r_sales = client.post(f"{case_path}/actions", json={"action": "decline", "reason": "業務越權"},
+                          headers={**auth("sales"), "If-Match": etag, "Idempotency-Key": "uc06-d-sales-01"})
+    assert (r_sales.status_code, r_sales.json()["code"]) == (403, "DECISION_ACCESS_DENIED")
+    stale_etag = f'"{max(1, current.json()["version"] - 1)}"'
+    assert stale_etag != etag
+    r_stale = client.post(f"{case_path}/actions", json={"action": "decline", "reason": "舊版本"},
+                          headers={**auth("analyst"), "If-Match": stale_etag, "Idempotency-Key": "uc06-d-stale-01"})
+    assert (r_stale.status_code, r_stale.json()["code"]) == (412, "DECISION_VERSION_STALE")
+
+    closed = client.post(f"{case_path}/actions", json={"action": "decline", "reason": "研究不採用，直接結案"},
+                         headers={**auth("analyst"), "If-Match": etag, "Idempotency-Key": "uc06-d-ok-01"})
+    assert closed.status_code == 200, closed.text
+    detail = closed.json()
+    assert (detail["state"], detail["next_step"], detail["allowed_actions"]) == ("declined", "closed", [])
+
+    replay = client.post(f"{case_path}/actions", json={"action": "decline", "reason": "研究不採用，直接結案"},
+                         headers={**auth("analyst"), "If-Match": etag, "Idempotency-Key": "uc06-d-ok-01"})
+    assert replay.status_code == 200 and replay.headers["idempotency-replayed"] == "true"
+    assert replay.json() == detail
+
+    # Research candidate stays readable as history with its original draft, but cannot proceed to scope/sign/publish.
+    ws_after = workspace(client, review_path).json()
+    assert ws_after["stage"] == "closed" and ws_after["closure"]["decision_state"] == "stopped"
+    assert [row["id"] for row in ws_after["versions"]] == [v1["id"]]
+    assert not world.modules["M08"].repository.snapshot().publications
+
+
+def test_uc06_recovered_signing_package_exposes_review_ids_for_freeze(platform):
+    """UC-06.recovered: signing-package exposes review ids so ReportVersionsScreen.freeze never sends []."""
+    client, _world = platform
+    decision = decision_handoff(client)
+    instrument = decision["event"]["instrument"]["instrument_code"]
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+    v1 = upload(client, path, workspace(client, path), "待雙覆核的初版草稿。", instrument=instrument).json()["versions"][0]
+    approve_both_reviews(client, path, v1, key_prefix="uc06-rec-v1")
+    scoped = client.post(
+        f"{path}/research-versions/{v1['id']}/publication-scope",
+        headers={**auth("analyst"), "If-Match": workspace(client, path).headers["etag"], "Idempotency-Key": "uc06-rec-scope"},
+        json=scope_payload("UC-06.recovered 正式簽章包"),
+    )
+    assert scoped.status_code == 201, scoped.text
+    v2 = next(row for row in scoped.json()["versions"] if row["version_number"] == 2)
+    approve_both_reviews(client, path, v2, key_prefix="uc06-rec-v2")
+
+    ver = client.get(f"{API}/report-versions/{v2['id']}", headers=auth("analyst"))
+    assert ver.status_code == 200 and ver.json()["required_review_ids"] == []
+    pkg = client.get(f"{API}/report-versions/{v2['id']}/signing-package", headers=auth("analyst"))
+    assert pkg.status_code == 200, pkg.text
+    latest = {row["review_type"]: row for row in pkg.json()["reviews"]}
+    review_ids = [row["id"] for row in latest.values() if row["decision"] == "approve"]
+    assert len(review_ids) == 2
+
+    frozen = client.post(
+        f"{API}/report-versions/{v2['id']}/freeze",
+        headers={**auth("analyst"), "If-Match": ver.headers["etag"], "Idempotency-Key": "uc06-rec-freeze"},
+        json={
+            "report_content_sha256": ver.json()["report_content_sha256"],
+            "bundle_manifest_sha256": ver.json()["bundle_manifest_sha256"],
+            "required_review_ids": review_ids,
+            "canonicalization": "RFC8785",
+        },
+    )
+    assert frozen.status_code == 200, frozen.text
+    assert frozen.json()["state"] == "ready_to_sign"
+    assert set(frozen.json()["required_review_ids"]) == set(review_ids)
 
 
 def test_uc06_c_e01_gap_g6_unrelated_upload_keeps_unresolved_issue_open(platform):
@@ -696,9 +854,19 @@ def test_expired_decision_source_closes_reads_even_after_analyst_not_adopt(platf
         instrument=decision["event"]["instrument"]["instrument_code"],
     ).json()["versions"][0]
     art = f"{path}/research-artifacts/{v1['artifact']['id']}"
-    ended = step(client, path, "not-adopt", {"reason": "先標記不採用"})
+    # Reassign the M06 case without changing M05's assigned_analyst_id so M06 ends rejected
+    # while M05 stays handed_off, letting apply_source_notices transition M05 to source_expired.
+    case_version = workspace(client, path).json()["case_version"]
+    reassigned = client.post(
+        f"{path}/assignment",
+        json={"assignee_id": str(PERSONAS_BY_KEY["analyst-2"].id), "reason_code": "qualification_reassignment"},
+        headers={**auth("research-supervisor"), "If-Match": f'"{case_version}"', "Idempotency-Key": "uc06-exp-reassign"},
+    )
+    assert reassigned.status_code == 200, reassigned.text
+    ended = step(client, path, "not-adopt", {"reason": "先標記不採用"}, actor="analyst-2")
     assert ended.status_code == 201, ended.text
-    assert workspace(client, path).status_code == 200
+    assert ended.json()["closure"]["decision_state"] == "awaiting_supervisor"
+    assert workspace(client, path, actor="analyst-2").status_code == 200
     key = EventKey(
         world.tenant_id, **decision["event"]["portfolio"],
         event_id=decision["event"]["event_id"], event_version=decision["event"]["event_version"],
@@ -707,9 +875,9 @@ def test_expired_decision_source_closes_reads_even_after_analyst_not_adopt(platf
     authority.conditions[key] = SourceCondition(key, "expired", 3, utc_now() - timedelta(minutes=1))
     world.tick()
     assert client.get(f"{API}/decision-cases/{decision['id']}", headers=auth("research-supervisor")).json()["state"] == "source_expired"
-    assert workspace(client, path).status_code == 404
+    assert workspace(client, path, actor="analyst-2").status_code == 404
     assert workspace(client, path, actor="research-supervisor").status_code == 404
-    assert client.get(art, headers=auth("analyst")).status_code == 404
+    assert client.get(art, headers=auth("analyst-2")).status_code == 404
 
 
 def test_declined_decision_remains_readable_as_closed_research_history(platform):

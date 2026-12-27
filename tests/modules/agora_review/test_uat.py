@@ -37,6 +37,30 @@ def test_uat_m06_001_valid_candidate_enters_analyst_queue_and_case_can_be_claime
     assert m06["service"].get_review_case(analyst, case_id).data["candidate_id"] == CANDIDATE_A
 
 
+def test_list_review_cases_filters_assigned_to_me_and_hides_colleague_cases(m06, analyst, analyst_2, analyst_reviewer, supervisor):
+    from modules.agora_review.http import M06Controller
+
+    case_mine = seed_case(m06)
+    assign(m06, supervisor, case_mine, assignee_id=ANALYST, key="assign-mine-001")
+    case_other = seed_case(m06, candidate_id="30000000-0000-0000-0000-000000000002", review_case_id="40000000-0000-0000-0000-000000000002")
+    assign(m06, supervisor, case_other, assignee_id=ANALYST_2, key="assign-other-001")
+    case_open = seed_case(m06, candidate_id="30000000-0000-0000-0000-000000000003", review_case_id="40000000-0000-0000-0000-000000000003")
+
+    mine_only = m06["service"].list_review_cases(analyst, assigned_to_me=True).data["items"]
+    assert [row["id"] for row in mine_only] == [case_mine]
+    unfiltered_analyst = m06["service"].list_review_cases(analyst).data["items"]
+    assert {row["id"] for row in unfiltered_analyst} == {case_mine, case_open}
+    reviewer_all = m06["service"].list_review_cases(analyst_reviewer).data["items"]
+    assert {row["id"] for row in reviewer_all} == {case_mine, case_other, case_open}
+
+    controller = M06Controller(m06["service"])
+    filtered = controller.handle("list_review_cases", analyst, query={"assigned_to_me": "true"})
+    assert filtered.status == 200
+    assert [row["id"] for row in filtered.body["items"]] == [case_mine]
+    invalid = controller.handle("list_review_cases", analyst, query={"assigned_to_me": "maybe"})
+    assert invalid.status == 422
+
+
 def test_uat_m06_002_revision_request_binds_the_exact_candidate_version(m06, analyst, supervisor):
     case_id = seed_case(m06)
     assign(m06, supervisor, case_id)
