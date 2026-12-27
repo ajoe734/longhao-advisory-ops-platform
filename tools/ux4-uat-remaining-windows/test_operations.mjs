@@ -81,6 +81,12 @@ test("EXECUTION_ORDER preserves all 89 IDs and critical mutation ordering invari
   assert.ok(pos("UC-20.return") < pos("UC-20.recovered"));
   assert.ok(pos("UC-20.recovered") < pos("flow-control"));
   assert.ok(pos("F20") < pos("UC-21.recovered"));
+  assert.ok(pos("UC-21.recovered") < pos("X5"));
+  assert.ok(pos("UC-21.recovered") < pos("F05"));
+  assert.ok(pos("UC-21.recovered") < pos("F10"));
+  assert.ok(pos("UC-21.recovered") < pos("F14"));
+  assert.ok(pos("UC-21.recovered") < pos("forms"));
+  assert.ok(pos("UC-21.recovered") < pos("handoff"));
   assert.ok(pos("UC-21.recovered") < pos("UC-15.return"));
   assert.ok(pos("UC-21.recovered") < pos("UC-16.normal"));
   assert.ok(pos("UC-16.return") < pos("UC-21.return"));

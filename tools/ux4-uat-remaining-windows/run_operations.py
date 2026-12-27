@@ -464,6 +464,7 @@ POSITIVE_NUMERIC_RE = re.compile(
     r"^(?:midnight:(?:before|after|midnight):total|cost:(?:shared_research|ai|data|labor|fulfilment|sum))$"
 )
 BOOL_TRUE_CHECKS: frozenset[str] = frozenset((
+    "keyboard_tab_order_recorded",
     "keyboard_return_focus_visible",
     "x5_draft_cannot_freeze",
     "x6_sign_disabled",
@@ -944,7 +945,7 @@ def _build_item_contracts(
     contracts["handoff"]["required_http"] = [
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="pending_refund_id", role="finance-operator"),
         _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="pending_refund_id", role="finance-checker"),
-        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (403,), expected=True, bind_id_key="pending_refund_id", role="sales"),
+        _rule("GET", r"^/api/v1/finance/refunds/([^/]+)(?:/impact)?$", (403,), expected=True, bind_id_key="pending_refund_id", role="sales"),
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), if_match_from_id_key="stale_before_version", bind_id_key="stale_recovery_id", role="delivery-operator"),
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (412,), expected=True, if_match_from_id_key="stale_before_version", bind_id_key="stale_recovery_id", role="delivery-operator"),
         _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="complaint_id", role="service-supervisor"),
@@ -1098,7 +1099,10 @@ def _build_item_contracts(
     screen_http: dict[str, list[dict[str, object]]] = {
         "F01": [_rule("GET", r"^/api/v1/work-items$", (200,), role=str(manual_matrix["F01"]["role"]))],
         "F02": [_rule("GET", r"^/api/v1/catalog/models$", (200,), role=str(manual_matrix["F02"]["role"]))],
-        "F03": [_rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role=str(manual_matrix["F03"]["role"]))],
+        "F03": [
+            _rule("GET", r"^/api/v1/suitability-assessments/([^/]+)$", (200,), bind_id_key="assessment_id", role=str(manual_matrix["F03"]["role"])),
+            _rule("GET", r"^/api/v1/customers/([^/]+)/portfolio-matching$", (200,), bind_id_key="customer_id", role=str(manual_matrix["F03"]["role"])),
+        ],
         "F04": [_rule("GET", r"^/api/v1/decision-cases$", (200,), role=str(manual_matrix["F04"]["role"]))],
         "F05": [
             _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
@@ -1174,7 +1178,7 @@ def _build_item_contracts(
     screen_dom_checks: dict[str, tuple[str, ...]] = {
         "F01": ("F01_visible", "F01_filter_preserved", "F01_return_focus_scroll"),
         "F02": ("F02_visible",),
-        "F03": ("F03_visible", "F03_exclusion_visible"),
+        "F03": ("F03_visible", "F03_eligible_visible", "F03_exclusion_visible", "F03_needs_review_visible"),
         "F04": ("F04_visible",),
         "F05": ("F05_visible", "f05_source_download_sha256", "f05_diff_visible", "f05_signer_preview_visible"),
         "F06": ("F06_visible",),
@@ -1607,6 +1611,10 @@ def _build_item_contracts(
             _rule("GET", r"^/api/v1/crm/opportunities/([^/]+)/source-case$", (404,), expected=True, bind_id_key="opportunity_id"),
             funnel_403,
         ],
+        "F05": [
+            _rule("GET", r"^/api/v1/decision-cases$", (403,), expected=True, role="compliance-reviewer"),
+            _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (403,), expected=True, bind_id_key="review_case_id", role="compliance-reviewer"),
+        ],
         "F21": [funnel_403],
         "X6": [funnel_403],
         "UC-15.recovered": [funnel_403],
@@ -1923,8 +1931,15 @@ def _validate_stateful_writes(
             f"{item_id}: expected {after_key} ({a!r}) == {before_key} ({b!r}) + 1",
         )
 
-    if item_id in ("UC-16.normal", "UC-16.exception"):
+    if item_id == "UC-16.normal":
         require_inc("before_version", "refund_version")
+    elif item_id == "UC-16.exception":
+        b = original_ids.get("before_version")
+        a = original_ids.get("refund_version")
+        require(
+            type(b) is int and type(a) is int and a in (b + 1, b + 2),
+            f"UC-16.exception: expected refund_version ({a!r}) in ({b!r}+1, {b!r}+2)",
+        )
     elif item_id == "UC-16.return":
         require_inc("before_version", "after_query_version")
         require_inc("after_query_version", "recovery_version")

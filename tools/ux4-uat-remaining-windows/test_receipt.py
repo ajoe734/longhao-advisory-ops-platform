@@ -42,6 +42,7 @@ def _png_for(tag: str) -> bytes:
 def _sample_path_for_regex(pattern: str) -> str:
     s = pattern.lstrip("^").rstrip("$")
     s = s.replace(r"(?:/.*)?", "")
+    s = re.sub(r"\(\?:/[^)]*\)\?", "", s)
     s = re.sub(r"\(\?:([^|)]+)\|[^)]*\)", r"\1", s)
     s = s.replace(".*", "replay")
     s = s.replace(r"[^/]+", "00000000-0000-4000-8000-000000000001")
@@ -1483,6 +1484,18 @@ class RemainingReceiptTests(unittest.TestCase):
         )
 
         # Generalizations
+        # UC-16.exception allows two-phase CAS increment (+1 or +2), rejects 0 or +3
+        images_16e: dict[str, str] = {}
+        it_16e = _make_item("UC-16.exception", images_16e, None)
+        it_16e["original_ids"].update(before_version=2, refund_version=4)  # type: ignore[union-attr]
+        next(r for r in it_16e["http_responses"] if r["method"] == "POST")["if_match"] = '"2"'  # type: ignore[union-attr]
+        ro._validate_item(it_16e, set(ro.SCOPES["remaining-all"]), images_16e, None, {})
+        for bad_ver in (2, 5):
+            bad_16e = deepcopy(it_16e)
+            bad_16e["original_ids"]["refund_version"] = bad_ver  # type: ignore[index]
+            with self.assertRaises(ValueError, msg=f"UC-16.exception refund_version={bad_ver} must fail"):
+                ro._validate_item(bad_16e, set(ro.SCOPES["remaining-all"]), images_16e, None, {})
+
         check_rejected("UC-20.exception", lambda it: swap_finding(it, "/remediation"), "UC-20.exception wrong finding")
         check_rejected(
             "UC-20.exception",

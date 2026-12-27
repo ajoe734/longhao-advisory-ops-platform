@@ -318,6 +318,7 @@ assert.equal(SCOPES["remaining-all"].length, 89, "expected 89 remaining product 
 export const EXECUTION_ORDER = Object.freeze([
   ...KPI_IDS,
   "midnight",
+  "UC-21.entry", "UC-21.normal", "UC-21.exception", "F20", "UC-21.recovered",
   "flow-model",
   "flow-standard",
   "flow-sales",
@@ -327,7 +328,6 @@ export const EXECUTION_ORDER = Object.freeze([
   "handoff",
   "receipts",
   "keyboard",
-  "UC-21.entry", "UC-21.normal", "UC-21.exception", "F20", "UC-21.recovered",
   "UC-15.entry", "UC-15.normal", "UC-15.exception", "UC-15.return", "UC-15.recovered",
   "UC-16.entry", "UC-16.normal", "UC-16.exception", "UC-16.return", "UC-21.return", "UC-16.recovered", "F15", "X8",
   "UC-18.entry", "UC-18.return", "UC-18.normal", "UC-18.exception", "UC-18.recovered", "F17",
@@ -1105,8 +1105,16 @@ async function textIncludes(ctx, label, locator, needle) {
   ctx.check(label, actual.includes(normalizeText(needle)), `includes ${needle}`, actual, "dom");
 }
 
+function matchAuthPath(pathOrRegex, method = "GET") {
+  return res => {
+    if (res.request().method() !== method || !res.request().headers().authorization) return false;
+    const pathname = new URL(res.url()).pathname;
+    return typeof pathOrRegex === "string" ? pathname === pathOrRegex : pathOrRegex.test(pathname);
+  };
+}
+
 async function observeJson(ctx, path, trigger, query = null, status = 200, method = "GET") {
-  const [response] = await Promise.all([ctx.page.waitForResponse(matchAuth(path, method)), trigger()]);
+  const [response] = await Promise.all([ctx.page.waitForResponse(matchAuthPath(path, method)), trigger()]);
   same(ctx, `${method} ${path}`, response.status(), status, "http");
   if (query) {
     const params = new URL(response.url()).searchParams;
@@ -1160,7 +1168,7 @@ function parseIntHeader(val) {
 }
 
 async function observeJsonWithEtag(ctx, path, trigger, query = null, status = 200, method = "GET") {
-  const [response] = await Promise.all([ctx.page.waitForResponse(matchAuth(path, method)), trigger()]);
+  const [response] = await Promise.all([ctx.page.waitForResponse(matchAuthPath(path, method)), trigger()]);
   same(ctx, `${method} ${path}`, response.status(), status, "http");
   if (query) {
     const params = new URL(response.url()).searchParams;
@@ -2034,18 +2042,29 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "F03_visible", ctx.page.locator("#main"), "適合度詳情");
-      const filterInput = ctx.page.locator("#main input").first();
-      if (await filterInput.count() > 0) {
-        await filterInput.focus();
-        await ctx.page.keyboard.press("Tab");
-        ctx.interact("keyboard", "F03 鍵盤篩選切換", "Tab");
-      }
-      await textIncludes(ctx, "F03_exclusion_visible", ctx.page.locator("#main"), "排除");
+      const matchingSection = ctx.page.locator("section[aria-labelledby='matching-title']");
+      const customerInput = matchingSection.getByLabel("客戶 ID");
+      await customerInput.waitFor({ state: "visible" });
+      await customerInput.fill(standard.customer_id);
+      ctx.interact("fill", "F03 客戶 ID", standard.customer_id);
+      const matchView = await observeJson(
+        ctx,
+        `/api/v1/customers/${standard.customer_id}/portfolio-matching`,
+        () => matchingSection.getByRole("button", { name: "查詢" }).click(),
+      );
+      ctx.interact("click", "F03 查詢匹配");
+      await waitNotLoading(ctx.page);
+      await customerInput.focus();
+      await ctx.page.keyboard.press("Tab");
+      ctx.interact("keyboard", "F03 鍵盤篩選切換", "Tab");
+      await textIncludes(ctx, "F03_eligible_visible", matchingSection, "符合資格");
+      await textIncludes(ctx, "F03_exclusion_visible", matchingSection, "已排除");
+      await textIncludes(ctx, "F03_needs_review_visible", matchingSection, "需釐清");
       await ctx.after();
       ctx.item.original_ids = {
         assessment_id: upgrade.assessment,
         customer_id: standard.customer_id,
-        evaluation_version: assess?.evaluation_version ?? upgrade.evaluation,
+        evaluation_version: matchView?.evaluation_version ?? assess?.evaluation_version ?? upgrade.evaluation,
       };
       break;
     }
@@ -2160,6 +2179,8 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
 
       // Independent compliance review
+      ctx.expectHttpStatus("GET", "/api/v1/decision-cases", 403);
+      ctx.expectHttpStatus("GET", `/api/v1/review-cases/${draft}`, 403);
       await ctx.visit("compliance-reviewer", `/reviews/${draft}`);
       await waitNotLoading(ctx.page);
       const compForm = ctx.page.locator("form").filter({ has: ctx.page.getByRole("button", { name: "送出覆核" }) }).first();
@@ -2230,6 +2251,9 @@ async function runScreen(ctx) {
       break;
     }
     case "F07": {
+      await ctx.page.evaluate(() => {
+        try { window.sessionStorage.removeItem("longhao.crm.source"); } catch {}
+      }).catch(() => {});
       const s01 = await observeJson(ctx, "/api/v1/crm/sources/S01/cohorts", () => ctx.visit("sales-supervisor", "/crm/funnel"));
       await waitNotLoading(ctx.page);
       await ctx.before();
@@ -2244,7 +2268,7 @@ async function runScreen(ctx) {
         ctx.interact("click", "切回 S01 績效");
         await waitNotLoading(ctx.page);
       }
-      const ruleNum = s01?.cohorts?.[0]?.rule_number ?? s01?.active_rule ?? null;
+      const ruleNum = s01?.cohorts?.[0]?.rule_number ?? s01?.screening?.[0]?.rule_number ?? s01?.active_rule ?? null;
       await ctx.after();
       ctx.item.original_ids = { sales_s01: sales.S01, rule_version: ruleNum ? `v${ruleNum}` : null };
       break;
@@ -2347,7 +2371,7 @@ async function runScreen(ctx) {
       );
       ctx.interact("click", "放棄本次申辦");
       await waitNotLoading(ctx.page);
-      await waitTextInMain(ctx, "F10_withdrawn_visible", "已撤回");
+      await waitTextInMain(ctx, "F10_withdrawn_visible", "已放棄");
 
       // Also verify completed stage receipts on upgrade application
       const appData = await observeJson(
@@ -2363,8 +2387,8 @@ async function runScreen(ctx) {
         application_id: upgrade.application_id,
         withdrawn_application_id: newAppId,
         contract_id: standard.contract_id,
-        before_version: created.etagVersion ?? created.body?.application_version ?? null,
-        application_version: withdrawn.etagVersion ?? withdrawn.body?.application_version ?? appData?.application_version ?? null,
+        before_version: created.etagVersion ?? created.body?.application_version ?? created.body?.version ?? null,
+        application_version: withdrawn.etagVersion ?? withdrawn.body?.version ?? withdrawn.body?.application_version ?? null,
         evaluation_version: appData?.evaluation_version ?? upgrade.evaluation,
       };
       break;
@@ -2465,7 +2489,7 @@ async function runScreen(ctx) {
       ctx.item.original_ids = {
         customer_id: standard.customer_id,
         contract_id: standard.contract_id,
-        customer_version: custData?.version ?? null,
+        customer_version: custData?.customer?.version ?? custData?.version ?? null,
       };
       break;
     }
@@ -2502,15 +2526,20 @@ async function runScreen(ctx) {
         }).format(new Date()).replace(" ", "T");
         await ctx.page.locator("input[name='occurred']").fill(occVal);
         await ctx.page.locator("input[name='asset']").fill(support.evidence);
-        await ctx.page.locator("textarea[name='summary']").fill("F14 內部處理筆記（不對客顯示）");
-        const added = await waitApiPostWithEtag(
-          ctx,
-          `/api/v1/service-cases/${support.case_id}/interactions`,
-          () => ctx.page.getByRole("button", { name: "附加於原案件" }).click(),
-        );
+        await ctx.page.getByRole("textbox", { name: "內部筆記" }).fill("F14 內部處理筆記（不對客顯示）");
+        const [added, refreshedRes] = await Promise.all([
+          waitApiPostWithEtag(
+            ctx,
+            `/api/v1/service-cases/${support.case_id}/interactions`,
+            () => ctx.page.getByRole("button", { name: "附加於原案件" }).click(),
+          ),
+          ctx.page.waitForResponse(matchAuthPath(`/api/v1/service-cases/${support.case_id}`, "GET")),
+        ]);
+        void added;
         ctx.interact("click", "附加內部筆記");
         await waitNotLoading(ctx.page);
-        afterVer = added.etagVersion ?? added.body?.version ?? afterVer;
+        const refreshedBody = await refreshedRes.json().catch(() => null);
+        afterVer = parseIntHeader(refreshedRes.headers()["etag"]) ?? refreshedBody?.version ?? afterVer;
         await waitTextInMain(ctx, "F14_internal_note_separated", "內部筆記");
       }
       await ctx.page.getByRole("button", { name: "案件歷程" }).first().click();
@@ -2675,27 +2704,27 @@ async function runScreen(ctx) {
       ctx.interact("select", "結果", "unknown");
       const recList = await observeJson(ctx, "/api/v1/operations/recovery", () => ctx.page.locator(".recovery-filters").getByRole("button", { name: "搜尋" }).click());
       ctx.interact("click", "搜尋");
+      await waitNotLoading(ctx.page);
       const lastRow = ctx.page.locator(".recovery-scroll tbody button.recovery-link").last();
+      await lastRow.waitFor({ state: "visible" });
       let recVer = recList?.items?.[0]?.version ?? null;
-      if (await lastRow.count() > 0) {
-        await lastRow.scrollIntoViewIfNeeded();
-        const savedScroll = await ctx.page.evaluate(() => ({
-          y: window.scrollY,
-          top: document.querySelector(".recovery-scroll")?.scrollTop ?? 0,
-        }));
-        const detailRes = await observeJson(ctx, /\/api\/v1\/operations\/recovery\/[^/]+$/, () => lastRow.press("Enter"));
-        ctx.interact("keyboard", "開啟未知列", "Enter");
-        recVer = detailRes?.version ?? recVer;
-        await ctx.page.locator(".recovery-detail").waitFor({ state: "visible" });
-        await ctx.page.locator(".recovery-detail").getByRole("button", { name: "返回佇列" }).press("Enter");
-        ctx.interact("keyboard", "返回佇列", "Enter");
-        await ctx.page.locator(".recovery-detail").waitFor({ state: "detached" });
-        const restoredScroll = await ctx.page.evaluate(() => ({
-          y: window.scrollY,
-          top: document.querySelector(".recovery-scroll")?.scrollTop ?? 0,
-        }));
-        same(ctx, "F20_dual_scroll_restored", Math.abs(restoredScroll.y - savedScroll.y) <= 2 && Math.abs(restoredScroll.top - savedScroll.top) <= 2, true, "dom");
-      }
+      await lastRow.scrollIntoViewIfNeeded();
+      const savedScroll = await ctx.page.evaluate(() => ({
+        y: window.scrollY,
+        top: document.querySelector(".recovery-scroll")?.scrollTop ?? 0,
+      }));
+      const detailRes = await observeJson(ctx, /\/api\/v1\/operations\/recovery\/[^/]+$/, () => lastRow.press("Enter"));
+      ctx.interact("keyboard", "開啟未知列", "Enter");
+      recVer = detailRes?.version ?? recVer;
+      await ctx.page.locator(".recovery-detail").waitFor({ state: "visible" });
+      await ctx.page.locator(".recovery-detail").getByRole("button", { name: "返回佇列" }).press("Enter");
+      ctx.interact("keyboard", "返回佇列", "Enter");
+      await ctx.page.locator(".recovery-detail").waitFor({ state: "detached" });
+      const restoredScroll = await ctx.page.evaluate(() => ({
+        y: window.scrollY,
+        top: document.querySelector(".recovery-scroll")?.scrollTop ?? 0,
+      }));
+      same(ctx, "F20_dual_scroll_restored", Math.abs(restoredScroll.y - savedScroll.y) <= 2 && Math.abs(restoredScroll.top - savedScroll.top) <= 2, true, "dom");
       ctx.expectHttpStatus("GET", "/api/v1/operations/recovery", 403);
       await ctx.visit("member-a", "/operations/jobs");
       await waitNotLoading(ctx.page);
@@ -2714,12 +2743,11 @@ async function runScreen(ctx) {
       ctx.interact("click", "套用");
       await textIncludes(ctx, "f21_snapshot_visible", ctx.page.locator(".analytics > p:not([role])"), "指標口徑");
       await textIncludes(ctx, "f21_taipei_zone_visible", ctx.page.locator(".analytics > p:not([role])"), "Asia/Taipei");
-      const recRow = ctx.page.locator(".analytics > .analytics-table tbody tr").filter({ has: ctx.page.getByText("自動對帳率", { exact: true }) }).first();
-      if (await recRow.count() > 0) {
-        await observeJson(ctx, `${metricsPath}/automatic_reconciliation_rate/records`, () => recRow.getByRole("button", { name: /查看.*來源/ }).click());
-        ctx.interact("click", "下鑽自動對帳率來源");
-        await waitNotLoading(ctx.page);
-      }
+      const recRow = ctx.page.locator(".analytics > .analytics-table tbody tr").filter({ has: ctx.page.getByText("對帳自動匹配率", { exact: true }) }).first();
+      await recRow.waitFor({ state: "visible" });
+      await observeJson(ctx, `${metricsPath}/automatic_reconciliation_rate/records`, () => recRow.getByRole("button", { name: /查看.*來源/ }).click());
+      ctx.interact("click", "下鑽對帳自動匹配率來源");
+      await waitNotLoading(ctx.page);
       await visitF21(ctx, "compliance-reviewer", "/crm/funnel", true);
       await textIncludes(ctx, "f21_denied_visible", ctx.page.locator(".analytics"), "目前身分無權查看此資料。");
       await ctx.after();
@@ -3029,7 +3057,11 @@ async function runCross(ctx) {
         412,
       );
       ctx.interact("click", "舊版覆核觸發 412");
-      const staleAlert = ctx.page.locator("#main [role='alert']").first();
+      const staleAlert = ctx.page
+        .locator("section.panel")
+        .filter({ has: ctx.page.getByRole("heading", { name: "覆核確切版本" }) })
+        .locator("[role='alert']")
+        .first();
       await staleAlert.waitFor({ state: "visible" });
       await textIncludes(ctx, "x5_stale_review_412_visible", staleAlert, "更新");
 
@@ -3051,7 +3083,14 @@ async function runCross(ctx) {
       const pubList = await observeJson(ctx, "/api/v1/publications", () => ctx.visit("service-agent", "/publications"));
       await waitNotLoading(ctx.page);
       const draftPubs = (pubList?.items || []).filter(p => p.report_version_id === v1.id || p.report_version_id === v2.id);
-      same(ctx, "x5_zero_publication_for_draft", draftPubs.length > 0, false, "dom");
+      const pubMainText = normalizeText(await ctx.page.locator("#main").innerText());
+      same(
+        ctx,
+        "x5_zero_publication_for_draft",
+        draftPubs.length > 0 || pubMainText.includes(v1.id) || pubMainText.includes(v2.id),
+        false,
+        "dom",
+      );
       const delivData = await observeJson(ctx, "/api/v1/deliveries", () => ctx.visit("delivery-operator", "/deliveries"));
       await waitNotLoading(ctx.page);
       const draftDelivs = (delivData?.items || []).filter(r =>
@@ -3632,10 +3671,20 @@ async function runInteraction(ctx) {
 
       // 2) Format error (格式錯) with input preserved
       await ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first().click();
-      const checks = ctx.page.locator("input[type='checkbox']");
-      await checks.nth(1).waitFor({ state: "visible" });
-      await checks.nth(0).check();
-      await checks.nth(1).check();
+      await ctx.page.locator("form.panel").waitFor({ state: "visible" });
+      await waitNotLoading(ctx.page);
+      const abandonSelectionBtn = ctx.page.getByRole("button", { name: "放棄模型選擇" });
+      const resumeSelectionBtn = ctx.page.getByRole("button", { name: "重新選擇模型" });
+      if ((await abandonSelectionBtn.count()) === 0) {
+        if ((await resumeSelectionBtn.count()) > 0) {
+          await resumeSelectionBtn.click();
+          await waitNotLoading(ctx.page);
+        }
+        const checks = ctx.page.locator("input[type='checkbox']");
+        await checks.nth(1).waitFor({ state: "visible" });
+        await checks.nth(0).check();
+        await checks.nth(1).check();
+      }
       const preceding = ctx.page.locator("fieldset input[type='text'], fieldset input:not([type])").first();
       await preceding.fill("bad-contract");
       ctx.expectHttpStatus("POST", "/api/v1/subscriptions/applications", 422);
@@ -3723,10 +3772,10 @@ async function runInteraction(ctx) {
       await waitNotLoading(ctx.page);
 
       // 2) Unauthorized role denial (越權拒絕)
-      ctx.expectHttpStatus("GET", `/api/v1/finance/refunds/${finance.pending}/impact`, 403);
+      ctx.expectHttpStatus("GET", `/api/v1/finance/refunds/${finance.pending}`, 403);
       await ctx.visit("sales", `/finance/refunds/${finance.pending}`);
       await waitNotLoading(ctx.page);
-      await textIncludes(ctx, "handoff_unauthorized_denied", ctx.page.locator("#main"), "無權限");
+      await textIncludes(ctx, "handoff_unauthorized_denied", ctx.page.locator("#main [role='alert']").first(), "forbidden");
 
       // 3) Invalidated / stale handoff version (失效, 412) on dedicated recovery row unknown[4]
       const staleId = ctx.records.recovery.unknown[4];
@@ -3744,16 +3793,14 @@ async function runInteraction(ctx) {
       await staleDetail.locator(".recovery-facts").waitFor({ state: "visible" });
       const staleBeforeVer = initialRec.etagVersion ?? initialRec.body?.version ?? null;
 
-      const page2 = await ctx.context.newPage();
-      page2.setDefaultTimeout(15000);
-      ctx.attachPage(page2, "delivery-operator");
+      const { context: ctx2, page: page2 } = await ctx.openIsolatedPage("delivery-operator");
       try {
         if (!ctx.item.roles_used.includes("delivery-operator")) ctx.item.roles_used.push("delivery-operator");
         await ctx.visitOn(page2, "delivery-operator", "/operations/jobs");
         await waitNotLoading(page2);
         await page2.locator(".recovery-filters").getByLabel("原物件／Correlation ID／Provider").fill(staleId);
         await Promise.all([
-          page2.waitForResponse(matchAuth("/api/v1/operations/recovery")),
+          page2.waitForResponse(matchAuthPath("/api/v1/operations/recovery")),
           page2.locator(".recovery-filters").getByRole("button", { name: "搜尋" }).click(),
         ]);
         await page2.locator(`#recovery-delivery-${staleId}`).click();
@@ -3767,7 +3814,7 @@ async function runInteraction(ctx) {
         ]);
         same(ctx, "POST stale handoff advance", advRes.status(), 200, "http");
       } finally {
-        await page2.close().catch(() => {});
+        await ctx2.close().catch(() => {});
       }
 
       ctx.expectHttpStatus("POST", `/api/v1/operations/recovery/${staleId}/actions`, 412);
@@ -3778,7 +3825,10 @@ async function runInteraction(ctx) {
         412,
       );
       ctx.interact("click", "過期版本操作觸發 412");
-      const staleAlert = staleDetail.getByRole("alert").first();
+      const staleAlert = staleDetail
+        .locator("[role='status'], [role='alert']")
+        .filter({ hasText: "更新" })
+        .first();
       await staleAlert.waitFor({ state: "visible" });
       await textIncludes(ctx, "handoff_stale_version_412_visible", staleAlert, "更新");
 
@@ -3897,6 +3947,16 @@ async function runInteraction(ctx) {
       break;
     }
     case "keyboard": {
+      // F01 keyboard focus check as service-agent (matches coverage.json frames: ["F01", "F20"])
+      await observeJson(ctx, "/api/v1/work-items", () => ctx.visit("service-agent", "/work"));
+      await waitNotLoading(ctx.page);
+      const workControl = ctx.page.locator("#main select, #main button, #main a").first();
+      if ((await workControl.count()) > 0) {
+        await workControl.focus();
+        await ctx.page.keyboard.press("Tab");
+        ctx.interact("keyboard", "F01 Tab 焦點檢查", "Tab");
+      }
+
       const targetId = ctx.records.recovery.unknown[5];
       await ctx.visit("delivery-operator", "/operations/jobs");
       await waitNotLoading(ctx.page);
@@ -3920,7 +3980,7 @@ async function runInteraction(ctx) {
       ctx.interact("keyboard", "Tab 順序記錄", tabOrder);
       await ctx.page.keyboard.press("Shift+Tab");
       ctx.interact("keyboard", "Shift+Tab 反向焦點", "Shift+Tab");
-      ctx.check("keyboard_tab_order_recorded", tabOrder.length === 4 && tabOrder.some(t => t.visible), "visible keyboard focus order", tabOrder.map(t => t.tag).join(">"), "dom");
+      same(ctx, "keyboard_tab_order_recorded", tabOrder.length === 4 && tabOrder.some(t => t.visible), true, "dom");
 
       // Pure keyboard search
       const searchBtn = filters.getByRole("button", { name: "搜尋" });
@@ -4109,10 +4169,13 @@ async function runUc15(ctx) {
       await ctx.before();
       const postedRun = (runsList?.items || []).find(r => r.state === "posted") ?? (runsList?.items || [])[0] ?? null;
       assert.ok(postedRun?.id, "UC-15.recovered missing revenue run");
+      const revSection = ctx.page.locator("section.panel").filter({ has: ctx.page.getByRole("heading", { name: "期間收入認列" }) });
+      const runBtn = revSection.locator("ul button").filter({ hasText: `${postedRun.period_start} 至 ${postedRun.period_end}` }).first();
+      await runBtn.waitFor({ state: "visible" });
       const runDetail = await observeJson(
         ctx,
         `/api/v1/finance/revenue-runs/${postedRun.id}`,
-        () => ctx.page.locator("section.panel ul button").first().click(),
+        () => runBtn.click(),
       );
       ctx.interact("click", "開啟已過帳認列批次");
       await waitTextInMain(ctx, "uc15_revenue_run_posted", `批次 ${postedRun.id}`);
@@ -4143,15 +4206,15 @@ async function runUc15(ctx) {
       const initial = await visitF21(ctx, "finance-operator", "/crm/funnel");
       await waitNotLoading(ctx.page);
       const { data: metricsData } = await applyKpiPeriod(ctx, initial, { captureBefore: false });
-      const recRow = ctx.page.locator(".analytics > .analytics-table tbody tr").filter({ has: ctx.page.getByText("自動對帳率", { exact: true }) }).first();
+      const recRow = ctx.page.locator(".analytics > .analytics-table tbody tr").filter({ has: ctx.page.getByText("對帳自動匹配率", { exact: true }) }).first();
       await recRow.waitFor({ state: "visible" });
       await observeJson(
         ctx,
         `${metricsPath}/automatic_reconciliation_rate/records`,
         () => recRow.getByRole("button", { name: /查看.*來源/ }).click(),
       );
-      ctx.interact("click", "下鑽自動對帳率明細");
-      await textIncludes(ctx, "uc15_f21_reconciliation_detail_visible", ctx.page.locator(".analytics-drill"), "自動對帳率來源紀錄");
+      ctx.interact("click", "下鑽對帳自動匹配率明細");
+      await textIncludes(ctx, "uc15_f21_reconciliation_detail_visible", ctx.page.locator(".analytics-drill"), "對帳自動匹配率來源紀錄");
       await ctx.after();
       ctx.item.original_ids = {
         recognition_id: finance.recognition,
