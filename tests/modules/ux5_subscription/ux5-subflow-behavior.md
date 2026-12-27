@@ -2212,3 +2212,32 @@ git archive "$tree" apps/admin | tar -xC "$d"
 ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
 node --test --test-name-pattern='malformed fixed fees' "$d/$f"
 ```
+
+### 11.43 UC-04-A／B S04.2 切換容量與延後起始同意
+
+本輪 owner 自查。舊版 bef77b45fadb73db08298e728a6787f8b0c7ec70，修正 138625cf83160c0844d113ec991140f435b45fba。依 S04_2「暫無合格容量」及 api/build_contracts.py 的 start_consent_evidence_id UUID。apps/admin/src/screens/onboarding.tsx 只在有 consentId 時送證據，未填日期採承接時刻。後端 modules/contracts_entitlements/service.py 仍驗 UUID 及同意證據歸屬。此輪未改 API、DB 或 migration。
+
+| 觸發 | apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx | apps/admin/tests/subscription-change.test.mjs 舊 → 新 |
+|---|---|---|
+| 延後起始切回已確認容量 | 切換時清除日期及證據，未選或無安排時起始欄唯讀 | 舊保留 2027-02-01T09:00 → 重新選延後須重新取得證據，確認容量留空送承接時刻且無證據欄。關閉重開同一草稿仍保留已填日期 |
+| 輸入 invalid | ready 共用 evidenceUuid，格式不符提示更正 | 舊可按確認 → 阻擋且零 POST，改合法 UUID 後可送，日期再變仍須新證據 |
+
+Node v22.23.5，正式 React 抽屜、模擬 HTTP。修正提交執行下列命令，舊版兩項失敗退出 1，畫面 108 過、0 跳過，tsc 與 dev 合成樹定向 3 過均退出 0。
+
+```bash
+f=apps/admin/tests/subscription-change.test.mjs
+old=$(mktemp -d)
+git archive bef77b45fadb73db08298e728a6787f8b0c7ec70 apps/admin | tar -xC "$old"
+cp "$f" "$old/$f"
+ln -s "$(realpath apps/admin/node_modules)" "$old/apps/admin/node_modules"
+node --test --test-name-pattern='switching capacity|without capacity' "$old/$f"
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false)
+(cd apps/admin && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+tree=$(git merge-tree --write-tree HEAD b922c77ee17be4fad2eca39dbaf1cd60c9a6e480)
+d=$(mktemp -d)
+git archive "$tree" apps/admin | tar -xC "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+node --test --test-name-pattern='switching capacity|without capacity|company acceptor alone' "$d/$f"
+```
+
+§11.34、§11.36 跨範圍接回仍待財務 #665、歸屬 #678 與 Supervisor 協調。未鎖候選。operational_acceptance_sha 與 ux_v5_acceptance_report 待整合後 hosted 驗收，含正式 PG16、Windows、1440×900。此 VM 禁啟預覽與瀏覽器服務。
