@@ -484,9 +484,7 @@ class SyntheticSourceInputs:
             if any(t == tenant_id and row.contract_service_id == service.id and row.customer_id == contract.customer_id
                    and row.status == "active" and row.payment_condition_ref == payment.id and row.valid_from <= at < row.valid_until
                    for (t, _), row in state.entitlements.items()):
-                # Provider business time can predate the creation of the payment intent.
-                # Independently bound the activity and the server-side evidence receipt.
-                return min(contract.effective_at, payment.paid_at), payment.created_at
+                return min(contract.effective_at, payment.paid_at)
             return None
 
         return self._read("M02", read)

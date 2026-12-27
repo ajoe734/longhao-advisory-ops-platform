@@ -664,20 +664,12 @@ class CrmService:
             # ``occurred_at`` it claims, unless a supervisor has explicitly
             # approved it as a late entry.
             upstream_tx_at = self._earliest_confirmed_transaction_at(state, context.tenant_id, opportunity.customer_id, opportunity.created_at)
-            transaction = None
+            transaction_at = None
             if not assignment and self.source_inputs:
-                transaction = self.source_inputs.transaction_at(context.tenant_id, conversion, opportunity.target_service_code, now)
+                transaction_at = self.source_inputs.transaction_at(context.tenant_id, conversion, opportunity.target_service_code, now)
+            if transaction_at is not None:
+                upstream_tx_at = min(upstream_tx_at, transaction_at) if upstream_tx_at else transaction_at
             boundary_at = min(conversion.created_at, upstream_tx_at) if upstream_tx_at is not None else conversion.created_at
-            if transaction:
-                event_at, intent_at = transaction
-                boundary_at = min(boundary_at, event_at)
-                if event_at < opportunity.created_at:
-                    # Synthetic provider dates may predate the entire workflow.
-                    # Require the record to predate even the intent in that case.
-                    recorded_by = intent_at
-                else:
-                    recorded_by = event_at
-                upstream_tx_at = min(upstream_tx_at, recorded_by) if upstream_tx_at else recorded_by
             qualifying_ids = [
                 activity_id for activity_id in candidate_ids
                 if (activity := state.activities.get((context.tenant_id, activity_id))) is not None
@@ -693,7 +685,7 @@ class CrmService:
                 raise ValidationError(
                     "no cited activity has sufficient two-way evidence for sales attribution", code="evidence_insufficient"
                 )
-            if not assignment and not transaction:
+            if not assignment and transaction_at is None:
                 raise ConflictError("confirmed matching application, service and payment required", code="conversion_not_effective")
             conversion.decision_status = "approved"
             conversion.decided_by = context.actor_id

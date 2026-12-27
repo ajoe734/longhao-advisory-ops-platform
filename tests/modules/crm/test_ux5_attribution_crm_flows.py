@@ -215,7 +215,7 @@ def test_g11_existing_transaction_component_of_another_customer(desk, monkeypatc
     assert desk.books() == before
 
 
-@pytest.mark.parametrize("timing", ["before_assignment", "after_payment"])
+@pytest.mark.parametrize("timing", ["before_assignment", "after_payment", "at_payment", "payment_before_open"])
 def test_g10_activity_outside_the_assignment_or_after_payment(service, actors, evidence, timing):
     from envelope import on_file
     from modules.crm.domain import ValidationError
@@ -228,14 +228,17 @@ def test_g10_activity_outside_the_assignment_or_after_payment(service, actors, e
     }, idempotency_key=str(uuid4())).data
     asset = str(uuid4())
     evidence.register(actors.tenant_id, asset)
-    paid_at = now()
-    occurred = datetime.fromisoformat(opp["created_at"]) - timedelta(hours=1) if timing == "before_assignment" else now()
+    before_open = datetime.fromisoformat(opp["created_at"]) - timedelta(hours=1)
+    paid_at = before_open if timing == "payment_before_open" else now()
+    occurred = before_open if timing == "before_assignment" else now()
+    if timing == "at_payment":
+        occurred = paid_at
     meeting = service.record_sales_activity(actors.sales(), opp["id"], {
         "activity_type": "meeting", "occurred_at": iso(occurred), "customer_response_evidence_id": asset,
         "activity_evidence_asset_id": asset, "needs_summary": "upgrade", "next_action": "application",
         "next_action_due_at": iso(now() + timedelta(days=1)), "outcome": "proposal_requested",
     }, expected_version=1, idempotency_key=str(uuid4())).data
-    refs = confirmed_transaction(service, actors, customer, at=paid_at if timing == "after_payment" else now())
+    refs = confirmed_transaction(service, actors, customer, at=now() if timing == "before_assignment" else paid_at)
     pending = service.claim_conversion(actors.sales(), opp["id"], {
         **refs, "sales_activity_ids": [meeting["id"]], "conversion_type": "upgrade",
         "claimed_salesperson_id": actors.sales_id, "reason_code": "upgrade",

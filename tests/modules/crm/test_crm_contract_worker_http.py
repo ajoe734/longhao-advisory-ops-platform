@@ -300,7 +300,7 @@ def confirmed_transaction(service, actors, customer_id, *, at=None):
     def transaction_at(tenant, conversion, code, now):
         actual = (tenant, conversion.customer_id, conversion.application_id, conversion.contract_service_id,
                   conversion.finance_transaction_ref)
-        return (at, at) if actual == confirmed and code == "advisory-basic" and at <= now else None
+        return at if actual == confirmed and code == "advisory-basic" and at <= now else None
 
     service.source_inputs = SimpleNamespace(transaction_at=transaction_at, departed=lambda tenant, actor, at: False)
     return refs
