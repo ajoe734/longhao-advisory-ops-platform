@@ -44,7 +44,10 @@ ALL_PENDING = [
 ]
 
 
-def _effective_progress(case_obj, *, contract_id: str | None = None, **overrides) -> dict:
+_UNSET = object()
+
+
+def _effective_progress(case_obj, *, contract_id: str | None | object = _UNSET, **overrides) -> dict:
     base = {
         "preceding_contract_id": case_obj.contract,
         "package_version_id": QUOTE_TERMS.package_version_id,
@@ -59,7 +62,7 @@ def _effective_progress(case_obj, *, contract_id: str | None = None, **overrides
         },
         "payment": {"state": "confirmed"},
         "contract_state": "effective",
-        "contract_id": contract_id or str(uuid4()),
+        "contract_id": str(uuid4()) if contract_id is _UNSET else contract_id,
     }
     base.update(overrides)
     return base
@@ -300,17 +303,79 @@ COUNTEREXAMPLES = [
     pytest.param({"fixed_total": "1200.00"}, id="fixed_total_str"),
     pytest.param(("__replace__", []), id="progress_list"),
     pytest.param(("__replace__", True), id="progress_bool"),
-    # Malformed condition fields
+    # Malformed condition fields (UUID format, pairing, bounds, contract enums)
     pytest.param({"contract_id": True}, id="contract_id_bool"),
     pytest.param({"contract_id": ""}, id="contract_id_empty"),
+    pytest.param({"contract_id": "   "}, id="contract_id_whitespace"),
+    pytest.param({"contract_id": "contract-effective"}, id="contract_id_non_uuid_label"),
+    pytest.param({"contract_id": "12345678123456781234567812345678"}, id="contract_id_hex_no_hyphens"),
+    pytest.param({"contract_id": "{12345678-1234-5678-1234-567812345678}"}, id="contract_id_braces"),
+    pytest.param({"contract_id": "urn:uuid:12345678-1234-5678-1234-567812345678"}, id="contract_id_urn"),
+    pytest.param({"contract_id": "12345678-1234-5678-1234-567812345678\n"}, id="contract_id_trailing_newline"),
+    pytest.param({"contract_id": " 12345678-1234-5678-1234-567812345678 "}, id="contract_id_padded"),
+    pytest.param({"contract_id": "12345678-1234-5678-1234-56781234567g"}, id="contract_id_non_hex"),
+    pytest.param({"contract_id": uuid4()}, id="contract_id_uuid_obj"),
+    pytest.param({"contract_id": 123}, id="contract_id_int"),
+    pytest.param({"contract_id": None}, id="contract_id_none_with_state"),
+    pytest.param({"contract_state": None}, id="contract_state_none_with_id"),
     pytest.param({"contract_state": True}, id="contract_state_bool"),
+    pytest.param({"contract_state": ""}, id="contract_state_empty"),
+    pytest.param({"contract_state": "   "}, id="contract_state_whitespace"),
+    pytest.param({"contract_state": " effective"}, id="contract_state_padded"),
+    pytest.param({"contract_state": "x" * 81}, id="contract_state_too_long"),
     pytest.param({"customer_signature": {"state": True}}, id="signature_state_bool"),
+    pytest.param({"customer_signature": {"state": ""}}, id="signature_state_empty"),
+    pytest.param({"customer_signature": {"state": "signed"}}, id="signature_state_non_enum"),
+    pytest.param({"customer_signature": {"state": "VERIFIED"}}, id="signature_state_uppercase"),
+    pytest.param({"customer_signature": {"state": None}}, id="signature_state_none"),
     pytest.param(
         {"checks": {"kyc": True, "suitability": "passed", "business_clearance": "passed"}},
         id="checks_kyc_bool",
     ),
+    pytest.param(
+        {"checks": {"kyc": "", "suitability": "passed", "business_clearance": "passed"}},
+        id="checks_kyc_empty",
+    ),
+    pytest.param(
+        {"checks": {"kyc": "approved", "suitability": "passed", "business_clearance": "passed"}},
+        id="checks_kyc_non_enum",
+    ),
+    pytest.param(
+        {"checks": {"kyc": "passed", "suitability": "", "business_clearance": "passed"}},
+        id="checks_suitability_empty",
+    ),
+    pytest.param(
+        {"checks": {"kyc": "passed", "suitability": "suitable", "business_clearance": "passed"}},
+        id="checks_suitability_non_enum",
+    ),
+    pytest.param(
+        {"checks": {"kyc": "passed", "suitability": "passed", "business_clearance": ""}},
+        id="checks_business_clearance_empty",
+    ),
+    pytest.param(
+        {"checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "approved"}},
+        id="checks_business_clearance_non_enum",
+    ),
     pytest.param({"company_acceptance": True}, id="company_acceptance_bool"),
+    pytest.param({"company_acceptance": ""}, id="company_acceptance_empty"),
+    pytest.param({"company_acceptance": "approved"}, id="company_acceptance_non_enum"),
+    pytest.param({"company_acceptance": "ACCEPTED"}, id="company_acceptance_uppercase"),
+    pytest.param({"company_acceptance": None}, id="company_acceptance_none"),
     pytest.param({"payment": {"state": True}}, id="payment_state_bool"),
+    pytest.param({"payment": {"state": ""}}, id="payment_state_empty"),
+    pytest.param({"payment": {"state": "paid"}}, id="payment_state_non_enum"),
+    pytest.param({"payment": {"state": "failed"}}, id="payment_state_failed"),
+    pytest.param({"payment": {"state": "CONFIRMED"}}, id="payment_state_uppercase"),
+    pytest.param({"payment": {"state": None}}, id="payment_state_none"),
+    # Missing nested condition keys
+    pytest.param(("__delete__", ("customer_signature", "state")), id="missing_signature_state"),
+    pytest.param(("__delete__", ("checks", "kyc")), id="missing_checks_kyc"),
+    pytest.param(("__delete__", ("checks", "suitability")), id="missing_checks_suitability"),
+    pytest.param(("__delete__", ("checks", "business_clearance")), id="missing_checks_business_clearance"),
+    pytest.param(("__delete__", ("payment", "state")), id="missing_payment_state"),
+    pytest.param(("__delete__", ("company_acceptance",)), id="missing_company_acceptance"),
+    pytest.param(("__delete__", ("contract_id",)), id="missing_contract_id"),
+    pytest.param(("__delete__", ("contract_state",)), id="missing_contract_state"),
 ]
 
 
@@ -424,4 +489,133 @@ def test_policy_check_not_bypassed_by_matching_effective_progress(host, case):
         assert acc["accepted"] is False
         assert "application_conditions" not in acc
         assert "contract_impact" not in acc
+    assert case.stored() == saved
+
+
+# ---------------------------------------------------------------------------
+# 5. Draft null/null contract, valid non-final enums, and withdrawn recovery
+# ---------------------------------------------------------------------------
+
+
+def test_http_draft_null_contract_and_valid_non_final_enums(host, case):
+    ok(case.approved().receipt("accepted"))
+    saved = case.stored()
+    with untouched(host):
+        for sig_state in ("pending", "unknown", "failed", "expired"):
+            for check_state in ("pending", "failed"):
+                for comp_state in ("pending", "changes_requested", "rejected"):
+                    case.originals.progress = _effective_progress(
+                        case,
+                        customer_signature={"state": sig_state},
+                        checks={
+                            "kyc": check_state,
+                            "suitability": check_state,
+                            "business_clearance": check_state,
+                        },
+                        company_acceptance=comp_state,
+                        payment={"state": "pending"},
+                        contract_id=None,
+                        contract_state=None,
+                    )
+                    acc = _acceptance(case)
+                    assert acc["accepted"] is True
+                    assert acc["application_conditions"] == ALL_PENDING
+                    assert acc["contract_impact"] == "application_review"
+                    read_body = case.read()
+                    assert read_body["application_conditions"] == ALL_PENDING
+                    assert "contract_impact" not in read_body
+
+        for pay_state in ("pending", "received", "refund_review", "refunded"):
+            case.originals.progress = _effective_progress(
+                case,
+                payment={"state": pay_state},
+                contract_id=None,
+                contract_state=None,
+            )
+            acc = _acceptance(case)
+            assert acc["accepted"] is True
+            assert acc["application_conditions"] == ["payment", "contract"]
+            assert acc["contract_impact"] == "application_review"
+            assert case.read()["application_conditions"] == ["payment", "contract"]
+
+        case.originals.progress = _effective_progress(
+            case,
+            payment={"state": "not_required"},
+            contract_id=None,
+            contract_state=None,
+        )
+        acc = _acceptance(case)
+        assert acc["accepted"] is True
+        assert acc["application_conditions"] == ["contract"]
+        assert acc["contract_impact"] == "application_review"
+        assert case.read()["application_conditions"] == ["contract"]
+
+        # Valid UUID + pending contract_state remains contract_review with unmet contract
+        case.originals.progress = _effective_progress(case, contract_state="pending")
+        acc = _acceptance(case)
+        assert acc["accepted"] is True
+        assert acc["application_conditions"] == ["contract"]
+        assert acc["contract_impact"] == "contract_review"
+        read_body = case.read()
+        assert read_body["application_conditions"] == ["contract"]
+        assert "contract_impact" not in read_body
+
+        # Uppercase canonical UUID is accepted
+        case.originals.progress = _effective_progress(case, contract_id=str(uuid4()).upper())
+        acc = _acceptance(case)
+        assert acc["accepted"] is True
+        assert acc["application_conditions"] == []
+        assert acc["contract_impact"] == "contract_review"
+        assert case.read()["application_conditions"] == []
+    assert case.stored() == saved
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param({"contract_id": "contract-effective"}, id="non_uuid_contract_id"),
+        pytest.param({"customer_signature": {"state": ""}}, id="empty_signature"),
+        pytest.param(
+            {"checks": {"kyc": "approved", "suitability": "passed", "business_clearance": "passed"}},
+            id="non_enum_kyc",
+        ),
+        pytest.param({"company_acceptance": "approved"}, id="non_enum_company_acceptance"),
+        pytest.param({"payment": {"state": "paid"}}, id="non_enum_payment"),
+    ],
+)
+def test_withdrawn_accepted_quote_rejects_non_uuid_and_illegal_enums_and_recovers(host, case, mutation):
+    ok(case.approved().receipt("accepted"))
+    ok(case.review("withdraw", "客戶要求核對條件"))
+    saved = case.stored()
+    valid_effective = _effective_progress(case)
+    draft_progress = _effective_progress(
+        case,
+        customer_signature={"state": "pending"},
+        checks={"kyc": "pending", "suitability": "pending", "business_clearance": "pending"},
+        company_acceptance="pending",
+        payment={"state": "pending"},
+        contract_id=None,
+        contract_state=None,
+    )
+    with untouched(host):
+        case.originals.progress = {**valid_effective, **mutation}
+        read_body = case.read()
+        assert read_body["application_conditions"] == ["unknown"]
+        assert read_body["contract_impact"] == "verify_before_action"
+        acc = _acceptance(case)
+        assert acc["accepted"] is False
+        assert "application_conditions" not in acc
+        assert "contract_impact" not in acc
+
+        # Restore valid effective UUID progress
+        case.originals.progress = valid_effective
+        recovered = case.read()
+        assert recovered["application_conditions"] == []
+        assert recovered["contract_impact"] == "contract_review"
+
+        # Restore valid draft null/null progress
+        case.originals.progress = draft_progress
+        draft_read = case.read()
+        assert draft_read["application_conditions"] == ALL_PENDING
+        assert draft_read["contract_impact"] == "application_review"
     assert case.stored() == saved

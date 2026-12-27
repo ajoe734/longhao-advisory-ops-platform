@@ -581,7 +581,7 @@ def _command_progress(snapshot, **overrides):
         "checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "passed"},
         "payment": {"state": "confirmed"},
         "contract_state": "effective",
-        "contract_id": "contract-effective",
+        "contract_id": str(uuid4()),
     }
     base.update(overrides)
     return base
@@ -623,10 +623,33 @@ def test_command_application_accepts_legal_equivalent_fixed_amounts(path, source
     lambda snap: _command_progress(snap, fixed_total={"amount": Decimal("1200.00"), "currency": "TWD"}),
     lambda snap: ["not-a-mapping"],
     lambda snap: _command_progress(snap, contract_id=True),
+    lambda snap: _command_progress(snap, contract_id="contract-effective"),
+    lambda snap: _command_progress(snap, contract_id="12345678123456781234567812345678"),
+    lambda snap: _command_progress(snap, contract_id=f"{{{uuid4()}}}"),
+    lambda snap: _command_progress(snap, contract_id=f"urn:uuid:{uuid4()}"),
+    lambda snap: _command_progress(snap, contract_id=f"{uuid4()}\n"),
+    lambda snap: _command_progress(snap, contract_id=uuid4()),
+    lambda snap: _command_progress(snap, contract_id=None),
+    lambda snap: _command_progress(snap, contract_state=None),
+    lambda snap: _command_progress(snap, contract_state=""),
+    lambda snap: _command_progress(snap, customer_signature={"state": ""}),
+    lambda snap: _command_progress(snap, customer_signature={"state": "signed"}),
+    lambda snap: _command_progress(snap, checks={"kyc": "", "suitability": "passed", "business_clearance": "passed"}),
+    lambda snap: _command_progress(snap, checks={"kyc": "approved", "suitability": "passed", "business_clearance": "passed"}),
+    lambda snap: _command_progress(snap, company_acceptance=""),
+    lambda snap: _command_progress(snap, company_acceptance="approved"),
+    lambda snap: _command_progress(snap, payment={"state": ""}),
+    lambda snap: _command_progress(snap, payment={"state": "paid"}),
 ], ids=[
     "precision_diff", "exceeds_6_decimals", "currency_mismatch", "interval_mismatch",
     "missing_fixed_total", "bool_amount", "float_amount", "nan_amount",
     "infinity_amount", "decimal_amount", "non_mapping_progress", "bool_contract_id",
+    "non_uuid_contract_id", "compact_hex_contract_id", "braced_contract_id", "urn_contract_id",
+    "newline_contract_id", "uuid_obj_contract_id", "missing_contract_id_with_state",
+    "missing_contract_state_with_id", "empty_contract_state", "empty_signature_state",
+    "non_enum_signature_state", "empty_kyc_state", "non_enum_kyc_state",
+    "empty_company_acceptance", "non_enum_company_acceptance", "empty_payment_state",
+    "non_enum_payment_state",
 ])
 def test_command_application_rejects_invalid_progress_without_mutating_db(path, sources, approved, bad_factory):
     holder = {}
@@ -644,5 +667,38 @@ def test_command_application_rejects_invalid_progress_without_mutating_db(path, 
     assert handler.application(accepted.snapshot) == expected
     _, details = handler.details(SALES, QUOTE)
     assert details["application_conditions"] == ["unknown"]
+    assert "contract_impact" not in details
+    assert counts(path) == before
+
+
+def test_command_application_preserves_draft_null_contract_and_valid_non_final_enums(path, sources, approved):
+    holder = {}
+    handler = QuoteCommands(
+        SQLiteQuoteRepository(path),
+        sources,
+        clock=lambda: sources.now,
+        application_progress=lambda snap: holder["value"],
+    )
+    handler.execute(ACCEPT, ADAPTER)
+    before = counts(path)
+    accepted = handler.accepted_for_application(OPS, QUOTE, expected_version=3)
+    holder["value"] = _command_progress(
+        accepted.snapshot,
+        customer_signature={"state": "pending"},
+        checks={"kyc": "pending", "suitability": "failed", "business_clearance": "pending"},
+        company_acceptance="changes_requested",
+        payment={"state": "received"},
+        contract_id=None,
+        contract_state=None,
+    )
+    expected_conditions = [
+        "signature", "kyc", "suitability", "business_clearance", "company", "payment", "contract",
+    ]
+    assert handler.application(accepted.snapshot) == {
+        "application_conditions": expected_conditions,
+        "contract_impact": "application_review",
+    }
+    _, details = handler.details(SALES, QUOTE)
+    assert details["application_conditions"] == expected_conditions
     assert "contract_impact" not in details
     assert counts(path) == before

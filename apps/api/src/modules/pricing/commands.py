@@ -121,6 +121,17 @@ def _validate(cmd: Command) -> Command:
     return replace(cmd, payload=payload)
 
 
+_UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_SIGNATURE_STATES = frozenset({"pending", "unknown", "verified", "failed", "expired"})
+_CHECK_STATES = frozenset({"pending", "passed", "failed"})
+_COMPANY_ACCEPTANCE_STATES = frozenset({"pending", "changes_requested", "accepted", "rejected"})
+_PAYMENT_STATES = frozenset({"pending", "received", "confirmed", "not_required", "refund_review", "refunded"})
+
+
+def _is_uuid(value: object) -> bool:
+    return type(value) is str and re.fullmatch(_UUID_PATTERN, value) is not None
+
+
 def _fixed_amount_matches(actual: object, expected: str) -> bool:
     """Compare Money.amount against FixedTerms.amount under the 6-decimal string contract."""
     if type(actual) is not str or not re.fullmatch(_AMOUNT, actual):
@@ -308,13 +319,25 @@ class QuoteCommands:
             company = result["company_acceptance"]
             contract_state = result["contract_state"]
             contract_id = result["contract_id"]
-            if (not isinstance(signature, Mapping) or type(signature["state"]) is not str
+            if (not isinstance(signature, Mapping)
+                    or type(signature["state"]) is not str
+                    or signature["state"] not in _SIGNATURE_STATES
                     or not isinstance(check_map, Mapping)
-                    or any(type(check_map[k]) is not str for k in ("kyc", "suitability", "business_clearance"))
+                    or any(type(check_map[k]) is not str or check_map[k] not in _CHECK_STATES
+                           for k in ("kyc", "suitability", "business_clearance"))
                     or type(company) is not str
-                    or not isinstance(payment, Mapping) or type(payment["state"]) is not str
-                    or (contract_state is not None and type(contract_state) is not str)
-                    or (contract_id is not None and (type(contract_id) is not str or not contract_id.strip()))):
+                    or company not in _COMPANY_ACCEPTANCE_STATES
+                    or not isinstance(payment, Mapping)
+                    or type(payment["state"]) is not str
+                    or payment["state"] not in _PAYMENT_STATES
+                    or (contract_id is None) != (contract_state is None)
+                    or (contract_id is not None and (
+                        not _is_uuid(contract_id)
+                        or type(contract_state) is not str
+                        or not contract_state
+                        or contract_state.strip() != contract_state
+                        or len(contract_state) > 80
+                    ))):
                 return unavailable
             checks = {"signature": signature["state"] == "verified",
                       **{k: check_map[k] == "passed" for k in ("kyc", "suitability", "business_clearance")},
