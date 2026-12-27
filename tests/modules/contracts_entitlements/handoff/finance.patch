@@ -1,8 +1,8 @@
 diff --git a/apps/api/src/modules/finance_control/domain.py b/apps/api/src/modules/finance_control/domain.py
-index db8afe3e..a60bb170 100644
+index 1b83e9a45038d967cb29f86eefd4692e651e02c0..cb63b041c71622476e3d57a65ec4f88635dad412 100644
 --- a/apps/api/src/modules/finance_control/domain.py
 +++ b/apps/api/src/modules/finance_control/domain.py
-@@ -907,6 +907,7 @@ class InboxReceipt:
+@@ -1027,6 +1027,7 @@ class InboxReceipt:
      status: str
      result_code: str
      applied_at: datetime | None
@@ -11,10 +11,10 @@ index db8afe3e..a60bb170 100644
 
  @dataclass
 diff --git a/apps/api/src/modules/finance_control/repository.py b/apps/api/src/modules/finance_control/repository.py
-index 1d6bed49..68cbc038 100644
+index 307aa7ab6a21bb124ca8075971a7b2aff4d2c83e..75b85b05a52beb459e1d55d5833d85c6f3cd1c17 100644
 --- a/apps/api/src/modules/finance_control/repository.py
 +++ b/apps/api/src/modules/finance_control/repository.py
-@@ -43,6 +43,19 @@ class ContractSnapshot:
+@@ -45,6 +45,19 @@ class ContractSnapshot:
      ended_services: dict[str, datetime] = field(default_factory=dict)
 
 
@@ -34,7 +34,7 @@ index 1d6bed49..68cbc038 100644
  @dataclass
  class StoreState:
      invoices: dict[tuple[str, str], Invoice] = field(default_factory=dict)
-@@ -77,6 +90,7 @@ class StoreState:
+@@ -81,6 +94,7 @@ class StoreState:
      idempotency: dict[tuple[str, str, str, str], IdempotencyReceipt] = field(default_factory=dict)
      jobs: dict[tuple[str, str], Job] = field(default_factory=dict)
      contracts: dict[tuple[str, str], ContractSnapshot] = field(default_factory=dict)
@@ -43,10 +43,11 @@ index 1d6bed49..68cbc038 100644
      commission_adjustment_receipts: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
      automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
 diff --git a/apps/api/src/modules/finance_control/service.py b/apps/api/src/modules/finance_control/service.py
-index 807b68dc..d0f8bbbd 100644
+index 8ef64f308e3b4cd8a4c78d603e541d717bd67a40..0b996b2467d975fad1e7307b6e70cb9c13168b99 100644
 --- a/apps/api/src/modules/finance_control/service.py
 +++ b/apps/api/src/modules/finance_control/service.py
-@@ -6,9 +6,14 @@
+@@ -5,10 +5,15 @@ from longhao_platform.event_ordering import is_sequence_gap
+ from dataclasses import dataclass, replace
  from datetime import date, datetime, timedelta
  from decimal import Decimal
 +from functools import cache
@@ -61,7 +62,7 @@ index 807b68dc..d0f8bbbd 100644
  from .domain import (
      AccountingExport,
      ActorContext,
-@@ -98,6 +103,14 @@ _PERIOD_CLOSE_STATES = {"blocked", "revenue_pending", "ready_for_export", "expor
+@@ -107,6 +112,14 @@ _CLOSE_LEDGERS = ("payables", "commission_payouts", "accruals")
  _CONTROL_ACTIONS = {"add_remediation_evidence", "request_closure", "approve_closure", "reject_closure", "reopen"}
 
 
@@ -76,7 +77,7 @@ index 807b68dc..d0f8bbbd 100644
  @dataclass(frozen=True)
  class ServiceResponse:
      data: dict[str, Any]
-@@ -2224,6 +2237,47 @@ class FinanceControlService:
+@@ -2624,6 +2637,47 @@ class FinanceControlService:
      def apply_contract_effective(self, envelope: dict[str, Any]) -> dict[str, Any]:
          return self._apply_event(envelope, "contract.effective", self._project_contract_effective)
 
@@ -124,7 +125,7 @@ index 807b68dc..d0f8bbbd 100644
      def apply_contract_terminated(self, envelope: dict[str, Any]) -> dict[str, Any]:
          return self._apply_event(envelope, "contract.terminated", self._project_contract_terminated)
 
-@@ -2259,6 +2313,11 @@ class FinanceControlService:
+@@ -2659,6 +2713,11 @@ class FinanceControlService:
 
          aggregate_id = str(envelope["aggregate_id"])
          sequence_no = int(envelope["sequence_no"])
@@ -136,7 +137,7 @@ index 807b68dc..d0f8bbbd 100644
 
          def mutate(state: StoreState) -> dict[str, Any]:
              key = (tenant_id, "M14", producer, event_id)
-@@ -2266,24 +2325,33 @@ class FinanceControlService:
+@@ -2666,25 +2725,34 @@ class FinanceControlService:
              if previous is not None:
                  if previous.payload_sha256 != payload_sha256:
                      raise ConflictError("inbox payload conflict for a previously applied event", code="inbox_payload_conflict")
@@ -177,11 +178,12 @@ index 807b68dc..d0f8bbbd 100644
 +            state.inbox[key] = receipt("applied", "applied")
              return {"status": "applied", "result_code": "applied"}
 
+         return self.repository.for_tenant(tenant_id).atomic(mutate)
 diff --git a/tests/modules/finance_control/test_m14_contract_worker_http.py b/tests/modules/finance_control/test_m14_contract_worker_http.py
-index fb4e6d81..1d3ad867 100644
+index d3300ba9a43d8954cc11ea38df31741a9eba1842..f7e6c353704dc48bd2b2cc9e9f7fc0b14d9100c5 100644
 --- a/tests/modules/finance_control/test_m14_contract_worker_http.py
 +++ b/tests/modules/finance_control/test_m14_contract_worker_http.py
-@@ -500,6 +500,126 @@ def test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap(m14):
+@@ -501,6 +501,126 @@ def test_consumer_deduplicates_checks_hash_and_recovers_sequence_gap(m14):
      assert state.contracts[(TENANT, contract_id)].terminated_at is not None
 
 
@@ -309,7 +311,7 @@ index fb4e6d81..1d3ad867 100644
      consumer = M14EventConsumer(m14["service"])
      contract_id = str(uuid4())
 diff --git a/workers/tasks/finance_control/consumer.py b/workers/tasks/finance_control/consumer.py
-index 6cd2666f..e5da2f4c 100644
+index 6cd2666f253c9539b8b07103fb485a9d51d0b78b..e5da2f4c5eec7d66fd5887f6bafc8bdc0f63a602 100644
 --- a/workers/tasks/finance_control/consumer.py
 +++ b/workers/tasks/finance_control/consumer.py
 @@ -10,6 +10,9 @@ from modules.finance_control.service import FinanceControlService
