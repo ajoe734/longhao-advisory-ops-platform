@@ -1103,3 +1103,36 @@ base=$(git merge-tree --write-tree 60d78e6a 9c7fd41f)
 ```
 
 協作補件屬本機暫存證據。若以平行分支 `911cf34c`、`f26c8a12` 為底，應分別核對 `for-matching-911cf34c.patch` 與 `for-subscriptions-f26c8a12.patch`，避免覆蓋其餘變動。未使用舊的 `current-services.patch`，未合併、未送審。
+
+<a id="match613"></a>
+
+#### ③ 接入 #613 後的分支與補件（2026-12-27）
+
+GitHub 已合併 [UX5-MATCH #613](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/613)，候選 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916`，合併版 `991d0cf8cdb4fe0717008e928b6dc0a28cfb1599`。由於 `project_suitability_gate` 與 `MatchingService.refresh_tracked` 已變動，確認目錄分支無進行中的 PR、候選或 CI 後，自 `ce8dde5d2472c90c3dff34f127debd9ac0f53bd7` 一般合併 `origin/dev`。目錄工作提交 `69561ad7f5fa94c23db66d4f934d5902571a9743` 已普通推送，樹 `a89921240908b596287fb9321b488047364f3ae5` 與合併前預查一致。相對 `991d0cf8` 的 12 個目錄差異檔均在本卡範圍。
+
+| 執行位置 | 內容與結果 |
+| --- | --- |
+| 分支 `69561ad7` | 選測 18 過、7 敗、92 未選、2 則警告，退出 1。排程直接恢復 6、重評批次 5、非 M05 收據 1 均通過。停售專檔 6 過 7 敗，仍為上表 M03 選配與交接 4 項及 M02 草稿與審後資格 3 項 |
+| 同版其他檢查 | 管理端建置成功，有 500 kB 區塊提示。JSDOM 直接恢復兩種範圍及 C-E01 共 3 過。合成環境載入 14 個模組。文件、契約與產生器一致性都通過，共 321 操作、627 schema、76 事件、584 正例、597 反例。上述檢查與 `git diff --check` 均退出 0 |
+| 隔離樹 `4a5d6153d56a6356c682db696a3b67e78fbef67c` | 同版只套用下述兩檔補件後，停售 13 項與非 M05 收據 1 項全過，7 未選、2 則警告，退出 0。補件只在匯出的副本驗證，未納入本卡分支 |
+
+```bash
+# 沿用前節設定，於 69561ad7 執行
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 catalog_pytest "$sales" qa/test_ux_v5_catalog.py qa/test_ux_v4_matching.py "$sf" \
+  -k 'sales or composed_reassessment_boundary or decline_survives or scheduled_direct_resume' --tb=line -v
+npm run build --prefix apps/admin
+node --test --test-name-pattern='scheduled direct resume|UC-02-C-E01' "$ui"
+python3 -m longhao_platform.main --check
+python3 scripts/validate_docs.py
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+git diff --check 991d0cf8...69561ad7
+```
+
+本版核對 `git rev-parse 69561ad7:apps/api/src/modules/matching/service.py` 與 `911cf34c` 同檔均為 `f00697fa`，訂閱的 `service.py` 與 `522bcad6` 同為 `6c140945`。要重建隔離樹，沿用前節的臨時索引與匯出流程，改用 `base=$(git rev-parse 69561ad7^{tree})`。兩次 `git apply --cached` 都將單一補件換成 `"$PACKET/for-matching-911cf34c.patch" "$PACKET/subscriptions.patch"`。匯出後在該副本執行下列指令。
+
+```bash
+PYTHON="$PYTHON" bash "$PACKET/test.sh" "$sales" qa/test_ux_v4_matching.py -k 'sales or decline_survives'
+```
+
+目前分支尚未包含 UX5-SUBSCRIPTION 的 `f26c8a12`。若後續版本已包含該變更，須重新核對 M02 原檔，當時的專用補件為 `for-subscriptions-f26c8a12.patch`。兩個服務檔的正式修復仍待 Supervisor 依 §0.7 協調原卡範圍。#613 的合併紀錄不計入本卡 `operational_acceptance_sha` 或 `ux_v5_acceptance_report`，本卡仍待獨審、CI、合併及 Windows 同版驗收。
