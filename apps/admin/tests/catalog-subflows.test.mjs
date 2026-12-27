@@ -670,7 +670,8 @@ assert h.confirm_resume_risk(paused).status_code == 200` });
     await until(() => text(ui.resume()).includes("過時訊號不補發"));
     const receipt = text(ui.resume());
     assert.equal(body(ui.server.posts("/resumes")[0]).resume_scope.existing_services, existing);
-    await ui.server.run('h.accept(h.list_staff().json()["items"][0])');
+    const early = existing === "keep_paused";
+    if (early) await ui.server.run('h.accept(h.list_staff().json()["items"][0])');
     await ui.reload();
     await ui.open("model-a", 2);
     assert.deepEqual(await ui.server.run("result = public()"), []);
@@ -679,6 +680,10 @@ assert h.confirm_resume_risk(paused).status_code == 200` });
     assert.match(receipt, /恢復已排程/);
     assert.doesNotMatch(receipt, /恢復完成/);
     const select = ui.document.querySelector('[aria-label="型錄篩選"] select');
+    select.value = "paused";
+    select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+    await until(() => ui.rows().length === 1 && row());
+    assert.match(prompt, /原核准生效時間.*後續責任人 合成主管/);
     select.value = "open";
     select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
     await until(() => ui.rows().length === 0);
@@ -686,6 +691,12 @@ assert h.confirm_resume_risk(paused).status_code == 200` });
     await ui.server.run('RealClock.now = datetime.fromisoformat(payloads("portfolio.catalog_resumed")[0]["effective_at"])');
     await ui.reload();
     await ui.open("model-a", 2);
+    if (!early) {
+      assert.ok(ui.state("sync-unknown"));
+      assert.deepEqual(await ui.server.run("result = public()"), []);
+      await ui.click("查原目錄同步", ui.details);
+      await until(() => text(ui.details()).includes("對外目錄已接收；會員可見"));
+    }
     assert.deepEqual(await ui.server.run("result = public()"), [["model-a", 2, "description-v2"]]);
     assert.match(text(ui.details()), existing === "keep_paused"
       ? /新訂閱：開放；既有服務：停止特定新建議；後續責任人 合成主管/ : /新訂閱：開放；既有服務：依核定範圍續行/);

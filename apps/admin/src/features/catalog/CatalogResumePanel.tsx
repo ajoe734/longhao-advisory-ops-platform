@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "re
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { CatalogApiError, isSettled } from "./api";
+import { serviceStatus } from "./modelStatus";
 import { formatTime, listingLabel } from "./PortfolioSourceDetails";
 import { exclusions, ServiceDecisions, serviceDecisions, undecidedServices } from "./ServiceDecisions";
 import { taipeiInstant, useFields, type Issue } from "./useFields";
@@ -149,13 +150,15 @@ function Receipt({ receipt, replayed }: { receipt: ResumeReceipt; replayed: bool
   return <>
     {scheduled ? <div role="status">
       <strong>恢復已排程</strong>，生效時間為 {formatTime(receipt.effective_at)}。生效前維持原限制。
-      <p>核定恢復的新訂閱須確認同步後才對客公開。核定恢復既有服務 {resumed.length} 件 {resumed.join("、")}。</p>
+      <p>核定恢復既有服務 {resumed.length} 件{resumed.length > 0 && `（${resumed.join("、")}）`}。</p>
       <p>仍停止：{stopped.join("、") || "無"}</p>
     </div> : <StatePanel kind="recovered" failedAt={`暫停於 ${at(summary.pause_review_id)}`} recoveredAt={at(summary.resume_review_id)}
       restored={`型錄 v${receipt.version}・${listingLabel(receipt)}${
         summary.resume_scope.new_subscriptions === "resume" ? "、新訂閱" : ""}${
         resumed.length ? `、既有服務 ${resumed.length} 件 ${resumed.join("、")}` : ""}`}
       stopped={stopped.join("、") || "無"} />}
+    {summary.resume_scope.new_subscriptions === "resume" && !receipt.customer_visible &&
+      <p>尚未確認會員可見。請重新載入，查核生效時間與對外目錄回執。</p>}
     <p>{replayed && "已取回原收據，未新增第二筆。"}暫停期間的過時訊號不補發。清單仍是送出前讀到的內容，請重新載入核對。</p>
   </>;
 }
@@ -308,6 +311,8 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
       <div><dt>紀錄版本</dt><dd>v{record.version}・{listingLabel(record)}</dd></div>
       <div><dt>來源快照版本</dt><dd>v{record.snapshot_version}</dd></div>
       <div><dt>來源快照 SHA-256</dt><dd>{record.source_snapshot_sha256}</dd></div>
+      {record.effective_at && <div><dt>原核准生效時間（台北）</dt><dd>{formatTime(record.effective_at)}</dd></div>}
+      <div><dt>{attempt ? "送出前的限制與責任" : "目前的限制與責任"}</dt><dd>{serviceStatus(attempt?.record ?? record)}</dd></div>
     </dl>
     {attempt ? sentRequest(attempt)
       : reading.status === "loading" ? <p role="status">查詢恢復條件中…</p>
@@ -349,7 +354,7 @@ export function CatalogResumePanel({ record, client, attempt, pending, isCurrent
     {command && <section aria-labelledby={prefix + "confirm"}>
       <h4 id={prefix + "confirm"}>確認恢復內容</h4>
       <dl>
-        <div><dt>新訂閱</dt><dd>{command.resume_scope.new_subscriptions === "resume" ? "恢復" : "維持暫停"}</dd></div>
+        <div><dt>生效後的新訂閱</dt><dd>{command.resume_scope.new_subscriptions === "resume" ? "恢復" : "維持暫停"}</dd></div>
         <div><dt>既有服務</dt><dd>{command.resume_scope.existing_services === "keep_paused" ? "全部維持暫停"
           : `恢復 ${command.resumed_service_refs.length} 件・不恢復 ${command.excluded_service_refs.length} 件`}</dd></div>
         {command.resumed_service_refs.length > 0 && <div><dt>恢復的服務</dt><dd>{command.resumed_service_refs.join("、")}</dd></div>}
