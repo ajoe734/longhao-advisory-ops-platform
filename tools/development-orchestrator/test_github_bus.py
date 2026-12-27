@@ -1580,6 +1580,106 @@ class CheckEvidenceTests(unittest.TestCase):
                 self.assertEqual({github_bus.action_run_id(row) for row in rows}, {current["id"]})
                 self.assertEqual(github_bus.candidate_ci_status(observation)[0], "success")
 
+    def test_other_pr_cannot_supply_or_replace_a_required_job(self):
+        for problem, expected in (("absent", "not_started"), ("missing", "incomplete"), ("failure", "failure"),
+                                  ("skipped", "incomplete"), ("cancelled", "cancelled"), (None, "running")):
+            with self.subTest(problem=problem):
+                self.reset()
+                previous, current = self.hub.profile_runs()
+                if problem == "absent":
+                    self.hub.runs.remove(current)
+                else:
+                    jobs = dict.fromkeys(FULL, "success")
+                    if problem == "missing":
+                        del jobs[FULL[0]]
+                    else:
+                        jobs[FULL[0]] = problem
+                    self.hub.set_jobs(current, jobs, status="completed" if problem else "in_progress")
+                observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+                result = github_bus.candidate_check_status(self.hub.REPO, observation)
+                self.assertEqual(result["full"]["status"], expected)
+                self.assertNotEqual(result["ci_status"], "success")
+                self.assertNotEqual(result["full"].get("run_id"), previous["id"])
+                self.assertNotEqual(github_bus.candidate_ci_status(observation)[0], "success")
+                self.assertEqual(self.hub.count("api", f"repos/{self.hub.REPO}/actions/runs/1/jobs?filter=latest&per_page=100"), 0)
+
+    def test_cross_branch_requires_both_pr_identities_and_matching_workflow(self):
+        previous, current = self.hub.profile_runs()
+        original = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+        for index, changes in (
+            (0, {"pull_requests": []}), (0, {"pull_requests": [{"number": 638}]}),
+            (0, {"pull_requests": [{"number": 623}, {"number": 638}]}),
+            (0, {"pull_requests": [{"number": True}]}), (1, {"pull_requests": [{"number": 623}]}),
+            (1, {"pull_requests": None}), (0, {"head_branch": current["head_branch"]}),
+            (0, {"head_branch": ""}), (0, {"head_sha": "b" * 40}), (1, {"head_sha": "b" * 40}),
+            (0, {"event": "workflow_dispatch"}), (0, {"workflow_id": 42}), (0, {"path": "other.yml"}),
+            (0, {"html_url": "https://github.com/other/project/actions/runs/1"}),
+            (1, {"html_url": previous["html_url"]}), (0, {"created_at": "invalid"}), (0, {"run_attempt": 0}),
+            (0, {"conclusion": "cancelled"}), (0, {"conclusion": "failure"}),
+            (0, {"status": "in_progress", "run_attempt": 2}), (1, {"status": "queued", "run_attempt": 2}),
+        ):
+            with self.subTest(index=index, changes=changes):
+                observation = copy.deepcopy(original)
+                observation["workflowRuns"][index].update(changes)
+                self.assertNotEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["ci_status"], "success")
+                self.assertNotEqual(github_bus.candidate_ci_status(observation)[0], "success")
+        with self.assertRaises(github_bus.GitHubBusError):
+            github_bus.candidate_pr_observation(self.hub.REPO, 623)
+
+    def test_cross_branch_requires_complete_consistent_jobs_and_rollup(self):
+        previous, current = self.hub.profile_runs()
+        original = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+        for run in (previous, current):
+            for changes in ({"status": "IN_PROGRESS"}, {"conclusion": "FAILURE"}, {"name": "extra"},
+                            {"detailsUrl": None}, {"detailsUrl": run["html_url"] + "/job/999"}):
+                with self.subTest(run=run["id"], check=changes):
+                    observation = copy.deepcopy(original)
+                    rows = observation["statusCheckRollup"]
+                    next(row for row in rows if github_bus.action_run_id(row) == run["id"]).update(changes)
+                    self.assertNotEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["ci_status"], "success")
+            for changes in ({"head_sha": "b" * 40}, {"conclusion": "skipped"}, {"conclusion": "failure"},
+                            {"status": "in_progress"}, {"run_id": 99}, {"run_attempt": 2}):
+                with self.subTest(run=run["id"], job=changes):
+                    github_bus._FINISHED_RUN_JOBS.clear()
+                    with mock.patch.dict(self.hub.jobs[run["id"]][0], changes):
+                        self.assertNotEqual(github_bus.candidate_check_status(self.hub.REPO, original)["ci_status"], "success")
+        github_bus._FINISHED_RUN_JOBS.clear()
+        for problem in ("no own rows", "no metadata", "conflict", "newer unseen rerun", "no PR", "unknown jobs"):
+            with self.subTest(problem=problem):
+                observation = copy.deepcopy(original)
+                if problem == "no own rows":
+                    del observation["statusCheckRollup"][len(FULL):]
+                elif problem == "no metadata":
+                    observation["workflowRuns"].pop(0)
+                elif problem == "conflict":
+                    observation["workflowRuns"].append({**previous, "conclusion": "failure"})
+                elif problem == "newer unseen rerun":
+                    observation["workflowRuns"].append({**previous, "id": 3, "status": "queued", "conclusion": None,
+                                                        "created_at": self.hub.now.isoformat()})
+                elif problem == "no PR":
+                    observation.pop("url")
+                else:
+                    for row in observation["statusCheckRollup"][:len(FULL)]:
+                        row.pop("detailsUrl")
+                self.assertNotEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["ci_status"], "success")
+
+    def test_cross_branch_lookup_failures_and_unrelated_checks_remain_blocking(self):
+        previous, current = self.hub.profile_runs()
+        for broken in ("runs", "jobs", "previous jobs"):
+            with self.subTest(broken=broken):
+                github_bus._FINISHED_RUN_JOBS.clear()
+                self.hub.broken = "jobs" if broken == "previous jobs" else broken
+                if broken == "previous jobs":
+                    github_bus._FINISHED_RUN_JOBS[(self.hub.REPO, current["id"], 1)] = self.hub.jobs[current["id"]]
+                observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+                result = github_bus.candidate_check_status(self.hub.REPO, observation)
+                self.assertEqual(result["ci_status"], "running")
+                self.assertEqual(result["full"]["status"], "success" if broken == "previous jobs" else "unknown")
+        self.hub.broken = None
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+        observation["statusCheckRollup"].append({"name": "external", "status": "COMPLETED", "conclusion": "FAILURE"})
+        self.assertEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["ci_status"], "failure")
+
     def test_every_required_job_must_succeed_on_this_sha(self):
         for event in ("workflow_dispatch", "pull_request"):
             for name in FULL:
