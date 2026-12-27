@@ -1,48 +1,107 @@
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index 712facdc53f831c19d0318164d25752cf11b5ad9..1e7667de03db610b627fed721fa75fc5b4e960be 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -1307,6 +1307,19 @@ add('FinanceReconciliationSource',{'item':ref('ReconciliationItem'),'statement_l
+ add('FinanceRefundPreview',{'customer_id':U,'contract_id':U,'original_payment_id':U,'invoice_id':U,'invoice_number':string(maxlen=160),
+     'requested_amount':ref('Money'),'available_payment_amount':ref('Money'),'allocations':finance_records('RefundAllocation'),
+     'calculation_policy_version':string(maxlen=80),'policy_status':enum('TBD'),'preview_sha256':SHA})
++# UC-16 optional fields. Existing draft bodies and archived responses remain readable.
++S['PaymentCallback']['properties']['reply_due_at'] = T
++S['RefundCreate']['properties'].update(revision_of=U, revision_version=POS, use_verified_return={'const': True})
++S['Refund']['properties'].update(revision_of=nullable(U), retained_payment_id=nullable(U),
++    refund_route=enum('original_payment','verified_return'), return_evidence=nullable(U), returned_reason=nullable(string(maxlen=80)))
++S['FinancePaymentTrace']['properties'].update(
++    refund_timeline=obj({'requested_at':nullable(T),'effective_at':nullable(T),'stopped_at':nullable(T),
++                         'other_active_contracts':{'type':'integer','minimum':0}}),
++    related_receipts={'type':'array','items':obj({'id':U,'state':string(maxlen=80),'amount':ref('Money')})})
++S['FinanceRefundPreview']['properties'].update(revision_of=nullable(U), revision_version=nullable(POS),
++    retained_payment_id=nullable(U), return_evidence=nullable(U),
++    service_periods={'type':'array','items':obj({'invoice_line_ref':U,'served_days':{'type':'integer','minimum':0},
++                                                 'unserved_days':{'type':'integer','minimum':0}})})
+ add('FinanceTraceJournalLine',{'account_code':string(maxlen=80),'debit':ref('Money'),'credit':ref('Money')})
+ add('FinanceTraceJournal',{'id':U,'source_id':U,'source_type':enum('refund'),'accounting_date':D,'lines':finance_records('FinanceTraceJournalLine')})
+ add('FinanceRefundImpact',{'refund':ref('Refund'),'source':ref('FinancePaymentTrace'),'allocation_snapshot_id':nullable(U),
 diff --git a/api/openapi.yaml b/api/openapi.yaml
-index c6bc1751d35a8495fe576503bcb9616e343929bd..0044c24bb69499f5ef1112c98d6b95d2029763a8 100644
+index c6bc1751d35a8495fe576503bcb9616e343929bd..c84969948d3c3bdb01bbf4f92024297b32e06f00 100644
 --- a/api/openapi.yaml
 +++ b/api/openapi.yaml
-@@ -32392,6 +32392,7 @@ components:
-       type: object
-       additionalProperties: false
-       properties:
+@@ -32408,6 +32408,7 @@ components:
+           $ref: '#/components/schemas/Money'
+         provider_occurred_at: *id017
+         evidence_asset_id: *id001
 +        reply_due_at: *id017
-         event_id: *id001
-         provider_transaction_ref:
-           type: string
-@@ -32708,6 +32709,8 @@ components:
-       type: object
-       additionalProperties: false
-       properties:
+       required:
+       - event_id
+       - provider_transaction_ref
+@@ -32731,6 +32732,10 @@ components:
+           maxLength: 80
+         customer_request_evidence_id: *id001
+         preview_sha256: *id016
 +        revision_of: *id001
 +        revision_version: *id018
-         customer_id: *id001
-         contract_id: *id001
-         original_payment_id: *id001
-@@ -32744,6 +32747,10 @@ components:
-       type: object
-       additionalProperties: false
-       properties:
-+        revision_of: {anyOf: [*id001, {type: 'null'}]}
-+        retained_payment_id: {anyOf: [*id001, {type: 'null'}]}
-+        refund_route: {type: string, enum: [original_payment]}
-+        returned_reason: {type: [string, 'null'], maxLength: 80}
-         id: *id001
-         tenant_id: *id001
-         version: *id018
-@@ -38282,6 +38289,25 @@ components:
-       type: object
-       additionalProperties: false
-       properties:
++        use_verified_return:
++          const: true
+       required:
+       - customer_id
+       - contract_id
+@@ -32800,6 +32805,28 @@ components:
+           anyOf:
+           - *id017
+           - type: 'null'
++        revision_of:
++          anyOf:
++          - *id001
++          - type: 'null'
++        retained_payment_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        refund_route:
++          type: string
++          enum:
++          - original_payment
++          - verified_return
++        return_evidence:
++          anyOf:
++          - *id001
++          - type: 'null'
++        returned_reason:
++          anyOf:
++          - type: string
++            maxLength: 80
++          - type: 'null'
+       required:
+       - id
+       - tenant_id
+@@ -38331,6 +38358,46 @@ components:
+           - type: 'null'
+         earned_reversed:
+           $ref: '#/components/schemas/Money'
 +        refund_timeline:
 +          type: object
 +          additionalProperties: false
 +          properties:
-+            requested_at: {anyOf: [*id017, {type: 'null'}]}
-+            effective_at: {anyOf: [*id017, {type: 'null'}]}
-+            stopped_at: {anyOf: [*id017, {type: 'null'}]}
-+            other_active_contracts: {type: integer, minimum: 0}
-+          required: [requested_at, effective_at, stopped_at, other_active_contracts]
++            requested_at:
++              anyOf:
++              - *id017
++              - type: 'null'
++            effective_at:
++              anyOf:
++              - *id017
++              - type: 'null'
++            stopped_at:
++              anyOf:
++              - *id017
++              - type: 'null'
++            other_active_contracts:
++              type: integer
++              minimum: 0
++          required:
++          - requested_at
++          - effective_at
++          - stopped_at
++          - other_active_contracts
 +        related_receipts:
 +          type: array
 +          items:
@@ -50,19 +109,38 @@ index c6bc1751d35a8495fe576503bcb9616e343929bd..0044c24bb69499f5ef1112c98d6b95d2
 +            additionalProperties: false
 +            properties:
 +              id: *id001
-+              state: {type: string}
-+              amount: {$ref: '#/components/schemas/Money'}
-+            required: [id, state, amount]
-         payment_id: *id001
-         application_id:
-           anyOf:
-@@ -38374,6 +38400,19 @@ components:
-       type: object
-       additionalProperties: false
-       properties:
-+        revision_of: {anyOf: [*id001, {type: 'null'}]}
-+        retained_payment_id: {anyOf: [*id001, {type: 'null'}]}
-+        revision_version: {anyOf: [*id018, {type: 'null'}]}
++              state:
++                type: string
++                maxLength: 80
++              amount:
++                $ref: '#/components/schemas/Money'
++            required:
++            - id
++            - state
++            - amount
+       required:
+       - payment_id
+       - application_id
+@@ -38397,6 +38464,39 @@ components:
+           enum:
+           - TBD
+         preview_sha256: *id016
++        revision_of:
++          anyOf:
++          - *id001
++          - type: 'null'
++        revision_version:
++          anyOf:
++          - *id018
++          - type: 'null'
++        retained_payment_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        return_evidence:
++          anyOf:
++          - *id001
++          - type: 'null'
 +        service_periods:
 +          type: array
 +          items:
@@ -70,45 +148,65 @@ index c6bc1751d35a8495fe576503bcb9616e343929bd..0044c24bb69499f5ef1112c98d6b95d2
 +            additionalProperties: false
 +            properties:
 +              invoice_line_ref: *id001
-+              served_days: {type: integer, minimum: 0}
-+              unserved_days: {type: integer, minimum: 0}
-+            required: [invoice_line_ref, served_days, unserved_days]
-         customer_id: *id001
-         contract_id: *id001
-         original_payment_id: *id001
++              served_days:
++                type: integer
++                minimum: 0
++              unserved_days:
++                type: integer
++                minimum: 0
++            required:
++            - invoice_line_ref
++            - served_days
++            - unserved_days
+       required:
+       - customer_id
+       - contract_id
 diff --git a/apps/admin/src/features/finance/RefundDraft.tsx b/apps/admin/src/features/finance/RefundDraft.tsx
-index 905ba30c659864b9302a027c2343e6db0a84dc14..16965e66a851baadb99ab1d84f9e283481953b19 100644
+index 905ba30c659864b9302a027c2343e6db0a84dc14..8ed3a74db96227eef8e8291deeda054f0ed2bde5 100644
 --- a/apps/admin/src/features/finance/RefundDraft.tsx
 +++ b/apps/admin/src/features/finance/RefundDraft.tsx
 @@ -35,7 +35,7 @@ function denied(failure: unknown) {
    return failure instanceof M14ApiError && [401, 403].includes(failure.problem.status);
  }
- 
+
 -export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payment: PaymentTrace }) {
 +export function RefundDraft({ fetcher, payment, previous }: { fetcher: typeof fetch; payment: PaymentTrace; previous?: Refund }) {
    const invoice = payment.invoice;
    const [allocations, setAllocations] = useState(() => [allocationInput()]);
    const [preview, setPreview] = useState<{
-@@ -136,6 +136,7 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
+@@ -136,6 +136,8 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
        const currency = payment.original_payment.currency;
        const amount = (value: string) => ({ amount: value, currency });
        const body = {
++        ...(form.has("verified") ? { use_verified_return: true } : {}),
 +        ...(previous ? { revision_of: previous.id, revision_version: previous.version } : {}),
          customer_id: invoice.customer_id,
          contract_id: invoice.contract_id,
          original_payment_id: payment.payment_id,
-@@ -205,6 +206,8 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
- 
+@@ -205,6 +207,9 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
+
    return <section className="panel">
      <h2>依原發票試算退款</h2>
-+    <p>款項僅退回原付款。替代受款未開放。</p>
++    {previous?.state === "failed" ? <p>替代方式僅限已查驗的本人受款證據，須重新覆核。</p>
++      : <p>款項僅退回原付款。替代受款未開放。</p>}
 +    {previous && <p>修正原案 {previous.id} · 第 {previous.version} 版，修正後須再次獨立覆核。</p>}
      <PaymentDetails trace={payment} />
      <ActionError error={error} />
      {submission.kind === "blocked" && <p role="alert">無法安全保存或讀取送核紀錄。請重新查詢原付款，確認原案前請勿再送。</p>}
-@@ -269,6 +272,9 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
+@@ -227,6 +232,7 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
+     </section>}
+     {(submission.kind === "editing" || preview) && <form onSubmit={calculate} onChange={() => setPreview(null)}>
+       <fieldset disabled={busy || submission.kind !== "editing"}>
++        {previous?.state === "failed" && <label><input type="checkbox" name="verified" />查驗本人替代受款方式</label>}
+         <label>退款理由代碼 <input name="reason" required maxLength={80} /></label>
+         <label>試算政策版本 <input name="policy" required maxLength={80} /></label>
+         <label>客戶退款申請證據 ID <input name="evidence" required /></label>
+@@ -268,7 +274,12 @@ export function RefundDraft({ fetcher, payment }: { fetcher: typeof fetch; payme
+     </form>}
      {preview && submission.kind === "editing" && <section aria-label="退款試算結果">
        <p>退款 {money(preview.value.requested_amount)} · 可退餘額 {money(preview.value.available_payment_amount)}</p>
++      <p>試算合計＝未履約沖還＋已認列沖回＋稅額調整</p>
++      {preview.value.return_evidence && <p>本人替代受款證據 {preview.value.return_evidence}</p>}
        <p>政策 {preview.value.calculation_policy_version} · 正式核定 {preview.value.policy_status}</p>
 +      {preview.value.service_periods?.map(row => <p key={row.invoice_line_ref}>
 +        {row.invoice_line_ref} · 已履約 {row.served_days} 天 ／ 未履約 {row.unserved_days} 天</p>)}
@@ -139,23 +237,24 @@ index 60bc4c49b7d2d98c98f0f8031250a8b17c97e0e2..cace5495abf1cee91e8807e9f7ab6ce5
        <summary>原發票明細</summary>
        <table className="m14-table-scroll">
 diff --git a/apps/admin/src/features/finance/api.ts b/apps/admin/src/features/finance/api.ts
-index 9a4e485eebab4104e8d1ca60c5b6d8e831e5bbcc..a2e2bb623f34070258f7a1ab17d861883bacb52b 100644
+index 9a4e485eebab4104e8d1ca60c5b6d8e831e5bbcc..09f8e9529cf4fc08e7b52dff244d1a7835fd2bd1 100644
 --- a/apps/admin/src/features/finance/api.ts
 +++ b/apps/admin/src/features/finance/api.ts
 @@ -34,6 +34,8 @@ export interface Recognition {
  }
- 
+
  export interface PaymentTrace {
 +  refund_timeline?: {requested_at: string | null; effective_at: string | null; stopped_at: string | null; other_active_contracts: number};
 +  related_receipts?: {id: string; amount: Money; state: string}[];
    /** Opaque maker + tenant + payment binding supplied by the authorized trace. */
    refundIntentScope?: string;
    payment_id: string;
-@@ -62,6 +64,8 @@ export interface ReconciliationSource {
+@@ -62,6 +64,9 @@ export interface ReconciliationSource {
  }
- 
+
  export interface RefundPreview {
 +  retained_payment_id?: string | null;
++  return_evidence?: string | null;
 +  service_periods?: {invoice_line_ref: string; served_days: number; unserved_days: number}[];
    original_payment_id: string;
    requested_amount: Money;
@@ -169,7 +268,7 @@ index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a84a1d2f7b0cd5494b9788a7fac668be
 +import { type FormEvent, useRef, useState } from "react";
  import type { Refund, ViewState } from "./types";
  import { isAllowed } from "./viewState";
- 
+
 -export function RefundApproval({
 +export function RefundApproval(props: Parameters<typeof Review>[0]) {
 +  const row = "value" in props.state && props.state.value;
@@ -236,22 +335,23 @@ index 9fe038c0bc4d93aed84fb4e46658a928471cc11c..a84a1d2f7b0cd5494b9788a7fac668be
        </form>
      </section>
 diff --git a/apps/admin/src/features/finance_control/types.ts b/apps/admin/src/features/finance_control/types.ts
-index a8b35e6efa56cd21d9b547071a4225692ec46bc2..fa9be68fa69a7b130ff7bb0123465ea64279e23a 100644
+index a8b35e6efa56cd21d9b547071a4225692ec46bc2..a001a0468047ce8fb11c89ee28843cadcda4f611 100644
 --- a/apps/admin/src/features/finance_control/types.ts
 +++ b/apps/admin/src/features/finance_control/types.ts
-@@ -84,6 +84,10 @@ export interface RefundAllocation {
+@@ -84,6 +84,11 @@ export interface RefundAllocation {
  }
- 
+
  export interface Refund {
 +  revision_of?: string | null;
 +  returned_reason?: string | null;
 +  retained_payment_id?: string | null;
-+  refund_route?: "original_payment";
++  refund_route?: "original_payment" | "verified_return";
++  return_evidence?: string | null;
    id: string;
    tenant_id: string;
    version: number;
 diff --git a/apps/admin/src/screens/finance.tsx b/apps/admin/src/screens/finance.tsx
-index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..c9c24c2bd41cfa861ec7dad13e65d3e30c123ec0 100644
+index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..48ceb65374d620087a214936137358dcabf053f7 100644
 --- a/apps/admin/src/screens/finance.tsx
 +++ b/apps/admin/src/screens/finance.tsx
 @@ -9,6 +9,7 @@ import type { AccountingExport, Page, ReconciliationItem, Refund, RevenueRun } f
@@ -261,7 +361,7 @@ index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..c9c24c2bd41cfa861ec7dad13e65d3e3
 +import { RefundApproval } from "../features/finance_control/RefundApproval";
  import { RefundDraft } from "../features/finance/RefundDraft";
  import { AllocationTable, money, PaymentDetails, StatementDetails } from "../features/finance/TraceDetails";
- 
+
 @@ -181,6 +182,9 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
    const { record, error, reload } = useFinanceRecord<RefundImpact | Refund>(fetcher, trace ? path + "/impact" : path);
    const impact = record && "refund" in record.value ? record.value : null;
@@ -276,7 +376,7 @@ index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..c9c24c2bd41cfa861ec7dad13e65d3e3
          <dt>原付款</dt><dd>{refund.original_payment_id}</dd>
          <dt>外部退款編號／確認時間</dt><dd>{refund.provider_refund_ref ?? "—"} ／ {refund.confirmed_at ?? "待確認"}</dd>
        </dl>
-+      <p>契約 {refund.contract_id} · 契約終止與出款進度分開處理。受款限原付款。</p>
++      <p>契約 {refund.contract_id} · 契約終止與出款進度分開處理。{refund.return_evidence ? "本人替代受款證據 " + refund.return_evidence : "受款限原付款。"}</p>
 +      {refund.returned_reason && <p>退回原因 {refund.returned_reason}</p>}
 +      {refund.revision_of && <a href={"#/finance/refunds/" + refund.revision_of}>前一版 {refund.revision_of}</a>}
 +      {refund.retained_payment_id && <p>保留付款 {refund.retained_payment_id}</p>}
@@ -297,7 +397,7 @@ index 4e5dd28f044f9465934e83eeb3480fc07343ae5c..c9c24c2bd41cfa861ec7dad13e65d3e3
 @@ -258,12 +277,40 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
    </section>;
  }
- 
+
 +interface Dispute {
 +  payment_id: string; notice_id: string; version: number; reply_due_at: string | null;
 +  state: "open" | "answered" | "won" | "lost"; notice_evidence_id: string; can_reply: boolean;
@@ -349,11 +449,11 @@ index 5cdf4cc8314e3ba6253aa43da75cc66b51eb657c..c2ca98db9191134b6e2675c138373aa0
 +import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
  import { addDays, attachSyntheticEvidence, fetchDevIdentities, idempotencyKey, navigate, routeParam, useViewState, type DevIdentity } from "../shell/runtime";
  import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination } from "./common";
- 
+
 @@ -430,42 +430,6 @@ export function ReconciliationScreen({ fetcher, identity }: ScreenProps) {
    return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><FinanceWorkbench state={state} onResolve={resolve} onReload={reload} /></>;
  }
- 
+
 -export function RefundScreen({ path, template, fetcher, identity }: ScreenProps) {
 -  const id = routeParam(path, template);
 -  const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
@@ -403,14 +503,14 @@ index 68c7e7bd7d2ec8d52aaf87bdc5b01bf1aec47c85..a55c88699b17010b8debc593b1af388b
          if self.config.synthetic_providers:
 -            from longhao_platform.synthetic_projections import bind_catalog_matching
 +            from longhao_platform.synthetic_projections import bind_catalog_matching, bind_refund_eligibility
- 
+
              bind_catalog_matching(self)
 +            bind_refund_eligibility(self)
          for status in statuses:
              source = DEFAULT_SOURCES.get(status.module_id)
              if (status.status == "loaded" and source is not None
 diff --git a/apps/api/src/longhao_platform/synthetic_projections.py b/apps/api/src/longhao_platform/synthetic_projections.py
-index da5d1b47cbab0cc27c434f819b220dd5c058e947..d00cb14764555b030720859460665ca8051159d5 100644
+index da5d1b47cbab0cc27c434f819b220dd5c058e947..76e7e425ef286796902e12c8ccf43f2706c85eed 100644
 --- a/apps/api/src/longhao_platform/synthetic_projections.py
 +++ b/apps/api/src/longhao_platform/synthetic_projections.py
 @@ -394,7 +394,7 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
@@ -419,7 +519,7 @@ index da5d1b47cbab0cc27c434f819b220dd5c058e947..d00cb14764555b030720859460665ca8
      from modules.commissions.ports import ConfirmedRefundBasis
 -    from modules.finance_control.traceability import refunded_on_payment
 +    from modules.finance_control.traceability import refunded_on_payment, retained_invoice_payment
- 
+
      commission_basis = world.service("M12", "revenue")
      if commission_basis is not None:
 @@ -414,15 +414,22 @@ def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) ->
@@ -429,7 +529,7 @@ index da5d1b47cbab0cc27c434f819b220dd5c058e947..d00cb14764555b030720859460665ca8
 -            return payment
 +            return payment, retained_invoice_payment(state, refund)
          return None
- 
+
 -    payment = _read(world, "M14", fully_returned)
 -    if (payment is not None and payment.application_id
 -            and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id):
@@ -449,13 +549,13 @@ index da5d1b47cbab0cc27c434f819b220dd5c058e947..d00cb14764555b030720859460665ca8
 +            replacement = retained.id
 +        payments.set_condition(world.tenant_id, payment.application_id, replacement)
 +    payments.clear_periods(world.tenant_id, payment.id)
- 
- 
+
+
  # ------------------------------------------------- research -> publication
-@@ -920,6 +927,35 @@ class _CatalogMatchingInputs:
+@@ -920,6 +927,38 @@ class _CatalogMatchingInputs:
          return replace(inputs, listings=tuple(updated(item) for item in inputs.listings))
- 
- 
+
+
 +def bind_refund_eligibility(runtime):
 +    """Connect synthetic services after discovery without depending on registration order."""
 +    from longhao_platform.synthetic_world import existing_world
@@ -481,7 +581,10 @@ index da5d1b47cbab0cc27c434f819b220dd5c058e947..d00cb14764555b030720859460665ca8
 +    contracts = world.service("M02", "service")
 +    if contracts is not None:
 +        finance.refund_timeline = contracts.refund_timeline
-+    finance.refund_policies = frozenset({"synthetic-tbd", "synthetic-finance-ux4", "synthetic-refund-v1"})
++    finance.refund_policies = frozenset({
++        "synthetic-tbd", "synthetic-finance-ux4", "synthetic-refund-v1", "refund-policy-2026.11",
++        "refund-policy-v1", "synthetic-trial-refund-v1",
++    })
 +    finance.dispute_policy = "synthetic-dispute-v1"
 +
 +
@@ -495,7 +598,7 @@ index e814cd758294e1756ad726b574ecae0b7a97a6e1..a21ab175aa0e839237ae149490b6778f
 @@ -228,6 +228,17 @@ class _Unit:
              self.load_command(state)
          return state
- 
+
 +    def has_review_origins(self) -> bool:
 +        """Allow a staged schema rollout without treating unknown links as approvals."""
 +        row = self.db.execute("""
@@ -509,7 +612,7 @@ index e814cd758294e1756ad726b574ecae0b7a97a6e1..a21ab175aa0e839237ae149490b6778f
 +
      def load_payment_eligibility(self, state):
          """Pure read-only load of payment referral links and business clearances.
- 
+
 @@ -267,6 +278,16 @@ class _Unit:
              case.payment_refs[payment_id] = row["policy_version"]
              state.case_id_by_payment[(self.tenant, payment_id)] = case_id
@@ -561,16 +664,16 @@ index 2c8dec433d27c8ad86d4830f1ad884a3a79ad2aa..96f91e1de944cde0c3c5f7df74349a51
 @@ -4,7 +4,7 @@ from __future__ import annotations
  from datetime import datetime
  from typing import Any
- 
+
 -from .domain import SYSTEM_ACTOR_ID, AmlCaseAction, AmlCaseFile, ConflictError, new_id, wire_time
 +from .domain import SYSTEM_ACTOR_ID, AmlCaseAction, AmlCaseFile, BusinessClearance, ConflictError, new_id, wire_time
  from .repository import StoreState
- 
- 
+
+
 @@ -26,6 +26,51 @@ def standing_decision_case(state: StoreState, tenant_id: str, application_id: st
      return next((row.case_id for row in rows if row.case_id and row.decision in {"approved", "denied"}), None)
- 
- 
+
+
 +def payment_decision(state: StoreState, original: AmlCaseFile) -> BusinessClearance | None:
 +    """Only the referred case or an explicit review of it can release its payment restriction."""
 +    tenant = original.tenant_id
@@ -618,7 +721,7 @@ index 2c8dec433d27c8ad86d4830f1ad884a3a79ad2aa..96f91e1de944cde0c3c5f7df74349a51
 +
  def review_is_due(state: StoreState, case: AmlCaseFile, now: datetime) -> bool:
      """The recorded date has passed on the case whose decision stands, and no review is open.
- 
+
 diff --git a/apps/api/src/modules/aml_cft/service.py b/apps/api/src/modules/aml_cft/service.py
 index 17d4fcda94b7cd60e736f9484540f5f21b1754ed..36678e6fe6944ae083ac38af35943393dc595b89 100644
 --- a/apps/api/src/modules/aml_cft/service.py
@@ -668,9 +771,9 @@ index f19d2a18b611e799d892bd14c931be3d67b61473..ed919a811071c83c3b03dadcd7febc3a
 --- a/apps/api/src/modules/contracts_entitlements/service.py
 +++ b/apps/api/src/modules/contracts_entitlements/service.py
 @@ -792,6 +792,26 @@ class ContractsEntitlementsService:
- 
+
      # ---- contracts and amendments ------------------------------------------
- 
+
 +    def refund_timeline(self, context, contract_id, customer_id):
 +        """Narrow internal projection. Finance cannot read the signed contract through this port."""
 +        self._authorize_staff(context, {"finance_operator", "finance_checker"})
@@ -695,7 +798,7 @@ index f19d2a18b611e799d892bd14c931be3d67b61473..ed919a811071c83c3b03dadcd7febc3a
          contract_id = require_uuid(contract_id, "contract_id")
          correlation_id = self._correlation(correlation_id)
 diff --git a/apps/api/src/modules/finance_control/domain.py b/apps/api/src/modules/finance_control/domain.py
-index db8afe3e43052d2387d02270b667b4e817df7136..0e40422ab8af8e2eec9bfddace5f2d1c8f85d9f2 100644
+index db8afe3e43052d2387d02270b667b4e817df7136..0f10245d0aa062e3057b3865eed0ef3ea7468f9c 100644
 --- a/apps/api/src/modules/finance_control/domain.py
 +++ b/apps/api/src/modules/finance_control/domain.py
 @@ -289,6 +289,7 @@ class Payment:
@@ -703,27 +806,29 @@ index db8afe3e43052d2387d02270b667b4e817df7136..0e40422ab8af8e2eec9bfddace5f2d1c
      updated_at: datetime = field(default_factory=utc_now)
      capture_evidence_asset_id: str | None = None
 +    dispute: dict[str, Any] | None = None
- 
+
      @property
      def intent_state(self) -> str:
-@@ -574,6 +575,12 @@ class Refund:
+@@ -574,6 +575,13 @@ class Refund:
      allocation_snapshot_id: str | None = None
      approval_evidence_asset_ids: list[str] = field(default_factory=list)
      provider_receipt_asset_id: str | None = None
 +    # Internal optimistic fence. Legacy approvals must be rechecked, never assumed exempt.
 +    approval_eligibility_version: int | None = None
 +    approval_history: list[dict[str, Any]] = field(default_factory=list)
++    return_evidence: str | None = None
 +    revision_of: str | None = None
 +    returned_reason: str | None = None
 +    retained_payment_id: str | None = None
- 
+
      def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
          return {
-@@ -585,6 +592,10 @@ class Refund:
+@@ -585,6 +593,11 @@ class Refund:
              "allowed_actions": allowed_actions,
              "customer_id": self.customer_id,
              "contract_id": self.contract_id,
-+            "refund_route": "original_payment",
++            "refund_route": "verified_return" if self.return_evidence else "original_payment",
++            "return_evidence": self.return_evidence,
 +            "revision_of": self.revision_of,
 +            "returned_reason": self.returned_reason,
 +            "retained_payment_id": self.retained_payment_id,
@@ -762,15 +867,15 @@ index c8cfb8ffd3b477509b69e476eaffa40f7400d8f0..0c418ffad022dd9d1bf595a4ed9fa366
 +    ("POST", "/finance/disputes/{payment_id}", "record_dispute"),
      ("GET", "/finance/payments/{payment_id}/refund-intent", "get_refund_intent"),
  )
- 
+
 diff --git a/apps/api/src/modules/finance_control/ports.py b/apps/api/src/modules/finance_control/ports.py
-index 2aea737fb1b1a64f01149acfe0c343300ef34e36..b05d9339438d3f4238adcb268a0a533d9c348e5d 100644
+index 2aea737fb1b1a64f01149acfe0c343300ef34e36..790f2b761f242844739e2c3620739f38105ca975 100644
 --- a/apps/api/src/modules/finance_control/ports.py
 +++ b/apps/api/src/modules/finance_control/ports.py
 @@ -5,7 +5,43 @@ from datetime import datetime
  from decimal import Decimal
  from typing import Protocol
- 
+
 -from .domain import DependencyUnavailableError
 +from .domain import ActorContext, DependencyUnavailableError
 +
@@ -809,33 +914,65 @@ index 2aea737fb1b1a64f01149acfe0c343300ef34e36..b05d9339438d3f4238adcb268a0a533d
 +                 expected_clearance_version: int | None = None,
 +                 expected_clearance_id: str | None = None) -> RefundEligibilityResult: ...
 +
- 
- 
+
+
  @dataclass(frozen=True)
-@@ -22,6 +58,10 @@ class RefundProviderPort(Protocol):
- 
+@@ -15,13 +51,26 @@ class RefundProviderResult:
+     occurred_at: datetime | None
+
+
++@dataclass(frozen=True)
++class VerifiedReturn:
++    """Trusted host record. Never accept an account or payee from a refund draft."""
++    customer_id: str
++    evidence_id: str
++    policy_version: str
++    expires_at: datetime
++
++
+ class RefundProviderPort(Protocol):
+     is_fake: bool
+
+-    def submit(self, idempotency_key: str, amount: Decimal, currency: str, reference: str) -> RefundProviderResult: ...
++    def submit(self, idempotency_key: str, amount: Decimal, currency: str, reference: str, return_evidence: str | None = None) -> RefundProviderResult: ...
+
      def query(self, idempotency_key: str) -> RefundProviderResult | None: ...
- 
+
 +    def confirms_no_submission(self, idempotency_key: str) -> bool:
 +        """Require a definitive answer for this exact key. A missing result alone is insufficient."""
 +        ...
 +
- 
+
  class FakeRefundProvider:
      """Deterministic refund provider stand-in; outcomes are injected by tests.
-@@ -38,6 +78,10 @@ class FakeRefundProvider:
+@@ -37,11 +86,16 @@ class FakeRefundProvider:
+         self._outcomes: dict[str, RefundProviderResult | str] = {}
          self._submitted: set[str] = set()
          self.submit_calls: list[str] = []
- 
++        self.return_evidence: dict[str, str | None] = {}
++
 +    def confirms_no_submission(self, idempotency_key: str) -> bool:
 +        # The synthetic provider owns its complete, process-local submission history.
 +        return idempotency_key not in self._submitted
-+
+
      def register(self, idempotency_key: str, outcome: RefundProviderResult | str) -> None:
          self._outcomes[idempotency_key] = outcome
- 
+
+-    def submit(self, idempotency_key: str, amount: Decimal, currency: str, reference: str) -> RefundProviderResult:
++    def submit(self, idempotency_key: str, amount: Decimal, currency: str, reference: str, return_evidence: str | None = None) -> RefundProviderResult:
+         self.submit_calls.append(idempotency_key)
+         if idempotency_key in self._submitted:
+             raise DependencyUnavailableError(
+@@ -49,6 +103,7 @@ class FakeRefundProvider:
+                 code="refund_provider_duplicate_submit",
+             )
+         self._submitted.add(idempotency_key)
++        self.return_evidence[idempotency_key] = return_evidence
+         outcome = self._outcomes.get(idempotency_key)
+         if outcome == "timeout":
+             return RefundProviderResult("unknown", None, None)
 diff --git a/apps/api/src/modules/finance_control/service.py b/apps/api/src/modules/finance_control/service.py
-index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63594f479d 100644
+index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..e1b91aeb84cb71cb2b0cb741fe7deb4a514e3ae7 100644
 --- a/apps/api/src/modules/finance_control/service.py
 +++ b/apps/api/src/modules/finance_control/service.py
 @@ -6,6 +6,7 @@ from dataclasses import dataclass
@@ -845,20 +982,20 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +from threading import Lock
  from typing import Any, Callable
  import re
- 
+
 @@ -64,7 +65,7 @@ from .domain import (
      wire_date,
      wire_time,
  )
 -from .ports import EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
-+from .ports import RefundEligibilityPort, EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
++from .ports import VerifiedReturn, RefundEligibilityPort, EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
  from .repository import ContractSnapshot, InMemoryRepository, StoreState
  from .traceability import (
      journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
 @@ -117,6 +118,12 @@ class _Outcome:
      error: DomainError | None = None
- 
- 
+
+
 +# Coordinate in-process calls, including separate instances over the same repository.
 +# A configured host also needs cross-process serialization and provider idempotency.
 +_ACTIVE_REFUND_LOCK = Lock()
@@ -868,7 +1005,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
  class FinanceControlService:
      """M14 command/query application service for billing, reconciliation,
      revenue recognition, refunds, accounting export and control evidence.
-@@ -136,15 +143,20 @@ class FinanceControlService:
+@@ -136,15 +143,21 @@ class FinanceControlService:
          evidence: EvidenceAssetPort,
          tax_mappings: TaxMappingPort,
          *,
@@ -886,12 +1023,13 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +        self.refund_eligibility = refund_eligibility
 +        self.refund_policies: frozenset[str] = frozenset()
 +        self.dispute_policy: str | None = None
++        self.verified_returns: dict[tuple[str, str, str], VerifiedReturn] = {}
 +        self.refund_timeline: Callable | None = None
          self.refund_provider = refund_provider
          self.settlement_statements = settlement_statements
          self.evidence = evidence
-@@ -320,7 +332,7 @@ class FinanceControlService:
- 
+@@ -320,7 +333,7 @@ class FinanceControlService:
+
      def receive_payment_webhook(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
          self._authorize(context, {PAYMENT_ADAPTER}, require_service=True)
 -        self._body(body, {"event_id", "provider_transaction_ref", "payment_intent_id", "status", "amount", "provider_occurred_at", "evidence_asset_id"}, {"event_id", "provider_transaction_ref", "payment_intent_id", "status", "amount", "provider_occurred_at", "evidence_asset_id"})
@@ -899,19 +1037,19 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
          event_id = require_uuid(body["event_id"], "event_id")
          payment_intent_id = require_uuid(body["payment_intent_id"], "payment_intent_id")
          evidence_asset_id = require_uuid(body["evidence_asset_id"], "evidence_asset_id")
-@@ -349,6 +361,11 @@ class FinanceControlService:
+@@ -349,6 +362,11 @@ class FinanceControlService:
                  raise NotFoundError("payment intent was not found")
- 
+
              incoming_status = body["status"]
 +            due = body.get("reply_due_at")
 +            if due is not None:
 +                due = parse_time(due, "reply_due_at")
 +                if incoming_status != "disputed" or due <= provider_occurred_at:
 +                    raise ValidationError("invalid dispute deadline")
- 
+
              def quarantine() -> _Outcome:
                  state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "quarantined", "payment_id": payment.id}
-@@ -391,6 +408,13 @@ class FinanceControlService:
+@@ -391,6 +409,13 @@ class FinanceControlService:
                  if payment.invoice_id:
                      invoice = state.invoices.get((context.tenant_id, payment.invoice_id))
                      if invoice:
@@ -925,7 +1063,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
                          invoice.paid_amount += amount
                          invoice.updated_at = now
                          if invoice.status == "issued" and invoice.paid_amount >= invoice.total_amount:
-@@ -443,7 +467,10 @@ class FinanceControlService:
+@@ -443,7 +468,10 @@ class FinanceControlService:
                      },
                      now=now,
                  )
@@ -937,7 +1075,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
                  if payment.status == incoming_status:
                      # the same business fact redelivered under a new event_id; no-op
                      state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "accepted", "payment_id": payment.id}
-@@ -451,6 +478,14 @@ class FinanceControlService:
+@@ -451,6 +479,14 @@ class FinanceControlService:
                      return _Outcome(self._callback_receipt_api(receipt), 202, "payment", payment.id, payment.version, classification="customer_confidential")
                  payment.version += 1
                  payment.updated_at = now
@@ -952,10 +1090,10 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
                  payment.status = incoming_status
              state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "accepted", "payment_id": payment.id}
              receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "accepted", "received_at": now, "correlation_id": correlation_id}
-@@ -458,6 +493,65 @@ class FinanceControlService:
- 
+@@ -458,6 +494,65 @@ class FinanceControlService:
+
          return self._run_command(context, "receive_payment_webhook", idempotency_key, body, correlation_id, mutate)
- 
+
 +    def list_disputes(self, context: ActorContext) -> ServiceResponse:
 +        self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
 +        def read(state):
@@ -1018,10 +1156,10 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
      def import_settlement(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
          self._authorize(context, {FINANCE_OPERATOR})
          self._body(
-@@ -650,7 +744,16 @@ class FinanceControlService:
+@@ -650,7 +745,16 @@ class FinanceControlService:
              self._audit(state, context, "get_payment_trace", "payment", payment_id, correlation_id, "success", "customer_confidential")
              return ServiceResponse(value)
- 
+
 -        return self.repository.atomic(query)
 +        response = self.repository.atomic(query)
 +        self._attach_timeline(context, response.data)
@@ -1033,10 +1171,10 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +            timeline = self.refund_timeline(context, invoice["contract_id"], invoice["customer_id"])
 +            if timeline:
 +                trace["refund_timeline"] = timeline
- 
+
      def get_reconciliation_source(self, context: ActorContext, item_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
          self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
-@@ -1126,7 +1229,8 @@ class FinanceControlService:
+@@ -1126,7 +1230,8 @@ class FinanceControlService:
                  elif intent.status == "accepted" and refund_id and receipt.response_status == 201 and not receipt.error:
                      refund = state.refunds.get((tenant, refund_id))
                      if refund and refund.id == refund_id and self._matches_refund(intent, command, refund, receipt):
@@ -1046,10 +1184,10 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
              self._audit(state, context, "get_refund_intent", "payment", intent.payment_id, correlation_id,
                          "success", "customer_confidential")
              return ServiceResponse(result)
-@@ -1137,6 +1241,61 @@ class FinanceControlService:
+@@ -1137,6 +1242,72 @@ class FinanceControlService:
              self._audit_failure(context, "get_refund_intent", correlation_id, exc.code)
              raise
- 
+
 +    @staticmethod
 +    def _refundable_payment(state: StoreState, tenant_id: str, payment_id: str) -> Payment:
 +        payment = state.payments.get((tenant_id, payment_id))
@@ -1090,7 +1228,18 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +                return key
 +        return None
 +
++    def _return_evidence(self, payment, failed_id, policy):
++        proof = self.verified_returns.get((payment.tenant_id, payment.id, failed_id))
++        if (not proof or proof.customer_id != payment.customer_id or proof.policy_version != policy
++                or proof.expires_at.tzinfo is None or proof.expires_at <= self._clock()
++                or not self.evidence.exists(payment.tenant_id, proof.evidence_id)):
++            raise ConflictError("verified return unavailable", code="refund_route_unverified")
++        return require_uuid(proof.evidence_id, "return_evidence")
++
 +    def _verify_terms(self, state, payment, refund):
++        if refund.return_evidence and self._return_evidence(
++                payment, refund.revision_of, refund.calculation_policy_version) != refund.return_evidence:
++            raise ConflictError("verified return changed", code="refund_route_unverified")
 +        if refund.calculation_policy_version not in self.refund_policies:
 +            raise ConflictError("refund formula requires approval", code="refund_policy_pending")
 +        if (payment.customer_id != refund.customer_id or not payment.provider_transaction_id or not payment.paid_at
@@ -1108,12 +1257,12 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
      def _refund_request(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str,
                          correlation_id: str | None, preview: bool, intent_key: str | None = None,
                          intent_digest: str | None = None, wire_body: bytes | None = None) -> ServiceResponse:
-@@ -1145,15 +1304,15 @@ class FinanceControlService:
+@@ -1145,15 +1316,15 @@ class FinanceControlService:
              self._intent_maker(context)
          self._body(
              body,
 -            {"customer_id", "contract_id", "original_payment_id", "case_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id", "preview_sha256"},
-+            {"revision_of", "revision_version", "customer_id", "contract_id", "original_payment_id", "case_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id", "preview_sha256"},
++            {"use_verified_return", "revision_of", "revision_version", "customer_id", "contract_id", "original_payment_id", "case_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id", "preview_sha256"},
              {"customer_id", "contract_id", "original_payment_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id"},
          )
          if intent_key is not None:
@@ -1128,9 +1277,9 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
          customer_id = require_uuid(body["customer_id"], "customer_id")
          contract_id = require_uuid(body["contract_id"], "contract_id")
          original_payment_id = require_uuid(body["original_payment_id"], "original_payment_id")
-@@ -1171,11 +1330,7 @@ class FinanceControlService:
+@@ -1171,11 +1342,7 @@ class FinanceControlService:
          now = self._clock()
- 
+
          def mutate(state: StoreState) -> _Outcome:
 -            payment = state.payments.get((context.tenant_id, original_payment_id))
 -            if payment is None:
@@ -1141,7 +1290,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
              if payment.customer_id != customer_id:
                  raise ValidationError("customer_id does not match the original payment", field_name="customer_id")
              if currency != payment.currency:
-@@ -1185,15 +1340,22 @@ class FinanceControlService:
+@@ -1185,15 +1352,27 @@ class FinanceControlService:
              invoice = state.invoices.get((context.tenant_id, payment.invoice_id))
              if invoice is None:
                  raise ConflictError("original payment invoice was not found", code="payment_invoice_not_found")
@@ -1162,6 +1311,11 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +                        or not (previous.returned_reason or previous.status == "failed")
 +                        or any(r.tenant_id == context.tenant_id and r.revision_of == previous.id for r in state.refunds.values())):
 +                    raise ConflictError("refund cannot be revised", code="refund_revision_invalid")
++            return_evidence = None
++            if "use_verified_return" in body:
++                if body["use_verified_return"] is not True or not previous or previous.status != "failed":
++                    raise ValidationError("verified return requires a failed original")
++                return_evidence = self._return_evidence(payment, previous.id, body["calculation_policy_version"])
 +            active = [r for (tenant, _), r in state.refunds.items()
 +                      if tenant == context.tenant_id and r.original_payment_id == payment.id and r.status not in {"rejected", "closed"}]
 +            already_requested = sum((r.requested_amount for r in active if r is not previous), Decimal("0"))
@@ -1172,10 +1326,10 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
              if invoice.contract_id != contract_id or invoice.customer_id != customer_id:
                  raise ValidationError("contract or customer does not match the original invoice",
                                        code="refund_contract_mismatch", field_name="contract_id")
-@@ -1221,7 +1383,20 @@ class FinanceControlService:
+@@ -1221,7 +1400,20 @@ class FinanceControlService:
              if total != requested_amount:
                  raise ValidationError("allocation amounts must sum to requested_amount", field_name="allocations")
- 
+
 -            validate_refund_allocations(state, invoice, allocations, check_prepaid_split=preview or "preview_sha256" in body)
 +            duplicate = body["reason_code"] == "duplicate_charge"
 +            retained = self._retained_capture(state, payment, invoice, requested_amount, allocations) if duplicate else None
@@ -1194,11 +1348,12 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
              remaining = money_to_api(payment.amount - already_requested, currency)
              source = {
                  "customer_id": customer_id, "contract_id": contract_id, "original_payment_id": payment.id,
-@@ -1230,8 +1405,15 @@ class FinanceControlService:
+@@ -1230,8 +1422,16 @@ class FinanceControlService:
                  "allocations": [row.to_api() for row in allocations],
                  "calculation_policy_version": str(body["calculation_policy_version"])[:80],
                  "policy_status": "TBD",
 +                "service_periods": periods,
++                "return_evidence": return_evidence,
 +                "retained_payment_id": retained,
 +                "revision_of": previous.id if previous else None,
 +                "revision_version": previous.version if previous else None,
@@ -1211,10 +1366,11 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
              if preview:
                  if intent_key is not None:
                      slot = (context.tenant_id, intent_key)
-@@ -1262,9 +1444,15 @@ class FinanceControlService:
+@@ -1262,9 +1462,16 @@ class FinanceControlService:
                  prepared_by=context.actor_id,
                  case_id=case_id,
                  preview_sha256=body.get("preview_sha256"),
++                return_evidence=return_evidence,
 +                revision_of=previous.id if previous else None,
 +                retained_payment_id=retained,
                  created_at=now,
@@ -1227,10 +1383,10 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
              state.refunds[(context.tenant_id, refund_id)] = refund
              state.refund_idempotency_index[(context.tenant_id, idempotency_key)] = refund_id
              return _Outcome(refund.to_api(self._refund_actions(refund, context)), 201, "refund", refund_id, refund.version, classification="customer_confidential")
-@@ -1382,20 +1570,106 @@ class FinanceControlService:
+@@ -1382,20 +1589,106 @@ class FinanceControlService:
                  "journal": journal_view(journal) if journal else None,
              }, etag=self._etag(refund.version))
- 
+
 -        return self.repository.atomic(query)
 +        response = self.repository.atomic(query)
 +        self._attach_timeline(context, response.data["source"])
@@ -1295,7 +1451,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +        if approval is not None and (version, identifier) != (approval.approval_eligibility_version, expected_id):
 +            raise blocked
 +        return version, identifier
- 
+
      def approve_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
          refund_id = require_uuid(refund_id, "refund_id")
          self._authorize(context, {FINANCE_CHECKER})
@@ -1311,7 +1467,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
                  raise ValidationError("evidence_asset_ids contains an unknown asset", code="evidence_not_found", field_name="evidence_asset_ids")
          correlation_id = self._correlation(correlation_id)
          now = self._clock()
- 
+
 +        def pending_payment(state: StoreState) -> str | None:
 +            if (context.tenant_id, context.actor_id, "approve_refund", idempotency_key) in state.idempotency:
 +                return None
@@ -1335,7 +1491,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
          def mutate(state: StoreState) -> _Outcome:
              refund = self._stored_refund(state, context.tenant_id, refund_id)
              self._cas(refund.version, expected_version)
-@@ -1403,6 +1677,17 @@ class FinanceControlService:
+@@ -1403,6 +1696,17 @@ class FinanceControlService:
                  raise ForbiddenError("the approver must differ from the preparer", code="maker_checker_violation")
              if refund.status != "approval_pending":
                  raise ConflictError("refund is not awaiting approval", code="refund_not_pending")
@@ -1353,7 +1509,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
              refund.version += 1
              refund.updated_at = now
              if body["decision"] == "approve":
-@@ -1410,8 +1695,16 @@ class FinanceControlService:
+@@ -1410,8 +1714,16 @@ class FinanceControlService:
                  refund.approved_by = context.actor_id
                  refund.approved_amount = refund.requested_amount
                  refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
@@ -1368,9 +1524,9 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +                if body["decision"] == "request_changes":
 +                    refund.returned_reason = str(body["reason_code"])[:80]
              return _Outcome(refund.to_api(self._refund_actions(refund, context)), 200, "refund", refund.id, refund.version, classification="customer_confidential")
- 
+
          return self._run_command(context, "approve_refund", idempotency_key, {"refund_id": refund_id, **body}, correlation_id, mutate)
-@@ -1419,6 +1712,25 @@ class FinanceControlService:
+@@ -1419,6 +1731,25 @@ class FinanceControlService:
      def execute_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
          refund_id = require_uuid(refund_id, "refund_id")
          self._authorize(context, {REFUND_SERVICE}, require_service=True)
@@ -1396,10 +1552,10 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
          self._body(body, {"approval_record_id", "original_payment_id", "provider_idempotency_key", "last_provider_status"}, {"approval_record_id", "original_payment_id", "provider_idempotency_key", "last_provider_status"})
          approval_record_id = require_uuid(body["approval_record_id"], "approval_record_id")
          original_payment_id = require_uuid(body["original_payment_id"], "original_payment_id")
-@@ -1448,12 +1760,9 @@ class FinanceControlService:
+@@ -1448,12 +1779,9 @@ class FinanceControlService:
                  raise replay.error
              return ServiceResponse(replay.response_value, replay.response_status, None, True)
- 
+
 -        # Phase 1: durably commit the provider idempotency key and a "submitted" marker
 -        # *before* calling the refund provider. If the process crashes or the call times
 -        # out after this point, the key survives (unlike inside repository.atomic(), which
@@ -1412,7 +1568,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
              refund = self._stored_refund(state, context.tenant_id, refund_id)
              self._cas(refund.version, expected_version)
              if refund.approved_by == context.actor_id:
-@@ -1464,40 +1773,110 @@ class FinanceControlService:
+@@ -1464,40 +1792,113 @@ class FinanceControlService:
                  raise ValidationError("original_payment_id does not match this refund", field_name="original_payment_id")
              if refund.status not in {"approved", "submitted", "reconciliation_required"}:
                  raise ConflictError("refund is not in an executable state", code="refund_not_executable")
@@ -1450,7 +1606,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 -                refund.status = "submitted"
 +            refund.status = "submitted"
              return refund
- 
+
 +        def invalidate_approval(state: StoreState) -> None:
 +            refund, _ = check(state)
 +            if refund.status not in {"approved", "submitted"}:
@@ -1511,14 +1667,17 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +                    self._verify_terms(state, payment, current)
 +
 +                self.repository.read(still_reserved)
-+                result = self.refund_provider.submit(provider_key, prepared.approved_amount or prepared.requested_amount, prepared.currency, prepared.original_payment_id)
++                result = self.refund_provider.submit(
++                    provider_key, prepared.approved_amount or prepared.requested_amount,
++                    prepared.currency, prepared.original_payment_id, prepared.return_evidence,
++                )
 +            elif original.provider_idempotency_key is None:
 +                # No receipt links an already-used provider key to this refund.
 +                raise ConflictError("unexpected provider record", code="provider_idempotency_key_mismatch")
          except DomainError as exc:
              self._audit_failure(context, "execute_refund", correlation_id, exc.code)
              raise
- 
+
 -        # Phase 2: the provider call itself happens with no open transaction.
 -        known = self.refund_provider.query(provider_key)
 -        if known is None:
@@ -1541,7 +1700,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
                  refund.version += 1
                  refund.updated_at = now
                  if result.status == "confirmed":
-@@ -1552,7 +1931,12 @@ class FinanceControlService:
+@@ -1552,7 +1953,12 @@ class FinanceControlService:
              refund = state.refunds.get((context.tenant_id, refund_id))
              if refund is None:
                  raise NotFoundError("refund was not found")
@@ -1555,9 +1714,9 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
                  # terminal (confirmed/accounting_adjusted/closed/rejected) or never executed
                  # (requested/approval_pending/approved without an execute_refund call yet)
                  state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "quarantined", "refund_id": refund.id}
-@@ -1560,13 +1944,11 @@ class FinanceControlService:
+@@ -1560,13 +1966,11 @@ class FinanceControlService:
                  return _Outcome(self._callback_receipt_api(receipt), 202, "refund", refund.id, refund.version)
- 
+
              if body["status"] == "confirmed":
 -                if amount != (refund.approved_amount or refund.requested_amount) or currency != refund.currency:
 -                    state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "quarantined", "refund_id": refund.id}
@@ -1571,7 +1730,7 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
                  refund.version += 1
                  refund.updated_at = now
                  refund.status = "failed"
-@@ -1621,7 +2003,9 @@ class FinanceControlService:
+@@ -1621,7 +2025,9 @@ class FinanceControlService:
          if payment is not None:
              payment.version += 1
              payment.updated_at = now
@@ -1579,10 +1738,10 @@ index 807b68dcf5e137b95ec8652d7b45f2634f5b2984..4a7b743eb5ec6374a613e434bf0d1e63
 +            # The provider receipt settles the refund, not the payment dispute.
 +            if payment.status != "disputed":
 +                payment.status = "refunded" if refunded_on_payment(state, payment) >= payment.amount else "paid"
- 
+
          self._emit(
              state,
-@@ -2610,6 +2994,8 @@ class FinanceControlService:
+@@ -2610,6 +3016,8 @@ class FinanceControlService:
      @staticmethod
      def _refund_actions(refund: Refund, context: ActorContext) -> list[str]:
          actions: list[str] = []
@@ -1596,14 +1755,14 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..d3d6868fc79880a2a86d7a2502a980a8
 --- a/apps/api/src/modules/finance_control/traceability.py
 +++ b/apps/api/src/modules/finance_control/traceability.py
 @@ -3,7 +3,7 @@ from __future__ import annotations
- 
+
  from decimal import Decimal
- 
+
 -from .domain import ConflictError, Invoice, NotFoundError, Payment, RefundAllocation, ValidationError, money_to_api, wire_date, wire_time
 +from .domain import ConflictError, Invoice, NotFoundError, Payment, Refund, RefundAllocation, ValidationError, money_to_api, wire_date, wire_time
  from .ports import SettlementLine
  from .repository import StoreState
- 
+
 @@ -33,7 +33,7 @@ def invoice_refunds(state: StoreState, invoice: Invoice):
      paid_ids = {row.id for (tenant, _), row in state.payments.items()
                  if tenant == invoice.tenant_id and row.invoice_id == invoice.id}
@@ -1611,12 +1770,12 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..d3d6868fc79880a2a86d7a2502a980a8
 -        if tenant == invoice.tenant_id and refund.original_payment_id in paid_ids and refund.status != "rejected":
 +        if tenant == invoice.tenant_id and refund.original_payment_id in paid_ids and refund.status not in {"rejected", "closed"}:
              yield refund
- 
- 
+
+
 @@ -43,12 +43,49 @@ def invoice_allocations(state: StoreState, invoice: Invoice, *, confirmed_only:
              yield from refund.allocations
- 
- 
+
+
 +def retained_invoice_payment(state: StoreState, refund: Refund) -> Payment | None:
 +    """A full confirmed return of one of two captures must not consume the other receipt.
 +
@@ -1662,11 +1821,11 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..d3d6868fc79880a2a86d7a2502a980a8
 +                    if refund.confirmed_at is not None and retained_invoice_payment(state, refund) is None
 +                    for row in refund.allocations), ZERO)
      return max(paid_untaxed - recognized - unearned, ZERO)
- 
- 
+
+
 @@ -63,9 +100,10 @@ def prepaid_after_refund_hold(state: StoreState, invoice: Invoice) -> Decimal |
- 
- 
+
+
  def validate_refund_allocations(
 -    state: StoreState, invoice: Invoice, allocations: list[RefundAllocation], *, check_prepaid_split: bool,
 +    state: StoreState, invoice: Invoice, allocations: list[RefundAllocation], *, check_prepaid_split: bool, exclude: str | None = None,
@@ -1691,16 +1850,19 @@ index 40a3aec9eab61ef92fa5c8be1d8aba94e58660f8..d3d6868fc79880a2a86d7a2502a980a8
          "paid_at": wire_time(payment.paid_at) if payment.paid_at else None,
 diff --git a/database/proposals/ux-v5/refund/lifecycle.sql b/database/proposals/ux-v5/refund/lifecycle.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ee514a719e1b99829471cd73f93a5d5c7508ac0
+index 0000000000000000000000000000000000000000..93e7ae06ddd80f530b8e61f783c165363b027fc9
 --- /dev/null
 +++ b/database/proposals/ux-v5/refund/lifecycle.sql
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,31 @@
 +-- Apply once after the M14 supplement. No inference of clearance for legacy approvals.
 +BEGIN;
 +ALTER TABLE finance.refund
 +  ADD COLUMN approval_eligibility_version bigint CHECK (approval_eligibility_version >= 0),
 +  ADD COLUMN approval_history jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(approval_history) = 'array'),
 +  ADD COLUMN revision_of uuid,
++  ADD COLUMN return_evidence uuid,
++  ADD FOREIGN KEY (tenant_id, return_evidence) REFERENCES core.object_asset(tenant_id, id),
++  ADD CHECK (return_evidence IS NULL OR revision_of IS NOT NULL),
 +  ADD COLUMN returned_reason varchar(80),
 +  ADD COLUMN retained_payment_id uuid,
 +  ADD FOREIGN KEY (tenant_id, revision_of) REFERENCES finance.refund(tenant_id, id),
@@ -1713,6 +1875,7 @@ index 0000000000000000000000000000000000000000..4ee514a719e1b99829471cd73f93a5d5
 +BEGIN
 +  IF EXISTS (SELECT FROM jsonb_array_elements(OLD.approval_history) WITH ORDINALITY AS e(item,n)
 +             WHERE NEW.approval_history -> (n::integer - 1) IS DISTINCT FROM item)
++     OR OLD.return_evidence IS DISTINCT FROM NEW.return_evidence
 +     OR OLD.revision_of IS DISTINCT FROM NEW.revision_of
 +     OR OLD.retained_payment_id IS DISTINCT FROM NEW.retained_payment_id THEN
 +    RAISE EXCEPTION 'immutable refund evidence' USING ERRCODE = '23514';
@@ -1849,6 +2012,45 @@ index 0000000000000000000000000000000000000000..e461f704c536ac08e12d4585c93f9904
 +    posted = demo.call("finance-checker","GET",endpoint).body
 +    assert sum(r["adjustment"] is not None for r in posted["items"])==count>0
 +    print("Commission adjustments attached to original run, each replay idempotent",count)
+diff --git a/qa/test_ux_v4_analytics.py b/qa/test_ux_v4_analytics.py
+index 3f3c88dc794799de1f3bf10418cf2a3ab7296c65..3a8db88206e23b7a951fb4a7b3614f99c14ba6d2 100644
+--- a/qa/test_ux_v4_analytics.py
++++ b/qa/test_ux_v4_analytics.py
+@@ -178,7 +178,7 @@ def test_uses_real_m14_batches_and_refund_evidence_without_guessing_costs(module
+     refund_id = summary["finance"]["refund_id"]
+     request = seeder.call("finance-operator", "GET", f"/finance/refunds/{refund_id}")
+     approve = seeder.call("finance-checker", "POST", f"/finance/refunds/{refund_id}/approval",
+-                          {"decision": "approve", "reason_code": "synthetic_reconciliation"}, etag=request.etag)
++                          {"decision": "approve", "reason_code": "synthetic_reconciliation", "evidence_asset_ids": [seeder.asset("synthetic independent review").asset_id]}, etag=request.etag)
+     seeder.call("refund-service", "POST", f"/finance/refunds/{refund_id}/execution", {
+         "approval_record_id": refund_id, "original_payment_id": request.body["original_payment_id"],
+         "provider_idempotency_key": "synthetic-kpi-refund-execution", "last_provider_status": "not_submitted",
+diff --git a/qa/test_ux_v4_recovery.py b/qa/test_ux_v4_recovery.py
+index 60569d2e3c6d7b6ecba8cd2e9a55a147a7530d53..92ad0330f052746036deb4857c6491af94ba6807 100644
+--- a/qa/test_ux_v4_recovery.py
++++ b/qa/test_ux_v4_recovery.py
+@@ -589,7 +589,7 @@ def test_refund_timeout_queries_same_key_without_resubmitting_and_accounts_once(
+     assert original.status_code == 200
+     approved = client.post(f"/api/v1/finance/refunds/{original_id}/approval", headers={
+         **auth("finance-checker"), "Idempotency-Key": "approve-original-refund", "If-Match": original.headers["etag"],
+-    }, json={"decision": "approve", "reason_code": "synthetic_approval"})
++    }, json={"decision": "approve", "reason_code": "synthetic_approval", "evidence_asset_ids": [Seeder(client, world).asset("synthetic independent review").asset_id]})
+     assert approved.status_code == 200, approved.json()
+     provider_key, correlation = f"refund-original:{original_id}", str(uuid4())
+     provider.register(provider_key, "timeout")
+diff --git a/qa/test_ux_v4_uat.py b/qa/test_ux_v4_uat.py
+index 73b61ee6344539c5c2c0a9b4a66172dc526a830f..22db849682ded174c494b273f2dcf1dd82d5844c 100644
+--- a/qa/test_ux_v4_uat.py
++++ b/qa/test_ux_v4_uat.py
+@@ -109,7 +109,7 @@ def recover_refund(s, refund_id, payment_id):
+     original = s.call("finance-operator", "GET", path)
+     assert original.body["original_payment_id"] == payment_id
+     approval = s.call("finance-checker", "POST", path + "/approval", {
+-        "decision": "approve", "reason_code": "synthetic_approval",
++        "decision": "approve", "reason_code": "synthetic_approval", "evidence_asset_ids": [s.asset("synthetic independent review").asset_id],
+     }, etag=original.etag)
+     provider = s.service("M14", "refund_provider")
+     key = f"synthetic-uat:{refund_id}"
 diff --git a/qa/test_ux_v5_refund.py b/qa/test_ux_v5_refund.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..9678347d9b3dc98bc8a55ff74a99dd5ed3b4aad5
@@ -2319,7 +2521,7 @@ index 4b6da8107f296feedef3e3c0f3ef2510e39591d1..9c1c94206d98aba294d5a8e89174d8f9
 @@ -1,7 +1,7 @@
  """DEV-9. Synthetic identities, synthetic immutable originals and disposable PG only."""
  from __future__ import annotations
- 
+
 -from contextlib import contextmanager
 +from contextlib import contextmanager, nullcontext
  from dataclasses import asdict, replace
@@ -2330,12 +2532,12 @@ index 4b6da8107f296feedef3e3c0f3ef2510e39591d1..9c1c94206d98aba294d5a8e89174d8f9
  from types import SimpleNamespace
  from uuid import UUID, uuid4
 +from unittest.mock import patch
- 
+
  import psycopg
  from psycopg.conninfo import make_conninfo
 @@ -66,9 +67,11 @@ def test_production_requires_explicit_postgres(monkeypatch):
- 
- 
+
+
  @contextmanager
 -def _cluster():
 +def _cluster(*, reopen_root=None):
@@ -2365,10 +2567,10 @@ index 4b6da8107f296feedef3e3c0f3ef2510e39591d1..9c1c94206d98aba294d5a8e89174d8f9
 +            cleanup = "delete" if reopen_root is None else "stop"
 +            with pgserver.get_server(str(Path(root) / "data"), cleanup_mode=cleanup) as server:
                  yield server.get_uri()
- 
- 
+
+
 @@ -165,7 +170,13 @@ def _service(dsn, folder, crash=None, store=None, *, original_payments=None, clo
- 
+
  @pytest.fixture
  def pg(tmp_path):
 -    with _cluster() as uri, psycopg.connect(uri, autocommit=True) as db:
@@ -2384,8 +2586,8 @@ index 4b6da8107f296feedef3e3c0f3ef2510e39591d1..9c1c94206d98aba294d5a8e89174d8f9
              db.execute(migration.read_text())
 @@ -188,6 +199,12 @@ def pg(tmp_path):
          yield SimpleNamespace(db=db, dsn=dsn, folder=tmp_path, service=lambda: _service(dsn, tmp_path))
- 
- 
+
+
 +def install_review_origins(db):
 +    """Only the proposed review-link tests opt into DDL outside the migration set."""
 +    if db.execute("SELECT to_regclass('aml.case_review_origin')").fetchone() == (None,):
@@ -2404,7 +2606,7 @@ index 4b6da8107f296feedef3e3c0f3ef2510e39591d1..9c1c94206d98aba294d5a8e89174d8f9
                  pg.dsn, pg.folder, original_payments=original_payments, clock=clock,
              ),
 @@ -885,6 +903,8 @@ def test_decision_not_to_file_is_read_back_and_binds_to_the_drafts_it_judged(eit
- 
+
  def test_refund_payment_eligibility_persists_across_two_reads_and_restart(either):
      """Fresh repository/service per read proves persistence across restart on both memory and PG16."""
 +    if hasattr(either, "db"):
@@ -2817,7 +3019,7 @@ index 4f99adbce374555aa1eb8a72d89dc231287066ab..bda78f3a65863a7ac8d5da264c6ae802
 +from types import SimpleNamespace
  from uuid import uuid4
  import sys
- 
+
 @@ -67,7 +68,21 @@ def m14(clock):
      evidence = FakeEvidenceAssets()
      tax_mappings = FakeTaxMappings()
@@ -2848,19 +3050,19 @@ index 4f99adbce374555aa1eb8a72d89dc231287066ab..bda78f3a65863a7ac8d5da264c6ae802
 +            paid_at=utc_now(),
          )
          state.payment_provider_index[(tenant, provider, provider_transaction_id)] = payment_id
- 
+
 diff --git a/tests/modules/finance_control/test_m14_uat.py b/tests/modules/finance_control/test_m14_uat.py
-index 4656dafddca7b6c9a302ab579b18e44388a4a89b..7848275e6a0b0939035ee188dcd9f6e37f7d4067 100644
+index 4656dafddca7b6c9a302ab579b18e44388a4a89b..2893f8ba37b266e311dc8ca35b1ac4858c0e7af3 100644
 --- a/tests/modules/finance_control/test_m14_uat.py
 +++ b/tests/modules/finance_control/test_m14_uat.py
 @@ -320,7 +320,7 @@ def test_uat_m14_005_refund_maker_checker_executor_separation_of_duties(m14, ope
          service.approve_refund(maker_as_checker, refund["id"], {"decision": "approve", "reason_code": "self"}, expected_version=1, idempotency_key="idem-approve-005-bad")
      assert excinfo.value.code == "maker_checker_violation"
- 
+
 -    approved = service.approve_refund(checker, refund["id"], {"decision": "approve", "reason_code": "ok"}, expected_version=1, idempotency_key="idem-approve-005-ok").data
 +    approved = service.approve_refund(checker, refund["id"], {"evidence_asset_ids": [EV4], "decision": "approve", "reason_code": "ok"}, expected_version=1, idempotency_key="idem-approve-005-ok").data
      assert approved["state"] == "approved"
- 
+
      # a non-service identity cannot execute
 @@ -411,7 +411,7 @@ def test_uat_m14_006_refund_timeout_queries_before_resubmitting(m14, operator, c
          },
@@ -2868,7 +3070,7 @@ index 4656dafddca7b6c9a302ab579b18e44388a4a89b..7848275e6a0b0939035ee188dcd9f6e3
      ).data
 -    approved = service.approve_refund(checker, refund["id"], {"decision": "approve", "reason_code": "ok"}, expected_version=1, idempotency_key="idem-approve-006").data
 +    approved = service.approve_refund(checker, refund["id"], {"evidence_asset_ids": [EV1], "decision": "approve", "reason_code": "ok"}, expected_version=1, idempotency_key="idem-approve-006").data
- 
+
      m14["refund_provider"].register("prov-key-006", "timeout")
      exec_body = {"approval_record_id": refund["id"], "original_payment_id": payment_id, "provider_idempotency_key": "prov-key-006", "last_provider_status": "not_submitted"}
 @@ -451,7 +451,7 @@ def test_uat_m14_006b_refund_timeout_retry_with_a_new_provider_key_is_rejected(m
@@ -2877,7 +3079,7 @@ index 4656dafddca7b6c9a302ab579b18e44388a4a89b..7848275e6a0b0939035ee188dcd9f6e3
      ).data
 -    approved = service.approve_refund(checker, refund["id"], {"decision": "approve", "reason_code": "ok"}, expected_version=1, idempotency_key="idem-approve-006b").data
 +    approved = service.approve_refund(checker, refund["id"], {"evidence_asset_ids": [EV5], "decision": "approve", "reason_code": "ok"}, expected_version=1, idempotency_key="idem-approve-006b").data
- 
+
      # no outcome registered for this key at all -> a genuine, unresolved provider timeout
      exec_body_1 = {"approval_record_id": refund["id"], "original_payment_id": payment_id, "provider_idempotency_key": "prov-timeout-key-1", "last_provider_status": "not_submitted"}
 @@ -491,7 +491,7 @@ def test_execute_refund_does_not_double_finalize_when_webhook_confirms_during_pr
@@ -2886,9 +3088,20 @@ index 4656dafddca7b6c9a302ab579b18e44388a4a89b..7848275e6a0b0939035ee188dcd9f6e3
      ).data
 -    approved = service.approve_refund(checker, refund["id"], {"decision": "approve", "reason_code": "ok"}, expected_version=1, idempotency_key="idem-approve-race-001").data
 +    approved = service.approve_refund(checker, refund["id"], {"evidence_asset_ids": [EV3], "decision": "approve", "reason_code": "ok"}, expected_version=1, idempotency_key="idem-approve-race-001").data
- 
+
      class RacingRefundProvider:
          is_fake = True
+@@ -499,8 +499,8 @@ def test_execute_refund_does_not_double_finalize_when_webhook_confirms_during_pr
+         def __init__(self, inner):
+             self._inner = inner
+
+-        def submit(self, idempotency_key, amount, currency, reference):
+-            result = self._inner.submit(idempotency_key, amount, currency, reference)
++        def submit(self, idempotency_key, amount, currency, reference, return_evidence):
++            result = self._inner.submit(idempotency_key, amount, currency, reference, return_evidence)
+             # the provider's own webhook beats execute_refund's Phase 3 commit back to the service
+             webhook = {
+                 "event_id": str(uuid4()), "refund_id": refund["id"], "provider_refund_ref": result.provider_refund_ref,
 @@ -763,7 +763,7 @@ def test_uat_m14_012_control_exception_restore_drill_requires_independent_closur
          },
          idempotency_key="idem-refund-012",
@@ -3003,6 +3216,58 @@ index 0000000000000000000000000000000000000000..06fdb188f1b71eac3045da44765653a1
 +    state.payments[TENANT, refund.original_payment_id].status = "paid"
 +    assert retained_invoice_payment(state, refund) is None
 +    assert prepaid_remaining(state, invoice) == prepaid_after_refund_hold(state, invoice) == Decimal("75")
+diff --git a/tests/modules/recovery/test_ux5_command_recovery.py b/tests/modules/recovery/test_ux5_command_recovery.py
+index 91626a7e34e7375307acc904f5e3e8d1b55fb6de..dc7dceeb4ee2515e87cf073a19700f63c8ae2533 100644
+--- a/tests/modules/recovery/test_ux5_command_recovery.py
++++ b/tests/modules/recovery/test_ux5_command_recovery.py
+@@ -120,7 +120,7 @@ def test_refund_observation_cannot_pay_again_post_a_journal_or_reactivate_entitl
+     actor = "finance-operator"
+     source = seed.call(actor, "GET", route)
+     approval = seed.call("finance-checker", "POST", route + "/approval", {
+-        "decision": "approve", "reason_code": "synthetic_approval",
++        "decision": "approve", "reason_code": "synthetic_approval", "evidence_asset_ids": [seed.asset("synthetic independent review").asset_id],
+     }, etag=source.etag)
+     provider = seed.service("M14", "refund_provider")
+     assert provider.is_fake
+diff --git a/tests/modules/recovery/test_ux5_remaining_gap_fix.py b/tests/modules/recovery/test_ux5_remaining_gap_fix.py
+index c914708bae15f4518b584fa46b27a29abd0f02b1..2f791fd72cf9260f880f9cbe8318be48a9afd595 100644
+--- a/tests/modules/recovery/test_ux5_remaining_gap_fix.py
++++ b/tests/modules/recovery/test_ux5_remaining_gap_fix.py
+@@ -134,7 +134,7 @@ def refund(client, world, monkeypatch):
+     provider.register(key, "timeout")
+     row = seed.call("finance-operator", "GET", path)
+     approved = seed.call("finance-checker", "POST", path + "/approval",
+-                         {"decision": "approve", "reason_code": "synthetic_approval"}, etag=row.etag)
++                         {"decision": "approve", "reason_code": "synthetic_approval", "evidence_asset_ids": [seed.asset("synthetic independent review").asset_id]}, etag=row.etag)
+
+     def execute(last_status, etag):
+         result = seed.call("refund-service", "POST", path + "/execution", {
+diff --git a/tests/modules/recovery/test_ux5_resolution.py b/tests/modules/recovery/test_ux5_resolution.py
+index 60442cfeb0a14f4df44ce59aa111c36beebd1e66..858dacd2cbd10fcffbc1d0268bea60cb04dba623 100644
+--- a/tests/modules/recovery/test_ux5_resolution.py
++++ b/tests/modules/recovery/test_ux5_resolution.py
+@@ -293,7 +293,7 @@ class Bill:
+         refund.path, refund.key = f"/finance/refunds/{refund.uid}", f"synthetic-refund:{refund.uid}"
+         refund.provider.register(refund.key, "timeout")
+         refund.amount = self.seed.call(CHECKER, "POST", refund.path + "/approval", {
+-            "decision": "approve", "reason_code": "synthetic_approval",
++            "decision": "approve", "reason_code": "synthetic_approval", "evidence_asset_ids": [self.seed.asset("synthetic independent review").asset_id],
+         }, etag=self.seed.call("finance-operator", "GET", refund.path).etag).body["approved_amount"]
+         refund.execute("not_submitted")
+         refund.confirm()
+diff --git a/tests/modules/recovery/ux5_refund_case.py b/tests/modules/recovery/ux5_refund_case.py
+index f8f351855b32464befd717014b1f2e0658b7a189..6321e22f9e01cd6fccf8da5675a39998e2323a5a 100644
+--- a/tests/modules/recovery/ux5_refund_case.py
++++ b/tests/modules/recovery/ux5_refund_case.py
+@@ -26,7 +26,7 @@ class Refund:
+         self.path = f"/finance/refunds/{self.uid}"
+         original = self.seed.call(OPERATOR, "GET", self.path)
+         approved = self.seed.call(FINANCE_CHECKER, "POST", self.path + "/approval", {
+-            "decision": "approve", "reason_code": "synthetic_approval",
++            "decision": "approve", "reason_code": "synthetic_approval", "evidence_asset_ids": [self.seed.asset("synthetic independent review").asset_id],
+         }, etag=original.etag)
+         self.amount = approved.body["approved_amount"]
+         self.payment = original.body["original_payment_id"]
 diff --git a/tests/modules/refund/ledger_probe.py b/tests/modules/refund/ledger_probe.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..cc230ba5c00acf43bd31f1ce39117c13a5731cd6
@@ -3108,7 +3373,7 @@ index 0000000000000000000000000000000000000000..cc230ba5c00acf43bd31f1ce39117c13
 +    assert current.status == "reconciliation_required" and current.provider_idempotency_key == "one-provider-key"
 +    assert current.approval_history == approved.approval_history
 diff --git a/tests/modules/refund/test_ux5_refund_subflow_behavior.py b/tests/modules/refund/test_ux5_refund_subflow_behavior.py
-index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2ab3df8ff3 100644
+index 322ed3b13b62ec5baad880002f70b50200728aaa..72f8c45cff718e2f7ae9bf1593875b4ef471ddd7 100644
 --- a/tests/modules/refund/test_ux5_refund_subflow_behavior.py
 +++ b/tests/modules/refund/test_ux5_refund_subflow_behavior.py
 @@ -8,7 +8,7 @@ A ``product_gap`` test states what the design requires and fails today. Only ``S
@@ -3131,23 +3396,23 @@ index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2a
          response = self.call(actor, "POST", "/webhooks/payments", body, expect=ANY)
 @@ -411,7 +411,6 @@ def test_gap_a_n01_a_termination_leaves_finance_an_open_refund(desk):
      required(deal["contract_id"] in str(lists), (job.status, {path: len(rows) for path, rows in lists.items()}))
- 
- 
+
+
 -@product_gap("G3", "a refund under an unapproved formula can be approved")
  def test_gap_a_n01_an_unapproved_formula_cannot_become_an_approved_amount(desk):
      draft = desk.draft(desk.ended(), 500, calculation_policy_version="nobody-approved-this")
      trial = desk.preview(draft)
 @@ -419,14 +418,12 @@ def test_gap_a_n01_an_unapproved_formula_cannot_become_an_approved_amount(desk):
      required(decided.status == 409, (decided.status, decided.body.get("state"), trial.body["policy_status"]))
- 
- 
+
+
 -@product_gap("G4", "the trial does not show how the amount was worked out")
  def test_gap_a_n01_the_trial_shows_the_served_and_unserved_period(desk):
      trial = desk.preview(desk.draft(desk.ended(), 500))
      assert trial.status == 200
      required([name for name in trial.body if "period" in name or "days" in name or "formula" in name], sorted(trial.body))
- 
- 
+
+
 -@product_gap("G5", "a refund is approved without evidence or a verified way to pay the customer")
  @pytest.mark.parametrize("missing", ["evidence", "payment route"])
  def test_gap_a_n01_approval_needs_evidence_and_a_payment_route(desk, missing):
@@ -3161,19 +3426,19 @@ index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2a
 +                     "other_active_contracts": 1}
      assert (events, reviews) == (["contract.service_ended", "contract.terminated", "entitlement.changed"], 1)
      assert audits == [("m02.terminate_contract", ended["version"], "succeeded")]
- 
+
 @@ -458,7 +458,6 @@ def test_a_e02_the_original_request_time_is_kept(desk):
      assert desk.harness.m02_state().contracts[desk.world.tenant_id, deal["contract_id"]].termination_requested_at == asked
- 
- 
+
+
 -@product_gap("G7", "the reason for a returned trial is not shown to its preparer")
  def test_gap_a_e02_the_preparer_sees_why_the_trial_was_returned(desk):
      refund = desk.request(desk.deal, 500)
      assert desk.decide(refund, "request_changes", reason_code="service_days_differ", note="synthetic note").status == 200
 @@ -466,11 +465,13 @@ def test_gap_a_e02_the_preparer_sees_why_the_trial_was_returned(desk):
      required("service_days_differ" in str(seen), (seen[0]["state"], sorted(seen[1])))
- 
- 
+
+
 -@product_gap("G8", "a returned trial cannot be revised, so its correction is an unrelated case")
  def test_gap_a_e02_a_corrected_trial_belongs_to_the_returned_one(desk):
      first = desk.request(desk.deal, 500)
@@ -3184,50 +3449,50 @@ index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2a
 +    second = desk.request(desk.deal, 400, revision_of=first.body["id"], revision_version=returned["version"])
 +    assert "revise_refund" in actions and second.body["revision_of"] == first.body["id"]
      required(actions or first.body["id"] in str(second.body), (actions, first.body["id"] in str(second.body)))
- 
- 
+
+
 @@ -571,7 +572,6 @@ def give_back(desk, deal, payment):
      assert desk.trace(payment)["payment_state"] == "refunded"
- 
- 
+
+
 -@product_gap("G9", "returning the later of two charges takes the paid service away")
  def test_gap_b_n01_returning_the_later_charge_keeps_the_service(desk):
      deal = desk.second(charges=2)
      give_back(desk, deal, deal["payments"][1])
 @@ -581,7 +581,6 @@ def test_gap_b_n01_returning_the_later_charge_keeps_the_service(desk):
      required(state == "active", (state, desk.contract(deal).body["state"], retained["payment_state"]))
- 
- 
+
+
 -@product_gap("G10", "returning a duplicate charge removes the revenue of the retained one")
  def test_gap_b_n01_the_retained_charge_still_earns_its_revenue(desk):
      deal = desk.second(charges=2)
      before = desk.revenue().body
 @@ -593,7 +592,6 @@ def test_gap_b_n01_the_retained_charge_still_earns_its_revenue(desk):
               (after["entry_count"], after["exception_count"], left["amount"]))
- 
- 
+
+
 -@product_gap("G11", "a duplicate charge cannot go back once the revenue is posted")
  def test_gap_b_n01_a_duplicate_can_go_back_after_the_revenue_is_posted(desk):
      deal = desk.second(charges=2)
      run = desk.revenue(dry_run=False)
 @@ -605,21 +603,18 @@ def test_gap_b_n01_a_duplicate_can_go_back_after_the_revenue_is_posted(desk):
      required(trial.status == 200, (trial.status, trial.body.get("code")))
- 
- 
+
+
 -@product_gap("G12", "a second charge on a settled invoice is not reported")
  def test_gap_b_n01_a_second_charge_on_a_settled_invoice_is_flagged(desk):
      deal = desk.second(charges=2)
      items, trace = desk.call(MAKER, "GET", ITEMS).body["items"], desk.trace(deal["payments"][1])
      required([row for row in items if row["difference_type"] == "duplicate"], (items, trace["invoice"]["state"]))
- 
- 
+
+
 -@product_gap("G13", "the only payment of a valid contract is accepted as a duplicate")
  def test_gap_b_e01_the_only_payment_of_a_contract_is_not_a_duplicate(desk):
      draft = desk.draft(desk.second(), 1200, tax=tax_split("1200.00")[1], reason_code="duplicate_charge")
      refund = desk.submit(draft, desk.preview(draft))
      required(refund.status in (409, 422), (refund.status, refund.body.get("state")))
- 
- 
+
+
 -@product_gap("G14", "the refusal does not name the refund that is already open")
  def test_gap_b_e02_the_refusal_names_the_open_refund(desk):
      first = desk.request(desk.deal, 20000)
@@ -3242,19 +3507,19 @@ index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2a
 +    assert desk.trace(payment) == expected and amount(before["refunded"]) == 0
      assert (desk.contract(desk.deal).body, desk.services()) == (contract, services)
      assert not desk.provider.submit_calls and not desk.harness.m14_state().journals
- 
+
 @@ -756,7 +753,6 @@ def test_c_e01_a_refund_nobody_can_find_is_handed_over_and_stays_on_hold(desk, m
      assert len(desk.provider.submit_calls) == len(desk.journals(sent)) == 1
- 
- 
+
+
 -@product_gap("G15", "the same amount can be requested again while a partial refund is unknown")
  def test_gap_c_n01_the_same_amount_waits_for_an_unknown_partial_refund(desk):
      desk.unknown(desk.deal, 1000)
      draft = desk.draft(desk.deal, 1000)
 @@ -765,7 +761,6 @@ def test_gap_c_n01_the_same_amount_waits_for_an_unknown_partial_refund(desk):
      required(again.status == 409, (again.status, again.body.get("state")))
- 
- 
+
+
 -@product_gap("G16", "a definitely failed refund can be neither corrected nor replaced")
  def test_gap_c_n01_a_failed_refund_has_a_way_forward(desk):
      sent = desk.unknown(desk.deal, 20000)
@@ -3268,24 +3533,24 @@ index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2a
 +    assert second.body["revision_of"] == failed["id"] and second.body["approved_by"] is None
 +    assert desk.pay_out(second).status == 409 and len(desk.provider.submit_calls) == 1
 +    assert desk.decide(second).body["state"] == "approved"
- 
- 
+
+
 -@product_gap("G17", "an approved refund is still paid out after the payment is disputed")
  def test_gap_c_n01_an_approved_refund_stops_when_the_payment_is_disputed(desk):
      approved = desk.decide(desk.request(desk.deal, 20000))
      assert desk.notify(desk.deal["payment_id"], "disputed")[1].body["status"] == "accepted"
 @@ -783,7 +782,6 @@ def test_gap_c_n01_an_approved_refund_stops_when_the_payment_is_disputed(desk):
      required(not desk.provider.submit_calls, (sent.status, sent.body.get("state"), len(desk.provider.submit_calls)))
- 
- 
+
+
 -@product_gap("G18", "a confirmed refund erases the open dispute of the same payment")
  def test_gap_c_n01_a_confirmed_refund_keeps_the_dispute_open(desk):
      sent, payment = desk.unknown(desk.deal, 20000), desk.deal["payment_id"]
      assert desk.notify(payment, "disputed")[1].body["status"] == "accepted"
 @@ -794,16 +792,21 @@ def test_gap_c_n01_a_confirmed_refund_keeps_the_dispute_open(desk):
      required(state == "disputed" and more.status == 409, (state, more.status))
- 
- 
+
+
 -@product_gap("G19", "the result of a dispute cannot be recorded")
  def test_gap_c_n01_a_dispute_can_be_closed_by_its_result(desk):
      payment = desk.deal["payment_id"]
@@ -3301,16 +3566,16 @@ index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2a
 +    assert desk.call(CHECKER, "POST", path, command, etag=etag, expect=ANY).status == 403
 +    assert desk.call(PSP, "POST", path, command, etag=etag).body["state"] == "won"
 +    assert desk.trace(payment)["payment_state"] == "paid" and not desk.provider.submit_calls
- 
- 
+
+
 -@product_gap("G20", "a refund without an answer is submitted a second time")
  def test_gap_c_e01_a_missing_record_is_no_proof_that_nothing_was_sent(desk, monkeypatch):
      sent = desk.unknown(desk.deal, 20000)
      monkeypatch.setattr(desk.provider, "query", lambda key: None)
-@@ -811,17 +814,70 @@ def test_gap_c_e01_a_missing_record_is_no_proof_that_nothing_was_sent(desk, monk
+@@ -811,17 +814,99 @@ def test_gap_c_e01_a_missing_record_is_no_proof_that_nothing_was_sent(desk, monk
      required(len(desk.provider.submit_calls) == 1, (again.status, again.body.get("code"), len(desk.provider.submit_calls)))
- 
- 
+
+
 -@product_gap("G21", "a dispute notice cannot carry its reply deadline")
  def test_gap_c_e02_the_notice_keeps_its_reply_deadline(desk):
      reply = desk.notify(desk.deal["payment_id"], "disputed", reply_due_at=iso(desk.now + timedelta(days=5)))[1]
@@ -3318,8 +3583,8 @@ index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2a
 +    assert reply.status == 202 and reply.body["status"] == "accepted"
 +    case = desk.call(CHECKER, "GET", "/finance/disputes").body["items"][0]
 +    assert datetime.fromisoformat(case["reply_due_at"]) == desk.now + timedelta(days=5)
- 
- 
+
+
 -@product_gap("G22", "there is no work item, evidence list or reply for a dispute")
  def test_gap_c_e02_a_dispute_can_be_worked_and_answered(desk):
 -    assert desk.notify(desk.deal["payment_id"], "disputed")[1].body["status"] == "accepted"
@@ -3382,3 +3647,32 @@ index 322ed3b13b62ec5baad880002f70b50200728aaa..7e15d8aaed5c9fd834705cad3ce3ae2a
 +    monkeypatch.setattr(service, "refund_policies", frozenset())
 +    desk.refused(desk.pay_out(approved), 409, "refund_policy_pending")
 +    assert not desk.provider.submit_calls
++
++
++def test_verified_return_is_bound_to_failed_charge_and_same_customer(desk):
++    from modules.finance_control.ports import VerifiedReturn
++
++    service = desk.harness.service("M14", "service")
++    sent = desk.unknown(desk.deal, 1000)
++    assert desk.answer(sent, "failed")[1].body["status"] == "accepted"
++    first = desk.read(sent).body
++    draft = desk.draft(desk.deal, 1000, revision_of=first["id"], revision_version=first["version"],
++                       use_verified_return=True)
++    key = desk.world.tenant_id, first["original_payment_id"], first["id"]
++    proof = desk.evidence("same customer")
++    expires = desk.now + timedelta(days=1)
++    desk.refused(desk.preview(draft), 409, "refund_route_unverified")
++    service.verified_returns[key] = VerifiedReturn(str(uuid4()), proof, "synthetic-tbd", expires)
++    desk.refused(desk.preview(draft), 409, "refund_route_unverified")
++    service.verified_returns[key] = VerifiedReturn(desk.customer, proof, "synthetic-tbd", expires)
++    corrected = desk.submit(draft, desk.preview(draft))
++    assert corrected.body["refund_route"] == "verified_return"
++    approved = desk.decide(corrected)
++    record = service.verified_returns.pop(key)
++    desk.refused(desk.pay_out(approved), 409, "refund_route_unverified")
++    assert len(desk.provider.submit_calls) == 1
++    service.verified_returns[key] = record
++    new = desk.pay_out(approved, outcome="timeout")
++    assert new.body["state"] == "reconciliation_required"
++    assert desk.provider.return_evidence[desk.provider.submit_calls[-1]] == proof
++    assert len(set(desk.provider.submit_calls)) == 2

@@ -27,7 +27,7 @@ def rebuild(destination, *, baseline=False):
     git(destination, "checkout", "--quiet", "--detach", BASE)
     if not baseline:
         git(destination, "apply", "--index", "--whitespace=error", str(PATCH))
-        diff = git(destination, "-c", "diff.renames=false", "diff", "--cached",
+        diff = git(destination, "-c", "diff.renames=false", "-c", "diff.suppressBlankEmpty=true", "diff", "--cached",
                    "--full-index", "--binary", "--no-ext-diff", BASE)
         if diff != PATCH.read_bytes():
             raise ValueError("reconstructed diff differs from the complete proposal")
