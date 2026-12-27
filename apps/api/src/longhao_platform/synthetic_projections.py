@@ -810,7 +810,7 @@ class _CatalogMatchingInputs:
 
     def read(self, tenant_id, customer_id):
         from dataclasses import replace
-        from modules.catalog.listing import deciding_revision, sync_receipt
+        from modules.catalog.listing import reassessment_revision, sync_receipt
 
         inputs = self.base.read(tenant_id, customer_id)
         if not inputs.exists or not inputs.listings:
@@ -818,17 +818,19 @@ class _CatalogMatchingInputs:
         now = self.matching.clock()
         with self._lock:
             changes = self._changes.get((tenant_id, customer_id), {})
-            due = {model for effective, model in changes.values() if effective <= now}
+            due: dict[str, set[str]] = {}
+            for review_id, (effective, model) in changes.items():
+                if effective <= now:
+                    due.setdefault(model, set()).add(review_id)
         if not due:
             return inputs
 
         def current_revisions(state):
-            # The original batch fixes who and when. A correction can supersede
-            # that approval without another batch. Never fall back to an older
-            # receipt when the deciding revision is stopped or unconfirmed.
             return {
-                model: deciding_revision([state.records[tenant_id, key] for key in state.lineage[tenant_id, model]], now)
-                for model in due
+                model: reassessment_revision(
+                    [state.records[tenant_id, key] for key in state.lineage[tenant_id, model]], reviews, now,
+                )
+                for model, reviews in due.items()
             }
 
         latest = self.catalog.read(current_revisions)

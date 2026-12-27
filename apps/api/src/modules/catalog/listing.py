@@ -148,6 +148,33 @@ def change_of(rows: Rows, record: PortfolioCatalogRecord) -> tuple[str | None, l
     return classification, fields
 
 
+def reassessment_revision(rows: Rows, review_ids: set[str], now: datetime) -> PortfolioCatalogRecord | None:
+    """Follow an assigned approval through corrections only while its batch is unresolved."""
+    history = approvals(rows)
+    # Source order also breaks ties between approvals with the same start.
+    for index, row in enumerate(history):
+        if any(review.id in review_ids and review.action == "compliance_approved" for review in row.reviews):
+            break
+    else:
+        return None
+
+    for successor in reversed(history[:index]):
+        # Even a change with zero affected services (no event) starts a new batch.
+        if change_of(rows, successor)[0] == MATERIAL or successor.effective_at() > now:
+            break
+        approval = next(review for review in successor.reviews if review.action == "compliance_approved")
+        # A correction scheduled before the start or while a pause/receipt
+        # still blocked this assessment can complete it. Later copy edits
+        # must not reopen an already effective, acknowledged assessment.
+        if row.state in PUBLIC_CATALOG_STATES and row.effective_at() <= approval.decided_at:
+            decision = listing_decision(row)
+            if any(review.action == "external_sync_accepted" and review.decided_at <= approval.decided_at
+                   and (review.details or {}).get("sync_key") == decision.id for review in row.reviews):
+                break
+        row = successor
+    return row
+
+
 def unresolved_quarantine(rows: Rows) -> PortfolioCatalogRecord | None:
     """Only a source receipt can resolve a quarantine. Staff text is never a receipt."""
     receipts = [row for row in rows if row.description_revision == 1]
