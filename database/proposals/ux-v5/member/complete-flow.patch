@@ -14341,10 +14341,10 @@ index 7b59b126..7f2b60a8 100644
  BY_ID = {definition.id: definition for definition in DEFINITIONS}
 
 diff --git a/apps/api/src/modules/analytics/module_facts.py b/apps/api/src/modules/analytics/module_facts.py
-index 6a364a66..59de18d2 100644
+index 6a364a66..caa9b8be 100644
 --- a/apps/api/src/modules/analytics/module_facts.py
 +++ b/apps/api/src/modules/analytics/module_facts.py
-@@ -1909,8 +1909,167 @@ class ModuleFacts:
+@@ -1909,8 +1909,172 @@ class ModuleFacts:
              return self._audit(tenant, str(principal.actor_id), period)
          if identifier == "unknown_resolution_time":
              return self._recovery(tenant, principal, period)
@@ -14433,6 +14433,11 @@ index 6a364a66..59de18d2 100644
 +                if effective_at is None or effective_at > as_of:
 +                    continue
 +                ended = c_rec.termination_effective_at or c_rec.terminated_at
++                # Only contracts overlapping the Taipei reporting period count.
++                if effective_at >= local_date_time(period.end) or (
++                    ended and ended <= as_of and ended <= local_date_time(period.start)
++                ):
++                    continue
 +                entitled = False if ended and ended <= as_of else entitled_at(contract)
 +                auth_at_asof = None
 +                for auth in state.get("authorizations", ()):
