@@ -4,7 +4,8 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, ReceiptContext, RegistrationQueue, RegistrationReviewPanel, failedState as m01Failed } from "../features/customer_identity_application";
 import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { M02ApiError, AcceptanceWorkbench, ContractChangePanel, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
-import type { RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
+import { canRecord, matchesPeriod, renewalPeriod } from "../features/contracts_entitlements/renewalInstruction";
+import type { RenewalInstruction, RenewalRequest, TerminationRequest } from "../features/contracts_entitlements";
 import { request as subscriptionRequest, type Progress } from "../features/subscriptions/api";
 import { CaseDrawer } from "../features/subscriptions/CaseDrawer";
 import { instantMicros } from "../features/analytics/AnalyticsTime";
@@ -450,9 +451,15 @@ function SuitabilityHistory({ state, onReload }: { state: M03View<SuitabilityAss
 }
 
 const changeErrors: Record<string, string> = {
+  renewal_specialist_required: "暫停代登，請先交專責人員處理。既有服務仍依原約履行。",
+  renewal_period_mismatch: "服務期間或項目有變，請重新載入契約並核對本期全部服務。",
+  renewal_notice_mismatch: "未儲存，請核對本人原件、意願及時間。",
+  renewal_authorization_unavailable: "本期已付款或無法授權，未變更續訂意願。",
+  renewal_instruction_unchanged: "此意願已登記，請重新載入契約查核。",
   service_period_overlap: "新期間與目前期間重疊，會重複收費，未儲存。請修正起始日。",
   service_period_gap: "新期間與目前期間之間有空窗，未儲存。請修正起始日。",
   customer_consent_required: "條件已變更，需先取得客戶同意，未儲存。",
+  company_capability_not_approved: "此服務尚未獲准啟用，未儲存。請核對公司核准狀態。",
   subscription_terms_unavailable: "請重新核對核定方案與固定費用，未儲存。",
   contract_not_amendable: "契約目前不可變更，未儲存。",
   termination_already_registered: "此契約已登記終止，請重新載入。",
@@ -462,6 +469,9 @@ const changeErrors: Record<string, string> = {
 
 function changeFailure(failure: unknown) {
   const known = failure instanceof M02ApiError ? changeErrors[failure.problem.code] : undefined;
+  if (failure instanceof M02ApiError && known && failure.problem.code.startsWith("renewal_")) {
+    return known + (failure.problem.correlation_id ? `（參考識別 ${failure.problem.correlation_id}）` : "");
+  }
   if (known) return `${known}（${describe(failure)}）`;
   return describe(failure);
 }
@@ -486,11 +496,12 @@ function readableEntitlement(row: Entitlement, contract: Contract) {
 export function ContractScreen(props: ScreenProps) {
   const id = routeParam(props.path, props.template);
   if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
-  return <ContractCase key={JSON.stringify([id, props.identity?.key, props.identity?.actor_id])}
+  const operator = props.identity?.actor_type === "human" && props.identity.roles.includes("contract_operator");
+  return <ContractCase key={JSON.stringify([id, props.identity?.key, props.identity?.actor_id, operator])} operator={operator}
     id={id} fetcher={props.fetcher} actor={props.identity?.actor_id ?? ""} />;
 }
 
-function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetch; actor: string }) {
+function ContractCase({ id, fetcher, actor, operator }: { id: string; fetcher: typeof fetch; actor: string; operator: boolean }) {
   const api = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const session = useMemo<{ live: boolean; lookup?: ChangeLookup }>(() => ({ live: false }), [api, id, actor]);
@@ -568,6 +579,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
   const hold = useChangeHold(currentContract, actor);
   const changing = hold?.kind === "busy";
   const [changeError, setChangeError] = useState<string | null>(null);
+  const [specialistHold, setSpecialistHold] = useState<Contract>();
   const suspend = async (entitlementId: string, etag: string, reasonCode: string, evidenceRef: string) => {
     try {
       if (!confirmImpact({ subject: `契約 ${id} 的服務權限 ${entitlementId}`, version: etag,
@@ -578,10 +590,11 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       reloadEntitlements();
     } catch (failure) { setError(describe(failure)); }
   };
-  const change = async (request: TerminationRequest | RenewalRequest) => {
+  const change = async (request: TerminationRequest | RenewalRequest | RenewalInstruction) => {
+    const instruction = "decision" in request;
     const termination = "evidenceId" in request;
-    const operation: ChangeOperation = termination ? "terminate_contract" : "create_contract_amendment";
-    if (!session.live || !currentContract || !actor || hold) return;
+    const operation: ChangeOperation = instruction ? "record_renewal_instruction" : termination ? "terminate_contract" : "create_contract_amendment";
+    if (!session.live || !currentContract || !actor || hold || (instruction && !operator)) return;
     const reservation = reserveChange(currentContract, operation);
     if (!reservation) return;
     const original = { actor, operation, version: currentContract.version, key: reservation.key, sent: new Date().toISOString(), digest: "" };
@@ -602,12 +615,25 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       }
       const [terms] = value.service_selections;
       if (!terms) throw new Error("契約條件尚未確認。");
-      if (!confirmImpact({ subject: `契約 ${id}`, version: value.version, effective: request.effectiveAt,
+      const period = renewalPeriod(value);
+      if (instruction) {
+        const shown = renewalPeriod(currentContract);
+        if (!period || !shown || !matchesPeriod(shown, period)
+          || shown.decision !== period.decision || shown.autoRenew !== period.autoRenew
+          || !canRecord(value, period, request.decision)) {
+          setChangeError("續訂條件已變更，未送出。請重新載入並核對本期服務及授權資格。");
+          return;
+        }
+        if (!confirmImpact({ subject: `契約 ${id}，本期全部服務 ${period.codes.join("、")}`, version: value.version,
+          effective: `原件 ${request.requested_at}，本期至 ${period.end}`, amount: "不扣款、不退款",
+          consequence: (request.decision === "declined" ? "登記不續約並取消自動續訂" : "依本人原件授權自動續訂")
+            + "，保留已付期間權益，不終止契約" })) return;
+      } else if (!confirmImpact({ subject: `契約 ${id}`, version: value.version, effective: request.effectiveAt,
         amount: termination ? (request.refundEvaluationRequired ? "待財會評估" : "依原通知不新增退款評估")
           : `${request.amount} ${terms.quoted_price.currency}`,
         consequence: termination ? "於生效時間終止此契約的服務，其他契約不受影響" : "新增接續期間；目前期間與其他契約不變" })) return;
 
-      const body = termination ? {
+      const body = instruction ? request : termination ? {
         requested_at: request.requestedAt, effective_at: request.effectiveAt, reason_code: request.reasonCode,
         customer_request_evidence_id: request.evidenceId, refund_evaluation_required: request.refundEvaluationRequired,
       } : {
@@ -620,7 +646,18 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       original.sent = new Date().toISOString();
       reservation.save({ ...original, kind: "unknown" });
       sent = true;
-      if (termination) {
+      if (instruction) {
+        const result = await api.recordRenewalInstruction(id, etag, request, original.key);
+        const receipt = result.value;
+        const recorded = receipt && renewalPeriod(receipt);
+        if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
+          || receipt.application_id !== value.application_id || receipt.version !== value.version + 1
+          || result.etag !== '"' + receipt.version + '"' || !period || !recorded || !matchesPeriod(period, recorded)
+          || recorded.decision !== request.decision || recorded.autoRenew !== (request.decision === "authorized")) {
+          if (session.live) reload();
+          return;
+        }
+      } else if (termination) {
         const result = await api.terminateContract(id, etag, body, original.key);
         const receipt = result.value;
         if (receipt?.id !== id || receipt.tenant_id !== value.tenant_id || receipt.customer_id !== value.customer_id
@@ -648,6 +685,7 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       } else if (!sent || (problem && ([400, 401, 403, 404, 422, 428].includes(problem.status)
           || (problem.status === 409 && Object.hasOwn(changeErrors, problem.code))))) {
         if (sent) reservation.save(null);
+        if (session.live && instruction && problem?.code === "renewal_specialist_required") setSpecialistHold(currentContract);
         if (session.live) setChangeError(sent ? changeFailure(failure) : "未送出，請核對原契約與操作儲存狀態。");
       } else if (problem?.correlation_id) {
         reservation.save({ ...original, kind: "unknown", reference: problem.correlation_id });
@@ -671,14 +709,15 @@ function ContractCase({ id, fetcher, actor }: { id: string; fetcher: typeof fetc
       {hold?.kind === "blocked" && <p role="alert">無法核對原操作，請由原操作人查明，勿重送。</p>}
       {hold?.kind === "changed" && <p role="alert">契約已修改，請重新載入並比較後再決定。</p>}
       {hold?.kind === "confirmed" && <p role="status">已收到操作回執，請重新載入新版契約。</p>}
-      {recovered && !hold && currentContract && <p ref={recoveryStatus} tabIndex={-1} role="status">已核對原操作回執，{recovered === "terminate_contract"
+      {recovered && !hold && currentContract && <p ref={recoveryStatus} tabIndex={-1} role="status">已核對原操作回執，{recovered === "record_renewal_instruction"
+        ? "續訂意願已登記，請核對最新一期的狀態。" : recovered === "terminate_contract"
         ? "終止通知已登記，請核對生效時間與退款狀態。" : "續約已登記，請核對新期間。"}</p>}
       {contract.kind === "ready" ? <ContractChangePanel key={contract.value.version} contract={contract.value}
         entitlements={entitlements} onReloadEntitlements={reloadEntitlements}
         refund={freshRefund?.value} loadingRefund={!freshRefund && !!contract.value.application_id} onReloadRefund={reloadRefund}
-        busy={!actor || !!hold} error={changeError} onRenew={change} onTerminate={change} />
+        busy={!actor || !!hold} error={changeError} onRenew={change} onTerminate={change} onInstruction={operator && specialistHold !== currentContract ? change : undefined} />
         : <p role="status">{contract.kind === "loading" ? "契約載入中…" : "契約目前無法確認。"}</p>}
-      <button type="button" disabled={changing || contract.kind === "loading"} onClick={reload}>重新載入契約</button>
+      <button type="button" disabled={changing || contract.kind === "loading"} onClick={() => { setChangeError(null); reload(); }}>重新載入契約</button>
     </CaseDrawer>
     <ContractEntitlementDetail contractState={contract} entitlementsState={entitlements.kind === "ready"
       ? { ...entitlements, value: entitlements.value.filter((row) => row.contract_id === id) } : entitlements}

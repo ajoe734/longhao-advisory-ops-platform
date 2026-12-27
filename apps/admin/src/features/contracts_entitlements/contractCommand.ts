@@ -13,7 +13,7 @@ type Marker = ChangeLookup & {
 type Hold = Marker | { kind: "busy" | "blocked" };
 
 function scope(row: Contract) {
-  // Both commands affect the same contract. A different operator may not
+  // All changes affect the same contract. A different operator may not
   // bypass an unresolved write or see the original operator's reference.
   return "longhao.admin.contract-change.v1:" + JSON.stringify([row.tenant_id, row.id.toLowerCase()]);
 }
@@ -24,7 +24,7 @@ function decode(raw: string | null, actor: string): Hold | null {
   try {
     const marker: Marker = JSON.parse(raw);
     if (marker.actor === actor && Number.isSafeInteger(marker.version) && marker.version > 0
-      && ["create_contract_amendment", "terminate_contract"].includes(marker.operation)
+      && ["create_contract_amendment", "terminate_contract", "record_renewal_instruction"].includes(marker.operation)
       && ["unknown", "confirmed", "changed"].includes(marker.kind)
       && typeof marker.key === "string" && marker.key.startsWith(marker.operation + ":")
       && Number.isFinite(Date.parse(marker.sent))

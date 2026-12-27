@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta, timezone
 
 import pytest
@@ -17,7 +18,7 @@ from modules.contracts_entitlements.domain import (
     new_id,
     wire_time,
 )
-from workers.tasks.contracts_entitlements.tasks import DueStartWorker
+from workers.tasks.contracts_entitlements.tasks import DueStartWorker, DueTerminationWorker
 
 from conftest import (
     APPLICATION_A,
@@ -285,6 +286,95 @@ def test_renewal_window_at_expiry_precedes_worker_and_cannot_be_suspended(m02, r
                                     expected_version=row["version"], idempotency_key="suspend-expired")
     stored = m02["repository"].snapshot().entitlements[TENANT, row["id"]]
     assert stored.status == "active" and stored.version == row["version"]
+
+
+@pytest.fixture
+def held_monthly_period(m02, renewed_monthly_contract):
+    service = m02["service"]
+    active, = service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR, state_filter="active").data["items"]
+    evidence = new_id()
+    m02["evidence"].add(TENANT, evidence)
+    body = {"reason_code": "manual_review_hold", "evidence_ref": evidence}
+    held = service.suspend_entitlement(supervisor_ctx(), active["id"], body,
+                                       expected_version=active["version"], idempotency_key="manual-hold")
+    assert held.data["state"] == "suspended" and held.data["version"] == active["version"] + 1
+    return active, body, held
+
+
+def test_manual_hold_new_key_requires_current_version_and_keeps_the_same_decision(m02, held_monthly_period):
+    active, body, held = held_monthly_period
+    service, repository = m02["service"], m02["repository"]
+    with pytest.raises(StaleVersionError):
+        service.suspend_entitlement(supervisor_ctx(), active["id"], body,
+                                    expected_version=active["version"], idempotency_key="stale-manual-hold")
+    with pytest.raises(ConflictError) as conflict:
+        service.suspend_entitlement(supervisor_ctx(), active["id"], {**body, "reason_code": "other_hold"},
+                                    expected_version=held.data["version"], idempotency_key="manual-hold")
+    assert conflict.value.code == "idempotency_conflict"
+
+    before = repository.snapshot()
+    repeated = service.suspend_entitlement(supervisor_ctx(), active["id"], body,
+                                           expected_version=held.data["version"], idempotency_key="same-reason-new-key")
+    assert repeated == held and not repeated.idempotency_replayed
+    after = repository.snapshot()
+    # The new request earns an audit and receipt, with no second decision or change event.
+    assert len(after.audit_events) == len(before.audit_events) + 1
+    assert len(after.idempotency) == len(before.idempotency) + 1
+    assert after == replace(before, audit_events=after.audit_events, idempotency=after.idempotency)
+
+
+@pytest.mark.parametrize(("days", "terminal"), [(30, "expired"), (12, "revoked")])
+def test_manual_hold_ends_at_cutoff_even_before_worker_and_only_original_receipt_replays(
+    m02, held_monthly_period, days, terminal,
+):
+    active, body, held = held_monthly_period
+    service, repository = m02["service"], m02["repository"]
+    cid, eid = active["contract_id"], active["id"]
+    if terminal == "revoked":
+        notice = dict(requested_at=wire_time(NOW), effective_at=wire_time(NOW + timedelta(days=days)),
+                      reason_code="customer_request", refund_evaluation_required=False)
+        evidence = new_id()
+        m02["evidence"].add(TENANT, evidence, customer_id=CUSTOMER_ACTOR, document_sha256=canonical_hash(
+            {"purpose": "contract_termination", "contract_id": cid, **notice}))
+        service.terminate_contract(operator_ctx(), cid, {**notice, "customer_request_evidence_id": evidence},
+                                   expected_version=3, idempotency_key="scheduled-end")
+        worker = DueTerminationWorker(repository, service)
+    else:
+        worker = DueStartWorker(repository, service)
+
+    def current(state):
+        return service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR,
+                                                   state_filter=state, as_of=NOW).data["items"]
+
+    m02["clock"].advance(days=days, microseconds=-1)
+    assert [row["id"] for row in current("suspended")] == [eid]
+    assert worker.run_once().processed == 0
+    m02["clock"].advance(microseconds=1)
+
+    def check_receipts(key):
+        assert not current("suspended")
+        assert eid in [row["id"] for row in current(terminal)]
+        assert service.get_contract(operator_ctx(), cid).data["services"][0]["status"] == terminal
+        before = repository.snapshot()
+        replay = service.suspend_entitlement(supervisor_ctx(), eid, body,
+                                             expected_version=active["version"], idempotency_key="manual-hold")
+        assert replay.idempotency_replayed and replay.data == held.data and replay.status == held.status
+        assert repository.snapshot() == before
+        with pytest.raises(ConflictError) as denied:
+            service.suspend_entitlement(supervisor_ctx(), eid, body,
+                                        expected_version=before.entitlements[TENANT, eid].version, idempotency_key=key)
+        assert denied.value.code == "entitlement_terminal"
+        after = repository.snapshot()
+        assert len(after.audit_events) == len(before.audit_events) + 1
+        assert after.audit_events[-1].reason_code == "entitlement_terminal"
+        assert after == replace(before, audit_events=after.audit_events)
+
+    assert repository.snapshot().entitlements[TENANT, eid].status == "suspended"
+    check_receipts("new-hold-before-worker")
+    assert worker.run_once().processed == 1
+    assert worker.run_once().processed == 0
+    assert repository.snapshot().entitlements[TENANT, eid].status == terminal
+    check_receipts("new-hold-after-worker")
 
 
 @pytest.mark.parametrize("on_hold", [False, True])

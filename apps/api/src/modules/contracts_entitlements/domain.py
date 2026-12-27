@@ -420,6 +420,20 @@ class Contract:
         }
 
 
+@dataclass(frozen=True)
+class RenewalInstruction:
+    tenant_id: str
+    contract_id: str
+    contract_version: int
+    contract_service_ids: tuple[str, ...]
+    decision: str
+    requested_at: datetime
+    recorded_at: datetime
+    actor_id: str
+    evidence_id: str
+    document_sha256: str
+
+
 @dataclass
 class ContractService:
     id: str
@@ -437,6 +451,7 @@ class ContractService:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    renewal_instruction: str | None = None
 
     def to_api(self, *, currency: str, status: str) -> dict[str, Any]:
         """Expose the invoiceable service identity without leaking gate evidence."""

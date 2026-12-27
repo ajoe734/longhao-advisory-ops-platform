@@ -3,7 +3,8 @@ import { taipeiTime } from "../../shell/runtime";
 import { instantMicros } from "../analytics/AnalyticsTime";
 import type { Progress } from "../subscriptions/api";
 import { refundDisplay } from "../subscriptions/refund";
-import type { Contract, Entitlement, ViewState } from "./types";
+import { canRecord, evidenceUuid, renewalPeriod, type RenewalPeriod } from "./renewalInstruction";
+import type { Contract, Entitlement, RenewalInstruction, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 export interface RenewalRequest { effectiveAt: string; amount: string; consentId: string }
@@ -52,7 +53,7 @@ export function periodDifference(currentEnd: string, requestedStart: string): nu
   return start === null || end === null ? NaN : Number(start - end) / 86_400_000_000;
 }
 
-export function ContractChangePanel({ contract, entitlements, onReloadEntitlements, refund, loadingRefund, onReloadRefund, busy, error, onRenew, onTerminate }: {
+export function ContractChangePanel({ contract, entitlements, onReloadEntitlements, refund, loadingRefund, onReloadRefund, busy, error, onRenew, onTerminate, onInstruction }: {
   contract: Contract;
   /** Every contract of the customer, so the services that stay are visible next to the one that changes. */
   entitlements: ViewState<Entitlement[]>;
@@ -64,8 +65,9 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   error: string | null;
   onRenew: (request: RenewalRequest) => void;
   onTerminate: (request: TerminationRequest) => void;
+  onInstruction?: (request: RenewalInstruction) => void;
 }) {
-  const [relation, setRelation] = useState<"renewal" | "termination" | "parallel">("renewal");
+  const [relation, setRelation] = useState<"renewal" | "instruction" | "termination" | "parallel">("renewal");
   const cutoff = contract.terminated_at ?? contract.termination_effective_at;
   const services = (contract.services ?? []).filter(row => beforeCutoff(row.service_period_start, cutoff))
     .sort((a, b) => Date.parse(a.service_period_end) - Date.parse(b.service_period_end));
@@ -96,9 +98,14 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
   const difference = start && current ? periodDifference(current.service_period_end, start) : 0;
   const duration = Math.abs(difference) < 0.1 ? "不到 0.1 天" : Math.abs(difference).toFixed(1) + " 天";
   const canContinue = !!current && instantMicros(current.service_period_end) !== null;
+  const period = renewalPeriod(contract);
+  const hasInstructions = isAllowed(contract.allowed_actions, "record_renewal_instruction")
+    || services.some(row => typeof row.auto_renew === "boolean");
+  const declined = period?.decision === "declined";
   const priceChanged = amount.trim() !== price;
   const canRenew = isAllowed(contract.allowed_actions, "create_contract_amendment") && canContinue && terms.length === 1
-    && !busy && !!start && difference === 0 && !!amount.trim() && (!priceChanged || !!consent.trim());
+    && !busy && !!start && difference === 0 && !!amount.trim() && (!priceChanged || !!consent.trim())
+    && (!declined || evidenceUuid.test(consent.trim()));
   const canTerminate = isAllowed(contract.allowed_actions, "terminate_contract");
   const scheduled = contract.termination_effective_at && contract.state !== "terminated";
   const timeline = refundDisplay(refund);
@@ -117,12 +124,21 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
       續約尚未開始：{row.service_code} 於 {taipeiTime(row.service_period_start)} 起，原期間照原日期結束。</p>)}
     <EntitlementImpact contract={contract} state={entitlements} onReload={onReloadEntitlements} />
 
+    {period && !cutoff && !["terminated", "expired"].includes(contract.state) && <p role="status">最新一期至 {taipeiTime(period.end)}。
+      {declined ? "已登記不續約，已付服務仍依原約履行。"
+        : period.autoRenew ? "已授權自動續訂。" : "未啟用自動續訂。"}</p>}
     <fieldset disabled={busy}>
       <legend>契約關係</legend>
-      {([["renewal", "續約"], ["termination", "單約終止"], ["parallel", "並行增購／替換"]] as const).map(([value, text]) => <label key={value}>
-        <input type="radio" name="relation" checked={relation === value} onChange={() => setRelation(value)} />{text}</label>)}
+      {([["renewal", "續約"], ["instruction", "自動續訂意願"], ["termination", "單約終止"], ["parallel", "並行增購／替換"]] as const)
+        .filter(([value]) => value !== "instruction" || hasInstructions)
+        .map(([value, text]) => <label key={value}>
+          <input type="radio" name="relation" checked={relation === value} onChange={() => setRelation(value)} />{text}</label>)}
     </fieldset>
     {error && <p role="alert">{error}</p>}
+
+    {relation === "instruction" && (period
+      ? <InstructionForm contract={contract} period={period} busy={busy} onRecord={onInstruction} />
+      : <p role="alert">無法核對最新一期的完整服務與意願，請重新載入契約。勿以終止替代取消自動續訂。</p>)}
 
     {relation === "parallel" && <p>並行增購或替換由客戶在網站提出新申辦，並獨立確認價金與期間。新約未成立或客戶不同意時，本契約不變。</p>}
 
@@ -135,7 +151,8 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
         <input type="datetime-local" disabled={busy} required value={start && taipeiInput(start)} onChange={event => changeStart(event.target.value ? fromTaipei(event.target.value) : "")} /></label>
       <button type="button" disabled={!canContinue || busy} onClick={() => current && changeStart(current.service_period_end)}>接續目前期間</button>
       <label>固定費用<input disabled={busy} required inputMode="decimal" value={amount} onChange={event => changeAmount(event.target.value)} /></label>
-      <label>客戶同意證據 ID<input disabled={busy} value={consent} required={priceChanged} onChange={event => setConsent(event.target.value)} /></label>
+      <label>客戶同意證據 ID<input disabled={busy} value={consent} required={priceChanged || declined} onChange={event => setConsent(event.target.value)} /></label>
+      {declined && <p>客戶已明示不續約。另行申辦下一期，請先取得新的本人同意並填入證據 ID。</p>}
       {priceChanged && <p>固定費用須符合公司核定方案。變更費用或起始時間後，請核對客戶同意的新版證據。</p>}
       {current && !canContinue && <p role="alert">無法核對目前期間的截止時間，請重新載入契約。</p>}
       {difference < 0 && <p role="alert">與目前期間重疊 {duration}，會重複收費。請修正起始日或接續目前期間。</p>}
@@ -175,6 +192,61 @@ export function ContractChangePanel({ contract, entitlements, onReloadEntitlemen
       <button type="submit" disabled={!canTerminate || busy || !requestedAt || !effectiveAt || !reason.trim() || !evidence.trim()}>登記終止生效</button>
     </form>}
   </section>;
+}
+
+function InstructionForm({ contract, period, busy, onRecord }: {
+  contract: Contract;
+  period: RenewalPeriod;
+  busy: boolean;
+  onRecord?: (body: RenewalInstruction) => void;
+}) {
+  const [decision, setDecision] = useState<RenewalInstruction["decision"]>();
+  const [requested, setRequested] = useState("");
+  const [evidence, setEvidence] = useState("");
+  const [verified, setVerified] = useState(false);
+  const requestedAt = noticeTime(requested.trim(), true);
+  const canAuthorize = canRecord(contract, period, "authorized");
+  const canDecline = canRecord(contract, period, "declined");
+  const editable = !!onRecord && !busy && (canAuthorize || canDecline);
+  const valid = editable && decision && canRecord(contract, period, decision) && requestedAt
+    && evidenceUuid.test(evidence.trim()) && verified;
+  const choose = (value: RenewalInstruction["decision"]) => {
+    setDecision(value);
+    setEvidence("");
+    setVerified(false);
+  };
+
+  return <form className="m02-instruction" aria-label="依本人原件登錄續訂意願" onSubmit={event => {
+    event.preventDefault();
+    if (valid && decision && requestedAt) onRecord?.({
+      decision, contract_service_ids: period.ids, requested_at: requestedAt, customer_request_evidence_id: evidence.trim(),
+    });
+  }}>
+    <p>本次適用 {taipeiTime(period.start)} 至 {taipeiTime(period.end)} 的全部服務。</p>
+    <ul>{period.ids.map((id, i) => <li key={id}>{period.codes[i]} · {id}</li>)}</ul>
+    <p>收到不續約原件後，請結束本次續約提案，保留原約與已付期間的權益。登錄意願不新增期間、不扣款，也不終止契約。</p>
+    <p>涉及申訴或 AML 限制時，請先交專責人員處理。</p>
+    {(!onRecord || !contract.allowed_actions.includes("record_renewal_instruction"))
+      && <p role="alert">目前無法代登，請由有權限的契約營運人員核對契約及原件。</p>}
+    <fieldset disabled={!editable}>
+      <legend>客戶本人明示的選擇</legend>
+      <label><input type="radio" name="instruction" disabled={!canDecline} checked={decision === "declined"}
+        onChange={() => choose("declined")} />明示不續約／取消自動續訂</label>
+      <label><input type="radio" name="instruction" disabled={!canAuthorize} checked={decision === "authorized"}
+        onChange={() => choose("authorized")} />授權自動續訂</label>
+    </fieldset>
+    <p>僅可在本期付款前登錄授權，未取得本人明確同意時不得代為勾選。</p>
+    <label>本人原件時間（含時區）
+      <input type="text" required disabled={!editable} value={requested} placeholder="2026-12-21T14:00:09+08:00"
+        onChange={event => { setRequested(event.target.value); setEvidence(""); setVerified(false); }} /></label>
+    {requested && !requestedAt && <p role="alert">請保留原件日期、時間與時區，小數秒最多六位。</p>}
+    <label>本人原件證據 ID（UUID）
+      <input required disabled={!editable} value={evidence} onChange={event => { setEvidence(event.target.value); setVerified(false); }} /></label>
+    {evidence && !evidenceUuid.test(evidence.trim()) && <p role="alert">請核對原件證據的 UUID 格式。</p>}
+    <label><input type="checkbox" disabled={!editable} checked={verified} onChange={event => setVerified(event.target.checked)} />
+      已核對本人原件、意願及全部服務，且未涉申訴或 AML 限制</label>
+    <button type="submit" disabled={!valid}>登錄續訂意願</button>
+  </form>;
 }
 
 function EntitlementImpact({ contract, state, onReload }: {

@@ -1,4 +1,4 @@
-import type { AcceptanceReview, ApiProblem, ChangeLookup, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, SignatureSession } from "./types";
+import type { AcceptanceReview, ApiProblem, ChangeLookup, CompanyAcceptance, Contract, ContractPackage, Entitlement, EntitlementDecision, Page, RenewalInstruction, SignatureSession } from "./types";
 
 export class M02ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -21,6 +21,7 @@ export interface M02Api {
   decideCompanyAcceptance(applicationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<CompanyAcceptance>>;
   getContract(contractId: string, lookup?: ChangeLookup): Promise<Versioned<Contract>>;
   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
+  recordRenewalInstruction(contractId: string, etag: string, body: RenewalInstruction, key: string): Promise<Versioned<Contract>>;
   terminateContract(contractId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Contract>>;
   listCustomerEntitlements(customerId: string, params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<Entitlement>>;
   evaluateEntitlements(contractId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<EntitlementDecision>>;
@@ -66,6 +67,10 @@ export class FetchM02Api implements M02Api {
   createContractAmendment(contractId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<Record<string, unknown>>("POST", `/contracts/${encodeURIComponent(contractId)}/amendments`, body, key, etag,
       response => this.readChange<Record<string, unknown>>(response, 201));
+  }
+  recordRenewalInstruction(contractId: string, etag: string, body: RenewalInstruction, key: string) {
+    return this.command<Contract>("POST", `/contracts/${encodeURIComponent(contractId)}/renewal-instructions`, body, key, etag,
+      response => this.readChange<Contract>(response, 200));
   }
   terminateContract(contractId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<Contract>("POST", `/contracts/${encodeURIComponent(contractId)}/termination`, body, key, etag,

@@ -70,6 +70,7 @@ def install(runtime, world) -> APIRouter:
         m02.services.update(subscriptions=service, legendflow_subscriptions=provider)
         m02.services["service"].subscription_terms_guard = service.guard_terms
         m02.services["service"].subscription_renewal_guard = service.guard_renewal
+        m02.services["service"].renewal_review_clear = service.renewal_review_clear
         world.add_worker("M02.legendflow_subscription", service.sync_active)
 
     router = APIRouter(tags=["M02"])

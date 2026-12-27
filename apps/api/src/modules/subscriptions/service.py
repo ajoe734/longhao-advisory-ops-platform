@@ -355,6 +355,14 @@ class Subscriptions:
                 return False
         return True
 
+    def renewal_review_clear(self, contract: Contract) -> bool:
+        """Only disclose a yes/no decision. Missing source data must not approve a sale."""
+        def read(state):
+            return not any(case.customer_id == contract.customer_id and case.category == "complaint"
+                           and case.status != "closed" and case.contract_id in (None, contract.id)
+                           for (tenant, _), case in state.cases.items() if tenant == contract.tenant_id)
+        return self._read("M13", read) is True
+
     def guard_renewal(self, contract: Contract, selections: list[dict]) -> bool:
         """Recheck the company's fixed offer. A customer consent cannot authorize a price."""
         tenant = contract.tenant_id

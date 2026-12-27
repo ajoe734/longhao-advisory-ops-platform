@@ -99,8 +99,15 @@ export interface ServiceSelection {
   tax_mapping_version: string;
 }
 
+export type RenewalInstruction = {
+  decision: "declined" | "authorized";
+  contract_service_ids: string[];
+  requested_at: string;
+  customer_request_evidence_id: string;
+};
+
 export interface ChangeLookup {
-  operation: "create_contract_amendment" | "terminate_contract";
+  operation: "create_contract_amendment" | "terminate_contract" | "record_renewal_instruction";
   key: string;
 }
 
@@ -125,6 +132,7 @@ export interface Contract {
   termination_effective_at?: string | null;
   change_receipt?: ChangeLookup & { actor_id: string; contract_version: number; request_sha256: string };
   services?: Array<{ contract_service_id: string; service_code: string; service_period_start: string;
+    auto_renew: boolean; can_authorize_renewal: boolean; renewal_instruction?: RenewalInstruction["decision"] | null;
     service_period_end: string; untaxed_service_amount: { amount: string; currency: string }; status: EntitlementState }>;
   service_selections: ServiceSelection[];
   preceding_contract_id: string | null;

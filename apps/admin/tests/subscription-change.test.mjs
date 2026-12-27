@@ -1347,3 +1347,269 @@ test("S04.3 refund rejection and failure stay separate from pending and confirme
     assert.deepEqual(ui.posts, []);
   }
 });
+
+// UC-11 F-E04 records the customer's instruction without amending or ending the contract.
+const instructionsUrl = contractUrl + "/renewal-instructions";
+const instructionAction = "record_renewal_instruction";
+const instructionContract = {
+  ...contract, allowed_actions: [...contract.allowed_actions, instructionAction],
+  services: [{ ...contract.services[0], auto_renew: true, renewal_instruction: "authorized", can_authorize_renewal: false }],
+};
+async function instructionForm(ui) {
+  await until(() => ui.button("接續目前期間"), "contract");
+  assert.match(drawer(ui), /自動續訂意願/);
+  ui.pick("自動續訂意願");
+  await ui.waitFor("登錄續訂意願");
+}
+async function fillInstruction(ui, choice = "明示不續約") {
+  ui.pick(choice);
+  ui.type("本人原件時間", "2026-12-21T14:00:09.010012+08:00");
+  ui.type("本人原件證據 ID", uuid(91));
+  ui.pick("已核對本人原件");
+  await until(() => !ui.button("登錄續訂意願").disabled, "explicit instruction");
+}
+const instructionReply = row => Response.json(row, { headers: { ETag: '"' + row.version + '"' } });
+
+test("UC-11 F-E04 decline covers the latest paid group only and does not terminate or charge", async t => {
+  const service = instructionContract.services[0];
+  const next = { ...service, service_period_start: end, service_period_end: "2100-01-20T01:02:03.123456Z" };
+  const row = { ...instructionContract, service_ends_at: next.service_period_end,
+    service_selections: [...contract.service_selections, { ...contract.service_selections[0], service_code: "MODEL_SIGNAL" }],
+    services: [{ ...next, contract_service_id: uuid(16), service_code: "MODEL_SIGNAL" }, service,
+      { ...next, contract_service_id: uuid(15) }, { ...service, contract_service_id: uuid(14), service_code: "MODEL_SIGNAL" }] };
+  const updated = { ...row, version: 3, services: row.services.map(item => item.service_period_start === end
+    ? { ...item, auto_renew: false, renewal_instruction: "declined" } : item) };
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: n => instructionReply(n ? updated : row),
+    ["POST " + instructionsUrl]: () => instructionReply(updated),
+  } });
+  await instructionForm(ui);
+  assert.ok(ui.button("登錄續訂意願").disabled);
+  assert.ok(ui.field("授權自動續訂").disabled);
+  await fillInstruction(ui);
+  ui.button("登錄續訂意願").click();
+  ui.button("登錄續訂意願").click();
+  await ui.waitFor("已登記不續約");
+  assert.equal(ui.posts.length, 1);
+  const [post] = ui.posts;
+  assert.deepEqual(post.body, { decision: "declined", contract_service_ids: [uuid(15), uuid(16)],
+    requested_at: "2026-12-21T06:00:09.010012Z", customer_request_evidence_id: uuid(91) });
+  assert.equal(post.url, instructionsUrl);
+  assert.equal(post.etag, '"2"');
+  assert.match(post.key, /^record_renewal_instruction:/);
+  assert.match(ui.confirms[0], /不續約.*取消自動續訂/);
+  assert.match(ui.confirms[0], /已付.*權益/);
+  assert.match(drawer(ui), /版本 3/);
+  await ui.waitFor("RESEARCH_ACCESS・使用中");
+});
+
+const beforePayment = {
+  ...instructionContract, state: "accepted", effective_at: null,
+  services: [{ ...instructionContract.services[0], status: "locked", auto_renew: false,
+    can_authorize_renewal: true, renewal_instruction: null }],
+};
+
+test("UC-11 F-E04 authorization requires an explicit decision and fresh original evidence", async t => {
+  const authorized = { ...beforePayment, version: 3, services: [{ ...beforePayment.services[0], auto_renew: true,
+    can_authorize_renewal: false, renewal_instruction: "authorized" }] };
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: n => instructionReply(n ? authorized : beforePayment),
+    ["POST " + instructionsUrl]: () => instructionReply(authorized),
+  } });
+  await instructionForm(ui);
+  assert.ok(!ui.field("授權自動續訂").checked && !ui.field("明示不續約").checked);
+  assert.ok(!ui.field("已核對本人原件").checked);
+  ui.type("本人原件時間", "2026-12-21T14:00:09");
+  await ui.waitFor("小數秒最多六位");
+  ui.type("本人原件證據 ID", "not-an-id");
+  await ui.waitFor("請核對原件證據");
+  await fillInstruction(ui);
+  ui.pick("授權自動續訂");
+  await until(() => ui.button("登錄續訂意願").disabled && !ui.field("已核對本人原件").checked, "invalidated evidence");
+  assert.equal(ui.field("本人原件證據 ID").value, "");
+  ui.type("本人原件證據 ID", uuid(89));
+  ui.pick("已核對本人原件");
+  await until(() => !ui.button("登錄續訂意願").disabled, "checked");
+  ui.type("本人原件時間", at);
+  await until(() => ui.field("本人原件證據 ID").value === "", "changed notice");
+  ui.type("本人原件證據 ID", uuid(93));
+  ui.pick("已核對本人原件");
+  await until(() => !ui.button("登錄續訂意願").disabled, "authorized");
+  ui.button("登錄續訂意願").click();
+  await ui.waitFor("已授權自動續訂");
+  assert.deepEqual(ui.posts.map(post => post.body), [{ decision: "authorized", requested_at: at,
+    contract_service_ids: [uuid(13)], customer_request_evidence_id: uuid(93) }]);
+});
+
+test("UC-11 F-E04 duplicate service codes preserve each UUID and every row must permit authorization", async t => {
+  const service = beforePayment.services[0];
+  const ui = openContract(t, { value: { ...beforePayment, service_selections: [...contract.service_selections, ...contract.service_selections],
+    services: [service, { ...service, contract_service_id: uuid(14), can_authorize_renewal: false }] } });
+  await instructionForm(ui);
+  assert.match(drawer(ui), new RegExp(uuid(13)));
+  assert.match(drawer(ui), new RegExp(uuid(14)));
+  assert.ok(ui.field("授權自動續訂").disabled);
+  assert.ok(!ui.field("明示不續約").disabled);
+});
+
+test("UC-11 F-E04 unknown boundaries, missing members and duplicate ids cannot form a renewal cohort", async t => {
+  const service = instructionContract.services[0];
+  const second = { ...service, contract_service_id: uuid(14), service_code: "MODEL_SIGNAL" };
+  for (const services of [[service], [service, { ...second, contract_service_id: service.contract_service_id }],
+    [service, { ...second, service_period_start: "2026-12-21T06:00:00.000001Z" }],
+    [service, { ...second, service_period_end: "2099-01-20T01:02:03.123455Z" }],
+    [service, { ...second, service_period_end: "unknown" }], [service, { ...second, auto_renew: false }],
+    [service, { ...second, service_code: "OTHER" }]]) {
+    const ui = openContract(t, { value: { ...instructionContract, services, service_selections: [...contract.service_selections,
+      { ...contract.service_selections[0], service_code: "MODEL_SIGNAL" }] } });
+    await until(() => ui.button("接續目前期間"), "change drawer");
+    ui.pick("自動續訂意願");
+    await ui.waitFor("無法核對最新一期");
+    assert.equal(ui.button("登錄續訂意願"), undefined);
+    assert.deepEqual(ui.posts, []);
+  }
+});
+
+test("UC-11 F-E04 preflight rechecks the contract, authority, UUIDs and payment even without a new version", async t => {
+  for (const [expected, value] of [
+    ["契約已修改", { version: 3 }], ["操作權限", { allowed_actions: [] }],
+    ["操作權限", { customer_id: uuid(55) }],
+    ["續訂條件已變更", { services: [{ ...beforePayment.services[0], contract_service_id: uuid(92) }] }],
+    ["續訂條件已變更", { services: [{ ...beforePayment.services[0], can_authorize_renewal: false }] }],
+  ]) {
+    let reads = 0;
+    const ui = openContract(t, { routes: {
+      ["GET " + contractUrl]: () => instructionReply(++reads > 1 ? { ...beforePayment, ...value } : beforePayment),
+    } });
+    await instructionForm(ui);
+    await fillInstruction(ui, "授權自動續訂");
+    ui.button("登錄續訂意願").click();
+    await ui.waitFor(expected);
+    assert.deepEqual(ui.posts, []);
+    assert.deepEqual(ui.confirms, []);
+  }
+});
+
+test("UC-11 F-E04 only an authorized operator can attest to the customer's original notice", async t => {
+  const ui = openContract(t, { value: instructionContract });
+  await instructionForm(ui);
+  await fillInstruction(ui);
+  ui.renderAs({ ...staff, roles: ["service_agent"] });
+  await instructionForm(ui);
+  await ui.waitFor("目前無法代登");
+  assert.ok(ui.field("本人原件證據 ID").disabled);
+  assert.equal(ui.field("本人原件證據 ID").value, "");
+  assert.ok(ui.button("登錄續訂意願").disabled);
+  assert.deepEqual(ui.posts, []);
+});
+
+test("UC-11 F-E04 after refusal a separate renewal needs fresh consent even at the same price", async t => {
+  const ui = openContract(t, { value: { ...instructionContract,
+    services: [{ ...instructionContract.services[0], auto_renew: false, renewal_instruction: "declined" }] },
+    routes: { ["POST " + contractUrl + "/amendments"]: () => problem(422, "customer_consent_required") } });
+  await ui.waitFor("已登記不續約");
+  ui.button("接續目前期間").click();
+  await until(() => ui.field("新期間起始").value, "period starts");
+  assert.ok(ui.button("確認變更").disabled);
+  ui.type("客戶同意證據 ID", uuid(97));
+  await until(() => !ui.button("確認變更").disabled, "manual continuation");
+  ui.button("確認變更").click();
+  await ui.waitFor("需先取得客戶同意");
+  assert.deepEqual(ui.posts.map(post => post.url), [contractUrl + "/amendments"]);
+  assert.equal(ui.posts[0].body.customer_consent_evidence_id, uuid(97));
+});
+
+test("UC-11 F-E04 a lost response holds all changes until the original digest and receipt are verified", async t => {
+  const queries = [];
+  let receipt;
+  const ui = openContract(t, { routes: {
+    ["GET " + contractUrl]: (writes, headers) => {
+      if (!writes) return instructionReply(instructionContract);
+      queries.push([headers.get("X-Contract-Change-Operation"), headers.get("X-Contract-Change-Key")]);
+      return instructionReply({ ...instructionContract, version: 4, change_receipt: receipt });
+    },
+    ["POST " + instructionsUrl]: () => { throw Error("lost"); },
+  } });
+  await instructionForm(ui);
+  await fillInstruction(ui);
+  ui.button("登錄續訂意願").click();
+  await ui.waitFor("結果尚未確認");
+  const key = ui.posts[0].key;
+  // M02 canonical_hash over the original UTC request body plus contract_id.
+  const exact = { key, operation: instructionAction, actor_id: staff.actor_id, contract_version: 3,
+    request_sha256: "21c6e0e9ad3e4214001cd170e0cdc21d580a2b4356dbb11f8cc90acc75541257" };
+  assert.doesNotMatch(JSON.stringify(ui.window.sessionStorage), new RegExp(uuid(91)));
+  for (const patch of [{}, { key: "other" }, { actor_id: uuid(97) }, { operation: "terminate_contract" },
+    { contract_version: 4 }, { request_sha256: "b".repeat(64) }]) {
+    receipt = { ...exact, ...patch };
+    const n = queries.length;
+    ui.button(n ? "查詢原筆" : "重新載入契約").click();
+    await until(() => queries.length === n + 1 && drawer(ui).includes("版本 4"), "receipt check");
+    assert.deepEqual(queries.at(-1), n ? [instructionAction, key] : [null, null]);
+    assert.match(drawer(ui), /結果尚未確認/);
+    assert.ok(ui.button("接續目前期間").disabled);
+    assert.ok(ui.field("單約終止").matches(":disabled"));
+  }
+  receipt = exact;
+  ui.button("查詢原筆").click();
+  await ui.waitFor("續訂意願已登記，請核對最新一期的狀態");
+  assert.equal(ui.posts.length, 1);
+  assert.doesNotMatch(drawer(ui), /結果尚未確認/);
+  assert.ok(!JSON.stringify(ui.window.sessionStorage).includes(key));
+});
+
+for (const [code, message] of [
+  ["company_capability_not_approved", "請核對公司核准狀態"],
+  ["subscription_terms_unavailable", "請重新核對核定方案與固定費用"],
+]) test("UC-11 F-E04 authorization rejected by " + code + " leaves decline available", async t => {
+  const ui = openContract(t, { value: beforePayment, routes: {
+    ["POST " + instructionsUrl]: n => problem(409, n === 1 ? code : "idempotency_conflict"),
+  } });
+  await instructionForm(ui);
+  await fillInstruction(ui, "授權自動續訂");
+  ui.button("登錄續訂意願").click();
+  await ui.waitFor(message);
+  assert.doesNotMatch(drawer(ui), /結果尚未確認/);
+  assert.ok(!JSON.stringify(ui.window.sessionStorage).includes(ui.posts[0].key));
+  assert.ok(!ui.field("單約終止").matches(":disabled"));
+
+  ui.pick("明示不續約");
+  ui.type("本人原件證據 ID", uuid(92));
+  ui.pick("已核對本人原件");
+  await until(() => !ui.button("登錄續訂意願").disabled, "separate decline");
+  ui.button("登錄續訂意願").click();
+  await ui.waitFor("結果尚未確認");
+  assert.deepEqual(ui.posts.map(post => post.body.decision), ["authorized", "declined"]);
+  assert.notEqual(ui.posts[1].key, ui.posts[0].key);
+  assert.ok(drawer(ui).includes(ui.posts[1].key));
+  assert.ok(ui.field("單約終止").matches(":disabled"));
+});
+
+test("UC-11 F-E04 specialist referral suppresses sensitive details and prevents further registration", async t => {
+  const ui = openContract(t, { value: instructionContract, routes: {
+    ["POST " + instructionsUrl]: () => problem(409, "renewal_specialist_required", "合成專責案件內文"),
+  } });
+  await instructionForm(ui);
+  await fillInstruction(ui);
+  ui.button("登錄續訂意願").click();
+  await ui.waitFor("暫停代登，請先交專責人員");
+  assert.doesNotMatch(drawer(ui), /合成專責案件內文/);
+  assert.ok(ui.button("登錄續訂意願").disabled);
+  assert.equal(ui.posts.length, 1);
+});
+
+test("UC-11 F-E04 an ambiguous acknowledgement cannot release the contract lock", async t => {
+  const ui = openContract(t, { value: instructionContract, routes: {
+    ["GET " + contractUrl]: n => instructionReply({ ...instructionContract, version: n ? 3 : 2 }),
+    ["POST " + instructionsUrl]: () => instructionReply({ ...instructionContract, version: 3 }),
+  } });
+  await instructionForm(ui);
+  await fillInstruction(ui);
+  ui.button("登錄續訂意願").click();
+  await ui.waitFor("結果尚未確認");
+  await ui.waitFor("版本 3");
+  assert.ok(ui.field("單約終止").matches(":disabled"));
+  assert.ok(ui.button("接續目前期間").disabled);
+  assert.match(drawer(ui), new RegExp(ui.posts[0].key));
+  assert.equal(ui.posts.length, 1);
+});
