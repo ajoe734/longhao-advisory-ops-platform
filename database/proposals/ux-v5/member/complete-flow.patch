@@ -14817,10 +14817,10 @@ index 2005dfd0..acfe65b1 100644
             "effective_until": _parse_time(value["effective_until"]) if value["effective_until"] else None}
      )
 diff --git a/apps/api/src/modules/decision/service.py b/apps/api/src/modules/decision/service.py
-index 1f9ca3d7..c7662aed 100644
+index 1f9ca3d7..6fb464c6 100644
 --- a/apps/api/src/modules/decision/service.py
 +++ b/apps/api/src/modules/decision/service.py
-@@ -837,12 +837,69 @@ class DecisionInbox:
+@@ -837,12 +837,73 @@ class DecisionInbox:
              "reason_code": reason_code, "correlation_id": correlation_id, "recorded_at": wire_time(when),
          })
 
@@ -14853,7 +14853,11 @@ index 1f9ca3d7..c7662aed 100644
      ) -> dict[str, Any]:
 +        now = self._clock()
 +        source_block = case.source_block
-+        if not case.terminal and not case.conflict_pending and not case.source_blocked and case.source.kind == "member":
++        # Only M02 snapshot-backed cases have a live portfolio preview.
++        # Legacy receipts and conflict queries retain their recorded conclusion.
++        binding = case.source.member_binding
++        if (binding is not None and binding.source_snapshot_id and not case.terminal
++                and not case.conflict_pending and not case.source_blocked):
 +            try:
 +                condition: MemberSourceQuarantined | SourceAuthorityUnknown | None = self.intake.check_current_source(case.source, case.event, now)
 +            except SourceAuthorityUnknown as exc:
@@ -14891,7 +14895,7 @@ index 1f9ca3d7..c7662aed 100644
          return deepcopy({
              "id": case.id, "tenant_id": case.source.tenant_id, "version": case.version,
              "created_at": wire_time(case.received_at), "updated_at": wire_time(case.updated_at),
-@@ -855,9 +912,10 @@ class DecisionInbox:
+@@ -855,9 +916,10 @@ class DecisionInbox:
              "formal_research": research, "conflicts": [_conflict_view(row, case.event) for row in case.conflicts.values()],
              "conflict_pending": case.conflict_pending, "timeline": case.timeline,
              "member_binding": case.source.member_binding.versions() if case.source.member_binding else None,

@@ -1204,3 +1204,21 @@ def test_round4_review_resolution_survives_restart(request, backend):
     assert restarted.execute(operator, command).replayed
     version, state = restarted._read(TENANT, CONTRACT)
     assert version == 3 and [r["review_id"] for r in state["review_resolutions"]] == [rows[0].review_id]
+
+
+def test_round4_history_survives_second_conflict_and_restart(pg):
+    svc = restart(pg.dsn)
+    svc.execute(MEMBER, grant(0))
+    first, second = source(1), source(3)
+    svc.execute(SUPERVISOR, bind(svc, 1, first))
+    svc.execute(SUPERVISOR, bind(svc, 2, replace(source(2), observed_at=first.observed_at)))
+    approval = bind(svc, 3, second)
+    svc.execute(SUPERVISOR, replace(approval, payload={
+        **approval.payload, "conflict_resolution_reason": "主管第一次核定",
+    }))
+    svc.execute(SUPERVISOR, bind(svc, 4, replace(source(4), observed_at=second.observed_at)))
+    _, state = restart(pg.dsn)._read(TENANT, CONTRACT)
+    conflict = state["source_conflict"]
+    prior, = conflict["history"]
+    assert conflict["resolved_at"] is None
+    assert (prior["resolution_reason"], prior["resolved_by"]) == ("主管第一次核定", str(SUPERVISOR.actor_id))
