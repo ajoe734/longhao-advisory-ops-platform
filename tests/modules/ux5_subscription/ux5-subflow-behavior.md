@@ -1992,3 +1992,61 @@ PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytes
 ```
 
 Python 3.12，退出 0，3 過、0 敗、0 略過、11 未選，1 項 Starlette TestClient 的 httpx 棄用警告。由 delivery_host 啟動行程內 TestClient，_terminate_contract 以客戶原件及 ETag 呼叫正式終止端點。UC-08-A-E01 驗證排隊後終止只阻擋該會員，另一有效會員仍可收件及讀取。C-E03 驗證更正保留歷史且不恢復投遞。D-E01 驗證終止後拒絕讀取，客服仍可查原回執和發布證據。合成通路未接真實 LegendFlow。無產品碼、契約或 migration 變動。§11.34 的財務與 CRM 接回、正式候選、operational_acceptance_sha 和 ux_v5_acceptance_report 仍待完成。
+
+### 11.36 UC-04-D 終止後部分退款與歸屬 G14
+
+對照三份獨立 `git archive` 副本。A 為 dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480。B 為申辦 b07666886e3cd3f56211a247cdf066f2671bfc4e 與 A 的合成樹。C 為同一申辦版與 #665 c1fe12e65abaefa108af65c4320450ae910574b8 的合成樹，另套 §11.34 六份提案並重建。#665 相對 e5ce2ebc 只改 tests/modules/finance/ux5-ledger-difference.md。C 未包含 A 的後續變更，三者均使用合成資料與行程內 TestClient。
+
+```bash
+s=b07666886e3cd3f56211a247cdf066f2671bfc4e
+a=b922c77ee17be4fad2eca39dbaf1cd60c9a6e480
+b=$(git merge-tree --write-tree "$s" "$a")
+c=$(git merge-tree --write-tree "$s" c1fe12e65abaefa108af65c4320450ae910574b8 | head -1)
+test "$b" = 4497df9b6a121b09430d0a8d8703e91c495c816a || exit 1
+test "$c" = e47593fcd89412873adc105493e40933fc915425 || exit 1
+for tree in "$a" "$b" "$c"; do
+  d=$(mktemp -d)
+  git archive "$tree" | tar -xC "$d"
+  (
+    cd "$d" || exit 1
+    if [ "$tree" = "$c" ]; then
+      h=tests/modules/contracts_entitlements/handoff
+      for p in finance.patch ledger-inbox.diff ledger-renewal.diff attribution.patch renewal-regressions.patch trace.patch; do
+        git apply "$h/$p" || exit 1
+      done
+      sed -i '/^<<<<<<< /,/^>>>>>>> /c\  "module_case_count": 246,' qa/test-catalog.json
+      python3 api/build_contracts.py || exit 1
+    fi
+    export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
+    sed -n '175,484p' tests/modules/ownership_pool/ux5-attribution-subflow-behavior.md > gaps.py
+    python3 -m pytest -q --tb=short gaps.py -k g14
+    echo gap=$?
+    python3 -m pytest -q --tb=short tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py -k 'c_e03 or f_e01'
+    echo positive=$?
+    if [ "$tree" = "$b" ]; then
+      PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k 'uc04_d_n01 or uc04_d_e02 or uc04_d_termination_notice'
+    fi
+  )
+done
+```
+
+M02 的 _land_termination 發出 contract.service_ended。workers/tasks/crm/consumer.py 收到後透過 record_contract_service_ended 建立服務與契約對照。之後 finance.refund_confirmed 只傳契約識別碼等資訊給 apps/api/src/modules/crm/service.py 的 reverse_conversion_for_refund，該函式將對應已核可成交全部改為 reversed。crm/ux_sources.py 的 _source_case 與 _kpi 只採 approved，故促成人與成功數一起消失。G14 已列於 UX5-ATTRIBUTION-DEV-16，應由歸屬端核對退款分攤與原裁決，保留兩種先後順序的回歸。本卡維持正式終止事件與時間，不調換事件或省略服務對照。
+
+C 副本另執行以下兩組。只在臨時副本同步變更 G14 的請求、已賺取沖回及回執金額，保留原始 500 元失敗紀錄。
+
+```bash
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py -k f_e04
+sed '/^def test_g14_/,/^def test_g15_/s/500/1/g' gaps.py > small.py
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -c 'import sys,yaml,pytest;yaml.SafeLoader=yaml.CSafeLoader;sys.exit(pytest.main(sys.argv[1:]))' -q --tb=short small.py -k g14
+```
+
+| 檢查 | 依據 | Python 3.12.3 實跑與退出碼 | 限制 |
+|---|---|---|---|
+| G14 先終止再退 500 元 | 上述 M10 事件路徑、gaps.py | A、B 各 1 敗 28 未選，退出 1。第 184 行預期 approved、原促成人、1，實得 reversed、None、0 | dev 已存在 |
+| G14 退款來源與最小重現 | M14 finance_control/traceability.py:96–100、small.py | C 原案例 1 敗 28 未選，退出 1，第 179 行 preview 回 409 refund_allocation_exceeds_source，未到歸屬斷言。改為 1 元後 1 敗 28 未選，退出 1，第 184 行與 A、B 相同 | 保留財務餘額檢查，1 元為合成測值 |
+| C-E03 先退款再終止、F-E01 仍有有效年約 | ownership_pool 的 desk.terminate | A、B、C 各 2 過 20 未選，退出 0 | 不涵蓋 G14 |
+| UC-04-D 指定終止、退款未知、通知原件 | test_ux5_subflow_behavior.py | B 共 13 過 78 未選，退出 0 | 限所選案例 |
+| F-E04 | §11.34 的 M10、M14 接收路徑 | C 契約重建退出 0，703 schemas、359 operations、83 events。F-E04 兩過 19 未選，退出 0 | 六份提案尚未正式接回 |
+| operational_acceptance_sha、ux_v5_acceptance_report | §11.34–35 | 均待驗 | 尚無正式候選、完整 CI、PG16 與 1440×900 瀏覽器驗收 |
+
+各 pytest 行程均有一項 TestClient 的 httpx 棄用警告，無略過。此輪僅新增驗證紀錄，未變更產品、契約或 migration。
