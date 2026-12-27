@@ -1,5 +1,6 @@
 """UC-11 F-E04. The source document, one paid period and the next sale are different facts."""
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
@@ -7,6 +8,7 @@ from modules.contracts_entitlements.domain import (
     ClearanceStatus, ConflictError, ForbiddenError, StaleVersionError, ValidationError,
     canonical_hash, new_id, wire_time,
 )
+from workers.tasks.contracts_entitlements.tasks import DueStartWorker
 from conftest import (
     APPLICATION_A, CUSTOMER_ACTOR, TENANT, accept_application, create_approved_package,
     customer_ctx, entitlement_service_ctx, operator_ctx, register_application, service_selection,
@@ -94,6 +96,25 @@ def test_paid_term_and_history_survive_withdrawal(m02):
     with pytest.raises(ConflictError) as err:
         send(m02, cid, instruction(m02, cid, "authorized"), saved.data["version"], "renew-now")
     assert err.value.code == "renewal_authorization_unavailable"
+
+    # Even a paginated read started before the cutoff must lose access on time.
+    right, = old.entitlements.values()
+    service = m02["service"]
+    worker = DueStartWorker(m02["repository"], service)
+    started = m02["clock"]()
+    m02["clock"].value = right.valid_until - timedelta(microseconds=1)
+    assert worker.run_once().processed == 0
+    assert service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR).data["items"][0]["state"] == "active"
+    m02["clock"].advance(microseconds=1)
+    assert not service.list_customer_entitlements(
+        operator_ctx(), CUSTOMER_ACTOR, state_filter="active", as_of=started).data["items"]
+    assert service.list_customer_entitlements(operator_ctx(), CUSTOMER_ACTOR).data["items"][0]["state"] == "expired"
+    assert worker.run_once().processed == 1
+    assert worker.run_once().processed == 0
+    expired = m02["repository"].snapshot()
+    assert expired.entitlements[TENANT, right.id].status == "expired"
+    assert expired.contracts[TENANT, cid].terminated_at is None
+
 
 
 @pytest.mark.parametrize("changed", [{"purpose": "contract_termination"}, {"contract_id": "different"},
