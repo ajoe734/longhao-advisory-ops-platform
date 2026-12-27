@@ -167,13 +167,18 @@ function Payables({ item, ...actor }: Actor & { item: string | null }) {
 function Batches({ item, ...actor }: Actor & { item: string | null }) {
   const { fetcher } = actor;
   const [revision, setRevision] = useState(0);
+  const [state, setState] = useState("");
   const { record, error, reload } = useFinanceRecord<Batch>(fetcher, item ? "/finance/payment-batches/" + encodeURIComponent(item) : null);
   const changed = () => { reload(); setRevision(n => n + 1); };
   return <>
     {actor.operator && <NewBatch key={"new" + revision} fetcher={fetcher} />}
     <section className="panel">
       <h2>付款批次</h2>
-      <List<Batch> key={revision} fetcher={fetcher} path="/finance/payment-batches" empty="尚無付款批次。">{rows =>
+      <label>批次狀態 <select value={state} onChange={event => setState(event.target.value)}>
+        <option value="">全部</option>
+        {["review_pending", "unknown", "repair_required", "paid", "returned"].map(key => <option key={key} value={key}>{statuses[key]}</option>)}
+      </select></label>
+      <List<Batch> key={state + revision} fetcher={fetcher} path="/finance/payment-batches" state={state} empty="查無此狀態的付款批次。">{rows =>
         <table className="m14-table-scroll">
           <thead><tr><th>批次</th><th>預定付款日</th><th>筆數</th><th>總額</th><th>狀態</th></tr></thead>
           <tbody>{rows.map(row => <tr key={row.id} aria-selected={row.id === item}>
@@ -234,8 +239,9 @@ function BatchDetail({ batch, changed, ...actor }: Actor & { batch: Batch; chang
     <table className="m14-table-scroll">
       <thead><tr><th>用途／供應商</th><th>收款帳戶</th><th>金額</th><th>付款狀態</th><th>原指令與回執</th></tr></thead>
       <tbody>{batch.items.map(row => <tr key={row.payable_id}>
-        <td>{row.purpose}<br />{row.supplier_id}</td>
-        <td>{row.masked_account} v{row.supplier_version}{row.account_changed_since_approval && <><br /><strong>核准後帳戶已變更</strong></>}</td>
+        <td><a href={root + "?item=" + row.payable_id}>{row.purpose}</a><br />{row.supplier_id}</td>
+        <td>{row.masked_account} v{row.supplier_version}{row.account_changed_since_approval &&
+          <><br /><strong>核准後帳戶已變更</strong>，核准時版本見原應付</>}</td>
         <td>{money(row.gross)}</td><td>{instructions[row.status]}（送出 {row.attempts} 次）</td>
         <td>{row.instruction_key}<br />回執 {row.reference ?? "—"} · 銀行 {row.bank_line_ref ?? "—"} · {row.settled_on ?? "未入帳"}
           {row.checks.length > 0 && <details><summary>查詢紀錄 {row.checks.length}</summary><ul>{row.checks.map((check, index) =>
@@ -251,7 +257,7 @@ function BatchDetail({ batch, changed, ...actor }: Actor & { batch: Batch; chang
     </section>}
     {batch.status === "review_pending" && actor.checker && !mine && <FinanceCommandForm label="送出批次決定" impact={form => ({
       subject: `付款批次 ${batch.id}・${batch.items.map(row => row.masked_account).join("、")}`, version: batch.version,
-      amount: money(batch.total), effective: batch.planned_payment_date,
+      amount: `${batch.item_count} 筆，共 ${money(batch.total)}`, effective: batch.planned_payment_date,
       consequence: value(form, "decision") === "approve" ? "向付款端送出原指令。結果未知時不能重送。" : "退回製單人，應付可重新入批。",
     })} run={async (form, key) => {
       await send(fetcher, path + "/approval", batch.version, { decision: value(form, "decision"), reason_code: value(form, "reason") }, key);

@@ -454,6 +454,8 @@ def test_b_n01_service_after_a_termination_is_left_out_without_waiting_for_a_ref
         february = ok(desk.calculate(FEB), 202)
     assert (february["entry_count"], february["exception_count"]) == (0, 1)
     assert february["recognized_untaxed_total"] == money("0")
+    [left_out] = desk.get(f"/finance/revenue-runs/{february['id']}")["exceptions"]
+    assert (left_out["reason_code"], left_out["service_ended_on"]) == ("contract_service_ended", "2026-02-01")
     with desk.refuses(409, "run_has_unresolved_exceptions") as answer:
         answer(desk.review(february))
     trace, state = desk.trace(deal), desk.state
@@ -527,6 +529,9 @@ def test_fixed_b_n01_service_given_before_a_mid_period_termination_is_recognized
     run = ok(desk.calculate(), 202)
     seen = run["recognized_untaxed_total"], run["exception_count"]
     assert Decimal(run["recognized_untaxed_total"]["amount"]) > 0, seen
+    [line] = desk.get(f"/finance/revenue-runs/{run['id']}")["entries"]
+    assert (line["invoice_id"], line["service_ended_on"], line["recognized_to"]) == (deal.invoice["id"], "2026-01-16", "2026-01-16")
+    assert line["service_period_end"] == JAN[1]
 
 
 def test_fixed_b_n01_one_terminated_contract_does_not_block_everyone_else(desk):

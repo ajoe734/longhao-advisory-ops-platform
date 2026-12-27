@@ -1,8 +1,9 @@
 """One separate process of test_ux5_payment_journal.py. The rail is a file, so it outlives every process.
 
-    python payment_worker.py <folder> <attempt> <mode>
+    python payment_worker.py <folder> <attempt> <mode> [key]
 
 ``pay``  looks, sends and prints the answer. ``look`` only looks.
+``claim`` first reserves its own ``key`` for the same payable, as an application on a diverged copy of the store would.
 ``lost`` dies right after the rail took the payment. ``early`` dies right before.
 ``slow`` stops inside the submission, before the rail took it, until the file ``go`` appears.
 """
@@ -17,6 +18,7 @@ from uuid import UUID
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "apps/api/src"), str(ROOT)]
 
+from longhao_platform.types import PlatformError
 from modules.finance.journal import NOT_EXECUTED, Order, PaymentJournal
 from modules.finance.ports import PayeeAccount, PaymentResult
 from modules.payables.ports import Money
@@ -70,5 +72,12 @@ if __name__ == "__main__":
     (ready / str(os.getpid())).touch()
     while not (folder / "start").exists():
         time.sleep(0.005)
-    answer = journal(folder).exchange(FileRail(folder, mode), order(), attempt, send=mode != "look")
+    instruction = order(key=int(sys.argv[4])) if mode == "claim" else order()
+    if mode == "claim":
+        try:
+            journal(folder).reserve(instruction)
+        except PlatformError as exc:
+            print(json.dumps(["refused", exc.code, exc.detail]))
+            sys.exit()
+    answer = journal(folder).exchange(FileRail(folder, mode), instruction, attempt, send=mode != "look")
     print(json.dumps([answer.action, answer.result.status, answer.reason]))

@@ -85,6 +85,14 @@ async function mount(t) {
         }
       });
     },
+    async pick(label, value) {
+      const field = [...main.querySelectorAll("label")].find(row => row.textContent.startsWith(label)).querySelector("select");
+      await act(async () => {
+        field.value = value;
+        field.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await settle();
+    },
     // Setup through the same API when a step is proven elsewhere.
     async send(who, path, version, body) {
       const reply = await rpc({ method: "POST", path: "/api/v1/finance/" + path, body: JSON.stringify(body), headers: {
@@ -145,11 +153,16 @@ test("payment: the maker cannot release, an unknown result can only be looked up
   await ui.open("finance-checker", search);
   await ui.fill({ reason: "reviewed" });
   await ui.click("送出批次決定");
-  assert.match(ui.prompts.at(-1), /52500\.00 TWD[\s\S]*結果未知時不能重送/);
+  assert.match(ui.prompts.at(-1), /\*\*\*\*1003[\s\S]*1 筆，共 52500\.00 TWD[\s\S]*結果未知時不能重送/);
   assert.match(ui.text(), /出款結果未知.*不可再次付款/);
   assert.ok(ui.button("查原出款") && !ui.button("送出批次決定") && !ui.button("以原指令重送"));
   await ui.click("查原出款");
   assert.match(ui.text(), /出款未知/);
+  const listed = () => ui.main.querySelectorAll("tbody a[href*='item=" + batch.id + "']").length;
+  await ui.pick("批次狀態", "paid");
+  assert.match(ui.text(), /查無此狀態的付款批次。資料時點/);
+  await ui.pick("批次狀態", "unknown");
+  assert.equal(listed(), 1);
   const { submissions } = await rpc({ rail: { status: "confirmed", reference: "r-1", bank_line_ref: "bank-77", settled_on: "2026-12-31" } });
   assert.equal(submissions.length, 1);
   await ui.click("查原出款");
@@ -321,6 +334,25 @@ test("close: a batch is posted by the checker, and open payables must be explain
   assert.ok(!ui.button("核准並鎖定關帳版本"));
 });
 
+test("close: a batch shows the original invoice, the termination date and the entry before anyone posts it", async t => {
+  const ui = await mount(t);
+  const { invoice } = await rpc({ receipt: "1050", ended: "2026-01-16T00:00:00Z" });
+  await ui.open("finance-operator", "", "FinanceCloseScreen");
+  await ui.fill({ start: "2026-01-01", end: "2026-02-01", policy: "service_period_straight_line_v1" });
+  await ui.click("試算並送核");
+  const search = "period=2026-01-01:2026-02-01";
+  await ui.open("finance-checker", search, "FinanceCloseScreen");
+  const run = ui.main.querySelector("article");
+  assert.ok(run.textContent.includes(invoice));
+  assert.match(run.textContent, /2026-01-01 至 2026-02-01終止生效 2026-01-162026-01-01 至 2026-01-16/);
+  assert.match(run.textContent, /分錄預覽：借 預收收入 483 TWD ／ 貸 服務收入 483 TWD。會計科目待公司核定/);
+  await ui.fill({ reason: "reviewed" }, run);
+  await ui.click("登錄合成附件", run);
+  await ui.click("送出認列覆核", run);
+  assert.match(ui.text(), /控制總額 借方 483 TWD ／ 貸方 483 TWD（借貸相符）/);
+  assert.doesNotMatch(ui.text(), /分錄預覽/);
+});
+
 const s151 = "FinanceReconciliationScreen";
 
 test("differences: three sources side by side, and only the checker decides", async t => {
@@ -378,5 +410,5 @@ test("differences: an outage is not shown as zero", async t => {
   assert.match(ui.main.querySelector('[role="alert"]').textContent, /操作失敗/);
   assert.doesNotMatch(ui.text(), /沒有差異/);
   await ui.click("重新整理");
-  assert.match(ui.text(), /已成功讀取，此狀態沒有差異/);
+  assert.match(ui.text(), /已成功讀取，此狀態沒有差異（不限日期）。資料時點 \d{4}-/);
 });

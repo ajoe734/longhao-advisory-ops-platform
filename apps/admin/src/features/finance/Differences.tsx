@@ -44,7 +44,7 @@ export function Differences({ fetcher, item }: { fetcher: typeof fetch; item: st
           <option value="">全部</option>{Object.entries(states).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
       </div>
       <List<Item> key={state + revision} fetcher={fetcher} path="/finance/reconciliation-items" state={state}
-        empty="已成功讀取，此狀態沒有差異。">{rows => {
+        empty="已成功讀取，此狀態沒有差異（不限日期）。">{rows => {
         const shown = wanted.length ? rows.filter(row => wanted.includes(row.difference_type)) : rows;
         return shown.length ? <table className="m14-table-scroll">
           <thead><tr><th>差異</th><th>應收</th><th>實收</th><th>差額</th><th>日期</th><th>狀態</th><th>負責人</th><th>明細</th></tr></thead>
@@ -109,7 +109,7 @@ function Difference({ fetcher, id, changed }: { fetcher: typeof fetch; id: strin
     {newer && <StatePanel kind="changed" viewed={summary(row)} current={summary(newer.value.item)} differences={<ul>
       <li>狀態：{states[row.state]} → {states[newer.value.item.state]}</li>
       <li>理由：{row.reason_code ?? "無"} → {newer.value.item.reason_code ?? "無"}</li>
-      <li>配對付款：{row.payment_id ?? "無"} → {newer.value.item.payment_id ?? "無"}</li></ul>}
+      <li>配對付款：{row.payment_id ?? "無"} → {newer.value.item.payment_id ?? "無"}（實收 {money(newer.value.item.actual_amount)}）</li></ul>}
       reapplyValid={newer.value.item.allowed_actions.includes("resolve_reconciliation_item")
         ? () => { setAccepted(newer); setNewer(null); } : undefined} />}
     {row.allowed_actions.includes("resolve_reconciliation_item") ? <FinanceCommandForm label="提交處理決定" draftKey={`resolution:${id}:${record?.value.item.version}`} impact={form => ({

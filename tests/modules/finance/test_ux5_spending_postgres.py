@@ -7,6 +7,7 @@ PostgreSQL toolchain fails there, never skips. Rail, supplier master, vouchers a
 """
 from __future__ import annotations
 
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -283,6 +284,37 @@ def test_a_lost_journal_stops_payments_in_every_new_process(desk, pg):
     held = pg.process(desk).release(second)
     assert held["status"] == "repair_required" and held["items"][0]["checks"][-1]["reason_code"] == "payment_history_missing"
     assert len(desk.rail.submissions) == 1
+
+
+@pytest.mark.parametrize("rail_remembers", [True, False])
+def test_database_and_journal_rolled_back_together_send_nothing_in_lookup_mode(desk, pg, monkeypatch, tmp_path, rail_remembers):
+    """Neither copy knows the payment, and a rail that dropped its history denies it. Only the operator's setting is left."""
+    first = desk.approved()
+    copy, old = pg.cluster.database(pg.name), tmp_path / "journal-before-payment"
+    desk.answers(first, PAID)
+    assert not journal(desk).entries(desk.tenant, first["payable_id"])
+    shutil.copy(journal(desk).path, old)
+    paid = desk.release(first)
+    shutil.copy(old, journal(desk).path)
+    if not rail_remembers:
+        desk.rail.received.clear()
+    monkeypatch.setenv("LONGHAO_SPENDING_LOOKUP_ONLY", "1")
+    restored = pg.process(desk, copy)
+    held = restored.release(first)
+    # Counted keys: the rebuilt batch asks about the very instruction that was paid.
+    assert held["items"][0]["instruction_key"] == paid["items"][0]["instruction_key"]
+    assert (held["status"], held["items"][0]["bank_line_ref"]) == ("unknown" if rail_remembers else "repair_required", None)
+    assert held["items"][0]["checks"][-1]["reason_code"] == (
+        "payment_terms_unproven" if rail_remembers else "payment_lookup_only")
+    proof = {"payable_id": first["payable_id"], "reason_code": "rail_denies", "evidence_asset_id": restored.proof()}
+    refused(restored.step("payment-batches", held, "resubmission", proof), 409, "PAYMENT_RESEND_BLOCKED")
+    # A restart keeps the setting, and another payable is held as well.
+    second = pg.process(desk, copy)
+    refused(second.step("payment-batches", held, "resubmission", proof), 409, "PAYMENT_RESEND_BLOCKED")
+    other = second.approved(month=2)
+    desk.answers(other, PAID)
+    assert second.release(other)["items"][0]["checks"][-1]["reason_code"] == "payment_lookup_only"
+    assert desk.rail.submissions == [paid["items"][0]["instruction_key"]]
 
 
 # ---- two people at once ---------------------------------------------------------

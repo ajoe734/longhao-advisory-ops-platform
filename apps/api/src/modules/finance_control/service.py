@@ -985,11 +985,13 @@ class FinanceControlService:
         for entry in run.entries:
             schedule = state.service_schedules[(run.tenant_id, entry["schedule_id"])]
             invoice = state.invoices[(run.tenant_id, schedule.invoice_id)]
+            ended = recognizing.service_ended_on(state, schedule)
             lines.append({
                 "schedule_id": schedule.id, "contract_id": invoice.contract_id, "contract_service_id": schedule.contract_service_id,
                 "invoice_id": invoice.id, "service_period_start": wire_date(schedule.period_start),
-                "service_period_end": wire_date(schedule.period_end), "recognized_from": entry["period_start"],
-                "recognized_to": entry["period_end"], "billed_untaxed": money_to_api(schedule.untaxed_amount, schedule.currency),
+                "service_period_end": wire_date(schedule.period_end), "service_ended_on": wire_date(ended) if ended else None,
+                "recognized_from": entry["period_start"], "recognized_to": entry["period_end"],
+                "billed_untaxed": money_to_api(schedule.untaxed_amount, schedule.currency),
                 "amount": money_to_api(Decimal(entry["amount"]), schedule.currency),
                 "collected": money_to_api(invoice.paid_amount, invoice.currency),
                 "prepayment_remaining": money_to_api(prepaid_remaining(state, invoice), invoice.currency),

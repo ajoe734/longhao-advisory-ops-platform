@@ -840,8 +840,8 @@ extend('RevenueRun',{'dry_run':B,'policy_status':enum('TBD'),'prepared_by':U,'ap
     'accounting_date':nullable(D),'adjusts_close_id':nullable(U)})
 extend('RevenueApprovalRequest',{'accounting_date':{**D,'description':'只用於已關帳期間的補認列：由覆核人指定承接調整的未關帳日期。'}},[])
 add('RevenueRunEntry',{'schedule_id':U,'contract_id':U,'contract_service_id':U,'invoice_id':U,'service_period_start':D,'service_period_end':D,
-    'recognized_from':D,'recognized_to':D,'billed_untaxed':ref('Money'),'amount':ref('Money'),'collected':ref('Money'),'prepayment_remaining':ref('Money')})
-add('RevenueRunException',{'schedule_id':U,'contract_id':U,'contract_service_id':U,
+    'service_ended_on':nullable(D),'recognized_from':D,'recognized_to':D,'billed_untaxed':ref('Money'),'amount':ref('Money'),'collected':ref('Money'),'prepayment_remaining':ref('Money')})
+add('RevenueRunException',{'schedule_id':U,'contract_id':U,'contract_service_id':U,'service_ended_on':nullable(D),
     'reason_code':enum('contract_basis_missing','contract_service_ended','refund_balance_held')})
 add('RevenueRunDetail',{**S['RevenueRun']['properties'],'entries':arr(ref('RevenueRunEntry'),0,10000),
     'exceptions':arr(ref('RevenueRunException'),0,10000),'superseded':B})

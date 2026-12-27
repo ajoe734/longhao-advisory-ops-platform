@@ -40,8 +40,8 @@ python3 -m pytest -q -p no:cacheprovider tests/modules/finance/test_ux5_spending
 | 範圍 | 測試檔 | 還原的方式 |
 | --- | --- | --- |
 | 正式 HTTP 路由，含矛盾證據、帳戶變更、舊鍵接管、日誌遺失與故障 | [test_ux5_spending_restore.py](test_ux5_spending_restore.py) | 換回記憶體資料 |
-| 三個還原點、中斷後還原、日誌遺失 | [test_ux5_spending_postgres.py](test_ux5_spending_postgres.py) | 由 PostgreSQL 資料庫副本啟動新的應用程式 |
-| 六個程序同時送出，送出前後強制終止，查詢與送出交錯 | [test_ux5_payment_journal.py](test_ux5_payment_journal.py) | 真正的獨立程序，付款端是檔案 |
+| 三個還原點、中斷後還原、日誌遺失、資料庫與日誌一起回退 | [test_ux5_spending_postgres.py](test_ux5_spending_postgres.py) | 由 PostgreSQL 資料庫副本啟動新的應用程式 |
+| 六個程序同時送出同一鍵，六個程序各以不同鍵預留同一筆應付，送出前後強制終止，查詢與送出交錯 | [test_ux5_payment_journal.py](test_ux5_payment_journal.py) | 真正的獨立程序，付款端是檔案 |
 
 與草稿不同的地方：
 
@@ -50,7 +50,16 @@ python3 -m pytest -q -p no:cacheprovider tests/modules/finance/test_ux5_spending
 - 重送前也先查詢。付款端若已補上付款，就不再送出。
 - 確認未執行的指令也能再查原筆，不必先申請重送。
 
-改壞實驗：分別移除 15 項防護，每一項都至少有一個測試失敗。
+改壞實驗：分別移除 15 項防護，每一項都至少有一個測試失敗。後加的兩個反例也做過：移除「其他有效指令」檢查，六程序預留測試失敗；不設定只查模式，一起回退的兩個案例都失敗。
+
+資料庫與日誌一起回到付款之前時，分兩種情況：
+
+| 付款端 | 只查模式的結果 |
+| --- | --- |
+| 仍記得原指令 | 重建的批次算出同一把鍵並查到付款。日誌沒有送出紀錄，因此顯示未知，待人工核對 |
+| 已無紀錄，回覆「未執行」 | 停在需處理，附證明重送也拒絕，重新啟動後仍拒絕 |
+
+第二種情況**只有**只查模式能擋。未設定時會重複付款。
 
 ## 同時修正的缺陷
 

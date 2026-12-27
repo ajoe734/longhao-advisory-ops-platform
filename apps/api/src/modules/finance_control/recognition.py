@@ -61,12 +61,18 @@ def open_windows(start: date, end: date, covered: list[tuple[date, date]]) -> li
 
 def service_end(state: StoreState, schedule: ServiceSchedule) -> date:
     """The first day without service. A termination counts from its effective date, never from the refund."""
+    ended = service_ended_on(state, schedule)
+    return min(schedule.period_end, ended) if ended else schedule.period_end
+
+
+def service_ended_on(state: StoreState, schedule: ServiceSchedule) -> date | None:
+    """The confirmed termination of the contract or of this one service, whichever came first."""
     invoice = state.invoices.get((schedule.tenant_id, schedule.invoice_id))
     snapshot = invoice and state.contracts.get((schedule.tenant_id, invoice.contract_id))
     if not snapshot:
-        return schedule.period_end
-    ends = [at.date() for at in (snapshot.terminated_at, snapshot.ended_services.get(schedule.contract_service_id)) if at]
-    return min([schedule.period_end, *ends])
+        return None
+    return min((at.date() for at in (snapshot.terminated_at, snapshot.ended_services.get(schedule.contract_service_id)) if at),
+               default=None)
 
 
 @dataclass(frozen=True)
@@ -171,5 +177,7 @@ def exception_rows(state: StoreState, tenant_id: str, exceptions: list[dict[str,
     for item in exceptions:
         schedule = state.service_schedules[(tenant_id, item["schedule_id"])]
         invoice = state.invoices[(tenant_id, schedule.invoice_id)]
-        rows.append({**item, "contract_id": invoice.contract_id, "contract_service_id": schedule.contract_service_id})
+        ended = service_ended_on(state, schedule)
+        rows.append({**item, "contract_id": invoice.contract_id, "contract_service_id": schedule.contract_service_id,
+                     "service_ended_on": wire_date(ended) if ended else None})
     return rows

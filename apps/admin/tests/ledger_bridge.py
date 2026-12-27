@@ -26,7 +26,10 @@ for line in sys.stdin:
         desk = Desk(client, runtime)
         deal = desk.bill(JAN)
         payer = {"payer_ref": "synthetic-other-payer"} if message.get("payer") else {}
-        reply = {"payment": deal.intent, "answer": desk.notify(desk.callback(deal, message["receipt"], **payer)).json()}
+        reply = {"payment": deal.intent, "invoice": deal.invoice["id"],
+                 "answer": desk.notify(desk.callback(deal, message["receipt"], **payer)).json()}
+        if "ended" in message:
+            desk.terminated(deal, message["ended"])
     elif "decide" in message:
         desk = Desk(client, runtime)
         [item] = desk.items()

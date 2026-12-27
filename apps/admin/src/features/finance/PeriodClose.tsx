@@ -9,13 +9,14 @@ import { money } from "./TraceDetails";
 import { EvidenceField, FinanceCommandForm, List, useFinanceRecord } from "./workspace";
 
 interface Entry {
-  schedule_id: string; contract_id: string; contract_service_id: string; service_period_start: string; service_period_end: string;
+  schedule_id: string; contract_id: string; contract_service_id: string; invoice_id: string;
+  service_period_start: string; service_period_end: string; service_ended_on: string | null;
   recognized_from: string; recognized_to: string; billed_untaxed: Money; amount: Money; collected: Money; prepayment_remaining: Money;
 }
 interface RunDetail extends RevenueRun {
   dry_run: boolean; policy_status: "TBD"; prepared_by: string; approved_by: string | null; posted_at: string | null;
   accounting_date: string | null; adjusts_close_id: string | null; superseded: boolean; entries: Entry[];
-  exceptions: Array<{ schedule_id: string; contract_id: string; reason_code: string }>;
+  exceptions: Array<{ schedule_id: string; contract_id: string; service_ended_on: string | null; reason_code: string }>;
 }
 interface Ledger { ledger: string; status: "clear" | "open" | "unavailable"; owner_role: string; item_ids: string[] }
 interface Disclosure { ledger: string; treatment: string; reason_code: string }
@@ -141,7 +142,7 @@ function Period({ fetcher, identity, period, changed }: Props & { period: string
       </table>
       {view.ledgers_not_connected.length > 0 && <p role="status">尚無來源可查：{view.ledgers_not_connected.map(name =>
         ledgers[name]?.[0] ?? name).join("、")}。不代表沒有未決項目。</p>}
-      {view.totals.map(row => <p key={row.currency}>控制總額 借方 {money(row.debit)} ／ 貸方 {money(row.credit)}</p>)}
+      {view.totals.map(row => <p key={row.currency}>控制總額 借方 {money(row.debit)} ／ 貸方 {money(row.credit)}（{row.debit.amount === row.credit.amount ? "借貸相符" : <strong>借貸不平</strong>}）</p>)}
       <p>控制摘要 <code>{view.control_sha256}</code></p>
       {view.journals.length > 0 && <table className="m14-table-scroll">
         <caption>本期分錄</caption>
@@ -174,14 +175,16 @@ function Run({ fetcher, id, changed }: { fetcher: typeof fetch; id: string; chan
       <p>政策 {run.recognition_policy_version}（{run.policy_status}） · 本期未稅認列 {money(run.recognized_untaxed_total)} · 預收餘額 {money(run.deferred_remaining)}</p>
       <p>製單 {run.prepared_by} · 核准 {run.approved_by ?? "待覆核"} · 入帳 {run.posted_at ?? "尚未入帳"}</p>
       <table className="m14-table-scroll">
-        <thead><tr><th>契約／服務</th><th>履約起訖</th><th>本期認列區間</th><th>收現</th><th>預收餘額</th><th>本期認列</th></tr></thead>
+        <thead><tr><th>契約／服務</th><th>原發票</th><th>履約起訖／終止生效</th><th>本期認列區間</th><th>收現</th><th>預收餘額</th><th>本期認列</th></tr></thead>
         <tbody>{run.entries.map(row => <tr key={row.schedule_id}>
-          <td>{row.contract_id}<br />{row.contract_service_id}</td><td>{row.service_period_start} 至 {row.service_period_end}</td>
+          <td>{row.contract_id}<br />{row.contract_service_id}</td><td>{row.invoice_id}</td>
+          <td>{row.service_period_start} 至 {row.service_period_end}{row.service_ended_on && <><br />終止生效 {row.service_ended_on}</>}</td>
           <td>{row.recognized_from} 至 {row.recognized_to}</td><td>{money(row.collected)}</td><td>{money(row.prepayment_remaining)}</td>
           <td>{money(row.amount)}</td></tr>)}</tbody>
       </table>
       {run.exceptions.length > 0 && <ul>{run.exceptions.map(row => <li key={row.schedule_id}>
-        契約 {row.contract_id}：{exceptions[row.reason_code] ?? row.reason_code}</li>)}</ul>}
+        契約 {row.contract_id}：{exceptions[row.reason_code] ?? row.reason_code}{row.service_ended_on && `（終止生效 ${row.service_ended_on}）`}</li>)}</ul>}
+      {!run.posted_at && run.entries.length > 0 && <p>分錄預覽：借 預收收入 {money(run.recognized_untaxed_total)} ／ 貸 服務收入 {money(run.recognized_untaxed_total)}。會計科目待公司核定（TBD）。</p>}
       {run.allowed_actions.includes("approve_revenue_run") && !run.superseded && <FinanceCommandForm label="送出認列覆核"
         impact={form => ({ subject: `認列批次 ${run.id}（${run.entry_count} 筆）`, version: run.version, amount: money(run.recognized_untaxed_total),
           effective: value(form, "date") || `${run.period_start} 至 ${run.period_end}`,

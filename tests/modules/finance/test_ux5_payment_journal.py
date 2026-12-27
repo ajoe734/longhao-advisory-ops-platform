@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from payment_worker import PAID, TENANT, FileRail, journal, order  # noqa: E402
 
 from longhao_platform.types import PlatformError  # noqa: E402
-from modules.finance.journal import NOT_EXECUTED, UNKNOWN  # noqa: E402
+from modules.finance.journal import NOT_EXECUTED, UNKNOWN, PaymentJournal  # noqa: E402
 
 WORKER = Path(__file__).with_name("payment_worker.py")
 
@@ -32,8 +32,8 @@ def folder(tmp_path):
     return tmp_path
 
 
-def spawn(folder, attempt, mode):
-    return subprocess.Popen([sys.executable, str(WORKER), str(folder), str(attempt), mode], stdout=subprocess.PIPE, text=True)
+def spawn(folder, attempt, mode, *key):
+    return subprocess.Popen([sys.executable, str(WORKER), str(folder), str(attempt), mode, *map(str, key)], stdout=subprocess.PIPE, text=True)
 
 
 def finish(process, code=0):
@@ -64,6 +64,20 @@ def test_processes_that_release_the_same_payment_at_once_send_it_once(folder):
     assert {status for _, status, _ in answers} <= {"confirmed", "not_executed"}
     assert run(folder, 1, "pay") == ["inquiry", "confirmed", None]
     assert len(FileRail(folder).submissions()) == 1
+
+
+def test_processes_that_reserve_different_keys_for_one_payable_send_one_of_them(tmp_path):
+    """Six applications on diverged copies of the store, each with its own key for the same payable."""
+    workers = [spawn(tmp_path, 1, "claim", key) for key in range(10, 16)]
+    wait_for(lambda: (tmp_path / "ready").exists() and len(list((tmp_path / "ready").iterdir())) == 6)
+    (tmp_path / "start").touch()
+    answers = [finish(worker) for worker in workers]
+    [paid] = FileRail(tmp_path).submissions()
+    assert [row[1] for row in answers if row[0] == "submit"] == ["confirmed"]
+    # The others were refused with the key that is taken, or reserved in time and then only looked.
+    assert {tuple(row) for row in answers if row[0] != "submit"} <= {
+        ("refused", "PAYMENT_ALREADY_INSTRUCTED", paid), ("inquiry", "not_executed", None)}
+    assert [entry.key for entry in PaymentJournal.holding(journal(tmp_path).entries(TENANT, order().payable_id))] == [paid]
 
 
 def test_a_process_killed_after_the_rail_took_the_payment_leaves_a_lookup(folder):

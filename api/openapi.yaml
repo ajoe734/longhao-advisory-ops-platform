@@ -34570,6 +34570,10 @@ components:
         invoice_id: *id001
         service_period_start: *id012
         service_period_end: *id012
+        service_ended_on:
+          anyOf:
+          - *id012
+          - type: 'null'
         recognized_from: *id012
         recognized_to: *id012
         billed_untaxed:
@@ -34587,6 +34591,7 @@ components:
       - invoice_id
       - service_period_start
       - service_period_end
+      - service_ended_on
       - recognized_from
       - recognized_to
       - billed_untaxed
@@ -34600,6 +34605,10 @@ components:
         schedule_id: *id001
         contract_id: *id001
         contract_service_id: *id001
+        service_ended_on:
+          anyOf:
+          - *id012
+          - type: 'null'
         reason_code:
           type: string
           enum:
@@ -34610,6 +34619,7 @@ components:
       - schedule_id
       - contract_id
       - contract_service_id
+      - service_ended_on
       - reason_code
     RevenueRunDetail:
       type: object

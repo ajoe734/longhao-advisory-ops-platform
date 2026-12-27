@@ -18,7 +18,7 @@
 | A-E02 短款、溢收、第三人 | 需修改 | 溢收連到退款流程，第三人連到受限檢核 | S `a_e02…`、`an_overpayment…` |
 | B-1 分列現金、預收、履約 | 需修改 | 依履約日數認列，批次與付款軌跡的預收一致 | S `an_annual_prepayment…`、`the_same_deferred_balance` |
 | B-2 終止後停止排程 | 需修改 | 月中終止認列到終止日，不拖累其他契約 | S `service_given_before…`、`one_terminated_contract…` |
-| B-3 預覽與憑證調整 | 需修改 | 批次明細列出契約、期間、例外及預收。稅務憑證系統沒有來源可接，畫面只引用既有發票 | D `close: a batch…` |
+| B-3 預覽與憑證調整 | 需修改 | 批次明細列出契約、原發票、履約起訖、終止生效日、例外及預收，入帳前預覽分錄。稅務憑證系統沒有來源可接，只引用既有發票 | D `close: a batch shows the original invoice…`，S `given_before_a_mid_period…` |
 | B-4 覆核入帳 | 需修改 | 分錄日期落在認列期間 | S `january_revenue_is_dated…` |
 | B-E01 日期或政策缺失 | 需修改 | 未核定政策拒絕試算，補件後可重算 | S `an_unknown_policy…`、`recalculated_once…` |
 | B-E02 已關帳期間 | 缺 | 鎖定原期，由覆核人指定承接日期另立調整 | S `a_closed_period_refuses…` |
@@ -59,6 +59,52 @@
 | S15.3 | 已付款／重複憑證 | 缺 | 連到原批次與既有應付 |
 
 命令沒有回音時，財會表單會鎖住，並以同一冪等鍵取回原結果。見 D `a lost answer…`。
+
+## 欄位、操作與啟用條件
+
+對照[設計契約](../../../project/reviews/2026-12-15-ux5/screen-acceptance.json)逐欄核對。`bb38a1a7` 缺的欄位標為「本次補上」。「部分」與「無來源」都不算完成。
+
+| 畫面 | 欄位 | 結果 | 說明 |
+| --- | --- | --- | --- |
+| S15.1 | 應收單與契約版本 | 部分 | 顯示發票與契約連結。財會模組的契約快照沒有版本，版本要到契約頁看 |
+| S15.1 | 應收金額、幣別 | 已符合 | 含稅、未稅與稅額分列，手續費列在銀行欄 |
+| S15.1 | 金流交易、結算批次 | 已符合 | 交易編號、批次、入款與結算日期 |
+| S15.1 | 實收、退款、拒付 | 部分 | 實收、退款、總額與淨額分列。系統沒有拒付資料，未顯示 |
+| S15.1 | 付款人關係 | 已符合 | 只顯示中性狀態，轉受限檢核 |
+| S15.1 | 配對金額、差異理由 | 部分 | 理由與附件必填，金額不符時拒絕配對。一筆收款只能整筆配對，不能拆給多張應收 |
+| S15.1 | 會計科目、成本中心 | 已符合 | 無核定對照表，標示待設定 |
+| S15.1 | 差異佇列 | 部分 | 有未配對、短溢收、第三人、重複與時差。沒有「結果未知」分類 |
+| S15.1 | 空清單的區間與同步時間 | 本次補上 | 標明不限日期及資料時點 |
+| S15.1 | 版本衝突時他人配對的金額 | 本次補上 | 比較內容加上原付款與實收 |
+| S15.2 | 契約、履約起訖、終止生效日 | 本次補上 | 回應新增 `service_ended_on`，取自契約終止事件，不用退款日 |
+| S15.2 | 收現、預收、已認列 | 已符合 | 逐契約同幣別分列 |
+| S15.2 | 認列政策版本 | 已符合 | 未核定版本拒絕試算，標示 TBD |
+| S15.2 | 調整期間與理由 | 已符合 | 覆核人指定承接日期 |
+| S15.2 | 發票、折讓、其他憑證 | 部分 | 本次補上原發票 ID。沒有折讓或其他憑證的來源 |
+| S15.2 | 分錄預覽 | 本次補上 | 入帳前顯示借貸金額，會計科目標示 TBD |
+| S15.2 | 批次總額、勾稽差額 | 本次補上 | 標示借貸相符或不平 |
+| S15.2 | 核准、入帳、匯出回執 | 已符合 | 三者分列 |
+| S15.3 | 供應商、合約 | 部分 | 供應商主檔 ID 與版本。原憑證沒有合約欄位 |
+| S15.3 | 費用期間、用途 | 已符合 | 具體用途必填 |
+| S15.3 | 憑證與驗收 | 已符合 | 顯示缺漏與疑似重複的既有應付 |
+| S15.3 | 未稅、稅、總額、幣別 | 已符合 | 來源加總不符即拒絕 |
+| S15.3 | 預算項目、成本中心 | 已符合 | 預算四層分列，超額明示 |
+| S15.3 | 費用或資產、耐用年限 | 已符合 | 門檻與折舊政策標示 TBD |
+| S15.3 | 收款帳戶、付款日 | 本次補上 | 帳戶變更時可連回原應付看核准時的版本 |
+| S15.3 | 分攤基礎、權重 | 已符合 | 分攤總額等於來源成本 |
+| S15.3 | 付款未知檢視 | 本次補上 | 付款批次可依狀態篩選。到期日政策未核定，不提供到期檢視 |
+
+| 操作 | 啟用條件 | 證據 |
+| --- | --- | --- |
+| 提交配對、建立差異處理 | 匯入人以外的覆核員、版本未變、附依據 | D `three sources…`、`a competing decision…` |
+| 查原交易 | 任何財會角色，不產生新扣款 | D `an outage…` |
+| 提交認列批次 | 政策已知。覆核人不能是製單人 | D `close: a batch…`，S `an_unknown_policy…` |
+| 執行關帳檢核、核准關帳 | 無阻擋、每個未決子帳都已說明 | D `close: a batch is posted…`，S `a_blocked_month…` |
+| 發起原期更正 | 指定原認列並附新證據 | S `a_correction_of_the_original…` |
+| 送核請款 | 驗收完整、預算與帳戶通過 | payables 套件 |
+| 核准付款批次 | 非製單人。本次在二次確認補上筆數 | D `payment: the maker…`，Q `the_preparer_never…` |
+| 查原出款 | 原指令已送出 | D `payment: the maker…`，Q `an_unknown_payment…` |
+| 更新資產處置 | 另一人核准並附外部證明 | Q `a_disposal_or_deposit…` |
 
 ## 入口與未完成
 
@@ -439,7 +485,7 @@ index 0e415109..98b6e242 100644
 +        entries.append(dict(
 +            schedule_id=world["schedule"], contract_id=service["contract"], contract_service_id=service["contract_service"],
 +            invoice_id=service["invoice"], service_period_start=service["start"], service_period_end=service["end"],
-+            recognized_from=low, recognized_to=high,
++            service_ended_on=None, recognized_from=low, recognized_to=high,
 +            **{name: dict(amount=amount, currency="TWD") for name, amount in dict(
 +                billed_untaxed=service["untaxed"], amount=share, collected=service["collected"],
 +                prepayment_remaining=deferred).items()}))

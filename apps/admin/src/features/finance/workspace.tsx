@@ -46,7 +46,7 @@ export function List<T>({ fetcher, path, children, state, empty = "此頁沒有�
     <button type="button" onClick={() => cursor ? setCursor(null) : reload()}>重新整理</button>
     <ActionError error={error} />
     {!record && !error && <p role="status">載入中…</p>}
-    {record && (record.value.items.length ? children(record.value.items) : <p>{empty}</p>)}
+    {record && (record.value.items.length ? children(record.value.items) : <p>{empty}資料時點 {record.value.as_of}。</p>)}
     {record?.value.next_cursor && <button type="button" onClick={() => setCursor(record.value.next_cursor)}>下一頁</button>}
   </>;
 }
