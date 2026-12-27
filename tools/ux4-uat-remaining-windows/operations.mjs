@@ -4928,6 +4928,8 @@ async function runUc19(ctx) {
         const el = document.querySelector("input[name='evidence_id']");
         return Boolean(el && el.value && el.value.trim().length > 0);
       }, null, { timeout: 15000 });
+      const evidenceId = await proposeDetails.locator("input[name='evidence_id']").inputValue();
+      assert.ok(evidenceId);
       const staffSelect = ctx.page.getByLabel("選擇人員");
       const selectedStaff = initialStaff.body.staff.staff_id;
       assert.ok(selectedStaff && initialStaff.etagVersion === initialStaff.body.staff.revision);
@@ -4940,7 +4942,10 @@ async function runUc19(ctx) {
         ctx.page.waitForResponse(matchAuthPath(staffPath)),
       ]);
       assert.equal(refreshed.status(), 200);
-      assert.equal((await refreshed.json()).staff.revision, beforeStaffRev + 1);
+      const observed = (await refreshed.json()).staff;
+      assert.equal(observed.staff_id, selectedStaff);
+      assert.equal(observed.revision, beforeStaffRev + 1);
+      assert.equal(refreshed.headers().etag, `"${observed.revision}"`);
       assert.equal(created.body.staff_id, selectedStaff);
       assert.equal(created.body.kind, "trade_declaration");
       assert.equal(created.body.revision, created.etagVersion);
@@ -4954,8 +4959,9 @@ async function runUc19(ctx) {
         staff_id: ctx.runState.analystSignerStaffId ?? null,
         change_id: createdChange?.id ?? null,
         period,
-        before_staff_revision: beforeStaffRev,
-        change_version: created.etagVersion ?? createdChange?.revision ?? null,
+        evidence_id: evidenceId,
+        before_staff_revision: beforeStaffRev, people_version: observed.revision,
+        change_version: created.etagVersion,
       };
       break;
     }
@@ -5942,7 +5948,10 @@ export async function runRemainingSession(args) {
             const method = response.request().method();
             const path = sanitizeHttpPath(response.url());
             const statusCode = response.status();
-            const entry = { method, path, status: statusCode };
+            const entry = { method, path, status: statusCode, sequence: currentHttp.length + 1 };
+            if (method === "GET" && /^\/api\/v1\/people\/staff\/[^/]+$/.test(path)) {
+              entry.staff_etag = response.headers().etag;
+            }
             const reqHeaders = response.request().headers();
             const authHeader = reqHeaders["authorization"] || "";
             const authRoleMatch = AUTH_SYNTHETIC_ROLE_RE.exec(authHeader);

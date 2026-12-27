@@ -462,6 +462,7 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByR
   const makeResp = (r) => {
     const url = r.url.startsWith("http") ? r.url : `http://127.0.0.1:45678${r.url}`;
     const entry = {
+      sequence: item.http_responses.length + 1,
       method: r.method || "GET",
       path: new URL(url).pathname,
       status: r.status,

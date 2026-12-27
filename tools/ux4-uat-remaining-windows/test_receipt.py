@@ -314,7 +314,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "F19":
         original_ids.update(people_version=7, change_version=2)
     elif item_id == "UC-19.normal":
-        original_ids.update(period="2026-12", before_staff_revision=1, change_version=1)
+        original_ids.update(period="2026-12", before_staff_revision=5, people_version=6, change_version=1, evidence_id="00000000-0000-4000-8000-000000000099")
     elif item_id == "UC-19.return":
         original_ids.update(before_work_version=1, recuse_revision=2, work_version=3)
     elif item_id == "UC-19.recovered":
@@ -395,13 +395,14 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             entry["role"] = str(original_ids[str(rule["role_from_id_key"])])
         req_body: dict[str, object] = {}
         if rule.get("body_fields"):
-            req_body.update(dict(rule["body_fields"]))  # type: ignore[arg-type]
+            for field, value in rule["body_fields"].items():
+                _set_nested(req_body, field, value)
         if rule.get("body_id_keys"):
             for bkey, id_key in rule["body_id_keys"].items():  # type: ignore[union-attr]
                 _set_nested(req_body, str(bkey), original_ids[str(id_key)])
-        if item_id == "UC-19.normal" and rule["method"] == "POST":
-            _set_nested(req_body, "details.instruments", ["TWSE:2330"])
-            req_body["evidence_id"] = "00000000-0000-4000-8000-000000000099"
+        if item_id == "UC-19.normal" and rule["method"] == "GET":
+            rev = original_ids["people_version" if http_responses else "before_staff_revision"]
+            entry["staff_etag"] = f'"{rev}"'
         if item_id == "F14" and sample_path.endswith("/response-drafts"):
             req_body["approved_source_refs"] = [original_ids["source_id"]]
         if item_id == "X10" and req_body:
@@ -430,6 +431,8 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(upgrade_label="升級", renewal_label="續約")
     if item_id == "X10":
         original_ids.update(rule_version="v2", baseline_rule_version="v1")
+    for position, row in enumerate(http_responses, 1):
+        row["sequence"] = position
     assertions = [_sample_assertion(item_id, chk, original_ids) for chk in dom_checks]
     roles_used = sorted(contract["required_roles"])  # type: ignore[arg-type]
     if item_id == "X9":
@@ -762,13 +765,42 @@ class RemainingReceiptTests(unittest.TestCase):
                     entry["actual"] = "退款 1100 TWD · 可退餘額 100 TWD"
                 ro._validate_item(bad, {iid}, images, None, {})
 
+    def test_pre_and_post_reads_cannot_be_reversed_or_forged(self) -> None:
+        for iid in ro.SCOPES["remaining-all"]:
+            images = {}
+            item = _make_item(iid, images, None)
+            calls = item["http_responses"]
+            if len(calls) > 1:
+                with self.subTest(iid=iid, case="reverse"), self.assertRaises(ValueError):
+                    ro._validate_item(dict(item, http_responses=list(reversed(calls))), {iid}, images, None, {})
+        iid = "UC-19.normal"
+        images = {}
+        item = _make_item(iid, images, None)
+        for label in ("missing_read", "swapped_read", "other_evidence", "wrong_instrument", "version"):
+            bad = deepcopy(item)
+            calls = bad["http_responses"]
+            if label == "missing_read":
+                calls.pop()
+            elif label == "swapped_read":
+                calls.reverse()
+                for i, call in enumerate(calls, 1):
+                    call["sequence"] = i
+            elif label == "other_evidence":
+                calls[1]["request_body"]["evidence_id"] = "00000000-0000-4000-8000-000000000098"
+            elif label == "wrong_instrument":
+                calls[1]["request_body"]["details"]["instruments"] = ["TWSE:23300"]
+            else:
+                bad["original_ids"]["people_version"] += 1
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                ro._validate_item(bad, {iid}, images, None, {})
+
     def test_uc19_reads_the_same_staff_before_and_after_exactly_one_decision(self) -> None:
         iid = "UC-19.recovered"
         images = {}
         item = _make_item(iid, images, None)
         decision = next(row for row in item["http_responses"] if row["method"] == "POST")
         after = next(row for row in item["http_responses"] if row["role"] == "hr-supervisor")
-        before = dict(after, role="compliance-supervisor")
+        before = dict(after, role="compliance-supervisor", sequence=1)
         item["http_responses"] = [before, decision, after]
         self.assertEqual(ro._validate_item(item, {iid}, images, None, {}), (iid, "passed"))
         for case, calls in (
@@ -1034,9 +1066,16 @@ class RemainingReceiptTests(unittest.TestCase):
         if path:
             # Historical R3 artifact 17936393794 has the pre-fix UC-16.exception
             # role race, literal SHA-256 checks on UC-20, and R4/R5 missing DOM checks.
-            with self.assertRaisesRegex(ValueError, "KPI-service_cost_per_customer.*cohort summary|UC-16.exception|UC-20|F01"):
+            with self.assertRaisesRegex(ValueError, "reordered HTTP responses"):
                 validate(original)
-            item_ok = deepcopy(next(i for i in original["items"] if i["id"] == "UC-15.normal"))
+            # Isolate the earlier DOM regression on an in-memory fixture only.
+            fixture = deepcopy(original)
+            for item in fixture["items"]:
+                for position, row in enumerate(item["http_responses"], 1):
+                    row["sequence"] = position
+            with self.assertRaisesRegex(ValueError, "KPI-service_cost_per_customer.*cohort summary|UC-16.exception|UC-20|F01"):
+                validate(fixture)
+            item_ok = next(i for i in fixture["items"] if i["id"] == "UC-15.normal")
             # R5 also rejects the historical R3 trace_version == entity_id collision;
             # confirm that, then normalize the version key to test UC-15 DOM mutations.
             with self.assertRaisesRegex(ValueError, "cannot equal entity ID"):
@@ -1197,7 +1236,9 @@ class RemainingReceiptTests(unittest.TestCase):
         f_ok.mkdir()
 
         def mut_legit(o, _r, _f):
-            next(x for x in o["items"] if x["id"] == "flow-sales")["http_responses"].append({
+            requests = next(x for x in o["items"] if x["id"] == "flow-sales")["http_responses"]
+            requests.append({
+                "sequence": len(requests) + 1,
                 "method": "GET",
                 "path": "/api/v1/crm/opportunities/00000000-0000-4000-8000-000000000001/source-case",
                 "status": 404,

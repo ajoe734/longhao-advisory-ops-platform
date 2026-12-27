@@ -1569,10 +1569,11 @@ def _build_item_contracts(
     contracts["UC-19.entry"]["required_original_id_keys"] = ("staff_id", "people_version", "policy_version")
     contracts["UC-19.normal"]["required_http"] = [
         _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), role="analyst-signer", bind_id_key="staff_id"),
-        _rule("POST", r"^/api/v1/people/staff/([^/]+)/changes$", (201,), if_match_from_id_key="before_staff_revision", bind_id_key="staff_id", role="analyst-signer", body_fields={"kind": "trade_declaration"}, body_id_keys={"details.period": "period"}),
+        _rule("POST", r"^/api/v1/people/staff/([^/]+)/changes$", (201,), if_match_from_id_key="before_staff_revision", bind_id_key="staff_id", role="analyst-signer", body_fields={"kind": "trade_declaration", "reason": "uc19_trade_decl", "details.instruments": ["TWSE:2330"]}, body_id_keys={"details.period": "period", "evidence_id": "evidence_id"}),
+        _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), role="analyst-signer", bind_id_key="staff_id"),
     ]
     contracts["UC-19.normal"]["required_dom_checks"] = ("uc19_trade_submitted",)
-    contracts["UC-19.normal"]["required_original_id_keys"] = ("staff_id", "change_id", "period", "before_staff_revision", "change_version")
+    contracts["UC-19.normal"]["required_original_id_keys"] = ("staff_id", "change_id", "period", "before_staff_revision", "people_version", "change_version", "evidence_id")
     contracts["UC-19.exception"]["required_roles"] = {"hr-operator", "analyst-signer"}
     contracts["UC-19.exception"]["required_http"] = [
         _rule("GET", r"^/api/v1/people/staff$", (200,), role="hr-operator"),
@@ -2075,16 +2076,10 @@ def _validate_stateful_writes(
         app_sha = str(original_ids.get("approved_revision_sha256", ""))
         require(HEX64.fullmatch(app_sha) is not None, "UC-18.normal: approved_revision_sha256 must be 64-hex")
     elif item_id == "UC-19.normal":
-        req_body = next(
-            (r.get("request_body") for r in http_responses
-             if r["method"] == "POST" and r["path"] == f"/api/v1/people/staff/{original_ids['staff_id']}/changes" and r["status"] == 201),
-            None,
-        )
-        require(isinstance(req_body, dict), "UC-19.normal: missing request_body")
-        ok_inst, inst = _get_nested(req_body, "details.instruments")
-        require(ok_inst and isinstance(inst, list) and len(inst) >= 1, "UC-19.normal: missing details.instruments")
-        ev_id = req_body.get("evidence_id")  # type: ignore[union-attr]
-        require(isinstance(ev_id, str) and UUID_RE.fullmatch(ev_id) is not None, "UC-19.normal: invalid evidence_id")
+        require_inc("before_staff_revision", "people_version")
+        for response, key in ((steps[0], "before_staff_revision"), (steps[-1], "people_version")):
+            require(response.get("staff_etag") == f'"{original_ids[key]}"', f"UC-19.normal: wrong {key} read")
+        require(UUID_RE.fullmatch(str(original_ids["evidence_id"])) is not None, "UC-19.normal: invalid evidence_id")
     elif item_id == "UC-19.return":
         require_inc("before_work_version", "recuse_revision")
         require_inc("recuse_revision", "work_version")
@@ -2561,6 +2556,10 @@ def _validate_item(
         require(not missing_roles, f"{item_id}: missing required roles_used for contract: {missing_roles}")
         require(all(h.get("role") in roles_used for h in http_responses),
                 f"{item_id}: every response requires an observed role in roles_used")
+        # A GET / write / GET can have the same URL at both ends. Preserve
+        # the observed order in addition to checking the semantic sequence.
+        require(all(type(row.get("sequence")) is int and row["sequence"] == index
+                    for index, row in enumerate(http_responses, 1)), f"{item_id}: reordered HTTP responses")
         require(screenshots.get("before") is not None, f"{item_id}: passed item missing before screenshot")
         require(screenshots.get("after") is not None, f"{item_id}: passed item missing after screenshot")
     elif status == "failed":
@@ -2644,7 +2643,7 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
     link("UC-18.return", "UC-18.normal", "material_id", material_version="before_version",
          revised_revision_sha256="approved_revision_sha256")
     link("UC-18.normal", "UC-18.recovered", "material_id", material_version="version")
-    link("UC-19.normal", "UC-19.exception", "staff_id", "change_id", "change_version")
+    link("UC-19.normal", "UC-19.exception", "staff_id", "change_id", "change_version", "people_version")
     link("UC-19.normal", "UC-19.recovered", "staff_id", "change_id", change_version="before_change_revision")
     link("UC-19.exception", "UC-19.recovered", "staff_id", "change_id", people_version="before_staff_revision")
     link("UC-19.recovered", "F19", "staff_id", "change_id", "people_version", "change_version")
