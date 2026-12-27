@@ -29,6 +29,7 @@ import {
   verifyFlowControlCommissionAndAudit,
   verifyFlowSalesMetrics,
   verifyX10DualVersionMatureCohorts,
+  verifyNeutralExport,
   verifyX1MultiRecipientDeliveries,
   verifyX7PostRevocation,
   verifyX8SingleSubmissionAndPosting,
@@ -1518,4 +1519,14 @@ test("F06 cannot claim a disabled or unrelated opportunity without linked consen
   await dispatchItem(fake.ctx);
   assert.equal(fake.isNotRun(), true);
   assert.equal(fake.item.http_responses.some(row => row.method === "POST"), false);
+});
+
+test("F16 compares every exported row with only the neutral application columns", () => {
+  const application_id = "00000000-0000-4000-8000-000000000001";
+  const rows = [{ application_id, status: "approved" }];
+  const csv = "\uFEFF申請 ID,檢核狀態\r\n" + application_id + ",已通過";
+  assert.match(verifyNeutralExport(rows, Buffer.from(csv)), /^[a-f0-9]{64}$/);
+  for (const bad of [csv + ",case", csv.replace("已通過", "未通過"), csv.replace("0001", "0002")]) {
+    assert.throws(() => verifyNeutralExport(rows, Buffer.from(bad)), /unexpected neutral export/);
+  }
 });

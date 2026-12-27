@@ -446,7 +446,7 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "uc21_absent_from_unknown_queue",
     "uc21_live_access_denied_zero_rows",
     "uc16_maker_cannot_self_approve",
-    "F09_no_disabled_purchase", "F09_sales_cannot_order", "x3_no_choices", "x3_empty_table",
+    "F16_no_attachments", "F09_no_disabled_purchase", "F09_sales_cannot_order", "x3_no_choices", "x3_empty_table",
     "uc16_no_resubmit_button",
     "x8_no_resubmit_button",
     "uc18_marketing_cannot_decide",
@@ -1174,6 +1174,7 @@ def _build_item_contracts(
             _rule("GET", r"^/api/v1/service-cases$", (200,), role="service-agent"),
             _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), bind_id_key="support_case_id", role="service-agent"),
             _rule("POST", r"^/api/v1/service-cases/([^/]+)/interactions$", (200, 201), if_match_from_id_key="before_version", bind_id_key="support_case_id", role="service-agent", body_fields={"direction": "internal", "summary": "F14 內部處理筆記（不對客顯示）"}),
+            _rule("GET", r"^/api/v1/service-cases/([^/]+)$", (200,), role="service-supervisor", bind_id_key="complaint_id"),
         ],
         "F15": [
             _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
@@ -1181,10 +1182,17 @@ def _build_item_contracts(
         ],
         "F16": [
             _rule("GET", r"^/api/v1/aml/cases$", (200,), role="aml-officer"),
+            _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), role="aml-officer", bind_id_key="aml_case_id"),
+            _rule("GET", r"^/api/v1/aml/cases/([^/]+)$", (200,), role="aml-supervisor", bind_id_key="aml_case_id"),
             _rule("GET", r"^/api/v1/aml/check-statuses$", (200,), role="sales"),
         ],
         "F17": [_rule("GET", r"^/api/v1/compliance/policies$", (200,), role=str(manual_matrix["F17"]["role"]))],
-        "F18": [_rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role=str(manual_matrix["F18"]["role"]))],
+        "F18": [
+            _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor"),
+            _rule("GET", r"^/api/v1/audit/plans/([^/]+)/samples/([^/]+)/evidence$", (200,),
+                  bind_id_keys=("audit_plan_id", "sample_id"), role="internal-auditor"),
+            _rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="audit-reviewer"),
+        ],
         "F19": [_rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role=str(manual_matrix["F19"]["role"]))],
         "F20": [
             _rule("GET", r"^/api/v1/operations/recovery$", (200,), role="delivery-operator"),
@@ -1225,9 +1233,9 @@ def _build_item_contracts(
         "F13": ("F13_visible", "F13_cross_customer_denied"),
         "F14": ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_handoff_visible"),
         "F15": ("F15_visible", "F15_journal_visible"),
-        "F16": ("aml_restricted_heading", "sales_neutral_panel"),
-        "F17": ("F17_policy_heading", "F17_policy_tbd"),
-        "F18": ("audit_plans_heading",),
+        "F16": ("aml_restricted_heading", "F16_payment", "F16_supervisor_case", "sales_neutral_panel", "F16_no_attachments"),
+        "F17": ("F17_policy_heading", "F17_policy_tbd", "F17_reviewed_policy"),
+        "F18": ("audit_plans_heading", "F18_event", "F18_paper", "F18_report", "F18_reviewed_report"),
         "F19": ("F19_visible", "F19_person", "F19_approved", "F19_change"),
         "F20": ("F20_original", "F20_same_focus", "F20_dual_scroll_restored", "no_residual_recovery_rows_after_switch"),
         "F21": ("f21_snapshot_visible", "f21_taipei_zone_visible", "f21_denied_visible"),
@@ -1247,10 +1255,10 @@ def _build_item_contracts(
         "F12": ("contract_id", "portfolio_ref", "workspace_version"),
         "F13": ("customer_id", "contract_id", "customer_version"),
         "F14": ("support_case_id", "complaint_id", "before_version", "case_version"),
-        "F15": ("payment_id", "refund_id", "invoice_version", "refund_version"),
-        "F16": ("referred_payment_id", "aml_version"),
-        "F17": ("material_id", "policy_version"),
-        "F18": ("audit_plan_id", "version"),
+        "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "invoice_version", "refund_version"),
+        "F16": ("referred_payment_id", "aml_case_id", "aml_version", "neutral_export_sha256"),
+        "F17": ("material_id", "policy_version", "policy_revision_sha256"),
+        "F18": ("audit_plan_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256"),
         "F19": ("staff_id", "people_version", "change_id", "change_version", "report_version_id"),
         "F20": ("unknown_delivery", "recovery_version"),
         "F21": ("dates", "metric_version"),
@@ -2105,6 +2113,9 @@ def _validate_stateful_writes(
 
 
 EXACT_DOM_FIELDS = {
+    "F17_policy_tbd": "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉",
+    "uc18_policy_gate_closed": "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉",
+    "F18_paper": "UX4 合成查核底稿",
     "x3_no_match_empty_candidates": "無匹配",
     "F06_before": "未指派",
     "F08_trace_amounts": "36000 TWD ／ 720 TWD ／ 35280 TWD",
@@ -2184,6 +2195,17 @@ def _validate_business_dom_values(
         require_exact_str("F07_sample", f"{sample}／{denominator}")
     elif item_id == "F08":
         require_exact_str("F08_revenue_visible", "批次 " + str(original_ids["revenue_run_id"]))
+    elif item_id == "F15":
+        require_contains("F15_journal_visible", str(original_ids["journal_id"]))
+    elif item_id == "F16":
+        require_contains("F16_payment", str(original_ids["referred_payment_id"]))
+        require_contains("F16_supervisor_case", str(original_ids["aml_case_id"]))
+    elif item_id == "F17":
+        require_exact_str("F17_reviewed_policy", str(original_ids["policy_revision_sha256"]))
+    elif item_id == "F18":
+        require_contains("F18_event", str(original_ids["event_id"]))
+        for name in ("F18_report", "F18_reviewed_report"):
+            require_contains(name, str(original_ids["report_sha256"]))
     elif item_id == "F19":
         require_exact_str("F19_person", f"人員 ID {original_ids['staff_id']}・版本 {original_ids['people_version']}")
         require_contains("F19_approved", "個人交易申報・已核准・")
@@ -2570,6 +2592,10 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
                     f"{target}: inconsistent {right} received from {source}.{left}")
 
     # UC-16.recovered is the separately confirmed refund, not the unknown one.
+    link("UC-16.normal", "F15", refund_id="pending_id")
+    link("UC-16.recovered", "F15", "refund_id", "refund_version", "journal_id")
+    link("UC-17.recovered", "F16", "aml_case_id", case_version="aml_version", payment_id="referred_payment_id")
+    link("UC-20.recovered", "F18", "audit_plan_id", "version", "report_sha256", "evidence_pack_sha256")
     link("UC-16.entry", "UC-16.exception", "payment_id")
     link("UC-16.normal", "UC-16.exception", "refund_id", refund_version="before_version")
     link("UC-16.exception", "UC-16.return", "refund_id")

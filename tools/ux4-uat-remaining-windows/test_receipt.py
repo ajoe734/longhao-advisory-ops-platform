@@ -99,6 +99,12 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "f05_signer_preview_visible": str(original_ids.get("uploaded_version_id")),
         "uc19_self_pending": "個人交易申報・待覆核・",
         "uc19_reassigned_assignee_visible": str(original_ids.get("reassigned_staff_id")),
+        "F15_journal_visible": str(original_ids.get("journal_id")),
+        "F16_payment": str(original_ids.get("referred_payment_id")),
+        "F16_supervisor_case": str(original_ids.get("aml_case_id")),
+        "F18_event": str(original_ids.get("event_id")),
+        "F18_report": str(original_ids.get("report_sha256")),
+        "F18_reviewed_report": str(original_ids.get("report_sha256")),
         "F19_approved": "個人交易申報・已核准・",
         "F19_change": str(original_ids.get("change_id")),
         "receipts_publication_visible": str(original_ids.get("publication_id")),
@@ -117,6 +123,7 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     }
     exact = {
         **ro.EXACT_DOM_FIELDS,
+        "F17_reviewed_policy": str(original_ids.get("policy_revision_sha256")),
         "F19_person": f"人員 ID {original_ids.get('staff_id')}・版本 {original_ids.get('people_version')}",
         "F06_consent": str(original_ids.get("consent_evidence_id"))[:8],
         "F06_claimed": str(original_ids.get("owner_id"))[:8] + "…",
@@ -293,6 +300,10 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids.update(version=6)
     elif item_id == "UC-19.exception":
         original_ids.update(people_version=6)
+    elif item_id == "F16":
+        original_ids.update(aml_version=6)
+    elif item_id == "F18":
+        original_ids.update(version=8)
     elif item_id == "F19":
         original_ids.update(people_version=7, change_version=2)
     elif item_id == "UC-19.normal":

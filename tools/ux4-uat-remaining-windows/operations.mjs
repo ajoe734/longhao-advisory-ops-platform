@@ -1741,6 +1741,27 @@ function currentUpload(result, number) {
   return current;
 }
 
+export function verifyNeutralExport(rows, content) {
+  const labels = { pending: "待處理", approved: "已通過", denied: "未通過" };
+  assert.ok(rows.length > 0);
+  const csv = ["申請 ID,檢核狀態", ...rows.map(row => {
+    assert.ok(UUID_RE.test(row.application_id) && Object.hasOwn(labels, row.status));
+    return row.application_id + "," + labels[row.status];
+  })].join("\r\n");
+  assert.ok(content.equals(Buffer.from("\uFEFF" + csv, "utf8")), "F16 unexpected neutral export columns or data");
+  return sha256Hex(content);
+}
+
+async function closedPolicyGate(ctx, check, board) {
+  const closed = board.service_gates.items.filter(gate => gate.company_status !== "approved"
+    && gate.customer_display_allowed === false && gate.service_activation_allowed === false);
+  assert.ok(closed.length > 0, "missing closed policy gate");
+  const label = "公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉";
+  const gates = ctx.page.locator("#main").getByText(label, { exact: true });
+  await textEq(ctx, check, gates.first(), label);
+  same(ctx, check + "_count", await gates.count(), closed.length, "data");
+}
+
 async function runScreen(ctx) {
   const { standard, upgrade, support, finance, model, private: priv, recovery, catalog, draft, conflict, material, audit, sales } = ctx.records;
   switch (ctx.item.id) {
@@ -2411,7 +2432,8 @@ async function runScreen(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "F14_visible", ctx.page.locator("#main"), "客服");
       await textIncludes(ctx, "F14_timeline_internal_separated", ctx.page.locator("#main"), "內部筆記：");
-      await ctx.visit("service-supervisor", `/support/${support.complaint}`);
+      await observeJson(ctx, `/api/v1/service-cases/${support.complaint}`,
+        () => ctx.visit("service-supervisor", `/support/${support.complaint}`));
       await waitNotLoading(ctx.page);
       await waitTextInMain(ctx, "F14_handoff_visible", "獨立法遵／申訴");
       await ctx.after();
@@ -2449,38 +2471,58 @@ async function runScreen(ctx) {
         payment_id: standard.payment_id,
         refund_id: finance.refund_id,
         pending_id: finance.pending,
+        journal_id: finance.journal,
         invoice_version: trace?.invoice?.version ?? null,
         refund_version: impact?.refund?.version ?? null,
       };
       break;
     }
     case "F16": {
-      const amlList = await observeJson(ctx, "/api/v1/aml/cases", () => ctx.visit("aml-officer", "/aml/cases"));
+      await observeJson(ctx, "/api/v1/aml/cases", () => ctx.visit("aml-officer", "/aml/cases"));
       await waitNotLoading(ctx.page);
       await ctx.before();
       await textIncludes(ctx, "aml_restricted_heading", ctx.page.locator("#main"), "AML/CFT 受限工作區");
-      const firstCaseId = amlList?.items?.[0]?.id ?? null;
-      let amlVer = amlList?.items?.[0]?.version ?? null;
-      if (firstCaseId) {
-        const officerDetail = await observeJson(
-          ctx,
-          `/api/v1/aml/cases/${firstCaseId}`,
-          () => ctx.visit("aml-officer", `/aml/cases/${firstCaseId}`),
-        );
-        amlVer = officerDetail?.version ?? amlVer;
-        await ctx.visit("aml-supervisor", `/aml/cases/${firstCaseId}`);
-        await waitNotLoading(ctx.page);
+      const payment = ctx.records.aml.refer_last;
+      await ctx.page.getByLabel("案件、申請或原付款 ID").fill(payment);
+      const cases = await observeJson(ctx, "/api/v1/aml/cases",
+        () => ctx.page.getByRole("button", { name: "搜尋受限案件" }).click());
+      ctx.interact("click", "依轉介付款搜尋受限案件", payment);
+      if (!cases.items.length) {
+        await ctx.after();
+        ctx.setNotRun("查無該合成付款的轉介案件", ["UC-17.entry 已轉介付款"]);
+        break;
       }
-      await ctx.visit("sales", "/aml/cases");
+      const caseId = cases.items[0].id;
+      const path = "/api/v1/aml/cases/" + caseId;
+      const officer = await observeJson(ctx, path, () => ctx.page.getByRole("button", { name: caseId, exact: true }).click());
+      await textIncludes(ctx, "F16_payment", ctx.page.locator("#main"), payment);
+      await ctx.extra("restricted");
+      const supervisor = await observeJson(ctx, path, () => ctx.visit("aml-supervisor", "/aml/cases/" + caseId));
+      assert.equal(supervisor.version, officer.version);
+      await waitNotLoading(ctx.page);
+      await textIncludes(ctx, "F16_supervisor_case", ctx.page.locator("#main"), caseId);
+      const neutral = await observeJson(ctx, "/api/v1/aml/check-statuses", () => ctx.visit("sales", "/aml/cases"));
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "sales_neutral_panel", ctx.page.locator("#main"), "申請檢核狀態");
-      const exportBtn = ctx.page.getByRole("button", { name: /匯出/ }).first();
-      if (await exportBtn.count() > 0) {
-        await exportBtn.click();
-        ctx.interact("click", "匯出中性狀態");
+      same(ctx, "F16_no_attachments", await ctx.page.locator("#main a[href*='attachments'], #main button:has-text('附件')").count(), 0);
+      const visible = normalizeText(await ctx.page.locator("#main").innerText());
+      assert.ok(!visible.includes(caseId) && !visible.includes(payment), "F16 restricted reference in neutral panel");
+      if (!neutral.items.length) {
+        await ctx.after();
+        ctx.setNotRun("一般角色本頁無可匯出之中性檢核狀態", ["至少一筆授權的中性申請狀態"]);
+        break;
       }
+      const [download] = await Promise.all([
+        ctx.page.waitForEvent("download"),
+        ctx.page.getByRole("button", { name: "匯出本頁 CSV", exact: true }).click(),
+      ]);
+      ctx.interact("click", "匯出中性狀態");
+      assert.equal(download.suggestedFilename(), "check-status.csv");
+      const chunks = [];
+      for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+      const digest = verifyNeutralExport(neutral.items, Buffer.concat(chunks));
       await ctx.after();
-      ctx.item.original_ids = { referred_payment_id: ctx.records.aml.refer_last, aml_case_id: firstCaseId, aml_version: amlVer };
+      ctx.item.original_ids = { referred_payment_id: payment, aml_case_id: caseId, aml_version: officer.version, neutral_export_sha256: digest };
       break;
     }
     case "F17": {
@@ -2496,10 +2538,22 @@ async function runScreen(ctx) {
       );
       ctx.interact("click", "制度版本");
       await waitTextInMain(ctx, "F17_policy_heading", "制度版本與公司核定");
-      await waitTextInMain(ctx, "F17_policy_tbd", "公司核定 TBD");
+      await closedPolicyGate(ctx, "F17_policy_tbd", policiesData);
       const firstPolicyVer = policiesData.version;
       await ctx.after();
       ctx.item.original_ids = { material_id: material, policy_version: firstPolicyVer };
+      const decisions = policiesData.lines.flatMap(line => line.versions).filter(row => row.decision);
+      if (!decisions.length) {
+        ctx.setNotRun("合成制度尚無可核對異人覆核的版次", ["已提出且由獨立覆核者決定的制度版本"]);
+        break;
+      }
+      const reviewed = decisions.find(row => row.decision.actor_id && row.decision.actor_id !== row.created_by);
+      assert.ok(reviewed && HEX64.test(reviewed.revision_sha256));
+      ctx.item.original_ids.policy_revision_sha256 = reviewed.revision_sha256;
+      const evidence = ctx.page.locator("details").filter({ has: ctx.page.getByText(reviewed.revision_sha256, { exact: true }) }).last();
+      if (!await evidence.evaluate(el => el.open)) await evidence.locator("summary").first().click();
+      await textEq(ctx, "F17_reviewed_policy", evidence.getByText(reviewed.revision_sha256, { exact: true }), reviewed.revision_sha256);
+      await ctx.after();
       break;
     }
     case "F18": {
@@ -2517,18 +2571,38 @@ async function runScreen(ctx) {
       );
       ctx.interact("click", "選取稽核計畫");
       await waitNotLoading(ctx.page);
-      const sampleSummary = ctx.page.locator("details[id^='audit-sample-'] summary").first();
-      if (await sampleSummary.count() > 0) {
-        await sampleSummary.click();
-        await ctx.page.getByRole("button", { name: "唯讀查看原始證據" }).first().click();
-        ctx.interact("click", "唯讀查看原始證據");
-        await waitNotLoading(ctx.page);
+      if (!planData.report || !planData.samples?.length || !planData.workpapers?.length) {
+        await ctx.after();
+        ctx.setNotRun("本計畫尚缺樣本、底稿或複查結案後的報告", ["UC-20 的證據包、底稿與董事會報告"]);
+        break;
       }
+      const sampleId = planData.samples[0].id;
+      const sample = ctx.page.locator("#audit-sample-" + sampleId);
+      await sample.locator("summary").click();
+      const snapshot = await observeJson(ctx, `/api/v1/audit/plans/${planId}/samples/${sampleId}/evidence`,
+        () => sample.getByRole("button", { name: "唯讀查看原始證據" }).click());
+      ctx.interact("click", "唯讀查看原始證據", sampleId);
+      await textIncludes(ctx, "F18_event", sample, snapshot.id);
+      const paper = planData.workpapers.find(row => row.title === "UX4 合成查核底稿");
+      assert.ok(paper?.id);
+      await textEq(ctx, "F18_paper", ctx.page.locator("#audit-paper-" + paper.id + " summary").first(), paper.title);
+      await textIncludes(ctx, "F18_report", ctx.page.locator("#main"), planData.report.report_sha256);
+      assert.equal(planData.report.evidence_pack_sha256, planData.evidence_pack.sha256);
+      await ctx.extra("report");
       await ctx.visit("audit-reviewer", "/audit/evidence");
       await waitNotLoading(ctx.page);
       await openAuditPlansTab(ctx);
+      const reviewed = await observeJson(ctx, `/api/v1/audit/plans/${planId}`,
+        () => ctx.page.locator("#main .audit-workspace ul button[aria-pressed]").first().click());
+      ctx.interact("click", "獨立複查同一計畫");
+      assert.equal(reviewed.version, planData.version);
+      await waitNotLoading(ctx.page);
+      await textIncludes(ctx, "F18_reviewed_report", ctx.page.locator("#main"), planData.report.report_sha256);
       await ctx.after();
-      ctx.item.original_ids = { audit_plan_id: planId, version: planData?.version ?? null };
+      ctx.item.original_ids = {
+        audit_plan_id: planId, version: planData.version, sample_id: sampleId, event_id: snapshot.id,
+        report_sha256: planData.report.report_sha256, evidence_pack_sha256: planData.evidence_pack.sha256,
+      };
       break;
     }
     case "F19": {
@@ -4668,7 +4742,7 @@ async function runUc18(ctx) {
         () => ctx.page.getByRole("button", { name: "制度版本", exact: true }).click(),
       );
       ctx.interact("click", "制度版本");
-      await waitTextInMain(ctx, "uc18_policy_gate_closed", "TBD");
+      await closedPolicyGate(ctx, "uc18_policy_gate_closed", polData);
       same(ctx, "uc18_marketing_cannot_decide", await ctx.page.getByRole("button", { name: "提交覆核決定" }).count(), 0);
       await ctx.after();
       const polVer = polData.version;
