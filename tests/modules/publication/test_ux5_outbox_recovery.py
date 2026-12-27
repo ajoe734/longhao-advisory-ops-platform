@@ -1679,3 +1679,15 @@ def test_restored_retry_with_claim_and_missing_phase_reconciles_existing_envelop
     assert OutboxPublisher(repo, bus, clock=clock).run_once("restart").processed == 1
     bus.lookup.assert_called_once_with(original.event_id)
     bus.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("reply", ["accepted", EventLookupResult("accepted")])
+def test_lookup_without_any_receipt_cannot_confirm(m08, analyst, reply):
+    _publish_one(m08, analyst, "no-original-receipt")
+    bus = Mock(spec=LocalEventBus)
+    bus.publish.side_effect = TimeoutError()
+    bus.lookup.return_value = reply
+    result = OutboxPublisher(m08["repository"], bus, clock=m08["clock"]).run_once("worker")
+    assert result.processed == 0 and result.dead_lettered == 1
+    bus.publish.assert_called_once()
+    bus.lookup.assert_called_once()

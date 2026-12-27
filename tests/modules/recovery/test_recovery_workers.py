@@ -159,6 +159,8 @@ def test_publication_receipt_must_match_the_withdrawal_before_reporting_success(
 
     def observe(reply, stored):
         bus.envelopes = {uid: stored} if stored is not None else {}
+        if stored is Ellipsis:
+            del bus.envelopes
         bus.lookup = Mock(return_value=reply)
         response = act(client, kind, get(client, kind, uid, actor), actor)
         assert response.status_code == 200
@@ -174,6 +176,8 @@ def test_publication_receipt_must_match_the_withdrawal_before_reporting_success(
     unknown = ("unknown", False, False)
     actual = {
         "matching receipt": observe(accepted, expected),
+        "absent receipt store": observe("accepted", ...),
+        "provider receipt only": observe(accepted, ...),
         "different version": observe("accepted", wrong),
         "different tenant": observe("accepted", {**expected, "tenant_id": str(uuid4())}),
         "missing local receipt": observe("accepted", None),
@@ -185,6 +189,8 @@ def test_publication_receipt_must_match_the_withdrawal_before_reporting_success(
     }
     assert actual == {
         "matching receipt": ("succeeded", False, True),
+        "absent receipt store": unknown,
+        "provider receipt only": ("succeeded", False, True),
         "different version": unknown,
         "different tenant": unknown,
         "missing local receipt": unknown,
