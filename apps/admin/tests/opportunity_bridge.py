@@ -4,7 +4,7 @@ Requests run through the composed FastAPI app. ``control`` lines stand in for wh
 systems do: the upstream feed, plan capacity, undecided policy values and the service desk.
 """
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import sys
 from uuid import uuid4
@@ -38,6 +38,21 @@ class Controls:
         assert row["stage"] == "effective"
         self.enrolled = row
         return row["customer_id"]
+
+    def renewal_window(self):
+        from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import at, ends_at, originals
+
+        self.contract, rights = originals(self.s, self.enrolled)
+        at(self.s, ends_at(rights) - timedelta(days=20))
+
+    def pay_renewal(self):
+        from tests.diagnostics.test_ux5_opportunity_subflow_exceptions import payment_intent, payment_result, renewal_invoice
+
+        invoice = renewal_invoice(self.s, self.enrolled, self.contract)
+        paid, failed = [payment_intent(self.s, self.enrolled, invoice) for _ in range(2)]
+        payment_result(self.s, paid, "paid")
+        payment_result(self.s, failed, "failed")
+        return paid["id"]
 
     def reassess(self, *levels):
         """The suitability reviewer assesses that member for these services."""
