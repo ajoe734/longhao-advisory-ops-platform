@@ -2157,3 +2157,31 @@ git archive "$tree" apps/admin | tar -xC "$d"
 ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
 node --test --test-name-pattern='S04.1 contract navigation' "$d/apps/admin/tests/subscription-change.test.mjs" | tail -10
 ```
+
+### 11.41 UC-04-D S04.3 送出前核對證據 ID 格式
+
+起點 a9c45cf3fdfb01cd4e54d947e1ce86d98f3f305a，修正 a828e3d509c3a9cedbc4ef076b772c92c52b594f，dev b922c77ee17be4fad2eca39dbaf1cd60c9a6e480，共同基準 9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6。
+
+| 項目 | 依據與修改 | 驗證及限制 |
+| --- | --- | --- |
+| 終止、原價續約或改價續約填入 notice-61 仍可按送出 | api/build_contracts.py 的 TerminationRequest.customer_request_evidence_id 必填、AmendmentRequest.customer_consent_evidence_id 有填時須為 UUID。contracts_entitlements/service.py 使用 require_uuid。ContractChangePanel.tsx 沿用 renewalInstruction.ts 的 evidenceUuid，按鈕與表單提交共用判斷，提示更正。screens/onboarding.tsx 的 change 仍送去除前後空白的原 ID。 | Node v22.23.5，subscription-change.test.mjs 掛載 ContractScreen。舊版三例均在按鈕未停用失敗，退出 1。修後三例通過，直接觸發 submit 也無確認或 POST，更正後各送一次正確欄位。HTTP 回應模擬 422，僅驗送件格式，歸屬與摘要仍由伺服器核對。兩組畫面回歸 106 過，tsc 通過，dev 合成樹 3f28ea58aea2eeed5e3328642d0960271e9f6537 定向 3 過。修後均退出 0，無略過。無契約、事件或 migration 變動。 |
+| operational_acceptance_sha、ux_v5_acceptance_report | §11.34–36 財務、歸屬及 G14 跨卡變更仍待協調，#665 OPEN，UX5-ATTRIBUTION-DEV-16 in_progress | 尚未鎖候選。JSDOM 不含實際瀏覽器，待 PG16、Windows、1440×900、完整 CI 與合併後驗收。 |
+
+於修正提交根目錄重跑，第一個 node 預期退出 1。
+
+```bash
+f=apps/admin/tests/subscription-change.test.mjs
+old=$(mktemp -d)
+git archive HEAD^ apps/admin | tar -xC "$old"
+cp "$f" "$old/$f"
+ln -s "$(realpath apps/admin/node_modules)" "$old/apps/admin/node_modules"
+node --test --test-name-pattern='rejects malformed evidence' "$old/$f"
+node --test --test-name-pattern='rejects malformed evidence' "$f"
+(cd apps/admin && node --test tests/subscription-change.test.mjs ../../tests/modules/contracts_entitlements/ux5-progress-load-recovery.test.mjs)
+(cd apps/admin && node_modules/.bin/tsc -b --pretty false)
+tree=$(git merge-tree --write-tree HEAD b922c77ee17be4fad2eca39dbaf1cd60c9a6e480)
+d=$(mktemp -d)
+git archive "$tree" apps/admin | tar -xC "$d"
+ln -s "$(realpath apps/admin/node_modules)" "$d/apps/admin/node_modules"
+node --test --test-name-pattern='rejects malformed evidence' "$d/$f"
+```
