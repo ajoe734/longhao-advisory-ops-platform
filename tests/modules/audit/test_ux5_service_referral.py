@@ -488,6 +488,7 @@ def _source_event(
     occurred_at: str = "2026-12-27T08:05:00Z",
     evidence_asset_ids: tuple[str, ...] = (),
     restricted: bool = False,
+    target_queue: str | None = None,
     source_event_id_origin: str = "m13_event_id",
 ) -> ServiceReferralSourceEvent:
     return ServiceReferralSourceEvent(
@@ -499,6 +500,7 @@ def _source_event(
         occurred_at=occurred_at,
         evidence_asset_ids=evidence_asset_ids,
         restricted=restricted,
+        target_queue=target_queue,
         source_event_id_origin=source_event_id_origin,
         observed_case_version=observed_case_version,
     )
@@ -2926,3 +2928,539 @@ def test_invalid_action_origin_types_and_utc_overflow_handled_at_source_boundari
         with pytest.raises(PlatformError) as raised:
             plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
         assert (raised.value.status, raised.value.code) == (err.status, err.code)
+
+
+# ---- 16. Round 5 regressions for Codex2 Round 4 review findings ------------
+
+
+def test_direct_source_port_receive_and_replay_reject_batch_conflicts_and_allow_exact_duplicates():
+    cid = str(uuid4())
+    marker = "SYNTHETIC_MARKER"
+
+    def _recv_cmd(event_id: str, key: str) -> Command:
+        eid = UUID(event_id)
+        return Command(
+            f"m14.{RECEIVE}",
+            "audit_service_referral",
+            referral_id_for(DUAL_ROLE_LEAD.tenant_id, eid),
+            0,
+            key,
+            {"case_id": cid, "source_event_id": event_id},
+        )
+
+    ev = _source_event(
+        cid,
+        case_version=2,
+        source_event_id=str(uuid4()),
+        action="escalated",
+        reason_code=marker,
+        occurred_at="2026-12-27T08:05:00Z",
+        restricted=False,
+        target_queue="compliance",
+    )
+
+    # Exact Codex2 probe: inspect returns pending_verification, then receive/bus MUST also reject 502.
+    probe_plan = ReferralPlan(ControlledSourcePort([ev, replace(ev, restricted=True)]))
+    baseline_ev = _source_event(cid, source_event_id=str(uuid4()), reason_code="existing_valid_event")
+    probe_plan.referrals.source = ControlledSourcePort([baseline_ev])
+    probe_existing = probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=baseline_ev.source_event_id,
+        idempotency_key="r5-probe-exist-1",
+    ).response["referral"]
+    probe_before = probe_plan.store_snapshot()
+
+    probe_plan.referrals.source = ControlledSourcePort([ev, replace(ev, restricted=True)])
+    insp = probe_plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp["source_status"] == "pending_verification"
+    assert insp["no_finding_confirmed"] is False
+    assert insp["candidates"] is None
+    assert insp["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID"
+    assert insp["retryable"] is False
+    assert [item["id"] for item in insp["referrals"]] == [probe_existing["id"]]
+    assert marker not in str(insp)
+
+    with pytest.raises(PlatformError) as wrap_err:
+        probe_plan.referrals.receive_referral(
+            DUAL_ROLE_LEAD,
+            case_id=cid,
+            source_event_id=ev.source_event_id,
+            idempotency_key="r5-probe-wrap-01",
+        )
+    assert (wrap_err.value.status, wrap_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
+    assert marker not in str(wrap_err.value)
+
+    with pytest.raises(PlatformError) as bus_err:
+        probe_plan.referrals.bus.execute(_recv_cmd(ev.source_event_id, "r5-probe-bus-01"), DUAL_ROLE_LEAD)
+    assert (bus_err.value.status, bus_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
+    assert marker not in str(bus_err.value)
+    assert probe_plan.store_snapshot() == probe_before
+
+    # Direct receive WITHOUT prior inspect_case_referrals (no inspect/cache dependency).
+    fresh_plan = ReferralPlan(ControlledSourcePort([ev, replace(ev, restricted=True)]))
+    fresh_before = fresh_plan.store_snapshot()
+    with pytest.raises(PlatformError) as fresh_wrap_err:
+        fresh_plan.referrals.receive_referral(
+            DUAL_ROLE_LEAD,
+            case_id=cid,
+            source_event_id=ev.source_event_id,
+            idempotency_key="r5-fresh-wrap-01",
+        )
+    assert (fresh_wrap_err.value.status, fresh_wrap_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
+    assert marker not in str(fresh_wrap_err.value)
+    with pytest.raises(PlatformError) as fresh_bus_err:
+        fresh_plan.referrals.bus.execute(_recv_cmd(ev.source_event_id, "r5-fresh-bus-01"), DUAL_ROLE_LEAD)
+    assert (fresh_bus_err.value.status, fresh_bus_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
+    assert marker not in str(fresh_bus_err.value)
+    assert fresh_plan.store_snapshot() == fresh_before
+
+    # Conflict variants (forward and reverse) via both receive_referral and direct bus.execute.
+    conflict_batches = [
+        ("restricted_reverse", [replace(ev, restricted=True), ev]),
+        ("reason_diff", [ev, replace(ev, reason_code="different")]),
+        ("reason_diff_reverse", [replace(ev, reason_code="different"), ev]),
+        ("target_queue_diff", [ev, replace(ev, target_queue="fraud")]),
+        ("target_queue_diff_reverse", [replace(ev, target_queue="fraud"), ev]),
+        ("action_diff", [ev, replace(ev, action="reopened")]),
+        ("occurred_at_diff", [ev, replace(ev, occurred_at="2026-12-27T08:06:00Z")]),
+        ("case_version_diff", [ev, replace(ev, case_version=3)]),
+        ("evidence_diff", [ev, replace(ev, evidence_asset_ids=(str(uuid4()),))]),
+        ("uuid_case_collision", [ev, replace(ev, source_event_id=ev.source_event_id.upper(), reason_code="different")]),
+    ]
+    for label, batch in conflict_batches:
+        probe_plan.referrals.source = ControlledSourcePort(batch)
+        with pytest.raises(PlatformError) as w_err:
+            probe_plan.referrals.receive_referral(
+                DUAL_ROLE_LEAD,
+                case_id=cid,
+                source_event_id=ev.source_event_id,
+                idempotency_key=f"r5-cw-{uuid4().hex[:8]}",
+            )
+        assert (w_err.value.status, w_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), label
+        assert marker not in str(w_err.value), label
+        with pytest.raises(PlatformError) as b_err:
+            probe_plan.referrals.bus.execute(_recv_cmd(ev.source_event_id, f"r5-cb-{uuid4().hex[:8]}"), DUAL_ROLE_LEAD)
+        assert (b_err.value.status, b_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), label
+        assert marker not in str(b_err.value), label
+    assert probe_plan.store_snapshot() == probe_before
+
+    # Replay conflict on direct source port (same key K1 and new key K2, wrapper and direct bus).
+    ev_ok = _source_event(
+        cid,
+        case_version=2,
+        source_event_id=str(uuid4()),
+        reason_code=marker,
+        target_queue="compliance",
+    )
+    replay_port = ControlledSourcePort([ev_ok])
+    probe_plan.referrals.source = replay_port
+    created = probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=ev_ok.source_event_id,
+        idempotency_key="r5-replay-k1",
+    )
+    assert created.version == 1
+    assert created.replayed is False
+    snap_after_ok = probe_plan.store_snapshot()
+
+    for label, bad_batch in (
+        ("restricted_fwd", [ev_ok, replace(ev_ok, restricted=True)]),
+        ("restricted_rev", [replace(ev_ok, restricted=True), ev_ok]),
+        ("reason_diff", [ev_ok, replace(ev_ok, reason_code="different")]),
+    ):
+        replay_port.events = bad_batch
+        for key_label, key in (("k1", "r5-replay-k1"), ("k2", "r5-replay-k2")):
+            with pytest.raises(PlatformError) as rw_err:
+                probe_plan.referrals.receive_referral(
+                    DUAL_ROLE_LEAD,
+                    case_id=cid,
+                    source_event_id=ev_ok.source_event_id,
+                    idempotency_key=key,
+                )
+            assert (rw_err.value.status, rw_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), f"{label}-{key_label}-w"
+            assert marker not in str(rw_err.value), f"{label}-{key_label}-w"
+            with pytest.raises(PlatformError) as rb_err:
+                probe_plan.referrals.bus.execute(_recv_cmd(ev_ok.source_event_id, key), DUAL_ROLE_LEAD)
+            assert (rb_err.value.status, rb_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), f"{label}-{key_label}-b"
+            assert marker not in str(rb_err.value), f"{label}-{key_label}-b"
+    assert probe_plan.store_snapshot() == snap_after_ok
+
+    # K2 was NOT bound during failed replay conflict checks; restoring [ev_ok] allows clean replay with K2.
+    replay_port.events = [ev_ok]
+    rep_k2 = probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=ev_ok.source_event_id,
+        idempotency_key="r5-replay-k2",
+    )
+    assert rep_k2.replayed is True
+    assert rep_k2.version == 1
+
+    # Exact duplicate positive cases on direct source port.
+    ev_dup = _source_event(cid, source_event_id=str(uuid4()), reason_code="dup_ok_reason", target_queue="compliance")
+    probe_plan.referrals.source = ControlledSourcePort([ev_dup, ev_dup])
+    dup_insp = probe_plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert dup_insp["source_status"] == "available"
+    assert len(dup_insp["candidates"]) == 1
+    dup_r1 = probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=ev_dup.source_event_id, idempotency_key="r5-dup-ok-k1",
+    )
+    assert dup_r1.version == 1 and dup_r1.replayed is False
+    assert probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=ev_dup.source_event_id, idempotency_key="r5-dup-ok-k1",
+    ).replayed is True
+    assert probe_plan.referrals.bus.execute(_recv_cmd(ev_dup.source_event_id, "r5-dup-ok-k2"), DUAL_ROLE_LEAD).replayed is True
+
+    # UTC-equivalent duplicates deduplicate and preserve UTC Z.
+    ev_tz = _source_event(
+        cid,
+        source_event_id=str(uuid4()),
+        reason_code="tz_ok_reason",
+        occurred_at="2026-12-27T08:05:00Z",
+    )
+    probe_plan.referrals.source = ControlledSourcePort([ev_tz, replace(ev_tz, occurred_at="2026-12-27T16:05:00+08:00")])
+    tz_r1 = probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=ev_tz.source_event_id, idempotency_key="r5-tz-ok-k1",
+    )
+    assert tz_r1.version == 1
+    assert tz_r1.response["referral"]["source"]["occurred_at"] == "2026-12-27T08:05:00Z"
+    assert probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=ev_tz.source_event_id, idempotency_key="r5-tz-ok-k1",
+    ).replayed is True
+
+    # Restricted duplicates sanitize to neutral and deduplicate cleanly without leaking secrets.
+    ev_restr = _source_event(
+        cid,
+        source_event_id=str(uuid4()),
+        reason_code="FIRST_SECRET",
+        restricted=True,
+        target_queue="compliance",
+    )
+    probe_plan.referrals.source = ControlledSourcePort([ev_restr, replace(ev_restr, reason_code="OTHER_SECRET")])
+    restr_r1 = probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=ev_restr.source_event_id, idempotency_key="r5-restr-ok-k1",
+    )
+    assert restr_r1.version == 1
+    assert restr_r1.response["referral"]["visibility"] == "restricted_neutral"
+    assert restr_r1.response["referral"]["source"]["reason_code"] is None
+    assert "FIRST_SECRET" not in str(restr_r1.response)
+    assert "OTHER_SECRET" not in str(restr_r1.response)
+    assert probe_plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=ev_restr.source_event_id, idempotency_key="r5-restr-ok-k1",
+    ).replayed is True
+
+
+def test_dto_omitted_restricted_flag_is_pending_and_rejected_while_explicit_bools_succeed():
+    cid = str(uuid4())
+    marker = "SYNTHETIC_MARKER"
+    valid_ev = _source_event(cid, source_event_id=str(uuid4()), reason_code="existing_valid_event")
+    plan = ReferralPlan(ControlledSourcePort([valid_ev]))
+    existing_ref = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=valid_ev.source_event_id,
+        idempotency_key="r5-dto-exist-1",
+    ).response["referral"]
+    before = plan.store_snapshot()
+
+    def _recv_cmd(event_id: str, key: str) -> Command:
+        eid = UUID(event_id)
+        return Command(
+            f"m14.{RECEIVE}",
+            "audit_service_referral",
+            referral_id_for(DUAL_ROLE_LEAD.tenant_id, eid),
+            0,
+            key,
+            {"case_id": cid, "source_event_id": event_id},
+        )
+
+    # Exact Codex2 probe: omit restricted on ServiceReferralSourceEvent DTO.
+    eid_omitted = str(uuid4())
+    ev_omitted = ServiceReferralSourceEvent(cid, 2, eid_omitted, "escalated", marker, "2026-12-27T08:05:00Z")
+    assert ev_omitted.restricted is None
+
+    plan.referrals.source = ControlledSourcePort([ev_omitted])
+    insp = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert insp["source_status"] == "pending_verification"
+    assert insp["no_finding_confirmed"] is False
+    assert insp["candidates"] is None
+    assert insp["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID"
+    assert insp["retryable"] is False
+    assert [item["id"] for item in insp["referrals"]] == [existing_ref["id"]]
+    assert marker not in str(insp)
+
+    with pytest.raises(PlatformError) as w_err:
+        plan.referrals.receive_referral(
+            DUAL_ROLE_LEAD, case_id=cid, source_event_id=eid_omitted, idempotency_key="r5-dto-omit-w1",
+        )
+    assert (w_err.value.status, w_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
+    assert marker not in str(w_err.value)
+    with pytest.raises(PlatformError) as b_err:
+        plan.referrals.bus.execute(_recv_cmd(eid_omitted, "r5-dto-omit-b1"), DUAL_ROLE_LEAD)
+    assert (b_err.value.status, b_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
+    assert marker not in str(b_err.value)
+    assert plan.store_snapshot() == before
+
+    # Explicit restricted=False positive cases (keyword and positional).
+    for label, eid_f, ev_f in (
+        (
+            "kw_false",
+            eid_fk := str(uuid4()),
+            ServiceReferralSourceEvent(cid, 2, eid_fk, "escalated", marker, "2026-12-27T08:05:00Z", restricted=False),
+        ),
+        (
+            "pos_false",
+            eid_fp := str(uuid4()),
+            ServiceReferralSourceEvent(cid, 2, eid_fp, "escalated", marker, "2026-12-27T08:05:00Z", (), False),
+        ),
+    ):
+        plan.referrals.source = ControlledSourcePort([ev_f])
+        insp_f = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert insp_f["source_status"] == "available", label
+        assert insp_f["candidates"][0]["restricted"] is False, label
+        assert insp_f["candidates"][0]["reason_code"] == marker, label
+        recv_f = plan.referrals.receive_referral(
+            DUAL_ROLE_LEAD, case_id=cid, source_event_id=eid_f, idempotency_key=f"r5-dto-{label}",
+        )
+        assert recv_f.version == 1, label
+        assert recv_f.response["referral"]["source"]["restricted"] is False, label
+        assert recv_f.response["referral"]["source"]["reason_code"] == marker, label
+
+        # Replaying against an omitted-restricted DTO MUST reject 502 with zero mutation.
+        snap_f = plan.store_snapshot()
+        plan.referrals.source = ControlledSourcePort(
+            [ServiceReferralSourceEvent(cid, 2, eid_f, "escalated", marker, "2026-12-27T08:05:00Z")]
+        )
+        for key in (f"r5-dto-{label}", f"r5-dto-new-{label}"):
+            with pytest.raises(PlatformError) as rep_w:
+                plan.referrals.receive_referral(
+                    DUAL_ROLE_LEAD, case_id=cid, source_event_id=eid_f, idempotency_key=key,
+                )
+            assert (rep_w.value.status, rep_w.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), label
+            assert marker not in str(rep_w.value), label
+            with pytest.raises(PlatformError) as rep_b:
+                plan.referrals.bus.execute(_recv_cmd(eid_f, key), DUAL_ROLE_LEAD)
+            assert (rep_b.value.status, rep_b.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID"), label
+            assert marker not in str(rep_b.value), label
+        assert plan.store_snapshot() == snap_f
+
+    # Explicit restricted=True positive cases (keyword and positional).
+    for label, eid_t, ev_t in (
+        (
+            "kw_true",
+            eid_tk := str(uuid4()),
+            ServiceReferralSourceEvent(cid, 2, eid_tk, "escalated", marker, "2026-12-27T08:05:00Z", restricted=True),
+        ),
+        (
+            "pos_true",
+            eid_tp := str(uuid4()),
+            ServiceReferralSourceEvent(cid, 2, eid_tp, "escalated", marker, "2026-12-27T08:05:00Z", (), True),
+        ),
+    ):
+        plan.referrals.source = ControlledSourcePort([ev_t])
+        insp_t = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert insp_t["source_status"] == "available", label
+        assert insp_t["candidates"][0]["restricted"] is True, label
+        assert insp_t["candidates"][0]["reason_code"] is None, label
+        assert insp_t["candidates"][0]["visibility"] == "restricted_neutral", label
+        assert marker not in str(insp_t["candidates"]), label
+        recv_t = plan.referrals.receive_referral(
+            DUAL_ROLE_LEAD, case_id=cid, source_event_id=eid_t, idempotency_key=f"r5-dto-{label}",
+        )
+        assert recv_t.version == 1, label
+        assert recv_t.response["referral"]["visibility"] == "restricted_neutral", label
+        assert recv_t.response["referral"]["source"]["reason_code"] is None, label
+        agg = plan.runtime.store.aggregate(DUAL_ROLE_LEAD.tenant_id, "audit_service_referral", recv_t.aggregate_id)
+        assert marker not in str(recv_t.response), label
+        assert marker not in str(agg.state), label
+        assert marker not in str(list(plan.runtime.store.audits())), label
+
+
+def test_cross_batch_target_queue_mutation_conflicts_consistently_with_batch_and_claimed_source():
+    cid = str(uuid4())
+
+    class _Stub:
+        def __init__(self, events):
+            self._events = events
+
+        def get_service_case(self, _ctx, case_id, *, correlation_id=None):
+            return type("Resp", (), {
+                "data": {
+                    "id": case_id,
+                    "tenant_id": str(DUAL_ROLE_LEAD.tenant_id),
+                    "version": 3,
+                    "context": {"events": self._events},
+                },
+            })()
+
+    def _base_row(event_id: str | None = None, **overrides) -> dict:
+        row = {
+            "id": event_id or str(uuid4()),
+            "action": "escalated",
+            "occurred_at": "2026-12-27T08:05:00Z",
+            "actor_id": str(DUAL_ROLE_LEAD.actor_id),
+            "restricted": False,
+            "reason_code": "synthetic",
+            "target_queue": "compliance",
+        }
+        row.update(overrides)
+        return row
+
+    def _recv_cmd(event_id: str, key: str, *, extra: dict | None = None) -> Command:
+        eid = UUID(event_id)
+        return Command(
+            f"m14.{RECEIVE}",
+            "audit_service_referral",
+            referral_id_for(DUAL_ROLE_LEAD.tenant_id, eid),
+            0,
+            key,
+            {"case_id": cid, "source_event_id": event_id, **(extra or {})},
+        )
+
+    # Single explicit-id non-restricted row: compliance -> fraud / None MUST conflict 409 on same & new key.
+    row = _base_row()
+    stub = _Stub([row])
+    plan = ReferralPlan(M13ServiceCaseQueryAdapter(stub))
+    first = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=row["id"], idempotency_key="r5-tq-k1",
+    )
+    assert first.version == 1 and first.replayed is False
+    snap = plan.store_snapshot()
+
+    for label, mutated_queue in (("fraud", "fraud"), ("none", None)):
+        stub._events = [dict(row, target_queue=mutated_queue)]
+        for key_label, key in (("k1", "r5-tq-k1"), ("k2", "r5-tq-k2")):
+            with pytest.raises(PlatformError) as w_err:
+                plan.referrals.receive_referral(
+                    DUAL_ROLE_LEAD, case_id=cid, source_event_id=row["id"], idempotency_key=key,
+                )
+            assert (w_err.value.status, w_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT"), f"{label}-{key_label}-w"
+            with pytest.raises(PlatformError) as b_err:
+                plan.referrals.bus.execute(_recv_cmd(row["id"], key), DUAL_ROLE_LEAD)
+            assert (b_err.value.status, b_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT"), f"{label}-{key_label}-b"
+        assert plan.store_snapshot() == snap
+
+    # Restoring exact target_queue="compliance" allows clean replay with both K1 and K2 (wrapper and direct bus).
+    stub._events = [row]
+    for key in ("r5-tq-k1", "r5-tq-k2"):
+        rep_w = plan.referrals.receive_referral(
+            DUAL_ROLE_LEAD, case_id=cid, source_event_id=row["id"], idempotency_key=key,
+        )
+        assert rep_w.replayed is True and rep_w.version == 1
+        rep_b = plan.referrals.bus.execute(_recv_cmd(row["id"], key), DUAL_ROLE_LEAD)
+        assert rep_b.replayed is True and rep_b.version == 1
+    assert plan.store_snapshot() == snap
+
+    # None -> "fraud" on ControlledSourcePort also conflicts 409.
+    ev_none_q = _source_event(cid, source_event_id=str(uuid4()), reason_code="none_queue", target_queue=None)
+    ctrl = ControlledSourcePort([ev_none_q])
+    plan.referrals.source = ctrl
+    r_none = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=ev_none_q.source_event_id, idempotency_key="r5-nq-k1",
+    )
+    assert r_none.version == 1
+    snap_nq = plan.store_snapshot()
+    ctrl.events = [replace(ev_none_q, target_queue="fraud")]
+    with pytest.raises(PlatformError) as nq_err:
+        plan.referrals.receive_referral(
+            DUAL_ROLE_LEAD, case_id=cid, source_event_id=ev_none_q.source_event_id, idempotency_key="r5-nq-k1",
+        )
+    assert (nq_err.value.status, nq_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_nq
+
+    # Restricted event stays neutral and ignores target_queue changes (never stores or leaks queue).
+    r_row = _base_row(restricted=True, reason_code="SECRET_QUEUE_REASON", target_queue="compliance")
+    r_stub = _Stub([r_row])
+    plan.referrals.source = M13ServiceCaseQueryAdapter(r_stub)
+    r_first = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD, case_id=cid, source_event_id=r_row["id"], idempotency_key="r5-rtq-k1",
+    )
+    assert r_first.version == 1
+    assert r_first.response["referral"]["visibility"] == "restricted_neutral"
+    r_agg = plan.runtime.store.aggregate(DUAL_ROLE_LEAD.tenant_id, "audit_service_referral", r_first.aggregate_id)
+    for text in (str(r_first.response), str(r_agg.state), str(list(plan.runtime.store.audits()))):
+        assert "SECRET_QUEUE_REASON" not in text
+        assert "compliance" not in text
+    r_snap = plan.store_snapshot()
+    for mutated_queue in ("fraud", None):
+        r_stub._events = [dict(r_row, target_queue=mutated_queue)]
+        for key in ("r5-rtq-k1", "r5-rtq-k2"):
+            rep_w = plan.referrals.receive_referral(
+                DUAL_ROLE_LEAD, case_id=cid, source_event_id=r_row["id"], idempotency_key=key,
+            )
+            assert rep_w.replayed is True
+            assert rep_w.response["referral"]["visibility"] == "restricted_neutral"
+            assert "fraud" not in str(rep_w.response)
+            assert "compliance" not in str(rep_w.response)
+            assert "SECRET_QUEUE_REASON" not in str(rep_w.response)
+            rep_b = plan.referrals.bus.execute(_recv_cmd(r_row["id"], key), DUAL_ROLE_LEAD)
+            assert rep_b.replayed is True
+            assert "fraud" not in str(rep_b.response)
+    assert plan.store_snapshot() == r_snap
+
+    # Existing claimed source contract on direct CommandBus.
+    def _base_claimed(event_id: str, **extra) -> dict:
+        d = {
+            "case_id": cid,
+            "case_version": 2,
+            "source_event_id": event_id,
+            "source_event_id_origin": "m13_event_id",
+            "action": "escalated",
+            "reason_code": "claimed_reason",
+            "occurred_at": "2026-12-27T08:05:00Z",
+            "evidence_asset_ids": [],
+            "restricted": False,
+        }
+        d.update(extra)
+        return d
+
+    # Case 1: 9-field claimed source without target_queue vs authoritative target_queue=None -> succeeds.
+    ev_c1 = _source_event(cid, source_event_id=str(uuid4()), reason_code="claimed_reason", target_queue=None)
+    plan.referrals.source = ControlledSourcePort([ev_c1])
+    src_c1 = _base_claimed(ev_c1.source_event_id)
+    res_c1 = plan.referrals.bus.execute(
+        _recv_cmd(ev_c1.source_event_id, "r5-clm-c1", extra={"source": src_c1, "source_fingerprint": digest(src_c1)}),
+        DUAL_ROLE_LEAD,
+    )
+    assert res_c1.version == 1 and res_c1.replayed is False
+    rep_c1 = plan.referrals.bus.execute(
+        _recv_cmd(ev_c1.source_event_id, "r5-clm-c1", extra={"source": src_c1, "source_fingerprint": digest(src_c1)}),
+        DUAL_ROLE_LEAD,
+    )
+    assert rep_c1.replayed is True
+
+    # Case 2: 9-field claimed source omitting target_queue vs authoritative target_queue="compliance" -> 409.
+    ev_c2 = _source_event(cid, source_event_id=str(uuid4()), reason_code="claimed_reason", target_queue="compliance")
+    plan.referrals.source = ControlledSourcePort([ev_c2])
+    snap_before_c2 = plan.store_snapshot()
+    src_c2 = _base_claimed(ev_c2.source_event_id)
+    with pytest.raises(PlatformError) as c2_err:
+        plan.referrals.bus.execute(
+            _recv_cmd(ev_c2.source_event_id, "r5-clm-c2", extra={"source": src_c2, "source_fingerprint": digest(src_c2)}),
+            DUAL_ROLE_LEAD,
+        )
+    assert (c2_err.value.status, c2_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_before_c2
+
+    # Case 3: 10-field claimed source with matching target_queue="compliance" -> succeeds.
+    src_c3 = _base_claimed(ev_c2.source_event_id, target_queue="compliance")
+    res_c3 = plan.referrals.bus.execute(
+        _recv_cmd(ev_c2.source_event_id, "r5-clm-c3", extra={"source": src_c3, "source_fingerprint": digest(src_c3)}),
+        DUAL_ROLE_LEAD,
+    )
+    assert res_c3.version == 1 and res_c3.replayed is False
+
+    # Case 4: 10-field claimed source with mismatched target_queue="fraud" -> 409.
+    ev_c4 = _source_event(cid, source_event_id=str(uuid4()), reason_code="claimed_reason", target_queue="compliance")
+    plan.referrals.source = ControlledSourcePort([ev_c4])
+    snap_before_c4 = plan.store_snapshot()
+    src_c4 = _base_claimed(ev_c4.source_event_id, target_queue="fraud")
+    with pytest.raises(PlatformError) as c4_err:
+        plan.referrals.bus.execute(
+            _recv_cmd(ev_c4.source_event_id, "r5-clm-c4", extra={"source": src_c4, "source_fingerprint": digest(src_c4)}),
+            DUAL_ROLE_LEAD,
+        )
+    assert (c4_err.value.status, c4_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_before_c4

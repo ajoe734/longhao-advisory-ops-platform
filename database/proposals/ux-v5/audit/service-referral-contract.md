@@ -46,7 +46,7 @@
 | `reason_code` | `context.events[].reason_code`（`restricted=True` 時為 `None`） | 已有 | `restricted=True` 時強制遮罩為 `None` |
 | `occurred_at` | `context.events[].occurred_at` | 已有 | 正規化為 UTC RFC3339 |
 | `evidence_asset_ids` | 1. `SlaEvent.to_api()`（`domain.py:548-557`）省略 `evidence_asset_ids`；2. **`escalate_service_case`（`service.py:1172-1178`）建立 `SlaEvent(...)` 時未寫入 `evidence_asset_ids=[context_asset_id]`**；3. `service.py:1164` 每次轉交會覆寫 `case.escalation_evidence_asset_id`，且 `service.py:595` 僅將它回傳給該案指定專責處理者 | **缺口（雙重）**：單改 `SlaEvent.to_api()` **無法**提供轉交佐證 | 本卡一律讀事件級 `row["evidence_asset_ids"]`（現行回 `[]`），絕不錯配案件層 `handoff_context_asset_id` |
-| `restricted` | `context.events[].restricted`（`domain.py:552` 固定輸出之必要布林欄位） | 已有（必要欄位） | 缺漏或非 `bool` 一律視為 `502 AUDIT_SERVICE_SOURCE_INVALID`（查詢回 `pending_verification`／`candidates=null`、收件 `502` 零寫入，不得當成非受限或顯示理由）；為 `true` 時強制中性狀態，來源、決策與歷程均採允許欄位白名單投影 |
+| `restricted` | `context.events[].restricted`（`domain.py:552` 固定輸出之必要布林欄位） | 已有（必要欄位） | M13 原始事件列與 `ServiceReferralSourceEvent` DTO 均須明確提供 `bool`（DTO 預設 `None`，不預設 `False`）；缺漏或非 `bool` 一律視為 `502 AUDIT_SERVICE_SOURCE_INVALID`（查詢回 `pending_verification`／`candidates=null`、收件／重播 `502` 零寫入，不得當成非受限或顯示理由）；為 `true` 時強制中性狀態，來源、決策與歷程均採允許欄位白名單投影 |
 | `internal_auditor` 唯讀權限 | `_CASE_READERS = _SERVICE_STAFF \| _SPECIALISTS`（`service.py:83`） | **缺少**：裸 `internal_auditor` 呼叫被拒（`403 forbidden`） | `M13ServiceCaseQueryAdapter` 不補權，忠實回拋 `403 AUDIT_SERVICE_SOURCE_FORBIDDEN`；待 M13 新增限定目的之內稽唯讀埠或 RBAC 核准 |
 
 ### 待 M13 負責人後續修改的確切檔案（本卡未改）
@@ -76,7 +76,8 @@
 | `m14.accept_audit_service_referral` | 人工填寫 `materiality_rationale`，連結同租戶且操作人有權查看的既有 UC-20-C 計畫缺失（未結案）；**wrapper 與直呼 `CommandBus.execute` 之同鍵重播一律重新呼叫 `AuditService.read_plan` 讀回即時缺失狀態** | `pending_triage → linked_finding` |
 | `m14.reject_audit_service_referral` | 人工填寫 `rejection_reason`，保留原轉介與歷程；受限事項僅存內部歷程，所有對外投影（含直呼 `CommandBus.execute` 重播）採白名單遮罩 | `pending_triage → rejected` |
 
-- `ServiceReferralService` 於註冊 handler 後在該 `bus` 實例的 `bus.execute` 掛接轉介命令派送攔截（不修改共用 `longhao_platform/bus.py` 或 `longhao_platform/store.py`），確保 `receive_referral`／`accept_referral`／`reject_referral` 與直呼 `bus.execute(...)` 遵守完全相同的去重重播、新冪等鍵綁定、權威來源內容衝突檢查、受限白名單與即時 UC-20-C `AuditService.read_plan` 讀回語意；繞過 `CommandBus` 直接呼叫 `InMemoryAtomicStore.execute` 並非受支援之轉介入口。
+- `ServiceReferralService` 於註冊 handler 後在該 `bus` 實例的 `bus.execute` 掛接轉介命令派送攔截（不修改共用 `longhao_platform/bus.py` 或 `longhao_platform/store.py`），確保 `receive_referral`／`accept_referral`／`reject_referral` 與直呼 `bus.execute(...)` 遵守完全相同的去重重播、新冪等鍵綁定、權威來源整批衝突檢查與指紋比對、受限白名單與即時 UC-20-C `AuditService.read_plan` 讀回語意；繞過 `CommandBus` 直接呼叫 `InMemoryAtomicStore.execute` 並非受支援之轉介入口。
+- `receive_referral`、直呼 `CommandBus.execute(RECEIVE)`（含首次收件與重播）與 `inspect_case_referrals` 一律透過 `_load_validated_case_events` 呼叫 `list_case_events` 驗證整批來源事件（不依賴先查詢或快取）：同批重複 `source_event_id` 不可變內容衝突拒絕 `502 AUDIT_SERVICE_SOURCE_INVALID` 且零寫入不漏理由，完全相同重複列（含等價 UTC 時間字串與受限中性列）去重保留。非受限事件之 `target_queue` 同步納入同批衝突檢查與跨批 `source_fingerprint`（受限事件一律遮罩為 `None` 不儲存不外洩）；`source_fingerprint` 僅於 `target_queue` 非 `None` 時寫入該鍵，以維持既有 9 欄 claimed `source` 契約在權威 `target_queue=None` 時的相容性，同時讓 `compliance`／`fraud`／`None` 任一變化皆拒收 `409 AUDIT_REFERRAL_PAYLOAD_CONFLICT`。
 - 狀態只有三種：`pending_triage`（待判定）、`linked_finding`（已連結缺失）、`rejected`（不接受）。
 - **不建立第二套**改善、展延、獨立複查或結案命令；`linked_finding` 一律透過 `AuditService.read_plan` 即時讀回原 UC-20-C 缺失狀態。
 - 未獲指派查看該計畫的同租戶 `internal_auditor` 只看到 `finding_status: {"visibility": "not_assigned_to_plan", "finding_state": None, "policy_status": "TBD"}`，隱藏 `linked_plan_id`、`linked_finding_id` 與 `materiality_rationale`。
