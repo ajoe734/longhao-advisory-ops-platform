@@ -385,15 +385,21 @@ def test_composed_catalog_relay_preserves_intake_and_does_not_reassess_copy(asse
     assert world.modules["M05"].consumer.consume(events[-1]).status == "duplicate"
 
 
-@pytest.mark.parametrize("association, successor", [
-    ("active_service", None), ("pending_signature", None),
-    ("active_service", "copy"), ("pending_signature", "copy"),
-    ("active_service", "paused"), ("active_service", "unconfirmed"), ("active_service", "later"),
-])
-def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(
-    assembled, monkeypatch, association, successor,
-):
-    from longhao_platform.synthetic_seed import SERVICE_CODE, TAX_MAPPING_VERSION, Seeder, iso, onboard_customer, seed_configuration
+def _pending_application(seed, config, customer):
+    from longhao_platform.synthetic_seed import SERVICE_CODE, TAX_MAPPING_VERSION
+
+    return seed.call("cms-operator", "POST", "/applications", {
+        "customer_id": customer["customer_id"], "package_version_id": config["package_id"],
+        "intent": "new", "service_selections": [{
+            "service_code": SERVICE_CODE, "offer_version": "offer-2026.11", "quantity": 1,
+            "billing_interval": "year", "quoted_price": {"amount": "36000.00", "currency": "TWD"},
+            "tax_mapping_version": TAX_MAPPING_VERSION,
+        }],
+    }).body["id"]
+
+
+def _schedule_reassessment(assembled, association):
+    from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_configuration
     from qa.test_ux_v4_matching import catalog, matching_snapshot, ready_profile
 
     world = existing_world(assembled.http.app.state.runtime)
@@ -415,14 +421,7 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     # M02 service and M01 draft come from their owners, never from a staff-supplied customer ID.
     ref = first["contract_service_id"]
     if association == "pending_signature":
-        ref = seed.call("cms-operator", "POST", "/applications", {
-            "customer_id": first["customer_id"], "package_version_id": config["package_id"],
-            "intent": "new", "service_selections": [{
-                "service_code": SERVICE_CODE, "offer_version": "offer-2026.11", "quantity": 1,
-                "billing_interval": "year", "quoted_price": {"amount": "36000.00", "currency": "TWD"},
-                "tax_mapping_version": TAX_MAPPING_VERSION,
-            }],
-        }).body["id"]
+        ref = _pending_application(seed, config, first)
     assembled.links.replace(MODEL, [
         ServiceLink(TENANT, MODEL, association, UUID(ref), 1),
         ServiceLink(TENANT, MODEL, "contract_terminated", UUID(ENDED), 1),
@@ -441,6 +440,24 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     assert event["payload"]["affected_application_refs"] == ([ref] if association == "pending_signature" else [])
     delivery, = [d for d in world.deliveries if d.event_id == event["event_id"]]
     assert (delivery.target, delivery.status) == ("M03", "applied"), world.failures
+
+    return world, seed, config, first, second, ref, before, unaffected, effective, decision, event
+
+
+@pytest.mark.parametrize("association, successor", [
+    ("active_service", None), ("pending_signature", None),
+    ("active_service", "copy"), ("pending_signature", "copy"),
+    ("active_service", "paused"), ("active_service", "unconfirmed"), ("active_service", "later"),
+])
+def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(
+    assembled, monkeypatch, association, successor,
+):
+    from longhao_platform.synthetic_seed import iso
+    from qa.test_ux_v4_matching import matching_snapshot
+
+    (world, _, _, first, second, _, before, unaffected,
+     effective, decision, event) = _schedule_reassessment(assembled, association)
+
     def acknowledge(row):
         assembled.sync.acknowledge(row["id"], row["reviews"][-1]["id"])
         checked = assembled.call(STAFF[0], "POST", f"{BASE}/{row['id']}/sync-checks", version=row["version"], json={})
@@ -503,6 +520,82 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     assert assembled.events("portfolio.catalog_reassessment_required") == [event["payload"]]
     assert matching_snapshot(world, second) == unaffected
     assert not world.failures
+    if successor == "unconfirmed":
+        monkeypatch.setattr(assembled.sync, "clock", lambda: clock)
+        assembled.accept(corrected.json())
+        world.tick()
+        recovered = matching_snapshot(world, first)
+        assert recovered[0].runs[:-1] == after[0].runs
+        check_listing(recovered[0].runs[-1].decision.candidates[0], "copy-v3")
+        world.tick()
+        assert matching_snapshot(world, first) == recovered
+        assert matching_snapshot(world, second) == unaffected and not world.failures
+
+
+@pytest.mark.parametrize("next_step", ["hold", "other", "copy", "reassess"])
+def test_composed_reassessment_boundary(assembled, monkeypatch, next_step):
+    from longhao_platform.synthetic_seed import iso
+    from qa.test_ux_v4_matching import matching_snapshot
+
+    a = assembled
+    association = "active_service" if next_step == "other" else "pending_signature"
+    (world, seed, config, first, second, ref, _, unaffected,
+     clock, decision, event) = _schedule_reassessment(a, association)
+    for owner, attr in ((world.service("M03", "matching"), "clock"), (world.service("M05", "catalog"), "_clock"),
+                        (a.links, "clock"), (a.sync, "clock")):
+        monkeypatch.setattr(owner, attr, lambda: clock)
+    current = a.accept(decision)
+    world.tick()
+    prior = matching_snapshot(world, first)
+    assert prior[0].runs[-1].decision.candidates[0].reason == "risk_outside_profile"
+    assert matching_snapshot(world, second) == unaffected
+    clock += timedelta(seconds=1)
+    if next_step == "copy":
+        copy = copy_for_approval(a, current, 3)
+        result = a.review(copy, *STEPS[2])
+        assert result.status_code == 200, result.text
+        world.tick()
+        pending = matching_snapshot(world, first)
+        a.accept(result.json())
+        assert a.events("portfolio.catalog_reassessment_required") == [event["payload"]]
+    else:
+        if next_step == "other":
+            ref = _pending_application(seed, config, second)
+        a.links.replace(MODEL, [ServiceLink(TENANT, MODEL, "pending_signature", UUID(ref), 1)])
+        body = catalog_snapshot(str(uuid4()), source_version=3)
+        body["source_occurred_at"] = body["performance_snapshot"]["as_of"] = iso(clock)
+        body["risk_snapshot"].update(risk_level="low", as_of=iso(clock))
+        draft = a.advance(signed_ingest(a.http, body, uuid4().hex).json(), STEPS[:2])
+        plan = treatment(a.impact(draft))
+        if next_step == "hold":
+            plan["treatment_plan"]["pending_applications"] = "hold"
+        start = clock + timedelta(minutes=1)
+        result = a.review(draft, *STEPS[2], effective_at=iso(start), **plan)
+        assert result.status_code == 200, result.text
+        row = result.json()
+        a.sync.acknowledge(row["id"], row["reviews"][-1]["id"])
+        ack = a.call(STAFF[0], "POST", f"{BASE}/{row['id']}/sync-checks", version=row["version"], json={})
+        assert ack.json()["sync_check"]["result"] == "accepted"
+        assert matching_snapshot(world, first) == prior and matching_snapshot(world, second) == unaffected
+        clock = start
+    world.tick()
+    after, other = matching_snapshot(world, first), matching_snapshot(world, second)
+    assert a.public() == {MODEL: 2 if next_step == "copy" else 3}
+    assert not world.failures
+    if next_step == "copy":
+        assert pending == prior
+    if next_step != "reassess":
+        assert after == prior
+    if next_step != "other":
+        assert other == unaffected
+    if next_step in {"other", "reassess"}:
+        old, new = (unaffected, other) if next_step == "other" else (prior, after)
+        assert new[0].runs[:-1] == old[0].runs
+        assert [len(new[i]) - len(old[i]) for i in (1, 2)] == [1, 1]
+        assert new[0].runs[-1].decision.candidates[0].listing.description_version == "description-v3"
+    assert world.modules["M03"].consumer.consume(event).status == "duplicate"
+    world.tick()
+    assert matching_snapshot(world, first) == after and matching_snapshot(world, second) == other
 
 
 def copy_for_approval(a, record, number):
