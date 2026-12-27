@@ -113,14 +113,17 @@ class ResearchWorkbench:
             raise PlatformError(503, "RESEARCH_DEPENDENCY_UNAVAILABLE", "研究來源目前無法讀取。", retryable=True)
         return bound
 
-    def _scope(self, principal: Principal, case_id: str) -> Scope:
+    def _scope(self, principal: Principal, case_id: str, *, not_adopt_resume: tuple[str, str] | None = None) -> Scope:
         self._require_staff(principal)
-        scope = self._case_scope(str(principal.tenant_id), str(principal.actor_id), principal.roles, case_id)
+        scope = self._case_scope(
+            str(principal.tenant_id), str(principal.actor_id), principal.roles, case_id,
+            not_adopt_resume=not_adopt_resume,
+        )
         if scope.customer_id:
             self._report(scope)  # Validate history before workbench receipt replay.
         return scope
 
-    def _case_scope(self, tenant, actor, roles, case_id, *, signature=False):
+    def _case_scope(self, tenant, actor, roles, case_id, *, signature=False, not_adopt_resume: tuple[str, str] | None = None):
         if tenant != self.world.tenant_id:
             raise self._not_found()
         case = self._binding("M06").repository.read(lambda state: state.cases.get((tenant, case_id)))
@@ -149,6 +152,8 @@ class ResearchWorkbench:
                 raw = port.get_case_for_review(tenant, case.id, member_access=(actor, case.assignee_id))
             except PlatformError:
                 raise self._not_found() from None
+            if raw is None and not_adopt_resume is not None:
+                raw = self._member_not_adopt_raw(tenant, actor, roles, case, candidate, *not_adopt_resume)
             if not raw or raw["id"] != candidate.external_event_id or raw["event"]["portfolio"]["kind"] != "member":
                 raise self._not_found()
             decision = self._decision(tenant, case, license_scope, raw)
@@ -175,6 +180,44 @@ class ResearchWorkbench:
             if key == asset.asset_id and shared_asset(asset, case.content_sha256)
         ), None)
         return Scope(case, candidate, decision, source, None, origin)
+
+    def _member_not_adopt_raw(
+        self, tenant: str, actor: str, roles: frozenset[str], case, candidate, command: str, reason: str,
+    ) -> dict[str, Any] | None:
+        """Allow only the authorized original not-adopt command to reopen scope after M05 declined."""
+        if not (("analyst" in roles and case.assignee_id == actor) or "research_supervisor" in roles):
+            return None
+        inbox = self.world.service("M05", "delivery_decisions")
+        origin = self._origin(case)
+        if (inbox is None or origin is None or origin.source.tenant_id != tenant
+                or origin.source.kind != "member" or origin.state != "declined" or origin.conflict_pending
+                or origin.id != candidate.external_event_id or origin.candidate_id != candidate.id
+                or origin.review_case_id != case.id or not case.assignee_id
+                or origin.assigned_analyst_id != case.assignee_id):
+            return None
+        now = inbox._clock()
+        try:
+            inbox.intake.authorize_research(
+                origin.source, origin.event, now, actor, case.assignee_id, decision_case_id=origin.id,
+            )
+            condition = inbox.intake.check_current_source(origin.source, origin.event, now)
+        except PlatformError:
+            return None
+        if condition is not None:
+            return None
+        receipt_key = (tenant, actor, f"research-decline:{command}")
+        receipt = inbox.repository.read(lambda store: store.receipts.get(receipt_key))
+        if receipt is None:
+            return None
+        expected_fingerprint = canonical_hash({"case_id": origin.id, "body": {"action": "decline", "reason": reason}})
+        if receipt[0] != expected_fingerprint:
+            raise PlatformError(409, "RESEARCH_IDEMPOTENCY_CONFLICT", "冪等鍵已用於其他操作。")
+        return deepcopy({
+            "id": origin.id, "tenant_id": origin.source.tenant_id,
+            "review_case_id": origin.review_case_id, "candidate_id": origin.candidate_id,
+            "state": origin.state, "conflict_pending": False,
+            "linked_research": origin.linked_research, "event": origin.event,
+        })
 
     def _origin(self, case):
         inbox = self.world.service("M05", "delivery_decisions")
@@ -643,7 +686,7 @@ class ResearchWorkbench:
             "closure": self._closure(scope),
         }
         value["stage"] = self._stage(value, scope, current)
-        value["allowed_actions"] = self._case_actions(principal, scope, current, value, {row.status for row in versions})
+        value["allowed_actions"] = self._case_actions(principal, scope, current, value, self._version_states(versions))
         if not report and not scope.customer_id:
             try:
                 value["adoption"] = self._adoption(principal, scope, preview=True)
@@ -807,6 +850,13 @@ class ResearchWorkbench:
         if value["review_requirement"]["missing"]:
             return "review_required"
         return "scope_required" if current.research_intake_only else "ready_to_confirm"
+
+    @staticmethod
+    def _version_states(versions: list) -> set[str]:
+        states = {row.status for row in versions}
+        if any(row.signature_id is not None for row in versions):
+            states.add("signed")
+        return states
 
     def _case_actions(self, principal: Principal, scope: Scope, current, value: dict[str, Any], states: set[str]) -> list[str]:
         if scope.closed or current is not None and current.status not in UNSIGNED:
@@ -1109,7 +1159,12 @@ class ResearchWorkbench:
     def step(self, principal: Principal, case_id: str, name: str, body: dict, expected: int, key: str, correlation: str):
         """One return, answer, resolution, takeover or end, with the same receipt rules as every other command."""
         with self._lock:
-            scope = self._scope(principal, case_id)
+            # The same words may be needed again later in the case, so the caller's key identifies the command.
+            command = canonical_hash([case_id, name, key])
+            scope = self._scope(
+                principal, case_id,
+                not_adopt_resume=(command, body["reason"]) if name == "not_adopt" else None,
+            )
             replay_key, fingerprint, prior = self._replay(principal, name, key, {"case_id": case_id, **body})
             if prior:
                 return deepcopy(prior[1]), prior[2], True
@@ -1118,13 +1173,11 @@ class ResearchWorkbench:
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
             current = next((row for row in versions if report and row.id == report.current_version_id), None)
             view, _ = self._view(principal, scope)
-            # The same words may be needed again later in the case, so the caller's key identifies the command.
-            command = canonical_hash([case_id, name, key])
-            states = {row.status for row in versions}
+            states = self._version_states(versions)
             if not (name in view["allowed_actions"] or (
-                name == "not_adopt" and self._can_resume_not_adopt(principal, scope, states, command)
+                name == "not_adopt" and self._can_resume_not_adopt(principal, scope, states, command, body["reason"])
             )):
-                raise self._refusal(principal, scope, current)
+                raise self._refusal(principal, scope, current, states)
             issues, now = self._issues(scope.case), wire_time(utc_now())
             entries, label = [], issue_log.LABEL
             if name == "return_to_source":
@@ -1161,7 +1214,9 @@ class ResearchWorkbench:
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
             return value, etag, False
 
-    def _can_resume_not_adopt(self, principal: Principal, scope: Scope, states: set[str], command: str) -> bool:
+    def _can_resume_not_adopt(
+        self, principal: Principal, scope: Scope, states: set[str], command: str, reason: str,
+    ) -> bool:
         """Allow retrying the exact same not-adopt command after M05 declined but before M06 closed."""
         if (scope.case.status in {"closed", "rejected"} or scope.origin is None or scope.origin.state != "declined"
                 or not states.isdisjoint({"signature_pending", "signed"})):
@@ -1174,14 +1229,22 @@ class ResearchWorkbench:
         if inbox is None:
             return False
         receipt_key = (str(principal.tenant_id), actor, f"research-decline:{command}")
-        return inbox.repository.read(lambda store: receipt_key in store.receipts)
+        receipt = inbox.repository.read(lambda store: store.receipts.get(receipt_key))
+        if receipt is None:
+            return False
+        expected_fingerprint = canonical_hash({"case_id": scope.origin.id, "body": {"action": "decline", "reason": reason}})
+        if receipt[0] != expected_fingerprint:
+            raise PlatformError(409, "RESEARCH_IDEMPOTENCY_CONFLICT", "冪等鍵已用於其他操作。")
+        return True
 
-    def _refusal(self, principal: Principal, scope: Scope, current) -> PlatformError:
+    def _refusal(
+        self, principal: Principal, scope: Scope, current, states: frozenset[str] | set[str] = frozenset(),
+    ) -> PlatformError:
         if scope.closed:
             return PlatformError(409, "RESEARCH_CASE_CLOSED", "本研究已結束。新事實請由來源建立新事件，並引用原案。")
-        if current is not None and current.status == "signature_pending":
+        if (current is not None and current.status == "signature_pending") or "signature_pending" in states:
             return PlatformError(409, "RESEARCH_SIGNATURE_PENDING", "簽署結果待查，請先查詢原簽署。")
-        if current is not None and current.status not in UNSIGNED:
+        if (current is not None and current.status not in UNSIGNED) or "signed" in states:
             return PlatformError(409, "RESEARCH_ALREADY_SIGNED", "本版已簽署。需要更正時請上傳新版，或由發布頁辦理撤回與更正。")
         if self._editable(scope) and scope.case.assignee_id != str(principal.actor_id) and "analyst" in principal.roles:
             return PlatformError(403, "RESEARCH_AUTHOR_REQUIRED", "請由案件指派的分析師操作。")

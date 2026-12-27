@@ -203,6 +203,34 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
                     ))
 
                 runtime.decision_inbox.bind_current_assignee(_current_review_assignee)
+            m07 = world.modules.get("M07")
+            if m07 is not None:
+                def _research_decline_block(case, *, _m07=m07):
+                    if case.state != "handed_off" or not case.review_case_id:
+                        return None
+                    tenant = case.source.tenant_id
+
+                    def read(state):
+                        report_ids = {
+                            row.id for row in state.reports.values()
+                            if row.tenant_id == tenant and row.review_case_id == case.review_case_id
+                        }
+                        versions = [
+                            row for row in state.versions.values()
+                            if row.tenant_id == tenant and (
+                                (case.candidate_id is not None and row.source_candidate_id == case.candidate_id)
+                                or row.report_id in report_ids
+                            )
+                        ]
+                        if any(row.status == "signature_pending" for row in versions):
+                            return "signature_pending"
+                        if any(row.status == "signed" or row.signature_id is not None for row in versions):
+                            return "signed"
+                        return None
+
+                    return _m07.repository.read(read)
+
+                runtime.decision_inbox.bind_decline_blocker(_research_decline_block)
             signing = world.service("M07", "service")
             if signing is not None:
                 from modules.decision.research_port import DecisionResearchPort

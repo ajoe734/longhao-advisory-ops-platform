@@ -2080,3 +2080,218 @@ def test_uc06_c_not_adopt_recovers_from_decision_failure_and_version_race(platfo
     assert len(_m05_decline_audits(world, case_c)) == 1
     assert len(_m06_not_adopt_audits(world, dec_c["review_case_id"])) == 1
     assert not world.modules["M08"].repository.snapshot().publications
+
+
+def test_uc06_c_member_not_adopt_recovers_after_m06_failure_with_strict_isolation(platform, monkeypatch):
+    """Member not-adopt resumes cleanly only for the exact original command while keeping member isolation."""
+    from modules.agora_review.domain import DependencyUnavailableError
+    from qa.test_ux_v4_decision import action, sample_case
+
+    client, world = platform
+    inbox = client.app.state.runtime.decision_inbox
+    m06_service = world.service("M06", "service")
+
+    received = action(client, action(client, sample_case(client, "member"), "take"), "supplement")
+    decision = action(
+        client, received, "assign_research", actor="research-supervisor",
+        analyst_id=str(PERSONAS_BY_KEY["analyst"].id),
+    ).json()
+    decision_id = decision["id"]
+    review_id = decision["review_case_id"]
+    portfolio_ref = decision["event"]["portfolio"]["portfolio_ref"]
+    path = f"{API}/review-cases/{review_id}"
+    snap = workspace(client, path, actor="analyst")
+    assert snap.status_code == 200, snap.text
+
+    orig_record_step = m06_service.record_research_step
+    failed_once = {"done": False}
+
+    def fail_once(context, review_case_id, step_name, evidence_asset_id, **kwargs):
+        if review_case_id == review_id and step_name == "not_adopted" and not failed_once["done"]:
+            failed_once["done"] = True
+            raise DependencyUnavailableError("temporary m06 outage", code="dependency_unavailable")
+        return orig_record_step(context, review_case_id, step_name, evidence_asset_id, **kwargs)
+
+    monkeypatch.setattr(m06_service, "record_research_step", fail_once)
+    reason = "會員案暫時異常後重試"
+    key = "uc06-member-rec-key"
+    r_503 = step(client, path, "not-adopt", {"reason": reason}, actor="analyst", key=key, snapshot=snap)
+    assert r_503.status_code == 503, r_503.text
+    assert client.get(f"{API}/decision-cases/{decision_id}", headers=auth("research-supervisor")).json()["state"] == "declined"
+    assert len(_m05_decline_audits(world, decision_id)) == 1
+    m06_mid = world.modules["M06"].repository.read(lambda s: s.cases[world.tenant_id, review_id])
+    assert m06_mid.status == "assigned"
+    assert len(_m06_not_adopt_audits(world, review_id)) == 0
+
+    # General reads stay denied once M05 is declined (no relaxation of general history reads).
+    for reader in ("analyst", "research-supervisor", "analyst-2"):
+        r_read = workspace(client, path, actor=reader)
+        assert (r_read.status_code, r_read.json()["code"]) == (404, "RESEARCH_SOURCE_NOT_FOUND")
+
+    # Different actor (even supervisor in member grant or unrelated analyst), different key, or revoked grant stay denied.
+    for other_actor in ("research-supervisor", "analyst-2"):
+        r_other = step(client, path, "not-adopt", {"reason": reason}, actor=other_actor, key=key, snapshot=snap)
+        assert (r_other.status_code, r_other.json()["code"]) == (404, "RESEARCH_SOURCE_NOT_FOUND")
+
+    r_other_key = step(client, path, "not-adopt", {"reason": reason}, actor="analyst", key="uc06-member-other-key", snapshot=snap)
+    assert (r_other_key.status_code, r_other_key.json()["code"]) == (404, "RESEARCH_SOURCE_NOT_FOUND")
+
+    r_diff_body = step(client, path, "not-adopt", {"reason": "改掉理由"}, actor="analyst", key=key, snapshot=snap)
+    assert (r_diff_body.status_code, r_diff_body.json()["code"]) == (409, "RESEARCH_IDEMPOTENCY_CONFLICT")
+
+    grant_key = (world.tenant_id, portfolio_ref)
+    original_grant = inbox.intake._member_research_grants[grant_key]
+    analyst_id = str(PERSONAS_BY_KEY["analyst"].id)
+    try:
+        inbox.intake._member_research_grants[grant_key] = original_grant - {analyst_id}
+        r_revoked = step(client, path, "not-adopt", {"reason": reason}, actor="analyst", key=key, snapshot=snap)
+        assert (r_revoked.status_code, r_revoked.json()["code"]) == (404, "RESEARCH_SOURCE_NOT_FOUND")
+    finally:
+        inbox.intake._member_research_grants[grant_key] = original_grant
+
+    m06_still = world.modules["M06"].repository.read(lambda s: s.cases[world.tenant_id, review_id])
+    assert m06_still.status == "assigned"
+    assert len(_m06_not_adopt_audits(world, review_id)) == 0
+
+    # Authorized exact retry resumes cleanly to rejected with 1 audit on each side.
+    r_resumed = step(client, path, "not-adopt", {"reason": reason}, actor="analyst", key=key, snapshot=snap)
+    assert r_resumed.status_code == 201 and r_resumed.headers["idempotency-replayed"] == "false", r_resumed.text
+    resumed = r_resumed.json()
+    assert resumed["stage"] == "closed"
+    assert resumed["closure"]["status"] == "not_adopted"
+    assert resumed["closure"]["decision_state"] == "stopped"
+    assert resumed["allowed_actions"] == []
+    m06_done = world.modules["M06"].repository.read(lambda s: s.cases[world.tenant_id, review_id])
+    assert m06_done.status == "rejected"
+    assert len(_m05_decline_audits(world, decision_id)) == 1
+    assert len(_m06_not_adopt_audits(world, review_id)) == 1
+
+    # Idempotent replay of the exact same command returns the cached 201 receipt.
+    r_replay = step(client, path, "not-adopt", {"reason": reason}, actor="analyst", key=key, snapshot=snap)
+    assert r_replay.status_code == 201 and r_replay.headers["idempotency-replayed"] == "true"
+    assert r_replay.json() == resumed
+    assert len(_m05_decline_audits(world, decision_id)) == 1
+    assert len(_m06_not_adopt_audits(world, review_id)) == 1
+
+    # Post-completion: general reads stay 404, mismatched reason stays 409, revoked grant blocks replay.
+    for reader in ("analyst", "research-supervisor"):
+        r_read_after = workspace(client, path, actor=reader)
+        assert (r_read_after.status_code, r_read_after.json()["code"]) == (404, "RESEARCH_SOURCE_NOT_FOUND")
+    r_diff_after = step(client, path, "not-adopt", {"reason": "結案後改理由"}, actor="analyst", key=key, snapshot=snap)
+    assert (r_diff_after.status_code, r_diff_after.json()["code"]) == (409, "RESEARCH_IDEMPOTENCY_CONFLICT")
+    try:
+        inbox.intake._member_research_grants[grant_key] = original_grant - {analyst_id}
+        r_revoked_replay = step(client, path, "not-adopt", {"reason": reason}, actor="analyst", key=key, snapshot=snap)
+        assert (r_revoked_replay.status_code, r_revoked_replay.json()["code"]) == (404, "RESEARCH_SOURCE_NOT_FOUND")
+    finally:
+        inbox.intake._member_research_grants[grant_key] = original_grant
+
+    assert not world.modules["M07"].repository.snapshot().signature_requests
+    assert not world.modules["M08"].repository.snapshot().publications
+
+
+def test_uc06_c_decision_decline_blocked_when_signature_pending_or_signed_and_allowed_unsigned(platform):
+    """M05 decline matches research rules: blocked during signature_pending and after signed, allowed while unsigned."""
+    from qa.test_ux_v5_research import Desk, another_decision
+
+    client, world = platform
+    desk = Desk(client, world)
+
+    # Unsigned positive case 1: frozen ready_to_sign (not yet sent).
+    d_unsigned = another_decision(desk)
+    p_u, _v_u = desk.ready(d_unsigned)
+    for actor in ("analyst", "research-supervisor"):
+        view_u = client.get(f"{API}/decision-cases/{d_unsigned['id']}", headers=auth(actor))
+        assert "decline" in view_u.json()["allowed_actions"]
+    u_etag = client.get(f"{API}/decision-cases/{d_unsigned['id']}", headers=auth("analyst")).headers["etag"]
+    u_declined = client.post(
+        f"{API}/decision-cases/{d_unsigned['id']}/actions",
+        json={"action": "decline", "reason": "未送簽不採用"},
+        headers={**auth("analyst"), "If-Match": u_etag, "Idempotency-Key": "uc06-dec-unsigned-ok"},
+    )
+    assert u_declined.status_code == 200, u_declined.text
+    assert (u_declined.json()["state"], u_declined.json()["next_step"], u_declined.json()["allowed_actions"]) == (
+        "declined", "closed", [],
+    )
+    assert workspace(client, p_u).json()["stage"] == "closed"
+
+    # Signature pending negative case + original query & callback preserved + signed negative case.
+    base_counts = desk.count()
+    d = another_decision(desk)
+    p, v = desk.ready(d)
+    req = desk.sign(v)
+    assert req.status_code == 202, req.text
+    assert workspace(client, p).json()["allowed_actions"] == []
+    assert desk.count() == (base_counts[0] + 1, base_counts[1], base_counts[2])
+
+    for actor in ("analyst", "research-supervisor"):
+        view = client.get(f"{API}/decision-cases/{d['id']}", headers=auth(actor))
+        assert "decline" not in view.json()["allowed_actions"], f"{actor} unexpectedly offered decline while signature_pending"
+        refused = client.post(
+            f"{API}/decision-cases/{d['id']}/actions",
+            json={"action": "decline", "reason": "合成不採用"},
+            headers={**auth(actor), "If-Match": view.headers["etag"], "Idempotency-Key": f"uc06-pend-{actor}"},
+        )
+        assert (refused.status_code, refused.json()["code"]) == (409, "DECISION_ACTION_UNAVAILABLE")
+
+    assert client.get(f"{API}/decision-cases/{d['id']}", headers=auth("research-supervisor")).json()["state"] == "handed_off"
+    assert workspace(client, p).json()["stage"] == "signature_pending"
+    assert len(_m05_decline_audits(world, d["id"])) == 0
+    assert desk.count() == (base_counts[0] + 1, base_counts[1], base_counts[2])
+
+    # Original signature query and provider callback remain intact.
+    assert desk.ask(v).status_code == 200
+    assert desk.answer(v, req.json()) == "accepted"
+    assert desk.outcome(v)["reading"]["state"] == "readable"
+    assert desk.count() == (base_counts[0] + 1, base_counts[1] + 1, base_counts[2] + 1)
+
+    # Signed negative case (must go through formal withdrawal/correction).
+    for actor in ("analyst", "research-supervisor"):
+        view = client.get(f"{API}/decision-cases/{d['id']}", headers=auth(actor))
+        assert "decline" not in view.json()["allowed_actions"], f"{actor} unexpectedly offered decline after signed"
+        refused = client.post(
+            f"{API}/decision-cases/{d['id']}/actions",
+            json={"action": "decline", "reason": "已簽不可不採用"},
+            headers={**auth(actor), "If-Match": view.headers["etag"], "Idempotency-Key": f"uc06-signed-{actor}"},
+        )
+        assert (refused.status_code, refused.json()["code"]) == (409, "DECISION_ACTION_UNAVAILABLE")
+    assert client.get(f"{API}/decision-cases/{d['id']}", headers=auth("research-supervisor")).json()["state"] == "handed_off"
+    assert workspace(client, p).json()["stage"] == "signed"
+    assert len(_m05_decline_audits(world, d["id"])) == 0
+
+    # Even after a subsequent intake draft v2 is uploaded, historical signed version still blocks decline/not_adopt.
+    v2 = upload(client, p, workspace(client, p), "已簽後的新版草稿。", base=v["id"])
+    assert v2.status_code == 201, v2.text
+    assert "not_adopt" not in workspace(client, p).json()["allowed_actions"]
+    for actor in ("analyst", "research-supervisor"):
+        view = client.get(f"{API}/decision-cases/{d['id']}", headers=auth(actor))
+        assert "decline" not in view.json()["allowed_actions"]
+        refused = client.post(
+            f"{API}/decision-cases/{d['id']}/actions",
+            json={"action": "decline", "reason": "有已簽版本不可不採用"},
+            headers={**auth(actor), "If-Match": view.headers["etag"], "Idempotency-Key": f"uc06-signed-v2-{actor}"},
+        )
+        assert (refused.status_code, refused.json()["code"]) == (409, "DECISION_ACTION_UNAVAILABLE")
+    assert len(_m05_decline_audits(world, d["id"])) == 0
+
+    # Unsigned positive case 2: confirmed signing failure returns version to ready_to_sign.
+    d_fail = another_decision(desk)
+    p_f, v_f = desk.ready(d_fail)
+    req_f = desk.sign(v_f)
+    assert req_f.status_code == 202, req_f.text
+    pending_f = client.get(f"{API}/decision-cases/{d_fail['id']}", headers=auth("analyst"))
+    assert "decline" not in pending_f.json()["allowed_actions"]
+    desk.provider.settle(req_f.json()["provider_session_ref"], "failed")
+    assert desk.ask(v_f).json()["result"] == "failed"
+    reopened_f = client.get(f"{API}/decision-cases/{d_fail['id']}", headers=auth("analyst"))
+    assert "decline" in reopened_f.json()["allowed_actions"]
+    declined_f = client.post(
+        f"{API}/decision-cases/{d_fail['id']}/actions",
+        json={"action": "decline", "reason": "確認簽署失敗後不採用"},
+        headers={**auth("analyst"), "If-Match": reopened_f.headers["etag"], "Idempotency-Key": "uc06-fail-unsigned-ok"},
+    )
+    assert declined_f.status_code == 200, declined_f.text
+    assert (declined_f.json()["state"], declined_f.json()["next_step"], declined_f.json()["allowed_actions"]) == (
+        "declined", "closed", [],
+    )
+    assert workspace(client, p_f).json()["stage"] == "closed"
