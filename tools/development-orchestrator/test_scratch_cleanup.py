@@ -1657,6 +1657,10 @@ class RunPgDataCleanupTests(ScratchCase):
             "late_mmap",
             "late_unreadable_same_user_maps",
             "late_unreadable_mountinfo",
+            "late_open_task_markdown_bold_status_file",
+            "late_open_task_markdown_table_status_file",
+            "late_open_task_markdown_ancestor_in_memory",
+            "late_real_non_dumpable_fd",
         )
         real_eval = scratch.Sweep._evaluate_pg_dir
         real_readlink = os.readlink
@@ -1681,13 +1685,20 @@ class RunPgDataCleanupTests(ScratchCase):
                 fail_mountinfo_read = False
                 in_memory_open_docs: list[str] = []
                 before_unknown_tree = None
+                orig_proc = self.proc
+                forked_pid: int | None = None
+                stop_w_fd: int | None = None
 
+                if scenario == "late_real_non_dumpable_fd":
+                    self.proc = Path("/proc")
                 if scenario in ("late_active_run_state_file", "late_corrupt_state_file"):
                     orch_dir.mkdir(exist_ok=True)
                     state_file.write_text(json.dumps(state), encoding="utf-8")
                 if scenario in (
                     "late_open_task_status_file",
                     "late_open_task_dot_slash_status_file",
+                    "late_open_task_markdown_bold_status_file",
+                    "late_open_task_markdown_table_status_file",
                     "late_corrupt_status_file",
                 ):
                     status_file.write_text("{}", encoding="utf-8")
@@ -1717,7 +1728,8 @@ class RunPgDataCleanupTests(ScratchCase):
                     *,
                     refresh_busy: bool,
                 ):
-                    nonlocal fail_fd_readlink, fail_maps_read, fail_mountinfo_read, before_unknown_tree
+                    nonlocal fail_fd_readlink, fail_maps_read, fail_mountinfo_read
+                    nonlocal before_unknown_tree, forked_pid, stop_w_fd
                     result = real_eval(
                         sweep_self, pg_dir, r_dir, r_name, r_dev, cutoff, refresh_busy=refresh_busy
                     )
@@ -1782,6 +1794,52 @@ class RunPgDataCleanupTests(ScratchCase):
                             in_memory_open_docs.append(
                                 json.dumps({"status": "in_progress", "next": f"check ./{rel_pg}"})
                             )
+                        elif scenario == "late_open_task_markdown_bold_status_file":
+                            rel_pg = pg_dir.relative_to(self.root).as_posix()
+                            open_status = {
+                                "tasks": [
+                                    {"id": "OPEN-LATE-MD-BOLD", "status": "in_progress", "next": f"請保留 **./{rel_pg}**"}
+                                ]
+                            }
+                            status_file.write_text(json.dumps(open_status, ensure_ascii=False), encoding="utf-8")
+                        elif scenario == "late_open_task_markdown_table_status_file":
+                            rel_pg = pg_dir.relative_to(self.root).as_posix()
+                            open_status = {
+                                "tasks": [
+                                    {"id": "OPEN-LATE-MD-TBL", "status": "in_progress", "next": f"|PGDATA|./{rel_pg}|"}
+                                ]
+                            }
+                            status_file.write_text(json.dumps(open_status, ensure_ascii=False), encoding="utf-8")
+                        elif scenario == "late_open_task_markdown_ancestor_in_memory":
+                            in_memory_open_docs.append(
+                                json.dumps({"status": "in_progress", "next": f"**./{r_dir.name}**"})
+                            )
+                        elif scenario == "late_real_non_dumpable_fd":
+                            import ctypes
+
+                            r_ready, w_ready = os.pipe()
+                            r_stop, w_stop = os.pipe()
+                            child = os.fork()
+                            if child == 0:
+                                try:
+                                    os.close(r_ready)
+                                    os.close(w_stop)
+                                    held = os.open(str(pg_dir / "PG_VERSION"), os.O_RDONLY)
+                                    rc = ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+                                    os.write(w_ready, f"{held}:{rc}\n".encode("ascii"))
+                                    os.read(r_stop, 1)
+                                    os.close(held)
+                                    os._exit(0)
+                                except BaseException:
+                                    os._exit(2)
+                            os.close(w_ready)
+                            os.close(r_stop)
+                            msg = os.read(r_ready, 64).decode("ascii").strip()
+                            os.close(r_ready)
+                            forked_pid = child
+                            stop_w_fd = w_stop
+                            if not msg.endswith(":0"):
+                                raise AssertionError(f"prctl(PR_SET_DUMPABLE, 0) failed: {msg!r}")
                         elif scenario == "late_mmap":
                             proc_dir.mkdir(exist_ok=True)
                             (proc_dir / "fd").mkdir(exist_ok=True)
@@ -1799,18 +1857,32 @@ class RunPgDataCleanupTests(ScratchCase):
                             fail_mountinfo_read = True
                     return result
 
-                with (
-                    mock.patch.object(scratch.Sweep, "_evaluate_pg_dir", hooked_eval),
-                    mock.patch.object(scratch.os, "readlink", hooked_readlink),
-                    mock.patch.object(Path, "read_bytes", hooked_read_bytes),
-                    mock.patch.object(Path, "read_text", hooked_read_text),
-                ):
-                    report = self.sweep(
-                        hours=7,
-                        state=state,
-                        open_documents=in_memory_open_docs,
-                        apply=True,
-                    )
+                try:
+                    with (
+                        mock.patch.object(scratch.Sweep, "_evaluate_pg_dir", hooked_eval),
+                        mock.patch.object(scratch.os, "readlink", hooked_readlink),
+                        mock.patch.object(Path, "read_bytes", hooked_read_bytes),
+                        mock.patch.object(Path, "read_text", hooked_read_text),
+                    ):
+                        report = self.sweep(
+                            hours=7,
+                            state=state,
+                            open_documents=in_memory_open_docs,
+                            apply=True,
+                        )
+                finally:
+                    self.proc = orig_proc
+                    if forked_pid is not None:
+                        if stop_w_fd is not None:
+                            try:
+                                os.write(stop_w_fd, b"x")
+                            except OSError:
+                                pass
+                            try:
+                                os.close(stop_w_fd)
+                            except OSError:
+                                pass
+                        os.waitpid(forked_pid, 0)
 
                 self.assertEqual(report["removed"], 0, f"expected 0 removed for {scenario}")
                 self.assertEqual(report["bytes"], 0)
@@ -2148,6 +2220,13 @@ class RunPgDataCleanupTests(ScratchCase):
             ("pg-stat-extra", "pg_stat/extra.dat", "file", b"stat"),
             ("pg-dynshmem-other", "pg_dynshmem/other", "file", b"dyn"),
             ("pg-tblspc-anything", "pg_tblspc/anything", "file", b"tb"),
+            # Exact Codex2 round-3 repro #2 and unknown reports inside log/ / pg_log/
+            ("log-reconciliation-report-csv", "log/postgresql-reconciliation-report.csv", "file", b"invoice,total\nfixture,123\n"),
+            ("log-reconciliation-report-log", "log/postgresql-reconciliation-report.log", "file", b"report\n"),
+            ("pg-log-reconciliation-report-csv", "pg_log/postgresql-reconciliation-report.csv", "file", b"invoice,total\nfixture,123\n"),
+            ("log-audit-csv", "log/postgresql-audit.csv", "file", b"a,b\n1,2\n"),
+            ("log-date-report-csv", "log/postgresql-2026-12-27-report.csv", "file", b"a,b\n1,2\n"),
+            ("log-timestamp-json", "log/postgresql-2026-12-27_041530.json", "file", b"{}\n"),
         )
         outside = self.repo.parent / "allowlist-sym-target.bin"
         outside.write_bytes(b"safe-target")
@@ -2259,6 +2338,12 @@ class RunPgDataCleanupTests(ScratchCase):
             "pg_logical/replorigin_checkpoint",
             "pg_stat/pgstat.stat",
             "pg_dynshmem/mmap.12345",
+            "log/postgresql-2026-12-27_041530.log",
+            "log/postgresql-2026-12-27_041530.csv",
+            "log/postgresql-2026-12-27.log",
+            "pg_log/postgresql-2026-12-27.csv",
+            "log/postgresql-20261227_041530.log",
+            "log/postgresql-Sun.log",
         )
         for rel in valid_files:
             fpath = pg_ok / rel
@@ -2308,7 +2393,20 @@ class RunPgDataCleanupTests(ScratchCase):
             f"./{rel_pg};",
             f"./{rel_pg}!",
             f"path=./{rel_pg}",
+            # Markdown bold, italic, strikethrough, underline, and table wrappers (Codex2 R3 #1)
+            f"請保留 **./{rel_pg}**",
+            f"|PGDATA|./{rel_pg}|",
+            f"**./{rel_run}**",
+            f"**./{rel_parent}**",
+            f"*./{rel_pg}*",
+            f"~~./{rel_pg}~~",
+            f"__./{rel_pg}__",
+            f"_./{rel_pg}_",
+            f"| **./{rel_pg}** |",
+            f"**{pg}**",
+            f"|PGDATA|{pg}|",
         )
+        status_file = self.repo / "ai-status.json"
         for text in protected_refs:
             with self.subTest(protected=text):
                 doc = json.dumps({"status": "in_progress", "next": text}, ensure_ascii=False)
@@ -2316,17 +2414,35 @@ class RunPgDataCleanupTests(ScratchCase):
                 self.assertEqual(report["removed"], 0, f"expected protection for {text!r}")
                 self.assertEqual(report["errors"], [])
                 self.assertTrue((pg / "PG_VERSION").exists())
+                # Also verify via ai-status.json status_file path.
+                status_file.write_text(
+                    json.dumps({"tasks": [{"id": "OPEN-MD", "status": "in_progress", "next": text}]}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                try:
+                    report_sf = self.sweep(hours=7, state=state, apply=True)
+                finally:
+                    status_file.unlink(missing_ok=True)
+                self.assertEqual(report_sf["removed"], 0, f"expected status_file protection for {text!r}")
+                self.assertEqual(report_sf["errors"], [])
+                self.assertTrue((pg / "PG_VERSION").exists())
 
         # Similar-prefix paths must NOT be mistaken for references to pg/run_dir.
         non_matching_refs = (
             f"./{rel_pg}2",
             f"./{rel_pg}-backup",
             f"./{rel_pg}.old",
+            f"./{rel_pg}_",
             f"./{rel_run}/m05-ab/data",
             f"./{rel_run}-other/m05-a/data",
             f"{self.root}/{rel_run}-other/m05-a/data",
             f"prefix/{rel_pg}",
             f"./{rel_pg}/../../other/data",
+            f"**./{rel_pg}2**",
+            f"|PGDATA|./{rel_pg}-backup|",
+            f"**./{rel_run}-other**",
+            f"**prefix/./{rel_pg}**",
+            f"|PGDATA|./{rel_run}/m05-ab/data|",
         )
         probe_sweep = scratch.Sweep(
             scratch.scratch_cleanup_settings(self.config),
@@ -2602,6 +2718,242 @@ class RunPgDataCleanupTests(ScratchCase):
         self.assertEqual(report_dirty["removed"], 0)
         self.assertEqual(report_dirty["errors"], [])
         self.assertEqual(self._tree_digest(run_dir), before_dirty)
+
+    def test_real_non_dumpable_same_user_fd_keeps_in_dry_run_and_apply_then_reclaims_after_exit(self) -> None:
+        import ctypes
+
+        def _spawn_holding_child(target: Path, *, spoof_comm: bytes | None = None):
+            r_ready, w_ready = os.pipe()
+            r_stop, w_stop = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.close(r_ready)
+                    os.close(w_stop)
+                    held = os.open(str(target), os.O_RDONLY)
+                    libc = ctypes.CDLL(None)
+                    if spoof_comm is not None:
+                        libc.prctl(15, spoof_comm, 0, 0, 0)  # PR_SET_NAME
+                    rc = libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 0
+                    os.write(w_ready, f"{held}:{rc}\n".encode("ascii"))
+                    os.read(r_stop, 1)
+                    os.close(held)
+                    os._exit(0)
+                except BaseException:
+                    os._exit(2)
+            os.close(w_ready)
+            os.close(r_stop)
+            msg = os.read(r_ready, 64).decode("ascii").strip()
+            os.close(r_ready)
+            fd_str, rc_str = msg.split(":")
+            return pid, int(fd_str), int(rc_str), w_stop
+
+        def _stop_child(pid: int, w_stop: int) -> None:
+            try:
+                os.write(w_stop, b"x")
+            except OSError:
+                pass
+            try:
+                os.close(w_stop)
+            except OSError:
+                pass
+            os.waitpid(pid, 0)
+
+        # (a) Exact Codex2 R3 repro #3 + apply + reclaim after child exits
+        run_dir, state = self._make_ended_run("review-fd")
+        pg = self._make_pg_dir(run_dir / "m05-a" / "data")
+        orig_proc = self.proc
+        self.proc = Path("/proc")
+        pid, held_fd, prctl_rc, w_stop = _spawn_holding_child(pg / "PG_VERSION")
+        try:
+            self.assertEqual(prctl_rc, 0)
+            proc_dir = Path(f"/proc/{pid}")
+            fd_dir = proc_dir / "fd"
+            self.assertEqual(proc_dir.lstat().st_uid, os.getuid())
+            if os.geteuid() != 0:
+                self.assertEqual(fd_dir.lstat().st_uid, 0)
+                with self.assertRaises(PermissionError) as ctx:
+                    os.readlink(fd_dir / str(held_fd))
+                self.assertEqual(ctx.exception.errno, errno.EACCES)
+            dry_report = self.sweep(hours=7, state=state, apply=False)
+            self.assertEqual(dry_report["removed"], 0)
+            self.assertEqual(dry_report["bytes"], 0)
+            self.assertEqual(dry_report["errors"], [])
+            self.assertEqual(dry_report["kept"], {"in_use": 1})
+            self.assertTrue(pg.exists())
+            apply_report = self.sweep(hours=7, state=state, apply=True)
+            self.assertEqual(apply_report["removed"], 0)
+            self.assertEqual(apply_report["bytes"], 0)
+            self.assertEqual(apply_report["errors"], [])
+            self.assertEqual(apply_report["kept"], {"in_use": 1})
+            self.assertTrue(pg.exists())
+        finally:
+            _stop_child(pid, w_stop)
+            self.proc = orig_proc
+
+        self.proc = Path("/proc")
+        try:
+            after_report = self.sweep(hours=7, state=state, apply=True)
+        finally:
+            self.proc = orig_proc
+        self.assertEqual(after_report["removed"], 1)
+        self.assertGreater(after_report["bytes"], 0)
+        self.assertEqual(after_report["errors"], [])
+        self.assertEqual(after_report["kept"], {"unsaved_git": 1})
+        self.assertFalse(pg.exists())
+        scratch.Sweep._remove(run_dir)
+
+        # (b) PR_SET_DUMPABLE=0 child spoofing PR_SET_NAME="gpg-agent" must still be kept.
+        run_spoof, state_spoof = self._make_ended_run("review-fd-spoof")
+        pg_spoof = self._make_pg_dir(run_spoof / "m05-a" / "data")
+        self.proc = Path("/proc")
+        pid_s, _held_s, rc_s, w_stop_s = _spawn_holding_child(
+            pg_spoof / "PG_VERSION", spoof_comm=b"gpg-agent\0"
+        )
+        try:
+            self.assertEqual(rc_s, 0)
+            rep_spoof = self.sweep(hours=7, state=state_spoof, apply=False)
+            self.assertEqual(rep_spoof["removed"], 0)
+            self.assertEqual(rep_spoof["bytes"], 0)
+            self.assertEqual(rep_spoof["errors"], [])
+            self.assertEqual(rep_spoof["kept"], {"in_use": 1})
+            self.assertTrue(pg_spoof.exists())
+        finally:
+            _stop_child(pid_s, w_stop_s)
+            self.proc = orig_proc
+        scratch.Sweep._remove(run_spoof)
+
+        # (c) Fake /proc: root-owned unreadable fd on non-postgres process must fail closed.
+        run_root_fd, state_root_fd = self._make_ended_run("review-fd-root-subentry")
+        pg_root_fd = self._make_pg_dir(run_root_fd / "m05-a" / "data")
+        fake_pid = self.proc / "8282"
+        fake_fd_dir = fake_pid / "fd"
+        fake_fd_dir.mkdir(parents=True)
+        (fake_pid / "cmdline").write_bytes(b"python3\x00worker.py\x00")
+        (fake_pid / "status").write_text(
+            f"Name:\tpython3\nState:\tS (sleeping)\nPPid:\t1\nUid:\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\n",
+            encoding="utf-8",
+        )
+        real_iterdir = Path.iterdir
+        real_lstat = Path.lstat
+
+        class _RootStat:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+                self.st_uid = 0
+
+            def __getattr__(self, name):
+                return getattr(self._wrapped, name)
+
+        def fake_iterdir_root(path_self: Path):
+            if path_self == fake_fd_dir:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path_self))
+            return real_iterdir(path_self)
+
+        def fake_lstat_root(path_self: Path, *args, **kwargs):
+            st = real_lstat(path_self, *args, **kwargs)
+            if path_self == fake_fd_dir:
+                return _RootStat(st)
+            return st
+
+        with (
+            mock.patch.object(Path, "iterdir", fake_iterdir_root),
+            mock.patch.object(Path, "lstat", fake_lstat_root),
+        ):
+            rep_root = self.sweep(hours=7, state=state_root_fd, apply=True)
+        self.assertEqual(rep_root["removed"], 0)
+        self.assertEqual(rep_root["errors"], [])
+        self.assertEqual(rep_root["kept"], {"in_use": 1})
+        self.assertTrue(pg_root_fd.exists())
+        scratch.Sweep._remove(fake_pid)
+        scratch.Sweep._remove(run_root_fd)
+
+        # (d) Fake /proc: unreadable cmdline fails closed.
+        if os.geteuid() != 0:
+            run_cmd, state_cmd = self._make_ended_run("review-unreadable-cmd")
+            pg_cmd = self._make_pg_dir(run_cmd / "m05-a" / "data")
+            fake_cmd_pid = self.proc / "8283"
+            fake_cmd_pid.mkdir(parents=True)
+            cmd_file = fake_cmd_pid / "cmdline"
+            cmd_file.write_bytes(b"python3\x00")
+            cmd_file.chmod(0o000)
+            self.addCleanup(lambda p=cmd_file: p.chmod(0o600) if p.exists() else None)
+            rep_cmd = self.sweep(hours=7, state=state_cmd, apply=True)
+            cmd_file.chmod(0o600)
+            self.assertEqual(rep_cmd["removed"], 0)
+            self.assertEqual(rep_cmd["errors"], [])
+            self.assertEqual(rep_cmd["kept"], {"in_use": 1})
+            self.assertTrue(pg_cmd.exists())
+            scratch.Sweep._remove(fake_cmd_pid)
+            scratch.Sweep._remove(run_cmd)
+
+        # (e) Fake /proc: verified systemd --user gpg-agent passes; breaking any signal fails closed.
+        uid = os.getuid()
+        systemd_pid = self.proc / "9001"
+        systemd_pid.mkdir(parents=True)
+        (systemd_pid / "cmdline").write_bytes(b"/usr/lib/systemd/systemd\x00--user\x00")
+        (systemd_pid / "status").write_text(
+            f"Name:\tsystemd\nState:\tS (sleeping)\nPPid:\t1\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+            encoding="utf-8",
+        )
+        gpg_pid = self.proc / "9002"
+        gpg_fd = gpg_pid / "fd"
+        gpg_fd.mkdir(parents=True)
+        (gpg_pid / "cmdline").write_bytes(b"/usr/bin/gpg-agent\x00--supervised\x00")
+        (gpg_pid / "status").write_text(
+            f"Name:\tgpg-agent\nState:\tS (sleeping)\nPPid:\t9001\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+            encoding="utf-8",
+        )
+        (gpg_pid / "cgroup").write_text(
+            f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/gpg-agent.service\n",
+            encoding="utf-8",
+        )
+
+        def fake_iterdir_gpg(path_self: Path):
+            if path_self == gpg_fd:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path_self))
+            return real_iterdir(path_self)
+
+        # All signals valid -> reclaimed
+        run_gpg_ok, state_gpg_ok = self._make_ended_run("review-gpg-ok")
+        pg_gpg_ok = self._make_pg_dir(run_gpg_ok / "m05-a" / "data")
+        with mock.patch.object(Path, "iterdir", fake_iterdir_gpg):
+            rep_gpg_ok = self.sweep(hours=7, state=state_gpg_ok, apply=True)
+        self.assertEqual(rep_gpg_ok["removed"], 1)
+        self.assertEqual(rep_gpg_ok["errors"], [])
+        self.assertFalse(pg_gpg_ok.exists())
+        scratch.Sweep._remove(run_gpg_ok)
+
+        # Wrong cgroup -> fail closed
+        (gpg_pid / "cgroup").write_text(
+            f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/other.service\n",
+            encoding="utf-8",
+        )
+        run_gpg_cg, state_gpg_cg = self._make_ended_run("review-gpg-bad-cg")
+        pg_gpg_cg = self._make_pg_dir(run_gpg_cg / "m05-a" / "data")
+        with mock.patch.object(Path, "iterdir", fake_iterdir_gpg):
+            rep_gpg_cg = self.sweep(hours=7, state=state_gpg_cg, apply=True)
+        self.assertEqual(rep_gpg_cg["removed"], 0)
+        self.assertEqual(rep_gpg_cg["kept"], {"in_use": 1})
+        self.assertTrue(pg_gpg_cg.exists())
+        scratch.Sweep._remove(run_gpg_cg)
+
+        # Restore cgroup, break parent cmdline -> fail closed
+        (gpg_pid / "cgroup").write_text(
+            f"0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/gpg-agent.service\n",
+            encoding="utf-8",
+        )
+        (systemd_pid / "cmdline").write_bytes(b"/bin/bash\x00")
+        run_gpg_pp, state_gpg_pp = self._make_ended_run("review-gpg-bad-parent")
+        pg_gpg_pp = self._make_pg_dir(run_gpg_pp / "m05-a" / "data")
+        with mock.patch.object(Path, "iterdir", fake_iterdir_gpg):
+            rep_gpg_pp = self.sweep(hours=7, state=state_gpg_pp, apply=True)
+        self.assertEqual(rep_gpg_pp["removed"], 0)
+        self.assertEqual(rep_gpg_pp["kept"], {"in_use": 1})
+        self.assertTrue(pg_gpg_pp.exists())
+        scratch.Sweep._remove(run_gpg_pp)
+        scratch.Sweep._remove(gpg_pid)
+        scratch.Sweep._remove(systemd_pid)
 
 
 if __name__ == "__main__":

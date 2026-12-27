@@ -115,12 +115,62 @@ _PG_SNAPSHOT_FILE_RE = re.compile(r"^[0-9A-F]+-[0-9A-F]+-[0-9]+$")
 _PG_LOGICAL_MAPPING_RE = re.compile(r"^map-[0-9A-F]+-[0-9A-F]+$")
 _PG_LOGICAL_SNAPSHOT_RE = re.compile(r"^[0-9A-F]+-[0-9A-F]+\.snap$")
 _PG_REPLSLOT_NAME_RE = re.compile(r"^[a-z0-9_]+$")
-_PG_LOG_FILE_RE = re.compile(r"^postgresql-[0-9A-Za-z._-]+\.(?:log|csv)$")
+_PG_LOG_FILE_RE = re.compile(
+    r"^postgresql-(?:"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:_[0-9]{6})?"
+    r"|[0-9]{8}(?:_[0-9]{6})?"
+    r"|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+    r"|[0-9]{2}"
+    r")\.(?:log|csv)$"
+)
 
 _OPEN_PATH_TOKEN_RE = re.compile(
-    r"[^\s\"'`:,;=\(\)\[\]\{\}<>\\\x00!?\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+"
+    r"[^\s\"'`:,;=\(\)\[\]\{\}<>\\\x00!?*|\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+"
 )
 _OPEN_QUOTED_SPAN_RE = re.compile(r'"([^"\r\n]+)"|\'([^\'\r\n]+)\'|`([^`\r\n]+)`')
+_PAIRED_OPEN_PATH_WRAPPERS: tuple[tuple[str, str], ...] = (
+    ("**", "**"),
+    ("*", "*"),
+    ("~~", "~~"),
+    ("~", "~"),
+    ("__", "__"),
+    ("_", "_"),
+    ("`", "`"),
+    ('"', '"'),
+    ("'", "'"),
+)
+
+
+def _expand_open_path_candidates(raw: str) -> list[str]:
+    """Expand a candidate token by unwrapping only paired Markdown/quote wrappers."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+
+    cur = raw.strip()
+    while cur:
+        _add(cur)
+        no_dot = cur.rstrip(".")
+        _add(no_dot)
+        next_cur = no_dot
+        for open_tok, close_tok in _PAIRED_OPEN_PATH_WRAPPERS:
+            if (
+                len(next_cur) > len(open_tok) + len(close_tok)
+                and next_cur.startswith(open_tok)
+                and next_cur.endswith(close_tok)
+            ):
+                inner = next_cur[len(open_tok):-len(close_tok)].strip()
+                if inner:
+                    next_cur = inner
+                    break
+        if next_cur == cur:
+            break
+        cur = next_cur
+    return out
 
 
 def _is_allowed_pg_entry(rel_parts: tuple[str, ...], mode: int) -> bool:
@@ -829,7 +879,7 @@ class Sweep:
         )
         self._name = re.compile(
             re.escape(str(self.root))
-            + r"/([^/\s\"'`:,;(\[\{<)\]}>\\\x00\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+)"
+            + r"/([^/\s\"'`:,;(\[\{<)\]}>\\\x00*|\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+)"
         )
         self._run_name = re.compile(re.escape(str(self.root)) + r"/(pytest-of-[^/\s]+/pytest-\d+)")
         self._initial_open_documents: tuple[str, ...] = tuple(open_documents)
@@ -1007,13 +1057,153 @@ class Sweep:
 
     # -- evidence that something still needs an entry
 
-    def _is_unreadable_same_user_proc_entry(
+    @staticmethod
+    def _parse_proc_status(process: Path) -> dict[str, str] | None:
+        try:
+            text = (process / "status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        parsed: dict[str, str] = {}
+        for line in text.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                parsed[key.strip()] = value.strip()
+        return parsed
+
+    @staticmethod
+    def _proc_status_uids(status: dict[str, str] | None) -> tuple[int, ...]:
+        if not status:
+            return ()
+        raw = status.get("Uid", "")
+        uids: list[int] = []
+        for token in raw.split():
+            try:
+                uids.append(int(token))
+            except ValueError:
+                return ()
+        return tuple(uids)
+
+    @staticmethod
+    def _proc_is_dead_state(status: dict[str, str] | None) -> bool:
+        if not status:
+            return False
+        state = status.get("State", "")
+        return state.startswith(("Z", "X"))
+
+    @staticmethod
+    def _proc_systemd_cgroup_path(process: Path) -> str | None:
+        try:
+            text = (process / "cgroup").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            parts = line.strip().split(":", 2)
+            if len(parts) != 3:
+                continue
+            hierarchy_id, controllers, cgroup_path = parts
+            if (hierarchy_id == "0" and controllers == "") or controllers == "name=systemd":
+                return cgroup_path
+        return None
+
+    def _is_verified_systemd_user_manager(self, ppid: int) -> bool:
+        if ppid <= 1:
+            return False
+        parent = self.proc / str(ppid)
+        try:
+            if parent.lstat().st_uid != self.uid:
+                return False
+            parent_status = self._parse_proc_status(parent)
+            if not parent_status or parent_status.get("PPid") != "1":
+                return False
+            parent_uids = self._proc_status_uids(parent_status)
+            if not parent_uids or not all(uid == self.uid for uid in parent_uids):
+                return False
+            raw_cmd = (parent / "cmdline").read_bytes()
+        except OSError:
+            return False
+        argv = [part for part in raw_cmd.decode("utf-8", "replace").split("\x00") if part]
+        return (
+            len(argv) >= 2
+            and argv[0] in {"/usr/lib/systemd/systemd", "/lib/systemd/systemd"}
+            and "--user" in argv[1:]
+        )
+
+    def _is_verified_non_dumpable_session_daemon(
         self,
         process: Path,
-        target: Path,
+        status: dict[str, str] | None,
+        cmdline_bytes: bytes | None,
+    ) -> bool:
+        if not status or not cmdline_bytes:
+            return False
+        cmdline_text = cmdline_bytes.decode("utf-8", "replace")
+        if RUN_DIR_PREFIX in cmdline_text or any(
+            alias in cmdline_text for alias in self._root_aliases
+        ):
+            return False
+        argv = [part for part in cmdline_text.split("\x00") if part]
+        if not argv:
+            return False
+        uids = self._proc_status_uids(status)
+        if not uids or not all(uid == self.uid for uid in uids):
+            return False
+        try:
+            ppid = int(status.get("PPid", "0"))
+        except ValueError:
+            return False
+        if not self._is_verified_systemd_user_manager(ppid):
+            return False
+        cgroup_path = self._proc_systemd_cgroup_path(process)
+        user_service_marker = f"/user@{self.uid}.service/"
+        if not cgroup_path or user_service_marker not in cgroup_path:
+            return False
+        comm = status.get("Name", "")
+        if (
+            comm == "(sd-pam)"
+            and argv == ["(sd-pam)"]
+            and cgroup_path.endswith(f"{user_service_marker}init.scope")
+        ):
+            return True
+        if (
+            comm == "gpg-agent"
+            and argv[0]
+            in {"/usr/bin/gpg-agent", "/usr/lib/gnupg/gpg-agent", "/usr/libexec/gpg-agent"}
+            and cgroup_path.endswith("/gpg-agent.service")
+        ):
+            return True
+        if (
+            comm in {"ssh-agent", "gcr-ssh-agent"}
+            and argv[0]
+            in {
+                "/usr/bin/ssh-agent",
+                "/usr/libexec/gcr-ssh-agent",
+                "/usr/lib/gcr-ssh-agent",
+                "/usr/lib/openssh/ssh-agent",
+            }
+            and cgroup_path.endswith(("/ssh-agent.service", "/gcr-ssh-agent.service"))
+        ):
+            return True
+        if (
+            comm in {"gnome-keyring-d", "gnome-keyring-daemon"}
+            and argv[0] == "/usr/bin/gnome-keyring-daemon"
+            and cgroup_path.endswith("/gnome-keyring-daemon.service")
+        ):
+            return True
+        if (
+            comm in {"keyboxd", "dirmngr"}
+            and argv[0]
+            in {"/usr/lib/gnupg/keyboxd", "/usr/bin/dirmngr", "/usr/lib/gnupg/dirmngr"}
+            and cgroup_path.endswith(("/keyboxd.service", "/dirmngr.service"))
+        ):
+            return True
+        return False
+
+    def _proc_entry_error_is_unknown(
+        self,
+        process: Path,
         exc: OSError,
-        *,
-        cmdline_hint: str = "",
+        status: dict[str, str] | None,
+        cmdline_bytes: bytes | None,
     ) -> bool:
         if isinstance(exc, (FileNotFoundError, ProcessLookupError)) or getattr(
             exc, "errno", None
@@ -1021,16 +1211,16 @@ class Sweep:
             return False
         if not process.exists():
             return False
-        try:
-            target_stat = target.lstat()
-        except (FileNotFoundError, ProcessLookupError):
+        fresh_status = self._parse_proc_status(process)
+        if fresh_status is None and not process.exists():
             return False
-        except OSError:
-            return process.exists()
-        if target_stat.st_uid == self.uid:
-            return True
-        lower_cmd = cmdline_hint.lower()
-        return "postgres" in lower_cmd or "postmaster" in lower_cmd
+        if self._proc_is_dead_state(fresh_status):
+            return False
+        if self._is_verified_non_dumpable_session_daemon(
+            process, fresh_status or status, cmdline_bytes
+        ):
+            return False
+        return process.exists()
 
     def _is_busy_or_unknown(self, name: str, *, refresh: bool = False) -> bool:
         names = self.busy(refresh=refresh)
@@ -1099,34 +1289,27 @@ class Sweep:
             candidates: list[str] = []
             stripped = chunk.strip()
             if stripped:
-                candidates.append(stripped)
-                candidates.append(stripped.rstrip("."))
+                candidates.extend(_expand_open_path_candidates(stripped))
             for match in _OPEN_QUOTED_SPAN_RE.finditer(chunk):
                 span = match.group(1) or match.group(2) or match.group(3)
                 if span:
-                    s = span.strip()
-                    candidates.append(s)
-                    candidates.append(s.rstrip("."))
+                    candidates.extend(_expand_open_path_candidates(span))
             for match in _OPEN_PATH_TOKEN_RE.finditer(chunk):
-                tok = match.group(0)
-                candidates.append(tok)
-                candidates.append(tok.rstrip("."))
+                candidates.extend(_expand_open_path_candidates(match.group(0)))
             for alias in ws_aliases:
                 needle = f"{alias}/"
                 if needle not in chunk:
                     continue
                 for match in re.finditer(
                     re.escape(needle)
-                    + r"[^\r\n\"'`:,;=\(\)\[\]\{\}<>\\\x00!?\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+",
+                    + r"[^\r\n\"'`:,;=\(\)\[\]\{\}<>\\\x00!?*|\u3000-\u303f\uff00-\uffef\u2018-\u201f\u2026]+",
                     chunk,
                 ):
                     seg = match.group(0).strip()
-                    candidates.append(seg)
-                    candidates.append(seg.rstrip("."))
+                    candidates.extend(_expand_open_path_candidates(seg))
                     first_tok = seg.split()[0] if seg else ""
                     if first_tok and first_tok != seg:
-                        candidates.append(first_tok)
-                        candidates.append(first_tok.rstrip("."))
+                        candidates.extend(_expand_open_path_candidates(first_tok))
             for cand in candidates:
                 if RUN_DIR_PREFIX not in cand:
                     continue
@@ -1162,36 +1345,48 @@ class Sweep:
             except OSError:
                 unreadable = True
                 continue
-            same_user = proc_stat.st_uid == self.uid
+            status = self._parse_proc_status(process)
+            if status is None and not process.exists():
+                continue
+            if self._proc_is_dead_state(status):
+                continue
+            same_user = (proc_stat.st_uid == self.uid) or (
+                self.uid in self._proc_status_uids(status)
+            )
             texts: list[str] = []
-            cmdline_hint = ""
-            for name in ("cmdline", "environ"):
-                target = process / name
-                try:
-                    decoded = target.read_bytes().decode("utf-8", "replace")
-                    texts.append(decoded)
-                    if name == "cmdline":
-                        cmdline_hint = decoded
-                except OSError as exc:
-                    if same_user and self._is_unreadable_same_user_proc_entry(
-                        process, target, exc, cmdline_hint=cmdline_hint
-                    ):
-                        unreadable = True
+            cmdline_bytes: bytes | None = None
+            cmdline_target = process / "cmdline"
+            try:
+                cmdline_bytes = cmdline_target.read_bytes()
+                texts.append(cmdline_bytes.decode("utf-8", "replace"))
+            except OSError as exc:
+                if same_user and self._proc_entry_error_is_unknown(
+                    process, exc, status, cmdline_bytes
+                ):
+                    unreadable = True
+            env_target = process / "environ"
+            try:
+                texts.append(env_target.read_bytes().decode("utf-8", "replace"))
+            except OSError as exc:
+                if same_user and self._proc_entry_error_is_unknown(
+                    process, exc, status, cmdline_bytes
+                ):
+                    unreadable = True
             links = [process / "cwd", process / "exe"]
             fd_dir = process / "fd"
             try:
                 links.extend(fd_dir.iterdir())
             except OSError as exc:
-                if same_user and self._is_unreadable_same_user_proc_entry(
-                    process, fd_dir, exc, cmdline_hint=cmdline_hint
+                if same_user and self._proc_entry_error_is_unknown(
+                    process, exc, status, cmdline_bytes
                 ):
                     unreadable = True
             for link in links:
                 try:
                     target_path = os.readlink(link)
                 except OSError as exc:
-                    if same_user and self._is_unreadable_same_user_proc_entry(
-                        process, link, exc, cmdline_hint=cmdline_hint
+                    if same_user and self._proc_entry_error_is_unknown(
+                        process, exc, status, cmdline_bytes
                     ):
                         unreadable = True
                     continue
@@ -1204,8 +1399,8 @@ class Sweep:
             try:
                 maps_text = maps_file.read_bytes().decode("utf-8", "replace")
             except OSError as exc:
-                if same_user and self._is_unreadable_same_user_proc_entry(
-                    process, maps_file, exc, cmdline_hint=cmdline_hint
+                if same_user and self._proc_entry_error_is_unknown(
+                    process, exc, status, cmdline_bytes
                 ):
                     unreadable = True
             else:
@@ -1714,6 +1909,19 @@ class Sweep:
         except (OSError, ValueError, TypeError):
             return False, 0.0, 0, "unreadable"
 
+    def _is_run_open_mentioned(self, run_name: str, *, include_descendants: bool) -> bool:
+        if run_name in self.open_mentioned:
+            return True
+        if not self._open_documents or not RUN_DIR_PATTERN.fullmatch(run_name):
+            return False
+        for text in self._open_documents:
+            for ref in self._extract_open_mentioned_paths(text):
+                if not ref.parts or ref.parts[0] != run_name:
+                    continue
+                if include_descendants or len(ref.parts) == 1:
+                    return True
+        return False
+
     def _reclaim_run_pg_dirs(
         self,
         run_dir: Path,
@@ -1729,7 +1937,7 @@ class Sweep:
             return
         if not RUN_DIR_PATTERN.fullmatch(run_name) or run_name in self.active_runs:
             return
-        if run_name in self.open_mentioned:
+        if self._is_run_open_mentioned(run_name, include_descendants=False):
             return
         try:
             run_info = run_dir.lstat()
@@ -1827,7 +2035,7 @@ class Sweep:
             return self.keep("mount")
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
-        if name in self.open_mentioned:
+        if self._is_run_open_mentioned(name, include_descendants=False):
             return self.keep("open_task")
         protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
         if protected and name in self.mentioned:
@@ -1843,7 +2051,7 @@ class Sweep:
             return self.keep("unreadable")
         if RUN_DIR_PATTERN.fullmatch(name) and name in self.active_runs:
             return self.keep("active_run")
-        if name in self.open_mentioned:
+        if self._is_run_open_mentioned(name, include_descendants=True):
             return self.keep("open_task")
         if self._is_busy_or_unknown(name, refresh=True):
             return self.keep("in_use")
@@ -1864,7 +2072,7 @@ class Sweep:
                 if RUN_DIR_PATTERN.fullmatch(name) and name in self.active_runs:
                     self._remove(archived_to)
                     return self.keep("active_run")
-                if name in self.open_mentioned:
+                if self._is_run_open_mentioned(name, include_descendants=True):
                     self._remove(archived_to)
                     return self.keep("open_task")
                 if self._is_busy_or_unknown(name, refresh=True):
