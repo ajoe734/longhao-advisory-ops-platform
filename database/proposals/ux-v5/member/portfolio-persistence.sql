@@ -127,6 +127,19 @@ CREATE TABLE contract.member_portfolio_remaining_review (
   PRIMARY KEY (tenant_id, review_id)
 );
 
+CREATE TABLE contract.member_portfolio_review_resolution (
+  tenant_id uuid NOT NULL,
+  contract_id uuid NOT NULL,
+  workspace_version integer NOT NULL CHECK (workspace_version > 0),
+  review_id text NOT NULL,
+  payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
+  PRIMARY KEY (tenant_id, contract_id, workspace_version),
+  UNIQUE (tenant_id, review_id),
+  FOREIGN KEY (tenant_id, review_id) REFERENCES contract.member_portfolio_remaining_review (tenant_id, review_id)
+);
+CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON contract.member_portfolio_review_resolution
+  FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+
 DO $member_dev13_rls$
 DECLARE
   relation text;
@@ -137,6 +150,7 @@ BEGIN
     'member_portfolio_data_request',
     'member_portfolio_discrepancy',
     'member_portfolio_privacy_request',
+    'member_portfolio_review_resolution',
     'member_portfolio_remaining_review'
   ]
   LOOP
@@ -192,7 +206,7 @@ GRANT SELECT ON contract.member_portfolio_workspace, contract.member_portfolio_a
   contract.member_portfolio_source_revision, contract.member_portfolio_adoption_report,
   contract.member_portfolio_agent_claim, contract.member_portfolio_reference_request,
   contract.member_portfolio_data_request, contract.member_portfolio_discrepancy,
-  contract.member_portfolio_privacy_request, contract.member_portfolio_remaining_review TO longhao_m02;
+  contract.member_portfolio_privacy_request, contract.member_portfolio_review_resolution, contract.member_portfolio_remaining_review TO longhao_m02;
 GRANT INSERT (tenant_id, contract_id, customer_id, member_portfolio_ref, advisor_id,
     current_analysis_grant_id, profile_version, source_snapshot, source_conflict),
   UPDATE (member_portfolio_ref, advisor_id, current_analysis_grant_id, profile_version, source_snapshot, source_conflict)
@@ -201,6 +215,6 @@ GRANT INSERT ON contract.member_portfolio_authorization, contract.member_portfol
   contract.member_portfolio_adoption_report, contract.member_portfolio_agent_claim,
   contract.member_portfolio_reference_request, contract.member_portfolio_data_request,
   contract.member_portfolio_discrepancy, contract.member_portfolio_privacy_request,
-  contract.member_portfolio_remaining_review TO longhao_m02;
+  contract.member_portfolio_review_resolution, contract.member_portfolio_remaining_review TO longhao_m02;
 
 COMMIT;

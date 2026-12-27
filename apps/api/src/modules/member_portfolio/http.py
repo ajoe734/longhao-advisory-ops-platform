@@ -23,6 +23,7 @@ from .service import (
     REQUEST_REFERENCE,
     RESOLVE_DATA_UPDATE,
     RESOLVE_DISCREPANCY,
+    RESOLVE_REVIEW,
     SET_AUTHORIZATION,
     SUPPLEMENT_DATA_UPDATE,
     MemberPortfolioService,
@@ -81,6 +82,11 @@ class DiscrepancyResolveBody(CommandBody):
     resolution: Literal["resolved_corrected", "resolved_no_change"]
     resolution_note: Annotated[str, Field(min_length=1, max_length=500)]
     corrected_evidence_version: Annotated[int, Field(ge=2)] | None = None
+
+
+class ReviewResolutionBody(CommandBody):
+    review_id: Annotated[str, Field(min_length=1, max_length=200)]
+    resolution_note: Annotated[str, Field(min_length=1, max_length=500)]
 
 
 class PrivacyDeletionRequestBody(CommandBody):
@@ -159,6 +165,10 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
     @router.post("/{contract_id}/authorization", operation_id=SET_AUTHORIZATION)
     async def set_authorization(request: Request, contract_id: str):
         return await command_for(request, SET_AUTHORIZATION, contract_id, AuthorizationRequest)
+
+    @router.post("/{contract_id}/remaining-review-resolutions", operation_id=RESOLVE_REVIEW)
+    async def resolve_review(request: Request, contract_id: str):
+        return await command_for(request, RESOLVE_REVIEW, contract_id, ReviewResolutionBody)
 
     @router.post("/{contract_id}/privacy-requests", operation_id=REQUEST_PRIVACY_DELETION)
     async def request_privacy_deletion(request: Request, contract_id: str):

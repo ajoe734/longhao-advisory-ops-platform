@@ -1,6 +1,7 @@
 """Synthetic Member adapters and a read-only view of M01/M02 records."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 from hashlib import sha256
 from threading import RLock
@@ -105,6 +106,8 @@ class SyntheticMemberInputs:
 
     def __init__(self) -> None:
         self._sources: dict[tuple[UUID, UUID], MemberSourceSnapshot] = {}
+        self._withdrawn: set[tuple[UUID, UUID]] = set()
+        self._authorities: dict[tuple[UUID, UUID], Callable] = {}
         self._decisions: dict[tuple[UUID, UUID, UUID], MemberDecisionReference] = {}
         self._lock = RLock()
 
@@ -113,6 +116,15 @@ class SyntheticMemberInputs:
             existing = self._sources.setdefault((row.tenant_id, row.id), row)
             if existing != row:
                 raise ValueError("Conflicting immutable source snapshot")
+
+    def withdraw_publication(self, tenant: UUID, publication: UUID) -> None:
+        with self._lock:
+            self._withdrawn.add((tenant, publication))
+
+    def project_decision(self, row: MemberDecisionReference, resolve: Callable) -> None:
+        with self._lock:
+            self.register_decision(row)
+            self._authorities[row.tenant_id, row.publication_id] = resolve
 
     def register_decision(self, row: MemberDecisionReference) -> None:
         with self._lock:
@@ -149,10 +161,16 @@ class SyntheticMemberInputs:
 
     def decisions(self, tenant_id: UUID, member_portfolio_ref: UUID) -> tuple[MemberDecisionReference, ...]:
         with self._lock:
-            return tuple(
-                row for (tenant, portfolio, _), row in self._decisions.items()
+            candidates = [
+                (row, self._authorities.get((tenant, row.publication_id)))
+                for (tenant, portfolio, _), row in self._decisions.items()
                 if tenant == tenant_id and portfolio == member_portfolio_ref
-            )
+                and (tenant, row.publication_id) not in self._withdrawn
+            ]
+        # Resolve projected M08 rows outside the input lock. Direct fixture
+        # injections have no M08 owner. Never replace an immutable projection.
+        return tuple(row for row, resolve in candidates
+                     if resolve is None or resolve(str(tenant_id), str(row.publication_id)) == row)
 
 
 class SyntheticExternalReferenceAdapter:

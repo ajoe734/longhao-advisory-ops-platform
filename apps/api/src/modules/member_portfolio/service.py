@@ -55,6 +55,7 @@ SUPPLEMENT_DATA_UPDATE = "supplement_member_data_update"
 RESOLVE_DATA_UPDATE = "resolve_member_data_update"
 REPORT_DISCREPANCY = "report_member_execution_discrepancy"
 RESOLVE_DISCREPANCY = "resolve_member_execution_discrepancy"
+RESOLVE_REVIEW = "resolve_member_remaining_review"
 REQUEST_PRIVACY_DELETION = "request_member_privacy_deletion"
 DEDICATED_CAPABILITY = "dedicated_member_portfolio"
 SERVICE_ACTIVATION = "service_activation"
@@ -91,13 +92,14 @@ def empty_state() -> dict[str, Any]:
         "data_requests": [],
         "discrepancies": [],
         "privacy_requests": [],
+        "review_resolutions": [],
         "source_conflict": None,
     }
 
 
 def stored_state(state: Mapping[str, Any]) -> dict:
     """Keep the original four-field aggregate until optional histories actually exist."""
-    optional = {"reference_requests", "data_requests", "discrepancies", "privacy_requests", "source_conflict"}
+    optional = {"reference_requests", "data_requests", "discrepancies", "privacy_requests", "review_resolutions", "source_conflict"}
     return {key: value for key, value in state.items() if key not in optional or value}
 
 
@@ -137,6 +139,7 @@ class MemberPortfolioService:
         policy: MemberPortfolioPolicy | None = None,
     ) -> None:
         self.runtime = runtime
+        self.review_lookup = None
         self.eligibility = eligibility
         self.inputs = inputs
         self.executions = executions
@@ -159,6 +162,7 @@ class MemberPortfolioService:
             (RESOLVE_DATA_UPDATE, frozenset({SUPERVISOR, ADVISOR}), self._resolve_data_update),
             (REPORT_DISCREPANCY, frozenset({SUPERVISOR, ADVISOR}), self._report_discrepancy),
             (RESOLVE_DISCREPANCY, frozenset({SUPERVISOR}), self._resolve_discrepancy),
+            (RESOLVE_REVIEW, frozenset({CONTRACT_OPERATOR, CONTRACT_SUPERVISOR}), self._resolve_review),
             (REQUEST_PRIVACY_DELETION, frozenset({MEMBER}), self._request_privacy_deletion),
         ):
             runtime.commands.register(HandlerSpec(name, AGGREGATE, "M02", roles, handler))
@@ -180,7 +184,7 @@ class MemberPortfolioService:
     @classmethod
     def _pending_reference(cls, state: Mapping[str, Any]) -> dict | None:
         for row in reversed(cls._latest_reference_requests(state)):
-            if row["status"] == "pending_unknown":
+            if row["status"] in {"pending_unknown", "mismatch"}:
                 return row
         return None
 
@@ -491,6 +495,10 @@ class MemberPortfolioService:
             raise PlatformError(403, "MEMBER_WORKSPACE_FORBIDDEN")
         return {"contract_id": str(contract_id), "items": list(state.get("data_requests", ()))}
 
+    @staticmethod
+    def _discrepancy_views(state):
+        return [{k: v for k, v in row.items() if not k.startswith("_")} for row in state["discrepancies"]]
+
     def list_discrepancies(self, principal: Principal, contract_id: UUID) -> dict:
         service, _, state, status = self._record(principal, contract_id)
         if not self._can_read_portfolio_content(principal, service, state, status):
@@ -498,7 +506,7 @@ class MemberPortfolioService:
         auth = self._authorization(state)
         if status != "active" or not auth or REPORTING not in auth["scopes"]:
             raise PlatformError(403, "MEMBER_REPORTING_NOT_AUTHORIZED")
-        return {"contract_id": str(contract_id), "items": list(state["discrepancies"])}
+        return {"contract_id": str(contract_id), "items": self._discrepancy_views(state)}
 
     @staticmethod
     def _summary(tenant_id: UUID, service: MemberService, version: int, state: Mapping[str, Any], status: str) -> dict:
@@ -569,7 +577,7 @@ class MemberPortfolioService:
             if (
                 (supervisor or (advisor and can_read_content))
                 and self._service_effective(service)
-                and status in {"source_stale", "source_conflict", "authorization_required"}
+                and status in {"active", "source_stale", "source_conflict", "authorization_required"}
             ):
                 allowed_actions.append(REQUEST_DATA_UPDATE)
             if member and binding and principal.actor_id == binding.member_id and authorization and REPORTING in authorization["scopes"]:
@@ -593,6 +601,9 @@ class MemberPortfolioService:
                 row["status"] == "open" for row in _latest_by_id(state["discrepancies"])
             ):
                 allowed_actions.append(RESOLVE_DISCREPANCY)
+            if (advisor and binding and can_read_content and state["portfolio"]["advisor_id"] == str(principal.actor_id)
+                    and self.eligibility.advisor_is_authorized(principal.tenant_id, principal.actor_id)):
+                allowed_actions.append("open_member_follow_up")
             if self._staff(principal, "delivery_operator") and any(
                 row.get("delivery_version") and row.get("delivery_state") in {"unknown", "failed"} for row in decisions
             ):
@@ -642,13 +653,13 @@ class MemberPortfolioService:
                     response["reference_requests"] = self._reference_views(state)
                 conflict = self._active_conflict(state)
                 if conflict is not None:
-                    response["source_conflict"] = conflict
+                    response["source_conflict"] = {k: v for k, v in conflict.items() if k != "history"}
                 if fresh_notice is not None:
                     response["fresh_source_notice"] = fresh_notice
                 if state.get("data_requests"):
                     response["data_requests"] = list(state.get("data_requests", ()))
                 if can_read_reports and state["discrepancies"]:
-                    response["discrepancies"] = list(state.get("discrepancies", ()))
+                    response["discrepancies"] = self._discrepancy_views(state)
             return response
         raise PlatformError(409, "MEMBER_WORKSPACE_CHANGED", "工作區於讀取期間已變更，請重試。")
 
@@ -661,7 +672,11 @@ class MemberPortfolioService:
             self._staff(principal, SUPERVISOR) or self._staff(principal, ADVISOR)
         ):
             raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
-        if command.name == SET_AUTHORIZATION and not command.payload["scopes"]:
+        if command.name == RESOLVE_REVIEW:
+            if not principal.enabled or not self._contract_reader(principal):
+                raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
+            return self.runtime.commands.execute(command, principal)
+        if command.name == REQUEST_PRIVACY_DELETION or (command.name == SET_AUTHORIZATION and not command.payload["scopes"]):
             if command.aggregate_id not in self._owned_contract_ids(principal):
                 raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         else:
@@ -959,7 +974,12 @@ class MemberPortfolioService:
                 and prev_digest != source.holdings_digest
             )
             if not same_evidence or digest_differs:
+                prior = state.get("source_conflict") or {}
+                history = list(prior.get("history", ()))
+                if prior:
+                    history.append({k: v for k, v in prior.items() if k != "history"})
                 state["source_conflict"] = {
+                    "history": history,
                     "detected_at": wire_time(now),
                     "source_as_of": wire_time(source.observed_at),
                     "source_snapshot_ids": [previous["source_snapshot_id"], str(source.id)],
@@ -1047,7 +1067,7 @@ class MemberPortfolioService:
             "immediate": True,
             "agent_ref": command.payload.get("agent_ref") if next_status == "confirmed" else None,
             "provider_ref": command.payload.get("provider_ref") if next_status == "confirmed" else None,
-            "resolved_at": wire_time(datetime.now(timezone.utc)),
+            "resolved_at": None if next_status == "mismatch" else wire_time(datetime.now(timezone.utc)),
         }
         state["reference_requests"].append(updated)
         return self._outcome(state, command, "portfolio", report_id=updated["id"])
@@ -1067,7 +1087,7 @@ class MemberPortfolioService:
             raise PlatformError(404, "MEMBER_REFERENCE_REQUEST_NOT_FOUND")
         if original["contract_id"] != str(service.contract_id) or original["customer_id"] != str(service.customer_id):
             raise PlatformError(409, "MEMBER_REFERENCE_OWNER_MISMATCH", "外部參照請求與本會員歸屬不符。")
-        if original["status"] != "pending_unknown":
+        if original["status"] not in {"pending_unknown", "mismatch"}:
             raise PlatformError(409, "MEMBER_REFERENCE_REQUEST_SETTLED", "原建立請求已確認結果。")
         self._require_service_activation_capability(principal)
         self._check_reference_owner(principal, service, state, original, query=True)
@@ -1094,7 +1114,9 @@ class MemberPortfolioService:
         elif receipt.status == "not_found":
             updated.update(status="not_found", resolved_at=now)
         elif receipt.status == "pending":
-            updated.update(last_checked_at=now)
+            raise PlatformError(409, "MEMBER_REFERENCE_REQUEST_PENDING", retryable=True)
+        else:
+            raise PlatformError(503, "MEMBER_REFERENCE_PROVIDER_INVALID", retryable=True)
         state["reference_requests"].append(updated)
         return self._outcome(state, command, "portfolio", report_id=updated["id"])
 
@@ -1195,12 +1217,14 @@ class MemberPortfolioService:
         state["data_requests"].append(updated)
         return self._outcome(state, command, "portfolio", report_id=updated["id"])
 
-    def _verified_statement(self, principal, state, target, digest, version):
+    def _verified_statement(self, principal, state, target, digest, version, *, optional=False):
         outcome = evaluate_execution(
             target, state["adoption_reports"], reader_id=principal.actor_id, purpose="service",
             provider=self.executions, policy=self.policy,
             authorized_at=self._analysis_authorized_at(state, self._authorization(state), purpose="service"),
         )
+        if optional and outcome.current is None and digest is None and version is None:
+            return None
         if outcome.current is None or ((digest is not None or version is not None) and not any(
             row.evidence.evidence_sha256 == digest and row.evidence.version == version
             for row in outcome.revisions
@@ -1235,9 +1259,12 @@ class MemberPortfolioService:
         )
         if matched is None:
             raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
-        if evidence_ref is not None or evidence_version is not None:
-            self._verified_statement(principal, state, ExecutionTarget(binding, matched), evidence_ref, evidence_version)
+        head = self._verified_statement(principal, state, ExecutionTarget(binding, matched),
+                                        evidence_ref, evidence_version, optional=True)
         record = {
+            "_source": str(binding.source_snapshot_id),
+            "_baseline": head.version if head else None,
+            "_digest": head.evidence_sha256 if head else None,
             "id": str(uuid4()),
             "contract_id": str(service.contract_id),
             "decision_id": decision_id,
@@ -1272,18 +1299,28 @@ class MemberPortfolioService:
         binding = self._binding(principal.tenant_id, service, state)
         if binding is None or not authorization or REPORTING not in authorization["scopes"]:
             raise PlatformError(409, "MEMBER_REPORTING_NOT_AUTHORIZED")
+        if original.get("_source"):
+            source = next((entry for entry in state["source_history"]
+                           if entry["source_snapshot_id"] == original["_source"]
+                           and entry["authorization_id"] == str(binding.authorization_id)
+                           and entry["profile_version"] == binding.profile_version), None)
+            if source is None:
+                raise PlatformError(409, "MEMBER_REPORTING_NOT_AUTHORIZED")
+            binding = self._active_binding(principal.tenant_id, service, {**state, "portfolio": source})
         matches = [row for row in self._decisions(binding)
                    if str(row.id) == original["decision_id"] and self._published_for(row, service.customer_id)]
         if len(matches) != 1:
             raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
+        baseline = original.get("_baseline", original.get("evidence_version"))
         head = self._verified_statement(principal, state, ExecutionTarget(binding, matches[0]),
-                                        original.get("evidence_ref"), original.get("evidence_version"))
+                                        original.get("_digest", original.get("evidence_ref")), baseline,
+                                        optional=resolution == "resolved_no_change" and baseline is None)
         if resolution == "resolved_corrected":
             if type(corrected_ver) is not int or corrected_ver < 2:
                 raise PlatformError(422, "MEMBER_REQUEST_INVALID")
-            if corrected_ver != head.version or corrected_ver <= (original.get("evidence_version") or 0):
+            if baseline is None or corrected_ver != head.version or corrected_ver <= baseline:
                 raise PlatformError(409, "MEMBER_CORRECTED_VERSION_MISSING")
-        elif corrected_ver is not None or (original.get("evidence_version") or head.version) != head.version:
+        elif corrected_ver is not None or baseline != (head.version if head else None):
             raise PlatformError(409, "MEMBER_STATEMENT_VERSION_CHANGED")
         updated = {
             **original,
@@ -1296,11 +1333,34 @@ class MemberPortfolioService:
         state["discrepancies"].append(updated)
         return self._outcome(state, command, "adoption", report_id=updated["id"])
 
+    def _resolve_review(self, current: dict | None, command: Command, principal: Principal) -> HandlerResult:
+        if not self._contract_reader(principal):
+            raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
+        review_id = command.payload["review_id"]
+        if not self.review_lookup or not any(
+            row.contract_id == command.aggregate_id and row.review_id == review_id
+            for row in self.review_lookup(principal.tenant_id)
+        ):
+            raise PlatformError(404, "MEMBER_REVIEW_NOT_FOUND")
+        state = _normalize_state(current)
+        if any(row["review_id"] == review_id for row in state["review_resolutions"]):
+            raise PlatformError(409, "MEMBER_REVIEW_CLOSED")
+        state["review_resolutions"].append({
+            "review_id": review_id, "resolved_by": str(principal.actor_id),
+            "resolution_note": _require_non_blank(command.payload.get("resolution_note"), "resolution_note"),
+            "resolved_at": wire_time(datetime.now(timezone.utc)),
+        })
+        return self._outcome(state, command, "portfolio")
+
     def _request_privacy_deletion(self, current: dict | None, command: Command, principal: Principal) -> HandlerResult:
         """G10: explicit member data-deletion request, distinct from decline and withdrawal."""
         if not self._member(principal):
             raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
-        service = self._require_contract(principal, command.aggregate_id)
+        if command.aggregate_id not in self._owned_contract_ids(principal):
+            raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
+        customer_id = self.eligibility.customer_for(principal.tenant_id, principal.actor_id)
+        if customer_id is None:
+            raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         state = _normalize_state(current)
         kind = command.payload["kind"]
         if kind != "delete":
@@ -1308,8 +1368,8 @@ class MemberPortfolioService:
         reason = _require_non_blank(command.payload.get("reason"), "reason")
         record = {
             "id": str(uuid4()),
-            "contract_id": str(service.contract_id),
-            "customer_id": str(service.customer_id),
+            "contract_id": str(command.aggregate_id),
+            "customer_id": str(customer_id),
             "member_id": str(principal.actor_id),
             "workspace_version": command.expected_version + 1,
             "authorization_version": len(state["authorizations"]),

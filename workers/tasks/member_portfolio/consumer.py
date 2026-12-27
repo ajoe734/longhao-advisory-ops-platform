@@ -35,7 +35,7 @@ class RemainingServiceReview:
 
     def handoff_id(self) -> UUID:
         # Preserve previous stop-use IDs. Each deletion has its own request ID.
-        suffix = f":{self.review_id}" if self.privacy_kind == "delete" else ""
+        suffix = f":{self.review_id}" if self.privacy_kind == "delete" or self.reason in {"service_suspended", "service_terminated"} else ""
         return uuid5(NAMESPACE_URL, f"longhao:privacy-handoff:{self.tenant_id}:{self.contract_id}:"
                      f"{self.privacy_kind}:{self.authorization_version}:{self.reason}{suffix}")
 
@@ -101,6 +101,7 @@ class MemberPortfolioEventConsumer:
         on_privacy_handoff: Callable[[RemainingServiceReview], str | None] | None = None,
     ) -> None:
         self.service = service
+        service.review_lookup = self.remaining_reviews
         self._resolve_publication = resolve_publication
         self._on_privacy_handoff = on_privacy_handoff
         # Consumer instances sharing an in-memory repository must also share
@@ -196,6 +197,13 @@ class MemberPortfolioEventConsumer:
             # Process FIRST; record inbox ONLY after successful completion so failures retry cleanly.
             if event_type == _M08_PUBLICATION_CREATED:
                 code = self._handle_publication(envelope)
+            elif event_type == "publication.withdrawn" and producer == "M08":
+                publication = (envelope.get("payload") or {}).get("publication_id")
+                withdraw = getattr(self.service.inputs, "withdraw_publication", None)
+                if not publication or publication != envelope.get("aggregate_id") or not callable(withdraw):
+                    return ConsumeOutcome("ignored", "publication_invalid_withdrawal")
+                withdraw(tenant, UUID(publication))
+                code = "publication_withdrawn"
             elif event_type == _M02_CHANGED:
                 code = self._handle_workspace_change(envelope)
             elif event_type == _M02_ENTITLEMENT_CHANGED:
@@ -233,7 +241,11 @@ class MemberPortfolioEventConsumer:
         register = getattr(self.service.inputs, "register_decision", None)
         if not callable(register):
             return "publication_input_read_only"
-        register(ref)
+        project = getattr(self.service.inputs, "project_decision", None)
+        if callable(project):
+            project(ref, self._resolve_publication)
+        else:
+            register(ref)
         return "member_decision_projected"
 
     def _handle_workspace_change(self, envelope: dict[str, Any]) -> str:

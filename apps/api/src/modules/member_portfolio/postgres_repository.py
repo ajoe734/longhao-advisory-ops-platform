@@ -40,6 +40,7 @@ HISTORY_KEYS = (
     "data_requests",
     "discrepancies",
     "privacy_requests",
+    "review_resolutions",
 )
 
 
@@ -161,6 +162,10 @@ class PostgresRepository:
             SELECT payload, workspace_version FROM contract.member_portfolio_discrepancy
             WHERE tenant_id=%s AND contract_id=%s ORDER BY workspace_version
         """, key).fetchall()
+        resolutions = db.execute("""
+            SELECT payload, workspace_version FROM contract.member_portfolio_review_resolution
+            WHERE tenant_id=%s AND contract_id=%s ORDER BY workspace_version
+        """, key).fetchall()
         privacy_requests = db.execute("""
             SELECT payload, workspace_version FROM contract.member_portfolio_privacy_request
             WHERE tenant_id=%s AND contract_id=%s ORDER BY workspace_version
@@ -196,12 +201,13 @@ class PostgresRepository:
                  "authorization_version": sum(g["workspace_version"] < row["workspace_version"] for g in grants)}
                 for row in privacy_requests
             ],
+            "review_resolutions": [row["payload"] for row in resolutions],
             "source_conflict": head["source_conflict"],
         }
         # Every version appended exactly one history row. A gap, a hidden row or a head
         # that is not the latest source must never be served as the current authority.
         versions = sorted(row["workspace_version"] for row in (
-            *grants, *sources, *reports, *ref_requests, *data_requests, *discrepancies, *privacy_requests,
+            *grants, *sources, *reports, *ref_requests, *data_requests, *discrepancies, *privacy_requests, *resolutions,
         ))
         current = state["source_history"][-1] if sources else None
         if (versions != list(range(1, head["version"] + 1)) or state["portfolio"] != current
@@ -287,6 +293,9 @@ class PostgresRepository:
         for row in after["discrepancies"][len(before["discrepancies"]):]:
             _insert(db, "contract.member_portfolio_discrepancy", **key,
                     discrepancy_id=row["id"], payload=Jsonb(row), reported_at=row["reported_at"])
+        for row in after["review_resolutions"][len(before["review_resolutions"]):]:
+            _insert(db, "contract.member_portfolio_review_resolution", **key,
+                    review_id=row["review_id"], payload=Jsonb(row))
         for row in after["privacy_requests"][len(before["privacy_requests"]):]:
             _insert(db, "contract.member_portfolio_privacy_request", **key,
                     request_id=row["id"], kind=row["kind"], payload=Jsonb(row), requested_at=row["requested_at"])
