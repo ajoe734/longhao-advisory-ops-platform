@@ -6,14 +6,13 @@ from uuid import uuid4
 
 import pytest
 
-from longhao_platform.bus import CommandBus
+from copy import copy
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import PlatformError, utc_now
 from modules.member_portfolio.ports import (
     ExecutionAccess, ExecutionRevision, ExecutionTarget, MemberFill, PeriodFacts,
 )
-from modules.member_portfolio.service import AGGREGATE, ANALYSIS, MemberPortfolioService
-from modules.member_portfolio.synthetic import SyntheticMemberEligibility
+from modules.member_portfolio.service import AGGREGATE, ANALYSIS
 from qa import test_ux_v4_member_portfolio as qa
 from qa.test_ux_v4_member_portfolio import scenario, validator  # noqa: F401
 
@@ -62,13 +61,9 @@ def case(scenario):
     }, etag=bound.etag)
     reader = PERSONAS_BY_KEY[qa.ADVISOR].principal()
     provider = Statements(ExecutionTarget(binding, decision), reader)
-    # Share the actual HTTP aggregate and M01/M02 repositories. Register the
-    # extra service on its own command bus so no live handler is replaced.
-    service = MemberPortfolioService(
-        SimpleNamespace(store=runtime.store, commands=CommandBus(runtime.store)),
-        SyntheticMemberEligibility(s.world), s.service("M02", "member_portfolio_inputs"),
-        executions=provider,
-    )
+    # Preserve the host's policy, ports and capabilities without replacing handlers.
+    service = copy(s.service("M02", "member_portfolio_service"))
+    service.executions = provider
 
     def read(actor=reader, contract_id=binding.contract_id, decision_id=decision.id, purpose="service"):
         return service.execution_outcome(actor, contract_id, decision_id, purpose=purpose)

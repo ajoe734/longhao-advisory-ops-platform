@@ -1097,6 +1097,7 @@ def test_round4_publication(portfolio, operation):
                                  effective_at=wire_time(utc_now()), notify_recipients=True), version=1)
             assert result.status_code == 201, result.text
         p.world.tick()
+        assert not p.world.failures
         follow = p.post(ADVISOR, "/service-cases", dict(customer_id=p.entry["customer_id"],
                         contract_id=p.entry["contract_id"], publication_id=pub["id"], intake_channel="phone",
                         category="research_question", subject="費用", description="核對", priority="normal"))
@@ -1152,3 +1153,16 @@ def test_round4_legacy_advisor_contract(portfolio, validator):
     assert "request_member_data_update" not in view["allowed_actions"]
     assert p.post(ADVISOR, p.route + "/data-requests", {"reason": "確認來源"},
                   version=view["version"]).status_code == 403
+
+
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="assembly")
+def test_member_event_routes_have_one_receiver():
+    from pathlib import Path
+    from longhao_platform.synthetic_projections import EARLY_PROJECTIONS, project_publication_to_member_portfolio
+
+    registry = json.loads((Path(__file__).parents[3] / "events/registry.json").read_text())
+    for event in ("publication.created", "publication.withdrawn"):
+        entry, = [row for row in registry if row["event_type"] == event]
+        assert entry["producer"] == "M08"
+        assert "M02" not in entry["consumers"]
+        assert EARLY_PROJECTIONS[event].count(project_publication_to_member_portfolio) == 1

@@ -1,5 +1,5 @@
 diff --git a/api/build_contracts.py b/api/build_contracts.py
-index 0bf5f41b..c2bf02eb 100644
+index 0bf5f41b..33a62194 100644
 --- a/api/build_contracts.py
 +++ b/api/build_contracts.py
 @@ -49,7 +49,7 @@ op('M02','get','/customers/{customer_id}/entitlements','list_customer_entitlemen
@@ -143,15 +143,6 @@ index 0bf5f41b..c2bf02eb 100644
  filing_responses=paths['/aml/cases/{aml_case_id}/filing']['post']['responses']
  filing_responses['202']={**filing_responses['200'],'description':'提交意圖已保存，尚無原回執。以原鍵查原，不得另送'}
  for row in OPS:
-@@ -2168,7 +2207,7 @@ evt('report.version_frozen','M07','M07','report_version',{'report_version_id':U,
- evt('report.signature_verified','M07','M08','report_version',{'report_version_id':U,'signature_id':U,'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'signed_file_sha256':SHA,'verified_at':T,'valid_until':T},'research_confidential','同交易持久化 verified signature 與 outbox；M08驗證簽章狀態後自動發布，無第二人工發布。')
- evt('report.signature_revoked','M07','M08,M09','signature',{'signature_id':U,'report_version_id':U,'revocation_id':U,'effective_at':T},'research_confidential')
- evt('publication.created','M08','M09','publication',{'publication_id':U,'report_version_id':U,'signature_id':U,'audience_snapshot_id':U,'bundle_manifest_sha256':SHA,'valid_until':T},'research_confidential')
--evt('publication.withdrawn','M08','M09,M13','publication',{'publication_id':U,'withdrawal_record_id':U,'effective_at':T,'notify_recipients':B},'research_confidential')
-+evt('publication.withdrawn','M08','M09,M13,M02','publication',{'publication_id':U,'withdrawal_record_id':U,'effective_at':T,'notify_recipients':B},'research_confidential')
- evt('publication.corrected','M08','M09,M13','publication',{'publication_id':U,'replacement_publication_id':U,'replacement_report_version_id':U},'research_confidential')
- evt('delivery.status_changed','M09','M08,M13','delivery',{'delivery_id':U,'publication_id':U,'customer_id':U,'channel':enum('legendflow','line','sms','email'),'state':enum('queued','accepted','sent','delivered','failed','expired','suppressed','unknown'),'receipt_id':nullable(U),'read_at':nullable(T)},'customer_confidential')
- evt('crm.opportunity_changed','M10','M10','opportunity',{'opportunity_id':U,'customer_id':U,'state':enum('open','qualified','proposal','awaiting_customer','converted','lost','suppressed'),'owner_id':U},'customer_confidential')
 diff --git a/api/openapi.yaml b/api/openapi.yaml
 index a1f41bcc..887e8ae9 100644
 --- a/api/openapi.yaml
@@ -15148,20 +15139,6 @@ index a4baa232..4e896b5f 100644
 +- `member_portfolio_supervisor`：可申請與查原外部參照（受公司 `service_activation` 核定門檻限制）、綁定來源、核定解除來源矛盾、提出／結案資料更新請求、提出／核定實績差異。
 +- `member_portfolio_advisor`：僅於有效指派且授權涵蓋範圍內可讀取受限／運作中工作區、提出／結案資料更新、提出實績差異，以及針對本人負責客戶建立／續接 `research_question` 服務後續案件（不可建立其他類別或未指派客戶案件）。
 +- `internal_business_analysis`：僅非會員之核定分析角色於會員明示同意且 provider 同步授權下可查閱，不帶入本人自述且不得回溯套用商業同意前資料。
-diff --git a/events/registry.json b/events/registry.json
-index 34b147f8..20d602e7 100644
---- a/events/registry.json
-+++ b/events/registry.json
-@@ -608,7 +608,8 @@
-     "producer": "M08",
-     "consumers": [
-       "M09",
--      "M13"
-+      "M13",
-+      "M02"
-     ],
-     "aggregate_type": "publication",
-     "classification": "research_confidential",
 diff --git a/mocks/fixtures.json b/mocks/fixtures.json
 index f26596e3..4f40ea24 100644
 --- a/mocks/fixtures.json
