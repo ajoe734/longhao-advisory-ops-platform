@@ -1036,3 +1036,70 @@ git diff --check origin/dev...HEAD
 | 隔離樹 `c51fd4e98fd0cbe1b86e9752f1c0854130caa6cf`，由 `522bcad6` 與 `final-services.patch` 組成 | `catalog_pytest "$sales" qa/test_ux_v4_matching.py -k 'selection_replay or decline_survives or prevents_new_subscription' -vv`，5 過、16 未選，退出 0。重送按原收據版本查 M05，保留非 M05 收據規則。協作端的 `catalog/current-catalog.txt` 及 `catalog/current-matching.txt` 分別記載此樹 13 過及 7 過，不重複計入本輪分支成績 |
 
 `python3 -IB "$PACKET/verify.py" final-services final-split for-matching for-subscriptions` 核對四種組合皆退出 0。後續協調使用 `final-services.patch`，或分拆為 `final-matching.patch` 和 `subscriptions.patch`。兩個平行版本另有 `for-matching-911cf34c.patch`、`for-subscriptions-f26c8a12.patch`。補件以外的分支未因此取得實作、獨審或驗收結果。
+
+<a id="freshness641"></a>
+
+### ① 排程恢復當下的資料有效期限與③停售整合核對（2026-12-27）
+
+接續 Antigravity 對 [#641 的退修](#post641) 與[選配重送](#replay641)。本輪起點 `fe039d5e0514ddc54aba24f4bd8e324c74316fb0`，共同基準 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`。重現版 `449f3c5085b1d93bdc2a86a5f9fc2f3119372010` 僅加測試。修正版 `60d78e6a30baa082977fc0c6a76d02304cb97966` 已普通推送至 `codex/ux5-catalog`。以上均為工作提交。
+
+| 觸發與驗收項 | 對應原始碼與核對結果 | 證據及限制 |
+| --- | --- | --- |
+| ① UC-02-C-4/5，送出時資料有效，原核准生效時刻 T 卻已到期 | `apps/api/src/modules/catalog/resume_readiness.py::evaluate_resume_command` 在原子交易內取命令時間與原核准時間較晚者，`service.py::PortfolioCatalogService.resume` 用同一時間寫入 `portfolio.catalog_resumed.effective_at`。沿用既有到期即失效規則，不指定有效天數 | 下方 SF 於 `449f3c50` 5 過 2 敗，退出 1。期限為 T 前一微秒或正好 T 都誤回 200。`60d78e6a` 7 過，退出 0。兩案均回 409 `catalog_resume_conditions_unmet`，詳情為 `data_freshness:source_freshness_not_valid_at_resume`。版本、稽核、outbox、冪等紀錄均未改變。改為 T 後一微秒可用同版本同鍵送出，確認同步後到 T 才對客可見 |
+| ① S02.1、S02.2 主管恢復流程 | `apps/admin/src/features/catalog/CatalogResumePanel.tsx::prepare` 比對台北時間與 `record.effective_at`。伺服器拒絕時亦有對應繁中原因。兩種既有服務處理均驗證 | 下方 UI 在 `449f3c50` 兩案都誤入確認頁，退出 1。`60d78e6a` 兩案過，退出 0。五分鐘後到期、十分鐘後生效時留在表單、指出期限欄位且零 POST。修正後送出並驗證原限制、責任人與早到或晚到回執 |
+| ② UC-02-B-3/4 批次及恢復對照 | `qa/test_ux_v5_catalog.py` 的 `composed_reassessment_boundary`、`composed_material_change` 與直接恢復組裝案例 | `60d78e6a` 選測 15 過、20 未選，退出 0。涵蓋同批修字、晚回執、下一批 hold、空受眾、改派他人及同一人重新指派 |
+| ③ 停新售後的重送與審後資格 | `fe039d5e` 的 `test_ux5_catalog_sales.py` 6 過 7 敗，退出 1。M03 仍對會員與業務顯示停售選配、保留交接，清單移除、不可讀或換說明版後舊鍵仍回 200。M02 未簽草稿建單重送 201、修訂重送 200，審後資格仍為真 | 本輪未改兩個服務。依 §0.7 待 Supervisor 核對 UX5-MATCH #613 與 UX5-SUBSCRIPTION 後，將 `apps/api/src/modules/matching/service.py` 與 `apps/api/src/modules/subscriptions/service.py` 加入本卡 `write_scopes`。下方隔離檢查單列 |
+| `operational_acceptance_sha` | 仍待新候選獨審、CI、合併及該合併版重跑 | 不沿用 #641 的合併版 |
+| `ux_v5_acceptance_report` | 待同一合併版 Windows 1440×900 繁中 S02.1、S02.2、權限、未知結果查原件與恢復原圖及 TAP | 本機使用合成身分、行程內 TestClient、記憶體資料庫及 JSDOM。未啟動產品伺服器、容器或瀏覽器，未驗 PG、真實供應商及正式 TTL 政策 |
+
+#### 分支重現與回歸
+
+沿用 [#641 重現與回歸](#post641) 的環境變數和 `catalog_pytest`。SF 為 `tests/modules/catalog/test_ux5_catalog_subflow_behavior.py`，UI 為 `apps/admin/tests/catalog-subflows.test.mjs`。原「兩天後生效」正例改為生效後一小時到期，使測試證據涵蓋核准時間，生效時間與不提前公開的斷言不變。
+
+```bash
+# fe039d5e
+catalog_pytest "$sales"
+# 449f3c50 與 60d78e6a
+catalog_pytest "$sf" -k 'scheduled_direct_resume or resuming_before_the_approved_start'
+node --test --test-name-pattern='scheduled direct resume' "$ui"
+# 60d78e6a
+catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
+  --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py --ignore="$sales" -k 'not postgres'
+catalog_pytest qa/test_ux_v5_catalog.py -k 'composed_reassessment_boundary or composed_material_change or composed_resume or uc02_c_resume'
+node --test --test-concurrency=2 "$ui" tests/modules/catalog/ux5-*.test.mjs
+npm run build --prefix apps/admin
+python3 -m longhao_platform.main --check
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+git diff --check origin/dev...HEAD
+```
+
+目錄模組 364 過，3 個 PG 案例未選，另排除上列兩個 PG 檔與停售專檔。App/JSDOM 138 過，0 略過。聚焦案例已包含在各自回歸數字內。建置成功，Vite 提示有壓縮後超過 500 kB 的區塊。合成環境載入 14 個模組，契約涵蓋 319 操作、623 schema、75 事件、581 正例及 594 反例。契約產生器語意一致，以上回歸及差異檢查皆退出 0。Python 測試提示 OpenTelemetry 和 Starlette TestClient 的棄用警告。本輪沿用 `PortfolioResumeRequest` 的日期欄位、既有 409 回應、事件及資料表，無 migration 或回填。
+
+#### 與 dev 的隔離核對
+
+`git merge-tree --write-tree` 以 `60d78e6a` 及 `9c7fd41f6c243b59aca86644fd5c0671ff007de7` 產生無衝突樹 `e72379d51992d6dbaf0c0106ec69ffc71e7ef105`。協作補件 `final-services.patch` 的 SHA-256 為 `7f4567f0ebbe0ea734a26f7ec0cbef8b46af3f2d5d951417855f6f773bab64bb`。校驗清單後只在臨時索引套用，差異限上表兩個服務檔，匯出樹 `70a41d60c98a8be561348f209d35a1f5cd07e939`。在該樹選測停售 13 項、非 M05 拒絕收據 1 項、排程直接恢復 6 項，共 20 過、62 未選、2 則警告，退出 0。此結果只適用於隔離副本，未計入分支成績。
+
+在持有協作補件的主機上，`PACKET` 指向專案根目錄下 `.artifacts/ux5-merge-1227-16/catalog` 的絕對路徑，`PYTHON` 為專案 Python 絕對路徑。以全新暫存目錄 `tmp` 執行下列命令。
+
+```bash
+set -eu
+(cd "$PACKET" && sha256sum -c --quiet SHA256SUMS)
+base=$(git merge-tree --write-tree 60d78e6a 9c7fd41f)
+(
+  mkdir "$tmp/objects" "$tmp/tree"
+  export GIT_INDEX_FILE="$tmp/index"
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES="$(git rev-parse --path-format=absolute --git-path objects)"
+  export GIT_OBJECT_DIRECTORY="$tmp/objects"
+  git read-tree "$base"
+  git apply --cached --check "$PACKET/final-services.patch"
+  git apply --cached "$PACKET/final-services.patch"
+  git write-tree
+  git diff --name-only --cached "$base"
+  git checkout-index --all --prefix="$tmp/tree/"
+)
+(cd "$tmp/tree" && PYTHON="$PYTHON" bash "$PACKET/test.sh" "$sales" qa/test_ux_v4_matching.py "$sf" \
+  -k 'sales or decline_survives or scheduled_direct_resume')
+```
+
+協作補件屬本機暫存證據。若以平行分支 `911cf34c`、`f26c8a12` 為底，應分別核對 `for-matching-911cf34c.patch` 與 `for-subscriptions-f26c8a12.patch`，避免覆蓋其餘變動。未使用舊的 `current-services.patch`，未合併、未送審。
