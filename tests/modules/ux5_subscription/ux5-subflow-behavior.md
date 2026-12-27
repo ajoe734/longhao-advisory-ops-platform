@@ -1694,3 +1694,10 @@ subscription_tests tests/modules/finance_control/test_m14_contract_worker_http.p
 ```
 
 在 ecbf7ca8 的隔離副本，CRM 先發現 38 案 fixture 缺 payment_condition_ref，補後剩 1 案申訴優先順序錯誤。修正交接補丁至 `81dab1560ca5ed8ee83f4188000ff9963d7afd2f` 後，四個 CRM 檔 62 過，consumer 4 過，F-E04、H2、J1 共 4 過。財務通知 23 過。上述通過均退出 0。原卡仍須整合並重跑。
+
+#### 交審前仍待接回
+
+- `d3c0dbdf1d26fc3366fe5e6bf3f9425e124a0e6e` 啟動申辦全組，91 passed，1 warning，758.88 秒，退出 0，無 skip、xfail 或 XPASS。涵蓋 UC-04-A 至 D、原款追蹤、改版重簽、開通未知與查回、立即及未來終止。執行期間另有儲存接線與續訂來源修正，這 91 項不能算最終候選的同版驗收。
+- `bbb108102a90fadd940fbdf7e79d95ddc3be4f8c` 另匯出隔離副本，按上節套用四份已提交補丁，再驗 F-E04、H2、J1 共 4 過、122 未選，CRM 事件消費 4 過、17 未選。這些改動未進入責任卡前，原分支兩項跨卡失敗仍列缺件。完整模組 CI 未跑。
+- VM 限制下未啟動產品、預覽、Chrome 或 PG 服務。Windows、PG16、同版 hosted Chrome 1440×900 與 1280×800、正式外部供應商均未驗。服務容量來源、期限、查詢間隔、對客文案仍為 TBD。
+- 等 Supervisor 排定共享產物的接合順序及其他卡接回後，普通合併並重驗，再以 codex2/ux5-subscription 的遠端與 PR 完整同版 SHA 交 Antigravity2 一輪列全缺口。尚未指定 review candidate。operational_acceptance_sha 和 ux_v5_acceptance_report 均待實際合併版重跑及獨審，未登錄。
