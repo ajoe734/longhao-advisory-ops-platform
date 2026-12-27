@@ -6,6 +6,78 @@
 
 測試代號：**S** 是 [test_ux5_subflow_behavior.py](../ux5_ledger/test_ux5_subflow_behavior.py)，**Q** 是 [test_ux_v5_ledger.py](../../../qa/test_ux_v5_ledger.py)，**D** 是 [expenditure.test.mjs](../../../apps/admin/tests/expenditure.test.mjs)，**P** 是 [test_ux5_spending_postgres.py](test_ux5_spending_postgres.py)。Q 的 UC-15-C、E、F 案例也在 P 以 PostgreSQL 重跑。
 
+## #665 同步 #619 後的複驗（2026-12-27）
+
+本節更新下方歷史紀錄。逐步分類見「子流程」、「畫面專屬狀態」及「欄位、操作與啟用條件」。本輪沒有修改正式認列、退款、資料表或核決政策。
+
+- 原頭 `e28a71a21b7c2ac234467c693f70cbad5f051019` 與 dev `9cc5ed18339f9aa83b88870c3c6de70a6c8fb5a6` 合併為 `519d380ba6447829047760065457663df4ec0f32`。只有 api/openapi.yaml 與 api/schema-index.json 衝突。執行 `python3 api/build_contracts.py`，與隔離樹 `6b01a332fd1c9cda3e1fb37e229418165b635aad` 重建結果 SHA-256 相同（依序為 `8f785cd05879afca87b757d4b214b5fdb121d9619d4e4bf9d0c33b3e7c77f3e4`、`dfc50c056dee088eb2a56fb558f0a88619afb40ae6d0a06cdc10037df1915c34`）。兩側 schema 名稱及 operation_id、method、path 均無遺失。
+- 歸屬 C-E03 在合併版由 desk.month_close 呼叫 synthetic_seed.close_month，12 月 27 日到月底僅認列 469。退已賺取的 500 在 POST /finance/refunds/preview 得 409 refund_allocation_exceeds_source（before.log，1 敗）。`f7365415ab2cc4b0a69f364302f618cd970908e9` 套用 ownership-after-619.patch，只在該次月結套用 qa.test_ux_v4_finance.earned_refund_window。28 天合成期間保留實際覆核、500 回呼、終止、403、422、追調與原歸屬歷史斷言。
+- 搜尋 earned=、month_close、close_month、earned_reversal 及 recognized_untaxed_total（search、amounts）。UX4 manual_scenarios 和 UX5 run 的 500 已用同一 helper。bonus 和診斷有指定期間。refund 與 subscription 依實際履約 40 天計 3757。範圍外 qa/test_ux_v5_foundation.py 的 90 低於一日認列，qa/test_ux_v4_uat.py 走未賺取退款，tests/modules/analytics/test_ux5_analytics_subflow_behavior.py 用完整合成服務期。未發現另一個固定沖回超過月底認列的案例。
+- `908b7abb1b9e5f0036371c9291839bb0133dad75` 只補 apps/admin/tests/expenditure.test.mjs 的繁中 1440×900 DOM 環境及 S15.1 原件查回。下表對應此版，Python 集合從 f7365415 啟動，後續兩版只變更 DOM 測試和此文件。候選完整版本見 PR 頭與交接紀錄。
+
+| 驗收項 | 同步後覆蓋與限制 |
+| --- | --- |
+| UC-15-A、S15.1 | S 與 D 核對待處理差額、責任人、三方原件、待結算、無差異與載入失敗。新增 D lost resolution reply 在伺服器完成退回後丟棄回覆，結果未知時鎖送出，查原筆沿用原鍵和內容，版本只增一次。competing decision 拒絕舊版並保留草稿。 |
+| UC-15-B、S15.2 | S、D 與離線 revenue 核對可覆核分錄、原發票、未核定政策拒絕、終止及預收，另以 C-E03 核對退款追調。無外部稅務憑證接收證據。 |
+| UC-15-C、S15.3 | Q、P、D 及應付工作台核對待補憑證、退回、重複憑證、超預算與帳戶變更、禁止自核、出款未知查原指令、已付款及銀行明細。 |
+| UC-15-E、S15.3 | Q、P 與 D 核對成本只歸集一次、缺用量補件、預算分層、資產處分及保證金退回須核准和證明。 |
+| UC-15-F、S15.2 | S、Q 與 QA4 核對勾稽不平阻擋、未決揭露、關帳版本、關帳後更正與外部入帳未知，拒收後才准重送。未知和更正狀態仍缺同版實機畫面。 |
+
+### 分組結果
+
+各組退出 0。Python 合計 708 過，0 敗，0 略過，33 預期失敗。原 DOM 40 過，新增一例後重跑 41 過，只計後者。契約驗證退出 0，358 操作、702 schema、82 事件，正例 653、反例 664。
+
+| 組別 | 過 | 敗 | 略過 | 預期失敗 |
+| --- | ---: | ---: | ---: | ---: |
+| ownership_pool 歸屬整檔 | 22 | 0 | 0 | 0 |
+| finance_control | 80 | 0 | 0 | 0 |
+| finance | 94 | 0 | 0 | 0 |
+| payables | 123 | 0 | 0 | 0 |
+| ux5_ledger | 43 | 0 | 0 | 0 |
+| bonus | 9 | 0 | 0 | 12 |
+| test_ux5_bonus_refund_chain | 2 | 0 | 0 | 0 |
+| refund | 19 | 0 | 0 | 21 |
+| ux5_subscription | 76 | 0 | 0 | 0 |
+| qa/test_ux_v5_ledger.py | 23 | 0 | 0 | 0 |
+| qa/test_ux_v4_finance.py | 11 | 0 | 0 | 0 |
+| reconciliation、revenue 離線收據 | 206 | 0 | 0 | 0 |
+| DOM（dom41.log） | 41 | 0 | 0 | 0 |
+
+### 重現方法
+
+輸出在主工作區 `.artifacts/ux5-ledger-c2-1227/sync619/` 的 run.sh、dates.sh、results 及各組同名 log。before.log 以合併版單跑下列 target，退出 1。修正後三日各跑 C-E03、QA4 超額拒絕與正式回呼、Foundation 來源核對，共 9 次通過，另計於整組之外。日期測試僅在獨立 Python 行程使用 time-machine 3.6.0，未改專案依賴。
+
+```bash
+export PYTHONPATH=apps/api/src:. LONGHAO_DECISION_SQLITE_PATH=:memory: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+file=tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py
+target=$file::test_c_e03_refund_and_termination_only_add_an_adjustment
+check_offline() {
+  python3 -B -c 'import sys,yaml,pytest; yaml.SafeLoader=yaml.CSafeLoader; sys.exit(pytest.main(sys.argv[1:]))' -p no:cacheprovider --tb=short --show-capture=no -q -rs "$@"
+}
+python3 scripts/validate_contracts.py
+for suite in finance_control finance payables ux5_ledger bonus refund ux5_subscription; do
+  check_offline "tests/modules/$suite"
+done
+for path in "$file" tests/diagnostics/test_ux5_bonus_refund_chain.py qa/test_ux_v5_ledger.py qa/test_ux_v4_finance.py; do
+  check_offline "$path"
+done
+check_offline tests/e2e/ux5_uat/test_{reconciliation,revenue}.py
+node --test apps/admin/tests/expenditure.test.mjs tests/modules/payables/ux5-payable-workbench.test.mjs
+clock_dir=$(mktemp -d)
+python3 -m pip install --target "$clock_dir" time-machine==3.6.0
+for day in 01 15 31; do
+  for cases in "$target" "qa/test_ux_v4_finance.py::test_uc16_earned_refund_reaches_original_commission_once qa/test_ux_v5_foundation.py::test_reconciliation_projection_keeps_each_source_id"; do
+    PYTHONPATH="$clock_dir:$PYTHONPATH" python3 -B -c 'import sys,yaml,pytest,time_machine; yaml.SafeLoader=yaml.CSafeLoader; time_machine.travel("2026-12-"+sys.argv[1]+"T08:00:00+00:00", tick=True).start(); sys.exit(pytest.main(["-q","--tb=short",*sys.argv[2:]]))' "$day" $cases
+  done
+done
+```
+
+### 尚未驗收
+
+- 資料庫測試使用一次性測試叢集，未部署正式遷移。供應商、銀行和會計端為合成替身。核決額、認列／分攤／獎金政策、付款日程、會計科目維持待核定。
+- VM 禁止啟動瀏覽器服務。DOM 只驗互動，離線收據只驗原件與防竄改。Windows Edge workflow 固定舊版 4a331bb4，未用作本版證據。S15.1 至 S15.3 的 1440×900 繁中瀏覽器版面、截圖及實機操作仍待驗。
+- operational_acceptance_sha 與 ux_v5_acceptance_report 均待 Antigravity 獨審、同版 CI、合併後重跑與發布報告。不得採用舊 CI 52089039852 或以 PR 頭代替合併版。
+
 ## 2026-12-27 三個消費端修正與同版複驗
 
 此節更新下方舊紀錄中「待協調」的狀態。原頭 `65b71904edab672a89d5c6bc0262619a9e32646b` 合併 dev
