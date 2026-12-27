@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { checkTarget, recordWrites } from "./audit.mjs";
+import { checkTarget, inspectTarget, recordWrites } from "./audit.mjs";
 
 test("the asserted text must be visible inside the named viewport", () => {
   const box = {x: 1, y: 850, width: 100, height: 50};
@@ -27,4 +27,37 @@ test("matching by request keeps failed writes separate from successful retries",
   page.emit("requestfailed", req);
   const common = {method:"POST", url: "/plans", body: '{"a":1}', match: '"2"', key: "same"};
   assert.deepEqual(writes, [{...common, failure: "aborted"}, {...common, status: 201}]);
+});
+
+test("rounded status badges must expose their text, including both ends", () => {
+  const box = {x: 277, y: 436, width: 107, height: 30};
+  const text = {x: 287, y: 444, width: 87, height: 14};
+  let blocked = null;
+  const el = {
+    innerText: "S20.1：母體不全", checkVisibility: () => true,
+    getBoundingClientRect: () => box, matches: selector => selector === ".audit-badge",
+    contains: node => node === el,
+  };
+  const doc = {
+    createRange: () => ({
+      selectNodeContents: node => assert.equal(node, el),
+      getClientRects: () => [text],
+    }),
+    elementFromPoint(x, y) {
+      const dx = Math.max(0, Math.abs(x - 330.5) - 38.5);
+      if (dx ** 2 + (y - 451) ** 2 > 225 || Math.abs(x - blocked) < 3) return null;
+      return el;
+    },
+  };
+  Object.assign(globalThis, {document: doc, innerWidth: 1280, innerHeight: 900});
+  try {
+    checkTarget(inspectTarget(el), el.innerText, 1280);
+    for (blocked of [291, 330, 370]) {
+      assert.throws(() => checkTarget(inspectTarget(el), el.innerText, 1280), /obscured/);
+    }
+  } finally {
+    delete globalThis.document;
+    delete globalThis.innerWidth;
+    delete globalThis.innerHeight;
+  }
 });

@@ -499,11 +499,20 @@ export function checkTarget(target, expected, width) {
     box.x + box.width <= width && box.y + box.height <= 900, "target outside viewport");
 }
 
-function inspectTarget(el) {
+export function inspectTarget(el) {
   const {x, y, width, height} = el.getBoundingClientRect();
+  // The rounded status badge has transparent corners. Probe every rendered
+  // line of text while keeping the full badge inside the screenshot.
+  let regions = [{x, y, width, height}];
+  if (el.matches(".audit-badge")) {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    regions = Array.from(range.getClientRects());
+  }
   const visible = el.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
-    [0.05, 0.5, 0.95].every(dx => [0.1, 0.5, 0.9].every(dy =>
-      el.contains(document.elementFromPoint(x + dx * width, y + dy * height))));
+    regions.length > 0 && regions.every(({x, y, width, height}) =>
+      width > 0 && height > 0 && [0.05, 0.5, 0.95].every(dx => [0.1, 0.5, 0.9].every(dy =>
+        el.contains(document.elementFromPoint(x + dx * width, y + dy * height)))));
   const actual = el.tagName === "SELECT" ? el.selectedOptions[0].text : el.innerText;
   return {actual, box: {x, y, width, height}, visible, viewport: [innerWidth, innerHeight]};
 }
