@@ -32,7 +32,7 @@
 | B 例外 2 處理方案未決 | S02.1／S02.2 | 需修改 | 不能核定；可先限制新推薦，既有服務另行評估 | UI `UC-02-B-E02`；SF `b_e02_...` 兩項 |
 | C-1 評估暫停影響 | S02.1 | 需修改 | 依當次職務與明確授權列出申辦、有效服務、待交付與已終止項目（G10、G13） | QA5 `service_impact_lists_only_the_selected_model`、`composed_scopes_and_people_revocation`、UI `UC-02-C-N01` |
 | C-2 分別指定新訂閱與既有服務 | S02.2 | 缺 | 兩者分欄；影響未查證時須明示緊急限制（G10） | SF `c_n01_g10_...`；UI `UC-02-C-N01`、`access` |
-| C-3 限制生效並保留歷史 | S02.1 | 需修改 | 顯示限制範圍與後續責任人，逐一核對停售後的選配、建單、送簽及續期 | UI `UC-02-C-N01`、[#641 退修①③](#post641) |
+| C-3 限制生效並保留歷史 | S02.1 | 需修改 | 顯示限制範圍與後續責任人。新建單、送簽、承接、續期已擋，選配及草稿重送仍待修復 | UI `UC-02-C-N01`、[#641 退修①③](#post641)、[停售跨模組實測](#sales641) |
 | C-4 確認新鮮度、風險與展示權利 | S02.2 | 需修改 | 風險確認有正式入口（G11） | SF `c_n01_g11_...`；UI `UC-02-C-E01`；QA5 `uc02_c_resume_...` |
 | C-5 只恢復仍有效的服務 | S02.1 | 需修改 | 保留恢復範圍與排除名單，不補發過時訊號，恢復決定另查回執（G12） | SF `c_e01_g12_...`、QA5 `composed_resume` |
 | C 例外 1 來源恢復但風險未釐清 | S02.2 | 需修改 | 原案需確認風險，另有送審稿也須在暫停後重新核對 | SF `c_e01_...`、QA5 `pre_pause_research`、UI `UC-02-C-E01`、`pre-pause research` |
@@ -924,6 +924,44 @@ git diff --check origin/dev...HEAD
 - `813b3a79` 啟動目錄模組回歸，362 過、3 項 PostgreSQL 案例未選，退出 0。排除兩個 PostgreSQL 檔。未包含 `cfe479cb` 才加入的五項停售案例。
 - `2792e774`、`8c5bf85eec303236e945c2adf2b588aec4a090a8` 各自啟動 App 及 JSDOM 回歸，兩次皆 138 過、0 跳過，退出 0。畫面腳本語法檢查通過。`2792e774` 與 `8c5bf85e` 的 TypeScript 與 Vite 建置均退出 0，Vite 提示壓縮後區塊超過 500 kB。
 - `d7c938ed5708551fe6cfa52c4d405016b305ae5c` 文件、契約、產物一致性、SQL 語法及差異空白檢查均退出 0。契約涵蓋 14 模組、319 操作、623 schema、75 事件，581 個正例及 594 個反例。SQL 共 14 檔、2819 個敘述，未驗 PostgreSQL 執行及 RLS。
-- ③ 本分支未套用跨模組修補。`cfe479cb388c387e2faf9f5a4ce813c68a7994f7` 的五例及後續提交沒有更改 M03、M02。受影響檔案為 `apps/api/src/modules/matching/{domain,rules,service}.py`、`apps/api/src/modules/subscriptions/service.py`。合成驗證副本的修補 SHA-256 為 `9a52a9a941b31a1be15639eb2366c7fd1eb2945eb0fab12d6c07fa6cfed42376`，只做補丁相容性與 tree 校驗。獨立副本的結果不計入本分支通過數。未鎖定新候選。
+- ③ 至 `cd92072b7d508d680437b036f9b6a13683a34488` 未套用跨模組修補。`cfe479cb388c387e2faf9f5a4ce813c68a7994f7` 的五例及該階段後續提交沒有更改 M03、M02。原提案涉及 `apps/api/src/modules/matching/{domain,rules,service}.py`、`apps/api/src/modules/subscriptions/service.py`。合成驗證副本的修補 SHA-256 為 `9a52a9a941b31a1be15639eb2366c7fd1eb2945eb0fab12d6c07fa6cfed42376`，只做補丁相容性與 tree 校驗。獨立副本的結果不計入本分支通過數。未鎖定新候選。
 - 僅使用行程內 HTTP、合成身分、記憶體儲存庫、合成來源及外部回執。未啟動伺服器、瀏覽器或容器。正式供應商與跨服務一致性、獨立持久排程、正式授權及資料新鮮度政策仍待驗證。
 - 沿用現有 OpenAPI、事件、RBAC 及 `database/proposals/ux-v5/catalog/catalog-persistence.sql` 的 `review_no`、`decided_at` 與 JSONB `details`。沒有 migration 或回填，沒有修改其他專案。
+
+<a id="sales641"></a>
+
+### ③ 停售後的選配與訂閱（接續 #641 合併後退修）
+
+基準仍為 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`。本次實作為 `1fbf9d0b82102effa5ca67c5e07d7e0d40323d7b`，`ab28d6230d217e856974507f0dd48c57507adf09` 再補兩個測試的多入口核對。以下結果限於合成環境。未送新候選。
+
+| 觸發與責任入口 | 舊結果 → 本次分支結果 | 仍需核對 |
+| --- | --- | --- |
+| 單一選配後停售、多選中一個停售、只變更說明版或只變更來源版 | `cd92072b` 單一建單 201。`3fa06c69` 多選三例皆 201，僅選無關模型的對照通過。`1fbf9d0b` 前四種建單均回 409 `match_handoff_unavailable`。只選無關模型仍 201。多選拒絕沒有建立部分申辦或記住失敗的鍵，四例中評估、稽核及 outbox 均未異動 | M03 自身仍回舊交接 |
+| 建單後停售，首次送簽、完成審查後承接、退補原件再簽 | 首次送簽由 202 變 409。`4aa2cd66` 確認公司承接原會回 200 並建契約。`1fbf9d0b` 承接及退補重簽都回 409 `subscription_terms_unavailable`，未新增契約、核決或重簽 session。業務代客建單 403，重送鍵內容不同 409 `idempotency_conflict` | `Subscriptions._eligible_after_review` 仍回真，和契約層的最後檢查不一致。測試保留此失敗斷言並在檢查實際命令後才比對 |
+| 已生效、已付款服務，停售後要求新一期 | 原為 201。`1fbf9d0b` 停售中及核准恢復但尚無回執時都回 409，回執確認後同鍵續期 201，僅新權益為 locked。原契約、已付權益、網站回執與評估沒有改寫。已生效申辦同鍵或新鍵均取回原筆 | 尚無正式外部回執與跨服務併發證據 |
+| M03 會員和業務查詢、選配重送及重新選擇 | `ab28d623` 仍可讀到停售模型及原交接，同鍵重送 200、舊 ETag 新鍵 412、目前 ETag 新鍵 200，改選另一模型 409 `matching_handoff_pending`。預期停售選配均回 409 `matching_selection_ineligible`，僅保留可售模型可選 | `apps/api/src/modules/matching/service.py` 的 `get`、`available_services`、`_command`、`member_command`、`subscription_input`。保留已確認訂閱、退訂意向、歷史與原鍵衝突判斷 |
+| M02 未簽草稿建單或修訂重送 | `ab28d623` 建單同鍵及相同交接新鍵皆 201，`1fbf9d0b` 修訂同鍵 200。兩者回傳原草稿。預期皆為 409 `match_handoff_unavailable` | `apps/api/src/modules/subscriptions/service.py` 的 `create` 和 `revise` 在 `_terms` 前返回，須於核對 fingerprint 後重查未簽草稿。不應阻擋已承接原件查詢 |
+
+**程式邊界**　`apps/api/src/modules/catalog/service.py::blocked_for_sale` 依租戶與模型，在同次讀取用 M05 時鐘及會員目錄的 `customer_record` 核對來源版和說明版。未由 M05 接管的模型沿用來源原判斷。`apps/api/src/longhao_platform/synthetic_projections.py::_CatalogSales` 透過現有 `MatchingPort`、`subscription_terms_guard` 和 `subscription_renewal_guard` 保留 M03、M02 的原檢查。原交接已因審查關閉時，改查申辦綁定的選配。只影響新交易，不以停售改動評估摘要或發出重評。
+
+`da34925e` 在模組探索時接線過早，訂閱服務尚未建立，六項窄測為一過五敗。`1fbf9d0b` 在 `apps/api/src/longhao_platform/http.py::create_app` 完成 `install_subscriptions` 後接線。未更動正式供應商、HTTP 契約、事件、RBAC 或資料表。原先的整份隔離補件已有重疊邏輯，後續應按本分支逐處接合。最小額外寫入範圍為表內兩個 `service.py`，待 Supervisor 依 §0.7 協調 UX5-MATCH 與 UX5-SUBSCRIPTION。
+
+沿用上方 `catalog_pytest`、`sales` 及環境變數。非零退出為實際失敗。
+
+```bash
+# cd92072b，原五項皆失敗，退出 1
+catalog_pytest "$sales"
+# 3fa06c69，1 過 3 敗，退出 1
+catalog_pytest "$sales" -k checkout_checks_every_selected_version
+# da34925e，1 過 5 敗，退出 1
+catalog_pytest "$sales" -k 'checkout_checks_every_selected_version or prevents_new_subscription or blocks_starting_signature'
+# 4aa2cd66，1 敗，退出 1
+catalog_pytest "$sales" -k reviewed_but_not_accepted
+# 1fbf9d0b，5 過 4 敗，退出 1
+catalog_pytest "$sales"
+# ab28d623，2 敗 7 未選，退出 1
+catalog_pytest -vv "$sales" -k 'prevents_new_subscription or blocks_starting_signature'
+# 1fbf9d0b，另跑原目錄模組 362 過 3 未選，退出 0
+catalog_pytest tests/modules/catalog/ --ignore=tests/modules/catalog/test_ux5_postgres_host.py \
+  --ignore=tests/modules/catalog/test_ux5_postgres_recovery.py --ignore="$sales" -k 'not postgres'
+```
