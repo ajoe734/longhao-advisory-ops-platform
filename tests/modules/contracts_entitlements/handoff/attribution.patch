@@ -371,7 +371,7 @@ index 909051dc..4713c630 100644
              # Contract operations and finance act on these whether or not sales may contact the customer.
              checks.extend(self._renewal_fact_checks(signal, renewal, now))
 +            if renewal and renewal.renewal_instruction == "declined" and limits in {"outreach_suppressed", "service_restricted"}:
-+                check("renewal_service_hold", True, limits)
++                checks.insert(-1, ("renewal_service_hold", limits))
          checks.append(("contact_basis", self._contact_basis_reason(state, tenant, signal)))
 -        checks.append(("contact_limits", self._contact_limit_reason(state, tenant, signal, now)))
 +        checks.append(("contact_limits", limits))
@@ -994,7 +994,7 @@ index 00000000..64d56e5a
 +    next_id = new_id()
 +    rows.contract_services[tenant, following.id] = following
 +    rows.entitlements[tenant, next_id] = SimpleNamespace(**{
-+        **vars(right), "contract_service_id": following.id, "status": "locked", "valid_from": end, "valid_until": following.ends_at})
++        **vars(right), "contract_service_id": following.id, "status": "locked", "payment_condition_ref": None, "valid_from": end, "valid_until": following.ends_at})
 +    original = deepcopy(rows)
 +    module = SimpleNamespace(repository=SimpleNamespace(read=lambda read: read(rows)))
 +    payments = SimpleNamespace(period_ref=lambda owner, key: receipt if (owner, key) == (tenant, following.id) else None)
