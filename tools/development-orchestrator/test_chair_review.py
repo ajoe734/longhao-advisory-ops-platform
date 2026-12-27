@@ -3791,7 +3791,8 @@ class CandidateCiResumeTests(unittest.TestCase):
         self.assertEqual(reads.call_count, 2)
         state = json.loads(self.path.read_text())
         task = state["tasks"][0]
-        self.assertEqual((task["status"], task["ci_status"], task["ci_sha"]), ("review", "success", before["candidate_sha"]))
+        # Recovery reopens review. Only a full check of this SHA may record `success`.
+        self.assertEqual((task["status"], task["ci_status"], task["ci_sha"]), ("review", "queued", before["candidate_sha"]))
         for key in ("owner", "reviewer", "candidate_sha", "candidate_generation", "candidate_branch",
                     "candidate_review_handoff", "pr_url"):
             self.assertEqual(task[key], before[key])

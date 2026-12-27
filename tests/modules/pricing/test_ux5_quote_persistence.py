@@ -624,3 +624,78 @@ def test_serialization_retry_rechecks_permission_and_is_bounded(pg, service, sou
     denied(404, service.execute, CREATE_PG, SALES)
     assert len(pg.chain.connections) == 4 and pg.chain.connections[-1].closed
     assert counts(pg) == (0, 0, 0, 0, 0, 0)
+
+
+def test_journal_is_atomic_with_core_audit_and_outbox(pg):
+    repo = PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain)
+    key, correlation = str(uuid4()), uuid4()
+
+    def save(tx):
+        return tx.journal.append("assessment", key, 0, {"choice": "trial"}, START, correlation)
+
+    def abort(tx):
+        save(tx)
+        raise RuntimeError("abort after outbox")
+
+    with pytest.raises(RuntimeError):
+        repo.write(SALES, QUOTE, abort)
+    assert repo.write(SALES, QUOTE, save) == (1, False)
+    assert repo.write(SALES, QUOTE, save) == (1, True)
+    with repo.read(SALES, QUOTE) as tx:
+        assert tx.journal.entries("assessment") == [{"choice": "trial"}]
+    for table in ("audit_event", "outbox"):
+        assert pg.db.execute(f"SELECT count(*) FROM core.{table} WHERE correlation_id=%s",
+                             (correlation,)).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("mode", ["replay", "conflict", "append"])
+def test_journal_race(pg, mode):
+    repo = PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain)
+    barrier, key = Barrier(2), str(uuid4())
+
+    def run(index):
+        first = True
+        def save(tx):
+            nonlocal first
+            if first:
+                first = False
+                tx.journal.entries("assessment")
+                barrier.wait(timeout=10)
+            return tx.journal.append("assessment", str(uuid4()) if mode == "append" else key,
+                                     None if mode == "append" else 0,
+                                     {"item": index if mode != "replay" else 0}, START, uuid4())
+        try:
+            return repo.write(SALES, QUOTE, save)
+        except PlatformError as exc:
+            return exc.status, exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(run, range(2)))
+    assert results == [(1, False), {"replay": (1, True), "append": (2, False),
+                                    "conflict": (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")}[mode]]
+
+
+def test_journal_zero_rows_retries_visible_winner(pg):
+    suppress_reservation(pg)
+    pg.db.execute("""
+        CREATE TRIGGER skip_journal BEFORE INSERT ON contract.pricing_journal
+        FOR EACH ROW WHEN (current_setting('pricing.skip_reservation', true) = 'on')
+        EXECUTE FUNCTION public.skip_reservation()
+    """)
+    repo = PostgresQuoteRepository(pg.dsn, audit_chain=pg.chain)
+    key, correlation = str(uuid4()), uuid4()
+    attempts = []
+
+    def append(tx):
+        return tx.journal.append("assessment", key, 0, {"choice": "trial"}, START, correlation)
+
+    def race_winner(tx):
+        attempts.append(tx.db)
+        if len(attempts) == 1:
+            assert not tx.journal.entries("assessment")
+            tx.db.execute("SET LOCAL pricing.skip_reservation = 'on'")
+            assert repo.write(SALES, QUOTE, append) == (1, False)
+        return append(tx)
+
+    assert repo.write(SALES, QUOTE, race_winner) == (1, True)
+    assert len(attempts) == 2 and all(db.closed for db in attempts)

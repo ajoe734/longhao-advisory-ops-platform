@@ -3,13 +3,11 @@
 Business state only changes through HTTP requests and the background worker. The store is read, never
 written. The customer answers, model catalog, company approval and identities are synthetic sources.
 UX5-UC-03-A-N01 and A-E02 are already covered, see the table in ux5-matching-subflow-behavior.md.
-
-A ``product_gap`` test states what the design requires and fails today. Only ``SpecGap`` counts as that
-gap, so a broken setup or an unexpected pass fails the suite.
 """
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta
+import json
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -17,6 +15,7 @@ import pytest
 
 from longhao_platform.synthetic_seed import _consent, iso
 from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION
+from modules.contracts_entitlements.domain import wire_time
 from modules.kyc_suitability.domain import ActorContext
 from modules.matching.work_items import MATCHING_SOURCE
 from qa.test_ux_v4_matching import MEMBER, METRICS, REVIEWER, auth, catalog, matching_snapshot, staff_path
@@ -27,19 +26,6 @@ from qa.test_ux_v4_subscriptions import APPLICATIONS, model_checkout, platform, 
 RESEARCH = "RESEARCH_ACCESS"
 HIGH_RISK = "leveraged_fx"  # The synthetic questionnaire rule only denies this kind of service.
 RECORDED = "portfolio_matching.action_recorded"
-
-
-class SpecGap(AssertionError):
-    """The product does not yet do what the design requires."""
-
-
-def product_gap(number, reason):
-    return pytest.mark.xfail(strict=True, raises=SpecGap, reason=f"{number} {reason}")
-
-
-def required(met, actual):
-    if not met:
-        raise SpecGap(actual)
 
 
 class Desk:
@@ -78,6 +64,21 @@ class Desk:
         if version is not None:
             headers["If-Match"] = f'"{version}"'
         return self.client.post(url, headers=headers, json=body)
+
+    def terminate_active_contract(self):
+        """Attach the customer's notice for these terms and this contract."""
+        contract_id = self.active["contract_id"]
+        url = f"/api/v1/contracts/{contract_id}"
+        at = wire_time(self.now)
+        terms = {"requested_at": at, "effective_at": at, "reason_code": "synthetic_termination",
+                 "refund_evaluation_required": False}
+        notice = {"purpose": "contract_termination", "contract_id": contract_id, **terms}
+        source = self.seeder.asset(
+            f"synthetic termination {uuid4()}", customer_id=self.customer, classification="customer_confidential",
+            content=json.dumps(notice, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        )
+        return self.send(url + "/termination", {**terms, "customer_request_evidence_id": source.asset_id},
+                         version=self.read(url, "contract-operator")["version"], actor="contract-operator")
 
     def command(self, body, **options):
         return self.send(self.path + "/evaluations", body, version=self.staff()["version"], **options)
@@ -123,6 +124,24 @@ class Desk:
         }, expected_version=version, idempotency_key=str(uuid4()))
         self.assessment = saved.data["id"]
         self.world.tick()
+
+    def refresh_kyc(self, *, delivered=True):
+        """A scheduled KYC refresh. The worker approves the same submission again; the last assessment falls due."""
+        customer = self.read(f"/api/v1/customers/{self.customer}", "cms-operator")
+        response = self.send(f"/api/v1/customers/{self.customer}/due-diligence-refreshes", {
+            "trigger": "scheduled", "reason_code": "periodic_refresh", "form_version": "m03-kyc-form-v1",
+            "due_at": iso(self.now + timedelta(days=30))}, version=customer["version"], actor="kyc-reviewer")
+        assert response.status_code == 201, response.text
+        assert self.read(f"/api/v1/suitability-assessments/{self.assessment}")["state"] == "reassessment_due"
+        if not delivered:
+            return
+        self.world.tick()
+        assert self.world.service("M02", "service").kyc.current(
+            self.world.tenant_id, self.active["application_id"]).decision == "approved"
+
+    def suitability(self):
+        """What M02 reads for the whole application."""
+        return self.world.service("M02", "service").suitability.current(self.world.tenant_id, self.active["application_id"])
 
     def facts(self, *, risks=("low", "moderate"), markets=("US",)):
         """The synthetic Profile source states the risk and market limits for the current assessment."""
@@ -506,7 +525,7 @@ def test_b_n01_gap_a_disputed_no_match_can_be_clarified(desk):
     first = no_match(desk)
     response = desk.command({"action": "request_clarification"})
     assert desk.staff()["evaluation_version"] == first["evaluation_version"]
-    required(response.status_code == 200, response.json().get("code"))
+    assert response.status_code == 200, response.json().get("code")
 
 
 def recorded(desk, action, view, **extra):
@@ -718,7 +737,7 @@ def test_b_e02_gap_a_source_timeout_is_reported_as_unavailable(desk, monkeypatch
 
     monkeypatch.setattr(desk.inputs, "read", timeout)
     response = TestClient(desk.client.app, raise_server_exceptions=False).get(desk.path, headers=auth(REVIEWER))
-    required(response.status_code == 503, response.status_code)
+    assert response.status_code == 503, response.status_code
 
 
 def test_b_e02_a_no_match_caused_by_a_failed_sync_leaves_the_denominator(desk):
@@ -962,13 +981,7 @@ def test_c_n01_a_handling_can_be_proposed_and_changes_no_contract(subscribable, 
 def test_c_n01_a_terminated_contract_cannot_be_continued(subscribable):
     desk = subscribable
     reevaluated(desk)
-    url = f"/api/v1/contracts/{desk.active['contract_id']}"
-    contract = desk.read(url, "contract-operator")
-    request = desk.seeder.asset("termination request", content="synthetic termination request", customer_id=desk.customer)
-    ended = desk.send(url + "/termination", {
-        "requested_at": iso(desk.now), "effective_at": iso(desk.now), "reason_code": "synthetic_termination",
-        "customer_request_evidence_id": request.asset_id, "refund_evaluation_required": False,
-    }, version=contract["version"], actor="contract-operator")
+    ended = desk.terminate_active_contract()
     assert ended.status_code == 200, ended.text
     refused(desk.judge("propose_service_handling", contract_id=desk.active["contract_id"], handling="continue"),
             409, "matching_contract_not_in_force")
@@ -989,6 +1002,50 @@ def test_c_n01_a_denial_for_another_service_leaves_the_running_one_active(desk):
     assert desk.case()["customer_profile"]["denied_services"] == [HIGH_RISK]
 
 
+@pytest.mark.parametrize("services, decision, risk", [
+    ([HIGH_RISK], "not_suitable", "low"),
+    ([RESEARCH, HIGH_RISK], "not_suitable", "low"),
+    ([HIGH_RISK], "suitable", "medium"),
+])
+def test_c_n01_assessing_an_upgrade_after_a_kyc_refresh_leaves_the_running_service_active(desk, services, decision, risk):
+    """The refresh makes the running service due for reassessment. Only its own assessment may change it."""
+    running, gate = {(desk.active["contract_id"], RESEARCH): "active"}, desk.suitability()
+    assert gate.state == "suitable"
+    desk.refresh_kyc()
+    desk.recheck()
+    after_refresh = desk.suitability()
+    assert desk.services() == running
+    assert after_refresh.reassessment_due_services == frozenset({RESEARCH.lower()})
+    assert (after_refresh.assessment_id, after_refresh.state, after_refresh.denied_services) == (
+        gate.assessment_id, gate.state, gate.denied_services,
+    )
+    desk.assess(services, decision, risk)
+    desk.world.tick()
+    desk.recheck()
+    assert (desk.services(), desk.suitability()) == (running, after_refresh)
+    # Its own assessment still does.
+    desk.assess([RESEARCH])
+    desk.world.tick()
+    desk.recheck()
+    assert desk.services() == running
+    assert (desk.suitability().state, desk.suitability().assessment_id) == ("suitable", desk.assessment)
+    assert desk.suitability().reassessment_due_services == frozenset()
+    desk.deny(RESEARCH)
+    assert (desk.suitability().state, set(desk.services().values())) == ("not_suitable", {"suspended"})
+
+
+def test_c_n01_a_kyc_refresh_before_the_assessment_is_delivered_leaves_the_running_service_active(desk, monkeypatch):
+    with monkeypatch.context() as held:
+        held.setattr(desk.world, "relay", lambda **_: 0)
+        desk.assess([RESEARCH])
+        desk.refresh_kyc(delivered=False)
+        assert desk.suitability().assessment_id != desk.assessment
+    desk.world.tick()
+    desk.recheck()
+    assert (desk.suitability().state, desk.suitability().assessment_id) == ("suitable", desk.assessment)
+    assert set(desk.services().values()) == {"active"}
+
+
 @pytest.mark.parametrize("services", [[RESEARCH], [RESEARCH, HIGH_RISK]])
 def test_c_n01_a_denial_that_no_rule_ties_to_a_service_stops_every_service_it_covers(desk, services):
     """The assessment has one decision and the rule explains none of it, so it counts for all its services."""
@@ -997,17 +1054,15 @@ def test_c_n01_a_denial_that_no_rule_ties_to_a_service_stops_every_service_it_co
     assert desk.case()["customer_profile"]["denied_services"] is None
 
 
-@product_gap("G16", "適合度恢復後，原服務沒有恢復途徑")
 def test_c_n01_gap_a_service_resumes_once_the_customer_is_suitable_again(desk):
     desk.deny(RESEARCH)
     assert set(desk.services().values()) == {"suspended"}
     desk.assess([RESEARCH])
     desk.recheck()
     services = desk.services()
-    required(set(services.values()) == {"active"}, services)
+    assert set(services.values()) == {"active"}, services
 
 
-@product_gap("G17", "資料逾期沒有通知客戶仍有哪些服務")
 def test_c_e01_gap_the_member_is_told_when_the_profile_is_overdue(subscribable):
     desk = subscribable
     seen = {event["event_id"] for event in desk.world.events}
@@ -1016,7 +1071,25 @@ def test_c_e01_gap_the_member_is_told_when_the_profile_is_overdue(subscribable):
     assert desk.staff()["reason"] == "profile_expired_or_incomplete"
     kinds = Counter(event["event_type"] for event in desk.world.events if event["event_id"] not in seen)
     assert kinds[RECORDED] == 1
-    required(set(kinds) - {RECORDED}, dict(kinds))
+    assert kinds["portfolio_matching.overdue_notice_recorded"] >= 1
+
+    member_notices = desk.read(MEMBER + "/overdue-notices", "member-a")["notices"]
+    staff_notices = desk.read(desk.path + "/overdue-notices")["notices"]
+    assert len(member_notices) == 1 and len(staff_notices) == 1
+    notice = member_notices[0]
+    assert notice["state"] == "sent"
+    assert notice["suspended_scope"] == "new_matching_recommendations"
+    assert notice["continuing_services_known"] is True
+    assert notice["continuing_services"] == [RESEARCH]
+    assert notice["policy_status"] == "TBD"
+    assert staff_notices[0]["continuing_contract_ids"] == [desk.active["contract_id"]]
+
+    provider = desk.world.service("M03", "overdue_notice_provider")
+    assert len(provider.sent) == 1
+    # Repeating the tick for the same overdue deadline must not send a duplicate notice.
+    desk.world.tick()
+    assert len(desk.read(MEMBER + "/overdue-notices", "member-a")["notices"]) == 1
+    assert len(provider.sent) == 1
 
 
 def test_c_e01_the_statistics_show_an_overdue_reassessment(subscribable):

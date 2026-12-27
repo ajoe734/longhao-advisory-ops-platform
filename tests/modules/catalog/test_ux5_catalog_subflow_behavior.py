@@ -1553,6 +1553,7 @@ def test_uc02_c_n01_resuming_before_the_approved_start_keeps_that_start(harness:
     resumed = harness.resume(record, _resume_payload(
         record, harness.clock, service_impact_sha256=readiness["service_impact"]["preview_sha256"],
         resumed_service_refs=[],
+        source_freshness_valid_until=(starts + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
     ))
     _ensure(resumed.status_code == 200, f"resume failed: {resumed.text}")
 
@@ -1739,3 +1740,343 @@ def test_negative_unauthorized_stale_version_and_idempotent_replay_across_catalo
     assert resume_mismatch.status_code == 409
     assert resume_mismatch.json()["code"] == "idempotency_payload_mismatch"
     assert harness.repository.snapshot() == snap_a7
+
+
+@pytest.mark.parametrize("existing", ["keep_paused", "resume_verified"])
+def test_uc02_c_resume_then_copy_preserves_the_explicit_scope(harness, existing):
+    h = harness
+    service = uuid4()
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", service, 1),))
+    live = h.approve_through_http(h.ingest(_snapshot()).json())
+    paused = h.review(live["id"], live["version"], SUPERVISOR, "pause", extra={"pause_scope": {
+        "new_subscriptions": "pause", "existing_services": "manual_review", "follow_up_owner": "合成主管",
+    }}).json()
+    h.clock.advance()
+    confirmed = h.confirm_resume_risk(paused).json()
+    digest = h.resume_readiness(confirmed).json()["service_impact"]["preview_sha256"]
+    verified = existing == "resume_verified"
+    refs = [str(service)] if verified else []
+    response = h.resume(confirmed, _resume_payload(
+        confirmed, h.clock, service_impact_sha256=digest, existing_services=existing, resumed_service_refs=refs,
+    ))
+    assert response.status_code == 200, response.text
+    current = response.json()
+    limits = [current["service_restriction"]]
+    for version in ("copy-2", "copy-3"):
+        draft = h.revise_description(current, {
+            "version": version, "text": "合成修訂 " + version, "risk_disclosure_version": current["risk_disclosure_version"],
+        })
+        assert draft.status_code == 201
+        current = h.approve_through_http(draft.json())
+        limits.append(h.get_staff(current["id"]).json()["service_restriction"])
+    expected = ("keep_active", None) if verified else ("manual_review", "合成主管")
+    assert [(r["existing_services"], r["follow_up_owner"]) for r in limits] == [expected] * 3
+    assert all(r["new_subscriptions"] == "open" for r in limits)
+    resumed, = [e.payload for e in h.repository.snapshot().outbox.values() if e.event_type == "portfolio.catalog_resumed"]
+    assert resumed["resumed_service_refs"] == refs and resumed["resume_scope"]["existing_services"] == existing
+
+
+def test_uc02_b_only_effective_plans_change_inherited_scope(harness):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    h.approve_through_http(h.ingest(_snapshot()).json())
+    second = h.approve_through_http(h.ingest(_snapshot(source_version=2, risk_level="high")).json(), treat=True)
+    assert second["service_restriction"]["existing_services"] == "manual_review"
+    h.clock.advance()
+    third = h.ingest(_snapshot(source_version=3, risk_level="low")).json()
+    h.review(third["id"], 1, PRODUCT, "product_verified")
+    pending = h.review(third["id"], 2, RESEARCH, "research_verified").json()
+    starts = h.clock.now + timedelta(minutes=5)
+    scheduled = h.review(third["id"], 3, COMPLIANCE, "compliance_approved", extra={
+        **h.treatment(pending, existing_services="stop_new_advice"), "effective_at": starts.isoformat(),
+    })
+    assert scheduled.status_code == 200, scheduled.text
+    assert scheduled.json()["service_restriction"] == second["service_restriction"]
+    h.clock.advance(300)
+    current = h.get_staff(third["id"]).json()
+    assert current["service_restriction"]["existing_services"] == "stop_new_advice"
+    copy = h.revise_description(current, {
+        "version": "copy-4", "text": "合成說明修訂", "risk_disclosure_version": current["risk_disclosure_version"],
+    }).json()
+    final = h.approve_through_http(copy)
+    assert final["service_restriction"]["existing_services"] == "stop_new_advice"
+    assert len([e for e in h.repository.snapshot().outbox.values()
+                if e.event_type == "portfolio.catalog_reassessment_required"]) == 2
+
+
+def _ready_for_compliance(h: CatalogHarness, draft):
+    for actor, action in ((PRODUCT, "product_verified"), (RESEARCH, "research_verified")):
+        response = h.review(draft["id"], draft["version"], actor, action)
+        assert response.status_code == 200, response.text
+        draft = response.json()
+    return draft
+
+
+@pytest.mark.parametrize("scenario", ["plan-copy", "plan-source", "resume-copy"])
+@pytest.mark.parametrize("offset", [None, -1, 0, 60], ids=["immediate", "early", "same", "later"])
+def test_scheduled_successor_respects_the_previous_decision(harness, scenario, offset):
+    h = harness
+    service = uuid4()
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", service, 1),))
+    first = h.accept(h.approve_through_http(h.ingest(_snapshot()).json()))
+    reopening = scenario == "resume-copy"
+    if reopening:
+        first = h.review(first["id"], first["version"], SUPERVISOR, "pause", extra={"pause_scope": {
+            "new_subscriptions": "pause", "existing_services": "stop_new_advice", "follow_up_owner": "合成主管",
+            "contract_basis_ref": "synthetic://basis", "notification_plan_ref": "synthetic://notice",
+        }}).json()
+        assert first["listing_state"] == "paused"
+    h.clock.advance()
+    risk = "moderate" if reopening else "high"
+    pending = _ready_for_compliance(h, h.ingest(_snapshot(source_version=2, risk_level=risk)).json())
+    if reopening:
+        event = "portfolio.catalog_resumed"
+        decision = {
+            "service_impact_sha256": h.preview_impact(pending, actor=COMPLIANCE).json()["preview_sha256"],
+            "resume_scope": {"new_subscriptions": "resume", "existing_services": "resume_verified",
+                             "replay_stale_signals": False},
+            "resumed_service_refs": [str(service)],
+        }
+    else:
+        event = "portfolio.catalog_reassessment_required"
+        decision = h.treatment(pending, existing_services="stop_new_advice")
+    start = h.clock.now + timedelta(minutes=10)
+    scheduled = h.review(pending["id"], pending["version"], COMPLIANCE, "compliance_approved",
+                         extra={**decision, "effective_at": start.isoformat().replace("+00:00", "Z")})
+    assert scheduled.status_code == 200, scheduled.text
+    second = h.accept(scheduled.json())
+    payload = _payload(h, event)
+    assert datetime.fromisoformat(payload["effective_at"]) == start
+
+    h.clock.advance()
+    if scenario == "plan-source":
+        draft = h.ingest(_snapshot(source_version=3, risk_level=risk)).json()
+    else:
+        draft = h.revise_description(second, {
+            "version": "copy-v2-fix", "text": "合成修字", "risk_disclosure_version": second["risk_disclosure_version"],
+        }).json()
+    successor = _ready_for_compliance(h, draft)
+    assert successor["change_classification"] == "description_correction"
+    assert successor["baseline"]["record_id"] == second["id"]
+    before = h.repository.snapshot()
+    extra = {} if offset is None else {
+        "effective_at": (start + timedelta(seconds=offset)).isoformat().replace("+00:00", "Z"),
+    }
+    result = h.review(successor["id"], successor["version"], COMPLIANCE, "compliance_approved", extra=extra)
+    if offset is None or offset < 0:
+        assert (result.status_code, result.json().get("code")) == (409, "catalog_effective_at_before_scheduled")
+        assert h.repository.snapshot() == before
+        return
+
+    assert result.status_code == 200, result.text
+    approved = h.accept(result.json())
+    assert approved["service_restriction"] == first["service_restriction"]
+    assert approved.get("published_record_id") == (None if reopening else first["id"])
+    assert [item["id"] for item in h.list_public().json()["items"]] == ([] if reopening else [first["id"]])
+    for elapsed in (0, 120):
+        h.clock.now = start + timedelta(seconds=elapsed)
+        expected = second if elapsed < offset else approved
+        current = h.get_staff(approved["id"]).json()
+        assert current["published_record_id"] == expected["id"]
+        visible, = h.list_public().json()["items"]
+        assert (visible["id"], visible["risk_level"]) == (expected["id"], risk)
+        limits = current["service_restriction"]
+        assert limits["new_subscriptions"] == "open" and limits["follow_up_owner"] is None
+        assert limits["existing_services"] == ("keep_active" if reopening else "stop_new_advice")
+    assert [e.payload for e in h.repository.snapshot().outbox.values() if e.event_type in {
+        "portfolio.catalog_resumed", "portfolio.catalog_reassessment_required",
+    }] == [payload]
+
+
+def test_uc02_a_quarantine_after_a_prelisting_pause_also_blocks_copy_approval(harness):
+    """A pause can precede the first approval. A draft cannot mask a late supplier receipt."""
+    h = harness
+    candidate = h.ingest(_snapshot(source_version=2)).json()
+    paused = h.review(candidate["id"], 1, SUPERVISOR, "pause").json()
+    h.clock.advance()
+    late = h.ingest(_snapshot(source_version=1)).json()
+    assert late["integrity_codes"] == ["source_version_stale"]
+    draft = h.revise_description(paused, {
+        "version": "copy", "text": "合成修字", "risk_disclosure_version": candidate["risk_disclosure_version"],
+    }).json()
+    assert h.review(draft["id"], 1, PRODUCT, "product_verified").status_code == 200
+    assert h.review(draft["id"], 2, RESEARCH, "research_verified").status_code == 200
+    recovery = next(c for c in h.resume_readiness(paused).json()["conditions"] if c["condition"] == "source_recovery")
+    assert recovery["reason"] == "latest_source_quarantined"
+    before = h.repository.snapshot()
+    refused = h.review(draft["id"], 3, COMPLIANCE, "compliance_approved")
+    assert (refused.status_code, refused.json().get("code")) == (409, "catalog_snapshot_quarantined")
+    assert h.repository.snapshot() == before
+    repaired = h.ingest(_snapshot(source_version=3, description_version="description-v2")).json()
+    assert repaired["listing_state"] == "pending_product"
+    assert h.review(draft["id"], 3, COMPLIANCE, "compliance_approved").json()["code"] == "catalog_source_changed"
+    assert h.approve_through_http(repaired)["snapshot_version"] == 3
+
+
+def test_research_at_pause_time_is_not_a_recheck(harness):
+    h = harness
+    first = h.approve_through_http(h.ingest(_snapshot()).json())
+    pending = _ready_for_compliance(h, h.ingest(_snapshot(source_version=2)).json())
+    paused = h.review(first["id"], first["version"], SUPERVISOR, "pause").json()
+    assert paused["reviews"][-1]["decided_at"] == pending["reviews"][-1]["decided_at"]
+    before = h.repository.snapshot()
+    response = h.review(pending["id"], pending["version"], COMPLIANCE, "compliance_approved")
+    assert (response.status_code, response.json().get("code")) == (409, "catalog_resume_conditions_unmet")
+    assert h.repository.snapshot() == before
+
+
+def _scheduled_material_listing(h):
+    first = h.accept(h.approve_through_http(h.ingest(_snapshot()).json()))
+    pending = _ready_for_compliance(h, h.ingest(_snapshot(source_version=2, risk_level="high")).json())
+    start = h.clock.now + timedelta(minutes=10)
+    approval = h.review(pending["id"], pending["version"], COMPLIANCE, "compliance_approved",
+                        extra={**h.treatment(pending), "effective_at": start.isoformat().replace("+00:00", "Z")})
+    assert approval.status_code == 200, approval.text
+    second = h.accept(approval.json())
+    assert [row["id"] for row in h.list_public().json()["items"]] == [first["id"]]
+    batch = _payload(h, "portfolio.catalog_reassessment_required")
+    assert datetime.fromisoformat(batch["effective_at"]) == start
+    return second, start
+
+
+@pytest.mark.parametrize("offset_us", [-1, 0])
+def test_scheduled_direct_resume_requires_source_valid_at_effective_time(harness, offset_us):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    second, start = _scheduled_material_listing(h)
+    stopped = h.review(second["id"], second["version"], SUPERVISOR, "pause").json()
+    h.clock.advance()
+    checked = h.confirm_resume_risk(stopped).json()
+    digest = h.resume_readiness(checked).json()["service_impact"]["preview_sha256"]
+    expiry = start + timedelta(microseconds=offset_us)
+    assert h.clock.now < expiry <= start
+    body = _resume_payload(checked, h.clock, service_impact_sha256=digest, existing_services="keep_paused",
+                           source_freshness_valid_until=expiry.isoformat().replace("+00:00", "Z"))
+    key = f"resume-{uuid4().hex}"
+    before = h.repository.snapshot()
+    refused = h.resume(checked, body, key=key)
+    assert (refused.status_code, refused.json().get("code")) == (409, "catalog_resume_conditions_unmet")
+    assert "data_freshness:source_freshness_not_valid_at_resume" in refused.json()["detail"]
+    assert h.repository.snapshot() == before
+    assert not h.list_public().json()["items"]
+
+    # The refusal consumes neither the paused version nor the command key.
+    body["source_freshness_valid_until"] = (start + timedelta(microseconds=1)).isoformat().replace("+00:00", "Z")
+    resumed = h.resume(checked, body, key=key)
+    assert resumed.status_code == 200, resumed.text
+    assert datetime.fromisoformat(_payload(h, "portfolio.catalog_resumed")["effective_at"]) == start
+    h.accept(resumed.json())
+    assert not h.list_public().json()["items"]
+    h.clock.now = start
+    assert [row["id"] for row in h.list_public().json()["items"]] == [second["id"]]
+
+
+@pytest.mark.parametrize("existing", ["keep_paused", "resume_verified"])
+@pytest.mark.parametrize("early_receipt", [True, False])
+def test_scheduled_direct_resume_keeps_the_pause_until_effective(harness, existing, early_receipt):
+    h = harness
+    active, ended = uuid4(), uuid4()
+    h.links.set_links("model-a", (
+        ServiceLink(TENANT_ID, "model-a", "active_service", active, 1),
+        ServiceLink(TENANT_ID, "model-a", "contract_terminated", ended, 1),
+    ))
+    second, start = _scheduled_material_listing(h)
+    stopped = h.review(second["id"], second["version"], SUPERVISOR, "pause", extra={"pause_scope": {
+        "new_subscriptions": "pause", "existing_services": "stop_new_advice", "follow_up_owner": "合成主管",
+        "contract_basis_ref": "synthetic://basis", "notification_plan_ref": "synthetic://notice",
+    }}).json()
+    restriction = stopped["service_restriction"]
+    h.clock.advance()
+    checked = h.confirm_resume_risk(stopped).json()
+    digest = h.resume_readiness(checked).json()["service_impact"]["preview_sha256"]
+    verified = existing == "resume_verified"
+    refs = [str(active)] if verified else []
+    result = h.resume(checked, _resume_payload(
+        checked, h.clock, service_impact_sha256=digest, existing_services=existing, resumed_service_refs=refs,
+    ))
+    assert result.status_code == 200, result.text
+    event = _payload(h, "portfolio.catalog_resumed")
+    assert datetime.fromisoformat(event["effective_at"]) == start
+    assert event["resumed_service_refs"] == refs and not event["replay_stale_signals"]
+    assert str(ended) in {item["service_ref"] for item in event["non_resumable_services"]}
+    receipt = result.json()
+    if early_receipt:
+        h.accept(receipt)
+    else:
+        h.sync.result = None
+        assert h.check_sync(receipt).json()["sync_check"]["result"] == "unknown"
+    h.clock.now = start - timedelta(microseconds=1)
+    for row in [receipt, *h.list_staff().json()["items"]]:
+        assert row["service_restriction"] == restriction
+        assert row["published_listing_version"] is None and "published_record_id" not in row
+        assert not row["customer_visible"]
+    assert not h.list_public().json()["items"]
+    h.clock.now = start
+    current = h.get_staff(second["id"]).json()
+    assert current["published_record_id"] == second["id"]
+    limits = current["service_restriction"]
+    assert limits["new_subscriptions"] == "open" and limits["review_id"] == event["resume_review_id"]
+    assert (limits["existing_services"], limits["follow_up_owner"]) == (
+        ("keep_active", None) if verified else ("stop_new_advice", "合成主管")
+    )
+    if not early_receipt:
+        assert not current["customer_visible"] and not h.list_public().json()["items"]
+        h.accept(current)
+    assert [r["id"] for r in h.list_public().json()["items"]] == [second["id"]]
+
+
+@pytest.mark.parametrize("action", ["pause", "request_changes"])
+@pytest.mark.parametrize("offset", [None, -1, 0, 60], ids=["immediate", "early", "same", "later"])
+def test_stopped_schedule_still_bounds_copy_approval(harness, action, offset):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    second, start = _scheduled_material_listing(h)
+    batch = _payload(h, "portfolio.catalog_reassessment_required")
+    stopped = h.review(second["id"], second["version"], SUPERVISOR, action, note="確認風險說明").json()
+    restriction = stopped["service_restriction"]
+    assert restriction["new_subscriptions"] == ("pause" if action == "pause" else "stop")
+    assert restriction["existing_services"] == "manual_review"
+    assert not h.list_public().json()["items"]
+    h.clock.advance()
+    draft = _ready_for_compliance(h, h.revise_description(stopped, {
+        "version": "copy-v3", "text": "合成修字", "risk_disclosure_version": second["risk_disclosure_version"],
+    }).json())
+    assert draft["change_classification"] == "description_correction"
+    extra = {} if offset is None else {
+        "effective_at": (start + timedelta(seconds=offset)).isoformat().replace("+00:00", "Z"),
+    }
+    before = h.repository.snapshot()
+    result = h.review(draft["id"], draft["version"], COMPLIANCE, "compliance_approved", extra=extra)
+    if offset is None or offset < 0:
+        assert (result.status_code, result.json().get("code")) == (409, "catalog_effective_at_before_scheduled")
+        assert h.repository.snapshot() == before and not h.list_public().json()["items"]
+        return
+    assert result.status_code == 200, result.text
+    approved = h.accept(result.json())
+    for elapsed in (-1, 0, 60, 120):
+        h.clock.now = start + timedelta(seconds=elapsed)
+        current = h.get_staff(approved["id"]).json()
+        visible = h.list_public().json()["items"]
+        if elapsed < offset:
+            assert not visible and "published_record_id" not in current
+            assert current["service_restriction"] == restriction
+        else:
+            assert current["published_record_id"] == approved["id"]
+            assert [(r["description_version"], r["risk_level"]) for r in visible] == [("copy-v3", "high")]
+            assert current["service_restriction"]["existing_services"] == "manual_review"
+    assert [e.payload for e in h.repository.snapshot().outbox.values()
+            if e.event_type == "portfolio.catalog_reassessment_required"] == [batch]
+
+
+def test_pre_pause_plan_preview_cannot_override_the_research_gate(harness):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    first = h.approve_through_http(h.ingest(_snapshot()).json())
+    draft = _ready_for_compliance(h, h.ingest(_snapshot(source_version=2, risk_level="high")).json())
+    plan = h.treatment(draft)
+    h.clock.advance()
+    assert h.review(first["id"], first["version"], SUPERVISOR, "pause").status_code == 200
+    before = h.repository.snapshot()
+    response = h.review(draft["id"], draft["version"], COMPLIANCE, "compliance_approved", extra=plan)
+    assert (response.status_code, response.json().get("code")) == (409, "catalog_resume_conditions_unmet")
+    assert h.repository.snapshot() == before

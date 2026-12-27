@@ -80,6 +80,19 @@ def draft(client, content="合成活動初稿", scope="existing_services", actor
         "title": "合成活動", "content_asset_id": asset(client, content, actor)["asset_id"],
         "purpose": "event", "audience": "prospects", "channel": "event",
         "service_scope": scope, "source_ref": "campaign:synthetic-ux18",
+        "valid_from": "2025-01-01T00:00:00Z", "valid_until": "2099-12-31T00:00:00Z",
+    }
+
+
+def policy_assessment():
+    """A complete synthetic UC-18-C assessment for proposals that can be approved."""
+    return {
+        "change_source": {"type": "product_decision", "ref": "decision-synthetic"},
+        "applies": True,
+        "impacts": [
+            {"area": area, "affected": area == "contract", "reference": f"UC-18/{area}/v1", "detail": "合成逐項判斷"}
+            for area in ("policy", "contract", "disclosure", "permission", "rule", "training")
+        ],
     }
 
 
@@ -267,7 +280,7 @@ def test_policy_versions_and_fail_closed_service_gates(platform, schemas):
     for index, document in enumerate(documents):
         selector = {"service_scope": scope, "document": document}
         proposal = {
-            **selector, "change_summary": "比較並修訂合成條文", "applicability": "適用合成受眾",
+            **selector, **policy_assessment(), "change_summary": "比較並修訂合成條文", "applicability": "適用合成受眾",
             "system_impact": "驗證流程與留存", "filing_note": "合成送件記錄",
             "document_asset_id": asset(client, f"{document} 合成版本", REVIEWER)["asset_id"],
             "training_asset_id": asset(client, f"{document} 合成訓練", REVIEWER)["asset_id"],

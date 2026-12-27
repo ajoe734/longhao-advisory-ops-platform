@@ -117,7 +117,9 @@
           "enum": [
             "propose",
             "approve",
-            "return"
+            "return",
+            "supplement",
+            "activate"
           ]
         },
         "company_status": {

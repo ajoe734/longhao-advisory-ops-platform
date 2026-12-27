@@ -16,6 +16,7 @@ from modules.analytics.mock_facts import MockFacts
 from modules.analytics.module_facts import ModuleFacts
 from modules.analytics.service import AnalyticsService
 from longhao_platform.work_items import list_work_items
+from modules.compliance.channel import SyntheticChannel
 from modules.compliance.entrypoints import dependency as service_capability_dependency
 from modules.people.http import people_router
 
@@ -137,6 +138,15 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
             )
             return JSONResponse(status_code=201, content=record.public_view())
 
+        @app.post("/internal/platform/world/compliance-channel", include_in_schema=False)
+        async def declare_synthetic_channel(request: FastAPIRequest, principal: Principal = Depends(current_principal)):
+            """Development only: stand-in for what a publishing channel shows or reports as stopped."""
+            runtime.require_roles(principal, frozenset({"platform_admin"}))
+            channel = runtime.compliance_usage_source
+            if not isinstance(channel, SyntheticChannel):
+                raise PlatformError(503, "SYNTHETIC_CHANNEL_UNAVAILABLE")
+            return JSONResponse(status_code=201, content=channel.declare(principal.tenant_id, await request.json()))
+
     @app.get("/internal/platform/modules", include_in_schema=False)
     async def modules(_principal: Principal = Depends(operations_reader)):
         status, body = runtime.readiness(disclose_modules=True)
@@ -190,9 +200,11 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
 
     world = existing_world(runtime)
     if world is not None and {"M01", "M02"} <= world.modules.keys():
+        from longhao_platform.synthetic_projections import bind_catalog_subscriptions
         from modules.subscriptions.http import install as install_subscriptions
 
         app.include_router(install_subscriptions(runtime, world), prefix="/api/v1")
+        bind_catalog_subscriptions(world)
 
     admin_dist = runtime.config.admin_root
     if admin_dist.is_dir() and (admin_dist / "index.html").is_file():

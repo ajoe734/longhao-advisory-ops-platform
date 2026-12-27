@@ -12,7 +12,16 @@ from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
 from .cases import recorded, wire
-from .drill_ports import Check, DrillAccess, DrillSource, RecoveryPoint, Report, Targets
+from .drill_ports import (
+    EXPECTED_CHECK_CODES,
+    SIDE_EFFECT_AXES,
+    Check,
+    DrillAccess,
+    DrillSource,
+    RecoveryPoint,
+    Report,
+    Targets,
+)
 
 
 AGGREGATE = "recovery_drill"
@@ -90,9 +99,25 @@ def _report(report: Report | None, tenant: UUID, uid: UUID, attempt: dict) -> di
             or not _aware(report.started_at) or not _aware(report.finished_at)
             or not datetime.fromisoformat(attempt["approval"]["at"]) <= report.started_at
             <= report.finished_at <= utc_now()
-            or not report.checks or any(type(item) is not Check or type(item.passed) is not bool
-                                        for item in report.checks)
+            or not report.checks or any(
+                type(item) is not Check or type(item.passed) is not bool
+                or not all(isinstance(value, str) and value.strip() for value in (item.code, item.expected, item.actual))
+                or item.passed != (item.expected == item.actual) for item in report.checks)
             or any(type(count) is not int or count < 0 for count in (report.blocked_actions, report.external_effects))):
+        raise PlatformError(409, "DRILL_REPORT_INVALID")
+    codes = [item.code for item in report.checks]
+    if len(codes) != len(set(codes)):
+        raise PlatformError(409, "DRILL_REPORT_INVALID")
+    by_code = {item.code: item for item in report.checks}
+    required_axes = {f"side_effects_{axis}" for axis in SIDE_EFFECT_AXES}
+    if "batch_integrity" not in by_code or not required_axes <= by_code.keys():
+        raise PlatformError(409, "DRILL_REPORT_INVALID")
+    integrity = by_code["batch_integrity"]
+    required = required_axes | {"batch_integrity"}
+    if integrity.passed:
+        required.update(EXPECTED_CHECK_CODES)
+    if (by_code.keys() != required or integrity.expected != report.batch_sha256
+            or any(by_code[code].expected != "0" for code in required_axes)):
         raise PlatformError(409, "DRILL_REPORT_INVALID")
     checks = [asdict(item) for item in report.checks]
     # A drill that reached a provider, or restored another batch, failed whatever its own list says.
@@ -196,11 +221,6 @@ class RecoveryDrills:
         action, uid = _action(command), command.aggregate_id
         try:
             self._authorize(actor, uid, action)
-            row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
-            if action == "run" and row and row.version == command.expected_version and row.state["status"] == "approved":
-                # Restore outside the store's transaction. The handler reads the original report.
-                attempt = row.state["attempts"][-1]
-                self.source.run(actor.tenant_id, uid, attempt["attempt"], self._current(actor.tenant_id, attempt))
             result = self.bus.execute(command, replace(actor, roles=actor.roles | {self._dispatch}))
             if result.replayed:
                 self._authorize(actor, uid, action)
@@ -247,8 +267,13 @@ class RecoveryDrills:
                 attempt["approval"] = {"actor_id": actor_id, "at": now}
                 state["status"] = "approved"
             elif action == "run":
+                # Both stores reach the handler only after idempotency and CAS.
+                # The isolated claim and report survive a later command rollback.
+                point = self._current(tenant, attempt)
+                self.source.run(tenant, uid, attempt["attempt"], point)
                 self._current(tenant, attempt)
                 attempt["report"] = _report(self.source.report(tenant, uid, attempt["attempt"]), tenant, uid, attempt)
+                now = wire(utc_now())
                 attempt["run_by"] = actor_id
                 state["status"] = "verifying" if attempt["report"]["passed"] else "failed"
             else:

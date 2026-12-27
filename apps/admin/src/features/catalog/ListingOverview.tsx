@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
 import { StatePanel } from "../../shell/states";
 import {
-  changeLabels, evidenceGaps, existingServiceLabels, isPending, newSubscriptionLabels, performanceSupported, reviewingRole,
-  revisionLabel, riskLabels, roleLabels,
+  changeLabels, evidenceGaps, existingServiceLabels, isPending, performanceSupported, reviewingRole,
+  revisionLabel, riskLabels, roleLabels, serviceStatus,
 } from "./modelStatus";
-import { formatTime, sourceGaps } from "./PortfolioSourceDetails";
+import { formatTime, SourceChangeNotice, sourceGaps } from "./PortfolioSourceDetails";
 import { useServiceImpact } from "./serviceImpact";
 import type { CatalogListRow, PortfolioCatalogRecord, SyncCheck } from "./types";
 
@@ -43,14 +43,17 @@ export function ListingOverview({ record, records, sync, syncing, onCheckSync, i
   const gaps = evidenceGaps(record);
   const missing = [...sourceGaps(record), ...gaps.map(gap => gap + "缺漏")];
   const limit = record.service_restriction;
-  const role = reviewingRole(record);
+  const role = reviewingRole(record, records.find(row => row.id === record.baseline?.record_id));
   const returned = record.listing_state === "changes_requested"
     ? record.reviews?.findLast(review => review.action === "request_changes") : undefined;
   const performanceKnown = record.performance_return_bps != null && Number.isFinite(Date.parse(record.performance_as_of));
   const status = record.external_sync_status;
   return <div className="catalog-overview work-item">
     {isPending(record) && <p role="status" data-state="pending-review"><strong>待審</strong>，待核定版本 {revisionLabel(record)}，
-      由{role ? roleLabels[role] : "權責人員"}處理。{missing.length ? `缺項：${missing.join("、")}。` : "必要資料齊備。"}
+      由{role ? roleLabels[role] : "權責人員"}處理。{missing.length ? `缺項：${missing.join("、")}。`
+        : record.source_change ? "請核對來源異動。"
+          : record.listing_state === "pending_compliance" && role === "research_supervisor"
+            ? "暫停後須重新核對本版風險與展示權利。" : "必要資料齊備。"}
       可補資料，或以「退回修正」撤回草稿。</p>}
     {!performanceKnown && <p role="status" data-state="performance-unavailable"><strong>來源資料載入失敗</strong>，
       最後可靠時點 {formatTime(lastReliable(record, records))}。請向來源查證，不以零報酬或零持倉代替。</p>}
@@ -61,8 +64,7 @@ export function ListingOverview({ record, records, sync, syncing, onCheckSync, i
     {limit && limit.new_subscriptions !== "open" && <p role="status" data-state="new-subscriptions-limited">
       <strong>{limit.new_subscriptions === "stop" ? "停止新訂閱" : "暫停新訂閱"}</strong>，既有服務另依「{
         existingServiceLabels[limit.existing_services]}」處理，沒有終止全部契約。歷史版本仍可查。</p>}
-    {record.source_change && <p role="status" data-state="source-changed"><strong>送審後來源已變更</strong>，
-      較新版本為 {revisionLabel(record.source_change)}，請先比對再審查。</p>}
+    <SourceChangeNotice record={record} records={records} />
     {returned && <StatePanel kind="returned" issue={returned.note?.trim() || returned.reason_code}
       owner={roleLabels.product_operator!} method="建立說明新版，或請來源人員補證後重送" release="新版重新送審並核定"
       reviewPoint="上架審查" />}
@@ -78,10 +80,7 @@ export function ListingOverview({ record, records, sync, syncing, onCheckSync, i
         交易證據 {record.performance_trade_evidence_ref ?? "未提供"}</Field>
       <Field label="資料與展示權利" kind="唯讀原始">{record.display_rights
         ? `依據 ${record.display_rights.evidence_ref}；原始研究全文不公開` : "未提供依據，不推定已授權"}</Field>
-      <Field label="目前新訂閱／既有交付狀態" kind="唯讀原始">{limit
-        ? `新訂閱：${newSubscriptionLabels[limit.new_subscriptions]}；既有服務：${existingServiceLabels[limit.existing_services]}${
-          limit.follow_up_owner ? `；後續責任人 ${limit.follow_up_owner}` : ""}`
-        : record.published_listing_version === null ? "未曾上架，兩者都未開放" : "未提供"}</Field>
+      <Field label="目前新訂閱／既有交付狀態" kind="唯讀原始">{serviceStatus(record)}</Field>
       {record.change_classification && <Field label="變更分類" kind="系統計算">{changeLabels[record.change_classification]}</Field>}
       <Field label="已訂閱件數" kind="系統計算">{impact.known ? `有效服務 ${impact.known.active_services.count} 件`
         : impact.preview.status === "idle" ? "尚未查詢" : impact.busy ? "查詢中…" : "未知，無法取得已查證的件數"}

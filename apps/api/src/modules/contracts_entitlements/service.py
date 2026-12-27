@@ -1357,7 +1357,7 @@ class ContractsEntitlementsService:
             entitlement = self._stored_entitlement(state, context.tenant_id, entitlement_id)
             self._cas(entitlement.version, expected_version)
             contract = self._stored_contract(state, context.tenant_id, entitlement.contract_id)
-            if entitlement.for_read(contract, self._clock()).status in {"expired", "revoked"}:
+            if entitlement.for_read(contract, now).status in {"expired", "revoked"}:
                 raise ConflictError("a terminal entitlement cannot be suspended", code="entitlement_terminal")
             if entitlement.status == "suspended" and reason_code in entitlement.restriction_codes:
                 return _Outcome(entitlement.to_api(self._entitlement_actions(entitlement, context)), 200, "entitlement", entitlement.id, entitlement.version)

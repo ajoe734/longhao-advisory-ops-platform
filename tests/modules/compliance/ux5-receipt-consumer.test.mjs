@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { assessment, assessmentFields } from "./ux5-policy-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -20,14 +21,16 @@ const at = "2026-12-01T10:00:00Z";
 const asset = (n, content = String(n)) => ({ asset_id: id(n), label: "合成附件", sha256: createHash("sha256").update(content).digest("hex") });
 // Fixed revision hashes from service.py::_digest on the _revise / _propose inputs.
 const draft = {
-  revision: 1, revision_sha256: "b4b681a40afc06ef955eced37d814e012ad945e3f38307238f1afdba8213a2a4", state: "draft", title: "合成素材",
+  revision: 1, revision_sha256: "05b928a0953fb80e5913361726af2c8023da58e1de8fb2b3d045e9c977c0a42c", state: "draft", title: "合成素材",
   created_by: actor, created_at: at, purpose: "event", audience: "members", channel: "event",
   source_ref: "event-1", content: "合成內文", content_evidence: asset(7, "合成內文"), service_scope: "existing_services",
   decisions: [], submitted_at: null, effective_at: null,
+  valid_from: "2025-12-31T16:00:00.000Z", valid_until: "2099-12-30T16:00:00.000Z",
 };
 function material(row, version, action) {
   return { id: materialId, tenant_id: tenant, created_by: row.created_by, created_at: at, updated_at: at,
     version, versions: [row], effective_revision: row.state === "approved" ? 1 : null,
+    approval_period: row.state === "approved" ? "in_period" : null,
     allowed_actions: action ? [action] : [], uses: [], metrics_by_source: [] };
 }
 const submit = { operation: "submit_compliance_material", label: "送審 v1", route: path + "/submissions",
@@ -120,31 +123,32 @@ test("SUBMIT identical newer aggregate cannot confirm the original key", async t
 const created = "a7a4fefe-9751-5701-a38a-1e44a1abc9d8";
 const fields = { title: "送出原稿", source_ref: "event-2", content: "合成版本二" };
 const savedDraft = { ...draft, ...fields, content_evidence: asset(11, fields.content),
-  revision_sha256: "7df94de302dfc509a596bcbbe7a55661dd6e128d1732d6d9f58c446d20b49b66" };
+  revision_sha256: "c8fb9bdd9c76be1cb1078fc79b88779de759b90f82f5f3106d19be7d4209a731" };
 const decision = { decision: "approve", reason: "原始理由", evidence: "合成覆核附件" };
 const record = { decision: "approve", reason: decision.reason, evidence: asset(11), actor_id: actor, at };
 const submitted = { ...draft, state: "submitted", created_by: maker, submitted_at: at };
 const approved = { ...submitted, state: "approved", decisions: [record], effective_at: at };
 const scope = "model_signal_subscription";
 const selector = { service_scope: scope, document: "contract" };
-const version = { ...selector, change_summary: "原制度", applicability: "適用範圍", system_impact: "影響",
-  filing_note: "送件", revision: 1, revision_sha256: "ab825693742a406e936f9de41ae6fbe1f2e65a35de241ac11026218669591d39",
+const version = { ...selector, ...assessment, change_summary: "原制度", applicability: "適用範圍", system_impact: "影響",
+  filing_note: "送件", revision: 1, revision_sha256: "7bc895c3ea8e1eed01afea711d48d672611f40a7083fa2a11add04fd4c194fea",
   created_at: at, created_by: maker, effective_at: null,
   state: "submitted", document_evidence: asset(6), training_evidence: asset(7), filing_receipt: null, decision: null };
 function board(v, row, actions = []) {
-  return { version: v, allowed_actions: actions,
+  return { version: v, allowed_actions: actions, owned_documents: ["contract"],
     lines: [{ ...selector, company_status: "TBD", responsible_role: "compliance_reviewer", baseline_source: "基準",
       gap: "待核", versions: row ? [row] : [] }],
     service_gates: { items: [{ service_scope: scope, company_status: "TBD",
       customer_display_allowed: false, service_activation_allowed: false }] } };
 }
 const create = { operation: "create_compliance_material", role: "marketing", route: "/materials", create: true,
-  label: "建立素材草稿", fields: { ...fields, purpose: draft.purpose, audience: draft.audience, channel: draft.channel },
+  label: "建立素材草稿", fields: { ...fields, purpose: draft.purpose, audience: draft.audience, channel: draft.channel,
+    valid_from: "2026-01-01T00:00", valid_until: "2099-12-31T00:00" },
   uploads: 1, saved: () => ({ ...material(savedDraft, 1), id: created }) };
 const revise = { operation: "revise_compliance_material", role: "marketing", route: path + "/versions",
   label: "建立補正版", fields, uploads: 1, view: material(draft, 1, "revise_compliance_material"),
   saved: () => ({ ...material(draft, 2), versions: [{ ...draft, state: "superseded" },
-    { ...savedDraft, revision: 2, revision_sha256: "337db5bbee71706370321f2e260ec5be2b784fd64c60125b72a63430a063df8e" }] }) };
+    { ...savedDraft, revision: 2, revision_sha256: "827e4deb37484be8d67f079b8255747bfaa5b0a9efcc85bac2ae31bc9e80504d" }] }) };
 const decide = { operation: "decide_compliance_material", role: "compliance_reviewer", route: path + "/decisions",
   label: "提交覆核決定", fields: decision, uploads: 1, view: material(submitted, 2, "decide_compliance_material"),
   saved: () => material(approved, 3) };
@@ -164,10 +168,10 @@ const use = { operation: "record_compliance_material_use", role: "marketing", ro
     cost_twd_cents: 675, opportunities: 7, conversions: 3 }] }) };
 const propose = { operation: "propose_compliance_policy", role: "compliance_reviewer", policy: true,
   route: "/policies/versions", label: "建立制度版本並送審", uploads: 3, view: board(1, null, ["propose_compliance_policy"]),
-  fields: { summary: version.change_summary, applicability: version.applicability, impact: version.system_impact,
+  fields: { ...assessmentFields, summary: version.change_summary, applicability: version.applicability, impact: version.system_impact,
     filing_note: version.filing_note, document: "合成文件", training: "訓練", filing: "回執" },
   saved: () => board(2, { ...version, created_by: actor, document_evidence: asset(11),
-    revision_sha256: "11c11482ba67237c07ae5fd83ae209327a57f543fd26a3e02965b984e45fc758",
+    revision_sha256: "b03bc1177e5c2fe9014fbf261bdc61f2edd113decb8b66805f12d105a0104a1d",
     training_evidence: asset(12), filing_receipt: asset(13) }) };
 const policyDecide = { operation: "decide_compliance_policy", role: "compliance_supervisor", policy: true,
   route: "/policies/decisions", label: "提交制度覆核", uploads: 1, view: board(2, version, ["decide_compliance_policy"]),
@@ -179,7 +183,7 @@ function laterPolicyBoard(scenario, actions = []) {
   const returned = { ...record, actor_id: id(16), decision: "return", reason: "請補過渡方案" };
   const current = board(7, scenario === propose ? { ...original, state: "returned", decision: returned } : original, actions);
   current.lines[0].versions.push({ ...version, revision: 2, change_summary: "目前制度",
-    revision_sha256: "35f38e85b0e6fc3480c8f9309e1834b37afa708852dcd5ab5fdcb088b398a294",
+    revision_sha256: "e73bdc49a254bb9c04d880966cdb78662be383c3a1c91e7bfbe482c6b2e02d79",
     state: "returned", decision: returned });
   return current;
 }
@@ -206,7 +210,10 @@ function accepted(scenario, post) {
   const expected_version = create ? 0 : JSON.parse(post.version) - Number(!!policy);
   const command = { name: "m14." + operation, aggregate_type: policy ? "compliance_policy" : "compliance_material",
     aggregate_id, expected_version, payload: post.body };
-  const json = JSON.stringify(command, [...Object.keys(command), ...Object.keys(post.body)].sort());
+  // Include nested source and impact keys in the canonical command.
+  const keys = new Set();
+  JSON.stringify(command, (name, value) => { keys.add(name); return value; });
+  const json = JSON.stringify(command, [...keys].sort());
   const { payload, ...metadata } = command;
   return { kind: "accepted", command: { ...metadata, operation, idempotency_key: post.key, actor_id: actor,
     tenant_id: tenant, fingerprint_basis: "canonical_command_json",
@@ -466,6 +473,7 @@ for (const [scenario, name, advance] of [
   [submit, "approval with use granted by the authorized GET", view => {
     Object.assign(view.versions[0], { state: "approved", effective_at: at, decisions: [laterApproval] });
     view.effective_revision = 1;
+    view.approval_period = "in_period";
     view.allowed_actions = [use.operation];
   }],
   [use, "withdrawal retains historical use", view => {
@@ -642,7 +650,7 @@ for (const [name, scenario, corrupt] of [
 
 test("frozen evidence requires each policy document exactly once for a new service use", async t => {
   const row = { ...priorApproval, service_scope: scope,
-    revision_sha256: "f84ad520cc177ab7c945119540724081089f74518a96cdabd87d9faab06d475a" };
+    revision_sha256: "d4063d0a3648bdccef7a597a28902a627b23d1974bf58db0d98ad48e16afef96" };
   const refs = ["contract", "disclosure", "internal_control", "business_plan_v25"].map((document, i) =>
     ({ document, revision: i + 1, revision_sha256: asset(20 + i).sha256 }));
   const scenario = { ...use, view: material(row, 3, use.operation),

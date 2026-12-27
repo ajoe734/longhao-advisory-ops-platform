@@ -102,3 +102,24 @@ with TestClient(isolated_app(issuer, AssessmentService(FakeAuthority(), source))
     print(json.dumps(replies))
 PY
 ~~~
+
+## DEV-18 保存與用途提示提案
+
+原讀取欄位保留。唯讀宿主仍僅註冊 GET。組裝持久化後，同一路徑另接受 POST。
+`AssessmentGrant.save_allowed` 預設 false。允許保存時，GET 額外提供
+`saved_version`，初值 0，及同來源的 `saved_choice`，無同源紀錄時為 null。
+POST 以原授權修訂的強 If-Match、Idempotency-Key 及
+`{"version":"0","choice":"trial"}` 保存。choice 限 trial、original、proposal，
+僅記錄試算選擇。version 是十進位字串，對應已保存狀態版。
+伺服器重查登入者、客戶、用途、來源與時點，完整保存兩側原始假設及政策版本。
+相同鍵同內容重播，同鍵異內容 409，來源或狀態版競爭 412。保存不產生調價或升級授權。
+
+用途預設及未知用途均遮蔽。僅在主管機關與公司政策已由可信授權端查證，
+當次 grant 帶有效的 `disclosure_policy` 版本識別且為本人負責案件，
+用途為 other 時才顯示 403 ASSESSMENT_PURPOSE_RESTRICTED。權限取消、
+身份不符或無案件時維持遮蔽。不回傳來源、數值或成本。尚無正式核定版本。
+
+授權端應提供伺服器端 DisclosurePolicy，限正整數 version、approved 嚴格為 true，
+且有時區的 effective_from ≤ 查核時點 < valid_until。字串、草稿、未生效及到期皆遮蔽。
+提示前再次核對登入者。保存沿用該請求的 correlation_id。宿主只在 GET 有 saved_version
+時提供保存操作，每次採用當次讀取的版本，並核對回應的下一版、選擇與 Idempotency-Replayed。

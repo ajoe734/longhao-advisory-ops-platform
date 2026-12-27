@@ -12,8 +12,9 @@ from uuid import UUID
 
 from modules.pantheon_intake.domain import ConflictError, StaleVersionError, ValidationError
 
-from .domain import PortfolioCatalogRecord, wire_time
+from .domain import CatalogReview, PortfolioCatalogRecord, wire_time
 from .listing import DEFAULT_PAUSE_SCOPE
+from .resume_readiness import reopening_reviews
 from .revisions import DESCRIPTION, MATERIAL
 
 # What each decision may fix besides its reason. Anything else is refused, not ignored.
@@ -243,7 +244,7 @@ def _refs(impact: dict[str, Any] | None, group: str) -> list[str] | None:
 
 def approval_details(
     decision: dict[str, Any], classification: str | None, impact: dict[str, Any] | None, now: datetime, *,
-    current_version: int,
+    current_version: int, scheduled_start: datetime | None,
 ) -> dict[str, Any]:
     stated = decision["effective_at"]
     effective_at = now
@@ -258,6 +259,13 @@ def approval_details(
             raise ValidationError(
                 "effective_at must not be backdated", code="catalog_effective_at_in_past", field_name="effective_at",
             )
+    # A successor inherits its predecessor's service decision at its own start.
+    # Starting earlier would skip a scheduled reassessment or reopening.
+    if scheduled_start is not None and effective_at < scheduled_start:
+        raise ConflictError(
+            f"effective_at cannot precede the scheduled approval at {wire_time(scheduled_start)}",
+            code="catalog_effective_at_before_scheduled", field_name="effective_at",
+        )
     details: dict[str, Any] = {"effective_at": wire_time(effective_at)}
     plan = decision["treatment_plan"]
     if classification != MATERIAL:
@@ -282,18 +290,30 @@ def approval_details(
     }
 
 
+def require_reopening_reviews(
+    paused: PortfolioCatalogRecord, successor: PortfolioCatalogRecord,
+) -> tuple[CatalogReview, CatalogReview]:
+    reviews = reopening_reviews(paused, successor)
+    if reviews is None:
+        raise ConflictError(
+            "a research supervisor must verify this revision after the pause",
+            code="catalog_resume_conditions_unmet",
+        )
+    return reviews
+
+
 def reopening_scope(
-    decision: dict[str, Any], paused: PortfolioCatalogRecord, research_review_id: str, impact: dict[str, Any] | None,
+    decision: dict[str, Any], reviews: tuple[CatalogReview, CatalogReview], impact: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Approving a newer revision ends the pause of the old one, so it must say what reopens.
 
     New sales reopen with the approval. Existing services stay as the pause left
     them unless the approver names the verified ones.
     """
-    pause = next(review for review in reversed(paused.reviews) if review.action == "pause")
+    pause, research = reviews
     retained = ((pause.details or {}).get("pause_scope") or DEFAULT_PAUSE_SCOPE)["existing_services"]
     base = {
-        "pause_review_id": pause.id, "research_review_id": research_review_id, "retained_existing_services": retained,
+        "pause_review_id": pause.id, "research_review_id": research.id, "retained_existing_services": retained,
         "service_impact_sha256": decision["service_impact_sha256"], "replay_stale_signals": False,
     }
     if decision["resume_scope"] is None:

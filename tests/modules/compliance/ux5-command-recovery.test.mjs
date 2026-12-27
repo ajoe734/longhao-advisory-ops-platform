@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { assessment, assessmentFields } from "./ux5-policy-fixture.mjs";
 
 const admin = new URL("../../../apps/admin/", import.meta.url);
 const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
@@ -17,13 +18,14 @@ const revision = {
   revision: 1, revision_sha256: "a".repeat(64), state: "submitted", title: "合成素材",
   created_by: "maker", purpose: "event", audience: "members", channel: "event", source_ref: "event-1",
   content: "合成內文", content_evidence: evidence(0), service_scope: "existing_services", decisions: [],
+  valid_from: "2025-01-01T00:00:00Z", valid_until: "2099-12-31T00:00:00Z",
 };
 const material = {
   id: "m1", tenant_id: "tenant", created_by: "maker", version: 2, versions: [revision],
   effective_revision: null, allowed_actions: ["decide_compliance_material"], uses: [], metrics_by_source: [],
 };
 const policy = {
-  ...revision, service_scope: scope, document: "contract", change_summary: "合成修訂",
+  ...revision, ...assessment, service_scope: scope, document: "contract", change_summary: "合成修訂",
   document_evidence: evidence(0), training_evidence: evidence(8), filing_receipt: null, decision: null,
 };
 const line = { service_scope: scope, document: "contract", company_status: "TBD", versions: [policy] };
@@ -175,7 +177,7 @@ for (const policy of [false, true]) {
     assert.equal(find('[name="reason"]').value, fields.reason);
     assert.equal(find('[name="evidence"]').value, "");
     assert.notEqual(find('[name="decision"]').value, "approve");
-    submit(label, { decision: "return", evidence: "新證據" });
+    submit(label, { decision: "return", evidence: "新證據", ...(policy ? {} : { finding_0_location: "第 1 段", finding_0_comment: "合成要求" }) });
     await until(() => posts.length === 2);
     assert.equal(posts[1].version, '"4"');
     assert.notEqual(posts[1].key, posts[0].key);
@@ -265,7 +267,7 @@ for (const policy of [false, true]) {
 test("even an exact use on a later GET cannot prove the original key", async t => {
   const approved = { ...revision, state: "approved", decisions: [{ ...receipt, evidence: evidence(7) }] };
   const view = { ...material, version: 3, versions: [approved], effective_revision: 1,
-    allowed_actions: ["record_compliance_material_use", "revise_compliance_material"] };
+    approval_period: "in_period", allowed_actions: ["record_compliance_material_use", "revise_compliance_material"] };
   const { model, submit, button, posts, uploads, click, text, find, reads } = await mount(t, {
     [path]: view, roles: ["marketing"],
   });
@@ -316,11 +318,11 @@ test("an appended withdrawal cannot resolve the original key when its form disap
 
 test("even the same policy, actor and all three attachments cannot confirm the proposal key", async t => {
   const empty = { ...line, versions: [] };
-  const view = { ...board, lines: [empty], version: 1, allowed_actions: ["propose_compliance_policy"] };
+  const view = { ...board, lines: [empty], version: 1, owned_documents: ["contract"], allowed_actions: ["propose_compliance_policy"] };
   const { model, submit, click, posts, uploads, text, button, reads } = await mount(t, {
     policy: true, roles: ["compliance_reviewer"], "/policies": view,
   });
-  const values = { summary: "修訂", applicability: "適用", impact: "制度影響", filing_note: "送件依據",
+  const values = { ...assessmentFields, summary: "修訂", applicability: "適用", impact: "制度影響", filing_note: "送件依據",
     document: "文件", training: "訓練", filing: "回執" };
   submit("建立制度版本並送審", values);
   await until(() => button("查詢原筆"));
@@ -360,11 +362,13 @@ test("definite rejection and failed attachment do not create an unknown business
 
 test("selecting a similar draft cannot resolve CREATE or a later unknown SUBMIT", async t => {
   const { model, submit, button, posts, click, text, find, uploads } = await mount(t, { roles: ["marketing"], skipOpen: true });
-  const first = { ...revision, created_by: "operator", content_evidence: evidence(1), state: "draft", submitted_at: null };
+  const first = { ...revision, created_by: "operator", content_evidence: evidence(1), state: "draft", submitted_at: null,
+    valid_from: "2025-12-31T16:00:00.000Z", valid_until: "2099-12-30T16:00:00.000Z" };
   const draft = { ...material, version: 1, created_by: "operator", versions: [first],
     allowed_actions: ["revise_compliance_material", "submit_compliance_material"] };
   const input = { title: first.title, purpose: first.purpose, audience: first.audience, channel: first.channel,
-    service_scope: first.service_scope, content: first.content, source_ref: first.source_ref };
+    service_scope: first.service_scope, content: first.content, source_ref: first.source_ref,
+    valid_from: "2026-01-01T00:00", valid_until: "2099-12-31T00:00" };
   await click("新增素材");
   await until(() => button("建立素材草稿"));
   submit("建立素材草稿", input);
@@ -452,4 +456,23 @@ test("switching identity during an evidence upload cannot start the old actor's 
   await delay(20);
   assert.equal(posts.length, 0);
   assert.doesNotMatch(text(), /合成內文|第一次附件|合成依據/);
+});
+
+test("缺核准期間或期間狀態時，舊操作清單不能開放新使用", async t => {
+  const approved = { ...revision, state: "approved", decisions: [{ ...receipt, evidence: evidence(7) }] };
+  const view = { ...material, version: 3, versions: [approved], effective_revision: 1,
+    allowed_actions: ["record_compliance_material_use", "revise_compliance_material"] };
+  const { model, button, posts, uploads, click, text } = await mount(t, { [path]: view, roles: ["marketing"] });
+  const label = "記錄 v1 合成使用";
+  assert.ok(!button(label));
+  assert.match(text(), /有效期待核對/);
+  model[path] = { ...view, approval_period: "in_period", versions: [{ ...approved, valid_until: undefined, title: "合成期間缺漏" }] };
+  await click("重新載入");
+  await until(() => text().includes("合成期間缺漏") && text().includes("核准期間資料不完整"));
+  assert.ok(!button(label));
+  assert.doesNotMatch(text(), /目前可用版/);
+  model[path] = { ...view, approval_period: "in_period" };
+  await click("重新載入");
+  await until(() => button(label));
+  assert.deepEqual([posts.length, uploads.length], [0, 0]);
 });

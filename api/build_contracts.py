@@ -4,6 +4,7 @@ from pathlib import Path
 import json, yaml, re, uuid
 ROOT=Path(__file__).resolve().parents[1]
 OPS=[]
+SHA_PARAM={'type':'string','pattern':'^[a-f0-9]{64}$'}
 def op(module,method,path,oid,req,res,summary,roles,auth='staff',status=200,cas=False,event=None,extra_params=None,codes=None,skip_auto_page=False,etag=True,description=None,success_description=None,response_media_types=('application/json',)):
     OPS.append(dict(module=module,method=method,path=path,operation_id=oid,request=req,response=res,summary=summary,roles=roles.split(','),auth=auth,status=status,compare_and_set=cas,emits=event,extra_params=extra_params or [],codes=codes,skip_auto_page=skip_auto_page,etag=etag,description=description,success_description=success_description,response_media_types=response_media_types))
 # M01
@@ -161,11 +162,11 @@ op('M10','post','/crm/conversions/{conversion_id}/decision','decide_conversion',
 op('M10','post','/crm/suppressions','create_crm_suppression','SuppressionRequest','Suppression','拒絕行銷、客訴或受限狀態暫停銷售觸達','service_agent,sales_supervisor',status=201)
 op('M10','get','/crm/funnel-metrics','get_funnel_metrics',None,'FunnelMetrics','依來源、服務代碼與 cohort 檢視轉換／留存','sales_supervisor,marketing')
 op('M10','get','/crm/sources/{source_code}','get_crm_source',None,'CrmSourceView','查詢單一來源的版本、預覽及可見商機','sales,sales_supervisor',etag=False)
-op('M10','post','/crm/sources/{source_code}/rules','change_crm_source_rule','CrmSourceRuleCommand','CrmSourceRule','建立草稿、模擬、退回及獨立核准來源版本','sales_supervisor',cas=True)
+op('M10','post','/crm/sources/{source_code}/rules','change_crm_source_rule','CrmSourceRuleCommand','CrmSourceRule','建立與修改草稿、試算、抽樣送覆核、退回及獨立核准來源版本','sales_supervisor',cas=True)
 op('M10','post','/crm/sources/{source_code}/generations','generate_crm_source','CrmSourceGenerate','CrmSourceGeneration','使用來源事件時點有效版本篩選及公平分派','sales_supervisor',status=201,cas=True)
 op('M10','get','/crm/sources/{source_code}/cohorts','get_crm_source_cohorts',None,'CrmSourceCohorts','比較同來源、方案、版本及期間客群的成熟樣本','sales_supervisor,marketing',etag=False)
 op('M10','get','/crm/opportunities/{opportunity_id}/source-case','get_crm_source_case',None,'CrmSourceCase','查詢來源商機、固定方案、原契約及歸因','sales,sales_supervisor')
-op('M10','post','/crm/opportunities/{opportunity_id}/source-case','change_crm_source_case','CrmSourceCaseCommand','CrmSourceCase','記錄固定方案、聯絡結果或結束本次商機','sales',cas=True)
+op('M10','post','/crm/opportunities/{opportunity_id}/source-case','change_crm_source_case','CrmSourceCaseCommand','CrmSourceCase','記錄聯絡結果、送需求評估、提出固定方案、結束本次機會或更正分類','sales,sales_supervisor',cas=True)
 # M11
 op('M11','get','/ownership/company-pool','list_company_pool',None,'PoolEntryPage','查看可重新開發的公司客戶池','sales,sales_supervisor')
 op('M11','post','/customers/{customer_id}/maintenance-assignments','assign_maintenance_owner','MaintenanceAssignmentRequest','MaintenanceAssignment','指定維護責任與有效期間，不直接給獎金','sales_supervisor',status=201,cas=True)
@@ -201,13 +202,32 @@ op('M13','get','/service-cases/{case_id}','get_service_case',None,'ServiceCase',
 op('M13','post','/service-cases/{case_id}/interactions','add_case_interaction','CaseInteractionCreate','CaseInteraction','記錄跨渠道互動與原始內容證據','service_agent','customer',201,True)
 op('M13','post','/service-cases/{case_id}/assignment','assign_service_case','AssignmentRequest','ServiceCase','客服承辦人與業務維護人分離','service_supervisor',cas=True)
 op('M13','post','/service-cases/{case_id}/escalations','escalate_service_case','CaseEscalationRequest','ServiceCase','升級分析師、財會或法遵並限制敏感資料','service_agent',cas=True)
-op('M13','post','/service-cases/{case_id}/response-drafts','draft_service_response','ResponseDraftRequest','ResponseDraft','LLM 僅使用獲准知識與既有案件資訊起草','service_agent',status=202,cas=True)
+op('M13','post','/service-cases/{case_id}/response-drafts','draft_service_response','ResponseDraftRequest','ResponseDraft','標準回覆由獲准知識起草；專業說明由指派顧問引用正式研究撰寫',service_case_readers,status=202,cas=True)
 op('M13','post','/service-cases/{case_id}/resolution','resolve_service_case','CaseResolutionRequest','ServiceCase','記錄解決方式及客戶告知證據',service_case_readers,cas=True,
    description='投資問題及申訴由已指派且資格有效的專責結案；一般案件沿用客服角色。')
 op('M13','post','/service-cases/{case_id}/reopen','reopen_service_case','ReasonRequest','ServiceCase','客戶回覆或未解決問題重新開案','service_agent','customer',cas=True)
 op('M13','get','/service-cases/{case_id}/fulfillments','list_service_fulfillments',None,'ServiceFulfillmentPage','查詢本案契約履約與工時證據',service_case_readers,etag=False,skip_auto_page=True,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}])
-op('M13','post','/service-cases/{case_id}/fulfillments','record_service_fulfillment','ServiceFulfillmentRequest','ServiceFulfillment','記錄實際工時、合約服務、核准研究及成果','service_agent,analyst',status=201,cas=True,event='support.service_fulfilled')
+op('M13','post','/service-cases/{case_id}/fulfillments','record_service_fulfillment','ServiceFulfillmentRequest','ServiceFulfillment','記錄實際工時、合約服務、核准研究及成果',service_case_readers,status=201,cas=True,event='support.service_fulfilled')
+# UX5-SERVICE S14.1 to S14.3
+op('M13','get','/service-schedule','list_service_schedule',None,'ServiceSchedulePage','到期契約義務、承辦資格容量與可約時段',service_case_readers,etag=False,skip_auto_page=True,
+   extra_params=[{'in':'query','name':'view','required':False,'schema':{'type':'string','enum':['open','unscheduled','waiting_customer','blocked','ended'],'default':'open'}},
+     {'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}],
+   description='source_state 不是 complete 時，清單不完整，不得顯示為沒有到期工作。專責顧問只看到指派給自己的義務。')
+op('M13','get','/service-cases/{case_id}/annual-review','get_annual_review',None,'ServiceAnnualReview','原到期日、約定與改期歷程',service_case_readers)
+op('M13','post','/service-cases/{case_id}/annual-review','update_annual_review','ServiceAnnualReviewUpdate','ServiceAnnualReview','記錄約定、改期或已送達但未回覆，不改原到期日','service_agent,service_supervisor',cas=True)
+op('M13','post','/service-cases/{case_id}/progress','save_case_progress','CaseProgressRequest','ServiceCase','保存查明事實、分類與下一步，不自動結案',service_case_readers,cas=True)
+op('M13','post','/service-cases/{case_id}/returns','return_service_case','CaseReturnRequest','ServiceCase','覆核者指出具體缺漏並退回承辦','service_supervisor',cas=True)
+op('M13','post','/service-cases/{case_id}/original-case','link_original_case','CaseOriginalRequest','ServiceCase','客服確認同一客戶的同一問題後關聯原案，保留本案原話與收件時間','service_agent',cas=True)
+op('M13','post','/service-cases/{case_id}/research-requests','request_case_research','CaseResearchRequest','ServiceCase','新個別建議送研究，未發布前不得結案','analyst',cas=True)
+op('M13','post','/service-cases/{case_id}/fulfillments/{fulfillment_id}/corrections','correct_fulfillment_time','FulfillmentCorrectionRequest','ServiceFulfillment','原執行人附理由校正工時，保留原值',service_case_readers,status=201,cas=True)
+op('M13','get','/service-cases/{case_id}/costs','get_service_costs',None,'ServiceCosts','本案實際投入、共同成本分攤與預算暫估差異','service_supervisor',etag=False,
+   extra_params=[{'in':'query','name':'revision','required':False,'schema':SHA_PARAM,'description':'重讀先前查閱過的成本版本。'}])
+op('M13','get','/service-activities','list_service_activities',None,'ServiceActivityPage','會員活動、出席、缺席與後續聯絡意願','service_agent,service_supervisor',etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}])
+op('M13','post','/service-activities','create_service_activity','ServiceActivityCreate','ServiceActivity','關聯正式研究、合格會員與預算；不得建立對未簽約大眾的活動','service_agent',status=201)
+op('M13','post','/service-activities/{activity_id}/attendance','record_activity_attendance','ActivityAttendanceRequest','ServiceActivity','依簽到或平台紀錄登錄出席與聯絡意願，保留各次修正','service_agent',cas=True)
+op('M13','post','/service-activities/{activity_id}/cancellation','cancel_service_activity','ActivityCancellationRequest','ServiceActivity','停止不適當安排；已有人出席時不得取消','service_agent',cas=True)
 # M14
 op('M14','post','/finance/invoices','create_invoice','InvoiceCreate','Invoice','依契約、稅務代碼與服務期建立應收','finance_operator',status=201)
 op('M14','post','/finance/payment-intents','create_payment_intent','PaymentIntentCreate','PaymentIntent','建立支付意圖；簽約前後款項保持獨立狀態','finance_operator','customer',201)
@@ -310,7 +330,7 @@ add('RegistrationReviewWorkspace',{'registration_id':U,'tenant_id':U,'customer_i
  'customer_messages':nullable(obj({'status':enum('available','unavailable'),'items':arr(obj({'case_id':U,'state':string(maxlen=40),'category':string(maxlen=80),'opened_at':T}),0,200)}))},
  d='answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。doubts 是本版尚未釐清、目前也沒有向客戶追問的疑點，來自已取消申辦的更正要求（correction_request_id）或公司承接退回（decision_id）。doubts 不為空時本版不能完成核對，只有新版核對完成才解除。company_returns 是承接人以客戶資料退回的決定。兩者只提供給可作結論的角色。conflicts 的 kept_version 是被牴觸的已收版本，未保存該版時為 null。')
 add('Customer360Source',{'source':enum('contracts','profile','portfolios','signals','opportunities','services','finance'),'source_status':enum('available','degraded','stale'),'last_success_at':nullable(T),'items':nullable(arr({'type':'object','additionalProperties':True},0,200)),'error_code':nullable(string(maxlen=100))})
-add('Customer360',{'customer':ref('Customer'),'sources':arr(ref('Customer360Source'),0,10),'identity_review':obj({'pending':B,'case_ids':arr(U,0,200)})})
+add('Customer360',{'customer':ref('Customer'),'sources':arr(ref('Customer360Source'),0,10),'identity_review':obj({'pending':B,'case_ids':arr(U,0,200)}),'specialist_handling':{**B,'description':'部分申辦事項由專責單位處理中。只提供是否，不含結論、原因、案件或申辦編號。'}})
 # M02
 add('PackageCreate',{'package_code':string(maxlen=80),'version_label':string(maxlen=40),'documents':arr(ref('DocumentRef'),1,20),'service_codes':arr(string(maxlen=80),1,20),'effective_from':T,'acceptance_terms_version':string('客戶簽署為申請，公司承諾另行記錄；條款需核定',80)})
 resource('ContractPackage',{'package_code':string(maxlen=80),'version_label':string(maxlen=40),'documents':arr(ref('DocumentRef'),1,20),'state':enum('draft','approved','retired'),'approved_by':nullable(U),'effective_from':T,'acceptance_terms_version':string(maxlen=80)})
@@ -625,14 +645,91 @@ S['CaseEscalationRequest']['properties']['target_actor_id']=nullable(U)
 S['CaseInteractionCreate']['properties']['external_message_id']=nullable(string(maxlen=200))
 add('ServiceEligibleHandler',{'actor_id':U,'label':string(maxlen=160)})
 add('ServiceFulfillmentRequest',{'occurred_at':T,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME,'outcome_summary':string(maxlen=2000),
-    'publication_id':nullable(U),'contract_service_id':nullable(U)},['occurred_at','minutes_spent','outcome','outcome_summary'])
-add('ServiceFulfillment',{'id':U,'case_id':U,'contract_id':U,'contract_service_id':U,'entitlement_id':U,'performed_by':U,
+    'publication_id':nullable(U),'contract_service_id':nullable(U),'work_source_id':nullable(string(maxlen=200)),
+    'time_correction_reason':nullable(string(maxlen=400))},['occurred_at','minutes_spent','outcome','outcome_summary'])
+add('ServiceFulfillment',{'id':U,'case_id':U,'contract_id':nullable(U),'contract_service_id':nullable(U),'entitlement_id':nullable(U),'performed_by':U,
     'occurred_at':T,'recorded_at':T,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME,'outcome_summary':string(maxlen=2000),
-    'publication_id':nullable(U),'report_version_id':nullable(U)})
+    'publication_id':nullable(U),'report_version_id':nullable(U),'work_source_id':nullable(string(maxlen=200)),
+    'source_minutes':nullable(SERVICE_MINUTES),'correction_reason':nullable(string(maxlen=400)),'corrects_id':nullable(U),'superseded_by':nullable(U),
+    'allowed_actions':arr(enum('correct_fulfillment_time'),0,1)},d='allowed_actions 逐筆計算；只有原執行人可校正自己尚未被取代的紀錄。')
 page('ServiceFulfillmentPage','ServiceFulfillment')
+# UX5-SERVICE. The case keeps its own words and references. Owning modules supply the current state.
+S['ServiceCaseCreate']['properties'].update({'delivery_id':nullable(U),'activity_id':nullable(U)})
+CASE_CATEGORY,CASE_PRIORITY,CASE_STATE=(S['ServiceCase']['properties'][name] for name in ('category','priority','state'))
+OWNER_STATE=string('權責模組目前狀態；unavailable 表示暫時讀不到，不代表沒有。',40)
+WHOLE={'type':'integer','minimum':0}
+add('CaseEvent',{'action':string(maxlen=40),'occurred_at':T,'actor_id':U,'target_queue':nullable(S['CaseEscalationRequest']['properties']['target_queue']),
+    'restricted':B,'reason_code':nullable(string(maxlen=80)),'note':nullable(string(maxlen=4000)),
+    'next_step':nullable(string(maxlen=400)),'next_step_due_at':nullable(T)},d='受限事項只顯示已轉交及對象，不含原因。')
+add('CaseResolutionRecord',{'resolution_code':string(maxlen=80),'resolution_summary':string(maxlen=4000),'resolved_by':U,'resolved_at':T,
+    'customer_notice_evidence_id':U,'linked_refund_id':nullable(U),'follow_up_due_at':nullable(T)})
+add('CaseResearchState',{'question':string(maxlen=2000),'scope':string(maxlen=1000),'state':enum('pending','answered'),'requested_by':U,'requested_at':T,
+    'previous_publication_id':nullable(U),'publication_id':nullable(U),'answered_at':nullable(T)})
+add('CaseResearch',{'publication_id':nullable(U),'state':nullable(OWNER_STATE),'title':nullable(string(maxlen=200)),'report_version_id':nullable(U),
+    'valid_until':nullable(T),'withdrawal_reason':nullable(string(maxlen=80)),'review_case_id':nullable(U),
+    'replacement_publication_id':nullable(U),'request':nullable(ref('CaseResearchState'))},d='publication_id 保留客戶當時收到的版本；更正版另列於 replacement_publication_id。')
+add('RelatedCase',{'id':U,'case_number':string(maxlen=80),'relation':enum('original','joined','possible_duplicate'),'subject':string(maxlen=200),
+    'state':CASE_STATE,'intake_channel':enum('web','line','email','phone','onsite'),'created_at':T})
+add('WorkSession',{'source_id':string(maxlen=200),'performed_by':U,'occurred_at':T,'minutes':SERVICE_MINUTES,'recorded':B},d='通話或會議紀錄量得的時間；頁面停留時間不是來源。')
+add('ServiceCaseContext',{'description':string(maxlen=12000),'original_content_asset_id':nullable(U),'events':arr(ref('CaseEvent'),0,5000),
+    'resolutions':arr(ref('CaseResolutionRecord')),'progress':nullable(ref('CaseEvent')),
+    'contract':nullable(obj({'id':U,'state':OWNER_STATE,'ended_at':nullable(T)})),'payment':nullable(obj({'id':U,'state':OWNER_STATE})),
+    'refund':nullable(obj({'id':nullable(U),'state':OWNER_STATE})),
+    'delivery':nullable(obj({'id':U,'state':OWNER_STATE,'affected_at':T,'recovered_at':nullable(T)})),
+    'research':nullable(ref('CaseResearch')),'related_cases':arr(ref('RelatedCase')),'work_sessions':nullable(arr(ref('WorkSession'))),
+    'activity':nullable(obj({'id':U,'title':string(maxlen=200),'scheduled_at':T,'state':enum('planned','cancelled')}))},
+    d='只在員工讀取單一案件時提供，會員介面不含此欄位。')
+S['ServiceCase']['properties']['context']=ref('ServiceCaseContext')
+add('CaseProgressRequest',{'note':string(maxlen=4000),'next_step':string(maxlen=400),'next_step_due_at':nullable(T),'category':nullable(CASE_CATEGORY),
+    'priority':nullable(CASE_PRIORITY),'contract_id':nullable(U),'payment_id':nullable(U)},['note','next_step'])
+add('CaseReturnRequest',{'reason_code':string(maxlen=80),'note':string(maxlen=4000)})
+add('CaseOriginalRequest',{'original_case_id':U,'reason_code':string(maxlen=80)})
+add('CaseResearchRequest',{'question':string(maxlen=2000),'scope':string(maxlen=1000)})
+add('FulfillmentCorrectionRequest',{'minutes_spent':SERVICE_MINUTES,'reason':string(maxlen=400)})
+REVIEW_ACTION=enum('scheduled','rescheduled','no_response')
+add('ServiceAnnualReviewUpdate',{'action':REVIEW_ACTION,'appointment_at':T,'reason':string(maxlen=200),'notice_id':U},['action'])
+add('ServiceAnnualReviewStep',{'action':enum('scheduled','rescheduled','no_response','completed','declined'),'actor_id':U,'recorded_at':T,'assignee_id':nullable(U),
+    'appointment_at':nullable(T),'reason':nullable(string(maxlen=200)),'notice_id':nullable(U),'fulfillment_id':nullable(U)})
+REVIEW_STATUS=enum('pending','scheduled','rescheduled','no_response','completed','declined')
+add('ServiceAnnualReview',{'case_id':U,'version':POS,'case_state':CASE_STATE,'assignee_id':nullable(U),'contract_id':U,'contract_service_id':U,
+    'obligation_id':string(maxlen=200),'cycle_id':string(maxlen=200),'source_version':POS,'event_id':U,'initial_due_at':T,'status':REVIEW_STATUS,
+    'corrections':arr(obj({'event_id':U,'source_version':POS,'due_at':T,'reason':string(maxlen=200)})),'history':arr(ref('ServiceAnnualReviewStep'),0,5000)})
+add('ServiceScheduleItem',{'case_id':U,'version':POS,'case_state':CASE_STATE,'customer_id':U,'contract_id':U,'obligation_id':string(maxlen=200),
+    'cycle_id':string(maxlen=200),'purpose':string(maxlen=200),'views':arr(enum('open','unscheduled','waiting_customer','blocked','ended'),1,5),
+    'review_status':REVIEW_STATUS,'initial_due_at':T,'due_at':T,'service_ends_at':T,'appointment_at':nullable(T),'last_reason':nullable(string(maxlen=200)),
+    'assignee_id':nullable(U),'assignee_qualified':nullable(B),
+    'capacity':enum('open','exceeded','unassigned','unqualified','unavailable','closed'),'open_slots':arr(T,0,20),
+    'entitlement':obj({'id':U,'used_count':WHOLE}),'publication_id':nullable(U)})
+add('ServiceSchedulePage',{'items':arr(ref('ServiceScheduleItem'),0,200),'next_cursor':nullable(string(maxlen=1024)),'as_of':T,'total_estimate':WHOLE,
+    'source_state':enum('complete','incomplete','unavailable'),'missing_obligations':nullable(WHOLE)})
+COST_GAP=string('仍缺的成本依據。',80)
+add('ServiceCostAllocation',{'activity_id':string(maxlen=200),'source_id':string(maxlen=200),'version':POS,'policy_version':string(maxlen=200),'share_labor':B,
+    'amount':nullable(DEC),'budget':nullable(DEC),'estimate':nullable(DEC),'weight':WHOLE,'denominator':WHOLE,'share':nullable(DEC),'basis_sha256':SHA})
+add('ServiceCostItem',{'fulfillment_id':U,'version':POS,'contract_id':nullable(U),'contract_service_id':nullable(U),'entitlement_id':nullable(U),'performed_by':U,
+    'occurred_at':T,'recorded_at':T,'minutes_spent':SERVICE_MINUTES,
+    'rate':nullable(obj({'source_id':string(maxlen=200),'version':POS,'per_minute':DEC,'valid_from':T,'valid_until':T})),
+    'allocations':arr(ref('ServiceCostAllocation')),'labor':nullable(DEC)})
+add('ServiceCosts',{'case_id':U,'customer_id':nullable(U),'method':string(maxlen=80),'finance_version':nullable(POS),'currency':nullable({'type':'string','pattern':'^[A-Z]{3}$'}),
+    'status':enum('actual','estimated','unknown'),'gaps':arr(COST_GAP,0,20),'budget':nullable(DEC),'estimate':nullable(DEC),
+    'items':arr(ref('ServiceCostItem'),0,5000),'total':nullable(DEC),'revision':nullable(SHA)},d='estimated 只表示共同費用未結；total 在全部依據齊備前為 null。')
+ATTENDANCE,FOLLOW_UP=enum('attended','absent','unknown'),enum('granted','declined','unknown')
+ATTENDANCE_FACT={'attendance':ATTENDANCE,'follow_up':FOLLOW_UP,'contact_consent_id':nullable(U)}
+add('ActivityAttendanceRevision',{**ATTENDANCE_FACT,'reason':string(maxlen=400),'evidence_asset_id':U,'recorded_by':U,'recorded_at':T})
+add('ActivityParticipant',{'customer_id':U,'contract_id':U,'contract_service_id':U,'entitlement_id':U,**ATTENDANCE_FACT,
+    'revisions':arr(ref('ActivityAttendanceRevision'))})
+resource('ServiceActivity',{'state':enum('planned','cancelled'),'title':string(maxlen=200),'scheduled_at':T,'publication_id':U,'report_version_id':U,'budget':ref('Money'),
+    'participants':arr(ref('ActivityParticipant'),1,500),'attended_count':WHOLE,'absent_count':WHOLE,'unknown_count':WHOLE,'cancel_reason':nullable(string(maxlen=400))})
+page('ServiceActivityPage','ServiceActivity')
+add('ServiceActivityCreate',{'title':string(maxlen=200),'scheduled_at':T,'publication_id':U,'budget':ref('Money'),
+    'participants':arr(obj({'customer_id':U,'contract_id':U,'contract_service_id':nullable(U)},['customer_id','contract_id']),1,500)})
+add('ActivityAttendanceRequest',{'customer_id':U,'attendance':ATTENDANCE,'follow_up':FOLLOW_UP,'evidence_asset_id':U,'reason':string(maxlen=400),
+    'contact_consent_id':nullable(U)},['customer_id','attendance','follow_up','evidence_asset_id','reason'])
+add('ActivityCancellationRequest',{'reason':string(maxlen=400)})
 
-add('ResponseDraftRequest',{'knowledge_version':string(maxlen=80),'approved_source_refs':arr(U,1,30),'intent':enum('status','procedure','approved_report_explanation','billing_explanation'),'requested_tone':enum('professional','concise'),'model_policy_version':string(maxlen=80)})
-resource('ResponseDraft',{'case_id':U,'state':enum('queued','drafted','requires_human','blocked','failed'),'text':nullable(string(maxlen=12000)),'citations':arr(U,0,30),'model_version':string(maxlen=100),'prompt_version':string(maxlen=100),'contains_new_investment_judgment':B,'send_authorized':{'type':'boolean','const':False}})
+add('ResponseDraftRequest',{'knowledge_version':string(maxlen=80),'approved_source_refs':arr(U,1,30),'intent':enum('status','procedure','approved_report_explanation','billing_explanation'),'requested_tone':enum('professional','concise'),'model_policy_version':string(maxlen=80),
+    'text':string('指派承辦人撰寫的回覆；未提供時由標準知識起草。',8000),'publication_id':nullable(U),'contains_new_advice':B},
+    ['knowledge_version','approved_source_refs','intent','requested_tone','model_policy_version'])
+resource('ResponseDraft',{'case_id':U,'state':enum('queued','drafted','requires_human','blocked','failed'),'text':nullable(string(maxlen=12000)),'citations':arr(U,0,30),'model_version':string(maxlen=100),'prompt_version':string(maxlen=100),'contains_new_investment_judgment':B,'publication_id':nullable(U),'send_authorized':{'type':'boolean','const':False}})
 add('CaseResolutionRequest',{'resolution_code':string(maxlen=80),'resolution_summary':string(maxlen=4000),'customer_notice_evidence_id':U,'linked_refund_id':nullable(U),'follow_up_due_at':nullable(T)},['resolution_code','resolution_summary','customer_notice_evidence_id'])
 # M14
 add('InvoiceLineCreate',{'contract_service_id':U,'service_code':string(maxlen=80),'service_period_start':D,'service_period_end':D,'quantity':{'type':'integer','minimum':1},'untaxed_service_amount':ref('Money'),'tax_amount':ref('Money'),'tax_code':string(maxlen=40),'tax_mapping_version':string(maxlen=80)})
@@ -673,7 +770,7 @@ op('M11','get','/customers/{customer_id}/ownership-history','get_ownership_histo
 op('M12','get','/commissions/payout-batches/{batch_id}','get_commission_payout_batch',None,'PayoutBatch','查詢薪酬匯出、核准及接收狀態','payroll_operator,commission_approver')
 op('M12','post','/commissions/payout-batches/{batch_id}/approval','approve_commission_payout_batch','Decision','PayoutBatch','薪酬輸出由不同人核准與原run控制總額對比','commission_approver',cas=True)
 op('M12','post','/commissions/payout-batches/{batch_id}/acknowledgement','acknowledge_commission_payout_batch','PayoutAckRequest','PayoutBatch','記錄薪酬接收結果，部分成功不重複發放','payroll_adapter','integration',202)
-op('M13','get','/service-response-drafts/{draft_id}','get_service_response_draft',None,'ResponseDraft','取回LLM草稿及引用供客服覆核','service_agent')
+op('M13','get','/service-response-drafts/{draft_id}','get_service_response_draft',None,'ResponseDraft','取回草稿及引用供客服覆核或原撰稿人查閱',service_case_readers)
 op('M14','get','/finance/revenue-runs/{run_id}','get_revenue_run',None,'RevenueRun','檢視收入攤認批次與控制總額','finance_operator,finance_checker')
 op('M14','post','/finance/revenue-runs/{run_id}/approval','approve_revenue_run','RevenueApprovalRequest','RevenueRun','異人核准攤認批次，核准後才能過帳及產生獎金基礎','finance_checker',cas=True)
 op('M14','get','/finance/refunds/{refund_id}','get_refund',None,'Refund','查詢退款、對帳與收入沖回進度','finance_operator,service_agent,finance_checker,refund_service')
@@ -902,22 +999,38 @@ audit_roles = 'internal_auditor'
 audit_owner = 'control_remediation_owner'
 audit_event = 'audit.plan_changed'
 audit_cursor = [{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/Cursor'}]
-op('M14','get','/audit/workspace','get_audit_workspace',None,'AuditWorkspace','檢視本人稽核計畫或被指派的缺失',f'{audit_roles},{audit_owner}',etag=False,extra_params=audit_cursor)
+op('M14','get','/audit/workspace','get_audit_workspace',None,'AuditWorkspace','檢視本人稽核計畫或被指派的缺失',f'{audit_roles},{audit_owner},compliance_supervisor',etag=False,extra_params=audit_cursor)
 op('M14','post','/audit/plans','create_audit_plan','AuditPlanRequest','AuditPlanDetail','建立年度／專案計畫並提出精確資料範圍',audit_roles,status=201,event=audit_event)
 op('M14','get','/audit/plans/{plan_id}','get_audit_plan',None,'AuditPlanDetail','查詢授權計畫、樣本、底稿、缺失與董事會報告',audit_roles)
-op('M14','post','/audit/plans/{plan_id}/approval','approve_audit_plan','AuditReason','AuditPlanDetail','指定的異人內稽核定精確資料範圍',audit_roles,cas=True,event=audit_event)
-op('M14','get','/audit/plans/{plan_id}/source-events','list_audit_plan_source_events',None,'AuditScopedSourceList','在核准主體及期間內找可抽樣的原始稽核事件',audit_roles,etag=False,extra_params=audit_cursor)
+op('M14','patch','/audit/plans/{plan_id}','revise_audit_plan','AuditPlanRequest','AuditPlanDetail','主查修正尚未核定的計畫草案並保留退回歷程',audit_roles,cas=True,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/approval','approve_audit_plan','AuditPlanApprovalRequest','AuditPlanDetail','指定的異人內稽核定精確資料範圍或退回修正',audit_roles,cas=True,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/amendments','amend_audit_plan','AuditPlanAmendmentRequest','AuditPlanDetail','依已核定或執行中計畫另立關聯變更／緊急版本並揭露資源影響',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/population','get_audit_plan_population',None,'AuditPopulationBasis','檢視計畫的完整母體證明、鎖定樣本依據與最初缺口歷程',audit_roles)
+op('M14','post','/audit/plans/{plan_id}/population-gaps','record_audit_population_gap','AuditPopulationGapRequest','AuditPlanDetail','由來源驗證母體缺口並留存不可變要求補足紀錄',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/access-requests','request_audit_access','AuditAccessRequestCreate','AuditPlanDetail','計畫主查申請限目的及範圍之受限證據調閱權限',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/access-requests','list_audit_access_requests',None,'AuditAccessRequestList','查閱受限證據調閱申請與核定歷程',f'{audit_roles},compliance_supervisor')
+op('M14','post','/audit/plans/{plan_id}/access-requests/{request_id}/decision','decide_audit_access','AuditAccessRequestDecision','AuditAccessRequestList','具權限且非申請人之主管核定或駁回限目的調閱申請','compliance_supervisor',cas=True,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/source-events','list_audit_plan_source_events',None,'AuditScopedSourceList','在核准主體及期間內找可抽樣的原始稽核事件',audit_roles,etag=False,
+   extra_params=audit_cursor+[{'name':'recheck_finding_id','in':'query','required':False,'schema':U,
+      'description':'指定待複查缺失時，僅供已獲計畫授權的獨立複查員查詢最新改善提交後同主體的受限事件。'}])
 op('M14','post','/audit/plans/{plan_id}/samples','sample_audit_evidence','AuditSamplingRequest','AuditPlanDetail','選樣並保存原始事件快照與實際工時',audit_roles,cas=True,status=201,event=audit_event)
 op('M14','get','/audit/plans/{plan_id}/samples/{sample_id}/evidence','read_audit_sample_evidence',None,'AuditSourceSnapshot','唯讀查閱核准範圍內的精確版本證據',audit_roles,etag=False)
 op('M14','post','/audit/plans/{plan_id}/evidence-pack','seal_audit_evidence_pack','AuditReason','AuditPlanDetail','封存證據索引、工時與查核範圍',audit_roles,cas=True,event=audit_event)
-op('M14','post','/audit/plans/{plan_id}/workpapers','create_audit_workpaper','AuditWorkpaperRequest','AuditPlanDetail','新增底稿並連到計畫中已選取的證據',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/workpapers','create_audit_workpaper','AuditWorkpaperRequest','AuditPlanDetail','新增底稿並連到計畫中已選取的證據或原證據缺失',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses','list_audit_workpaper_responses',None,'AuditWorkpaperResponses','查詢底稿上的責任單位補充說明',f'{audit_roles},{audit_owner}')
+op('M14','post','/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses','respond_audit_workpaper','AuditWorkpaperResponseRequest','AuditWorkpaperResponseReceipt','責任單位針對底稿缺口新增補充說明或明示原紀錄不存在',audit_owner,cas=True,status=201,event=audit_event)
 op('M14','post','/audit/plans/{plan_id}/findings','create_audit_finding','AuditFindingRequest','AuditPlanDetail','指派有期限的分級缺失並連結底稿',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/recurrence','create_audit_recurrence_finding','AuditFindingRequest','AuditPlanDetail','針對已結案缺失另立關聯再發缺失並保留原結案依據',audit_roles,cas=True,status=201,event=audit_event)
 op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/remediation','submit_audit_remediation','AuditRemediationRequest','AuditFindingReceipt','責任單位提交或補正其缺失證據',audit_owner,cas=True,event=audit_event)
 op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/review','review_audit_finding','AuditFindingReview','AuditPlanDetail','由指定獨立內稽依精確證據退修或結案',audit_roles,cas=True,event=audit_event)
-op('M14','post','/audit/plans/{plan_id}/reports','issue_audit_report','AuditReason','AuditPlanDetail','留存可回溯範圍、樣本、底稿、缺失及工時的董事會報告',audit_roles,cas=True,status=201,event=audit_event)
+op('M14','get','/audit/plans/{plan_id}/findings/{finding_id}/extensions','list_audit_finding_extensions',None,'AuditFindingExtensions','查詢缺失展延申請與核定歷程',f'{audit_roles},{audit_owner}')
+op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/extensions','request_audit_finding_extension','AuditFindingExtensionRequest','AuditFindingExtensionReceipt','責任單位申請缺失改善展延並保留原期限及逾期事實',audit_owner,cas=True,status=201,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/findings/{finding_id}/extensions/{extension_id}/decision','decide_audit_finding_extension','AuditFindingExtensionDecision','AuditFindingExtensionReceipt','指定獨立內稽核定或駁回缺失改善展延',audit_roles,cas=True,event=audit_event)
+op('M14','post','/audit/plans/{plan_id}/reports','issue_audit_report','AuditReportRequest','AuditPlanDetail','留存可回溯範圍、樣本、底稿、缺失、指標及工時的董事會報告',audit_roles,cas=True,status=201,event=audit_event)
 
 def audit_text(length):
     return {**string(maxlen=length), 'minLength':1}
+op('M14','post','/audit/plans/{plan_id}/report-deliveries','record_audit_report_delivery','AuditReportDeliveryRequest','AuditPlanDetail','依報告雜湊分別登錄董事會或申報送件與收件證明',audit_roles,cas=True,status=201,event=audit_event)
 def audit_entries(name):
     return {'type':'array','items':ref(name)}
 audit_nonnegative = {'type':'integer','minimum':0}
@@ -926,13 +1039,48 @@ audit_finding_status = enum('open','submitted','returned','closed')
 audit_severity = enum('low','medium','high','critical')
 audit_unit = enum('finance','customer_service')
 audit_plan_kind = enum('annual','project')
-audit_resource_type = enum('invoice','payment','settlement_import','reconciliation_item','revenue_run','refund','accounting_export','control_exception','evidence_export')
+audit_outcomes = enum('denied','failed','success')
+audit_resource_type = enum(
+    'invoice','payment','settlement_import','reconciliation_item','revenue_run','refund',
+    'accounting_export','control_exception','evidence_export',
+    'research_report','publication_batch','member_portfolio','customer_profile',
+    'subscription_contract','aml_case','access_role','compliance_rule',
+)
 add('AuditPlanScope',{'aggregate_type':audit_resource_type,'aggregate_id':U})
-add('AuditPlanRequest',{'kind':audit_plan_kind,'title':audit_text(160),'objective':audit_text(2000),'period_start':D,'period_end':D,
-    'scopes':{**arr(ref('AuditPlanScope'),1,30),'uniqueItems':True},'reviewer_id':U})
+audit_plan_req_required = ['kind','title','objective','period_start','period_end','scopes','reviewer_id']
+audit_plan_req_props = {'kind':audit_plan_kind,'title':audit_text(160),'objective':audit_text(2000),'period_start':D,'period_end':D,
+    'scopes':{**arr(ref('AuditPlanScope'),1,30),'uniqueItems':True},'reviewer_id':U,
+    'legal_entity':audit_text(160),'sampling_method':audit_text(500),'resources':audit_text(2000),
+    'schedule':audit_text(2000),'exclusion_reason':audit_text(2000),
+    'supersedes_plan_id':U,'resource_impact':audit_text(2000)}
+add('AuditPlanRequest',audit_plan_req_props,audit_plan_req_required)
+add('AuditPlanAmendmentRequest',{**{k:v for k,v in audit_plan_req_props.items() if k != 'supersedes_plan_id'}},['resource_impact'])
+add('AuditReportDeliveryRequest',{'report_id':U,'report_sha256':SHA,'channel':enum('board','filing'),
+    'stage':enum('sent','received'),'reference':audit_text(160),'asset_id':U})
+add('AuditReportDelivery',{**S['AuditReportDeliveryRequest']['properties'],'id':U,'actor_id':U,'at':T,'sha256':SHA})
+add('AuditReportRequest',{'note':audit_text(2000),'interim':B,'due_start':D,'due_end':D},['note'])
 add('AuditReason',{'note':audit_text(2000)})
+add('AuditPlanApprovalRequest',{'note':audit_text(2000),'decision':enum('approve','return')},['note'])
+add('AuditPlanReturnEntry',{'id':U,'actor_id':U,'at':T,'scope_sha256':SHA,'note':audit_text(2000)})
+add('AuditPopulationGapRequest',{'note':audit_text(2000)})
+add('AuditPopulationGapEntry',{'id':U,'at':T,'actor_id':U,'code':audit_text(80),
+    'missing_outcomes':arr(audit_outcomes,0,3),'missing_scopes':arr(ref('AuditPlanScope'),0,30),
+    'outcome_counts':{'type':'object','additionalProperties':{'type':'integer','minimum':0}},
+    'source_version':nullable(audit_text(160)),'note':audit_text(2000),'sha256':SHA},
+    ['id','at','actor_id','code','missing_outcomes','outcome_counts','source_version','note','sha256'])
+add('AuditPopulationBasis',{'plan_id':U,'version':POS,'state':audit_workflow,'policy_status':enum('TBD'),
+    'population':nullable({'type':'object','additionalProperties':True}),
+    'sample_lock':nullable({'type':'object','additionalProperties':True}),
+    'population_gaps':audit_entries('AuditPopulationGapEntry')})
+add('AuditAccessRequestCreate',{'purpose':enum('internal_audit'),'scope':enum('restricted_aml'),'reason':audit_text(2000)})
+add('AuditAccessRequestDecision',{'decision':enum('approve','reject'),'note':audit_text(2000)})
+add('AuditAccessRequestDecisionEntry',{'decision':enum('approve','reject'),'note':audit_text(2000),'actor_id':U,'at':T,'request_sha256':SHA})
+add('AuditAccessRequestEntry',{'id':U,'applicant_id':U,'at':T,'purpose':enum('internal_audit'),'scope':enum('restricted_aml'),
+    'reason':audit_text(2000),'state':enum('pending','approve','reject'),'sha256':SHA,
+    'decision':nullable(ref('AuditAccessRequestDecisionEntry'))})
+add('AuditAccessRequestList',{'plan_id':U,'version':POS,'access_requests':audit_entries('AuditAccessRequestEntry')})
 add('AuditScopedSource',{'id':U,**S['AuditPlanScope']['properties'],'occurred_at':T,'action':audit_text(160),
-    'outcome':enum('success','denied','failed'),'classification':enum('internal')})
+    'outcome':enum('success','denied','failed'),'classification':enum('internal','aml_restricted')})
 add('AuditScopedSourceList',{'items':arr(ref('AuditScopedSource'),0,200),'next_cursor':nullable(string(maxlen=1024))})
 add('AuditSourceSnapshot',{**S['AuditScopedSource']['properties'],'actor_id':nullable(U),'correlation_id':U,
     'evidence_asset_ids':arr(U,0,50),'before_sha256':nullable(SHA),'after_sha256':nullable(SHA),
@@ -942,35 +1090,84 @@ add('AuditSamplingRequest',{'source_event_id':U,'selection_reason':audit_text(10
 add('AuditSample',{'id':U,'source':ref('AuditScopedSource'),'source_sha256':SHA,'captured_by':U,'captured_at':T,
     'selection_reason':audit_text(1000),'collection_minutes':{'type':'integer','minimum':1,'maximum':1440}})
 add('AuditPlanApproval',{'actor_id':U,'at':T,'scope_sha256':SHA,'note':audit_text(2000)})
+add('AuditMissingEvidenceItem',{'kind':audit_text(160),'status':enum('not_found','incomplete','unavailable'),'note':audit_text(2000)},['kind','status'])
+audit_workpaper_req_required = ['title','procedure','conclusion','sample_ids']
 add('AuditWorkpaperRequest',{'title':audit_text(160),'procedure':audit_text(2000),'conclusion':audit_text(2000),
-    'sample_ids':{**arr(U,1,30),'uniqueItems':True}})
-add('AuditWorkpaper',{'id':U,**S['AuditWorkpaperRequest']['properties'],'created_by':U,'created_at':T})
+    'sample_ids':{**arr(U,0,30),'uniqueItems':True},'control_precedence_verified':B,'limitations':audit_text(2000),
+    'requested_owner_id':U,'missing_evidence':arr(ref('AuditMissingEvidenceItem'),1,30)},audit_workpaper_req_required)
+add('AuditWorkpaper',{'id':U,'requested_unit':audit_unit,**S['AuditWorkpaperRequest']['properties'],'created_by':U,'created_at':T},
+    ['id',*audit_workpaper_req_required,'created_by','created_at'])
+audit_evidence_statuses = enum('supplemental_explanation','original_not_found')
+add('AuditWorkpaperResponseRequest',{'explanation':audit_text(2000),'evidence_status':audit_evidence_statuses},['explanation'])
+add('AuditWorkpaperResponseEntry',{'id':U,'actor_id':U,'responsible_unit':audit_unit,'at':T,
+    'explanation':audit_text(2000),'evidence_status':audit_evidence_statuses,'workpaper_sha256':SHA,'sha256':SHA})
+add('AuditWorkpaperResponses',{'plan_id':U,'version':POS,'workpaper_id':U,'plan_state':audit_workflow,
+    'responses':audit_entries('AuditWorkpaperResponseEntry')})
+add('AuditWorkpaperResponseReceipt',{'workpaper_responses':ref('AuditWorkpaperResponses')})
+audit_finding_req_required = ['title','description','severity','due_on','workpaper_id','responsible_unit','owner_id']
 add('AuditFindingRequest',{'title':audit_text(160),'description':audit_text(2000),'severity':audit_severity,'due_on':D,
-    'workpaper_id':U,'responsible_unit':audit_unit,'owner_id':U})
-add('AuditRemediationRequest',{'summary':audit_text(2000),'evidence_text':audit_text(4000)})
-add('AuditRemediationSubmission',{'id':U,**S['AuditRemediationRequest']['properties'],'actor_id':U,'at':T,'sha256':SHA})
-add('AuditFindingReview',{'decision':enum('return','close'),'submission_sha256':SHA,'note':audit_text(2000)})
-add('AuditFindingDecision',{**S['AuditFindingReview']['properties'],'actor_id':U,'at':T})
+    'workpaper_id':U,'responsible_unit':audit_unit,'owner_id':U,'related_plan_id':U,'related_finding_id':U},audit_finding_req_required)
+audit_rem_props = {'summary':audit_text(2000),'evidence_text':audit_text(4000),'root_cause':audit_text(2000),
+    'corrective_actions':arr(audit_text(500),1,30),'evidence_asset_ids':arr(U,0,50),
+    'control_period_start':D,'control_period_end':D}
+add('AuditRemediationRequest',audit_rem_props,['summary','evidence_text'])
+add('AuditRemediationSubmission',{'id':U,**audit_rem_props,'actor_id':U,'at':T,'sha256':SHA},
+    ['id','summary','evidence_text','actor_id','at','sha256'])
+audit_review_props = {'decision':enum('return','close'),'submission_sha256':SHA,'note':audit_text(2000),
+    'unmet_conditions':arr(audit_text(500),1,30),'recheck_sample_ids':arr(U,0,30)}
+add('AuditFindingReview',audit_review_props,['decision','submission_sha256','note'])
+add('AuditFindingDecision',{**audit_review_props,'actor_id':U,'at':T},
+    ['decision','submission_sha256','note','actor_id','at'])
+audit_ext_deadlines = {'due_on':D,'effective_due_on':D,'original_overdue':B,'effective_overdue':B}
+add('AuditFindingExtensionRequest',{'reason':audit_text(2000),'interim_controls':audit_text(2000),
+    'residual_risk':audit_text(2000),'requested_due_on':D})
+add('AuditFindingExtensionDecision',{'decision':enum('approve','reject'),'note':audit_text(2000)})
+add('AuditFindingExtensionDecisionEntry',{'decision':enum('approve','reject'),'note':audit_text(2000),
+    'actor_id':U,'at':T,'request_sha256':SHA,**audit_ext_deadlines})
+add('AuditFindingExtensionEntry',{'id':U,'actor_id':U,'at':T,**audit_ext_deadlines,
+    'reason':audit_text(2000),'interim_controls':audit_text(2000),'residual_risk':audit_text(2000),
+    'requested_due_on':D,'sha256':SHA,'decision':nullable(ref('AuditFindingExtensionDecisionEntry'))})
+add('AuditFindingExtensions',{'plan_id':U,'version':POS,'finding_id':U,'state':audit_finding_status,
+    **audit_ext_deadlines,'pending_id':nullable(U),'extensions':audit_entries('AuditFindingExtensionEntry'),
+    'policy_status':enum('TBD')})
+add('AuditFindingExtensionReceipt',{'extension':ref('AuditFindingExtensions')})
+finding_vis_required = ['id','title','description','severity','due_on','responsible_unit','owner_id','state','submissions','reviews']
 finding_visibility = {'id':U,'title':audit_text(160),'description':audit_text(2000),'severity':audit_severity,
     'due_on':D,'responsible_unit':audit_unit,'owner_id':U,'state':audit_finding_status,
-    'submissions':audit_entries('AuditRemediationSubmission'),'reviews':audit_entries('AuditFindingDecision')}
-add('AuditPlanFinding',{**finding_visibility,'workpaper_id':U,'created_at':T,'created_by':U})
-add('AuditAssignedFinding',{'plan_id':U,'version':POS,**finding_visibility})
+    'submissions':audit_entries('AuditRemediationSubmission'),'reviews':audit_entries('AuditFindingDecision'),
+    'related_plan_id':U,'related_finding_id':U,'effective_due_on':D,'original_overdue':B,'effective_overdue':B,
+    'extensions':audit_entries('AuditFindingExtensionEntry')}
+add('AuditPlanFinding',{**finding_visibility,'workpaper_id':U,'created_at':T,'created_by':U},
+    [*finding_vis_required,'workpaper_id','created_at','created_by'])
+add('AuditAssignedFinding',{'plan_id':U,'version':POS,'response_workpaper_id':U,'requested_evidence':arr(audit_text(160),1,30),**finding_visibility},
+    ['plan_id','version',*finding_vis_required])
 add('AuditFindingReceipt',{'finding':ref('AuditAssignedFinding')})
 add('AuditEvidencePack',{'sha256':SHA,'scope_sha256':SHA,'sample_ids':arr(U,1,500),'ready_at':T,'prepared_by':U,
     'collection_minutes':audit_nonnegative,'elapsed_seconds':audit_nonnegative,'note':audit_text(2000)})
+audit_rate = nullable({'type':'string','pattern':r'^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$','description':'比例十進位字串（0–1），禁止 binary float。'})
+audit_report_required = ['id','issued_at','issued_by','audience','scope_sha256','evidence_pack_sha256','report_sha256',
+    'sample_ids','workpaper_ids','finding_ids','collection_minutes','elapsed_seconds','note']
 add('AuditBoardReport',{'id':U,'issued_at':T,'issued_by':U,'audience':enum('board'),'scope_sha256':SHA,
     'evidence_pack_sha256':SHA,'report_sha256':SHA,'sample_ids':arr(U,1,500),'workpaper_ids':arr(U,1,500),
-    'finding_ids':arr(U,0,500),'collection_minutes':audit_nonnegative,'elapsed_seconds':audit_nonnegative,'note':audit_text(2000)})
+    'finding_ids':arr(U,0,500),'collection_minutes':audit_nonnegative,'elapsed_seconds':audit_nonnegative,'note':audit_text(2000),
+    'overdue_count':audit_nonnegative,'extended_count':audit_nonnegative,'on_time_closed_count':audit_nonnegative,
+    'on_time_rate':audit_rate,'recurrence_count':audit_nonnegative,'recurrence_rate':audit_rate,
+    'interim':B,'due_start':D,'due_end':D,'due_count':audit_nonnegative,
+    'residual_high_risk_count':audit_nonnegative,'policy_status':enum('TBD')},audit_report_required)
 add('AuditPlanSummary',{'id':U,'version':POS,'title':audit_text(160),'kind':audit_plan_kind,'state':audit_workflow,'lead_id':U,'reviewer_id':U})
 add('AuditDirectoryActor',{'id':U,'label':audit_text(100),'responsible_unit':nullable(audit_unit)})
-add('AuditWorkspace',{'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
+add('AuditEvidenceRequest',{'plan_id':U,'version':POS,'response_workpaper_id':U,'requested_evidence':arr(audit_text(160),1,30)})
+add('AuditWorkspace',{'evidence_requests':audit_entries('AuditEvidenceRequest'),'access_inbox':arr(ref('AuditAccessRequestList'),0,200),'plans':arr(ref('AuditPlanSummary'),0,200),'assignments':audit_entries('AuditAssignedFinding'),
     'reviewers':arr(ref('AuditDirectoryActor'),0,50),'owners':arr(ref('AuditDirectoryActor'),0,50),
-    'next_cursor':nullable(string(maxlen=1024))})
+    'next_cursor':nullable(string(maxlen=1024))},['plans','assignments','reviewers','owners','next_cursor'])
+audit_detail_required = [*audit_plan_req_required,'state','lead_id','scope_sha256','approval','samples','workpapers','findings','evidence_pack','report','policy_status']
 resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_workflow,'lead_id':U,'scope_sha256':SHA,
     'approval':nullable(ref('AuditPlanApproval')),'samples':audit_entries('AuditSample'),'workpapers':audit_entries('AuditWorkpaper'),
-    'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),
-    'policy_status':enum('TBD')})
+    'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),'report_history':audit_entries('AuditBoardReport'),
+    'report_deliveries':audit_entries('AuditReportDelivery'),
+    'policy_status':enum('TBD'),'approval_returns':audit_entries('AuditPlanReturnEntry'),
+    'population_gaps':audit_entries('AuditPopulationGapEntry'),'access_requests':audit_entries('AuditAccessRequestEntry')},
+    audit_detail_required)
 # UC03 matching operations
 matching_event='portfolio_matching.action_recorded'
 op('M03','get','/customers/{customer_id}/portfolio-matching','get_portfolio_matching',None,'PortfolioMatchingStaffView','讀取目前或指定歷史版匹配與釐清狀態','suitability_reviewer',extra_params=[{'in':'query','name':'evaluation_version','required':False,'schema':{'type':'integer','minimum':1}}])
@@ -983,6 +1180,8 @@ op('M03','get','/customers/{customer_id}/portfolio-matching/clarification','get_
 op('M03','post','/customers/{customer_id}/portfolio-matching/clarification','record_portfolio_matching_judgement','PortfolioMatchingJudgementRequest','PortfolioMatchingClarification','保存附理由的專業判斷或處理建議，不改規則結果與契約','suitability_reviewer',cas=True,event=matching_event)
 op('M03','get','/customers/{customer_id}/portfolio-matching/contract-impact','get_portfolio_matching_contract_impact',None,'PortfolioMatchingContractImpact','比較兩次評估並列出受影響契約與升級申辦','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':name,'required':True,'schema':{'type':'integer','minimum':1}} for name in ('previous_version','current_version')])
 op('M03','get','/customers/{customer_id}/available-services','get_customer_available_services',None,'CustomerAvailableServices','業務唯讀客戶可申辦的既有組合與中性狀態','sales',etag=False)
+op('M03','get','/customers/{customer_id}/portfolio-matching/overdue-notices','list_portfolio_matching_overdue_notices',None,'PortfolioMatchingOverdueNotices','讀取客戶資料逾期重評通知與仍有效服務範圍','suitability_reviewer',etag=False)
+op('M03','get','/member/portfolio-matching/overdue-notices','list_member_portfolio_matching_overdue_notices',None,'MemberPortfolioMatchingOverdueNotices','本人讀取資料逾期通知與仍有效服務範圍','member','customer',etag=False)
 # UC03 matching schemas
 matching_states=enum('eligible','needs_review','no_match')
 matching_rates=nullable({'type':'number','minimum':0,'maximum':1})
@@ -1032,6 +1231,12 @@ S['PortfolioMatchingContractImpact']={'oneOf':[ref('PortfolioMatchingKnownContra
 # Sales reads the member's own choices. No reason, risk or Profile field belongs here.
 add('CustomerAvailableService',{'portfolio_ref':string(maxlen=256),'listing_version':POS,'name':string(maxlen=240),'description':string(maxlen=12000),'offer':ref('PortfolioMatchingOffer')})
 add('CustomerAvailableServices',{'customer_id':U,'evaluated_at':nullable(T),'state':enum('available','none','pending'),'declined':B,'services':arr(ref('CustomerAvailableService'),0,5000),'selected_portfolio_refs':arr(string(maxlen=256),0,10)})
+# UC-03-C-E01 overdue suitability reassessment notice records. Template wording and timing policy remain TBD.
+matching_overdue_state=enum('queued','sent','failed','unknown','superseded')
+add('PortfolioMatchingOverdueNotice',{'notice_id':U,'evaluation_version':POS,'profile_valid_until':T,'suspended_scope':string(maxlen=80),'continuing_services':arr(string(maxlen=80),0,50),'continuing_contract_ids':arr(U,0,50),'continuing_services_known':B,'template_version':string(maxlen=80),'policy_status':enum('TBD'),'state':matching_overdue_state,'idempotency_key':string(maxlen=160),'attempts':matching_count,'provider_receipt_ref':nullable(string(maxlen=160)),'last_error_code':nullable(string(maxlen=80)),'created_at':T,'sent_at':nullable(T),'updated_at':T})
+add('PortfolioMatchingOverdueNotices',{'customer_id':U,'notices':arr(ref('PortfolioMatchingOverdueNotice'),0,50)})
+add('MemberPortfolioMatchingOverdueNotice',{'notice_id':U,'profile_valid_until':T,'suspended_scope':string(maxlen=80),'continuing_services':arr(string(maxlen=80),0,50),'continuing_services_known':B,'template_version':string(maxlen=80),'policy_status':enum('TBD'),'state':matching_overdue_state,'provider_receipt_ref':nullable(string(maxlen=160)),'created_at':T,'sent_at':nullable(T),'updated_at':T})
+add('MemberPortfolioMatchingOverdueNotices',{'notices':arr(ref('MemberPortfolioMatchingOverdueNotice'),0,50)})
 # UX4-PEOPLE. Dates and scope are carried from each approval; policy remains TBD.
 PEOPLE_ROLE = enum('analyst','analyst_signer','analyst_reviewer','delivery_operator','sales')
 PEOPLE_SYMBOL = {'type':'string','pattern':r'^[A-Z0-9_]{1,16}:[A-Z0-9._-]{1,40}$'}
@@ -1126,51 +1331,100 @@ CRM_COUNT = {'type':'integer','minimum':0}
 CRM_RATE = {'type':'number','minimum':0,'maximum':1}
 CRM_REASON = string(maxlen=80)
 CRM_PERIOD = {'type':'string','pattern':r'^\d{4}-\d{2}$'}
-CRM_CONTACT = enum('contacted','unreachable','interested','deferred','applying')
-CRM_FAILURE = enum('declined','unsuitable','application_failed')
-CRM_CASE_ACTION = enum('recommend','record_outcome','close_failed')
+CRM_CONTACT = enum('contacted','unreachable','interested','deferred','applying','waitlisted')
+CRM_CHANNEL = enum('phone','message','email','meeting')
+CRM_FAILURE = enum('declined','unsuitable','application_failed','no_new_service_need','withdrawn')
+CRM_CLASSIFICATION = enum('service_request','source_corrected')
+CRM_CASE_ACTION = enum('request_assessment','recommend','record_outcome','close_failed','reclassify')
 add('CrmFixedOffer',{'code':string(maxlen=80),'version':string(maxlen=40),'title':string(maxlen=160),
     'amount':S['Money']['properties']['amount'],'currency':S['Money']['properties']['currency'],
     'billing_interval':enum('month','year','one_time'),'terms':string(maxlen=500),'service_code':string(maxlen=80),'status':enum('approved')})
 add('CrmSourceSettings',{'maturity_days':{'type':'integer','minimum':1,'maximum':3650},
     'minimum_sample':{'type':'integer','minimum':1,'maximum':100000},'minimum_signals':{'type':'integer','minimum':0,'maximum':100000},
-    'renewal_window_days':nullable({'type':'integer','minimum':1,'maximum':3650})},
-    ['maturity_days','minimum_sample','minimum_signals'])
+    'renewal_window_days':nullable({'type':'integer','minimum':1,'maximum':3650}),
+    'observation_window_days':nullable({'type':'integer','minimum':1,'maximum':3650}),
+    'contact_cooldown_days':nullable({'type':'integer','minimum':1,'maximum':3650})},
+    ['maturity_days','minimum_sample','minimum_signals'],'觀察窗口與聯絡冷卻期為 null 時表示待公司核定，只可試算，不能核准或分派。')
 add('CrmReasonCount',{'reason':CRM_REASON,'count':CRM_COUNT})
 add('CrmSourceSimulation',{'at':T,'sample':CRM_COUNT,'baseline_number':nullable(POS),
-    'baseline':arr(ref('CrmReasonCount')),'draft':arr(ref('CrmReasonCount'))})
-add('CrmSourceRule',{'number':POS,'revision':POS,'status':enum('draft','simulated','approved','returned'),
+    'baseline':arr(ref('CrmReasonCount')),'draft':arr(ref('CrmReasonCount')),
+    'candidates':arr(obj({'signal_id':U,'customer_id':U,'reason':CRM_REASON}),0,100000)})
+CRM_FINDING = enum('valid','misjudged','data_missing')
+CRM_FIELDS = arr(string(maxlen=80),1,20)
+CRM_RULE_STATUS = enum('draft','simulated','sample_failed','submitted','approved','returned')
+add('CrmSampleReview',{'at':T,'actor_id':U,'note':string(maxlen=500),
+    'rows':arr(obj({'signal_id':U,'customer_id':U,'finding':CRM_FINDING,'reason':nullable(string(maxlen=500))}),1,200)})
+add('CrmDataUse',{'field':string(maxlen=80),'purpose':CRM_REASON,'approved':B,'version':string(maxlen=80),'reason':nullable(string(maxlen=500))})
+add('CrmDemand',{'evidence_id':U,'kind':enum('question','request','dissatisfaction','cancellation'),'summary':string(maxlen=500),'recorded_at':T})
+add('CrmDataItem',{'item':string(maxlen=80),'purpose':string(maxlen=200),'status':enum('valid','missing','expired','unsuitable'),
+    'required':B,'version':nullable(string(maxlen=80))})
+add('CrmCapacity',{'status':enum('available','full','unknown'),'next_available_on':nullable(D)})
+add('CrmRenewal',{'ends_at':T,'mode':enum('manual','automatic'),'payment':enum('none','unknown','failed','settled'),'payment_id':nullable(U),
+    'successor_contract_id':nullable(U)})
+add('CrmPriorOpportunity',{'opportunity_id':U,'source':nullable(CRM_SOURCE),'owner_id':nullable(U),'outcome':CRM_REASON,'closed_at':T},
+    d='同客戶、同目標服務最近一次已結束的機會。新週期由此接續；開啟原案仍依原案權限。')
+crm_facts={'data_items':arr(ref('CrmDataItem'),0,20),'capacity':nullable(ref('CrmCapacity')),
+    'renewal':nullable(ref('CrmRenewal')),'existing_entitlement_id':nullable(U)}
+add('CrmSourceRule',{'number':POS,'revision':POS,'status':CRM_RULE_STATUS,
     'effective_from':T,'maker_id':nullable(U),'checker_id':nullable(U),'condition':CRM_REASON,
     'consent_purpose':CRM_REASON,'denominator':enum('mature_valid_assigned'),'settings':ref('CrmSourceSettings'),
-    'simulation':nullable(ref('CrmSourceSimulation'))})
+    'simulation':nullable(ref('CrmSourceSimulation')),'undecided_parameters':arr(string(maxlen=80),0,10),'data_fields':CRM_FIELDS,
+    'sample_review':nullable(ref('CrmSampleReview')),'return_reason':nullable(string(maxlen=500)),'first_batch_at':nullable(T)},
+    ['number','revision','status','effective_from','maker_id','checker_id','condition','consent_purpose','denominator','settings',
+     'simulation','undecided_parameters','data_fields','sample_review','return_reason'])
 S['CrmSourceRuleCommand']={'oneOf':[
-    obj({'action':enum('draft'),'number':POS,'settings':ref('CrmSourceSettings'),'effective_from':T}),
-    obj({'action':enum('simulate','approve','return'),'number':POS}),
+    obj({'action':enum('draft','revise'),'number':POS,'settings':ref('CrmSourceSettings'),'effective_from':T,'data_fields':CRM_FIELDS},
+        ['action','number','settings','effective_from']),
+    obj({'action':enum('submit'),'number':POS,'note':string(maxlen=500),
+         'sample':arr(obj({'signal_id':U,'finding':CRM_FINDING,'reason':nullable(string(maxlen=500))},['signal_id','finding']),1,200)}),
+    obj({'action':enum('return'),'number':POS,'reason':string(maxlen=500)}),
+    obj({'action':enum('simulate','approve'),'number':POS}),
 ]}
 add('CrmSourceGenerate',{'number':POS})
 add('CrmSourceCandidate',{'signal_id':U,'customer_id':U,'segment':string(maxlen=160),'source':CRM_SOURCE,
     'condition':CRM_REASON,'consent_purpose':CRM_REASON,'consent_evidence_id':nullable(U),'rule_number':POS,
     'evaluated_at':T,'reason':CRM_REASON,'offer':nullable(ref('CrmFixedOffer')),'opportunity_id':nullable(U),
-    'owner_id':nullable(U),'assigned_at':nullable(T),'mature_at':nullable(T),'outcome':nullable(CRM_REASON)})
+    'owner_id':nullable(U),'assigned_at':nullable(T),'mature_at':nullable(T),'outcome':nullable(CRM_REASON),
+    'opportunity_state':nullable(CRM_REASON),'next_step_due_at':nullable(T),'occurred_at':T,'campaign':string(maxlen=160),
+    'current_service':nullable(string(maxlen=80)),'current_contract_id':nullable(U),'demand':nullable(ref('CrmDemand')),
+    'checks':arr(obj({'code':CRM_REASON,'passed':B,'reason':nullable(CRM_REASON)}),0,40),'waiting':B,'handler':nullable(CRM_REASON),
+    'linked_opportunity_id':nullable(U),'prior_opportunity':nullable(ref('CrmPriorOpportunity')),**crm_facts,
+    'history':arr(obj({'evaluated_at':T,'rule_number':POS,'reason':CRM_REASON}),0,1000)})
 add('CrmSourceGeneration',{'decisions':arr(ref('CrmSourceCandidate'),0,100000)})
 add('CrmSourceView',{'source':CRM_SOURCE,'as_of':T,'policy_state':enum('TBD'),'configuration':enum('synthetic','configured'),
-    'active_rule':nullable(POS),'rules':arr(ref('CrmSourceRule'),0,100000),
+    'feed_state':enum('ready','unavailable'),'assignable':B,'blockers':arr(CRM_REASON,0,10),
+    'data_uses':arr(ref('CrmDataUse'),0,100),'active_rule':nullable(POS),'rules':arr(ref('CrmSourceRule'),0,100000),
     'preview':arr(ref('CrmSourceCandidate'),0,100000),'decisions':arr(ref('CrmSourceCandidate'),0,100000),
-    'allowed_actions':arr(enum('draft','simulate','approve','return','generate'))})
+    'allowed_actions':arr(enum('draft','revise','simulate','submit','approve','return','generate'))})
 S['CrmSourceCaseCommand']={'oneOf':[
-    obj({'action':enum('recommend')}),
-    obj({'action':enum('record_outcome'),'outcome':CRM_CONTACT,'next_step':string(maxlen=500)}),
-    obj({'action':enum('close_failed'),'outcome':CRM_FAILURE}),
+    obj({'action':enum('recommend','request_assessment')}),
+    obj({'action':enum('record_outcome'),'outcome':CRM_CONTACT,'next_step':string(maxlen=500),'contacted_at':nullable(T),
+         'channel':nullable(CRM_CHANNEL),'need_summary':nullable(string(maxlen=500)),'next_step_due_at':nullable(T)},
+        ['action','outcome','next_step']),
+    obj({'action':enum('close_failed'),'outcome':CRM_FAILURE,'withdrawn_at':nullable(T)},['action','outcome']),
+    obj({'action':enum('reclassify'),'classification':CRM_CLASSIFICATION,'reason':string(maxlen=500)}),
 ]}
 add('CrmSourceCase',{'opportunity':ref('Opportunity'),'source':CRM_SOURCE,'rule_number':POS,'condition':CRM_REASON,
     'segment':string(maxlen=160),'consent_purpose':CRM_REASON,'consent_evidence_id':nullable(U),'outreach_exclusion':nullable(CRM_REASON),
     'assigned_at':T,'mature_at':T,'offer':ref('CrmFixedOffer'),'recommended_at':nullable(T),'current_service':nullable(string(maxlen=80)),
     'current_contract_id':nullable(U),'current_entitlement_id':nullable(U),'original_service_active':nullable(B),
-    'failure_reason':nullable(CRM_FAILURE),'outcome':string(maxlen=80),'next_step':nullable(string(maxlen=500)),
+    'failure_reason':nullable(enum(*CRM_FAILURE['enum'],'misclassified')),'outcome':string(maxlen=80),'next_step':nullable(string(maxlen=500)),
     'maintenance_owner_id':nullable(U),'current_maintenance_owner_id':nullable(U),'facilitator_id':nullable(U),
     'commission_recipient_id':nullable(U),'conversion':nullable(ref('Conversion')),'activities':arr(ref('SalesActivity'),0,100000),
+    'sources':arr(obj({'signal_id':U,'source':CRM_SOURCE,'condition':CRM_REASON,'occurred_at':T,'recorded_at':T,
+        'campaign':string(maxlen=160),'consent_purpose':CRM_REASON,'original':B}),0,1000),
+    'prior_opportunity':nullable(ref('CrmPriorOpportunity')),
+    'demand':nullable(ref('CrmDemand')),'need_summary':nullable(string(maxlen=500)),'need_confirmed':B,'need_confirmed_at':nullable(T),
+    'contacts':arr(obj({'recorded_at':T,'actor_id':U,'outcome':CRM_CONTACT,'next_step':string(maxlen=500),'contacted_at':nullable(T),
+        'channel':nullable(CRM_CHANNEL),'need_summary':nullable(string(maxlen=500)),'next_step_due_at':nullable(T)}),0,1000),
+    'next_step_due_at':nullable(T),'assessment_requested_at':nullable(T),
+    'assessment_blockers':arr(CRM_REASON,0,10),'offer_blockers':arr(CRM_REASON,0,10),'restricted_since':nullable(T),
+    'service_cases':arr(obj({'id':U,'category':CRM_REASON,'priority':CRM_REASON,'open':B,'resolved_at':nullable(T)}),0,1000),
+    **crm_facts,'date_corrections':arr(obj({'signal_id':U,'before':T,'after':T,'reason':CRM_REASON,'recorded_at':T}),0,100),
+    'withdrawn_at':nullable(T),'reclassified':nullable(obj({'classification':CRM_CLASSIFICATION,'reason':string(maxlen=500),
+        'actor_id':U,'recorded_at':T,'service_case_id':nullable(U)})),
     'conversion_progress':obj({'accepted':B,'paid':B,'active':B}),'allowed_actions':arr(CRM_CASE_ACTION)})
-crm_kpi={'assigned':CRM_COUNT,'sample':CRM_COUNT,'denominator':CRM_COUNT,'immature':CRM_COUNT,'successes':CRM_COUNT,
+crm_kpi={'assigned':CRM_COUNT,'sample':CRM_COUNT,'denominator':CRM_COUNT,'immature':CRM_COUNT,'misclassified':CRM_COUNT,'successes':CRM_COUNT,
     'valid_demand':CRM_COUNT,'minimum_sample':POS,'success_rate':nullable(CRM_RATE),'demand_rate':nullable(CRM_RATE),
     'assigned_from':T,'assigned_through':T,'data_completeness':enum('sufficient','insufficient_sample')}
 crm_group={'offer':string(maxlen=128),'rule_number':POS,'month':CRM_PERIOD,'segment':string(maxlen=160),'campaign':string(maxlen=160)}
@@ -1186,6 +1440,8 @@ add('CrmSourceCohorts',{'source':CRM_SOURCE,'as_of':T,'cohorts':arr(ref('CrmSour
 compliance_readers = 'marketing,compliance_reviewer,compliance_supervisor,internal_auditor'
 compliance_material_event = 'compliance.material_changed'
 compliance_policy_event = 'compliance.policy_changed'
+compliance_usage_event = 'compliance.usage_review_changed'
+compliance_policy_owners = 'compliance_reviewer,compliance_supervisor,contract_supervisor'
 op('M14','get','/compliance/materials','list_compliance_materials',None,'ComplianceMaterialQueue','列出廣告／活動素材與目前版本',compliance_readers,etag=False,
    extra_params=[{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/Cursor'}])
 op('M14','post','/compliance/materials','create_compliance_material','ComplianceMaterialDraft','ComplianceMaterial','建立首版素材', 'marketing',status=201,event=compliance_material_event)
@@ -1193,10 +1449,23 @@ op('M14','get','/compliance/materials/{material_id}','get_compliance_material',N
 op('M14','post','/compliance/materials/{material_id}/versions','revise_compliance_material','ComplianceMaterialDraft','ComplianceMaterial','另立不可覆寫版本','marketing',status=201,cas=True,event=compliance_material_event)
 op('M14','post','/compliance/materials/{material_id}/submissions','submit_compliance_material','ComplianceMaterialTarget','ComplianceMaterial','按版次及雜湊送法遵覆核','marketing',cas=True,event=compliance_material_event)
 op('M14','post','/compliance/materials/{material_id}/decisions','decide_compliance_material','ComplianceMaterialDecision','ComplianceMaterial','獨立法遵退修、核准或主管撤回','compliance_reviewer,compliance_supervisor',cas=True,event=compliance_material_event)
-op('M14','post','/compliance/materials/{material_id}/uses','record_compliance_material_use','ComplianceMaterialUseRequest','ComplianceMaterial','只允許依核准範圍使用的合成回執；關聯來源與成本','marketing',status=201,cas=True,event=compliance_material_event)
-op('M14','get','/compliance/policies','get_compliance_policies',None,'CompliancePolicyBoard','查看 v25、內控、契約與揭露差異、責任人及版本證據',compliance_readers)
-op('M14','post','/compliance/policies/versions','propose_compliance_policy','CompliancePolicyProposal','CompliancePolicyBoard','另立制度版本並送獨立覆核','compliance_reviewer',status=201,cas=True,event=compliance_policy_event)
-op('M14','post','/compliance/policies/decisions','decide_compliance_policy','CompliancePolicyDecision','CompliancePolicyBoard','記錄合成制度覆核與補正要求','compliance_supervisor',cas=True,event=compliance_policy_event)
+op('M14','post','/compliance/materials/{material_id}/uses','record_compliance_material_use','ComplianceMaterialUseRequest','ComplianceMaterial','只允許依核准範圍使用的合成回執；關聯來源與成本。通路實際內容不符時仍回 201，並改列使用審查案件','marketing',status=201,cas=True,event=compliance_material_event)
+op('M14','get','/compliance/materials/{material_id}/usage-review','get_compliance_usage_review',None,'ComplianceUsageReview','查看實際使用、核准比對、申報與逐通路止用狀態',compliance_readers)
+for compliance_path,compliance_name,compliance_request,compliance_summary,compliance_roles in (
+    ('takedowns','request_compliance_usage_takedown','ComplianceUsageTakedownRequest','逐通路登記止用要求；不代表已通知或已停止','marketing,compliance_reviewer,compliance_supervisor'),
+    ('takedown-checks','recheck_compliance_usage_takedown','ComplianceUsageTakedownTarget','依原止用要求查詢結果，不產生新要求','marketing,compliance_reviewer,compliance_supervisor'),
+    ('takedown-verifications','verify_compliance_usage_takedown','ComplianceUsageTakedownVerification','查無回執時以人工核驗證據確認停止','compliance_reviewer,compliance_supervisor'),
+    ('escalations','escalate_compliance_usage_case','ComplianceUsageEscalation','證據不足的止用案件轉 UC-21；本案維持未結','compliance_reviewer,compliance_supervisor'),
+    ('filings','record_compliance_usage_filing','ComplianceUsageFilingRequest','記錄一筆使用或案件的申報判斷與回執','compliance_reviewer,compliance_supervisor'),
+    ('use-checks','recheck_compliance_material_use','ComplianceUsageCheckRequest','重新讀取通路實際內容並與核准版比對','marketing,compliance_reviewer,compliance_supervisor'),
+    ('confirmations','confirm_compliance_material_use','ComplianceUsageConfirmationRequest','內容相符且申報齊備後確認實際使用','compliance_reviewer,compliance_supervisor'),
+    ('closures','close_compliance_usage_deviation','ComplianceUsageClosure','全部通路停止且申報齊備後由異人結案','compliance_reviewer,compliance_supervisor')):
+    op('M14','post','/compliance/materials/{material_id}/usage-review/'+compliance_path,compliance_name,compliance_request,'ComplianceUsageReview',compliance_summary,compliance_roles,cas=True,event=compliance_usage_event)
+op('M14','get','/compliance/policies','get_compliance_policies',None,'CompliancePolicyBoard','查看 v25、內控、契約與揭露差異、責任人及版本證據',compliance_readers+',contract_supervisor')
+op('M14','post','/compliance/policies/versions','propose_compliance_policy','CompliancePolicyProposal','CompliancePolicyBoard','責任人另立制度版本並送獨立覆核；非法遵審查員只能提交自己負責的文件',compliance_policy_owners,status=201,cas=True,event=compliance_policy_event)
+op('M14','post','/compliance/policies/decisions','decide_compliance_policy','CompliancePolicyDecision','CompliancePolicyBoard','記錄合成制度覆核與補正要求；前置未齊的核定標為待生效','compliance_supervisor',cas=True,event=compliance_policy_event)
+op('M14','post','/compliance/policies/supplements','supplement_compliance_policy','CompliancePolicySupplement','CompliancePolicyBoard','補上待生效版本缺少的訓練或申報回執',compliance_policy_owners,cas=True,event=compliance_policy_event)
+op('M14','post','/compliance/policies/activations','activate_compliance_policy','CompliancePolicyActivation','CompliancePolicyBoard','由未參與準備的法遵查核前置後標為合成生效','compliance_reviewer,compliance_supervisor',cas=True,event=compliance_policy_event)
 op('M14','get','/compliance/service-gates','get_compliance_service_gates',None,'ComplianceServiceGates','對客顯示與服務啟用的最小安全投影，未公司核定時均關閉','entitlement_service',auth='service',etag=False)
 
 def compliance_text(length):
@@ -1210,42 +1479,135 @@ compliance_audience = enum('public','prospects','members')
 compliance_channel = enum('website','email','social','event','print')
 compliance_count = {'type':'integer','minimum':0,'maximum':1000000000}
 compliance_total = {'type':'integer','minimum':0}
+def compliance_optional(name, optional):
+    S[name]['required'] = [key for key in S[name]['required'] if key not in optional]
 def compliance_history(name):
     return {'type':'array','items':ref(name)}
 add('ComplianceEvidence',{'asset_id':U,'sha256':SHA,'label':compliance_text(160)})
+# Optional members are omitted, never null, when a revision was sent without them.
+add('ComplianceClaim',{'text':compliance_text(500),'kind':enum('performance','research','service_fact'),
+    'performance_basis':nullable(enum('pool','model','customer_actual')),'source_ref':nullable(compliance_text(160)),'data_as_of':nullable(D)})
+compliance_scope_terms = {'claims':arr(ref('ComplianceClaim'),0,20),'disclosure':compliance_text(2000),'valid_from':T,'valid_until':T}
 add('ComplianceMaterialDraft',{'title':compliance_text(160),'purpose':compliance_purpose,'audience':compliance_audience,
-    'channel':compliance_channel,'service_scope':compliance_scope,'source_ref':compliance_text(160),'content_asset_id':U})
+    'channel':compliance_channel,'service_scope':compliance_scope,'source_ref':compliance_text(160),'content_asset_id':U,**compliance_scope_terms})
+compliance_optional('ComplianceMaterialDraft',compliance_scope_terms)
 material_target = {'revision':POS,'revision_sha256':SHA}
+add('ComplianceFinding',{'claim_index':nullable({'type':'integer','minimum':0,'maximum':19}),'location':compliance_text(160),
+    'category':enum('missing_evidence','content_error','policy_change'),'comment':compliance_text(1000)})
+add('ComplianceFilingRuling',{'requirement':enum('required','not_required'),'basis':compliance_text(2000)})
+compliance_ruling_terms = {'findings':arr(ref('ComplianceFinding'),1,20),'filing':ref('ComplianceFilingRuling')}
 add('ComplianceMaterialTarget',material_target)
-add('ComplianceMaterialDecision',{**material_target,'decision':enum('approve','return','withdraw'),'reason':compliance_text(2000),'evidence_asset_id':U})
+add('ComplianceMaterialDecision',{**material_target,'decision':enum('approve','return','withdraw'),'reason':compliance_text(2000),'evidence_asset_id':U,**compliance_ruling_terms})
+compliance_optional('ComplianceMaterialDecision',compliance_ruling_terms)
+add('ComplianceSpeaker',{'name':compliance_text(160),'qualification_ref':compliance_text(160),'qualification_valid_until':nullable(D)})
+add('ComplianceActivity',{'held_at':T,'ended_at':T,'speakers':arr(ref('ComplianceSpeaker'),1,20),'attendees':compliance_count,
+    'consent_refs':{**arr(compliance_text(160),0,1000),'uniqueItems':True},'consent_evidence_asset_id':nullable(U)})
 add('ComplianceMaterialUseRequest',{**material_target,'purpose':compliance_purpose,'audience':compliance_audience,'channel':compliance_channel,
-    'placement_ref':compliance_text(160),'evidence_asset_id':U,'cost_twd_cents':compliance_count,'opportunities':compliance_count,'conversions':compliance_count})
-add('ComplianceDecisionEvidence',{'decision':enum('approve','return','withdraw'),'actor_id':U,'at':T,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence')})
+    'placement_ref':compliance_text(160),'evidence_asset_id':U,'cost_twd_cents':compliance_count,'opportunities':compliance_count,'conversions':compliance_count,'activity':ref('ComplianceActivity')})
+compliance_optional('ComplianceMaterialUseRequest',('activity',))
+add('ComplianceDecisionEvidence',{'decision':enum('approve','return','withdraw'),'actor_id':U,'at':T,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence'),**compliance_ruling_terms})
+compliance_optional('ComplianceDecisionEvidence',compliance_ruling_terms)
 add('ComplianceMaterialVersion',{'title':compliance_text(160),'purpose':compliance_purpose,'audience':compliance_audience,'channel':compliance_channel,
     'service_scope':compliance_scope,'source_ref':compliance_text(160),'revision':POS,'revision_sha256':SHA,'state':compliance_version_state,
     'created_by':U,'created_at':T,'content':compliance_text(12000),'content_evidence':ref('ComplianceEvidence'),'submitted_at':nullable(T),
-    'effective_at':nullable(T),'decisions':compliance_history('ComplianceDecisionEvidence')})
+    'effective_at':nullable(T),'decisions':compliance_history('ComplianceDecisionEvidence'),**compliance_scope_terms})
+compliance_optional('ComplianceMaterialVersion',compliance_scope_terms)
 add('CompliancePolicyUseReference',{'document':compliance_document,**material_target})
 add('ComplianceMaterialUse',{'id':U,**material_target,'purpose':compliance_purpose,'audience':compliance_audience,'channel':compliance_channel,
     'source_ref':compliance_text(160),'placement_ref':compliance_text(160),'evidence':ref('ComplianceEvidence'),'approval_evidence':ref('ComplianceEvidence'),
-    'policy_versions':arr(ref('CompliancePolicyUseReference'),0,4),'cost_twd_cents':compliance_count,'opportunities':compliance_count,'conversions':compliance_count,'used_at':T,'actor_id':U,'mode':enum('synthetic')})
+    'policy_versions':arr(ref('CompliancePolicyUseReference'),0,4),'cost_twd_cents':compliance_count,'opportunities':compliance_count,'conversions':compliance_count,'used_at':T,'actor_id':U,'mode':enum('synthetic'),
+    'activity':ref('ComplianceActivity'),'consent_evidence':nullable(ref('ComplianceEvidence'))})
+compliance_optional('ComplianceMaterialUse',('activity','consent_evidence'))
 add('ComplianceSourceMetrics',{'source_ref':compliance_text(160),'uses':POS,'first_used_at':T,'last_used_at':T,'cost_twd_cents':compliance_total,
     'opportunities':compliance_total,'conversions':compliance_total,
     'conversion_rate_bps':nullable({'type':'integer','minimum':0,'maximum':10000}),
-    'cost_per_conversion_twd_cents':nullable(compliance_total)})
-add('ComplianceMaterialSummary',{'id':U,'title':compliance_text(160),'latest_revision':POS,'effective_revision':nullable(POS),'state':compliance_version_state})
+    'cost_per_conversion_twd_cents':nullable(compliance_total),
+    'consented_contacts':compliance_total,'cost_per_consented_contact_twd_cents':nullable(compliance_total)})
+compliance_optional('ComplianceSourceMetrics',('consented_contacts','cost_per_consented_contact_twd_cents'))
+compliance_period = nullable(enum('undeclared','not_started','in_period','expired'))
+add('ComplianceMaterialSummary',{'id':U,'title':compliance_text(160),'latest_revision':POS,'effective_revision':nullable(POS),'state':compliance_version_state,'approval_period':compliance_period})
+compliance_optional('ComplianceMaterialSummary',('approval_period',))
+add('ComplianceClaimGap',{'claim_index':{'type':'integer','minimum':0,'maximum':19},'code':enum('source_missing','performance_basis_changed')})
 add('ComplianceMaterialQueue',{'items':arr(ref('ComplianceMaterialSummary'),0,200),'next_cursor':nullable(string(maxlen=1024))})
 resource('ComplianceMaterial',{'created_by':U,'versions':compliance_history('ComplianceMaterialVersion'),'effective_revision':nullable(POS),
-    'uses':compliance_history('ComplianceMaterialUse'),'metrics_by_source':compliance_history('ComplianceSourceMetrics')})
+    'uses':compliance_history('ComplianceMaterialUse'),'metrics_by_source':compliance_history('ComplianceSourceMetrics'),
+    'approval_period':compliance_period,'claim_gaps':arr(ref('ComplianceClaimGap'),0,20)})
+compliance_optional('ComplianceMaterial',('approval_period','claim_gaps'))
+usage_target = {'case_id':U,'target_id':U}
+add('ComplianceUsageTakedownTarget',usage_target)
+add('ComplianceUsageTakedownRequest',{**usage_target,'reason':compliance_text(2000)})
+add('ComplianceUsageTakedownVerification',{**usage_target,'stopped_at':T,'reason':compliance_text(2000),'evidence_asset_id':U})
+add('ComplianceUsageEscalation',{'case_id':U,'reason':compliance_text(2000)})
+add('ComplianceUsageFilingRequest',{'subject_id':U,**S['ComplianceFilingRuling']['properties'],'receipt_asset_id':nullable(U)})
+add('ComplianceUsageCheckRequest',{'use_id':U})
+add('ComplianceUsageConfirmationRequest',{'use_id':U,'reason':compliance_text(2000),'evidence_asset_id':U})
+add('ComplianceUsageClosure',{'case_id':U,'reason':compliance_text(2000),'evidence_asset_id':U})
+compliance_difference = enum('content','purpose','audience','channel','period','approval_withdrawn')
+compliance_content_status = enum('matched','deviated','content_unverified')
+add('ComplianceUsageObservation',{'channel':compliance_text(160),'placement_ref':compliance_text(160),'audience':compliance_text(160),
+    'purpose':compliance_text(160),'content':{'type':'string','minLength':1},'content_sha256':SHA,'observed_at':T,'differences':arr(compliance_difference,0,6)})
+add('ComplianceUsageMatch',{'use_id':U,'readback_reference':compliance_text(500),'observations':compliance_history('ComplianceUsageObservation')})
+add('ComplianceUsageFilingEntry',{'subject_id':U,**S['ComplianceFilingRuling']['properties'],'receipt':nullable(ref('ComplianceEvidence')),'actor_id':U,'at':T})
+add('ComplianceUsageFiling',{'status':enum('undetermined','not_required','receipt_missing','filed'),'history':compliance_history('ComplianceUsageFilingEntry')})
+add('ComplianceUsageCheck',{'use_id':U,'status':compliance_content_status,'readback_reference':nullable(compliance_text(500)),'actor_id':U,'at':T})
+add('ComplianceUsageConfirmation',{'use_id':U,'actor_id':U,'at':T,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence')})
+add('ComplianceReviewedUse',{**S['ComplianceMaterialUse']['properties'],'deviation_id':nullable(U),'content_status':compliance_content_status,
+    'match':nullable(ref('ComplianceUsageMatch')),'filing':ref('ComplianceUsageFiling'),'checks':compliance_history('ComplianceUsageCheck'),
+    'confirmation':nullable(ref('ComplianceUsageConfirmation')),
+    'expense':obj({'voucher_id':U,'allocation_version':{'type':'integer','minimum':1,'maximum':9007199254740991},
+                   'amount_twd_cents':{'type':'integer','minimum':0,'maximum':9007199254740991}})})
+compliance_optional('ComplianceReviewedUse',('activity','consent_evidence','expense'))
+add('ComplianceTakedownLookup',{'at':T,'actor_id':U,'outcome':enum('stopped','unknown'),'reference':nullable(compliance_text(500))})
+add('ComplianceTakedownReceipt',{'reference':compliance_text(500),'stopped_at':T,'executed_by':nullable(U),'confirmed_at':T,
+    'verified_by':U,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence')},['reference','stopped_at','executed_by','confirmed_at'],
+    'verified_by、reason 與 evidence 只在人工核驗時出現。')
+add('ComplianceTakedown',{'request_id':U,'requested_by':U,'requested_at':T,'reason':compliance_text(2000),
+    'lookups':compliance_history('ComplianceTakedownLookup'),'receipt':nullable(ref('ComplianceTakedownReceipt'))})
+compliance_target_uses = {'use_ids':arr(U,1,10000),'revisions':arr(POS,1,10000)}
+add('ComplianceUsageTarget',{'id':U,'channel':compliance_text(160),'placement_ref':compliance_text(160),'differences':arr(compliance_difference,1,6),
+    'last_observed_at':T,'takedown':nullable(ref('ComplianceTakedown')),'status':enum('pending','stopped','unknown'),**compliance_target_uses})
+compliance_optional('ComplianceUsageTarget',compliance_target_uses)
+add('ComplianceUsageApproval',{**material_target,'purpose':compliance_purpose,'audience':compliance_audience,'channel':compliance_channel,
+    'effective_at':T,'valid_from':T,'valid_until':T,'content_sha256':SHA,'decision':ref('ComplianceDecisionEvidence')})
+compliance_optional('ComplianceUsageApproval',('valid_from','valid_until'))
+add('ComplianceUsageCaseEscalation',{'id':U,'actor_id':U,'at':T,'reason':compliance_text(2000),'incident_ref':nullable(U)},
+    d='已交 UC-21 的轉出紀錄。incident_ref 由 UC-21 接手後提供，未提供時不得視為已受理。')
+add('ComplianceUsageCaseClosure',{'actor_id':U,'at':T,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence')})
+add('ComplianceTakedownSummary',{status:arr(U,0,10000) for status in ('pending','stopped','unknown')})
+add('ComplianceUsageCase',{'id':U,'kind':enum('deviation','withdrawal'),'state':enum('open','closed'),'opened_at':T,
+    'use':nullable(ref('ComplianceMaterialUse')),'withdrawal':nullable(ref('ComplianceDecisionEvidence')),'approval':ref('ComplianceUsageApproval'),
+    'readback_reference':nullable(compliance_text(500)),'observations':compliance_history('ComplianceUsageObservation'),
+    'targets':compliance_history('ComplianceUsageTarget'),'takedown_summary':ref('ComplianceTakedownSummary'),'filing':ref('ComplianceUsageFiling'),
+    'escalation':nullable(ref('ComplianceUsageCaseEscalation')),'closure':nullable(ref('ComplianceUsageCaseClosure'))})
+add('ComplianceUsageAction',{'action':compliance_text(100),'subject_id':U,'target_id':nullable(U)})
+add('ComplianceUsagePolicyStatus',{name:enum('TBD') for name in ('filing_type','retention_period','validity_period')},
+    d='公司尚未核定的規則。查詢只如實標示 TBD，不據以放行或清除。')
+add('ComplianceUsageReview',{'material_id':U,'version':POS,'new_use_blocked':B,'uses':compliance_history('ComplianceReviewedUse'),
+    'deviations':compliance_history('ComplianceUsageCase'),'policy_status':ref('ComplianceUsagePolicyStatus'),
+    'matched_metrics_by_source':compliance_history('ComplianceSourceMetrics'),'allowed_actions':compliance_history('ComplianceUsageAction')})
 
 policy_target = {'service_scope':compliance_service,'document':compliance_document}
 policy_change = {**policy_target,'change_summary':compliance_text(2000),'applicability':compliance_text(2000),
     'system_impact':compliance_text(2000),'filing_note':compliance_text(1000)}
-add('CompliancePolicyProposal',{**policy_change,'document_asset_id':U,'training_asset_id':U,'filing_receipt_asset_id':nullable(U)})
+add('ComplianceChangeSource',{'type':enum('regulation','product_decision','control_gap'),'ref':compliance_text(160)})
+add('ComplianceImpact',{'area':enum('policy','contract','disclosure','permission','rule','training'),'affected':B,
+    'reference':compliance_text(200),'detail':compliance_text(1000)})
+add('ComplianceTransition',{'existing_contracts':compliance_text(1000),'in_flight_cases':compliance_text(1000)})
+policy_assessment = {'change_source':ref('ComplianceChangeSource'),'applies':B,'impacts':arr(ref('ComplianceImpact'),1,6),
+    'transition':ref('ComplianceTransition'),'effective_from':T}
+add('CompliancePolicyProposal',{**policy_change,'document_asset_id':U,'training_asset_id':nullable(U),'filing_receipt_asset_id':nullable(U),**policy_assessment})
+compliance_optional('CompliancePolicyProposal',policy_assessment)
+add('CompliancePolicySupplement',{**policy_target,**material_target,'training_asset_id':nullable(U),'filing_receipt_asset_id':nullable(U),'note':compliance_text(1000)})
+add('CompliancePolicyActivation',{**policy_target,**material_target,'reason':compliance_text(2000),'evidence_asset_id':U})
+add('CompliancePolicySupplementEntry',{'training_evidence':nullable(ref('ComplianceEvidence')),'filing_receipt':nullable(ref('ComplianceEvidence')),
+    'note':compliance_text(1000),'actor_id':U,'at':T})
+add('CompliancePolicyActivationEntry',{'actor_id':U,'at':T,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence')})
+policy_progress = {'supplements':compliance_history('CompliancePolicySupplementEntry'),'activation':ref('CompliancePolicyActivationEntry')}
 add('CompliancePolicyDecision',{**policy_target,**material_target,'decision':enum('approve','return'),'reason':compliance_text(2000),'evidence_asset_id':U})
-add('CompliancePolicyVersion',{**policy_change,**material_target,'state':enum('submitted','returned','approved','superseded'),
-    'created_by':U,'created_at':T,'effective_at':nullable(T),'document_evidence':ref('ComplianceEvidence'),'training_evidence':ref('ComplianceEvidence'),
-    'filing_receipt':nullable(ref('ComplianceEvidence')),'decision':nullable(ref('ComplianceDecisionEvidence'))})
+add('CompliancePolicyVersion',{**policy_change,**material_target,'state':enum('submitted','returned','pending_effective','not_applicable','approved','superseded'),
+    'created_by':U,'created_at':T,'effective_at':nullable(T),'document_evidence':ref('ComplianceEvidence'),'training_evidence':nullable(ref('ComplianceEvidence')),
+    'filing_receipt':nullable(ref('ComplianceEvidence')),'decision':nullable(ref('ComplianceDecisionEvidence')),**policy_assessment,**policy_progress})
+compliance_optional('CompliancePolicyVersion',{**policy_assessment,**policy_progress})
 add('CompliancePolicyLine',{**policy_target,'baseline_source':compliance_text(200),'gap':compliance_text(500),'responsible_role':compliance_text(100),
     'company_status':enum('TBD'),'versions':compliance_history('CompliancePolicyVersion')})
 add('ComplianceServiceGate',{'service_scope':compliance_service,'company_status':enum('TBD','approved'),
@@ -1258,8 +1620,12 @@ add('CompanyCapabilityEvidence',{'service_scope':compliance_service,'allowed':B,
     'approval_id':nullable(U),'evidence_sha256':nullable(SHA)})
 S['GateSnapshot']['properties']['company_capability'] = ref('CompanyCapabilityEvidence')
 add('ComplianceServiceGates',{'items':arr(ref('ComplianceServiceGate'),2,2)})
+add('CompliancePolicyOpenItem',{**policy_target,'revision':POS,'responsible_role':compliance_text(100),
+    'code':enum('change_source','transition','training_evidence','filing_receipt','effective_from',*('impact:'+area for area in S['ComplianceImpact']['properties']['area']['enum']))})
 add('CompliancePolicyBoard',{'version':POS,'lines':compliance_history('CompliancePolicyLine'),
-    'service_gates':ref('ComplianceServiceGates'),'allowed_actions':arr(string(maxlen=100),0,2)})
+    'service_gates':ref('ComplianceServiceGates'),'allowed_actions':arr(string(maxlen=100),0,4),
+    'owned_documents':arr(compliance_document,0,4),'open_items':compliance_history('CompliancePolicyOpenItem')})
+compliance_optional('CompliancePolicyBoard',('owned_documents','open_items'))
 # All named list responses use stable cursor pagination.
 for row in OPS:
  if row['response'].endswith('Page') and row['response'] not in S:
@@ -1780,6 +2146,11 @@ evt(matching_event,'M03','','portfolio_matching',{
  'actor_id':U,'purpose':enum('suitability_review','member_choice','matching_refresh'),
  'evaluation_version':POS,'rule_version':string(maxlen=80),
 },'customer_confidential','UC-03 匹配操作與自動重評紀錄。不得據此取得交接資料或啟用訂閱。')
+evt('portfolio_matching.overdue_notice_recorded','M03','','portfolio_matching',{
+ 'notice_id':U,'customer_id':U,'evaluation_version':POS,'profile_valid_until':T,
+ 'state':matching_overdue_state,'continuing_services_known':B,'continuing_service_count':matching_count,
+ 'template_version':string(maxlen=80),'policy_status':enum('TBD'),
+},'customer_confidential','UC-03-C-E01 資料逾期重評通知狀態事實；不含範本正文或個資答案。')
 evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。',optional_fields=('screening_id',))
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
 evt('application.information_requested','M04','','information_request',{'information_request_id':U,'clearance_id':U,'application_id':U,'requested_items':{**AML_ITEMS,'minItems':1},'due_at':T},'customer_confidential','對客中性補證要求，只含項目代碼與期限。申請端與 LegendFlow 尚未接線，因此沒有 consumer。')
@@ -1812,7 +2183,7 @@ evt('delivery.status_changed','M09','M08,M13','delivery',{'delivery_id':U,'publi
 evt('crm.opportunity_changed','M10','M10','opportunity',{'opportunity_id':U,'customer_id':U,'state':enum('open','qualified','proposal','awaiting_customer','converted','lost','suppressed'),'owner_id':U},'customer_confidential')
 evt('crm.source_rule_changed','M10','M10','crm_source_rule',{
     'crm_source_rule_id':U,'source':CRM_SOURCE,'rule_number':POS,'revision':POS,
-    'status':enum('draft','simulated','approved','returned'),'effective_from':T,
+    'status':CRM_RULE_STATUS,'effective_from':T,
 },'internal','版本化來源規則的 maker/checker 生命週期；詳細條件與模擬快照由 M10 受權查詢保存。')
 evt('crm.source_generation_recorded','M10','M10','crm_source_generation',{
     'crm_source_generation_id':U,'source':CRM_SOURCE,'rule_number':POS,'rule_revision':POS,
@@ -1865,7 +2236,10 @@ evt('operations.recovery_drill_changed','M14','','recovery_drill',{
  'status':enum('review','returned','approved','verifying','failed','verified'),
 },'internal','UC-21-G 隔離復原演練進度索引，不含備份內容或差異明細。')
 evt(compliance_material_event,'M14','','compliance_material',{'compliance_material_id':U,'revision':POS,'revision_sha256':SHA,'action':enum('create','revise','submit','approve','return','withdraw','use'),'use_id':nullable(U)},purpose='UC-18 素材變動與合成使用證據索引；無外部觸達。')
-evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
+evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return','supplement','activate'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
+evt(compliance_usage_event,'M14','','compliance_material',{'compliance_material_id':U,'case_id':nullable(U),'use_id':nullable(U),'target_id':nullable(U),'request_id':nullable(U),
+ 'action':enum('deviation_opened','takedown_requested','takedown_checked','takedown_verified','case_escalated','filing_recorded','use_checked','use_confirmed','deviation_closed')},
+ purpose='UC-18 實際使用審查索引；只含識別碼，不代表已通知通路或已完成申報。')
 envelope={
  'event_id':U,'event_type':string(maxlen=160),'schema_version':{'type':'string','pattern':r'^\d+\.\d+\.\d+$'},'tenant_id':U,'producer':string(maxlen=80),'aggregate_type':string(maxlen=80),'aggregate_id':U,'aggregate_version':POS,'sequence_no':POS,'occurred_at':T,'emitted_at':T,'correlation_id':U,'causation_id':nullable(U),'idempotency_key':string(maxlen=160),'classification':enum('internal','customer_confidential','aml_restricted','research_confidential'),'payload_sha256':SHA}
 # Schema-derived fixture helper: returns type-valid deterministic SYNTHETIC data, not business-valid approvals.

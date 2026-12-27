@@ -10,8 +10,11 @@ from typing import Callable, TypeVar
 from longhao_platform.types import PlatformError, Principal
 
 from .domain import (
-    BY_ID, CHAINS, DEFINITIONS, ECON_ROLES, EVIDENCE_ROLES, SCENARIOS, ZERO,
-    CostInput, Dataset, Evidence, Facts, LedgerRow, Period, Sample, decimal_wire, utc_now, wire,
+    ALL_BY_ID, ALL_DEFINITIONS, BY_ID, CHAINS, DEFAULT_POLICY, DEFINITIONS, ECON_ROLES, EVIDENCE_ROLES,
+    FORBIDDEN_CUSTOMER_RESULT_MODULES, FORBIDDEN_CUSTOMER_RESULT_RESOURCES, SCENARIOS,
+    VERIFIED_CUSTOMER_RESULT_MODULES, VERIFIED_CUSTOMER_RESULT_RESOURCES, ZERO,
+    AnalyticsPolicy, CostInput, Dataset, Evidence, Facts, LedgerRow, Period, Sample,
+    decimal_wire, is_valid_currency, is_valid_evidence_version, try_decimal_wire, utc_now, wire,
 )
 
 VERSION = "ux4-kpi-v2"
@@ -144,15 +147,57 @@ def _valid_sample_evidence(sample: Sample, period: Period) -> bool:
     )
 
 
+def _parse_filters(source: str | None, service: str | None, rule_version: str | None) -> tuple[str | None, str | None, str | None]:
+    for name, value in (("source", source), ("service", service), ("rule_version", rule_version)):
+        if value is not None and (not isinstance(value, str) or not value.strip() or value != value.strip() or len(value) > 160):
+            raise PlatformError(422, "ANALYTICS_FILTER_INVALID", f"篩選條件 {name} 格式無效。")
+    if service is not None and service not in CHAINS:
+        raise PlatformError(422, "ANALYTICS_FILTER_INVALID", "服務鏈篩選值無效。")
+    return source, service, rule_version
+
+
+def _matches_filters(row: Sample, source: str | None, service: str | None, rule_version: str | None) -> bool:
+    if source is not None:
+        if row.source_code is not None:
+            if row.source_code != source:
+                return False
+        elif not (row.group and row.group.startswith(f"{source}／")):
+            return False
+    if service is not None:
+        if row.service_chain is not None:
+            if row.service_chain != service:
+                return False
+        elif row.group != service:
+            return False
+    if rule_version is not None:
+        if row.rule_version is not None:
+            if row.rule_version != rule_version:
+                return False
+        elif not any(ref.resource == "source_generation" and ref.version == rule_version for ref in row.evidence):
+            return False
+    return True
+
+
 class AnalyticsService:
-    def __init__(self, live: Facts, mock: Facts, *, clock=utc_now):
+    def __init__(self, live: Facts, mock: Facts, *, clock=utc_now, policy: AnalyticsPolicy = DEFAULT_POLICY):
         self.adapters = dict(zip(SCENARIOS, (live, mock), strict=True))
         self.clock = clock
+        self.policy = policy
 
-    def view(self, principal: Principal, start, end, mode, as_of=None) -> dict:
+    def _definitions(self):
+        return ALL_DEFINITIONS if self.policy.contract_profile == "ux5_extended" else DEFINITIONS
+
+    def _by_id(self):
+        return ALL_BY_ID if self.policy.contract_profile == "ux5_extended" else BY_ID
+
+    def view(
+        self, principal: Principal, start, end, mode, as_of=None,
+        *, source: str | None = None, service: str | None = None, rule_version: str | None = None,
+    ) -> dict:
+        source, service, rule_version = _parse_filters(source, service, rule_version)
         facts, period, envelope = self._context(principal, EVIDENCE_ROLES, start, end, mode, as_of)
         metrics = []
-        for definition in DEFINITIONS:
+        for definition in self._definitions():
             if not principal.roles & definition.roles:
                 metrics.append({
                     **self._description(definition), "state": "restricted", "numerator": None, "denominator": None,
@@ -161,6 +206,8 @@ class AnalyticsService:
                 })
                 continue
             data, rows, gaps = self._read(facts, principal, definition, period)
+            if source is not None or service is not None or rule_version is not None:
+                rows = [row for row in rows if _matches_filters(row, source, service, rule_version)]
             groups = []
             result = summarize(rows, gaps)
             if definition.grouped and rows:
@@ -174,24 +221,37 @@ class AnalyticsService:
                             "groups": groups, "can_drill": bool(principal.roles & definition.detail_roles)})
         return {**envelope, "metrics": metrics, "can_view_economics": bool(principal.roles & ECON_ROLES)}
 
-    def records(self, principal: Principal, metric_id: str, start, end, mode, as_of, group, offset: int, limit: int) -> dict:
-        definition = BY_ID.get(metric_id)
+    def records(
+        self, principal: Principal, metric_id: str, start, end, mode, as_of, group, offset: int, limit: int,
+        *, source: str | None = None, service: str | None = None, rule_version: str | None = None,
+    ) -> dict:
+        source, service, rule_version = _parse_filters(source, service, rule_version)
+        definition = self._by_id().get(metric_id)
         if definition is None:
             raise PlatformError(404, "ANALYTICS_METRIC_NOT_FOUND", "找不到指標。")
         facts, period, envelope = self._context(principal, definition.detail_roles, start, end, mode, as_of)
         if not 0 <= offset or not 1 <= limit <= 100:
             raise PlatformError(422, "ANALYTICS_PAGE_INVALID", "分頁範圍無效。")
         data, listed, gaps = self._read(facts, principal, definition, period)
+        if source is not None or service is not None or rule_version is not None:
+            listed = [row for row in listed if _matches_filters(row, source, service, rule_version)]
         if group is not None and (not definition.grouped or group not in {row.group for row in listed}):
             raise PlatformError(404, "ANALYTICS_GROUP_NOT_FOUND", "找不到該分層。")
         rows = sorted((row for row in listed if (group is None or row.group == group)
                        and (row.detail_roles is None or row.detail_roles & principal.roles)),
                       key=lambda row: (row.at, row.id))
-        entries = [{
-            "id": row.id, "at": wire(row.at), "numerator": decimal_wire(row.numerator),
-            "denominator": decimal_wire(row.denominator), "group": row.group, "state": row.state,
-            "sources": [ref.view(principal.roles) for ref in row.evidence],
-        } for row in rows[offset:offset + limit]]
+        extended = self.policy.contract_profile == "ux5_extended"
+        entries = []
+        for row in rows[offset:offset + limit]:
+            item = {
+                "id": row.id, "at": wire(row.at), "numerator": decimal_wire(row.numerator),
+                "denominator": decimal_wire(row.denominator), "group": row.group, "state": row.state,
+                "sources": [ref.view(principal.roles) for ref in row.evidence],
+            }
+            if extended:
+                item["outcome"] = row.outcome
+                item["context"] = dict(row.context) if row.context is not None else None
+            entries.append(item)
         return {**envelope, "metric": metric_id, "source_version": data.version,
                 "records": entries, "gaps": list(gaps), "total": len(rows),
                 "next_offset": offset + limit if offset + limit < len(rows) else None}
@@ -200,6 +260,9 @@ class AnalyticsService:
         facts, period, envelope = self._context(principal, ECON_ROLES, start, end, mode, as_of)
         inputs = facts.economy(str(principal.tenant_id), period)
         ledger, blocked, ledger_conflict, evidence_gap = _period_ledger(inputs.ledger, period)
+        for kind, chain in inputs.blocked_ledger_chains:
+            if kind in KINDS:
+                blocked[kind].update((chain,) if chain in CHAINS else CHAINS)
         costs, cost_gap = period_costs(inputs.costs, period)
         gaps = list(inputs.gaps)
         if ledger_conflict:
@@ -207,6 +270,8 @@ class AnalyticsService:
         if cost_gap:
             gaps.append(cost_gap)
         if evidence_gap:
+            gaps.append(LEDGER_EVIDENCE_GAP)
+        if inputs.blocked_ledger_chains and not gaps:
             gaps.append(LEDGER_EVIDENCE_GAP)
         currency_set = {row.currency for row in ledger} | {row.currency for row in costs}
         currency = next(iter(currency_set)) if len(currency_set) == 1 else None
@@ -231,10 +296,11 @@ class AnalyticsService:
         missing_income = set(CHAINS) - income_chains
         if missing_income or "recognized" not in inputs.complete_ledger_kinds:
             gaps.append("三條服務鏈須各有收入認列證據，零收入也需明確記錄。")
-        complete = not gaps and currency is not None and "recognized" in inputs.complete_ledger_kinds
+        blocked_kinds = {kind for kind, chains_set in blocked.items() if chains_set}
+        complete = not gaps and not blocked_kinds and currency is not None and "recognized" in inputs.complete_ledger_kinds
         # A chain with no postings cannot supply a zero. Other posted income is
         # still verifiable unless an in-period document was rejected.
-        available = set(inputs.complete_ledger_kinds).difference(blocked)
+        available = set(inputs.complete_ledger_kinds).difference(blocked_kinds)
         if not income_chains:
             available.discard("recognized")
         consolidated = {
@@ -243,7 +309,11 @@ class AnalyticsService:
             for kind in KINDS
         }
         blocked["recognized"].update(missing_income)
+        extended = self.policy.contract_profile == "ux5_extended"
+        classification = self.policy.cost_classification
         chains = []
+        top_direct = ZERO
+        top_shared = ZERO
         for chain in CHAINS:
             own = [row for row in ledger if row.chain == chain]
             attributable = currency is not None and (not any(row.chain is None for row in ledger) or bool(own))
@@ -259,28 +329,135 @@ class AnalyticsService:
                 for category in CATEGORIES
             }
             total_cost = sum(costs_by_category.values(), ZERO)
+            direct_cost = sum((costs_by_category[cat] for cat in classification.direct_categories), ZERO)
+            shared_cost = sum((costs_by_category[cat] for cat in classification.shared_categories), ZERO)
+            top_direct += direct_cost
+            top_shared += shared_cost
             contribution = Decimal(flows["recognized"]) - total_cost if complete and flows["recognized"] is not None else None
-            chains.append({"id": chain, "flows": flows, "costs": {
+            chain_entry = {"id": chain, "flows": flows, "costs": {
                 key: decimal_wire(value) if complete else None for key, value in costs_by_category.items()
             }, "total_cost": decimal_wire(total_cost) if complete else None,
-                "contribution": decimal_wire(contribution)})
+                "contribution": decimal_wire(contribution)}
+            if extended:
+                chain_entry["direct_cost"] = decimal_wire(direct_cost) if complete else None
+                chain_entry["shared_cost"] = decimal_wire(shared_cost) if complete else None
+            chains.append(chain_entry)
         total_cost = sum((cost.amount for cost, _ in allocations), ZERO) if complete else None
         contribution = Decimal(consolidated["recognized"]) - total_cost if total_cost is not None else None
         cost_totals = {
             category: decimal_wire(sum((cost.amount for cost, _ in allocations if cost.category == category), ZERO))
             if complete else None for category in CATEGORIES
         }
-        return {**envelope, "currency": currency, "close_state": inputs.close_state,
-                "policy_state": "TBD", "state": "complete" if complete else "unavailable",
-                "gaps": list(dict.fromkeys(gaps)), "consolidated": consolidated, "chains": chains,
-                "cost_totals": cost_totals, "total_cost": decimal_wire(total_cost),
-                "contribution": decimal_wire(contribution),
-                "entries": [{"kind": row.kind, "chain": row.chain, "amount": decimal_wire(row.amount),
-                             "currency": row.currency, "source": row.evidence.view(principal.roles)} for row in ledger],
-                "allocations": [{"category": cost.category, "source_cost": decimal_wire(cost.amount), "currency": cost.currency,
-                                 "shares": [{"chain": chain, "amount": decimal_wire(amount), "weight": dict(cost.weights)[chain]}
-                                            for chain, amount in shares.items()],
-                                 "source": cost.evidence.view(principal.roles)} for cost, shares in allocations]}
+        policy_state = "TBD"
+        if (extended and mode == "module_data"
+                and self.policy.economics_policy_state == "approved"
+                and classification.approved
+                and bool(getattr(facts, "policy_approved", False))):
+            policy_state = "approved"
+        response = {**envelope, "currency": currency, "close_state": inputs.close_state,
+                    "policy_state": policy_state, "state": "complete" if complete else "unavailable",
+                    "gaps": list(dict.fromkeys(gaps)), "consolidated": consolidated, "chains": chains,
+                    "cost_totals": cost_totals, "total_cost": decimal_wire(total_cost),
+                    "contribution": decimal_wire(contribution),
+                    "entries": [{"kind": row.kind, "chain": row.chain, "amount": decimal_wire(row.amount),
+                                 "currency": row.currency, "source": row.evidence.view(principal.roles)} for row in ledger],
+                    "allocations": [{"category": cost.category, "source_cost": decimal_wire(cost.amount), "currency": cost.currency,
+                                     "shares": [{"chain": chain, "amount": decimal_wire(amount), "weight": dict(cost.weights)[chain]}
+                                                for chain, amount in shares.items()],
+                                     "source": cost.evidence.view(principal.roles)} for cost, shares in allocations]}
+        if extended:
+            response["direct_cost"] = decimal_wire(top_direct) if complete else None
+            response["shared_cost"] = decimal_wire(top_shared) if complete else None
+            cr = inputs.customer_results
+            cr_gaps = list(cr.gaps) if cr and cr.gaps else ["尚未接通獲授權的客戶實績來源，不得以模型池績效代替。"]
+            cr_wire = try_decimal_wire(cr.value) if cr is not None else None
+            if cr is not None and cr.state == "complete" and cr.sources:
+                if any(
+                    ref.module.upper() in FORBIDDEN_CUSTOMER_RESULT_MODULES
+                    or ref.resource in FORBIDDEN_CUSTOMER_RESULT_RESOURCES
+                    for ref in cr.sources
+                ):
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["不得以模型池績效充當客戶已實現實績。"], "sources": [],
+                    }
+                elif any(
+                    ref.module.upper() not in VERIFIED_CUSTOMER_RESULT_MODULES
+                    or ref.resource not in VERIFIED_CUSTOMER_RESULT_RESOURCES
+                    for ref in cr.sources
+                ):
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["客戶實績來源未經驗證或屬自述資料，不可採計。"], "sources": [],
+                    }
+                elif not is_valid_currency(cr.currency):
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["客戶實績幣別無效或缺少幣別。"], "sources": [],
+                    }
+                elif cr_wire is None:
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["客戶實績數值無效或超出可序列化範圍。"], "sources": [],
+                    }
+                elif any(
+                    _source_key(ref) is None or not is_valid_evidence_version(ref.version) or not _valid_revision(ref, period)
+                    for ref in cr.sources
+                ):
+                    response["customer_results"] = {
+                        "state": "unavailable", "value": None, "currency": None,
+                        "gaps": ["客戶實績缺少數值、幣別或截止前有效證據。"], "sources": [],
+                    }
+                else:
+                    response["customer_results"] = {
+                        "state": "complete",
+                        "value": cr_wire,
+                        "currency": cr.currency,
+                        "gaps": list(cr.gaps),
+                        "sources": [ref.view(principal.roles) for ref in cr.sources],
+                    }
+            else:
+                response["customer_results"] = {"state": "unavailable", "value": None, "currency": None, "gaps": cr_gaps, "sources": []}
+            fc = inputs.forecast
+            posted_refs = {(row.evidence.resource, row.evidence.id) for row in ledger}
+            fc_refs = [(ref.resource, ref.id) for ref in fc.sources] if fc is not None else []
+            fc_gaps = list(fc.gaps) if fc and fc.gaps else ["尚未接通獨立預測來源，已實現數字不受影響。"]
+            fc_wire = try_decimal_wire(fc.expected_contribution) if fc is not None else None
+            if fc is not None and fc.state == "complete" and fc.sources:
+                if not posted_refs.isdisjoint(fc_refs):
+                    response["forecast"] = {
+                        "state": "unavailable", "expected_contribution": None, "currency": None,
+                        "gaps": ["預測來源不得引用已認列帳務紀錄。"], "sources": [],
+                    }
+                elif not is_valid_currency(fc.currency):
+                    response["forecast"] = {
+                        "state": "unavailable", "expected_contribution": None, "currency": None,
+                        "gaps": ["預測來源缺少有效幣別。"], "sources": [],
+                    }
+                elif fc_wire is None:
+                    response["forecast"] = {
+                        "state": "unavailable", "expected_contribution": None, "currency": None,
+                        "gaps": ["預測數值無效或超出可序列化範圍，已實現數字不受影響。"], "sources": [],
+                    }
+                elif any(
+                    _source_key(ref) is None or not is_valid_evidence_version(ref.version) or not _valid_revision(ref, period)
+                    for ref in fc.sources
+                ):
+                    response["forecast"] = {
+                        "state": "unavailable", "expected_contribution": None, "currency": None,
+                        "gaps": ["預測來源缺少數值、幣別或截止前有效證據。"], "sources": [],
+                    }
+                else:
+                    response["forecast"] = {
+                        "state": "complete",
+                        "expected_contribution": fc_wire,
+                        "currency": fc.currency,
+                        "gaps": list(fc.gaps),
+                        "sources": [ref.view(principal.roles) for ref in fc.sources],
+                    }
+            else:
+                response["forecast"] = {"state": "unavailable", "expected_contribution": None, "currency": None, "gaps": fc_gaps, "sources": []}
+        return response
 
     def _context(self, principal, roles, start, end, mode, as_of):
         if not principal.enabled or principal.actor_type != "human" or not principal.roles & roles:
@@ -288,7 +465,7 @@ class AnalyticsService:
         if mode not in self.adapters:
             raise PlatformError(422, "ANALYTICS_SOURCE_INVALID", "資料模式無效。")
         period = Period.parse(start, end, as_of, self.clock())
-        return self.adapters[mode], period, {"period": period.view(), "mode": mode, "metric_version": VERSION}
+        return self.adapters[mode], period, {"period": period.view(), "mode": mode, "metric_version": self.policy.metric_version()}
 
     @staticmethod
     def _description(definition) -> dict:

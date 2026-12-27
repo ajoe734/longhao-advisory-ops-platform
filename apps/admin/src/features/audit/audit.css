@@ -24,3 +24,44 @@
 .audit-workspace button + button {
   margin-inline-start: 0.5rem;
 }
+.audit-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block: 0.5rem 0.75rem;
+}
+.audit-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block: 0.5rem;
+}
+.audit-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  font-size: 0.85rem;
+}
+.audit-badge[data-status="warning"] {
+  border-color: #d97706;
+  background: #fffbeb;
+  color: #92400e;
+}
+.audit-badge[data-status="ready"] {
+  border-color: #059669;
+  background: #ecfdf5;
+  color: #065f46;
+}
+.audit-badge[data-status="restricted"] {
+  border-color: #b91c1c;
+  background: #fef2f2;
+  color: #991b1b;
+}
+.audit-section {
+  border-top: 1px solid #e2e8f0;
+  padding-top: 0.75rem;
+  margin-top: 0.75rem;
+}

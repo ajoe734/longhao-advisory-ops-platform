@@ -547,7 +547,7 @@ class ReopenedPrerequisiteCommandTests(DispatchEnvironmentIsolation, unittest.Te
                     ORCH_DISPATCH_CANDIDATE_SHA=candidate,
                     ORCH_DISPATCH_CANDIDATE_GENERATION=self.task("A")["candidate_generation"])
         self.run_ok("Supervisor", "reconcile-candidate", "A", CANDIDATE_HEAD_SHA=candidate,
-                    CANDIDATE_CI_STATUS="success", MERGE_SHA=merge,
+                    CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS="success", MERGE_SHA=merge,
                     CI_RUN_URL=f"https://github.com/org/repo/actions/runs/{number}")
         self.assertEqual(self.task("A")["status"], "acceptance")
         return merge

@@ -67,7 +67,7 @@ class HostContract:
     def _unexpected(self, *args):
         pytest.fail("no external adapter calls in this registration test")
 
-    verify = exists = customer_authored = merge_allowed = content_sha256 = content_size = answers = snapshots = _unexpected
+    verify = is_account_proof = exists = customer_authored = merge_allowed = content_sha256 = content_size = answers = snapshots = _unexpected
     request_correction = lookup_correction = publish = lookup = seal = unseal = _unexpected
 
 
@@ -114,6 +114,7 @@ def test_missing_unmarked_and_synthetic_adapters_refused_before_mount(pg):
     assert "x"*32 not in repr(host)
     for key, invalid in (
         ("repository", InMemoryRepository()), ("repository", pg.service().repository),
+        ("identity_provider", SimpleNamespace(is_fake=False, verify=host.identity_provider.verify)),
         ("identity_provider", FakeIdentityProvider(set(), "fixture")), ("identity_provider", None),
         ("evidence", FakeEvidenceStore()), ("customer_sources", FakeCustomerSources()),
         ("bindings", SimpleNamespace(customer_for=lambda p: str(p.actor_id))),

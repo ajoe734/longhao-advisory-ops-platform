@@ -1010,6 +1010,211 @@ class PeopleWorld:
                                  outcome=a.outcome, correlation=str(a.correlation_id)) for a in audits])
 
 
+class ServiceFlow:
+    """S14.1 to S14.3 with real commands, in their own Apps so the read-only S14.2 world keeps zero writes.
+
+    The host name picks the stage: review-full.localhost, invited.localhost, desk.localhost. A stage only sets
+    what the synthetic calendar or contract source answers. Every business write comes from the browser."""
+
+    def __init__(self):
+        import runpy
+        from unittest.mock import patch
+
+        self.http, self.ids, self.apps, self.seeds = [], {}, {}, {}
+        self.denied_slots = set()
+        with patch.object(sys, "path", [str(receipt.ROOT), *sys.path]):
+            scenario = runpy.run_path(str(Path("tests/diagnostics/ux5-opportunity-source-order.py").resolve()))["scenario"]
+            for name in ("review", "invited"):
+                with scenario() as (seed, subject):
+                    self.keep(name, seed, self.annual(seed, subject, invited=name == "invited"))
+            from qa.test_ux_v4_service import service_seeder
+
+            with service_seeder() as seed:
+                self.keep("desk", seed, self.desk(seed))
+        self.sales = {name: self.sales_effects(seed) for name, seed in self.seeds.items()}
+
+    def keep(self, name, seed, ids):
+        from longhao_platform.synthetic_identities import PERSONAS
+
+        receipt.require(seed.world.tenant_id == receipt.TENANT and not seed.world.failures, "synthetic flow fixture required")
+        self.apps[name], self.seeds[name], self.ids[name] = seed.client.app, seed, ids
+        self.actors = {row.authorization: (row.key, seed.actor(row.key)) for row in PERSONAS}
+
+    @staticmethod
+    def sales_effects(seed):
+        from tests.modules.service_cases.test_ux5_service_subflow_behavior import sales_effects
+
+        return sales_effects(seed)
+
+    @staticmethod
+    def annual(s, subject, *, invited):
+        from datetime import datetime, timedelta
+        from longhao_platform.synthetic_seed import iso
+        from qa.test_ux_v4_crm import generate
+        from qa.test_ux_v4_service import AGENT, ANALYST, detail
+        from tests.modules.service_cases.test_ux5_annual_review import Availability
+        from tests.modules.service_cases.test_ux5_service_subflow_behavior import qualify, to_adviser
+
+        now = datetime.fromisoformat(subject["as_of"])
+        service = s.service("M13", "service")
+        service._clock = lambda: now
+        service.review_availability = Availability()
+        service.no_response_after = timedelta(0)  # The waiting period is not approved (TBD).
+        s.now = now
+        qualify(s, ANALYST, until=now + timedelta(days=9))
+        generate(s, "S06")
+        case, = s.call(AGENT, "GET", "/service-cases?queue=advisory").body["items"]
+        to_adviser(s, case["id"])
+        slots = [now + timedelta(days=1), now + timedelta(days=2)]
+        service.review_availability.slots |= {(s.world.tenant_id, case["id"], s.actor(ANALYST), at) for at in slots}
+        ids = dict(case=case["id"], slots=[iso(at) for at in slots])
+        if invited:
+            s.call(AGENT, "POST", f"/service-cases/{case['id']}/annual-review",
+                   dict(action="scheduled", appointment_at=ids["slots"][0]), etag=detail(s, case["id"]).etag)
+            ids["notice"] = ServiceFlow.delivered(s, case["id"], now)
+        return ids
+
+    @staticmethod
+    def delivered(s, case_id, at):
+        """One reply the synthetic channel sent and confirmed, at the module's own clock."""
+        from unittest.mock import patch
+        from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
+
+        with patch.object(flow, "current_time", lambda: at):
+            return flow.delivery_receipt(s, flow.send_reply(s, case_id, "status"))
+
+    @staticmethod
+    def desk(s):
+        from datetime import timedelta
+        from longhao_platform.synthetic_seed import iso, onboard_customer, publish_research, seed_configuration
+        from modules.service_cases.ports import WorkSession
+        from qa.test_ux_v4_service import AGENT, MEMBER, REVIEWER, detail, handoff, open_case
+        from tests.modules.service_cases import test_ux5_service_subflow_behavior as flow
+        from tests.modules.service_cases.test_ux5_case_continuity import briefing, withdraw
+
+        s.service("M13", "service").no_response_after = timedelta(0)
+        profile = onboard_customer(s, seed_configuration(s), MEMBER, "合成標準會員甲", "+886900000101")
+        customer, contract = profile["customer_id"], profile["contract_id"]
+        usable, recalled = publish_research(s), publish_research(s, instrument="2317", title="合成撤回研究")
+
+        def case(subject, category, **extra):
+            return open_case(s, customer, category, subject=subject, contract_id=contract, **extra).body["id"]
+
+        ids = dict(question=case("合成報告風險假設詢問", "research_question", service_origin="contract_service",
+                                 publication_id=usable["publication_id"]))
+        flow.to_adviser(s, ids["question"])
+        ids["handed"] = case("合成登入問題", "access")
+        s.call(AGENT, "POST", f"/service-cases/{ids['handed']}/escalations", dict(
+            target_queue="technical", reason_code="login_provider_check", due_at=iso(s.now + timedelta(days=1)),
+            minimum_necessary_context_asset_id=s.asset("合成登入錯誤紀錄").asset_id), etag=detail(s, ids["handed"]).etag)
+        ids["restricted"] = case("合成專責事項", "billing")
+        s.call(AGENT, "POST", f"/service-cases/{ids['restricted']}/escalations", dict(
+            target_queue="compliance", reason_code="synthetic_sensitive_reason", due_at=iso(s.now + timedelta(days=1)),
+            minimum_necessary_context_asset_id=s.asset("合成受限事證").asset_id), etag=detail(s, ids["restricted"]).etag)
+        ids["withdrawn"] = case("合成引用已撤回研究", "contract", publication_id=recalled["publication_id"])
+        withdraw(s, recalled["publication_id"])
+        ids["refund"] = flow.complain(s, profile, subject="合成申訴退款", payment_id=profile["payment_id"])["id"]
+        handoff(s, ids["refund"], detail(s, ids["refund"]).etag, "compliance", s.asset("合成申訴證據").asset_id, target=s.actor(REVIEWER))
+        ids["refund_id"], _ = flow.refund_in_doubt(s, profile, ids["refund"])
+        for name in ("done", "silent"):
+            ids[name] = case(dict(done="合成帳單說明", silent="合成帳單通知")[name], "billing")
+            ids[name + "_notice"] = flow.delivery_receipt(s, flow.send_reply(s, ids[name], "billing_explanation"))
+        s.service("M13", "work_times").register(s.world.tenant_id, ids["done"], WorkSession(
+            "synthetic-call-1", s.actor(AGENT), flow.current_time(), 18))
+        served, row = flow.attended_service(s, profile, usable["publication_id"])
+        flow.activity_costs(s, row, amount=None, complete=False, budget="900", estimate="1100")
+        ids["served"] = served["id"]
+        ids["activity"] = s.call(AGENT, "POST", "/service-activities", briefing(s, profile, usable)).body["id"]
+        ids["signed_in"] = s.asset("合成簽到").asset_id
+        return ids
+
+    def stage(self, host):
+        """Returns the App behind one stage after setting what its synthetic sources answer."""
+        name = host.removesuffix(".localhost")
+        world = "review" if name.startswith("review-") else name
+        if host == name or world not in self.apps or name not in receipt.SERVICE_STAGES:
+            return None, None
+        if world == "review":
+            from modules.service_cases.synthetic_annual_review import SyntheticAnnualReviewSource
+            from tests.modules.service_cases.test_ux5_annual_review import Availability
+
+            service = self.seeds[world].service("M13", "service")
+            calendar = Availability()
+            if name != "review-full":
+                case = service.repository.snapshot().cases[receipt.TENANT, self.ids[world]["case"]]
+                from datetime import datetime
+
+                calendar.slots = {(receipt.TENANT, case.id, case.assignee_id, datetime.fromisoformat(at))
+                                  for at in self.ids[world]["slots"]}
+            service.review_availability = calendar
+            source = SyntheticAnnualReviewSource(self.seeds[world].world)
+            if name == "review-outage":
+                def due(tenant, at):
+                    raise OSError("synthetic contract source outage")
+                source.due = due
+            service.annual_review_source = source
+        return name, self.apps[world]
+
+    async def __call__(self, scope, receive, send):
+        from datetime import UTC, datetime
+        from starlette.datastructures import Headers
+        from starlette.responses import JSONResponse, Response
+
+        headers = Headers(scope=scope)
+        stage, app = self.stage(headers.get("host", "").split(":")[0])
+        if app is None:
+            return await Response(status_code=404)(scope, receive, send)
+        if scope["path"] == "/internal/service-flow":
+            world = "review" if stage.startswith("review-") else stage
+            return await JSONResponse(self.ids[world])(scope, receive, send)
+        actor = self.actors.get(headers.get("authorization"))
+        if not actor or scope["method"] == "GET":
+            return await app(scope, receive, send)
+        row = dict(at=datetime.now(UTC).isoformat(), stage=stage, actor=actor[0], method=scope["method"], path=scope["path"],
+                   key=headers.get("idempotency-key"), etag=headers.get("if-match"))
+
+        async def observe(message):
+            if message["type"] == "http.response.start":
+                replayed = Headers(raw=message["headers"]).get("idempotency-replayed") == "true"
+                self.http.append(dict(row, status=message["status"], replayed=replayed,
+                                      operation=scope["route"].operation_id))
+            await send(message)
+
+        await app(scope, receive, observe)
+
+    def evidence(self):
+        """What the modules stored, read from their repositories rather than from any screen or response."""
+        reviews, cases, time_records = {}, {}, []
+        for name, seed in self.seeds.items():
+            receipt.require(not seed.world.failures, "synthetic flow relay failed")
+            state = seed.world.modules["M13"].repository.snapshot()
+            if name != "desk":
+                case, = state.cases.values()
+                history = case.annual_review.history
+                reviews[name] = dict(cases=len(state.cases), status=case.annual_review.status,
+                                     due_kept=case.annual_review.original.due_at == case.annual_review.current.due_at,
+                                     steps=[[step.action, step.reason] for step in history],
+                                     fulfillments=len(state.fulfillments), sales_unchanged=self.sales_effects(seed) == self.sales[name])
+                continue
+            for key in ("question", "handed", "restricted", "withdrawn", "refund", "done", "silent"):
+                case = state.cases[receipt.TENANT, self.ids[name][key]]
+                cases[key] = dict(
+                    state=case.status,
+                    progress=[e.next_step for e in state.sla_events.values() if e.case_id == case.id and e.action == "progress"],
+                    resolutions=[r.resolution_code for r in state.case_resolutions.values() if r.case_id == case.id],
+                    minutes=[[f.minutes_spent, f.source_minutes, f.correction_reason] for f in state.fulfillments.values()
+                             if f.case_id == case.id])
+            # Which stored entry each correction replaces. The receipt checks the correction's path against it.
+            time_records = [[f.id, f.corrects_id] for f in state.fulfillments.values() if f.case_id == self.ids[name]["done"]]
+            activity, = (row for row in state.activities.values() if row.id == self.ids[name]["activity"])
+            person, = activity.participants
+            refund = seed.world.modules["M14"].repository.snapshot().refunds[receipt.TENANT, self.ids[name]["refund_id"]]
+            cases["activity"] = dict(attendance=person.attendance, follow_up=person.follow_up, revisions=len(person.revisions),
+                                     sales_unchanged=self.sales_effects(seed) == self.sales[name])
+            cases["refund"]["refund"] = refund.status
+        return dict(ids=self.ids, http=self.http, reviews=reviews, cases=cases, time_records=time_records)
+
+
 class ServiceWorld:
     """Observe the real M13 HTTP boundary without replacing requests or responses."""
 
@@ -1037,17 +1242,47 @@ class ServiceWorld:
                 "channel": "web", "direction": "internal", "occurred_at": iso(datetime.now(UTC)),
                 "content_asset_id": seed.asset("Synthetic service note").asset_id, "summary": "核對合成契約期間",
             }, etag=opened.etag)
-            self.cases = [qa.detail(seed, key).body for key in (case_id, answered["case_id"])]
-            self.source = dict(customer=customer["customer_id"], contract=customer["contract_id"],
+            queue = seed.call(qa.AGENT, "GET", "/service-cases?limit=25&queue=support").body["items"]
+            self.cases = [next(row for row in queue if row["id"] == key) for key in (case_id, answered["case_id"])]
+            self.owners = {key: world.modules[key].repository for key in ("M02", "M14")}
+            self.source = dict(customer=customer["customer_id"], contract=customer["contract_id"], payment=customer["payment_id"],
                                note=note.body["id"], draft=answered["draft_id"], response=answered["response_id"])
             self.actors = {qa.auth(key)["Authorization"]: (key, seed.actor(key)) for key in (qa.AGENT, "sales")}
+        self.source["originals"] = self.originals()
         self.fixture = self.facts(self.repository.snapshot())
         self.before = None
         self.http = []
+        self.flow = None  # serve() adds it. Offline read tests do not need the three extra Apps.
+
+    def originals(self):
+        """The records each owner stored for the two cases. No part is read from a case response.
+
+        In --all, S16.2 opens another refund for this customer. It belongs to no case and is not a service fact."""
+        def pick(row, *names):
+            return {name: value.isoformat() if hasattr(value := getattr(row, name), "isoformat") else value for name in names}
+
+        case_ids = {row["id"] for row in self.cases}
+        state = self.repository.snapshot()
+        return dict(
+            cases=[pick(row, "id", "case_number", "customer_id", "contract_id", "payment_id", "publication_id", "delivery_id",
+                        "activity_id", "joined_to_case_id", "original_content_asset_id", "category", "status", "subject",
+                        "description", "intake_channel", "created_at") | dict(research=row.research_request is not None)
+                   for row in state.cases.values()],
+            events=[pick(row, "case_id", "action", "occurred_at", "actor_id", "reason_code", "target_queue", "restricted",
+                         "note", "next_step", "next_step_due_at")
+                    for row in state.sla_events.values() if row.case_id in case_ids],
+            contracts=[pick(row, "id", "customer_id", "status", "terminated_at")
+                       for row in self.owners["M02"].read(lambda owner: list(owner.contracts.values()))
+                       if row.id == self.source["contract"]],
+            refunds=[pick(row, "id", "case_id", "customer_id", "contract_id", "original_payment_id", "status")
+                     for row in self.owners["M14"].read(lambda owner: list(owner.refunds.values()))
+                     if row.case_id is not None])
 
     async def __call__(self, scope, receive, send):
         from starlette.datastructures import Headers
 
+        if scope["type"] == "http" and self.flow and Headers(scope=scope).get("host", "").split(":")[0].endswith(".localhost"):
+            return await self.flow(scope, receive, send)
         if scope["type"] != "http" or not scope["path"].startswith("/api/v1/service-cases"):
             return await self.app(scope, receive, send)
         actor = self.actors.get(Headers(scope=scope).get("authorization"))
@@ -1075,9 +1310,11 @@ class ServiceWorld:
         if self.before is None:
             return dict(binding=binding, fixture=self.fixture, http=[])
         offset = len(self.before.audit_events)
-        unchanged = replace(after, audit_events=after.audit_events[:offset]) == self.before
+        unchanged = (replace(after, audit_events=after.audit_events[:offset]) == self.before
+                     and self.originals() == self.source["originals"])
         return dict(binding=binding, cases=self.cases, source=self.source, http=self.http, fixture=self.fixture,
                     before=self.facts(self.before), after=self.facts(after), unchanged=unchanged,
+                    **(dict(flow=self.flow.evidence()) if self.flow else {}),
                     audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
                                  case=a.aggregate_id, version=a.aggregate_version)
                             for a in after.audit_events[offset:]])
@@ -1519,6 +1756,8 @@ def serve():
     import uvicorn
 
     app, worlds = build_worlds(Path.cwd())
+    if "service" in worlds:
+        worlds["service"].flow = ServiceFlow()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if sys.platform == "win32":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)

@@ -2,7 +2,7 @@
 import pytest
 
 from qa.test_ux_v4_compliance import (
-    REVIEWER, SUPERVISOR, asset, checked, decision, draft, platform, problem, read, schemas, target, use, write,
+    REVIEWER, SUPERVISOR, asset, checked, decision, draft, platform, policy_assessment, problem, read, schemas, target, use, write,
 )
 
 
@@ -18,11 +18,12 @@ def versions(board, document="contract"):
 def propose(client, schemas, board, document="contract", actor=REVIEWER):
     summary = f"合成修訂 {document} v{len(versions(board, document)) + 1}"
     body = {
-        "service_scope": SCOPE, "document": document, "change_summary": summary,
+        **policy_assessment(), "service_scope": SCOPE, "document": document, "change_summary": summary,
         "applicability": "新訂閱", "system_impact": "保留舊約引用", "filing_note": "合成送件",
         "document_asset_id": asset(client, summary, actor)["asset_id"],
         "training_asset_id": asset(client, summary + " 訓練", actor)["asset_id"],
         "filing_receipt_asset_id": asset(client, summary + " 回執", actor)["asset_id"],
+        "transition": {"existing_contracts": "合成過渡：舊約沿用原版。", "in_flight_cases": "合成過渡：依送件時版本。"},
     }
     result = checked(write(client, "/policies/versions", body, actor, version=board["version"]),
                      201, schemas, "CompliancePolicyBoard")

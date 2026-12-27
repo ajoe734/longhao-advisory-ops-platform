@@ -2,7 +2,8 @@
 from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from functools import cache
 import json
 import os
@@ -22,6 +23,8 @@ ENTRY = "/admin/?as=service-agent#/support"
 BASE = "/api/v1/service-cases"
 QUEUE = BASE + "?limit=25&queue=support"
 IMAGES = ("queue", "initial", "switch", "reload", "denied")
+# Judged case by case. M14 holds one refund, opened for the second case and still waiting for its checker.
+BLOCKS = {"合成客服受理": "notice_required", "帳單與服務期間": "refund_outcome_pending"}
 COMMANDS = dict.fromkeys((*receipt.SETUP, "service"), 0)
 image = cache(png)
 
@@ -34,6 +37,35 @@ def offline():
         env.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
         env.syspath_prepend(str(receipt.ROOT))
         yield
+
+
+@cache
+def walked():
+    """S14.1 to S14.3 through the mounted App and the real composed API, without a listener or a browser.
+
+    Words, buttons, commands and stored results are real. Images are blank and there is no layout, so this is no UAT credit."""
+    from fastapi.testclient import TestClient
+
+    with offline():
+        flow = run.ServiceFlow()
+        client = TestClient(flow)
+        with subprocess.Popen(["node", "apps/admin/tests/service-flow-dom.mjs"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              cwd=receipt.ROOT, text=True, encoding="utf-8") as page:
+            trace = None
+            for line in page.stdout:
+                request = json.loads(line)
+                if "trace" in request:
+                    trace = request["trace"]
+                    break
+                answer = client.request(request["method"], request["path"], content=request["body"],
+                                        headers={**request["headers"], "host": request["host"]})
+                headers = {k: v for k, v in answer.headers.items() if k != "content-length"}
+                page.stdin.write(json.dumps(dict(id=request["id"], status=answer.status_code, body=answer.text, headers=headers)) + "\n")
+                page.stdin.flush()
+        assert page.returncode == 0 and trace
+    for i, shot in enumerate(trace["shots"]):
+        shot["image"] = receipt.digest(image(1440, 10 + i))
+    return trace, json.loads(json.dumps(flow.evidence()))
 
 
 def test_seed_and_authenticated_reads():
@@ -51,13 +83,50 @@ def test_seed_and_authenticated_reads():
                 assert row in listing.json()["items"]
                 path = BASE + "/" + row["id"]
                 current = client.get(path, headers=qa.auth(qa.AGENT))
-                assert current.status_code == 200 and current.json() == row
+                body = current.json()
+                assert current.status_code == 200 and body.pop("context") and body == row
                 assert current.headers["etag"] == f'"{row["version"]}"'
+                assert current.headers["x-service-closure-block"] == BLOCKS[row["subject"]]
                 refused = client.get(path, headers=qa.auth("sales"))
                 assert refused.status_code == 403 and refused.json()["code"] == "forbidden"
+        # The refund names the second case. The first shares its customer and contract, and is not held.
+        asked, answered = world.cases
+        source = world.source
+        refund, = source["originals"]["refunds"]
+        assert (refund["case_id"], refund["customer_id"], refund["contract_id"], refund["original_payment_id"], refund["status"]) == (
+            answered["id"], source["customer"], source["contract"], source["payment"], "approval_pending")
+        assert asked["customer_id"] == answered["customer_id"] == source["customer"]
+        assert (asked["linked_contract_id"], answered["linked_contract_id"]) == (source["contract"], None)
         result = world.evidence({})
         assert result["unchanged"] and result["before"] == result["after"]
         assert len(result["http"]) == 5 and len(result["audits"]) == 3
+
+
+@pytest.mark.parametrize("case,status,unchanged", [
+    (None, "reconciliation_required", True), (0, "approval_pending", False), (1, "approval_pending", False), ("held", "closed", False),
+])
+def test_refund_changes_that_concern_the_cases(case, status, unchanged):
+    """In --all, S16.2 opens a refund for the same customer and payment without a case. Only a case's own refund counts."""
+    from fastapi.testclient import TestClient
+
+    with offline():
+        from qa import test_ux_v4_service as qa
+
+        world = run.ServiceWorld(*run.seeded_workbench())
+        with TestClient(world) as client:
+            assert client.get(QUEUE, headers=qa.auth(qa.AGENT)).status_code == 200
+        assert world.evidence({})["unchanged"] is True
+
+        def change(owner):
+            held, = owner.refunds.values()
+            if case == "held":
+                held.status = status
+            else:
+                owner.refunds["other"] = replace(held, id="other", status=status,
+                                                 case_id=None if case is None else world.cases[case]["id"])
+
+        world.owners["M14"].atomic(change)
+        assert world.evidence({})["unchanged"] is unchanged
 
 
 def exercise(client, actors, world, width):
@@ -104,9 +173,10 @@ def exercise(client, actors, world, width):
             if tab == "work":
                 http["fulfillments"] = read(route + "/fulfillments?limit=25", actor)
             if not message:
-                assert http["detail"]["body"] == row
+                listed = {key: value for key, value in http["detail"]["body"].items() if key != "context"}
+                assert listed == row and "context" in http["detail"]["body"]
                 assert http["detail"]["etag"] == f'"{row["version"]}"'
-                assert http["detail"]["block"] == "notice_required"
+                assert http["detail"]["block"] == BLOCKS[row["subject"]]
                 assert "resolve_service_case" not in row["allowed_actions"]
         fields = dict(cleared=True, message=message) if message else receipt.service_fields(row, tab, http)
         steps.append(dict(phase=phase, entry=entry, http=http, **fields))
@@ -152,15 +222,24 @@ def observations(tmp_path_factory):
             assert actors["service-agent"]["roles"] == ["service_agent"]
             assert actors["sales"]["roles"] == ["sales"] and actors["sales"]["actor_type"] == "human"
             checks = [exercise(client, actors, world, w) for w in receipt.WIDTHS]
-        originals = world.evidence(context)
+        walk, stored = walked()
+        originals = dict(world.evidence(context), flow=stored)
         trace = dict(binding=context, entry=ENTRY, platform="linux", os_version="offline",
-                     headed=False, checks=checks, result="PASS")
+                     headed=False, checks=checks, result="PASS", flow=walk)
         serialized = json.dumps([originals, trace])
         assert all(a["authorization"] not in serialized for a in actors.values())
     return context, rows, trace, originals, bootstrap
 
 
 def artifacts(folder, trace, world=None):
+    # test_runner replays only the reads. It borrows the same offline walk.
+    if "flow" not in trace:
+        trace["flow"], stored = deepcopy(walked())
+        if world is not None:
+            world["flow"] = stored
+    if trace["flow"]:
+        for i, shot in enumerate(trace["flow"]["shots"]):
+            (folder / f"service-{shot['name']}-1440.png").write_bytes(image(1440, 10 + i))
     write_json(folder / "service.json", trace)
     if world is not None:
         write_json(folder / "service-world.json", world)
@@ -326,6 +405,209 @@ def test_reject_service_evidence(tmp_path, observations, fault):
         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
 
 
+CONTEXT = ("description", "original_content_asset_id", "events", "resolutions", "progress", "contract", "payment", "refund",
+           "delivery", "research", "related_cases", "work_sessions", "activity")
+ORIGINALS, HEADERS = "service detail differs from the originals", "wrong service HTTP identity"
+# Steps that read each case's detail: the first case, then the second one before and after a reload.
+DETAILS = ((1, 2), (4, 5, 6, 7))
+
+
+@pytest.mark.parametrize("fault,reason", [
+    *((f"{case}:{key}", ORIGINALS) for case in (0, 1) for key in ("missing", "extra", "detail", *CONTEXT)),
+    ("swapped_contexts", ORIGINALS), ("0:block", HEADERS), ("1:block", HEADERS), ("0:no_block", HEADERS),
+    ("1:no_block", HEADERS), ("swapped_blocks", HEADERS), ("queue_context", "service detail differs"),
+    ("refund_moved", "wrong original refund"), ("refund_settled", "wrong original refund"),
+    ("words", "wrong original service case"), ("next_step", "wrong original service events"),
+])
+def test_reject_service_context(tmp_path, observations, fault, reason):
+    """Hashes are recomputed, so only the comparison with the owners' records can refuse these."""
+    context, rows, original, source, _ = observations
+    trace, world = deepcopy((original, source))
+    steps, originals = trace["checks"][1]["steps"], world["source"]["originals"]
+    details = [[steps[i]["http"]["detail"] for i in group] for group in DETAILS]
+    case, _, key = fault.partition(":")
+    if key:
+        for item in details[int(case)]:
+            body = item["body"]
+            if key in ("block", "no_block"):
+                item["block"] = None if key == "no_block" else BLOCKS[world["cases"][1 - int(case)]["subject"]]
+            elif key == "missing":
+                del body["context"]
+            elif key == "extra":
+                body["context"]["reviewed"] = True
+            elif key == "detail":
+                body["priority"] = "urgent"
+            else:
+                body["context"][key] = [] if body["context"][key] is None else None
+    elif fault in ("swapped_contexts", "swapped_blocks"):
+        first, second = (deepcopy(group[0]) for group in details)
+        for group, other in zip(details, (second, first)):
+            for item in group:
+                if fault == "swapped_blocks":
+                    item["block"] = other["block"]
+                else:
+                    item["body"]["context"] = other["body"]["context"]
+    elif fault == "queue_context":
+        world["cases"][0]["context"] = details[0][0]["body"]["context"]
+        for check in trace["checks"]:
+            for index in (0, 3):
+                for row in check["steps"][index]["http"]["queue"]["body"]["items"]:
+                    if row["id"] == world["cases"][0]["id"]:
+                        row["context"] = world["cases"][0]["context"]
+    elif fault == "refund_moved":
+        originals["refunds"][0]["case_id"] = world["cases"][0]["id"]
+    elif fault == "refund_settled":
+        originals["refunds"][0]["status"] = "closed"
+    elif fault == "words":
+        next(r for r in originals["cases"] if r["id"] == world["cases"][1]["id"])["description"] = "其他問題"
+    else:
+        assert fault == "next_step"
+        originals["events"][0]["next_step"] = "已約定"
+    by_id = {o["correlation"]: o for o in world["http"]}
+    for check in trace["checks"]:
+        for step in check["steps"]:
+            for item in step["http"].values():
+                by_id[item["correlation"]]["sha256"] = receipt.service_digest(item)
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError, match=reason):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+def refuse_flow(folder, observations, reason, change):
+    context, rows, original, source, _ = observations
+    trace, world = deepcopy((original, source))
+    after = change(trace, world)
+    artifacts(folder, trace, world)
+    if after:
+        after(folder)
+    with pytest.raises(ValueError, match=reason):
+        receipt.report(folder, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("index", range(len(receipt.SERVICE_FLOW)), ids=[row[0] for row in receipt.SERVICE_FLOW])
+def test_reject_flow_screen(tmp_path, observations, index):
+    """Every screen is refused without each of its words, with a forbidden one, or with a control it must keep off."""
+    name, *_, shown, hidden, off = receipt.SERVICE_FLOW[index]
+
+    def lose(words):
+        def change(trace, world):
+            shot = trace["flow"]["shots"][index]
+            shot["text"] = shot["text"].replace(words, "")
+        return change
+
+    def add(words):
+        return lambda trace, world: trace["flow"]["shots"][index].update(text=trace["flow"]["shots"][index]["text"] + words)
+
+    def press(label):
+        def change(trace, world):
+            shot = trace["flow"]["shots"][index]
+            shot.update(enabled=[*shot["enabled"], label], disabled=[x for x in shot["disabled"] if x != label])
+        return change
+
+    faults = [*((lose(w), "words") for w in shown), *((add(w), "words") for w in hidden), *((press(b), "controls") for b in off)]
+    assert faults
+    for i, (change, reason) in enumerate(faults):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        refuse_flow(folder, observations, f"wrong {name} {reason}", change)
+
+
+FLOW_FAULTS = {
+    "absent": ("missing service flow", lambda t, w: t.update(flow=None)),
+    "no_server_copy": ("missing service flow", lambda t, w: w.pop("flow")),
+    "failed_but_passed": ("browser exit mismatch", lambda t, w: t["flow"].update(result="FAIL", stage="closed", failure="timeout")),
+    "width": ("invalid service flow", lambda t, w: t["flow"].update(width=1280)),
+    "external": ("invalid service flow", lambda t, w: t["flow"].update(external_requests=1)),
+    "screen_missing": ("missing service flow screen", lambda t, w: t["flow"]["shots"].pop(10)),
+    "screen_swapped": ("missing service flow screen", lambda t, w: t["flow"]["shots"].insert(0, t["flow"]["shots"].pop(1))),
+    "actor": ("wrong case-unknown entry", lambda t, w: t["flow"]["shots"][9].update(actor="service-agent")),
+    "other_case": ("wrong closed entry", lambda t, w: t["flow"]["shots"][21].update(entry=t["flow"]["shots"][23]["entry"])),
+    "too_wide": ("wider than the window", lambda t, w: t["flow"]["shots"][0].update(overflow=12)),
+    "covered": ("close-time covers a neighbouring field", lambda t, w: t["flow"]["shots"][17].update(covered=["source"])),
+    "reused_image": ("wrong schedule-outage screenshot",
+                     lambda t, w: t["flow"]["shots"][1].update(image=t["flow"]["shots"][0]["image"])),
+    "missing_image": ("missing evidence service-closed-1440.png",
+                      lambda t, w: lambda folder: (folder / "service-closed-1440.png").unlink()),
+    "never_interrupted": ("missing service interruption", lambda t, w: t["flow"]["faults"].pop()),
+    "asked_again": ("missing service interruption", lambda t, w: t["flow"].update(confirms=3)),
+    "write_missing": ("wrong service flow writes", lambda t, w: w["flow"]["http"].pop()),
+    "booked_twice": ("wrong service flow write", lambda t, w: w["flow"]["http"][1].update(replayed=False)),
+    "new_key": ("wrong service flow replay", lambda t, w: w["flow"]["http"][1].update(key="other")),
+    "conflict_accepted": ("wrong service flow write", lambda t, w: w["flow"]["http"][6].update(status=200)),
+    "conflict_not_stale": ("wrong service flow conflict", lambda t, w: w["flow"]["http"][6].update(etag='"3"')),
+    "stale_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][0].update(at=t["checks"][0]["started"])),
+    "write_actor": ("wrong service flow write", lambda t, w: w["flow"]["http"][4].update(actor="service-agent")),
+    "wrong_target": ("wrong service flow write", lambda t, w: w["flow"]["http"][9].update(path=w["flow"]["http"][11]["path"])),
+    "wrong_endpoint": ("wrong service flow write", lambda t, w: w["flow"]["http"][9].update(path=w["flow"]["http"][10]["path"])),
+    "wrong_correction": ("wrong service flow write", lambda t, w: w["flow"]["http"][8].update(
+        path=w["flow"]["http"][7]["path"] + "/missing/corrections")),
+    "missing_source": ("wrong service time records", lambda t, w: w["flow"].pop("time_records")),
+    "wrong_source": ("wrong service time records", lambda t, w: w["flow"]["time_records"][1].__setitem__(1, None)),
+    "reused_source": ("wrong service time records", lambda t, w: w["flow"]["time_records"][1].__setitem__(
+        0, w["flow"]["time_records"][0][0])),
+    "other_fulfillment": ("wrong service flow write", lambda t, w: w["flow"]["http"][8].update(
+        path=w["flow"]["http"][7]["path"] + "/a1b2c3d4-2322-4123-a777-949449309067/corrections")),
+    "wrong_version": ("wrong service flow write", lambda t, w: w["flow"]["http"][4].update(etag='"3"')),
+    "reverse_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][10].update(at=w["flow"]["http"][8]["at"])),
+    "naive_write": ("wrong service flow write", lambda t, w: w["flow"]["http"][4].update(
+        at=datetime.fromisoformat(w["flow"]["http"][4]["at"]).replace(tzinfo=None).isoformat())),
+    "naive_start": ("invalid service flow", lambda t, w: t["flow"].update(started=t["flow"]["started"].removesuffix("Z"))),
+    "due_moved": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(due_kept=False)),
+    "second_duty": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["review"].update(cases=2)),
+    "counted_as_done": ("wrong service flow outcome", lambda t, w: w["flow"]["reviews"]["invited"].update(fulfillments=1)),
+    "sale": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["activity"].update(sales_unchanged=False)),
+    "stale_tab_saved": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["handed"]["progress"].append("不應覆寫")),
+    "refund_closed": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["refund"].update(refund="closed")),
+    "closed_twice": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["done"]["resolutions"].append("resolved")),
+    "time_overwritten": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["done"]["minutes"][0].__setitem__(1, 15)),
+    "correction_lost": ("wrong service flow outcome", lambda t, w: w["flow"]["cases"]["done"]["minutes"].pop()),
+    "correction_refused": ("wrong service flow write", lambda t, w: w["flow"]["http"][8].update(status=403)),
+}
+
+
+@pytest.mark.parametrize("fault", FLOW_FAULTS)
+def test_reject_flow_evidence(tmp_path, observations, fault):
+    reason, change = FLOW_FAULTS[fault]
+    refuse_flow(tmp_path, observations, reason, lambda trace, world: after if callable(after := change(trace, world)) else None)
+
+
+@pytest.mark.parametrize("index", range(len(receipt.SERVICE_WRITES)))
+def test_reject_flow_write(tmp_path, observations, index):
+    """Every write is bound to its whole path, its version and its place in time, not only the rows named above."""
+    def alter(change):
+        return lambda trace, world: change(world["flow"]["http"][index], trace["flow"], world["flow"])
+
+    def early(row, flow, world):
+        before = world["http"][index - 1]["at"] if index else flow["started"]
+        row["at"] = (datetime.fromisoformat(before) - timedelta(microseconds=1)).isoformat()
+
+    faults = dict(
+        endpoint=lambda row, *_: row.update(path=row["path"].rpartition("/")[0] + "/other"),
+        longer=lambda row, *_: row.update(path=row["path"] + "/other"),
+        target=lambda row, _, world: row.update(path=row["path"].replace(row["path"].split("/")[4], world["ids"]["desk"]["served"])),
+        version=lambda row, *_: row.update(etag=f'"{int(row["etag"].strip(chr(34))) + 1}"'),
+        early=early,
+        naive=lambda row, *_: row.update(at=datetime.fromisoformat(row["at"]).replace(tzinfo=None).isoformat()),
+    )
+    for name, change in faults.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        # The refused write and the one it conflicts with are compared with each other first.
+        conflict = name == "version" and index in (5, 6)
+        refuse_flow(folder, observations, "wrong service flow " + ("conflict" if conflict else "write"), alter(change))
+
+
+def test_interrupted_flow_is_a_failure(tmp_path, observations):
+    context, rows, original, source, _ = observations
+    trace = deepcopy(original)
+    trace["result"] = "FAIL"
+    trace["flow"].update(result="FAIL", stage="schedule-booked", failure="timeout")
+    artifacts(tmp_path, trace, source)
+    report = receipt.report(tmp_path, context, rows, [SCREEN], {**COMMANDS, "service": 1})
+    row, = (r for r in report["cases"] if r["case_id"] == SCREEN)
+    assert (row["result"], row["reason"]) == ("FAIL", "1440 flow schedule-booked timeout")
+
+
 @pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])
 def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
     """Keep real CLI selection, runner and verifier. Stand in only for build, listener and browser."""
@@ -376,7 +658,7 @@ def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
     if code == 1:
         assert row["reason"] == "1440 reload interaction" and "service-failure-1440.png" in row["evidence"]
     if code == 0:
-        assert len(row["evidence"]) == 2 + len(IMAGES) * len(receipt.WIDTHS)
+        assert len(row["evidence"]) == 2 + len(IMAGES) * len(receipt.WIDTHS) + len(receipt.SERVICE_FLOW)
         assert invoke([*verify, "--require-full"]).returncode == 2
         for change in (dict(executed=0), dict(skipped=1), dict(evidence={})):
             with pytest.raises(ValueError, match="receipt differs"):
@@ -448,7 +730,7 @@ try {
   const button = name => [...document.querySelectorAll(".screen button")].find(n => n.textContent === name);
   await mount();
   for (const [list, work, history] of [[0, 1, 2], [3, 4, 5], [3, 6, 7]]) {
-    const row = steps[work].http.detail.body;
+    const row = steps[list].http.queue.body.items.find(r => r.id === steps[work].http.detail.body.id);
     if (history === 7) await mount();
     else {
       if (list) await click(find('a[href="#/support"]'));

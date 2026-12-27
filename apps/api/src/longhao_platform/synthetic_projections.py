@@ -19,6 +19,7 @@ from longhao_platform.synthetic_world import SyntheticWorld
 
 if TYPE_CHECKING:
     from modules.aml_cft.ports import OriginalPayment
+    from modules.kyc_suitability.domain import ServiceAssessment
 
 
 def _parse(value: str | None) -> datetime | None:
@@ -240,14 +241,14 @@ def project_kyc_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     ))
 
 
-def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[dict[str, Any], set[str]]:
-    """The latest assessment that decides each service this application sells, and the services never assessed.
+def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[dict[str, ServiceAssessment], set[str]]:
+    """Use M03's standing assessments for sold services and identify any never assessed.
 
-    An assessment of other services decides nothing here. Nor does a combined denial that the rule ties to
-    other services, though it did assess these. A denial it cannot tie to a service covers every service it
-    assessed. Assessments recorded before the latest customer signature after a revision are ignored,
-    matching ``M01EventConsumer._assessed_before_revision``.
+    Ignore assessments before a revised application's latest customer signature,
+    matching M01EventConsumer._assessed_before_revision.
     """
+    from modules.kyc_suitability.domain import standing_assessments_by_service
+
     sold = {row["service_code"].strip().lower() for row in application.service_selections}
     signed = _read(world, "M01", lambda state: [
         row.applied_at for row in state.inbox.values()
@@ -263,12 +264,8 @@ def _suitability_by_service(world: SyntheticWorld, application: Any) -> tuple[di
          and (cutoff is None or (row.assessed_at or row.created_at) >= cutoff)),
         key=lambda row: row.version,
     ))
-    decided, unassessed = {}, set(sold)
-    for row in assessments:
-        covered = row.service_codes if row.denied_services is None else row.denied_services
-        decided.update(dict.fromkeys(sold & {code.strip().lower() for code in covered}, row))
-        unassessed -= {code.strip().lower() for code in row.service_codes}
-    return decided, unassessed
+    standing = standing_assessments_by_service(assessments)
+    return {code: standing[code] for code in sold & standing.keys()}, sold - standing.keys()
 
 
 def project_kyc_refresh_to_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
@@ -318,9 +315,9 @@ def project_suitability_gate(world: SyntheticWorld, envelope: dict[str, Any]) ->
         return  # M01 did not take it, for example because the customer has replaced the terms it was about.
     if application is not None and application.service_selections:
         decided, unassessed = _suitability_by_service(world, application)
-        if all(row.id != assessment_id for row in decided.values()):
+        if all(item.assessment.id != assessment_id for item in decided.values()):
             return
-        denials = [row for row in decided.values() if row.status == "not_suitable"]
+        denials = [item.assessment for item in decided.values() if item.status == "not_suitable"]
         if denials:
             assessment_id, state = max(denials, key=lambda row: row.version).id, "not_suitable"
         elif unassessed:
@@ -693,6 +690,92 @@ def install(world: SyntheticWorld) -> None:
             world.on(event_type, projection)
 
 
+class SyntheticM14AuditSource:
+    """Synthetic M14 read port declaring an authoritative all-outcome audit population manifest.
+
+    Delegates list_audit_events directly to the M14 finance service and delegates
+    audit_population_manifest to upstream if provided. This synthetic source is
+    never used when synthetic_providers is False.
+    """
+
+    _SNAPSHOT_FIELDS = (
+        "id", "aggregate_type", "aggregate_id", "occurred_at", "action", "outcome",
+        "classification", "actor_id", "correlation_id", "evidence_asset_ids",
+        "before_sha256", "after_sha256",
+    )
+
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.finance = world.service("M14", "service")
+
+    def list_audit_events(self, context, **kwargs):
+        return self.finance.list_audit_events(context, **kwargs)
+
+    def audit_population_manifest(self, context, *, scope: dict[str, Any], as_of: datetime, correlation_id: str) -> dict[str, Any]:
+        import hashlib
+        import json
+        from datetime import UTC
+
+        upstream = getattr(self.finance, "audit_population_manifest", None)
+        if upstream is not None:
+            return upstream(context, scope=scope, as_of=as_of, correlation_id=correlation_id)
+
+        from modules.finance_control.domain import COMPLIANCE_REVIEWER, INTERNAL_AUDITOR, wire_time
+
+        self.finance._authorize(context, {INTERNAL_AUDITOR, COMPLIANCE_REVIEWER})
+        subjects = {(row["aggregate_type"], row["aggregate_id"]) for row in scope["scopes"]}
+        period_start = scope["period_start"]
+        period_end = scope["period_end"]
+        allow_restricted = (
+            getattr(context, "purpose", None) == "internal_audit_restricted"
+            and "compliance_supervisor" in context.roles
+        )
+
+        def _digest(value: Any) -> str:
+            payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            return hashlib.sha256(payload).hexdigest()
+
+        def read_snapshot(state: Any) -> tuple[list[dict[str, Any]], bool]:
+            tenant_events = [item for item in state.audit_events if item.tenant_id == context.tenant_id]
+            restricted = False
+            selected_rows = []
+            for item in sorted(tenant_events, key=lambda row: row.id):
+                occurred_utc = item.occurred_at.astimezone(UTC)
+                if occurred_utc > as_of:
+                    continue
+                if not (period_start <= occurred_utc.date().isoformat() < period_end):
+                    continue
+                if (item.aggregate_type, item.aggregate_id) not in subjects:
+                    continue
+                if item.action == "restricted":
+                    continue
+                if item.classification == "aml_restricted" and not allow_restricted:
+                    restricted = True
+                    continue
+                if item.classification == "internal" or (allow_restricted and item.classification == "aml_restricted"):
+                    api_row = item.to_api()
+                    snapshot = {field: api_row[field] for field in self._SNAPSHOT_FIELDS}
+                    selected_rows.append({
+                        "id": api_row["id"],
+                        "version": api_row["version"],
+                        "outcome": api_row["outcome"],
+                        "source_sha256": _digest(snapshot),
+                    })
+            return selected_rows, restricted
+
+        manifest, restricted = self.finance.repository.read(read_snapshot)
+        return {
+            "source_version": "synthetic-m14-" + _digest(manifest),
+            "tenant_id": context.tenant_id,
+            "scope_sha256": _digest(scope),
+            "as_of": wire_time(as_of),
+            "complete": not restricted,
+            **({"restriction": "restricted_aml"} if restricted else {}),
+            "outcomes": ["denied", "failed", "success"],
+            "count": len(manifest),
+            "manifest_sha256": _digest(manifest),
+        }
+
+
 class _M05Repositories:
     """SyntheticWorld reads one outbox per module. Keep both M05 writers independent."""
 
@@ -726,6 +809,64 @@ def bind_catalog_events(world, registry):
     )
 
 
+class _CatalogSales:
+    """Add M05's live sale restriction to M02's existing handoff and contract checks."""
+
+    def __init__(self, catalog, matching, subscriptions, contracts):
+        self.catalog = catalog
+        self.matching = matching
+        self.subscriptions = subscriptions
+        self.terms = contracts.subscription_terms_guard
+        self.renewal = contracts.subscription_renewal_guard
+
+    def _available(self, tenant_id, portfolios):
+        versions = {
+            row["portfolio_ref"]: (row["listing_version"], row["description_version"])
+            for row in portfolios
+        }
+        return bool(versions) and len(versions) == len(portfolios) and not self.catalog.blocked_for_sale(tenant_id, versions)
+
+    def subscription_input(self, tenant_id, customer_id, handoff_id):
+        handoff = self.matching.subscription_input(tenant_id, customer_id, handoff_id)
+        if not handoff or not self._available(tenant_id, handoff["portfolios"]):
+            return None
+        return handoff
+
+    def _application_available(self, tenant_id, customer_id, application_id):
+        # The initial handoff can close during due diligence. Use the fixed
+        # selection bound to the application for acceptance and new periods.
+        record = self.subscriptions.records.get((tenant_id, application_id))
+        if record is None or record.handoff_id is None:
+            return True  # M02 alone owns legacy contracts and non-model plans.
+        return record.customer_id == customer_id and self._available(tenant_id, record.portfolios)
+
+    def guard_terms(self, application, package_id, permission):
+        return self.terms(application, package_id, permission) and self._application_available(
+            application.tenant_id, application.customer_id, application.id,
+        )
+
+    def guard_renewal(self, contract, selections):
+        return self.renewal(contract, selections) and self._application_available(
+            contract.tenant_id, contract.customer_id, contract.application_id,
+        )
+
+
+def bind_catalog_subscriptions(world: SyntheticWorld) -> None:
+    """Install after UC04 has bound its own guards. Rebuilding the app must not stack them."""
+    catalog = world.service("M05", "catalog")
+    subscriptions = world.service("M02", "subscriptions")
+    contracts = world.service("M02", "service")
+    if catalog is None or subscriptions is None or contracts is None:
+        return
+    matching = subscriptions.matching or world.service("M03", "matching")
+    if matching is None or isinstance(matching, _CatalogSales):
+        return
+    sales = _CatalogSales(catalog, matching, subscriptions, contracts)
+    subscriptions.matching = sales
+    contracts.subscription_terms_guard = sales.guard_terms
+    contracts.subscription_renewal_guard = sales.guard_renewal
+
+
 class _CatalogMatchingInputs:
     """Project a UC-02 batch into the affected subjects' UC-03 input only.
 
@@ -739,7 +880,10 @@ class _CatalogMatchingInputs:
         self.world = world
         self.matching = matching
         self.base = matching.sources
-        self.catalog = catalog
+        self.catalog = catalog.repository
+        # Check new sales on demand. A pause alone must not change the
+        # suitability inputs hashed by M03 or schedule another assessment.
+        self.blocked_for_sale = catalog.blocked_for_sale
         self._lock = RLock()
         self._changes = {}
 
@@ -791,12 +935,14 @@ class _CatalogMatchingInputs:
         with self._lock:
             for subject in subjects:
                 changes = self._changes.setdefault((tenant, subject), {})
-                changes[payload["review_id"]] = (_parse(payload["effective_at"]), payload["portfolio_catalog_id"])
+                changes[payload["review_id"]] = (
+                    _parse(payload["effective_at"]), payload["portfolio_ref"], payload["portfolio_catalog_id"],
+                )
         return "catalog_reassessment_scheduled" if subjects else "no_active_subjects"
 
     def read(self, tenant_id, customer_id):
         from dataclasses import replace
-        from modules.catalog.listing import source_order, sync_receipt
+        from modules.catalog.listing import reassessment_revision, sync_receipt
 
         inputs = self.base.read(tenant_id, customer_id)
         if not inputs.exists or not inputs.listings:
@@ -804,11 +950,22 @@ class _CatalogMatchingInputs:
         now = self.matching.clock()
         with self._lock:
             changes = self._changes.get((tenant_id, customer_id), {})
-            ids = [record for effective, record in changes.values() if effective <= now]
-        if not ids:
+            due: dict[str, set[tuple[str, str]]] = {}
+            for review_id, (effective, model, record_id) in changes.items():
+                if effective <= now:
+                    due.setdefault(model, set()).add((record_id, review_id))
+        if not due:
             return inputs
-        rows = self.catalog.read(lambda state: [state.records[tenant_id, key] for key in ids])
-        latest = {row.external_portfolio_id: row for row in sorted(rows, key=source_order)}
+
+        def current_revisions(state):
+            return {
+                model: reassessment_revision(
+                    [state.records[tenant_id, key] for key in state.lineage[tenant_id, model]], reviews, now,
+                )
+                for model, reviews in due.items()
+            }
+
+        latest = self.catalog.read(current_revisions)
 
         def updated(listing):
             row = latest.get(listing.portfolio_ref)
@@ -841,7 +998,7 @@ def bind_catalog_matching(runtime):
     if matching is None or catalog is None:
         return
     binding = world.modules["M03"]
-    projection = _CatalogMatchingInputs(world, matching, catalog.repository)
+    projection = _CatalogMatchingInputs(world, matching, catalog)
     matching.sources = binding.services["matching_inputs"] = projection
     binding.consumer = CatalogConsumer(registry=runtime.catalog, tenant_id=world.tenant_id, target="M03",
                                        other=binding.consumer, apply=projection.receive)

@@ -1,5 +1,29 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { CompanyPoolPolicyVersion, PoolEvaluationResult, ViewState } from "./types";
+import type {
+  CompanyPoolPolicyVersion,
+  PoolEvaluationCandidate,
+  PoolEvaluationCandidateOutcome,
+  PoolEvaluationCandidateReason,
+  PoolEvaluationResult,
+  ViewState,
+} from "./types";
+
+const OUTCOME_LABELS: Record<PoolEvaluationCandidateOutcome, string> = {
+  eligible: "模擬候選（符合條件）",
+  ineligible: "不符合回收條件",
+  blocked: "受限（不列入促銷）",
+  not_applicable: "無已知付費服務",
+};
+
+const REASON_LABELS: Record<PoolEvaluationCandidateReason, string> = {
+  all_paid_services_lapsed: "全部付費服務已結束且滿評估期間",
+  active_paid_service_present: "仍有有效付費服務涵蓋",
+  lapse_window_not_elapsed: "尚未滿政策評估天數",
+  compliance_hold: "受限制事項阻擋，交由專責處理",
+  restriction_status_unknown: "限制狀態無法確認，已採保護阻擋",
+  no_known_paid_service: "目前無已知付費服務期間紀錄",
+  unknown: "未提供詳細原因",
+};
 
 function taipeiTimestamp(value: string): string | null {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.0{1,3})?)?$/.exec(value);
@@ -80,7 +104,17 @@ function PolicyState({ state }: { state: ViewState<CompanyPoolPolicyVersion> }) 
 function Result({ state, policyVersion }: { state: ViewState<PoolEvaluationResult>; policyVersion: string | undefined }) {
   if (state.kind === "loading") return <p role="status">評估中…</p>;
   if (state.kind === "denied") return <p role="alert">沒有權限執行政策預演。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
-  if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）{state.problem.code === "policy_not_approved" && "：政策尚未核准，無法正式執行，只能預演。"}</p>;
+  if (state.kind === "error") {
+    const { code, correlation_id: correlationId } = state.problem;
+    const hint = code === "policy_not_approved"
+      ? "：政策尚未核准，無法正式執行，只能預演。"
+      : code === "future_as_of_not_allowed"
+        ? "：正式回收不可使用未來時間，請改用模擬預演或有效基準時間。"
+        : code === "restriction_unavailable"
+          ? "：限制狀態暫時無法確認，已採保護阻擋，請稍後重試。"
+          : "";
+    return <p role="alert">{code}（{correlationId}）{hint}</p>;
+  }
   if (state.kind === "empty") return <p>{state.message}</p>;
   if (state.kind === "processing") return <p role="status">處理中，收據：{state.receiptId}</p>;
   const result = state.value;
@@ -91,6 +125,9 @@ function Result({ state, policyVersion }: { state: ViewState<PoolEvaluationResul
   return <>
     {state.kind === "stale" && <div role="status" className="m11-banner-stale"><p>{state.message}</p></div>}
     {state.kind === "conflict" && <div role="alert"><p>{state.message}</p></div>}
+    {result.rule_status === "proposed" && <p role="note" className="m11-banner-proposed">
+      未核定政策草案僅供模擬預演，不會執行正式移轉，也不產生獎金。
+    </p>}
     <dl>
       <dt>預演政策版本</dt><dd>{result.policy_version}</dd>
       <dt>規則狀態</dt><dd>{result.rule_status === "approved" ? "已核准" : "待核定（僅供預演）"}</dd>
@@ -98,5 +135,28 @@ function Result({ state, policyVersion }: { state: ViewState<PoolEvaluationResul
       <dt>符合候選</dt><dd>{result.eligible_count}</dd>
       <dt>受限（不列入促銷）</dt><dd>{result.blocked_count}</dd>
     </dl>
+    {Array.isArray(result.candidates) && result.candidates.length > 0 && <CandidateList candidates={result.candidates} />}
   </>;
+}
+
+function CandidateList({ candidates }: { candidates: PoolEvaluationCandidate[] }) {
+  return <div className="m11-table-scroll">
+    <table className="m11-candidate-table">
+      <caption>評估候選與中性原因明細（僅供追溯，模擬不移轉歸屬）</caption>
+      <thead><tr>
+        <th scope="col">客戶</th>
+        <th scope="col">判定結果</th>
+        <th scope="col">原因說明</th>
+        <th scope="col">中斷起算</th>
+      </tr></thead>
+      <tbody>{candidates.map(candidate => (
+        <tr key={candidate.customer_id}>
+          <th scope="row">{candidate.customer_id}</th>
+          <td>{OUTCOME_LABELS[candidate.outcome] ?? candidate.outcome}</td>
+          <td>{REASON_LABELS[candidate.reason] ?? "未提供詳細原因"}</td>
+          <td>{candidate.lapse_started_at ?? "—"}</td>
+        </tr>
+      ))}</tbody>
+    </table>
+  </div>;
 }

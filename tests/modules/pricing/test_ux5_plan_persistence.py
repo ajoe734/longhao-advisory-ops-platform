@@ -1,8 +1,7 @@
 """UC-13-A storage on a disposable PostgreSQL 16+. Real rules, schema, role and RLS.
 
-Amounts, approvals, people and the audit chain tip are synthetic. handle() stands in for
-the plan command handler, which does not exist yet: it loads, replays, runs one Plan
-command and saves. It never builds stored rows itself.
+Amounts, approvals, people and the audit chain tip are synthetic. Repository probes use handle() to load, replay, run one Plan
+command and save. The HTTP probe goes through the production router. It never builds stored rows itself.
 """
 from __future__ import annotations
 
@@ -746,3 +745,46 @@ def test_the_two_pricing_proposals_do_not_depend_on_each_other(cluster):
         assert dict(granted) == {"quote": "SELECT", "quote_history": "INSERT,SELECT",
                                  "quote_evidence_binding": "INSERT,SELECT", "service_plan": "SELECT",
                                  **{name: "INSERT,SELECT" for name in EVIDENCE}}
+
+
+def test_plan_http_replay_competition_and_restart(pg, repo):
+    from fastapi.testclient import TestClient
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from modules.pricing.http import create_plan_router
+    from test_ux5_quote_http import SyntheticAuthenticator
+    from test_ux5_plan_versions import decision, reading
+
+    issuer = SyntheticAuthenticator()
+    issuer._principals = {"maker": MAKER, "checker": CHECKER}
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=issuer,
+                                        discover_modules=False)
+    now = NOW
+    originals = SimpleNamespace(
+        allowed=lambda actor, uid, operation: uid == PLAN,
+        content=lambda actor, uid, ref: (TERMS, bases(TERMS)),
+        availability=lambda plan: reading(plan, now),
+        decision=lambda actor, plan, ref: decision(plan, ref, now, actor_id=str(actor.actor_id), evidence_id=ref),
+    )
+    runtime.include_router(create_plan_router(issuer, repo, originals, lambda: now))
+    url = f"/api/v1/pricing/plans/{PLAN}"
+    with TestClient(create_app(runtime)) as client:
+        def post(action, version, key=None, **payload):
+            return client.post(url + "/" + action + "_service_plan", json=payload, headers={
+                "Authorization": "checker" if action in ("decide", "suspend") else "maker",
+                "If-Match": f'"{version}"', "Idempotency-Key": key or str(uuid4()),
+            })
+
+        key = str(uuid4())
+        assert post("create", 0, key, terms_ref="terms").json()["status"] == "draft"
+        assert post("submit", 1).json()["status"] == "pending_approval"
+        assert post("create", 0, key, terms_ref="terms").headers["idempotency-replayed"] == "true"
+        assert post("submit", 1).status_code == 412
+        now += HOUR
+        assert post("decide", 2, evidence_id="approve").json()["status"] == "scheduled"
+        now = LIVE
+        assert client.get(url, headers={"Authorization": "maker"}).json()["status"] == "effective"
+        assert post("suspend", 3, evidence_id="suspend").json()["status"] == "suspended"
+    reopened = PostgresPlanRepository(pg.dsn, audit_chain=pg.chain)
+    assert stored(reopened).version == 4 and len(changes(reopened)) == 4

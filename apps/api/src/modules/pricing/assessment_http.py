@@ -1,4 +1,4 @@
-"""Isolated S13.2 read router. The trusted host supplies identity and the assessment service."""
+"""S13.2 authorized reads and optional trial persistence. The trusted host supplies identity and the assessment service."""
 from __future__ import annotations
 
 from datetime import UTC
@@ -11,10 +11,12 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from longhao_platform.app import Authenticator
+from longhao_platform.store import IDEMPOTENCY_PATTERN
 from longhao_platform.types import PlatformError, Request as PlatformRequest
 
 from .assessment import Forecast
 from .assessment_service import AssessmentRead, AssessmentService
+from .http import _correlation, _references, _required
 
 
 def _revision(request: Request) -> str:
@@ -54,14 +56,14 @@ def _forecast(forecast: Forecast) -> dict:
     }
 
 
-def _response(read: AssessmentRead) -> JSONResponse:
+def _response(read: AssessmentRead, saved: dict) -> JSONResponse:
     grant, result = read.grant, read.result
     headers = {"Cache-Control": "no-store", "ETag": f'"{grant.revision}"'}
     if result is None:
         return JSONResponse({"kind": "unknown"}, headers=headers)
     # Project only the view's fields. Never serialize the grant, principal or source object.
     return JSONResponse({
-        "kind": "authorized", "case_id": str(grant.ref.case_id), "identity_scope": grant.identity_scope,
+        **saved, "kind": "authorized", "case_id": str(grant.ref.case_id), "identity_scope": grant.identity_scope,
         "revision": grant.revision, "source_version": grant.ref.source_version,
         "result": {
             "mode": result.mode, "policy_version": result.policy_version,
@@ -98,9 +100,10 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         if request.query_params:
             raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
-        async for chunk in request.stream():
-            if chunk:
-                raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
+        if request.method == "GET":
+            async for chunk in request.stream():
+                if chunk:
+                    raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
         try:
             case_id = UUID(opportunity_id)
         except ValueError:
@@ -109,17 +112,38 @@ def create_assessment_router(authenticator: Authenticator | None, service: Asses
             raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
         revision = _revision(request)
 
-        def resolve():
-            reply = service.read(actor, case_id, expected_revision=revision)
-            try:
-                response = _response(reply)
-            except (ValueError, OverflowError, TypeError):
-                raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE") from None
-            # Also discard the reply if the issuer or current staff projection changed during I/O.
-            if authenticate(identity) != actor:
-                raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED")
-            return response
+        try:
+            if request.method == "POST":
+                key = _required(request, "idempotency-key")
+                payload = await _references(request, {"choice", "version"})
+                if (not IDEMPOTENCY_PATTERN.fullmatch(key)
+                        or not re.fullmatch(r"0|[1-9][0-9]{0,9}", payload["version"])):
+                    raise PlatformError(422, "INVALID_ASSESSMENT_REFERENCE")
+                saved, replay = await run_in_threadpool(service.save, actor, case_id, revision, key,
+                                                        int(payload["version"]), payload["choice"],
+                                                        lambda: authenticate(identity), _correlation(request))
+                return JSONResponse({"version": saved, "choice": payload["choice"]},
+                                    headers={"Cache-Control": "no-store", "Idempotency-Replayed": str(replay).lower()})
 
-        return await run_in_threadpool(resolve)
+            def resolve():
+                reply = service.read(actor, case_id, expected_revision=revision)
+                try:
+                    response = _response(reply, service.saved(reply))
+                except (ValueError, OverflowError, TypeError):
+                    raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE") from None
+                # Also discard the reply if the issuer or current staff projection changed during I/O.
+                if authenticate(identity) != actor:
+                    raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED")
+                return response
 
+            return await run_in_threadpool(resolve)
+
+        except PlatformError as exc:
+            if (exc.code == "ASSESSMENT_PURPOSE_RESTRICTED"
+                    and await run_in_threadpool(authenticate, identity) != actor):
+                raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED") from None
+            raise
+
+    if service and service.writable:
+        router.add_api_route("/{opportunity_id}/assessment", read, methods=["POST"], operation_id="save_pricing_assessment")
     return router

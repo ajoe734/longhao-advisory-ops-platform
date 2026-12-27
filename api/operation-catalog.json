@@ -1921,7 +1921,7 @@
     "operation_id": "change_crm_source_rule",
     "request": "CrmSourceRuleCommand",
     "response": "CrmSourceRule",
-    "summary": "建立草稿、模擬、退回及獨立核准來源版本",
+    "summary": "建立與修改草稿、試算、抽樣送覆核、退回及獨立核准來源版本",
     "roles": [
       "sales_supervisor"
     ],
@@ -1987,9 +1987,10 @@
     "operation_id": "change_crm_source_case",
     "request": "CrmSourceCaseCommand",
     "response": "CrmSourceCase",
-    "summary": "記錄固定方案、聯絡結果或結束本次商機",
+    "summary": "記錄聯絡結果、送需求評估、提出固定方案、結束本次機會或更正分類",
     "roles": [
-      "sales"
+      "sales",
+      "sales_supervisor"
     ],
     "auth": "staff",
     "status": 200,
@@ -2543,9 +2544,12 @@
     "operation_id": "draft_service_response",
     "request": "ResponseDraftRequest",
     "response": "ResponseDraft",
-    "summary": "LLM 僅使用獲准知識與既有案件資訊起草",
+    "summary": "標準回覆由獲准知識起草；專業說明由指派顧問引用正式研究撰寫",
     "roles": [
-      "service_agent"
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 202,
@@ -2616,12 +2620,236 @@
     "summary": "記錄實際工時、合約服務、核准研究及成果",
     "roles": [
       "service_agent",
-      "analyst"
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 201,
     "compare_and_set": true,
     "emits": "support.service_fulfilled"
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-schedule",
+    "operation_id": "list_service_schedule",
+    "request": null,
+    "response": "ServiceSchedulePage",
+    "summary": "到期契約義務、承辦資格容量與可約時段",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-cases/{case_id}/annual-review",
+    "operation_id": "get_annual_review",
+    "request": null,
+    "response": "ServiceAnnualReview",
+    "summary": "原到期日、約定與改期歷程",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/annual-review",
+    "operation_id": "update_annual_review",
+    "request": "ServiceAnnualReviewUpdate",
+    "response": "ServiceAnnualReview",
+    "summary": "記錄約定、改期或已送達但未回覆，不改原到期日",
+    "roles": [
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/progress",
+    "operation_id": "save_case_progress",
+    "request": "CaseProgressRequest",
+    "response": "ServiceCase",
+    "summary": "保存查明事實、分類與下一步，不自動結案",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/returns",
+    "operation_id": "return_service_case",
+    "request": "CaseReturnRequest",
+    "response": "ServiceCase",
+    "summary": "覆核者指出具體缺漏並退回承辦",
+    "roles": [
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/original-case",
+    "operation_id": "link_original_case",
+    "request": "CaseOriginalRequest",
+    "response": "ServiceCase",
+    "summary": "客服確認同一客戶的同一問題後關聯原案，保留本案原話與收件時間",
+    "roles": [
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/research-requests",
+    "operation_id": "request_case_research",
+    "request": "CaseResearchRequest",
+    "response": "ServiceCase",
+    "summary": "新個別建議送研究，未發布前不得結案",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/fulfillments/{fulfillment_id}/corrections",
+    "operation_id": "correct_fulfillment_time",
+    "request": "FulfillmentCorrectionRequest",
+    "response": "ServiceFulfillment",
+    "summary": "原執行人附理由校正工時，保留原值",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-cases/{case_id}/costs",
+    "operation_id": "get_service_costs",
+    "request": null,
+    "response": "ServiceCosts",
+    "summary": "本案實際投入、共同成本分攤與預算暫估差異",
+    "roles": [
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-activities",
+    "operation_id": "list_service_activities",
+    "request": null,
+    "response": "ServiceActivityPage",
+    "summary": "會員活動、出席、缺席與後續聯絡意願",
+    "roles": [
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-activities",
+    "operation_id": "create_service_activity",
+    "request": "ServiceActivityCreate",
+    "response": "ServiceActivity",
+    "summary": "關聯正式研究、合格會員與預算；不得建立對未簽約大眾的活動",
+    "roles": [
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-activities/{activity_id}/attendance",
+    "operation_id": "record_activity_attendance",
+    "request": "ActivityAttendanceRequest",
+    "response": "ServiceActivity",
+    "summary": "依簽到或平台紀錄登錄出席與聯絡意願，保留各次修正",
+    "roles": [
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-activities/{activity_id}/cancellation",
+    "operation_id": "cancel_service_activity",
+    "request": "ActivityCancellationRequest",
+    "response": "ServiceActivity",
+    "summary": "停止不適當安排；已有人出席時不得取消",
+    "roles": [
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
   },
   {
     "module": "M14",
@@ -3070,9 +3298,12 @@
     "operation_id": "get_service_response_draft",
     "request": null,
     "response": "ResponseDraft",
-    "summary": "取回LLM草稿及引用供客服覆核",
+    "summary": "取回草稿及引用供客服覆核或原撰稿人查閱",
     "roles": [
-      "service_agent"
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 200,
@@ -3652,7 +3883,8 @@
     "summary": "檢視本人稽核計畫或被指派的缺失",
     "roles": [
       "internal_auditor",
-      "control_remediation_owner"
+      "control_remediation_owner",
+      "compliance_supervisor"
     ],
     "auth": "staff",
     "status": 200,
@@ -3693,14 +3925,127 @@
   },
   {
     "module": "M14",
+    "method": "patch",
+    "path": "/audit/plans/{plan_id}",
+    "operation_id": "revise_audit_plan",
+    "request": "AuditPlanRequest",
+    "response": "AuditPlanDetail",
+    "summary": "主查修正尚未核定的計畫草案並保留退回歷程",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
     "method": "post",
     "path": "/audit/plans/{plan_id}/approval",
     "operation_id": "approve_audit_plan",
-    "request": "AuditReason",
+    "request": "AuditPlanApprovalRequest",
     "response": "AuditPlanDetail",
-    "summary": "指定的異人內稽核定精確資料範圍",
+    "summary": "指定的異人內稽核定精確資料範圍或退回修正",
     "roles": [
       "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/amendments",
+    "operation_id": "amend_audit_plan",
+    "request": "AuditPlanAmendmentRequest",
+    "response": "AuditPlanDetail",
+    "summary": "依已核定或執行中計畫另立關聯變更／緊急版本並揭露資源影響",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/population",
+    "operation_id": "get_audit_plan_population",
+    "request": null,
+    "response": "AuditPopulationBasis",
+    "summary": "檢視計畫的完整母體證明、鎖定樣本依據與最初缺口歷程",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/population-gaps",
+    "operation_id": "record_audit_population_gap",
+    "request": "AuditPopulationGapRequest",
+    "response": "AuditPlanDetail",
+    "summary": "由來源驗證母體缺口並留存不可變要求補足紀錄",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/access-requests",
+    "operation_id": "request_audit_access",
+    "request": "AuditAccessRequestCreate",
+    "response": "AuditPlanDetail",
+    "summary": "計畫主查申請限目的及範圍之受限證據調閱權限",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/access-requests",
+    "operation_id": "list_audit_access_requests",
+    "request": null,
+    "response": "AuditAccessRequestList",
+    "summary": "查閱受限證據調閱申請與核定歷程",
+    "roles": [
+      "internal_auditor",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/access-requests/{request_id}/decision",
+    "operation_id": "decide_audit_access",
+    "request": "AuditAccessRequestDecision",
+    "response": "AuditAccessRequestList",
+    "summary": "具權限且非申請人之主管核定或駁回限目的調閱申請",
+    "roles": [
+      "compliance_supervisor"
     ],
     "auth": "staff",
     "status": 200,
@@ -3778,9 +4123,42 @@
     "operation_id": "create_audit_workpaper",
     "request": "AuditWorkpaperRequest",
     "response": "AuditPlanDetail",
-    "summary": "新增底稿並連到計畫中已選取的證據",
+    "summary": "新增底稿並連到計畫中已選取的證據或原證據缺失",
     "roles": [
       "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses",
+    "operation_id": "list_audit_workpaper_responses",
+    "request": null,
+    "response": "AuditWorkpaperResponses",
+    "summary": "查詢底稿上的責任單位補充說明",
+    "roles": [
+      "internal_auditor",
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/workpapers/{workpaper_id}/responses",
+    "operation_id": "respond_audit_workpaper",
+    "request": "AuditWorkpaperResponseRequest",
+    "response": "AuditWorkpaperResponseReceipt",
+    "summary": "責任單位針對底稿缺口新增補充說明或明示原紀錄不存在",
+    "roles": [
+      "control_remediation_owner"
     ],
     "auth": "staff",
     "status": 201,
@@ -3795,6 +4173,22 @@
     "request": "AuditFindingRequest",
     "response": "AuditPlanDetail",
     "summary": "指派有期限的分級缺失並連結底稿",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/recurrence",
+    "operation_id": "create_audit_recurrence_finding",
+    "request": "AuditFindingRequest",
+    "response": "AuditPlanDetail",
+    "summary": "針對已結案缺失另立關聯再發缺失並保留原結案依據",
     "roles": [
       "internal_auditor"
     ],
@@ -3837,12 +4231,77 @@
   },
   {
     "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/extensions",
+    "operation_id": "list_audit_finding_extensions",
+    "request": null,
+    "response": "AuditFindingExtensions",
+    "summary": "查詢缺失展延申請與核定歷程",
+    "roles": [
+      "internal_auditor",
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/extensions",
+    "operation_id": "request_audit_finding_extension",
+    "request": "AuditFindingExtensionRequest",
+    "response": "AuditFindingExtensionReceipt",
+    "summary": "責任單位申請缺失改善展延並保留原期限及逾期事實",
+    "roles": [
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/extensions/{extension_id}/decision",
+    "operation_id": "decide_audit_finding_extension",
+    "request": "AuditFindingExtensionDecision",
+    "response": "AuditFindingExtensionReceipt",
+    "summary": "指定獨立內稽核定或駁回缺失改善展延",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
     "method": "post",
     "path": "/audit/plans/{plan_id}/reports",
     "operation_id": "issue_audit_report",
-    "request": "AuditReason",
+    "request": "AuditReportRequest",
     "response": "AuditPlanDetail",
-    "summary": "留存可回溯範圍、樣本、底稿、缺失及工時的董事會報告",
+    "summary": "留存可回溯範圍、樣本、底稿、缺失、指標及工時的董事會報告",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/report-deliveries",
+    "operation_id": "record_audit_report_delivery",
+    "request": "AuditReportDeliveryRequest",
+    "response": "AuditPlanDetail",
+    "summary": "依報告雜湊分別登錄董事會或申報送件與收件證明",
     "roles": [
       "internal_auditor"
     ],
@@ -3991,6 +4450,38 @@
       "sales"
     ],
     "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/portfolio-matching/overdue-notices",
+    "operation_id": "list_portfolio_matching_overdue_notices",
+    "request": null,
+    "response": "PortfolioMatchingOverdueNotices",
+    "summary": "讀取客戶資料逾期重評通知與仍有效服務範圍",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/member/portfolio-matching/overdue-notices",
+    "operation_id": "list_member_portfolio_matching_overdue_notices",
+    "request": null,
+    "response": "MemberPortfolioMatchingOverdueNotices",
+    "summary": "本人讀取資料逾期通知與仍有效服務範圍",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
     "status": 200,
     "compare_and_set": false,
     "emits": null
@@ -4192,7 +4683,7 @@
     "operation_id": "record_compliance_material_use",
     "request": "ComplianceMaterialUseRequest",
     "response": "ComplianceMaterial",
-    "summary": "只允許依核准範圍使用的合成回執；關聯來源與成本",
+    "summary": "只允許依核准範圍使用的合成回執；關聯來源與成本。通路實際內容不符時仍回 201，並改列使用審查案件",
     "roles": [
       "marketing"
     ],
@@ -4204,11 +4695,11 @@
   {
     "module": "M14",
     "method": "get",
-    "path": "/compliance/policies",
-    "operation_id": "get_compliance_policies",
+    "path": "/compliance/materials/{material_id}/usage-review",
+    "operation_id": "get_compliance_usage_review",
     "request": null,
-    "response": "CompliancePolicyBoard",
-    "summary": "查看 v25、內控、契約與揭露差異、責任人及版本證據",
+    "response": "ComplianceUsageReview",
+    "summary": "查看實際使用、核准比對、申報與逐通路止用狀態",
     "roles": [
       "marketing",
       "compliance_reviewer",
@@ -4223,13 +4714,174 @@
   {
     "module": "M14",
     "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/takedowns",
+    "operation_id": "request_compliance_usage_takedown",
+    "request": "ComplianceUsageTakedownRequest",
+    "response": "ComplianceUsageReview",
+    "summary": "逐通路登記止用要求；不代表已通知或已停止",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/takedown-checks",
+    "operation_id": "recheck_compliance_usage_takedown",
+    "request": "ComplianceUsageTakedownTarget",
+    "response": "ComplianceUsageReview",
+    "summary": "依原止用要求查詢結果，不產生新要求",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/takedown-verifications",
+    "operation_id": "verify_compliance_usage_takedown",
+    "request": "ComplianceUsageTakedownVerification",
+    "response": "ComplianceUsageReview",
+    "summary": "查無回執時以人工核驗證據確認停止",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/escalations",
+    "operation_id": "escalate_compliance_usage_case",
+    "request": "ComplianceUsageEscalation",
+    "response": "ComplianceUsageReview",
+    "summary": "證據不足的止用案件轉 UC-21；本案維持未結",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/filings",
+    "operation_id": "record_compliance_usage_filing",
+    "request": "ComplianceUsageFilingRequest",
+    "response": "ComplianceUsageReview",
+    "summary": "記錄一筆使用或案件的申報判斷與回執",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/use-checks",
+    "operation_id": "recheck_compliance_material_use",
+    "request": "ComplianceUsageCheckRequest",
+    "response": "ComplianceUsageReview",
+    "summary": "重新讀取通路實際內容並與核准版比對",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/confirmations",
+    "operation_id": "confirm_compliance_material_use",
+    "request": "ComplianceUsageConfirmationRequest",
+    "response": "ComplianceUsageReview",
+    "summary": "內容相符且申報齊備後確認實際使用",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/usage-review/closures",
+    "operation_id": "close_compliance_usage_deviation",
+    "request": "ComplianceUsageClosure",
+    "response": "ComplianceUsageReview",
+    "summary": "全部通路停止且申報齊備後由異人結案",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.usage_review_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/policies",
+    "operation_id": "get_compliance_policies",
+    "request": null,
+    "response": "CompliancePolicyBoard",
+    "summary": "查看 v25、內控、契約與揭露差異、責任人及版本證據",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "internal_auditor",
+      "contract_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
     "path": "/compliance/policies/versions",
     "operation_id": "propose_compliance_policy",
     "request": "CompliancePolicyProposal",
     "response": "CompliancePolicyBoard",
-    "summary": "另立制度版本並送獨立覆核",
+    "summary": "責任人另立制度版本並送獨立覆核；非法遵審查員只能提交自己負責的文件",
     "roles": [
-      "compliance_reviewer"
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "contract_supervisor"
     ],
     "auth": "staff",
     "status": 201,
@@ -4243,8 +4895,43 @@
     "operation_id": "decide_compliance_policy",
     "request": "CompliancePolicyDecision",
     "response": "CompliancePolicyBoard",
-    "summary": "記錄合成制度覆核與補正要求",
+    "summary": "記錄合成制度覆核與補正要求；前置未齊的核定標為待生效",
     "roles": [
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.policy_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/policies/supplements",
+    "operation_id": "supplement_compliance_policy",
+    "request": "CompliancePolicySupplement",
+    "response": "CompliancePolicyBoard",
+    "summary": "補上待生效版本缺少的訓練或申報回執",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "contract_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.policy_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/policies/activations",
+    "operation_id": "activate_compliance_policy",
+    "request": "CompliancePolicyActivation",
+    "response": "CompliancePolicyBoard",
+    "summary": "由未參與準備的法遵查核前置後標為合成生效",
+    "roles": [
+      "compliance_reviewer",
       "compliance_supervisor"
     ],
     "auth": "staff",

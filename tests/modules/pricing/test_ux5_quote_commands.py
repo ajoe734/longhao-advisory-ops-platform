@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 import json
 import sqlite3
@@ -78,6 +79,9 @@ class Sources:
     def scope(self, principal, operation, quote_id, opportunity_id):
         if operation not in self.denied and opportunity_id == self.binding.opportunity_id:
             return self.binding
+
+    def sale_rights(self, scope, terms):
+        return True, frozenset()
 
     def fixed_terms(self, scope, terms_ref):
         return self.terms.get(terms_ref)
@@ -435,7 +439,8 @@ def test_cannot_rebind_used_evidence_to_revision(service, path, sources, approve
     denied(409, service.execute, cmd, ADAPTER)
     sources.receipts["accept"] = replace(sources.receipts["accept"], quote_digest=digest, approval_id="new")
     denied(409, service.execute, cmd, ADAPTER)
-    assert counts(path) == (1, 5, 5, 5, 5)
+    assert counts(path) == (1, 5, 5, 6, 6)
+    assert service.details(CHECKER, QUOTE)[1]["clarifications"] == [{"version": 2, "evidence_id": "accept"}]
     assert service.accepted_for_application(OPS, QUOTE, expected_version=5) is None
 
 
@@ -550,3 +555,150 @@ def test_revision_maker_is_persisted_across_assignment_change(service, path, sou
     denied(403, reopened.execute, replace(REVIEW, expected_version=2), new_owner)
     sources.reviews["review"] = replace(sources.reviews["review"], actor_id=str(CHECKER.actor_id))
     assert reopened.execute(replace(REVIEW, expected_version=2), CHECKER).version == 3
+
+
+def test_journal_outbox_failure_rolls_back_audit_and_document(path):
+    repo = SQLiteQuoteRepository(path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TRIGGER fail_event BEFORE INSERT ON quote_outbox "
+                   "BEGIN SELECT RAISE(ABORT, 'outbox failed'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="outbox failed"):
+        repo.write(SALES, QUOTE, lambda tx: tx.journal.append("assessment", str(uuid4()), 0,
+                                                              {"choice": "trial"}, START, uuid4()))
+    with repo.read(SALES, QUOTE) as tx:
+        assert tx.journal.entries("assessment") == []
+    assert counts(path) == (0, 0, 0, 0, 0)
+
+
+def _command_progress(snapshot, **overrides):
+    base = {
+        "preceding_contract_id": snapshot.preceding_contract_id,
+        "package_version_id": snapshot.terms.package_version_id,
+        "fixed_total": {"amount": "1200.00", "currency": "TWD"},
+        "billing_interval": "year",
+        "customer_signature": {"state": "verified"},
+        "company_acceptance": "accepted",
+        "checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "passed"},
+        "payment": {"state": "confirmed"},
+        "contract_state": "effective",
+        "contract_id": str(uuid4()),
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize("amount", ["1200", "1200.00", "1200.000000"])
+def test_command_application_accepts_legal_equivalent_fixed_amounts(path, sources, approved, amount):
+    holder = {}
+    handler = QuoteCommands(
+        SQLiteQuoteRepository(path),
+        sources,
+        clock=lambda: sources.now,
+        application_progress=lambda snap: holder["value"],
+    )
+    handler.execute(ACCEPT, ADAPTER)
+    before = counts(path)
+    accepted = handler.accepted_for_application(OPS, QUOTE, expected_version=3)
+    holder["value"] = _command_progress(accepted.snapshot, fixed_total={"amount": amount, "currency": "TWD"})
+    assert handler.application(accepted.snapshot) == {
+        "application_conditions": [],
+        "contract_impact": "contract_review",
+    }
+    _, details = handler.details(SALES, QUOTE)
+    assert details["application_conditions"] == []
+    assert "contract_impact" not in details
+    assert counts(path) == before
+
+
+@pytest.mark.parametrize("bad_factory", [
+    lambda snap: _command_progress(snap, fixed_total={"amount": "1200.000001", "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": "1200.0000000", "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": "1200.00", "currency": "USD"}),
+    lambda snap: _command_progress(snap, billing_interval="month"),
+    lambda snap: {k: v for k, v in _command_progress(snap).items() if k != "fixed_total"},
+    lambda snap: _command_progress(snap, fixed_total={"amount": True, "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": 1200.0, "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": "NaN", "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": "Infinity", "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": Decimal("1200.00"), "currency": "TWD"}),
+    lambda snap: ["not-a-mapping"],
+    lambda snap: _command_progress(snap, contract_id=True),
+    lambda snap: _command_progress(snap, contract_id="contract-effective"),
+    lambda snap: _command_progress(snap, contract_id="12345678123456781234567812345678"),
+    lambda snap: _command_progress(snap, contract_id=f"{{{uuid4()}}}"),
+    lambda snap: _command_progress(snap, contract_id=f"urn:uuid:{uuid4()}"),
+    lambda snap: _command_progress(snap, contract_id=f"{uuid4()}\n"),
+    lambda snap: _command_progress(snap, contract_id=uuid4()),
+    lambda snap: _command_progress(snap, contract_id=None),
+    lambda snap: _command_progress(snap, contract_state=None),
+    lambda snap: _command_progress(snap, contract_state=""),
+    lambda snap: _command_progress(snap, customer_signature={"state": ""}),
+    lambda snap: _command_progress(snap, customer_signature={"state": "signed"}),
+    lambda snap: _command_progress(snap, checks={"kyc": "", "suitability": "passed", "business_clearance": "passed"}),
+    lambda snap: _command_progress(snap, checks={"kyc": "approved", "suitability": "passed", "business_clearance": "passed"}),
+    lambda snap: _command_progress(snap, company_acceptance=""),
+    lambda snap: _command_progress(snap, company_acceptance="approved"),
+    lambda snap: _command_progress(snap, payment={"state": ""}),
+    lambda snap: _command_progress(snap, payment={"state": "paid"}),
+], ids=[
+    "precision_diff", "exceeds_6_decimals", "currency_mismatch", "interval_mismatch",
+    "missing_fixed_total", "bool_amount", "float_amount", "nan_amount",
+    "infinity_amount", "decimal_amount", "non_mapping_progress", "bool_contract_id",
+    "non_uuid_contract_id", "compact_hex_contract_id", "braced_contract_id", "urn_contract_id",
+    "newline_contract_id", "uuid_obj_contract_id", "missing_contract_id_with_state",
+    "missing_contract_state_with_id", "empty_contract_state", "empty_signature_state",
+    "non_enum_signature_state", "empty_kyc_state", "non_enum_kyc_state",
+    "empty_company_acceptance", "non_enum_company_acceptance", "empty_payment_state",
+    "non_enum_payment_state",
+])
+def test_command_application_rejects_invalid_progress_without_mutating_db(path, sources, approved, bad_factory):
+    holder = {}
+    handler = QuoteCommands(
+        SQLiteQuoteRepository(path),
+        sources,
+        clock=lambda: sources.now,
+        application_progress=lambda snap: holder["value"],
+    )
+    handler.execute(ACCEPT, ADAPTER)
+    before = counts(path)
+    accepted = handler.accepted_for_application(OPS, QUOTE, expected_version=3)
+    holder["value"] = bad_factory(accepted.snapshot)
+    expected = {"application_conditions": ["unknown"], "contract_impact": "verify_before_action"}
+    assert handler.application(accepted.snapshot) == expected
+    _, details = handler.details(SALES, QUOTE)
+    assert details["application_conditions"] == ["unknown"]
+    assert "contract_impact" not in details
+    assert counts(path) == before
+
+
+def test_command_application_preserves_draft_null_contract_and_valid_non_final_enums(path, sources, approved):
+    holder = {}
+    handler = QuoteCommands(
+        SQLiteQuoteRepository(path),
+        sources,
+        clock=lambda: sources.now,
+        application_progress=lambda snap: holder["value"],
+    )
+    handler.execute(ACCEPT, ADAPTER)
+    before = counts(path)
+    accepted = handler.accepted_for_application(OPS, QUOTE, expected_version=3)
+    holder["value"] = _command_progress(
+        accepted.snapshot,
+        customer_signature={"state": "pending"},
+        checks={"kyc": "pending", "suitability": "failed", "business_clearance": "pending"},
+        company_acceptance="changes_requested",
+        payment={"state": "received"},
+        contract_id=None,
+        contract_state=None,
+    )
+    expected_conditions = [
+        "signature", "kyc", "suitability", "business_clearance", "company", "payment", "contract",
+    ]
+    assert handler.application(accepted.snapshot) == {
+        "application_conditions": expected_conditions,
+        "contract_impact": "application_review",
+    }
+    _, details = handler.details(SALES, QUOTE)
+    assert details["application_conditions"] == expected_conditions
+    assert "contract_impact" not in details
+    assert counts(path) == before
