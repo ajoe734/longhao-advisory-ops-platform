@@ -86,8 +86,11 @@ def decide(desk, response, body):
 
 def test_g10_nobody_is_credited_with_a_colleagues_evidence(desk, monkeypatch):
     deal, _business, path = followed(desk, monkeypatch)
-    response = decide(desk, claim(desk, "sales-2", deal, path), desk.ruling("approve", "sales-2"))
+    pending = claim(desk, "sales-2", deal, path)
+    before = desk.books()
+    response = decide(desk, pending, desk.ruling("approve", "sales-2"))
     assert code(response) == (422, "evidence_insufficient")
+    assert desk.books() == before
 
 
 @pytest.mark.parametrize("missing", [
@@ -187,3 +190,56 @@ def test_g26_wrong_receipt_and_duplicate_open_do_not_create_cases(desk):
     after = desk.state("M10").opportunities
     assert code(desk.send("sales", "/crm/opportunities", body)) == (409, "duplicate_open_opportunity")
     assert desk.state("M10").opportunities == after
+
+@pytest.mark.parametrize("foreign", ["application_id", "contract_service_id", "payment_id"])
+def test_g11_existing_transaction_component_of_another_customer(desk, monkeypatch, foreign):
+    config = seed_configuration(desk)
+    seed_business_configuration(desk)
+    monkeypatch.setattr(synthetic_seed, "_claim_conversion", lambda *args: {})
+    deal = onboard_customer(desk, config, *ANNUAL, salesperson="sales")
+    other = onboard_customer(desk, config, "member-b", "合成客戶乙", "+886900000102")
+    assert deal["customer_id"] != other["customer_id"]
+    path = f"/crm/opportunities/{deal['opportunity_id']}"
+    pending = claim(desk, "sales", {**deal, foreign: other[foreign]}, path)
+    before = desk.books()
+    assert code(decide(desk, pending, desk.ruling("approve", "sales"))) == (409, "conversion_not_effective")
+    assert desk.books() == before
+
+
+@pytest.mark.parametrize("timing", ["before_assignment", "after_payment"])
+def test_g10_activity_outside_the_assignment_or_after_payment(service, actors, evidence, timing):
+    from envelope import on_file
+    from modules.crm.domain import ValidationError
+    from test_crm_contract_worker_http import confirmed_transaction
+
+    customer = on_file(service, actors)
+    opp = service.create_opportunity(actors.sales(), {
+        "customer_id": customer, "type": "upgrade", "service_code": "advisory-basic",
+        "reason_code": "upgrade", "owner_id": actors.sales_id, "due_at": iso(now() + timedelta(days=1)),
+    }, idempotency_key=str(uuid4())).data
+    asset = str(uuid4())
+    evidence.register(actors.tenant_id, asset)
+    paid_at = now()
+    occurred = datetime.fromisoformat(opp["created_at"]) - timedelta(hours=1) if timing == "before_assignment" else now()
+    meeting = service.record_sales_activity(actors.sales(), opp["id"], {
+        "activity_type": "meeting", "occurred_at": iso(occurred), "customer_response_evidence_id": asset,
+        "activity_evidence_asset_id": asset, "needs_summary": "upgrade", "next_action": "application",
+        "next_action_due_at": iso(now() + timedelta(days=1)), "outcome": "proposal_requested",
+    }, expected_version=1, idempotency_key=str(uuid4())).data
+    refs = confirmed_transaction(service, actors, customer, at=paid_at if timing == "after_payment" else now())
+    pending = service.claim_conversion(actors.sales(), opp["id"], {
+        **refs, "sales_activity_ids": [meeting["id"]], "conversion_type": "upgrade",
+        "claimed_salesperson_id": actors.sales_id, "reason_code": "upgrade",
+    }, expected_version=2, idempotency_key=str(uuid4())).data
+
+    def books():
+        return {k: v for k, v in vars(service.repository.snapshot()).items() if k != "audit_events"}
+
+    before = books()
+    with pytest.raises(ValidationError) as error:
+        service.decide_conversion(actors.supervisor(), pending["id"], {
+            "decision": "approve", "reason_code": "review", "approved_salesperson_id": actors.sales_id,
+            "causality_evidence_asset_id": asset,
+        }, expected_version=1, idempotency_key=str(uuid4()))
+    assert error.value.code == "evidence_insufficient"
+    assert books() == before
