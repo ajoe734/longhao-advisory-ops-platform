@@ -1,12 +1,14 @@
 """Commands behind S15.3 once a payable is approved: pay it once, and count its cost once.
 
 A payment is sent outside the command that authorizes it. The authorization is stored first, so a lost
-answer or a crash leaves an instruction that can only be looked up, not a second payment.
+answer or a crash leaves an instruction that can only be looked up, not a second payment. The payment
+journal keeps what was sent when a restore takes these records back.
 """
 from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+from itertools import count
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import BaseModel, ValidationError
@@ -25,7 +27,8 @@ from .domain import (
     AssetFields, Batch, Budget, BudgetChange, BudgetFields, ChangeVerdict, Deposit, DepositChange, DepositFields, Method,
     Resend, Verdict, batch_status, budget_position, method_state, money, payment_of, refuse, text,
 )
-from .ports import EvidenceFiles, PayeeAccount, PaymentRail, PaymentResult, SupplierAccounts
+from .journal import Order, PaymentJournal
+from .ports import EvidenceFiles, PayeeAccount, PaymentRail, SupplierAccounts
 
 OPERATOR, CHECKER = frozenset({FINANCE_OPERATOR}), frozenset({FINANCE_CHECKER})
 READERS = OPERATOR | CHECKER
@@ -51,8 +54,9 @@ COMMANDS: dict[str, tuple[str, type[BaseModel], frozenset[str], bool]] = {
 
 class Spending:
     def __init__(self, runtime: PlatformRuntime, payables: Payables, accounts: SupplierAccounts, rail: PaymentRail,
-                 evidence: EvidenceFiles):
+                 evidence: EvidenceFiles, journal: PaymentJournal):
         self.payables, self.accounts, self.rail, self.evidence = payables, accounts, rail, evidence
+        self.journal = journal
         self.bus = payables.bus
         # As in Payables: a stored receipt is returned before the handler runs, so entry is only through execute().
         self._dispatch = str(uuid4())
@@ -278,14 +282,14 @@ class Spending:
             alike = set(queue[str(uid)]["similar_payable_ids"])
             if not alike <= compared:
                 refuse("PAYMENT_POSSIBLE_DUPLICATE", min(alike - compared))
-            account = self._account(tenant, payable["voucher"]["supplier_id"])
+            key, account = self._instruction(tenant, str(uid), payable["voucher"], batches)
             items.append({
                 "payable_id": str(uid), "payable_version": payable["version"], "purpose": payable["purpose"],
                 "supplier_id": str(account.supplier_id), "supplier_version": account.supplier_version,
                 "masked_account": account.masked_account,
                 "account_changed_since_approval": account.supplier_version != payable["voucher"]["supplier_version"],
                 "distinct_from": sorted(alike), "gross": payable["voucher"]["gross"],
-                "instruction_key": str(uuid5(tenant, f"m14.supplier_payment:{uid}:{uuid4()}")),
+                "instruction_key": key,
                 "status": "pending", "attempts": 0, "reference": None, "bank_line_ref": None, "settled_on": None, "checks": [],
             })
         currencies = {row["gross"]["currency"] for row in items}
@@ -298,6 +302,51 @@ class Spending:
                 "total": money(text(total), currencies.pop()), "item_count": len(items), "items": items,
                 "simulation_only": True}
 
+    def _instruction(self, tenant: UUID, payable_id: str, voucher: dict, batches: list[tuple[UUID, dict]]
+                     ) -> tuple[str, PayeeAccount]:
+        """The payable's next key, or the original key and account when a restore lost the batch that used it."""
+        stored = {row["instruction_key"] for _, state in batches for row in state["items"] if row["payable_id"] == payable_id}
+        entries = self.journal.entries(tenant, payable_id)
+        held = self.journal.holding(entries)
+        if held:
+            account = held[0].account(tenant) or self._account(tenant, voucher["supplier_id"])
+            order = Order(tenant, payable_id, held[0].key, account, Money(**voucher["gross"]))
+            if (len(held) > 1 or held[0].key in stored or str(account.supplier_id) != voucher["supplier_id"]
+                    or held[0].terms not in (None, order.terms)):
+                refuse("PAYMENT_ALREADY_INSTRUCTED", held[0].key)
+            return held[0].key, account
+        # Counted, not random, so a rebuilt batch asks the rail about the key that a lost one may have used.
+        used = stored | {entry.key for entry in entries}
+        keys = (str(uuid5(tenant, f"m14.supplier_payment:{payable_id}:{number}")) for number in count())
+        return next(key for key in keys if key not in used), self._account(tenant, voucher["supplier_id"])
+
+    @staticmethod
+    def _order(tenant: UUID, item: dict) -> Order:
+        # The account that was authorized, not whatever the supplier master says by now.
+        return Order(tenant, item["payable_id"], item["instruction_key"], PayeeAccount(
+            tenant_id=tenant, supplier_id=UUID(item["supplier_id"]), verified=True, supplier_version=item["supplier_version"],
+            masked_account=item["masked_account"]), Money(**item["gross"]))
+
+    def _released(self, tenant: UUID) -> dict[str, dict]:
+        return {row["instruction_key"]: row for _, state in self._batches(tenant) if state["released_by"]
+                for row in state["items"]}
+
+    def unrecorded(self, tenant: UUID) -> dict[str, dict]:
+        """Released instructions that the journal does not know, by key."""
+        released = self._released(tenant)
+        missing = self.journal.missing(tenant, released)
+        return {key: row for key, row in released.items() if key in missing}
+
+    def adopt_history(self, tenant: UUID, inventory: bytes, approved_sha256: str) -> None:
+        """The offline step that closes those gaps. See PaymentJournal.adopt."""
+        self.journal.adopt(tenant, self._released(tenant), inventory, approved_sha256)
+
+    def _lookups_only(self, tenant: UUID) -> str | None:
+        """Why nothing may be sent now. A journal with gaps cannot show that a payment is new."""
+        if self.journal.lookup_only:
+            return "payment_lookup_only"
+        return "payment_history_missing" if self.unrecorded(tenant) else None
+
     def _recheck(self, tenant: UUID, item: dict) -> None:
         self._payable(tenant, UUID(item["payable_id"]))
         if self._account(tenant, item["supplier_id"]).supplier_version != item["supplier_version"]:
@@ -309,10 +358,14 @@ class Spending:
         state["reason_code"] = body.reason_code
         if body.decision == "return":
             return {**state, "status": "returned"}
+        new = []
         for item in state["items"]:
-            self._recheck(actor.tenant_id, item)
+            # What the rail already has is only looked up, so its account and budget are no longer a question.
+            if not self.journal.reserve(self._order(actor.tenant_id, item)):
+                self._recheck(actor.tenant_id, item)
+                new.append(item["payable_id"])
             item.update(status="submitted", attempts=1)
-        self._within_budget(actor.tenant_id, [row["payable_id"] for row in state["items"]])
+        self._within_budget(actor.tenant_id, new)
         return {**state, "status": "released", "released_by": str(actor.actor_id)}
 
     def _resend(self, state: dict, body: Resend, actor: Principal) -> dict:
@@ -322,6 +375,9 @@ class Spending:
         # Only the rail's own statement that it never acted opens this path. Silence does not.
         if item["status"] != "not_executed":
             refuse("PAYMENT_RESEND_BLOCKED", item["status"])
+        blocked = self._lookups_only(actor.tenant_id)
+        if blocked or self.journal.sending(actor.tenant_id, item["payable_id"]):
+            refuse("PAYMENT_RESEND_BLOCKED", blocked or "submitted")
         self._recheck(actor.tenant_id, item)
         item["checks"].append(self._check(actor, "resend", "submitted", body.reason_code,
                                           self._proof(actor.tenant_id, body.evidence_asset_id)))
@@ -337,26 +393,28 @@ class Spending:
         """Talk to the rail after the authorization is stored, then store what it said."""
         state = self.bus.store.aggregate(actor.tenant_id, BATCH, uid).state
         sending = name != "query_payment_batch"
+        open_items = {"submitted", "unknown"} if sending else {"submitted", "unknown", "not_executed"}
+        try:
+            blocked = self._lookups_only(actor.tenant_id) if sending else None
+        except PlatformError as exc:
+            if exc.code != "PAYMENT_JOURNAL_UNAVAILABLE":
+                raise
+            blocked = "payment_journal_unavailable"
         answers = {}
         for item in state["items"]:
-            if (item["status"] not in {"submitted", "unknown"}
+            if (item["status"] not in open_items
                     or isinstance(body, Resend) and item["payable_id"] != str(body.payable_id)):
                 continue
-            try:
-                # The account that was authorized, not whatever the supplier master says by now.
-                account = PayeeAccount(tenant_id=actor.tenant_id, supplier_id=UUID(item["supplier_id"]), verified=True,
-                                       supplier_version=item["supplier_version"], masked_account=item["masked_account"])
-                answer = (self.rail.submit(actor.tenant_id, item["instruction_key"], account, Money(**item["gross"]))
-                          if sending else self.rail.query(actor.tenant_id, item["instruction_key"]))
-                answers[item["payable_id"]] = PaymentResult.model_validate(answer).model_dump(mode="json")
-            except (OSError, ValidationError):
-                answers[item["payable_id"]] = PaymentResult(status="unknown").model_dump(mode="json")
+            answer = self.journal.exchange(self.rail, self._order(actor.tenant_id, item), item["attempts"],
+                                           send=sending and blocked is None and item["status"] == "submitted")
+            settled = answer.result.status in ("confirmed", "failed")
+            answers[item["payable_id"]] = {"action": answer.action, "reason_code": answer.reason or (None if settled else blocked),
+                                           **answer.result.model_dump(mode="json")}
         while answers:
             version = self.bus.store.aggregate(actor.tenant_id, BATCH, uid).version
             try:
                 self._run(Command("m14.record_supplier_payment", BATCH, uid, version, str(uuid4()),
-                                  {"action": "submit" if sending else "inquiry", "answers": answers},
-                                  correlation_id=correlation), actor)
+                                  {"answers": answers}, correlation_id=correlation), actor)
                 return
             except PlatformError as exc:
                 if exc.code != "STALE_AGGREGATE_VERSION":
@@ -366,15 +424,14 @@ class Spending:
         before = {**state, "items": [dict(row) for row in state["items"]]}
         for item in state["items"]:
             answer = command.payload["answers"].get(item["payable_id"])
-            # An inquiry that overtakes the submission reads "not executed". The submission's own answer is later news.
-            waiting = {"submitted", "unknown"} | ({"not_executed"} if command.payload["action"] == "submit" else set())
-            if answer is None or item["status"] not in waiting:
+            # "Not executed" is never final: an inquiry that overtakes the submission reads it too.
+            if answer is None or item["status"] not in {"submitted", "unknown", "not_executed"}:
                 continue
             status = answer["status"]
             # Paid means the bank line is known. An accepted instruction alone is still unknown.
             if status == "confirmed" and None in (answer["reference"], answer["bank_line_ref"], answer["settled_on"]):
                 status = "unknown"
-            item["checks"].append(self._check(actor, command.payload["action"], status))
+            item["checks"].append(self._check(actor, answer["action"], status, answer["reason_code"]))
             item.update(status=status, reference=answer["reference"] or item["reference"])
             if status == "confirmed":
                 item.update(bank_line_ref=answer["bank_line_ref"], settled_on=answer["settled_on"])

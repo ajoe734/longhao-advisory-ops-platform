@@ -104,14 +104,16 @@ class FakePaymentRail:
     def submit(self, tenant_id: UUID, key: str, account: PayeeAccount, amount: Money) -> PaymentResult:
         self.submissions.append(key)
         self.received[tenant_id, key] = account.supplier_id
-        return self._answer(account.supplier_id)
+        return self._answer(tenant_id, key)
 
     def query(self, tenant_id: UUID, key: str) -> PaymentResult:
-        supplier = self.received.get((tenant_id, key))
-        return PaymentResult(status="not_executed") if supplier is None else self._answer(supplier)
+        return self._answer(tenant_id, key) if (tenant_id, key) in self.received else PaymentResult(status="not_executed")
 
-    def _answer(self, supplier: UUID) -> PaymentResult:
-        answer = self.outcomes.get(supplier, PaymentResult(status="unknown"))
+    def _answer(self, tenant_id: UUID, key: str) -> PaymentResult:
+        answer = self.outcomes.get(self.received[tenant_id, key], PaymentResult(status="unknown"))
         if isinstance(answer, Exception):
             raise answer
+        if answer == PaymentResult(status="not_executed"):
+            # What the rail never acted on is not there to be found later either.
+            del self.received[tenant_id, key]
         return answer
