@@ -105,3 +105,50 @@ python scripts/validate_docs.py
 | test_terminal_opportunity_has_no_allowed_actions | 409 conversion_not_effective | 查終態按鈕前的續約無交易來源 |
 
 以上七項與分析組既有 422 分列。後者歸 UX5-KPI-DEV-27。
+
+## DEV-16 本輪提交與逐案測試索引
+
+下列縮寫對應同分支提交。測試路徑沿用前面 A、O、W 定義。每列均可用上文 run_crm_regression 指定檔名與 -k 編號重跑。
+
+| 縮寫 | 完整 SHA |
+| --- | --- |
+| 初修 | `6eb191dbd11c6d81ce4d16a7216a11bfdc78a195` |
+| 服務 | `a370fa9902bc4a0d21b5e294391d103a6573bb08` |
+| 轉交 | `f5ca4727fa80b4860eba7eb0357b744ce3261dd2` |
+| 提案 | `7b5979b8ee2c85e0da0f85eb6177445187b4e54d` |
+| 隔離 | `134b11cde3f773319d1459b01c23a1e1e10d0863` |
+| 錯配 | `645b6477433ccea80d3a045e418e2448923bfd87` |
+| 測資 | `2c738ab0d574c10dc41ea8a251d3d629eabaf5f2` |
+| 反例 | `454766f437d547add23193f5bcdc08f510e1080a` |
+| 期間 | `c923259a70ac60f7982d69bdcf83f284e5b1de88` |
+| 時序 | `48cc29dff081ac46406e80b23e5c894dc141cf66` |
+
+| 缺口 | 實作與補測提交 | 測試函式 |
+| --- | --- | --- |
+| G01 | 服務 | O test_g01_g04_preview_capacity_and_remaining_queue |
+| G02 | 服務、轉交、期間、時序 | O test_g02_g05_transfer_and_correct_without_rewriting_history、test_g02_g10_successor_cannot_backdate_influence_before_transfer |
+| G04 | 服務 | O test_g01_g04_preview_capacity_and_remaining_queue |
+| G05 | 服務 | O test_g02_g05_transfer_and_correct_without_rewriting_history |
+| G06 | 初修、服務 | A test_g06_crm_shows_the_new_maintenance_owner_after_a_handover、W test_assignment_close_after_successor_and_redelivery |
+| G08 | 服務 | O test_g08_g09_missed_calls_and_unapproved_promise |
+| G09 | 服務 | O test_g08_g09_missed_calls_and_unapproved_promise |
+| G10 | 服務、測資、反例、期間、時序 | A test_g10_nobody_is_credited_with_a_colleagues_evidence、test_g10_activity_outside_the_assignment_or_after_payment、O test_g02_g10_successor_cannot_backdate_influence_before_transfer |
+| G11 | 服務、錯配、測資、反例、期間、時序 | A test_g11_a_conversion_needs_a_real_transaction、test_g11_existing_transaction_component_of_another_customer、test_g11_matching_transaction_and_own_evidence_allow_approval |
+| G14 | 初修、服務、測資 | A test_g14_a_partial_refund_after_termination_keeps_the_original_ruling、W test_refund_confirmed_reverses_an_approved_conversion |
+| G17 | 服務、轉交 | O test_g17_g20_stop_preserves_the_batch_and_trial |
+| G18 | 服務、轉交 | A test_g18_changed_campaign_explains_the_missing_comparison |
+| G19 | 初修 | A test_g19_a_returned_draft_does_not_delay_the_corrected_one、O test_g19_live_review_and_approval_still_reserve_effective_time |
+| G20 | 服務、轉交 | O test_g17_g20_stop_preserves_the_batch_and_trial |
+| G24 | 服務、隔離 | O test_g24_open_complaint_restricts_manual_sales、test_g24_existing_manual_case_cannot_contact_during_complaint |
+| G26 | 服務、轉交、隔離 | A test_g26a_the_opportunity_keeps_its_pool_claim、test_g26b_someone_who_lost_the_claim_cannot_open_a_second_sales_case、test_g26_wrong_receipt_and_duplicate_open_do_not_create_cases、O test_g26_current_receipt_is_tenant_bound_and_create_replays |
+
+### 合法前提及拒絕邊界
+
+測資版執行 `run_crm_regression tests/modules/crm/test_crm_{uat,security_automation,ui_contract,contract_worker_http}.py`，71 通過、0 失敗、0 略過。W 的 confirmed_transaction 先建立合成交易，再交 claim_conversion，精確核對租戶、客戶、服務、申辦、契約服務、付款與時間。UAT-008、009 由乙開案及紀錄實際面談，再以 repository fixture 設定後續手動交接給甲。一般商機沒有來源案的轉交命令。O 另走正式來源 transfer，不以手動 fixture 代替 G02。UAT-009 兩人以同筆交易競爭。下列檢查均保留原斷言與錯誤碼。
+
+- 退款沖回由 W 驗事件、原促成人與 reversed，A G14 驗原績效、調整及淨額。
+- 已決成交由 UAT-009 和 test_reclaim_after_supervisor_rejection_is_blocked_not_reset_to_proposed 驗 conversion_already_decided。test_claim_conversion_on_a_terminal_opportunity_is_rejected 驗換另一契約仍不可重開，UI test_terminal_opportunity_has_no_allowed_actions 驗終態無動作。
+- 自助續約 UAT-002 核准後 approved_salesperson_id 仍為空。UAT-010 成交後補登仍是 late_entry_pending_approval。
+- test_sales_cannot_decide_conversion 驗業務無裁定權，test_sales_supervisor_cannot_claim_conversion 驗主管不能主張。
+
+反例版執行 `run_crm_regression tests/modules/crm/test_ux5_attribution_crm_flows.py -k 'g10 or g11' --tb=line`，3 失敗、8 通過、9 未選。開案前活動被核准，另兩案（同事活動、付款後活動）雖拒絕仍寫入冪等收據。期間版在 record_sales_activity 保存當時承辦起點，轉交才重設起點。decide_conversion 限定本人活動發生在起點至實際登錄間、早於成交。證據不足改走失敗交易，只有拒絕稽核，商機、成交、收據及 outbox 等均不動。SyntheticSourceInputs.transaction_at 加查 M01 申辦客戶，跨客戶三例皆用實際存在的另一組合成交易。時序版 O 另測交接前一分鐘與交接當下，並驗越權、跨租戶、舊版本、重送。
