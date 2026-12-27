@@ -208,6 +208,15 @@ def _stale():
     return PlatformError(409, "IMPROVEMENT_SOURCE_CHANGED", "請重新核對來源與成熟樣本。")
 
 
+def _improvement_source_roles(metric_id: str) -> frozenset[str]:
+    definition = ALL_BY_ID.get(metric_id)
+    if definition is None:
+        return frozenset()
+    if metric_id == "service_cost_per_customer":
+        return definition.detail_roles & ECON_ROLES
+    return definition.detail_roles
+
+
 _MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
 
 
@@ -333,6 +342,9 @@ class ImprovementHandoff:
                 raise _invalid()
         elif selected.group is not None:
             raise _invalid()
+        if (not principal.enabled or principal.actor_type != "human"
+                or not (principal.roles & _improvement_source_roles(selected.metric))):
+            raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
 
         args = selected.start, selected.end, "module_data", selected.as_of
         overview = self.analytics.view(principal, *args)
@@ -431,7 +443,10 @@ class ImprovementHandoff:
             request = Request.model_validate(payload)
             start, end = date.fromisoformat(request.observe_from), date.fromisoformat(request.observe_until)
             owner = UUID(request.owner_id)
-            cutoff = datetime.fromisoformat(request.selection.as_of.replace("Z", "+00:00")).astimezone(TAIPEI).date()
+            as_of_dt = datetime.fromisoformat(request.selection.as_of.replace("Z", "+00:00"))
+            if as_of_dt.tzinfo is None:
+                raise ValueError("naive as_of")
+            cutoff = as_of_dt.astimezone(TAIPEI).date()
         except ValueError as exc:
             raise _invalid() from exc
         definition = ALL_BY_ID.get(request.selection.metric)
@@ -444,7 +459,7 @@ class ImprovementHandoff:
                 or start <= cutoff or (definition.unit == "ratio" and Decimal(request.target) > 1)):
             raise _invalid()
         if (not principal.enabled or principal.actor_type != "human"
-                or not (principal.roles & definition.detail_roles)):
+                or not (principal.roles & _improvement_source_roles(request.selection.metric))):
             raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED")
         observe_too_long = (end - start) > timedelta(days=366)
         port = self.ports.get(request.module)
@@ -529,7 +544,7 @@ class ImprovementHandoff:
         ):
             raise PlatformError(404, "IMPROVEMENT_WORK_NOT_FOUND", "找不到指定的改善工作。")
         definition = ALL_BY_ID.get(work.selection.metric)
-        if definition is None or not (principal.roles & definition.detail_roles):
+        if definition is None or not (principal.roles & _improvement_source_roles(work.selection.metric)):
             raise PlatformError(403, "IMPROVEMENT_SOURCE_DENIED", "目前身分無權比較此改善工作。")
 
         try:
@@ -540,6 +555,7 @@ class ImprovementHandoff:
             work_as_of_dt = datetime.fromisoformat(work.selection.as_of.replace("Z", "+00:00"))
             if work_as_of_dt.tzinfo is None:
                 raise ValueError("naive work as_of")
+            work_cutoff = work_as_of_dt.astimezone(TAIPEI).date()
         except ValueError:
             return ComparisonResult(
                 state="not_comparable", comparable=False, work_id=req.work_id,
@@ -557,6 +573,10 @@ class ImprovementHandoff:
         target_dec = _parse_valid_target(work.target, definition.unit)
         if target_dec is None:
             early_reasons.append("改善工作目標值格式無效或超出指標合理範圍，不可比較。")
+        if (base_start >= base_end or obs_from >= obs_until or obs_from < base_end
+                or obs_from <= work_cutoff
+                or work_as_of_dt < local_date_time(base_end) or as_of_dt < work_as_of_dt):
+            early_reasons.append("基準期或觀察期期間與快照時間無效、倒置或未結束，不可比較。")
         if as_of_dt < local_date_time(obs_until):
             if early_reasons:
                 return ComparisonResult(
@@ -576,9 +596,6 @@ class ImprovementHandoff:
         policy_state: str | None = None
         if OWNERS.get(work.selection.metric) != work.module:
             reasons.append("改善工作責任模組不符，不可比較。")
-        if (obs_from >= obs_until or obs_from < base_end
-                or work_as_of_dt < local_date_time(base_end) or as_of_dt < work_as_of_dt):
-            reasons.append("基準期或觀察期期間與快照時間無效或未結束，不可比較。")
         if not _periods_comparable(base_start, base_end, obs_from, obs_until):
             reasons.append("基準期與觀察期長度或整月口徑不同，不可比較。")
         if work.unit != definition.unit:

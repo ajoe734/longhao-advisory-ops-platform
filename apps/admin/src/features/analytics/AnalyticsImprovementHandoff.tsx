@@ -85,7 +85,7 @@ function bind(view: PeriodResult) {
     if (selection.group !== undefined || metric.groups.length > 0 || metric.unit !== "ratio") return;
   } else {
     if (!selection.group) return;
-    if (cost ? view.costs !== "complete" || metric.unit !== "TWD" :
+    if (cost ? !column.data.can_view_economics || view.costs !== "complete" || metric.unit !== "TWD" :
       !(groupedCohort || metric.id === "retention_rate") || metric.unit !== "ratio") return;
   }
   const target = ungrouped ? metric : metric.groups.find(g => g.key === selection.group);
@@ -355,13 +355,14 @@ export function AnalyticsImprovementComparison({ view, port, session }: Connecti
       const id = ref.work_id?.trim();
       if (!id) continue;
       if (ref.metric) {
+        if (ref.metric === "service_cost_per_customer" && !view.column?.data.can_view_economics) continue;
         const meta = metricsById.get(ref.metric);
         if (meta && (meta.state === "restricted" || !meta.can_drill)) continue;
       }
       if (!merged.has(id)) merged.set(id, { ...ref, work_id: id });
     }
     return [...merged.values()];
-  }, [port?.works, loadedWorks, sessionWorks, metricsById]);
+  }, [port?.works, loadedWorks, sessionWorks, metricsById, view.column?.data.can_view_economics]);
 
   const [selectedWorkId, setSelectedWorkId] = useState("");
   const activeWorkId = works.some(w => w.work_id === selectedWorkId) ? selectedWorkId : (works[0]?.work_id ?? "");

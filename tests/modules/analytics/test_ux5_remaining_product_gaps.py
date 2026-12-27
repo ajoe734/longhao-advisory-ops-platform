@@ -1121,14 +1121,14 @@ def test_g13a_improvement_compare_immature_not_connected_and_comparable(monkeypa
     follow_group = index(follow_view)["rule_conversion_rate"]["groups"][0]
     sel = Selection(
         metric="automatic_reconciliation_rate", group=None,
-        start="2026-11-01", end="2026-12-01", as_of=iso(mature_now), record_id=row_id,
+        start="2026-11-01", end="2026-12-01", as_of="2026-12-01T00:00:00Z", record_id=row_id,
     )
     work = ImprovementWorkRecord(
         work_id="w-1", tenant_id=str(sales.tenant_id), module="M14", owner_id=str(sales.actor_id),
         selection=sel, baseline_value="0.5", baseline_numerator="1", baseline_denominator="2",
         unit="ratio", metric_version=base_view["metric_version"], source_version="m14-settlement-import-v1",
         rule_versions=(base_view["metric_version"],), target="0.8",
-        observe_from="2026-12-01", observe_until="2027-01-01",
+        observe_from="2026-12-02", observe_until="2027-01-01",
     )
     app.dependency_overrides[improvement_work_port] = lambda: _FakeWorkPort(work)
     try:
@@ -1227,9 +1227,9 @@ def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():
 
     tid, aid = uuid4(), uuid4()
     sales = Principal(aid, tid, "sales", frozenset({"sales_supervisor"}))
-    now = datetime(2027, 2, 1, 0, 0, tzinfo=UTC)
+    now = datetime(2027, 3, 1, 0, 0, tzinfo=UTC)
     nov_key = "S01／online@v1／1／2026-11／seg／cmp"
-    dec_key = "S01／online@v1／1／2026-12／seg／cmp"
+    jan_key = "S01／online@v1／1／2027-01／seg／cmp"
 
     class _M10Facts:
         def __init__(self, ambiguous: bool = False):
@@ -1247,15 +1247,15 @@ def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():
                 )
             else:
                 rows = [
-                    Sample("d1", datetime(2026, 12, 10, tzinfo=UTC), Decimal(1), Decimal(1),
-                           (Evidence("M10", "source_generation", "g2", datetime(2026, 12, 10, tzinfo=UTC), "S01@1.1"),), dec_key),
-                    Sample("d2", datetime(2026, 12, 11, tzinfo=UTC), Decimal(1), Decimal(1),
-                           (Evidence("M10", "source_generation", "g2", datetime(2026, 12, 11, tzinfo=UTC), "S01@1.1"),), dec_key),
+                    Sample("d1", datetime(2027, 1, 10, tzinfo=UTC), Decimal(1), Decimal(1),
+                           (Evidence("M10", "source_generation", "g2", datetime(2027, 1, 10, tzinfo=UTC), "S01@1.1"),), jan_key),
+                    Sample("d2", datetime(2027, 1, 11, tzinfo=UTC), Decimal(1), Decimal(1),
+                           (Evidence("M10", "source_generation", "g2", datetime(2027, 1, 11, tzinfo=UTC), "S01@1.1"),), jan_key),
                 ]
                 if self.ambiguous:
-                    other_key = "S01／online@v1／1／2027-01／seg／cmp"
-                    rows.append(Sample("j1", datetime(2027, 1, 5, tzinfo=UTC), Decimal(0), Decimal(1),
-                                       (Evidence("M10", "source_generation", "g3", datetime(2027, 1, 5, tzinfo=UTC), "S01@1.1"),), other_key))
+                    other_key = "S01／online@v1／1／2027-02／seg／cmp"
+                    rows.append(Sample("j1", datetime(2027, 2, 5, tzinfo=UTC), Decimal(0), Decimal(1),
+                                       (Evidence("M10", "source_generation", "g3", datetime(2027, 2, 5, tzinfo=UTC), "S01@1.1"),), other_key))
             return Dataset("m10-source-generation-v1", tuple(rows))
 
         def economy(self, tenant, period):
@@ -1267,16 +1267,21 @@ def test_g13a_m10_cross_month_group_pairing_and_ambiguous_guard():
         work_id="w-m10", tenant_id=str(tid), module="M10", owner_id=str(aid), selection=sel,
         baseline_value="0.5", baseline_numerator="1", baseline_denominator="2", unit="ratio",
         metric_version=mv, source_version="m10-source-generation-v1", rule_versions=("S01@1.1",),
-        target="0.8", observe_from="2026-12-01", observe_until="2027-01-01",
+        target="0.8", observe_from="2027-01-01", observe_until="2027-02-01",
     )
     ok_svc = AnalyticsService(_M10Facts(False), _M10Facts(False), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
     ok = ImprovementHandoff(ok_svc, work_port=_FakeWorkPort(work)).compare(sales, {"work_id": "w-m10", "as_of": "2027-02-01T00:00:00Z"})
     assert ok.state == "comparable" and ok.comparable is True and ok.delta == "0.5" and ok.target_met is True
 
+    # Same Taipei day between snapshot as_of (2026-12-01) and observe_from (2026-12-01) MUST be not_comparable!
+    same_day_work = work.model_copy(update={"observe_from": "2026-12-01", "observe_until": "2027-01-01"})
+    same_day = ImprovementHandoff(ok_svc, work_port=_FakeWorkPort(same_day_work)).compare(sales, {"work_id": "w-m10", "as_of": "2027-02-01T00:00:00Z"})
+    assert same_day.state == "not_comparable" and same_day.comparable is False and same_day.target_met is None
+
     # Two distinct months in observation window matching same comparable dims -> refuse mixing!
-    amb_work = work.model_copy(update={"observe_until": "2027-02-01"})
+    amb_work = work.model_copy(update={"observe_until": "2027-03-01"})
     amb_svc = AnalyticsService(_M10Facts(True), _M10Facts(True), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
-    amb = ImprovementHandoff(amb_svc, work_port=_FakeWorkPort(amb_work)).compare(sales, {"work_id": "w-m10", "as_of": "2027-02-01T00:00:00Z"})
+    amb = ImprovementHandoff(amb_svc, work_port=_FakeWorkPort(amb_work)).compare(sales, {"work_id": "w-m10", "as_of": "2027-03-01T00:00:00Z"})
     assert amb.state == "not_comparable" and amb.comparable is False
 
 
@@ -3048,3 +3053,283 @@ def test_g14_g9_late_payment_and_refund_webhooks_no_drift_and_replay_idempotent(
 
     assert_snapshots_unchanged()
     assert svc.economics(finance, period["period_start"], period["period_end"], period["mode"], post_utc) == post_econ_utc
+
+
+# ---------------------------------------------------------------------------
+# PR #632 Seventh-Round Review Regressions (Codex2 findings 1–2)
+# ---------------------------------------------------------------------------
+
+
+def test_g10_g11_g13_service_cost_finance_role_revocation_and_recovery():
+    """PR #632 R7-1: service_cost_per_customer requires FINANCE roles at preview/submit/compare."""
+    from longhao_platform.types import Principal
+    from tests.modules.analytics.test_ux5_improvement_handoff import Facts, SyntheticTarget
+
+    AT = datetime(2026, 1, 2, tzinfo=UTC)
+    NOW = datetime(2026, 4, 1, tzinfo=UTC)
+    chain = "standard_advisory"
+    tid, aid = uuid4(), uuid4()
+    owner_id = str(uuid4())
+    finance = Principal(aid, tid, "synthetic", frozenset({"finance_checker"}))
+    revoked = replace(finance, roles=frozenset({"service_supervisor"}))
+    other_fin = replace(finance, tenant_id=uuid4())
+
+    def _cost_facts():
+        f = Facts()
+        f.metric_id = "service_cost_per_customer"
+        f.dataset = Dataset(
+            "statement-v1",
+            (Sample(
+                chain, AT, Decimal(300), Decimal(2),
+                (Evidence("M14", "active_contract_service", "contract-service", AT, "statement-v1"),
+                 Evidence("M13", "cost", "item", AT, "3")),
+                chain, detail_roles=frozenset({"finance_checker"}),
+            ),),
+        )
+        return f
+
+    # 1. Codex2 exact minimal repro on UX5_EXTENDED_POLICY: role revocation must block preview/submit/compare
+    facts = _cost_facts()
+    service = AnalyticsService(facts, None, clock=lambda: NOW, policy=UX5_EXTENDED_POLICY)
+    target = SyntheticTarget(finance, owner_id)
+    adapter = ImprovementHandoff(service, {"M13": target})
+    selection = dict(
+        metric="service_cost_per_customer", group=chain,
+        start="2026-01-01", end="2026-02-01",
+        as_of="2026-02-01T00:00:00Z", record_id=chain,
+    )
+    source = adapter.preview(finance, selection)
+    assert (source.value, source.unit, source.source_version) == ("150", "TWD", "statement-v1")
+    payload = dict(
+        selection=selection, fingerprint=source.fingerprint, module="M13", owner_id=owner_id,
+        problem="每戶成本偏高", measure="檢視流程", target="120",
+        observe_from="2026-02-02", observe_until="2026-03-01",
+        expected_version=3, idempotency_key="r7-cost-01",
+    )
+    first = adapter.submit(finance, payload)
+    assert first.state == "confirmed" and first.work_id == "work-1"
+    assert [c[0] for c in target.calls] == ["lookup", "execute"]
+
+    # Same actor/tenant, role revoked to service_supervisor only (target still allows M13 actor)
+    target.actor = revoked
+    with pytest.raises(PlatformError) as prev_err:
+        adapter.preview(revoked, selection)
+    assert prev_err.value.status == 403 and prev_err.value.code == "IMPROVEMENT_SOURCE_DENIED"
+    with pytest.raises(PlatformError) as sub_err:
+        adapter.submit(revoked, payload)
+    assert sub_err.value.status == 403 and sub_err.value.code == "IMPROVEMENT_SOURCE_DENIED"
+    # No lookup call allowed after revocation
+    assert [c[0] for c in target.calls] == ["lookup", "execute"]
+
+    # compare() must not leak baseline_value/target on immature, mature, or cancelled branches
+    work = ImprovementWorkRecord(
+        work_id="work-1", tenant_id=str(tid), module="M13", owner_id=owner_id,
+        selection=source.selection,
+        baseline_value=source.value, baseline_numerator=source.numerator,
+        baseline_denominator=source.denominator, unit=source.unit,
+        metric_version=source.metric_version, source_version=source.source_version,
+        rule_versions=source.rule_versions, target="120",
+        observe_from="2026-02-02", observe_until="2026-03-01",
+    )
+    cancelled_work = work.model_copy(update={"status": "cancelled"})
+    for rec in (work, cancelled_work):
+        cmp_adapter = ImprovementHandoff(service, {"M13": target}, work_port=_FakeWorkPort(rec))
+        for as_of_val in ("2026-02-15T00:00:00Z", "2026-03-10T00:00:00Z"):
+            with pytest.raises(PlatformError) as cmp_err:
+                cmp_adapter.compare(revoked, {"work_id": "work-1", "as_of": as_of_val})
+            assert cmp_err.value.status == 403 and cmp_err.value.code == "IMPROVEMENT_SOURCE_DENIED"
+
+    # Authorized finance gets immature response; cross-tenant finance gets 404
+    cmp_ok = ImprovementHandoff(service, {"M13": target}, work_port=_FakeWorkPort(work))
+    imm = cmp_ok.compare(finance, {"work_id": "work-1", "as_of": "2026-02-15T00:00:00Z"})
+    assert imm.state == "immature" and imm.comparable is False
+    assert imm.baseline_value == "150" and imm.target == "120"
+    for as_of_val in ("2026-02-15T00:00:00Z", "2026-03-10T00:00:00Z"):
+        with pytest.raises(PlatformError) as cross_err:
+            cmp_ok.compare(other_fin, {"work_id": "work-1", "as_of": as_of_val})
+        assert cross_err.value.status == 404 and cross_err.value.code == "IMPROVEMENT_WORK_NOT_FOUND"
+
+    # 2. Authorized finance unknown recovery, source change rejection, and cross-tenant rejection
+    #    covering UX5_EXTENDED_POLICY (lookup only) and lookup_receipt under DEFAULT & UX5_EXTENDED policies
+    class _LookupReceiptTarget(SyntheticTarget):
+        def lookup_receipt(self, principal, request, digest):
+            self.calls.append(("lookup_receipt", principal, request))
+            if principal != self.actor or request.owner_id != self.owner:
+                raise PlatformError(403, "TARGET_DENIED")
+            if self.uncertain:
+                raise TimeoutError
+            receipt = self.writes.get(request.idempotency_key)
+            if receipt and receipt.digest != digest:
+                raise PlatformError(409, "KEY_REUSED")
+            return receipt
+
+    class _TenantScopedReceiptPort:
+        def __init__(self, actor, owner):
+            self.actor = actor
+            self.owner = owner
+            self.calls = []
+            self.writes = {}
+            self.timeout = False
+
+        def lookup_receipt(self, principal, request, digest):
+            self.calls.append(("lookup_receipt", principal, request))
+            receipt = self.writes.get((str(principal.tenant_id), request.idempotency_key))
+            if receipt and receipt.digest != digest:
+                raise PlatformError(409, "KEY_REUSED")
+            return receipt
+
+        def lookup(self, principal, command):
+            self.calls.append(("lookup", principal, command))
+            receipt = self.writes.get((str(principal.tenant_id), command.request.idempotency_key))
+            if receipt and receipt.digest != command.digest:
+                raise PlatformError(409, "KEY_REUSED")
+            return receipt
+
+        def execute(self, principal, command):
+            self.calls.append(("execute", principal, command))
+            self.writes[(str(principal.tenant_id), command.request.idempotency_key)] = Receipt(
+                digest=command.digest, work_id="work-1",
+            )
+            if self.timeout:
+                raise TimeoutError
+            return self.writes[(str(principal.tenant_id), command.request.idempotency_key)]
+
+    for policy, use_lookup_receipt in (
+        (UX5_EXTENDED_POLICY, False),
+        (DEFAULT_POLICY, True),
+        (UX5_EXTENDED_POLICY, True),
+    ):
+        f_case = _cost_facts()
+        svc_case = AnalyticsService(f_case, None, clock=lambda: NOW, policy=policy)
+        snap = ImprovementHandoff(svc_case).preview(finance, selection)
+        p_case = {**payload, "fingerprint": snap.fingerprint, "idempotency_key": f"r7-rec-{policy.contract_profile}-{int(use_lookup_receipt)}"}
+        port = _LookupReceiptTarget(finance, owner_id) if use_lookup_receipt else SyntheticTarget(finance, owner_id)
+        port.timeout = True
+        h_case = ImprovementHandoff(svc_case, {"M13": port})
+
+        # Step 1: initial timeout -> unknown
+        res1 = h_case.submit(finance, p_case)
+        assert res1.state == "unknown" and res1.work_id is None
+        calls_before_revoke = len(port.calls)
+
+        # Step 2: source changes after initial accepted write
+        f_case.dataset = replace(f_case.dataset, version="statement-v2")
+
+        # Step 3: revoked service_supervisor cannot lookup or lookup_receipt
+        port.actor = revoked
+        with pytest.raises(PlatformError) as rev_err:
+            h_case.submit(revoked, p_case)
+        assert rev_err.value.status == 403 and rev_err.value.code == "IMPROVEMENT_SOURCE_DENIED"
+        assert len(port.calls) == calls_before_revoke
+
+        # Step 4: authorized finance recovers confirmed receipt with only 1 execute total
+        port.actor = finance
+        res2 = h_case.submit(finance, p_case)
+        assert res2.state == "confirmed" and res2.work_id == "work-1"
+        assert [c[0] for c in port.calls].count("execute") == 1
+
+        # Step 5: new key after statement-v2 rejected with 409 IMPROVEMENT_SOURCE_CHANGED
+        with pytest.raises(PlatformError) as stale_err:
+            h_case.submit(finance, {**p_case, "idempotency_key": f"{p_case['idempotency_key']}-new"})
+        assert stale_err.value.status == 409 and stale_err.value.code == "IMPROVEMENT_SOURCE_CHANGED"
+        assert [c[0] for c in port.calls].count("execute") == 1
+
+        # Step 6a: cross-tenant finance rejected by target -> 403 TARGET_DENIED, no second write
+        with pytest.raises(PlatformError) as xt_err:
+            h_case.submit(other_fin, p_case)
+        assert xt_err.value.status == 403 and xt_err.value.code == "TARGET_DENIED"
+        assert len(port.writes) == 1
+
+        # Step 6b: tenant-scoped port returning None for foreign tenant -> 409 IMPROVEMENT_SOURCE_CHANGED, no execute
+        tport = _TenantScopedReceiptPort(finance, owner_id)
+        tport.timeout = True
+        f_t = _cost_facts()
+        svc_t = AnalyticsService(f_t, None, clock=lambda: NOW, policy=policy)
+        snap_t = ImprovementHandoff(svc_t).preview(finance, selection)
+        p_t = {**payload, "fingerprint": snap_t.fingerprint, "idempotency_key": f"r7-ten-{policy.contract_profile}-{int(use_lookup_receipt)}"}
+        h_t = ImprovementHandoff(svc_t, {"M13": tport})
+        assert h_t.submit(finance, p_t).state == "unknown"
+        exec_count = [c[0] for c in tport.calls].count("execute")
+        assert exec_count == 1
+        with pytest.raises(PlatformError) as xt2_err:
+            h_t.submit(other_fin, p_t)
+        assert xt2_err.value.status == 409 and xt2_err.value.code == "IMPROVEMENT_SOURCE_CHANGED"
+        assert [c[0] for c in tport.calls].count("execute") == 1
+
+
+def test_g13a_compare_rejects_inverted_baseline_as_of_and_taipei_boundaries():
+    """PR #632 R7-2: compare rejects baseline as_of on/after observe_from (Taipei) with UTC equivalence."""
+    from longhao_platform.types import Principal
+
+    tid, aid = uuid4(), uuid4()
+    sup = Principal(aid, tid, "sup", frozenset({"service_supervisor"}))
+    now = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+
+    class _ComplaintFacts:
+        def metric(self, _tenant, mid, period, _principal):
+            if mid != "complaint_rate":
+                return Dataset("empty")
+            num = 1 if period.start.month == 1 else 0
+            rows = tuple(
+                Sample(
+                    f"c-{period.start.month}-{i}",
+                    datetime(2026, period.start.month, 10, tzinfo=UTC),
+                    Decimal(1 if i < num else 0),
+                    Decimal(1),
+                    (Evidence("M13", "service_case", f"c-{period.start.month}-{i}", datetime(2026, period.start.month, 10, tzinfo=UTC), "1"),),
+                )
+                for i in range(5)
+            )
+            return Dataset("m13-service-cases-v1", rows)
+
+        def economy(self, _tenant, _period):
+            raise NotImplementedError
+
+    svc_good = AnalyticsService(_ComplaintFacts(), _ComplaintFacts(), clock=lambda: now, policy=UX5_EXTENDED_POLICY)
+    mv = UX5_EXTENDED_POLICY.metric_version()
+    sel = Selection(
+        metric="complaint_rate", group=None,
+        start="2026-01-01", end="2026-02-01",
+        as_of="2026-02-01T00:00:00Z", record_id="c-1-0",
+    )
+    work = ImprovementWorkRecord(
+        work_id="w-comp", tenant_id=str(tid), module="M13", owner_id=str(aid), selection=sel,
+        baseline_value="0.2", baseline_numerator="1", baseline_denominator="5", unit="ratio",
+        metric_version=mv, source_version="m13-service-cases-v1", rule_versions=(mv,),
+        target="0.1", observe_from="2026-03-01", observe_until="2026-04-01",
+    )
+
+    def _cmp(baseline_as_of: str, compare_as_of: str):
+        w = work.model_copy(update={"selection": sel.model_copy(update={"as_of": baseline_as_of})})
+        return ImprovementHandoff(svc_good, work_port=_FakeWorkPort(w)).compare(
+            sup, {"work_id": "w-comp", "as_of": compare_as_of},
+        )
+
+    # Codex2 exact minimal repro: baseline as_of after observation ended (2026-04-05)
+    after_end = _cmp("2026-04-05T00:00:00Z", "2026-05-01T00:00:00Z")
+    assert after_end.state == "not_comparable" and after_end.comparable is False
+    assert after_end.target_met is None and after_end.followup_value is None and after_end.delta is None
+
+    # Also rejected before observation ends (immature branch must not hide inverted timeline)
+    after_end_imm = _cmp("2026-04-05T00:00:00Z", "2026-03-15T00:00:00Z")
+    assert after_end_imm.state == "not_comparable" and after_end_imm.comparable is False
+    assert after_end_imm.target_met is None
+
+    # Mid-observation snapshot (2026-03-15)
+    mid_obs = _cmp("2026-03-15T00:00:00Z", "2026-05-01T00:00:00Z")
+    assert mid_obs.state == "not_comparable" and mid_obs.comparable is False
+    assert mid_obs.target_met is None and mid_obs.followup_value is None and mid_obs.delta is None
+
+    # Taipei boundary: same Taipei day as observe_from (2026-03-01) rejected; UTC equivalent identical
+    tpe_bad = _cmp("2026-03-01T00:00:00+08:00", "2026-05-01T00:00:00Z")
+    utc_bad = _cmp("2026-02-28T16:00:00Z", "2026-05-01T00:00:00Z")
+    assert tpe_bad == utc_bad
+    assert tpe_bad.state == "not_comparable" and tpe_bad.comparable is False
+    assert tpe_bad.target_met is None and tpe_bad.followup_value is None and tpe_bad.delta is None
+
+    # Taipei boundary: last second before observe_from (2026-02-28 23:59:59+08:00) valid; UTC equivalent identical
+    tpe_ok = _cmp("2026-02-28T23:59:59+08:00", "2026-05-01T00:00:00Z")
+    utc_ok = _cmp("2026-02-28T15:59:59Z", "2026-05-01T00:00:00Z")
+    assert tpe_ok == utc_ok
+    assert tpe_ok.state == "comparable" and tpe_ok.comparable is True
+    assert tpe_ok.delta == "-0.2" and tpe_ok.target_met is True
