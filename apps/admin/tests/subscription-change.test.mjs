@@ -1413,7 +1413,7 @@ const instructionContract = {
   services: [{ ...contract.services[0], auto_renew: true, renewal_instruction: "authorized", can_authorize_renewal: false }],
 };
 async function instructionForm(ui) {
-  await until(() => ui.button("接續目前期間"), "contract");
+  await until(() => drawer(ui).includes("自動續訂意願"), "contract");
   assert.match(drawer(ui), /自動續訂意願/);
   ui.pick("自動續訂意願");
   await ui.waitFor("登錄續訂意願");
@@ -1519,7 +1519,7 @@ test("UC-11 F-E04 unknown boundaries, missing members and duplicate ids cannot f
     [service, { ...second, service_code: "OTHER" }]]) {
     const ui = openContract(t, { value: { ...instructionContract, services, service_selections: [...contract.service_selections,
       { ...contract.service_selections[0], service_code: "MODEL_SIGNAL" }] } });
-    await until(() => ui.button("接續目前期間"), "change drawer");
+    await until(() => drawer(ui).includes("自動續訂意願"), "change drawer");
     ui.pick("自動續訂意願");
     await ui.waitFor("無法核對最新一期");
     assert.equal(ui.button("登錄續訂意願"), undefined);
