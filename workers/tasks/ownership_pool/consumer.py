@@ -40,12 +40,12 @@ from modules.ownership_pool.domain import (
     canonical_hash,
     new_id,
     require_uuid,
+    select_effective_policy,
     utc_now,
     wire_time,
 )
-from modules.ownership_pool.ports import RestrictionPort
+from modules.ownership_pool.ports import RestrictionPort, evaluate_restriction
 from modules.ownership_pool.repository import InMemoryRepository, StoreState
-from modules.ownership_pool.service import DEFAULT_POLICY_CODE
 
 
 _CONTRACTS: dict[str, tuple[str, str, set[str], str]] = {
@@ -191,19 +191,19 @@ class M11EventConsumer:
     ) -> None:
         if (tenant_id, customer_id) in state.current_assignment:
             return
-        policies = [
-            policy for (tenant, _), policy in state.policies.items()
-            if tenant == tenant_id and policy.policy_code == DEFAULT_POLICY_CODE
-        ]
-        if not policies:
-            return
-        policy = max(policies, key=lambda item: item.policy_version)
         now = self._clock()
-        # Re-check live compliance restriction the same way
+        policy = select_effective_policy(state.policies.values(), tenant_id, now)
+        if policy is None:
+            return
+        # Re-check live restriction (fail-closed) the same way
         # OwnershipPoolService._open_pool_entry does, so a customer who is
-        # already restricted before their first paid-service event is ever
-        # consumed does not materialize as an "available" pool entry.
-        restricted = self.restriction.is_restricted(tenant_id, customer_id)
+        # already restricted or unverifiable before their first paid-service
+        # event is consumed does not materialize as an "available" pool entry.
+        restriction = evaluate_restriction(self.restriction, tenant_id, customer_id)
+        suppressed_reason = (
+            None if restriction == "clear"
+            else ("compliance_hold" if restriction == "restricted" else "restriction_status_unknown")
+        )
         assignment = Assignment(
             id=new_id(),
             tenant_id=tenant_id,
@@ -230,8 +230,8 @@ class M11EventConsumer:
             policy_version=policy.wire_code,
             entered_at=now,
             evaluation_snapshot={"reason": "first_contract_without_owner"},
-            state="suppressed" if restricted else "available",
-            suppressed_reason="compliance_hold" if restricted else None,
+            state="available" if restriction == "clear" else "suppressed",
+            suppressed_reason=suppressed_reason,
         )
         state.pool_entries[(tenant_id, entry.id)] = entry
         state.pool_entry_by_assignment[(tenant_id, assignment.id)] = entry.id

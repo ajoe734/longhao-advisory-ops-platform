@@ -27,6 +27,7 @@ from .domain import (
     NotFoundError,
     OutboxEvent,
     PreconditionRequiredError,
+    RefundPaymentEligibility,
     StaleVersionError,
     SYSTEM_ACTOR_ID,
     UnauthorizedError,
@@ -66,6 +67,8 @@ _FILING_VIEWS = {
 _EXCEPTION_RESULTS = {"possible_match", "confirmed_match", "identity_conflict", "edd_required"}
 _AML_ROLES = {"aml_officer", "aml_supervisor"}
 _FINANCE_ROLES = {"finance_operator", "finance_checker"}
+_REFUND_ELIGIBILITY_STAFF_ROLES = _FINANCE_ROLES
+_REFUND_ELIGIBILITY_SERVICE_ROLES = {"refund_service"}
 _STATUS_ROLES = _AML_ROLES | _FINANCE_ROLES | {
     "sales", "sales_supervisor", "cms_operator", "cms_supervisor", "service_agent", "service_supervisor",
     "analyst", "analyst_reviewer", "analyst_signer", "research_supervisor", "platform_admin", "internal_auditor",
@@ -874,6 +877,164 @@ class AmlCftService:
             })
 
         return self.repository.atomic(query, scope=Scope(context.tenant_id, "clearance"))
+
+    def refund_payment_eligibility(
+        self,
+        context: ActorContext,
+        original_payment_id: str,
+        *,
+        expected_clearance_version: int | None = None,
+        expected_clearance_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> RefundPaymentEligibility:
+        """Internal read-only neutral payment eligibility check for refund gates.
+
+        Safe to call at both ``approve_refund`` and ``execute_refund``. Never
+        writes state, audit or outbox rows, never leaks restricted AML data,
+        canonicalizes ``tenant_id`` and ``original_payment_id`` to lowercase
+        hyphenated UUIDs before port/repository lookups, and treats indeterminate,
+        expired, pending, denied or version-changed states as ineligible
+        (``eligible=False``). Samples ``checked_at`` after external port lookups
+        and repository read when evaluating expiry so clearances expiring
+        in-flight are never treated as approved.
+        """
+        is_allowed = self._staff(context, _REFUND_ELIGIBILITY_STAFF_ROLES) or (
+            context.principal_type == "service" and bool(context.roles & _REFUND_ELIGIBILITY_SERVICE_ROLES)
+        )
+        if not is_allowed:
+            raise ForbiddenError("actor is not allowed to query refund payment eligibility")
+        tenant_id = require_uuid(context.tenant_id, "tenant_id")
+        original_payment_id = require_uuid(original_payment_id, "original_payment_id")
+        if expected_clearance_version is not None and (
+            type(expected_clearance_version) is not int or expected_clearance_version < 1
+        ):
+            raise ValidationError(
+                "expected_clearance_version must be a positive integer",
+                field_name="expected_clearance_version",
+            )
+        if expected_clearance_id is not None:
+            expected_clearance_id = require_uuid(expected_clearance_id, "expected_clearance_id")
+        if correlation_id is not None:
+            require_uuid(correlation_id, "X-Correlation-Id")
+        def indeterminate(checked_at: datetime | None = None) -> RefundPaymentEligibility:
+            return RefundPaymentEligibility(
+                tenant_id=tenant_id,
+                original_payment_id=original_payment_id,
+                linkage="indeterminate",
+                status="indeterminate",
+                eligible=False,
+                checked_at=self._clock() if checked_at is None else checked_at,
+                version_changed=False,
+                policy_status="TBD",
+            )
+
+        if self.original_payments is None:
+            return indeterminate()
+        try:
+            payment = self.original_payments.confirmed_payment(tenant_id, original_payment_id)
+        except (DependencyUnavailableError, OSError, RuntimeError):
+            return indeterminate()
+        if payment is None:
+            return indeterminate()
+        try:
+            payment_application_id = require_uuid(payment.application_id, "application_id")
+            payment_customer_id = require_uuid(payment.customer_id, "customer_id")
+        except ValidationError:
+            return indeterminate()
+        try:
+            owner_customer = self.application_access.customer_for(tenant_id, payment_application_id)
+        except (DependencyUnavailableError, OSError, RuntimeError):
+            return indeterminate()
+        if owner_customer is None:
+            return indeterminate()
+        try:
+            owner_customer = require_uuid(owner_customer, "customer_id")
+        except ValidationError:
+            return indeterminate()
+        if owner_customer != payment_customer_id:
+            return indeterminate()
+
+        def query(state: StoreState) -> RefundPaymentEligibility:
+            case_id = state.case_id_by_payment.get((tenant_id, original_payment_id))
+            if case_id is None:
+                checked_at = self._clock()
+                if expected_clearance_version is not None or expected_clearance_id is not None:
+                    return RefundPaymentEligibility(
+                        tenant_id=tenant_id,
+                        original_payment_id=original_payment_id,
+                        linkage="unlinked",
+                        status="version_changed",
+                        eligible=False,
+                        checked_at=checked_at,
+                        version_changed=True,
+                        policy_status="TBD",
+                    )
+                return RefundPaymentEligibility(
+                    tenant_id=tenant_id,
+                    original_payment_id=original_payment_id,
+                    linkage="unlinked",
+                    status="not_linked",
+                    eligible=True,
+                    checked_at=checked_at,
+                    version_changed=False,
+                    policy_status="TBD",
+                )
+            case = state.cases.get((tenant_id, case_id))
+            if case is None or case.application_id != payment_application_id or case.customer_id != payment_customer_id:
+                return indeterminate()
+            clearance = self._latest_clearance(state, tenant_id, case.application_id)
+            checked_at = self._clock()
+            if clearance is None:
+                version_changed = expected_clearance_version is not None or expected_clearance_id is not None
+                return RefundPaymentEligibility(
+                    tenant_id=tenant_id,
+                    original_payment_id=original_payment_id,
+                    linkage="linked",
+                    status="pending",
+                    eligible=False,
+                    checked_at=checked_at,
+                    version_changed=version_changed,
+                    policy_status="TBD",
+                )
+            effective = clearance.decision
+            if effective == "approved" and clearance.valid_until <= checked_at:
+                effective = "expired"
+            if effective == "approved" and case.state not in _CASE_RESOLVED:
+                effective = "pending"
+            if effective not in {"pending", "approved", "denied", "expired"}:
+                return indeterminate(checked_at)
+            version_changed = (
+                (expected_clearance_version is not None and clearance.version != expected_clearance_version)
+                or (expected_clearance_id is not None and clearance.id != expected_clearance_id)
+            )
+            if effective == "approved":
+                status = "version_changed" if version_changed else "approved"
+                eligible = not version_changed
+            else:
+                status = effective
+                eligible = False
+            return RefundPaymentEligibility(
+                tenant_id=tenant_id,
+                original_payment_id=original_payment_id,
+                linkage="linked",
+                status=status,
+                eligible=eligible,
+                clearance_id=clearance.id,
+                clearance_version=clearance.version,
+                decided_at=clearance.decided_at,
+                expires_at=clearance.valid_until,
+                checked_at=checked_at,
+                version_changed=version_changed,
+                policy_status="TBD",
+            )
+
+        try:
+            return self.repository.read(
+                query,
+                scope=Scope(tenant_id, "payment_eligibility", payment_id=original_payment_id),
+            )
+        except (DependencyUnavailableError, OSError):
+            return indeterminate()
 
     def _case_detail(self, state: StoreState, case: AmlCaseFile, context: ActorContext) -> dict[str, Any]:
         screenings = [state.screenings[(case.tenant_id, ref)] for ref in case.screening_ids]

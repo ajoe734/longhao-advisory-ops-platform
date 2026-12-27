@@ -7,7 +7,7 @@ adapters; fake providers are refused by the production composition root.
 """
 
 from .automation import CaseSummaryAutomationService, LocalCaseSummaryAssistant
-from .domain import ActorContext, DomainError
+from .domain import ActorContext, DomainError, RefundPaymentEligibility
 from .repository import InMemoryRepository
 from .service import AmlCftService, ServiceResponse
 
@@ -18,5 +18,6 @@ __all__ = [
     "DomainError",
     "InMemoryRepository",
     "LocalCaseSummaryAssistant",
+    "RefundPaymentEligibility",
     "ServiceResponse",
 ]

@@ -30,6 +30,11 @@ def _quote_id(value: str) -> UUID:
     return uid
 
 
+def _correlation(request: Request) -> UUID:
+    value = getattr(request.state, "correlation_id", None)
+    return UUID(str(value)) if value else uuid4()
+
+
 def _required(request: Request, header: str) -> str:
     values = request.headers.getlist(header)
     if not values:
@@ -123,9 +128,8 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
             if request.query_params:
                 raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
             payload = await _references(request, fields)
-            correlation = getattr(request.state, "correlation_id", None)
             command = Command(operation, "fixed_quote", uid, version, key, payload,
-                              correlation_id=UUID(str(correlation)) if correlation else uuid4())
+                              correlation_id=_correlation(request))
             result = await run_in_threadpool(service.execute, command, actor)
             return _response({"quote_id": str(result.aggregate_id), "version": result.version,
                               **result.response}, status=status, replayed=result.replayed)
@@ -133,6 +137,7 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
     write("", "create_quote", {"opportunity_id", "terms_ref"})
     write("/revisions", "revise_quote", {"terms_ref"})
     write("/decisions", "decide_quote", {"evidence_id"})
+    write("/send", "send_quote", {"digest"})
     write("/receipts", "receive_quote_receipt", {"evidence_id"})
 
     @router.get("/{quote_id}", operation_id="read_quote")
@@ -142,13 +147,14 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
         if len(versions) > 1 or request.query_params.keys() - {"version"}:
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
         version = _version(versions[0]) if versions else None
-        quote = service.get(actor, _quote_id(quote_id), version=version)
+        quote, details = service.details(actor, _quote_id(quote_id), version)
         snapshot = quote.snapshot
         body = {
             "quote_id": snapshot.quote_id, "version": quote.version, "number": snapshot.number,
             "digest": snapshot.digest, "review": quote.review.action if quote.review else None,
             "reason": quote.review.reason if quote.review else None,
             "withdrawn": quote.withdrawal is not None,
+            **details,
             "receipts": [receipt.outcome for receipt in quote.receipts],
         }
         if quote.period_conflict is not None and quote.period_conflict.status != "aligned":
@@ -177,6 +183,124 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
                 raise
             # The customer did accept this version. Say why it cannot go on, not that consent is missing.
             return _response({**body, "accepted": False, "blocked": exc.detail})
+        if accepted:
+            body.update(service.application(accepted.snapshot))
         return _response({**body, "accepted": accepted is not None})
+
+    return router
+
+
+def create_plan_router(authenticator, repository, authority, clock):
+    from dataclasses import asdict
+
+    from fastapi.encoders import jsonable_encoder
+
+    from .plan_repository import PLAN_OPERATIONS, _DECISIONS
+    from .plans import Plan, PlanBlocked, VerifiedDecision
+
+    router = APIRouter(prefix="/pricing/plans", tags=["M02"])
+
+    async def identity(request: Request):
+        if len(request.headers.getlist("authorization")) != 1:
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        actor = await run_in_threadpool(authenticator.authenticate,
+                                        PlatformRequest(request.method, request.url.path, dict(request.headers)))
+        if not actor.enabled or actor.actor_type != "human" or actor.roles.isdisjoint({"sales", "sales_supervisor"}):
+            raise PlatformError(403, "PLAN_ACCESS_DENIED")
+        if request.query_params:
+            raise PlatformError(422, "INVALID_PLAN_REFERENCE")
+        if request.method == "GET":
+            async for chunk in request.stream():
+                if chunk:
+                    raise PlatformError(422, "INVALID_PLAN_REFERENCE")
+        return actor
+
+    def authorize(actor, uid, operation, plan):
+        if (operation in _DECISIONS and "sales_supervisor" not in actor.roles
+                or authority.allowed(actor, uid, operation) is not True):
+            raise PlatformError(403, "PLAN_ACCESS_DENIED")
+        if plan:
+            snapshot = plan.releases[-1].snapshot
+            if (snapshot.tenant_id, snapshot.plan_id) != (str(actor.tenant_id), str(uid)):
+                raise PlatformError(404, "PLAN_NOT_FOUND")
+
+    @router.get("/{plan_id}")
+    def read_plan(plan_id: str, actor=Depends(identity)):
+        uid = _quote_id(plan_id)
+        with repository.read(actor, uid) as tx:
+            plan = tx.load()
+            authorize(actor, uid, "read_service_plan", plan)
+            if not plan:
+                raise PlatformError(404, "PLAN_NOT_FOUND")
+            availability = authority.availability(plan) if plan.releases[-1].approved else None
+            latest = plan.releases[-1].snapshot
+            return _response(jsonable_encoder({
+                "plan_id": plan_id, "version": plan.version, "number": latest.number, "digest": latest.digest,
+                "terms": asdict(latest.terms), "changes": plan.changed_parts(latest.number) if latest.number > 1 else [],
+                "status": plan.status(latest.number, now=clock(), availability=availability),
+                "history": [asdict(change) for change in tx.history()],
+            }))
+
+    @router.post("/{plan_id}/{operation}")
+    async def change_plan(request: Request, plan_id: str, operation: str, actor=Depends(identity)):
+        if operation not in PLAN_OPERATIONS:
+            raise PlatformError(404, "COMMAND_NOT_REGISTERED")
+        uid = _quote_id(plan_id)
+        version = _expected(request, create=operation == "create_service_plan")
+        key = _required(request, "idempotency-key")
+        if not IDEMPOTENCY_PATTERN.fullmatch(key):
+            raise PlatformError(422, "INVALID_PLAN_KEY")
+        fields = ({"evidence_id"} if operation in _DECISIONS else
+                  set() if operation == "submit_service_plan" else {"terms_ref"})
+        payload = await _references(request, fields)
+        cmd = Command(operation, "service_plan", uid, version, key, payload, correlation_id=_correlation(request))
+
+        def apply(tx):
+            plan = tx.load()
+            authorize(actor, uid, operation, plan)
+            if not plan and operation != "create_service_plan":
+                raise PlatformError(404, "PLAN_NOT_FOUND")
+            if replay := tx.replay():
+                return replay
+            if (plan.version if plan else 0) != version:
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+            try:
+                if operation in _DECISIONS:
+                    ref = payload["evidence_id"]
+                    evidence = authority.decision(actor, plan, ref)
+                    if (type(evidence) is not VerifiedDecision or evidence.actor_id != str(actor.actor_id)
+                            or evidence.evidence_id != ref or evidence.action not in _DECISIONS[operation]):
+                        raise PlatformError(403, "PLAN_DECISION_UNVERIFIED")
+                    updated = plan.decide(evidence, expected_version=version, now=clock())
+                elif operation == "submit_service_plan":
+                    updated = plan.submit(expected_version=version, actor_id=str(actor.actor_id), now=clock())
+                else:
+                    try:
+                        terms, bases = authority.content(actor, uid, payload["terms_ref"])
+                    except PlatformError:
+                        raise
+                    except Exception as exc:
+                        raise PlatformError(503, "PLAN_AUTHORITY_UNAVAILABLE", retryable=True) from exc
+                    content = dict(terms=terms, bases=bases, maker_id=str(actor.actor_id), now=clock())
+                    if not plan:
+                        updated = Plan.draft(tenant_id=str(actor.tenant_id), plan_id=plan_id, **content)
+                    else:
+                        mutate = plan.edit if operation == "edit_service_plan" else plan.revise
+                        updated = mutate(expected_version=version, **content)
+                target = updated.releases[-1]
+                if operation in ("suspend_service_plan", "resume_service_plan"):
+                    target = next(r for r in updated.releases if r.snapshot.digest == evidence.version_digest)
+                availability = (authority.availability(updated) if target.approved
+                                and operation != "suspend_service_plan" else None)
+                status = updated.status(target.snapshot.number, now=clock(), availability=availability)
+            except PlanBlocked as exc:
+                raise PlatformError(409, "PLAN_CHANGE_INVALID", str(exc)) from exc
+            except (ValueError, TypeError) as exc:
+                raise PlatformError(409, "PLAN_CHANGE_INVALID") from exc
+            return tx.save(updated, status)
+
+        result = await run_in_threadpool(repository.write, actor, cmd, apply)
+        return _response({"plan_id": plan_id, "version": result.version, **result.response},
+                         status=201 if operation == "create_service_plan" else 200, replayed=result.replayed)
 
     return router

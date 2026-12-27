@@ -10,6 +10,7 @@ const require = createRequire(new URL("package.json", admin));
 const { JSDOM } = require("jsdom");
 const { window } = new JSDOM("<main></main>");
 const { document } = window;
+Object.assign(window, { innerWidth: 1440, innerHeight: 900 });
 Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
 after(() => window.close());
 const { act, createElement } = require("react");
@@ -313,3 +314,64 @@ test("no request ever uses a write method across every scenario exercised above"
   assert.ok(allCalls.length > 0);
   for (const call of allCalls) assert.equal(call.method, "GET");
 });
+
+test("S13.2 saves only the decision and version after an authorized read", async t => {
+  const ui = await mount(t, async () => jsonResponse(authorizedBody({saved_version:0}), { etag: '"' + REV_1 + '"' }));
+  const calls = [];
+  await ui.update({save: load("host").createAssessmentSave(async (url, init) => {
+    calls.push({url, init});
+    return Response.json({ choice: "proposal", version: 1 }, {headers: {"Idempotency-Replayed":"false"}});
+  })});
+  if (process.env.PRICING_DOM) console.log("S13.2", ui.node.innerHTML);
+  await act(async () => ui.node.querySelectorAll("input")[2].click());
+  await act(async () => ui.button().click());
+  assert.match(ui.text(), /已保存內部試算/);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { version: "0", choice: "proposal" });
+  assert.equal(calls[0].init.headers["If-Match"], '"' + REV_1 + '"');
+  assert.equal(calls.length, 1);
+});
+
+test("a versioned disclosure hint gives no figures and offers no save action", async t => {
+  const ui = await mount(t, async () => Response.json({code: "ASSESSMENT_PURPOSE_RESTRICTED"}, {status: 403}));
+  assert.match(ui.text(), /用途受限/);
+  assert.doesNotMatch(ui.text(), /TWD|留存機率/);
+  assert.equal(ui.button(), null);
+});
+
+test("save uses the latest grant version and preserves uncertainty across refresh", async t => {
+  let version = 3;
+  const ui = await mount(t, async () => jsonResponse(authorizedBody({saved_version: version}), {etag: '"read-1"'}));
+  const writes = [];
+  await ui.update({save: load("host").createAssessmentSave(async (_, init) => {
+    writes.push(JSON.parse(init.body));
+    if (writes.length > 1) throw Error("timeout");
+    return Response.json({choice: "trial", version: ++version}, {headers: {"Idempotency-Replayed":"false"}});
+  })});
+  const refresh = () => [...ui.node.querySelectorAll("button")].find(b => b.textContent.includes("重查")).click();
+  await act(async () => { ui.button().click(); ui.button().click(); });
+  assert.deepEqual(writes, [{choice:"trial",version:"3"}]);
+  await act(async () => refresh());
+  await act(async () => ui.button().click());
+  await act(async () => refresh());
+  await act(async () => ui.button().click());
+  assert.deepEqual(writes.map(w => w.version), ["3","4"]);
+  assert.match(ui.text(), /無法確認/);
+});
+
+test("read-only grants cannot save even with a write adapter", async t => {
+  const ui = await mount(t, async () => jsonResponse(authorizedBody(), {etag: '"read-1"'}));
+  await ui.update({save: async () => 1});
+  assert.doesNotMatch(ui.text(), /保存試算/);
+});
+
+for (const [status, label] of [[403,/需要授權/],[409,/條件衝突/],[412,/版本已更新/]]) {
+  test("S13.2 distinguishes save rejection " + status, async t => {
+    const ui = await mount(t, async () => jsonResponse(authorizedBody({saved_version:0}), {etag:'"read-1"'}));
+    await ui.update({save:load("host").createAssessmentSave(async () => problem(status,"blocked"))});
+    const inputs = [...ui.node.querySelectorAll("input")];
+    assert.ok(inputs[0].name && inputs.every(input => input.name === inputs[0].name));
+    await act(async () => ui.button().click());
+    assert.match(ui.text(),label);
+    if (status === 403) assert.doesNotMatch(ui.text(),/TWD/);
+  });
+}

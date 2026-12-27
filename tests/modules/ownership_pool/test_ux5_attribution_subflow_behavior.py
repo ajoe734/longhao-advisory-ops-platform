@@ -818,9 +818,12 @@ def test_f_e02_an_unapproved_policy_only_simulates(desk):
     approval = f"{POLICIES}/{draft.body['id']}/approval", {"decision": "approve"}, draft.etag
     desk.refused("sales", *approval, 403, "forbidden")
     desk.refused(SUPERVISOR, *approval, 403, "approval_requires_separate_actor")
-    desk.done("M11", CHECKER, *approval)
-    assert desk.history(customer) == owner  # Approval alone does not move the simulated candidate.
-    done = desk.done("M11", "ownership-service", evaluations, live, events=[ASSIGNED, ASSIGNED, ENTERED])
+    approved = desk.done("M11", CHECKER, *approval)
+    # Approval cannot authorize a sweep at the earlier preview time.
+    desk.refused("ownership-service", evaluations, live, None, 422, "policy_not_approved")
+    assert desk.history(customer) == owner and desk.entries(customer) == entries
+    current = {**live, "as_of": approved.body["approved_at"]}
+    done = desk.done("M11", "ownership-service", evaluations, current, events=[ASSIGNED, ASSIGNED, ENTERED])
     assert (done.body["rule_status"], done.body["eligible_count"]) == ("approved", 1)
     assert desk.available(customer)[0]["entry_reason"] == "paid_service_lapse"
 

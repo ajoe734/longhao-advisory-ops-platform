@@ -47,7 +47,7 @@ cp database/proposals/ux-v5/delivery/remaining-contract.patch "$R"
 F=database/proposals/ux-v5/delivery/remaining-contract.md
 R=$(mktemp -d)
 awk '/^```python$/{p=1;next}/^```$/{p=0}p' "$F" > "$R/test_proposal.py"
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src:tests/modules/legendflow_delivery "$PY" -m pytest -q -p no:cacheprovider --rootdir=. --import-mode=importlib --tb=short "$R/test_proposal.py"
+PYTHONDONTWRITEBYTECODE=1 XDG_STATE_HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d) PYTHONPATH=.:apps/api/src:tests/modules/legendflow_delivery "$PY" -m pytest -q -p no:cacheprovider --rootdir=. --import-mode=importlib --tb=short "$R/test_proposal.py"
 ```
 
 ```python
@@ -59,7 +59,8 @@ from psycopg.conninfo import make_conninfo
 from psycopg import sql
 from test_ux5_persistent_composition import cluster, pg, _host, _created
 from test_ux5_remaining_delivery_flows import decision
-from conftest import TENANT, OPERATOR, NOW, send_receipt
+from conftest import TENANT, OPERATOR, NOW, send_receipt, operator, member_a, isolated_journal
+import pytest
 from modules.legendflow_delivery.domain import ActorContext, wire_time
 
 
@@ -101,4 +102,53 @@ def test_proposal(pg, cluster):
     rows = restored.service(environment="test").list_deliveries(actor).data["items"]
     assert {row["state"] for row in rows} == {"delivered"}
     assert len({row["receipts"][0]["id"] for row in rows}) == 2
+
+
+@pytest.mark.parametrize("restore", ["blank", "rebuild", "both"])
+def test_pg_consumer_restore_per_channel(pg, cluster, member_a, operator, monkeypatch, tmp_path, restore):
+    from types import SimpleNamespace
+    from test_ux5_postgres_repository import BIND, KEYS, _instance
+
+    host = _instance(pg)
+    host.service(environment="test").bind_member_channel(member_a, BIND, idempotency_key="bind-line-0001")
+    event = _created()
+
+    def enqueue(target):
+        consumer = target.consumer(tenant_id=TENANT, environment="test")
+        assert consumer.consume(event).status == "applied"
+        assert consumer.consume(event).status == "duplicate"
+
+    def ids(target):
+        return {item["id"] for item in target.service(environment="test").list_deliveries(operator).data["items"]}
+
+    if restore == "blank":
+        enqueue(host)
+    source = pg.db.info.dbname
+    pg.db.close()
+    backup = "backup_" + uuid4().hex
+    with psycopg.connect(cluster[0], dbname="template1", autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(sql.Identifier(backup), sql.Identifier(source)))
+    if restore != "blank":
+        enqueue(host)
+    original = ids(host)
+    assert host.dispatch_worker(environment="test").run_once("initial", TENANT).accepted == 3
+    if restore != "rebuild":
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "replacement"))
+    if restore == "both":
+        monkeypatch.setenv("LONGHAO_DELIVERY_LOOKUP_ONLY", "1")
+    restored = _instance(SimpleNamespace(dsn=make_conninfo(pg.dsn, dbname=backup)), like=host)
+    if restore != "blank":
+        enqueue(restored)
+        assert ids(restored).isdisjoint(original)
+    else:
+        assert ids(restored) == original
+    assert restored.dispatch_worker(environment="test").run_once("restart", TENANT).accepted == 3
+    assert sorted(host.channel_send.sent) == sorted(host.channel_send.looked_up) == sorted(KEYS)
 ```
+
+## DEV-18 接回順序
+
+1. G2／G3 的歷史查詢保留現行拒絕預設。steward 同步採用提案的 M09Host、角色、OpenAPI 與路由後，由 CRM、會員投組及主管授權來源實作 HistoryAuthority.resolve。每頁重取，拒絕回 None。sales 須附客戶並逐筆提供發布、版本與回報狀態，未回報為 unknown。主管授權指定發布及版本時同樣限縮，空清單預設回零筆。僅主管可由權威明確回 all_publications=True 且 publications=() 表示本次查詢全範圍，混用清單或業務要求全範圍均拒絕。任何明細權限仍由服務端判斷。
+2. shell/workbench.tsx 提案補主管工作台入口。sales 由 S00.2 本人負責的客戶連到 /deliveries?customer_id=…，不可開放無指定會員的全域入口。research.tsx 傳入 customer_id 與 publication_id，對話框核對原版。S00.2 來源及正式權威仍缺接線。G8／G9 保留會員 403；只允許客服與營運執行 check_delivery_id，不以主管清單授權代發會員票券。
+3. G5 至 G7 由唯一寫入者接入 notice.sql 及索引。上方可拋棄 PG 測試第一案才套通知提案。其餘三案直接使用 production repository、原 migration 與 persistence.sql，複製排隊前或排隊後資料庫，以 M09Host.consumer 重播及 dispatch_worker 驗證。每案兩位合成會員的 legendflow 及其中一位的 line 共三個原鍵，三送三查。未修改 CI 的 PG 檔清單，請 steward 整合時把這三案移入現有 test_ux5_postgres_recovery.py。
+4. G18 依 [操作證據](../../../../tests/modules/legendflow_delivery/ux5-journal-recovery.md) 先隔離。外部 provider 由租戶帳戶隔離，現有 send／lookup 埠不傳 tenant，正式組裝必須逐租戶綁定帳戶，不能以共用 fake 的結果替代外部隔離證明。

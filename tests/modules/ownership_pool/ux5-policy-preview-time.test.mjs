@@ -111,8 +111,9 @@ seed_policy(service, staff)
 customer = "d0000000-0000-0000-0000-000000000001"
 seed_customer_with_contract(ctx["consumer"], customer, "e0000000-0000-0000-0000-000000000001",
                             starts_at=NOW - timedelta(days=30), ends_at=NOW)
+ctx["clock"].advance(seconds=1)
 service.assign_maintenance_owner(staff, customer, {
-    "salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "assignment"
+    "salesperson_id": SALES_A, "effective_from": wire_time(ctx["clock"]()), "reason_code": "assignment"
 }, expected_version=current_version(ctx, customer), idempotency_key="preview-setup")
 snapshot = ctx["repository"].snapshot
 before = snapshot()

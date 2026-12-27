@@ -198,8 +198,9 @@ def pooled(m11, supervisor, ownership_service):
     """The service entry point's own lapse entry; the monthly fee ended ten days ago."""
     service, version = m11["service"], seed_policy(m11["service"], supervisor)
     seed_customer_with_contract(m11["consumer"], CUSTOMER, MONTHLY, starts_at=NOW - timedelta(days=40), ends_at=NOW - timedelta(days=10))
+    m11["clock"].advance(seconds=1)
     service.assign_maintenance_owner(supervisor, CUSTOMER, {
-        "salesperson_id": SALES_A, "effective_from": wire_time(NOW), "reason_code": "assignment",
+        "salesperson_id": SALES_A, "effective_from": wire_time(m11["clock"]()), "reason_code": "assignment",
     }, expected_version=current_version(m11, CUSTOMER), idempotency_key="assign-gap-fix-1")
     m11["clock"].advance(minutes=1)
 
