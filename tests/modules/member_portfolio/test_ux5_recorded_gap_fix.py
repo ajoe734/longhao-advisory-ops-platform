@@ -1022,6 +1022,7 @@ def test_round4_pending_worker(portfolio):
     from workers.tasks.member_portfolio.tasks import MemberReferenceReconcileWorker
     p = portfolio
     creates, queries = [], []
+    pending = True
 
     class Provider:
         def create_reference(self, tenant, contract, customer, request):
@@ -1031,7 +1032,7 @@ def test_round4_pending_worker(portfolio):
         def query_reference(self, tenant, contract, customer, request):
             queries.append(request)
             return ExternalReferenceReceipt(request, tenant, contract, customer,
-                                            "pending" if len(queries) <= 5 else "not_found")
+                                            "pending" if pending else "not_found")
 
     svc = _service(p)
     svc.reference_provider = Provider()
@@ -1041,9 +1042,11 @@ def test_round4_pending_worker(portfolio):
     assert p.post(SUPERVISOR, path, body, version=p.version()).status_code == 409
     worker = MemberReferenceReconcileWorker(svc, UUID(p.world.tenant_id), PERSONAS_BY_KEY[SUPERVISOR].principal())
     before = p.saved()
+    queries.clear()
     assert [worker.run_once() for _ in range(5)] == [0] * 5
     assert before == p.saved() and queries == creates * 5
     assert p.post(SUPERVISOR, path, body, version=svc._read(UUID(p.world.tenant_id), UUID(p.entry["contract_id"]))[0]).status_code == 409
+    pending = False
     assert len(creates) == 1 and worker.run_once() == 1
 
 
@@ -1052,6 +1055,13 @@ def test_round4_pending_worker(portfolio):
 def test_round4_publication(portfolio, operation):
     p = portfolio
     b = p.activate()
+    if operation == "revoke":
+        # Pin an authorized synthetic revoker before intake snapshots the team.
+        intake = p.runtime.decision_inbox.intake
+        pair = str(b.tenant_id), str(b.member_portfolio_ref)
+        p.patch.setitem(intake._member_research_grants, pair, intake._bound_research_team | {
+            f"m07:{p.seeder.actor('compliance-supervisor')}",
+        })
     record = p.receive(p.event(b))
     formal, pub = p.publish(record)
     path = p.workspace_decision(record, formal, pub, b)
@@ -1074,7 +1084,8 @@ def test_round4_publication(portfolio, operation):
         ok(p.post(SUPERVISOR, f"{p.route}/discrepancies/{case}/resolve",
                   {"resolution": "resolved_no_change", "resolution_note": "保留原始回報"}, version=p.version()))
     else:
-        evidence = p.seeder.asset("withdraw").asset_id
+        evidence = p.seeder.asset("withdraw", classification="customer_confidential",
+                                  customer_id=str(b.customer_id)).asset_id
         if operation == "withdraw":
             current = p.get("analyst", f"/publications/{pub['id']}")
             ok(p.post("compliance-supervisor", f"/publications/{pub['id']}/withdrawal",

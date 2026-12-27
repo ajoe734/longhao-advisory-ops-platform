@@ -197,7 +197,7 @@ def _seed(db, tenant):
     asset, package, policy = uuid4(), uuid4(), uuid4()
     now = datetime.now(timezone.utc)
     add("core.tenant", id=tenant, code=str(tenant))
-    for actor in (MEMBER, MEMBER_B, SUPERVISOR, ADVISOR):
+    for actor in (MEMBER, MEMBER_B, SUPERVISOR, ADVISOR, PERSONAS_BY_KEY["contract-operator"].principal()):
         add("core.actor", tenant_id=tenant, id=actor.actor_id, subject_ref=actor.subject, actor_type="human",
             display_label="synthetic")
     add("core.retention_policy", tenant_id=tenant, id=policy, policy_code="synthetic", policy_version=1,

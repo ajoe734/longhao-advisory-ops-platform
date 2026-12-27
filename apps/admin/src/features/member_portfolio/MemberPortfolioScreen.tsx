@@ -933,9 +933,10 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
     </section>
     <section className="panel member-workspace">
       <h3>Agent 與資料來源</h3>
+      {!stale && data.portfolio && <p>本會員使用專屬 Agent（非 pool）。</p>}
       {stale ? <p>請重新讀取以核對目前來源。</p> : data.portfolio ? <dl className="member-fields">
         <div><dt>Member Portfolio reference</dt><dd>{data.portfolio.member_portfolio_ref}</dd></div>
-        <div><dt>Pantheon Agent reference</dt><dd>{data.portfolio.agent_ref}（非 pool）</dd></div>
+        <div><dt>Pantheon Agent reference</dt><dd>{data.portfolio.agent_ref}</dd></div>
         <div><dt>會員持倉來源</dt><dd>{data.portfolio.source_kind === "member_self_report" ? "會員自行提供" : "會員授權來源"}・{data.portfolio.source_ref}</dd></div>
         <div><dt>投資條件引用</dt><dd>{data.portfolio.investment_condition_ref}</dd></div>
         <div><dt>資料時點</dt><dd>{data.portfolio.source_as_of}</dd></div>
