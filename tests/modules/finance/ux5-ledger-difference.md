@@ -6,6 +6,60 @@
 
 測試代號：**S** 是 [test_ux5_subflow_behavior.py](../ux5_ledger/test_ux5_subflow_behavior.py)，**Q** 是 [test_ux_v5_ledger.py](../../../qa/test_ux_v5_ledger.py)，**D** 是 [expenditure.test.mjs](../../../apps/admin/tests/expenditure.test.mjs)，**P** 是 [test_ux5_spending_postgres.py](test_ux5_spending_postgres.py)。Q 的 UC-15-C、E、F 案例也在 P 以 PostgreSQL 重跑。
 
+## 2026-12-27 三個消費端修正與同版複驗
+
+此節更新下方舊紀錄中「待協調」的狀態。原頭 `65b71904edab672a89d5c6bc0262619a9e32646b` 合併 dev
+`1f77fed606519866145ccfe89a49207a40e0c7d1` 後為 `17afc647cb88c14c4569a52e98e71326b2317491`。
+修正與離線測試版為 `0d7bdc7365cf11ba975e06502cb3aac5e9ed5154`。PR 頭另含本證據文件，CI 以 PR 頭為準。
+輸出位於主工作區 `.artifacts/ux5-ledger-c2-1227/`。三個檔案在 dev 與修正前的 blob 均與 four-consumers.patch 的前置版本一致。
+未改產品、認列政策、資料庫、契約或其他卡的測試斷言。
+
+### 修正前後與全年金額盤點
+
+沿用下文「6571b53f 與 #619 更新後的整合檢查」的五個節點及 check_offline 定義。
+修正前 17af-before 退出 1，5 敗。修正後前三例及五天超額反例見 0d7b-consumers，後兩例併入完整 0d7b-uat。
+
+| 入口 | 修正前 | 修正與驗證依據 |
+| --- | --- | --- |
+| S15.1 test_read_boundary | wrong reconciliation original, version or settlement line | receipt.py 的 reconciliation_original 比對未配對原件、差額 1200、業務日期及負責人。reconciliation_view 還原 open 清單與三方明細。test_reject_even_rehashed_exchange 改責任人、版本或金額後仍須拒絕 |
+| S15.2 test_mounted_app_and_receipt | wrong revenue journal lines | run.py 從服務排程及發票取原始期間和金額。receipt.py 的 revenue_share 按交集兩端的累計履約日數取整後相減，期末收尾差。revenue_originals 重算控制截止時間、摘要及借貸兩行，revenue_detail 核對完整明細。test_detail_must_match_original_even_with_new_digest 涵蓋整年金額、精度、版本及政策竄改 |
+| tests/modules/refund/test_ux5_refund_subflow_behavior.py 與 tests/modules/ux5_subscription/test_ux5_subflow_behavior.py | 兩處均以全年 34285.71 比對 40 日實得 3757 | 各只引入 date 並改一處認列期望。依原服務起訖日算 34285.71 × 40 ÷ 365 捨去不足一元。保留筆數、例外、終止及拒絕請款等斷言 |
+| tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py::test_c_e03_refund_and_termination_only_add_an_adjustment | finance-operator POST /finance/refunds/preview → 409 refund_allocation_exceeds_source | 仍失敗。月底短期認列 469 不足沖回 500。此例未直接斷言全年金額。#619 持有，未修改或跳過。待 22906e99 合併後由 Supervisor 套用同目錄 ownership-after-619.patch，僅匯入 earned_refund_window 並包住該例的 desk.month_close。再驗此節點及整體檢查後送 Antigravity 同版獨審 |
+
+以 `git grep -nE '34[,_]?285[.]71|3428571|recognized_untaxed_total|earned_refund_window|\.month_close\(' -- '*.py' '*.ts' '*.tsx' '*.mjs' '*.js'` 盤點（17af-search 為修前金額與欄位，0d7b-search 含月結）。錯把全年當本期的只有上表 S15.2 與兩個 40 天案例。其餘保留如下。
+
+- `tests/modules/{aml_cft/test_ux5_subflow_behavior,customer_identity_application/test_ux5_followup_gap_fix,service_cases/test_ux5_service_subflow_behavior}.py` 是未賺取退款輸入。service_cases 及 `tests/modules/matching/test_ux5_service_scope.py` 也有原契約金額。
+- `qa/test_ux_v4_analytics.py`、`tests/e2e/ux4_uat/windows/scenario_fixture.py`、`tests/modules/analytics/test_ux5_analytics_subflow_behavior.py` 是方案未稅價。S 的 forty_days、`tests/modules/bonus/test_ux5_bonus_subflow_behavior.py`、`tests/diagnostics/test_ux5_bonus_refund_chain.py` 都按期間驗算。
+- `tests/e2e/ux5_uat/test_revenue.py` 使用全年價作本金、上界及竄改反例。receipt.py 只用該常數檢查合成排程本金。
+
+### 五條流程與三個畫面
+
+下文的逐步表及逐狀態表適用，以下補充本輪對應輸出（檔名前綴 0d7b-）。共 443 個 Python 案例通過、1 敗，另有 40 個 Node 案例通過。各組除 consumers 退出 1 外均退出 0。未將排除的 PG 案例計入。
+
+| 對照項 | 本輪結果 |
+| --- | --- |
+| A、S15.1 | uat 與 B 共 206 過，原件與角色拒絕均可驗。dom 40 過含第 13、14 例的三方差異、競爭版本與保留草稿 |
+| B、S15.2 | 40 天兩例及五天 469 沖回 470、500 均拒絕且零送出，consumers 共 3 過 1 敗。limits 2 過，2630 沖回 2631 為 409、零送出，500 結果未知只送一次。ux5_ledger 43 過含按月分錄、政策拒絕、關帳後禁止補入及另提更正 |
+| C、S15.3 | payables 54 過。qa 34 過含唯一出款、相似憑證、帳戶異動及三種未知結果只查詢。dom 第 2、4、5、9、32、35 例涵蓋付款、恢復、遺失回覆、無權與撤權 |
+| E | finance 48 過含支付日誌及回復舊快照後不得重送。qa 核對單次成本、預算、資產與保證金。正式支出資料庫重啟仍待 PG 驗證 |
+| F | finance_control 53 過。ux5_ledger 的 f_n01、f_e01、f_e02 與 qa 的 original_receivable 核對關帳版本、阻擋、退回、原匯出及回執。外部未知不得再送 |
+
+下列命令沿用後文 check_offline 函式及環境，模組迴圈與 Node 命令同「複驗命令與交付邊界」。consumers 取前述五例中的三個 tests/modules 節點並加下列 bonus 節點。
+
+```bash
+check_offline tests/e2e/ux5_uat/test_{reconciliation,revenue}.py
+check_offline qa/test_ux_v4_finance.py qa/test_ux_v5_ledger.py
+check_offline tests/modules/bonus/test_ux5_bonus_subflow_behavior.py::test_uc15_d_e02_five_days_reject_excess_earned_reversals_without_submission
+check_offline -s ../../../ux5-ci-refund-1227-27/test_source.py
+python3 scripts/check_contract_generator_parity.py
+python3 scripts/validate_contracts.py
+```
+
+parity 在隔離副本重建並比對契約、事件及 fixtures，無差異。contracts 通過 358 操作、695 schema、82 事件、653 正例及 664 反例。
+VM 未啟動服務或瀏覽器。離線合成資料與 DOM 不證明 1440×900 繁中實機、正式遷移、真實付款或外部入帳。
+核決額、認列、分攤、獎金政策、付款日程及會計科目維持 TBD。
+`operational_acceptance_sha`、`ux_v5_acceptance_report` 待合併後以合併 SHA 重跑並附同版畫面與驗收連結。
+
 ## 子流程
 
 | 步驟或例外 | 開工時 | 本次處理 | 證據 |
@@ -376,7 +430,7 @@ D 以下用 `apps/admin/tests/expenditure.test.mjs` 的測試名稱，W 用 `tes
 
 | 畫面 | 狀態 | 此輪證據與尚缺部分 |
 | --- | --- | --- |
-| S15.1 | 待處理 | D three sources side by side 與 Q4 查三方及費用。正式收據工具仍拒絕新版原件 |
+| S15.1 | 待處理 | D three sources side by side 與 Q4 查三方及費用。新版原件已於 0d7bdc73 通過離線驗證 |
 | S15.1 | 無差異／載入失敗 | D an outage is not shown as zero，另核對 Differences 的 empty 與 error 分支 |
 | S15.1 | 結果未知 | S a_e01 與 D a lost answer 驗未結算及原鍵查回。佇列未提供獨立未知分類 |
 | S15.1 | 版本衝突 | D a competing decision 保留草稿並先比較 |
