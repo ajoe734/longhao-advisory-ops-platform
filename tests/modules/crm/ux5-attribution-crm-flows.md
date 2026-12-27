@@ -266,3 +266,19 @@ run_crm_regression tests/modules/ownership_pool/test_ux5_attribution_subflow_beh
 - 該檔 196–200 行先不帶業務跑至 accepted，再直接呼叫 _follow_up，略過 synthetic_seed.py:175 的時鐘更新。付款在第 171 行沿用舊 demo.now。唯讀追蹤 service.py:685 的裁定區域變數，UTC 2026-12-27 成交界線 16:20:19.923246，開案 16:20:26.748213，面談 16:20:26.950020，登錄 16:20:26.963642。依 service.py:680–682 正確拒絕。請 Supervisor 協調獎金測試負責人於第 196–198 行沿用 onboard_customer 的 salesperson="sales" 與 stop_after="accepted"，移除第 199 行額外面談，保留付款、爭議及重算斷言後複驗。此為待驗建議，未修改該檔。
 - **分析為基準既有失敗**。在同一基準目錄執行 `run_crm_regression tests/modules/analytics/test_ux5_remaining_product_gaps.py -k g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering`，退出 1（1 失敗、44 未選）。與本版相同，第 1396 行缺 contacted_at 與通路，回 422，歸 UX5-KPI-DEV-27。
 - 本輪未改上述兩檔。獎金 G7 未解除，暫不建立候選或交審。解除後重跑並普通推送，交 Claude 首輪列全問題與同類反例。DEV-27 合併後依原指示普通合併 origin/dev 並重新驗證、獨審與 CI。正式畫面、公開接線與兩項驗收仍歸 UX5-ATTRIBUTION。
+
+## G7 共用面談路徑修正與交審前回歸
+
+基準 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`。在 `03f2a21d4ae85a5382c7c08612065782042fddf8` 重跑下表獎金檔加 `-k gap_g7`，退出 1（1 失敗、19 未選，M10 裁定 422 evidence_insufficient）。核對直接呼叫端後，撤回上節修改獎金測試的建議。程式版 `8b4a5924d6bc04ecfd3de3d5e2aa44d13dce3f38` 將 synthetic_seed.py 的時鐘更新由 onboard_customer 移到 _follow_up 成功登錄面談之後。一般申辦與 BonusPlatform.onboard_paid_with_disputed_conversion 都在下次付款前取得更新時間。未改獎金檔、G10/G11 判斷或斷言。原命令加 `-rx` 退出 0（1 xfailed、19 未選），已到達 M12 爭議解除後未重算的原有缺口。
+
+下表沿用上文 `run_crm_regression <路徑> --tb=line`，每列獨立執行，無略過。合成交易只驗證本機流程。
+
+| 路徑 | 退出碼 | 實測 |
+| --- | --- | --- |
+| tests/modules/bonus/test_ux5_bonus_subflow_behavior.py | 0 | 8 過、12 xfailed，與基準相同 |
+| tests/modules/crm | 0 | 229 過 |
+| tests/modules/ownership_pool | 0 | 274 過 |
+| qa/test_ux_v4_crm.py qa/test_ux_v4_uat.py qa/test_ux_v4_finance.py qa/test_synthetic_world.py tests/diagnostics/test_ux5_bonus_refund_chain.py tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py | 0 | 52 過 |
+| tests/modules/analytics | 1 | 379 過、13 xfailed、1 失敗，與上節基準相同的 test_g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering，歸 UX5-KPI-DEV-27 |
+
+`python scripts/validate_docs.py` 與 `python scripts/validate_contracts.py` 均退出 0，數量同上節。無新增 migration、公開請求欄位或畫面，未執行瀏覽器與外部驗收。母卡接回位置及待核定政策同本文首節與契約提案。分析全綠、同版 CI 和 Claude 獨審仍待確認。
