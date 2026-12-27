@@ -489,7 +489,10 @@ class MemberPortfolioService:
         service, _, state, status = self._record(principal, contract_id)
         if not self._can_read_portfolio_content(principal, service, state, status):
             raise PlatformError(403, "MEMBER_WORKSPACE_FORBIDDEN")
-        return {"contract_id": str(contract_id), "items": list(state.get("discrepancies", ()))}
+        auth = self._authorization(state)
+        if status != "active" or not auth or REPORTING not in auth["scopes"]:
+            raise PlatformError(403, "MEMBER_REPORTING_NOT_AUTHORIZED")
+        return {"contract_id": str(contract_id), "items": list(state["discrepancies"])}
 
     @staticmethod
     def _summary(tenant_id: UUID, service: MemberService, version: int, state: Mapping[str, Any], status: str) -> dict:
@@ -573,6 +576,22 @@ class MemberPortfolioService:
             ):
                 allowed_actions.append(REPORT_DISCREPANCY)
 
+            can_read_reports = bool(can_read_content and binding and authorization
+                                    and REPORTING in authorization["scopes"])
+            if can_read_content and any(row["status"] != "resolved" for row in _latest_by_id(state["data_requests"])):
+                if member:
+                    allowed_actions.append(SUPPLEMENT_DATA_UPDATE)
+                elif supervisor or advisor:
+                    allowed_actions.append(RESOLVE_DATA_UPDATE)
+            if supervisor and can_read_reports and any(
+                row["status"] == "open" for row in _latest_by_id(state["discrepancies"])
+            ):
+                allowed_actions.append(RESOLVE_DISCREPANCY)
+            if self._staff(principal, "delivery_operator") and any(
+                row.get("delivery_version") and row.get("delivery_state") in {"unknown", "failed"} for row in decisions
+            ):
+                allowed_actions.append("reconcile_delivery")
+
             fresh_notice: dict | None = None
             if can_read_content and status == "authorization_required" and (member or supervisor or advisor):
                 external_read_performed = True
@@ -622,7 +641,7 @@ class MemberPortfolioService:
                     response["fresh_source_notice"] = fresh_notice
                 if state.get("data_requests"):
                     response["data_requests"] = list(state.get("data_requests", ()))
-                if state.get("discrepancies"):
+                if can_read_reports and state["discrepancies"]:
                     response["discrepancies"] = list(state.get("discrepancies", ()))
             return response
         raise PlatformError(409, "MEMBER_WORKSPACE_CHANGED", "工作區於讀取期間已變更，請重試。")
@@ -1163,6 +1182,19 @@ class MemberPortfolioService:
         state["data_requests"].append(updated)
         return self._outcome(state, command, "portfolio", report_id=updated["id"])
 
+    def _verified_statement(self, principal, state, target, digest, version):
+        outcome = evaluate_execution(
+            target, state["adoption_reports"], reader_id=principal.actor_id, purpose="service",
+            provider=self.executions, policy=self.policy,
+            authorized_at=self._analysis_authorized_at(state, self._authorization(state), purpose="service"),
+        )
+        if outcome.current is None or ((digest is not None or version is not None) and not any(
+            row.evidence.evidence_sha256 == digest and row.evidence.version == version
+            for row in outcome.revisions
+        )):
+            raise PlatformError(409, "MEMBER_STATEMENT_EVIDENCE_MISSING")
+        return outcome.current.evidence
+
     def _report_discrepancy(self, current: dict | None, command: Command, principal: Principal) -> HandlerResult:
         """G18: record an execution/cost discrepancy without mutating original source or profit."""
         if not (self._staff(principal, SUPERVISOR) or self._staff(principal, ADVISOR)):
@@ -1190,6 +1222,8 @@ class MemberPortfolioService:
         )
         if matched is None:
             raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
+        if evidence_ref is not None or evidence_version is not None:
+            self._verified_statement(principal, state, ExecutionTarget(binding, matched), evidence_ref, evidence_version)
         record = {
             "id": str(uuid4()),
             "contract_id": str(service.contract_id),
@@ -1221,29 +1255,23 @@ class MemberPortfolioService:
             raise PlatformError(422, "MEMBER_REQUEST_INVALID", "不支援的差異結案狀態。")
         note = _require_non_blank(command.payload.get("resolution_note"), "resolution_note")
         corrected_ver = command.payload.get("corrected_evidence_version")
+        authorization = self._authorization(state)
+        binding = self._binding(principal.tenant_id, service, state)
+        if binding is None or not authorization or REPORTING not in authorization["scopes"]:
+            raise PlatformError(409, "MEMBER_REPORTING_NOT_AUTHORIZED")
+        matches = [row for row in self._decisions(binding)
+                   if str(row.id) == original["decision_id"] and self._published_for(row, service.customer_id)]
+        if len(matches) != 1:
+            raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
+        head = self._verified_statement(principal, state, ExecutionTarget(binding, matches[0]),
+                                        original.get("evidence_ref"), original.get("evidence_version"))
         if resolution == "resolved_corrected":
             if type(corrected_ver) is not int or corrected_ver < 2:
-                raise PlatformError(422, "MEMBER_REQUEST_INVALID", "核定更正結案需提供 corrected_evidence_version (>=2)。")
-            authorization = self._authorization(state)
-            binding = self._binding(principal.tenant_id, service, state)
-            if self.executions is not None and binding is not None and authorization is not None:
-                decision = next(
-                    (row for row in self._decisions(binding) if str(row.id) == original["decision_id"]),
-                    None,
-                )
-                if decision is not None:
-                    outcome = evaluate_execution(
-                        ExecutionTarget(binding, decision),
-                        state["adoption_reports"],
-                        reader_id=principal.actor_id,
-                        purpose="service",
-                        provider=self.executions,
-                        authorized_at=self._analysis_authorized_at(state, authorization, purpose="service"),
-                        benchmarks=self.benchmarks,
-                        policy=self.policy,
-                    )
-                    if outcome.current is None or outcome.current.evidence.version < corrected_ver:
-                        raise PlatformError(409, "MEMBER_CORRECTED_VERSION_MISSING", "查無對應之更正版對帳單證據。")
+                raise PlatformError(422, "MEMBER_REQUEST_INVALID")
+            if corrected_ver != head.version or corrected_ver <= (original.get("evidence_version") or 0):
+                raise PlatformError(409, "MEMBER_CORRECTED_VERSION_MISSING")
+        elif corrected_ver is not None or (original.get("evidence_version") or head.version) != head.version:
+            raise PlatformError(409, "MEMBER_STATEMENT_VERSION_CHANGED")
         updated = {
             **original,
             "status": resolution,
@@ -1424,6 +1452,7 @@ class MemberPortfolioService:
                 view.update({
                     "delivery_id": stage.delivery_id,
                     "delivery_state": stage.state,
+                    "delivery_version": stage.version,
                     "accepted_at": stage.accepted_at,
                     "delivered_at": stage.delivered_at,
                     "read_at": stage.read_at,

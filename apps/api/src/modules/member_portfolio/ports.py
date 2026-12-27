@@ -165,6 +165,7 @@ class DeliveryStageSnapshot:
     accepted_at: str | None
     delivered_at: str | None
     read_at: str | None
+    version: int | None = None
 
 
 class DeliveryStagePort(Protocol):

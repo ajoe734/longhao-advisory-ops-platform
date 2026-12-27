@@ -264,6 +264,7 @@ class SyntheticDeliveryStageAdapter:
             payload = row.to_api([])
             return DeliveryStageSnapshot(
                 delivery_id=payload["id"],
+                version=payload["version"],
                 state=payload["state"],
                 accepted_at=payload.get("accepted_at"),
                 delivered_at=payload.get("delivered_at"),

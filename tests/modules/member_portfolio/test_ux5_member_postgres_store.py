@@ -831,6 +831,15 @@ def test_dev13_agent_claim_enforces_concurrent_cross_member_uniqueness_and_new_t
         {"decision_id": str(winner_dec.id), "reason": "手續費差異待查"}, uuid4(),
     ))
     disc_id = disc_res.response["adoption_report_id"]
+    from test_ux5_execution_outcome_http import Provider
+    from modules.member_portfolio.ports import ExecutionTarget
+    before = counts(pg)
+    refused(409, "MEMBER_STATEMENT_EVIDENCE_MISSING", pub_svc.execute, SUPERVISOR, Command(
+        RESOLVE_DISCREPANCY, AGGREGATE, winner, pub_ver + 1, "disc-pg-no-evidence",
+        {"discrepancy_id": disc_id, "resolution": "resolved_no_change", "resolution_note": "尚未核對"}, uuid4(),
+    ))
+    assert counts(pg) == before
+    pub_svc.executions = Provider(ExecutionTarget(winner_binding, winner_dec), SUPERVISOR)
     pub_svc.execute(SUPERVISOR, Command(
         RESOLVE_DISCREPANCY, AGGREGATE, winner, pub_ver + 1, "disc-pg-res-1",
         {"discrepancy_id": disc_id, "resolution": "resolved_no_change", "resolution_note": "核對原單無誤"}, uuid4(),

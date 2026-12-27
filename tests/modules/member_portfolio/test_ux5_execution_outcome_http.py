@@ -654,3 +654,31 @@ def test_correction_surfaces_version_and_change_without_any_frontend_recomputati
     assert body["net_profit_minor"] == -600 and body["change_minor"] == -1300
     assert body["correction_reason"] == "valuation_adjusted"
     assert "never projected" not in response.text
+
+
+def test_round3_verified_correction(case):
+    supervisor = PERSONAS_BY_KEY[qa.SUPERVISOR].principal()
+    source = case.provider
+    source.grant = replace(source.grant, reader_id=supervisor.actor_id)
+
+    def send(path, version, **body):
+        return case.s.client.post(f"/api/v1{case.route}{path}", json=body, headers={
+            **qa.auth(qa.SUPERVISOR), "If-Match": f'"{version}"', "Idempotency-Key": str(uuid4()),
+        })
+
+    service = case.s.world.service("M02", "member_portfolio_binding")._lookup.__self__
+    service.executions = source
+    path = f"/decisions/{case.decision.id}/discrepancies"
+    for digest in ["b" * 64, "a" * 64]:
+        result = send(path, case.version, reason="對帳", evidence_ref=digest, evidence_version=1)
+        assert result.status_code == (200 if digest.startswith("a") else 409), result.text
+    receipt = result.json()
+    resolve = f"/discrepancies/{receipt['adoption_report_id']}/resolve"
+    revised = replace(source.original, version=2, previous_sha256="a" * 64, evidence_sha256="b" * 64,
+                      correction_reason="更正費用", observed_at=utc_now())
+    source.rows = (source.original, revised)
+    source.grant = replace(source.grant, head_version=2, head_sha256="b" * 64)
+    for version in [3, 2]:
+        response = send(resolve, receipt["version"], resolution="resolved_corrected",
+                        resolution_note="確認更正版", corrected_evidence_version=version)
+        assert response.status_code == (200 if version == 2 else 409), response.text
