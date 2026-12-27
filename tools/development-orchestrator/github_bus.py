@@ -919,13 +919,14 @@ def _pr_identity(observation: dict[str, Any]) -> tuple[str, int]:
 
 
 class _MergedRunSource(NamedTuple):
-    run: dict[str, Any]
+    runs: tuple[dict[str, Any], ...]
     number: int
 
 
 def _run_pr_number(observation: dict[str, Any], run: dict[str, Any]) -> int:
     source = observation.get("_verified_merged_source")
-    if isinstance(source, _MergedRunSource) and source.run is run and run.get("pull_requests") == []:
+    if (isinstance(source, _MergedRunSource) and run.get("pull_requests") == []
+            and any(verified is run for verified in source.runs)):
         return source.number
     prs = run.get("pull_requests")
     if not isinstance(prs, list) or len(prs) != 1 or not isinstance(prs[0], dict):
@@ -983,11 +984,13 @@ def _merged_source(
     config: dict[str, Any], repo: str, entry: dict[str, Any], task: dict[str, Any],
     observation: dict[str, Any],
 ) -> dict[str, Any]:
-    """Recheck a deleted PR link only after this bus has merged the reviewed head.
+    """Recheck deleted PR links only after this bus has merged the reviewed head.
 
     Keep the original API rows unchanged. A same-SHA rollup is commit-wide, so it
-    cannot bind a run to a PR on its own. Require both retained run URLs and
-    exclude reuse of this head or overlapping PRs on the source branch.
+    cannot bind a run to a PR on its own. Require both retained run URLs of the
+    full check, and exclude reuse of this head or overlapping PRs on the source
+    branch. GitHub drops the link of every workflow on the head, so each unlinked
+    run must pass the same source checks; one that does not leaves all unknown.
     """
     if (observation.get("state") != "MERGED" or task.get("status") != "integrating"
             or observation.get("workflowRunLookupFailed")):
@@ -1016,15 +1019,16 @@ def _merged_source(
         runs = _runs_by_id(observation["workflowRuns"])
         own = [run for run in runs.values()
                if run.get("head_branch") == branch and str(run.get("path")).split("@")[0] == policy["workflow"]]
-        if len(own) != 1 or own[0].get("pull_requests") != []:
+        unlinked = [run for run in runs.values() if run.get("event") == "pull_request"
+                    and run.get("head_branch") == branch and run.get("pull_requests") == []]
+        if len(own) != 1 or not unlinked:
             return observation
         run = own[0]
-        # The retained URLs identify a run, not the attempt of a rerun.
         if (run.get("event") != "pull_request" or run.get("path") != policy["workflow"]
-                or type(run.get("run_attempt")) is not int or run["run_attempt"] != 1
                 or not (run["html_url"] == task["full_check_run_url"] == task["ci_run_url"])
-                or run["repository"]["full_name"] != repo or run["head_repository"]["full_name"] != repo
-                or any(row.get("head_sha") != sha for row in runs.values())):
+                or any(row.get("head_sha") != sha for row in runs.values())
+                or any(row["repository"]["full_name"] != repo or row["head_repository"]["full_name"] != repo
+                       or type(row.get("run_attempt")) is not int or row["run_attempt"] < 1 for row in unlinked)):
             return observation
 
         # Even a completed workflow can have a partial rollup. Check every job
@@ -1032,6 +1036,13 @@ def _merged_source(
         for row in runs.values():
             names = _successful_run_jobs(repo, observation, row)
             if row is run and not set(policy["full_checks"]) <= names:
+                return observation
+        for row in unlinked:
+            # The retained URLs identify the full check's run, not the attempt of a
+            # rerun. Any other rerun needs every job to name the attempt it belongs to.
+            if row["run_attempt"] != 1 and (row is run or any(
+                    job.get("run_attempt") != row["run_attempt"]
+                    for job in workflow_run_jobs(repo, row, observation))):
                 return observation
 
         head = quote(f"{repo.split('/')[0]}:{branch}", safe="")
@@ -1066,11 +1077,13 @@ def _merged_source(
 
         pr = history.pop(number)
         created, merged = timestamp(pr["created_at"]), timestamp(pr["merged_at"])
-        started, updated = timestamp(run["created_at"]), timestamp(run["updated_at"])
         if (pr["html_url"] != observation["url"] or pr["draft"] is not False
-                or pr["merge_commit_sha"] != merge or pr["head"]["sha"] != sha
-                or not created < started < merged or not started <= updated <= merged):
+                or pr["merge_commit_sha"] != merge or pr["head"]["sha"] != sha):
             return observation
+        for row in unlinked:
+            started, updated = timestamp(row["created_at"]), timestamp(row["updated_at"])
+            if not created < started < merged or not started <= updated <= merged:
+                return observation
         for earlier in history.values():
             old_sha = earlier["head"]["sha"]
             opened, closed = timestamp(earlier["created_at"]), timestamp(earlier["closed_at"])
@@ -1079,7 +1092,7 @@ def _merged_source(
                     or not opened <= closed < created
                     or (old_merge is not None and not opened <= timestamp(old_merge) <= closed)):
                 return observation
-        return dict(observation, _verified_merged_source=_MergedRunSource(run, number))
+        return dict(observation, _verified_merged_source=_MergedRunSource(tuple(unlinked), number))
     except (GitHubBusError, GitHubBusOffline, KeyError, AttributeError, TypeError, ValueError, OverflowError):
         # Preserve the normal unknown result on incomplete or unavailable evidence.
         return observation

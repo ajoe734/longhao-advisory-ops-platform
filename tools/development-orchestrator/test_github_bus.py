@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import subprocess
 import tempfile
@@ -2361,6 +2362,152 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         self.assertEqual(len(self.events("candidate_auto_merge_requested")), 1)
         self.assertEqual([run["pull_requests"] for run in (current, extra)], [[], []])
         self.assertEqual(github_bus.candidate_pr_observation(self.hub.REPO, pr["number"]), original)
+
+    def _verdict(self):
+        """Judge the merged PR as sync does, and prove the API rows were left alone."""
+        github_bus._FINISHED_RUN_JOBS.clear()
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+        original = copy.deepcopy(observation)
+        verified = github_bus._merged_source(self.config, self.hub.REPO, self.bus(), self.task(), observation)
+        result = github_bus.candidate_check_status(self.hub.REPO, verified)
+        self.assertEqual(observation, original)
+        self.assertEqual({k: v for k, v in verified.items() if k != "_verified_merged_source"}, original)
+        return result["ci_status"], result["full"]["status"]
+
+    def test_deleted_links_matrix_of_workflows_links_duplicates_and_history(self):
+        previous, current, pr = self._closed_run_without_links()
+        linked = [{"number": 638}]
+        extras = [self._extra_run(workflow_id=40 + n, path=f".github/workflows/extra-{n}.yml") for n in range(3)]
+        for count, own_link, extra_link, duplicate, history in itertools.product(
+                range(4), ([], linked), ([], linked), (False, True), ([[pr]], [[pr, self._earlier_pr(pr)]])):
+            with self.subTest(extras=count, own=own_link, extra=extra_link, duplicate=duplicate, prs=len(history[0])):
+                self.hub.runs = [*([previous] if duplicate else []), current, *extras[:count]]
+                self.hub.history = history
+                current["pull_requests"] = own_link
+                for extra in extras:
+                    extra["pull_requests"] = extra_link
+                self.assertEqual(self._verdict(), ("success", "success"))
+        # Links may also disappear from only some of the other workflows.
+        extras[0]["pull_requests"] = []
+        self.assertEqual(self._verdict(), ("success", "success"))
+        # One unproven workflow among several keeps the candidate waiting.
+        with mock.patch.dict(extras[0], created_at=pr["created_at"]):
+            self.assertEqual(self._verdict()[0], "running")
+
+    def test_deleted_link_of_another_workflow_needs_its_own_proof(self):
+        previous, _, pr = self._closed_run_without_links()
+        self.hub.runs.remove(previous)
+        extra = self._extra_run()
+        foreign = {"full_name": "other/project"}
+        for mutation in (
+            dict(conclusion="failure"), dict(conclusion="cancelled"), dict(conclusion="skipped"),
+            dict(status="in_progress", conclusion=None), dict(status="queued", conclusion=None),
+            dict(pull_requests=[{"number": 623}]), dict(pull_requests=[{"number": 638}, {"number": 623}]),
+            dict(pull_requests=None), dict(head_branch="other/branch"), dict(head_branch=""),
+            dict(head_branch="other/branch", pull_requests=[{"number": 623}]),
+            dict(repository=foreign), dict(head_repository=foreign), dict(head_repository=None),
+            dict(html_url="https://github.com/other/project/actions/runs/3"),
+            dict(created_at=pr["created_at"]), dict(created_at="2026-12-27T00:59:59Z"),
+            dict(created_at=pr["merged_at"]), dict(created_at="2026-12-27"), dict(created_at=None),
+            dict(updated_at="2099-01-01T00:00:00Z"), dict(updated_at=pr["created_at"]), dict(updated_at=None),
+            dict(run_attempt=0), dict(run_attempt=None), dict(run_attempt=True), dict(workflow_id=None),
+            dict(path=POLICY["workflow"]),
+        ):
+            with self.subTest(run=mutation), mock.patch.dict(extra, mutation):
+                self.assertNotEqual(self._verdict()[0], "success")
+                task = self.sync()
+                self.assertEqual((task["status"], task["ci_status"]), ("integrating", "running"))
+                self.assertFalse(task.get("merge_sha"))
+        for field in ("repository", "head_repository", "updated_at", "run_attempt"):
+            with self.subTest(missing=field), mock.patch.dict(extra):
+                del extra[field]
+                self.assertNotEqual(self._verdict()[0], "success")
+        jobs = self.hub.jobs[extra["id"]]
+        for mutation in (dict(conclusion="failure"), dict(conclusion="cancelled"), dict(conclusion="skipped"),
+                         dict(status="in_progress", conclusion=None), dict(head_sha="b" * 40), dict(run_id=99),
+                         dict(run_attempt=2), dict(html_url=f"{extra['html_url']}/job/999")):
+            with self.subTest(job=mutation), mock.patch.dict(jobs[0], mutation):
+                self.assertNotEqual(self._verdict()[0], "success")
+        with self.subTest(jobs="none"), mock.patch.dict(self.hub.jobs, {extra["id"]: []}):
+            self.assertNotEqual(self._verdict()[0], "success")
+        with self.subTest(jobs="one not shown in the rollup"):
+            self.hub.hidden_job = jobs[0]["id"]
+            self.assertNotEqual(self._verdict()[0], "success")
+            self.hub.hidden_job = None
+        for broken in ("runs", f"jobs/{extra['id']}", "history"):
+            with self.subTest(broken=broken):
+                self.hub.broken = broken
+                self.assertEqual(self._verdict()[0], "running")
+        self.hub.broken = None
+        self.hub.history = [[pr, dict(self._earlier_pr(pr), head=pr["head"])]]
+        self.assertNotEqual(self._verdict()[0], "success")  # Another PR had this very head.
+        self.hub.history = [[pr]]
+        accepted = self.sync()
+        self.assertEqual((accepted["status"], accepted["merge_sha"]), ("acceptance", pr["merge_commit_sha"]))
+        self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
+
+    def test_deleted_links_accept_only_the_verified_rows(self):
+        previous, _, _ = self._closed_run_without_links()
+        extra = self._extra_run()
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, 638)
+
+        def source(ob):
+            return github_bus._merged_source(self.config, self.hub.REPO, self.bus(), self.task(), ob)
+
+        verified = source(observation)
+        rows = [run for run in verified["workflowRuns"] if run["pull_requests"] == []]
+        self.assertEqual([github_bus._run_pr_number(verified, run) for run in rows], [638, 638])
+        for run in (copy.deepcopy(rows[1]), dict(rows[1], id=99)):
+            with self.assertRaises(ValueError):
+                github_bus._run_pr_number(verified, run)
+        with self.assertRaises(ValueError):
+            github_bus._run_pr_number(observation, rows[1])
+        # A foreign branch never borrows this PR's number, even with the same repository and dates.
+        foreign_branch = copy.deepcopy(observation)
+        foreign_branch["workflowRuns"][0].update({**foreign_branch["workflowRuns"][1], "id": previous["id"],
+                                                  "html_url": previous["html_url"],
+                                                  "head_branch": previous["head_branch"]})
+        verified = source(foreign_branch)
+        self.assertEqual(len(verified["_verified_merged_source"].runs), 2)
+        with self.assertRaises(ValueError):
+            github_bus._run_pr_number(verified, verified["workflowRuns"][0])
+        self.assertNotEqual(github_bus.candidate_check_status(self.hub.REPO, verified)["ci_status"], "success")
+        # A row of another SHA in the head-specific response discredits all of it.
+        foreign_head = copy.deepcopy(observation)
+        next(run for run in foreign_head["workflowRuns"] if run["id"] == extra["id"])["head_sha"] = "b" * 40
+        self.assertIs(source(foreign_head), foreign_head)
+        self.assertNotEqual(github_bus.candidate_check_status(self.hub.REPO, foreign_head)["ci_status"], "success")
+
+    def test_deleted_link_of_a_rerun_needs_every_job_to_name_its_attempt(self):
+        _, current, pr = self._closed_run_without_links()
+        extra = self._extra_run()
+        with mock.patch.dict(extra, run_attempt=2):
+            self.assertNotEqual(self._verdict()[0], "success")  # The jobs name no attempt.
+            jobs = self.hub.jobs[extra["id"]]
+            jobs[0]["run_attempt"] = 2
+            self.assertNotEqual(self._verdict()[0], "success")
+            jobs[1]["run_attempt"] = 1
+            self.assertNotEqual(self._verdict()[0], "success")
+            jobs[1]["run_attempt"] = 2
+            self.assertEqual(self._verdict(), ("success", "success"))
+            with mock.patch.dict(extra, updated_at="2099-01-01T00:00:00Z"):
+                self.assertNotEqual(self._verdict()[0], "success")  # Rerun after the merge.
+        for job in self.hub.jobs[extra["id"]]:
+            del job["run_attempt"]
+        # The board keeps the URL of the full check, not its attempt.
+        for job in self.hub.jobs[current["id"]]:
+            job["run_attempt"] = 2
+        with mock.patch.dict(current, run_attempt=2):
+            self.assertNotEqual(self._verdict()[0], "success")
+            with mock.patch.dict(current, pull_requests=[{"number": 638}]):
+                self.assertEqual(self._verdict(), ("success", "success"))
+        for job in self.hub.jobs[current["id"]]:
+            del job["run_attempt"]
+        # A second run of the same workflow that shows no job yet still has to finish.
+        newer = self._extra_run(jobs=(), run_status="queued")
+        self.assertNotEqual(self._verdict()[0], "success")
+        self.hub.runs.remove(newer)
+        self.assertEqual(self.sync()["merge_sha"], pr["merge_commit_sha"])
 
     def test_merged_pr_with_unverified_duplicate_waits_for_jobs_lookup(self):
         previous, _ = self.hub.profile_runs()
