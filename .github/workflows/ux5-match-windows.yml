@@ -133,7 +133,11 @@ jobs:
           python -X utf8 -B -m unittest discover -s . -p 'test_receipt.py' -v
 
       - name: Install pinned product Python dependencies
-        run: python -m pip install -r product/requirements-dev.txt -e product/apps/api
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/api-pkg"
+          cp -r product/apps/api "$RUNNER_TEMP/api-pkg"
+          python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/api-pkg"
 
       - name: Build pinned product admin app
         working-directory: product/apps/admin
@@ -267,7 +271,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install pinned product Python dependencies
-        run: python -m pip install -r product/requirements-dev.txt -e product/apps/api
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/api-pkg"
+          cp -r product/apps/api "$RUNNER_TEMP/api-pkg"
+          python -m pip install -r product/requirements-dev.txt "$RUNNER_TEMP/api-pkg"
 
       - name: Pin PostgreSQL 16 toolchain and verify versions
         run: |

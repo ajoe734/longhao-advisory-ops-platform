@@ -461,8 +461,8 @@ async function runPhase(page, origin, token, output, phase, scope) {
     await form.waitFor({ state: "visible" });
     const impactData = await impactRes.json();
     const affectedId = impactData.affected_contracts.items[0].id;
-    await form.getByLabel("契約").selectOption(affectedId);
-    await form.getByLabel("建議處理").selectOption("continue");
+    await form.getByLabel(/^契約/).selectOption(affectedId);
+    await form.getByLabel(/^建議處理/).selectOption("continue");
     await form.getByLabel("建議理由").fill("合成續行原服務建議");
     await clickAndWaitPost(page, () => button(form, "提出處理建議").click(), "/clarification", 200);
     const savedHandling = panel.getByRole("status").filter({ hasText: "已保存：既有服務處理建議。規則結果與契約不變。" }).first();
