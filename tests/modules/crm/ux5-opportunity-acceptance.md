@@ -39,9 +39,9 @@ UC-11-A 至 F 與 S11.1 至 S11.3 的 CRM 部分已補齊。付款、續訂控�
 | E4 釐清需求與可承接服務 | 需修改 | 已持有同一服務者交客服。會員要求的服務須先有有效評估才能報價 | 例外 `test_ok_e_e01_*`、QA `test_e_step4_*` |
 | E5 報價或結束查詢 | 需修改 | 可記答覆、撤回時間與分類更正 | QA `test_e_n01`、例外 `test_ok_e_e02_*`、`test_ok_e_e03_*` |
 | F1 辨識正常自助續約 | 缺 | 得 `automatic_renewal`，零機會、零待辦 | QA `test_f_n01` |
-| F2 異常連到原契約與付款 | 缺 | 帶原付款編號交財會，聯絡限制不會蓋掉。防止重複收款由 `UX5-LEDGER` 處理 | QA `test_f_n01`、例外 `test_gap_f_e01_*` |
+| F2 異常連到原契約與付款 | 缺 | 未決先交財會。無未決時成功優先於失敗，保留成功付款編號。人工已付未續或期初已付未開通交契約營運查原同步案，自動已付在期初前正常。續期完成為已續。重複收款防護屬 `UX5-LEDGER` | QA `test_h1_*`、`test_h2_*`、`test_f_n01`、例外 `test_gap_f_e01_*` |
 | F3 排除付款或交付障礙 | 需修改 | 待辦改為查原付款，標明政策待核定 | 流程 `test_f_e02_*` |
-| F4 分清障礙與不續約意向 | 缺 | 只有不滿或取消的明示才建留存機會 | 流程 `test_f_only_a_renewal_*` |
+| F4 分清障礙與不續約意向 | 缺 | 未付款且符合條件時，明示不滿或取消才可建留存機會。已付款則交客服處理原問題，不能再銷售 | 流程 `test_f_only_a_renewal_*` |
 | F5 可履行固定方案 | 已符合 | — | v4 QA `test_verified_conversion_*` |
 | F6 判斷業務介入歸因 | 已符合 | — | `test_crm_uat.py`、ownership_pool `test_f_e05_*` |
 
@@ -299,3 +299,23 @@ python3 -m pytest -q --tb=short --rootdir=. "$probe"
 | S11.1–3 | `56ab4e08`，`node --test apps/admin/tests/source-opportunity.test.mjs` | 退出 0，12 passed、0 skipped，建置 App + jsdom + FastAPI，含負向權限、載入失敗、412 比較、回應遺失後離頁再查及單筆寫入。 |
 | 1440×900 | hosted Chrome 執行 `npm run build --prefix apps/admin` 後以 `UX5_SHA=$(git rev-parse HEAD) OPPORTUNITY_SCREENSHOTS=$(mktemp -d) node --test apps/admin/tests/opportunity-layout.test.mjs` 驗證 zh-TW 與 PNG 尺寸、權限、未知及查詢原筆。 | 本 VM 未跑。CI 的 ux5-uat 收集 TAP，依候選 SHA 檢查各圖摘要與測試結果。 |
 | operational_acceptance_sha、ux_v5_acceptance_report | 交審版完整 SHA、遠端與 hosted 結果見 PR #619。 | 尚未取得。合併後需以 merge SHA 另跑並從原生入口登錄，不沿用分支或舊版結果。 |
+
+### PR #619 退修 H1、H2（Claude，2026-12-27）
+
+本輪起點 `16cb759a826ee6d84ee79ea399a8de894d80b1ca`，與本次 fetch 的 dev `9c7fd41f6c243b59aca86644fd5c0671ff007de7` 共同基線 `2aa55ba752d3b5556ba1d18e12085ed6202bbf41`。保留既有候選歷史。以下對應 UC-11-F 步驟 1–4、F-E01、UC-11-D 與 S11.1、S11.2。
+
+| Finding | 入口與判定 | 重現及修正範圍 |
+| --- | --- | --- |
+| H1 人工續期已收款，M02 未接續 | M14 以現行服務編號開下一期帳單。CRM `source_policy.RenewalFacts`、`ux_sources._renewal_fact_checks`、`service._outreach_exclusion` 和 `_skip_renewal_reminder` 共用已付款判定。 | 舊版派案且已開案解除限制。改為 `paid_pending_activation`，由契約營運查原同步案件，保留原付款編號。零新商機、零續約提醒，既有案件拒絕聯絡及報價。拒絕及申訴限制仍列於逐項證據，保留原案。 |
+| H1 自動與跨期 | `SourceDecision.activation_due` 讓已預付事件在期初重評。M02 的續期收據與新期有效權益分開讀。 | 期初前正常自動續訂不派案，期初後尚未開通交契約營運。原事件可重評為 `already_renewed`，原案進入新期也顯示已續，保留正式成交申請的介入檢核。 |
+| H1 已付款後明示不滿或取消 | 依 F4 先解原問題與 D 同期不重賣，沿用 `renewal_closed_service_issue`，交客服處理已付款服務。 | 修正 QA `test_f_n01` 舊派案預期。未付款、無付款障礙且明示留存需求的合法正向仍測。CRM 不代客終止、退款、延權或成立歸因。 |
+| H2 同一帳單兩筆付款 | `synthetic_sources.renewal` 保留租戶、客戶、契約、服務與次期期初篩選。未決優先，再查指定續期收據或成功付款，最後才是失敗。 | 舊版先成功後失敗誤指失敗原筆，反序則仍派案。兩序都驗未決原筆及最終成功編號。`ScreeningDrawer.FactList` 與 `sourceLabels` 在清單及案件顯示完整原付款編號與處理指示。 |
+
+本卡僅分流。UC-04 原權益同步案件及外部回執屬 UX5-SUBSCRIPTION（W03），CRM 尚無提供原同步案件編號的介面，無法直連該案。沒有對外發送、扣款、重扣或操作 LegendFlow。測試使用合成會員、M02 自動旗標、時鐘、來源事件及付款回報，正式命令與 HTTP 分流未替換。沿用既有理由字串、角色與付款欄位，無 API、事件、RBAC 或 migration 修改。
+
+重跑先設 `export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:`。各版在其獨立檢出目錄執行。
+
+| 驗證版與項目 | 命令與實際結果 |
+| --- | --- |
+| `2257ceb45a970bfa75693363b99a6ccbabde8698`，僅加測試、產品仍為 16cb759a | `python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py -k 'h1 or h2 or f_n01'` 退出 1，8 failed、1 passed、26 deselected。人工派案、期初未複查、取消或不滿仍派案、原案恢復聯絡、兩種嘗試順序均重現。初版提醒測試在窗口內先建帳單，未命中首次掃描。 |
+| `e691d412` 的提醒測試配 16cb759a 產品 | 以 `old=$(mktemp -d)`、`git archive 16cb759a apps/api/src/modules \| tar -x -C "$old"` 匯出舊模組。`PYTHONPATH=.:$old/apps/api/src:apps/api/src python3 -m pytest -q --tb=short qa/test_ux_v5_opportunity.py -k h1_no_offer` 退出 1，1 failed、34 deselected。先付款再進入窗口，首次掃描誤建提醒。 |
