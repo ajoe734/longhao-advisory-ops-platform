@@ -75,7 +75,8 @@ test("EXECUTION_ORDER preserves all 89 IDs and critical mutation ordering invari
   assert.ok(pos("midnight") < pos("UC-16.normal"));
   assert.ok(pos("UC-16.exception") < pos("UC-16.return"));
   assert.ok(pos("UC-16.recovered") < pos("X8"));
-  assert.ok(pos("UC-18.return") < pos("UC-18.normal"));
+  assert.ok(pos("UC-18.return") < pos("UC-18.exception"));
+  assert.ok(pos("UC-18.exception") < pos("UC-18.normal"));
   assert.ok(pos("UC-20.normal") < pos("UC-20.exception"));
   assert.ok(pos("UC-20.exception") < pos("UC-20.return"));
   assert.ok(pos("UC-20.return") < pos("UC-20.recovered"));

@@ -765,6 +765,20 @@ class RemainingReceiptTests(unittest.TestCase):
                     entry["actual"] = "退款 1100 TWD · 可退餘額 100 TWD"
                 ro._validate_item(bad, {iid}, images, None, {})
 
+    def test_uc18_rejects_a_heading_without_replay_and_unrelated_policy_tabs(self) -> None:
+        for iid in ("UC-18.exception", "UC-18.recovered"):
+            images = {}
+            original = _make_item(iid, images, None)
+            self.assertEqual(ro._validate_item(original, {iid}, images, None, {}), (iid, "passed"))
+            item = deepcopy(original)
+            if iid == "UC-18.recovered":
+                item["http_responses"] = item["http_responses"][:1]
+                item["assertions"] = [a for a in item["assertions"] if a["check"] == "uc18_recovered_history"]
+            else:
+                item["http_responses"][0]["path"] = "/api/v1/compliance/policies"
+            with self.subTest(iid=iid), self.assertRaises(ValueError):
+                ro._validate_item(item, {iid}, images, None, {})
+
     def test_pre_and_post_reads_cannot_be_reversed_or_forged(self) -> None:
         for iid in ro.SCOPES["remaining-all"]:
             images = {}
