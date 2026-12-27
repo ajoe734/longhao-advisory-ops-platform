@@ -248,6 +248,8 @@ async function audit(page, trace, check, actors, inputs) {
     await version(6);
     await workspace.getByText(read.step.pack_sha256, { exact: true }).waitFor();
     assert.equal(await button(workspace, sampleButton).count() + await button(workspace, sealButton).count(), 0);
+    await show(page, check, workspace, "S20.1：樣本已鎖");
+    check.active = "UC-20-B-N01";
     check.stage = "original";
     for (const sample of read.body.samples) {
       const panel = workspace.locator(`details[id="audit-sample-${sample.id}"]`);
@@ -265,7 +267,6 @@ async function audit(page, trace, check, actors, inputs) {
         panel.locator("dd").filter({hasText: body.aggregate_id}));
       await panel.locator("summary").click();
     }
-    await show(page, check, workspace, "S20.1：樣本已鎖");
     return closeCase(page, check, ctx, read.body);
   }
   check.stage = "insufficient";
@@ -370,6 +371,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   visible.step.ids = visible.body.items.map(r => r.id);
   await show(page, check, workspace, "m14.synthetic_limited", form(page, "選樣並保存取證工時").locator("select"));
   await tab("S20.2");
+  check.active = "UC-20-B-E01";
   const paper = { title: "查核原件", procedure: "比對原始簽署", conclusion: "缺原件，無法確認",
     missing_kind: "signature", requested_owner_id: actors[owner].actor_id };
   // Lose only the response after the real commit. Read back, then replay the
@@ -420,6 +422,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
     { evidence_status: "original_not_found", explanation: "原件未保存" });
   assert.equal(reply.body.workpaper_responses.responses[0].actor_id, actors[owner].actor_id);
   await button(workspace, "回覆底稿").waitFor({ state: "detached" });
+  check.active = "UC-20-C-E01";
   await enter(lead);
   await tab("S20.3");
   const title = "合成簽署缺件" + check.width;
@@ -464,6 +467,7 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   await panel.locator("summary").click();
   await show(page, check, panel, "補交新控制期間與附件");
   await show(page, check, workspace, "S20.3：逾期／退回");
+  check.active = "UC-20-C-E02";
   await enter(owner);
   await workspace.locator("summary").filter({hasText:title}).click();
   await button(workspace, "查詢展延紀錄").click();
@@ -519,7 +523,7 @@ export function recordWrites(page, writes) {
   const pending = new Map();
   page.on("request", req => {
     if (req.method() === "GET") return;
-    const row = {url: req.url(), body: req.postData(), match: req.headers()["if-match"],
+    const row = {method:req.method(), url: req.url(), body: req.postData(), match: req.headers()["if-match"],
       key: req.headers()["idempotency-key"]};
     pending.set(req, row);
     writes.push(row);
@@ -548,6 +552,7 @@ async function main() {
       const page = await browser.newPage({viewport:{width,height:900},locale:"zh-TW",timezoneId:"Asia/Taipei",serviceWorkers:"block"});
       page.setDefaultTimeout(timeout);
       const check = {width,steps:[],writes:[],shots:[],id};
+      check.active = ({change:"UC-20-A-E02", field:"UC-20-B-E02", normal:"UC-20-A-N01"})[id] ?? id;
       trace.checks.push(check);
       recordWrites(page, check.writes);
       await page.route("**/*",route=>{
@@ -597,6 +602,7 @@ async function closeCase(page, check, {enter, exchange, base, workspace, version
   const details = workspace.locator("#audit-paper-" + paper.body.workpapers[0].id);
   await details.locator("summary").click();
   await show(page, check, details, "三筆原件已比對，需強化覆核");
+  check.active = "UC-20-C-N01";
   await tab("S20.3");
   const title = "合成覆核缺失" + check.width;
   const fields = {title, description:"缺交叉覆核", severity:"high", due:scope.period_end, owner:actors[owner].actor_id};
@@ -645,6 +651,7 @@ async function closeCase(page, check, {enter, exchange, base, workspace, version
     await version(12+i);
     await show(page, check, workspace, "已"+label+" · SYN-");
   }
+  check.active = "S20.3";
   await panel.locator("summary").click();
   const again = await send("建立再發關聯缺失", path + "/recurrence", 201, 13, {...fields,title:"合成再發"});
   assert.deepEqual(again.body.findings[0], closed.body.findings[0]);

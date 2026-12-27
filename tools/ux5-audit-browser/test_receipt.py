@@ -77,6 +77,8 @@ class Receipt(unittest.TestCase):
                           dict(action="retained", actor=lead, status=200, version=7, gap_id="first")])
             writes.append(dict(key="lock", url=base+"/evidence-pack", status=200, match='"6"',
                                body=json.dumps(dict(note="合成缺口已補足"))))
+            for write in writes:
+                write["method"] = "POST"
             self.checks.append(dict(width=width, plan_id=plan_id, height=900, id=audit.PILOT, brand="Google Chrome",
                                     version="123.0", locale="zh-TW", timezone="Asia/Taipei", shots=shots,
                                     steps=steps, writes=writes, result="passed"))
@@ -107,6 +109,7 @@ class Receipt(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify()
                 row[key] = old
+
     def test_matrix(self):
         checks = []
         targets = audit.manifest()
@@ -124,6 +127,13 @@ class Receipt(unittest.TestCase):
         for invalid in [rows[:-1], rows+[rows[0]], rows[:-1]+[rows[0]], [dict(rows[0], result="not_run")]+rows[1:]]:
             with self.assertRaises(ValueError):
                 audit.coverage(dict(trace, rows=invalid))
+        checks[-1].update(result="failed", active="UC-20-B-N01", stage="original")
+        outcome = {row["id"]:row for row in audit.results(checks)}
+        self.assertEqual(outcome["UC-20-A-N01"]["result"], "passed")
+        self.assertEqual(outcome["UC-20-B-N01"]["result"], "failed")
+        self.assertEqual(outcome["UC-20-C-N01"]["result"], "not_run")
+        self.assertIn("original", outcome["UC-20-C-N01"]["reason"])
+        checks[-1]["result"] = "passed"
         checks[-1]["shots"].pop()
         with self.assertRaises(ValueError):
             audit.coverage(dict(trace, rows=audit.results(checks)))

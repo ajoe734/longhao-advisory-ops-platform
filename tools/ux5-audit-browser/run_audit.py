@@ -272,6 +272,9 @@ ROWS = [f"UC-20-{letter}-{case}" for letter in "ABC" for case in ("N01", "E01", 
 SOURCES = [[3], [0], [1], [3], [2], [2], [3], [2], [2], [0], [2, 3], [2, 3]]
 
 
+FLOW = {"field": [ROWS[5], ROWS[4], ROWS[7], ROWS[8]], "normal": [ROWS[0], ROWS[3], ROWS[6], ROWS[11]]}
+
+
 def results(checks):
     targets = manifest()
     require(list(targets) == ROWS and all(all(row) for row in targets.values()), "invalid manifest")
@@ -281,6 +284,10 @@ def results(checks):
         for width in WIDTHS:
             subset = [c for c in checks if c["width"] == width and c["id"] in [PHASES[i] for i in phases]]
             skipped = [c for c in subset if c["result"] == "not_run"]
+            for check in subset:
+                order = FLOW.get(check["id"], [])
+                if check["result"] == "failed" and name in order and order.index(name) > order.index(check["active"]):
+                    skipped.append(dict(reason=f"缺少 {check['active']} 成功後的計畫資料，停在 {check['stage']}"))
             if skipped:
                 require(all(c["reason"].strip() for c in skipped), "missing not_run reason")
                 if row["result"] != "failed":
@@ -294,7 +301,7 @@ def results(checks):
                     row.update(result="failed", reason=f"{width} 缺少或重複畫面斷言 {text}")
                 files.extend(matches)
             for check in subset:
-                if check["result"] != "passed":
+                if check["result"] == "failed" and check["active"] == name:
                     row.update(result="failed", reason=f"{width} {check['id']} {check.get('stage')} 執行失敗")
             row["evidence"].append(dict(width=width, files=files))
         rows.append(row)
@@ -305,6 +312,7 @@ def coverage(trace):
     checks = trace["checks"]
     require([(c["id"], c["width"]) for c in checks] ==
             [(phase, w) for w in WIDTHS for phase in PHASES], "coverage")
+    require(all(c["result"] == "passed" for c in checks), "incomplete browser flow")
     require(trace["rows"] == results(checks) and all(r["result"] == "passed" for r in trace["rows"]),
             "incomplete or mixed rows")
 
@@ -327,6 +335,7 @@ def verify_check(folder, trace, world, brand, check):
     if check["id"] == PILOT:
         require(len(check["shots"]) == 6, "missing gap screenshot")
     width = check["width"]
+    require(all(req["method"] == "POST" for req in check["writes"]), "write method")
     require(check["result"] == "passed" and check["brand"] == brand and check["height"] == 900
             and check["version"] and check["locale"] == "zh-TW" and check["timezone"] == "Asia/Taipei",
             "browser or result")

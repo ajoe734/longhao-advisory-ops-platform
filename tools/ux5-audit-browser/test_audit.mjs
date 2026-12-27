@@ -25,6 +25,6 @@ test("matching by request keeps failed writes separate from successful retries",
   page.emit("request", retry);
   page.emit("response", {request: () => retry, status: () => 201});
   page.emit("requestfailed", req);
-  const common = {url: "/plans", body: '{"a":1}', match: '"2"', key: "same"};
+  const common = {method:"POST", url: "/plans", body: '{"a":1}', match: '"2"', key: "same"};
   assert.deepEqual(writes, [{...common, failure: "aborted"}, {...common, status: 201}]);
 });
