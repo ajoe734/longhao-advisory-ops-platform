@@ -1,15 +1,13 @@
 // UC-11 screens S11.1 to S11.3: the built App in jsdom against the composed API over stdio.
 // jsdom has no layout. The 1440x900 rendering is checked in the Windows acceptance environment.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { backend } from "./opportunity-host.mjs";
 import { createRequire } from "node:module";
-import { createInterface } from "node:readline";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const admin = new URL("../", import.meta.url);
-const repository = fileURLToPath(new URL("../../", admin));
 const require = createRequire(new URL("package.json", admin));
 const { JSDOM } = require("jsdom");
 const { build } = require("vite");
@@ -27,50 +25,6 @@ async function until(check, what = String(check)) {
     await delay(20);
   }
   assert.fail(what);
-}
-
-/** The composed API in one child process. Requests are answered in order. */
-async function backend(t) {
-  const child = spawn(process.env.PYTHON ?? "python3", ["apps/admin/tests/opportunity_bridge.py"], {
-    cwd: repository, stdio: ["pipe", "pipe", "inherit"],
-    env: { ...process.env, PYTHONPATH: ".:apps/api/src", LONGHAO_DECISION_SQLITE_PATH: ":memory:" },
-  });
-  t.after(async () => {
-    const closed = new Promise(resolve => child.on("close", resolve));
-    // Drain queued requests before closing the stdio bridge.
-    await turn;
-    child.stdin.end();
-    await closed;
-  });
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  let turn = Promise.resolve();
-  const ask = message => {
-    const answer = turn.then(async () => {
-      child.stdin.write(JSON.stringify(message) + "\n");
-      const { value, done } = await lines.next();
-      assert.ok(!done, "the API process stopped");
-      return JSON.parse(value);
-    });
-    turn = answer.catch(() => {});
-    return answer;
-  };
-  const { items: identities } = (await ask({ method: "GET", path: "/internal/platform/dev-identities", headers: {} })).body;
-  return {
-    http: ask,
-    control: async (name, ...args) => (await ask({ control: name, args })).value,
-    async api(actor, path, body, version) {
-      const headers = { Authorization: identities.find(row => row.key === actor).authorization, "Content-Type": "application/json" };
-      if (body) Object.assign(headers, { "Idempotency-Key": crypto.randomUUID(), "If-Match": `"${version}"` });
-      return ask({ method: body ? "POST" : "GET", path: `/api/v1${path}`, headers, body: body && JSON.stringify(body) });
-    },
-    async generate(source) {
-      const page = (await this.api("sales-supervisor", `/crm/sources/${source}`)).body;
-      const rule = page.rules.find(row => row.number === page.active_rule);
-      const done = await this.api("sales-supervisor", `/crm/sources/${source}/generations`, { number: rule.number }, rule.revision);
-      assert.equal(done.status, 201, JSON.stringify(done.body));
-      return done.body.decisions;
-    },
-  };
 }
 
 /** The whole App as one signed-in person sees it. */
