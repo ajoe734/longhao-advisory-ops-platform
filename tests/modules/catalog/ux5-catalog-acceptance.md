@@ -1023,3 +1023,16 @@ git diff --check origin/dev...HEAD
 - 以臨時索引在 UX5-MATCH #613 的 `911cf34c6e1f3d1f7d4077be92cc2d34510a4916` 執行 `git apply --cached --check` 核對匹配補件成功。UX5-SUBSCRIPTION 的 `f26c8a12fbdc89ecb78e62deb4fa9794ec079f37` 已匯入 ContractService，訂閱補件直接套用失敗。以 `522bcad6` 為共同原檔，兩份 service.py 分別用 `git merge-file -p` 比對同模組分支、原檔、上述新補件，兩份輸出經 Python `ast.parse` 皆成功。這只驗證兩個檔案的文字相容性，未合併其他分支或執行三方組合測試。
 - 以 `522bcad6`、`current-services.patch` 核對同一樹 `5f9dfe34` 後匯出，執行 `catalog_pytest "$sales" --tb=short -vv`，13 過、0 跳過、1 則 Starlette TestClient 棄用提示，退出 0。重送使用已存收據版本，原始清單不存在時會員 GET 仍為待確認。這是隔離補件的結果，本分支仍有上表七項失敗。
 - 待 Supervisor 依 §0.7 協調 `apps/api/src/modules/matching/service.py` 與 `apps/api/src/modules/subscriptions/service.py`。尚未 handoff。`operational_acceptance_sha` 待新候選獨審、CI 與合併。`ux_v5_acceptance_report` 待同一合併版 Windows 1440×900 繁中 S02.1、S02.2 權限不足、結果未知與恢復原圖及 TAP。本輪未執行 PG、實際瀏覽器或外部供應商驗收。
+
+#### 非 M05 收據對照與本輪回歸
+
+上面的 `current-services.patch` 僅供重現。新增的交接重送案例與先前的非 M05 回歸必須同時通過。
+
+| 版本與核對點 | 重現命令與實際結果 |
+| --- | --- |
+| 分支 `522bcad6`，目錄、匹配、訂閱 QA4/5 | `catalog_pytest qa/test_ux_v{4,5}_{catalog,matching,subscriptions}.py --tb=short`，69 過、0 跳過、1 則 Starlette 棄用提示，退出 0。這六檔不含停售專檔。其 7 敗仍待處理 |
+| 分支 `00869c9b678e1b1e68108820f78f340a452be9be`，只補前節驗收紀錄 | `python3 scripts/validate_docs.py` 與匯出提交快照後的 `python3 -IB scripts/check_public_repository.py` 皆退出 0，檢查 2556 個版本檔案。未納入既有的 node_modules 連結 |
+| 隔離樹 `5f9dfe34`，非 M05 模型換版前已拒絕選配 | `catalog_pytest qa/test_ux_v4_matching.py -k decline_survives -vv`，1 敗、7 未選，退出 1。第 443 行舊選配查回缺 `Idempotency-Replayed`。若對所有來源套用最新匹配清單比對，會誤拒其他來源的合法收據 |
+| 隔離樹 `c51fd4e98fd0cbe1b86e9752f1c0854130caa6cf`，由 `522bcad6` 與 `final-services.patch` 組成 | `catalog_pytest "$sales" qa/test_ux_v4_matching.py -k 'selection_replay or decline_survives or prevents_new_subscription' -vv`，5 過、16 未選，退出 0。重送按原收據版本查 M05，保留非 M05 收據規則。協作端的 `catalog/current-catalog.txt` 及 `catalog/current-matching.txt` 分別記載此樹 13 過及 7 過，不重複計入本輪分支成績 |
+
+`python3 -IB "$PACKET/verify.py" final-services final-split for-matching for-subscriptions` 核對四種組合皆退出 0。後續協調使用 `final-services.patch`，或分拆為 `final-matching.patch` 和 `subscriptions.patch`。兩個平行版本另有 `for-matching-911cf34c.patch`、`for-subscriptions-f26c8a12.patch`。補件以外的分支未因此取得實作、獨審或驗收結果。
