@@ -218,3 +218,51 @@ sys.exit(pytest.main(["-q", "--tb=line", "-p", "no:cacheprovider", *args]))
 | python scripts/validate_docs.py && python scripts/validate_contracts.py | 0 | 文件與契約通過，321 操作、634 schema、76 事件、584 正例、597 反例 |
 
 以前述探針兩個檔案合併選取，使用 `-k 'returned_customer or two_claims_are_ruled or failed_upgrade or revoked_consent'`。前版原始測資退出 1，4 失敗（422）、25 未選。8f9e8dbb 原始測資見整套結果。8f9e8dbb 僅於記憶體套用上述兩處時間修正後退出 0，4 通過、25 未選。仍須 Supervisor 擴充範圍至 apps/api/src/longhao_platform/synthetic_seed.py 後落地複驗。未變更共用檔、原斷言或母卡驗收。
+
+## 共用時間修正落地與逐項複驗
+
+本節取代前述「待擴充 synthetic_seed.py」的狀態。基準 `b922c77ee17be4fad2eca39dbaf1cd60c9a6e480`，前版 `6484326502a959b34fbf6f3512c833f082dd821a`，程式版 `84256006defef47d486f6bd253ba57989df9a16a`。修改前執行 `git diff origin/dev...origin/codex2/ux5-ledger -- apps/api/src/longhao_platform/synthetic_seed.py`，LEDGER `c1fe12e65abaefa108af65c4320450ae910574b8` 僅涉及匯入、財務、支出及 run，未重疊。只在 _follow_up 建立商機後取 UTC 面談時間，onboard_customer 有 salesperson 時待面談完成再更新 s.now。無業務的路徑、產品判定及測試斷言均未改。沒有新增契約或 migration，未發布欄位仍見原契約提案。
+
+沿用上方 run_crm_regression。以下同一命令前版退出 1（13 過、4 失敗、34 未選），程式版退出 0（17 過、34 未選）。公司名單與 QA 四案均轉綠。A:218–257 的 before_assignment、after_payment、at_payment、payment_before_open 仍全部拒絕，除稽核外快照不變。
+
+```sh
+run_crm_regression tests/modules/ownership_pool/test_ux5_attribution_subflow_behavior.py qa/test_ux_v4_crm.py tests/modules/crm/test_ux5_attribution_crm_flows.py -k 'returned_customer or two_claims_are_ruled or failed_upgrade or revoked_consent or g10 or g11' --tb=line
+```
+
+依本文「修正與驗證對照」的基準與測試名稱逐項回查。下列各項均在 CRM 全套執行，G03 與 #619 已修的 G07 亦保留原回歸。
+
+| 編號 | 程式版驗證結果 |
+| --- | --- |
+| G01、G04 | 預覽六筆無寫入，容量 1+2 後三筆待派，再派完不重複 |
+| G02、G05 | 轉交只移交承辦與待辦，原指派、歸因與批次不變。更正後原分母 1、有效分母 0 |
+| G06 | 舊結束事件晚到、重送皆保留新維護人 |
+| G08、G09 | 送審待同意，不計促成。三次未接通仍只計數，審核角色、上限和冷卻期未核定 |
+| G10、G11 | 本人事前活動及相符交易可核准，同事證據、時間不合、缺件或異客交易均拒絕 |
+| G14 | 撤約退款保留原促成人、成功 1，調整後淨 0 |
+| G17、G18 | 假設與試算差異可查，多條件同變不直接歸因 |
+| G19、G20 | 退回版本不佔排程，送審或已核准仍限制。停派阻擋新案，舊批不動 |
+| G24、G26 | 已投影高優先客訴阻擋銷售，認領敗方不能另開，商機可回查認領 |
+
+下表各路徑分開執行 `run_crm_regression <路徑> --tb=line`，預期失敗另計。
+
+| 路徑 | 退出碼 | 結果 |
+| --- | --- | --- |
+| tests/modules/ownership_pool | 0 | 274 過 |
+| qa/test_ux_v4_crm.py | 0 | 7 過 |
+| qa/test_ux_v4_uat.py | 0 | 1 過 |
+| qa/test_ux_v4_finance.py | 0 | 6 過 |
+| qa/test_synthetic_world.py | 0 | 16 過 |
+| tests/diagnostics/test_ux5_bonus_refund_chain.py | 0 | 2 過 |
+| tests/diagnostics/test_ux5_opportunity_subflow_exceptions.py | 0 | 20 過 |
+| tests/modules/bonus/test_ux5_bonus_subflow_behavior.py | 1 | 8 過、1 失敗、11 xfailed |
+| tests/modules/crm | 0 | 229 過 |
+| tests/modules/analytics | 1 | 379 過、1 失敗、13 xfailed |
+
+另執行 `python scripts/validate_docs.py`、`python scripts/validate_contracts.py`，均退出 0。文件 253 案、182 追蹤列，契約 321 操作、634 schema、76 事件、584 正例、597 反例。
+
+### 範圍外失敗與接回條件
+
+- **獎金 G7 屬分支回歸**。以 git archive 解出上述 origin/dev，在獨立目錄跑同一獎金檔全套，退出 0（8 過、12 xfailed）。加 `-k gap_g7 -rx` 單案退出 0，原本進入 M12 未重算的 SpecGap。前版 64843265 單跑 `-k gap_g7 --tb=line` 已退出 1，本版 `-k gap_g7 --tb=short` 同樣退出 1，均 1 失敗、19 未選。本版在 tests/modules/bonus/test_ux5_bonus_subflow_behavior.py:1343 裁定即回 422 evidence_insufficient，未進入 M12 斷言。
+- 該檔 196–200 行先不帶業務跑至 accepted，再直接呼叫 _follow_up，略過 synthetic_seed.py:175 的時鐘更新。付款在第 171 行沿用舊 demo.now。唯讀追蹤 service.py:685 的裁定區域變數，UTC 2026-12-27 成交界線 16:20:19.923246，開案 16:20:26.748213，面談 16:20:26.950020，登錄 16:20:26.963642。依 service.py:680–682 正確拒絕。請 Supervisor 協調獎金測試負責人於第 196–198 行沿用 onboard_customer 的 salesperson="sales" 與 stop_after="accepted"，移除第 199 行額外面談，保留付款、爭議及重算斷言後複驗。此為待驗建議，未修改該檔。
+- **分析為基準既有失敗**。在同一基準目錄執行 `run_crm_regression tests/modules/analytics/test_ux5_remaining_product_gaps.py -k g6_g9_historical_crm_contact_outcomes_multiple_commands_and_reordering`，退出 1（1 失敗、44 未選）。與本版相同，第 1396 行缺 contacted_at 與通路，回 422，歸 UX5-KPI-DEV-27。
+- 本輪未改上述兩檔。獎金 G7 未解除，暫不建立候選或交審。解除後重跑並普通推送，交 Claude 首輪列全問題與同類反例。DEV-27 合併後依原指示普通合併 origin/dev 並重新驗證、獨審與 CI。正式畫面、公開接線與兩項驗收仍歸 UX5-ATTRIBUTION。
