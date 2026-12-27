@@ -1,0 +1,84 @@
+# UX5-REFUND-DEV-5 隔離重建與 UC-16 差異
+
+[母卡工作包](../../../project/ux-v5-workpackets/UX5-REFUND.md) · [DEV-4 原逐案紀錄](ux5-refund-subflow-behavior.md) · [付款資格與接回契約](../../../database/proposals/ux-v5/refund/payment-eligibility.md)
+
+本分支只交付隔離提案及驗證工具。下表中的產品路徑位於重建的副本。不得直接把整份補丁套到已前進的共享工作樹。母卡保留原相依與兩項驗收欄位。
+
+## 來源與再現
+
+- 基準 `423b9079a68d6175e3a73fc34d47acb5d93732ae`，tree `1461d856180e6071b4fe34615fdc1ccf76a953fe`。DEV 的 [送核遺失反例](ux5-refund-intent-reproduction.md)、DEV-2 [原意圖](ux5-refund-original-intent.md) 與 `6a4818de`、DEV-3 [同步雙送及切案](../../diagnostics/ux5-refund-approval-inflight.md) #406、DEV-4 #527 的 G1–G22 均作為回歸來源。
+- `ux5-support-20261227/UX5-REFUND.bundle` 經 git bundle verify，先決 `45780a121279f1521a0f1c13a322b7e811650ea7`，HEAD `04e79cfecbe00adf547b2728809f2224af2abb97`。對固定版的 service.py 差異為 +65/−30，QA +94。沿用拒付及未知保護，另補通路明確未送出證明。
+- 06 的雙收款／儲存欄位、07 的 #636 介面與期限、08 的複核範圍、10–11 的合併差異與 13 的循環和宿主接線各自對照。13 的 `refund/changes.patch` SHA-256 `f51e871d9f0256dcca81e09da81acfd21eb146d0f33f5c9f2d0002697a8c1695` 與清單相符。整合底版 `0ea4d7a75c4c72fbb31a5a21448dc63d4ec1700e`、末版 `1f6aa1c8baa09d8af148394c6ce3b55c58557231` 依該包 README，底版物件未在本機主庫解析，未宣稱重新驗出其 tree。沒有匯入整包或覆寫 #589。
+- 本輪錨點 `c78eb8ee0192df55dc6f56ba8871d6ccbc6ea707` 的隔離 tree `eed99bc44750c4d9a0d45a1c96a7d1d24ae43150`，41 個檔案，補丁 SHA-256 `953fe2d3d8330543c6b4916e247e2793660551e0fbff2aab771281437f37e181`。外層分支的交審 SHA 以 PR 和同版 handoff 為準。工具會從完整 git 物件庫複製至不存在的目錄，比對完整 binary diff、index 及工作檔，輸出實際 tree 和摘要。
+- 合成身分、記憶體付款與假 PSP。HTTP 走組裝後的 TestClient，前端走實際 TSX。未建立對外監聽、未接觸真實客戶或金流。PG 使用專案既有一次性離線夾具。
+
+在有固定版物件、虛擬環境、Node 22 與已安裝 admin 相依的 Linux checkout 執行。測試基準預期退出 1，須核對失敗原因。完整 PG 比對另需本庫 LEDGER 物件 `bb38a1a7ae7a2daffb0cc474a15d70a9fc4ba204`。
+
+```bash
+t=tests/modules/refund
+out=$(mktemp -d)
+python3 "$t/refund_candidate.py" --baseline --test >"$out/before.log" 2>&1
+python3 "$t/refund_candidate.py" --output "$out/after" --test >"$out/after.log" 2>&1
+python3 "$t/refund_candidate.py" --postgres >"$out/postgres.log" 2>&1
+python3 -m pytest -q "$t/test_ux5_refund_candidate.py"
+node --test "$t/ux5-refund-candidate.test.mjs"
+ln -s "$PWD/apps/admin/node_modules" "$out/after/apps/admin/node_modules"
+cd "$out/after"
+export PYTHONPATH=.:apps/api/src
+node --test tests/diagnostics/ux5-refund-approval-inflight.test.mjs tests/modules/refund/ux5-refund-original-intent.test.mjs
+apps/admin/node_modules/.bin/tsc -p apps/admin/tsconfig.app.json --tsBuildInfoFile "$out/admin.tsbuildinfo"
+git diff --cached --check
+git write-tree
+```
+
+## 正式入口前後
+
+基準 `--runxfail tests/modules/refund/test_ux5_refund_subflow_behavior.py` 執行 36，15 pass、21 fail、0 skip、0 xfail。21 筆均為 SpecGap，G5 有兩個參數。舊 G1 和 G6 在此版已通過。下表按舊測試編號保存實際輸出重點，不把收集錯誤列為產品反例。
+
+|流程與畫面|基準觀察|修補、檢查或接回位置|
+|---|---|---|
+|A-N01、A-E01 / S16.1 G1|未來日終止已保留服務|M02 登記、生效與停止分列。退款失敗或未知不回滾終止，另一契約不變。|
+|A-N01 / S16.1 G2|pending，財務退款及對帳佇列均 0|保留嚴格 xfail。M02 的 refund_review job 尚未形成未結負債，由 UX5-SUBSCRIPTION 與 LEDGER 接回。|
+|A-N01、A-E03 / S16.1 G3|200 approved，政策 TBD|未知版本可試算，覆核 409。出款前移除配置同樣阻擋。|
+|A-N01 / S16.1 G4|無期間、日數或公式|按發票行列已履約與未履約天數、未履約沖還＋認列沖回＋稅額，保留原額檢查。|
+|A-N01 / S16.2 G5|無證據或未顯示受款路徑仍 200|要求覆核證據，預設原路，拒絕指定第三人及未配置的替代受款，明確失敗修正另驗本人證據。|
+|A-E02 / S16.1 G6|既有原申請時間斷言通過|M02 保留 requested_at，財務依租戶、客戶與契約取得最小時間欄位。|
+|A-E02 / S16.2 G7|rejected，製單人看不到原因|詳情及 impact 顯示 returned_reason。|
+|A-E02 / S16.1 G8|操作空陣列，新案沒有舊 ID|詳情修正帶前案 ID 與版本，後端核對同付款、製單人及唯一後繼。|
+|B-N01 / S16.3 G9|較晚扣款退回，服務變 eligible|退較早及較晚款均核對另一筆有效收款及原服務。|
+|B-N01 / S16.3 G10|認列 1 筆、例外 1 筆、餘額 0|retained_invoice_payment 保留有效收款的未稅收入。|
+|B-N01 / S16.3 G11|已入帳後試算 409|只對完整雙收且原行稅額一致的重複款分開檢查，不能沖正常已認列收入。|
+|B-N01 / S16.3 G12|發票 paid，無差異項|第二筆收款新增 duplicate，從原付款追收款證據，銀行明細未到時保持空值。|
+|B-E01 / S16.3 G13|唯一付款也可 201|同申辦、發票、客戶、幣別、金額、不同交易且保留款無占用才接受。另一契約走原對帳配對。|
+|B-E02 / S16.3 G14|只回超額錯誤|409 顯示占用原案 ID，原鍵查詢保留原回條。|
+|C-N01 / S16.2 G15|部分未知又建 201|同額申請和已核准同額兄弟案出款都阻擋。|
+|C-N01 / S16.2 G16|三種角色無動作，重算 409|明確失敗可由原製單人修正，重核前不得出款，原收據及原鍵保留。|
+|C-N01 / S16.3 G17|拒付後仍 202、出款 1 次|核准、執行、通路查詢後及保留鍵後重查，付款拒付不得送。|
+|C-N01 / S16.3 G18|晚回執把 disputed 改成 paid，再試算 200|入帳一次且保留爭議；全退後的拒付隔離，不新增出款。|
+|C-N01 / S16.3 G19|一般 paid、failed 皆隔離，無裁決入口|維持一般通知隔離，另以授權裁決區分 pending、won、lost。|
+|C-E01 / S16.2 G20|查無回覆，503 且提交 2 次|無證明維持未知，僅查原鍵，復原工作台可交接查證。|
+|C-E02 / S16.3 G21|reply_due_at 不支援，422|通知保存期限，測回讀、到期、無政策與角色拒絕。|
+|C-E02 / S16.3 G22|無路由及工作項|同租戶清單、通知證據、回覆證據、結果歷程，依權限與期限顯示動作。|
+
+## 版本與測試
+
+各次回歸範圍有重疊，不加總為通過數。實測用 Python 3.12 及專案 .venv。較長的非 PG 測試使用 `yaml.SafeLoader=yaml.CSafeLoader` 後呼叫 `pytest.main(["--tb=short", "-q", *args])`，最後一輪設 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`。上方 CLI 以一般 pytest 啟動，各模組分程序避免 conftest 名稱衝突。
+
+- `47297d7784e9623e95962ec0c582f0bfae58cfda` 重建後，退款 QA 24 pass、3 deselected，finance_control 70 pass。舊送核、原意圖兩組 Node 共 23 pass，admin tsc exit 0。
+- 同版以下跨模組命令 16 pass、4 fail、179 deselected。三案各自的全額退款仍顯示 paid，原因為測試共用同一 synthetic-original，第二張退款單的回覆依規則被隔離。修正合成提供者，收據附原案 ID。另一案在查詢中收到簽驗失敗通知，實際 failed，舊測試要求 reconciliation_required。現明訂晚到的未知結果不得重開失敗案，仍檢查無第二次提交、舊版 412、重讀回覆與交接。
+- `b9292f7344aa4d7e29e4bd11ebc8b49159ecb875` 與最終補丁僅差上述競態測試。兩組復原測試篩選 refund 共 4 pass、65 deselected。退款增量 6 pass、38 deselected，涵蓋錯案收據、重複收款及對帳來源、失敗後本人替代方式與權限。finance_control 70 pass。付款資格 53 pass。重建樹 `python3 scripts/validate_contracts.py` 通過 14 模組、321 操作、627 schemas、76 事件契約、584 正例及 597 反例。提案新增路由仍需共用契約管理者審查。
+
+重建樹中跨模組及增量命令如下。
+
+```bash
+python3 -m pytest -q tests/modules/recovery/test_ux5_{command_recovery,ops_subflow_behavior,resolution,remaining_gap_fix}.py qa/test_ux_v4_{analytics,recovery}.py tests/modules/ux5_subscription/test_ux5_subflow_behavior.py -k 'refund or a_new_result_of_the_original'
+python3 -m pytest -q tests/modules/recovery/test_ux5_{resolution,ops_subflow_behavior}.py -k refund
+python3 -m pytest -q tests/modules/recovery/test_ux5_remaining_gap_fix.py -k 'signed_failure_wins or unresolved_retry'
+python3 -m pytest -q tests/modules/refund -k 'receipt_of_another or settled_invoice_is_flagged or verified_return or failed_refund_has or refusal_names or second_charge or the_same_amount_waits'
+```
+
+## 驗收邊界
+
+S16.1 操作員選取收據、覆核者不能製單。S16.2 畫面綁定版本與證據且只送一次，未知結果唯讀，另由復原入口查證。S16.3 回覆綁定通知與版本，無權者沒有回覆動作。前端以 Vite 與 JSDOM 執行，合成 HTTP 回應。VM 禁止啟動產品、瀏覽器預覽服務或 Playwright。尚無 Chrome、Edge 實機畫面、鍵盤、視覺版面及對真實後端的瀏覽器紀錄。需於授權環境將同版重建樹接入 S16.1–3 驗收流程，執行原卡瀏覽器矩陣，直接跑未套用補丁的分支不會驗到候選。
+
+同版 CI、Claude 獨立審查、合併與正式宿主接回由既有流程記錄。未知金額政策、外部提供者驗證、拒付損失與會計政策詳見付款資格提案。保留 UX5-REFUND 的 operational_acceptance_sha 和 ux_v5_acceptance_report 給母卡驗收。
