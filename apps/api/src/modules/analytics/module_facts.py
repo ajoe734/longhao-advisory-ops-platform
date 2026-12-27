@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import threading
 from collections import OrderedDict, defaultdict
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any, Callable
 from uuid import UUID
 
@@ -99,6 +101,7 @@ POLICY_GAP = "正式成本來源尚未取得核定分攤政策，成本與淨貢
 PAYMENT_CONFIRMATION_GAP = "收款紀錄缺少截止前有效外部確認事件，收款金額待核對。"
 REFUND_CONFIRMATION_GAP = "退款紀錄缺少截止前有效外部確認事件，退款及相關認列沖回待核對。"
 OBLIGATION_CORRECTION_GAP = "年度回顧義務更正缺少截止前有效 M13 收件證明，分母待核對。"
+CASE_CATEGORY_GAP = "截止前的服務案件分類缺少可核對的 M13 紀錄，客訴率待核對。"
 FCR_REOPEN_HISTORY_GAP = "首次接觸解決率缺少截止前可驗證的重開／結案歷史證據，指標待核對。"
 
 # Sentinel distinguishing "snapshot never read" from "read and resolved to
@@ -173,19 +176,28 @@ def _m13_action_name(action: str) -> str:
     return action[4:] if action.startswith("m13.") else action
 
 
-_STD_FRACTIONAL_UTC_OFFSETS = (
-    timedelta(hours=-9, minutes=-30),
-    timedelta(hours=-3, minutes=-30),
-    timedelta(hours=3, minutes=30),
-    timedelta(hours=4, minutes=30),
-    timedelta(hours=5, minutes=30),
-    timedelta(hours=5, minutes=45),
-    timedelta(hours=6, minutes=30),
-    timedelta(hours=8, minutes=45),
-    timedelta(hours=9, minutes=30),
-    timedelta(hours=10, minutes=30),
-    timedelta(hours=12, minutes=45),
+def _tz_suffixes_for_minutes(mins: int) -> tuple[bytes, ...]:
+    if mins == 0:
+        return (b"Z", b"+00:00", b"-00:00")
+    if mins < 0:
+        am = -mins
+        return (f"-{am // 60:02d}:{am % 60:02d}".encode("ascii"),)
+    return (f"+{mins // 60:02d}:{mins % 60:02d}".encode("ascii"),)
+
+
+_TIER1_MINUTE_OFFSETS = tuple(
+    [0, 480]  # UTC and Asia/Taipei first for fast early hits
+    + [h * 60 for h in range(-12, 15) if h not in (0, 8)]  # whole hours -12..+14
+    + [m for m in range(-12 * 60, 14 * 60 + 1, 15) if m % 60 != 0]  # all 15/30/45-min offsets in [-12:00, +14:00]
 )
+_TIER1_OFFSET_SET = frozenset(_TIER1_MINUTE_OFFSETS)
+_TIER2_MINUTE_OFFSETS = tuple(m for m in range(-1439, 1440) if m not in _TIER1_OFFSET_SET)
+_RFC3339_OFFSETS_ORDERED = tuple(
+    (m, _tz_suffixes_for_minutes(m))
+    for m in (_TIER1_MINUTE_OFFSETS + _TIER2_MINUTE_OFFSETS)
+)
+_RFC3339_DIGIT_ORDER = (6, 0, 3, 1, 2, 4, 5, 7, 8, 9)
+_RFC3339_SEPARATORS = ("T", " ", "t")
 
 
 def _extract_annual_obligation(obj: Any) -> dict[str, Any] | None:
@@ -228,61 +240,117 @@ def _extract_annual_obligation(obj: Any) -> dict[str, Any] | None:
     return fields
 
 
-def _rfc3339_variants_for_instant(cur: datetime) -> tuple[str, ...]:
-    """Return RFC3339 variants matching the exact instant across 0..9 fractional-second digits."""
-    date_time = cur.replace(microsecond=0, tzinfo=None).isoformat(timespec="seconds")
-    tz_suffix = cur.isoformat(timespec="seconds")[len(date_time):]
-    is_utc = cur.utcoffset() == timedelta(0)
-    suffixes = ("Z", "+00:00", "-00:00") if is_utc else (tz_suffix,)
-    us_str = f"{cur.microsecond:06d}"
+def _fractional_second_suffixes_bytes(microsecond: int) -> tuple[bytes, ...]:
+    """Return exact-instant RFC3339 fractional-second byte suffixes across 0..9 digits."""
+    us_str = f"{microsecond:06d}"
     min_digits = len(us_str.rstrip("0"))
-    # Order common precisions first for fast early hits in digest matching.
-    digit_order = (6, 0, 3, 1, 2, 4, 5, 7, 8, 9)
-    fracs: list[str] = []
-    for digits in digit_order:
+    fracs: list[bytes] = []
+    for digits in _RFC3339_DIGIT_ORDER:
         if digits == 0:
             if min_digits == 0:
-                fracs.append("")
+                fracs.append(b"")
         elif digits >= min_digits:
             if digits <= 6:
-                fracs.append("." + us_str[:digits])
+                fracs.append(("." + us_str[:digits]).encode("ascii"))
             else:
-                fracs.append("." + us_str + ("0" * (digits - 6)))
-    return tuple(f"{date_time}{frac}{suf}" for frac in fracs for suf in suffixes)
+                fracs.append(("." + us_str + ("0" * (digits - 6))).encode("ascii"))
+    return tuple(fracs)
+
+
+@lru_cache(maxsize=4096)
+def _obligation_digest_matches_cached(
+    digest: str,
+    contract_id: str,
+    cycle_id: str,
+    event_id: str,
+    obligation_id: str,
+    version: int,
+    dt_utc_parts: tuple[int, int, int, int, int, int, int],
+    own_tz_spec: tuple[str, str] | None,
+) -> bool:
+    if len(digest) != 64 or digest != digest.lower():
+        return False
+    try:
+        target = bytes.fromhex(digest)
+    except ValueError:
+        return False
+
+    # Matches modules.service_cases.domain.canonical_hash (sort_keys=True, separators=(",", ":"), ensure_ascii=False).
+    prefix = (
+        '{"contract_id":' + json.dumps(contract_id, ensure_ascii=False)
+        + ',"cycle_id":' + json.dumps(cycle_id, ensure_ascii=False)
+        + ',"due_at":"'
+    ).encode("utf-8")
+    suffix = (
+        '","event_id":' + json.dumps(event_id, ensure_ascii=False)
+        + ',"obligation_id":' + json.dumps(obligation_id, ensure_ascii=False)
+        + ',"source_version":' + json.dumps(version, ensure_ascii=False)
+        + "}"
+    ).encode("utf-8")
+
+    fracs = _fractional_second_suffixes_bytes(dt_utc_parts[6])
+    base_h = hashlib.sha256(prefix)
+    dt_utc_sec = datetime(*dt_utc_parts[:6])
+
+    if own_tz_spec is not None:
+        own_dt_str, own_tz_suf = own_tz_spec
+        own_date_str, own_time_str = own_dt_str.split("T", 1)
+        own_tz_bytes = own_tz_suf.encode("ascii")
+        tail_own = own_tz_bytes + suffix
+        for sep in _RFC3339_SEPARATORS:
+            h0 = base_h.copy()
+            h0.update(f"{own_date_str}{sep}{own_time_str}".encode("ascii"))
+            for frac in fracs:
+                h = h0.copy()
+                h.update(frac + tail_own)
+                if h.digest() == target:
+                    return True
+
+    for sep in _RFC3339_SEPARATORS:
+        for mins, tz_sufs in _RFC3339_OFFSETS_ORDERED:
+            try:
+                cur = dt_utc_sec + timedelta(minutes=mins)
+            except OverflowError:
+                continue
+            h0 = base_h.copy()
+            h0.update(
+                f"{cur.year:04d}-{cur.month:02d}-{cur.day:02d}{sep}"
+                f"{cur.hour:02d}:{cur.minute:02d}:{cur.second:02d}".encode("ascii")
+            )
+            for tz_suf in tz_sufs:
+                tail_base = tz_suf + suffix
+                for frac in fracs:
+                    h = h0.copy()
+                    h.update(frac + tail_base)
+                    if h.digest() == target:
+                        return True
+    return False
 
 
 def _obligation_digest_matches(digest: Any, event_id: str, fields: dict[str, Any]) -> bool:
     """Verify M13's canonical_hash of a receive_annual_review_due request payload."""
-    if not isinstance(digest, str) or len(digest) != 64:
+    if not isinstance(digest, str) or len(digest) != 64 or not isinstance(event_id, str):
         return False
-    from modules.service_cases.domain import canonical_hash
-
-    dt: datetime = fields["due_at"]
-    base = {
-        "contract_id": fields["contract_id"],
-        "cycle_id": fields["cycle_id"],
-        "event_id": event_id,
-        "obligation_id": fields["obligation_id"],
-        "source_version": fields["version"],
-    }
-    seen: set[str] = set()
-    for cur in (dt.astimezone(timezone.utc), dt, dt.astimezone(TAIPEI)):
-        for cand in _rfc3339_variants_for_instant(cur):
-            if cand in seen:
-                continue
-            seen.add(cand)
-            if canonical_hash({**base, "due_at": cand}) == digest:
-                return True
-    offsets = [timedelta(hours=h) for h in range(-12, 15)] + list(_STD_FRACTIONAL_UTC_OFFSETS)
-    for offset in offsets:
-        cur = dt.astimezone(timezone(offset))
-        for cand in _rfc3339_variants_for_instant(cur):
-            if cand in seen:
-                continue
-            seen.add(cand)
-            if canonical_hash({**base, "due_at": cand}) == digest:
-                return True
-    return False
+    dt = fields.get("due_at")
+    if not isinstance(dt, datetime) or dt.utcoffset() is None:
+        return False
+    dt_utc = dt.astimezone(timezone.utc)
+    own_offset = dt.utcoffset()
+    own_tz_spec: tuple[str, str] | None = None
+    if own_offset is not None and int(own_offset.total_seconds()) % 60 != 0:
+        own_dt_str = dt.replace(microsecond=0, tzinfo=None).isoformat(timespec="seconds")
+        own_tz_suf = dt.isoformat(timespec="seconds")[len(own_dt_str):]
+        own_tz_spec = (own_dt_str, own_tz_suf)
+    return _obligation_digest_matches_cached(
+        digest,
+        fields["contract_id"],
+        fields["cycle_id"],
+        event_id,
+        fields["obligation_id"],
+        fields["version"],
+        (dt_utc.year, dt_utc.month, dt_utc.day, dt_utc.hour, dt_utc.minute, dt_utc.second, dt_utc.microsecond),
+        own_tz_spec,
+    )
 
 
 def _m13_receive_idempotency_receipts(state, tenant: str) -> list[tuple[Any, dict[str, Any]]]:
@@ -731,15 +799,22 @@ def _verified_annual_review_corrections(state, tenant: str, case) -> list[tuple[
     return verified
 
 
-def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int, str | None]:
-    """Reconstruct an M13 ServiceCase's (version, status) as of cutoff without leaking later mutations.
+def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int, str | None, str | None]:
+    """Reconstruct an M13 ServiceCase's (version, status, category) as of cutoff without leaking later mutations.
 
-    Returns ``None`` for status when the pre-cutoff state cannot be proven from
-    verifiable records (missing receipts/history, conflicting evidence, or an
+    Returns ``None`` for status/category when the pre-cutoff value cannot be proven
+    from verifiable records (missing receipts/history, conflicting evidence, or an
     unaccounted version gap).
     """
+    from modules.service_cases.domain import CASE_CATEGORIES
+
     if item.updated_at <= cutoff:
-        return item.version, item.status
+        cat = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
+        return item.version, item.status, cat
+
+    # M13 save_case_progress can reclassify an open case. A later category
+    # must never be paired with an earlier version, including in FCR detail.
+    categories: dict[int, set[str | None]] = defaultdict(set)
 
     observed_versions: set[int] = {1}
     versioned: dict[int, dict[str, Any]] = {
@@ -784,7 +859,7 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
                 or not isinstance(rec.response_value, dict)):
             continue
         val = rec.response_value
-        if rec.operation in M13_RECEIPT_CASE_OPS:
+        if rec.operation in M13_RECEIPT_CASE_OPS or rec.operation == "save_case_progress":
             if val.get("id") != item.id or val.get("tenant_id") != tenant:
                 continue
             ver = val.get("version")
@@ -794,6 +869,8 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
             ts = _parse_m13_iso(val.get("updated_at")) or rec.completed_at
             if isinstance(ts, datetime) and ts.utcoffset() is not None and item.created_at <= ts <= item.updated_at and ts <= cutoff:
                 record_versioned(ver, ts, rec.operation, st)
+                raw_cat = val.get("category")
+                categories[ver].add(raw_cat if isinstance(raw_cat, str) and raw_cat in CASE_CATEGORIES else None)
         elif rec.operation == "update_annual_review":
             if val.get("case_id") != item.id:
                 continue
@@ -829,6 +906,9 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
         observed_versions.add(ver)
         if ev.event_type == "support.case_opened":
             record_versioned(ver, ev.occurred_at, "create_service_case", "new")
+            if isinstance(ev.payload, dict) and "category" in ev.payload:
+                ev_cat = ev.payload.get("category")
+                categories[ver].add(ev_cat if isinstance(ev_cat, str) and ev_cat in CASE_CATEGORIES else None)
         elif ev.event_type == "support.case_resolved":
             record_versioned(ver, ev.occurred_at, "resolve_service_case", "resolved")
         elif ev.event_type == "support.case_escalated":
@@ -955,7 +1035,20 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
     max_observed = max(observed_versions)
     ver_at_cutoff = max(1, min(item.version - 1, max(max_observed, counted_ver)))
 
-    has_capability = (item.category in {"research_question", "complaint"} or item.annual_review is not None)
+    # Annual review cases cannot be reclassified. Otherwise an audited
+    # progress change without its response invalidates earlier classifications.
+    category: str | None = None
+    if review_obj is not None:
+        category = item.category if isinstance(item.category, str) and item.category in CASE_CATEGORIES else None
+    elif categories:
+        last = max(categories)
+        _CATEGORY_SAFE_OPS = M13_RECEIPT_CASE_OPS | {"open", "update_annual_review", "receive_annual_review_due"}
+        if (len(categories[last]) == 1
+                and (last == ver_at_cutoff or counted_ver >= ver_at_cutoff)
+                and not any(ver > last and entry["op"] not in _CATEGORY_SAFE_OPS
+                            for ver, entry in versioned.items())):
+            category = next(iter(categories[last]))
+    has_capability = (category in {"research_question", "complaint"} or item.annual_review is not None)
     ordered_versioned = sorted(versioned.items(), key=lambda pair: pair[0])
     ordered_unversioned = sorted(unversioned_events, key=lambda row: (row[0], row[1], row[2]))
 
@@ -1001,7 +1094,7 @@ def _m13_case_at_cutoff(state, tenant: str, item, cutoff: datetime) -> tuple[int
         if not has_direct_proof:
             status = None
 
-    return ver_at_cutoff, status
+    return ver_at_cutoff, status, category
 
 
 def _retention_entitlement_timeline(state, item, milestone: datetime, cutoff: datetime, events):
@@ -2178,18 +2271,20 @@ class ModuleFacts:
         for item in scoped(state.cases, tenant):
             if item.created_at > period.as_of or not period.contains(item.created_at):
                 continue
-            is_complaint = item.category == "complaint"
-            ver, status = _m13_case_at_cutoff(state, tenant, item, period.as_of)
+            ver, status, category = _m13_case_at_cutoff(state, tenant, item, period.as_of)
+            is_complaint = category == "complaint"
             ref = Evidence(
                 "M13", "service_case", item.id, item.created_at, str(ver),
                 link=f"/support/{item.id}", link_roles=frozenset({"service_supervisor"}),
             )
             rows.append(Sample(
-                item.id, item.created_at, Decimal(int(is_complaint)), Decimal(1), (ref,),
-                outcome="complaint" if is_complaint else "non_complaint",
-                context={"category": item.category, "case_state": status},
+                item.id, item.created_at, Decimal(int(is_complaint)), Decimal(int(category is not None)), (ref,),
+                state="observed" if category else "diagnostic",
+                outcome=None if category is None else "complaint" if is_complaint else "non_complaint",
+                context={"category": category, "case_state": status},
             ))
-        return Dataset("m13-service-cases-v1", tuple(rows))
+        gaps = (CASE_CATEGORY_GAP,) if any(row.state == "diagnostic" for row in rows) else ()
+        return Dataset("m13-service-cases-v1", tuple(rows), gaps)
 
     @staticmethod
     def _first_contact_resolution(state, tenant, period):
@@ -2560,7 +2655,7 @@ class ModuleFacts:
                         gaps.add(FCR_REOPEN_HISTORY_GAP)
                     continue
                 if item.round_id is not None or item.status == "reopened":
-                    _v, st_cut = _m13_case_at_cutoff(state, tenant, item, period.as_of)
+                    _v, st_cut, _ = _m13_case_at_cutoff(state, tenant, item, period.as_of)
                     if st_cut == "reopened":
                         if _overlaps_period(item.created_at, period.as_of):
                             gaps.add(FCR_REOPEN_HISTORY_GAP)
@@ -2592,7 +2687,7 @@ class ModuleFacts:
                 len(idem_res_all[item.id]),
             )
 
-            ver, status = _m13_case_at_cutoff(state, tenant, item, period.as_of)
+            ver, status, category = _m13_case_at_cutoff(state, tenant, item, period.as_of)
             reopen_ref: Evidence | None = None
             if pre_reopens:
                 reopened = True
@@ -2696,7 +2791,7 @@ class ModuleFacts:
             rows.append(Sample(
                 item.id, resolved_at, Decimal(int(not reopened)), Decimal(1), tuple(refs),
                 outcome="reopened" if reopened else "first_contact_resolved",
-                context={"category": item.category, "case_state": status},
+                context={"category": category, "case_state": status},
             ))
         return Dataset("m13-fcr-reopen-v1", tuple(rows), tuple(sorted(gaps)))
 
@@ -2882,7 +2977,7 @@ class ModuleFacts:
             due = effective.due_at
             if not period.contains(due):
                 continue
-            ver, _status = _m13_case_at_cutoff(state, tenant, case, period.as_of)
+            ver, _status, _ = _m13_case_at_cutoff(state, tenant, case, period.as_of)
             refs = [Evidence(
                 "M13", "service_case", case.id, case.created_at, str(ver),
                 link=f"/support/{case.id}", link_roles=frozenset({"service_supervisor"}),

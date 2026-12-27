@@ -5331,3 +5331,520 @@ def test_g12c_obligation_term_change_missing_corrections_and_bounds():
             ro_ok, _ = _query(e_slow.analytics, e_slow.sup, "2026-11-22", "2026-11-23", tz_dt.isoformat())
             assert re_ok["total"] == 1 and re_ok["gaps"] == [] and ve_ok["state"] == "complete" and ve_ok["denominator"] == "1"
             assert ro_ok["total"] == 0 and ro_ok["gaps"] == []
+
+
+def test_g12c_obligation_equivalent_timezone_offsets_and_tamper_rejection():
+    """PR #632 R11 (cad953d1): all legal RFC3339 offsets (DST fractional, arbitrary minute, extreme) must verify."""
+    from copy import deepcopy
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    from modules.analytics.module_facts import OBLIGATION_CORRECTION_GAP
+    from modules.service_cases.annual_review import AnnualReview
+    from modules.service_cases.domain import IdempotencyReceipt, InboxReceipt, canonical_hash
+    from modules.service_cases.fulfillment import FulfillmentRecord
+    from tests.modules.service_cases.conftest import CUSTOMER_ID, OTHER_TENANT
+    from tests.modules.service_cases.test_ux5_annual_review import event, new_fact, receive, register
+
+    def _query(svc, sup, start: str, end: str, as_of: str):
+        recs = svc.records(sup, "obligation_completion_rate", start, end, "module_data", as_of, None, 0, 100)
+        view_m = index(svc.view(sup, start, end, "module_data", as_of))["obligation_completion_rate"]
+        if not recs["gaps"]:
+            assert view_m["observations"] == recs["total"]
+            assert view_m["denominator"] == str(recs["total"])
+        else:
+            assert view_m["state"] == "unavailable"
+            assert view_m["denominator"] is None
+        return recs, view_m
+
+    # 1. Two-season Codex2 matrix + additional DST fractional & extreme RFC3339 offsets + separators
+    zones = (
+        "UTC",
+        "Asia/Taipei",
+        "Pacific/Chatham",
+        "America/St_Johns",
+        "Australia/Lord_Howe",
+        "Australia/Adelaide",
+        "Asia/Tehran",
+        "Asia/Kathmandu",
+        "Pacific/Kiritimati",
+    )
+    extra_offsets = (
+        timezone(timedelta(hours=5, minutes=17)),
+        timezone(timedelta(hours=23, minutes=59)),
+        timezone(timedelta(hours=-23, minutes=-59)),
+    )
+    for month in (11, 7):
+        start, end = f"2026-{month:02}-23", f"2026-{month:02}-24"
+        for zone in zones:
+            tz = ZoneInfo(zone)
+            e = _make_m13_annual_env()
+            e.clock.advance(300)
+            f = replace(e.fact, due_at=e.NOW.replace(month=month), version=4, correction_reason="correct date")
+            register(e.s, f)
+            ev = event(f)
+            ev["due_at"] = f.due_at.astimezone(tz).isoformat()
+            r = receive(e.s, e.caller, ev, "term-correction-4", 4)
+            assert r.status == 200, (month, zone, ev["due_at"])
+            for as_of_dt in (e.clock(), e.clock().astimezone(TAIPEI), e.clock().astimezone(tz)):
+                rec, m = _query(e.analytics, e.sup, start, end, as_of_dt.isoformat())
+                assert (rec["total"], rec["gaps"], m["state"], m["denominator"]) == (1, [], "complete", "1"), (
+                    month, zone, ev["due_at"], as_of_dt.isoformat(), rec, m,
+                )
+            if zone in ("Pacific/Chatham", "America/St_Johns"):
+                snap_ok = (
+                    _query(e.analytics, e.sup, start, end, e.clock().isoformat()),
+                    _query(e.analytics, e.sup, start, end, e.clock().astimezone(TAIPEI).isoformat()),
+                )
+                _reverse_m13_state(e.repo)
+                assert (
+                    _query(e.analytics, e.sup, start, end, e.clock().isoformat()),
+                    _query(e.analytics, e.sup, start, end, e.clock().astimezone(TAIPEI).isoformat()),
+                ) == snap_ok
+
+        for tz in extra_offsets:
+            for sep in ("T", " ", "t"):
+                e = _make_m13_annual_env()
+                e.clock.advance(300)
+                f = replace(e.fact, due_at=e.NOW.replace(month=month), version=4, correction_reason="offset sep")
+                register(e.s, f)
+                ev = event(f)
+                ev["due_at"] = f.due_at.astimezone(tz).isoformat(sep=sep)
+                r = receive(e.s, e.caller, ev, "term-offset-4", 4)
+                assert r.status == 200, (month, tz, sep, ev["due_at"])
+                rec, m = _query(e.analytics, e.sup, start, end, e.clock().isoformat())
+                assert (rec["total"], rec["gaps"], m["state"], m["denominator"]) == (1, [], "complete", "1"), (
+                    month, tz, sep, ev["due_at"], rec, m,
+                )
+
+    # 2. Original (opened, 201) -> Correction (corrected, 200) -> Replay (existing, 200, new & same event_id)
+    for month, open_zone, corr_zone, replay_tz in (
+        (11, "Pacific/Chatham", "America/St_Johns", timezone(timedelta(hours=5, minutes=17))),
+        (7, "America/St_Johns", "Pacific/Chatham", ZoneInfo("Pacific/Chatham")),
+    ):
+        e = _make_m13_annual_env()
+        orig_due = e.NOW.replace(month=month)
+        corr_due = orig_due - timedelta(days=2)
+        orig_start, orig_end = f"2026-{month:02}-23", f"2026-{month:02}-24"
+        corr_day = corr_due.astimezone(TAIPEI).date()
+        corr_start, corr_end = corr_day.isoformat(), (corr_day + timedelta(days=1)).isoformat()
+
+        f_open = replace(new_fact(), valid_from=orig_due - timedelta(days=30), due_at=orig_due, valid_until=e.NOW + timedelta(days=30), version=3)
+        register(e.s, f_open)
+        ev_open = event(f_open)
+        ev_open["due_at"] = orig_due.astimezone(ZoneInfo(open_zone)).isoformat()
+        r_open = receive(e.s, e.caller, ev_open, f"open-tz-{month}", 3)
+        assert r_open.status == 201
+        t_open = e.clock()
+        rec_o, m_o = _query(e.analytics, e.sup, orig_start, orig_end, t_open.isoformat())
+        assert (rec_o["total"], rec_o["gaps"], m_o["state"], m_o["denominator"]) == (1, [], "complete", "1")
+
+        # Apply correction in another equivalent offset
+        e.clock.advance(300)
+        t_corr = e.clock()
+        f_corr = replace(f_open, due_at=corr_due, version=4, correction_reason="shift due")
+        register(e.s, f_corr)
+        ev_corr = event(f_corr)
+        ev_corr["due_at"] = corr_due.astimezone(ZoneInfo(corr_zone)).isoformat()
+        assert receive(e.s, e.caller, ev_corr, f"corr-tz-{month}", 4).status == 200
+
+        # Pre-correction snapshot keeps original due date; post-correction moves to corrected due date
+        assert _query(e.analytics, e.sup, orig_start, orig_end, t_open.isoformat())[0]["total"] == 1
+        assert _query(e.analytics, e.sup, orig_start, orig_end, t_open.isoformat())[0]["gaps"] == []
+        assert _query(e.analytics, e.sup, corr_start, corr_end, t_corr.isoformat())[0]["total"] == 1
+        assert _query(e.analytics, e.sup, corr_start, corr_end, t_corr.isoformat())[0]["gaps"] == []
+
+        # Replay (existing, 200) with NEW event_id in different valid offset
+        e.clock.advance(120)
+        ev_replay_new = event(f_corr)
+        ev_replay_new["due_at"] = corr_due.astimezone(replay_tz).isoformat()
+        assert receive(e.s, e.caller, ev_replay_new, f"replay-new-{month}", 4).status == 200
+
+        # Replay (existing, 200) with SAME event_id + new idempotency key
+        e.clock.advance(120)
+        assert receive(e.s, e.caller, ev_corr, f"replay-same-{month}", 4).status == 200
+
+        t_after = e.clock()
+        for as_of_dt in (t_after, t_after.astimezone(TAIPEI)):
+            rec_r, m_r = _query(e.analytics, e.sup, corr_start, corr_end, as_of_dt.isoformat())
+            assert (rec_r["total"], rec_r["gaps"], m_r["state"], m_r["denominator"]) == (1, [], "complete", "1")
+        snap_before_rev = _query(e.analytics, e.sup, corr_start, corr_end, t_after.isoformat())
+        _reverse_m13_state(e.repo)
+        assert _query(e.analytics, e.sup, corr_start, corr_end, t_after.isoformat()) == snap_before_rev
+
+        # Replay tamper rejection (request_sha256/payload_sha256 mismatch on existing receipt)
+        st_bad_replay = deepcopy(e.repo.snapshot())
+        bad_dt = corr_due + timedelta(microseconds=1)
+        bad_req = {**ev_replay_new, "due_at": bad_dt.astimezone(replay_tz).isoformat(), "source_version": 4}
+        bad_dig = canonical_hash(bad_req)
+        r_key = (e.TENANT, "M13", "M02", ev_replay_new["event_id"])
+        st_bad_replay.inbox[r_key] = replace(st_bad_replay.inbox[r_key], payload_sha256=bad_dig)
+        for ik, irec in list(st_bad_replay.idempotency.items()):
+            if irec.operation == "receive_annual_review_due" and irec.response_value.get("event_id") == ev_replay_new["event_id"]:
+                st_bad_replay.idempotency[ik] = replace(irec, request_sha256=bad_dig)
+        e.repo.replace_for_test(st_bad_replay)
+        rec_br, m_br = _query(e.analytics, e.sup, corr_start, corr_end, t_after.isoformat())
+        assert rec_br["gaps"] == [OBLIGATION_CORRECTION_GAP] and rec_br["total"] == 0
+        assert m_br["state"] == "unavailable" and m_br["denominator"] is None
+
+    # 3. Mixed denominator in both Nov (+13:45) and Jul (-02:30): complete -> fulfilled -> tamper one
+    for month, frac_zone in ((11, "Pacific/Chatham"), (7, "America/St_Johns")):
+        start, end = f"2026-{month:02}-23", f"2026-{month:02}-24"
+        e = _make_m13_annual_env()
+        e.clock.advance(300)
+        due = e.NOW.replace(month=month)
+        f1 = replace(e.fact, due_at=due, version=4, correction_reason="utc corr")
+        register(e.s, f1)
+        ev1 = event(f1)
+        ev1["due_at"] = due.astimezone(ZoneInfo("Asia/Taipei")).isoformat()
+        assert receive(e.s, e.caller, ev1, f"mix-one-{month}", 4).status == 200
+
+        f2 = replace(new_fact(), valid_from=due - timedelta(days=30), due_at=due, valid_until=e.NOW + timedelta(days=30), version=3)
+        register(e.s, f2)
+        ev2 = event(f2)
+        ev2["due_at"] = due.astimezone(ZoneInfo(frac_zone)).isoformat()
+        r2 = receive(e.s, e.caller, ev2, f"mix-two-{month}", 3)
+        assert r2.status == 201
+        c2_id = r2.data["case_id"]
+        t_mix = e.clock()
+
+        for as_of_dt in (t_mix, t_mix.astimezone(TAIPEI)):
+            rec_m, m_m = _query(e.analytics, e.sup, start, end, as_of_dt.isoformat())
+            assert (rec_m["total"], rec_m["gaps"], m_m["state"], m_m["denominator"]) == (2, [], "complete", "2")
+
+        # Fulfill case 2 (the fractional-offset obligation)
+        st_ful = deepcopy(e.repo.snapshot())
+        ful_id = str(uuid4())
+        st_ful.fulfillments[(e.TENANT, ful_id)] = FulfillmentRecord(
+            id=ful_id, tenant_id=e.TENANT, case_id=c2_id,
+            contract_id=f2.contract_id, contract_service_id=f2.contract_service_id,
+            entitlement_id=f2.entitlement_id, actor_id=e.analyst.actor_id,
+            occurred_at=t_mix, recorded_at=t_mix, minutes_spent=30,
+            outcome="review_completed", outcome_summary="合成完成",
+            publication_id=None, report_version_id=None, version=1,
+        )
+        e.repo.replace_for_test(st_ful)
+        for as_of_dt in (t_mix, t_mix.astimezone(TAIPEI)):
+            rec_f, m_f = _query(e.analytics, e.sup, start, end, as_of_dt.isoformat())
+            assert (rec_f["total"], rec_f["gaps"], m_f["state"], m_f["numerator"], m_f["denominator"]) == (
+                2, [], "complete", "1", "2",
+            )
+
+        snap_mixed = deepcopy(e.repo.snapshot())
+        _reverse_m13_state(e.repo)
+        rec_fr, m_fr = _query(e.analytics, e.sup, start, end, t_mix.isoformat())
+        assert (rec_fr["total"], rec_fr["gaps"], m_fr["state"], m_fr["numerator"], m_fr["denominator"]) == (
+            2, [], "complete", "1", "2",
+        )
+
+        # Tamper case 1 correction by +1us -> total drops to 1, gaps=[OBLIGATION_CORRECTION_GAP], unavailable/None
+        st_tm = deepcopy(snap_mixed)
+        st_tm.cases[(e.TENANT, e.case_id)].annual_review.corrections = [
+            (ev1["event_id"], replace(f1, due_at=due + timedelta(microseconds=1))),
+        ]
+        e.repo.replace_for_test(st_tm)
+        for as_of_dt in (t_mix, t_mix.astimezone(TAIPEI)):
+            rec_tm, m_tm = _query(e.analytics, e.sup, start, end, as_of_dt.isoformat())
+            assert rec_tm["total"] == 1 and rec_tm["gaps"] == [OBLIGATION_CORRECTION_GAP]
+            assert m_tm["state"] == "unavailable" and m_tm["denominator"] is None
+
+    # 4. Non-zero microseconds with +13:45 / -02:30 (pass) & off-by +/-1us/+1s/+1m/+1h + uppercase digest (reject)
+    for month, zone, wire_due, target_dt in (
+        (11, "Pacific/Chatham", "2026-11-23T14:47:03.123456+13:45", datetime(2026, 11, 23, 1, 2, 3, 123456, tzinfo=UTC)),
+        (11, "Pacific/Chatham", "2026-11-23T14:47:03.12+13:45", datetime(2026, 11, 23, 1, 2, 3, 120000, tzinfo=UTC)),
+        (7, "America/St_Johns", "2026-07-22T22:32:03.120000000-02:30", datetime(2026, 7, 23, 1, 2, 3, 120000, tzinfo=UTC)),
+    ):
+        start, end = f"2026-{month:02}-23", f"2026-{month:02}-24"
+        e = _make_m13_annual_env()
+        e.clock.advance(300)
+        f = replace(e.fact, due_at=target_dt, version=4, correction_reason="frac tz")
+        register(e.s, f)
+        ev = event(f)
+        ev["due_at"] = wire_due
+        assert receive(e.s, e.caller, ev, "frac-tz-ok", 4).status == 200
+        rec, m = _query(e.analytics, e.sup, start, end, e.clock().isoformat())
+        assert (rec["total"], rec["gaps"], m["state"], m["denominator"]) == (1, [], "complete", "1"), (wire_due, rec, m)
+
+        base_st = deepcopy(e.repo.snapshot())
+        for delta in (
+            timedelta(microseconds=1),
+            timedelta(microseconds=-1),
+            timedelta(seconds=1),
+            timedelta(minutes=1),
+            timedelta(hours=1),
+        ):
+            st_bad = deepcopy(base_st)
+            st_bad.cases[(e.TENANT, e.case_id)].annual_review.corrections = [
+                (ev["event_id"], replace(f, due_at=target_dt + delta)),
+            ]
+            e.repo.replace_for_test(st_bad)
+            rb, mb = _query(e.analytics, e.sup, start, end, e.clock().isoformat())
+            assert rb["total"] == 0 and rb["gaps"] == [OBLIGATION_CORRECTION_GAP], (wire_due, delta, rb)
+            assert mb["state"] == "unavailable" and mb["denominator"] is None
+
+        # Uppercase hex digest must be rejected
+        st_upper = deepcopy(base_st)
+        ik = (e.TENANT, "M13", "M02", ev["event_id"])
+        st_upper.inbox[ik] = replace(st_upper.inbox[ik], payload_sha256=st_upper.inbox[ik].payload_sha256.upper())
+        e.repo.replace_for_test(st_upper)
+        ru, mu = _query(e.analytics, e.sup, start, end, e.clock().isoformat())
+        assert ru["total"] == 0 and ru["gaps"] == [OBLIGATION_CORRECTION_GAP]
+        assert mu["state"] == "unavailable" and mu["denominator"] is None
+
+    # Tampered original due_at with +13:45 offset must fail closed
+    e_orig = _make_m13_annual_env()
+    orig_due = e_orig.NOW.replace(month=11)
+    f_o = replace(new_fact(), valid_from=orig_due - timedelta(days=30), due_at=orig_due, valid_until=orig_due + timedelta(days=30), version=3)
+    register(e_orig.s, f_o)
+    ev_o = event(f_o)
+    ev_o["due_at"] = orig_due.astimezone(ZoneInfo("Pacific/Chatham")).isoformat()
+    ro = receive(e_orig.s, e_orig.caller, ev_o, "orig-chatham-3", 3)
+    assert ro.status == 201
+    st_ot = deepcopy(e_orig.repo.snapshot())
+    st_ot.cases[(e_orig.TENANT, ro.data["case_id"])].annual_review = replace(
+        st_ot.cases[(e_orig.TENANT, ro.data["case_id"])].annual_review,
+        original=replace(f_o, due_at=orig_due + timedelta(seconds=1)),
+    )
+    e_orig.repo.replace_for_test(st_ot)
+    r_ot, m_ot = _query(e_orig.analytics, e_orig.sup, "2026-11-23", "2026-11-24", e_orig.clock().isoformat())
+    assert r_ot["total"] == 0 and r_ot["gaps"] == [OBLIGATION_CORRECTION_GAP]
+    assert m_ot["state"] == "unavailable" and m_ot["denominator"] is None
+
+    # 5. Cross-tenant isolation + same-tenant Direction 2B other_case with +13:45 correction
+    e_dir = _make_m13_annual_env()
+    e_dir.clock.advance(300)
+    t_dir = e_dir.clock()
+    st_dir = deepcopy(e_dir.repo.snapshot())
+    own_orig = e_dir.fact
+
+    # Same-tenant other_case sharing obligation_id (different contract_id/cycle_id) with +13:45 correction
+    other_cid = str(uuid4())
+    other_orig = replace(own_orig, contract_id=str(uuid4()), cycle_id=str(uuid4()))
+    other_corr_fact = replace(other_orig, version=4, correction_reason="other case chatham")
+    other_corr_ev = str(uuid4())
+    other_corr_req = {
+        "contract_id": other_corr_fact.contract_id,
+        "obligation_id": other_corr_fact.obligation_id,
+        "cycle_id": other_corr_fact.cycle_id,
+        "due_at": other_corr_fact.due_at.astimezone(ZoneInfo("Pacific/Chatham")).isoformat(),
+        "event_id": other_corr_ev,
+        "source_version": 4,
+    }
+    other_dig = canonical_hash(other_corr_req)
+    st_dir.cases[(e_dir.TENANT, other_cid)] = replace(
+        st_dir.cases[(e_dir.TENANT, e_dir.case_id)],
+        id=other_cid,
+        contract_id=other_orig.contract_id,
+        subject="same-tenant-shared-ob-id",
+        annual_review=AnnualReview(other_orig, str(uuid4()), corrections=[(other_corr_ev, other_corr_fact)]),
+        version=2,
+        updated_at=t_dir,
+    )
+    st_dir.inbox[(e_dir.TENANT, "M13", "M02", other_corr_ev)] = InboxReceipt(
+        e_dir.TENANT, "M13", "M02", other_corr_ev, "contract.annual_review_due",
+        other_dig, other_orig.obligation_id, 4, "applied", "corrected", t_dir,
+    )
+    # Cross-tenant tampered receipt with same obligation_id using -02:30 must NOT pollute TENANT
+    xt_ev = str(uuid4())
+    st_dir.inbox[(OTHER_TENANT, "M13", "M02", xt_ev)] = InboxReceipt(
+        OTHER_TENANT, "M13", "M02", xt_ev, "contract.annual_review_due",
+        "f" * 64, own_orig.obligation_id, 4, "applied", "corrected", t_dir,
+    )
+    e_dir.repo.replace_for_test(st_dir)
+    # Verify case 1 (own_orig) is NOT falsely flagged by same-tenant other_case or OTHER_TENANT receipt.
+    # (other_case has no opened receipt for its own orig, so query total==1/complete by giving other_case a valid opened receipt)
+    st_dir2 = deepcopy(e_dir.repo.snapshot())
+    o_open_ev = st_dir2.cases[(e_dir.TENANT, other_cid)].annual_review.event_id
+    o_open_req = {
+        "contract_id": other_orig.contract_id,
+        "obligation_id": other_orig.obligation_id,
+        "cycle_id": other_orig.cycle_id,
+        "due_at": other_orig.due_at.astimezone(ZoneInfo("Pacific/Chatham")).isoformat(),
+        "event_id": o_open_ev,
+        "source_version": other_orig.version,
+    }
+    o_open_dig = canonical_hash(o_open_req)
+    st_dir2.inbox[(e_dir.TENANT, "M13", "M02", o_open_ev)] = InboxReceipt(
+        e_dir.TENANT, "M13", "M02", o_open_ev, "contract.annual_review_due",
+        o_open_dig, other_orig.obligation_id, other_orig.version, "applied", "opened", e_dir.NOW,
+    )
+    st_dir2.idempotency[(e_dir.TENANT, str(uuid4()), "receive_annual_review_due", "other-case-corr-4")] = IdempotencyReceipt(
+        e_dir.TENANT, str(uuid4()), "receive_annual_review_due", "other-case-corr-4",
+        other_dig, 200,
+        {
+            "case_id": other_cid, "event_id": other_corr_ev,
+            "obligation_id": other_orig.obligation_id, "cycle_id": other_orig.cycle_id,
+            "source_version": 4, "initial_due_at": e_dir.wire_time(other_orig.due_at), "version": 2,
+        },
+        None, t_dir,
+    )
+    e_dir.repo.replace_for_test(st_dir2)
+    rec_d, m_d = _query(e_dir.analytics, e_dir.sup, "2026-11-22", "2026-11-23", t_dir.isoformat())
+    assert (rec_d["total"], rec_d["gaps"], m_d["state"], m_d["denominator"]) == (2, [], "complete", "2")
+    # Also test Direction 2B fallback (without idempotency receipt on other_case)
+    st_dir3 = deepcopy(st_dir2)
+    st_dir3.idempotency = {
+        k: v for k, v in st_dir3.idempotency.items() if v.response_value.get("event_id") != other_corr_ev
+    }
+    e_dir.repo.replace_for_test(st_dir3)
+    from modules.analytics.module_facts import _inspect_annual_review_corrections
+    assert _inspect_annual_review_corrections(
+        st_dir3, e_dir.TENANT, st_dir3.cases[(e_dir.TENANT, e_dir.case_id)],
+    ) == ([], False, None)
+
+
+def test_g12a_g12b_historical_case_category_reclassification_and_missing_proof():
+    """PR #632 follow-up: later M13 reclassification must not rewrite prior complaint_rate or FCR category."""
+    from copy import deepcopy
+    from modules.service_cases.domain import AuditEvent, IdempotencyReceipt
+    from tests.modules.service_cases.conftest import NOTICE_EVIDENCE, OTHER_TENANT, create_case, log_outbound_notice
+
+    e = _make_m13_annual_env()
+    cid = create_case(e.s, e.agent, "category-billing-issue", category="billing").data["id"]
+    version = log_outbound_notice(e.m13, e.agent, cid, 1, "category-first-notice")
+    e.s.resolve_service_case(e.agent, cid, {
+        "resolution_code": "fixed", "resolution_summary": "合成帳務說明",
+        "customer_notice_evidence_id": NOTICE_EVIDENCE,
+    }, expected_version=version, idempotency_key="category-resolve-01")
+
+    def read(metric, at):
+        period = ("2026-11-23", "2026-11-24", "module_data", at.isoformat())
+        overview = index(e.analytics.view(e.sup, *period))[metric]
+        records = e.analytics.records(e.sup, metric, *period, None, 0, 100)["records"]
+        return overview, next(r for r in records if r["id"] == cid)
+
+    original = read("complaint_rate", e.NOW)
+    first = read("first_contact_resolution_rate", e.NOW)
+    assert original[0]["numerator"] == "0" and original[0]["denominator"] == "2"
+    assert original[1]["context"]["category"] == "billing" and original[1]["sources"][0]["version"] == "3"
+    assert first[0]["numerator"] == "1" and first[1]["context"]["category"] == "billing"
+
+    e.clock.advance(60)
+    e.s.reopen_service_case(e.agent, cid, {"reason_code": "same_problem"},
+                            expected_version=3, idempotency_key="category-reopen-01")
+    e.clock.advance(60)
+    t_reclass = e.clock()
+    if hasattr(e.s, "save_case_progress"):
+        e.s.save_case_progress(e.agent, cid, {
+            "note": "合成客戶表示不服處置", "next_step": "轉獨立處理", "category": "complaint",
+        }, expected_version=4, idempotency_key="category-change-01")
+    else:
+        # Older M13 lacks save_case_progress. Model only the later source snapshot.
+        state = deepcopy(e.repo.snapshot())
+        current = state.cases[(e.TENANT, cid)]
+        current.category, current.version, current.updated_at = "complaint", 5, t_reclass
+        e.repo.replace_for_test(state)
+
+    # Current cutoff reflects complaint (1/2); historical NOW preserves billing (0/2) and FCR billing!
+    assert read("complaint_rate", t_reclass)[0]["numerator"] == "1"
+    assert read("complaint_rate", t_reclass)[1]["context"]["category"] == "complaint"
+    assert read("complaint_rate", e.NOW) == original
+    assert read("complaint_rate", e.NOW.astimezone(TAIPEI)) == original
+    assert read("first_contact_resolution_rate", e.NOW) == first
+    assert read("first_contact_resolution_rate", e.NOW.astimezone(TAIPEI)) == first
+
+    base_reclass = deepcopy(e.repo.snapshot())
+    _reverse_m13_state(e.repo)
+    assert read("complaint_rate", e.NOW) == original
+    assert read("first_contact_resolution_rate", e.NOW) == first
+    e.repo.replace_for_test(base_reclass)
+
+    # Synthetic save_case_progress receipt at v5 + later v6 mutation after cutoff
+    st_prog = deepcopy(base_reclass)
+    t_v6 = t_reclass + timedelta(seconds=60)
+    cur_prog = st_prog.cases[(e.TENANT, cid)]
+    cur_prog.version, cur_prog.updated_at = 6, t_v6
+    st_prog.idempotency[(e.TENANT, e.agent.actor_id, "save_case_progress", "syn-prog-5")] = IdempotencyReceipt(
+        e.TENANT, e.agent.actor_id, "save_case_progress", "syn-prog-5",
+        "1" * 64, 200,
+        {
+            "id": cid, "tenant_id": e.TENANT, "version": 5, "state": "reopened",
+            "category": "complaint", "updated_at": e.wire_time(t_reclass),
+        },
+        None, t_reclass,
+    )
+    e.repo.replace_for_test(st_prog)
+    assert read("complaint_rate", t_reclass)[0]["numerator"] == "1"
+    assert read("complaint_rate", t_reclass)[1]["context"]["category"] == "complaint"
+    assert read("complaint_rate", e.NOW) == original
+
+    from modules.analytics.module_facts import CASE_CATEGORY_GAP
+
+    # Damaged historical classification #1: resolve receipt category=None
+    st_dmg1 = deepcopy(base_reclass)
+    for key, receipt in list(st_dmg1.idempotency.items()):
+        if receipt.operation == "resolve_service_case" and receipt.response_value.get("id") == cid:
+            st_dmg1.idempotency[key] = replace(receipt, response_value={**receipt.response_value, "category": None})
+    e.repo.replace_for_test(st_dmg1)
+    overview, diagnostic = read("complaint_rate", e.NOW)
+    assert overview["state"] == "unavailable" and overview["numerator"] is None
+    assert overview["gaps"] == [CASE_CATEGORY_GAP]
+    assert diagnostic["state"] == "diagnostic" and diagnostic["outcome"] is None
+    assert diagnostic["context"]["category"] is None
+    assert read("first_contact_resolution_rate", e.NOW)[1]["context"]["category"] is None
+
+    # Damaged historical classification #2: audited save_case_progress WITHOUT receipt at v2 <= cutoff
+    st_dmg2 = deepcopy(base_reclass)
+    st_dmg2.audit_events.append(AuditEvent(
+        id=str(uuid4()), tenant_id=e.TENANT, actor_id=e.agent.actor_id, purpose="operations",
+        action="m13.save_case_progress", aggregate_type="service_case", aggregate_id=cid,
+        aggregate_version=2, correlation_id=str(uuid4()), result="succeeded", reason_code=None,
+        recorded_at=e.NOW,
+    ))
+    st_dmg2.idempotency = {
+        k: v for k, v in st_dmg2.idempotency.items()
+        if not (v.operation == "resolve_service_case" and v.response_value.get("id") == cid)
+    }
+    e.repo.replace_for_test(st_dmg2)
+    ov2, dg2 = read("complaint_rate", e.NOW)
+    assert ov2["state"] == "unavailable" and ov2["gaps"] == [CASE_CATEGORY_GAP]
+    assert dg2["state"] == "diagnostic" and dg2["context"]["category"] is None
+
+    # Damaged historical classification #3: conflicting v1 idempotency vs outbox category
+    e_c = _make_m13_annual_env()
+    c_id2 = create_case(e_c.s, e_c.agent, "conflict-cat-case", category="billing").data["id"]
+    e_c.clock.advance(60)
+    st_cf = deepcopy(e_c.repo.snapshot())
+    cur_cf = st_cf.cases[(e_c.TENANT, c_id2)]
+    cur_cf.category, cur_cf.version, cur_cf.updated_at = "complaint", 2, e_c.clock()
+    for ok, oev in list(st_cf.outbox.items()):
+        if oev.aggregate_id == c_id2 and oev.event_type == "support.case_opened":
+            st_cf.outbox[ok] = replace(oev, payload={**oev.payload, "category": "complaint"})
+    e_c.repo.replace_for_test(st_cf)
+    p_cf = ("2026-11-23", "2026-11-24", "module_data", e_c.NOW.isoformat())
+    ov_cf = index(e_c.analytics.view(e_c.sup, *p_cf))["complaint_rate"]
+    dg_cf = next(r for r in e_c.analytics.records(e_c.sup, "complaint_rate", *p_cf, None, 0, 100)["records"] if r["id"] == c_id2)
+    assert ov_cf["state"] == "unavailable" and ov_cf["gaps"] == [CASE_CATEGORY_GAP]
+    assert dg_cf["state"] == "diagnostic" and dg_cf["context"]["category"] is None
+
+    # Outbox fallback when v1 create_service_case receipt is removed (no reclassification)
+    st_ob = deepcopy(e_c.repo.snapshot())
+    st_ob.idempotency = {
+        k: v for k, v in st_ob.idempotency.items()
+        if not (v.operation == "create_service_case" and v.response_value.get("id") == c_id2)
+    }
+    for ok, oev in list(st_ob.outbox.items()):
+        if oev.aggregate_id == c_id2 and oev.event_type == "support.case_opened":
+            st_ob.outbox[ok] = replace(oev, payload={**oev.payload, "category": "billing"})
+    e_c.repo.replace_for_test(st_ob)
+    ov_ob = index(e_c.analytics.view(e_c.sup, *p_cf))["complaint_rate"]
+    rc_ob = next(r for r in e_c.analytics.records(e_c.sup, "complaint_rate", *p_cf, None, 0, 100)["records"] if r["id"] == c_id2)
+    assert ov_ob["state"] == "complete" and ov_ob["numerator"] == "0" and ov_ob["gaps"] == []
+    assert rc_ob["context"]["category"] == "billing"
+
+    # Cross-tenant isolation: OTHER_TENANT receipts/outbox/audit with same cid must not pollute TENANT
+    st_xt = deepcopy(base_reclass)
+    st_xt.idempotency[(OTHER_TENANT, str(uuid4()), "save_case_progress", "xt-prog")] = IdempotencyReceipt(
+        OTHER_TENANT, str(uuid4()), "save_case_progress", "xt-prog",
+        "9" * 64, 200,
+        {"id": cid, "tenant_id": OTHER_TENANT, "version": 3, "state": "resolved", "category": "complaint", "updated_at": e.wire_time(e.NOW)},
+        None, e.NOW,
+    )
+    st_xt.audit_events.append(AuditEvent(
+        id=str(uuid4()), tenant_id=OTHER_TENANT, actor_id=str(uuid4()), purpose="operations",
+        action="m13.save_case_progress", aggregate_type="service_case", aggregate_id=cid,
+        aggregate_version=3, correlation_id=str(uuid4()), result="succeeded", reason_code=None,
+        recorded_at=e.NOW,
+    ))
+    e.repo.replace_for_test(st_xt)
+    assert read("complaint_rate", e.NOW) == original
+    assert read("first_contact_resolution_rate", e.NOW) == first
