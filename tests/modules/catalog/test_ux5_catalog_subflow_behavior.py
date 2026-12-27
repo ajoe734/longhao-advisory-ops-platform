@@ -1973,3 +1973,17 @@ def test_stopped_schedule_still_bounds_copy_approval(harness, action, offset):
             assert current["service_restriction"]["existing_services"] == "manual_review"
     assert [e.payload for e in h.repository.snapshot().outbox.values()
             if e.event_type == "portfolio.catalog_reassessment_required"] == [batch]
+
+
+def test_pre_pause_plan_preview_cannot_override_the_research_gate(harness):
+    h = harness
+    h.links.set_links("model-a", (ServiceLink(TENANT_ID, "model-a", "active_service", uuid4(), 1),))
+    first = h.approve_through_http(h.ingest(_snapshot()).json())
+    draft = _ready_for_compliance(h, h.ingest(_snapshot(source_version=2, risk_level="high")).json())
+    plan = h.treatment(draft)
+    h.clock.advance()
+    assert h.review(first["id"], first["version"], SUPERVISOR, "pause").status_code == 200
+    before = h.repository.snapshot()
+    response = h.review(draft["id"], draft["version"], COMPLIANCE, "compliance_approved", extra=plan)
+    assert (response.status_code, response.json().get("code")) == (409, "catalog_resume_conditions_unmet")
+    assert h.repository.snapshot() == before

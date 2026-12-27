@@ -12,7 +12,7 @@ from uuid import UUID
 
 from modules.pantheon_intake.domain import ConflictError, StaleVersionError, ValidationError
 
-from .domain import PortfolioCatalogRecord, wire_time
+from .domain import CatalogReview, PortfolioCatalogRecord, wire_time
 from .listing import DEFAULT_PAUSE_SCOPE
 from .resume_readiness import reopening_reviews
 from .revisions import DESCRIPTION, MATERIAL
@@ -290,21 +290,26 @@ def approval_details(
     }
 
 
-def reopening_scope(
-    decision: dict[str, Any], paused: PortfolioCatalogRecord, successor: PortfolioCatalogRecord,
-    impact: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Approving a newer revision ends the pause of the old one, so it must say what reopens.
-
-    New sales reopen with the approval. Existing services stay as the pause left
-    them unless the approver names the verified ones.
-    """
+def require_reopening_reviews(
+    paused: PortfolioCatalogRecord, successor: PortfolioCatalogRecord,
+) -> tuple[CatalogReview, CatalogReview]:
     reviews = reopening_reviews(paused, successor)
     if reviews is None:
         raise ConflictError(
             "a research supervisor must verify this revision after the pause",
             code="catalog_resume_conditions_unmet",
         )
+    return reviews
+
+
+def reopening_scope(
+    decision: dict[str, Any], reviews: tuple[CatalogReview, CatalogReview], impact: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Approving a newer revision ends the pause of the old one, so it must say what reopens.
+
+    New sales reopen with the approval. Existing services stay as the pause left
+    them unless the approver names the verified ones.
+    """
     pause, research = reviews
     retained = ((pause.details or {}).get("pause_scope") or DEFAULT_PAUSE_SCOPE)["existing_services"]
     base = {

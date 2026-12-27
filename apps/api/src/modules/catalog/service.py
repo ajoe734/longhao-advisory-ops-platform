@@ -40,6 +40,7 @@ from .decisions import (
     parse_service_refs,
     pause_details,
     reopening_scope,
+    require_reopening_reviews,
     resolve_resume_scope,
 )
 from .external_sync import SYNC_ACTIONS, CatalogSyncPort, CatalogSyncRequest, usable_receipt
@@ -283,13 +284,17 @@ class PortfolioCatalogService:
                 current = latest_approval(rows)
                 if current and source_order(current) > source_order(record):
                     raise ConflictError("a newer Pantheon revision already reached approval", code="catalog_source_version_stale")
+                # A pause can invalidate both the research and the original impact preview.
+                # Resolve the review requirement before asking staff to refresh the audience.
+                reviews = (require_reopening_reviews(current, record)
+                           if current is not None and current.state == "paused" else None)
                 details = approval_details(
                     decision, change[0], impact, now, current_version=record.version,
                     # Pausing or returning an approval stops sales now but preserves its start time.
                     scheduled_start=current.effective_at() if current else None,
                 )
-                if current is not None and current.state == "paused":
-                    reopened = reopening_scope(decision, current, record, impact)
+                if reviews is not None:
+                    reopened = reopening_scope(decision, reviews, impact)
                     details["resume"] = reopened
                 elif decision["resume_scope"] is not None:
                     raise ConflictError("this model has no pause to end", code="catalog_listing_not_paused")
