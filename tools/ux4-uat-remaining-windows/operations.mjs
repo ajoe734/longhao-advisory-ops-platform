@@ -2953,7 +2953,16 @@ async function runCross(ctx) {
       break;
     }
     case "X5": {
-      const reviewCase = await observeJson(
+      const currentUpload = (result, number) => {
+        const currentId = result?.report?.current_version_id;
+        const versions = result?.versions?.filter(row => row.id === currentId);
+        assert.ok(currentId && versions?.length === 1, "X5 missing unique current version");
+        const [current] = versions;
+        assert.equal(current.version_number, number, "X5 unexpected upload number");
+        assert.ok(Number.isSafeInteger(current.version) && current.version > 0, "X5 missing revision");
+        return current;
+      };
+      await observeJson(
         ctx,
         `/api/v1/review-cases/${draft}`,
         () => ctx.visit("analyst", `/reviews/${draft}`),
@@ -2989,8 +2998,7 @@ async function runCross(ctx) {
       );
       ctx.interact("file_upload", "上傳 X5 v1 草稿");
       await waitNotLoading(ctx.page);
-      const v1 = v1Upload.body?.versions?.find(v => v.id === v1Upload.body?.report?.current_version_id) ?? v1Upload.body?.versions?.[0] ?? null;
-      assert.ok(v1?.id, "X5 missing v1 version id");
+      const v1 = currentUpload(v1Upload.body, 1);
 
       // 2) Reviewer returns v1
       await ctx.visit("analyst-reviewer", `/reviews/${draft}`);
@@ -3017,7 +3025,6 @@ async function runCross(ctx) {
 
       const { context: ctx2, page: page2 } = await ctx.openIsolatedPage("analyst");
       let v2 = null;
-      let v2Etag = null;
       try {
         if (!ctx.item.roles_used.includes("analyst")) ctx.item.roles_used.push("analyst");
         await ctx.visitOn(page2, "analyst", `/reviews/${draft}`);
@@ -3035,9 +3042,7 @@ async function runCross(ctx) {
           page2.getByRole("button", { name: "上傳並建立新版本" }).click(),
         ]);
         same(ctx, "POST x5 v2 upload", v2Res.status(), 201, "http");
-        v2Etag = parseIntHeader(v2Res.headers()["etag"]);
-        const v2Body = await v2Res.json();
-        v2 = v2Body?.versions?.find(v => v.id === v2Body?.report?.current_version_id) ?? v2Body?.versions?.[0] ?? null;
+        v2 = currentUpload(await v2Res.json(), 2);
         assert.ok(v2?.id && v2.id !== v1.id, "X5 missing distinct v2 version id");
       } finally {
         await ctx2.close().catch(() => {});
@@ -3057,13 +3062,10 @@ async function runCross(ctx) {
         412,
       );
       ctx.interact("click", "舊版覆核觸發 412");
-      const staleAlert = ctx.page
-        .locator("section.panel")
-        .filter({ has: ctx.page.getByRole("heading", { name: "覆核確切版本" }) })
-        .locator("[role='alert']")
-        .first();
-      await staleAlert.waitFor({ state: "visible" });
-      await textIncludes(ctx, "x5_stale_review_412_visible", staleAlert, "更新");
+      // A 412 reloads ResearchWorkbench and replaces the review form.
+      const message = "版次已更新，請重新核對後送出。";
+      const notice = ctx.page.locator("section.research-workbench > p[role='status']").filter({ hasText: message });
+      await textEq(ctx, "x5_stale_review_412_visible", notice, message);
 
       // 4) Reload as analyst -> scope pending & freeze refused
       await ctx.visit("analyst", `/reviews/${draft}`);
@@ -3104,9 +3106,9 @@ async function runCross(ctx) {
         review_case_id: draft,
         v1_version_id: v1.id,
         v2_version_id: v2.id,
-        v1_version_number: v1.version_number ?? 1,
-        v2_version_number: v2.version_number ?? 2,
-        review_version: v2?.version ?? v2Etag ?? reviewCase?.version ?? null,
+        v1_version_number: v1.version_number,
+        v2_version_number: v2.version_number,
+        review_version: v2.version,
       };
       break;
     }
@@ -3670,22 +3672,24 @@ async function runInteraction(ctx) {
       await waitTextInMain(ctx, "forms_blank_error", "請輸入訂閱申辦 ID");
 
       // 2) Format error (格式錯) with input preserved
-      await ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first().click();
-      await ctx.page.locator("form.panel").waitFor({ state: "visible" });
-      await waitNotLoading(ctx.page);
-      const abandonSelectionBtn = ctx.page.getByRole("button", { name: "放棄模型選擇" });
-      const resumeSelectionBtn = ctx.page.getByRole("button", { name: "重新選擇模型" });
-      if ((await abandonSelectionBtn.count()) === 0) {
-        if ((await resumeSelectionBtn.count()) > 0) {
-          await resumeSelectionBtn.click();
-          await waitNotLoading(ctx.page);
-        }
-        const checks = ctx.page.locator("input[type='checkbox']");
+      // Checkout renders the form before the matching request chooses its controls.
+      const matchingPath = "/api/v1/member/portfolio-matching";
+      const form = ctx.page.locator("form.panel").filter({ has: ctx.page.getByRole("heading", { name: /訂閱申辦 · 模型訊號訂閱/ }) });
+      let matching = await observeJson(ctx, matchingPath,
+        () => ctx.page.getByRole("button", { name: /選擇模型訊號訂閱/ }).first().click());
+      if (matching.declined) {
+        matching = await observeJson(ctx, matchingPath + "/selection",
+          () => form.getByRole("button", { name: "重新選擇模型" }).click(), null, 200, "POST");
+      }
+      if (matching.handoff_id) {
+        await textEq(ctx, "forms_confirmed_handoff", form.locator("section p"), `模型選擇已確認 · ${matching.handoff_id}`);
+      } else {
+        const checks = form.locator("input[type='checkbox']:enabled");
         await checks.nth(1).waitFor({ state: "visible" });
         await checks.nth(0).check();
         await checks.nth(1).check();
       }
-      const preceding = ctx.page.locator("fieldset input[type='text'], fieldset input:not([type])").first();
+      const preceding = form.getByLabel("原契約 ID（僅升級填寫）");
       await preceding.fill("bad-contract");
       ctx.expectHttpStatus("POST", "/api/v1/subscriptions/applications", 422);
       await waitApiPostWithEtag(
@@ -3695,7 +3699,7 @@ async function runInteraction(ctx) {
         422,
       );
       ctx.interact("click", "送出格式錯誤原契約 ID");
-      await waitTextInMain(ctx, "forms_format_error_preserved", "原契約 ID");
+      await textIncludes(ctx, "forms_format_error_preserved", form.locator("#preceding-contract-error[role='alert']"), "原契約 ID 請填寫有效的 UUID");
       same(ctx, "forms_format_input_kept", await preceding.inputValue(), "bad-contract", "dom");
 
       // 3) Cross-field contradiction (跨欄矛盾) on F15 refund preview -> 422 + preserved input
@@ -3712,12 +3716,15 @@ async function runInteraction(ctx) {
       await ctx.page.getByLabel("退款理由代碼").fill("form_validation_check");
       await ctx.page.getByLabel("試算政策版本").fill("v1");
       await ctx.page.getByLabel("客戶退款申請證據 ID").fill(finance.request_evidence);
-      const lineSelect = ctx.page.getByLabel("原發票明細").first();
-      await lineSelect.waitFor({ state: "visible" });
-      const firstLineVal = await lineSelect.locator("option").nth(1).getAttribute("value");
-      await lineSelect.selectOption(firstLineVal);
-      const unearnedInput = ctx.page.getByLabel("未履約沖還").first();
-      await unearnedInput.fill("999999");
+      // An overpayment is a 409. The matrix calls for an earned reversal without a recognition (422).
+      assert.ok(standard.invoice_line_id && finance.recognition && trace?.payment_id === standard.payment_id);
+      assert.ok(trace.invoice?.lines.some(line => line.invoice_line_id === standard.invoice_line_id));
+      assert.ok(trace.recognitions?.some(row => row.recognition_id === finance.recognition));
+      await ctx.page.getByLabel("原發票明細").first().selectOption(standard.invoice_line_id);
+      const recognition = ctx.page.getByLabel("原收入認列").first();
+      const earnedInput = ctx.page.getByLabel("已認列沖回").first();
+      assert.equal(await recognition.inputValue(), "");
+      await earnedInput.fill("100");
       ctx.expectHttpStatus("POST", "/api/v1/finance/refunds/preview", 422);
       await waitApiPostWithEtag(
         ctx,
@@ -3725,23 +3732,32 @@ async function runInteraction(ctx) {
         () => ctx.page.getByRole("button", { name: "試算" }).click(),
         422,
       );
-      ctx.interact("click", "送出超額跨欄矛盾試算");
-      await ctx.page.locator("#main [role='alert']").first().waitFor({ state: "visible" });
-      same(ctx, "forms_cross_field_input_kept", await unearnedInput.inputValue(), "999999", "dom");
+      ctx.interact("click", "已認列沖回未選原收入認列");
+      const reason = "earned_reversal_amount requires recognition_id";
+      await textIncludes(ctx, "forms_missing_recognition", ctx.page.locator("#main [role='alert']").filter({ hasText: reason }), reason);
+      same(ctx, "forms_cross_field_input_kept", await earnedInput.inputValue(), "100", "dom");
       await ctx.extra("f15-validation");
 
       // 4) Corrected state & receipt (修正後狀態及回執)
-      await unearnedInput.fill("100");
+      await recognition.selectOption(finance.recognition);
       const previewRes = await waitApiPostWithEtag(
         ctx,
         "/api/v1/finance/refunds/preview",
         () => ctx.page.getByRole("button", { name: "試算" }).click(),
         200,
       );
-      ctx.interact("click", "修正金額後重送試算");
+      ctx.interact("click", "補選原收入認列後重送試算");
+      const preview = previewRes.body;
+      assert.equal(preview?.original_payment_id, standard.payment_id);
+      assert.deepEqual(preview.requested_amount, { amount: "100", currency: "TWD" });
+      assert.equal(preview.allocations?.length, 1);
+      assert.equal(preview.allocations[0].invoice_line_ref, standard.invoice_line_id);
+      assert.equal(preview.allocations[0].recognition_id, finance.recognition, "forms preview recognition mismatch");
+      assert.deepEqual(preview.allocations[0].earned_reversal_amount, preview.requested_amount);
+      assert.ok(HEX64.test(preview.preview_sha256));
       const previewPanel = ctx.page.locator("section[aria-label='退款試算結果']");
       await previewPanel.waitFor({ state: "visible" });
-      await textIncludes(ctx, "forms_corrected_preview_receipt", previewPanel, "100 TWD");
+      await textIncludes(ctx, "forms_corrected_preview_receipt", previewPanel, "退款 100 TWD");
       await textIncludes(ctx, "forms_f15_visible", ctx.page.locator("#main"), "依原發票試算退款");
       await ctx.after();
       ctx.item.original_ids = {
@@ -4232,6 +4248,19 @@ async function runUc15(ctx) {
   }
 }
 
+export function unknownRefundEvidence(id, before, execution, impact) {
+  const after = execution?.body;
+  const checked = impact?.refund;
+  assert.ok(id && [before, after, checked].every(row => row?.id === id), "UC-16.exception refund ID");
+  assert.ok(before.state === "approved" && after.state === "reconciliation_required"
+    && checked.state === after.state, "UC-16.exception refund states");
+  assert.ok(Number.isSafeInteger(before.version) && before.version > 0
+    && Number.isSafeInteger(after.version) && after.version === before.version + 2
+    && execution.etagVersion === after.version && checked.version === after.version,
+  "UC-16.exception refund versions");
+  return { refund_id: id, before_version: before.version, refund_version: after.version };
+}
+
 async function runUc16(ctx) {
   const { standard, finance } = ctx.records;
   switch (ctx.item.id) {
@@ -4315,11 +4344,7 @@ async function runUc16(ctx) {
       await textIncludes(ctx, "uc16_timeout_unknown", ctx.page.locator("#main"), "外部結果未知，待查原單");
       same(ctx, "uc16_no_resubmit_button", await ctx.page.getByRole("button", { name: "向 PSP 送出已核准退款" }).count(), 0);
       await ctx.after();
-      ctx.item.original_ids = {
-        refund_id: finance.pending,
-        before_version: beforeRefund?.version ?? null,
-        refund_version: execRes.etagVersion ?? afterImpact?.refund?.version ?? execRes.body?.version ?? null,
-      };
+      ctx.item.original_ids = unknownRefundEvidence(finance.pending, beforeRefund, execRes, afterImpact);
       break;
     }
     case "UC-16.return": {
@@ -5025,68 +5050,83 @@ async function runUc19(ctx) {
       break;
     }
     case "UC-19.recovered": {
-      const selectSignerStaff = async () => {
-        const staffSelect = ctx.page.getByLabel("選擇人員");
-        await staffSelect.waitFor({ state: "visible" });
-        const targetId = ctx.runState.analystSignerStaffId;
-        const opt = targetId
-          ? staffSelect.locator(`option[value="${targetId}"]`)
-          : staffSelect.locator("option").filter({ hasText: /簽章分析師|分析師甲/ }).first();
-        if (await opt.count() > 0) {
-          const val = await opt.getAttribute("value");
-          if (val && (await staffSelect.inputValue()) !== val) {
-            await observeJson(ctx, `/api/v1/people/staff/${val}`, () => staffSelect.selectOption(val));
-            ctx.interact("select", "選擇人員", val);
-            await waitNotLoading(ctx.page);
-          }
-          return val;
-        }
-        return await staffSelect.inputValue();
+      const { analystSignerStaffId: staffId, tradeChangeId: changeId } = ctx.runState;
+      assert.ok(staffId && changeId, "UC-19 requires the original trade request");
+      const path = `/api/v1/people/staff/${staffId}`;
+      const readTrade = async (role, state) => {
+        // StaffDetail refreshes the same URL after approval. A response from
+        // that page can arrive during navigation and lose its body. Subscribe
+        // once before visiting, including when the signer is already selected.
+        const matches = matchAuthPath(path);
+        const [response] = await Promise.all([
+          ctx.page.waitForResponse(res => matches(res)
+            && AUTH_SYNTHETIC_ROLE_RE.exec(res.request().headers().authorization)?.[1] === role),
+          (async () => {
+            await ctx.visit(role, "/admin/access");
+            const select = ctx.page.getByLabel("選擇人員");
+            await select.waitFor({ state: "visible" });
+            if (await select.inputValue() !== staffId) {
+              await select.selectOption(staffId);
+              ctx.interact("select", "選擇人員", staffId);
+            }
+            assert.equal(await select.inputValue(), staffId, "UC-19 selected staff identity");
+          })(),
+        ]);
+        same(ctx, `GET ${path}`, response.status(), 200, "http");
+        const { staff, history } = await response.json();
+        assert.equal(staff?.staff_id, staffId, "UC-19 staff identity");
+        assert.ok(Number.isSafeInteger(staff.revision) && staff.revision > 0, "UC-19 staff revision");
+        assert.equal(response.headers().etag, `"${staff.revision}"`, "UC-19 staff revision ETag");
+        const changes = history.filter(row => row.id === changeId);
+        assert.equal(changes.length, 1, "UC-19 trade history");
+        const [change] = changes;
+        assert.equal(change.staff_id, staffId, "UC-19 trade staff identity");
+        assert.equal(change.kind, "trade_declaration", "UC-19 trade kind");
+        assert.equal(change.state, state, "UC-19 trade state");
+        assert.ok(Number.isSafeInteger(change.revision) && change.revision > 0, "UC-19 trade revision");
+        return { staff, change };
       };
-      await ctx.visit("compliance-supervisor", "/admin/access");
-      await waitNotLoading(ctx.page);
-      await ctx.page.locator("#main").getByText("沿革與證據", { exact: false }).first().waitFor({ state: "visible" });
+      const before = await readTrade("compliance-supervisor", "requested");
+      const details = ctx.page.locator("#main details").filter({
+        has: ctx.page.locator("p", { hasText: `異動編號 ${changeId}・` }),
+      });
+      const pendingDetails = details.filter({ has: ctx.page.locator("summary", { hasText: "待覆核" }) });
+      await pendingDetails.waitFor({ state: "visible" });
       await ctx.before();
       await waitTextInMain(ctx, "uc19_compliance_supervisor_view", "人員資格與權限");
-      const selectedStaffId = await selectSignerStaff();
-      await ctx.page.locator("#main").getByText("沿革與證據", { exact: false }).first().waitFor({ state: "visible" });
-      const changeId = ctx.runState.tradeChangeId;
-      const pendingDetails = ctx.page.locator("#main details").filter({
-        has: ctx.page.locator("summary", { hasText: "待覆核" }),
-      }).first();
-      await pendingDetails.waitFor({ state: "visible" });
       await pendingDetails.locator("summary").click();
       ctx.interact("click", "展開待覆核異動");
       await pendingDetails.locator("input[name='reason']").fill("uc19_independent_approve");
-      const approveBtn = pendingDetails.getByRole("button", { name: "核准" }).first();
+      const approveBtn = pendingDetails.getByRole("button", { name: "核准", exact: true });
       await approveBtn.waitFor({ state: "visible" });
       const decided = await waitApiPostWithEtag(
         ctx,
-        changeId ? `/api/v1/people/changes/${changeId}/decision` : /\/api\/v1\/people\/changes\/[^/]+\/decision$/,
+        `/api/v1/people/changes/${changeId}/decision`,
         () => approveBtn.click(),
         200,
       );
       ctx.interact("click", "獨立核准異動");
-      await waitTextInMain(ctx, "uc19_independent_approved", "已核准");
+      assert.equal(decided.body?.id, changeId, "UC-19 decision identity");
+      assert.equal(decided.body.staff_id, staffId, "UC-19 decision staff identity");
+      assert.equal(decided.body.state, "approved", "UC-19 decision state");
+      assert.equal(decided.body.revision, before.change.revision + 1, "UC-19 decision revision");
+      assert.equal(decided.etagVersion, decided.body.revision, "UC-19 decision ETag");
+      const approved = details.locator("summary").filter({ hasText: "已核准" });
+      await textIncludes(ctx, "uc19_independent_approved", approved, "已核准");
 
-      const hrStaffDetail = await observeJsonWithEtag(
-        ctx,
-        `/api/v1/people/staff/${selectedStaffId}`,
-        async () => {
-          await ctx.visit("hr-supervisor", "/admin/access");
-          await waitNotLoading(ctx.page);
-          await selectSignerStaff();
-        },
-      );
+      const hr = await readTrade("hr-supervisor", "approved");
+      assert.equal(hr.change.revision, decided.body.revision, "UC-19 trade revision");
+      assert.equal(hr.staff.revision, before.staff.revision + 1, "UC-19 staff revision");
       await waitTextInMain(ctx, "uc19_hr_supervisor_view", "人員資格與權限");
-      await waitTextInMain(ctx, "uc19_hr_sees_approved", "已核准");
+      await textIncludes(ctx, "uc19_hr_sees_approved", approved, "已核准");
       await ctx.after();
       ctx.item.original_ids = {
-        staff_id: selectedStaffId,
-        change_id: decided.body?.id ?? changeId ?? null,
-        before_change_revision: decided.etagVersion ? decided.etagVersion - 1 : 1,
-        change_version: decided.etagVersion ?? decided.body?.revision ?? null,
-        people_version: hrStaffDetail.etagVersion ?? hrStaffDetail.body?.revision ?? null,
+        staff_id: hr.staff.staff_id,
+        change_id: hr.change.id,
+        before_staff_revision: before.staff.revision,
+        before_change_revision: before.change.revision,
+        change_version: hr.change.revision,
+        people_version: hr.staff.revision,
       };
       break;
     }

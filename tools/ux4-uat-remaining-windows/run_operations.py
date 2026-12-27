@@ -424,6 +424,7 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "maker_cannot_self_approve_refund",
     "no_residual_recovery_rows_after_switch",
     "uc21_absent_from_unknown_queue",
+    "uc21_live_access_denied_zero_rows",
     "uc16_maker_cannot_self_approve",
     "uc16_no_resubmit_button",
     "x8_no_resubmit_button",
@@ -936,7 +937,7 @@ def _build_item_contracts(
     ]
     contracts["forms"]["required_dom_checks"] = (
         "forms_blank_error", "forms_format_error_preserved", "forms_format_input_kept",
-        "forms_cross_field_input_kept", "forms_corrected_preview_receipt", "forms_f15_visible",
+        "forms_missing_recognition", "forms_cross_field_input_kept", "forms_corrected_preview_receipt", "forms_f15_visible",
     )
     contracts["forms"]["required_original_id_keys"] = (
         "payment_id", "assessment_id", "preview_sha256", "invoice_version", "evaluation_version",
@@ -1531,6 +1532,7 @@ def _build_item_contracts(
     )
     contracts["UC-19.recovered"]["required_roles"] = {"hr-supervisor", "compliance-supervisor"}
     contracts["UC-19.recovered"]["required_http"] = [
+        _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role="compliance-supervisor"),
         _rule("POST", r"^/api/v1/people/changes/([^/]+)/decision$", (200,), if_match_from_id_key="before_change_revision", bind_id_key="change_id", role="compliance-supervisor", body_fields={"decision": "approve"}),
         _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), bind_id_key="staff_id", role="hr-supervisor"),
     ]
@@ -1538,7 +1540,9 @@ def _build_item_contracts(
         "uc19_compliance_supervisor_view", "uc19_independent_approved",
         "uc19_hr_supervisor_view", "uc19_hr_sees_approved",
     )
-    contracts["UC-19.recovered"]["required_original_id_keys"] = ("staff_id", "change_id", "before_change_revision", "change_version", "people_version")
+    contracts["UC-19.recovered"]["required_original_id_keys"] = (
+        "staff_id", "change_id", "before_staff_revision", "before_change_revision", "change_version", "people_version",
+    )
 
     contracts["UC-20.entry"]["required_http"] = [_rule("GET", r"^/api/v1/audit/plans/([^/]+)$", (200,), bind_id_key="audit_plan_id", role="internal-auditor")]
     contracts["UC-20.entry"]["required_dom_checks"] = ("audit_plans_heading", "uc20_plan_selected")
@@ -1919,7 +1923,7 @@ def _validate_stateful_writes(
     if item_id in (
         "UC-16.return", "UC-17.return", "UC-17.recovered",
         "UC-18.return", "UC-18.normal", "UC-19.return", "UC-19.recovered",
-        "UC-20.normal", "UC-20.recovered", "keyboard", "handoff", "F10", "X5",
+        "UC-20.normal", "UC-20.recovered", "keyboard", "handoff", "F10", "X5", "forms",
     ):
         _validate_ordered_http_sequence(item_id, http_responses, original_ids, contract["required_http"])  # type: ignore[arg-type]
 
@@ -1934,11 +1938,17 @@ def _validate_stateful_writes(
     if item_id == "UC-16.normal":
         require_inc("before_version", "refund_version")
     elif item_id == "UC-16.exception":
+        # Product 7253c900 finance_control/service.py:1319,1349. This specific
+        # approved -> submitted -> reconciliation_required scenario has one
+        # HTTP execution and two commits. Replays and webhook races are distinct.
+        _validate_ordered_http_sequence(item_id, http_responses, original_ids, contract["required_http"])
+        writes = [row for row in http_responses if row.get("method") == "POST"]
+        require(len(writes) == 1, "UC-16.exception: exactly one execution required")
         b = original_ids.get("before_version")
         a = original_ids.get("refund_version")
         require(
-            type(b) is int and type(a) is int and a in (b + 1, b + 2),
-            f"UC-16.exception: expected refund_version ({a!r}) in ({b!r}+1, {b!r}+2)",
+            type(b) is int and type(a) is int and a == b + 2,
+            f"UC-16.exception: expected refund_version ({a!r}) == before_version ({b!r}) + 2",
         )
     elif item_id == "UC-16.return":
         require_inc("before_version", "after_query_version")
@@ -1974,6 +1984,10 @@ def _validate_stateful_writes(
         require_inc("before_work_version", "recuse_revision")
         require_inc("recuse_revision", "work_version")
     elif item_id == "UC-19.recovered":
+        # Each approval advances the staff and trade declaration independently.
+        require(sum(row.get("method") == "POST" for row in http_responses) == 1,
+                "UC-19.recovered: exactly one approval required")
+        require_inc("before_staff_revision", "people_version")
         require_inc("before_change_revision", "change_version")
     elif item_id == "UC-20.normal":
         require_inc("before_version", "after_workpaper_version")
@@ -2030,7 +2044,20 @@ def _validate_business_dom_values(
             f"{item_id}: {check_name!r} must equal {target!r}, got expected={row['expected']!r} actual={row['actual']!r}",
         )
 
-    if item_id == "UC-15.entry":
+    if item_id == "X5":
+        require_contains("x5_draft_visible", str(original_ids["review_case_id"]))
+        require_contains("x5_v1_returned_visible", "退回")
+        require_exact_str("x5_stale_review_412_visible", "版次已更新，請重新核對後送出。")
+        require_contains("x5_scope_pending_visible", "發布範圍待整合驗證")
+    elif item_id == "forms":
+        require_contains("forms_blank_error", "請輸入訂閱申辦 ID")
+        require_contains("forms_format_error_preserved", "原契約 ID 請填寫有效的 UUID")
+        require_exact_str("forms_format_input_kept", "bad-contract")
+        require_contains("forms_missing_recognition", "earned_reversal_amount requires recognition_id")
+        require_exact_str("forms_cross_field_input_kept", "100")
+        require_contains("forms_corrected_preview_receipt", "退款 100 TWD")
+        require_contains("forms_f15_visible", "依原發票試算退款")
+    elif item_id == "UC-15.entry":
         require_contains("uc15_contract_link_visible", str(original_ids["contract_id"]))
         require_contains("uc15_contract_operator_reads_effective", "effective")
     elif item_id == "UC-16.normal":

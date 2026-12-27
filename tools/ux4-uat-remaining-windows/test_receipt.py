@@ -95,6 +95,25 @@ def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
 
 
 def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
+    labels = {
+        "x5_draft_visible": str(original_ids.get("review_case_id")),
+        "x5_v1_returned_visible": "退回",
+        "x5_scope_pending_visible": "發布範圍待整合驗證",
+        "forms_blank_error": "請輸入訂閱申辦 ID",
+        "forms_format_error_preserved": "原契約 ID 請填寫有效的 UUID",
+        "forms_missing_recognition": "earned_reversal_amount requires recognition_id",
+        "forms_corrected_preview_receipt": "退款 100 TWD",
+        "forms_f15_visible": "依原發票試算退款",
+    }
+    exact = {
+        "x5_stale_review_412_visible": "版次已更新，請重新核對後送出。",
+        "forms_format_input_kept": "bad-contract",
+        "forms_cross_field_input_kept": "100",
+    }
+    if chk in labels:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": f"includes {labels[chk]}", "actual": labels[chk]}
+    if chk in exact:
+        return {"check": chk, "kind": "dom", "passed": True, "expected": exact[chk], "actual": exact[chk]}
     if chk in ro.COUNT_ZERO_CHECKS:
         return {"check": chk, "kind": "dom", "passed": True, "expected": 0, "actual": 0}
     if chk in ro.COUNT_ONE_CHECKS:
@@ -224,8 +243,10 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         original_ids[str(req_key)] = _sample_value_for_id_key(str(req_key))
 
     # Apply realistic R5 version increments & distinct entity IDs per scenario
-    if item_id in ("UC-16.normal", "UC-16.exception"):
+    if item_id == "UC-16.normal":
         original_ids.update(before_version=1, refund_version=2)
+    elif item_id == "UC-16.exception":
+        original_ids.update(before_version=1, refund_version=3)
     elif item_id == "UC-16.return":
         original_ids.update(before_version=1, after_query_version=2, recovery_version=3)
     elif item_id == "UC-17.normal":
@@ -247,7 +268,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "UC-19.return":
         original_ids.update(before_work_version=1, recuse_revision=2, work_version=3)
     elif item_id == "UC-19.recovered":
-        original_ids.update(before_change_revision=1, change_version=2)
+        original_ids.update(before_staff_revision=6, people_version=7, before_change_revision=1, change_version=2)
     elif item_id == "UC-20.normal":
         original_ids.update(before_version=1, after_workpaper_version=2, version=3)
     elif item_id in ("UC-20.exception", "UC-20.return"):
@@ -571,11 +592,127 @@ def _write_simple_batch(path: Path, schema: str, scope: str, statuses: dict[str,
 
 
 class RemainingReceiptTests(unittest.TestCase):
+    def test_x5_and_forms_require_real_visible_values_and_ordered_previews(self) -> None:
+        for iid in ("X5", "forms"):
+            images = {}
+            item = _make_item(iid, images, None)
+            self.assertEqual(ro._validate_item(item, {iid}, images, None, {}), (iid, "passed"))
+            for index, record in enumerate(item["assertions"]):
+                if not record["check"].startswith(("x5_", "forms_")) or type(record["actual"]) is not str:
+                    continue
+                with self.subTest(check=record["check"]), self.assertRaises(ValueError):
+                    bad = deepcopy(item)
+                    bad["assertions"][index].update(expected="ok", actual="ok")
+                    ro._validate_item(bad, {iid}, images, None, {})
+        iid = "forms"
+        images = {}
+        item = _make_item(iid, images, None)
+        for mode in ("out_of_order", "no_field_error", "other_amount"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                bad = deepcopy(item)
+                if mode == "out_of_order":
+                    bad["http_responses"].reverse()
+                elif mode == "no_field_error":
+                    bad["assertions"] = [r for r in bad["assertions"] if r["check"] != "forms_missing_recognition"]
+                else:
+                    entry = next(r for r in bad["assertions"] if r["check"] == "forms_corrected_preview_receipt")
+                    entry["actual"] = "退款 1100 TWD · 可退餘額 100 TWD"
+                ro._validate_item(bad, {iid}, images, None, {})
+
+    def test_uc19_reads_the_same_staff_before_and_after_exactly_one_decision(self) -> None:
+        iid = "UC-19.recovered"
+        images = {}
+        item = _make_item(iid, images, None)
+        decision = next(row for row in item["http_responses"] if row["method"] == "POST")
+        after = next(row for row in item["http_responses"] if row["role"] == "hr-supervisor")
+        before = dict(after, role="compliance-supervisor")
+        item["http_responses"] = [before, decision, after]
+        self.assertEqual(ro._validate_item(item, {iid}, images, None, {}), (iid, "passed"))
+        for case, calls in (
+            ("no_prior_read", [decision, after]),
+            ("late_prior_read", [decision, before, after]),
+            ("wrong_prior_role", [after, decision, after]),
+            ("other_staff", [dict(before, path=before["path"][:-1] + "9"), decision, after]),
+            ("repeated_decision", [before, decision, decision, after]),
+            ("wrong_final_role", [before, decision, before]),
+        ):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                ro._validate_item(dict(item, http_responses=calls), {iid}, images, None, {})
+        for version in (6, 8):
+            with self.subTest(people_version=version), self.assertRaises(ValueError):
+                bad_ids = dict(item["original_ids"], people_version=version)
+                ro._validate_item(dict(item, original_ids=bad_ids), {iid}, images, None, {})
+
+    def test_uc21_denied_table_requires_an_observed_integer_zero(self) -> None:
+        item_id = "UC-21.recovered"
+        name = "uc21_live_access_denied_zero_rows"
+        images = {}
+        item = _make_item(item_id, images, None)
+        index = next(i for i, a in enumerate(item["assertions"]) if a["check"] == name)
+        # Match the browser's row count independently of the sample generator.
+        item["assertions"][index].update(kind="dom", expected=0, actual=0)
+
+        def verify(row):
+            return ro._validate_item(row, {item_id}, images, None, {})
+
+        for expected, actual in ((False, False), (0, False), (0.0, 0.0), ("0", "0"),
+                                 (1, 1), (0, 1), (1, 0), (None, None)):
+            with self.subTest(expected=expected, actual=actual):
+                row = deepcopy(item)
+                row["assertions"][index].update(expected=expected, actual=actual)
+                with self.assertRaises(ValueError):
+                    verify(row)
+        for mode in ("missing", "data", "missing_denial", "wrong_role"):
+            with self.subTest(mode=mode):
+                row = deepcopy(item)
+                if mode == "missing":
+                    row["assertions"].pop(index)
+                elif mode == "data":
+                    row["assertions"][index]["kind"] = "data"
+                else:
+                    denial = next(r for r in row["http_responses"] if r["status"] == 403)
+                    if mode == "missing_denial":
+                        row["http_responses"].remove(denial)
+                    else:
+                        denial["role"] = "finance-operator"
+                with self.assertRaises(ValueError):
+                    verify(row)
+        self.assertEqual(verify(item), (item_id, "passed"))
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="ux4-rem-test-"))
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_unknown_refund_requires_prepare_and_finalize_for_one_execution(self):
+        item_id = "UC-16.exception"
+        images = {}
+        item = _make_item(item_id, images, None)
+        item["original_ids"].update(before_version=2, refund_version=4)
+        next(r for r in item["http_responses"] if r["method"] == "POST")["if_match"] = '"2"'
+        def verify(probe):
+            return ro._validate_item(probe, {item_id}, images, None, {})
+        self.assertEqual(verify(item), (item_id, "passed"))
+        for bad in (3, 2, 5, True, "4"):
+            with self.subTest(version=bad):
+                other = deepcopy(item)
+                other["original_ids"]["refund_version"] = bad
+                with self.assertRaises(ValueError):
+                    verify(other)
+        for change in ("wrong order", "repeated execution", "wrong If-Match"):
+            with self.subTest(change=change):
+                other = deepcopy(item)
+                responses = other["http_responses"]
+                post = next(r for r in responses if r["method"] == "POST")
+                if change == "wrong order":
+                    responses.reverse()
+                elif change == "repeated execution":
+                    responses.append(deepcopy(post))
+                else:
+                    post["if_match"] = '"3"'
+                with self.assertRaises(ValueError):
+                    verify(other)
 
     def test_r4_js_fields_round_trip(self) -> None:
         # Feed FULL dispatchItem collector outputs (roles_used, http_responses,
@@ -1484,13 +1621,13 @@ class RemainingReceiptTests(unittest.TestCase):
         )
 
         # Generalizations
-        # UC-16.exception allows two-phase CAS increment (+1 or +2), rejects 0 or +3
+        # UC-16.exception requires prepare and finalize in the pinned unknown-result path
         images_16e: dict[str, str] = {}
         it_16e = _make_item("UC-16.exception", images_16e, None)
         it_16e["original_ids"].update(before_version=2, refund_version=4)  # type: ignore[union-attr]
         next(r for r in it_16e["http_responses"] if r["method"] == "POST")["if_match"] = '"2"'  # type: ignore[union-attr]
         ro._validate_item(it_16e, set(ro.SCOPES["remaining-all"]), images_16e, None, {})
-        for bad_ver in (2, 5):
+        for bad_ver in (2, 3, 5):
             bad_16e = deepcopy(it_16e)
             bad_16e["original_ids"]["refund_version"] = bad_ver  # type: ignore[index]
             with self.assertRaises(ValueError, msg=f"UC-16.exception refund_version={bad_ver} must fail"):

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   EXECUTION_ORDER,
@@ -22,6 +24,7 @@ import {
   parseMidnightPeriod,
   parseRevenueRunSummary,
   dispatchItem,
+  unknownRefundEvidence,
   runRemainingItems,
   validateDelivery,
   validatePage,
@@ -522,7 +525,7 @@ test("operations.mjs enforces real flows, no seeded placeholder, no ambiguous ma
 });
 
 // Formal caller tests invoking dispatchItem directly (in-memory fake Playwright page/ctx)
-function makeFakeCtx(itemId, { records, routeHandler, cellText, textByRoute = {}, hasRevokeBtn = true, hasSecondTenant = true, hasReplayBtn = true, hasDraftDetails = false }) {
+function makeFakeCtx(itemId, { records, routeHandler, cellText, control, textByRoute = {}, hasRevokeBtn = true, hasSecondTenant = true, hasReplayBtn = true, hasDraftDetails = false }) {
   let currentRole = null;
   let currentRoute = "/";
   let currentMainText = "";
@@ -626,6 +629,7 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, textByRoute = {}
         for (const r of res?.responses || []) emitResponse(r);
       },
     };
+    if (control) control(loc, selectorOrText);
     return loc;
   };
 
@@ -701,6 +705,132 @@ function makeFakeCtx(itemId, { records, routeHandler, cellText, textByRoute = {}
   };
   return { ctx, item, isNotRun: () => explicitlyNotRun };
 }
+
+test("X5 requires the stale review 412 and the workbench notice, before checking the draft", async t => {
+  const uploadDir = mkdtempSync(join(tmpdir(), "ux4-x5-"));
+  t.after(() => rmSync(uploadDir, { recursive: true, force: true }));
+  async function run({ status = 412, notice = "版次已更新，請重新核對後送出。", published = false, missing = "" } = {}) {
+    const path = "/api/v1/review-cases/draft";
+    const response = (url, body, method = "GET", code = 200) => ({ responses: [{ url, body, method, status: code }] });
+    let version = 0, reviews = 0;
+    const { ctx, item } = makeFakeCtx("X5", {
+      records: { draft: "draft" },
+      routeHandler(event, { route, target }) {
+        if (event === "visit") {
+          if (route === "/reviews/draft") return { ...response(path, { version: 1 }), text: "draft 退回 發布範圍待整合驗證" };
+          if (route === "/report-versions/v2/sign") return response("/api/v1/report-versions/v2", { allowed_actions: [] });
+          if (route === "/publications") return response("/api/v1/publications", { items: published ? [{ report_version_id: "v2" }] : [] });
+          if (route === "/deliveries") return response("/api/v1/deliveries", { items: [] });
+        }
+        if (target === "reload") return response(path + "/research-workbench", { report: {} });
+        if (target.endsWith(":上傳並建立新版本")) {
+          const id = "v" + ++version;
+          const body = { report: { current_version_id: id }, versions: [{ id, version_number: version, version }] };
+          if (missing === id + "_current") delete body.report.current_version_id;
+          if (missing === id + "_number") delete body.versions[0].version_number;
+          if (missing === id + "_revision") delete body.versions[0].version;
+          return response(path + "/research-versions", body, "POST", 201);
+        }
+        if (target.endsWith(":送出覆核")) return response(path + "/research-versions/v1/review", {}, "POST", ++reviews === 1 ? 201 : status);
+        assert.fail("unexpected X5 action");
+      },
+      cellText: (sel, text) => sel.startsWith("section.research-workbench > p[role='status']") ? notice : text,
+      control(loc, sel) {
+        loc.setInputFiles = async () => {};
+        loc.check = async () => {};
+        if (sel.includes("[role='alert']")) loc.waitFor = async () => assert.fail("412 reload does not set ReviewForm.error");
+      },
+    });
+    ctx.uploadDir = uploadDir;
+    ctx.runState = {};
+    ctx.page.reload = () => ctx.page.locator("reload").click();
+    ctx.openIsolatedPage = async () => ({ page: ctx.page, context: { async close() {} } });
+    ctx.visitOn = async () => {};
+    await dispatchItem(ctx);
+    return item;
+  }
+  const item = await run();
+  assert.equal(item.assertions.find(x => x.check === "x5_stale_review_412_visible").actual, "版次已更新，請重新核對後送出。");
+  assert.equal(item.original_ids.v2_version_id, "v2");
+  await assert.rejects(run({ status: 201 }), /POST .*review/);
+  await assert.rejects(run({ notice: "來源已更新" }), /x5_stale_review_412_visible/);
+  await assert.rejects(run({ published: true }), /x5_zero_publication_for_draft/);
+  for (const missing of ["v1_current", "v2_current", "v1_number", "v2_number", "v2_revision"]) {
+    await assert.rejects(run({ missing }), /X5/, missing);
+  }
+});
+
+test("forms waits for the matching response before choosing controls and corrects only the missing recognition", async () => {
+  async function run({ state = "confirmed", displayed = "handoff-a", receipt = "earning-a", reason = "earned_reversal_amount requires recognition_id" } = {}) {
+    const matching = "/api/v1/member/portfolio-matching";
+    const selection = { declined: state === "declined", handoff_id: state === "confirmed" ? "handoff-a" : null };
+    const values = new Map();
+    let checked = 0, resumed = 0, previews = 0;
+    const response = (url, body, status = 200, method = "GET") => ({ responses: [{ url, body, method, status }] });
+    const { ctx, item } = makeFakeCtx("forms", {
+      records: {
+        standard: { payment_id: "payment", invoice_line_id: "line" },
+        upgrade: { assessment: "case", evaluation: 1 },
+        finance: { request_evidence: "evidence", recognition: "earning-a" },
+      },
+      routeHandler(event, { target }) {
+        if (event === "visit") return {};
+        if (target.endsWith(":開啟")) return { text: "請輸入訂閱申辦 ID" };
+        if (target.includes("選擇模型訊號訂閱")) return response(matching, selection);
+        if (target.endsWith(":重新選擇模型")) {
+          resumed++;
+          return response(matching + "/selection", { declined: false, handoff_id: null }, 200, "POST");
+        }
+        if (target.endsWith(":建立申辦")) return response("/api/v1/subscriptions/applications", {}, 422, "POST");
+        if (target.endsWith(":查詢")) return response("/api/v1/finance/payments/payment/trace", {
+          payment_id: "payment", invoice: { version: 2, lines: [{ invoice_line_id: "line" }] },
+          recognitions: [{ recognition_id: "earning-a", invoice_line_id: "line" }],
+        });
+        if (target.endsWith(":試算")) {
+          const path = "/api/v1/finance/refunds/preview";
+          assert.equal(values.get("label:原發票明細"), "line");
+          assert.equal(values.get("label:已認列沖回"), "100");
+          if (++previews === 1) {
+            assert.ok(!values.get("label:原收入認列"));
+            return response(path, {}, 422, "POST");
+          }
+          assert.equal(values.get("label:原收入認列"), "earning-a");
+          return { ...response(path, {
+            original_payment_id: "payment", requested_amount: { amount: "100", currency: "TWD" },
+            allocations: [{ recognition_id: receipt, invoice_line_ref: "line", earned_reversal_amount: { amount: "100", currency: "TWD" } }],
+            preview_sha256: "a".repeat(64),
+          }, 200, "POST"), text: "依原發票試算退款 退款 100 TWD" };
+        }
+        assert.fail("unexpected forms action");
+      },
+      cellText(sel, text) {
+        if (sel.includes("preceding-contract-error")) return "原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。";
+        if (sel.includes("[role='alert']")) return reason;
+        if (sel.startsWith("form.panel") && sel.endsWith(">>section p")) return "模型選擇已確認 · " + displayed;
+        return text;
+      },
+      control(loc, sel) {
+        // Simulate a rendered form with no controls until React commits the matching response.
+        if (sel.includes("checkbox")) {
+          loc.waitFor = async () => assert.notEqual(state, "confirmed", "no checkboxes for a confirmed handoff");
+          loc.check = async () => { checked++; };
+        }
+        loc.getAttribute = async name => name === "value" ? "line" : null;
+        loc.fill = loc.selectOption = async value => values.set(sel, value);
+        loc.inputValue = async () => values.get(sel) ?? "";
+      },
+    });
+    await dispatchItem(ctx);
+    assert.equal(checked, state === "confirmed" ? 0 : 2);
+    assert.equal(resumed, state === "declined" ? 1 : 0);
+    assert.equal(previews, 2);
+    assert.equal(item.original_ids.preview_sha256, "a".repeat(64));
+  }
+  for (const state of ["confirmed", "available", "declined"]) await run({ state });
+  await assert.rejects(run({ displayed: "another" }), /forms_confirmed_handoff/);
+  await assert.rejects(run({ reason: "evidence_not_found" }), /forms_missing_recognition/);
+  await assert.rejects(run({ receipt: "another" }), /recognition/);
+});
 
 test("R3 formal caller tests: X7 enforces revoke action/entity, member-a denial, member-b detail readability, and missing responses", async () => {
   const pubId = "pub-1";
@@ -1188,6 +1318,104 @@ test("UC-15 return waits for the same source, authorized form, write and fresh e
   assert.equal(order.filter(o => o.startsWith("POST")).length, 2);
 });
 
+// A delayed compliance refresh has the same URL as HR's read. Navigation can
+// discard its body even though the response event is still delivered.
+function peopleRecoveryFixture({ late = true, hrFirst = false, mutate = () => {} } = {}) {
+  const path = "/api/v1/people/staff/signer";
+  const decision = { id: "trade", staff_id: "signer", kind: "trade_declaration", state: "approved", revision: 2 };
+  const pending = { ...decision, state: "requested", revision: 1 };
+  const initial = { staff: { staff_id: "signer", revision: 6 }, history: [pending] };
+  const result = { staff: { staff_id: "signer", revision: 7 }, history: [{ ...decision }] };
+  const fixture = { initial, decision, result, hrEtag: '"7"', hrRole: "hr-supervisor", approved: true };
+  mutate(fixture);
+  const waiters = new Set();
+  const reads = [];
+  let selected, role, writes = 0;
+  function emit(who, body, etag, method = "GET", expired = false) {
+    const url = method === "GET" ? path : "/api/v1/people/changes/trade/decision";
+    const response = {
+      url: () => "https://example.invalid" + url,
+      request: () => ({ method: () => method, headers: () => ({ authorization: "Bearer synthetic-" + who }) }),
+      status: () => 200,
+      headers: () => ({ "content-type": "application/json", etag }),
+      json: async () => {
+        if (expired) throw new Error("Network.getResponseBody: No resource with given identifier found");
+        reads.push(who + " " + method);
+        return body;
+      },
+    };
+    for (const w of waiters) {
+      if (w.matches(response)) { waiters.delete(w); w.resolve(response); }
+    }
+  }
+  const { ctx, item } = makeFakeCtx("UC-19.recovered", {
+    routeHandler(op, info) {
+      if (op === "visit") {
+        role = info.role;
+        if (role === "hr-supervisor" && late) emit("compliance-supervisor", result, '"7"', "GET", true);
+        selected = role === "hr-supervisor" && hrFirst ? "signer" : "other";
+        if (selected === "signer") emit(fixture.hrRole, result, fixture.hrEtag);
+        return { text: "人員資格與權限 " + (role === "hr-supervisor" && fixture.approved ? "已核准" : "待覆核") };
+      }
+      if (info.target === "role:button:核准") {
+        assert.equal(role, "compliance-supervisor");
+        assert.equal(++writes, 1);
+        emit(role, decision, '"2"', "POST");
+        return { text: "人員資格與權限 已核准" };
+      }
+    },
+  });
+  ctx.runState = { analystSignerStaffId: "signer", tradeChangeId: "trade" };
+  ctx.page.getByLabel = label => {
+    assert.equal(label, "選擇人員");
+    return {
+      waitFor: async () => {}, inputValue: async () => selected,
+      locator: () => ({ count: async () => 1, getAttribute: async () => "signer" }),
+      selectOption: async target => {
+        assert.equal(target, "signer");
+        selected = target;
+        if (role === "hr-supervisor") emit(fixture.hrRole, result, fixture.hrEtag);
+        else emit(role, initial, '"6"');
+      },
+    };
+  };
+  ctx.page.waitForResponse = matches => new Promise((resolve, reject) => {
+    const listener = { matches, resolve };
+    waiters.add(listener);
+    setImmediate(() => { if (waiters.delete(listener)) reject(new Error("missing matching HR response")); });
+  });
+  return { ctx, item, reads, writes: () => writes };
+}
+
+test("UC-19.recovered ignores a late same-path compliance refresh after the decision", async () => {
+  for (const hrFirst of [false, true]) {
+    const probe = peopleRecoveryFixture({ hrFirst });
+    await dispatchItem(probe.ctx);
+    assert.equal(probe.writes(), 1);
+    assert.deepEqual(probe.reads, ["compliance-supervisor GET", "compliance-supervisor POST", "hr-supervisor GET"]);
+    assert.deepEqual(probe.item.original_ids, {
+      staff_id: "signer", change_id: "trade", before_staff_revision: 6, before_change_revision: 1, change_version: 2, people_version: 7,
+    });
+  }
+});
+
+test("UC-19.recovered refuses a wrong-role or unrelated HR detail and never retries approval", async () => {
+  for (const [mutate, error] of [
+    [f => { f.hrRole = "compliance-supervisor"; }, /missing matching HR response/],
+    [f => { f.result.staff.staff_id = "someone-else"; }, /staff identity/],
+    [f => { f.hrEtag = '"8"'; }, /staff revision/],
+    [f => { f.result.history[0].id = "another"; }, /trade history/],
+    [f => { f.result.history[0].state = "requested"; }, /trade state/],
+    [f => { f.result.history[0].revision = 3; }, /trade revision/],
+    [f => { f.decision.id = "another"; }, /decision identity/],
+    [f => { f.approved = false; }, /uc19_hr_sees_approved/],
+  ]) {
+    const probe = peopleRecoveryFixture({ late: false, mutate });
+    await assert.rejects(() => dispatchItem(probe.ctx), error);
+    assert.equal(probe.writes(), 1);
+  }
+});
+
 test("sales uses real grouped samples, keeps missing denominators null and rejects restricted reads", () => {
   const sample = { key: "g1", denominator: "4", numerator: "1", value: "0.25", state: "complete" };
   const unavailable = { key: "g0", denominator: null, numerator: null, value: null, state: "unavailable" };
@@ -1321,4 +1549,22 @@ test("R5 X10 rejects substring v20 or missing approved status in RuleTable row",
   await assert.rejects(() => dispatchItem(makeBadX10("v20", "已核准").ctx), /x10_v2_approved_visible/);
   await assert.rejects(() => dispatchItem(makeBadX10("v2", "草稿").ctx), /x10_v2_approved_visible/);
   await dispatchItem(makeBadX10("v2", "生效中").ctx);
+});
+
+test("unknown refund binds execution ETag, body and impact to one two-phase refund", () => {
+  const before = {id:"a", state:"approved", version:2};
+  const done = {id:"a", state:"reconciliation_required", version:4};
+  const evidence = (b = before, e = done, i = done, etag = e.version) =>
+    unknownRefundEvidence("a", b, {body:e, etagVersion:etag}, {refund:i});
+  assert.deepEqual(evidence(), {refund_id:"a", before_version:2, refund_version:4});
+  for (const version of [2, 3, 5, "4", true]) {
+    const changed = {...done, version};
+    assert.throws(() => evidence(before, changed, changed), /versions/);
+  }
+  for (const change of [{id:"other"}, {state:"confirmed"}, {version:5}]) {
+    assert.throws(() => evidence({...before, ...change}), /UC-16/);
+    assert.throws(() => evidence(before, {...done, ...change}), /UC-16/);
+    assert.throws(() => evidence(before, done, {...done, ...change}), /UC-16/);
+  }
+  for (const etag of [null, 3, "4"]) assert.throws(() => evidence(before, done, done, etag), /versions/);
 });
