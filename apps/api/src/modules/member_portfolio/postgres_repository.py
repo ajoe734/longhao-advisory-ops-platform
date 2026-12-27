@@ -29,7 +29,7 @@ from longhao_platform.types import (
 )
 from modules.audit.repository import AuditChain
 
-from .service import AGGREGATE, empty_state, wire_time
+from .service import AGGREGATE, empty_state, stored_state, wire_time
 
 PRODUCER = "M02"
 HISTORY_KEYS = (
@@ -412,7 +412,7 @@ class PostgresRepository:
 
     def _aggregate(self, db, tenant: UUID, contract_id: UUID) -> AggregateRecord | None:
         state, version = self._state(db, tenant, contract_id)
-        return None if state is None else AggregateRecord(tenant, AGGREGATE, contract_id, version, state)
+        return None if state is None else AggregateRecord(tenant, AGGREGATE, contract_id, version, stored_state(state))
 
     # -- core evidence -----------------------------------------------------------
 
@@ -562,7 +562,7 @@ class PostgresRepository:
                 raise PlatformError(500, "INVALID_HANDLER_RESULT")
             if outcome.classification not in AUDIT_CLASSIFICATIONS:
                 raise PlatformError(500, "INVALID_AUDIT_CLASSIFICATION")
-            after = _clone_json(dict(outcome.state))
+            after = _clone_json({**empty_state(), **outcome.state})
             response = _clone_json(dict(outcome.response))
             version = current_version + 1
             now = utc_now()

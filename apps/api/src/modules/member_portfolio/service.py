@@ -95,6 +95,12 @@ def empty_state() -> dict[str, Any]:
     }
 
 
+def stored_state(state: Mapping[str, Any]) -> dict:
+    """Keep the original four-field aggregate until optional histories actually exist."""
+    optional = {"reference_requests", "data_requests", "discrepancies", "privacy_requests", "source_conflict"}
+    return {key: value for key, value in state.items() if key not in optional or value}
+
+
 def _normalize_state(state: Mapping[str, Any] | None) -> dict[str, Any]:
     base = empty_state()
     if state is None:
@@ -1495,7 +1501,7 @@ class MemberPortfolioService:
     @staticmethod
     def _outcome(state: dict, command: Command, change: str, report_id: str | None = None) -> HandlerResult:
         return HandlerResult(
-            state=state, events=(PendingEvent(EVENT, {"contract_id": str(command.aggregate_id), "change": change}),),
+            state=stored_state(state), events=(PendingEvent(EVENT, {"contract_id": str(command.aggregate_id), "change": change}),),
             response={"contract_id": str(command.aggregate_id), "version": command.expected_version + 2, "adoption_report_id": report_id},
             classification="personal", changed_fields=(change,),
         )
