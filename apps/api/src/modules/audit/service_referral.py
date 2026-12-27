@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import copy
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -23,7 +23,7 @@ from uuid import UUID, uuid4, uuid5
 from jsonschema import Draft202012Validator
 
 from longhao_platform.bus import HandlerSpec
-from longhao_platform.store import IDEMPOTENCY_PATTERN
+from longhao_platform.store import IDEMPOTENCY_PATTERN, command_fingerprint
 from longhao_platform.types import (
     Command,
     CommandResult,
@@ -290,9 +290,10 @@ class M13ServiceCaseQueryAdapter:
             occurred_at = row.get("occurred_at")
             actor_id = str(row.get("actor_id") or "")
             raw_queue = row.get("target_queue")
-            if not isinstance(occurred_at, str) or not occurred_at.strip():
+            if raw_queue is not None and not isinstance(raw_queue, str):
                 raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-            sig = (action, occurred_at, actor_id, raw_queue if isinstance(raw_queue, str) else None)
+            _normalize_timestamp(occurred_at, status=502, code="AUDIT_SERVICE_SOURCE_INVALID")
+            sig = (action, occurred_at, actor_id, raw_queue)
             ordinal = seen_ordinals.get(sig, 0)
             seen_ordinals[sig] = ordinal + 1
 
@@ -314,14 +315,22 @@ class M13ServiceCaseQueryAdapter:
             else:
                 event_case_version = None
 
-            restricted = bool(row.get("restricted"))
+            raw_restricted = row.get("restricted", False)
+            if not isinstance(raw_restricted, bool):
+                raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+            restricted = raw_restricted
             if restricted:
                 # Never expose reason_code, evidence_asset_ids or target_queue for restricted matters.
                 reason_code = None
                 evidence_asset_ids: tuple[str, ...] = ()
                 target_queue = None
             else:
-                reason_code = row.get("reason_code")
+                reason_code = _require_nonblank(
+                    row.get("reason_code"),
+                    limit=200,
+                    status=502,
+                    code="AUDIT_SERVICE_SOURCE_INVALID",
+                )
                 target_queue = sig[3]
                 # Never copy case-level handoff_context_asset_id onto individual SlaEvent rows;
                 # M13 overwrites it on every escalation and only returns it to the assigned specialist.
@@ -408,12 +417,18 @@ def _require_idempotency_key(idempotency_key: str) -> str:
     return idempotency_key
 
 
-def _require_nonblank(value: object, *, limit: int = 2000) -> str:
+def _require_nonblank(
+    value: object,
+    *,
+    limit: int = 2000,
+    status: int = 422,
+    code: str = "AUDIT_INVALID_REQUEST",
+) -> str:
     if not isinstance(value, str):
-        raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        raise PlatformError(status, code)
     cleaned = value.strip()
     if not cleaned or len(cleaned) > limit:
-        raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        raise PlatformError(status, code)
     return cleaned
 
 
@@ -456,20 +471,31 @@ def _normalize_source_event(
     if record.action not in ELIGIBLE_ACTIONS:
         raise PlatformError(source_error_status, source_error_code)
     occurred_at = _normalize_timestamp(record.occurred_at, status=source_error_status, code=source_error_code)
-    restricted = bool(record.restricted)
+    if not isinstance(record.restricted, bool):
+        raise PlatformError(source_error_status, source_error_code)
+    restricted = record.restricted
 
     if restricted:
         # Defense-in-depth redaction: never persist or echo restricted reason/evidence/notes.
         reason_code: str | None = None
         evidence_ids: list[str] = []
     else:
-        reason_code = _require_nonblank(record.reason_code, limit=200)
+        reason_code = _require_nonblank(
+            record.reason_code,
+            limit=200,
+            status=source_error_status,
+            code=source_error_code,
+        )
         raw_assets = record.evidence_asset_ids
         if not isinstance(raw_assets, Sequence) or isinstance(raw_assets, (str, bytes)):
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
-        normalized_assets = [str(_require_uuid(asset_id)) for asset_id in raw_assets]
+            raise PlatformError(source_error_status, source_error_code)
+        normalized_assets = [
+            str(_require_uuid(asset_id, status=source_error_status, code=source_error_code))
+            for asset_id in raw_assets
+        ]
         if len(normalized_assets) != len(set(normalized_assets)):
-            raise PlatformError(422, "AUDIT_DUPLICATE_REFERENCE")
+            dup_code = "AUDIT_DUPLICATE_REFERENCE" if source_error_status == 422 else source_error_code
+            raise PlatformError(source_error_status, dup_code)
         evidence_ids = normalized_assets
 
     # Fingerprint covers immutable event facts only — excludes query-time observed_case_version.
@@ -491,8 +517,46 @@ def _normalize_source_event(
     return stored_source, digest(fingerprint_facts)
 
 
-def _sanitize_candidate(record: ServiceReferralSourceEvent) -> dict[str, Any]:
+def _validate_claimed_source(body: dict[str, Any], *, case_uuid: UUID, event_uuid: UUID) -> str | None:
+    claimed_fp: str | None = None
+    if "source" in body:
+        raw_source = body["source"]
+        raw_assets = raw_source["evidence_asset_ids"]
+        if not isinstance(raw_assets, Sequence) or isinstance(raw_assets, (str, bytes)):
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        claimed_candidate = ServiceReferralSourceEvent(
+            case_id=str(_require_uuid(raw_source["case_id"])),
+            case_version=raw_source["case_version"],
+            source_event_id=str(_require_uuid(raw_source["source_event_id"])),
+            action=raw_source["action"],
+            reason_code=raw_source["reason_code"],
+            occurred_at=raw_source["occurred_at"],
+            evidence_asset_ids=tuple(raw_assets),
+            restricted=bool(raw_source["restricted"]),
+            source_event_id_origin=raw_source.get("source_event_id_origin", "m13_event_id"),
+            observed_case_version=raw_source.get("observed_case_version"),
+        )
+        _, claimed_fp = _normalize_source_event(
+            claimed_candidate,
+            expected_case_id=case_uuid,
+            expected_event_id=event_uuid,
+            source_error_status=422,
+            source_error_code="AUDIT_INVALID_REQUEST",
+        )
+        if "source_fingerprint" in body and body["source_fingerprint"] != claimed_fp:
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+    return claimed_fp
+
+
+def _sanitize_candidate(
+    record: ServiceReferralSourceEvent,
+    *,
+    expected_case_id: UUID | None = None,
+) -> dict[str, Any]:
     if not isinstance(record, ServiceReferralSourceEvent):
+        raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+    actual_case_id = _require_uuid(record.case_id, status=502, code="AUDIT_SERVICE_SOURCE_INVALID")
+    if expected_case_id is not None and actual_case_id != expected_case_id:
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
     if record.case_version is not None and (type(record.case_version) is not int or record.case_version < 1):
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
@@ -505,9 +569,34 @@ def _sanitize_candidate(record: ServiceReferralSourceEvent) -> dict[str, Any]:
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
     if record.action not in ELIGIBLE_ACTIONS:
         raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
-    restricted = bool(record.restricted)
+    if not isinstance(record.restricted, bool):
+        raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+    restricted = record.restricted
+    if restricted:
+        reason_code: str | None = None
+        evidence_asset_ids: list[str] = []
+        target_queue: str | None = None
+    else:
+        reason_code = _require_nonblank(
+            record.reason_code,
+            limit=200,
+            status=502,
+            code="AUDIT_SERVICE_SOURCE_INVALID",
+        )
+        raw_assets = record.evidence_asset_ids
+        if not isinstance(raw_assets, Sequence) or isinstance(raw_assets, (str, bytes)):
+            raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+        evidence_asset_ids = [
+            str(_require_uuid(a, status=502, code="AUDIT_SERVICE_SOURCE_INVALID"))
+            for a in raw_assets
+        ]
+        if len(evidence_asset_ids) != len(set(evidence_asset_ids)):
+            raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+        if record.target_queue is not None and not isinstance(record.target_queue, str):
+            raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+        target_queue = record.target_queue
     return {
-        "case_id": str(_require_uuid(record.case_id, status=502, code="AUDIT_SERVICE_SOURCE_INVALID")),
+        "case_id": str(actual_case_id),
         "case_version": record.case_version,
         "observed_case_version": observed,
         "source_event_id": str(_require_uuid(record.source_event_id, status=502, code="AUDIT_SERVICE_SOURCE_INVALID")),
@@ -515,12 +604,9 @@ def _sanitize_candidate(record: ServiceReferralSourceEvent) -> dict[str, Any]:
         "action": record.action,
         "occurred_at": _normalize_timestamp(record.occurred_at, status=502, code="AUDIT_SERVICE_SOURCE_INVALID"),
         "restricted": restricted,
-        "reason_code": None if restricted else record.reason_code,
-        "evidence_asset_ids": [] if restricted else [
-            str(_require_uuid(a, status=502, code="AUDIT_SERVICE_SOURCE_INVALID"))
-            for a in record.evidence_asset_ids
-        ],
-        "target_queue": None if restricted else record.target_queue,
+        "reason_code": reason_code,
+        "evidence_asset_ids": evidence_asset_ids,
+        "target_queue": target_queue,
         "visibility": "restricted_neutral" if restricted else "standard",
     }
 
@@ -600,7 +686,7 @@ class ServiceReferralService:
         self._intake_lock = threading.RLock()
         # Leaf lock guarding _receive_key_bindings; never acquire store/bus/source while holding it.
         self._binding_lock = threading.Lock()
-        self._receive_key_bindings: dict[tuple[UUID, UUID, str], tuple[str, str, str]] = {}
+        self._receive_key_bindings: dict[tuple[UUID, UUID, str], tuple[str, str, str, str]] = {}
         self.commands = {
             RECEIVE: self._handle_receive,
             ACCEPT: self._handle_accept,
@@ -610,6 +696,11 @@ class ServiceReferralService:
             self.bus.register(HandlerSpec(
                 f"m14.{name}", REFERRAL, "M14", AUDITOR, handler,
             ))
+        # Intercept referral commands on this bus instance so direct CommandBus.execute
+        # calls share the exact same replay, key-binding, source-conflict and live readback
+        # semantics as ServiceReferralService wrappers without modifying shared bus/store.
+        self._raw_bus_execute = self.bus.execute
+        self.bus.execute = self._execute_on_bus
 
     def _now(self) -> datetime:
         return self._clock() if self._clock is not None else utc_now()
@@ -617,13 +708,146 @@ class ServiceReferralService:
     def _timestamp(self) -> str:
         return wire_time(self._now())
 
-    def _get_binding(self, key: tuple[UUID, UUID, str]) -> tuple[str, str, str] | None:
+    def _get_binding(self, key: tuple[UUID, UUID, str]) -> tuple[str, str, str, str] | None:
         with self._binding_lock:
             return self._receive_key_bindings.get(key)
 
-    def _set_binding(self, key: tuple[UUID, UUID, str], value: tuple[str, str, str]) -> None:
+    def _set_binding(self, key: tuple[UUID, UUID, str], value: tuple[str, str, str, str]) -> None:
         with self._binding_lock:
             self._receive_key_bindings[key] = value
+
+    def _require_referral_command_access(self, command: Command, principal: Principal) -> None:
+        if not isinstance(principal, Principal):
+            raise PlatformError(403, "AUTHORIZATION_DENIED")
+        if not principal.enabled:
+            raise PlatformError(403, "ACTOR_DISABLED")
+        if command.aggregate_type != REFERRAL:
+            raise PlatformError(422, "COMMAND_AGGREGATE_MISMATCH")
+        if principal.actor_type != "human":
+            raise PlatformError(403, "AUDIT_STAFF_REQUIRED")
+        if not (AUDITOR <= principal.roles):
+            raise PlatformError(403, "AUTHORIZATION_DENIED")
+
+    def _execute_on_bus(self, command: Command, principal: Principal) -> CommandResult:
+        if command.name == f"m14.{RECEIVE}":
+            return self._execute_receive_command(command, principal)
+        if command.name in {f"m14.{ACCEPT}", f"m14.{REJECT}"}:
+            return self._execute_triage_command(command, principal)
+        return self._raw_bus_execute(command, principal)
+
+    def _execute_receive_command(self, command: Command, principal: Principal) -> CommandResult:
+        self._require_referral_command_access(command, principal)
+        _require_expected_version(command.expected_version)
+        _require_idempotency_key(command.idempotency_key)
+        if not isinstance(command.payload, Mapping):
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        body = dict(command.payload)
+        if not _RECEIVE_SCHEMA.is_valid(body):
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        case_uuid = _require_uuid(body["case_id"])
+        event_uuid = _require_uuid(body["source_event_id"])
+        expected_id = referral_id_for(principal.tenant_id, event_uuid)
+        if command.aggregate_id != expected_id:
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        claimed_fp = _validate_claimed_source(body, case_uuid=case_uuid, event_uuid=event_uuid)
+        cmd_fp = command_fingerprint(command)
+        binding_key = (principal.tenant_id, principal.actor_id, command.idempotency_key)
+
+        with self._intake_lock:
+            bound = self._get_binding(binding_key)
+            if bound is not None and (
+                (bound[0], bound[1]) != (str(case_uuid), str(event_uuid)) or bound[3] != cmd_fp
+            ):
+                raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+
+            existing = self.store.aggregate(principal.tenant_id, REFERRAL, command.aggregate_id)
+            if existing is None:
+                if command.expected_version != 0:
+                    raise PlatformError(
+                        412,
+                        "STALE_AGGREGATE_VERSION",
+                        f"Expected {command.expected_version}; current version is 0.",
+                    )
+                result = self._raw_bus_execute(command, principal)
+                created = self.store.aggregate(principal.tenant_id, REFERRAL, command.aggregate_id)
+                if created is not None:
+                    self._set_binding(
+                        binding_key,
+                        (str(case_uuid), str(event_uuid), created.state["source_fingerprint"], cmd_fp),
+                    )
+                return result
+
+            if command.expected_version != 0:
+                if command.expected_version != existing.version:
+                    raise PlatformError(
+                        412,
+                        "STALE_AGGREGATE_VERSION",
+                        f"Expected {command.expected_version}; current version is {existing.version}.",
+                    )
+                raise PlatformError(409, "AUDIT_REFERRAL_EXISTS")
+
+            source_record = self._load_source_event(
+                principal, case_uuid, event_uuid, correlation_id=command.correlation_id,
+            )
+            _, fingerprint = _normalize_source_event(
+                source_record, expected_case_id=case_uuid, expected_event_id=event_uuid,
+            )
+            if claimed_fp is not None and claimed_fp != fingerprint:
+                raise PlatformError(
+                    409,
+                    "AUDIT_REFERRAL_PAYLOAD_CONFLICT",
+                    "提交之來源資料與權威來源事件內容不一致。",
+                )
+            if "source_fingerprint" in body and body["source_fingerprint"] != fingerprint:
+                raise PlatformError(
+                    409,
+                    "AUDIT_REFERRAL_PAYLOAD_CONFLICT",
+                    "提交之來源摘要與權威來源事件內容不一致。",
+                )
+            if existing.state.get("source_fingerprint") != fingerprint:
+                raise PlatformError(
+                    409,
+                    "AUDIT_REFERRAL_PAYLOAD_CONFLICT",
+                    "同一租戶與來源事件鍵已存在不同內容的轉介紀錄。",
+                )
+            if bound is not None and bound[2] != fingerprint:
+                raise PlatformError(409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+
+            # Verify store._receipts has no conflicting command fingerprint for this key.
+            try:
+                self._raw_bus_execute(command, principal)
+            except PlatformError as error:
+                if not (error.status == 412 and error.code == "STALE_AGGREGATE_VERSION"):
+                    raise
+
+            self._set_binding(binding_key, (str(case_uuid), str(event_uuid), fingerprint, cmd_fp))
+            initial = existing.state.get("initial_snapshot") or existing.state
+            return CommandResult(
+                command.aggregate_id,
+                initial["version"],
+                {"referral": self._view(initial, principal)},
+                (),
+                True,
+            )
+
+    def _execute_triage_command(self, command: Command, principal: Principal) -> CommandResult:
+        self._require_referral_command_access(command, principal)
+        _require_expected_version(command.expected_version)
+        _require_idempotency_key(command.idempotency_key)
+        result = self._raw_bus_execute(command, principal)
+        if result.replayed:
+            # Never return cached finding_status or unredacted snapshots on replay;
+            # always re-read live UC-20-C state through _view.
+            agg = self.store.aggregate(principal.tenant_id, REFERRAL, command.aggregate_id)
+            if agg is not None and agg.state.get("tenant_id") == str(principal.tenant_id):
+                return CommandResult(
+                    result.aggregate_id,
+                    result.version,
+                    {"referral": self._view(agg.state, principal)},
+                    result.event_ids,
+                    True,
+                )
+        return result
 
     def _load_source_event(
         self,
@@ -802,7 +1026,6 @@ class ServiceReferralService:
         event_uuid = _require_uuid(source_event_id)
         key = _require_idempotency_key(idempotency_key)
         corr = _require_uuid(correlation_id) if correlation_id is not None else uuid4()
-
         referral_id = referral_id_for(actor.tenant_id, event_uuid)
         # Keep observed_case_version out of command payload so case progression does not
         # trigger spurious IDEMPOTENCY_PAYLOAD_CONFLICT on replay.
@@ -815,54 +1038,7 @@ class ServiceReferralService:
             {"case_id": str(case_uuid), "source_event_id": str(event_uuid)},
             corr,
         )
-        binding_key = (actor.tenant_id, actor.actor_id, key)
-
-        with self._intake_lock:
-            bound = self._get_binding(binding_key)
-            if bound is not None and (bound[0], bound[1]) != (str(case_uuid), str(event_uuid)):
-                raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
-
-            existing = self.store.aggregate(actor.tenant_id, REFERRAL, referral_id)
-            if existing is None:
-                result = self.bus.execute(cmd, actor)
-                created = self.store.aggregate(actor.tenant_id, REFERRAL, referral_id)
-                if created is not None:
-                    self._set_binding(
-                        binding_key,
-                        (str(case_uuid), str(event_uuid), created.state["source_fingerprint"]),
-                    )
-                return result
-
-            source_record = self._load_source_event(actor, case_uuid, event_uuid, correlation_id=corr)
-            _, fingerprint = _normalize_source_event(
-                source_record, expected_case_id=case_uuid, expected_event_id=event_uuid,
-            )
-            if existing.state.get("source_fingerprint") != fingerprint:
-                raise PlatformError(
-                    409,
-                    "AUDIT_REFERRAL_PAYLOAD_CONFLICT",
-                    "同一租戶與來源事件鍵已存在不同內容的轉介紀錄。",
-                )
-            if bound is not None and bound[2] != fingerprint:
-                raise PlatformError(409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
-
-            # Execute through the bus so store._receipts rejects any key previously bound
-            # to a different event via direct CommandBus execution.
-            try:
-                self.bus.execute(cmd, actor)
-            except PlatformError as error:
-                if not (error.status == 412 and error.code == "STALE_AGGREGATE_VERSION"):
-                    raise
-
-            self._set_binding(binding_key, (str(case_uuid), str(event_uuid), fingerprint))
-            initial = existing.state.get("initial_snapshot") or existing.state
-            return CommandResult(
-                referral_id,
-                initial["version"],
-                {"referral": self._view(initial, actor)},
-                (),
-                True,
-            )
+        return self.bus.execute(cmd, actor)
 
     def accept_referral(
         self,
@@ -897,19 +1073,7 @@ class ServiceReferralService:
             },
             corr,
         )
-        result = self.bus.execute(cmd, actor)
-        if result.replayed:
-            # Never return cached finding_status on replay; always re-read live UC-20-C state.
-            agg = self.store.aggregate(actor.tenant_id, REFERRAL, ref_uuid)
-            if agg is not None and agg.state.get("tenant_id") == str(actor.tenant_id):
-                return CommandResult(
-                    result.aggregate_id,
-                    result.version,
-                    {"referral": self._view(agg.state, actor)},
-                    result.event_ids,
-                    True,
-                )
-        return result
+        return self.bus.execute(cmd, actor)
 
     def reject_referral(
         self,
@@ -936,18 +1100,7 @@ class ServiceReferralService:
             {"rejection_reason": reason},
             corr,
         )
-        result = self.bus.execute(cmd, actor)
-        if result.replayed:
-            agg = self.store.aggregate(actor.tenant_id, REFERRAL, ref_uuid)
-            if agg is not None and agg.state.get("tenant_id") == str(actor.tenant_id):
-                return CommandResult(
-                    result.aggregate_id,
-                    result.version,
-                    {"referral": self._view(agg.state, actor)},
-                    result.event_ids,
-                    True,
-                )
-        return result
+        return self.bus.execute(cmd, actor)
 
     # ---- bus handlers ------------------------------------------------------
 
@@ -968,33 +1121,7 @@ class ServiceReferralService:
         if bound is not None and (bound[0], bound[1]) != (str(case_uuid), str(event_uuid)):
             raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
 
-        claimed_fp: str | None = None
-        if "source" in body:
-            raw_source = body["source"]
-            raw_assets = raw_source["evidence_asset_ids"]
-            if not isinstance(raw_assets, Sequence) or isinstance(raw_assets, (str, bytes)):
-                raise PlatformError(422, "AUDIT_INVALID_REQUEST")
-            claimed_candidate = ServiceReferralSourceEvent(
-                case_id=str(_require_uuid(raw_source["case_id"])),
-                case_version=raw_source["case_version"],
-                source_event_id=str(_require_uuid(raw_source["source_event_id"])),
-                action=raw_source["action"],
-                reason_code=raw_source["reason_code"],
-                occurred_at=raw_source["occurred_at"],
-                evidence_asset_ids=tuple(raw_assets),
-                restricted=bool(raw_source["restricted"]),
-                source_event_id_origin=raw_source.get("source_event_id_origin", "m13_event_id"),
-                observed_case_version=raw_source.get("observed_case_version"),
-            )
-            _, claimed_fp = _normalize_source_event(
-                claimed_candidate,
-                expected_case_id=case_uuid,
-                expected_event_id=event_uuid,
-                source_error_status=422,
-                source_error_code="AUDIT_INVALID_REQUEST",
-            )
-            if "source_fingerprint" in body and body["source_fingerprint"] != claimed_fp:
-                raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        claimed_fp = _validate_claimed_source(body, case_uuid=case_uuid, event_uuid=event_uuid)
 
         # Always verify against the authoritative source port, including direct CommandBus calls.
         source_record = self._load_source_event(
@@ -1256,6 +1383,9 @@ class ServiceReferralService:
         ]
         try:
             events = self.source.list_case_events(actor, case_uuid, correlation_id=corr)
+            if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
+                raise PlatformError(502, "AUDIT_SERVICE_SOURCE_INVALID")
+            candidates = [_sanitize_candidate(item, expected_case_id=case_uuid) for item in events]
         except Exception as error:
             if not _is_source_unavailable(error):
                 raise
@@ -1280,7 +1410,7 @@ class ServiceReferralService:
             "case_id": str(case_uuid),
             "source_status": "available",
             "no_finding_confirmed": False,
-            "candidates": [_sanitize_candidate(item) for item in events],
+            "candidates": candidates,
             "error_code": None,
             "retryable": False,
             "referrals": existing,

@@ -72,15 +72,16 @@
 
 | 命令 | 說明 | 允許狀態轉移 |
 | --- | --- | --- |
-| `m14.receive_audit_service_referral` | 以權威唯讀來源埠確認事件（包含直呼 `CommandBus`）並建檔；payload 最小為 `{"case_id", "source_event_id"}`（不含 `observed_case_version`）；防重鍵 `(tenant_id, source_event_id)`。同鍵／新鍵重送一致回原 `v1 pending_triage` 收件結果並綁定新冪等鍵（不得改送其他事件）；不可變內容不同回 `409 AUDIT_REFERRAL_PAYLOAD_CONFLICT` | `(none) → pending_triage` |
-| `m14.accept_audit_service_referral` | 人工填寫 `materiality_rationale`，連結同租戶且操作人有權查看的既有 UC-20-C 計畫缺失（未結案）；**同鍵重播一律重新呼叫 `AuditService.read_plan` 讀回即時缺失狀態** | `pending_triage → linked_finding` |
-| `m14.reject_audit_service_referral` | 人工填寫 `rejection_reason`，保留原轉介與歷程；受限事項僅存內部歷程，所有對外投影採白名單遮罩 | `pending_triage → rejected` |
+| `m14.receive_audit_service_referral` | 以權威唯讀來源埠確認事件（涵蓋 wrapper 與直呼 `CommandBus.execute`）並建檔；payload 最小為 `{"case_id", "source_event_id"}`（不含 `observed_case_version`）；防重鍵 `(tenant_id, source_event_id)`。同鍵／新鍵重送一致回原 `v1 pending_triage` 收件結果並綁定新冪等鍵（不得改送其他事件）；不可變內容不同回 `409 AUDIT_REFERRAL_PAYLOAD_CONFLICT` | `(none) → pending_triage` |
+| `m14.accept_audit_service_referral` | 人工填寫 `materiality_rationale`，連結同租戶且操作人有權查看的既有 UC-20-C 計畫缺失（未結案）；**wrapper 與直呼 `CommandBus.execute` 之同鍵重播一律重新呼叫 `AuditService.read_plan` 讀回即時缺失狀態** | `pending_triage → linked_finding` |
+| `m14.reject_audit_service_referral` | 人工填寫 `rejection_reason`，保留原轉介與歷程；受限事項僅存內部歷程，所有對外投影（含直呼 `CommandBus.execute` 重播）採白名單遮罩 | `pending_triage → rejected` |
 
+- `ServiceReferralService` 於註冊 handler 後在該 `bus` 實例的 `bus.execute` 掛接轉介命令派送攔截（不修改共用 `longhao_platform/bus.py` 或 `longhao_platform/store.py`），確保 `receive_referral`／`accept_referral`／`reject_referral` 與直呼 `bus.execute(...)` 遵守完全相同的去重重播、新冪等鍵綁定、權威來源內容衝突檢查、受限白名單與即時 UC-20-C `AuditService.read_plan` 讀回語意；繞過 `CommandBus` 直接呼叫 `InMemoryAtomicStore.execute` 並非受支援之轉介入口。
 - 狀態只有三種：`pending_triage`（待判定）、`linked_finding`（已連結缺失）、`rejected`（不接受）。
 - **不建立第二套**改善、展延、獨立複查或結案命令；`linked_finding` 一律透過 `AuditService.read_plan` 即時讀回原 UC-20-C 缺失狀態。
 - 未獲指派查看該計畫的同租戶 `internal_auditor` 只看到 `finding_status: {"visibility": "not_assigned_to_plan", "finding_state": None, "policy_status": "TBD"}`，隱藏 `linked_plan_id`、`linked_finding_id` 與 `materiality_rationale`。
 - `source.restricted == true` 時，所有回應、`read_referral`、`list_referrals`、`list_referrals_for_finding`、`inspect_case_referrals` 與重播均採白名單投影：`decision` 僅含 `outcome`/`decided_by`/`decided_at`/`policy_status`（有計畫權限者另含 `plan_id`/`finding_id`），`history` 僅含 `event`/`at`/`actor_id`/`state`/`policy_status`（有計畫權限者另含 `plan_id`/`finding_id`），絕不輸出 `rejection_reason`、`materiality_rationale` 或調查內容。
-- 來源故障（`TimeoutError`、`OSError`、`DependencyUnavailableError`、`500`/`502`/`503`/`504`、retryable `429`）在 `inspect_case_referrals` 一律回 `source_status="pending_verification"`、`candidates=null`、`no_finding_confirmed=false` 並保留既有轉介；`403`/`404` 權限與不存在錯誤**絕不吞掉**。
+- 來源故障（`TimeoutError`、`OSError`、`DependencyUnavailableError`、`500`/`502`/`503`/`504`、retryable `429`）以及來源無效資料與投影階段之 `502 AUDIT_SERVICE_SOURCE_INVALID`（涵蓋 `list_case_events` 驗證與 `_sanitize_candidate` 投影）在 `inspect_case_referrals` 一律回 `source_status="pending_verification"`、`candidates=null`、`no_finding_confirmed=false`、`error_code="AUDIT_SERVICE_SOURCE_INVALID"`（來源資料無效時 `retryable=false`）並保留既有轉介、零寫入；`403`/`404` 權限與不存在錯誤**絕不吞掉**。
 
 ## 4. 待接線的 HTTP、OpenAPI 與 RBAC 檔案
 

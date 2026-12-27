@@ -49,6 +49,7 @@ from modules.service_cases.domain import (
     ActorContext,
     DependencyUnavailableError,
     ForbiddenError,
+    NotFoundError,
     wire_time as m13_wire_time,
 )
 from modules.service_cases.fulfillment import COMPLAINT, QualifiedHandler
@@ -1992,3 +1993,447 @@ def test_direct_bus_verifies_authoritative_source_and_handles_malformed_m13_and_
         with pytest.raises(PlatformError) as bad_err:
             bad_adapter.list_case_events(DUAL_ROLE_LEAD, UUID(case_id), correlation_id=uuid4())
         assert (bad_err.value.status, bad_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
+
+
+# ---- 14. Round 3 regressions for Codex2 Round 2 review findings ------------
+
+
+def test_direct_bus_replay_key_binding_source_conflict_and_live_uc20c_readback():
+    cid = str(uuid4())
+    ev_a = _source_event(cid, source_event_id=str(uuid4()), reason_code="reason_a")
+    ev_b = _source_event(cid, source_event_id=str(uuid4()), reason_code="reason_b")
+    ev_c = _source_event(cid, source_event_id=str(uuid4()), reason_code="reason_c")
+    src = ControlledSourcePort([ev_a, ev_b, ev_c])
+    plan = ReferralPlan(src)
+
+    def _recv_cmd(ev: ServiceReferralSourceEvent, key: str, *, version: int = 0, extra: dict | None = None) -> Command:
+        payload = {"case_id": cid, "source_event_id": ev.source_event_id, **(extra or {})}
+        return Command(
+            f"m14.{RECEIVE}",
+            "audit_service_referral",
+            referral_id_for(LEAD.tenant_id, UUID(ev.source_event_id)),
+            version,
+            key,
+            payload,
+        )
+
+    # Exact Codex2 probe: K1 receives A directly on bus -> K2 receives A directly -> K2 receives B directly.
+    r1 = plan.referrals.bus.execute(_recv_cmd(ev_a, "direct-key-k1"), LEAD)
+    assert r1.version == 1
+    assert r1.replayed is False
+    assert r1.response["referral"]["state"] == PENDING_TRIAGE
+    snap_after_a = plan.store_snapshot()
+
+    r2 = plan.referrals.bus.execute(_recv_cmd(ev_a, "direct-key-k2"), LEAD)
+    assert r2.replayed is True
+    assert r2.version == 1
+    assert r2.aggregate_id == r1.aggregate_id
+    assert r2.response["referral"]["state"] == PENDING_TRIAGE
+    assert plan.store_snapshot() == snap_after_a
+
+    with pytest.raises(PlatformError) as k2_b_bus:
+        plan.referrals.bus.execute(_recv_cmd(ev_b, "direct-key-k2"), LEAD)
+    assert (k2_b_bus.value.status, k2_b_bus.value.code) == (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_a
+
+    with pytest.raises(PlatformError) as k2_b_wrap:
+        plan.referrals.receive_referral(
+            LEAD, case_id=cid, source_event_id=ev_b.source_event_id, idempotency_key="direct-key-k2",
+        )
+    assert (k2_b_wrap.value.status, k2_b_wrap.value.code) == (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_a
+
+    # Tampered source A with original K1 via direct bus MUST fail 409 with zero mutation.
+    src.events = [replace(ev_a, reason_code="changed"), ev_b, ev_c]
+    with pytest.raises(PlatformError) as mut_err:
+        plan.referrals.bus.execute(_recv_cmd(ev_a, "direct-key-k1"), LEAD)
+    assert (mut_err.value.status, mut_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_a
+
+    # Restore source A; K1 replay succeeds cleanly.
+    src.events = [ev_a, ev_b, ev_c]
+    k1_replay = plan.referrals.bus.execute(_recv_cmd(ev_a, "direct-key-k1"), LEAD)
+    assert k1_replay.replayed is True
+    assert k1_replay.version == 1
+    assert plan.store_snapshot() == snap_after_a
+
+    # Tampered source/source_fingerprint on already-received event (new key) -> 409, key NOT bound.
+    tampered_src = {
+        "case_id": cid,
+        "case_version": ev_a.case_version,
+        "source_event_id": ev_a.source_event_id,
+        "source_event_id_origin": ev_a.source_event_id_origin,
+        "action": ev_a.action,
+        "reason_code": "tampered_after_receive",
+        "occurred_at": ev_a.occurred_at,
+        "evidence_asset_ids": list(ev_a.evidence_asset_ids),
+        "restricted": ev_a.restricted,
+    }
+    with pytest.raises(PlatformError) as tamper_exist_err:
+        plan.referrals.bus.execute(
+            _recv_cmd(ev_a, "direct-tamper-k9", extra={"source": tampered_src, "source_fingerprint": digest(tampered_src)}),
+            LEAD,
+        )
+    assert (tamper_exist_err.value.status, tamper_exist_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+    with pytest.raises(PlatformError) as fp_exist_err:
+        plan.referrals.bus.execute(
+            _recv_cmd(ev_a, "direct-badfp-k9", extra={"source_fingerprint": "0" * 64}),
+            LEAD,
+        )
+    assert (fp_exist_err.value.status, fp_exist_err.value.code) == (409, "AUDIT_REFERRAL_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_a
+
+    # Same key K1 with different payload (extra source_fingerprint) -> 409 IDEMPOTENCY_PAYLOAD_CONFLICT.
+    with pytest.raises(PlatformError) as same_key_diff_payload:
+        plan.referrals.bus.execute(
+            _recv_cmd(ev_a, "direct-key-k1", extra={"source_fingerprint": "0" * 64}),
+            LEAD,
+        )
+    assert (same_key_diff_payload.value.status, same_key_diff_payload.value.code) == (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_a
+
+    # Direct RECEIVE with expected_version != 0 on missing and existing aggregates.
+    with pytest.raises(PlatformError) as ver_missing:
+        plan.referrals.bus.execute(_recv_cmd(ev_b, "direct-ver-miss", version=1), LEAD)
+    assert (ver_missing.value.status, ver_missing.value.code) == (412, "STALE_AGGREGATE_VERSION")
+    with pytest.raises(PlatformError) as ver_exist_mismatch:
+        plan.referrals.bus.execute(_recv_cmd(ev_a, "direct-ver-exist", version=2), LEAD)
+    assert (ver_exist_mismatch.value.status, ver_exist_mismatch.value.code) == (412, "STALE_AGGREGATE_VERSION")
+    with pytest.raises(PlatformError) as ver_exist_match:
+        plan.referrals.bus.execute(_recv_cmd(ev_a, "direct-ver-match", version=1), LEAD)
+    assert (ver_exist_match.value.status, ver_exist_match.value.code) == (409, "AUDIT_REFERRAL_EXISTS")
+    assert plan.store_snapshot() == snap_after_a
+
+    # Direct ACCEPT command -> K3 replay returns v1 pending_triage and binds K3 -> close finding -> ACCEPT replay is live.
+    acc_cmd = Command(
+        f"m14.{ACCEPT}",
+        "audit_service_referral",
+        r1.aggregate_id,
+        1,
+        "direct-acc-k1",
+        {
+            "plan_id": str(PLAN_ID),
+            "finding_id": plan.finding_id,
+            "materiality_rationale": "直接匯流排核定",
+        },
+    )
+    acc1 = plan.referrals.bus.execute(acc_cmd, LEAD)
+    assert acc1.version == 2
+    assert acc1.replayed is False
+    assert acc1.response["referral"]["finding_status"]["finding_state"] == "open"
+
+    snap_after_acc = plan.store_snapshot()
+    k3_rep = plan.referrals.bus.execute(_recv_cmd(ev_a, "direct-key-k3"), LEAD)
+    assert k3_rep.replayed is True
+    assert k3_rep.version == 1
+    assert k3_rep.response["referral"]["state"] == PENDING_TRIAGE
+    with pytest.raises(PlatformError) as k3_b_err:
+        plan.referrals.bus.execute(_recv_cmd(ev_b, "direct-key-k3"), LEAD)
+    assert (k3_b_err.value.status, k3_b_err.value.code) == (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_acc
+
+    plan.remediate("完成改善")
+    plan.review("close")
+    assert plan.referrals.read_referral(LEAD, r1.aggregate_id)["finding_status"]["finding_state"] == "closed"
+
+    acc_bus_replay = plan.referrals.bus.execute(acc_cmd, LEAD)
+    assert acc_bus_replay.replayed is True
+    assert acc_bus_replay.version == 2
+    assert acc_bus_replay.response["referral"]["finding_status"]["finding_state"] == "closed"
+    assert acc_bus_replay.response["referral"]["finding_status"]["closed_at"] is not None
+
+    acc_wrap_replay = plan.referrals.accept_referral(
+        LEAD,
+        r1.aggregate_id,
+        plan_id=PLAN_ID,
+        finding_id=plan.finding_id,
+        materiality_rationale="直接匯流排核定",
+        expected_version=1,
+        idempotency_key="direct-acc-k1",
+    )
+    assert acc_wrap_replay.replayed is True
+    assert acc_wrap_replay.response["referral"]["finding_status"]["finding_state"] == "closed"
+
+    # Mixed entry points: receive_referral creates B with K4 -> bus.execute replays B with K5 -> wrapper rejects K5 on C.
+    r_b = plan.referrals.receive_referral(
+        LEAD, case_id=cid, source_event_id=ev_b.source_event_id, idempotency_key="mixed-key-k4",
+    )
+    assert r_b.replayed is False
+    snap_after_b = plan.store_snapshot()
+    r_b_k5 = plan.referrals.bus.execute(_recv_cmd(ev_b, "mixed-key-k5"), LEAD)
+    assert r_b_k5.replayed is True
+    assert r_b_k5.aggregate_id == r_b.aggregate_id
+    with pytest.raises(PlatformError) as k5_c_err:
+        plan.referrals.receive_referral(
+            LEAD, case_id=cid, source_event_id=ev_c.source_event_id, idempotency_key="mixed-key-k5",
+        )
+    assert (k5_c_err.value.status, k5_c_err.value.code) == (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_b
+
+    # Direct bus REJECT on restricted event keeps strict allowlist redaction on replay.
+    restr_ev = _source_event(cid, source_event_id=str(uuid4()), reason_code="RESTRICTED_SRC_SECRET", restricted=True)
+    src.events.append(restr_ev)
+    restr_marker = "DIRECT_BUS_RESTRICTED_REJECT_MARKER"
+    r_restr = plan.referrals.bus.execute(_recv_cmd(restr_ev, "direct-restr-k1"), LEAD)
+    rej_cmd = Command(
+        f"m14.{REJECT}",
+        "audit_service_referral",
+        r_restr.aggregate_id,
+        1,
+        "direct-rej-restr-1",
+        {"rejection_reason": restr_marker},
+    )
+    rej1 = plan.referrals.bus.execute(rej_cmd, LEAD)
+    rej2 = plan.referrals.bus.execute(rej_cmd, LEAD)
+    assert rej1.replayed is False and rej2.replayed is True
+    assert restr_marker not in str(rej1.response)
+    assert restr_marker not in str(rej2.response)
+    assert "RESTRICTED_SRC_SECRET" not in str(rej2.response)
+    assert rej2.response["referral"]["neutral_status"] == "restricted_rejected"
+
+    # Direct bus negative guards: disabled actor, service principal, unauthorized role, wrong aggregate_type, bad ver/key.
+    snap_before_neg = plan.store_snapshot()
+    for bad_actor, exp_code in (
+        (replace(LEAD, enabled=False), "ACTOR_DISABLED"),
+        (replace(LEAD, actor_type="service"), "AUDIT_STAFF_REQUIRED"),
+        (AGENT, "AUTHORIZATION_DENIED"),
+    ):
+        with pytest.raises(PlatformError) as err:
+            plan.referrals.bus.execute(_recv_cmd(ev_c, "direct-neg-auth"), bad_actor)
+        assert (err.value.status, err.value.code) == (403, exp_code)
+
+    with pytest.raises(PlatformError) as bad_agg:
+        plan.referrals.bus.execute(
+            Command(
+                f"m14.{RECEIVE}",
+                "wrong_aggregate",
+                referral_id_for(LEAD.tenant_id, UUID(ev_c.source_event_id)),
+                0,
+                "direct-neg-agg1",
+                {"case_id": cid, "source_event_id": ev_c.source_event_id},
+            ),
+            LEAD,
+        )
+    assert (bad_agg.value.status, bad_agg.value.code) == (422, "COMMAND_AGGREGATE_MISMATCH")
+
+    for bad_ver in (True, -1):
+        with pytest.raises(PlatformError) as bad_v_err:
+            plan.referrals.bus.execute(_recv_cmd(ev_c, "direct-neg-ver1", version=bad_ver), LEAD)
+        assert (bad_v_err.value.status, bad_v_err.value.code) == (422, "INVALID_EXPECTED_VERSION")
+
+    with pytest.raises(PlatformError) as bad_k_err:
+        plan.referrals.bus.execute(_recv_cmd(ev_c, "short"), LEAD)
+    assert (bad_k_err.value.status, bad_k_err.value.code) == (428, "IDEMPOTENCY_KEY_REQUIRED")
+    assert plan.store_snapshot() == snap_before_neg
+
+    # Concurrent mixed intake (3 direct bus.execute + 3 wrapper receive_referral) -> 1 created, 5 replayed, all keys bound.
+    race_ev = _source_event(cid, source_event_id=str(uuid4()), reason_code="mixed_race")
+    src.events.append(race_ev)
+    audits_before = len(plan.runtime.store.audits())
+    barrier = threading.Barrier(6)
+    race_results: list[tuple[int, object]] = []
+    race_errors: list[BaseException] = []
+    race_lock = threading.Lock()
+
+    def _race_worker(idx: int) -> None:
+        key = f"mixed-race-key-0{idx}"
+        actor = LEAD if idx % 2 == 0 else REVIEWER
+        barrier.wait()
+        try:
+            if idx < 3:
+                res = plan.referrals.bus.execute(_recv_cmd(race_ev, key), actor)
+            else:
+                res = plan.referrals.receive_referral(
+                    actor, case_id=cid, source_event_id=race_ev.source_event_id, idempotency_key=key,
+                )
+            with race_lock:
+                race_results.append((idx, res))
+        except BaseException as exc:  # pragma: no cover
+            with race_lock:
+                race_errors.append(exc)
+
+    threads = [threading.Thread(target=_race_worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert race_errors == []
+    assert len(race_results) == 6
+    race_id = referral_id_for(LEAD.tenant_id, UUID(race_ev.source_event_id))
+    assert all(res.aggregate_id == race_id for _, res in race_results)
+    assert sum(1 for _, res in race_results if not res.replayed) == 1
+    assert sum(1 for _, res in race_results if res.replayed) == 5
+    assert len(list(plan.runtime.store.audits())[audits_before:]) == 1
+
+    snap_after_race = plan.store_snapshot()
+    for idx in range(6):
+        key = f"mixed-race-key-0{idx}"
+        actor = LEAD if idx % 2 == 0 else REVIEWER
+        with pytest.raises(PlatformError) as bound_bus:
+            plan.referrals.bus.execute(_recv_cmd(ev_c, key), actor)
+        assert (bound_bus.value.status, bound_bus.value.code) == (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+        with pytest.raises(PlatformError) as bound_wrap:
+            plan.referrals.receive_referral(
+                actor, case_id=cid, source_event_id=ev_c.source_event_id, idempotency_key=key,
+            )
+        assert (bound_wrap.value.status, bound_wrap.value.code) == (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    assert plan.store_snapshot() == snap_after_race
+
+
+def test_inspect_treats_invalid_source_data_and_projection_502_as_pending_without_swallowing_403_404():
+    cid = str(uuid4())
+    valid_ev = _source_event(cid, source_event_id=str(uuid4()), reason_code="existing_valid_event")
+    plan = ReferralPlan(ControlledSourcePort([valid_ev]))
+    existing_ref = plan.referrals.receive_referral(
+        DUAL_ROLE_LEAD,
+        case_id=cid,
+        source_event_id=valid_ev.source_event_id,
+        idempotency_key="invalid-src-exist-1",
+    ).response["referral"]
+    before = plan.store_snapshot()
+
+    # Case A: M13ServiceCaseQueryAdapter + _BadM13Stub (exact Codex2 repro + related invalid fields).
+    class _BadM13Stub:
+        def __init__(self, data: dict):
+            self._data = data
+
+        def get_service_case(self, _ctx, _cid, *, correlation_id=None):
+            return type("Resp", (), {"data": self._data})()
+
+    dup_asset = str(uuid4())
+    bad_payloads = [
+        # Exact Codex2 repro: invalid occurred_at string.
+        {"id": cid, "version": 2, "context": {"events": [{"action": "reopened", "occurred_at": "invalid", "restricted": False, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "reopened", "occurred_at": "2026-12-27T08:05:00", "restricted": False, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "reopened", "occurred_at": None, "restricted": False, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "reopened", "occurred_at": "  ", "restricted": False, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"id": "not-a-uuid", "action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "case_version": 0, "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "case_version": True, "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "case_version": 99, "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "test", "evidence_asset_ids": ["not-a-uuid"]}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "test", "evidence_asset_ids": [dup_asset, dup_asset]}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "test", "evidence_asset_ids": "not-a-list"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": None}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": ""}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "   "}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": 123}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": False, "reason_code": "x" * 201}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": "false", "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": [{"action": "escalated", "occurred_at": "2026-12-27T08:05:00Z", "restricted": 1, "reason_code": "test"}]}},
+        {"id": cid, "version": 2, "context": {"events": ["not-a-dict"]}},
+        {"id": cid, "version": 0, "context": {"events": []}},
+        {"id": str(uuid4()), "version": 2, "context": {"events": []}},
+        {"id": cid, "version": 2, "context": {"events": "not-a-list"}},
+    ]
+    for data in bad_payloads:
+        plan.referrals.source = M13ServiceCaseQueryAdapter(_BadM13Stub(data))
+        res = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert res["source_status"] == "pending_verification"
+        assert res["no_finding_confirmed"] is False
+        assert res["candidates"] is None
+        assert res["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID"
+        assert res["retryable"] is False
+        assert [row["id"] for row in res["referrals"]] == [existing_ref["id"]]
+        assert res["policy_status"] == "TBD"
+        with pytest.raises(PlatformError) as recv_err:
+            plan.referrals.receive_referral(
+                DUAL_ROLE_LEAD,
+                case_id=cid,
+                source_event_id=str(uuid4()),
+                idempotency_key=f"bad-src-{uuid4().hex[:8]}",
+            )
+        assert (recv_err.value.status, recv_err.value.code) == (502, "AUDIT_SERVICE_SOURCE_INVALID")
+    assert plan.store_snapshot() == before
+
+    # Case B: ControlledSourcePort returning invalid ServiceReferralSourceEvent (bypasses adapter).
+    bad_records = [
+        _source_event(cid, occurred_at="invalid"),
+        _source_event(cid, occurred_at="2026-12-27T08:05:00"),
+        _source_event(cid, source_event_id="not-a-uuid"),
+        _source_event(cid, action="created"),
+        _source_event(cid, source_event_id_origin="unknown_origin"),
+        _source_event(cid, case_version=0),
+        _source_event(cid, case_version=True),  # type: ignore[arg-type]
+        _source_event(cid, case_version=5, observed_case_version=2),
+        _source_event(cid, restricted=False, reason_code=None),
+        _source_event(cid, restricted=False, reason_code="   "),
+        _source_event(cid, restricted=False, evidence_asset_ids=("not-a-uuid",)),
+        _source_event(cid, restricted=False, evidence_asset_ids=(dup_asset, dup_asset)),
+        _source_event(cid, restricted=False, evidence_asset_ids="not-a-seq"),  # type: ignore[arg-type]
+    ]
+    for bad_rec in bad_records:
+        plan.referrals.source = ControlledSourcePort([bad_rec])  # type: ignore[list-item]
+        res = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert res["source_status"] == "pending_verification"
+        assert res["no_finding_confirmed"] is False
+        assert res["candidates"] is None
+        assert res["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID"
+        assert res["retryable"] is False
+        assert [row["id"] for row in res["referrals"]] == [existing_ref["id"]]
+        assert res["policy_status"] == "TBD"
+
+    # Also cover wrong case_id and non-ServiceReferralSourceEvent returned directly by a port.
+    class _RawPort:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def list_case_events(self, _actor, _cid, *, correlation_id):
+            return self._rows
+
+        def get_source_event(self, _actor, _cid, _eid, *, correlation_id):
+            return None
+
+    for raw_rows in (
+        (_source_event("not-a-uuid"),),
+        (_source_event(str(uuid4())),),
+        ("not-a-source-event",),
+        "not-a-sequence",
+    ):
+        plan.referrals.source = _RawPort(raw_rows)  # type: ignore[assignment]
+        res = plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert res["source_status"] == "pending_verification"
+        assert res["no_finding_confirmed"] is False
+        assert res["candidates"] is None
+        assert res["error_code"] == "AUDIT_SERVICE_SOURCE_INVALID"
+        assert res["retryable"] is False
+        assert [row["id"] for row in res["referrals"]] == [existing_ref["id"]]
+        assert res["policy_status"] == "TBD"
+    assert plan.store_snapshot() == before
+
+    # Case C: 403 / 404 still propagate through both M13ServiceCaseQueryAdapter and ControlledSourcePort.
+    class _ErrM13Stub:
+        def __init__(self, exc: BaseException):
+            self._exc = exc
+
+        def get_service_case(self, _ctx, _cid, *, correlation_id=None):
+            raise self._exc
+
+    for exc, expected in (
+        (ForbiddenError("forbidden"), (403, "AUDIT_SERVICE_SOURCE_FORBIDDEN")),
+        (NotFoundError("not found"), (404, "AUDIT_SERVICE_REFERRAL_SOURCE_NOT_FOUND")),
+    ):
+        plan.referrals.source = M13ServiceCaseQueryAdapter(_ErrM13Stub(exc))
+        with pytest.raises(PlatformError) as raised:
+            plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert (raised.value.status, raised.value.code) == expected
+
+    wrong_tenant_data = {"id": cid, "tenant_id": str(uuid4()), "version": 2, "context": {"events": []}}
+    plan.referrals.source = M13ServiceCaseQueryAdapter(_BadM13Stub(wrong_tenant_data))
+    with pytest.raises(PlatformError) as tenant_raised:
+        plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+    assert (tenant_raised.value.status, tenant_raised.value.code) == (403, "AUDIT_TENANT_MISMATCH")
+
+    for err in (
+        PlatformError(403, "AUDIT_SERVICE_SOURCE_FORBIDDEN"),
+        PlatformError(404, "AUDIT_SERVICE_REFERRAL_SOURCE_NOT_FOUND"),
+    ):
+        ctrl = ControlledSourcePort([])
+        ctrl.error = err
+        plan.referrals.source = ctrl
+        with pytest.raises(PlatformError) as raised:
+            plan.referrals.inspect_case_referrals(DUAL_ROLE_LEAD, cid)
+        assert (raised.value.status, raised.value.code) == (err.status, err.code)
+
+    assert plan.store_snapshot() == before
