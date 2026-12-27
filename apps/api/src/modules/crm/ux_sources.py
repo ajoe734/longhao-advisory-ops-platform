@@ -826,7 +826,10 @@ class SourceCrmService(CrmService):
             tenant, signal.current_contract_id, signal.current_entitlement_id, now)
         if not current:
             return False
-        if current.wire() != row.renewal_snapshot:
+        # A mode edit alone must not reopen an old service request for sales.
+        snapshot = row.renewal_snapshot
+        if (current.payment != snapshot["payment"] or current.payment_id != snapshot["payment_id"]
+                or current.successor_contract_id != snapshot["successor_contract_id"]):
             return True
         # Term start and registered termination can change the result without
         # changing any field of the public renewal snapshot.
