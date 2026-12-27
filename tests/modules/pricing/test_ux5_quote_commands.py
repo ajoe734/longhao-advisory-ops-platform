@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 import json
 import sqlite3
@@ -567,3 +568,81 @@ def test_journal_outbox_failure_rolls_back_audit_and_document(path):
     with repo.read(SALES, QUOTE) as tx:
         assert tx.journal.entries("assessment") == []
     assert counts(path) == (0, 0, 0, 0, 0)
+
+
+def _command_progress(snapshot, **overrides):
+    base = {
+        "preceding_contract_id": snapshot.preceding_contract_id,
+        "package_version_id": snapshot.terms.package_version_id,
+        "fixed_total": {"amount": "1200.00", "currency": "TWD"},
+        "billing_interval": "year",
+        "customer_signature": {"state": "verified"},
+        "company_acceptance": "accepted",
+        "checks": {"kyc": "passed", "suitability": "passed", "business_clearance": "passed"},
+        "payment": {"state": "confirmed"},
+        "contract_state": "effective",
+        "contract_id": "contract-effective",
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize("amount", ["1200", "1200.00", "1200.000000"])
+def test_command_application_accepts_legal_equivalent_fixed_amounts(path, sources, approved, amount):
+    holder = {}
+    handler = QuoteCommands(
+        SQLiteQuoteRepository(path),
+        sources,
+        clock=lambda: sources.now,
+        application_progress=lambda snap: holder["value"],
+    )
+    handler.execute(ACCEPT, ADAPTER)
+    before = counts(path)
+    accepted = handler.accepted_for_application(OPS, QUOTE, expected_version=3)
+    holder["value"] = _command_progress(accepted.snapshot, fixed_total={"amount": amount, "currency": "TWD"})
+    assert handler.application(accepted.snapshot) == {
+        "application_conditions": [],
+        "contract_impact": "contract_review",
+    }
+    _, details = handler.details(SALES, QUOTE)
+    assert details["application_conditions"] == []
+    assert "contract_impact" not in details
+    assert counts(path) == before
+
+
+@pytest.mark.parametrize("bad_factory", [
+    lambda snap: _command_progress(snap, fixed_total={"amount": "1200.000001", "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": "1200.0000000", "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": "1200.00", "currency": "USD"}),
+    lambda snap: _command_progress(snap, billing_interval="month"),
+    lambda snap: {k: v for k, v in _command_progress(snap).items() if k != "fixed_total"},
+    lambda snap: _command_progress(snap, fixed_total={"amount": True, "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": 1200.0, "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": "NaN", "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": "Infinity", "currency": "TWD"}),
+    lambda snap: _command_progress(snap, fixed_total={"amount": Decimal("1200.00"), "currency": "TWD"}),
+    lambda snap: ["not-a-mapping"],
+    lambda snap: _command_progress(snap, contract_id=True),
+], ids=[
+    "precision_diff", "exceeds_6_decimals", "currency_mismatch", "interval_mismatch",
+    "missing_fixed_total", "bool_amount", "float_amount", "nan_amount",
+    "infinity_amount", "decimal_amount", "non_mapping_progress", "bool_contract_id",
+])
+def test_command_application_rejects_invalid_progress_without_mutating_db(path, sources, approved, bad_factory):
+    holder = {}
+    handler = QuoteCommands(
+        SQLiteQuoteRepository(path),
+        sources,
+        clock=lambda: sources.now,
+        application_progress=lambda snap: holder["value"],
+    )
+    handler.execute(ACCEPT, ADAPTER)
+    before = counts(path)
+    accepted = handler.accepted_for_application(OPS, QUOTE, expected_version=3)
+    holder["value"] = bad_factory(accepted.snapshot)
+    expected = {"application_conditions": ["unknown"], "contract_impact": "verify_before_action"}
+    assert handler.application(accepted.snapshot) == expected
+    _, details = handler.details(SALES, QUOTE)
+    assert details["application_conditions"] == ["unknown"]
+    assert "contract_impact" not in details
+    assert counts(path) == before
