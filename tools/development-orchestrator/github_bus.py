@@ -1041,40 +1041,43 @@ def _merged_source(
         if not isinstance(pages, list) or not pages:
             return observation
         # A duplicate PR across pages can hide a missing row if the list shifted.
-        history = {}
+        base = default_branch(config)
+        history: dict[int, dict[str, Any]] = {}
         for index, page in enumerate(pages):
             if (not isinstance(page, list) or not 0 < len(page) <= page_size
                     or (index < len(pages) - 1 and len(page) != page_size)):
                 return observation
             for row in page:
-                key = row["number"]
-                if (type(key) is not int or key <= 0 or key in history
-                        or row["html_url"] != f"https://github.com/{repo}/pull/{key}"
+                pr_number = row["number"]
+                if (type(pr_number) is not int or pr_number <= 0 or pr_number in history
+                        or row["html_url"] != f"https://github.com/{repo}/pull/{pr_number}"
                         or row["state"] != "closed" or row["head"]["ref"] != branch
+                        or row["base"]["ref"] != base
                         or not (row["head"]["repo"]["full_name"] == repo == row["base"]["repo"]["full_name"])):
                     return observation
-                history[key] = row
+                history[pr_number] = row
 
         def timestamp(value: str) -> datetime:
-            # A date without a time zone cannot prove a strict ordering.
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
+            # The shared parser assumes UTC for partial dates. Require the full
+            # instant here because even a one-second boundary matters.
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:[0-5]\d)", value):
                 raise ValueError("Incomplete GitHub timestamp")
-            return parsed
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
         pr = history.pop(number)
         created, merged = timestamp(pr["created_at"]), timestamp(pr["merged_at"])
         started, updated = timestamp(run["created_at"]), timestamp(run["updated_at"])
-        if (pr["html_url"] != observation["url"] or pr["draft"] is not False or pr["merge_commit_sha"] != merge
-                or pr["head"]["sha"] != sha or pr["base"]["ref"] != default_branch(config)
+        if (pr["html_url"] != observation["url"] or pr["draft"] is not False
+                or pr["merge_commit_sha"] != merge or pr["head"]["sha"] != sha
                 or not created < started < merged or not started <= updated <= merged):
             return observation
         for earlier in history.values():
             old_sha = earlier["head"]["sha"]
             opened, closed = timestamp(earlier["created_at"]), timestamp(earlier["closed_at"])
+            old_merge = earlier["merged_at"]
             if (not re.fullmatch(r"[0-9a-f]{40}", old_sha) or old_sha == sha
                     or not opened <= closed < created
-                    or (earlier.get("merged_at") is not None and not opened <= timestamp(earlier["merged_at"]) <= closed)):
+                    or (old_merge is not None and not opened <= timestamp(old_merge) <= closed)):
                 return observation
         return dict(observation, _verified_merged_source=_MergedRunSource(run, number))
     except (GitHubBusError, GitHubBusOffline, KeyError, AttributeError, TypeError, ValueError, OverflowError):

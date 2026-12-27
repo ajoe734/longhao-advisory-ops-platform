@@ -2133,11 +2133,11 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
     def test_deleted_link_recovers_after_earlier_pr_on_reused_branch(self):
         _, current, pr = self._closed_run_without_links()
         self.hub.history = [[pr, self._earlier_pr(pr)]]
-        original = copy.deepcopy((self.hub.runs, self.hub.history))
         binding = self.task()["candidate_review_handoff"]
         self.hub.broken = "history"
-        self.assertEqual(self.shown(self.sync()), ("integrating", "running", "unknown", "unknown"))
+        self._assert_unknown_source()
         self.hub.broken = None
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, pr["number"])
         accepted = self.sync()
         self.assertEqual(self.shown(accepted), ("acceptance", "success", "not_run", "success"))
         self.assertEqual(accepted["merge_sha"], pr["merge_commit_sha"])
@@ -2146,7 +2146,17 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
         for _ in range(3):
             self.assertEqual(self.sync(), accepted)
         self.assertEqual((self.hub.dispatches, self.hub.merges), (0, 1))
-        self.assertEqual((self.hub.runs, self.hub.history), original)
+        self.assertEqual(github_bus.candidate_pr_observation(self.hub.REPO, pr["number"]), observation)
+
+    def test_deleted_link_reused_branch_keeps_original_observation_unverified(self):
+        _, _, pr = self._closed_run_without_links()
+        self.hub.history = [[pr, dict(self._earlier_pr(pr), closed_at="2026-12-27T08:59:59+08:00")]]
+        observation = github_bus.candidate_pr_observation(self.hub.REPO, pr["number"])
+        original = copy.deepcopy(observation)
+        verified = github_bus._merged_source(self.config, self.hub.REPO, self.bus(), self.task(), observation)
+        self.assertEqual(github_bus.candidate_check_status(self.hub.REPO, verified)["ci_status"], "success")
+        self.assertEqual(observation, original)
+        self.assertEqual(github_bus.candidate_check_status(self.hub.REPO, observation)["full"]["status"], "unknown")
 
     def _assert_unknown_source(self):
         pending = self.sync()
@@ -2165,12 +2175,14 @@ class FullCheckAfterApprovalTests(DispatchEnvironmentIsolation, unittest.TestCas
             dict(merged_at=pr["merged_at"]), dict(number=pr["number"]), dict(html_url=pr["html_url"]),
             dict(head=dict(head, sha=self.sha)), dict(head=dict(head, sha="bad")),
             dict(head=dict(head, ref="other")), dict(head=dict(head, repo=foreign)),
-            dict(base=dict(base, repo=foreign)),
+            dict(base=dict(base, repo=foreign)), dict(base=dict(base, ref="main")),
+            dict(head={"ref": self.BRANCH, "repo": head["repo"]}),
+            dict(closed_at="2026-12-27T09:00:00+08:00"), dict(closed_at="2026-12-27T00:59Z", merged_at=None),
         ):
             with self.subTest(change=change):
                 self.hub.history = [[pr, dict(old, **change)]]
                 self._assert_unknown_source()
-        for field in ("number", "html_url", "state", "created_at", "closed_at", "head", "base"):
+        for field in ("number", "html_url", "state", "created_at", "closed_at", "merged_at", "head", "base"):
             with self.subTest(missing=field):
                 self.hub.history = [[pr, {k: v for k, v in old.items() if k != field}]]
                 self._assert_unknown_source()
