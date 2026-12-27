@@ -326,10 +326,10 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     assert.equal(afterPause.body.candidates.find(c => c.portfolio_ref === "model-b").state, "eligible");
     const pausedDialog = await openDrawer(page, staleRes.panel);
     const basisRows = pausedDialog.getByRole("table", { name: "逐項評估依據" }).locator("tbody tr");
-    const modelARow = basisRows.filter({ has: exactText(pausedDialog, "model-a") }).first();
+    const modelARow = basisRows.filter({ has: exactText(page, "model-a") }).first();
     const pausedReason = modelARow.locator("td", { hasText: "已排除 · 型錄未開放新訂閱" }).first();
     await capture(page, output, phase, "UC-03-A-E01", pausedReason, "已排除 · 型錄未開放新訂閱", { drawerOpen: true });
-    const modelBRow = basisRows.filter({ has: exactText(pausedDialog, "model-b") }).first();
+    const modelBRow = basisRows.filter({ has: exactText(page, "model-b") }).first();
     const modelBRef = modelBRow.locator("th div", { hasText: /^model-b$/ }).first();
     await capture(page, output, phase, "UC-03-A-E01", modelBRef, "model-b", { drawerOpen: true });
     const modelBStatus = modelBRow.locator("td", { hasText: "符合資格 · 符合該次評估規則" }).first();
@@ -560,7 +560,7 @@ async function runPhase(page, origin, token, output, phase, scope, reset) {
     const deniedServices = dialog.locator("dt", { hasText: "不合適的服務" }).first();
     await deniedServices.waitFor({ state: "visible" });
     await capture(page, output, phase, "UC-03-C-E02", deniedServices, "不合適的服務", { drawerOpen: true });
-    const deniedServiceValue = dialog.locator("dl div").filter({ has: exactText(dialog, "不合適的服務") }).locator("dd").first();
+    const deniedServiceValue = dialog.locator("dl div").filter({ has: page.locator("dt", { hasText: "不合適的服務" }) }).locator("dd").first();
     await deniedServiceValue.waitFor({ state: "visible" });
     await capture(page, output, phase, "UC-03-C-E02", deniedServiceValue, "leveraged_fx", { drawerOpen: true });
     await closeDrawer(dialog);
