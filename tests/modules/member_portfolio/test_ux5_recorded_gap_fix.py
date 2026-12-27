@@ -623,7 +623,15 @@ def test_finding3_multirole_redaction_and_mid_read_rechecks(portfolio, monkeypat
                 assert redacted["authorization"] is None
                 assert redacted["portfolio"] is None and redacted["source_history"] == []
                 assert redacted["decisions"] == [] and redacted["adoption_reports"] == []
-                assert redacted["allowed_actions"] == []
+                if status == "authorization_required" and hasattr(contracts_plugin, "MemberPortfolioEventConsumer"):
+                    # Contract operations may close remaining service obligations, never inspect holdings.
+                    assert redacted["allowed_actions"] == ["resolve_member_remaining_review"]
+                    assert redacted["remaining_reviews"]
+                    for review in redacted["remaining_reviews"]:
+                        assert set(review) == {"review_id", "recorded_at", "reason", "remaining_scopes"}
+                else:
+                    assert redacted["allowed_actions"] == []
+                    assert "remaining_reviews" not in redacted
 
     check_mask("active")
 

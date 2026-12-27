@@ -267,3 +267,7 @@ a9c68a97 的 raw-9.log、asm-9.log、assembled10.log 中斷，沒有完整結果
 `run13 -q --tb=short "$F" -k 'a_new_source_restores or round4_publication'` 原樹 1 passed、3 skipped（需組裝），組裝 4 passed，兩者 exit 0，narrow11.log、asm-narrow11.log。整套使用 `run13 -v -rs --tb=short -p no:cacheprovider "$M"/test_ux5*.py qa/test_ux_v4_member_{portfolio,research}.py`，結果與最終同版 Chrome 收據以交接引用的 review10.md、raw-11.log、asm-11.log 為準。
 
 接合包由各共用檔 steward 接回。維持母卡 UX5-MEMBER 對 UX5-RESEARCH 的相依、operational_acceptance_sha 與 ux_v5_acceptance_report。合成測試不代表外部供應商、正式政策或營運驗收通過。
+
+### 第五輪 L 與多角色遮罩交叉回歸
+
+aa9f9030 原版 231 passed、13 skipped、11 xfailed，exit 0。組裝 test_finding3_multirole_redaction_and_mid_read_rechecks 在撤回後仍斷言契約角色無動作，單跑同樣在第 626 行得到 resolve_member_remaining_review（find3-11.log）。service.py 的 detail 僅向契約角色列出同契約待辦，_resolve_review 授權契約營運與主管。依 L 修正舊測試，保留中途撤回、持倉與決策遮罩檢查，組裝版撤回後只准結案與四個待辦欄位，其餘狀態及原版仍無動作。僅更新測試與本紀錄，未變更產品行為。兩側複驗以 run13 -q --tb=short "$F" -k 'finding3_multirole or round4_remaining_review' 執行，見原交接矩陣。
