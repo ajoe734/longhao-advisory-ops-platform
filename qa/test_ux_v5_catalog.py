@@ -385,8 +385,14 @@ def test_composed_catalog_relay_preserves_intake_and_does_not_reassess_copy(asse
     assert world.modules["M05"].consumer.consume(events[-1]).status == "duplicate"
 
 
-@pytest.mark.parametrize("association", ["active_service", "pending_signature"])
-def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(assembled, monkeypatch, association):
+@pytest.mark.parametrize("association, successor", [
+    ("active_service", None), ("pending_signature", None),
+    ("active_service", "copy"), ("pending_signature", "copy"),
+    ("active_service", "paused"), ("active_service", "unconfirmed"), ("active_service", "later"),
+])
+def test_composed_material_change_reassesses_only_linked_customers_at_effective_time(
+    assembled, monkeypatch, association, successor,
+):
     from longhao_platform.synthetic_seed import SERVICE_CODE, TAX_MAPPING_VERSION, Seeder, iso, onboard_customer, seed_configuration
     from qa.test_ux_v4_matching import catalog, matching_snapshot, ready_profile
 
@@ -435,19 +441,44 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
     assert event["payload"]["affected_application_refs"] == ([ref] if association == "pending_signature" else [])
     delivery, = [d for d in world.deliveries if d.event_id == event["event_id"]]
     assert (delivery.target, delivery.status) == ("M03", "applied"), world.failures
-    assembled.sync.acknowledge(decision["id"], decision["reviews"][-1]["id"])
-    checked = assembled.call("product-operator", "POST", f"{BASE}/{decision['id']}/sync-checks",
-                             version=decision["version"], json={})
-    assert checked.json()["sync_check"]["result"] == "accepted" and not checked.json()["customer_visible"]
+    def acknowledge(row):
+        assembled.sync.acknowledge(row["id"], row["reviews"][-1]["id"])
+        checked = assembled.call(STAFF[0], "POST", f"{BASE}/{row['id']}/sync-checks", version=row["version"], json={})
+        assert checked.json()["sync_check"]["result"] == "accepted" and not checked.json()["customer_visible"]
+
+    acknowledge(decision)
+    if successor:
+        paused = stop_advice(assembled, assembled.get(decision))
+        if successor != "paused":
+            draft = copy_for_approval(assembled, paused, 3)
+            starts = effective + timedelta(minutes=1) if successor == "later" else effective
+            corrected = assembled.review(draft, *STEPS[2], effective_at=iso(starts),
+                                         service_impact_sha256=assembled.impact(draft)["preview_sha256"])
+            assert corrected.status_code == 200, corrected.text
+            if successor != "unconfirmed":
+                acknowledge(corrected.json())
+        assert not assembled.public()
+    assert assembled.events("portfolio.catalog_reassessment_required") == [event["payload"]]
     assert matching_snapshot(world, first) == before and matching_snapshot(world, second) == unaffected
-    monkeypatch.setattr(world.service("M03", "matching"), "clock", lambda: effective)
-    monkeypatch.setattr(world.service("M05", "catalog"), "_clock", lambda: effective)
+    clock = effective
+    monkeypatch.setattr(world.service("M03", "matching"), "clock", lambda: clock)
+    monkeypatch.setattr(world.service("M05", "catalog"), "_clock", lambda: clock)
     world.tick()
     after = matching_snapshot(world, first)
     assert [len(after[i]) - len(before[i]) for i in (1, 2)] == [1, 1]
     assert after[0].runs[:-1] == before[0].runs
     candidate, = after[0].runs[-1].decision.candidates
-    assert (candidate.listing.listing_version, candidate.reason) == (2, "risk_outside_profile")
+    def check_listing(candidate, expected):
+        visible = assembled.call("member-a", "GET", "/api/v1/member/catalog/portfolios").json()["items"]
+        if expected is None:
+            assert not visible
+            assert candidate.listing.state != "approved" and candidate.reason == "listing_unavailable"
+        else:
+            assert [(item["listing_version"], item["description_version"]) for item in visible] == [(2, expected)]
+            assert (candidate.listing.listing_version, candidate.listing.description_version,
+                    candidate.listing.state, candidate.reason) == (2, expected, "approved", "risk_outside_profile")
+
+    check_listing(candidate, {None: "description-v2", "copy": "copy-v3"}.get(successor))
     consumer = world.modules["M03"].consumer
     assert consumer.consume(event).status == "duplicate"
     for altered, code in [
@@ -461,8 +492,15 @@ def test_composed_material_change_reassesses_only_linked_customers_at_effective_
         assert exc.value.code == code
     # A syntactically correct event without corresponding committed evidence is retriable.
     assert consumer.consume(dict(event, event_id=str(uuid4()))).status == "retry"
+    clock += timedelta(seconds=120)
     world.tick()
-    assert matching_snapshot(world, first) == after
+    final = matching_snapshot(world, first)
+    if successor == "later":
+        assert final[0].runs[:-1] == after[0].runs
+        check_listing(final[0].runs[-1].decision.candidates[0], "copy-v3")
+    else:
+        assert final == after
+    assert assembled.events("portfolio.catalog_reassessment_required") == [event["payload"]]
     assert matching_snapshot(world, second) == unaffected
     assert not world.failures
 
