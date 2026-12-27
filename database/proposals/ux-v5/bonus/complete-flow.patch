@@ -14161,6 +14161,89 @@ index 6833338e45e578b7761490b3b482129e1cf2dfa3..9145ab93841d9f3c75ab57dbe10bac68
        </form>
        <AdjustmentResult state={state} />
      </section>
+diff --git a/apps/admin/src/features/commissions/BatchBrowser.tsx b/apps/admin/src/features/commissions/BatchBrowser.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..b103e916978ec7eb11dea1a1aaf811297561bc44
+--- /dev/null
++++ b/apps/admin/src/features/commissions/BatchBrowser.tsx
+@@ -0,0 +1,49 @@
++import React, { useState } from "react";
++import type { M12Api } from "./api";
++import type { Page, CommissionPolicy, CommissionRun, PayoutBatch } from "./types";
++
++type RecordRow = CommissionPolicy | CommissionRun | PayoutBatch;
++
++export function BatchBrowser({ api, path, label, onSelect, disabled }: {
++  api: M12Api;
++  path: "policies" | "runs" | "payout-batches";
++  label: string;
++  onSelect: (id: string) => void;
++  disabled?: boolean;
++}) {
++  const [page, setPage] = useState<Page<RecordRow>>();
++  const [loading, setLoading] = useState(false);
++  const [error, setError] = useState(false);
++
++  async function load(cursor?: string) {
++    setLoading(true);
++    setError(false);
++    try {
++      const result = await api.browse(path, cursor);
++      setPage(result);
++    } catch {
++      setPage(undefined);
++      setError(true);
++    } finally {
++      setLoading(false);
++    }
++  }
++
++  return <div aria-label={label}>
++    <button type="button" disabled={loading || disabled} onClick={() => load()}>{label}</button>
++    {loading && <span role="status">讀取中…</span>}
++    {error && <p role="alert">無法讀取清單，請確認權限後重試。</p>}
++    {page && <ul>
++      {!page.items.length && <li>目前沒有紀錄。</li>}
++      {page.items.map(row => <li key={row.id}>
++        <button type="button" disabled={loading || disabled} onClick={() => onSelect(row.id)}>
++          {"policy_code" in row ? row.policy_code + " v" + row.policy_version :
++            "period_start" in row ? row.period_start + " 至 " + row.period_end : row.payout_period}
++          {" · "}{row.state} · {row.id}
++        </button>
++      </li>)}
++    </ul>}
++    {page?.next_cursor && <button type="button" disabled={loading || disabled}
++      onClick={() => load(page.next_cursor ?? undefined)}>下一頁</button>}
++  </div>;
++}
+diff --git a/apps/admin/src/features/commissions/CommissionWorkbench.tsx b/apps/admin/src/features/commissions/CommissionWorkbench.tsx
+index a6eacaa073c6fd445476f19048450fe5ef890dc4..0af8b9840681e6a926a6bc896823e319dc689385 100644
+--- a/apps/admin/src/features/commissions/CommissionWorkbench.tsx
++++ b/apps/admin/src/features/commissions/CommissionWorkbench.tsx
+@@ -1,5 +1,6 @@
+ import React, { useState } from "react";
+ import type { M12Api } from "./api";
++import { EntriesView } from "./EntriesView";
+ import { PolicyPanel } from "./PolicyPanel";
+ import { PreviewPanel } from "./PreviewPanel";
+ import { RunPanel } from "./RunPanel";
+@@ -16,6 +17,7 @@ export function CommissionWorkbench({ api }: { api: M12Api }) {
+ }
+
+ function WorkbenchSession({ api }: { api: M12Api }) {
++  const [details,setDetails] = useState(false);
+   const [approvedRunId, setApprovedRunId] = useState<string | undefined>(undefined);
+   return (
+     <div className="m12-stack">
+@@ -27,6 +29,8 @@ function WorkbenchSession({ api }: { api: M12Api }) {
+       <PolicyPanel api={api} />
+       <PreviewPanel api={api} />
+       <RunPanel api={api} onRunApproved={setApprovedRunId} />
++      <button type="button" aria-expanded={details} onClick={()=>setDetails(!details)}>檢視逐筆收入與實付</button>
++      {details && <EntriesView api={api}/>}
+       <AdjustmentPanel api={api} />
+       <PayoutPanel api={api} prefillRunId={approvedRunId} />
+     </div>
 diff --git a/apps/admin/src/features/commissions/EntriesView.tsx b/apps/admin/src/features/commissions/EntriesView.tsx
 index a4064d97e2b7fe0e928663d03fbd468a3574b540..4a317efef1bf819cff4b10655f0a371ce5e84af0 100644
 --- a/apps/admin/src/features/commissions/EntriesView.tsx
@@ -14177,18 +14260,19 @@ index a4064d97e2b7fe0e928663d03fbd468a3574b540..4a317efef1bf819cff4b10655f0a371c
            <td>{entry.recipient_id ?? "（公司留存）"}</td>
            <td>{entry.amount.amount} {entry.amount.currency}</td>
 diff --git a/apps/admin/src/features/commissions/PayoutPanel.tsx b/apps/admin/src/features/commissions/PayoutPanel.tsx
-index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..4dccb90f5196b27b424b605864c507aef58269a0 100644
+index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..f82b1fdebcf81f76f4773cee378323d71c557f4f 100644
 --- a/apps/admin/src/features/commissions/PayoutPanel.tsx
 +++ b/apps/admin/src/features/commissions/PayoutPanel.tsx
-@@ -1,5 +1,5 @@
+@@ -1,5 +1,6 @@
 -import React, { FormEvent, useEffect, useState } from "react";
 -import type { M12Api } from "./api";
++import { BatchBrowser } from "./BatchBrowser";
 +import React, { FormEvent, useEffect, useRef, useState } from "react";
 +import { M12ApiError, type M12Api, type Versioned } from "./api";
  import { failedState, isAllowed, newIdempotencyKey } from "./viewState";
  import type { PayoutBatch, ViewState } from "./types";
 
-@@ -9,22 +9,90 @@ interface CreateForm {
+@@ -9,22 +10,90 @@ interface CreateForm {
    payrollMappingVersion: string;
  }
 
@@ -14280,7 +14364,7 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..4dccb90f5196b27b424b605864c507ae
      setBatchState({ kind: "loading" });
      try {
        const runIds = form.approvedRunIds.split(",").map(v => v.trim()).filter(Boolean);
-@@ -32,39 +100,71 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+@@ -32,65 +101,118 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
          { approved_run_ids: runIds, payout_period: form.payoutPeriod, payroll_mapping_version: form.payrollMappingVersion },
          newIdempotencyKey(),
        );
@@ -14364,7 +14448,11 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..4dccb90f5196b27b424b605864c507ae
      }
    }
 
-@@ -75,22 +175,42 @@ export function PayoutPanel({ api, prefillRunId }: { api: M12Api; prefillRunId?:
+   return (
+     <section aria-labelledby="m12-payout-title" className="m12-panel">
+       <h2 id="m12-payout-title">發放批次（薪酬輸出由不同人核准，與原 run 控制總額對比）</h2>
++      <BatchBrowser api={api} path="payout-batches" label="列出發放批次" disabled={creating} onSelect={refresh}/>
+       <form onSubmit={submitCreate} className="m12-form-grid" aria-label="建立發放批次">
          <label>已核准 run_id（逗號分隔）<input required value={form.approvedRunIds} onChange={e => setForm({ ...form, approvedRunIds: e.target.value })} /></label>
          <label>發放期間（YYYY-MM）<input required placeholder="2026-11" value={form.payoutPeriod} onChange={e => setForm({ ...form, payoutPeriod: e.target.value })} /></label>
          <label>薪酬對映版本<input required value={form.payrollMappingVersion} onChange={e => setForm({ ...form, payrollMappingVersion: e.target.value })} /></label>
@@ -14416,7 +14504,15 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..4dccb90f5196b27b424b605864c507ae
          </form>
        )}
      </section>
-@@ -119,11 +239,16 @@ function PayoutResult({ state, onRefresh, canApprove, onStartDecision }: {
+@@ -106,6 +228,7 @@ function PayoutResult({ state, onRefresh, canApprove, onStartDecision }: {
+   if (state.kind === "loading") return <p role="status">載入中…</p>;
+   if (state.kind === "empty") return <p>{state.message}</p>;
+   if (state.kind === "denied") return <p role="alert">沒有權限。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
++  if (state.kind === "error" && state.problem.code === "refund_residual_pending") return <p role="alert">累計全額退款後仍有未付餘額。請交財務核對，勿付款或重扣。</p>;
+   if (state.kind === "error") return <p role="alert">失敗：{state.problem.code}（{state.problem.correlation_id}）</p>;
+   const batch = state.kind === "ready" || state.kind === "conflict" || state.kind === "stale"
+     ? state.value
+@@ -119,11 +242,16 @@ function PayoutResult({ state, onRefresh, canApprove, onStartDecision }: {
      {state.kind === "conflict" && <p role="alert">版本衝突（目前版本 {state.currentVersion}），請重新讀取。</p>}
      <dl className="m12-dl">
        <div><dt>id</dt><dd>{batch.id}</dd></div>
@@ -14434,10 +14530,11 @@ index bd0bb4863de6f1a6240a39498dc01556cb5eaafc..4dccb90f5196b27b424b605864c507ae
      {canApprove && <button onClick={onStartDecision}>開始核定</button>}
    </div>;
 diff --git a/apps/admin/src/features/commissions/PolicyPanel.tsx b/apps/admin/src/features/commissions/PolicyPanel.tsx
-index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..d85dfa63b8f22f79f3ff6b76725fc2e6cc2d1926 100644
+index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..f5baa104ec125fa900ee51122802e7dd79d9a1ae 100644
 --- a/apps/admin/src/features/commissions/PolicyPanel.tsx
 +++ b/apps/admin/src/features/commissions/PolicyPanel.tsx
-@@ -1,7 +1,7 @@
+@@ -1,7 +1,8 @@
++import { BatchBrowser } from "./BatchBrowser";
  import React, { FormEvent, useState } from "react";
  import type { M12Api } from "./api";
  import { failedState, isAllowed, newIdempotencyKey } from "./viewState";
@@ -14446,7 +14543,7 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..d85dfa63b8f22f79f3ff6b76725fc2e6
 
  const ALLOCATION_OPTIONS = ["unresolved", "marketing_decay_only", "whole_pool_decay"] as const;
  const AGE_ANCHOR_OPTIONS = ["unresolved", "first_paid_effective_start"] as const;
-@@ -39,29 +39,83 @@ const emptyDraft: DraftForm = {
+@@ -39,29 +40,83 @@ const emptyDraft: DraftForm = {
    notes: "",
  };
 
@@ -14470,19 +14567,20 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..d85dfa63b8f22f79f3ff6b76725fc2e6
 +  const busy = policyState.kind === "loading";
 +  const canApprove = currentPolicy?.state === "proposed" && !currentPolicy.unresolved_parameters.length &&
 +    impact?.policy_id === currentPolicy.id && (!impact.retroactive || impact.retroactive_rule_confirmed);
-+
+
+-  const currentPolicy = policyState.kind === "ready" || policyState.kind === "conflict" || policyState.kind === "stale" ? policyState.value : null;
 +  function begin() {
 +    setImpact(undefined);
 +    setApproval(false);
 +    setPolicyState({kind:"loading"});
 +  }
 +
-+  async function read(event: FormEvent) {
-+    event.preventDefault();
++  async function read(input: string) {
 +    if (busy) return;
 +    begin();
 +    try {
-+      const id = query.trim().toLowerCase();
++      const id = input.trim().toLowerCase();
++      setQuery(id);
 +      const {value, etag} = await api.policy(id);
 +      if (value.id !== id || etag !== '"' + value.version + '"') throw new Error("Policy mismatch");
 +      if (!value.unresolved_parameters.length && ["draft","proposed"].includes(value.state)) {
@@ -14493,8 +14591,7 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..d85dfa63b8f22f79f3ff6b76725fc2e6
 +      setPolicyState({kind:"ready",value});
 +    } catch (error) { setPolicyState(failedState(error)); }
 +  }
-
--  const currentPolicy = policyState.kind === "ready" || policyState.kind === "conflict" || policyState.kind === "stale" ? policyState.value : null;
++
 +  async function decide(event: FormEvent<HTMLFormElement>, submit: boolean) {
 +    event.preventDefault();
 +    if (!currentPolicy || busy) return;
@@ -14543,7 +14640,7 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..d85dfa63b8f22f79f3ff6b76725fc2e6
            effective_from: draft.effectiveFrom ? new Date(draft.effectiveFrom).toISOString() : "",
            base_pool_rate: draft.basePoolRate || null,
            marketing_year_1: "1.0",
-@@ -81,37 +135,13 @@ export function PolicyPanel({ api }: { api: M12Api }) {
+@@ -81,37 +136,13 @@ export function PolicyPanel({ api }: { api: M12Api }) {
          },
          newIdempotencyKey(),
        );
@@ -14582,7 +14679,7 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..d85dfa63b8f22f79f3ff6b76725fc2e6
    return (
      <section aria-labelledby="m12-policy-title" className="m12-panel">
        <h2 id="m12-policy-title">政策版本</h2>
-@@ -129,22 +159,43 @@ export function PolicyPanel({ api }: { api: M12Api }) {
+@@ -129,22 +160,44 @@ export function PolicyPanel({ api }: { api: M12Api }) {
          <label>rounding_mode<select value={draft.roundingMode} onChange={e => setDraft({ ...draft, roundingMode: e.target.value })}>{ROUNDING_OPTIONS.map(o => <option key={o} value={o}>{o}</option>)}</select></label>
          <label>rounding_scale<input required type="number" min={0} max={6} value={draft.roundingScale} onChange={e => setDraft({ ...draft, roundingScale: e.target.value })} /></label>
          <label>備註<input value={draft.notes} onChange={e => setDraft({ ...draft, notes: e.target.value })} /></label>
@@ -14594,7 +14691,8 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..d85dfa63b8f22f79f3ff6b76725fc2e6
 +        <label>失效起始<input type="datetime-local" name="until"/></label>
 +        <button disabled={busy} type="submit">建立草案</button>
 +      </form>
-+      <form aria-label="查詢政策" onSubmit={read}>
++      <BatchBrowser api={api} path="policies" label="列出政策版本" onSelect={read} disabled={busy}/>
++      <form aria-label="查詢政策" onSubmit={e=>{e.preventDefault(); read(query);}}>
 +        <label>政策 ID<input required disabled={busy} value={query} onChange={e=>{
 +          setQuery(e.target.value); setImpact(undefined); setApproval(false);
 +          setPolicyState({kind:"empty",message:"請重新讀取政策。"});
@@ -14641,17 +14739,19 @@ index 1bf30e0b5a3af1d21cb7225401ec4ffc76d232e1..d85dfa63b8f22f79f3ff6b76725fc2e6
      </section>
    );
  }
-@@ -161,6 +212,8 @@ function PolicyResult({ state, onStartApproval, canApprove }: { state: ViewState
+@@ -161,6 +214,10 @@ function PolicyResult({ state, onStartApproval, canApprove }: { state: ViewState
      {state.kind === "conflict" && <p role="alert">版本衝突（目前版本 {state.currentVersion}），請重新讀取後再核定。</p>}
      <dl className="m12-dl">
        <div><dt>id</dt><dd>{policy.id}</dd></div>
 +      <div><dt>版本與期間</dt><dd>{policy.policy_code} v{policy.policy_version} · {policy.effective_from} 至 {policy.effective_until ?? "未指定"}</dd></div>
++      <div><dt>衰減與品質</dt><dd>{policy.allocation_interpretation} · {policy.quality_hold_rule}</dd></div>
++      <div><dt>適用迄日</dt><dd>{policy.applicable_until ?? "未指定"}</dd></div>
 +      <div><dt>補正事項</dt><dd>{policy.decision_gaps?.join("、")}</dd></div>
        <div><dt>state</dt><dd>{policy.state}</dd></div>
        <div><dt>policy_sha256</dt><dd>{policy.policy_sha256}</dd></div>
        <div><dt>base_pool_rate</dt><dd>{policy.base_pool_rate ?? "未核定"}</dd></div>
 diff --git a/apps/admin/src/features/commissions/PreviewPanel.tsx b/apps/admin/src/features/commissions/PreviewPanel.tsx
-index 14af0926b1e1b0aaf69817efafc26e37cf633b9e..bc53dae970de839649f50ba4ce7c488e2af28d36 100644
+index 14af0926b1e1b0aaf69817efafc26e37cf633b9e..fb229b8e4d90e1fdb4c1648532ca704fe8f4e3af 100644
 --- a/apps/admin/src/features/commissions/PreviewPanel.tsx
 +++ b/apps/admin/src/features/commissions/PreviewPanel.tsx
 @@ -21,8 +21,27 @@ export function PreviewPanel({ api }: { api: M12Api }) {
@@ -14682,7 +14782,15 @@ index 14af0926b1e1b0aaf69817efafc26e37cf633b9e..bc53dae970de839649f50ba4ce7c488e
      setForm({ ...form, ...change });
      setState({ kind: "empty", message: "請依目前條件重新試算。" });
    }
-@@ -71,11 +90,22 @@ export function PreviewPanel({ api }: { api: M12Api }) {
+@@ -30,6 +49,7 @@ export function PreviewPanel({ api }: { api: M12Api }) {
+   async function submit(event: FormEvent) {
+     event.preventDefault();
+     const current = ++generation.current;
++    setWarning("");
+     setState({ kind: "loading" });
+     try {
+       const body = {
+@@ -71,11 +91,22 @@ export function PreviewPanel({ api }: { api: M12Api }) {
          {api.comparePolicies && <button type="submit" value="compare" disabled={!form.compareId.trim() ||
            form.compareId.trim().toLowerCase() === form.policyId.trim().toLowerCase()}>執行 A/B 並排試算</button>}
        </form>
@@ -14705,7 +14813,7 @@ index 14af0926b1e1b0aaf69817efafc26e37cf633b9e..bc53dae970de839649f50ba4ce7c488e
  function PreviewResult({ state }: { state: ViewState<Result> }) {
    if (state.kind === "loading") return <p role="status">試算中…</p>;
    if (state.kind === "empty") return <p>{state.message}</p>;
-@@ -90,6 +120,7 @@ function PreviewResult({ state }: { state: ViewState<Result> }) {
+@@ -90,6 +121,7 @@ function PreviewResult({ state }: { state: ViewState<Result> }) {
        live_payable：{preview.live_payable ? "是" : "否（試算不可付款）"}
        {preview.unapproved_assumptions.length > 0 && ` ・ 含未核定假設：${preview.unapproved_assumptions.join(", ")}`}
      </p>
@@ -14713,7 +14821,21 @@ index 14af0926b1e1b0aaf69817efafc26e37cf633b9e..bc53dae970de839649f50ba4ce7c488e
      <p>control_total：{preview.control_total.amount} {preview.control_total.currency}</p>
      <div className="m12-table-scroll">
        <table>
-@@ -119,6 +150,7 @@ function PolicyHeading({ side, label }: { side: ComparisonSide; label: string })
+@@ -105,7 +137,7 @@ function PreviewResult({ state }: { state: ViewState<Result> }) {
+           <td>{line.marketing_award.amount}（係數 {line.marketing_age_coefficient}）</td>
+           <td>{line.sales_award.amount}</td>
+           <td>{line.company_retained.amount}</td>
+-          <td>{line.rule_trace_codes.join(", ")}</td>
++          <td>品質 {line.quality_status} · {line.hold_reasons?.join("、")} · {line.rule_trace_codes.join(", ")}</td>
+         </tr>)}</tbody>
+       </table>
+     </div>
+@@ -115,10 +147,11 @@ function PreviewResult({ state }: { state: ViewState<Result> }) {
+ function PolicyHeading({ side, label }: { side: ComparisonSide; label: string }) {
+   return <th scope="col">
+     {label} · {side.policy_id} · 政策第 {side.policy_version} 版（資料版 {side.resource_version}）
+-    <div>{side.state === "draft" ? "草案，尚未核定" : side.state === "approved" ? "已核定" : "已停用"}</div>
++    <div>{({draft:"草案，尚未核定",proposed:"待核定",returned:"退回補正",approved:"已核定",retired:"已停用"})[side.state]}</div>
      <div>生效範圍 {side.effective_from} 至 {side.effective_until ?? "未設截止"}</div>
      {side.unapproved_assumptions.length > 0 &&
        <div role="alert">未核定假設：{side.unapproved_assumptions.join("、")}</div>}
@@ -14721,13 +14843,22 @@ index 14af0926b1e1b0aaf69817efafc26e37cf633b9e..bc53dae970de839649f50ba4ce7c488e
      <details><summary>政策摘要值</summary>{side.policy_sha256}</details>
    </th>;
  }
+@@ -128,6 +161,7 @@ function Awards({ line }: { line: CommissionLineSnapshot }) {
+     <div>獎金池 {line.base_pool.amount}（率 {line.base_pool_rate}）</div>
+     <div>行銷 {line.marketing_award.amount}（年期係數 {line.marketing_age_coefficient}）</div>
+     <div>業務 {line.sales_award.amount} · 池內公司留存 {line.company_retained.amount}</div>
++    <div>品質 {line.quality_status} · {line.hold_reasons?.join("、")}</div>
+     <details><summary>計算規則</summary>{line.rule_trace_codes.join("、")}</details>
+   </td>;
+ }
 diff --git a/apps/admin/src/features/commissions/RunPanel.tsx b/apps/admin/src/features/commissions/RunPanel.tsx
-index b5de33cc6df5b2ae58e05be78d69778cbc42d528..a86175e1ef08026f7ea4c3965f2b0c545a4f4104 100644
+index b5de33cc6df5b2ae58e05be78d69778cbc42d528..9ac95eea1c1ac3f5a0953bb2a3e5460d60643c94 100644
 --- a/apps/admin/src/features/commissions/RunPanel.tsx
 +++ b/apps/admin/src/features/commissions/RunPanel.tsx
-@@ -1,68 +1,125 @@
+@@ -1,68 +1,126 @@
 -import React, { FormEvent, useState } from "react";
 -import type { M12Api } from "./api";
++import { BatchBrowser } from "./BatchBrowser";
 +import React, { FormEvent, useRef, useState } from "react";
 +import { M12ApiError, type M12Api } from "./api";
  import { failedState, isAllowed, newIdempotencyKey } from "./viewState";
@@ -14869,8 +15000,12 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..a86175e1ef08026f7ea4c3965f2b0c54
        setRunState(failedState(error, currentRun));
      }
    }
-@@ -72,21 +129,47 @@ export function RunPanel({ api, onRunApproved }: { api: M12Api; onRunApproved?:
+@@ -70,23 +128,52 @@ export function RunPanel({ api, onRunApproved }: { api: M12Api; onRunApproved?:
+   return (
+     <section aria-labelledby="m12-run-title" className="m12-panel">
        <h2 id="m12-run-title">月結批次（僅核准政策與已結算財務基礎可入正式台帳）</h2>
++      <BatchBrowser api={api} path="runs" label="列出結算批次"
++        onSelect={id=>{setLookup(id); refresh(id);}}/>
        <form onSubmit={submitRun} className="m12-form-grid" aria-label="建立結算批次">
          <label>policy_id（必須已核准）<input required value={form.policyId} onChange={e => setForm({ ...form, policyId: e.target.value })} /></label>
 +        <label>認列編號（裁定後可指定單列）<input value={form.ids} onChange={e=>setForm({...form,ids:e.target.value})}/></label>
@@ -14899,6 +15034,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..a86175e1ef08026f7ea4c3965f2b0c54
 +        <button disabled={returnMessage==="處理中"}>退回歸屬</button>
 +        <output>{returnMessage}</output>
 +      </form>
++      {currentRun?.state === "approved" && <button type="button" onClick={() => onRunApproved?.(currentRun.id)}>帶入已核准批次</button>}
        <RunResult
          state={runState}
          onRefresh={refresh}
@@ -14921,7 +15057,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..a86175e1ef08026f7ea4c3965f2b0c54
            <label>理由代碼<input required value={decisionForm.reasonCode} onChange={e => setDecisionForm({ ...decisionForm, reasonCode: e.target.value })} /></label>
            <button type="submit">送出</button>
            <button type="button" onClick={() => setDecisionForm(null)}>取消</button>
-@@ -97,7 +180,7 @@ export function RunPanel({ api, onRunApproved }: { api: M12Api; onRunApproved?:
+@@ -97,7 +184,7 @@ export function RunPanel({ api, onRunApproved }: { api: M12Api; onRunApproved?:
  }
 
  function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
@@ -14930,7 +15066,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..a86175e1ef08026f7ea4c3965f2b0c54
    onRefresh: (runId: string) => void;
    canApprove: boolean;
    onStartDecision: () => void;
-@@ -106,18 +189,24 @@ function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
+@@ -106,18 +193,25 @@ function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
    if (state.kind === "empty") return <p>{state.message}</p>;
    if (state.kind === "denied") return <p role="alert">沒有權限。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
    if (state.kind === "error") return <p role="alert">失敗：{state.problem.code}（{state.problem.correlation_id}）</p>;
@@ -14952,6 +15088,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..a86175e1ef08026f7ea4c3965f2b0c54
 +    {run.approval_blockers?.length > 0 && <p role="alert">核准限制 {run.approval_blockers.join("、")}</p>}
 +    {run.held_recognition_ids?.length > 0 && <p>保留列 {run.held_recognition_ids.join("、")}，裁定後僅重算該列。</p>}
 +    {run.payable_total && <p>可付 {run.payable_total.amount} {run.payable_total.currency} · 排除已結算 {run.excluded_recognition_ids.join("、")}</p>}
++    {run.state==="approved" && run.payable_total && <p>核准批次 {run.id}，可帶入發放區。</p>}
 +    {run.failure_code && <p role="alert">{run.failure_code}，請核對後重新計算。</p>}
 +    {run.exception_count > 0 && <p role="status">本批有 {run.exception_count} 筆例外，請核對逐筆拆分與適用政策。</p>}
      <dl className="m12-dl">
@@ -14960,7 +15097,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..a86175e1ef08026f7ea4c3965f2b0c54
        <div><dt>state</dt><dd>{run.state}</dd></div>
        <div><dt>basis_total</dt><dd>{run.basis_total.amount} {run.basis_total.currency}</dd></div>
        <div><dt>marketing_total</dt><dd>{run.marketing_total.amount}</dd></div>
-@@ -127,6 +216,6 @@ function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
+@@ -127,6 +221,6 @@ function RunResult({ state, onRefresh, canApprove, onStartDecision }: {
        <div><dt>prepared_by</dt><dd>{run.prepared_by}</dd></div>
      </dl>
      <button onClick={() => onRefresh(run.id)}>重新查詢批次</button>
@@ -14969,7 +15106,7 @@ index b5de33cc6df5b2ae58e05be78d69778cbc42d528..a86175e1ef08026f7ea4c3965f2b0c54
    </div>;
  }
 diff --git a/apps/admin/src/features/commissions/api.ts b/apps/admin/src/features/commissions/api.ts
-index fa7631c2c68d1cb8f33c91588b5d48f665e5526b..faaf77db7d311e3de50d15e7e6d3a1399183b2c8 100644
+index fa7631c2c68d1cb8f33c91588b5d48f665e5526b..b41cce7b6677ff8cda26855866aef8bb8d1c8a84 100644
 --- a/apps/admin/src/features/commissions/api.ts
 +++ b/apps/admin/src/features/commissions/api.ts
 @@ -1,5 +1,5 @@
@@ -14979,10 +15116,11 @@ index fa7631c2c68d1cb8f33c91588b5d48f665e5526b..faaf77db7d311e3de50d15e7e6d3a139
    CommissionAdjustment,
    CommissionPolicy,
    CommissionPreview,
-@@ -24,6 +24,13 @@ export interface Versioned<T> {
+@@ -24,6 +24,14 @@ export interface Versioned<T> {
  }
 
  export interface M12Api {
++  browse(path:"policies"|"runs"|"payout-batches", cursor?:string): Promise<Page<CommissionPolicy|CommissionRun|PayoutBatch>>;
 +  policy(id:string): Promise<Versioned<CommissionPolicy>>;
 +  impact(id:string): Promise<PolicyImpact>;
 +  trial(id:string): Promise<SavedTrial>;
@@ -14993,10 +15131,13 @@ index fa7631c2c68d1cb8f33c91588b5d48f665e5526b..faaf77db7d311e3de50d15e7e6d3a139
    comparePolicies?(body: ComparisonRequest, key: string): Promise<PolicyComparison>;
    createCommissionPolicy(body: Record<string, unknown>, key: string): Promise<Versioned<CommissionPolicy>>;
    approveCommissionPolicy(policyId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<CommissionPolicy>>;
-@@ -42,6 +49,19 @@ export interface M12Api {
+@@ -42,6 +50,22 @@ export interface M12Api {
  export class FetchM12Api implements M12Api {
    constructor(private readonly baseUrl = "/api/v1", private readonly fetcher: typeof fetch = fetch) {}
 
++  browse(path:"policies"|"runs"|"payout-batches", cursor?:string) {
++    return this.query<Page<CommissionPolicy|CommissionRun|PayoutBatch>>(`/commissions/${path}`, {cursor});
++  }
 +  policy(id:string) { return this.versioned<CommissionPolicy>(`/commissions/policies/${encodeURIComponent(id)}`); }
 +  impact(id:string) { return this.query<PolicyImpact>(`/commissions/policies/${encodeURIComponent(id)}/impact`, {}); }
 +  trial(id:string) { return this.query<SavedTrial>(`/commissions/previews/${encodeURIComponent(id)}`, {}); }
@@ -15014,7 +15155,7 @@ index fa7631c2c68d1cb8f33c91588b5d48f665e5526b..faaf77db7d311e3de50d15e7e6d3a139
      return this.command<CommissionPolicy>("POST", "/commissions/policies", body, key);
    }
 diff --git a/apps/admin/src/features/commissions/types.ts b/apps/admin/src/features/commissions/types.ts
-index ea67aeab31338f15e160003b5fe403250eaa566a..309cf02b43a09d1152b24191cb0a0bda0fb19c23 100644
+index ea67aeab31338f15e160003b5fe403250eaa566a..9fa09efa54d7d4cf7bd6c28bd9d82062e7f8aff0 100644
 --- a/apps/admin/src/features/commissions/types.ts
 +++ b/apps/admin/src/features/commissions/types.ts
 @@ -1,7 +1,7 @@
@@ -15027,16 +15168,27 @@ index ea67aeab31338f15e160003b5fe403250eaa566a..309cf02b43a09d1152b24191cb0a0bda
  export type RecipientType = "marketing" | "sales" | "company_retained";
 
  export interface Money { amount: string; currency: string; }
-@@ -13,6 +13,8 @@ export interface CommissionPolicy {
+@@ -13,6 +13,10 @@ export interface CommissionPolicy {
    created_at: string;
    updated_at: string;
    allowed_actions: string[];
++  applicable_until: string | null;
++  quality_hold_rule: string;
 +  decision_gaps: string[];
 +  policy_version: number;
    policy_code: string;
    state: PolicyState;
    effective_from: string;
-@@ -77,6 +79,11 @@ export interface CommissionRun {
+@@ -46,6 +50,8 @@ export interface CommissionLineSnapshot {
+   marketing_attribution_id: string | null;
+   salesperson_id: string | null;
+   policy_id: string;
++  quality_status: string;
++  hold_reasons: string[];
+   rule_trace_codes: string[];
+ }
+
+@@ -77,6 +83,11 @@ export interface CommissionRun {
    company_retained_total: Money;
    prepared_by: string;
    approved_by: string | null;
@@ -15048,7 +15200,7 @@ index ea67aeab31338f15e160003b5fe403250eaa566a..309cf02b43a09d1152b24191cb0a0bda
    entry_count: number;
    exception_count: number;
  }
-@@ -89,6 +96,10 @@ export interface CommissionEntry {
+@@ -89,6 +100,10 @@ export interface CommissionEntry {
    updated_at: string;
    allowed_actions: string[];
    run_id: string;
@@ -15059,7 +15211,7 @@ index ea67aeab31338f15e160003b5fe403250eaa566a..309cf02b43a09d1152b24191cb0a0bda
    calculation: CommissionLineSnapshot;
    recipient_type: RecipientType;
    recipient_id: string | null;
-@@ -120,6 +131,9 @@ export interface PayoutBatch {
+@@ -120,6 +135,9 @@ export interface PayoutBatch {
    created_at: string;
    updated_at: string;
    allowed_actions: string[];
@@ -15069,7 +15221,7 @@ index ea67aeab31338f15e160003b5fe403250eaa566a..309cf02b43a09d1152b24191cb0a0bda
    run_ids: string[];
    state: PayoutBatchState;
    total: Money;
-@@ -195,3 +209,28 @@ export interface PolicyComparison {
+@@ -195,3 +213,28 @@ export interface PolicyComparison {
    delta: Money;
    split_delta: Pick<CommissionLineSnapshot, "marketing_award" | "sales_award" | "company_retained">;
  }
@@ -15098,6 +15250,19 @@ index ea67aeab31338f15e160003b5fe403250eaa566a..309cf02b43a09d1152b24191cb0a0bda
 +  changed_policy_ids:string[];
 +  result:CommissionPreview | PolicyComparison;
 +}
+diff --git a/apps/admin/src/features/commissions/viewState.ts b/apps/admin/src/features/commissions/viewState.ts
+index 95f267eb19bea16bc8fba9f7a775e6fdc78c2dc5..3c1e515a8927a2899275da50a57bb06444f3b705 100644
+--- a/apps/admin/src/features/commissions/viewState.ts
++++ b/apps/admin/src/features/commissions/viewState.ts
+@@ -50,7 +50,7 @@ export function matchesComparison(request: ComparisonRequest, result: PolicyComp
+   function validSide(side: ComparisonSide, id: string) {
+     return side.policy_id === id && positive(side.policy_version) && positive(side.resource_version) &&
+       digest(side.policy_sha256) && side.basis_sha256 === basis_sha256 && side.live_payable === false &&
+-      ["draft", "approved", "retired"].includes(side.state) && Number.isFinite(Date.parse(side.effective_from)) &&
++      ["draft", "proposed", "returned", "approved", "retired"].includes(side.state) && Number.isFinite(Date.parse(side.effective_from)) &&
+       (side.effective_until === null || Number.isFinite(Date.parse(side.effective_until))) &&
+       Array.isArray(side.unapproved_assumptions) && side.unapproved_assumptions.every(v => typeof v === "string") &&
+       validMoney(side.control_total) && side.lines.length === snapshot.rows.length &&
 diff --git a/apps/api/src/longhao_platform/synthetic_projections.py b/apps/api/src/longhao_platform/synthetic_projections.py
 index f22359935eb6b4f67232053633948aea6a72b676..e1bc3b4720b2074928d6be649283da66e687297d 100644
 --- a/apps/api/src/longhao_platform/synthetic_projections.py
@@ -15569,7 +15734,7 @@ index 3b283667593cb6cb623715c816b83ecba0cebc42..bcc8539f2ae1e1c5844560100948e0de
          "rule_trace_codes": list(split.trace_codes),
      }
 diff --git a/apps/api/src/modules/commissions/domain.py b/apps/api/src/modules/commissions/domain.py
-index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..66866161919f3ce9030af75fd9b20d5fe176e5a3 100644
+index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..07e3ae4eb34d20c590419437556feb37ac8af625 100644
 --- a/apps/api/src/modules/commissions/domain.py
 +++ b/apps/api/src/modules/commissions/domain.py
 @@ -175,6 +175,9 @@ UNRESOLVED_POLICY_FIELDS = (
@@ -15733,7 +15898,7 @@ index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..66866161919f3ce9030af75fd9b20d5f
          }
 
 
-@@ -379,17 +425,18 @@ class CommissionAdjustment:
+@@ -379,17 +425,19 @@ class CommissionAdjustment:
      currency: str
      reason_code: str
      dedupe_key: str
@@ -15743,6 +15908,7 @@ index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..66866161919f3ce9030af75fd9b20d5f
      approved_by: str
      original_recipient_id: str | None = None
 +    original_payout_batch_id: str | None = None
++    confirmed_earned_reversal: Decimal | None = None
      exceeds_original_award: bool = False
      version: int = 1
      state: str = "approved"
@@ -15754,7 +15920,7 @@ index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..66866161919f3ce9030af75fd9b20d5f
          return {
              "id": self.id,
              "tenant_id": self.tenant_id,
-@@ -398,12 +445,14 @@ class CommissionAdjustment:
+@@ -398,12 +446,14 @@ class CommissionAdjustment:
              "updated_at": wire_time(self.updated_at),
              "allowed_actions": allowed_actions,
              "original_entry_id": self.original_entry_id,
@@ -15770,7 +15936,7 @@ index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..66866161919f3ce9030af75fd9b20d5f
          }
 
 
-@@ -412,11 +461,25 @@ PAYOUT_BATCH_DB_TO_WIRE = {
+@@ -412,11 +462,25 @@ PAYOUT_BATCH_DB_TO_WIRE = {
      "approval_pending": "approval_pending",
      "approved": "approved",
      "exported": "exported",
@@ -15796,7 +15962,7 @@ index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..66866161919f3ce9030af75fd9b20d5f
  @dataclass
  class PayoutBatch:
      id: str
-@@ -435,11 +498,18 @@ class PayoutBatch:
+@@ -435,11 +499,18 @@ class PayoutBatch:
      export_asset_id: str | None = None
      payroll_export_ref: str | None = None
      paid_at: datetime | None = None
@@ -15817,7 +15983,7 @@ index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..66866161919f3ce9030af75fd9b20d5f
          return {
              "id": self.id,
              "tenant_id": self.tenant_id,
-@@ -453,6 +523,25 @@ class PayoutBatch:
+@@ -453,6 +524,25 @@ class PayoutBatch:
              "line_count": self.line_count,
              "export_asset_id": self.export_asset_id,
              "control_sha256": self.control_sha256,
@@ -15843,7 +16009,7 @@ index e12ae24d5a3efb71747843cc1b8dd92c7a4716ff..66866161919f3ce9030af75fd9b20d5f
          }
 
 
-@@ -465,10 +554,75 @@ class PayoutLine:
+@@ -465,10 +555,75 @@ class PayoutLine:
      amount: Decimal
      adjustment_ids: tuple[str, ...] = ()
      accepted: bool | None = None
@@ -16266,7 +16432,7 @@ index b8c78424b7df0004d367ab51d6c6034976d7f677..54f595d0e5acb3112f133566ad5aae22
      run_keys: dict[tuple[str, str], str] = field(default_factory=dict)
      entries: dict[tuple[str, str], CommissionEntry] = field(default_factory=dict)
 diff --git a/apps/api/src/modules/commissions/service.py b/apps/api/src/modules/commissions/service.py
-index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c75e038e4 100644
+index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..4852df9a818b71ad4cf9ece2d92f5100a8a97d67 100644
 --- a/apps/api/src/modules/commissions/service.py
 +++ b/apps/api/src/modules/commissions/service.py
 @@ -10,7 +10,7 @@ matching the OpenAPI contract's "202 means persisted receipt only" rule.
@@ -17062,7 +17228,15 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
              original = self._stored_entry(state, context.tenant_id, original_entry_id)
              if original.recognition_id != recognition_id:
                  raise ValidationError(
-@@ -544,8 +940,7 @@ class CommissionService:
+@@ -530,6 +926,7 @@ class CommissionService:
+                 )
+             draft = state.pending_adjustment_drafts.get((context.tenant_id, dedupe_key))
+             basis = self._confirmed_refund_basis(context.tenant_id, refund_id)
++            reversal = None
+             if self.require_confirmed_refund or basis is not None:
+                 if basis is None or draft is None or draft.prepared_by == context.actor_id:
+                     raise ConflictError("the confirmed finance allocation and its maker draft are required",
+@@ -544,8 +941,7 @@ class CommissionService:
              else:
                  prepared_by, approved_by = context.actor_id, context.actor_id
              exceeds = abs(amount) > original.award_amount
@@ -17072,7 +17246,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
              adjustment = CommissionAdjustment(
                  id=new_id(),
                  tenant_id=context.tenant_id,
-@@ -555,14 +950,17 @@ class CommissionService:
+@@ -555,14 +951,18 @@ class CommissionService:
                  currency=currency,
                  reason_code=reason_code,
                  dedupe_key=dedupe_key,
@@ -17082,6 +17256,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
                  approved_by=approved_by,
                  original_recipient_id=original.beneficiary_actor_id,
 +                original_payout_batch_id=line.batch_id if line else None,
++                confirmed_earned_reversal=reversal,
                  exceeds_original_award=exceeds,
                  created_at=now,
                  updated_at=now,
@@ -17091,7 +17266,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
              state.adjustments[(context.tenant_id, adjustment.id)] = adjustment
              state.adjustment_dedupe[(context.tenant_id, dedupe_key)] = adjustment.id
              self._emit(
-@@ -582,7 +980,7 @@ class CommissionService:
+@@ -582,7 +982,7 @@ class CommissionService:
                  },
                  now=now,
              )
@@ -17100,7 +17275,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
 
          return self._run_command(context, "create_commission_adjustment", idempotency_key, body, correlation_id, mutate)
 
-@@ -605,35 +1003,57 @@ class CommissionService:
+@@ -605,35 +1005,57 @@ class CommissionService:
          correlation_id = self._correlation(correlation_id)
 
          def mutate(state: StoreState) -> _Outcome:
@@ -17172,7 +17347,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
 
          return self._run_command(context, "create_commission_payout_batch", idempotency_key, body, correlation_id, mutate)
 
-@@ -645,10 +1065,23 @@ class CommissionService:
+@@ -645,10 +1067,23 @@ class CommissionService:
          def query(state: StoreState) -> ServiceResponse:
              batch = self._stored_batch(state, context.tenant_id, batch_id)
              self._audit(state, context, "get_commission_payout_batch", "payout_batch", batch.id, batch.version, correlation_id, "succeeded")
@@ -17197,7 +17372,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
      def approve_commission_payout_batch(
          self,
          context: ActorContext,
-@@ -675,14 +1108,18 @@ class CommissionService:
+@@ -675,14 +1110,18 @@ class CommissionService:
              batch.version += 1
              batch.updated_at = now
              if body["decision"] == "approve":
@@ -17219,7 +17394,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
 
          request = {"batch_id": batch_id, **body}
          return self._run_command(context, "approve_commission_payout_batch", idempotency_key, request, correlation_id, mutate)
-@@ -692,79 +1129,133 @@ class CommissionService:
+@@ -692,79 +1131,133 @@ class CommissionService:
      ) -> ServiceResponse:
          self._authorize(context, {"payroll_adapter"})
          batch_id = require_uuid(batch_id, "batch_id")
@@ -17417,7 +17592,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
      # ---- job entry points used by workers/tasks/commissions -----------------
 
      def run_calculation_job(self, tenant_id: str, run_id: str) -> str:
-@@ -774,16 +1265,20 @@ class CommissionService:
+@@ -774,16 +1267,20 @@ class CommissionService:
              run = state.runs.get((tenant_id, run_id))
              if run is None:
                  raise NotFoundError("commission run was not found")
@@ -17445,7 +17620,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
                  for beneficiary_type, amount_key, actor_key in (
                      ("marketing", "marketing_award", "marketing_attribution_id"),
                      ("sales", "sales_award", "salesperson_id"),
-@@ -799,8 +1294,8 @@ class CommissionService:
+@@ -799,8 +1296,8 @@ class CommissionService:
                          award_amount=Decimal(line[amount_key]["amount"]),
                          base_pool_amount=Decimal(line["base_pool"]["amount"]),
                          eligible_untaxed_amount=Decimal(line["basis"]["amount"]),
@@ -17456,7 +17631,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
                          age_coefficient=Decimal(line["marketing_age_coefficient"]),
                          calculation_snapshot=line,
                          conversion_id=line["conversion_id"],
-@@ -812,7 +1307,8 @@ class CommissionService:
+@@ -812,7 +1309,8 @@ class CommissionService:
              run.state = "calculated"
              run.completed_at = now
              run.updated_at = now
@@ -17466,7 +17641,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
              self._emit(
                  state,
                  event_type="commission.run_calculated",
-@@ -843,18 +1339,18 @@ class CommissionService:
+@@ -843,18 +1341,18 @@ class CommissionService:
                  return "already_assembled"
              lines: list[tuple[str, Decimal]] = []
              now = self._clock()
@@ -17493,7 +17668,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
                  state.payout_lines[(tenant_id, line.id)] = line
                  state.payout_line_by_entry[(tenant_id, entry.id)] = line.id
                  lines.append((entry.id, net_amount))
-@@ -863,80 +1359,117 @@ class CommissionService:
+@@ -863,80 +1361,117 @@ class CommissionService:
              batch.total_amount = total
              batch.line_count = len(lines)
              batch.control_sha256 = canonical_hash({"lines": [(eid, decimal_str(amount)) for eid, amount in lines], "total": decimal_str(total)})
@@ -17674,7 +17849,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
          def difference(field: str) -> dict[str, Any]:
              return money(sum(
                  Decimal(y[field]["amount"]) - Decimal(x[field]["amount"])
-@@ -944,42 +1477,65 @@ class CommissionService:
+@@ -944,42 +1479,65 @@ class CommissionService:
              ), currency)
 
          return {
@@ -17772,7 +17947,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
          policy_id = require_uuid(body["policy_id"], "policy_id")
          period_start = require_date(body["period_start"], "period_start")
          period_end = require_date(body["period_end"], "period_end")
-@@ -990,7 +1546,10 @@ class CommissionService:
+@@ -990,7 +1548,10 @@ class CommissionService:
          if not isinstance(recognition_ids, list) or len(recognition_ids) > 10000:
              raise ValidationError("recognition_ids must contain at most 10000 items", field_name="recognition_ids")
          recognition_ids = {require_uuid(value, "recognition_ids") for value in recognition_ids}
@@ -17784,7 +17959,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
 
      # ---- command transaction helpers ----------------------------------------
 
-@@ -1013,7 +1572,8 @@ class CommissionService:
+@@ -1013,7 +1574,8 @@ class CommissionService:
              if receipt:
                  if receipt.request_sha256 != fingerprint:
                      raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
@@ -17794,7 +17969,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
              outcome = mutate(state)
              self._audit(
                  state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
-@@ -1082,7 +1642,7 @@ class CommissionService:
+@@ -1082,7 +1644,7 @@ class CommissionService:
 
      def _validate_decision(self, body: dict[str, Any]) -> list[str]:
          self._body(body, {"decision", "reason_code", "note", "evidence_asset_ids"}, {"decision", "reason_code"})
@@ -17803,7 +17978,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
              raise ValidationError("decision is not supported", field_name="decision")
          reason_code = str(body["reason_code"])
          if not 1 <= len(reason_code) <= 80:
-@@ -1140,12 +1700,12 @@ class CommissionService:
+@@ -1140,12 +1702,12 @@ class CommissionService:
 
          ``basis``/``pool`` are only accumulated once per recognition line (via
          the marketing row) since all three beneficiary rows for a line carry
@@ -17819,7 +17994,7 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
          for (tenant, _), entry in state.entries.items():
              if tenant != run.tenant_id or entry.run_id != run.id:
                  continue
-@@ -1154,97 +1714,159 @@ class CommissionService:
+@@ -1154,97 +1716,167 @@ class CommissionService:
                  totals["basis"] += entry.eligible_untaxed_amount
                  totals["pool"] += entry.base_pool_amount
              totals[entry.beneficiary_type] += entry.award_amount
@@ -17885,7 +18060,15 @@ index 6e979b8b33ec70b29451c533ec8fe8c7271d2b31..04d778a5c3f4f05c32e66315e562b93c
 +        line = self._current_line(state, entry)
 +        if line is not None and line.accepted:
 +            return line.amount
-+        return entry.award_amount + sum((row.amount for row in self._offsets(state, entry)), Decimal("0"))
++        offsets = self._offsets(state, entry)
++        remaining = entry.award_amount + sum((row.amount for row in offsets), Decimal("0"))
++        # USER-11 covers pool splitting only. Do not turn a rounding residual on a
++        # fully refunded award into a payment or an invented additional recovery.
++        reversed_basis = sum((row.confirmed_earned_reversal or Decimal("0") for row in offsets), Decimal("0"))
++        if remaining > 0 and reversed_basis >= entry.eligible_untaxed_amount > 0:
++            raise ConflictError("finance must reconcile the residual on a fully refunded award",
++                                code="refund_residual_pending")
++        return remaining
 +
 +    def _recovery_state(self, state: StoreState, adjustment: CommissionAdjustment) -> str:
 +        """How this adjustment can be recovered today, given what really happened to the original award."""
@@ -18119,10 +18302,10 @@ index d8f5acb9d85ba56370821821f31014bbd2ac73fe..83e9a8d425d30ec02727315639fa57d7
  M14,approve_revenue_run,POST,/finance/revenue-runs/{run_id}/approval,finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 diff --git a/database/proposals/ux-v5/bonus/complete-flow.sql b/database/proposals/ux-v5/bonus/complete-flow.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a4df693891d0dffbfd7919bafc6291573ca7eae
+index 0000000000000000000000000000000000000000..97c8f36e3862795eb81589692aaaa4970ff94d57
 --- /dev/null
 +++ b/database/proposals/ux-v5/bonus/complete-flow.sql
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,100 @@
 +-- Proposal only. Apply after 001_commissions.sql and commission-persistence.sql.
 +-- Reconcile historical claims before enabling writes. Never infer release from missing receipts.
 +BEGIN;
@@ -18182,6 +18365,7 @@ index 0000000000000000000000000000000000000000..5a4df693891d0dffbfd7919bafc62915
 +GRANT SELECT,INSERT,DELETE ON commission.recognition_claim TO longhao_m12;
 +
 +ALTER TABLE commission.adjustment ADD COLUMN original_payout_batch_id uuid,
++  ADD COLUMN confirmed_earned_reversal numeric(20,6) CHECK (confirmed_earned_reversal >= 0),
 +  ADD FOREIGN KEY (tenant_id,original_payout_batch_id) REFERENCES commission.payout_batch(tenant_id,id);
 +ALTER TABLE commission.payout_batch
 +  DROP CONSTRAINT payout_batch_status_check,
@@ -18223,7 +18407,7 @@ index 0000000000000000000000000000000000000000..5a4df693891d0dffbfd7919bafc62915
 +END $$;
 +COMMIT;
 diff --git a/docs/18-decision-register.md b/docs/18-decision-register.md
-index dcec83b8dafb3146bb37fc6944a79a5e027da010..0ace03f0002670090e6f1b75420f76ee516168c2 100644
+index dcec83b8dafb3146bb37fc6944a79a5e027da010..bd6129dcf6959f8e67bdab0b5ff227283ac8a9aa 100644
 --- a/docs/18-decision-register.md
 +++ b/docs/18-decision-register.md
 @@ -14,6 +14,7 @@
@@ -18234,11 +18418,12 @@ index dcec83b8dafb3146bb37fc6944a79a5e027da010..0ace03f0002670090e6f1b75420f76ee
 
  ## 2. 可繼續實作、正式啟用前需定案
 
-@@ -25,6 +26,7 @@
+@@ -25,6 +26,8 @@
  | BIZ-COM-02 | 先30/70後只衰減行銷或整池衰減 | 經營/財會/業務 | 同時支援兩strategy、成本比較 | mode明確選定 |
  | BIZ-COM-03 | 業務介入後的未來auto尾隨資格、重啟是否終止 | 經營/行銷/業務 | service lineage＋兩種scenario | 有版本的eligibility規則 |
  | BIZ-COM-04 | cohort週年、歸因期限、多人轉換爭議、品質保留/扣回 | 經營/人事/法遵 | 策略參數＋可解釋case review | 制度附件核定 |
 +| BIZ-COM-05 | UX5-BONUS 尾差歸屬依 USER-11，財務待確認。原本 84.45 拆為 25.34 與 59.12，超出池額使試算失敗。新試算分別為行銷 25.34、業務 59.11、公司 0。 | 財會 | M12 預覽、分錄及 UAT 保留例外，禁止核准及付款。API 與資料結構不變。未涵蓋 BIZ-COM-01 費率或其他未定參數。 | 財務確認、核定政策版本與生效日後再啟用。生效日待定，已關帳歷史依原版本保存，不據此登錄驗收。 |
++| BIZ-COM-06 | 多次部分退款累計全退的追調餘額，例 100 全退後原獎金 10 尚餘 0.01。USER-11 僅處理正向拆分超額。 | 財會 | 保留原分錄及每次沖回，未付餘額阻擋組批與核付，已付列人工追收。禁止自行重分或自動扣薪。 | 待具名核定餘額處理、適用期間及追溯規則。 |
  | BIZ-FIN-01 | 含稅/未稅定義、憑證、收入期間、科目與四捨五入 | 財會 | 多稅型/服務期fixtures；不得硬除1.05或1.02 | GL/tax/recognition policy approved |
  | BIZ-KYC-01 | 問卷版本、服務適合度、refresh及法人受理範圍 | 法遵/審查主管 | versioned問卷與criteria interface | 正式問卷/審查策略核定 |
  | BIZ-AML-01 | 名單provider、風險門檻、EDD、監測/申報流程 | AML主管 | restricted adapter fake與例外流程 | provider＋policy＋職責核定 |
@@ -19361,10 +19546,10 @@ index 05eea049223e41b1bee571beb0e505ef3fc7f8ac..c3a3821c5fbd07d7a37fad110a33606d
  def test_controller_returns_etag_idempotency_replay_and_412_428_problems(m12, operator, approver):
 diff --git a/tests/modules/commissions/test_ledger_split_controls.py b/tests/modules/commissions/test_ledger_split_controls.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae7f5b64019fe0ffdb557cbc4d3968fd38473b61
+index 0000000000000000000000000000000000000000..3276eb063566e6f9153a083f6d419fb4ddbb8b18
 --- /dev/null
 +++ b/tests/modules/commissions/test_ledger_split_controls.py
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,274 @@
 +"""Synthetic UC-15-D checks for the ledger handoff. Never dispatch payroll."""
 +from dataclasses import replace
 +from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
@@ -19588,7 +19773,7 @@ index 0000000000000000000000000000000000000000..ae7f5b64019fe0ffdb557cbc4d3968fd
 +    assert not state.payout_batches and not state.payout_lines
 +
 +
-+def test_partial_refunds_never_overrecover_or_apply_replays(m12, operator, approver):
++def test_partial_refunds_never_overrecover_or_apply_replays(m12, operator, approver, payroll_operator):
 +    """Report the observed residual without setting a new allocation policy for it."""
 +    service = m12["service"]
 +    policy_id = policy(m12, operator, approver)
@@ -19605,10 +19790,22 @@ index 0000000000000000000000000000000000000000..ae7f5b64019fe0ffdb557cbc4d3968fd
 +                    adjustment_amount=item["proposed_adjustment"], reason_code="partial_refund",
 +                    evidence_asset_id=EVIDENCE_ADJUSTMENT)
 +        adjustment = service.create_commission_adjustment(operator, body, idempotency_key=str(uuid4())).data
++        replay = service.create_commission_adjustment(operator, body, idempotency_key=str(uuid4())).data
++        assert replay["id"] == adjustment["id"]
 +        offsets.append(Decimal(adjustment["amount"]["amount"]))
 +        assert offsets[-1] < 0 and award + sum(offsets) >= 0
 +    assert len(m12["repository"].snapshot().adjustments) == 3
-+    print("Observed offsets", offsets, "residual", award + sum(offsets))
++    from modules.commissions.domain import ConflictError
++
++    assert award + sum(offsets) == Decimal("0.01")
++    before = m12["repository"].snapshot()
++    with pytest.raises(ConflictError) as denied:
++        payout(service, payroll_operator, [run])
++    assert denied.value.code == "refund_residual_pending"
++    after = m12["repository"].snapshot()
++    assert not after.payout_batches and not after.payout_lines
++    assert after.jobs == before.jobs and after.outbox == before.outbox
++    assert after.adjustments == before.adjustments
 +
 +
 +def test_finance_clearance_bound_to_exact_policy(m12, operator, approver, payroll_operator):
@@ -19843,10 +20040,10 @@ index 6c55c1ef651461a5f960420070c277c5cb677d38..7e234886a50efb554c553b4ca16a9f1e
    const before = form();
 diff --git a/tests/modules/commissions/ux5-rounding-guard.test.mjs b/tests/modules/commissions/ux5-rounding-guard.test.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..51272dae5005a56350834890d66dfffd8d2a1709
+index 0000000000000000000000000000000000000000..d0542062f8b4083ff7e1176fbfbc3003b0df22c6
 --- /dev/null
 +++ b/tests/modules/commissions/ux5-rounding-guard.test.mjs
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,307 @@
 +import assert from "node:assert/strict";
 +import { createRequire } from "node:module";
 +import { before, test } from "node:test";
@@ -19914,6 +20111,9 @@ index 0000000000000000000000000000000000000000..51272dae5005a56350834890d66dfffd
 +  function request(node, label, path, method = "POST") {
 +    assert.equal(requests.length, 0);
 +    button(node, label).click();
++    return take(path,method);
++  }
++  function take(path,method) {
 +    assert.equal(requests.length, 1);
 +    const { url, init, gate } = requests.shift();
 +    assert.equal(url, "/api/v1/commissions/" + path);
@@ -19944,7 +20144,7 @@ index 0000000000000000000000000000000000000000..51272dae5005a56350834890d66dfffd
 +    assert.deepEqual(JSON.parse(response.init.body), { decision: action, reason_code: "reason-" + action });
 +    return response;
 +  }
-+  return { window, form, run, lookup, payout, decision, button, fill, request, open, send };
++  return { window, form, take, run, lookup, payout, decision, button, fill, request, open, send };
 +}
 +
 +const money = amount => ({ amount, currency: "TWD" });
@@ -20123,6 +20323,33 @@ index 0000000000000000000000000000000000000000..51272dae5005a56350834890d66dfffd
 +    decision:"request_changes",gaps:["費率"]});
 +  await command.respond({...policy,state:"returned",decision_gaps:["費率"],version:3,allowed_actions:[]});
 +  assert.match(query.closest("section").textContent,/returned/);
++});
++
++test("S15.5 checker reads the proposed version and confirms the exact effective date and impact", async t => {
++  const { form, fill, request, button, take } = await mount(t);
++  const query = form("查詢政策");
++  const panel = query.closest("section");
++  const policy = { id:"proposed", tenant_id:"tenant", policy_code:"synthetic", policy_version:3,
++    version:2, state:"proposed", policy_sha256:"c".repeat(64), base_pool_rate:"0.1",
++    effective_from:"2026-12-01T00:00:00Z", unresolved_parameters:[], allowed_actions:["approve_commission_policy"] };
++  fill(query.querySelector("input"),policy.id);
++  await request(query,"查詢政策","policies/proposed","GET").respond(policy);
++  // The impact read follows the versioned GET automatically.
++  const impact = take("policies/proposed/impact","GET");
++  await impact.respond({policy_id:policy.id, impact_sha256:"d".repeat(64), retroactive:false, items:[], differences:[]});
++  await until(()=>button(panel,"開始核定"));
++  button(panel,"開始核定").click();
++  await until(()=>form("核准或拒絕政策"));
++  const approval = form("核准或拒絕政策");
++  fill(approval.elements.namedItem("evidence"),"synthetic-evidence");
++  fill(approval.elements.namedItem("reason"),"checked");
++  const submit = request(approval,"送出核定","policies/proposed/approval");
++  assert.equal(submit.init.headers["If-Match"],'"2"');
++  assert.deepEqual(JSON.parse(submit.init.body),{decision:"approve",policy_sha256:policy.policy_sha256,
++    approved_base_pool_rate:policy.base_pool_rate,effective_from:policy.effective_from,
++    parameter_decision_evidence_asset_id:"synthetic-evidence",acknowledged_impact_sha256:"d".repeat(64),reason_code:"checked"});
++  await submit.respond({...policy,version:3,state:"approved",allowed_actions:[]});
++  await until(()=>panel.textContent.includes("approved"));
 +});
 diff --git a/workers/tasks/commissions/consumer.py b/workers/tasks/commissions/consumer.py
 index 30d44bbabf1334757dcd7ed091613e357ecd640d..8305db28f70b65e7cb2ccec732dc1f1b90b9504c 100644

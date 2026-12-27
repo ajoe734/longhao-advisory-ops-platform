@@ -42,7 +42,7 @@ def verify(*, full: bool) -> None:
                 "freezes_membership or finance_clearance or readback_preserves or all_openapi_operations")
             return
         # Module-local conftests import different helpers under the same name.
-        for suite in ("tests/modules/commissions", "tests/modules/bonus",
+        for suite in ("tests/modules/commissions", "tests/modules/crm", "tests/modules/bonus",
                       "tests/diagnostics/test_ux5_bonus_refund_chain.py", "qa/test_ux_v4_finance.py"):
             run(*pytest, suite)
         run(sys.executable, "scripts/validate_contracts.py")
