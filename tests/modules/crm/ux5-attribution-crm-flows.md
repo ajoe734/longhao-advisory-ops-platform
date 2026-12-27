@@ -78,3 +78,14 @@ python scripts/validate_docs.py
 基準與上方相同。前版 `ae0df11228164b754144c88ac205b0109692a4c5` 只在 _authorize_opportunity_owner 檢查離職。工作包 W05、A-E01 要求離職生效即撤權，且不能接新案。O 新增 test_g03_departure_blocks_lists_and_manual_assignment，使用合成離職時間，經正式服務讀寫。在 O 執行 `run_crm_regression tests/modules/crm/test_ux5_opportunity_flows.py -k g03`，舊服務退出 1，5 例皆未拒絕。改至 `5973e212d1b5c4a5152c518c029269844be1c9d7` 的 service._authorize、_require_available_owner 後退出 0，5 通過、120 未選。離職前能讀，生效後歷史商機清單、待辦清單及手動開案回 403。同事派案、主管派待辦給離職者回 409 owner_departed。主管仍可查，拒絕前後商機、來源指派、派案決定、待辦、規則、outbox 相同。W 的合成交易埠補上在職回應。
 
 在 5973e212 執行 `run_crm_regression tests/modules/analytics/test_ux5_remaining_product_gaps.py -k g6_g9 --tb=line` 退出 1，1 失敗、44 未選，首次回 422 contacted_at。另用 inspect.getsource 取得上方列出的 test_g6_g9 函式，在獨立記憶體副本只補 interested 的 contacted_at=iso(t_int)、channel="phone"、need_summary="合成聯絡需求"，deferred 的 next_step_due_at=iso(t_def+timedelta(days=7))，以 pytest.MonkeyPatch.context() 呼叫原流程。退出 0，13 個斷言全過，包含歷史快照與收據反序。未寫入分析檔，這是輸入驗證，不計入回歸通過數。本版未重跑整套分析。
+
+5973e212 啟動回歸，期間 b4825d50 只更新提案與本文。合跑三套時 qa/conftest.py 遮蔽公司名單 conftest，收集階段 11 錯誤、退出 2。分開使用上文 run_crm_regression 重跑後結果如下，均 0 略過。
+
+| 命令參數 | 退出碼 | 實際結果 |
+| --- | --- | --- |
+| tests/modules/crm | 1 | 214 通過、7 失敗。仍為前列 security_automation 的終態、UAT 002、003、008、009、010 及 ui_contract 的終態，無新增失敗 |
+| tests/modules/ownership_pool | 0 | 274 通過，含 M11 PG 160002 組合測試 |
+| qa/test_ux_v4_crm.py | 0 | 7 通過 |
+| python scripts/validate_docs.py 與 python scripts/validate_contracts.py（各自直接執行） | 各 0 | 文件追蹤 253 案，契約 321 操作、634 schema、76 事件、584 正例、597 反例 |
+
+尚需上列四個測試檔的範圍協調。未交審、未執行同版候選 CI 或正式畫面驗收。
