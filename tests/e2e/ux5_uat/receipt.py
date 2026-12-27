@@ -1117,21 +1117,31 @@ SERVICE_FLOW = (
      ["實際成本1160", "校正工時"], []),
     ("activity", "desk", "service-agent", None, ["已出席・不同意・依現場簽到", "僅保存履約成果，不派銷售案"], ["可受理活動後聯絡"], []),
 )
-# Every write the server received: stage, actor, operation, target, status, replay of the row before it.
+# The whole path of each command. "source" is the stored work entry that a correction replaces.
+SERVICE_PATHS = dict(
+    update_annual_review=SERVICE_BASE + "/{id}/annual-review",
+    save_case_progress=SERVICE_BASE + "/{id}/progress",
+    record_service_fulfillment=SERVICE_BASE + "/{id}/fulfillments",
+    correct_fulfillment_time=SERVICE_BASE + "/{id}/fulfillments/{source}/corrections",
+    resolve_service_case=SERVICE_BASE + "/{id}/resolution",
+    reopen_service_case=SERVICE_BASE + "/{id}/reopen",
+    record_activity_attendance="/api/v1/service-activities/{id}/attendance",
+)
+# Every write the server received: stage, actor, operation, target, version it was based on, status, replay of the row before it.
 SERVICE_WRITES = (
-    ("review-due", "service-agent", "update_annual_review", "review", 200, False),
-    ("review-due", "service-agent", "update_annual_review", "review", 200, True),
-    ("invited", "service-agent", "update_annual_review", "invited", 200, False),
-    ("invited", "service-agent", "update_annual_review", "invited", 200, False),
-    ("desk", "analyst-signer", "save_case_progress", "question", 200, False),
-    ("desk", "service-agent", "save_case_progress", "handed", 200, False),
-    ("desk", "service-agent", "save_case_progress", "handed", 412, False),
-    ("desk", "service-agent", "record_service_fulfillment", "done", 201, False),
-    ("desk", "service-agent", "correct_fulfillment_time", "done", 201, False),
-    ("desk", "service-agent", "resolve_service_case", "done", 200, False),
-    ("desk", "service-agent", "reopen_service_case", "done", 200, False),
-    ("desk", "service-agent", "resolve_service_case", "silent", 200, False),
-    ("desk", "service-agent", "record_activity_attendance", "activity", 200, False),
+    ("review-due", "service-agent", "update_annual_review", "review", 2, 200, False),
+    ("review-due", "service-agent", "update_annual_review", "review", 2, 200, True),
+    ("invited", "service-agent", "update_annual_review", "invited", 4, 200, False),
+    ("invited", "service-agent", "update_annual_review", "invited", 5, 200, False),
+    ("desk", "analyst-signer", "save_case_progress", "question", 2, 200, False),
+    ("desk", "service-agent", "save_case_progress", "handed", 2, 200, False),
+    ("desk", "service-agent", "save_case_progress", "handed", 2, 412, False),
+    ("desk", "service-agent", "record_service_fulfillment", "done", 2, 201, False),
+    ("desk", "service-agent", "correct_fulfillment_time", "done", 3, 201, False),
+    ("desk", "service-agent", "resolve_service_case", "done", 4, 200, False),
+    ("desk", "service-agent", "reopen_service_case", "done", 5, 200, False),
+    ("desk", "service-agent", "resolve_service_case", "silent", 2, 200, False),
+    ("desk", "service-agent", "record_activity_attendance", "activity", 1, 200, False),
 )
 SERVICE_FAULTS = [["lost", "POST", "/annual-review"], ["dropped", "POST", "/progress"],
                   ["dropped", "GET", "/interactions?limit=25"], ["lost", "POST", "/resolution"]]
@@ -1164,7 +1174,7 @@ def service_flow(folder, trace, world, evidence):
     start, end = (datetime.fromisoformat(trace[k]) for k in ("started", "finished"))
     require(set(trace) == {"width", "height", "started", "finished", "shots", "faults", "confirms", "external_requests", "result"}
             and same([trace["width"], trace["height"], trace["external_requests"], trace["result"]], [1440, 900, 0, "PASS"])
-            and start < end, "invalid service flow")
+            and start.utcoffset() is not None and end.utcoffset() is not None and start < end, "invalid service flow")
     # Two confirmations: the first booking and the move. The repeated request must not ask again.
     require(same(trace["faults"], SERVICE_FAULTS) and same(trace["confirms"], 2), "missing service interruption or confirmation")
     ids = world["ids"]
@@ -1183,19 +1193,30 @@ def service_flow(folder, trace, world, evidence):
         evidence[path] = screenshot(folder, path, 1440)
         require(shot["image"] == evidence[path] and evidence[path] not in images, f"wrong {name} screenshot")
         images.add(evidence[path])
+    # The two stored work entries of the corrected case, in order: its own ID and the entry it replaces.
+    records = world.get("time_records")
+    require(isinstance(records, list) and len(records) == 2 and all(isinstance(row, list) and len(row) == 2 for row in records),
+            "wrong service time records")
+    (source, replaces), (entry, corrected) = records
+    require(all(isinstance(key, str) and str(UUID(key)) == key for key in (source, entry))
+            and source != entry and replaces is None and corrected == source, "wrong service time records")
     keys = {}
     require(len(world["http"]) == len(SERVICE_WRITES), "wrong service flow writes")
-    for i, (row, (stage, actor, operation, target, status, replayed)) in enumerate(zip(world["http"], SERVICE_WRITES)):
+    conflicting, refused = world["http"][5:7]
+    require(conflicting["etag"] == refused["etag"], "wrong service flow conflict")
+    earliest = start
+    for i, (row, (stage, actor, operation, target, version, status, replayed)) in enumerate(zip(world["http"], SERVICE_WRITES)):
         case = ids["desk" if stage == "desk" else target]["case" if stage != "desk" else target]
+        at = datetime.fromisoformat(row["at"])
         require([row[k] for k in ("stage", "actor", "method", "operation", "status")] == [stage, actor, "POST", operation, status]
-                and row["replayed"] is replayed and f"/{case}/" in row["path"] and row["key"] and row["etag"]
-                and start <= datetime.fromisoformat(row["at"]) <= end, "wrong service flow write")
+                and row["replayed"] is replayed and row["path"] == SERVICE_PATHS[operation].format(id=case, source=source)
+                and row["key"] and row["etag"] == f'"{version}"'
+                and at.utcoffset() is not None and earliest <= at <= end, "wrong service flow write")
+        earliest = at
         previous = world["http"][i - 1]
         require(row["key"] not in keys if not replayed else keys.get(row["key"]) == i - 1
                 and all(row[k] == previous[k] for k in ("path", "etag", "actor")), "wrong service flow replay")
         keys[row["key"]] = i
-    conflicting, refused = world["http"][5:7]
-    require(conflicting["etag"] == refused["etag"], "wrong service flow conflict")
     require(same({k: world[k] for k in ("reviews", "cases")}, service_outcomes()), "wrong service flow outcome")
     return None
 
