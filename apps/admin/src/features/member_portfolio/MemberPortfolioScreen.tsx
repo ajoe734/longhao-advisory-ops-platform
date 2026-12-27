@@ -824,6 +824,21 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
   return <>
     <p role="status">{stale ? "資料已過時，僅供比對" : STATE[data.status]}・工作區版本 {data.version}</p>
     {data.entitlement_valid_until && <p>親帶權益效期 <time>{data.entitlement_valid_until}</time></p>}
+    {!stale && data.allowed_actions.includes("resolve_member_remaining_review") && data.remaining_reviews?.map(review =>
+      <section className="panel member-workspace" key={review.review_id}>
+        <h3>剩餘服務評估</h3>
+        <p>{review.recorded_at}・{({
+          member_declined_initial_consent: "未同意授權", member_withdrew_consent: "撤回授權",
+          member_partially_withdrew_consent: "撤回部分用途", explicit_deletion_request: "申請刪除資料",
+          service_suspended: "暫停服務", service_terminated: "契約終止",
+        } as Record<string, string>)[review.reason] ?? "需核對服務範圍"}</p>
+        <p>剩餘用途：{review.remaining_scopes.map(scope => ({
+          member_portfolio_analysis: "投組分析", member_execution_reporting: "執行回報",
+          internal_business_analysis: "內部商業分析",
+        })[scope]).join("、") || "無"}</p>
+        <CaseResponse kind="review" disabled={disabled}
+          submit={body => submit("/remaining-review-resolutions", { ...body, review_id: review.review_id })} />
+      </section>)}
     {showEmptyService && <div className="member-banner member-banner-warning" role="status">
       沒有專屬服務：目前僅有既有模型訂閱或未生效，不可建立獨立 Agent。
     </div>}
@@ -982,6 +997,9 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
       <h3>專屬決策與採納回報</h3>
       {stale && <p>請重新讀取以核對目前決策。</p>}
       {!stale && !data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
+      {!stale && data.decision_history?.map(item => <p key={item.decision_id}>
+        歷史決策 {item.decision_id}・原報告版本 {item.report_version_id}・{item.restriction}
+      </p>)}
       {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row}
         api={api} customerId={data.customer_id} contractId={data.contract_id} isMember={isMember}
         evidence={evidence} outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged}
@@ -996,10 +1014,12 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
       {latestDiscrepancies.length > 0 && <details open>
         <summary>資料差異回報紀錄</summary>
         <ul>{[...latestDiscrepancies].reverse().map(item => <li key={item.id}>
-          {item.reported_at}・決策 {item.decision_id}・{item.reason}・{item.status}
+          {item.reported_at}・決策 {item.decision_id}・{item.reason}・{item.status === "closed_administratively" ? "已行政結案" : item.status}
           {item.resolution_note && `・處理：${item.resolution_note}`}
           {item.corrected_evidence_version && `・更正版次 ${item.corrected_evidence_version}`}
-          {canResolveDiscrepancy && item.status === "open" && <CaseResponse kind="discrepancy" disabled={disabled}
+          {item.restriction && <p>{item.restriction}</p>}
+          {canResolveDiscrepancy && item.status === "open" && item.closure_mode !== "blocked" &&
+            <CaseResponse kind={item.closure_mode === "administrative" ? "administrative" : "discrepancy"} disabled={disabled}
             submit={body => submit(`/discrepancies/${encodeURIComponent(item.id)}/resolve`, body)} />}
         </li>)}</ul>
       </details>}
@@ -1018,7 +1038,7 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
 }
 
 function CaseResponse({ kind, disabled, submit }: {
-  kind: "supplement" | "resolve" | "discrepancy";
+  kind: "supplement" | "resolve" | "discrepancy" | "administrative" | "review";
   disabled: boolean;
   submit: (body: object) => void;
 }) {
@@ -1032,7 +1052,7 @@ function CaseResponse({ kind, disabled, submit }: {
   return <form className="lookup" onSubmit={event => {
     event.preventDefault();
     if (!valid) return;
-    if (discrepancy) {
+    if (discrepancy || kind === "administrative") {
       submit({
         resolution: corrected ? "resolved_corrected" : "resolved_no_change",
         resolution_note: note.trim(),
@@ -1055,9 +1075,9 @@ function CaseResponse({ kind, disabled, submit }: {
       </select></label>
       {corrected && <label>已核對的更正版次<input type="number" min={2} required disabled={disabled}
         value={version} onChange={event => setVersion(event.target.value)} /></label>}
-    </> : <label>來源快照 ID（選填）<input disabled={disabled} value={snapshot}
+    </> : kind === "review" || kind === "administrative" ? null : <label>來源快照 ID（選填）<input disabled={disabled} value={snapshot}
       onChange={event => setSnapshot(event.target.value)} /></label>}
-    <button type="submit" disabled={!valid}>{supplement ? "回報補件完成" : discrepancy ? "結案差異" : "結案更新請求"}</button>
+    <button type="submit" disabled={!valid}>{kind === "review" ? "核定剩餘服務" : kind === "administrative" ? "行政結案（未核對成交）" : supplement ? "回報補件完成" : discrepancy ? "結案差異" : "結案更新請求"}</button>
   </form>;
 }
 

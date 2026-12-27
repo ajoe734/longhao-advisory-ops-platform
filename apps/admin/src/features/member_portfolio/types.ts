@@ -19,6 +19,7 @@ export type WorkspaceAction =
   | "report_member_execution_discrepancy"
   | "supplement_member_data_update"
   | "resolve_member_data_update"
+  | "resolve_member_remaining_review"
   | "resolve_member_execution_discrepancy"
   | "open_member_follow_up"
   | "reconcile_delivery";
@@ -106,6 +107,8 @@ export interface DataUpdateRequest {
 }
 
 export interface DiscrepancyReport {
+  closure_mode?: "verified" | "administrative" | "blocked";
+  restriction?: string;
   id: string;
   contract_id: string;
   decision_id: string;
@@ -159,6 +162,8 @@ export interface Workspace extends WorkspaceSummary {
   source_history: PortfolioReference[];
   entitlement_id: string | null;
   entitlement_valid_until: string | null;
+  remaining_reviews?: { review_id: string; reason: string; recorded_at: string; remaining_scopes: Purpose[] }[];
+  decision_history?: { decision_id: string; publication_id: string; report_version_id: string; restriction: string }[];
   decisions: DecisionReference[];
   adoption_reports: AdoptionReport[];
   allowed_actions: WorkspaceAction[];
