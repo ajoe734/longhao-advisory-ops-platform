@@ -958,6 +958,8 @@ def test_round3_assembled_history(portfolio):
     def coverage(at):
         return next(row.numerator for row in metric(at) if row.id == p.entry["contract_id"])
 
+    activation = next(x for x in metric(utc_now(), "dedicated_activation_time") if x.id == p.entry["contract_id"])
+    assert activation.denominator == 1 and activation.numerator >= 0
     expired = coverage(now + timedelta(seconds=301))
     for i in range(2):
         ok(p.bind(p.source(observed_at=src.observed_at, holdings_digest=f"diff{i}")))
@@ -969,6 +971,8 @@ def test_round3_assembled_history(portfolio):
                 "conflict_resolution_reason": "已核定",
             }, version=p.version()))
     historical = coverage(held)
+    prior, = p.saved()["source_conflict"]["history"]
+    assert prior["resolution_reason"] == "已核定" and prior["resolved_by"] == p.seeder.actor(SUPERVISOR)
     ok(p.consent())
     p.view()
     stop = metric(utc_now(), "consent_withdrawal_enforcement_time")
@@ -995,3 +999,134 @@ def test_round3_pending_across_withdrawal(portfolio, monkeypatch):
     ok(p.post(SUPERVISOR, query, {}, version=p.version()))
     assert p.view()["status"] == "reference_confirmed"
     assert (provider.create_calls, provider.query_calls) == (1, 1)
+
+
+def test_round4_terminated_privacy(portfolio):
+    p = portfolio
+    p.activate()
+    v = p.version()
+    p.terminate()
+    path = p.route + "/privacy-requests"
+    body = {"kind": "delete", "reason": "申請刪除歷史資料"}
+    assert p.post(OTHER_MEMBER, path, body, version=v).status_code == 404
+    ok(p.post(MEMBER, path, body, version=v))
+    page = p.get(MEMBER, qa.BASE + "/withdrawable-authorizations")
+    ok(p.post(MEMBER, p.route + "/authorization", dict(scopes=[], policy_version=page["policy_version"],
+              policy_sha256=page["policy_sha256"]), version=page["items"][0]["version"]))
+
+
+def test_round4_pending_worker(portfolio):
+    from uuid import UUID, uuid4
+    from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+    from modules.member_portfolio.ports import ExternalReferenceReceipt
+    from workers.tasks.member_portfolio.tasks import MemberReferenceReconcileWorker
+    p = portfolio
+    creates, queries = [], []
+
+    class Provider:
+        def create_reference(self, tenant, contract, customer, request):
+            creates.append(request)
+            return ExternalReferenceReceipt(request, uuid4(), contract, customer, "created", "wrong", "p")
+
+        def query_reference(self, tenant, contract, customer, request):
+            queries.append(request)
+            return ExternalReferenceReceipt(request, tenant, contract, customer,
+                                            "pending" if len(queries) <= 5 else "not_found")
+
+    svc = _service(p)
+    svc.reference_provider = Provider()
+    ok(p.consent(ANALYSIS))
+    path = p.route + "/reference-requests"
+    body = {"advisor_id": p.seeder.actor(ADVISOR)}
+    assert p.post(SUPERVISOR, path, body, version=p.version()).status_code == 409
+    worker = MemberReferenceReconcileWorker(svc, UUID(p.world.tenant_id), PERSONAS_BY_KEY[SUPERVISOR].principal())
+    before = p.saved()
+    assert [worker.run_once() for _ in range(5)] == [0] * 5
+    assert before == p.saved() and queries == creates * 5
+    assert p.post(SUPERVISOR, path, body, version=svc._read(UUID(p.world.tenant_id), UUID(p.entry["contract_id"]))[0]).status_code == 409
+    assert len(creates) == 1 and worker.run_once() == 1
+
+
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
+@pytest.mark.parametrize("operation", ["withdraw", "revoke", "refresh"])
+def test_round4_publication(portfolio, operation):
+    p = portfolio
+    b = p.activate()
+    record = p.receive(p.event(b))
+    formal, pub = p.publish(record)
+    path = p.workspace_decision(record, formal, pub, b)
+    assert "open_member_follow_up" in p.view(ADVISOR)["allowed_actions"]
+    assert "open_member_follow_up" not in p.view()["allowed_actions"]
+    if operation == "refresh":
+        case = ok(p.post(ADVISOR, path + "/discrepancies", {"reason": "核對成本"},
+                         version=p.version())).json()["adoption_report_id"]
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from modules.member_portfolio.ports import ExecutionTarget
+        from test_ux5_execution_outcome_http import Provider
+        service = _service(p)
+        published, = service._decisions(b)
+        provider = Provider(ExecutionTarget(b, published), PERSONAS_BY_KEY[SUPERVISOR].principal())
+        p.refresh()
+        missing = p.post(SUPERVISOR, f"{p.route}/discrepancies/{case}/resolve",
+                         {"resolution": "resolved_no_change", "resolution_note": "尚未核對"}, version=p.version())
+        assert missing.status_code == 409 and missing.json()["code"] == "MEMBER_STATEMENT_EVIDENCE_MISSING"
+        service.executions.register(provider.grant, provider.rows)
+        ok(p.post(SUPERVISOR, f"{p.route}/discrepancies/{case}/resolve",
+                  {"resolution": "resolved_no_change", "resolution_note": "保留原始回報"}, version=p.version()))
+    else:
+        evidence = p.seeder.asset("withdraw").asset_id
+        if operation == "withdraw":
+            current = p.get("analyst", f"/publications/{pub['id']}")
+            ok(p.post("compliance-supervisor", f"/publications/{pub['id']}/withdrawal",
+                      dict(reason_code="material_error", evidence_asset_id=evidence, notify_recipients=True,
+                           notice_template_version="notice-v1"), version=current["version"]))
+        else:
+            result = p.post("compliance-supervisor", f"/signatures/{pub['signature_id']}/revocation",
+                            dict(reason_code="material_error", evidence_asset_id=evidence,
+                                 effective_at=wire_time(utc_now()), notify_recipients=True), version=1)
+            assert result.status_code == 201, result.text
+        p.world.tick()
+        follow = p.post(ADVISOR, "/service-cases", dict(customer_id=p.entry["customer_id"],
+                        contract_id=p.entry["contract_id"], publication_id=pub["id"], intake_channel="phone",
+                        category="research_question", subject="費用", description="核對", priority="normal"))
+        assert follow.status_code == 403
+    view = p.view(MEMBER)
+    assert not view["decisions"] and "report_member_portfolio_adoption" not in view["allowed_actions"]
+    assert p.post(MEMBER, path + "/adoption-reports", {"adoption": "adopted"}, version=view["version"]).status_code == 404
+
+
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
+def test_round4_remaining_review(portfolio):
+    p = portfolio
+    p.activate()
+    ok(p.consent())
+    p.world.tick()
+    path = "/member-portfolio-remaining-reviews"
+    p.get("sales", path, status=403)
+    row, = p.get("contract-operator", path)["items"]
+    route = p.route + "/remaining-review-resolutions"
+    body = dict(review_id=row["review_id"], resolution_note="保留獨立訂閱")
+    assert p.post("sales", route, body, version=row["version"]).status_code == 403
+    ok(p.post("contract-operator", route, body, version=row["version"]))
+    assert not p.get("contract-supervisor", path)["items"]
+    assert p.post("contract-operator", route, body, version=row["version"] + 1).status_code == 409
+
+
+@pytest.mark.skipif(not hasattr(contracts_plugin, "MemberPortfolioEventConsumer"), reason="requires complete-flow.patch")
+def test_round4_profile_coverage(portfolio):
+    from modules.analytics.domain import Period
+    from modules.analytics.module_facts import ModuleFacts
+    p = portfolio
+    p.activate()
+    assert "request_member_data_update" in p.view(ADVISOR)["allowed_actions"]
+
+    def current():
+        now = utc_now()
+        period = Period(now.date() - timedelta(days=1), now.date() + timedelta(days=1), now)
+        facts = ModuleFacts(lambda: p.world)
+        result = facts._dedicated_member_metric(p.world.tenant_id, "dedicated_data_coverage_rate", period)
+        return next(x.numerator for x in result.samples if x.id == p.entry["contract_id"])
+
+    assert current() == 1
+    p.change_profile()
+    assert current() == 0

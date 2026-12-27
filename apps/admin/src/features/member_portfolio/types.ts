@@ -20,6 +20,7 @@ export type WorkspaceAction =
   | "supplement_member_data_update"
   | "resolve_member_data_update"
   | "resolve_member_execution_discrepancy"
+  | "open_member_follow_up"
   | "reconcile_delivery";
 
 export interface WorkspaceSummary {

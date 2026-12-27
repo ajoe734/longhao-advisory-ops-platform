@@ -343,6 +343,8 @@ test("S09.1/S09.2/S10.2: drawer, pending unknown mapping, fresh-source notice, a
     allowed_actions: ["bind_member_portfolio_source", "reconcile_member_external_reference"],
     reference_requests: [{
       id: id(88), status: "pending_unknown", requested_at: when, resolved_at: null,
+    }, {
+      id: id(88), status: "mismatch", requested_at: when, resolved_at: null,
     }],
     decisions: [{
       decision_id: decisionA, research_kind: "supplemental", report_version_id: id(221),
@@ -369,11 +371,11 @@ test("S09.1/S09.2/S10.2: drawer, pending unknown mapping, fresh-source notice, a
   await act(async () => root.render(createElement(App)));
   await flush();
   await click(contract);
-  assert.match(screen().textContent, /映射待查/);
+  assert.match(screen().textContent, /回執錯配待查/);
   assert.match(screen().textContent, /送達未讀（非失敗）/);
   await click("檢視啟用條件");
   assert.ok(screen().querySelector('[aria-label="S09.2 專屬服務啟用與授權變更抽屜"]'));
-  assert.match(screen().textContent, /建立結果未知/);
+  assert.match(screen().textContent, /回執錯配待查/);
   assert.equal(button("確認資料並申請參照"), undefined, "Duplicate create is hidden while pending_unknown");
   assert.ok(button("查原建立結果"), "Original request lookup must be available");
   await click("關閉");
@@ -631,6 +633,7 @@ print(json.dumps({
     await flush();
     await click(cid);
     if (wsKey === "supervisor") {
+      assert.equal(button("建立／續接專業問題服務案"), undefined);
       await click("查原交付");
       assert.equal(posts.at(-1).match, '"8"');
       assert.equal(posts.at(-1).url, "/api/v1/deliveries/" + fixtures.active_supervisor.decisions[0].delivery_id + "/reconciliation");

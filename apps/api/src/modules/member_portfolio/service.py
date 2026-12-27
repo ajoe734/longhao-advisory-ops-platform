@@ -580,7 +580,7 @@ class MemberPortfolioService:
                 and status in {"active", "source_stale", "source_conflict", "authorization_required"}
             ):
                 allowed_actions.append(REQUEST_DATA_UPDATE)
-            if member and binding and principal.actor_id == binding.member_id and authorization and REPORTING in authorization["scopes"]:
+            if member and binding and live_decisions and principal.actor_id == binding.member_id and authorization and REPORTING in authorization["scopes"]:
                 allowed_actions.append(REPORT_ADOPTION)
             if (
                 (supervisor or (advisor and can_read_content))
@@ -1313,14 +1313,13 @@ class MemberPortfolioService:
             raise PlatformError(404, "MEMBER_DECISION_NOT_FOUND")
         baseline = original.get("_baseline", original.get("evidence_version"))
         head = self._verified_statement(principal, state, ExecutionTarget(binding, matches[0]),
-                                        original.get("_digest", original.get("evidence_ref")), baseline,
-                                        optional=resolution == "resolved_no_change" and baseline is None)
+                                        original.get("_digest", original.get("evidence_ref")), baseline)
         if resolution == "resolved_corrected":
             if type(corrected_ver) is not int or corrected_ver < 2:
                 raise PlatformError(422, "MEMBER_REQUEST_INVALID")
             if baseline is None or corrected_ver != head.version or corrected_ver <= baseline:
                 raise PlatformError(409, "MEMBER_CORRECTED_VERSION_MISSING")
-        elif corrected_ver is not None or baseline != (head.version if head else None):
+        elif corrected_ver is not None or (baseline is not None and baseline != head.version):
             raise PlatformError(409, "MEMBER_STATEMENT_VERSION_CHANGED")
         updated = {
             **original,

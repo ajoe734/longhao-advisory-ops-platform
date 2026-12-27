@@ -1173,3 +1173,34 @@ def test_round3_retry_after_review_commit(request, backend, monkeypatch):
     assert again.consume(envelope).status == "applied"
     assert again.consume(envelope).status == "duplicate"
     assert len(again.remaining_reviews(TENANT)) == len(receipts) == 1
+
+
+@pytest.mark.parametrize("backend", ["memory", "pg"])
+def test_round4_review_resolution_survives_restart(request, backend):
+    from modules.member_portfolio.service import RESOLVE_REVIEW
+    from workers.tasks.member_portfolio.consumer import MemberPortfolioEventConsumer
+    store = InMemoryAtomicStore(CATALOG)
+
+    def instance():
+        return compose(repository(request.getfixturevalue("pg").dsn) if backend == "pg" else store)
+
+    svc = instance()
+    svc.execute(MEMBER, grant(0))
+    consumer = MemberPortfolioEventConsumer(svc)
+    for index in (1, 2):
+        envelope = dict(tenant_id=str(TENANT), event_id=str(uuid4()), event_type="entitlement.changed",
+                        producer="M02", payload_sha256="0" * 64, aggregate_id=str(uuid4()),
+                        aggregate_version=index, payload={"contract_id": str(CONTRACT), "state": "suspended"})
+        assert consumer.consume(envelope).status == "applied"
+        assert consumer.consume(envelope).status == "duplicate"
+    rows = consumer.remaining_reviews(TENANT)
+    assert len({r.privacy_handoff_id for r in rows}) == len(rows) == 2
+    operator = PERSONAS_BY_KEY["contract-operator"].principal()
+    command = Command(RESOLVE_REVIEW, AGGREGATE, CONTRACT, 1, str(uuid4()),
+                      {"review_id": rows[0].review_id, "resolution_note": "保留獨立訂閱"})
+    assert not svc.execute(operator, command).replayed
+    restarted = instance()
+    MemberPortfolioEventConsumer(restarted)
+    assert restarted.execute(operator, command).replayed
+    version, state = restarted._read(TENANT, CONTRACT)
+    assert version == 3 and [r["review_id"] for r in state["review_resolutions"]] == [rows[0].review_id]

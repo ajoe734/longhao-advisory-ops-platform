@@ -682,3 +682,11 @@ def test_round3_verified_correction(case):
         response = send(resolve, receipt["version"], resolution="resolved_corrected",
                         resolution_note="確認更正版", corrected_evidence_version=version)
         assert response.status_code == (200 if version == 2 else 409), response.text
+
+    # Opening without a user-supplied version still pins the verified v2 head.
+    opened = send(path, response.json()["version"], reason="第二版費用仍有誤")
+    assert opened.status_code == 200
+    receipt = opened.json()
+    unchanged = send(f"/discrepancies/{receipt['adoption_report_id']}/resolve", receipt["version"],
+                     resolution="resolved_corrected", resolution_note="沿用第二版", corrected_evidence_version=2)
+    assert unchanged.status_code == 409 and unchanged.json()["code"] == "MEMBER_CORRECTED_VERSION_MISSING"

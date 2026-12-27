@@ -98,7 +98,7 @@ class PostgresRepository:
                 db.execute("SET LOCAL ROLE longhao_m02")
                 db.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
                 if not db.execute("""
-                    SELECT count(*) = 14 AND bool_and(relforcerowsecurity AND row_security_active(oid)) AS ok
+                    SELECT count(*) = 15 AND bool_and(relforcerowsecurity AND row_security_active(oid)) AS ok
                     FROM pg_class WHERE oid IN (
                         'contract.contract'::regclass, 'contract.member_portfolio_workspace'::regclass,
                         'contract.member_portfolio_authorization'::regclass,
@@ -109,6 +109,7 @@ class PostgresRepository:
                         'contract.member_portfolio_data_request'::regclass,
                         'contract.member_portfolio_discrepancy'::regclass,
                         'contract.member_portfolio_privacy_request'::regclass,
+                        'contract.member_portfolio_review_resolution'::regclass,
                         'contract.member_portfolio_remaining_review'::regclass,
                         'core.idempotency_record'::regclass, 'core.audit_event'::regclass, 'core.outbox'::regclass)
                 """).fetchone()["ok"]:

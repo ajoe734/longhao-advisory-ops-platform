@@ -528,7 +528,24 @@ function WithdrawalPanel({ api, session, state }: SessionProps) {
           const pending = state.pendingBySlot[key];
           const busy = !!state.busyBySlot[key];
           const locked = row.version < requiredVersion(state, row.contract_id);
+          const action = slotKey(row.contract_id, "action");
           return <li key={row.contract_id}>
+            <details key={row.version}>
+              <summary>另案申請刪除歷史資料</summary>
+              <form className="lookup" onSubmit={event => {
+                event.preventDefault();
+                const reason = (event.currentTarget.elements.namedItem("reason") as HTMLInputElement).value.trim();
+                if (reason) void session.run(api, row.contract_id, {
+                  path: "/privacy-requests", version: row.version, key: idempotencyKey("member_privacy_deletion"),
+                  body: { kind: "delete", reason },
+                });
+              }}>
+                <label>申請原因（依保存規範另案核定）<input name="reason" maxLength={500} required /></label>
+                <button disabled={locked || busy || !!state.pendingBySlot[action] || !!state.busyBySlot[action]}>
+                  送出歷史資料刪除申請
+                </button>
+              </form>
+            </details>
             {withdrawalUnverified(state, row.contract_id, row.version) || locked
               ? <p>契約 {row.contract_id} · 授權現況待核對</p>
               : reportingUnverified(state, row.contract_id, row.version, row.scopes)
@@ -764,7 +781,7 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
   const outcomes = useExecutionOutcome(api, stale ? null : data, onExpired);
   const canViewOutcome = !stale && !reportingPending && (data.authorization?.scopes.includes(REPORTING) ?? false);
   const latestRefs = latestById(data.reference_requests);
-  const pendingRef = [...latestRefs].reverse().find(row => row.status === "pending_unknown");
+  const pendingRef = [...latestRefs].reverse().find(row => row.status === "pending_unknown" || row.status === "mismatch");
   const confirmedRef = [...latestRefs].reverse().find(row => row.status === "confirmed");
   const lastRef = latestRefs[latestRefs.length - 1];
   const latestDataRequests = latestById(data.data_requests);
@@ -790,7 +807,7 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
     return next;
   };
   const showEmptyService = data.status === "service_inactive" && !data.entitlement_id;
-  const drawerStatus = data.status === "mapping_pending"
+  const drawerStatus = pendingRef?.status === "mismatch" ? "回執錯配待查" : data.status === "mapping_pending"
     ? "建立結果未知"
     : data.status === "reference_confirmed" || (!!confirmedRef && data.status !== "active")
       ? "外部參照已確認，待關聯來源並確認啟用"
@@ -817,7 +834,7 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
       <strong>來源矛盾，新建議已暫停</strong>・資料時點 {data.source_conflict.source_as_of}・衝突快照：{data.source_conflict.source_snapshot_ids.join("、")}。
     </div>}
     {pendingRef && <div className="member-banner member-banner-warning" role="status">
-      <strong>映射待查</strong>・原建立請求 {pendingRef.id} 結果未知；已鎖住重複建立，請查原建立結果。
+      <strong>{pendingRef.status === "mismatch" ? "回執錯配待查" : "映射待查"}</strong>・原建立請求 {pendingRef.id} 結果未知；已鎖住重複建立，請查原建立結果。
     </div>}
     <div className="member-actions">
       <button type="button" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
@@ -969,6 +986,7 @@ function WorkspaceContent({ data, api, fetcher, isMember, onExpired, onWorkspace
         evidence={evidence} outcomes={outcomes} onWorkspaceChanged={onWorkspaceChanged}
         canViewOutcome={canViewOutcome && !!row.publication_id}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
+        canFollowUp={!!row.publication_id && data.allowed_actions.includes("open_member_follow_up")}
         canReconcileDelivery={data.allowed_actions.includes("reconcile_delivery")}
         canReportDiscrepancy={canReportDiscrepancy && !!row.publication_id}
         disabled={disabled}
@@ -1042,7 +1060,7 @@ function CaseResponse({ kind, disabled, submit }: {
   </form>;
 }
 
-function DecisionCard({ row, api, customerId, contractId, isMember, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, canReportDiscrepancy, canReconcileDelivery, disabled, submit, submitDiscrepancy }: {
+function DecisionCard({ row, api, customerId, contractId, isMember, evidence, outcomes, onWorkspaceChanged, canViewOutcome, canReport, canReportDiscrepancy, canFollowUp, canReconcileDelivery, disabled, submit, submitDiscrepancy }: {
   api: MemberPortfolioApi;
   customerId: string;
   contractId: string;
@@ -1052,6 +1070,7 @@ function DecisionCard({ row, api, customerId, contractId, isMember, evidence, ou
   onWorkspaceChanged: () => void;
   row: DecisionReference; canViewOutcome: boolean; canReport: boolean; canReportDiscrepancy: boolean; disabled: boolean;
   submit: (body: object) => void;
+  canFollowUp: boolean;
   canReconcileDelivery: boolean;
   submitDiscrepancy: (body: object) => void;
 }) {
@@ -1126,7 +1145,7 @@ function DecisionCard({ row, api, customerId, contractId, isMember, evidence, ou
     <ReportEvidencePanel row={row} evidence={evidence} />
     <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
     {canViewOutcome && <ExecutionOutcomesPanel row={row} outcome={outcomes} onWorkspaceChanged={onWorkspaceChanged} showCommercial={!isMember} />}
-    {!isMember && <form className="lookup" onSubmit={(event) => {
+    {canFollowUp && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();
       void handleOpenFollowUp();
     }}>
