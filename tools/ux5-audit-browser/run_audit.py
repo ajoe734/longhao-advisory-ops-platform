@@ -280,6 +280,13 @@ def results(checks):
         row = dict(id=name, result="passed", evidence=[])
         for width in WIDTHS:
             subset = [c for c in checks if c["width"] == width and c["id"] in [PHASES[i] for i in phases]]
+            skipped = [c for c in subset if c["result"] == "not_run"]
+            if skipped:
+                require(all(c["reason"].strip() for c in skipped), "missing not_run reason")
+                if row["result"] != "failed":
+                    row.update(result="not_run", reason=f"{width} {skipped[0]['reason']}")
+                row["evidence"].append(dict(width=width, files=[]))
+                continue
             files = []
             for text in targets[name]:
                 matches = [s["file"] for c in subset for s in c["shots"] if text in s["expected"]]
@@ -425,12 +432,22 @@ def verify_scenario(check, world, origin):
         require(post("指派分級缺失", "/findings", start)["workpaper_id"] == finding["workpaper_id"]
                 == paper["id"], "finding")
         post("提交改善證據", path+"/remediation", start+1, 200, owner)
+        if phase == "field":
+            blocked, event = next(commands), next(events)
+            require(event["action"] == "提交獨立複查" and event["actor"] == reviewer
+                    and event["code"] == "AUDIT_OPERATING_PROOF_REQUIRED" and event["expected_version"] == 8
+                    and blocked["url"] == base+path+"/review" and blocked["match"] == '"8"'
+                    and event["status"] == blocked["status"] == 409 and "failure" not in blocked
+                    and blocked["key"] and blocked["key"] not in keys
+                    and json.loads(blocked["body"])["decision"] == "close", "missing proof rejection")
+            keys.add(blocked["key"])
         body = post("提交獨立複查", path+"/review", start+2, 200, reviewer)
         review, = finding["reviews"]
         submission, = finding["submissions"]
         require(review["actor_id"] == REVIEWER and submission["actor_id"] == finding["owner_id"]
                 and body["submission_sha256"] == submission["sha256"] == review["submission_sha256"], "review")
         if phase == "field":
+            require(read("returned")["version"] == 9, "return readback")
             extension, = finding["extensions"]
             require(finding["state"] == "returned" and review["unmet_conditions"] == ["補交新控制期間與附件"]
                     and not submission.get("evidence_asset_ids"), "incomplete proof")

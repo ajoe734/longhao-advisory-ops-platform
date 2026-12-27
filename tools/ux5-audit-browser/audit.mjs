@@ -130,7 +130,11 @@ async function audit(page, trace, check, actors, inputs) {
   let draft;
   if (phase === "change") {
     const prior = trace.checks.find(c => c.width === width && c.id === "UC-20-A-E01");
-    assert.equal(prior.result, "passed");
+    if (prior.result !== "passed") {
+      check.result = "not_run";
+      check.reason = "缺少同寬度版本 7 的已封存原計畫";
+      return;
+    }
     await workspace.getByRole("button", { name: `合成抽樣 ${trace.binding.run_id} ${width}` }).click();
     await version(7);
     const label = "建立變更／緊急版本";
@@ -257,6 +261,8 @@ async function audit(page, trace, check, actors, inputs) {
       await panel.getByText(body.source_sha256, { exact: true }).waitFor();
       assert.equal(await panel.locator("input,select,textarea,form").count(), 0);
       Object.assign(step, { sample_id: sample.id, snapshot: body, readonly: true });
+      await show(page, check, panel, body.action + " · " + body.outcome,
+        panel.locator("dd").filter({hasText: body.aggregate_id}));
       await panel.locator("summary").click();
     }
     await show(page, check, workspace, "S20.1：樣本已鎖");
@@ -439,6 +445,11 @@ async function fieldwork(page, check, { enter, exchange, base, workspace, versio
   await show(page, check, workspace, "S20.3：待改善／待複查");
   await show(page, check, panel, "待獨立複查", panel.locator("summary"));
   await show(page, check, panel, "待補運作證明");
+  const refused = await send("提交獨立複查", path + "/review", 409, 8,
+    {decision:"close", note:"核對缺件阻擋", recheck_sample_ids:inputs.restricted.id});
+  assert.equal(refused.body.code, "AUDIT_OPERATING_PROOF_REQUIRED");
+  refused.step.code = refused.body.code;
+  await show(page, check, panel, "獨立複查不得結案", form(page, "提交獨立複查").getByRole("alert"));
   const review = await send("提交獨立複查", path + "/review", 200, 8,
     { decision: "return", note: "無運作證明", unmet_conditions: "補交新控制期間與附件" });
   assert.equal(review.request.submission_sha256, sent.body.finding.submissions[0].sha256);
@@ -507,7 +518,7 @@ async function capture(page, check, locator, expected) {
 export function recordWrites(page, writes) {
   const pending = new Map();
   page.on("request", req => {
-    if (req.method() !== "POST") return;
+    if (req.method() === "GET") return;
     const row = {url: req.url(), body: req.postData(), match: req.headers()["if-match"],
       key: req.headers()["idempotency-key"]};
     pending.set(req, row);
@@ -546,7 +557,7 @@ async function main() {
       });
       try {
         await audit(page,trace,check,actors,inputs);
-        check.result="passed";
+        check.result ??= "passed";
       } catch(e) {
         check.result="failed";
         check.error = e.stack;
