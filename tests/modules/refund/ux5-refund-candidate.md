@@ -60,6 +60,30 @@ git write-tree
 |C-E02 / S16.3 G21|reply_due_at 不支援，422|通知保存期限，測回讀、到期、無政策與角色拒絕。|
 |C-E02 / S16.3 G22|無路由及工作項|同租戶清單、通知證據、回覆證據、結果歷程，依權限與期限顯示動作。|
 
+## 7b9e1792 獨審退修與重跑
+
+PR #660 前版 `7b9e1792e3009fa6b817717ee70b0b05700f60b1`，隔離 tree `5579c407ca5bc86a0a7a0bd10c15796753d677e2`。獨審原件位於 `.artifacts/ux5-refund-dev-5-review-7b9e1792/{README.md,test_rev7b9_regression.py}`。退修源於 UC-16-B 保留原服務。前輪 S1 的重判條件缺少發票範圍，且原先只處理首期轉接。
+
+修補錨點 `ac199c3e5ef109f6f5e1aebe4aee65d69f18ed8d`，從本文固定基準重建 46 檔，tree `b2fe594d490caaad284be11d4cd3a031b55b7631`，補丁 SHA-256 `d878a350e40e293154e3823fd3633b976b307c2f6ae3bcb09f7e4fdae8148920`。外層 PR 最終 SHA 依同版 handoff。變更只在 refund-lifecycle.patch、payment-eligibility.md 與本紀錄。
+
+|觸發與位置|前版實際結果|修補與驗證|
+|---|---|---|
+|T1／G9，首期所繫付款 lost，退回同合約另張續期發票的款項|首期由 active 變 eligible，condition_ref 被清掉。有另一筆有效首期收款或退續期重複款也受影響。|finance.refund_confirmed → longhao_platform/synthetic_projections.py 的 project_confirmed_refund。首期及續期共用 needs_replacement，在同租戶 M14 快照核對 invoice_id 才重判。首期狀態和原綁定均不變。窄測 3 pass。|
+|T2／G9，續期重複收款，退回所繫款或退回唯一有效款|退晚款後 period_ref 空白，到期仍 eligible。保留款有未決拒付也失去綁定。若所繫款已 lost，退另一筆後仍繫 lost。|同函式逐發票行查 period_ref，限既有綁定失效或累計全退才沿用 M14 retained_invoice_payment。contracts_entitlements/ports.py 的 FakePaymentDirectory.set_period 依租戶及服務 ID 轉接或清除，移除原唯一呼叫的整批 clear_periods。退早、晚款皆如期 active，未決保留，僅剩 lost 清除。窄測 8 pass。|
+
+續期初次入帳仍走 project_payment_condition → renewed_periods_paid，核對 paid、合約與價格。維持服務不重新走新收款入口。首期仍核對 received_refs 和 matches_payment。單筆 lost、先退後 lost 政策不變。無新增 API、事件、核心遷移、畫面或正式宿主變更。
+
+### b2fe594d 實測
+
+沿用下方 682de1ca 的雙樹指令，改 checkout 本節前版完整 SHA、原件目錄尾碼 7b9e1792、檔名 test_rev7b9_regression.py。一般 pytest 及文末 CSafeLoader 加速方式在前版均為 8 fail、3 pass，exit 1。以合成身分經 TestClient 新增續約、開票、入帳、拒付、退款及推進時鐘，查 M02 權益和付款綁定。新版補丁納入全部 11 案，其中首期有另一筆有效款時另要求原綁定不變。窄測用加速方式執行同檔 `-k t1`、`-k t2`，各在對應修正後執行。
+
+- 在同 tree 暫存副本覆蓋回未修改的獨審原檔，11 pass。正式重建樹用補丁內版本，重建檢查 1 pass。退款模組沿用下方 239c71e6 的分組方式，改用 `split -n r/5`。99 個不同 node ID，按 aa 到 ae 分別 20、20、20、19、19 pass，共 98 pass。ad 另有 1 strict xfail，為 G2 終止未結負債，仍由 UX5-SUBSCRIPTION／LEDGER 接回。含 F1–F7、R1–R4、S1–S2 和 T1–T2，不重複加總。未另跑獨審全排列矩陣。
+- 依 refund_candidate.py 的 --test 參數分程序使用加速方式，M14 70 pass、M04 付款資格 53 pass、退款 QA 24 pass、3 deselected。依「來源與再現」命令執行 S16 DOM 3 pass、舊送核及原意圖 23 pass、admin tsc 通過。
+- `python3 tests/modules/refund/refund_candidate.py --postgres` 透過既有隔離夾具執行，M04 8 pass、31 deselected，LEDGER `bb38a1a7ae7a2daffb0cc474a15d70a9fc4ba204` 1 pass。沿用 lifecycle.sql，核對舊資料、注入寫入例外後回滾、重啟回讀核准證據、雙程序假通路提交次數 [0, 1] 與原鍵待查狀態。
+- 重建樹 `python3 scripts/validate_contracts.py` 通過 14 模組、321 操作、627 schemas、76 事件、584 正例、597 反例。`python3 api/build_contracts.py` 後 `git diff --exit-code` 無差異，`git diff --cached --check` 通過，`git write-tree` 與重建結果一致。
+- 文末第一條跨模組命令使用加速方式，20 pass、179 deselected。以上新版各組 exit 0，0 fail、0 skip。原始暫存輸出在 `/tmp/ux5rev-7b9e1792-$/` 的 before、red、t1、t2、original.log、parta?.log、replay.log、fin.log、aml.log、qa.log、cross.log、pg.log、dom.log、node.log、tsc.log、contracts.log、build.log。長期重跑以版本庫與上述命令為準。
+- 同版 CI、Claude 獨審及合併由候選流程記錄。此分支無獨立 quick-checks，依 candidate-lifecycle.md 本機驗證後交審。文末母卡驗收邊界仍適用，未驗正式宿主、實機瀏覽器或真實供應端。
+
 ## 808786de 獨審退修與重跑
 
 PR #660 上輪候選 `808786dea94cea036677d14b3b72d1774c9a22af`，重建 tree `239c71e6edbcbee39d4cd04a26a57e0c9d900384`。來源為 `.artifacts/ux5-refund-dev-5-review-808786de/{README.md,test_rev808_regression.py}`。R1 上輪只驗了未綁定的收款 lost，前表「只剩 lost」結論限該順序。這次用 M02 的 condition_ref 確認實際綁定，再指定哪筆 lost。
