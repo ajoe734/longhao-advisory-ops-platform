@@ -1,12 +1,14 @@
 """UC-13-B. Read one authorized, versioned pair of scenarios for the original opportunity."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import json
 from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID
 
-from longhao_platform.types import PlatformError, Principal
+from longhao_platform.types import PlatformError, Principal, utc_now
+from longhao_platform.store import IDEMPOTENCY_PATTERN
 
 from .assessment import Assessment, Evidence, Scenario, assess
 
@@ -27,12 +29,28 @@ class SourceRef:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class DisclosurePolicy:
+    version: int
+    approved: bool
+    effective_from: datetime
+    valid_until: datetime
+
+    def active(self, now: datetime) -> bool:
+        return (type(self.version) is int and self.version > 0 and self.approved is True
+                and all(type(t) is datetime and t.utcoffset() is not None
+                        for t in (self.effective_from, self.valid_until, now))
+                and self.effective_from.astimezone(UTC) <= now.astimezone(UTC) < self.valid_until.astimezone(UTC))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AssessmentGrant:
     principal: Principal
     owner_actor_id: UUID | None
     identity_scope: str
     revision: str
     ref: SourceRef
+    save_allowed: bool = False
+    disclosure_policy: DisclosurePolicy | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -60,6 +78,7 @@ class AssessmentSource(Protocol):
 class AssessmentRead:
     grant: AssessmentGrant
     result: Assessment | None
+    snapshot: AssessmentSnapshot | None = None
 
 
 def _hidden() -> PlatformError:
@@ -82,9 +101,15 @@ def _label(value: str) -> bool:
 
 
 class AssessmentService:
-    def __init__(self, authority: AssessmentAuthority | None, source: AssessmentSource | None):
+    def __init__(self, authority: AssessmentAuthority | None, source: AssessmentSource | None, *, repository=None, clock=utc_now):
+        self._repository = repository
+        self._clock = clock
         self._authority = authority
         self._source = source
+
+    @property
+    def writable(self):
+        return self._repository is not None
 
     def _current(self, actor: Principal, case_id: UUID) -> AssessmentGrant:
         if self._authority is None:
@@ -102,6 +127,11 @@ class AssessmentService:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         return grant
 
+    def _disclose(self, grant):
+        policy = grant.disclosure_policy
+        return (grant.owner_actor_id == grant.principal.actor_id and type(policy) is DisclosurePolicy
+                and policy.active(self._clock()))
+
     def read(self, actor: Principal, case_id: UUID, *, expected_revision: str) -> AssessmentRead:
         if (not isinstance(actor, Principal) or actor.enabled is not True or actor.actor_type != "human"
                 or not isinstance(actor.tenant_id, UUID) or not isinstance(actor.actor_id, UUID)
@@ -113,34 +143,75 @@ class AssessmentService:
         if self._source is None:
             raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
         grant = self._current(actor, case_id)
-        if expected_revision != grant.revision:
+        if expected_revision != grant.revision and grant.owner_actor_id == actor.actor_id:
             raise _stale()
         try:
             snapshot = self._source.load(grant.ref)
         except Exception as exc:
             raise _provider_error(exc) from None
+        if (type(snapshot) is AssessmentSnapshot and type(snapshot.evidence) is Evidence
+                and snapshot.evidence.purpose != "commercial_assessment"
+                and (not self._disclose(grant) or snapshot.evidence.purpose != "other")):
+            raise _hidden()
 
-        result = None if snapshot is None else self._evaluate(grant.ref, snapshot)
         # The source may have blocked. Never release even an empty read under a superseded grant.
         current = self._current(actor, case_id)
         if current.identity_scope != grant.identity_scope or current.ref.customer_id != grant.ref.customer_id:
             raise _hidden()
-        if current != grant:
+        if current != grant or expected_revision != grant.revision:
             raise _stale()
-        return AssessmentRead(grant, result)
+        result = None if snapshot is None else self._evaluate(grant, snapshot)
+        return AssessmentRead(grant, result, snapshot)
 
-    @staticmethod
-    def _evaluate(ref: SourceRef, snapshot: AssessmentSnapshot) -> Assessment:
+    def saved(self, read):
+        grant = read.grant
+        if self._repository is None or grant.save_allowed is not True or not read.snapshot:
+            return {}
+        with self._repository.read(grant.principal, grant.ref.case_id) as tx:
+            records = tx.journal.entries("assessment")
+        if self._current(grant.principal, grant.ref.case_id) != grant:
+            raise _hidden()
+        latest = records[-1] if records else None
+        same_source = latest and latest["ref"] == json.loads(json.dumps(asdict(grant.ref), default=str))
+        return {"saved_version": len(records), "saved_choice": latest["choice"] if same_source else None}
+
+    def save(self, actor, case_id, revision, key, version, choice, authenticate, correlation):
+        if not isinstance(key, str) or not IDEMPOTENCY_PATTERN.fullmatch(key):
+            raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
+        if choice not in ("original", "proposal", "trial") or type(version) is not int or not 0 <= version < 2**31:
+            raise PlatformError(422, "INVALID_ASSESSMENT_CHOICE")
+        if self._repository is None:
+            raise PlatformError(503, "ASSESSMENT_AUTHORITY_UNAVAILABLE")
+
+        def apply(tx):
+            read = self.read(actor, case_id, expected_revision=revision)
+            if read.grant.save_allowed is not True or authenticate() != actor:
+                raise PlatformError(403, "ASSESSMENT_ACCESS_DENIED")
+            if read.snapshot is None:
+                raise PlatformError(409, "ASSESSMENT_SOURCE_REQUIRED")
+            document = json.loads(json.dumps(asdict(read.snapshot), default=str))
+            document.update(choice=choice, revision=revision)
+            return tx.journal.append("assessment", key, version, document, self._clock(), correlation)
+
+        return self._repository.write(actor, case_id, apply)
+
+    def _evaluate(self, grant: AssessmentGrant, snapshot: AssessmentSnapshot) -> Assessment:
+        ref = grant.ref
         if (type(snapshot) is not AssessmentSnapshot or type(snapshot.ref) is not SourceRef
                 or type(snapshot.evidence) is not Evidence):
             raise PlatformError(503, "INVALID_ASSESSMENT_SOURCE")
         actual = snapshot.ref
         if (actual.tenant_id != ref.tenant_id or actual.case_id != ref.case_id
-                or actual.customer_id != ref.customer_id or snapshot.evidence.purpose != "commercial_assessment"):
+                or actual.customer_id != ref.customer_id):
             raise _hidden()
         try:
             if actual != ref or snapshot.evidence.as_of.astimezone(UTC) != ref.as_of:
                 raise _stale()
+            if snapshot.evidence.purpose != "commercial_assessment":
+                if (snapshot.evidence.purpose == "other" and self._disclose(grant)
+                        and grant.owner_actor_id == grant.principal.actor_id):
+                    raise PlatformError(403, "ASSESSMENT_PURPOSE_RESTRICTED")
+                raise _hidden()
             return assess(original=snapshot.original, proposal=snapshot.proposal,
                           evidence=snapshot.evidence, policy_version=snapshot.policy_version)
         except (ArithmeticError, TypeError, ValueError):

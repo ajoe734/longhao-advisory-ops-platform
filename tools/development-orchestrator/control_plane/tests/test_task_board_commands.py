@@ -1084,7 +1084,8 @@ class PendingFailedEvidenceDriftCommandTests(FailedEvidenceBoard, unittest.TestC
                                                   self.task()["acceptance_review_request"]["request_id"]])
             ),
         )
-        self.call("reconcile-candidate", actor="Supervisor", **{**self.ci, "CANDIDATE_CI_STATUS": "success"})
+        self.call("reconcile-candidate", actor="Supervisor",
+                  **{**self.ci, "CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"})
         self.assertEqual(self.task()["status"], "review")
         self.assertNotIn("acceptance_review_request", self.task())
         self.call("reassign", "Codex", "Claude", "Rotate reviewer", actor="Supervisor", reject=True)

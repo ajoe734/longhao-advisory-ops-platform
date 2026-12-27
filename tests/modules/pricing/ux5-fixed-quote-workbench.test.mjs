@@ -12,6 +12,7 @@ const require = createRequire(new URL("package.json", admin));
 const { JSDOM } = require("jsdom");
 const { window } = new JSDOM("<main></main>");
 const { document } = window;
+Object.assign(window, { innerWidth: 1440, innerHeight: 900 });
 Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
 after(() => window.close());
 const { act, createElement } = require("react");
@@ -851,3 +852,165 @@ test("latest version cannot regress to re-enable a stale grant, even after a his
   assert.match(ui.text(), /重新檢視/);
   assert.equal(ui.posts().length, 0);
 });
+
+test("S13.3 sends only the pinned digest after customer preview and never resends", async t => {
+  const sender = { ...checker, allowed_actions: ["preview_quote", "send_quote"],
+    work: { operation: "send_quote", document: terms, digest: head.digest } };
+  const ui = await mount(t, sender, Response.json(terms), written("delivery_requested"));
+  await ui.render(sender, { onLocateOriginal() {} });
+  assert.ok(!ui.button("送出此版報價"));
+  await ui.click("預覽對客報價");
+  await ui.click("送出此版報價");
+  assert.deepEqual(ui.paths(), ["GET " + url + "/preview", "POST " + url + "/send"]);
+  assert.deepEqual(ui.posts()[0].body, { digest: head.digest });
+  assert.match(ui.text(), /待核對原回執/);
+  assert.ok(!ui.button("送出此版報價"));
+});
+
+test("S13.3 keeps the decision, reason and old consent separate", async t => {
+  const ui = await mount(t, checker, internal({ review: "approve", reason: "核定說明", status: "rejected",
+    customer_reason: "暫無需求", receipts: ["rejected"], changes: ["amount"],
+    clarifications: [{ version: 2, evidence_id: "original-2" }] }));
+  await ui.click("讀取最新報價");
+  if (process.env.PRICING_DOM) console.log("S13.3", ui.main.innerHTML);
+  for (const label of ["暫無需求", "核定說明", "original-2", "不可移用", "amount"]) assert.ok(ui.text().includes(label));
+  assert.equal(ui.posts().length, 0);
+});
+
+test("S13.1 synthetic 1440×900 DOM requires current version and stops after conflict", async t => {
+  window.confirm = () => true;
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const calls = [];
+  const fetcher = async (path, init) => {
+    calls.push({path, init});
+    if (init.method === "POST") return problem(412, "STALE_AGGREGATE_VERSION");
+    return Response.json({ plan_id: id, number: 1, version: 2, digest: head.digest, status: "effective", history: [],
+      terms: { name: "合成服務", amount: "1200", currency: "TWD", capacity_limit: 4, capacity_unit: "戶",
+        capacity_source_ref: "capacity-v1", service_scope: "研究說明", frequency: "每月",
+        effective_from: "2027-01-01", valid_until: "2028-01-01",
+        costs: [{source_ref:"cost-v1", amount:"100", currency:"TWD"}] } },
+      { headers: { ETag: '"2"' } });
+  };
+  const source = { id, scope: "test", version: 2, operation: "suspend_service_plan", reference: "stop-1", summary: "超載" };
+  await act(async () => root.render(createElement(compiled.ServicePlanWorkbench, { source, fetcher })));
+  assert.equal(main.querySelectorAll("button").length, 1);
+  await act(async () => main.querySelector("button").click());
+  assert.match(main.textContent, /4 戶/);
+  if (process.env.PRICING_DOM) console.log("S13.1", main.innerHTML);
+  await act(async () => main.querySelectorAll("button")[1].click());
+  assert.match(main.textContent, /版本或條件已變更/);
+  assert.deepEqual([...main.querySelectorAll("button")].map(b => b.textContent), ["查詢方案原件", "比較差異"]);
+  assert.equal(calls[1].init.headers["If-Match"], '"2"');
+  assert.deepEqual(JSON.parse(calls[1].init.body), {evidence_id:"stop-1"});
+});
+
+test("S13.1 clears costs on fetcher change and locks unknown writes through remount", async t => {
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const source = { id, scope:"session", version:2, operation:"submit_service_plan", summary:"送審" };
+  let writes = 0;
+  const fetcher = async (_, init) => {
+    if (init.method === "POST") { writes++; throw Error("timeout"); }
+    return Response.json({plan_id:id, number:1, version:2, digest:head.digest, status:"draft", history:[],
+      terms:{name:"私有成本"}}, {headers:{ETag:'"2"'}});
+  };
+  const render = f => act(async () => root.render(f ? createElement(compiled.ServicePlanWorkbench,{source,fetcher:f}) : null));
+  const click = () => act(async () => main.querySelector("button").click());
+  window.confirm = () => true;
+  await render(fetcher);
+  await click();
+  assert.match(main.textContent,/私有成本/);
+  await render(async () => problem(403,"PLAN_ACCESS_DENIED"));
+  assert.doesNotMatch(main.textContent,/私有成本/);
+  await render(fetcher);
+  await click();
+  await act(async () => { const b = main.querySelectorAll("button")[1]; b.click(); b.click(); });
+  await render(null);
+  await render(fetcher);
+  await click();
+  assert.equal(writes,1);
+  assert.doesNotMatch(main.textContent,/送方案核准/);
+});
+
+test("S13.1 create survives GET 404, confirms impact and validates the receipt", async t => {
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const source = {id, scope:"sales", version:0, operation:"create_service_plan", reference:"terms", summary:"服務甲"};
+  const calls = [];
+  const fetcher = async (_, init) => {
+    calls.push(init);
+    if (init.method !== "POST") return problem(404, "PLAN_NOT_FOUND");
+    return Response.json({plan_id:id, digest:head.digest, status:"draft", number:1, version:1},
+      {status:201, headers:{ETag:'"1"', "Idempotency-Replayed":"false"}});
+  };
+  const render = scope => act(async () => root.render(createElement(compiled.ServicePlanWorkbench,
+    {source:{...source,scope},fetcher})));
+  await render("  ");
+  assert.equal(main.querySelector("button"), null);
+  await render("sales");
+  await act(async () => main.querySelector("button").click());
+  const create = () => main.querySelector("footer button").click();
+  window.confirm = () => false;
+  await act(async () => create());
+  assert.equal(calls.length,1);
+  window.confirm = text => text.includes("服務甲");
+  await act(async () => create());
+  assert.match(main.textContent,/已登記/);
+  assert.equal(calls[1].headers["If-Match"],'"0"');
+  assert.ok(calls[1].headers["Idempotency-Key"]);
+});
+
+for (const invalid of [{delivery_requested:1}, {contract_impact:"invented"}, {period_conflict:{status:"break"}}]) {
+  test("reject forged quote field " + Object.keys(invalid)[0], async t => {
+    const ui = await mount(t, checker, internal(invalid));
+    await ui.click("讀取最新報價");
+    assert.match(ui.text(), /報價、版本或回應不符/);
+    assert.ok(!ui.button("核准此版"));
+  });
+}
+
+test("S13.1 keeps the prior summary on read failure and clears it on denial", async t => {
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  t.after(() => act(() => root.unmount()));
+  const source = {id, scope:"session", version:2, operation:"submit_service_plan", summary:"確認"};
+  const replies = [
+    Response.json({plan_id:id, number:1, version:2, digest:head.digest, status:"draft", history:[],
+      terms:{name:"合成成本"}}, {headers:{ETag:'"2"'}}),
+    problem(503,"PLAN_AUTHORITY_UNAVAILABLE"), problem(403,"PLAN_ACCESS_DENIED"),
+  ];
+  const fetcher = async () => replies.shift();
+  await act(async () => root.render(createElement(compiled.ServicePlanWorkbench,{source,fetcher})));
+  const read = () => act(async () => main.querySelector("button").click());
+  await read();
+  assert.ok(main.querySelector("footer button"));
+  await read();
+  assert.match(main.textContent,/合成成本/);
+  assert.ok(main.querySelector('[data-state="failed"]'));
+  assert.equal(main.querySelector("footer button"), null);
+  await read();
+  assert.doesNotMatch(main.textContent,/合成成本/);
+  assert.ok(main.querySelector('[data-state="denied"]'));
+});
+
+for (const bad of ["replay", "digest", "status"]) {
+  test("S13.1 invalid " + bad + " cannot confirm a write", async t => {
+    const main = document.querySelector("main");
+    const root = createRoot(main);
+    t.after(() => act(() => root.unmount()));
+    window.confirm = () => true;
+    const source = {id, scope:"session", version:0, operation:"create_service_plan", reference:"draft", summary:"草案"};
+    const fetcher = async () => Response.json({plan_id:id, number:1, version:1,
+      digest:bad === "digest" ? "x" : head.digest, status:bad === "status" ? "invented" : "draft"},
+      {status:201, headers:{ETag:'"1"', "Idempotency-Replayed":bad === "replay" ? "yes" : "false"}});
+    await act(async () => root.render(createElement(compiled.ServicePlanWorkbench,{source,fetcher})));
+    await act(async () => main.querySelector("footer button").click());
+    assert.match(main.textContent,/結果未知/);
+    assert.doesNotMatch(main.textContent,/已登記/);
+    assert.equal(main.querySelector("footer button"), null);
+  });
+}

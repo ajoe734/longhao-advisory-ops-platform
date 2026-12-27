@@ -80,6 +80,7 @@ def draft(client, content="合成活動初稿", scope="existing_services", actor
         "title": "合成活動", "content_asset_id": asset(client, content, actor)["asset_id"],
         "purpose": "event", "audience": "prospects", "channel": "event",
         "service_scope": scope, "source_ref": "campaign:synthetic-ux18",
+        "valid_from": "2025-01-01T00:00:00Z", "valid_until": "2099-12-31T00:00:00Z",
     }
 
 

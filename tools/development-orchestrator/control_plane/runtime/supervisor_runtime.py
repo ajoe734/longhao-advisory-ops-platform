@@ -222,6 +222,7 @@ from github_bus import (
     GitHubBusError,
     action_run_id,
     bound_task_pr,
+    candidate_check_status,
     candidate_ci_status,
     candidate_pr_observation,
     infer_repo_slug,
@@ -6855,13 +6856,17 @@ CHAIR_CI_RECOVERY_RESERVE = 2
 
 def candidate_ci_recovery_ready(record: dict[str, Any]) -> bool:
     """Structurally explicit-positive: eligible recovery context (identity,
-    retained handoff, exactly one open blocker) whose board CI evidence is
-    success for that exact candidate. No free text is inspected."""
+    retained handoff, exactly one open blocker) whose board CI evidence allows
+    review of that exact candidate: a passing full check, or a passing quick
+    check with the full check still to come. No free text is inspected."""
     recovery = record.get("candidate_ci_recovery")
     task = record.get("task") or {}
     return (
         isinstance(recovery, dict)
-        and str(task.get("ci_status") or "").lower() == "success"
+        and (
+            task.get("ci_status") == "success"
+            or (task.get("ci_status") == "queued" and task.get("quick_check_status") == "success")
+        )
         and task.get("ci_sha") == recovery["candidate_sha"]
     )
 
@@ -8503,10 +8508,11 @@ def apply_chair_parent_resume_action(
 def candidate_ci_recovery_observation_succeeded(observation: dict[str, Any]) -> tuple[bool, str]:
     """Stricter than candidate_ci_status, for explicit CI recovery only.
 
-    candidate_ci_status maps MERGED to success and accepts SKIPPED/NEUTRAL
-    workflow runs; it also passes when no Actions run exists at all. Recovery
-    needs an OPEN PR whose own workflow runs each completed with SUCCESS and
-    produced at least one SUCCESS job row for this head.
+    candidate_ci_status accepts MERGED PRs and SKIPPED/NEUTRAL workflow runs;
+    it also passes when no Actions run exists at all. Recovery needs an OPEN PR
+    whose own workflow runs each completed with SUCCESS and produced at least
+    one SUCCESS job row for this head. This restores review, not merge: the
+    full check may still be outstanding.
     """
     if str(observation.get("state") or "").upper() != "OPEN":
         return False, ""
@@ -8577,9 +8583,12 @@ def apply_chair_candidate_ci_resume_action(
         ):
             return False
         succeeded, ci_url = candidate_ci_recovery_observation_succeeded(observation)
+        if not succeeded:
+            return False
+        checks = candidate_check_status(repo, observation)
     except (GitHubBusError, ValueError, TypeError):
         return False
-    if not succeeded:
+    if checks["ci_status"] not in {"success", "queued"}:
         return False
     message = brief_reason_text(f"Chairman restored review after candidate CI recovered: {chair_reason}", max_length=280)
     # The board transaction re-checks identity, handoff and blocker set under its lock.
@@ -8599,7 +8608,10 @@ def apply_chair_candidate_ci_resume_action(
             "TASK_RESUME_DEPENDENCY_DONE_STATUSES": json.dumps(sorted(dependency_done_statuses)),
             "CANDIDATE_HEAD_SHA": identity["candidate_sha"],
             "CANDIDATE_BRANCH": identity["candidate_branch"],
-            "CANDIDATE_CI_STATUS": "success",
+            "CANDIDATE_CI_STATUS": checks["ci_status"],
+            "CANDIDATE_QUICK_CHECK_STATUS": checks["quick"]["status"],
+            "CANDIDATE_FULL_CHECK_STATUS": checks["full"]["status"],
+            "CANDIDATE_FULL_CHECK_URL": checks["full"]["url"],
             "PR_URL": identity["pr_url"],
             "CI_RUN_URL": ci_url,
         },

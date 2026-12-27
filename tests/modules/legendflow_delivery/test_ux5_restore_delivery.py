@@ -268,3 +268,48 @@ def test_acceptance_veto_precedes_outbox_commit(m09, monkeypatch):
     m09["clock"].advance(60)
     assert worker.run_once("retry", TENANT).accepted == 1
     port.send.assert_called_once()
+
+
+def test_second_confirmation_matches_bound_reference_without_key_echo(m09, operator):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service, port = m09["service"], m09["channel_send"]
+    row, = service.repository.snapshot().deliveries.values()
+    port.queue(row.provider_idempotency_key, SendOutcome("timeout"))
+    port.send = Mock(wraps=port.send)
+    assert DispatchWorker(service).run_once("timeout", TENANT).unknown == 1
+    port.lookup = Mock(return_value=SendOutcome("accepted", "original-ref"))
+    for index in range(2):
+        row, = service.repository.snapshot().deliveries.values()
+        service.reconcile_delivery(operator, row.id, {"reason_code": "verify"},
+                                   expected_version=row.version, idempotency_key=f"verify-original-{index}")
+    attempts = service.repository.snapshot().attempts.values()
+    assert sum(a.outcome == "accepted" for a in attempts) == 2
+    assert port.lookup.call_count == 2
+    port.send.assert_called_once()
+
+
+@pytest.mark.parametrize("invalid", ["   ", 7, "x" * 201, None])
+def test_invalid_send_reference_requires_keyed_confirmation(m09, invalid):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    service = m09["service"]
+    backup = service.repository.snapshot()
+    original, = backup.deliveries.values()
+    key = original.provider_idempotency_key
+    port = service.channel_send
+    port.send = Mock(return_value=SendOutcome("accepted", invalid, idempotency_key=key))
+    port.lookup = Mock(side_effect=[SendOutcome("accepted", invalid, idempotency_key=key),
+                                    SendOutcome("accepted", "real-ref", idempotency_key=key)])
+    worker = DispatchWorker(service)
+    assert worker.run_once("first", TENANT).unknown == 1
+    row, = service.repository.snapshot().deliveries.values()
+    assert row.provider_message_ref is None
+    service.repository.replace_for_test(backup)
+    assert worker.run_once("restore", TENANT).accepted == 1
+    row, = service.repository.snapshot().deliveries.values()
+    assert row.provider_message_ref == "real-ref"
+    assert port.lookup.call_count == 2
+    port.send.assert_called_once()

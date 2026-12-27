@@ -65,10 +65,17 @@ def client(issuer, service):
         yield client
 
 
-def reject(client, path, method, url, status, code, **kwargs):
+def reject(client, path, method, url, status, code, *, clarification=False, **kwargs):
     before = snapshot(path)
     response = client.request(method, url, **kwargs)
-    assert snapshot(path) == before
+    if clarification:
+        after = snapshot(path)
+        assert after[:3] == before[:3]
+        assert after[3][:-1] == before[3] and after[4][:-1] == before[4]
+        assert json.loads(after[3][-1][4])["action"] == "record_clarification"
+        assert after[4][-1][4] == "pricing.clarification"
+    else:
+        assert snapshot(path) == before
     assert response.status_code == status, response.text
     assert response.json().get("code") == code, response.text
     assert response.headers["cache-control"] == "no-store"
@@ -111,7 +118,7 @@ def test_verified_receipt_must_match_current_terms(client, sources, path, approv
         sources.now = END
     else:
         sources.receipts["accept"] = replace(sources.receipts["accept"], quote_digest="0" * 64)
-    reject(client, path, "POST", RECEIPTS, 409, "QUOTE_DECISION_INVALID",
+    reject(client, path, "POST", RECEIPTS, 409, "QUOTE_DECISION_INVALID", clarification=late,
            headers=headers("adapter", ACCEPT), json=ACCEPT.payload)
 
 

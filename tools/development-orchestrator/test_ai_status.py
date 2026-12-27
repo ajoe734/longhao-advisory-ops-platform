@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -142,6 +143,7 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
         env = {"AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": task["candidate_sha"],
                "CANDIDATE_CI_STATUS": ci,
                "CI_RUN_URL": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/38827374483",
+               **({"CANDIDATE_FULL_CHECK_STATUS": "success"} if ci == "success" else {}),
                **observation}
         with mock.patch.dict(os.environ, env, clear=True):
             ai_status.command_reconcile_candidate(state, [task["id"]])
@@ -174,9 +176,13 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                 self.assert_review(state)
                 task = state["tasks"][0]
                 allowed = {"status", "ci_status", "ci_sha", "ci_run_url", "last_update", "next"}
+                if ci == "success":
+                    allowed.add("full_check_status")
                 self.assertEqual({k: v for k, v in task.items() if k not in allowed},
                                  {k: v for k, v in before.items() if k not in allowed})
                 self.assertEqual(task["ci_status"], ci)
+                if ci == "success":
+                    self.assertEqual(task["full_check_status"], "success")
                 self.assertEqual(task["ci_sha"], before["candidate_sha"])
                 self.assertEqual((state["handoffs"], state["blockers"]), routing)
                 self.assertFalse(any(c.args[0]["type"] == "candidate_approved" for c in self.log.call_args_list))
@@ -267,6 +273,7 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
             self.assertNotIn("candidate_review_handoff", task)
             self.assertNotIn("candidate_sha", task)
             with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "CANDIDATE_CI_STATUS": "success",
+                                             "CANDIDATE_FULL_CHECK_STATUS": "success",
                                              "CANDIDATE_HEAD_SHA": FROZEN_C073_TASK["candidate_sha"]}, clear=True):
                 ai_status.command_reconcile_candidate(state, [task["id"]])
             self.assertEqual(task["status"], "in_progress")
@@ -392,7 +399,8 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
                     executor.execute("progress", [task["id"], "Stale owner generation rejected"])
             for ci in ("failure", "queued", "running", "success"):
                 with mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": task["candidate_sha"],
-                                                 "CANDIDATE_CI_STATUS": ci}, clear=True):
+                                                 "CANDIDATE_CI_STATUS": ci,
+                                                 **({"CANDIDATE_FULL_CHECK_STATUS": "success"} if ci == "success" else {})}, clear=True):
                     executor.execute("reconcile-candidate", [task["id"]])
             self.assert_review(state)
             reviewer_env = {"AI_NAME": "Claude2", "ORCH_DISPATCH_AGENT": "Claude2", "ORCH_DISPATCH_ROLE": "reviewer",
@@ -685,7 +693,8 @@ class CandidateLifecycleTest(unittest.TestCase):
         task = self.task(state)
         task.update(status="integrating", candidate_sha="abc123", candidate_branch="codex/task-001")
         observation = {"AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": "abc123",
-                       "CANDIDATE_CI_STATUS": "success", "MERGE_SHA": "merge456"}
+                       "CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success",
+                       "MERGE_SHA": "merge456"}
         with mock.patch.dict(os.environ, observation, clear=True):
             ai_status.command_reconcile_candidate(state, ["TASK-001"])
         self.assertEqual(task["status"], "review")
@@ -724,6 +733,137 @@ class CandidateLifecycleTest(unittest.TestCase):
         self.assertNotIn("ci_sha", task)
 
     @mock.patch.object(ai_status, "append_log")
+    def test_the_board_shows_both_checks_and_takes_success_only_from_the_full_one(self, _log: mock.Mock) -> None:
+        state = self.state()
+        task = self.task(state)
+        task.update(status="integrating", candidate_sha="abc123", candidate_branch="codex/task-001",
+                    reviewed_sha="abc123")
+        base = {"AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": "abc123", "CANDIDATE_QUICK_CHECK_STATUS": "success"}
+
+        def reconcile(**env: str) -> None:
+            with mock.patch.dict(os.environ, {**base, **env}, clear=True):
+                ai_status.command_reconcile_candidate(state, ["TASK-001"])
+
+        def listed() -> str:
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                ai_status.command_list(state, [])
+            return output.getvalue()
+
+        self.assertNotIn("quick=", listed())
+        # First observation without full_check_status cannot claim success or record a merge.
+        before = copy.deepcopy(task)
+        with self.assertRaisesRegex(SystemExit, "while the full check is missing"):
+            reconcile(CANDIDATE_CI_STATUS="success", MERGE_SHA="fedcba")
+        self.assertEqual(task, before)
+        reconcile(CANDIDATE_CI_STATUS="queued", CANDIDATE_FULL_CHECK_STATUS="not_started")
+        self.assertIn("quick=success full=not_started", listed())
+        # Neither the observation nor a caller that leaves the full check out can claim a pass.
+        for full in ("not_started", "requested", "running", "cancelled", "incomplete", "unknown", ""):
+            before = copy.deepcopy(task)
+            with self.subTest(full=full), self.assertRaisesRegex(SystemExit, "while the full check is"):
+                reconcile(CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS=full, MERGE_SHA="fedcba")
+            self.assertEqual(task, before)
+        with self.assertRaisesRegex(SystemExit, "full_check_status must be one of"):
+            reconcile(CANDIDATE_CI_STATUS="queued", CANDIDATE_FULL_CHECK_STATUS="green")
+        reconcile(CANDIDATE_CI_STATUS="success", CANDIDATE_FULL_CHECK_STATUS="success",
+                  CANDIDATE_FULL_CHECK_URL="https://example.test/runs/9")
+        self.assertEqual((task["ci_status"], task["full_check_run_url"]), ("success", "https://example.test/runs/9"))
+
+        # Merge without re-sending CI envs succeeds only when same-SHA full_check_status is already success.
+        missing_full = copy.deepcopy(task)
+        missing_full.pop("full_check_status", None)
+        missing_state = {"tasks": [missing_full], "blockers": [], "handoffs": []}
+        with mock.patch.dict(os.environ, {**base, "MERGE_SHA": "fedcba"}, clear=True):
+            with self.assertRaisesRegex(SystemExit, "successful full check for the same candidate SHA"):
+                ai_status.command_reconcile_candidate(missing_state, ["TASK-001"])
+        self.assertNotIn("merge_sha", missing_full)
+
+        merged_task = copy.deepcopy(task)
+        merged_state = {"tasks": [merged_task], "blockers": [], "handoffs": []}
+        with mock.patch.dict(os.environ, {**base, "MERGE_SHA": "fedcba"}, clear=True):
+            ai_status.command_reconcile_candidate(merged_state, ["TASK-001"])
+        self.assertEqual(merged_task["merge_sha"], "fedcba")
+
+        reconcile(CANDIDATE_HEAD_SHA="def456")
+        self.assertEqual(task["status"], "in_progress")
+        for field in ai_status.CANDIDATE_CHECK_FIELDS.values():
+            self.assertNotIn(field, task)
+
+    @mock.patch.object(ai_status, "append_log")
+    def test_first_time_success_requires_matching_head_and_respects_expected_generation(self, _log: mock.Mock) -> None:
+        full_sha = "a" * 40
+        state = self.state()
+        task = self.task(state)
+        task.update(
+            status="integrating",
+            candidate_sha=full_sha,
+            candidate_branch="codex/task-001",
+            reviewed_sha=full_sha,
+            candidate_generation="new-gen",
+        )
+        # Missing CANDIDATE_HEAD_SHA rejected for either CI success or full-check success.
+        for env in (
+            {"CANDIDATE_CI_STATUS": "success", "CANDIDATE_FULL_CHECK_STATUS": "success"},
+            {"CANDIDATE_FULL_CHECK_STATUS": "success"},
+        ):
+            before = copy.deepcopy(task)
+            with self.subTest(env=env), mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", **env}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "CANDIDATE_HEAD_SHA is required"):
+                    ai_status.command_reconcile_candidate(state, ["TASK-001"])
+            self.assertEqual(task, before)
+
+        # Ambiguous/short prefix head is also rejected for first-time success.
+        before = copy.deepcopy(task)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AI_NAME": "Supervisor",
+                "CANDIDATE_HEAD_SHA": "a",
+                "CANDIDATE_CI_STATUS": "success",
+                "CANDIDATE_FULL_CHECK_STATUS": "success",
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(SystemExit, "must match candidate_sha"):
+                ai_status.command_reconcile_candidate(state, ["TASK-001"])
+        self.assertEqual(task, before)
+
+        # Stale EXPECTED_CANDIDATE_GENERATION with a different head is a no-op.
+        before = copy.deepcopy(task)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AI_NAME": "Supervisor",
+                "EXPECTED_CANDIDATE_GENERATION": "old-gen",
+                "CANDIDATE_HEAD_SHA": "b" * 40,
+            },
+            clear=True,
+        ):
+            ai_status.command_reconcile_candidate(state, ["TASK-001"])
+        self.assertEqual(task, before)
+
+        # Positive control: explicit matching head succeeds, then MERGE_SHA reuses confirmed success.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AI_NAME": "Supervisor",
+                "CANDIDATE_HEAD_SHA": full_sha,
+                "CANDIDATE_CI_STATUS": "success",
+                "CANDIDATE_FULL_CHECK_STATUS": "success",
+            },
+            clear=True,
+        ):
+            ai_status.command_reconcile_candidate(state, ["TASK-001"])
+        self.assertEqual((task["ci_sha"], task["ci_status"], task["full_check_status"]), (full_sha, "success", "success"))
+        with mock.patch.dict(
+            os.environ,
+            {"AI_NAME": "Supervisor", "MERGE_SHA": "e" * 40},
+            clear=True,
+        ):
+            ai_status.command_reconcile_candidate(state, ["TASK-001"])
+        self.assertEqual((task["status"], task["merge_sha"]), ("done", "e" * 40))
+
+    @mock.patch.object(ai_status, "append_log")
     def test_merge_waits_for_required_acceptance_before_done(self, _log: mock.Mock) -> None:
         state = self.state(required_acceptance=["staging_signoff"])
         task = self.task(state)
@@ -739,6 +879,7 @@ class CandidateLifecycleTest(unittest.TestCase):
             "AI_NAME": "Supervisor",
             "CANDIDATE_HEAD_SHA": "abc123",
             "CANDIDATE_CI_STATUS": "success",
+            "CANDIDATE_FULL_CHECK_STATUS": "success",
             "MERGE_SHA": "fedcba",
         }
         with mock.patch.dict(os.environ, env, clear=True):
@@ -825,6 +966,7 @@ class CandidateLifecycleTest(unittest.TestCase):
             "AI_NAME": "Supervisor",
             "CANDIDATE_HEAD_SHA": "abc123",
             "CANDIDATE_CI_STATUS": "success",
+            "CANDIDATE_FULL_CHECK_STATUS": "success",
             "MERGE_SHA": "fedcba",
         }
 
@@ -853,7 +995,8 @@ class CandidateLifecycleTest(unittest.TestCase):
                           "acceptance_evidence": {"operational": "existing independently reviewed evidence"}}
                 state["tasks"].append(parent)
                 before = copy.deepcopy(parent)
-                env = {"AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": "abc123", "CANDIDATE_CI_STATUS": "success", "MERGE_SHA": "fedcba"}
+                env = {"AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": "abc123", "CANDIDATE_CI_STATUS": "success",
+                       "CANDIDATE_FULL_CHECK_STATUS": "success", "MERGE_SHA": "fedcba"}
                 with mock.patch.dict(os.environ, env, clear=True):
                     ai_status.command_reconcile_candidate(state, ["TASK-001", "Historical helper merged"])
                 self.assertEqual(helper["status"], "done")
@@ -1086,7 +1229,8 @@ class CandidateLifecycleTest(unittest.TestCase):
         self.assertEqual(len(task["acceptance_review_history"]), 1)
 
         # Same-SHA success CI transitions back to review while keeping history
-        with mock.patch.dict(os.environ, {**env, "CANDIDATE_CI_STATUS": "success"}, clear=True):
+        with mock.patch.dict(os.environ, {**env, "CANDIDATE_CI_STATUS": "success",
+                                          "CANDIDATE_FULL_CHECK_STATUS": "success"}, clear=True):
             ai_status.command_reconcile_candidate(state, ["TASK-001", "CI recovered"])
         self.assertEqual(task["status"], "review")
         self.assertNotIn("acceptance_review_request", task)
@@ -1308,7 +1452,8 @@ class CandidateLifecycleTest(unittest.TestCase):
                     "PR_URL": task["pr_url"],
                     "CI_RUN_URL": task["ci_run_url"],
                 }
-                with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": "success"}, clear=True):
+                with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": "success",
+                                                  "CANDIDATE_FULL_CHECK_STATUS": "success"}, clear=True):
                     ai_status.command_reconcile_candidate(state, ["TASK-001", "CI success"])
                 with mock.patch.dict(os.environ, {**base_env, "CANDIDATE_CI_STATUS": ci_status, "CI_RUN_URL": ""}, clear=True):
                     ai_status.command_reconcile_candidate(state, ["TASK-001", f"CI {ci_status}"])
@@ -1335,6 +1480,7 @@ class CandidateLifecycleTest(unittest.TestCase):
                 "PR_URL": task["pr_url"],
                 "CI_RUN_URL": task["ci_run_url"],
                 "CANDIDATE_CI_STATUS": "success",
+                "CANDIDATE_FULL_CHECK_STATUS": "success",
             }
             with mock.patch.dict(os.environ, env, clear=True):
                 ai_status.command_reconcile_candidate(state, ["TASK-001", "CI success"])
@@ -1635,6 +1781,7 @@ class CandidateLifecycleTest(unittest.TestCase):
                     "AI_NAME": "Supervisor",
                     "CANDIDATE_HEAD_SHA": next_sha,
                     "CANDIDATE_CI_STATUS": "success",
+                    "CANDIDATE_FULL_CHECK_STATUS": "success",
                     "MERGE_SHA": "merge-222",
                 }
                 with mock.patch.dict(os.environ, env_reconcile, clear=True):
@@ -1864,6 +2011,7 @@ class CandidateCiResumeTransactionTests(unittest.TestCase):
             "TASK_RESUME_DEPENDS_ON_JSON": "[]", "TASK_RESUME_DEPENDENCY_DONE_STATUSES": '["done"]',
             "CANDIDATE_HEAD_SHA": self.task["candidate_sha"], "CANDIDATE_BRANCH": self.task["candidate_branch"],
             "PR_URL": self.task["pr_url"], "CANDIDATE_CI_STATUS": "success",
+            "CANDIDATE_FULL_CHECK_STATUS": "success",
         }
 
     def execute(self, command: str, *args: str, env: dict | None = None) -> None:
@@ -1888,6 +2036,14 @@ class CandidateCiResumeTransactionTests(unittest.TestCase):
         resumed = [row for row in logs if row["type"] == "blocked_task_resumed"]
         self.assertEqual([row.get("resume_basis") for row in resumed], ["candidate_ci_recovered"])
         self.assertFalse(any(row["type"] in {"candidate_approved", "handoff"} for row in logs))
+
+    def test_a_recovered_quick_check_restores_review_without_claiming_the_full_check(self) -> None:
+        self.execute("resume-blocked", "in_progress", "Quick check recovered", env={
+            **self.env, "CANDIDATE_CI_STATUS": "queued", "CANDIDATE_QUICK_CHECK_STATUS": "success",
+            "CANDIDATE_FULL_CHECK_STATUS": "not_started"})
+        task = json.loads(self.path.read_text())["tasks"][0]
+        self.assertEqual((task["status"], task["ci_status"], task["quick_check_status"], task["full_check_status"]),
+                         ("review", "queued", "success", "not_started"))
 
     def test_stale_generation_invalid_handoff_failure_and_wrong_actor_do_not_write(self) -> None:
         for kind in ("generation", "handoff", "failure", "branch", "head", "pr", "owner", "external_gate",

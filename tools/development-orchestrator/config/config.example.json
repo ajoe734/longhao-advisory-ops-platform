@@ -118,6 +118,12 @@
     "auto_merge": {
       "enabled": true
     },
+    "full_check": {
+      "enabled": true,
+      "run_appear_timeout_seconds": 300,
+      "max_attempts": 6,
+      "retry_backoff_seconds": [60, 120, 300, 600, 1800]
+    },
     "close_resolved_issues": true,
     "labels": {
       "review": ["pantheon-bus", "pantheon-review"],

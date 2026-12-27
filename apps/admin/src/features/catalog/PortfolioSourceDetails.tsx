@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { isPublished } from "./modelStatus";
+import { isPublished, revisionLabel } from "./modelStatus";
 import type { HistoryAction, ListingState, PortfolioCatalogRecord, ReviewAction, SourceRef } from "./types";
 
 const sources: [string, string][] = [
@@ -80,6 +80,26 @@ function integrityLabel(code: string) {
   const label = sources.find(([name]) => name === source)?.[1];
   if (label) return `${label}來源引用無效（${code}）`;
   return Object.hasOwn(integrity, code) ? `${integrity[code]}（${code}）` : shown(code);
+}
+
+/** Both screens follow the blocking receipt selected by the server, even for a late older source. */
+export function SourceChangeNotice({ record, records }: {
+  record: PortfolioCatalogRecord; records: PortfolioCatalogRecord[];
+}) {
+  const change = record.source_change;
+  if (!change) return null;
+  const source = records.find(row => row.id === change.record_id && row.tenant_id === record.tenant_id &&
+    row.portfolio_ref === record.portfolio_ref);
+  if (source?.listing_state === "quarantined") {
+    return <div role="alert" data-state="source-quarantined" className="catalog-boundary">
+      <strong>來源隔離</strong>，{revisionLabel(change)} 於 {formatTime(change.received_at)} 收件。
+      {source.integrity_codes.map(integrityLabel).join("、")}。未補證前不能核定或恢復服務。請來源人員補證，再核對完整新版。
+    </div>;
+  }
+  return <div role="alert" data-state="source-changed" className="catalog-boundary">
+    <strong>送審後來源已變更</strong>，{revisionLabel(change)} 於 {formatTime(change.received_at)} 收件。
+    本版不能核定。請先比對來源與展示權利，再審查新版。原審查理由保留。
+  </div>;
 }
 
 export function sourceGaps(record: PortfolioCatalogRecord): string[] {
