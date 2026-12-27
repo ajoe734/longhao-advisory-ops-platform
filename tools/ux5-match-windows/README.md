@@ -26,7 +26,7 @@
 |UC-03-A-N01|phase_1_eligible|適合度審查員、業務|按「查看可申辦服務」、開抽屜核對依據、切 `sales` 至客戶 360 查可申辦服務|篩出合資格組合；抽屜列原因與版本；業務唯讀且無原因|`僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。,符合資格 · 符合該次評估規則,有可申辦的既有組合,最終選擇由會員在網站決定，業務不能解除限制。`|
 |AUTH-DENIED|phase_1_eligible|業務|在評估頁切至 `sales`|回 403 且清除原客戶資料與匹配操作|`此評估不存在或不在你的授權範圍。`|
 |S03.1-stale|phase_1_eligible|適合度審查員|上游暫停 `model-a`（未 tick）後重新查詢評估|顯示結果已過期且不可供新申辦|`結果已過期,此結果不可供新申辦，請先核對目前評估。`|
-|UC-03-A-E01|phase_1_eligible|適合度審查員|按「重新評估」取得最新目錄評估並開抽屜核對|`model-a` 改列已排除，`model-b` 保留合資格；舊選配失效|`已排除 · 型錄未開放新訂閱`|
+|UC-03-A-E01|phase_1_eligible|適合度審查員|按「重新評估」取得最新目錄評估並開抽屜核對 `model-a` 與 `model-b`，另驗證舊選配失效|`model-a` 改列已排除，`model-b` 畫面與 API 皆保留合資格；舊選配 `handoff_id` 失效（結帳 409 `match_handoff_unavailable`、重選 409 `matching_selection_ineligible`）|`已排除 · 型錄未開放新訂閱,model-b,符合資格 · 符合該次評估規則`|
 |S03.2-clarifiable|phase_2_missing_data|適合度審查員|評估缺投資期限／流動需求後開 S03.2 抽屜|顯示「可釐清」且並列模型要求與客戶未答|`可釐清,投資期限：要求 至少 12 個月／客戶 尚未回答`|
 |UC-03-A-E02|phase_2_missing_data|適合度審查員|開抽屜核對缺件後按「請求釐清」，補齊有效資料後按「重新評估」|先標待釐清與已登記釐清，取得資料後重評為符合資格|`需釐清 · 客戶尚未提供投資期限,已登記釐清。,符合資格`|
 |S03.1-no_match|phase_3_no_match|適合度審查員|3 個月期限不符 12 個月要求，查詢評估與統計|顯示無匹配標題與無匹配原因分布|`目前無可提供的合適組合,無匹配原因 投資期限短於模型要求 1 人`|
@@ -37,10 +37,10 @@
 |UC-03-B-E02|phase_4_source_failure|適合度審查員|空型錄誤成 No Match 後 S03.2 送出 `report_source_failure`，再還原目錄重評|先移出統計分母（0／0），還原重評後計為 100%（1／1）|`暫時無法評估 · 型錄或固定方案來源暫不可用,0／0,100%（1／1）`|
 |S03.1-source_unavailable|phase_4_source_failure|適合度審查員|暫停來源（HTTP 503）後按「重新整理」|顯示「暫時無法評估」並保留過期前次結論|`暫時無法評估,此區資料無法取得,舊結果已過期，不可供新申辦`|
 |S03.2-existing_service_pending|phase_5_impact|適合度審查員|提高既有有效契約 `model-b` 風險後按「重新評估」並查受影響契約|顯示「既有服務待決」與受影響契約 1 件|`既有服務待決,受影響契約 1 件`|
-|UC-03-C-N01|phase_5_impact|適合度審查員|於契約影響表單送出 `propose_service_handling`（`continue`）並查看歷史評估|建議送至契約作業員且不變更契約；舊評估唯讀保留|`已保存：既有服務處理建議。規則結果與契約不變。,歷史評估 · 唯讀`|
-|UC-03-C-E02|phase_6_upgrade_denied|適合度審查員|升級申辦評估 `not_suitable` 後查詢評估與抽屜|升級評估顯示無匹配與不合適的服務，原研究服務續行|`無匹配 · 適合度未通過，停止推薦,不合適的服務`|
-|UC-03-C-E01|phase_7_overdue|適合度審查員|時鐘跨過有效期限後觸發逾期通知，再補新評估重評|顯示到期原因與逾期未重評 1，補新資料重評後恢復符合資格|`需釐清 · 投資屬性已到期或資料不足,逾期未重評 1,符合資格`|
-|RECOVERY-UNKNOWN|phase_8_recovery_unknown|適合度審查員|送出 `confirm_no_match` 回應中斷 → 查原筆 → 撤銷權限擋重播 → 恢復權限查原筆並原鍵重播|撤銷期間 0 筆 POST 且隱藏資料；恢復後原鍵重播回 `Idempotency-Replayed: true`|`結果未知,無權限或找不到評估,已保存：確認無可提供方案。規則結果與契約不變。`|
+|UC-03-C-N01|phase_5_impact|適合度審查員|於契約影響表單送出 `propose_service_handling`（`continue`）、查看歷史評估，切 `contract-operator` 開「我的工作」並比對前後契約與權益|建議送至契約作業員「我的工作」（其他角色不可見）且前後契約與權益不變；舊評估唯讀保留|`已保存：既有服務處理建議。規則結果與契約不變。,歷史評估 · 唯讀,契約處理建議・續行原服務,合成續行原服務建議`|
+|UC-03-C-E02|phase_6_upgrade_denied|適合度審查員|升級申辦評估 `not_suitable` 後開抽屜核對否決服務，再按「查詢受影響契約」核對升級申辦與原有效服務另列|升級評估顯示無匹配與不合適的服務（`leveraged_fx`），契約影響標示升級申辦不符合並將原有效 `RESEARCH_ACCESS` 契約另列，權益維持 `active`|`無匹配 · 適合度未通過，停止推薦,不合適的服務,leveraged_fx,升級申辦不符合，原契約另行判斷,未使用模型的契約 1 件，依原契約條件另行判斷。,生效中 · RESEARCH_ACCESS`|
+|UC-03-C-E01|phase_7_overdue|適合度審查員|時鐘跨過有效期限後觸發背景重評與合成逾期通知（核對通知紀錄與舊選配失效），再補新評估重評並核對不恢復舊選配|顯示到期原因與逾期未重評 1；查詢端點與世界快照確認合成逾期通知（`state=sent`、`policy_status=TBD`）、舊選配失效且原服務維持 `active`；補新資料重評恢復符合資格且不恢復舊選配|`需釐清 · 投資屬性已到期或資料不足,逾期未重評 1,符合資格`|
+|RECOVERY-UNKNOWN|phase_8_recovery_unknown|適合度審查員|送出 `confirm_no_match` 回應中斷 → 按「查詢原筆」核對回應與畫面 → 撤銷權限擋重播（403）→ 恢復權限查原筆並原鍵重播|查詢原筆回 200 並顯示重播提示；撤銷期間 GET 403、0 筆 POST 且隱藏資料；恢復後以原鍵／原 `If-Match`／原內容重播回 200 `Idempotency-Replayed: true`|`結果未知,目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。,無權限或找不到評估,已保存：確認無可提供方案。規則結果與契約不變。`|
 
 ## 已知限制（不得列為 passed）
 
@@ -50,6 +50,11 @@
 2. `product_restrictions_no_source`：產品限制目前沒有資料來源（僅列出市場限制）。
 3. `clarification_no_attachments`：釐清說明僅能填寫文字，不能附證據檔。
 4. `overdue_notice_channel_unconnected`：逾期通知僅有合成紀錄與查詢端點，正式外部通知通道、對客範本與期限為 TBD 未接通。
+
+## 已知畫面缺口（交原卡 UX5-MATCH，不在本卡修）
+
+- **S03.2 抽屜固定標題列捲動裁切**：S03.2 抽屜（`ClarificationDrawer.tsx`）捲動時，內容會從固定標題列（`position: sticky; top: 0`）上方露出並被切字，Windows Chrome 與 Edge 兩瀏覽器皆重現（例 `phase_3_no_match-S03.2-rule_conflict-*.png`）。此為產品前端樣式問題，不在本卡修改範圍，已列報交回原卡 `UX5-MATCH`，不得寫成排版無問題。
+- **抽屜狀態檢查說明**：`S03.2-clarifiable`、`S03.2-rule_conflict`、`S03.2-waiting_customer`（及 `UC-03-*` 內的抽屜斷言）由程式固定要求 `drawer_open=true` 與 `root_inert=true`；`S03.2-existing_service_pending` 依 `ClarificationDrawer.tsx` 指引顯示在主畫面 `ContractImpactPanel`，故為 `drawer_open=false`。
 
 ## 其他卡片與外部條件
 

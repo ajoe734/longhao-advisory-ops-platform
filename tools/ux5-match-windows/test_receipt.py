@@ -67,6 +67,24 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rm.parse_manifest(bad_empty)
 
+    def test_manifest_rejects_removed_required_assertions(self):
+        doc = (rm.HERE / "README.md").read_text(encoding="utf-8")
+        for target in (
+            "不合適的服務,",
+            "leveraged_fx,",
+            "逾期未重評 1,",
+            "逾期未重評 1,符合資格",
+            "投資期限：要求 至少 12 個月／客戶 尚未回答",
+        ):
+            with self.subTest(removed=target):
+                if target == "逾期未重評 1,符合資格":
+                    bad = doc.replace(target, "逾期未重評 1")
+                else:
+                    bad = doc.replace(target, "", 1)
+                self.assertNotEqual(bad, doc)
+                with self.assertRaises(ValueError):
+                    rm.parse_manifest(bad)
+
 
 class ReceiptVerificationTests(unittest.TestCase):
     def setUp(self):
@@ -94,15 +112,19 @@ class ReceiptVerificationTests(unittest.TestCase):
             "lang": "zh-Hant",
         }
         spec = rm.manifest()
+        base_url = "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching"
         self.phases = []
+        self.world_phases = {}
         for phase_id in rm.PHASES:
             shots = []
             for row_id in rm.ROWS:
                 if spec[row_id]["phase"] != phase_id:
                     continue
+                drawer_set = spec[row_id]["drawer_assertions"]
                 for idx, text in enumerate(spec[row_id]["assertions"]):
                     fname = f"{phase_id}-{row_id}-{idx}.png"
                     (self.folder / fname).write_bytes(self.png_bytes)
+                    is_drawer = text in drawer_set
                     shots.append({
                         "row_id": row_id,
                         "file": fname,
@@ -112,59 +134,188 @@ class ReceiptVerificationTests(unittest.TestCase):
                         "visible": True,
                         "viewport": [1440, 900],
                         "horizontal_overflow": False,
-                        "drawer_open": row_id.startswith("S03.2"),
-                        "root_inert": row_id.startswith("S03.2"),
+                        "drawer_open": is_drawer,
+                        "root_inert": is_drawer,
                         "box": {"x": 20, "y": 40, "width": 300, "height": 30},
                     })
+            writes = []
+            requests = [{"method": "GET", "url": base_url, "status": 200}]
+            for w_idx, (suffix, action, outcome) in enumerate(rm.EXPECTED_PHASE_WRITES_FULL[phase_id]):
+                w = {
+                    "method": "POST",
+                    "url": f"{base_url}{suffix}",
+                    "body": json.dumps({"action": action, "reason": "合成"}, ensure_ascii=False),
+                    "match": '"2"',
+                    "key": "portfolio-matching:replay-1" if phase_id == "phase_8_recovery_unknown" else f"portfolio-matching:{phase_id}-{w_idx}",
+                }
+                if outcome == "FAILED":
+                    w["failure"] = "net::ERR_CONNECTION_RESET"
+                else:
+                    w["status"] = outcome
+                    if phase_id == "phase_8_recovery_unknown":
+                        w["replayed"] = "true"
+                writes.append(w)
+
+            if phase_id == "phase_1_eligible":
+                requests.extend(writes)
+                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/customers/c1/available-services", "status": 200})
+                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/suitability-assessments/a1", "status": 403})
+            elif phase_id == "phase_4_source_failure":
+                requests.append(writes[0])
+                requests.append({"method": "GET", "url": base_url, "status": 503})
+                requests.append({"method": "GET", "url": base_url, "status": 200})
+                requests.append(writes[1])
+            elif phase_id == "phase_5_impact":
+                requests.append(writes[0])
+                requests.append({"method": "GET", "url": f"{base_url}/contract-impact?previous_version=1&current_version=2", "status": 200})
+                requests.append(writes[1])
+                requests.append({"method": "GET", "url": "http://127.0.0.1:8000/api/v1/work-items", "status": 200})
+            elif phase_id == "phase_6_upgrade_denied":
+                requests.append({"method": "GET", "url": f"{base_url}/clarification", "status": 200})
+                requests.append({"method": "GET", "url": f"{base_url}/contract-impact?previous_version=3&current_version=4", "status": 200})
+            elif phase_id == "phase_8_recovery_unknown":
+                requests.append(writes[0])
+                requests.append({"method": "GET", "url": base_url, "status": 200})
+                requests.append({"method": "GET", "url": base_url, "status": 403})
+                requests.append({"method": "GET", "url": base_url, "status": 200})
+                requests.append(writes[1])
+            else:
+                requests.extend(writes)
+
             phase = {
                 "id": phase_id,
                 "result": "passed",
-                "writes": [
-                    {
-                        "method": "POST",
-                        "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching/evaluations",
-                        "body": '{"action":"evaluate"}',
-                        "match": '"1"',
-                        "key": f"portfolio-matching:{phase_id}",
-                        "status": 200,
-                    }
-                ],
+                "readiness_checked": True,
+                "writes": writes,
+                "requests": requests,
                 "shots": shots,
+                "errors": [],
             }
             if phase_id == "phase_8_recovery_unknown":
-                lost = {
-                    "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching/clarification",
-                    "match": '"2"',
-                    "key": "portfolio-matching:replay-1",
-                    "body": '{"action":"confirm_no_match","reason":"合成"}',
-                    "upstream_status": 200,
-                    "failure": "net::ERR_FAILED",
-                }
+                w_lost, w_replay = writes[0], writes[1]
                 phase["replay_check"] = {
                     "auth_revoked_post_count": 0,
-                    "lost": lost,
+                    "lost": {
+                        "url": w_lost["url"],
+                        "match": w_lost["match"],
+                        "key": w_lost["key"],
+                        "body": w_lost["body"],
+                        "upstream_status": 200,
+                        "failure": w_lost["failure"],
+                    },
                     "replay": {
-                        "url": lost["url"],
-                        "match": lost["match"],
-                        "key": lost["key"],
-                        "body": lost["body"],
+                        "url": w_replay["url"],
+                        "match": w_replay["match"],
+                        "key": w_replay["key"],
+                        "body": w_replay["body"],
                         "status": 200,
                         "replayed": "true",
                     },
                 }
             self.phases.append(phase)
+            self.world_phases[phase_id] = self._make_world_phase(phase_id)
         self.limitations = [dict(item) for item in rm.KNOWN_LIMITATIONS]
 
-    def _write_and_verify(self, *, rows=None, allow_item_failures=False):
-        world = json.dumps({"binding": self.binding, "phases": {}}).encode("utf-8")
+    def _make_world_phase(self, phase_id: str) -> dict[str, object]:
+        base_contracts = [{"contract_id": "contract-b", "version": 2, "status": "effective"}]
+        base_entitlements = [
+            {"contract_id": "contract-a", "service_code": "RESEARCH_ACCESS", "state": "active", "version": 1},
+            {"contract_id": "contract-b", "service_code": "model_signal_subscription", "state": "active", "version": 1},
+        ]
+        wp: dict[str, object] = {
+            "phase_id": phase_id,
+            "extra": {},
+            "counts": {"runs": 2, "clarifications": 1, "judgements": 3, "receipts": 1, "overdue_notices": 0},
+            "contracts": base_contracts,
+            "entitlements": base_entitlements,
+            "contract_work_items": [],
+            "non_contract_operator_handling_items": [],
+            "overdue_notices": [],
+        }
+        if phase_id == "phase_1_eligible":
+            wp["extra"] = {
+                "old_handoff_id": "handoff-old-1",
+                "old_handoff_check": {
+                    "old_handoff_id": "handoff-old-1",
+                    "member_handoff_id": None,
+                    "member_candidates": ["model-b"],
+                    "checkout_status": 409,
+                    "checkout_code": "match_handoff_unavailable",
+                    "select_paused_status": 409,
+                    "select_paused_code": "matching_selection_ineligible",
+                },
+            }
+        elif phase_id == "phase_3_no_match":
+            wp["extra"] = {"correction_id": "corr-1"}
+        elif phase_id == "phase_5_impact":
+            wp["extra"] = {
+                "model_b_contract_id": "contract-b",
+                "contracts_before_proposal": list(base_contracts),
+                "contracts_after_proposal": list(base_contracts),
+                "entitlements_before_proposal": list(base_entitlements),
+                "entitlements_after_proposal": list(base_entitlements),
+            }
+            wp["contract_work_items"] = [
+                {
+                    "work_item_id": "matching-handling:contract-b",
+                    "title": "契約處理建議・續行原服務",
+                    "reason": "第 2 次評估・合成續行原服務建議",
+                }
+            ]
+        elif phase_id == "phase_6_upgrade_denied":
+            wp["extra"] = {"upgrade_application_id": "upgrade-app-1"}
+        elif phase_id == "phase_7_overdue":
+            wp["counts"]["overdue_notices"] = 1
+            wp["overdue_notices"] = [
+                {
+                    "state": "sent",
+                    "suspended_scope": "new_matching_recommendations",
+                    "continuing_services": ["RESEARCH_ACCESS"],
+                    "policy_status": "TBD",
+                }
+            ]
+            wp["extra"] = {
+                "old_handoff_id": "handoff-ov-1",
+                "overdue_verification": {
+                    "overdue_notices_status": 200,
+                    "member_overdue_notices_status": 200,
+                    "overdue_notice_count": 1,
+                    "notice_state": "sent",
+                    "member_handoff_id": None,
+                    "old_handoff_checkout_status": 409,
+                    "old_handoff_checkout_code": "match_handoff_unavailable",
+                },
+                "post_renewal_handoff_check": {
+                    "member_handoff_id": None,
+                    "checkout_status": 409,
+                    "checkout_code": "match_handoff_unavailable",
+                },
+            }
+        elif phase_id == "phase_8_recovery_unknown":
+            wp["counts"] = {"runs": 1, "clarifications": 0, "judgements": 1, "receipts": 1, "overdue_notices": 0}
+        return wp
+
+    def _write_and_verify(
+        self,
+        *,
+        rows=None,
+        allow_item_failures=False,
+        world_phases=None,
+        phases=None,
+        scope="full",
+    ):
+        binding = dict(self.binding, scope=scope)
+        active_phases = self.phases if phases is None else phases
+        active_world_phases = self.world_phases if world_phases is None else world_phases
+        world = json.dumps({"binding": binding, "phases": active_world_phases}, ensure_ascii=False).encode("utf-8")
         (self.folder / "match-world.json").write_bytes(world)
         trace = {
-            "binding": self.binding,
+            "binding": binding,
             "browser": self.browser,
             "world_sha256": hashlib.sha256(world).hexdigest(),
             "known_limitations": self.limitations,
-            "phases": self.phases,
-            "rows": rm.compute_rows(self.phases) if rows is None else rows,
+            "phases": active_phases,
+            "rows": rm.compute_rows(active_phases, scope=scope) if rows is None else rows,
         }
         raw = json.dumps(trace, ensure_ascii=False).encode("utf-8")
         (self.folder / "receipt.json").write_bytes(raw)
@@ -177,7 +328,7 @@ class ReceiptVerificationTests(unittest.TestCase):
             run_id="ci-123-1",
             attempt="1",
             digest=digest,
-            scope="full",
+            scope=scope,
             allow_item_failures=allow_item_failures,
         )
 
@@ -254,6 +405,173 @@ class ReceiptVerificationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write_and_verify()
         rc["replay"]["key"] = rc["lost"]["key"]
+
+    def test_rejects_f2_counterexamples(self):
+        # 1. Empty match-world phases
+        with self.assertRaises(ValueError):
+            self._write_and_verify(world_phases={})
+
+        # 2. phase_5 contract_work_items cleared
+        wp5 = self.world_phases["phase_5_impact"]
+        old_wi = wp5["contract_work_items"]
+        wp5["contract_work_items"] = []
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp5["contract_work_items"] = old_wi
+
+        # 3. phase_5 contracts changed after proposal or entitlements cleared
+        old_after = wp5["extra"]["contracts_after_proposal"]
+        wp5["extra"]["contracts_after_proposal"] = [{"contract_id": "contract-b", "version": 9, "status": "terminated"}]
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp5["extra"]["contracts_after_proposal"] = old_after
+        old_ent5 = wp5["entitlements"]
+        wp5["entitlements"] = []
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp5["entitlements"] = old_ent5
+
+        # 4. phase_6 entitlements cleared
+        wp6 = self.world_phases["phase_6_upgrade_denied"]
+        old_ent6 = wp6["entitlements"]
+        wp6["entitlements"] = []
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp6["entitlements"] = old_ent6
+
+        # 5. phase_7 overdue_notices cleared
+        wp7 = self.world_phases["phase_7_overdue"]
+        old_notices = wp7["overdue_notices"]
+        wp7["overdue_notices"] = []
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp7["overdue_notices"] = old_notices
+
+        # 6. phase_7 post_renewal_handoff_check missing or status != 409
+        old_post = wp7["extra"]["post_renewal_handoff_check"]
+        wp7["extra"]["post_renewal_handoff_check"] = {**old_post, "checkout_status": 201}
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        del wp7["extra"]["post_renewal_handoff_check"]
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp7["extra"]["post_renewal_handoff_check"] = old_post
+
+        # 7. phase_1 old_handoff_check missing or status != 409
+        wp1 = self.world_phases["phase_1_eligible"]
+        old_chk1 = wp1["extra"]["old_handoff_check"]
+        wp1["extra"]["old_handoff_check"] = {**old_chk1, "checkout_status": 201}
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        del wp1["extra"]["old_handoff_check"]
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        wp1["extra"]["old_handoff_check"] = old_chk1
+
+        # 8. All writes deleted
+        old_writes0 = self.phases[0]["writes"]
+        self.phases[0]["writes"] = []
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        self.phases[0]["writes"] = old_writes0
+
+        # 9. Writes status changed to 500
+        old_status = self.phases[0]["writes"][0]["status"]
+        self.phases[0]["writes"][0]["status"] = 500
+        self.phases[0]["requests"][1]["status"] = 500
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        self.phases[0]["writes"][0]["status"] = old_status
+        self.phases[0]["requests"][1]["status"] = old_status
+
+        # 10. phase_8 extra POST with different key
+        p8 = self.phases[-1]
+        extra_post = {**p8["writes"][1], "key": "portfolio-matching:extra-key"}
+        p8["writes"].append(extra_post)
+        p8["requests"].append(extra_post)
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        p8["writes"].pop()
+        p8["requests"].pop()
+
+        # 11. phase_8 replay_check mismatches writes
+        old_w0_key = p8["writes"][0]["key"]
+        p8["writes"][0]["key"] = "portfolio-matching:tampered"
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        p8["writes"][0]["key"] = old_w0_key
+
+        # 12. Passed phase carries page errors
+        self.phases[0]["errors"] = ["ReferenceError: boom"]
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        self.phases[0]["errors"] = []
+
+        # 13. Passed phase has readiness_checked = False
+        self.phases[0]["readiness_checked"] = False
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        self.phases[0]["readiness_checked"] = True
+
+        # 14. S03.2 drawer rows must have drawer_open=True
+        for row_id in ("S03.2-clarifiable", "S03.2-rule_conflict", "S03.2-waiting_customer"):
+            with self.subTest(drawer_row=row_id):
+                shot = next(s for p in self.phases for s in p["shots"] if s["row_id"] == row_id)
+                shot["drawer_open"] = False
+                with self.assertRaises(ValueError):
+                    self._write_and_verify()
+                shot["drawer_open"] = True
+
+    def test_rejects_f4_request_counterexamples(self):
+        # 15. Missing AUTH-DENIED GET 403
+        p1 = self.phases[0]
+        old_reqs1 = list(p1["requests"])
+        p1["requests"] = [r for r in old_reqs1 if r.get("status") != 403]
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        p1["requests"] = old_reqs1
+
+        # 16. Missing source GET 503
+        p4 = next(p for p in self.phases if p["id"] == "phase_4_source_failure")
+        old_reqs4 = list(p4["requests"])
+        p4["requests"] = [r for r in old_reqs4 if r.get("status") != 503]
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        p4["requests"] = old_reqs4
+
+        # 17. Missing lookup GET 200 or revoked GET 403 in phase_8
+        p8 = self.phases[-1]
+        old_reqs8 = list(p8["requests"])
+        p8["requests"] = [r for r in old_reqs8 if r.get("status") != 403]
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        p8["requests"] = [r for i, r in enumerate(old_reqs8) if i != 2]
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        p8["requests"] = old_reqs8
+
+        # 18. Authorization key leaked in requests
+        p1["requests"][0]["authorization"] = "Bearer secret"
+        with self.assertRaises(ValueError):
+            self._write_and_verify()
+        del p1["requests"][0]["authorization"]
+
+    def test_pilot_scope_positive_and_negative(self):
+        p1 = json.loads(json.dumps(self.phases[0]))
+        p1["shots"] = [s for s in p1["shots"] if s["row_id"] == "S03.1-eligible"]
+        p1["writes"] = p1["writes"][:1]
+        p1["requests"] = [
+            {"method": "GET", "url": "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching", "status": 200},
+            p1["writes"][0],
+        ]
+        wp1 = {"phase_id": "phase_1_eligible", "extra": {}, "counts": {"runs": 1}, "entitlements": []}
+        self._write_and_verify(phases=[p1], world_phases={"phase_1_eligible": wp1}, scope="pilot")
+
+        # Extra write in pilot must fail.
+        p1["writes"].append(dict(p1["writes"][0], key="portfolio-matching:extra"))
+        p1["requests"].append(p1["writes"][-1])
+        with self.assertRaises(ValueError):
+            self._write_and_verify(phases=[p1], world_phases={"phase_1_eligible": wp1}, scope="pilot")
 
     def test_failed_phase_requires_first_failed_step_and_allows_integrity_check(self):
         self.phases[0]["result"] = "failed"

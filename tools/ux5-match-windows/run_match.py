@@ -57,6 +57,149 @@ ROWS = [
     "RECOVERY-UNKNOWN",
 ]
 
+ROW_SPECS: dict[str, dict[str, object]] = {
+    "S03.1-eligible": {
+        "phase": "phase_1_eligible",
+        "assertions": ("符合資格", "模型組合比較"),
+        "drawer_assertions": frozenset(),
+    },
+    "UC-03-A-N01": {
+        "phase": "phase_1_eligible",
+        "assertions": (
+            "僅列出符合資格的組合。最終選擇由會員在網站決定，選擇時會再次驗證。",
+            "符合資格 · 符合該次評估規則",
+            "有可申辦的既有組合",
+            "最終選擇由會員在網站決定，業務不能解除限制。",
+        ),
+        "drawer_assertions": frozenset({"符合資格 · 符合該次評估規則"}),
+    },
+    "AUTH-DENIED": {
+        "phase": "phase_1_eligible",
+        "assertions": ("此評估不存在或不在你的授權範圍。",),
+        "drawer_assertions": frozenset(),
+    },
+    "S03.1-stale": {
+        "phase": "phase_1_eligible",
+        "assertions": ("結果已過期", "此結果不可供新申辦，請先核對目前評估。"),
+        "drawer_assertions": frozenset(),
+    },
+    "UC-03-A-E01": {
+        "phase": "phase_1_eligible",
+        "assertions": ("已排除 · 型錄未開放新訂閱", "model-b", "符合資格 · 符合該次評估規則"),
+        "drawer_assertions": frozenset({"已排除 · 型錄未開放新訂閱", "model-b", "符合資格 · 符合該次評估規則"}),
+    },
+    "S03.2-clarifiable": {
+        "phase": "phase_2_missing_data",
+        "assertions": ("可釐清", "投資期限：要求 至少 12 個月／客戶 尚未回答"),
+        "drawer_assertions": frozenset({"可釐清", "投資期限：要求 至少 12 個月／客戶 尚未回答"}),
+    },
+    "UC-03-A-E02": {
+        "phase": "phase_2_missing_data",
+        "assertions": ("需釐清 · 客戶尚未提供投資期限", "已登記釐清。", "符合資格"),
+        "drawer_assertions": frozenset({"需釐清 · 客戶尚未提供投資期限"}),
+    },
+    "S03.1-no_match": {
+        "phase": "phase_3_no_match",
+        "assertions": ("目前無可提供的合適組合", "無匹配原因 投資期限短於模型要求 1 人"),
+        "drawer_assertions": frozenset(),
+    },
+    "S03.2-rule_conflict": {
+        "phase": "phase_3_no_match",
+        "assertions": ("判斷與規則衝突",),
+        "drawer_assertions": frozenset({"判斷與規則衝突"}),
+    },
+    "UC-03-B-E01": {
+        "phase": "phase_3_no_match",
+        "assertions": ("已保存：提出產品或規則檢討。規則結果與契約不變。",),
+        "drawer_assertions": frozenset(),
+    },
+    "S03.2-waiting_customer": {
+        "phase": "phase_3_no_match",
+        "assertions": ("等待客戶", "項目 answers_version · 客戶尚未回覆"),
+        "drawer_assertions": frozenset({"等待客戶", "項目 answers_version · 客戶尚未回覆"}),
+    },
+    "UC-03-B-N01": {
+        "phase": "phase_3_no_match",
+        "assertions": ("已回覆待重評", "已確認無可提供方案"),
+        "drawer_assertions": frozenset({"已回覆待重評", "已確認無可提供方案"}),
+    },
+    "UC-03-B-E02": {
+        "phase": "phase_4_source_failure",
+        "assertions": ("暫時無法評估 · 型錄或固定方案來源暫不可用", "0／0", "100%（1／1）"),
+        "drawer_assertions": frozenset(),
+    },
+    "S03.1-source_unavailable": {
+        "phase": "phase_4_source_failure",
+        "assertions": ("暫時無法評估", "此區資料無法取得", "舊結果已過期，不可供新申辦"),
+        "drawer_assertions": frozenset(),
+    },
+    "S03.2-existing_service_pending": {
+        "phase": "phase_5_impact",
+        "assertions": ("既有服務待決", "受影響契約 1 件"),
+        "drawer_assertions": frozenset(),
+    },
+    "UC-03-C-N01": {
+        "phase": "phase_5_impact",
+        "assertions": (
+            "已保存：既有服務處理建議。規則結果與契約不變。",
+            "歷史評估 · 唯讀",
+            "契約處理建議・續行原服務",
+            "合成續行原服務建議",
+        ),
+        "drawer_assertions": frozenset(),
+    },
+    "UC-03-C-E02": {
+        "phase": "phase_6_upgrade_denied",
+        "assertions": (
+            "無匹配 · 適合度未通過，停止推薦",
+            "不合適的服務",
+            "leveraged_fx",
+            "升級申辦不符合，原契約另行判斷",
+            "未使用模型的契約 1 件，依原契約條件另行判斷。",
+            "生效中 · RESEARCH_ACCESS",
+        ),
+        "drawer_assertions": frozenset({"無匹配 · 適合度未通過，停止推薦", "不合適的服務", "leveraged_fx"}),
+    },
+    "UC-03-C-E01": {
+        "phase": "phase_7_overdue",
+        "assertions": ("需釐清 · 投資屬性已到期或資料不足", "逾期未重評 1", "符合資格"),
+        "drawer_assertions": frozenset({"需釐清 · 投資屬性已到期或資料不足"}),
+    },
+    "RECOVERY-UNKNOWN": {
+        "phase": "phase_8_recovery_unknown",
+        "assertions": (
+            "結果未知",
+            "目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。",
+            "無權限或找不到評估",
+            "已保存：確認無可提供方案。規則結果與契約不變。",
+        ),
+        "drawer_assertions": frozenset(),
+    },
+}
+
+EXPECTED_PHASE_WRITES_FULL: dict[str, tuple[tuple[str, str, int | str], ...]] = {
+    "phase_1_eligible": (("/evaluations", "evaluate", 200), ("/evaluations", "evaluate", 200)),
+    "phase_2_missing_data": (("/evaluations", "request_clarification", 200), ("/evaluations", "evaluate", 200)),
+    "phase_3_no_match": (
+        ("/clarification", "explain", 200),
+        ("/clarification", "propose_rule_review", 200),
+        ("/evaluations", "evaluate", 200),
+        ("/clarification", "confirm_no_match", 200),
+    ),
+    "phase_4_source_failure": (("/clarification", "report_source_failure", 200), ("/evaluations", "evaluate", 200)),
+    "phase_5_impact": (("/evaluations", "evaluate", 200), ("/clarification", "propose_service_handling", 200)),
+    "phase_6_upgrade_denied": (),
+    "phase_7_overdue": (("/evaluations", "evaluate", 200),),
+    "phase_8_recovery_unknown": (
+        ("/clarification", "confirm_no_match", "FAILED"),
+        ("/clarification", "confirm_no_match", 200),
+    ),
+}
+
+EXPECTED_PHASE_WRITES_PILOT: dict[str, tuple[tuple[str, str, int | str], ...]] = {
+    "phase_1_eligible": (("/evaluations", "evaluate", 200),),
+}
+
 PHASES = [
     "phase_1_eligible",
     "phase_2_missing_data",
@@ -154,12 +297,19 @@ def parse_manifest(markdown: str) -> dict[str, dict[str, object]]:
         raw_assert = raw_assertions.strip("`").strip()
         assertions = [part.strip() for part in raw_assert.split(",") if part.strip()]
         require(bool(assertions), f"empty assertions for {row_id}")
+        expected_spec = ROW_SPECS[row_id]
+        require(phase == expected_spec["phase"], f"manifest phase mismatch for {row_id}: {phase}")
+        require(
+            tuple(assertions) == expected_spec["assertions"],
+            f"manifest required assertions mismatch for {row_id}: {assertions}",
+        )
         parsed[row_id] = {
             "phase": phase,
             "role": role,
             "entry": entry,
             "terminal": terminal,
             "assertions": assertions,
+            "drawer_assertions": expected_spec["drawer_assertions"],
         }
     return parsed
 
@@ -349,12 +499,13 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 return client.post(path, headers=headers, json=body)
 
             def assess(services, *, decision="suitable", risk="medium", answers=(), days=180,
-                       application=None, kyc=None, now_ref=None):
+                       due_delta: timedelta | None = None, application=None, kyc=None, now_ref=None):
                 ref_now = now_ref or state["now"]
                 app_id = application or state["application_id"]
                 url = f"/api/v1/applications/{app_id}"
                 app_res = send("cms-operator", "GET", url)
                 require(app_res.status_code == 200, app_res.text)
+                due_at = ref_now + (due_delta if due_delta is not None else timedelta(days=days))
                 body = {
                     "kyc_submission_id": kyc or state["kyc_submission_id"],
                     "service_codes": list(services),
@@ -368,7 +519,7 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                     ],
                     "conditions": [],
                     "reason_code": "synthetic_review",
-                    "next_review_due_at": iso(ref_now + timedelta(days=days)),
+                    "next_review_due_at": iso(due_at),
                 }
                 res = send("suitability-reviewer", "POST", url + "/suitability-assessments", body,
                            version=app_res.json()["version"])
@@ -494,21 +645,8 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 world.tick()
 
             elif phase_id == "phase_7_overdue":
-                real_now = datetime.now(UTC)
-                base = datetime(real_now.year, real_now.month, 15, 10, 0, 0, tzinfo=UTC)
-                # Keep base in the past relative to real_now only if needed; avoid future evaluation issues by anchoring safely.
-                if base > real_now:
-                    base = real_now - timedelta(hours=3)
-                matching_svc.clock = lambda b=base: b
-                state["extra"]["base_clock"] = _iso_utc(base)
-                assess([RESEARCH, MODEL_SIGNAL_SUBSCRIPTION], answers=horizon("24", "low", "low"), days=1)
-                # Set due timestamp to base + 1 hour so the same month cohort tracks due & overdue cleanly.
+                assess([RESEARCH, MODEL_SIGNAL_SUBSCRIPTION], answers=horizon("24", "low", "low"), due_delta=timedelta(hours=2))
                 set_facts(risks=("low", "moderate"), markets=("US",))
-                # Directly override assessment next_review_due_at via a fresh assessment anchored to base clock?
-                # Better: shift the matching clock past the real next_review_due_at? Wait: cohort uses evaluated_at YYYY-MM.
-                # To keep due in the same YYYY-MM cohort as evaluated_at, update the assessment's due date only?
-                # No! Do not mutate store directly. Instead assess with days=1 and advance clock by 25h (if same month)
-                # or pin matching_svc.clock to assessed_at + 1h and pass days=0? Let's inspect exact assessed_at.
                 a_row = send("suitability-reviewer", "GET", f"/api/v1/suitability-assessments/{state['assessment_id']}").json()
                 due_at = datetime.fromisoformat(a_row["next_review_due_at"].replace("Z", "+00:00"))
                 eval_base = due_at - timedelta(hours=1)
@@ -522,7 +660,6 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 )
                 inputs.set_catalog(listings, offers)
                 world.tick()
-                # Member selects model-a to create an active handoff before expiry.
                 m_view = send("member-a", "GET", "/api/v1/member/portfolio-matching")
                 require(m_view.status_code == 200, m_view.text)
                 sel = send(
@@ -561,6 +698,109 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 "rule_version": final_assessment["rule_version"],
             }
             return state
+
+    def read_m02_contracts_and_entitlements(state: dict[str, object]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        world = state["world"]
+        m02 = world.modules.get("M02")
+        if m02 is None:
+            return [], []
+        contracts = m02.repository.read(
+            lambda st: sorted(
+                [
+                    {
+                        "contract_id": row.id,
+                        "version": row.version,
+                        "status": row.status,
+                    }
+                    for (owner, _), row in st.contracts.items()
+                    if owner == world.tenant_id and row.customer_id == state["customer_id"]
+                ],
+                key=lambda r: r["contract_id"],
+            )
+        )
+        entitlements = m02.repository.read(
+            lambda st: sorted(
+                [
+                    {
+                        "contract_id": row.contract_id,
+                        "service_code": row.feature_code,
+                        "state": row.status,
+                        "version": row.version,
+                    }
+                    for (owner, _), row in st.entitlements.items()
+                    if owner == world.tenant_id and row.customer_id == state["customer_id"]
+                ],
+                key=lambda r: (r["contract_id"], r["service_code"]),
+            )
+        )
+        return contracts, entitlements
+
+    def read_work_items(client: TestClient, *, contract_id: str | None = None) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+        contract_work_items: list[dict[str, object]] = []
+        cms_work_items: list[dict[str, object]] = []
+        non_contract_operator_handling_items: list[dict[str, object]] = []
+        for actor_key, bucket in (("contract-operator", contract_work_items), ("cms-operator", cms_work_items)):
+            res = client.get(
+                "/api/v1/work-items",
+                headers={"Authorization": PERSONAS_BY_KEY[actor_key].authorization},
+            )
+            if res.status_code == 200:
+                bucket.extend(
+                    [row for row in res.json().get("items", []) if row.get("source") == "適合度釐清"]
+                )
+        for actor_key in ("suitability-reviewer", "cms-operator", "sales"):
+            res = client.get(
+                "/api/v1/work-items",
+                headers={"Authorization": PERSONAS_BY_KEY[actor_key].authorization},
+            )
+            if res.status_code == 200:
+                for row in res.json().get("items", []):
+                    wid = str(row.get("work_item_id", ""))
+                    if wid.startswith("matching-handling:") and (contract_id is None or wid == f"matching-handling:{contract_id}"):
+                        non_contract_operator_handling_items.append({"actor": actor_key, "work_item_id": wid})
+        return contract_work_items, cms_work_items, non_contract_operator_handling_items
+
+    def check_old_handoff_invalidated(send, state: dict[str, object], *, check_select_paused: bool = False) -> dict[str, object]:
+        old_handoff_id = str(state["extra"].get("old_handoff_id") or "")
+        require(bool(old_handoff_id), "missing old_handoff_id")
+        m_view = send("member-a", "GET", "/api/v1/member/portfolio-matching")
+        require(m_view.status_code == 200, m_view.text)
+        m_body = m_view.json()
+        chk = send(
+            "member-a",
+            "POST",
+            "/api/v1" + APPLICATIONS,
+            {
+                "plan_id": "model_signal",
+                "handoff_id": old_handoff_id,
+                "preceding_contract_id": state["contract_id"],
+            },
+        )
+        def _problem_code(res) -> str | None:
+            ctype = res.headers.get("content-type", "").lower()
+            if "json" not in ctype:
+                return None
+            data = res.json()
+            return data.get("code") if isinstance(data, dict) else None
+
+        out: dict[str, object] = {
+            "old_handoff_id": old_handoff_id,
+            "member_handoff_id": m_body.get("handoff_id"),
+            "member_candidates": [row["portfolio_ref"] for row in m_body.get("candidates", [])],
+            "checkout_status": chk.status_code,
+            "checkout_code": _problem_code(chk),
+        }
+        if check_select_paused:
+            sel = send(
+                "member-a",
+                "POST",
+                "/api/v1/member/portfolio-matching/selection",
+                {"action": "select", "portfolio_refs": ["model-a"]},
+                version=m_body["version"],
+            )
+            out["select_paused_status"] = sel.status_code
+            out["select_paused_code"] = _problem_code(sel)
+        return out
 
     def apply_transition(state: dict[str, object], action: str, payload: dict[str, object]) -> dict[str, object]:
         world = state["world"]
@@ -632,8 +872,31 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                     version=m_view.json()["version"],
                 )
                 require(sel.status_code == 200, sel.text)
+                state["extra"]["old_handoff_id"] = sel.json()["handoff_id"]
                 result["handoff_id"] = sel.json()["handoff_id"]
                 result["portfolio_refs"] = refs
+
+            elif action == "verify_old_handoff_invalidated":
+                target = str(payload.get("target") or "old_handoff_check")
+                check_result = check_old_handoff_invalidated(
+                    send,
+                    state,
+                    check_select_paused=bool(payload.get("check_select_paused", False)),
+                )
+                state["extra"][target] = check_result
+                result.update(check_result)
+
+            elif action == "snapshot_contracts":
+                label = str(payload.get("label") or "").strip()
+                contracts, entitlements = read_m02_contracts_and_entitlements(state)
+                contract_work_items, _, non_contract_operator_handling_items = read_work_items(client)
+                if label:
+                    state["extra"][f"contracts_{label}"] = contracts
+                    state["extra"][f"entitlements_{label}"] = entitlements
+                result["contracts"] = contracts
+                result["entitlements"] = entitlements
+                result["contract_work_items"] = contract_work_items
+                result["non_contract_operator_handling_items"] = non_contract_operator_handling_items
 
             elif action == "pause_model_a":
                 cur = inputs.read(world.tenant_id, customer_id)
@@ -748,9 +1011,27 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
 
             elif action == "run_overdue_tick":
                 world.tick()
-                notices = send("suitability-reviewer", "GET", f"/api/v1/customers/{customer_id}/portfolio-matching/overdue-notices")
-                result["overdue_notices_status"] = notices.status_code
-                result["overdue_notice_count"] = len(notices.json().get("notices", [])) if notices.status_code == 200 else 0
+                notices_res = send("suitability-reviewer", "GET", f"/api/v1/customers/{customer_id}/portfolio-matching/overdue-notices")
+                member_notices_res = send("member-a", "GET", "/api/v1/member/portfolio-matching/overdue-notices")
+                notices = notices_res.json().get("notices", []) if notices_res.status_code == 200 else []
+                first = notices[0] if notices else {}
+                handoff_check = check_old_handoff_invalidated(send, state, check_select_paused=True)
+                verification = {
+                    "overdue_notices_status": notices_res.status_code,
+                    "member_overdue_notices_status": member_notices_res.status_code,
+                    "overdue_notice_count": len(notices),
+                    "notice_state": first.get("state"),
+                    "suspended_scope": first.get("suspended_scope"),
+                    "continuing_services": list(first.get("continuing_services", [])),
+                    "policy_status": first.get("policy_status"),
+                    "member_handoff_id": handoff_check["member_handoff_id"],
+                    "old_handoff_checkout_status": handoff_check["checkout_status"],
+                    "old_handoff_checkout_code": handoff_check["checkout_code"],
+                    "select_paused_status": handoff_check.get("select_paused_status"),
+                    "select_paused_code": handoff_check.get("select_paused_code"),
+                }
+                state["extra"]["overdue_verification"] = verification
+                result.update(verification)
 
             elif action == "renew_overdue_profile":
                 due_at = datetime.fromisoformat(state["extra"]["due_at"].replace("Z", "+00:00"))
@@ -793,35 +1074,9 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
             }
             for (actor, mode, key), (cmd_payload, view) in workspace.receipts.items()
         ]
-        m02 = world.modules.get("M02")
-        entitlements = []
-        if m02 is not None:
-            entitlements = m02.repository.read(
-                lambda st: sorted(
-                    [
-                        {
-                            "contract_id": row.contract_id,
-                            "service_code": row.feature_code,
-                            "state": row.status,
-                        }
-                        for (owner, _), row in st.entitlements.items()
-                        if owner == world.tenant_id and row.customer_id == state["customer_id"]
-                    ],
-                    key=lambda r: (r["contract_id"], r["service_code"]),
-                )
-            )
-        contract_work_items = []
-        matching_work = []
+        contracts, entitlements = read_m02_contracts_and_entitlements(state)
         with TestClient(state["app"]) as client:
-            for actor_key, bucket in (("contract-operator", contract_work_items), ("cms-operator", matching_work)):
-                res = client.get(
-                    "/api/v1/work-items",
-                    headers={"Authorization": PERSONAS_BY_KEY[actor_key].authorization},
-                )
-                if res.status_code == 200:
-                    bucket.extend(
-                        [row for row in res.json().get("items", []) if row.get("source") == "適合度釐清"]
-                    )
+            contract_work_items, matching_work, non_contract_operator_handling_items = read_work_items(client)
         notices = [
             {
                 "state": row.state,
@@ -846,9 +1101,11 @@ def _serve_main(runtime_dir: Path, product_dir: Path, token: str) -> None:
                 "overdue_notices": len(workspace.overdue_notices),
             },
             "commands": commands,
+            "contracts": contracts,
             "entitlements": entitlements,
             "contract_work_items": contract_work_items,
             "cms_work_items": matching_work,
+            "non_contract_operator_handling_items": non_contract_operator_handling_items,
             "overdue_notices": notices,
             "audits": [
                 {
@@ -1045,9 +1302,15 @@ def compute_rows(phases: list[dict[str, object]], scope: str = "full") -> list[d
             })
             continue
         # Check whether every required assertion for this row is present in matching shots.
+        drawer_assertions = info["drawer_assertions"]
         missing = [
             text for text in info["assertions"]
-            if not any(text in str(s.get("expected", "")) and text in str(s.get("actual", "")) for s in matching_shots)
+            if not any(
+                text in str(s.get("expected", ""))
+                and text in str(s.get("actual", ""))
+                and (text not in drawer_assertions or (s.get("drawer_open") is True and s.get("root_inert") is True))
+                for s in matching_shots
+            )
         ]
         row_result = phase.get("row_results", {}).get(row_id)
         if row_result == "failed":
@@ -1130,10 +1393,12 @@ def verify_shot(output: Path, shot: dict[str, object], width: int = 1440, height
         require(shot.get("root_inert") is True, f"drawer open without inert root: {file_name}")
 
 
-def verify_writes_for_phase(phase: dict[str, object]) -> None:
+def verify_writes_for_phase(phase: dict[str, object], scope: str = "full") -> None:
     writes = phase.get("writes", [])
     require(isinstance(writes, list), "writes must be list")
     for idx, req in enumerate(writes):
+        require(isinstance(req, dict), f"{phase['id']} write[{idx}] must be object")
+        require("authorization" not in req, f"{phase['id']} write[{idx}] must not contain authorization")
         require(req.get("method") == "POST", f"{phase['id']} write[{idx}] must be POST")
         require(bool(req.get("key")), f"{phase['id']} write[{idx}] missing Idempotency-Key")
         require(bool(req.get("match")), f"{phase['id']} write[{idx}] missing If-Match")
@@ -1143,17 +1408,287 @@ def verify_writes_for_phase(phase: dict[str, object]) -> None:
         if "failure" not in req:
             require(isinstance(req.get("status"), int), f"{phase['id']} write[{idx}] missing HTTP status")
 
-    if phase["id"] == "phase_8_recovery_unknown" and phase.get("result") == "passed":
+    if phase.get("result") != "passed":
+        return
+
+    expected_map = EXPECTED_PHASE_WRITES_PILOT if scope == "pilot" else EXPECTED_PHASE_WRITES_FULL
+    expected = expected_map[str(phase["id"])]
+    require(
+        len(writes) == len(expected),
+        f"{phase['id']} write count mismatch: got {len(writes)}, expected {len(expected)}",
+    )
+    for idx, (req, (suffix, exp_action, exp_outcome)) in enumerate(zip(writes, expected, strict=True)):
+        require(
+            str(req.get("url", "")).endswith(suffix),
+            f"{phase['id']} write[{idx}] url must end with {suffix}: {req.get('url')}",
+        )
+        action = json.loads(str(req["body"])).get("action")
+        require(
+            action == exp_action,
+            f"{phase['id']} write[{idx}] action mismatch: got {action}, expected {exp_action}",
+        )
+        if exp_outcome == "FAILED":
+            require(bool(str(req.get("failure", "")).strip()), f"{phase['id']} write[{idx}] must record failure")
+            require("status" not in req, f"{phase['id']} write[{idx}] failed request must not have HTTP status")
+        else:
+            require("failure" not in req, f"{phase['id']} write[{idx}] must not record failure")
+            require(
+                req.get("status") == exp_outcome,
+                f"{phase['id']} write[{idx}] status mismatch: got {req.get('status')}, expected {exp_outcome}",
+            )
+
+    if phase["id"] == "phase_8_recovery_unknown":
         replay = phase.get("replay_check")
         require(isinstance(replay, dict), "phase_8_recovery_unknown missing replay_check")
         require(replay.get("auth_revoked_post_count") == 0, "POST sent while reviewer permission revoked")
         lost = replay.get("lost")
         retried = replay.get("replay")
         require(isinstance(lost, dict) and isinstance(retried, dict), "missing lost/replay records")
-        require(lost.get("failure") and lost.get("upstream_status") == 200, "lost request must commit upstream")
+        require(bool(str(lost.get("failure", "")).strip()) and lost.get("upstream_status") == 200, "lost request must commit upstream")
         require(retried.get("status") == 200 and retried.get("replayed") == "true", "replay must return 200 replayed=true")
         for field in ("url", "match", "key", "body"):
             require(bool(lost.get(field)) and lost.get(field) == retried.get(field), f"replay mismatch on {field}")
+        w_lost, w_replay = writes[0], writes[1]
+        for field in ("url", "match", "key", "body", "failure"):
+            require(lost.get(field) == w_lost.get(field), f"replay_check.lost.{field} mismatches writes[0]")
+        for field in ("url", "match", "key", "body", "status", "replayed"):
+            require(retried.get(field) == w_replay.get(field), f"replay_check.replay.{field} mismatches writes[1]")
+
+
+def verify_requests_for_phase(phase: dict[str, object], scope: str = "full") -> None:
+    reqs = phase.get("requests")
+    require(isinstance(reqs, list), f"{phase['id']} requests must be list")
+    for idx, req in enumerate(reqs):
+        require(isinstance(req, dict), f"{phase['id']} request[{idx}] must be object")
+        require("authorization" not in req, f"{phase['id']} request[{idx}] must not contain authorization")
+        require(
+            req.get("method") in {"GET", "POST", "PUT", "PATCH", "DELETE"},
+            f"{phase['id']} request[{idx}] invalid method: {req.get('method')}",
+        )
+        require("/api/v1/" in str(req.get("url", "")), f"{phase['id']} request[{idx}] unexpected url: {req.get('url')}")
+        has_status = isinstance(req.get("status"), int)
+        has_failure = bool(str(req.get("failure", "")).strip())
+        require(has_status or has_failure, f"{phase['id']} request[{idx}] missing status and failure")
+
+    if phase.get("result") != "passed":
+        return
+
+    require(bool(reqs), f"{phase['id']} passed phase missing requests")
+    writes = phase.get("writes", [])
+    for w_idx, w in enumerate(writes):
+        matched = any(
+            r.get("method") == w.get("method")
+            and r.get("url") == w.get("url")
+            and r.get("key") == w.get("key")
+            and r.get("match") == w.get("match")
+            and r.get("body") == w.get("body")
+            and r.get("status") == w.get("status")
+            and r.get("failure") == w.get("failure")
+            and r.get("replayed") == w.get("replayed")
+            for r in reqs
+        )
+        require(matched, f"{phase['id']} write[{w_idx}] missing from requests")
+
+    pid = str(phase["id"])
+    if pid == "phase_1_eligible" and scope == "full":
+        require(
+            any(r.get("method") == "GET" and "/api/v1/suitability-assessments/" in str(r.get("url", "")) and r.get("status") == 403 for r in reqs),
+            "phase_1_eligible missing AUTH-DENIED GET 403",
+        )
+        require(
+            any(r.get("method") == "GET" and "/available-services" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
+            "phase_1_eligible missing available-services GET 200",
+        )
+    elif pid == "phase_4_source_failure":
+        idx_503 = next(
+            (i for i, r in enumerate(reqs) if r.get("method") == "GET" and str(r.get("url", "")).endswith("/portfolio-matching") and r.get("status") == 503),
+            None,
+        )
+        require(idx_503 is not None, "phase_4_source_failure missing source GET 503")
+        require(
+            any(
+                r.get("method") == "GET" and str(r.get("url", "")).endswith("/portfolio-matching") and r.get("status") == 200
+                for r in reqs[idx_503 + 1 :]
+            ),
+            "phase_4_source_failure missing recovery GET 200 after 503",
+        )
+    elif pid == "phase_5_impact":
+        require(
+            any(r.get("method") == "GET" and "/contract-impact" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
+            "phase_5_impact missing contract-impact GET 200",
+        )
+        require(
+            any(r.get("method") == "GET" and "/api/v1/work-items" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
+            "phase_5_impact missing contract-operator work-items GET 200",
+        )
+    elif pid == "phase_6_upgrade_denied":
+        require(
+            any(r.get("method") == "GET" and "/clarification" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
+            "phase_6_upgrade_denied missing clarification GET 200",
+        )
+        require(
+            any(r.get("method") == "GET" and "/contract-impact" in str(r.get("url", "")) and r.get("status") == 200 for r in reqs),
+            "phase_6_upgrade_denied missing contract-impact GET 200",
+        )
+    elif pid == "phase_8_recovery_unknown":
+        replay = phase["replay_check"]
+        lost = replay["lost"]
+        idx_lost = next(
+            (
+                i for i, r in enumerate(reqs)
+                if r.get("method") == "POST"
+                and str(r.get("url", "")).endswith("/clarification")
+                and r.get("failure") == lost.get("failure")
+                and r.get("key") == lost.get("key")
+            ),
+            None,
+        )
+        require(idx_lost is not None, "phase_8_recovery_unknown missing lost POST request")
+        idx_lookup = next(
+            (
+                i for i in range(idx_lost + 1, len(reqs))
+                if reqs[i].get("method") == "GET"
+                and str(reqs[i].get("url", "")).endswith("/portfolio-matching")
+                and reqs[i].get("status") == 200
+            ),
+            None,
+        )
+        require(idx_lookup is not None, "phase_8_recovery_unknown missing lookup GET 200")
+        idx_revoked = next(
+            (
+                i for i in range(idx_lookup + 1, len(reqs))
+                if reqs[i].get("method") == "GET"
+                and str(reqs[i].get("url", "")).endswith("/portfolio-matching")
+                and reqs[i].get("status") == 403
+            ),
+            None,
+        )
+        require(idx_revoked is not None, "phase_8_recovery_unknown missing revoked GET 403")
+        idx_restored = next(
+            (
+                i for i in range(idx_revoked + 1, len(reqs))
+                if reqs[i].get("method") == "GET"
+                and str(reqs[i].get("url", "")).endswith("/portfolio-matching")
+                and reqs[i].get("status") == 200
+            ),
+            None,
+        )
+        require(idx_restored is not None, "phase_8_recovery_unknown missing restored GET 200")
+        idx_replay = next(
+            (
+                i for i in range(idx_restored + 1, len(reqs))
+                if reqs[i].get("method") == "POST"
+                and str(reqs[i].get("url", "")).endswith("/clarification")
+                and reqs[i].get("status") == 200
+                and reqs[i].get("replayed") == "true"
+                and reqs[i].get("key") == lost.get("key")
+            ),
+            None,
+        )
+        require(idx_replay is not None, "phase_8_recovery_unknown missing replayed POST 200")
+        require(
+            not any(reqs[i].get("method") == "POST" for i in range(idx_revoked, idx_restored)),
+            "phase_8_recovery_unknown sent POST while revoked",
+        )
+        require(
+            sum(1 for r in reqs if r.get("method") == "POST") == 2,
+            "phase_8_recovery_unknown must contain exactly 2 POST requests",
+        )
+
+
+def verify_world_for_phase(phase_id: str, world_phase: object, scope: str = "full") -> None:
+    require(isinstance(world_phase, dict), f"world missing phase object for {phase_id}")
+    require(world_phase.get("phase_id") == phase_id, f"world phase_id mismatch for {phase_id}")
+    extra = world_phase.get("extra") or {}
+    counts = world_phase.get("counts") or {}
+    entitlements = world_phase.get("entitlements") or []
+
+    if phase_id == "phase_1_eligible" and scope == "full":
+        old_handoff_id = extra.get("old_handoff_id")
+        require(bool(old_handoff_id), "phase_1_eligible missing old_handoff_id")
+        chk = extra.get("old_handoff_check") or {}
+        require(chk.get("old_handoff_id") == old_handoff_id, "phase_1_eligible old_handoff_check id mismatch")
+        require(chk.get("member_handoff_id") is None, "phase_1_eligible old handoff must be cleared")
+        require(chk.get("member_candidates") == ["model-b"], "phase_1_eligible must keep only model-b candidate")
+        require(chk.get("checkout_status") == 409, "phase_1_eligible old handoff checkout must return 409")
+        require(chk.get("checkout_code") == "match_handoff_unavailable", "phase_1_eligible old handoff code mismatch")
+        require(chk.get("select_paused_status") == 409, "phase_1_eligible paused selection must return 409")
+        require(chk.get("select_paused_code") == "matching_selection_ineligible", "phase_1_eligible paused selection code mismatch")
+    elif phase_id == "phase_2_missing_data":
+        require(int(counts.get("runs", 0)) >= 2, "phase_2_missing_data requires >= 2 runs")
+        require(int(counts.get("clarifications", 0)) >= 1, "phase_2_missing_data requires >= 1 clarification")
+    elif phase_id == "phase_3_no_match":
+        require(int(counts.get("judgements", 0)) >= 3, "phase_3_no_match requires >= 3 judgements")
+        require(bool(extra.get("correction_id")), "phase_3_no_match missing correction_id")
+    elif phase_id == "phase_4_source_failure":
+        require(int(counts.get("judgements", 0)) >= 1, "phase_4_source_failure requires >= 1 judgement")
+    elif phase_id == "phase_5_impact":
+        model_b_contract_id = extra.get("model_b_contract_id")
+        require(bool(model_b_contract_id), "phase_5_impact missing model_b_contract_id")
+        work_items = world_phase.get("contract_work_items") or []
+        target_wid = f"matching-handling:{model_b_contract_id}"
+        require(
+            any(
+                isinstance(item, dict)
+                and item.get("work_item_id") == target_wid
+                and "續行原服務" in str(item.get("title", ""))
+                and "合成續行原服務建議" in str(item.get("reason", ""))
+                for item in work_items
+            ),
+            "phase_5_impact missing contract-operator handling work item",
+        )
+        require(
+            world_phase.get("non_contract_operator_handling_items") == [],
+            "phase_5_impact handling item leaked to non-contract operator",
+        )
+        require(isinstance(entitlements, list) and bool(entitlements), "phase_5_impact missing entitlements")
+        codes = {row.get("service_code"): row.get("state") for row in entitlements if isinstance(row, dict)}
+        require(
+            any(r.get("service_code") == "RESEARCH_ACCESS" and r.get("state") == "active" for r in entitlements),
+            f"phase_5_impact RESEARCH_ACCESS must be active: {codes}",
+        )
+        require(
+            any(r.get("service_code") == "model_signal_subscription" and r.get("state") == "active" for r in entitlements),
+            f"phase_5_impact model_signal_subscription must be active: {codes}",
+        )
+        before_c = extra.get("contracts_before_proposal")
+        after_c = extra.get("contracts_after_proposal")
+        require(isinstance(before_c, list) and bool(before_c) and before_c == after_c, "phase_5_impact contracts changed or missing")
+        before_e = extra.get("entitlements_before_proposal")
+        after_e = extra.get("entitlements_after_proposal")
+        require(isinstance(before_e, list) and bool(before_e) and before_e == after_e, "phase_5_impact entitlements changed or missing")
+    elif phase_id == "phase_6_upgrade_denied":
+        require(bool(extra.get("upgrade_application_id")), "phase_6_upgrade_denied missing upgrade_application_id")
+        require(isinstance(entitlements, list) and bool(entitlements), "phase_6_upgrade_denied missing entitlements")
+        research_rows = [r for r in entitlements if isinstance(r, dict) and r.get("service_code") == "RESEARCH_ACCESS"]
+        require(bool(research_rows) and all(r.get("state") == "active" for r in research_rows), "phase_6_upgrade_denied RESEARCH_ACCESS must remain active")
+    elif phase_id == "phase_7_overdue":
+        require(bool(extra.get("old_handoff_id")), "phase_7_overdue missing old_handoff_id")
+        notices = world_phase.get("overdue_notices") or []
+        require(isinstance(notices, list) and len(notices) >= 1, "phase_7_overdue missing overdue_notices")
+        first = notices[0]
+        require(first.get("state") == "sent", "phase_7_overdue notice state must be sent")
+        require(first.get("suspended_scope") == "new_matching_recommendations", "phase_7_overdue notice suspended_scope mismatch")
+        require("RESEARCH_ACCESS" in (first.get("continuing_services") or []), "phase_7_overdue notice missing RESEARCH_ACCESS")
+        require(first.get("policy_status") == "TBD", "phase_7_overdue notice policy_status must be TBD")
+        ov = extra.get("overdue_verification") or {}
+        require(ov.get("overdue_notices_status") == 200, "phase_7_overdue notices endpoint status must be 200")
+        require(int(ov.get("overdue_notice_count", 0)) >= 1, "phase_7_overdue notice count must be >= 1")
+        require(ov.get("notice_state") == "sent", "phase_7_overdue verification notice_state must be sent")
+        require(ov.get("member_handoff_id") is None, "phase_7_overdue old handoff must be cleared")
+        require(ov.get("old_handoff_checkout_status") == 409, "phase_7_overdue old handoff checkout must return 409")
+        require(ov.get("old_handoff_checkout_code") == "match_handoff_unavailable", "phase_7_overdue old handoff code mismatch")
+        post = extra.get("post_renewal_handoff_check") or {}
+        require(post.get("member_handoff_id") is None, "phase_7_overdue post-renewal handoff must remain cleared")
+        require(post.get("checkout_status") == 409, "phase_7_overdue post-renewal checkout must return 409")
+        require(post.get("checkout_code") == "match_handoff_unavailable", "phase_7_overdue post-renewal checkout code mismatch")
+        require(
+            any(isinstance(r, dict) and r.get("service_code") == "RESEARCH_ACCESS" and r.get("state") == "active" for r in entitlements),
+            "phase_7_overdue RESEARCH_ACCESS must remain active",
+        )
+    elif phase_id == "phase_8_recovery_unknown":
+        require(counts.get("receipts") == 1, "phase_8_recovery_unknown requires exactly 1 receipt")
+        require(counts.get("judgements") == 1, "phase_8_recovery_unknown requires exactly 1 judgement")
 
 
 def verify_limitations(items: object) -> None:
@@ -1221,7 +1756,7 @@ def verify_receipt(
     scope: str = "full",
     allow_item_failures: bool = False,
 ) -> dict[str, object]:
-    trace, _ = read_bound_receipt(
+    trace, world = read_bound_receipt(
         output,
         channel=channel,
         product_sha=product_sha,
@@ -1236,6 +1771,8 @@ def verify_receipt(
     require(isinstance(phases, list) and bool(phases), "phases missing")
     expected_phases = ["phase_1_eligible"] if scope == "pilot" else PHASES
     require([p.get("id") for p in phases] == expected_phases, "phase list mismatch")
+    world_phases = world.get("phases")
+    require(isinstance(world_phases, dict), "match-world.json phases missing")
     rows = trace.get("rows")
     require(isinstance(rows, list), "rows must be list")
     expected_rows = ["S03.1-eligible"] if scope == "pilot" else ROWS
@@ -1253,11 +1790,35 @@ def verify_receipt(
     require(rows == recomputed, "rows do not match recomputed phase results")
 
     for phase in phases:
-        verify_writes_for_phase(phase)
+        pid = str(phase.get("id"))
+        require(pid in world_phases, f"match-world.json missing phase: {pid}")
+        if phase.get("result") == "passed":
+            require(phase.get("readiness_checked") is True, f"passed phase missing readiness_checked: {pid}")
+            errors = phase.get("errors")
+            require(isinstance(errors, list) and len(errors) == 0, f"passed phase has page errors: {pid}: {errors}")
+            verify_world_for_phase(pid, world_phases[pid], scope=scope)
+        verify_writes_for_phase(phase, scope=scope)
+        verify_requests_for_phase(phase, scope=scope)
         for shot in phase.get("shots", []):
             verify_shot(output, shot)
         if phase.get("result") == "passed":
-            require(bool(phase.get("shots")), f"passed phase missing screenshots: {phase.get('id')}")
+            require(bool(phase.get("shots")), f"passed phase missing screenshots: {pid}")
+            for row_id in expected_rows:
+                spec = ROW_SPECS[row_id]
+                if spec["phase"] != pid:
+                    continue
+                for text in spec["drawer_assertions"]:
+                    require(
+                        any(
+                            s.get("row_id") == row_id
+                            and text in str(s.get("expected", ""))
+                            and text in str(s.get("actual", ""))
+                            and s.get("drawer_open") is True
+                            and s.get("root_inert") is True
+                            for s in phase.get("shots", [])
+                        ),
+                        f"{row_id} drawer assertion '{text}' missing drawer_open/root_inert",
+                    )
 
     if not allow_item_failures:
         failed_or_missing = [r["id"] for r in rows if r["result"] != "passed"]
@@ -1287,6 +1848,12 @@ def write_summary_md(output: Path, trace: dict[str, object]) -> None:
     lines.extend(["", "## 已知限制（未列為通過）", ""])
     for item in trace["known_limitations"]:
         lines.append(f"- `{item['id']}`（`{item['status']}`）：{item['summary']}")
+    lines.extend([
+        "",
+        "## 已知畫面缺口（交原卡 UX5-MATCH，不在本卡修）",
+        "",
+        "- S03.2 抽屜（`ClarificationDrawer.tsx`）捲動時，內容會從固定標題列（`position: sticky; top: 0`）上方露出並被切字，Chrome 與 Edge 兩瀏覽器皆重現（例 `phase_3_no_match-S03.2-rule_conflict-*.png`）。不得寫成排版無問題。",
+    ])
     (output / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

@@ -23,7 +23,7 @@ jobs:
   ux5-match-windows:
     # Uses only synthetic identities and 127.0.0.1 inside this hosted runner.
     # Never run for forks or with secrets.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -217,7 +217,7 @@ jobs:
             ${{ runner.temp }}/ux5-match-${{ matrix.channel }}/evidence/
 
   ux5-match-linux-operational:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
@@ -357,6 +357,16 @@ jobs:
           fi
           exit "$status"
 
+      - name: Confirm product checkout stayed clean
+        if: always()
+        run: |
+          set -euo pipefail
+          dirty=$(git -C product status --porcelain --ignored=no)
+          if [ -n "$dirty" ]; then
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
+
       - name: Verify operational receipt integrity
         if: always() && steps.op.outputs.receipt != ''
         env:
@@ -387,7 +397,7 @@ jobs:
             ${{ runner.temp }}/ux5-match-operational/evidence/
 
   ux5-match-catalog-junction:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -429,7 +439,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install catalog junction Python dependencies
-        run: python -m pip install -r catalog_product/requirements-dev.txt -e catalog_product/apps/api
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/catalog-api-pkg"
+          cp -r catalog_product/apps/api "$RUNNER_TEMP/catalog-api-pkg"
+          python -m pip install -r catalog_product/requirements-dev.txt "$RUNNER_TEMP/catalog-api-pkg"
 
       - name: Run catalog pause junction checks
         id: cat
@@ -452,6 +466,16 @@ jobs:
             exit 1
           fi
           exit "$status"
+
+      - name: Confirm catalog product checkout stayed clean
+        if: always()
+        run: |
+          set -euo pipefail
+          dirty=$(git -C catalog_product status --porcelain --ignored=no)
+          if [ -n "$dirty" ]; then
+            printf '%s\n' "$dirty" >&2
+            exit 1
+          fi
 
       - name: Verify catalog junction receipt integrity
         if: always() && steps.cat.outputs.receipt != ''

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { checkTarget, inspectTarget, recordWrites, verifyReplayContract } from "./match.mjs";
+import { checkTarget, inspectTarget, recordWrites, verifyReplayContract, waitReady } from "./match.mjs";
 
 test("checkTarget accepts valid 1440x900 target and rejects obscured, overflow, wrong viewport, or missing text", () => {
   const base = {
@@ -92,10 +92,26 @@ test("inspectTarget detects obscured element, horizontal overflow, and open draw
   }
 });
 
-test("recordWrites separates failed requests from retries and omits Authorization header", () => {
+test("recordWrites captures GET and POST in requests, only POST in writes, and omits Authorization", () => {
   const page = new EventEmitter();
   const writes = [];
-  recordWrites(page, writes);
+  const requests = [];
+  recordWrites(page, writes, requests);
+  const get200 = {
+    method: () => "GET",
+    url: () => "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching",
+    headers: () => ({ authorization: "Bearer secret" }),
+  };
+  const get403 = {
+    method: () => "GET",
+    url: () => "http://127.0.0.1:8000/api/v1/suitability-assessments/a1",
+    headers: () => ({ authorization: "Bearer secret" }),
+  };
+  const get503 = {
+    method: () => "GET",
+    url: () => "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching",
+    headers: () => ({ authorization: "Bearer secret" }),
+  };
   const req1 = {
     method: () => "POST",
     url: () => "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching/clarification",
@@ -111,6 +127,12 @@ test("recordWrites separates failed requests from retries and omits Authorizatio
     headers: () => ({}),
   };
   page.emit("request", harnessReq);
+  page.emit("request", get200);
+  page.emit("response", { request: () => get200, status: () => 200, headers: () => ({}) });
+  page.emit("request", get403);
+  page.emit("response", { request: () => get403, status: () => 403, headers: () => ({}) });
+  page.emit("request", get503);
+  page.emit("response", { request: () => get503, status: () => 503, headers: () => ({}) });
   page.emit("request", req1);
   page.emit("request", req2);
   page.emit("response", {
@@ -119,6 +141,10 @@ test("recordWrites separates failed requests from retries and omits Authorizatio
     headers: () => ({ "idempotency-replayed": "true", etag: '"3"', "x-correlation-id": "corr-1" }),
   });
   page.emit("requestfailed", req1);
+
+  assert.equal(requests.length, 5);
+  assert.deepEqual(requests.map(r => r.status ?? r.failure), [200, 403, 503, "net::ERR_FAILED", 200]);
+  assert.ok(requests.every(r => !("authorization" in r)));
   assert.equal(writes.length, 2);
   assert.equal("authorization" in writes[0], false);
   assert.equal(writes[0].failure, "net::ERR_FAILED");
@@ -126,7 +152,7 @@ test("recordWrites separates failed requests from retries and omits Authorizatio
   assert.equal(writes[1].replayed, "true");
 });
 
-test("verifyReplayContract enforces 0 revoked POSTs and exact replay header/body equality", () => {
+test("verifyReplayContract enforces 0 revoked POSTs, exact equality, and writes cross-check", () => {
   const lost = {
     url: "http://127.0.0.1:8000/api/v1/customers/c1/portfolio-matching/clarification",
     match: '"2"',
@@ -143,10 +169,60 @@ test("verifyReplayContract enforces 0 revoked POSTs and exact replay header/body
     status: 200,
     replayed: "true",
   };
-  verifyReplayContract({ auth_revoked_post_count: 0, lost, replay });
-  assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 1, lost, replay }));
-  assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 0, lost, replay: { ...replay, replayed: "false" } }));
+  const goodWrites = [
+    { method: "POST", url: lost.url, match: lost.match, key: lost.key, body: lost.body, failure: lost.failure },
+    { method: "POST", url: replay.url, match: replay.match, key: replay.key, body: replay.body, status: 200, replayed: "true" },
+  ];
+  verifyReplayContract({ auth_revoked_post_count: 0, lost, replay }, goodWrites);
+  assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 1, lost, replay }, goodWrites));
+  assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 0, lost, replay: { ...replay, replayed: "false" } }, goodWrites));
   for (const field of ["url", "match", "key", "body"]) {
-    assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 0, lost, replay: { ...replay, [field]: "changed" } }));
+    assert.throws(() => verifyReplayContract({ auth_revoked_post_count: 0, lost, replay: { ...replay, [field]: "changed" } }, goodWrites));
   }
+  // Extra 3rd POST with a different key must fail.
+  assert.throws(() => verifyReplayContract(
+    { auth_revoked_post_count: 0, lost, replay },
+    [...goodWrites, { ...goodWrites[1], key: "portfolio-matching:extra" }],
+  ));
+  // Mismatched key, status, or failure in writes must fail.
+  assert.throws(() => verifyReplayContract(
+    { auth_revoked_post_count: 0, lost, replay },
+    [goodWrites[0], { ...goodWrites[1], key: "portfolio-matching:wrong" }],
+  ));
+  assert.throws(() => verifyReplayContract(
+    { auth_revoked_post_count: 0, lost, replay },
+    [goodWrites[0], { ...goodWrites[1], status: 500 }],
+  ));
+  assert.throws(() => verifyReplayContract(
+    { auth_revoked_post_count: 0, lost, replay },
+    [{ ...goodWrites[0], failure: "different::ERROR" }, goodWrites[1]],
+  ));
+});
+
+test("waitReady verifies ready environment, synthetic provider mode, module count, and tenant_id", async () => {
+  const binding = { tenant_id: "3e624789-e990-5c6b-bf39-82de2afce2c8" };
+  const makeFetch = ({ readyStatus = 200, readyBody, idsStatus = 200, idsBody }) => async url => ({
+    status: url.includes("/health/ready") ? readyStatus : idsStatus,
+    json: async () => (url.includes("/health/ready") ? readyBody : idsBody),
+  });
+  const okReady = { status: "ready", environment: "test", provider_mode: "synthetic", loaded_modules: 14 };
+  const okIds = { tenant_id: binding.tenant_id };
+  await waitReady("http://127.0.0.1:8123", binding, makeFetch({ readyBody: okReady, idsBody: okIds }), { maxAttempts: 2, intervalMs: 0 });
+
+  await assert.rejects(
+    () => waitReady("http://127.0.0.1:8123", binding, makeFetch({ readyStatus: 503, readyBody: {}, idsBody: okIds }), { maxAttempts: 2, intervalMs: 0 }),
+    /HTTP 503/,
+  );
+  for (const bad of [
+    { ...okReady, environment: "prod" },
+    { ...okReady, provider_mode: "live" },
+    { ...okReady, loaded_modules: 13 },
+  ]) {
+    await assert.rejects(
+      () => waitReady("http://127.0.0.1:8123", binding, makeFetch({ readyBody: bad, idsBody: okIds }), { maxAttempts: 1, intervalMs: 0 }),
+    );
+  }
+  await assert.rejects(
+    () => waitReady("http://127.0.0.1:8123", binding, makeFetch({ readyBody: okReady, idsBody: { tenant_id: "wrong" } }), { maxAttempts: 1, intervalMs: 0 }),
+  );
 });
