@@ -476,3 +476,12 @@ Python 3.12.3、Node（本機安裝版）、TypeScript／Vite（`apps/admin/node
 - `write_scopes` 仍未正式補列 `service.py`，見上方「write_scopes 擴充與平行衝突核對」。
 - 真實瀏覽器、PG、外部來源與多裝置時序仍待母卡 UX5-MEMBER 瀏覽器驗收，未在本機或本輪變更。
 - 同 SHA hosted CI 由 bus 記錄，未計入本機通過。
+
+---
+
+## UX5-MEMBER-DEV-13 更新
+
+- `http.py` 擴充 `execution-outcome` 查詢參數 `?purpose=service|internal_business_analysis`（預設 `service`），並由 `service.py` 強制雙重許可（工作區 `COMMERCIAL` scope + provider `ExecutionAccess`）且拒絕會員本人呼叫商業用途（G16）。
+- 新增 `reference-requests`（GET／POST／`{request_id}/reconcile`，G21）、`data-requests`（GET／POST，G6）與 `decisions/{decision_id}/discrepancies`（GET／POST，G18）路由。
+- 併入 `.artifacts/ux5-handoff-1227-13/member/member.patch` 之 `_visible_record` 讀中重查（6 筆回歸測試於 `test_ux5_recorded_gap_fix.py`）。
+- 詳見 [`database/proposals/ux-v5/member/complete-flow-verification.md`](../../../database/proposals/ux-v5/member/complete-flow-verification.md) 與 `tests/modules/member_portfolio/ux5-member-subflow-behavior.md`。

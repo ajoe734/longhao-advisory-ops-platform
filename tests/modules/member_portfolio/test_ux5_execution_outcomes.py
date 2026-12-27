@@ -214,9 +214,19 @@ def test_business_requires_separate_reader_permission_and_never_reuses_reporting
     for actor, use in ((PERSONAS_BY_KEY[qa.MEMBER].principal(), purpose), (case.reader, "marketing")):
         with pytest.raises(PlatformError, match="MEMBER_PURPOSE_FORBIDDEN"):
             case.read(actor=actor, purpose=use)
-    # The external reader/purpose proof is supplied explicitly by this fake.
-    # The service cannot issue a proof, change the scopes, or infer it from a role.
+    # Even if the external provider supplies a commercial grant, without the member's
+    # workspace consent for internal_business_analysis it stays denied with zero reads.
     p.grant = replace(service_grant, id=uuid4(), purpose=purpose)
+    assert case.read(purpose=purpose).unavailable == "access_denied"
+    assert p.reads == [service_grant]
+    # Grant member workspace commercial scope explicitly (service grant remains separate).
+    consent_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
+    granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, purpose))
+    assert granted.status == 200
+    # Re-pin target to the bumped authorization_record_id/version on the fake provider grant.
+    updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
+    p.grant = replace(p.grant, target=replace(p.grant.target, binding=updated_binding))
+    p.rows = tuple(replace(r, target=p.grant.target) for r in p.rows)
     result = case.read(purpose=purpose)
     assert result.access == p.grant and result.current.net_profit_minor == 700
     assert result.execution_status == result.adoption_status == "unknown"
@@ -225,7 +235,11 @@ def test_business_requires_separate_reader_permission_and_never_reuses_reporting
     assert case.read(PERSONAS_BY_KEY[qa.SUPERVISOR].principal(), purpose=purpose).current is None
     p.grant = None
     assert case.read(purpose=purpose).current is None
-    assert len(p.reads) == 2 and case.snapshot() == before
+    # Revoking commercial consent closes it again without affecting service reads.
+    qa.consent(case.s, case.route, granted.etag, scopes=(qa.ANALYSIS, qa.REPORTING))
+    p.grant = replace(service_grant, id=uuid4(), purpose=purpose, target=p.grant.target if p.grant else replace(service_grant.target, binding=qa.get_binding(case.s, str(case.binding.member_portfolio_ref))))
+    assert case.read(purpose=purpose).unavailable == "access_denied"
+    assert len(p.reads) == 2 and case.snapshot() != before
 
 
 def test_access_checked_before_source_and_again_after_withdrawal(case):

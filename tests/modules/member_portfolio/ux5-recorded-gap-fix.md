@@ -218,3 +218,14 @@ Python 3.12.3、pytest 9.2.0、Node 22.23.5。程式與測試版本為 `4adf9262
 - 顧問在 `source_stale` 看得到的 `source_history` 與 `active` 時相同，可能包含撤回前綁定的來源。這是 DEV-11 已提出的問題，仍請在母卡決定。
 - 顧問目前只能從工作區得知來源過期。受影響的決策仍沒有標示（G7），也不能請客戶更新資料（G6）。
 - G2、G7、G19、G22、G23 與其餘 16 項缺口接回 UX5-MEMBER。本卡完成不代表母卡驗收通過。
+
+---
+
+# UX5-MEMBER-DEV-13｜併入 `_visible_record` 讀後重查並完成全部模組內缺口
+
+基準 `origin/dev@5be3f5a444ff74f5df0a9fc0d9a275f8443db629`，分支 `antigravity2/ux5-member-dev-13`。
+
+- 核對 `.artifacts/ux5-handoff-1227-13/member/member.patch`：基準 `5be3f5a4` 尚未含 `_visible_record` 讀後重查修補。本卡於 `service.py` 採納 `_visible_record` 邏輯並補齊 6 筆回歸測試（原始草稿目錄完整保留未動）。
+- 補齊模組內全部可做缺口之直接實作與驗證：G1（`contract_operator`/`contract_supervisor` 遮罩狀態視圖）、G2（跨會員專屬 `agent_ref` 唯一性）、G3（首次空用途明確拒絕）、G6（資料更新請求）、G8（同時間戳來源矛盾暫停與新來源恢復）、G16（`internal_business_analysis` 雙重許可與 `_analysis_authorized_at` 連續鏈）、G17（報酬率基點 `TBD` 與模型／pool 分欄）、G18（資料差異回報）、G19（原版／前版並陳）、G21（外部參照回執遺失僅查原請求與 append-only `_latest_reference_requests` 收斂）、G22（`fresh_source_notice`）。
+- 修正 G1 測試斷言（`test_the_supervisor_sees_the_expired_source_and_nothing_uses_it` 中 `contract-operator` 由 403 改為 200 遮罩狀態），並將 `test_g21_*`／`test_workers_*` 取得 `mp_svc` 的方式改由 `p.world.service("M02", "member_portfolio_binding")._lookup.__self__`。
+- 實跑結果：`tests/modules/member_portfolio/test_ux5_recorded_gap_fix.py` **25 passed, 0 failed, 0 skipped**（259.08s）。

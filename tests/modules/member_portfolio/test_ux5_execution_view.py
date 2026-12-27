@@ -26,6 +26,9 @@ ALLOWED_KEYS = {
     "source_kind", "observed_at", "period_start", "period_end", "currency", "method",
     "gaps", "net_profit_minor", "change_minor", "version", "previous_version",
     "correction_reason", "evidence_ref",
+    "member_return_bps", "return_method_status", "model_reference", "pool_reference",
+    "original_version", "original_net_profit_minor", "original_period_start", "original_period_end",
+    "previous_net_profit_minor", "previous_period_start", "previous_period_end",
 }
 
 
@@ -100,7 +103,16 @@ def test_business_purpose_never_carries_self_report_and_cannot_reuse_service_gra
     ):
         with pytest.raises(PlatformError, match="MEMBER_PURPOSE_FORBIDDEN"):
             view_of(case, actor=actor, purpose=purpose)
+    # Even with a provider commercial grant, missing member consent stays access_denied.
     p.grant = replace(service_grant, id=uuid4(), purpose="internal_business_analysis")
+    assert view_of(case, purpose="internal_business_analysis")["unavailable"] == "access_denied"
+    # Grant member workspace commercial consent explicitly.
+    consent_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
+    granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, "internal_business_analysis"))
+    assert granted.status == 200
+    updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
+    p.grant = replace(p.grant, target=replace(p.grant.target, binding=updated_binding))
+    p.rows = tuple(replace(r, target=p.grant.target) for r in p.rows)
     business = view_of(case, purpose="internal_business_analysis")
     assert business["net_profit_minor"] == 700
     assert business["adoption_status"] == "unknown" and business["report_id"] is None
@@ -171,6 +183,16 @@ def test_correction_chain_is_traceable_and_cancellation_withholds_profit(case):
     assert v3["verified_execution"] is None
 
 
+def _enable_commercial(case):
+    consent_etag = case.s.call(qa.MEMBER, "GET", case.route).etag
+    granted = qa.consent(case.s, case.route, consent_etag, scopes=(qa.ANALYSIS, qa.REPORTING, "internal_business_analysis"))
+    assert granted.status == 200
+    updated_binding = qa.get_binding(case.s, str(case.binding.member_portfolio_ref))
+    target = replace(case.provider.grant.target, binding=updated_binding)
+    case.provider.grant = replace(case.provider.grant, target=target)
+    case.provider.rows = tuple(replace(r, target=target) for r in case.provider.rows)
+
+
 def test_correction_reason_never_echoes_a_source_controlled_fill_identifier(case):
     """Codex retest F1 (high): a correction row whose free-text
     `correction_reason` embeds the cancelled fill's own UUID must not leak
@@ -188,13 +210,16 @@ def test_correction_reason_never_echoes_a_source_controlled_fill_identifier(case
     assert str(fid) not in json.dumps(service_view)
     assert service_view["correction_reason"] == "fill_cancelled"
     assert service_view["net_profit_minor"] is None and "execution" in service_view["gaps"]
+    # Commercial purpose requires separate member workspace consent as well as a provider grant.
     p.grant = replace(service_grant, id=uuid4(), purpose="internal_business_analysis")
+    assert view_of(case, purpose="internal_business_analysis")["unavailable"] == "access_denied"
+    _enable_commercial(case)
     business_view = view_of(case, purpose="internal_business_analysis")
     assert str(fid) not in json.dumps(business_view)
     assert business_view["correction_reason"] == "fill_cancelled"
     assert business_view["net_profit_minor"] is None and "execution" in business_view["gaps"]
     # The service grant cannot be reused by the business read either way.
-    p.grant = service_grant
+    p.grant = replace(service_grant, target=p.grant.target)
     assert view_of(case)["correction_reason"] == "fill_cancelled"
 
 
@@ -211,6 +236,7 @@ def test_currency_only_passes_a_legal_code_never_the_tainted_source_string(case)
     assert "valuation" in service_view["gaps"] and service_view["net_profit_minor"] is None
     service_grant = p.grant
     p.grant = replace(service_grant, id=uuid4(), purpose="internal_business_analysis")
+    _enable_commercial(case)
     business_view = view_of(case, purpose="internal_business_analysis")
     assert str(case.binding.customer_id) not in json.dumps(business_view)
     assert business_view["currency"] is None
@@ -266,6 +292,8 @@ def test_mixed_fill_and_valuation_change_is_other_not_valuation_adjusted(case, p
     )
     p.rows = (r, v2)
     p.grant = replace(p.grant, id=uuid4(), purpose=purpose, head_version=2, head_sha256=v2.evidence_sha256)
+    if purpose == "internal_business_analysis":
+        _enable_commercial(case)
     view = view_of(case, purpose=purpose)
     assert (view["net_profit_minor"], view["change_minor"]) == (600, -100)
     assert view["correction_reason"] == "other"
@@ -287,6 +315,8 @@ def test_adding_the_first_dealing_fill_is_other_not_valuation_adjusted(case, pur
     )
     p.rows = (v1, v2)
     p.grant = replace(p.grant, id=uuid4(), purpose=purpose, head_version=2, head_sha256=v2.evidence_sha256)
+    if purpose == "internal_business_analysis":
+        _enable_commercial(case)
     view = view_of(case, purpose=purpose)
     assert view["verified_execution"] is True
     assert view["correction_reason"] == "other"
@@ -352,6 +382,8 @@ def test_period_end_overflowing_utc_conversion_withholds_as_null_not_raising(cas
     end = datetime.fromisoformat("9999-12-31T23:59:59-05:00")
     p.rows = (replace(r, period=replace(r.period, complete=False, end=end)),)
     p.grant = replace(p.grant, id=uuid4(), purpose=purpose)
+    if purpose == "internal_business_analysis":
+        _enable_commercial(case)
     outcome = case.read(purpose=purpose)
     assert outcome.current.gaps == ("period",) and outcome.current.net_profit_minor is None
     view = view_of(case, purpose=purpose)

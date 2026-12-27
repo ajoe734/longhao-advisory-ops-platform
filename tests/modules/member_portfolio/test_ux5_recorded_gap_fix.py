@@ -72,8 +72,13 @@ def test_the_supervisor_sees_the_expired_source_and_nothing_uses_it(expired, val
         refused(post_event(p.client, expired.late), 409, "DECISION_MEMBER_BINDING_MISSING")
         assert action(p.client, p.decision(expired.record.json()["id"]), "supplement").status_code == 409
 
-        for actor in ("sales", "analyst", "contract-operator"):
+        for actor in ("sales", "analyst"):
             p.get(actor, p.route, status=403)
+        op_view = p.get("contract-operator", p.route)
+        assert op_view["status"] == "source_stale"
+        assert op_view["portfolio"] is None and op_view["source_history"] == []
+        assert op_view["decisions"] == [] and op_view["adoption_reports"] == []
+        assert op_view["allowed_actions"] == []
         p.get(OTHER_MEMBER, p.route, status=404)
         refused(p.client.get(f"/api/v1{p.route}", headers=qa.auth(SUPERVISOR, other_tenant=True)),
                 404, "MEMBER_WORKSPACE_NOT_FOUND")
@@ -290,3 +295,196 @@ def test_the_advisor_is_admitted_and_answered_from_one_profile_version(expired, 
     assert (len(calls), view["status"], bool(view["portfolio"])) == (1, "source_stale", True)
     calls.clear()
     assert [row["status"] for row in listed(p)] == ["source_stale"] and len(calls) == 1
+
+
+# ---- UX5-MEMBER-DEV-13: mid-read recheck (adopted from handoff member.patch) & G1/G2/G3/G6/G8/G16/G17/G18/G19/G21/G22/workers ----
+
+
+@pytest.mark.parametrize("actor,overview,change", [
+    (ADVISOR, False, "suspend"),
+    (ADVISOR, True, "suspend"),
+    (SUPERVISOR, False, "suspend"),
+    (MEMBER, False, "suspend"),
+    (ADVISOR, False, "withdraw"),
+    (SUPERVISOR, True, "withdraw"),
+])
+def test_expired_workspace_reflects_changes_while_waiting_for_the_profile(expired, monkeypatch, actor, overview, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    p = expired.p
+    assert p.view(actor)["status"] == "source_stale"
+    entitlement, = p.get("contract-operator", f"/customers/{p.entry['customer_id']}/entitlements")["items"]
+    version = p.version()
+    uri = f"/api/v1{qa.BASE if overview else p.route}"
+    profiles = p.world.modules["M01"].repository
+    read, waiting, resume = profiles.read, Event(), Event()
+
+    def pause_once(callback):
+        if not waiting.is_set():
+            waiting.set()
+            assert resume.wait(timeout=15)
+        return read(callback)
+
+    monkeypatch.setattr(profiles, "read", pause_once)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(p.client.get, uri, headers=qa.auth(actor))
+        try:
+            assert waiting.wait(timeout=15)
+            if change == "withdraw":
+                ok(p.consent(version=version))
+            else:
+                ok(p.post("contract-supervisor", f"/entitlements/{entitlement['id']}/suspension", {
+                    "reason_code": "synthetic_check", "evidence_ref": p.seeder.asset("synthetic suspension").asset_id,
+                }, version=entitlement["version"]))
+        finally:
+            resume.set()
+        response = reader.result(timeout=15)
+
+    again = p.client.get(uri, headers=qa.auth(actor))
+    for result in (again, response):
+        if overview:
+            assert result.status_code == 200
+            rows = [r for r in result.json()["items"] if r["contract_id"] == p.entry["contract_id"]]
+            assert [row["status"] for row in rows] == ([] if actor == ADVISOR else ["authorization_required"])
+        elif actor == SUPERVISOR:
+            assert result.status_code == 200
+            view = result.json()
+            assert view["status"] == "service_inactive"
+            assert view["entitlement_id"] is None and view["portfolio"] is None
+            assert not view["source_history"] and not view["allowed_actions"]
+        else:
+            assert result.status_code == 404
+            assert result.json()["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+
+
+def test_g21_external_reference_lost_receipt_recovers_original_without_duplicate(portfolio):  # noqa: F811
+    from modules.member_portfolio.service import MemberPortfolioService
+    from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+
+    p = portfolio
+    adapter = SyntheticExternalReferenceAdapter(lose_next_receipt=True)
+    # Swap reference provider on the active M02 service instance (synthetic test seam).
+    mp_svc = p.world.service("M02", "member_portfolio_binding")._lookup.__self__
+    assert isinstance(mp_svc, MemberPortfolioService)
+    mp_svc.reference_provider = adapter
+    ok(p.consent(ANALYSIS))
+    path = f"{p.route}/reference-requests"
+    before = p.view()
+    applied = ok(p.post(SUPERVISOR, path, {"advisor_id": p.seeder.actor(ADVISOR)}, version=before["version"]))
+    req_id = applied.json()["adoption_report_id"]
+    pending = p.view()
+    assert pending["status"] == "mapping_pending"
+    assert "reconcile_member_external_reference" in pending["allowed_actions"]
+    assert adapter.create_calls == 1
+    # Second create request is blocked while the original is pending_unknown.
+    refused(p.post(SUPERVISOR, path, {"advisor_id": p.seeder.actor(ADVISOR)}, version=pending["version"]),
+            409, "MEMBER_REFERENCE_REQUEST_PENDING")
+    assert adapter.create_calls == 1
+    # Query original request only; recovers the exact agent_ref without creating a second agent.
+    ok(p.post(SUPERVISOR, f"{path}/{req_id}/reconcile", {}, version=pending["version"]))
+    assert adapter.create_calls == 1 and adapter.query_calls == 1
+    listed_reqs = p.get(SUPERVISOR, path)["items"]
+    assert listed_reqs[-1]["id"] == req_id and listed_reqs[-1]["status"] == "confirmed"
+    assert listed_reqs[-1]["agent_ref"]
+    # Contract operator sees redacted status only (no holdings, no agent_ref leak).
+    op_view = p.get("contract-operator", p.route)
+    assert op_view["portfolio"] is None and op_view["source_history"] == [] and op_view["decisions"] == []
+    assert "agent_ref" not in p.get("contract-operator", path)["items"][-1]
+
+
+def test_workers_project_published_decision_and_queue_remaining_service_review(portfolio):  # noqa: F811
+    from uuid import UUID
+    from workers.tasks.member_portfolio.consumer import MemberPortfolioEventConsumer
+    from workers.tasks.member_portfolio.tasks import MemberSourceFreshnessWorker
+
+    p = portfolio
+    binding = p.activate()
+    record = p.receive(p.event(binding))
+    formal, publication = p.publish(record)
+    from modules.member_portfolio.service import MemberPortfolioService
+    mp_svc = p.world.service("M02", "member_portfolio_binding")._lookup.__self__
+    assert isinstance(mp_svc, MemberPortfolioService)
+
+    from modules.member_portfolio.ports import MemberDecisionReference
+    expected_ref = MemberDecisionReference(
+        id=UUID(record.json()["event"]["event_id"]),
+        tenant_id=binding.tenant_id,
+        member_portfolio_ref=binding.member_portfolio_ref,
+        customer_id=binding.customer_id,
+        agent_ref=binding.agent_ref,
+        authorization_id=binding.authorization_id,
+        profile_version=binding.profile_version,
+        source_snapshot_id=binding.source_snapshot_id,
+        decision_at=binding.bound_at,
+        research_kind="supplemental",
+        report_version_id=UUID(formal["id"]),
+        publication_id=UUID(publication["id"]),
+        published_at=binding.bound_at,
+        recipient_customer_id=binding.customer_id,
+    )
+    consumer = MemberPortfolioEventConsumer(
+        mp_svc,
+        resolve_publication=lambda _t, _pub: expected_ref,
+    )
+    pub_env = {
+        "tenant_id": str(binding.tenant_id),
+        "event_id": f"pub-evt-{publication['id']}",
+        "event_type": "publication.created",
+        "payload_sha256": "a" * 64,
+        "payload": {"publication_id": publication["id"]},
+    }
+    first = consumer.consume(pub_env)
+    dup = consumer.consume(pub_env)
+    assert first.status == "applied" and first.result_code == "member_decision_projected"
+    assert dup.status == "duplicate"
+    # Member can now answer the projected published decision.
+    ok(p.post(MEMBER, f"{p.route}/decisions/{expected_ref.id}/adoption-reports", {"adoption": "adopted"},
+              version=p.version()))
+
+    # Withdrawal triggers an idempotent remaining-service review item (G9) and privacy handoff ID (G10).
+    ok(p.consent())
+    auth_env = {
+        "tenant_id": str(binding.tenant_id),
+        "event_id": f"auth-evt-{p.version()}",
+        "event_type": "member_portfolio.changed",
+        "payload_sha256": "b" * 64,
+        "payload": {"contract_id": str(binding.contract_id), "change": "authorization"},
+    }
+    res = consumer.consume(auth_env)
+    assert res.status == "applied" and res.result_code == "remaining_service_review_queued"
+    reviews = consumer.remaining_reviews(binding.tenant_id)
+    assert len(reviews) == 1 and reviews[0].reason == "member_withdrew_consent" and reviews[0].privacy_handoff_id
+
+    # Freshness worker notifies once per restricted (status, version).
+    seen = []
+    worker = MemberSourceFreshnessWorker(mp_svc, binding.tenant_id, on_restricted=lambda t, c, s: seen.append((t, c, s)))
+    assert worker.run_once() == 1
+    assert worker.run_once() == 0
+    assert seen == [(binding.tenant_id, binding.contract_id, "authorization_required")]
+
+
+def test_g16_commercial_purpose_requires_separate_consent_and_blocks_member(portfolio):  # noqa: F811
+    from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+    from longhao_platform.types import PlatformError
+    from modules.member_portfolio.service import COMMERCIAL, MemberPortfolioService
+
+    p = portfolio
+    binding = p.activate()
+    record = p.receive(p.event(binding))
+    decision_path = p.workspace_decision(record, *p.publish(record), binding)
+    # Without commercial consent, HTTP GET with purpose=internal_business_analysis stays fail-closed (access_denied).
+    denied = p.get(ADVISOR, f"{decision_path}/execution-outcome?purpose={COMMERCIAL}")
+    assert denied["purpose"] == COMMERCIAL and denied["unavailable"] == "access_denied"
+    assert denied["net_profit_minor"] is None and denied["adoption_status"] == "unknown"
+    # Member cannot request commercial analysis.
+    p.get(MEMBER, f"{decision_path}/execution-outcome?purpose={COMMERCIAL}", status=403)
+    # Commercial scope alone without analysis is rejected.
+    refused(p.consent(COMMERCIAL), 422, "MEMBER_SCOPES_INVALID")
+    # Invalid purpose rejected with 403.
+    p.get(ADVISOR, f"{decision_path}/execution-outcome?purpose=marketing", status=403)
+    # With separate commercial consent, purpose passes workspace check (still no_provider until provider wired).
+    ok(p.consent(ANALYSIS, REPORTING, COMMERCIAL))
+    allowed = p.get(ADVISOR, f"{decision_path}/execution-outcome?purpose={COMMERCIAL}")
+    assert allowed["purpose"] == COMMERCIAL and allowed["unavailable"] == "no_provider"
+    assert allowed["adoption_status"] == "unknown"

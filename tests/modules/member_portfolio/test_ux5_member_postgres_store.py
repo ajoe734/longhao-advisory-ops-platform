@@ -719,3 +719,87 @@ def test_configuration_is_explicit_and_never_printed():
     assert "secret" not in repr(PostgresConfig("password=secret", SyntheticChain()))
     for config in (None, PostgresConfig(" ", SyntheticChain()), PostgresConfig("dbname=x", None)):
         refused(500, "MEMBER_PORTFOLIO_PERSISTENCE_INVALID", PostgresRepository, CATALOG, config)
+
+
+def test_dev13_agent_claim_enforces_concurrent_cross_member_uniqueness_and_new_tables(pg):
+    """G2/G3/G6/G8/G16/G18/G21 persisted and recovered across process restart."""
+    from modules.member_portfolio.service import (
+        COMMERCIAL, REPORT_DISCREPANCY, REQUEST_DATA_UPDATE, REQUEST_REFERENCE, RECONCILE_REFERENCE,
+    )
+    from modules.member_portfolio.synthetic import SyntheticExternalReferenceAdapter
+
+    # G3: initial decline stored on contract SECOND without prior grant.
+    svc = restart(pg.dsn)
+    svc.execute(MEMBER_B, grant(0, scopes=(), key="decline-initial-1", contract=SECOND))
+    reloaded = restart(pg.dsn)
+    dec_detail = reloaded.detail(MEMBER_B, SECOND)
+    assert len(dec_detail["authorization_history"]) == 1
+    assert dec_detail["authorization_history"][0]["scopes"] == []
+
+    # G16: commercial analysis scope persisted and read back cleanly.
+    svc.execute(MEMBER, grant(0, scopes=(ANALYSIS, REPORTING, COMMERCIAL), key="grant-comm-1"))
+    assert COMMERCIAL in restart(pg.dsn).detail(MEMBER, CONTRACT)["authorization"]["scopes"]
+
+    # G2: concurrent bind of the exact same exclusive agent_ref by two members allows exactly one winner.
+    svc.execute(MEMBER_B, grant(1, scopes=(ANALYSIS,), key="grant-b-1", contract=SECOND))
+    s1 = replace(source(10, customer="member-a"), agent_ref="shared-exclusive-agent-99")
+    s2 = replace(source(11, customer="member-b"), agent_ref="shared-exclusive-agent-99")
+    svc_a = restart(pg.dsn)
+    svc_b = restart(pg.dsn)
+    svc_a.inputs.register_source(s1)
+    svc_b.inputs.register_source(s2)
+    results = race(
+        lambda: svc_a.execute(SUPERVISOR, Command(
+            BIND_SOURCE, AGGREGATE, CONTRACT, 1, "race-agent-a",
+            {"source_snapshot_id": str(s1.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+        )),
+        lambda: svc_b.execute(SUPERVISOR, Command(
+            BIND_SOURCE, AGGREGATE, SECOND, 2, "race-agent-b",
+            {"source_snapshot_id": str(s2.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+        )),
+    )
+    ok_count = sum(not isinstance(r, PlatformError) for r in results)
+    conflict_count = sum(isinstance(r, PlatformError) and r.code == "MEMBER_AGENT_REF_CONFLICT" for r in results)
+    assert (ok_count, conflict_count) == (1, 1), results
+
+    # G6/G8/G18: data request, same-timestamp conflict, and discrepancy survive restart.
+    winner = CONTRACT if not isinstance(results[0], PlatformError) else SECOND
+    winner_member = MEMBER if winner == CONTRACT else MEMBER_B
+    winner_cust = "member-a" if winner == CONTRACT else "member-b"
+    winner_ver = restart(pg.dsn).detail(winner_member, winner)["version"] - 1
+    same_ts = s1.observed_at if winner == CONTRACT else s2.observed_at
+    clash_src = replace(source(12, customer=winner_cust), observed_at=same_ts,
+                        agent_ref="shared-exclusive-agent-99", evidence_sha256="c" * 64)
+    writer = restart(pg.dsn)
+    writer.inputs.register_source(clash_src)
+    writer.execute(SUPERVISOR, Command(
+        BIND_SOURCE, AGGREGATE, winner, winner_ver, "bind-conflict-1",
+        {"source_snapshot_id": str(clash_src.id), "advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+    ))
+    assert restart(pg.dsn).detail(winner_member, winner)["status"] == "source_conflict"
+    writer.execute(SUPERVISOR, Command(
+        REQUEST_DATA_UPDATE, AGGREGATE, winner, winner_ver + 1, "data-req-1",
+        {"reason": "持有資料衝突待釐清"}, uuid4(),
+    ))
+    assert len(restart(pg.dsn).list_data_requests(SUPERVISOR, winner)["items"]) == 1
+
+    # G21: pending_unknown external reference survives restart and settles via query_reference only.
+    loser = SECOND if winner == CONTRACT else CONTRACT
+    loser_ver = restart(pg.dsn).detail(SUPERVISOR, loser)["version"] - 1
+    adapter = SyntheticExternalReferenceAdapter(lose_next_receipt=True)
+    req_svc = compose(repository(pg.dsn))
+    req_svc.reference_provider = adapter
+    applied = req_svc.execute(SUPERVISOR, Command(
+        REQUEST_REFERENCE, AGGREGATE, loser, loser_ver, "ref-req-lost-1",
+        {"advisor_id": str(ADVISOR.actor_id)}, uuid4(),
+    ))
+    req_id = applied.response["adoption_report_id"]
+    after_restart = compose(repository(pg.dsn))
+    after_restart.reference_provider = adapter
+    assert after_restart.detail(SUPERVISOR, loser)["status"] == "mapping_pending"
+    after_restart.execute(SUPERVISOR, Command(
+        RECONCILE_REFERENCE, AGGREGATE, loser, loser_ver + 1, "ref-reconcile-1",
+        {"request_id": req_id}, uuid4(),
+    ))
+    assert adapter.create_calls == 1 and adapter.query_calls == 1
+    assert after_restart.detail(SUPERVISOR, loser)["status"] == "reference_confirmed"

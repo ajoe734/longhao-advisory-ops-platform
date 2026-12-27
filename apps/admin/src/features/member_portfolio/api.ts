@@ -64,13 +64,42 @@ export class MemberPortfolioApi {
     return this.request<Workspace>(`/${encodeURIComponent(contract)}`);
   }
 
-  // Service purpose only -- this client has no way to request the
-  // internal_business_analysis projection; the server fixes that server-side.
+  // Service purpose only -- this client method never requests internal_business_analysis.
   executionOutcome(contract: string, decisionId: string, signal?: AbortSignal) {
     return this.request<ExecutionOutcomeView>(
       `/${encodeURIComponent(contract)}/decisions/${encodeURIComponent(decisionId)}/execution-outcome`,
       signal ? { signal } : undefined,
     );
+  }
+
+  // Explicit commercial analysis read -- server enforces separate consent and role.
+  commercialExecutionOutcome(contract: string, decisionId: string, signal?: AbortSignal) {
+    return this.request<ExecutionOutcomeView>(
+      `/${encodeURIComponent(contract)}/decisions/${encodeURIComponent(decisionId)}/execution-outcome?purpose=internal_business_analysis`,
+      signal ? { signal } : undefined,
+    );
+  }
+
+  requestReference(contract: string, version: number, key: string, advisorId: string) {
+    return this.mutate(contract, "/reference-requests", version, key, { advisor_id: advisorId });
+  }
+
+  reconcileReference(contract: string, requestId: string, version: number, key: string) {
+    return this.mutate(contract, `/reference-requests/${encodeURIComponent(requestId)}/reconcile`, version, key, {});
+  }
+
+  requestDataUpdate(contract: string, version: number, key: string, reason: string, sourceSnapshotId?: string) {
+    return this.mutate(contract, "/data-requests", version, key, {
+      reason,
+      ...(sourceSnapshotId ? { source_snapshot_id: sourceSnapshotId } : {}),
+    });
+  }
+
+  reportDiscrepancy(contract: string, decisionId: string, version: number, key: string, reason: string, evidenceRef?: string) {
+    return this.mutate(contract, `/decisions/${encodeURIComponent(decisionId)}/discrepancies`, version, key, {
+      reason,
+      ...(evidenceRef ? { evidence_ref: evidenceRef } : {}),
+    });
   }
 
   mutate(contract: string, path: string, version: number, key: string, body: object) {

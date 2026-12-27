@@ -1,0 +1,680 @@
+diff --git a/api/build_contracts.py b/api/build_contracts.py
+index 712facd..e6c35a4 100644
+--- a/api/build_contracts.py
++++ b/api/build_contracts.py
+@@ -49,7 +49,7 @@ op('M02','get','/customers/{customer_id}/entitlements','list_customer_entitlemen
+ op('M02','post','/contracts/{contract_id}/entitlement-evaluations','evaluate_entitlements','EntitlementEvaluationRequest','EntitlementDecision','授權系統重算條件而非任意開通','entitlement_service','service',202,True)
+ op('M02','post','/entitlements/{entitlement_id}/suspension','suspend_entitlement','SuspensionRequest','Entitlement','有依據的服務權限暫停','contract_supervisor',cas=True)
+ # UX4-MEMBER uses M02's effective contract and entitlement, plus a dedicated member-owned authorization.
+-member_workspace_roles='member,member_portfolio_advisor,member_portfolio_supervisor'
++member_workspace_roles='member,member_portfolio_advisor,member_portfolio_supervisor,contract_operator,contract_supervisor'
+ op('M02','get','/member-portfolio-workspaces','list_member_portfolio_workspaces',None,'MemberPortfolioWorkspaceList','列出本人或授權職務可檢視的親帶工作區',member_workspace_roles,'customer',etag=False,
+    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}])
+ op('M02','get','/member-portfolio-workspaces/{contract_id}','get_member_portfolio_workspace',None,'MemberPortfolioWorkspace','親帶授權、資料時點、專屬決策與採納證據',member_workspace_roles,'customer',
+@@ -364,22 +364,22 @@ resource('EntitlementDecision',{'contract_id':U,'decision':enum('grant','keep','
+ add('GateSnapshot',{'gate':enum('customer_signature','company_acceptance','contract_effective','kyc','suitability','business_clearance','payment','service_period','credential','review','signature'),'result':enum('pass','pending','fail','expired'),'record_id':U,'record_version':POS,'evaluated_at':T})
+ add('SuspensionRequest',{'reason_code':string(maxlen=80),'evidence_ref':U,'until':nullable(T),'customer_notice_template_version':string(maxlen=80)},['reason_code','evidence_ref'])
+ # UX4-MEMBER
+-MEMBER_PURPOSES=enum('member_portfolio_analysis','member_execution_reporting')
++MEMBER_PURPOSES=enum('member_portfolio_analysis','member_execution_reporting','internal_business_analysis')
+ MEMBER_SUMMARY={'contract_id':U,'customer_id':U,'member_portfolio_ref':nullable(U),'version':POS,
+-                'status':enum('service_inactive','authorization_required','source_required','source_stale','active')}
+-add('MemberPortfolioAuthorizationRequest',{'scopes':arr(MEMBER_PURPOSES,0,2),'policy_version':string(maxlen=80),'policy_sha256':SHA})
++                'status':enum('service_inactive','authorization_required','source_required','mapping_pending','reference_confirmed','source_conflict','source_stale','active')}
++add('MemberPortfolioAuthorizationRequest',{'scopes':arr(MEMBER_PURPOSES,0,3),'policy_version':string(maxlen=80),'policy_sha256':SHA})
+ S['MemberPortfolioAuthorizationRequest']['properties']['scopes']['uniqueItems']=True
+ add('MemberPortfolioSourceRequest',{'source_snapshot_id':U,'advisor_id':U})
+ add('MemberPortfolioAdoptionRequest',{'adoption':enum('adopted','not_adopted'),'executed_at':nullable({'type':'string','format':'date-time'})},['adoption'])
+ add('MemberPortfolioCommandReceipt',{'contract_id':U,'version':POS,'adoption_report_id':nullable(U)})
+-add('MemberPortfolioAuthorization',{'id':U,'version':POS,'scopes':arr(MEMBER_PURPOSES,0,2),'analysis_grant_id':nullable(U),'member_id':U,'profile_version':nullable(POS),'policy_version':string(maxlen=80),'policy_sha256':SHA,'recorded_at':T})
++add('MemberPortfolioAuthorization',{'id':U,'version':POS,'scopes':arr(MEMBER_PURPOSES,0,3),'analysis_grant_id':nullable(U),'member_id':U,'profile_version':nullable(POS),'policy_version':string(maxlen=80),'policy_sha256':SHA,'recorded_at':T})
+ add('MemberPortfolioReference',{'member_portfolio_ref':U,'advisor_id':U,'authorization_id':U,'profile_version':POS,'agent_ref':string(maxlen=160),'source_snapshot_id':U,'source_ref':string(maxlen=256),'source_kind':enum('member_self_report','authorized_member_snapshot'),'source_as_of':T,'source_received_at':T,'source_valid_until':T,'source_sha256':SHA,'investment_condition_ref':string(maxlen=256),'bound_at':T})
+-add('MemberPortfolioDecision',{'decision_id':U,'decided_at':T,'research_kind':nullable(enum('shared','supplemental')),'report_version_id':nullable(U),'publication_id':nullable(U),'adoption_status':enum('unknown','adopted','not_adopted'),'execution_status':enum('unknown','member_reported')})
++add('MemberPortfolioDecision',{'decision_id':U,'decided_at':T,'research_kind':nullable(enum('shared','supplemental')),'report_version_id':nullable(U),'publication_id':nullable(U),'adoption_status':enum('unknown','adopted','not_adopted'),'execution_status':enum('unknown','member_reported'),'delivery_id':nullable(U),'delivery_state':nullable(string(maxlen=40)),'accepted_at':nullable(T),'delivered_at':nullable(T),'read_at':nullable(T)},['decision_id','decided_at','research_kind','report_version_id','publication_id','adoption_status','execution_status'])
+ add('MemberExecutionEvidence',{'id':U,'source':enum('member_self_report'),'executed_at':T})
+ add('MemberAdoptionReport',{'id':U,'decision_id':U,'publication_id':U,'adoption':enum('adopted','not_adopted'),'execution_evidence':nullable(ref('MemberExecutionEvidence')),'report_version_id':U,'research_kind':enum('shared','supplemental'),'authorization_id':U,'authorization_version':POS,'member_id':U,'recorded_at':T})
+ add('MemberPortfolioWorkspaceSummary',MEMBER_SUMMARY)
+ add('MemberPortfolioWorkspaceList',{'items':arr(ref('MemberPortfolioWorkspaceSummary'),0,200),'next_cursor':nullable(U)})
+-add('MemberPortfolioWorkspace',{**MEMBER_SUMMARY,'policy_status':enum('TBD'),'policy_version':string(maxlen=80),'policy_sha256':SHA,'policy_text':string(maxlen=500),'authorization':nullable(ref('MemberPortfolioAuthorization')),'authorization_history':{'type':'array','items':ref('MemberPortfolioAuthorization')},'portfolio':nullable(ref('MemberPortfolioReference')),'source_history':{'type':'array','items':ref('MemberPortfolioReference')},'entitlement_id':nullable(U),'entitlement_valid_until':nullable(T),'decisions':{'type':'array','items':ref('MemberPortfolioDecision')},'adoption_reports':{'type':'array','items':ref('MemberAdoptionReport')},'allowed_actions':arr(enum('set_member_portfolio_authorization','bind_member_portfolio_source','report_member_portfolio_adoption'),0,3)})
++add('MemberPortfolioWorkspace',{**MEMBER_SUMMARY,'policy_status':enum('TBD'),'policy_version':string(maxlen=80),'policy_sha256':SHA,'policy_text':string(maxlen=500),'authorization':nullable(ref('MemberPortfolioAuthorization')),'authorization_history':{'type':'array','items':ref('MemberPortfolioAuthorization')},'portfolio':nullable(ref('MemberPortfolioReference')),'source_history':{'type':'array','items':ref('MemberPortfolioReference')},'entitlement_id':nullable(U),'entitlement_valid_until':nullable(T),'decisions':{'type':'array','items':ref('MemberPortfolioDecision')},'adoption_reports':{'type':'array','items':ref('MemberAdoptionReport')},'allowed_actions':arr(enum('set_member_portfolio_authorization','bind_member_portfolio_source','report_member_portfolio_adoption','request_member_external_reference','reconcile_member_external_reference','request_member_data_update','report_member_execution_discrepancy'),0,7)})
+ # M03
+ add('KycDraftRequest',{'form_version':string(maxlen=80),'customer_signature_id':U})
+ add('QuestionAnswer',{'question_id':string(maxlen=80),'answer_type':enum('text','choice','multi_choice','number','boolean','date'),'text_value':nullable(string(maxlen=2000)),'choice_codes':arr(string(maxlen=80),0,30),'number_value':nullable(DEC),'boolean_value':nullable(B),'date_value':nullable(D)},['question_id','answer_type'])
+@@ -983,7 +983,7 @@ add('SubscriptionWorkPage',{'items':arr(ref('SubscriptionWorkItem'),0,200),
+ op('M02','get','/member-portfolio-workspaces/withdrawable-authorizations','list_member_portfolio_withdrawable_authorizations',None,'MemberWithdrawableAuthorizations','列出本人仍可撤回的資料授權版本','member','customer',etag=False,
+    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}],
+    description='僅回傳經驗證本人、同租戶、同一契約與原授權身分有效的撤回引用。撤回仍沿用原授權命令、版本檢核及冪等性，不受服務展示或權益狀態控制。')
+-add('MemberWithdrawableAuthorization',{'contract_id':U,'version':POS,'authorization_version':POS,'scopes':arr(enum('member_portfolio_analysis','member_execution_reporting'),1,2)})
++add('MemberWithdrawableAuthorization',{'contract_id':U,'version':POS,'authorization_version':POS,'scopes':arr(MEMBER_PURPOSES,1,3)})
+ add('MemberWithdrawableAuthorizations',{'items':arr(ref('MemberWithdrawableAuthorization'),0,200),'next_cursor':nullable(U),'policy_version':string(maxlen=80),'policy_sha256':SHA})
+ # UX4-AUDIT extends M14 evidence authority with a separately scoped audit plan.
+ audit_roles = 'internal_auditor'
+diff --git a/api/openapi.yaml b/api/openapi.yaml
+index c6bc175..d0e536a 100644
+--- a/api/openapi.yaml
++++ b/api/openapi.yaml
+@@ -2323,6 +2323,8 @@ paths:
+       - member
+       - member_portfolio_advisor
+       - member_portfolio_supervisor
++      - contract_operator
++      - contract_supervisor
+       x-resource-ownership: self_or_authorized_staff
+       x-audit-action: m02.list_member_portfolio_workspaces
+       x-idempotency-required: false
+@@ -2377,6 +2379,8 @@ paths:
+       - member
+       - member_portfolio_advisor
+       - member_portfolio_supervisor
++      - contract_operator
++      - contract_supervisor
+       x-resource-ownership: self_or_authorized_staff
+       x-audit-action: m02.get_member_portfolio_workspace
+       x-idempotency-required: false
+@@ -22883,8 +22887,9 @@ components:
+             enum:
+             - member_portfolio_analysis
+             - member_execution_reporting
++            - internal_business_analysis
+           minItems: 0
+-          maxItems: 2
++          maxItems: 3
+           uniqueItems: true
+         policy_version:
+           type: string
+@@ -22943,7 +22948,7 @@ components:
+           type: array
+           items: *id034
+           minItems: 0
+-          maxItems: 2
++          maxItems: 3
+         analysis_grant_id:
+           anyOf:
+           - *id001
+@@ -23043,6 +23048,27 @@ components:
+           enum:
+           - unknown
+           - member_reported
++        delivery_id:
++          anyOf:
++          - *id001
++          - type: 'null'
++        delivery_state:
++          anyOf:
++          - type: string
++            maxLength: 40
++          - type: 'null'
++        accepted_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        delivered_at:
++          anyOf:
++          - *id017
++          - type: 'null'
++        read_at:
++          anyOf:
++          - *id017
++          - type: 'null'
+       required:
+       - decision_id
+       - decided_at
+@@ -23120,6 +23146,9 @@ components:
+           - service_inactive
+           - authorization_required
+           - source_required
++          - mapping_pending
++          - reference_confirmed
++          - source_conflict
+           - source_stale
+           - active
+       required:
+@@ -23205,8 +23234,12 @@ components:
+             - set_member_portfolio_authorization
+             - bind_member_portfolio_source
+             - report_member_portfolio_adoption
++            - request_member_external_reference
++            - reconcile_member_external_reference
++            - request_member_data_update
++            - report_member_execution_discrepancy
+           minItems: 0
+-          maxItems: 3
++          maxItems: 7
+       required:
+       - contract_id
+       - customer_id
+@@ -34819,13 +34852,9 @@ components:
+         authorization_version: *id018
+         scopes:
+           type: array
+-          items:
+-            type: string
+-            enum:
+-            - member_portfolio_analysis
+-            - member_execution_reporting
++          items: *id034
+           minItems: 1
+-          maxItems: 2
++          maxItems: 3
+       required:
+       - contract_id
+       - version
+diff --git a/api/operation-catalog.json b/api/operation-catalog.json
+index e76b76a..ed14b77 100644
+--- a/api/operation-catalog.json
++++ b/api/operation-catalog.json
+@@ -570,7 +570,9 @@
+     "roles": [
+       "member",
+       "member_portfolio_advisor",
+-      "member_portfolio_supervisor"
++      "member_portfolio_supervisor",
++      "contract_operator",
++      "contract_supervisor"
+     ],
+     "auth": "customer",
+     "status": 200,
+@@ -588,7 +590,9 @@
+     "roles": [
+       "member",
+       "member_portfolio_advisor",
+-      "member_portfolio_supervisor"
++      "member_portfolio_supervisor",
++      "contract_operator",
++      "contract_supervisor"
+     ],
+     "auth": "customer",
+     "status": 200,
+diff --git a/apps/admin/src/screens/onboarding.tsx b/apps/admin/src/screens/onboarding.tsx
+index 6e62a35..d18f3fb 100644
+--- a/apps/admin/src/screens/onboarding.tsx
++++ b/apps/admin/src/screens/onboarding.tsx
+@@ -548,7 +548,7 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
+ 
+ export function EntitlementsScreen(props: ScreenProps) {
+   const roles = props.identity?.roles ?? [];
+-  if (roles.some((role) => ["member", "member_portfolio_advisor", "member_portfolio_supervisor"].includes(role))) {
++  if (roles.some((role) => ["member", "member_portfolio_advisor", "member_portfolio_supervisor", "contract_operator", "contract_supervisor"].includes(role))) {
+     return <MemberPortfolioScreen key={props.identity?.key} fetcher={props.fetcher} showWithdrawal={roles.includes("member")} />;
+   }
+   return <EntitlementDirectory fetcher={props.fetcher} />;
+diff --git a/apps/api/src/longhao_platform/synthetic_projections.py b/apps/api/src/longhao_platform/synthetic_projections.py
+index da5d1b4..75b7f4a 100644
+--- a/apps/api/src/longhao_platform/synthetic_projections.py
++++ b/apps/api/src/longhao_platform/synthetic_projections.py
+@@ -652,9 +652,21 @@ def project_assignment_to_m12(world: SyntheticWorld, envelope: dict[str, Any]) -
+     _set_cohort(world, envelope["payload"].get("customer_id"))
+ 
+ 
++def project_publication_to_member_portfolio(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
++    consumer = world.service("M02", "member_portfolio_consumer")
++    if consumer is not None:
++        consumer.consume(envelope)
++
++
++def project_member_portfolio_changed(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
++    consumer = world.service("M02", "member_portfolio_consumer")
++    if consumer is not None:
++        consumer.consume(envelope)
++
++
+ EARLY_PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], ...]] = {
+     "report.signature_verified": (project_signed_report_to_m08,),
+-    "publication.created": (project_publication_to_m09,),
++    "publication.created": (project_publication_to_m09, project_publication_to_member_portfolio),
+     "finance.revenue_recognized": (project_recognition_to_m12,),
+     "finance.refund_confirmed": (project_confirmed_refund,),
+     "ownership.assignment_changed": (project_assignment_to_m12,),
+@@ -664,6 +676,7 @@ EARLY_PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], No
+ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], ...]] = {
+     "research.candidate_validated": (project_validated_candidate_to_m07,),
+     "entitlement.changed": (project_entitlement_to_m09,),
++    "member_portfolio.changed": (project_member_portfolio_changed,),
+     "finance.payment_confirmed": (project_payment_condition,),
+     "kyc.decision_recorded": (project_kyc_gate, project_m01_application_version_to_m02_m03),
+     "kyc.refresh_required": (project_kyc_refresh_to_suitability_gate, project_m01_application_version_to_m02_m03),
+diff --git a/apps/api/src/modules/analytics/domain.py b/apps/api/src/modules/analytics/domain.py
+index 642852b..962a6ef 100644
+--- a/apps/api/src/modules/analytics/domain.py
++++ b/apps/api/src/modules/analytics/domain.py
+@@ -65,6 +65,12 @@ DEFINITIONS = (
+                "請求至授權可用的總分鐘 ÷ 完成取證案件", "完成取證案件", "minutes", AUDIT, AUDIT),
+     Definition("unknown_resolution_time", "Unknown 未解時間", "M07 簽署、M09 交付、M14 退款／原筆一致性核對",
+                "結果變成未知至一致性核對的總分鐘 ÷ 已查明案件", "查明且完成核對案件", "minutes", OPS, OPS),
++    Definition("dedicated_activation_time", "專屬服務啟用時間", "M02 會員專屬組合工作區／外部參照申請與授權",
++               "契約成立至專屬參照與來源可用之總分鐘 ÷ 已啟用專屬契約", "已啟用專屬契約", "minutes", OPS, OPS),
++    Definition("dedicated_data_coverage_rate", "專屬可用資料覆蓋率", "M02 會員專屬組合工作區／資料來源時效與授權",
++               "資料新鮮且授權有效之專屬契約數 ÷ 同期有效專屬契約數", "同期有效專屬契約數", "ratio", OPS, OPS),
++    Definition("consent_withdrawal_enforcement_time", "授權撤回落實時間", "M02 會員專屬組合撤回紀錄與停用回執",
++               "有效撤回至停止新使用之總分鐘 ÷ 已撤回授權案件", "已撤回授權案件", "minutes", OPS, OPS),
+ )
+ BY_ID = {definition.id: definition for definition in DEFINITIONS}
+ 
+diff --git a/apps/api/src/modules/analytics/module_facts.py b/apps/api/src/modules/analytics/module_facts.py
+index 7f6dde8..6c932c8 100644
+--- a/apps/api/src/modules/analytics/module_facts.py
++++ b/apps/api/src/modules/analytics/module_facts.py
+@@ -423,8 +423,48 @@ class ModuleFacts:
+             return self._audit(tenant, str(principal.actor_id), period)
+         if identifier == "unknown_resolution_time":
+             return self._recovery(tenant, principal, period)
++        if identifier in {
++            "dedicated_activation_time",
++            "dedicated_data_coverage_rate",
++            "consent_withdrawal_enforcement_time",
++        }:
++            return self._dedicated_member_metric(tenant, identifier, period)
+         return self._absent("M14")
+ 
++    def _dedicated_member_metric(self, tenant: str, identifier: str, period: Period) -> Dataset:
++        world = self.world()
++        mp = world.service("M02", "member_portfolio_service") if world and world.tenant_id == tenant else None
++        if mp is None:
++            return self._absent("M02")
++        from uuid import UUID
++        tenant_id = UUID(tenant)
++        rows = []
++        for contract in mp.eligibility.contracts(tenant_id):
++            _, state = mp._read(tenant_id, contract.contract_id)
++            profile = mp.eligibility.profile_version(tenant_id, contract.customer_id)
++            status = mp._status(contract, state, profile)
++            if identifier == "dedicated_data_coverage_rate":
++                if status != "service_inactive":
++                    at = period.as_of
++                    ev = Evidence("M02", "member_portfolio_workspace", str(contract.contract_id), at, status)
++                    rows.append(Sample(str(contract.contract_id), at, Decimal(int(status == "active")), Decimal(1), (ev,)))
++            elif identifier == "dedicated_activation_time":
++                portfolio = state.get("portfolio")
++                if portfolio is not None and state.get("authorizations"):
++                    start = datetime.fromisoformat(state["authorizations"][0]["recorded_at"].replace("Z", "+00:00"))
++                    end = datetime.fromisoformat(portfolio["bound_at"].replace("Z", "+00:00"))
++                    if period.contains(end):
++                        ev = Evidence("M02", "member_portfolio_workspace", str(contract.contract_id), end, "active")
++                        rows.append(Sample(str(contract.contract_id), end, Decimal(max(0, (end - start).total_seconds() / 60)), Decimal(1), (ev,)))
++            elif identifier == "consent_withdrawal_enforcement_time":
++                for auth in state.get("authorizations", ()):
++                    if not auth.get("scopes"):
++                        at = datetime.fromisoformat(auth["recorded_at"].replace("Z", "+00:00"))
++                        if period.contains(at):
++                            ev = Evidence("M02", "member_portfolio_authorization", auth["id"], at, str(auth["version"]))
++                            rows.append(Sample(auth["id"], at, ZERO, Decimal(1), (ev,)))
++        return Dataset("m02-dedicated-member-v1", tuple(rows))
++
+     def _audit(self, tenant, actor, period):
+         from modules.audit.service import CREATE, PLAN
+ 
+diff --git a/apps/api/src/modules/compliance/entrypoints.py b/apps/api/src/modules/compliance/entrypoints.py
+index 35b6833..f8cf2c1 100644
+--- a/apps/api/src/modules/compliance/entrypoints.py
++++ b/apps/api/src/modules/compliance/entrypoints.py
+@@ -12,6 +12,9 @@ _DISPLAY = {
+     "get_member_portfolio_workspace": DEDICATED_MEMBER_PORTFOLIO,
+     "report_member_portfolio_adoption": DEDICATED_MEMBER_PORTFOLIO,
+     "get_member_portfolio_execution_outcome": DEDICATED_MEMBER_PORTFOLIO,
++    "list_member_external_reference_requests": DEDICATED_MEMBER_PORTFOLIO,
++    "list_member_data_requests": DEDICATED_MEMBER_PORTFOLIO,
++    "list_member_execution_discrepancies": DEDICATED_MEMBER_PORTFOLIO,
+ }
+ _MEMBER_AUTHORIZATION = "set_member_portfolio_authorization"
+ _MEMBER_BINDING = "bind_member_portfolio_source"
+diff --git a/apps/api/src/modules/contracts_entitlements/plugin.py b/apps/api/src/modules/contracts_entitlements/plugin.py
+index a588a3b..0002b70 100644
+--- a/apps/api/src/modules/contracts_entitlements/plugin.py
++++ b/apps/api/src/modules/contracts_entitlements/plugin.py
+@@ -16,6 +16,8 @@ from __future__ import annotations
+ from dataclasses import fields
+ from typing import Any
+ 
++from fastapi import APIRouter, Request as FastAPIRequest
++
+ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+ from longhao_platform.synthetic_world import world_for
+ from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
+@@ -97,13 +99,143 @@ def register(runtime: Any) -> None:
+         from modules.member_portfolio.http import create_router as create_member_portfolio_router
+         from modules.member_portfolio.ports import MemberPortfolioBindingReader
+         from modules.member_portfolio.service import MemberPortfolioService
+-        from modules.member_portfolio.synthetic import SyntheticMemberEligibility, SyntheticMemberInputs
++        from datetime import datetime, timezone
++        from uuid import UUID
++        from longhao_platform.work_items import WorkItem, WorkItemSource
++        from modules.member_portfolio.ports import MemberDecisionReference
++        from modules.member_portfolio.synthetic import (
++            SyntheticDeliveryStageAdapter,
++            SyntheticExecutionEvidenceAdapter,
++            SyntheticExternalReferenceAdapter,
++            SyntheticMemberEligibility,
++            SyntheticMemberInputs,
++        )
+         from workers.tasks.contracts_entitlements.consumer import M02EventConsumer
++        from workers.tasks.member_portfolio.consumer import MemberPortfolioEventConsumer
++        from workers.tasks.member_portfolio.tasks import MemberReferenceReconcileWorker, MemberSourceFreshnessWorker
+ 
+         member_inputs = SyntheticMemberInputs()
+-        member_portfolios = MemberPortfolioService(runtime, SyntheticMemberEligibility(world), member_inputs)
++        member_executions = SyntheticExecutionEvidenceAdapter()
++        member_references = SyntheticExternalReferenceAdapter()
++        member_portfolios = MemberPortfolioService(
++            runtime,
++            SyntheticMemberEligibility(world),
++            member_inputs,
++            executions=member_executions,
++            reference_provider=member_references,
++            delivery_stages=SyntheticDeliveryStageAdapter(world),
++        )
+         runtime.include_router(create_member_portfolio_router(runtime, member_portfolios))
+ 
++        def _resolve_member_publication(tenant: str, publication_id: str) -> MemberDecisionReference | None:
++            m08 = world.modules.get("M08")
++            m07 = world.modules.get("M07")
++            inbox = getattr(runtime, "decision_inbox", None)
++            if m08 is None or m07 is None or inbox is None:
++                return None
++            pub = m08.repository.read(lambda s: s.publications.get((tenant, publication_id)))
++            if pub is None or pub.state != "published" or (pub.audience or {}).get("kind") != "member":
++                return None
++            report = m07.repository.read(lambda s: s.versions.get((tenant, pub.report_version_id)))
++            if report is None or not report.decision_scope or report.decision_scope.get("portfolio_kind") != "member":
++                return None
++            scope = report.decision_scope
++            case = inbox.repository.read(lambda s: s.cases.get(scope["decision_case_id"]))
++            if case is None or case.source.member_binding is None:
++                return None
++            binding = case.source.member_binding
++            if str(binding.member_portfolio_ref) != scope.get("portfolio_ref"):
++                return None
++            try:
++                decided_at = datetime.fromisoformat(case.event["decided_at"].replace("Z", "+00:00"))
++                return MemberDecisionReference(
++                    id=UUID(case.event["event_id"]),
++                    tenant_id=UUID(tenant),
++                    member_portfolio_ref=UUID(binding.member_portfolio_ref),
++                    customer_id=UUID(binding.customer_id),
++                    agent_ref=binding.approved_agent_ref,
++                    authorization_id=UUID(binding.authorization_id),
++                    profile_version=binding.profile_version,
++                    source_snapshot_id=UUID(binding.source_snapshot_id),
++                    decision_at=decided_at.astimezone(timezone.utc),
++                    research_kind="supplemental",
++                    report_version_id=UUID(report.id),
++                    publication_id=UUID(pub.id),
++                    published_at=pub.published_at.astimezone(timezone.utc),
++                    recipient_customer_id=UUID(binding.customer_id),
++                )
++            except (ValueError, KeyError, AttributeError):
++                return None
++
++        def _register_privacy_handoff(review) -> str | None:
++            from uuid import NAMESPACE_URL, uuid5
++            handoff_uid = uuid5(
++                NAMESPACE_URL,
++                f"longhao:privacy-handoff:{review.tenant_id}:{review.contract_id}:{review.authorization_version}",
++            )
++            services = getattr(runtime, "_recovery_services", None)
++            originals = getattr(getattr(services, "privacy", None), "originals", None)
++            register = getattr(originals, "register_member_request", None)
++            if callable(register):
++                register(handoff_uid, "delete")
++            return str(handoff_uid)
++
++        member_consumer = MemberPortfolioEventConsumer(
++            member_portfolios,
++            resolve_publication=_resolve_member_publication,
++            on_privacy_handoff=_register_privacy_handoff,
++        )
++
++        mp_review_router = APIRouter(tags=["M02"])
++
++        @mp_review_router.get("/member-portfolio-remaining-reviews")
++        def _list_remaining_reviews(request: FastAPIRequest):
++            principal = runtime.authenticator.authenticate(
++                PlatformRequest(request.method, request.url.path, dict(request.headers))
++            )
++            if principal.actor_type != "human" or not (principal.roles & {"contract_operator", "contract_supervisor"}):
++                return {"tenant_id": str(principal.tenant_id), "items": []}
++            return {
++                "tenant_id": str(principal.tenant_id),
++                "items": [
++                    {
++                        "contract_id": str(row.contract_id),
++                        "customer_id": str(row.customer_id) if row.customer_id else None,
++                        "authorization_version": row.authorization_version,
++                        "recorded_at": row.recorded_at,
++                        "reason": row.reason,
++                        "privacy_handoff_id": row.privacy_handoff_id,
++                    }
++                    for row in member_consumer.remaining_reviews(principal.tenant_id)
++                ],
++            }
++
++        runtime.include_router(mp_review_router)
++        runtime.register_work_item_source(WorkItemSource(
++            "member_portfolio_remaining_service",
++            "/api/v1/member-portfolio-remaining-reviews",
++            lambda page: [
++                WorkItem(
++                    tenant_id=page["tenant_id"],
++                    work_item_id=f"member-remaining:{row['contract_id']}:v{row['authorization_version']}",
++                    workspace="客戶與申辦",
++                    work_type="專屬授權撤回／剩餘服務評估",
++                    title="會員撤回專屬資料授權，請評估剩餘可履行服務",
++                    source="M02 會員專屬組合",
++                    subject=f"契約 {row['contract_id']}",
++                    reason=row["reason"],
++                    assignee="契約營運",
++                    due_at=None,
++                    priority="high",
++                    status="waiting_person",
++                    next_step="核對獨立訂閱權益與資料權利案件，保留法定證據",
++                    open_path=f"/contracts/{row['contract_id']}",
++                    correlation_reference=row.get("privacy_handoff_id"),
++                )
++                for row in page.get("items", ())
++            ],
++        ))
++
+         world.bind(
+             MODULE_ID,
+             repository,
+@@ -117,6 +249,51 @@ def register(runtime: Any) -> None:
+             webhook=webhook,
+             member_portfolio_binding=MemberPortfolioBindingReader(member_portfolios.lookup_binding),
+             member_portfolio_inputs=member_inputs,
++            member_portfolio_service=member_portfolios,
++            member_portfolio_consumer=member_consumer,
++            member_portfolio_executions=member_executions,
++            member_portfolio_references=member_references,
++        )
++        _seen_mp_events: set[UUID] = set()
++
++        def _drain_member_portfolio_outbox() -> int:
++            processed = 0
++            for ev in runtime.store.outbox():
++                if ev.event_type != "member_portfolio.changed" or ev.event_id in _seen_mp_events:
++                    continue
++                _seen_mp_events.add(ev.event_id)
++                member_consumer.consume({
++                    "event_id": str(ev.event_id),
++                    "event_type": ev.event_type,
++                    "schema_version": ev.schema_version,
++                    "tenant_id": str(ev.tenant_id),
++                    "producer": ev.producer,
++                    "aggregate_type": ev.aggregate_type,
++                    "aggregate_id": str(ev.aggregate_id),
++                    "aggregate_version": ev.aggregate_version,
++                    "sequence_no": ev.sequence_no,
++                    "occurred_at": ev.occurred_at.isoformat().replace("+00:00", "Z"),
++                    "emitted_at": ev.emitted_at.isoformat().replace("+00:00", "Z"),
++                    "correlation_id": str(ev.correlation_id),
++                    "causation_id": str(ev.causation_id) if ev.causation_id else None,
++                    "idempotency_key": ev.idempotency_key,
++                    "classification": ev.classification,
++                    "payload_sha256": ev.payload_sha256,
++                    "payload": ev.payload,
++                })
++                processed += 1
++            return processed
++
++        world.add_worker("M02.member_portfolio_outbox", _drain_member_portfolio_outbox)
++        world.add_worker(
++            "M02.member_reference_reconcile",
++            MemberReferenceReconcileWorker(
++                member_portfolios, UUID(world.tenant_id), PERSONAS_BY_KEY["member-portfolio-supervisor"].principal(),
++            ).run_once,
++        )
++        world.add_worker(
++            "M02.member_source_freshness",
++            MemberSourceFreshnessWorker(member_portfolios, UUID(world.tenant_id)).run_once,
+         )
+         from workers.tasks.contracts_entitlements.tasks import (
+             CompanyReturnWorker, DueStartWorker, DueTerminationWorker, EntitlementRecheckWorker,
+diff --git a/apps/api/src/modules/decision/member_portfolio.py b/apps/api/src/modules/decision/member_portfolio.py
+index cb2a20d..675a018 100644
+--- a/apps/api/src/modules/decision/member_portfolio.py
++++ b/apps/api/src/modules/decision/member_portfolio.py
+@@ -28,6 +28,7 @@ class MemberPortfolioBinding:
+     # Persist the authority snapshot with the case for later equality checks.
+     # Older demo receipts predate these M02 fields.
+     source_snapshot_id: str | None = None
++    source_as_of: datetime | None = None
+     authorization_record_id: str | None = None
+     revoked_at: datetime | None = None
+ 
+@@ -40,13 +41,18 @@ class MemberPortfolioBinding:
+         )
+ 
+     def versions(self) -> dict[str, str | int]:
+-        return {
++        out: dict[str, str | int] = {
+             "member_id": self.member_id, "customer_id": self.customer_id,
+             "approved_agent_ref": self.approved_agent_ref, "approved_agent_version": self.approved_agent_version,
+             "authorization_id": self.authorization_id, "authorization_version": self.authorization_version,
+             "profile_id": self.profile_id, "profile_version": self.profile_version,
+             "entitlement_id": self.entitlement_id, "entitlement_version": self.entitlement_version,
+         }
++        if self.source_snapshot_id is not None:
++            out["source_snapshot_id"] = self.source_snapshot_id
++        if self.source_as_of is not None:
++            out["source_as_of"] = self.source_as_of.isoformat().replace("+00:00", "Z")
++        return out
+ 
+ 
+ class MemberPortfolioLookup(Protocol):
+diff --git a/apps/api/src/modules/decision/repository.py b/apps/api/src/modules/decision/repository.py
+index 2005dfd..acfe65b 100644
+--- a/apps/api/src/modules/decision/repository.py
++++ b/apps/api/src/modules/decision/repository.py
+@@ -311,6 +311,7 @@ def _case_from_json(value: dict[str, Any], case_type: type[Any]) -> Any:
+ 
+ def _binding_to_json(binding: MemberPortfolioBinding) -> dict[str, Any]:
+     result = asdict(binding)
++    result["source_as_of"] = wire_time(binding.source_as_of) if binding.source_as_of else None
+     result["revoked_at"] = wire_time(binding.revoked_at) if binding.revoked_at else None
+     result["effective_from"] = wire_time(binding.effective_from)
+     result["effective_until"] = wire_time(binding.effective_until) if binding.effective_until else None
+@@ -321,7 +322,9 @@ def _binding_from_json(value: dict[str, Any] | None) -> MemberPortfolioBinding |
+     if value is None:
+         return None
+     return MemberPortfolioBinding(
+-        **{**value, "revoked_at": _parse_time(value["revoked_at"]) if value.get("revoked_at") else None,
++        **{**value,
++           "source_as_of": _parse_time(value["source_as_of"]) if value.get("source_as_of") else None,
++           "revoked_at": _parse_time(value["revoked_at"]) if value.get("revoked_at") else None,
+            "effective_from": _parse_time(value["effective_from"]),
+            "effective_until": _parse_time(value["effective_until"]) if value["effective_until"] else None}
+     )
+diff --git a/apps/api/src/modules/decision/service.py b/apps/api/src/modules/decision/service.py
+index 1f9ca3d..2f35675 100644
+--- a/apps/api/src/modules/decision/service.py
++++ b/apps/api/src/modules/decision/service.py
+@@ -840,9 +840,33 @@ class DecisionInbox:
+     def _view(
+         self, case: DecisionCase, principal: Principal, *, research: list[dict[str, Any]] | None = None,
+     ) -> dict[str, Any]:
++        now = self._clock()
++        source_block = case.source_block
++        if not case.terminal and not case.source_blocked and case.source.kind == "member":
++            try:
++                condition = self.intake.check_current_source(case.source, case.event, now)
++            except SourceAuthorityUnknown:
++                condition = None
++            if condition is not None:
++                source_block = {
++                    "reason_code": condition.code,
++                    "event_version": case.event["event_version"],
++                    "source_time": wire_time(condition.source_time) if condition.source_time else None,
++                    "source_version": condition.source_version,
++                    "blocked_at": wire_time(now),
++                    "resolved_at": None,
++                }
++        live_blocked = source_block is not None and source_block.get("resolved_at") is None
+         if research is None:
+-            research = self._find_research(case, self._clock()) if case.state == "opened" and not case.conflict_pending and not case.source_blocked else []
+-        actions = self._actions(case, principal)
++            research = self._find_research(case, now) if case.state == "opened" and not case.conflict_pending and not live_blocked else []
++        excluded = (
++            self._explain_exclusions(case, now)
++            if self._explain_exclusions and case.state == "opened" and not case.conflict_pending and not live_blocked
++            else []
++        )
++        actions = [] if live_blocked and case.source_blocked else self._actions(case, principal)
++        if live_blocked and not case.source_blocked:
++            actions = [act for act in actions if act not in HANDOFF_ACTIONS]
+         return deepcopy({
+             "id": case.id, "tenant_id": case.source.tenant_id, "version": case.version,
+             "created_at": wire_time(case.received_at), "updated_at": wire_time(case.updated_at),
+@@ -855,7 +879,8 @@ class DecisionInbox:
+             "formal_research": research, "conflicts": [_conflict_view(row, case.event) for row in case.conflicts.values()],
+             "conflict_pending": case.conflict_pending, "timeline": case.timeline,
+             "member_binding": case.source.member_binding.versions() if case.source.member_binding else None,
+-            "source_block": _block_view(case.source_block),
++            "source_block": _block_view(source_block),
++            **({"excluded_research": excluded} if excluded else {}),
+             "source_history": [_block_view(entry) for entry in case.source_history],
+             "next_step": case.next_step, "deadline": case.deadline, "evidence_requests": case.evidence_requests,
+             "superseded_versions": case.superseded_versions, "anomalies": self._anomalies(case),
+diff --git a/apps/api/src/modules/decision/synthetic.py b/apps/api/src/modules/decision/synthetic.py
+index e30d484..4eb2005 100644
+--- a/apps/api/src/modules/decision/synthetic.py
++++ b/apps/api/src/modules/decision/synthetic.py
+@@ -89,7 +89,8 @@ class SyntheticMemberPortfolioLookup:
+             authorization_record_id=str(row.authorization_record_id),
+             profile_id=str(row.customer_id), profile_version=row.profile_version,
+             entitlement_id=str(row.entitlement_id), entitlement_version=row.entitlement_version,
+-            authorization_active=True, entitlement_active=True, source_snapshot_id=str(row.source_snapshot_id),
++            authorization_active=True, entitlement_active=True,
++            source_snapshot_id=str(row.source_snapshot_id), source_as_of=row.source_as_of,
+             effective_from=max(row.bound_at, row.source_as_of),
+             effective_until=min(row.entitlement_valid_until, row.source_valid_until),
+         )
+diff --git a/apps/api/src/modules/recovery/synthetic.py b/apps/api/src/modules/recovery/synthetic.py
+index 7e22471..96e578c 100644
+--- a/apps/api/src/modules/recovery/synthetic.py
++++ b/apps/api/src/modules/recovery/synthetic.py
+@@ -186,6 +186,13 @@ class SyntheticGovernance:
+             utc_now(), outcome, _id(operation, outcome), True, True))
+ 
+     # ---- UC-21-E
++    def register_member_request(self, uid: UUID, kind: str = "delete") -> None:
++        """Register an explicit M02 withdrawal/deletion handoff as a tracked privacy request (G10)."""
++        if kind not in {"correct", "delete", "access", "stop_use"}:
++            raise ValueError("unsupported privacy request kind")
++        with self._lock:
++            self._requests.setdefault(uid, kind)
++
+     def requests(self, tenant_id: UUID) -> tuple[UUID, ...]:
+         if tenant_id != TENANT:
+             return ()
+diff --git a/apps/api/src/modules/service_cases/service.py b/apps/api/src/modules/service_cases/service.py
+index 4a31bcb..146a984 100644
+--- a/apps/api/src/modules/service_cases/service.py
++++ b/apps/api/src/modules/service_cases/service.py
+@@ -1930,7 +1930,7 @@ class ServiceCaseService(CaseContinuityCommands, ServiceScheduleQueries, Service
+     def _authorize_case_create(self, context: ActorContext) -> None:
+         if context.principal_type == "customer":
+             return
+-        if self._authorized(context, _SERVICE_AGENT):
++        if self._authorized(context, _SERVICE_AGENT | {"member_portfolio_advisor"}):
+             return
+         raise ForbiddenError("actor cannot create service cases")
+ 

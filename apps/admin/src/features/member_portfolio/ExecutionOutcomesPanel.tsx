@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
-import type { DecisionReference, ExecutionOutcomeView, Workspace } from "./types";
+import type { BenchmarkReference, DecisionReference, ExecutionOutcomeView, Workspace } from "./types";
 
 const ADOPTION_TEXT: Record<string, string> = { unknown: "尚無採納回報", adopted: "已採納", not_adopted: "未採納" };
 
@@ -31,6 +31,11 @@ function money(minor: number, currency: string) {
   return `${currency} ${sign}${(Math.abs(minor) / 100).toFixed(2)}`;
 }
 
+function bps(value: number) {
+  const sign = value < 0 ? "-" : "";
+  return `${sign}${(Math.abs(value) / 100).toFixed(2)}%`;
+}
+
 type View =
   | { kind: "loading" }
   | { kind: "ready"; outcome: ExecutionOutcomeView }
@@ -45,14 +50,6 @@ type View =
 // surface under a newer work context.
 export function useExecutionOutcome(api: MemberPortfolioApi, workspace: Workspace | null, onExpired: () => void) {
   const [selection, setSelection] = useState<{ row: DecisionReference; view: View }>();
-  // Once any read proves the workspace snapshot this screen is holding is out
-  // of date -- a 409 mid-read, or a successful read whose own self-report
-  // fields disagree with the decision's summary row rendered from that same
-  // snapshot -- that fact must survive collapsing the panel or switching to a
-  // different decision, not just the one row that happened to expose it.
-  // Only a genuinely new workspace snapshot (the effect below) may clear it;
-  // closing the panel must not quietly forget it and let a later open render
-  // fresh panel data next to a summary already known to be wrong.
   const [staleWorkspace, setStaleWorkspace] = useState(false);
   const current = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
@@ -115,11 +112,6 @@ export function ExecutionOutcomesPanel({ row, outcome, onWorkspaceChanged }: {
   const panelId = useId();
   const view = outcome.selection?.row === row ? outcome.selection.view : undefined;
   const open = () => void outcome.read(row);
-  // A stale "changed" result must not leave the decision's own adoption/execution
-  // summary (rendered from the surrounding workspace snapshot) on screen next to a
-  // freshly requeried panel. Re-reading only this panel can never fix that -- only
-  // reloading the whole workspace, which this screen already remounts on a version
-  // change, keeps the summary and the panel pointed at the same decision and version.
   const requery = () => onWorkspaceChanged();
   return <>
     <div className="member-actions">
@@ -137,7 +129,21 @@ export function ExecutionOutcomesPanel({ row, outcome, onWorkspaceChanged }: {
   </>;
 }
 
+function BenchmarkCard({ title, item }: { title: string; item: BenchmarkReference }) {
+  return <section aria-label={title}>
+    <h6>{title}</h6>
+    <dl className="member-fields">
+      <div><dt>參照識別</dt><dd>{item.reference_id}</dd></div>
+      <div><dt>名稱</dt><dd>{item.label}</dd></div>
+      {item.period_start && item.period_end && <div><dt>期間</dt><dd>{item.period_start} ～ {item.period_end}</dd></div>}
+      <div><dt>報酬率（僅供分欄參考，不取代本人實績）</dt><dd>{item.return_bps != null ? `${bps(item.return_bps)}（${item.policy_status}）` : "未知"}</dd></div>
+    </dl>
+  </section>;
+}
+
 function OutcomeFields({ data }: { data: ExecutionOutcomeView }) {
+  const showOriginal = data.version != null && data.version > 1
+    && (data.original_net_profit_minor != null || data.previous_net_profit_minor != null);
   return <>
     {/* 本人自述與可信成交分行顯示，互不推導、互不合併。 */}
     <section aria-label="本人自述">
@@ -152,12 +158,6 @@ function OutcomeFields({ data }: { data: ExecutionOutcomeView }) {
     <section aria-label="可信成交">
       <h5>可信成交</h5>
       {data.unavailable && <p>{UNAVAILABLE_TEXT[data.unavailable] ?? "實際執行與報酬未知"}</p>}
-      {/* `version == null` means no source has ever connected for this decision at
-          all. A revision can still exist (version/correction/evidence/period/method
-          below) with `verified_execution` left unknown -- e.g. every fill on the
-          current version was cancelled -- and that traceable history must not be
-          collapsed into the same terse "no evidence" message; only the money
-          figures stay withheld, which the fields below already do on their own. */}
       {!data.unavailable && data.version == null && <p>實際執行與報酬未知（無成交證據）</p>}
       {!data.unavailable && data.version != null && <dl className="member-fields">
         <div><dt>驗證來源</dt><dd>{data.source_kind === "verified_member_statement" ? "已驗證本人對帳單" : data.source_kind ?? "未提供"}</dd></div>
@@ -171,11 +171,32 @@ function OutcomeFields({ data }: { data: ExecutionOutcomeView }) {
             ? money(data.net_profit_minor, data.currency)
             : "缺資料，不顯示精準總獲利"
         }</dd></div>
+        {data.member_return_bps != null && <div><dt>本人期間報酬率</dt><dd>{bps(data.member_return_bps)}（方法待核定 {data.return_method_status ?? "TBD"}）</dd></div>}
         {data.change_minor != null && data.currency && <div><dt>與前次報表差額</dt><dd>{money(data.change_minor, data.currency)}</dd></div>}
         <div><dt>版本</dt><dd>{data.version}{data.previous_version != null ? `（前版 ${data.previous_version}）` : ""}</dd></div>
         {data.correction_reason && <div><dt>更正類型</dt><dd>{CORRECTION_TEXT[data.correction_reason] ?? data.correction_reason}</dd></div>}
         {data.evidence_ref && <div><dt>證據雜湊參照</dt><dd>{data.evidence_ref}</dd></div>}
       </dl>}
+      {showOriginal && data.currency && <section aria-label="原版與更正版對照">
+        <h6>原版與更正版對照</h6>
+        <div className="member-comparison-grid">
+          {data.original_net_profit_minor != null && <dl className="member-fields">
+            <div><dt>原版（第 {data.original_version ?? 1} 版）期間淨損益</dt><dd>{money(data.original_net_profit_minor, data.currency)}</dd></div>
+            {data.original_period_start && data.original_period_end && <div><dt>原版期間</dt><dd>{data.original_period_start} ～ {data.original_period_end}</dd></div>}
+          </dl>}
+          {data.previous_net_profit_minor != null && data.previous_version != null && data.previous_version !== data.original_version && <dl className="member-fields">
+            <div><dt>前版（第 {data.previous_version} 版）期間淨損益</dt><dd>{money(data.previous_net_profit_minor, data.currency)}</dd></div>
+            {data.previous_period_start && data.previous_period_end && <div><dt>前版期間</dt><dd>{data.previous_period_start} ～ {data.previous_period_end}</dd></div>}
+          </dl>}
+        </div>
+      </section>}
     </section>
+    {(data.model_reference || data.pool_reference) && <section aria-label="模型與投資公司 pool 分欄參照">
+      <h5>模型與投資公司 pool 參照（與本人實績分欄）</h5>
+      <div className="member-comparison-grid">
+        {data.model_reference && <BenchmarkCard title="模型組合參照" item={data.model_reference} />}
+        {data.pool_reference && <BenchmarkCard title="投資公司 pool 參照" item={data.pool_reference} />}
+      </div>
+    </section>}
   </>;
 }

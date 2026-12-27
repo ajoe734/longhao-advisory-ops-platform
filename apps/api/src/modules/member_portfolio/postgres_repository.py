@@ -32,6 +32,14 @@ from modules.audit.repository import AuditChain
 from .service import AGGREGATE, empty_state, wire_time
 
 PRODUCER = "M02"
+HISTORY_KEYS = (
+    "authorizations",
+    "source_history",
+    "adoption_reports",
+    "reference_requests",
+    "data_requests",
+    "discrepancies",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,12 +96,16 @@ class PostgresRepository:
                 db.execute("SET LOCAL ROLE longhao_m02")
                 db.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
                 if not db.execute("""
-                    SELECT count(*) = 8 AND bool_and(relforcerowsecurity AND row_security_active(oid)) AS ok
+                    SELECT count(*) = 12 AND bool_and(relforcerowsecurity AND row_security_active(oid)) AS ok
                     FROM pg_class WHERE oid IN (
                         'contract.contract'::regclass, 'contract.member_portfolio_workspace'::regclass,
                         'contract.member_portfolio_authorization'::regclass,
                         'contract.member_portfolio_source_revision'::regclass,
                         'contract.member_portfolio_adoption_report'::regclass,
+                        'contract.member_portfolio_agent_claim'::regclass,
+                        'contract.member_portfolio_reference_request'::regclass,
+                        'contract.member_portfolio_data_request'::regclass,
+                        'contract.member_portfolio_discrepancy'::regclass,
                         'core.idempotency_record'::regclass, 'core.audit_event'::regclass, 'core.outbox'::regclass)
                 """).fetchone()["ok"]:
                     raise _unavailable(retryable=False)
@@ -113,7 +125,8 @@ class PostgresRepository:
     def _state(db, tenant: UUID, contract_id: UUID) -> tuple[dict | None, int]:
         key = (tenant, contract_id)
         head = db.execute("""
-            SELECT version, member_portfolio_ref, source_snapshot FROM contract.member_portfolio_workspace
+            SELECT version, member_portfolio_ref, source_snapshot, source_conflict
+            FROM contract.member_portfolio_workspace
             WHERE tenant_id=%s AND contract_id=%s
         """, key).fetchone()
         if head is None:
@@ -132,6 +145,18 @@ class PostgresRepository:
             JOIN contract.member_portfolio_authorization a
               ON (a.tenant_id,a.contract_id,a.id)=(r.tenant_id,r.contract_id,r.authorization_id)
             WHERE r.tenant_id=%s AND r.contract_id=%s ORDER BY r.workspace_version
+        """, key).fetchall()
+        ref_requests = db.execute("""
+            SELECT payload, workspace_version FROM contract.member_portfolio_reference_request
+            WHERE tenant_id=%s AND contract_id=%s ORDER BY workspace_version
+        """, key).fetchall()
+        data_requests = db.execute("""
+            SELECT payload, workspace_version FROM contract.member_portfolio_data_request
+            WHERE tenant_id=%s AND contract_id=%s ORDER BY workspace_version
+        """, key).fetchall()
+        discrepancies = db.execute("""
+            SELECT payload, workspace_version FROM contract.member_portfolio_discrepancy
+            WHERE tenant_id=%s AND contract_id=%s ORDER BY workspace_version
         """, key).fetchall()
         state = {
             "authorizations": [{
@@ -154,36 +179,60 @@ class PostgresRepository:
                 "authorization_version": row["authorization_version"],
                 "member_id": str(row["member_actor_id"]), "recorded_at": wire_time(row["recorded_at"]),
             } for row in reports],
+            "reference_requests": [row["payload"] for row in ref_requests],
+            "data_requests": [row["payload"] for row in data_requests],
+            "discrepancies": [row["payload"] for row in discrepancies],
+            "source_conflict": head["source_conflict"],
         }
         # Every version appended exactly one history row. A gap, a hidden row or a head
         # that is not the latest source must never be served as the current authority.
-        versions = sorted(row["workspace_version"] for row in (*grants, *sources, *reports))
+        versions = sorted(row["workspace_version"] for row in (
+            *grants, *sources, *reports, *ref_requests, *data_requests, *discrepancies,
+        ))
         current = state["source_history"][-1] if sources else None
         if (versions != list(range(1, head["version"] + 1)) or state["portfolio"] != current
                 or _text(head["member_portfolio_ref"]) != (current and current["member_portfolio_ref"])):
             raise _unavailable(retryable=False)
         return state, head["version"]
 
+    @staticmethod
+    def _claim_agent_ref(db, tenant: UUID, contract_id: UUID, customer_id: UUID, agent_ref: str) -> None:
+        """Enforce G2 at database level across concurrent transactions."""
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                   (json.dumps(["member_portfolio_agent", str(tenant), agent_ref]),))
+        existing = db.execute("""
+            SELECT customer_id FROM contract.member_portfolio_agent_claim
+            WHERE tenant_id=%s AND agent_ref=%s
+        """, (tenant, agent_ref)).fetchone()
+        if existing is not None:
+            if UUID(str(existing["customer_id"])) != customer_id:
+                raise PlatformError(409, "MEMBER_AGENT_REF_CONFLICT", "此專屬外部參照已歸屬其他會員，不可共用。")
+            return
+        _insert(db, "contract.member_portfolio_agent_claim",
+                tenant_id=tenant, agent_ref=agent_ref, customer_id=customer_id, contract_id=contract_id)
+
     def _write(self, db, tenant: UUID, contract_id: UUID, before: Mapping, after: Mapping, version: int) -> None:
         # One command, one history row. The comparison at the end catches rewritten rows.
-        if sum(len(after[name]) - len(before[name])
-               for name in ("authorizations", "source_history", "adoption_reports")) != 1:
+        if sum(len(after[name]) - len(before[name]) for name in HISTORY_KEYS) != 1:
             raise PlatformError(500, "INVALID_HANDLER_RESULT")
         key = {"tenant_id": tenant, "contract_id": contract_id}
-        grant, portfolio = after["authorizations"][-1], after["portfolio"]
+        grant = after["authorizations"][-1] if after["authorizations"] else None
+        portfolio = after["portfolio"]
         head = {
             "member_portfolio_ref": portfolio and portfolio["member_portfolio_ref"],
             "advisor_id": portfolio and portfolio["advisor_id"],
-            "current_analysis_grant_id": grant["analysis_grant_id"],
+            "current_analysis_grant_id": grant and grant["analysis_grant_id"],
             "profile_version": portfolio and portfolio["profile_version"],
             "source_snapshot": portfolio and Jsonb(portfolio),
+            "source_conflict": after.get("source_conflict") and Jsonb(after["source_conflict"]),
         }
-        if version == 1:
-            contract = db.execute("SELECT customer_id FROM contract.contract WHERE tenant_id=%s AND id=%s",
+        contract_row = db.execute("SELECT customer_id FROM contract.contract WHERE tenant_id=%s AND id=%s",
                                   (tenant, contract_id)).fetchone()
-            if contract is None:
-                raise _unavailable(retryable=False)
-            _insert(db, "contract.member_portfolio_workspace", **key, customer_id=contract["customer_id"], **head)
+        if contract_row is None:
+            raise _unavailable(retryable=False)
+        customer_id = UUID(str(contract_row["customer_id"]))
+        if version == 1:
+            _insert(db, "contract.member_portfolio_workspace", **key, customer_id=customer_id, **head)
         else:
             changed = db.execute(sql.SQL("""
                 UPDATE contract.member_portfolio_workspace SET {}
@@ -201,6 +250,7 @@ class PostgresRepository:
                     policy_version=row["policy_version"], policy_sha256=row["policy_sha256"],
                     scopes=row["scopes"], recorded_at=row["recorded_at"])
         for row in after["source_history"][len(before["source_history"]):]:
+            self._claim_agent_ref(db, tenant, contract_id, customer_id, row["agent_ref"])
             _insert(db, "contract.member_portfolio_source_revision", **key, advisor_id=row["advisor_id"],
                     analysis_grant_id=row["authorization_id"], profile_version=row["profile_version"],
                     snapshot=Jsonb(row), bound_at=row["bound_at"])
@@ -212,6 +262,17 @@ class PostgresRepository:
                     report_version_ref=row["report_version_id"], research_kind=row["research_kind"],
                     adoption=row["adoption"], execution_evidence_id=evidence.get("id"),
                     reported_executed_at=evidence.get("executed_at"), recorded_at=row["recorded_at"])
+        for row in after["reference_requests"][len(before["reference_requests"]):]:
+            if row["status"] == "confirmed" and row.get("agent_ref"):
+                self._claim_agent_ref(db, tenant, contract_id, customer_id, row["agent_ref"])
+            _insert(db, "contract.member_portfolio_reference_request", **key,
+                    request_id=row["id"], status=row["status"], payload=Jsonb(row))
+        for row in after["data_requests"][len(before["data_requests"]):]:
+            _insert(db, "contract.member_portfolio_data_request", **key,
+                    request_id=row["id"], payload=Jsonb(row), requested_at=row["requested_at"])
+        for row in after["discrepancies"][len(before["discrepancies"]):]:
+            _insert(db, "contract.member_portfolio_discrepancy", **key,
+                    discrepancy_id=row["id"], payload=Jsonb(row), reported_at=row["reported_at"])
         # A field these tables cannot hold must fail the command now instead of
         # disappearing at the next restart.
         if self._state(db, tenant, contract_id) != (after, version):

@@ -148,6 +148,11 @@ def test_unconfigured_provider_stays_unknown_and_never_mutates_or_produces_profi
         "period_start": None, "period_end": None, "currency": None, "method": None,
         "gaps": [], "net_profit_minor": None, "change_minor": None,
         "version": None, "previous_version": None, "correction_reason": None, "evidence_ref": None,
+        "member_return_bps": None, "return_method_status": None,
+        "model_reference": None, "pool_reference": None,
+        "original_version": None, "original_net_profit_minor": None,
+        "original_period_start": None, "original_period_end": None,
+        "previous_net_profit_minor": None, "previous_period_start": None, "previous_period_end": None,
     }
     for persona in (qa.MEMBER, qa.ADVISOR, qa.SUPERVISOR):
         assert s.call(persona, "GET", exec_path).body == expected
@@ -205,6 +210,9 @@ def test_verified_execution_is_distinct_from_self_report_and_hides_internal_iden
         "reported_at", "reported_execution_at", "verified_execution", "source_kind", "observed_at",
         "period_start", "period_end", "currency", "method", "gaps", "net_profit_minor", "change_minor",
         "version", "previous_version", "correction_reason", "evidence_ref",
+        "member_return_bps", "return_method_status", "model_reference", "pool_reference",
+        "original_version", "original_net_profit_minor", "original_period_start", "original_period_end",
+        "previous_net_profit_minor", "previous_period_start", "previous_period_end",
     }
     raw_fill_id = str(case.provider.original.fills[0].id)
     assert raw_fill_id not in response.text
