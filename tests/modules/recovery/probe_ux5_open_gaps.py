@@ -21,6 +21,7 @@ _path = Path(__file__).parents[1] / "legendflow_delivery/conftest.py"
 _spec = importlib.util.spec_from_file_location("m09_open_gap_fixtures", _path)
 fixtures = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fixtures)
+isolated_journal = fixtures.isolated_journal
 m09 = fixtures.m09
 
 
