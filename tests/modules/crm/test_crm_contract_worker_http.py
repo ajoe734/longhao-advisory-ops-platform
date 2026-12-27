@@ -300,7 +300,7 @@ def _confirmed_transaction(service, actors, claim_id):
         actual = (tenant, conversion.application_id, conversion.contract_service_id, conversion.finance_transaction_ref)
         return (at, at) if actual == confirmed and code == "advisory-basic" and at <= now else None
 
-    service.source_inputs = SimpleNamespace(transaction_at=transaction_at)
+    service.source_inputs = SimpleNamespace(transaction_at=transaction_at, departed=lambda tenant, actor, at: False)
 
 
 def test_refund_confirmed_reverses_an_approved_conversion(consumer, service, actors, evidence):

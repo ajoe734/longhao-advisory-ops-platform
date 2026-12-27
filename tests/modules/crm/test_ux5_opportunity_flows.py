@@ -1415,3 +1415,33 @@ def test_g26_current_receipt_is_tenant_bound_and_create_replays(desk, actors):
     after = desk.facts()
     replay = create(actors.sales())
     assert replay.idempotency_replayed and replay.data == result.data and desk.facts() == after
+
+
+@pytest.mark.parametrize("operation", ["list_opportunities", "list_crm_worklists", "create", "assign", "todo"])
+def test_g03_departure_blocks_lists_and_manual_assignment(desk, actors, operation):
+    customer = desk.opened("S01")[0].customer_id
+    opportunity = manual(desk, customer, service="other").data["id"]
+    effective = desk.now + timedelta(hours=1)
+    desk.feed.departed = lambda tenant, actor, at: (
+        tenant == actors.tenant_id and actor == actors.sales_id and at >= effective)
+    query = dict(state_filter=None, cursor=None, limit=10, as_of=desk.now)
+    assert desk.service.list_opportunities(actors.sales(), **query).status == 200
+    desk.now = effective
+    before = desk.facts()
+    with pytest.raises(ForbiddenError if operation in {"create", "list_opportunities", "list_crm_worklists"} else ConflictError) as rejected:
+        if operation == "create":
+            manual(desk, customer, service="third")
+        elif operation == "assign":
+            desk.service.create_opportunity(actors.sales_2(), {
+                "customer_id": customer, "type": "new_subscription", "service_code": "third",
+                "reason_code": "attended_event", "owner_id": actors.sales_id, "due_at": wire_time(desk.now),
+            }, idempotency_key=new_id())
+        elif operation == "todo":
+            desk.service.set_next_action(actors.supervisor(), opportunity, {
+                "owner_id": actors.sales_id, "action_type": "call", "due_at": wire_time(desk.now),
+                "reason_code": "follow_up"}, expected_version=1, idempotency_key=new_id())
+        else:
+            getattr(desk.service, operation)(actors.sales(), **query)
+    assert rejected.value.code == ("owner_departed" if operation in {"assign", "todo"} else "forbidden")
+    assert before == desk.facts()
+    assert desk.service.list_opportunities(actors.supervisor(), **query).status == 200

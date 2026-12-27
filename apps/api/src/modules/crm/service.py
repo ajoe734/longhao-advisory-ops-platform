@@ -143,6 +143,7 @@ class CrmService:
 
         def mutate(state: StoreState) -> _Outcome:
             self._check_complaint(state, context.tenant_id, customer_id, now)
+            self._require_available_owner(context.tenant_id, owner_id, now)
             claim = None
             owner = state.ownership.get((context.tenant_id, customer_id))
             if kind == "reactivation":
@@ -424,6 +425,7 @@ class CrmService:
                 raise ConflictError("classify the original annual review", code="annual_review_unclassified")
             if assignment and owner_id != opportunity.owner_actor_id:
                 raise ConflictError("source assignment must preserve its original assignee", code="source_assignment_fixed")
+            self._require_available_owner(context.tenant_id, owner_id, now)
             if assignment and opportunity.status not in OPPORTUNITY_OPEN_STATES:
                 raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
             if body["action_type"] != "resolve_issue":
@@ -1527,9 +1529,15 @@ class CrmService:
 
     # ---- authorization, mapping and validation ----------------------------
 
+    def _require_available_owner(self, tenant_id: str, owner_id: str, now: datetime) -> None:
+        if self.source_inputs and self.source_inputs.departed(tenant_id, owner_id, now):
+            raise ConflictError("cannot assign work to a departed employee", code="owner_departed")
+
     def _authorize(self, context: ActorContext, roles: set[str], *, operation: str, correlation_id: str | None) -> None:
         if context.principal_type == "staff" and context.roles & roles:
-            return
+            # Even historical lists and receipt replays require current access.
+            if not self.source_inputs or not self.source_inputs.departed(context.tenant_id, context.actor_id, self._clock()):
+                return
         if context.principal_type == "service" and ({"m10:*"} & context.scopes or roles & context.scopes):
             return
         # A pre-command role denial happens before ``_run_command`` runs (it
@@ -1543,8 +1551,6 @@ class CrmService:
         if "sales_supervisor" in context.roles:
             return
         if "sales" in context.roles and opportunity.owner_actor_id == context.actor_id:
-            if self.source_inputs and self.source_inputs.departed(context.tenant_id, context.actor_id, self._clock()):
-                raise ForbiddenError("salesperson no longer eligible")
             return
         if context.principal_type == "service":
             return
