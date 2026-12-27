@@ -889,6 +889,19 @@ class PublicationService:
             correlation_id=correlation_id, causation_id=causation_id, idempotency_key=idempotency_key,
             classification="research_confidential", payload=payload, occurred_at=now, emitted_at=now,
         )
+        # Reserve before the business commit so a later DB restore cannot grant
+        # send permission for an already-created event. Urgent withdrawals and
+        # corrections remain recordable in the DB even when the journal is down.
+        publication = state.publications.get((tenant_id, aggregate_id))
+        journal = getattr(self.repository, "send_journal", None)
+        if publication is None:
+            event.last_error_code = "send_journal_db_contradiction"
+        elif journal is None:
+            event.last_error_code = "send_journal_not_configured"
+        else:
+            reserve_error = journal.reserve(event, publication.recommendation_version_id)
+            if reserve_error is not None:
+                event.last_error_code = reserve_error
         state.outbox[(tenant_id, event.event_id)] = event
 
     def _authorize(

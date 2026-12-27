@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Callable, Iterator
 from uuid import UUID
 
@@ -48,6 +49,7 @@ from .domain import (
 )
 from .ports import AudienceCandidate
 from .repository import StoreState, T
+from .send_journal import SendJournal
 
 # OpenAPI operation IDs M08 owns in the shared receipt ledger.
 _OPERATIONS = [
@@ -186,7 +188,27 @@ class PostgresPublicationRepository:
 
     is_fake = False
 
-    def __init__(self, dsn: str, tenant_id: str, *, receipt_retention: timedelta) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        tenant_id: str,
+        *,
+        receipt_retention: timedelta,
+        send_journal_path: Path | str | None = None,
+        send_journal: SendJournal | None = None,
+    ) -> None:
+        if send_journal_path is not None and send_journal is not None:
+            raise ValueError("specify either send_journal_path or send_journal, not both")
+        if send_journal is not None:
+            if type(send_journal) is not SendJournal or send_journal.is_fake is not False:
+                raise RuntimeError("M08 PostgreSQL repository requires a persistent SendJournal")
+            self.send_journal: SendJournal | None = send_journal
+        elif send_journal_path is not None:
+            self.send_journal = SendJournal(file=Path(send_journal_path))
+        else:
+            # An unconfigured repository may still record a signed publication
+            # or an urgent withdrawal, but cannot authorize an outbox send.
+            self.send_journal = None
         if not isinstance(receipt_retention, timedelta) or receipt_retention <= timedelta():
             raise RuntimeError("M08 requires a positive receipt retention interval")
         self._receipt_retention = receipt_retention

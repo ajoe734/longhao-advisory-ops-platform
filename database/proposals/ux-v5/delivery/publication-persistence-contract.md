@@ -15,10 +15,21 @@
 ## 建構與接線
 
 ```python
-PostgresPublicationRepository(dsn, tenant_id, receipt_retention=receipt_retention)
+PostgresPublicationRepository(
+    dsn,
+    tenant_id,
+    receipt_retention=receipt_retention,
+    send_journal_path=journal_file,  # 或傳入已建立的持久 SendJournal 實例
+)
 ```
 
 - 一個實例只綁定一個租戶。`PublicationService`、router、`M08EventConsumer`、`PublicationWorker` 與 `OutboxPublisher` 都沿用原介面，同一租戶的元件注入同一組設定即可。
+- `send_journal_path` 必須指向**位於 PostgreSQL 備份與還原範圍之外**的持久 SQLite WAL 檔案，由新部署在首次使用前明確呼叫 `SendJournal.provision(path)` 建立（`0o600`，已存在或空檔一律拒絕）。worker 與服務絕不自動建檔或補建缺表。
+- `M08Host.validate()` 強制要求 `PostgresPublicationRepository` 綁定持久版 `SendJournal`（`is_fake is False`），拒絕未配置或合成記憶體版。
+- 未傳入 `send_journal_path` / `send_journal` 的 repository 仍可寫入已簽發布或緊急撤回，但 `PublicationService._emit` 會標記 `send_journal_not_configured`，`OutboxPublisher` 拒絕外送並轉 `dead_letter`。
+- 本卡（UX5-DELIVERY-DEV-19）**未修改**任何既有 migration 或 `core.outbox` schema。若未來需要將 `SendJournal` 的 `action_slot`、`journal_id` 或查原證據欄位投影至 PostgreSQL 以供營運查詢，須由 API / Data steward 核定新欄位並走正式 migration 提案，不在本卡自行擴大範圍。
+- **雙重倒退限制**：若 PostgreSQL 與 `SendJournal` 同時回退到表面一致的較早時間點，本機無法自動偵測已送事實；必須先停用全部 `OutboxPublisher` 並以獨立 broker 紀錄人工對帳，詳見 `workers/tasks/publication/RUNBOOK.md`。
+- 查原回覆 `accepted` 必須有完整原始信封支持。若 broker 回執與本機原件同時存在，兩者都必須吻合。回覆 `confirmed_not_sent` 前，broker 須保證先前所有在途、延遲請求永遠不會被接受。查無紀錄或無法排除在途時回 `unconfirmed`，不可補送。broker 仍須跨 worker 依 `event_id` 持久去重並拒絕同 ID 異信封。
 - DSN、租戶與收據保留期間由受信啟動端提供，不可取自 HTTP 請求。測試使用的七天不是營運政策。
 - 登入帳號須可切換至 `longhao_m08`，且不得為 superuser、具 BYPASSRLS、可建庫或建角色、擁有資料表或資料庫。每次連線都會重驗角色、表權限與強制 RLS。
 - 身分權威須先在 `core.actor` 建好同租戶的操作者與服務 actor，包含 `PublicationService._WORKER_ACTOR_ID`。M08 沒有建立身分的權限，缺少時稽核無法寫入，整筆交易會失敗。
@@ -59,11 +70,12 @@ PostgresPublicationRepository(dsn, tenant_id, receipt_retention=receipt_retentio
 | `outbox_idempotency_conflict` | 409 | 另一位操作者已用過同一個鍵。`core.outbox` 對每個 producer 限制鍵唯一，服務則只要求同一操作者內唯一。換一個新鍵即可。 |
 | `tenant_scope_mismatch` | 403 | 嘗試對綁定租戶以外的資料寫入，含稽核。 |
 | `publication_state_not_persistable` | 500 | 資料庫列與領域狀態無法無損互轉。 |
+| `send_journal_*`（worker outbox） | `retry` / `dead_letter` | `SendJournal` 未配置、遺失、缺表、損毀、鎖定（區分 `claim` 前可恢復與 `*_after_claim`）、不可用、票據過時（`send_journal_claim_stale`）、未登記（含寫入當下鎖定與既有 DB 首次上線存量列）、信封不符、與 DB/broker 矛盾（含 DB 已嘗試但 `m08_started` 缺失）或同業務版本槽位衝突；詳見 `workers/tasks/publication/RUNBOOK.md`。 |
 
 ## 接回前尚須完成
 
-1. **worker 需隔離單筆拒絕。** `process_publish_job` 若遇到 `publication_evidence_rejected`，`PublicationWorker.run_once` 會中止整批。該工作保留租約，到期後又排在前面，同租戶較晚的發布會一直被擋住。原因若是撤銷事件遲到，事件到達後即恢復；若是其他持續性的資料不符，則不會自行恢復。修正需改 `workers/tasks/publication/tasks.py` 或 `service.py`，將該工作轉為有界重試或死信。兩檔均不在本卡範圍，正式啟用 worker 前必須處理。
-2. **正式組裝。** `plugin.py` 目前仍使用記憶體 repository。需由受信啟動端依租戶注入本 repository、正式 ports 與身分對應。
+1. **worker 需隔離單筆拒絕。** `process_publish_job` 若遇到 `publication_evidence_rejected`，`PublicationWorker.run_once` 會中止整批。該工作保留租約，到期後又排在前面，同租戶較晚的發布會一直被擋住。原因若是撤銷事件遲到，事件到達後即恢復；若是其他持續性的資料不符，則不會自行恢復。修正需改 `workers/tasks/publication/tasks.py` 或 `service.py`，將該工作轉為有界重試或死信。此處是發布工作本身的拒絕，與 outbox 查原分開，正式啟用 worker 前必須處理。
+2. **正式組裝。** 正式環境須由受信啟動端依租戶透過 `M08Host` 注入本 repository、持久登記檔、正式 ports 與身分對應。
 3. **資產寫入。** `create_recommendation_version` 在持有租戶鎖的交易 callback 內呼叫 ContentAssetStore。正式 adapter 須以自己的連線在 `core.object_asset` 建列並先行提交，不可再呼叫同一租戶的 repository，否則會等待自己的鎖。M08 交易隨後失敗時，須清理留下的孤立資產。
 4. **資料治理。** 存量回填、收據與私有回應的清理、稽核封存由 steward 核定。
 5. **容量。** 每次操作都載入整個租戶的發布資料，寫入時會再重讀一次，且同租戶寫入依序執行。正式資料量下的延遲與鎖等待尚未量測。

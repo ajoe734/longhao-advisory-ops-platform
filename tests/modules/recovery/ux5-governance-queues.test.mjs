@@ -35,7 +35,7 @@ for line in sys.stdin:
         client = TestClient(create_app(PlatformRuntime.bootstrap(PlatformConfig(environment="test"))))
         if r.get("publication"):
             from datetime import timedelta
-            from test_recovery_workers import publication, utc_now, LocalEventBus, OutboxPublisher
+            from test_recovery_workers import publication, publication_envelope, utc_now, LocalEventBus, OutboxPublisher
             world = existing_world(client.app.state.runtime)
             binding = world.modules["M08"]
             bus = binding.services["publication_lookup"] = LocalEventBus()
@@ -45,7 +45,7 @@ for line in sys.stdin:
             publisher = OutboxPublisher(binding.repository, bus, clock=lambda: now)
             bus.failure_mode = "timeout"
             publisher.run_once("worker")
-            bus.envelopes[uid] = {}
+            bus.envelopes[uid] = publication_envelope(world, uid)
         if r.get("refund"):
             original = refund(client, existing_world(client.app.state.runtime), pytest.MonkeyPatch())
             provider_says(original, "confirmed")
@@ -56,6 +56,7 @@ for line in sys.stdin:
     elif r.get("publish"):
         now += timedelta(minutes=10)
         bus.failure_mode = None
+        bus.lookup_mode = "confirmed_not_sent"
         publisher.run_once("worker")
         result = {}
     elif r.get("receipt"):
