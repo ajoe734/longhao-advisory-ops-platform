@@ -81,6 +81,18 @@ function mergeBlockers(merge: MergeCase): string[] {
   return [...merge.identity_evidence_required ? ["identity_evidence_required"] : [], ...merge.impact?.blockers ?? []];
 }
 
+/** Only the server's eligible proposal statements can supply identity evidence. */
+function identityEvidence(merge: MergeCase): string {
+  const proposals = (merge.statements ?? []).filter(row => row.role === "proposal");
+  const evidence = [...new Set(proposals.flatMap(row => row.evidence_asset_ids))];
+  if (!merge.identity_evidence_required && evidence.length) return evidence.join("、");
+  if (proposals.length) return "尚無合格依據。請單獨補入本人驗證依據，勿混入帳號註冊紀錄。";
+  if (merge.reason_code === "external_subject_conflict" || merge.reason_code?.startsWith("request_changes:external_subject_conflict:")) {
+    return "尚未提供，帳號連結衝突仍待釐清";
+  }
+  return "尚未提供，目前只有聯絡資料相同的提示";
+}
+
 const statusLabel: Record<MergeCase["status"], string> = {
   proposed: "待獨立覆核", approved: "已核准", rejected: "不同客戶，未合併", applied: "已合併", evidence_requested: "身分待釐清，等待本人驗證依據",
 };
@@ -219,7 +231,7 @@ export function MergeReview({ state, onDecision, onReload, onPropose }: {
       <dt>來源客戶</dt><dd>{merge.source_customer_id}</dd><dt>保留客戶</dt><dd>{merge.target_customer_id}</dd>
       <dt>提案人</dt><dd>{merge.proposer_id}</dd><dt>覆核人</dt><dd>{merge.reviewer_id ?? "尚未覆核"}</dd>
       <dt>案件版本</dt><dd>{merge.version}</dd><dt>狀態</dt><dd>{statusLabel[merge.status]}</dd>
-      <dt>本人驗證依據</dt><dd>{merge.identity_evidence_required || !merge.evidence_asset_ids?.length ? "尚未提供，目前只有聯絡資料相同的提示" : merge.evidence_asset_ids.join("、")}</dd>
+      <dt>本人驗證依據</dt><dd>{identityEvidence(merge)}</dd>
     </dl>
     <Statements rows={merge.statements ?? []} />
     <p>相同電話或信箱僅是線索。身分待釐清或歸屬有衝突時請勿核准合併。</p>

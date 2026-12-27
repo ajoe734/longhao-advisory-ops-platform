@@ -8,7 +8,7 @@ import { VendorGovernanceWorkbench } from "./VendorGovernanceWorkbench";
 import { kinds, states } from "./api";
 import type { CaseDetail, Kind, Reason, RecoveryProblem, State, Summary, Versioned } from "./api";
 import {
-  accessLost, canCheckReceipt, describe, duration, errorText, followUps, kindLabel, nextRole, planLabel, reasons, roleLabel,
+  accessLost, canCheckReceipt, describe, duration, errorText, followUps, kindLabel, originalLabel, nextRole, planLabel, reasons, roleLabel,
   rootCauses, rowId, sessionFor, sourceLink, stateLabel, time, useRecoveryData, type Attempt, type RecoverySession,
 } from "./view";
 import "./styles.css";
@@ -24,6 +24,8 @@ function queuePosition(list: HTMLDivElement) {
 }
 
 const readRoles: Record<Kind, string[]> = {
+  publication: ["compliance_reviewer"],
+  legendflow_sync: ["delivery_operator"],
   signature: ["analyst_signer", "analyst_reviewer", "compliance_reviewer"],
   delivery: ["delivery_operator", "delivery_supervisor"],
   refund: ["finance_operator", "finance_checker"],
@@ -256,7 +258,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
                     setSelected(row);
                   });
                 }}>
-                {kindLabel[row.kind]} <small>{row.id}</small>
+                {originalLabel(row)} <small>{row.id}</small>
               </button></th>
               <td>{row.provider ?? missing}</td><td><span className={`recovery-state ${row.state}`}>{stateLabel[row.state]}</span></td>
               <td>{duration(row.wait_seconds)}</td><td>{row.last_receipt ? time(row.last_receipt.at) : missing}</td>
@@ -424,10 +426,10 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
 function Facts({ value }: { value: CaseDetail }) {
   const { last_receipt, last_lookup } = value;
   return <>
-    <p><strong>{kindLabel[value.kind]} · {stateLabel[value.state]}</strong> · 原業務狀態 {value.domain_state}</p>
+    <p><strong>{originalLabel(value)} · {stateLabel[value.state]}</strong> · 原業務狀態 {value.domain_state}</p>
     <dl className="recovery-facts">
       <dt>原物件 ID</dt><dd>{value.id}</dd>
-      <dt>關聯業務物件</dt><dd><a href={sourceLink(value)}>{value.related_id}（開啟業務模組）</a></dd>
+      <dt>關聯業務物件</dt><dd>{sourceLink(value) ? <a href={sourceLink(value) ?? undefined}>{value.related_id}（開啟業務模組）</a> : value.related_id}</dd>
       <dt>Provider</dt><dd>{value.provider ?? missing}</dd>
       <dt>原 provider 參考</dt><dd>{value.provider_ref ?? missing}</dd>
       <dt>原查詢鍵指紋</dt><dd><code>{value.lookup_key_sha256 ?? missing}</code></dd>
@@ -445,8 +447,8 @@ function Facts({ value }: { value: CaseDetail }) {
     </dl>
     {last_lookup && last_lookup.state === "succeeded" && value.state !== "succeeded" &&
       <p role="status">供應商已回報成功，待原業務模組驗證正式回執。</p>}
-    {last_lookup?.unavailable && <p className="unknown-result">依賴服務 {value.provider ?? missing} 目前無法查詢，影響業務物件 {value.related_id}。
-      結果維持未知並持續阻擋重送，請交接業務負責人或等候原始回執。</p>}
+    {value.state === "unknown" && last_lookup?.unavailable && <p className="unknown-result">依賴服務 {value.provider ?? missing} 目前無法查詢，影響業務物件 {value.related_id}。
+      結果維持未知並持續阻擋重送，{value.responsible_role ? "已交接，等候原始回執。" : "請交接業務負責人或等候原始回執。"}</p>}
     {value.timeline.length > 0 && <details>
       <summary>查詢與交接紀錄（{value.timeline.length} 筆）</summary>
       <ol>{value.timeline.map((item) => <li key={item.id}>
@@ -496,7 +498,7 @@ function Actions({ session, current, attempt, reason, setReason, reload }: {
 }) {
   const { value } = current;
   const request = attempt && {
-    request: `${kindLabel[value.kind]} ${value.id} · v${attempt.version} · ${intent(attempt)} · ${attempt.command.key}`,
+    request: `${originalLabel(value)} ${value.id} · v${attempt.version} · ${intent(attempt)} · ${attempt.command.key}`,
     sent: attempt.sent, owner: "目前登入者", last: `案件讀取於 ${time(current.readAt)}`,
   };
   if (attempt?.kind === "unknown" && request) return <>

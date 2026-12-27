@@ -325,7 +325,7 @@ add('RegistrationReviewWorkspace',{'registration_id':U,'tenant_id':U,'customer_i
  'customer_messages':nullable(obj({'status':enum('available','unavailable'),'items':arr(obj({'case_id':U,'state':string(maxlen=40),'category':string(maxlen=80),'opened_at':T}),0,200)}))},
  d='answers 首筆為目前版本，次筆為前一次提交。customer_messages 是提出要求後開立的客服案件，來源未指明回覆哪一筆要求。doubts 是本版尚未釐清、目前也沒有向客戶追問的疑點，來自已取消申辦的更正要求（correction_request_id）或公司承接退回（decision_id）。doubts 不為空時本版不能完成核對，只有新版核對完成才解除。company_returns 是承接人以客戶資料退回的決定。兩者只提供給可作結論的角色。conflicts 的 kept_version 是被牴觸的已收版本，未保存該版時為 null。')
 add('Customer360Source',{'source':enum('contracts','profile','portfolios','signals','opportunities','services','finance'),'source_status':enum('available','degraded','stale'),'last_success_at':nullable(T),'items':nullable(arr({'type':'object','additionalProperties':True},0,200)),'error_code':nullable(string(maxlen=100))})
-add('Customer360',{'customer':ref('Customer'),'sources':arr(ref('Customer360Source'),0,10),'identity_review':obj({'pending':B,'case_ids':arr(U,0,200)})})
+add('Customer360',{'customer':ref('Customer'),'sources':arr(ref('Customer360Source'),0,10),'identity_review':obj({'pending':B,'case_ids':arr(U,0,200)}),'specialist_handling':{**B,'description':'部分申辦事項由專責單位處理中。只提供是否，不含結論、原因、案件或申辦編號。'}})
 # M02
 add('PackageCreate',{'package_code':string(maxlen=80),'version_label':string(maxlen=40),'documents':arr(ref('DocumentRef'),1,20),'service_codes':arr(string(maxlen=80),1,20),'effective_from':T,'acceptance_terms_version':string('客戶簽署為申請，公司承諾另行記錄；條款需核定',80)})
 resource('ContractPackage',{'package_code':string(maxlen=80),'version_label':string(maxlen=40),'documents':arr(ref('DocumentRef'),1,20),'state':enum('draft','approved','retired'),'approved_by':nullable(U),'effective_from':T,'acceptance_terms_version':string(maxlen=80)})
@@ -1171,6 +1171,8 @@ op('M03','get','/customers/{customer_id}/portfolio-matching/clarification','get_
 op('M03','post','/customers/{customer_id}/portfolio-matching/clarification','record_portfolio_matching_judgement','PortfolioMatchingJudgementRequest','PortfolioMatchingClarification','保存附理由的專業判斷或處理建議，不改規則結果與契約','suitability_reviewer',cas=True,event=matching_event)
 op('M03','get','/customers/{customer_id}/portfolio-matching/contract-impact','get_portfolio_matching_contract_impact',None,'PortfolioMatchingContractImpact','比較兩次評估並列出受影響契約與升級申辦','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':name,'required':True,'schema':{'type':'integer','minimum':1}} for name in ('previous_version','current_version')])
 op('M03','get','/customers/{customer_id}/available-services','get_customer_available_services',None,'CustomerAvailableServices','業務唯讀客戶可申辦的既有組合與中性狀態','sales',etag=False)
+op('M03','get','/customers/{customer_id}/portfolio-matching/overdue-notices','list_portfolio_matching_overdue_notices',None,'PortfolioMatchingOverdueNotices','讀取客戶資料逾期重評通知與仍有效服務範圍','suitability_reviewer',etag=False)
+op('M03','get','/member/portfolio-matching/overdue-notices','list_member_portfolio_matching_overdue_notices',None,'MemberPortfolioMatchingOverdueNotices','本人讀取資料逾期通知與仍有效服務範圍','member','customer',etag=False)
 # UC03 matching schemas
 matching_states=enum('eligible','needs_review','no_match')
 matching_rates=nullable({'type':'number','minimum':0,'maximum':1})
@@ -1220,6 +1222,12 @@ S['PortfolioMatchingContractImpact']={'oneOf':[ref('PortfolioMatchingKnownContra
 # Sales reads the member's own choices. No reason, risk or Profile field belongs here.
 add('CustomerAvailableService',{'portfolio_ref':string(maxlen=256),'listing_version':POS,'name':string(maxlen=240),'description':string(maxlen=12000),'offer':ref('PortfolioMatchingOffer')})
 add('CustomerAvailableServices',{'customer_id':U,'evaluated_at':nullable(T),'state':enum('available','none','pending'),'declined':B,'services':arr(ref('CustomerAvailableService'),0,5000),'selected_portfolio_refs':arr(string(maxlen=256),0,10)})
+# UC-03-C-E01 overdue suitability reassessment notice records. Template wording and timing policy remain TBD.
+matching_overdue_state=enum('queued','sent','failed','unknown','superseded')
+add('PortfolioMatchingOverdueNotice',{'notice_id':U,'evaluation_version':POS,'profile_valid_until':T,'suspended_scope':string(maxlen=80),'continuing_services':arr(string(maxlen=80),0,50),'continuing_contract_ids':arr(U,0,50),'continuing_services_known':B,'template_version':string(maxlen=80),'policy_status':enum('TBD'),'state':matching_overdue_state,'idempotency_key':string(maxlen=160),'attempts':matching_count,'provider_receipt_ref':nullable(string(maxlen=160)),'last_error_code':nullable(string(maxlen=80)),'created_at':T,'sent_at':nullable(T),'updated_at':T})
+add('PortfolioMatchingOverdueNotices',{'customer_id':U,'notices':arr(ref('PortfolioMatchingOverdueNotice'),0,50)})
+add('MemberPortfolioMatchingOverdueNotice',{'notice_id':U,'profile_valid_until':T,'suspended_scope':string(maxlen=80),'continuing_services':arr(string(maxlen=80),0,50),'continuing_services_known':B,'template_version':string(maxlen=80),'policy_status':enum('TBD'),'state':matching_overdue_state,'provider_receipt_ref':nullable(string(maxlen=160)),'created_at':T,'sent_at':nullable(T),'updated_at':T})
+add('MemberPortfolioMatchingOverdueNotices',{'notices':arr(ref('MemberPortfolioMatchingOverdueNotice'),0,50)})
 # UX4-PEOPLE. Dates and scope are carried from each approval; policy remains TBD.
 PEOPLE_ROLE = enum('analyst','analyst_signer','analyst_reviewer','delivery_operator','sales')
 PEOPLE_SYMBOL = {'type':'string','pattern':r'^[A-Z0-9_]{1,16}:[A-Z0-9._-]{1,40}$'}
@@ -2080,6 +2088,11 @@ evt(matching_event,'M03','','portfolio_matching',{
  'actor_id':U,'purpose':enum('suitability_review','member_choice','matching_refresh'),
  'evaluation_version':POS,'rule_version':string(maxlen=80),
 },'customer_confidential','UC-03 匹配操作與自動重評紀錄。不得據此取得交接資料或啟用訂閱。')
+evt('portfolio_matching.overdue_notice_recorded','M03','','portfolio_matching',{
+ 'notice_id':U,'customer_id':U,'evaluation_version':POS,'profile_valid_until':T,
+ 'state':matching_overdue_state,'continuing_services_known':B,'continuing_service_count':matching_count,
+ 'template_version':string(maxlen=80),'policy_status':enum('TBD'),
+},'customer_confidential','UC-03-C-E01 資料逾期重評通知狀態事實；不含範本正文或個資答案。')
 evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。',optional_fields=('screening_id',))
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
 evt('application.information_requested','M04','','information_request',{'information_request_id':U,'clearance_id':U,'application_id':U,'requested_items':{**AML_ITEMS,'minItems':1},'due_at':T},'customer_confidential','對客中性補證要求，只含項目代碼與期限。申請端與 LegendFlow 尚未接線，因此沒有 consumer。')

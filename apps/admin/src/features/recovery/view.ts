@@ -3,7 +3,15 @@ import { idempotencyKey } from "../../shell/runtime";
 import { RecoveryApi, RecoveryProblem } from "./api";
 import type { CaseDetail, Command, FollowUp, Input, Kind, Plan, Reason, RootCause, State, Summary, Versioned } from "./api";
 
-export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款", payment: "付款" };
+export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款", payment: "付款", publication: "發布", legendflow_sync: "LegendFlow 同步" };
+export function originalLabel(row: Summary) {
+  if (row.kind === "publication") {
+    if (row.domain_state.startsWith("publication.withdrawn:")) return "撤回";
+    if (row.domain_state.startsWith("publication.corrected:")) return "更正";
+  }
+  return kindLabel[row.kind];
+}
+
 export const stateLabel: Record<State, string> = {
   waiting: "等待回執", unknown: "結果未知", failed: "已失敗", succeeded: "已成功", closed: "已關閉",
 };
@@ -11,7 +19,7 @@ export const roleLabel: Record<string, string> = {
   analyst_signer: "指定簽章分析師", compliance_reviewer: "法遵審查員",
   delivery_operator: "交付作業員", delivery_supervisor: "交付主管", finance_checker: "財務覆核員", finance_operator: "財務作業員",
 };
-export const nextRole: Record<Kind, string> = { signature: "compliance_reviewer", delivery: "delivery_operator", refund: "finance_checker", payment: "finance_checker" };
+export const nextRole: Record<Kind, string> = { signature: "compliance_reviewer", delivery: "delivery_operator", refund: "finance_checker", payment: "finance_checker", publication: "compliance_reviewer", legendflow_sync: "delivery_operator" };
 export const reasons: Record<Reason, string> = {
   callback_evidence_required: "待核對原始回執", provider_confirmation_required: "待供應商確認", domain_follow_up: "交業務負責人續查",
 };
@@ -43,7 +51,8 @@ export function duration(seconds: number): string {
   return `${Math.floor(minutes / 60)} 小時 ${minutes % 60} 分`;
 }
 
-export function sourceLink(row: Summary): string {
+export function sourceLink(row: Summary): string | null {
+  if (row.kind === "publication" || row.kind === "legendflow_sync") return null;
   if (row.kind === "signature") return `#/report-versions/${row.related_id}/sign`;
   if (row.kind === "refund") return `#/finance/refunds/${row.id}`;
   if (row.kind === "payment") return "#/finance/reconciliation";
