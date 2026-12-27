@@ -2384,16 +2384,17 @@ async function runScreen(ctx) {
       ctx.interact("click", "會員乙切換檢視授權歷史與回報");
       await waitNotLoading(ctx.page);
       const authHist = ctx.page.locator("details").filter({ hasText: "授權履歷" }).first();
-      if (await authHist.count() > 0) {
-        await authHist.locator("summary").click();
-        ctx.interact("click", "展開授權履歷");
-      }
+      assert.equal(advisorWs.version, memberWs.version);
+      await authHist.locator("summary").click();
+      ctx.interact("click", "展開授權履歷");
+      await textIncludes(ctx, "F12_history", authHist, "版本 " + memberWs.authorization.version);
+      await textEq(ctx, "F12_withdraw", ctx.page.getByRole("button", { name: "撤回資料授權", exact: true }), "撤回資料授權");
       await textIncludes(ctx, "F12_member_report_visible", ctx.page.locator("#main"), "執行狀態未知");
       await ctx.after();
       ctx.item.original_ids = {
         contract_id: priv.contract,
         portfolio_ref: priv.portfolio,
-        workspace_version: memberWs.version,
+        workspace_version: memberWs.version, authorization_version: memberWs.authorization.version,
       };
       break;
     }
@@ -2413,16 +2414,36 @@ async function runScreen(ctx) {
       ctx.interact("click", "開啟客戶 360");
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "F13_visible", ctx.page.locator("#main"), standard.customer_id);
-      const btns = ctx.page.locator("#main button[aria-pressed]");
-      if ((await btns.count()) > 0) {
-        await btns.first().click();
-        ctx.interact("click", "查看實際摘要");
+      const sources = { contracts: "契約與權益", profile: "投資 Profile", portfolios: "Portfolio",
+        signals: "訊號與研究交付", opportunities: "業務機會", services: "服務與客服" };
+      assert.deepEqual(custData.sources.map(row => row.source).sort(), Object.keys(sources).sort());
+      const grid = ctx.page.locator(".m01-source-grid article");
+      same(ctx, "F13_sources", await grid.count(), 6);
+      for (const [index, source] of custData.sources.entries()) {
+        const article = grid.nth(index);
+        const label = sources[source.source];
+        await textEq(ctx, "F13_status_" + source.source, article.locator("p").first(), "來源狀態：available");
+        await article.getByRole("button").click();
+        ctx.interact("click", "查看實際摘要", source.source);
+        const detail = ctx.page.locator(".m01-source-detail");
+        await textEq(ctx, "F13_" + source.source, detail.locator("caption"), label + "安全摘要");
+        const rows = detail.locator("tbody tr");
+        assert.ok(source.items.length > 0);
+        same(ctx, "F13_rows_" + source.source, await rows.count(), source.items.length);
+        same(ctx, "F13_restricted_" + source.source, await detail.locator("th").filter({
+          hasText: /身分證|手機|電話|電子郵件|銀行帳號|受限附件|email|phone|national_id|bank_account|attachment/i,
+        }).count(), 0);
+        if (source.source === "contracts") {
+          await textEq(ctx, "F13_contract", detail.getByText(standard.contract_id, { exact: true }), standard.contract_id);
+        }
+        await ctx.extra(source.source);
       }
       ctx.expectHttpStatus("GET", `/api/v1/customers/${standard.customer_id}/360`, 403);
       ctx.expectHttpStatus("GET", `/api/v1/customers/${standard.customer_id}/360`, 404);
       await ctx.visit("member-b", `/customers/${standard.customer_id}`);
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "F13_cross_customer_denied", ctx.page.locator("#main"), "無權限");
+      same(ctx, "F13_no_residual", await ctx.page.locator(".m01-source-detail, .m01-source-grid, .m01-stack header").count(), 0);
       await ctx.after();
       ctx.item.original_ids = {
         customer_id: standard.customer_id,
@@ -2525,6 +2546,8 @@ async function runScreen(ctx) {
       );
       ctx.interact("click", "查詢原付款");
       await textIncludes(ctx, "F15_visible", ctx.page.locator("#main"), "退款工作佇列");
+      const preview = await refundPreview(ctx, trace, false);
+      await ctx.extra("preview");
       const impact = await observeJson(
         ctx,
         `/api/v1/finance/refunds/${finance.refund_id}/impact`,
@@ -2537,6 +2560,7 @@ async function runScreen(ctx) {
         payment_id: standard.payment_id,
         refund_id: finance.refund_id,
         pending_id: finance.pending,
+        preview_sha256: preview.preview_sha256, recognition_id: finance.recognition, invoice_line_id: standard.invoice_line_id,
         journal_id: finance.journal,
         invoice_version: trace?.invoice?.version ?? null,
         refund_version: impact?.refund?.version ?? null,
@@ -2944,15 +2968,31 @@ async function runCross(ctx) {
         ctx.interact("click", "重新查詢拒絕升級案");
         await waitNotLoading(ctx.page);
       }
-      const origContract = await observeJsonWithEtag(
-        ctx,
-        `/api/v1/contracts/${standard.contract_id}`,
-        () => ctx.visit("contract-operator", `/contracts/${standard.contract_id}`),
-      );
+      assert.equal(appData.preceding_contract_id, standard.contract_id);
+      assert.equal(appData.company_acceptance, "rejected");
+      assert.deepEqual(appData.entitlement.active_ids, []);
+      const [rights, origContract] = await Promise.all([
+        ctx.page.waitForResponse(matchAuthPath(`/api/v1/customers/${standard.customer_id}/entitlements`)),
+        observeJsonWithEtag(ctx, `/api/v1/contracts/${standard.contract_id}`,
+          () => ctx.visit("contract-operator", `/contracts/${standard.contract_id}`)),
+      ]);
+      assert.equal(rights.status(), 200);
+      const active = (await rights.json()).items.filter(row => row.contract_id === standard.contract_id);
+      assert.equal(active.length, 1);
+      const [entitlement] = active;
+      assert.equal(entitlement.state, "active");
+      assert.equal(entitlement.service_code, "RESEARCH_ACCESS");
+      const row = ctx.page.locator("#main .m02-table-scroll tbody tr").filter({ hasText: entitlement.last_decision_id });
+      await textEq(ctx, "x4_service", row.locator("td").nth(0), "RESEARCH_ACCESS");
+      await textEq(ctx, "x4_right", row.locator("td").nth(1), "active");
+      await textEq(ctx, "x4_decision", row.locator("td").nth(3), entitlement.last_decision_id);
+      same(ctx, "x4_not_terminated", await readDlValue(ctx.page.locator("#main dl"), "終止時間"), "未終止");
       await waitNotLoading(ctx.page);
       await textEq(ctx, "x4_original_effective", ctx.page.locator("#main dt").filter({ hasText: /^狀態$/ }).locator("xpath=following-sibling::dd[1]"), "effective");
       await ctx.after();
       ctx.item.original_ids = {
+        customer_id: standard.customer_id, entitlement_id: entitlement.id,
+        entitlement_version: entitlement.version, decision_id: entitlement.last_decision_id,
         rejected_application_id: upgrade.rejected,
         original_contract_id: standard.contract_id,
         application_version: appData.application_version,
@@ -3675,6 +3715,59 @@ async function runCross(ctx) {
 // ---------------------------------------------------------------------------
 // 6. Interactions (keyboard, forms, handoff, receipts)
 // ---------------------------------------------------------------------------
+async function refundPreview(ctx, trace, validateMissing) {
+  const { finance, standard } = ctx.records;
+  await ctx.page.getByLabel("退款理由代碼").fill("form_validation_check");
+  await ctx.page.getByLabel("試算政策版本").fill("v1");
+  await ctx.page.getByLabel("客戶退款申請證據 ID").fill(finance.request_evidence);
+  // An overpayment is a 409. The matrix calls for an earned reversal without a recognition (422).
+  assert.ok(standard.invoice_line_id && finance.recognition && trace?.payment_id === standard.payment_id);
+  assert.ok(trace.invoice?.lines.some(line => line.invoice_line_id === standard.invoice_line_id));
+  assert.ok(trace.recognitions?.some(row => row.recognition_id === finance.recognition));
+  await ctx.page.getByLabel("原發票明細").first().selectOption(standard.invoice_line_id);
+  const recognition = ctx.page.getByLabel("原收入認列").first();
+  const earnedInput = ctx.page.getByLabel("已認列沖回").first();
+  assert.equal(await recognition.inputValue(), "");
+  await earnedInput.fill("100");
+  if (validateMissing) {
+    ctx.expectHttpStatus("POST", "/api/v1/finance/refunds/preview", 422);
+    await waitApiPostWithEtag(
+      ctx,
+      "/api/v1/finance/refunds/preview",
+      () => ctx.page.getByRole("button", { name: "試算" }).click(),
+      422,
+    );
+    ctx.interact("click", "已認列沖回未選原收入認列");
+    const reason = "earned_reversal_amount requires recognition_id";
+    await textIncludes(ctx, "forms_missing_recognition", ctx.page.locator("#main [role='alert']").filter({ hasText: reason }), reason);
+    same(ctx, "forms_cross_field_input_kept", await earnedInput.inputValue(), "100", "dom");
+    await ctx.extra("f15-validation");
+  }
+  // 4) Corrected state & receipt (修正後狀態及回執)
+  await recognition.selectOption(finance.recognition);
+  const previewRes = await waitApiPostWithEtag(
+    ctx,
+    "/api/v1/finance/refunds/preview",
+    () => ctx.page.getByRole("button", { name: "試算" }).click(),
+    200,
+  );
+  ctx.interact("click", validateMissing ? "補選原收入認列後重送試算" : "依原收入認列試算退款");
+  const preview = previewRes.body;
+  assert.equal(preview?.original_payment_id, standard.payment_id);
+  assert.deepEqual(preview.requested_amount, { amount: "100", currency: "TWD" });
+  assert.equal(preview.allocations?.length, 1);
+  assert.equal(preview.allocations[0].invoice_line_ref, standard.invoice_line_id);
+  assert.equal(preview.allocations[0].recognition_id, finance.recognition, "forms preview recognition mismatch");
+  assert.deepEqual(preview.allocations[0].earned_reversal_amount, preview.requested_amount);
+  assert.ok(HEX64.test(preview.preview_sha256));
+  const previewPanel = ctx.page.locator("section[aria-label='退款試算結果']");
+  await previewPanel.waitFor({ state: "visible" });
+  const receiptLine = await previewPanel.locator("p").first().innerText();
+  same(ctx, "forms_corrected_preview_receipt", normalizeText(receiptLine.split(" · ")[0]), "退款 100 TWD", "dom");
+  await textIncludes(ctx, "forms_f15_visible", ctx.page.locator("#main"), "依原發票試算退款");
+  return preview;
+}
+
 async function runInteraction(ctx) {
   const { standard, support, draft, model, private: priv, audit, finance } = ctx.records;
   switch (ctx.item.id) {
@@ -3737,58 +3830,12 @@ async function runInteraction(ctx) {
       );
       ctx.interact("fill", "F15 原付款 ID", standard.payment_id);
       await waitNotLoading(ctx.page);
-      await ctx.page.getByLabel("退款理由代碼").fill("form_validation_check");
-      await ctx.page.getByLabel("試算政策版本").fill("v1");
-      await ctx.page.getByLabel("客戶退款申請證據 ID").fill(finance.request_evidence);
-      // An overpayment is a 409. The matrix calls for an earned reversal without a recognition (422).
-      assert.ok(standard.invoice_line_id && finance.recognition && trace?.payment_id === standard.payment_id);
-      assert.ok(trace.invoice?.lines.some(line => line.invoice_line_id === standard.invoice_line_id));
-      assert.ok(trace.recognitions?.some(row => row.recognition_id === finance.recognition));
-      await ctx.page.getByLabel("原發票明細").first().selectOption(standard.invoice_line_id);
-      const recognition = ctx.page.getByLabel("原收入認列").first();
-      const earnedInput = ctx.page.getByLabel("已認列沖回").first();
-      assert.equal(await recognition.inputValue(), "");
-      await earnedInput.fill("100");
-      ctx.expectHttpStatus("POST", "/api/v1/finance/refunds/preview", 422);
-      await waitApiPostWithEtag(
-        ctx,
-        "/api/v1/finance/refunds/preview",
-        () => ctx.page.getByRole("button", { name: "試算" }).click(),
-        422,
-      );
-      ctx.interact("click", "已認列沖回未選原收入認列");
-      const reason = "earned_reversal_amount requires recognition_id";
-      await textIncludes(ctx, "forms_missing_recognition", ctx.page.locator("#main [role='alert']").filter({ hasText: reason }), reason);
-      same(ctx, "forms_cross_field_input_kept", await earnedInput.inputValue(), "100", "dom");
-      await ctx.extra("f15-validation");
-
-      // 4) Corrected state & receipt (修正後狀態及回執)
-      await recognition.selectOption(finance.recognition);
-      const previewRes = await waitApiPostWithEtag(
-        ctx,
-        "/api/v1/finance/refunds/preview",
-        () => ctx.page.getByRole("button", { name: "試算" }).click(),
-        200,
-      );
-      ctx.interact("click", "補選原收入認列後重送試算");
-      const preview = previewRes.body;
-      assert.equal(preview?.original_payment_id, standard.payment_id);
-      assert.deepEqual(preview.requested_amount, { amount: "100", currency: "TWD" });
-      assert.equal(preview.allocations?.length, 1);
-      assert.equal(preview.allocations[0].invoice_line_ref, standard.invoice_line_id);
-      assert.equal(preview.allocations[0].recognition_id, finance.recognition, "forms preview recognition mismatch");
-      assert.deepEqual(preview.allocations[0].earned_reversal_amount, preview.requested_amount);
-      assert.ok(HEX64.test(preview.preview_sha256));
-      const previewPanel = ctx.page.locator("section[aria-label='退款試算結果']");
-      await previewPanel.waitFor({ state: "visible" });
-      const receiptLine = await previewPanel.locator("p").first().innerText();
-      same(ctx, "forms_corrected_preview_receipt", normalizeText(receiptLine.split(" · ")[0]), "退款 100 TWD", "dom");
-      await textIncludes(ctx, "forms_f15_visible", ctx.page.locator("#main"), "依原發票試算退款");
+      const preview = await refundPreview(ctx, trace, true);
       await ctx.after();
       ctx.item.original_ids = {
         payment_id: standard.payment_id,
         assessment_id: ctx.records.upgrade.assessment,
-        preview_sha256: previewRes.body?.preview_sha256 ?? null,
+        preview_sha256: preview.preview_sha256,
         invoice_version: trace?.invoice?.version ?? null,
         matching_version: matched.etagVersion,
         resumed_version: resumedVersion,
@@ -5013,7 +5060,10 @@ async function runUc19(ctx) {
       await pendingPolicy.waitFor({ state: "visible" });
       await pendingPolicy.click();
       ctx.interact("click", "展開待公司核定項目");
-      const own = await readTrade(ctx, "analyst-signer", "requested");
+      const [workResponse, own] = await Promise.all([
+        ctx.page.waitForResponse(matchAuthPath("/api/v1/people/work-items")),
+        readTrade(ctx, "analyst-signer", "requested"),
+      ]);
       assert.equal(own.staff.revision, hr.staff.revision);
       assert.equal(own.change.revision, hr.change.revision);
       const record = tradeRecord(ctx);
@@ -5021,8 +5071,28 @@ async function runUc19(ctx) {
       await record.locator("summary").click();
       ctx.interact("click", "展開本人申報核對核准權限");
       same(ctx, "uc19_self_cannot_approve_own_change", await record.getByRole("button", { name: "核准", exact: true }).count(), 0, "dom");
+      assert.equal(workResponse.status(), 200);
+      const blocks = {
+        PEOPLE_INSTRUMENT_CONFLICT: "有未解除的標的利益衝突",
+        PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING: "資格缺少或已到期",
+        PEOPLE_ACCESS_REVIEW_EXPIRED: "職權複核期限已到",
+      };
+      const work = (await workResponse.json()).items;
+      const index = work.findIndex(row => row.state === "ready_to_sign" && Object.hasOwn(blocks, row.signing_block));
+      if (index < 0) {
+        await ctx.after();
+        ctx.setNotRun("本人無法自核申報，仍缺可驗證利衝或資格到期拒簽的待簽件", ["具 signing_block 的 ready_to_sign 研究版次"]);
+        break;
+      }
+      const blocked = work[index];
+      const section = ctx.page.locator(".people-work").nth(index);
+      await textEq(ctx, "uc19_blocked_title", section.locator("h4"), blocked.title);
+      await textIncludes(ctx, "uc19_signing_block", section.locator("p").nth(1), "本人簽署狀態：" + blocks[blocked.signing_block]);
+      same(ctx, "uc19_no_sign_link", await section.getByRole("link", { name: "開啟簽署" }).count(), 0);
       await ctx.after();
       ctx.item.original_ids = {
+        signing_block: blocked.signing_block, report_version_id: blocked.report_version_id,
+        work_version: blocked.revision, work_title: blocked.title,
         period: ctx.runState.tradePeriod,
         change_id: own.change.id, change_version: own.change.revision,
         policy_version: staffList?.policy?.version ?? null,
@@ -5467,6 +5537,22 @@ async function runUc20(ctx) {
   }
 }
 
+async function recoveryMetric(ctx) {
+  const initial = await visitF21(ctx, "finance-operator", "/crm/funnel");
+  await waitNotLoading(ctx.page);
+  const { data: metricsData } = await applyKpiPeriod(ctx, initial, { captureBefore: false });
+  const kpiRow = ctx.page.locator(".analytics > .analytics-table tbody tr").filter({ has: ctx.page.getByText("Unknown 未解時間", { exact: true }) }).first();
+  await kpiRow.waitFor({ state: "visible" });
+  await observeJson(
+    ctx,
+    `${metricsPath}/unknown_resolution_time/records`,
+    () => kpiRow.getByRole("button", { name: /查看.*來源/ }).click(),
+  );
+  ctx.interact("click", "下鑽 Unknown 未解時間 KPI 回執");
+  await textIncludes(ctx, "uc21_kpi_unknown_resolution_receipt", ctx.page.locator(".analytics-drill"), "Unknown 未解時間來源紀錄");
+  return metricsData.metric_version;
+}
+
 async function runUc21(ctx) {
   const { recovery, finance } = ctx.records;
   switch (ctx.item.id) {
@@ -5508,10 +5594,12 @@ async function runUc21(ctx) {
       ctx.interact("click", "開啟未知交付原件");
       await ctx.page.locator(".recovery-detail .recovery-facts").waitFor({ state: "visible" });
       same(ctx, "uc21_original_delivery_matches", await readDlValue(ctx.page.locator(".recovery-detail .recovery-facts"), "原物件 ID"), recovery.unknown[0]);
+      await ctx.extra("delivery");
+      const metricVersion = await recoveryMetric(ctx);
       await ctx.after();
       ctx.item.original_ids = {
         unknown_delivery: recovery.unknown[0],
-        recovery_version: detailRes.etagVersion ?? detailRes.body?.version ?? null,
+        recovery_version: detailRes.etagVersion ?? detailRes.body?.version ?? null, metric_version: metricVersion,
       };
       break;
     }
@@ -5657,24 +5745,13 @@ async function runUc21(ctx) {
       same(ctx, "uc21_live_access_denied_zero_rows", await ctx.page.locator(".recovery-scroll tbody tr").count(), 0, "dom");
 
       // 4) KPI receipt drill on F21
-      const initial = await visitF21(ctx, "finance-operator", "/crm/funnel");
-      await waitNotLoading(ctx.page);
-      const { data: metricsData } = await applyKpiPeriod(ctx, initial, { captureBefore: false });
-      const kpiRow = ctx.page.locator(".analytics > .analytics-table tbody tr").filter({ has: ctx.page.getByText("Unknown 未解時間", { exact: true }) }).first();
-      await kpiRow.waitFor({ state: "visible" });
-      await observeJson(
-        ctx,
-        `${metricsPath}/unknown_resolution_time/records`,
-        () => kpiRow.getByRole("button", { name: /查看.*來源/ }).click(),
-      );
-      ctx.interact("click", "下鑽 Unknown 未解時間 KPI 回執");
-      await textIncludes(ctx, "uc21_kpi_unknown_resolution_receipt", ctx.page.locator(".analytics-drill"), "Unknown 未解時間來源紀錄");
+      const metricVersion = await recoveryMetric(ctx);
       await ctx.after();
       ctx.item.original_ids = {
         recoverable_delivery: recovery.recoverable,
         before_version: beforeVer,
         recovery_version: acted.etagVersion ?? acted.body?.version ?? null,
-        metric_version: metricsData?.metric_version ?? null,
+        metric_version: metricVersion,
       };
       break;
     }

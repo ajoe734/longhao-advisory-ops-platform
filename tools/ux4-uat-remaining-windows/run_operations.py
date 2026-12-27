@@ -438,6 +438,12 @@ def _exact_equal(expected: object, actual: object) -> bool:
     return expected == actual
 
 
+CUSTOMER_TABS = {"contracts": "契約與權益", "profile": "投資 Profile", "portfolios": "Portfolio",
+                 "signals": "訊號與研究交付", "opportunities": "業務機會", "services": "服務與客服"}
+SIGNING_BLOCKS = {"PEOPLE_INSTRUMENT_CONFLICT": "有未解除的標的利益衝突",
+                  "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING": "資格缺少或已到期",
+                  "PEOPLE_ACCESS_REVIEW_EXPIRED": "職權複核期限已到"}
+
 COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "no metrics or records after denial",
     "unexpected HTTP rejection",
@@ -451,7 +457,8 @@ COUNT_ZERO_CHECKS: frozenset[str] = frozenset((
     "x8_no_resubmit_button",
     "uc18_marketing_cannot_decide", "uc18_no_usage",
     "uc20_owner_cannot_close_finding",
-    "uc19_self_cannot_approve_own_change",
+    "uc19_self_cannot_approve_own_change", "uc19_no_sign_link", "F13_no_residual",
+    *("F13_restricted_" + key for key in CUSTOMER_TABS),
     "x9_sales_no_restricted_attachment",
     "x10_marketing_no_drill_link",
     "x6_no_residual_rows",
@@ -543,6 +550,10 @@ def _check_passed_assertion_consistency(
     _check_non_null_non_empty_value(item_id, name, "actual", actual)
 
     # Type and semantic rules checked BEFORE equality
+    if item_id == "F13" and (name == "F13_sources" or name.startswith("F13_rows_")):
+        require(type(actual) is int and type(expected) is int and actual == expected > 0,
+                f"F13: invalid visible count for {name}")
+        return
     if name in COUNT_ZERO_CHECKS:
         require(
             type(expected) is int and type(actual) is int and expected == 0 and actual == 0,
@@ -1186,6 +1197,9 @@ def _build_item_contracts(
         ],
         "F15": [
             _rule("GET", r"^/api/v1/finance/payments/([^/]+)/trace$", (200,), bind_id_key="payment_id", role="finance-operator"),
+            _rule("POST", r"^/api/v1/finance/refunds/preview$", (200,), role="finance-operator",
+                  body_fields={"requested_amount": {"amount": "100", "currency": "TWD"}},
+                  body_id_keys={"original_payment_id": "payment_id"}),
             _rule("GET", r"^/api/v1/finance/refunds/([^/]+)/impact$", (200,), bind_id_key="refund_id", role="finance-operator"),
         ],
         "F16": [
@@ -1241,10 +1255,11 @@ def _build_item_contracts(
         "F09": ("F09_sales_plan_visible", "F09_sales_queue_denied", "F09_capacity", "F09_sales_cannot_order", "F09_no_disabled_purchase"),
         "F10": ("F10_error_preserved", "F10_input_kept", "F10_new_app_progress_visible", "F10_withdrawn_visible", "F10_visible", "F10_receipts_visible"),
         "F11": ("F11_visible", "F11_unknown_notice"),
-        "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible"),
-        "F13": ("F13_visible", "F13_cross_customer_denied"),
+        "F12": ("F12_contract_visible", "F12_portfolio_visible", "F12_member_report_visible", "F12_history", "F12_withdraw"),
+        "F13": ("F13_visible", "F13_contract", "F13_sources", "F13_cross_customer_denied", "F13_no_residual",
+                *(prefix + key for key in CUSTOMER_TABS for prefix in ("F13_", "F13_status_", "F13_restricted_", "F13_rows_"))),
         "F14": ("F14_visible", "F14_internal_note_separated", "F14_timeline_internal_separated", "F14_inbound_visible", "F14_response_draft", "F14_handoff_visible"),
-        "F15": ("F15_visible", "F15_journal_visible"),
+        "F15": ("F15_visible", "F15_journal_visible", "forms_corrected_preview_receipt"),
         "F16": ("aml_restricted_heading", "F16_payment", "F16_supervisor_case", "sales_neutral_panel", "F16_no_attachments"),
         "F17": ("F17_policy_heading", "F17_policy_tbd", "F17_reviewed_policy"),
         "F18": ("audit_plans_heading", "F18_event", "F18_paper", "F18_report", "F18_reviewed_report"),
@@ -1264,10 +1279,10 @@ def _build_item_contracts(
         "F09": ("models", "matching_version"),
         "F10": ("application_id", "withdrawn_application_id", "contract_id", "before_version", "application_version", "matching_version", "handoff_id"),
         "F11": ("model_delivery", "delivery_version"),
-        "F12": ("contract_id", "portfolio_ref", "workspace_version"),
+        "F12": ("contract_id", "portfolio_ref", "workspace_version", "authorization_version"),
         "F13": ("customer_id", "contract_id", "customer_version"),
         "F14": ("evidence_id", "source_id", "response_draft_id", "draft_version", "after_note_version", "support_case_id", "complaint_id", "before_version", "case_version"),
-        "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "invoice_version", "refund_version"),
+        "F15": ("payment_id", "refund_id", "journal_id", "pending_id", "invoice_version", "refund_version", "preview_sha256", "invoice_line_id", "recognition_id"),
         "F16": ("referred_payment_id", "aml_case_id", "aml_version", "neutral_export_sha256"),
         "F17": ("material_id", "policy_version", "policy_revision_sha256", "material_version", "use_id"),
         "F18": ("audit_plan_id", "version", "sample_id", "event_id", "report_sha256", "evidence_pack_sha256"),
@@ -1316,9 +1331,10 @@ def _build_item_contracts(
     contracts["X4"]["required_http"] = [
         _rule("GET", r"^/api/v1/subscriptions/applications/([^/]+)$", (200,), bind_id_key="rejected_application_id", role="member-a"),
         _rule("GET", r"^/api/v1/contracts/([^/]+)$", (200,), bind_id_key="original_contract_id", role="contract-operator"),
+        _rule("GET", r"^/api/v1/customers/([^/]+)/entitlements$", (200,), bind_id_key="customer_id", role="contract-operator"),
     ]
-    contracts["X4"]["required_dom_checks"] = ("x4_rejected_status", "x4_original_effective")
-    contracts["X4"]["required_original_id_keys"] = ("rejected_application_id", "original_contract_id", "application_version", "contract_version")
+    contracts["X4"]["required_dom_checks"] = ("x4_rejected_status", "x4_original_effective", "x4_service", "x4_right", "x4_decision", "x4_not_terminated")
+    contracts["X4"]["required_original_id_keys"] = ("rejected_application_id", "original_contract_id", "application_version", "contract_version", "customer_id", "entitlement_id", "entitlement_version", "decision_id")
     contracts["X5"]["required_roles"] = {"analyst", "analyst-reviewer", "service-agent", "delivery-operator"}
     contracts["X5"]["required_http"] = [
         _rule("GET", r"^/api/v1/review-cases/([^/]+)$", (200,), bind_id_key="review_case_id", role="analyst"),
@@ -1596,8 +1612,11 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), role="hr-operator", bind_id_key="staff_id"),
         _rule("GET", r"^/api/v1/people/staff/([^/]+)$", (200,), role="analyst-signer", bind_id_key="staff_id"),
     ]
-    contracts["UC-19.exception"]["required_dom_checks"] = ("uc19_hr_people_visible", "uc19_self_pending", "uc19_self_cannot_approve_own_change")
-    contracts["UC-19.exception"]["required_original_id_keys"] = ("staff_id", "change_id", "change_version", "people_version", "policy_version")
+    contracts["UC-19.exception"]["required_dom_checks"] = (
+        "uc19_hr_people_visible", "uc19_self_pending", "uc19_self_cannot_approve_own_change",
+        "uc19_blocked_title", "uc19_signing_block", "uc19_no_sign_link",
+    )
+    contracts["UC-19.exception"]["required_original_id_keys"] = ("staff_id", "change_id", "change_version", "people_version", "policy_version", "work_title", "work_version", "report_version_id", "signing_block")
     contracts["UC-19.return"]["required_roles"] = {"analyst-signer", "research-supervisor"}
     contracts["UC-19.return"]["required_http"] = [
         _rule("POST", r"^/api/v1/people/work-items/([^/]+)/actions$", (200,), if_match_from_id_key="before_work_version", bind_id_key="report_version_id", role="analyst-signer", body_fields={"action": "recuse"}),
@@ -1659,9 +1678,14 @@ def _build_item_contracts(
     ]
     contracts["UC-21.entry"]["required_dom_checks"] = ("uc21_unknown_todo_visible",)
     contracts["UC-21.entry"]["required_original_id_keys"] = ("unknown_delivery", "delivery_version")
-    contracts["UC-21.normal"]["required_http"] = [_rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="unknown_delivery", role="delivery-operator")]
-    contracts["UC-21.normal"]["required_dom_checks"] = ("uc21_original_delivery_matches",)
-    contracts["UC-21.normal"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version")
+    contracts["UC-21.normal"]["required_roles"] = {"delivery-operator", "finance-operator"}
+    contracts["UC-21.normal"]["required_http"] = [
+        _rule("GET", r"^/api/v1/operations/recovery/([^/]+)$", (200,), bind_id_key="unknown_delivery", role="delivery-operator"),
+        _rule("GET", r"^/api/v1/analytics/metrics$", (200,), role="finance-operator"),
+        _rule("GET", r"^/api/v1/analytics/metrics/unknown_resolution_time/records$", (200,), role="finance-operator"),
+    ]
+    contracts["UC-21.normal"]["required_dom_checks"] = ("uc21_original_delivery_matches", "snapshot", "uc21_kpi_unknown_resolution_receipt")
+    contracts["UC-21.normal"]["required_original_id_keys"] = ("unknown_delivery", "recovery_version", "metric_version")
     contracts["UC-21.exception"]["required_http"] = [
         _rule("POST", r"^/api/v1/operations/recovery/([^/]+)/actions$", (200,), if_match_from_id_key="before_version", bind_id_key="unknown_delivery", role="delivery-operator", body_fields={"action": "query_original"}),
     ]
@@ -1705,6 +1729,7 @@ def _build_item_contracts(
         "X6": [funnel_403],
         "UC-15.recovered": [funnel_403],
         "UC-21.recovered": [funnel_403],
+        "UC-21.normal": [funnel_403],
     }
     for item_id, contract in contracts.items():
         allowed: list[dict[str, object]] = [
@@ -2032,6 +2057,11 @@ def _validate_stateful_writes(
             f"{item_id}: expected {after_key} ({a!r}) == {before_key} ({b!r}) + 1",
         )
 
+    if item_id == "UC-19.exception":
+        # The two independent GETs on the signer page can complete in either order.
+        require(any(row["role"] == "analyst-signer" and row["method"] == "GET"
+                    and row["path"] == "/api/v1/people/work-items" and row["status"] == 200
+                    for row in http_responses if row.get("role")), "UC-19.exception: missing signer work list")
     if item_id in {"UC-18.normal", "UC-18.recovered"}:
         for key in ("creator_id", "reviewer_id", "use_id"):
             require(UUID_RE.fullmatch(str(original_ids[key])) is not None, f"{item_id}: invalid {key}")
@@ -2046,6 +2076,13 @@ def _validate_stateful_writes(
     elif item_id == "X10":
         require_inc("draft_revision", "simulated_revision")
         require(original_ids["rule_version"] == "v2", "X10: expected rule v2")
+    elif item_id == "F15":
+        allocations = steps[1]["request_body"].get("allocations")
+        require(isinstance(allocations, list) and len(allocations) == 1 and isinstance(allocations[0], dict)
+                and allocations[0].get("invoice_line_ref") == original_ids["invoice_line_id"]
+                and allocations[0].get("recognition_id") == original_ids["recognition_id"]
+                and allocations[0].get("earned_reversal_amount") == {"amount": "100", "currency": "TWD"},
+                "F15: incorrect original payment allocation")
     elif item_id == "forms":
         previews = [row["request_body"] for row in http_responses if row["path"] == "/api/v1/finance/refunds/preview"]
         require(len(previews) == 2, "forms: expected rejected and corrected preview")
@@ -2168,6 +2205,10 @@ EXACT_DOM_FIELDS = {
     "handoff_stale_version_412_visible": "案件已有更新，請核對新版本後再操作。",
     "uc15_contract_operator_reads_effective": "effective",
     "x4_original_effective": "effective",
+    "x4_service": "RESEARCH_ACCESS", "x4_right": "active", "x4_not_terminated": "未終止",
+    "F12_withdraw": "撤回資料授權",
+    **{"F13_" + key: label + "安全摘要" for key, label in CUSTOMER_TABS.items()},
+    **{"F13_status_" + key: "來源狀態：available" for key in CUSTOMER_TABS},
     "x4_rejected_status": "拒絕",
     "uc16_approved_state": "已核准，待送出",
     "uc16_timeout_unknown": "外部結果未知，待查原單",
@@ -2234,6 +2275,21 @@ def _validate_business_dom_values(
         require_exact_str("F07_sample", f"{sample}／{denominator}")
     elif item_id == "F08":
         require_exact_str("F08_revenue_visible", "批次 " + str(original_ids["revenue_run_id"]))
+    elif item_id == "F12":
+        require_contains("F12_contract_visible", str(original_ids["contract_id"]))
+        require_contains("F12_portfolio_visible", str(original_ids["portfolio_ref"]))
+        require_contains("F12_history", "版本 " + str(original_ids["authorization_version"]))
+        require_contains("F12_member_report_visible", "執行狀態未知")
+    elif item_id == "F13":
+        require_contains("F13_visible", str(original_ids["customer_id"]))
+        require_exact_str("F13_contract", str(original_ids["contract_id"]))
+        require_contains("F13_cross_customer_denied", "無權限")
+        require(get_dom("F13_sources")["actual"] == len(CUSTOMER_TABS), "F13: missing sources")
+        for key in CUSTOMER_TABS:
+            count = get_dom("F13_rows_" + key)["actual"]
+            require(type(count) is int and count > 0, f"F13: missing {key} records")
+    elif item_id == "X4":
+        require_exact_str("x4_decision", str(original_ids["decision_id"]))
     elif item_id == "F15":
         require_contains("F15_journal_visible", str(original_ids["journal_id"]))
     elif item_id == "F16":
@@ -2251,6 +2307,10 @@ def _validate_business_dom_values(
         require_contains("F19_change", str(original_ids["change_id"]))
     elif item_id == "UC-19.exception":
         require_contains("uc19_self_pending", "個人交易申報・待覆核・")
+        require_exact_str("uc19_blocked_title", str(original_ids["work_title"]))
+        block = str(original_ids["signing_block"])
+        require(block in SIGNING_BLOCKS, "UC-19.exception: unrelated signing block")
+        require_contains("uc19_signing_block", "本人簽署狀態：" + SIGNING_BLOCKS[block])
     elif item_id == "UC-19.return":
         require_contains("uc19_reassigned_assignee_visible", str(original_ids["reassigned_staff_id"]))
     elif item_id == "F14":
@@ -2316,6 +2376,8 @@ def _validate_business_dom_values(
         require_contains("uc20_board_report_sha", report_sha)
     elif item_id == "UC-21.normal":
         require_exact_str("uc21_original_delivery_matches", str(original_ids["unknown_delivery"]))
+        require_contains("snapshot", "指標口徑 " + str(original_ids["metric_version"]))
+        require_contains("uc21_kpi_unknown_resolution_receipt", "Unknown 未解時間來源紀錄")
     elif item_id == "UC-21.return":
         require_exact_str("uc21_refund_id_preserved", str(original_ids["refund_id"]))
     elif item_id == "UC-21.recovered":
@@ -2662,6 +2724,12 @@ def _validate_handoffs(items: list[dict[str, object]]) -> None:
                     f"{target}: inconsistent {right} received from {source}.{left}")
 
     # UC-16.recovered is the separately confirmed refund, not the unknown one.
+    link("flow-private", "F12", "contract_id", "portfolio_ref", "workspace_version", "authorization_version")
+    link("flow-private", "X2", "contract_id", "authorization_id", workspace_version="before_version")
+    link("flow-standard", "F13", "customer_id", "contract_id", "customer_version")
+    link("F13", "X4", "customer_id", contract_id="original_contract_id")
+    link("forms", "F15", "payment_id", "invoice_line_id", "invoice_version", "recognition_id")
+    link("UC-16.return", "UC-21.return", "refund_id", "recovery_version")
     link("UC-16.normal", "F15", refund_id="pending_id")
     link("UC-16.recovered", "F15", "refund_id", "refund_version", "journal_id")
     link("UC-17.recovered", "F16", "aml_case_id", case_version="aml_version", payment_id="referred_payment_id")

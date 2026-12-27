@@ -96,6 +96,14 @@ def _set_nested(obj: dict[str, object], dotted_key: str, value: object) -> None:
 
 def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -> dict[str, object]:
     labels = {
+        "F12_contract_visible": str(original_ids.get("contract_id")),
+        "F12_portfolio_visible": str(original_ids.get("portfolio_ref")),
+        "F12_history": "版本 " + str(original_ids.get("authorization_version")),
+        "F12_member_report_visible": "執行狀態未知",
+        "F13_visible": str(original_ids.get("customer_id")),
+        "F13_cross_customer_denied": "無權限",
+        "uc19_signing_block": "本人簽署狀態：有未解除的標的利益衝突",
+        "uc21_kpi_unknown_resolution_receipt": "Unknown 未解時間來源紀錄",
         "uc18_replay_denied": "已存在相同使用證據，請核對使用紀錄。",
         "uc18_recovered_history": "1 筆合成使用 · NT$ 10.00",
         "uc18_approved_saved": "已保存法遵決定。",
@@ -129,6 +137,11 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
     }
     exact = {
         **ro.EXACT_DOM_FIELDS,
+        "uc19_blocked_title": str(original_ids.get("work_title")),
+        "x4_decision": str(original_ids.get("decision_id")),
+        "F13_contract": str(original_ids.get("contract_id")),
+        "F13_sources": 6,
+        **{"F13_rows_" + key: 1 for key in ro.CUSTOMER_TABS},
         "F17_reviewed_policy": str(original_ids.get("policy_revision_sha256")),
         "F19_person": f"人員 ID {original_ids.get('staff_id')}・版本 {original_ids.get('people_version')}",
         "F06_consent": str(original_ids.get("consent_evidence_id"))[:8],
@@ -150,6 +163,8 @@ def _sample_assertion(item_id: str, chk: str, original_ids: dict[str, object]) -
         "forms_format_input_kept": "bad-contract",
         "forms_cross_field_input_kept": "100",
     }
+    if item_id == "UC-21.normal":
+        exact["snapshot"] = "指標口徑 " + str(original_ids["metric_version"])
     if item_id == "F21":
         exact.update({"source route": "#/finance/reconciliation", "destination heading": "財務對帳",
                       "snapshot": f"Asia/Taipei · 指標口徑 {original_ids['metric_version']}",
@@ -317,7 +332,9 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
     elif item_id == "F17":
         original_ids.update(material_version=6)
     elif item_id == "UC-19.exception":
-        original_ids.update(people_version=6)
+        original_ids.update(people_version=6, signing_block="PEOPLE_INSTRUMENT_CONFLICT")
+    elif item_id == "UC-21.return":
+        original_ids.update(recovery_version=3)
     elif item_id == "F16":
         original_ids.update(aml_version=6)
     elif item_id == "F18":
@@ -420,7 +437,7 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
             req_body["approved_source_refs"] = [original_ids["source_id"]]
         if item_id == "X10" and req_body:
             req_body["number"] = 2
-        if item_id == "forms" and sample_path.endswith("/preview"):
+        if item_id in {"F15", "forms"} and sample_path.endswith("/preview"):
             req_body.update(original_payment_id=original_ids["payment_id"], allocations=[{
                 "invoice_line_ref": original_ids["invoice_line_id"],
                 "recognition_id": None if entry["status"] == 422 else original_ids["recognition_id"],
@@ -433,6 +450,9 @@ def _make_item(item_id: str, images: dict[str, str], folder: Path | None, *, sta
         if req_body:
             entry["request_body"] = req_body
         http_responses.append(entry)
+
+    if item_id == "UC-19.exception":
+        http_responses.append({"role": "analyst-signer", "method": "GET", "path": "/api/v1/people/work-items", "status": 200})
 
     if item_id == "UC-15.return":
         original_ids["reconciliation_version"] = 2
@@ -692,7 +712,7 @@ class RemainingReceiptTests(unittest.TestCase):
             ("UC-17.recovered", "aml_case_id"), ("UC-18.normal", "approved_revision_sha256"),
             ("UC-19.recovered", "staff_id"), ("UC-19.recovered", "change_id"),
             ("UC-20.return", "finding_id"), ("UC-20.recovered", "before_version"),
-            ("UC-21.normal", "unknown_delivery"),
+            ("UC-21.normal", "unknown_delivery"), ("UC-21.return", "refund_id"), ("UC-21.return", "recovery_version"),
         ]:
             with self.subTest(iid=iid, key=key):
                 rows = [_make_item(name, {}, None) for name in ro.SCOPES["uc15-uc21"]]
@@ -734,6 +754,16 @@ class RemainingReceiptTests(unittest.TestCase):
     def test_labels_other_records_and_numeric_prefixes_cannot_prove_results(self) -> None:
         for iid, check, impostor in [
             ("UC-15.entry", "uc15_contract_operator_reads_effective", "ineffective"),
+            ("F12", "F12_history", "版本 10"),
+            ("F13", "F13_sources", 5),
+            ("F13", "F13_rows_services", True),
+            ("F13", "F13_restricted_profile", 1),
+            ("F13", "F13_signals", "契約與權益安全摘要"),
+            ("F15", "forms_corrected_preview_receipt", "退款 1000 TWD"),
+            ("X4", "x4_right", "inactive"),
+            ("UC-19.exception", "uc19_signing_block", "目前沒有可處理的簽署待辦。"),
+            ("UC-21.normal", "uc21_kpi_unknown_resolution_receipt", "Unknown 未解時間"),
+            ("UC-18.recovered", "uc18_recovered_history", "11 筆合成使用 · NT$ 10.00"),
             ("UC-16.normal", "uc16_approved_state", "未已核准，待送出"),
             ("UC-19.recovered", "uc19_hr_sees_approved", "職權定期複核・已核准・2026"),
             ("UC-18.return", "uc18_v2_submitted", "最新版 v20 · 待法遵覆核 · 目前可用版 無"),
