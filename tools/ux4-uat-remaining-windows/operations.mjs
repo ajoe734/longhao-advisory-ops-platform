@@ -908,16 +908,17 @@ async function textIncludes(ctx, label, locator, needle) {
   ctx.check(label, containsField(actual, normalizeText(needle)), `includes ${needle}`, actual, "dom");
 }
 
-function matchAuthPath(pathOrRegex, method = "GET") {
+function matchAuthPath(pathOrRegex, method = "GET", role = null) {
   return res => {
     if (res.request().method() !== method || !res.request().headers().authorization) return false;
+    if (role && AUTH_SYNTHETIC_ROLE_RE.exec(res.request().headers().authorization)?.[1] !== role) return false;
     const pathname = new URL(res.url()).pathname;
     return typeof pathOrRegex === "string" ? pathname === pathOrRegex : pathOrRegex.test(pathname);
   };
 }
 
-async function observeJson(ctx, path, trigger, query = null, status = 200, method = "GET") {
-  const [response] = await Promise.all([ctx.page.waitForResponse(matchAuthPath(path, method)), trigger()]);
+async function observeJson(ctx, path, trigger, query = null, status = 200, method = "GET", role = null) {
+  const [response] = await Promise.all([ctx.page.waitForResponse(matchAuthPath(path, method, role)), trigger()]);
   same(ctx, `${method} ${path}`, response.status(), status, "http");
   if (query) {
     const params = new URL(response.url()).searchParams;
@@ -4936,7 +4937,8 @@ async function runUc17(ctx) {
 }
 
 async function openMaterial(ctx, role, materialId) {
-  const queue = await observeJson(ctx, "/api/v1/compliance/materials", () => ctx.visit(role, "/compliance"));
+  const queue = await observeJson(ctx, "/api/v1/compliance/materials",
+    () => ctx.visit(role, "/compliance"), null, 200, "GET", role);
   const index = queue.items.findIndex(row => row.id === materialId);
   assert.ok(index >= 0, "missing UC-18 material");
   const button = ctx.page.locator("#main ul button[aria-pressed]").nth(index);
@@ -4946,6 +4948,19 @@ async function openMaterial(ctx, role, materialId) {
   await ctx.page.locator("#main").getByText(/^最新版 v[0-9]+ ·/).waitFor({ state: "visible" });
   ctx.interact("click", "開啟素材", materialId);
   return result;
+}
+
+async function submitMaterialDecision(ctx, material) {
+  // Materials.saved refreshes the queue independently of the detail. Read
+  // that refresh before changing roles and destroying the reviewer's page.
+  const [queue, decision] = await Promise.all([
+    ctx.page.waitForResponse(matchAuthPath("/api/v1/compliance/materials", "GET", "compliance-reviewer")),
+    waitApiPostWithEtag(ctx, `/api/v1/compliance/materials/${material}/decisions`,
+      () => ctx.page.getByRole("button", { name: "提交覆核決定" }).click(), 200),
+  ]);
+  assert.equal(queue.status(), 200);
+  assert.ok((await queue.json()).items.some(row => row.id === material));
+  return decision;
 }
 
 export async function submitMaterialUse(ctx, material, status) {
@@ -5008,10 +5023,7 @@ async function runUc18(ctx) {
       await ctx.page.locator("select[name='decision']").selectOption("return");
       await ctx.page.locator("textarea[name='reason']").fill("uc18_return_for_revision");
       await ctx.page.locator("textarea[name='evidence']").fill("合成退修證據");
-      const returned = await waitApiPostWithEtag(ctx, `/api/v1/compliance/materials/${material}/decisions`, () =>
-        ctx.page.getByRole("button", { name: "提交覆核決定" }).click(),
-        200,
-      );
+      const returned = await submitMaterialDecision(ctx, material);
       ctx.interact("click", "退回補正");
       await textEq(ctx, "uc18_returned_state", ctx.page.locator("#main").getByText("最新版 v1 · 退回補正 · 目前可用版 無", { exact: true }).first(), "最新版 v1 · 退回補正 · 目前可用版 無");
       await openMaterial(ctx, "marketing", material);
@@ -5054,10 +5066,7 @@ async function runUc18(ctx) {
       await decisionSelect.selectOption("approve");
       await ctx.page.locator("textarea[name='reason']").fill("uc18_approve_v2");
       await ctx.page.locator("textarea[name='evidence']").fill("合成核准證據 v2");
-      const approved = await waitApiPostWithEtag(ctx, `/api/v1/compliance/materials/${material}/decisions`, () =>
-        ctx.page.getByRole("button", { name: "提交覆核決定" }).click(),
-        200,
-      );
+      const approved = await submitMaterialDecision(ctx, material);
       ctx.interact("click", "核准 v2");
       await waitTextInMain(ctx, "uc18_approved_saved", "已保存法遵決定。");
       const approvedVer = approved.body.versions.find(v => v.revision === 2);
@@ -5135,10 +5144,8 @@ async function readTrade(ctx, role, state) {
   // StaffDetail refreshes the same URL after approval. A response from
   // that page can arrive during navigation and lose its body. Subscribe
   // once before visiting, including when the signer is already selected.
-  const matches = matchAuthPath(path);
   const [response] = await Promise.all([
-    ctx.page.waitForResponse(res => matches(res)
-      && AUTH_SYNTHETIC_ROLE_RE.exec(res.request().headers().authorization)?.[1] === role),
+    ctx.page.waitForResponse(matchAuthPath(path, "GET", role)),
     (async () => {
       await ctx.visit(role, "/admin/access");
       const select = ctx.page.getByLabel("選擇人員");
@@ -5795,18 +5802,18 @@ async function runUc21(ctx) {
       await waitNotLoading(ctx.page);
       await textIncludes(ctx, "uc21_unknown_todo_visible", ctx.page.locator("#main"), "確認訊號交付結果");
       const unknownCard = ctx.page.locator(`[id="delivery:${recovery.unknown[0]}"]`);
-      let recVer = null;
-      if (await unknownCard.count() > 0) {
-        await unknownCard.getByRole("button", { name: "開啟工作" }).click();
-        ctx.interact("click", "開啟未知交付工作");
-        await waitNotLoading(ctx.page);
-        const delivList = await observeJson(ctx, "/api/v1/deliveries", () => ctx.page.reload());
-        recVer = (delivList?.items || []).find(r => r.id === recovery.unknown[0])?.version ?? null;
-      }
+      const delivList = await observeJson(ctx, "/api/v1/deliveries",
+        () => unknownCard.getByRole("button", { name: "開啟工作" }).click());
+      ctx.interact("click", "開啟未知交付工作");
+      const record = delivList.items.find(row => row.id === recovery.unknown[0]);
+      assert.equal(record?.state, "unknown");
+      const selected = ctx.page.locator("main.m09-stack header.m09-panel").filter({ hasText: "重驅與收件對帳" });
+      await textIncludes(ctx, "uc21_selected_delivery", selected, "交付 " + record.id);
+      await textIncludes(ctx, "uc21_selected_unknown", selected, "目前狀態：unknown");
       await ctx.after();
       ctx.item.original_ids = {
         unknown_delivery: recovery.unknown[0],
-        delivery_version: recVer,
+        delivery_version: record.version,
       };
       break;
     }

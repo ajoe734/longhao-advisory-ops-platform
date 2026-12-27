@@ -1630,12 +1630,18 @@ def _build_item_contracts(
     use_fields = {"revision": 2, "purpose": "event", "audience": "prospects", "channel": "event",
                   "placement_ref": "uc18-placement-1", "cost_twd_cents": 1000, "opportunities": 2, "conversions": 1}
     use_proof = ("approved_revision_sha256", "use_id", "reviewer_id", "creator_id")
+    material_handoff = (
+        _rule("GET", r"^/api/v1/compliance/materials$", (200,), role="compliance-reviewer"),
+        _rule("GET", r"^/api/v1/compliance/materials$", (200,), role="marketing"),
+        _rule("GET", r"^/api/v1/compliance/materials/([^/]+)$", (200,), bind_id_key="material_id", role="marketing"),
+    )
     contracts["UC-18.entry"]["required_http"] = [_rule("GET", r"^/api/v1/compliance/materials/([^/]+)$", (200,), bind_id_key="material_id", role="compliance-reviewer")]
     contracts["UC-18.entry"]["required_dom_checks"] = ("uc18_material_submitted", "uc18_sha_visible")
     contracts["UC-18.entry"]["required_original_id_keys"] = ("material_id", "version", "revision_sha256")
     contracts["UC-18.return"]["required_roles"] = {"compliance-reviewer", "marketing"}
     contracts["UC-18.return"]["required_http"] = [
         _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match_from_id_key="before_version", bind_id_key="material_id", role="compliance-reviewer", body_fields={"decision": "return", "revision": 1}, body_id_keys={"revision_sha256": "returned_sha256"}),
+        *material_handoff,
         _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/versions$", (201,), if_match_from_id_key="after_return_version", bind_id_key="material_id", role="marketing", body_fields={"source_ref": "campaign:synthetic-ux18", "purpose": "event", "audience": "prospects", "channel": "event", "service_scope": "existing_services"}),
         _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/submissions$", (200,), if_match_from_id_key="after_revise_version", bind_id_key="material_id", role="marketing", body_id_keys={"revision": "revised_revision", "revision_sha256": "revised_revision_sha256"}),
     ]
@@ -1644,6 +1650,7 @@ def _build_item_contracts(
     contracts["UC-18.normal"]["required_roles"] = {"compliance-reviewer", "marketing"}
     contracts["UC-18.normal"]["required_http"] = [
         _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/decisions$", (200,), if_match_from_id_key="before_version", bind_id_key="material_id", role="compliance-reviewer", body_fields={"decision": "approve"}, body_id_keys={"revision": "approved_revision", "revision_sha256": "approved_revision_sha256"}),
+        *material_handoff,
         _rule("POST", r"^/api/v1/compliance/materials/([^/]+)/uses$", (201,), if_match_from_id_key="after_approve_version", bind_id_key="material_id", role="marketing", body_fields=use_fields, body_id_keys={"revision": "approved_revision", "revision_sha256": "approved_revision_sha256"}),
     ]
     contracts["UC-18.normal"]["required_dom_checks"] = ("uc18_approved_saved", "uc18_use_recorded")
@@ -1748,7 +1755,7 @@ def _build_item_contracts(
         _rule("GET", r"^/api/v1/work-items$", (200,), role="delivery-operator"),
         _rule("GET", r"^/api/v1/deliveries$", (200,), role="delivery-operator"),
     ]
-    contracts["UC-21.entry"]["required_dom_checks"] = ("uc21_unknown_todo_visible",)
+    contracts["UC-21.entry"]["required_dom_checks"] = ("uc21_unknown_todo_visible", "uc21_selected_delivery", "uc21_selected_unknown")
     contracts["UC-21.entry"]["required_original_id_keys"] = ("unknown_delivery", "delivery_version")
     contracts["UC-21.normal"]["required_roles"] = {"delivery-operator", "finance-operator"}
     contracts["UC-21.normal"]["required_http"] = [
@@ -2503,6 +2510,10 @@ def _validate_business_dom_values(
         report_sha = str(original_ids["report_sha256"])
         require(HEX64.fullmatch(report_sha) is not None, "UC-20.recovered: report_sha256 must be 64-hex")
         require_contains("uc20_board_report_sha", report_sha)
+    elif item_id == "UC-21.entry":
+        require_contains("uc21_unknown_todo_visible", "確認訊號交付結果")
+        require_contains("uc21_selected_delivery", "交付 " + str(original_ids["unknown_delivery"]))
+        require_contains("uc21_selected_unknown", "目前狀態：unknown")
     elif item_id == "UC-21.normal":
         require_exact_str("uc21_original_delivery_matches", str(original_ids["unknown_delivery"]))
         require_contains("snapshot", "指標口徑 " + str(original_ids["metric_version"]))
