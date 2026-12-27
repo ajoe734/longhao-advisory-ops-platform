@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from uuid import uuid4
@@ -44,6 +44,17 @@ def earned_refund_window():
         return start.isoformat(), (start + timedelta(days=28)).isoformat()
 
     return patch.object(synthetic_seed, "_month", window)
+
+
+@pytest.mark.parametrize("day", ["2024-02-29", "2025-02-28", "2026-12-31", "2027-01-01", "2027-04-30"])
+def test_earned_refund_window_restores_calendar_close_after_interruption(day):
+    now = datetime.fromisoformat(day).replace(tzinfo=UTC)
+    original = synthetic_seed._month
+    with pytest.raises(RuntimeError, match="interrupted"), earned_refund_window():
+        assert synthetic_seed._month(now) == (day, (now.date() + timedelta(days=28)).isoformat())
+        raise RuntimeError("interrupted")
+    assert synthetic_seed._month is original
+    assert synthetic_seed._month(now)[0] == now.date().replace(day=1).isoformat()
 
 
 @pytest.fixture(scope="module")
@@ -224,6 +235,15 @@ def test_uc16_earned_refund_reaches_original_commission_once(platform, validator
     payment_path = f"/finance/payments/{entry['payment_id']}/trace"
     source = demo.call("finance-operator", "GET", payment_path).body
     recognition = source["recognitions"][0]
+    limit = Decimal(recognition["original_untaxed"]["amount"])
+    assert limit >= 500
+    excessive = refund_body(demo, entry, limit + 1, recognition=recognition["recognition_id"], earned=limit + 1)
+    provider = demo.service("M14", "refund_provider")
+    previous = list(provider.submit_calls)
+    denied = demo.call("finance-operator", "POST", "/finance/refunds/preview", excessive, expect=(409,))
+    assert denied.body["code"] == "refund_allocation_exceeds_source"
+    assert demo.call("finance-operator", "GET", payment_path).body == source
+    assert provider.submit_calls == previous
     body = refund_body(demo, entry, 500, recognition=recognition["recognition_id"], earned=500)
     preview = demo.call("finance-operator", "POST", "/finance/refunds/preview", body).body
     validate(validator, "FinanceRefundPreview", preview)
