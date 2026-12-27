@@ -53,6 +53,7 @@ PLANS = {
 }
 # Synthetic polling plan for an unknown activation. The formal interval remains TBD.
 RECHECK_INTERVAL = timedelta(minutes=15)
+SETTLED_REFUND_STATES = frozenset({"confirmed", "accounting_adjusted", "rejected"})
 # Every blocker belongs to one work view, so no open case is left without someone to act next.
 WORK_VIEWS = {
     "customer_signature": "customer", "correction": "customer", "signature_result": "external", "payment": "external", "refund": "external",
@@ -556,7 +557,7 @@ class Subscriptions:
             return "refund" if payment == "refund_review" else None
         if stopped:
             refund = progress["refund"]
-            return "refund" if refund and refund["state"] not in {"confirmed", "accounting_adjusted", "rejected"} else None
+            return "refund" if refund and refund["state"] not in SETTLED_REFUND_STATES else None
         signature = progress["customer_signature"]["state"]
         if signature != "verified":
             return "signature_result" if signature == "unknown" else "customer_signature"
@@ -723,9 +724,12 @@ class Subscriptions:
         refund = self._read("M14", lambda state: max(
             (row for (owner, _), row in state.refunds.items()
              if owner == tenant and row.contract_id == contract.id
-             and not (notice and row.status in {"confirmed", "accounting_adjusted", "rejected"}
+             and not (notice and row.status in SETTLED_REFUND_STATES
                       and row.updated_at < notice)),
-            key=lambda row: (row.created_at, row.id), default=None))
+            # The overview has one link. A newer settled partial refund must
+            # not hide an outstanding case or move the application to settled.
+            key=lambda row: (row.status not in SETTLED_REFUND_STATES, row.created_at, row.id),
+            default=None))
         if refund is None:
             if contract.termination_effective_at is None or not contract.termination_refund_evaluation:
                 return None
